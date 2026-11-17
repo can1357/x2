@@ -6,11 +6,14 @@
 //! `_Py_IMMORTAL_INITIAL_REFCNT` alone; `Py_DECREF` leaves counts whose top bit is set alone
 //! (immortal) and calls [`_Py_Dealloc`] at zero (`docs/contracts/capi.md` §6, §10.2).
 
-#![expect(clippy::used_underscore_items, reason = "CPython C API names start with an underscore")]
+#![expect(
+    clippy::used_underscore_items,
+    reason = "CPython C API names start with an underscore"
+)]
 
 use core::ffi::{CStr, c_char, c_int};
 
-use crate::ffi::{_Py_IMMORTAL_INITIAL_REFCNT, PyObject, PyTypeObject, PyVarObject, Py_ssize_t};
+use crate::ffi::{_Py_IMMORTAL_INITIAL_REFCNT, Py_ssize_t, PyObject, PyTypeObject, PyVarObject};
 use crate::mirror::{self, HEAD_TAG_OBJECT, HEAD_TAG_RAW, MirrorFlags};
 use crate::statics;
 
@@ -121,7 +124,9 @@ pub unsafe extern "C" fn _Py_Dealloc(op: *mut PyObject) {
         let head = mirror::head(op);
         match (*head).tag {
             HEAD_TAG_OBJECT => {}
-            HEAD_TAG_RAW => crate::fatal("_Py_Dealloc of a PyObject_Malloc block that is not an object"),
+            HEAD_TAG_RAW => {
+                crate::fatal("_Py_Dealloc of a PyObject_Malloc block that is not an object")
+            }
             _ => crate::fatal("_Py_Dealloc of a freed object"),
         }
         let flags = (*head).flags;
@@ -239,14 +244,22 @@ pub unsafe extern "C" fn _Py_SetRefcnt(op: *mut PyObject, refcnt: Py_ssize_t) {
 /// # Safety
 /// `filename` is null or a NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _Py_NegativeRefcount(filename: *const c_char, lineno: c_int, op: *mut PyObject) {
+pub unsafe extern "C" fn _Py_NegativeRefcount(
+    filename: *const c_char,
+    lineno: c_int,
+    op: *mut PyObject,
+) {
     let file = if filename.is_null() {
         String::from("?")
     } else {
         // SAFETY: NUL-terminated (caller contract).
-        unsafe { CStr::from_ptr(filename) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(filename) }
+            .to_string_lossy()
+            .into_owned()
     };
-    crate::fatal(&format!("{file}:{lineno}: object at {op:p} has negative ref count"));
+    crate::fatal(&format!(
+        "{file}:{lineno}: object at {op:p} has negative ref count"
+    ));
 }
 
 /// `Py_SIZE`: `ob_size`, or the live length of a `LIVE_SIZE` mirror.

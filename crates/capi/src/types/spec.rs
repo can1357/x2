@@ -7,7 +7,10 @@
 //! The type object is a `PyHeapTypeObject` with a head (kind `Type`), filled from the slots
 //! and then readied by [`super::ready::ready`], which creates and binds its x2 type.
 
-#![expect(non_upper_case_globals, reason = "CPython's slot id constants used as match patterns")]
+#![expect(
+    non_upper_case_globals,
+    reason = "CPython's slot id constants used as match patterns"
+)]
 
 use core::ffi::{CStr, c_int, c_void};
 use core::ptr::{self, null_mut};
@@ -21,28 +24,27 @@ use super::builtin::{PyType_GenericAlloc, type_type};
 use super::mirror::subtype_dealloc;
 use super::{c_name, name_tail, record, type_of_c, type_to_c};
 use crate::ffi::{
-    PyHeapTypeObject, PyMemberDef, PyModuleDef, PyObject, PySlot, PyType_Slot, PyType_Spec,
-    PyTypeObject, Py_READONLY, Py_RELATIVE_OFFSET, Py_T_PYSSIZET, Py_TPFLAGS_HEAPTYPE,
-    Py_TPFLAGS_IMMUTABLETYPE, Py_TPFLAGS_ITEMS_AT_END, Py_TPFLAGS_TUPLE_SUBCLASS, Py_ssize_t,
-    PySlot_INTPTR, PySlot_OPTIONAL, PySlot_STATIC,
+    Py_READONLY, Py_RELATIVE_OFFSET, Py_T_PYSSIZET, Py_TPFLAGS_HEAPTYPE, Py_TPFLAGS_IMMUTABLETYPE,
+    Py_TPFLAGS_ITEMS_AT_END, Py_TPFLAGS_TUPLE_SUBCLASS, Py_ssize_t, PyHeapTypeObject, PyMemberDef,
+    PyModuleDef, PyObject, PySlot, PySlot_INTPTR, PySlot_OPTIONAL, PySlot_STATIC, PyType_Slot,
+    PyType_Spec, PyTypeObject,
 };
 use crate::ffi::{
     Py_am_aiter, Py_am_anext, Py_am_await, Py_am_send, Py_bf_getbuffer, Py_bf_releasebuffer,
     Py_mp_ass_subscript, Py_mp_length, Py_mp_subscript, Py_nb_absolute, Py_nb_add, Py_nb_and,
     Py_nb_bool, Py_nb_divmod, Py_nb_float, Py_nb_floor_divide, Py_nb_index, Py_nb_inplace_add,
     Py_nb_inplace_and, Py_nb_inplace_floor_divide, Py_nb_inplace_lshift,
-    Py_nb_inplace_matrix_multiply, Py_nb_inplace_multiply, Py_nb_inplace_or,
-    Py_nb_inplace_power, Py_nb_inplace_remainder, Py_nb_inplace_rshift,
-    Py_nb_inplace_subtract, Py_nb_inplace_true_divide, Py_nb_inplace_xor, Py_nb_int,
-    Py_nb_invert, Py_nb_lshift, Py_nb_matrix_multiply, Py_nb_multiply, Py_nb_negative,
-    Py_nb_or, Py_nb_positive, Py_nb_power, Py_nb_remainder, Py_nb_rshift, Py_nb_subtract,
-    Py_nb_true_divide, Py_nb_xor, Py_slot_end, Py_slot_invalid, Py_slot_subslots,
-    Py_sq_ass_item, Py_sq_concat, Py_sq_contains, Py_sq_inplace_concat, Py_sq_inplace_repeat,
-    Py_sq_item, Py_sq_length, Py_sq_repeat, Py_tp_alloc, Py_tp_base, Py_tp_bases,
-    Py_tp_basicsize, Py_tp_call, Py_tp_clear, Py_tp_dealloc, Py_tp_del, Py_tp_descr_get,
-    Py_tp_descr_set, Py_tp_doc, Py_tp_extra_basicsize, Py_tp_finalize, Py_tp_flags,
-    Py_tp_free, Py_tp_getattr, Py_tp_getattro, Py_tp_getset, Py_tp_hash, Py_tp_init,
-    Py_tp_is_gc, Py_tp_iter, Py_tp_iternext, Py_tp_itemsize, Py_tp_members, Py_tp_metaclass,
+    Py_nb_inplace_matrix_multiply, Py_nb_inplace_multiply, Py_nb_inplace_or, Py_nb_inplace_power,
+    Py_nb_inplace_remainder, Py_nb_inplace_rshift, Py_nb_inplace_subtract,
+    Py_nb_inplace_true_divide, Py_nb_inplace_xor, Py_nb_int, Py_nb_invert, Py_nb_lshift,
+    Py_nb_matrix_multiply, Py_nb_multiply, Py_nb_negative, Py_nb_or, Py_nb_positive, Py_nb_power,
+    Py_nb_remainder, Py_nb_rshift, Py_nb_subtract, Py_nb_true_divide, Py_nb_xor, Py_slot_end,
+    Py_slot_invalid, Py_slot_subslots, Py_sq_ass_item, Py_sq_concat, Py_sq_contains,
+    Py_sq_inplace_concat, Py_sq_inplace_repeat, Py_sq_item, Py_sq_length, Py_sq_repeat,
+    Py_tp_alloc, Py_tp_base, Py_tp_bases, Py_tp_basicsize, Py_tp_call, Py_tp_clear, Py_tp_dealloc,
+    Py_tp_del, Py_tp_descr_get, Py_tp_descr_set, Py_tp_doc, Py_tp_extra_basicsize, Py_tp_finalize,
+    Py_tp_flags, Py_tp_free, Py_tp_getattr, Py_tp_getattro, Py_tp_getset, Py_tp_hash, Py_tp_init,
+    Py_tp_is_gc, Py_tp_itemsize, Py_tp_iter, Py_tp_iternext, Py_tp_members, Py_tp_metaclass,
     Py_tp_methods, Py_tp_module, Py_tp_name, Py_tp_new, Py_tp_repr, Py_tp_richcompare,
     Py_tp_setattr, Py_tp_setattro, Py_tp_slots, Py_tp_str, Py_tp_token, Py_tp_traverse,
     Py_tp_vectorcall,
@@ -59,7 +61,11 @@ unsafe extern "C" {
 
 /// `_Alignof(max_align_t)` of the platform (CPython's `ALIGNOF_MAX_ALIGN_T`), which aligns
 /// the type data of `PyType_FromSpec` types with a negative basic size.
-pub(crate) const MAX_ALIGN: isize = if cfg!(all(target_vendor = "apple", target_arch = "aarch64")) { 8 } else { 16 };
+pub(crate) const MAX_ALIGN: isize = if cfg!(all(target_vendor = "apple", target_arch = "aarch64")) {
+    8
+} else {
+    16
+};
 
 /// CPython's `_align_up`.
 const fn align_up(size: isize) -> isize {
@@ -68,35 +74,126 @@ const fn align_up(size: isize) -> isize {
 
 /// The names CPython's slot errors show (`_PySlot_names`).
 const SLOT_NAMES: [&str; 111] = [
-    "Py_slot_end", "Py_bf_getbuffer/Py_mod_create", "Py_bf_releasebuffer/Py_mod_exec",
-    "Py_mp_ass_subscript/Py_mod_multiple_interpreters", "Py_mp_length/Py_mod_gil",
-    "Py_mp_subscript", "Py_nb_absolute", "Py_nb_add", "Py_nb_and", "Py_nb_bool", "Py_nb_divmod",
-    "Py_nb_float", "Py_nb_floor_divide", "Py_nb_index", "Py_nb_inplace_add", "Py_nb_inplace_and",
-    "Py_nb_inplace_floor_divide", "Py_nb_inplace_lshift", "Py_nb_inplace_multiply",
-    "Py_nb_inplace_or", "Py_nb_inplace_power", "Py_nb_inplace_remainder", "Py_nb_inplace_rshift",
-    "Py_nb_inplace_subtract", "Py_nb_inplace_true_divide", "Py_nb_inplace_xor", "Py_nb_int",
-    "Py_nb_invert", "Py_nb_lshift", "Py_nb_multiply", "Py_nb_negative", "Py_nb_or",
-    "Py_nb_positive", "Py_nb_power", "Py_nb_remainder", "Py_nb_rshift", "Py_nb_subtract",
-    "Py_nb_true_divide", "Py_nb_xor", "Py_sq_ass_item", "Py_sq_concat", "Py_sq_contains",
-    "Py_sq_inplace_concat", "Py_sq_inplace_repeat", "Py_sq_item", "Py_sq_length", "Py_sq_repeat",
-    "Py_tp_alloc", "Py_tp_base", "Py_tp_bases", "Py_tp_call", "Py_tp_clear", "Py_tp_dealloc",
-    "Py_tp_del", "Py_tp_descr_get", "Py_tp_descr_set", "Py_tp_doc", "Py_tp_getattr",
-    "Py_tp_getattro", "Py_tp_hash", "Py_tp_init", "Py_tp_is_gc", "Py_tp_iter", "Py_tp_iternext",
-    "Py_tp_methods", "Py_tp_new", "Py_tp_repr", "Py_tp_richcompare", "Py_tp_setattr",
-    "Py_tp_setattro", "Py_tp_str", "Py_tp_traverse", "Py_tp_members", "Py_tp_getset",
-    "Py_tp_free", "Py_nb_matrix_multiply", "Py_nb_inplace_matrix_multiply", "Py_am_await",
-    "Py_am_aiter", "Py_am_anext", "Py_tp_finalize", "Py_am_send", "Py_tp_vectorcall",
-    "Py_tp_token", "Py_mod_create", "Py_mod_exec", "Py_mod_multiple_interpreters", "Py_mod_gil",
-    "Py_bf_getbuffer", "Py_bf_releasebuffer", "Py_mp_ass_subscript", "Py_mp_length",
-    "Py_slot_subslots", "Py_tp_slots", "Py_mod_slots", "Py_tp_name", "Py_tp_basicsize",
-    "Py_tp_extra_basicsize", "Py_tp_itemsize", "Py_tp_flags", "Py_mod_name", "Py_mod_doc",
-    "Py_mod_state_size", "Py_mod_methods", "Py_mod_state_traverse", "Py_mod_state_clear",
-    "Py_mod_state_free", "Py_tp_metaclass", "Py_tp_module", "Py_mod_abi", "Py_mod_token",
+    "Py_slot_end",
+    "Py_bf_getbuffer/Py_mod_create",
+    "Py_bf_releasebuffer/Py_mod_exec",
+    "Py_mp_ass_subscript/Py_mod_multiple_interpreters",
+    "Py_mp_length/Py_mod_gil",
+    "Py_mp_subscript",
+    "Py_nb_absolute",
+    "Py_nb_add",
+    "Py_nb_and",
+    "Py_nb_bool",
+    "Py_nb_divmod",
+    "Py_nb_float",
+    "Py_nb_floor_divide",
+    "Py_nb_index",
+    "Py_nb_inplace_add",
+    "Py_nb_inplace_and",
+    "Py_nb_inplace_floor_divide",
+    "Py_nb_inplace_lshift",
+    "Py_nb_inplace_multiply",
+    "Py_nb_inplace_or",
+    "Py_nb_inplace_power",
+    "Py_nb_inplace_remainder",
+    "Py_nb_inplace_rshift",
+    "Py_nb_inplace_subtract",
+    "Py_nb_inplace_true_divide",
+    "Py_nb_inplace_xor",
+    "Py_nb_int",
+    "Py_nb_invert",
+    "Py_nb_lshift",
+    "Py_nb_multiply",
+    "Py_nb_negative",
+    "Py_nb_or",
+    "Py_nb_positive",
+    "Py_nb_power",
+    "Py_nb_remainder",
+    "Py_nb_rshift",
+    "Py_nb_subtract",
+    "Py_nb_true_divide",
+    "Py_nb_xor",
+    "Py_sq_ass_item",
+    "Py_sq_concat",
+    "Py_sq_contains",
+    "Py_sq_inplace_concat",
+    "Py_sq_inplace_repeat",
+    "Py_sq_item",
+    "Py_sq_length",
+    "Py_sq_repeat",
+    "Py_tp_alloc",
+    "Py_tp_base",
+    "Py_tp_bases",
+    "Py_tp_call",
+    "Py_tp_clear",
+    "Py_tp_dealloc",
+    "Py_tp_del",
+    "Py_tp_descr_get",
+    "Py_tp_descr_set",
+    "Py_tp_doc",
+    "Py_tp_getattr",
+    "Py_tp_getattro",
+    "Py_tp_hash",
+    "Py_tp_init",
+    "Py_tp_is_gc",
+    "Py_tp_iter",
+    "Py_tp_iternext",
+    "Py_tp_methods",
+    "Py_tp_new",
+    "Py_tp_repr",
+    "Py_tp_richcompare",
+    "Py_tp_setattr",
+    "Py_tp_setattro",
+    "Py_tp_str",
+    "Py_tp_traverse",
+    "Py_tp_members",
+    "Py_tp_getset",
+    "Py_tp_free",
+    "Py_nb_matrix_multiply",
+    "Py_nb_inplace_matrix_multiply",
+    "Py_am_await",
+    "Py_am_aiter",
+    "Py_am_anext",
+    "Py_tp_finalize",
+    "Py_am_send",
+    "Py_tp_vectorcall",
+    "Py_tp_token",
+    "Py_mod_create",
+    "Py_mod_exec",
+    "Py_mod_multiple_interpreters",
+    "Py_mod_gil",
+    "Py_bf_getbuffer",
+    "Py_bf_releasebuffer",
+    "Py_mp_ass_subscript",
+    "Py_mp_length",
+    "Py_slot_subslots",
+    "Py_tp_slots",
+    "Py_mod_slots",
+    "Py_tp_name",
+    "Py_tp_basicsize",
+    "Py_tp_extra_basicsize",
+    "Py_tp_itemsize",
+    "Py_tp_flags",
+    "Py_mod_name",
+    "Py_mod_doc",
+    "Py_mod_state_size",
+    "Py_mod_methods",
+    "Py_mod_state_traverse",
+    "Py_mod_state_clear",
+    "Py_mod_state_free",
+    "Py_tp_metaclass",
+    "Py_tp_module",
+    "Py_mod_abi",
+    "Py_mod_token",
 ];
 
 /// `_PySlot_GetName`.
 fn slot_name(id: c_int) -> &'static str {
-    usize::try_from(id).ok().and_then(|index| SLOT_NAMES.get(index)).copied().unwrap_or("Py_slot_invalid")
+    usize::try_from(id)
+        .ok()
+        .and_then(|index| SLOT_NAMES.get(index))
+        .copied()
+        .unwrap_or("Py_slot_invalid")
 }
 
 /// `_PySlot_resolve_type_slot`: the 3.15 id of a type slot (the pre-3.15 limited-API ids 1…4
@@ -133,7 +230,8 @@ const fn dtype(id: c_int) -> Dtype {
     match id {
         Py_slot_end => Dtype::Void,
         Py_tp_base | Py_tp_bases | Py_tp_doc | Py_tp_methods | Py_tp_members | Py_tp_getset
-        | Py_tp_token | Py_slot_subslots | Py_tp_slots | Py_tp_name | Py_tp_metaclass | Py_tp_module => Dtype::Ptr,
+        | Py_tp_token | Py_slot_subslots | Py_tp_slots | Py_tp_name | Py_tp_metaclass
+        | Py_tp_module => Dtype::Ptr,
         Py_tp_basicsize | Py_tp_extra_basicsize | Py_tp_itemsize => Dtype::Size,
         Py_tp_flags => Dtype::Uint64,
         _ => Dtype::Func,
@@ -159,11 +257,12 @@ const fn suite_slot(id: c_int) -> bool {
 /// `_PySlot_get_duplicate_handling` for type slots.
 const fn duplicate_handling(id: c_int) -> Problem {
     match id {
-        Py_tp_alloc | Py_tp_base | Py_tp_bases | Py_tp_call | Py_tp_clear | Py_tp_dealloc | Py_tp_del
-        | Py_tp_descr_get | Py_tp_descr_set | Py_tp_getattr | Py_tp_getattro | Py_tp_hash | Py_tp_init
-        | Py_tp_is_gc | Py_tp_iter | Py_tp_iternext | Py_tp_methods | Py_tp_new | Py_tp_repr
-        | Py_tp_richcompare | Py_tp_setattr | Py_tp_setattro | Py_tp_str | Py_tp_traverse | Py_tp_getset
-        | Py_tp_free | Py_tp_finalize | Py_tp_vectorcall | Py_tp_token => Problem::Deprecated,
+        Py_tp_alloc | Py_tp_base | Py_tp_bases | Py_tp_call | Py_tp_clear | Py_tp_dealloc
+        | Py_tp_del | Py_tp_descr_get | Py_tp_descr_set | Py_tp_getattr | Py_tp_getattro
+        | Py_tp_hash | Py_tp_init | Py_tp_is_gc | Py_tp_iter | Py_tp_iternext | Py_tp_methods
+        | Py_tp_new | Py_tp_repr | Py_tp_richcompare | Py_tp_setattr | Py_tp_setattro
+        | Py_tp_str | Py_tp_traverse | Py_tp_getset | Py_tp_free | Py_tp_finalize
+        | Py_tp_vectorcall | Py_tp_token => Problem::Deprecated,
         _ if suite_slot(id) => Problem::Deprecated,
         _ => Problem::Reject,
     }
@@ -172,13 +271,21 @@ const fn duplicate_handling(id: c_int) -> Problem {
 /// `_PySlot_get_null_handling` for type slots.
 const fn null_handling(id: c_int) -> Problem {
     match id {
-        Py_slot_end | Py_tp_doc | Py_tp_token | Py_slot_subslots | Py_tp_slots | Py_tp_basicsize
-        | Py_tp_extra_basicsize | Py_tp_itemsize | Py_tp_flags => Problem::Allow,
-        Py_tp_alloc | Py_tp_base | Py_tp_bases | Py_tp_call | Py_tp_clear | Py_tp_dealloc | Py_tp_del
-        | Py_tp_descr_get | Py_tp_descr_set | Py_tp_getattr | Py_tp_getattro | Py_tp_hash | Py_tp_init
-        | Py_tp_is_gc | Py_tp_iter | Py_tp_iternext | Py_tp_methods | Py_tp_new | Py_tp_repr
-        | Py_tp_richcompare | Py_tp_setattr | Py_tp_setattro | Py_tp_str | Py_tp_traverse | Py_tp_getset
-        | Py_tp_free | Py_tp_finalize | Py_tp_vectorcall => Problem::Deprecated,
+        Py_slot_end
+        | Py_tp_doc
+        | Py_tp_token
+        | Py_slot_subslots
+        | Py_tp_slots
+        | Py_tp_basicsize
+        | Py_tp_extra_basicsize
+        | Py_tp_itemsize
+        | Py_tp_flags => Problem::Allow,
+        Py_tp_alloc | Py_tp_base | Py_tp_bases | Py_tp_call | Py_tp_clear | Py_tp_dealloc
+        | Py_tp_del | Py_tp_descr_get | Py_tp_descr_set | Py_tp_getattr | Py_tp_getattro
+        | Py_tp_hash | Py_tp_init | Py_tp_is_gc | Py_tp_iter | Py_tp_iternext | Py_tp_methods
+        | Py_tp_new | Py_tp_repr | Py_tp_richcompare | Py_tp_setattr | Py_tp_setattro
+        | Py_tp_str | Py_tp_traverse | Py_tp_getset | Py_tp_free | Py_tp_finalize
+        | Py_tp_vectorcall => Problem::Deprecated,
         _ if suite_slot(id) => Problem::Deprecated,
         _ => Problem::Reject,
     }
@@ -249,7 +356,11 @@ impl SlotReader {
 
     /// True when `id` was seen.
     fn saw(&self, id: c_int) -> bool {
-        usize::try_from(id).ok().and_then(|index| self.seen.get(index)).copied().unwrap_or(false)
+        usize::try_from(id)
+            .ok()
+            .and_then(|index| self.seen.get(index))
+            .copied()
+            .unwrap_or(false)
     }
 
     /// The next slot, `None` at the end.
@@ -266,11 +377,23 @@ impl SlotReader {
                 match level {
                     Level::Legacy(entry) => {
                         let pfunc = (*entry).pfunc;
-                        ((*entry).slot as u16, PySlot_INTPTR, pfunc, pfunc.addr() as u64, false)
+                        (
+                            (*entry).slot as u16,
+                            PySlot_INTPTR,
+                            pfunc,
+                            pfunc.addr() as u64,
+                            false,
+                        )
                     }
                     Level::Generic(entry) => {
                         let value = &(*entry).sl_value;
-                        ((*entry).sl_id, (*entry).sl_flags, value.sl_ptr, value.sl_uint64, true)
+                        (
+                            (*entry).sl_id,
+                            (*entry).sl_flags,
+                            value.sl_ptr,
+                            value.sl_uint64,
+                            true,
+                        )
                     }
                 }
             };
@@ -284,7 +407,10 @@ impl SlotReader {
             }
             if id == Py_slot_end {
                 if flags & PySlot_OPTIONAL != 0 {
-                    return Err(rt.raise(Exc::SystemError, format_args!("invalid flags for Py_slot_end: 0x{flags:x}")));
+                    return Err(rt.raise(
+                        Exc::SystemError,
+                        format_args!("invalid flags for Py_slot_end: 0x{flags:x}"),
+                    ));
                 }
                 self.levels.pop();
                 if self.levels.is_empty() {
@@ -301,7 +427,10 @@ impl SlotReader {
                 if self.levels.len() >= MAX_NESTING {
                     return Err(rt.raise(
                         Exc::SystemError,
-                        format_args!("{} (slot {orig}): too many levels of nested slots", slot_name(id)),
+                        format_args!(
+                            "{} (slot {orig}): too many levels of nested slots",
+                            slot_name(id)
+                        ),
                     ));
                 }
                 self.levels.push(if id == Py_slot_subslots {
@@ -311,37 +440,76 @@ impl SlotReader {
                 });
                 continue;
             }
-            let size = if flags & PySlot_INTPTR != 0 { ptr.addr() as isize } else { bits as i64 as isize };
-            let uint = if flags & PySlot_INTPTR != 0 { ptr.addr() as u64 } else { bits };
-            let slot = Slot { id, ptr, size, uint };
+            let size = if flags & PySlot_INTPTR != 0 {
+                ptr.addr() as isize
+            } else {
+                bits as i64 as isize
+            };
+            let uint = if flags & PySlot_INTPTR != 0 {
+                ptr.addr() as u64
+            } else {
+                bits
+            };
+            let slot = Slot {
+                id,
+                ptr,
+                size,
+                uint,
+            };
             self.advance();
             self.validate(rt, slot, flags, generic_level)?;
             if id == Py_tp_name && !ptr.is_null() {
                 // SAFETY: a type name is a NUL-terminated string.
-                self.name = Some(unsafe { CStr::from_ptr(ptr.cast()) }.to_string_lossy().into_owned());
+                self.name = Some(
+                    unsafe { CStr::from_ptr(ptr.cast()) }
+                        .to_string_lossy()
+                        .into_owned(),
+                );
             }
             return Ok(Some(slot));
         }
     }
 
     /// `handle_first_run`: static, NULL and duplicate rules.
-    fn validate(&mut self, rt: &mut Rt, slot: Slot, flags: u16, generic_level: bool) -> PyResult<()> {
+    fn validate(
+        &mut self,
+        rt: &mut Rt,
+        slot: Slot,
+        flags: u16,
+        generic_level: bool,
+    ) -> PyResult<()> {
         let id = slot.id;
         if must_be_static(id) && flags & PySlot_STATIC == 0 && generic_level {
-            return Err(rt.raise(Exc::SystemError, format_args!("{} requires PySlot_STATIC", slot_name(id))));
+            return Err(rt.raise(
+                Exc::SystemError,
+                format_args!("{} requires PySlot_STATIC", slot_name(id)),
+            ));
         }
         let nulls = null_handling(id);
-        if nulls != Problem::Allow && matches!(dtype(id), Dtype::Ptr | Dtype::Func) && slot.ptr.is_null() {
+        if nulls != Problem::Allow
+            && matches!(dtype(id), Dtype::Ptr | Dtype::Func)
+            && slot.ptr.is_null()
+        {
             if nulls == Problem::Reject {
-                return Err(rt.raise(Exc::SystemError, format_args!("NULL not allowed for slot {}", slot_name(id))));
+                return Err(rt.raise(
+                    Exc::SystemError,
+                    format_args!("NULL not allowed for slot {}", slot_name(id)),
+                ));
             }
             if !self.legacy_root {
-                rt.warn(Exc::DeprecationWarning, &format!("NULL value in slot {} is deprecated", slot_name(id)), 1)?;
+                rt.warn(
+                    Exc::DeprecationWarning,
+                    &format!("NULL value in slot {} is deprecated", slot_name(id)),
+                    1,
+                )?;
             }
         }
         let duplicates = duplicate_handling(id);
         if duplicates != Problem::Allow && self.saw(id) {
-            let name = self.name.as_deref().map_or_else(String::new, |name| format!(" {name}"));
+            let name = self
+                .name
+                .as_deref()
+                .map_or_else(String::new, |name| format!(" {name}"));
             if duplicates == Problem::Reject {
                 return Err(rt.raise(
                     Exc::SystemError,
@@ -349,11 +517,17 @@ impl SlotReader {
                 ));
             }
             if !self.legacy_root {
-                let message = format!("type{name} has multiple {} ({id}) slots. This is deprecated.", slot_name(id));
+                let message = format!(
+                    "type{name} has multiple {} ({id}) slots. This is deprecated.",
+                    slot_name(id)
+                );
                 rt.warn(Exc::DeprecationWarning, &message, 0)?;
             }
         }
-        if let Some(seen) = usize::try_from(id).ok().and_then(|index| self.seen.get_mut(index)) {
+        if let Some(seen) = usize::try_from(id)
+            .ok()
+            .and_then(|index| self.seen.get_mut(index))
+        {
             *seen = true;
         }
         Ok(())
@@ -364,11 +538,20 @@ impl SlotReader {
 fn bad_slot(rt: &mut Rt, kind: &str, id: u16) -> objects::Raised {
     let index = usize::from(id);
     if index < SLOT_NAMES.len() {
-        rt.raise(Exc::SystemError, format_args!("invalid {kind} slot {id} ({})", SLOT_NAMES[index]))
+        rt.raise(
+            Exc::SystemError,
+            format_args!("invalid {kind} slot {id} ({})", SLOT_NAMES[index]),
+        )
     } else if c_int::from(id) == Py_slot_invalid {
-        rt.raise(Exc::SystemError, format_args!("invalid slot (Py_slot_invalid, {id})"))
+        rt.raise(
+            Exc::SystemError,
+            format_args!("invalid slot (Py_slot_invalid, {id})"),
+        )
     } else {
-        rt.raise(Exc::SystemError, format_args!("unknown {kind} slot ID {id}"))
+        rt.raise(
+            Exc::SystemError,
+            format_args!("unknown {kind} slot ID {id}"),
+        )
     }
 }
 
@@ -486,7 +669,9 @@ unsafe fn field(tp: *mut PyTypeObject, id: c_int) -> Option<*mut *mut c_void> {
                 Some(null_mut())
             } else {
                 // SAFETY: a heap type object is a `PyHeapTypeObject`.
-                Some(unsafe { (&raw mut (*tp.cast::<PyHeapTypeObject>()).ht_token).cast::<*mut c_void>() })
+                Some(unsafe {
+                    (&raw mut (*tp.cast::<PyHeapTypeObject>()).ht_token).cast::<*mut c_void>()
+                })
             }
         }
         _ => None,
@@ -519,15 +704,29 @@ pub unsafe extern "C" fn PyType_GetSlot(tp: *mut PyTypeObject, slot: c_int) -> *
 ///
 /// # Safety
 /// `member` is null or a valid member definition.
-unsafe fn special_offset(rt: &mut Rt, member: *const PyMemberDef, data_offset: Py_ssize_t) -> PyResult<Py_ssize_t> {
+unsafe fn special_offset(
+    rt: &mut Rt,
+    member: *const PyMemberDef,
+    data_offset: Py_ssize_t,
+) -> PyResult<Py_ssize_t> {
     if member.is_null() {
         return Ok(0);
     }
     // SAFETY: valid member definition (caller contract).
-    let (kind, flags, offset, name) = unsafe { ((*member).r#type, (*member).flags, (*member).offset, CStr::from_ptr((*member).name)) };
+    let (kind, flags, offset, name) = unsafe {
+        (
+            (*member).r#type,
+            (*member).flags,
+            (*member).offset,
+            CStr::from_ptr((*member).name),
+        )
+    };
     let name = name.to_string_lossy();
     if kind != Py_T_PYSSIZET {
-        return Err(rt.raise(Exc::SystemError, format_args!("type of {name} must be Py_T_PYSSIZET")));
+        return Err(rt.raise(
+            Exc::SystemError,
+            format_args!("type of {name} must be Py_T_PYSSIZET"),
+        ));
     }
     if flags == Py_READONLY {
         return Ok(offset);
@@ -555,8 +754,14 @@ enum Source {
 /// # Safety
 /// After init; the description is valid; `metaclass`, `module` and `bases_in` are null or
 /// valid objects.
-#[expect(clippy::too_many_lines, reason = "CPython's type_from_slots_or_spec, step by step")]
-#[expect(clippy::used_underscore_binding, reason = "CPython's PyHeapTypeObject._ht_tpname")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "CPython's type_from_slots_or_spec, step by step"
+)]
+#[expect(
+    clippy::used_underscore_binding,
+    reason = "CPython's PyHeapTypeObject._ht_tpname"
+)]
 unsafe fn from_slots_or_spec(
     rt: &mut Rt,
     source: Source,
@@ -618,7 +823,11 @@ unsafe fn from_slots_or_spec(
             Py_tp_name => {
                 no_spec(rt)?;
                 // SAFETY: a type name is a NUL-terminated string.
-                name = Some(unsafe { CStr::from_ptr(slot.ptr.cast()) }.to_string_lossy().into_owned());
+                name = Some(
+                    unsafe { CStr::from_ptr(slot.ptr.cast()) }
+                        .to_string_lossy()
+                        .into_owned(),
+                );
             }
             Py_tp_metaclass => {
                 no_spec(rt)?;
@@ -645,7 +854,9 @@ unsafe fn from_slots_or_spec(
                 no_spec(rt)?;
                 extra_basicsize = slot.size;
                 if extra_basicsize <= 0 {
-                    return Err(rt.raise(Exc::SystemError, "Py_tp_extra_basicsize must be positive"));
+                    return Err(
+                        rt.raise(Exc::SystemError, "Py_tp_extra_basicsize must be positive")
+                    );
                 }
             }
             Py_tp_itemsize => {
@@ -667,7 +878,10 @@ unsafe fn from_slots_or_spec(
                         nmembers += 1;
                         if (*member).flags & Py_RELATIVE_OFFSET != 0 {
                             if (*member).offset < 0 {
-                                return Err(rt.raise(Exc::SystemError, "Member offset must not be negative"));
+                                return Err(rt.raise(
+                                    Exc::SystemError,
+                                    "Member offset must not be negative",
+                                ));
                             }
                             have_relative = true;
                             max_relative = max_relative.max((*member).offset);
@@ -712,28 +926,44 @@ unsafe fn from_slots_or_spec(
     let Some(name) = name else {
         return Err(rt.raise(
             Exc::SystemError,
-            if is_spec { "Type spec does not define the name field." } else { "Py_tp_name slot is required." },
+            if is_spec {
+                "Type spec does not define the name field."
+            } else {
+                "Py_tp_name slot is required."
+            },
         ));
     };
     if reader.saw(Py_tp_basicsize) && reader.saw(Py_tp_extra_basicsize) {
         return Err(rt.raise(
             Exc::SystemError,
-            format_args!("type {name}: Py_tp_basicsize and Py_tp_extra_basicsize are mutually exclusive"),
+            format_args!(
+                "type {name}: Py_tp_basicsize and Py_tp_extra_basicsize are mutually exclusive"
+            ),
         ));
     }
     if have_relative {
         if extra_basicsize == 0 {
-            return Err(rt.raise(Exc::SystemError, "With Py_RELATIVE_OFFSET, basicsize must be extended"));
+            return Err(rt.raise(
+                Exc::SystemError,
+                "With Py_RELATIVE_OFFSET, basicsize must be extended",
+            ));
         }
         if max_relative >= extra_basicsize {
-            return Err(rt.raise(Exc::SystemError, "Member offset out of range (0..extra_basicsize)"));
+            return Err(rt.raise(
+                Exc::SystemError,
+                "Member offset out of range (0..extra_basicsize)",
+            ));
         }
     }
     let short = string::from_str(rt, name_tail(&name))?;
     let tp_name = CString::new(name.as_str()).unwrap_or_default();
 
     // Bases (a tuple, or one base).
-    let bases_arg = if bases_in.is_null() { bases_slot } else { bases_in };
+    let bases_arg = if bases_in.is_null() {
+        bases_slot
+    } else {
+        bases_in
+    };
     let bases_value = if bases_arg.is_null() {
         let object = rt.ty(BuiltinType::Object).value(rt);
         tuple::from_slice(rt, &[object])?
@@ -745,7 +975,11 @@ unsafe fn from_slots_or_spec(
         };
         // SAFETY: as above.
         let value = unsafe { crate::mirror::value(rt, bases_arg) }?;
-        if is_tuple { value } else { tuple::from_slice(rt, &[value])? }
+        if is_tuple {
+            value
+        } else {
+            tuple::from_slice(rt, &[value])?
+        }
     };
     let Some(bases) = Gc::<Tuple>::downcast(bases_value) else {
         return Err(rt.raise(Exc::SystemError, "bases must be a tuple"));
@@ -784,19 +1018,33 @@ unsafe fn from_slots_or_spec(
         if let Some(new) = (*meta_tp).tp_new
             && Some(new as *const c_void) != type_new
         {
-            return Err(rt.raise(Exc::TypeError, "Metaclasses with custom tp_new are not supported."));
+            return Err(rt.raise(
+                Exc::TypeError,
+                "Metaclasses with custom tp_new are not supported.",
+            ));
         }
     }
 
     // Sizes and special offsets.
     // SAFETY: valid type objects.
-    let (base_basic, base_item, base_flags) = unsafe { ((*base_tp).tp_basicsize, (*base_tp).tp_itemsize, (*base_tp).tp_flags) };
+    let (base_basic, base_item, base_flags) = unsafe {
+        (
+            (*base_tp).tp_basicsize,
+            (*base_tp).tp_itemsize,
+            (*base_tp).tp_flags,
+        )
+    };
     let mut data_offset = basicsize;
     if extra_basicsize != 0 {
         data_offset = align_up(base_basic);
         basicsize = data_offset + align_up(extra_basicsize);
-        if base_item != 0 && (base_flags | flags as core::ffi::c_ulong) & Py_TPFLAGS_ITEMS_AT_END == 0 {
-            return Err(rt.raise(Exc::SystemError, "Cannot extend variable-size class without Py_TPFLAGS_ITEMS_AT_END."));
+        if base_item != 0
+            && (base_flags | flags as core::ffi::c_ulong) & Py_TPFLAGS_ITEMS_AT_END == 0
+        {
+            return Err(rt.raise(
+                Exc::SystemError,
+                "Cannot extend variable-size class without Py_TPFLAGS_ITEMS_AT_END.",
+            ));
         }
     }
     if basicsize == 0 {
@@ -916,12 +1164,22 @@ unsafe fn from_slots_or_spec(
 ///
 /// # Safety
 /// After init; `tp` is a filled, unbound spec-made heap type.
-unsafe fn finish_heap_type(rt: &mut Rt, tp: *mut PyTypeObject, name: &str, weaklist: Py_ssize_t, dictoffset: Py_ssize_t) -> PyResult<()> {
+unsafe fn finish_heap_type(
+    rt: &mut Rt,
+    tp: *mut PyTypeObject,
+    name: &str,
+    weaklist: Py_ssize_t,
+    dictoffset: Py_ssize_t,
+) -> PyResult<()> {
     // SAFETY: forwarded caller contract.
     unsafe {
         super::ready::ready(rt, tp)?;
-        let generic_alloc: unsafe extern "C" fn(*mut PyTypeObject, Py_ssize_t) -> *mut PyObject = PyType_GenericAlloc;
-        if (*tp).tp_alloc.is_some_and(|alloc| core::ptr::fn_addr_eq(alloc, generic_alloc)) {
+        let generic_alloc: unsafe extern "C" fn(*mut PyTypeObject, Py_ssize_t) -> *mut PyObject =
+            PyType_GenericAlloc;
+        if (*tp)
+            .tp_alloc
+            .is_some_and(|alloc| core::ptr::fn_addr_eq(alloc, generic_alloc))
+        {
             check_sizes(rt, tp)?;
         }
     }
@@ -995,13 +1253,19 @@ unsafe fn check_sizes(rt: &mut Rt, tp: *mut PyTypeObject) -> PyResult<()> {
         if (*tp).tp_weaklistoffset + pointer > max {
             return Err(rt.raise(
                 Exc::TypeError,
-                format_args!("weaklist offset {} is out of bounds for type '{name}' (tp_basicsize = {max})", (*tp).tp_weaklistoffset),
+                format_args!(
+                    "weaklist offset {} is out of bounds for type '{name}' (tp_basicsize = {max})",
+                    (*tp).tp_weaklistoffset
+                ),
             ));
         }
         if (*tp).tp_dictoffset + pointer > max {
             return Err(rt.raise(
                 Exc::TypeError,
-                format_args!("dict offset {} is out of bounds for type '{name}' (tp_basicsize = {max})", (*tp).tp_dictoffset),
+                format_args!(
+                    "dict offset {} is out of bounds for type '{name}' (tp_basicsize = {max})",
+                    (*tp).tp_dictoffset
+                ),
             ));
         }
         if (*tp).tp_vectorcall_offset + pointer > max {
@@ -1015,7 +1279,12 @@ unsafe fn check_sizes(rt: &mut Rt, tp: *mut PyTypeObject) -> PyResult<()> {
 }
 
 /// Shared exported body: runs [`from_slots_or_spec`] and returns its result or null.
-unsafe fn from_source(source: Source, metaclass: *mut PyTypeObject, module: *mut PyObject, bases: *mut PyObject) -> *mut PyObject {
+unsafe fn from_source(
+    source: Source,
+    metaclass: *mut PyTypeObject,
+    module: *mut PyObject,
+    bases: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded caller contract.
@@ -1043,7 +1312,11 @@ pub unsafe extern "C" fn PyType_FromMetaclass(
 /// # Safety
 /// As for [`PyType_FromMetaclass`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyType_FromModuleAndSpec(module: *mut PyObject, spec: *mut PyType_Spec, bases: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyType_FromModuleAndSpec(
+    module: *mut PyObject,
+    spec: *mut PyType_Spec,
+    bases: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     unsafe { from_source(Source::Spec(spec), null_mut(), module, bases) }
 }
@@ -1053,7 +1326,10 @@ pub unsafe extern "C" fn PyType_FromModuleAndSpec(module: *mut PyObject, spec: *
 /// # Safety
 /// As for [`PyType_FromMetaclass`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyType_FromSpecWithBases(spec: *mut PyType_Spec, bases: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyType_FromSpecWithBases(
+    spec: *mut PyType_Spec,
+    bases: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     unsafe { from_source(Source::Spec(spec), null_mut(), null_mut(), bases) }
 }
@@ -1106,12 +1382,18 @@ pub unsafe extern "C" fn PyType_GetModule(tp: *mut PyTypeObject) -> *mut PyObjec
     unsafe {
         let name = c_name(tp);
         if (*tp).tp_flags & Py_TPFLAGS_HEAPTYPE == 0 {
-            let _raised = rt.raise(Exc::TypeError, format_args!("PyType_GetModule: Type '{name}' is not a heap type"));
+            let _raised = rt.raise(
+                Exc::TypeError,
+                format_args!("PyType_GetModule: Type '{name}' is not a heap type"),
+            );
             return null_mut();
         }
         let module = heap_module(tp);
         if module.is_null() {
-            let _raised = rt.raise(Exc::TypeError, format_args!("PyType_GetModule: Type '{name}' has no associated module"));
+            let _raised = rt.raise(
+                Exc::TypeError,
+                format_args!("PyType_GetModule: Type '{name}' has no associated module"),
+            );
         }
         module
     }
@@ -1176,7 +1458,10 @@ unsafe fn module_token(module: *mut PyObject) -> *mut c_void {
 /// # Safety
 /// `tp` is a valid type object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyType_GetModuleByToken_DuringGC(tp: *mut PyTypeObject, token: *const c_void) -> *mut PyObject {
+pub unsafe extern "C" fn PyType_GetModuleByToken_DuringGC(
+    tp: *mut PyTypeObject,
+    token: *const c_void,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let had_exception = rt.is_pending();
@@ -1193,7 +1478,11 @@ pub unsafe extern "C" fn PyType_GetModuleByToken_DuringGC(tp: *mut PyTypeObject,
 }
 
 /// Shared body of the module-by-token lookups.
-unsafe fn module_by_token(rt: &mut Rt, tp: *mut PyTypeObject, token: *const c_void) -> PyResult<*mut PyObject> {
+unsafe fn module_by_token(
+    rt: &mut Rt,
+    tp: *mut PyTypeObject,
+    token: *const c_void,
+) -> PyResult<*mut PyObject> {
     // SAFETY: valid type objects (caller contract).
     unsafe {
         if (*tp).tp_flags & Py_TPFLAGS_HEAPTYPE == 0 {
@@ -1223,7 +1512,10 @@ unsafe fn module_by_token(rt: &mut Rt, tp: *mut PyTypeObject, token: *const c_vo
 /// # Safety
 /// `tp` is a valid type object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyType_GetModuleByDef(tp: *mut PyTypeObject, def: *mut PyModuleDef) -> *mut PyObject {
+pub unsafe extern "C" fn PyType_GetModuleByDef(
+    tp: *mut PyTypeObject,
+    def: *mut PyModuleDef,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     let module = unsafe { PyType_GetModuleByToken_DuringGC(tp, def.cast_const().cast()) };
     if module.is_null() {
@@ -1244,7 +1536,10 @@ pub unsafe extern "C" fn PyType_GetModuleByDef(tp: *mut PyTypeObject, def: *mut 
 /// # Safety
 /// `tp` is a valid type object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyType_GetModuleByToken(tp: *mut PyTypeObject, token: *const c_void) -> *mut PyObject {
+pub unsafe extern "C" fn PyType_GetModuleByToken(
+    tp: *mut PyTypeObject,
+    token: *const c_void,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     let module = unsafe { PyType_GetModuleByDef(tp, token.cast_mut().cast()) };
     if !module.is_null() {
@@ -1264,7 +1559,11 @@ pub unsafe extern "C" fn PyType_GetTypeDataSize(cls: *mut PyTypeObject) -> Py_ss
     // SAFETY: valid type objects (caller contract).
     unsafe {
         let base = (*cls).tp_base;
-        let base_size = if base.is_null() { 0 } else { (*base).tp_basicsize };
+        let base_size = if base.is_null() {
+            0
+        } else {
+            (*base).tp_basicsize
+        };
         ((*cls).tp_basicsize - align_up(base_size)).max(0)
     }
 }

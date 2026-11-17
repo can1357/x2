@@ -12,16 +12,16 @@ use core::ffi::{c_char, c_int};
 use core::ptr::null_mut;
 
 use abi::Value;
+use objects::descr::NativeFunction;
+use objects::dict::Dict;
 use objects::{
     BuiltinType, ErrArg, Exc, Gc, PyResult, Rt, Slot, TypeFlags, attribute, call, compare,
     container, dict, intern, list, number, repr, seqiter, typeops,
 };
-use objects::descr::NativeFunction;
-use objects::dict::Dict;
 
 use crate::ffi::{
-    PYGEN_ERROR, PYGEN_NEXT, PYGEN_RETURN, Py_TPFLAGS_DICT_SUBCLASS, PyAsyncMethods,
-    PyMappingMethods, PyObject, PySendResult, PySequenceMethods, PyTypeObject, Py_ssize_t,
+    PYGEN_ERROR, PYGEN_NEXT, PYGEN_RETURN, Py_TPFLAGS_DICT_SUBCLASS, Py_ssize_t, PyAsyncMethods,
+    PyMappingMethods, PyObject, PySendResult, PySequenceMethods, PyTypeObject,
 };
 use crate::object::{bad_internal_call, null_error, str_from_c, type_name};
 use crate::{CallScope, mirror, refcnt, statics};
@@ -167,7 +167,8 @@ pub unsafe extern "C" fn PyObject_LengthHint(o: *mut PyObject, default: Py_ssize
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid object (caller contract).
-    let result = unsafe { mirror::value(rt, o) }.and_then(|value| container::length_hint(rt, value, default));
+    let result = unsafe { mirror::value(rt, o) }
+        .and_then(|value| container::length_hint(rt, value, default));
     mirror::ret_ssize(result)
 }
 
@@ -192,7 +193,10 @@ unsafe fn sequence_key(key: *mut PyObject) -> SeqKey {
     let Ok(value) = (unsafe { mirror::value(rt, key) }) else {
         return SeqKey::Failed;
     };
-    if !(value.is_int_or_bool() || value.is_bigint() || rt.type_of(value).slot(Slot::Index).is_some()) {
+    if !(value.is_int_or_bool()
+        || value.is_bigint()
+        || rt.type_of(value).slot(Slot::Index).is_some())
+    {
         return SeqKey::NotIndex;
     }
     match number::index_isize(rt, value, Some(Exc::IndexError)) {
@@ -207,7 +211,14 @@ unsafe fn sequence_key(key: *mut PyObject) -> SeqKey {
 /// Exported-function contract; `key` is a valid object.
 unsafe fn key_type_error(key: *mut PyObject) -> objects::Raised {
     // SAFETY: exported-function contract and valid object.
-    unsafe { type_error(crate::rt(), key, "sequence index must be integer, not '", "'") }
+    unsafe {
+        type_error(
+            crate::rt(),
+            key,
+            "sequence index must be integer, not '",
+            "'",
+        )
+    }
 }
 
 /// `PyObject_SetItem`/`PyObject_DelItem` (`v` null) on an extension type through its own
@@ -268,7 +279,8 @@ pub unsafe extern "C" fn PyObject_GetItem(o: *mut PyObject, key: *mut PyObject) 
         return null_mut();
     }
     // SAFETY: valid objects (caller contract).
-    let result = unsafe { values(rt, o, key) }.and_then(|(object, key)| container::getitem(rt, object, key));
+    let result =
+        unsafe { values(rt, o, key) }.and_then(|(object, key)| container::getitem(rt, object, key));
     // SAFETY: exported-function contract.
     unsafe { mirror::ret(rt, result) }
 }
@@ -286,7 +298,12 @@ unsafe fn values(rt: &mut Rt, a: *mut PyObject, b: *mut PyObject) -> PyResult<(V
 ///
 /// # Safety
 /// Valid objects; after [`crate::init`].
-unsafe fn store_item(rt: &mut Rt, o: *mut PyObject, key: Value, value: *mut PyObject) -> PyResult<()> {
+unsafe fn store_item(
+    rt: &mut Rt,
+    o: *mut PyObject,
+    key: Value,
+    value: *mut PyObject,
+) -> PyResult<()> {
     // SAFETY: caller contract.
     let object = unsafe { mirror::value(rt, o) }?;
     if value.is_null() {
@@ -302,7 +319,11 @@ unsafe fn store_item(rt: &mut Rt, o: *mut PyObject, key: Value, value: *mut PyOb
 /// # Safety
 /// Exported-function contract; arguments null or valid objects.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_SetItem(o: *mut PyObject, key: *mut PyObject, v: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyObject_SetItem(
+    o: *mut PyObject,
+    key: *mut PyObject,
+    v: *mut PyObject,
+) -> c_int {
     if !o.is_null() && !key.is_null() && !v.is_null() {
         // SAFETY: valid object (caller contract).
         if unsafe { native(o) } {
@@ -319,7 +340,8 @@ pub unsafe extern "C" fn PyObject_SetItem(o: *mut PyObject, key: *mut PyObject, 
         return -1;
     }
     // SAFETY: valid objects (caller contract).
-    let result = unsafe { mirror::value(rt, key) }.and_then(|key| unsafe { store_item(rt, o, key, v) });
+    let result =
+        unsafe { mirror::value(rt, key) }.and_then(|key| unsafe { store_item(rt, o, key, v) });
     mirror::ret_int(result)
 }
 
@@ -345,7 +367,8 @@ pub unsafe extern "C" fn PyObject_DelItem(o: *mut PyObject, key: *mut PyObject) 
         return -1;
     }
     // SAFETY: valid objects (caller contract).
-    let result = unsafe { mirror::value(rt, key) }.and_then(|key| unsafe { store_item(rt, o, key, null_mut()) });
+    let result = unsafe { mirror::value(rt, key) }
+        .and_then(|key| unsafe { store_item(rt, o, key, null_mut()) });
     mirror::ret_int(result)
 }
 
@@ -362,7 +385,8 @@ pub unsafe extern "C" fn PyObject_DelItemString(o: *mut PyObject, key: *const c_
         return -1;
     }
     // SAFETY: valid C string and object (caller contract).
-    let result = unsafe { str_from_c(rt, key) }.and_then(|key| unsafe { store_item(rt, o, key, null_mut()) });
+    let result = unsafe { str_from_c(rt, key) }
+        .and_then(|key| unsafe { store_item(rt, o, key, null_mut()) });
     mirror::ret_int(result)
 }
 
@@ -371,7 +395,10 @@ pub unsafe extern "C" fn PyObject_DelItemString(o: *mut PyObject, key: *const c_
 /// # Safety
 /// Exported-function contract; `obj` valid, `format_spec` null or valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_Format(obj: *mut PyObject, format_spec: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyObject_Format(
+    obj: *mut PyObject,
+    format_spec: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid objects (caller contract).
@@ -384,7 +411,11 @@ pub unsafe extern "C" fn PyObject_Format(obj: *mut PyObject, format_spec: *mut P
 ///
 /// # Safety
 /// After [`crate::init`]; `obj` valid, `format_spec` null or valid.
-unsafe fn format_object(rt: &mut Rt, obj: *mut PyObject, format_spec: *mut PyObject) -> PyResult<Value> {
+unsafe fn format_object(
+    rt: &mut Rt,
+    obj: *mut PyObject,
+    format_spec: *mut PyObject,
+) -> PyResult<Value> {
     let spec = if format_spec.is_null() {
         rt.consts.empty_str
     } else {
@@ -393,7 +424,10 @@ unsafe fn format_object(rt: &mut Rt, obj: *mut PyObject, format_spec: *mut PyObj
         if !rt.has_type_flags(spec, TypeFlags::STR_SUBCLASS) {
             return Err(rt.raise(
                 Exc::SystemError,
-                format_args!("Format specifier must be a string, not {}", rt.type_name(spec)),
+                format_args!(
+                    "Format specifier must be a string, not {}",
+                    rt.type_name(spec)
+                ),
             ));
         }
         spec
@@ -412,7 +446,8 @@ pub unsafe extern "C" fn PyObject_IsInstance(inst: *mut PyObject, cls: *mut PyOb
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid objects (caller contract).
-    let result = unsafe { values(rt, inst, cls) }.and_then(|(inst, cls)| typeops::isinstance(rt, inst, cls));
+    let result =
+        unsafe { values(rt, inst, cls) }.and_then(|(inst, cls)| typeops::isinstance(rt, inst, cls));
     mirror::ret_bool(result)
 }
 
@@ -520,7 +555,10 @@ pub unsafe extern "C" fn PyObject_GetAIter(o: *mut PyObject) -> *mut PyObject {
         if rt.type_of(iterator).slot(Slot::ANext).is_none() {
             return Err(rt.raise(
                 Exc::TypeError,
-                format_args!("aiter() returned not an async iterator of type '{}'", rt.type_name(iterator)),
+                format_args!(
+                    "aiter() returned not an async iterator of type '{}'",
+                    rt.type_name(iterator)
+                ),
             ));
         }
         Ok(iterator)
@@ -577,7 +615,8 @@ unsafe fn iternext(iter: *mut PyObject, item: *mut *mut PyObject) -> c_int {
             // SAFETY: valid pointer.
             unsafe { *item = null_mut() };
             // SAFETY: exported-function contract; valid object.
-            let _raised = unsafe { type_error(crate::rt(), iter, "'", "' object is not an iterator") };
+            let _raised =
+                unsafe { type_error(crate::rt(), iter, "'", "' object is not an iterator") };
             return -1;
         };
         // SAFETY: the type's own slot.
@@ -626,13 +665,15 @@ pub unsafe extern "C" fn PyIter_NextItem(iter: *mut PyObject, item: *mut *mut Py
         // SAFETY: exported-function contract.
         let rt = unsafe { crate::rt() };
         // SAFETY: valid object.
-        let name = unsafe { mirror::value(rt, iter) }
-            .and_then(|value| {
-                let ty = rt.type_of(value);
-                typeops::fully_qualified_name(rt, ty)
-            });
+        let name = unsafe { mirror::value(rt, iter) }.and_then(|value| {
+            let ty = rt.type_of(value);
+            typeops::fully_qualified_name(rt, ty)
+        });
         if let Ok(name) = name {
-            let _raised = rt.raise(Exc::TypeError, format!("expected an iterator, got '{name}'"));
+            let _raised = rt.raise(
+                Exc::TypeError,
+                format!("expected an iterator, got '{name}'"),
+            );
         }
         return -1;
     }
@@ -671,7 +712,11 @@ fn stop_iteration_value(rt: &mut Rt) -> PyResult<Value> {
 ///
 /// # Safety
 /// After [`crate::init`]; `result` is a valid pointer.
-unsafe fn send_finish(rt: &mut Rt, step: PyResult<Option<Value>>, result: *mut *mut PyObject) -> PySendResult {
+unsafe fn send_finish(
+    rt: &mut Rt,
+    step: PyResult<Option<Value>>,
+    result: *mut *mut PyObject,
+) -> PySendResult {
     let (code, value) = match step {
         Ok(Some(value)) => (PYGEN_NEXT, Ok(value)),
         Ok(None) => (PYGEN_RETURN, Ok(Value::NONE)),
@@ -703,7 +748,11 @@ fn call_send(rt: &mut Rt, iterator: Value, arg: Value) -> PyResult<Value> {
 /// # Safety
 /// Exported-function contract; `iter` and `arg` valid, `result` a valid pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyIter_Send(iter: *mut PyObject, arg: *mut PyObject, result: *mut *mut PyObject) -> PySendResult {
+pub unsafe extern "C" fn PyIter_Send(
+    iter: *mut PyObject,
+    arg: *mut PyObject,
+    result: *mut *mut PyObject,
+) -> PySendResult {
     // SAFETY: valid object (caller contract).
     if unsafe { native(iter) } {
         // SAFETY: the type's own slot.
@@ -764,7 +813,8 @@ pub unsafe extern "C" fn PySeqIter_New(seq: *mut PyObject) -> *mut PyObject {
         return null_mut();
     }
     // SAFETY: valid object.
-    let result = unsafe { mirror::value(rt, seq) }.and_then(|value| seqiter::new_sequence_iterator(rt, value));
+    let result = unsafe { mirror::value(rt, seq) }
+        .and_then(|value| seqiter::new_sequence_iterator(rt, value));
     // SAFETY: exported-function contract.
     unsafe { mirror::ret(rt, result) }
 }
@@ -774,7 +824,10 @@ pub unsafe extern "C" fn PySeqIter_New(seq: *mut PyObject) -> *mut PyObject {
 /// # Safety
 /// Exported-function contract; both are valid objects.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyCallIter_New(callable: *mut PyObject, sentinel: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyCallIter_New(
+    callable: *mut PyObject,
+    sentinel: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid objects (caller contract).
@@ -789,7 +842,10 @@ pub unsafe extern "C" fn PyCallIter_New(callable: *mut PyObject, sentinel: *mut 
 /// # Safety
 /// Exported-function contract; both are valid objects.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Py_GenericAlias(origin: *mut PyObject, args: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn Py_GenericAlias(
+    origin: *mut PyObject,
+    args: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid objects (caller contract).
@@ -918,7 +974,11 @@ unsafe fn repeat(o: *mut PyObject, count: Py_ssize_t, inplace: bool) -> *mut PyO
             // SAFETY: as above.
             && let Some(m) = unsafe { sq(o) }
         {
-            let slot = if inplace { m.sq_inplace_repeat.or(m.sq_repeat) } else { m.sq_repeat };
+            let slot = if inplace {
+                m.sq_inplace_repeat.or(m.sq_repeat)
+            } else {
+                m.sq_repeat
+            };
             if let Some(slot) = slot {
                 // SAFETY: the type's own slot with a valid object.
                 return unsafe { slot(o, count) };
@@ -958,7 +1018,10 @@ pub unsafe extern "C" fn PySequence_Concat(s: *mut PyObject, o: *mut PyObject) -
 /// # Safety
 /// Exported-function contract; arguments null or valid objects.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PySequence_InPlaceConcat(s: *mut PyObject, o: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PySequence_InPlaceConcat(
+    s: *mut PyObject,
+    o: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     unsafe { concat(s, o, SeqOp::InPlaceConcat) }
 }
@@ -978,7 +1041,10 @@ pub unsafe extern "C" fn PySequence_Repeat(o: *mut PyObject, count: Py_ssize_t) 
 /// # Safety
 /// Exported-function contract; `o` null or valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PySequence_InPlaceRepeat(o: *mut PyObject, count: Py_ssize_t) -> *mut PyObject {
+pub unsafe extern "C" fn PySequence_InPlaceRepeat(
+    o: *mut PyObject,
+    count: Py_ssize_t,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     unsafe { repeat(o, count, true) }
 }
@@ -1085,7 +1151,11 @@ unsafe fn slice_object(rt: &mut Rt, start: Py_ssize_t, stop: Py_ssize_t) -> *mut
 /// # Safety
 /// Exported-function contract; `s` null or valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PySequence_GetSlice(s: *mut PyObject, i1: Py_ssize_t, i2: Py_ssize_t) -> *mut PyObject {
+pub unsafe extern "C" fn PySequence_GetSlice(
+    s: *mut PyObject,
+    i1: Py_ssize_t,
+    i2: Py_ssize_t,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if s.is_null() {
@@ -1139,7 +1209,11 @@ unsafe fn assign_item(s: *mut PyObject, i: Py_ssize_t, o: *mut PyObject, failure
                 return assign(s, index, o);
             }
             let rt = crate::rt();
-            let slot = if o.is_null() { Slot::DelItem } else { Slot::SetItem };
+            let slot = if o.is_null() {
+                Slot::DelItem
+            } else {
+                Slot::SetItem
+            };
             let result = mirror::value(rt, s)
                 .and_then(|value| sequence_index(rt, value, index, slot))
                 .and_then(|key| store_item(rt, s, key, o));
@@ -1160,7 +1234,11 @@ unsafe fn assign_item(s: *mut PyObject, i: Py_ssize_t, o: *mut PyObject, failure
 /// # Safety
 /// Exported-function contract; `s` null or valid, `o` null or valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PySequence_SetItem(s: *mut PyObject, i: Py_ssize_t, o: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PySequence_SetItem(
+    s: *mut PyObject,
+    i: Py_ssize_t,
+    o: *mut PyObject,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { assign_item(s, i, o, "' object does not support item assignment") }
 }
@@ -1179,7 +1257,13 @@ pub unsafe extern "C" fn PySequence_DelItem(s: *mut PyObject, i: Py_ssize_t) -> 
 ///
 /// # Safety
 /// Exported-function contract; `s` null or valid, `o` null or valid.
-unsafe fn assign_slice(s: *mut PyObject, i1: Py_ssize_t, i2: Py_ssize_t, o: *mut PyObject, failure: &str) -> c_int {
+unsafe fn assign_slice(
+    s: *mut PyObject,
+    i1: Py_ssize_t,
+    i2: Py_ssize_t,
+    o: *mut PyObject,
+    failure: &str,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if s.is_null() {
@@ -1216,7 +1300,12 @@ unsafe fn assign_slice(s: *mut PyObject, i1: Py_ssize_t, i2: Py_ssize_t, o: *mut
 /// # Safety
 /// Exported-function contract; `s` null or valid, `o` null or valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PySequence_SetSlice(s: *mut PyObject, i1: Py_ssize_t, i2: Py_ssize_t, o: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PySequence_SetSlice(
+    s: *mut PyObject,
+    i1: Py_ssize_t,
+    i2: Py_ssize_t,
+    o: *mut PyObject,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { assign_slice(s, i1, i2, o, "' object doesn't support slice assignment") }
 }
@@ -1226,9 +1315,21 @@ pub unsafe extern "C" fn PySequence_SetSlice(s: *mut PyObject, i1: Py_ssize_t, i
 /// # Safety
 /// Exported-function contract; `s` null or valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PySequence_DelSlice(s: *mut PyObject, i1: Py_ssize_t, i2: Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PySequence_DelSlice(
+    s: *mut PyObject,
+    i1: Py_ssize_t,
+    i2: Py_ssize_t,
+) -> c_int {
     // SAFETY: forwarded caller contract.
-    unsafe { assign_slice(s, i1, i2, null_mut(), "' object doesn't support slice deletion") }
+    unsafe {
+        assign_slice(
+            s,
+            i1,
+            i2,
+            null_mut(),
+            "' object doesn't support slice deletion",
+        )
+    }
 }
 
 /// A new list of the items of `iterable` (`list(iterable)`).
@@ -1415,7 +1516,8 @@ unsafe fn search(seq: *mut PyObject, obj: *mut PyObject, operation: Search) -> P
         return -1;
     }
     // SAFETY: valid objects (caller contract).
-    let result = unsafe { values(rt, seq, obj) }.and_then(|(seq, obj)| iter_search(rt, seq, obj, operation));
+    let result =
+        unsafe { values(rt, seq, obj) }.and_then(|(seq, obj)| iter_search(rt, seq, obj, operation));
     mirror::ret_ssize(result)
 }
 
@@ -1468,7 +1570,8 @@ pub unsafe extern "C" fn PySequence_Contains(seq: *mut PyObject, ob: *mut PyObje
         return -1;
     }
     // SAFETY: valid objects (caller contract).
-    let result = unsafe { values(rt, seq, ob) }.and_then(|(seq, ob)| container::contains(rt, seq, ob));
+    let result =
+        unsafe { values(rt, seq, ob) }.and_then(|(seq, ob)| container::contains(rt, seq, ob));
     mirror::ret_bool(result)
 }
 
@@ -1540,7 +1643,10 @@ pub unsafe extern "C" fn PyMapping_Length(o: *mut PyObject) -> Py_ssize_t {
 /// # Safety
 /// Exported-function contract; `o` null or valid, `key` null or a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyMapping_GetItemString(o: *mut PyObject, key: *const c_char) -> *mut PyObject {
+pub unsafe extern "C" fn PyMapping_GetItemString(
+    o: *mut PyObject,
+    key: *const c_char,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if key.is_null() || o.is_null() {
@@ -1573,7 +1679,11 @@ fn optional_item(rt: &mut Rt, object: Value, key: Value) -> PyResult<Option<Valu
 ///
 /// # Safety
 /// After [`crate::init`]; `result` is a valid pointer.
-unsafe fn store_optional(rt: &mut Rt, found: PyResult<Option<Value>>, result: *mut *mut PyObject) -> c_int {
+unsafe fn store_optional(
+    rt: &mut Rt,
+    found: PyResult<Option<Value>>,
+    result: *mut *mut PyObject,
+) -> c_int {
     let (object, rc) = match found {
         // SAFETY: forwarded caller contract.
         Ok(Some(value)) => match unsafe { mirror::new_ref(rt, value) } {
@@ -1602,7 +1712,8 @@ pub unsafe extern "C" fn PyMapping_GetOptionalItem(
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid objects (caller contract).
-    let found = unsafe { values(rt, obj, key) }.and_then(|(object, key)| optional_item(rt, object, key));
+    let found =
+        unsafe { values(rt, obj, key) }.and_then(|(object, key)| optional_item(rt, object, key));
     // SAFETY: valid pointer (caller contract).
     unsafe { store_optional(rt, found, result) }
 }
@@ -1638,7 +1749,11 @@ pub unsafe extern "C" fn PyMapping_GetOptionalItemString(
 /// # Safety
 /// Exported-function contract; `o`, `value` null or valid, `key` null or a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyMapping_SetItemString(o: *mut PyObject, key: *const c_char, value: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyMapping_SetItemString(
+    o: *mut PyObject,
+    key: *const c_char,
+    value: *mut PyObject,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if key.is_null() || o.is_null() || value.is_null() {
@@ -1646,7 +1761,8 @@ pub unsafe extern "C" fn PyMapping_SetItemString(o: *mut PyObject, key: *const c
         return -1;
     }
     // SAFETY: valid C string and objects (caller contract).
-    let result = unsafe { str_from_c(rt, key) }.and_then(|key| unsafe { store_item(rt, o, key, value) });
+    let result =
+        unsafe { str_from_c(rt, key) }.and_then(|key| unsafe { store_item(rt, o, key, value) });
     mirror::ret_int(result)
 }
 
@@ -1655,7 +1771,10 @@ pub unsafe extern "C" fn PyMapping_SetItemString(o: *mut PyObject, key: *const c
 /// # Safety
 /// Exported-function contract; both are valid objects.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyMapping_HasKeyWithError(obj: *mut PyObject, key: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyMapping_HasKeyWithError(
+    obj: *mut PyObject,
+    key: *mut PyObject,
+) -> c_int {
     let mut value = null_mut();
     // SAFETY: forwarded caller contract; `value` is a local.
     let rc = unsafe { PyMapping_GetOptionalItem(obj, key, &raw mut value) };
@@ -1669,7 +1788,10 @@ pub unsafe extern "C" fn PyMapping_HasKeyWithError(obj: *mut PyObject, key: *mut
 /// # Safety
 /// Exported-function contract; `obj` valid, `key` null or a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyMapping_HasKeyStringWithError(obj: *mut PyObject, key: *const c_char) -> c_int {
+pub unsafe extern "C" fn PyMapping_HasKeyStringWithError(
+    obj: *mut PyObject,
+    key: *const c_char,
+) -> c_int {
     let mut value = null_mut();
     // SAFETY: forwarded caller contract; `value` is a local.
     let rc = unsafe { PyMapping_GetOptionalItemString(obj, key, &raw mut value) };
@@ -1757,7 +1879,13 @@ fn method_output_as_list(rt: &mut Rt, object: Value, method: &'static str) -> Py
                 return Err(raised);
             }
             rt.clear_exception();
-            return Err(typeops::bad_result(rt, object, method, "an iterable", output));
+            return Err(typeops::bad_result(
+                rt,
+                object,
+                method,
+                "an iterable",
+                output,
+            ));
         }
     };
     list_of(rt, iterator)
@@ -1775,7 +1903,8 @@ unsafe fn mapping_list(o: *mut PyObject, method: &'static str) -> *mut PyObject 
         return null_mut();
     }
     // SAFETY: valid object (caller contract).
-    let result = unsafe { mirror::value(rt, o) }.and_then(|value| method_output_as_list(rt, value, method));
+    let result =
+        unsafe { mirror::value(rt, o) }.and_then(|value| method_output_as_list(rt, value, method));
     // SAFETY: exported-function contract.
     unsafe { mirror::ret(rt, result) }
 }

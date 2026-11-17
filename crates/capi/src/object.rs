@@ -12,17 +12,15 @@ use core::ptr::null_mut;
 use std::io::Write;
 
 use abi::Value;
-use objects::{
-    BuiltinType, ErrArg, Exc, Gc, Name, PyResult, Raised, RichOp, Rt, TypeFlags, attribute,
-    attrs, bytes, call, compare, container, dict, exceptions, hashing, int, intern, list, mro,
-    number, repr, slots, string, tuple,
-};
 use objects::dict::Dict;
 use objects::string::Str;
-
-use crate::ffi::{
-    Py_PRINT_RAW, Py_TPFLAGS_ITEMS_AT_END, PyObject, PyTypeObject, Py_hash_t,
+use objects::{
+    BuiltinType, ErrArg, Exc, Gc, Name, PyResult, Raised, RichOp, Rt, TypeFlags, attribute, attrs,
+    bytes, call, compare, container, dict, exceptions, hashing, int, intern, list, mro, number,
+    repr, slots, string, tuple,
 };
+
+use crate::ffi::{Py_PRINT_RAW, Py_TPFLAGS_ITEMS_AT_END, Py_hash_t, PyObject, PyTypeObject};
 use crate::{mirror, refcnt};
 
 /// CPython's `null_error()`: `SystemError("null argument to internal routine")`, unless an
@@ -147,7 +145,10 @@ pub unsafe extern "C" fn PyObject_GetAttr(v: *mut PyObject, name: *mut PyObject)
 /// # Safety
 /// Exported-function contract; `v` is a valid object, `name` a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_GetAttrString(v: *mut PyObject, name: *const c_char) -> *mut PyObject {
+pub unsafe extern "C" fn PyObject_GetAttrString(
+    v: *mut PyObject,
+    name: *const c_char,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if name.is_null() {
@@ -233,7 +234,12 @@ pub unsafe extern "C" fn PyObject_GetOptionalAttrString(
 ///
 /// # Safety
 /// After [`crate::init`]; `v` is a valid object, `value` null or valid.
-unsafe fn set_attr(rt: &mut Rt, v: *mut PyObject, name: Value, value: *mut PyObject) -> PyResult<()> {
+unsafe fn set_attr(
+    rt: &mut Rt,
+    v: *mut PyObject,
+    name: Value,
+    value: *mut PyObject,
+) -> PyResult<()> {
     // SAFETY: caller contract.
     let object = unsafe { mirror::value(rt, v) }?;
     if value.is_null() {
@@ -249,7 +255,11 @@ unsafe fn set_attr(rt: &mut Rt, v: *mut PyObject, name: Value, value: *mut PyObj
 /// # Safety
 /// Exported-function contract; `v`, `name` valid objects, `value` null or valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_SetAttr(v: *mut PyObject, name: *mut PyObject, value: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyObject_SetAttr(
+    v: *mut PyObject,
+    name: *mut PyObject,
+    value: *mut PyObject,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid objects (caller contract).
@@ -264,7 +274,11 @@ pub unsafe extern "C" fn PyObject_SetAttr(v: *mut PyObject, name: *mut PyObject,
 /// # Safety
 /// Exported-function contract; `v` valid, `name` a C string, `value` null or valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_SetAttrString(v: *mut PyObject, name: *const c_char, value: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyObject_SetAttrString(
+    v: *mut PyObject,
+    name: *const c_char,
+    value: *mut PyObject,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if name.is_null() {
@@ -272,7 +286,8 @@ pub unsafe extern "C" fn PyObject_SetAttrString(v: *mut PyObject, name: *const c
         return -1;
     }
     // SAFETY: valid C string and objects (caller contract).
-    let result = unsafe { name_from_c(rt, name) }.and_then(|name| unsafe { set_attr(rt, v, name, value) });
+    let result =
+        unsafe { name_from_c(rt, name) }.and_then(|name| unsafe { set_attr(rt, v, name, value) });
     mirror::ret_int(result)
 }
 
@@ -316,7 +331,10 @@ pub unsafe extern "C" fn PyObject_HasAttrWithError(v: *mut PyObject, name: *mut 
 /// # Safety
 /// Exported-function contract; `v` is a valid object, `name` a C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_HasAttrStringWithError(v: *mut PyObject, name: *const c_char) -> c_int {
+pub unsafe extern "C" fn PyObject_HasAttrStringWithError(
+    v: *mut PyObject,
+    name: *const c_char,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let found = if name.is_null() {
@@ -381,7 +399,10 @@ fn generic_missing(rt: &mut Rt, object: Value, name: Value) -> Raised {
     let text = Gc::<Str>::downcast(name).map_or_else(String::new, |text| text.to_string());
     let raised = rt.raise(
         Exc::AttributeError,
-        format_args!("'{}' object has no attribute '{text}'", rt.type_name(object)),
+        format_args!(
+            "'{}' object has no attribute '{text}'",
+            rt.type_name(object)
+        ),
     );
     let exception = rt.exception_value();
     exceptions::set_attribute_error_context(rt, exception, name, object);
@@ -390,14 +411,22 @@ fn generic_missing(rt: &mut Rt, object: Value, name: Value) -> Raised {
 
 /// `object.__getattribute__` with an optional explicit instance dict (`dict` replaces the
 /// object's own), CPython's `_PyObject_GenericGetAttrWithDict`; `Ok(None)` is a miss.
-fn generic_get(rt: &mut Rt, object: Value, name: Value, dict: Option<Gc<Dict>>) -> PyResult<Option<Value>> {
+fn generic_get(
+    rt: &mut Rt,
+    object: Value,
+    name: Value,
+    dict: Option<Gc<Dict>>,
+) -> PyResult<Option<Value>> {
     let Some(dict) = dict else {
         return attrs::generic_getattr(rt, object, name);
     };
     let Some(key) = Gc::<Str>::downcast(name) else {
         return Err(rt.raise(
             Exc::TypeError,
-            format_args!("attribute name must be string, not '{}'", rt.type_name(name)),
+            format_args!(
+                "attribute name must be string, not '{}'",
+                rt.type_name(name)
+            ),
         ));
     };
     let _ = string::hash(rt, key);
@@ -428,7 +457,10 @@ fn generic_get(rt: &mut Rt, object: Value, name: Value, dict: Option<Gc<Dict>>) 
 /// # Safety
 /// Exported-function contract; `v` and `name` are valid objects.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_GenericGetAttr(v: *mut PyObject, name: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyObject_GenericGetAttr(
+    v: *mut PyObject,
+    name: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     unsafe { generic_getattr_with_dict(v, name, null_mut(), 0) }
 }
@@ -493,7 +525,11 @@ unsafe fn generic_getattr_with_dict(
 /// # Safety
 /// Exported-function contract; `v` and `name` valid, `value` null or valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_GenericSetAttr(v: *mut PyObject, name: *mut PyObject, value: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyObject_GenericSetAttr(
+    v: *mut PyObject,
+    name: *mut PyObject,
+    value: *mut PyObject,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { generic_setattr_with_dict(v, name, value, null_mut()) }
 }
@@ -550,11 +586,20 @@ unsafe fn generic_setattr_with_dict(
 }
 
 /// The generic store into an explicit instance dict: a data descriptor on the type wins.
-fn generic_set_in(rt: &mut Rt, object: Value, name: Value, value: Option<Value>, target: Gc<Dict>) -> PyResult<()> {
+fn generic_set_in(
+    rt: &mut Rt,
+    object: Value,
+    name: Value,
+    value: Option<Value>,
+    target: Gc<Dict>,
+) -> PyResult<()> {
     let Some(key) = Gc::<Str>::downcast(name) else {
         return Err(rt.raise(
             Exc::TypeError,
-            format_args!("attribute name must be string, not '{}'", rt.type_name(name)),
+            format_args!(
+                "attribute name must be string, not '{}'",
+                rt.type_name(name)
+            ),
         ));
     };
     let _ = string::hash(rt, key);
@@ -612,13 +657,20 @@ const fn rich_op(op: c_int) -> Option<RichOp> {
 /// # Safety
 /// Exported-function contract; `v` and `w` are null or valid objects.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_RichCompare(v: *mut PyObject, w: *mut PyObject, op: c_int) -> *mut PyObject {
+pub unsafe extern "C" fn PyObject_RichCompare(
+    v: *mut PyObject,
+    w: *mut PyObject,
+    op: c_int,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if v.is_null() || w.is_null() {
         if !rt.is_pending() {
             // CPython 3.15.2's `PyErr_BadInternalCall()` in `PyObject_RichCompare`.
-            let _raised = rt.raise(Exc::SystemError, "Objects/object.c:1107: bad argument to internal function");
+            let _raised = rt.raise(
+                Exc::SystemError,
+                "Objects/object.c:1107: bad argument to internal function",
+            );
         }
         return null_mut();
     }
@@ -627,7 +679,8 @@ pub unsafe extern "C" fn PyObject_RichCompare(v: *mut PyObject, w: *mut PyObject
         return null_mut();
     };
     // SAFETY: valid objects (caller contract).
-    let result = unsafe { values2(rt, v, w) }.and_then(|(a, b)| compare::rich_compare(rt, a, b, op));
+    let result =
+        unsafe { values2(rt, v, w) }.and_then(|(a, b)| compare::rich_compare(rt, a, b, op));
     // SAFETY: exported-function contract.
     unsafe { mirror::ret(rt, result) }
 }
@@ -638,7 +691,11 @@ pub unsafe extern "C" fn PyObject_RichCompare(v: *mut PyObject, w: *mut PyObject
 /// # Safety
 /// Exported-function contract; `v` and `w` are null or valid objects.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_RichCompareBool(v: *mut PyObject, w: *mut PyObject, op: c_int) -> c_int {
+pub unsafe extern "C" fn PyObject_RichCompareBool(
+    v: *mut PyObject,
+    w: *mut PyObject,
+    op: c_int,
+) -> c_int {
     if v == w && !v.is_null() {
         match op {
             2 => return 1,
@@ -650,7 +707,10 @@ pub unsafe extern "C" fn PyObject_RichCompareBool(v: *mut PyObject, w: *mut PyOb
     let rt = unsafe { crate::rt() };
     if v.is_null() || w.is_null() {
         if !rt.is_pending() {
-            let _raised = rt.raise(Exc::SystemError, "Objects/object.c:1107: bad argument to internal function");
+            let _raised = rt.raise(
+                Exc::SystemError,
+                "Objects/object.c:1107: bad argument to internal function",
+            );
         }
         return -1;
     }
@@ -771,7 +831,10 @@ fn to_bytes(rt: &mut Rt, value: Value) -> PyResult<Value> {
         let owner = objects::typeops::fully_qualified_name(rt, ty)?;
         return Err(rt.raise(
             Exc::TypeError,
-            format_args!("{owner}.__bytes__() must return a bytes, not {}", rt.type_name(result)),
+            format_args!(
+                "{owner}.__bytes__() must return a bytes, not {}",
+                rt.type_name(result)
+            ),
         ));
     }
     let bytes_type = rt.ty(BuiltinType::Bytes).value(rt);
@@ -936,7 +999,11 @@ unsafe fn print_text(rt: &mut Rt, op: *mut PyObject, flags: c_int) -> PyResult<V
 /// # Safety
 /// Exported-function contract; `op` null or valid, `fp` a valid `FILE*`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_Print(op: *mut PyObject, fp: *mut libc::FILE, flags: c_int) -> c_int {
+pub unsafe extern "C" fn PyObject_Print(
+    op: *mut PyObject,
+    fp: *mut libc::FILE,
+    flags: c_int,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if rt.check_native_stack(" printing an object").is_err() {
@@ -986,8 +1053,12 @@ pub unsafe extern "C" fn PyObject_Dump(op: *mut PyObject) {
     let rt = unsafe { crate::rt() };
     // SAFETY: valid object (caller contract).
     let (count, tp) = unsafe { (refcnt::count(op), (*op).ob_type) };
-    // SAFETY: valid object.
-    let name = if tp.is_null() { String::from("NULL") } else { unsafe { type_name(op, usize::MAX) } };
+    let name = if tp.is_null() {
+        String::from("NULL")
+    } else {
+        // SAFETY: valid object with a type.
+        unsafe { type_name(op, usize::MAX) }
+    };
     let mut stderr = std::io::stderr().lock();
     let _ = write!(
         stderr,
@@ -1014,7 +1085,12 @@ fn as_c_int(rt: &mut Rt, value: Value) -> PyResult<c_int> {
     let exact = int::to_exact(rt, value)?;
     int::to_i64(exact)
         .and_then(|n| c_int::try_from(n).ok())
-        .ok_or_else(|| rt.raise(Exc::OverflowError, "Python int too large to convert to C int"))
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C int",
+            )
+        })
 }
 
 /// True for instances of `int` (subclasses and `bool` included).
@@ -1043,7 +1119,10 @@ fn file_descriptor(rt: &mut Rt, value: Value) -> PyResult<c_int> {
             let owner = objects::typeops::fully_qualified_name(rt, ty)?;
             return Err(rt.raise(
                 Exc::TypeError,
-                format_args!("{owner}.fileno() must return an int, not {}", rt.type_name(fd)),
+                format_args!(
+                    "{owner}.fileno() must return an int, not {}",
+                    rt.type_name(fd)
+                ),
             ));
         }
         as_c_int(rt, fd)?
@@ -1144,9 +1223,14 @@ unsafe fn type_data(obj: *mut PyObject, cls: *mut PyTypeObject) -> *mut c_void {
     // SAFETY: valid type (caller contract); its base is null or a valid type.
     let base_size = unsafe {
         let base = (*cls).tp_base;
-        if base.is_null() { 0 } else { (*base).tp_basicsize }
+        if base.is_null() {
+            0
+        } else {
+            (*base).tp_basicsize
+        }
     };
-    let offset = (base_size.max(0) as usize).next_multiple_of(crate::types::spec::MAX_ALIGN as usize);
+    let offset =
+        (base_size.max(0) as usize).next_multiple_of(crate::types::spec::MAX_ALIGN as usize);
     obj.cast::<u8>().wrapping_add(offset).cast()
 }
 
@@ -1156,7 +1240,10 @@ unsafe fn type_data(obj: *mut PyObject, cls: *mut PyTypeObject) -> *mut c_void {
 /// # Safety
 /// `obj` is an instance of `cls`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_GetTypeData(obj: *mut PyObject, cls: *mut PyTypeObject) -> *mut c_void {
+pub unsafe extern "C" fn PyObject_GetTypeData(
+    obj: *mut PyObject,
+    cls: *mut PyTypeObject,
+) -> *mut c_void {
     // SAFETY: forwarded caller contract.
     unsafe { type_data(obj, cls) }
 }
@@ -1166,7 +1253,10 @@ pub unsafe extern "C" fn PyObject_GetTypeData(obj: *mut PyObject, cls: *mut PyTy
 /// # Safety
 /// `obj` is an instance of `cls`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_GetTypeData_DuringGC(obj: *mut PyObject, cls: *mut PyTypeObject) -> *mut c_void {
+pub unsafe extern "C" fn PyObject_GetTypeData_DuringGC(
+    obj: *mut PyObject,
+    cls: *mut PyTypeObject,
+) -> *mut c_void {
     // SAFETY: forwarded caller contract.
     unsafe { type_data(obj, cls) }
 }

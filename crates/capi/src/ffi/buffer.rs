@@ -3,11 +3,12 @@
 #![expect(non_camel_case_types, reason = "CPython names")]
 #![expect(non_upper_case_globals, reason = "CPython names")]
 
+use super::object::{Py_ssize_t, PyObject};
 use core::ffi::{c_char, c_int, c_void};
-use super::object::{PyObject, Py_ssize_t};
 
 /// Buffer export slot: `f(self, view, flags)`.
-pub type getbufferproc = Option<unsafe extern "C" fn(*mut PyObject, *mut Py_buffer, c_int) -> c_int>;
+pub type getbufferproc =
+    Option<unsafe extern "C" fn(*mut PyObject, *mut Py_buffer, c_int) -> c_int>;
 
 /// Buffer release slot: `f(self, view)`.
 pub type releasebufferproc = Option<unsafe extern "C" fn(*mut PyObject, *mut Py_buffer)>;

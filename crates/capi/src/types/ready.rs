@@ -25,15 +25,13 @@ use super::{
     str_value, type_of_c,
 };
 use crate::ffi::{
-    METH_COEXIST, PyHeapTypeObject, PyObject, PyTypeObject, PyVarObject,
-    Py_TPFLAGS_BASE_EXC_SUBCLASS, Py_TPFLAGS_BASETYPE,
+    _Py_TPFLAGS_MATCH_SELF, METH_COEXIST, Py_TPFLAGS_BASE_EXC_SUBCLASS, Py_TPFLAGS_BASETYPE,
     Py_TPFLAGS_BYTES_SUBCLASS, Py_TPFLAGS_DICT_SUBCLASS, Py_TPFLAGS_DISALLOW_INSTANTIATION,
-    Py_TPFLAGS_HAVE_GC, Py_TPFLAGS_HEAPTYPE, Py_TPFLAGS_IMMUTABLETYPE,
-    Py_TPFLAGS_ITEMS_AT_END, Py_TPFLAGS_LIST_SUBCLASS, Py_TPFLAGS_LONG_SUBCLASS,
-    Py_TPFLAGS_MANAGED_DICT, Py_TPFLAGS_MANAGED_WEAKREF, Py_TPFLAGS_MAPPING,
-    Py_TPFLAGS_PREHEADER, Py_TPFLAGS_READY, Py_TPFLAGS_READYING, Py_TPFLAGS_SEQUENCE,
-    Py_TPFLAGS_TUPLE_SUBCLASS, Py_TPFLAGS_TYPE_SUBCLASS, Py_TPFLAGS_UNICODE_SUBCLASS,
-    _Py_TPFLAGS_MATCH_SELF,
+    Py_TPFLAGS_HAVE_GC, Py_TPFLAGS_HEAPTYPE, Py_TPFLAGS_IMMUTABLETYPE, Py_TPFLAGS_ITEMS_AT_END,
+    Py_TPFLAGS_LIST_SUBCLASS, Py_TPFLAGS_LONG_SUBCLASS, Py_TPFLAGS_MANAGED_DICT,
+    Py_TPFLAGS_MANAGED_WEAKREF, Py_TPFLAGS_MAPPING, Py_TPFLAGS_PREHEADER, Py_TPFLAGS_READY,
+    Py_TPFLAGS_READYING, Py_TPFLAGS_SEQUENCE, Py_TPFLAGS_TUPLE_SUBCLASS, Py_TPFLAGS_TYPE_SUBCLASS,
+    Py_TPFLAGS_UNICODE_SUBCLASS, PyHeapTypeObject, PyObject, PyTypeObject, PyVarObject,
 };
 use crate::mirror::{HEAD_TAG_OBJECT, MirrorFlags, MirrorKind};
 use crate::refcnt;
@@ -69,7 +67,9 @@ unsafe fn tuple_items(op: *mut PyObject) -> Vec<*mut PyObject> {
     // SAFETY: a tuple object keeps CPython's layout with materialized items (ADR 0053).
     unsafe {
         let count = super::size_of_ssize((*op.cast::<PyVarObject>()).ob_size);
-        let items = op.byte_add(core::mem::offset_of!(crate::tuple::PyTupleObject, ob_item)).cast::<*mut PyObject>();
+        let items = op
+            .byte_add(core::mem::offset_of!(crate::tuple::PyTupleObject, ob_item))
+            .cast::<*mut PyObject>();
         (0..count).map(|index| items.add(index).read()).collect()
     }
 }
@@ -91,7 +91,10 @@ unsafe fn set_new(tp: *mut PyTypeObject) -> NewRule {
     // SAFETY: valid type objects (caller contract).
     unsafe {
         let base = (*tp).tp_base;
-        if (*tp).tp_new.is_none() && base == object_type() && (*tp).tp_flags & Py_TPFLAGS_HEAPTYPE == 0 {
+        if (*tp).tp_new.is_none()
+            && base == object_type()
+            && (*tp).tp_flags & Py_TPFLAGS_HEAPTYPE == 0
+        {
             (*tp).tp_flags |= Py_TPFLAGS_DISALLOW_INSTANTIATION;
         }
         if (*tp).tp_flags & Py_TPFLAGS_DISALLOW_INSTANTIATION != 0 {
@@ -113,8 +116,16 @@ unsafe fn set_new(tp: *mut PyTypeObject) -> NewRule {
 ///
 /// # Safety
 /// After init; `tp` and `base` are valid type objects, `base` bound to `base_ty`.
-#[expect(clippy::used_underscore_items, reason = "CPython's _Py_TPFLAGS_MATCH_SELF")]
-unsafe fn inherit_special(rt: &Rt, tp: *mut PyTypeObject, base: *mut PyTypeObject, base_ty: Gc<Type>) {
+#[expect(
+    clippy::used_underscore_items,
+    reason = "CPython's _Py_TPFLAGS_MATCH_SELF"
+)]
+unsafe fn inherit_special(
+    rt: &Rt,
+    tp: *mut PyTypeObject,
+    base: *mut PyTypeObject,
+    base_ty: Gc<Type>,
+) {
     // SAFETY: valid type objects (caller contract).
     unsafe {
         if (*tp).tp_flags & Py_TPFLAGS_HAVE_GC == 0
@@ -154,7 +165,10 @@ unsafe fn inherit_special(rt: &Rt, tp: *mut PyTypeObject, base: *mut PyTypeObjec
             (BuiltinType::Dict, Py_TPFLAGS_DICT_SUBCLASS),
         ];
         let mut bits = 0;
-        if let Some(&(_, bit)) = checks.iter().find(|&&(builtin, _)| mro::is_subtype(base_ty, rt.ty(builtin))) {
+        if let Some(&(_, bit)) = checks
+            .iter()
+            .find(|&&(builtin, _)| mro::is_subtype(base_ty, rt.ty(builtin)))
+        {
             bits |= bit;
         }
         bits |= (*base).tp_flags & (_Py_TPFLAGS_MATCH_SELF | Py_TPFLAGS_ITEMS_AT_END);
@@ -175,7 +189,9 @@ unsafe fn preheader(rt: &mut Rt, tp: *mut PyTypeObject) -> PyResult<()> {
             if (*tp).tp_dictoffset > 0 || (*tp).tp_dictoffset < -1 {
                 return Err(rt.raise(
                     Exc::TypeError,
-                    format_args!("type {name} has the Py_TPFLAGS_MANAGED_DICT flag but tp_dictoffset is set"),
+                    format_args!(
+                        "type {name} has the Py_TPFLAGS_MANAGED_DICT flag but tp_dictoffset is set"
+                    ),
                 ));
             }
             if flags & Py_TPFLAGS_HAVE_GC == 0 {
@@ -214,10 +230,21 @@ unsafe fn preheader(rt: &mut Rt, tp: *mut PyTypeObject) -> PyResult<()> {
 /// # Safety
 /// `tp` is a valid type object after `inherit_special`/`preheader`; `best_tp` is `best`'s C
 /// type object.
-unsafe fn foreign_layout(rt: &Rt, tp: *mut PyTypeObject, best: Gc<Type>, best_tp: *mut PyTypeObject) -> InstanceLayout {
+unsafe fn foreign_layout(
+    rt: &Rt,
+    tp: *mut PyTypeObject,
+    best: Gc<Type>,
+    best_tp: *mut PyTypeObject,
+) -> InstanceLayout {
     // SAFETY: valid type objects (caller contract).
     let (basic, item, dict_offset, best_basic, best_item) = unsafe {
-        ((*tp).tp_basicsize, (*tp).tp_itemsize, (*tp).tp_dictoffset, (*best_tp).tp_basicsize, (*best_tp).tp_itemsize)
+        (
+            (*tp).tp_basicsize,
+            (*tp).tp_itemsize,
+            (*tp).tp_dictoffset,
+            (*best_tp).tp_basicsize,
+            (*best_tp).tp_itemsize,
+        )
     };
     let base_layout = best.layout();
     let over_object = best == rt.ty(BuiltinType::Object);
@@ -225,12 +252,15 @@ unsafe fn foreign_layout(rt: &Rt, tp: *mut PyTypeObject, best: Gc<Type>, best_tp
         if !over_object && basic == best_basic && item == best_item {
             base_layout
         } else {
-            let size = u32::try_from(basic).unwrap_or(u32::MAX).max(cobject::BARE_SIZE);
-            let (fields, dict_field) = if base_layout.kind == Some(ObjKind::CObject) && base_layout.has_dict() {
-                (base_layout.fields, base_layout.dict_field)
-            } else {
-                (0, InstanceLayout::NO_FIELD)
-            };
+            let size = u32::try_from(basic)
+                .unwrap_or(u32::MAX)
+                .max(cobject::BARE_SIZE);
+            let (fields, dict_field) =
+                if base_layout.kind == Some(ObjKind::CObject) && base_layout.has_dict() {
+                    (base_layout.fields, base_layout.dict_field)
+                } else {
+                    (0, InstanceLayout::NO_FIELD)
+                };
             cobject::layout(fields, dict_field, size)
         }
     } else {
@@ -246,7 +276,14 @@ unsafe fn foreign_layout(rt: &Rt, tp: *mut PyTypeObject, best: Gc<Type>, best_tp
 /// Inserts `value` under the C string `name` unless the namespace has it (`setdefault`), or
 /// unconditionally when `force`; `doc_pending` makes an x2-inserted `__doc__` yield to a C
 /// descriptor named `__doc__`, as CPython sets `__doc__` after the tables.
-fn put(rt: &mut Rt, ns: Gc<Dict>, key: Value, value: Value, force: bool, doc_pending: &mut bool) -> PyResult<()> {
+fn put(
+    rt: &mut Rt,
+    ns: Gc<Dict>,
+    key: Value,
+    value: Value,
+    force: bool,
+    doc_pending: &mut bool,
+) -> PyResult<()> {
     let is_doc = *doc_pending && key == rt.name(Name::Doc);
     if force || is_doc || dict::lookup(rt, ns, key)?.is_none() {
         if is_doc {
@@ -274,14 +311,27 @@ unsafe fn key_of(rt: &mut Rt, name: *const c_char) -> PyResult<Value> {
 ///
 /// # Safety
 /// After init; `tp` is a valid type object bound to `ty`, its tables sentinel-terminated.
-unsafe fn add_tables(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type>, ns: Gc<Dict>, doc_pending: &mut bool) -> PyResult<()> {
+unsafe fn add_tables(
+    rt: &mut Rt,
+    tp: *mut PyTypeObject,
+    ty: Gc<Type>,
+    ns: Gc<Dict>,
+    doc_pending: &mut bool,
+) -> PyResult<()> {
     // SAFETY: the tables are valid and sentinel-terminated (caller contract).
     unsafe {
         let mut method = (*tp).tp_methods;
         while !method.is_null() && !(*method).ml_name.is_null() {
             let key = key_of(rt, (*method).ml_name)?;
             let value = crate::descr::method_value(rt, ty, method)?;
-            put(rt, ns, key, value, (*method).ml_flags & METH_COEXIST != 0, doc_pending)?;
+            put(
+                rt,
+                ns,
+                key,
+                value,
+                (*method).ml_flags & METH_COEXIST != 0,
+                doc_pending,
+            )?;
             method = method.add(1);
         }
         let mut member = (*tp).tp_members;
@@ -318,13 +368,19 @@ pub(crate) unsafe fn ready(rt: &mut Rt, tp: *mut PyTypeObject) -> PyResult<()> {
             (*tp).tp_flags &= !Py_TPFLAGS_READY;
         }
         if (*tp).tp_flags & Py_TPFLAGS_READYING != 0 {
-            return Err(rt.raise(Exc::SystemError, format_args!("type {} is being readied", c_name(tp))));
+            return Err(rt.raise(
+                Exc::SystemError,
+                format_args!("type {} is being readied", c_name(tp)),
+            ));
         }
         let headed = crate::mirror::has_head(tp.cast());
         if headed {
             let head = crate::mirror::head(tp.cast());
             if (*head).tag != HEAD_TAG_OBJECT || (*head).kind != MirrorKind::Type {
-                return Err(rt.raise(Exc::SystemError, "PyType_Ready of an object that is not a type object"));
+                return Err(rt.raise(
+                    Exc::SystemError,
+                    "PyType_Ready of an object that is not a type object",
+                ));
             }
             if (*head).flags & (MirrorFlags::BOUND | MirrorFlags::IMMEDIATE) != 0 {
                 return Ok(());
@@ -435,7 +491,10 @@ unsafe fn ready_steps(rt: &mut Rt, tp: *mut PyTypeObject, headed: bool) -> PyRes
             crate::mirror::value(rt, (*tp).tp_dict)?
         };
         let Some(ns) = Gc::<Dict>::downcast(namespace_value) else {
-            return Err(rt.raise(Exc::TypeError, format_args!("type {name} has a tp_dict that is not a dict")));
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!("type {name} has a tp_dict that is not a dict"),
+            ));
         };
         let doc_key = rt.name(Name::Doc);
         let mut doc_pending = dict::lookup(rt, ns, doc_key)?.is_none();
@@ -446,7 +505,11 @@ unsafe fn ready_steps(rt: &mut Rt, tp: *mut PyTypeObject, headed: bool) -> PyRes
         };
         let heap_type = tp.cast::<PyHeapTypeObject>();
         let type_name = string::from_str(rt, &name)?;
-        let held_qualname = if heap && headed { (*heap_type).ht_qualname } else { null_mut() };
+        let held_qualname = if heap && headed {
+            (*heap_type).ht_qualname
+        } else {
+            null_mut()
+        };
         let qualname = if held_qualname.is_null() {
             string::from_str(rt, name_tail(&name))?
         } else {
@@ -478,11 +541,17 @@ unsafe fn ready_steps(rt: &mut Rt, tp: *mut PyTypeObject, headed: bool) -> PyRes
         if headed {
             crate::mirror::bind(rt, tp.cast(), ty_value);
         } else {
-            crate::state().bindings.insert(ty_value.addr(), NonNull::new_unchecked(tp.cast()));
+            crate::state()
+                .bindings
+                .insert(ty_value.addr(), NonNull::new_unchecked(tp.cast()));
             crate::add_root(ty_value);
         }
         // A spec-made type has its record (owning `tp_name`/`tp_doc`) already.
-        let origin = if headed { Origin::CHeap } else { Origin::CStatic };
+        let origin = if headed {
+            Origin::CHeap
+        } else {
+            Origin::CStatic
+        };
         let record = match super::record(tp) {
             Some(record) => record,
             None => attach_record(tp, origin),
@@ -569,7 +638,9 @@ unsafe fn ready_steps(rt: &mut Rt, tp: *mut PyTypeObject, headed: bool) -> PyRes
         slots_fwd::record_slot_gaps(rt, tp, ty)?;
         let gc = (*tp).tp_flags & Py_TPFLAGS_HAVE_GC != 0;
         let plain_free: unsafe extern "C" fn(*mut core::ffi::c_void) = PyObject_Free;
-        let free_is_plain = (*tp).tp_free.is_none_or(|free| core::ptr::fn_addr_eq(free, plain_free));
+        let free_is_plain = (*tp)
+            .tp_free
+            .is_none_or(|free| core::ptr::fn_addr_eq(free, plain_free));
         if gc && (*tp).tp_flags & Py_TPFLAGS_BASETYPE != 0 && free_is_plain {
             return Err(rt.raise(
                 Exc::TypeError,
@@ -596,7 +667,9 @@ unsafe fn ready_steps(rt: &mut Rt, tp: *mut PyTypeObject, headed: bool) -> PyRes
         if gc && (*tp).tp_traverse.is_none() {
             return Err(rt.raise(
                 Exc::SystemError,
-                format_args!("type {name} has the Py_TPFLAGS_HAVE_GC flag but has no traverse function"),
+                format_args!(
+                    "type {name} has the Py_TPFLAGS_HAVE_GC flag but has no traverse function"
+                ),
             ));
         }
         if (*tp).tp_flags & Py_TPFLAGS_MANAGED_DICT != 0 {
@@ -606,15 +679,21 @@ unsafe fn ready_steps(rt: &mut Rt, tp: *mut PyTypeObject, headed: bool) -> PyRes
                     format_args!("type {name} has the Py_TPFLAGS_MANAGED_DICT flag but tp_dictoffset is set to incompatible value"),
                 ));
             }
-        } else if (*tp).tp_dictoffset < size_of::<PyObject>() as isize && (*tp).tp_dictoffset + (*tp).tp_basicsize <= 0 {
-            return Err(rt.raise(Exc::SystemError, format_args!("type {name} has a tp_dictoffset that is too small")));
+        } else if (*tp).tp_dictoffset < size_of::<PyObject>() as isize
+            && (*tp).tp_dictoffset + (*tp).tp_basicsize <= 0
+        {
+            return Err(rt.raise(
+                Exc::SystemError,
+                format_args!("type {name} has a tp_dictoffset that is too small"),
+            ));
         }
 
         // A type left without tp_new cannot be called (CPython's type_call tests tp_new; x2
         // tests the flag, which subclasses do not inherit, as they do not inherit a NULL
         // tp_new once their own `__new__` lookup finds one).
         if (*tp).tp_new.is_none() {
-            ty.flags.set(ty.flags().union(objects::TypeFlags::DISALLOW_INSTANTIATION));
+            ty.flags
+                .set(ty.flags().union(objects::TypeFlags::DISALLOW_INSTANTIATION));
         }
         // The x2 slot table sees the filled namespace; the C type is ready.
         slots::type_modified(rt, ty, Change::Hierarchy)?;

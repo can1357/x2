@@ -8,7 +8,11 @@
 //! it. `m_free` runs when the mirror is released after the module died (`docs/contracts/capi.md`
 //! §10.3); `m_traverse` and `m_clear` are not called (cycles through C are not collected, E5).
 
-#![expect(non_upper_case_globals, clippy::used_underscore_items, reason = "CPython C API names")]
+#![expect(
+    non_upper_case_globals,
+    clippy::used_underscore_items,
+    reason = "CPython C API names"
+)]
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::ptr::null_mut;
@@ -25,19 +29,19 @@ use objects::{
 };
 use vm::module::Module;
 
+use crate::cfunction::PyCMethod_New;
 use crate::ffi::{
-    METH_CLASS, METH_STATIC, PYTHON_ABI_VERSION, PYTHON_API_VERSION, PY_VERSION_HEX,
-    Py_TPFLAGS_READY, PyABIInfo, PyABIInfo_FREETHREADED, PyABIInfo_GIL, PyABIInfo_INTERNAL,
-    PyABIInfo_STABLE, PyMethodDef, PyModuleDef, PyModuleDef_Slot, PyObject, PySlot, PySlot_INTPTR,
-    PySlot_OPTIONAL, PySlot_STATIC, PyTypeObject, PyVarObject, Py_mod_abi, Py_mod_create,
-    Py_mod_doc, Py_mod_exec, Py_mod_gil, Py_mod_methods, Py_mod_multiple_interpreters,
-    Py_mod_name, Py_mod_slots, Py_mod_state_clear, Py_mod_state_free, Py_mod_state_size,
-    Py_mod_state_traverse, Py_mod_token, Py_slot_subslots, Py_ssize_t, _Py_STATIC_IMMORTAL_INITIAL_REFCNT,
-    freefunc, inquiry, traverseproc,
+    _Py_STATIC_IMMORTAL_INITIAL_REFCNT, METH_CLASS, METH_STATIC, PY_VERSION_HEX,
+    PYTHON_ABI_VERSION, PYTHON_API_VERSION, Py_TPFLAGS_READY, Py_mod_abi, Py_mod_create,
+    Py_mod_doc, Py_mod_exec, Py_mod_gil, Py_mod_methods, Py_mod_multiple_interpreters, Py_mod_name,
+    Py_mod_slots, Py_mod_state_clear, Py_mod_state_free, Py_mod_state_size, Py_mod_state_traverse,
+    Py_mod_token, Py_slot_subslots, Py_ssize_t, PyABIInfo, PyABIInfo_FREETHREADED, PyABIInfo_GIL,
+    PyABIInfo_INTERNAL, PyABIInfo_STABLE, PyMethodDef, PyModuleDef, PyModuleDef_Slot, PyObject,
+    PySlot, PySlot_INTPTR, PySlot_OPTIONAL, PySlot_STATIC, PyTypeObject, PyVarObject, freefunc,
+    inquiry, traverseproc,
 };
 use crate::mirror::{self, KindOps, MirrorKind};
 use crate::pins::{PinKey, Role};
-use crate::cfunction::PyCMethod_New;
 use crate::unicode::{PyUnicode_AsUTF8, PyUnicode_FromString};
 use crate::{CallScope, refcnt};
 
@@ -117,7 +121,12 @@ pub struct ModuleState {
 impl ModuleState {
     /// The state of a freshly bound interpreter.
     pub const fn new() -> Self {
-        Self { by_index_root: None, audit_hooks: Vec::new(), previous_audit: None, audit_installed: false }
+        Self {
+            by_index_root: None,
+            audit_hooks: Vec::new(),
+            previous_audit: None,
+            audit_installed: false,
+        }
     }
 }
 
@@ -166,8 +175,13 @@ unsafe fn module_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<
 unsafe fn module_clear(rt: &mut Rt, op: *mut PyObject) {
     let module = op.cast::<PyModuleObject>();
     // SAFETY: `op` is a module mirror being released (KindOps contract).
-    let (free, size, state) =
-        unsafe { ((*module).md_state_free, (*module).md_state_size, (*module).md_state) };
+    let (free, size, state) = unsafe {
+        (
+            (*module).md_state_free,
+            (*module).md_state_size,
+            (*module).md_state,
+        )
+    };
     if let Some(free) = free
         && (size <= 0 || !state.is_null())
     {
@@ -446,7 +460,9 @@ unsafe fn module_def(m: *mut PyObject) -> *mut PyModuleDef {
     // SAFETY: `m` is null or a valid object.
     match unsafe { module_object(m) } {
         // SAFETY: a module struct.
-        Some(object) if unsafe { (*object).md_token_is_def } => unsafe { (*object).md_token.cast() },
+        Some(object) if unsafe { (*object).md_token_is_def } => unsafe {
+            (*object).md_token.cast()
+        },
         _ => null_mut(),
     }
 }
@@ -502,7 +518,8 @@ unsafe fn module_dict(rt: &mut Rt, op: *mut PyObject) -> *mut PyObject {
         Ok(namespace) => {
             let namespace = namespace.value(rt);
             // SAFETY: `op` is a valid owner.
-            let dict = unsafe { mirror::borrow_in(rt, op, PinKey::Role(Role::ModuleDict), namespace) };
+            let dict =
+                unsafe { mirror::borrow_in(rt, op, PinKey::Role(Role::ModuleDict), namespace) };
             // SAFETY: as above.
             if let Some(object) = unsafe { module_object(op) } {
                 // SAFETY: as above.
@@ -554,7 +571,12 @@ pub unsafe extern "C" fn PyModule_GetNameObject(m: *mut PyObject) -> *mut PyObje
 }
 
 /// The UTF-8 text of `value` pinned on `owner` under `key`, valid while the owner holds it.
-unsafe fn pinned_utf8(rt: &mut Rt, owner: *mut PyObject, key: PinKey, value: Value) -> *const c_char {
+unsafe fn pinned_utf8(
+    rt: &mut Rt,
+    owner: *mut PyObject,
+    key: PinKey,
+    value: Value,
+) -> *const c_char {
     // SAFETY: `owner` is a valid object (caller contract).
     let op = unsafe { mirror::borrow_in(rt, owner, key, value) };
     if op.is_null() {
@@ -718,7 +740,10 @@ pub unsafe extern "C" fn PyModule_GetToken(m: *mut PyObject, result: *mut *mut c
 
 /// `PyModule_GetToken_DuringGC`: as `PyModule_GetToken` without raising.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyModule_GetToken_DuringGC(m: *mut PyObject, result: *mut *mut c_void) -> c_int {
+pub unsafe extern "C" fn PyModule_GetToken_DuringGC(
+    m: *mut PyObject,
+    result: *mut *mut c_void,
+) -> c_int {
     // SAFETY: `result` is writable; `m` is null or a valid object.
     unsafe {
         *result = null_mut();
@@ -767,7 +792,10 @@ unsafe fn check_api_version(rt: &mut Rt, name: *const c_char, version: c_int) ->
 
 /// `PyModule_Create2`: a single-phase module from `module` (new reference).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyModule_Create2(module: *mut PyModuleDef, module_api_version: c_int) -> *mut PyObject {
+pub unsafe extern "C" fn PyModule_Create2(
+    module: *mut PyModuleDef,
+    module_api_version: c_int,
+) -> *mut PyObject {
     // SAFETY: forwarded contract (the import machinery is always initialized in x2).
     unsafe { _PyModule_CreateInitialized(module, module_api_version) }
 }
@@ -851,30 +879,117 @@ pub unsafe extern "C" fn _PyModule_CreateInitialized(
 
 /// `_PySlot_names`.
 const SLOT_NAMES: [&str; 111] = [
-    "Py_slot_end", "Py_bf_getbuffer/Py_mod_create", "Py_bf_releasebuffer/Py_mod_exec",
-    "Py_mp_ass_subscript/Py_mod_multiple_interpreters", "Py_mp_length/Py_mod_gil",
-    "Py_mp_subscript", "Py_nb_absolute", "Py_nb_add", "Py_nb_and", "Py_nb_bool", "Py_nb_divmod",
-    "Py_nb_float", "Py_nb_floor_divide", "Py_nb_index", "Py_nb_inplace_add", "Py_nb_inplace_and",
-    "Py_nb_inplace_floor_divide", "Py_nb_inplace_lshift", "Py_nb_inplace_multiply",
-    "Py_nb_inplace_or", "Py_nb_inplace_power", "Py_nb_inplace_remainder", "Py_nb_inplace_rshift",
-    "Py_nb_inplace_subtract", "Py_nb_inplace_true_divide", "Py_nb_inplace_xor", "Py_nb_int",
-    "Py_nb_invert", "Py_nb_lshift", "Py_nb_multiply", "Py_nb_negative", "Py_nb_or",
-    "Py_nb_positive", "Py_nb_power", "Py_nb_remainder", "Py_nb_rshift", "Py_nb_subtract",
-    "Py_nb_true_divide", "Py_nb_xor", "Py_sq_ass_item", "Py_sq_concat", "Py_sq_contains",
-    "Py_sq_inplace_concat", "Py_sq_inplace_repeat", "Py_sq_item", "Py_sq_length", "Py_sq_repeat",
-    "Py_tp_alloc", "Py_tp_base", "Py_tp_bases", "Py_tp_call", "Py_tp_clear", "Py_tp_dealloc",
-    "Py_tp_del", "Py_tp_descr_get", "Py_tp_descr_set", "Py_tp_doc", "Py_tp_getattr",
-    "Py_tp_getattro", "Py_tp_hash", "Py_tp_init", "Py_tp_is_gc", "Py_tp_iter", "Py_tp_iternext",
-    "Py_tp_methods", "Py_tp_new", "Py_tp_repr", "Py_tp_richcompare", "Py_tp_setattr",
-    "Py_tp_setattro", "Py_tp_str", "Py_tp_traverse", "Py_tp_members", "Py_tp_getset",
-    "Py_tp_free", "Py_nb_matrix_multiply", "Py_nb_inplace_matrix_multiply", "Py_am_await",
-    "Py_am_aiter", "Py_am_anext", "Py_tp_finalize", "Py_am_send", "Py_tp_vectorcall",
-    "Py_tp_token", "Py_mod_create", "Py_mod_exec", "Py_mod_multiple_interpreters", "Py_mod_gil",
-    "Py_bf_getbuffer", "Py_bf_releasebuffer", "Py_mp_ass_subscript", "Py_mp_length",
-    "Py_slot_subslots", "Py_tp_slots", "Py_mod_slots", "Py_tp_name", "Py_tp_basicsize",
-    "Py_tp_extra_basicsize", "Py_tp_itemsize", "Py_tp_flags", "Py_mod_name", "Py_mod_doc",
-    "Py_mod_state_size", "Py_mod_methods", "Py_mod_state_traverse", "Py_mod_state_clear",
-    "Py_mod_state_free", "Py_tp_metaclass", "Py_tp_module", "Py_mod_abi", "Py_mod_token",
+    "Py_slot_end",
+    "Py_bf_getbuffer/Py_mod_create",
+    "Py_bf_releasebuffer/Py_mod_exec",
+    "Py_mp_ass_subscript/Py_mod_multiple_interpreters",
+    "Py_mp_length/Py_mod_gil",
+    "Py_mp_subscript",
+    "Py_nb_absolute",
+    "Py_nb_add",
+    "Py_nb_and",
+    "Py_nb_bool",
+    "Py_nb_divmod",
+    "Py_nb_float",
+    "Py_nb_floor_divide",
+    "Py_nb_index",
+    "Py_nb_inplace_add",
+    "Py_nb_inplace_and",
+    "Py_nb_inplace_floor_divide",
+    "Py_nb_inplace_lshift",
+    "Py_nb_inplace_multiply",
+    "Py_nb_inplace_or",
+    "Py_nb_inplace_power",
+    "Py_nb_inplace_remainder",
+    "Py_nb_inplace_rshift",
+    "Py_nb_inplace_subtract",
+    "Py_nb_inplace_true_divide",
+    "Py_nb_inplace_xor",
+    "Py_nb_int",
+    "Py_nb_invert",
+    "Py_nb_lshift",
+    "Py_nb_multiply",
+    "Py_nb_negative",
+    "Py_nb_or",
+    "Py_nb_positive",
+    "Py_nb_power",
+    "Py_nb_remainder",
+    "Py_nb_rshift",
+    "Py_nb_subtract",
+    "Py_nb_true_divide",
+    "Py_nb_xor",
+    "Py_sq_ass_item",
+    "Py_sq_concat",
+    "Py_sq_contains",
+    "Py_sq_inplace_concat",
+    "Py_sq_inplace_repeat",
+    "Py_sq_item",
+    "Py_sq_length",
+    "Py_sq_repeat",
+    "Py_tp_alloc",
+    "Py_tp_base",
+    "Py_tp_bases",
+    "Py_tp_call",
+    "Py_tp_clear",
+    "Py_tp_dealloc",
+    "Py_tp_del",
+    "Py_tp_descr_get",
+    "Py_tp_descr_set",
+    "Py_tp_doc",
+    "Py_tp_getattr",
+    "Py_tp_getattro",
+    "Py_tp_hash",
+    "Py_tp_init",
+    "Py_tp_is_gc",
+    "Py_tp_iter",
+    "Py_tp_iternext",
+    "Py_tp_methods",
+    "Py_tp_new",
+    "Py_tp_repr",
+    "Py_tp_richcompare",
+    "Py_tp_setattr",
+    "Py_tp_setattro",
+    "Py_tp_str",
+    "Py_tp_traverse",
+    "Py_tp_members",
+    "Py_tp_getset",
+    "Py_tp_free",
+    "Py_nb_matrix_multiply",
+    "Py_nb_inplace_matrix_multiply",
+    "Py_am_await",
+    "Py_am_aiter",
+    "Py_am_anext",
+    "Py_tp_finalize",
+    "Py_am_send",
+    "Py_tp_vectorcall",
+    "Py_tp_token",
+    "Py_mod_create",
+    "Py_mod_exec",
+    "Py_mod_multiple_interpreters",
+    "Py_mod_gil",
+    "Py_bf_getbuffer",
+    "Py_bf_releasebuffer",
+    "Py_mp_ass_subscript",
+    "Py_mp_length",
+    "Py_slot_subslots",
+    "Py_tp_slots",
+    "Py_mod_slots",
+    "Py_tp_name",
+    "Py_tp_basicsize",
+    "Py_tp_extra_basicsize",
+    "Py_tp_itemsize",
+    "Py_tp_flags",
+    "Py_mod_name",
+    "Py_mod_doc",
+    "Py_mod_state_size",
+    "Py_mod_methods",
+    "Py_mod_state_traverse",
+    "Py_mod_state_clear",
+    "Py_mod_state_free",
+    "Py_tp_metaclass",
+    "Py_tp_module",
+    "Py_mod_abi",
+    "Py_mod_token",
 ];
 
 /// `Py_slot_invalid`.
@@ -892,7 +1007,10 @@ fn slot_name(slot: u16) -> &'static str {
     if slot == SLOT_INVALID {
         "Py_slot_invalid"
     } else {
-        SLOT_NAMES.get(usize::from(slot)).copied().unwrap_or("<unknown_slot>")
+        SLOT_NAMES
+            .get(usize::from(slot))
+            .copied()
+            .unwrap_or("<unknown_slot>")
     }
 }
 
@@ -1010,11 +1128,19 @@ impl SlotIter {
                 match kind {
                     SlotStruct::Generic => {
                         let entry = &*ptr.cast::<PySlot>();
-                        Slot { id: entry.sl_id, flags: entry.sl_flags, value: entry.sl_value.sl_ptr }
+                        Slot {
+                            id: entry.sl_id,
+                            flags: entry.sl_flags,
+                            value: entry.sl_value.sl_ptr,
+                        }
                     }
                     SlotStruct::Legacy => {
                         let entry = &*ptr.cast::<PyModuleDef_Slot>();
-                        Slot { id: id(entry.slot), flags: PySlot_INTPTR, value: entry.value }
+                        Slot {
+                            id: id(entry.slot),
+                            flags: PySlot_INTPTR,
+                            value: entry.value,
+                        }
                     }
                 }
             };
@@ -1026,7 +1152,10 @@ impl SlotIter {
                     continue;
                 }
                 let message = if usize::from(original) < SLOT_NAMES.len() {
-                    format!("invalid module slot {original} ({})", SLOT_NAMES[usize::from(original)])
+                    format!(
+                        "invalid module slot {original} ({})",
+                        SLOT_NAMES[usize::from(original)]
+                    )
                 } else if original == SLOT_INVALID {
                     format!("invalid slot (Py_slot_invalid, {original})")
                 } else {
@@ -1117,10 +1246,17 @@ impl SlotIter {
             }
         }
         if matches!(duplicate_handling(slot.id), Problem::Reject) && self.saw(slot.id) {
-            let name = self.name.as_deref().map_or_else(String::new, |name| format!(" {name}"));
+            let name = self
+                .name
+                .as_deref()
+                .map_or_else(String::new, |name| format!(" {name}"));
             return Err(rt.raise(
                 Exc::SystemError,
-                format!("module{name} has multiple {} ({}) slots", slot_name(slot.id), slot.id),
+                format!(
+                    "module{name} has multiple {} ({}) slots",
+                    slot_name(slot.id),
+                    slot.id
+                ),
             ));
         }
         self.seen[usize::from(slot.id / 32)] |= 1 << (slot.id % 32);
@@ -1133,7 +1269,10 @@ impl SlotIter {
 
 /// `PyABIInfo_Check`: 0 when `info` fits this runtime, else -1 with `ImportError`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyABIInfo_Check(info: *mut PyABIInfo, module_name: *const c_char) -> c_int {
+pub unsafe extern "C" fn PyABIInfo_Check(
+    info: *mut PyABIInfo,
+    module_name: *const c_char,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: `info` is null or valid; the name is null or NUL-terminated.
@@ -1169,13 +1308,18 @@ unsafe fn abi_problem(info: *mut PyABIInfo) -> Option<String> {
     let major = (info.abi_version >> 24) & 0xff;
     let minor = (info.abi_version >> 16) & 0xff;
     if info.flags & PyABIInfo_INTERNAL != 0 && info.abi_version != 0 && info.abi_version != hex {
-        return Some(format!("incompatible internal ABI (0x{:x} != 0x{hex:x})", info.abi_version));
+        return Some(format!(
+            "incompatible internal ABI (0x{:x} != 0x{hex:x})",
+            info.abi_version
+        ));
     }
     const XY_MASK: u32 = 0xffff_0000;
     if info.flags & PyABIInfo_STABLE != 0 {
         if info.abi_version != 0 {
             if info.abi_version & XY_MASK > hex & XY_MASK {
-                return Some(format!("incompatible future stable ABI version ({major}.{minor})"));
+                return Some(format!(
+                    "incompatible future stable ABI version ({major}.{minor})"
+                ));
             }
             if info.abi_version < 0x0302_0000 {
                 return Some(format!("invalid stable ABI version ({major}.{minor})"));
@@ -1274,7 +1418,11 @@ unsafe fn from_slots_and_spec(
         SlotIter::new(slots.cast(), SlotStruct::Generic)
     } else {
         // SAFETY: a valid definition.
-        SlotIter::new(unsafe { (*original_def).m_slots }.cast_const().cast(), SlotStruct::Legacy)
+        let legacy = unsafe { (*original_def).m_slots };
+        SlotIter::new(
+            legacy.cast_const().cast(),
+            SlotStruct::Legacy,
+        )
     };
     iter.name = Some(name_text.clone());
     let mut def_like = if original_def.is_null() {
@@ -1397,7 +1545,9 @@ unsafe fn from_slots_and_spec(
     if def_like.size < 0 {
         return Err(rt.raise(
             Exc::SystemError,
-            format!("module {name_text}: m_size may not be negative for multi-phase initialization"),
+            format!(
+                "module {name_text}: m_size may not be negative for multi-phase initialization"
+            ),
         ));
     }
     let m = match create {
@@ -1411,7 +1561,9 @@ unsafe fn from_slots_and_spec(
                 if !rt.is_pending() {
                     let _ = rt.raise(
                         Exc::SystemError,
-                        format!("creation of module {name_text} failed without setting an exception"),
+                        format!(
+                            "creation of module {name_text} failed without setting an exception"
+                        ),
                     );
                 }
                 return Err(rt.raised());
@@ -1420,7 +1572,9 @@ unsafe fn from_slots_and_spec(
                 // SAFETY: the create function's new reference.
                 unsafe { refcnt::decref(created) };
                 return Err(raise_from_cause(rt, Exc::SystemError, |_| {
-                    Ok(format!("creation of module {name_text} raised unreported exception"))
+                    Ok(format!(
+                        "creation of module {name_text} raised unreported exception"
+                    ))
                 }));
             }
             created
@@ -1429,7 +1583,18 @@ unsafe fn from_slots_and_spec(
         None => unsafe { new_module(rt, name_value) }?,
     };
     // SAFETY: `m` is a valid object we own.
-    let finished = unsafe { finish_module(rt, m, &iter, def_like, original_def, token, exec, name_value) };
+    let finished = unsafe {
+        finish_module(
+            rt,
+            m,
+            &iter,
+            def_like,
+            original_def,
+            token,
+            exec,
+            name_value,
+        )
+    };
     if finished.is_err() {
         // SAFETY: our reference.
         unsafe { refcnt::decref(m) };
@@ -1464,7 +1629,11 @@ unsafe fn finish_module(
             (*object).md_exec = exec;
         }
     } else {
-        if def_like.size > 0 || def_like.traverse.is_some() || def_like.clear.is_some() || def_like.free.is_some() {
+        if def_like.size > 0
+            || def_like.traverse.is_some()
+            || def_like.clear.is_some()
+            || def_like.free.is_some()
+        {
             return Err(rt.raise(
                 Exc::SystemError,
                 format!("module {name_text} is not a module object, but requests module state"),
@@ -1481,7 +1650,9 @@ unsafe fn finish_module(
         if !token.is_null() {
             return Err(rt.raise(
                 Exc::SystemError,
-                format!("module {name_text} specifies a token, but did not create a ModuleType instance"),
+                format!(
+                    "module {name_text} specifies a token, but did not create a ModuleType instance"
+                ),
             ));
         }
     }
@@ -1542,11 +1713,17 @@ pub unsafe extern "C" fn PyModule_FromDefAndSpec2(
 
 /// `PyModule_FromSlotsAndSpec`: a module from a PEP 793 slot array and a spec (new reference).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyModule_FromSlotsAndSpec(slots: *const PySlot, spec: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyModule_FromSlotsAndSpec(
+    slots: *const PySlot,
+    spec: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if slots.is_null() {
-        let _ = rt.raise(Exc::SystemError, "PyModule_FromSlotsAndSpec called with NULL slots");
+        let _ = rt.raise(
+            Exc::SystemError,
+            "PyModule_FromSlotsAndSpec called with NULL slots",
+        );
         return null_mut();
     }
     // SAFETY: a valid slot array and spec.
@@ -1620,7 +1797,12 @@ pub unsafe extern "C" fn PyModule_Exec(module: *mut PyObject) -> c_int {
     };
     // SAFETY: a module struct.
     let (exec, def) = unsafe {
-        ((*object).md_exec, (*object).md_token_is_def.then(|| (*object).md_token.cast::<PyModuleDef>()))
+        (
+            (*object).md_exec,
+            (*object)
+                .md_token_is_def
+                .then(|| (*object).md_token.cast::<PyModuleDef>()),
+        )
     };
     if let Some(exec) = exec {
         // SAFETY: the module's exec function.
@@ -1673,7 +1855,11 @@ pub unsafe extern "C" fn PyModule_ExecDef(module: *mut PyObject, def: *mut PyMod
 // Adding to modules (`Python/modsupport.c`).
 
 /// `_add_methods_to_object`: one builtin function per definition, bound to `module`.
-unsafe fn add_methods(module: *mut PyObject, name: *mut PyObject, functions: *mut PyMethodDef) -> c_int {
+unsafe fn add_methods(
+    module: *mut PyObject,
+    name: *mut PyObject,
+    functions: *mut PyMethodDef,
+) -> c_int {
     let mut def = functions;
     loop {
         // SAFETY: a sentinel-terminated method table (C API contract).
@@ -1717,7 +1903,10 @@ unsafe fn add_methods(module: *mut PyObject, name: *mut PyObject, functions: *mu
 
 /// `PyModule_AddFunctions`: adds the functions of a sentinel-terminated table; 0 or -1.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyModule_AddFunctions(m: *mut PyObject, functions: *mut PyMethodDef) -> c_int {
+pub unsafe extern "C" fn PyModule_AddFunctions(
+    m: *mut PyObject,
+    functions: *mut PyMethodDef,
+) -> c_int {
     // SAFETY: exported-function contract.
     let name = unsafe { PyModule_GetNameObject(m) };
     if name.is_null() {
@@ -1747,7 +1936,12 @@ pub unsafe extern "C" fn PyModule_SetDocString(m: *mut PyObject, doc: *const c_c
 }
 
 /// `module.__dict__[name] = value` with CPython's `PyModule_AddObjectRef` checks.
-unsafe fn add_value(rt: &mut Rt, m: *mut PyObject, name: *const c_char, value: Value) -> PyResult<()> {
+unsafe fn add_value(
+    rt: &mut Rt,
+    m: *mut PyObject,
+    name: *const c_char,
+    value: Value,
+) -> PyResult<()> {
     // SAFETY: forwarded caller contract.
     if !unsafe { is_module(rt, m) } {
         return Err(rt.raise(
@@ -1768,12 +1962,19 @@ unsafe fn add_value(rt: &mut Rt, m: *mut PyObject, name: *const c_char, value: V
 
 /// `PyModule_AddObjectRef`: `module.name = value` (borrowed); 0 or -1.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyModule_AddObjectRef(mod_: *mut PyObject, name: *const c_char, value: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyModule_AddObjectRef(
+    mod_: *mut PyObject,
+    name: *const c_char,
+    value: *mut PyObject,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: `mod_` is null or a valid object.
     if !unsafe { is_module(rt, mod_) } {
-        let _ = rt.raise(Exc::TypeError, "PyModule_AddObjectRef() first argument must be a module");
+        let _ = rt.raise(
+            Exc::TypeError,
+            "PyModule_AddObjectRef() first argument must be a module",
+        );
         return -1;
     }
     if value.is_null() {
@@ -1795,7 +1996,11 @@ pub unsafe extern "C" fn PyModule_AddObjectRef(mod_: *mut PyObject, name: *const
 
 /// `PyModule_Add`: as `PyModule_AddObjectRef`, stealing `value` (also on failure).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyModule_Add(mod_: *mut PyObject, name: *const c_char, value: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyModule_Add(
+    mod_: *mut PyObject,
+    name: *const c_char,
+    value: *mut PyObject,
+) -> c_int {
     // SAFETY: forwarded contract.
     let status = unsafe { PyModule_AddObjectRef(mod_, name, value) };
     if !value.is_null() {
@@ -1807,7 +2012,11 @@ pub unsafe extern "C" fn PyModule_Add(mod_: *mut PyObject, name: *const c_char, 
 
 /// `PyModule_AddObject`: as `PyModule_AddObjectRef`, stealing `value` only on success.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyModule_AddObject(mod_: *mut PyObject, name: *const c_char, value: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyModule_AddObject(
+    mod_: *mut PyObject,
+    name: *const c_char,
+    value: *mut PyObject,
+) -> c_int {
     // SAFETY: forwarded contract.
     let status = unsafe { PyModule_AddObjectRef(mod_, name, value) };
     if status == 0 {
@@ -1819,7 +2028,11 @@ pub unsafe extern "C" fn PyModule_AddObject(mod_: *mut PyObject, name: *const c_
 
 /// `PyModule_AddIntConstant`: `module.name = int(value)`; 0 or -1.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyModule_AddIntConstant(m: *mut PyObject, name: *const c_char, value: core::ffi::c_long) -> c_int {
+pub unsafe extern "C" fn PyModule_AddIntConstant(
+    m: *mut PyObject,
+    name: *const c_char,
+    value: core::ffi::c_long,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = int::from_i64(rt, value).and_then(|value| {
@@ -1831,7 +2044,11 @@ pub unsafe extern "C" fn PyModule_AddIntConstant(m: *mut PyObject, name: *const 
 
 /// `PyModule_AddStringConstant`: `module.name = str(value)` (UTF-8); 0 or -1.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyModule_AddStringConstant(m: *mut PyObject, name: *const c_char, value: *const c_char) -> c_int {
+pub unsafe extern "C" fn PyModule_AddStringConstant(
+    m: *mut PyObject,
+    name: *const c_char,
+    value: *const c_char,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: `value` is NUL-terminated.
@@ -1844,7 +2061,10 @@ pub unsafe extern "C" fn PyModule_AddStringConstant(m: *mut PyObject, name: *con
 
 /// `PyModule_AddType`: readies `type` if needed and adds it under its short name; 0 or -1.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyModule_AddType(module: *mut PyObject, type_: *mut PyTypeObject) -> c_int {
+pub unsafe extern "C" fn PyModule_AddType(
+    module: *mut PyObject,
+    type_: *mut PyTypeObject,
+) -> c_int {
     // SAFETY: `type_` is a valid type object.
     unsafe {
         if (*type_).tp_flags & Py_TPFLAGS_READY == 0 && PyType_Ready(type_) < 0 {
@@ -1852,7 +2072,10 @@ pub unsafe extern "C" fn PyModule_AddType(module: *mut PyObject, type_: *mut PyT
         }
         let full = (*type_).tp_name;
         let bytes = c_bytes(full);
-        let short = bytes.iter().rposition(|&byte| byte == b'.').map_or(full, |dot| full.add(dot + 1));
+        let short = bytes
+            .iter()
+            .rposition(|&byte| byte == b'.')
+            .map_or(full, |dot| full.add(dot + 1));
         PyModule_AddObjectRef(module, short, type_.cast())
     }
 }
@@ -1865,7 +2088,11 @@ unsafe fn by_index_list(rt: &mut Rt, create: bool) -> PyResult<Option<Gc<List>>>
     // SAFETY: after init (caller contract).
     let state = unsafe { crate::state() };
     if let Some(root) = state.modules.by_index_root
-        && let Some(list) = state.roots.get(root).copied().and_then(Gc::<List>::downcast)
+        && let Some(list) = state
+            .roots
+            .get(root)
+            .copied()
+            .and_then(Gc::<List>::downcast)
     {
         return Ok(Some(list));
     }
@@ -1915,7 +2142,11 @@ unsafe fn by_index_get(rt: &mut Rt, index: Py_ssize_t) -> PyResult<Option<Value>
 ///
 /// # Safety
 /// After [`crate::init`]; `def` is null or the module's valid definition.
-pub unsafe fn record_single_phase(rt: &mut Rt, module: Value, def: *mut PyModuleDef) -> PyResult<()> {
+pub unsafe fn record_single_phase(
+    rt: &mut Rt,
+    module: Value,
+    def: *mut PyModuleDef,
+) -> PyResult<()> {
     if def.is_null() {
         return Ok(());
     }
@@ -1966,14 +2197,19 @@ pub unsafe extern "C" fn PyState_AddModule(module: *mut PyObject, def: *mut PyMo
     // SAFETY: as above.
     let (slots, index) = unsafe { ((*def).m_slots, (*def).m_base.m_index) };
     if !slots.is_null() {
-        let _ = rt.raise(Exc::SystemError, "PyState_AddModule called on module with slots");
+        let _ = rt.raise(
+            Exc::SystemError,
+            "PyState_AddModule called on module with slots",
+        );
         return -1;
     }
     // SAFETY: as above.
     let result = unsafe { mirror::value(rt, module) }.and_then(|value| {
         // SAFETY: after init.
         if unsafe { by_index_get(rt, index) }? == Some(value) {
-            crate::fatal(&format!("PyState_AddModule: module {module:p} already added"));
+            crate::fatal(&format!(
+                "PyState_AddModule: module {module:p} already added"
+            ));
         }
         // SAFETY: after init.
         unsafe { by_index_set(rt, index, value) }
@@ -1989,7 +2225,10 @@ pub unsafe extern "C" fn PyState_RemoveModule(def: *mut PyModuleDef) -> c_int {
     // SAFETY: as above.
     let (slots, index) = unsafe { ((*def).m_slots, (*def).m_base.m_index) };
     if !slots.is_null() {
-        let _ = rt.raise(Exc::SystemError, "PyState_RemoveModule called on module with slots");
+        let _ = rt.raise(
+            Exc::SystemError,
+            "PyState_RemoveModule called on module with slots",
+        );
         return -1;
     }
     if index <= 0 {
@@ -1998,7 +2237,9 @@ pub unsafe extern "C" fn PyState_RemoveModule(def: *mut PyModuleDef) -> c_int {
     // SAFETY: after init.
     let table = match unsafe { by_index_list(rt, false) } {
         Ok(Some(table)) => table,
-        Ok(None) => crate::fatal("_modules_by_index_clear_one: Interpreters module-list not accessible."),
+        Ok(None) => {
+            crate::fatal("_modules_by_index_clear_one: Interpreters module-list not accessible.")
+        }
         Err(_) => return -1,
     };
     if usize::try_from(index).is_ok_and(|index| index >= list::len(table)) {
@@ -2027,17 +2268,47 @@ mod tests {
 
     #[test]
     fn abi_info_checks_match_cpython() {
-        let mut ok = PyABIInfo { abiinfo_major_version: 1, abiinfo_minor_version: 0, flags: PyABIInfo_GIL, build_version: 0, abi_version: 0x030f_0000 };
+        let mut ok = PyABIInfo {
+            abiinfo_major_version: 1,
+            abiinfo_minor_version: 0,
+            flags: PyABIInfo_GIL,
+            build_version: 0,
+            abi_version: 0x030f_0000,
+        };
         // SAFETY: valid infos.
         unsafe {
             assert_eq!(abi_problem(&raw mut ok), None);
-            let mut future = PyABIInfo { flags: PyABIInfo_STABLE | PyABIInfo_GIL, abi_version: 0x0400_0000, ..ok };
-            assert_eq!(abi_problem(&raw mut future).as_deref(), Some("incompatible future stable ABI version (4.0)"));
-            let mut minor = PyABIInfo { abi_version: 0x030e_0000, ..ok };
-            assert_eq!(abi_problem(&raw mut minor).as_deref(), Some("incompatible ABI version (3.14)"));
-            let mut ft = PyABIInfo { flags: PyABIInfo_FREETHREADED, abi_version: 0, ..ok };
-            assert_eq!(abi_problem(&raw mut ft).as_deref(), Some("only compatible with free-threaded CPython"));
-            let mut zero = PyABIInfo { abiinfo_major_version: 0, flags: PyABIInfo_FREETHREADED, ..ok };
+            let mut future = PyABIInfo {
+                flags: PyABIInfo_STABLE | PyABIInfo_GIL,
+                abi_version: 0x0400_0000,
+                ..ok
+            };
+            assert_eq!(
+                abi_problem(&raw mut future).as_deref(),
+                Some("incompatible future stable ABI version (4.0)")
+            );
+            let mut minor = PyABIInfo {
+                abi_version: 0x030e_0000,
+                ..ok
+            };
+            assert_eq!(
+                abi_problem(&raw mut minor).as_deref(),
+                Some("incompatible ABI version (3.14)")
+            );
+            let mut ft = PyABIInfo {
+                flags: PyABIInfo_FREETHREADED,
+                abi_version: 0,
+                ..ok
+            };
+            assert_eq!(
+                abi_problem(&raw mut ft).as_deref(),
+                Some("only compatible with free-threaded CPython")
+            );
+            let mut zero = PyABIInfo {
+                abiinfo_major_version: 0,
+                flags: PyABIInfo_FREETHREADED,
+                ..ok
+            };
             assert_eq!(abi_problem(&raw mut zero), None);
             assert_eq!(abi_problem(null_mut()).as_deref(), Some("NULL PyABIInfo"));
         }

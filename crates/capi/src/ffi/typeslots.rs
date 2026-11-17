@@ -3,8 +3,8 @@
 #![expect(non_camel_case_types, reason = "CPython names")]
 #![expect(non_upper_case_globals, reason = "CPython names")]
 
-use core::ffi::{c_int, c_void};
 use super::object::Py_ssize_t;
+use core::ffi::{c_int, c_void};
 
 /// Generic function pointer stored in `PySlot.sl_func`.
 pub type _Py_funcptr_t = Option<unsafe extern "C" fn()>;

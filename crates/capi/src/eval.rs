@@ -29,7 +29,7 @@ use vm::VmThread;
 use vm::code::Code;
 use vm::function::Function;
 
-use crate::ffi::{PyObject, PyVarObject, Py_ssize_t};
+use crate::ffi::{Py_ssize_t, PyObject, PyVarObject};
 use crate::mirror::{self, KindOps, MirrorKind};
 use crate::pins::{PinKey, Role};
 use crate::refcnt;
@@ -177,12 +177,7 @@ fn builtins_from_globals(vm: &mut VmThread, globals: Value) -> PyResult<Value> {
 }
 
 /// `PyEval_EvalCode`'s work: runs `code` with `globals` and `locals` (`globals` when null).
-fn eval_code(
-    vm: &mut VmThread,
-    code: Gc<Code>,
-    globals: Value,
-    locals: Value,
-) -> PyResult<Value> {
+fn eval_code(vm: &mut VmThread, code: Gc<Code>, globals: Value, locals: Value) -> PyResult<Value> {
     let builtins = builtins_from_globals(vm, globals)?;
     let function = vm::function::new(vm, code, globals, builtins)?;
     vm::call::run_with_locals(vm, function, locals)
@@ -210,7 +205,11 @@ pub extern "C" fn PyEval_GetGlobals() -> *mut PyObject {
     let Some(frame) = innermost(vm) else {
         return null_mut();
     };
-    borrowed(&mut vm.rt, PinKey::Role(Role::Globals), frame.function.globals())
+    borrowed(
+        &mut vm.rt,
+        PinKey::Role(Role::Globals),
+        frame.function.globals(),
+    )
 }
 
 /// The current frame's `locals()`, or `SystemError("frame does not exist")`.
@@ -299,9 +298,7 @@ fn func_name(rt: &mut Rt, func: Value) -> PyResult<*const c_char> {
     if rt.is_exact(func, BuiltinType::Method) {
         func = attr(rt, func, "__func__")?;
     }
-    if rt.is_exact(func, BuiltinType::Function)
-        || rt.is_exact(func, BuiltinType::BuiltinFunction)
-    {
+    if rt.is_exact(func, BuiltinType::Function) || rt.is_exact(func, BuiltinType::BuiltinFunction) {
         let name = attr(rt, func, "__name__")?;
         let text = Gc::<Str>::downcast(name).map_or_else(String::new, |name| name.to_string());
         return Ok(interned_c_name(&text));
@@ -349,7 +346,11 @@ pub unsafe extern "C" fn PyEval_GetFuncDesc(func: *mut PyObject) -> *const c_cha
     ]
     .into_iter()
     .any(|builtin| rt.is_exact(func, builtin));
-    if callable { c"()".as_ptr() } else { c" object".as_ptr() }
+    if callable {
+        c"()".as_ptr()
+    } else {
+        c" object".as_ptr()
+    }
 }
 
 /// `PyEval_MergeCompilerFlags`: adds the current frame's `__future__` flags to `cf`; 1 when
@@ -365,8 +366,7 @@ pub unsafe extern "C" fn PyEval_MergeCompilerFlags(cf: *mut PyCompilerFlags) -> 
     let flags = unsafe { &mut (*cf).cf_flags };
     let mut result = c_int::from(*flags != 0);
     if let Some(frame) = innermost(vm) {
-        let inherited =
-            c_int::try_from(frame.function.code().flags()).unwrap_or(0) & PYCF_MASK;
+        let inherited = c_int::try_from(frame.function.code().flags()).unwrap_or(0) & PYCF_MASK;
         if inherited != 0 {
             result = 1;
             *flags |= inherited;
@@ -504,7 +504,9 @@ pub unsafe extern "C" fn PyEval_EvalCodeEx(
             Value::NONE,
         )?;
         let Some(function) = Gc::<Function>::exact(function) else {
-            return Err(vm.rt.raise(Exc::SystemError, "bad argument to internal function"));
+            return Err(vm
+                .rt
+                .raise(Exc::SystemError, "bad argument to internal function"));
         };
         if code.flags() & CO_OPTIMIZED == 0 {
             return vm::call::run_with_locals(vm, function, locals);
@@ -527,7 +529,9 @@ pub unsafe extern "C" fn PyEval_EvalCodeEx(
 fn eval_frame(vm: &mut VmThread, frame: Value) -> PyResult<Value> {
     let code = attr(&mut vm.rt, frame, "f_code")?;
     let Some(code) = Gc::<Code>::downcast(code) else {
-        return Err(vm.rt.raise(Exc::SystemError, "bad argument to internal function"));
+        return Err(vm
+            .rt
+            .raise(Exc::SystemError, "bad argument to internal function"));
     };
     let globals = attr(&mut vm.rt, frame, "f_globals")?;
     let locals = attr(&mut vm.rt, frame, "f_locals")?;
@@ -550,18 +554,14 @@ pub unsafe extern "C" fn PyEval_EvalFrame(f: *mut PyObject) -> *mut PyObject {
 /// # Safety
 /// `f` is a valid frame object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyEval_EvalFrameEx(
-    f: *mut PyObject,
-    throwflag: c_int,
-) -> *mut PyObject {
+pub unsafe extern "C" fn PyEval_EvalFrameEx(f: *mut PyObject, throwflag: c_int) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     if throwflag != 0 && vm.rt.is_pending() {
         return null_mut();
     }
     // SAFETY: valid object (caller contract).
-    let result =
-        unsafe { mirror::value(&mut vm.rt, f) }.and_then(|frame| eval_frame(vm, frame));
+    let result = unsafe { mirror::value(&mut vm.rt, f) }.and_then(|frame| eval_frame(vm, frame));
     // SAFETY: exported-function contract.
     unsafe { mirror::ret(&mut vm.rt, result) }
 }
@@ -595,7 +595,9 @@ fn compile_value(
     let mode = string::from_str(&mut vm.rt, mode)?;
     let builtins = vm.builtins();
     let Some(namespace) = Gc::<Dict>::downcast(builtins) else {
-        return Err(vm.rt.raise(Exc::SystemError, "the builtins are not installed"));
+        return Err(vm
+            .rt
+            .raise(Exc::SystemError, "the builtins are not installed"));
     };
     let key = intern::intern_static(&mut vm.rt, "compile")?;
     let Some(compile) = dict::lookup(&mut vm.rt, namespace, key)? else {
@@ -639,7 +641,9 @@ unsafe fn compile_c(
     optimize: c_int,
 ) -> PyResult<Value> {
     if text.is_null() {
-        return Err(vm.rt.raise(Exc::SystemError, "NULL string passed to the C API"));
+        return Err(vm
+            .rt
+            .raise(Exc::SystemError, "NULL string passed to the C API"));
     }
     // SAFETY: caller contract.
     let data = unsafe { CStr::from_ptr(text) }.to_bytes();
@@ -738,7 +742,9 @@ fn run_code(vm: &mut VmThread, code: Value, globals: Value, locals: Value) -> Py
         dict::setitem(&mut vm.rt, namespace, key, builtins)?;
     }
     let Some(code) = Gc::<Code>::downcast(code) else {
-        return Err(vm.rt.raise(Exc::SystemError, "bad argument to internal function"));
+        return Err(vm
+            .rt
+            .raise(Exc::SystemError, "bad argument to internal function"));
     };
     eval_code(vm, code, globals, locals)
 }
@@ -1036,7 +1042,18 @@ pub unsafe extern "C" fn PyRun_SimpleFileExFlags(
             set_file_name = Some(namespace);
         }
         // SAFETY: caller contract.
-        unsafe { run_file(vm, fp, filename, PY_FILE_INPUT, globals, globals, closeit, flags) }
+        unsafe {
+            run_file(
+                vm,
+                fp,
+                filename,
+                PY_FILE_INPUT,
+                globals,
+                globals,
+                closeit,
+                flags,
+            )
+        }
     })();
     let status = report(vm, result);
     if let Some(namespace) = set_file_name {
@@ -1087,7 +1104,11 @@ pub unsafe extern "C" fn PyRun_AnyFileExFlags(
     closeit: c_int,
     flags: *mut PyCompilerFlags,
 ) -> c_int {
-    let filename = if filename.is_null() { c"???".as_ptr() } else { filename };
+    let filename = if filename.is_null() {
+        c"???".as_ptr()
+    } else {
+        filename
+    };
     // SAFETY: forwarded caller contract.
     unsafe { PyRun_SimpleFileExFlags(fp, filename, closeit, flags) }
 }
@@ -1273,9 +1294,7 @@ pub unsafe extern "C" fn PyUnstable_Code_NewWithPosOnlyArgs(
     let result = (|| {
         let rt = &mut vm.rt;
         let is = |rt: &Rt, value: Option<Value>, builtin: BuiltinType| {
-            value.is_some_and(|value| {
-                objects::mro::is_subtype(rt.type_of(value), rt.ty(builtin))
-            })
+            value.is_some_and(|value| objects::mro::is_subtype(rt.type_of(value), rt.ty(builtin)))
         };
         // SAFETY: null or valid objects (caller contract).
         let [
@@ -1339,7 +1358,10 @@ pub unsafe extern "C" fn PyUnstable_Code_NewWithPosOnlyArgs(
         for tuple in [names_tuple, varnames_tuple, freevars_tuple, cellvars_tuple] {
             check_names(rt, tuple)?;
         }
-        if code.and_then(bytes::len).is_some_and(|length| length % 2 != 0) {
+        if code
+            .and_then(bytes::len)
+            .is_some_and(|length| length % 2 != 0)
+        {
             return Err(rt.raise(Exc::ValueError, "code: co_code is malformed"));
         }
         let local_count = tuple::len(varnames_tuple);
@@ -1740,8 +1762,14 @@ fn localsplus(
     cellvars: Gc<Tuple>,
     freevars: Gc<Tuple>,
 ) -> PyResult<(Value, Value, usize)> {
-    let locals: Vec<String> = tuple::as_slice(&varnames).iter().map(|&v| text_of(v)).collect();
-    let cells: Vec<String> = tuple::as_slice(&cellvars).iter().map(|&v| text_of(v)).collect();
+    let locals: Vec<String> = tuple::as_slice(&varnames)
+        .iter()
+        .map(|&v| text_of(v))
+        .collect();
+    let cells: Vec<String> = tuple::as_slice(&cellvars)
+        .iter()
+        .map(|&v| text_of(v))
+        .collect();
     let Signature {
         argcount,
         posonly,

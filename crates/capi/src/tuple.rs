@@ -22,8 +22,8 @@ use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Exc, Gc, PyResult, Raised, Rt, Type};
 
 use crate::ffi::{
-    PyObject, PyStructSequence_Desc, PyTypeObject, PyVarObject, Py_TPFLAGS_TUPLE_SUBCLASS,
-    Py_hash_t, Py_ssize_t,
+    Py_TPFLAGS_TUPLE_SUBCLASS, Py_hash_t, Py_ssize_t, PyObject, PyStructSequence_Desc,
+    PyTypeObject, PyVarObject,
 };
 use crate::mirror::{self, KindOps, MirrorFlags, MirrorKind};
 use crate::refcnt;
@@ -151,7 +151,11 @@ pub(crate) struct Fill {
 impl Fill {
     /// An empty queue.
     pub(crate) const fn new() -> Self {
-        Self { work: Vec::new(), done: 0, depth: 0 }
+        Self {
+            work: Vec::new(),
+            done: 0,
+            depth: 0,
+        }
     }
 }
 
@@ -591,7 +595,10 @@ pub unsafe extern "C" fn PyTuple_GetSlice(
     }
     // SAFETY: the slots `low..high` exist and stay unchanged while `op` is held.
     let slice = unsafe {
-        core::slice::from_raw_parts(items(op).add(low as usize).cast_const(), (high - low) as usize)
+        core::slice::from_raw_parts(
+            items(op).add(low as usize).cast_const(),
+            (high - low) as usize,
+        )
     };
     if slice.iter().any(|item| item.is_null()) {
         // A tuple still being built: copy the NULL items as CPython's memcpy would.

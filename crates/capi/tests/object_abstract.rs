@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 
 use abi::Value;
 use capi::CallScope;
-use capi::ffi::{PyObject, Py_EQ, Py_LT, Py_ssize_t};
+use capi::ffi::{Py_EQ, Py_LT, Py_ssize_t, PyObject};
 use capi::{mirror, refcnt};
 use objects::dict::{self, Dict};
 use objects::string::Str;
@@ -17,7 +17,11 @@ use vm::{VmConfig, VmThread};
 
 unsafe extern "C" {
     fn PyObject_GetAttrString(v: *mut PyObject, name: *const c_char) -> *mut PyObject;
-    fn PyObject_GetOptionalAttrString(v: *mut PyObject, name: *const c_char, out: *mut *mut PyObject) -> c_int;
+    fn PyObject_GetOptionalAttrString(
+        v: *mut PyObject,
+        name: *const c_char,
+        out: *mut *mut PyObject,
+    ) -> c_int;
     fn PyObject_HasAttrString(v: *mut PyObject, name: *const c_char) -> c_int;
     fn PyObject_RichCompare(v: *mut PyObject, w: *mut PyObject, op: c_int) -> *mut PyObject;
     fn PyObject_RichCompareBool(v: *mut PyObject, w: *mut PyObject, op: c_int) -> c_int;
@@ -36,14 +40,23 @@ unsafe extern "C" {
     fn PySequence_GetSlice(s: *mut PyObject, i1: Py_ssize_t, i2: Py_ssize_t) -> *mut PyObject;
     fn PySequence_Fast(s: *mut PyObject, m: *const c_char) -> *mut PyObject;
     fn PySequence_Tuple(s: *mut PyObject) -> *mut PyObject;
-    fn PyMapping_GetOptionalItem(o: *mut PyObject, k: *mut PyObject, out: *mut *mut PyObject) -> c_int;
+    fn PyMapping_GetOptionalItem(
+        o: *mut PyObject,
+        k: *mut PyObject,
+        out: *mut *mut PyObject,
+    ) -> c_int;
     fn PyMapping_GetItemString(o: *mut PyObject, k: *const c_char) -> *mut PyObject;
     fn PyMapping_SetItemString(o: *mut PyObject, k: *const c_char, v: *mut PyObject) -> c_int;
     fn PyMapping_HasKeyString(o: *mut PyObject, k: *const c_char) -> c_int;
     fn PyMapping_Keys(o: *mut PyObject) -> *mut PyObject;
     fn PyMapping_Size(o: *mut PyObject) -> Py_ssize_t;
     fn PySlice_New(a: *mut PyObject, b: *mut PyObject, c: *mut PyObject) -> *mut PyObject;
-    fn PySlice_Unpack(s: *mut PyObject, a: *mut Py_ssize_t, b: *mut Py_ssize_t, c: *mut Py_ssize_t) -> c_int;
+    fn PySlice_Unpack(
+        s: *mut PyObject,
+        a: *mut Py_ssize_t,
+        b: *mut Py_ssize_t,
+        c: *mut Py_ssize_t,
+    ) -> c_int;
     fn PySlice_GetIndicesEx(
         s: *mut PyObject,
         length: Py_ssize_t,
@@ -140,12 +153,18 @@ fn attributes() {
             assert!(!upper.is_null());
             refcnt::decref(upper);
             assert!(PyObject_GetAttrString(op, c(c"nope")).is_null());
-            assert_eq!(error(rt), "AttributeError: 'str' object has no attribute 'nope'");
+            assert_eq!(
+                error(rt),
+                "AttributeError: 'str' object has no attribute 'nope'"
+            );
             assert_eq!(PyObject_HasAttrString(op, c(c"upper")), 1);
             assert_eq!(PyObject_HasAttrString(op, c(c"nope")), 0);
             assert!(!rt.is_pending());
             let mut out = op;
-            assert_eq!(PyObject_GetOptionalAttrString(op, c(c"nope"), &raw mut out), 0);
+            assert_eq!(
+                PyObject_GetOptionalAttrString(op, c(c"nope"), &raw mut out),
+                0
+            );
             assert!(out.is_null());
             assert!(!rt.is_pending());
             refcnt::decref(op);
@@ -310,7 +329,10 @@ fn slices() {
             let (mut a, mut b, mut c, mut n) = (0, 0, 0, 0);
             assert_eq!(PySlice_Unpack(s, &raw mut a, &raw mut b, &raw mut c), 0);
             assert_eq!((a, b, c), (0, 5, 1));
-            assert_eq!(PySlice_GetIndicesEx(s, 3, &raw mut a, &raw mut b, &raw mut c, &raw mut n), 0);
+            assert_eq!(
+                PySlice_GetIndicesEx(s, 3, &raw mut a, &raw mut b, &raw mut c, &raw mut n),
+                0
+            );
             assert_eq!((a, b, c, n), (0, 3, 1, 3));
             assert_eq!(shown(rt, s), "slice(None, 5, None)");
             let start = obj(rt, int(1));
@@ -318,7 +340,10 @@ fn slices() {
             let step = obj(rt, int(2));
             let s = PySlice_New(start, stop, step);
             // A stop beyond the length fails without an exception (CPython: (-1, 1, 8, 2)).
-            assert_eq!(PySlice_GetIndices(s, 5, &raw mut a, &raw mut b, &raw mut c), -1);
+            assert_eq!(
+                PySlice_GetIndices(s, 5, &raw mut a, &raw mut b, &raw mut c),
+                -1
+            );
             assert!(!rt.is_pending());
             assert_eq!((a, b, c), (1, 8, 2));
             for op in [s, start, stop, step, five] {

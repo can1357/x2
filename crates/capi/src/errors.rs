@@ -17,10 +17,13 @@ use abi::Value;
 use objects::dict::{self, Dict};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
-use objects::{BuiltinType, ErrArg, Exc, Gc, Name, PyResult, Rt, Type, attribute, bytes, call, exceptions, intern, mro, repr};
+use objects::{
+    BuiltinType, ErrArg, Exc, Gc, Name, PyResult, Rt, Type, attribute, bytes, call, exceptions,
+    intern, mro, repr,
+};
 use vm::VmThread;
 
-use crate::ffi::{PyObject, Py_ssize_t};
+use crate::ffi::{Py_ssize_t, PyObject};
 use crate::{mirror, refcnt};
 
 /// Number of signals plus one (`Py_NSIG`): valid signal numbers are `1..NSIG`.
@@ -173,7 +176,12 @@ pub(crate) fn set_attr(rt: &mut Rt, obj: Value, name: &'static str, value: Value
 }
 
 /// `obj.name(*args)` with a static method name.
-pub(crate) fn call_method(rt: &mut Rt, obj: Value, name: &'static str, args: &[Value]) -> PyResult<Value> {
+pub(crate) fn call_method(
+    rt: &mut Rt,
+    obj: Value,
+    name: &'static str,
+    args: &[Value],
+) -> PyResult<Value> {
     let method = get_attr(rt, obj, name)?;
     call::call(rt, method, args, Value::NONE)
 }
@@ -238,7 +246,8 @@ fn chain_handled(rt: &mut Rt, handled: Value, exception: Value) {
     if handled.is_none() || handled == exception {
         return;
     }
-    let context_of = |value: Value| exceptions::chain_field(value, Name::Context).unwrap_or(Value::NONE);
+    let context_of =
+        |value: Value| exceptions::chain_field(value, Name::Context).unwrap_or(Value::NONE);
     let mut current = handled;
     let mut slow = current;
     let mut advance_slow = false;
@@ -325,7 +334,10 @@ pub(crate) fn set_object(rt: &mut Rt, class_value: Value, value: Value, value_is
                 String::from("<unknown>")
             })
         };
-        let note = format!("Normalization failed: type={} args={shown}", class.display_name());
+        let note = format!(
+            "Normalization failed: type={} args={shown}",
+            class.display_name()
+        );
         if let Ok(note) = string::from_str(rt, &note)
             && call_method(rt, failure, "add_note", &[note]).is_err()
         {
@@ -373,7 +385,11 @@ fn write_unraisable(vm: &mut VmThread, object: Value, message: &str) {
 ///
 /// # Safety
 /// `format` is a NUL-terminated format string whose conversions match `args`.
-pub(crate) unsafe fn format_string(rt: &mut Rt, format: *const c_char, args: VaList<'_>) -> PyResult<Value> {
+pub(crate) unsafe fn format_string(
+    rt: &mut Rt,
+    format: *const c_char,
+    args: VaList<'_>,
+) -> PyResult<Value> {
     // SAFETY: forwarded caller contract.
     unsafe { crate::format::format_v(rt, format, args) }
 }
@@ -578,7 +594,9 @@ pub unsafe extern "C" fn PyErr_SetRaisedException(exception: *mut PyObject) {
     match unsafe { mirror::steal(&mut vm.rt, exception) } {
         Ok(value) if is_exception_instance(&vm.rt, value) => restore_instance(vm, value),
         Ok(_) => {
-            let _ = vm.rt.raise(Exc::SystemError, "bad argument to internal function");
+            let _ = vm
+                .rt
+                .raise(Exc::SystemError, "bad argument to internal function");
         }
         Err(_) => {}
     }
@@ -688,7 +706,10 @@ pub(crate) fn given_matches(rt: &Rt, given: Value, exception: Value) -> bool {
 /// # Safety
 /// Exported-function contract; both are null or valid objects.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_GivenExceptionMatches(given: *mut PyObject, exception: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyErr_GivenExceptionMatches(
+    given: *mut PyObject,
+    exception: *mut PyObject,
+) -> c_int {
     if given.is_null() || exception.is_null() {
         return 0;
     }
@@ -864,7 +885,9 @@ pub unsafe extern "C" fn _PyErr_BadInternalCall(filename: *const c_char, lineno:
         String::from("(null)")
     } else {
         // SAFETY: a NUL-terminated string (caller contract).
-        unsafe { CStr::from_ptr(filename) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(filename) }
+            .to_string_lossy()
+            .into_owned()
     };
     let _ = rt.raise(
         Exc::SystemError,
@@ -882,7 +905,11 @@ pub unsafe extern "C" fn _PyErr_BadInternalCall(filename: *const c_char, lineno:
 /// Exported-function contract; `format` is a NUL-terminated format string whose conversions
 /// match the variadic arguments.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_Format(exception: *mut PyObject, format: *const c_char, args: ...) -> *mut PyObject {
+pub unsafe extern "C" fn PyErr_Format(
+    exception: *mut PyObject,
+    format: *const c_char,
+    args: ...
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     unsafe { PyErr_FormatV(exception, format, args) }
 }
@@ -892,7 +919,11 @@ pub unsafe extern "C" fn PyErr_Format(exception: *mut PyObject, format: *const c
 /// # Safety
 /// As for [`PyErr_Format`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_FormatV(exception: *mut PyObject, format: *const c_char, args: VaList<'_>) -> *mut PyObject {
+pub unsafe extern "C" fn PyErr_FormatV(
+    exception: *mut PyObject,
+    format: *const c_char,
+    args: VaList<'_>,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     rt.clear_exception();
@@ -920,7 +951,13 @@ fn last_errno() -> c_int {
 ///
 /// # Safety
 /// After init.
-unsafe fn set_from_errno(vm: &mut VmThread, exception: Value, filename: Value, filename2: Value, code: c_int) {
+unsafe fn set_from_errno(
+    vm: &mut VmThread,
+    exception: Value,
+    filename: Value,
+    filename2: Value,
+    code: c_int,
+) {
     if code == libc::EINTR && vm.service_poll().is_err() {
         return;
     }
@@ -938,7 +975,13 @@ unsafe fn set_from_errno(vm: &mut VmThread, exception: Value, filename: Value, f
     let Some(errno) = Value::int(i64::from(code)) else {
         return;
     };
-    let all = [errno, message, filename, Value::int(0).unwrap_or(Value::NONE), filename2];
+    let all = [
+        errno,
+        message,
+        filename,
+        Value::int(0).unwrap_or(Value::NONE),
+        filename2,
+    ];
     let count = if filename.is_none() {
         2
     } else if filename2.is_none() {
@@ -968,12 +1011,20 @@ pub unsafe extern "C" fn PyErr_SetFromErrno(exception: *mut PyObject) -> *mut Py
 /// # Safety
 /// Exported-function contract; `filename` is null or a NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_SetFromErrnoWithFilename(exception: *mut PyObject, filename: *const c_char) -> *mut PyObject {
+pub unsafe extern "C" fn PyErr_SetFromErrnoWithFilename(
+    exception: *mut PyObject,
+    filename: *const c_char,
+) -> *mut PyObject {
     let code = last_errno();
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     // SAFETY: valid arguments (caller contract).
-    let converted = unsafe { (value_or_none(&mut vm.rt, exception), fs_str(&mut vm.rt, filename)) };
+    let converted = unsafe {
+        (
+            value_or_none(&mut vm.rt, exception),
+            fs_str(&mut vm.rt, filename),
+        )
+    };
     if let (Ok(class), Ok(name)) = converted {
         // SAFETY: after init.
         unsafe { set_from_errno(vm, class, name, Value::NONE, code) };
@@ -987,7 +1038,10 @@ pub unsafe extern "C" fn PyErr_SetFromErrnoWithFilename(exception: *mut PyObject
 /// # Safety
 /// Exported-function contract; both are null or valid objects.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_SetFromErrnoWithFilenameObject(exception: *mut PyObject, filename: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyErr_SetFromErrnoWithFilenameObject(
+    exception: *mut PyObject,
+    filename: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     unsafe { PyErr_SetFromErrnoWithFilenameObjects(exception, filename, null_mut()) }
 }
@@ -1026,7 +1080,13 @@ pub unsafe extern "C" fn PyErr_SetFromErrnoWithFilenameObjects(
 
 /// CPython's `new_importerror` + `_PyErr_SetObject`: `exception(msg, name=, path=,
 /// name_from=None)` pending.
-fn set_import_error(rt: &mut Rt, exception: Value, msg: Option<Value>, name: Value, path: Value) -> PyResult<()> {
+fn set_import_error(
+    rt: &mut Rt,
+    exception: Value,
+    msg: Option<Value>,
+    name: Value,
+    path: Value,
+) -> PyResult<()> {
     let Some(class) = Gc::<Type>::downcast(exception) else {
         return Err(rt.raise(Exc::TypeError, "issubclass() arg 1 must be a class"));
     };
@@ -1054,7 +1114,11 @@ fn set_import_error(rt: &mut Rt, exception: Value, msg: Option<Value>, name: Val
 /// # Safety
 /// Exported-function contract; the arguments are null or valid objects.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_SetImportError(msg: *mut PyObject, name: *mut PyObject, path: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyErr_SetImportError(
+    msg: *mut PyObject,
+    name: *mut PyObject,
+    path: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let class = rt.ty(BuiltinType::ImportError).value(rt);
@@ -1095,7 +1159,13 @@ unsafe fn import_error(
     path: *mut PyObject,
 ) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
-    let converted = unsafe { (value_or_none(rt, msg), value_or_none(rt, name), value_or_none(rt, path)) };
+    let converted = unsafe {
+        (
+            value_or_none(rt, msg),
+            value_or_none(rt, name),
+            value_or_none(rt, path),
+        )
+    };
     if let (Ok(msg_value), Ok(name), Ok(path)) = converted {
         let msg_value = (!msg.is_null()).then_some(msg_value);
         let _ = set_import_error(rt, class, msg_value, name, path);
@@ -1126,13 +1196,25 @@ fn int_or_none(value: c_int) -> Value {
 /// exception (`lineno`, `offset`, `end_lineno`, `end_offset`, `filename`, `text` from the
 /// file when it can be read) and, for anything but an exact `SyntaxError`, `msg` and
 /// `print_file_and_line` when missing. Errors are cleared.
-fn syntax_location(vm: &mut VmThread, filename: Value, lineno: c_int, col_offset: c_int, end_lineno: c_int, end_col_offset: c_int) {
+fn syntax_location(
+    vm: &mut VmThread,
+    filename: Value,
+    lineno: c_int,
+    col_offset: c_int,
+    end_lineno: c_int,
+    end_col_offset: c_int,
+) {
     if !vm.rt.is_pending() {
         return;
     }
     let exception = vm.rt.take_exception();
     let rt = &mut vm.rt;
-    set_quietly(rt, exception, "lineno", Value::int(i64::from(lineno)).unwrap_or(Value::NONE));
+    set_quietly(
+        rt,
+        exception,
+        "lineno",
+        Value::int(i64::from(lineno)).unwrap_or(Value::NONE),
+    );
     set_quietly(rt, exception, "offset", int_or_none(col_offset));
     set_quietly(rt, exception, "end_lineno", int_or_none(end_lineno));
     set_quietly(rt, exception, "end_offset", int_or_none(end_col_offset));
@@ -1185,7 +1267,11 @@ pub unsafe extern "C" fn PyErr_SyntaxLocation(filename: *const c_char, lineno: c
 /// # Safety
 /// As for [`PyErr_SyntaxLocation`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_SyntaxLocationEx(filename: *const c_char, lineno: c_int, col_offset: c_int) {
+pub unsafe extern "C" fn PyErr_SyntaxLocationEx(
+    filename: *const c_char,
+    lineno: c_int,
+    col_offset: c_int,
+) {
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     // SAFETY: null or a NUL-terminated string (caller contract).
@@ -1202,7 +1288,11 @@ pub unsafe extern "C" fn PyErr_SyntaxLocationEx(filename: *const c_char, lineno:
 /// # Safety
 /// Exported-function contract; an exception is pending; `filename` is null or a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_SyntaxLocationObject(filename: *mut PyObject, lineno: c_int, col_offset: c_int) {
+pub unsafe extern "C" fn PyErr_SyntaxLocationObject(
+    filename: *mut PyObject,
+    lineno: c_int,
+    col_offset: c_int,
+) {
     // SAFETY: forwarded caller contract.
     unsafe { PyErr_RangedSyntaxLocationObject(filename, lineno, col_offset, lineno, -1) };
 }
@@ -1302,7 +1392,10 @@ fn nth_line(contents: &[u8], number: usize) -> Option<Vec<u8>> {
 /// # Safety
 /// Exported-function contract; `filename` is null or a NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_ProgramText(filename: *const c_char, lineno: c_int) -> *mut PyObject {
+pub unsafe extern "C" fn PyErr_ProgramText(
+    filename: *const c_char,
+    lineno: c_int,
+) -> *mut PyObject {
     if filename.is_null() {
         return null_mut();
     }
@@ -1330,7 +1423,10 @@ pub unsafe extern "C" fn PyErr_ProgramText(filename: *const c_char, lineno: c_in
 /// # Safety
 /// Exported-function contract; `filename` is null or a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_ProgramTextObject(filename: *mut PyObject, lineno: c_int) -> *mut PyObject {
+pub unsafe extern "C" fn PyErr_ProgramTextObject(
+    filename: *mut PyObject,
+    lineno: c_int,
+) -> *mut PyObject {
     if filename.is_null() {
         return null_mut();
     }
@@ -1469,7 +1565,10 @@ fn print_ex(vm: &mut VmThread, set_sys_last_vars: bool) {
     }
     let hook = sys_attr(vm, "excepthook");
     if vm
-        .audit("sys.excepthook", &[hook.unwrap_or(Value::NONE), class, exception, traceback])
+        .audit(
+            "sys.excepthook",
+            &[hook.unwrap_or(Value::NONE), class, exception, traceback],
+        )
         .is_err()
     {
         if vm.rt.catch(Exc::RuntimeError) {
@@ -1482,7 +1581,14 @@ fn print_ex(vm: &mut VmThread, set_sys_last_vars: bool) {
         vm::traceback::write_to_sys_stderr(vm, "lost sys.excepthook\n");
         return;
     };
-    if call::call(&mut vm.rt, hook, &[class, exception, traceback], Value::NONE).is_err() {
+    if call::call(
+        &mut vm.rt,
+        hook,
+        &[class, exception, traceback],
+        Value::NONE,
+    )
+    .is_err()
+    {
         handle_system_exit(vm);
         let failure = vm.rt.take_exception();
         vm::traceback::write_to_sys_stderr(vm, "Error in sys.excepthook:\n");
@@ -1522,13 +1628,22 @@ pub unsafe extern "C" fn PyErr_PrintEx(set_sys_last_vars: c_int) {
 /// # Safety
 /// Exported-function contract; `value` is a valid object, `traceback` null or a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_Display(exception: *mut PyObject, value: *mut PyObject, traceback: *mut PyObject) {
+pub unsafe extern "C" fn PyErr_Display(
+    exception: *mut PyObject,
+    value: *mut PyObject,
+    traceback: *mut PyObject,
+) {
     let _ = exception;
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     let pending = vm.rt.take_exception();
     // SAFETY: valid objects or null (caller contract).
-    let converted = unsafe { (value_or_none(&mut vm.rt, value), value_or_none(&mut vm.rt, traceback)) };
+    let converted = unsafe {
+        (
+            value_or_none(&mut vm.rt, value),
+            value_or_none(&mut vm.rt, traceback),
+        )
+    };
     if let (Ok(value), Ok(traceback)) = converted
         && !value.is_none()
     {
@@ -1637,7 +1752,8 @@ pub unsafe extern "C" fn _PyErr_ChainExceptions1(exception: *mut PyObject) {
     let current = vm.rt.take_exception();
     // SAFETY: a valid object the caller owns.
     let context = unsafe { mirror::steal(&mut vm.rt, exception) };
-    let chained = context.and_then(|context| set_field(&mut vm.rt, current, Name::Context, context));
+    let chained =
+        context.and_then(|context| set_field(&mut vm.rt, current, Name::Context, context));
     if chained.is_err() {
         vm.rt.clear_exception();
     }
@@ -1650,7 +1766,12 @@ pub(crate) fn as_dict(value: Value) -> Option<Gc<Dict>> {
 }
 
 /// `dict[key] = value` with a static key.
-pub(crate) fn dict_set(rt: &mut Rt, target: Gc<Dict>, key: &'static str, value: Value) -> PyResult<()> {
+pub(crate) fn dict_set(
+    rt: &mut Rt,
+    target: Gc<Dict>,
+    key: &'static str,
+    value: Value,
+) -> PyResult<()> {
     let key = intern::intern_static(rt, key)?;
     dict::setitem(rt, target, key, value)
 }

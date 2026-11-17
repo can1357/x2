@@ -1,12 +1,14 @@
 //! Object header, base integer types, slot function pointer types and general constants of `object.h`.
 
-#![expect(clippy::used_underscore_items, reason = "CPython C API names start with an underscore")]
-
+#![expect(
+    clippy::used_underscore_items,
+    reason = "CPython C API names start with an underscore"
+)]
 #![expect(non_camel_case_types, reason = "CPython names")]
 #![expect(non_upper_case_globals, reason = "CPython names")]
 
-use core::ffi::{c_char, c_int, c_ulong, c_void};
 use super::typeobject::PyTypeObject;
+use core::ffi::{c_char, c_int, c_ulong, c_void};
 
 /// C `Py_ssize_t`: signed size type.
 pub type Py_ssize_t = isize;
@@ -40,7 +42,8 @@ pub type unaryfunc = Option<unsafe extern "C" fn(*mut PyObject) -> *mut PyObject
 pub type binaryfunc = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject>;
 
 /// Ternary slot: `f(self, a, b)` returning a new reference.
-pub type ternaryfunc = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> *mut PyObject>;
+pub type ternaryfunc =
+    Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> *mut PyObject>;
 
 /// Predicate or clear slot: `f(self)` returning an `int`.
 pub type inquiry = Option<unsafe extern "C" fn(*mut PyObject) -> c_int>;
@@ -52,16 +55,20 @@ pub type lenfunc = Option<unsafe extern "C" fn(*mut PyObject) -> Py_ssize_t>;
 pub type ssizeargfunc = Option<unsafe extern "C" fn(*mut PyObject, Py_ssize_t) -> *mut PyObject>;
 
 /// Slice get slot: `f(self, i, j)`.
-pub type ssizessizeargfunc = Option<unsafe extern "C" fn(*mut PyObject, Py_ssize_t, Py_ssize_t) -> *mut PyObject>;
+pub type ssizessizeargfunc =
+    Option<unsafe extern "C" fn(*mut PyObject, Py_ssize_t, Py_ssize_t) -> *mut PyObject>;
 
 /// Indexed set slot: `f(self, i, value)`.
-pub type ssizeobjargproc = Option<unsafe extern "C" fn(*mut PyObject, Py_ssize_t, *mut PyObject) -> c_int>;
+pub type ssizeobjargproc =
+    Option<unsafe extern "C" fn(*mut PyObject, Py_ssize_t, *mut PyObject) -> c_int>;
 
 /// Slice set slot: `f(self, i, j, value)`.
-pub type ssizessizeobjargproc = Option<unsafe extern "C" fn(*mut PyObject, Py_ssize_t, Py_ssize_t, *mut PyObject) -> c_int>;
+pub type ssizessizeobjargproc =
+    Option<unsafe extern "C" fn(*mut PyObject, Py_ssize_t, Py_ssize_t, *mut PyObject) -> c_int>;
 
 /// Keyed set slot: `f(self, key, value)`.
-pub type objobjargproc = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> c_int>;
+pub type objobjargproc =
+    Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> c_int>;
 
 /// Containment slot: `f(self, key)` returning 1, 0 or -1.
 pub type objobjproc = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> c_int>;
@@ -70,7 +77,8 @@ pub type objobjproc = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject) 
 pub type visitproc = Option<unsafe extern "C" fn(*mut PyObject, *mut c_void) -> c_int>;
 
 /// GC traversal slot: `f(self, visit, arg)`.
-pub type traverseproc = Option<unsafe extern "C" fn(*mut PyObject, visitproc, *mut c_void) -> c_int>;
+pub type traverseproc =
+    Option<unsafe extern "C" fn(*mut PyObject, visitproc, *mut c_void) -> c_int>;
 
 /// Memory release slot: `f(ptr)`.
 pub type freefunc = Option<unsafe extern "C" fn(*mut c_void)>;
@@ -85,10 +93,12 @@ pub type getattrfunc = Option<unsafe extern "C" fn(*mut PyObject, *mut c_char) -
 pub type getattrofunc = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject>;
 
 /// Attribute set by C string: `f(self, name, value)`.
-pub type setattrfunc = Option<unsafe extern "C" fn(*mut PyObject, *mut c_char, *mut PyObject) -> c_int>;
+pub type setattrfunc =
+    Option<unsafe extern "C" fn(*mut PyObject, *mut c_char, *mut PyObject) -> c_int>;
 
 /// Attribute set by object name: `f(self, name, value)`.
-pub type setattrofunc = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> c_int>;
+pub type setattrofunc =
+    Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> c_int>;
 
 /// String conversion slot: `f(self)`.
 pub type reprfunc = Option<unsafe extern "C" fn(*mut PyObject) -> *mut PyObject>;
@@ -97,7 +107,8 @@ pub type reprfunc = Option<unsafe extern "C" fn(*mut PyObject) -> *mut PyObject>
 pub type hashfunc = Option<unsafe extern "C" fn(*mut PyObject) -> Py_hash_t>;
 
 /// Rich comparison slot: `f(self, other, op)` with `op` one of `Py_LT`..`Py_GE`.
-pub type richcmpfunc = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, c_int) -> *mut PyObject>;
+pub type richcmpfunc =
+    Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, c_int) -> *mut PyObject>;
 
 /// Iterator creation slot: `f(self)`.
 pub type getiterfunc = Option<unsafe extern "C" fn(*mut PyObject) -> *mut PyObject>;
@@ -106,28 +117,41 @@ pub type getiterfunc = Option<unsafe extern "C" fn(*mut PyObject) -> *mut PyObje
 pub type iternextfunc = Option<unsafe extern "C" fn(*mut PyObject) -> *mut PyObject>;
 
 /// Indexed iteration slot: `f(self, index)` returning the next item and index.
-pub type _Py_iteritemfunc = Option<unsafe extern "C" fn(*mut PyObject, Py_ssize_t) -> _PyObjectIndexPair>;
+pub type _Py_iteritemfunc =
+    Option<unsafe extern "C" fn(*mut PyObject, Py_ssize_t) -> _PyObjectIndexPair>;
 
 /// Descriptor get slot: `f(self, instance, owner)`.
-pub type descrgetfunc = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> *mut PyObject>;
+pub type descrgetfunc =
+    Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> *mut PyObject>;
 
 /// Descriptor set slot: `f(self, instance, value)`.
-pub type descrsetfunc = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> c_int>;
+pub type descrsetfunc =
+    Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> c_int>;
 
 /// Instance init slot: `f(self, args, kwargs)`.
-pub type initproc = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> c_int>;
+pub type initproc =
+    Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> c_int>;
 
 /// Instance creation slot: `f(type, args, kwargs)`.
-pub type newfunc = Option<unsafe extern "C" fn(*mut PyTypeObject, *mut PyObject, *mut PyObject) -> *mut PyObject>;
+pub type newfunc =
+    Option<unsafe extern "C" fn(*mut PyTypeObject, *mut PyObject, *mut PyObject) -> *mut PyObject>;
 
 /// Allocation slot: `f(type, nitems)`.
 pub type allocfunc = Option<unsafe extern "C" fn(*mut PyTypeObject, Py_ssize_t) -> *mut PyObject>;
 
 /// Vectorcall entry: `f(callable, args, nargsf, kwnames)`.
-pub type vectorcallfunc = Option<unsafe extern "C" fn(*mut PyObject, *const *mut PyObject, usize, *mut PyObject) -> *mut PyObject>;
+pub type vectorcallfunc = Option<
+    unsafe extern "C" fn(
+        *mut PyObject,
+        *const *mut PyObject,
+        usize,
+        *mut PyObject,
+    ) -> *mut PyObject,
+>;
 
 /// Send slot: `f(iter, value, &result)` returning a `PySendResult`.
-pub type sendfunc = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut *mut PyObject) -> PySendResult>;
+pub type sendfunc =
+    Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut *mut PyObject) -> PySendResult>;
 
 /// Object header: reference count word and type pointer (GIL build, 64-bit).
 #[repr(C)]
@@ -181,9 +205,11 @@ pub const _Py_IMMORTAL_INITIAL_REFCNT: Py_ssize_t = 3 << 30;
 /// Reference count at or above which an object is immortal.
 pub const _Py_IMMORTAL_MINIMUM_REFCNT: Py_ssize_t = 1 << 31;
 /// `ob_flags` bits set on statically allocated immortal objects.
-pub const _Py_STATIC_FLAG_BITS: Py_ssize_t = (_Py_STATICALLY_ALLOCATED_FLAG | _Py_IMMORTAL_FLAGS) as Py_ssize_t;
+pub const _Py_STATIC_FLAG_BITS: Py_ssize_t =
+    (_Py_STATICALLY_ALLOCATED_FLAG | _Py_IMMORTAL_FLAGS) as Py_ssize_t;
 /// Initial `ob_refcnt` word of static immortal objects, `ob_flags` included.
-pub const _Py_STATIC_IMMORTAL_INITIAL_REFCNT: Py_ssize_t = _Py_IMMORTAL_INITIAL_REFCNT | (_Py_STATIC_FLAG_BITS << 48);
+pub const _Py_STATIC_IMMORTAL_INITIAL_REFCNT: Py_ssize_t =
+    _Py_IMMORTAL_INITIAL_REFCNT | (_Py_STATIC_FLAG_BITS << 48);
 /// Rich comparison opcode for `<`.
 pub const Py_LT: c_int = 0;
 /// Rich comparison opcode for `<=`.

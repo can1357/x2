@@ -10,19 +10,22 @@ use std::sync::Mutex;
 
 use abi::Value;
 use capi::complex::{_Py_c_abs, _Py_c_pow, _Py_c_quot};
-use capi::ffi::{PyFloatObject, PyObject, Py_complex};
+use capi::ffi::{Py_complex, PyFloatObject, PyObject};
 use capi::float::{
     PyFloat_AsDouble, PyFloat_FromDouble, PyFloat_Pack2, PyFloat_Pack4, PyFloat_Unpack2,
     PyOS_double_to_string, PyOS_string_to_double,
 };
 use capi::long::{
-    PyLong_AsInt32, PyLong_AsLong, PyLong_AsLongAndOverflow, PyLong_AsNativeBytes,
-    PyLong_AsUnsignedLong, PyLong_AsUnsignedLongMask, PyLong_Export, PyLong_FreeExport,
-    PyLong_FromLong, PyLong_FromNativeBytes, PyLong_FromString, PyLong_FromUnsignedLongLong,
-    PyLongExport, PyLongWriter_Create, PyLongWriter_Finish, PyOS_strtol,
-    _PyX2_LongCompactValue, _PyX2_LongIsCompact,
+    _PyX2_LongCompactValue, _PyX2_LongIsCompact, PyLong_AsInt32, PyLong_AsLong,
+    PyLong_AsLongAndOverflow, PyLong_AsNativeBytes, PyLong_AsUnsignedLong,
+    PyLong_AsUnsignedLongMask, PyLong_Export, PyLong_FreeExport, PyLong_FromLong,
+    PyLong_FromNativeBytes, PyLong_FromString, PyLong_FromUnsignedLongLong, PyLongExport,
+    PyLongWriter_Create, PyLongWriter_Finish, PyOS_strtol,
 };
-use capi::number::{PyIndex_Check, PyNumber_Add, PyNumber_AsSsize_t, PyNumber_Check, PyNumber_Power, PyNumber_ToBase};
+use capi::number::{
+    PyIndex_Check, PyNumber_Add, PyNumber_AsSsize_t, PyNumber_Check, PyNumber_Power,
+    PyNumber_ToBase,
+};
 use capi::{mirror, refcnt};
 use objects::string::{self, Str};
 use objects::{Gc, Rt, int};
@@ -78,7 +81,10 @@ fn long_conversions_follow_cpython() {
         let huge = big(rt, "9223372036854775808");
         let op = mirror::new_ref(rt, huge);
         assert_eq!(PyLong_AsLong(op), -1);
-        assert_eq!(take_message(rt), "Python int too large to convert to C long");
+        assert_eq!(
+            take_message(rt),
+            "Python int too large to convert to C long"
+        );
         let mut overflow = 0;
         assert_eq!(PyLong_AsLongAndOverflow(op, &raw mut overflow), -1);
         assert_eq!(overflow, 1);
@@ -87,22 +93,39 @@ fn long_conversions_follow_cpython() {
         assert_eq!(PyLong_AsUnsignedLongMask(op), 1 << 63);
         let mut out = 7_i32;
         assert_eq!(PyLong_AsInt32(op, &raw mut out), -1);
-        assert_eq!(take_message(rt), "Python int too large to convert to C int32_t");
+        assert_eq!(
+            take_message(rt),
+            "Python int too large to convert to C int32_t"
+        );
         refcnt::decref(op);
         let minus = mirror::new_ref(rt, Value::int(-1).expect("small"));
         assert_eq!(PyLong_AsUnsignedLong(minus), u64::MAX);
-        assert_eq!(take_message(rt), "can't convert negative value to unsigned int");
+        assert_eq!(
+            take_message(rt),
+            "can't convert negative value to unsigned int"
+        );
         assert_eq!(PyLong_AsUnsignedLongMask(minus), u64::MAX);
         assert!(!rt.is_pending());
         let float = PyFloat_FromDouble(1.5);
         assert_eq!(PyLong_AsLong(float), -1);
-        assert_eq!(take_message(rt), "'float' object cannot be interpreted as an integer");
+        assert_eq!(
+            take_message(rt),
+            "'float' object cannot be interpreted as an integer"
+        );
         assert_eq!(PyLong_AsLong(null_mut()), -1);
-        assert_eq!(take_message(rt), "Objects/longobject.c:604: bad argument to internal function");
+        assert_eq!(
+            take_message(rt),
+            "Objects/longobject.c:604: bad argument to internal function"
+        );
         refcnt::decref(float);
         let max = PyLong_FromUnsignedLongLong(u64::MAX);
         assert_eq!(int::decimal_text(steal(rt, max)), "18446744073709551615");
-        for (value, compact) in [(0, true), (1_073_741_823, true), (-1_073_741_823, true), (1_073_741_824, false)] {
+        for (value, compact) in [
+            (0, true),
+            (1_073_741_823, true),
+            (-1_073_741_823, true),
+            (1_073_741_824, false),
+        ] {
             let op = PyLong_FromLong(value);
             assert_eq!(_PyX2_LongIsCompact(op) != 0, compact, "{value}");
             if compact {
@@ -124,10 +147,19 @@ fn native_bytes_and_digit_export_round_trip() {
         let mut buffer = [0xcc_u8; 2];
         // CPython: compact values report 8 without a buffer; 255 needs 2 signed bytes.
         assert_eq!(PyLong_AsNativeBytes(op, null_mut(), 0, -1), 8);
-        assert_eq!(PyLong_AsNativeBytes(op, buffer.as_mut_ptr().cast(), 1, 0), 2);
+        assert_eq!(
+            PyLong_AsNativeBytes(op, buffer.as_mut_ptr().cast(), 1, 0),
+            2
+        );
         assert_eq!(buffer[0], 0xff);
-        assert_eq!(PyLong_AsNativeBytes(op, buffer.as_mut_ptr().cast(), 1, -1), 1);
-        assert_eq!(PyLong_AsNativeBytes(op, buffer.as_mut_ptr().cast(), 2, 0), 2);
+        assert_eq!(
+            PyLong_AsNativeBytes(op, buffer.as_mut_ptr().cast(), 1, -1),
+            1
+        );
+        assert_eq!(
+            PyLong_AsNativeBytes(op, buffer.as_mut_ptr().cast(), 2, 0),
+            2
+        );
         assert_eq!(buffer, [0x00, 0xff]);
         refcnt::decref(op);
         let bytes = [0x80_u8, 0x00];
@@ -145,7 +177,8 @@ fn native_bytes_and_digit_export_round_trip() {
         };
         assert_eq!(PyLong_Export(op, &raw mut export), 0);
         assert_eq!(export.negative, 1);
-        let digits = core::slice::from_raw_parts(export.digits.cast::<u32>(), export.ndigits as usize);
+        let digits =
+            core::slice::from_raw_parts(export.digits.cast::<u32>(), export.ndigits as usize);
         assert_eq!(digits, [0, 0, 0, 1024]);
         let copy = digits.to_vec();
         PyLong_FreeExport(&raw mut export);
@@ -174,7 +207,10 @@ fn strings_parse_like_cpython() {
         assert_eq!(steal(rt, op).as_int(), -31);
         assert_eq!(end.offset_from(text.as_ptr()), 9);
         assert!(PyLong_FromString(c"12abc".as_ptr(), null_mut(), 10).is_null());
-        assert_eq!(take_message(rt), "invalid literal for int() with base 10: '12abc'");
+        assert_eq!(
+            take_message(rt),
+            "invalid literal for int() with base 10: '12abc'"
+        );
         assert!(PyLong_FromString(c"10".as_ptr(), null_mut(), 1).is_null());
         assert_eq!(take_message(rt), "int() arg 2 must be >= 2 and <= 36");
         assert_eq!(PyOS_strtol(c"  12".as_ptr(), &raw mut end, 10), 12);
@@ -183,8 +219,14 @@ fn strings_parse_like_cpython() {
         let value = PyOS_string_to_double(c"1.5abc".as_ptr(), &raw mut end, null_mut());
         assert_eq!(value, 1.5);
         assert_eq!(end.offset_from(c"1.5abc".as_ptr()), 3);
-        assert_eq!(PyOS_string_to_double(c"  1.5".as_ptr(), null_mut(), null_mut()), -1.0);
-        assert_eq!(take_message(rt), "could not convert string to float: '  1.5'");
+        assert_eq!(
+            PyOS_string_to_double(c"  1.5".as_ptr(), null_mut(), null_mut()),
+            -1.0
+        );
+        assert_eq!(
+            take_message(rt),
+            "could not convert string to float: '  1.5'"
+        );
         for (value, code, precision, flags, expected) in [
             (1.0, b'r', 0, 0, "1"),
             (1.0, b'r', 0, 2, "1.0"),
@@ -194,12 +236,16 @@ fn strings_parse_like_cpython() {
             (f64::INFINITY, b'F', 2, 0, "INF"),
         ] {
             let mut kind = -1;
-            let text = PyOS_double_to_string(value, code as c_char, precision, flags, &raw mut kind);
+            let text =
+                PyOS_double_to_string(value, code as c_char, precision, flags, &raw mut kind);
             assert_eq!(CStr::from_ptr(text).to_str().expect("ascii"), expected);
             libc::free(text.cast());
         }
         assert!(PyOS_double_to_string(1.0, b'r' as c_char, 3, 0, null_mut()).is_null());
-        assert_eq!(take_message(rt), "Python/pystrtod.c:1292: bad argument to internal function");
+        assert_eq!(
+            take_message(rt),
+            "Python/pystrtod.c:1292: bad argument to internal function"
+        );
     }
 }
 
@@ -236,13 +282,37 @@ fn float_mirrors_and_packing() {
 fn complex_arithmetic_sets_errno() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
     let _vm = interpreter(false);
-    let zero = || Py_complex { real: 0.0, imag: 0.0 };
-    let quotient = _Py_c_quot(Py_complex { real: 1.0, imag: 2.0 }, zero());
+    let zero = || Py_complex {
+        real: 0.0,
+        imag: 0.0,
+    };
+    let quotient = _Py_c_quot(
+        Py_complex {
+            real: 1.0,
+            imag: 2.0,
+        },
+        zero(),
+    );
     assert_eq!((quotient.real, quotient.imag), (0.0, 0.0));
-    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EDOM));
-    let power = _Py_c_pow(zero(), Py_complex { real: -1.0, imag: 0.0 });
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EDOM)
+    );
+    let power = _Py_c_pow(
+        zero(),
+        Py_complex {
+            real: -1.0,
+            imag: 0.0,
+        },
+    );
     assert_eq!((power.real, power.imag), (0.0, 0.0));
-    assert_eq!(_Py_c_abs(Py_complex { real: 3.0, imag: 4.0 }), 5.0);
+    assert_eq!(
+        _Py_c_abs(Py_complex {
+            real: 3.0,
+            imag: 4.0
+        }),
+        5.0
+    );
     assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(0));
 }
 
@@ -261,10 +331,16 @@ fn number_protocol_dispatches() {
         let text = steal(rt, PyNumber_ToBase(seven, 16));
         assert_eq!(Gc::<Str>::downcast(text).expect("str").to_string(), "0x7");
         assert!(PyNumber_ToBase(seven, 3).is_null());
-        assert_eq!(take_message(rt), "PyNumber_ToBase: base must be 2, 8, 10 or 16");
+        assert_eq!(
+            take_message(rt),
+            "PyNumber_ToBase: base must be 2, 8, 10 or 16"
+        );
         let none = mirror::new_ref(rt, Value::NONE);
         assert!(PyNumber_Add(seven, none).is_null());
-        assert_eq!(take_message(rt), "unsupported operand type(s) for +: 'int' and 'NoneType'");
+        assert_eq!(
+            take_message(rt),
+            "unsupported operand type(s) for +: 'int' and 'NoneType'"
+        );
         assert_eq!(PyNumber_Check(seven), 1);
         assert_eq!(PyNumber_Check(none), 0);
         assert_eq!(PyIndex_Check(seven), 1);

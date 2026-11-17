@@ -20,7 +20,7 @@ use core::ptr::null_mut;
 use abi::Value;
 use objects::{Gc, PyResult, Rt, Type, attribute, attrs, call, container, int, intern, mro, tuple};
 
-use crate::ffi::{PyObject, PyTypeObject, Py_hash_t};
+use crate::ffi::{Py_hash_t, PyObject, PyTypeObject};
 use crate::mirror::{self, KindOps, MirrorKind};
 use crate::refcnt;
 
@@ -40,29 +40,73 @@ pub struct PyDateTime_CAPI {
     /// `datetime.timezone.utc`.
     pub TimeZone_UTC: *mut PyObject,
     /// `type(year, month, day)`.
-    pub Date_FromDate: Option<unsafe extern "C" fn(c_int, c_int, c_int, *mut PyTypeObject) -> *mut PyObject>,
+    pub Date_FromDate:
+        Option<unsafe extern "C" fn(c_int, c_int, c_int, *mut PyTypeObject) -> *mut PyObject>,
     /// `type(year, month, day, hour, minute, second, usecond, tzinfo)`.
     pub DateTime_FromDateAndTime: Option<
-        unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_int, c_int, c_int, *mut PyObject, *mut PyTypeObject) -> *mut PyObject,
+        unsafe extern "C" fn(
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            *mut PyObject,
+            *mut PyTypeObject,
+        ) -> *mut PyObject,
     >,
     /// `type(hour, minute, second, usecond, tzinfo)`.
-    pub Time_FromTime:
-        Option<unsafe extern "C" fn(c_int, c_int, c_int, c_int, *mut PyObject, *mut PyTypeObject) -> *mut PyObject>,
+    pub Time_FromTime: Option<
+        unsafe extern "C" fn(
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            *mut PyObject,
+            *mut PyTypeObject,
+        ) -> *mut PyObject,
+    >,
     /// `type(days, seconds, useconds)` (always normalized).
-    pub Delta_FromDelta: Option<unsafe extern "C" fn(c_int, c_int, c_int, c_int, *mut PyTypeObject) -> *mut PyObject>,
+    pub Delta_FromDelta: Option<
+        unsafe extern "C" fn(c_int, c_int, c_int, c_int, *mut PyTypeObject) -> *mut PyObject,
+    >,
     /// `timezone(offset[, name])`.
-    pub TimeZone_FromTimeZone: Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject>,
+    pub TimeZone_FromTimeZone:
+        Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject>,
     /// `cls.fromtimestamp(*args, **kwargs)`.
-    pub DateTime_FromTimestamp: Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> *mut PyObject>,
+    pub DateTime_FromTimestamp:
+        Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> *mut PyObject>,
     /// `cls.fromtimestamp(*args)`.
-    pub Date_FromTimestamp: Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject>,
+    pub Date_FromTimestamp:
+        Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject>,
     /// [`Self::DateTime_FromDateAndTime`] with `fold`.
     pub DateTime_FromDateAndTimeAndFold: Option<
-        unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_int, c_int, c_int, *mut PyObject, c_int, *mut PyTypeObject) -> *mut PyObject,
+        unsafe extern "C" fn(
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            *mut PyObject,
+            c_int,
+            *mut PyTypeObject,
+        ) -> *mut PyObject,
     >,
     /// [`Self::Time_FromTime`] with `fold`.
-    pub Time_FromTimeAndFold:
-        Option<unsafe extern "C" fn(c_int, c_int, c_int, c_int, *mut PyObject, c_int, *mut PyTypeObject) -> *mut PyObject>,
+    pub Time_FromTimeAndFold: Option<
+        unsafe extern "C" fn(
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            *mut PyObject,
+            c_int,
+            *mut PyTypeObject,
+        ) -> *mut PyObject,
+    >,
 }
 
 impl PyDateTime_CAPI {
@@ -171,7 +215,12 @@ fn category(ty: Gc<Type>) -> Option<Category> {
     // SAFETY: the table is written only by `init`/`install` on the interpreter thread.
     let (date, date_time, time, delta) = unsafe {
         let capi = &raw const CAPI;
-        ((*capi).DateType, (*capi).DateTimeType, (*capi).TimeType, (*capi).DeltaType)
+        (
+            (*capi).DateType,
+            (*capi).DateTimeType,
+            (*capi).TimeType,
+            (*capi).DeltaType,
+        )
     };
     if derives(ty, date_time) {
         Some(Category::DateTime)
@@ -234,8 +283,11 @@ unsafe fn datetime_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResul
     unsafe { op.cast::<u8>().add(CATEGORY_OFFSET).write(kind as u8) };
     match kind {
         Category::Date | Category::DateTime => {
-            let (year, month, day) =
-                (int_slot(rt, value, "_year")?, int_slot(rt, value, "_month")?, int_slot(rt, value, "_day")?);
+            let (year, month, day) = (
+                int_slot(rt, value, "_year")?,
+                int_slot(rt, value, "_month")?,
+                int_slot(rt, value, "_day")?,
+            );
             let date = [(year >> 8) as u8, year as u8, month as u8, day as u8];
             if kind == Category::Date {
                 let fields = op.cast::<DateObject>();
@@ -261,7 +313,18 @@ unsafe fn datetime_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResul
             unsafe {
                 (*fields).hashcode = -1;
                 (*fields).hastzinfo = c_char::from(!tzinfo.is_null());
-                (*fields).data = [date[0], date[1], date[2], date[3], hour as u8, minute as u8, second as u8, u0, u1, u2];
+                (*fields).data = [
+                    date[0],
+                    date[1],
+                    date[2],
+                    date[3],
+                    hour as u8,
+                    minute as u8,
+                    second as u8,
+                    u0,
+                    u1,
+                    u2,
+                ];
                 (*fields).fold = fold as u8;
                 (*fields).tzinfo = tzinfo;
             }
@@ -510,7 +573,12 @@ unsafe fn construct(
 ///
 /// # Safety
 /// As for [`construct`]; exported-function contract.
-unsafe fn construct_c(tp: *mut PyTypeObject, ints: &[c_int], tzinfo: Option<*mut PyObject>, fold: Option<c_int>) -> *mut PyObject {
+unsafe fn construct_c(
+    tp: *mut PyTypeObject,
+    ints: &[c_int],
+    tzinfo: Option<*mut PyObject>,
+    fold: Option<c_int>,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded caller contract.
@@ -520,7 +588,12 @@ unsafe fn construct_c(tp: *mut PyTypeObject, ints: &[c_int], tzinfo: Option<*mut
 }
 
 /// `Date_FromDate`.
-unsafe extern "C" fn date_from_date(year: c_int, month: c_int, day: c_int, tp: *mut PyTypeObject) -> *mut PyObject {
+unsafe extern "C" fn date_from_date(
+    year: c_int,
+    month: c_int,
+    day: c_int,
+    tp: *mut PyTypeObject,
+) -> *mut PyObject {
     // SAFETY: C API contract.
     unsafe { construct_c(tp, &[year, month, day], None, None) }
 }
@@ -538,7 +611,14 @@ unsafe extern "C" fn datetime_from_date_and_time(
     tp: *mut PyTypeObject,
 ) -> *mut PyObject {
     // SAFETY: C API contract.
-    unsafe { construct_c(tp, &[year, month, day, hour, minute, second, usecond], Some(tzinfo), None) }
+    unsafe {
+        construct_c(
+            tp,
+            &[year, month, day, hour, minute, second, usecond],
+            Some(tzinfo),
+            None,
+        )
+    }
 }
 
 /// `DateTime_FromDateAndTimeAndFold`.
@@ -555,7 +635,14 @@ unsafe extern "C" fn datetime_from_date_and_time_and_fold(
     tp: *mut PyTypeObject,
 ) -> *mut PyObject {
     // SAFETY: C API contract.
-    unsafe { construct_c(tp, &[year, month, day, hour, minute, second, usecond], Some(tzinfo), Some(fold)) }
+    unsafe {
+        construct_c(
+            tp,
+            &[year, month, day, hour, minute, second, usecond],
+            Some(tzinfo),
+            Some(fold),
+        )
+    }
 }
 
 /// `Time_FromTime`.
@@ -582,7 +669,14 @@ unsafe extern "C" fn time_from_time_and_fold(
     tp: *mut PyTypeObject,
 ) -> *mut PyObject {
     // SAFETY: C API contract.
-    unsafe { construct_c(tp, &[hour, minute, second, usecond], Some(tzinfo), Some(fold)) }
+    unsafe {
+        construct_c(
+            tp,
+            &[hour, minute, second, usecond],
+            Some(tzinfo),
+            Some(fold),
+        )
+    }
 }
 
 /// `Delta_FromDelta`: the class normalizes, so `normalize` changes nothing.
@@ -598,7 +692,10 @@ unsafe extern "C" fn delta_from_delta(
 }
 
 /// `TimeZone_FromTimeZone`: `timezone(offset)` or `timezone(offset, name)`.
-unsafe extern "C" fn timezone_from_timezone(offset: *mut PyObject, name: *mut PyObject) -> *mut PyObject {
+unsafe extern "C" fn timezone_from_timezone(
+    offset: *mut PyObject,
+    name: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: the kept `timezone` class, valid objects (C API contract).
@@ -611,7 +708,11 @@ unsafe extern "C" fn timezone_from_timezone(offset: *mut PyObject, name: *mut Py
 ///
 /// # Safety
 /// After installation; `offset` valid, `name` null or valid.
-unsafe fn timezone_call(rt: &mut Rt, offset: *mut PyObject, name: *mut PyObject) -> PyResult<Value> {
+unsafe fn timezone_call(
+    rt: &mut Rt,
+    offset: *mut PyObject,
+    name: *mut PyObject,
+) -> PyResult<Value> {
     // SAFETY: the installed class and valid objects (caller contract).
     unsafe {
         let class = mirror::value(rt, (&raw const TIMEZONE).read())?;
@@ -628,7 +729,11 @@ unsafe fn timezone_call(rt: &mut Rt, offset: *mut PyObject, name: *mut PyObject)
 ///
 /// # Safety
 /// Exported-function contract; `cls`, `args` valid, `kwargs` null or valid.
-unsafe fn from_timestamp(cls: *mut PyObject, args: *mut PyObject, kwargs: *mut PyObject) -> *mut PyObject {
+unsafe fn from_timestamp(
+    cls: *mut PyObject,
+    args: *mut PyObject,
+    kwargs: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid object (C API contract).
@@ -649,7 +754,11 @@ unsafe fn from_timestamp(cls: *mut PyObject, args: *mut PyObject, kwargs: *mut P
 }
 
 /// `DateTime_FromTimestamp`.
-unsafe extern "C" fn datetime_from_timestamp(cls: *mut PyObject, args: *mut PyObject, kwargs: *mut PyObject) -> *mut PyObject {
+unsafe extern "C" fn datetime_from_timestamp(
+    cls: *mut PyObject,
+    args: *mut PyObject,
+    kwargs: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: C API contract.
     unsafe { from_timestamp(cls, args, kwargs) }
 }

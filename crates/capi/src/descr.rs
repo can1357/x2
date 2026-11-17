@@ -11,7 +11,10 @@
 //! Like method definitions, each distinct C accessor gets one leaked [`MethodDef`] (the
 //! objects API stores `&'static MethodDef`), deduplicated by C address, owner and contents.
 
-#![expect(non_upper_case_globals, reason = "CPython `Py_T_*` member type names in patterns")]
+#![expect(
+    non_upper_case_globals,
+    reason = "CPython `Py_T_*` member type names in patterns"
+)]
 
 use core::ffi::{CStr, c_char, c_int, c_long, c_ulong, c_void};
 use core::mem::transmute;
@@ -39,12 +42,11 @@ use crate::call::{self, CArgs};
 use crate::cfunction::{self, DefKind};
 use crate::ffi::{
     METH_CLASS, METH_METHOD, METH_STATIC, Py_AUDIT_READ, Py_READONLY, Py_RELATIVE_OFFSET,
-    Py_T_BOOL, Py_T_BYTE, Py_T_CHAR, Py_T_DOUBLE, Py_T_FLOAT, Py_T_INT, Py_T_LONG,
-    Py_T_LONGLONG, Py_T_OBJECT_EX, Py_T_PYSSIZET, Py_T_SHORT, Py_T_STRING, Py_T_STRING_INPLACE,
-    Py_T_UBYTE, Py_T_UINT, Py_T_ULONG, Py_T_ULONGLONG, Py_T_USHORT, PyDescrObject,
-    PyGetSetDef, PyGetSetDescrObject, PyMemberDef, PyMemberDescrObject, PyMethodDef,
-    PyMethodDescrObject, PyObject, PyTypeObject, PyWrapperDescrObject, T_NONE, T_OBJECT,
-    vectorcallfunc, wrapperbase,
+    Py_T_BOOL, Py_T_BYTE, Py_T_CHAR, Py_T_DOUBLE, Py_T_FLOAT, Py_T_INT, Py_T_LONG, Py_T_LONGLONG,
+    Py_T_OBJECT_EX, Py_T_PYSSIZET, Py_T_SHORT, Py_T_STRING, Py_T_STRING_INPLACE, Py_T_UBYTE,
+    Py_T_UINT, Py_T_ULONG, Py_T_ULONGLONG, Py_T_USHORT, PyDescrObject, PyGetSetDef,
+    PyGetSetDescrObject, PyMemberDef, PyMemberDescrObject, PyMethodDef, PyMethodDescrObject,
+    PyObject, PyTypeObject, PyWrapperDescrObject, T_NONE, T_OBJECT, vectorcallfunc, wrapperbase,
 };
 use crate::mirror::{self, AddrMap, KindOps, MirrorKind};
 use crate::pins::{PinKey, Role};
@@ -136,14 +138,17 @@ pub(crate) enum DocSource {
 /// show in `__doc__`.
 pub(crate) fn record_doc_source(def: &'static MethodDef, source: DocSource) {
     DOC_SOURCES.with(|sources| {
-        sources.borrow_mut().insert(ptr::from_ref(def).addr(), source);
+        sources
+            .borrow_mut()
+            .insert(ptr::from_ref(def).addr(), source);
     });
 }
 
 /// The objects runtime's foreign-doc hook: the current docstring of a definition made from C,
 /// read from its C definition (`None` when it has none or `def` was not made from C).
 fn foreign_doc(def: &'static MethodDef) -> Option<String> {
-    let source = DOC_SOURCES.with(|sources| sources.borrow().get(&ptr::from_ref(def).addr()).copied())?;
+    let source =
+        DOC_SOURCES.with(|sources| sources.borrow().get(&ptr::from_ref(def).addr()).copied())?;
     // SAFETY: recorded C definitions outlive their x2 definitions (CPython's requirement for
     // method tables and descriptor definitions).
     let doc = unsafe {
@@ -175,7 +180,10 @@ fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
 }
 
 /// Registers the `Descr` mirror kind.
-#[expect(clippy::unnecessary_wraps, reason = "the area init signature of contract §3.2")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the area init signature of contract §3.2"
+)]
 pub(crate) fn init(rt: &mut Rt) -> PyResult<()> {
     // SAFETY: called by `crate::init` after the state exists.
     unsafe { mirror::register_kind(MirrorKind::Descr, &DESCR_OPS) };
@@ -217,7 +225,9 @@ const fn descr_size(_rt: &Rt, _value: Value) -> usize {
 /// The owner type and name of a descriptor value.
 fn descriptor_parts(rt: &mut Rt, value: Value) -> PyResult<(Gc<Type>, Value)> {
     if let Some(function) = Gc::<NativeFunction>::downcast(value) {
-        let owner = function.owner().unwrap_or_else(|| rt.ty(BuiltinType::Object));
+        let owner = function
+            .owner()
+            .unwrap_or_else(|| rt.ty(BuiltinType::Object));
         let name = objects::string::from_str(rt, function.def().name)?;
         return Ok((owner, name));
     }
@@ -254,7 +264,9 @@ unsafe fn descr_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<(
     let ty = rt.type_of(value);
     let pointer: *mut c_void = if let Some(function) = Gc::<NativeFunction>::downcast(value) {
         let def = function.def();
-        if ty == rt.ty(BuiltinType::MethodDescriptor) || ty == rt.ty(BuiltinType::ClassMethodDescriptor) {
+        if ty == rt.ty(BuiltinType::MethodDescriptor)
+            || ty == rt.ty(BuiltinType::ClassMethodDescriptor)
+        {
             let ml: *mut PyMethodDef = match cfunction::c_method_of(def) {
                 Some(cmethod) => cmethod.ml,
                 None => synthesized_method(rt, def)?,
@@ -311,7 +323,9 @@ fn member_definition(rt: &mut Rt, value: Value, name: Value) -> PyResult<*mut Py
     if let Some(address) = recorded {
         let def = address as *mut PyMemberDef;
         // SAFETY: recorded definitions outlive their descriptors (CPython's requirement).
-        let same = unsafe { !(*def).name.is_null() && CStr::from_ptr((*def).name).to_bytes() == text.as_bytes() };
+        let same = unsafe {
+            !(*def).name.is_null() && CStr::from_ptr((*def).name).to_bytes() == text.as_bytes()
+        };
         if same {
             return Ok(def);
         }
@@ -369,7 +383,12 @@ fn accessor_of(def: &'static MethodDef) -> Option<&'static ForeignAccessor> {
 
 /// The wrapper behind `def` when `PyDescr_NewWrapper` made it.
 fn wrapper_of(def: &'static MethodDef) -> Option<&'static CWrapper> {
-    with_registry(|registry| registry.wrapper_by_def.get(&ptr::from_ref(def).addr()).copied())
+    with_registry(|registry| {
+        registry
+            .wrapper_by_def
+            .get(&ptr::from_ref(def).addr())
+            .copied()
+    })
 }
 
 /// The leaked x2 definition of a `PyGetSetDef`/`PyMemberDef` of `owner` (deduplicated).
@@ -440,11 +459,12 @@ unsafe fn accessor_def(
             AccessorKind::Member => DocSource::Member(def.cast()),
         };
         record_doc_source(made, source);
-        registry
-            .accessors
-            .entry(key)
-            .or_default()
-            .push((name_ptr.addr(), doc_ptr.addr(), owner_name, made));
+        registry.accessors.entry(key).or_default().push((
+            name_ptr.addr(),
+            doc_ptr.addr(),
+            owner_name,
+            made,
+        ));
     });
     Ok(made)
 }
@@ -522,7 +542,12 @@ fn getset_get(rt: &mut Rt, def: &'static MethodDef, obj: Value) -> PyResult<Valu
 }
 
 /// The setter body of a `PyGetSetDef` (`getset_set`): `set(self, value or NULL, closure)`.
-fn getset_set(rt: &mut Rt, def: &'static MethodDef, obj: Value, value: Option<Value>) -> PyResult<()> {
+fn getset_set(
+    rt: &mut Rt,
+    def: &'static MethodDef,
+    obj: Value,
+    value: Option<Value>,
+) -> PyResult<()> {
     let accessor = accessor(def);
     let getset = accessor.def.cast::<PyGetSetDef>();
     // SAFETY: a valid definition.
@@ -575,7 +600,12 @@ fn member_get(rt: &mut Rt, def: &'static MethodDef, obj: Value) -> PyResult<Valu
 }
 
 /// The setter body of a `PyMemberDef` (`member_set`): `PyMember_SetOne`.
-fn member_set(rt: &mut Rt, def: &'static MethodDef, obj: Value, value: Option<Value>) -> PyResult<()> {
+fn member_set(
+    rt: &mut Rt,
+    def: &'static MethodDef,
+    obj: Value,
+    value: Option<Value>,
+) -> PyResult<()> {
     let member = accessor(def).def.cast::<PyMemberDef>().cast_mut();
     // SAFETY: after init.
     let op = unsafe { mirror::try_new_ref(rt, obj) }?;
@@ -732,12 +762,14 @@ fn as_ssize(rt: &mut Rt, value: Value) -> PyResult<isize> {
         return Err(rt.raise(Exc::TypeError, "an integer is required"));
     }
     let exact = int::to_exact(rt, value)?;
-    int::to_i64(exact).map(|small| small as isize).ok_or_else(|| {
-        rt.raise(
-            Exc::OverflowError,
-            "Python int too large to convert to C ssize_t",
-        )
-    })
+    int::to_i64(exact)
+        .map(|small| small as isize)
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C ssize_t",
+            )
+        })
 }
 
 /// `PyMember_SetOne` on x2 values: stores `value` (`None` deletes) into the member `def` of
@@ -820,8 +852,11 @@ unsafe fn set_one(
                 }
             }
             Py_T_UINT => {
-                let (bits, negative) =
-                    as_unsigned(rt, value, "Python int too large to convert to C unsigned long")?;
+                let (bits, negative) = as_unsigned(
+                    rt,
+                    value,
+                    "Python int too large to convert to C unsigned long",
+                )?;
                 write::<u32>(addr, bits as u32);
                 if negative {
                     truncation(rt, "Writing negative value into unsigned field")?;
@@ -831,8 +866,11 @@ unsafe fn set_one(
             }
             Py_T_LONG => write::<c_long>(addr, as_long(rt, value)?),
             Py_T_ULONG => {
-                let (bits, negative) =
-                    as_unsigned(rt, value, "Python int too large to convert to C unsigned long")?;
+                let (bits, negative) = as_unsigned(
+                    rt,
+                    value,
+                    "Python int too large to convert to C unsigned long",
+                )?;
                 write::<c_ulong>(addr, bits);
                 if negative {
                     truncation(rt, "Writing negative value into unsigned field")?;
@@ -855,10 +893,9 @@ unsafe fn set_one(
                     .map(|text| text.to_string())
                     .filter(|text| text.len() == 1);
                 let Some(single) = single else {
-                    return Err(rt.raise(
-                        Exc::TypeError,
-                        "bad argument type for built-in operation",
-                    ));
+                    return Err(
+                        rt.raise(Exc::TypeError, "bad argument type for built-in operation")
+                    );
                 };
                 write::<u8>(addr, single.as_bytes()[0]);
             }
@@ -915,7 +952,10 @@ unsafe fn store_object(
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyMember_GetOne(obj_addr: *const c_char, l: *mut PyMemberDef) -> *mut PyObject {
+pub unsafe extern "C" fn PyMember_GetOne(
+    obj_addr: *const c_char,
+    l: *mut PyMemberDef,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if obj_addr.is_null() || l.is_null() {
@@ -935,7 +975,11 @@ pub unsafe extern "C" fn PyMember_GetOne(obj_addr: *const c_char, l: *mut PyMemb
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyMember_SetOne(addr: *mut c_char, l: *mut PyMemberDef, v: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyMember_SetOne(
+    addr: *mut c_char,
+    l: *mut PyMemberDef,
+    v: *mut PyObject,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if addr.is_null() || l.is_null() {
@@ -990,7 +1034,11 @@ fn type_pointer(rt: &mut Rt, owner: Gc<Type>) -> PyResult<*mut PyTypeObject> {
 ///
 /// # Safety
 /// After init; `ml` is null or a valid definition that outlives `owner`.
-pub(crate) unsafe fn method_value(rt: &mut Rt, owner: Gc<Type>, ml: *mut PyMethodDef) -> PyResult<Value> {
+pub(crate) unsafe fn method_value(
+    rt: &mut Rt,
+    owner: Gc<Type>,
+    ml: *mut PyMethodDef,
+) -> PyResult<Value> {
     if ml.is_null() {
         return Err(call::bad_internal_call(rt, ""));
     }
@@ -1018,7 +1066,11 @@ pub(crate) unsafe fn method_value(rt: &mut Rt, owner: Gc<Type>, ml: *mut PyMetho
 ///
 /// # Safety
 /// After init; `def` is null or a valid definition that outlives `owner`.
-pub(crate) unsafe fn getset_value(rt: &mut Rt, owner: Gc<Type>, def: *mut PyGetSetDef) -> PyResult<Value> {
+pub(crate) unsafe fn getset_value(
+    rt: &mut Rt,
+    owner: Gc<Type>,
+    def: *mut PyGetSetDef,
+) -> PyResult<Value> {
     if def.is_null() {
         return Err(call::bad_internal_call(rt, ""));
     }
@@ -1032,7 +1084,11 @@ pub(crate) unsafe fn getset_value(rt: &mut Rt, owner: Gc<Type>, def: *mut PyGetS
 ///
 /// # Safety
 /// After init; `def` is null or a valid definition that outlives `owner`.
-pub(crate) unsafe fn member_value(rt: &mut Rt, owner: Gc<Type>, def: *mut PyMemberDef) -> PyResult<Value> {
+pub(crate) unsafe fn member_value(
+    rt: &mut Rt,
+    owner: Gc<Type>,
+    def: *mut PyMemberDef,
+) -> PyResult<Value> {
     if def.is_null() {
         return Err(call::bad_internal_call(rt, ""));
     }
@@ -1055,7 +1111,10 @@ pub(crate) unsafe fn member_value(rt: &mut Rt, owner: Gc<Type>, def: *mut PyMemb
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyDescr_NewMethod(type_: *mut PyTypeObject, method: *mut PyMethodDef) -> *mut PyObject {
+pub unsafe extern "C" fn PyDescr_NewMethod(
+    type_: *mut PyTypeObject,
+    method: *mut PyMethodDef,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {
@@ -1071,7 +1130,8 @@ pub unsafe extern "C" fn PyDescr_NewMethod(type_: *mut PyTypeObject, method: *mu
             null_mut()
         };
         // SAFETY: as above.
-        let def = unsafe { cfunction::method_def(rt, method, class, Some(owner), DefKind::Method) }?;
+        let def =
+            unsafe { cfunction::method_def(rt, method, class, Some(owner), DefKind::Method) }?;
         descr::from_method_def(rt, owner, def)
     })();
     // SAFETY: after init.
@@ -1083,7 +1143,10 @@ pub unsafe extern "C" fn PyDescr_NewMethod(type_: *mut PyTypeObject, method: *mu
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyDescr_NewClassMethod(type_: *mut PyTypeObject, method: *mut PyMethodDef) -> *mut PyObject {
+pub unsafe extern "C" fn PyDescr_NewClassMethod(
+    type_: *mut PyTypeObject,
+    method: *mut PyMethodDef,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {
@@ -1099,9 +1162,8 @@ pub unsafe extern "C" fn PyDescr_NewClassMethod(type_: *mut PyTypeObject, method
             null_mut()
         };
         // SAFETY: as above.
-        let def = unsafe {
-            cfunction::method_def(rt, method, class, Some(owner), DefKind::ClassMethod)
-        }?;
+        let def =
+            unsafe { cfunction::method_def(rt, method, class, Some(owner), DefKind::ClassMethod) }?;
         descr::from_method_def(rt, owner, def)
     })();
     // SAFETY: after init.
@@ -1113,7 +1175,10 @@ pub unsafe extern "C" fn PyDescr_NewClassMethod(type_: *mut PyTypeObject, method
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyDescr_NewMember(type_: *mut PyTypeObject, member: *mut PyMemberDef) -> *mut PyObject {
+pub unsafe extern "C" fn PyDescr_NewMember(
+    type_: *mut PyTypeObject,
+    member: *mut PyMemberDef,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {
@@ -1140,7 +1205,10 @@ pub unsafe extern "C" fn PyDescr_NewMember(type_: *mut PyTypeObject, member: *mu
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyDescr_NewGetSet(type_: *mut PyTypeObject, getset: *mut PyGetSetDef) -> *mut PyObject {
+pub unsafe extern "C" fn PyDescr_NewGetSet(
+    type_: *mut PyTypeObject,
+    getset: *mut PyGetSetDef,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {
@@ -1218,7 +1286,9 @@ unsafe fn wrapper_def(
     let made: &'static MethodDef = Box::leak(Box::new(made));
     with_registry(|registry| {
         registry.wrappers.insert(key, made);
-        registry.wrapper_by_def.insert(ptr::from_ref(made).addr(), wrapper);
+        registry
+            .wrapper_by_def
+            .insert(ptr::from_ref(made).addr(), wrapper);
         record_doc_source(made, DocSource::Wrapper(base));
     });
     Ok(made)
@@ -1266,7 +1336,12 @@ fn call_c_wrapper(
         unsafe {
             let function = transmute::<
                 unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut c_void) -> *mut PyObject,
-                unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut c_void, *mut PyObject) -> *mut PyObject,
+                unsafe extern "C" fn(
+                    *mut PyObject,
+                    *mut PyObject,
+                    *mut c_void,
+                    *mut PyObject,
+                ) -> *mut PyObject,
             >(function);
             function(owned.get(0), owned.get(1), wrapper.wrapped, kwargs)
         }
@@ -1278,7 +1353,9 @@ fn call_c_wrapper(
     let owner = wrapper.owner_name;
     // SAFETY: the wrapper returned a new reference or null.
     let result = unsafe {
-        call::check_result(rt, raw, |_| format!("<slot wrapper '{name}' of '{owner}' objects>"))
+        call::check_result(rt, raw, |_| {
+            format!("<slot wrapper '{name}' of '{owner}' objects>")
+        })
     };
     owned.release();
     drop(scope);
@@ -1455,7 +1532,14 @@ pub unsafe extern "C" fn PyMethod_Function(im: *mut PyObject) -> *mut PyObject {
         return null_mut();
     };
     // SAFETY: `im` owns the pin.
-    unsafe { mirror::borrow_in(rt, im, PinKey::Role(Role::MethodFunction), method.function()) }
+    unsafe {
+        mirror::borrow_in(
+            rt,
+            im,
+            PinKey::Role(Role::MethodFunction),
+            method.function(),
+        )
+    }
 }
 
 /// `PyMethod_Self`: `__self__` of a `method` (borrowed); NULL with `SystemError` for anything
@@ -1491,8 +1575,11 @@ static INSTANCEMETHOD_METHODS: &[MethodDef] = &[
         },
     )
     .with_doc("Return an attribute of instance, which is of type owner."),
-    MethodDef::method("__getattribute__", NativeFn::OneArg(instancemethod_getattribute))
-        .with_doc("Return getattr(self, name)."),
+    MethodDef::method(
+        "__getattribute__",
+        NativeFn::OneArg(instancemethod_getattribute),
+    )
+    .with_doc("Return getattr(self, name)."),
     MethodDef::method("__repr__", NativeFn::NoArgs(instancemethod_repr))
         .with_doc("Return repr(self)."),
     MethodDef::getter("__func__", instancemethod_func).as_member(),
@@ -1527,13 +1614,25 @@ pub(crate) fn instancemethod_type(rt: &mut Rt) -> PyResult<Gc<Type>> {
 /// The function an `instancemethod` wraps.
 fn wrapped_function(rt: &Rt, this: Value) -> Value {
     let function = instance::field(rt, this, 0);
-    if function.is_unbound() { Value::NONE } else { function }
+    if function.is_unbound() {
+        Value::NONE
+    } else {
+        function
+    }
 }
 
 /// `instancemethod(function)`.
-fn instancemethod_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
+fn instancemethod_new(
+    rt: &mut Rt,
+    class: Value,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
     if call::keyword_count(kwnames) != 0 {
-        return Err(rt.raise(Exc::TypeError, "instancemethod() takes no keyword arguments"));
+        return Err(rt.raise(
+            Exc::TypeError,
+            "instancemethod() takes no keyword arguments",
+        ));
     }
     if args.len() != 1 {
         return Err(rt.raise(
@@ -1559,7 +1658,12 @@ fn new_instancemethod(rt: &mut Rt, class: Gc<Type>, function: Value) -> PyResult
 }
 
 /// `instancemethod(*args, **kwargs)`: calls the function.
-fn instancemethod_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
+fn instancemethod_call(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
     let function = wrapped_function(rt, this);
     objects::call::call(rt, function, args, kwnames)
 }
@@ -1578,7 +1682,10 @@ fn instancemethod_getattribute(rt: &mut Rt, this: Value, name: Value) -> PyResul
     if !rt.has_type_flags(name, TypeFlags::STR_SUBCLASS) {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("attribute name must be string, not '{}'", rt.type_name(name)),
+            format!(
+                "attribute name must be string, not '{}'",
+                rt.type_name(name)
+            ),
         ));
     }
     if let Some(found) = attrs::generic_getattr(rt, this, name)? {
@@ -1599,7 +1706,10 @@ fn instancemethod_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 /// `__func__`.
-#[expect(clippy::unnecessary_wraps, reason = "a getter of the objects method table returns PyResult")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a getter of the objects method table returns PyResult"
+)]
 fn instancemethod_func(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(wrapped_function(rt, this))
 }
@@ -1665,7 +1775,11 @@ pub unsafe extern "C" fn PyInstanceMethod_Function(im: *mut PyObject) -> *mut Py
 ///
 /// # Safety
 /// After init; `op` is null or a valid object.
-unsafe fn python_function(rt: &mut Rt, op: *mut PyObject, location: &str) -> PyResult<Gc<Function>> {
+unsafe fn python_function(
+    rt: &mut Rt,
+    op: *mut PyObject,
+    location: &str,
+) -> PyResult<Gc<Function>> {
     if !op.is_null()
         // SAFETY: a valid object.
         && let Ok(value) = unsafe { mirror::value(rt, op) }
@@ -1713,9 +1827,13 @@ unsafe fn function_member(
 pub unsafe extern "C" fn PyFunction_GetCode(op: *mut PyObject) -> *mut PyObject {
     // SAFETY: exported-function contract.
     unsafe {
-        function_member(op, "Objects/funcobject.c:385", Role::FuncCode, false, |rt, function| {
-            Ok(function.code().value(rt))
-        })
+        function_member(
+            op,
+            "Objects/funcobject.c:385",
+            Role::FuncCode,
+            false,
+            |rt, function| Ok(function.code().value(rt)),
+        )
     }
 }
 
@@ -1727,9 +1845,13 @@ pub unsafe extern "C" fn PyFunction_GetCode(op: *mut PyObject) -> *mut PyObject 
 pub unsafe extern "C" fn PyFunction_GetGlobals(op: *mut PyObject) -> *mut PyObject {
     // SAFETY: exported-function contract.
     unsafe {
-        function_member(op, "Objects/funcobject.c:395", Role::FuncGlobals, false, |_, function| {
-            Ok(function.globals())
-        })
+        function_member(
+            op,
+            "Objects/funcobject.c:395",
+            Role::FuncGlobals,
+            false,
+            |_, function| Ok(function.globals()),
+        )
     }
 }
 
@@ -1741,9 +1863,13 @@ pub unsafe extern "C" fn PyFunction_GetGlobals(op: *mut PyObject) -> *mut PyObje
 pub unsafe extern "C" fn PyFunction_GetModule(op: *mut PyObject) -> *mut PyObject {
     // SAFETY: exported-function contract.
     unsafe {
-        function_member(op, "Objects/funcobject.c:405", Role::FuncModule, false, |_, function| {
-            Ok(function.field(FunctionField::Module))
-        })
+        function_member(
+            op,
+            "Objects/funcobject.c:405",
+            Role::FuncModule,
+            false,
+            |_, function| Ok(function.field(FunctionField::Module)),
+        )
     }
 }
 
@@ -1755,9 +1881,13 @@ pub unsafe extern "C" fn PyFunction_GetModule(op: *mut PyObject) -> *mut PyObjec
 pub unsafe extern "C" fn PyFunction_GetDefaults(op: *mut PyObject) -> *mut PyObject {
     // SAFETY: exported-function contract.
     unsafe {
-        function_member(op, "Objects/funcobject.c:415", Role::FuncDefaults, true, |_, function| {
-            Ok(function.defaults())
-        })
+        function_member(
+            op,
+            "Objects/funcobject.c:415",
+            Role::FuncDefaults,
+            true,
+            |_, function| Ok(function.defaults()),
+        )
     }
 }
 
@@ -1770,9 +1900,13 @@ pub unsafe extern "C" fn PyFunction_GetDefaults(op: *mut PyObject) -> *mut PyObj
 pub unsafe extern "C" fn PyFunction_GetKwDefaults(op: *mut PyObject) -> *mut PyObject {
     // SAFETY: exported-function contract.
     unsafe {
-        function_member(op, "Objects/funcobject.c:464", Role::FuncKwDefaults, true, |_, function| {
-            Ok(function.kwdefaults())
-        })
+        function_member(
+            op,
+            "Objects/funcobject.c:464",
+            Role::FuncKwDefaults,
+            true,
+            |_, function| Ok(function.kwdefaults()),
+        )
     }
 }
 
@@ -1784,9 +1918,13 @@ pub unsafe extern "C" fn PyFunction_GetKwDefaults(op: *mut PyObject) -> *mut PyO
 pub unsafe extern "C" fn PyFunction_GetClosure(op: *mut PyObject) -> *mut PyObject {
     // SAFETY: exported-function contract.
     unsafe {
-        function_member(op, "Objects/funcobject.c:503", Role::FuncClosure, true, |_, function| {
-            Ok(function.closure())
-        })
+        function_member(
+            op,
+            "Objects/funcobject.c:503",
+            Role::FuncClosure,
+            true,
+            |_, function| Ok(function.closure()),
+        )
     }
 }
 
@@ -1798,11 +1936,17 @@ pub unsafe extern "C" fn PyFunction_GetClosure(op: *mut PyObject) -> *mut PyObje
 pub unsafe extern "C" fn PyFunction_GetAnnotations(op: *mut PyObject) -> *mut PyObject {
     // SAFETY: exported-function contract.
     unsafe {
-        function_member(op, "Objects/funcobject.c:589", Role::FuncAnnotations, true, |rt, function| {
-            let value = function.value(rt);
-            let key = rt.name(Name::Annotations);
-            attribute::getattr(rt, value, key)
-        })
+        function_member(
+            op,
+            "Objects/funcobject.c:589",
+            Role::FuncAnnotations,
+            true,
+            |rt, function| {
+                let value = function.value(rt);
+                let key = rt.name(Name::Annotations);
+                attribute::getattr(rt, value, key)
+            },
+        )
     }
 }
 
@@ -1846,16 +1990,25 @@ unsafe fn set_function_member(
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyFunction_SetDefaults(op: *mut PyObject, defaults: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyFunction_SetDefaults(
+    op: *mut PyObject,
+    defaults: *mut PyObject,
+) -> c_int {
     // SAFETY: exported-function contract.
     unsafe {
-        set_function_member(op, defaults, "Objects/funcobject.c:425", FunctionField::Defaults, |rt, value| {
-            if Gc::<Tuple>::downcast(value).is_some() {
-                Ok(())
-            } else {
-                Err(rt.raise(Exc::SystemError, "non-tuple default args"))
-            }
-        })
+        set_function_member(
+            op,
+            defaults,
+            "Objects/funcobject.c:425",
+            FunctionField::Defaults,
+            |rt, value| {
+                if Gc::<Tuple>::downcast(value).is_some() {
+                    Ok(())
+                } else {
+                    Err(rt.raise(Exc::SystemError, "non-tuple default args"))
+                }
+            },
+        )
     }
 }
 
@@ -1864,16 +2017,25 @@ pub unsafe extern "C" fn PyFunction_SetDefaults(op: *mut PyObject, defaults: *mu
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyFunction_SetKwDefaults(op: *mut PyObject, defaults: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyFunction_SetKwDefaults(
+    op: *mut PyObject,
+    defaults: *mut PyObject,
+) -> c_int {
     // SAFETY: exported-function contract.
     unsafe {
-        set_function_member(op, defaults, "Objects/funcobject.c:474", FunctionField::KwDefaults, |rt, value| {
-            if Gc::<Dict>::downcast(value).is_some() {
-                Ok(())
-            } else {
-                Err(rt.raise(Exc::SystemError, "non-dict keyword only default args"))
-            }
-        })
+        set_function_member(
+            op,
+            defaults,
+            "Objects/funcobject.c:474",
+            FunctionField::KwDefaults,
+            |rt, value| {
+                if Gc::<Dict>::downcast(value).is_some() {
+                    Ok(())
+                } else {
+                    Err(rt.raise(Exc::SystemError, "non-dict keyword only default args"))
+                }
+            },
+        )
     }
 }
 
@@ -1885,16 +2047,22 @@ pub unsafe extern "C" fn PyFunction_SetKwDefaults(op: *mut PyObject, defaults: *
 pub unsafe extern "C" fn PyFunction_SetClosure(op: *mut PyObject, closure: *mut PyObject) -> c_int {
     // SAFETY: exported-function contract.
     unsafe {
-        set_function_member(op, closure, "Objects/funcobject.c:513", FunctionField::Closure, |rt, value| {
-            if Gc::<Tuple>::downcast(value).is_some() {
-                Ok(())
-            } else {
-                Err(rt.raise(
-                    Exc::SystemError,
-                    format!("expected tuple for closure, got '{}'", rt.type_name(value)),
-                ))
-            }
-        })
+        set_function_member(
+            op,
+            closure,
+            "Objects/funcobject.c:513",
+            FunctionField::Closure,
+            |rt, value| {
+                if Gc::<Tuple>::downcast(value).is_some() {
+                    Ok(())
+                } else {
+                    Err(rt.raise(
+                        Exc::SystemError,
+                        format!("expected tuple for closure, got '{}'", rt.type_name(value)),
+                    ))
+                }
+            },
+        )
     }
 }
 
@@ -1903,16 +2071,25 @@ pub unsafe extern "C" fn PyFunction_SetClosure(op: *mut PyObject, closure: *mut 
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyFunction_SetAnnotations(op: *mut PyObject, annotations: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyFunction_SetAnnotations(
+    op: *mut PyObject,
+    annotations: *mut PyObject,
+) -> c_int {
     // SAFETY: exported-function contract.
     unsafe {
-        set_function_member(op, annotations, "Objects/funcobject.c:599", FunctionField::Annotations, |rt, value| {
-            if Gc::<Dict>::downcast(value).is_some() {
-                Ok(())
-            } else {
-                Err(rt.raise(Exc::SystemError, "non-dict annotations"))
-            }
-        })
+        set_function_member(
+            op,
+            annotations,
+            "Objects/funcobject.c:599",
+            FunctionField::Annotations,
+            |rt, value| {
+                if Gc::<Dict>::downcast(value).is_some() {
+                    Ok(())
+                } else {
+                    Err(rt.raise(Exc::SystemError, "non-dict annotations"))
+                }
+            },
+        )
     }
 }
 
@@ -1922,14 +2099,21 @@ pub unsafe extern "C" fn PyFunction_SetAnnotations(op: *mut PyObject, annotation
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyFunction_SetVectorcall(_func: *mut PyObject, _vectorcall: vectorcallfunc) {}
+pub unsafe extern "C" fn PyFunction_SetVectorcall(
+    _func: *mut PyObject,
+    _vectorcall: vectorcallfunc,
+) {
+}
 
 /// `PyFunction_New`: a function for `code` with `globals` (`__qualname__` from the code).
 ///
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyFunction_New(code: *mut PyObject, globals: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyFunction_New(
+    code: *mut PyObject,
+    globals: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     unsafe { PyFunction_NewWithQualName(code, globals, null_mut()) }
 }
@@ -1957,8 +2141,10 @@ pub unsafe extern "C" fn PyFunction_NewWithQualName(
         let code_value = unsafe { mirror::value(rt, code) }?;
         // SAFETY: as above.
         let globals_value = unsafe { mirror::value(rt, globals) }?;
-        let (Some(code), Some(namespace)) = (Gc::<Code>::downcast(code_value), Gc::<Dict>::downcast(globals_value))
-        else {
+        let (Some(code), Some(namespace)) = (
+            Gc::<Code>::downcast(code_value),
+            Gc::<Dict>::downcast(globals_value),
+        ) else {
             return Err(call::bad_internal_call(rt, ""));
         };
         let qualname = if qualname.is_null() {
@@ -2025,7 +2211,8 @@ pub unsafe extern "C" fn PyFunction_ClearWatcher(watcher_id: c_int) -> c_int {
         ));
         return -1;
     };
-    let cleared = with_registry(|registry| core::mem::replace(&mut registry.watchers[slot], 0) != 0);
+    let cleared =
+        with_registry(|registry| core::mem::replace(&mut registry.watchers[slot], 0) != 0);
     if !cleared {
         call::leave_pending(rt.raise(
             Exc::ValueError,

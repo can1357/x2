@@ -14,8 +14,8 @@ use core::slice;
 use abi::Value;
 use objects::string::{self, Str};
 use objects::{
-    BuiltinType, Exc, Gc, PyResult, Raised, RichOp, Rt, Type, attribute, bytes, call, compare,
-    int, intern, number, repr,
+    BuiltinType, Exc, Gc, PyResult, Raised, RichOp, Rt, Type, attribute, bytes, call, compare, int,
+    intern, number, repr,
 };
 
 use crate::ffi::{Py_hash_t, Py_ssize_t, PyObject};
@@ -60,7 +60,11 @@ unsafe fn str_bind(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
             "a C str subclass instance cannot cross into Python before its type is ready",
         ));
     };
-    let length = if data.is_null() { 0 } else { usize::try_from(length).unwrap_or(0) };
+    let length = if data.is_null() {
+        0
+    } else {
+        usize::try_from(length).unwrap_or(0)
+    };
     let width = ((state >> 2) & 7) as usize;
     let points: Vec<u32> = (0..length)
         .map(|index| {
@@ -276,7 +280,12 @@ pub(crate) fn ssize_of(rt: &mut Rt, value: Value) -> PyResult<isize> {
     let value = number::index(rt, value)?;
     int::to_i64(value)
         .and_then(|value| isize::try_from(value).ok())
-        .ok_or_else(|| rt.raise(Exc::OverflowError, "Python int too large to convert to C ssize_t"))
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C ssize_t",
+            )
+        })
 }
 
 /// The `str` behind `op`, raising `PyErr_BadArgument` for anything else.
@@ -390,9 +399,16 @@ fn modifiable(rt: &mut Rt, op: *mut PyObject, text: Gc<Str>) -> PyResult<()> {
 
 /// The UTF-8 form of `text` behind `op`: the payload for ASCII strings, else the mirror's
 /// cache (created on first use).
-unsafe fn utf8_of(rt: &mut Rt, op: *mut PyObject, text: Gc<Str>) -> PyResult<(*const c_char, usize)> {
+unsafe fn utf8_of(
+    rt: &mut Rt,
+    op: *mut PyObject,
+    text: Gc<Str>,
+) -> PyResult<(*const c_char, usize)> {
     if string::is_ascii(text) {
-        return Ok((string::data_ptr(text).cast_const().cast(), string::len(text)));
+        return Ok((
+            string::data_ptr(text).cast_const().cast(),
+            string::len(text),
+        ));
     }
     // SAFETY: valid object (caller contract).
     let Some(m) = (unsafe { str_mirror(op) }) else {
@@ -436,10 +452,17 @@ pub unsafe extern "C" fn _PyX2_UnicodeCheckInterned(op: *mut PyObject) -> c_uint
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: `op` is a valid object (C contract).
-    match unsafe { mirror::value(rt, op) }.ok().and_then(Gc::<Str>::downcast) {
+    match unsafe { mirror::value(rt, op) }
+        .ok()
+        .and_then(Gc::<Str>::downcast)
+    {
         Some(text) if string::is_interned(text) => {
             // SAFETY: valid object.
-            if unsafe { refcnt::is_immortal(op) } { 2 } else { 1 }
+            if unsafe { refcnt::is_immortal(op) } {
+                2
+            } else {
+                1
+            }
         }
         _ => {
             rt.clear_exception();
@@ -457,7 +480,10 @@ pub unsafe extern "C" fn _PyX2_UnicodeIsAscii(op: *mut PyObject) -> c_uint {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: `op` is a valid object (C contract).
-    if let Some(text) = unsafe { mirror::value(rt, op) }.ok().and_then(Gc::<Str>::downcast) {
+    if let Some(text) = unsafe { mirror::value(rt, op) }
+        .ok()
+        .and_then(Gc::<Str>::downcast)
+    {
         c_uint::from(string::is_ascii(text))
     } else {
         rt.clear_exception();
@@ -483,7 +509,10 @@ pub unsafe extern "C" fn _PyX2_UnicodeCachedHash(op: *mut PyObject) -> Py_hash_t
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: `op` is a valid object (C contract).
-    if let Some(text) = unsafe { mirror::value(rt, op) }.ok().and_then(Gc::<Str>::downcast) {
+    if let Some(text) = unsafe { mirror::value(rt, op) }
+        .ok()
+        .and_then(Gc::<Str>::downcast)
+    {
         string::cached_hash(text).map_or(-1, |hash| hash as Py_hash_t)
     } else {
         rt.clear_exception();
@@ -500,7 +529,10 @@ pub unsafe extern "C" fn PyUnicode_KIND(op: *mut PyObject) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: `op` is a valid object (C contract).
-    if let Some(text) = unsafe { mirror::value(rt, op) }.ok().and_then(Gc::<Str>::downcast) {
+    if let Some(text) = unsafe { mirror::value(rt, op) }
+        .ok()
+        .and_then(Gc::<Str>::downcast)
+    {
         string::unit_width(text) as c_int
     } else {
         rt.clear_exception();
@@ -517,7 +549,10 @@ pub unsafe extern "C" fn PyUnicode_DATA(op: *mut PyObject) -> *mut c_void {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: `op` is a valid object (C contract).
-    if let Some(text) = unsafe { mirror::value(rt, op) }.ok().and_then(Gc::<Str>::downcast) {
+    if let Some(text) = unsafe { mirror::value(rt, op) }
+        .ok()
+        .and_then(Gc::<Str>::downcast)
+    {
         string::data_ptr(text).cast()
     } else {
         rt.clear_exception();
@@ -615,7 +650,10 @@ pub unsafe extern "C" fn PyUnicode_FromString(u: *const c_char) -> *mut PyObject
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if u.is_null() {
-        let _ = rt.raise(Exc::SystemError, "NULL string passed to PyUnicode_FromString");
+        let _ = rt.raise(
+            Exc::SystemError,
+            "NULL string passed to PyUnicode_FromString",
+        );
         return null_mut();
     }
     // SAFETY: valid C string (C contract).
@@ -755,7 +793,10 @@ pub unsafe extern "C" fn PyUnicode_FromWideChar(
 ///
 /// # Safety
 /// `w` is valid for the units read.
-pub(crate) const unsafe fn wide_units<'a>(w: *const libc::wchar_t, size: Py_ssize_t) -> Option<&'a [libc::wchar_t]> {
+pub(crate) const unsafe fn wide_units<'a>(
+    w: *const libc::wchar_t,
+    size: Py_ssize_t,
+) -> Option<&'a [libc::wchar_t]> {
     let length = if size == -1 {
         let mut length = 0;
         // SAFETY: NUL-terminated (caller contract).
@@ -883,7 +924,10 @@ pub unsafe extern "C" fn _PyUnicode_FromId(id: *mut _Py_Identifier) -> *mut PyOb
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicode_Resize(p_unicode: *mut *mut PyObject, length: Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PyUnicode_Resize(
+    p_unicode: *mut *mut PyObject,
+    length: Py_ssize_t,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {
@@ -1115,8 +1159,8 @@ pub unsafe extern "C" fn PyUnicode_AsWideCharString(
         return null_mut();
     }
     // SAFETY: system allocator (contract §11); checked below.
-    let target = unsafe { libc::malloc((length + 1) * size_of::<libc::wchar_t>()) }
-        .cast::<libc::wchar_t>();
+    let target =
+        unsafe { libc::malloc((length + 1) * size_of::<libc::wchar_t>()) }.cast::<libc::wchar_t>();
     if target.is_null() {
         let _ = rt.raise(Exc::MemoryError, objects::ErrArg::Empty);
         return null_mut();
@@ -1296,7 +1340,10 @@ pub unsafe extern "C" fn PyUnicode_CopyCharacters(
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicode_Concat(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyUnicode_Concat(
+    left: *mut PyObject,
+    right: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {
@@ -1463,7 +1510,12 @@ pub unsafe extern "C" fn PyUnicode_Splitlines(s: *mut PyObject, keepends: c_int)
 }
 
 /// Shared body of the two-string methods (`partition`, `rpartition`).
-unsafe fn two_str(rt: &mut Rt, s: *mut PyObject, sep: *mut PyObject, name: &'static str) -> PyResult<Value> {
+unsafe fn two_str(
+    rt: &mut Rt,
+    s: *mut PyObject,
+    sep: *mut PyObject,
+    name: &'static str,
+) -> PyResult<Value> {
     // SAFETY: valid objects (caller contract).
     let text = unsafe { ensure_str(rt, s) }?.value(rt);
     // SAFETY: as above.
@@ -1476,7 +1528,10 @@ unsafe fn two_str(rt: &mut Rt, s: *mut PyObject, sep: *mut PyObject, name: &'sta
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicode_Partition(s: *mut PyObject, sep: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyUnicode_Partition(
+    s: *mut PyObject,
+    sep: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: C contract.
@@ -1490,7 +1545,10 @@ pub unsafe extern "C" fn PyUnicode_Partition(s: *mut PyObject, sep: *mut PyObjec
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicode_RPartition(s: *mut PyObject, sep: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyUnicode_RPartition(
+    s: *mut PyObject,
+    sep: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: C contract.
@@ -1527,7 +1585,10 @@ pub unsafe extern "C" fn PyUnicode_Translate(
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicode_Join(separator: *mut PyObject, seq: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyUnicode_Join(
+    separator: *mut PyObject,
+    seq: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {
@@ -1558,7 +1619,10 @@ pub unsafe extern "C" fn PyUnicode_Join(separator: *mut PyObject, seq: *mut PyOb
             if Gc::<Str>::downcast(sep).is_none() {
                 return Err(rt.raise(
                     Exc::TypeError,
-                    format!("separator: expected str instance, {} found", rt.type_name(sep)),
+                    format!(
+                        "separator: expected str instance, {} found",
+                        rt.type_name(sep)
+                    ),
                 ));
             }
             sep
@@ -1602,7 +1666,11 @@ pub unsafe extern "C" fn PyUnicode_Tailmatch(
 ) -> Py_ssize_t {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
-    let name = if direction < 0 { "startswith" } else { "endswith" };
+    let name = if direction < 0 {
+        "startswith"
+    } else {
+        "endswith"
+    };
     // SAFETY: C contract.
     let result = unsafe { search(rt, s, substr, start, end, name) }
         .and_then(|value| Ok(isize::from(number::truthy(rt, value)?)));
@@ -1626,7 +1694,8 @@ pub unsafe extern "C" fn PyUnicode_Find(
     let rt = unsafe { crate::rt() };
     let name = if direction > 0 { "find" } else { "rfind" };
     // SAFETY: C contract.
-    let result = unsafe { search(rt, s, substr, start, end, name) }.and_then(|value| ssize_of(rt, value));
+    let result =
+        unsafe { search(rt, s, substr, start, end, name) }.and_then(|value| ssize_of(rt, value));
     result.unwrap_or(-2)
 }
 
@@ -1680,7 +1749,8 @@ pub unsafe extern "C" fn PyUnicode_Count(
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: C contract.
-    let result = unsafe { search(rt, s, substr, start, end, "count") }.and_then(|value| ssize_of(rt, value));
+    let result =
+        unsafe { search(rt, s, substr, start, end, "count") }.and_then(|value| ssize_of(rt, value));
     ret_ssize(result)
 }
 
@@ -1749,7 +1819,10 @@ pub unsafe extern "C" fn PyUnicode_Compare(left: *mut PyObject, right: *mut PyOb
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicode_CompareWithASCIIString(uni: *mut PyObject, s: *const c_char) -> c_int {
+pub unsafe extern "C" fn PyUnicode_CompareWithASCIIString(
+    uni: *mut PyObject,
+    s: *const c_char,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: null or valid object (C contract).
@@ -1764,7 +1837,10 @@ pub unsafe extern "C" fn PyUnicode_CompareWithASCIIString(uni: *mut PyObject, s:
 /// UTF-8 equality of a string with `data`; 0 for a non-str or an unencodable string.
 unsafe fn equal_utf8(rt: &mut Rt, unicode: *mut PyObject, data: &[u8]) -> c_int {
     // SAFETY: valid object (caller contract).
-    let Some(text) = (unsafe { mirror::value(rt, unicode) }).ok().and_then(Gc::<Str>::downcast) else {
+    let Some(text) = (unsafe { mirror::value(rt, unicode) })
+        .ok()
+        .and_then(Gc::<Str>::downcast)
+    else {
         rt.clear_exception();
         return 0;
     };
@@ -1879,7 +1955,10 @@ pub unsafe extern "C" fn PyUnicode_RichCompare(
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicode_Format(format: *mut PyObject, args: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyUnicode_Format(
+    format: *mut PyObject,
+    args: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {
@@ -1898,7 +1977,10 @@ pub unsafe extern "C" fn PyUnicode_Format(format: *mut PyObject, args: *mut PyOb
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicode_Contains(container: *mut PyObject, element: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyUnicode_Contains(
+    container: *mut PyObject,
+    element: *mut PyObject,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {
@@ -2014,13 +2096,41 @@ macro_rules! predicate {
     };
 }
 
-predicate!(_PyUnicode_IsLowercase, unicode::islower, "`_PyUnicode_IsLowercase`: the Lowercase property.");
-predicate!(_PyUnicode_IsUppercase, unicode::isupper, "`_PyUnicode_IsUppercase`: the Uppercase property.");
-predicate!(_PyUnicode_IsTitlecase, unicode::is_titlecase, "`_PyUnicode_IsTitlecase`: category Lt.");
-predicate!(_PyUnicode_IsWhitespace, unicode::isspace, "`_PyUnicode_IsWhitespace`: `str.isspace`.");
-predicate!(_PyUnicode_IsLinebreak, unicode::is_linebreak, "`_PyUnicode_IsLinebreak`: a `splitlines` boundary.");
-predicate!(_PyUnicode_IsAlpha, unicode::isalpha, "`_PyUnicode_IsAlpha`: `str.isalpha`.");
-predicate!(_PyUnicode_IsPrintable, unicode::isprintable, "`_PyUnicode_IsPrintable`: `str.isprintable`.");
+predicate!(
+    _PyUnicode_IsLowercase,
+    unicode::islower,
+    "`_PyUnicode_IsLowercase`: the Lowercase property."
+);
+predicate!(
+    _PyUnicode_IsUppercase,
+    unicode::isupper,
+    "`_PyUnicode_IsUppercase`: the Uppercase property."
+);
+predicate!(
+    _PyUnicode_IsTitlecase,
+    unicode::is_titlecase,
+    "`_PyUnicode_IsTitlecase`: category Lt."
+);
+predicate!(
+    _PyUnicode_IsWhitespace,
+    unicode::isspace,
+    "`_PyUnicode_IsWhitespace`: `str.isspace`."
+);
+predicate!(
+    _PyUnicode_IsLinebreak,
+    unicode::is_linebreak,
+    "`_PyUnicode_IsLinebreak`: a `splitlines` boundary."
+);
+predicate!(
+    _PyUnicode_IsAlpha,
+    unicode::isalpha,
+    "`_PyUnicode_IsAlpha`: `str.isalpha`."
+);
+predicate!(
+    _PyUnicode_IsPrintable,
+    unicode::isprintable,
+    "`_PyUnicode_IsPrintable`: `str.isprintable`."
+);
 predicate!(
     _PyUnicode_IsDecimalDigit,
     |ch| unicode::decimal(ch).is_some(),
@@ -2066,7 +2176,9 @@ pub extern "C" fn _PyUnicode_ToDecimalDigit(ch: Py_UCS4) -> c_int {
 /// `_PyUnicode_ToDigit`: the digit value, or -1.
 #[unsafe(no_mangle)]
 pub extern "C" fn _PyUnicode_ToDigit(ch: Py_UCS4) -> c_int {
-    database_char(ch).and_then(unicode::digit).map_or(-1, c_int::from)
+    database_char(ch)
+        .and_then(unicode::digit)
+        .map_or(-1, c_int::from)
 }
 
 /// `_PyUnicode_ToNumeric`: the numeric value, or -1.0.
@@ -2272,7 +2384,9 @@ pub unsafe extern "C" fn PyUnicodeWriter_WriteUCS4(
         return -1;
     }
     // SAFETY: live writer (C contract).
-    unsafe { writer_of(writer) }.points.extend_from_slice(points);
+    unsafe { writer_of(writer) }
+        .points
+        .extend_from_slice(points);
     0
 }
 
@@ -2304,7 +2418,10 @@ unsafe fn write_converted(writer: *mut c_void, obj: *mut PyObject, use_repr: boo
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeWriter_WriteStr(writer: *mut c_void, obj: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyUnicodeWriter_WriteStr(
+    writer: *mut c_void,
+    obj: *mut PyObject,
+) -> c_int {
     // SAFETY: forwards the C contract.
     unsafe { write_converted(writer, obj, false) }
 }
@@ -2314,7 +2431,10 @@ pub unsafe extern "C" fn PyUnicodeWriter_WriteStr(writer: *mut c_void, obj: *mut
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeWriter_WriteRepr(writer: *mut c_void, obj: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyUnicodeWriter_WriteRepr(
+    writer: *mut c_void,
+    obj: *mut PyObject,
+) -> c_int {
     // SAFETY: forwards the C contract.
     unsafe { write_converted(writer, obj, true) }
 }
@@ -2404,7 +2524,9 @@ pub unsafe extern "C" fn PyUnicodeWriter_DecodeUTF8Stateful(
         // SAFETY: `s` holds `length` bytes (C contract).
         let data = unsafe { raw_bytes(s, length.max(0) as usize) };
         // SAFETY: valid or null errors name (C contract).
-        let (text, used) = unsafe { crate::codecs::decode_stateful(rt, "utf_8_decode", data, errors, consumed.is_null()) }?;
+        let (text, used) = unsafe {
+            crate::codecs::decode_stateful(rt, "utf_8_decode", data, errors, consumed.is_null())
+        }?;
         if !consumed.is_null() {
             // SAFETY: valid out-pointer (C contract).
             unsafe { *consumed = used };
@@ -2468,7 +2590,12 @@ pub const unsafe extern "C" fn _PyUnicodeWriter_Init(writer: *mut _PyUnicodeWrit
 }
 
 /// Grows the writer's buffer to hold `length` more characters up to `maxchar`.
-unsafe fn writer_prepare(rt: &mut Rt, writer: *mut _PyUnicodeWriter, length: Py_ssize_t, maxchar: Py_UCS4) -> PyResult<()> {
+unsafe fn writer_prepare(
+    rt: &mut Rt,
+    writer: *mut _PyUnicodeWriter,
+    length: Py_ssize_t,
+    maxchar: Py_UCS4,
+) -> PyResult<()> {
     // SAFETY: valid writer (caller contract).
     let w = unsafe { &mut *writer };
     let maxchar = maxchar.max(w.min_char).max(w.maxchar);
@@ -2476,7 +2603,15 @@ unsafe fn writer_prepare(rt: &mut Rt, writer: *mut _PyUnicodeWriter, length: Py_
         .pos
         .checked_add(length)
         .ok_or_else(|| rt.raise(Exc::OverflowError, "string is too large"))?;
-    let width = |cp: u32| if cp < 256 { 1 } else if cp < 65536 { 2 } else { 4 };
+    let width = |cp: u32| {
+        if cp < 256 {
+            1
+        } else if cp < 65536 {
+            2
+        } else {
+            4
+        }
+    };
     if !w.buffer.is_null() && needed <= w.size && width(maxchar) <= w.kind && w.readonly == 0 {
         return Ok(());
     }
@@ -2530,7 +2665,10 @@ pub unsafe extern "C" fn _PyUnicodeWriter_PrepareInternal(
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyUnicodeWriter_PrepareKindInternal(writer: *mut _PyUnicodeWriter, kind: c_int) -> c_int {
+pub unsafe extern "C" fn _PyUnicodeWriter_PrepareKindInternal(
+    writer: *mut _PyUnicodeWriter,
+    kind: c_int,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let maxchar = match kind {
@@ -2564,7 +2702,10 @@ unsafe fn writer_push(rt: &mut Rt, writer: *mut _PyUnicodeWriter, points: &[u32]
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyUnicodeWriter_WriteChar(writer: *mut _PyUnicodeWriter, ch: Py_UCS4) -> c_int {
+pub unsafe extern "C" fn _PyUnicodeWriter_WriteChar(
+    writer: *mut _PyUnicodeWriter,
+    ch: Py_UCS4,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if ch > MAX_UNICODE {
@@ -2580,7 +2721,10 @@ pub unsafe extern "C" fn _PyUnicodeWriter_WriteChar(writer: *mut _PyUnicodeWrite
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyUnicodeWriter_WriteStr(writer: *mut _PyUnicodeWriter, s: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn _PyUnicodeWriter_WriteStr(
+    writer: *mut _PyUnicodeWriter,
+    s: *mut PyObject,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {
@@ -2673,7 +2817,9 @@ pub unsafe extern "C" fn _PyUnicodeWriter_Finish(writer: *mut _PyUnicodeWriter) 
         }
         // SAFETY: the buffer is the writer's string.
         let text = unsafe { str_arg(rt, w.buffer) }?;
-        let points: Vec<u32> = (0..w.pos as usize).map(|index| read_unit(text, index)).collect();
+        let points: Vec<u32> = (0..w.pos as usize)
+            .map(|index| read_unit(text, index))
+            .collect();
         from_points(rt, &points)
     })();
     // SAFETY: valid writer (C contract).

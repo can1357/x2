@@ -10,9 +10,11 @@ use core::ffi::{VaList, c_char, c_int, c_long, c_longlong, c_uint, c_ulong, c_ul
 use core::ptr::null_mut;
 
 use abi::Value;
-use objects::{Exc, Gc, PyResult, Rt, attribute, bytes, complex, dict, int, intern, list, string, tuple};
+use objects::{
+    Exc, Gc, PyResult, Rt, attribute, bytes, complex, dict, int, intern, list, string, tuple,
+};
 
-use crate::ffi::{PyObject, Py_TPFLAGS_TUPLE_SUBCLASS, Py_complex, Py_ssize_t};
+use crate::ffi::{Py_TPFLAGS_TUPLE_SUBCLASS, Py_complex, Py_ssize_t, PyObject};
 use crate::format::c_bytes;
 use crate::{CallScope, mirror, refcnt, statics};
 
@@ -193,7 +195,13 @@ unsafe fn make_sequence(
 ///
 /// # Safety
 /// As for [`make_value`].
-unsafe fn make_dict(rt: &mut Rt, format: &mut Format<'_>, args: &mut VaList<'_>, end: u8, n: usize) -> *mut PyObject {
+unsafe fn make_dict(
+    rt: &mut Rt,
+    format: &mut Format<'_>,
+    args: &mut VaList<'_>,
+    end: u8,
+    n: usize,
+) -> *mut PyObject {
     if n % 2 != 0 {
         let _ = rt.raise(Exc::SystemError, "Bad dict format");
         // SAFETY: forwarded caller contract.
@@ -205,7 +213,8 @@ unsafe fn make_dict(rt: &mut Rt, format: &mut Format<'_>, args: &mut VaList<'_>,
         unsafe { ignore(rt, format, args, end, n) };
         return null_mut();
     };
-    let entries = Gc::<dict::Dict>::downcast(mapping).unwrap_or_else(|| crate::fatal("dict::new made a non-dict"));
+    let entries = Gc::<dict::Dict>::downcast(mapping)
+        .unwrap_or_else(|| crate::fatal("dict::new made a non-dict"));
     let mut index = 0;
     while index < n {
         // SAFETY: forwarded caller contract.
@@ -243,7 +252,12 @@ unsafe fn make_dict(rt: &mut Rt, format: &mut Format<'_>, args: &mut VaList<'_>,
 ///
 /// # Safety
 /// After [`crate::init`]; `key` and `value` are valid objects.
-unsafe fn store_pair(rt: &mut Rt, entries: Gc<dict::Dict>, key: *mut PyObject, value: *mut PyObject) -> PyResult<()> {
+unsafe fn store_pair(
+    rt: &mut Rt,
+    entries: Gc<dict::Dict>,
+    key: *mut PyObject,
+    value: *mut PyObject,
+) -> PyResult<()> {
     // SAFETY: valid objects (caller contract).
     let key = unsafe { mirror::value(rt, key) }?;
     // SAFETY: as above.
@@ -297,159 +311,164 @@ unsafe fn make_value(rt: &mut Rt, format: &mut Format<'_>, args: &mut VaList<'_>
         // dereferences only the pointers the caller passed for it (caller contract).
         unsafe {
             match unit {
-            b'(' => {
-                let Ok(n) = count_format(rt, format, b')') else {
-                    return null_mut();
-                };
-                return make_sequence(rt, format, args, b')', n, false);
-            }
-            b'[' => {
-                let Ok(n) = count_format(rt, format, b']') else {
-                    return null_mut();
-                };
-                return make_sequence(rt, format, args, b']', n, true);
-            }
-            b'{' => {
-                let Ok(n) = count_format(rt, format, b'}') else {
-                    return null_mut();
-                };
-                return make_dict(rt, format, args, b'}', n);
-            }
-            b'b' | b'B' | b'h' | b'i' => {
-                let value = args.next_arg::<c_int>();
-                let built = int::from_i64(rt, i64::from(value));
-                return object(rt, built);
-            }
-            b'H' | b'I' => {
-                let value = args.next_arg::<c_uint>();
-                let built = int::from_i64(rt, i64::from(value));
-                return object(rt, built);
-            }
-            b'n' | b'l' => {
-                let value = args.next_arg::<c_long>();
-                let built = int::from_i64(rt, value);
-                return object(rt, built);
-            }
-            b'k' => {
-                let value = args.next_arg::<c_ulong>();
-                let built = int::from_i128(rt, i128::from(value));
-                return object(rt, built);
-            }
-            b'L' => {
-                let value = args.next_arg::<c_longlong>();
-                let built = int::from_i64(rt, value);
-                return object(rt, built);
-            }
-            b'K' => {
-                let value = args.next_arg::<c_ulonglong>();
-                let built = int::from_i128(rt, i128::from(value));
-                return object(rt, built);
-            }
-            b'u' => {
-                let units = args.next_arg::<*const i32>();
-                let length = hash_length(format, args);
-                if units.is_null() {
-                    return statics::none();
-                }
-                let mut count = usize::try_from(length).unwrap_or(0);
-                if length < 0 {
-                    while *units.add(count) != 0 {
-                        count += 1;
-                    }
-                }
-                let units = core::slice::from_raw_parts(units, count);
-                let mut points = Vec::with_capacity(units.len());
-                for &unit in units {
-                    let point = unit as u32;
-                    if point > 0x10_FFFF {
-                        let _ = rt.raise(
-                            Exc::ValueError,
-                            format_args!("character U+{point:x} is not in range [U+0000; U+10ffff]"),
-                        );
-                        return null_mut();
-                    }
-                    points.push(point);
-                }
-                let built = string::from_code_points(rt, &points);
-                return object(rt, built);
-            }
-            b'f' | b'd' => {
-                let value = args.next_arg::<f64>();
-                return object(rt, Ok(Value::from_f64(value)));
-            }
-            b'D' => {
-                let pointer = args.next_arg::<*const Py_complex>();
-                let (real, imag) = ((*pointer).real, (*pointer).imag);
-                let built = complex::new(rt, real, imag);
-                return object(rt, built);
-            }
-            b'c' => {
-                let value = args.next_arg::<c_int>();
-                let built = bytes::from_bytes(rt, &[value as u8]);
-                return object(rt, built);
-            }
-            b'C' => {
-                let value = args.next_arg::<c_int>();
-                let Some(point) = u32::try_from(value).ok().filter(|&point| point <= 0x10_FFFF) else {
-                    let _ = rt.raise(Exc::ValueError, "chr() arg not in range(0x110000)");
-                    return null_mut();
-                };
-                let built = string::from_code_points(rt, &[point]);
-                return object(rt, built);
-            }
-            b'p' => {
-                let value = args.next_arg::<c_int>();
-                return object(rt, Ok(Value::from_bool(value != 0)));
-            }
-            b's' | b'z' | b'U' | b'y' => {
-                let text = args.next_arg::<*const c_char>();
-                let length = hash_length(format, args);
-                if text.is_null() {
-                    return statics::none();
-                }
-                let data: &[u8] = if length < 0 {
-                    c_bytes(text)
-                } else {
-                    core::slice::from_raw_parts(text.cast(), length as usize)
-                };
-                let result = if unit == b'y' {
-                    bytes::from_bytes(rt, data)
-                } else {
-                    text_object(rt, data)
-                };
-                return object(rt, result);
-            }
-            b'N' | b'S' | b'O' => {
-                if format.peek(0) == b'&' {
-                    let converter = args.next_arg::<*const c_void>();
-                    let argument = args.next_arg::<*mut c_void>();
-                    format.at += 1;
-                    let converter: Option<BuildConverter> = core::mem::transmute(converter);
-                    let Some(converter) = converter else {
-                        let _ = rt.raise(Exc::SystemError, "bad argument to internal function");
+                b'(' => {
+                    let Ok(n) = count_format(rt, format, b')') else {
                         return null_mut();
                     };
-                    let scope = CallScope::enter(rt);
-                    let result = converter(argument);
-                    drop(scope);
-                    return result;
+                    return make_sequence(rt, format, args, b')', n, false);
                 }
-                let value = args.next_arg::<*mut PyObject>();
-                if !value.is_null() {
-                    if unit != b'N' {
-                        refcnt::incref(value);
+                b'[' => {
+                    let Ok(n) = count_format(rt, format, b']') else {
+                        return null_mut();
+                    };
+                    return make_sequence(rt, format, args, b']', n, true);
+                }
+                b'{' => {
+                    let Ok(n) = count_format(rt, format, b'}') else {
+                        return null_mut();
+                    };
+                    return make_dict(rt, format, args, b'}', n);
+                }
+                b'b' | b'B' | b'h' | b'i' => {
+                    let value = args.next_arg::<c_int>();
+                    let built = int::from_i64(rt, i64::from(value));
+                    return object(rt, built);
+                }
+                b'H' | b'I' => {
+                    let value = args.next_arg::<c_uint>();
+                    let built = int::from_i64(rt, i64::from(value));
+                    return object(rt, built);
+                }
+                b'n' | b'l' => {
+                    let value = args.next_arg::<c_long>();
+                    let built = int::from_i64(rt, value);
+                    return object(rt, built);
+                }
+                b'k' => {
+                    let value = args.next_arg::<c_ulong>();
+                    let built = int::from_i128(rt, i128::from(value));
+                    return object(rt, built);
+                }
+                b'L' => {
+                    let value = args.next_arg::<c_longlong>();
+                    let built = int::from_i64(rt, value);
+                    return object(rt, built);
+                }
+                b'K' => {
+                    let value = args.next_arg::<c_ulonglong>();
+                    let built = int::from_i128(rt, i128::from(value));
+                    return object(rt, built);
+                }
+                b'u' => {
+                    let units = args.next_arg::<*const i32>();
+                    let length = hash_length(format, args);
+                    if units.is_null() {
+                        return statics::none();
                     }
-                } else if !rt.is_pending() {
-                    let _ = rt.raise(Exc::SystemError, "NULL object passed to Py_BuildValue");
+                    let mut count = usize::try_from(length).unwrap_or(0);
+                    if length < 0 {
+                        while *units.add(count) != 0 {
+                            count += 1;
+                        }
+                    }
+                    let units = core::slice::from_raw_parts(units, count);
+                    let mut points = Vec::with_capacity(units.len());
+                    for &unit in units {
+                        let point = unit as u32;
+                        if point > 0x10_FFFF {
+                            let _ = rt.raise(
+                                Exc::ValueError,
+                                format_args!(
+                                    "character U+{point:x} is not in range [U+0000; U+10ffff]"
+                                ),
+                            );
+                            return null_mut();
+                        }
+                        points.push(point);
+                    }
+                    let built = string::from_code_points(rt, &points);
+                    return object(rt, built);
                 }
-                return value;
+                b'f' | b'd' => {
+                    let value = args.next_arg::<f64>();
+                    return object(rt, Ok(Value::from_f64(value)));
+                }
+                b'D' => {
+                    let pointer = args.next_arg::<*const Py_complex>();
+                    let (real, imag) = ((*pointer).real, (*pointer).imag);
+                    let built = complex::new(rt, real, imag);
+                    return object(rt, built);
+                }
+                b'c' => {
+                    let value = args.next_arg::<c_int>();
+                    let built = bytes::from_bytes(rt, &[value as u8]);
+                    return object(rt, built);
+                }
+                b'C' => {
+                    let value = args.next_arg::<c_int>();
+                    let Some(point) = u32::try_from(value)
+                        .ok()
+                        .filter(|&point| point <= 0x10_FFFF)
+                    else {
+                        let _ = rt.raise(Exc::ValueError, "chr() arg not in range(0x110000)");
+                        return null_mut();
+                    };
+                    let built = string::from_code_points(rt, &[point]);
+                    return object(rt, built);
+                }
+                b'p' => {
+                    let value = args.next_arg::<c_int>();
+                    return object(rt, Ok(Value::from_bool(value != 0)));
+                }
+                b's' | b'z' | b'U' | b'y' => {
+                    let text = args.next_arg::<*const c_char>();
+                    let length = hash_length(format, args);
+                    if text.is_null() {
+                        return statics::none();
+                    }
+                    let data: &[u8] = if length < 0 {
+                        c_bytes(text)
+                    } else {
+                        core::slice::from_raw_parts(text.cast(), length as usize)
+                    };
+                    let result = if unit == b'y' {
+                        bytes::from_bytes(rt, data)
+                    } else {
+                        text_object(rt, data)
+                    };
+                    return object(rt, result);
+                }
+                b'N' | b'S' | b'O' => {
+                    if format.peek(0) == b'&' {
+                        let converter = args.next_arg::<*const c_void>();
+                        let argument = args.next_arg::<*mut c_void>();
+                        format.at += 1;
+                        let converter: Option<BuildConverter> = core::mem::transmute(converter);
+                        let Some(converter) = converter else {
+                            let _ = rt.raise(Exc::SystemError, "bad argument to internal function");
+                            return null_mut();
+                        };
+                        let scope = CallScope::enter(rt);
+                        let result = converter(argument);
+                        drop(scope);
+                        return result;
+                    }
+                    let value = args.next_arg::<*mut PyObject>();
+                    if !value.is_null() {
+                        if unit != b'N' {
+                            refcnt::incref(value);
+                        }
+                    } else if !rt.is_pending() {
+                        let _ = rt.raise(Exc::SystemError, "NULL object passed to Py_BuildValue");
+                    }
+                    return value;
+                }
+                b':' | b',' | b' ' | b'\t' => {}
+                _ => {
+                    let _ = rt.raise(Exc::SystemError, "bad format char passed to Py_BuildValue");
+                    return null_mut();
+                }
             }
-            b':' | b',' | b' ' | b'\t' => {}
-            _ => {
-                let _ = rt.raise(Exc::SystemError, "bad format char passed to Py_BuildValue");
-                return null_mut();
-            }
-        }
         }
     }
 }
@@ -460,7 +479,8 @@ unsafe fn make_value(rt: &mut Rt, format: &mut Format<'_>, args: &mut VaList<'_>
 /// After [`crate::init`]; `format` is valid and `args` matches it.
 unsafe fn build_value(rt: &mut Rt, format: *const c_char, mut args: VaList<'_>) -> *mut PyObject {
     // SAFETY: valid NUL-terminated format (caller contract).
-    let mut cursor = Format { bytes: unsafe { c_bytes(format) }, at: 0 };
+    let bytes = unsafe { c_bytes(format) };
+    let mut cursor = Format { bytes, at: 0 };
     let Ok(n) = count_format(rt, &cursor, 0) else {
         return null_mut();
     };
@@ -477,9 +497,14 @@ unsafe fn build_value(rt: &mut Rt, format: *const c_char, mut args: VaList<'_>) 
 ///
 /// # Safety
 /// As for [`build_value`].
-unsafe fn build_stack(rt: &mut Rt, format: *const c_char, mut args: VaList<'_>) -> Option<Vec<*mut PyObject>> {
+unsafe fn build_stack(
+    rt: &mut Rt,
+    format: *const c_char,
+    mut args: VaList<'_>,
+) -> Option<Vec<*mut PyObject>> {
     // SAFETY: valid NUL-terminated format (caller contract).
-    let mut cursor = Format { bytes: unsafe { c_bytes(format) }, at: 0 };
+    let bytes = unsafe { c_bytes(format) };
+    let mut cursor = Format { bytes, at: 0 };
     let n = count_format(rt, &cursor, 0).ok()?;
     // SAFETY: forwarded caller contract.
     unsafe { make_stack(rt, &mut cursor, &mut args, 0, n) }
@@ -530,7 +555,10 @@ pub unsafe extern "C" fn Py_VaBuildValue(format: *const c_char, va: VaList<'_>) 
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _Py_VaBuildValue_SizeT(format: *const c_char, va: VaList<'_>) -> *mut PyObject {
+pub unsafe extern "C" fn _Py_VaBuildValue_SizeT(
+    format: *const c_char,
+    va: VaList<'_>,
+) -> *mut PyObject {
     // SAFETY: forwarded C caller contract.
     unsafe { Py_VaBuildValue(format, va) }
 }
@@ -568,7 +596,11 @@ fn null_error(rt: &mut Rt) -> *mut PyObject {
 ///
 /// # Safety
 /// After [`crate::init`]; `callable` and `items` are valid objects the caller holds.
-unsafe fn call_with(rt: &mut Rt, callable: *mut PyObject, items: &[*mut PyObject]) -> *mut PyObject {
+unsafe fn call_with(
+    rt: &mut Rt,
+    callable: *mut PyObject,
+    items: &[*mut PyObject],
+) -> *mut PyObject {
     // SAFETY: valid objects (caller contract).
     unsafe { crate::call::call_ops(rt, callable, items, null_mut()) }
 }
@@ -579,7 +611,12 @@ unsafe fn call_with(rt: &mut Rt, callable: *mut PyObject, items: &[*mut PyObject
 /// # Safety
 /// After [`crate::init`]; `callable` is null or valid, `format` null or valid and `args`
 /// matches it.
-unsafe fn call_function_va(rt: &mut Rt, callable: *mut PyObject, format: *const c_char, args: VaList<'_>) -> *mut PyObject {
+unsafe fn call_function_va(
+    rt: &mut Rt,
+    callable: *mut PyObject,
+    format: *const c_char,
+    args: VaList<'_>,
+) -> *mut PyObject {
     if callable.is_null() {
         return null_error(rt);
     }
@@ -593,7 +630,8 @@ unsafe fn call_function_va(rt: &mut Rt, callable: *mut PyObject, format: *const 
         return null_mut();
     };
     // SAFETY: `stack` holds valid objects.
-    let single_tuple = stack.len() == 1 && unsafe { (*(*stack[0]).ob_type).tp_flags } & Py_TPFLAGS_TUPLE_SUBCLASS != 0;
+    let single_tuple = stack.len() == 1
+        && unsafe { (*(*stack[0]).ob_type).tp_flags } & Py_TPFLAGS_TUPLE_SUBCLASS != 0;
     let result = if single_tuple {
         let scope = CallScope::enter(rt);
         // SAFETY: valid callable and the tuple we hold (`PyObject_Call(callable, tuple, NULL)`).
@@ -615,7 +653,11 @@ unsafe fn call_function_va(rt: &mut Rt, callable: *mut PyObject, format: *const 
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_CallFunction(callable: *mut PyObject, format: *const c_char, args: ...) -> *mut PyObject {
+pub unsafe extern "C" fn PyObject_CallFunction(
+    callable: *mut PyObject,
+    format: *const c_char,
+    args: ...
+) -> *mut PyObject {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded C caller contract.
@@ -628,7 +670,11 @@ pub unsafe extern "C" fn PyObject_CallFunction(callable: *mut PyObject, format: 
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyEval_CallFunction(callable: *mut PyObject, format: *const c_char, args: ...) -> *mut PyObject {
+pub unsafe extern "C" fn PyEval_CallFunction(
+    callable: *mut PyObject,
+    format: *const c_char,
+    args: ...
+) -> *mut PyObject {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded C caller contract.
@@ -641,7 +687,11 @@ pub unsafe extern "C" fn PyEval_CallFunction(callable: *mut PyObject, format: *c
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyObject_CallFunction_SizeT(callable: *mut PyObject, format: *const c_char, args: ...) -> *mut PyObject {
+pub unsafe extern "C" fn _PyObject_CallFunction_SizeT(
+    callable: *mut PyObject,
+    format: *const c_char,
+    args: ...
+) -> *mut PyObject {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded C caller contract.
@@ -652,7 +702,12 @@ pub unsafe extern "C" fn _PyObject_CallFunction_SizeT(callable: *mut PyObject, f
 ///
 /// # Safety
 /// As for [`call_function_va`]; `callable` is a valid object the caller holds.
-unsafe fn call_method_va(rt: &mut Rt, callable: *mut PyObject, format: *const c_char, args: VaList<'_>) -> *mut PyObject {
+unsafe fn call_method_va(
+    rt: &mut Rt,
+    callable: *mut PyObject,
+    format: *const c_char,
+    args: VaList<'_>,
+) -> *mut PyObject {
     // SAFETY: valid object (caller contract).
     let callable_ok = match unsafe { mirror::value(rt, callable) } {
         Ok(value) => is_callable(rt, value),
@@ -661,7 +716,10 @@ unsafe fn call_method_va(rt: &mut Rt, callable: *mut PyObject, format: *const c_
     if !callable_ok {
         // SAFETY: a valid object has a valid type with a NUL-terminated name.
         let name = unsafe { crate::format::c_text((*(*callable).ob_type).tp_name, Some(200)) };
-        let _ = rt.raise(Exc::TypeError, format!("attribute of type '{name}' is not callable"));
+        let _ = rt.raise(
+            Exc::TypeError,
+            format!("attribute of type '{name}' is not callable"),
+        );
         return null_mut();
     }
     // SAFETY: forwarded caller contract.
@@ -692,7 +750,13 @@ unsafe fn get_attr_string(rt: &mut Rt, obj: *mut PyObject, name: *const c_char) 
 ///
 /// # Safety
 /// As for [`call_function_va`]; `obj` and `name` are null or valid.
-unsafe fn call_method_named(rt: &mut Rt, obj: *mut PyObject, name: *const c_char, format: *const c_char, args: VaList<'_>) -> *mut PyObject {
+unsafe fn call_method_named(
+    rt: &mut Rt,
+    obj: *mut PyObject,
+    name: *const c_char,
+    format: *const c_char,
+    args: VaList<'_>,
+) -> *mut PyObject {
     if obj.is_null() || name.is_null() {
         return null_error(rt);
     }
@@ -714,7 +778,12 @@ unsafe fn call_method_named(rt: &mut Rt, obj: *mut PyObject, name: *const c_char
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_CallMethod(obj: *mut PyObject, name: *const c_char, format: *const c_char, args: ...) -> *mut PyObject {
+pub unsafe extern "C" fn PyObject_CallMethod(
+    obj: *mut PyObject,
+    name: *const c_char,
+    format: *const c_char,
+    args: ...
+) -> *mut PyObject {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded C caller contract.
@@ -727,7 +796,12 @@ pub unsafe extern "C" fn PyObject_CallMethod(obj: *mut PyObject, name: *const c_
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyEval_CallMethod(obj: *mut PyObject, name: *const c_char, format: *const c_char, args: ...) -> *mut PyObject {
+pub unsafe extern "C" fn PyEval_CallMethod(
+    obj: *mut PyObject,
+    name: *const c_char,
+    format: *const c_char,
+    args: ...
+) -> *mut PyObject {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded C caller contract.
@@ -740,7 +814,12 @@ pub unsafe extern "C" fn PyEval_CallMethod(obj: *mut PyObject, name: *const c_ch
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyObject_CallMethod_SizeT(obj: *mut PyObject, name: *const c_char, format: *const c_char, args: ...) -> *mut PyObject {
+pub unsafe extern "C" fn _PyObject_CallMethod_SizeT(
+    obj: *mut PyObject,
+    name: *const c_char,
+    format: *const c_char,
+    args: ...
+) -> *mut PyObject {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded C caller contract.
@@ -764,7 +843,12 @@ pub struct _Py_Identifier {
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyObject_CallMethod(obj: *mut PyObject, name: *mut PyObject, format: *const c_char, args: ...) -> *mut PyObject {
+pub unsafe extern "C" fn _PyObject_CallMethod(
+    obj: *mut PyObject,
+    name: *mut PyObject,
+    format: *const c_char,
+    args: ...
+) -> *mut PyObject {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     if obj.is_null() || name.is_null() {
@@ -794,7 +878,12 @@ pub unsafe extern "C" fn _PyObject_CallMethod(obj: *mut PyObject, name: *mut PyO
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyObject_CallMethodId(obj: *mut PyObject, name: *mut _Py_Identifier, format: *const c_char, args: ...) -> *mut PyObject {
+pub unsafe extern "C" fn _PyObject_CallMethodId(
+    obj: *mut PyObject,
+    name: *mut _Py_Identifier,
+    format: *const c_char,
+    args: ...
+) -> *mut PyObject {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     if name.is_null() {
@@ -828,7 +917,10 @@ unsafe fn collect_objects(args: &mut VaList<'_>) -> Vec<*mut PyObject> {
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_CallFunctionObjArgs(callable: *mut PyObject, mut args: ...) -> *mut PyObject {
+pub unsafe extern "C" fn PyObject_CallFunctionObjArgs(
+    callable: *mut PyObject,
+    mut args: ...
+) -> *mut PyObject {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     if callable.is_null() {
@@ -846,7 +938,11 @@ pub unsafe extern "C" fn PyObject_CallFunctionObjArgs(callable: *mut PyObject, m
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_CallMethodObjArgs(obj: *mut PyObject, name: *mut PyObject, mut args: ...) -> *mut PyObject {
+pub unsafe extern "C" fn PyObject_CallMethodObjArgs(
+    obj: *mut PyObject,
+    name: *mut PyObject,
+    mut args: ...
+) -> *mut PyObject {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     if obj.is_null() || name.is_null() {

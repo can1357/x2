@@ -10,9 +10,9 @@ use std::sync::{Mutex, PoisonError};
 
 use abi::Value;
 use capi::ffi::{
-    _Py_STATIC_IMMORTAL_INITIAL_REFCNT, PyABIInfo, PyABIInfo_GIL, PyModuleDef, PyModuleDef_Base,
-    PyModuleDef_Slot, PyObject, PySlot, PySlot_value, PyTypeObject, Py_mod_abi, Py_mod_doc,
-    Py_mod_exec, Py_mod_state_free, Py_mod_state_size, Py_ssize_t,
+    _Py_STATIC_IMMORTAL_INITIAL_REFCNT, Py_mod_abi, Py_mod_doc, Py_mod_exec, Py_mod_state_free,
+    Py_mod_state_size, Py_ssize_t, PyABIInfo, PyABIInfo_GIL, PyModuleDef, PyModuleDef_Base,
+    PyModuleDef_Slot, PyObject, PySlot, PySlot_value, PyTypeObject,
 };
 use capi::{mirror, refcnt};
 use objects::dict::{self, Dict};
@@ -32,7 +32,11 @@ unsafe extern "C" {
     fn PyModule_GetStateSize(m: *mut PyObject, size: *mut Py_ssize_t) -> c_int;
     fn PyModule_GetToken(m: *mut PyObject, token: *mut *mut c_void) -> c_int;
     fn PyModule_AddIntConstant(m: *mut PyObject, name: *const c_char, value: c_long) -> c_int;
-    fn PyModule_AddStringConstant(m: *mut PyObject, name: *const c_char, value: *const c_char) -> c_int;
+    fn PyModule_AddStringConstant(
+        m: *mut PyObject,
+        name: *const c_char,
+        value: *const c_char,
+    ) -> c_int;
     fn PyModule_AddObjectRef(m: *mut PyObject, name: *const c_char, value: *mut PyObject) -> c_int;
     fn PyModule_Add(m: *mut PyObject, name: *const c_char, value: *mut PyObject) -> c_int;
     fn PyModule_FromSlotsAndSpec(slots: *const PySlot, spec: *mut PyObject) -> *mut PyObject;
@@ -107,11 +111,21 @@ fn spec(rt: &mut Rt, name: &str) -> *mut PyObject {
 }
 
 const fn data_slot(id: c_int, ptr: *mut c_void) -> PySlot {
-    PySlot { sl_id: id as u16, sl_flags: 0, sl_reserved: 0, sl_value: PySlot_value { sl_ptr: ptr } }
+    PySlot {
+        sl_id: id as u16,
+        sl_flags: 0,
+        sl_reserved: 0,
+        sl_value: PySlot_value { sl_ptr: ptr },
+    }
 }
 
 const fn size_slot(id: c_int, size: Py_ssize_t) -> PySlot {
-    PySlot { sl_id: id as u16, sl_flags: 0, sl_reserved: 0, sl_value: PySlot_value { sl_size: size } }
+    PySlot {
+        sl_id: id as u16,
+        sl_flags: 0,
+        sl_reserved: 0,
+        sl_value: PySlot_value { sl_size: size },
+    }
 }
 
 const fn end_slot() -> PySlot {
@@ -161,7 +175,10 @@ fn module_objects_and_accessors() {
             assert!(!m.is_null(), "{}", error(rt));
             assert_eq!(text(PyModule_GetName(m)), "pkg.sub");
             let name = value(rt, PyModule_GetNameObject(m));
-            assert_eq!(Gc::<Str>::downcast(name).expect("str").to_string(), "pkg.sub");
+            assert_eq!(
+                Gc::<Str>::downcast(name).expect("str").to_string(),
+                "pkg.sub"
+            );
             let dict_a = PyModule_GetDict(m);
             assert_eq!(dict_a, PyModule_GetDict(m));
             assert!(lookup(rt, m, "__doc__").is_some_and(Value::is_none));
@@ -180,7 +197,10 @@ fn module_objects_and_accessors() {
                 "SystemError: Objects/moduleobject.c:833: bad argument to internal function"
             );
             assert!(PyModule_GetName(number).is_null());
-            assert_eq!(error(rt), "TypeError: bad argument type for built-in operation");
+            assert_eq!(
+                error(rt),
+                "TypeError: bad argument type for built-in operation"
+            );
             let mut token: *mut c_void = core::ptr::dangling_mut();
             assert_eq!(PyModule_GetToken(number, &raw mut token), -1);
             assert!(token.is_null());
@@ -198,7 +218,10 @@ fn adding_to_modules() {
         unsafe {
             let m = PyModule_New(c"target".as_ptr());
             assert_eq!(PyModule_AddIntConstant(m, c"INT".as_ptr(), -7), 0);
-            assert_eq!(PyModule_AddStringConstant(m, c"TEXT".as_ptr(), c"caf\xc3\xa9".as_ptr()), 0);
+            assert_eq!(
+                PyModule_AddStringConstant(m, c"TEXT".as_ptr(), c"caf\xc3\xa9".as_ptr()),
+                0
+            );
             let three = mirror::new_ref(rt, Value::int(3).expect("int"));
             assert_eq!(PyModule_Add(m, c"ADDED".as_ptr(), three), 0);
             assert_eq!(lookup(rt, m, "INT"), Value::int(-7));
@@ -227,7 +250,13 @@ fn adding_to_modules() {
 fn multi_phase_from_slots_with_state_and_exec() {
     with_capi(|rt| {
         EXECS.store(0, Ordering::SeqCst);
-        let slots = [abi_slot(), data_slot(Py_mod_doc, c"slot doc".as_ptr().cast_mut().cast()), size_slot(Py_mod_state_size, 16), exec_slot(), end_slot()];
+        let slots = [
+            abi_slot(),
+            data_slot(Py_mod_doc, c"slot doc".as_ptr().cast_mut().cast()),
+            size_slot(Py_mod_state_size, 16),
+            exec_slot(),
+            end_slot(),
+        ];
         let spec = spec(rt, "slotmod");
         // SAFETY: valid slot array and spec.
         unsafe {
@@ -247,7 +276,10 @@ fn multi_phase_from_slots_with_state_and_exec() {
             assert_eq!(EXECS.load(Ordering::SeqCst), 2);
             assert_eq!(lookup(rt, m, "EXECUTED"), Value::int(1));
             let doc = lookup(rt, m, "__doc__").expect("doc");
-            assert_eq!(Gc::<Str>::downcast(doc).expect("str").to_string(), "slot doc");
+            assert_eq!(
+                Gc::<Str>::downcast(doc).expect("str").to_string(),
+                "slot doc"
+            );
             refcnt::decref(m);
             refcnt::decref(spec);
         }
@@ -259,11 +291,35 @@ fn slot_errors_match_cpython() {
     with_capi(|rt| {
         let spec = spec(rt, "bad");
         let cases: [(Vec<PySlot>, &str); 5] = [
-            (vec![exec_slot(), end_slot()], "SystemError: module bad does not define Py_mod_abi, which is mandatory for modules defined from slots only."),
-            (vec![abi_slot(), exec_slot(), exec_slot(), end_slot()], "SystemError: module bad has multiple Py_mod_exec slots"),
-            (vec![abi_slot(), size_slot(Py_mod_state_size, -1), end_slot()], "SystemError: module bad: m_size may not be negative for multi-phase initialization"),
-            (vec![abi_slot(), data_slot(56, c"x".as_ptr().cast_mut().cast()), end_slot()], "SystemError: invalid module slot 56 (Py_tp_doc)"),
-            (vec![abi_slot(), data_slot(Py_mod_doc, c"a".as_ptr().cast_mut().cast()), data_slot(Py_mod_doc, c"b".as_ptr().cast_mut().cast()), end_slot()], "SystemError: module bad has multiple Py_mod_doc (101) slots"),
+            (
+                vec![exec_slot(), end_slot()],
+                "SystemError: module bad does not define Py_mod_abi, which is mandatory for modules defined from slots only.",
+            ),
+            (
+                vec![abi_slot(), exec_slot(), exec_slot(), end_slot()],
+                "SystemError: module bad has multiple Py_mod_exec slots",
+            ),
+            (
+                vec![abi_slot(), size_slot(Py_mod_state_size, -1), end_slot()],
+                "SystemError: module bad: m_size may not be negative for multi-phase initialization",
+            ),
+            (
+                vec![
+                    abi_slot(),
+                    data_slot(56, c"x".as_ptr().cast_mut().cast()),
+                    end_slot(),
+                ],
+                "SystemError: invalid module slot 56 (Py_tp_doc)",
+            ),
+            (
+                vec![
+                    abi_slot(),
+                    data_slot(Py_mod_doc, c"a".as_ptr().cast_mut().cast()),
+                    data_slot(Py_mod_doc, c"b".as_ptr().cast_mut().cast()),
+                    end_slot(),
+                ],
+                "SystemError: module bad has multiple Py_mod_doc (101) slots",
+            ),
         ];
         for (slots, expected) in cases {
             // SAFETY: valid slot array and spec.
@@ -274,7 +330,10 @@ fn slot_errors_match_cpython() {
         // SAFETY: as above.
         unsafe {
             assert!(PyModule_FromSlotsAndSpec(core::ptr::null(), spec).is_null());
-            assert_eq!(error(rt), "SystemError: PyModule_FromSlotsAndSpec called with NULL slots");
+            assert_eq!(
+                error(rt),
+                "SystemError: PyModule_FromSlotsAndSpec called with NULL slots"
+            );
             refcnt::decref(spec);
         }
     });
@@ -283,7 +342,12 @@ fn slot_errors_match_cpython() {
 /// Creates and executes a module with freeing state, then drops every C reference to it.
 #[inline(never)]
 fn create_dying_module(rt: &mut Rt) {
-    let slots = [abi_slot(), size_slot(Py_mod_state_size, 8), data_slot(Py_mod_state_free, free_module as *mut c_void), end_slot()];
+    let slots = [
+        abi_slot(),
+        size_slot(Py_mod_state_size, 8),
+        data_slot(Py_mod_state_free, free_module as *mut c_void),
+        end_slot(),
+    ];
     let spec = spec(rt, "dying");
     // SAFETY: valid slot array and spec.
     unsafe {
@@ -318,7 +382,10 @@ static mut LEGACY_SLOTS: [PyModuleDef_Slot; 1] = [PyModuleDef_Slot::SENTINEL];
 
 static mut DEF: PyModuleDef = PyModuleDef {
     m_base: PyModuleDef_Base {
-        ob_base: PyObject { ob_refcnt: _Py_STATIC_IMMORTAL_INITIAL_REFCNT, ob_type: null_mut() },
+        ob_base: PyObject {
+            ob_refcnt: _Py_STATIC_IMMORTAL_INITIAL_REFCNT,
+            ob_type: null_mut(),
+        },
         m_init: None,
         m_index: 0,
         m_copy: null_mut(),
@@ -335,7 +402,10 @@ static mut DEF: PyModuleDef = PyModuleDef {
 
 static mut DEF_WITH_SLOTS: PyModuleDef = PyModuleDef {
     m_base: PyModuleDef_Base {
-        ob_base: PyObject { ob_refcnt: _Py_STATIC_IMMORTAL_INITIAL_REFCNT, ob_type: null_mut() },
+        ob_base: PyObject {
+            ob_refcnt: _Py_STATIC_IMMORTAL_INITIAL_REFCNT,
+            ob_type: null_mut(),
+        },
         m_init: None,
         m_index: 0,
         m_copy: null_mut(),
@@ -369,7 +439,10 @@ fn single_phase_definitions_and_state_registry() {
             assert_eq!(PyModule_GetDef(m), def);
             assert!(!PyModule_GetState(m).is_null());
             let doc = lookup(rt, m, "__doc__").expect("doc");
-            assert_eq!(Gc::<Str>::downcast(doc).expect("str").to_string(), "single doc");
+            assert_eq!(
+                Gc::<Str>::downcast(doc).expect("str").to_string(),
+                "single doc"
+            );
 
             assert!(PyState_FindModule(def).is_null());
             assert_eq!(PyState_AddModule(m, def), 0);
@@ -380,9 +453,15 @@ fn single_phase_definitions_and_state_registry() {
             let with_slots = &raw mut DEF_WITH_SLOTS;
             (*with_slots).m_slots = (&raw mut LEGACY_SLOTS).cast();
             assert!(PyModule_Create2(with_slots, 1013).is_null());
-            assert_eq!(error(rt), "SystemError: module w6_slots: PyModule_Create is incompatible with m_slots");
+            assert_eq!(
+                error(rt),
+                "SystemError: module w6_slots: PyModule_Create is incompatible with m_slots"
+            );
             assert_eq!(PyState_AddModule(m, with_slots), -1);
-            assert_eq!(error(rt), "SystemError: PyState_AddModule called on module with slots");
+            assert_eq!(
+                error(rt),
+                "SystemError: PyState_AddModule called on module with slots"
+            );
             refcnt::decref(m);
         }
     });
@@ -394,12 +473,27 @@ fn abi_info_check() {
         // SAFETY: valid infos and names.
         unsafe {
             assert_eq!(PyABIInfo_Check(&raw mut ABI, c"abimod".as_ptr()), 0);
-            let mut future = PyABIInfo { abiinfo_major_version: 1, abiinfo_minor_version: 0, flags: 0x0003, build_version: 0, abi_version: 0x0400_0000 };
+            let mut future = PyABIInfo {
+                abiinfo_major_version: 1,
+                abiinfo_minor_version: 0,
+                flags: 0x0003,
+                build_version: 0,
+                abi_version: 0x0400_0000,
+            };
             assert_eq!(PyABIInfo_Check(&raw mut future, c"abimod".as_ptr()), -1);
-            assert_eq!(error(rt), "ImportError: abimod: incompatible future stable ABI version (4.0)");
+            assert_eq!(
+                error(rt),
+                "ImportError: abimod: incompatible future stable ABI version (4.0)"
+            );
             assert_eq!(PyABIInfo_Check(null_mut(), c"abimod".as_ptr()), -1);
             assert_eq!(error(rt), "ImportError: abimod: NULL PyABIInfo");
-            let mut minor = PyABIInfo { abiinfo_major_version: 1, abiinfo_minor_version: 0, flags: PyABIInfo_GIL, build_version: 0, abi_version: 0x030e_0000 };
+            let mut minor = PyABIInfo {
+                abiinfo_major_version: 1,
+                abiinfo_minor_version: 0,
+                flags: PyABIInfo_GIL,
+                build_version: 0,
+                abi_version: 0x030e_0000,
+            };
             assert_eq!(PyABIInfo_Check(&raw mut minor, core::ptr::null()), -1);
             assert_eq!(error(rt), "ImportError: incompatible ABI version (3.14)");
         }

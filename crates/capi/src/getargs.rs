@@ -15,16 +15,16 @@ use core::ptr::null_mut;
 
 use abi::Value;
 use objects::{
-    BuiltinType, Exc, Gc, PyResult, Rt, Slot, TypeFlags, bytes, complex, dict, int, intern, mro, number,
-    string, tuple,
+    BuiltinType, Exc, Gc, PyResult, Rt, Slot, TypeFlags, bytes, complex, dict, int, intern, mro,
+    number, string, tuple,
 };
 
+use crate::buffer::{PyBuffer_FillInfo, PyBuffer_Release, PyObject_GetBuffer};
 use crate::ffi::{
-    PyBUF_SIMPLE, PyBUF_WRITABLE, PyObject, PyTypeObject, PyVarObject, Py_TPFLAGS_DICT_SUBCLASS,
-    Py_TPFLAGS_TUPLE_SUBCLASS, Py_buffer, Py_complex, Py_ssize_t,
+    Py_TPFLAGS_DICT_SUBCLASS, Py_TPFLAGS_TUPLE_SUBCLASS, Py_buffer, Py_complex, Py_ssize_t,
+    PyBUF_SIMPLE, PyBUF_WRITABLE, PyObject, PyTypeObject, PyVarObject,
 };
 use crate::format::c_bytes;
-use crate::buffer::{PyBuffer_FillInfo, PyBuffer_Release, PyObject_GetBuffer};
 use crate::mem::{PyMem_Free, PyMem_Malloc};
 use crate::unicode::PyUnicode_AsUTF8AndSize;
 use crate::{CallScope, mirror, refcnt, statics};
@@ -113,7 +113,8 @@ impl<'a> Fmt<'a> {
     /// `ptr` is a valid NUL-terminated string that outlives the cursor.
     const unsafe fn new(ptr: *const c_char) -> Self {
         // SAFETY: forwarded caller contract.
-        Self { bytes: unsafe { c_bytes(ptr) }, at: 0 }
+        let bytes = unsafe { c_bytes(ptr) };
+        Self { bytes, at: 0 }
     }
 
     /// The byte at the cursor plus `ahead` (0 at and past the end).
@@ -135,7 +136,10 @@ impl<'a> Fmt<'a> {
 
     /// The text after the first `marker` byte (`strchr(format, marker) + 1`).
     fn after(&self, marker: u8) -> Option<&'a [u8]> {
-        self.bytes.iter().position(|&byte| byte == marker).map(|index| &self.bytes[index + 1..])
+        self.bytes
+            .iter()
+            .position(|&byte| byte == marker)
+            .map(|index| &self.bytes[index + 1..])
     }
 }
 
@@ -176,7 +180,9 @@ fn name_parts(fname: Option<&[u8]>, fallback: &'static str) -> (String, &'static
 
 /// `name` up to its terminator (format suffixes such as `name` after `:` end at the NUL).
 fn until_nul(name: &[u8]) -> &[u8] {
-    name.iter().position(|&byte| byte == 0).map_or(name, |end| &name[..end])
+    name.iter()
+        .position(|&byte| byte == 0)
+        .map_or(name, |end| &name[..end])
 }
 
 /// `converterr`: `"must be <expected>, not <type>"`, or the parenthesized internal message.
@@ -202,7 +208,14 @@ fn convertcharerr(expected: &str, what: &str, size: usize) -> Vec<u8> {
 
 /// `seterror`: raises `TypeError` (`SystemError` for internal messages starting with `(`)
 /// unless the conversion already left an exception pending.
-fn seterror(rt: &mut Rt, iarg: usize, msg: &[u8], levels: &[c_int], fname: Option<&[u8]>, message: Option<&[u8]>) {
+fn seterror(
+    rt: &mut Rt,
+    iarg: usize,
+    msg: &[u8],
+    levels: &[c_int],
+    fname: Option<&[u8]>,
+    message: Option<&[u8]>,
+) {
     if rt.is_pending() {
         return;
     }
@@ -230,7 +243,11 @@ fn seterror(rt: &mut Rt, iarg: usize, msg: &[u8], levels: &[c_int], fname: Optio
         buffer.truncate(511);
         buffer
     };
-    let exc = if msg.first() == Some(&b'(') { Exc::SystemError } else { Exc::TypeError };
+    let exc = if msg.first() == Some(&b'(') {
+        Exc::SystemError
+    } else {
+        Exc::TypeError
+    };
     let _ = rt.raise(exc, text_of(&text));
 }
 
@@ -273,8 +290,12 @@ unsafe fn tuple_items<'a>(op: *mut PyObject) -> &'a [*mut PyObject] {
 /// `PyLong_AsLong` on an x2 value.
 fn as_long(rt: &mut Rt, value: Value) -> PyResult<i64> {
     let exact = number::index(rt, value)?;
-    int::to_i64(exact)
-        .ok_or_else(|| rt.raise(Exc::OverflowError, "Python int too large to convert to C long"))
+    int::to_i64(exact).ok_or_else(|| {
+        rt.raise(
+            Exc::OverflowError,
+            "Python int too large to convert to C long",
+        )
+    })
 }
 
 /// `PyIndex_Check` on an x2 value.
@@ -287,7 +308,11 @@ fn index_check(rt: &Rt, value: Value) -> bool {
 fn native_bytes(rt: &mut Rt, value: Value, size: usize) -> PyResult<(u64, bool)> {
     let exact = number::index(rt, value)?;
     let bits = 8 * size as u32;
-    let mask = if size >= 8 { u64::MAX } else { (1u64 << bits) - 1 };
+    let mask = if size >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
     if let Some(small) = int::to_i64(exact) {
         let needed_bits = if small >= 0 {
             64 - small.leading_zeros()
@@ -313,7 +338,11 @@ fn native_bytes(rt: &mut Rt, value: Value, size: usize) -> PyResult<(u64, bool)>
 /// `target` has `size` writable bytes.
 unsafe fn store_native(target: *mut c_void, bits: u64, size: usize) {
     let bytes = bits.to_ne_bytes();
-    let start = if cfg!(target_endian = "big") { 8 - size } else { 0 };
+    let start = if cfg!(target_endian = "big") {
+        8 - size
+    } else {
+        0
+    };
     // SAFETY: `size` writable bytes (caller contract).
     unsafe { core::ptr::copy_nonoverlapping(bytes[start..].as_ptr(), target.cast::<u8>(), size) };
 }
@@ -339,19 +368,30 @@ impl Parse<'_, '_> {
 ///
 /// # Safety
 /// After [`crate::init`]; `arg` is valid and `view` writable.
-unsafe fn getbuffer(rt: &mut Rt, arg: *mut PyObject, view: *mut Py_buffer) -> Result<(), &'static [u8]> {
+unsafe fn getbuffer(
+    rt: &mut Rt,
+    arg: *mut PyObject,
+    view: *mut Py_buffer,
+) -> Result<(), &'static [u8]> {
     let scope = CallScope::enter(rt);
     // SAFETY: forwarded caller contract.
     let status = unsafe { PyObject_GetBuffer(arg, view, PyBUF_SIMPLE) };
     drop(scope);
-    if status == 0 { Ok(()) } else { Err(b"bytes-like object") }
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(b"bytes-like object")
+    }
 }
 
 /// `convertbuffer`: a read-only buffer's pointer and length (the export is released at once).
 ///
 /// # Safety
 /// As for [`getbuffer`].
-unsafe fn convertbuffer(rt: &mut Rt, arg: *mut PyObject) -> Result<(*mut c_void, isize), &'static [u8]> {
+unsafe fn convertbuffer(
+    rt: &mut Rt,
+    arg: *mut PyObject,
+) -> Result<(*mut c_void, isize), &'static [u8]> {
     // SAFETY: a valid object has a valid type.
     let procs = unsafe { (*(*arg).ob_type).tp_as_buffer };
     // SAFETY: a non-null `tp_as_buffer` points at the type's buffer procs.
@@ -387,7 +427,12 @@ unsafe fn utf8_and_size(rt: &mut Rt, arg: *mut PyObject) -> (*const c_char, isiz
 ///
 /// # Safety
 /// After [`crate::init`]; `arg` is valid and the variadic arguments match the format.
-unsafe fn convert_simple(rt: &mut Rt, arg: *mut PyObject, format: &mut Fmt<'_>, parse: &mut Parse<'_, '_>) -> Result<(), Vec<u8>> {
+unsafe fn convert_simple(
+    rt: &mut Rt,
+    arg: *mut PyObject,
+    format: &mut Fmt<'_>,
+    parse: &mut Parse<'_, '_>,
+) -> Result<(), Vec<u8>> {
     let mut fmt = *format;
     let c = fmt.next();
     // SAFETY: valid object (caller contract).
@@ -402,11 +447,18 @@ unsafe fn convert_simple(rt: &mut Rt, arg: *mut PyObject, format: &mut Fmt<'_>, 
                 let ival = as_long(rt, v).map_err(|_| Vec::new())?;
                 let (min, max, what) = match c {
                     b'b' => (0, i64::from(u8::MAX), "unsigned byte integer"),
-                    b'h' => (i64::from(i16::MIN), i64::from(i16::MAX), "signed short integer"),
+                    b'h' => (
+                        i64::from(i16::MIN),
+                        i64::from(i16::MAX),
+                        "signed short integer",
+                    ),
                     _ => (i64::from(i32::MIN), i64::from(i32::MAX), "signed integer"),
                 };
                 if c == b'i' && ival > max {
-                    let _ = rt.raise(Exc::OverflowError, format!("{what} is greater than maximum"));
+                    let _ = rt.raise(
+                        Exc::OverflowError,
+                        format!("{what} is greater than maximum"),
+                    );
                     return Err(Vec::new());
                 }
                 if ival < min {
@@ -414,7 +466,10 @@ unsafe fn convert_simple(rt: &mut Rt, arg: *mut PyObject, format: &mut Fmt<'_>, 
                     return Err(Vec::new());
                 }
                 if ival > max {
-                    let _ = rt.raise(Exc::OverflowError, format!("{what} is greater than maximum"));
+                    let _ = rt.raise(
+                        Exc::OverflowError,
+                        format!("{what} is greater than maximum"),
+                    );
                     return Err(Vec::new());
                 }
                 match c {
@@ -437,7 +492,11 @@ unsafe fn convert_simple(rt: &mut Rt, arg: *mut PyObject, format: &mut Fmt<'_>, 
                 }
                 let (bits, overflow) = native_bytes(rt, v, size).map_err(|_| Vec::new())?;
                 store_native(target, bits, size);
-                if overflow && rt.warn(Exc::DeprecationWarning, "integer value out of range", 1).is_err() {
+                if overflow
+                    && rt
+                        .warn(Exc::DeprecationWarning, "integer value out of range", 1)
+                        .is_err()
+                {
                     return Err(Vec::new());
                 }
             }
@@ -484,7 +543,11 @@ unsafe fn convert_simple(rt: &mut Rt, arg: *mut PyObject, format: &mut Fmt<'_>, 
                 };
                 let data = bytes::as_vec(v).unwrap_or_default();
                 if data.len() != 1 {
-                    return Err(convertcharerr("a byte string of length 1", what, data.len()));
+                    return Err(convertcharerr(
+                        "a byte string of length 1",
+                        what,
+                        data.len(),
+                    ));
                 }
                 *target = data[0];
             }
@@ -608,7 +671,8 @@ unsafe fn convert_simple(rt: &mut Rt, arg: *mut PyObject, format: &mut Fmt<'_>, 
                 }
                 let v = value(rt).map_err(|_| Vec::new())?;
                 let data: Vec<u8> = if !recode_strings
-                    && (rt.has_type_flags(v, TypeFlags::BYTES_SUBCLASS) || rt.has_type_flags(v, TypeFlags::BYTEARRAY_SUBCLASS))
+                    && (rt.has_type_flags(v, TypeFlags::BYTES_SUBCLASS)
+                        || rt.has_type_flags(v, TypeFlags::BYTEARRAY_SUBCLASS))
                 {
                     bytes::as_vec(v).unwrap_or_default()
                 } else if let Some(text) = Gc::<string::Str>::downcast(v) {
@@ -626,7 +690,11 @@ unsafe fn convert_simple(rt: &mut Rt, arg: *mut PyObject, format: &mut Fmt<'_>, 
                         Err(_) => return Err(converterr(b"(encoding failed)", arg)),
                     }
                 } else {
-                    let expected: &[u8] = if recode_strings { b"str" } else { b"str, bytes or bytearray" };
+                    let expected: &[u8] = if recode_strings {
+                        b"str"
+                    } else {
+                        b"str, bytes or bytearray"
+                    };
                     return Err(converterr(expected, arg));
                 };
                 let size = data.len();
@@ -649,7 +717,10 @@ unsafe fn convert_simple(rt: &mut Rt, arg: *mut PyObject, format: &mut Fmt<'_>, 
                     } else if size as isize + 1 > *psize {
                         let _ = rt.raise(
                             Exc::ValueError,
-                            format!("encoded string too long ({size}, maximum length {})", *psize - 1),
+                            format!(
+                                "encoded string too long ({size}, maximum length {})",
+                                *psize - 1
+                            ),
                         );
                         return Err(Vec::new());
                     }
@@ -853,7 +924,8 @@ unsafe fn convert_tuple(
         }
         if mustbetuple {
             // SAFETY: a valid object has a valid type.
-            let name = unsafe { crate::format::type_full_name(rt, (*arg).ob_type, '.') }.map_err(|_| Vec::new())?;
+            let name = unsafe { crate::format::type_full_name(rt, (*arg).ob_type, '.') }
+                .map_err(|_| Vec::new())?;
             let name: String = name.into_iter().filter_map(char::from_u32).collect();
             let message = format!("argument must be {n}-item tuple, not {name}");
             if rt.warn(Exc::DeprecationWarning, &message, 0).is_err() {
@@ -975,7 +1047,10 @@ unsafe fn vgetargs1_impl(
     if min < 0 {
         min = max;
     }
-    let mut parse = Parse { va, freelist: Vec::new() };
+    let mut parse = Parse {
+        va,
+        freelist: Vec::new(),
+    };
     let (name, parens) = name_parts(fname, "function");
     if compat {
         if max == 0 {
@@ -986,7 +1061,10 @@ unsafe fn vgetargs1_impl(
             return clean_return(rt, 0, parse.freelist);
         } else if min == 1 && max == 1 {
             let Some(arg) = compat_args else {
-                let _ = rt.raise(Exc::TypeError, format!("{name}{parens} takes at least one argument"));
+                let _ = rt.raise(
+                    Exc::TypeError,
+                    format!("{name}{parens} takes at least one argument"),
+                );
                 return clean_return(rt, 0, parse.freelist);
             };
             // SAFETY: forwarded caller contract.
@@ -998,7 +1076,10 @@ unsafe fn vgetargs1_impl(
                 }
             };
         }
-        let _ = rt.raise(Exc::SystemError, "old style getargs format uses new features");
+        let _ = rt.raise(
+            Exc::SystemError,
+            "old style getargs format uses new features",
+        );
         return clean_return(rt, 0, parse.freelist);
     }
     let nargs = stack.len() as isize;
@@ -1013,10 +1094,15 @@ unsafe fn vgetargs1_impl(
                     ("at most", max)
                 };
                 let plural = if count == 1 { "" } else { "s" };
-                let short = fname.map_or_else(|| "function".to_owned(), |name| text_of(trunc(until_nul(name), 150)));
+                let short = fname.map_or_else(
+                    || "function".to_owned(),
+                    |name| text_of(trunc(until_nul(name), 150)),
+                );
                 let _ = rt.raise(
                     Exc::TypeError,
-                    format!("{short}{parens} takes {kind} {count} argument{plural} ({nargs} given)"),
+                    format!(
+                        "{short}{parens} takes {kind} {count} argument{plural} ({nargs} given)"
+                    ),
                 );
             }
             Some(custom) => {
@@ -1037,7 +1123,10 @@ unsafe fn vgetargs1_impl(
     }
     let next = format.peek(0);
     if next != 0 && !next.is_ascii_alphabetic() && !matches!(next, b'(' | b'|' | b':' | b';') {
-        let whole = Fmt { bytes: format.bytes, at: 0 };
+        let whole = Fmt {
+            bytes: format.bytes,
+            at: 0,
+        };
         let _ = rt.raise(
             Exc::SystemError,
             format!("bad format string: {}", text_of(trunc(whole.rest(), 200))),
@@ -1051,7 +1140,13 @@ unsafe fn vgetargs1_impl(
 ///
 /// # Safety
 /// After [`crate::init`]; `args` is null or valid, `format` valid, `va` matching.
-unsafe fn vgetargs1(rt: &mut Rt, args: *mut PyObject, format: *const c_char, va: &mut VaList<'_>, compat: bool) -> c_int {
+unsafe fn vgetargs1(
+    rt: &mut Rt,
+    args: *mut PyObject,
+    format: *const c_char,
+    va: &mut VaList<'_>,
+    compat: bool,
+) -> c_int {
     if compat {
         let compat_args = (!args.is_null()).then_some(args);
         // SAFETY: forwarded caller contract.
@@ -1059,7 +1154,10 @@ unsafe fn vgetargs1(rt: &mut Rt, args: *mut PyObject, format: *const c_char, va:
     }
     // SAFETY: a valid object (caller contract).
     if args.is_null() || !unsafe { has_c_flag(args, Py_TPFLAGS_TUPLE_SUBCLASS) } {
-        let _ = rt.raise(Exc::SystemError, "new style getargs format but argument is not a tuple");
+        let _ = rt.raise(
+            Exc::SystemError,
+            "new style getargs format but argument is not a tuple",
+        );
         return 0;
     }
     // SAFETY: a tuple object.
@@ -1075,7 +1173,8 @@ unsafe fn vgetargs1(rt: &mut Rt, args: *mut PyObject, format: *const c_char, va:
 unsafe fn dict_of(rt: &mut Rt, kwargs: *mut PyObject) -> PyResult<Gc<dict::Dict>> {
     // SAFETY: valid object (caller contract).
     let value = unsafe { mirror::value(rt, kwargs) }?;
-    Gc::<dict::Dict>::downcast(value).ok_or_else(|| rt.raise(Exc::SystemError, "bad argument to internal function"))
+    Gc::<dict::Dict>::downcast(value)
+        .ok_or_else(|| rt.raise(Exc::SystemError, "bad argument to internal function"))
 }
 
 /// Where keyword arguments come from: a dict, or `kwnames` with values after the positional
@@ -1110,7 +1209,10 @@ fn str_equals_utf8(name: Value, key: &[u8]) -> bool {
 
 /// Whether two str values are equal (`_PyUnicode_Equal`).
 fn str_equal(a: Value, b: Value) -> bool {
-    match (Gc::<string::Str>::downcast(a), Gc::<string::Str>::downcast(b)) {
+    match (
+        Gc::<string::Str>::downcast(a),
+        Gc::<string::Str>::downcast(b),
+    ) {
         (Some(a), Some(b)) => string::code_points(a).eq(string::code_points(b)),
         _ => false,
     }
@@ -1121,7 +1223,11 @@ fn str_equal(a: Value, b: Value) -> bool {
 ///
 /// # Safety
 /// After [`crate::init`]; the keyword sources hold valid objects.
-unsafe fn keyword_by_text(rt: &mut Rt, keywords: &Keywords<'_>, key: &[u8]) -> PyResult<Option<*mut PyObject>> {
+unsafe fn keyword_by_text(
+    rt: &mut Rt,
+    keywords: &Keywords<'_>,
+    key: &[u8],
+) -> PyResult<Option<*mut PyObject>> {
     match keywords {
         Keywords::None => Ok(None),
         Keywords::Dict(mapping) => {
@@ -1157,7 +1263,11 @@ unsafe fn keyword_by_text(rt: &mut Rt, keywords: &Keywords<'_>, key: &[u8]) -> P
 ///
 /// # Safety
 /// As for [`keyword_by_text`].
-unsafe fn keyword_by_value(rt: &mut Rt, keywords: &Keywords<'_>, key: Value) -> PyResult<Option<*mut PyObject>> {
+unsafe fn keyword_by_value(
+    rt: &mut Rt,
+    keywords: &Keywords<'_>,
+    key: Value,
+) -> PyResult<Option<*mut PyObject>> {
     match keywords {
         Keywords::None => Ok(None),
         Keywords::Dict(mapping) => match dict::lookup(rt, *mapping, key)? {
@@ -1234,7 +1344,12 @@ unsafe fn keyword_keys(rt: &mut Rt, keywords: &Keywords<'_>) -> PyResult<Vec<Val
 ///
 /// # Safety
 /// After [`crate::init`]; valid objects.
-unsafe fn error_unexpected_keyword_arg(rt: &mut Rt, keywords: &Keywords<'_>, kwtuple: &[Value], fname: Option<&[u8]>) {
+unsafe fn error_unexpected_keyword_arg(
+    rt: &mut Rt,
+    keywords: &Keywords<'_>,
+    kwtuple: &[Value],
+    fname: Option<&[u8]>,
+) {
     // SAFETY: forwarded caller contract.
     let Ok(keys) = (unsafe { keyword_keys(rt, keywords) }) else {
         return;
@@ -1245,13 +1360,19 @@ unsafe fn error_unexpected_keyword_arg(rt: &mut Rt, keywords: &Keywords<'_>, kwt
             let _ = rt.raise(Exc::TypeError, "keywords must be strings");
             return;
         }
-        if !kwtuple.iter().any(|&name| name == key || str_equal(name, key)) {
+        if !kwtuple
+            .iter()
+            .any(|&name| name == key || str_equal(name, key))
+        {
             raise_unexpected(rt, key, &candidates, fname);
             return;
         }
     }
     let (name, parens) = name_parts(fname, "this function");
-    let _ = rt.raise(Exc::TypeError, format!("invalid keyword argument for {name}{parens}"));
+    let _ = rt.raise(
+        Exc::TypeError,
+        format!("invalid keyword argument for {name}{parens}"),
+    );
 }
 
 /// Reads the NULL-terminated keyword list of a classic keyword parse.
@@ -1293,7 +1414,10 @@ unsafe fn vgetargskeywords_impl(
         None => (None, format.after(b';')),
     };
     let (name, parens) = name_parts(fname, "function");
-    let mut parse = Parse { va, freelist: Vec::new() };
+    let mut parse = Parse {
+        va,
+        freelist: Vec::new(),
+    };
     // SAFETY: valid keyword list (caller contract).
     let kwlist = unsafe { read_kwlist(kwlist) };
     let pos = kwlist.iter().take_while(|name| name.is_empty()).count();
@@ -1309,7 +1433,10 @@ unsafe fn vgetargskeywords_impl(
         let plural = if len == 1 { "" } else { "s" };
         let _ = rt.raise(
             Exc::TypeError,
-            format!("{name}{parens} takes at most {len} {keyword}argument{plural} ({} given)", nargs + nkwargs),
+            format!(
+                "{name}{parens} takes at most {len} {keyword}argument{plural} ({} given)",
+                nargs + nkwargs
+            ),
         );
         return clean_return(rt, 0, parse.freelist);
     }
@@ -1320,7 +1447,10 @@ unsafe fn vgetargskeywords_impl(
     while i < len {
         if format.peek(0) == b'|' {
             if min != usize::MAX {
-                let _ = rt.raise(Exc::SystemError, "Invalid format string (| specified twice)");
+                let _ = rt.raise(
+                    Exc::SystemError,
+                    "Invalid format string (| specified twice)",
+                );
                 return clean_return(rt, 0, parse.freelist);
             }
             min = i;
@@ -1332,7 +1462,10 @@ unsafe fn vgetargskeywords_impl(
         }
         if format.peek(0) == b'$' {
             if max != usize::MAX {
-                let _ = rt.raise(Exc::SystemError, "Invalid format string ($ specified twice)");
+                let _ = rt.raise(
+                    Exc::SystemError,
+                    "Invalid format string ($ specified twice)",
+                );
                 return clean_return(rt, 0, parse.freelist);
             }
             max = i;
@@ -1346,9 +1479,16 @@ unsafe fn vgetargskeywords_impl(
             }
             if max < nargs {
                 if max == 0 {
-                    let _ = rt.raise(Exc::TypeError, format!("{name}{parens} takes no positional arguments"));
+                    let _ = rt.raise(
+                        Exc::TypeError,
+                        format!("{name}{parens} takes no positional arguments"),
+                    );
                 } else {
-                    let kind = if min == usize::MAX { "exactly" } else { "at most" };
+                    let kind = if min == usize::MAX {
+                        "exactly"
+                    } else {
+                        "at most"
+                    };
                     let plural = if max == 1 { "" } else { "s" };
                     let _ = rt.raise(
                         Exc::TypeError,
@@ -1386,7 +1526,8 @@ unsafe fn vgetargskeywords_impl(
             };
             if let Some(current) = current {
                 // SAFETY: forwarded caller contract.
-                let result = unsafe { convert_item(rt, current, &mut format, &mut parse, &mut levels) };
+                let result =
+                    unsafe { convert_item(rt, current, &mut format, &mut parse, &mut levels) };
                 // SAFETY: our reference.
                 unsafe { refcnt::decref(current) };
                 if let Err(msg) = result {
@@ -1416,7 +1557,10 @@ unsafe fn vgetargskeywords_impl(
             }
         }
         if let Some(message) = skip_item(&mut format, Some(&mut *parse.va)) {
-            let _ = rt.raise(Exc::SystemError, format!("{message}: '{}'", text_of(format.rest())));
+            let _ = rt.raise(
+                Exc::SystemError,
+                format!("{message}: '{}'", text_of(format.rest())),
+            );
             return clean_return(rt, 0, parse.freelist);
         }
         i += 1;
@@ -1427,7 +1571,9 @@ unsafe fn vgetargskeywords_impl(
         let plural = if least == 1 { "" } else { "s" };
         let _ = rt.raise(
             Exc::TypeError,
-            format!("{name}{parens} takes {kind} {least} positional argument{plural} ({nargs} given)"),
+            format!(
+                "{name}{parens} takes {kind} {least} positional argument{plural} ({nargs} given)"
+            ),
         );
         return clean_return(rt, 0, parse.freelist);
     }
@@ -1479,19 +1625,25 @@ unsafe fn vgetargskeywords_impl(
             }
             if !kwlist[pos..].iter().any(|name| str_equals_utf8(key, name)) {
                 let (name, parens) = name_parts(fname, "this function");
-                let key_text = Gc::<string::Str>::downcast(key).map_or_default(|text| text.to_string());
+                let key_text =
+                    Gc::<string::Str>::downcast(key).map_or_default(|text| text.to_string());
                 let message = match vm::call::suggestion(&key_text, &candidates) {
                     Some(suggestion) => format!(
                         "{name}{parens} got an unexpected keyword argument '{key_text}'. Did you mean '{suggestion}'?"
                     ),
-                    None => format!("{name}{parens} got an unexpected keyword argument '{key_text}'"),
+                    None => {
+                        format!("{name}{parens} got an unexpected keyword argument '{key_text}'")
+                    }
                 };
                 let _ = rt.raise(Exc::TypeError, message);
                 return clean_return(rt, 0, parse.freelist);
             }
         }
         let (name, parens) = name_parts(fname, "this function");
-        let _ = rt.raise(Exc::TypeError, format!("invalid keyword argument for {name}{parens}"));
+        let _ = rt.raise(
+            Exc::TypeError,
+            format!("invalid keyword argument for {name}{parens}"),
+        );
         return clean_return(rt, 0, parse.freelist);
     }
     clean_return(rt, 1, parse.freelist)
@@ -1510,8 +1662,8 @@ fn skip_item(format: &mut Fmt<'_>, mut va: Option<&mut VaList<'_>>) -> Option<&'
     let mut fmt = *format;
     let c = fmt.next();
     match c {
-        b'b' | b'B' | b'h' | b'H' | b'i' | b'I' | b'l' | b'k' | b'L' | b'K' | b'n' | b'f' | b'd'
-        | b'D' | b'c' | b'C' | b'p' | b'S' | b'Y' | b'U' => skip_pointer(&mut va),
+        b'b' | b'B' | b'h' | b'H' | b'i' | b'I' | b'l' | b'k' | b'L' | b'K' | b'n' | b'f'
+        | b'd' | b'D' | b'c' | b'C' | b'p' | b'S' | b'Y' | b'U' => skip_pointer(&mut va),
         b'e' | b's' | b'z' | b'y' | b'w' => {
             if c == b'e' {
                 skip_pointer(&mut va);
@@ -1578,7 +1730,12 @@ struct ParserInfo<'a> {
 type FormatShape<'a> = (Option<&'a [u8]>, Option<&'a [u8]>, usize, usize);
 
 /// `parse_format`: the minimum and maximum positional counts of a parser format.
-fn parse_format<'a>(rt: &mut Rt, format: Fmt<'a>, total: usize, npos: usize) -> PyResult<FormatShape<'a>> {
+fn parse_format<'a>(
+    rt: &mut Rt,
+    format: Fmt<'a>,
+    total: usize,
+    npos: usize,
+) -> PyResult<FormatShape<'a>> {
     let (fname, custom) = match format.after(b':') {
         Some(name) => (Some(name), None),
         None => (None, format.after(b';')),
@@ -1589,7 +1746,10 @@ fn parse_format<'a>(rt: &mut Rt, format: Fmt<'a>, total: usize, npos: usize) -> 
     for i in 0..total {
         if fmt.peek(0) == b'|' {
             if min != usize::MAX {
-                return Err(rt.raise(Exc::SystemError, "Invalid format string (| specified twice)"));
+                return Err(rt.raise(
+                    Exc::SystemError,
+                    "Invalid format string (| specified twice)",
+                ));
             }
             if max != usize::MAX {
                 return Err(rt.raise(Exc::SystemError, "Invalid format string ($ before |)"));
@@ -1599,7 +1759,10 @@ fn parse_format<'a>(rt: &mut Rt, format: Fmt<'a>, total: usize, npos: usize) -> 
         }
         if fmt.peek(0) == b'$' {
             if max != usize::MAX {
-                return Err(rt.raise(Exc::SystemError, "Invalid format string ($ specified twice)"));
+                return Err(rt.raise(
+                    Exc::SystemError,
+                    "Invalid format string ($ specified twice)",
+                ));
             }
             if i < npos {
                 return Err(rt.raise(Exc::SystemError, "Empty parameter name after $"));
@@ -1614,7 +1777,10 @@ fn parse_format<'a>(rt: &mut Rt, format: Fmt<'a>, total: usize, npos: usize) -> 
             ));
         }
         if let Some(message) = skip_item(&mut fmt, None) {
-            return Err(rt.raise(Exc::SystemError, format!("{message}: '{}'", text_of(fmt.rest()))));
+            return Err(rt.raise(
+                Exc::SystemError,
+                format!("{message}: '{}'", text_of(fmt.rest())),
+            ));
         }
     }
     let next = fmt.peek(0);
@@ -1723,7 +1889,10 @@ unsafe fn vgetargskeywordsfast_impl(
     let Ok(info) = (unsafe { parser_init(rt, parser) }) else {
         return 0;
     };
-    let mut parse = Parse { va, freelist: Vec::new() };
+    let mut parse = Parse {
+        va,
+        freelist: Vec::new(),
+    };
     let mut levels = [0 as c_int; 32];
     let len = info.pos + info.kwtuple.len();
     let nargs = args.len();
@@ -1734,19 +1903,32 @@ unsafe fn vgetargskeywordsfast_impl(
         let plural = if len == 1 { "" } else { "s" };
         let _ = rt.raise(
             Exc::TypeError,
-            format!("{name}{parens} takes at most {len} {keyword}argument{plural} ({} given)", nargs + nkwargs),
+            format!(
+                "{name}{parens} takes at most {len} {keyword}argument{plural} ({} given)",
+                nargs + nkwargs
+            ),
         );
         return clean_return(rt, 0, parse.freelist);
     }
     if info.max < nargs {
         if info.max == 0 {
-            let _ = rt.raise(Exc::TypeError, format!("{name}{parens} takes no positional arguments"));
+            let _ = rt.raise(
+                Exc::TypeError,
+                format!("{name}{parens} takes no positional arguments"),
+            );
         } else {
-            let kind = if info.min < info.max { "at most" } else { "exactly" };
+            let kind = if info.min < info.max {
+                "at most"
+            } else {
+                "exactly"
+            };
             let plural = if info.max == 1 { "" } else { "s" };
             let _ = rt.raise(
                 Exc::TypeError,
-                format!("{name}{parens} takes {kind} {} positional argument{plural} ({nargs} given)", info.max),
+                format!(
+                    "{name}{parens} takes {kind} {} positional argument{plural} ({nargs} given)",
+                    info.max
+                ),
             );
         }
         return clean_return(rt, 0, parse.freelist);
@@ -1793,17 +1975,26 @@ unsafe fn vgetargskeywordsfast_impl(
         if i < info.min {
             if i < info.pos {
                 let least = info.pos.min(info.min);
-                let kind = if least < info.max { "at least" } else { "exactly" };
+                let kind = if least < info.max {
+                    "at least"
+                } else {
+                    "exactly"
+                };
                 let plural = if least == 1 { "" } else { "s" };
                 let _ = rt.raise(
                     Exc::TypeError,
                     format!("{name}{parens} takes {kind} {least} positional argument{plural} ({nargs} given)"),
                 );
             } else {
-                let keyword = keyword_texts(&info.kwtuple[i - info.pos..=i - info.pos]).pop().unwrap_or_default();
+                let keyword = keyword_texts(&info.kwtuple[i - info.pos..=i - info.pos])
+                    .pop()
+                    .unwrap_or_default();
                 let _ = rt.raise(
                     Exc::TypeError,
-                    format!("{name}{parens} missing required argument '{keyword}' (pos {})", i + 1),
+                    format!(
+                        "{name}{parens} missing required argument '{keyword}' (pos {})",
+                        i + 1
+                    ),
                 );
             }
             return clean_return(rt, 0, parse.freelist);
@@ -1858,7 +2049,11 @@ unsafe fn dict_keywords<'a>(rt: &mut Rt, kwargs: *mut PyObject) -> PyResult<Keyw
 ///
 /// # Safety
 /// `kwnames` is null or a valid tuple; `args` holds `nargs + len(kwnames)` objects.
-unsafe fn names_keywords<'a>(kwnames: *mut PyObject, args: *const *mut PyObject, nargs: usize) -> Keywords<'a> {
+unsafe fn names_keywords<'a>(
+    kwnames: *mut PyObject,
+    args: *const *mut PyObject,
+    nargs: usize,
+) -> Keywords<'a> {
     if kwnames.is_null() {
         return Keywords::None;
     }
@@ -1897,7 +2092,14 @@ const unsafe fn is_tuple_and_dict(args: *mut PyObject, keywords: *mut PyObject) 
 ///
 /// # Safety
 /// `args` and `keywords` are null or valid.
-unsafe fn check_keyword_call(rt: &mut Rt, args: *mut PyObject, keywords: *mut PyObject, format: *const c_char, kwlist: *const *const c_char, line: u32) -> bool {
+unsafe fn check_keyword_call(
+    rt: &mut Rt,
+    args: *mut PyObject,
+    keywords: *mut PyObject,
+    format: *const c_char,
+    kwlist: *const *const c_char,
+    line: u32,
+) -> bool {
     // SAFETY: valid objects (caller contract).
     let bad = unsafe { !is_tuple_and_dict(args, keywords) } || format.is_null() || kwlist.is_null();
     if bad {
@@ -1910,7 +2112,14 @@ unsafe fn check_keyword_call(rt: &mut Rt, args: *mut PyObject, keywords: *mut Py
 ///
 /// # Safety
 /// After [`crate::init`]; checked arguments and matching `va`.
-unsafe fn tuple_and_keywords(rt: &mut Rt, args: *mut PyObject, keywords: *mut PyObject, format: *const c_char, kwlist: *const *const c_char, va: &mut VaList<'_>) -> c_int {
+unsafe fn tuple_and_keywords(
+    rt: &mut Rt,
+    args: *mut PyObject,
+    keywords: *mut PyObject,
+    format: *const c_char,
+    kwlist: *const *const c_char,
+    va: &mut VaList<'_>,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     let Ok(source) = (unsafe { dict_keywords(rt, keywords) }) else {
         return 0;
@@ -1927,7 +2136,11 @@ unsafe fn tuple_and_keywords(rt: &mut Rt, args: *mut PyObject, keywords: *mut Py
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyArg_Parse(args: *mut PyObject, format: *const c_char, mut va: ...) -> c_int {
+pub unsafe extern "C" fn PyArg_Parse(
+    args: *mut PyObject,
+    format: *const c_char,
+    mut va: ...
+) -> c_int {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded C caller contract.
@@ -1940,7 +2153,11 @@ pub unsafe extern "C" fn PyArg_Parse(args: *mut PyObject, format: *const c_char,
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyArg_Parse_SizeT(args: *mut PyObject, format: *const c_char, mut va: ...) -> c_int {
+pub unsafe extern "C" fn _PyArg_Parse_SizeT(
+    args: *mut PyObject,
+    format: *const c_char,
+    mut va: ...
+) -> c_int {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded C caller contract.
@@ -1953,7 +2170,11 @@ pub unsafe extern "C" fn _PyArg_Parse_SizeT(args: *mut PyObject, format: *const 
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyArg_ParseTuple(args: *mut PyObject, format: *const c_char, mut va: ...) -> c_int {
+pub unsafe extern "C" fn PyArg_ParseTuple(
+    args: *mut PyObject,
+    format: *const c_char,
+    mut va: ...
+) -> c_int {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded C caller contract.
@@ -1966,7 +2187,11 @@ pub unsafe extern "C" fn PyArg_ParseTuple(args: *mut PyObject, format: *const c_
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyArg_ParseTuple_SizeT(args: *mut PyObject, format: *const c_char, mut va: ...) -> c_int {
+pub unsafe extern "C" fn _PyArg_ParseTuple_SizeT(
+    args: *mut PyObject,
+    format: *const c_char,
+    mut va: ...
+) -> c_int {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded C caller contract.
@@ -1979,7 +2204,11 @@ pub unsafe extern "C" fn _PyArg_ParseTuple_SizeT(args: *mut PyObject, format: *c
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyArg_VaParse(args: *mut PyObject, format: *const c_char, va: VaList<'_>) -> c_int {
+pub unsafe extern "C" fn PyArg_VaParse(
+    args: *mut PyObject,
+    format: *const c_char,
+    va: VaList<'_>,
+) -> c_int {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     let mut copy = va.clone();
@@ -1993,7 +2222,11 @@ pub unsafe extern "C" fn PyArg_VaParse(args: *mut PyObject, format: *const c_cha
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyArg_VaParse_SizeT(args: *mut PyObject, format: *const c_char, va: VaList<'_>) -> c_int {
+pub unsafe extern "C" fn _PyArg_VaParse_SizeT(
+    args: *mut PyObject,
+    format: *const c_char,
+    va: VaList<'_>,
+) -> c_int {
     // SAFETY: forwarded C caller contract.
     unsafe { PyArg_VaParse(args, format, va) }
 }
@@ -2004,7 +2237,12 @@ pub unsafe extern "C" fn _PyArg_VaParse_SizeT(args: *mut PyObject, format: *cons
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyArg_ParseStack(args: *const *mut PyObject, nargs: Py_ssize_t, format: *const c_char, mut va: ...) -> c_int {
+pub unsafe extern "C" fn _PyArg_ParseStack(
+    args: *const *mut PyObject,
+    nargs: Py_ssize_t,
+    format: *const c_char,
+    mut va: ...
+) -> c_int {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: `args` holds `nargs` objects (C caller contract).
@@ -2019,7 +2257,12 @@ pub unsafe extern "C" fn _PyArg_ParseStack(args: *const *mut PyObject, nargs: Py
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyArg_ParseArray(args: *const *mut PyObject, nargs: Py_ssize_t, format: *const c_char, mut va: ...) -> c_int {
+pub unsafe extern "C" fn PyArg_ParseArray(
+    args: *const *mut PyObject,
+    nargs: Py_ssize_t,
+    format: *const c_char,
+    mut va: ...
+) -> c_int {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: `args` holds `nargs` objects (C caller contract).
@@ -2054,7 +2297,12 @@ pub unsafe extern "C" fn PyArg_ParseArrayAndKeywords(
         return 0;
     }
     // SAFETY: `args` holds `nargs` objects then the keyword values (C caller contract).
-    let (stack, keywords) = unsafe { (stack_of(args, nargs), names_keywords(kwnames, args, usize::try_from(nargs).unwrap_or(0))) };
+    let (stack, keywords) = unsafe {
+        (
+            stack_of(args, nargs),
+            names_keywords(kwnames, args, usize::try_from(nargs).unwrap_or(0)),
+        )
+    };
     // SAFETY: forwarded C caller contract.
     unsafe { vgetargskeywords_impl(rt, stack, keywords, format, kwlist, &mut va) }
 }
@@ -2204,7 +2452,12 @@ pub unsafe extern "C" fn _PyArg_ParseStackAndKeywords(
         return 0;
     }
     // SAFETY: `args` holds `nargs` objects then the keyword values (C caller contract).
-    let (stack, keywords) = unsafe { (stack_of(args, nargs), names_keywords(kwnames, args, usize::try_from(nargs).unwrap_or(0))) };
+    let (stack, keywords) = unsafe {
+        (
+            stack_of(args, nargs),
+            names_keywords(kwnames, args, usize::try_from(nargs).unwrap_or(0)),
+        )
+    };
     // SAFETY: forwarded C caller contract.
     unsafe { vgetargskeywordsfast_impl(rt, stack, keywords, parser, &mut va) }
 }
@@ -2239,7 +2492,11 @@ pub unsafe extern "C" fn _PyArg_UnpackKeywords(
         bad_internal_call(rt, 2541);
         return core::ptr::null();
     }
-    let args: *const *mut PyObject = if args.is_null() && nargs == 0 { buf } else { args };
+    let args: *const *mut PyObject = if args.is_null() && nargs == 0 {
+        buf
+    } else {
+        args
+    };
     // SAFETY: forwarded C caller contract.
     let Ok(info) = (unsafe { parser_init(rt, parser) }) else {
         return core::ptr::null();
@@ -2282,9 +2539,16 @@ pub unsafe extern "C" fn _PyArg_UnpackKeywords(
     }
     if !varpos && nargs_count > maxpos {
         if maxpos == 0 {
-            let _ = rt.raise(Exc::TypeError, format!("{name}{parens} takes no positional arguments"));
+            let _ = rt.raise(
+                Exc::TypeError,
+                format!("{name}{parens} takes no positional arguments"),
+            );
         } else {
-            let kind = if minpos < maxpos { "at most" } else { "exactly" };
+            let kind = if minpos < maxpos {
+                "at most"
+            } else {
+                "exactly"
+            };
             let plural = if maxpos == 1 { "" } else { "s" };
             let _ = rt.raise(
                 Exc::TypeError,
@@ -2294,7 +2558,11 @@ pub unsafe extern "C" fn _PyArg_UnpackKeywords(
         return core::ptr::null();
     }
     if nargs_count < minposonly {
-        let kind = if varpos || minposonly < maxpos { "at least" } else { "exactly" };
+        let kind = if varpos || minposonly < maxpos {
+            "at least"
+        } else {
+            "exactly"
+        };
         let plural = if minposonly == 1 { "" } else { "s" };
         let _ = rt.raise(
             Exc::TypeError,
@@ -2302,7 +2570,11 @@ pub unsafe extern "C" fn _PyArg_UnpackKeywords(
         );
         return core::ptr::null();
     }
-    let copied = if varpos { maxpos.min(nargs_count) } else { nargs_count };
+    let copied = if varpos {
+        maxpos.min(nargs_count)
+    } else {
+        nargs_count
+    };
     for index in 0..copied {
         // SAFETY: `args` holds `nargs` objects and `buf` has room for every parameter.
         unsafe { *buf.add(index) = *args.add(index) };
@@ -2327,10 +2599,15 @@ pub unsafe extern "C" fn _PyArg_UnpackKeywords(
             unsafe { refcnt::decref(current) };
             nkwargs -= 1;
         } else if i < minpos || (maxpos <= i && i < reqlimit) {
-            let keyword = keyword_texts(&info.kwtuple[i - posonly..=i - posonly]).pop().unwrap_or_default();
+            let keyword = keyword_texts(&info.kwtuple[i - posonly..=i - posonly])
+                .pop()
+                .unwrap_or_default();
             let _ = rt.raise(
                 Exc::TypeError,
-                format!("{name}{parens} missing required argument '{keyword}' (pos {})", i + 1),
+                format!(
+                    "{name}{parens} missing required argument '{keyword}' (pos {})",
+                    i + 1
+                ),
             );
             return core::ptr::null();
         }
@@ -2370,7 +2647,12 @@ pub unsafe extern "C" fn _PyArg_UnpackKeywords(
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyArg_CheckPositional(name: *const c_char, nargs: Py_ssize_t, min: Py_ssize_t, max: Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn _PyArg_CheckPositional(
+    name: *const c_char,
+    nargs: Py_ssize_t,
+    min: Py_ssize_t,
+    max: Py_ssize_t,
+) -> c_int {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded C caller contract.
@@ -2381,14 +2663,22 @@ pub unsafe extern "C" fn _PyArg_CheckPositional(name: *const c_char, nargs: Py_s
 ///
 /// # Safety
 /// `name` is null or a valid C string.
-unsafe fn check_positional(rt: &mut Rt, name: *const c_char, nargs: Py_ssize_t, min: Py_ssize_t, max: Py_ssize_t) -> c_int {
+unsafe fn check_positional(
+    rt: &mut Rt,
+    name: *const c_char,
+    nargs: Py_ssize_t,
+    min: Py_ssize_t,
+    max: Py_ssize_t,
+) -> c_int {
     // SAFETY: `name` is null or a valid C string (caller contract).
     let name = (!name.is_null()).then(|| text_of(trunc(unsafe { c_bytes(name) }, 200)));
     let report = |rt: &mut Rt, bound: &str, count: Py_ssize_t| {
         let plural = if count == 1 { "" } else { "s" };
         let message = match &name {
             Some(name) => format!("{name} expected {bound}{count} argument{plural}, got {nargs}"),
-            None => format!("unpacked tuple should have {bound}{count} element{plural}, but has {nargs}"),
+            None => format!(
+                "unpacked tuple should have {bound}{count} element{plural}, but has {nargs}"
+            ),
         };
         let _ = rt.raise(Exc::TypeError, message);
     };
@@ -2413,12 +2703,21 @@ unsafe fn check_positional(rt: &mut Rt, name: *const c_char, nargs: Py_ssize_t, 
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyArg_UnpackTuple(args: *mut PyObject, name: *const c_char, min: Py_ssize_t, max: Py_ssize_t, mut va: ...) -> c_int {
+pub unsafe extern "C" fn PyArg_UnpackTuple(
+    args: *mut PyObject,
+    name: *const c_char,
+    min: Py_ssize_t,
+    max: Py_ssize_t,
+    mut va: ...
+) -> c_int {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: a valid object (C caller contract).
     if args.is_null() || !unsafe { has_c_flag(args, Py_TPFLAGS_TUPLE_SUBCLASS) } {
-        let _ = rt.raise(Exc::SystemError, "PyArg_UnpackTuple() argument list is not a tuple");
+        let _ = rt.raise(
+            Exc::SystemError,
+            "PyArg_UnpackTuple() argument list is not a tuple",
+        );
         return 0;
     }
     // SAFETY: a tuple object.
@@ -2440,7 +2739,10 @@ pub unsafe extern "C" fn PyArg_UnpackTuple(args: *mut PyObject, name: *const c_c
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyArg_NoKeywords(funcname: *const c_char, kwargs: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn _PyArg_NoKeywords(
+    funcname: *const c_char,
+    kwargs: *mut PyObject,
+) -> c_int {
     if kwargs.is_null() {
         return 1;
     }
@@ -2459,7 +2761,10 @@ pub unsafe extern "C" fn _PyArg_NoKeywords(funcname: *const c_char, kwargs: *mut
     }
     // SAFETY: a valid C string (C caller contract).
     let name = text_of(trunc(unsafe { c_bytes(funcname) }, 200));
-    let _ = rt.raise(Exc::TypeError, format!("{name}() takes no keyword arguments"));
+    let _ = rt.raise(
+        Exc::TypeError,
+        format!("{name}() takes no keyword arguments"),
+    );
     0
 }
 
@@ -2469,7 +2774,10 @@ pub unsafe extern "C" fn _PyArg_NoKeywords(funcname: *const c_char, kwargs: *mut
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyArg_NoPositional(funcname: *const c_char, args: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn _PyArg_NoPositional(
+    funcname: *const c_char,
+    args: *mut PyObject,
+) -> c_int {
     if args.is_null() {
         return 1;
     }
@@ -2488,7 +2796,10 @@ pub unsafe extern "C" fn _PyArg_NoPositional(funcname: *const c_char, args: *mut
     }
     // SAFETY: a valid C string (C caller contract).
     let name = text_of(trunc(unsafe { c_bytes(funcname) }, 200));
-    let _ = rt.raise(Exc::TypeError, format!("{name}() takes no positional arguments"));
+    let _ = rt.raise(
+        Exc::TypeError,
+        format!("{name}() takes no positional arguments"),
+    );
     0
 }
 
@@ -2498,7 +2809,12 @@ pub unsafe extern "C" fn _PyArg_NoPositional(funcname: *const c_char, args: *mut
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyArg_BadArgument(fname: *const c_char, displayname: *const c_char, expected: *const c_char, arg: *mut PyObject) {
+pub unsafe extern "C" fn _PyArg_BadArgument(
+    fname: *const c_char,
+    displayname: *const c_char,
+    expected: *const c_char,
+    arg: *mut PyObject,
+) {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid C strings and object (C caller contract).
@@ -2510,7 +2826,10 @@ pub unsafe extern "C" fn _PyArg_BadArgument(fname: *const c_char, displayname: *
             text_of(trunc(type_name_bytes(arg), 50)),
         )
     };
-    let _ = rt.raise(Exc::TypeError, format!("{fname}() {displayname} must be {expected}, not {ty}"));
+    let _ = rt.raise(
+        Exc::TypeError,
+        format!("{fname}() {displayname} must be {expected}, not {ty}"),
+    );
 }
 
 /// `PyArg_ValidateKeywordArguments`: 1 when every key of the dict `kwargs` is a str.

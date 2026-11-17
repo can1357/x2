@@ -17,7 +17,7 @@ use objects::{CObject, Exc, Gc, PyResult, Rt, mro, string};
 
 use crate::CallScope;
 use crate::ffi::buffer::{
-    PyBUF_FORMAT, PyBUF_ND, PyBUF_READ, PyBUF_STRIDES, PyBUF_WRITABLE, PyBUF_WRITE, Py_buffer,
+    Py_buffer, PyBUF_FORMAT, PyBUF_ND, PyBUF_READ, PyBUF_STRIDES, PyBUF_WRITABLE, PyBUF_WRITE,
     getbufferproc, releasebufferproc,
 };
 use crate::ffi::{Py_ssize_t, PyObject, PyTypeObject};
@@ -72,7 +72,9 @@ unsafe fn c_releasebuffer(mut tp: *mut PyTypeObject) -> releasebufferproc {
                 && !crate::types::slots_rev::is_reverse_getbuffer(Some(get))
             {
                 let release = (*procs).bf_releasebuffer;
-                if release.is_some_and(|f| crate::types::slots_rev::is_reverse_releasebuffer(Some(f))) {
+                if release
+                    .is_some_and(|f| crate::types::slots_rev::is_reverse_releasebuffer(Some(f)))
+                {
                     return None;
                 }
                 return release;
@@ -118,7 +120,9 @@ impl Drop for CLease {
     fn drop(&mut self) {
         if crate::is_initialized() {
             // SAFETY: the state exists while the C API is initialized; only a Vec push.
-            unsafe { crate::state() }.buffer_releases.push(self.0.cast());
+            unsafe { crate::state() }
+                .buffer_releases
+                .push(self.0.cast());
         }
     }
 }
@@ -144,7 +148,10 @@ unsafe fn c_export(rt: &mut Rt, value: Value, flags: BufferFlags) -> PyResult<Bu
         unsafe { refcnt::decref(op) };
         return Err(rt.raise(
             Exc::TypeError,
-            format!("a bytes-like object is required, not '{}'", rt.type_name(value)),
+            format!(
+                "a bytes-like object is required, not '{}'",
+                rt.type_name(value)
+            ),
         ));
     };
     let view = Box::into_raw(Box::new(empty_view()));
@@ -171,11 +178,17 @@ unsafe fn c_export(rt: &mut Rt, value: Value, flags: BufferFlags) -> PyResult<Bu
         "B".to_owned()
     } else {
         // SAFETY: a NUL-terminated format string (buffer protocol contract).
-        unsafe { CStr::from_ptr(filled.format) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(filled.format) }
+            .to_string_lossy()
+            .into_owned()
     };
     let ndim = filled.ndim.max(0) as usize;
     let shape: Vec<usize> = if filled.shape.is_null() {
-        if ndim == 0 && !filled.format.is_null() { Vec::new() } else { vec![length / itemsize] }
+        if ndim == 0 && !filled.format.is_null() {
+            Vec::new()
+        } else {
+            vec![length / itemsize]
+        }
     } else {
         // SAFETY: `ndim` dimensions (buffer protocol contract).
         unsafe { core::slice::from_raw_parts(filled.shape, ndim) }
@@ -256,14 +269,24 @@ struct Hold {
 ///
 /// # Safety
 /// After `crate::init`; `view` is valid for writes.
-pub(crate) unsafe fn fill_from_value(rt: &mut Rt, value: Value, view: *mut Py_buffer, flags: c_int) -> c_int {
+pub(crate) unsafe fn fill_from_value(
+    rt: &mut Rt,
+    value: Value,
+    view: *mut Py_buffer,
+    flags: c_int,
+) -> c_int {
     let result = (|| {
-        let memory = buffer::memoryview_with_flags(rt, value, BufferFlags::from_bits(flags as u32))?;
+        let memory =
+            buffer::memoryview_with_flags(rt, value, BufferFlags::from_bits(flags as u32))?;
         let Some(parts) = buffer::raw_parts(&memory) else {
             return Err(rt.raise(Exc::SystemError, "the exported memoryview was released"));
         };
         let format = CString::new(parts.format).unwrap_or_else(|_| CString::from(c"B"));
-        let shape: Vec<Py_ssize_t> = parts.shape.iter().map(|&extent| extent as Py_ssize_t).collect();
+        let shape: Vec<Py_ssize_t> = parts
+            .shape
+            .iter()
+            .map(|&extent| extent as Py_ssize_t)
+            .collect();
         let strides = parts.strides.to_vec();
         let (buf, len, readonly, itemsize) = (parts.buf, parts.len, parts.readonly, parts.itemsize);
         // SAFETY: after init.
@@ -372,7 +395,11 @@ pub unsafe extern "C" fn PyObject_CheckBuffer(obj: *mut PyObject) -> c_int {
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_GetBuffer(obj: *mut PyObject, view: *mut Py_buffer, flags: c_int) -> c_int {
+pub unsafe extern "C" fn PyObject_GetBuffer(
+    obj: *mut PyObject,
+    view: *mut Py_buffer,
+    flags: c_int,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid object (C contract).
@@ -516,7 +543,10 @@ pub unsafe extern "C" fn PyBuffer_IsContiguous(view: *const Py_buffer, order: c_
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyBuffer_GetPointer(view: *const Py_buffer, indices: *const Py_ssize_t) -> *mut c_void {
+pub unsafe extern "C" fn PyBuffer_GetPointer(
+    view: *const Py_buffer,
+    indices: *const Py_ssize_t,
+) -> *mut c_void {
     // SAFETY: valid view with `ndim` strides and indices (C contract).
     unsafe {
         let mut pointer = (*view).buf.cast::<u8>();
@@ -613,7 +643,11 @@ pub unsafe extern "C" fn PyBuffer_ToContiguous(
             return -1;
         }
         if PyBuffer_IsContiguous(src, order) != 0 {
-            ptr::copy((*src).buf.cast::<u8>(), buf.cast::<u8>(), len.max(0) as usize);
+            ptr::copy(
+                (*src).buf.cast::<u8>(),
+                buf.cast::<u8>(),
+                len.max(0) as usize,
+            );
             return 0;
         }
         let itemsize = (*src).itemsize.max(1) as usize;
@@ -700,10 +734,21 @@ pub unsafe extern "C" fn PyObject_CopyData(dest: *mut PyObject, src: *mut PyObje
         let mut data = vec![0_u8; source.len.max(0) as usize];
         // SAFETY: filled views; `data` holds `source.len` bytes.
         unsafe {
-            if PyBuffer_ToContiguous(data.as_mut_ptr().cast(), &raw const source, source.len, b'C' as c_char) < 0 {
+            if PyBuffer_ToContiguous(
+                data.as_mut_ptr().cast(),
+                &raw const source,
+                source.len,
+                b'C' as c_char,
+            ) < 0
+            {
                 -1
             } else {
-                PyBuffer_FromContiguous(&raw const target, data.as_ptr().cast(), source.len, b'C' as c_char)
+                PyBuffer_FromContiguous(
+                    &raw const target,
+                    data.as_ptr().cast(),
+                    source.len,
+                    b'C' as c_char,
+                )
             }
         }
     };

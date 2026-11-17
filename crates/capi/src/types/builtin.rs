@@ -20,10 +20,10 @@ use vm::VmThread;
 use super::{Origin, Suites, attach_record, point_suites, record, slots_rev};
 use crate::ffi::{
     _Py_STATIC_IMMORTAL_INITIAL_REFCNT, Py_TPFLAGS_HAVE_GC, Py_TPFLAGS_HAVE_VECTORCALL,
-    Py_TPFLAGS_HEAPTYPE, Py_TPFLAGS_INLINE_VALUES, Py_TPFLAGS_IS_ABSTRACT,
-    Py_TPFLAGS_ITEMS_AT_END, Py_TPFLAGS_MANAGED_DICT, Py_TPFLAGS_MANAGED_WEAKREF,
-    Py_TPFLAGS_READY, Py_TPFLAGS_VALID_VERSION_TAG, PyObject, PyTypeObject, PyVarObject,
-    Py_hash_t, Py_ssize_t, visitproc,
+    Py_TPFLAGS_HEAPTYPE, Py_TPFLAGS_INLINE_VALUES, Py_TPFLAGS_IS_ABSTRACT, Py_TPFLAGS_ITEMS_AT_END,
+    Py_TPFLAGS_MANAGED_DICT, Py_TPFLAGS_MANAGED_WEAKREF, Py_TPFLAGS_READY,
+    Py_TPFLAGS_VALID_VERSION_TAG, Py_hash_t, Py_ssize_t, PyObject, PyTypeObject, PyVarObject,
+    visitproc,
 };
 use crate::mirror::MirrorFlags;
 
@@ -69,7 +69,14 @@ pub(crate) struct Facts {
 }
 
 /// Shorthand for a [`Facts`] row.
-const fn f(basic: Py_ssize_t, item: Py_ssize_t, flags: c_ulong, weaklist: Py_ssize_t, dict: Py_ssize_t, vectorcall: Py_ssize_t) -> Facts {
+const fn f(
+    basic: Py_ssize_t,
+    item: Py_ssize_t,
+    flags: c_ulong,
+    weaklist: Py_ssize_t,
+    dict: Py_ssize_t,
+    vectorcall: Py_ssize_t,
+) -> Facts {
     Facts {
         basic,
         item,
@@ -147,7 +154,9 @@ const fn facts(builtin: BuiltinType) -> Facts {
         B::SyntaxError | B::IndentationError | B::TabError | B::IncompleteInputError => {
             f(144, 0, EXC_FLAGS, 0, 16, 0)
         }
-        B::ImportError | B::ImportCycleError | B::ModuleNotFoundError => f(104, 0, EXC_FLAGS, 0, 16, 0),
+        B::ImportError | B::ImportCycleError | B::ModuleNotFoundError => {
+            f(104, 0, EXC_FLAGS, 0, 16, 0)
+        }
         B::OSError
         | B::BlockingIOError
         | B::ChildProcessError
@@ -281,11 +290,16 @@ exported_types! {
 
 /// The statics of the builtin types CPython does not export (exception classes,
 /// `str_ascii_iterator`, `method-wrapper`), indexed by `BuiltinType`.
-static mut UNEXPORTED: [PyTypeObject; BuiltinType::COUNT] = [const { STATIC_TYPE_INIT }; BuiltinType::COUNT];
+static mut UNEXPORTED: [PyTypeObject; BuiltinType::COUNT] =
+    [const { STATIC_TYPE_INIT }; BuiltinType::COUNT];
 
 /// The static type object of `builtin`.
 pub(crate) fn static_type(builtin: BuiltinType) -> *mut PyTypeObject {
-    exported(builtin).unwrap_or_else(|| (&raw mut UNEXPORTED).cast::<PyTypeObject>().wrapping_add(builtin as usize))
+    exported(builtin).unwrap_or_else(|| {
+        (&raw mut UNEXPORTED)
+            .cast::<PyTypeObject>()
+            .wrapping_add(builtin as usize)
+    })
 }
 
 /// `&PyBaseObject_Type`.
@@ -360,7 +374,12 @@ struct Extra {
 }
 
 /// Shorthand for an [`Extra`] row.
-const fn extra(symbol: fn() -> *mut PyTypeObject, name: &'static CStr, facts: Facts, resolve: Resolve) -> Extra {
+const fn extra(
+    symbol: fn() -> *mut PyTypeObject,
+    name: &'static CStr,
+    facts: Facts,
+    resolve: Resolve,
+) -> Extra {
     Extra {
         symbol,
         name,
@@ -371,32 +390,162 @@ const fn extra(symbol: fn() -> *mut PyTypeObject, name: &'static CStr, facts: Fa
 
 /// Every extra static, with CPython 3.15.2's facts.
 static EXTRAS: &[Extra] = &[
-    extra(|| &raw mut PyCMethod_Type, c"builtin_method", f(64, 0, 0x5902, 40, 0, 48), Resolve::Standalone(Some(BuiltinType::BuiltinFunction))),
-    extra(|| &raw mut PyFrame_Type, c"frame", f(152, 8, 0x5182, 0, 0, 0), Resolve::Attr("types", "FrameType")),
-    extra(|| &raw mut PyTraceBack_Type, c"traceback", f(40, 0, 0x5102, 0, 0, 0), Resolve::Attr("types", "TracebackType")),
-    extra(|| &raw mut PyEnum_Type, c"enumerate", f(56, 0, 0x5502, 0, 0, 0), Resolve::Attr("builtins", "enumerate")),
-    extra(|| &raw mut PyFilter_Type, c"filter", f(32, 0, 0x5502, 0, 0, 0), Resolve::Attr("builtins", "filter")),
-    extra(|| &raw mut PyMap_Type, c"map", f(40, 0, 0x5502, 0, 0, 0), Resolve::Attr("builtins", "map")),
-    extra(|| &raw mut PyZip_Type, c"zip", f(48, 0, 0x5502, 0, 0, 0), Resolve::Attr("builtins", "zip")),
-    extra(|| &raw mut PyReversed_Type, c"reversed", f(32, 0, 0x5502, 0, 0, 0), Resolve::Attr("builtins", "reversed")),
-    extra(|| &raw mut Py_GenericAliasType, c"types.GenericAlias", f(64, 0, 0x5d02, 40, 0, 56), Resolve::Attr("types", "GenericAlias")),
-    extra(|| &raw mut _PyUnion_Type, c"typing.Union", f(56, 0, 0x5182, 48, 0, 0), Resolve::Attr("types", "UnionType")),
-    extra(|| &raw mut PyLazyImport_Type, c"lazy_import", f(56, 0, 0x5182, 0, 0, 0), Resolve::Attr("types", "LazyImportType")),
-    extra(|| &raw mut PySentinel_Type, c"sentinel", f(40, 0, 0x5102, 0, 0, 0), Resolve::Attr("builtins", "sentinel")),
-    extra(|| &raw mut _PyWeakref_RefType, c"weakref.ReferenceType", f(64, 0, 0x5d02, 0, 0, 56), Resolve::Attr("_weakref", "ref")),
-    extra(|| &raw mut _PyWeakref_ProxyType, c"weakref.ProxyType", f(64, 0, 0x5182, 0, 0, 0), Resolve::Attr("_weakref", "ProxyType")),
-    extra(|| &raw mut _PyWeakref_CallableProxyType, c"weakref.CallableProxyType", f(64, 0, 0x5182, 0, 0, 0), Resolve::Attr("_weakref", "CallableProxyType")),
-    extra(|| &raw mut PyInstanceMethod_Type, c"instancemethod", f(24, 0, 0x5102, 0, 0, 0), Resolve::Area(crate::descr::instancemethod_type)),
-    extra(|| &raw mut crate::module::PyModuleDef_Type, c"moduledef", f(104, 0, 0x1182, 0, 0, 0), Resolve::Standalone(None)),
-    extra(|| &raw mut PyStdPrinter_Type, c"stderrprinter", f(24, 0, 0x1182, 0, 0, 0), Resolve::Standalone(None)),
-    extra(|| &raw mut PyPickleBuffer_Type, c"pickle.PickleBuffer", f(104, 0, 0x5102, 96, 0, 0), Resolve::Standalone(None)),
-    extra(|| &raw mut PyFrameLocalsProxy_Type, c"FrameLocalsProxy", f(24, 0, 0x5142, 0, 0, 0), Resolve::Standalone(None)),
-    extra(|| &raw mut _PyAsyncGenASend_Type, c"async_generator_asend", f(40, 0, 0x5182, 0, 0, 0), Resolve::Standalone(None)),
-    extra(|| &raw mut PyODict_Type, c"collections.OrderedDict", f(112, 0, 0x2040_5542, 104, 96, 0), Resolve::Attr("collections", "OrderedDict")),
-    extra(|| &raw mut PyODictIter_Type, c"odict_iterator", f(64, 0, 0x5182, 0, 0, 0), Resolve::Standalone(None)),
-    extra(|| &raw mut PyODictKeys_Type, c"odict_keys", f(24, 0, 0x5102, 0, 0, 0), Resolve::Standalone(Some(BuiltinType::DictKeys))),
-    extra(|| &raw mut PyODictValues_Type, c"odict_values", f(24, 0, 0x5102, 0, 0, 0), Resolve::Standalone(Some(BuiltinType::DictValues))),
-    extra(|| &raw mut PyODictItems_Type, c"odict_items", f(24, 0, 0x5102, 0, 0, 0), Resolve::Standalone(Some(BuiltinType::DictItems))),
+    extra(
+        || &raw mut PyCMethod_Type,
+        c"builtin_method",
+        f(64, 0, 0x5902, 40, 0, 48),
+        Resolve::Standalone(Some(BuiltinType::BuiltinFunction)),
+    ),
+    extra(
+        || &raw mut PyFrame_Type,
+        c"frame",
+        f(152, 8, 0x5182, 0, 0, 0),
+        Resolve::Attr("types", "FrameType"),
+    ),
+    extra(
+        || &raw mut PyTraceBack_Type,
+        c"traceback",
+        f(40, 0, 0x5102, 0, 0, 0),
+        Resolve::Attr("types", "TracebackType"),
+    ),
+    extra(
+        || &raw mut PyEnum_Type,
+        c"enumerate",
+        f(56, 0, 0x5502, 0, 0, 0),
+        Resolve::Attr("builtins", "enumerate"),
+    ),
+    extra(
+        || &raw mut PyFilter_Type,
+        c"filter",
+        f(32, 0, 0x5502, 0, 0, 0),
+        Resolve::Attr("builtins", "filter"),
+    ),
+    extra(
+        || &raw mut PyMap_Type,
+        c"map",
+        f(40, 0, 0x5502, 0, 0, 0),
+        Resolve::Attr("builtins", "map"),
+    ),
+    extra(
+        || &raw mut PyZip_Type,
+        c"zip",
+        f(48, 0, 0x5502, 0, 0, 0),
+        Resolve::Attr("builtins", "zip"),
+    ),
+    extra(
+        || &raw mut PyReversed_Type,
+        c"reversed",
+        f(32, 0, 0x5502, 0, 0, 0),
+        Resolve::Attr("builtins", "reversed"),
+    ),
+    extra(
+        || &raw mut Py_GenericAliasType,
+        c"types.GenericAlias",
+        f(64, 0, 0x5d02, 40, 0, 56),
+        Resolve::Attr("types", "GenericAlias"),
+    ),
+    extra(
+        || &raw mut _PyUnion_Type,
+        c"typing.Union",
+        f(56, 0, 0x5182, 48, 0, 0),
+        Resolve::Attr("types", "UnionType"),
+    ),
+    extra(
+        || &raw mut PyLazyImport_Type,
+        c"lazy_import",
+        f(56, 0, 0x5182, 0, 0, 0),
+        Resolve::Attr("types", "LazyImportType"),
+    ),
+    extra(
+        || &raw mut PySentinel_Type,
+        c"sentinel",
+        f(40, 0, 0x5102, 0, 0, 0),
+        Resolve::Attr("builtins", "sentinel"),
+    ),
+    extra(
+        || &raw mut _PyWeakref_RefType,
+        c"weakref.ReferenceType",
+        f(64, 0, 0x5d02, 0, 0, 56),
+        Resolve::Attr("_weakref", "ref"),
+    ),
+    extra(
+        || &raw mut _PyWeakref_ProxyType,
+        c"weakref.ProxyType",
+        f(64, 0, 0x5182, 0, 0, 0),
+        Resolve::Attr("_weakref", "ProxyType"),
+    ),
+    extra(
+        || &raw mut _PyWeakref_CallableProxyType,
+        c"weakref.CallableProxyType",
+        f(64, 0, 0x5182, 0, 0, 0),
+        Resolve::Attr("_weakref", "CallableProxyType"),
+    ),
+    extra(
+        || &raw mut PyInstanceMethod_Type,
+        c"instancemethod",
+        f(24, 0, 0x5102, 0, 0, 0),
+        Resolve::Area(crate::descr::instancemethod_type),
+    ),
+    extra(
+        || &raw mut crate::module::PyModuleDef_Type,
+        c"moduledef",
+        f(104, 0, 0x1182, 0, 0, 0),
+        Resolve::Standalone(None),
+    ),
+    extra(
+        || &raw mut PyStdPrinter_Type,
+        c"stderrprinter",
+        f(24, 0, 0x1182, 0, 0, 0),
+        Resolve::Standalone(None),
+    ),
+    extra(
+        || &raw mut PyPickleBuffer_Type,
+        c"pickle.PickleBuffer",
+        f(104, 0, 0x5102, 96, 0, 0),
+        Resolve::Standalone(None),
+    ),
+    extra(
+        || &raw mut PyFrameLocalsProxy_Type,
+        c"FrameLocalsProxy",
+        f(24, 0, 0x5142, 0, 0, 0),
+        Resolve::Standalone(None),
+    ),
+    extra(
+        || &raw mut _PyAsyncGenASend_Type,
+        c"async_generator_asend",
+        f(40, 0, 0x5182, 0, 0, 0),
+        Resolve::Standalone(None),
+    ),
+    extra(
+        || &raw mut PyODict_Type,
+        c"collections.OrderedDict",
+        f(112, 0, 0x2040_5542, 104, 96, 0),
+        Resolve::Attr("collections", "OrderedDict"),
+    ),
+    extra(
+        || &raw mut PyODictIter_Type,
+        c"odict_iterator",
+        f(64, 0, 0x5182, 0, 0, 0),
+        Resolve::Standalone(None),
+    ),
+    extra(
+        || &raw mut PyODictKeys_Type,
+        c"odict_keys",
+        f(24, 0, 0x5102, 0, 0, 0),
+        Resolve::Standalone(Some(BuiltinType::DictKeys)),
+    ),
+    extra(
+        || &raw mut PyODictValues_Type,
+        c"odict_values",
+        f(24, 0, 0x5102, 0, 0, 0),
+        Resolve::Standalone(Some(BuiltinType::DictValues)),
+    ),
+    extra(
+        || &raw mut PyODictItems_Type,
+        c"odict_items",
+        f(24, 0, 0x5102, 0, 0, 0),
+        Resolve::Standalone(Some(BuiltinType::DictItems)),
+    ),
 ];
 
 /// The flags C types of builtin origin get when the oracle facts are unknown.
@@ -409,7 +558,14 @@ const ADOPTED_FLAGS: c_ulong = Py_TPFLAGS_READY;
 ///
 /// # Safety
 /// After the state exists; `tp` is a statically allocated type object.
-unsafe fn bind_static(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type>, origin: Origin, facts: Option<Facts>, name: Option<&CStr>) -> PyResult<()> {
+unsafe fn bind_static(
+    rt: &mut Rt,
+    tp: *mut PyTypeObject,
+    ty: Gc<Type>,
+    origin: Origin,
+    facts: Option<Facts>,
+    name: Option<&CStr>,
+) -> PyResult<()> {
     let base_tp = match ty.base.get() {
         // SAFETY: after init (caller contract).
         Some(base) => unsafe { super::type_to_c(rt, base) }?,
@@ -423,7 +579,11 @@ unsafe fn bind_static(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type>, origin: 
         let record = attach_record(tp, origin);
         (*tp).ob_base.ob_base.ob_refcnt = _Py_STATIC_IMMORTAL_INITIAL_REFCNT;
         (*tp).ob_base.ob_base.ob_type = type_type();
-        if (*tp).tp_name.is_null() || previous_name.as_ref().is_some_and(|old| ptr::eq(old.as_ptr(), (*tp).tp_name)) {
+        if (*tp).tp_name.is_null()
+            || previous_name
+                .as_ref()
+                .is_some_and(|old| ptr::eq(old.as_ptr(), (*tp).tp_name))
+        {
             let text = match name {
                 Some(name) => name.to_owned(),
                 None => CString::new(type_name_text(ty)).unwrap_or_default(),
@@ -448,7 +608,9 @@ unsafe fn bind_static(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type>, origin: 
         if (*tp).tp_base.is_null() {
             (*tp).tp_base = base_tp;
         }
-        let owns_suites = previous_suites.as_ref().is_some_and(|suites| ptr::eq(&raw const suites.as_number, (*tp).tp_as_number));
+        let owns_suites = previous_suites
+            .as_ref()
+            .is_some_and(|suites| ptr::eq(&raw const suites.as_number, (*tp).tp_as_number));
         if (*tp).tp_as_number.is_null() || owns_suites {
             let mut suites = previous_suites.unwrap_or_else(|| Box::new(Suites::ZERO));
             *suites = Suites::ZERO;
@@ -469,14 +631,21 @@ unsafe fn bind_static(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type>, origin: 
             // base): bytes has its own, the dict and set types the untracked one.
             (*tp).tp_alloc = Some(match ty.builtin.get() {
                 Some(BuiltinType::Bytes) => crate::alloc::bytes_alloc,
-                Some(BuiltinType::Dict | BuiltinType::FrozenDict | BuiltinType::Set | BuiltinType::FrozenSet) => {
-                    crate::alloc::type_alloc_no_track
-                }
+                Some(
+                    BuiltinType::Dict
+                    | BuiltinType::FrozenDict
+                    | BuiltinType::Set
+                    | BuiltinType::FrozenSet,
+                ) => crate::alloc::type_alloc_no_track,
                 _ => PyType_GenericAlloc,
             });
         }
         if (*tp).tp_free.is_none() {
-            (*tp).tp_free = Some(if have_gc { PyObject_GC_Del } else { PyObject_Free });
+            (*tp).tp_free = Some(if have_gc {
+                PyObject_GC_Del
+            } else {
+                PyObject_Free
+            });
         }
         if have_gc {
             if (*tp).tp_traverse.is_none() {
@@ -490,7 +659,9 @@ unsafe fn bind_static(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type>, origin: 
         record.version = ty.version.get();
         (*tp).tp_cache = ty.header_ptr().as_ptr().cast();
         let value = ty.value(rt);
-        crate::state().bindings.insert(value.addr(), NonNull::new_unchecked(tp.cast()));
+        crate::state()
+            .bindings
+            .insert(value.addr(), NonNull::new_unchecked(tp.cast()));
         crate::add_root(value);
     }
     Ok(())
@@ -520,7 +691,14 @@ pub(crate) unsafe fn bind_all(rt: &mut Rt) -> PyResult<()> {
                 tp_subclasses: (*tp).tp_subclasses,
                 ..STATIC_TYPE_INIT
             };
-            bind_static(rt, tp, ty, Origin::Builtin, Some(facts(builtin)), Some(&name))?;
+            bind_static(
+                rt,
+                tp,
+                ty,
+                Origin::Builtin,
+                Some(facts(builtin)),
+                Some(&name),
+            )?;
         }
     }
     for &builtin in BuiltinType::ALL {
@@ -538,7 +716,12 @@ pub(crate) unsafe fn bind_all(rt: &mut Rt) -> PyResult<()> {
 ///
 /// # Safety
 /// After init; `tp` is a type object bound to `ty`.
-pub(crate) unsafe fn link_tuples(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type>, with_mro: bool) -> PyResult<()> {
+pub(crate) unsafe fn link_tuples(
+    rt: &mut Rt,
+    tp: *mut PyTypeObject,
+    ty: Gc<Type>,
+    with_mro: bool,
+) -> PyResult<()> {
     // SAFETY: a valid type object (caller contract); each field owns the new reference.
     unsafe {
         if (*tp).tp_bases.is_null() {
@@ -580,7 +763,14 @@ pub(crate) unsafe fn finish(rt: &mut Rt) -> PyResult<()> {
             };
             match found {
                 Some(ty) if crate::mirror::lookup(ty.value(rt)).is_none() => {
-                    bind_static(rt, tp, ty, Origin::Builtin, Some(entry.facts), Some(entry.name))?;
+                    bind_static(
+                        rt,
+                        tp,
+                        ty,
+                        Origin::Builtin,
+                        Some(entry.facts),
+                        Some(entry.name),
+                    )?;
                     slots_rev::fill(rt, tp, ty)?;
                     link_tuples(rt, tp, ty, true)?;
                 }
@@ -599,7 +789,14 @@ fn resolve_attr(rt: &mut Rt, module: &str, name: &str) -> Option<Gc<Type>> {
         let level = Value::int(0).unwrap_or(Value::NONE);
         // SAFETY: the runtime is the first field of the bound interpreter.
         let vm = unsafe { VmThread::from_rt(rt) };
-        let module_value = vm::import::import_name(vm, module_name, Value::NONE, Value::NONE, Value::NONE, level)?;
+        let module_value = vm::import::import_name(
+            vm,
+            module_name,
+            Value::NONE,
+            Value::NONE,
+            Value::NONE,
+            level,
+        )?;
         let attr = string::from_str(rt, name)?;
         attribute::getattr_opt(rt, module_value, attr)
     })();
@@ -628,7 +825,8 @@ unsafe fn standalone(rt: &mut Rt, tp: *mut PyTypeObject, entry: &Extra) -> PyRes
         (*tp).tp_name = entry.name.as_ptr();
         (*tp).tp_basicsize = entry.facts.basic;
         (*tp).tp_itemsize = entry.facts.item;
-        (*tp).tp_flags = static_flags(entry.facts.flags, None) & !(Py_TPFLAGS_READY | crate::ffi::Py_TPFLAGS_DISALLOW_INSTANTIATION);
+        (*tp).tp_flags = static_flags(entry.facts.flags, None)
+            & !(Py_TPFLAGS_READY | crate::ffi::Py_TPFLAGS_DISALLOW_INSTANTIATION);
         (*tp).tp_base = base;
         (*tp).tp_dealloc = Some(crate::mirror::builtin_dealloc);
         if (*tp).tp_flags & Py_TPFLAGS_HAVE_GC != 0 {
@@ -646,7 +844,11 @@ unsafe fn standalone(rt: &mut Rt, tp: *mut PyTypeObject, entry: &Extra) -> PyRes
 ///
 /// # Safety
 /// After init; `tp` is a statically allocated type object (immortal header) not bound yet.
-pub(crate) unsafe fn adopt_static(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type>) -> PyResult<()> {
+pub(crate) unsafe fn adopt_static(
+    rt: &mut Rt,
+    tp: *mut PyTypeObject,
+    ty: Gc<Type>,
+) -> PyResult<()> {
     // SAFETY: forwarded caller contract.
     unsafe {
         bind_static(rt, tp, ty, Origin::Adopted, None, None)?;
@@ -674,7 +876,11 @@ unsafe extern "C" fn object_dealloc(op: *mut PyObject) {
 
 /// `tp_traverse` of the GC-tracked builtin statics: x2 traces the objects behind mirrors, so
 /// C subtypes chaining to their builtin base visit nothing more.
-unsafe extern "C" fn builtin_traverse(_op: *mut PyObject, _visit: visitproc, _arg: *mut c_void) -> c_int {
+unsafe extern "C" fn builtin_traverse(
+    _op: *mut PyObject,
+    _visit: visitproc,
+    _arg: *mut c_void,
+) -> c_int {
     0
 }
 

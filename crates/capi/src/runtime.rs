@@ -31,7 +31,7 @@ use objects::{Exc, Gc, PyResult, Rt, dict, repr, string::Str};
 use vm::VmThread;
 
 use crate::CallScope;
-use crate::ffi::{PyGILState_LOCKED, PyGILState_STATE, PyGILState_UNLOCKED, PyObject, Py_ssize_t};
+use crate::ffi::{Py_ssize_t, PyGILState_LOCKED, PyGILState_STATE, PyGILState_UNLOCKED, PyObject};
 use crate::mirror::{self, MirrorKind};
 use crate::refcnt;
 
@@ -274,7 +274,9 @@ fn require_interpreter_thread(function: &str) {
 /// The current thread state, or null.
 fn current() -> *mut PyThreadState {
     // SAFETY: the state lives from `init` to teardown; `current` is atomic.
-    state_ptr().map_or(null_mut(), |state| unsafe { (*state).current.load(Ordering::Acquire) })
+    state_ptr().map_or(null_mut(), |state| unsafe {
+        (*state).current.load(Ordering::Acquire)
+    })
 }
 
 /// Makes `tstate` current.
@@ -509,7 +511,11 @@ pub unsafe extern "C" fn PyThreadState_New(interp: *mut PyInterpreterState) -> *
     let Some(state) = state_ptr() else {
         return null_mut();
     };
-    let interp = if interp.is_null() { interpreter() } else { interp };
+    let interp = if interp.is_null() {
+        interpreter()
+    } else {
+        interp
+    };
     // SAFETY: the state lives until teardown; only this thread mutates `next_id` (T1).
     let (id, limit) = unsafe {
         let id = (*state).next_id;
@@ -541,7 +547,9 @@ pub unsafe extern "C" fn PyThreadState_Delete(tstate: *mut PyThreadState) {
         crate::fatal("PyThreadState_Delete: NULL tstate");
     }
     if tstate == current() {
-        crate::fatal(&format!("PyThreadState_Delete: tstate {tstate:p} is still current"));
+        crate::fatal(&format!(
+            "PyThreadState_Delete: tstate {tstate:p} is still current"
+        ));
     }
     if tstate == main_tstate() {
         crate::fatal("PyThreadState_Delete: cannot delete the main thread state");
@@ -929,7 +937,11 @@ pub extern "C" fn PyGILState_Ensure() -> PyGILState_STATE {
         (*main).holds_gil = 1;
         (*main).gilstate_counter += 1;
     }
-    if held { PyGILState_LOCKED } else { PyGILState_UNLOCKED }
+    if held {
+        PyGILState_LOCKED
+    } else {
+        PyGILState_UNLOCKED
+    }
 }
 
 /// `PyGILState_Release`: undoes the matching `PyGILState_Ensure`.
@@ -956,7 +968,11 @@ pub extern "C" fn PyGILState_Release(oldstate: PyGILState_STATE) {
 /// `PyGILState_GetThisThreadState`: the interpreter thread's state there, null elsewhere.
 #[unsafe(no_mangle)]
 pub extern "C" fn PyGILState_GetThisThreadState() -> *mut PyThreadState {
-    if on_interpreter_thread() { main_tstate() } else { null_mut() }
+    if on_interpreter_thread() {
+        main_tstate()
+    } else {
+        null_mut()
+    }
 }
 
 /// `PyGILState_Check`: 1 when the calling thread holds the GIL.
@@ -1254,7 +1270,11 @@ pub unsafe extern "C" fn PyThread_free_lock(lock: *mut c_void) {
 /// `lock` is a lock from `PyThread_allocate_lock`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyThread_acquire_lock(lock: *mut c_void, waitflag: c_int) -> c_int {
-    let timeout = if waitflag == 0 { Some(Duration::ZERO) } else { None };
+    let timeout = if waitflag == 0 {
+        Some(Duration::ZERO)
+    } else {
+        None
+    };
     // SAFETY: caller contract.
     c_int::from(lock_timed(unsafe { lock_bits(lock) }, timeout, false) == PY_LOCK_ACQUIRED)
 }
@@ -1363,7 +1383,11 @@ pub unsafe extern "C" fn PyThread_tss_delete(key: *mut Py_tss_t) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyThread_tss_set(key: *mut Py_tss_t, value: *mut c_void) -> c_int {
     // SAFETY: caller contract.
-    if unsafe { libc::pthread_setspecific((*key).key, value) } == 0 { 0 } else { -1 }
+    if unsafe { libc::pthread_setspecific((*key).key, value) } == 0 {
+        0
+    } else {
+        -1
+    }
 }
 
 /// `PyThread_tss_get`: the calling thread's value, or null.
@@ -1654,7 +1678,9 @@ pub unsafe extern "C" fn Py_EnterRecursiveCall(where_: *const c_char) -> c_int {
         String::new()
     } else {
         // SAFETY: caller contract.
-        unsafe { CStr::from_ptr(where_) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(where_) }
+            .to_string_lossy()
+            .into_owned()
     };
     rt.clear_exception();
     // The C caller reads the pending exception from the error indicator.
@@ -1888,7 +1914,9 @@ static BUILD_INFO: LazyLock<CString> = LazyLock::new(|| {
 /// The compiler part of `sys.version` (`Py_GetCompiler`).
 static COMPILER: LazyLock<CString> = LazyLock::new(|| {
     let version = vm::program::VERSION;
-    let compiler = version.split_once(") ").map_or("", |(_, compiler)| compiler);
+    let compiler = version
+        .split_once(") ")
+        .map_or("", |(_, compiler)| compiler);
     CString::new(compiler).unwrap_or_default()
 });
 
@@ -1942,7 +1970,9 @@ fn c_text(text: *const c_char) -> String {
         return String::from("<message is NULL>");
     }
     // SAFETY: the fatal-error functions take NUL-terminated strings.
-    unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(text) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// `Py_FatalError`: prints `Fatal Python error: <message>` and aborts.

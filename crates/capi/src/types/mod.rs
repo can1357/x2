@@ -29,16 +29,16 @@ use objects::string::{self, Str};
 use objects::{CObject, Exc, Gc, Name, PyResult, Rt, Type, TypeFlags, attrs, mro, typeops};
 
 use crate::ffi::{
-    Py_TPFLAGS_HEAPTYPE, Py_TPFLAGS_IMMUTABLETYPE, PyAsyncMethods, PyBufferProcs,
-    PyHeapTypeObject, PyMappingMethods, PyNumberMethods, PyObject, PySequenceMethods,
-    PyTypeObject, Py_ssize_t, visitproc,
+    Py_TPFLAGS_HEAPTYPE, Py_TPFLAGS_IMMUTABLETYPE, Py_ssize_t, PyAsyncMethods, PyBufferProcs,
+    PyHeapTypeObject, PyMappingMethods, PyNumberMethods, PyObject, PySequenceMethods, PyTypeObject,
+    visitproc,
 };
 use crate::mirror::{MirrorFlags, MirrorKind};
 use crate::pins::PinKey;
 use crate::{CallScope, refcnt};
 
-pub(crate) use builtin::{STATIC_TYPE_INIT, adopt_static};
 pub(crate) use crate::mirror::type_of_c;
+pub(crate) use builtin::{STATIC_TYPE_INIT, adopt_static};
 
 /// Where a `PyTypeObject` comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,7 +59,10 @@ pub(crate) enum Origin {
 
 /// The protocol suites of a static type whose C definition has none of its own.
 #[repr(C)]
-#[expect(clippy::struct_field_names, reason = "the field names of CPython's PyHeapTypeObject suites")]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the field names of CPython's PyHeapTypeObject suites"
+)]
 pub(crate) struct Suites {
     /// `tp_as_async` storage.
     pub(crate) as_async: PyAsyncMethods,
@@ -126,7 +129,10 @@ pub(crate) unsafe fn record<'a>(tp: *mut PyTypeObject) -> Option<&'a mut TypeRec
 ///
 /// # Safety
 /// `tp` is a valid type object.
-pub(crate) unsafe fn attach_record<'a>(tp: *mut PyTypeObject, origin: Origin) -> &'a mut TypeRecord {
+pub(crate) unsafe fn attach_record<'a>(
+    tp: *mut PyTypeObject,
+    origin: Origin,
+) -> &'a mut TypeRecord {
     // SAFETY: forwarded caller contract.
     unsafe { drop_record(tp) };
     let raw = Box::into_raw(Box::new(TypeRecord {
@@ -381,7 +387,10 @@ unsafe fn notify_watchers(rt: &mut Rt, tp: *mut PyTypeObject) {
             let exception = rt.take_exception();
             // SAFETY: valid type object.
             let owner = unsafe { type_of_c(tp) }.map_or(Value::NONE, |ty| ty.value(rt));
-            let message = format!("Exception ignored in type watcher callback #{id} for {}", class_repr(rt, owner));
+            let message = format!(
+                "Exception ignored in type watcher callback #{id} for {}",
+                class_repr(rt, owner)
+            );
             rt.report_unraisable(exception, owner, &message);
         }
     }
@@ -436,7 +445,10 @@ pub unsafe extern "C" fn PyType_GetFlags(tp: *mut PyTypeObject) -> c_ulong {
 }
 
 /// Runs `f` with the readied x2 type of `tp` and returns its result as a new reference.
-unsafe fn with_type(tp: *mut PyTypeObject, f: fn(&mut Rt, Gc<Type>) -> PyResult<Value>) -> *mut PyObject {
+unsafe fn with_type(
+    tp: *mut PyTypeObject,
+    f: fn(&mut Rt, Gc<Type>) -> PyResult<Value>,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: valid type object (caller contract).
@@ -616,7 +628,11 @@ unsafe fn sync_tp_new(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type>) -> PyRes
 }
 
 /// Shared body of [`_PyType_Lookup`] and [`_PyType_LookupRef`]: the MRO hit for `name`.
-unsafe fn lookup_in_mro(rt: &mut Rt, tp: *mut PyTypeObject, name: *mut PyObject) -> Option<(Value, i64)> {
+unsafe fn lookup_in_mro(
+    rt: &mut Rt,
+    tp: *mut PyTypeObject,
+    name: *mut PyObject,
+) -> Option<(Value, i64)> {
     // SAFETY: valid type object (caller contract).
     let ty = unsafe { type_of_c(tp) }?;
     if name.is_null() {
@@ -641,7 +657,10 @@ unsafe fn lookup_in_mro(rt: &mut Rt, tp: *mut PyTypeObject, name: *mut PyObject)
 /// # Safety
 /// `tp` is a valid type object; `name` is a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyType_Lookup(tp: *mut PyTypeObject, name: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn _PyType_Lookup(
+    tp: *mut PyTypeObject,
+    name: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded caller contract.
@@ -662,7 +681,10 @@ pub unsafe extern "C" fn _PyType_Lookup(tp: *mut PyTypeObject, name: *mut PyObje
 /// # Safety
 /// `tp` is a valid type object; `name` is a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyType_LookupRef(tp: *mut PyTypeObject, name: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn _PyType_LookupRef(
+    tp: *mut PyTypeObject,
+    name: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded caller contract.
@@ -716,13 +738,22 @@ pub unsafe extern "C" fn PyType_AddWatcher(callback: Option<WatchCallback>) -> c
 
 /// Checks a watcher id as CPython's `validate_watcher_id`.
 fn valid_watcher(rt: &mut Rt, id: c_int) -> Option<usize> {
-    let Some(index) = usize::try_from(id).ok().filter(|&index| index < MAX_WATCHERS) else {
-        let _raised = rt.raise(Exc::ValueError, format_args!("Invalid type watcher ID {id}"));
+    let Some(index) = usize::try_from(id)
+        .ok()
+        .filter(|&index| index < MAX_WATCHERS)
+    else {
+        let _raised = rt.raise(
+            Exc::ValueError,
+            format_args!("Invalid type watcher ID {id}"),
+        );
         return None;
     };
     // SAFETY: called by exported functions after init.
     if unsafe { crate::state() }.types.watchers[index].is_none() {
-        let _raised = rt.raise(Exc::ValueError, format_args!("No type watcher set for ID {id}"));
+        let _raised = rt.raise(
+            Exc::ValueError,
+            format_args!("No type watcher set for ID {id}"),
+        );
         return None;
     }
     Some(index)
@@ -856,7 +887,9 @@ pub(crate) unsafe fn c_name(tp: *mut PyTypeObject) -> String {
         return String::from("?");
     }
     // SAFETY: `tp_name` is NUL-terminated.
-    unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// The `ht_token` of a heap type (null for other types).
@@ -874,7 +907,11 @@ unsafe fn heap_token(tp: *mut PyTypeObject) -> *mut c_void {
 }
 
 /// Shared body of the `PyType_GetBaseByToken` pair: the first class of the MRO with `token`.
-unsafe fn base_by_token(rt: &mut Rt, tp: *mut PyTypeObject, token: *mut c_void) -> PyResult<*mut PyTypeObject> {
+unsafe fn base_by_token(
+    rt: &mut Rt,
+    tp: *mut PyTypeObject,
+    token: *mut c_void,
+) -> PyResult<*mut PyTypeObject> {
     // SAFETY: valid type object (caller contract).
     unsafe {
         if (*tp).tp_flags & Py_TPFLAGS_HEAPTYPE == 0 {
@@ -914,7 +951,10 @@ pub unsafe extern "C" fn PyType_GetBaseByToken(
         unsafe { *result = null_mut() };
     }
     if token.is_null() {
-        let _raised = rt.raise(Exc::SystemError, "PyType_GetBaseByToken called with token=NULL");
+        let _raised = rt.raise(
+            Exc::SystemError,
+            "PyType_GetBaseByToken called with token=NULL",
+        );
         return -1;
     }
     // SAFETY: valid object (caller contract).
@@ -927,7 +967,10 @@ pub unsafe extern "C" fn PyType_GetBaseByToken(
         }) else {
             return -1;
         };
-        let _raised = rt.raise(Exc::TypeError, format_args!("expected a type, got a '{type_name}' object"));
+        let _raised = rt.raise(
+            Exc::TypeError,
+            format_args!("expected a type, got a '{type_name}' object"),
+        );
         return -1;
     }
     // SAFETY: a type object.
@@ -1001,7 +1044,10 @@ unsafe fn managed_dict(op: *mut PyObject) -> bool {
         }
         crate::mirror::has_head(op)
             && (*crate::mirror::head(op)).flags & MirrorFlags::NATIVE == 0
-            && !matches!((*crate::mirror::head(op)).kind, MirrorKind::Module | MirrorKind::Type)
+            && !matches!(
+                (*crate::mirror::head(op)).kind,
+                MirrorKind::Module | MirrorKind::Type
+            )
     }
 }
 
@@ -1062,7 +1108,10 @@ unsafe fn companion_slot(companion: Gc<CObject>) -> Option<*mut *mut PyObject> {
 /// `CapiHooks::c_dict_get`: the dict in the C dict slot of an extension instance, without
 /// allocating; `None` when its type has no C dict slot, `Some(None)` when the slot is empty
 /// (or holds an object that has not crossed into Python yet).
-#[expect(clippy::option_option, reason = "the three-way contract of CapiHooks::c_dict_get")]
+#[expect(
+    clippy::option_option,
+    reason = "the three-way contract of CapiHooks::c_dict_get"
+)]
 pub(crate) fn c_dict_get(_rt: &Rt, companion: Gc<CObject>) -> Option<Option<Gc<Dict>>> {
     // SAFETY: hooks run after init; a companion's block is live while it holds it.
     let slot = unsafe { companion_slot(companion) }?;
@@ -1073,7 +1122,8 @@ pub(crate) fn c_dict_get(_rt: &Rt, companion: Gc<CObject>) -> Option<Option<Gc<D
     }
     // SAFETY: a valid object; only its head is read.
     let value = unsafe {
-        if !crate::mirror::has_head(held) || crate::mirror::flags_of(held) & MirrorFlags::BOUND == 0 {
+        if !crate::mirror::has_head(held) || crate::mirror::flags_of(held) & MirrorFlags::BOUND == 0
+        {
             return Some(None);
         }
         (*crate::mirror::head(held)).value
@@ -1095,7 +1145,13 @@ pub(crate) fn c_dict_make(rt: &mut Rt, companion: Gc<CObject>) -> PyResult<Optio
         let value = unsafe { crate::mirror::value(rt, held) }?;
         return match Gc::<Dict>::downcast(value) {
             Some(namespace) => Ok(Some(namespace)),
-            None => Err(rt.raise(Exc::TypeError, format_args!("__dict__ must be a dictionary, not a '{}'", rt.type_name(value)))),
+            None => Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "__dict__ must be a dictionary, not a '{}'",
+                    rt.type_name(value)
+                ),
+            )),
         };
     }
     let created = dict::new(rt)?;
@@ -1114,7 +1170,11 @@ pub(crate) fn c_dict_make(rt: &mut Rt, companion: Gc<CObject>) -> PyResult<Optio
 
 /// `CapiHooks::set_c_dict`: stores `value` in (`None`: empties) the C dict slot of an
 /// extension instance; `Ok(false)` when its type has no C dict slot.
-pub(crate) fn set_c_dict(rt: &mut Rt, companion: Gc<CObject>, value: Option<Value>) -> PyResult<bool> {
+pub(crate) fn set_c_dict(
+    rt: &mut Rt,
+    companion: Gc<CObject>,
+    value: Option<Value>,
+) -> PyResult<bool> {
     // SAFETY: hooks run after init; a companion's block is live while it holds it.
     if unsafe { companion_slot(companion) }.is_none() {
         return Ok(false);
@@ -1170,7 +1230,10 @@ unsafe fn generic_get_dict(rt: &mut Rt, op: *mut PyObject) -> PyResult<*mut PyOb
 /// # Safety
 /// `obj` is a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_GenericGetDict(obj: *mut PyObject, _context: *mut c_void) -> *mut PyObject {
+pub unsafe extern "C" fn PyObject_GenericGetDict(
+    obj: *mut PyObject,
+    _context: *mut c_void,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded caller contract.
@@ -1199,7 +1262,10 @@ unsafe fn generic_set_dict(rt: &mut Rt, op: *mut PyObject, value: *mut PyObject)
         let new = crate::mirror::value(rt, value)?;
         if !rt.has_type_flags(new, TypeFlags::DICT_SUBCLASS) {
             let name = rt.type_name(new).to_string();
-            let message = format!("__dict__ must be set to a dictionary, not a '{}'", truncated(&name, 200));
+            let message = format!(
+                "__dict__ must be set to a dictionary, not a '{}'",
+                truncated(&name, 200)
+            );
             return Err(rt.raise(Exc::TypeError, message));
         }
         if managed_dict(op) {
@@ -1227,7 +1293,11 @@ unsafe fn generic_set_dict(rt: &mut Rt, op: *mut PyObject, value: *mut PyObject)
 /// # Safety
 /// `obj` is a valid object; `value` is null or a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_GenericSetDict(obj: *mut PyObject, value: *mut PyObject, _context: *mut c_void) -> c_int {
+pub unsafe extern "C" fn PyObject_GenericSetDict(
+    obj: *mut PyObject,
+    value: *mut PyObject,
+    _context: *mut c_void,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded caller contract.
@@ -1281,7 +1351,11 @@ pub unsafe extern "C" fn _PyObject_GetDictPtr(obj: *mut PyObject) -> *mut *mut P
 /// # Safety
 /// `obj` is a valid object; `visit` is a valid visitor.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_VisitManagedDict(obj: *mut PyObject, visit: visitproc, arg: *mut c_void) -> c_int {
+pub unsafe extern "C" fn PyObject_VisitManagedDict(
+    obj: *mut PyObject,
+    visit: visitproc,
+    arg: *mut c_void,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: a valid object (caller contract).
@@ -1327,7 +1401,10 @@ pub unsafe extern "C" fn PyObject_ClearManagedDict(obj: *mut PyObject) {
         }
         let value = (*crate::mirror::head(obj)).value;
         let had_exception = rt.is_pending();
-        if rt.type_of(value).layout().has_dict() && attrs::dict_set(rt, value, None).is_err() && !had_exception {
+        if rt.type_of(value).layout().has_dict()
+            && attrs::dict_set(rt, value, None).is_err()
+            && !had_exception
+        {
             rt.clear_exception();
         }
     }

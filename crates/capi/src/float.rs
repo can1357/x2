@@ -7,14 +7,15 @@
 //! `tp_basicsize`; a C-primary instance (allocated by `tp_alloc`, its `ob_fval` written by C)
 //! becomes an x2 float-subclass instance at its first crossing.
 
-
 use core::ffi::{CStr, c_char, c_int};
 use core::fmt::Write as _;
 use core::ptr::null_mut;
 
 use abi::Value;
 use objects::string::Str;
-use objects::{BuiltinType, Exc, Gc, PyResult, Rt, TypeFlags, buffer, bytes, call, float, number, repr};
+use objects::{
+    BuiltinType, Exc, Gc, PyResult, Rt, TypeFlags, buffer, bytes, call, float, number, repr,
+};
 
 use crate::ffi::{PyFloatObject, PyObject};
 use crate::long::{bad_internal, kind_size, raise_class_for_c, raise_for_c, sys_attribute};
@@ -27,7 +28,10 @@ fn float_size(rt: &Rt, value: Value) -> usize {
     kind_size(rt, value, size_of::<PyFloatObject>())
 }
 
-#[expect(clippy::unnecessary_wraps, reason = "the `KindOps::init` signature is fallible")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the `KindOps::init` signature is fallible"
+)]
 unsafe fn float_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()> {
     // SAFETY: a Float mirror is at least a `PyFloatObject`.
     unsafe { (*op.cast::<PyFloatObject>()).ob_fval = float::value_of(rt, value) };
@@ -37,7 +41,12 @@ unsafe fn float_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<(
 /// The x2 value of a C-primary float subtype instance: its type with the stored `ob_fval`.
 unsafe fn float_bind(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
     // SAFETY: a Float object is at least a `PyFloatObject`; its type pointer is valid.
-    let (number, ty) = unsafe { ((*op.cast::<PyFloatObject>()).ob_fval, mirror::type_of_c((*op).ob_type)) };
+    let (number, ty) = unsafe {
+        (
+            (*op.cast::<PyFloatObject>()).ob_fval,
+            mirror::type_of_c((*op).ob_type),
+        )
+    };
     match ty {
         Some(ty) => float::new_subclass(rt, ty, number),
         None => Err(rt.raise(Exc::SystemError, "the type of a C object is not ready")),
@@ -85,7 +94,11 @@ pub unsafe extern "C" fn PyFloat_AsDouble(op: *mut PyObject) -> f64 {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if op.is_null() {
-        raise_for_c(rt, Exc::TypeError, "bad argument type for built-in operation");
+        raise_for_c(
+            rt,
+            Exc::TypeError,
+            "bad argument type for built-in operation",
+        );
         return -1.0;
     }
     // SAFETY: valid object.
@@ -191,7 +204,11 @@ pub unsafe extern "C" fn PyFloat_GetInfo() -> *mut PyObject {
 /// `p` has `bytes.len()` writable bytes.
 unsafe fn store(p: *mut c_char, bytes: &[u8], le: c_int) {
     for (index, &byte) in bytes.iter().enumerate() {
-        let at = if le != 0 { bytes.len() - 1 - index } else { index };
+        let at = if le != 0 {
+            bytes.len() - 1 - index
+        } else {
+            index
+        };
         // SAFETY: caller contract.
         unsafe { *p.add(at).cast::<u8>() = byte };
     }
@@ -308,7 +325,11 @@ pub unsafe extern "C" fn PyFloat_Pack2(x: f64, p: *mut c_char, le: c_int) -> c_i
         unsafe { store(p, &bits.to_be_bytes(), le) };
         0
     } else {
-        raise_for_c(rt, Exc::OverflowError, "float too large to pack with e format");
+        raise_for_c(
+            rt,
+            Exc::OverflowError,
+            "float too large to pack with e format",
+        );
         -1
     }
 }
@@ -323,7 +344,11 @@ pub unsafe extern "C" fn PyFloat_Pack4(x: f64, p: *mut c_char, le: c_int) -> c_i
     let rt = unsafe { crate::rt() };
     let mut y = x as f32;
     if y.is_infinite() && !x.is_infinite() {
-        raise_for_c(rt, Exc::OverflowError, "float too large to pack with f format");
+        raise_for_c(
+            rt,
+            Exc::OverflowError,
+            "float too large to pack with f format",
+        );
         return -1;
     }
     if x.is_nan() && x.to_bits() & (1 << 51) == 0 {
@@ -363,9 +388,17 @@ pub unsafe extern "C" fn PyFloat_Unpack2(p: *const c_char, le: c_int) -> f64 {
     let f = u32::from(bytes[0] & 0x03) << 8 | u32::from(bytes[1]);
     if e == 0x1f {
         if f == 0 {
-            return if sign != 0 { f64::NEG_INFINITY } else { f64::INFINITY };
+            return if sign != 0 {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
         }
-        let base: u64 = if sign != 0 { 0xfff0_0000_0000_0000 } else { 0x7ff0_0000_0000_0000 };
+        let base: u64 = if sign != 0 {
+            0xfff0_0000_0000_0000
+        } else {
+            0x7ff0_0000_0000_0000
+        };
         return f64::from_bits(base + (u64::from(f) << 42));
     }
     let mut x = f64::from(f) / 1024.0;
@@ -475,11 +508,21 @@ fn inf_or_nan(bytes: &[u8]) -> (f64, usize) {
         _ => (false, 0),
     };
     let rest = &bytes[start..];
-    let matches = |word: &str| rest.len() >= word.len() && rest[..word.len()].eq_ignore_ascii_case(word.as_bytes());
+    let matches = |word: &str| {
+        rest.len() >= word.len() && rest[..word.len()].eq_ignore_ascii_case(word.as_bytes())
+    };
     if matches("inf") {
         let tail = &rest[3..];
-        let length = if tail.len() >= 5 && tail[..5].eq_ignore_ascii_case(b"inity") { 8 } else { 3 };
-        let value = if negative { f64::NEG_INFINITY } else { f64::INFINITY };
+        let length = if tail.len() >= 5 && tail[..5].eq_ignore_ascii_case(b"inity") {
+            8
+        } else {
+            3
+        };
+        let value = if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
         (value, start + length)
     } else if matches("nan") {
         let value = if negative { -f64::NAN } else { f64::NAN };
@@ -622,8 +665,16 @@ fn format_float_short(
         } else if flags & DTSF_SIGN != 0 {
             out.push('+');
         }
-        let (word, kind) = if d.is_nan() { ("nan", DTST_NAN) } else { ("inf", DTST_INFINITE) };
-        out.push_str(&if upper { word.to_ascii_uppercase() } else { word.to_owned() });
+        let (word, kind) = if d.is_nan() {
+            ("nan", DTST_NAN)
+        } else {
+            ("inf", DTST_INFINITE)
+        };
+        out.push_str(&if upper {
+            word.to_ascii_uppercase()
+        } else {
+            word.to_owned()
+        });
         return (out, kind);
     }
     let (digits, decpt) = dtoa(d, mode, precision);

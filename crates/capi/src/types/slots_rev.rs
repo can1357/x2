@@ -19,14 +19,14 @@ use core::ffi::{c_int, c_void};
 use core::ptr::null;
 
 use abi::Value;
+use objects::descr::NativeFunction;
 use objects::dict::{self, Dict};
 use objects::string::Str;
 use objects::tuple::{self, Tuple};
 use objects::{
-    BuiltinType, Exc, Gc, PyResult, RichOp, Rt, Slot, Type, TypeFlags, attribute, call,
-    compare, container, hashing, int, intern, mro, number,
+    BuiltinType, Exc, Gc, PyResult, RichOp, Rt, Slot, Type, TypeFlags, attribute, call, compare,
+    container, hashing, int, intern, mro, number,
 };
-use objects::descr::NativeFunction;
 use objects::{MethodKind, NativeFn};
 
 use super::slotdefs::{SlotDef, group_of, groups, slot_ptr};
@@ -93,7 +93,11 @@ pub unsafe fn fill(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type>) -> PyResult
 ///
 /// # Safety
 /// As for [`fill`].
-pub unsafe fn fill_builtin(rt: &mut Rt, tp: *mut PyTypeObject, builtin: BuiltinType) -> PyResult<()> {
+pub unsafe fn fill_builtin(
+    rt: &mut Rt,
+    tp: *mut PyTypeObject,
+    builtin: BuiltinType,
+) -> PyResult<()> {
     let ty = rt.ty(builtin);
     // SAFETY: forwarded caller contract.
     unsafe { fill(rt, tp, ty) }
@@ -245,11 +249,19 @@ fn candidate(found: Value, def: &'static SlotDef, mapping_builtin: bool) -> Cand
         return Candidate::Mismatch;
     }
     if def.sequence_slot != native.sequence_slot
-        && matches!(def.name, "__add__" | "__mul__" | "__rmul__" | "__iadd__" | "__imul__")
+        && matches!(
+            def.name,
+            "__add__" | "__mul__" | "__rmul__" | "__iadd__" | "__imul__"
+        )
     {
         return Candidate::Mismatch;
     }
-    if mapping_builtin && matches!(def.id, ffi::Py_sq_length | ffi::Py_sq_item | ffi::Py_sq_ass_item) {
+    if mapping_builtin
+        && matches!(
+            def.id,
+            ffi::Py_sq_length | ffi::Py_sq_item | ffi::Py_sq_ass_item
+        )
+    {
         return Candidate::Mismatch;
     }
     bridge(builtin, def.id).map_or(Candidate::Python, |function| Candidate::Specific {
@@ -344,7 +356,9 @@ fn slot_function<const B: u8>(id: c_int) -> *const c_void {
         ffi::Py_nb_inplace_or => inplace::<B, { Slot::IOr as u8 }> as *const c_void,
         ffi::Py_nb_inplace_floor_divide => inplace::<B, { Slot::IFloorDiv as u8 }> as *const c_void,
         ffi::Py_nb_inplace_true_divide => inplace::<B, { Slot::ITrueDiv as u8 }> as *const c_void,
-        ffi::Py_nb_inplace_matrix_multiply => inplace::<B, { Slot::IMatMul as u8 }> as *const c_void,
+        ffi::Py_nb_inplace_matrix_multiply => {
+            inplace::<B, { Slot::IMatMul as u8 }> as *const c_void
+        }
         ffi::Py_nb_inplace_power => inplace_power::<B> as *const c_void,
         ffi::Py_mp_length | ffi::Py_sq_length => length::<B> as *const c_void,
         ffi::Py_mp_subscript => mp_subscript::<B> as *const c_void,
@@ -353,9 +367,13 @@ fn slot_function<const B: u8>(id: c_int) -> *const c_void {
         ffi::Py_sq_ass_item => sq_ass_item::<B> as *const c_void,
         ffi::Py_sq_contains => sq_contains::<B> as *const c_void,
         ffi::Py_sq_concat if !generic => sq_concat::<B, { Slot::Add as u8 }> as *const c_void,
-        ffi::Py_sq_inplace_concat if !generic => sq_concat::<B, { Slot::IAdd as u8 }> as *const c_void,
+        ffi::Py_sq_inplace_concat if !generic => {
+            sq_concat::<B, { Slot::IAdd as u8 }> as *const c_void
+        }
         ffi::Py_sq_repeat if !generic => sq_repeat::<B, { Slot::Mul as u8 }> as *const c_void,
-        ffi::Py_sq_inplace_repeat if !generic => sq_repeat::<B, { Slot::IMul as u8 }> as *const c_void,
+        ffi::Py_sq_inplace_repeat if !generic => {
+            sq_repeat::<B, { Slot::IMul as u8 }> as *const c_void
+        }
         _ => null(),
     }
 }
@@ -522,7 +540,9 @@ unsafe extern "C" fn tp_hash<const B: u8>(object: *mut PyObject) -> Py_hash_t {
     let result = (|| -> PyResult<Py_hash_t> {
         // SAFETY: a valid object.
         let value = unsafe { arg(rt, object) }?;
-        let method = owner_of(rt, B, value).slot(Slot::Hash).filter(|m| !m.is_none());
+        let method = owner_of(rt, B, value)
+            .slot(Slot::Hash)
+            .filter(|m| !m.is_none());
         let Some(method) = method else {
             return Err(rt.raise(
                 Exc::TypeError,
@@ -531,10 +551,7 @@ unsafe extern "C" fn tp_hash<const B: u8>(object: *mut PyObject) -> Py_hash_t {
         };
         let result = call::call_method_value(rt, method, value, &[], Value::NONE)?;
         if !rt.has_type_flags(result, TypeFlags::INT_SUBCLASS) {
-            return Err(rt.raise(
-                Exc::TypeError,
-                "__hash__ method should return an integer",
-            ));
+            return Err(rt.raise(Exc::TypeError, "__hash__ method should return an integer"));
         }
         let hash = match int::to_i64(result) {
             Some(small) => small,
@@ -647,7 +664,9 @@ unsafe extern "C" fn tp_richcompare<const B: u8>(
                     Slot::Ge => Slot::Le,
                     same => same,
                 };
-                return Ok(dunder(rt, B, other, reflected, &[object])?.unwrap_or(Value::NOT_IMPLEMENTED));
+                return Ok(
+                    dunder(rt, B, other, reflected, &[object])?.unwrap_or(Value::NOT_IMPLEMENTED)
+                );
             }
             Ok(Value::NOT_IMPLEMENTED)
         })
@@ -775,7 +794,10 @@ unsafe extern "C" fn tp_init<const B: u8>(
             } else {
                 Err(rt.raise(
                     Exc::TypeError,
-                    format!("__init__() should return None, not '{}'", rt.type_name(result)),
+                    format!(
+                        "__init__() should return None, not '{}'",
+                        rt.type_name(result)
+                    ),
                 ))
             }
         })
@@ -895,7 +917,10 @@ pub unsafe extern "C" fn object_new_c(
         let excess = Gc::<Tuple>::downcast(positional).is_some_and(|t| tuple::len(t) != 0)
             || Gc::<Dict>::downcast(keywords).is_some_and(|d| dict::len(d) != 0);
         if excess {
-            let object_new = [object_new_c as *const c_void, tp_new::<{ BuiltinType::Object as u8 }> as *const c_void];
+            let object_new = [
+                object_new_c as *const c_void,
+                tp_new::<{ BuiltinType::Object as u8 }> as *const c_void,
+            ];
             let object_init = tp_init::<{ BuiltinType::Object as u8 }> as *const c_void;
             // SAFETY: a valid type object.
             let (new, init) = unsafe {
@@ -929,7 +954,9 @@ pub unsafe extern "C" fn object_new_c(
     match checked {
         // SAFETY: a valid type object; the allocator returns a new reference or NULL.
         Ok(true) => unsafe {
-            let alloc = (*subtype).tp_alloc.unwrap_or(crate::alloc::PyType_GenericAlloc);
+            let alloc = (*subtype)
+                .tp_alloc
+                .unwrap_or(crate::alloc::PyType_GenericAlloc);
             alloc(subtype, 0)
         },
         Ok(false) => {
@@ -979,19 +1006,71 @@ unsafe extern "C" fn tp_finalize<const B: u8>(object: *mut PyObject) {
 /// The binary operators: `(method, reflected method, nb_* offset)`, in `nb_binary`'s `OP`
 /// order.
 const BINARY: [(Slot, Slot, usize); 13] = [
-    (Slot::Add, Slot::RAdd, core::mem::offset_of!(PyNumberMethods, nb_add)),
-    (Slot::Sub, Slot::RSub, core::mem::offset_of!(PyNumberMethods, nb_subtract)),
-    (Slot::Mul, Slot::RMul, core::mem::offset_of!(PyNumberMethods, nb_multiply)),
-    (Slot::Mod, Slot::RMod, core::mem::offset_of!(PyNumberMethods, nb_remainder)),
-    (Slot::DivMod, Slot::RDivMod, core::mem::offset_of!(PyNumberMethods, nb_divmod)),
-    (Slot::LShift, Slot::RLShift, core::mem::offset_of!(PyNumberMethods, nb_lshift)),
-    (Slot::RShift, Slot::RRShift, core::mem::offset_of!(PyNumberMethods, nb_rshift)),
-    (Slot::And, Slot::RAnd, core::mem::offset_of!(PyNumberMethods, nb_and)),
-    (Slot::Xor, Slot::RXor, core::mem::offset_of!(PyNumberMethods, nb_xor)),
-    (Slot::Or, Slot::ROr, core::mem::offset_of!(PyNumberMethods, nb_or)),
-    (Slot::FloorDiv, Slot::RFloorDiv, core::mem::offset_of!(PyNumberMethods, nb_floor_divide)),
-    (Slot::TrueDiv, Slot::RTrueDiv, core::mem::offset_of!(PyNumberMethods, nb_true_divide)),
-    (Slot::MatMul, Slot::RMatMul, core::mem::offset_of!(PyNumberMethods, nb_matrix_multiply)),
+    (
+        Slot::Add,
+        Slot::RAdd,
+        core::mem::offset_of!(PyNumberMethods, nb_add),
+    ),
+    (
+        Slot::Sub,
+        Slot::RSub,
+        core::mem::offset_of!(PyNumberMethods, nb_subtract),
+    ),
+    (
+        Slot::Mul,
+        Slot::RMul,
+        core::mem::offset_of!(PyNumberMethods, nb_multiply),
+    ),
+    (
+        Slot::Mod,
+        Slot::RMod,
+        core::mem::offset_of!(PyNumberMethods, nb_remainder),
+    ),
+    (
+        Slot::DivMod,
+        Slot::RDivMod,
+        core::mem::offset_of!(PyNumberMethods, nb_divmod),
+    ),
+    (
+        Slot::LShift,
+        Slot::RLShift,
+        core::mem::offset_of!(PyNumberMethods, nb_lshift),
+    ),
+    (
+        Slot::RShift,
+        Slot::RRShift,
+        core::mem::offset_of!(PyNumberMethods, nb_rshift),
+    ),
+    (
+        Slot::And,
+        Slot::RAnd,
+        core::mem::offset_of!(PyNumberMethods, nb_and),
+    ),
+    (
+        Slot::Xor,
+        Slot::RXor,
+        core::mem::offset_of!(PyNumberMethods, nb_xor),
+    ),
+    (
+        Slot::Or,
+        Slot::ROr,
+        core::mem::offset_of!(PyNumberMethods, nb_or),
+    ),
+    (
+        Slot::FloorDiv,
+        Slot::RFloorDiv,
+        core::mem::offset_of!(PyNumberMethods, nb_floor_divide),
+    ),
+    (
+        Slot::TrueDiv,
+        Slot::RTrueDiv,
+        core::mem::offset_of!(PyNumberMethods, nb_true_divide),
+    ),
+    (
+        Slot::MatMul,
+        Slot::RMatMul,
+        core::mem::offset_of!(PyNumberMethods, nb_matrix_multiply),
+    ),
 ];
 
 /// The `nb_*` function at `offset` in the C type of `ty` (null when it has none).
@@ -1110,7 +1189,14 @@ unsafe extern "C" fn nb_binary<const B: u8, const OP: usize>(
             let b = arg(rt, b)?;
             let (op, rop, offset) = BINARY[OP];
             if B == GENERIC {
-                binary_full(rt, (op, rop, offset), nb_binary::<B, OP> as *const c_void, a, b, &[])
+                binary_full(
+                    rt,
+                    (op, rop, offset),
+                    nb_binary::<B, OP> as *const c_void,
+                    a,
+                    b,
+                    &[],
+                )
             } else {
                 builtin_binary(rt, B, (op, rop), a, b, &[])
             }
@@ -1134,7 +1220,14 @@ unsafe extern "C" fn nb_power<const B: u8>(
             let extra: &[Value] = if modulus.is_none() { &[] } else { &[modulus] };
             if B == GENERIC {
                 let offset = core::mem::offset_of!(PyNumberMethods, nb_power);
-                binary_full(rt, (Slot::Pow, Slot::RPow, offset), nb_power::<B> as *const c_void, a, b, extra)
+                binary_full(
+                    rt,
+                    (Slot::Pow, Slot::RPow, offset),
+                    nb_power::<B> as *const c_void,
+                    a,
+                    b,
+                    extra,
+                )
             } else {
                 builtin_binary(rt, B, (Slot::Pow, Slot::RPow), a, b, extra)
             }
@@ -1200,7 +1293,8 @@ unsafe extern "C" fn length<const B: u8>(object: *mut PyObject) -> Py_ssize_t {
         // SAFETY: a valid object.
         let object = unsafe { arg(rt, object) }?;
         let length = required(rt, B, object, Slot::Len, &[])?;
-        container::length_result(rt, length).map(|length| isize::try_from(length).unwrap_or(isize::MAX))
+        container::length_result(rt, length)
+            .map(|length| isize::try_from(length).unwrap_or(isize::MAX))
     })();
     mirror::ret_ssize(result)
 }
@@ -1237,7 +1331,13 @@ unsafe extern "C" fn mp_ass_subscript<const B: u8>(
 }
 
 /// `__setitem__(key, value)` or, for a NULL value, `__delitem__(key)`.
-unsafe fn store_item(rt: &mut Rt, b: u8, object: Value, key: Value, value: *mut PyObject) -> PyResult<()> {
+unsafe fn store_item(
+    rt: &mut Rt,
+    b: u8,
+    object: Value,
+    key: Value,
+    value: *mut PyObject,
+) -> PyResult<()> {
     if value.is_null() {
         required(rt, b, object, Slot::DelItem, &[key]).map(drop)
     } else {
@@ -1251,11 +1351,18 @@ unsafe fn store_item(rt: &mut Rt, b: u8, object: Value, key: Value, value: *mut 
 /// index (they raise their type's "index out of range"), which an index past any length
 /// reproduces; the generic bridge passes `index` as is (CPython's `slot_sq_item`).
 const fn builtin_index(b: u8, index: Py_ssize_t) -> Py_ssize_t {
-    if b != GENERIC && index < 0 { Py_ssize_t::MAX } else { index }
+    if b != GENERIC && index < 0 {
+        Py_ssize_t::MAX
+    } else {
+        index
+    }
 }
 
 /// `sq_item`: `__getitem__(i)`.
-unsafe extern "C" fn sq_item<const B: u8>(object: *mut PyObject, index: Py_ssize_t) -> *mut PyObject {
+unsafe extern "C" fn sq_item<const B: u8>(
+    object: *mut PyObject,
+    index: Py_ssize_t,
+) -> *mut PyObject {
     // SAFETY: as for `unary`.
     unsafe {
         object_slot(|rt| {
@@ -1284,7 +1391,10 @@ unsafe extern "C" fn sq_ass_item<const B: u8>(
 
 /// CPython's `slot_sq_contains`: `bool(__contains__(value))`; `__contains__ = None` is not a
 /// container.
-unsafe extern "C" fn sq_contains<const B: u8>(object: *mut PyObject, value: *mut PyObject) -> c_int {
+unsafe extern "C" fn sq_contains<const B: u8>(
+    object: *mut PyObject,
+    value: *mut PyObject,
+) -> c_int {
     // SAFETY: as for `unary`.
     unsafe {
         bool_slot(|rt| {
@@ -1292,7 +1402,8 @@ unsafe extern "C" fn sq_contains<const B: u8>(object: *mut PyObject, value: *mut
             let value = arg(rt, value)?;
             match owner_of(rt, B, object).slot(Slot::Contains) {
                 Some(method) if !method.is_none() => {
-                    let result = call::call_method_value(rt, method, object, &[value], Value::NONE)?;
+                    let result =
+                        call::call_method_value(rt, method, object, &[value], Value::NONE)?;
                     number::truthy(rt, result)
                 }
                 _ => Err(rt.raise(
@@ -1350,7 +1461,11 @@ pub fn is_reverse_releasebuffer(function: crate::ffi::releasebufferproc) -> bool
 
 /// `bf_getbuffer` of x2 objects: the buffer protocol of the x2 value (CPython's
 /// `slot_bf_getbuffer` for classes with `__buffer__`; the native export for builtins).
-unsafe extern "C" fn bf_getbuffer(object: *mut PyObject, view: *mut Py_buffer, flags: c_int) -> c_int {
+unsafe extern "C" fn bf_getbuffer(
+    object: *mut PyObject,
+    view: *mut Py_buffer,
+    flags: c_int,
+) -> c_int {
     // SAFETY: as for `unary`.
     let rt = unsafe { crate::rt() };
     // SAFETY: a valid object.

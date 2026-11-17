@@ -1,23 +1,40 @@
 //! Method definitions, builtin function objects and `METH_*` calling conventions.
 
-use core::ffi::{c_char, c_int};
-use super::object::{PyObject, Py_ssize_t, vectorcallfunc};
+use super::object::{Py_ssize_t, PyObject, vectorcallfunc};
 use super::typeobject::PyTypeObject;
+use core::ffi::{c_char, c_int};
 
 /// `METH_VARARGS`, `METH_NOARGS` or `METH_O` function: `f(self, args)`.
 pub type PyCFunction = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject>;
 
 /// `METH_FASTCALL` function: `f(self, args, nargs)`.
-pub type PyCFunctionFast = Option<unsafe extern "C" fn(*mut PyObject, *const *mut PyObject, Py_ssize_t) -> *mut PyObject>;
+pub type PyCFunctionFast =
+    Option<unsafe extern "C" fn(*mut PyObject, *const *mut PyObject, Py_ssize_t) -> *mut PyObject>;
 
 /// `METH_VARARGS | METH_KEYWORDS` function: `f(self, args, kwargs)`.
-pub type PyCFunctionWithKeywords = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> *mut PyObject>;
+pub type PyCFunctionWithKeywords =
+    Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> *mut PyObject>;
 
 /// `METH_FASTCALL | METH_KEYWORDS` function: `f(self, args, nargs, kwnames)`.
-pub type PyCFunctionFastWithKeywords = Option<unsafe extern "C" fn(*mut PyObject, *const *mut PyObject, Py_ssize_t, *mut PyObject) -> *mut PyObject>;
+pub type PyCFunctionFastWithKeywords = Option<
+    unsafe extern "C" fn(
+        *mut PyObject,
+        *const *mut PyObject,
+        Py_ssize_t,
+        *mut PyObject,
+    ) -> *mut PyObject,
+>;
 
 /// `METH_METHOD | METH_FASTCALL | METH_KEYWORDS` function: `f(self, defining_class, args, nargs, kwnames)`.
-pub type PyCMethod = Option<unsafe extern "C" fn(*mut PyObject, *mut PyTypeObject, *const *mut PyObject, Py_ssize_t, *mut PyObject) -> *mut PyObject>;
+pub type PyCMethod = Option<
+    unsafe extern "C" fn(
+        *mut PyObject,
+        *mut PyTypeObject,
+        *const *mut PyObject,
+        Py_ssize_t,
+        *mut PyObject,
+    ) -> *mut PyObject,
+>;
 
 /// Method table entry.
 #[repr(C)]

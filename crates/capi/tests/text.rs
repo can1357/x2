@@ -8,27 +8,23 @@ use core::ptr::null_mut;
 use std::sync::Mutex;
 
 use capi::buffer::{
-    PyBuffer_FillInfo, PyBuffer_IsContiguous, PyBuffer_Release,
-    PyObject_CheckBuffer, PyObject_CopyData, PyObject_GetBuffer,
+    PyBuffer_FillInfo, PyBuffer_IsContiguous, PyBuffer_Release, PyObject_CheckBuffer,
+    PyObject_CopyData, PyObject_GetBuffer,
 };
 use capi::bytearray::{PyByteArray_FromStringAndSize, PyByteArray_Resize, PyByteArray_Size};
 use capi::bytes::{
-    PyBytesWriter_Create, PyBytesWriter_Finish, PyBytesWriter_GetData,
-    PyBytesWriter_WriteBytes, PyBytes_AsString, PyBytes_FromStringAndSize, PyBytes_Size,
-    _PyBytes_Resize, _PyX2_BytesData,
+    _PyBytes_Resize, _PyX2_BytesData, PyBytes_AsString, PyBytes_FromStringAndSize, PyBytes_Size,
+    PyBytesWriter_Create, PyBytesWriter_Finish, PyBytesWriter_GetData, PyBytesWriter_WriteBytes,
 };
-use capi::capsule::{
-    PyCapsule_GetPointer, PyCapsule_IsValid, PyCapsule_New,
-    PyCapsule_SetName,
-};
-use capi::ffi::{PyBUF_FULL_RO, PyBUF_SIMPLE, PyBUF_WRITABLE, PyObject, Py_buffer, Py_ssize_t};
-use capi::memoryview::{PyMemoryView_FromMemory, _PyX2_MemoryViewBuffer};
+use capi::capsule::{PyCapsule_GetPointer, PyCapsule_IsValid, PyCapsule_New, PyCapsule_SetName};
+use capi::ffi::{Py_buffer, Py_ssize_t, PyBUF_FULL_RO, PyBUF_SIMPLE, PyBUF_WRITABLE, PyObject};
+use capi::memoryview::{_PyX2_MemoryViewBuffer, PyMemoryView_FromMemory};
 use capi::unicode::{
+    PyUnicode_AsUTF8AndSize, PyUnicode_Concat, PyUnicode_CopyCharacters, PyUnicode_DATA,
+    PyUnicode_Fill, PyUnicode_FromString, PyUnicode_FromStringAndSize, PyUnicode_GetLength,
+    PyUnicode_Join, PyUnicode_KIND, PyUnicode_New, PyUnicode_ReadChar, PyUnicode_WriteChar,
     PyUnicodeWriter_Create, PyUnicodeWriter_Finish, PyUnicodeWriter_WriteChar,
-    PyUnicodeWriter_WriteStr, PyUnicodeWriter_WriteUTF8, PyUnicode_AsUTF8AndSize,
-    PyUnicode_Concat, PyUnicode_CopyCharacters, PyUnicode_Fill, PyUnicode_FromString,
-    PyUnicode_FromStringAndSize, PyUnicode_GetLength, PyUnicode_Join, PyUnicode_New,
-    PyUnicode_ReadChar, PyUnicode_WriteChar, PyUnicode_DATA, PyUnicode_KIND,
+    PyUnicodeWriter_WriteStr, PyUnicodeWriter_WriteUTF8,
 };
 use capi::{mirror, refcnt};
 use objects::string::{self, Str};
@@ -114,7 +110,10 @@ fn strings_are_created_read_and_filled_in_place() {
         assert_eq!(PyUnicode_ReadChar(wide, 0), 0x20ac);
         let mut size: Py_ssize_t = 0;
         let utf8 = PyUnicode_AsUTF8AndSize(wide, &raw mut size);
-        assert_eq!(core::slice::from_raw_parts(utf8.cast::<u8>(), 7), b"\xe2\x82\xac\xe4\xb8\xad\0");
+        assert_eq!(
+            core::slice::from_raw_parts(utf8.cast::<u8>(), 7),
+            b"\xe2\x82\xac\xe4\xb8\xad\0"
+        );
         assert_eq!(size, 6);
         refcnt::decref(wide);
 
@@ -147,7 +146,10 @@ fn strings_are_created_read_and_filled_in_place() {
         let shared = PyUnicode_FromString(c"shared".as_ptr());
         refcnt::incref(shared);
         assert_eq!(PyUnicode_WriteChar(shared, 0, u32::from('z')), -1);
-        assert_eq!(take_message(rt), "SystemError: Cannot modify a string currently used");
+        assert_eq!(
+            take_message(rt),
+            "SystemError: Cannot modify a string currently used"
+        );
         refcnt::decref(shared);
         refcnt::decref(shared);
     }
@@ -183,10 +185,19 @@ fn string_operations_and_writers_match_cpython() {
         let writer = PyUnicodeWriter_Create(0);
         assert_eq!(PyUnicodeWriter_WriteChar(writer, u32::from('A')), 0);
         assert_eq!(PyUnicodeWriter_WriteStr(writer, text), 0);
-        assert_eq!(PyUnicodeWriter_WriteUTF8(writer, c"\xe2\x82\xac".as_ptr(), -1), 0);
+        assert_eq!(
+            PyUnicodeWriter_WriteUTF8(writer, c"\xe2\x82\xac".as_ptr(), -1),
+            0
+        );
         assert_eq!(PyUnicodeWriter_WriteChar(writer, 0x110000), -1);
-        assert_eq!(take_message(rt), "ValueError: character must be in range(0x110000)");
-        assert_eq!(repr_of(rt, PyUnicodeWriter_Finish(writer)), "'Acaf\u{e9}\u{20ac}'");
+        assert_eq!(
+            take_message(rt),
+            "ValueError: character must be in range(0x110000)"
+        );
+        assert_eq!(
+            repr_of(rt, PyUnicodeWriter_Finish(writer)),
+            "'Acaf\u{e9}\u{20ac}'"
+        );
         refcnt::decref(text);
     }
 }
@@ -215,13 +226,19 @@ fn bytes_bytearray_and_writers_expose_their_payloads() {
         assert_eq!(PyByteArray_Resize(array, 7), 0);
         assert_eq!(PyByteArray_Size(array), 7);
         assert_eq!(PyByteArray_Resize(array, -1), -1);
-        assert_eq!(take_message(rt), "ValueError: Can only resize to positive sizes, got -1");
+        assert_eq!(
+            take_message(rt),
+            "ValueError: Can only resize to positive sizes, got -1"
+        );
         assert_eq!(PyByteArray_Resize(array, 2), 0);
         assert_eq!(repr_of(rt, array), "bytearray(b'he')");
 
         let writer = PyBytesWriter_Create(3);
         core::ptr::write_bytes(PyBytesWriter_GetData(writer).cast::<u8>(), b'-', 3);
-        assert_eq!(PyBytesWriter_WriteBytes(writer, c"xy".as_ptr().cast::<c_void>(), 2), 0);
+        assert_eq!(
+            PyBytesWriter_WriteBytes(writer, c"xy".as_ptr().cast::<c_void>(), 2),
+            0
+        );
         assert_eq!(repr_of(rt, PyBytesWriter_Finish(writer)), "b'---xy'");
     }
 }
@@ -237,11 +254,17 @@ fn buffers_memoryviews_and_capsules_follow_the_protocol() {
         assert_eq!(PyObject_CheckBuffer(data), 1);
         let mut view = core::mem::zeroed::<Py_buffer>();
         assert_eq!(PyObject_GetBuffer(data, &raw mut view, PyBUF_FULL_RO), 0);
-        assert_eq!((view.len, view.itemsize, view.readonly, view.ndim), (3, 1, 1, 1));
+        assert_eq!(
+            (view.len, view.itemsize, view.readonly, view.ndim),
+            (3, 1, 1, 1)
+        );
         assert_eq!(*view.shape, 3);
         assert_eq!(*view.strides, 1);
         assert_eq!(core::ffi::CStr::from_ptr(view.format), c"B");
-        assert_eq!(core::slice::from_raw_parts(view.buf.cast::<u8>(), 3), b"abc");
+        assert_eq!(
+            core::slice::from_raw_parts(view.buf.cast::<u8>(), 3),
+            b"abc"
+        );
         assert_eq!(PyBuffer_IsContiguous(&raw const view, b'A' as c_char), 1);
         assert_eq!(view.obj, data);
         PyBuffer_Release(&raw mut view);
@@ -251,19 +274,35 @@ fn buffers_memoryviews_and_capsules_follow_the_protocol() {
 
         let target = PyByteArray_FromStringAndSize(c"xxxxx".as_ptr(), 5);
         assert_eq!(PyObject_CopyData(target, data), 0);
-        assert_eq!(repr_of(rt, { refcnt::incref(target); target }), "bytearray(b'abcxx')");
+        assert_eq!(
+            repr_of(rt, {
+                refcnt::incref(target);
+                target
+            }),
+            "bytearray(b'abcxx')"
+        );
         assert_eq!(PyObject_CopyData(data, target), -1);
         assert_eq!(take_message(rt), "BufferError: Object is not writable.");
         refcnt::decref(target);
         let number = mirror::new_ref(rt, abi::Value::int(5).expect("small"));
         assert_eq!(PyObject_GetBuffer(number, &raw mut view, PyBUF_SIMPLE), -1);
-        assert_eq!(take_message(rt), "TypeError: a bytes-like object is required, not 'int'");
+        assert_eq!(
+            take_message(rt),
+            "TypeError: a bytes-like object is required, not 'int'"
+        );
         refcnt::decref(number);
         refcnt::decref(data);
 
         let mut storage = *b"abc";
         assert_eq!(
-            PyBuffer_FillInfo(&raw mut view, null_mut(), storage.as_mut_ptr().cast(), 3, 1, PyBUF_WRITABLE),
+            PyBuffer_FillInfo(
+                &raw mut view,
+                null_mut(),
+                storage.as_mut_ptr().cast(),
+                3,
+                1,
+                PyBUF_WRITABLE
+            ),
             -1
         );
         assert_eq!(take_message(rt), "BufferError: Object is not writable.");
@@ -278,13 +317,22 @@ fn buffers_memoryviews_and_capsules_follow_the_protocol() {
 
         static mut PAYLOAD: c_int = 42;
         let capsule = PyCapsule_New((&raw mut PAYLOAD).cast(), c"w12.cap".as_ptr(), None);
-        assert_eq!(PyCapsule_GetPointer(capsule, c"w12.cap".as_ptr()), (&raw mut PAYLOAD).cast());
+        assert_eq!(
+            PyCapsule_GetPointer(capsule, c"w12.cap".as_ptr()),
+            (&raw mut PAYLOAD).cast()
+        );
         assert!(PyCapsule_GetPointer(capsule, c"other".as_ptr()).is_null());
-        assert_eq!(take_message(rt), "ValueError: PyCapsule_GetPointer called with incorrect name");
+        assert_eq!(
+            take_message(rt),
+            "ValueError: PyCapsule_GetPointer called with incorrect name"
+        );
         assert_eq!(PyCapsule_IsValid(capsule, c"w12.cap".as_ptr()), 1);
         assert_eq!(PyCapsule_SetName(capsule, null_mut()), 0);
         assert_eq!(PyCapsule_IsValid(capsule, null_mut()), 1);
-        let shown = { refcnt::incref(capsule); repr_of(rt, capsule) };
+        let shown = {
+            refcnt::incref(capsule);
+            repr_of(rt, capsule)
+        };
         assert!(shown.starts_with("<capsule object NULL at 0x"), "{shown}");
         refcnt::decref(capsule);
     }

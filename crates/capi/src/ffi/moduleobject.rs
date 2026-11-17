@@ -2,9 +2,9 @@
 
 #![expect(non_upper_case_globals, reason = "CPython names")]
 
-use core::ffi::{c_char, c_int, c_void};
 use super::methodobject::PyMethodDef;
-use super::object::{PyObject, Py_ssize_t, freefunc, inquiry, traverseproc};
+use super::object::{Py_ssize_t, PyObject, freefunc, inquiry, traverseproc};
+use core::ffi::{c_char, c_int, c_void};
 
 /// Header of `PyModuleDef`.
 #[repr(C)]
@@ -105,7 +105,8 @@ pub const Py_mod_token: c_int = 110;
 /// `Py_mod_multiple_interpreters` value: not supported.
 pub const Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED: *mut c_void = core::ptr::null_mut();
 /// `Py_mod_multiple_interpreters` value: supported with a shared GIL.
-pub const Py_MOD_MULTIPLE_INTERPRETERS_SUPPORTED: *mut c_void = core::ptr::without_provenance_mut(1);
+pub const Py_MOD_MULTIPLE_INTERPRETERS_SUPPORTED: *mut c_void =
+    core::ptr::without_provenance_mut(1);
 /// `Py_mod_multiple_interpreters` value: supported with a per-interpreter GIL.
 pub const Py_MOD_PER_INTERPRETER_GIL_SUPPORTED: *mut c_void = core::ptr::without_provenance_mut(2);
 /// `Py_mod_gil` value: the module needs the GIL.

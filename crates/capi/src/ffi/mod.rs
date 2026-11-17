@@ -3,24 +3,24 @@
 //! Item and field names are the C names; `capi/tests/layout_probe.c` checks every size, offset and
 //! value against the CPython headers.
 
-pub mod object;
-pub mod typeobject;
-pub mod methodobject;
-pub mod descrobject;
-pub mod moduleobject;
-pub mod typeslots;
 pub mod buffer;
+pub mod descrobject;
+pub mod methodobject;
+pub mod moduleobject;
 pub mod numbers;
+pub mod object;
 pub mod pymem;
 pub mod structseq;
+pub mod typeobject;
+pub mod typeslots;
 
-pub use object::*;
-pub use typeobject::*;
-pub use methodobject::*;
-pub use descrobject::*;
-pub use moduleobject::*;
-pub use typeslots::*;
 pub use buffer::*;
+pub use descrobject::*;
+pub use methodobject::*;
+pub use moduleobject::*;
 pub use numbers::*;
+pub use object::*;
 pub use pymem::*;
 pub use structseq::*;
+pub use typeobject::*;
+pub use typeslots::*;

@@ -5,11 +5,10 @@
 //! C-primary instance becomes an x2 complex-subclass instance at its first crossing. The
 //! arithmetic functions port `Objects/complexobject.c` exactly, including `errno`.
 
-
 use abi::Value;
 use objects::{Exc, PyResult, Rt, complex};
 
-use crate::ffi::{PyComplexObject, PyObject, Py_complex};
+use crate::ffi::{Py_complex, PyComplexObject, PyObject};
 use crate::long::{errno, kind_size, set_errno};
 use crate::mirror::{self, KindOps, MirrorKind};
 
@@ -196,7 +195,10 @@ fn product(z: (f64, f64), w: (f64, f64)) -> (f64, f64) {
             d = denan(d);
         }
         if z_infinite || w_infinite || overflowed {
-            r = (f64::INFINITY * (a * cc - b * d), f64::INFINITY * (a * d + b * cc));
+            r = (
+                f64::INFINITY * (a * cc - b * d),
+                f64::INFINITY * (a * d + b * cc),
+            );
         }
     }
     r
@@ -233,8 +235,14 @@ fn quotient(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
         if (a.0.is_infinite() || a.1.is_infinite()) && b.0.is_finite() && b.1.is_finite() {
             let x = boxed(a.0);
             let y = boxed(a.1);
-            r = (f64::INFINITY * (x * b.0 + y * b.1), f64::INFINITY * (y * b.0 - x * b.1));
-        } else if (abs_breal.is_infinite() || abs_bimag.is_infinite()) && a.0.is_finite() && a.1.is_finite() {
+            r = (
+                f64::INFINITY * (x * b.0 + y * b.1),
+                f64::INFINITY * (y * b.0 - x * b.1),
+            );
+        } else if (abs_breal.is_infinite() || abs_bimag.is_infinite())
+            && a.0.is_finite()
+            && a.1.is_finite()
+        {
             let x = boxed(b.0);
             let y = boxed(b.1);
             r = (0.0 * (a.0 * x + a.1 * y), 0.0 * (a.1 * x - a.0 * y));

@@ -7,7 +7,11 @@
 //! frozen modules and no init table: `PyImport_ImportFrozenModule*` returns 0 and
 //! `PyImport_AppendInittab`/`PyImport_ExtendInittab` are fatal after start-up, as in CPython.
 
-#![expect(non_camel_case_types, clippy::used_underscore_items, reason = "CPython C API names")]
+#![expect(
+    non_camel_case_types,
+    clippy::used_underscore_items,
+    reason = "CPython C API names"
+)]
 
 use core::ffi::{c_char, c_int, c_long};
 use core::ptr::{null, null_mut};
@@ -15,7 +19,9 @@ use core::ptr::{null, null_mut};
 use abi::Value;
 use objects::dict::{self, Dict};
 use objects::string::Str;
-use objects::{Exc, Gc, Name, PyResult, Rt, Slot, attribute, call, container, intern, list, string};
+use objects::{
+    Exc, Gc, Name, PyResult, Rt, Slot, attribute, call, container, intern, list, string,
+};
 use vm::VmThread;
 use vm::module::Module;
 
@@ -54,9 +60,16 @@ pub struct _frozen {
     pub is_package: c_int,
 }
 
-static mut EMPTY_INITTAB: [_inittab; 1] = [_inittab { name: null(), initfunc: None }];
-static mut EMPTY_FROZEN: [_frozen; 1] =
-    [_frozen { name: null(), code: null(), size: 0, is_package: 0 }];
+static mut EMPTY_INITTAB: [_inittab; 1] = [_inittab {
+    name: null(),
+    initfunc: None,
+}];
+static mut EMPTY_FROZEN: [_frozen; 1] = [_frozen {
+    name: null(),
+    code: null(),
+    size: 0,
+    is_package: 0,
+}];
 
 /// `PyImport_Inittab`: the (empty) table of built-in extension modules.
 #[unsafe(no_mangle)]
@@ -324,7 +337,8 @@ pub unsafe extern "C" fn PyImport_ImportModuleLevel(
         return null_mut();
     }
     // SAFETY: valid objects.
-    let module = unsafe { PyImport_ImportModuleLevelObject(name_op, globals, locals, fromlist, level) };
+    let module =
+        unsafe { PyImport_ImportModuleLevelObject(name_op, globals, locals, fromlist, level) };
     // SAFETY: our reference.
     unsafe { refcnt::decref(name_op) };
     module
@@ -363,13 +377,20 @@ unsafe fn import_value(vm: &mut VmThread, name: Value) -> PyResult<Value> {
             import
         } else {
             vm.rt.clear_exception();
-            return Err(vm.rt.raise(Exc::KeyError, objects::ErrArg::Value(import_key)));
+            return Err(vm
+                .rt
+                .raise(Exc::KeyError, objects::ErrArg::Value(import_key)));
         }
     } else {
         attribute::getattr(&mut vm.rt, builtins, import_key)?
     };
     let zero = Value::int(0).unwrap_or(Value::NONE);
-    call::call(&mut vm.rt, import, &[name, globals, globals, from_list, zero], Value::NONE)?;
+    call::call(
+        &mut vm.rt,
+        import,
+        &[name, globals, globals, from_list, zero],
+        Value::NONE,
+    )?;
     match get_module(vm, name)? {
         Some(module) => Ok(module),
         None => Err(vm.rt.raise(Exc::KeyError, objects::ErrArg::Value(name))),
@@ -425,7 +446,10 @@ pub unsafe extern "C" fn PyImport_ImportModuleNoBlock(name: *const c_char) -> *m
 
 /// `PyImport_ImportModuleAttr`: `getattr(PyImport_Import(modname), attrname)` (new reference).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyImport_ImportModuleAttr(modname: *mut PyObject, attrname: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyImport_ImportModuleAttr(
+    modname: *mut PyObject,
+    attrname: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     // SAFETY: valid objects.
@@ -442,7 +466,10 @@ pub unsafe extern "C" fn PyImport_ImportModuleAttr(modname: *mut PyObject, attrn
 
 /// `PyImport_ImportModuleAttrString`: as `PyImport_ImportModuleAttr` with UTF-8 names.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyImport_ImportModuleAttrString(modname: *const c_char, attrname: *const c_char) -> *mut PyObject {
+pub unsafe extern "C" fn PyImport_ImportModuleAttrString(
+    modname: *const c_char,
+    attrname: *const c_char,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     // SAFETY: NUL-terminated names.
@@ -488,10 +515,14 @@ pub unsafe extern "C" fn PyImport_GetImporter(path: *mut PyObject) -> *mut PyObj
         let cache = crate::sys::get_required(vm, "path_importer_cache")?;
         let hooks = crate::sys::get_required(vm, "path_hooks")?;
         let Some(hooks) = Gc::<list::List>::downcast(hooks) else {
-            return Err(vm.rt.raise(Exc::RuntimeError, "sys.path_hooks is not a list"));
+            return Err(vm
+                .rt
+                .raise(Exc::RuntimeError, "sys.path_hooks is not a list"));
         };
         let Some(cache) = Gc::<Dict>::downcast(cache) else {
-            return Err(vm.rt.raise(Exc::RuntimeError, "sys.path_importer_cache is not a dict"));
+            return Err(vm
+                .rt
+                .raise(Exc::RuntimeError, "sys.path_importer_cache is not a dict"));
         };
         if let Some(found) = dict::lookup(&mut vm.rt, cache, path)? {
             return Ok(found);
@@ -548,10 +579,19 @@ fn exec_code_module(
         }
     }
     let globals = namespace.value(&vm.rt);
-    let pathname = if pathname.is_none() { get_attr(&mut vm.rt, code, "co_filename")? } else { pathname };
+    let pathname = if pathname.is_none() {
+        get_attr(&mut vm.rt, code, "co_filename")?
+    } else {
+        pathname
+    };
     let external = bootstrap_external(vm)?;
     let fix_up = get_attr(&mut vm.rt, external, "_fix_up_module")?;
-    call::call(&mut vm.rt, fix_up, &[globals, name, pathname, cpathname], Value::NONE)?;
+    call::call(
+        &mut vm.rt,
+        fix_up,
+        &[globals, name, pathname, cpathname],
+        Value::NONE,
+    )?;
     let exec_key = intern::intern_static(&mut vm.rt, "exec")?;
     let builtins = vm.builtins();
     let exec = container::getitem(&mut vm.rt, builtins, exec_key)?;
@@ -588,8 +628,16 @@ pub unsafe extern "C" fn PyImport_ExecCodeModuleObject(
             (
                 mirror::value(&mut vm.rt, name)?,
                 mirror::value(&mut vm.rt, co)?,
-                if pathname.is_null() { Value::NONE } else { mirror::value(&mut vm.rt, pathname)? },
-                if cpathname.is_null() { Value::NONE } else { mirror::value(&mut vm.rt, cpathname)? },
+                if pathname.is_null() {
+                    Value::NONE
+                } else {
+                    mirror::value(&mut vm.rt, pathname)?
+                },
+                if cpathname.is_null() {
+                    Value::NONE
+                } else {
+                    mirror::value(&mut vm.rt, cpathname)?
+                },
             )
         };
         exec_code_module(vm, name, code, pathname, cpathname)
@@ -610,8 +658,12 @@ pub unsafe extern "C" fn PyImport_ExecCodeModuleWithPathnames(
     let result = (|| -> PyResult<Value> {
         // SAFETY: exported-function contract; NUL-terminated strings or null.
         let name = unsafe { text_value(crate::rt(), name) }?;
-        // SAFETY: as above.
-        let cpath = if cpathname.is_null() { Value::NONE } else { unsafe { fs_value(cpathname) }? };
+        let cpath = if cpathname.is_null() {
+            Value::NONE
+        } else {
+            // SAFETY: `cpathname` is a NUL-terminated string (C caller contract).
+            unsafe { fs_value(cpathname) }?
+        };
         // SAFETY: as above.
         let vm = unsafe { crate::vm() };
         let path = if !pathname.is_null() {
@@ -639,14 +691,21 @@ pub unsafe extern "C" fn PyImport_ExecCodeModuleWithPathnames(
 
 /// `PyImport_ExecCodeModuleEx`: `PyImport_ExecCodeModuleWithPathnames(name, co, pathname, NULL)`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyImport_ExecCodeModuleEx(name: *const c_char, co: *mut PyObject, pathname: *const c_char) -> *mut PyObject {
+pub unsafe extern "C" fn PyImport_ExecCodeModuleEx(
+    name: *const c_char,
+    co: *mut PyObject,
+    pathname: *const c_char,
+) -> *mut PyObject {
     // SAFETY: forwarded contract.
     unsafe { PyImport_ExecCodeModuleWithPathnames(name, co, pathname, null()) }
 }
 
 /// `PyImport_ExecCodeModule`: `PyImport_ExecCodeModuleWithPathnames(name, co, NULL, NULL)`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyImport_ExecCodeModule(name: *const c_char, co: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyImport_ExecCodeModule(
+    name: *const c_char,
+    co: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: forwarded contract.
     unsafe { PyImport_ExecCodeModuleWithPathnames(name, co, null(), null()) }
 }
@@ -666,19 +725,26 @@ pub const extern "C" fn PyImport_ImportFrozenModule(_name: *const c_char) -> c_i
 /// `PyImport_ExtendInittab`: fatal, as in CPython after `Py_Initialize()`.
 #[unsafe(no_mangle)]
 pub extern "C" fn PyImport_ExtendInittab(_newtab: *mut _inittab) -> c_int {
-    crate::fatal("PyImport_ExtendInittab: PyImport_ExtendInittab() may not be called after Py_Initialize()")
+    crate::fatal(
+        "PyImport_ExtendInittab: PyImport_ExtendInittab() may not be called after Py_Initialize()",
+    )
 }
 
 /// `PyImport_AppendInittab`: fatal, as in CPython after `Py_Initialize()`.
 #[unsafe(no_mangle)]
 pub extern "C" fn PyImport_AppendInittab(_name: *const c_char, _initfunc: InitFunc) -> c_int {
-    crate::fatal("PyImport_AppendInittab: PyImport_AppendInittab() may not be called after Py_Initialize()")
+    crate::fatal(
+        "PyImport_AppendInittab: PyImport_AppendInittab() may not be called after Py_Initialize()",
+    )
 }
 
 /// `PyImport_CreateModuleFromInitfunc`: creates the module `spec.name` with an explicit init
 /// function (single- or multi-phase), as a built-in module (new reference).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyImport_CreateModuleFromInitfunc(spec: *mut PyObject, initfunc: InitFunc) -> *mut PyObject {
+pub unsafe extern "C" fn PyImport_CreateModuleFromInitfunc(
+    spec: *mut PyObject,
+    initfunc: InitFunc,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     let Some(initfunc) = initfunc else {
@@ -697,7 +763,10 @@ pub unsafe extern "C" fn PyImport_CreateModuleFromInitfunc(spec: *mut PyObject, 
             // SAFETY: our reference.
             unsafe { refcnt::decref(name_op) };
             let shown = shown?;
-            return Err(vm.rt.raise(Exc::TypeError, format!("spec name must be string, not {shown}")));
+            return Err(vm.rt.raise(
+                Exc::TypeError,
+                format!("spec name must be string, not {shown}"),
+            ));
         }
         crate::dynload::create_from_initfunc(vm, initfunc, spec, name)
     })();
@@ -741,7 +810,9 @@ pub unsafe extern "C" fn PyImport_SetLazyImportsFilter(filter: *mut PyObject) ->
         }
     };
     if !filter.is_none() && vm.rt.type_of(filter).slot(Slot::Call).is_none() && !filter.is_func() {
-        let _ = vm.rt.raise(Exc::ValueError, "filter provided but is not callable");
+        let _ = vm
+            .rt
+            .raise(Exc::ValueError, "filter provided but is not callable");
         return -1;
     }
     vm::import::set_lazy_imports_filter(vm, filter);

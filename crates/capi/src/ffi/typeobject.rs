@@ -2,11 +2,17 @@
 
 #![expect(non_upper_case_globals, reason = "CPython names")]
 
-use core::ffi::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void};
 use super::buffer::PyBufferProcs;
 use super::descrobject::{PyGetSetDef, PyMemberDef};
 use super::methodobject::PyMethodDef;
-use super::object::{PyObject, PyVarObject, Py_ssize_t, _Py_iteritemfunc, allocfunc, binaryfunc, descrgetfunc, descrsetfunc, destructor, freefunc, getattrfunc, getattrofunc, getiterfunc, hashfunc, initproc, inquiry, iternextfunc, lenfunc, newfunc, objobjargproc, objobjproc, reprfunc, richcmpfunc, sendfunc, setattrfunc, setattrofunc, ssizeargfunc, ssizeobjargproc, ternaryfunc, traverseproc, unaryfunc, vectorcallfunc};
+use super::object::{
+    _Py_iteritemfunc, Py_ssize_t, PyObject, PyVarObject, allocfunc, binaryfunc, descrgetfunc,
+    descrsetfunc, destructor, freefunc, getattrfunc, getattrofunc, getiterfunc, hashfunc, initproc,
+    inquiry, iternextfunc, lenfunc, newfunc, objobjargproc, objobjproc, reprfunc, richcmpfunc,
+    sendfunc, setattrfunc, setattrofunc, ssizeargfunc, ssizeobjargproc, ternaryfunc, traverseproc,
+    unaryfunc, vectorcallfunc,
+};
+use core::ffi::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void};
 
 /// Type object (`struct _typeobject`).
 #[repr(C)]

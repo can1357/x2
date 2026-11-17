@@ -17,7 +17,7 @@ use objects::native::{self, NativeObject};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{Exc, Gc, PyResult, Rt, Type, TypeFlags, attribute, intern, list};
 
-use crate::ffi::buffer::{PyBUF_WRITE, Py_buffer};
+use crate::ffi::buffer::{Py_buffer, PyBUF_WRITE};
 use crate::ffi::{Py_hash_t, Py_ssize_t, PyObject, PyVarObject};
 use crate::mirror::{self, KindOps, MirrorKind, ret};
 use crate::pins::PinKey;
@@ -95,7 +95,11 @@ unsafe fn memoryview_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyRes
     };
     let copies = Box::new(Copies {
         format: CString::new(parts.format).unwrap_or_else(|_| CString::from(c"B")),
-        shape: parts.shape.iter().map(|&extent| extent as Py_ssize_t).collect(),
+        shape: parts
+            .shape
+            .iter()
+            .map(|&extent| extent as Py_ssize_t)
+            .collect(),
         strides: parts.strides.to_vec(),
     });
     let (buf, len, readonly, itemsize) = (parts.buf, parts.len, parts.readonly, parts.itemsize);
@@ -254,7 +258,11 @@ pub unsafe extern "C" fn PyMemoryView_FromObject(obj: *mut PyObject) -> *mut PyO
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyMemoryView_FromMemory(mem: *mut c_char, size: Py_ssize_t, flags: c_int) -> *mut PyObject {
+pub unsafe extern "C" fn PyMemoryView_FromMemory(
+    mem: *mut c_char,
+    size: Py_ssize_t,
+    flags: c_int,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let size = size.max(0) as usize;
@@ -296,11 +304,17 @@ pub unsafe extern "C" fn PyMemoryView_FromBuffer(info: *const Py_buffer) -> *mut
             "B".to_owned()
         } else {
             // SAFETY: a NUL-terminated format (buffer protocol contract).
-            unsafe { CStr::from_ptr(info.format) }.to_string_lossy().into_owned()
+            unsafe { CStr::from_ptr(info.format) }
+                .to_string_lossy()
+                .into_owned()
         };
         let ndim = info.ndim.max(0) as usize;
         let shape: Vec<usize> = if info.shape.is_null() {
-            if ndim == 0 && !info.format.is_null() { Vec::new() } else { vec![len / itemsize] }
+            if ndim == 0 && !info.format.is_null() {
+                Vec::new()
+            } else {
+                vec![len / itemsize]
+            }
         } else {
             // SAFETY: `ndim` dimensions (buffer protocol contract).
             unsafe { core::slice::from_raw_parts(info.shape, ndim) }
@@ -366,7 +380,11 @@ fn contiguous(shape: &[usize], strides: &[isize], itemsize: usize, order: u8) ->
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyMemoryView_GetContiguous(base: *mut PyObject, buffertype: c_int, order: c_char) -> *mut PyObject {
+pub unsafe extern "C" fn PyMemoryView_GetContiguous(
+    base: *mut PyObject,
+    buffertype: c_int,
+    order: c_char,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {

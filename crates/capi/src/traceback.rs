@@ -9,8 +9,10 @@ use abi::Value;
 use objects::{Exc, PyResult, call};
 use vm::VmThread;
 
-use crate::errors::{call_method, get_attr, restore_instance, set_field, sys_attr, text_of, traceback_of};
-use crate::ffi::{PyObject, Py_ssize_t};
+use crate::errors::{
+    call_method, get_attr, restore_instance, set_field, sys_attr, text_of, traceback_of,
+};
+use crate::ffi::{Py_ssize_t, PyObject};
 use crate::mirror;
 
 /// What CPython 3.15.2's `PyTraceBack_Print` raises for an argument that is not a traceback.
@@ -30,7 +32,10 @@ pub unsafe extern "C" fn PyTraceBack_Here(frame: *mut PyObject) -> c_int {
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     if !vm.rt.is_pending() {
-        let _ = vm.rt.raise(Exc::SystemError, "PyTraceBack_Here called without an exception");
+        let _ = vm.rt.raise(
+            Exc::SystemError,
+            "PyTraceBack_Here called without an exception",
+        );
         return -1;
     }
     let exception = vm.rt.take_exception();
@@ -64,7 +69,12 @@ pub unsafe extern "C" fn PyTraceBack_Print(traceback: *mut PyObject, file: *mut 
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     // SAFETY: valid objects (caller contract).
-    let converted = unsafe { (mirror::value(&mut vm.rt, traceback), crate::errors::value_or_none(&mut vm.rt, file)) };
+    let converted = unsafe {
+        (
+            mirror::value(&mut vm.rt, traceback),
+            crate::errors::value_or_none(&mut vm.rt, file),
+        )
+    };
     let (Ok(traceback), Ok(file)) = converted else {
         return -1;
     };
@@ -121,7 +131,11 @@ fn stack_lines(vm: &mut VmThread) -> String {
             let filename = text_of(get_attr(rt, code, "co_filename")?);
             let name = text_of(get_attr(rt, code, "co_name")?);
             let lineno = get_attr(rt, frame, "f_lineno")?;
-            let lineno = if lineno.is_int() { lineno.as_int().to_string() } else { String::from("???") };
+            let lineno = if lineno.is_int() {
+                lineno.as_int().to_string()
+            } else {
+                String::from("???")
+            };
             Ok(format!("  File \"{filename}\", line {lineno} in {name}\n"))
         });
         let Ok(line) = line else {
@@ -188,6 +202,9 @@ pub unsafe extern "C" fn PyUnstable_DumpTracebackThreads(
     let vm = unsafe { crate::vm() };
     let lines = stack_lines(vm);
     let thread = thread_id();
-    write_fd(fd, &format!("Current thread 0x{thread:016x} (most recent call first):\n{lines}"));
+    write_fd(
+        fd,
+        &format!("Current thread 0x{thread:016x} (most recent call first):\n{lines}"),
+    );
     null()
 }

@@ -8,9 +8,7 @@ use core::ptr::null_mut;
 
 use abi::Value;
 use objects::string::{self, Str};
-use objects::{
-    Exc, Gc, PyResult, Rt, attribute, bytes, call, dict, intern, mro, tuple,
-};
+use objects::{Exc, Gc, PyResult, Rt, attribute, bytes, call, dict, intern, mro, tuple};
 use vm::VmThread;
 
 use crate::ffi::{Py_ssize_t, PyObject};
@@ -90,7 +88,12 @@ pub(crate) unsafe fn decode_stateful(
 }
 
 /// `_codecs.name(data, errors)[0]`.
-unsafe fn decode_simple(rt: &mut Rt, name: &'static str, data: &[u8], errors: *const c_char) -> PyResult<Value> {
+unsafe fn decode_simple(
+    rt: &mut Rt,
+    name: &'static str,
+    data: &[u8],
+    errors: *const c_char,
+) -> PyResult<Value> {
     let input = bytes::from_bytes(rt, data)?;
     // SAFETY: caller contract.
     let errors = unsafe { errors_arg(rt, errors) }?;
@@ -234,10 +237,26 @@ macro_rules! decoder {
     };
 }
 
-decoder!(PyUnicode_DecodeUnicodeEscape, "unicode_escape_decode", "`PyUnicode_DecodeUnicodeEscape`: decodes `\\` escapes (new reference).");
-decoder!(PyUnicode_DecodeRawUnicodeEscape, "raw_unicode_escape_decode", "`PyUnicode_DecodeRawUnicodeEscape`: decodes `\\u`/`\\U` escapes (new reference).");
-decoder!(PyUnicode_DecodeLatin1, "latin_1_decode", "`PyUnicode_DecodeLatin1`: decodes Latin-1 (new reference).");
-decoder!(PyUnicode_DecodeASCII, "ascii_decode", "`PyUnicode_DecodeASCII`: decodes ASCII (new reference).");
+decoder!(
+    PyUnicode_DecodeUnicodeEscape,
+    "unicode_escape_decode",
+    "`PyUnicode_DecodeUnicodeEscape`: decodes `\\` escapes (new reference)."
+);
+decoder!(
+    PyUnicode_DecodeRawUnicodeEscape,
+    "raw_unicode_escape_decode",
+    "`PyUnicode_DecodeRawUnicodeEscape`: decodes `\\u`/`\\U` escapes (new reference)."
+);
+decoder!(
+    PyUnicode_DecodeLatin1,
+    "latin_1_decode",
+    "`PyUnicode_DecodeLatin1`: decodes Latin-1 (new reference)."
+);
+decoder!(
+    PyUnicode_DecodeASCII,
+    "ascii_decode",
+    "`PyUnicode_DecodeASCII`: decodes ASCII (new reference)."
+);
 
 macro_rules! stateful_decoder {
     ($name:ident, $stateful:ident, $codec:literal, $doc:literal, $doc_stateful:literal) => {
@@ -256,11 +275,8 @@ macro_rules! stateful_decoder {
         }
 
         #[doc = $doc_stateful]
-
         #[doc = ""]
-
         #[doc = "# Safety"]
-
         #[doc = "Exported-function contract: the arguments are valid as CPython documents them."]
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $stateful(
@@ -271,15 +287,16 @@ macro_rules! stateful_decoder {
         ) -> *mut PyObject {
             // SAFETY: exported-function contract.
             let rt = unsafe { crate::rt() };
+            let whole = consumed.is_null();
             // SAFETY: `s` holds `size` bytes; `errors` is null or valid (C contract).
-            let result = unsafe { decode_stateful(rt, $codec, input(s, size), errors, consumed.is_null()) }
-                .map(|(text, used)| {
-                    if !consumed.is_null() {
-                        // SAFETY: valid out-pointer (C contract).
-                        unsafe { *consumed = used };
-                    }
-                    text
-                });
+            let decoded = unsafe { decode_stateful(rt, $codec, input(s, size), errors, whole) };
+            let result = decoded.map(|(text, used)| {
+                if !consumed.is_null() {
+                    // SAFETY: valid out-pointer (C contract).
+                    unsafe { *consumed = used };
+                }
+                text
+            });
             // SAFETY: after init.
             unsafe { ret(rt, result) }
         }
@@ -324,7 +341,11 @@ unsafe fn decode_with_order(
             unsafe { *byteorder }
         };
         let order = Value::int(i64::from(order)).expect("small int");
-        let result = codecs_call(rt, codec, &[data, errors, order, Value::from_bool(consumed.is_null())])?;
+        let result = codecs_call(
+            rt,
+            codec,
+            &[data, errors, order, Value::from_bool(consumed.is_null())],
+        )?;
         let text = item(rt, result, 0)?;
         let used = item(rt, result, 1)?;
         let used = crate::unicode::ssize_of(rt, used)?;
@@ -455,20 +476,51 @@ macro_rules! encoder {
     };
 }
 
-encoder!(PyUnicode_AsUTF8String, "utf-8", "`PyUnicode_AsUTF8String`: strict UTF-8 bytes (new reference).");
-encoder!(PyUnicode_AsUTF16String, "utf-16", "`PyUnicode_AsUTF16String`: UTF-16 with a BOM (new reference).");
-encoder!(PyUnicode_AsUTF32String, "utf-32", "`PyUnicode_AsUTF32String`: UTF-32 with a BOM (new reference).");
-encoder!(PyUnicode_AsUnicodeEscapeString, "unicode_escape", "`PyUnicode_AsUnicodeEscapeString`: `unicode_escape` bytes (new reference).");
-encoder!(PyUnicode_AsRawUnicodeEscapeString, "raw_unicode_escape", "`PyUnicode_AsRawUnicodeEscapeString`: `raw_unicode_escape` bytes (new reference).");
-encoder!(PyUnicode_AsLatin1String, "latin-1", "`PyUnicode_AsLatin1String`: strict Latin-1 bytes (new reference).");
-encoder!(PyUnicode_AsASCIIString, "ascii", "`PyUnicode_AsASCIIString`: strict ASCII bytes (new reference).");
+encoder!(
+    PyUnicode_AsUTF8String,
+    "utf-8",
+    "`PyUnicode_AsUTF8String`: strict UTF-8 bytes (new reference)."
+);
+encoder!(
+    PyUnicode_AsUTF16String,
+    "utf-16",
+    "`PyUnicode_AsUTF16String`: UTF-16 with a BOM (new reference)."
+);
+encoder!(
+    PyUnicode_AsUTF32String,
+    "utf-32",
+    "`PyUnicode_AsUTF32String`: UTF-32 with a BOM (new reference)."
+);
+encoder!(
+    PyUnicode_AsUnicodeEscapeString,
+    "unicode_escape",
+    "`PyUnicode_AsUnicodeEscapeString`: `unicode_escape` bytes (new reference)."
+);
+encoder!(
+    PyUnicode_AsRawUnicodeEscapeString,
+    "raw_unicode_escape",
+    "`PyUnicode_AsRawUnicodeEscapeString`: `raw_unicode_escape` bytes (new reference)."
+);
+encoder!(
+    PyUnicode_AsLatin1String,
+    "latin-1",
+    "`PyUnicode_AsLatin1String`: strict Latin-1 bytes (new reference)."
+);
+encoder!(
+    PyUnicode_AsASCIIString,
+    "ascii",
+    "`PyUnicode_AsASCIIString`: strict ASCII bytes (new reference)."
+);
 
 /// `PyUnicode_AsCharmapString`: encodes with a mapping (new reference).
 ///
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicode_AsCharmapString(unicode: *mut PyObject, mapping: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyUnicode_AsCharmapString(
+    unicode: *mut PyObject,
+    mapping: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {
@@ -518,7 +570,13 @@ unsafe fn locale_errors(rt: &mut Rt, errors: *const c_char) -> PyResult<&'static
 
 /// CPython's strict locale codec error: `Unicode{De,En}codeError('locale', object, start,
 /// start + 1, reason)`.
-fn locale_error(rt: &mut Rt, exc: Exc, object: Value, start: usize, reason: &str) -> objects::Raised {
+fn locale_error(
+    rt: &mut Rt,
+    exc: Exc,
+    object: Value,
+    start: usize,
+    reason: &str,
+) -> objects::Raised {
     let args = (|| {
         let encoding = string::from_str(rt, "locale")?;
         let first = objects::int::from_i64(rt, start as i64)?;
@@ -564,7 +622,13 @@ pub unsafe extern "C" fn PyUnicode_DecodeLocaleAndSize(
         {
             let start = error.valid_up_to();
             let object = bytes::from_bytes(rt, data)?;
-            return Err(locale_error(rt, Exc::UnicodeDecodeError, object, start, "decoding error"));
+            return Err(locale_error(
+                rt,
+                Exc::UnicodeDecodeError,
+                object,
+                start,
+                "decoding error",
+            ));
         }
         decode_utf8_with(rt, data, errors)
     })();
@@ -577,7 +641,10 @@ pub unsafe extern "C" fn PyUnicode_DecodeLocaleAndSize(
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicode_DecodeLocale(s: *const c_char, errors: *const c_char) -> *mut PyObject {
+pub unsafe extern "C" fn PyUnicode_DecodeLocale(
+    s: *const c_char,
+    errors: *const c_char,
+) -> *mut PyObject {
     // SAFETY: valid C string (C contract).
     let length = unsafe { c_bytes(s) }.len() as Py_ssize_t;
     // SAFETY: forwards the C contract.
@@ -589,7 +656,10 @@ pub unsafe extern "C" fn PyUnicode_DecodeLocale(s: *const c_char, errors: *const
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicode_EncodeLocale(unicode: *mut PyObject, errors: *const c_char) -> *mut PyObject {
+pub unsafe extern "C" fn PyUnicode_EncodeLocale(
+    unicode: *mut PyObject,
+    errors: *const c_char,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = (|| {
@@ -605,7 +675,13 @@ pub unsafe extern "C" fn PyUnicode_EncodeLocale(unicode: *mut PyObject, errors: 
                 string::code_points(text).position(|cp| (0xD800..0xE000).contains(&cp))
         {
             let object = text.value(rt);
-            return Err(locale_error(rt, Exc::UnicodeEncodeError, object, start, "encoding error"));
+            return Err(locale_error(
+                rt,
+                Exc::UnicodeEncodeError,
+                object,
+                start,
+                "encoding error",
+            ));
         }
         let errors = intern::intern_static(rt, errors)?;
         // SAFETY: valid object.
@@ -620,7 +696,10 @@ pub unsafe extern "C" fn PyUnicode_EncodeLocale(unicode: *mut PyObject, errors: 
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicode_DecodeFSDefaultAndSize(s: *const c_char, size: Py_ssize_t) -> *mut PyObject {
+pub unsafe extern "C" fn PyUnicode_DecodeFSDefaultAndSize(
+    s: *const c_char,
+    size: Py_ssize_t,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: `s` holds `size` bytes (C contract).
@@ -660,7 +739,9 @@ pub unsafe extern "C" fn PyUnicode_EncodeFSDefault(unicode: *mut PyObject) -> *m
 
 /// `os.fspath(value)` for the converters: a str, bytes, or the result of `__fspath__`.
 fn fspath(rt: &mut Rt, value: Value) -> PyResult<Value> {
-    if Gc::<Str>::downcast(value).is_some() || Gc::<objects::bytes::Bytes>::downcast(value).is_some() {
+    if Gc::<Str>::downcast(value).is_some()
+        || Gc::<objects::bytes::Bytes>::downcast(value).is_some()
+    {
         return Ok(value);
     }
     let name = intern::intern_static(rt, "__fspath__")?;
@@ -676,7 +757,9 @@ fn fspath(rt: &mut Rt, value: Value) -> PyResult<Value> {
         ));
     };
     let result = call::call(rt, method, &[value], Value::NONE)?;
-    if Gc::<Str>::downcast(result).is_none() && Gc::<objects::bytes::Bytes>::downcast(result).is_none() {
+    if Gc::<Str>::downcast(result).is_none()
+        && Gc::<objects::bytes::Bytes>::downcast(result).is_none()
+    {
         return Err(rt.raise(
             Exc::TypeError,
             format!(
@@ -968,7 +1051,10 @@ unsafe fn codec_factory(
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyCodec_IncrementalEncoder(encoding: *const c_char, errors: *const c_char) -> *mut PyObject {
+pub unsafe extern "C" fn PyCodec_IncrementalEncoder(
+    encoding: *const c_char,
+    errors: *const c_char,
+) -> *mut PyObject {
     // SAFETY: forwards the C contract.
     unsafe { codec_factory(encoding, "incrementalencoder", null_mut(), errors) }
 }
@@ -978,7 +1064,10 @@ pub unsafe extern "C" fn PyCodec_IncrementalEncoder(encoding: *const c_char, err
 /// # Safety
 /// Exported-function contract: the arguments are valid as CPython documents them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyCodec_IncrementalDecoder(encoding: *const c_char, errors: *const c_char) -> *mut PyObject {
+pub unsafe extern "C" fn PyCodec_IncrementalDecoder(
+    encoding: *const c_char,
+    errors: *const c_char,
+) -> *mut PyObject {
     // SAFETY: forwards the C contract.
     unsafe { codec_factory(encoding, "incrementaldecoder", null_mut(), errors) }
 }
@@ -1077,9 +1166,21 @@ macro_rules! handler {
     };
 }
 
-handler!(PyCodec_StrictErrors, "strict", "`PyCodec_StrictErrors`: raises `exc`.");
-handler!(PyCodec_IgnoreErrors, "ignore", "`PyCodec_IgnoreErrors`: skips the bad input.");
-handler!(PyCodec_ReplaceErrors, "replace", "`PyCodec_ReplaceErrors`: substitutes `?` or U+FFFD.");
+handler!(
+    PyCodec_StrictErrors,
+    "strict",
+    "`PyCodec_StrictErrors`: raises `exc`."
+);
+handler!(
+    PyCodec_IgnoreErrors,
+    "ignore",
+    "`PyCodec_IgnoreErrors`: skips the bad input."
+);
+handler!(
+    PyCodec_ReplaceErrors,
+    "replace",
+    "`PyCodec_ReplaceErrors`: substitutes `?` or U+FFFD."
+);
 handler!(
     PyCodec_XMLCharRefReplaceErrors,
     "xmlcharrefreplace",

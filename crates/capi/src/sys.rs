@@ -82,7 +82,8 @@ pub unsafe extern "C" fn PySys_GetObject(name: *const c_char) -> *mut PyObject {
                     vm.rt.clear_exception();
                     null_mut()
                 } else {
-                    let pinned = mirror::borrow_in(&mut vm.rt, owner, name_key(c_bytes(name)), value);
+                    let pinned =
+                        mirror::borrow_in(&mut vm.rt, owner, name_key(c_bytes(name)), value);
                     refcnt::decref(owner);
                     pinned
                 }
@@ -90,12 +91,14 @@ pub unsafe extern "C" fn PySys_GetObject(name: *const c_char) -> *mut PyObject {
         }
         Ok(None) => null_mut(),
         Err(_) => {
-            vm.rt.report_pending_unraisable(Value::NONE, "Exception ignored in PySys_GetObject()");
+            vm.rt
+                .report_pending_unraisable(Value::NONE, "Exception ignored in PySys_GetObject()");
             null_mut()
         }
     };
     if vm.rt.is_pending() {
-        vm.rt.report_pending_unraisable(Value::NONE, "Exception ignored in PySys_GetObject()");
+        vm.rt
+            .report_pending_unraisable(Value::NONE, "Exception ignored in PySys_GetObject()");
     }
     if let Some(exception) = saved {
         let _ = vm.rt.raise_value(exception);
@@ -210,7 +213,10 @@ unsafe fn optional(vm: &mut VmThread, key: PyResult<Value>, value: *mut *mut PyO
 
 /// `PySys_GetOptionalAttr`: `sys.<name>` into `*value` (new reference); 1, 0 or -1.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PySys_GetOptionalAttr(name: *mut PyObject, value: *mut *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PySys_GetOptionalAttr(
+    name: *mut PyObject,
+    value: *mut *mut PyObject,
+) -> c_int {
     // SAFETY: exported-function contract; valid name; writable `value`.
     unsafe {
         let vm = crate::vm();
@@ -225,7 +231,10 @@ pub unsafe extern "C" fn PySys_GetOptionalAttr(name: *mut PyObject, value: *mut 
 
 /// `PySys_GetOptionalAttrString`: as `PySys_GetOptionalAttr` with a UTF-8 name.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PySys_GetOptionalAttrString(name: *const c_char, value: *mut *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PySys_GetOptionalAttrString(
+    name: *const c_char,
+    value: *mut *mut PyObject,
+) -> c_int {
     // SAFETY: exported-function contract; NUL-terminated name; writable `value`.
     unsafe {
         let vm = crate::vm();
@@ -339,7 +348,8 @@ fn write_bytes(vm: &mut VmThread, file: PyResult<Value>, bytes: &[u8]) -> PyResu
 unsafe fn sys_write(stream: Stream, format: *const c_char, args: VaList<'_>) {
     let mut buffer: [c_char; 1001] = [0; 1001];
     // SAFETY: a buffer of the given size; `format` and `args` come from the C caller.
-    let written = unsafe { crate::format::PyOS_vsnprintf(buffer.as_mut_ptr(), buffer.len(), format, args) };
+    let written =
+        unsafe { crate::format::PyOS_vsnprintf(buffer.as_mut_ptr(), buffer.len(), format, args) };
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     let saved = vm.rt.is_pending().then(|| vm.rt.take_exception());
@@ -425,7 +435,10 @@ fn run_audit_hooks(vm: &mut VmThread, event: &str, args: &[Value]) -> PyResult<(
     let (hooks, previous) = {
         // SAFETY: installed only by PySys_AddAuditHook after init, on the interpreter thread.
         let state = unsafe { crate::state() };
-        (state.modules.audit_hooks.clone(), state.modules.previous_audit)
+        (
+            state.modules.audit_hooks.clone(),
+            state.modules.previous_audit,
+        )
     };
     if !hooks.is_empty() {
         let event_c = CString::new(event).unwrap_or_default();
@@ -448,7 +461,9 @@ fn run_audit_hooks(vm: &mut VmThread, event: &str, args: &[Value]) -> PyResult<(
         unsafe { refcnt::decref(payload_op) };
         if failed {
             if !vm.rt.is_pending() {
-                let _ = vm.rt.raise(Exc::SystemError, "error return without exception set");
+                let _ = vm
+                    .rt
+                    .raise(Exc::SystemError, "error return without exception set");
             }
             return Err(vm.rt.raised());
         }
@@ -479,7 +494,11 @@ fn audit_values(vm: &mut VmThread, event: *const c_char, args: &[Value]) -> c_in
 /// `PySys_Audit`: raises audit event `event` with arguments built by `Py_BuildValue(argFormat,
 /// ...)` (a non-tuple result becomes a 1-tuple); 0, or -1 when a hook raised.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PySys_Audit(event: *const c_char, argFormat: *const c_char, args: ...) -> c_int {
+pub unsafe extern "C" fn PySys_Audit(
+    event: *const c_char,
+    argFormat: *const c_char,
+    args: ...
+) -> c_int {
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     let saved = vm.rt.is_pending().then(|| vm.rt.take_exception());
@@ -492,9 +511,13 @@ pub unsafe extern "C" fn PySys_Audit(event: *const c_char, argFormat: *const c_c
         // SAFETY: re-derived after the exported call; a new reference or null.
         let vm = unsafe { crate::vm() };
         // SAFETY: as above.
-        unsafe { mirror::from_result(&mut vm.rt, built) }.map(|value| match Gc::<tuple::Tuple>::downcast(value) {
-            Some(items) => (0..tuple::len(items)).map(|index| tuple::item(items, index)).collect(),
-            None => vec![value],
+        unsafe { mirror::from_result(&mut vm.rt, built) }.map(|value| {
+            match Gc::<tuple::Tuple>::downcast(value) {
+                Some(items) => (0..tuple::len(items))
+                    .map(|index| tuple::item(items, index))
+                    .collect(),
+                None => vec![value],
+            }
         })
     };
     // SAFETY: as above.
@@ -526,17 +549,24 @@ pub unsafe extern "C" fn PySys_AuditTuple(event: *const c_char, args: *mut PyObj
     };
     let Some(items) = Gc::<tuple::Tuple>::downcast(value) else {
         let shown = vm.rt.type_name(value).to_string();
-        let _ = vm.rt.raise(Exc::TypeError, format!("args must be tuple, got {shown}"));
+        let _ = vm
+            .rt
+            .raise(Exc::TypeError, format!("args must be tuple, got {shown}"));
         return -1;
     };
-    let values: Vec<Value> = (0..tuple::len(items)).map(|index| tuple::item(items, index)).collect();
+    let values: Vec<Value> = (0..tuple::len(items))
+        .map(|index| tuple::item(items, index))
+        .collect();
     audit_values(vm, event, &values)
 }
 
 /// `PySys_AddAuditHook`: adds a C audit hook (after raising `sys.addaudithook`, whose
 /// `RuntimeError` silently refuses the hook); 0 or -1.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PySys_AddAuditHook(hook: Option<AuditHookFn>, userData: *mut c_void) -> c_int {
+pub unsafe extern "C" fn PySys_AddAuditHook(
+    hook: Option<AuditHookFn>,
+    userData: *mut c_void,
+) -> c_int {
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     if vm.audit("sys.addaudithook", &[]).is_err() {
@@ -579,7 +609,12 @@ unsafe fn wide_text(text: *const libc::wchar_t) -> String {
     while unsafe { *cursor } != 0 {
         // SAFETY: as above.
         let unit = unsafe { *cursor };
-        out.push(u32::try_from(unit).ok().and_then(char::from_u32).unwrap_or('\u{fffd}'));
+        out.push(
+            u32::try_from(unit)
+                .ok()
+                .and_then(char::from_u32)
+                .unwrap_or('\u{fffd}'),
+        );
         cursor = cursor.wrapping_add(1);
     }
     out
@@ -600,7 +635,8 @@ fn sys_path0(arg0: &str) -> String {
                 };
             }
             let full = std::fs::canonicalize(&path).unwrap_or(path);
-            full.parent().map_or_default(|dir| dir.to_string_lossy().into_owned())
+            full.parent()
+                .map_or_default(|dir| dir.to_string_lossy().into_owned())
         }
     }
 }
@@ -608,7 +644,11 @@ fn sys_path0(arg0: &str) -> String {
 /// `PySys_SetArgvEx`: sets `sys.argv` from wide strings (`['']` when empty) and, with
 /// `updatepath`, prepends the script directory to `sys.path` (deprecated).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PySys_SetArgvEx(argc: c_int, argv: *mut *mut libc::wchar_t, updatepath: c_int) {
+pub unsafe extern "C" fn PySys_SetArgvEx(
+    argc: c_int,
+    argv: *mut *mut libc::wchar_t,
+    updatepath: c_int,
+) {
     // SAFETY: exported-function contract; `argv` holds `argc` NUL-terminated wide strings.
     let vm = unsafe { crate::vm() };
     let count = usize::try_from(argc).unwrap_or(0);
@@ -638,7 +678,9 @@ pub unsafe extern "C" fn PySys_SetArgvEx(argc: c_int, argv: *mut *mut libc::wcha
         if updatepath != 0 {
             let path0 = string::from_str(&mut vm.rt, &sys_path0(&first))?;
             let key = intern::intern_static(&mut vm.rt, "path")?;
-            if let Some(path) = dict::lookup(&mut vm.rt, namespace, key)?.and_then(Gc::<list::List>::downcast) {
+            if let Some(path) =
+                dict::lookup(&mut vm.rt, namespace, key)?.and_then(Gc::<list::List>::downcast)
+            {
                 list::insert(&mut vm.rt, path, 0, path0)?;
             }
         }
@@ -689,7 +731,10 @@ mod tests {
     #[test]
     fn path0_follows_cpython_rules() {
         assert_eq!(sys_path0("-c"), "");
-        assert_eq!(sys_path0("/tmp/w6_missing_dir/script.py"), "/tmp/w6_missing_dir");
+        assert_eq!(
+            sys_path0("/tmp/w6_missing_dir/script.py"),
+            "/tmp/w6_missing_dir"
+        );
         assert!(matches!(name_key(b"maxsize"), PinKey::Hash(_)));
         assert_eq!(Stream::Stdout.name(), "stdout");
     }

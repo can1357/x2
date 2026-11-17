@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::ffi::CString;
 
 use abi::Value;
-use objects::{Exc, ErrArg, Gc, Name, PyResult, Raised, Rt, attribute, dict, exceptions, intern};
+use objects::{ErrArg, Exc, Gc, Name, PyResult, Raised, Rt, attribute, dict, exceptions, intern};
 use objects::{list, repr, string};
 use vm::VmThread;
 use vm::module::Module;
@@ -72,13 +72,17 @@ pub const FOREIGN_SUFFIXES: &[&str] = &[".cpython-315-darwin.so", ".cpython-315t
 /// CPython's version-specific suffixes (GIL and free-threaded builds), which the import system
 /// matches after the source loaders so that importing such a file raises the refusal.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub const FOREIGN_SUFFIXES: &[&str] =
-    &[".cpython-315-x86_64-linux-gnu.so", ".cpython-315t-x86_64-linux-gnu.so"];
+pub const FOREIGN_SUFFIXES: &[&str] = &[
+    ".cpython-315-x86_64-linux-gnu.so",
+    ".cpython-315t-x86_64-linux-gnu.so",
+];
 /// CPython's version-specific suffixes (GIL and free-threaded builds), which the import system
 /// matches after the source loaders so that importing such a file raises the refusal.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub const FOREIGN_SUFFIXES: &[&str] =
-    &[".cpython-315-aarch64-linux-gnu.so", ".cpython-315t-aarch64-linux-gnu.so"];
+pub const FOREIGN_SUFFIXES: &[&str] = &[
+    ".cpython-315-aarch64-linux-gnu.so",
+    ".cpython-315t-aarch64-linux-gnu.so",
+];
 
 /// `PYTHON_API_VERSION` passed to `PyModule_FromDefAndSpec2`.
 const PYTHON_API_VERSION: c_int = 1013;
@@ -161,7 +165,9 @@ pub fn create_dynamic(vm: &mut VmThread, spec: Value) -> PyResult<Value> {
     };
     let path = get_attr(&mut vm.rt, spec, "origin")?;
     let Some(path_text) = text(path) else {
-        return Err(vm.rt.raise(Exc::TypeError, "module filename must be a string"));
+        return Err(vm
+            .rt
+            .raise(Exc::TypeError, "module filename must be a string"));
     };
     if let Some(module) = reload_cached(vm, name, &name_text, Some(&path_text))? {
         return Ok(module);
@@ -174,8 +180,11 @@ pub fn create_dynamic(vm: &mut VmThread, spec: Value) -> PyResult<Value> {
     vm.audit("import", &[name, path, none, none, none])?;
     crate::init(vm)?;
     let handle = open_library(&mut vm.rt, name, &name_text, path, &path_text)?;
-    let (export_prefix, init_prefix) =
-        if non_ascii { ("PyModExportU", "PyInitU") } else { ("PyModExport", "PyInit") };
+    let (export_prefix, init_prefix) = if non_ascii {
+        ("PyModExportU", "PyInitU")
+    } else {
+        ("PyModExport", "PyInit")
+    };
     let export_name = format!("{export_prefix}_{encoded}");
     let init_name = format!("{init_prefix}_{encoded}");
     if let Some(symbol) = find_symbol(handle, &export_name) {
@@ -186,7 +195,10 @@ pub fn create_dynamic(vm: &mut VmThread, spec: Value) -> PyResult<Value> {
     if let Some(symbol) = find_symbol(handle, &init_name) {
         // SAFETY: by the C API convention `PyInit_<name>` has this signature.
         let hook = unsafe { core::mem::transmute::<*mut c_void, InitHook>(symbol) };
-        let origin = Some(Origin { path, text: &path_text });
+        let origin = Some(Origin {
+            path,
+            text: &path_text,
+        });
         return run_init(vm, hook, spec, name, &name_text, origin, non_ascii);
     }
     let message = format!(
@@ -210,7 +222,11 @@ pub fn exec_dynamic(vm: &mut VmThread, module_value: Value) -> PyResult<Value> {
     let scope = CallScope::enter(&mut vm.rt);
     // SAFETY: `op` is a module object; the exported functions run inside the scope.
     let status = unsafe {
-        if module::PyModule_GetState(op).is_null() { module::PyModule_Exec(op) } else { 0 }
+        if module::PyModule_GetState(op).is_null() {
+            module::PyModule_Exec(op)
+        } else {
+            0
+        }
     };
     // SAFETY: `op` is the reference `new_ref` returned.
     unsafe { refcnt::decref(op) };
@@ -306,7 +322,9 @@ fn open_library(
         "dlopen() failed".to_owned()
     } else {
         // SAFETY: non-null result of dlerror, read before any other dl call.
-        unsafe { CStr::from_ptr(error) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(error) }
+            .to_string_lossy()
+            .into_owned()
     };
     Err(import_error(rt, &message, name, path))
 }
@@ -588,7 +606,11 @@ const fn punycode_adapt(delta: u64, points: u64, first: bool) -> u64 {
 /// The Punycode digit for `value` (`a`-`z`, then `0`-`9`).
 fn punycode_digit(value: u64) -> char {
     let value = u8::try_from(value).unwrap_or(0);
-    if value < 26 { char::from(b'a' + value) } else { char::from(b'0' + (value - 26)) }
+    if value < 26 {
+        char::from(b'a' + value)
+    } else {
+        char::from(b'0' + (value - 26))
+    }
 }
 
 /// The text of a `str` value.
@@ -663,7 +685,10 @@ mod tests {
         assert_eq!(encoded_name("pkg.aé-b"), ("a_b_bma".to_owned(), true));
         assert_eq!(encoded_name("ünïcödé"), ("ncd_dma1a7bzb".to_owned(), true));
         assert_eq!(encoded_name("Привет"), ("r0a2bjk3bp".to_owned(), true));
-        assert_eq!(encoded_name("日本語モジュール"), ("yck6dky8f0671bo4bc84j".to_owned(), true));
+        assert_eq!(
+            encoded_name("日本語モジュール"),
+            ("yck6dky8f0671bo4bc84j".to_owned(), true)
+        );
     }
 
     #[test]

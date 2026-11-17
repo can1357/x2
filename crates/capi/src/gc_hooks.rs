@@ -6,9 +6,9 @@ use core::ptr::NonNull;
 
 use abi::{GcHeader, Thread, Value};
 use gc::{CollectionKind, Liveness, Roots};
-use objects::{CapiHooks, CObject, Gc, Rt, Slot, TypeFlags};
+use objects::{CObject, CapiHooks, Gc, Rt, Slot, TypeFlags};
 
-use crate::ffi::{PyObject, Py_TPFLAGS_HAVE_GC};
+use crate::ffi::{Py_TPFLAGS_HAVE_GC, PyObject};
 use crate::mirror::{self, MirrorFlags};
 use crate::{CapiState, refcnt};
 
@@ -194,7 +194,10 @@ pub fn service(rt: &mut Rt) -> bool {
         // SAFETY: on the interpreter thread with nothing pending; may run C release code.
         unsafe { crate::buffer::drain_releases(rt) };
         if rt.is_pending() {
-            rt.report_pending_unraisable(Value::NONE, "Exception ignored while releasing a C buffer");
+            rt.report_pending_unraisable(
+                Value::NONE,
+                "Exception ignored while releasing a C buffer",
+            );
         }
         // SAFETY: as above; the state reference does not outlive this statement.
         let next = unsafe { crate::state() }.release.pop();
@@ -204,7 +207,10 @@ pub fn service(rt: &mut Rt) -> bool {
         // SAFETY: queued objects stay allocated until processed here.
         released |= unsafe { release(rt, op.as_ptr()) };
         if rt.is_pending() {
-            rt.report_pending_unraisable(Value::NONE, "Exception ignored while releasing a C object");
+            rt.report_pending_unraisable(
+                Value::NONE,
+                "Exception ignored while releasing a C object",
+            );
         }
     }
     // Drained immediates may still be in use by C code below a nested call (a `gc.collect()`
@@ -268,6 +274,9 @@ fn finalize(rt: &mut Rt, companion: Gc<CObject>) {
         mirror::dealloc_native(rt, op);
     }
     if rt.is_pending() {
-        rt.report_pending_unraisable(Value::NONE, "Exception ignored while deallocating a C object");
+        rt.report_pending_unraisable(
+            Value::NONE,
+            "Exception ignored while deallocating a C object",
+        );
     }
 }

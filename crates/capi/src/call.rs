@@ -21,7 +21,7 @@ use objects::{
     exceptions, string,
 };
 
-use crate::ffi::{PyObject, PyTypeObject, PyVarObject, Py_TPFLAGS_HAVE_VECTORCALL, vectorcallfunc};
+use crate::ffi::{Py_TPFLAGS_HAVE_VECTORCALL, PyObject, PyTypeObject, PyVarObject, vectorcallfunc};
 use crate::mirror::{self, MirrorFlags};
 use crate::{CallScope, cfunction, refcnt};
 
@@ -196,10 +196,7 @@ pub(crate) unsafe fn check_result(
     if rt.is_pending() {
         // SAFETY: the caller's reference.
         unsafe { refcnt::decref(raw) };
-        let message = format!(
-            "{} returned a result with an exception set",
-            describe(&*rt)
-        );
+        let message = format!("{} returned a result with an exception set", describe(&*rt));
         return Err(raise_from_cause(rt, &message));
     }
     // SAFETY: a new reference (caller contract).
@@ -250,7 +247,10 @@ unsafe fn check_callable_result(
         unsafe { refcnt::decref(raw) };
         // SAFETY: a valid object.
         let shown = unsafe { repr_of(rt, callable) };
-        leave_pending(raise_from_cause(rt, &format!("{shown} returned a result with an exception set")));
+        leave_pending(raise_from_cause(
+            rt,
+            &format!("{shown} returned a result with an exception set"),
+        ));
         return null_mut();
     }
     raw
@@ -338,7 +338,11 @@ unsafe fn native_vectorcall(op: *mut PyObject, check_flag: bool) -> Option<vecto
         if offset <= 0 {
             return Some(None);
         }
-        Some(op.byte_offset(offset).cast::<vectorcallfunc>().read_unaligned())
+        Some(
+            op.byte_offset(offset)
+                .cast::<vectorcallfunc>()
+                .read_unaligned(),
+        )
     }
 }
 
@@ -360,7 +364,9 @@ unsafe fn c_type_callee(callable: *mut PyObject) -> Option<*mut PyTypeObject> {
             return None;
         }
         let metatype = (*callable).ob_type;
-        let type_call = (*crate::types::builtin::type_type()).tp_call.map(|f| f as usize);
+        let type_call = (*crate::types::builtin::type_type())
+            .tp_call
+            .map(|f| f as usize);
         if (*metatype).tp_call.map(|f| f as usize) != type_call {
             return None;
         }
@@ -412,7 +418,10 @@ unsafe fn type_call(
             leave_pending(rt.raise(Exc::TypeError, format!("cannot create '{name}' instances")));
             return null_mut();
         };
-        if rt.check_native_stack(" while calling a Python object").is_err() {
+        if rt
+            .check_native_stack(" while calling a Python object")
+            .is_err()
+        {
             return null_mut();
         }
         let scope = CallScope::enter(rt);
@@ -422,7 +431,9 @@ unsafe fn type_call(
             drop(scope);
             return obj;
         }
-        let object_init = (*crate::types::builtin::object_type()).tp_init.map(|f| f as usize);
+        let object_init = (*crate::types::builtin::object_type())
+            .tp_init
+            .map(|f| f as usize);
         if let Some(init) = (*(*obj).ob_type).tp_init
             && Some(init as usize) != object_init
             && init(obj, args, kwargs) < 0
@@ -533,7 +544,11 @@ unsafe fn call_through_x2(
     } else {
         // SAFETY: as above.
         let names = unsafe { mirror::value(rt, kwnames) }?;
-        if keyword_count(names) == 0 { Value::NONE } else { names }
+        if keyword_count(names) == 0 {
+            Value::NONE
+        } else {
+            names
+        }
     };
     if keyword_count(names) > values.len() {
         return Err(bad_internal_call(rt, ""));
@@ -719,7 +734,12 @@ unsafe fn call_tuple_dict(
 /// After init; valid objects; `func` is the object's vectorcall function.
 unsafe fn native_tuple_dict(
     rt: &mut Rt,
-    func: unsafe extern "C" fn(*mut PyObject, *const *mut PyObject, usize, *mut PyObject) -> *mut PyObject,
+    func: unsafe extern "C" fn(
+        *mut PyObject,
+        *const *mut PyObject,
+        usize,
+        *mut PyObject,
+    ) -> *mut PyObject,
     callable: *mut PyObject,
     args: *mut PyObject,
     kwargs: *mut PyObject,
@@ -741,7 +761,8 @@ unsafe fn native_tuple_dict(
             return raw;
         }
         let mut values = Vec::new();
-        let unpacked = mirror::value(rt, kwargs).and_then(|kwargs| unpack_kwargs(rt, kwargs, &mut values));
+        let unpacked =
+            mirror::value(rt, kwargs).and_then(|kwargs| unpack_kwargs(rt, kwargs, &mut values));
         let Ok(names) = unpacked else {
             return null_mut();
         };
@@ -814,7 +835,10 @@ pub unsafe extern "C" fn PyObject_CallNoArgs(callable: *mut PyObject) -> *mut Py
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_CallOneArg(callable: *mut PyObject, arg: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyObject_CallOneArg(
+    callable: *mut PyObject,
+    arg: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if arg.is_null() {
@@ -830,7 +854,10 @@ pub unsafe extern "C" fn PyObject_CallOneArg(callable: *mut PyObject, arg: *mut 
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_CallObject(callable: *mut PyObject, args: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyObject_CallObject(
+    callable: *mut PyObject,
+    args: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if args.is_null() {
@@ -882,7 +909,8 @@ pub unsafe extern "C" fn PyEval_CallObjectWithKeywords(
 /// After init; `op` is a valid object.
 unsafe fn is_dict(rt: &mut Rt, op: *mut PyObject) -> bool {
     // SAFETY: a valid object.
-    unsafe { mirror::value(rt, op) }.is_ok_and(|value| rt.has_type_flags(value, TypeFlags::DICT_SUBCLASS))
+    unsafe { mirror::value(rt, op) }
+        .is_ok_and(|value| rt.has_type_flags(value, TypeFlags::DICT_SUBCLASS))
 }
 
 /// `PyObject_Vectorcall`: `callable(*args[:nargs], **dict(zip(kwnames, args[nargs:])))`; the
@@ -963,7 +991,9 @@ pub unsafe extern "C" fn PyObject_VectorcallDict(
             let names = if kwargs.is_null() {
                 Value::NONE
             } else {
-                match mirror::value(rt, kwargs).and_then(|kwargs| unpack_kwargs(rt, kwargs, &mut values)) {
+                match mirror::value(rt, kwargs)
+                    .and_then(|kwargs| unpack_kwargs(rt, kwargs, &mut values))
+                {
                     Ok(names) => names,
                     Err(_) => return null_mut(),
                 }
@@ -1040,7 +1070,11 @@ pub unsafe extern "C" fn PyObject_VectorcallMethod(
                 Value::NONE
             } else {
                 let names = mirror::value(rt, kwnames)?;
-                if keyword_count(names) == 0 { Value::NONE } else { names }
+                if keyword_count(names) == 0 {
+                    Value::NONE
+                } else {
+                    names
+                }
             };
             objects::call::call(rt, method, &values, names)
         })();
@@ -1087,7 +1121,10 @@ pub unsafe extern "C" fn PyVectorcall_Call(
                 }
                 leave_pending(rt.raise(
                     Exc::TypeError,
-                    format!("'{}' object does not support vectorcall", rt.type_name(value)),
+                    format!(
+                        "'{}' object does not support vectorcall",
+                        rt.type_name(value)
+                    ),
                 ));
                 null_mut()
             }
@@ -1208,7 +1245,10 @@ pub unsafe extern "C" fn _Py_CheckFunctionResult(
     if rt.is_pending() {
         // SAFETY: the caller's reference.
         unsafe { refcnt::decref(result) };
-        leave_pending(raise_from_cause(rt, &format!("{shown} returned a result with an exception set")));
+        leave_pending(raise_from_cause(
+            rt,
+            &format!("{shown} returned a result with an exception set"),
+        ));
         return null_mut();
     }
     result
@@ -1274,7 +1314,10 @@ pub unsafe extern "C" fn _PyObject_MakeTpCall(
             return null_mut();
         };
         let kwargs = if keyword_dict { keywords } else { kwargs_op };
-        if rt.check_native_stack(" while calling a Python object").is_err() {
+        if rt
+            .check_native_stack(" while calling a Python object")
+            .is_err()
+        {
             refcnt::decref(positional);
             refcnt::xdecref(kwargs_op);
             return null_mut();
@@ -1294,7 +1337,10 @@ pub unsafe extern "C" fn _PyObject_MakeTpCall(
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyStack_AsDict(values: *const *mut PyObject, kwnames: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn _PyStack_AsDict(
+    values: *const *mut PyObject,
+    kwnames: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if kwnames.is_null() {
@@ -1338,10 +1384,16 @@ pub unsafe extern "C" fn _PyStack_UnpackDict(
     unsafe {
         let positional = vector(args, nargs as usize, null_mut());
         let mut values = Vec::new();
-        let Ok(names) = mirror::value(rt, kwargs).and_then(|kwargs| unpack_kwargs(rt, kwargs, &mut values)) else {
+        let Ok(names) =
+            mirror::value(rt, kwargs).and_then(|kwargs| unpack_kwargs(rt, kwargs, &mut values))
+        else {
             return ptr::null();
         };
-        let names = if names.is_none() { rt.consts.empty_tuple } else { names };
+        let names = if names.is_none() {
+            rt.consts.empty_tuple
+        } else {
+            names
+        };
         let total = positional.len() + values.len();
         let block = libc::malloc((total + 1) * size_of::<*mut PyObject>()).cast::<*mut PyObject>();
         if block.is_null() {
@@ -1402,7 +1454,10 @@ pub unsafe extern "C" fn _PyStack_UnpackDict_Free(
 /// # Safety
 /// Exported-function contract: interpreter thread, after init; pointer arguments are valid objects (or NULL where documented).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyStack_UnpackDict_FreeNoDecRef(stack: *const *mut PyObject, kwnames: *mut PyObject) {
+pub unsafe extern "C" fn _PyStack_UnpackDict_FreeNoDecRef(
+    stack: *const *mut PyObject,
+    kwnames: *mut PyObject,
+) {
     // SAFETY: forwarded caller contract.
     unsafe { release_vector(stack, kwnames) };
 }

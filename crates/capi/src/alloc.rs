@@ -18,8 +18,7 @@ use std::io::Write as _;
 
 use abi::{ObjKind, RootRange, Value};
 use objects::{
-    BuiltinType, CObject, ErrArg, Exc, Gc, Name, PyResult, Rt, Type, TypeFlags, call, mro,
-    typeops,
+    BuiltinType, CObject, ErrArg, Exc, Gc, Name, PyResult, Rt, Type, TypeFlags, call, mro, typeops,
 };
 
 use crate::ffi::{
@@ -78,7 +77,8 @@ unsafe fn new_block(size: usize, zeroed: bool) -> *mut c_void {
     }
     // SAFETY: the OBJ domain is used on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
-    rt.heap_mut().note_external_alloc(mirror::usable_size(block));
+    rt.heap_mut()
+        .note_external_alloc(mirror::usable_size(block));
     let head = block.cast::<MirrorHead>();
     // SAFETY: system blocks are 16-byte aligned and this one holds the head.
     unsafe { head.write(raw_head()) };
@@ -105,7 +105,11 @@ pub(crate) unsafe extern "C" fn obj_malloc(_ctx: *mut c_void, size: usize) -> *m
 ///
 /// # Safety
 /// As for [`obj_malloc`].
-pub(crate) unsafe extern "C" fn obj_calloc(_ctx: *mut c_void, nelem: usize, elsize: usize) -> *mut c_void {
+pub(crate) unsafe extern "C" fn obj_calloc(
+    _ctx: *mut c_void,
+    nelem: usize,
+    elsize: usize,
+) -> *mut c_void {
     let Some(size) = nelem.checked_mul(elsize) else {
         return null_mut();
     };
@@ -117,7 +121,11 @@ pub(crate) unsafe extern "C" fn obj_calloc(_ctx: *mut c_void, nelem: usize, elsi
 ///
 /// # Safety
 /// As for [`obj_malloc`]; `ptr` is NULL or a live OBJ block.
-pub(crate) unsafe extern "C" fn obj_realloc(_ctx: *mut c_void, ptr: *mut c_void, size: usize) -> *mut c_void {
+pub(crate) unsafe extern "C" fn obj_realloc(
+    _ctx: *mut c_void,
+    ptr: *mut c_void,
+    size: usize,
+) -> *mut c_void {
     if ptr.is_null() {
         // SAFETY: forwarded caller contract.
         return unsafe { new_block(size, false) };
@@ -267,7 +275,11 @@ fn kind_for_type(rt: &Rt, ty: Gc<Type>) -> MirrorKind {
 const fn is_c_primary_kind(kind: MirrorKind) -> bool {
     matches!(
         kind,
-        MirrorKind::Native | MirrorKind::Type | MirrorKind::Float | MirrorKind::Complex | MirrorKind::Tuple
+        MirrorKind::Native
+            | MirrorKind::Type
+            | MirrorKind::Float
+            | MirrorKind::Complex
+            | MirrorKind::Tuple
     )
 }
 
@@ -339,7 +351,14 @@ unsafe fn c_primary_shape(rt: &mut Rt, tp: *mut PyTypeObject) -> (MirrorKind, bo
     let Some(ty) = (unsafe { mirror::type_of_c(tp) }) else {
         // SAFETY: as above.
         let metatype = unsafe { (*tp).tp_flags } & Py_TPFLAGS_TYPE_SUBCLASS != 0;
-        return (if metatype { MirrorKind::Type } else { MirrorKind::Native }, true);
+        return (
+            if metatype {
+                MirrorKind::Type
+            } else {
+                MirrorKind::Native
+            },
+            true,
+        );
     };
     let kind = kind_for_type(rt, ty);
     let native = match kind {
@@ -464,7 +483,10 @@ pub unsafe extern "C" fn _PyObject_New(tp: *mut PyTypeObject) -> *mut PyObject {
 /// # Safety
 /// `tp` is a valid type.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyObject_NewVar(tp: *mut PyTypeObject, nitems: Py_ssize_t) -> *mut PyVarObject {
+pub unsafe extern "C" fn _PyObject_NewVar(
+    tp: *mut PyTypeObject,
+    nitems: Py_ssize_t,
+) -> *mut PyVarObject {
     // SAFETY: a valid type; the OBJ domain on the interpreter thread.
     unsafe {
         let op = mem::PyObject_Malloc(var_size(tp, nitems)).cast::<PyVarObject>();
@@ -508,7 +530,10 @@ pub unsafe extern "C" fn _PyObject_GC_New(tp: *mut PyTypeObject) -> *mut PyObjec
 /// # Safety
 /// `tp` is a valid type.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyObject_GC_NewVar(tp: *mut PyTypeObject, nitems: Py_ssize_t) -> *mut PyVarObject {
+pub unsafe extern "C" fn _PyObject_GC_NewVar(
+    tp: *mut PyTypeObject,
+    nitems: Py_ssize_t,
+) -> *mut PyVarObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if nitems < 0 {
@@ -561,7 +586,10 @@ pub unsafe extern "C" fn PyUnstable_Object_GC_NewWithExtraData(
 /// # Safety
 /// `op` is a `PyObject_Malloc` var object nothing else refers to by address.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PyObject_GC_Resize(op: *mut PyVarObject, nitems: Py_ssize_t) -> *mut PyVarObject {
+pub unsafe extern "C" fn _PyObject_GC_Resize(
+    op: *mut PyVarObject,
+    nitems: Py_ssize_t,
+) -> *mut PyVarObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: a valid object and type.
@@ -597,7 +625,10 @@ unsafe fn object_flags(op: *mut PyObject) -> Option<u16> {
 unsafe fn assert_failed(op: *mut PyObject, location: &str, function: &str, message: &str) -> ! {
     let mut err = std::io::stderr().lock();
     let _ = writeln!(err, "{location}: {function}: Assertion failed: {message}");
-    let _ = writeln!(err, "Enable tracemalloc to get the memory block allocation traceback\n");
+    let _ = writeln!(
+        err,
+        "Enable tracemalloc to get the memory block allocation traceback\n"
+    );
     // SAFETY: a valid object (caller contract).
     unsafe {
         let _ = writeln!(err, "object address  : {op:p}");
@@ -722,7 +753,11 @@ pub unsafe extern "C" fn PyObject_GC_IsFinalized(op: *mut PyObject) -> c_int {
 // ---- generic allocation -----------------------------------------------------------------------
 
 /// `_PyType_AllocNoTrack`: a zeroed instance of `tp` with room for `nitems` items.
-unsafe fn alloc_no_track(rt: &mut Rt, tp: *mut PyTypeObject, nitems: Py_ssize_t) -> PyResult<*mut PyObject> {
+unsafe fn alloc_no_track(
+    rt: &mut Rt,
+    tp: *mut PyTypeObject,
+    nitems: Py_ssize_t,
+) -> PyResult<*mut PyObject> {
     // SAFETY: a valid type (caller contract).
     let size = unsafe { var_size(tp, nitems.wrapping_add(1)) };
     if size > isize::MAX as usize {
@@ -753,7 +788,12 @@ unsafe fn alloc_no_track(rt: &mut Rt, tp: *mut PyTypeObject, nitems: Py_ssize_t)
 /// An empty x2 instance of `ty` (bytes get `nitems` zero bytes C fills in place; str and bytes
 /// are built directly, other families by their builtin base's `__new__`), as a new reference to
 /// its mirror.
-fn x2_instance(rt: &mut Rt, ty: Gc<Type>, kind: MirrorKind, nitems: Py_ssize_t) -> PyResult<*mut PyObject> {
+fn x2_instance(
+    rt: &mut Rt,
+    ty: Gc<Type>,
+    kind: MirrorKind,
+    nitems: Py_ssize_t,
+) -> PyResult<*mut PyObject> {
     let value = match kind {
         // Built directly: `bytes.__new__`/`str.__new__` refuse a C subtype with its own
         // `tp_new` ("is not safe"), and C fills the bytes in place.
@@ -782,7 +822,10 @@ fn x2_instance(rt: &mut Rt, ty: Gc<Type>, kind: MirrorKind, nitems: Py_ssize_t) 
 /// # Safety
 /// `tp` is a valid, ready type.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyType_GenericAlloc(tp: *mut PyTypeObject, nitems: Py_ssize_t) -> *mut PyObject {
+pub unsafe extern "C" fn PyType_GenericAlloc(
+    tp: *mut PyTypeObject,
+    nitems: Py_ssize_t,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded caller contract.
@@ -808,7 +851,10 @@ pub unsafe extern "C" fn PyType_GenericAlloc(tp: *mut PyTypeObject, nitems: Py_s
 ///
 /// # Safety
 /// As for [`PyType_GenericAlloc`].
-pub(crate) unsafe extern "C" fn bytes_alloc(tp: *mut PyTypeObject, nitems: Py_ssize_t) -> *mut PyObject {
+pub(crate) unsafe extern "C" fn bytes_alloc(
+    tp: *mut PyTypeObject,
+    nitems: Py_ssize_t,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     unsafe { PyType_GenericAlloc(tp, nitems) }
 }
@@ -821,7 +867,10 @@ pub(crate) unsafe extern "C" fn bytes_alloc(tp: *mut PyTypeObject, nitems: Py_ss
 ///
 /// # Safety
 /// As for [`PyType_GenericAlloc`].
-pub(crate) unsafe extern "C" fn type_alloc_no_track(tp: *mut PyTypeObject, nitems: Py_ssize_t) -> *mut PyObject {
+pub(crate) unsafe extern "C" fn type_alloc_no_track(
+    tp: *mut PyTypeObject,
+    nitems: Py_ssize_t,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded caller contract.
@@ -887,7 +936,10 @@ pub unsafe extern "C" fn PyObject_CallFinalizer(op: *mut PyObject) {
 ///
 /// # Safety
 /// `op` is a valid object; `finalize` is a `tp_finalize` function for it.
-pub(crate) unsafe fn finalize_once(op: *mut PyObject, finalize: unsafe extern "C" fn(*mut PyObject)) {
+pub(crate) unsafe fn finalize_once(
+    op: *mut PyObject,
+    finalize: unsafe extern "C" fn(*mut PyObject),
+) {
     // SAFETY: a valid object (caller contract).
     unsafe {
         if object_flags(op).is_some() {
@@ -953,7 +1005,8 @@ pub unsafe extern "C" fn PyObject_ClearWeakRefs(op: *mut PyObject) {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: a valid object and type when non-null.
-    let bad = op.is_null() || unsafe { (*(*op).ob_type).tp_weaklistoffset == 0 || refcnt::count(op) != 0 };
+    let bad = op.is_null()
+        || unsafe { (*(*op).ob_type).tp_weaklistoffset == 0 || refcnt::count(op) != 0 };
     if bad {
         let _ = rt.raise(Exc::SystemError, WEAKREF_BAD_CALL);
     }
@@ -967,7 +1020,8 @@ unsafe fn c_storage(op: *mut PyObject) -> bool {
     // SAFETY: a valid object (caller contract).
     unsafe {
         object_flags(op).is_none_or(|flags| {
-            flags & MirrorFlags::NATIVE != 0 || flags & (MirrorFlags::BOUND | MirrorFlags::IMMEDIATE) == 0
+            flags & MirrorFlags::NATIVE != 0
+                || flags & (MirrorFlags::BOUND | MirrorFlags::IMMEDIATE) == 0
         })
     }
 }
@@ -1016,7 +1070,12 @@ pub unsafe extern "C" fn PyGC_Collect() -> Py_ssize_t {
     if vm.service_collector_queues().is_err() {
         vm.rt.clear_exception();
     }
-    let collected = vm.rt.heap().stats().objects_collected.saturating_sub(before);
+    let collected = vm
+        .rt
+        .heap()
+        .stats()
+        .objects_collected
+        .saturating_sub(before);
     if let Some(exception) = saved {
         let _ = vm.rt.raise_value(exception);
     }
@@ -1083,7 +1142,9 @@ fn gc_listed(rt: &Rt, value: Value) -> bool {
             | BuiltinType::NotImplementedType
             | BuiltinType::Ellipsis,
         ) => false,
-        Some(BuiltinType::Type) => Gc::<Type>::downcast(value).is_some_and(|ty| ty.has_flags(TypeFlags::HEAP_TYPE)),
+        Some(BuiltinType::Type) => {
+            Gc::<Type>::downcast(value).is_some_and(|ty| ty.has_flags(TypeFlags::HEAP_TYPE))
+        }
         _ => true,
     }
 }

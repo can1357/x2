@@ -17,7 +17,7 @@ use abi::Value;
 use objects::{Exc, Gc, Name, PyResult, Rt, TypeFlags, bytes, call, hashing, slots};
 use vm::VmThread;
 
-use crate::ffi::{PyObject, Py_hash_t, Py_ssize_t};
+use crate::ffi::{Py_hash_t, Py_ssize_t, PyObject};
 use crate::mirror;
 
 // ---------------------------------------------------------------------------------------

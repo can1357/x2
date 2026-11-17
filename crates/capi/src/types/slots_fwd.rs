@@ -20,8 +20,8 @@ use objects::dict::{self, Dict};
 use objects::number::SequenceOp;
 use objects::string::Str;
 use objects::{
-    BufferOps, ErrArg, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Slot, Type,
-    TypeFlags, buffer, descr, intern, mro, number, tuple,
+    BufferOps, ErrArg, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Slot, Type, TypeFlags,
+    buffer, descr, intern, mro, number, tuple,
 };
 
 use super::slotdefs::{ForeignSlot, SLOTDEFS, SlotDef, SlotSuite, WrapperKind, by_name, slot_get};
@@ -233,8 +233,8 @@ pub unsafe fn record_slot_gaps(
     // Exact per type, both ways: the flag is inherited from the bases (numpy's `void` has
     // `sq_item` although its base `generic` has only `mp_subscript`).
     // SAFETY: a valid type object; its sequence suite is null or valid.
-    let sq_item = unsafe { (*tp).tp_as_sequence.as_ref() }
-        .is_some_and(|methods| methods.sq_item.is_some());
+    let sq_item =
+        unsafe { (*tp).tp_as_sequence.as_ref() }.is_some_and(|methods| methods.sq_item.is_some());
     let flags = owner.flags().without(TypeFlags::NO_SEQUENCE_ITEM);
     if !sq_item && defines(rt, "__getitem__")? {
         owner.flags.set(flags.union(TypeFlags::NO_SEQUENCE_ITEM));
@@ -281,7 +281,9 @@ pub fn c_sequence_hook(
         }
     };
     Some(raw.and_then(|raw| {
-        check_result(rt, raw, &|rt: &mut Rt| format!("{}.{slot}", c_type_name(rt, ty)))
+        check_result(rt, raw, &|rt: &mut Rt| {
+            format!("{}.{slot}", c_type_name(rt, ty))
+        })
     }))
 }
 
@@ -543,7 +545,8 @@ fn pack_call(rt: &mut Rt, args: &[Value], kwnames: Value) -> PyResult<(Value, Op
         return Ok((tuple, None));
     };
     let kwargs = dict::new(rt)?;
-    let table = Gc::<Dict>::downcast(kwargs).unwrap_or_else(|| crate::fatal("dict::new made no dict"));
+    let table =
+        Gc::<Dict>::downcast(kwargs).unwrap_or_else(|| crate::fatal("dict::new made no dict"));
     for (index, value) in args[positional..].iter().enumerate() {
         dict::setitem(rt, table, tuple::item(names, index), *value)?;
     }
@@ -598,7 +601,17 @@ fn slot_wrapper(
         format!("<slot wrapper '{}' of '{tp_name}' objects>", slotdef.name)
     };
     // SAFETY: `slot.func` is the C function of this slot (registered by add_operators).
-    let raw = unsafe { call_wrapped(rt, slotdef.wrapper, slotdef.name, slot.func, self_, args, kwnames) }?;
+    let raw = unsafe {
+        call_wrapped(
+            rt,
+            slotdef.wrapper,
+            slotdef.name,
+            slot.func,
+            self_,
+            args,
+            kwnames,
+        )
+    }?;
     check_result(rt, raw, &describe)
 }
 
@@ -913,7 +926,10 @@ unsafe fn getindex(rt: &mut Rt, self_: Value, arg: Value) -> PyResult<isize> {
     if rt.type_of(arg).slot(objects::Slot::Index).is_none() {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("sequence index must be integer, not '{}'", rt.type_name(arg)),
+            format!(
+                "sequence index must be integer, not '{}'",
+                rt.type_name(arg)
+            ),
         ));
     }
     let index = as_ssize(rt, arg)?;
@@ -926,7 +942,11 @@ unsafe fn getindex(rt: &mut Rt, self_: Value, arg: Value) -> PyResult<isize> {
     // SAFETY: a valid type object; its sequence suite is null or valid.
     let sq_length = unsafe {
         let sequence = (*tp).tp_as_sequence;
-        if sequence.is_null() { None } else { (*sequence).sq_length }
+        if sequence.is_null() {
+            None
+        } else {
+            (*sequence).sq_length
+        }
     };
     let Some(sq_length) = sq_length else {
         return Ok(index);
@@ -1004,7 +1024,9 @@ unsafe fn c_name(name: *const c_char) -> String {
         return "?".to_owned();
     }
     // SAFETY: a NUL-terminated C string (caller contract).
-    unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// The body of `__new__` builtins calling a C `tp_new` (CPython's `tp_new_wrapper` after
@@ -1081,7 +1103,11 @@ fn new_owner(rt: &mut Rt, subtype: Gc<Type>, def: &'static MethodDef) -> Gc<Type
 /// # Safety
 /// After init; `tp` and `base` are valid type objects (`tp` being readied, `base` ready).
 #[expect(clippy::too_many_lines, reason = "CPython's slot-by-slot copy")]
-pub unsafe fn inherit_slots(rt: &mut Rt, tp: *mut PyTypeObject, base: *mut PyTypeObject) -> PyResult<()> {
+pub unsafe fn inherit_slots(
+    rt: &mut Rt,
+    tp: *mut PyTypeObject,
+    base: *mut PyTypeObject,
+) -> PyResult<()> {
     macro_rules! copy_suite {
         ($suite:ident, [$($field:ident),* $(,)?]) => {
             // SAFETY: valid type objects; suite pointers are null or valid (caller contract).
@@ -1104,20 +1130,60 @@ pub unsafe fn inherit_slots(rt: &mut Rt, tp: *mut PyTypeObject, base: *mut PyTyp
             }
         };
     }
-    copy_suite!(tp_as_number, [
-        nb_add, nb_subtract, nb_multiply, nb_remainder, nb_divmod, nb_power, nb_negative,
-        nb_positive, nb_absolute, nb_bool, nb_invert, nb_lshift, nb_rshift, nb_and, nb_xor,
-        nb_or, nb_int, nb_float, nb_inplace_add, nb_inplace_subtract, nb_inplace_multiply,
-        nb_inplace_remainder, nb_inplace_power, nb_inplace_lshift, nb_inplace_rshift,
-        nb_inplace_and, nb_inplace_xor, nb_inplace_or, nb_true_divide, nb_floor_divide,
-        nb_inplace_true_divide, nb_inplace_floor_divide, nb_index, nb_matrix_multiply,
-        nb_inplace_matrix_multiply,
-    ]);
+    copy_suite!(
+        tp_as_number,
+        [
+            nb_add,
+            nb_subtract,
+            nb_multiply,
+            nb_remainder,
+            nb_divmod,
+            nb_power,
+            nb_negative,
+            nb_positive,
+            nb_absolute,
+            nb_bool,
+            nb_invert,
+            nb_lshift,
+            nb_rshift,
+            nb_and,
+            nb_xor,
+            nb_or,
+            nb_int,
+            nb_float,
+            nb_inplace_add,
+            nb_inplace_subtract,
+            nb_inplace_multiply,
+            nb_inplace_remainder,
+            nb_inplace_power,
+            nb_inplace_lshift,
+            nb_inplace_rshift,
+            nb_inplace_and,
+            nb_inplace_xor,
+            nb_inplace_or,
+            nb_true_divide,
+            nb_floor_divide,
+            nb_inplace_true_divide,
+            nb_inplace_floor_divide,
+            nb_index,
+            nb_matrix_multiply,
+            nb_inplace_matrix_multiply,
+        ]
+    );
     copy_suite!(tp_as_async, [am_await, am_aiter, am_anext, am_send]);
-    copy_suite!(tp_as_sequence, [
-        sq_length, sq_concat, sq_repeat, sq_item, sq_ass_item, sq_contains, sq_inplace_concat,
-        sq_inplace_repeat,
-    ]);
+    copy_suite!(
+        tp_as_sequence,
+        [
+            sq_length,
+            sq_concat,
+            sq_repeat,
+            sq_item,
+            sq_ass_item,
+            sq_contains,
+            sq_inplace_concat,
+            sq_inplace_repeat,
+        ]
+    );
     copy_suite!(tp_as_mapping, [mp_length, mp_subscript, mp_ass_subscript]);
     copy_suite!(tp_as_buffer, [bf_getbuffer, bf_releasebuffer]);
 
@@ -1159,7 +1225,8 @@ pub unsafe fn inherit_slots(rt: &mut Rt, tp: *mut PyTypeObject, base: *mut PyTyp
     unsafe {
         if (*tp).tp_vectorcall_offset == 0
             && (*base).tp_vectorcall_offset != 0
-            && (basebase.is_null() || (*basebase).tp_vectorcall_offset != (*base).tp_vectorcall_offset)
+            && (basebase.is_null()
+                || (*basebase).tp_vectorcall_offset != (*base).tp_vectorcall_offset)
         {
             (*tp).tp_vectorcall_offset = (*base).tp_vectorcall_offset;
         }

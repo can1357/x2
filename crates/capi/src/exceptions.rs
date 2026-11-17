@@ -18,13 +18,15 @@ use objects::bytes::{self, Bytes};
 use objects::list::{self, List};
 use objects::string::Str;
 use objects::tuple::{self, Tuple};
-use objects::{BuiltinType, Exc, Gc, Name, PyResult, Rt, Type, TypeFlags, attribute, call, dict, mro};
+use objects::{
+    BuiltinType, Exc, Gc, Name, PyResult, Rt, Type, TypeFlags, attribute, call, dict, mro,
+};
 
 use crate::errors::{
-    as_dict, dict_has, dict_set, get_attr, is_exception_instance, new_ref_or_null, set_attr, set_field, ssize_of,
-    text_of, traceback_of, utf8_str, value_or_none,
+    as_dict, dict_has, dict_set, get_attr, is_exception_instance, new_ref_or_null, set_attr,
+    set_field, ssize_of, text_of, traceback_of, utf8_str, value_or_none,
 };
-use crate::ffi::{PyObject, PyTypeObject, Py_ssize_t};
+use crate::ffi::{Py_ssize_t, PyObject, PyTypeObject};
 use crate::mirror::{self, KindOps, MirrorKind};
 use crate::refcnt;
 
@@ -59,7 +61,10 @@ fn exception_size(rt: &Rt, value: Value) -> usize {
 }
 
 /// Fills nothing: exception struct fields are read through calls, not from the mirror.
-#[expect(clippy::unnecessary_wraps, reason = "the `KindOps::init` signature returns a result")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the `KindOps::init` signature returns a result"
+)]
 const unsafe fn exception_init(_rt: &mut Rt, _op: *mut PyObject, _value: Value) -> PyResult<()> {
     Ok(())
 }
@@ -408,7 +413,10 @@ fn pointer_table() -> [(*mut *mut PyObject, Exc); 70] {
         (&raw mut PyExc_EncodingWarning, Exc::EncodingWarning),
         (&raw mut PyExc_FutureWarning, Exc::FutureWarning),
         (&raw mut PyExc_ImportWarning, Exc::ImportWarning),
-        (&raw mut PyExc_PendingDeprecationWarning, Exc::PendingDeprecationWarning),
+        (
+            &raw mut PyExc_PendingDeprecationWarning,
+            Exc::PendingDeprecationWarning,
+        ),
         (&raw mut PyExc_ResourceWarning, Exc::ResourceWarning),
         (&raw mut PyExc_RuntimeWarning, Exc::RuntimeWarning),
         (&raw mut PyExc_SyntaxWarning, Exc::SyntaxWarning),
@@ -431,18 +439,33 @@ fn pointer_table() -> [(*mut *mut PyObject, Exc); 70] {
         (&raw mut PyExc_ImportCycleError, Exc::ImportCycleError),
         (&raw mut PyExc_ModuleNotFoundError, Exc::ModuleNotFoundError),
         (&raw mut PyExc_NotImplementedError, Exc::NotImplementedError),
-        (&raw mut PyExc_PythonFinalizationError, Exc::PythonFinalizationError),
+        (
+            &raw mut PyExc_PythonFinalizationError,
+            Exc::PythonFinalizationError,
+        ),
         (&raw mut PyExc_RecursionError, Exc::RecursionError),
         (&raw mut PyExc_UnboundLocalError, Exc::UnboundLocalError),
         (&raw mut PyExc_UnicodeError, Exc::UnicodeError),
         (&raw mut PyExc_BrokenPipeError, Exc::BrokenPipeError),
-        (&raw mut PyExc_ConnectionAbortedError, Exc::ConnectionAbortedError),
-        (&raw mut PyExc_ConnectionRefusedError, Exc::ConnectionRefusedError),
-        (&raw mut PyExc_ConnectionResetError, Exc::ConnectionResetError),
+        (
+            &raw mut PyExc_ConnectionAbortedError,
+            Exc::ConnectionAbortedError,
+        ),
+        (
+            &raw mut PyExc_ConnectionRefusedError,
+            Exc::ConnectionRefusedError,
+        ),
+        (
+            &raw mut PyExc_ConnectionResetError,
+            Exc::ConnectionResetError,
+        ),
         (&raw mut PyExc_TabError, Exc::TabError),
         (&raw mut PyExc_UnicodeDecodeError, Exc::UnicodeDecodeError),
         (&raw mut PyExc_UnicodeEncodeError, Exc::UnicodeEncodeError),
-        (&raw mut PyExc_UnicodeTranslateError, Exc::UnicodeTranslateError),
+        (
+            &raw mut PyExc_UnicodeTranslateError,
+            Exc::UnicodeTranslateError,
+        ),
         (&raw mut PyExc_EnvironmentError, Exc::OSError),
         (&raw mut PyExc_IOError, Exc::OSError),
     ]
@@ -521,7 +544,10 @@ pub unsafe extern "C" fn PyException_GetTraceback(exception: *mut PyObject) -> *
 /// Exported-function contract; `exception` is an exception instance, `traceback` null or a
 /// valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyException_SetTraceback(exception: *mut PyObject, traceback: *mut PyObject) -> c_int {
+pub unsafe extern "C" fn PyException_SetTraceback(
+    exception: *mut PyObject,
+    traceback: *mut PyObject,
+) -> c_int {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if traceback.is_null() {
@@ -635,7 +661,13 @@ pub unsafe extern "C" fn PyExceptionClass_Name(exception: *mut PyObject) -> *con
 /// CPython's `PyErr_NewException(WithDoc)`: `type(class_name, bases, dict)` where `name` is
 /// `module.class_name`, `base` defaults to `Exception` (a tuple is used as the bases), `dict`
 /// to a new dict which receives `__doc__` (when given) and `__module__` (unless present).
-fn new_exception(rt: &mut Rt, name: &CStr, doc: Option<&CStr>, base: Value, namespace: Value) -> PyResult<Value> {
+fn new_exception(
+    rt: &mut Rt,
+    name: &CStr,
+    doc: Option<&CStr>,
+    base: Value,
+    namespace: Value,
+) -> PyResult<Value> {
     let namespace = if namespace.is_none() {
         dict::new(rt)?
     } else {
@@ -651,7 +683,10 @@ fn new_exception(rt: &mut Rt, name: &CStr, doc: Option<&CStr>, base: Value, name
     }
     let full = name.to_bytes();
     let Some(dot) = full.iter().rposition(|&byte| byte == b'.') else {
-        return Err(rt.raise(Exc::SystemError, "PyErr_NewException: name must be module.class"));
+        return Err(rt.raise(
+            Exc::SystemError,
+            "PyErr_NewException: name must be module.class",
+        ));
     };
     let base = if base.is_none() {
         rt.ty(BuiltinType::Exception).value(rt)
@@ -684,7 +719,11 @@ fn new_exception(rt: &mut Rt, name: &CStr, doc: Option<&CStr>, base: Value, name
 /// Exported-function contract; `name` is a NUL-terminated string, `base` and `dict` null or
 /// valid objects.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_NewException(name: *const c_char, base: *mut PyObject, dict: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyErr_NewException(
+    name: *const c_char,
+    base: *mut PyObject,
+    dict: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     unsafe { PyErr_NewExceptionWithDoc(name, core::ptr::null(), base, dict) }
 }
@@ -704,7 +743,10 @@ pub unsafe extern "C" fn PyErr_NewExceptionWithDoc(
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     if name.is_null() {
-        let _ = rt.raise(Exc::SystemError, "PyErr_NewException: name must be module.class");
+        let _ = rt.raise(
+            Exc::SystemError,
+            "PyErr_NewException: name must be module.class",
+        );
         return null_mut();
     }
     // SAFETY: valid objects or null (caller contract).
@@ -713,7 +755,12 @@ pub unsafe extern "C" fn PyErr_NewExceptionWithDoc(
         return null_mut();
     };
     // SAFETY: NUL-terminated strings (caller contract).
-    let (name, doc) = unsafe { (CStr::from_ptr(name), (!doc.is_null()).then(|| CStr::from_ptr(doc))) };
+    let (name, doc) = unsafe {
+        (
+            CStr::from_ptr(name),
+            (!doc.is_null()).then(|| CStr::from_ptr(doc)),
+        )
+    };
     let result = new_exception(rt, name, doc, base, namespace);
     // SAFETY: after init.
     unsafe { mirror::ret(rt, result) }
@@ -733,7 +780,9 @@ fn type_name_t(rt: &mut Rt, value: Value) -> PyResult<String> {
     let qualname = text_of(get_attr(rt, class, "__qualname__")?);
     let module = get_attr(rt, class, "__module__")?;
     match Gc::<Str>::downcast(module).map(|text| text.to_string()) {
-        Some(module) if module != "builtins" && module != "__main__" => Ok(format!("{module}.{qualname}")),
+        Some(module) if module != "builtins" && module != "__main__" => {
+            Ok(format!("{module}.{qualname}"))
+        }
         _ => Ok(qualname),
     }
 }
@@ -748,17 +797,28 @@ unsafe fn unicode_error(rt: &mut Rt, op: *mut PyObject, expect: &str) -> PyResul
     let value = unsafe { mirror::value(rt, op) }?;
     if !mro::is_subtype(rt.type_of(value), rt.ty(BuiltinType::UnicodeError)) {
         let shown = type_name_t(rt, value)?;
-        return Err(rt.raise(Exc::TypeError, format!("expecting a {expect} object, got {shown}")));
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("expecting a {expect} object, got {shown}"),
+        ));
     }
     Ok(value)
 }
 
 /// CPython's `as_unicode_error_attribute`: attribute `name` of a `UnicodeError`, which must be
 /// set and a bytes (`as_bytes`) or str.
-fn unicode_attribute(rt: &mut Rt, exception: Value, name: &'static str, as_bytes: bool) -> PyResult<Value> {
+fn unicode_attribute(
+    rt: &mut Rt,
+    exception: Value,
+    name: &'static str,
+    as_bytes: bool,
+) -> PyResult<Value> {
     let value = get_attr(rt, exception, name)?;
     if value.is_none() {
-        return Err(rt.raise(Exc::TypeError, format!("UnicodeError '{name}' attribute is not set")));
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("UnicodeError '{name}' attribute is not set"),
+        ));
     }
     let matches = if as_bytes {
         Gc::<Bytes>::downcast(value).is_some()
@@ -792,7 +852,13 @@ fn object_length(rt: &mut Rt, exception: Value, as_bytes: bool) -> PyResult<Py_s
 ///
 /// # Safety
 /// After init; `op` is null or a valid object; `out` is valid for writes.
-unsafe fn get_bound(op: *mut PyObject, out: *mut Py_ssize_t, expect: &str, as_bytes: bool, end: bool) -> c_int {
+unsafe fn get_bound(
+    op: *mut PyObject,
+    out: *mut Py_ssize_t,
+    expect: &str,
+    as_bytes: bool,
+    end: bool,
+) -> c_int {
     // SAFETY: exported-function contract of the callers.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded caller contract.
@@ -811,7 +877,13 @@ unsafe fn get_bound(op: *mut PyObject, out: *mut Py_ssize_t, expect: &str, as_by
 ///
 /// # Safety
 /// After init; `op` is null or a valid object.
-unsafe fn bound_value(rt: &mut Rt, op: *mut PyObject, expect: &str, as_bytes: bool, end: bool) -> PyResult<Py_ssize_t> {
+unsafe fn bound_value(
+    rt: &mut Rt,
+    op: *mut PyObject,
+    expect: &str,
+    as_bytes: bool,
+    end: bool,
+) -> PyResult<Py_ssize_t> {
     // SAFETY: forwarded caller contract.
     let exception = unsafe { unicode_error(rt, op, expect) }?;
     let size = object_length(rt, exception, as_bytes)?;
@@ -847,7 +919,12 @@ unsafe fn set_bound(op: *mut PyObject, value: Py_ssize_t, expect: &str, end: boo
 ///
 /// # Safety
 /// After init; `op` is null or a valid object.
-unsafe fn get_attribute(op: *mut PyObject, expect: &str, name: &'static str, as_bytes: bool) -> *mut PyObject {
+unsafe fn get_attribute(
+    op: *mut PyObject,
+    expect: &str,
+    name: &'static str,
+    as_bytes: bool,
+) -> *mut PyObject {
     // SAFETY: exported-function contract of the callers.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded caller contract.
@@ -910,7 +987,10 @@ unsafe fn decode_error(
     reason: *const c_char,
 ) -> PyResult<Value> {
     let Ok(length) = usize::try_from(length) else {
-        return Err(rt.raise(Exc::SystemError, "Negative size passed to PyBytes_FromStringAndSize"));
+        return Err(rt.raise(
+            Exc::SystemError,
+            "Negative size passed to PyBytes_FromStringAndSize",
+        ));
     };
     let data: &[u8] = if length == 0 || object.is_null() {
         &[]
@@ -926,7 +1006,12 @@ unsafe fn decode_error(
     // SAFETY: as above.
     let reason = unsafe { utf8_str(rt, reason) }?;
     let class = rt.ty(BuiltinType::UnicodeDecodeError).value(rt);
-    call::call(rt, class, &[encoding, object, start, end, reason], Value::NONE)
+    call::call(
+        rt,
+        class,
+        &[encoding, object, start, end, reason],
+        Value::NONE,
+    )
 }
 
 /// `PyUnicodeEncodeError_GetEncoding`: new reference to the `encoding` str.
@@ -934,7 +1019,9 @@ unsafe fn decode_error(
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeEncodeError_GetEncoding(exception: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyUnicodeEncodeError_GetEncoding(
+    exception: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     unsafe { get_attribute(exception, "UnicodeEncodeError", "encoding", false) }
 }
@@ -954,7 +1041,10 @@ pub unsafe extern "C" fn PyUnicodeEncodeError_GetObject(exception: *mut PyObject
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object. `out` is valid for writes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeEncodeError_GetStart(exception: *mut PyObject, out: *mut Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PyUnicodeEncodeError_GetStart(
+    exception: *mut PyObject,
+    out: *mut Py_ssize_t,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { get_bound(exception, out, "UnicodeEncodeError", false, false) }
 }
@@ -964,7 +1054,10 @@ pub unsafe extern "C" fn PyUnicodeEncodeError_GetStart(exception: *mut PyObject,
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeEncodeError_SetStart(exception: *mut PyObject, value: Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PyUnicodeEncodeError_SetStart(
+    exception: *mut PyObject,
+    value: Py_ssize_t,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { set_bound(exception, value, "UnicodeEncodeError", false) }
 }
@@ -974,7 +1067,10 @@ pub unsafe extern "C" fn PyUnicodeEncodeError_SetStart(exception: *mut PyObject,
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object. `out` is valid for writes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeEncodeError_GetEnd(exception: *mut PyObject, out: *mut Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PyUnicodeEncodeError_GetEnd(
+    exception: *mut PyObject,
+    out: *mut Py_ssize_t,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { get_bound(exception, out, "UnicodeEncodeError", false, true) }
 }
@@ -984,7 +1080,10 @@ pub unsafe extern "C" fn PyUnicodeEncodeError_GetEnd(exception: *mut PyObject, o
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeEncodeError_SetEnd(exception: *mut PyObject, value: Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PyUnicodeEncodeError_SetEnd(
+    exception: *mut PyObject,
+    value: Py_ssize_t,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { set_bound(exception, value, "UnicodeEncodeError", true) }
 }
@@ -1004,7 +1103,10 @@ pub unsafe extern "C" fn PyUnicodeEncodeError_GetReason(exception: *mut PyObject
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object. `reason` is null or a NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeEncodeError_SetReason(exception: *mut PyObject, reason: *const c_char) -> c_int {
+pub unsafe extern "C" fn PyUnicodeEncodeError_SetReason(
+    exception: *mut PyObject,
+    reason: *const c_char,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { set_reason(exception, reason, "UnicodeEncodeError") }
 }
@@ -1014,7 +1116,9 @@ pub unsafe extern "C" fn PyUnicodeEncodeError_SetReason(exception: *mut PyObject
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeDecodeError_GetEncoding(exception: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyUnicodeDecodeError_GetEncoding(
+    exception: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     unsafe { get_attribute(exception, "UnicodeDecodeError", "encoding", false) }
 }
@@ -1034,7 +1138,10 @@ pub unsafe extern "C" fn PyUnicodeDecodeError_GetObject(exception: *mut PyObject
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object. `out` is valid for writes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeDecodeError_GetStart(exception: *mut PyObject, out: *mut Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PyUnicodeDecodeError_GetStart(
+    exception: *mut PyObject,
+    out: *mut Py_ssize_t,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { get_bound(exception, out, "UnicodeDecodeError", true, false) }
 }
@@ -1044,7 +1151,10 @@ pub unsafe extern "C" fn PyUnicodeDecodeError_GetStart(exception: *mut PyObject,
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeDecodeError_SetStart(exception: *mut PyObject, value: Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PyUnicodeDecodeError_SetStart(
+    exception: *mut PyObject,
+    value: Py_ssize_t,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { set_bound(exception, value, "UnicodeDecodeError", false) }
 }
@@ -1054,7 +1164,10 @@ pub unsafe extern "C" fn PyUnicodeDecodeError_SetStart(exception: *mut PyObject,
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object. `out` is valid for writes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeDecodeError_GetEnd(exception: *mut PyObject, out: *mut Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PyUnicodeDecodeError_GetEnd(
+    exception: *mut PyObject,
+    out: *mut Py_ssize_t,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { get_bound(exception, out, "UnicodeDecodeError", true, true) }
 }
@@ -1064,7 +1177,10 @@ pub unsafe extern "C" fn PyUnicodeDecodeError_GetEnd(exception: *mut PyObject, o
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeDecodeError_SetEnd(exception: *mut PyObject, value: Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PyUnicodeDecodeError_SetEnd(
+    exception: *mut PyObject,
+    value: Py_ssize_t,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { set_bound(exception, value, "UnicodeDecodeError", true) }
 }
@@ -1084,7 +1200,10 @@ pub unsafe extern "C" fn PyUnicodeDecodeError_GetReason(exception: *mut PyObject
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object. `reason` is null or a NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeDecodeError_SetReason(exception: *mut PyObject, reason: *const c_char) -> c_int {
+pub unsafe extern "C" fn PyUnicodeDecodeError_SetReason(
+    exception: *mut PyObject,
+    reason: *const c_char,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { set_reason(exception, reason, "UnicodeDecodeError") }
 }
@@ -1094,7 +1213,9 @@ pub unsafe extern "C" fn PyUnicodeDecodeError_SetReason(exception: *mut PyObject
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeTranslateError_GetObject(exception: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyUnicodeTranslateError_GetObject(
+    exception: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     unsafe { get_attribute(exception, "UnicodeTranslateError", "object", false) }
 }
@@ -1104,7 +1225,10 @@ pub unsafe extern "C" fn PyUnicodeTranslateError_GetObject(exception: *mut PyObj
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object. `out` is valid for writes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeTranslateError_GetStart(exception: *mut PyObject, out: *mut Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PyUnicodeTranslateError_GetStart(
+    exception: *mut PyObject,
+    out: *mut Py_ssize_t,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { get_bound(exception, out, "UnicodeTranslateError", false, false) }
 }
@@ -1114,7 +1238,10 @@ pub unsafe extern "C" fn PyUnicodeTranslateError_GetStart(exception: *mut PyObje
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeTranslateError_SetStart(exception: *mut PyObject, value: Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PyUnicodeTranslateError_SetStart(
+    exception: *mut PyObject,
+    value: Py_ssize_t,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { set_bound(exception, value, "UnicodeTranslateError", false) }
 }
@@ -1124,7 +1251,10 @@ pub unsafe extern "C" fn PyUnicodeTranslateError_SetStart(exception: *mut PyObje
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object. `out` is valid for writes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeTranslateError_GetEnd(exception: *mut PyObject, out: *mut Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PyUnicodeTranslateError_GetEnd(
+    exception: *mut PyObject,
+    out: *mut Py_ssize_t,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { get_bound(exception, out, "UnicodeTranslateError", false, true) }
 }
@@ -1134,7 +1264,10 @@ pub unsafe extern "C" fn PyUnicodeTranslateError_GetEnd(exception: *mut PyObject
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeTranslateError_SetEnd(exception: *mut PyObject, value: Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PyUnicodeTranslateError_SetEnd(
+    exception: *mut PyObject,
+    value: Py_ssize_t,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { set_bound(exception, value, "UnicodeTranslateError", true) }
 }
@@ -1144,7 +1277,9 @@ pub unsafe extern "C" fn PyUnicodeTranslateError_SetEnd(exception: *mut PyObject
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeTranslateError_GetReason(exception: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyUnicodeTranslateError_GetReason(
+    exception: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     unsafe { get_attribute(exception, "UnicodeTranslateError", "reason", false) }
 }
@@ -1154,7 +1289,10 @@ pub unsafe extern "C" fn PyUnicodeTranslateError_GetReason(exception: *mut PyObj
 /// # Safety
 /// Exported-function contract (interpreter thread, after init); `exception` is null or a valid object. `reason` is null or a NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicodeTranslateError_SetReason(exception: *mut PyObject, reason: *const c_char) -> c_int {
+pub unsafe extern "C" fn PyUnicodeTranslateError_SetReason(
+    exception: *mut PyObject,
+    reason: *const c_char,
+) -> c_int {
     // SAFETY: forwarded caller contract.
     unsafe { set_reason(exception, reason, "UnicodeTranslateError") }
 }
@@ -1172,11 +1310,19 @@ pub unsafe extern "C" fn PyUnicodeTranslateError_SetReason(exception: *mut PyObj
 /// Exported-function contract (interpreter thread, after init); both are null or valid
 /// objects.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnstable_Exc_PrepReraiseStar(orig: *mut PyObject, excs: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PyUnstable_Exc_PrepReraiseStar(
+    orig: *mut PyObject,
+    excs: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     // SAFETY: valid objects or null (caller contract).
-    let converted = unsafe { (value_or_none(&mut vm.rt, orig), value_or_none(&mut vm.rt, excs)) };
+    let converted = unsafe {
+        (
+            value_or_none(&mut vm.rt, orig),
+            value_or_none(&mut vm.rt, excs),
+        )
+    };
     let (Ok(original), Ok(raised)) = converted else {
         return null_mut();
     };
@@ -1198,7 +1344,10 @@ fn prep_reraise_star(vm: &mut vm::VmThread, original: Value, raised: Value) -> P
     let mut index = 0;
     while let Some(item) = list::item_at(items, index) {
         if !item.is_none() && !is_exception_instance(rt, item) {
-            return Err(rt.raise(Exc::TypeError, format!("item {index} of excs is not an exception")));
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("item {index} of excs is not an exception"),
+            ));
         }
         index += 1;
     }
@@ -1209,7 +1358,8 @@ fn prep_reraise_star(vm: &mut vm::VmThread, original: Value, raised: Value) -> P
         raised
     } else {
         let copy = list::from_slice(rt, &[])?;
-        let target = Gc::<List>::exact(copy).ok_or_else(|| rt.raise(Exc::SystemError, "list copy failed"))?;
+        let target = Gc::<List>::exact(copy)
+            .ok_or_else(|| rt.raise(Exc::SystemError, "list copy failed"))?;
         let mut index = 0;
         while let Some(item) = list::item_at(items, index) {
             list::append(rt, target, item)?;

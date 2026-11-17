@@ -11,7 +11,7 @@ use abi::Value;
 use objects::slice::{self, Slice};
 use objects::{Exc, Gc, PyResult, Rt, TypeFlags, int};
 
-use crate::ffi::{PyObject, Py_ssize_t};
+use crate::ffi::{Py_ssize_t, PyObject};
 use crate::mirror::{self, KindOps, MirrorKind};
 use crate::object::bad_internal_call;
 use crate::refcnt;
@@ -45,7 +45,13 @@ unsafe fn slice_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<(
     let (start, stop, step) = slice::parts(slice);
     let fields = op.cast::<PySliceObject>();
     // SAFETY: `op` is a fresh mirror of at least `PySliceObject` size.
-    let targets = unsafe { [&raw mut (*fields).start, &raw mut (*fields).stop, &raw mut (*fields).step] };
+    let targets = unsafe {
+        [
+            &raw mut (*fields).start,
+            &raw mut (*fields).stop,
+            &raw mut (*fields).step,
+        ]
+    };
     for (part, field) in [start, stop, step].into_iter().zip(targets) {
         // SAFETY: after init; the parts are live values held by the slice.
         let object = unsafe { mirror::try_new_ref(rt, part) }?;
@@ -63,7 +69,11 @@ unsafe fn slice_clear(_rt: &mut Rt, op: *mut PyObject) {
     let fields = op.cast::<PySliceObject>();
     // SAFETY: the fields hold null or owned references.
     unsafe {
-        for field in [&raw mut (*fields).start, &raw mut (*fields).stop, &raw mut (*fields).step] {
+        for field in [
+            &raw mut (*fields).start,
+            &raw mut (*fields).stop,
+            &raw mut (*fields).step,
+        ] {
             let object = field.read();
             field.write(null_mut());
             refcnt::xdecref(object);
@@ -110,7 +120,11 @@ unsafe fn slice_of(rt: &mut Rt, op: *mut PyObject) -> PyResult<Gc<Slice>> {
 /// # Safety
 /// Exported-function contract; arguments null or valid objects.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PySlice_New(start: *mut PyObject, stop: *mut PyObject, step: *mut PyObject) -> *mut PyObject {
+pub unsafe extern "C" fn PySlice_New(
+    start: *mut PyObject,
+    stop: *mut PyObject,
+    step: *mut PyObject,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: arguments null or valid (caller contract).
@@ -135,9 +149,20 @@ unsafe fn part_value(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
 ///
 /// # Safety
 /// After [`crate::init`]; arguments null or valid objects.
-unsafe fn new_slice(rt: &mut Rt, start: *mut PyObject, stop: *mut PyObject, step: *mut PyObject) -> PyResult<Value> {
+unsafe fn new_slice(
+    rt: &mut Rt,
+    start: *mut PyObject,
+    stop: *mut PyObject,
+    step: *mut PyObject,
+) -> PyResult<Value> {
     // SAFETY: caller contract.
-    let (start, stop, step) = unsafe { (part_value(rt, start)?, part_value(rt, stop)?, part_value(rt, step)?) };
+    let (start, stop, step) = unsafe {
+        (
+            part_value(rt, start)?,
+            part_value(rt, stop)?,
+            part_value(rt, step)?,
+        )
+    };
     slice::new(rt, start, stop, step)
 }
 
@@ -146,7 +171,10 @@ unsafe fn new_slice(rt: &mut Rt, start: *mut PyObject, stop: *mut PyObject, step
 /// # Safety
 /// Exported-function contract.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _PySlice_FromIndices(start: Py_ssize_t, stop: Py_ssize_t) -> *mut PyObject {
+pub unsafe extern "C" fn _PySlice_FromIndices(
+    start: Py_ssize_t,
+    stop: Py_ssize_t,
+) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     let result = from_indices(rt, start, stop);
@@ -219,7 +247,11 @@ fn adjust(length: isize, start: isize, stop: isize, step: isize) -> (isize, isiz
                 index
             }
         } else if index >= length {
-            if step < 0 { length.wrapping_sub(1) } else { length }
+            if step < 0 {
+                length.wrapping_sub(1)
+            } else {
+                length
+            }
         } else {
             index
         }
@@ -289,7 +321,10 @@ fn legacy_part(rt: &mut Rt, value: Value) -> PyResult<LegacyPart> {
     let exact = int::to_exact(rt, value)?;
     match int::to_i64(exact).and_then(|n| isize::try_from(n).ok()) {
         Some(n) => Ok(LegacyPart::Index(n)),
-        None => Err(rt.raise(Exc::OverflowError, "Python int too large to convert to C ssize_t")),
+        None => Err(rt.raise(
+            Exc::OverflowError,
+            "Python int too large to convert to C ssize_t",
+        )),
     }
 }
 

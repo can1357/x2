@@ -125,6 +125,7 @@ random/tests/test_randomstate_regression.py
 random/tests/test_regression.py
 random/tests/test_seed_sequence.py
 random/tests/test_smoke.py
+testing/tests/test_utils.py
 tests/test__all__.py
 tests/test_ctypeslib.py
 tests/test_lazyloading.py

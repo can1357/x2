@@ -1,14 +1,16 @@
 //! Member, getset and descriptor definitions with `Py_T_*` member types and member flags.
 
-#![expect(clippy::used_underscore_items, reason = "CPython C API names start with an underscore")]
-
+#![expect(
+    clippy::used_underscore_items,
+    reason = "CPython C API names start with an underscore"
+)]
 #![expect(non_camel_case_types, reason = "CPython names")]
 #![expect(non_upper_case_globals, reason = "CPython names")]
 
-use core::ffi::{c_char, c_int, c_void};
 use super::methodobject::PyMethodDef;
-use super::object::{PyObject, Py_ssize_t, vectorcallfunc};
+use super::object::{Py_ssize_t, PyObject, vectorcallfunc};
 use super::typeobject::PyTypeObject;
+use core::ffi::{c_char, c_int, c_void};
 
 /// Getset getter: `get(self, closure)`.
 pub type getter = Option<unsafe extern "C" fn(*mut PyObject, *mut c_void) -> *mut PyObject>;
@@ -17,10 +19,13 @@ pub type getter = Option<unsafe extern "C" fn(*mut PyObject, *mut c_void) -> *mu
 pub type setter = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut c_void) -> c_int>;
 
 /// Slot wrapper: `f(self, args, wrapped)`.
-pub type wrapperfunc = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut c_void) -> *mut PyObject>;
+pub type wrapperfunc =
+    Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut c_void) -> *mut PyObject>;
 
 /// Slot wrapper with keywords: `f(self, args, wrapped, kwds)`.
-pub type wrapperfunc_kwds = Option<unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut c_void, *mut PyObject) -> *mut PyObject>;
+pub type wrapperfunc_kwds = Option<
+    unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut c_void, *mut PyObject) -> *mut PyObject,
+>;
 
 /// Member table entry.
 #[repr(C)]

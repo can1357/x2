@@ -12,11 +12,13 @@ use core::ptr::{NonNull, null_mut};
 use std::collections::HashMap;
 
 use abi::{GcHeader, ObjKind, Value};
-use objects::{BuiltinType, CObject, Exc, Gc, PyResult, Rt, Type, TypeFlags, cobject, family_of, mro};
+use objects::{
+    BuiltinType, CObject, Exc, Gc, PyResult, Rt, Type, TypeFlags, cobject, family_of, mro,
+};
 
 use crate::ffi::{
-    _Py_STATIC_IMMORTAL_INITIAL_REFCNT, PyFloatObject, PyObject, PyTypeObject,
-    PyVarObject, Py_TPFLAGS_TYPE_SUBCLASS,
+    _Py_STATIC_IMMORTAL_INITIAL_REFCNT, Py_TPFLAGS_TYPE_SUBCLASS, PyFloatObject, PyObject,
+    PyTypeObject, PyVarObject,
 };
 use crate::pins::{self, PinKey};
 use crate::{CallScope, refcnt, statics};
@@ -250,13 +252,7 @@ pub unsafe fn has_head(op: *mut PyObject) -> bool {
 #[inline]
 pub unsafe fn flags_of(op: *mut PyObject) -> u16 {
     // SAFETY: valid object; the head exists when `has_head` says so.
-    unsafe {
-        if has_head(op) {
-            (*head(op)).flags
-        } else {
-            0
-        }
-    }
+    unsafe { if has_head(op) { (*head(op)).flags } else { 0 } }
 }
 
 /// The registered operations of `kind`.
@@ -365,7 +361,9 @@ pub unsafe fn bind(rt: &Rt, op: *mut PyObject, value: Value) {
         if value.is_heap() {
             (*head).flags |= MirrorFlags::BOUND;
             let state = crate::state();
-            state.bindings.insert(value.addr(), NonNull::new_unchecked(op));
+            state
+                .bindings
+                .insert(value.addr(), NonNull::new_unchecked(op));
             state.young.push(value.addr());
         } else {
             (*head).flags |= MirrorFlags::IMMEDIATE;
@@ -454,9 +452,7 @@ pub fn kind_of(rt: &Rt, value: Value) -> MirrorKind {
             ) => MirrorKind::Descr,
             _ => MirrorKind::Object,
         },
-        ObjKind::Instance if rt.is_exact(value, BuiltinType::MemberDescriptor) => {
-            MirrorKind::Descr
-        }
+        ObjKind::Instance if rt.is_exact(value, BuiltinType::MemberDescriptor) => MirrorKind::Descr,
         _ => {
             let ty = rt.type_of(value);
             if ty.has_flags(TypeFlags::FLOAT_SUBCLASS) {
@@ -756,7 +752,10 @@ unsafe fn static_value(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
         // SAFETY: `op` is a type object.
         return match unsafe { type_of_c(op.cast()) } {
             Some(ty) => Ok(ty.value(rt)),
-            None => Err(rt.raise(Exc::SystemError, "a C type crossed into Python before PyType_Ready")),
+            None => Err(rt.raise(
+                Exc::SystemError,
+                "a C type crossed into Python before PyType_Ready",
+            )),
         };
     }
     // SAFETY: after init.
@@ -766,7 +765,10 @@ unsafe fn static_value(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
     }
     // SAFETY: valid type object.
     let Some(ty) = (unsafe { type_of_c(ob_type) }) else {
-        return Err(rt.raise(Exc::SystemError, "the type of a static C object is not ready"));
+        return Err(rt.raise(
+            Exc::SystemError,
+            "the type of a static C object is not ready",
+        ));
     };
     let companion = cobject::alloc(rt, ty, op.addr())?;
     let companion_value = companion.value(rt);

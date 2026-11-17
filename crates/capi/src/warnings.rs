@@ -13,8 +13,8 @@ use abi::Value;
 use objects::{BuiltinType, PyResult, call, intern, tuple};
 use vm::VmThread;
 
-use crate::errors::{fs_str, format_string, get_attr, text_of, utf8_str, value_or_none};
-use crate::ffi::{PyObject, Py_ssize_t};
+use crate::errors::{format_string, fs_str, get_attr, text_of, utf8_str, value_or_none};
+use crate::ffi::{Py_ssize_t, PyObject};
 use crate::mirror;
 
 /// The category to use: `RuntimeWarning` for null, as in CPython.
@@ -31,7 +31,13 @@ unsafe fn category_of(vm: &mut VmThread, category: *mut PyObject) -> PyResult<Va
 
 /// CPython's `warn_unicode`: issues `message` (a str) of `category` at `stack_level` (levels
 /// below 1 count as 1), with `source` (or `None`).
-fn warn_value(vm: &mut VmThread, category: Value, message: Value, stack_level: Py_ssize_t, source: Value) -> PyResult<()> {
+fn warn_value(
+    vm: &mut VmThread,
+    category: Value,
+    message: Value,
+    stack_level: Py_ssize_t,
+    source: Value,
+) -> PyResult<()> {
     let text = text_of(message);
     let level = usize::try_from(stack_level.max(1)).unwrap_or(1);
     if source.is_none() {
@@ -64,7 +70,14 @@ fn warn_explicit(
     } else {
         tuple::from_slice(rt, &[keyword])?
     };
-    let mut args = [message, category, filename, lineno, Value::NONE, Value::NONE];
+    let mut args = [
+        message,
+        category,
+        filename,
+        lineno,
+        Value::NONE,
+        Value::NONE,
+    ];
     let mut count = 4;
     for extra in [module, registry] {
         if !extra.is_none() {
@@ -82,7 +95,11 @@ fn warn_explicit(
 /// Exported-function contract (interpreter thread, after init); `category` is null or a valid
 /// object, `message` a NUL-terminated string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_WarnEx(category: *mut PyObject, message: *const c_char, stack_level: Py_ssize_t) -> c_int {
+pub unsafe extern "C" fn PyErr_WarnEx(
+    category: *mut PyObject,
+    message: *const c_char,
+    stack_level: Py_ssize_t,
+) -> c_int {
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     // SAFETY: forwarded caller contract.
@@ -99,7 +116,12 @@ pub unsafe extern "C" fn PyErr_WarnEx(category: *mut PyObject, message: *const c
 /// Exported-function contract; `category` is null or a valid object, `format` a NUL-terminated
 /// format string whose conversions match the variadic arguments.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_WarnFormat(category: *mut PyObject, stack_level: Py_ssize_t, format: *const c_char, args: ...) -> c_int {
+pub unsafe extern "C" fn PyErr_WarnFormat(
+    category: *mut PyObject,
+    stack_level: Py_ssize_t,
+    format: *const c_char,
+    args: ...
+) -> c_int {
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     // SAFETY: forwarded caller contract.
@@ -117,7 +139,12 @@ pub unsafe extern "C" fn PyErr_WarnFormat(category: *mut PyObject, stack_level: 
 /// Exported-function contract; `source` is null or a valid object, `format` a NUL-terminated
 /// format string whose conversions match the variadic arguments.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_ResourceWarning(source: *mut PyObject, stack_level: Py_ssize_t, format: *const c_char, args: ...) -> c_int {
+pub unsafe extern "C" fn PyErr_ResourceWarning(
+    source: *mut PyObject,
+    stack_level: Py_ssize_t,
+    format: *const c_char,
+    args: ...
+) -> c_int {
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
     // SAFETY: null or a valid object (caller contract).
@@ -181,7 +208,9 @@ pub unsafe extern "C" fn PyErr_WarnExplicit(
     let (Ok(category), Ok(message), Ok(filename), Ok(module), Ok(registry)) = converted else {
         return -1;
     };
-    mirror::ret_int(warn_explicit(vm, category, message, filename, lineno, module, registry))
+    mirror::ret_int(warn_explicit(
+        vm, category, message, filename, lineno, module, registry,
+    ))
 }
 
 /// `PyErr_WarnExplicitObject`: [`PyErr_WarnExplicit`] with objects (all borrowed; `module`
@@ -213,7 +242,9 @@ pub unsafe extern "C" fn PyErr_WarnExplicitObject(
     let (Ok(category), Ok(message), Ok(filename), Ok(module), Ok(registry)) = converted else {
         return -1;
     };
-    mirror::ret_int(warn_explicit(vm, category, message, filename, lineno, module, registry))
+    mirror::ret_int(warn_explicit(
+        vm, category, message, filename, lineno, module, registry,
+    ))
 }
 
 /// `PyErr_WarnExplicitFormat`: [`PyErr_WarnExplicit`] with a `PyUnicode_FromFormat` message.
@@ -249,5 +280,7 @@ pub unsafe extern "C" fn PyErr_WarnExplicitFormat(
     let Ok(message) = (unsafe { format_string(&mut vm.rt, format, args) }) else {
         return -1;
     };
-    mirror::ret_int(warn_explicit(vm, category, message, filename, lineno, module, registry))
+    mirror::ret_int(warn_explicit(
+        vm, category, message, filename, lineno, module, registry,
+    ))
 }

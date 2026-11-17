@@ -9,26 +9,26 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use abi::Value;
-use capi::cell::{PyCell_Get, PyCell_New, PyCell_Set, _PyX2_CellGet};
+use capi::cell::{_PyX2_CellGet, PyCell_Get, PyCell_New, PyCell_Set};
 use capi::dict::{
-    PyDict_AddWatcher, PyDict_ClearWatcher, PyDict_Contains, PyDict_DelItemString,
-    PyDict_GetItem, PyDict_GetItemString, PyDict_GetItemWithError, PyDict_Merge, PyDict_New,
-    PyDict_Next, PyDict_Pop, PyDict_SetItem, PyDict_SetItemString, PyDict_Size,
-    PyDict_Unwatch, PyDict_Watch, PyFrozenDict_New,
+    PyDict_AddWatcher, PyDict_ClearWatcher, PyDict_Contains, PyDict_DelItemString, PyDict_GetItem,
+    PyDict_GetItemString, PyDict_GetItemWithError, PyDict_Merge, PyDict_New, PyDict_Next,
+    PyDict_Pop, PyDict_SetItem, PyDict_SetItemString, PyDict_Size, PyDict_Unwatch, PyDict_Watch,
+    PyFrozenDict_New,
 };
-use capi::ffi::{PyObject, PyStructSequence_Desc, PyStructSequence_Field, Py_hash_t, Py_ssize_t};
+use capi::ffi::{Py_hash_t, Py_ssize_t, PyObject, PyStructSequence_Desc, PyStructSequence_Field};
 use capi::list::{
-    PyList_Append, PyList_AsTuple, PyList_Clear, PyList_GetItem, PyList_GetItemRef,
-    PyList_GetSlice, PyList_Insert, PyList_New, PyList_Reverse, PyList_SetItem,
-    PyList_SetSlice, PyList_Size, PyList_Sort, _PyX2_ListItems, _PyX2_ListSetItem,
+    _PyX2_ListItems, _PyX2_ListSetItem, PyList_Append, PyList_AsTuple, PyList_Clear,
+    PyList_GetItem, PyList_GetItemRef, PyList_GetSlice, PyList_Insert, PyList_New, PyList_Reverse,
+    PyList_SetItem, PyList_SetSlice, PyList_Size, PyList_Sort,
 };
 use capi::set::{
-    PyFrozenSet_New, PySet_Add, PySet_Clear, PySet_Contains, PySet_Discard, PySet_New,
-    PySet_Pop, PySet_Size, _PySet_NextEntry,
+    _PySet_NextEntry, PyFrozenSet_New, PySet_Add, PySet_Clear, PySet_Contains, PySet_Discard,
+    PySet_New, PySet_Pop, PySet_Size,
 };
 use capi::tuple::{
-    PyStructSequence_New, PyStructSequence_NewType, PyStructSequence_SetItem, PyTuple_GetItem,
-    PyTuple_GetSlice, PyTuple_New, PyTuple_SetItem, _PyTuple_Resize,
+    _PyTuple_Resize, PyStructSequence_New, PyStructSequence_NewType, PyStructSequence_SetItem,
+    PyTuple_GetItem, PyTuple_GetSlice, PyTuple_New, PyTuple_SetItem,
 };
 use capi::{mirror, refcnt};
 use objects::string::{self, Str};
@@ -129,9 +129,18 @@ fn tuples_and_struct_sequences_follow_cpython() {
         refcnt::decref(l);
 
         let mut fields = [
-            PyStructSequence_Field { name: c"x".as_ptr(), doc: null_mut() },
-            PyStructSequence_Field { name: c"y".as_ptr(), doc: c"why".as_ptr() },
-            PyStructSequence_Field { name: null_mut(), doc: null_mut() },
+            PyStructSequence_Field {
+                name: c"x".as_ptr(),
+                doc: null_mut(),
+            },
+            PyStructSequence_Field {
+                name: c"y".as_ptr(),
+                doc: c"why".as_ptr(),
+            },
+            PyStructSequence_Field {
+                name: null_mut(),
+                doc: null_mut(),
+            },
         ];
         let mut desc = PyStructSequence_Desc {
             name: c"w11.Point".as_ptr(),
@@ -179,7 +188,10 @@ fn lists_follow_cpython() {
         assert!(PyList_GetItem(l, 5).is_null());
         assert_eq!(take_message(rt), "IndexError: list index out of range");
         assert_eq!(PyList_SetItem(l, 5, int(rt, 9)), -1);
-        assert_eq!(take_message(rt), "IndexError: list assignment index out of range");
+        assert_eq!(
+            take_message(rt),
+            "IndexError: list assignment index out of range"
+        );
         assert_eq!(PyList_SetItem(l, 0, int(rt, 9)), 0);
         assert_eq!(repr_of(rt, PyList_GetItemRef(l, 0)), "9");
         let t = PyTuple_New(0);
@@ -226,7 +238,10 @@ fn dicts_follow_cpython() {
         refcnt::decref(one);
         refcnt::decref(two);
         assert_eq!(PyDict_Size(d), 2);
-        assert_eq!(repr_borrowed(rt, PyDict_GetItemString(d, c"b".as_ptr())), "2");
+        assert_eq!(
+            repr_borrowed(rt, PyDict_GetItemString(d, c"b".as_ptr())),
+            "2"
+        );
 
         let mut pos: Py_ssize_t = 0;
         let mut key = null_mut();
@@ -237,7 +252,10 @@ fn dicts_follow_cpython() {
         }
         assert_eq!(
             seen,
-            [(1, "'a'".to_owned(), "1".to_owned()), (2, "'b'".to_owned(), "2".to_owned())]
+            [
+                (1, "'a'".to_owned(), "1".to_owned()),
+                (2, "'b'".to_owned(), "2".to_owned())
+            ]
         );
 
         let missing = text(rt, "zz");
@@ -248,7 +266,10 @@ fn dicts_follow_cpython() {
         assert_eq!(take_message(rt), "KeyError: 'zz'");
         let unhashable = PyList_New(0);
         assert!(PyDict_GetItem(d, unhashable).is_null());
-        assert!(!rt.is_pending(), "PyDict_GetItem reports errors as unraisable");
+        assert!(
+            !rt.is_pending(),
+            "PyDict_GetItem reports errors as unraisable"
+        );
         assert_eq!(PyDict_Contains(unhashable, unhashable), -1);
         assert_eq!(
             take_message(rt),
@@ -346,9 +367,15 @@ fn sets_and_cells_follow_cpython() {
         let mut pos: Py_ssize_t = 0;
         let mut key = null_mut();
         let mut hash: Py_hash_t = 0;
-        assert_eq!(_PySet_NextEntry(frozen, &raw mut pos, &raw mut key, &raw mut hash), 1);
+        assert_eq!(
+            _PySet_NextEntry(frozen, &raw mut pos, &raw mut key, &raw mut hash),
+            1
+        );
         assert_eq!((repr_borrowed(rt, key), hash), ("5".to_owned(), 5));
-        assert_eq!(_PySet_NextEntry(frozen, &raw mut pos, &raw mut key, &raw mut hash), 0);
+        assert_eq!(
+            _PySet_NextEntry(frozen, &raw mut pos, &raw mut key, &raw mut hash),
+            0
+        );
         for op in [s, one, two, unhashable, frozen, five] {
             refcnt::decref(op);
         }
@@ -404,7 +431,10 @@ fn borrowed_container_items_survive_gc_stress() {
         let mut pos: Py_ssize_t = 0;
         let mut key = null_mut();
         let mut value = null_mut();
-        assert_eq!(PyDict_Next(mapping, &raw mut pos, &raw mut key, &raw mut value), 1);
+        assert_eq!(
+            PyDict_Next(mapping, &raw mut pos, &raw mut key, &raw mut value),
+            1
+        );
         let cell = PyCell_New(item);
         let content = _PyX2_CellGet(cell);
         for _ in 0..64 {

@@ -7,13 +7,15 @@
 //! ([`c_text`], [`type_full_name`]) give the other W8 files CPython's `%.Ns` truncation and
 //! `%T` names for their own messages.
 
-use core::ffi::{CStr, VaList, c_char, c_int, c_long, c_longlong, c_uint, c_ulong, c_ulonglong, c_void};
+use core::ffi::{
+    CStr, VaList, c_char, c_int, c_long, c_longlong, c_uint, c_ulong, c_ulonglong, c_void,
+};
 use core::ptr::null_mut;
 
 use abi::Value;
 use objects::{Exc, Gc, PyResult, Rt, attribute, bytes, intern, repr, string};
 
-use crate::ffi::{PyObject, PyTypeObject, Py_TPFLAGS_HEAPTYPE, Py_TPFLAGS_TYPE_SUBCLASS};
+use crate::ffi::{Py_TPFLAGS_HEAPTYPE, Py_TPFLAGS_TYPE_SUBCLASS, PyObject, PyTypeObject};
 use crate::mirror;
 
 /// Highest code point (`MAX_UNICODE`).
@@ -86,7 +88,9 @@ pub(crate) unsafe fn c_text(ptr: *const c_char, precision: Option<usize>) -> Str
     let data = unsafe { c_bytes(ptr) };
     let mut points = Vec::with_capacity(data.len());
     match precision {
-        Some(limit) if data.len() >= limit => decode_utf8_replace(&data[..limit], true, &mut points),
+        Some(limit) if data.len() >= limit => {
+            decode_utf8_replace(&data[..limit], true, &mut points);
+        }
         _ => decode_utf8_replace(data, false, &mut points),
     }
     points
@@ -101,7 +105,11 @@ pub(crate) unsafe fn c_text(ptr: *const c_char, precision: Option<usize>) -> Str
 ///
 /// # Safety
 /// After [`crate::init`]; `tp` is a valid type object.
-pub(crate) unsafe fn type_full_name(rt: &mut Rt, tp: *mut PyTypeObject, sep: char) -> PyResult<Vec<u32>> {
+pub(crate) unsafe fn type_full_name(
+    rt: &mut Rt,
+    tp: *mut PyTypeObject,
+    sep: char,
+) -> PyResult<Vec<u32>> {
     // SAFETY: valid type object (caller contract).
     let (flags, name) = unsafe { ((*tp).tp_flags, (*tp).tp_name) };
     if flags & Py_TPFLAGS_HEAPTYPE == 0 {
@@ -127,7 +135,10 @@ pub(crate) unsafe fn type_full_name(rt: &mut Rt, tp: *mut PyTypeObject, sep: cha
     let Some(qualname) = Gc::<string::Str>::downcast(qualname) else {
         return Err(rt.raise(
             Exc::TypeError,
-            format_args!("type.__qualname__ must be a str, not {}", rt.type_name(qualname)),
+            format_args!(
+                "type.__qualname__ must be a str, not {}",
+                rt.type_name(qualname)
+            ),
         ));
     };
     points.extend(string::code_points(qualname));
@@ -155,7 +166,11 @@ fn write_str(out: &mut Vec<u32>, text: &[u32], width: isize, precision: isize, f
         out.extend_from_slice(text);
         return;
     }
-    let length = if precision == -1 { full } else { precision.clamp(0, full) };
+    let length = if precision == -1 {
+        full
+    } else {
+        precision.clamp(0, full)
+    };
     let fill = (width - length).max(0) as usize;
     if fill > 0 && flags & F_LJUST == 0 {
         out.extend(core::iter::repeat_n(u32::from(b' '), fill));
@@ -174,7 +189,11 @@ fn write_utf8(out: &mut Vec<u32>, data: &[u8], width: isize, precision: isize, f
     } else {
         let limit = usize::try_from(precision).unwrap_or(0);
         let length = data.len().min(limit);
-        decode_utf8_replace(&data[..length], length == limit && precision >= 0, &mut points);
+        decode_utf8_replace(
+            &data[..length],
+            length == limit && precision >= 0,
+            &mut points,
+        );
     }
     write_str(out, &points, width, -1, flags);
 }
@@ -258,7 +277,11 @@ unsafe fn integer_text(args: &mut VaList<'_>, sizemod: SizeMod, conversion: u8) 
         b'X' => format!("{magnitude:X}"),
         _ => format!("{magnitude}"),
     };
-    if negative { format!("-{digits}") } else { digits }
+    if negative {
+        format!("-{digits}")
+    } else {
+        digits
+    }
 }
 
 /// Writes one `%` conversion starting at `cursor.at` (the `%`); advances past it.
@@ -498,7 +521,11 @@ unsafe fn format_arg(
 /// # Safety
 /// After [`crate::init`]; `format` is a valid NUL-terminated string and `args` holds the
 /// arguments its conversions name, with the C types CPython documents.
-pub(crate) unsafe fn format_v(rt: &mut Rt, format: *const c_char, mut args: VaList<'_>) -> PyResult<Value> {
+pub(crate) unsafe fn format_v(
+    rt: &mut Rt,
+    format: *const c_char,
+    mut args: VaList<'_>,
+) -> PyResult<Value> {
     // SAFETY: valid NUL-terminated format (caller contract).
     let bytes = unsafe { c_bytes(format) };
     if let Some(&byte) = bytes.iter().find(|&&byte| byte > 127) {
@@ -533,7 +560,10 @@ pub(crate) unsafe fn format_v(rt: &mut Rt, format: *const c_char, mut args: VaLi
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyUnicode_FromFormatV(format: *const c_char, vargs: VaList<'_>) -> *mut PyObject {
+pub unsafe extern "C" fn PyUnicode_FromFormatV(
+    format: *const c_char,
+    vargs: VaList<'_>,
+) -> *mut PyObject {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     if format.is_null() {
@@ -561,7 +591,11 @@ pub unsafe extern "C" fn PyUnicode_FromFormat(format: *const c_char, args: ...) 
 ///
 /// # Safety
 /// `format` is a valid NUL-terminated string and `args` matches its conversions.
-unsafe fn bytes_format(rt: &mut Rt, format: *const c_char, mut args: VaList<'_>) -> PyResult<Vec<u8>> {
+unsafe fn bytes_format(
+    rt: &mut Rt,
+    format: *const c_char,
+    mut args: VaList<'_>,
+) -> PyResult<Vec<u8>> {
     // SAFETY: valid format (caller contract).
     let bytes = unsafe { c_bytes(format) };
     let mut out = Vec::with_capacity(bytes.len());
@@ -582,7 +616,9 @@ unsafe fn bytes_format(rt: &mut Rt, format: *const c_char, mut args: VaList<'_>)
         if peek(at) == b'.' {
             at += 1;
             while peek(at).is_ascii_digit() {
-                precision = precision.wrapping_mul(10).wrapping_add(usize::from(peek(at) - b'0'));
+                precision = precision
+                    .wrapping_mul(10)
+                    .wrapping_add(usize::from(peek(at) - b'0'));
                 at += 1;
             }
         }
@@ -603,55 +639,59 @@ unsafe fn bytes_format(rt: &mut Rt, format: *const c_char, mut args: VaList<'_>)
         // reads only the strings the caller passed (caller contract).
         unsafe {
             match peek(at) {
-            b'c' => {
-                let value = args.next_arg::<c_int>();
-                let Ok(byte) = u8::try_from(value) else {
-                    return Err(rt.raise(
-                        Exc::OverflowError,
-                        "PyBytes_FromFormatV(): %c format expects an integer in range [0; 255]",
-                    ));
-                };
-                out.push(byte);
+                b'c' => {
+                    let value = args.next_arg::<c_int>();
+                    let Ok(byte) = u8::try_from(value) else {
+                        return Err(rt.raise(
+                            Exc::OverflowError,
+                            "PyBytes_FromFormatV(): %c format expects an integer in range [0; 255]",
+                        ));
+                    };
+                    out.push(byte);
+                }
+                b'd' => {
+                    let text = if long_flag || size_flag {
+                        args.next_arg::<c_long>().to_string()
+                    } else {
+                        args.next_arg::<c_int>().to_string()
+                    };
+                    out.extend_from_slice(text.as_bytes());
+                }
+                b'u' => {
+                    let text = if long_flag || size_flag {
+                        args.next_arg::<c_ulong>().to_string()
+                    } else {
+                        args.next_arg::<c_uint>().to_string()
+                    };
+                    out.extend_from_slice(text.as_bytes());
+                }
+                b'i' => {
+                    let text = args.next_arg::<c_int>().to_string();
+                    out.extend_from_slice(text.as_bytes());
+                }
+                b'x' => {
+                    let text = format!("{:x}", args.next_arg::<c_uint>());
+                    out.extend_from_slice(text.as_bytes());
+                }
+                b's' => {
+                    let data = c_bytes(args.next_arg::<*const c_char>());
+                    let length = if precision == 0 {
+                        data.len()
+                    } else {
+                        data.len().min(precision)
+                    };
+                    out.extend_from_slice(&data[..length]);
+                }
+                b'p' => {
+                    let pointer = args.next_arg::<*const c_void>();
+                    out.extend_from_slice(pointer_text(pointer).as_bytes());
+                }
+                b'%' => out.push(b'%'),
+                _ => {
+                    out.extend_from_slice(&bytes[start..]);
+                    return Ok(out);
+                }
             }
-            b'd' => {
-                let text = if long_flag || size_flag {
-                    args.next_arg::<c_long>().to_string()
-                } else {
-                    args.next_arg::<c_int>().to_string()
-                };
-                out.extend_from_slice(text.as_bytes());
-            }
-            b'u' => {
-                let text = if long_flag || size_flag {
-                    args.next_arg::<c_ulong>().to_string()
-                } else {
-                    args.next_arg::<c_uint>().to_string()
-                };
-                out.extend_from_slice(text.as_bytes());
-            }
-            b'i' => {
-                let text = args.next_arg::<c_int>().to_string();
-                out.extend_from_slice(text.as_bytes());
-            }
-            b'x' => {
-                let text = format!("{:x}", args.next_arg::<c_uint>());
-                out.extend_from_slice(text.as_bytes());
-            }
-            b's' => {
-                let data = c_bytes(args.next_arg::<*const c_char>());
-                let length = if precision == 0 { data.len() } else { data.len().min(precision) };
-                out.extend_from_slice(&data[..length]);
-            }
-            b'p' => {
-                let pointer = args.next_arg::<*const c_void>();
-                out.extend_from_slice(pointer_text(pointer).as_bytes());
-            }
-            b'%' => out.push(b'%'),
-            _ => {
-                out.extend_from_slice(&bytes[start..]);
-                return Ok(out);
-            }
-        }
         }
         at += 1;
     }
@@ -664,7 +704,10 @@ unsafe fn bytes_format(rt: &mut Rt, format: *const c_char, mut args: VaList<'_>)
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyBytes_FromFormatV(format: *const c_char, vargs: VaList<'_>) -> *mut PyObject {
+pub unsafe extern "C" fn PyBytes_FromFormatV(
+    format: *const c_char,
+    vargs: VaList<'_>,
+) -> *mut PyObject {
     // SAFETY: exported functions run on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     if format.is_null() {
@@ -672,7 +715,8 @@ pub unsafe extern "C" fn PyBytes_FromFormatV(format: *const c_char, vargs: VaLis
         return null_mut();
     }
     // SAFETY: valid format and matching arguments (C caller contract).
-    let result = unsafe { bytes_format(rt, format, vargs) }.and_then(|data| bytes::from_bytes(rt, &data));
+    let result =
+        unsafe { bytes_format(rt, format, vargs) }.and_then(|data| bytes::from_bytes(rt, &data));
     // SAFETY: after init.
     unsafe { mirror::ret(rt, result) }
 }
@@ -691,7 +735,12 @@ pub unsafe extern "C" fn PyBytes_FromFormat(format: *const c_char, args: ...) ->
 // SAFETY: the C library's `vsnprintf`; callers pass a writable buffer of `size` bytes, a
 // valid format and a `va_list` matching it (`VaList` is ABI-compatible with `va_list`).
 unsafe extern "C" {
-    fn vsnprintf(buffer: *mut c_char, size: usize, format: *const c_char, args: VaList<'_>) -> c_int;
+    fn vsnprintf(
+        buffer: *mut c_char,
+        size: usize,
+        format: *const c_char,
+        args: VaList<'_>,
+    ) -> c_int;
 }
 
 /// `PyOS_vsnprintf`: the C library's `vsnprintf`, always NUL-terminating `str`; -666 when
@@ -727,7 +776,12 @@ pub unsafe extern "C" fn PyOS_vsnprintf(
 /// C API contract: call on the interpreter thread after initialization, with
 /// arguments that are NULL or valid as CPython documents for this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyOS_snprintf(buffer: *mut c_char, size: usize, format: *const c_char, args: ...) -> c_int {
+pub unsafe extern "C" fn PyOS_snprintf(
+    buffer: *mut c_char,
+    size: usize,
+    format: *const c_char,
+    args: ...
+) -> c_int {
     // SAFETY: forwarded C caller contract.
     unsafe { PyOS_vsnprintf(buffer, size, format, args) }
 }

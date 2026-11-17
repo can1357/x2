@@ -12,21 +12,21 @@ use core::mem::offset_of;
 use core::ptr::null_mut;
 
 use crate::ffi::{
-    PyAsyncMethods, PyBufferProcs, PyMappingMethods, PyNumberMethods, PySequenceMethods,
-    PyTypeObject, Py_LE, Py_LT, Py_EQ, Py_NE, Py_GT, Py_GE, Py_am_aiter, Py_am_anext,
-    Py_am_await, Py_bf_getbuffer, Py_bf_releasebuffer, Py_mp_ass_subscript, Py_mp_length,
-    Py_mp_subscript, Py_nb_absolute, Py_nb_add, Py_nb_and, Py_nb_bool, Py_nb_divmod,
-    Py_nb_float, Py_nb_floor_divide, Py_nb_index, Py_nb_inplace_add, Py_nb_inplace_and,
+    Py_EQ, Py_GE, Py_GT, Py_LE, Py_LT, Py_NE, Py_am_aiter, Py_am_anext, Py_am_await,
+    Py_bf_getbuffer, Py_bf_releasebuffer, Py_mp_ass_subscript, Py_mp_length, Py_mp_subscript,
+    Py_nb_absolute, Py_nb_add, Py_nb_and, Py_nb_bool, Py_nb_divmod, Py_nb_float,
+    Py_nb_floor_divide, Py_nb_index, Py_nb_inplace_add, Py_nb_inplace_and,
     Py_nb_inplace_floor_divide, Py_nb_inplace_lshift, Py_nb_inplace_matrix_multiply,
     Py_nb_inplace_multiply, Py_nb_inplace_or, Py_nb_inplace_power, Py_nb_inplace_remainder,
     Py_nb_inplace_rshift, Py_nb_inplace_subtract, Py_nb_inplace_true_divide, Py_nb_inplace_xor,
-    Py_nb_int, Py_nb_invert, Py_nb_lshift, Py_nb_matrix_multiply, Py_nb_multiply,
-    Py_nb_negative, Py_nb_or, Py_nb_positive, Py_nb_power, Py_nb_remainder, Py_nb_rshift,
-    Py_nb_subtract, Py_nb_true_divide, Py_nb_xor, Py_sq_ass_item, Py_sq_concat, Py_sq_contains,
-    Py_sq_inplace_concat, Py_sq_inplace_repeat, Py_sq_item, Py_sq_length, Py_sq_repeat,
-    Py_tp_call, Py_tp_descr_get, Py_tp_descr_set, Py_tp_finalize, Py_tp_getattr,
-    Py_tp_getattro, Py_tp_hash, Py_tp_init, Py_tp_iter, Py_tp_iternext, Py_tp_new, Py_tp_repr,
-    Py_tp_richcompare, Py_tp_setattr, Py_tp_setattro, Py_tp_str,
+    Py_nb_int, Py_nb_invert, Py_nb_lshift, Py_nb_matrix_multiply, Py_nb_multiply, Py_nb_negative,
+    Py_nb_or, Py_nb_positive, Py_nb_power, Py_nb_remainder, Py_nb_rshift, Py_nb_subtract,
+    Py_nb_true_divide, Py_nb_xor, Py_sq_ass_item, Py_sq_concat, Py_sq_contains,
+    Py_sq_inplace_concat, Py_sq_inplace_repeat, Py_sq_item, Py_sq_length, Py_sq_repeat, Py_tp_call,
+    Py_tp_descr_get, Py_tp_descr_set, Py_tp_finalize, Py_tp_getattr, Py_tp_getattro, Py_tp_hash,
+    Py_tp_init, Py_tp_iter, Py_tp_iternext, Py_tp_new, Py_tp_repr, Py_tp_richcompare,
+    Py_tp_setattr, Py_tp_setattro, Py_tp_str, PyAsyncMethods, PyBufferProcs, PyMappingMethods,
+    PyNumberMethods, PySequenceMethods, PyTypeObject,
 };
 
 /// The struct that holds a slot's function pointer.
@@ -269,17 +269,50 @@ macro_rules! cmpslot {
             tp!(tp_richcompare),
             Py_tp_richcompare,
             WrapperKind::RichCompare($op),
-            concat!($name, "($self, value, /)\n--\n\nReturn self", $sym, "value."),
+            concat!(
+                $name,
+                "($self, value, /)\n--\n\nReturn self",
+                $sym,
+                "value."
+            ),
         )
     };
 }
 
 /// The slot table, in CPython 3.15.2 `slotdefs` order.
 pub static SLOTDEFS: &[SlotDef] = &[
-    def("__getattribute__", SlotSuite::Type, tp!(tp_getattr), Py_tp_getattr, WrapperKind::None, ""),
-    def("__getattr__", SlotSuite::Type, tp!(tp_getattr), Py_tp_getattr, WrapperKind::None, ""),
-    def("__setattr__", SlotSuite::Type, tp!(tp_setattr), Py_tp_setattr, WrapperKind::None, ""),
-    def("__delattr__", SlotSuite::Type, tp!(tp_setattr), Py_tp_setattr, WrapperKind::None, ""),
+    def(
+        "__getattribute__",
+        SlotSuite::Type,
+        tp!(tp_getattr),
+        Py_tp_getattr,
+        WrapperKind::None,
+        "",
+    ),
+    def(
+        "__getattr__",
+        SlotSuite::Type,
+        tp!(tp_getattr),
+        Py_tp_getattr,
+        WrapperKind::None,
+        "",
+    ),
+    def(
+        "__setattr__",
+        SlotSuite::Type,
+        tp!(tp_setattr),
+        Py_tp_setattr,
+        WrapperKind::None,
+        "",
+    ),
+    def(
+        "__delattr__",
+        SlotSuite::Type,
+        tp!(tp_setattr),
+        Py_tp_setattr,
+        WrapperKind::None,
+        "",
+    ),
     def(
         "__repr__",
         SlotSuite::Type,
@@ -494,11 +527,41 @@ pub static SLOTDEFS: &[SlotDef] = &[
         WrapperKind::TernaryRight,
         "__rpow__($self, value, mod=None, /)\n--\n\nReturn pow(value, self, mod).",
     ),
-    unslot!("__neg__", nb_negative, Py_nb_negative, WrapperKind::Unary, "-self"),
-    unslot!("__pos__", nb_positive, Py_nb_positive, WrapperKind::Unary, "+self"),
-    unslot!("__abs__", nb_absolute, Py_nb_absolute, WrapperKind::Unary, "abs(self)"),
-    unslot!("__bool__", nb_bool, Py_nb_bool, WrapperKind::InquiryPred, "True if self else False"),
-    unslot!("__invert__", nb_invert, Py_nb_invert, WrapperKind::Unary, "~self"),
+    unslot!(
+        "__neg__",
+        nb_negative,
+        Py_nb_negative,
+        WrapperKind::Unary,
+        "-self"
+    ),
+    unslot!(
+        "__pos__",
+        nb_positive,
+        Py_nb_positive,
+        WrapperKind::Unary,
+        "+self"
+    ),
+    unslot!(
+        "__abs__",
+        nb_absolute,
+        Py_nb_absolute,
+        WrapperKind::Unary,
+        "abs(self)"
+    ),
+    unslot!(
+        "__bool__",
+        nb_bool,
+        Py_nb_bool,
+        WrapperKind::InquiryPred,
+        "True if self else False"
+    ),
+    unslot!(
+        "__invert__",
+        nb_invert,
+        Py_nb_invert,
+        WrapperKind::Unary,
+        "~self"
+    ),
     binslot!("__lshift__", nb_lshift, Py_nb_lshift, "<<"),
     rbinslot!("__rlshift__", nb_lshift, Py_nb_lshift, "<<"),
     binslot!("__rshift__", nb_rshift, Py_nb_rshift, ">>"),
@@ -509,18 +572,90 @@ pub static SLOTDEFS: &[SlotDef] = &[
     rbinslot!("__rxor__", nb_xor, Py_nb_xor, "^"),
     binslot!("__or__", nb_or, Py_nb_or, "|"),
     rbinslot!("__ror__", nb_or, Py_nb_or, "|"),
-    unslot!("__int__", nb_int, Py_nb_int, WrapperKind::Unary, "int(self)"),
-    unslot!("__float__", nb_float, Py_nb_float, WrapperKind::Unary, "float(self)"),
-    ibslot!("__iadd__", nb_inplace_add, Py_nb_inplace_add, WrapperKind::Binary, "+="),
-    ibslot!("__isub__", nb_inplace_subtract, Py_nb_inplace_subtract, WrapperKind::Binary, "-="),
-    ibslot!("__imul__", nb_inplace_multiply, Py_nb_inplace_multiply, WrapperKind::Binary, "*="),
-    ibslot!("__imod__", nb_inplace_remainder, Py_nb_inplace_remainder, WrapperKind::Binary, "%="),
-    ibslot!("__ipow__", nb_inplace_power, Py_nb_inplace_power, WrapperKind::Ternary, "**="),
-    ibslot!("__ilshift__", nb_inplace_lshift, Py_nb_inplace_lshift, WrapperKind::Binary, "<<="),
-    ibslot!("__irshift__", nb_inplace_rshift, Py_nb_inplace_rshift, WrapperKind::Binary, ">>="),
-    ibslot!("__iand__", nb_inplace_and, Py_nb_inplace_and, WrapperKind::Binary, "&="),
-    ibslot!("__ixor__", nb_inplace_xor, Py_nb_inplace_xor, WrapperKind::Binary, "^="),
-    ibslot!("__ior__", nb_inplace_or, Py_nb_inplace_or, WrapperKind::Binary, "|="),
+    unslot!(
+        "__int__",
+        nb_int,
+        Py_nb_int,
+        WrapperKind::Unary,
+        "int(self)"
+    ),
+    unslot!(
+        "__float__",
+        nb_float,
+        Py_nb_float,
+        WrapperKind::Unary,
+        "float(self)"
+    ),
+    ibslot!(
+        "__iadd__",
+        nb_inplace_add,
+        Py_nb_inplace_add,
+        WrapperKind::Binary,
+        "+="
+    ),
+    ibslot!(
+        "__isub__",
+        nb_inplace_subtract,
+        Py_nb_inplace_subtract,
+        WrapperKind::Binary,
+        "-="
+    ),
+    ibslot!(
+        "__imul__",
+        nb_inplace_multiply,
+        Py_nb_inplace_multiply,
+        WrapperKind::Binary,
+        "*="
+    ),
+    ibslot!(
+        "__imod__",
+        nb_inplace_remainder,
+        Py_nb_inplace_remainder,
+        WrapperKind::Binary,
+        "%="
+    ),
+    ibslot!(
+        "__ipow__",
+        nb_inplace_power,
+        Py_nb_inplace_power,
+        WrapperKind::Ternary,
+        "**="
+    ),
+    ibslot!(
+        "__ilshift__",
+        nb_inplace_lshift,
+        Py_nb_inplace_lshift,
+        WrapperKind::Binary,
+        "<<="
+    ),
+    ibslot!(
+        "__irshift__",
+        nb_inplace_rshift,
+        Py_nb_inplace_rshift,
+        WrapperKind::Binary,
+        ">>="
+    ),
+    ibslot!(
+        "__iand__",
+        nb_inplace_and,
+        Py_nb_inplace_and,
+        WrapperKind::Binary,
+        "&="
+    ),
+    ibslot!(
+        "__ixor__",
+        nb_inplace_xor,
+        Py_nb_inplace_xor,
+        WrapperKind::Binary,
+        "^="
+    ),
+    ibslot!(
+        "__ior__",
+        nb_inplace_or,
+        Py_nb_inplace_or,
+        WrapperKind::Binary,
+        "|="
+    ),
     binslot!("__floordiv__", nb_floor_divide, Py_nb_floor_divide, "//"),
     rbinslot!("__rfloordiv__", nb_floor_divide, Py_nb_floor_divide, "//"),
     binslot!("__truediv__", nb_true_divide, Py_nb_true_divide, "/"),
@@ -548,7 +683,12 @@ pub static SLOTDEFS: &[SlotDef] = &[
         "__index__($self, /)\n--\n\nReturn self converted to an integer, if self is suitable for use as an index into a list.",
     ),
     binslot!("__matmul__", nb_matrix_multiply, Py_nb_matrix_multiply, "@"),
-    rbinslot!("__rmatmul__", nb_matrix_multiply, Py_nb_matrix_multiply, "@"),
+    rbinslot!(
+        "__rmatmul__",
+        nb_matrix_multiply,
+        Py_nb_matrix_multiply,
+        "@"
+    ),
     ibslot!(
         "__imatmul__",
         nb_inplace_matrix_multiply,
@@ -743,7 +883,11 @@ pub fn groups() -> impl Iterator<Item = &'static SlotDef> {
     SLOTDEFS
         .iter()
         .enumerate()
-        .filter(|&(index, slot)| !SLOTDEFS[..index].iter().any(|earlier| earlier.same_slot(slot)))
+        .filter(|&(index, slot)| {
+            !SLOTDEFS[..index]
+                .iter()
+                .any(|earlier| earlier.same_slot(slot))
+        })
         .map(|(_, slot)| slot)
 }
 
@@ -751,7 +895,6 @@ pub fn groups() -> impl Iterator<Item = &'static SlotDef> {
 pub fn group_of(first: &'static SlotDef) -> impl Iterator<Item = &'static SlotDef> {
     SLOTDEFS.iter().filter(move |slot| slot.same_slot(first))
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -763,94 +906,325 @@ mod tests {
     const ALL: &[(&str, &str)] = &[
         ("__repr__", "__repr__($self, /)\n--\n\nReturn repr(self)."),
         ("__hash__", "__hash__($self, /)\n--\n\nReturn hash(self)."),
-        ("__call__", "__call__($self, /, *args, **kwargs)\n--\n\nCall self as a function."),
+        (
+            "__call__",
+            "__call__($self, /, *args, **kwargs)\n--\n\nCall self as a function.",
+        ),
         ("__str__", "__str__($self, /)\n--\n\nReturn str(self)."),
-        ("__getattribute__", "__getattribute__($self, name, /)\n--\n\nReturn getattr(self, name)."),
-        ("__setattr__", "__setattr__($self, name, value, /)\n--\n\nImplement setattr(self, name, value)."),
-        ("__delattr__", "__delattr__($self, name, /)\n--\n\nImplement delattr(self, name)."),
-        ("__lt__", "__lt__($self, value, /)\n--\n\nReturn self<value."),
-        ("__le__", "__le__($self, value, /)\n--\n\nReturn self<=value."),
-        ("__eq__", "__eq__($self, value, /)\n--\n\nReturn self==value."),
-        ("__ne__", "__ne__($self, value, /)\n--\n\nReturn self!=value."),
-        ("__gt__", "__gt__($self, value, /)\n--\n\nReturn self>value."),
-        ("__ge__", "__ge__($self, value, /)\n--\n\nReturn self>=value."),
-        ("__iter__", "__iter__($self, /)\n--\n\nImplement iter(self)."),
-        ("__next__", "__next__($self, /)\n--\n\nImplement next(self)."),
-        ("__get__", "__get__($self, instance, owner=None, /)\n--\n\nReturn an attribute of instance, which is of type owner."),
-        ("__set__", "__set__($self, instance, value, /)\n--\n\nSet an attribute of instance to value."),
-        ("__delete__", "__delete__($self, instance, /)\n--\n\nDelete an attribute of instance."),
-        ("__init__", "__init__($self, /, *args, **kwargs)\n--\n\nInitialize self.  See help(type(self)) for accurate signature."),
-        ("__del__", "__del__($self, /)\n--\n\nCalled when the instance is about to be destroyed."),
-        ("__buffer__", "__buffer__($self, flags, /)\n--\n\nReturn a buffer object that exposes the underlying memory of the object."),
-        ("__release_buffer__", "__release_buffer__($self, buffer, /)\n--\n\nRelease the buffer object that exposes the underlying memory of the object."),
-        ("__await__", "__await__($self, /)\n--\n\nReturn an iterator to be used in await expression."),
-        ("__aiter__", "__aiter__($self, /)\n--\n\nReturn an awaitable, that resolves in asynchronous iterator."),
-        ("__anext__", "__anext__($self, /)\n--\n\nReturn a value or raise StopAsyncIteration."),
-        ("__add__", "__add__($self, value, /)\n--\n\nReturn self+value."),
-        ("__radd__", "__radd__($self, value, /)\n--\n\nReturn value+self."),
-        ("__sub__", "__sub__($self, value, /)\n--\n\nReturn self-value."),
-        ("__rsub__", "__rsub__($self, value, /)\n--\n\nReturn value-self."),
-        ("__mul__", "__mul__($self, value, /)\n--\n\nReturn self*value."),
-        ("__rmul__", "__rmul__($self, value, /)\n--\n\nReturn value*self."),
-        ("__mod__", "__mod__($self, value, /)\n--\n\nReturn self%value."),
-        ("__rmod__", "__rmod__($self, value, /)\n--\n\nReturn value%self."),
-        ("__divmod__", "__divmod__($self, value, /)\n--\n\nReturn divmod(self, value)."),
-        ("__rdivmod__", "__rdivmod__($self, value, /)\n--\n\nReturn divmod(value, self)."),
-        ("__pow__", "__pow__($self, value, mod=None, /)\n--\n\nReturn pow(self, value, mod)."),
-        ("__rpow__", "__rpow__($self, value, mod=None, /)\n--\n\nReturn pow(value, self, mod)."),
+        (
+            "__getattribute__",
+            "__getattribute__($self, name, /)\n--\n\nReturn getattr(self, name).",
+        ),
+        (
+            "__setattr__",
+            "__setattr__($self, name, value, /)\n--\n\nImplement setattr(self, name, value).",
+        ),
+        (
+            "__delattr__",
+            "__delattr__($self, name, /)\n--\n\nImplement delattr(self, name).",
+        ),
+        (
+            "__lt__",
+            "__lt__($self, value, /)\n--\n\nReturn self<value.",
+        ),
+        (
+            "__le__",
+            "__le__($self, value, /)\n--\n\nReturn self<=value.",
+        ),
+        (
+            "__eq__",
+            "__eq__($self, value, /)\n--\n\nReturn self==value.",
+        ),
+        (
+            "__ne__",
+            "__ne__($self, value, /)\n--\n\nReturn self!=value.",
+        ),
+        (
+            "__gt__",
+            "__gt__($self, value, /)\n--\n\nReturn self>value.",
+        ),
+        (
+            "__ge__",
+            "__ge__($self, value, /)\n--\n\nReturn self>=value.",
+        ),
+        (
+            "__iter__",
+            "__iter__($self, /)\n--\n\nImplement iter(self).",
+        ),
+        (
+            "__next__",
+            "__next__($self, /)\n--\n\nImplement next(self).",
+        ),
+        (
+            "__get__",
+            "__get__($self, instance, owner=None, /)\n--\n\nReturn an attribute of instance, which is of type owner.",
+        ),
+        (
+            "__set__",
+            "__set__($self, instance, value, /)\n--\n\nSet an attribute of instance to value.",
+        ),
+        (
+            "__delete__",
+            "__delete__($self, instance, /)\n--\n\nDelete an attribute of instance.",
+        ),
+        (
+            "__init__",
+            "__init__($self, /, *args, **kwargs)\n--\n\nInitialize self.  See help(type(self)) for accurate signature.",
+        ),
+        (
+            "__del__",
+            "__del__($self, /)\n--\n\nCalled when the instance is about to be destroyed.",
+        ),
+        (
+            "__buffer__",
+            "__buffer__($self, flags, /)\n--\n\nReturn a buffer object that exposes the underlying memory of the object.",
+        ),
+        (
+            "__release_buffer__",
+            "__release_buffer__($self, buffer, /)\n--\n\nRelease the buffer object that exposes the underlying memory of the object.",
+        ),
+        (
+            "__await__",
+            "__await__($self, /)\n--\n\nReturn an iterator to be used in await expression.",
+        ),
+        (
+            "__aiter__",
+            "__aiter__($self, /)\n--\n\nReturn an awaitable, that resolves in asynchronous iterator.",
+        ),
+        (
+            "__anext__",
+            "__anext__($self, /)\n--\n\nReturn a value or raise StopAsyncIteration.",
+        ),
+        (
+            "__add__",
+            "__add__($self, value, /)\n--\n\nReturn self+value.",
+        ),
+        (
+            "__radd__",
+            "__radd__($self, value, /)\n--\n\nReturn value+self.",
+        ),
+        (
+            "__sub__",
+            "__sub__($self, value, /)\n--\n\nReturn self-value.",
+        ),
+        (
+            "__rsub__",
+            "__rsub__($self, value, /)\n--\n\nReturn value-self.",
+        ),
+        (
+            "__mul__",
+            "__mul__($self, value, /)\n--\n\nReturn self*value.",
+        ),
+        (
+            "__rmul__",
+            "__rmul__($self, value, /)\n--\n\nReturn value*self.",
+        ),
+        (
+            "__mod__",
+            "__mod__($self, value, /)\n--\n\nReturn self%value.",
+        ),
+        (
+            "__rmod__",
+            "__rmod__($self, value, /)\n--\n\nReturn value%self.",
+        ),
+        (
+            "__divmod__",
+            "__divmod__($self, value, /)\n--\n\nReturn divmod(self, value).",
+        ),
+        (
+            "__rdivmod__",
+            "__rdivmod__($self, value, /)\n--\n\nReturn divmod(value, self).",
+        ),
+        (
+            "__pow__",
+            "__pow__($self, value, mod=None, /)\n--\n\nReturn pow(self, value, mod).",
+        ),
+        (
+            "__rpow__",
+            "__rpow__($self, value, mod=None, /)\n--\n\nReturn pow(value, self, mod).",
+        ),
         ("__neg__", "__neg__($self, /)\n--\n\n-self"),
         ("__pos__", "__pos__($self, /)\n--\n\n+self"),
         ("__abs__", "__abs__($self, /)\n--\n\nabs(self)"),
-        ("__bool__", "__bool__($self, /)\n--\n\nTrue if self else False"),
+        (
+            "__bool__",
+            "__bool__($self, /)\n--\n\nTrue if self else False",
+        ),
         ("__invert__", "__invert__($self, /)\n--\n\n~self"),
-        ("__lshift__", "__lshift__($self, value, /)\n--\n\nReturn self<<value."),
-        ("__rlshift__", "__rlshift__($self, value, /)\n--\n\nReturn value<<self."),
-        ("__rshift__", "__rshift__($self, value, /)\n--\n\nReturn self>>value."),
-        ("__rrshift__", "__rrshift__($self, value, /)\n--\n\nReturn value>>self."),
-        ("__and__", "__and__($self, value, /)\n--\n\nReturn self&value."),
-        ("__rand__", "__rand__($self, value, /)\n--\n\nReturn value&self."),
-        ("__xor__", "__xor__($self, value, /)\n--\n\nReturn self^value."),
-        ("__rxor__", "__rxor__($self, value, /)\n--\n\nReturn value^self."),
-        ("__or__", "__or__($self, value, /)\n--\n\nReturn self|value."),
-        ("__ror__", "__ror__($self, value, /)\n--\n\nReturn value|self."),
+        (
+            "__lshift__",
+            "__lshift__($self, value, /)\n--\n\nReturn self<<value.",
+        ),
+        (
+            "__rlshift__",
+            "__rlshift__($self, value, /)\n--\n\nReturn value<<self.",
+        ),
+        (
+            "__rshift__",
+            "__rshift__($self, value, /)\n--\n\nReturn self>>value.",
+        ),
+        (
+            "__rrshift__",
+            "__rrshift__($self, value, /)\n--\n\nReturn value>>self.",
+        ),
+        (
+            "__and__",
+            "__and__($self, value, /)\n--\n\nReturn self&value.",
+        ),
+        (
+            "__rand__",
+            "__rand__($self, value, /)\n--\n\nReturn value&self.",
+        ),
+        (
+            "__xor__",
+            "__xor__($self, value, /)\n--\n\nReturn self^value.",
+        ),
+        (
+            "__rxor__",
+            "__rxor__($self, value, /)\n--\n\nReturn value^self.",
+        ),
+        (
+            "__or__",
+            "__or__($self, value, /)\n--\n\nReturn self|value.",
+        ),
+        (
+            "__ror__",
+            "__ror__($self, value, /)\n--\n\nReturn value|self.",
+        ),
         ("__int__", "__int__($self, /)\n--\n\nint(self)"),
         ("__float__", "__float__($self, /)\n--\n\nfloat(self)"),
-        ("__iadd__", "__iadd__($self, value, /)\n--\n\nReturn self+=value."),
-        ("__isub__", "__isub__($self, value, /)\n--\n\nReturn self-=value."),
-        ("__imul__", "__imul__($self, value, /)\n--\n\nReturn self*=value."),
-        ("__imod__", "__imod__($self, value, /)\n--\n\nReturn self%=value."),
-        ("__ipow__", "__ipow__($self, value, /)\n--\n\nReturn self**=value."),
-        ("__ilshift__", "__ilshift__($self, value, /)\n--\n\nReturn self<<=value."),
-        ("__irshift__", "__irshift__($self, value, /)\n--\n\nReturn self>>=value."),
-        ("__iand__", "__iand__($self, value, /)\n--\n\nReturn self&=value."),
-        ("__ixor__", "__ixor__($self, value, /)\n--\n\nReturn self^=value."),
-        ("__ior__", "__ior__($self, value, /)\n--\n\nReturn self|=value."),
-        ("__floordiv__", "__floordiv__($self, value, /)\n--\n\nReturn self//value."),
-        ("__rfloordiv__", "__rfloordiv__($self, value, /)\n--\n\nReturn value//self."),
-        ("__truediv__", "__truediv__($self, value, /)\n--\n\nReturn self/value."),
-        ("__rtruediv__", "__rtruediv__($self, value, /)\n--\n\nReturn value/self."),
-        ("__ifloordiv__", "__ifloordiv__($self, value, /)\n--\n\nReturn self//=value."),
-        ("__itruediv__", "__itruediv__($self, value, /)\n--\n\nReturn self/=value."),
-        ("__index__", "__index__($self, /)\n--\n\nReturn self converted to an integer, if self is suitable for use as an index into a list."),
-        ("__matmul__", "__matmul__($self, value, /)\n--\n\nReturn self@value."),
-        ("__rmatmul__", "__rmatmul__($self, value, /)\n--\n\nReturn value@self."),
-        ("__imatmul__", "__imatmul__($self, value, /)\n--\n\nReturn self@=value."),
+        (
+            "__iadd__",
+            "__iadd__($self, value, /)\n--\n\nReturn self+=value.",
+        ),
+        (
+            "__isub__",
+            "__isub__($self, value, /)\n--\n\nReturn self-=value.",
+        ),
+        (
+            "__imul__",
+            "__imul__($self, value, /)\n--\n\nReturn self*=value.",
+        ),
+        (
+            "__imod__",
+            "__imod__($self, value, /)\n--\n\nReturn self%=value.",
+        ),
+        (
+            "__ipow__",
+            "__ipow__($self, value, /)\n--\n\nReturn self**=value.",
+        ),
+        (
+            "__ilshift__",
+            "__ilshift__($self, value, /)\n--\n\nReturn self<<=value.",
+        ),
+        (
+            "__irshift__",
+            "__irshift__($self, value, /)\n--\n\nReturn self>>=value.",
+        ),
+        (
+            "__iand__",
+            "__iand__($self, value, /)\n--\n\nReturn self&=value.",
+        ),
+        (
+            "__ixor__",
+            "__ixor__($self, value, /)\n--\n\nReturn self^=value.",
+        ),
+        (
+            "__ior__",
+            "__ior__($self, value, /)\n--\n\nReturn self|=value.",
+        ),
+        (
+            "__floordiv__",
+            "__floordiv__($self, value, /)\n--\n\nReturn self//value.",
+        ),
+        (
+            "__rfloordiv__",
+            "__rfloordiv__($self, value, /)\n--\n\nReturn value//self.",
+        ),
+        (
+            "__truediv__",
+            "__truediv__($self, value, /)\n--\n\nReturn self/value.",
+        ),
+        (
+            "__rtruediv__",
+            "__rtruediv__($self, value, /)\n--\n\nReturn value/self.",
+        ),
+        (
+            "__ifloordiv__",
+            "__ifloordiv__($self, value, /)\n--\n\nReturn self//=value.",
+        ),
+        (
+            "__itruediv__",
+            "__itruediv__($self, value, /)\n--\n\nReturn self/=value.",
+        ),
+        (
+            "__index__",
+            "__index__($self, /)\n--\n\nReturn self converted to an integer, if self is suitable for use as an index into a list.",
+        ),
+        (
+            "__matmul__",
+            "__matmul__($self, value, /)\n--\n\nReturn self@value.",
+        ),
+        (
+            "__rmatmul__",
+            "__rmatmul__($self, value, /)\n--\n\nReturn value@self.",
+        ),
+        (
+            "__imatmul__",
+            "__imatmul__($self, value, /)\n--\n\nReturn self@=value.",
+        ),
         ("__len__", "__len__($self, /)\n--\n\nReturn len(self)."),
-        ("__getitem__", "__getitem__($self, key, /)\n--\n\nReturn self[key]."),
-        ("__setitem__", "__setitem__($self, key, value, /)\n--\n\nSet self[key] to value."),
-        ("__delitem__", "__delitem__($self, key, /)\n--\n\nDelete self[key]."),
+        (
+            "__getitem__",
+            "__getitem__($self, key, /)\n--\n\nReturn self[key].",
+        ),
+        (
+            "__setitem__",
+            "__setitem__($self, key, value, /)\n--\n\nSet self[key] to value.",
+        ),
+        (
+            "__delitem__",
+            "__delitem__($self, key, /)\n--\n\nDelete self[key].",
+        ),
     ];
     const SEQ: &[(&str, &str)] = &[
         ("__len__", "__len__($self, /)\n--\n\nReturn len(self)."),
-        ("__add__", "__add__($self, value, /)\n--\n\nReturn self+value."),
-        ("__mul__", "__mul__($self, value, /)\n--\n\nReturn self*value."),
-        ("__rmul__", "__rmul__($self, value, /)\n--\n\nReturn value*self."),
-        ("__getitem__", "__getitem__($self, key, /)\n--\n\nReturn self[key]."),
-        ("__setitem__", "__setitem__($self, key, value, /)\n--\n\nSet self[key] to value."),
-        ("__delitem__", "__delitem__($self, key, /)\n--\n\nDelete self[key]."),
-        ("__contains__", "__contains__($self, key, /)\n--\n\nReturn bool(key in self)."),
-        ("__iadd__", "__iadd__($self, value, /)\n--\n\nImplement self+=value."),
-        ("__imul__", "__imul__($self, value, /)\n--\n\nImplement self*=value."),
+        (
+            "__add__",
+            "__add__($self, value, /)\n--\n\nReturn self+value.",
+        ),
+        (
+            "__mul__",
+            "__mul__($self, value, /)\n--\n\nReturn self*value.",
+        ),
+        (
+            "__rmul__",
+            "__rmul__($self, value, /)\n--\n\nReturn value*self.",
+        ),
+        (
+            "__getitem__",
+            "__getitem__($self, key, /)\n--\n\nReturn self[key].",
+        ),
+        (
+            "__setitem__",
+            "__setitem__($self, key, value, /)\n--\n\nSet self[key] to value.",
+        ),
+        (
+            "__delitem__",
+            "__delitem__($self, key, /)\n--\n\nDelete self[key].",
+        ),
+        (
+            "__contains__",
+            "__contains__($self, key, /)\n--\n\nReturn bool(key in self).",
+        ),
+        (
+            "__iadd__",
+            "__iadd__($self, value, /)\n--\n\nImplement self+=value.",
+        ),
+        (
+            "__imul__",
+            "__imul__($self, value, /)\n--\n\nImplement self*=value.",
+        ),
     ];
 
     /// The entries `add_operators` installs for a type with the given suites, first entry
@@ -858,7 +1232,8 @@ mod tests {
     fn installed(sequence: bool) -> Vec<(&'static str, &'static str)> {
         let mut seen = Vec::new();
         for slot in SLOTDEFS {
-            if slot.wrapper == WrapperKind::None || (slot.suite == SlotSuite::Sequence) != sequence {
+            if slot.wrapper == WrapperKind::None || (slot.suite == SlotSuite::Sequence) != sequence
+            {
                 continue;
             }
             if !seen.iter().any(|(name, _)| *name == slot.name) {
@@ -884,7 +1259,11 @@ mod tests {
                 first.name
             );
         }
-        assert!(SLOTDEFS.iter().all(|slot| firsts.iter().any(|first| first.same_slot(slot))));
+        assert!(
+            SLOTDEFS
+                .iter()
+                .all(|slot| firsts.iter().any(|first| first.same_slot(slot)))
+        );
         assert_eq!(firsts.len(), 67);
         for (index, slot) in SLOTDEFS.iter().enumerate() {
             assert_eq!(slot.index(), index);

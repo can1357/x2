@@ -9,12 +9,13 @@ use std::sync::Mutex;
 
 use abi::Value;
 use capi::buildvalue::{
-    PyObject_CallFunction, PyObject_CallFunctionObjArgs, PyObject_CallMethod, PyTuple_Pack, Py_BuildValue,
+    Py_BuildValue, PyObject_CallFunction, PyObject_CallFunctionObjArgs, PyObject_CallMethod,
+    PyTuple_Pack,
 };
 use capi::ffi::PyObject;
 use capi::format::{PyBytes_FromFormat, PyOS_snprintf, PyUnicode_FromFormat};
 use capi::getargs::{
-    PyArg_ParseTuple, PyArg_ParseTupleAndKeywords, PyArg_UnpackTuple, _PyArg_CheckPositional,
+    _PyArg_CheckPositional, PyArg_ParseTuple, PyArg_ParseTupleAndKeywords, PyArg_UnpackTuple,
 };
 use capi::{mirror, refcnt};
 use objects::string::{self, Str};
@@ -99,9 +100,21 @@ fn build_value_covers_scalars_containers_and_errors() {
             c"q".as_ptr(),
             1 as c_long,
         );
-        assert_eq!(repr_of(rt, built), "{'a': -7, 'b': [0.25, 'xy'], 'c': (None, b'q')}");
-        let built = Py_BuildValue(c"(kKLC)".as_ptr(), u64::MAX, u64::MAX, i64::MIN, 0x263a as c_int);
-        assert_eq!(repr_of(rt, built), "(18446744073709551615, 18446744073709551615, -9223372036854775808, '\u{263a}')");
+        assert_eq!(
+            repr_of(rt, built),
+            "{'a': -7, 'b': [0.25, 'xy'], 'c': (None, b'q')}"
+        );
+        let built = Py_BuildValue(
+            c"(kKLC)".as_ptr(),
+            u64::MAX,
+            u64::MAX,
+            i64::MIN,
+            0x263a as c_int,
+        );
+        assert_eq!(
+            repr_of(rt, built),
+            "(18446744073709551615, 18446744073709551615, -9223372036854775808, '\u{263a}')"
+        );
         let stolen = text(rt, "stolen");
         let owned = mirror::new_ref(rt, stolen);
         let built = Py_BuildValue(c"[N,O]".as_ptr(), owned, owned);
@@ -114,7 +127,10 @@ fn build_value_covers_scalars_containers_and_errors() {
         );
         let built = Py_BuildValue(c"(O)".as_ptr(), null_mut::<PyObject>());
         assert!(built.is_null());
-        assert_eq!(take_message(rt), "SystemError: NULL object passed to Py_BuildValue");
+        assert_eq!(
+            take_message(rt),
+            "SystemError: NULL object passed to Py_BuildValue"
+        );
         let built = Py_BuildValue(c"(i".as_ptr(), 1 as c_int);
         assert!(built.is_null());
         assert_eq!(take_message(rt), "SystemError: unmatched paren in format");
@@ -123,7 +139,10 @@ fn build_value_covers_scalars_containers_and_errors() {
         assert_eq!(take_message(rt), "SystemError: Bad dict format");
         let built = Py_BuildValue(c"x".as_ptr());
         assert!(built.is_null());
-        assert_eq!(take_message(rt), "SystemError: bad format char passed to Py_BuildValue");
+        assert_eq!(
+            take_message(rt),
+            "SystemError: bad format char passed to Py_BuildValue"
+        );
         let item = mirror::new_ref(rt, Value::int(3).expect("small"));
         let packed = PyTuple_Pack(2, item, item);
         assert_eq!(repr_of(rt, packed), "(3, 3)");
@@ -139,33 +158,97 @@ fn parse_tuple_converts_units_and_reports_cpython_messages() {
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
         let name = text(rt, "caf\u{e9}");
-        let call = args(rt, &[Value::int(300).expect("small"), name, Value::from_f64(1.5)]);
+        let call = args(
+            rt,
+            &[Value::int(300).expect("small"), name, Value::from_f64(1.5)],
+        );
         let (mut i, mut s, mut d): (c_int, *const c_char, f64) = (0, core::ptr::null(), 0.0);
         let mut h: i16 = 0;
-        assert_eq!(PyArg_ParseTuple(call, c"isd".as_ptr(), &raw mut i, &raw mut s, &raw mut d), 1);
-        assert_eq!((i, core::ffi::CStr::from_ptr(s).to_bytes(), d), (300, "café".as_bytes(), 1.5));
-        assert_eq!(PyArg_ParseTuple(call, c"hsd:f".as_ptr(), &raw mut h, &raw mut s, &raw mut d), 1);
-        assert_eq!(PyArg_ParseTuple(call, c"bsd:f".as_ptr(), &raw mut h, &raw mut s, &raw mut d), 0);
-        assert_eq!(take_message(rt), "OverflowError: unsigned byte integer is greater than maximum");
-        assert_eq!(PyArg_ParseTuple(call, c"ii:named".as_ptr(), &raw mut i, &raw mut i), 0);
-        assert_eq!(take_message(rt), "TypeError: named() takes exactly 2 arguments (3 given)");
-        assert_eq!(PyArg_ParseTuple(call, c"ii;custom".as_ptr(), &raw mut i, &raw mut i), 0);
+        assert_eq!(
+            PyArg_ParseTuple(call, c"isd".as_ptr(), &raw mut i, &raw mut s, &raw mut d),
+            1
+        );
+        assert_eq!(
+            (i, core::ffi::CStr::from_ptr(s).to_bytes(), d),
+            (300, "café".as_bytes(), 1.5)
+        );
+        assert_eq!(
+            PyArg_ParseTuple(call, c"hsd:f".as_ptr(), &raw mut h, &raw mut s, &raw mut d),
+            1
+        );
+        assert_eq!(
+            PyArg_ParseTuple(call, c"bsd:f".as_ptr(), &raw mut h, &raw mut s, &raw mut d),
+            0
+        );
+        assert_eq!(
+            take_message(rt),
+            "OverflowError: unsigned byte integer is greater than maximum"
+        );
+        assert_eq!(
+            PyArg_ParseTuple(call, c"ii:named".as_ptr(), &raw mut i, &raw mut i),
+            0
+        );
+        assert_eq!(
+            take_message(rt),
+            "TypeError: named() takes exactly 2 arguments (3 given)"
+        );
+        assert_eq!(
+            PyArg_ParseTuple(call, c"ii;custom".as_ptr(), &raw mut i, &raw mut i),
+            0
+        );
         assert_eq!(take_message(rt), "TypeError: custom");
-        assert_eq!(PyArg_ParseTuple(call, c"iid:g".as_ptr(), &raw mut i, &raw mut i, &raw mut d), 0);
-        assert_eq!(take_message(rt), "TypeError: 'str' object cannot be interpreted as an integer");
+        assert_eq!(
+            PyArg_ParseTuple(call, c"iid:g".as_ptr(), &raw mut i, &raw mut i, &raw mut d),
+            0
+        );
+        assert_eq!(
+            take_message(rt),
+            "TypeError: 'str' object cannot be interpreted as an integer"
+        );
         let mut o: *mut PyObject = null_mut();
-        assert_eq!(PyArg_ParseTuple(call, c"iSd:g".as_ptr(), &raw mut i, &raw mut o, &raw mut d), 0);
-        assert_eq!(take_message(rt), "TypeError: g() argument 2 must be bytes, not str");
-        assert_eq!(PyArg_ParseTuple(call, c"i(ii)d".as_ptr(), &raw mut i, &raw mut i, &raw mut i, &raw mut d), 0);
-        assert_eq!(take_message(rt), "TypeError: argument 2 must be 2-item tuple, not str");
-        assert_eq!(PyArg_ParseTuple(call, c"iUd!".as_ptr(), &raw mut i, &raw mut o, &raw mut d), 0);
+        assert_eq!(
+            PyArg_ParseTuple(call, c"iSd:g".as_ptr(), &raw mut i, &raw mut o, &raw mut d),
+            0
+        );
+        assert_eq!(
+            take_message(rt),
+            "TypeError: g() argument 2 must be bytes, not str"
+        );
+        assert_eq!(
+            PyArg_ParseTuple(
+                call,
+                c"i(ii)d".as_ptr(),
+                &raw mut i,
+                &raw mut i,
+                &raw mut i,
+                &raw mut d
+            ),
+            0
+        );
+        assert_eq!(
+            take_message(rt),
+            "TypeError: argument 2 must be 2-item tuple, not str"
+        );
+        assert_eq!(
+            PyArg_ParseTuple(call, c"iUd!".as_ptr(), &raw mut i, &raw mut o, &raw mut d),
+            0
+        );
         assert_eq!(take_message(rt), "SystemError: bad format string: iUd!");
         let mut a: *mut PyObject = null_mut();
         let mut b: *mut PyObject = null_mut();
-        assert_eq!(PyArg_UnpackTuple(call, c"u".as_ptr(), 1, 2, &raw mut a, &raw mut b), 0);
-        assert_eq!(take_message(rt), "TypeError: u expected at most 2 arguments, got 3");
+        assert_eq!(
+            PyArg_UnpackTuple(call, c"u".as_ptr(), 1, 2, &raw mut a, &raw mut b),
+            0
+        );
+        assert_eq!(
+            take_message(rt),
+            "TypeError: u expected at most 2 arguments, got 3"
+        );
         assert_eq!(_PyArg_CheckPositional(core::ptr::null(), 1, 2, 2), 0);
-        assert_eq!(take_message(rt), "TypeError: unpacked tuple should have 2 elements, but has 1");
+        assert_eq!(
+            take_message(rt),
+            "TypeError: unpacked tuple should have 2 elements, but has 1"
+        );
         refcnt::decref(call);
     }
 }
@@ -175,7 +258,13 @@ fn keyword_parsing_matches_cpython() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut vm = interpreter();
     let rt = &mut vm.rt;
-    let kwlist: [*const c_char; 5] = [c"".as_ptr(), c"a".as_ptr(), c"b".as_ptr(), c"c".as_ptr(), core::ptr::null()];
+    let kwlist: [*const c_char; 5] = [
+        c"".as_ptr(),
+        c"a".as_ptr(),
+        c"b".as_ptr(),
+        c"c".as_ptr(),
+        core::ptr::null(),
+    ];
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
         let call = args(rt, &[Value::int(1).expect("small")]);
@@ -214,9 +303,18 @@ fn keyword_parsing_matches_cpython() {
             take_message(rt),
             "TypeError: kw() got an unexpected keyword argument 'bb'. Did you mean 'b'?"
         );
-        let ok = PyArg_ParseTupleAndKeywords(call, null_mut(), c"i".as_ptr(), kwlist.as_ptr(), &raw mut p);
+        let ok = PyArg_ParseTupleAndKeywords(
+            call,
+            null_mut(),
+            c"i".as_ptr(),
+            kwlist.as_ptr(),
+            &raw mut p,
+        );
         assert_eq!(ok, 0);
-        assert_eq!(take_message(rt), "SystemError: More keyword list entries (4) than format specifiers (1)");
+        assert_eq!(
+            take_message(rt),
+            "SystemError: More keyword list entries (4) than format specifiers (1)"
+        );
         refcnt::decref(kwargs);
         refcnt::decref(call);
     }
@@ -241,11 +339,17 @@ fn format_functions_follow_cpython() {
             c"\xc3\xa9x".as_ptr(),
             -5 as c_long,
         );
-        assert_eq!(repr_of(rt, made), "'[   42|42   |-0042|007|ff|\u{263a}|caf\u{e9}|\u{e9}|-5|%]'");
+        assert_eq!(
+            repr_of(rt, made),
+            "'[   42|42   |-0042|007|ff|\u{263a}|caf\u{e9}|\u{e9}|-5|%]'"
+        );
         let value = text(rt, "t\u{e9}xt");
         let op = mirror::new_ref(rt, value);
         let made = PyUnicode_FromFormat(c"%R/%S/%A/%.2U/%5U".as_ptr(), op, op, op, op, op);
-        assert_eq!(repr_of(rt, made), "\"'t\u{e9}xt'/t\u{e9}xt/'t\\\\xe9xt'/t\u{e9}/ t\u{e9}xt\"");
+        assert_eq!(
+            repr_of(rt, made),
+            "\"'t\u{e9}xt'/t\u{e9}xt/'t\\\\xe9xt'/t\u{e9}/ t\u{e9}xt\""
+        );
         let made = PyUnicode_FromFormat(c"%T".as_ptr(), op);
         assert_eq!(repr_of(rt, made), "'str'");
         refcnt::decref(op);
@@ -254,12 +358,30 @@ fn format_functions_follow_cpython() {
         assert_eq!(take_message(rt), "SystemError: invalid format string: %k]");
         let made = PyUnicode_FromFormat(c"[%c]".as_ptr(), 0x110000 as c_int);
         assert!(made.is_null());
-        assert_eq!(take_message(rt), "OverflowError: character argument not in range(0x110000)");
-        let made = PyBytes_FromFormat(c"[%d|%s|%.2s|%c] then %q rest".as_ptr(), -1 as c_int, c"ab".as_ptr(), c"abc".as_ptr(), 0x7a as c_int);
+        assert_eq!(
+            take_message(rt),
+            "OverflowError: character argument not in range(0x110000)"
+        );
+        let made = PyBytes_FromFormat(
+            c"[%d|%s|%.2s|%c] then %q rest".as_ptr(),
+            -1 as c_int,
+            c"ab".as_ptr(),
+            c"abc".as_ptr(),
+            0x7a as c_int,
+        );
         let value = mirror::steal(rt, made).expect("bytes");
-        assert_eq!(bytes::as_vec(value).expect("bytes"), b"[-1|ab|ab|z] then %q rest");
+        assert_eq!(
+            bytes::as_vec(value).expect("bytes"),
+            b"[-1|ab|ab|z] then %q rest"
+        );
         let mut buffer = [0x55_u8; 8];
-        let written = PyOS_snprintf(buffer.as_mut_ptr().cast(), buffer.len(), c"%s-%d".as_ptr(), c"abc".as_ptr(), 12345 as c_int);
+        let written = PyOS_snprintf(
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            c"%s-%d".as_ptr(),
+            c"abc".as_ptr(),
+            12345 as c_int,
+        );
         assert_eq!(written, 9);
         assert_eq!(&buffer, b"abc-123\0");
     }
@@ -289,10 +411,16 @@ fn format_calls_unpack_a_single_tuple() {
         assert_eq!(repr_of(rt, result), "['a', 'b']");
         let result = PyObject_CallMethod(target, c"missing".as_ptr(), core::ptr::null());
         assert!(result.is_null());
-        assert_eq!(take_message(rt), "AttributeError: 'str' object has no attribute 'missing'");
+        assert_eq!(
+            take_message(rt),
+            "AttributeError: 'str' object has no attribute 'missing'"
+        );
         let result = PyObject_CallFunction(null_mut(), core::ptr::null());
         assert!(result.is_null());
-        assert_eq!(take_message(rt), "SystemError: null argument to internal routine");
+        assert_eq!(
+            take_message(rt),
+            "SystemError: null argument to internal routine"
+        );
         refcnt::decref(target);
         refcnt::decref(three);
         refcnt::decref(int_type);
