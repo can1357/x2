@@ -1,11 +1,11 @@
 //! `unicodeobject.h`: `str` creation, access and operations, the `PyUnicodeWriter` APIs and the
 //! character predicates, over x2's canonical fixed-width string storage.
 //!
-//! A `str` crosses as a mirror of kind `Str` whose characters are the x2 string's payload
-//! (`PyUnicode_DATA` points into it); `PyUnicode_New` allocates the x2 string at once, so C
-//! fills it in place before publishing it. The UTF-8 form of a non-ASCII string is cached in
-//! the mirror and freed with it. This module also holds the small helpers the other text and
-//! buffer files share.
+//! A `str` crosses as a mirror of kind `Str` pointing at stable, NUL-terminated units
+//! (materialized once for append-buffer prefixes). `PyUnicode_New` allocates the x2 string
+//! at once, so C fills it in place before publishing it. The UTF-8 form of a non-ASCII
+//! string is cached in the mirror and freed with it. This module also holds the small
+//! helpers the other text and buffer files share.
 
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use core::ptr::{self, null_mut};
@@ -119,14 +119,14 @@ pub(crate) fn init() {
 }
 
 /// Fills the fields of a fresh `str` mirror.
-#[expect(clippy::unnecessary_wraps, reason = "the `KindOps::init` signature")]
-unsafe fn str_init(_rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()> {
+unsafe fn str_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()> {
     let Some(text) = Gc::<Str>::downcast(value) else {
         crate::fatal("a non-str value got a str mirror");
     };
     let m = op.cast::<UnicodeMirror>();
     let width = string::unit_width(text) as u32;
     let ascii = u32::from(string::is_ascii(text));
+    let data = string::data_ptr(rt, text)?;
     // SAFETY: a fresh mirror of at least the size of `UnicodeMirror` (KindOps contract).
     unsafe {
         (*m).length = string::len(text) as Py_ssize_t;
@@ -136,7 +136,7 @@ unsafe fn str_init(_rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()
         (*m).fresh = 0;
         (*m).utf8_length = 0;
         (*m).utf8 = null_mut();
-        (*m).data = string::data_ptr(text).cast();
+        (*m).data = data.cast();
     }
     Ok(())
 }
@@ -350,7 +350,7 @@ fn read_unit(text: Gc<Str>, index: usize) -> u32 {
 /// `index < len(text)`, `cp` fits the width of `text`, and no other view of the payload is
 /// in use.
 unsafe fn write_unit(text: Gc<Str>, index: usize, cp: u32) {
-    let data = string::data_ptr(text);
+    let data = string::fresh_data_ptr(text);
     // SAFETY: caller contract; the payload is aligned for its width.
     unsafe {
         match string::unit_width(text) {
@@ -406,7 +406,7 @@ unsafe fn utf8_of(
 ) -> PyResult<(*const c_char, usize)> {
     if string::is_ascii(text) {
         return Ok((
-            string::data_ptr(text).cast_const().cast(),
+            string::data_ptr(rt, text)?.cast_const().cast(),
             string::len(text),
         ));
     }
@@ -553,7 +553,7 @@ pub unsafe extern "C" fn PyUnicode_DATA(op: *mut PyObject) -> *mut c_void {
         .ok()
         .and_then(Gc::<Str>::downcast)
     {
-        string::data_ptr(text).cast()
+        string::data_ptr(rt, text).map_or(null_mut(), |data| data.cast())
     } else {
         rt.clear_exception();
         null_mut()
@@ -2657,7 +2657,7 @@ unsafe fn writer_prepare(
         unsafe { refcnt::decref(w.buffer) };
     }
     w.buffer = op;
-    w.data = string::data_ptr(fresh).cast();
+    w.data = string::fresh_data_ptr(fresh).cast();
     w.kind = string::unit_width(fresh) as c_int;
     w.maxchar = max_char(fresh);
     w.size = size.max(1);

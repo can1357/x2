@@ -117,3 +117,12 @@ for i in range(1000):
 del n
 collect()
 print("many", m.stats())
+
+# A deep chain of tuples seen by C dies at once: freed without native recursion (trashcan).
+chain = ()
+for _ in range(300000):
+    chain = (chain,)
+print("tuple chain", m.tuple_depth(chain))
+del chain
+collect()
+print("tuple chain freed", m.stats())

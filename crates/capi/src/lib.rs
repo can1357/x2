@@ -106,6 +106,10 @@ pub struct CapiState {
     /// list of the thread `scopes_owner` (each thread drains only the mirrors its own C code
     /// may still borrow; [`sync_scopes`]).
     pub(crate) drain: Vec<ptr::NonNull<ffi::PyObject>>,
+    /// Nesting of `_Py_Dealloc` calls in progress (`refcnt`'s trashcan).
+    pub(crate) dealloc_depth: u32,
+    /// Deallocations deferred by the trashcan, run by the outermost `_Py_Dealloc`.
+    pub(crate) trash: Vec<ptr::NonNull<ffi::PyObject>>,
     /// Nesting depth of [`CallScope`]s of the thread `scopes_owner`.
     pub(crate) depth: u32,
     /// Address of the vm thread state whose depth and drain list are `depth` and `drain`.
@@ -154,6 +158,8 @@ impl CapiState {
             drain: Vec::new(),
             depth: 0,
             scopes_owner: 0,
+            dealloc_depth: 0,
+            trash: Vec::new(),
             parked_scopes: AddrMap::default(),
             servicing: false,
             buffer_releases: Vec::new(),

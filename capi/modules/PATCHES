@@ -449,7 +449,7 @@
          return NULL;
      }
  
-@@ -3164,12 +3193,12 @@
+@@ -3164,24 +3193,29 @@
              break;
      }
      if (ret < 0) {
@@ -464,7 +464,19 @@
          PyErr_SetRaisedException(exc);
          return NULL;
      }
-@@ -3181,7 +3210,7 @@
+-    if (sock)
+-        /* It's already INCREF'ed */
+-        return (PyObject *) sock;
++    if (sock) {
++        /* x2: SOCK is a snapshot on this stack (get_socket); return the socket object it
++           holds a strong reference to, as CPython returns the socket. */
++        PyObject *sockobj = sock->sock;
++        sock->sock = NULL;
++        return sockobj;
++    }
++#line 3179  /* x2: CPython's line numbering */
+     else
+         Py_RETURN_NONE;
  
  error:
      assert(exc == NULL);
@@ -473,7 +485,7 @@
      return NULL;
  }
  
-@@ -5074,10 +5103,19 @@
+@@ -5074,10 +5108,19 @@
              return NULL;
      }
  
@@ -494,7 +506,7 @@
      if (hostname != NULL)
          PyMem_Free(hostname);
      return res;
-@@ -6496,7 +6534,15 @@
+@@ -6496,7 +6539,15 @@
      }
  
      OPENSSL_free((void *)sigalgs);

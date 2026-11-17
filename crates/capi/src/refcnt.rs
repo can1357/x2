@@ -12,6 +12,7 @@
 )]
 
 use core::ffi::{CStr, c_char, c_int};
+use core::ptr::NonNull;
 
 use crate::ffi::{_Py_IMMORTAL_INITIAL_REFCNT, Py_ssize_t, PyObject, PyTypeObject, PyVarObject};
 use crate::mirror::{self, HEAD_TAG_OBJECT, HEAD_TAG_RAW, MirrorFlags};
@@ -137,8 +138,40 @@ pub unsafe extern "C" fn _Py_Dealloc(op: *mut PyObject) {
             crate::gc_hooks::defer_drain(op);
             return;
         }
+        let state = crate::state();
+        if state.dealloc_depth >= TRASHCAN_DEPTH {
+            // Deep chains (nested tuple mirrors, linked C objects) are freed iteratively by the
+            // outermost deallocation, as CPython's trashcan does: no native recursion.
+            (*head).flags |= MirrorFlags::DEALLOC;
+            state.trash.push(NonNull::new_unchecked(op));
+            return;
+        }
+        state.dealloc_depth += 1;
+        dealloc_now(op);
+        if crate::state().dealloc_depth == 1 {
+            while let Some(next) = crate::state().trash.pop() {
+                if count(next.as_ptr()) == 0 {
+                    dealloc_now(next.as_ptr());
+                }
+            }
+        }
+        crate::state().dealloc_depth -= 1;
+    }
+}
+
+/// Nesting of `_Py_Dealloc` calls beyond which a deallocation is deferred to the outermost
+/// one (CPython's `Py_TRASHCAN`).
+const TRASHCAN_DEPTH: u32 = 64;
+
+/// Frees `op` (count zero, unbound, not queued) through its kind or its C deallocator.
+///
+/// # Safety
+/// As for [`_Py_Dealloc`].
+unsafe fn dealloc_now(op: *mut PyObject) {
+    // SAFETY: caller contract.
+    unsafe {
         let rt = crate::rt();
-        if flags & MirrorFlags::NATIVE != 0 {
+        if (*mirror::head(op)).flags & MirrorFlags::NATIVE != 0 {
             mirror::dealloc_native(rt, op);
         } else {
             mirror::free_mirror(rt, op);

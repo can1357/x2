@@ -3202,9 +3202,14 @@ _ssl__SSLSocket_shutdown_impl(PySSLSocket *self)
         PyErr_SetRaisedException(exc);
         return NULL;
     }
-    if (sock)
-        /* It's already INCREF'ed */
-        return (PyObject *) sock;
+    if (sock) {
+        /* x2: SOCK is a snapshot on this stack (get_socket); return the socket object it
+           holds a strong reference to, as CPython returns the socket. */
+        PyObject *sockobj = sock->sock;
+        sock->sock = NULL;
+        return sockobj;
+    }
+#line 3179  /* x2: CPython's line numbering */
     else
         Py_RETURN_NONE;
 

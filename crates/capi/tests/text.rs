@@ -339,6 +339,41 @@ fn buffers_memoryviews_and_capsules_follow_the_protocol() {
 }
 
 #[test]
+fn exported_prefix_stays_terminated_after_concatenation() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut vm = interpreter(true);
+    let rt = &mut vm.rt;
+    // SAFETY: the C API is bound here and `prefix` owns the exported views until decref.
+    unsafe {
+        let part = new_str(rt, "0123456789abcdef");
+        let mut prefix = new_str(rt, "");
+        for _ in 0..16 {
+            let next = PyUnicode_Concat(prefix, part);
+            assert!(!next.is_null());
+            refcnt::decref(prefix);
+            prefix = next;
+        }
+        let mut n = 0;
+        let utf8 = PyUnicode_AsUTF8AndSize(prefix, &raw mut n);
+        let data = PyUnicode_DATA(prefix).cast::<u8>();
+        assert!(!utf8.is_null() && !data.is_null());
+        assert_eq!(n, 256);
+        let tail = PyUnicode_Concat(prefix, part);
+        assert!(!tail.is_null());
+        assert_eq!(PyUnicode_GetLength(tail), 272);
+        refcnt::decref(tail);
+        rt.collect();
+        let expected = "0123456789abcdef".repeat(16);
+        for view in [utf8.cast::<u8>(), data.cast_const()] {
+            assert_eq!(core::slice::from_raw_parts(view, 256), expected.as_bytes());
+            assert_eq!(*view.add(256), 0);
+        }
+        refcnt::decref(prefix);
+        refcnt::decref(part);
+    }
+}
+
+#[test]
 fn string_payloads_survive_gc_stress() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut vm = interpreter(true);

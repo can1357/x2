@@ -175,7 +175,21 @@ ref_id(PyObject *module, PyObject *obj)
     return PyLong_FromLong(((NodeObject *)ref)->id);
 }
 
+static PyObject *
+tuple_depth(PyObject *module, PyObject *obj)
+{
+    /* Walks a chain of nested 1-tuples with PyTuple_GET_ITEM: every level gets a C object that
+       the level above owns, so the whole chain dies together once Python drops it. */
+    long depth = 0;
+    while (PyTuple_Check(obj) && PyTuple_GET_SIZE(obj) == 1) {
+        obj = PyTuple_GET_ITEM(obj, 0);
+        depth++;
+    }
+    return PyLong_FromLong(depth);
+}
+
 static PyMethodDef methods[] = {
+    {"tuple_depth", tuple_depth, METH_O, NULL},
     {"stats", stats, METH_NOARGS, NULL},
     {"c_cycle", c_cycle, METH_NOARGS, NULL},
     {"c_self_cycle", c_self_cycle, METH_NOARGS, NULL},

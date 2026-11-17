@@ -1183,7 +1183,10 @@ pub const extern "C" fn PyEval_ThreadsInitialized() -> c_int {
 /// the calling thread's state (`PyEval_RestoreThread` of the state it released).
 #[unsafe(no_mangle)]
 pub extern "C" fn PyEval_AcquireLock() {
-    let this = THIS.with(Cell::get);
+    let mut this = THIS.with(Cell::get);
+    if this.is_null() {
+        this = adopt_running();
+    }
     if this.is_null() {
         crate::fatal(&format!("PyEval_AcquireLock: {NO_TSTATE}"));
     }
@@ -1197,7 +1200,7 @@ pub extern "C" fn PyEval_AcquireLock() {
 /// held by the calling thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn PyEval_ReleaseLock() {
-    if !ATTACHED.with(Cell::get).is_null() {
+    if !current_record().is_null() {
         PyEval_SaveThread();
     }
 }
@@ -1582,7 +1585,7 @@ pub unsafe extern "C" fn PyMutex_Lock(m: *mut c_void) {
     if lock_timed(bits, Some(Duration::ZERO), false) == PY_LOCK_ACQUIRED {
         return;
     }
-    if ATTACHED.with(Cell::get).is_null() {
+    if current_record().is_null() {
         lock_timed(bits, None, false);
         return;
     }

@@ -35,7 +35,6 @@ _core/tests/test_multiarray.py::TestResize::test_obj_obj_shrinking  # refcount
 _core/tests/test_multiarray.py::TestResize::test_zeros_appended  # refcount
 _core/tests/test_multiarray.py::TestSizeOf::test_resize  # refcount
 _core/tests/test_multiarray.py::TestSizeOf::test_resize_structured  # refcount
-_core/tests/test_multiprocessing.py::  # hangs on x2-w14: ProcessPoolExecutor workers (multiprocessing, not the C API; threads work since ADR 0088)
 _core/tests/test_multithreading.py::  # the whole module tests threading
 _core/tests/test_nditer.py::test_iter_object_arrays_basic  # refcount
 _core/tests/test_nditer.py::test_iter_object_arrays_conversions  # refcount
