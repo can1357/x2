@@ -21,9 +21,10 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
     - the conservative native stack and registers;
     - the children of every fully remembered old object, and the dirty cards of partially dirty old containers.
   - Old objects are treated as live and are not traced (sticky marks).
-  - It frees unmarked young objects and promotes the rest.
+  - It frees unmarked young objects and promotes the rest, except young large buffers and byte strings (kinds `Buffer`, `Bytes`) that only roots or remembered owners reach and that no minor kept young before, up to one nursery budget of them per minor (bigger ones, and the rest, are promoted as before, so the peak grows by at most one nursery): those stay young through this minor (`Liveness::stays_young`), and their remembered owners stay remembered for the next one, which promotes them if something still refers to them and frees them otherwise. A large temporary alive at one minor (a 1 MiB `read()`, `s = s + b'…'`) so dies at the next minor instead of being promoted and freed only by a major (`s = s + b'abcdefgh'` × 20,000: majors 73 → 1, instructions 528 M → 240 M on w40-linux). A kept object that marking reaches from a heap object after all (a resurrected finalizable object) is promoted.
+  - Old roots cost nothing: `Roots::value`/`object` drop, in a minor, any root whose header has `OLD` (outside a major cycle, where minors never run, the flag is the side bitmaps' age). The runtime's method cache reports only the young names it stored since the previous collection, and the subclass table skips minors when no class was added (an empty `gc.collect(0)`: 38.6 → 15.2 µs, after `import asyncio` 61 → 19 µs).
   - It sweeps only the arenas a cursor allocated from since the last collection, plus the large objects. Its cost is therefore roots + survivors + remembered owners + young arenas, not the heap size.
-  - When it finishes there are no young objects: clear the remembered owners and cards, and rearm `WATCH` on the fully remembered owners.
+  - When it finishes the only young objects are the large ones it kept young: clear the remembered owners (except those holding a kept object) and the cards, and rearm `WATCH` on the cleared owners.
 - **Major collection.** Marks everything and frees every unmarked object, young or old; survivors are old. It runs incrementally (part (c)) unless forced:
   - forced by `collect()`;
   - forced by running out of memory;
@@ -172,6 +173,8 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
   - `minor_collections`, `major_collections`, `mark_slices`, `promoted_objects`, `finalizers_queued`, `finalizers_pending`;
   - `committed_bytes` and `peak_committed_bytes`: arena chunks committed plus large mappings, the heap's RSS share.
 
+  Large mappings freed by a sweep are kept for reuse (`large.rs`): a new large object takes the smallest cached mapping that fits (one more than twice too big gives its tail back first) and zeroes only the pages its previous object touched. The cache holds at most 64 mappings: 4 MiB of touched pages in those of up to 1 MiB, plus the single biggest larger one; each sweep first trims it to the 1 MiB of most recently freed mappings, and so does every fresh mapping and every `note_external_alloc`: beyond 1 MiB it holds only pages that were resident before the latest sweep. `collect_with_native_floor` (`gc.collect()`) empties it.
+
   `collections` = minor + major. `pause_histogram` bins every pause: minor, slice, and remark-plus-sweep. The benchmark runner records `pause_histogram`, `peak_committed_bytes` and process `ru_maxrss` per benchmark. `x2 --gc-stats` prints these heap figures at exit as one `gc-stats …` stderr line (vm.md §2).
 
 ## Public API
@@ -224,6 +227,8 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
 | `fn unregister_finalizer(&mut self, object: NonNull<GcHeader>)` | Withdraws `object` from finalization (see (d) "Withdrawal"); it may be registered again. Panics if `object` is not the start of an allocated object. |
 | `fn verify(&self) -> Result<(), VerifyError>` | Walks the whole heap and returns the first broken invariant, generational and incremental invariants included. Never allocates or collects. |
 | `const fn stats(&self) -> &HeapStats` | Allocation and collection counters. |
+| `fn usage(&self) -> HeapUsage` | Where the heap's memory lies now: per size class the arenas open and the bytes of their allocated slots, the large objects and their mappings, the large-mapping cache, and the Rust-heap bytes of the arena bookkeeping and of the mark stack and remembered set (`_x2.heap_census()`). |
+| `fn allocated_size(&self, object) -> Option<usize>` | The bytes `object`'s slot occupies (its size class, or a large object's pages); `None` if it is not an allocated object. |
 
 Dropping a `Heap` runs the release function of every object still allocated, exactly once, then unmaps everything. Remove the root source before freeing it.
 
@@ -251,6 +256,7 @@ Dropping a `Heap` runs the release function of every object still allocated, exa
 | `HeapStats::last_pause`, `max_pause`, `total_pause: Duration` | The last pause (minor, slice, or major final phase), the longest pause, and the sum of all pauses. |
 | `HeapStats::pause_histogram: [u64; PAUSE_BUCKETS]` | Every pause, binned. Bucket `i` counts pauses of `2**i` to `2**(i+1)` µs. Bucket 0 also counts shorter pauses; the last bucket also counts longer ones. |
 | `const PAUSE_BUCKETS: usize = 32` | Histogram length. |
+| `struct HeapUsage { class_arenas, class_used_bytes: [usize; 36], large_objects, large_bytes, large_cached_bytes, side_bytes, collector_bytes }` | [`Heap::usage`]'s figures. A major collection ends by giving back mark-stack capacity above 1,024 references (8 KiB), so its deepest marking does not stay resident. |
 
 ### Kinds
 
@@ -282,7 +288,8 @@ Every reported reference must be the start of a heap object. The collector silen
 | `const fn Roots::kind(&self) -> CollectionKind` | Whether a minor or a major collection asks for roots (the verifier asks as a major). A source may skip roots that can only keep old objects alive when the kind is `Minor`; the C API uses it to scan only bindings made since the last collection. |
 | `fn Roots::values(&mut self, values: &[Value])` | Reports root values held outside the value stack (globals, `extra_roots`). |
 | `fn Roots::object<T>(&mut self, object: *mut T)` | Reports a root object pointer; null is ignored. |
-| `enum CollectionKind { Minor, Major }`, `const fn Liveness::kind(&self) -> CollectionKind` | Whether the collection whose weak sweep is running is minor or major. In a `Minor`, every object that existed when the previous collection finished is live, and every survivor is old afterwards, so a weak table needs to visit only entries registered since the previous collection (then forget them); a `Major` must visit every entry. No minor runs during an incremental major cycle, whose sweep (also when finished by `collect_young`) is `Major`. |
+| `enum CollectionKind { Minor, Major }`, `const fn Liveness::kind(&self) -> CollectionKind` | Whether the collection whose weak sweep is running is minor or major. In a `Minor`, every object that existed when the previous collection finished is live unless a minor kept it young, and every survivor is old afterwards unless `Liveness::stays_young` reports it (a large buffer or byte string, which no weak table holds; the C API keeps its bindings of such objects listed as young), so a weak table needs to visit only entries registered since the previous collection (then forget them); a `Major` must visit every entry. No minor runs during an incremental major cycle, whose sweep (also when finished by `collect_young`) is `Major`. |
+| `fn Liveness::stays_young(&self, object) -> bool` | Whether this minor keeps `object` young (see (a)); always false in a major. |
 | `fn Liveness::is_live(&self, value: Value) -> bool` | Whether `value` survives this collection: marked, or old in a minor. Immediates always do. |
 | `fn Liveness::is_object_live(&self, object: NonNull<GcHeader>) -> bool` | The same for an object pointer. Pointers outside the heap count as live. |
 
@@ -482,6 +489,7 @@ The weak-reference table (`objects::weakref`, [objects-api.md §14.1](objects-ap
 - **Objects never move.** The table is keyed by referent address.
 - **Weak words are untraced.** `WeakRef.target` is never reported by a trace function, so the verifier never follows it.
 - **Minor collections call `sweep_weak` too,** with old objects reported live and `Liveness::kind() == CollectionKind::Minor`. The table keeps the entries registered since the previous collection on a young list: a minor visits only that list and then empties it (every survivor is old); a major visits every entry and empties the list too.
+- **Callback order is registration order, never address order.** The weak-reference table visits its referents in the order their entries were made (the young list in a minor, `WeakTable::order` in a major), so the callbacks of objects dying in one collection queue in creation order, the same in every run (`corpus/t6/gc_order/weakref_callback_order.py`: twelve hash seeds, CPython's order).
 - **No read barrier is needed.** A referent read through `WeakRef::target` during a major cycle and stored anywhere is rescanned in the final phase: a root or young object directly, an old object through the remembered set ([(c)](#c-incremental-major-marking)).
 - **`sweep_weak` runs in the final, stop-the-world phase** of a major cycle, after the last marking increment and before sweeping.
 - **Resurrection.** The weak sweep sees liveness before finalizer resurrection, so weak references to an object with a finalizer, or reachable only from one, are cleared before the finalizer runs, as CPython's `handle_weakrefs` does for cyclic garbage. The table must also write `None` into the target of every weakref object it drops as dead, because a finalizer can resurrect that weakref object.

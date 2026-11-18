@@ -921,6 +921,9 @@ ThreadHead`/`PyThreadState_Next` walk the registry.
   `corpus/pending/threads/threading_trace_all.py`.
 
 ## 15. Free-threading: what stays open
+The staged plan (a build variant, stages 1–8, and stage 0 in the default build) is
+[free-threading.md](free-threading.md), ADR 0123.
+
 
 - The per-thread/shared classification (§3.2) is the free-threaded thread struct: `abi::Thread` plus
   `RtLocal` plus the VM H fields plus the cold `ThreadState`. Free-threading would give each thread

@@ -741,6 +741,8 @@ messages.
 | `float::value_of(&Rt, Value) -> f64` | The stored value of any float instance (exact, or a subclass instance: field 0 of its `Instance` storage). |
 | `float::hash(f64) -> i64` | Equal to the int hash for integral values; `inf` 314159; NaN any fixed value; `-1` rule. |
 | `float::repr(rt, f64)`, `float::format(rt, f64, Gc<Str>)`, `float::to_int(rt, f64)` | Shortest round trip; format mini-language; `int(f)`. |
+| `float::positive_power(a, b) -> f64` | `a ** b` for a positive finite `a` and a finite `b`, before `float.__pow__`'s range check: `halfpow::half_power` for a half-integer `b` (`halfpow::twice`) with `a` in `halfpow::base_range`, else the C library's `pow`. What `float.__pow__`, the interpreter's float fast path, `math.pow` and the JIT's `POW` helper all call (ADR 0160). |
+| `halfpow::half_power(x, n) -> f64`, `halfpow::candidates(ops, x, n)`, `halfpow::exact(x, n)` | `x ** (n / 2)` correctly rounded for odd `n`, `\|n\| <= 17`: the fast path over `halfpow::Ops` (the same IEEE-754 operations for `f64` and for a recorder) returns two candidates, equal when the result is safely rounded; `exact` (integer arithmetic) decides otherwise. |
 | `complex::new(rt, real: f64, imag: f64) -> PyResult<Value>` | Exact complex. |
 | `numeric::binary(rt, BinOp, a, b) -> PyResult<Value>` | Both operands exact numbers; every operator including `DivMod` (a tuple) and `Pow` (may give float or complex). Never `NotImplemented`. |
 | `numeric::unary(rt, UnaryOp, a)`, `numeric::pow_mod(rt, a, b, m)` | Same precondition. |

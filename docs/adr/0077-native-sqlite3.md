@@ -52,15 +52,41 @@ API. The options were:
 - A prepared `sqlite3_stmt` is owned through an `Rc`, finalized when its last owner drops it.
   The `Statement` object holds one reference. A cursor holds another for the statement it is
   executing or fetching, so collecting the cursor resets that statement and releases its table
-  locks (CPython's `cursor_clear`), whatever order the two objects are swept in. Connections
-  close with `sqlite3_close_v2`, which keeps the database open as a "zombie" until its last
-  statement and BLOB are released, so collection order does not matter. A connection that is
+  locks (CPython's `cursor_clear`), whatever order the two objects are swept in. The
+  connection keeps weak references to its statements and finalizes the live ones when it
+  is closed or collected (not when `__init__` runs again: cursors keep reading the old
+  database, as in CPython), then closes with `sqlite3_close_v2`: CPython's reference counting has already
+  finalized the statements of unreachable cursors by then, so without this the collector's
+  timing decided whether the close completed (a WAL checkpointed, locks released; it broke
+  `dbm.sqlite3`). A cursor still reachable at close then has no statement; its later use
+  raises "Cannot operate on a closed database." as before. BLOBs and backups still defer the
+  close (`sqlite3_close_v2`'s "zombie"). A connection that is
   never closed explicitly gets CPython's `__del__`: `ResourceWarning: unclosed database in …`,
   then it is closed.
 - Buffer arguments (parameters, function results, `deserialize`, BLOB writes) are taken with
   `PyBUF_SIMPLE`, so a strided buffer raises `BufferError`, as in CPython.
-- Threads are out of scope for x2. `check_same_thread` is accepted and validated, and the
-  same-thread check always passes.
+- SQLite calls that can block or run long (`open`, `close`, `prepare`, `step`, `exec`,
+  `blob_open`/`read`/`write`, `backup_init`/`step` and the backup's `sqlite3_sleep`) run with
+  the GIL released, as CPython's `Py_BEGIN_ALLOW_THREADS` brackets: `with_rt` publishes the
+  runtime for the callbacks and calls `release::released`; the closure holds only SQLite
+  handles and Rust-owned buffers. Every callback (functions, aggregates, window functions,
+  collations, authorizer, progress and trace handlers) takes the GIL back through
+  `callback_rt`, which uses the C API's `PyGILState_Ensure`/`Release` when the thread does not
+  hold it; registering a callback binds the C API first. Connections open with
+  `SQLITE_OPEN_FULLMUTEX`, so a connection shared with `check_same_thread=False` stays safe
+  with a library built multi-thread (`SQLITE_THREADSAFE=2`, macOS) rather than serialized.
+  `check_same_thread` is enforced at CPython's call sites (`pysqlite_check_thread`).
+- Before a cursor executes, statements that cursors nobody references left running are
+  reset: CPython's reference counting does it when the cursor goes away, and a running
+  statement holds a read transaction (an autocommit connection then commits nothing;
+  `VACUUM` fails). When more of the connection's statements run than survived the previous
+  such check, a young collection reclaims the unreachable cursors, whose sweep resets their
+  statements, and a full one follows if that left the count above the survivors' (the
+  abandoned cursor was promoted) (`Connection::release_abandoned_statements`). While
+  survivors keep running, a full collection is retried after 1, 2, 4, … executions (a stale
+  native-stack word can keep a dropped cursor alive through one collection). A cursor that
+  stays reachable keeps its statement running, as in CPython; a program that keeps adding
+  reachable running cursors pays a full collection per new one.
 
 ## Consequences
 
@@ -82,6 +108,5 @@ API. The options were:
 - History across IPython sessions does not work. IPython 9.18 saves history through a
   `HistorySavingThread`; when the thread cannot start, it falls back to an in-memory SQLite
   database. History within one session (`%history`, `%rerun`) works over that database.
-- The `ThreadTests` of `test_sqlite3` fail because they start threads.
   `docs/sqlite3-status.md` has the per-module comparison with CPython.
 - Building x2 needs libsqlite3: present on macOS, the `libsqlite3-dev` package on Linux.

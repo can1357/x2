@@ -719,12 +719,17 @@ object never reaches it).
 
 ### 11.1 `code` (`code::Code`, family `Code`, type `code`)
 
-Fixed-size object owning two out-of-line blocks, each one exact-size allocation (its
-tables are views into them):
+Fixed-size object (320 bytes, its own size class) owning two out-of-line blocks, each one exact-size
+allocation (its tables are views into them, each kept as a `u32` byte offset into its block
+and a `u32` length; the blocks and `words` are the direct pointers, and the K block starts the block):
 
 - **The block** (`build_block`, at load): the **K block** (`KBlockHeader` then the
   constants; `KBASE = K[0]`), `canon` (canonical words, immutable), `words` (execution copy;
-  quickening rewrites opcode bytes), `positions`, `exceptions`, `cells`, `slot_names`,
+  quickening rewrites opcode bytes), the position runs (eight bytes each, `pc: u16`, line
+  relative to `co_firstlineno`, end-line delta and both columns in a byte, when every run of
+  the code fits, which is 99.7% of the stdlib's code objects; the 20-byte `PositionEntry`
+  otherwise; `Code::positions()` decodes, `location(pc)` binary-searches either form),
+  `exceptions`, `cells`, `slot_names`,
   `loops`, the live tops, `hot` (the loop slots: `loop_counter(offset)`; the entry counter is
   `entry_counter()`, in the K block header; [jit.md](jit.md) §2, ADR 0026) and the **site
   descriptors**: `attr_name(i)`, `global_name(i)`, `call_kwnames(i)` (`None` for a call
@@ -732,6 +737,12 @@ tables are views into them):
   `item_site_count()`, with `attr_site_count()` … `iter_site_count()`.
 - **The cache arrays** (`attr_sites()` … `iter_sites()`), created cold on the code's first
   execution (`materialise`); empty before, with the K block header's cache pointers null.
+
+**Shared strings.** `load` interns `co_name` (an identifier, as CPython does), reuses it as
+`co_qualname` when the two are equal, and gives a nested code unit compiled from the same
+file its parent's `co_filename` object (CPython's marshal shares these through references):
+before, every code object held its own copies, about 0.8 MB of the 2.7 MB of strs after
+`import asyncio`.
 
 **Lazy execution state** (ADR 0037). Of the code objects a program loads, most never run
 (measured on CPython 3.14.6 importing `site` and eight common modules: 2,049 code objects,

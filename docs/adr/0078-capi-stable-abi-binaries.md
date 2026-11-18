@@ -123,3 +123,10 @@ whole-word reference counting, limited API 3.11 multi-phase with heap and variab
 and a 3.12 definition header, limited API 3.15 PEP 793 with `Py_mod_abi`) showed stale inline
 `Py_SIZE` of lists (`(0, 0, 0, 0, 5, 0, 0)` for CPython's `(2, 3, 2, 5, 5, 5, 0)`) and nothing
 else.
+
+## Addendum (Nov 18): `abi3t` loads (ADR 0123)
+
+The free-threading-agnostic stable ABI never reads an object layout (opaque `PyObject`), and
+CPython's default build loads it: `.abi3t-<multiarch>.so` and `.abi3t.so` moved from the refused
+group of decision 1 to `EXTENSION_SUFFIXES`, after the `abi3` suffixes, and are checked as
+stable-ABI files (decision 2). Decision 7's installer patch still offers `abi3` tags only.

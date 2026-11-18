@@ -240,6 +240,8 @@ than 3.14 (stable-ABI binaries) lacks the flag until `PyModuleDef_Init` writes t
 | 0x0200 | `PERSIST` | keep after `ob_refcnt` reaches 0 while bound (all bound heads; documents intent) |
 | 0x0400 | `IMMORTAL` | runtime-made immortal object (interned identifiers, empty singletons) |
 | 0x0800 | `REACHED` | tracked C-only block the running major collection reached (§10.4) |
+| 0x1000 | `FRESH` | immediate mirror a C API number constructor (`PyLong_From*`, `PyFloat_FromDouble`; `mirror::ret_fresh`) returned to its C caller, whose value x2 has not read since (`mirror::value` clears it): `_Py_Dealloc` frees it at count 0 instead of draining it (§5.2, ADR 0125) |
+| 0x2000 | `X2_REF` | the binding holds one counted reference for x2 (a tuple, str or bytes C still references was handed to x2); released when the x2 object dies, never a root (§5.3) |
 | others | reserved | Core assigns |
 
 ### 4.3 Kinds (`MirrorKind`, u8)
@@ -318,11 +320,19 @@ An unregistered kind falls back to `Object` (header only), so areas can land in 
 
 ### 4.5 Bindings
 
-`bindings` maps the address of an x2 heap object to its C object: a mirror, a `CObject`'s
-block (key = companion address), a statically allocated C type (key = its x2 `Type`), or a
-statically allocated extension instance (key = its companion). One entry per object; the C
-object's address is stable for the object's lifetime **and** while C holds references.
-Immediates are never bound: each crossing of an int or float makes a fresh mirror (§15).
+`bindings` maps the address of an x2 heap object to its C object: a mirror, a statically
+allocated C type (key = its x2 `Type`), or a statically allocated extension instance (key =
+its companion). One entry per object; the C object's address is stable for the object's
+lifetime **and** while C holds references. Immediates are never bound: each crossing of an int
+or float makes a fresh mirror (§15). An extension block bound to its `CObject` companion is
+not in `bindings` (ADR 0125): the companion holds its block, so `lookup` of a companion is a
+load; the block is listed on `CapiState::young` until its first weak sweep, then on
+`CapiState::natives` (the head's `link` is its index in the list it is on), and every walk
+over all bound objects (verifier roots, trial deletion, the major sweep, `binding_count`)
+covers both lists. `mirror::lookup` goes through a 256-entry direct-mapped cache of
+`bindings` (`lookup_cache`), kept exact by `mirror::bindings_insert`/`bindings_remove`, the
+only writers of the map; the builtin types map to their statics without a lookup
+(`types::type_to_c`).
 
 ### 4.6 Allocation
 
@@ -386,10 +396,21 @@ mirror::free_object(op)` frees a block whose last reference is gone (Core and W2
 - **Writers**: `PyUnicodeWriter` and `_PyUnicodeWriter` build a code-point buffer; `Finish`
   creates the x2 str. `PyBytesWriter` is a boxed `Vec<u8>`. The `Format` calls use W8's
   `PyUnicode_FromFormatV`/`PyBytes_FromFormatV`.
-- **Buffer protocol** (`buffer.rs`): `PyObject_GetBuffer` of an x2 exporter acquires a
-  memoryview with the consumer's flags (`buffer::memoryview_with_flags`) and fills the
-  `Py_buffer` from `buffer::raw_parts`; `view->internal` owns the view and the C copies of
-  format/shape/strides until `PyBuffer_Release`. An extension instance (`CObject`) whose type
+- **Buffer protocol** (`buffer.rs`): `PyObject_GetBuffer` of an x2 exporter acquires an
+  export with the consumer's flags (`objects::buffer::HeldExport`, no memoryview) and fills
+  the `Py_buffer` from it; `view->internal` is a `buffer::Hold` owning the export and the C
+  copies of format/shape/strides until `PyBuffer_Release`. Invariants of a held export:
+  (1) *rooted*: from before anything can allocate until its release, the hold is listed in
+  `CapiState::held_views` and `gc_hooks::report_roots` reports its roots (the exporter, a
+  Python exporter's objects) to every collection, minor and major, independently of threads;
+  `view->obj` is a counted reference to the exporter's mirror as in CPython; (2) *pinned*: the
+  export count stays raised while held, so a `bytearray` refuses to resize and a `memoryview`
+  refuses `release()` with CPython's `BufferError`s; the collector is non-moving, so `buf`
+  stays valid; (3) *released once, in any order, by any thread holding the interpreter's
+  GIL*: `PyBuffer_Release` unlists the hold (swap removal), drops the export count and runs a
+  Python exporter's `__release_buffer__` (an exception it raises is cleared); (4) *accounted*:
+  the hold's own bytes count as external heap memory from fill to release. An extension
+  instance (`CObject`) whose type
   chain has a C `bf_getbuffer` (reverse trampolines skipped,
   `types::slots_rev::is_reverse_getbuffer`) is called directly. x2 consumers of C exporters
   use `C_BUFFER_PROCS`; the export lease queues the C view on `CapiState::buffer_releases`,
@@ -507,6 +528,7 @@ All functions are `pub unsafe fn` in `mirror` (Core). `op` arguments are valid C
 | `value(rt, op) -> PyResult<Value>` | The x2 value of `op` (borrowed; `op`'s count unchanged). Binds a C-primary object first (kind `bind`, or `CObject` companion creation for natives), which may allocate. Statics map back through the static table; a headless C type through `tp_cache`; a statically allocated extension instance through its companion (created and rooted on first use). |
 | `steal(rt, op) -> PyResult<Value>` | `value` then `Py_DECREF(op)` (the value stays alive: it is in the caller's local). |
 | `from_result(rt, op) -> PyResult<Value>` | For results of C calls: null → `Err` (if no exception is pending: `SystemError("NULL result without error set")`); else `steal`. W5 adds the callable's name (§7). |
+| `steal_result(rt, op) -> PyResult<Value>` | `steal` for the result a C function returns to x2, called by the trampolines (`call::check_result`, `slots_fwd::raw_object`, `descr::attribute_result`) inside the call's `CallScope`; frees the result's mirror at once when it was bound during this call and C no longer counts it (§5.3). |
 | `lookup(value) -> Option<*mut PyObject>` | The existing C object of a bound value, without creating one (no count change). |
 | `ret(rt, r: PyResult<Value>) -> *mut PyObject` | `Ok(v)` → `new_ref(rt, v)`; `Err` → null. |
 | `ret_int(r: PyResult<()>) -> c_int`, `ret_bool(r: PyResult<bool>) -> c_int`, `ret_ssize(r: PyResult<isize>) -> isize` | `0`/`1`/value, `-1` on `Err`. |
@@ -557,7 +579,51 @@ When `_Py_Dealloc` sees an IMMEDIATE mirror it does not free it: the head goes o
 (flag QUEUED) and is freed when the outermost `CallScope` exits or at the next service. A
 drained mirror revived by an inline `Py_INCREF` before that (its count is > 0 again) is kept
 and dequeued. This keeps the pattern `v = PyFloat_FromDouble(x); PyList_Append(l, v);
-Py_DECREF(v); use(v)` valid within one C call.
+Py_DECREF(v); use(v)` valid within one C call. A `FRESH` immediate (made by a number
+constructor for its C caller, never read by x2 since) is freed at once instead: nothing but
+that caller ever held it, as in CPython (`PyList_Append` reads its value and clears the flag).
+
+### 5.3 Temporaries and shared hand-overs
+
+A bound mirror normally lives until its x2 object dies (the weak sweep orphans it). The
+argument tuple and keyword dict a trampoline makes for one C call (`METH_VARARGS`, `tp_new`,
+the `tp_call`/`tp_init` wrappers; never the shared empty tuple) are *temporaries*: when the
+call returns and C holds no reference, their mirrors are unbound and freed at once
+(`mirror::release_temporary`), CPython's timing for a call's argument tuple.
+
+A tuple, str or bytes C hands to x2 as a new reference while C keeps another
+reference (an iterator's reused result tuple, a cached object) keeps the handed-over
+reference as the binding's own (`X2_REF`): while the x2 object lives, C sees the count of a
+shared object, so `Py_REFCNT(result) == 1` reuse checks and in-place resizes do not modify an
+object Python still holds. The weak sweep releases that reference when the x2 object dies;
+the collector never counts it as a C reference (`mirror::c_count`).
+
+The result a C function returns to x2 is converted inside the call's scope by
+`mirror::steal_result`. When its mirror was bound during this call (it is on `young` at or past
+the index `young` had when the innermost `CallScope` was entered — `CapiState::call_mark`, valid
+only for the same `epoch`, which every weak sweep and every switch of the scope-owning thread
+advances), C holds no counted reference after the hand-over, and its kind only reflects the x2
+value (not `Native`, `NATIVE`, an instance of a C subtype that adds fields (its nearest
+extension type's `tp_basicsize` exceeds the kind's builtin struct), a tuple subtype (struct
+sequences keep hidden fields in C), `Type`, `Module`, `MemoryView`, `ByteArray`, `X2_REF` or
+immortal), the mirror is unbound and freed now (ADR 0125): the bound method
+`PyObject_GenericGetAttr` made, a scalar or tuple C built. A C-primary int, float, complex or
+exact tuple result that was never bound and whose only reference is the one handed over (numpy's
+scalars) is not bound at all: x2 takes the value and `_Py_Dealloc` frees the block. C code that
+kept an uncounted pointer to an object it returned (valid in CPython while Python holds the
+object) sees a freed block; `--gc-verify` poisons it.
+
+### 5.4 Poisoned frees (`--gc-verify`, debug builds)
+
+With `--gc-verify` (and in every debug build) a freed C block is not reused at once: its object
+part is filled with `0xDB` (`ob_refcnt` `0xDBDBDBDB`, which the inline `Py_INCREF`/`Py_DECREF`
+treat as immortal; `ob_type` a non-canonical address), its head is tagged freed, and it waits
+in a quarantine of the last 8192 freed blocks (`mirror::enable_poison`). A dangling
+`PyObject*` passed to any C API function that reads its x2 value aborts with
+`Fatal Python error: a freed (poisoned) C object … passed to the C API at <file:line>`
+(`mirror::value` is `#[track_caller]`), and C code that reads one finds the poisoned type
+pointer instead of a reused block. The C suite, Cython and abi3 tests, and the numpy gate under
+`--gc-verify` exercise every early free with it.
 
 ## 6. Reference-count rules
 
@@ -871,9 +937,11 @@ companion to `CapiHooks::finalize` after running a Python `__del__` of its class
 - **sweep_weak** (called with liveness after finalizer resurrection, so an object a dead `__del__`
   object still reaches is not swept): a minor collection visits only `CapiState::young` (bound
   heads listed with their `link` index; `mirror::unbind` unlists, so minors need no hash
-  lookups; older objects are live in a minor); a major one visits every binding. An extension
-  block whose companion died is unbound and queued for `tp_dealloc` unless the companion's type
-  has a finalizer. For every visited binding whose x2 object is not
+  lookups; older objects are live in a minor; a surviving extension block moves to
+  `CapiState::natives`); a major one visits every binding and every listed extension block
+  (`young` is emptied into `natives` first). Every sweep advances `CapiState::epoch` (§5.3). An
+  extension block whose companion died is unbound and queued for `tp_dealloc` unless the
+  companion's type has a finalizer. For every visited binding whose x2 object is not
   live: remove the entry; clear BOUND; if the C object's count is 0 queue it on `release`
   (QUEUED), else mark ORPHAN (`value = UNBOUND`). Request `POLL_WEAKREF` on `th` when anything was queued. No
   allocation, no C code, no Python.
@@ -923,10 +991,14 @@ Reference cycles through C objects are collected at major collections, CPython's
   `tp_finalize` not run yet (`FINALIZED`); if one ran, only releases the holds (the next
   collection retries, as resurrection is possible); else calls each tracked object's `tp_clear`
   and drops every pin, then releases the holds, so counts reach zero and `tp_dealloc` runs.
-- **Deviations.** C-only cyclic garbage never appears in `gc.garbage` under `DEBUG_SAVEALL`
-  (it has no x2 object; it is freed instead). Mirror kinds whose C storage holds references
-  other than pins and tuple items (cells, slices, methods, …) are external owners, so cycles
-  through those references still leak. Test: `capi/tests/t_cycles.c`.
+- **Owned mirror storage.** Trial deletion (`cycles::owned`) subtracts every reference a
+  bound mirror's own C storage holds: `tp_traverse`, pins, tuple items, slice
+  `start`/`stop`/`step`, builtin-function `m_self`/`m_module`, descriptor `d_type`/`d_name`,
+  datetime `tzinfo`, code fields and module `md_name`, so cycles through any of them are
+  collected (cells hold their value through pins).
+- **`DEBUG_SAVEALL`.** An explicit collection that keeps its garbage gives each C-only member
+  its x2 value (a companion) instead of clearing it; `gc.garbage` lists it after the
+  Python-visible members (`capi::take_saved_garbage`). Test: `capi/tests/t_cycles.c`.
 
 ## 11. Memory
 
@@ -1067,8 +1139,9 @@ GIL with; "the current thread state").
 | `PyTraceMalloc_Track/Untrack` return -2 (no traces) but count the bytes; OBJ debug hook adds no prefix; a second explicit `obj.__del__()` of a GC extension object is a no-op; `PyGC_Collect` notifies `gc.callbacks` asynchronously; `PyUnstable_GC_VisitObjects` skips C blocks that never crossed into Python | 0054 |
 | Interpreters that load extensions share one C API lock (they do not run in parallel); single-phase modules are refused also in legacy subinterpreters; `Py_NewInterpreter*`/`Py_EndInterpreter` keep failing as in 0071 §1; C code without the GIL must not read the binding-filled fields of static types | 0113 |
 | `Py_FinalizeEx` does not finalize; `PyCode_NewEmpty`/`PyUnstable_Code_New*` make stand-ins that report the given fields and raise `SystemError` when run; `PyFrame_New` frames start at `f_lasti` 0; `PyRun_AnyFile*` never runs an interactive loop | 0071 |
-| Stable-ABI binaries: `.abi3t*.so` and stable-ABI modules whose `Py_mod_abi` lacks `PyABIInfo_STABLE` are refused; inline `Py_SIZE` (limited API < 3.15) of a list/bytearray reads the length of its last hand-out or C API change; `PyModuleDef_Init` gives pre-3.14 definitions the static immortal header | 0078 |
+| Stable-ABI binaries (`.abi3*.so` and, since ADR 0123, `.abi3t*.so`): modules whose `Py_mod_abi` lacks `PyABIInfo_STABLE` are refused, as are CPython's version-specific `.cpython-315{,t}-*.so`; inline `Py_SIZE` (limited API < 3.15) of a list/bytearray reads the length of its last hand-out or C API change; `PyModuleDef_Init` gives pre-3.14 definitions the static immortal header | 0078, 0123 |
 | C method errors name the descriptor for bound calls; x2 builtins show a synthesized `PyMethodDef` (`METH_VARARGS\|METH_KEYWORDS`, raising entry); C writes to the synthesized definitions of x2 builtins are not reflected; `PyFunction_SetVectorcall` ignored, function watchers never fire; `PyWrapper_New` checks the receiver | 0059 |
+| A C function's result whose C object was made during the call, and a `PyLong_From*`/`PyFloat_FromDouble` number x2 never read, are freed when C no longer counts them, though Python may still hold the value: an uncounted C pointer kept to such an object dangles (§5.2, §5.3) | 0125 |
 
 ## 16. Wave-1 areas
 

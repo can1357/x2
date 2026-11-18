@@ -43,15 +43,17 @@ accelerators and others (`TODO.md` §5). PLAN-2 Phase 15 names the route: CPytho
   `capi/include` (`-bundle -undefined dynamic_lookup` on macOS, `-shared` on Linux, `-arch` for
   the Cargo target on macOS) into `$OUT_DIR/lib-dynload/` and copies them to
   `<profile dir>/lib-dynload` (`target/release/lib-dynload`, beside `target/release/x2`).
-  `sys.path` lists x2's module directory after the stdlib's `lib-dynload`
+  `sys.path` lists x2's module directory before the stdlib's `lib-dynload` (ADR 0124; after it
+  until then)
   (`vm::program::dynload_directory`): the first of `<binary dir>/lib-dynload` and
   `<binary dir>/../lib/x2/lib-dynload` that exists, for the binary's resolved path and then
-  a `venv --copies` environment's `home`, else the building profile's `lib-dynload`, which
-  `x2` compiles in from its own `OUT_DIR` (`vm::program::BuildTree`: only the executable's
-  crate holds a build path, so a target directory copied to another checkout names the new
-  tree after its first rebuild). A copied installation therefore keeps its modules: copy the
-  binary and its `lib-dynload` directory together. Cross builds for another OS build no
-  modules.
+  a `venv --copies` environment's `home`, else the building profile's `lib-dynload`, else the
+  newest `lib-dynload` in `vm`'s `$OUT_DIR` under that profile (a build cache replaying the
+  script restores only `$OUT_DIR`). `x2` compiles in the profile from its own `OUT_DIR`
+  (`vm::program::BuildTree`: only the executable's crate holds a build path, so a target
+  directory copied to another checkout names the new tree after its first rebuild). A copied
+  installation therefore keeps its modules: copy the binary and its `lib-dynload` directory
+  together. Cross builds for another OS build no modules.
 - **Dependencies.** Each external library is found by compiling and linking a probe program
   for the target. OpenSSL: `X2_OPENSSL_DIR`, `OPENSSL_DIR`, Homebrew's `openssl@3`
   (`/opt/homebrew`, `/usr/local`), then the compiler's default paths; version 1.1.1 or later

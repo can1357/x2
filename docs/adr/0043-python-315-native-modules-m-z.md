@@ -35,3 +35,4 @@ Programs that profile themselves with `cProfile`/`profiling.tracing` fail with a
 import error instead of producing wrong statistics; `profile` remains available. A native
 `_lsprof` built on `sys.monitoring` callbacks (ADR 0027) would make `profiling.tracing`
 work; sampling would additionally need a remote-memory reader and is out of scope.
+(Superseded for sampling by ADR 0122: `_remote_debugging` over a cooperative channel.)

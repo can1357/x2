@@ -145,8 +145,7 @@ template description.
 ## Default policy revisited (2026-11-18, w26-linux)
 
 **Decision (user, 2026-11-18 04:20; ADR 0166): `--jit=on` and `--baseline=on` are both the
-default.** The
-tier takes the code the JIT declines (the entry trip prefers an entry trace when the JIT is on,
+default.** The tier takes the code the JIT declines (the entry trip prefers an entry trace when the JIT is on,
 see "The tier with the tracing JIT"), and everything with `--jit=off`. `--jit=off` and
 `--baseline=off` stay as explicit switches; `--record` turns the JIT off (its text recorder takes
 every trip). The defaults live in `vm::program::parse_command_line`

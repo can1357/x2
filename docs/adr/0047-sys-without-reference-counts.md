@@ -26,6 +26,7 @@ reference counts and no pymalloc.
   `is_enabled()` reflects `--jit=on`, `is_active()` is `False` (a native call never runs inside
   a trace).
 - `remote_exec` stays absent: x2 cannot run code injected from another process.
+  (Superseded by ADR 0122: `sys.remote_exec` over x2's cooperative channel.)
 
 Messages, text signatures and docstrings are the oracle's.
 

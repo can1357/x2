@@ -332,6 +332,18 @@ hex, up to 64 bits), `--cache-stats`; the corpus runner passes them through (`X2
   counters: `vm.cache_stats() -> Option<&quicken::CacheStats>`, `stats.kinds[SiteKind::K as
   usize]` (`specialised failed misses despecialised disabled`),
   `stats.quickened_executions(SiteKind::K)`.
+- **Plan statistics (debug builds only, `vm::quicken::plans`)**: under `--cache-stats` a debug
+  build follows the kind lines with process-wide `plan-stats` lines (release builds compile the
+  counters to nothing): `plan-stats op=NAME installed=N executed=N misses=N failed=N
+  disabled=N` per opcode with counters (a quickened form's installs, executions and misses; a
+  canonical opcode's failed and given-up attempts), then `plan-stats op=NAME variant=LABEL
+  installed=N taken=N` per plan variant: the fast path a plan selects inside its form (call
+  plans: `exact`, `defaults`, `bound`, `callable`, `generator`, `keywords`, `keywords_bound`,
+  `len`, `ord`, `next`, `isinstance`, `class_py_init`, `class_allocate_only`, `list_append`,
+  `list_append_grow`, `native_direct`/`native_generic`, `construct`, `type_of`; `ITER_NEXT_NATIVE`
+  `dict_leaf`, `dict_items_leaf`, `row_into`, `next`; `LOAD_ATTR_GETSET` `bound_method`). A plan
+  installed but never taken, or a variant never installed on a workload that should use it, is
+  the audit's signal. The harness ignores these lines (their prefix is not `cache-stats `).
 
 ## 6. Interactions
 

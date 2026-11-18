@@ -37,9 +37,11 @@ companion is reachable. The collector never runs C or Python code during a colle
   drops its holds, so counts reach zero and `tp_dealloc` runs. `gc.collect()` counts them as
   CPython does: x2 companions and objects through the census (which follows the C edges),
   C-only blocks through `Rt::note_capi_cyclic`.
-- Not collected: cycles through untracked or non-GC C objects (as in CPython) and through
-  mirror storage other than pins and tuple items. `DEBUG_SAVEALL` saves the Python-visible
-  members only. Contract: `docs/contracts/capi.md` §10.4; test `capi/tests/t_cycles.c`.
+- Not collected: cycles through untracked or non-GC C objects (as in CPython). Cycles through
+  mirror storage (pins, tuple items, slices, builtin methods, descriptors, datetimes, code,
+  modules) are collected: trial deletion subtracts those references (Nov 18). `DEBUG_SAVEALL`
+  saves C-only members too, with their companions. Contract: `docs/contracts/capi.md` §10.4;
+  test `capi/tests/t_cycles.c`.
 
 ## Evidence
 
