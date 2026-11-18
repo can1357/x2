@@ -4,7 +4,8 @@
 #ifndef X2_SHIM_PYCORE_LONG_H
 #define X2_SHIM_PYCORE_LONG_H
 
-// CPython reaches pycore_pymem.h through this header (pycore_runtime.h).
+// CPython reaches pycore_pymem.h and <stdbool.h> through this header (pycore_runtime.h).
+#include <stdbool.h>
 #include "pycore_pymem.h"
 
 // A borrowed reference to the int 0 (CPython's immortal small int; here one reference per
@@ -28,6 +29,32 @@ _PyLong_GetOne(void)
         one = PyLong_FromLong(1);
     }
     return one;
+}
+
+// Whether the int OP is negative (CPython reads the sign bits of the object; here its sign).
+static inline int
+_PyLong_IsNegative(const PyLongObject *op)
+{
+    int sign;
+    (void)PyLong_GetSign((PyObject *)op, &sign);
+    return sign < 0;
+}
+
+// Whether the int OP is zero.
+static inline int
+_PyLong_IsZero(const PyLongObject *op)
+{
+    int sign;
+    (void)PyLong_GetSign((PyObject *)op, &sign);
+    return sign == 0;
+}
+
+// The int OBJ in BASE 2, 8, 10 or 16 with CPython's prefixes (`-0x1f`), as bin(), oct(),
+// int.__repr__() and hex() write it.
+static inline PyObject *
+_PyLong_Format(PyObject *obj, int base)
+{
+    return PyNumber_ToBase(obj, base);
 }
 
 #define _X2_UNSIGNED_INT_CONVERTER(NAME, TYPE)                     \
