@@ -2,15 +2,15 @@
 //! mark incrementally in slices and finish stop-the-world.
 //!
 //! **Minor.** Roots are the embedder's precise roots ([`RootSource::report`]), every word of
-//! the native stack and callee-saved registers, and the fields of every remembered old
-//! object. Old objects count as live and are not traced; young objects reached are marked,
+//! the native stack and callee-saved registers, and remembered old objects or their dirty
+//! cards. Other old objects count as live without tracing; young objects reached are marked,
 //! get `OLD | WATCH` and are promoted by the sweep, which visits only the young arenas.
 //!
 //! **Major.** A cycle pushes the same precise and conservative roots plus the frozen objects
 //! and the finalizer queue, then marks in slices between allocations. The barrier keeps
-//! every store into an old object in the remembered set, and objects become old (`WATCH`)
-//! the moment they are marked, so the final phase only has to rescan the roots, the marked
-//! remembered owners and the marked objects allocated during the cycle before it sweeps
+//! new edges from old objects in remembered owners or cards. Objects become old (`WATCH`)
+//! the moment they are marked, so the final phase only has to rescan the roots, marked
+//! remembered owners or cards, and marked objects allocated during the cycle before it sweeps
 //! everything.
 //!
 //! Both end with the weak sweep, finalizer discovery and the sweep proper. Collection runs
@@ -434,6 +434,7 @@ impl Heap {
         for &owner in &remembered {
             self.trace_children(owner, &mut tracer);
         }
+        self.trace_dirty_cards(Scope::Young, &mut tracer);
         self.mark(&mut tracer, Scope::Young, usize::MAX);
         self.sweep_weak(Scope::Young);
         self.queue_dead_finalizers(Scope::Young, &mut tracer);
@@ -497,6 +498,7 @@ impl Heap {
                 self.trace_children(owner, &mut tracer);
             }
         }
+        self.trace_dirty_cards(Scope::Full, &mut tracer);
         let marked_young: Vec<NonNull<GcHeader>> = self
             .arenas
             .marked_young()
@@ -582,6 +584,7 @@ impl Heap {
         self.stats.live_objects += census.promoted_objects;
         self.stats.live_bytes += census.promoted_bytes;
         self.stats.promoted_objects += census.promoted_objects as u64;
+        self.cards.get_mut().clear();
         let remembered = mem::take(self.remembered.get_mut());
         for owner in remembered {
             // SAFETY: remembered owners are allocated old objects.
@@ -1692,6 +1695,74 @@ mod tests {
             GcFlags::OLD.with(GcFlags::WATCH),
             "the remembered set is emptied by the minor"
         );
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    /// Write two distinct edges in one bulk barrier, returning no conservative root.
+    #[inline(never)]
+    fn store_card_pair(fixture: &mut Fixture, owner: NonNull<Holder>, at: usize) -> [usize; 2] {
+        let pair = [int(at as i64), int(at as i64 + 1)].map(|n| fixture.pair(n, Value::NONE));
+        // SAFETY: the holder is rooted and both slots are initialised and in bounds.
+        unsafe {
+            let holder = owner.as_ref();
+            assert!(at + 2 <= holder.len);
+            holder
+                .items
+                .add(at)
+                .cast::<[Value; 2]>()
+                .write(pair.map(value));
+            fixture
+                .heap
+                .barrier_range(owner.cast(), holder.len, at..at + 2);
+        }
+        pair.map(|p| hide(p.addr().get()))
+    }
+
+    #[test]
+    fn dirty_cards_keep_disjoint_and_boundary_crossing_writes() {
+        let mut fixture = Fixture::small();
+        let owner = fixture.holder(&vec![Value::NONE; 17_000]);
+        fixture.roots().extra.push(value(owner));
+        collect_young(&mut fixture);
+        for kind in [CollectionKind::Minor, CollectionKind::Major] {
+            if kind == CollectionKind::Major {
+                mark_to_completion(&mut fixture);
+            }
+            let starts = [127, 8191, 16_700, 1023];
+            let children = starts.map(|at| store_card_pair(&mut fixture, owner, at));
+            assert_eq!(fixture.heap.verify(), Ok(()));
+            match kind {
+                CollectionKind::Minor => collect_young(&mut fixture),
+                CollectionKind::Major => finish_cycle(&mut fixture),
+            }
+            for (at, [left, right]) in starts.into_iter().zip(children) {
+                assert_eq!(first_of(&fixture, left), int(at as i64));
+                assert_eq!(first_of(&fixture, right), int(at as i64 + 1));
+            }
+            assert_eq!(fixture.heap.verify(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_partial_barrier_neither_covers_clean_cards_nor_masks_a_full_barrier() {
+        let mut fixture = Fixture::small();
+        let owner = fixture.holder(&vec![Value::NONE; 4096]);
+        fixture.roots().extra.push(value(owner));
+        collect_young(&mut fixture);
+        store_card_pair(&mut fixture, owner, 0);
+        let young = fixture.pair(int(42), Value::NONE);
+        // SAFETY: slot 4095 exists. Intentionally omit its barrier until after verification.
+        unsafe { owner.as_ref().items.add(4095).write(value(young)) };
+        assert_eq!(
+            fixture.heap.verify(),
+            Err(VerifyError::UnrecordedEdge {
+                object: owner.addr().get(),
+                target: young.addr().get(),
+            })
+        );
+        fixture.heap.barrier(owner.cast());
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        collect_young(&mut fixture);
         assert_eq!(fixture.heap.verify(), Ok(()));
     }
 

@@ -1,7 +1,8 @@
 //! The heap verifier: a full walk checking the invariants the collector relies on.
 
+use core::ops::Range;
 use core::ptr::NonNull;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use abi::{GcFlags, GcHeader, ObjKind};
 
@@ -18,9 +19,9 @@ impl Heap {
     /// Generational and incremental invariants too: `OLD` agrees with the object's age,
     /// `WATCH` is set exactly on old objects that are not `REMEMBERED`, `REMEMBERED` exactly
     /// on the objects in the remembered set; outside a major cycle no old, unremembered
-    /// object refers to a young one ([`VerifyError::UnrecordedEdge`]); during a major cycle
-    /// no marked, unremembered object refers to an object that is neither marked nor on the
-    /// mark stack ([`VerifyError::LostEdge`]).
+    /// object refers to a young one outside its recorded cards ([`VerifyError::UnrecordedEdge`]);
+    /// during a major cycle no marked, unremembered object refers from a clean slot to an
+    /// object that is neither marked nor on the mark stack ([`VerifyError::LostEdge`]).
     ///
     /// Costs a walk of the whole heap. Run it between mutator steps (for example after every
     /// allocation in stress mode); it allocates nothing on the heap and never collects. The
@@ -47,7 +48,17 @@ impl Heap {
         } else {
             HashSet::new()
         };
-        let sets = Sets { remembered, gray };
+        let mut cards: HashMap<_, Vec<_>> = HashMap::new();
+        self.cards.borrow().ranges(|owner, slots| {
+            if !remembered.contains(&owner) {
+                cards.entry(owner).or_default().push(slots);
+            }
+        });
+        let sets = Sets {
+            remembered,
+            gray,
+            cards,
+        };
         for object in self.arenas.objects().chain(self.large.objects()) {
             self.verify_object(object, &mut tracer, &sets)?;
         }
@@ -103,7 +114,7 @@ impl Heap {
         }
         // SAFETY: the header was validated above.
         let flags = unsafe { object.as_ref() }.flags();
-        self.verify_generation(object, flags, &targets, sets)
+        self.verify_generation(object, flags, &targets, sets, tracer)
     }
 
     /// Checks the age, barrier and marking invariants of one object with flags `flags` and
@@ -114,6 +125,7 @@ impl Heap {
         flags: GcFlags,
         targets: &[NonNull<GcHeader>],
         sets: &Sets,
+        tracer: &mut Tracer,
     ) -> Result<(), VerifyError> {
         let addr = object.addr().get();
         let old = self.is_old(addr);
@@ -132,16 +144,23 @@ impl Heap {
         if remembered {
             return Ok(());
         }
+        let mut covered = HashSet::new();
+        if let Some(cards) = sets.cards.get(&object) {
+            for slots in cards {
+                self.trace_card(object, slots.clone(), tracer);
+            }
+            covered.extend(tracer.drain());
+        }
         for &target in targets {
             let target_addr = target.addr().get();
-            if !self.marking && old && !self.is_old(target_addr) {
+            if !self.marking && old && !self.is_old(target_addr) && !covered.contains(&target) {
                 return Err(VerifyError::UnrecordedEdge {
                     object: addr,
                     target: target_addr,
                 });
             }
             let reachable = self.is_marked(target_addr) || sets.gray.contains(&target);
-            if self.marking && marked && !reachable {
+            if self.marking && marked && !reachable && !covered.contains(&target) {
                 return Err(VerifyError::LostEdge {
                     object: addr,
                     target: target_addr,
@@ -156,6 +175,7 @@ impl Heap {
 struct Sets {
     remembered: HashSet<NonNull<GcHeader>>,
     gray: HashSet<NonNull<GcHeader>>,
+    cards: HashMap<NonNull<GcHeader>, Vec<Range<usize>>>,
 }
 
 #[cfg(test)]

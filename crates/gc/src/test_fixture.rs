@@ -101,7 +101,8 @@ unsafe fn trace_holder(object: NonNull<GcHeader>, tracer: &mut Tracer) {
     tracer.buffer(holder.items);
     if !holder.items.is_null() {
         // SAFETY: the first `len` values of the buffer are initialised.
-        tracer.values(unsafe { slice::from_raw_parts(holder.items, holder.len) });
+        let items = unsafe { slice::from_raw_parts(holder.items, holder.len) };
+        tracer.values(&items[tracer.item_range(holder.len)]);
     }
 }
 

@@ -1,5 +1,6 @@
 //! [`Tracer`]: the sink a kind's trace function reports outgoing references to.
 
+use core::ops::Range;
 use core::ptr::NonNull;
 
 use abi::{GcHeader, Value};
@@ -22,37 +23,58 @@ pub enum TraceMode {
 ///
 /// The collector drains it as its gray stack. Tests of trace functions can drain it with
 /// [`Tracer::pop`] to see exactly which edges were reported.
-#[derive(Default)]
 pub struct Tracer {
     /// Reported references not yet processed.
     pending: Vec<NonNull<GcHeader>>,
     /// What the edges are collected for.
     mode: TraceMode,
+    /// Logical entries to visit. Only a remembered card narrows the full range.
+    items: Range<usize>,
+}
+
+impl Default for Tracer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Tracer {
     /// An empty tracer.
     pub const fn new() -> Self {
+        Self::with_mode(TraceMode::Mark)
+    }
+
+    const fn with_mode(mode: TraceMode) -> Self {
         Self {
             pending: Vec::new(),
-            mode: TraceMode::Mark,
+            mode,
+            items: 0..usize::MAX,
         }
     }
 
     /// An empty tracer for the cyclic-garbage census (`heap/cycles.rs`).
     pub(crate) const fn for_census() -> Self {
-        Self {
-            pending: Vec::new(),
-            mode: TraceMode::Census,
-        }
+        Self::with_mode(TraceMode::Census)
     }
 
     /// An empty tracer for the verifier (`heap/verify.rs`).
     pub(crate) const fn for_verifier() -> Self {
-        Self {
-            pending: Vec::new(),
-            mode: TraceMode::Verify,
-        }
+        Self::with_mode(TraceMode::Verify)
+    }
+
+    /// Entries to visit in a list or hash table: all live slots on a full walk, or the
+    /// remembered card clipped to today's extent if the container has since shrunk.
+    #[inline]
+    pub fn item_range(&self, len: usize) -> Range<usize> {
+        self.items.start.min(len)..self.items.end.min(len)
+    }
+
+    /// Only this owner's visit is restricted. Children subsequently drained from the gray
+    /// stack must always receive a full visit.
+    pub(crate) fn with_item_range(&mut self, slots: Range<usize>, visit: impl FnOnce(&mut Self)) {
+        self.items = slots;
+        visit(self);
+        self.items = 0..usize::MAX;
     }
 
     /// What the edges are collected for.

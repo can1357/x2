@@ -15,6 +15,7 @@
 //! marking cycle) only moves those two limits, so the fast path stays two increments and
 //! two compares whatever is configured.
 
+mod cards;
 mod collect;
 mod cycles;
 mod finalize;
@@ -207,6 +208,8 @@ pub struct Heap {
     /// Old objects stored into since the last collection: every object with `REMEMBERED`.
     /// The barrier's slow path appends through a shared reference.
     remembered: RefCell<Vec<NonNull<GcHeader>>>,
+    /// Partial writes on old, watched owners; a whole-owner barrier supersedes these cards.
+    cards: RefCell<cards::DirtyCards>,
     /// Set while a major marking cycle is in progress.
     marking: bool,
     stack_base: StackBase,
@@ -277,6 +280,7 @@ impl Heap {
             roots: None,
             tracer: Tracer::new(),
             remembered: RefCell::new(Vec::new()),
+            cards: RefCell::default(),
             marking: false,
             stack_base: StackBase::default(),
             native_floor: None,
@@ -1084,11 +1088,13 @@ impl Heap {
     }
 
     /// Records `bytes` of memory a live object obtained outside the heap; it counts toward
-    /// the nursery like heap allocation.
-    pub const fn note_external_alloc(&mut self, bytes: usize) {
+    /// the nursery like heap allocation. Cursors holding more slots than the triggers now
+    /// allow give them up, so the next allocation sees the lowered limit.
+    pub fn note_external_alloc(&mut self, bytes: usize) {
         self.stats.external_bytes += bytes;
         self.external_since_collection += bytes;
         self.refresh_limits();
+        self.trim_cursors();
     }
 
     /// Records that a live object gave back `bytes` of memory it owned outside the heap.
@@ -1505,6 +1511,16 @@ mod tests {
     fn external_memory_counts_against_the_byte_budget() {
         let mut heap = heap_with_budget(64);
         heap.note_external_alloc(60);
+        alloc(&mut heap, 16);
+        assert_eq!(heap.stats().collections, 1);
+    }
+
+    #[test]
+    fn external_memory_noted_while_a_cursor_holds_slots_triggers_the_next_allocation() {
+        let mut heap = heap_with_budget(4096);
+        alloc(&mut heap, 16);
+        assert_eq!(heap.stats().collections, 0, "the refill took slots for later allocations");
+        heap.note_external_alloc(4096);
         alloc(&mut heap, 16);
         assert_eq!(heap.stats().collections, 1);
     }
