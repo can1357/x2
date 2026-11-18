@@ -292,13 +292,12 @@ fn over_the_cap(buf: &IrBuf, state: &Unroll, carried: Carried) -> Vec<u16> {
             continue;
         };
         let class = usize::from(float(left));
-        match loads.iter_mut().find(|(known, _)| *known == load) {
-            Some((_, counts)) => counts[class] += 1,
-            None => {
-                let mut counts = [0, 0];
-                counts[class] = 1;
-                loads.push((load, counts));
-            }
+        if let Some((_, counts)) = loads.iter_mut().find(|(known, _)| *known == load) {
+            counts[class] += 1;
+        } else {
+            let mut counts = [0, 0];
+            counts[class] = 1;
+            loads.push((load, counts));
         }
     }
     // The costliest first (the later one of two alike: the earlier is the likelier to be

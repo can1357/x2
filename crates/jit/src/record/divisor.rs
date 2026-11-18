@@ -30,7 +30,7 @@ thread_local! {
 }
 
 /// Stops speculating on the divisor of the instruction at address `site`.
-pub(crate) fn refuse(site: usize) {
+pub fn refuse(site: usize) {
     REFUSED.with(|refused| {
         let mut refused = refused.borrow_mut();
         if refused.len() < REFUSED_MAX {
