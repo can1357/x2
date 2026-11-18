@@ -696,7 +696,14 @@ snap 0 ins 0002 pc 0 top 30 depth 0 flags 0 count 0 mcofs 0 [ ]
 snap 2 ins 0029 pc 2 top 30 depth 0 flags 0 count 0 mcofs 0 [ {entries}]"
     );
     let mut machine = Machine::new();
-    for (x, y) in [(1.5, 0.25), (3.0, 3.0), (-8.0, 0.5), (0.0, 0.0), (1e300, -1e299), (2.0, f64::NAN)] {
+    for (x, y) in [
+        (1.5, 0.25),
+        (3.0, 3.0),
+        (-8.0, 0.5),
+        (0.0, 0.0),
+        (1e300, -1e299),
+        (2.0, f64::NAN),
+    ] {
         check(&mut machine, &text, &[flt(x), flt(y)]);
     }
 }

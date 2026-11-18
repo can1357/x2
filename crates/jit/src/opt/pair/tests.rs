@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use super::*;
+use crate::ir::CallId;
 use crate::ir::dump::dump;
 use crate::ir::interp::{self, Config, Env, Outcome, Width};
 use crate::ir::parse::parse;
 use crate::ir::types::canonical_f64;
 use crate::ir::verify::verify;
-use crate::ir::CallId;
 
 const HEAD: &str = "trace 1 start 4
 k K001 none KPRI
@@ -154,7 +154,10 @@ fn run(buf: &IrBuf, slots: &[f64]) -> String {
     match interp::run(buf, &mut memory, &CONFIG).expect("runs") {
         Outcome::Exit(exit) => {
             let slots: Vec<(u32, u64)> = exit.slots.iter().map(|s| (s.slot, s.bits)).collect();
-            format!("{:?} snap {} pc {} {slots:x?}", exit.kind, exit.snapno, exit.pc)
+            format!(
+                "{:?} snap {} pc {} {slots:x?}",
+                exit.kind, exit.snapno, exit.pc
+            )
         }
         Outcome::Limit { iterations } => format!("limit {iterations}"),
     }
@@ -193,7 +196,10 @@ fn two_roots_and_two_quotients_become_one_pair_each() {
     // The second root's operand chain moved in front of the pair, which stands where the
     // first root stood: right after the first guard.
     let text = dump(&out);
-    let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle}\n{text}"));
+    let at = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("{needle}\n{text}"))
+    };
     assert!(at("> nil GE 0007 K004") < at("flt MUL 0004 0004"), "{text}");
     assert!(at("flt MUL 0004 0004") < at(" FSQRT2 "), "{text}");
     assert!(at(" FSQRT2 ") < at("> nil NE "), "{text}");
@@ -247,7 +253,12 @@ fn a_loop_is_paired_in_its_pre_roll_and_in_its_body() {
     for x in SPECIAL.into_iter().chain([47.5, 49.0, 3.0]) {
         for y in SPECIAL {
             let slots = [x, y, 0.5];
-            assert_eq!(run(&out, &slots), run(&plain, &slots), "{slots:?}\n{}", dump(&out));
+            assert_eq!(
+                run(&out, &slots),
+                run(&plain, &slots),
+                "{slots:?}\n{}",
+                dump(&out)
+            );
         }
     }
 }
@@ -373,7 +384,10 @@ snap 1 ins 0007 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0004 3:0005 ]
     load(&good);
     for (from, to) in [
         // Not adjacent.
-        ("0005 flt FHI 0004\n0006 flt ADD 0002 0003", "0005 flt ADD 0002 0003\n0006 flt FHI 0004"),
+        (
+            "0005 flt FHI 0004\n0006 flt ADD 0002 0003",
+            "0005 flt ADD 0002 0003\n0006 flt FHI 0004",
+        ),
         // Of no pair.
         ("0004 flt FSQRT2 0002 0003", "0004 flt ADD 0002 0003"),
     ] {
@@ -386,5 +400,10 @@ snap 1 ins 0007 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0004 3:0005 ]
     // A division pair takes its operands as two `CARG`s of floats.
     let text = good.replace("0004 flt FSQRT2 0002 0003", "0004 flt FDIV2 0002 0003");
     let buf = parse(&text).expect("parses");
-    assert!(verify(&buf, None).expect_err("FDIV2 of floats").to_string().contains("FDIV2"));
+    assert!(
+        verify(&buf, None)
+            .expect_err("FDIV2 of floats")
+            .to_string()
+            .contains("FDIV2")
+    );
 }

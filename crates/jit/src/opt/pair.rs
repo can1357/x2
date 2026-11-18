@@ -90,8 +90,7 @@ fn chain(buf: &IrBuf, at: IrRef, roots: &[IrRef]) -> Option<Vec<IrRef>> {
             if chain.contains(&operand) {
                 continue;
             }
-            if roots.contains(&operand) || chain.len() == MAX_CHAIN || !movable(buf.ins(operand))
-            {
+            if roots.contains(&operand) || chain.len() == MAX_CHAIN || !movable(buf.ins(operand)) {
                 return None;
             }
             chain.push(operand);
@@ -164,7 +163,8 @@ fn apply(
             Slot::Old(old) => {
                 let ins = buf.ins(IrRef(REF_BIAS + old as u16));
                 let info = ins.op().info();
-                let operand = |mode: Operand, r: u16| if mode == Operand::Ref { remap(r) } else { r };
+                let operand =
+                    |mode: Operand, r: u16| if mode == Operand::Ref { remap(r) } else { r };
                 IrIns::new(
                     ins.op(),
                     ins.t,
@@ -181,7 +181,9 @@ fn apply(
                 IrIns::new(IrOp::CARG, IrType::NIL, remap(x), remap(y))
             }
             Slot::Pair => match kind {
-                Kind::Sqrt => IrIns::new(IrOp::FSQRT2, first.t, remap(first.op1), remap(second.op1)),
+                Kind::Sqrt => {
+                    IrIns::new(IrOp::FSQRT2, first.t, remap(first.op1), remap(second.op1))
+                }
                 Kind::Div => IrIns::new(IrOp::FDIV2, first.t, pair.0 - 2, pair.0 - 1),
             },
             Slot::High => IrIns::new(IrOp::FHI, second.t, pair.0, 0),

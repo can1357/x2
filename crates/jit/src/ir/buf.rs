@@ -471,7 +471,9 @@ impl IrBuf {
             data = entry.is_frame();
             let mut word = entry.with_value(remap(entry.value()));
             if entry.is_store() {
-                word = SnapEntry((word.0 & !(0xffff << 48)) | (u64::from(remap(entry.store_object()).0) << 48));
+                word = SnapEntry(
+                    (word.0 & !(0xffff << 48)) | (u64::from(remap(entry.store_object()).0) << 48),
+                );
             }
             *entry = word;
         }
@@ -888,8 +890,14 @@ mod tests {
         assert_eq!(buf.snapshot_at(guard), Some(1));
         let y = buf.emit(IrOp::MUL, flt, a.0, a.0).expect("room");
         let store = SnapEntry::store(x, crate::ir::StoreTarget::Inline(1), y);
-        buf.snapshot(6, 2, 0, 0, &[store, SnapEntry::new(0, x, 0), SnapEntry::new(1, y, 0)])
-            .expect("room");
+        buf.snapshot(
+            6,
+            2,
+            0,
+            0,
+            &[store, SnapEntry::new(0, x, 0), SnapEntry::new(1, y, 0)],
+        )
+        .expect("room");
         // `y` moves in front of `x`.
         let (new_y, new_x, new_guard) = (x, IrRef(x.0 + 1), IrRef(x.0 + 2));
         let insts = vec![
