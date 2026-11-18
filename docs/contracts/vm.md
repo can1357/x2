@@ -1171,11 +1171,13 @@ Code cache (ADR 0033): `source::compile_module(vm, path, filename, &Options) ->
 PyResult<CodeUnit>` compiles every module the importer loads from a source file through
 `compiler::cache::{encode, decode, magic}` blobs stored in `.pyc` files named as `importlib.util.cache_from_source` names them (`__pycache__/<stem>.x2-315.pyc`, ADR 0033),
 under `sys.pycache_prefix`, or in the per-user cache (`$XDG_CACHE_HOME/x2/code`,
-`~/Library/Caches/x2/code`, `~/.cache/x2/code`; always for the standard library); keyed by
+`~/Library/Caches/x2/code`, `~/.cache/x2/code`, one subdirectory per bytecode format magic;
+always for the standard library); keyed by
 the bytecode format magic, the source's canonical path, size and mtime (ns), the code filename and the
 options; entries carry a checksum and only units that pass `compiler::verify` are written, so a matching entry is decoded strictly without re-verifying; writes only when
 `sys.dont_write_bytecode` is false (the command line sets it from `-B`/
-`PYTHONDONTWRITEBYTECODE`; embedded interpreters keep `True`); `X2_CODE_CACHE=0` disables
+`PYTHONDONTWRITEBYTECODE`; embedded interpreters keep `True`), except standard-library entries
+in the per-user cache, written regardless; `X2_CODE_CACHE=0` disables
 it; `source::code_cache_stats(vm) -> CodeCacheStats { hits, misses, writes }`.
 
 Frozen-module precedence: on the untouched meta path the modules CPython freezes load from

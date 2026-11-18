@@ -32,10 +32,13 @@ the verifier is mandatory for anything loaded from disk.
   lookup order: `sys.pycache_prefix/<source dir>/<stem>.x2-315.pyc` when a prefix is set
   (only there); otherwise `<source dir>/__pycache__/<stem>.x2-315.pyc` (`.opt-N` under `-O`;
   never for the standard library), then the per-user directory `$XDG_CACHE_HOME/x2/code`,
-  `~/Library/Caches/x2/code` (macOS) or `~/.cache/x2/code`, file
-  `<FNV-1a of the canonical path>-<stem>.x2-315.pyc`. Writes go to the first location that
-  accepts them, through a temporary file renamed into place (concurrent processes race
-  harmlessly), and only when `sys.dont_write_bytecode` is false; stale, foreign, truncated or
+  `~/Library/Caches/x2/code` (macOS) or `~/.cache/x2/code`, subdirectory `<format magic in
+  hex>`, file `<FNV-1a of the canonical path>-<stem>.x2-315.pyc`. Writes go to the first
+  location that accepts them, through a temporary file renamed into place (concurrent
+  processes race harmlessly), and only when `sys.dont_write_bytecode` is false, except a
+  standard-library entry in the per-user directory, which is written regardless (CPython's
+  `-B` never keeps it from the `.pyc` files its installer compiled for the standard library,
+  and x2 cannot write those beside the sources); stale, foreign, truncated or
   corrupt entries are treated as absent and overwritten. A file without x2's trailer
   (`py_compile`, `compileall`, pip's install-time compilation) is used when its timestamp
   header matches the source and its code names the same file, decoded with the verifier.
@@ -44,7 +47,7 @@ the verifier is mandatory for anything loaded from disk.
 - **Flags.** The command line now sets `sys.dont_write_bytecode` from `-B` and
   `PYTHONDONTWRITEBYTECODE` (default false, as CPython) and `sys.pycache_prefix` from
   `-X pycache_prefix=PATH` or `PYTHONPYCACHEPREFIX`; an embedded interpreter keeps
-  `sys.dont_write_bytecode = True` (reads only). `sys.implementation.cache_tag` is `'x2-315'`
+  `sys.dont_write_bytecode = True` (reads, and writes only standard-library entries). `sys.implementation.cache_tag` is `'x2-315'`
   (ADR 0079, was `None`); importlib and the native importer share the files.
 
 - **Verification happens before writing.** A unit is written only after it passes
@@ -73,8 +76,12 @@ relocating entries (`crates/builtins/tests/code_cache_store.rs`). Counters:
   for cached modules; decoding and verification remain.
 - Every x2 build with the same bytecode format shares entries (the key holds the format magic,
   not the build): alternating binaries do not rewrite each other's files. A build with another
-  opcode table or `FORMAT_VERSION` has another magic: its entries are misses and are rewritten,
-  as CPython rewrites `.pyc` files of another magic. The magic also folds in a build-time hash
+  opcode table or `FORMAT_VERSION` has another magic: its `__pycache__` entries are misses and
+  are rewritten, as CPython rewrites `.pyc` files of another magic, while its per-user entries
+  live in their own format subdirectory, so builds of different formats used side by side
+  (checkouts, the release binary beside a test build) do not evict each other's standard
+  library. When a format's subdirectory is created, other formats' subdirectories (and files
+  of the former flat layout) not written for 30 days are removed. The magic also folds in a build-time hash
   of the sources that decide the emitted bytecode (`crates/compiler/build.rs`: the `src` trees
   of `compiler`, `frontend`, `abi` and `unicode`), so any edit there invalidates every entry,
   while builds that differ only elsewhere (objects, vm, jit, native modules) share them.

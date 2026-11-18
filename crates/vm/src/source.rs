@@ -18,7 +18,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use abi::Value;
 use compiler::{CodeUnit, Options};
@@ -951,13 +951,16 @@ fn bump(vm: &mut VmThread, key: &'static StateKey) {
 /// change the output; the blob must then match its checksum and decode (entries are verified
 /// before they are written). Otherwise the source is read and
 /// compiled, and the entry is written (atomically: a temporary file renamed into place)
-/// unless `sys.dont_write_bytecode` is true or `sys` is absent. Stale, foreign or corrupt
+/// unless `sys.dont_write_bytecode` is true or `sys` is absent; a standard-library module's
+/// entry in the user cache is written regardless, as CPython's `-B` never keeps it from the
+/// `.pyc` files its installer compiled for the standard library. Stale, foreign or corrupt
 /// entries are ignored and overwritten. Entries live, in lookup order:
 /// `sys.pycache_prefix/<source dir>/<stem>.x2-315.pyc` when the prefix is set (only there);
 /// else `<source dir>/__pycache__/<stem>.x2-315.pyc` (not for the standard library), then
-/// `<user cache>/x2/code/<hash of the canonical path>-<stem>.x2-315.pyc` with the user
-/// cache `$XDG_CACHE_HOME`, `~/Library/Caches` (macOS) or `~/.cache`. `X2_CODE_CACHE=0`
-/// disables the cache.
+/// `<user cache>/x2/code/<format>/<hash of the canonical path>-<stem>.x2-315.pyc` with the
+/// user cache `$XDG_CACHE_HOME`, `~/Library/Caches` (macOS) or `~/.cache` and `<format>` the
+/// bytecode format magic in hex, so builds of different formats keep separate entries instead
+/// of overwriting each other's. `X2_CODE_CACHE=0` disables the cache.
 ///
 /// # Errors
 /// `OSError` when the source cannot be read; the compile errors of [`compile`].
@@ -983,7 +986,7 @@ pub fn compile_module(
             }
             // An importlib-written file was verified: rewrite it with x2's trailer so the
             // next start-up decodes it without verifying.
-            if !trusted && may_write_bytecode(vm) && entry.write(&unit).is_some() {
+            if !trusted && entry.may_write(vm) && entry.write(&unit).is_some() {
                 bump(vm, &CACHE_WRITES);
             }
             return Ok(unit);
@@ -1001,7 +1004,7 @@ pub fn compile_module(
         eprintln!("# code object from {}", path.display());
     }
     if let Some(entry) = &entry
-        && may_write_bytecode(vm)
+        && entry.may_write(vm)
         && let Some(location) = entry.write(&unit)
     {
         bump(vm, &CACHE_WRITES);
@@ -1020,8 +1023,14 @@ static CACHE_ENABLED: LazyLock<bool> =
 static STDLIB: LazyLock<Option<PathBuf>> =
     LazyLock::new(|| import::default_stdlib_path().canonicalize().ok());
 
-/// `<user cache>/x2/code`.
+/// `<user cache>/x2/code/<format>`: this bytecode format's entries ([`compile_module`]).
 static USER_CACHE: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+    let root = user_cache_root()?;
+    Some(root.join(format!("{:016x}", compiler::cache::magic())))
+});
+
+/// `<user cache>/x2/code`.
+fn user_cache_root() -> Option<PathBuf> {
     let non_empty = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     if let Some(base) = non_empty("XDG_CACHE_HOME").map(PathBuf::from)
         && base.is_absolute()
@@ -1035,7 +1044,45 @@ static USER_CACHE: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
         home.join(".cache")
     };
     Some(base.join("x2").join("code"))
-});
+}
+
+/// How long a bytecode format's directory in the user cache, or a file of the former flat
+/// layout, may go unwritten before a build of another format removes it.
+const USER_CACHE_STALE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Removes from `<user cache>/x2/code` what no build wrote for [`USER_CACHE_STALE`]: the
+/// directories of other bytecode formats (every compiler change makes one) and files of the
+/// former flat layout. Runs when this format's directory is first created; a directory still in
+/// use only loses entries that are rewritten on their next import.
+fn prune_user_cache(current: &Path) {
+    let Some(root) = current.parent() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == current {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let stale = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= USER_CACHE_STALE);
+        if stale {
+            let _ = if metadata.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+        }
+    }
+}
 
 /// `sys.implementation.cache_tag`: importlib and this cache name their bytecode files
 /// `__pycache__/<stem>.<tag>.pyc` (ADR 0033, 0079).
@@ -1073,6 +1120,9 @@ struct CacheEntry {
     filename: Box<str>,
     /// Where an entry may live, in lookup and write order.
     locations: Vec<PathBuf>,
+    /// A standard-library module's entry in the user cache: written whatever
+    /// `sys.dont_write_bytecode` says ([`compile_module`]).
+    always_written: bool,
 }
 
 /// `marshal`'s `FLAG_REF` bit on a type code.
@@ -1107,6 +1157,7 @@ impl CacheEntry {
             format!("{stem}.{CACHE_TAG}.opt-{}.pyc", options.optimize)
         };
         let mut locations = Vec::with_capacity(2);
+        let mut always_written = false;
         let directory = path.parent()?;
         if let Some(prefix) = pycache_prefix(vm) {
             let absolute = if directory.is_absolute() {
@@ -1126,6 +1177,7 @@ impl CacheEntry {
             if let Some(user) = USER_CACHE.as_deref() {
                 let hash = compiler::cache::fnv1a64(canonical.as_os_str().as_bytes());
                 locations.push(user.join(format!("{hash:016x}-{name}")));
+                always_written = in_stdlib;
             }
         }
         Some(Self {
@@ -1135,7 +1187,14 @@ impl CacheEntry {
             source_size: u32::try_from(metadata.len() & 0xffff_ffff).ok()?,
             filename: filename.into(),
             locations,
+            always_written,
         })
+    }
+
+    /// Whether [`Self::write`] may run: a standard-library entry in the user cache, else
+    /// `not sys.dont_write_bytecode`.
+    fn may_write(&self, vm: &mut VmThread) -> bool {
+        self.always_written || may_write_bytecode(vm)
     }
 
     /// The `.pyc` header this entry's files carry.
@@ -1207,7 +1266,17 @@ impl CacheEntry {
         bytes.extend_from_slice(&compiler::cache::checksum(&blob).to_le_bytes());
         self.locations
             .iter()
-            .find(|location| write_atomically(location, &bytes))
+            .find(|location| {
+                // This format's first entry: clear out what older formats left behind.
+                let user = USER_CACHE.as_deref();
+                let fresh =
+                    user.is_some_and(|user| location.parent() == Some(user) && !user.is_dir());
+                let written = write_atomically(location, &bytes);
+                if written && fresh && let Some(user) = user {
+                    prune_user_cache(user);
+                }
+                written
+            })
             .map(PathBuf::as_path)
     }
 }
