@@ -14,6 +14,8 @@ use vm::{TypeKey, VmThread};
 pub static TIMEZONE_TYPE: TypeKey = TypeKey::new("_datetime.timezone");
 /// Registry identity of `datetime.timedelta` (`_pydatetime.timedelta`).
 pub static TIMEDELTA_TYPE: TypeKey = TypeKey::new("_datetime.timedelta");
+/// Registry identity of `datetime.datetime` (`_pydatetime.datetime`).
+static DATETIME_TYPE: TypeKey = TypeKey::new("_datetime.datetime");
 
 /// The names `datetime.py` star-imports: `_pydatetime.__all__`.
 const NAMES: [&str; 9] = [
@@ -622,6 +624,71 @@ fn datetime_fromisoformat(rt: &mut Rt, class: Value, value: Value) -> PyResult<V
     )
 }
 
+/// An integer slot (`_year`, `_days`, …) of a `_pydatetime` object.
+fn field(rt: &mut Rt, object: Value, name: &'static str) -> PyResult<i64> {
+    let value = attr(rt, object, name)?;
+    let value = number::index(rt, value)?;
+    Ok(int::to_i64(value).unwrap_or(0))
+}
+
+/// `timezone.fromutc(dt)`: the C accelerator's `timezone_fromutc`, `dt` plus the fixed
+/// offset as `add_datetime_timedelta` computes it (fold 0, built by calling `type(dt)` with
+/// the eight fields), instead of `_pydatetime`'s detour through `datetime.__add__`,
+/// `timedelta`, `date.fromordinal`, `time` and `datetime.combine`.
+fn timezone_fromutc(rt: &mut Rt, this: Value, dt: Value) -> PyResult<Value> {
+    // SAFETY: builtins native functions run on their enclosing VmThread runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let datetime = vm
+        .registered_type(&DATETIME_TYPE)
+        .expect("_datetime registers datetime");
+    let class = rt.type_of(dt);
+    if !objects::mro::is_subtype(class, datetime) {
+        return Err(rt.raise(Exc::TypeError, "fromutc: argument must be a datetime"));
+    }
+    let tzinfo = attr(rt, dt, "_tzinfo")?;
+    if tzinfo != this {
+        return Err(rt.raise(Exc::ValueError, "fromutc: dt.tzinfo is not self"));
+    }
+    let offset = attr(rt, this, "_offset")?;
+    let mut microsecond = field(rt, dt, "_microsecond")? + field(rt, offset, "_microseconds")?;
+    let mut second = field(rt, dt, "_second")? + field(rt, offset, "_seconds")?;
+    let mut minute = field(rt, dt, "_minute")?;
+    let mut hour = field(rt, dt, "_hour")?;
+    let mut day = field(rt, dt, "_day")? + field(rt, offset, "_days")?;
+    let (year, month) = (field(rt, dt, "_year")?, field(rt, dt, "_month")?);
+    // `normalize_datetime`: carry each field into the next, then the days into the date.
+    second += microsecond.div_euclid(1_000_000);
+    microsecond = microsecond.rem_euclid(1_000_000);
+    minute += second.div_euclid(60);
+    second = second.rem_euclid(60);
+    hour += minute.div_euclid(60);
+    minute = minute.rem_euclid(60);
+    day += hour.div_euclid(24);
+    hour = hour.rem_euclid(24);
+    // A valid datetime's year and month are in range, so `ymd_to_ord` cannot overflow.
+    let ordinal = i64::from(ymd_to_ord(year as i32, month as i32, 1)) + day - 1;
+    if !(1..=i64::from(ymd_to_ord(MAXYEAR, 12, 31))).contains(&ordinal) {
+        return Err(rt.raise(Exc::OverflowError, "date value out of range"));
+    }
+    let (year, month, day) = ord_to_ymd(ordinal as i32);
+    let fields = [
+        small(year),
+        small(month),
+        small(day),
+        small(hour as i32),
+        small(minute as i32),
+        small(second as i32),
+        small(microsecond as i32),
+        tzinfo,
+    ];
+    let class = class.value(rt);
+    call::call(rt, class, &fields, Value::NONE)
+}
+
+static TIMEZONE_FROMUTC: MethodDef =
+    MethodDef::method("fromutc", NativeFn::OneArg(timezone_fromutc))
+        .with_doc("fromutc($self, dt, /)\n--\n\ndatetime in UTC -> datetime in local time.");
+
 static DATE_FROMISOFORMAT: MethodDef =
     MethodDef::class_method("fromisoformat", NativeFn::OneArg(date_fromisoformat)).with_doc(
         "fromisoformat($type, string, /)\n--\n\nConstruct a date from a string in ISO 8601 format.",
@@ -650,6 +717,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
         ("date", &DATE_FROMISOFORMAT),
         ("time", &TIME_FROMISOFORMAT),
         ("datetime", &DATETIME_FROMISOFORMAT),
+        ("timezone", &TIMEZONE_FROMUTC),
     ] {
         let class = attr(&mut vm.rt, pure, name)?;
         let owner = Gc::<Type>::downcast(class).expect("_pydatetime classes are classes");
@@ -670,6 +738,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
         match name {
             "timezone" => vm.register_type(&TIMEZONE_TYPE, ty),
             "timedelta" => vm.register_type(&TIMEDELTA_TYPE, ty),
+            "datetime" => vm.register_type(&DATETIME_TYPE, ty),
             _ => {}
         }
     }
