@@ -264,8 +264,7 @@ fn bind<const N: usize>(
             ),
         ));
     }
-    let mut result = [Value::MISSING; N];
-    result[..positional].copy_from_slice(&args[..positional]);
+    let mut result = Value::padded::<N>(&args[..positional]);
     for i in 0..keywords {
         let key = tuple::item(keys.expect("keywords"), i);
         let key = Gc::<string::Str>::downcast(key).expect("keyword string");

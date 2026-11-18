@@ -242,8 +242,7 @@ fn bind_new(rt: &mut Rt, args: &[Value], names: Value) -> PyResult<[Value; 7]> {
             format!("function takes at most 6 positional arguments ({positional} given)"),
         ));
     }
-    let mut values = [Value::MISSING; 7];
-    values[..positional].copy_from_slice(&args[..positional]);
+    let mut values = Value::padded::<7>(&args[..positional]);
     for index in 0..keywords {
         let keyword = tuple::item(names.expect("keyword names"), index);
         let text = Gc::<Str>::downcast(keyword).map_or_else(String::new, |text| text.to_string());

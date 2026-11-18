@@ -199,8 +199,7 @@ pub fn bind<const N: usize>(
             format!("{name}() takes at most {positional_max} {kind} ({positional} given)"),
         ));
     }
-    let mut result = [Value::MISSING; N];
-    result[..positional].copy_from_slice(&args[..positional]);
+    let mut result = Value::padded::<N>(&args[..positional]);
     let keys = Gc::<Tuple>::downcast(kwnames);
     let keyword_slot = |index: usize| {
         let key = keys.map(|keys| tuple::item(keys, index));

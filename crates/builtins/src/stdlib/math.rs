@@ -704,8 +704,7 @@ fn isclose(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
             ));
         }
     }
-    let mut values = [Value::MISSING; 4];
-    values[..np].copy_from_slice(&args[..np]);
+    let mut values = Value::padded::<4>(&args[..np]);
     for i in 0..nk {
         let key = tuple::item(names.expect("keywords"), i);
         let Some(index) = parameters

@@ -301,8 +301,7 @@ impl<const N: usize> Bound<N> {
                 ),
             ));
         }
-        let mut values = [Value::MISSING; N];
-        values[..positional].copy_from_slice(&args[..positional]);
+        let mut values = Value::padded::<N>(&args[..positional]);
         let mut unexpected = None;
         for index in 0..keywords {
             let key = tuple::item(keys.expect("keyword names"), index);

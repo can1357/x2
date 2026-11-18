@@ -100,8 +100,7 @@ fn bind<const N: usize>(
             ),
         ));
     }
-    let mut result = [Value::MISSING; N];
-    result[..positional].copy_from_slice(&args[..positional]);
+    let mut result = Value::padded::<N>(&args[..positional]);
     let mut unknown = None;
     if let Some(names) = names {
         for index in 0..keyword_count {

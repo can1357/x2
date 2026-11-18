@@ -642,8 +642,7 @@ pub(super) fn bind<const N: usize>(
             ),
         ));
     }
-    let mut values = [Value::MISSING; N];
-    values[..positional].copy_from_slice(&args[..positional]);
+    let mut values = Value::padded::<N>(&args[..positional]);
     for index in 0..keywords {
         let key = tuple::item(keys.expect("keyword names"), index);
         let Some(slot) = parameters

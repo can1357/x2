@@ -115,8 +115,7 @@ pub fn bind<const N: usize>(
             ),
         ));
     }
-    let mut values = [Value::MISSING; N];
-    values[..positional].copy_from_slice(&args[..positional]);
+    let mut values = Value::padded::<N>(&args[..positional]);
     for index in 0..keywords {
         let keyword = tuple::item(names.expect("keyword names"), index);
         let Some(relative) = keyword_slot(&signature.params[signature.positional_only..], keyword)

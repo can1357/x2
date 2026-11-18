@@ -358,8 +358,7 @@ fn source_hash(rt: &mut Rt, _module: Value, args: &[Value], kwnames: Value) -> P
             ),
         ));
     }
-    let mut values = [Value::MISSING; 2];
-    values[..positional].copy_from_slice(&args[..positional]);
+    let mut values = Value::padded::<2>(&args[..positional]);
     if let Some(names) = names {
         for index in 0..keywords {
             let name = tuple::item(names, index);

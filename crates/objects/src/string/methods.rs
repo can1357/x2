@@ -222,8 +222,7 @@ pub(super) fn arguments(
             ),
         ));
     }
-    let mut result = [Value::MISSING; 3];
-    result[..positionals].copy_from_slice(&args[..positionals]);
+    let mut result = Value::padded::<3>(&args[..positionals]);
     if let Some(keywords) = keywords {
         for (index, &name) in tuple::as_slice(&keywords).iter().enumerate() {
             let name = receiver(name);

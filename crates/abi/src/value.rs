@@ -394,6 +394,18 @@ impl Value {
         self.0 == Self::MISSING.0
     }
 
+    /// An argument binder's slot array: `positional` in its leading slots, [`Self::MISSING`]
+    /// in the rest. Built element-wise so it compiles to a few selects rather than the
+    /// `memset_pattern16` + `memmove` calls of `[MISSING; N]` + `copy_from_slice`.
+    ///
+    /// # Panics
+    /// When `positional` holds more than `N` values (binders check the count first).
+    #[inline(always)]
+    pub fn padded<const N: usize>(positional: &[Self]) -> [Self; N] {
+        assert!(positional.len() <= N, "more positional values than slots");
+        core::array::from_fn(|i| positional.get(i).copied().unwrap_or(Self::MISSING))
+    }
+
     /// True for [`Self::ERR`].
     #[inline(always)]
     pub const fn is_err(self) -> bool {

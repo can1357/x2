@@ -188,8 +188,7 @@ fn bind<const N: usize>(
             ),
         ));
     }
-    let mut result = [Value::MISSING; N];
-    result[..positional].copy_from_slice(&args[..positional]);
+    let mut result = Value::padded::<N>(&args[..positional]);
     if let Some(keywords) = keywords {
         for index in 0..keyword_count {
             let key = tuple::item(keywords, index);

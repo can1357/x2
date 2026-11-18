@@ -22,6 +22,19 @@ struct Arguments {
 }
 
 fn bind(rt: &mut Rt, name: &str, args: &[Value], names: Value) -> PyResult<Arguments> {
+    // Argument Clinic's fast path: no keywords and an acceptable positional count.
+    let values = if names.is_none() && (2..=4).contains(&args.len()) {
+        Value::padded(args)
+    } else {
+        bind_slow(rt, name, args, names)?
+    };
+    convert(rt, values)
+}
+
+/// The keyword (or erroneous) binding of `bind`: CPython's `_PyArg_UnpackKeywords`.
+#[cold]
+#[inline(never)]
+fn bind_slow(rt: &mut Rt, name: &str, args: &[Value], names: Value) -> PyResult<[Value; 5]> {
     let names = Gc::<tuple::Tuple>::downcast(names);
     let keywords = names.map_or(0, tuple::len);
     let positional = args.len() - keywords;
@@ -52,8 +65,7 @@ fn bind(rt: &mut Rt, name: &str, args: &[Value], names: Value) -> PyResult<Argum
             ));
         }
     }
-    let mut values = [Value::MISSING; 5];
-    values[..positional].copy_from_slice(&args[..positional]);
+    let mut values = Value::padded(&args[..positional]);
     for i in 0..keywords {
         let keyword = tuple::item(names.expect("keyword tuple"), i);
         let Some(index) = parameters
@@ -78,6 +90,11 @@ fn bind(rt: &mut Rt, name: &str, args: &[Value], names: Value) -> PyResult<Argum
         }
         values[index] = args[positional + i];
     }
+    Ok(values)
+}
+
+/// Converts the bound `[a, x, lo, hi, key]` (absent ones `MISSING`).
+fn convert(rt: &mut Rt, values: [Value; 5]) -> PyResult<Arguments> {
     let [sequence, item, lo, hi, key] = values;
     let lo = if lo == Value::MISSING {
         0
@@ -149,7 +166,7 @@ impl Indexer {
     }
 }
 
-fn validate_sequence(rt: &mut Rt, sequence: Value) -> PyResult<Indexer> {
+fn validate_sequence(rt: &mut Rt, sequence: Value) -> PyResult<()> {
     let ty = rt.type_of(sequence);
     // Heap classes defining/inheriting __getitem__ acquire sq_item in CPython,
     // even when they derive from dict. Static mapping-only types do not.
@@ -171,13 +188,7 @@ fn validate_sequence(rt: &mut Rt, sequence: Value) -> PyResult<Indexer> {
             ),
         ));
     }
-    if let Some(list) = Gc::<list::List>::exact(sequence) {
-        Ok(Indexer::List(list))
-    } else if let Some(tuple) = Gc::<tuple::Tuple>::exact(sequence) {
-        Ok(Indexer::Tuple(tuple))
-    } else {
-        Ok(Indexer::Generic)
-    }
+    Ok(())
 }
 
 fn less_than(rt: &mut Rt, a: Value, b: Value, fast: &mut bool) -> PyResult<bool> {
@@ -210,10 +221,25 @@ fn less_than(rt: &mut Rt, a: Value, b: Value, fast: &mut bool) -> PyResult<bool>
 fn search(rt: &mut Rt, args: &Arguments, item: Value, side: Side) -> PyResult<isize> {
     let mut lo = args.lo;
     let mut hi = args.hi;
-    if hi == -1 {
-        hi = container::len(rt, args.sequence)? as isize;
-    }
-    let indexer = validate_sequence(rt, args.sequence)?;
+    // An exact list or tuple can fail neither the length nor the sequence check, so only
+    // other sequences need CPython's order (`PySequence_Size`, then `sq_item`).
+    let indexer = if let Some(list) = Gc::<list::List>::exact(args.sequence) {
+        if hi == -1 {
+            hi = list::len(list) as isize;
+        }
+        Indexer::List(list)
+    } else if let Some(tuple) = Gc::<tuple::Tuple>::exact(args.sequence) {
+        if hi == -1 {
+            hi = tuple::len(tuple) as isize;
+        }
+        Indexer::Tuple(tuple)
+    } else {
+        if hi == -1 {
+            hi = container::len(rt, args.sequence)? as isize;
+        }
+        validate_sequence(rt, args.sequence)?;
+        Indexer::Generic
+    };
     let context = match side {
         Side::Left => " in _bisect.bisect_left",
         Side::Right => " in _bisect.bisect_right",
@@ -229,16 +255,26 @@ fn search(rt: &mut Rt, args: &Arguments, item: Value, side: Side) -> PyResult<is
         if !args.key.is_none() {
             element = rt.call(args.key, &[element])?;
         }
-        let same_type = rt.type_of(element) == item_type;
-        let mut direct = fast && same_type;
-        let smaller = match side {
-            Side::Left => less_than(rt, element, item, &mut direct)?,
-            Side::Right => less_than(rt, item, element, &mut direct)?,
+        let (a, b) = match side {
+            Side::Left => (element, item),
+            Side::Right => (item, element),
         };
-        // A different element type must not disable a later same-type fast path.
-        if same_type && !direct {
-            fast = false;
-        }
+        // Immediate float or int/bool pairs: the comparison can neither decline nor raise,
+        // so `fast` keeps its value either way.
+        let smaller = if a.is_float() && b.is_float() {
+            a.as_f64() < b.as_f64()
+        } else if a.is_int_or_bool() && b.is_int_or_bool() {
+            a.int_cmp(b).is_lt()
+        } else {
+            let same_type = rt.type_of(element) == item_type;
+            let mut direct = fast && same_type;
+            let smaller = less_than(rt, a, b, &mut direct)?;
+            // A different element type must not disable a later same-type fast path.
+            if same_type && !direct {
+                fast = false;
+            }
+            smaller
+        };
         match (side, smaller) {
             (Side::Left, true) | (Side::Right, false) => lo = middle + 1,
             _ => hi = middle,

@@ -369,8 +369,7 @@ fn operation_args(
             ),
         ));
     }
-    let mut values = [Value::MISSING; 3];
-    values[..positional].copy_from_slice(&args[..positional]);
+    let mut values = Value::padded::<3>(&args[..positional]);
     for i in 0..keywords {
         let key = tuple::item(names.expect("keyword tuple"), i);
         let key = Gc::<Str>::downcast(key).expect("keyword name");

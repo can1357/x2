@@ -52,8 +52,7 @@ fn bind<const N: usize>(
             ));
         }
     }
-    let mut result = [Value::MISSING; N];
-    result[..positional].copy_from_slice(&args[..positional]);
+    let mut result = Value::padded::<N>(&args[..positional]);
     for i in 0..keywords {
         let key = tuple::item(names.expect("keyword tuple"), i);
         let Some(index) = parameters

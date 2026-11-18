@@ -190,8 +190,7 @@ fn constructor_args(
             ),
         ));
     }
-    let mut output = [Value::MISSING; 2];
-    output[..positional].copy_from_slice(&args[..positional]);
+    let mut output = Value::padded::<2>(&args[..positional]);
     for i in 0..keywords {
         let name = tuple::item(names.expect("keywords"), i);
         let name = Gc::<Str>::downcast(name).expect("keyword str").to_string();

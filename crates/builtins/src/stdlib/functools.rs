@@ -208,8 +208,7 @@ fn parse<const N: usize>(
     if positional < positional_only {
         return Err(rt.raise(Exc::TypeError, format!("{function}() takes at least {positional_only} positional arguments ({positional} given)")));
     }
-    let mut result = [Value::MISSING; N];
-    result[..positional].copy_from_slice(&args[..positional]);
+    let mut result = Value::padded::<N>(&args[..positional]);
     // PyArg parsers diagnose missing required arguments before unknown keywords.
     #[expect(
         clippy::needless_range_loop,

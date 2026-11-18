@@ -762,8 +762,7 @@ fn bind_isclose(rt: &mut Rt, args: &[Value], kwnames: Value) -> PyResult<[Value;
             format!("isclose() takes exactly 2 positional arguments ({positional} given)"),
         ));
     }
-    let mut values = [Value::MISSING; 4];
-    values[..positional].copy_from_slice(&args[..positional]);
+    let mut values = Value::padded::<4>(&args[..positional]);
     // The first bad keyword is reported only after the missing-argument check.
     let mut unexpected = None;
     for index in 0..keywords {

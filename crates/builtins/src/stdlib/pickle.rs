@@ -208,8 +208,7 @@ pub(super) fn bind<const N: usize>(
             ),
         ));
     }
-    let mut values = [Value::MISSING; N];
-    values[..positional].copy_from_slice(&args[..positional]);
+    let mut values = Value::padded::<N>(&args[..positional]);
     let mut duplicate = None;
     let mut unexpected = None;
     for index in 0..keywords {

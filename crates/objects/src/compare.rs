@@ -206,6 +206,10 @@ pub fn rich_compare(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<Val
 }
 
 /// `a op b` as a truth value, with the identity shortcut for `==` and `!=`.
+///
+/// Inlined so that immediate int and float pairs (`rich_compare`'s own first leaves) are
+/// answered at the call site, without the out-of-line call and result boxing.
+#[inline]
 pub fn compare_bool(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<bool> {
     if a == b {
         match op {
@@ -213,6 +217,12 @@ pub fn compare_bool(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<boo
             RichOp::Ne => return Ok(false),
             _ => {}
         }
+    }
+    if a.is_int_or_bool() && b.is_int_or_bool() {
+        return Ok(op.holds(a.int_cmp(b)));
+    }
+    if a.is_float() && b.is_float() {
+        return Ok(op.holds_f64(a.as_f64(), b.as_f64()));
     }
     let result = rich_compare(rt, a, b, op)?;
     if result.is_bool() {
