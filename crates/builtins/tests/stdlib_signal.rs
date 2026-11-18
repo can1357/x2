@@ -430,6 +430,11 @@ s.setitimer(s.ITIMER_REAL, 0, 1e-10)
 assert s.getitimer(s.ITIMER_REAL) == (0.0, 0.0 if linux else 1e-6)
 s.setitimer(s.ITIMER_REAL, 0, 1.0000001)
 assert s.getitimer(s.ITIMER_REAL) == (0.0, 0.0 if linux else 1.000001)
+# An armed timer reports its rounded interval on both platforms.
+s.setitimer(s.ITIMER_REAL, 3600, 1e-10)
+assert s.getitimer(s.ITIMER_REAL)[1] == 1e-6
+s.setitimer(s.ITIMER_REAL, 3600, 1.0000001)
+assert s.getitimer(s.ITIMER_REAL)[1] == 1.000001
 s.setitimer(s.ITIMER_REAL, 0)
 for which in (-1, 3):
     try: s.getitimer(which)
@@ -755,6 +760,41 @@ fn blocking_waits_are_thread_directed_and_have_a_hard_deadline() {
     );
 }
 
+/// The `si_code` this kernel reports for a native `pthread_kill` of the calling thread.
+/// Upstream Linux reports `SI_TKILL` (-6); some kernels, such as the 7.3 build box, report
+/// `SI_USER` (0). CPython passes the kernel's value through unchanged.
+#[cfg(target_os = "linux")]
+fn native_thread_kill_code(number: i32) -> i32 {
+    let mut mask = empty_mask();
+    // SAFETY: mask is initialised and number is a valid catchable signal.
+    assert_eq!(unsafe { libc::sigaddset(&raw mut mask, number) }, 0);
+    let mut old = empty_mask();
+    assert_eq!(
+        // SAFETY: both sets are live; only this thread's mask changes, restored below.
+        unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const mask, &raw mut old) },
+        0
+    );
+    assert_eq!(
+        // SAFETY: the calling thread is live; the blocked signal stays pending (blocked
+        // signals are queued even while ignored) until sigwaitinfo consumes it.
+        unsafe { libc::pthread_kill(libc::pthread_self(), number) },
+        0
+    );
+    // SAFETY: siginfo_t is plain C storage filled by sigwaitinfo.
+    let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
+    assert_eq!(
+        // SAFETY: mask and info are live; the signal is pending, so this returns at once.
+        unsafe { libc::sigwaitinfo(&raw const mask, &raw mut info) },
+        number
+    );
+    assert_eq!(
+        // SAFETY: old is this thread's mask saved by the SIG_BLOCK call above.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut()) },
+        0
+    );
+    info.si_code
+}
+
 fn blocking_child() {
     let mut vm = interpreter(normal_config());
     // The explicit pending signal is directed at this worker. A delayed second
@@ -772,18 +812,14 @@ import _signal as s
 events = []
 s.signal(s.SIGUSR1, lambda *args: events.append(args))
 old = s.pthread_sigmask(s.SIG_BLOCK, {s.SIGUSR1})
-print('DBG old', sorted(old), thread_id)
 try:
     s.pthread_kill(thread_id, s.SIGUSR1)
-    print('DBG pending', sorted(s.sigpending()), events)
     assert s.SIGUSR1 in s.sigpending()
     assert events == []
     assert s.sigwait({s.SIGUSR1}) == s.SIGUSR1
-    print('DBG after wait', sorted(s.sigpending()), events)
     assert s.SIGUSR1 not in s.sigpending()
 finally:
-    print('DBG restore', sorted(s.pthread_sigmask(s.SIG_SETMASK, old)))
-print('DBG end', events)
+    s.pthread_sigmask(s.SIG_SETMASK, old)
 assert events == []
 ",
     );
@@ -828,15 +864,14 @@ assert events == []
 
     #[cfg(target_os = "linux")]
     {
+        let native_code = native_thread_kill_code(libc::SIGRTMAX());
         let sender = SignalSender::start(
             current_thread(),
             libc::SIGRTMAX(),
             Duration::from_secs(3),
             Delivery::Once,
         );
-        run(
-            &mut vm,
-            "\
+        let source = "\
 import _signal as s
 assert s.SIGRTMIN == 34 and s.SIGRTMAX == 64
 received = []
@@ -849,7 +884,7 @@ try:
     info = s.sigwaitinfo({s.SIGRTMAX})
     assert type(info) is s.struct_siginfo and len(info) == 7
     assert info.si_signo == info[0] == s.SIGRTMAX
-    assert info.si_code == -6
+    assert info.si_code == NATIVE_SI_CODE
     assert s.sigtimedwait({s.SIGRTMAX}, 0) is None
     s.pthread_kill(thread_id, s.SIGRTMAX)
     assert s.sigtimedwait({s.SIGRTMAX}, 0).si_signo == s.SIGRTMAX
@@ -864,8 +899,9 @@ else: raise AssertionError('non-None siginfo accepted')
 try: s.pidfd_send_signal(-1, 0)
 except OSError as e: assert e.errno in (9, 38)
 else: raise AssertionError('invalid pidfd accepted')
-",
-        );
+"
+        .replace("NATIVE_SI_CODE", &native_code.to_string());
+        run(&mut vm, &source);
         sender.finish();
     }
 }
