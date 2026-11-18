@@ -1,6 +1,6 @@
 """Where x2 would stand on Programming Language Benchmarks against V8 and LuaJIT.
 
-Usage: plb_standing.py [PROBLEM[/VARIANT] ...] [--impl jit] [--x2 PATH] [--runs N] [--timeout S]
+Usage: plb_standing.py [PROBLEM[/VARIANT] ...] [--impl default] [--x2 PATH] [--runs N] [--timeout S]
 
 Fetches the published results (https://programming-language-benchmarks.vercel.app) for the
 problems ``micro_plb`` pins, at the same first timing input, and measures x2's speedup over
@@ -221,7 +221,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Estimated PLB standing of x2 against V8 and LuaJIT.")
     parser.add_argument("programs", nargs="*", help="upstream problems or problem/variant; default: all")
     x2_impls = [name for name in bench.IMPLS if name not in ("oracle", bench.NO_HOT)]
-    parser.add_argument("--impl", default="jit", choices=x2_impls, help="x2 configuration (default jit)")
+    parser.add_argument("--impl", default="default", choices=x2_impls,
+                        help="x2 configuration (default: x2's own defaults, as PLB runs it)")
     parser.add_argument("--x2", default="target/release/x2")
     parser.add_argument("--runs", type=int, default=7, help="timed runs per implementation and phase (best is kept)")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds allowed per run")

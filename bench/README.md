@@ -96,7 +96,7 @@ useful eval ratio. Status reports still cite `cargo x bench` lines from the hist
 ## Standing on Programming Language Benchmarks
 
 ```sh
-cargo x plb                       # every pinned problem, x2 --jit=on
+cargo x plb                       # every pinned problem, x2 with its defaults (as PLB runs it)
 cargo x plb nbody lru --runs=3    # chosen problems
 tools/remote.py cargo x plb       # on the x86-64 box, like PLB's Linux x86-64 runner
 ```
