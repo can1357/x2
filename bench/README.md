@@ -87,6 +87,11 @@ Both phases use process CPU time (user + system) by default, or elapsed time wit
 Clock readings still have finite resolution; very short snippets can need a larger loop to give a
 useful eval ratio. Status reports still cite `cargo x bench` lines from the history file.
 
+Run performance comparisons through `tools/remote.py`, for example
+`tools/remote.py cargo x micro list_ops recursion --impls=oracle,nojit,jit --runs=15`.
+Build and time the baseline, candidate and pinned CPython on that host; do not use a
+local arm64 time as the baseline for an x86-64 speedup.
+
 ## History
 
 Every measurement is appended to `bench/history.jsonl` as one JSON line (`--no-record` skips it):
