@@ -10,9 +10,7 @@ use core::ffi::{VaList, c_char, c_int, c_long, c_longlong, c_uint, c_ulong, c_ul
 use core::ptr::null_mut;
 
 use abi::Value;
-use objects::{
-    Exc, Gc, PyResult, Rt, attribute, bytes, complex, dict, int, intern, list, string, tuple,
-};
+use objects::{Exc, Gc, PyResult, Rt, attribute, bytes, complex, dict, int, intern, list, string};
 
 use crate::ffi::{Py_TPFLAGS_TUPLE_SUBCLASS, Py_complex, Py_ssize_t, PyObject};
 use crate::format::c_bytes;
@@ -176,16 +174,18 @@ unsafe fn make_sequence(
     let Some(items) = (unsafe { make_stack(rt, format, args, end, n) }) else {
         return null_mut();
     };
-    // SAFETY: the items are valid objects we hold.
-    let result = unsafe { values_of(rt, &items) }.and_then(|values| {
-        if is_list {
-            list::from_slice(rt, &values)
-        } else {
-            tuple::from_slice(rt, &values)
-        }
-    });
-    // SAFETY: after init; the container (if built) holds the items now.
-    let built = unsafe { mirror::ret(rt, result) };
+    let built = if is_list {
+        // SAFETY: the items are valid objects we hold.
+        let result =
+            unsafe { values_of(rt, &items) }.and_then(|values| list::from_slice(rt, &values));
+        // SAFETY: after init; the list (if built) holds the items now.
+        unsafe { mirror::ret(rt, result) }
+    } else {
+        // A C-primary tuple, as CPython's `PyTuple_New`: one dropped in C frees its items at
+        // once (a bound x2 tuple kept them counted, so rooted, until a collection swept it).
+        // SAFETY: after init; the items are valid objects we hold.
+        unsafe { crate::tuple::from_borrowed(rt, &items) }
+    };
     // SAFETY: owned references.
     unsafe { release_all(&items) };
     built

@@ -309,7 +309,15 @@ unsafe fn plain_items(
     length: usize,
     unshared: bool,
 ) -> PyResult<Value> {
-    let mut values = vec![Value::NONE; length];
+    // Shapes, scalar pairs and argument tuples are short: their values stay on the stack.
+    let mut inline = [Value::NONE; 8];
+    let mut spilled = Vec::new();
+    let values: &mut [Value] = if length <= inline.len() {
+        &mut inline[..length]
+    } else {
+        spilled.resize(length, Value::NONE);
+        &mut spilled
+    };
     let mut roots = RootRange::new(values.as_ptr(), length);
     // SAFETY: `roots` and `values` stay put until unlinked below on every path.
     unsafe { rt.th.link_roots(&raw mut roots) };
@@ -335,7 +343,7 @@ unsafe fn plain_items(
                 None => unsafe { mirror::value(rt, item) }?,
             };
         }
-        tuple::from_slice(rt, &values)
+        tuple::from_slice(rt, values)
     })();
     // SAFETY: linked above.
     unsafe { rt.th.unlink_roots(&raw mut roots) };
@@ -431,6 +439,36 @@ pub(crate) unsafe fn from_borrowed(rt: &mut Rt, values: &[*mut PyObject]) -> *mu
         }
     }
     op
+}
+
+/// A new reference to a tuple of the C objects of `values`, as CPython's `_PyTuple_FromArray`
+/// builds a `METH_VARARGS` call's argument tuple: the empty tuple for none, else a C-primary
+/// tuple that is bound only if it crosses into Python and is freed by its last release.
+///
+/// # Safety
+/// After init, on the interpreter thread.
+pub(crate) unsafe fn from_values(rt: &mut Rt, values: &[Value]) -> PyResult<*mut PyObject> {
+    if values.is_empty() {
+        let value = rt.consts.empty_tuple;
+        // SAFETY: forwarded caller contract.
+        return unsafe { mirror::try_new_ref(rt, value) };
+    }
+    let tuple_type = types::builtin::static_type(BuiltinType::Tuple);
+    // SAFETY: forwarded caller contract.
+    let op = unsafe { alloc_primary(rt, values.len(), tuple_type) }?;
+    for (index, &value) in values.iter().enumerate() {
+        // SAFETY: forwarded caller contract.
+        match unsafe { mirror::try_new_ref(rt, value) } {
+            // SAFETY: the fresh tuple has `values.len()` slots.
+            Ok(item) => unsafe { items(op).add(index).write(item) },
+            Err(raised) => {
+                // SAFETY: the only reference; the kind's clear skips the NULL slots.
+                unsafe { refcnt::decref(op) };
+                return Err(raised);
+            }
+        }
+    }
+    Ok(op)
 }
 
 // ---- the tuple API ----------------------------------------------------------------------

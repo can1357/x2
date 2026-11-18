@@ -1438,9 +1438,10 @@ pub unsafe fn steal_result(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
     result
 }
 
-/// The kind's `bind` when `op` is a C-primary int, float, complex or exact tuple (unbound,
-/// never handed out, not an extension's instance with fields of its own) whose only reference
-/// is the caller's: its x2 value is a copy, so the block can go once it is made.
+/// The kind's `bind` when `op` is a C-primary int, float, complex, exact tuple or bound C
+/// method (unbound, never handed out, not an extension's instance with fields of its own)
+/// whose only reference is the caller's: its x2 value is a copy (for a method, the bound
+/// method its descriptor makes), so the block can go once it is made.
 ///
 /// # Safety
 /// After [`crate::init`]; `op` is a valid object.
@@ -1464,13 +1465,15 @@ pub(crate) unsafe fn unshared_copy(op: *mut PyObject) -> Option<KindBindFn> {
                 (*head).flags & MirrorFlags::TRACKED == 0
             }
             MirrorKind::Tuple => is_exact_tuple(op),
+            // A bound method `PyObject_GenericGetAttr` made in C (`cfunction::bound_method`).
+            MirrorKind::CFunction => true,
             _ => false,
         };
         if !copied
             || (*head).tag != HEAD_TAG_OBJECT
             || (*head).flags & excluded != 0
             || !(*head).pins.is_null()
-            || adds_c_fields(op)
+            || (kind != MirrorKind::CFunction && adds_c_fields(op))
         {
             return None;
         }

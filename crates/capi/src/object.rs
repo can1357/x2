@@ -498,8 +498,16 @@ unsafe fn generic_getattr_with_dict(
 ) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
+    let mut made = null_mut();
     // SAFETY: valid objects (caller contract).
     let result = unsafe { values2(rt, v, name) }.and_then(|(object, name)| {
+        if dict.is_null() {
+            // SAFETY: `v` is the C object of `object` (caller contract).
+            if let Some(op) = unsafe { c_method_attr(rt, v, object, name) }? {
+                made = op;
+                return Ok(None);
+            }
+        }
         let dict = if dict.is_null() {
             None
         } else {
@@ -521,8 +529,41 @@ unsafe fn generic_getattr_with_dict(
     match result {
         // SAFETY: exported-function contract.
         Ok(Some(value)) => unsafe { mirror::new_ref(rt, value) },
-        Ok(None) | Err(_) => null_mut(),
+        Ok(None) | Err(_) => made,
     }
+}
+
+/// The generic lookup's result when it is a C method found on the type of an extension
+/// instance without an instance dict: CPython's `method_get` result, a bound method object
+/// made in C (`cfunction::bound_method`); `None` takes the generic path.
+///
+/// # Safety
+/// After init; `v` is the valid C object of `object`.
+unsafe fn c_method_attr(
+    rt: &mut Rt,
+    v: *mut PyObject,
+    object: Value,
+    name: Value,
+) -> PyResult<Option<*mut PyObject>> {
+    if objects::family_of(object) != Some(abi::ObjKind::CObject) {
+        return Ok(None);
+    }
+    let Some(key) = Gc::<Str>::downcast(name) else {
+        return Ok(None);
+    };
+    let _ = string::hash(rt, key);
+    let ty = rt.type_of(object);
+    let Some(descriptor) = mro::lookup_cached(rt, ty, key) else {
+        return Ok(None);
+    };
+    // SAFETY: a valid object's type (caller contract).
+    let dict_offset = unsafe { (*(*v).ob_type).tp_dictoffset };
+    let may_have_dict = dict_offset != 0 || ty.layout().has_dict();
+    if may_have_dict && attrs::existing_dict(rt, object).is_some() {
+        return Ok(None);
+    }
+    // SAFETY: forwarded caller contract.
+    unsafe { crate::cfunction::bound_method(rt, v, ty, descriptor) }
 }
 
 /// `PyObject_GenericSetAttr`: `object.__setattr__(v, name, value)`; null deletes. 0 or -1.

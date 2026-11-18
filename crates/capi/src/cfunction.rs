@@ -20,7 +20,7 @@ use abi::{ObjKind, Value};
 use objects::descr::{self, NativeFunction};
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, MethodKind, Name, NativeFn, PyResult, Raised, Rt, Type,
-    attribute, family_of, tuple,
+    attribute, family_of,
 };
 
 use crate::call::{self, CArgs};
@@ -29,7 +29,7 @@ use crate::ffi::{
     METH_VARARGS, PyCFunction, PyCFunctionObject, PyCMethodObject, PyMethodDef, PyObject,
     PyTypeObject,
 };
-use crate::mirror::{self, AddrMap, KindOps, MirrorKind};
+use crate::mirror::{self, AddrMap, KindOps, MirrorFlags, MirrorKind};
 use crate::{CallScope, refcnt};
 
 /// The `ml_flags` bits that select the calling convention.
@@ -131,16 +131,137 @@ pub(crate) fn init(_rt: &mut Rt) -> PyResult<()> {
 static CFUNCTION_OPS: KindOps = KindOps {
     size: cfunction_size,
     init: cfunction_init,
-    bind: None,
+    bind: Some(cfunction_bind),
     refresh: Some(cfunction_refresh),
     clear: Some(cfunction_clear),
     live_size: None,
     set_live_size: None,
 };
 
-/// Every `CFunction` mirror is a `PyCMethodObject`.
+/// A `CFunction` object: the `PyCMethodObject` C code sees, then x2's own word.
+#[repr(C)]
+struct CFunctionBlock {
+    /// The fields of `methodobject.h`.
+    method: PyCMethodObject,
+    /// For a bound method [`bound_method`] made without an x2 object: a counted reference
+    /// to the C object of the `method_descriptor` it binds (kept until the block is freed);
+    /// null for every other `CFunction` object.
+    descriptor: *mut PyObject,
+}
+
+/// Every `CFunction` object is a [`CFunctionBlock`].
 const fn cfunction_size(_rt: &Rt, _value: Value) -> usize {
-    size_of::<PyCMethodObject>()
+    size_of::<CFunctionBlock>()
+}
+
+/// `KindOps::bind`: the x2 builtin method a C-primary bound method ([`bound_method`])
+/// stands for, made as its descriptor's `__get__` on `m_self` makes it.
+unsafe fn cfunction_bind(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
+    let block = op.cast::<CFunctionBlock>();
+    // SAFETY: an unbound CFunction object (KindOps contract).
+    let (descriptor, self_op, flags) = unsafe {
+        (
+            (*block).descriptor,
+            (*block).method.func.m_self,
+            mirror::flags_of(op),
+        )
+    };
+    if descriptor.is_null() || self_op.is_null() {
+        return Err(rt.raise(
+            Exc::SystemError,
+            if flags & MirrorFlags::ORPHAN != 0 {
+                "a C object whose Python object was destroyed crossed into Python"
+            } else {
+                "a C object of this kind cannot cross into Python"
+            },
+        ));
+    }
+    // Both stay alive through the counted references the block holds.
+    // SAFETY: valid objects (the block's references).
+    let instance = unsafe { mirror::value(rt, self_op) }?;
+    // SAFETY: as above.
+    let descriptor = unsafe { mirror::value(rt, descriptor) }?;
+    match descr::native_get(rt, descriptor, Some(instance), Value::NONE)? {
+        Some(bound) => Ok(bound),
+        None => Err(rt.raise(
+            Exc::SystemError,
+            "a C method object's descriptor is not a method descriptor",
+        )),
+    }
+}
+
+/// CPython's `method_get` for the attribute `descriptor` `PyObject_GenericGetAttr` found on
+/// `ty`, the type of `self_op`: when it is the `method_descriptor` of a C method definition
+/// that applies to `ty`, a new C-primary bound method object (`PyCMethod_New(ml, self, NULL,
+/// class)`, holding the descriptor) whose x2 builtin method is made only when it crosses
+/// into Python ([`cfunction_bind`]; a result handed back to x2 is copied and freed,
+/// `mirror::steal_result`). `None` for any other descriptor.
+///
+/// # Safety
+/// After init; `self_op` is a valid object whose x2 value has type `ty`.
+pub(crate) unsafe fn bound_method(
+    rt: &mut Rt,
+    self_op: *mut PyObject,
+    ty: Gc<Type>,
+    descriptor: Value,
+) -> PyResult<Option<*mut PyObject>> {
+    if !rt.is_exact(descriptor, BuiltinType::MethodDescriptor) {
+        return Ok(None);
+    }
+    let Some(descr::NativeEntry::Unbound { def, owner }) = descr::native_entry(descriptor) else {
+        return Ok(None);
+    };
+    let MethodKind::Method(NativeFn::Foreign(body)) = def.kind else {
+        return Ok(None);
+    };
+    if !ptr::fn_addr_eq(body, call_c_method as objects::ForeignFn)
+        || !descr::receiver_fits(ty, owner)
+    {
+        return Ok(None);
+    }
+    // SAFETY: `method_def` gives every definition with this body its leaked CMethod as data.
+    let cmethod = unsafe { &*(def.data as *const CMethod) };
+    // C never sees this reference, so an existing mirror is taken without its hand-out
+    // refresh.
+    // SAFETY: after init (caller contract); a bound mirror is valid while bound.
+    let descriptor_op = match unsafe { mirror::lookup(descriptor) } {
+        Some(op) => {
+            // SAFETY: as above.
+            unsafe { refcnt::incref(op) };
+            op
+        }
+        // SAFETY: after init (caller contract).
+        None => unsafe { mirror::try_new_ref(rt, descriptor) }?,
+    };
+    let function_type = crate::types::builtin::static_type(BuiltinType::BuiltinFunction);
+    // SAFETY: after init; a static type object.
+    let op = match unsafe {
+        mirror::alloc_object(
+            rt,
+            size_of::<CFunctionBlock>(),
+            MirrorKind::CFunction,
+            function_type,
+        )
+    } {
+        Ok(op) => op,
+        Err(raised) => {
+            // SAFETY: the reference taken above.
+            unsafe { refcnt::decref(descriptor_op) };
+            return Err(raised);
+        }
+    };
+    let block = op.cast::<CFunctionBlock>();
+    // SAFETY: a fresh zeroed block of a CFunctionBlock; `self_op` is valid (caller contract).
+    unsafe {
+        refcnt::incref(self_op);
+        (*block).method.func.m_ml = cmethod.ml;
+        (*block).method.func.m_self = self_op;
+        (*block).method.func.vectorcall = Some(call::x2_vectorcall);
+        (*block).method.mm_class = cmethod.class;
+        (*block).descriptor = descriptor_op;
+        retype_cmethod(op);
+    }
+    Ok(Some(op))
 }
 
 /// Fills `m_ml`, `m_self`, `vectorcall` and `mm_class` of a builtin function's mirror.
@@ -203,17 +324,21 @@ unsafe fn retype_cmethod(op: *mut PyObject) {
     }
 }
 
-/// Releases the references a builtin function's mirror holds.
+/// Releases the references a builtin function's object holds.
 unsafe fn cfunction_clear(_rt: &mut Rt, op: *mut PyObject) {
-    let object = op.cast::<PyCFunctionObject>();
-    // SAFETY: a CFunction mirror being released; the fields hold owned references or null.
+    let block = op.cast::<CFunctionBlock>();
+    // SAFETY: a CFunction object being released; the fields hold owned references or null.
     unsafe {
+        let object = &raw mut (*block).method.func;
         let self_op = (*object).m_self;
         let module = (*object).m_module;
+        let descriptor = (*block).descriptor;
         (*object).m_self = null_mut();
         (*object).m_module = null_mut();
+        (*block).descriptor = null_mut();
         refcnt::xdecref(self_op);
         refcnt::xdecref(module);
+        refcnt::xdecref(descriptor);
     }
 }
 
@@ -651,15 +776,15 @@ fn invoke(
             return result;
         }
         METH_VARARGS | VARARGS_KEYWORDS => {
-            let positional = tuple::from_slice(rt, &args[..nargs])?;
-            owned.push(rt, positional)?;
             let kwargs = if convention == VARARGS_KEYWORDS && args.len() > nargs {
                 let kwargs = call::kwargs_dict(rt, &args[nargs..], kwnames)?;
                 owned.push(rt, kwargs)?;
-                owned.get(1)
+                owned.get(0)
             } else {
                 null_mut()
             };
+            // SAFETY: after init.
+            let positional = unsafe { crate::tuple::from_values(rt, &args[..nargs]) }?;
             let scope = CallScope::enter(rt);
             let raw = if convention == VARARGS_KEYWORDS {
                 // SAFETY: METH_KEYWORDS functions take (self, args, kwargs).
@@ -672,12 +797,14 @@ fn invoke(
                             *mut PyObject,
                         ) -> *mut PyObject,
                     >(meth);
-                    meth(self_op, owned.get(0), kwargs)
+                    meth(self_op, positional, kwargs)
                 }
             } else {
                 // SAFETY: METH_VARARGS functions take (self, args).
-                unsafe { meth(self_op, owned.get(0)) }
+                unsafe { meth(self_op, positional) }
             };
+            // SAFETY: the reference `from_values` returned; a tuple C kept stays C-primary.
+            unsafe { refcnt::decref(positional) };
             (scope, raw)
         }
         _ => {
@@ -748,12 +875,8 @@ fn invoke(
         }
     };
     let (scope, raw) = raw;
-    // The argument tuple and keyword dict are the call's own (the empty tuple is shared).
-    if nargs == 0 {
-        owned.release();
-    } else {
-        owned.release_temporaries(rt);
-    }
+    // The keyword dict is the call's own.
+    owned.release_temporaries(rt);
     finish(rt, scope, raw, def, cmethod, self_)
 }
 
@@ -933,6 +1056,7 @@ unsafe fn pinned_current(rt: &Rt, op: *mut PyObject, module: Value) -> bool {
 }
 
 /// Converts the result of a C method call before its scope ends.
+#[inline(always)]
 fn finish(
     rt: &mut Rt,
     scope: CallScope,

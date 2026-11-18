@@ -1051,8 +1051,8 @@ unsafe fn vgetargs1_impl(
         va,
         freelist: Vec::new(),
     };
-    let (name, parens) = name_parts(fname, "function");
     if compat {
+        let (name, parens) = name_parts(fname, "function");
         if max == 0 {
             if compat_args.is_none() {
                 return 1;
@@ -1084,6 +1084,7 @@ unsafe fn vgetargs1_impl(
     }
     let nargs = stack.len() as isize;
     if nargs < min || max < nargs {
+        let parens = if fname.is_some() { "()" } else { "" };
         match message {
             None => {
                 let (kind, count) = if min == max {
