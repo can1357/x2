@@ -12,16 +12,18 @@ Every program is small, deterministic and finishes in under 0.3 s under the orac
 int/float/big-int arithmetic, containers, strings and f-strings, classes with polymorphic call
 sites, calls, closures, recursion, generators, exceptions, globals and classes mutated inside a
 loop, type-unstable variables and deletion. It prints checkpoints and a final checksum of all
-observable state. A program is run under the oracle, ``x2 --jit=off``, ``x2 --jit=on
---jit-hotloop=3``, ``x2 --baseline=always``, ``--baseline=on --baseline-hotfunc=2`` and
-``--baseline=on`` (the template tier; ``--no-baseline`` skips them),
-``x2 --gc-stress --jit=on --jit-hotloop=3`` (``--no-gc-stress`` skips it), ``x2 --jit=on
---jit-hotloop=3 --thread-stress=N`` (``--no-thread-stress``) and
-``x2 --jit-stress`` with ``--stress-seeds`` values of
+observable state. Every mode names both tiers (the defaults are ``--jit=on --baseline=on``).
+A program is run under the oracle, ``x2 --jit=off --baseline=off``, ``--jit=on
+--jit-hotloop=3 --baseline=off``, the template tier alone (``--baseline=always``,
+``--baseline=on --baseline-hotfunc=2`` and ``--baseline=on``, each with ``--jit=off``) and with
+the JIT (``--baseline=on --jit=on --jit-hotloop=3``; ``--no-baseline`` skips these four),
+``--gc-stress --jit=on --jit-hotloop=3 --baseline=off`` (``--no-gc-stress`` skips it), ``--jit=on
+--jit-hotloop=3 --baseline=off --thread-stress=N`` (``--no-thread-stress``) and
+``--jit-stress --baseline=off`` with ``--stress-seeds`` values of
 ``X2_JIT_STRESS_SEED`` (``PYTHONHASHSEED`` pinned by ``--hash-seed``). Programs the oracle
 rejects (an exception, or slower than ``--budget``) are regenerated from a derived seed.
 
-Findings: ``--jit=off`` differing from the oracle is an interpreter finding (``interp``); a JIT
+Findings: the interpreter alone differing from the oracle is an interpreter finding (``interp``); a JIT
 mode differing from ``--jit=off`` is a JIT finding (``jit``). Stdout, exit status, timeout and
 uncaught exception type are compared. Each finding is classified (crash with the panic location
 or signal, timeout, exception, wrong output with the shape that printed the first wrong line),
@@ -86,7 +88,7 @@ WEIGHTS = {
     "calls": 1.5, "closure": 1, "rec": 1.5, "builtins": 1, "walrus": 1, "match": 1,
     "bound": 3, "with": 1.5, "attrs": 1.5, "sink": 3, "calleeloop": 3,
     "genrec": 4, "async": 3, "widesum": 5, "threads": 2, "defer": 5, "warn": 2, "visitor": 3,
-    "astwalk": 4, "deeprec": 3, "agen": 4, "genexpr": 4, "fpow": 3, "alias": 4, "initmut": 4, "reimport": 2, "excuse": 5,
+    "astwalk": 4, "deeprec": 3, "agen": 4, "genexpr": 4, "fpow": 3, "alias": 4, "initmut": 4, "reimport": 2, "excuse": 5, "gencall": 8, "iteralias": 8, "stditer": 6, "ctxvar": 6, "ideq": 8,
 }
 
 PRELUDE = '''\
@@ -1461,7 +1463,9 @@ class Gen:
 
     def s_fpow(self) -> list[str]:
         """Float `**` with constant exponents (negative bases, NaN, inf, overflow, 0 ** -1) and
-        `range` iteration with huge or negative steps."""
+        `range` iteration with huge or negative steps. Powers are observed to 13 significant
+        digits: a half-integer power is correctly rounded in x2 and the C library's in the
+        oracle, one unit in the last place apart about once in a thousand (ADR 0160)."""
         u = self.u()
         n = self.count(6, 120)
         tag = f"fp{u}"
@@ -1473,7 +1477,7 @@ class Gen:
         for _ in range(self.ri(2, 5)):
             expr = self.pick(fns).format(b=f"({self.pick(bases)})", e=self.pick(exps))
             body += ["try:", f"    v = {expr}", "    if type(v) is complex:", "        acc.append(('c', round(v.real, 6), round(v.imag, 6)))",
-                     "    elif v != v:", "        acc.append('nan')", "    else:", "        acc.append(v if type(v) is int else round(v, 9))",
+                     "    elif v != v:", "        acc.append('nan')", "    else:", "        acc.append(v if type(v) is int else float('%.13g' % v))",
                      "except (ZeroDivisionError, OverflowError, ValueError) as e:",
                      "    acc.append(type(e).__name__)"]
         if self.coin(0.5):
@@ -1628,6 +1632,276 @@ class Gen:
         lines += ["    return t", f"_cp('{tag}', ri{u}({n}))"]
         return lines
 
+    def s_iteralias(self) -> list[str]:
+        """One iterator, list, dict or object reached through two arguments or names: `zip(it, it)`,
+        `map(f, it, it)`, `chain(it, it)`, nested loops and `next(it)` inside a loop over the same
+        iterator, `a = b = []`, `f(x, x)` mutating through one parameter and reading the other, and
+        lists and dicts iterated while written through an alias; run from a hot outer loop."""
+        u = self.u()
+        n = self.count(8, 120)
+        tag = f"ia{u}"
+        m = self.ri(3, 11)
+        seqs = (f"tuple(range(i % {m} + {self.ri(0, 3)}))", f"[str(j) for j in range(i % {m} + 1)]",
+                f"'abcdefghij'[: i % {m} + 2]", f"range(i % {m}, i % {m} + {self.ri(2, 9)})",
+                f"list(dict.fromkeys(range(i % {m} + 3)))", f"gsrc{u}(i % {m} + 2)",
+                f"('-a', i, '-b', i + 1, '-c', '{self.ri(0, 9)}')")
+        uses = [
+            ["it = iter(seq)", "for a, b in zip(it, it):", "    t += len(repr((a, b)))"],
+            ["it = iter(seq)", "d = dict(zip(it, it))", "t += len(d) + len(str(sorted(d.items(), key=repr)))"],
+            ["it = iter(seq)", "t += len(list(zip(it, it, it)))"],
+            ["it = iter(seq)", "t += sum(1 for _ in map(lambda x, y: (x, y), it, it))"],
+            ["it = iter(seq)", "for x in itertools.chain(it, it):", "    t += len(str(x))"],
+            ["it = iter(seq)", "for x in it:", "    for y in it:", "        t += len(str(y))", "        break",
+             "    t += len(str(x))"],
+            ["it = iter(seq)", "for x in it:", "    t += len(str(next(it, '')))"],
+            ["it = iter(seq)", "for k, x in enumerate(it):", "    if k % 2:", "        next(it, None)", "    t += k"],
+            ["it = iter(seq)", "t += len(sorted(zip(it, it), key=repr))"],
+            ["a = b = []", "a.append(i)", "b.append(-i)", "t += len(a) + sum(b) + (a is b)"],
+            ["lst = list(range(i % 7 + 2))", f"t += mut{u}(lst, lst)"],
+            ["lst = [0] * (i % 5 + 2)", "al = lst", "for k, x in enumerate(lst):", "    al[(k + 1) % len(al)] = x + k",
+             "    t += x"],
+            ["lst = list(range(i % 4 + 1))", "al = lst", "for x in lst:", "    if len(al) < 9:", "        al.append(x + 1)",
+             "    t += x"],
+            ["d = dict.fromkeys(range(i % 6 + 1), 0)", "dd = d", "for k in d:", "    dd[k] = k * 2", "    t += d[k]"],
+            [f"o = Ob{u}()", f"t += omut{u}(o, o)"],
+            ["it = iter(seq)", "t += len(list(itertools.islice(zip(it, it), 2)))", "t += sum(1 for _ in it)"],
+            ["it = iter(seq)", "for a, r, b in zip(it, range(i % 9 + 1), it):", "    t += len(repr((a, b))) + r"],
+            ["it = iter(seq)", "for a, b, c in zip(it, iter(seq), it):", "    t += len(repr((a, b, c)))"],
+            # the same helper first with distinct iterators, then (after the switch point) with one
+            ["p = iter(seq)", f"q = p if i > {self.ri(2, n - 1)} else iter(seq)", f"t += zz{u}(p, q)"],
+            [f"if i % 2:", f"    t += zz{u}(iter(seq), iter(seq))", "else:", "    it = iter(seq)",
+             f"    t += zz{u}(it, it)"],
+            [f"x = pa{u} if i % 3 else pb{u}", f"y = pa{u} if i % {self.pick((2, 4, 5))} else pa{u}[:]",
+             "x[i % len(x)] = y[(i + 1) % len(y)] + 1", "t += x[i % len(x)] + y[i % len(y)]"],
+            [f"d1 = dd{u}", f"d2 = dd{u} if i % 2 else dict(dd{u})", "k = i % 5", "d1[k] = d2.get(k, 0) + 1",
+             "t += d1[k] + d2.get(k, 0)"],
+            [f"s1 = ss{u}", f"s2 = ss{u} if i % 3 != 1 else set(ss{u})", "s1.add(i % 7)", "s2.discard((i + 3) % 7)",
+             "t += (i % 7 in s2) + (i % 7 in s1) * 2 + len(s1) - len(s2)"],
+        ]
+        lines = ["import itertools",
+                 f"def gsrc{u}(k):", "    for j in range(k):", "        yield j * 3",
+                 f"def mut{u}(p, q):", "    p.append(len(q))", "    q[0] += 1", "    return p[0] + len(q) + p[-1]",
+                 f"class Ob{u}:", "    def __init__(self):", "        self.x = 1", "        self.y = 2",
+                 f"def omut{u}(p, q):", "    p.x += 1", "    q.y = p.x * 2", "    return q.x + p.y",
+                 f"def zz{u}(p, q):", "    s = 0", "    for a, b in zip(p, q):", "        s += len(repr((a, b)))",
+                 "    return s",
+                 f"pa{u} = [0, 1, 2, 3]", f"pb{u} = [5, 6, 7]", f"dd{u} = {{0: 1}}", f"ss{u} = {{1, 2}}",
+                 f"def one{u}(i, seq):", "    t = 0"]
+        for use in self.r.sample(uses, self.ri(2, 5)):
+            lines += ind(use)
+        lines += ["    return t",
+                  f"def ia{u}(n):", "    t = 0", "    for i in range(n):", f"        seq = {self.pick(seqs)}",
+                  f"        t = (t + one{u}(i, seq)) % 1000003"]
+        lines += ind(self.checkpoint(tag, "t"), 2)
+        lines += ["    return t", f"_cp('{tag}', ia{u}({n}))"]
+        return lines
+
+    def s_stditer(self) -> list[str]:
+        """Iterator and container idioms of the stdlib (tkinter/ttk option pairs and layout
+        tuples, asyncio's ready deque, `io` readers): `iter(callable, sentinel)`, the grouper
+        `zip(*[it] * k)`, `map(next, [it] * k)`, `zip_longest`/`groupby`/`tee`/`pairwise`/`batched`
+        over a shared iterator, `while True: next(it)` parsers, deques drained while appended to,
+        containers mutated during iteration through an alias (copied, or raising RuntimeError), and
+        generators closed, thrown into or sent to from inside the loop that consumes them."""
+        u = self.u()
+        n = self.count(8, 120)
+        tag = f"si{u}"
+        m = self.ri(3, 9)
+        uses = [
+            [f"src = iter(range(i % {m} + 2))", "for x in iter(lambda: next(src, None), None):", "    t += x"],
+            [f"f = io.StringIO(''.join(f'l{{j}}\\n' for j in range(i % {m} + 1)))", "for line in iter(f.readline, ''):",
+             "    t += len(line)"],
+            [f"b = io.BytesIO(bytes(range(i % {m} * 3 + 1)))", "for chunk in iter(functools.partial(b.read, 4), b''):",
+             "    t += sum(chunk) + len(chunk)"],
+            ["it = iter(seq)", "for grp in zip(*[it] * 3):", "    t += len(repr(grp))"],
+            ["it = iter(seq)", "for a, b in itertools.zip_longest(it, it, fillvalue='-'):", "    t += len(repr((a, b)))"],
+            ["it = iter(seq)", "t += len(repr(list(map(next, [it] * 2, [None] * 2))))"],
+            ["it = iter(seq)", "for k, g in itertools.groupby(it, key=lambda v: len(repr(v)) % 2):",
+             "    t += k + len(list(itertools.islice(g, 2)))", "    next(it, None)"],
+            ["a, b = itertools.tee(iter(seq))", "next(b, None)", "for x, y in zip(a, b):", "    t += len(repr(x)) - len(repr(y))"],
+            ["it = iter(seq)", "for x, y in itertools.pairwise(it):", "    t += len(repr(y))", "    next(it, None)"],
+            ["for grp in itertools.batched(seq, 2):", "    t += len(grp)"],
+            # ttk's layout parsers: a flat tuple walked with next() in a while loop
+            ["it = iter(seq)", "while True:", "    try:", "        name = next(it)", "    except StopIteration:",
+             "        break", "    opts = next(it, ())", "    t += len(repr(name)) + len(repr(opts))"],
+            # tkinter's option dicts: flatten pairs, merge cnf and kw through an alias
+            ["opts = []", "for k, v in sorted(kw.items()):", "    opts.extend((f'-{k}', v))", "cnf = kw",
+             "cnf['n'] = i", "t += len(opts) + len(dict(zip(opts[::2], opts[1::2])))"],
+            # asyncio's _run_once: drain what is ready now, handles may append more
+            ["q = collections.deque(range(i % 5 + 1))", "ntodo = len(q)", "for _ in range(ntodo):", "    h = q.popleft()",
+             "    if h % 2:", "        q.append(h + 10)", "    t += h", "t += len(q)"],
+            ["q = collections.deque([i])", "while q:", "    h = q.popleft()", "    t += h", "    if h > 3:",
+             "        q.append(h // 2)", "        q.appendleft(h // 3)"],
+            ["d = dict.fromkeys(range(i % 6 + 2), i)", "al = d", "for k in list(d):", "    if k % 2:", "        del al[k]",
+             "t += len(d) + sum(d)"],
+            ["d = dict.fromkeys(range(i % 4 + 1), 0)", "al = d", "try:", "    for k in d:", "        al[k + 100] = 1",
+             "except RuntimeError as e:", "    t += len(str(e))"],
+            ["s = set(range(i % 5 + 1))", "al = s", "try:", "    for x in s:", "        al.add(x + 50)",
+             "except RuntimeError as e:", "    t += len(str(e))"],
+            ["lst = list(range(i % 7 + 1))", "al = lst", "for x in lst[:]:", "    if x % 2:", "        al.remove(x)",
+             "t += len(lst) + sum(lst)"],
+            [f"g = gen{u}(i % {m} + 3)", "for x in g:", "    t += x", "    if x > 4:", "        g.close()"],
+            [f"g = gen{u}(i % {m} + 3)", "for x in g:", "    t += x", "    if x == 2:", "        t += g.throw(KeyError(x))"],
+            [f"g = gen{u}(i % {m} + 3)", "for x in g:", "    t += x", "    if x % 3 == 1:", "        t += g.send(x * 10)"],
+            ["h = []", "for x in seq:", "    heapq.heappush(h, len(repr(x)))", "    if len(h) > 3:",
+             "        t += heapq.heappop(h)"],
+        ]
+        seq = self.pick((f"tuple(range(i % {m} + 1))", f"['-text', i, '-width', 3, '-x', 'y'][: i % 7]",
+                         f"[str(j) * (j % 3) for j in range(i % {m} + 2)]", f"range(i % {m} + 1, -1, -1)"))
+        lines = ["import collections, functools, heapq, io, itertools",
+                 f"def gen{u}(k):", "    j = 0", "    while j < k:", "        try:", "            got = yield j",
+                 "        except KeyError as e:", "            got = yield -e.args[0]", "        if got is not None:",
+                 "            j += 1", "            yield got", "        j += 1",
+                 f"def one{u}(i, seq, kw):", "    t = 0"]
+        for use in self.r.sample(uses, self.ri(2, 5)):
+            lines += ind(use)
+        lines += ["    return t",
+                  f"def si{u}(n):", "    t = 0", "    kw = {'a': 1, 'b': 'x'}", "    for i in range(n):", f"        seq = {seq}",
+                  f"        t = (t + one{u}(i, seq, kw)) % 1000003"]
+        lines += ind(self.checkpoint(tag, "t"), 2)
+        lines += ["    return t, sorted(kw.items())", f"_cp('{tag}', si{u}({n}))"]
+        return lines
+
+    def s_ideq(self) -> list[str]:
+        """Identity-based equality in hot short-circuit conditions: `==`/`!=`/`in` between
+        functions, classes, bound methods (equal when `__self__` and `__func__` are), modules,
+        builtins and objects without `__eq__`, mixed with None and ints, in `and`/`or`/`not`
+        chains whose operand types change mid-loop."""
+        u = self.u()
+        n = self.count(8, 150)
+        tag = f"ie{u}"
+        k = self.ri(2, n - 1)
+        lines = ["import math, itertools",
+                 f"def f0_{u}(x):", "    return False", f"def f1_{u}(x):", "    return x % 3 == 0",
+                 f"def f2_{u}(x):", "    return x % 5 == 1", f"def f3_{u}(x):", "    return x == 3",
+                 f"class A{u}:", "    def m(self):", "        return 1", f"class B{u}(A{u}):", "    pass",
+                 f"a{u} = A{u}()", f"b{u} = A{u}()",
+                 f"pool{u} = [f0_{u}, f1_{u}, f2_{u}, f3_{u}, A{u}, B{u}, a{u}.m, b{u}.m, math, len, a{u}, b{u}, None, 3]",
+                 f"preds{u} = [f0_{u}, f1_{u}, f2_{u}, f3_{u}]"]
+        conds = [
+            f"(p == f0_{u} or p == f1_{u}) and q == f3_{u}",
+            f"p != q and (q == A{u} or q == B{u})",
+            f"not (p == a{u}.m) and q == b{u}.m",
+            f"p == q or q is None",
+            f"p in preds{u} and q not in preds{u}",
+            f"(p == math or p == len) or (q == 3 and p != None)",
+            f"p == a{u} and not (q != b{u})",
+            f"q in (A{u}, B{u}, math) or p == q",
+            f"p == f2_{u} and q == f3_{u}",
+            f"(p != f0_{u}) == (q != f1_{u})",
+        ]
+        body = ["p = pool[i % len(pool)]", "q = pool[(i * 7 + 3) % len(pool)]"]
+        for c in self.r.sample(conds, self.ri(2, 4)):
+            body += [f"if {c}:", f"    t += {self.ri(1, 9)}", "else:", "    t -= 1"]
+        if self.coin(0.6):
+            body += [f"for other in preds{u}:", "    if other is p:", "        continue",
+                     f"    if (p == f0_{u} or p == f1_{u}) and other == f3_{u}:", "        continue",
+                     f"    if p == f2_{u} and other == f3_{u}:", "        pass", "    elif other(i):", "        t += 2"]
+        body += [f"if i == {k}:", self.pick(("    pool.reverse()", f"    pool[0] = B{u}", "    pool.append(i)",
+                                             f"    pool[:4] = [None, 0, a{u}.m, A{u}]", "    pool = pool[1:] + pool[:1]"))]
+        lines += [f"def ie{u}(n):", "    t = 0", f"    pool = list(pool{u})", "    for i in range(n):"]
+        lines += ind(body, 2) + ind(self.checkpoint(tag, "t"), 2)
+        lines += ["    return t", f"_cp('{tag}', ie{u}({n}))"]
+        return lines
+
+    def s_ctxvar(self) -> list[str]:
+        """`contextvars` in hot loops: `Context.run` of functions that set, reset and read
+        ContextVars, nested and re-entered contexts (RuntimeError), tokens reset in the wrong
+        context (ValueError), generators and exceptions inside `run`, and asyncio tasks created
+        with a copied context."""
+        u = self.u()
+        n = self.count(8, 120)
+        tag = f"cv{u}"
+        k = self.ri(2, n - 1)
+        uses = [
+            ["ctx = contextvars.copy_context()", f"t += ctx.run(bump{u}, i)", f"t += cva{u}.get()"],
+            [f"t += shared{u}.run(bump{u}, i % 7)", f"t += shared{u}.get(cva{u}, -1)"],
+            [f"tok = cvb{u}.set(i)", f"t += cvb{u}.get() + shared{u}.run(lambda: cvb{u}.get('none') == 'none')",
+             f"cvb{u}.reset(tok)"],
+            ["ctx = contextvars.copy_context()", f"t += ctx.run(nest{u}, i)"],
+            ["try:", f"    shared{u}.run(shared{u}.run, bump{u}, i)", "except RuntimeError as e:", "    t += len(str(e)) % 7"],
+            [f"tok = shared{u}.run(cva{u}.set, i)", "try:", f"    cva{u}.reset(tok)", "except ValueError:", "    t += 3",
+             f"shared{u}.run(cva{u}.reset, tok)"],
+            ["ctx = contextvars.copy_context()", f"g = ctx.run(gen{u}, i % 5 + 1)", "for v in g:", "    t += v",
+             f"t += cva{u}.get()"],
+            ["try:", f"    contextvars.copy_context().run(boom{u}, i)", "except KeyError as e:", "    t += e.args[0]"],
+            [f"t += (cva{u} in shared{u}) + (cvb{u} in shared{u}) + len(shared{u})"],
+            [f"if i == {k}:", f"    shared{u} = contextvars.copy_context()"],
+            ["ctx = contextvars.copy_context()",
+             f"t += lp{u}.run_until_complete(lp{u}.create_task(co{u}(i), context=ctx))", f"t += ctx[cva{u}] if cva{u} in ctx else 0"],
+        ]
+        lines = ["import asyncio, contextvars",
+                 f"cva{u} = contextvars.ContextVar('cva{u}', default=0)", f"cvb{u} = contextvars.ContextVar('cvb{u}')",
+                 f"shared{u} = contextvars.copy_context()", f"lp{u} = asyncio.new_event_loop()",
+                 f"def bump{u}(i):", f"    cva{u}.set(cva{u}.get() + i)", f"    return cva{u}.get()",
+                 f"def nest{u}(i):", f"    tok = cvb{u}.set(i * 2)", "    try:",
+                 f"        inner = contextvars.copy_context()", f"        return inner.run(bump{u}, cvb{u}.get()) + cvb{u}.get()",
+                 "    finally:", f"        cvb{u}.reset(tok)",
+                 f"def gen{u}(k):", "    for j in range(k):", f"        cva{u}.set(j)", f"        yield cva{u}.get() + j",
+                 f"def boom{u}(i):", f"    cva{u}.set(i)", "    raise KeyError(i)",
+                 f"async def co{u}(i):", f"    cva{u}.set(cva{u}.get() + i)", "    await asyncio.sleep(0)", f"    return cva{u}.get()",
+                 f"def cv{u}(n):", f"    global shared{u}", "    t = 0", "    for i in range(n):"]
+        for use in self.r.sample(uses, self.ri(2, 5)):
+            lines += ind(use, 2)
+        lines += ["        t %= 1000003"]
+        lines += ind(self.checkpoint(tag, "t"), 2)
+        lines += [f"    return t, cva{u}.get()", f"_cp('{tag}', cv{u}({n}))", f"lp{u}.close()"]
+        return lines
+
+    def s_gencall(self) -> list[str]:
+        """Generator and coroutine bodies (also behind `yield from` and `await`) that call Python
+        helpers which change result types mid-run, raise (caught in the body, in the consumer or
+        not at all), call further helpers and touch the running generator (`gi_running`,
+        `gi_frame`, re-entering `next(g)` must raise ValueError)."""
+        u = self.u()
+        n = self.count(8, 150)
+        tag = f"gc{u}"
+        k1, k2 = self.ri(2, n - 1), self.ri(2, n - 1)
+        m = self.pick((3, 4, 5, 7))
+        ret = self.pick(("x + 1", "x * 3 - i", "(x << 3) ^ i"))
+        late = self.pick(("x * 1.5", "x + 2**63", "-x * 2**62", "float(x) / 3", "x // 2 + 0.25"))
+        lines = [f"G{u} = [None]", f"CNT{u} = [0]",
+                 f"def h1{u}(x, i):", f"    if i > {k1}:", f"        return {late}", f"    return {ret}",
+                 f"def h2{u}(x, i):", f"    if i % {m} == {self.ri(0, m - 1)}:", "        raise KeyError(i)",
+                 f"    return h1{u}(x, i) * 2",
+                 f"def h1alt{u}(x, i):", "    return -x",
+                 f"def peek{u}(i):", f"    g = G{u}[0]", "    if g is None:", "        return 0",
+                 "    r = int(g.gi_running) * 10 + (g.gi_frame is not None)", "    try:", "        next(g)",
+                 "    except ValueError:", f"        CNT{u}[0] += 1", "    return r"]
+        body = []
+        mode = self.ri(0, 2)
+        if mode == 0:  # caught in the body
+            body += ["    try:", f"        v = h2{u}(i, i)", "    except KeyError as e:", "        v = -e.args[0]"]
+        elif mode == 1:  # caught by the consumer
+            body += [f"    v = h2{u}(i, i)"]
+        else:  # raised only after the switch point, escaping everything up to the caller of the run
+            body += [f"    v = h1{u}(i, i)", f"    if i == {k2}:", "        raise KeyError(i)"]
+        if self.coin(0.6):
+            body += [f"    v += peek{u}(i)"]
+        if self.coin(0.4):
+            body += [f"    if i == {k2}:", f"        h1{u}.__code__ = h1alt{u}.__code__" if self.coin(0.3) else "        v = str(v)"]
+        lines += [f"def gen{u}(n, s):", "    for i in range(s, n):"] + ind(body, 1) + ["        yield v"]
+        lines += [f"def outer{u}(n, s):", f"    r = yield from gen{u}(n, s)", "    return r"]
+        lines += [f"async def co{u}(i):", f"    return h2{u}(i, i) + h1{u}(i, 0)",
+                  f"async def cbody{u}(n):", "    t = 0", "    for i in range(n):", "        try:",
+                  f"            t += await co{u}(i)", "        except KeyError:", "            t -= 1",
+                  "        except TypeError:", "            t += 7", "    return t"]
+        src = self.pick((f"gen{u}", f"outer{u}"))
+        lines += [f"def gc{u}(n):", "    t = 0", f"    g = {src}(n, 0)"]
+        lines += [f"    G{u}[0] = g if {self.coin(0.6)} else None", "    while True:", "        try:", "            v = next(g)",
+                  "        except StopIteration:", "            break", "        except KeyError as e:",
+                  "            t -= e.args[0]", f"            g = {src}(n, e.args[0] + 1)", f"            G{u}[0] = None",
+                  "            continue", "        try:", "            t += v", "        except TypeError:",
+                  "            t += len(v)", "    return t if type(t) is int else round(t, 6)",
+                  f"def run{u}(n):", "    try:", f"        return gc{u}(n), CNT{u}[0]", "    except Exception as e:",
+                  "        return type(e).__name__, e.args",
+                  f"def drive{u}(coro):", "    try:", "        coro.send(None)", "    except StopIteration as e:",
+                  "        return e.value", "    return 'suspended'",
+                  f"_cp('{tag}', run{u}({n}))"]
+        if self.coin(0.5):
+            lines.append(f"_cp('{tag}c', drive{u}(cbody{u}({self.count(4, 80)})))")
+        return lines
+
     def s_excuse(self) -> list[str]:
         """`raise E(args)` caught in a hot loop where the handler reads only `.args`, plus variants
         that observe more (traceback, frames, context, cause, notes, `sys.exc_info`, `traceback`,
@@ -1715,21 +1989,28 @@ class Mode:
     name: str
     flags: tuple[str, ...]
     env: tuple[tuple[str, str], ...] = ()
+    aslr_off: bool = False  # run with address-space randomisation disabled (``no_aslr_prefix``)
+
+
+OFF = Mode("off", ("--jit=off", "--baseline=off"))  # the interpreter alone: the reference for every x2 mode
 
 
 def modes_for(args: argparse.Namespace, pseed: int) -> list[Mode]:
-    modes = [Mode("off", ("--jit=off",)), Mode("on", ("--jit=on", "--jit-hotloop=3"))]
+    # Every mode names both tiers: the defaults are `--jit=on --baseline=on`.
+    modes = [OFF, Mode("on", ("--jit=on", "--jit-hotloop=3", "--baseline=off"))]
     if not args.no_baseline:
-        modes.append(Mode("baseline", ("--baseline=always",)))
-        modes.append(Mode("baselinehot", ("--baseline=on", "--baseline-hotfunc=2")))
-        modes.append(Mode("baselineon", ("--baseline=on",)))
+        modes.append(Mode("baseline", ("--baseline=always", "--jit=off")))
+        modes.append(Mode("baselinehot", ("--baseline=on", "--baseline-hotfunc=2", "--jit=off")))
+        modes.append(Mode("baselineon", ("--baseline=on", "--jit=off")))
+        modes.append(Mode("tierjit", ("--baseline=on", "--jit=on", "--jit-hotloop=3")))
     if not args.no_thread_stress:
-        modes.append(Mode("threadstress", ("--jit=on", "--jit-hotloop=3", f"--thread-stress={pseed % 15 + 1}")))
+        modes.append(Mode("threadstress", ("--jit=on", "--jit-hotloop=3", "--baseline=off",
+                                           f"--thread-stress={pseed % 15 + 1}")))
     if not args.no_gc_stress:
-        modes.append(Mode("gcstress", ("--gc-stress", "--jit=on", "--jit-hotloop=3")))
+        modes.append(Mode("gcstress", ("--gc-stress", "--jit=on", "--jit-hotloop=3", "--baseline=off")))
     for k in range(args.stress_seeds):
         s = (pseed * 2654435761 + k * 40503) % 100000
-        modes.append(Mode(f"stress{s}", ("--jit-stress",), (("X2_JIT_STRESS_SEED", str(s)),)))
+        modes.append(Mode(f"stress{s}", ("--jit-stress", "--baseline=off"), (("X2_JIT_STRESS_SEED", str(s)),)))
     for extra in args.also:
         flags = tuple(extra.split())
         modes.append(Mode("also:" + extra.replace(" ", ""), flags))
@@ -1767,9 +2048,48 @@ def same(a: oracle.Outcome, b: oracle.Outcome) -> bool:
 
 
 PANIC = re.compile(r"panicked at ([^\s:]+:\d+)")
-JITLOG = Mode("determinism", ("--jit=on", "--jit-hotloop=3", "--jit-dump=trace"))
+# The determinism runs disable address-space randomisation: programs (and the stdlib they import)
+# iterate sets of objects hashed by address and finalise abandoned async generators in address
+# order, so with ASLR their execution, and with it the JIT's input, legitimately differs between
+# runs. What still differs with ASLR off comes from the clock, polls or threads; programs with
+# threads are exempt (the OS orders GIL hand-overs).
+ORDER_DEPENDENT = re.compile(r"import threading")
+JITLOG = Mode("determinism", ("--jit=on", "--jit-hotloop=3", "--baseline=off", "--jit-dump=trace"), aslr_off=True)
+NO_ASLR_C = r"""
+#include <spawn.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#ifndef _POSIX_SPAWN_DISABLE_ASLR
+#define _POSIX_SPAWN_DISABLE_ASLR 0x0100
+#endif
+extern char **environ;
+int main(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: noaslr CMD [ARG]...\n"); return 2; }
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, _POSIX_SPAWN_DISABLE_ASLR);
+    pid_t pid;
+    int rc = posix_spawnp(&pid, argv[1], NULL, &attr, argv + 1, environ);
+    if (rc != 0) { fprintf(stderr, "noaslr: cannot spawn %s\n", argv[1]); return 127; }
+    int st;
+    if (waitpid(pid, &st, 0) < 0) return 127;
+    if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+    return WEXITSTATUS(st);
+}
+"""
+NO_ASLR = SCRATCH / "noaslr"
+_no_aslr_lock = threading.Lock()
+
+
+def no_aslr_prefix() -> list[str]:
+    """The macOS launcher that spawns its command with ASLR disabled, built with ``cc`` on first use."""
+    with _no_aslr_lock:
+        if not NO_ASLR.exists():
+            source = NO_ASLR.with_suffix(".c")
+            source.write_text(NO_ASLR_C, encoding="utf-8")
+            subprocess.run(["cc", "-O2", "-o", str(NO_ASLR), str(source)], check=True)
+    return [oracle.rel(NO_ASLR)]
 ORACLE = Mode("oracle", ())  # a run of the oracle (in run lists of a Runner)
-OFF = Mode("off", ("--jit=off",))
 ORACLE_TIMEOUT = 5.0
 REMOTE_PROCS = 4  # processes at once on the build box (the shared-box rule)
 REMOTE_RSS = 2 << 30  # a box run above this resident size is killed (it reads as signal 9)
@@ -1829,6 +2149,8 @@ def main(blob):
             env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/"), "PYTHONHASHSEED": hash_seed,
                    "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", **env_extra}
             exe = [py] if kind == "oracle" else [req["x2"], *flags]
+            if kind == "x2-noaslr":
+                exe = ["setarch", os.uname().machine, "-R", *exe]
             cmd = [tout, "-s", "KILL", str(int(limit) + 5), *exe, paths[k]]
             with tempfile.TemporaryFile(dir=work) as out, tempfile.TemporaryFile(dir=work) as err:
                 start = time.perf_counter()
@@ -1869,10 +2191,13 @@ def main(blob):
 '''
 
 
-def remote_replay(x2_rel: str, flags: str, hash_seed: str, env_extra: tuple, finding: str, oracle_run: bool = False) -> str:
+def remote_replay(x2_rel: str, flags: str, hash_seed: str, env_extra: tuple, finding: str, oracle_run: bool = False,
+                  aslr_off: bool = False) -> str:
     """The command that replays a saved finding on the build box (the program goes on stdin)."""
     env = " ".join(f"{k}={v}" for k, v in canonical_env(hash_seed, env_extra).items() if k != "HOME")
     exe = "$HOME/.local/bin/python3.15" if oracle_run else f"{x2_rel} {flags}"
+    if aslr_off:
+        exe = f"setarch $(uname -m) -R {exe}"
     script = (f"ulimit -c 0; d=$(mktemp -d /tmp/jf.XXXXXXXX) && mkdir $d/0000 && cat > $d/0000/{REMOTE_PROGRAM} && "
               f"cd {oracle.ROOT} && env -i {env} HOME=$HOME timeout -s KILL 300 {exe} $d/0000/{REMOTE_PROGRAM} </dev/null; "
               f'echo "exit $?"; rm -rf $d')
@@ -1910,7 +2235,8 @@ class Runner:
                 path.write_text(prog, encoding="utf-8")
             try:
                 result.append([run([sys.executable], path, (), hash_seed, ORACLE_TIMEOUT, inherit) if m is ORACLE
-                               else run(self.x2 + list(m.flags), path, m.env, hash_seed, self.args.timeout, inherit)
+                               else run((no_aslr_prefix() if m.aslr_off else []) + self.x2 + list(m.flags), path,
+                                        m.env, hash_seed, self.args.timeout, inherit)
                                for m in specs])
             finally:
                 if not isinstance(prog, Path):
@@ -1919,17 +2245,22 @@ class Runner:
 
     def remote(self, items: list[tuple[str | Path, list[Mode]]], hash_seed: str) -> list[list[oracle.Outcome]]:
         progs = [prog.read_text(encoding="utf-8") if isinstance(prog, Path) else prog for prog, _ in items]
-        jobs = [[k, "oracle" if m is ORACLE else "x2", list(m.flags), dict(m.env), hash_seed,
-                 ORACLE_TIMEOUT if m is ORACLE else self.args.timeout]
+        jobs = [[k, "oracle" if m is ORACLE else "x2-noaslr" if m.aslr_off else "x2", list(m.flags), dict(m.env),
+                 hash_seed, ORACLE_TIMEOUT if m is ORACLE else self.args.timeout]
                 for k, (_, specs) in enumerate(items) for m in specs]
         req = {"root": str(oracle.ROOT), "x2": oracle.rel(Path(self.args.x2)), "progs": progs, "jobs": jobs,
                "name": REMOTE_PROGRAM, "procs": REMOTE_PROCS, "rss": REMOTE_RSS}
         blob = base64.b64encode(zlib.compress(json.dumps(req).encode(), 6)).decode()
         limit = 120 + sum(job[5] + 5 for job in jobs) / REMOTE_PROCS
         with self.box:
-            done = subprocess.run([sys.executable, str(oracle.ROOT / "tools/remote.py"), "--no-sync", "-q", "python3 -"],
-                                  input=(REMOTE_DRIVER + f"main({blob!r})\n").encode(), capture_output=True,
-                                  timeout=limit, check=False)
+            # ssh (exit 255) refuses connections while many sessions start on the shared box: retry.
+            for attempt in range(6):
+                done = subprocess.run([sys.executable, str(oracle.ROOT / "tools/remote.py"), "--no-sync", "-q",
+                                       "python3 -"], input=(REMOTE_DRIVER + f"main({blob!r})\n").encode(),
+                                      capture_output=True, timeout=limit, check=False)
+                if done.returncode != 255:
+                    break
+                time.sleep(5 * (attempt + 1))
         line = next((x for x in done.stdout.splitlines() if x.startswith(b"JFREMOTE ")), None)
         if line is None:
             tail = done.stderr.decode("utf-8", "replace").strip()[-400:]
@@ -1993,7 +2324,7 @@ def classify(ref: oracle.Outcome, got: oracle.Outcome) -> tuple[str, str]:
         # The exception's own line: warnings printed at exit (unawaited coroutines) may follow it.
         own = [line for line in lines if got.exception and line.startswith(got.exception + ":")]
         message = (own or lines or [""])[-1].split(":", 1)[-1]
-        message = re.sub(r"\d+", "N", message.strip())[:60]
+        message = re.sub(r"\d+", "N", re.sub(r"0x[0-9a-fA-F]+", "0x", message.strip()))[:60]
         return "exc", f"exc:{got.exception}:{message}@{where}"
     return "stdout", "stdout@" + first_diff_tag(ref.stdout, got.stdout)
 
@@ -2053,11 +2384,11 @@ class Fuzzer:
 
     def specs(self, pseed: int, src: str) -> list[Mode]:
         """The runs of one program: the modes, then two `--jit-dump=trace` runs whose `[jit]` lines
-        must be equal (the JIT's decisions must not depend on the clock or addresses; programs with
-        threads are exempt: the GIL hand-over order is the OS's). On the build box the box's oracle
-        runs first and is the reference."""
+        must be equal with ASLR off (the JIT's decisions must not depend on the clock, polls or
+        thread timing; programs with threads are exempt). On the build box the box's oracle runs
+        first and is the reference."""
         specs = modes_for(self.args, pseed)
-        if not self.args.no_determinism and "import threading" not in src:
+        if not self.args.no_determinism and not ORDER_DEPENDENT.search(src):
             specs += [JITLOG, JITLOG]
         return [ORACLE] + specs if self.args.remote else specs
 
@@ -2187,11 +2518,13 @@ class Fuzzer:
         x2_rel = oracle.rel(Path(self.args.x2))
         arch = "arch -x86_64 " if self.args.x64 else ""
         if self.args.remote:
-            replay = remote_replay(x2_rel, " ".join(f.mode.flags), self.args.hash_seed, f.mode.env, oracle.rel(path))
+            replay = remote_replay(x2_rel, " ".join(f.mode.flags), self.args.hash_seed, f.mode.env, oracle.rel(path),
+                                   aslr_off=f.mode.aslr_off)
             oracle_replay = remote_replay(x2_rel, "", self.args.hash_seed, (), oracle.rel(path), oracle_run=True)
         else:
+            prefix = " ".join(no_aslr_prefix()) + " " if f.mode.aslr_off else ""
             replay = (f"cd {oracle.ROOT} && {env_line(self.args.hash_seed, f.mode.env)} "
-                      f"{arch}{x2_rel} {' '.join(f.mode.flags)} {oracle.rel(path)} </dev/null >/tmp/jf.out 2>/tmp/jf.err")
+                      f"{prefix}{arch}{x2_rel} {' '.join(f.mode.flags)} {oracle.rel(path)} </dev/null >/tmp/jf.out 2>/tmp/jf.err")
             oracle_replay = f"cd {oracle.ROOT} && {env_line(self.args.hash_seed)} {sys.executable} {oracle.rel(path)}"
 
         def block(title: str, data: bytes, limit: int = 40) -> list[str]:
@@ -2232,7 +2565,7 @@ class Fuzzer:
                 path.write_text(small, encoding="utf-8")
         meta = {"id": fid, "kind": f.kind, "cls": f.cls, "sig": f.sig, "seed": f.seed, "mode": f.mode.name,
                 "flags": list(f.mode.flags), "env": dict(f.mode.env), "hash_seed": self.args.hash_seed,
-                "binary": x2_rel, "x64": self.args.x64, "remote": self.args.remote, "sig_min": now, "canonical_env": True, "replay": replay, "repro": f"{hits}/3",
+                "binary": x2_rel, "x64": self.args.x64, "remote": self.args.remote, "aslr_off": f.mode.aslr_off, "sig_min": now, "canonical_env": True, "replay": replay, "repro": f"{hits}/3",
                 "lines": len(small.splitlines()), "found": time.strftime("%Y-%m-%d %H:%M:%S")}
         path.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         with (FINDINGS / "index.jsonl").open("a", encoding="utf-8") as index:
@@ -2392,21 +2725,26 @@ def triage(args: argparse.Namespace) -> int:
     ref = run([sys.executable], path, (), meta["hash_seed"], 5.0, inherit)
 
     def failures(binary: Path, env: tuple) -> tuple[int, str]:
+        # Builds that know `--baseline` get it named (the defaults flipped to tier on); older ones
+        # reject the option and never had the tier.
+        probe = oracle.run_program([*prefix, str(binary), "--baseline=off", "-c", "pass"], canonical_env("0"), 30.0)
+        tier = ["--baseline=off"] if probe.exit == 0 else []
+        flags = [*meta["flags"], *([] if any(f.startswith("--baseline") for f in meta["flags"]) else tier)]
         hits, sig = 0, ""
         for _ in range(tries):
             if meta["kind"] == "nondet":
-                a, b = (run(prefix + [str(binary), *meta["flags"]], path, env, meta["hash_seed"], args.timeout, inherit)
+                a, b = (run(prefix + [str(binary), *flags], path, env, meta["hash_seed"], args.timeout, inherit)
                         for _ in range(2))
                 diff = jit_diff(a, b)
                 if diff is not None:
                     hits, sig = hits + 1, "nondet@" + diff
                 continue
-            off = run(prefix + [str(binary), "--jit=off"], path, env, meta["hash_seed"], args.timeout, inherit)
+            off = run(prefix + [str(binary), "--jit=off", *tier], path, env, meta["hash_seed"], args.timeout, inherit)
             if meta["kind"] == "interp":
                 got, base = off, ref
             else:
                 base = off
-                got = run(prefix + [str(binary), *meta["flags"]], path, env, meta["hash_seed"], args.timeout, inherit)
+                got = run(prefix + [str(binary), *flags], path, env, meta["hash_seed"], args.timeout, inherit)
             if not same(base, got):
                 hits += 1
                 sig = classify(base, got)[1]
@@ -2450,7 +2788,11 @@ def retest(args: argparse.Namespace) -> int:
             continue
         path = meta_path.with_suffix(".py")
         inherit = not meta.get("canonical_env", False)
-        mode = Mode(meta["mode"], tuple(meta["flags"]), tuple(meta["env"].items()))
+        # Findings saved before the defaults flip ran with the tier off unless they named it.
+        flags = tuple(meta["flags"])
+        if not any(flag.startswith("--baseline") for flag in flags):
+            flags += ("--baseline=off",)
+        mode = Mode(meta["mode"], flags, tuple(meta["env"].items()), meta.get("aslr_off", False))
         tries = 1 if meta["kind"] == "interp" else 3
         extra = {"interp": [], "nondet": [mode] * 6}.get(meta["kind"], [mode] * 3)
         [[ref, off, *outs]] = runner.runs([(path, [ORACLE, OFF, *extra])], meta["hash_seed"], inherit)
@@ -2501,7 +2843,8 @@ def main() -> int:
     p.add_argument("--stress-seeds", type=int, default=3, help="--jit-stress runs per program")
     p.add_argument("--hash-seed", default="0", help="PYTHONHASHSEED for every run")
     p.add_argument("--no-baseline", action="store_true",
-                   help="skip the `--baseline=always`, `--baseline=on --baseline-hotfunc=2` and `--baseline=on` modes")
+                   help="skip the four template-tier modes (`--baseline=always`, `--baseline=on --baseline-hotfunc=2`, "
+                        "`--baseline=on`, each with `--jit=off`, and `--baseline=on --jit=on`)")
     p.add_argument("--no-thread-stress", action="store_true", help="skip the `--jit=on --thread-stress=N` mode")
     p.add_argument("--no-determinism", action="store_true",
                    help="skip the check that two `--jit-dump=trace` runs log the same `[jit]` lines")
@@ -2594,6 +2937,35 @@ def main() -> int:
                 except Exception as error:  # noqa: BLE001 - one broken case must not stop the campaign
                     yield error
 
+    replays: dict[str, str] = {}
+    x2_rel = oracle.rel(Path(args.x2))
+    index = FINDINGS / "index.jsonl"
+    if index.exists():
+        for line in index.read_text(encoding="utf-8").splitlines():
+            meta = json.loads(line)
+            if meta.get("binary") == x2_rel:
+                replays.setdefault(f"{meta['kind']}:{meta['sig']}", meta["replay"])
+
+    def verdict(final: bool) -> None:
+        """Rewrite this run's block of ``verdict-<build>.txt`` (other runs' blocks stay)."""
+        owners_path = SCRATCH / "owners.json"
+        owners = json.loads(owners_path.read_text(encoding="utf-8")) if owners_path.exists() else {}
+        build = Path(args.x2).parent.name if args.remote else Path(args.x2).name.removeprefix("x2-")
+        head = f"## jitfuzz seed={args.seed} count={args.count}"
+        block = [head, f"{build} programs={done}{'' if final else ' (running)'} findings: jit {jit}, gc-stress only {gc}, "
+                       f"nondeterministic {nondet}, interp {interp}; errors {errors}"]
+        for key, count in sorted(fz.sigs.items(), key=lambda kv: -kv[1]):
+            block.append(f"  {key} x{count} owner: {owners.get(key, 'untriaged')}; replay: {replays.get(key, '-')}")
+        path = SCRATCH / f"verdict-{build}.txt"
+        old = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        kept, skip = [], False
+        for line in old:
+            if line.startswith("## "):
+                skip = line == head
+            if not skip:
+                kept.append(line)
+        path.write_text("\n".join(kept + block) + "\n", encoding="utf-8")
+
     for result in outcomes():
         if isinstance(result, Exception):
             errors += 1
@@ -2603,6 +2975,8 @@ def main() -> int:
         done += 1
         discarded += disc
         for e in entries:
+            if not e.get("dup"):
+                replays.setdefault(f"{e['kind']}:{e['sig']}", e["replay"])
             if e["kind"] == "nondet":
                 nondet += 1
             elif e["mode"] == "gcstress":
@@ -2616,6 +2990,8 @@ def main() -> int:
             else:
                 print(f"FINDING {e['kind']} {e['mode']} [{e['sig']}] seed={e['seed']} -> {e['path']} "
                       f"({e['lines']} lines, repro {e['repro']})\n    replay: {e['replay']}", flush=True)
+        if done == min(300, args.count) or done % 500 == 0:
+            verdict(final=False)
         if done % 500 == 0:
             el = time.perf_counter() - start
             print(f"... {done}/{args.count} programs, {done / el:.1f}/s, jit {jit}, gc-stress {gc}, nondet {nondet}, "
@@ -2626,6 +3002,7 @@ def main() -> int:
           f"{errors} errors; findings: jit {jit}, gc-stress only {gc}, nondeterministic jit log {nondet}, interp {interp}; "
           f"signatures: {sigs or 'none'}",
           flush=True)
+    verdict(final=True)
     return int(bool(jit or interp or gc or nondet or errors))
 
 

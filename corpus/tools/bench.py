@@ -11,13 +11,14 @@ Usage: bench.py [KERNEL ...] [--impls oracle,match,threaded] [--x2 PATH] [--runs
                 [--require-speedup-over IMPL:X:K,K|all ...] [--require-kernel-within IMPL:FRACTION]
 
 KERNEL is a name in ``bench/`` (``fib`` for ``bench/fib.py``; default: all).
-Implementations: ``oracle`` (the pinned CPython), ``x2`` (default driver),
-``match`` and ``threaded`` (``x2 --driver=…``), ``jit`` and ``nojit`` (``x2 --jit=on`` and
-``x2 --jit=off``), ``baseline`` (``x2 --jit=off --baseline=on``: the baseline
-tier alone), and ``x2-no-hot``: the binary at
+Implementations: ``oracle`` (the pinned CPython), ``x2`` and ``default`` (x2's defaults, no
+flags: the JIT and the baseline tier on), ``nojit`` (``x2 --jit=off --baseline=off``: the
+interpreter alone), ``match`` and ``threaded`` (the interpreter alone with ``--driver=…``),
+``baseline`` (``x2 --jit=off --baseline=on``: the baseline tier alone), ``jit``
+(``x2 --jit=on --baseline=off``: the tracing JIT alone), and ``x2-no-hot``: the binary at
 ``--x2-no-hot`` (default ``target/no-hot/release/x2``), built without hot counters
 (``--cfg x2_no_hot`` in ``RUSTFLAGS``, ``CARGO_TARGET_DIR=target/no-hot``; see
-``bench/README.md``). Every implementation must print
+``bench/README.md``), run as the interpreter alone. Every implementation must print
 exactly the oracle's stdout first; then each runs ``--runs`` times, interleaved,
 and the best wall time and the largest peak RSS are kept; every timed run must
 also print the oracle's stdout with exit status 0. The x2 binaries' paths and
@@ -48,7 +49,7 @@ every x2 implementation, a twin with ``FLAG`` appended (recorded with its flags)
 speed is at least ``1 - X`` times its twin's. ``--require-geomean-within=IMPL:X``
 asserts that every other x2 implementation's geometric-mean speed is at least
 ``1 - X`` times IMPL's, over the kernels both measured (Gate 9:
-``--impls=x2,x2-no-hot --require-geomean-within=x2-no-hot:0.02`` bounds what the
+``--impls=nojit,x2-no-hot --require-geomean-within=x2-no-hot:0.02`` bounds what the
 hot counters cost; ``--no-hot`` cannot, since it only stops counters from tripping).
 ``--require-speedup-over=IMPL:X:KERNELS`` asserts that every other x2 implementation is at
 least X times faster than IMPL on each listed kernel (or ``all``), and
@@ -80,8 +81,12 @@ from run import deopt_seed
 BENCH = oracle.ROOT / "bench"
 GNU_TIME = Path("/usr/bin/time")
 HISTORY = BENCH / "history.jsonl"
-IMPLS = {"oracle": [], "x2": [], "match": ["--driver=match"], "threaded": ["--driver=threaded"],
-         "x2-no-hot": [], "jit": ["--jit=on"], "nojit": ["--jit=off"],
+# The tier flags are explicit everywhere but in ``x2`` and ``default``: x2's defaults are
+# ``--jit=on --baseline=on``.
+INTERP = ["--jit=off", "--baseline=off"]
+IMPLS = {"oracle": [], "x2": [], "default": [], "nojit": INTERP,
+         "match": ["--driver=match", *INTERP], "threaded": ["--driver=threaded", *INTERP],
+         "x2-no-hot": INTERP, "jit": ["--jit=on", "--baseline=off"],
          "baseline": ["--jit=off", "--baseline=on"]}
 NO_HOT = "x2-no-hot"
 MAX_LINES = 3

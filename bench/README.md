@@ -16,9 +16,9 @@ Each `bench/<name>.py` is a kernel (PLAN.md §3.3); the same kernels also live i
 ## Measuring
 
 ```sh
-cargo x bench                     # every kernel; oracle, x2 --driver=match, x2 --driver=threaded
+cargo x bench                     # every kernel; oracle, the interpreter with each driver
 cargo x bench fib nbody --runs=10
-cargo x bench --impls=oracle,x2 --require-faster=fib,nqueens --require-under=count_loop=0.22
+cargo x bench --impls=oracle,nojit --require-faster=fib,nqueens --require-under=count_loop=0.22
 ```
 
 `cargo x bench` builds release `x2` and runs `corpus/tools/bench.py` under the oracle. For each
@@ -33,8 +33,10 @@ kernel it:
 3. Prints a table with seconds, RSS and the speedup over the oracle, plus the geometric-mean
    speedup per `x2` configuration.
 
-Implementations (`--impls`, comma separated): `oracle` (pinned CPython), `x2` (default driver),
-`match` and `threaded` (`x2 --driver=…`). Program environment and working directory are the same
+Implementations (`--impls`, comma separated): `oracle` (pinned CPython), `x2` and `default` (x2's
+defaults, no flags: the tracing JIT and the baseline tier on), `nojit` (`--jit=off --baseline=off`,
+the interpreter alone), `match` and `threaded` (the interpreter alone with `--driver=…`), `baseline`
+(`--jit=off --baseline=on`), `jit` (`--jit=on --baseline=off`) and `x2-no-hot` (below). Program environment and working directory are the same
 as for corpus tests (repository root, no inherited `PYTHON*` variables, `PYTHONHASHSEED=0`).
 
 ## Micro snippets and the live table
@@ -157,6 +159,11 @@ A run there that records into a synced file such as `bench/history.jsonl` change
 copy, and the next sync puts the local one back. Add `--pull bench/history.jsonl` to the same call to
 keep the lines; it replaces the local file. The box has no `.git`, so those lines record no `commit`.
 
+Generate ignored oracle outputs there rather than sending them: `tools/remote.py cargo x vectors`
+before `cargo test -p objects --test vectors`. The oracle's results depend on the machine
+(`docs/contracts/vectors.md`), and a `--with` path is written once, after which the box's copy is
+its own.
+
 ## History
 
 Every measurement is appended to `bench/history.jsonl` as one JSON line (`--no-record` skips it):
@@ -202,9 +209,9 @@ prints one line to stderr at exit:
 total_pause_us=N pause_histogram=N,N,…` (bucket `i` counts pauses of `2**i` to `2**(i+1)` µs; the
 first also counts shorter pauses, the last longer ones). The record is printed with a compact
 histogram and stored as `gc` in that kernel's history line for the configuration. A missing or
-malformed line fails the run. Gate 7 runs `--impls=oracle,x2 --tag=gate7 --gc-stats`.
+malformed line fails the run. Gate 7 runs `--impls=oracle,nojit --tag=gate7 --gc-stats`.
 
-Gate 5 runs `--impls=oracle,x2 --tag=gate5 --require-under=count_loop=0.22` (`count_loop.py`
+Gates 5–9 measure the interpreter alone. Gate 5 runs `--impls=oracle,nojit --tag=gate5 --require-under=count_loop=0.22` (`count_loop.py`
 runs 44,000,000 iterations, so 0.22 s is 5 ns/iteration) and
 `--require-faster=fib,fannkuch,spectral_norm,nqueens`. Gate 6 requires `--require-faster=all`,
 `--require-hit-rate` 0.9 for `attr`, `global` and `call`, and reports the speedup over
@@ -215,11 +222,12 @@ cost (docs/contracts/jit.md §2) against a binary built without them:
 
 ```sh
 RUSTFLAGS="--cfg x2_no_hot" CARGO_TARGET_DIR=target/no-hot cargo build --release -p cli
-cargo x bench --impls=x2,x2-no-hot --tag=gate9 --runs=10 --require-geomean-within=x2-no-hot:0.02
+cargo x bench --impls=nojit,x2-no-hot --tag=gate9 --runs=10 --require-geomean-within=x2-no-hot:0.02
 ```
 
 Implementation `x2-no-hot` runs the binary given by `--x2-no-hot` (default
-`target/no-hot/release/x2`) and is recorded in the history as `impl` `x2-no-hot`. The two binaries
+`target/no-hot/release/x2`) as the interpreter alone (`--jit=off --baseline=off`) and is recorded
+in the history as `impl` `x2-no-hot`. The two binaries
 alternate run by run on each kernel, so machine drift hits both alike; best of 10 runs keeps each
 kernel's floor within about half a percent, which the 20-kernel geometric mean needs to resolve 2%.
 `--no-hot` alone passes `--no-hot` to every `x2` configuration (counters keep counting but never

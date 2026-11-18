@@ -5,6 +5,9 @@ Examples (also available as ``cargo x fuzz ...``)::
     python3 corpus/tools/fuzz.py --count 1000 --seed 42 --level 5 --driver threaded
     python3 corpus/tools/fuzz.py --impl=oracle --count 300 --level 6
 
+x2 runs the interpreter alone (``--jit=off --baseline=off``) unless ``--mode``, ``--jit``,
+``--jit-stress`` or ``--baseline`` say otherwise, as in ``run.py``.
+
 Levels add to their predecessors:
   1: int/bigint/float/bool/str expressions, comparisons, variables, if/while/for.
   2: lists, tuples, dicts, slices, comprehensions, f-strings and string methods.
@@ -35,7 +38,7 @@ from pathlib import Path
 
 import oracle
 from fuzz_gen import generate
-from run import X2_FLAGS, command, short_diff
+from run import X2_FLAGS, MODES, command, short_diff
 from testfile import Expectation, source_hash
 
 MAX_ATTEMPTS = 100
@@ -201,10 +204,14 @@ def main() -> int:
     parser.add_argument("--impl", choices=("x2", "oracle"), default="x2")
     parser.add_argument("--x2", default="target/release/x2")
     parser.add_argument("--driver", choices=("match", "threaded"))
+    parser.add_argument("--mode", choices=tuple(MODES), default="interp",
+                        help="execution tiers as in run.py (default interp: --jit=off --baseline=off)")
     for flag in X2_FLAGS:
         parser.add_argument(flag, action="store_true")
-    parser.add_argument("--jit", choices=("on", "off"), help="run x2 with --jit=on or --jit=off")
+    parser.add_argument("--jit", choices=("on", "off"), help="run x2 with --jit=on or --jit=off (after --mode's flags)")
     parser.add_argument("--jit-stress", action="store_true", help="run x2 with --jit-stress")
+    parser.add_argument("--baseline", choices=("off", "on", "always"),
+                        help="run x2 with --baseline=off|on|always (after --mode's flags)")
     args = parser.parse_args()
     cmd, flags = command(args)
     rng = random.Random(args.seed)

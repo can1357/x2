@@ -1,9 +1,10 @@
 """Run program tests under an implementation and compare with the blessed expectations.
 
 Usage: run.py [TIER|PATH ...] [--impl x2|oracle] [--x2 PATH] [--driver match|threaded]
+              [--mode interp|baseline|jit|tiers|default]
               [--gc-stress] [--gc-verify] [--no-quicken] [--deopt-stress] [--deopt-seed N]
               [--step-reenter] [--cache-stats] [--thread-stress] [--jit on|off] [--jit-stress]
-              [--x2-flag FLAG]
+              [--baseline off|on|always] [--x2-flag FLAG]
               [--hash-seed N]
               [--features TAG,TAG] [--strict] [--min-tests N] [--require-tiers]
               [--jobs N] [--timeout S]
@@ -18,6 +19,12 @@ commit and whether whole tiers ran (``whole_tiers``: only tier targets, no
 reads (``--no-record`` skips that). Exit 1 on any unexpected result,
 on an empty selection, when fewer than ``--min-tests`` tests were selected, or
 (with ``--require-tiers``) when a tier named on the command line has no tests.
+``--mode`` names the execution tiers, always with explicit flags since x2's own defaults
+are ``--jit=on --baseline=on``: ``interp`` (the default: ``--jit=off --baseline=off``, the
+interpreter alone), ``baseline`` (``--jit=off --baseline=on``), ``jit`` (``--jit=on
+--baseline=off``), ``tiers`` (``--jit=on --baseline=on``) and ``default`` (no tier flags: the
+binary's defaults). ``--jit``, ``--jit-stress`` and ``--baseline`` come after the mode's flags
+and override them (``--jit-stress`` alone is the stressed JIT without the baseline tier).
 The x2 flags are passed through unchanged. Every x2 run gets a pinned
 ``PYTHONHASHSEED`` (derived from the test's path, or ``--hash-seed N``) and,
 under ``--jit-stress``, a pinned ``X2_JIT_STRESS_SEED``; each FAIL/TIMEOUT
@@ -52,6 +59,9 @@ X2_FLAGS = ("--gc-stress", "--gc-verify", "--no-quicken", "--deopt-stress", "--s
 # Modes that make every program much slower get a longer default per-test timeout.
 SUMMARIES = oracle.ROOT / "corpus" / "summaries.jsonl"
 SLOW_FLAGS = ("--gc-stress", "--gc-verify", "--deopt-stress", "--jit-stress", "--thread-stress")
+# The tier flags of each ``--mode`` (x2's defaults are ``--jit=on --baseline=on``).
+MODES = {"interp": ("--jit=off", "--baseline=off"), "baseline": ("--jit=off", "--baseline=on"),
+         "jit": ("--jit=on", "--baseline=off"), "tiers": ("--jit=on", "--baseline=on"), "default": ()}
 DIFF_LINES = 12
 UNEXPECTED = ("FAIL", "XPASS", "ERROR", "TIMEOUT")
 # Features whose expected output belongs to a system library rather than to the interpreter:
@@ -61,6 +71,9 @@ LIBRARY_FEATURES = {
     "ndbm-oracle-library": "import _dbm; print(_dbm.library)",
     "readline-oracle-library": ("import readline; print(readline.backend, readline._READLINE_LIBRARY_VERSION, "
                                 "hasattr(readline, 'append_history_file'))"),
+    # `_tkinter` exists only where x2's build found Tcl/Tk (ADR 0124); Tcl 8 and 9 differ in
+    # visible ways (string length of non-BMP characters), so the major versions must match.
+    "tcl-oracle-major": "import tkinter; tkinter.Tcl(); print('Tcl', tkinter.TclVersion // 1)",
 }
 
 
@@ -153,20 +166,25 @@ def check(test: Path, cmd: list[str], strict: bool, timeout: float, args: argpar
 
 def command(args: argparse.Namespace) -> tuple[list[str], list[str]]:
     """The command prefix for the chosen implementation, and the mode flags for the summary."""
-    flags = ([f"--driver={args.driver}"] if args.driver else []) + [
+    tiers = MODES[getattr(args, "mode", "interp")]
+    flags = [*tiers]
+    flags += ([f"--driver={args.driver}"] if args.driver else []) + [
         flag for flag in X2_FLAGS if getattr(args, flag[2:].replace("-", "_"))]
     jit = getattr(args, "jit", None)
     if jit:
         flags.append(f"--jit={jit}")
     if getattr(args, "jit_stress", False):
         flags.append("--jit-stress")
+    tier = getattr(args, "baseline", None)
+    if tier:
+        flags.append(f"--baseline={tier}")
     seed = getattr(args, "deopt_seed", None)
     if seed is not None:
         flags.append(f"--deopt-seed={seed}")
     flags += getattr(args, "x2_flag", None) or []
     if args.impl == "oracle":
-        if flags:
-            oracle.die(f"{' '.join(flags)} only apply to --impl=x2")
+        if flags[len(tiers):]:
+            oracle.die(f"{' '.join(flags[len(tiers):])} only apply to --impl=x2")
         return [sys.executable], []
     x2 = Path(args.x2)
     if not x2.is_absolute():
@@ -196,11 +214,17 @@ def main() -> int:
     parser.add_argument("--impl", choices=("x2", "oracle"), default="x2")
     parser.add_argument("--x2", default="target/release/x2", help="interpreter binary (default target/release/x2)")
     parser.add_argument("--driver", choices=("match", "threaded"))
+    parser.add_argument("--mode", choices=tuple(MODES), default="interp",
+                        help="execution tiers: interp (default; --jit=off --baseline=off), baseline "
+                             "(--jit=off --baseline=on), jit (--jit=on --baseline=off), tiers (--jit=on "
+                             "--baseline=on) or default (no tier flags: x2's defaults)")
     for flag in X2_FLAGS:
         parser.add_argument(flag, action="store_true")
-    parser.add_argument("--jit", choices=("on", "off"), help="run x2 with --jit=on or --jit=off")
+    parser.add_argument("--jit", choices=("on", "off"), help="run x2 with --jit=on or --jit=off (after --mode's flags)")
     parser.add_argument("--jit-stress", action="store_true",
                         help="run x2 with --jit-stress (the JIT on, thresholds of 2, every guard taken once)")
+    parser.add_argument("--baseline", choices=("off", "on", "always"),
+                        help="run x2 with --baseline=off|on|always (after --mode's flags)")
     parser.add_argument("--deopt-seed", type=deopt_seed, metavar="N",
                         help="seed of --deopt-stress's guard poisoning (decimal or 0x hex), passed to x2")
     parser.add_argument("--x2-flag", action="append", metavar="FLAG",
@@ -308,6 +332,7 @@ def report(results: list[Result], args: argparse.Namespace, flags: list[str]) ->
     summary = {
         "impl": "cpython-" + oracle.pin() if args.impl == "oracle" else "x2",
         "flags": flags,
+        "mode": args.mode,
         "strict": args.strict or args.impl == "oracle",
         "features": sorted(tag for tag in args.features.split(",") if tag),
         "tiers": tiers,

@@ -32,17 +32,19 @@ HISTORY = oracle.ROOT / "bench" / "history.jsonl"
 COUNTS_HEADING = "## Per-tier × mode pass counts"
 BENCH_HEADING = "## Latest benchmark line"
 DRIVERS = ("match", "threaded")
-# (column title, the exact set of mode flags of that column)
+# (column title, the tiers (JIT, baseline tier) and the exact set of other mode flags of that column)
 MODES = (
-    ("Normal", frozenset()),
-    ("GC stress", frozenset({"--gc-stress"})),
-    ("Step re-enter", frozenset({"--step-reenter"})),
-    ("No quickening", frozenset({"--no-quicken"})),
-    ("Deopt stress", frozenset({"--deopt-stress"})),
-    ("GC verify", frozenset({"--gc-verify"})),
-    ("GC stress + verify", frozenset({"--gc-stress", "--gc-verify"})),
-    ("JIT", frozenset({"--jit=on"})),
-    ("JIT stress", frozenset({"--jit-stress"})),
+    ("Normal", ("off", "off"), frozenset()),
+    ("GC stress", ("off", "off"), frozenset({"--gc-stress"})),
+    ("Step re-enter", ("off", "off"), frozenset({"--step-reenter"})),
+    ("No quickening", ("off", "off"), frozenset({"--no-quicken"})),
+    ("Deopt stress", ("off", "off"), frozenset({"--deopt-stress"})),
+    ("GC verify", ("off", "off"), frozenset({"--gc-verify"})),
+    ("GC stress + verify", ("off", "off"), frozenset({"--gc-stress", "--gc-verify"})),
+    ("JIT", ("on", "off"), frozenset()),
+    ("JIT stress", ("stress", "off"), frozenset()),
+    ("Baseline", ("off", "on"), frozenset()),
+    ("JIT + baseline", ("on", "on"), frozenset()),
 )
 
 
@@ -59,19 +61,30 @@ def read_jsonl(path: Path) -> list[dict]:
     return lines
 
 
-def classify(flags: list[str]) -> tuple[str, str] | None:
-    """The (driver, mode title) of an x2 run's flags, or ``None`` for a combination with no column."""
+def classify(flags: list[str], mode: str | None) -> tuple[str, str] | None:
+    """The (driver, mode title) of an x2 run's flags, or ``None`` for a combination with no column.
+
+    ``mode`` is the run's ``--mode``: summaries without one predate it, when x2's tiers were off
+    by default; ``default`` runs had x2's defaults, the JIT and the baseline tier on.
+    """
     driver = "threaded"
+    jit, baseline = ("on", "on") if mode == "default" else ("off", "off")
     modes = set()
     for flag in flags:
         if flag.startswith("--driver="):
             driver = flag.split("=", 1)[1]
+        elif flag.startswith("--jit="):
+            jit = flag.split("=", 1)[1]
+        elif flag == "--jit-stress":
+            jit = "stress"
+        elif flag.startswith("--baseline="):
+            baseline = flag.split("=", 1)[1]
         elif flag.startswith("--deopt-seed=") or flag == "--cache-stats":
             continue
         else:
             modes.add(flag)
-    for title, wanted in MODES:
-        if modes == wanted:
+    for title, tiers, wanted in MODES:
+        if (jit, baseline) == tiers and modes == wanted:
             return driver, title
     return None
 
@@ -82,7 +95,7 @@ def counts_section(old: str) -> str:
     for summary in read_jsonl(SUMMARIES):
         if summary.get("impl") != "x2" or not summary.get("strict") or not summary.get("whole_tiers"):
             continue
-        cell = classify(summary.get("flags", []))
+        cell = classify(summary.get("flags", []), summary.get("mode"))
         if cell is None:
             continue
         for tier, counts in summary.get("tiers", {}).items():
@@ -93,14 +106,14 @@ def counts_section(old: str) -> str:
         "per tier, driver and mode (runs without `--driver` count as threaded). Empty cells were never "
         "measured.",
         "",
-        "| Tier | Driver | " + " | ".join(title for title, _ in MODES) + " |",
+        "| Tier | Driver | " + " | ".join(title for title, _, _ in MODES) + " |",
         "|---|---|" + "---|" * len(MODES),
         *t0,
     ]
     for tier in range(1, 8):
         for driver in DRIVERS:
             cells = []
-            for title, _ in MODES:
+            for title, _, _ in MODES:
                 found = latest.get((f"T{tier}", driver, title))
                 cells.append(f"{found[0]}/{found[1]}" if found else "")
             lines.append(f"| T{tier} | {driver} | " + " | ".join(cells) + " |")
@@ -138,7 +151,7 @@ def bench_section() -> str:
         ratios = {kernel: cpython[kernel]["seconds"] / kernels[kernel]["seconds"] for kernel in common}
         slowest = ", ".join(f"{kernel} ×{ratio:.2f}" for kernel, ratio in sorted(ratios.items(), key=lambda item: item[1])[:3])
         lean = sum(kernels[kernel]["rss_bytes"] <= cpython[kernel]["rss_bytes"] for kernel in common)
-        label = " ".join(flags) or "(default)"
+        label = " ".join(flags) or "(defaults)"
         out.append(f"| {label} | ×{geomean(list(ratios.values())):.3f} | {len(common)} | {slowest} | "
                    f"{lean}/{len(common)} |")
     return "\n".join(out) + "\n"
