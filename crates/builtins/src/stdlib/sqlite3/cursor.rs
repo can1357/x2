@@ -1,8 +1,9 @@
 //! `cursor.c`: `sqlite3.Cursor`, statement execution, parameter binding and row fetching.
 
 use core::cell::{Cell, RefCell};
-use core::ffi::{CStr, c_char, c_int};
+use core::ffi::{CStr, c_char, c_int, c_void};
 use core::ptr;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use abi::Value;
@@ -15,7 +16,7 @@ use super::clinic::{self, Signature};
 use super::connection::{
     self, Autocommit, Connection, check_thread, check_thread_connection, raw_bytes,
 };
-use super::ffi::{self, Stmt};
+use super::ffi::{self, SqlValue, Stmt};
 use super::statement::{self, Prepared, handle_of};
 use super::util::{self, long_as_int64, pending};
 use super::{
@@ -43,6 +44,9 @@ struct Cursor {
     statement: Cell<Value>,
     /// The prepared statement of `statement`, reset when the cursor is collected.
     prepared: RefCell<Option<Rc<Prepared>>>,
+    /// The rows of a statement that writes, stepped to the end at `execute` ([`save_rows`]);
+    /// `None` while rows come from the prepared statement.
+    saved: RefCell<Option<Saved>>,
     closed: Cell<bool>,
     locked: Cell<bool>,
     initialized: Cell<bool>,
@@ -76,6 +80,106 @@ unsafe impl native::NativeObject for Cursor {
     }
 }
 
+/// The rows a writing statement (DML with `RETURNING`, a `PRAGMA` that sets) returned,
+/// copied out of SQLite so that the statement could be reset at once.
+struct Saved {
+    /// The rows not fetched yet; never empty.
+    rows: VecDeque<SavedRow>,
+    /// `sqlite3_changes` when the statement finished.
+    changes: i64,
+}
+
+/// One row: protected copies of its column values (`sqlite3_value_dup`).
+struct SavedRow(Vec<*mut SqlValue>);
+
+impl Drop for SavedRow {
+    fn drop(&mut self) {
+        for &value in &self.0 {
+            // SAFETY: a value `sqlite3_value_dup` returned, freed once (null is a no-op).
+            unsafe { ffi::sqlite3_value_free(value) };
+        }
+    }
+}
+
+/// Where [`fetch_one_row`] reads the columns of the current row.
+enum Columns<'a> {
+    /// A statement that just returned `SQLITE_ROW`.
+    Live(*mut Stmt),
+    /// A row [`save_rows`] copied.
+    Saved(&'a SavedRow),
+}
+
+impl Columns<'_> {
+    /// The number of columns of the row.
+    fn count(&self) -> c_int {
+        match self {
+            // SAFETY: a statement on a row.
+            Self::Live(st) => unsafe { ffi::sqlite3_data_count(*st) },
+            Self::Saved(row) => row.0.len() as c_int,
+        }
+    }
+
+    /// The `SQLITE_*` type of `column`.
+    fn kind(&self, column: c_int) -> c_int {
+        match self {
+            // SAFETY: a valid column of the current row.
+            Self::Live(st) => unsafe { ffi::sqlite3_column_type(*st, column) },
+            // SAFETY: a protected value of the row.
+            Self::Saved(row) => unsafe { ffi::sqlite3_value_type(row.0[column as usize]) },
+        }
+    }
+
+    /// `column` as an integer.
+    fn int64(&self, column: c_int) -> i64 {
+        match self {
+            // SAFETY: as in `kind`.
+            Self::Live(st) => unsafe { ffi::sqlite3_column_int64(*st, column) },
+            // SAFETY: as in `kind`.
+            Self::Saved(row) => unsafe { ffi::sqlite3_value_int64(row.0[column as usize]) },
+        }
+    }
+
+    /// `column` as a float.
+    fn double(&self, column: c_int) -> f64 {
+        match self {
+            // SAFETY: as in `kind`.
+            Self::Live(st) => unsafe { ffi::sqlite3_column_double(*st, column) },
+            // SAFETY: as in `kind`.
+            Self::Saved(row) => unsafe { ffi::sqlite3_value_double(row.0[column as usize]) },
+        }
+    }
+
+    /// `column` as NUL-terminated UTF-8 text, valid until the row changes.
+    fn text(&self, column: c_int) -> *const u8 {
+        match self {
+            // SAFETY: as in `kind`.
+            Self::Live(st) => unsafe { ffi::sqlite3_column_text(*st, column) },
+            // SAFETY: as in `kind`.
+            Self::Saved(row) => unsafe { ffi::sqlite3_value_text(row.0[column as usize]) },
+        }
+    }
+
+    /// `column` as bytes, valid until the row changes.
+    fn blob(&self, column: c_int) -> *const c_void {
+        match self {
+            // SAFETY: as in `kind`.
+            Self::Live(st) => unsafe { ffi::sqlite3_column_blob(*st, column) },
+            // SAFETY: as in `kind`.
+            Self::Saved(row) => unsafe { ffi::sqlite3_value_blob(row.0[column as usize]) },
+        }
+    }
+
+    /// The length of the last `text` or `blob` of `column`.
+    fn bytes(&self, column: c_int) -> c_int {
+        match self {
+            // SAFETY: as in `kind`.
+            Self::Live(st) => unsafe { ffi::sqlite3_column_bytes(*st, column) },
+            // SAFETY: as in `kind`.
+            Self::Saved(row) => unsafe { ffi::sqlite3_value_bytes(row.0[column as usize]) },
+        }
+    }
+}
+
 fn cursor(value: &Value) -> &Cursor {
     native::get::<Cursor>(value).expect("a sqlite3.Cursor")
 }
@@ -96,6 +200,7 @@ fn set_statement(rt: &Rt, this: Value, statement: Value) {
     store(rt, this, &cur.statement, statement);
     let prepared = statement::statement(&statement).map(statement::Statement::prepared);
     drop(cur.prepared.replace(prepared));
+    drop(cur.saved.take());
 }
 
 /// The connection of the cursor `value` (`None` before `__init__`).
@@ -118,6 +223,7 @@ fn new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
             row_factory: Cell::new(Value::NONE),
             statement: Cell::new(Value::NONE),
             prepared: RefCell::new(None),
+            saved: RefCell::new(None),
             closed: Cell::new(false),
             locked: Cell::new(false),
             initialized: Cell::new(false),
@@ -302,13 +408,12 @@ fn undecodable_text(rt: &mut Rt, st: *mut Stmt, column: c_int, text: *const u8) 
     raise(rt, DbError::OperationalError, message)
 }
 
-/// `_pysqlite_fetch_one_row`: the current row as a tuple.
-fn fetch_one_row(rt: &mut Rt, this: Value) -> PyResult<Value> {
+/// `_pysqlite_fetch_one_row`: the current row, read from `columns`, as a tuple.
+fn fetch_one_row(rt: &mut Rt, this: Value, columns: &Columns<'_>) -> PyResult<Value> {
     let owner = owner_of(this);
     let conn = connection::connection(&owner);
     let st = handle_of(&cursor(&this).statement.get());
-    // SAFETY: a statement that just returned SQLITE_ROW.
-    let count = unsafe { ffi::sqlite3_data_count(st) };
+    let count = columns.count();
     let db = conn.db();
     let text_factory = conn.text_factory();
     let str_type = rt.ty(BuiltinType::Str).value(rt);
@@ -325,29 +430,20 @@ fn fetch_one_row(rt: &mut Rt, this: Value) -> PyResult<Value> {
                 _ => Value::NONE,
             };
             *slot = if converter.is_none() {
-                // SAFETY: a valid column of the current row.
-                match unsafe { ffi::sqlite3_column_type(st, column) } {
+                match columns.kind(column) {
                     ffi::SQLITE_NULL => Value::NONE,
-                    ffi::SQLITE_INTEGER => {
-                        // SAFETY: as above.
-                        int::from_i64(rt, unsafe { ffi::sqlite3_column_int64(st, column) })?
-                    }
-                    ffi::SQLITE_FLOAT => {
-                        // SAFETY: as above.
-                        Value::from_f64(unsafe { ffi::sqlite3_column_double(st, column) })
-                    }
+                    ffi::SQLITE_INTEGER => int::from_i64(rt, columns.int64(column))?,
+                    ffi::SQLITE_FLOAT => Value::from_f64(columns.double(column)),
                     ffi::SQLITE_TEXT => {
-                        // SAFETY: as above; the text stays valid until the row changes.
-                        let text = unsafe { ffi::sqlite3_column_text(st, column) };
+                        let text = columns.text(column);
                         if text.is_null()
                             // SAFETY: an open connection.
                             && unsafe { ffi::sqlite3_errcode(db) } == ffi::SQLITE_NOMEM
                         {
                             return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty));
                         }
-                        // SAFETY: `sqlite3_column_bytes` is the text's length.
-                        let data =
-                            unsafe { raw_bytes(text, ffi::sqlite3_column_bytes(st, column)) };
+                        // SAFETY: `bytes` is the text's length.
+                        let data = unsafe { raw_bytes(text, columns.bytes(column)) };
                         if text_factory == str_type {
                             match str_from_utf8(rt, data) {
                                 Ok(value) => value,
@@ -370,24 +466,20 @@ fn fetch_one_row(rt: &mut Rt, this: Value) -> PyResult<Value> {
                         }
                     }
                     _ => {
-                        // SAFETY: as above.
-                        let blob = unsafe { ffi::sqlite3_column_blob(st, column) };
+                        let blob = columns.blob(column);
                         if blob.is_null()
                             // SAFETY: an open connection.
                             && unsafe { ffi::sqlite3_errcode(db) } == ffi::SQLITE_NOMEM
                         {
                             return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty));
                         }
-                        // SAFETY: `sqlite3_column_bytes` (after `_blob`) is its length.
-                        let data = unsafe {
-                            raw_bytes(blob.cast(), ffi::sqlite3_column_bytes(st, column))
-                        };
+                        // SAFETY: `bytes` (after `blob`) is its length.
+                        let data = unsafe { raw_bytes(blob.cast(), columns.bytes(column)) };
                         bytes::from_bytes(rt, data)?
                     }
                 }
             } else {
-                // SAFETY: as above.
-                let blob = unsafe { ffi::sqlite3_column_blob(st, column) };
+                let blob = columns.blob(column);
                 if blob.is_null() {
                     // SAFETY: an open connection.
                     if unsafe { ffi::sqlite3_errcode(db) } == ffi::SQLITE_NOMEM {
@@ -395,9 +487,8 @@ fn fetch_one_row(rt: &mut Rt, this: Value) -> PyResult<Value> {
                     }
                     Value::NONE
                 } else {
-                    // SAFETY: `sqlite3_column_bytes` (after `_blob`) is its length.
-                    let data =
-                        unsafe { raw_bytes(blob.cast(), ffi::sqlite3_column_bytes(st, column)) };
+                    // SAFETY: `bytes` (after `blob`) is its length.
+                    let data = unsafe { raw_bytes(blob.cast(), columns.bytes(column)) };
                     let item = bytes::from_bytes(rt, data)?;
                     call::call(rt, converter, &[item], Value::NONE)?
                 }
@@ -771,21 +862,7 @@ fn execute_locked(
         // SAFETY: a prepared statement with its parameters bound.
         let code = with_rt(rt, || unsafe { ffi::sqlite3_step(st) });
         if code != ffi::SQLITE_DONE && code != ffi::SQLITE_ROW {
-            if rt.is_pending() {
-                // An exception raised in a user-defined callback.
-                if callback_tracebacks(rt) {
-                    vm::program::print_pending_error(vm(rt));
-                } else {
-                    rt.clear_exception();
-                }
-            }
-            util::set_error_from_db(rt, conn.db());
-            // With nothing raised, CPython's `goto error` returns the cursor.
-            return if rt.is_pending() {
-                Err(Failure::Raised)
-            } else {
-                Ok(())
-            };
+            return step_failed(rt, conn);
         }
         if rt.is_pending() {
             // A collation callback failed during the step.
@@ -831,6 +908,8 @@ fn execute_locked(
             if statement::reset(stmt) != ffi::SQLITE_OK {
                 return Err(Failure::Reset);
             }
+        } else if !multiple && writes(st) {
+            return save_rows(rt, cur, conn, stmt, st);
         }
     }
     if !multiple {
@@ -839,6 +918,90 @@ fn execute_locked(
         let rowid = int::from_i64(rt, rowid)?;
         store(rt, this, &cur.lastrowid, rowid);
     }
+    Ok(())
+}
+
+/// A step failed with `SQLITE_ERROR` or worse: reports an exception a callback left pending
+/// (or clears it) and raises the connection's error. With nothing raised, CPython's
+/// `goto error` returns the cursor.
+fn step_failed(rt: &mut Rt, conn: &Connection) -> Result<(), Failure> {
+    if rt.is_pending() {
+        // An exception raised in a user-defined callback.
+        if callback_tracebacks(rt) {
+            vm::program::print_pending_error(vm(rt));
+        } else {
+            rt.clear_exception();
+        }
+    }
+    util::set_error_from_db(rt, conn.db());
+    if rt.is_pending() {
+        Err(Failure::Raised)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether the prepared statement `st` may write (`sqlite3_stmt_readonly` is false): DML,
+/// DDL, `PRAGMA`s.
+fn writes(st: *mut Stmt) -> bool {
+    // SAFETY: a prepared statement.
+    unsafe { ffi::sqlite3_stmt_readonly(st) == 0 }
+}
+
+/// Steps a writing statement that returned its first row (`st`, of `stmt`) to the end,
+/// keeping copies of its rows on the cursor, and resets it. CPython leaves such a statement
+/// on its row until the rows are fetched or the cursor dies, which reference counting makes
+/// immediate when nobody keeps the cursor (`dbm.sqlite3` drops the cursor of
+/// `PRAGMA journal_mode = wal` unfetched); a statement left running holds a read
+/// transaction, so the connection's later autocommit writes would not commit until the
+/// collector reclaimed the cursor. SQLite makes every change of a writing statement during
+/// its first step and buffers `RETURNING` rows itself, so copying the rows changes nothing
+/// a program can see. Errors of the later steps raise here instead of at the fetch.
+fn save_rows(
+    rt: &mut Rt,
+    cur: &Cursor,
+    conn: &Connection,
+    stmt: Value,
+    st: *mut Stmt,
+) -> Result<(), Failure> {
+    let mut rows = VecDeque::new();
+    let code = loop {
+        // SAFETY: a statement on a row.
+        let count = unsafe { ffi::sqlite3_data_count(st) };
+        let mut row = SavedRow(Vec::with_capacity(count.max(0) as usize));
+        for column in 0..count {
+            // SAFETY: a valid column of the current row; `sqlite3_value_dup` accepts the
+            // unprotected value `sqlite3_column_value` returns.
+            let value = unsafe { ffi::sqlite3_value_dup(ffi::sqlite3_column_value(st, column)) };
+            row.0.push(value);
+        }
+        if row.0.iter().any(|value| value.is_null()) {
+            return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty).into());
+        }
+        rows.push_back(row);
+        // SAFETY: the statement that produced the row.
+        let code = with_rt(rt, || unsafe { ffi::sqlite3_step(st) });
+        if rt.is_pending() && (code == ffi::SQLITE_ROW || code == ffi::SQLITE_DONE) {
+            // A collation callback failed during the step.
+            return Err(Failure::Raised);
+        }
+        if code != ffi::SQLITE_ROW {
+            break code;
+        }
+    };
+    if code != ffi::SQLITE_DONE {
+        return step_failed(rt, conn);
+    }
+    let changes = if statement::statement(&stmt).is_some_and(|statement| statement.is_dml) {
+        // SAFETY: an open connection.
+        i64::from(unsafe { ffi::sqlite3_changes(conn.db()) })
+    } else {
+        0
+    };
+    if statement::reset(stmt) != ffi::SQLITE_OK {
+        return Err(Failure::Reset);
+    }
+    *cur.saved.borrow_mut() = Some(Saved { rows, changes });
     Ok(())
 }
 
@@ -864,8 +1027,11 @@ pub(super) fn query_execute(
     match result {
         Ok(()) if !rt.is_pending() => {
             let stmt = cur.statement.get();
-            // SAFETY: the cursor's prepared statement.
-            if !stmt.is_none() && unsafe { ffi::sqlite3_stmt_busy(handle_of(&stmt)) } == 0 {
+            if !stmt.is_none()
+                && cur.saved.borrow().is_none()
+                // SAFETY: the cursor's prepared statement.
+                && unsafe { ffi::sqlite3_stmt_busy(handle_of(&stmt)) } == 0
+            {
                 set_statement(rt, this, Value::NONE);
             }
             Ok(this)
@@ -1002,18 +1168,36 @@ fn iternext(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
     let st = handle_of(&stmt);
     let owner = owner_of(this);
     let conn = connection::connection(&owner);
+    let saved = cur.saved.borrow_mut().as_mut().map(|saved| {
+        let row = saved.rows.pop_front().expect("saved rows are never empty");
+        (row, saved.rows.is_empty(), saved.changes)
+    });
     // GH-80254: prevent recursive use of cursors.
     cur.locked.set(true);
-    let row = fetch_one_row(rt, this);
+    let row = match &saved {
+        Some((row, ..)) => fetch_one_row(rt, this, &Columns::Saved(row)),
+        None => fetch_one_row(rt, this, &Columns::Live(st)),
+    };
     cur.locked.set(false);
     let mut row = row?;
-    // SAFETY: the statement that produced the row.
-    let code = with_rt(rt, || unsafe { ffi::sqlite3_step(st) });
+    let (code, changes) = match saved {
+        Some((_, last, changes)) => {
+            let code = if last {
+                ffi::SQLITE_DONE
+            } else {
+                ffi::SQLITE_ROW
+            };
+            (code, Some(changes))
+        }
+        // SAFETY: the statement that produced the row.
+        None => (with_rt(rt, || unsafe { ffi::sqlite3_step(st) }), None),
+    };
     if code == ffi::SQLITE_DONE {
         if statement::statement(&stmt).is_some_and(|statement| statement.is_dml) {
             // SAFETY: an open connection.
-            cur.rowcount
-                .set(i64::from(unsafe { ffi::sqlite3_changes(conn.db()) }));
+            let changes =
+                changes.unwrap_or_else(|| unsafe { ffi::sqlite3_changes(conn.db()) }.into());
+            cur.rowcount.set(changes);
         }
         let code = statement::reset(stmt);
         set_statement(rt, this, Value::NONE);

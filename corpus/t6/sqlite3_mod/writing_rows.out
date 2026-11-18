@@ -1,0 +1,15 @@
+x2-expect 1
+source 3c1500744bac874c2eb9f20c94982b5f036d65f0d6d746bf28156b4077fefbc3
+exit 0
+exception -
+stdout 157
+0 i
+(1, 1.5, 'é', b'\x00\xff', None, ('pt', b'a'))
+(2, 0.0, b'', b'', 3, ('pt', b'b')) 2
+None 2
+(11,) False
+[(12,)] 2
+[('é',)]
+[]
+False (7,)
+[(5,), (12,)]

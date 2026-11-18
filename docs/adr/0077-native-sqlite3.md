@@ -76,9 +76,19 @@ API. The options were:
   `SQLITE_OPEN_FULLMUTEX`, so a connection shared with `check_same_thread=False` stays safe
   with a library built multi-thread (`SQLITE_THREADSAFE=2`, macOS) rather than serialized.
   `check_same_thread` is enforced at CPython's call sites (`pysqlite_check_thread`).
-- Before a cursor executes, statements that cursors nobody references left running are
-  reset: CPython's reference counting does it when the cursor goes away, and a running
-  statement holds a read transaction (an autocommit connection then commits nothing;
+- A statement that may write (`sqlite3_stmt_readonly` false: DML with `RETURNING`, DDL,
+  `PRAGMA`s) and returns rows is stepped to its end at `execute`: its rows are kept on the
+  cursor as `sqlite3_value_dup` copies and the statement is reset at once. SQLite makes all
+  changes during the first step and buffers `RETURNING` rows itself, so fetching from the
+  copies gives the same rows (`text_factory`, converters and `row_factory` still apply at
+  fetch; `rowcount` is set when the rows run out, as in CPython). Without this, an unfetched
+  `PRAGMA journal_mode = wal` (what `dbm.sqlite3` does) kept a read transaction open until the
+  collector reclaimed its cursor, and the connection's autocommit writes did not commit;
+  it no longer depends on collection timing. Errors of the later steps raise at `execute`.
+- Read-only statements that cursors nobody references left running (a `SELECT` dropped
+  half-read) are reset before the connection's next execute, best effort: CPython's
+  reference counting resets them when the cursor goes away, and a running statement holds a
+  read transaction (an autocommit connection then commits nothing;
   `VACUUM` fails). When more of the connection's statements run than survived the previous
   such check, a young collection reclaims the unreachable cursors, whose sweep resets their
   statements, and a full one follows if that left the count above the survivors' (the
@@ -98,6 +108,9 @@ API. The options were:
   - `threadsafety` (the macOS library is built with `SQLITE_THREADSAFE=2`, so it is 1, not 3);
   - the default limits (for example `SQLITE_LIMIT_FUNCTION_ARG` 127 instead of 1000);
   - `SQLITE_KEYWORDS`.
+  - Apple's system library keeps WAL files after a complete close (persistent WAL: the
+    `-wal` file truncated to 0 bytes, the `-shm` file kept); CPython's bundled library and
+    Linux's delete them.
 
   Tests compare behavior, not these values.
 - `Connection`, `Cursor` and `PrepareProtocol` list `__new__` in their namespace: a native x2

@@ -248,6 +248,8 @@ unsafe extern "C" {
     pub(super) fn sqlite3_value_text(value: *mut SqlValue) -> *const u8;
     pub(super) fn sqlite3_value_blob(value: *mut SqlValue) -> *const c_void;
     pub(super) fn sqlite3_value_bytes(value: *mut SqlValue) -> c_int;
+    pub(super) fn sqlite3_value_dup(value: *mut SqlValue) -> *mut SqlValue;
+    pub(super) fn sqlite3_value_free(value: *mut SqlValue);
 
     pub(super) fn sqlite3_prepare_v2(
         db: *mut Db,
@@ -288,6 +290,7 @@ unsafe extern "C" {
     pub(super) fn sqlite3_column_name(statement: *mut Stmt, column: c_int) -> *const c_char;
     pub(super) fn sqlite3_column_decltype(statement: *mut Stmt, column: c_int) -> *const c_char;
     pub(super) fn sqlite3_column_type(statement: *mut Stmt, column: c_int) -> c_int;
+    pub(super) fn sqlite3_column_value(statement: *mut Stmt, column: c_int) -> *mut SqlValue;
     pub(super) fn sqlite3_column_int64(statement: *mut Stmt, column: c_int) -> i64;
     pub(super) fn sqlite3_column_double(statement: *mut Stmt, column: c_int) -> c_double;
     pub(super) fn sqlite3_column_text(statement: *mut Stmt, column: c_int) -> *const u8;

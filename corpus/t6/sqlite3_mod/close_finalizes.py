@@ -20,7 +20,13 @@ with tempfile.TemporaryDirectory() as tmp:
     # Unreferenced cursors: CPython frees them at once, x2's close finalizes them.
     del pragma, create, insert, reader
     cx.close()
-    print(sorted(os.listdir(tmp)))
+    # A complete close checkpoints the WAL and deletes it and the -shm file; a library
+    # built with persistent WAL (Apple's system SQLite) truncates the WAL to 0 bytes and
+    # keeps both. An incomplete close leaves the WAL holding the pages.
+    files = sorted(os.listdir(tmp))
+    if os.path.exists(path + "-wal") and os.path.getsize(path + "-wal") == 0:
+        files = [name for name in files if name not in ("db-wal", "db-shm")]
+    print(files)
     ro = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
     print(ro.execute("SELECT x FROM t").fetchall())
     ro.close()
