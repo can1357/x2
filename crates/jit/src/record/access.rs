@@ -3541,6 +3541,45 @@ pub(super) fn int_unary(rec: &mut Recorder, insn: &Insn, x: IrRef) -> RecResult<
     Ok(value)
 }
 
+/// A successful `num_arith(a, k, Mod)` cannot compare strictly across zero from the
+/// exact integer divisor `k`. Use only strict comparisons: `a` could be a float NaN.
+fn impossible_remainder_order(
+    ir: &IrBuf,
+    x: IrRef,
+    y: IrRef,
+    op: objects::compare::RichOp,
+) -> bool {
+    use objects::compare::RichOp;
+
+    if !matches!(op, RichOp::Lt | RichOp::Gt) {
+        return false;
+    }
+    let (remainder, zero, tests_negative) = if y.is_const() {
+        (x, y, op == RichOp::Lt)
+    } else {
+        (y, x, op == RichOp::Gt)
+    };
+    if ir.const_bits(zero) != Some(const { Value::int(0).unwrap().to_bits() }) {
+        return false;
+    }
+    let call = ir.ins(remainder);
+    if call.op() != IrOp::CALLA || call.op2 != helpers::NUM_ARITH.0 {
+        return false;
+    }
+    let args = ir.ins(call.ref1());
+    if ir.const_raw(args.ref2()) != Some(objects::BinOp::Mod as u64) {
+        return false;
+    }
+    let operands = ir.ins(args.ref1());
+    let Some(divisor) = ir.const_bits(operands.ref2()).map(Value::from_bits) else {
+        return false;
+    };
+    // This is live recorder IR: boxed heap constants refer to rooted operands. The
+    // arithmetic call's ERRCHK and UNBOUND guards remain ahead of this comparison.
+    (divisor.is_int() || divisor.is_bigint())
+        && objects::int::is_negative(divisor) != tests_negative
+}
+
 /// `x op y` of exact numbers where one may be a big int: the pure `num_compare` helper on the
 /// boxed operands and its `UNBOUND` guard (an operand that is not an exact number exits); a
 /// `val` holding `True` or `False`, for the caller to guard to the observed outcome.
@@ -3550,6 +3589,9 @@ pub(super) fn num_compare(
     y: IrRef,
     op: objects::compare::RichOp,
 ) -> RecResult<IrRef> {
+    if impossible_remainder_order(rec.ir(), x, y, op) {
+        return rec.kval(Value::FALSE);
+    }
     let index = helpers::RICH_OPS
         .iter()
         .position(|&candidate| candidate == op)

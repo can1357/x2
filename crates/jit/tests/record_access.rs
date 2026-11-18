@@ -928,6 +928,20 @@ def big_compare(n):
         hits = hits + (x < limit)
     return hits
 
+def big_remainder_order(n):
+    modulus = 0x400000000000000000000000000000003
+    divisors = (modulus, -modulus)
+    hits = 0
+    for i in range(n):
+        x = 0x1000000000000000000000000000000000000000000000 + i
+        positive = x % modulus
+        negative = x % -modulus
+        variable = x % divisors[i & 1]
+        if positive < 0 or 0 < negative:
+            return -1
+        hits += (0 < positive) + (negative < 0) + (variable < 0)
+    return hits
+
 def big_float(n):
     total = 0.0
     for i in range(n):
@@ -2044,7 +2058,8 @@ fn big_ints_stay_in_the_trace() {
     let traces = fixture.traces("big_lcg", 100, int(321_533_577));
     assert_lowered("big-int LCG", &traces, &["MOD"]);
     let mut fixture = Fixture::start(true);
-    let cases: [(&str, i64, i64); 16] = [
+    let cases: [(&str, i64, i64); 17] = [
+        ("big_remainder_order", 100, 250),
         ("big_lcg", 100, 321_533_577),
         ("big_lcg", 300, 820_144_685),
         ("big_factorial", 30, 90_330),
