@@ -476,36 +476,11 @@ fn sorted(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
 }
 fn extrema(rt: &mut Rt, args: &[Value], names: Value, op: RichOp, name: &str) -> PyResult<Value> {
     let positional = args.len() - keyword_count(names);
-    if positional == 0 {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!("{name} expected at least 1 argument, got 0"),
-        ));
-    }
-    let mut key = Value::NONE;
-    let mut default = Value::MISSING;
-    for i in 0..keyword_count(names) {
-        let text = name_text(tuple::item(
-            Gc::<tuple::Tuple>::downcast(names).expect("keywords"),
-            i,
-        ));
-        match text.as_str() {
-            "key" => key = args[positional + i],
-            "default" => default = args[positional + i],
-            _ => {
-                return Err(rt.raise(
-                    Exc::TypeError,
-                    format!("{name}() got an unexpected keyword argument '{text}'"),
-                ));
-            }
-        }
-    }
-    if positional > 1 && default != Value::MISSING {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!("Cannot specify a default for {name}() with multiple positional arguments"),
-        ));
-    }
+    let (key, default) = if positional == 0 || keyword_count(names) != 0 {
+        extrema_options(rt, args, names, positional, name)?
+    } else {
+        (Value::NONE, Value::MISSING)
+    };
     let mut extreme = Extreme {
         op,
         best: Value::MISSING,
@@ -555,6 +530,50 @@ fn extrema(rt: &mut Rt, args: &[Value], names: Value, op: RichOp, name: &str) ->
         }
     }
     extreme.finish(rt, default, name)
+}
+
+/// `min`/`max`'s `key=`/`default=` and argument errors (`key`, `default`), out of line: the
+/// plain calls in hot code take none of it.
+#[cold]
+#[inline(never)]
+fn extrema_options(
+    rt: &mut Rt,
+    args: &[Value],
+    names: Value,
+    positional: usize,
+    name: &str,
+) -> PyResult<(Value, Value)> {
+    if positional == 0 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{name} expected at least 1 argument, got 0"),
+        ));
+    }
+    let mut key = Value::NONE;
+    let mut default = Value::MISSING;
+    for i in 0..keyword_count(names) {
+        let text = name_text(tuple::item(
+            Gc::<tuple::Tuple>::downcast(names).expect("keywords"),
+            i,
+        ));
+        match text.as_str() {
+            "key" => key = args[positional + i],
+            "default" => default = args[positional + i],
+            _ => {
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!("{name}() got an unexpected keyword argument '{text}'"),
+                ));
+            }
+        }
+    }
+    if positional > 1 && default != Value::MISSING {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("Cannot specify a default for {name}() with multiple positional arguments"),
+        ));
+    }
+    Ok((key, default))
 }
 
 /// The running result of `min`/`max`: the best item so far and its key.

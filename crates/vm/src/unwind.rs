@@ -31,7 +31,8 @@
 //!      `CONT_METHOD_ATTR`) first gets the kept object and name as `obj`/`name` when it has
 //!      neither (CPython's `set_attribute_error_context`). A
 //!      `StopIteration` (or subclass) leaving a `CONT_NEXT` frame (`__next__` of a `for`
-//!      loop, [`crate::dunder`]) is the end of the loop: it is cleared and the caller
+//!      loop, [`crate::dunder`]), or a `CONT_MAP`/`CONT_FILTER` frame (the function of a
+//!      `map`/`filter` the loop steps), is the end of the loop: it is cleared and the caller
 //!      continues after its `ITER_NEXT`, as CPython's `FOR_ITER` does when `tp_iternext`
 //!      raised it. The traceback entry of the `__next__` frame was already recorded (CPython
 //!      records it too); the caller gets none;
@@ -58,8 +59,8 @@ use objects::{Exc, Fields, Name, Rt, exceptions};
 use crate::code::running_code;
 use crate::dunder;
 use crate::frame::{
-    self, CONT_CONTEXT, CONT_GETATTR, CONT_ID_MASK, CONT_METHOD_ATTR, CONT_NEXT,
-    INFO_NATIVE_RESUMER, header, kbase_of,
+    self, CONT_CONTEXT, CONT_FILTER, CONT_GETATTR, CONT_ID_MASK, CONT_MAP, CONT_METHOD_ATTR,
+    CONT_NEXT, INFO_NATIVE_RESUMER, header, kbase_of,
 };
 use crate::generator::{self, AnyGen, GenKind};
 use crate::operand::Operands;
@@ -198,13 +199,14 @@ pub fn raise_through_frames(
     Some(exception)
 }
 
-/// [`raise_through_frames`] with the inlined frames' locals in one exact list shared by their
-/// entries.
+/// [`raise_through_frames`] with the inlined frames' locals in one exact list or tuple shared
+/// by their entries.
 ///
 /// `frames` lists `(function, pc, locals, start)` innermost first, `locals` being that
-/// list (`None` for a frame without locals) and `start` where the frame's `nlocals` slots
-/// begin in it ([`traceback::new_entry_detached_at`]). The exception's traceback is read and
-/// written once for all of them. Returns as [`raise_through_frames`] does.
+/// list or tuple (`None` for a frame without locals) and `start` where the frame's
+/// `nlocals` slots begin in it ([`traceback::new_entry_detached_at`]). The exception's
+/// traceback is read and written once for all of them. Returns as [`raise_through_frames`]
+/// does.
 pub fn raise_through_shared(
     vm: &mut VmThread,
     exception: Value,
@@ -352,7 +354,9 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
                     let exception = vm.rt.exception_value();
                     exceptions::set_attribute_error_context(&vm.rt, exception, name, object);
                 }
-                if id == CONT_NEXT && vm.rt.pending_matches(Exc::StopIteration) {
+                if matches!(id, CONT_NEXT | CONT_MAP | CONT_FILTER)
+                    && vm.rt.pending_matches(Exc::StopIteration)
+                {
                     vm.rt.clear_exception();
                     vm.set_last_annotated(Value::NONE);
                     // SAFETY: the caller is a live frame; `ret` is just past its `ITER_NEXT`
@@ -381,7 +385,11 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
                 let object = unsafe { generator::running(st.base) };
                 // SAFETY: `st.base` is the object's frame, still intact, at `th.pc`.
                 unsafe { crate::traceback::generator_finished(vm, object, st.base, (*th).pc) };
-                finish_generator(vm, object, info.flags() & generator::INFO_THROWN_UNSTARTED == 0);
+                finish_generator(
+                    vm,
+                    object,
+                    info.flags() & generator::INFO_THROWN_UNSTARTED == 0,
+                );
                 // SAFETY: as above; an `asend` step's awaitable completes (`async_result`).
                 unsafe { generator::asend_unwound(vm, object, st.base, info) };
                 if info.flags() & INFO_NATIVE_RESUMER != 0 {

@@ -92,6 +92,7 @@ use compiler::Location;
 use frontend::ast::{Ast, Expr, ExprId, Mod, Mode, Stmt};
 use frontend::lex::SourceKind;
 use frontend::parse;
+use gc::Tracer;
 use objects::dict::{self, Dict};
 use objects::list::List;
 use objects::string::{self, Str};
@@ -265,6 +266,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<()> {
         },
         &[],
     )?;
+    frame.census_fields.set(Some(frame_census_fields));
     let hook_args = typeops::new_static_type(
         &mut vm.rt,
         &StaticTypeSpec {
@@ -1053,8 +1055,8 @@ pub fn new_entry_detached(
 
 /// [`new_entry_detached`] for a frame whose `nlocals` slot values start at `locals[start]`.
 ///
-/// `locals` is an exact list the entries of one JIT raise share (as one unwinding's
-/// [`SlotCopies`] list), or `None` for a frame without locals.
+/// `locals` is an exact list or tuple the entries of one JIT raise share (as one
+/// unwinding's [`SlotCopies`] list), or `None` for a frame without locals.
 pub fn new_entry_detached_at(
     vm: &mut VmThread,
     next: Value,
@@ -1257,8 +1259,10 @@ fn entry_frame(vm: &mut VmThread, entry: Value) -> PyResult<Value> {
         }
         locals = Value::NONE;
     }
-    if let Some(copies) = Gc::<List>::exact(locals) {
-        // The frame's own slots, out of the unwinding's shared copies.
+    let list_copies = Gc::<List>::exact(locals);
+    let tuple_copies = Gc::<Tuple>::exact(locals);
+    if list_copies.is_some() || tuple_copies.is_some() {
+        // The frame's own slots, out of the unwinding's (or a JIT raise's) shared copies.
         let start = field(&vm.rt, entry, TB_START);
         let start = if start.is_int() {
             start.as_int() as usize
@@ -1266,9 +1270,15 @@ fn entry_frame(vm: &mut VmThread, entry: Value) -> PyResult<Value> {
             0
         };
         let count = Gc::<Function>::exact(function).map_or(0, |function| function.code().nlocals());
-        let slots: Vec<Value> = (start..start + count)
-            .map(|index| list::item_at(copies, index).unwrap_or(Value::UNBOUND))
-            .collect();
+        let item = |index: usize| {
+            list_copies
+                .map_or_else(
+                    || tuple_copies.and_then(|copies| tuple::item_at(copies, index)),
+                    |copies| list::item_at(copies, index),
+                )
+                .unwrap_or(Value::UNBOUND)
+        };
+        let slots: Vec<Value> = (start..start + count).map(item).collect();
         locals = list::from_slice(&mut vm.rt, &slots)?;
     } else if locals.is_none() {
         locals = dict::new(&mut vm.rt)?;
@@ -1424,6 +1434,31 @@ pub fn generator_frame(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
     set_field(&vm.rt, frame, F_GENERATOR, object.value());
     object.set_frame(&vm.rt, frame);
     Ok(frame)
+}
+
+/// Reports a frame object's fields to the cyclic-garbage census ([`objects::Type::census_fields`]).
+///
+/// CPython's frame object of a generator does not own the generator; when the generator is
+/// freed while its frame object lives on, the frame object takes over the frame's locals. So
+/// a generator's frame reports the generator's locals (its fixed image slots after slot 0,
+/// the object itself) in place of the generator: a generator suspended inside `except`
+/// whose locals keep the exception (exception, traceback, frame) is not reachable from that
+/// cycle.
+fn frame_census_fields(fields: Fields, tracer: &mut Tracer) {
+    for index in 0..fields.len() {
+        let value = fields.get(index);
+        match AnyGen::downcast(value) {
+            Some(object) if index == F_GENERATOR => {
+                let fixed = object.func().code().nlocals().min(object.image_top());
+                let slots = object.slots();
+                for slot in 1..fixed {
+                    // SAFETY: below the initialised top of the image, inside the object.
+                    tracer.value(unsafe { slots.add(slot).read() });
+                }
+            }
+            _ => tracer.value(value),
+        }
+    }
 }
 
 /// A frame object for `function` that is not on the stack (`PyFrame_New`): positioned at
@@ -2048,6 +2083,9 @@ pub fn write_default_unraisable(
     message: Value,
     context: Value,
 ) {
+    if sys_stderr_gone(vm) {
+        return;
+    }
     let mut out = String::new();
     let message = Gc::<Str>::downcast(message).map(|_| text_of(message));
     if !context.is_none() {
@@ -2071,6 +2109,29 @@ pub fn write_default_unraisable(
     }
     out.push_str(&format_unraisable_exception(vm, exception));
     write_to_sys_stderr(vm, &out);
+}
+
+/// Whether a `sys` module exists whose `stderr` is missing or `None`: CPython's default
+/// unraisable writer then writes nothing (as for finalizers that run once shutdown cleared
+/// `sys`). A pending exception is kept.
+fn sys_stderr_gone(vm: &mut VmThread) -> bool {
+    let sys = vm.sys_module();
+    if sys.is_none() {
+        return false;
+    }
+    let pending = vm.rt.take_exception();
+    let stream = intern::intern_static(&mut vm.rt, "stderr")
+        .and_then(|key| attribute::getattr_opt(&mut vm.rt, sys, key));
+    let gone = if let Ok(stream) = stream {
+        stream.is_none_or(Value::is_none)
+    } else {
+        vm.rt.clear_exception();
+        false
+    };
+    if !pending.is_none() {
+        let _ = vm.rt.raise_value(pending);
+    }
+    gone
 }
 
 /// Writes `text` to `sys.stderr` and flushes it.

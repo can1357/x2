@@ -13,10 +13,11 @@ use vm::{TypeKey, VmThread};
 pub static ENUMERATE_TYPE: TypeKey = TypeKey::new("enumerate");
 /// Registry identity of the builtin `zip` type.
 pub static ZIP_TYPE: TypeKey = TypeKey::new("zip");
-/// Registry identity of the builtin `map` type.
-pub static MAP_TYPE: TypeKey = TypeKey::new("map");
-/// Registry identity of the builtin `filter` type.
-pub static FILTER_TYPE: TypeKey = TypeKey::new("filter");
+// `map` and `filter` loops call their Python function as a frame of the interpreter
+// (`vm::dunder::iter_call`), which knows the two types and their fields: `SOURCE` and `AUX`
+// below are `MAP_SOURCES_FIELD`/`FILTER_SOURCE_FIELD` and `MAP_FUNCTION_FIELD`/
+// `FILTER_PREDICATE_FIELD`.
+pub use vm::dunder::{FILTER_TYPE, MAP_TYPE};
 /// Registry identity of the builtin `reversed` type.
 pub static REVERSED_TYPE: TypeKey = TypeKey::new("reversed");
 
@@ -101,16 +102,22 @@ pub fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
     Ok(())
 }
 
+// The iterator objects are instances (`instance::layout`): their fields are read and written
+// in place, without the general field-table decode of `Rt::fields` on every step.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "field indices are the small constants of this module"
+)]
 fn field(rt: &Rt, this: Value, index: usize) -> Value {
-    rt.fields(this)
-        .expect("iterator instance fields")
-        .get(index)
+    instance::field(rt, this, index as u32)
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "field indices are the small constants of this module"
+)]
 fn set(rt: &Rt, this: Value, index: usize, value: Value) {
-    rt.fields(this)
-        .expect("iterator instance fields")
-        .set(rt, index, value);
+    instance::set_field(rt, this, index as u32, value);
 }
 
 fn construct(rt: &mut Rt, class: Value, source: Value, aux: Value) -> PyResult<Value> {

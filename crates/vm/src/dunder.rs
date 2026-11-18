@@ -20,6 +20,10 @@
 //! - `CONT_ITER`: `GET_ITER` (`__iter__`); `container::iter_result`; keeps the iterable;
 //! - `CONT_NEXT`: `ITER_NEXT` (`__next__`); the item, and a `StopIteration` leaving the frame
 //!   ends the loop ([`crate::unwind`]);
+//! - `CONT_MAP`, `CONT_FILTER`: `ITER_NEXT` of an exact `map`/`filter` (its Python function,
+//!   [`start_iter_call`]); the item (`map`: the result; `filter`: the kept item when the
+//!   result is true, else the `ITER_NEXT` again), and a `StopIteration` leaving the frame
+//!   ends the loop as for `CONT_NEXT`;
 //! - `CONT_WITH_ENTER`: `WITH_ENTER` (`__enter__`); the kept `__exit__` and the result;
 //! - `CONT_GETATTR`, `CONT_METHOD_ATTR`: `LOAD_ATTR`, `LOAD_METHOD` (`__getattr__`); the value
 //!   (with no receiver for `LOAD_METHOD`). They keep the object and the name: an
@@ -44,12 +48,12 @@
 //!
 //! **Errors and frames.** An exception raised inside the method unwinds through its frame like
 //! through any Python frame: the traceback has the caller's line and the method's frame, as
-//! with a nested call; only `CONT_NEXT` takes part in unwinding (`StopIteration` is the end
-//! of the loop). A post-step error (`T.__bool__() must return a bool, not int`) is raised
-//! with the caller innermost at the instruction, so the traceback ends at the caller's line,
-//! as in CPython, whose method frame has returned by then. `sys._getframe` from the method sees
-//! the method's frame and then the caller, at the instruction. The frame counts against the
-//! recursion limit like any Python frame.
+//! with a nested call; only `CONT_NEXT`, `CONT_MAP` and `CONT_FILTER` take part in unwinding
+//! (`StopIteration` is the end of the loop). A post-step error (`T.__bool__() must return a
+//! bool, not int`) is raised with the caller innermost at the instruction, so the traceback
+//! ends at the caller's line, as in CPython, whose method frame has returned by then.
+//! `sys._getframe` from the method sees the method's frame and then the caller, at the
+//! instruction. The frame counts against the recursion limit like any Python frame.
 //!
 //! **Generators.** A generator function never has a fast arity, so a method frame never runs
 //! resumable code and cannot yield; its caller, even when it is a generator, cannot suspend
@@ -64,22 +68,27 @@
 //! further steps of a protocol after its first Python step (the reflected method after
 //! `NotImplemented`, the truth of a non-bool comparison result).
 
-use abi::{BranchSense, CmpFlags, CmpOp, Ctl, FrameInfo, FrameRet, Kind, St, Thread, Value, Wide};
+use abi::{
+    BranchSense, CmpFlags, CmpOp, Ctl, FrameInfo, FrameRet, Kind, ObjKind, St, Thread, Value, Wide,
+};
 use objects::compare::{self, RichOp};
 use objects::descr::BoundMethod;
 use objects::number::{self, OperandCall, OperandStage, OperatorForm};
+use objects::tuple::{self, Tuple};
 use objects::{
-    BinOp, Gc, Name, PyResult, Rt, Slot, TypeFlags, UnaryOp, attribute, container, lookup_to_abi,
-    slots, to_abi,
+    BinOp, BuiltinType, Exc, Gc, Name, PyResult, Rt, Slot, TypeFlags, UnaryOp, attribute,
+    container, family_of, lookup_to_abi, slots, to_abi,
 };
 
 use crate::exc;
 use crate::frame::{
-    self, AfterCall, CONT_COMPARE_BRANCH, CONT_CONTAINS, CONT_GETATTR, CONT_ID_MASK, CONT_ITER,
-    CONT_METHOD_ATTR, CONT_NEXT, CONT_OPERATOR, CONT_TRUTH, CONT_WITH_ENTER, MAX_SAVED_SLOTS,
+    self, AfterCall, CONT_COMPARE_BRANCH, CONT_CONTAINS, CONT_FILTER, CONT_GETATTR, CONT_ID_MASK,
+    CONT_ITER, CONT_MAP, CONT_METHOD_ATTR, CONT_NEXT, CONT_OPERATOR, CONT_TRUTH, CONT_WITH_ENTER,
+    MAX_SAVED_SLOTS,
 };
 use crate::function::Function;
 use crate::operand::Operands;
+use crate::registry::TypeKey;
 use crate::slow::{slow, slow_opt};
 use crate::state::VmThread;
 use crate::traceback::exception_field;
@@ -471,6 +480,135 @@ pub unsafe fn start_next<O: Operands>(
     Some(unsafe { frame::enter_cont(st, o, method, &[iterator], &[], flags, dst) })
 }
 
+/// Registry identity of the builtin `map` type (registered by `builtins`).
+pub static MAP_TYPE: TypeKey = TypeKey::new("map");
+/// Registry identity of the builtin `filter` type (registered by `builtins`).
+pub static FILTER_TYPE: TypeKey = TypeKey::new("filter");
+
+/// A `map` object's field holding the tuple of its source iterators.
+pub const MAP_SOURCES_FIELD: usize = 0;
+/// A `map` object's field holding its callable.
+pub const MAP_FUNCTION_FIELD: usize = 1;
+/// A `filter` object's field holding its source iterator.
+pub const FILTER_SOURCE_FIELD: usize = 0;
+/// A `filter` object's field holding its predicate.
+pub const FILTER_PREDICATE_FIELD: usize = 1;
+
+/// A step of a `map`/`filter` loop whose function runs as a frame of the loop's driver
+/// ([`iter_call`], [`start_iter_call`]).
+#[derive(Clone, Copy, Debug)]
+pub struct IterCall {
+    /// The function: an exact Python function of fast arity 1.
+    pub function: Gc<Function>,
+    /// The source iterator the step advances before the call.
+    pub source: Value,
+    /// A `filter` (`CONT_FILTER`) rather than a `map` (`CONT_MAP`).
+    pub filter: bool,
+}
+
+/// The [`IterCall`] of `ITER_NEXT_NATIVE` on `iterator`.
+///
+/// That is an exact `map` over one iterator or an exact `filter`, whose function is an exact Python function of fast arity 1 and whose
+/// source is an exact list or tuple iterator, a range, dict or set iterator (steps that run
+/// no Python). `None` for anything else, which steps natively (`map_next`, `filter_next`).
+/// Reads only.
+pub fn iter_call(vm: &VmThread, iterator: Value) -> Option<IterCall> {
+    let filter = if vm.is_registered_exact(iterator, &MAP_TYPE) {
+        false
+    } else if vm.is_registered_exact(iterator, &FILTER_TYPE) {
+        true
+    } else {
+        return None;
+    };
+    let rt = &vm.rt;
+    let fields = rt.fields(iterator)?;
+    let (source, function) = if filter {
+        (
+            fields.get(FILTER_SOURCE_FIELD),
+            fields.get(FILTER_PREDICATE_FIELD),
+        )
+    } else {
+        let sources = Gc::<Tuple>::exact(fields.get(MAP_SOURCES_FIELD))?;
+        let [source] = tuple::as_slice(&sources) else {
+            return None;
+        };
+        (*source, fields.get(MAP_FUNCTION_FIELD))
+    };
+    let function = Gc::<Function>::exact(function).filter(|f| f.fast_arity() == 1)?;
+    let native = rt.is_exact(source, BuiltinType::ListIterator)
+        || rt.is_exact(source, BuiltinType::TupleIterator)
+        || matches!(
+            family_of(source),
+            Some(ObjKind::RangeIter | ObjKind::DictIter | ObjKind::SetIter)
+        );
+    native.then_some(IterCall {
+        function,
+        source,
+        filter,
+    })
+}
+
+/// Starts the call of the [`IterCall`] step `call` on `item`, the item its source produced.
+///
+/// It starts the function as a `CONT_MAP` frame, or a `CONT_FILTER` frame keeping `item` in its saved
+/// word, whose continuation finishes the `ITER_NEXT` with `R[dst]` its item.
+///
+/// # Safety
+/// As [`start`], for an `ITER_NEXT` whose X word is fetched; `call` came from [`iter_call`].
+pub unsafe fn start_iter_call<O: Operands>(
+    st: &mut St,
+    o: O,
+    call: IterCall,
+    item: Value,
+    dst: usize,
+) -> Ctl {
+    let kept = [item];
+    let (id, saved): (u16, &[Value]) = if call.filter {
+        (CONT_FILTER, &kept)
+    } else {
+        (CONT_MAP, &[])
+    };
+    // SAFETY: exact arity 1; caller contract.
+    unsafe {
+        frame::enter_cont(
+            st,
+            o,
+            call.function,
+            &kept,
+            saved,
+            id | wide_bit::<O>(),
+            dst,
+        )
+    }
+}
+
+/// The item of a `map`/`filter` step: to `R[dst]`, then the `ITER_NEXT`'s back edge, counted
+/// on the loop header's hot counter as the instruction's own branch counts it (`branch!`).
+///
+/// # Safety
+/// As [`resume`]; `ret` is just past an `ITER_NEXT`.
+unsafe fn iter_call_item(st: &mut St, ret: FrameRet, dst: usize, item: Value) -> Ctl {
+    // SAFETY: `ITER_NEXT`'s last word is its X word (the back edge); `dst` is its A.
+    let displacement = unsafe {
+        st.w(dst, item);
+        (*ret.pc().sub(1)).x_displacement()
+    };
+    abi::branch_barrier();
+    // SAFETY: the verifier checked the target.
+    unsafe { st.jump(displacement) };
+    // SAFETY: the running frame's `KBASE`; the jump landed on an instruction start.
+    let hot = displacement < 0 && unsafe { crate::hot::tick_loop(st.kbase, st.pc) };
+    // SAFETY: `st.th` is the running thread.
+    if hot || unsafe { (*st.th).pending_poll() } != 0 {
+        // SAFETY: the caller is published at the instruction (`frame::return_cont`).
+        let done = unsafe { crate::hot::service(st.th, st.pc) };
+        if Value::from_bits(done).is_err() {
+            return Ctl::Raise;
+        }
+    }
+    Ctl::Next
+}
+
 /// The PC a `CONT` frame that returns or unwinds publishes for its caller (`th.pc`).
 ///
 /// That is the caller's instruction, `ret - 1` (its last word, which the position,
@@ -480,7 +618,7 @@ pub unsafe fn start_next<O: Operands>(
 /// call-window check), never decodes a displacement.
 pub const fn caller_pc(ret: FrameRet, flags: u16) -> *const abi::Ins {
     let jump_word = match flags & CONT_ID_MASK {
-        CONT_NEXT => true,
+        CONT_NEXT | CONT_MAP | CONT_FILTER => true,
         CONT_CONTAINS | CONT_COMPARE_BRANCH => flags & USE_MASK == USE_COMPARE,
         _ => false,
     };
@@ -731,6 +869,27 @@ pub unsafe fn resume(
             // SAFETY: caller contract; the verifier checked the target.
             unsafe { take_branch(st, displacement) }
         }
+        CONT_MAP | CONT_FILTER => {
+            // SAFETY: as above.
+            let rt = unsafe { Rt::from_thread(st.th) };
+            let (item, accepted) = if id == CONT_MAP {
+                (result, Ok(true))
+            } else {
+                (a, number::truthy(rt, result))
+            };
+            match accepted {
+                // SAFETY: caller contract.
+                Ok(true) => unsafe { iter_call_item(st, ret, dst, item) },
+                Ok(false) => {
+                    // The source's next item: the `ITER_NEXT` runs again.
+                    st.pc = caller_pc(ret, flags);
+                    Ctl::Next
+                }
+                // As the native step's `container::next`: a `StopIteration` ends the loop.
+                Err(_) if rt.catch(Exc::StopIteration) => Ctl::Next,
+                Err(_) => Ctl::Raise,
+            }
+        }
         CONT_WITH_ENTER => {
             // SAFETY: `WITH_ENTER`'s verified two-slot output window.
             unsafe {
@@ -851,7 +1010,7 @@ unsafe fn take_branch(st: &mut St, displacement: isize) -> Ctl {
         // target, as after `hot::service`; a raise is located at the branch again.
         let branch = vm.rt.th.pc;
         vm.rt.th.pc = st.pc;
-        if vm.service_poll().is_err() {
+        if vm.service_eval_breaker().is_err() {
             vm.rt.th.pc = branch;
             return Ctl::Raise;
         }
@@ -881,6 +1040,11 @@ unsafe extern "C" fn getattribute(th: *mut Thread, object: Value, name: Value) -
 unsafe extern "C" fn bind_exit(th: *mut Thread, manager: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { Rt::from_thread(th) };
+    // A plain Python `__exit__` in the type's slot is what the special lookup finds, and an
+    // exact function's `__get__` binds it: bind it without the lookup and the `__get__` call.
+    if let Some(plan) = slots::python_slot(rt, rt.type_of(manager), Slot::Exit) {
+        return to_abi(objects::descr::new_bound_method(rt, plan.function, manager));
+    }
     to_abi(exc::special_context(rt, manager, Slot::Exit))
 }
 
