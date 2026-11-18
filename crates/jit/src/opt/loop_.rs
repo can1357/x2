@@ -107,6 +107,9 @@ pub enum LoopError {
     CarriedBox,
     /// The IR buffer is full.
     Full,
+    /// A guard the recorder emitted on speculation ([`optimize_watching`]) is not loop
+    /// invariant.
+    Speculation,
 }
 
 impl LoopError {
@@ -120,6 +123,7 @@ impl LoopError {
             Self::Frames => "inlined frames",
             Self::CarriedBox => "carried box",
             Self::Full => "trace too long",
+            Self::Speculation => "speculated guard varies in the loop",
         }
     }
 }
@@ -190,7 +194,7 @@ impl Unroll {
 /// # Errors
 /// Why the loop was left unoptimised.
 pub fn optimize(buf: &mut IrBuf, opt: &mut Opt) -> Result<(), LoopError> {
-    optimize_within(buf, opt, Carried::HOST)
+    optimize_with(buf, opt, Carried::HOST, &[])
 }
 
 /// [`optimize`] for a backend that carries `carried` values around a loop.
@@ -198,6 +202,29 @@ pub fn optimize(buf: &mut IrBuf, opt: &mut Opt) -> Result<(), LoopError> {
 /// # Errors
 /// Why the loop was left unoptimised.
 pub fn optimize_within(buf: &mut IrBuf, opt: &mut Opt, carried: Carried) -> Result<(), LoopError> {
+    optimize_with(buf, opt, carried, &[])
+}
+
+/// [`optimize`] that fails with [`LoopError::Speculation`] when one of the guards `watch` is
+/// not loop invariant (the body would test it in every iteration).
+///
+/// # Errors
+/// As [`optimize`].
+pub fn optimize_watching(
+    buf: &mut IrBuf,
+    opt: &mut Opt,
+    watch: &[IrRef],
+) -> Result<(), LoopError> {
+    optimize_with(buf, opt, Carried::HOST, watch)
+}
+
+/// [`optimize_within`] and [`optimize_watching`] in one.
+fn optimize_with(
+    buf: &mut IrBuf,
+    opt: &mut Opt,
+    carried: Carried,
+    watch: &[IrRef],
+) -> Result<(), LoopError> {
     let invar = buf.nins();
     let nsnap = buf.snaps().len();
     if nsnap < 2 {
@@ -221,7 +248,7 @@ pub fn optimize_within(buf: &mut IrBuf, opt: &mut Opt, carried: Carried) -> Resu
     // The loads copied as loads (module docs, 6): none at first.
     let mut unforwarded: Vec<u16> = Vec::new();
     for round in 0..=CAP_ROUNDS {
-        let state = match unroll(buf, opt, invar, nsnap, &loopmap, &unforwarded) {
+        let state = match unroll(buf, opt, invar, nsnap, &loopmap, &unforwarded, watch) {
             Ok(state) => state,
             Err(error) => {
                 loop_undo(buf, invar, looped, &loopmap);
@@ -327,6 +354,7 @@ fn unroll(
     nsnap: usize,
     loopmap: &[SnapEntry],
     unforwarded: &[u16],
+    watch: &[IrRef],
 ) -> Result<Unroll, LoopError> {
     // Snapshot 0 at the header with nothing changed covers nothing in the body: the copies of
     // its instructions run under the loop snapshot, the state at the start of every body
@@ -412,6 +440,9 @@ fn unroll(
             if pure && op != IrOp::POLL && op1 == ir.op1 && op2 == ir.op2 {
                 // A loop-invariant instruction: the pre-roll's copy serves.
                 continue;
+            }
+            if watch.contains(&IrRef(ins)) {
+                return Err(LoopError::Speculation);
             }
             if op == IrOp::CALLG {
                 after_callg = true;

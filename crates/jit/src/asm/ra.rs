@@ -13,6 +13,7 @@
 //! (snapshot-only) refs get no reload: the exit reads the spill slot.
 
 use crate::asm::{Asm, AsmError, Backend};
+use crate::ir::ops::{SLOAD_INHERIT, SLOAD_PARENT};
 use crate::ir::{IrOp, IrRef, IrType, RID_NONE};
 
 /// A register number in the contract numbering (jit-ir.md §7.1): 0-31 GPRs, 32-63 FPRs;
@@ -142,8 +143,20 @@ impl<B: Backend> Asm<'_, B> {
         self.ir.ins(r).s()
     }
 
+    /// Notes the instruction being assembled as the last use of `r`, unless a later one is
+    /// known (the backward pass meets a value's last use first).
+    fn note_use(&mut self, r: IrRef) {
+        let last = &mut self.last_use[usize::from(r.0)];
+        if *last == 0 {
+            *last = self.curins.0;
+        }
+    }
+
     /// Sets the register of `r`.
     pub(crate) fn set_reg(&mut self, r: IrRef, reg: Reg) {
+        if has_reg(reg) {
+            self.note_use(r);
+        }
         if let Some(ins) = self.ir.ins_mut(r) {
             ins.prev = (ins.prev & 0xff00) | u16::from(reg);
         }
@@ -151,6 +164,9 @@ impl<B: Backend> Asm<'_, B> {
 
     /// Sets the spill slot of `r`.
     pub(crate) fn set_spill(&mut self, r: IrRef, slot: u8) {
+        if slot != 0 {
+            self.note_use(r);
+        }
         if let Some(ins) = self.ir.ins_mut(r) {
             ins.prev = (ins.prev & 0x00ff) | (u16::from(slot) << 8);
         }
@@ -225,12 +241,62 @@ impl<B: Backend> Asm<'_, B> {
         if slot != 0 {
             return Ok(slot);
         }
+        self.note_use(r);
+        if let Some(slot) = self.recycled_spill(r) {
+            self.set_spill(r, slot);
+            return Ok(slot);
+        }
         let Ok(slot) = u8::try_from(self.next_spill) else {
             return Err(AsmError::SpillOverflow);
         };
         self.next_spill += 1;
         self.set_spill(r, slot);
         Ok(slot)
+    }
+
+    /// A free spill slot `r` may live in, taken off the free list: one whose floor is above
+    /// `r`'s last use, so everything that was or will be written to it at or after the floor
+    /// comes after `r` is dead (the tightest such floor, which leaves the others for values
+    /// that live longer).
+    ///
+    /// A value's slot is valid from its definition to its last use (exits read it there at
+    /// any point of that life, `asm::snap`), so two values may share a slot exactly when
+    /// their lives are disjoint. A loop invariant used in the body lives around the whole
+    /// loop, whatever its last use in the listing: it never takes a recycled slot; nor does a
+    /// `PHI`, whose operands are met at the loop's end.
+    fn recycled_spill(&mut self, r: IrRef) -> Option<u8> {
+        if self.free_spills.is_empty() || r.is_const() || self.ir.op(r) == IrOp::PHI {
+            return None;
+        }
+        let last = self.last_use[usize::from(r.0)];
+        if self.loopref.0 != 0 && r < self.loopref && last > self.loopref.0 {
+            return None;
+        }
+        let (index, _) = self
+            .free_spills
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, floor))| *floor > last)
+            .min_by_key(|(_, (_, floor))| *floor)?;
+        Some(self.free_spills.swap_remove(index).0)
+    }
+
+    /// Frees the spill slot of `r`, whose definition the backward pass has just assembled:
+    /// nothing before it reads the slot for `r`. Not a `PHI`'s (its right operand's
+    /// definition frees the slot they share) nor a value the trace head fills in.
+    pub(crate) fn release_spill(&mut self, r: IrRef) {
+        let ins = self.ir.ins(r);
+        let slot = ins.s();
+        if slot == 0 || matches!(ins.op(), IrOp::PHI | IrOp::LOOP | IrOp::RENAME) {
+            return;
+        }
+        if ins.op() == IrOp::SLOAD && ins.op2 & (SLOAD_PARENT | SLOAD_INHERIT) != 0 {
+            return;
+        }
+        if self.free_spills.iter().any(|(free, _)| *free == slot) {
+            return;
+        }
+        self.free_spills.push((slot, r.0));
     }
 
     /// Frees the register of `r`: a constant is rematerialised, any other value gets a spill

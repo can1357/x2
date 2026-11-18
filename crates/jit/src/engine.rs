@@ -456,6 +456,9 @@ pub struct TraceStart {
     /// A loop whose trip a short inner loop handed it (ADR 0161): the recording must close as
     /// one loop with that nest unrolled, and aborts where it would otherwise stitch.
     pub nest: bool,
+    /// The recording may guard two object refs apart to forward loads past stores
+    /// (`Recorder::tell_apart`): a root loop no such recording of which was given up.
+    pub apart: bool,
 }
 
 /// Whether function entries start root recordings (docs/contracts/jit.md §14); off until the
@@ -722,6 +725,9 @@ struct State {
     /// Loop headers whose nest recording aborted or was retired: no trip is handed to them
     /// again.
     no_nest: HashSet<usize, BuildHasherDefault<WordHasher>>,
+    /// Loop headers a recording of which was given up for an identity guard that is not
+    /// loop invariant (`record::VARYING_IDENTITY`): they are recorded without such guards.
+    no_apart: HashSet<usize, BuildHasherDefault<WordHasher>>,
     /// By loop header: the loops (code and anchor offset) that handed it their trip, which
     /// become nest roots in turn when its nest fails. The codes are rooted.
     handed: WordMap<usize, Vec<(Gc<Code>, u32)>>,
@@ -956,6 +962,7 @@ impl Engine {
                 deferred: HashSet::default(),
                 nests: HashSet::default(),
                 no_nest: HashSet::default(),
+                no_apart: HashSet::default(),
                 handed: WordMap::default(),
                 nest_waits: WordMap::default(),
                 prompt: HashSet::default(),
@@ -2011,6 +2018,7 @@ impl Engine {
                 parent: None,
                 seed_generators: false,
                 nest: false,
+                apart: false,
             }
         };
         // A continuation at a `RETURN` records nothing but a return link into the trace at the
@@ -2328,7 +2336,10 @@ impl Engine {
             self.abort_side(parent, reason);
             return;
         }
-        if start.nest {
+        if reason.0 == crate::record::VARYING_IDENTITY {
+            // The loop is recorded without identity guards from now on (as a nest still).
+            self.state.borrow_mut().no_apart.insert(start.pc.addr());
+        } else if start.nest {
             // A nest that is not one straight loop: the loops that handed it their trips are
             // tried as nests in turn; this loop takes the abort's penalty and is recorded
             // as any other loop from now on.
@@ -2885,6 +2896,7 @@ impl Engine {
             state.deferred.clear();
             state.nests.clear();
             state.no_nest.clear();
+            state.no_apart.clear();
             state.handed.clear();
             state.nest_waits.clear();
             state.prompt.clear();
@@ -2952,6 +2964,7 @@ impl Engine {
             parent: None,
             seed_generators: false,
             nest: false,
+            apart: false,
         };
         self.abort(&start, reason);
     }
@@ -4176,6 +4189,7 @@ impl Engine {
                     .get(exit)
                     .is_some_and(|aborts| aborts.get() < SIDE_MAX_ABORTS / 2),
             nest: false,
+            apart: false,
         };
         if self.is_barren(trace.code) {
             return;
@@ -4391,11 +4405,12 @@ impl JitEngine for Engine {
             return;
         }
         let deferred = self.defer_to_enclosing(vm, code, anchor, latch, base);
-        let (nest, prompt) = {
+        let (nest, prompt, apart) = {
             let state = self.state.borrow();
             (
                 !deferred && state.nests.contains(&header.addr()),
                 !deferred && state.prompt.contains(&header.addr()),
+                !state.no_apart.contains(&header.addr()),
             )
         };
         let deferred = deferred || ((nest || prompt) && self.nest_waits(vm, code, anchor, base));
@@ -4413,6 +4428,7 @@ impl JitEngine for Engine {
             seed_generators: false,
             // The trip a short inner loop handed over: record the nest as one loop.
             nest,
+            apart,
         };
         if !deferred {
             self.trip(vm, &start);
@@ -4462,6 +4478,7 @@ impl JitEngine for Engine {
             parent: None,
             seed_generators: false,
             nest: false,
+            apart: false,
         };
         self.trip(vm, &start);
     }

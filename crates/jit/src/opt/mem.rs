@@ -890,6 +890,90 @@ fn adapt(
     Ok(None)
 }
 
+/// The most pairs [`alias_blockers`] reports for one load.
+pub const MAX_BLOCKERS: usize = 16;
+
+/// The two objects whose identity decides whether a store to `stored` writes `loc`: the same
+/// inline value, field or item array kind of two different object refs.
+fn decided_by_identity(buf: &IrBuf, loc: Loc, stored: Loc) -> Option<(IrRef, IrRef)> {
+    let (a, b) = match (loc, stored) {
+        (
+            Loc::Inline {
+                obj: a, index: i, ..
+            },
+            Loc::Inline {
+                obj: b, index: j, ..
+            },
+        ) if i == j => (a, b),
+        (Loc::Field { obj: a, field: f }, Loc::Field { obj: b, field: g }) if f == g => (a, b),
+        (Loc::Item { base: ba, .. }, Loc::Item { base: bb, .. }) => {
+            let ((ta, oa), (tb, ob)) = (items_owner(buf, ba)?, items_owner(buf, bb)?);
+            if ta != tb {
+                return None;
+            }
+            (oa, ob)
+        }
+        _ => return None,
+    };
+    let plain = |r: IrRef| !r.is_const() && r > IrRef::TH && buf.ty(r).is_heap();
+    (a != b && plain(a) && plain(b)).then_some((a, b))
+}
+
+/// The pairs of object refs whose identity keeps [`forward_load`] from forwarding `ins`.
+///
+/// `ins` is a load about to be emitted that has an earlier access to its location; each pair
+/// is the load's object and the object of a store in between to the same field, inline value
+/// or kind of item array. A guard `NE a b` for every pair (which `alias_at` honours) makes
+/// the load forwardable. Empty when the load forwards as it is, has no earlier access, or is
+/// blocked by anything else (a call, raw memory, more than [`MAX_BLOCKERS`] pairs).
+pub fn alias_blockers(buf: &IrBuf, calls: &[CallInfo], ins: IrIns) -> Vec<(IrRef, IrRef)> {
+    let mut pairs = Vec::new();
+    if buf.regsp_mode() {
+        return pairs;
+    }
+    let Some(loc) = load_loc(buf, ins) else {
+        return pairs;
+    };
+    let life = lifetime(buf, ins, loc);
+    if life == Life::Volatile {
+        return pairs;
+    }
+    let outside_dicts = !dict_memory(buf, loc);
+    let floor = loc.anchor().max(IrRef::TH);
+    let now = buf.nins();
+    let mut r = now;
+    while r.0 > floor.0 + 1 {
+        r = IrRef(r.0 - 1);
+        let other = buf.ins(r);
+        let op = other.op();
+        if is_store(op) {
+            let Some(stored) = store_loc(buf, other) else {
+                return Vec::new();
+            };
+            match alias_at(buf, loc, stored, Some(now)) {
+                Alias::No => {}
+                Alias::Must => return pairs,
+                Alias::May => {
+                    let Some(pair) = decided_by_identity(buf, loc, stored) else {
+                        return Vec::new();
+                    };
+                    if !pairs.contains(&pair) {
+                        if pairs.len() == MAX_BLOCKERS {
+                            return Vec::new();
+                        }
+                        pairs.push(pair);
+                    }
+                }
+            }
+        } else if op == ins.op() && other.op1 == ins.op1 && other.op2 == ins.op2 {
+            return pairs;
+        } else if is_call_point(op) && kills(calls, life, other, outside_dicts) {
+            return Vec::new();
+        }
+    }
+    Vec::new()
+}
+
 /// The value of the load `ins` known from an earlier access to the same location, or `None`.
 ///
 /// The earlier store or load must have nothing between it and `ins` that may write the location

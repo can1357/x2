@@ -7,7 +7,7 @@ use std::sync::{LazyLock, Mutex};
 
 use abi::Value;
 
-use super::{LoopError, optimize};
+use super::{LoopError, optimize, optimize_watching};
 use crate::helpers::UNBOX_WIDE;
 use crate::ir::dump::dump;
 use crate::ir::interp::{self, Config, Env, ExitKind, Outcome, Width};
@@ -379,6 +379,38 @@ fn invariant_loads_and_guards_stay_in_the_pre_roll() {
     let text = dump(&out);
     let body = &text[text.find("LOOP").expect("LOOP")..];
     assert!(!body.contains("SLOAD"), "no load in the body\n{text}");
+}
+
+#[test]
+fn a_watched_guard_must_be_loop_invariant() {
+    // `scale_plain` with a guard on `n` alone after its loop test.
+    let text = scale_plain().replace(
+        "snap 3 ins 0010",
+        "0010 > nil GT 0008 K004\nsnap 3 ins 0011",
+    );
+    let guards = |buf: &IrBuf| -> Vec<_> {
+        buf.inst_refs()
+            .filter(|&r| buf.op(r) == IrOp::GT)
+            .collect()
+    };
+    let plain = load(&text);
+    let [varying, invariant] = guards(&plain)[..] else {
+        panic!("two GT guards\n{text}");
+    };
+    // `n > i` is tested in every iteration: the loop is refused and the buffer left alone.
+    let mut buf = load(&text);
+    assert_eq!(
+        optimize_watching(&mut buf, &mut Opt::new(), &[invariant, varying]),
+        Err(LoopError::Speculation)
+    );
+    assert_eq!(dump(&buf), dump(&plain));
+    // `n > 1` stays in the pre-roll.
+    let mut buf = load(&text);
+    assert_eq!(optimize_watching(&mut buf, &mut Opt::new(), &[invariant]), Ok(()));
+    let out = dump(&buf);
+    let body = &out[out.find("LOOP").expect("LOOP")..];
+    // (The loop test's copy is canonicalised to `LT i n`.)
+    assert!(body.contains(" LT ") && !body.contains(" GT "), "{out}");
 }
 
 #[test]

@@ -67,7 +67,9 @@ use vm::state::{JIT_DUMP_IR, JIT_DUMP_TRACE};
 
 use crate::engine::{Engine, Knobs, Options, TraceCompiler, TraceStart};
 use crate::ir::ops::{SLOAD_PARENT, SLOAD_TYPECHECK, XLOAD_VALUE, XLOAD_WIDTH};
-use crate::ir::{Field, FrameData, IrBuf, IrOp, IrRef, IrType, SNAP_SYNC, SnapEntry, dump, verify};
+use crate::ir::{
+    Field, FrameData, IrBuf, IrIns, IrOp, IrRef, IrType, SNAP_SYNC, SnapEntry, dump, verify,
+};
 use crate::opt::loop_::{self, LoopError};
 use crate::opt::mem::Mem;
 use crate::opt::{Folded, Opt};
@@ -286,6 +288,13 @@ pub trait Backend {
 /// The count is per loop: a short inner loop entered again in each iteration of the loop
 /// around it gets the full count; the trace's length bounds the total.
 pub const LOOP_UNROLL: u32 = 15;
+
+/// Most identity guards a recording emits to forward loads ([`Recorder::tell_apart`]).
+pub const IDENTITY_GUARDS: usize = 128;
+
+/// The abort of a loop whose identity guards ([`Recorder::tell_apart`]) are not loop
+/// invariant: the engine records it without them at its next trip.
+pub const VARYING_IDENTITY: &str = "identity guard varies in the loop";
 
 /// `FrameData` flag bit 15 (jit-ir.md §5.2) marking an inlined `CONT` frame.
 ///
@@ -594,6 +603,15 @@ pub struct Recorder {
     /// The fresh object the last loop-frame producer left in a register, for a consumer that
     /// fuses with it ([`Self::take_fresh`]).
     fresh: Option<Fresh>,
+    /// The address of the object each heap ref read from a frame slot held when the recording
+    /// read it ([`Self::get`]): what tells two object refs apart for the identity guards of
+    /// [`Self::tell_apart`].
+    objects: Vec<(IrRef, IrIns, usize)>,
+    /// The identity guards [`Self::tell_apart`] has emitted.
+    identity_guards: Vec<IrRef>,
+    /// The instruction being recorded has emitted a store or a call that may store: a guard
+    /// emitted now would exit to the instruction's start with that effect done.
+    stored: bool,
     /// A guarded string producer whose only consumer may be builtin `len`.
     split_count: Option<split_count::Candidate>,
     /// The group the instruction being recorded joined ([`Self::fuse_previous`]): its own
@@ -816,6 +834,9 @@ impl Recorder {
             insn_start: IrRef::FIRST,
             insn_slots: Vec::new(),
             fresh: None,
+            objects: Vec::new(),
+            identity_guards: Vec::new(),
+            stored: false,
             inner_group: None,
             split_count: None,
             fused: None,
@@ -1281,6 +1302,15 @@ impl Recorder {
         } else if t.is_guard() {
             self.snap()?;
         }
+        if matches!(op, IrOp::ILOAD | IrOp::ALOAD) {
+            self.tell_apart(IrIns::new(op, t, op1, op2))?;
+        }
+        if matches!(
+            op,
+            IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE | IrOp::CALLS | IrOp::CALLG
+        ) {
+            self.stored = true;
+        }
         if matches!(op, IrOp::CALLG | IrOp::CALLS) && !self.dependencies.is_empty() {
             // Code the call runs may change what the trace depends on.
             self.deps_stale = true;
@@ -1323,6 +1353,56 @@ impl Recorder {
     /// As [`Self::emit`].
     pub fn guard(&mut self, op: IrOp, a: IrRef, b: IrRef) -> RecResult<()> {
         self.emit(op, IrType::NIL.guarded(), a.0, b.0).map(drop)
+    }
+
+    /// Guards apart the objects that keep the load `load` (about to be emitted) from being
+    /// forwarded (`opt::mem::alias_blockers`): when a store to the same slot of another
+    /// object ref lies between the load and an earlier access to its location, and the
+    /// recording saw both refs hold different objects, a guard `NE a b` per such pair lets
+    /// the memory optimiser forward the load. In a loop over fixed objects the guards are
+    /// loop invariant, and the loads become loop-carried values. An exit of such a guard
+    /// (the two refs are one object this time) re-executes the instruction.
+    ///
+    /// Only a root loop speculates so ([`TraceStart::apart`]), and only on objects that stay
+    /// the same over its iterations: [`Self::close`] gives the recording up
+    /// ([`VARYING_IDENTITY`]) when such a guard is not loop invariant, and the loop is recorded
+    /// without them from then on (a linked list's nodes are two objects in one iteration and
+    /// one in the next: the guard would exit over and over).
+    ///
+    /// Nothing is guarded when a pair is not known to differ, after a store of the
+    /// instruction being recorded, or past [`IDENTITY_GUARDS`] guards in the trace.
+    fn tell_apart(&mut self, load: IrIns) -> RecResult<()> {
+        if !self.start.apart
+            || self.stored
+            || self.identity_guards.len() >= IDENTITY_GUARDS
+            || self.objects.len() < 2
+        {
+            return Ok(());
+        }
+        let pairs = crate::opt::mem::alias_blockers(&self.ir, crate::helpers::table(), load);
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        // (A ref noted before a rollback may name another instruction now: only a note of
+        // the instruction the ref still is counts.)
+        let address = |r: IrRef| {
+            let now = self.ir.ins(r);
+            self.objects.iter().rev().find_map(|&(object, ins, address)| {
+                (object == r && (ins.o, ins.t, ins.op1, ins.op2) == (now.o, now.t, now.op1, now.op2))
+                    .then_some(address)
+            })
+        };
+        let differ = pairs
+            .iter()
+            .all(|&(a, b)| matches!((address(a), address(b)), (Some(x), Some(y)) if x != y));
+        if !differ {
+            return Ok(());
+        }
+        for (a, b) in pairs {
+            let guard = self.emit(IrOp::NE, IrType::NIL.guarded(), a.0, b.0)?;
+            self.identity_guards.push(guard);
+        }
+        Ok(())
     }
 
     /// Takes the instruction's snapshot (the state before it) unless already taken.
@@ -1454,6 +1534,19 @@ impl Recorder {
     /// # Errors
     /// As [`Self::emit`].
     pub fn get(&mut self, slot: usize) -> RecResult<IrRef> {
+        let r = self.typed_slot(slot)?;
+        let value = self.value(slot);
+        if value.is_heap() && !r.is_const() && self.ir.ty(r).is_heap() {
+            let noted = (r, self.ir.ins(r), value.addr());
+            if self.objects.last() != Some(&noted) {
+                self.objects.push(noted);
+            }
+        }
+        Ok(r)
+    }
+
+    /// [`Self::get`] without the note of the object read.
+    fn typed_slot(&mut self, slot: usize) -> RecResult<IrRef> {
         let value = self.value(slot);
         let index = self.baseslot + slot;
         let existing = self.slots.get(index).copied().unwrap_or_default();
@@ -3041,6 +3134,7 @@ impl Recorder {
         }
         self.pc = offset;
         self.needsnap = true;
+        self.stored = false;
         self.pending = Pending::Done;
         self.generic = false;
         self.scratch = Scratch::EMPTY;
@@ -3294,6 +3388,7 @@ impl Recorder {
         self.slots.clone_from(&self.insn_slots);
         self.pc = insn.pc;
         self.needsnap = true;
+        self.stored = false;
         self.pending = Pending::Done;
         self.generic = false;
         self.scratch = Scratch::EMPTY;
@@ -4018,6 +4113,7 @@ impl Recorder {
         self.slots.clone_from(&self.insn_slots);
         self.pc = insn.pc;
         self.needsnap = true;
+        self.stored = false;
         self.pending = Pending::Done;
         self.generic = false;
         self.scratch = Scratch::EMPTY;
@@ -4820,12 +4916,23 @@ impl Recorder {
             && !self.knobs.nosink
             && !vm::tracemalloc::is_tracing()
             && format_length::specialize(&mut self.ir)?;
-        match loop_::optimize(&mut self.ir, &mut self.opt) {
+        // (A ref a rollback dropped may name another instruction now: watching it too only
+        // gives the speculation up sooner.)
+        let nins = self.ir.nins();
+        let watch: Vec<IrRef> = self
+            .identity_guards
+            .iter()
+            .copied()
+            .filter(|&r| r < nins && self.ir.op(r) == IrOp::NE && self.ir.ins(r).t.is_guard())
+            .collect();
+        match loop_::optimize_watching(&mut self.ir, &mut self.opt, &watch) {
             Ok(()) => {
                 self.body_snap = loop_snap;
                 self.link = Link::Loop;
             }
             Err(LoopError::Full) => return Err(Abort("trace too long")),
+            // Without a loop every guard runs in every iteration.
+            Err(_) if !watch.is_empty() => return Err(Abort(VARYING_IDENTITY)),
             Err(error) => {
                 if self.callg_ops.is_some() {
                     // (`--jit-dump=trace`: why the trace stays one plain iteration.)

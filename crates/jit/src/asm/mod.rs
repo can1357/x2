@@ -74,6 +74,8 @@ pub enum AsmError {
     McodeFull,
     /// More spill slots than the spill area holds (`SPILLOV`).
     SpillOverflow,
+    /// Two live values in one spill slot: the allocator's own check failed.
+    SpillOverlap,
     /// A branch inside the trace or to its exit stubs is out of range.
     BranchRange,
     /// An instruction the backend does not assemble (`NYIIR`).
@@ -93,6 +95,7 @@ impl AsmError {
         match self {
             Self::McodeFull => "machine-code area full",
             Self::SpillOverflow => "too many spill slots",
+            Self::SpillOverlap => "spill slots overlap",
             Self::BranchRange => "branch out of range",
             Self::Unsupported(_) => "instruction not assembled yet",
             Self::PhiTooComplex => "PHI shuffling too complex",
@@ -336,6 +339,17 @@ pub struct Asm<'a, B: Backend> {
     pub(crate) hints: Vec<Reg>,
     /// The next unused spill slot.
     pub(crate) next_spill: u16,
+    /// By ref: the last instruction that uses its value, which is where the backward pass
+    /// first gave it a register or a spill slot (0: not met yet).
+    pub(crate) last_use: Vec<u16>,
+    /// Spill slots whose value's definition the pass has gone past, each with its floor: the
+    /// lowest instruction at or after which the slot is known to hold nothing live (the
+    /// definition, lowered by every clearing before a call since). A value whose last use is
+    /// below the floor may take the slot ([`Self::spill_slot`]).
+    pub(crate) free_spills: Vec<(u8, u16)>,
+    /// Every clearing of a spill slot before a call: the slot and the call's instruction
+    /// ([`Self::check_spills`]).
+    pub(crate) cleared_spills: Vec<(u8, u16)>,
     /// Registers allocations must not take (argument registers of a call still to be set).
     pub(crate) excluded: RegSet,
     /// The instruction being assembled.
@@ -552,6 +566,9 @@ pub fn assemble<B: Backend>(
         phireg: [IrRef(0); 64],
         hints: vec![RID_NONE; 0x1_0000],
         next_spill: 1,
+        last_use: vec![0; 0x1_0000],
+        free_spills: Vec::new(),
+        cleared_spills: Vec::new(),
         excluded: RegSet::EMPTY,
         curins: orignins,
         orignins,
@@ -651,6 +668,7 @@ impl<B: Backend> Asm<'_, B> {
                 IrOp::NOP | IrOp::CARG | IrOp::RENAME => {}
                 _ => B::ins(self, r)?,
             }
+            self.release_spill(r);
             if let Some(marks) = &mut self.marks {
                 let pos = self.be.pos();
                 if marks.ins.last().map_or(marks.tail, |&(_, last)| last) != pos {
@@ -666,11 +684,49 @@ impl<B: Backend> Asm<'_, B> {
         self.clear_parent_spills();
         B::head(self)?;
         self.phi_fixup()?;
+        self.check_spills()?;
         if self.free != B::GPR.union(B::FPR) {
             return Err(AsmError::BadAllocation);
         }
         if self.be.near_limit() {
             return Err(AsmError::McodeFull);
+        }
+        Ok(())
+    }
+
+    /// Refuses the allocation unless every spill slot holds one live value at a time: no two
+    /// values that share a slot are alive together (from a definition to the value's last
+    /// use, `last_use`), and no slot was cleared before a call inside its value's life. What
+    /// recycling slots must keep true ([`Self::spill_slot`]); a trace that broke it would
+    /// restore wrong values at its exits, so it is not installed.
+    fn check_spills(&self) -> Result<(), AsmError> {
+        // `(slot, definition, last use)` of every spilled value. A `PHI` shares its slot
+        // with its right operand, which stands for both.
+        let mut lives: Vec<(u8, u16, u16)> = self
+            .ir
+            .inst_refs()
+            .filter(|r| *r < self.orignins)
+            .filter_map(|r| {
+                let ins = self.ir.ins(r);
+                let slot = ins.s();
+                (slot != 0 && !matches!(ins.op(), IrOp::PHI | IrOp::RENAME)).then(|| {
+                    let last = self.last_use[usize::from(r.0)].max(r.0);
+                    (slot, r.0, last)
+                })
+            })
+            .collect();
+        lives.sort_unstable();
+        let overlap = lives
+            .windows(2)
+            .any(|pair| pair[0].0 == pair[1].0 && pair[1].1 <= pair[0].2);
+        let cleared = self.cleared_spills.iter().any(|&(slot, at)| {
+            lives
+                .iter()
+                .any(|&(owned, def, last)| owned == slot && def < at && at <= last)
+        });
+        if overlap || cleared {
+            debug_assert!(false, "spill slots overlap: {lives:?}");
+            return Err(AsmError::SpillOverlap);
         }
         Ok(())
     }
@@ -881,6 +937,16 @@ impl<B: Backend> Asm<'_, B> {
             .filter_map(|slot| u8::try_from(slot).ok())
             .filter(|slot| !open[usize::from(*slot)])
             .collect();
+        // A free slot cleared here holds nothing live from this call on: a value that lives
+        // across the call may not take it any more.
+        let here = self.curins.0;
+        for (slot, floor) in &mut self.free_spills {
+            if slots.contains(slot) {
+                *floor = (*floor).min(here);
+            }
+        }
+        self.cleared_spills
+            .extend(slots.iter().map(|&slot| (slot, here)));
         if !regs.is_empty() || !slots.is_empty() {
             B::clear_roots(self, regs, &slots);
         }

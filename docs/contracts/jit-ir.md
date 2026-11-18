@@ -37,7 +37,12 @@ entry bytes `JLOOP = 0xe0`, `JENTER = 0xe1`.
   a register (§7.1), `0x80` no register (`RID_NONE`), `0x81` sunk store/allocation
   (`RID_SINK`), `0x82` sunk allocation materialised by exits (`RID_SUNK`); `s` is `0` for no
   spill slot or `1..=255`, the slot at `sp + 8*s` (sp = the trace's spill base, §7.3) (slot 0 is the exit stubs'
-  scratch word, §7.3).
+  scratch word, §7.3). Two values share a slot only when their lifetimes (definition to last
+  use, a snapshot's use included) are disjoint: the backward allocator hands a value a slot
+  freed at the definition of a later value only when that later definition comes after the
+  value's last use (`Asm::recycled_spill`); a `PHI`, a constant, a loop invariant used in the
+  body and an inherited `SLOAD` never give their slot up. `Asm::check_spills` verifies the
+  disjointness of every assembled trace (`AsmError::SpillOverlap`).
 - **Register mode.** `IrBuf::sink_tags` (set by the sink pass after it rewrote every `prev` to a
   register word, `RID_SINK` or `RID_NONE`) and `IrBuf::assembled` (set by the assembler when it
   starts; RENAMEs are appended at the end) put the buffer in register mode
@@ -1471,8 +1476,8 @@ runs (a side trace stores its parent exit's values) and PHIs spilled before the 
 registers and spill slots are in the IR (`assembled = true`), `RENAME`s appended after the
 trace's instructions. Exit locations follow §5.3 (rename, else spill, else register); a
 snapshot covering an `ERRCHK` has exit kind `Raise`, a `SNAP_SYNC` one `Sync`. A snapshot no exit leaves through (it covers no assembled guard and is not the tail of a trace without `LOOP`) is never allocated, so its runtime snapshot carries no value entries. Errors
-(`AsmError`): `McodeFull`, `SpillOverflow`, `BranchRange`, `Unsupported(op)`, `PhiTooComplex`,
-`BadIr`, `BadAllocation`; `reason()` gives the abort text.
+(`AsmError`): `McodeFull`, `SpillOverflow`, `SpillOverlap`, `BranchRange`, `Unsupported(op)`,
+`PhiTooComplex`, `BadIr`, `BadAllocation`; `reason()` gives the abort text.
 
 The allocator is LuaJIT's `ra_*` on `Asm`: `alloc1`/`alloc_ref` (hint, unmodified register for
 invariants, callee-saved otherwise, else `evict` of the lowest ref, preferring weak ones), `dest`
@@ -1743,7 +1748,15 @@ address) may alias everything; an `Item` of an unknown base may alias any raw ad
 **Identity guards.** For two references that are neither allocations nor different constants
 (`obj_alias` would say `May`), a guard `NE a b` (either operand order) with `a, b < g < at`
 proves them different at `at`; `barrier_needed` uses the same fact for an `OBAR` appended at
-`at` (a heap store into one generator's image needs no barrier on another). Obligations:
+`at` (a heap store into one generator's image needs no barrier on another). The recorder
+emits such guards on speculation (`Recorder::tell_apart`): before an `ILOAD`/`ALOAD`,
+`opt::mem::alias_blockers` names the pairs of object refs (the load's object and the object of
+a store in between to the same inline slot, field or kind of item array) that keep the load
+from being forwarded from an earlier access; when the recording saw every pair hold two
+different objects (the addresses noted as `Recorder::get` read the refs from frame slots), it
+guards each pair, at most `IDENTITY_GUARDS` per trace and never after a store of the
+instruction being recorded (the guard exits to the instruction's start). A failed guard (the
+refs name one object this time) re-executes the instruction in the interpreter. Obligations:
 
 - *Representation.* The verifier requires both operands of `EQ`/`NE` to have one type. For the
   heap kinds the register holds the object's address; for `val` the boxed bits, and an

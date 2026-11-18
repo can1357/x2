@@ -609,6 +609,70 @@ fn identity_guards_separate_objects_after_them() {
 }
 
 #[test]
+fn blockers_name_the_objects_an_identity_guard_would_separate() {
+    let mut t = T::new();
+    let (a, b, c) = (t.slot_obj(0), t.slot_obj(1), t.slot_obj(2));
+    let (five, six) = (t.kint(5), t.kint(6));
+    let slot = |t: &mut T, obj: IrRef, index: u16| t.emit(IrOp::IREF, IrType::PTR, obj, index);
+    let (a0, b0, c0, b1) = (slot(&mut t, a, 0), slot(&mut t, b, 0), slot(&mut t, c, 0), slot(&mut t, b, 1));
+    let load = IrIns::new(IrOp::ILOAD, IrType::INT.guarded(), a0.0, 0);
+    // No earlier access: nothing to forward from, nothing to guard.
+    assert!(alias_blockers(&t.buf, &CALLS, load).is_empty());
+    t.store(IrOp::ISTORE, a0, five);
+    // Forwards as it is.
+    assert!(alias_blockers(&t.buf, &CALLS, load).is_empty());
+    assert_eq!(t.load(IrOp::ILOAD, IrType::INT.guarded(), a0, 0), Some(five));
+    // Stores to the same slot of two other objects and to another slot of one of them: the
+    // first two block the load, each by one pair.
+    t.store(IrOp::ISTORE, b0, six);
+    t.store(IrOp::ISTORE, b1, six);
+    t.store(IrOp::ISTORE, c0, six);
+    t.store(IrOp::ISTORE, b0, five);
+    assert_eq!(t.load(IrOp::ILOAD, IrType::INT.guarded(), a0, 0), None);
+    assert_eq!(alias_blockers(&t.buf, &CALLS, load), [(a, b), (a, c)]);
+    // One guard is not enough; both are.
+    t.emit(IrOp::NE, IrType::NIL.guarded(), a, b.0);
+    assert_eq!(alias_blockers(&t.buf, &CALLS, load), [(a, c)]);
+    assert_eq!(t.load(IrOp::ILOAD, IrType::INT.guarded(), a0, 0), None);
+    t.emit(IrOp::NE, IrType::NIL.guarded(), c, a.0);
+    assert!(alias_blockers(&t.buf, &CALLS, load).is_empty());
+    assert_eq!(t.load(IrOp::ILOAD, IrType::INT.guarded(), a0, 0), Some(five));
+    // A call that may store ends it: no guard helps.
+    let arg = t.ki64(0);
+    t.call(IrOp::CALLS, IrType::NIL, arg, 0);
+    t.store(IrOp::ISTORE, b0, six);
+    assert!(alias_blockers(&t.buf, &CALLS, load).is_empty());
+}
+
+#[test]
+fn blockers_of_list_items_are_the_lists() {
+    let mut t = T::new();
+    let list = |t: &mut T, slot: u16| {
+        t.emit(IrOp::SLOAD, IrType::LIST.guarded(), IrRef(slot), SLOAD_TYPECHECK)
+    };
+    let (x, y) = (list(&mut t, 0), list(&mut t, 1));
+    let k0 = t.ki64(0);
+    let item = |t: &mut T, owner: IrRef| {
+        let items = t.emit(IrOp::FLOAD, IrType::PTR, owner, Field::ListItems as u16);
+        t.emit(IrOp::AREF, IrType::PTR, items, k0.0)
+    };
+    let (x0, y0) = (item(&mut t, x), item(&mut t, y));
+    let five = t.kint(5);
+    let boxed = t.emit(IrOp::BOX, IrType::VAL, five, 0);
+    t.store(IrOp::ASTORE, x0, boxed);
+    t.store(IrOp::ASTORE, y0, boxed);
+    let load = IrIns::new(IrOp::ALOAD, IrType::VAL, x0.0, 0);
+    assert_eq!(alias_blockers(&t.buf, &CALLS, load), [(x, y)]);
+    // The same value was stored, so the load forwards anyway; another value needs the guard.
+    let six = t.kint(6);
+    let other = t.emit(IrOp::BOX, IrType::VAL, six, 0);
+    t.store(IrOp::ASTORE, y0, other);
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, x0, 0), None);
+    t.emit(IrOp::NE, IrType::NIL.guarded(), x, y.0);
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, x0, 0), Some(boxed));
+}
+
+#[test]
 fn objects_of_differently_guarded_classes_are_distinct() {
     let mut t = T::new();
     let guard_version = |t: &mut T, obj: IrRef, version: u32| {

@@ -733,6 +733,78 @@ fn phi_swap_cycles_are_shuffled() {
     check(&text, &[int(1), int(1), int(0), int(1000)]);
 }
 
+/// `rounds` rounds over four loaded values: each makes nine partial sums (one through the
+/// `add` helper, so the round's values live across a call), all of them in the snapshot of
+/// the round's guard `sum < slot 0`, and dead after it but for the last, which the next round
+/// starts from. Far more spilled values than registers, a few alive at a time.
+fn rounds_trace(rounds: usize) -> String {
+    let mut text = String::from(PRELUDE);
+    text.push_str("0000 ptr BASE #0 #0\n0001 ptr TH\n");
+    text.push_str("snap 0 ins 0002 pc 0 top 16 depth 0 flags 0 count 0 mcofs 0 [ ]\n");
+    for slot in 0..4 {
+        let _ = writeln!(text, "{:04} > int SLOAD #{slot} #0x1", 2 + slot);
+    }
+    let mut next = 6;
+    let mut carried = 3; // slot 1's load
+    for round in 0..rounds {
+        let first = next;
+        let _ = writeln!(text, "{next:04} int ADD {carried:04} 0004");
+        let _ = writeln!(text, "{:04} nil CARG {:04} 0005", next + 1, next);
+        let _ = writeln!(text, "{:04} int CALLN {:04} call:0", next + 2, next + 1);
+        for k in 0..7 {
+            let _ = writeln!(
+                text,
+                "{:04} int ADD {:04} {:04}",
+                next + 3 + k,
+                next + 2 + k,
+                3 + k % 3
+            );
+        }
+        let last = next + 9;
+        let mut entries = String::new();
+        let _ = write!(entries, "4:{first:04} ");
+        for k in 0..8 {
+            let _ = write!(entries, "{}:{:04} ", 5 + k, first + 2 + k);
+        }
+        let _ = writeln!(
+            text,
+            "snap {} ins {:04} pc {} top 16 depth 0 flags 0 count 0 mcofs 0 [ {entries}]",
+            round + 1,
+            last + 1,
+            round + 1
+        );
+        let _ = writeln!(text, "{:04} > nil LT {last:04} 0002", last + 1);
+        carried = last;
+        next = last + 2;
+    }
+    let _ = writeln!(
+        text,
+        "snap {} ins {next:04} pc {} top 16 depth 0 flags 0 count 0 mcofs 0 [ 4:{carried:04} ]",
+        rounds + 1,
+        rounds + 1
+    );
+    text
+}
+
+#[test]
+fn spill_slots_are_recycled_once_their_values_are_dead() {
+    let rounds = 40;
+    let text = rounds_trace(rounds);
+    // Every guard passes: the trace leaves through its last snapshot.
+    let pass = [int(1 << 40), int(1), int(2), int(3)];
+    let (ir, code) = check(&text, &pass);
+    let spilled = ir.inst_refs().filter(|r| ir.ins(*r).s() != 0).count();
+    let slots = ir.inst_refs().map(|r| ir.ins(r).s()).max().unwrap_or(0);
+    assert!(spilled > 255, "{spilled} spilled values would not fit without recycling");
+    assert!(slots < 40, "{slots} slots for {spilled} spilled values");
+    assert_eq!(count(&code, |ins| matches!(ins, M::Call(ADD_ADDR))), rounds);
+    // A guard fails in the first round, in a middle one and in the last: each exit reads
+    // its round's sums from slots other rounds used before and after.
+    for limit in [0, 20, 300, 900] {
+        check(&text, &[int(limit), int(1), int(2), int(3)]);
+    }
+}
+
 const CALL_TRACE: &str = "
 0000 ptr BASE #0 #0
 0001 ptr TH
