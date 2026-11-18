@@ -48,6 +48,8 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
         }
     }
     let socket = object::install(vm)?;
+    // CPython creates `_socket.socket` with `PyType_FromSpec`: a (GC-tracked) heap type.
+    socket.native_heap.set(true);
     let module = crate::module::new(vm, "_socket")?;
     let doc = string::from_str(&mut vm.rt, MODULE_DOC)?;
     crate::module::add(vm, module, "__doc__", doc)?;

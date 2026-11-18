@@ -13,7 +13,7 @@ use objects::{Gc, call, dict, intern, string};
 // process-wide default timeout: serialize every VM's lifetime.
 static PROCESS: Mutex<()> = Mutex::new(());
 
-// Budget by design: six serialized Match/non-reentry interpreters. One small
+// Budget by design: seven serialized Match/non-reentry interpreters. One small
 // native-only program stresses GC; the stdlib (`socket.py`, `selectors`, `asyncio`)
 // programs run without stress on one driver.
 fn execute(source: &str) {
@@ -176,6 +176,25 @@ assert a.fileno() == -1
 a.close()
 ",
         support::config(vm::Driver::Match, false, true),
+    );
+}
+
+#[test]
+fn socket_class_is_a_tracked_immutable_heap_type() {
+    // CPython creates `_socket.socket` with `PyType_FromSpec` (`test_socket_type`).
+    execute(
+        r#"
+import _socket, gc
+assert gc.is_tracked(_socket.socket)
+assert _socket.socket.__flags__ & (1 << 9)
+assert not gc.is_tracked(int)
+try:
+    _socket.socket.foo = 1
+except TypeError as error:
+    assert str(error) == "cannot set 'foo' attribute of immutable type '_socket.socket'"
+else:
+    raise AssertionError('set an attribute of _socket.socket')
+"#,
     );
 }
 
