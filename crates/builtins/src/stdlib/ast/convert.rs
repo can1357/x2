@@ -359,7 +359,12 @@ impl ToValue for ConstId {
             Constant::Bool(value) => Ok(Value::from_bool(value)),
             Constant::Ellipsis => Ok(Value::ELLIPSIS),
             Constant::Int(IntLiteral::Small(value)) => int::from_i128(rt, i128::from(value)),
-            Constant::Int(value) => int::from_str_radix(rt, &value.to_string(), 10),
+            // From the limbs: a decimal round trip would be checked against
+            // `sys.set_int_max_str_digits()`, which a binary or hex literal is not.
+            Constant::Int(IntLiteral::Big(limbs)) => int::from_big(
+                rt,
+                num_bigint::BigInt::from_slice(num_bigint::Sign::Plus, limbs),
+            ),
             Constant::Float(value) => Ok(Value::from_f64(value)),
             Constant::Complex(imag) => objects::complex::new(rt, 0.0, imag),
             Constant::Str(value) => {
