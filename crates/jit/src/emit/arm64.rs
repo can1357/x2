@@ -26,6 +26,8 @@
 //! A full buffer is sticky: once a word does not fit nothing more is written and
 //! [`Emitter::finish`] reports [`EmitError::Full`].
 
+use crate::target::arm64::Cssc;
+
 /// A general-purpose register operand: `x0`-`x30`, the stack pointer or the zero register.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Gpr(u8);
@@ -1092,6 +1094,10 @@ pub enum DataReg {
     Asr,
     /// `ror` by register (`rorv`).
     Ror,
+    /// `smin`: signed minimum (FEAT_CSSC).
+    Smin(Cssc),
+    /// `smax`: signed maximum (FEAT_CSSC).
+    Smax(Cssc),
 }
 
 /// `op rd, rn, rm`.
@@ -1103,6 +1109,8 @@ pub const fn data_reg(op: DataReg, w: Width, rd: Gpr, rn: Gpr, rm: Gpr) -> Resul
         DataReg::Lsr => 0x9,
         DataReg::Asr => 0xa,
         DataReg::Ror => 0xb,
+        DataReg::Smin(_) => 0x1a,
+        DataReg::Smax(_) => 0x18,
     };
     let rd = tri!(rz(rd));
     let rn = tri!(rz(rn));

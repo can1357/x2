@@ -841,6 +841,33 @@ fn int_operations_follow_python() {
     }
 }
 
+#[test]
+fn raw_variable_shifts_mask_counts_modulo_64() {
+    let mut machine = Machine::new();
+    for op in ["BSHL", "BSHR", "BSAR"] {
+        // Retain the low bits so even a logical right shift of a negative input can
+        // always be observed as a small int in the exit snapshot.
+        let text = format!(
+            "{PRELUDE}k K004 i64 KI64 65535
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 i64 CONV 0002 int.i64
+0005 i64 CONV 0003 int.i64
+0006 i64 {op} 0004 0005
+0007 i64 BAND 0006 K004
+0008 > int CONV 0007 i64.int
+snap 1 ins 0009 pc 1 top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0008 ]
+"
+        );
+        for count in [-1, 0, 1, 63, 64, 65] {
+            assert_eq!(check(&mut machine, &text, &[int(-37), int(count)]), 1);
+        }
+    }
+}
+
 /// Wide (`i64`) arithmetic (jit-ir.md §2.1): products, floor division, modulo and Python
 /// shifts on raw 64-bit values, each guarded, narrowed back to ints for the final snapshot.
 const WIDE_OPS: &str = "k K004 i64 KI64 3

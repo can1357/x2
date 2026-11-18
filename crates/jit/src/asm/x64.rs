@@ -50,8 +50,8 @@ use crate::asm::{
     has_reg,
 };
 use crate::emit::x64::{
-    Alu, Cond, EmitError, Emitter, Ext, Fixup, Gpr, Mem, PdOp, Round, Scale, Shift, SseOp, Width,
-    Xmm,
+    Alu, Cond, EmitError, Emitter, Ext, Fixup, Gpr, Mem, PdOp, Round, Scale, Shift, ShiftX, SseOp,
+    Width, Xmm,
 };
 use crate::ir::ops::{
     FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, SLOAD_TYPECHECK, UNBOX_INTS, XLOAD_VALUE,
@@ -60,7 +60,7 @@ use crate::ir::ops::{
 use crate::ir::types::box_bits;
 use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType};
 use crate::record::FRAME_CONT;
-use crate::target::x64::{self as target, CpuFeatures, Fma, Sse41};
+use crate::target::x64::{self as target, Bmi1, Bmi2, CpuFeatures, Fma, Sse41};
 
 /// The scratch GPR.
 const TMP: Gpr = Gpr::R11;
@@ -135,6 +135,10 @@ pub struct X64<'a> {
     sse41: Option<Sse41>,
     /// FMA3, when the CPU has it.
     fma: Option<Fma>,
+    /// BMI1 for the inline allocation bitmap.
+    bmi1: Option<Bmi1>,
+    /// BMI2 for variable raw shifts.
+    bmi2: Option<Bmi2>,
     /// Buffer offset of the next free undo island entry ([`ISLAND_ENTRY`] bytes each).
     island: usize,
     /// Buffer offset of the end of the undo island.
@@ -194,6 +198,8 @@ impl<'a> X64<'a> {
             self_link: None,
             sse41: features.sse41(),
             fma: features.fma3(),
+            bmi1: features.bmi1(),
+            bmi2: features.bmi2(),
             island: 0,
             island_end: 0,
         }
@@ -1542,14 +1548,11 @@ fn div_pair(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     cx.left(dst, n1)
 }
 
-/// `FHI p`: the high lane of the paired operation right before it, whose register still
-/// holds both lanes. A full copy and `unpckhpd`, not `movhlps`: that one merges into the
-/// destination, whose last value (some other pair's result) the new one would then wait for.
+/// `FHI p`: duplicate the high double (dwords 2, 3) without reading the old destination.
 fn pair_high(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let dst = cx.dest(r, FPRS)?;
     let pair = cx.alloc1(ins.ref1(), FPRS.without(dst))?;
-    cx.be.e.pd_rr(PdOp::Unpckh, xmm(dst), xmm(dst));
-    cx.be.e.movaps_rr(xmm(dst), xmm(pair));
+    cx.be.e.pshufd_rr(xmm(dst), xmm(pair), 0xee);
     Ok(())
 }
 
@@ -1713,10 +1716,10 @@ fn clamped_shift_regs(cx: &mut Cx<'_, '_>, r: IrRef, count: IrRef) -> Result<(Re
 
 /// Raw shifts by `b & 63`.
 fn raw_shift(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
-    let op = match ins.op() {
-        IrOp::BSHL => Shift::Shl,
-        IrOp::BSHR => Shift::Shr,
-        _ => Shift::Sar,
+    let (op, opx) = match ins.op() {
+        IrOp::BSHL => (Shift::Shl, ShiftX::Shl),
+        IrOp::BSHR => (Shift::Shr, ShiftX::Shr),
+        _ => (Shift::Sar, ShiftX::Sar),
     };
     if let Some(k) = konst(cx.ir, ins.ref2()) {
         let dst = cx.dest(r, GPRS)?;
@@ -1725,6 +1728,15 @@ fn raw_shift(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> 
             cx.be.e.shift_ri(op, Width::W64, gpr(dst), count);
         }
         return cx.left(dst, ins.ref1());
+    }
+    if let Some(bmi2) = cx.be.bmi2 {
+        let dst = cx.dest(r, GPRS)?;
+        let value = hint_alloc(cx, ins.ref1(), dst, GPRS)?;
+        let count = cx.alloc1(ins.ref2(), GPRS.without(value))?;
+        cx.be
+            .e
+            .shiftx_rrr(bmi2, opx, Width::W64, gpr(dst), gpr(value), gpr(count));
+        return Ok(());
     }
     let (dst, right) = shift_regs(cx, r, ins.ref2())?;
     cx.be.e.shift_cl(op, Width::W64, gpr(dst));
@@ -2696,8 +2708,12 @@ fn inline_alloc(
         Mem::base(cursor, gc::Cursor::FREE_OFFSET as i32),
         TMP,
     );
-    e.alu_rr(Alu::And, Width::W64, TMP, word);
-    e.lea(Width::W64, word, Mem::base(TMP, -1));
+    if let Some(bmi1) = cx.be.bmi1 {
+        e.blsr(bmi1, Width::W64, TMP, TMP);
+    } else {
+        e.alu_rr(Alu::And, Width::W64, TMP, word);
+        e.lea(Width::W64, word, Mem::base(TMP, -1));
+    }
     e.jcc(Cond::E, slow).map_err(asm_error)?;
     // BSF sets ZF for an empty bitmap; its undefined destination is dead on the slow path.
     e.bsf(Width::W64, Gpr::RCX, TMP);

@@ -11,7 +11,9 @@
 //! Scope: 64-bit mode only, the System V register file (16 GPRs, 16 XMM registers), integer
 //! operations in 32- and 64-bit sizes (plus the 8/16-bit loads and stores the backend needs),
 //! SSE2 scalar double arithmetic, and SSE4.1 `roundsd` behind the [`Sse41`] capability token.
-//! There is no x87, and of VEX/AVX only `vfmsub231sd` behind the [`Fma`] capability token. Operands follow Intel order: destination first.
+//! VEX register forms are `vfmsub231sd`, `blsr` and variable integer shifts, behind the
+//! [`Fma`], [`Bmi1`] and [`Bmi2`] capabilities respectively. There is no x87. Operands
+//! follow Intel order: destination first.
 //!
 //! Encoding choices match the system assembler (`clang -masm=intel`), so the golden tests can
 //! compare bytes exactly: register-register ALU forms use the `r/m, r` opcode (`01 /r`, `89 /r`,
@@ -24,7 +26,7 @@
 //! [`Emitter::finish`] reports [`EmitError::Full`]. Branch range problems are reported by the
 //! branch methods themselves.
 
-use crate::target::x64::{Fma, Sse41};
+use crate::target::x64::{Bmi1, Bmi2, Fma, Sse41};
 
 /// A general-purpose register, numbered by its hardware encoding.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -498,6 +500,17 @@ pub enum Shift {
     Shr = 5,
     /// `sar` (arithmetic).
     Sar = 7,
+}
+
+/// Three-operand BMI2 variable shifts (`VEX.0F38 F7 /r`, distinguished by VEX.pp).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ShiftX {
+    /// `shlx` (left).
+    Shl = 1,
+    /// `sarx` (arithmetic right).
+    Sar = 2,
+    /// `shrx` (logical right).
+    Shr = 3,
 }
 
 /// A scalar-double SSE2 arithmetic operation (`F2 0F op`).
@@ -1282,6 +1295,37 @@ impl<'a> Emitter<'a> {
         self.rm_op(0, w.rex_w(), false, &[0xd3], op as u8, Rm::Reg(reg.0));
     }
 
+    /// Register-only, L=0, three-byte VEX in the 0F38 opcode map. The prefix stores the
+    /// inverted high bits of the `ModRM` operands and the inverted four-bit `vvvv` operand.
+    const fn vex_0f38_rrr(&mut self, w: Width, pp: u8, opcode: u8, reg: u8, vvvv: u8, rm: u8) {
+        let mut insn = Insn::new();
+        insn.byte(0xc4);
+        insn.byte((((reg >> 3) ^ 1) << 7) | 0x42 | (((rm >> 3) ^ 1) << 5));
+        insn.byte(((w.rex_w() as u8) << 7) | ((!vvvv & 0xf) << 3) | pp);
+        insn.byte(opcode);
+        insn.byte(0xc0 | ((reg & 7) << 3) | (rm & 7));
+        self.put(&insn);
+    }
+
+    /// `blsr dst, src` (BMI1): clears the lowest set bit (`src & (src - 1)`).
+    pub const fn blsr(&mut self, _: Bmi1, w: Width, dst: Gpr, src: Gpr) {
+        self.vex_0f38_rrr(w, 0, 0xf3, 1, dst.0, src.0);
+    }
+
+    /// `shlx`/`shrx`/`sarx dst, value, count` (BMI2): like a raw shift by `cl`, but
+    /// accepts any count register and does not write flags.
+    pub const fn shiftx_rrr(
+        &mut self,
+        _: Bmi2,
+        op: ShiftX,
+        w: Width,
+        dst: Gpr,
+        value: Gpr,
+        count: Gpr,
+    ) {
+        self.vex_0f38_rrr(w, op as u8, 0xf7, dst.0, count.0, value.0);
+    }
+
     /// `bt reg, imm8`: `CF` = bit `bit` of `reg`.
     pub const fn bt_ri(&mut self, w: Width, reg: Gpr, bit: u8) {
         self.rm_op_imm8(0, w.rex_w(), &[0x0f, 0xba], 4, Rm::Reg(reg.0), bit);
@@ -1593,6 +1637,11 @@ impl<'a> Emitter<'a> {
         self.sse(0x66, false, op as u8, dst.0, Rm::Mem(mem));
     }
 
+    /// `pshufd dst, src, imm8` (SSE2): each two-bit selector picks a dword from `src`.
+    pub const fn pshufd_rr(&mut self, dst: Xmm, src: Xmm, lanes: u8) {
+        self.rm_op_imm8(0x66, false, &[0x0f, 0x70], dst.0, Rm::Reg(src.0), lanes);
+    }
+
     /// `xorps dst, src` (the shortest way to zero an XMM register).
     pub const fn xorps_rr(&mut self, dst: Xmm, src: Xmm) {
         self.sse(0, false, 0x57, dst.0, Rm::Reg(src.0));
@@ -1655,15 +1704,7 @@ impl<'a> Emitter<'a> {
 
     /// `vfmsub231sd dst, a, b` (FMA3): `dst = a * b - dst`, rounded once.
     pub const fn vfmsub231sd_rrr(&mut self, _: Fma, dst: Xmm, a: Xmm, b: Xmm) {
-        // VEX.DDS.LIG.66.0F38.W1 BB /r: the three-byte prefix carries the inverted high
-        // bits of `dst` (R) and `b` (B), the opcode map, W, and the inverted `a` (vvvv).
-        let mut insn = Insn::new();
-        insn.byte(0xc4);
-        insn.byte((((dst.0 >> 3) ^ 1) << 7) | 0x40 | (((b.0 >> 3) ^ 1) << 5) | 0x02);
-        insn.byte(0x80 | ((!a.0 & 0xf) << 3) | 0x01);
-        insn.byte(0xbb);
-        insn.byte(0xc0 | ((dst.0 & 7) << 3) | (b.0 & 7));
-        self.put(&insn);
+        self.vex_0f38_rrr(Width::W64, 1, 0xbb, dst.0, a.0, b.0);
     }
 
     /// `roundsd dst, qword [mem], imm8` (SSE4.1).

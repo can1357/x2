@@ -236,6 +236,14 @@ pub struct Sse41(());
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Fma(());
 
+/// Proof that the CPU running the generated code supports BMI1 (`blsr`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Bmi1(());
+
+/// Proof that the CPU running the generated code supports BMI2 (`shlx`, `shrx`, `sarx`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Bmi2(());
+
 /// Optional instruction-set extensions of the CPU the generated code will run on.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct CpuFeatures {
@@ -243,6 +251,10 @@ pub struct CpuFeatures {
     pub sse4_1: bool,
     /// FMA3 with AVX (the fused multiply of `MULERR`).
     pub fma: bool,
+    /// BMI1 (clear the lowest set bit of the allocation cursor).
+    pub bmi1: bool,
+    /// BMI2 (three-operand raw integer shifts).
+    pub bmi2: bool,
 }
 
 impl CpuFeatures {
@@ -250,6 +262,8 @@ impl CpuFeatures {
     pub const BASELINE: Self = Self {
         sse4_1: false,
         fma: false,
+        bmi1: false,
+        bmi2: false,
     };
 
     /// The features of the running CPU; the baseline on non-x86-64 hosts.
@@ -265,6 +279,9 @@ impl CpuFeatures {
                 // (The VEX encoding needs the OS to keep the AVX state: `avx` says it does.)
                 fma: std::arch::is_x86_feature_detected!("fma")
                     && std::arch::is_x86_feature_detected!("avx"),
+                // VEX-encoded BMI instructions use only GPRs and need no AVX state.
+                bmi1: std::arch::is_x86_feature_detected!("bmi1"),
+                bmi2: std::arch::is_x86_feature_detected!("bmi2"),
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
@@ -281,5 +298,15 @@ impl CpuFeatures {
     /// The FMA3 capability, when available.
     pub const fn fma3(self) -> Option<Fma> {
         if self.fma { Some(Fma(())) } else { None }
+    }
+
+    /// The BMI1 capability, when available.
+    pub const fn bmi1(self) -> Option<Bmi1> {
+        if self.bmi1 { Some(Bmi1(())) } else { None }
+    }
+
+    /// The BMI2 capability, when available.
+    pub const fn bmi2(self) -> Option<Bmi2> {
+        if self.bmi2 { Some(Bmi2(())) } else { None }
     }
 }

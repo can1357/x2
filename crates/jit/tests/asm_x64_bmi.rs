@@ -1,0 +1,107 @@
+//! Exercise each BMI dispatch independently, including on non-x86 hosts. The forced code
+//! is only assembled and decoded, never executed.
+
+use gc::{Heap, HeapConfig};
+use jit::asm::x64::X64;
+use jit::asm::{AllocFast, Input, Marks, assemble};
+use jit::disasm::x64::decode;
+use jit::ir::{IrRef, REF_BIAS};
+use jit::target::x64::CpuFeatures;
+
+const TRACE: &str = "trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 i64 KI64 37
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 i64 CONV 0002 int.i64
+0005 i64 CONV 0003 int.i64
+0006 i64 BSHL 0004 0005
+0007 i64 BSHR 0006 0005
+0008 i64 BSAR 0007 0005
+0009 i64 BSHL 0008 K004
+0010 > int CONV 0009 i64.int
+0011 > int PSHL 0002 0005
+0012 > int PSAR 0002 0005
+0013 > tuple NEWTUPLE #2
+snap 1 ins 0014 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 0:0013 1:0011 2:0012 3:0010 ]
+";
+
+/// Decode just the machine instructions attributed to IR instruction `n`.
+fn listing(buf: &[u8], marks: &Marks, n: u16) -> Vec<String> {
+    let r = IrRef(REF_BIAS + n);
+    let mut end = marks.tail;
+    for &(ir, mut pos) in &marks.ins {
+        if ir == r {
+            let mut code = Vec::new();
+            while pos < end {
+                let d = decode(&buf[pos..end], pos as u64);
+                pos += d.len;
+                code.push(d.text);
+            }
+            return code;
+        }
+        end = pos;
+    }
+    panic!("IR {n} emitted no code");
+}
+
+#[test]
+fn allocation_and_raw_shifts_select_bmi_independently() {
+    let heap = Heap::new(HeapConfig {
+        reserve_bytes: 1 << 24,
+        ..HeapConfig::default()
+    })
+    .expect("heap");
+    for (bmi1, bmi2) in [(false, false), (true, false), (false, true), (true, true)] {
+        let features = CpuFeatures {
+            bmi1,
+            bmi2,
+            ..CpuFeatures::BASELINE
+        };
+        let mut ir = jit::ir::parse::parse(TRACE).expect("IR");
+        let mut buf = [0; 8192];
+        let backend = X64::new(&mut buf, 0, 1, 0, features);
+        let input = Input {
+            calls: jit::helpers::table(),
+            code_addr: 0,
+            parent: None,
+            link: None,
+            rebase: false,
+            uprec: None,
+            downrec: None,
+            alloc: Some(AllocFast {
+                heap: &raw const heap,
+                tuple_type: 0,
+                list_type: 0,
+            }),
+            room_check: None,
+            marks: true,
+        };
+        let (assembled, _) = assemble(&mut ir, backend, input).expect("assembles");
+        let marks = assembled.marks.expect("instruction ranges");
+        let has = |n, op, suffix| {
+            listing(&buf, &marks, n)
+                .iter()
+                .any(|s| s.starts_with(op) && s.ends_with(suffix))
+        };
+        let raw = [
+            (6, "shl ", "shlx "),
+            (7, "shr ", "shrx "),
+            (8, "sar ", "sarx "),
+        ];
+        for (n, legacy, bmi) in raw {
+            assert_eq!(has(n, bmi, ""), bmi2);
+            assert_eq!(has(n, legacy, ", cl"), !bmi2);
+        }
+        assert!(has(9, "shl ", ", 37")); // Immediate raw shifts stay immediate.
+        assert!(has(11, "shl ", ", cl") && has(11, "sar ", ", cl")); // Python overflow check.
+        assert!(has(12, "sar ", ", cl")); // Python clamped count.
+
+        assert_eq!(has(13, "blsr ", ""), bmi1);
+    }
+}

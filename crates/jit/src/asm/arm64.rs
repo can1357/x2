@@ -74,6 +74,8 @@ pub struct Arm64<'a> {
     trace_id: u32,
     /// The common exit handler's address.
     handler: u64,
+    /// Scalar integer min/max, when the CPU supports CSSC.
+    cssc: Option<target::Cssc>,
     /// Buffer offset of exit stub 0.
     stubs: usize,
     /// The step exit's number (the number of snapshots).
@@ -141,11 +143,18 @@ fn addsub_imm(sub: bool, flags: bool, rd: Gpr, rn: Gpr, k: u64) -> Option<u32> {
 
 impl<'a> Arm64<'a> {
     /// A backend writing into `buffer`, whose first byte executes at `origin`.
-    pub const fn new(buffer: &'a mut [u8], origin: u64, trace_id: u32, handler: u64) -> Self {
+    pub const fn new(
+        buffer: &'a mut [u8],
+        origin: u64,
+        trace_id: u32,
+        handler: u64,
+        features: target::CpuFeatures,
+    ) -> Self {
         Self {
             e: Emitter::new(buffer, origin),
             trace_id,
             handler,
+            cssc: features.cssc(),
             stubs: 0,
             step_exit: 0,
             loop_slot: None,
@@ -1085,6 +1094,16 @@ fn min_max(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     }
     let dst = cx.dest(r, GPRS)?;
     let (a, b) = two_regs(cx, ins, dst, GPRS)?;
+    if let Some(cssc) = cx.be.cssc {
+        let op = if max {
+            DataReg::Smax(cssc)
+        } else {
+            DataReg::Smin(cssc)
+        };
+        return cx
+            .be
+            .emit(enc::data_reg(op, Width::X, gpr(dst), gpr(a), gpr(b)));
+    }
     let cond = if max { Cond::Gt } else { Cond::Lt };
     cx.be.emit(enc::cond_select(
         CondSel::Csel,
@@ -2926,7 +2945,7 @@ pub fn assemble_into(
     input: Input<'_>,
 ) -> Result<(Assembled, usize), AsmError> {
     let handler = crate::entry::exit_handler_address() as u64;
-    let backend = Arm64::new(buffer, origin, trace_id, handler);
+    let backend = Arm64::new(buffer, origin, trace_id, handler, target::CpuFeatures::detect());
     let (assembled, mut backend) = assemble(ir, backend, input)?;
     if let Some(error) = backend.error {
         return Err(error);

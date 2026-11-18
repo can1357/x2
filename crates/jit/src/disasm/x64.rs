@@ -258,30 +258,33 @@ impl Decoder<'_> {
         })
     }
 
-    /// The three-byte VEX instruction the emitter produces: `vfmsub231sd` on registers
-    /// (`VEX.DDS.LIG.66.0F38.W1 BB /r`).
+    /// Register-only, L=0 VEX forms in the 0F38 map (FMA3 and GPR-only BMI1/BMI2).
     fn vex(&mut self) -> Option<(String, Option<i64>)> {
         let (high, low) = (self.u8()?, self.u8()?);
-        // Map 0F38, X clear (no index), W set, scalar, the `66` prefix.
-        if high & 0x5f != 0x42 || low & 0x87 != 0x81 || self.u8()? != 0xbb {
+        if high & 0x5f != 0x42 || low & 4 != 0 {
             return None;
         }
+        let opcode = self.u8()?;
         let modrm = self.u8()?;
         if modrm & 0xc0 != 0xc0 {
             return None;
         }
-        let dst = ((!high >> 4) & 8) | ((modrm >> 3) & 7);
-        let a = (!low >> 3) & 0xf;
-        let b = ((!high >> 2) & 8) | (modrm & 7);
-        Some((
-            format!(
-                "vfmsub231sd {}, {}, {}",
-                XMM[usize::from(dst)],
-                XMM[usize::from(a)],
-                XMM[usize::from(b)]
-            ),
-            None,
-        ))
+        let reg = usize::from(((!high >> 4) & 8) | ((modrm >> 3) & 7));
+        let vvvv = usize::from((!low >> 3) & 0xf);
+        let rm = usize::from(((!high >> 2) & 8) | (modrm & 7));
+        let gpr = if low & 0x80 == 0 { &GPR32 } else { &GPR64 };
+        let text = match (opcode, low & 3) {
+            (0xbb, 1) if low & 0x80 != 0 => {
+                format!("vfmsub231sd {}, {}, {}", XMM[reg], XMM[vvvv], XMM[rm])
+            }
+            (0xf3, 0) if reg == 1 => format!("blsr {}, {}", gpr[vvvv], gpr[rm]),
+            (0xf7, pp @ 1..=3) => {
+                let op = ["shlx", "sarx", "shrx"][usize::from(pp - 1)];
+                format!("{op} {}, {}, {}", gpr[reg], gpr[rm], gpr[vvvv])
+            }
+            _ => return None,
+        };
+        Some((text, None))
     }
 
     #[expect(clippy::too_many_lines, reason = "one arm per one-byte opcode group")]
@@ -546,6 +549,10 @@ impl Decoder<'_> {
                     _ => "divpd",
                 };
                 self.reg_rm(mnem, xmm, xmm, Size::X, false)?
+            }
+            (None, true, 0x70) => {
+                let rm = self.reg_rm("pshufd", xmm, xmm, Size::X, false)?;
+                format!("{rm}, {}", self.u8()?)
             }
             (None, true, 0x2e) => self.reg_rm("ucomisd", xmm, xmm, Size::Q, false)?,
             (None, true, 0x2f) => self.reg_rm("comisd", xmm, xmm, Size::Q, false)?,

@@ -310,6 +310,8 @@ def groups():
         for i in range(16):
             for j in [0, 5, 11]:
                 out.append("%s %s, %s" % (op, XMM[i], XMM[(i + j) % 16]))
+    for dst, src, lanes in [(0, 0, 0), (3, 12, 238), (12, 3, 27), (15, 15, 255)]:
+        out.append("pshufd %s, %s, %d" % (XMM[dst], XMM[src], lanes))
     for op in ["ucomisd", "comisd"]:
         for i in range(16):
             out.append("%s %s, %s" % (op, XMM[i], XMM[(i + 7) % 16]))
@@ -334,6 +336,16 @@ def groups():
             out.append("vfmsub231sd %s, %s, %s"
                        % (XMM[i], XMM[(i + j) % 16], XMM[(i * 5 + j + 1) % 16]))
     g["sse"] = out
+
+    out = []
+    for regs, _ in WIDTHS:
+        for dst, src in [(0, 1), (8, 5), (7, 14), (11, 11)]:
+            out.append("blsr %s, %s" % (regs[dst], regs[src]))
+        for op in ["shlx", "shrx", "sarx"]:
+            for dst, src, count in [(0, 1, 2), (9, 1, 2), (0, 12, 3), (5, 2, 15),
+                                    (8, 15, 14), (11, 11, 11)]:
+                out.append("%s %s, %s, %s" % (op, regs[dst], regs[src], regs[count]))
+    g["bmi"] = out
     return g
 
 

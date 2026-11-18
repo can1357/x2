@@ -10,6 +10,7 @@ mod support;
 use std::fs;
 
 use jit::emit::arm64::*;
+use jit::target::arm64::CpuFeatures;
 
 type R<T> = Result<T, String>;
 
@@ -589,6 +590,12 @@ fn encode(line: &str) -> R<u32> {
             } else {
                 DataReg::Sdiv
             };
+            enc(data_reg(op, w, rd, rn, rm))
+        }
+        "smin" | "smax" => {
+            let (w, rd, rn, rm) = three(&ops)?;
+            let cssc = CpuFeatures { cssc: true }.cssc().ok_or("no CSSC token")?;
+            let op = if mnemonic == "smin" { DataReg::Smin(cssc) } else { DataReg::Smax(cssc) };
             enc(data_reg(op, w, rd, rn, rm))
         }
         "mul" => {
@@ -1197,6 +1204,82 @@ fn branches_are_patched_in_place() {
         retarget(&mut code, origin, 28, origin),
         Err(PatchError::NotBranch)
     );
+}
+
+/// Inspect the exact code for the final IR instruction, without ever executing forced CSSC.
+#[test]
+fn cssc_selects_only_signed_integer_min_max() {
+    use jit::asm::arm64::Arm64;
+    use jit::asm::{Input, assemble};
+    use jit::disasm::arm64::decode;
+
+    #[cfg(not(target_arch = "aarch64"))]
+    assert_eq!(CpuFeatures::detect(), CpuFeatures::BASELINE);
+    for features in [CpuFeatures::BASELINE, CpuFeatures { cssc: true }] {
+        for (ty, op, condition) in [
+            ("int", "MIN", "lt"),
+            ("int", "MAX", "gt"),
+            ("flt", "MIN", "mi"),
+            ("flt", "MAX", "gt"),
+        ] {
+            let text = format!(
+                "trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > {ty} SLOAD #0 #0x1
+0003 > {ty} SLOAD #1 #0x1
+0004 {ty} {op} 0002 0003
+snap 1 ins 0005 pc 1 top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0004 ]
+"
+            );
+            let mut ir = jit::ir::parse::parse(&text).expect("parses");
+            let mut buf = [0; 4096];
+            let backend = Arm64::new(&mut buf, 0x1000, 1, 0x2000, features);
+            let input = Input {
+                calls: &[],
+                code_addr: 0x3000,
+                parent: None,
+                link: None,
+                rebase: false,
+                uprec: None,
+                downrec: None,
+                alloc: None,
+                room_check: None,
+                marks: true,
+            };
+            let (assembled, backend) = assemble(&mut ir, backend, input).expect("assembles");
+            backend.e.finish().expect("fits");
+            let marks = assembled.marks.expect("marks requested");
+            let &(r, start) = marks.ins.first().expect("last IR instruction emitted");
+            assert_eq!(ir.op(r).name(), op);
+            let (words, rest) = buf[start..marks.tail].as_chunks::<4>();
+            assert!(rest.is_empty());
+            let code: Vec<_> = words
+                .iter()
+                .map(|&word| decode(u32::from_le_bytes(word), 0).text)
+                .collect();
+            if features.cssc && ty == "int" {
+                let mnemonic = if op == "MIN" { "smin x" } else { "smax x" };
+                assert!(code.len() == 1 && code[0].starts_with(mnemonic), "{code:?}");
+            } else {
+                let (cmp, select) = if ty == "int" {
+                    ("cmp x", "csel x")
+                } else {
+                    ("fcmp d", "fcsel d")
+                };
+                assert_eq!(code.len(), 2, "{code:?}");
+                assert!(code[0].starts_with(cmp), "{code:?}");
+                assert!(
+                    code[1].starts_with(select) && code[1].ends_with(condition),
+                    "{code:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

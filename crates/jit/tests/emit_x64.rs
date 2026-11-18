@@ -11,7 +11,7 @@ use std::fs;
 
 use jit::emit::x64::{
     Alu, Cond, EmitError, Emitter, Ext, FpCmp, Gpr, Mem, Parity, PatchError, PdOp, Scale, Shift,
-    SseOp, Width, Xmm, branch_target, fp_branch, retarget,
+    ShiftX, SseOp, Width, Xmm, branch_target, fp_branch, retarget,
 };
 use jit::target::x64::{self as target, CpuFeatures, RegSet};
 
@@ -211,9 +211,13 @@ fn dispatch(e: &mut Emitter, mnemonic: &str, ops: &[Op]) -> Result<(), String> {
     let features = CpuFeatures {
         sse4_1: true,
         fma: true,
+        bmi1: true,
+        bmi2: true,
     };
     let sse41 = features.sse41().ok_or("no SSE4.1 token")?;
     let fma = features.fma3().ok_or("no FMA token")?;
+    let bmi1 = features.bmi1().ok_or("no BMI1 token")?;
+    let bmi2 = features.bmi2().ok_or("no BMI2 token")?;
     if let Some(op) = alu_op(mnemonic) {
         match *ops {
             [R(w, dst), R(_, src)] => e.alu_rr(op, w, dst, src),
@@ -329,6 +333,10 @@ fn dispatch(e: &mut Emitter, mnemonic: &str, ops: &[Op]) -> Result<(), String> {
         ("cdq", &[]) => e.cdq(),
         ("bt", &[R(w, reg), I(bit)]) => e.bt_ri(w, reg, imm(bit)?),
         ("bt", &[R(w, reg), R(_, bit)]) => e.bt_rr(w, reg, bit),
+        ("blsr", &[R(w, dst), R(_, src)]) => e.blsr(bmi1, w, dst, src),
+        ("shlx", &[R(w, d), R(_, s), R(_, n)]) => e.shiftx_rrr(bmi2, ShiftX::Shl, w, d, s, n),
+        ("shrx", &[R(w, d), R(_, s), R(_, n)]) => e.shiftx_rrr(bmi2, ShiftX::Shr, w, d, s, n),
+        ("sarx", &[R(w, d), R(_, s), R(_, n)]) => e.shiftx_rrr(bmi2, ShiftX::Sar, w, d, s, n),
         ("bsf", &[R(w, dst), R(_, src)]) => e.bsf(w, dst, src),
         ("bsr", &[R(w, dst), R(_, src)]) => e.bsr(w, dst, src),
         ("jmp", &[End(disp)]) => {
@@ -355,6 +363,7 @@ fn dispatch(e: &mut Emitter, mnemonic: &str, ops: &[Op]) -> Result<(), String> {
         ("movsd", &[X(dst), M(_, mem)]) => e.movsd_rm(dst, mem),
         ("movsd", &[M(_, mem), X(src)]) => e.movsd_mr(mem, src),
         ("movaps", &[X(dst), X(src)]) => e.movaps_rr(dst, src),
+        ("pshufd", &[X(dst), X(src), I(lanes)]) => e.pshufd_rr(dst, src, imm(lanes)?),
         ("movq", &[X(dst), R(Width::W64, src)]) => e.movq_xr(dst, src),
         ("movq", &[R(Width::W64, dst), X(src)]) => e.movq_rx(dst, src),
         ("movd", &[X(dst), R(Width::W32, src)]) => e.movd_xr(dst, src),
@@ -676,4 +685,6 @@ fn register_sets_follow_the_contract() {
     assert!(!target::rel32_reaches(0x1000, 0x1000 + (1 << 31)));
     assert!(CpuFeatures::BASELINE.sse41().is_none());
     assert!(CpuFeatures::BASELINE.fma3().is_none());
+    assert!(CpuFeatures::BASELINE.bmi1().is_none());
+    assert!(CpuFeatures::BASELINE.bmi2().is_none());
 }

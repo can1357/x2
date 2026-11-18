@@ -267,7 +267,7 @@ set), **M** guard bit mandatory.
 | 82 | `MULERR` | ref | ref | N C | flt | the rounding error of the `flt` product `a * b`, exactly: `fma(a, b, -(a * b))` (finite whenever the product neither overflows nor is subnormal). Emitted only when `target::fused_multiply()` holds: x86-64 assembles `movaps d, a; mulsd d, b; vfmsub231sd d, a, b` and needs FMA3 (`AsmError::Unsupported` without), AArch64 `fmul d, a, b; fnmsub d, a, b, d`; both operands stay in registers other than the destination |
 | 83 | `FSQRT2` | ref | ref | N | flt | the square roots of the `flt` values a and b in one packed operation (§5.11): the result is `sqrt(a)`; `sqrt(b)` is the result of the `FHI` right after it. x86-64: `movaps d, a; unpcklpd d, b; sqrtpd d, d`; AArch64: `fmov d, a; mov vd.d[1], vb.d[0]; fsqrt vd.2d, vd.2d` |
 | 84 | `FDIV2` | ref | ref | N | flt | the quotients of two pairs of `flt` values in one packed operation (§5.11): op1 `CARG n1 n2` the dividends, op2 `CARG d1 d2` the divisors (the `CARG`s emit no code). The result is `n1 / d1`; `n2 / d2` is the result of the `FHI` right after it. x86-64: the dividends packed into the destination, the divisors into the scratch `xmm15`, `divpd`; AArch64: the divisors in a scratch register, `fdiv vd.2d, vd.2d, vt.2d` |
-| 85 | `FHI` | ref | — | N | flt | the second result of the paired operation op1 (`FSQRT2`, `FDIV2`), which must be the instruction right before it (its register still holds both lanes; nothing else ever does: a spill, a snapshot and every other instruction see only the scalar results). x86-64: `movaps d, p; unpckhpd d, d` (not `movhlps`, which would wait for the destination's old value); AArch64: `mov dd, vp.d[1]` |
+| 85 | `FHI` | ref | — | N | flt | the second result of the paired operation op1 (`FSQRT2`, `FDIV2`), which must be the instruction right before it (its register still holds both lanes; nothing else ever does: a spill, a snapshot and every other instruction see only the scalar results). x86-64: `pshufd d, p, 0xee` (SSE2; copies the high double without reading the old destination); AArch64: `mov dd, vp.d[1]` |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads
@@ -286,6 +286,8 @@ recorder truncates first with `FPMATH trunc` when Python truncates), `int→i64`
 
 - int ops are on shifted values with Python semantics on payloads; a failing guard exits
   before any effect. `FLOORDIV`/`MOD` follow Python (floor, result sign of the divisor).
+  On AArch64, signed integer `MIN`/`MAX` use `smin`/`smax` when FEAT_CSSC is present and
+  `cmp; csel` otherwise. Float `MIN`/`MAX` still select the first operand on ties or NaN.
 - flt ops: Rust `f64` arithmetic (IEEE, round-to-nearest), result canonicalised by
   `Value::from_f64` (§2). `MIN/MAX` select an operand (`fcmp` + `fcsel`, not `fmin`/`minsd`).
 - Compares on `val`/heap types are bit compares (Python `is`).
@@ -458,7 +460,8 @@ lowering. The recipe is documented on `gc::Heap::cursor_addr`, with all offsets 
   lifetime. Its fields are reloaded on every allocation: any slow-path allocation or
   collection refills or empties it.
 - **Pop:** if `free == 0`, call the helper. Otherwise:
-  - `bit = ctz(free)`, `slot = word_base + bit * class.bytes()`, `free &= free - 1`;
+  - `bit = ctz(free)`, `slot = word_base + bit * class.bytes()`, `free &= free - 1`
+    (one `blsr` on x86-64 with BMI1);
   - set `bit` in `*alloc_word`, and in `*release_word` when `heap.needs_release(kind)`;
   - add `class.bytes()` to the bytes statistic and 1 to the objects statistic
     (`Heap::STATS_*_OFFSET`);

@@ -42,7 +42,7 @@ the current pair's result have left. The operations have to stand together, earl
    fails as before, and the interpreter raises `ValueError` or `ZeroDivisionError`.
 4. **Same bits.** IEEE-754 square root and division are correctly rounded in each lane, so the
    results are those of the scalar operations.
-5. x86-64 uses `sqrtpd`, `divpd`, `unpcklpd`, `unpckhpd` (SSE2, no VEX); AArch64 the two-lane
+5. x86-64 uses `sqrtpd`, `divpd`, `unpcklpd`, `pshufd` (SSE2, no VEX); AArch64 the two-lane
    `fsqrt`/`fdiv` and lane moves. `X2_JIT_NOPAIR` turns the pass off.
 
 ## Consequences
@@ -65,8 +65,9 @@ the current pair's result have left. The operations have to stand together, earl
 - The pass is the second one, after the loop optimisation, that rewrites the buffer; unlike
   that one it reorders instructions, which `IrBuf::reorder` confines to one place.
 - A first version extracted the high lane with `movhlps`, which merges into its destination:
-  every pair then waited for whatever last wrote that register. `FHI` copies and uses
-  `unpckhpd` instead.
+  every pair then waited for whatever last wrote that register. `FHI` avoids that dependency:
+  the measured version copied the register before `unpckhpd`; `pshufd dst, src, 0xee` now
+  copies the same high double directly.
 
 ## Alternatives rejected
 

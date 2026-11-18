@@ -422,7 +422,7 @@ fn arith_reg(w: u32, sf: bool, rd: u32, rn: u32, rm: u32) -> Option<String> {
 /// Data processing with one to three register sources, conditional select and compare.
 fn other_reg(w: u32, sf: bool, rd: u32, rn: u32, rm: u32) -> Option<String> {
     let (dst, src, src2) = (G(rd, sf, false), G(rn, sf, false), G(rm, sf, false));
-    if w & 0x5fe0_0000 == 0x1ac0_0000 {
+    if w & 0x7fe0_0000 == 0x1ac0_0000 {
         let name = match field(w, 10, 6) {
             2 => "udiv",
             3 => "sdiv",
@@ -430,6 +430,8 @@ fn other_reg(w: u32, sf: bool, rd: u32, rn: u32, rm: u32) -> Option<String> {
             9 => "lsr",
             10 => "asr",
             11 => "ror",
+            0x18 => "smax",
+            0x1a => "smin",
             _ => return None,
         };
         return Some(format!("{name} {dst}, {src}, {src2}"));

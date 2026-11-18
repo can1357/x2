@@ -6,6 +6,8 @@
 //! The trace recorder ([`record`]) turns interpreted instructions into IR; the assembler
 //! ([`asm`]) allocates registers and drives the instruction-set backends.
 
+#![cfg_attr(target_arch = "aarch64", feature(stdarch_aarch64_feature_detection))]
+
 pub mod asm;
 pub mod baseline;
 pub mod compile;

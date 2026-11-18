@@ -1692,19 +1692,22 @@ reaches).
 - **Ints**: `ADDOV`/`SUBOV`/`MULOV` (`x * (y >> 17)`) exit on `jo`; `FLOORDIV`/`MOD` divide the
   shifted values with `idiv` (quotient = payload, remainder shifted; no trap since divisors
   are multiples of 2^17), fix the sign towards the divisor and range-check the quotient with
-  `imul r, r, 1 << 17; jo`; `PSHL`/`PSAR` exit on a negative count and clamp it at 63 in `cl`.
+  `imul r, r, 1 << 17; jo`. Variable raw shifts use BMI2 `shlx`/`shrx`/`sarx` with the count
+  in any GPR when available, otherwise `cl`. Python shifts retain their negative-count and
+  overflow checks; a hardware-masked count is not Python semantics.
   Boxing needs no 64-bit constant: `or r, tag17; ror r, 17` (heap and bool values are shifted
   up by 17 first); tag checks compare `bits >> 47`.
 - **Floats**: `ucomisd` with operands swapped so the "above" conditions (false on unordered)
   decide; `EQ`/`NE` also test parity; `MIN`/`MAX` are `minsd`/`maxsd b, a`, which is Python's
   `b < a ? b : a` exactly; `floor`/`ceil`/`trunc` use SSE4.1 `roundsd` (without it a trace
-  using them aborts); `MULERR` is the one VEX instruction, `vfmsub231sd` (FMA3: the recorder
-  asks `target::fused_multiply()` before it emits the op); the paired operations (`FSQRT2`,
-  `FDIV2`, `FHI`: jit-ir.md §5.12) are the only packed ones, `sqrtpd`/`divpd` with
-  `unpcklpd`/`unpckhpd` (SSE2), their second operand packed in `xmm15`; `CONV flt→int` truncates, converts back and compares (unordered exits).
-- **Not yet**: loop-start alignment (needs a second assembly pass), the allocation ops
-  (`NEWTUPLE`/`NEWLIST`/`NEWOBJ`) and sunk allocations, side traces (linking uses
-  `patch_exit`).
+  using them aborts); `MULERR` uses `vfmsub231sd` (FMA3: the recorder asks
+  `target::fused_multiply()` before it emits the op). The paired operations (`FSQRT2`, `FDIV2`,
+  `FHI`) need only SSE2: `unpcklpd` packs the inputs, `sqrtpd`/`divpd` computes both lanes, and
+  `pshufd` extracts the high double. `CONV flt→int` truncates, converts back and compares
+  (unordered exits).
+- **Allocation**: an inline size-class pop tests the free bitmap before clearing its lowest
+  set bit (`blsr` with BMI1, `lea; and` otherwise). An empty bitmap takes the helper path.
+- **Not yet**: loop-start alignment (needs a second assembly pass).
 
 `jit::compile::Compiler` is the `record::Backend` the engine registers with its recorder
 (`jit::install`): for each finished recording it assembles the IR for the host instruction set
