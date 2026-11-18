@@ -295,7 +295,7 @@ fn asend(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     init_hooks(vm, gen_of(this))?;
     adapter(vm, ASEND, this, value, THROW)
 }
-fn anext_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
+pub(crate) fn anext_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
     asend(rt, this, Value::NONE)
 }
 fn athrow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
@@ -474,10 +474,13 @@ pub(crate) fn asend_step(vm: &VmThread, delegate: Value, sent: Value) -> Option<
     if !vm.is_registered_exact(delegate, &ASEND_TYPE) {
         return None;
     }
-    let object = AnyGen::downcast(field(&vm.rt, delegate, TARGET))?;
-    let (sent, initial) = match state(&vm.rt, delegate) {
+    // All three reads are in one native Instance. Don't redispatch to its storage
+    // family's size function to find the fields for each read.
+    let fields = Gc::<instance::Instance>::downcast(delegate)?.fields();
+    let object = AnyGen::downcast(fields.get(TARGET))?;
+    let (sent, initial) = match fields.get(STATE).as_int() {
         INITIAL if object.flags() & ASYNC_RUNNING != 0 => return None,
-        INITIAL if sent.is_none() => (field(&vm.rt, delegate, PAYLOAD), true),
+        INITIAL if sent.is_none() => (fields.get(PAYLOAD), true),
         INITIAL => (sent, true),
         ACTIVE => (sent, false),
         _ => return None,
@@ -497,16 +500,30 @@ pub(crate) fn asend_step(vm: &VmThread, delegate: Value, sent: Value) -> Option<
 /// The first step of the awaitable `asend` takes `object` (`acquire` succeeding): the async
 /// generator is marked running and the awaitable active.
 pub(crate) fn asend_acquire(rt: &mut Rt, asend: Value, object: AnyGen) {
-    left_initial(rt, asend);
+    // `asend_step` checked the exact class; unlike the generic `acquire` path its
+    // __del__ is known to be the native unawaited-method warning.
+    rt.unregister_finalizer(asend);
     object.set_flags(object.flags() | ASYNC_RUNNING);
-    set_state(rt, asend, ACTIVE);
+    set_asend_state(asend, ACTIVE);
 }
 
 /// The async generator resumed for the awaitable `asend` yielded a value outside a
 /// delegation (`async_result`'s plain yield): the step completes and the awaitable closes;
 /// the value is the `await`'s result.
-pub(crate) fn asend_yielded(rt: &Rt, asend: Value, object: AnyGen) {
-    complete_step(rt, asend, object, Protocol::Send);
+#[inline(always)]
+pub(crate) fn asend_yielded(asend: Value, object: AnyGen) {
+    object.set_flags(object.flags() & !ASYNC_RUNNING);
+    set_asend_state(asend, CLOSED);
+}
+
+#[inline(always)]
+fn set_asend_state(asend: Value, state: i64) {
+    let updated = instance::set_immediate_field(
+        asend,
+        STATE as u32,
+        Value::int(state).expect("small state"),
+    );
+    debug_assert!(updated, "asend adapter has a lifecycle field");
 }
 
 /// The async generator resumed for the awaitable `asend` returned (`async_result`'s return):
@@ -699,6 +716,11 @@ pub fn await_iterator(vm: &mut VmThread, value: Value) -> PyResult<Value> {
         if object.kind() == GenKind::Generator && object.func().code().flags() & 0x100 != 0 {
             return Ok(value);
         }
+    }
+    // An explicit `await ag.__anext__()` / `await ag.asend(v)` drives the same exact
+    // awaitable that async-for drives. Its immutable __await__ is identity.
+    if vm.is_registered_exact(value, &ASEND_TYPE) {
+        return Ok(value);
     }
     let Some(method) = vm.rt.type_of(value).slot(Slot::Await) else {
         return Err(vm.rt.raise(

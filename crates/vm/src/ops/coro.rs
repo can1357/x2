@@ -5,7 +5,7 @@
 )]
 
 use abi::{Ctl, St, Thread, Value};
-use objects::{Exc, Name, PyResult, Rt, Slot, call, to_abi, unit_to_abi};
+use objects::{BuiltinType, Exc, Name, PyResult, Rt, Slot, call, to_abi, unit_to_abi};
 
 use crate::coro;
 use crate::generator::{self, AnyGen, GenKind, GenState, Sent};
@@ -220,7 +220,8 @@ pub unsafe extern "C" fn aiter_slow(th: *mut Thread, value: Value) -> u64 {
     to_abi(async_for_iterator(vm, value))
 }
 fn async_for_iterator(vm: &mut VmThread, value: Value) -> PyResult<Value> {
-    let Some(method) = vm.rt.type_of(value).slot(Slot::AIter) else {
+    let ty = vm.rt.type_of(value);
+    let Some(method) = ty.slot(Slot::AIter) else {
         return Err(vm.rt.raise(
             Exc::TypeError,
             format_args!(
@@ -229,6 +230,10 @@ fn async_for_iterator(vm: &mut VmThread, value: Value) -> PyResult<Value> {
             ),
         ));
     };
+    if ty == vm.rt.ty(BuiltinType::AsyncGenerator) {
+        // The exact native __aiter__ is identity and its type implements __anext__.
+        return Ok(value);
+    }
     let iterator = call::call_method_value(&mut vm.rt, method, value, &[], Value::NONE)?;
     if vm.rt.type_of(iterator).slot(Slot::ANext).is_none() {
         return Err(vm.rt.raise(Exc::TypeError, format_args!("'async for' received an object from __aiter__ that does not implement __anext__: {}", vm.rt.type_name(iterator))));
@@ -248,7 +253,8 @@ pub unsafe extern "C" fn anext_slow(th: *mut Thread, iterator: Value) -> u64 {
     objects::lookup_to_abi(async_for_next(vm, iterator))
 }
 fn async_for_next(vm: &mut VmThread, iterator: Value) -> PyResult<Option<Value>> {
-    let Some(method) = vm.rt.type_of(iterator).slot(Slot::ANext) else {
+    let ty = vm.rt.type_of(iterator);
+    let Some(method) = ty.slot(Slot::ANext) else {
         return Err(vm.rt.raise(
             Exc::TypeError,
             format_args!(
@@ -257,10 +263,22 @@ fn async_for_next(vm: &mut VmThread, iterator: Value) -> PyResult<Option<Value>>
             ),
         ));
     };
-    let result = match call::call_method_value(&mut vm.rt, method, iterator, &[], Value::NONE) {
+    // For an exact async generator the native __anext__ constructs an exact asend; its
+    // __await__ returns itself. Keep the actual adapter, including its firstiter hook,
+    // pending-finalizer registration and identity while the consumer is suspended.
+    let native = ty == vm.rt.ty(BuiltinType::AsyncGenerator);
+    let next = if native {
+        coro::anext_method(&mut vm.rt, iterator)
+    } else {
+        call::call_method_value(&mut vm.rt, method, iterator, &[], Value::NONE)
+    };
+    let result = match next {
         Err(_) if vm.rt.catch(Exc::StopAsyncIteration) => return Ok(None),
         other => other?,
     };
+    if native {
+        return Ok(Some(result));
+    }
     if let Ok(iterator) = coro::await_iterator(vm, result) {
         Ok(Some(iterator))
     } else {

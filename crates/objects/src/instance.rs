@@ -353,6 +353,23 @@ pub unsafe fn set_field_unchecked(rt: &Rt, obj: Value, field: u32, value: Value)
     unsafe { instance.fields_ptr().add(field as usize).write(value) };
 }
 
+/// Stores an immediate in a trailing field of an `Instance`, without a write barrier:
+/// no heap edge can be created. Returns false without writing for a heap value, another
+/// storage family, or an out-of-bounds field.
+#[inline(always)]
+pub fn set_immediate_field(obj: Value, field: u32, value: Value) -> bool {
+    if value.is_heap() {
+        return false;
+    }
+    let Some(slot) = Gc::<Instance>::downcast(obj).and_then(|inst| instance_field(inst, field))
+    else {
+        return false;
+    };
+    // SAFETY: `instance_field` checked the index and the immediate needs no barrier.
+    unsafe { slot.write(value) };
+    true
+}
+
 /// The address of trailing field `field` of an `Instance` (found from the instance header, no
 /// size call); `None` when out of range.
 #[inline(always)]

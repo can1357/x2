@@ -1317,6 +1317,7 @@ pub unsafe fn resume_from_asend<O: Operands>(
 ///
 /// # Safety
 /// `resume` is the return PC of such a frame with `info` its `FrameInfo`.
+#[inline(always)]
 unsafe fn asend_resumer(resume: *const Ins, info: FrameInfo) -> (*const Ins, usize) {
     // SAFETY: caller contract: the `SEND` (core word, X word, after a `WIDE` prefix when the
     // flag says so) ends just before `resume`.
@@ -1487,10 +1488,6 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
     };
     // SAFETY: the header words of a GEN frame were written by `push_frame`.
     let info = unsafe { FrameInfo::from_value(frame::header(st.base, INFO_SLOT)) };
-    // The awaitable's protocol makes calls (D8); nothing was written yet.
-    if info.flags() & INFO_ASEND_RESUMER != 0 {
-        generic!(st, o);
-    }
     let mut value = value;
     if info.flags() & INFO_FEED_RESUMER != 0 {
         // The sink may allocate (D8).
@@ -1582,8 +1579,13 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
                 .sub(back)
         }
     });
-    // SAFETY: caller contract; the generic variant handles an awaitable's resumer (above).
-    let ctl = unsafe { deliver(st, value, Completion::Yielded, !o.fast()) };
+    // A delegated yield keeps an asend active; use this YIELD's verified flag directly,
+    // rather than decoding the instruction again through the newly suspended object.
+    let completion = Completion::Yielded {
+        delegated: o.c() == YIELD_DELEGATED as usize,
+    };
+    // SAFETY: caller contract.
+    let ctl = unsafe { deliver(st, object, value, completion) };
     match latch {
         // SAFETY: `deliver` left the consumer's frame running at its loop header.
         Some(latch) if matches!(ctl, Ctl::Next) => unsafe { count_consumer_loop(st, o, latch) },
@@ -1642,7 +1644,7 @@ pub unsafe fn finish(st: &mut St, value: Value) -> Ctl {
     unsafe { crate::traceback::generator_finished(vm, object, st.base, pc) };
     finish_object(vm, object);
     // SAFETY: caller contract.
-    unsafe { deliver(st, value, Completion::Returned, true) }
+    unsafe { deliver(st, object, value, Completion::Returned) }
 }
 
 /// Marks the running `object` (whose frame is the innermost) finished: no references kept,
@@ -1735,28 +1737,24 @@ pub fn withdraw_finalizer(rt: &mut Rt, object: AnyGen) {
 }
 
 /// How a `GEN` frame is being left.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Completion {
-    Yielded,
+    Yielded { delegated: bool },
     Returned,
 }
 
-/// Pops the `GEN` frame (uncounting it) and hands `value` to its resumer (see the module
-/// docs). `asend` says whether the resumer may be an awaitable's ([`INFO_ASEND_RESUMER`]):
-/// false only in a fast variant, which bailed before for such a frame.
+/// Pops `object`'s `GEN` frame (uncounting it) and hands `value` to its resumer (see the
+/// module docs). A yield, including one driven by an asend, needs no Python calls.
 ///
 /// # Safety
 /// `st` is a running handler's state in a `GEN` frame.
 #[inline(always)]
-unsafe fn deliver(st: &mut St, value: Value, completion: Completion, asend: bool) -> Ctl {
+unsafe fn deliver(st: &mut St, object: AnyGen, value: Value, completion: Completion) -> Ctl {
     // SAFETY: the header words of a GEN frame were written by `push_frame`; `st.th` is the
     // running thread.
     unsafe {
         frame::pop_depth(&mut *st.th);
         let info = FrameInfo::from_value(frame::header(st.base, INFO_SLOT));
-        if asend && info.flags() & INFO_ASEND_RESUMER != 0 {
-            return deliver_asend(st, value, completion, info);
-        }
         if info.flags() & frame::INFO_NATIVE_RESUMER != 0 {
             return Ctl::Exit(value.to_bits());
         }
@@ -1767,8 +1765,30 @@ unsafe fn deliver(st: &mut St, value: Value, completion: Completion, asend: bool
         // `SEND`: a yield falls through, a return jumps; `ITER_NEXT_GEN`: a yield jumps to the
         // loop body, a return (exhaustion) falls through without a value.
         let iterating = info.flags() & INFO_ITER_RESUMER != 0;
-        let jumps = iterating == (completion == Completion::Yielded);
-        if !iterating || completion == Completion::Yielded {
+        let yielded = matches!(completion, Completion::Yielded { .. });
+        let jumps = if info.flags() & INFO_ASEND_RESUMER != 0 {
+            match completion {
+                // An inner await suspends the consumer too; keep the asend active.
+                Completion::Yielded { delegated: true } => false,
+                Completion::Yielded { delegated: false } => {
+                    let (_, slot) = asend_resumer(resume, info);
+                    crate::coro::asend_yielded(caller.add(slot).read(), object);
+                    true
+                }
+                Completion::Returned => {
+                    // Exhaustion raises StopAsyncIteration at SEND, not at RETURN.
+                    let (start, slot) = asend_resumer(resume, info);
+                    (*st.th).pc = start;
+                    (*st.th).base = caller;
+                    let asend = caller.add(slot).read();
+                    let _ = crate::coro::asend_returned(VmThread::from_thread(st.th), asend, object);
+                    return Ctl::Raise;
+                }
+            }
+        } else {
+            iterating == yielded
+        };
+        if !iterating || yielded {
             caller.add(info.ret_dst()).write(value);
         }
         st.pc = if jumps {
@@ -1777,50 +1797,6 @@ unsafe fn deliver(st: &mut St, value: Value, completion: Completion, asend: bool
         } else {
             resume
         };
-    }
-    Ctl::Next
-}
-
-/// [`deliver`] for an [`INFO_ASEND_RESUMER`] frame (`vm::coro`'s `async_result` for an
-/// `asend` step): a delegated yield hands `value` to `SEND`'s A and falls through, as for a
-/// coroutine; a plain yield completes the step and continues at `SEND`'s jump target with
-/// `value` in A (the `await`'s result); a return completes the step and raises
-/// `StopAsyncIteration` at the `SEND`. The frame's depth is already uncounted.
-///
-/// # Safety
-/// `st` is a running handler's state in such a `GEN` frame, whose `FrameInfo` is `info`.
-#[cold]
-#[inline(never)]
-unsafe fn deliver_asend(st: &mut St, value: Value, completion: Completion, info: FrameInfo) -> Ctl {
-    // SAFETY: caller contract: the frame's slot 0 is its object and its header is intact; the
-    // caller is a live frame whose `SEND` (before the return PC) names the awaitable in B.
-    unsafe {
-        let object = running(st.base);
-        let resume = FrameRet::from_value(frame::header(st.base, RET_SLOT)).pc();
-        let caller = CallerBase::from_value(frame::header(st.base, CALLER_BASE_SLOT)).base();
-        let (start, slot) = asend_resumer(resume, info);
-        st.base = caller;
-        st.kbase = frame_function(caller.offset(FUNC_SLOT).read()).kbase();
-        let asend = caller.add(slot).read();
-        match completion {
-            Completion::Yielded if object.delegate().is_some() => {
-                caller.add(info.ret_dst()).write(value);
-                st.pc = resume;
-            }
-            Completion::Yielded => {
-                crate::coro::asend_yielded(&VmThread::from_thread(st.th).rt, asend, object);
-                caller.add(info.ret_dst()).write(value);
-                branch_barrier();
-                st.pc = resume.offset(resume.sub(1).read().x_displacement());
-            }
-            Completion::Returned => {
-                // Raised by the `SEND`, as its protocol path would (D2: published first).
-                (*st.th).pc = start;
-                (*st.th).base = caller;
-                let _ = crate::coro::asend_returned(VmThread::from_thread(st.th), asend, object);
-                return Ctl::Raise;
-            }
-        }
     }
     Ctl::Next
 }

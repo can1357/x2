@@ -367,6 +367,53 @@ fn asyncgen_running_ownership_survives_event_loop_suspension() {
 }
 
 #[test]
+fn async_for_exposes_the_active_asend_until_its_plain_yield() {
+    for (driver, step) in support::MODES {
+        let mut vm = start_installed(config(driver, step, true));
+        let pair = run_source(
+            &mut vm,
+            "\
+class Pause:
+    def __await__(self): return (yield 8)
+async def source(): yield await Pause()
+async def first(stream):
+    async for item in stream: return item
+stream = source()
+result = (stream, first(stream))
+",
+        );
+        let pair = Gc::<tuple::Tuple>::exact(pair).expect("stream and consumer");
+        let stream = tuple::item(pair, 0);
+        let consumer = tuple::item(pair, 1);
+        assert_eq!(
+            method(&mut vm, consumer, "send", &[Value::NONE]),
+            Ok(int(8))
+        );
+        let active = attr(&mut vm, consumer, "cr_await");
+        assert_eq!(
+            vm.rt.type_of(active),
+            coro::asend_type(&vm).expect("installed asend")
+        );
+        assert_eq!(attr(&mut vm, stream, "ag_running"), Value::TRUE);
+        let competing = method(&mut vm, stream, "__anext__", &[]).expect("competing step");
+        assert_eq!(
+            failure(&mut vm, competing, "send", &[Value::NONE]),
+            "RuntimeError: anext(): asynchronous generator is already running"
+        );
+        assert_eq!(attr(&mut vm, consumer, "cr_await"), active);
+        assert_eq!(
+            failure(&mut vm, consumer, "send", &[int(23)]),
+            "StopIteration: 23"
+        );
+        assert_eq!(attr(&mut vm, stream, "ag_running"), Value::FALSE);
+        assert_eq!(
+            failure(&mut vm, active, "send", &[Value::NONE]),
+            "RuntimeError: cannot reuse already awaited __anext__()/asend()"
+        );
+    }
+}
+
+#[test]
 fn asyncgen_close_rejects_an_ordinary_yield_but_not_an_await() {
     for (driver, step) in support::MODES {
         let mut vm = start_installed(config(driver, step, true));
@@ -763,6 +810,31 @@ fn async_hooks_run_at_awaitable_creation_and_stopiteration_keeps_none_argument()
         let args = Gc::<tuple::Tuple>::downcast(attr(&mut vm, exception, "args")).expect("args");
         assert_eq!(tuple::len(args), 1);
         assert_eq!(tuple::item(args, 0), Value::NONE);
+    }
+}
+
+#[test]
+fn async_for_firstiter_can_stop_synchronously_without_consuming_the_generator() {
+    for (driver, step) in support::MODES {
+        let mut vm = start_installed(config(driver, step, true));
+        let pair = run_source(
+            &mut vm,
+            "\
+def hook(stream): raise StopAsyncIteration()
+async def source(): yield 9
+async def work():
+    stream = source()
+    async for item in stream: return 1
+    async for item in stream: return item
+result = (hook, work())
+",
+        );
+        let pair = Gc::<tuple::Tuple>::exact(pair).expect("hook and consumer");
+        vm.set_asyncgen_hooks(tuple::item(pair, 0), Value::NONE);
+        assert_eq!(
+            failure(&mut vm, tuple::item(pair, 1), "send", &[Value::NONE]),
+            "StopIteration: 9"
+        );
     }
 }
 
