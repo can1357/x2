@@ -894,9 +894,10 @@ pub unsafe extern "C" fn PyThreadState_LeaveTracing(tstate: *mut PyThreadState) 
     unsafe { (*tstate).tracing -= 1 };
 }
 
-/// `PyThreadState_SetAsyncExc`: schedules `exc` (a class or instance; null clears) to be
-/// raised at the next safe point of the thread `id`; returns the number of thread states
-/// modified (0 or 1).
+/// `PyThreadState_SetAsyncExc`: schedules `exc` (an exception class; null withdraws a pending
+/// one) to be raised at the next safe point of the thread `id`, parked or running; returns the
+/// number of thread states modified (0 or 1). As in CPython, a class is instantiated without
+/// arguments by the target, and anything else makes the target raise `SystemError`.
 ///
 /// # Safety
 /// `exc` is null or a valid object.
@@ -904,31 +905,16 @@ pub unsafe extern "C" fn PyThreadState_LeaveTracing(tstate: *mut PyThreadState) 
 pub unsafe extern "C" fn PyThreadState_SetAsyncExc(id: c_ulong, exc: *mut PyObject) -> c_int {
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
-    // Only the calling thread's own state can be reached for now (the vm has no request for
-    // another thread's state yet).
-    let current = vm.thread_state_of(u64::from(id));
-    if current.is_none_or(|state| state.as_ptr() != gil::current_thread_state()) {
-        return 0;
-    }
     let exception = if exc.is_null() {
-        Value::NONE
+        None
     } else {
-        let result = (|| {
-            // SAFETY: valid object (caller contract).
-            let value = unsafe { mirror::value(&mut vm.rt, exc) }?;
-            if Gc::<objects::Type>::downcast(value).is_some() {
-                vm::call::call_value(vm, value, &[], Value::NONE)
-            } else {
-                Ok(value)
-            }
-        })();
-        match result {
-            Ok(instance) => instance,
+        // SAFETY: valid object (caller contract).
+        match unsafe { mirror::value(&mut vm.rt, exc) } {
+            Ok(value) => Some(value),
             Err(_) => return -1,
         }
     };
-    vm.request_async_exception(exception);
-    1
+    c_int::from(vm.post_async_exception(u64::from(id), exception))
 }
 
 // ---------------------------------------------------------------------------------------
