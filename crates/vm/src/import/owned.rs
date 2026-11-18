@@ -1,14 +1,14 @@
-//! x2's own standard-library packages (ADR 0165): Python sources compiled into the binary
+//! x2's own standard-library modules (ADR 0165): Python sources compiled into the binary
 //! that stand in for the pinned standard library's.
 //!
 //! The importer loads modules from files (source loader, code cache, `__file__`, `linecache`,
 //! `runpy`), so the sources are written once per user to
 //! `<user cache>/x2/lib/<digest of the sources>` and the standard library's file finder looks
-//! there for the packages x2 owns ([`overlay`]). Each file is written under a temporary name
+//! there for the modules x2 owns ([`overlay`]). Each file is written under a temporary name
 //! and renamed into place, and the first import of a process writes the files that are missing
 //! (all of them the first time, later what a cache cleaner removed); a binary with other
 //! sources uses another directory. Without a writable user cache, or with `X2_OWN_LIB=0`, the
-//! pinned standard library's package is imported instead (same behaviour, slower).
+//! pinned standard library's module is imported instead (same behaviour, slower).
 
 use std::fs;
 use std::io;
@@ -37,10 +37,12 @@ const SOURCES: &[Source] = sources![
     "json/encoder.py",
     "json/scanner.py",
     "json/tool.py",
+    "linecache.py",
 ];
 
-/// The top-level modules [`SOURCES`] provides.
-const TOP_LEVEL: &[&str] = &["json"];
+/// The top-level modules [`SOURCES`] provides: `<name>/…` for a package, `<name>.py` for a
+/// module.
+const TOP_LEVEL: &[&str] = &["json", "linecache"];
 
 /// FNV-1a over every path and text of [`SOURCES`], each followed by a zero byte.
 const DIGEST: u64 = {
@@ -75,6 +77,17 @@ pub(super) fn overlay(base: &Path, leaf: &str) -> Option<PathBuf> {
         return None;
     }
     DIRECTORY.clone()
+}
+
+/// Is `path` the file x2's library holds for the top-level module `name` (not a package)?
+///
+/// The importer names the code of a module `CPython` freezes `<frozen NAME>` when it loads the
+/// standard library's file; x2's file for such a module is named the same way.
+pub(super) fn is_module_file(name: &str, path: &Path) -> bool {
+    TOP_LEVEL.contains(&name)
+        && DIRECTORY
+            .as_deref()
+            .is_some_and(|directory| path == directory.join(format!("{name}.py")))
 }
 
 /// The directory holding [`SOURCES`], after writing whichever of them it lacks.
@@ -177,6 +190,7 @@ mod tests {
     fn every_source_belongs_to_a_listed_top_level_module() {
         for source in SOURCES {
             let top = source.path.split('/').next().expect("a path component");
+            let top = top.strip_suffix(".py").unwrap_or(top);
             assert!(TOP_LEVEL.contains(&top), "{}", source.path);
             assert!(!source.text.is_empty(), "{}", source.path);
         }
@@ -208,10 +222,12 @@ mod tests {
         assert_eq!(read(removed.path), removed.text);
         assert_eq!(read(kept.path), "# edited\n");
         assert_eq!(files(&directory).len(), SOURCES.len());
-        // A package directory removed whole comes back too.
+        // A package directory removed whole comes back too, and so does a module's file.
         fs::remove_dir_all(directory.join(TOP_LEVEL[0])).expect("remove the package");
+        fs::remove_file(directory.join("linecache.py")).expect("remove the module");
         ensure(&directory).expect("rewrite the library");
         assert_eq!(read(kept.path), kept.text);
+        assert!(read("linecache.py").contains("_open_source"));
         assert_eq!(files(&directory).len(), SOURCES.len());
         fs::remove_dir_all(&directory).expect("remove the library");
     }

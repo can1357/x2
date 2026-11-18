@@ -2622,8 +2622,9 @@ const FROZEN_STDLIB: [&str; 16] = [
 ];
 
 /// The code filename of module `name` loaded from `path`: `<frozen NAME>` when CPython
-/// freezes that module and `path` is its standard-library file (tracebacks and warnings then
-/// read as CPython's, and `linecache` finds the source through `__file__`), else `path`.
+/// freezes that module and `path` is its standard-library file or x2's own file for it
+/// (tracebacks and warnings then read as CPython's, and `linecache` finds the source through
+/// `__file__`), else `path`.
 fn module_code_filename(name: Option<&str>, path: &Path) -> String {
     if let Some(name) = name
         && FROZEN_STDLIB.contains(&name)
@@ -2631,7 +2632,9 @@ fn module_code_filename(name: Option<&str>, path: &Path) -> String {
         let mut expected = default_stdlib_path();
         expected.extend(name.split('.'));
         expected.set_extension("py");
+        // x2's own file for the module stands in for the standard library's (ADR 0165).
         let same = expected == path
+            || owned::is_module_file(name, path)
             || expected
                 .canonicalize()
                 .is_ok_and(|expected| path.canonicalize().is_ok_and(|path| path == expected));

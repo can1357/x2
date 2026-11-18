@@ -1,4 +1,4 @@
-# 0165 — x2 ships its own `json` package
+# 0165 — x2 ships its own `json` package and `linecache` module
 
 ## Context
 
@@ -19,6 +19,12 @@ Two costs of that package are not in `_json`:
 
 Neither can be removed without changing the package's source, and x2 had no place for
 Python source of its own.
+
+`linecache` has the same kind of cost. Showing one warning or one traceback line calls
+`linecache.updatecache`, which opens the source with `tokenize.open`, and `import tokenize`
+brings in `re`, `enum`, `functools`, `collections`, `io` and `token`: 13.6 ms and 72 M of the
+723 M instructions of PLB's json-serde on the build box, whose only warning is
+`codecs.open`'s `DeprecationWarning`. CPython pays the same for the first warning it shows.
 
 ## Decision
 
@@ -62,9 +68,33 @@ is skipped and the pinned standard library's `json` is imported; `_json` keeps C
 interface (`make_scanner`, `make_encoder`, `scanstring`, `encode_basestring*`), so that package
 works unchanged.
 
+**`linecache`.** `lib/linecache.py` is CPython 3.15.2's file with two lines changed and
+helpers appended, so every line of CPython's code keeps its number (frames through
+`linecache` print as CPython's): `updatecache` no longer imports `tokenize` and opens the
+source with `_open_source`, which is `tokenize.open` over `_detect_encoding`, a port of
+`tokenize.detect_encoding` that finds the PEP 263 cookie by scanning bytes instead of with two
+regular expressions (`_cookie`), and needs only `_io` and `_codecs`. The encodings, the
+normalised names, the BOM rules and the `SyntaxError` messages are `tokenize`'s; a differential
+run over 300,000 generated first-two-line prefixes and every file of three standard-library
+directories found no difference. CPython freezes `linecache`, and x2 names the code of a
+module CPython freezes `<frozen NAME>` (ADR 0028): x2's own file for such a module is named
+the same way (`owned::is_module_file` in `import::module_code_filename`).
+
+**Adding a module.** List its files in `owned::SOURCES` and its name in `TOP_LEVEL`
+(`<name>/…` for a package, `<name>.py` for a module). Keep CPython's lines where they are
+when the change allows it, and mark every change in the file.
+
 ## Deviations from CPython 3.15
 
-- `json.__file__` and the code filenames of `json`'s functions name x2's library directory.
+- `json.__file__`, `linecache.__file__` and the code filenames of `json`'s functions name
+  x2's library directory, and the line numbers of `json`'s functions differ from CPython's by
+  the lines the lazy patterns added. `linecache`'s code is `<frozen linecache>` with CPython's
+  line numbers.
+- `linecache` has three private functions CPython's lacks (`_cookie`, `_detect_encoding`,
+  `_open_source`), and reading a source file no longer puts `tokenize` into `sys.modules`. Code that reaches standard-library files through
+  `os.path.dirname(linecache.__file__)` finds x2's library directory instead: two of the 36
+  tests of CPython's `test_linecache` (`test_getline`, `test_clearcache`) read `abc.py` that
+  way and fail for that reason alone.
 - `json.decoder.WHITESPACE`, `STRINGCHUNK`, `HEXDIGITS`, `FLAGS`, `json.scanner.NUMBER_RE`,
   `json.encoder.ESCAPE`, `ESCAPE_ASCII` and `HAS_UTF8` are absent from the module `__dict__`
   (and `dir()`) until first accessed; attribute access and `from … import` see no difference.
@@ -97,8 +127,8 @@ oracle. Numbers are in the consequences.
   diff the new `Lib/json` against the old and apply it to `lib/json`.
 - With `-B` (or `sys.dont_write_bytecode`), the code cache does not store entries for x2's
   library (it does for the pinned standard library), so each start compiles `json` again.
-- Another package can be added by listing its files in `owned::SOURCES` and its name in
-  `TOP_LEVEL`.
+- The first warning or traceback line shown no longer imports `tokenize` and its
+  dependencies.
 
 ## Alternatives rejected
 
