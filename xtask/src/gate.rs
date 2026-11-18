@@ -31,15 +31,25 @@ impl Driver {
     }
 }
 
-/// Test mode of the interpreter (PLAN.md §2.3, §2.6, §2.10).
+/// Test mode of the interpreter (PLAN.md §2.3, §2.6, §2.10): the options `corpus/tools/run.py`
+/// and `capi/tools/test.py` take for it. Every mode names its tiers with `--mode` (x2's own
+/// defaults are `--jit=on --baseline=on`): `interp` runs the interpreter alone (`--jit=off
+/// --baseline=off`), `jit` the tracing JIT alone (`--jit=on --baseline=off`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
+    /// The interpreter alone.
     Normal,
+    /// The interpreter with `--gc-stress`.
     GcStress,
+    /// The interpreter with `--gc-verify`.
     GcVerify,
+    /// The interpreter with `--gc-stress --gc-verify`.
     GcStressVerify,
+    /// The interpreter with `--step-reenter`.
     StepReenter,
+    /// The interpreter with `--no-quicken`.
     NoQuicken,
+    /// The interpreter with `--deopt-stress`.
     DeoptStress,
     /// The tracing JIT on (`--jit=on`, PLAN-2 Phase 13).
     Jit,
@@ -60,20 +70,20 @@ enum Mode {
 impl Mode {
     const fn flags(self) -> &'static [&'static str] {
         match self {
-            Self::Normal => &[],
-            Self::GcStress => &["--gc-stress"],
-            Self::GcVerify => &["--gc-verify"],
-            Self::GcStressVerify => &["--gc-stress", "--gc-verify"],
-            Self::StepReenter => &["--step-reenter"],
-            Self::NoQuicken => &["--no-quicken"],
-            Self::DeoptStress => &["--deopt-stress"],
-            Self::Jit => &["--jit=on"],
-            Self::JitStress => &["--jit-stress"],
-            Self::JitGcStress => &["--jit=on", "--gc-stress"],
-            Self::JitGcVerify => &["--jit=on", "--gc-verify"],
-            Self::JitStepReenter => &["--jit=on", "--step-reenter"],
-            Self::JitNoQuicken => &["--jit=on", "--no-quicken"],
-            Self::JitDeoptStress => &["--jit=on", "--deopt-stress"],
+            Self::Normal => &["--mode=interp"],
+            Self::GcStress => &["--mode=interp", "--gc-stress"],
+            Self::GcVerify => &["--mode=interp", "--gc-verify"],
+            Self::GcStressVerify => &["--mode=interp", "--gc-stress", "--gc-verify"],
+            Self::StepReenter => &["--mode=interp", "--step-reenter"],
+            Self::NoQuicken => &["--mode=interp", "--no-quicken"],
+            Self::DeoptStress => &["--mode=interp", "--deopt-stress"],
+            Self::Jit => &["--mode=jit"],
+            Self::JitStress => &["--mode=jit", "--jit-stress"],
+            Self::JitGcStress => &["--mode=jit", "--gc-stress"],
+            Self::JitGcVerify => &["--mode=jit", "--gc-verify"],
+            Self::JitStepReenter => &["--mode=jit", "--step-reenter"],
+            Self::JitNoQuicken => &["--mode=jit", "--no-quicken"],
+            Self::JitDeoptStress => &["--mode=jit", "--deopt-stress"],
         }
     }
 }
@@ -92,7 +102,8 @@ enum Check {
     Lint,
     /// `corpus --impl=oracle` scores 100%: the harness self-check.
     HarnessOnOracle,
-    /// 10,000 differential programs at levels 1–5, spread across both drivers.
+    /// 10,000 differential programs at levels 1–5, spread across both drivers, on the
+    /// interpreter alone.
     Fuzz,
     /// As [`Check::Fuzz`] with these x2 flags (the JIT modes).
     FuzzWith(&'static [&'static str]),
@@ -116,8 +127,9 @@ enum Check {
     /// rerun of the smoke comparison and the `capi/tests/numpy/gate12.txt` test subsets on an
     /// existing build (`NUMPY_SKIP_BUILD=1`); skipped with a loud message when neither applies.
     Numpy,
-    /// `capi/tests/numpy/smoke.py` under `x2 --gc-verify` prints what the oracle with `PyPI`
-    /// numpy printed (`target/numpy/smoke.cpython.txt`); skipped like [`Check::Numpy`].
+    /// `capi/tests/numpy/smoke.py` under `x2 --jit=off --baseline=off --gc-verify` (the
+    /// interpreter alone) prints what the oracle with `PyPI` numpy printed
+    /// (`target/numpy/smoke.cpython.txt`); skipped like [`Check::Numpy`].
     NumpySmokeGcVerify,
     /// `docs/numpy-status.md` is not older than the subset list `capi/tests/numpy/gate12.txt`.
     NumpyStatus,
@@ -394,12 +406,14 @@ static GATES: [Gate; 15] = [
     // Gate 5: correctness gates unchanged; counting loop ≤ 5 ns/iteration (bench/count_loop.py runs
     // 44,000,000 iterations, so 0.22 s); fib, fannkuch, spectral_norm, nqueens at least as fast as
     // the oracle; default driver chosen in an ADR; branch handlers free of PC selects (D4).
+    // Gates 3-9 measure the interpreter alone (`bench.py` implementation `nojit`, corpus mode
+    // `--mode=interp`): x2's defaults turn the JIT and the baseline tier on.
     Gate {
         packages: &[],
         prepare: &[],
         steps: &[
             Step::Check(Check::Bench(&[
-                "--impls=oracle,x2",
+                "--impls=oracle,nojit",
                 "--tag=gate5",
                 "--require-under=count_loop=0.22",
                 "--require-faster=fib,fannkuch,spectral_norm,nqueens",
@@ -439,7 +453,7 @@ static GATES: [Gate; 15] = [
                 profile: Profile::Release,
             },
             Step::Check(Check::Bench(&[
-                "--impls=oracle,x2",
+                "--impls=oracle,nojit",
                 "--tag=gate6",
                 "--require-faster=all",
                 "--baseline-tag=gate5",
@@ -464,7 +478,7 @@ static GATES: [Gate; 15] = [
                 profile: Profile::Release,
             },
             Step::Check(Check::Bench(&[
-                "--impls=oracle,x2",
+                "--impls=oracle,nojit",
                 "--tag=gate7",
                 "--gc-stats",
             ])),
@@ -506,7 +520,7 @@ static GATES: [Gate; 15] = [
                 profile: Profile::Release,
             },
             Step::Check(Check::Bench(&[
-                "--impls=oracle,x2",
+                "--impls=oracle,nojit",
                 "--tag=gate8",
                 "--require-faster=all",
                 "--require-geomean=2.0",
@@ -530,7 +544,7 @@ static GATES: [Gate; 15] = [
             // slower in geomean. Runs interleave the two binaries per kernel; best of 10 keeps the
             // per-kernel floor within ~0.5% so the 20-kernel geomean resolves 2%.
             Step::Check(Check::BenchNoHot(&[
-                "--impls=x2,x2-no-hot",
+                "--impls=nojit,x2-no-hot",
                 "--tag=gate9",
                 "--runs=10",
                 "--require-geomean-within=x2-no-hot:0.02",
@@ -653,7 +667,7 @@ static GATES: [Gate; 15] = [
                 modes: &[Mode::Jit, Mode::JitStress],
                 profile: Profile::ReleaseX86,
             },
-            Step::Check(Check::FuzzWith(&["--jit-stress"])),
+            Step::Check(Check::FuzzWith(&["--mode=jit", "--jit-stress"])),
             Step::Check(Check::Bench(&[
                 "--impls=oracle,jit",
                 "--tag=gate14",
@@ -892,7 +906,7 @@ impl Session {
     fn check(&mut self, check: Check) -> Result<(), Failure> {
         match check {
             Check::Vectors => vectors::regenerate(),
-            Check::Fuzz => fuzz::gate(&self.x2(Profile::Release)?, &[]),
+            Check::Fuzz => fuzz::gate(&self.x2(Profile::Release)?, &["--mode=interp"]),
             Check::FuzzWith(flags) => fuzz::gate(&self.x2(Profile::Release)?, flags),
             Check::CapiSync => capi::sync_command(&strings(&["--check"])),
             Check::BuiltinDocs => {
@@ -957,8 +971,14 @@ impl Session {
                 })?;
                 let output = Command::new("sh")
                     .arg("-c")
-                    .arg("exec \"$0\" --gc-verify capi/tests/numpy/smoke.py 2>&1")
+                    .arg("exec \"$0\" \"$@\" 2>&1")
                     .arg(&x2)
+                    .args([
+                        "--jit=off",
+                        "--baseline=off",
+                        "--gc-verify",
+                        "capi/tests/numpy/smoke.py",
+                    ])
                     .current_dir(root())
                     .env("PYTHONPATH", root().join(NUMPY_WORKDIR).join("site"))
                     .output()
@@ -998,7 +1018,7 @@ impl Session {
                 let mut missing = Vec::new();
                 for kernel in kernels {
                     let output = Command::new(&x2)
-                        .args(["--jit=on", "--jit-dump=trace"])
+                        .args(["--jit=on", "--baseline=off", "--jit-dump=trace"])
                         .arg(root().join("bench").join(format!("{kernel}.py")))
                         .current_dir(root())
                         .output()
@@ -1252,7 +1272,10 @@ mod tests {
         assert!(corpus_modes.contains(&(Mode::JitStress, Profile::ReleaseX86)));
         assert!(corpus_modes.contains(&(Mode::JitGcVerify, Profile::Release)));
         assert!(actions.contains(&Action::Check(Check::Traces(JIT_KERNELS))));
-        assert!(actions.contains(&Action::Check(Check::FuzzWith(&["--jit-stress"]))));
+        assert!(actions.contains(&Action::Check(Check::FuzzWith(&[
+            "--mode=jit",
+            "--jit-stress"
+        ]))));
         assert!(packages(&GATES).contains(&"jit"));
     }
 

@@ -59,10 +59,20 @@ impl Profile {
 }
 
 /// Repository root: the parent of the `xtask` directory.
+///
+/// Read from the `CARGO_MANIFEST_DIR` that `cargo run` (the `cargo x` alias) sets when it starts
+/// xtask, not the one compiled in: Cargo does not rebuild xtask when a target directory moves to
+/// another checkout, and a compiled-in path would keep acting on the old one.
 pub fn root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask lives inside the workspace")
+    static ROOT: LazyLock<PathBuf> = LazyLock::new(|| {
+        let manifest = env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is unset: run xtask as `cargo x`");
+        PathBuf::from(manifest)
+            .parent()
+            .expect("xtask lives inside the workspace")
+            .to_path_buf()
+    });
+    &ROOT
 }
 
 /// The command line of `cmd`, with the environment it sets, for logs.

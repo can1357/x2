@@ -11,7 +11,8 @@ pub fn run_command(args: &[String]) -> Result<(), Failure> {
 }
 
 /// Runs 10,000 deterministic programs, 1,000 per level 1–5 and dispatch driver, with `flags`
-/// passed to the fuzzer for every x2 run (the JIT modes of Gate 14).
+/// passed to the fuzzer for every x2 run (its tiers: `--mode=interp`, or the JIT modes of Gate
+/// 14).
 pub fn gate(x2: &Path, flags: &[&str]) -> Result<(), Failure> {
     for (driver, seed_base) in [("match", 0), ("threaded", 5)] {
         for level in 1..=5 {

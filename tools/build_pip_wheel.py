@@ -4,9 +4,10 @@ CPython's bundled `ensurepip/_bundled/pip-<version>-py3-none-any.whl` is copied 
 `pip/_vendor/packaging/tags.py:generic_tags` offers `cp3X-abi3-<platform>` tags (X from 14
 down to 2) between x2's own `x2315-x2_315_<multiarch>` ABI and `none`, so pip running on
 x2 installs stable-ABI wheels built for CPython, which x2 loads. `abi3t` is not offered
-(x2 refuses those binaries), and neither is `cp315-abi3`: from 3.15 on a wheel tagged
-`cp315-abi3.abi3t` ships only `.abi3t.so` files (cryptography 50), so pip picks the same
-project's `cp311-abi3` wheel instead. The wheel's RECORD is rehashed.
+(CPython's default build offers none either), and neither is `cp315-abi3`: from 3.15 on a wheel
+tagged `cp315-abi3.abi3t` ships only `.abi3t.so` files (cryptography 50), which x2 loads since
+ADR 0123 but no wheel of that kind has been tried yet, so pip keeps picking the same project's
+`cp311-abi3` wheel. The wheel's RECORD is rehashed.
 
 x2's `_sysconfigdata` sets `WHEEL_PKG_DIR` to `<checkout>/target/wheels` when that directory
 holds a `pip-*.whl`; ensurepip then prefers it over its bundled wheel, else installs stock pip.
@@ -40,7 +41,7 @@ NEW = """\
         abis.append("none")
     # x2 loads binaries built for CPython's stable ABI (x2 ADR 0078): offer
     # cp3X-abi3 between x2's own ABI and "none", in cpython_tags' order. From
-    # 3.15 on an abi3 wheel may hold .abi3t binaries, which x2 refuses.
+    # 3.15 on an abi3 wheel may hold only .abi3t binaries (x2 ADR 0123).
     stable = sys.implementation.name == "x2" and interpreter == "x2" + interpreter_version()
     for abi in abis:
         if abi == "none" and stable:

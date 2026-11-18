@@ -25,8 +25,9 @@ Killing this process kills CMD's process group on the host.
     tools/remote.py                     # sync only
     tools/remote.py --prune             # delete remote trees whose local checkout is gone
 
-The next sync overwrites remote edits to synced files; files only the host has (target/, results)
-stay until removed there. Host: -H, else $X2_REMOTE_HOST, else xeon.internal.
+The next sync overwrites remote edits to synced files; files only the host has (target/, results,
+--with paths after their call) stay until removed there. Host: -H, else $X2_REMOTE_HOST, else
+xeon.internal.
 """
 
 import argparse
@@ -269,11 +270,11 @@ def agent_sync():
         if req["digest"] == tree["digest"]:
             want = {rel: e[:3] for rel, e in files.items()}
         else:
-            # Paths synced with --with stay until a later manifest names them again.
-            want = {rel: e[:3] for rel, e in files.items() if e[2]}
-            want.update(manifest)
+            want = manifest
         changed = [r for r, e in want.items() if r in stale or r not in files or files[r][:2] != e[:2]]
-        removed = [r for r in files if r not in want]
+        # A --with path is the host's once written: no later sync restores or deletes it (records
+        # from before this rule still list some; they are dropped below, not unlinked).
+        removed = [r for r in files if r not in want and not files[r][2]]
         missing = sorted({h for h in (want[r][1] for r in changed) if not os.path.exists(blob_path(h))})
         send_json(wr, {"missing": missing})
 
@@ -296,7 +297,13 @@ def agent_sync():
             kind, h, extra = want[rel]
             st = materialize(root, rel, kind, h)
             files[rel] = [kind, h, extra, st.st_size, st.st_mtime_ns]
-        tree["digest"], tree["used"], tree["source"] = req["digest"], time.time(), req["source"]
+        handed_over = [rel for rel, e in files.items() if e[2]]
+        for rel in handed_over:
+            del files[rel]
+        # The record no longer holds the --with paths, so it no longer matches this digest; the
+        # same request again rewrites them.
+        digest = None if handed_over else req["digest"]
+        tree["digest"], tree["used"], tree["source"] = digest, time.time(), req["source"]
         save_tree(path, tree)
     send_json(wr, {"changed": len(changed), "removed": len(removed), "blobs": len(missing), "bytes": received})
 
@@ -304,15 +311,22 @@ def agent_sync():
 def agent_run(spec):
     cwd = os.path.expanduser(spec["cwd"])
     os.makedirs(cwd, exist_ok=True)  # the local cwd may be an unsynced (ignored) directory
-    # Both forms get one login environment: bash -c alone picks up ~/.bashrc only in some setups
-    # (stdin a socket), and x2's build scripts rerun when PATH changes.
+    # Both forms keep the environment `ssh HOST CMD` gives (the login shell's, which ran this
+    # agent): x2's build scripts rerun when PATH changes, so it must not depend on the form or
+    # differ from plain ssh. A plain `bash -c` sources ~/.bashrc when stdin is a socket and
+    # $BASH_ENV always, which prepend PATH again; a login bash adds /etc/profile.d, whose ccache
+    # directory then sat between two copies of kache's compiler shims, and each shim ran the
+    # other until kache gave up. The script's own children still get $BASH_ENV.
+    env = dict(os.environ)
     if "script" in spec:
-        cmd = ["bash", "-lc", spec["script"]]
+        bash_env = env.pop("BASH_ENV", None)
+        restore = "" if bash_env is None else f"export BASH_ENV={shlex.quote(bash_env)}; "
+        cmd = ["bash", "--norc", "--noprofile", "-c", restore + spec["script"]]
     else:
-        cmd = ["bash", "-lc", 'exec "$@"', "bash", *spec["argv"]]
+        cmd = spec["argv"]
     tty = spec["tty"]
     try:
-        proc = subprocess.Popen(cmd, cwd=cwd, start_new_session=not tty)
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, start_new_session=not tty)
     except OSError as e:
         print(f"remote: {e}", file=sys.stderr)
         return 127
@@ -578,7 +592,8 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-H", "--host", default=os.environ.get("X2_REMOTE_HOST", DEFAULT_HOST))
     ap.add_argument("--with", dest="extras", action="append", default=[], metavar="PATH",
-                    help="also sync this ignored file or directory (it stays on the host afterwards)")
+                    help="also write this ignored file or directory to the host; afterwards the "
+                         "host's copy is its own: later syncs neither restore nor delete it")
     ap.add_argument("--pull", action="append", default=[], metavar="PATH",
                     help="after CMD, copy PATH (relative to the cwd) back from the host, overwriting it here")
     ap.add_argument("--no-sync", action="store_true", help="run against the source the host already has")

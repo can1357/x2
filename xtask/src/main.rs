@@ -21,7 +21,9 @@ const USAGE: &str = "usage: cargo x <command> [args]
                                   PLAN-2.md for Gates 10-14)
   corpus [tier|path ...] [flags]  program tests against their blessed expectations; flags:
                                   --impl=x2|oracle --driver=match|threaded --gc-stress --no-quicken
-                                  --deopt-stress --step-reenter --jit=on|off --jit-stress --features=a,b --strict
+                                  --deopt-stress --step-reenter --features=a,b --strict
+                                  --mode=interp|baseline|jit|tiers|default (default interp: the
+                                  interpreter alone) --jit=on|off --jit-stress --baseline=off|on|always
   t0 [kind ...]                   front-end dumps (tokens, ast, ast-pos, sym) against the oracle
   bless [tier|path ...]           lint, run three times under the oracle, write the .out files
   lint [tier|path ...]            lint program tests
@@ -30,7 +32,7 @@ const USAGE: &str = "usage: cargo x <command> [args]
   vectors                         regenerate corpus/vectors/out/*.jsonl with the oracle
   import-probe [flags]            import every top-level stdlib module in x2; fails on any failure
                                   not listed in corpus/import_probe.xfail
-  capi-test [name ...] [flags]    C API test extensions: x2 vs oracle (--gc-stress --gc-verify --driver D --keep-going)
+  capi-test [name ...] [flags]    C API test extensions: x2 vs oracle (--mode=M --gc-stress --gc-verify --driver D --keep-going)
   capi-sync [--check|--record|--force]  rebuild/check capi/include from the oracle + capi/PATCHES, regenerate C API export lists
   fuzz [flags]                    differential random programs; --count N --seed S --level 1-6
   bench [kernel ...] [flags]      check and time bench/ kernels; appends to bench/history.jsonl

@@ -25,6 +25,9 @@
 # No pip, venv, ssl or threads are needed under x2: the pure-Python build tools are put on
 # x2's path with PYTHONPATH (WORKDIR/hvenv's site-packages), and the wheel is unpacked by
 # `installer` into WORKDIR/site. numpy itself is not patched.
+# The build runs x2 with its defaults (the JIT and the baseline tier on); the smoke test and
+# the test subsets name their tiers: the defaults, and the interpreter alone (`--jit=off
+# --baseline=off`); the subsets also run the tracing JIT alone (`--jit=on --baseline=off`).
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
@@ -106,27 +109,33 @@ fi
 HSITE=$("$WORK/hvenv/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 
 # 5. smoke test from outside the source tree (so the installed numpy is imported): the same
-#    script under x2 and under the host Python with the PyPI numpy wheel; outputs must match
+#    script under x2 (its defaults, then the interpreter alone) and under the host Python with
+#    the PyPI numpy wheel; outputs must match
 cd "$WORK"
 "$WORK/hvenv/bin/python" -m pip install -q "numpy==$NUMPY_VERSION"
 "$WORK/hvenv/bin/python" "$ROOT/capi/tests/numpy/smoke.py" > "$WORK/smoke.cpython.txt" 2>&1
 PYTHONPATH=$WORK/site "$X2" "$ROOT/capi/tests/numpy/smoke.py" > "$WORK/smoke.x2.txt" 2>&1 || true
-if diff -u "$WORK/smoke.cpython.txt" "$WORK/smoke.x2.txt" > "$WORK/smoke.diff"; then
-    echo "smoke: identical to CPython ($(wc -l < "$WORK/smoke.x2.txt") lines)"
-else
-    echo "smoke: differs from CPython, see $WORK/smoke.diff"
-    head -40 "$WORK/smoke.diff"
-    SMOKE_FAILED=1
-fi
+PYTHONPATH=$WORK/site "$X2" --jit=off --baseline=off "$ROOT/capi/tests/numpy/smoke.py" \
+    > "$WORK/smoke.x2-interp.txt" 2>&1 || true
+for mode in x2 x2-interp; do
+    if diff -u "$WORK/smoke.cpython.txt" "$WORK/smoke.$mode.txt" > "$WORK/smoke.$mode.diff"; then
+        echo "smoke ($mode): identical to CPython ($(wc -l < "$WORK/smoke.$mode.txt") lines)"
+    else
+        echo "smoke ($mode): differs from CPython, see $WORK/smoke.$mode.diff"
+        head -40 "$WORK/smoke.$mode.diff"
+        SMOKE_FAILED=1
+    fi
+done
 echo "numpy installed in $WORK/site (PYTHONPATH=$WORK/site $X2 ...)"
 
 [ "${NUMPY_TESTS:-0}" = 1 ] || exit "${SMOKE_FAILED:-0}"
 
 # Gate 12 test subsets: numpy's test modules listed in capi/tests/numpy/gate12.txt, one process
 # per module, under the host Python with the PyPI wheel and under x2 (pytest and hypothesis from
-# WORKDIR/pytest-site, pure Python) twice: plain and with --jit=on; minus the tests in
-# capi/tests/numpy/deselect.txt (with their reasons). Every listed module must pass on x2, in both
-# modes, as many tests as on CPython, with no failures or errors; the totals are printed last.
+# WORKDIR/pytest-site, pure Python) three times: the interpreter alone (--jit=off --baseline=off),
+# the tracing JIT alone (--jit=on --baseline=off) and x2's defaults; minus the tests in
+# capi/tests/numpy/deselect.txt (with their reasons). Every listed module must pass on x2, in every
+# mode, as many tests as on CPython, with no failures or errors; the totals are printed last.
 "$WORK/hvenv/bin/python" -m pip install -q "pytest==$PYTEST_VERSION" "hypothesis==$HYPOTHESIS_VERSION"
 "$WORK/hvenv/bin/python" -m pip install -q --upgrade --target "$WORK/pytest-site" \
     "pytest==$PYTEST_VERSION" "hypothesis==$HYPOTHESIS_VERSION"
@@ -139,16 +148,19 @@ CPYTHON_NUMPY=$("$WORK/hvenv/bin/python" -c 'import numpy, os; print(os.path.dir
     "$WORK/tests.cpython.json" --deselect "$DESELECT" $MODULES
 # shellcheck disable=SC2086
 PYTHONPATH=$WORK/site:$WORK/pytest-site "$WORK/hvenv/bin/python" "$TOOL" run "$X2" \
-    "$WORK/site/numpy" "$WORK/tests.x2.json" --timeout 300 --deselect "$DESELECT" $MODULES
+    "$WORK/site/numpy" "$WORK/tests.x2-interp.json" --flag=--jit=off --flag=--baseline=off \
+    --timeout 300 --deselect "$DESELECT" $MODULES
 # shellcheck disable=SC2086
 PYTHONPATH=$WORK/site:$WORK/pytest-site "$WORK/hvenv/bin/python" "$TOOL" run "$X2" \
-    "$WORK/site/numpy" "$WORK/tests.x2-jit.json" --flag=--jit=on --timeout 600 \
-    --deselect "$DESELECT" $MODULES
+    "$WORK/site/numpy" "$WORK/tests.x2-jit.json" --flag=--jit=on --flag=--baseline=off \
+    --timeout 600 --deselect "$DESELECT" $MODULES
+# shellcheck disable=SC2086
+PYTHONPATH=$WORK/site:$WORK/pytest-site "$WORK/hvenv/bin/python" "$TOOL" run "$X2" \
+    "$WORK/site/numpy" "$WORK/tests.x2-default.json" --timeout 600 --deselect "$DESELECT" $MODULES
 status=${SMOKE_FAILED:-0}
-"$WORK/hvenv/bin/python" "$TOOL" compare --require-all "$WORK/tests.cpython.json" \
-    "$WORK/tests.x2.json" > "$WORK/tests.compare.txt" || status=1
-"$WORK/hvenv/bin/python" "$TOOL" compare --require-all "$WORK/tests.cpython.json" \
-    "$WORK/tests.x2-jit.json" > "$WORK/tests.compare-jit.txt" || status=1
-grep -v ' yes ' "$WORK/tests.compare.txt" | grep -v '^$' | sed 's/^/plain: /'
-grep -v ' yes ' "$WORK/tests.compare-jit.txt" | grep -v '^$' | sed 's/^/--jit=on: /'
+for mode in interp jit default; do
+    "$WORK/hvenv/bin/python" "$TOOL" compare --require-all "$WORK/tests.cpython.json" \
+        "$WORK/tests.x2-$mode.json" > "$WORK/tests.compare-$mode.txt" || status=1
+    grep -v ' yes ' "$WORK/tests.compare-$mode.txt" | grep -v '^$' | sed "s/^/$mode: /"
+done
 exit $status
