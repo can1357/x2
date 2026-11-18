@@ -144,6 +144,20 @@ impl CodeFlags {
             Self::GENERATOR.0 | Self::COROUTINE.0 | Self::ASYNC_GENERATOR.0,
         ))
     }
+
+    /// First slot of the parameters of code with these flags ([`CodeUnit::param_base`]).
+    pub const fn param_base(self) -> u32 {
+        self.is_resumable() as u32 + !self.contains(Self::OPTIMIZED) as u32
+    }
+
+    /// Number of parameter slots of code with these flags and counts
+    /// ([`CodeUnit::param_count`]).
+    pub const fn param_count(self, argcount: u32, kwonly: u32) -> u32 {
+        argcount
+            + kwonly
+            + self.contains(Self::VARARGS) as u32
+            + self.contains(Self::VARKEYWORDS) as u32
+    }
 }
 
 bit_flags! {
@@ -569,15 +583,12 @@ impl CodeUnit {
     /// bodies reserve the next slot for the namespace mapping `LOAD_NAME` reads (slot 0, or
     /// slot 1 in a top-level-await module, which is a coroutine).
     pub const fn param_base(&self) -> u32 {
-        self.flags.is_resumable() as u32 + !self.flags.contains(CodeFlags::OPTIMIZED) as u32
+        self.flags.param_base()
     }
 
     /// Number of parameter slots, `*args` and `**kwargs` included.
     pub const fn param_count(&self) -> u32 {
-        self.argcount
-            + self.kwonly
-            + self.flags.contains(CodeFlags::VARARGS) as u32
-            + self.flags.contains(CodeFlags::VARKEYWORDS) as u32
+        self.flags.param_count(self.argcount, self.kwonly)
     }
 
     /// The text of name `index`.

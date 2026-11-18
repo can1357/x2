@@ -789,7 +789,11 @@ fn mp_start_method_values_are_checked_at_start_up() {
             run.xoptions,
             [("mp_start_method".to_owned(), Some(method.to_owned()))]
         );
-        assert!(invocation(&["-c", "pass"], &variable(method)).xoptions.is_empty());
+        assert!(
+            invocation(&["-c", "pass"], &variable(method))
+                .xoptions
+                .is_empty()
+        );
     }
     let fatal = |origin: &str| {
         format!(
@@ -804,15 +808,38 @@ fn mp_start_method_values_are_checked_at_start_up() {
         }
     };
     let option = "-X mp_start_method";
-    rejected(&["-X", "mp_start_method=threads", "-c", "pass"], &no_environment, option);
-    rejected(&["-X", "mp_start_method=Fork", "-c", "pass"], &no_environment, option);
-    rejected(&["-X", "mp_start_method=", "-c", "pass"], &no_environment, option);
-    rejected(&["-X", "mp_start_method", "-c", "pass"], &no_environment, option);
+    rejected(
+        &["-X", "mp_start_method=threads", "-c", "pass"],
+        &no_environment,
+        option,
+    );
+    rejected(
+        &["-X", "mp_start_method=Fork", "-c", "pass"],
+        &no_environment,
+        option,
+    );
+    rejected(
+        &["-X", "mp_start_method=", "-c", "pass"],
+        &no_environment,
+        option,
+    );
+    rejected(
+        &["-X", "mp_start_method", "-c", "pass"],
+        &no_environment,
+        option,
+    );
     rejected(&["-c", "pass"], &variable("threads"), "X2_MP_START_METHOD");
     // The option decides alone when given: a bad variable is then not looked at, and a good
     // one does not excuse a bad option.
-    invocation(&["-X", "mp_start_method=spawn", "-c", "pass"], &variable("threads"));
-    rejected(&["-X", "mp_start_method=threads", "-c", "pass"], &variable("fork"), option);
+    invocation(
+        &["-X", "mp_start_method=spawn", "-c", "pass"],
+        &variable("threads"),
+    );
+    rejected(
+        &["-X", "mp_start_method=threads", "-c", "pass"],
+        &variable("fork"),
+        option,
+    );
     // An empty variable is unset, and `-E`/`-I` do not read it.
     invocation(&["-c", "pass"], &variable(""));
     invocation(&["-E", "-c", "pass"], &variable("threads"));

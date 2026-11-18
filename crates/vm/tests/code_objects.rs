@@ -214,8 +214,20 @@ fn cache_arrays_and_kblock_header() {
     // SAFETY: `kbase` is the code's own K block.
     let header = unsafe { code::kblock_header(code.kbase()) };
     assert!(header.attr.is_null() && header.iter.is_null());
+    // The canonical words of code that never ran: the execution copy's with `ENTER` at the
+    // entry, in a cache block holding only them, which `materialise` completes in place.
+    assert_eq!(code.instruction_bytes(), 4 * unit.code.len());
+    assert_eq!(code.canon(), unit.code.as_slice());
+    let canon = code.canon().as_ptr();
+    assert_eq!(code.instruction_bytes(), 8 * unit.code.len());
+    assert!(!code.is_materialised() && code.attr_sites().is_empty());
     code::materialise(&mut vm, code).expect("materialise");
     assert!(code.is_materialised());
+    assert_eq!(
+        code.canon().as_ptr(),
+        canon,
+        "the canonical words stay in place"
+    );
     // SAFETY: as above.
     assert_eq!(unsafe { code.at(0).read() }, unit.code[0], "ENTER restored");
     assert_eq!(

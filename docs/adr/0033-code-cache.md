@@ -17,7 +17,11 @@ the verifier is mandatory for anything loaded from disk.
   FNV-1a hash of every opcode's byte, mnemonic, operand layout and canonical opcode), then the
   `CodeUnit` tree: canonical instruction words, the typed constant pool (nested units as
   children), names, slot names, cells, the immutable site records, the exception, position,
-  loop and live-top tables, flags, names and filename. Decoding checks every length against
+  loop and live-top tables, flags, names and filename. Since format 3 (Nov 18) a blob holds
+  one string table (each distinct name and string constant once, with its kind and whether
+  the runtime interns it) and fixed-size little-endian table records, so the runtime builds
+  code objects from the blob in place (`compiler::cache::Blob`, `vm::code::load_blob`)
+  without an intermediate `CodeUnit`. Decoding checks every length against
   the bytes left before allocating, bounds nesting, validates strings, rejects trailing bytes,
   and runs `compiler::verify` on the result; it returns an error and never panics.
 - **Store** (`vm::source::compile_module`, used for every module the native importer loads
@@ -52,7 +56,7 @@ the verifier is mandatory for anything loaded from disk.
 
 - **Verification happens before writing.** A unit is written only after it passes
   `compiler::verify`; a read of a file x2 wrote accepts a blob only when its trailer matches, then decodes it
-  with the same strict, bounds-checked parser (`decode_unverified`) without re-running the
+  with the same strict, bounds-checked parser (`Blob::new`, which `decode_unverified` uses) without re-running the
   verifier. This departs from PLAN §2.6's "verifier on anything loaded from disk": the
   bytes loaded are exactly bytes that passed the verifier of an x2 build with the same bytecode
   format (the format magic is part of the key; `FORMAT_VERSION` is bumped when code generation

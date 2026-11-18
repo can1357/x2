@@ -1,26 +1,39 @@
 //! The on-disk form of a [`CodeUnit`] (PLAN.md §2.6): little-endian, canonical words only,
-//! never quickened state.
+//! never quickened state, laid out so a loader reads it in place.
 //!
 //! A blob is `b"X2CO"`, the 64-bit [`magic`] (the format version and a hash of the opcode
-//! table, so a build with other opcodes never accepts a stale blob), then the root unit:
+//! table, so a build with other opcodes never accepts a stale blob), the string table, then
+//! the root unit:
 //!
-//! - strings: `u32` byte length and UTF-8 bytes (constant strings: the compiler's generalised
-//!   UTF-8, lone surrogates as three-byte sequences);
-//! - scalars: `name`, `qualname`, `filename`, then `first_line`, `flags`, `argcount`,
-//!   `posonly`, `kwonly`, `nlocals`, `framesize` as `u32`;
-//! - sequences, each a `u32` count then the items: the code words, the constants (a tag
-//!   byte and its payload), the child units (recursively), the names, the slot names, the
-//!   cells, the sites (attribute and global names, call sites, the item count, iterator
-//!   kinds), the exception table, the position table, the loop headers;
-//! - the docstring index (a presence byte and a `u32`) and the live-top table (`u16`s).
+//! - the string table, written once per blob: a `u32` count, one kind byte per string (ASCII,
+//!   UTF-8, or the compiler's generalised UTF-8 with lone surrogates as three-byte sequences;
+//!   plus a flag for strings the runtime interns), the `u32` end offset of each string, then
+//!   the bytes of all of them. Units name strings (`name`, `qualname`, `filename`, the names,
+//!   string constants) by `u32` index, so a name every function of a module uses is stored
+//!   and built once;
+//! - a unit: its three string indices, then `first_line`, `flags`, `argcount`, `posonly`,
+//!   `kwonly`, `nlocals`, `framesize` as `u32`; then tables, each a `u32` count and
+//!   fixed-size little-endian records a loader reads as slices of the blob ([`Records`]): the
+//!   code words, the names (string indices), the slot names, the cells, the attribute and
+//!   global site names, the call sites' keyword-name constants ([`NO_INDEX`] for none), the
+//!   item-site count (one `u32`), the iterator kinds, the exception table, the position
+//!   table, the loop headers, the docstring constant (one `u32`, [`NO_INDEX`] for none), the
+//!   live-top table (`u16`s); then the child count, the constants (a count, then each a tag
+//!   byte and its payload) and the child units (recursively).
 //!
 //! [`decode`] trusts nothing: every length is checked against the bytes left before
-//! anything is allocated, nesting is bounded, strings must be well formed, and the decoded
-//! tree must pass [`crate::verify`] (mandatory for anything loaded from disk). Any failure
-//! is a [`CacheError`]; decoding never panics. [`decode_unverified`] is the same parse
-//! without the verifier, for bytes whose integrity is established otherwise ([`checksum`]).
+//! anything is allocated, nesting is bounded, strings must be well formed, every index a
+//! loader follows (strings, earlier constants, names, children, keyword-name and docstring
+//! constants) must be in range, and the decoded tree must pass [`crate::verify`] (mandatory
+//! for anything loaded from disk). Any failure is a [`CacheError`]; decoding never panics.
+//! [`Blob::new`] is the same checked parse without the verifier, for bytes whose integrity is
+//! established otherwise ([`checksum`]); it indexes the blob without copying it, and
+//! [`decode_unverified`] turns that index into a [`CodeUnit`].
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
+use std::marker::PhantomData;
 use std::sync::LazyLock;
 
 use abi::{Ins, Op};
@@ -38,13 +51,33 @@ use crate::code::{
 /// without verifying again (ADR 0033). Edits to the compiler's, front end's, `abi`'s and
 /// `unicode`'s sources change [`magic`] by themselves (the build script hashes them); bump this
 /// for a deliberate format change.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 /// The first bytes of every blob.
 const TAG: [u8; 4] = *b"X2CO";
 
 /// Deepest nesting of child units accepted (the compiler's own nesting limit is lower).
 const MAX_DEPTH: usize = 256;
+
+/// The smallest encoded unit: three string indices, seven scalars, twelve table counts, the
+/// item count, the docstring index, the child and constant counts.
+const MIN_UNIT_BYTES: usize = 4 * (3 + 7 + 12 + 2 + 2);
+
+/// The index a blob stores for "none": a call site without keyword names, a unit without a
+/// docstring (the runtime's `NO_KWNAMES` has the same value).
+pub const NO_INDEX: u32 = u32::MAX;
+
+/// String-table kind: ASCII text.
+const STR_ASCII: u8 = 0;
+/// String-table kind: UTF-8 text with a non-ASCII character.
+const STR_TEXT: u8 = 1;
+/// String-table kind: generalised UTF-8 with a lone surrogate.
+const STR_SURROGATES: u8 = 2;
+/// The kind bits of a string-table kind byte.
+const STR_KIND: u8 = 0x03;
+/// String-table flag: the runtime interns the string (a name, or a constant that looks like
+/// an identifier).
+const STR_INTERNED: u8 = 0x80;
 
 /// Why a blob was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,12 +141,29 @@ static MAGIC: LazyLock<u64> = LazyLock::new(|| {
     hash
 });
 
-/// Serialises `unit` (and its children) into a blob [`decode`] accepts.
+/// Serialises `unit` (and its children) into a blob [`decode`] and [`Blob::new`] accept.
 pub fn encode(unit: &CodeUnit) -> Vec<u8> {
-    let mut out = Writer(Vec::with_capacity(64 + unit.code.len() * 8));
+    let mut strings = StringTable::default();
+    let mut units = Writer(Vec::with_capacity(64 + unit.code.len() * 8));
+    units.unit(unit, &mut strings);
+    let text_len: usize = strings.entries.iter().map(|entry| entry.0.len()).sum();
+    let capacity = 16 + strings.entries.len() * 5 + text_len + units.0.len();
+    let mut out = Writer(Vec::with_capacity(capacity));
     out.0.extend_from_slice(&TAG);
     out.u64(magic());
-    out.unit(unit);
+    out.count(strings.entries.len());
+    for &(_, kind) in &strings.entries {
+        out.u8(kind);
+    }
+    let mut end = 0;
+    for &(text, _) in &strings.entries {
+        end += text.len();
+        out.count(end);
+    }
+    for &(text, _) in &strings.entries {
+        out.0.extend_from_slice(text);
+    }
+    out.0.extend_from_slice(&units.0);
     out.0
 }
 
@@ -137,18 +187,912 @@ pub fn decode(bytes: &[u8]) -> Result<CodeUnit, CacheError> {
 /// # Errors
 /// As [`decode`], except that the verifier does not run.
 pub fn decode_unverified(bytes: &[u8]) -> Result<CodeUnit, CacheError> {
-    let mut input = Reader { bytes, at: 0 };
-    if input.take(TAG.len())? != TAG {
-        return Err(invalid("not a code cache blob"));
+    let index = Index::new(bytes)?;
+    let strings: Vec<CachedStr<'_>> = index.strings(bytes).collect();
+    UnitView {
+        bytes,
+        index: &index,
+        header: &index.units[0],
     }
-    if input.u64()? != magic() {
-        return Err(invalid("written by another x2 build"));
+    .to_unit(&strings)
+}
+
+/// A blob checked by the strict parse and indexed for loading in place.
+///
+/// Building it checks everything [`decode_unverified`] checks (it is that parse) but copies
+/// nothing: the string table, the tables of every unit and the constants are read from the
+/// blob's bytes when a loader asks for them. Only the per-unit index (one small record per
+/// unit) is allocated.
+#[derive(Debug)]
+pub struct Blob {
+    /// The encoded blob.
+    bytes: Vec<u8>,
+    /// Where its parts are.
+    index: Index,
+}
+
+impl Blob {
+    /// Checks and indexes `bytes`, a blob [`encode`] produced.
+    ///
+    /// # Errors
+    /// As [`decode_unverified`].
+    pub fn new(bytes: Vec<u8>) -> Result<Self, CacheError> {
+        let index = Index::new(&bytes)?;
+        Ok(Self { bytes, index })
     }
-    let unit = input.unit(0)?;
-    if input.at != bytes.len() {
-        return Err(invalid("trailing bytes"));
+
+    /// The encoded blob.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
-    Ok(unit)
+
+    /// The string table, in index order.
+    pub fn strings(&self) -> impl ExactSizeIterator<Item = CachedStr<'_>> {
+        self.index.strings(&self.bytes)
+    }
+
+    /// The root unit.
+    pub fn root(&self) -> UnitView<'_> {
+        UnitView {
+            bytes: &self.bytes,
+            index: &self.index,
+            header: &self.index.units[0],
+        }
+    }
+}
+
+/// How a string of a blob's string table is encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrKind {
+    /// ASCII text.
+    Ascii,
+    /// UTF-8 text with a non-ASCII character.
+    Text,
+    /// The compiler's generalised UTF-8 with a lone surrogate (a three-byte sequence).
+    Surrogates,
+}
+
+/// One string of a blob's string table, validated for its kind.
+#[derive(Clone, Copy, Debug)]
+pub struct CachedStr<'a> {
+    /// The encoded bytes.
+    bytes: &'a [u8],
+    /// How they are encoded.
+    kind: StrKind,
+    /// Whether the runtime interns the string.
+    interned: bool,
+}
+
+impl<'a> CachedStr<'a> {
+    /// How the string is encoded.
+    pub const fn kind(self) -> StrKind {
+        self.kind
+    }
+
+    /// Whether the runtime interns it: a name (`co_name`, `co_names`) or a constant made of
+    /// ASCII letters, digits and `_` only (CPython's `all_name_chars`).
+    pub const fn interned(self) -> bool {
+        self.interned
+    }
+
+    /// The text, unless it holds a surrogate.
+    pub const fn as_str(self) -> Option<&'a str> {
+        match self.kind {
+            StrKind::Surrogates => None,
+            StrKind::Ascii | StrKind::Text => {
+                // SAFETY: the blob's parse accepted an ASCII or UTF-8 kind only for bytes
+                // that `str::from_utf8` accepts.
+                Some(unsafe { std::str::from_utf8_unchecked(self.bytes) })
+            }
+        }
+    }
+
+    /// The string as the compiler's constant.
+    pub fn to_py_string(self) -> PyString {
+        if let Some(text) = self.as_str() {
+            let mut value = PyString::new();
+            value.push_str(text);
+            return value;
+        }
+        // The parse accepted these bytes with this very function.
+        py_string(self.bytes).unwrap_or_default()
+    }
+}
+
+/// A table record of `N` little-endian bytes.
+pub trait Record<const N: usize>: Copy {
+    /// The record encoded in `bytes`.
+    fn read(bytes: &[u8; N]) -> Self;
+}
+
+impl Record<4> for u32 {
+    fn read(bytes: &[u8; 4]) -> Self {
+        Self::from_le_bytes(*bytes)
+    }
+}
+
+impl Record<2> for u16 {
+    fn read(bytes: &[u8; 2]) -> Self {
+        Self::from_le_bytes(*bytes)
+    }
+}
+
+impl Record<4> for Ins {
+    fn read(bytes: &[u8; 4]) -> Self {
+        Self::from_bits(u32::from_le_bytes(*bytes))
+    }
+}
+
+impl Record<4> for NameIdx {
+    fn read(bytes: &[u8; 4]) -> Self {
+        Self::new(u32::from_le_bytes(*bytes))
+    }
+}
+
+impl Record<4> for ConstIdx {
+    fn read(bytes: &[u8; 4]) -> Self {
+        Self::new(u32::from_le_bytes(*bytes))
+    }
+}
+
+impl Record<9> for CellDesc {
+    fn read(bytes: &[u8; 9]) -> Self {
+        let [n0, n1, n2, n3, tag, v0, v1, v2, v3] = *bytes;
+        let value = u32::from_le_bytes([v0, v1, v2, v3]);
+        Self {
+            name: NameIdx::new(u32::from_le_bytes([n0, n1, n2, n3])),
+            // The parse accepted only tags 0 and 1.
+            source: if tag == 0 {
+                CellSource::Slot(value)
+            } else {
+                CellSource::Closure(value)
+            },
+        }
+    }
+}
+
+impl Record<1> for IterSite {
+    fn read(&[tag]: &[u8; 1]) -> Self {
+        // The parse accepted only tags 0 to 2.
+        match tag {
+            0 => Self::For,
+            1 => Self::AsyncFor,
+            _ => Self::YieldFrom,
+        }
+    }
+}
+
+impl Record<16> for ExceptionEntry {
+    fn read(bytes: &[u8; 16]) -> Self {
+        let [start, end, target, exc_dst] = words(bytes);
+        Self {
+            start,
+            end,
+            target,
+            exc_dst,
+        }
+    }
+}
+
+impl Record<20> for PositionEntry {
+    fn read(bytes: &[u8; 20]) -> Self {
+        let [pc, line, end_line, col, end_col] = words(bytes);
+        Self {
+            pc,
+            location: Location {
+                line,
+                end_line,
+                col,
+                end_col,
+            },
+        }
+    }
+}
+
+/// `N` little-endian `u32`s from their `B = 4 * N` bytes.
+fn words<const B: usize, const N: usize>(bytes: &[u8; B]) -> [u32; N] {
+    let (chunks, _) = bytes.as_chunks::<4>();
+    let mut words = [0; N];
+    for (word, chunk) in words.iter_mut().zip(chunks) {
+        *word = u32::from_le_bytes(*chunk);
+    }
+    words
+}
+
+/// A table of a blob read in place: its records, decoded as they are iterated.
+#[derive(Clone, Debug)]
+pub struct Records<'a, T, const N: usize> {
+    /// The records' bytes.
+    chunks: &'a [[u8; N]],
+    /// What they decode to.
+    item: PhantomData<T>,
+}
+
+impl<'a, T, const N: usize> Records<'a, T, N> {
+    /// No records.
+    pub const fn empty() -> Self {
+        Self {
+            chunks: &[],
+            item: PhantomData,
+        }
+    }
+
+    /// The records encoded in `bytes` (a whole number of them).
+    const fn of(bytes: &'a [u8]) -> Self {
+        Self {
+            chunks: bytes.as_chunks::<N>().0,
+            item: PhantomData,
+        }
+    }
+}
+
+impl<T: Record<N>, const N: usize> Iterator for Records<'_, T, N> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        let (first, rest) = self.chunks.split_first()?;
+        self.chunks = rest;
+        Some(T::read(first))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.chunks.len(), Some(self.chunks.len()))
+    }
+}
+
+impl<T: Record<N>, const N: usize> DoubleEndedIterator for Records<'_, T, N> {
+    fn next_back(&mut self) -> Option<T> {
+        let (last, rest) = self.chunks.split_last()?;
+        self.chunks = rest;
+        Some(T::read(last))
+    }
+}
+
+impl<T: Record<N>, const N: usize> ExactSizeIterator for Records<'_, T, N> {}
+
+/// A constant of a unit, read in place ([`Constant`] with borrowed payloads).
+#[derive(Clone, Debug)]
+pub enum ConstView<'a> {
+    /// `None`.
+    None,
+    /// `...`.
+    Ellipsis,
+    /// `True` or `False`.
+    Bool(bool),
+    /// An int that fits `i64`.
+    Int(i64),
+    /// A larger int: its sign and its little-endian base-2**32 limbs.
+    BigInt {
+        /// Whether it is negative.
+        negative: bool,
+        /// The limbs of its absolute value.
+        magnitude: Records<'a, u32, 4>,
+    },
+    /// A float's bits.
+    Float(u64),
+    /// A complex number's bits.
+    Complex {
+        /// The real part's bits.
+        real: u64,
+        /// The imaginary part's bits.
+        imag: u64,
+    },
+    /// A str: its index in the string table.
+    Str(u32),
+    /// A bytes object.
+    Bytes(&'a [u8]),
+    /// A tuple of earlier constants.
+    Tuple(Records<'a, ConstIdx, 4>),
+    /// A frozenset of earlier constants.
+    FrozenSet(Records<'a, ConstIdx, 4>),
+    /// A slice of earlier constants.
+    Slice {
+        /// `start`.
+        start: ConstIdx,
+        /// `stop`.
+        stop: ConstIdx,
+        /// `step`.
+        step: ConstIdx,
+    },
+    /// Child unit `.0`.
+    Code(u32),
+    /// A `MAKE_FUNCTION` spec.
+    Function(FunctionSpec),
+    /// Keyword names of a call.
+    KwNames(Records<'a, NameIdx, 4>),
+    /// A `match` class pattern.
+    ClassPattern {
+        /// Number of positional sub-patterns.
+        positional: u32,
+        /// The keyword names.
+        keywords: Records<'a, NameIdx, 4>,
+    },
+    /// The strings of a template string (earlier constants).
+    Template(Records<'a, ConstIdx, 4>),
+    /// An intrinsic.
+    Intrinsic(Intrinsic),
+}
+
+/// One unit of a [`Blob`], read in place.
+#[derive(Clone, Copy, Debug)]
+pub struct UnitView<'a> {
+    /// The blob.
+    bytes: &'a [u8],
+    /// Its index.
+    index: &'a Index,
+    /// This unit's part of it.
+    header: &'a Header,
+}
+
+impl<'a> UnitView<'a> {
+    /// The string-table index of `co_name`.
+    pub const fn name(self) -> u32 {
+        self.header.name
+    }
+
+    /// The string-table index of `co_qualname`.
+    pub const fn qualname(self) -> u32 {
+        self.header.qualname
+    }
+
+    /// The string-table index of `co_filename`.
+    pub const fn filename(self) -> u32 {
+        self.header.filename
+    }
+
+    /// [`CodeUnit::first_line`].
+    pub const fn first_line(self) -> u32 {
+        self.header.first_line
+    }
+
+    /// [`CodeUnit::flags`].
+    pub const fn flags(self) -> CodeFlags {
+        CodeFlags::from_bits_retain(self.header.flags)
+    }
+
+    /// [`CodeUnit::argcount`].
+    pub const fn argcount(self) -> u32 {
+        self.header.argcount
+    }
+
+    /// [`CodeUnit::posonly`].
+    pub const fn posonly(self) -> u32 {
+        self.header.posonly
+    }
+
+    /// [`CodeUnit::kwonly`].
+    pub const fn kwonly(self) -> u32 {
+        self.header.kwonly
+    }
+
+    /// [`CodeUnit::nlocals`].
+    pub const fn nlocals(self) -> u32 {
+        self.header.nlocals
+    }
+
+    /// [`CodeUnit::framesize`].
+    pub const fn framesize(self) -> u32 {
+        self.header.framesize
+    }
+
+    /// [`CodeUnit::param_base`].
+    pub const fn param_base(self) -> u32 {
+        self.flags().param_base()
+    }
+
+    /// [`CodeUnit::param_count`].
+    pub const fn param_count(self) -> u32 {
+        let header = self.header;
+        self.flags().param_count(header.argcount, header.kwonly)
+    }
+
+    /// [`Sites::item`].
+    pub const fn item_count(self) -> u32 {
+        self.header.item
+    }
+
+    /// [`CodeUnit::docstring`].
+    pub const fn docstring(self) -> Option<ConstIdx> {
+        match self.header.docstring {
+            NO_INDEX => None,
+            index => Some(ConstIdx::new(index)),
+        }
+    }
+
+    /// The table at `span`.
+    fn records<T, const N: usize>(self, span: Span) -> Records<'a, T, N> {
+        self.bytes
+            .get(span.at..span.at + span.len * N)
+            .map_or_else(Records::empty, Records::of)
+    }
+
+    /// The code words.
+    pub fn code(self) -> Records<'a, Ins, 4> {
+        self.records(self.header.code)
+    }
+
+    /// The names (`co_names`) as string-table indices.
+    pub fn names(self) -> Records<'a, u32, 4> {
+        self.records(self.header.names)
+    }
+
+    /// [`CodeUnit::slot_names`].
+    pub fn slot_names(self) -> Records<'a, NameIdx, 4> {
+        self.records(self.header.slot_names)
+    }
+
+    /// [`CodeUnit::cells`].
+    pub fn cells(self) -> Records<'a, CellDesc, 9> {
+        self.records(self.header.cells)
+    }
+
+    /// [`Sites::attr`].
+    pub fn attr_names(self) -> Records<'a, NameIdx, 4> {
+        self.records(self.header.attr)
+    }
+
+    /// [`Sites::global`].
+    pub fn global_names(self) -> Records<'a, NameIdx, 4> {
+        self.records(self.header.global)
+    }
+
+    /// The call sites' keyword-name constants, [`NO_INDEX`] for none ([`Sites::call`]).
+    pub fn call_kwnames(self) -> Records<'a, u32, 4> {
+        self.records(self.header.call)
+    }
+
+    /// [`Sites::iter`].
+    pub fn iter_sites(self) -> Records<'a, IterSite, 1> {
+        self.records(self.header.iter)
+    }
+
+    /// [`CodeUnit::exceptions`].
+    pub fn exceptions(self) -> Records<'a, ExceptionEntry, 16> {
+        self.records(self.header.exceptions)
+    }
+
+    /// [`CodeUnit::positions`].
+    pub fn positions(self) -> Records<'a, PositionEntry, 20> {
+        self.records(self.header.positions)
+    }
+
+    /// [`CodeUnit::loops`].
+    pub fn loops(self) -> Records<'a, u32, 4> {
+        self.records(self.header.loops)
+    }
+
+    /// [`CodeUnit::live_tops`].
+    pub fn live_tops(self) -> Records<'a, u16, 2> {
+        self.records(self.header.live_tops)
+    }
+
+    /// Number of constants.
+    pub const fn consts_len(self) -> usize {
+        self.header.consts.len
+    }
+
+    /// The constants in order.
+    pub const fn constants(self) -> Constants<'a> {
+        Constants {
+            input: Reader {
+                bytes: self.bytes,
+                at: self.header.consts.at,
+            },
+            context: self.context(),
+            index: 0,
+            len: self.header.consts.len,
+        }
+    }
+
+    /// Number of child units.
+    pub const fn children_len(self) -> usize {
+        self.header.children.len
+    }
+
+    /// Child unit `index`, if there is one.
+    pub fn child(self, index: usize) -> Option<Self> {
+        if index >= self.header.children.len {
+            return None;
+        }
+        Some(Self {
+            header: self.index.units.get(self.header.children.at + index)?,
+            ..self
+        })
+    }
+
+    /// What the constants of this unit may refer to.
+    const fn context(self) -> Context {
+        Context {
+            strings: self.index.strings,
+            names: self.header.names.len,
+            children: self.header.children.len,
+        }
+    }
+
+    /// The unit as the compiler built it; `strings` is the blob's string table.
+    fn to_unit(self, strings: &[CachedStr<'_>]) -> Result<CodeUnit, CacheError> {
+        let string = |index: u32| {
+            strings
+                .get(index as usize)
+                .copied()
+                .ok_or_else(|| invalid("bad string index"))
+        };
+        let text = |index: u32| -> Result<Box<str>, CacheError> {
+            string(index)?
+                .as_str()
+                .map(Box::from)
+                .ok_or_else(|| invalid("malformed UTF-8"))
+        };
+        let mut consts = Vec::with_capacity(self.consts_len());
+        for constant in self.constants() {
+            consts.push(match constant? {
+                ConstView::None => Constant::None,
+                ConstView::Ellipsis => Constant::Ellipsis,
+                ConstView::Bool(value) => Constant::Bool(value),
+                ConstView::Int(value) => Constant::Int(Int::Small(value)),
+                ConstView::BigInt {
+                    negative,
+                    magnitude,
+                } => {
+                    let limbs: Vec<u32> = magnitude.collect();
+                    let magnitude = Int::from_limbs(&limbs);
+                    Constant::Int(if negative {
+                        magnitude.negated()
+                    } else {
+                        magnitude
+                    })
+                }
+                ConstView::Float(bits) => Constant::Float(bits),
+                ConstView::Complex { real, imag } => Constant::Complex { real, imag },
+                ConstView::Str(index) => Constant::Str(string(index)?.to_py_string()),
+                ConstView::Bytes(bytes) => Constant::Bytes(bytes.into()),
+                ConstView::Tuple(items) => Constant::Tuple(items.collect()),
+                ConstView::FrozenSet(items) => Constant::FrozenSet(items.collect()),
+                ConstView::Slice { start, stop, step } => Constant::Slice { start, stop, step },
+                ConstView::Code(child) => Constant::Code(child),
+                ConstView::Function(spec) => Constant::Function(spec),
+                ConstView::KwNames(names) => Constant::KwNames(names.collect()),
+                ConstView::ClassPattern {
+                    positional,
+                    keywords,
+                } => Constant::ClassPattern(ClassPattern {
+                    positional,
+                    keywords: keywords.collect(),
+                }),
+                ConstView::Template(items) => Constant::Template(items.collect()),
+                ConstView::Intrinsic(intrinsic) => Constant::Intrinsic(intrinsic),
+            });
+        }
+        let children = (0..self.children_len())
+            .map(|index| {
+                self.child(index)
+                    .ok_or_else(|| invalid("bad child index"))?
+                    .to_unit(strings)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(CodeUnit {
+            name: text(self.name())?,
+            qualname: text(self.qualname())?,
+            filename: text(self.filename())?,
+            first_line: self.first_line(),
+            flags: self.flags(),
+            argcount: self.argcount(),
+            posonly: self.posonly(),
+            kwonly: self.kwonly(),
+            nlocals: self.nlocals(),
+            framesize: self.framesize(),
+            code: self.code().collect(),
+            consts,
+            children,
+            names: self.names().map(text).collect::<Result<_, _>>()?,
+            slot_names: self.slot_names().collect(),
+            cells: self.cells().collect(),
+            sites: Sites {
+                attr: self.attr_names().collect(),
+                global: self.global_names().collect(),
+                call: self
+                    .call_kwnames()
+                    .map(|index| CallSite {
+                        kwnames: (index != NO_INDEX).then(|| ConstIdx::new(index)),
+                    })
+                    .collect(),
+                item: self.item_count(),
+                iter: self.iter_sites().collect(),
+            },
+            exceptions: self.exceptions().collect(),
+            positions: self.positions().collect(),
+            loops: self.loops().collect(),
+            docstring: self.docstring(),
+            live_tops: self.live_tops().collect(),
+        })
+    }
+}
+
+/// The constants of a unit in order ([`UnitView::constants`]).
+#[derive(Clone, Debug)]
+pub struct Constants<'a> {
+    /// At the next constant.
+    input: Reader<'a>,
+    /// What they may refer to.
+    context: Context,
+    /// The next constant's index.
+    index: usize,
+    /// Number of constants.
+    len: usize,
+}
+
+impl<'a> Iterator for Constants<'a> {
+    type Item = Result<ConstView<'a>, CacheError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index == self.len {
+            return None;
+        }
+        let constant = self.input.constant(self.context, self.index);
+        // A parse that fails here failed when the blob was indexed: stop after the error.
+        self.index = if constant.is_ok() {
+            self.index + 1
+        } else {
+            self.len
+        };
+        Some(constant)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.len - self.index;
+        (left, Some(left))
+    }
+}
+
+/// A run of a blob: a byte offset and a record count (for [`Header::children`], the index of
+/// the first child's header and the child count).
+#[derive(Clone, Copy, Debug, Default)]
+struct Span {
+    /// Where it starts.
+    at: usize,
+    /// Number of items.
+    len: usize,
+}
+
+/// Where one unit's parts lie in its blob.
+#[derive(Clone, Copy, Debug, Default)]
+struct Header {
+    name: u32,
+    qualname: u32,
+    filename: u32,
+    first_line: u32,
+    flags: u32,
+    argcount: u32,
+    posonly: u32,
+    kwonly: u32,
+    nlocals: u32,
+    framesize: u32,
+    code: Span,
+    names: Span,
+    slot_names: Span,
+    cells: Span,
+    attr: Span,
+    global: Span,
+    call: Span,
+    item: u32,
+    iter: Span,
+    exceptions: Span,
+    positions: Span,
+    loops: Span,
+    docstring: u32,
+    live_tops: Span,
+    consts: Span,
+    children: Span,
+}
+
+/// The parsed layout of a blob: its string table and every unit's [`Header`], the root first
+/// and each unit's children contiguous.
+#[derive(Debug)]
+struct Index {
+    /// Number of strings.
+    strings: usize,
+    /// Offset of the strings' kind bytes.
+    kinds_at: usize,
+    /// Offset of their `u32` end offsets.
+    ends_at: usize,
+    /// Offset of their bytes.
+    text_at: usize,
+    /// Every unit.
+    units: Vec<Header>,
+}
+
+impl Index {
+    /// Parses and checks `bytes` ([`Blob::new`]).
+    fn new(bytes: &[u8]) -> Result<Self, CacheError> {
+        let mut input = Reader { bytes, at: 0 };
+        if input.take(TAG.len())? != TAG {
+            return Err(invalid("not a code cache blob"));
+        }
+        if input.u64()? != magic() {
+            return Err(invalid("written by another x2 build"));
+        }
+        let strings = input.count(5)?;
+        let kinds_at = input.at;
+        let kinds = input.take(strings)?;
+        let ends_at = input.at;
+        let ends = input.take(strings * 4)?;
+        let text_at = input.at;
+        let mut start = 0;
+        for (&kind, end) in kinds.iter().zip(ends.as_chunks::<4>().0) {
+            let end = u32::from_le_bytes(*end) as usize;
+            let len = end
+                .checked_sub(start)
+                .ok_or_else(|| invalid("bad string table"))?;
+            let text = input.take(len)?;
+            let valid = match kind & !STR_INTERNED {
+                STR_ASCII => text.is_ascii(),
+                STR_TEXT => std::str::from_utf8(text).is_ok(),
+                STR_SURROGATES => py_string(text).is_ok(),
+                _ => false,
+            };
+            if !valid {
+                return Err(invalid("malformed string"));
+            }
+            start = end;
+        }
+        let mut index = Self {
+            strings,
+            kinds_at,
+            ends_at,
+            text_at,
+            units: vec![Header::default()],
+        };
+        index.unit(&mut input, 0, 0)?;
+        if input.at != bytes.len() {
+            return Err(invalid("trailing bytes"));
+        }
+        Ok(index)
+    }
+
+    /// The string table of `bytes`, the blob this indexes.
+    fn strings<'a>(&self, bytes: &'a [u8]) -> impl ExactSizeIterator<Item = CachedStr<'a>> {
+        let kinds = bytes
+            .get(self.kinds_at..self.kinds_at + self.strings)
+            .unwrap_or_default();
+        let ends = bytes
+            .get(self.ends_at..self.ends_at + self.strings * 4)
+            .unwrap_or_default()
+            .as_chunks::<4>()
+            .0;
+        let text = bytes.get(self.text_at..).unwrap_or_default();
+        let mut start = 0;
+        kinds.iter().zip(ends).map(move |(&kind, end)| {
+            let end = u32::from_le_bytes(*end) as usize;
+            let bytes = text.get(start..end).unwrap_or_default();
+            start = end;
+            CachedStr {
+                bytes,
+                kind: match kind & STR_KIND {
+                    STR_ASCII => StrKind::Ascii,
+                    STR_TEXT => StrKind::Text,
+                    _ => StrKind::Surrogates,
+                },
+                interned: kind & STR_INTERNED != 0,
+            }
+        })
+    }
+
+    /// Parses the unit at `input` into header `slot`, then its children.
+    fn unit(
+        &mut self,
+        input: &mut Reader<'_>,
+        slot: usize,
+        depth: usize,
+    ) -> Result<(), CacheError> {
+        if depth > MAX_DEPTH {
+            return Err(invalid("code units nested too deeply"));
+        }
+        let strings = self.strings;
+        let name = input.string(strings)?;
+        let qualname = input.string(strings)?;
+        let filename = input.string(strings)?;
+        let [
+            first_line,
+            flags,
+            argcount,
+            posonly,
+            kwonly,
+            nlocals,
+            framesize,
+        ] = words(&input.array::<28>()?);
+        let code = input.span(4)?;
+        let names = input.span(4)?;
+        let mut name_strings: Records<'_, u32, 4> = Records::of(input.spanned(names, 4));
+        if name_strings.any(|index| index as usize >= strings) {
+            return Err(invalid("bad string index"));
+        }
+        let slot_names = input.span(4)?;
+        let cells = input.span(9)?;
+        let (cell_bytes, _) = input.spanned(cells, 9).as_chunks::<9>();
+        if cell_bytes.iter().any(|cell| cell[4] > 1) {
+            return Err(invalid("bad cell source"));
+        }
+        let attr = input.span(4)?;
+        let global = input.span(4)?;
+        let call = input.span(4)?;
+        let item = input.u32()?;
+        let iter = input.span(1)?;
+        if input.spanned(iter, 1).iter().any(|&kind| kind > 2) {
+            return Err(invalid("bad iterator site"));
+        }
+        let exceptions = input.span(16)?;
+        let positions = input.span(20)?;
+        let loops = input.span(4)?;
+        let docstring = input.u32()?;
+        let live_tops = input.span(2)?;
+        let children = input.count(MIN_UNIT_BYTES)?;
+        let nconsts = input.count(1)?;
+        let consts_at = input.at;
+        let context = Context {
+            strings,
+            names: names.len,
+            children,
+        };
+        for index in 0..nconsts {
+            input.constant(context, index)?;
+        }
+        let in_consts = |index: u32| index == NO_INDEX || (index as usize) < nconsts;
+        let mut calls: Records<'_, u32, 4> = Records::of(input.spanned(call, 4));
+        if !in_consts(docstring) || !calls.all(in_consts) {
+            return Err(invalid("bad constant index"));
+        }
+        let first = self.units.len();
+        self.units.resize(first + children, Header::default());
+        for child in 0..children {
+            self.unit(input, first + child, depth + 1)?;
+        }
+        self.units[slot] = Header {
+            name,
+            qualname,
+            filename,
+            first_line,
+            flags,
+            argcount,
+            posonly,
+            kwonly,
+            nlocals,
+            framesize,
+            code,
+            names,
+            slot_names,
+            cells,
+            attr,
+            global,
+            call,
+            item,
+            iter,
+            exceptions,
+            positions,
+            loops,
+            docstring,
+            live_tops,
+            consts: Span {
+                at: consts_at,
+                len: nconsts,
+            },
+            children: Span {
+                at: first,
+                len: children,
+            },
+        };
+        Ok(())
+    }
+}
+
+/// What a unit's constants may refer to.
+#[derive(Clone, Copy, Debug)]
+struct Context {
+    /// Strings in the blob.
+    strings: usize,
+    /// The unit's names.
+    names: usize,
+    /// The unit's children.
+    children: usize,
 }
 
 /// A fast 64-bit checksum of `bytes` (eight bytes per step; detects corruption, not
@@ -166,6 +1110,44 @@ pub fn checksum(bytes: &[u8]) -> u64 {
     last[..tail.len()].copy_from_slice(tail);
     hash = (hash ^ u64::from_le_bytes(last)).wrapping_mul(MULTIPLIER);
     hash ^ (hash >> 32)
+}
+
+/// The string table an encoding collects: each distinct string once, in first-use order.
+#[derive(Default)]
+struct StringTable<'u> {
+    /// Each string's index.
+    indices: HashMap<&'u [u8], u32>,
+    /// Each string and its kind byte.
+    entries: Vec<(&'u [u8], u8)>,
+}
+
+impl<'u> StringTable<'u> {
+    /// The index of `text`, added if new; `name` marks a name (always interned).
+    fn add(&mut self, text: &'u [u8], name: bool) -> u32 {
+        let name_like = text
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        let interned = if name || name_like { STR_INTERNED } else { 0 };
+        match self.indices.entry(text) {
+            Entry::Occupied(entry) => {
+                let index = *entry.get();
+                self.entries[index as usize].1 |= interned;
+                index
+            }
+            Entry::Vacant(entry) => {
+                let index = self.entries.len() as u32;
+                let kind = if text.is_ascii() {
+                    STR_ASCII
+                } else if std::str::from_utf8(text).is_ok() {
+                    STR_TEXT
+                } else {
+                    STR_SURROGATES
+                };
+                self.entries.push((text, kind | interned));
+                *entry.insert(index)
+            }
+        }
+    }
 }
 
 /// Encoder state: the bytes so far.
@@ -204,10 +1186,10 @@ impl Writer {
         }
     }
 
-    fn unit(&mut self, unit: &CodeUnit) {
-        self.bytes(unit.name.as_bytes());
-        self.bytes(unit.qualname.as_bytes());
-        self.bytes(unit.filename.as_bytes());
+    fn unit<'u>(&mut self, unit: &'u CodeUnit, strings: &mut StringTable<'u>) {
+        self.u32(strings.add(unit.name.as_bytes(), true));
+        self.u32(strings.add(unit.qualname.as_bytes(), false));
+        self.u32(strings.add(unit.filename.as_bytes(), false));
         for value in [
             unit.first_line,
             unit.flags.bits(),
@@ -220,18 +1202,11 @@ impl Writer {
             self.u32(value);
         }
         self.indices(unit.code.iter().map(|ins| ins.bits()));
-        self.count(unit.consts.len());
-        for constant in &unit.consts {
-            self.constant(constant);
-        }
-        self.count(unit.children.len());
-        for child in &unit.children {
-            self.unit(child);
-        }
-        self.count(unit.names.len());
-        for name in &unit.names {
-            self.bytes(name.as_bytes());
-        }
+        self.indices(
+            unit.names
+                .iter()
+                .map(|name| strings.add(name.as_bytes(), true)),
+        );
         self.indices(unit.slot_names.iter().map(|name| name.raw()));
         self.count(unit.cells.len());
         for cell in &unit.cells {
@@ -249,10 +1224,12 @@ impl Writer {
         }
         self.indices(unit.sites.attr.iter().map(|name| name.raw()));
         self.indices(unit.sites.global.iter().map(|name| name.raw()));
-        self.count(unit.sites.call.len());
-        for site in &unit.sites.call {
-            self.optional(site.kwnames.map(ConstIdx::raw));
-        }
+        self.indices(
+            unit.sites
+                .call
+                .iter()
+                .map(|site| site.kwnames.map_or(NO_INDEX, ConstIdx::raw)),
+        );
         self.u32(unit.sites.item);
         self.count(unit.sites.iter.len());
         for site in &unit.sites.iter {
@@ -282,24 +1259,22 @@ impl Writer {
             }
         }
         self.indices(unit.loops.iter().copied());
-        self.optional(unit.docstring.map(ConstIdx::raw));
+        self.u32(unit.docstring.map_or(NO_INDEX, ConstIdx::raw));
         self.count(unit.live_tops.len());
         for &top in &unit.live_tops {
             self.u16(top);
         }
-    }
-
-    fn optional(&mut self, value: Option<u32>) {
-        match value {
-            Some(value) => {
-                self.u8(1);
-                self.u32(value);
-            }
-            None => self.u8(0),
+        self.count(unit.children.len());
+        self.count(unit.consts.len());
+        for constant in &unit.consts {
+            self.constant(constant, strings);
+        }
+        for child in &unit.children {
+            self.unit(child, strings);
         }
     }
 
-    fn constant(&mut self, constant: &Constant) {
+    fn constant<'u>(&mut self, constant: &'u Constant, strings: &mut StringTable<'u>) {
         match constant {
             Constant::None => self.u8(0),
             Constant::Ellipsis => self.u8(1),
@@ -330,7 +1305,7 @@ impl Writer {
             }
             Constant::Str(text) => {
                 self.u8(7);
-                self.bytes(text.as_py_str().as_bytes());
+                self.u32(strings.add(text.as_py_str().as_bytes(), false));
             }
             Constant::Bytes(bytes) => {
                 self.u8(8);
@@ -405,6 +1380,7 @@ const FUNCTION_INPUT_BITS: u32 = FunctionInputs::DEFAULTS.bits()
     | FunctionInputs::TYPE_PARAMS.bits();
 
 /// Decoder state over untrusted bytes.
+#[derive(Clone, Debug)]
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -423,18 +1399,16 @@ impl<'a> Reader<'a> {
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], CacheError> {
-        let bytes = self.take(N)?;
-        let mut array = [0; N];
-        array.copy_from_slice(bytes);
+        let rest = self.bytes.get(self.at..).unwrap_or_default();
+        let (&array, _) = rest
+            .split_first_chunk::<N>()
+            .ok_or_else(|| invalid("truncated"))?;
+        self.at += N;
         Ok(array)
     }
 
     fn u8(&mut self) -> Result<u8, CacheError> {
         Ok(self.array::<1>()?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, CacheError> {
-        Ok(u16::from_le_bytes(self.array()?))
     }
 
     fn u32(&mut self) -> Result<u32, CacheError> {
@@ -471,197 +1445,116 @@ impl<'a> Reader<'a> {
         self.take(len)
     }
 
-    fn text(&mut self) -> Result<Box<str>, CacheError> {
-        std::str::from_utf8(self.bytes()?)
-            .map(Box::from)
-            .map_err(|_| invalid("malformed UTF-8"))
+    /// A string-table index below `strings`.
+    fn string(&mut self, strings: usize) -> Result<u32, CacheError> {
+        let index = self.u32()?;
+        if index as usize >= strings {
+            return Err(invalid("bad string index"));
+        }
+        Ok(index)
     }
 
-    fn indices(&mut self) -> Result<Vec<u32>, CacheError> {
-        let count = self.count(4)?;
-        (0..count).map(|_| self.u32()).collect()
+    /// A table of records of `size` bytes: its count, then the records.
+    fn span(&mut self, size: usize) -> Result<Span, CacheError> {
+        let len = self.count(size)?;
+        let at = self.at;
+        self.take(len * size)?;
+        Ok(Span { at, len })
     }
 
-    fn optional(&mut self) -> Result<Option<u32>, CacheError> {
-        if self.flag()? {
-            Ok(Some(self.u32()?))
+    /// The bytes of `span`, a table of records of `size` bytes this reader passed.
+    fn spanned(&self, span: Span, size: usize) -> &'a [u8] {
+        self.bytes
+            .get(span.at..span.at + span.len * size)
+            .unwrap_or_default()
+    }
+
+    fn records<T, const N: usize>(&mut self) -> Result<Records<'a, T, N>, CacheError> {
+        let span = self.span(N)?;
+        Ok(Records::of(self.spanned(span, N)))
+    }
+
+    /// Indices of constants before constant `index`.
+    fn earlier(&mut self, index: usize) -> Result<Records<'a, ConstIdx, 4>, CacheError> {
+        let items = self.records()?;
+        if below(items.clone(), index, ConstIdx::index) {
+            Ok(items)
         } else {
-            Ok(None)
+            Err(invalid("bad constant index"))
         }
     }
 
-    fn unit(&mut self, depth: usize) -> Result<CodeUnit, CacheError> {
-        if depth > MAX_DEPTH {
-            return Err(invalid("code units nested too deeply"));
+    /// Indices of the unit's names.
+    fn names(&mut self, context: Context) -> Result<Records<'a, NameIdx, 4>, CacheError> {
+        let names = self.records()?;
+        if below(names.clone(), context.names, NameIdx::index) {
+            Ok(names)
+        } else {
+            Err(invalid("bad name index"))
         }
-        let name = self.text()?;
-        let qualname = self.text()?;
-        let filename = self.text()?;
-        let first_line = self.u32()?;
-        let flags = CodeFlags::from_bits_retain(self.u32()?);
-        let argcount = self.u32()?;
-        let posonly = self.u32()?;
-        let kwonly = self.u32()?;
-        let nlocals = self.u32()?;
-        let framesize = self.u32()?;
-        let count = self.count(4)?;
-        let code = (0..count)
-            .map(|_| self.u32().map(Ins::from_bits))
-            .collect::<Result<_, _>>()?;
-        let count = self.count(1)?;
-        let consts = (0..count)
-            .map(|_| self.constant())
-            .collect::<Result<_, _>>()?;
-        let count = self.count(1)?;
-        let children = (0..count)
-            .map(|_| self.unit(depth + 1))
-            .collect::<Result<_, _>>()?;
-        let count = self.count(4)?;
-        let names = (0..count).map(|_| self.text()).collect::<Result<_, _>>()?;
-        let slot_names = names_of(self.indices()?);
-        let count = self.count(9)?;
-        let cells = (0..count)
-            .map(|_| {
-                let name = NameIdx::new(self.u32()?);
-                let source = match self.u8()? {
-                    0 => CellSource::Slot(self.u32()?),
-                    1 => CellSource::Closure(self.u32()?),
-                    _ => return Err(invalid("bad cell source")),
-                };
-                Ok(CellDesc { name, source })
-            })
-            .collect::<Result<_, _>>()?;
-        let attr = names_of(self.indices()?);
-        let global = names_of(self.indices()?);
-        let count = self.count(1)?;
-        let call = (0..count)
-            .map(|_| {
-                Ok(CallSite {
-                    kwnames: self.optional()?.map(ConstIdx::new),
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        let item = self.u32()?;
-        let count = self.count(1)?;
-        let iter = (0..count)
-            .map(|_| match self.u8()? {
-                0 => Ok(IterSite::For),
-                1 => Ok(IterSite::AsyncFor),
-                2 => Ok(IterSite::YieldFrom),
-                _ => Err(invalid("bad iterator site")),
-            })
-            .collect::<Result<_, _>>()?;
-        let count = self.count(16)?;
-        let exceptions = (0..count)
-            .map(|_| {
-                Ok(ExceptionEntry {
-                    start: self.u32()?,
-                    end: self.u32()?,
-                    target: self.u32()?,
-                    exc_dst: self.u32()?,
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        let count = self.count(20)?;
-        let positions = (0..count)
-            .map(|_| {
-                Ok(PositionEntry {
-                    pc: self.u32()?,
-                    location: Location {
-                        line: self.u32()?,
-                        end_line: self.u32()?,
-                        col: self.u32()?,
-                        end_col: self.u32()?,
-                    },
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        let loops = self.indices()?;
-        let docstring = self.optional()?.map(ConstIdx::new);
-        let count = self.count(2)?;
-        let live_tops = (0..count).map(|_| self.u16()).collect::<Result<_, _>>()?;
-        Ok(CodeUnit {
-            name,
-            qualname,
-            filename,
-            first_line,
-            flags,
-            argcount,
-            posonly,
-            kwonly,
-            nlocals,
-            framesize,
-            code,
-            consts,
-            children,
-            names,
-            slot_names,
-            cells,
-            sites: Sites {
-                attr,
-                global,
-                call,
-                item,
-                iter,
-            },
-            exceptions,
-            positions,
-            loops,
-            docstring,
-            live_tops,
-        })
     }
 
-    fn constant(&mut self) -> Result<Constant, CacheError> {
+    /// Constant `index` of a unit whose references `context` bounds.
+    fn constant(&mut self, context: Context, index: usize) -> Result<ConstView<'a>, CacheError> {
         Ok(match self.u8()? {
-            0 => Constant::None,
-            1 => Constant::Ellipsis,
-            2 => Constant::Bool(self.flag()?),
-            3 => Constant::Int(Int::Small(self.u64()? as i64)),
-            4 => {
-                let negative = self.flag()?;
-                let magnitude = Int::from_limbs(&self.indices()?);
-                Constant::Int(if negative {
-                    magnitude.negated()
-                } else {
-                    magnitude
-                })
-            }
-            5 => Constant::Float(self.u64()?),
-            6 => Constant::Complex {
+            0 => ConstView::None,
+            1 => ConstView::Ellipsis,
+            2 => ConstView::Bool(self.flag()?),
+            3 => ConstView::Int(self.u64()? as i64),
+            4 => ConstView::BigInt {
+                negative: self.flag()?,
+                magnitude: self.records()?,
+            },
+            5 => ConstView::Float(self.u64()?),
+            6 => ConstView::Complex {
                 real: self.u64()?,
                 imag: self.u64()?,
             },
-            7 => Constant::Str(py_string(self.bytes()?)?),
-            8 => Constant::Bytes(self.bytes()?.into()),
-            9 => Constant::Tuple(constants_of(self.indices()?)),
-            10 => Constant::FrozenSet(constants_of(self.indices()?)),
-            11 => Constant::Slice {
-                start: ConstIdx::new(self.u32()?),
-                stop: ConstIdx::new(self.u32()?),
-                step: ConstIdx::new(self.u32()?),
-            },
-            12 => Constant::Code(self.u32()?),
+            7 => ConstView::Str(self.string(context.strings)?),
+            8 => ConstView::Bytes(self.bytes()?),
+            9 => ConstView::Tuple(self.earlier(index)?),
+            10 => ConstView::FrozenSet(self.earlier(index)?),
+            11 => {
+                let mut part = || {
+                    let part = self.u32()?;
+                    if part as usize >= index {
+                        return Err(invalid("bad constant index"));
+                    }
+                    Ok(ConstIdx::new(part))
+                };
+                ConstView::Slice {
+                    start: part()?,
+                    stop: part()?,
+                    step: part()?,
+                }
+            }
+            12 => {
+                let child = self.u32()?;
+                if child as usize >= context.children {
+                    return Err(invalid("bad child index"));
+                }
+                ConstView::Code(child)
+            }
             13 => {
                 let inputs = self.u32()?;
                 if inputs & !FUNCTION_INPUT_BITS != 0 {
                     return Err(invalid("bad function inputs"));
                 }
-                Constant::Function(FunctionSpec {
+                ConstView::Function(FunctionSpec {
                     inputs: FunctionInputs::from_bits_retain(inputs),
                     base: self.u32()?,
                     cells: self.u32()?,
                 })
             }
-            14 => Constant::KwNames(names_of(self.indices()?).into()),
-            15 => Constant::ClassPattern(ClassPattern {
+            14 => ConstView::KwNames(self.names(context)?),
+            15 => ConstView::ClassPattern {
                 positional: self.u32()?,
-                keywords: names_of(self.indices()?).into(),
-            }),
-            16 => Constant::Template(constants_of(self.indices()?)),
+                keywords: self.names(context)?,
+            },
+            16 => ConstView::Template(self.earlier(index)?),
             17 => {
                 let tag = usize::from(self.u8()?);
-                Constant::Intrinsic(
+                ConstView::Intrinsic(
                     *INTRINSICS
                         .get(tag)
                         .ok_or_else(|| invalid("bad intrinsic"))?,
@@ -672,14 +1565,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Raw indices as [`NameIdx`]es.
-fn names_of(indices: Vec<u32>) -> Vec<NameIdx> {
-    indices.into_iter().map(NameIdx::new).collect()
-}
-
-/// Raw indices as [`ConstIdx`]es.
-fn constants_of(indices: Vec<u32>) -> Box<[ConstIdx]> {
-    indices.into_iter().map(ConstIdx::new).collect()
+/// Whether every index in `items` is below `bound`.
+fn below<T: Record<4>>(mut items: Records<'_, T, 4>, bound: usize, index: fn(T) -> usize) -> bool {
+    items.all(|item| index(item) < bound)
 }
 
 /// A constant string from the compiler's generalised UTF-8 (surrogates allowed, overlong

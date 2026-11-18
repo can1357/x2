@@ -2923,15 +2923,18 @@ fn print_exception(vm: &mut VmThread, exception: Value) -> Option<u8> {
         }
         traceback::write_unraisable_message(vm, Value::NONE, "Exception ignored in audit hook");
     }
+    // Every report goes to `sys.stderr` (fd 2 only without one), as CPython's
+    // `PySys_WriteStderr` and default hook write: a program may have replaced the stream.
     let Some(hook) = hook else {
-        eprint!(
+        let text = format!(
             "sys.excepthook is missing\n{}",
             traceback::format_exception(vm, exception)
         );
+        traceback::write_to_sys_stderr(vm, &text);
         return None;
     };
     if Some(hook) == sys_attribute(vm, sys, "__excepthook__") {
-        eprint!("{}", traceback::format_exception(vm, exception));
+        crate::exc::print_exception(vm, exception);
         return None;
     }
     let args = [exception_type, exception, exception_traceback];
@@ -2944,7 +2947,10 @@ fn print_exception(vm: &mut VmThread, exception: Value) -> Option<u8> {
     }
     let failure_text = traceback::format_exception(vm, failure);
     let original_text = traceback::format_exception(vm, exception);
-    eprint!("Error in sys.excepthook:\n{failure_text}\nOriginal exception was:\n{original_text}");
+    let text = format!(
+        "Error in sys.excepthook:\n{failure_text}\nOriginal exception was:\n{original_text}"
+    );
+    traceback::write_to_sys_stderr(vm, &text);
     None
 }
 

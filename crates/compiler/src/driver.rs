@@ -17,8 +17,8 @@
 //! [temporaries]        the register watermark, from `nlocals` up
 //! ```
 
-use std::collections::hash_map::Entry;
 use std::collections::BTreeSet;
+use std::collections::hash_map::Entry;
 use std::mem;
 
 use abi::Op;
@@ -756,7 +756,7 @@ impl<'a> Compiler<'a> {
         let mut cells: FastMap<Box<str>, CellIdx> = FastMap::default();
         let mut make_cells = Vec::new();
         for cell in frame.cells {
-            let name = emit.name(&cell.name);
+            let name = emit.name(cell.name);
             let index = emit.add_cell(CellDesc {
                 name,
                 source: cell.source,
