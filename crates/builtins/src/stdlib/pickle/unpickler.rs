@@ -1103,8 +1103,11 @@ impl Load {
         }
         let target = self.at(mark - 1);
         if let Some(items) = Gc::<list::List>::exact(target) {
-            let slice = self.pop_list(rt, mark)?;
-            return list::extend(rt, items, slice);
+            // `Pdata_poplist` plus `list.extend` without the temporary list: the stack is
+            // traced and does not change while the list grows.
+            let result = list::extend_from_slice(rt, items, &self.state().stack.borrow()[mark..]);
+            self.truncate(mark);
+            return result;
         }
         let key = intern::intern_static(rt, "extend")?;
         if let Some(extend) = attribute::getattr_opt(rt, target, key)? {

@@ -1,6 +1,7 @@
 //! `_pickle.Pickler`, its memo proxy and the `dump`/`dumps` save machinery.
 
 use core::cell::{Cell, RefCell};
+use core::hash::{BuildHasherDefault, Hasher};
 use std::collections::HashMap;
 
 use abi::Value;
@@ -96,7 +97,35 @@ const FIELDS: u16 = 6;
 /// The pickler's identity-keyed memo: object id to (memo index, object).
 #[derive(Default)]
 struct Memo {
-    entries: HashMap<u128, (usize, Value)>,
+    entries: MemoMap,
+}
+
+type MemoMap = HashMap<u128, (usize, Value), BuildHasherDefault<IdHasher>>;
+
+/// Hashes memo keys, object ids ([`Value::id`]), with one multiply as CPython's
+/// `PyMemoTable` hashes pointers, instead of SipHash: the memo is probed for every container
+/// a pickle saves, and ids are addresses, not caller-chosen data.
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn write_u128(&mut self, id: u128) {
+        // Heap ids are 16-byte aligned addresses; immediates' ids exceed 64 bits.
+        let folded = (id as u64 ^ (id >> 64) as u64).rotate_right(4);
+        let mixed = folded.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        // Fold the well-mixed high bits down: the table indexes buckets with the low bits.
+        self.0 = mixed ^ (mixed >> 29);
+    }
 }
 
 /// The persistent state of a `Pickler` between `dump` calls.
@@ -2207,7 +2236,7 @@ fn set_memo(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
     let Some(value) = value else {
         return Err(rt.raise(Exc::TypeError, "attribute deletion is not supported"));
     };
-    let mut entries = HashMap::new();
+    let mut entries = MemoMap::default();
     if rt.type_of(value) == registered(rt, &PICKLER_MEMO_PROXY_TYPE) {
         let source = rt.fields(value).expect("memo proxy").get(0);
         entries.clone_from(&payload(&source).memo.borrow().entries);

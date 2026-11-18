@@ -463,29 +463,30 @@ pub fn extend(rt: &mut Rt, list: Gc<List>, iterable: Value) -> PyResult<()> {
         return copy_into(rt, list, other);
     }
     if let Some(other) = Gc::<Tuple>::exact(iterable) {
-        let count = tuple::len(other);
-        let old = len(list);
-        let total = old
-            .checked_add(count)
-            .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-        reserve(rt, list, total)?;
-        if count != 0 {
-            // SAFETY: the tuple's items cannot overlap the reserved list slots.
-            unsafe {
-                copy_values(
-                    tuple::as_slice(&other).as_ptr(),
-                    list.items.get().add(old),
-                    count,
-                );
-            }
-            list.len.set(total);
-            barrier_items(rt, list, old..total);
-            changed(list);
-        }
-        return Ok(());
+        return extend_from_slice(rt, list, tuple::as_slice(&other));
     }
     let iterator = container::iter(rt, iterable)?;
     extend_iterator(rt, list, iterable, iterator)
+}
+
+/// Appends `values` to `list` without a temporary list (a tuple's items, an unpickler's
+/// stack). Growing the list may collect, so `values` must be rooted storage that a
+/// collection does not move or change, outside the list's own buffer.
+pub fn extend_from_slice(rt: &mut Rt, list: Gc<List>, values: &[Value]) -> PyResult<()> {
+    let count = values.len();
+    let old = len(list);
+    let total = old
+        .checked_add(count)
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    reserve(rt, list, total)?;
+    if count != 0 {
+        // SAFETY: the values cannot overlap the reserved list slots.
+        unsafe { copy_values(values.as_ptr(), list.items.get().add(old), count) };
+        list.len.set(total);
+        barrier_items(rt, list, old..total);
+        changed(list);
+    }
+    Ok(())
 }
 
 /// Extends from an already acquired iterator, preserving the iterable's length-hint protocol.

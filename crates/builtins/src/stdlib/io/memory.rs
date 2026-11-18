@@ -211,7 +211,7 @@ fn whence_integer(rt: &mut Rt, value: Value) -> PyResult<i64> {
 fn bytes_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
     let class = Gc::<Type>::downcast(class).expect("BytesIO class");
     let empty = rt.consts.empty_bytes;
-    native::alloc(
+    let stream = native::alloc(
         rt,
         class,
         BytesIo {
@@ -224,7 +224,16 @@ fn bytes_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value
             position: Cell::new(0),
             closed: Cell::new(false),
         },
-    )
+    )?;
+    // An exact BytesIO's `__del__` (IOBase's) only closes it: dropping its buffer, which
+    // releasing the payload does too, and nothing a program can see once the stream is
+    // unreachable (its views pin it, so no export is live then). Registered, every dead
+    // stream would survive a collection with its buffer, promoted into the old generation;
+    // subclasses may override `close` or `__del__` and keep the finalizer.
+    if class == super::ty(rt, &BYTES_IO) {
+        rt.unregister_finalizer(stream);
+    }
+    Ok(stream)
 }
 fn bytes_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [initial] = super::bind(rt, "BytesIO", args, names, ["initial_bytes"], 0, 1)?;
@@ -294,6 +303,8 @@ fn bytes_value(rt: &mut Rt, this: Value) -> PyResult<Value> {
     binary_live(rt, this)?;
     let snapshot = binary(&this).snapshot.get();
     if !snapshot.is_missing() {
+        // Shared with the caller from now on, as CPython's buffer is after `getvalue()`.
+        binary(&this).allocated.set(0);
         return Ok(snapshot);
     }
     let (pointer, length) = binary_span(&this);
@@ -408,6 +419,31 @@ fn bytes_readinto(rt: &mut Rt, this: Value, target: Value) -> PyResult<Value> {
     int::from_i64(rt, length as i64)
 }
 fn bytes_write(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
+    let stream = binary(&this);
+    if rt.is_exact(source, BuiltinType::Bytes)
+        && !stream.closed.get()
+        && stream.storage.exports.active() == 0
+        && stream.position.get() == 0
+        && stream.allocated.get() == 0
+        && binary_span(&this).1 == 0
+    {
+        let data = Gc::<bytes::Bytes>::downcast(source).expect("exact bytes");
+        let length = bytes::as_bytes(&data).len();
+        if length > 1 {
+            // Bytes written into a fresh, empty stream become its snapshot, as `initial_bytes`
+            // do: `getvalue()` (a pipe message read whole) then returns them without a copy,
+            // and the next change copies them out. The size is the buffer CPython's resize
+            // would allocate (`resize_buffer` from nothing), for `__sizeof__`.
+            stream.snapshot.set(
+                rt,
+                Gc::<native::Native>::downcast(this).expect("BytesIO object"),
+                source,
+            );
+            stream.allocated.set(length + 1);
+            stream.position.set(length);
+            return int::from_i64(rt, length as i64);
+        }
+    }
     let mut view = buffer::get(rt, source, BufferFlags::SIMPLE)?;
     let input = view.as_slice().expect("SIMPLE export is contiguous");
     let length = input.len();
@@ -547,10 +583,13 @@ fn bytes_getbuffer(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let class = super::ty(rt, &BYTES_IO_BUFFER);
     let owner = native::alloc(rt, class, BytesIoBuffer { owner: this })?;
     let view = buffer::memoryview(rt, owner)?;
-    // The view pins the BytesIO, whose finalizer closes it: finalized views release their
-    // export first (referrers first), so closing never meets a live export, at exit as in a
-    // collection; `release()` withdraws the registration.
-    rt.register_finalizer(view);
+    // The view pins the BytesIO, whose finalizer (a subclass's) closes it: finalized views
+    // release their export first (referrers first), so closing never meets a live export, at
+    // exit as in a collection; `release()` withdraws the registration. An exact BytesIO has
+    // no finalizer (`bytes_new`), so its views need none either.
+    if rt.type_of(this) != super::ty(rt, &BYTES_IO) {
+        rt.register_finalizer(view);
+    }
     Ok(view)
 }
 unsafe fn export_bytes(rt: &mut Rt, this: Value, _: BufferFlags) -> PyResult<BufferExport> {
