@@ -12,8 +12,8 @@ int/float/big-int arithmetic, containers, strings and f-strings, classes with po
 sites, calls, closures, recursion, generators, exceptions, globals and classes mutated inside a
 loop, type-unstable variables and deletion. It prints checkpoints and a final checksum of all
 observable state. A program is run under the oracle, ``x2 --jit=off``, ``x2 --jit=on
---jit-hotloop=3``, ``x2 --baseline=always`` and ``--baseline=on --baseline-hotfunc=2`` (the
-template tier; ``--no-baseline`` skips both),
+--jit-hotloop=3``, ``x2 --baseline=always``, ``--baseline=on --baseline-hotfunc=2`` and
+``--baseline=on`` (the template tier; ``--no-baseline`` skips them),
 ``x2 --gc-stress --jit=on --jit-hotloop=3`` (``--no-gc-stress`` skips it), ``x2 --jit=on
 --jit-hotloop=3 --thread-stress=N`` (``--no-thread-stress``) and
 ``x2 --jit-stress`` with ``--stress-seeds`` values of
@@ -79,7 +79,8 @@ WEIGHTS = {
     "typeswitch": 3, "globals": 2, "arith": 2, "nested": 2, "cont": 2, "fstr": 2, "delete": 2,
     "calls": 1.5, "closure": 1, "rec": 1.5, "builtins": 1, "walrus": 1, "match": 1,
     "bound": 3, "with": 1.5, "attrs": 1.5, "sink": 3, "calleeloop": 3,
-    "genrec": 4, "async": 3, "widesum": 5, "threads": 2, "defer": 5,
+    "genrec": 4, "async": 3, "widesum": 5, "threads": 2, "defer": 5, "warn": 2, "visitor": 3,
+    "astwalk": 4, "deeprec": 3,
 }
 
 PRELUDE = '''\
@@ -1156,6 +1157,140 @@ class Gen:
         lines += ["    return t, res[-6:], len(res), o.a, o.b", f"_cp('{tag}', df{u}({n}))"]
         return lines
 
+    def s_visitor(self) -> list[str]:
+        """`ast.NodeVisitor`'s shape: `visit` → `generic_visit`, whose loop iterates a generator
+        (`iter_fields`) created per node, over 4+ node classes with different field tuples;
+        a guard on the node class exits inside the inlined generator body (numpy's crash)."""
+        u = self.u()
+        size = self.pick((60, 150, 300, 600))
+        kinds = [("Mod", "('body',)"), ("Call", "('func', 'args', 'keywords')"), ("Name", "('id', 'ctx')"),
+                 ("Attr", "('value', 'attr', 'ctx')"), ("BinOp", "('left', 'op', 'right')"), ("Const", "('value', 'kind')"),
+                 ("Tup", "('elts', 'ctx')")]
+        lines = [f"class Nd{u}:", "    _fields = ()", "    def __init__(self, *args):",
+                 "        for f, a in zip(self._fields, args):", "            setattr(self, f, a)"]
+        for name, fields in kinds:
+            lines += [f"class {name}{u}(Nd{u}):", f"    _fields = {fields}", f"    kname = '{name}'"]
+        gen_extra = self.pick((["    n = 0", "    w = 0.5", "    tag = node.kname"], ["    n = 0", "    seen = ()"],
+                               ["    n = 0"]))
+        lines += [f"def iter_fields{u}(node):"] + gen_extra + [
+            "    for field in node._fields:", "        n += 1", "        try:",
+            "            yield field, getattr(node, field)", "        except AttributeError:", "            pass"]
+        if "    w = 0.5" in gen_extra:
+            lines += ["        w = w * 1.5 + n"]
+        if "    seen = ()" in gen_extra:
+            lines += ["        seen = seen + (field,)"]
+        pressure = self.pick(("junk = [field] * 3", "junk = field + str(len(field))", "junk = (field, value)", "junk = None"))
+        lines += [f"class V{u}:", "    def visit(self, node):", "        m = getattr(self, 'visit_' + node.kname, self.generic_visit)",
+                  "        return m(node)", "    def generic_visit(self, node):",
+                  f"        for field, value in iter_fields{u}(node):", f"            {pressure}",
+                  "            if isinstance(value, list):", "                for item in value:",
+                  f"                    if isinstance(item, Nd{u}):", "                        self.visit(item)",
+                  f"            elif isinstance(value, Nd{u}):", "                self.visit(value)",
+                  f"class Names{u}(V{u}):", "    def __init__(self):", "        self.n = 0",
+                  "    def visit_Name(self, node):", "        self.n += 1", "    def visit_Attr(self, node):",
+                  f"        V{u}.generic_visit(self, node)", "        self.n += 1",
+                  f"class Calls{u}(V{u}):", "    def __init__(self):", "        self.n = 0", "        self.calls = 0",
+                  "    def visit_Call(self, node):", f"        names = Names{u}()", "        names.visit(node.func)",
+                  f"        V{u}.generic_visit(self, node)", "        self.n += names.n", "        self.calls += 1",
+                  # A deterministic random tree: the generator's state is a local LCG.
+                  f"def tree{u}(seed, budget):", "    s = [seed]", "    left = [budget]",
+                  "    def rnd(k):", "        s[0] = (s[0] * 1103515245 + 12345) & 0x7FFFFFFF", "        return s[0] % k",
+                  "    def node(depth):", "        left[0] -= 1", "        r = rnd(7) if depth < 6 and left[0] > 0 else 2 + rnd(2) * 3",
+                  f"        if r == 0:", f"            return Call{u}(node(depth + 1), [node(depth + 1) for _ in range(rnd(3))], [])",
+                  f"        if r == 1:", f"            return Attr{u}(node(depth + 1), 'a' + str(rnd(5)), None)",
+                  f"        if r == 2:", f"            return Name{u}('n' + str(rnd(9)), None)",
+                  f"        if r == 3:", f"            return BinOp{u}(node(depth + 1), '+', node(depth + 1))",
+                  f"        if r == 4:", f"            return Tup{u}([node(depth + 1) for _ in range(rnd(4))])",
+                  f"        if r == 5:", f"            return Const{u}(rnd(100))",
+                  f"        return Const{u}('s', None)",
+                  f"    return Mod{u}([node(0) for _ in range({self.ri(3, 8)})])",
+                  f"def visit{u}(rounds):", "    out = []", "    for r in range(rounds):", f"        t = tree{u}(r + {self.ri(1, 99)}, {size})",
+                  f"        c = Calls{u}()", "        c.visit(t)", "        out.append((c.n, c.calls))", "    return out",
+                  f"_cp('vis{u}', visit{u}({self.ri(2, 6)}))"]
+        return lines
+
+    def s_astwalk(self) -> list[str]:
+        """`ast.NodeVisitor` over real stdlib sources (the same files under the oracle and x2):
+        the `iter_fields` generator per node, polymorphic over dozens of node classes."""
+        u = self.u()
+        pool = ["__future__.py", "_aix_support.py", "_android_support.py", "_apple_support.py",
+                "_collections_abc.py", "_colorize.py", "_compat_pickle.py", "_ios_support.py", "_markupbase.py",
+                "_osx_support.py", "_py_abc.py", "_sitebuiltins.py", "_threading_local.py", "_weakrefset.py",
+                "abc.py", "bisect.py", "cmd.py", "code.py", "codeop.py", "colorsys.py", "contextvars.py", "copy.py",
+                "copyreg.py", "filecmp.py", "fnmatch.py", "genericpath.py", "getopt.py", "getpass.py", "glob.py",
+                "graphlib.py", "heapq.py", "hmac.py", "keyword.py", "linecache.py", "netrc.py", "opcode.py",
+                "operator.py", "queue.py", "reprlib.py", "sched.py", "shlex.py", "stat.py", "stringprep.py",
+                "symtable.py", "textwrap.py", "this.py", "timeit.py", "token.py", "tty.py", "types.py", "warnings.py"]
+        mods = self.r.sample(pool, self.ri(4, 14))
+        record = self.pick(("self.n += 1", "self.seen.append(node.id)", "self.seen.append(len(node.id))"))
+        lines = ["import ast", "import os",
+                 f"class Nm{u}(ast.NodeVisitor):", "    def __init__(self):", "        self.n = 0", "        self.seen = []",
+                 "    def visit_Name(self, node):", f"        {record}",
+                 "    def visit_Attribute(self, node):", "        ast.NodeVisitor.generic_visit(self, node)",
+                 "        self.n += 1"]
+        if self.coin(0.4):
+            lines += ["    def visit_Constant(self, node):", "        self.n += isinstance(node.value, str)"]
+        lines += [f"class Cl{u}(ast.NodeVisitor):", "    def __init__(self):", "        self.n = 0", "        self.calls = 0",
+                  "    def visit_Call(self, node):", f"        nm = Nm{u}()", "        nm.visit(node.func)",
+                  "        ast.NodeVisitor.generic_visit(self, node)", "        self.n += nm.n + len(nm.seen)",
+                  "        self.calls += 1"]
+        if self.coin(0.4):
+            lines += ["    def visit_FunctionDef(self, node):", "        self.n += len(node.args.args)",
+                      "        ast.NodeVisitor.generic_visit(self, node)"]
+        lines += [f"def astw{u}():", "    lib = os.path.dirname(os.__file__)", "    out = []", f"    for m in {mods!r}:",
+                  "        p = os.path.join(lib, m)", "        if not os.path.exists(p):", "            continue",
+                  "        with open(p, encoding='utf-8') as f:", "            tree = ast.parse(f.read())",
+                  f"        v = Cl{u}()", "        v.visit(tree)", "        out.append((m, v.n, v.calls))"]
+        if self.coin(0.4):
+            lines += ["        out.append(sum(1 for node in ast.walk(tree) for _ in ast.iter_fields(node)))"]
+        lines += ["    return out", f"_cp('astw{u}', astw{u}())"]
+        return lines
+
+    def s_deeprec(self) -> list[str]:
+        """Recursion close to the recursion limit, then a hot function whose tail falls into a
+        loop with inlined callees (runtime loop-tail links must cover the deep stack)."""
+        u = self.u()
+        n = self.count(5, 120)
+        margins = sorted(self.r.sample(range(12, 90), self.ri(2, 4)))
+        inner = self.pick(("x * 2 + 1", "(x ^ 5) & 1023", "x - 3 if x > 3 else x + 7"))
+        lines = ["import sys",
+                 f"def in{u}(x):", f"    return {inner}",
+                 f"def hp{u}(v, k=2):", f"    return in{u}(v) - v * k",
+                 f"def hot{u}(n, s):", f"    t = s % 11", "    q = [t]",
+                 "    for i in range(n):", f"        t = (t + hp{u}(i) + in{u}(t % 7)) % 1000003"]
+        if self.coin(0.5):
+            lines += [f"        if i % {self.pick((4, 9))} == 0:", "            q.append(t)"]
+        lines += ["    return t + len(q)",
+                  f"def dn{u}(d, n):", "    if d == 0:", f"        return sum(hot{u}(n, j) for j in range({self.ri(1, 4)}))",
+                  f"    return dn{u}(d - 1, n) + (d & 1)",
+                  f"def deep{u}():", "    lim = sys.getrecursionlimit()", "    out = []",
+                  f"    for m in {margins!r}:", f"        out.append(dn{u}(lim - m, {n}))",
+                  "    try:", f"        dn{u}(lim + 5, 1)", "    except RecursionError:", "        out.append('deep')",
+                  f"    out.append(dn{u}(5, {n}))", "    return out",
+                  f"_cp('deep{u}', deep{u}())"]
+        return lines
+
+    def s_warn(self) -> list[str]:
+        """`warnings.warn` in hot loops under `catch_warnings(record=True)`, filters changed mid-loop."""
+        u = self.u()
+        n = self.count(6, 150)
+        tag = f"wn{u}"
+        k1, k2 = self.ri(1, n), self.ri(1, n)
+        cat = self.pick(("UserWarning", "DeprecationWarning", "RuntimeWarning", f"W{u}"))
+        lines = ["import warnings", f"class W{u}(UserWarning):", "    pass",
+                 f"def wf{u}(i):", f"    if i % {self.pick((2, 3, 5))} == 0:",
+                 f"        warnings.warn('w' + str(i % 4), {cat}, stacklevel={self.ri(1, 2)})", "    return i * 2",
+                 f"def wn{u}(n):", "    t = 0", "    errs = 0", "    with warnings.catch_warnings(record=True) as log:",
+                 f"        warnings.simplefilter('{self.pick(('always', 'default', 'once'))}')", "        for i in range(n):",
+                 "            try:", f"                t += wf{u}(i)", "            except Warning as e:",
+                 "                errs += 1", f"            if i == {k1}:", f"                warnings.simplefilter('error', {cat})",
+                 f"            if i == {k2}:", f"                warnings.simplefilter('ignore')"]
+        if self.coin(0.4):
+            lines += [f"            if i == {k2} + 1:", f"                warnings.filterwarnings('always', message='w1')"]
+        lines += ["    return t, errs, len(log), [(str(w.message), w.category.__name__) for w in log[-5:]]",
+                  f"_cp('{tag}', wn{u}({n}))"]
+        return lines
+
     def s_with(self) -> list[str]:
         u = self.u()
         n = self.count(4, 120)
@@ -1249,6 +1384,7 @@ def modes_for(args: argparse.Namespace, pseed: int) -> list[Mode]:
     if not args.no_baseline:
         modes.append(Mode("baseline", ("--baseline=always",)))
         modes.append(Mode("baselinehot", ("--baseline=on", "--baseline-hotfunc=2")))
+        modes.append(Mode("baselineon", ("--baseline=on",)))
     if not args.no_thread_stress:
         modes.append(Mode("threadstress", ("--jit=on", "--jit-hotloop=3", f"--thread-stress={pseed % 15 + 1}")))
     if not args.no_gc_stress:
@@ -1549,6 +1685,13 @@ class Fuzzer:
                             got.stdout)
             header += block("its stderr (tail)", b"\n".join(got.stderr.splitlines()[-12:]), 12)
         path.write_text("\n".join(header) + "\n" + small, encoding="utf-8")
+        if hits and f.kind != "nondet":
+            # Comments move allocation volume (the tokenizer) and so `--gc-stress` collection
+            # points: keep the header only if the file still reproduces with it.
+            again = run(self.x2 + list(f.mode.flags), path, f.mode.env, self.args.hash_seed, self.args.timeout)
+            if same(base, again):
+                path.with_suffix(".txt").write_text("\n".join(header) + "\n", encoding="utf-8")
+                path.write_text(small, encoding="utf-8")
         meta = {"id": fid, "kind": f.kind, "cls": f.cls, "sig": f.sig, "seed": f.seed, "mode": f.mode.name,
                 "flags": list(f.mode.flags), "env": dict(f.mode.env), "hash_seed": self.args.hash_seed,
                 "binary": x2_rel, "x64": self.args.x64, "sig_min": now, "canonical_env": True, "replay": replay, "repro": f"{hits}/3",
@@ -1808,7 +1951,7 @@ def main() -> int:
     p.add_argument("--stress-seeds", type=int, default=3, help="--jit-stress runs per program")
     p.add_argument("--hash-seed", default="0", help="PYTHONHASHSEED for every run")
     p.add_argument("--no-baseline", action="store_true",
-                   help="skip the `--baseline=always` and `--baseline=on --baseline-hotfunc=2` modes")
+                   help="skip the `--baseline=always`, `--baseline=on --baseline-hotfunc=2` and `--baseline=on` modes")
     p.add_argument("--no-thread-stress", action="store_true", help="skip the `--jit=on --thread-stress=N` mode")
     p.add_argument("--no-determinism", action="store_true",
                    help="skip the check that two `--jit-dump=trace` runs log the same `[jit]` lines")
