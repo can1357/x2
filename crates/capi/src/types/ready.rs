@@ -390,6 +390,11 @@ pub(crate) unsafe fn ready(rt: &mut Rt, tp: *mut PyTypeObject) -> PyResult<()> {
                 return Ok(());
             }
         }
+        if !headed && (*tp).tp_flags & Py_TPFLAGS_HEAPTYPE == 0 {
+            // A static type has per-interpreter contents (ADR 0113): pristine in every other
+            // interpreter, which readies it itself.
+            crate::binding::static_type(tp);
+        }
         if (*tp).tp_flags & Py_TPFLAGS_HEAPTYPE == 0 {
             (*tp).tp_flags |= Py_TPFLAGS_IMMUTABLETYPE;
         }

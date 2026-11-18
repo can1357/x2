@@ -355,7 +355,7 @@ pub(crate) unsafe fn release_view(rt: &mut Rt, view: *mut Py_buffer) {
         if !hold.is_null() {
             let hold = Box::from_raw(hold);
             if let Ok(memory) = mirror::value(rt, hold.view) {
-                if method(rt, memory, "release", &[]).is_err() {
+                if buffer::release_memoryview(rt, memory).is_err() {
                     rt.clear_exception();
                 }
             } else {

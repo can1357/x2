@@ -10,6 +10,7 @@
 
 pub(crate) mod abstract_;
 pub mod boolobject;
+pub(crate) mod binding;
 pub mod buffer;
 pub mod buildvalue;
 pub mod bytearray;
@@ -71,7 +72,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use std::io::{self, Write};
 
 use abi::Value;
-use objects::{Exc, PyResult, Rt, cobject};
+use objects::{PyResult, Rt, cobject};
 use vm::VmThread;
 
 use crate::mirror::{AddrMap, KindOps, MirrorKind, NativeSize, TypeToC};
@@ -176,35 +177,18 @@ impl CapiState {
     }
 }
 
-/// Binds the C API to `vm` (idempotent for the bound interpreter).
+/// Binds the C API to `vm` (idempotent for a bound interpreter).
 ///
-/// Registers the `CObject` family, installs the collector hooks, publishes the runtime for
-/// exported functions and initialises every area (`docs/contracts/capi.md` §3.2). Raises
-/// `ImportError` when another interpreter is bound.
+/// Registers the `CObject` family, makes the interpreter's binding (ADR 0113: it takes the
+/// C API lock and publishes the runtime for exported functions), installs the collector hooks
+/// and initialises every area (`docs/contracts/capi.md` §3.2).
 pub fn init(vm: &mut VmThread) -> PyResult<()> {
-    let vm_ptr = ptr::from_mut(vm);
-    let bound = BOUND_VM.load(Ordering::Acquire);
-    if bound == vm_ptr {
+    if BOUND_VM.load(Ordering::Acquire) == ptr::from_mut(vm) {
         return Ok(());
     }
-    if !vm::interpreters::is_main(vm) {
-        return Err(vm.rt.raise(
-            Exc::ImportError,
-            "the C API is bound to the main interpreter: subinterpreters cannot use it",
-        ));
-    }
-    if !bound.is_null() {
-        return Err(vm.rt.raise(
-            Exc::ImportError,
-            "C extension modules are bound to another interpreter",
-        ));
-    }
     cobject::register(&mut vm.rt);
-    GENERATION.fetch_add(1, Ordering::Relaxed);
     let state = Box::into_raw(Box::new(CapiState::new()));
-    STATE.store(state, Ordering::Release);
-    RT.store(&raw mut vm.rt, Ordering::Release);
-    BOUND_VM.store(vm_ptr, Ordering::Release);
+    let first = binding::create(vm, state);
     vm.rt.set_capi_hooks(&gc_hooks::HOOKS, state.cast());
     cobject::set_trace_hook(Some(cycles::trace_block));
     vm.at_teardown(teardown);
@@ -212,7 +196,9 @@ pub fn init(vm: &mut VmThread) -> PyResult<()> {
     let rt = &mut vm.rt;
     types::init(rt)?;
     statics::init(rt)?;
-    alloc::init();
+    if first {
+        alloc::init();
+    }
     exceptions::init(rt)?;
     float::init();
     long::init();
@@ -236,7 +222,18 @@ pub fn init(vm: &mut VmThread) -> PyResult<()> {
     types::init_late(rt)?;
     datetime::init(rt);
     globals::sync_flags(rt);
+    if !vm::interpreters::is_main(vm) {
+        // Registered last, so it runs before the other teardown hooks.
+        vm.at_teardown(finalize_modules);
+    }
     Ok(())
+}
+
+/// The end of a bound subinterpreter: its C modules' `m_clear` and `m_free` (ADR 0113 §7).
+fn finalize_modules(vm: &mut VmThread) {
+    if BOUND_VM.load(Ordering::Acquire) == ptr::from_mut(vm) {
+        module::finalize_all(&mut vm.rt);
+    }
 }
 
 /// Unbinds the C API when its interpreter ends. C objects still referenced by extension
@@ -246,11 +243,12 @@ fn teardown(vm: &mut VmThread) {
         return;
     }
     vm.rt.clear_capi_hooks();
-    cobject::set_trace_hook(None);
+    if binding::count() == 1 {
+        cobject::set_trace_hook(None);
+    }
     vm.rt.set_c_sequence_hook(None);
-    let state = STATE.swap(null_mut(), Ordering::AcqRel);
-    RT.store(null_mut(), Ordering::Release);
-    BOUND_VM.store(null_mut(), Ordering::Release);
+    let state = STATE.load(Ordering::Acquire);
+    binding::destroy(vm);
     if !state.is_null() {
         // SAFETY: the state was created by `Box::into_raw` in `init` and nothing refers to it
         // any more (the hooks are cleared and the globals reset).
@@ -262,64 +260,135 @@ fn teardown(vm: &mut VmThread) {
     }
 }
 
+/// The child side of `fork()` after the interpreter replaced its GIL: the bound interpreters'
+/// GILs join a fresh C API lock held by the forking thread (ADR 0113).
+pub fn after_fork_child(vm: &VmThread) {
+    binding::after_fork_child(vm);
+}
+
 /// A value used only by the thread that holds the GIL, shared by every thread running Python
-/// (`docs/design/threads.md` §12.4): the registries that were thread-locals. It belongs to the
-/// bound interpreter: [`init`] starts a new generation, and the first use after it builds the
-/// value afresh (a registry indexes the interpreter's roots). `with` hands out a shared
-/// reference; interior mutability (`RefCell`) is the value's.
+/// (`docs/design/threads.md` §12.4): the registries that were thread-locals. Each binding of
+/// the C API has its own (ADR 0113), built on its first use in that binding (a registry
+/// indexes the interpreter's roots) and dropped when the binding ends ([`forget_shared`]).
+/// `with` hands out a shared reference; interior mutability (`RefCell`) is the value's.
 pub(crate) struct GilShared<T> {
     /// Builds the value.
     init: fn() -> T,
-    /// The value and the generation it was built for.
-    slot: core::cell::UnsafeCell<Option<(u64, T)>>,
+    /// The values by binding id, each from `Box::into_raw` (a value stays put while values of
+    /// other bindings are added).
+    slots: core::cell::UnsafeCell<Vec<(u64, *mut T)>>,
+    /// Whether the value is listed for [`forget_shared`].
+    listed: core::sync::atomic::AtomicBool,
 }
 
-// SAFETY: only the GIL holder calls `with` (exported functions and trampolines run under the
-// GIL), so the value is never accessed by two threads at once.
+// SAFETY: only the holder of the C API lock calls `with` and `forget` (exported functions and
+// trampolines run under it), so the values are never accessed by two threads at once.
 unsafe impl<T> Sync for GilShared<T> {}
 
-impl<T> GilShared<T> {
-    /// A value built by `init` on first use in each interpreter.
+impl<T: 'static> GilShared<T> {
+    /// A value built by `init` on first use in each binding.
     pub(crate) const fn new(init: fn() -> T) -> Self {
         Self {
             init,
-            slot: core::cell::UnsafeCell::new(None),
+            slots: core::cell::UnsafeCell::new(Vec::new()),
+            listed: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// Runs `f` with the value of the bound interpreter.
+    /// Runs `f` with the value of the active binding.
     pub(crate) fn with<R>(&'static self, f: impl FnOnce(&T) -> R) -> R {
         let generation = GENERATION.load(Ordering::Relaxed);
-        // SAFETY: only the GIL holder gets here (see the `Sync` impl). A rebuild happens only on
-        // the first use of a generation, never while `f` (of an earlier call) holds the value.
-        unsafe {
-            let slot = &mut *self.slot.get();
-            if slot.as_ref().is_none_or(|(built, _)| *built != generation) {
-                *slot = Some((generation, (self.init)()));
+        // SAFETY: only the holder of the C API lock gets here (see the `Sync` impl). The vector
+        // grows only when a binding uses the value first; the values themselves are boxed, so
+        // a reference an outer `f` holds stays valid.
+        let value = unsafe {
+            let slots = &mut *self.slots.get();
+            if let Some(&(_, value)) = slots.iter().find(|(id, _)| *id == generation) {
+                value
+            } else {
+                let value = Box::into_raw(Box::new((self.init)()));
+                slots.push((generation, value));
+                value
             }
+        };
+        if !self.listed.load(Ordering::Relaxed) && !self.listed.swap(true, Ordering::Relaxed) {
+            SHARED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(self);
         }
-        // SAFETY: as above; only shared references exist from here on.
-        let slot = unsafe { &*self.slot.get() };
-        let (_, value) = slot.as_ref().expect("built above");
-        f(value)
+        // SAFETY: a live boxed value; only shared references to it are handed out.
+        f(unsafe { &*value })
     }
 }
 
-/// The number of times [`init`] bound the C API (the generation of [`GilShared`] values).
+/// A [`GilShared`] whose value of an ended binding can be dropped.
+trait Forget {
+    /// Drops the value of binding `id`, if any.
+    fn forget(&self, id: u64);
+}
+
+impl<T> Forget for GilShared<T> {
+    fn forget(&self, id: u64) {
+        // SAFETY: called by the holder of the C API lock when binding `id` ends, when no `with`
+        // of that binding runs.
+        let slots = unsafe { &mut *self.slots.get() };
+        slots.retain(|&(owner, value)| {
+            if owner == id {
+                // SAFETY: made by `Box::into_raw` in `with`, no longer reachable.
+                drop(unsafe { Box::from_raw(value) });
+            }
+            owner != id
+        });
+    }
+}
+
+/// The [`GilShared`] values used so far.
+static SHARED: std::sync::Mutex<Vec<&'static (dyn Forget + Sync)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Drops the [`GilShared`] values of binding `id` (it ended).
+pub(crate) fn forget_shared(id: u64) {
+    let listed = SHARED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    for shared in listed {
+        shared.forget(id);
+    }
+}
+
+/// The id of the active binding (the key of [`GilShared`] values); 0 when none is active.
 static GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// The bound interpreter (null before [`init`]): readable by threads that do not hold the GIL.
+/// Publishes a binding's globals (ADR 0113): its state, its interpreter (whose runtime
+/// exported functions use) and its id; null pointers for none.
+pub(crate) fn publish(state: *mut CapiState, vm: *mut VmThread, id: u64) {
+    STATE.store(state, Ordering::Release);
+    BOUND_VM.store(vm, Ordering::Release);
+    let rt = if vm.is_null() {
+        null_mut()
+    } else {
+        // SAFETY: a bound interpreter is live while it is published.
+        unsafe { &raw mut (*vm).rt }
+    };
+    RT.store(rt, Ordering::Release);
+    GENERATION.store(id, Ordering::Relaxed);
+}
+
+/// The interpreter of the active binding (null when none): readable by threads that do not
+/// hold the GIL.
 pub(crate) fn bound_vm() -> *mut VmThread {
     BOUND_VM.load(Ordering::Acquire)
 }
 
-/// True once [`init`] bound the C API to an interpreter.
+/// True while a binding is active ([`init`] bound the C API to an interpreter).
 pub fn is_initialized() -> bool {
     !STATE.load(Ordering::Acquire).is_null()
 }
 
-/// True when [`init`] bound the C API to the interpreter whose runtime is `rt` (a
-/// subinterpreter's runtime never is, docs/design/subinterpreters.md §7).
+/// True when [`init`] bound the C API to the interpreter whose runtime is `rt`, called by a
+/// thread holding that interpreter's GIL (its binding is then the active one, ADR 0113).
 pub fn is_bound(rt: &Rt) -> bool {
     let bound = BOUND_VM.load(Ordering::Acquire);
     !bound.is_null() && ptr::from_ref(rt).cast::<VmThread>() == bound.cast_const()
@@ -497,7 +566,9 @@ impl CallScope {
                 );
             }
         }
-        let previous = RT.swap(ptr::from_mut(rt), Ordering::Relaxed);
+        // Only the holder of the GIL writes `RT`: a load and a store, not a locked swap.
+        let previous = RT.load(Ordering::Relaxed);
+        RT.store(ptr::from_mut(rt), Ordering::Relaxed);
         // SAFETY: scopes are entered only once the C API is initialized, by the GIL holder.
         let state = unsafe { state() };
         sync_scopes(state, rt);

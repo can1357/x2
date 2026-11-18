@@ -61,3 +61,20 @@ show("vectorize", lambda: np.vectorize(lambda x: x * 3)(np.arange(3)).tolist())
 show("array_function", lambda: np.sum([1, 2, 3], keepdims=True).tolist())
 show("subclass", lambda: type(np.ma.masked_array([1, 2], mask=[0, 1]).sum()).__name__)
 show("printoptions", lambda: np.array2string(np.array([1.123456789]), precision=3))
+
+
+def subinterpreter():
+    """numpy refuses isolated subinterpreters (Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED)."""
+    from concurrent import interpreters
+
+    interp = interpreters.create()
+    try:
+        interp.exec("import numpy")
+    except interpreters.ExecutionFailed as error:
+        return error.excinfo.type.__name__, error.excinfo.msg.splitlines()[-1]
+    finally:
+        interp.close()
+    return "imported"
+
+
+show("subinterpreter", subinterpreter)

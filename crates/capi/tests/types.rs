@@ -239,8 +239,15 @@ fn heap_types_from_specs() {
         assert!(!op.is_null(), "{}", take_message(rt));
         let tp = op.cast::<PyTypeObject>();
         assert_ne!((*tp).tp_flags & Py_TPFLAGS_HEAPTYPE, 0);
-        assert_eq!(PyType_GetTypeDataSize(tp), size_of::<HeapData>() as isize);
-        assert_eq!((*tp).tp_basicsize, 16 + size_of::<HeapData>() as isize);
+        // The data is rounded up to `_Alignof(max_align_t)`: 8 on Apple arm64, 16 elsewhere.
+        let max_align = if cfg!(all(target_vendor = "apple", target_arch = "aarch64")) {
+            8
+        } else {
+            16
+        };
+        let data = size_of::<HeapData>().next_multiple_of(max_align) as isize;
+        assert_eq!(PyType_GetTypeDataSize(tp), data);
+        assert_eq!((*tp).tp_basicsize, 16 + data);
         assert_eq!((*tp).tp_weaklistoffset, 16 + 8);
         assert_eq!(c_str((*tp).tp_name), "pkg.mod.Heap");
         let ty = mirror::type_of_c(tp).expect("bound");

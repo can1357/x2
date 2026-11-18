@@ -22,6 +22,7 @@ use core::ffi::{CStr, c_int, c_void};
 use core::sync::atomic::{AtomicI32, Ordering};
 use std::cell::RefCell;
 use std::ffi::CString;
+use std::sync::{Mutex, PoisonError};
 
 use abi::Value;
 use objects::{ErrArg, Exc, Gc, Name, PyResult, Raised, Rt, attribute, dict, exceptions, intern};
@@ -158,6 +159,10 @@ struct CachedCopy {
     def: *mut PyModuleDef,
 }
 
+/// The single-phase modules the process loaded, as (file, full name): refused in every
+/// subinterpreter before their init function runs again.
+static SINGLE_PHASE: Mutex<Vec<(Option<String>, String)>> = Mutex::new(Vec::new());
+
 /// CPython's `_extensions_cache` for single-phase modules that cannot be re-initialized.
 static EXTENSIONS: crate::GilShared<RefCell<Vec<CachedCopy>>> =
     crate::GilShared::new(|| RefCell::new(Vec::new()));
@@ -229,16 +234,18 @@ pub fn create_dynamic(vm: &mut VmThread, spec: Value) -> PyResult<Value> {
     let Some(name_text) = text(name) else {
         return Err(vm.rt.raise(Exc::TypeError, "module name must be a string"));
     };
-    if !vm::interpreters::is_main(vm) {
-        return Err(vm::interpreters::refuse_module(&mut vm.rt, &name_text));
-    }
     let path = get_attr(&mut vm.rt, spec, "origin")?;
     let Some(path_text) = text(path) else {
         return Err(vm
             .rt
             .raise(Exc::TypeError, "module filename must be a string"));
     };
-    if let Some(module) = reload_cached(vm, name, &name_text, Some(&path_text))? {
+    if !vm::interpreters::is_main(vm) {
+        // A single-phase module never loads in a subinterpreter (ADR 0113 §5, §9).
+        if known_single_phase(&name_text, Some(&path_text)) {
+            return Err(vm::interpreters::refuse_module(&mut vm.rt, &name_text));
+        }
+    } else if let Some(module) = reload_cached(vm, name, &name_text, Some(&path_text))? {
         return Ok(module);
     }
     if !is_loadable(&path_text) {
@@ -282,7 +289,7 @@ pub fn create_dynamic(vm: &mut VmThread, spec: Value) -> PyResult<Value> {
 /// (CPython's `exec_builtin_or_dynamic`); 0 for anything else.
 pub fn exec_dynamic(vm: &mut VmThread, module_value: Value) -> PyResult<Value> {
     let zero = Value::int(0).ok_or_else(|| vm.rt.raise(Exc::SystemError, "int 0"))?;
-    if Gc::<Module>::downcast(module_value).is_none() || !crate::is_initialized() {
+    if Gc::<Module>::downcast(module_value).is_none() || !crate::is_bound(&vm.rt) {
         return Ok(zero);
     }
     // SAFETY: the C API is initialized and this runs on the interpreter thread.
@@ -470,7 +477,11 @@ pub(crate) fn create_from_initfunc(
         return Err(vm.rt.raise(Exc::TypeError, "module name must be a string"));
     };
     crate::init(vm)?;
-    if let Some(module) = reload_cached(vm, name, &name_text, None)? {
+    if !vm::interpreters::is_main(vm) {
+        if known_single_phase(&name_text, None) {
+            return Err(vm::interpreters::refuse_module(&mut vm.rt, &name_text));
+        }
+    } else if let Some(module) = reload_cached(vm, name, &name_text, None)? {
         return Ok(module);
     }
     run_init(vm, initfunc, spec, name, &name_text, None, false)
@@ -487,18 +498,23 @@ struct Origin<'a> {
     abi: FileAbi,
 }
 
-/// `import_run_extension`: calls an init function under the package context and turns its
-/// result into a module (multi-phase: created from the definition; single-phase: fixed up,
-/// cached and put into `sys.modules`).
-fn run_init(
+/// What an init function returned once its result passed CPython's checks.
+enum Initialized {
+    /// A multi-phase definition (`PyModuleDef_Init`'s result), still to be turned into a
+    /// module.
+    Definition(*mut PyModuleDef),
+    /// A single-phase module and its definition.
+    Module(Value, *mut PyModuleDef),
+}
+
+/// `_PyImport_RunModInitFunc`: calls an init function under the package context and checks
+/// its result.
+fn call_init(
     vm: &mut VmThread,
     hook: InitHook,
-    spec: Value,
-    name: Value,
     name_text: &str,
-    origin: Option<Origin<'_>>,
     non_ascii: bool,
-) -> PyResult<Value> {
+) -> PyResult<Initialized> {
     let previous = PACKAGE_CONTEXT.with(|context| context.replace(Some(name_text.to_owned())));
     let scope = CallScope::enter(&mut vm.rt);
     // SAFETY: the hook takes no arguments; exported functions it calls use the scope.
@@ -527,25 +543,8 @@ fn run_init(
         return Err(rt.raise(Exc::SystemError, ErrArg::Text(message.into())));
     }
     if ob_type == (&raw mut module::PyModuleDef_Type).cast() {
-        // Multi-phase initialization: create now, `exec_dynamic` executes the slots.
-        // SAFETY: the C API is initialized.
-        let spec_op = unsafe { mirror::new_ref(rt, spec) };
-        if spec_op.is_null() {
-            drop(scope);
-            return Err(rt.raised());
-        }
-        let abi = origin.as_ref().map_or(FileAbi::Own, |origin| origin.abi);
-        // SAFETY: `result` is a PyModuleDef (its type says so); `spec_op` is live.
-        let created = unsafe {
-            let def = result.cast::<PyModuleDef>();
-            module::from_def_and_spec(rt, def, spec_op, PYTHON_API_VERSION, abi)
-        };
-        // SAFETY: a result of an exported function inside the scope.
-        let module_value = unsafe { mirror::from_result(rt, created) };
-        // SAFETY: `spec_op` is the reference `new_ref` returned.
-        unsafe { refcnt::decref(spec_op) };
         drop(scope);
-        return module_value;
+        return Ok(Initialized::Definition(result.cast()));
     }
     if non_ascii {
         // SAFETY: the init hook returned a new reference.
@@ -554,7 +553,6 @@ fn run_init(
         let message = format!("initialization of {name_text} did not return PyModuleDef");
         return Err(rt.raise(Exc::SystemError, ErrArg::Text(message.into())));
     }
-    // Single-phase initialization.
     // SAFETY: `result` is a live object.
     let def = unsafe { module::PyModule_GetDef(result) };
     // SAFETY: the init hook returned a new reference, consumed here.
@@ -571,13 +569,53 @@ fn run_init(
             format!("initialization of {name_text} did not return a valid extension module");
         return Err(rt.raise(Exc::SystemError, ErrArg::Text(message.into())));
     }
-    // _PyImport_FixupExtensionObject: __file__ (failure ignored), the cache, sys.modules.
-    if let Some(origin) = &origin
-        && set_attr(rt, module_value, "__file__", origin.path).is_err()
+    Ok(Initialized::Module(module_value, def))
+}
+
+/// `PyModule_FromDefAndSpec` for a multi-phase definition an init function returned (`abi`:
+/// what the file's suffix promises).
+fn create_from_definition(
+    rt: &mut Rt,
+    def: *mut PyModuleDef,
+    spec: Value,
+    abi: FileAbi,
+) -> PyResult<Value> {
+    // SAFETY: the C API is initialized.
+    let spec_op = unsafe { mirror::new_ref(rt, spec) };
+    if spec_op.is_null() {
+        return Err(rt.raised());
+    }
+    let scope = CallScope::enter(rt);
+    // SAFETY: `def` is a PyModuleDef (its type says so); `spec_op` is live.
+    let created = unsafe { module::from_def_and_spec(rt, def, spec_op, PYTHON_API_VERSION, abi) };
+    // SAFETY: a result of an exported function inside the scope.
+    let module_value = unsafe { mirror::from_result(rt, created) };
+    // SAFETY: `spec_op` is the reference `new_ref` returned.
+    unsafe { refcnt::decref(spec_op) };
+    drop(scope);
+    module_value
+}
+
+/// `_PyImport_FixupExtensionObject` for a single-phase module: `__file__` (failure ignored)
+/// and, for `m_size == -1`, the dict copy later imports reuse. The process remembers the module
+/// as single-phase ([`SINGLE_PHASE`]).
+fn fix_up_single_phase(
+    rt: &mut Rt,
+    module_value: Value,
+    def: *mut PyModuleDef,
+    name_text: &str,
+    origin: Option<(Value, &str)>,
+) -> PyResult<()> {
+    if let Some((path, _)) = origin
+        && set_attr(rt, module_value, "__file__", path).is_err()
     {
         rt.clear_exception();
     }
-    let path_text = origin.as_ref().map(|origin| origin.text);
+    let path_text = origin.map(|(_, text)| text);
+    SINGLE_PHASE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((path_text.map(str::to_owned), name_text.to_owned()));
     // SAFETY: `def` is the module's definition, which the extension keeps alive.
     if unsafe { (*def).m_size } == -1 {
         let module_object = Gc::<Module>::downcast(module_value)
@@ -596,10 +634,125 @@ fn run_init(
             });
         });
     }
-    publish(vm, name, module_value)?;
-    // SAFETY: `def` is the module's definition (checked non-null); the C API is initialized.
-    unsafe { module::record_single_phase(&mut vm.rt, module_value, def) }?;
-    Ok(module_value)
+    Ok(())
+}
+
+/// `import_run_extension`: calls an init function and turns its result into a module
+/// (multi-phase: created from the definition; single-phase: fixed up, cached and put into
+/// `sys.modules`). In a subinterpreter the init function runs in the main interpreter
+/// ([`run_init_in_main`]).
+fn run_init(
+    vm: &mut VmThread,
+    hook: InitHook,
+    spec: Value,
+    name: Value,
+    name_text: &str,
+    origin: Option<Origin<'_>>,
+    non_ascii: bool,
+) -> PyResult<Value> {
+    let abi = origin.as_ref().map_or(FileAbi::Own, |origin| origin.abi);
+    if !vm::interpreters::is_main(vm) {
+        let path_text = origin.as_ref().map(|origin| origin.text);
+        return run_init_in_main(vm, hook, spec, name_text, path_text, non_ascii, abi);
+    }
+    match call_init(vm, hook, name_text, non_ascii)? {
+        Initialized::Definition(def) => create_from_definition(&mut vm.rt, def, spec, abi),
+        Initialized::Module(module_value, def) => {
+            let origin = origin.as_ref().map(|origin| (origin.path, origin.text));
+            fix_up_single_phase(&mut vm.rt, module_value, def, name_text, origin)?;
+            publish(vm, name, module_value)?;
+            // SAFETY: `def` is the module's definition (checked non-null); the C API is
+            // initialized.
+            unsafe { module::record_single_phase(&mut vm.rt, module_value, def) }?;
+            Ok(module_value)
+        }
+    }
+}
+
+/// What the init function of a module a subinterpreter imports did in the main interpreter.
+enum InMain {
+    /// It returned this multi-phase definition (an exposed address).
+    Definition(usize),
+    /// It made a single-phase module (fixed up and cached in the main interpreter).
+    SinglePhase,
+    /// It failed; the exception was reported as unraisable in the main interpreter.
+    Failed,
+}
+
+/// CPython's `import_run_extension` from a subinterpreter (ADR 0113 §5): the init function runs
+/// with the main interpreter active, the subinterpreter refuses a single-phase result and
+/// creates a multi-phase module itself.
+fn run_init_in_main(
+    vm: &mut VmThread,
+    hook: InitHook,
+    spec: Value,
+    name_text: &str,
+    path_text: Option<&str>,
+    non_ascii: bool,
+    abi: FileAbi,
+) -> PyResult<Value> {
+    let name_owned = name_text.to_owned();
+    let path_owned = path_text.map(str::to_owned);
+    let entered = vm::interpreters::enter_main(vm, move |main| {
+        init_in_main(main, hook, &name_owned, path_owned.as_deref(), non_ascii)
+    });
+    match entered {
+        Ok(InMain::Definition(def)) => {
+            let def = core::ptr::with_exposed_provenance_mut::<PyModuleDef>(def);
+            create_from_definition(&mut vm.rt, def, spec, abi)
+        }
+        Ok(InMain::SinglePhase) => Err(vm::interpreters::refuse_module(&mut vm.rt, name_text)),
+        Ok(InMain::Failed) => Err(vm.rt.raise(
+            Exc::ImportError,
+            "failed to import from subinterpreter due to exception",
+        )),
+        Err(error) => {
+            let message = format!("cannot run the init function of {name_text}: {error:?}");
+            Err(vm.rt.raise(Exc::ImportError, ErrArg::Text(message.into())))
+        }
+    }
+}
+
+/// The main-interpreter half of [`run_init_in_main`].
+fn init_in_main(
+    vm: &mut VmThread,
+    hook: InitHook,
+    name_text: &str,
+    path_text: Option<&str>,
+    non_ascii: bool,
+) -> InMain {
+    let outcome = crate::init(vm).and_then(|()| call_init(vm, hook, name_text, non_ascii));
+    let outcome = match outcome {
+        Ok(Initialized::Definition(def)) => Ok(InMain::Definition(def.expose_provenance())),
+        Ok(Initialized::Module(module_value, def)) => {
+            let path = match path_text {
+                Some(text) => string::from_str(&mut vm.rt, text).map(|path| Some((path, text))),
+                None => Ok(None),
+            };
+            path.and_then(|origin| {
+                fix_up_single_phase(&mut vm.rt, module_value, def, name_text, origin)
+            })
+            .map(|()| InMain::SinglePhase)
+        }
+        Err(raised) => Err(raised),
+    };
+    outcome.unwrap_or_else(|_| {
+        vm.rt.report_pending_unraisable(
+            Value::NONE,
+            "Exception while importing from subinterpreter",
+        );
+        InMain::Failed
+    })
+}
+
+/// Whether the process loaded `name` from `path` as a single-phase module, which no
+/// subinterpreter may load (CPython's extensions cache lookup before the init function runs).
+fn known_single_phase(name_text: &str, path_text: Option<&str>) -> bool {
+    SINGLE_PHASE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|(path, name)| path.as_deref() == path_text && name == name_text)
 }
 
 /// `sys.modules[name] = module`.

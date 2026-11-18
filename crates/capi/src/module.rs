@@ -27,6 +27,7 @@ use objects::{
     BuiltinType, ErrArg, Exc, Gc, Name, PyResult, Raised, Rt, attribute, exceptions, int, intern,
     mro, repr, typeops,
 };
+use vm::VmThread;
 use vm::module::Module;
 
 use crate::cfunction::PyCMethod_New;
@@ -211,6 +212,89 @@ unsafe fn module_clear(rt: &mut Rt, op: *mut PyObject) {
             refcnt::decref(name);
         }
         (*module).md_dict = null_mut();
+    }
+}
+
+/// The end of a bound subinterpreter (ADR 0113 §7, CPython's `finalize_modules`): every live
+/// module with a state hook gets `m_clear`, then `m_free`, and its state is freed; errors are
+/// reported as unraisable.
+pub(crate) fn finalize_all(rt: &mut Rt) {
+    // SAFETY: after init, by the holder of the C API lock; the objects are only collected.
+    let modules: Vec<*mut PyObject> = unsafe { crate::state() }
+        .bindings
+        .values()
+        .map(|op| op.as_ptr())
+        // SAFETY: bound C objects are valid; a headed object's head is readable.
+        .filter(|&op| unsafe {
+            mirror::has_head(op) && (*mirror::head(op)).kind == MirrorKind::Module
+        })
+        .collect();
+    for op in modules {
+        // SAFETY: a bound module mirror.
+        unsafe { finalize(rt, op) };
+    }
+}
+
+/// `m_clear` and `m_free` of one module mirror at its interpreter's end.
+///
+/// # Safety
+/// `op` is a bound module mirror.
+unsafe fn finalize(rt: &mut Rt, op: *mut PyObject) {
+    let module = op.cast::<PyModuleObject>();
+    // SAFETY: caller contract.
+    let (clear, free, size, state) = unsafe {
+        (
+            (*module).md_state_clear,
+            (*module).md_state_free,
+            (*module).md_state_size,
+            (*module).md_state,
+        )
+    };
+    if clear.is_none() && free.is_none() {
+        return;
+    }
+    let saved = rt.is_pending().then(|| rt.take_exception());
+    if size <= 0 || !state.is_null() {
+        if let Some(clear) = clear {
+            {
+                let _scope = CallScope::enter(rt);
+                // SAFETY: the definition's m_clear with its live module, inside a scope.
+                unsafe { clear(op) };
+            }
+            if rt.is_pending() {
+                rt.report_pending_unraisable(
+                    Value::NONE,
+                    "Exception ignored in m_clear of a module",
+                );
+            }
+        }
+        if let Some(free) = free {
+            {
+                let _scope = CallScope::enter(rt);
+                // SAFETY: the definition's m_free with its module, inside a scope.
+                unsafe { free(op.cast()) };
+            }
+            if rt.is_pending() {
+                rt.report_pending_unraisable(
+                    Value::NONE,
+                    "Exception ignored in m_free of a module",
+                );
+            }
+        }
+    }
+    // SAFETY: the fields are ours; the state came from `alloc_state`. The hooks are cleared so
+    // that the mirror's release does not run them again.
+    unsafe {
+        (*module).md_state_clear = None;
+        (*module).md_state_free = None;
+        let state = (*module).md_state;
+        if !state.is_null() {
+            libc::free(state);
+            (*module).md_state = null_mut();
+        }
+    }
+    if let Some(exception) = saved {
+        let _ = rt.raise_value(exception);
     }
 }
 
@@ -1472,6 +1556,8 @@ unsafe fn from_slots_and_spec(
     let mut create: Option<CreateFn> = None;
     let mut exec: Option<ExecFn> = None;
     let mut token: *mut c_void = null_mut();
+    // `Py_MOD_MULTIPLE_INTERPRETERS_SUPPORTED` without the slot.
+    let mut multiple: usize = 1;
     // SAFETY: the slot arrays are valid (C API contract).
     while let Some(slot) = unsafe { iter.next(rt) } {
         let slot = slot?;
@@ -1573,6 +1659,7 @@ unsafe fn from_slots_and_spec(
                 // SAFETY: the slot holds a free function.
                 def_like.free = unsafe { slot_fn(slot.value) };
             }
+            Py_mod_multiple_interpreters => multiple = slot.value.addr(),
             _ => {}
         }
     }
@@ -1592,6 +1679,10 @@ unsafe fn from_slots_and_spec(
                 "module {name_text}: m_size may not be negative for multi-phase initialization"
             ),
         ));
+    }
+    // SAFETY: the C API runtime is a VmThread's.
+    if !vm::interpreters::allows_extension(unsafe { VmThread::from_rt(rt) }, multiple) {
+        return Err(vm::interpreters::refuse_module(rt, &name_text));
     }
     let m = match create {
         Some(create) => {

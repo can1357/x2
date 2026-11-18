@@ -226,8 +226,16 @@ pub fn service(rt: &mut Rt) -> bool {
     if state.servicing || rt.is_pending() {
         return false;
     }
-    state.servicing = true;
     crate::sync_scopes(state, rt);
+    if state.release.is_empty()
+        && state.buffer_releases.is_empty()
+        && (state.depth != 0 || state.drain.is_empty())
+        && !crate::cycles::has_work(state)
+        && !crate::runtime::has_pending_calls()
+    {
+        return false;
+    }
+    state.servicing = true;
     let found = crate::cycles::take_found(state);
     rt.note_capi_cyclic(found);
     let mut released = false;

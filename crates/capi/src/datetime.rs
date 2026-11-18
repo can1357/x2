@@ -456,6 +456,17 @@ pub fn init(rt: &mut Rt) {
     // while it is reset.
     unsafe {
         mirror::register_kind(MirrorKind::DateTime, &DATETIME_OPS);
+        // The table and the kept type are per interpreter (ADR 0113).
+        crate::binding::region(
+            (&raw mut CAPI).cast(),
+            size_of::<PyDateTime_CAPI>(),
+            false,
+        );
+        crate::binding::region(
+            (&raw mut TIMEZONE).cast(),
+            size_of::<*mut PyObject>(),
+            false,
+        );
         (&raw mut CAPI).write(PyDateTime_CAPI::EMPTY);
         (&raw mut TIMEZONE).write(null_mut());
     }

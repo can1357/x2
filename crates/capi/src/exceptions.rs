@@ -88,8 +88,11 @@ pub(crate) fn init(rt: &mut Rt) -> PyResult<()> {
     for (slot, exc) in pointer_table() {
         let class = rt.ty(exc.builtin()).value(rt);
         // SAFETY: after the state exists; `slot` is one of this file's statics, written only
-        // here, before any C code reads it.
-        unsafe { *slot = mirror::try_new_ref(rt, class)? };
+        // here, before any C code reads it; its contents are per interpreter (ADR 0113).
+        unsafe {
+            crate::binding::region(slot.cast(), size_of::<*mut PyObject>(), false);
+            *slot = mirror::try_new_ref(rt, class)?;
+        }
     }
     Ok(())
 }

@@ -56,6 +56,11 @@ pub(crate) fn take_found(state: &mut CapiState) -> usize {
     core::mem::take(&mut state.cycles.found)
 }
 
+/// Whether the C API service has cycle work: C-only blocks to count or garbage to clear.
+pub(crate) fn has_work(state: &CapiState) -> bool {
+    state.cycles.found != 0 || !state.cycles.garbage.is_empty()
+}
+
 /// Tracks the headed object `op` (`PyObject_GC_Track`).
 ///
 /// # Safety

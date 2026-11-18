@@ -1802,6 +1802,13 @@ fn parse_format<'a>(
 /// After [`crate::init`]; `parser` is a valid parser in static C memory.
 unsafe fn parser_init<'a>(rt: &mut Rt, parser: *mut _PyArg_Parser) -> PyResult<ParserInfo<'a>> {
     // SAFETY: a valid parser (caller contract).
+    if unsafe { (*parser).once } != ONCE_INITIALIZED {
+        // The parser caches the keyword tuple, an object of one interpreter: its contents are
+        // per interpreter (ADR 0113), pristine in every other one.
+        // SAFETY: a parser in static C memory, written only under the C API lock.
+        unsafe { crate::binding::region(parser.cast(), size_of::<_PyArg_Parser>(), false) };
+    }
+    // SAFETY: a valid parser (caller contract).
     let p = unsafe { &mut *parser };
     if p.once != ONCE_INITIALIZED {
         // SAFETY: valid keyword list.

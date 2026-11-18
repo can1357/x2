@@ -566,6 +566,8 @@ unsafe fn bind_static(
     facts: Option<Facts>,
     name: Option<&CStr>,
 ) -> PyResult<()> {
+    // SAFETY: a static type object (caller contract), registered before this binding writes it.
+    unsafe { crate::binding::static_type(tp) };
     let base_tp = match ty.base.get() {
         // SAFETY: after init (caller contract).
         Some(base) => unsafe { super::type_to_c(rt, base) }?,
@@ -685,8 +687,10 @@ pub(crate) unsafe fn bind_all(rt: &mut Rt) -> PyResult<()> {
         let tp = static_type(builtin);
         let ty = rt.ty(builtin);
         let name = CString::new(builtin.spec().name).unwrap_or_default();
-        // SAFETY: the statics are valid type objects; bases come first in `ALL`.
+        // SAFETY: the statics are valid type objects; bases come first in `ALL`. Each is
+        // registered as a region before this binding writes it.
         unsafe {
+            crate::binding::static_type(tp);
             *tp = PyTypeObject {
                 tp_subclasses: (*tp).tp_subclasses,
                 ..STATIC_TYPE_INIT

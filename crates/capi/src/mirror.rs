@@ -784,6 +784,10 @@ pub unsafe fn borrow_in(
     key: PinKey,
     value: Value,
 ) -> *mut PyObject {
+    // Statics (None, booleans, small ints, …) are immortal: never pinned.
+    if let Some(op) = statics::static_for(value) {
+        return op;
+    }
     // SAFETY: valid owner (caller contract).
     let owner_has_head = unsafe { has_head(owner) };
     if owner_has_head

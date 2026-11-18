@@ -12,7 +12,7 @@
 
 use abi::Value;
 use objects::{Gc, PyResult, Rt, dict, int, intern, string};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use vm::VmThread;
 
 use crate::dynload::{EXT_SUFFIX, MULTIARCH, SOABI};
@@ -37,9 +37,17 @@ const MACHDEP: &str = "linux";
 /// The linker flags that make a loadable extension (`LDSHARED` without the compiler).
 #[cfg(target_os = "macos")]
 const SHARED_FLAGS: &str = "-bundle -undefined dynamic_lookup";
-/// The linker flags that make a loadable extension (`LDSHARED` without the compiler).
+/// The linker flags that make a loadable extension (`LDSHARED` without the compiler);
+/// CPython's Linux `configure` adds `-pthread` to every compiler line.
 #[cfg(target_os = "linux")]
-const SHARED_FLAGS: &str = "-shared";
+const SHARED_FLAGS: &str = "-pthread -shared";
+
+/// `CC` and `CXX`.
+#[cfg(target_os = "macos")]
+const COMPILERS: (&str, &str) = ("cc", "c++");
+/// `CC` and `CXX`, with the `-pthread` of CPython's Linux `configure`.
+#[cfg(target_os = "linux")]
+const COMPILERS: (&str, &str) = ("cc -pthread", "c++ -pthread");
 
 /// The target-architecture flag of compiler and linker lines (CPython's macOS `-arch`), so a
 /// build started from x2 targets x2's architecture.
@@ -66,7 +74,7 @@ const HOST_GNU_TYPE: &str = "aarch64-apple-darwin";
 const HOST_GNU_TYPE: &str = "x86_64-apple-darwin";
 /// `HOST_GNU_TYPE`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const HOST_GNU_TYPE: &str = "x86_64-pc-linux-gnu";
+const HOST_GNU_TYPE: &str = "x86_64-unknown-linux-gnu";
 /// `HOST_GNU_TYPE`.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const HOST_GNU_TYPE: &str = "aarch64-unknown-linux-gnu";
@@ -78,14 +86,14 @@ const STRINGS: &[(&str, &str)] = &[
     ("AR", "ar"),
     ("ARFLAGS", "rcs"),
     ("BASECFLAGS", BASE_CFLAGS),
-    ("CC", "cc"),
+    ("CC", COMPILERS.0),
     ("CCSHARED", "-fPIC"),
     ("CFLAGSFORSHARED", ""),
     ("CONFIG_ARGS", ""),
     ("CONFIGURE_CFLAGS", ""),
     ("CONFIGURE_LDFLAGS", ""),
     ("CPPFLAGS", ""),
-    ("CXX", "c++"),
+    ("CXX", COMPILERS.1),
     ("EXE", ""),
     ("EXT_SUFFIX", EXT_SUFFIX),
     ("HOST_GNU_TYPE", HOST_GNU_TYPE),
@@ -138,14 +146,10 @@ const INTEGERS: &[(&str, i64)] = &[
     ("WITH_PYMALLOC", 0),
 ];
 
-/// The repository checkout x2 was built from (`crates/capi/../..`).
-fn checkout_root() -> PathBuf {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    manifest
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or(manifest)
-        .to_path_buf()
+/// The repository checkout `x2` was built from (`vm::program::BuildTree`); `None` in test
+/// binaries, which record none.
+fn checkout_root() -> Option<&'static Path> {
+    vm::program::build_tree().map(|tree| tree.checkout.as_path())
 }
 
 /// Path-valued configuration (the headers of this checkout, the executable's directory, the
@@ -154,27 +158,30 @@ fn checkout_root() -> PathBuf {
 /// `WHEEL_PKG_DIR` (where `ensurepip` looks for `pip-*.whl` before its bundled wheel) is
 /// `target/wheels` when `tools/build_pip_wheel.py` has written a wheel there (ADR 0078).
 fn paths() -> Vec<(&'static str, String)> {
-    let include = checkout_root()
-        .join("capi")
-        .join("include")
-        .display()
-        .to_string();
+    let checkout = checkout_root();
+    let include = checkout
+        .map(|root| root.join("capi").join("include").display().to_string())
+        .unwrap_or_default();
     let bindir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        .unwrap_or_else(checkout_root)
+        .or_else(|| checkout.map(Path::to_path_buf))
+        .unwrap_or_default()
         .display()
         .to_string();
     let cc_shared = format!("cc {SHARED_FLAGS}{ARCH_FLAGS}");
     let cxx_shared = format!("c++ {SHARED_FLAGS}{ARCH_FLAGS}");
-    let wheels = checkout_root().join("target").join("wheels");
-    let has_pip_wheel = std::fs::read_dir(&wheels).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("pip-") && name.ends_with(".whl")
-        })
-    });
+    let wheels = checkout
+        .map(|root| root.join("target").join("wheels"))
+        .filter(|wheels| {
+            std::fs::read_dir(wheels).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with("pip-") && name.ends_with(".whl")
+                })
+            })
+        });
     let mut values = vec![
         ("BINDIR", bindir.clone()),
         ("BLDSHARED", cc_shared.clone()),
@@ -186,7 +193,7 @@ fn paths() -> Vec<(&'static str, String)> {
         ("LIBDIR", bindir.clone()),
         ("LIBPL", bindir),
     ];
-    if has_pip_wheel {
+    if let Some(wheels) = wheels {
         values.push(("WHEEL_PKG_DIR", wheels.display().to_string()));
     }
     values
@@ -249,12 +256,5 @@ mod tests {
             stable.as_deref(),
             crate::dynload::STABLE_SUFFIXES.first().copied()
         );
-    }
-
-    #[test]
-    fn include_dir_holds_the_headers() {
-        let include = checkout_root().join("capi/include");
-        assert!(include.join("Python.h").is_file());
-        assert!(include.join("pyconfig.h").is_file());
     }
 }

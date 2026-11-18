@@ -47,8 +47,9 @@ TESTS = ROOT / "capi" / "tests"
 INCLUDE = ROOT / "capi" / "include"
 OUT = ROOT / "target" / "capi-tests"
 CC = os.environ.get("CC", "cc")
+# -Wno-format-zero-length: the format tests pass "" on purpose (GCC warns, clang does not).
 WARNINGS = ["-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-missing-field-initializers",
-            "-Werror"]
+            "-Wno-format-zero-length", "-Werror"]
 
 
 def multiarch():
