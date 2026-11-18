@@ -1,0 +1,16 @@
+x2-expect 1
+source c37a143530c5d7832795cee404a0e65d2f0e21ac33def7c1ac6e1b69d350bafe
+exit 0
+exception -
+stdout 324
+unstarted StopIteration 7 None
+ state GEN_CLOSED
+unstarted StopIteration  None
+ state GEN_CLOSED
+unstarted ValueError 1 None
+ state GEN_CLOSED
+caught inside StopIteration
+suspended -> 2
+ state GEN_SUSPENDED
+first call raises RuntimeError generator raised StopIteration StopIteration
+delegated unstarted StopIteration 9 None

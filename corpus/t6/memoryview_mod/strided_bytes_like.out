@@ -1,0 +1,19 @@
+x2-expect 1
+source ed93825dffc43c6237e76afa73125b2f3a6ad4a91a1c816beec00921e0f6cfea
+exit 0
+exception -
+stdout 696
+os.write BufferError: memoryview: underlying buffer is not C-contiguous
+os.write reversed BufferError: memoryview: underlying buffer is not C-contiguous
+os.write contiguous -> 3
+read back b'bcd'
+zlib.compress BufferError: memoryview: underlying buffer is not C-contiguous
+zlib.crc32 BufferError: memoryview: underlying buffer is not C-contiguous
+md5 BufferError: memoryview: underlying buffer is not C-contiguous
+bz2.compress BufferError: memoryview: underlying buffer is not C-contiguous
+lzma.compress BufferError: memoryview: underlying buffer is not C-contiguous
+bytes(strided) -> b'ace'
+empty strided False False False
+empty slice True True
+TypeError: can't concat memoryview to bytes
+b'<ab'

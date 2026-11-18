@@ -1,0 +1,16 @@
+x2-expect 1
+source 0c3037a7b5208b62fd0e4e9357b9bd5da05482e90109c3a58dff81bf7a798521
+exit 0
+exception -
+stdout 615
+leading dot ValueError Empty module name None False
+ loaded True
+leading dot missing ModuleNotFoundError No module named '.no_such_module_zz' None False
+empty ValueError Empty module name None False
+level 1, globals omitted KeyError "'__name__' not in globals" None False
+level 1, globals None TypeError globals must be a dict or a frozendict None False
+level 1, empty globals KeyError "'__name__' not in globals" None False
+not a package ModuleNotFoundError No module named 'json.decoder.missing'; 'json.decoder' is not a package AttributeError True
+pickled True
+pickled join True
+imports seen ['__main__', 'sys']
