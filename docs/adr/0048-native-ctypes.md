@@ -47,3 +47,15 @@ variadic calls, structure results, callbacks (`qsort`), `errno` handling, parame
 and `errcheck` behave as on CPython 3.15.2 (`corpus/t6/py315_ctypes`). Array types made by
 `*` stay alive for the life of the process; a `py_object` holding a float leaks one C
 mirror. Windows-only parts (`WinDLL`, COM, `FormatError`) are not provided.
+
+## Addendum (Nov 18): the GIL around foreign calls (ADR 0088)
+
+The "no GIL to release" note above is superseded. As in CPython, a foreign call releases the
+GIL around `ffi_call` unless the function comes from a `PyDLL` (`FUNCFLAG_PYTHONAPI`); the
+call's arguments live in Rust storage or in objects the caller's frame keeps alive (objects
+never move), so nothing the released code reads can go away. A callback (`closure_entry`) that
+finds the GIL released takes it through the C API's `PyGILState_Ensure`/`Release`: on a thread
+x2 runs, the borrowed-GIL path re-activates that thread's own state and gives the GIL back for
+the foreign call's own reacquisition; on a thread C code started (`pthread_create`) the thread
+is adopted as a `threading._DummyThread`. Creating a callback therefore binds the C API first.
+Test: `corpus/t6/threading_mod/threads_ctypes_release.py`.

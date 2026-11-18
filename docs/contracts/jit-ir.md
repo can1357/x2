@@ -248,6 +248,7 @@ set), **M** guard bit mandatory.
 | 74 | `CALLS` | ref | lit | S | per CallInfo | helper with stores or Python (Phase 13: no Python) |
 | 75 | `CALLG` | ref | — | S | nil | run one interpreter instruction (op1 `K32` word offset of its pc, depth 0); writes back the current snapshot first (§5.5) |
 | 76 | `NEWITER` | ref | lit | A M | obj | guard: new exact iterator over list/tuple op1 at index 0 (op2: 0 list, 1 tuple; sinkable, §5.6; unsunk: the `new_iter` helper + `NE MISSING`, §6.2) |
+| 79 | `ABAR` | ref | ref | S | nil | indexed write barrier on exact list/dict op1; op2 is an `i64` physical entry index, or `CARG(index, boxed_value)` to skip immediates |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads
@@ -299,7 +300,7 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | attributes | `LOAD_ATTR` forms `_DICT _SLOT _NAMESPACE _CLASS _MODULE _POLY _PROPERTY _GETSET`, `STORE_ATTR` forms `_DICT _SLOT _NAMESPACE _PROPERTY`, `LOAD_METHOD` forms `_FUNC _POLY _MODULE` | P14: `FLOAD hdr.type`, `FLOAD type.version` == K32, `ILOAD/FLOAD` + `NE UNBOUND`, or `KOBJ cached`; stores + `OBAR`; properties inline the accessor frame; P13: G |
 | | `LOAD_ATTR STORE_ATTR DELETE_ATTR LOAD_METHOD LOAD_SUPER_ATTR LOAD_SUPER_METHOD` (canonical) | G |
 | items | `GET_ITEM_LIST_INT GET_ITEM_TUPLE_INT` | P13: kind guards (`UNBOX list/tuple`, `UNBOX int`), `CONV int→i64`, negative index fix-up (`ADD len` under a sign guard), `FLOAD list.len`/`tuple.len`, `ABC`, `FLOAD list.items` / `FREF tuple.item0`, `AREF`, `ALOAD` (val, or typed+guarded when the consumer needs a type) |
-| | `SET_ITEM_LIST_INT` | P13: as above + `ASTORE` + `OBAR list` |
+| | `SET_ITEM_LIST_INT` | as above + `ASTORE` + `ABAR list index` when the value may be a heap reference |
 | | `GET_ITEM_DICT SET_ITEM_DICT GET_ITEM_STR_INT` | P14: helper calls (`CALLL`/`CALLS`/`CALLA` + `ERRCHK`); P13: G |
 | | `GET_ITEM SET_ITEM DEL_ITEM GET_ITEM_K SET_ITEM_K` (canonical) | G |
 | unary | `POS NEG INVERT NOT BOOL` | int/flt: `NEG` (int `M`), `BNOT`; `NOT`/`BOOL` of known kinds fold to the branch-specialised constant after a truth guard; else G (P13) |
@@ -320,7 +321,7 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | returns | `RETURN RETURN_NONE` | inlined frame: result rename, frame pop (P14); loop frame: abort |
 | exceptions | `RAISE RERAISE EXC_ENTER EXC_LEAVE EXC_MATCH EXC_GROUP_SPLIT EXC_GROUP_MERGE WITH_ENTER WITH_EXIT ASYNC_WITH_ENTER ASYNC_WITH_EXIT ASSERT_FAIL` | G (a raise unwinds in the interpreter and the following `th.pc` guard exits) |
 | containers | `BUILD_LIST BUILD_TUPLE` | P14 `NEWLIST/NEWTUPLE` + stores (sinkable); P13 G |
-| | `BUILD_SET BUILD_DICT BUILD_STR BUILD_SLICE LIST_APPEND SET_ADD DICT_SET LIST_EXTEND SET_UPDATE DICT_UPDATE DICT_MERGE FORMAT_VALUE BUILD_TEMPLATE BUILD_INTERPOLATION` | G (P14: `LIST_APPEND` helper) |
+| | `BUILD_SET BUILD_DICT BUILD_STR BUILD_SLICE LIST_APPEND SET_ADD DICT_SET LIST_EXTEND SET_UPDATE DICT_UPDATE DICT_MERGE FORMAT_VALUE BUILD_TEMPLATE BUILD_INTERPOLATION` | G (P14: `LIST_APPEND` helper; `SET_ADD` `set_add`, `DICT_SET` `dict_set` when the key needs no Python, `NE MISSING`) |
 | unpacking | `UNPACK UNPACK_EX` | exact tuple/list of the observed length: length guard + `ALOAD`s (P13 for `UNPACK`); of a trace `NEWTUPLE`: length and items forwarded by `opt::mem`, the tuple sinks (§5.6); else G |
 
 **Fused loops.** A loop whose header is an `UNPACK` fused by its `ITER_NEXT`/`ITER_NEXT_NATIVE`
@@ -366,8 +367,8 @@ val  = ALOAD (AREF e (ADD o KI64 words-1)) val
 
 - **Store of an existing key** (`store_first`): the same guards, then
   `ASTORE (AREF e (ADD o KI64 words-1)) v`, then `FSTORE dict.mutations (ADD m' KI64 1)`
-  (unconditional; a lookup restarts on any change, which is always correct), then `OBAR d`
-  (dropped for immediate `v`, §11).
+  on a changed value, then `ABAR d (CONV b)` for a heap edge. This is the physical entry
+  index, not the hash bucket `i` or the word offset `o`.
 - **Lazy-import values:** a `val`-typed `v` that may be a lazy-import object must go through
   `dict_set`, since `set_entry_value` then zeroes `keys_version`. Values of a known type are
   never lazy imports.
@@ -385,7 +386,7 @@ val  = ALOAD (AREF e (ADD o KI64 words-1)) val
 
 ```
 n = FLOAD l list.len; c = FLOAD l list.cap; ULT n c   (exit: full, the helper grows it)
-p = FLOAD l list.items; ASTORE (AREF p n) v; FSTORE (FREF l list.len) (ADD n KI64 1); OBAR l
+p = FLOAD l list.items; ASTORE (AREF p n) v; FSTORE (FREF l list.len) (ADD n KI64 1); ABAR l n
 ```
 
 The item comes first, then the length that makes the collector trace it, the same order as
@@ -588,7 +589,7 @@ The sink pass (`opt::sink`, LuaJIT `lj_opt_sink.c`) removes allocations (`NEWTUP
 themselves and other sunk allocations use. After it, the buffer is in register mode (`sink_tags`); the removed
 allocation, each of its stores at a constant location (`FSTORE` through `FREF alloc f`,
 `ISTORE` through `IREF alloc i`, `ASTORE` through `AREF` of `FREF alloc tuple.item0` or `FLOAD
-alloc list.items` with a `KI64` index; `ir::sunk::store_target`), each `OBAR` on it and each
+alloc list.items` with a `KI64` index; `ir::sunk::store_target`), each `OBAR`/`ABAR` on it and each
 `PHI` joining two sunk allocations carry `r = RID_SINK` and emit no code (no kept instruction but
 an address computation of its sunk stores uses a sunk allocation); snapshot entries of a sunk
 allocation carry `SINK`.
@@ -914,7 +915,8 @@ past a `NEWTUPLE`; the entry.rs test `allocations_in_traces_survive_collections`
 - Every snapshot whose first instruction comes after `s0` gets a *deferred-store entry* at the
   front of its map. Its value is `v0` up to `s1` (in the body, the `PHI`'s current value) and
   `v1` after it.
-- An `OBAR` after the stores stays as it is.
+- Barriers stay on the trace. Restoring a raw list length or dict mutation counter on exit
+  must not upgrade a recorded item card to a whole-owner scan.
 
 **Entry.** `SnapEntry::store(object, target, value)`:
 - flag `STORE` (0x10);
@@ -974,8 +976,8 @@ pub struct Effects(u8); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE 
 
 `helpers::table()` is the call table (pass it to `verify`; the backend reads addresses from
 it); `helpers::info(id)` one row; `helpers::call(rec, id, &[args])` emits the snapshot (for
-publishing helpers), the `CARG` chain, the `CALL*` and the `ERRCHK`. `OBAR` and `CALLG` carry
-no id: their slow paths are the fixed rows `BARRIER` and `STEP`. `Val` arguments get the boxed
+publishing helpers), the `CARG` chain, the `CALL*` and the `ERRCHK`. `OBAR`, `ABAR` and `CALLG`
+carry no id: they select the owner barrier, the list/dict entry barrier, or `STEP`. `Val` arguments get the boxed
 `Value` bits of a typed ref (the backend boxes); `F64` the raw double.
 
 | id | name | C signature (after `th` when listed) | ret | effects | contract |
@@ -994,7 +996,7 @@ no id: their slow paths are the fixed rows `BARRIER` and `STEP`. `Val` arguments
 | 12 `LIST_APPEND` | `list_append` | `(th, list, item)` | val | ALLOC RAISE STORE | exact list (guarded) |
 | 13–17 | `getattr` `setattr` `getitem` `setitem` `iter_next` | generic protocols | val | all | Phase 14 (`PYTHON`); `iter_next`: `MISSING` = exhausted |
 | 18 `CALL` | `call` | `(th, callee, args: *const Value, nargs: i64, kwnames)` | val | all | Phase 14 |
-| 19 `SET_ADD` | `set_add` | `(th, set, item)` | val | ALLOC RAISE STORE | `None`, `MISSING` (needs Python, nothing added) or `ERR` |
+| 19 `SET_ADD` | `set_add` | `(th, set, item)` | val | ALLOC RAISE STORE | one probe (`objects::set::add_fast`): `None`, `MISSING` (needs Python, nothing added) or `ERR` (a table growth's `MemoryError`) |
 | 20 `DICT_DEL` | `dict_del` | `(th, dict, key)` | val | RAISE STORE | `None`; `MISSING` when absent or needs Python (nothing deleted) |
 | 21 `CONTAINS` | `contains` | `(th, item, container)` | val | LOAD | `True`/`False` decided without Python (dict, set, frozenset, list/tuple of scalars), else `MISSING`; guarded to the recorded outcome |
 | 22 `STR_CONCAT` | `str_concat` | `(th, a, b)` | val | ALLOC RAISE | two exact strs (guarded) |
@@ -1005,7 +1007,7 @@ no id: their slow paths are the fixed rows `BARRIER` and `STEP`. `Val` arguments
 | 28 `CALL_PYTHON_ARGS` | `call_python_args` | `(th, callable, args: tuple, kwnames)` | val | all | opaque call with a tuple of all values (a guarded `NEWTUPLE`, sinkable) and the site's keyword names |
 | 29 `STR_ITEM` | `str_item` | `(th, text, index)` | val | pure | `text[index]` as a shared one-character str, else `MISSING` (guarded `NE`) |
 | 30 `ORD` | `ord` | `(text)` | val | pure | `ord` of a one-character exact str, else `MISSING` |
-| 31 `STR_LEN` | `str_len` | `(text)` | i64 | pure | length of an exact str (guarded kind) |
+| 31 `SET_CONTAINS` | `set_contains` | `(th, set, key)` | val | LOAD | `key in set` for a set or frozenset whose exact type the recorder guarded (`objects::set::contains_known`; an immediate int key probes without the str hashing path): `True`/`False`, `MISSING` when a candidate with an equal hash needs Python; guarded to the recorded outcome. (`len(str)` is `FLOAD str.length`.) |
 | 32 `STR_JOIN` | `str_join` | `(th, separator, items)` | val | ALLOC RAISE | `str.join` of a tuple or list of at most 8 exact strs, else `MISSING` |
 | 33 `STR_MOD` | `str_mod` | `(th, template, args)` | val | ALLOC RAISE | `str % args` when every argument formats natively (`helpers::percent_leaf`), else `MISSING` |
 | 35 `DICT_LOOKUP` | `dict_lookup` | `(th, dict, key)` | val | LOAD | the value, `MISSING` (absent) or `UNBOUND` (needs Python) |
@@ -1014,7 +1016,7 @@ no id: their slow paths are the fixed rows `BARRIER` and `STEP`. `Val` arguments
 | 38 `STR_EQ` | `str_eq` | `(a, b)` | val | pure | `True`/`False` for two exact strs (identity first) |
 | 39 `STR_NEXT` | `str_next` | `(th, it)` | val | LOAD STORE | `seqiter::str_next`: the one-character str, `MISSING` (exhausted, sticky) or `UNBOUND` (a wider code point; nothing advanced) |
 | 40 `NEW_ITER` | `new_iter` | `(th, x)` | val | ALLOC | `iter(x)` of an exact list/tuple/str/dict, dict view or range (`GET_ITER`); `MISSING` with nothing pending on failure. The recorder guards `NE MISSING` (no `ERRCHK`), and the exit re-executes `GET_ITER`, so it is allowed in generator bodies |
-| 41 `CONTAINER_NEXT` | `container_next` | `(th, it)` | val | ALLOC RAISE STORE | `next()` of a dict key/value/item or set iterator: the item, `MISSING` (exhausted, sticky) or `ERR` (changed size) |
+| 41 `CONTAINER_NEXT` | `container_next` | `(th, it)` | val | ALLOC RAISE STORE | `next()` of a set iterator (dict iterators use row 86): the item, `MISSING` (exhausted, sticky) or `ERR` (changed size) |
 | 42 `NEW_DICT` | `new_dict` | `(th)` | val | ALLOC RAISE | `{}` (`BUILD_DICT` with no pairs) |
 | 43 `SLICE_GET` | `slice_get` | `(th, seq, start, stop, step)` | val | ALLOC RAISE | `seq[start:stop:step]` of an exact list/tuple/str/bytes with int/`None` parts (the fused `BUILD_SLICE` + `GET_ITEM`); `UNBOUND` otherwise, nothing done |
 | 44 `LIST_SET_SLICE` | `list_set_slice` | `(th, list, start, stop, step, value)` | val | ALLOC RAISE STORE | `list[start:stop:step] = value` from an exact list/tuple (the fused `BUILD_SLICE` + `SET_ITEM`); `None`, `ERR` or `UNBOUND` |
@@ -1023,7 +1025,7 @@ no id: their slow paths are the fixed rows `BARRIER` and `STEP`. `Val` arguments
 | 47 `NATIVE_METHOD` | `native_method` | `(th, callee, nargs i64, receiver, a0, a1)` | val | ALLOC RAISE LOAD STORE | a whitelisted method of an exact str/list/dict (`calls::NATIVE_METHODS`: `str.join`/`split`/`strip`/…, `list.extend`/`pop`/`insert`/…, `dict.items`/`keys`/`values`/…) with kind-guarded arguments that keep it free of Python |
 | 48 `MAKE_FUNCTION` | `make_function` | `(th, code, spec i64, parent, w0, w1)` | val | ALLOC RAISE | `MAKE_FUNCTION` with its ≤ 2 window values (defaults, closure cells…) by value, in the parent function's globals/builtins |
 | 49 `GLOBAL_LOOKUP` | `global_lookup` | `(globals, builtins, name)` | val | LOAD | an uncached `LOAD_GLOBAL`: the value in the exact globals dict, else builtins; `UNBOUND` when missing, lazy or not a dict (the interpreter decides) |
-| 50 `SET_REMOVE` | `set_remove` | `(th, set, key, missing_ok i64)` | val | ALLOC RAISE STORE | `set.remove`/`set.discard` when the probe runs no Python; `UNBOUND` (nothing changed) when it would, or `remove`'s key is absent |
+| 50 `SET_REMOVE` | `set_remove` | `(th, set, key, missing_ok i64)` | val | STORE | `set.remove`/`set.discard` with one probe (`objects::set::remove_fast`) when it runs no Python; `UNBOUND` (nothing changed) when it would, or `remove`'s key is absent; never allocates or raises |
 | 51 `SLICE_REV` | `slice_rev` | `(th, seq, start, stop)` | val | ALLOC RAISE | `seq[start:stop][::-1]` at once (a dying slice copy fused with its reversal, `Recorder::fuse_previous`); `UNBOUND` for other kinds |
 | 52 `LIST_REVERSE_RANGE` | `list_reverse_range` | `(th, list, start, stop)` | val | LOAD STORE | `l[a:b] = l[a:b][::-1]` (the reversed copy dying at the store): the normalised range reversed in place; `None` or `UNBOUND` |
 | 53 `SLICE_REV_BY` | `slice_rev_by` | `(th, seq, slice)` | val | ALLOC RAISE | `seq[slice][::-1]` at once for a step-less slice object (an unfused copy `FreshKind::SliceBy` fused with its reversal); `UNBOUND` otherwise |
@@ -1056,6 +1058,9 @@ no id: their slow paths are the fixed rows `BARRIER` and `STEP`. `Val` arguments
 | 80 `STR_COPY` | `str_copy` | `(th, template)` | val | ALLOC | Fresh exact string for an unsunk `NEWSTR`; `MISSING` on allocation failure. |
 | 81 `ALLOCS_OBSERVED` | `allocs_observed` | `()` | i64 | LOAD | Nonzero when Python allocation tracing makes elision observable. |
 | 83 `SEQ_FOLD` | `seq_fold` | `(xs, op: i64)` | val | LOAD | `min` (op 0), `max` (1) or `sum` (2) of an exact list or tuple, without Python: all items immediate ints (or, for `min`/`max`, all floats; `item < best` / `item > best`, the first wins ties), an int sum within the immediate range; else `MISSING`, guarded `NE MISSING` by the recorder |
+| 84 `LIST_BARRIER` | `list_barrier` | `(th, list, index: i64)` | nil | STORE | remember the appended or overwritten list slot |
+| 85 `DICT_BARRIER` | `dict_barrier` | `(th, dict, index: i64)` | nil | STORE | remember an overwritten ordered entry |
+| 86 `DICT_ITER_NEXT` | `dict_iter_next` | `(it, end_only: i64)` | ptr | STORE | one step of an exact forward dict key/value/item iterator (`objects::dict::next_entry_slot`): the address of the entry's key word (the value word follows), loaded by `ALOAD`s right after the call; 0 when exhausted (the dict released, sticky), 1 when the step raises (nothing moved). Guarded `UGT 1` for an entry; a recorded exhaustion passes `end_only` 1 (the step is taken only when it finds the end, else 1 and nothing moved) and guards `EQ 0`: every rejected outcome leaves the iterator as it was. The item row is a `NEWTUPLE` emitted before the call (sunk unless it escapes) |
 | 34 `GEN_NEXT` | `gen_next` | `(th, iterator)` | val | all | `next()` of a generator (or any iterator): item, `MISSING` (exhausted) or `ERR`; the outcome guard follows on a snapshot taken after the call (`Recorder::snap_after`), never the pre-call one |
 | 26 `ALLOC_OBJECT` | `alloc_object` | `(th, class: *mut GcHeader, slots: i64)` | val | ALLOC | unsunk `NEWOBJ`: `instance::new(class)` with its first `slots` inline values bound to `None` (as an exit's unsink binds them); `MISSING` (exception cleared) on failure or when `slots` exceeds the class's inline capacity |
 
@@ -1092,8 +1097,9 @@ too many values, keywords); an exact function called positionally is inlined: ca
 guard, trailing defaults as constants under a `func.version` guard, then
 `Recorder::push_frame` (frames, snapshots and returns are the recorder core's). A generator
 function's call runs through `CALLG`. Container bytecodes: `LIST_APPEND` (helper),
-`SET_ADD`/`DEL_ITEM` (helpers + `NE MISSING`), `CMP_IN`/`CMP_NOT_IN` and `BR_CMP` membership
-(`contains` guarded to the outcome), `FORMAT_VALUE` (an exact str as itself, else `format`),
+`SET_ADD`/`DICT_SET`/`DEL_ITEM` (helpers + `NE MISSING`), `CMP_IN`/`CMP_NOT_IN` and `BR_CMP`
+membership (an exact set or frozenset: its type guarded, `set_contains`; else `contains`;
+guarded to the outcome), `FORMAT_VALUE` (an exact str as itself, else `format`),
 `BUILD_STR` (left-to-right `str_concat`), str `+` (`str_concat`), `ITER_NEXT_NATIVE` of a leaf
 `enumerate`/`zip` (inlined over list/tuple/small-range sources as in §3.5: every guard first
 (type, no inline values, each source's type and exhaustion, the count staying immediate), then
@@ -1357,7 +1363,9 @@ write back `snapshot_stores`, `th.pc = code_addr + 4*k`, `th.base = BASE`, call
 engine returns `x0`/`rax` of a step exit unchanged. `OBAR`: `ldrb [owner + hdr.gc]`, skip
 unless bit 0 (`WATCH`), call the `barrier` helper (call id 1; `step` is call id 0); arm64 saves
 and restores the call-clobbered registers in use around the call on that cold path (below `sp`)
-instead of evicting them.
+instead of evicting them. `ABAR` uses the same `WATCH` test, followed by a heap-tag test for
+a dynamic boxed value, and passes the physical index to the cold helper. A card does not
+cover an arbitrary subsequent write to the same owner ([gc.md §(b)](gc.md#b-the-write-barrier-gcflagswatch)).
 
 Collecting calls (`CALLA`/`CALLS`, `CALLG`, the allocation of an unsunk `NEWTUPLE`/`NEWLIST`/
 `NEWOBJ`): the backends evict every call-clobbered register before the call, so a GC reference
@@ -1522,7 +1530,7 @@ Stores, allocations, `CALLA`/`CALLS`/`CALLG` and structural instructions are alw
 | Pass | Entry point | Order and contract |
 |---|---|---|
 | FOLD/CSE (VmTrace) | `opt::Opt::emit` | on every emitted instruction; calls the `MemOpt` hook for loads and stores |
-| memory (`opt::mem`, LuaJIT `lj_opt_mem.c`) | `Mem::new(calls)` installed with `Opt::set_mem`; `forward_load`, `eliminate_store`, `alias`, `obj_alias`, `barrier_needed` | store-to-load forwarding and redundant-load elimination (may append a `BOX`/`UNBOX` between boxed and typed views), dead-store elimination; stateless (each call scans the IR backwards), never rewrites a store below `LOOP`; off in register mode. Kill rules: aliasing stores; `CALLS`/`CALLG` kill mutable memory and version fields; `CALLN`/`CALLL`/`CALLA`/allocations kill only the thread's fields; immutable tuple fields and items, `rangeit.step`, `method.func`/`method.self` and `gen.func` live forever; tuple items, list items, generator image slots and dict entries never alias each other; `th.poll`, `hdr.gc`, volatile `XLOAD`s are never forwarded. Barrier elimination: FOLD drops an `OBAR obj` when `barrier_needed` is false, i.e. no store since the last collection point (allocation, `CALLA`/`CALLS`/`CALLG`, `LOOP`) or the last `OBAR obj` may write a heap reference into `obj` (stored values of type `none`/bool/`int`/`flt`/raw scalar, or an immediate `KVAL`, never need one); barriers follow their stores. Why immediates are exempt: gc.md (b) and (c) specify one barrier kind in every phase, an owner-logging incremental-update barrier (`WATCH` → the owner joins the remembered set and is rescanned at the next minor and at remark). No deletion or snapshot-at-the-beginning barrier exists: marking never needs the overwritten value, since an object reachable only through it is floating garbage or dead. Only a store that adds a heap edge must be logged, and an immediate adds none |
+| memory (`opt::mem`, LuaJIT `lj_opt_mem.c`) | `Mem::new(calls)` installed with `Opt::set_mem`; `forward_load`, `eliminate_store`, `alias`, `obj_alias`, `barrier_needed` | store-to-load forwarding and redundant-load elimination (may append a `BOX`/`UNBOX` between boxed and typed views), dead-store elimination; stateless (each call scans the IR backwards), never rewrites a store below `LOOP`; off in register mode. Kill rules: aliasing stores; `CALLS`/`CALLG` kill mutable memory and version fields; `CALLN`/`CALLL`/`CALLA`/allocations kill only the thread's fields; immutable tuple fields and items, `rangeit.step`, `method.func`/`method.self` and `gen.func` live forever; tuple items, list items, generator image slots and dict entries never alias each other; `th.poll`, `hdr.gc`, volatile `XLOAD`s are never forwarded. Barrier elimination: FOLD drops an `OBAR obj` when `barrier_needed` is false, i.e. no store since the last collection point (allocation, `CALLA`/`CALLS`/`CALLG`, `LOOP`) or the last `OBAR obj` may write a heap reference into `obj` (stored values of type `none`/bool/`int`/`flt`/raw scalar, or an immediate `KVAL`, never need one); barriers follow their stores. Indexed `ABAR` writes cover only their physical entries; they do not subsume whole-owner barriers. Neither the generational nor the incremental collector needs the overwritten value: logging the destination of a new heap edge suffices (gc.md §(b)–(c)) |
 | DCE (`opt::dce`, LuaJIT `lj_opt_dce.c`) | `dce(&mut buf) -> usize` | marks snapshot values and operands of kept instructions; keeps guards, stores, calls with effects, `LOOP`/`PHI`; unused instructions become `NOP`, chains are rebuilt; run when the recorder closes a loop, before loop optimisation |
 | loop optimisation (VmDunder) | `opt::loop_` | after DCE |
 | narrowing (`opt::narrow`, after LuaJIT's induction-variable narrowing) | `narrow(&mut buf) -> usize` | after loop optimisation: an `ADDOV`/`SUBOV x, k` with a `KINT k` becomes `ADD`/`SUB` (guard flag cleared, chains rebuilt) when an int compare guard on `x` proves the result in range at that point: `x < n` for `k = 1` (`x > n` for subtracting 1), or `<`/`<=`/`>`/`>=` against a constant `n` with room for `k`. The guard must come earlier in the same part of the trace, or in the pre-roll on loop-invariant `x` and `n`; for a loop-carried `x` (`PHI x, y`) in the body, guards on `x` in the pre-roll and on `y` in the body against the same loop-invariant `n`. Off in register mode |

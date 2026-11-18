@@ -1027,7 +1027,8 @@ GIL with; "the current thread state").
   thread (another thread servicing the poll asks again).
 - **Checks.** `crate::rt()` (debug) and the memory debug hooks require `holds_gil_here()`
   (an attached record, or a thread x2 runs under the GIL). `PyThreadState_SetAsyncExc` reaches
-  only the calling thread's own state (0 for others: the vm has no cross-thread request yet).
+  any registered thread, parked or running (`VmThread::post_async_exception`): a class is
+  instantiated by the target at its next poll, anything else raises `SystemError` there.
 
 ## 15. Deviations from CPython (each with an ADR)
 

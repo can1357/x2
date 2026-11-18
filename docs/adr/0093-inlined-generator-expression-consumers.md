@@ -32,5 +32,6 @@ exit in the middle of a consumer cannot be resumed (the consumer's state lives i
 - deltablue ×1.3 → ×1.8; the trace is specialised to the number of items (other lengths exit at
   the iterator's guard and grow side traces from the mark).
 - Only items whose test or sum needs no Python are recorded (bool, `None`, int; int or float
-  sums). `join`, `list`, `tuple`, `min`, `max` consumers of generator expressions still go
-  through `CALLG`.
+  sums). `tuple`, `list` and `str.join` (Nov 18) collect the items and build their result
+  after the body, still under the mark's snapshot; `min` and `max` consumers of generator
+  expressions still go through `CALLG`.

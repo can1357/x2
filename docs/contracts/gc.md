@@ -19,11 +19,11 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
   - Marks only young objects. Its roots are:
     - the precise roots (`RootSource::report`, the whole value stack);
     - the conservative native stack and registers;
-    - the children of every *remembered* old object.
+    - the children of every fully remembered old object, and the dirty cards of partially dirty old containers.
   - Old objects are treated as live and are not traced (sticky marks).
   - It frees unmarked young objects and promotes the rest.
   - It sweeps only the arenas a cursor allocated from since the last collection, plus the large objects. Its cost is therefore roots + survivors + remembered owners + young arenas, not the heap size.
-  - When it finishes there are no young objects, so the remembered set is emptied and `WATCH` is set again on its owners.
+  - When it finishes there are no young objects: clear the remembered owners and cards, and rearm `WATCH` on the fully remembered owners.
 - **Major collection.** Marks everything and frees every unmarked object, young or old; survivors are old. It runs incrementally (part (c)) unless forced:
   - forced by `collect()`;
   - forced by running out of memory;
@@ -76,8 +76,9 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
 - **Inline check.** `Heap::barrier(&self, owner: NonNull<GcHeader>)` is `#[inline(always)]`: load the `gc` byte at `GcHeader::GC_OFFSET` (8), test bit 0 (`WATCH`), and only if set call the `#[cold]` slow path. On arm64 that is `ldrb w, [owner, #8]; tbnz w, #0, slow`; on x86-64 `test byte [owner+8], 1; jnz slow`.
   - `Rt::barrier` / `Rt::barrier_object` / `ValueCell::set` in the objects crate already call it, so they inherit the check with no change.
   - The interpreter's store handlers call the same function; there is no separate asm form, and the compiler inlines it.
-- **Slow path.** Sets `REMEMBERED`, clears `WATCH`, and appends the owner to the remembered set: a system-allocated `Vec`, never the GC heap. It never collects, never allocates on the GC heap, and never runs Python.
-- **Which stores need it: rule G3, tightened.** Every store of a heap reference into a heap object calls `barrier(owner)` either just before or just after the store, with no allocation, Python call or safepoint in between. The barrier logs the *owner*, which is rescanned later, so the order does not matter: the existing barrier-before-store helpers (`ValueCell::set`, `Fields::set`, the generator setters) are correct as they are. `owner` is the object owning the field, never a buffer address. This covers:
+- **Whole-owner barrier.** Sets `REMEMBERED`, clears `WATCH`, and appends the owner to the remembered set. A minor scans the entire owner; major remark scans it only if marked. This supersedes any partial writes, including when a resize publishes a new backing buffer.
+- **Indexed barrier.** `Heap::barrier_range(owner, extent, slots)` records logical item positions (list indices, ordered dict entry indices, or set buckets), never backing pointers. Below 1,024 entries or for a write spanning at least half the table it uses the whole-owner barrier. Otherwise it tracks 128-entry cards in sparse bitmaps. Partial owners **keep `WATCH`**: the next indexed write may dirty another card and an unindexed write must still be able to force a full scan. Collection clips cards to the current extent; ordinary marking, referent queries and the cyclic census still see the whole object.
+- **Which stores need it: rule G3.** A new heap edge requires an indexed or whole-owner barrier with no allocation, Python call or safepoint between barrier and store. Copying only immediates introduces no edge. Moving a live entry must cover its destination even if the entry already belonged to this owner; changing storage or reindexing can always use the full barrier. `owner` is the object owning the field, never a buffer address. This covers:
   - container items and buffers (list, tuple, dict, set), including buffer copies on resize, sort, reverse and slice assignment;
   - instance trailing fields and `__slots__`;
   - cells;
@@ -91,7 +92,7 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
   - the header type pointer (`__class__` assignment, `set_ty`).
 
   **Initialising stores.** Stores into an object with no allocation since its own `alloc` need no barrier: it is still young and nothing can collect in between. Once the constructor has allocated anything else, a minor collection may have promoted the half-built object, so every later heap store into it needs the barrier. One `barrier(owner)` after the last such store, before the next allocation, is enough.
-- **Barrier tests in fast handlers.** An interpreter fast variant (vm.md D8) that stores a heap reference into a heap object may test `Heap::needs_barrier(owner)` before any visible effect and bail to its generic variant when it is true; the generic variant then stores and calls `barrier(owner)` as usual. When the test is false, the store and the barrier that follows it (with no allocation, Python call, safepoint or other store into `owner`'s header in between) see the same clear `WATCH` bit, so the barrier's slow path cannot run and the compiler folds its out-of-line call away: the handler stays a leaf. The barrier call itself is never dropped from the source; only the bail makes its slow path dead. Users: `SET_ITEM_LIST_INT`, `SET_ITEM_K`, `STORE_ATTR_DICT`/`SLOT`/`NAMESPACE` (`vm::ops`), `YIELD`'s suspend (`vm::generator`). Helpers meant for this pattern run the barrier *before* their store (`list::set_item_unchecked`, `instance::set_field_unchecked`), so no store into another object can sit between the test and the barrier's re-read.
+- **Barrier tests in fast handlers.** A leaf handler can skip logging a proven immediate. For a heap store, `Heap::needs_barrier(owner)` may be tested before any visible effect: if `WATCH` is set it must arrange the appropriate barrier, or bail to the generic writer. A clear `WATCH` remains sufficient only until the next allocation, collection or safepoint.
 - **Not needed:**
   - immediates (`ValueCell::set_immediate`);
   - value-stack slots (always rescanned);
@@ -105,14 +106,12 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
 - **Cycle start.**
   - **Automatic cycle:** first completes a minor, so no young objects exist and the remembered set is empty. Then it pushes the precise roots, the conservative native stack and registers, the frozen objects and the finalizer queue.
 - **Slices.** At the allocation slow path, every `budget_bytes / 4` allocated. A slice marks and traces up to `max(1024, 4 × objects allocated since the previous slice, live_objects × bytes / budget_bytes)` objects, where `bytes` counts the bytes allocated since the previous slice plus the allocation that triggered this one. The byte term keeps marking in step with allocation measured in bytes: a cycle finishes within about one budget of allocation, and a single allocation of a budget or more finishes it at once. Without it, a program that allocates mostly large buffers (a growing list: few objects per byte) marked at 1,024 objects per slice; minors are suspended during a cycle, so every buffer replaced meanwhile stayed until the cycle ended, and the marked ones until the next (peak RSS 87 MB vs CPython's 51 MB on a 1.4M-element append loop). Stress mode uses slices of 16.
-- **Invariant kept by the barrier.** A black, old object that is not `REMEMBERED` has no edge to a white object that is not on the mark stack.
-  - Every store into an old object is logged in the remembered set: `WATCH` is set on every old object that isn't remembered, and young objects become old (`OLD | WATCH`) the moment they are marked.
-  - So a black object can gain an unrecorded edge only if it is young. Young objects allocated during the cycle stay white until reached.
+- **Invariant kept by the barrier.** A new edge from a black object to a white object not on the mark stack is covered by a remembered owner or by a dirty card. Young objects become `OLD | WATCH` when marked. Target age alone does not make a pointer store safe to skip during incremental marking.
   - **Weak reads need no read barrier.** A referent read from a weak reference and stored anywhere is caught: in a root or a young object (both rescanned at remark), or in an old object (remembered).
 - **Remark (stop-the-world, once the mark stack is empty).** Rescans:
   - the precise roots and the value stack;
   - the conservative native stack and registers, read fresh at this point;
-  - the children of every *marked* remembered owner;
+  - the children of every *marked* remembered owner, and the dirty cards of *marked* partially dirty owners;
   - every marked object allocated during the cycle.
 
   It then drains the mark stack. No allocation or Python code runs during remark.
@@ -166,7 +165,7 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
   - before and after remark.
 
   Besides the existing checks, `verify` now checks:
-  - **(1) Generational:** every old, non-`REMEMBERED` object has `WATCH` and no traced reference to a young object (an unrecorded old-to-young edge is `VerifyError::UnrecordedEdge`). Every `REMEMBERED` object is in the remembered set.
+  - **(1) Generational:** every old, non-`REMEMBERED` object has `WATCH`. Each of its young targets must be reported when replaying its dirty cards; a missed target is `VerifyError::UnrecordedEdge`. Every `REMEMBERED` object is in the whole-owner set.
   - **(2) During marking:** the tri-colour invariant of (c) (`VerifyError::LostEdge`).
 - **Statistics,** added to `HeapStats`:
   - `minor_collections`, `major_collections`, `mark_slices`, `promoted_objects`, `finalizers_queued`, `finalizers_pending`;

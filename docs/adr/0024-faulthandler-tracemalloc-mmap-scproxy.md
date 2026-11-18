@@ -90,3 +90,10 @@ thread whose `pthread_self()` received the signal or called `dump_traceback`, `C
 0x…`; the watchdog marks none current. Parked threads are dumped from their saved frame words,
 read racily from signal handlers as CPython reads its thread list. `_fatal_error_c_thread` is
 still not provided.
+
+## Addendum (Nov 18): "Extension modules:" after a fatal signal
+The fatal handler ends with CPython's `_Py_DumpExtensionModules` line, walking `sys.modules`
+and `sys.stdlib_module_names` without allocating. CPython lists modules with a `PyModuleDef`;
+x2 counts a module as an extension when it has a spec and its loader is `BuiltinImporter` (the
+native modules) or an `ExtensionFileLoader` (C extensions). The native modules x2 has where
+CPython has Python source (`_sysconfigdata_*`) or nothing (`_x2`) are listed when imported.

@@ -897,7 +897,12 @@ there on (live sets). The producer's IR is rolled back. The consumer records one
 with the producer's slot map and pc, so its exits run the whole group again; nothing in it is
 observable. Registers that the instructions in between wrote are kept. Fusions chain:
 `seq[a:b][::-1]` becomes one reversed copy, and `l[a:b] = l[a:b][::-1]` (same list, same
-bound refs) becomes an in-place reverse of the range.
+bound refs) becomes an in-place reverse of the range. A str concatenation (`a + ":"`) fuses
+with the next `+` of up to four parts into one `str_build` (`a + ":" + b + "!"`: one
+allocation); the next `+` reads its right operand only after the fusion check (its load or
+unbox guard would be IR emitted since the producer): the ref its register holds when that
+predates the producer (a `val` is fine: `str_build` checks each part's kind), or the register
+read again at the producer's start when the trace never touched it.
 
 **Generator bodies** (jit-ir.md §5.8). `iter::iter_next` on an exact generator checks
 `Recorder::can_push_gen()` and emits `access::gen_frame_guards`, then calls
@@ -1239,6 +1244,13 @@ dead after the call and sinks). The body's back edges are unrolled (`LOOP_UNROLL
 trace is specialised to the number of items seen; other lengths exit at the iterator's guard.
 Anything else in the body (a call, a store, an item whose truth needs Python, a slot not in the
 map) gives the call to `CALLG` with the generator made (`abandon_consumer`).
+`tuple(…)` and `list(…)` (the exact classes) and `separator.join(…)` (a `CALL_METHOD` of
+`str.join` on an exact str, the generator in B + 1, the separator typed `str` at the call)
+collect: each `YIELD` keeps the item (at most 32; `join`: an exact str, its kind guarded, at
+most `JOIN_MAX`), and after the body's frame is left, still under the mark's snapshot
+(`Recorder::collected`), the result is a `NEWTUPLE`/`NEWLIST` of the items (sunk unless it
+escapes) or the join (`str_join_items` for one to three items, else `str_join` of their
+tuple); a refused join exits to the mark like any other guard.
 
 **Native consumers over a generator argument** (`sum`, `any`, `all`, `''.join`, `list`,
 `tuple`, `min`, `max`, set and dict construction: `objects::container::GeneratorSink`). The
@@ -1574,7 +1586,10 @@ runs the untraced loop through to the next stop, so calls that link into the tra
 or not) no longer leave it at the header every time. When that loop already has a trace (it got one after the
 tail was recorded), the hot tail's fast exit block is patched to jump straight into it
 (`link_fast_tail`, as for generator side traces); until then the tail re-arms every
-`RETURN_REARM` (1024) exits.
+`RETURN_REARM` (1024) exits. The jump skips the loop trace's entry checks, so the linking
+root's extent is widened first to the loop trace's room and frames (`Trace::widen_extent`):
+its own entry then refuses a frame the loop could overrun (test `entry.rs`
+`tail_links_into_loop_traces_check_the_loops_room`, near the value stack's end).
 
 **Anchor.** `JSTITCH` uses the anchor handlers of `JLOOP` in every table (entering, stress,
 saved, recording). `Engine::enter` at an armed anchor counts down. At zero it starts a root

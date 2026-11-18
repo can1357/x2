@@ -578,8 +578,10 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   tail-calls the next one while control stays in the run: same frame, pc at or after its own
   second word and before the stop, `VmThread::baseline_allowed` still set. Otherwise it
   publishes the boundary and returns `STEP_EXIT` (or the driver word). Back in machine code
-  the tier's registers come back from the activation frame; `th.pc == stop` in the same frame
-  with the tier allowed continues at the stop, anything else takes the transfer. Every
+  the tier's registers come back from the activation frame. A handler that reaches the stop
+  in the same frame with the tier allowed returns `RUN_STOP` without publishing (one `cmn`
+  in machine code continues at the stop); anything else publishes and returns `STEP_EXIT`
+  (the transfer) or a driver word. Every
   generic instruction keeps its own entry (a run started at it, for transfers into the
   middle of a run), followed by a branch to the stop. A template's slow path runs its
   instruction together with the generic run that follows it. Anchor bytes inside a run run
@@ -589,17 +591,43 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
 - **Miss counting in runs.** Canonical quickenable instructions count their executions as
   inline-cache misses. A run entry adds the number of such instructions from it to the stop
   (a constant), and crossing `RECOMPILE_MISSES` calls `recompile` before the instruction runs.
-- **Refusal rule.** A code object stays interpreted when its generic runs would cost more
-  than its templates save. A loop trip (OSR) counts only the instructions inside loops (all
-  of them when it has none); an entry trip counts every instruction, because a frequently
-  called function runs its set-up code on every call (x2-w15/16 compiled deltablue's small
-  comprehension functions by their loops: +11.3%): `runs × RUN_COST + further run instructions × RUN_STEP_COST > templates ×
-  TEMPLATE_GAIN` (30, 10, 6 machine instructions: kernel-level costs measured on x2-w17, where a generic
-  instruction cost 31 more than interpreted on dict_churn and about 45 on deltablue, against 12
-  per run on a micro loop). `--baseline=always` ignores it;
-  An entry trip whose caller runs interpreted also adds `TRANSITION_COST` (60: the
-  anchor's claim and activation frame, the return's transfer and `exit_continue`).
-  `--jit-dump=trace` prints `[baseline] interpret NAME`.
+- **Refusal rule.** A code object stays interpreted unless its templates save more than its
+  generic runs cost: `runs × RUN_COST + further run instructions × RUN_STEP_COST (+
+  TRANSITION_COST) < templates × TEMPLATE_GAIN (+ TRANSITION_COST)` (22, 10, 60, 6 machine
+  instructions; kernel-level costs measured on x2-w17, where a generic instruction cost 31
+  more than interpreted on dict_churn and about 45 on deltablue, against 12 per run on a
+  micro loop, less the 9 that `RUN_STOP` saves). A tie stays interpreted. Only instructions
+  the entry reaches without an exception count (exception handlers, such as the restore
+  code of inlined comprehensions, rarely run). A loop trip (OSR) counts only the loops
+  around the tripping header (all instructions when there are none; other loops may not
+  have run yet, so their sites are canonical), and its refusal holds for that header only.
+  An entry trip counts every instruction, because a frequently called function runs its
+  set-up code on every call (x2-w15/16 compiled deltablue's small comprehension functions
+  by their loops: +11.3%). When the caller of the tripping entry runs interpreted, every
+  call pays `TRANSITION_COST` (the anchor's claim and activation frame, the return's transfer
+  and `exit_continue`) on the cost side; when the caller is compiled, staying interpreted
+  would cost the caller that much per call, so it counts on the saving side (the callees of
+  compiled functions are compiled eagerly). A refusal that only the caller's tier caused is
+  not remembered: the code's entry counter restarts at `RETRY_ENTRIES` (1024), and trips from
+  interpreted callers refuse it again without compiling (`State::deferred`) until one comes
+  from a compiled caller. `--baseline=always` ignores the rule. `--jit-dump=trace` prints
+  `[baseline] compile|interpret NAME: …, cost C+T, saving S+T, generic […]`.
+- **Re-entry after calls.** A compiled function that calls an interpreted one would continue
+  interpreted after the return. After compiling or recompiling a code object the engine
+  anchors the tier's entry slots (`osr_slot`, a stitch byte like the OSR anchors) at the
+  return address of every call instruction (`CALL`, `CALL_KW`, `CALL_METHOD`, `CALL_EX` and
+  their forms) whose instruction has a template (`Tier::reentry_points`,
+  `Engine::baseline_reentry`): the interpreter's `RETURN` dispatches that word and the anchor
+  enters the caller's machine code there, publishing the boundary as `claim` does. A return
+  address whose instruction is a generic step gets no anchor (a generic run reaching it would
+  look up the saved byte); a run that starts at an anchored return address after a
+  recompilation runs the canonical word, as at loop headers. deltablue's tier switches went
+  from 2.16 M to 0.44 M (x2-w21).
+- **Execution bytes through anchors.** The compiler reads each instruction's quickened form
+  from a snapshot of the execution copy in which an anchor byte is replaced by the saved byte
+  the engine keeps (`exec_bytes`); before, a recompilation compiled anchored loop headers
+  from their canonical form (deltablue ran 1.95 M canonical `LOAD_ATTR` and 1 M `LOAD_METHOD`
+  steps that way on x2-w20).
 - **Back edges** complete their instruction first. They then tick the header's hot counter
   as `slow::poll_after!` does, and when it trips or a poll is pending they call
   `baseline::service`, which runs `vm::hot::service` with the latch published (a raise
@@ -637,6 +665,23 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     guards (callee identity, window word, receiver type version), then
     `native_method_cached` called directly with the instruction published; `ERR` leaves
     with `EXIT_RAISE`, a call that switched the tier off continues in the interpreter.
+  - `RESUME`; `LOAD_CELL` (a frame slot's cell or a closure entry; an empty cell raises in the
+    generic step).
+  - `==`/`!=` of two exact strings inside `BR_CMP`: identity, lengths, one code unit of width
+    one each, or two computed hashes decide, as `quick_string_equality`.
+  - `in`/`not in` inside `BR_CMP` with an exact dict, set or frozenset container: a call of
+    `baseline::membership` (`dict::lookup_fast`/`set::lookup_fast`; no allocation, no
+    Python, nothing published); keys those do not settle take the generic step.
+  - Calls of C helpers with the instruction published as `slow!` publishes it (`ERR` leaves
+    with `EXIT_RAISE`, a call that switched the tier off continues in the interpreter after
+    the instruction): `GET_ITER` of an exact list, tuple, str, dict or a `range`
+    (`baseline::get_iter`, `container::iter`), and `LIST_APPEND`/`list.append` growth
+    (`baseline::list_append`).
+  - `CALL_METHOD_NATIVE` also for a `NoSelf` window (a module function such as `math.sqrt`:
+    the empty receiver slot and an unpoisoned site, arguments after the slot) and for
+    `list.append` on an exact list (the `LIST_APPEND` template).
+  - Stores into an object with `WATCH` take the generic step only for heap values (gc.md (b):
+    a proven immediate needs no barrier).
   - Everything else, every miss and every `--deopt-stress` call site take the generic step.
 - **x86-64**: `baseline/x64.rs` declines (`SUPPORTED = false`) until the port. Main starts
   it once arm64 shows a win on a frozen build; the port mirrors `arm64.rs` with the register
@@ -658,9 +703,12 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     target), `service` changes with it.
   - Inline templates never allocate or poll, and never run with a stale published state
     across a call.
-- **Generator code** (resumable code objects, and code whose `SEND`/`YIELD` or quickened
-  `ITER_NEXT_GEN` switches generator frames) is not compiled. Each switch would be a
-  generic step plus a transfer, slower than the interpreter's own handlers.
+- **Generator code** is compiled like any other code under the refusal rule (x2-w20 kept
+  it interpreted). `SEND`, `YIELD` and quickened `ITER_NEXT_GEN` are generic steps: a
+  generator frame pushed or popped by them ends the run, and the transfer continues in the
+  other frame's code (a `YIELD` that feeds a native consumer such as `sum`, `consume`,
+  stays in its frame and continues the run). The `GEN` frame's `RETURN` takes the generic
+  step (its kind bits), and `ENTER` of a generator's first resume is the ordinary template.
 - **Recompilation**: inline-cache slow paths count misses in the record. At 1024 the code is
   compiled again from the current quickened state (at most 3 times). The record, its slots
   and `kbase[-9]` stay put and are updated to point at the new code; old code stays in the
