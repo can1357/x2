@@ -4,6 +4,9 @@
 //! of parked threads' activations instead of waiting for them; every result must match the
 //! interpreter's, and new traces install while a thread is parked inside an old one.
 
+mod support;
+
+use std::fmt::Write as _;
 use std::process::Command;
 
 /// Four threads, each making 400 fresh functions with one hot loop and calling each once.
@@ -47,8 +50,14 @@ for k in range(4):
 fn traces_stay_correct_across_thread_hand_offs_and_flushes() {
     let path = std::env::temp_dir().join(format!("x2_jit_threads_{}.py", std::process::id()));
     std::fs::write(&path, SOURCE).expect("write the program");
-    let output = Command::new(env!("CARGO_BIN_EXE_x2"))
-        .args(["--jit=on", "--jit-stress", "--thread-stress", "--jit-maxmcode=1"])
+    let output = Command::new(support::x2())
+        .args([
+            "--jit=on",
+            "--baseline=off",
+            "--jit-stress",
+            "--thread-stress",
+            "--jit-maxmcode=1",
+        ])
         .arg(&path)
         .env("PYTHONHASHSEED", "0")
         .output()
@@ -64,13 +73,16 @@ fn traces_stay_correct_across_thread_hand_offs_and_flushes() {
             (plus + i, minus)
         }
     });
-    let expected: String = (0..4_i64)
-        .map(|k| {
-            let total: i64 = (0..400).map(|n| (k * 1000 + n) * plus - minus).sum();
-            format!("{k} {total}\n")
-        })
-        .collect();
-    assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "stderr: {stderr}");
+    let expected = (0..4_i64).fold(String::new(), |mut expected, k| {
+        let total: i64 = (0..400).map(|n| (k * 1000 + n) * plus - minus).sum();
+        writeln!(expected, "{k} {total}").expect("write to a String");
+        expected
+    });
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected,
+        "stderr: {stderr}"
+    );
 }
 
 /// One thread parks inside a trace for 3 s (`time.sleep` in a `sorted` key called from the
@@ -127,8 +139,13 @@ print(results['sleeper'], results['compiler'])
 fn a_parked_trace_does_not_block_new_traces_after_a_flush() {
     let path = std::env::temp_dir().join(format!("x2_jit_parked_{}.py", std::process::id()));
     std::fs::write(&path, PARKED).expect("write the program");
-    let output = Command::new(env!("CARGO_BIN_EXE_x2"))
-        .args(["--jit=on", "--jit-maxmcode=1", "--jit-dump=trace"])
+    let output = Command::new(support::x2())
+        .args([
+            "--jit=on",
+            "--baseline=off",
+            "--jit-maxmcode=1",
+            "--jit-dump=trace",
+        ])
         .arg(&path)
         .env("PYTHONHASHSEED", "0")
         .output()
@@ -136,9 +153,15 @@ fn a_parked_trace_does_not_block_new_traces_after_a_flush() {
     let _ = std::fs::remove_file(&path);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "x2 failed: {stderr}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "4498500 33705225000\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "4498500 33705225000\n"
+    );
     // The sleeper's trace is entered once and runs for the whole sleep.
-    assert!(stderr.contains("Loop at sleeper"), "the sleeper's loop is traced");
+    assert!(
+        stderr.contains("Loop at sleeper"),
+        "the sleeper's loop is traced"
+    );
     // After the first flush (while the sleeper is parked in its trace) traces still install:
     // the flush retired the busy generation instead of waiting for it.
     let after_flush = stderr

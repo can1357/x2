@@ -3,6 +3,8 @@
 //! (no word of them prints as data), and `--jit-perf` writes a jitdump file whose code loads
 //! carry the installed code and whose line tables point into the listing files.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -42,7 +44,7 @@ fn program(tag: &str) -> PathBuf {
 
 /// Runs x2 with `args` on the program; its stdout, and the child's pid.
 fn run(path: &Path, args: &[&str]) -> (String, u32) {
-    let child = Command::new(env!("CARGO_BIN_EXE_x2"))
+    let child = Command::new(support::x2())
         .args(args)
         .arg(path)
         .env("PYTHONHASHSEED", "0")
@@ -90,8 +92,16 @@ fn code_regions<'a>(stdout: &'a str, kind: &str) -> Vec<Vec<&'a str>> {
 #[test]
 fn asm_listings_decode_every_instruction() {
     let path = program("asm");
-    let (traced, _) = run(&path, &["--jit=on", "--jit-hotloop=50", "--jit-dump=asm"]);
-    let (baseline, _) = run(&path, &["--baseline=always", "--jit-dump=asm"]);
+    let (traced, _) = run(
+        &path,
+        &[
+            "--jit=on",
+            "--jit-hotloop=50",
+            "--baseline=off",
+            "--jit-dump=asm",
+        ],
+    );
+    let (baseline, _) = run(&path, &["--jit=off", "--baseline=always", "--jit-dump=asm"]);
     let _ = std::fs::remove_file(&path);
     for (stdout, kind) in [(&traced, "trace "), (&baseline, "baseline ")] {
         assert!(stdout.ends_with(OUTPUT), "program output: {stdout}");
@@ -120,6 +130,9 @@ fn asm_listings_decode_every_instruction() {
 }
 
 /// The records of a jitdump file: `(id, timestamp, body)`.
+/// A code-load record's address, size and symbol name.
+type CodeEntry = (u64, u32, String);
+
 fn records(dump: &[u8]) -> Vec<(u32, u64, &[u8])> {
     let word = |at: usize| u32::from_ne_bytes(dump[at..at + 4].try_into().expect("u32"));
     assert_eq!(word(0), 0x4a69_5444, "jitdump magic");
@@ -138,14 +151,22 @@ fn records(dump: &[u8]) -> Vec<(u32, u64, &[u8])> {
 #[test]
 fn jitdump_describes_trace_code_and_points_into_listings() {
     let path = program("perf");
-    let (stdout, pid) = run(&path, &["--jit=on", "--jit-hotloop=50", "--jit-perf"]);
+    let (stdout, pid) = run(
+        &path,
+        &[
+            "--jit=on",
+            "--jit-hotloop=50",
+            "--baseline=off",
+            "--jit-perf",
+        ],
+    );
     let _ = std::fs::remove_file(&path);
     assert_eq!(stdout, OUTPUT);
     let dump_path = format!("/tmp/jit-{pid}.dump");
     let dump = std::fs::read(&dump_path).expect("the jitdump file");
     let markers = std::fs::read_to_string(format!("/tmp/marker-{pid}.txt")).expect("markers");
     let mut traces = 0;
-    let mut table: Option<(u64, Vec<(u64, u32, String)>)> = None;
+    let mut table: Option<(u64, Vec<CodeEntry>)> = None;
     for (id, _, body) in records(&dump) {
         let u64_at = |at: usize| u64::from_ne_bytes(body[at..at + 8].try_into().expect("u64"));
         match id {

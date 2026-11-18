@@ -4,6 +4,9 @@
 //! `--gc-verify` poisons the temporaries a collection clears, so in debug builds a read of a
 //! wrongly cleared register traps instead of computing with `None`.
 
+mod support;
+
+use std::path::PathBuf;
 use std::process::Command;
 
 /// `s[::-1]` under recording: the recorder's `BUILD_SLICE` hook allocates its constant slice
@@ -37,7 +40,7 @@ print(siter1())
 
 /// A module-level `enumerate` loop whose rows go straight into the `UNPACK` targets (the
 /// fused `ITER_NEXT_NATIVE`), under collections at every allocation.
-const ROWS: &str = r#"
+const ROWS: &str = r"
 total = 0
 out = ''
 s = 'abcdefghij' * 30
@@ -46,12 +49,12 @@ for k, ch in enumerate(reversed(s)):
         out += ch
     total += k
 print(total, len(out))
-"#;
+";
 
 fn run(flags: &[&str], source: &str, name: &str) -> String {
     let path = std::env::temp_dir().join(format!("x2_stale_pc_{name}_{}.py", std::process::id()));
     std::fs::write(&path, source).expect("write the program");
-    let output = Command::new(env!("CARGO_BIN_EXE_x2"))
+    let output = Command::new(support::x2())
         .args(flags)
         .arg(&path)
         .env("X2_JIT_TRACEMAX", "0")
@@ -66,7 +69,13 @@ fn run(flags: &[&str], source: &str, name: &str) -> String {
 
 #[test]
 fn recording_keeps_the_registers_of_the_recorded_instruction() {
-    let flags = ["--gc-stress", "--gc-verify", "--jit=on", "--jit-hotloop=3"];
+    let flags = [
+        "--gc-stress",
+        "--gc-verify",
+        "--jit=on",
+        "--jit-hotloop=3",
+        "--baseline=off",
+    ];
     assert_eq!(run(&flags, SLICES, "slices"), "570721\n");
 }
 
@@ -75,7 +84,7 @@ fn recording_keeps_the_registers_of_the_recorded_instruction() {
 /// whose targets are temporaries moved into `k` and `ch` after the `UNPACK`.
 #[test]
 fn the_fuzz_replay_keeps_the_rows_targets() {
-    let output = Command::new(env!("CARGO_BIN_EXE_x2"))
+    let output = Command::new(support::x2())
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", std::env::var_os("HOME").unwrap_or_default())
@@ -83,8 +92,14 @@ fn the_fuzz_replay_keeps_the_rows_targets() {
         .env("PYTHONUTF8", "1")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("PYTHONNOUSERSITE", "1")
-        .args(["--gc-stress", "--gc-verify", "--jit=off"])
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/stale_pc_rows.py"))
+        .args(["--gc-stress", "--gc-verify", "--jit=off", "--baseline=off"])
+        // Cargo's value when the test runs: it does not recompile the test for a target
+        // directory copied from another checkout, whose compiled-in path names that checkout.
+        .arg(
+            std::env::var_os("CARGO_MANIFEST_DIR")
+                .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from)
+                .join("tests/data/stale_pc_rows.py"),
+        )
         .output()
         .expect("run x2");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -95,9 +110,21 @@ fn the_fuzz_replay_keeps_the_rows_targets() {
 #[test]
 fn a_poll_after_a_fused_row_keeps_the_rows_targets() {
     for flags in [
-        &["--gc-stress", "--gc-verify", "--jit=off"][..],
-        &["--gc-stress", "--gc-verify", "--jit=off", "--hot-loop=1"][..],
-        &["--gc-stress", "--gc-verify", "--jit=on", "--jit-hotloop=3"][..],
+        &["--gc-stress", "--gc-verify", "--jit=off", "--baseline=off"][..],
+        &[
+            "--gc-stress",
+            "--gc-verify",
+            "--jit=off",
+            "--baseline=off",
+            "--hot-loop=1",
+        ][..],
+        &[
+            "--gc-stress",
+            "--gc-verify",
+            "--jit=on",
+            "--jit-hotloop=3",
+            "--baseline=off",
+        ][..],
     ] {
         assert_eq!(run(flags, ROWS, "rows"), "44850 100\n");
     }

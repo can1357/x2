@@ -2,6 +2,8 @@
 //! syntax highlighting and auto-indentation, as in CPython's REPL. The session runs on a
 //! pseudo-terminal.
 
+mod support;
+
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -99,7 +101,7 @@ impl Pty {
 fn a_terminal_session_runs_the_highlighting_auto_indenting_repl() {
     let mut pty = Pty::open();
     let history = env::temp_dir().join(format!("x2-repl-history-{}", process::id()));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_x2"))
+    let mut child = Command::new(support::x2())
         .arg("-q")
         .env("TERM", "xterm-256color")
         .env("PYTHON_COLORS", "1")

@@ -3,6 +3,8 @@
 //! traces, retirements, links, the per-trace summaries), whatever the machine's load. Only
 //! machine-code sizes may differ (they depend on the addresses constants load).
 
+mod support;
+
 use std::process::Command;
 
 /// Loops with side exits, a short inner loop, entry traces with calls and returns into a
@@ -66,8 +68,8 @@ fn masked(line: &str) -> String {
 
 /// The `--jit-dump=trace` lines of one run, sizes masked.
 fn trace_dump(path: &std::path::Path) -> (String, Vec<String>) {
-    let output = Command::new(env!("CARGO_BIN_EXE_x2"))
-        .args(["--jit=on", "--jit-dump=trace"])
+    let output = Command::new(support::x2())
+        .args(["--jit=on", "--baseline=off", "--jit-dump=trace"])
         .arg(path)
         .env("PYTHONHASHSEED", "0")
         .output()
@@ -148,8 +150,8 @@ print(walk(open(SAMPLE, encoding='utf-8').read() * 6, 30))
 
 /// The `--jit-dump=trace` lines of `program` run on `sample`, sizes masked.
 fn walk_dump(program: &std::path::Path, sample: &std::path::Path) -> (String, Vec<String>) {
-    let output = Command::new(env!("CARGO_BIN_EXE_x2"))
-        .args(["--jit=on", "--jit-dump=trace"])
+    let output = Command::new(support::x2())
+        .args(["--jit=on", "--baseline=off", "--jit-dump=trace"])
         .arg(program)
         .arg(sample)
         .env("PYTHONHASHSEED", "0")
@@ -191,8 +193,7 @@ fn the_collectors_schedule_makes_no_trace_decisions() {
     std::fs::write(&sample, SOURCE).expect("write the sample");
     let run = |name: &str, prefix: &str, suffix: &str| {
         let path = dir.join(format!("x2_jit_gc_schedule_{id}_{name}.py"));
-        std::fs::write(&path, format!("{prefix}{AST_WALK}{suffix}"))
-            .expect("write the program");
+        std::fs::write(&path, format!("{prefix}{AST_WALK}{suffix}")).expect("write the program");
         let result = walk_dump(&path, &sample);
         let _ = std::fs::remove_file(&path);
         result

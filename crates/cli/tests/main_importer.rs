@@ -1,11 +1,13 @@
 //! `x2 DIR` and `x2 app.zip` run the path's `__main__` module (CPython's
 //! `pymain_get_importer`): the path is `sys.path[0]`, `__main__.__spec__.name` is `__main__`.
 
+mod support;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
 fn x2(args: &[&str], cwd: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_x2"))
+    Command::new(support::x2())
         .args(args)
         .current_dir(cwd)
         .output()
@@ -30,7 +32,11 @@ fn directories_and_zip_files_run_their_main_module() {
         ],
         &root,
     );
-    assert!(zipped.status.success(), "{}", String::from_utf8_lossy(&zipped.stderr));
+    assert!(
+        zipped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&zipped.stderr)
+    );
 
     for target in ["app", "app.zip"] {
         let output = x2(&[target, "x"], &root);
@@ -45,7 +51,10 @@ fn directories_and_zip_files_run_their_main_module() {
     let missing = x2(&["empty"], &root);
     assert_eq!(missing.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&missing.stderr);
-    assert!(stderr.contains(": can't find '__main__' module in '"), "{stderr}");
+    assert!(
+        stderr.contains(": can't find '__main__' module in '"),
+        "{stderr}"
+    );
     assert!(stderr.trim_end().ends_with("/empty'"), "{stderr}");
     let _ = std::fs::remove_dir_all(&root);
 }

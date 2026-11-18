@@ -2,6 +2,8 @@
 //! hold it weakly, so dropped classes die at the next `gc.collect()` (docs/contracts/jit.md
 //! §10, `JitEngine::sweep_weak`).
 
+mod support;
+
 use std::process::Command;
 
 /// Makes 1200 classes of six kinds in a hot loop, instantiates each in a hot inner loop (the
@@ -64,8 +66,8 @@ print("ok")
 fn dropped_classes_die_under_the_jit() {
     let path = std::env::temp_dir().join(format!("x2_jit_classes_{}.py", std::process::id()));
     std::fs::write(&path, SOURCE).expect("write the program");
-    let output = Command::new(env!("CARGO_BIN_EXE_x2"))
-        .arg("--jit=on")
+    let output = Command::new(support::x2())
+        .args(["--jit=on", "--baseline=off"])
         .arg(&path)
         .env("PYTHONHASHSEED", "0")
         .output()

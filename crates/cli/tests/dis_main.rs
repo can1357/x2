@@ -1,12 +1,14 @@
 //! `x2 -m dis` runs the stdlib's `dis.main()`, which shows x2 code in CPython's instruction
 //! vocabulary (ADR 0094): a file, standard input, the `-O`/`-P` flags and `--help`.
 
+mod support;
+
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
 /// Runs `x2 -m dis ARGS…` with `input` on standard input.
 fn dis(args: &[&str], input: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_x2"))
+    let mut child = Command::new(support::x2())
         .args(["-m", "dis"])
         .args(args)
         .stdin(Stdio::piped())
@@ -42,14 +44,26 @@ fn dash_m_dis_prints_cpython_opnames() {
     assert!(!listing.contains("code <module>"), "{listing}");
     assert!(listing.contains("RESUME                   0"), "{listing}");
     assert!(listing.contains("MAKE_FUNCTION"), "{listing}");
-    assert!(listing.contains("STORE_NAME               0 (f)"), "{listing}");
-    assert!(listing.contains("Disassembly of <code object f at "), "{listing}");
-    assert!(listing.contains("BINARY_OP                0 (+)"), "{listing}");
+    assert!(
+        listing.contains("STORE_NAME               0 (f)"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains("Disassembly of <code object f at "),
+        "{listing}"
+    );
+    assert!(
+        listing.contains("BINARY_OP                0 (+)"),
+        "{listing}"
+    );
     assert!(listing.contains("RETURN_VALUE"), "{listing}");
     // `-O` adds the offset column, `-P` the `line:col-line:col` positions.
     assert!(offsets.contains("       RESUME"), "{offsets}");
     assert!(offsets.contains(" 2       MAKE_FUNCTION"), "{offsets}");
-    assert!(positions.contains("1:0-2:16            MAKE_FUNCTION"), "{positions}");
+    assert!(
+        positions.contains("1:0-2:16            MAKE_FUNCTION"),
+        "{positions}"
+    );
 
     let stdin = stdout_of(&dis(&[], "x = 1\n"));
     assert!(stdin.contains("STORE_NAME               0 (x)"), "{stdin}");

@@ -15,12 +15,12 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::hint::black_box;
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use compiler::{compile, disassemble, dump_live};
@@ -78,7 +78,10 @@ extern "C" fn probe_standard_fds() {
 
 /// Runs [`probe_standard_fds`] as a static initializer, before Rust's runtime start-up.
 #[used]
-#[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(
+    target_vendor = "apple",
+    unsafe(link_section = "__DATA,__mod_init_func")
+)]
 #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
 static PROBE_STANDARD_FDS: extern "C" fn() = probe_standard_fds;
 
@@ -105,8 +108,7 @@ fn record_build_tree() {
         .unwrap_or(manifest)
         .to_path_buf();
     // `OUT_DIR` is `<profile>/build/cli-<hash>/out`, or `<profile>/build/cli/<hash>/out` in
-    // Cargo's newer layout; `vm`'s build script publishes the C modules to
-    // `<profile>/lib-dynload` (`publish_beside_binaries` in `crates/vm/build_cext.rs`).
+    // Cargo's newer layout.
     let out = Path::new(env!("OUT_DIR"));
     let profile = out
         .ancestors()
@@ -117,7 +119,7 @@ fn record_build_tree() {
         .unwrap_or(out);
     program::set_build_tree(program::BuildTree {
         checkout,
-        dynload: profile.join("lib-dynload"),
+        profile: profile.to_path_buf(),
     });
 }
 
@@ -164,9 +166,10 @@ fn clear_main_thread_name() {
 fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
     #[cfg(target_vendor = "apple")]
     clear_main_thread_name();
-    let program_name = env::args_os()
-        .next()
-        .map_or_else(|| "x2".to_owned(), |name| name.to_string_lossy().into_owned());
+    let program_name = env::args_os().next().map_or_else(
+        || "x2".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     let invocation = match program::parse_command_line(args, &|name| env::var(name).ok()) {
         Ok(program::Command::Run(invocation)) => invocation,
         Ok(program::Command::Version(level)) => {
@@ -192,8 +195,18 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
     };
     let trailing = program::trailing_argv(&invocation);
     let os_tail = &raw[raw.len() - trailing..];
+    // A script path that is not UTF-8: the file is opened, and `__file__` made, from its bytes.
+    if let program::Target::Script(_) = &invocation.target
+        && let Some(script) = os_tail.first()
+        && script.to_str().is_none()
+    {
+        program::set_script_os_path(script.as_bytes().to_vec());
+    }
     if let program::Target::Command(code) = &invocation.target
-        && let Some(arg) = raw.len().checked_sub(trailing + 1).and_then(|at| raw.get(at))
+        && let Some(arg) = raw
+            .len()
+            .checked_sub(trailing + 1)
+            .and_then(|at| raw.get(at))
         && arg.to_str().is_none()
     {
         // The argument is the command, or an ASCII option cluster ending in `c` before it.
@@ -231,7 +244,10 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
     vm::interpreters::set_new_interpreter_hook(|vm| {
         jit::install(vm);
     });
+    // The remote-debugging channel (ADR 0122): `sys.remote_exec` and `_remote_debugging`.
+    builtins::stdlib::remote_debugging::start_listener(&mut vm);
     let status = program::run(&mut vm, &invocation.target);
+    builtins::stdlib::remote_debugging::stop_listener();
     drop(vm);
     if program::unhandled_keyboard_interrupt() {
         return ExitCode::from(program::exit_via_sigint());

@@ -1,0 +1,130 @@
+//! Trace-engine policy under `--jit=on` (docs/contracts/jit.md §10.5): loops that run while a
+//! module is being imported wait, and a loop over a chain of generators deeper than its trace
+//! is given up instead of being unrolled through side traces.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+/// A module whose body runs a short initialisation loop and a long one.
+const MODULE: &str = "\
+def table(n):
+    out = []
+    for i in range(n):
+        out.append(i * i)
+    return out
+
+def checksum(n):
+    total = 0
+    for i in range(n):
+        total += i & 7
+    return total
+
+SMALL = table(300)
+LARGE = checksum(20000)
+";
+
+/// The script importing [`MODULE`], with a hot loop of its own.
+const IMPORTER: &str = "\
+import x2_policy_helper
+
+def main():
+    total = 0
+    for i in range(5000):
+        total += i * 3
+    print(total, len(x2_policy_helper.SMALL), x2_policy_helper.LARGE)
+
+main()
+";
+
+/// A sieve: each `sift` generator iterates the previous one, 150 deep at the end.
+const CHAIN: &str = "\
+def numbers():
+    i = 2
+    while True:
+        yield i
+        i += 1
+
+def sift(source, prime):
+    for i in source:
+        if i % prime != 0:
+            yield i
+
+def main(n):
+    source = numbers()
+    for _ in range(n):
+        prime = next(source)
+        source = sift(source, prime)
+    print(prime)
+
+main(150)
+";
+
+/// A fresh directory for one test's files.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("x2_jit_policy_{name}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create the directory");
+    dir
+}
+
+/// Standard output and the `[jit]` lines of `--jit=on --jit-dump=trace` on `script`.
+fn trace_dump(script: &std::path::Path) -> (String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_x2"))
+        .args(["--jit=on", "--jit-dump=trace"])
+        .arg(script)
+        .env("PYTHONHASHSEED", "0")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .expect("run x2");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "x2 failed: {stderr}");
+    (String::from_utf8_lossy(&output.stdout).into_owned(), stderr)
+}
+
+#[test]
+fn import_time_loops_wait_and_long_ones_record() {
+    let dir = scratch("import");
+    std::fs::write(dir.join("x2_policy_helper.py"), MODULE).expect("write the module");
+    let script = dir.join("main.py");
+    std::fs::write(&script, IMPORTER).expect("write the script");
+    let (stdout, stderr) = trace_dump(&script);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(stdout, "37492500 300 70000\n");
+    assert!(
+        stderr.contains("a module is being imported"),
+        "import-time trips wait: {stderr}"
+    );
+    assert!(
+        !stderr.contains("at table pc"),
+        "the short initialisation loop is not traced: {stderr}"
+    );
+    assert!(
+        stderr.contains("Loop at checksum pc"),
+        "a loop that keeps running during the import is traced: {stderr}"
+    );
+    assert!(
+        stderr.contains("Loop at main pc"),
+        "the script's loop is traced: {stderr}"
+    );
+}
+
+#[test]
+fn a_generator_chain_deeper_than_its_trace_is_given_up() {
+    let dir = scratch("chain");
+    let script = dir.join("chain.py");
+    std::fs::write(&script, CHAIN).expect("write the script");
+    let (stdout, stderr) = trace_dump(&script);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(stdout, "863\n");
+    assert!(
+        stderr.contains("a generator chain deeper than its trace"),
+        "the loop's tree is retired: {stderr}"
+    );
+    let installs = stderr
+        .lines()
+        .filter(|line| line.contains("install side trace"))
+        .count();
+    assert!(
+        installs <= 8,
+        "the chain is not unrolled through side traces ({installs}): {stderr}"
+    );
+}
