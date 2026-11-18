@@ -1015,6 +1015,18 @@ pub fn forward_load(
             let k = buf.kptr(class)?;
             adapt(buf, ins, value_memory, k)
         }
+        // A fresh range iterator steps by 1 (`objects::range::exhausted_iter`; the field is
+        // never stored).
+        Loc::Field {
+            obj,
+            field: Field::RangeItStep,
+        } if obj == floor
+            && buf.op(obj) == IrOp::NEWITER
+            && buf.ins(obj).op2 == crate::ir::ops::NEWITER_RANGE =>
+        {
+            let k = buf.kint(1)?;
+            adapt(buf, ins, value_memory, k)
+        }
         // A fresh iterator holds its sequence at index 0.
         Loc::Field {
             obj,

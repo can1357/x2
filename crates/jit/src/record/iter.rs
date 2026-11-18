@@ -33,7 +33,7 @@ use super::access::{
 };
 use super::{Abort, FreshKind, Insn, Pending, RecResult, Recorder, generic};
 use crate::helpers::{self, ir_ok};
-use crate::ir::ops::{XLOAD_READONLY, XLOAD_VALUE, XLOAD_WIDTH, conv_mode};
+use crate::ir::ops::{NEWITER_RANGE, XLOAD_READONLY, XLOAD_VALUE, XLOAD_WIDTH, conv_mode};
 use crate::ir::{Field, IrOp, IrRef, IrType};
 
 /// `GET_ITER A, D`: `iter(x)` of an exact list or tuple is a fresh iterator
@@ -129,9 +129,32 @@ fn range_iter(rec: &mut Recorder, first: usize, count: u8) -> RecResult<IrRef> {
         2 => [parts[0], parts[1], one],
         _ => parts,
     };
+    if count <= 2 && rec.ty(start) == IrType::INT && rec.ty(stop) == IrType::INT {
+        return virtual_range_iter(rec, start, stop);
+    }
     let iterator = helpers::call(rec, helpers::RANGE_ITER, &[start, stop, step])?;
     let missing = kval(rec, Value::MISSING)?;
     rec.guard(IrOp::NE, iterator, missing)?;
+    Ok(iterator)
+}
+
+/// `iter(range(start, stop))` of immediate ints as a fresh `range_iterator` the sink pass can
+/// remove (`NEWITER` of kind [`NEWITER_RANGE`], ADR 0161): made with step 1, its current
+/// value `start` and its remaining count `max(stop - start, 0)` are stores the steps of the
+/// loop over it forward from, so a loop the trace unrolls leaves no iterator behind. A
+/// difference beyond the immediate range exits before the call (the interpreter makes the
+/// iterator).
+fn virtual_range_iter(rec: &mut Recorder, start: IrRef, stop: IrRef) -> RecResult<IrRef> {
+    let int = IrType::INT.guarded();
+    let span = rec.emit(IrOp::SUBOV, int, stop.0, start.0)?;
+    let zero = ir_ok(rec.ir().kint(0))?;
+    let remaining = rec.emit(IrOp::MAX, IrType::INT, span.0, zero.0)?;
+    let rt = runtime(rec);
+    let ty = rt.ty(BuiltinType::RangeIterator).value(rt);
+    let ty = rec.kobj(ty)?;
+    let iterator = rec.emit(IrOp::NEWITER, IrType::OBJ.guarded(), ty.0, NEWITER_RANGE)?;
+    store(rec, iterator, Field::RangeItCurrent, start)?;
+    store(rec, iterator, Field::RangeItRemaining, remaining)?;
     Ok(iterator)
 }
 
@@ -158,13 +181,14 @@ pub(super) fn new_seq_iter(rec: &mut Recorder, sequence: IrRef, tuple: bool) -> 
 }
 
 /// [`guard_type_is`] for an iterator `it`, which needs no guard when this trace made it with
-/// `NEWITER` of type `ty` (an exact list iterator for kind 0, a tuple iterator for kind 1).
+/// `NEWITER` of type `ty` (an exact list iterator for kind 0, a tuple iterator for kind 1, a
+/// range iterator for kind 2).
 fn guard_iterator_type(rec: &mut Recorder, it: IrRef, ty: Gc<Type>) -> RecResult<()> {
     if !it.is_const() && rec.ir().op(it) == IrOp::NEWITER {
-        let made = if rec.ir().ins(it).op2 == 0 {
-            BuiltinType::ListIterator
-        } else {
-            BuiltinType::TupleIterator
+        let made = match rec.ir().ins(it).op2 {
+            0 => BuiltinType::ListIterator,
+            NEWITER_RANGE => BuiltinType::RangeIterator,
+            _ => BuiltinType::TupleIterator,
         };
         if runtime(rec).ty(made) == ty {
             return Ok(());
@@ -772,7 +796,7 @@ pub(super) enum End {
 /// small range iterator's `remaining`, an exact list/tuple iterator's `len - index` (0 when
 /// released), an exact `enumerate` over one of those, and an exact `zip` (the minimum over
 /// its iterators); `None` otherwise.
-pub(super) fn remaining(rt: &Rt, iterator: Value) -> Option<usize> {
+pub fn remaining(rt: &Rt, iterator: Value) -> Option<usize> {
     let Some(row) = row_of(rt, iterator) else {
         return leaf_remaining(rt, iterator);
     };
@@ -786,6 +810,35 @@ pub(super) fn remaining(rt: &Rt, iterator: Value) -> Option<usize> {
         .iter()
         .map(|&it| leaf_remaining(rt, it))
         .try_fold(usize::MAX, |least, left| left.map(|left| least.min(left)))
+}
+
+/// The items `iterator` has handed out so far, when its state tells: an exact list or tuple
+/// iterator's index, and that of the (first) source of an exact `enumerate` or `zip` over
+/// one. `None` for a range iterator, which keeps no start.
+pub fn consumed(rt: &Rt, iterator: Value) -> Option<usize> {
+    let leaf = match row_of(rt, iterator) {
+        None => iterator,
+        Some(row) => {
+            let source = rt.fields(iterator)?.get(0);
+            if row.zip {
+                *tuple::as_slice(&Gc::<Tuple>::exact(source)?).first()?
+            } else {
+                source
+            }
+        }
+    };
+    let sequences = [BuiltinType::ListIterator, BuiltinType::TupleIterator];
+    if !sequences.into_iter().any(|ty| rt.is_exact(leaf, ty)) {
+        return None;
+    }
+    // SAFETY: an exact sequence iterator is a `SeqIter` (jit-ir.md §4); `seqit.index` is a
+    // `usize`.
+    let index = unsafe {
+        leaf.as_ptr::<usize>()
+            .add((Field::SeqItIndex.offset() / 8) as usize)
+            .read()
+    };
+    Some(index)
 }
 
 /// [`remaining`] of a [`Leaf`] iterator.
@@ -875,7 +928,7 @@ pub(super) fn end_guard(rec: &mut Recorder, it: IrRef, end: End) -> RecResult<()
     match end {
         End::Range => {
             let ty = runtime(rec).ty(BuiltinType::RangeIterator);
-            guard_type_is(rec, it, ty)?;
+            guard_iterator_type(rec, it, ty)?;
             let int = IrType::INT.guarded();
             let field = Field::RangeItRemaining as u16;
             let remaining = rec.emit(IrOp::FLOAD, int, it.0, field)?;
@@ -962,7 +1015,7 @@ fn leaf_step(
         Leaf::Range => {
             // `remaining > 0` is the exhaustion exit; `current + step` must stay immediate.
             let ty = runtime(rec).ty(BuiltinType::RangeIterator);
-            guard_type_is(rec, it, ty)?;
+            guard_iterator_type(rec, it, ty)?;
             let int = IrType::INT.guarded();
             let current = rec.emit(IrOp::FLOAD, int, it.0, Field::RangeItCurrent as u16)?;
             let step = rec.emit(IrOp::FLOAD, int, it.0, Field::RangeItStep as u16)?;

@@ -716,6 +716,7 @@ unsafe fn materialise(
     for (index, record) in records.iter().enumerate() {
         let made = match record.kind {
             SunkKind::Iter { .. } => continue,
+            SunkKind::RangeIter => objects::range::exhausted_iter(rt),
             SunkKind::Format { plan, args } => {
                 // A successful length guard proved every input an exact scalar. No Python
                 // runs, and the conservative scan keeps both the saved state and array live.

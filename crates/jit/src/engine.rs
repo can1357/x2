@@ -139,6 +139,8 @@ pub struct Knobs {
     pub noframeside: bool,
     /// `X2_JIT_NOSUNKSIDE`: no side traces from exits with sunk objects.
     pub nosunkside: bool,
+    /// `X2_JIT_NONEST`: a short loop's first trip is not handed to the loop around it.
+    pub nonest: bool,
     /// `X2_JIT_NOINLINE`: the recorder inlines no calls.
     pub noinline: bool,
     /// `X2_JIT_NOSINK`: no allocation sinking.
@@ -196,6 +198,7 @@ impl Knobs {
             nofast: on("X2_JIT_NOFAST"),
             noframeside: on("X2_JIT_NOFRAMESIDE"),
             nosunkside: on("X2_JIT_NOSUNKSIDE"),
+            nonest: on("X2_JIT_NONEST"),
             noinline: on("X2_JIT_NOINLINE"),
             nosink: on("X2_JIT_NOSINK"),
             noelide: on("X2_JIT_NOELIDE"),
@@ -380,6 +383,26 @@ fn backward_target(code: Gc<Code>, at: u32) -> Option<u32> {
     (target <= at).then_some(target)
 }
 
+/// The header of the innermost loop of `code` that contains the words `first..=last`: the
+/// greatest target at or before `first` of a backward jump at or after `last`.
+fn enclosing_loop(code: Gc<Code>, first: u32, last: u32) -> Option<u32> {
+    let canon = code.canon();
+    let mut innermost = None;
+    let mut at = 0_u32;
+    while let Some(ins) = canon.get(at as usize) {
+        let op = ins.op()?;
+        if at >= last
+            && let Some(header) = backward_target(code, at)
+            && header <= first
+            && innermost.is_none_or(|found| header > found)
+        {
+            innermost = Some(header);
+        }
+        at += 1 + op.x_words() as u32;
+    }
+    innermost
+}
+
 /// Whether the exit `snapshot` inside inlined generator bodies can start a seeded side trace
 /// (docs/contracts/jit.md §11 step C): no generator image slot holding a sunk object, no
 /// delayed stores but those naming one, no inlined function frames, and a chain of generators
@@ -430,11 +453,18 @@ pub struct TraceStart {
     /// suspended generators virtual, seeded from the exit's snapshot, and the exit links to
     /// the trace's head (docs/contracts/jit.md §11, step C); false everywhere else.
     pub seed_generators: bool,
+    /// A loop whose trip a short inner loop handed it (ADR 0161): the recording must close as
+    /// one loop with that nest unrolled, and aborts where it would otherwise stitch.
+    pub nest: bool,
 }
 
 /// Whether function entries start root recordings (docs/contracts/jit.md §14); off until the
 /// recorder, the backends' up-recursion links and the engine are all in.
 pub const ENTRY_TRACES: bool = true;
+
+/// The most back edges a nest recording waits for its loop's iterator to have an item left
+/// ([`Engine::nest_waits`]).
+const NEST_WAITS: u8 = 4;
 
 /// Side-trace starts given up at one exit before it never starts one again (LuaJIT
 /// `tryside`).
@@ -672,6 +702,23 @@ struct State {
     retires: WordMap<usize, u8>,
     /// Loop anchors retired because their runs were short (few iterations per entry).
     short_loops: HashSet<usize, BuildHasherDefault<WordHasher>>,
+    /// Loop headers whose first hot trip was handed to the enclosing loop
+    /// ([`Engine::defer_to_enclosing`]): their next trip records them.
+    deferred: HashSet<usize, BuildHasherDefault<WordHasher>>,
+    /// Loop headers handed such a trip: recorded as a nest ([`TraceStart::nest`]), and their
+    /// trace retired when a guard inside the nest turns hot.
+    nests: HashSet<usize, BuildHasherDefault<WordHasher>>,
+    /// Loop headers whose nest recording aborted or was retired: no trip is handed to them
+    /// again.
+    no_nest: HashSet<usize, BuildHasherDefault<WordHasher>>,
+    /// By loop header: the loops (code and anchor offset) that handed it their trip, which
+    /// become nest roots in turn when its nest fails. The codes are rooted.
+    handed: WordMap<usize, Vec<(Gc<Code>, u32)>>,
+    /// By nest header: starts put off because the loop's own iterator had run out.
+    nest_waits: WordMap<usize, u8>,
+    /// Innermost loops of failed nests ([`Engine::nest_failed`]): ordinary loops whose next
+    /// recording starts, like a nest's, at a back edge with an item left.
+    prompt: HashSet<usize, BuildHasherDefault<WordHasher>>,
     /// Armed stitch anchors (no trace yet) by address: arrivals left until a recording.
     armed: WordMap<usize, u16>,
     /// Side traces installed so far (the `X2_JIT_SIDEMAX` limit).
@@ -863,6 +910,10 @@ fn install_with(vm: &mut VmThread, backend: Option<Box<dyn crate::record::Backen
     // Without `--jit` the engine serves only the baseline tier: no recorder, so no trip
     // starts a recording.
     if tracing {
+        if backend.is_none() {
+            // Nothing installs a trace: a loop nest's recording would never cover its loops.
+            engine.options.knobs.nonest = true;
+        }
         let recorder = crate::record::TraceRecorder::new(engine.options());
         if let Some(backend) = backend {
             let _ = recorder.set_backend(backend);
@@ -888,6 +939,12 @@ impl Engine {
                 blacklist: HashSet::default(),
                 retires: WordMap::default(),
                 short_loops: HashSet::default(),
+                deferred: HashSet::default(),
+                nests: HashSet::default(),
+                no_nest: HashSet::default(),
+                handed: WordMap::default(),
+                nest_waits: WordMap::default(),
+                prompt: HashSet::default(),
                 armed: WordMap::default(),
                 side_installs: 0,
                 productive: HashSet::default(),
@@ -1938,6 +1995,7 @@ impl Engine {
                 base,
                 parent: None,
                 seed_generators: false,
+                nest: false,
             }
         };
         // A continuation at a `RETURN` records nothing but a return link into the trace at the
@@ -2254,6 +2312,13 @@ impl Engine {
         if let Some(parent) = start.parent {
             self.abort_side(parent, reason);
             return;
+        }
+        if start.nest {
+            // A nest that is not one straight loop: the loops that handed it their trips are
+            // tried as nests in turn; this loop takes the abort's penalty and is recorded
+            // as any other loop from now on.
+            self.dump_trace(format_args!("loop nest at pc {} given up", start.anchor));
+            self.nest_failed(start.pc.addr());
         }
         let random = self.random();
         let penalty = {
@@ -2770,6 +2835,12 @@ impl Engine {
             state.unprofitable.clear();
             state.left.clear();
             state.watched.clear();
+            state.deferred.clear();
+            state.nests.clear();
+            state.no_nest.clear();
+            state.handed.clear();
+            state.nest_waits.clear();
+            state.prompt.clear();
         }
         self.caller_hits.borrow_mut().clear();
         self.deps.flush();
@@ -2833,6 +2904,7 @@ impl Engine {
             base: core::ptr::null_mut(),
             parent: None,
             seed_generators: false,
+            nest: false,
         };
         self.abort(&start, reason);
     }
@@ -3289,7 +3361,19 @@ impl Engine {
             // exit resumes) divides in every later recording.
             crate::record::refuse_divisor(resume.addr());
         }
-        if hot
+        if hot && self.nest_left(&trace, snapshot) {
+            // A guard inside an unrolled loop of a flattened nest turned hot: the nest is
+            // not one straight path, and side traces would multiply it. Its loops get their
+            // own traces instead (ADR 0161).
+            self.dump_trace(format_args!(
+                "loop nest at pc {} left at exit {exitno}: pc {} with {} frames",
+                trace.anchor,
+                snapshot.pc,
+                snapshot.frames.len()
+            ));
+            self.retire(&trace, Abort("loop nest left its path"), false);
+            self.nest_failed(anchor.addr());
+        } else if hot
             && (snapshot.dict_get_miss || snapshot.speculated)
             && trace.kind == AnchorKind::Loop
             && trace.parent.is_none()
@@ -3680,6 +3764,226 @@ impl Engine {
         }
     }
 
+    /// The nest of the loop header at address `outer` cannot be one trace (its recording
+    /// aborted, or a guard inside its trace turned hot): the loops that handed it their trips
+    /// are recorded as nests of their own at their next back edge, innermost traces last, so
+    /// the largest part of the nest that is one straight loop still becomes one trace.
+    fn nest_failed(&self, outer: usize) {
+        let inner = {
+            let mut state = self.state.borrow_mut();
+            state.nests.remove(&outer);
+            state.no_nest.insert(outer);
+            state.nest_waits.remove(&outer);
+            state.handed.remove(&outer).unwrap_or_default()
+        };
+        for (code, anchor) in inner {
+            let pc = code.at(anchor).addr();
+            {
+                let mut state = self.state.borrow_mut();
+                if state.blacklist.contains(&pc)
+                    || state.anchors.contains_key(&pc)
+                    || state.no_nest.contains(&pc)
+                {
+                    continue;
+                }
+                // A loop that was handed trips itself has loops inside: a nest. An
+                // innermost loop is an ordinary loop, recorded at its next back edge with
+                // an item left.
+                if state.handed.contains_key(&pc) {
+                    state.nests.insert(pc);
+                } else {
+                    state.prompt.insert(pc);
+                }
+            }
+            // SAFETY: the counter lives in the code's K block; `handed` rooted the code.
+            unsafe { *code.loop_counter(anchor) = 1 };
+        }
+    }
+
+    /// True when a nest recording of the `for` loop at word `anchor` of `code` should wait
+    /// for the loop's next back edge: its iterator in the frame at `base` has no item left,
+    /// so the recorded pass would leave the loop instead of closing it. At most
+    /// [`NEST_WAITS`] times per header.
+    ///
+    /// `base` is the live frame of `code` whose loop tripped.
+    fn nest_waits(&self, vm: &VmThread, code: Gc<Code>, anchor: u32, base: *mut Value) -> bool {
+        let Some(slot) = loop_iterator_slot(code, anchor)
+            .or_else(|| loop_iterator_slot(code, anchor.checked_sub(1)?))
+        else {
+            return false;
+        };
+        // SAFETY: the interpreter passes the tripping loop's live frame, which has the
+        // code's `framesize` slots.
+        let iterator = unsafe { base.add(usize::from(slot)).read() };
+        if crate::record::iter::remaining(&vm.rt, iterator) != Some(0) {
+            return false;
+        }
+        let pc = code.at(anchor).addr();
+        let mut state = self.state.borrow_mut();
+        let waits = state.nest_waits.entry(pc).or_insert(0);
+        if *waits >= NEST_WAITS {
+            return false;
+        }
+        *waits += 1;
+        drop(state);
+        // SAFETY: the counter lives in the code's K block, which lives as long as it.
+        unsafe { *code.loop_counter(anchor) = 1 };
+        true
+    }
+
+    /// True when the exit `snapshot` of the nest root `trace` shows that the nest is not one
+    /// straight path: the exit is inside one of the short loops the nest unrolled (a loop
+    /// that handed its trip on, [`Self::defer_to_enclosing`]), in the frame it leaves or in a
+    /// frame below it. Its trip count or a branch in its body varies, and side traces there
+    /// would each repeat the rest of the unrolled nest. A guard of the root loop's own body
+    /// grows a side trace like any trace's.
+    fn nest_left(&self, trace: &Trace, snapshot: &crate::trace::ExitSnapshot) -> bool {
+        if trace.kind != AnchorKind::Loop || trace.parent.is_some() {
+            return false;
+        }
+        let state = self.state.borrow();
+        if !state.nests.contains(&trace.code.at(trace.anchor).addr()) {
+            return false;
+        }
+        // True when word `pc` of `code` is inside a loop that handed its trip on (the
+        // root's own loop apart).
+        let in_short_loop = |code: Gc<Code>, pc: u32, own: Option<u32>| {
+            let canon = code.canon();
+            let mut at = 0_u32;
+            while let Some(ins) = canon.get(at as usize) {
+                let Some(op) = ins.op() else {
+                    return false;
+                };
+                if at >= pc
+                    && let Some(header) = backward_target(code, at)
+                    && header <= pc
+                    && own != Some(header)
+                    // (A fused `for a, b in …` loop trips after the `UNPACK` at its header.)
+                    && (state.deferred.contains(&code.at(header).addr())
+                        || state.deferred.contains(&code.at(header + 1).addr()))
+                {
+                    return true;
+                }
+                at += 1 + op.x_words() as u32;
+            }
+            false
+        };
+        // Each frame's position: where the frame above it returns to, the exit's pc for the
+        // innermost.
+        let mut code = trace.code;
+        let mut own = Some(trace.anchor);
+        for frame in &snapshot.frames {
+            if in_short_loop(code, frame.ret_pc.saturating_sub(1), own) {
+                return true;
+            }
+            let Some(function) = Gc::<Function>::exact(frame.function) else {
+                return false;
+            };
+            code = function.code();
+            own = None;
+        }
+        in_short_loop(code, snapshot.pc, own)
+    }
+
+    /// Hands the first hot trip of a short `for` loop to the loop around it (ADR 0161): true
+    /// when the loop at word `anchor` of `code` is not to be recorded now.
+    ///
+    /// A `for` loop whose iterator has fewer than `LOOP_UNROLL` items left, inside another
+    /// loop of its code or in a function called from a loop, is better part of that loop's
+    /// trace (the recorder unrolls it there) than a trace of its own that every pass of the
+    /// outer loop enters and leaves. So its first trip arms the enclosing loop's counter to
+    /// trip at its next back edge instead of recording. Once per header: if the enclosing
+    /// loop's recording does not cover it (it aborts, or the loop is longer than it looked),
+    /// its next trip records it as before.
+    ///
+    /// `base` is the live frame of `code` whose loop tripped; `latch` is in `code`'s
+    /// execution copy (or null).
+    fn defer_to_enclosing(
+        &self,
+        vm: &VmThread,
+        code: Gc<Code>,
+        anchor: u32,
+        latch: *const Ins,
+        base: *mut Value,
+    ) -> bool {
+        if self.compiler.get().is_none()
+            || self.options.knobs.nonest
+            || self.recording.get().is_some()
+            || latch.is_null()
+        {
+            return false;
+        }
+        let pc = code.at(anchor).addr();
+        {
+            let state = self.state.borrow();
+            if state.deferred.contains(&pc)
+                || state.blacklist.contains(&pc)
+                || state.anchors.contains_key(&pc)
+            {
+                return false;
+            }
+        }
+        // (A fused `for a, b in …` loop is anchored after the `UNPACK` at its header.)
+        let Some(slot) = loop_iterator_slot(code, anchor)
+            .or_else(|| loop_iterator_slot(code, anchor.checked_sub(1)?))
+        else {
+            return false;
+        };
+        // SAFETY: the interpreter passes the tripping loop's live frame, which has the
+        // code's `framesize` slots.
+        let iterator = unsafe { base.add(usize::from(slot)).read() };
+        // Few items left of few in all: a long loop near its end is not a short loop (a
+        // range iterator does not tell how many it has handed out).
+        let limit = crate::record::LOOP_UNROLL as usize;
+        let short = crate::record::iter::remaining(&vm.rt, iterator).is_some_and(|left| {
+            left < limit
+                && crate::record::iter::consumed(&vm.rt, iterator)
+                    .is_none_or(|done| done + left < limit)
+        });
+        if !short {
+            return false;
+        }
+        let Some(latch) = code.offset_of(latch) else {
+            return false;
+        };
+        // The innermost loop of the code around this one, else the innermost loop of the
+        // caller around the call.
+        let outer = enclosing_loop(code, anchor.saturating_sub(1), latch + 1)
+            .map(|header| (code, header))
+            .or_else(|| {
+                // SAFETY: `base` is a live frame's base (above).
+                let (caller, resume) = unsafe { return_continuation(base) }?;
+                enclosing_loop(caller, resume.checked_sub(1)?, resume)
+                    .map(|header| (caller, header))
+            });
+        let Some((outer_code, outer)) = outer else {
+            return false;
+        };
+        if !outer_code.has_flags(compiler::CodeFlags::OPTIMIZED) {
+            // (Module and class bodies never trace.)
+            return false;
+        }
+        let outer_pc = outer_code.at(outer).addr();
+        {
+            let mut state = self.state.borrow_mut();
+            if state.blacklist.contains(&outer_pc)
+                || state.anchors.contains_key(&outer_pc)
+                || state.no_nest.contains(&outer_pc)
+            {
+                return false;
+            }
+            state.deferred.insert(pc);
+            state.nests.insert(outer_pc);
+            state.handed.entry(outer_pc).or_default().push((code, anchor));
+        }
+        self.dump_trace(format_args!(
+            "defer loop at pc {anchor} to the loop at pc {outer}"
+        ));
+        // SAFETY: the counter lives in the code's K block, which lives as long as it.
+        unsafe { *outer_code.loop_counter(outer) = 1 };
+        true
+    }
+
     /// Starts recording a side trace of the hot exit `exitno` of `trace`, which resumed the
     /// interpreter at `resume` in the loop frame (LuaJIT `trace_hotside`): unless the exit is
     /// linked or blacklisted already, resumes at another trace's anchor (the interpreter enters
@@ -3789,6 +4093,7 @@ impl Engine {
                     .side_aborts
                     .get(exit)
                     .is_some_and(|aborts| aborts.get() < SIDE_MAX_ABORTS / 2),
+            nest: false,
         };
         if self.is_barren(trace.code) {
             return;
@@ -4003,6 +4308,18 @@ impl JitEngine for Engine {
             }
             return;
         }
+        let deferred = self.defer_to_enclosing(vm, code, anchor, latch, base);
+        let (nest, prompt) = {
+            let state = self.state.borrow();
+            (
+                !deferred && state.nests.contains(&header.addr()),
+                !deferred && state.prompt.contains(&header.addr()),
+            )
+        };
+        let deferred = deferred || ((nest || prompt) && self.nest_waits(vm, code, anchor, base));
+        if prompt && !deferred {
+            self.state.borrow_mut().prompt.remove(&header.addr());
+        }
         let start = TraceStart {
             code,
             kind: AnchorKind::Loop,
@@ -4012,8 +4329,12 @@ impl JitEngine for Engine {
             base,
             parent: None,
             seed_generators: false,
+            // The trip a short inner loop handed over: record the nest as one loop.
+            nest,
         };
-        self.trip(vm, &start);
+        if !deferred {
+            self.trip(vm, &start);
+        }
         // With the JIT on, the tier takes a loop only when the trace engine gave its header up
         // (blacklisted) or the code is compiled already, as at function entries.
         if let Some(tier) = &self.baseline
@@ -4058,6 +4379,7 @@ impl JitEngine for Engine {
             base,
             parent: None,
             seed_generators: false,
+            nest: false,
         };
         self.trip(vm, &start);
     }
@@ -4261,6 +4583,9 @@ impl JitEngine for Engine {
         }
         // Every patched word must outlive its anchor: armed stitch anchors (a return
         // continuation in a caller) have no trace holding their code.
+        for (code, _) in state.handed.values().flatten() {
+            roots.object(code.as_ptr());
+        }
         for anchor in state.anchors.values() {
             roots.object(anchor.code.as_ptr());
         }

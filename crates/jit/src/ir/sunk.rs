@@ -72,7 +72,7 @@ pub struct SunkObject {
     /// code constant, spec, parent and window, [`format_args`]); otherwise ref 0.
     pub class: IrRef,
     /// Items (`NEWTUPLE`, `NEWLIST`), inline slots (`NEWOBJ`) or the iterator kind
-    /// (`NEWITER`: 0 list, 1 tuple).
+    /// (`NEWITER`: 0 list, 1 tuple, 2 range).
     pub count: u16,
     /// The stores to replay, in instruction order.
     pub stores: Vec<SunkStore>,
@@ -125,7 +125,11 @@ pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
         }
         (IrOp::NEWOBJ, SunkTarget::Inline(_) | SunkTarget::Field(_)) => true,
         (IrOp::NEWITER, SunkTarget::Field(field)) => {
-            matches!(field, Field::SeqItIndex | Field::SeqItSequence)
+            if alloc.op2 == crate::ir::ops::NEWITER_RANGE {
+                matches!(field, Field::RangeItCurrent | Field::RangeItRemaining)
+            } else {
+                matches!(field, Field::SeqItIndex | Field::SeqItSequence)
+            }
         }
         _ => false,
     };

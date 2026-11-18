@@ -359,6 +359,7 @@ fn sunk_record(
             ir.const_bits(object.class)
                 .ok_or(AsmError::BadIr("NEWSTR without a constant template"))?,
         )),
+        IrOp::NEWITER if object.count == crate::ir::ops::NEWITER_RANGE => SunkKind::RangeIter,
         IrOp::NEWITER => SunkKind::Iter {
             tuple: object.count != 0,
             sequence: value_of(object.class)?,

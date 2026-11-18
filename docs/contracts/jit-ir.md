@@ -252,7 +252,7 @@ set), **M** guard bit mandatory.
 | 73 | `CALLA` | ref | lit | A | per CallInfo | helper that allocates (publishes pc/base, §6) |
 | 74 | `CALLS` | ref | lit | S | per CallInfo | helper with stores or Python (Phase 13: no Python) |
 | 75 | `CALLG` | ref | — | S | nil | run one interpreter instruction (op1 `K32` word offset of its pc, depth 0); writes back the current snapshot first (§5.5) |
-| 76 | `NEWITER` | ref | lit | A M | obj | guard: new exact iterator over list/tuple op1 at index 0 (op2: 0 list, 1 tuple; sinkable, §5.6; unsunk: the `new_iter` helper + `NE MISSING`, §6.2) |
+| 76 | `NEWITER` | ref | lit | A M | obj | guard: new exact iterator over list/tuple op1 at index 0 (op2: 0 list, 1 tuple), or an exhausted `range_iterator` of step 1 (op2 2, op1 the `KOBJ` of the `range_iterator` type; the stores after it set `rangeit.current` and `rangeit.remaining`, ADR 0161); sinkable, §5.6; unsunk: the `new_iter` helper (on the sequence, or on the type for kind 2) + `NE MISSING`, §6.2 |
 | 79 | `ABAR` | ref | ref | S | nil | indexed write barrier on exact list/dict op1; op2 is an `i64` physical entry index, or `CARG(index, boxed_value)` to skip immediates |
 | 80 | `DPROBE` | ref | ref | L M | i64 | identity probe of dict entries op1; op2 chains indices, boxed key, hash, mask and layout; returns an entry index or bucket (§3.6) |
 | 81 | `NEWFUNC` | ref | — | A M | func | guard: a new function object, `make_function` with the five arguments of the `CARG` chain op1 (code `KOBJ`, spec `i64`, parent `func`/`val`, window `w0`, `w1`); sinkable (§5.6): only snapshots and the loads `opt::mem` forwards (`func.code` is the code's address, `func.globals`/`func.builtins` the parent's) may use it; its arguments stay real values, which an exit materialising it passes to `make_function` (`SunkKind::Function`). Unsunk: the `new_function` helper (`MISSING` with no exception pending on allocation failure) |
@@ -645,7 +645,9 @@ allocation carry `SINK`.
 sequence, escapes only if that allocation does (the mark pass propagates owner → value to a
 fixpoint together with the `PHI` rule). So a tuple held only by a sunk iterator, held only by a
 sunk `enumerate`, sinks with them. A `NEWITER`'s sinkable stores are `FSTORE seqit.index` and
-`FSTORE seqit.sequence`; `opt::mem` forwards a fresh iterator's sequence and index (0).
+`FSTORE seqit.sequence`; `opt::mem` forwards a fresh iterator's sequence and index (0). A range
+iterator's (kind 2) are `FSTORE rangeit.current` and `FSTORE rangeit.remaining`; `opt::mem`
+forwards its step (1, never stored).
 
 A class call's instance (`record::calls::class_call`) sinks when its inlined `__init__` and
 the rest of the trace only store into it and read it back: the recorder stores the fresh
@@ -688,7 +690,8 @@ order, each `SunkStore { store, target: Field(f) | Item(k) | Inline(i), value }`
    (`NEWTUPLE count` an exact tuple of `count` items, `NEWLIST count` an exact list of length
    `count`, `NEWOBJ class count` an instance of the `KOBJ` class with `count` inline slots,
    `NEWITER seq kind` an exact list (`kind` 0) or tuple (1) iterator; its sequence is set in
-   step 2, before the stores, to the materialised object when `seq` is sunk), keeping
+   step 2, before the stores, to the materialised object when `seq` is sunk; `NEWITER type 2`
+   an exhausted `range_iterator` of step 1, `range::exhausted_iter`), keeping
    the objects rooted (a `RootRange` over a local array: allocation may collect, and the
    values still in registers and spill slots are covered by the conservative scan of the
    `ExitState` on the native stack);
@@ -1186,7 +1189,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 84 `LIST_BARRIER` | `list_barrier` | `(th, list, index: i64)` | nil | STORE | remember the appended or overwritten list slot |
 | 85 `DICT_BARRIER` | `dict_barrier` | `(th, dict, index: i64)` | nil | STORE | remember an overwritten ordered entry |
 | 86 `DICT_ITER_NEXT` | `dict_iter_next` | `(it, end_only: i64)` | ptr | STORE | one step of an exact forward dict key/value/item iterator (`objects::dict::next_entry_slot`): the address of the entry's key word (the value word follows), loaded by `ALOAD`s right after the call; 0 when exhausted (the dict released, sticky), 1 when the step raises (nothing moved). Guarded `UGT 1` for an entry; a recorded exhaustion passes `end_only` 1 (the step is taken only when it finds the end, else 1 and nothing moved) and guards `EQ 0`: every rejected outcome leaves the iterator as it was. The item row is a `NEWTUPLE` emitted before the call (sunk unless it escapes) |
-| 94 `RANGE_ITER` | `range_iter` | `(th, start, stop, step)` | val | ALLOC | `iter(range(start, stop, step))` of immediate ints without the range (`objects::range::iter_small`): the loop frame's `CALL` of `range` and the `GET_ITER` of its result right after (the range dead after it) fuse, also in an inlined callee or generator body when the `GET_ITER` is the call's next instruction (`Recorder::inner_group`) (`FreshKind::Range`, `Recorder::fuse_previous`): the call's IR is rolled back and this helper made instead, `MISSING` (zero step, other parts, `MemoryError`; nothing pending) guarded `NE MISSING` on the call's snapshot |
+| 94 `RANGE_ITER` | `range_iter` | `(th, start, stop, step)` | val | ALLOC | `iter(range(start, stop, step))` of immediate ints without the range (`objects::range::iter_small`): the loop frame's `CALL` of `range` and the `GET_ITER` of its result right after (the range dead after it) fuse, also in an inlined callee or generator body when the `GET_ITER` is the call's next instruction (`Recorder::inner_group`) (`FreshKind::Range`, `Recorder::fuse_previous`): the call's IR is rolled back and this helper made instead, `MISSING` (zero step, other parts, `MemoryError`; nothing pending) guarded `NE MISSING` on the call's snapshot. With one or two `int` arguments (step 1) the fused pair is no call: `SUBOV stop start`, `MAX … 0` and `NEWITER type #2` with its two stores (ADR 0161) |
 | 95 `CONSUMER_BUILD` | `consumer_build` | `(th, op: i64, items)` | val | ALLOC | `sorted` (op 0), `set` (1), `frozenset` (2) or `dict` (3) of the tuple an inlined consumer collected (`record/consume.rs`), when that runs no Python: numbers or exact strs to sort, numbers, exact strs or `None` to hash, exact pairs with such keys for `dict`; `MISSING` otherwise or on `MemoryError` (nothing pending), guarded `NE MISSING` under the mark's snapshot |
 | 89 `POW` | `pow` | `(x: f64, y: f64)`: `float::positive_power` (the C library's `pow`; a half-integer exponent on a base in `halfpow::base_range` is correctly rounded, ADR 0160) | flt | pure | `x ** y` with a constant finite nonzero exponent (`record::arith::flt_pow`): `x > 0.0` guarded first and the result `< inf` after (an overflow exits; the interpreter raises `OverflowError`), or, for a half-integer exponent, `x` guarded inside its base range (`GE`, `LE`; the power is finite there); there it is exactly `float.__pow__` |
 | 34 `GEN_NEXT` | `gen_next` | `(th, iterator)` | val | all | `next()` of a generator (or any iterator): item, `MISSING` (exhausted) or `ERR`; the outcome guard follows on a snapshot taken after the call (`Recorder::snap_after`), never the pre-call one |

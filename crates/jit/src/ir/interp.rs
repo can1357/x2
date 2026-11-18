@@ -503,7 +503,9 @@ impl Machine<'_> {
             .ok_or_else(|| error(alloc, "sunk allocation of a type that does not box"))?;
         // Registered before the stores replay, so nested and cyclic references resolve to it.
         done.push((alloc, bits));
-        if object.op == IrOp::NEWITER {
+        if object.op == IrOp::NEWITER && object.count == crate::ir::ops::NEWITER_RANGE {
+            self.fresh_range_iterator(addr);
+        } else if object.op == IrOp::NEWITER {
             let sequence = self.store_bits(object.class, limit, done)?;
             self.env.store(
                 addr + u64::from(Field::SeqItSequence.offset()),
@@ -772,6 +774,15 @@ impl Machine<'_> {
                     addr => addr,
                 }
             }
+            IrOp::NEWITER if ins.op2 == crate::ir::ops::NEWITER_RANGE => {
+                match self.env.alloc(op, 0, ins.op2) {
+                    0 => return Ok(Step::Fail),
+                    addr => {
+                        self.fresh_range_iterator(addr);
+                        addr
+                    }
+                }
+            }
             IrOp::NEWITER => {
                 let sequence = self.boxed(ins.ref1())?;
                 match self.env.alloc(op, 0, ins.op2) {
@@ -820,6 +831,20 @@ impl Machine<'_> {
         };
         self.set(r, value)?;
         Ok(Step::Next)
+    }
+
+    /// Writes the fields of a fresh range iterator (`NEWITER` of kind `NEWITER_RANGE`) at
+    /// `addr`: current 0, step 1, nothing remaining, as `objects::range::exhausted_iter`.
+    fn fresh_range_iterator(&mut self, addr: u64) {
+        let int = |value: i64| abi::Value::int(value).map_or(0, abi::Value::to_bits);
+        for (field, value) in [
+            (Field::RangeItCurrent, 0),
+            (Field::RangeItStep, 1),
+            (Field::RangeItRemaining, 0),
+        ] {
+            self.env
+                .store(addr + u64::from(field.offset()), Width::W64, int(value));
+        }
     }
 
     /// The IR arguments of a call whose op1 is `first` (0, a single ref or a `CARG` chain).

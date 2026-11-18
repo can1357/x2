@@ -38,7 +38,7 @@ mod coro;
 mod divisor;
 mod format_length;
 mod generic;
-mod iter;
+pub(crate) mod iter;
 mod join;
 mod set_probe;
 mod split_count;
@@ -2753,12 +2753,18 @@ impl Recorder {
             && unsafe { Engine::of(vm) }
                 .is_some_and(|engine| engine.short_inner_trace(self.code.at(offset)));
         // So does it an inner `for` loop whose iterator has only a few items left: a nest of
-        // short loops (nbody's `advance`) becomes one trace.
+        // short loops (nbody's `advance`) becomes one trace. That holds for the loops of a
+        // function the loop calls, too (ADR 0161): every loop of an inlined callee is nested
+        // in the trace's own.
         let small_trip = backward
-            && self.frames.is_empty()
             && self.is_loop_root()
-            // Only a loop nested in the trace's own (an enclosing loop is left, not unrolled).
-            && offset > self.header
+            && if self.frames.is_empty() {
+                // Only a loop nested in the trace's own (an enclosing loop is left, not
+                // unrolled).
+                offset > self.header
+            } else {
+                self.consumer.is_none() && self.frames.iter().all(|frame| frame.generator.is_none())
+            }
             && self.small_trip(offset);
         // An entry or continuation recording goes on through the header of a loop of its own
         // frame that the engine knows to be short (a trace of a few iterations per entry, or
@@ -2866,7 +2872,7 @@ impl Recorder {
         // unrolls an inner loop the engine knows to be short (LuaJIT `innerloopleft`,
         // `loopunroll`).
         let in_generator = self.generator().is_some();
-        let unrolls = (!inlined || in_generator)
+        let unrolls = (!inlined || in_generator || small_trip)
             && backward
             && !anchor
             && (self.side
@@ -2879,6 +2885,11 @@ impl Recorder {
                         .is_some_and(|engine| engine.unroll_inner(self.code.at(offset)))));
         // A root loop whose types changed around the recorded iteration records another one
         // through its header instead of closing (`unstable::close_root`, ADR 0090).
+        if closes && root_link && self.start.nest {
+            // A loop nest closes its own loop or is nothing (ADR 0161): a trace that only
+            // runs into another loop's trace covers none of the loops handed to it.
+            return Step::Stop(End::Abort(Abort("loop nest does not close")));
+        }
         let instunroll = if closes {
             let closed = if self.side || self.entry || self.stitch || root_link {
                 self.close_side(offset, Link::Stop).map(|()| true)
@@ -3100,6 +3111,10 @@ impl Recorder {
         if self.callg_ops.is_some() {
             // (`--jit-dump=trace`: what ended a call's recording, before it stitches or links.)
             eprintln!("[jit] fall back at pc {}: {}", self.pc, abort.0);
+        }
+        if self.start.nest {
+            // A loop nest is one loop or nothing (ADR 0161): no trace that ends before a call.
+            return Step::Stop(End::Abort(abort));
         }
         // An inlined function's consumer whose body cannot be recorded: its frame is dropped
         // and the state is back at its mark, where the recording may end (below).
@@ -4812,6 +4827,13 @@ impl Recorder {
             }
             Err(LoopError::Full) => return Err(Abort("trace too long")),
             Err(error) => {
+                if self.callg_ops.is_some() {
+                    // (`--jit-dump=trace`: why the trace stays one plain iteration.)
+                    eprintln!("[jit] plain loop at pc {}: {}", self.header, error.reason());
+                }
+                if self.start.nest {
+                    return Err(Abort("loop nest does not close"));
+                }
                 self.loop_error = Some(error);
                 if virtual_strings {
                     // The plain tail writes real objects back to the frame.

@@ -247,6 +247,53 @@ snap 2 ins 0011 pc 2 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]
 }
 
 #[test]
+fn a_range_iterator_sinks_and_materialises_with_its_state() {
+    // `iter(range(start, stop))` as the recorder makes it (ADR 0161): the type's constant,
+    // then the current value and the remaining count stored; the step is the fresh object's.
+    let tail = "0007 > obj NEWITER K008 #2
+0008 ptr FREF 0007 rangeit.current
+0009 nil FSTORE 0008 0002
+0010 ptr FREF 0007 rangeit.remaining
+0011 nil FSTORE 0010 K006
+snap 1 ins 0012 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 2:0002 ]
+0012 > nil NE 0002 K006
+snap 2 ins 0013 pc 2 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]
+";
+    let (plain, sunk, count) = traces(tail);
+    assert_eq!(count, 2, "the iterator (and the head's unused tuple)");
+    assert_eq!(sunk.ins(IrRef(REF_BIAS + 7)).r(), RID_SINK);
+    assert_eq!(sunk.ins(IrRef(REF_BIAS + 9)).r(), RID_SINK);
+    assert_eq!(sunk.ins(IrRef(REF_BIAS + 11)).r(), RID_SINK);
+    let objects = crate::ir::sunk::sunk_objects(&sunk, 1);
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].count, crate::ir::ops::NEWITER_RANGE);
+    assert_eq!(objects[0].stores.len(), 2);
+    for (buf, mut env) in [(plain, FakeEnv::default()), (sunk, FakeEnv::default())] {
+        env.store(0x8000, Width::W64, int(7));
+        let exit = run(&buf, &mut env);
+        let iterator = Value::from_bits(exit.slots[0].bits).addr() as u64;
+        let mut field = |field: Field| env.load(iterator + u64::from(field.offset()), Width::W64);
+        assert_eq!(field(Field::RangeItCurrent), int(7));
+        assert_eq!(field(Field::RangeItStep), int(1));
+        assert_eq!(field(Field::RangeItRemaining), int(7));
+    }
+}
+
+#[test]
+fn a_range_iterator_takes_no_other_store() {
+    // A store of the step is not part of the object the exit rebuilds: the iterator stays.
+    let tail = "0007 > obj NEWITER K008 #2
+0008 ptr FREF 0007 seqit.index
+0009 nil FSTORE 0008 K004
+snap 1 ins 0010 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 2:0002 ]
+0010 > nil NE 0002 K006
+snap 2 ins 0011 pc 2 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0002 ]
+";
+    let (_, sunk, _) = traces(tail);
+    assert_ne!(sunk.ins(IrRef(REF_BIAS + 7)).r(), RID_SINK);
+}
+
+#[test]
 fn values_stored_into_an_escaping_object_escape() {
     // The outer tuple is stored into a cell: both stay.
     let tail = "0007 > tuple NEWTUPLE #1

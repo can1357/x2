@@ -165,8 +165,10 @@ macro_rules! for_each_irop {
             74 CALLS [Store, Ref, Lit],
             /// Runs one interpreter instruction at word offset op1 (a `K32`).
             75 CALLG [Store, Ref, No],
-            /// A new exact iterator over list or tuple op1 (op2: 0 list, 1 tuple), at index 0
-            /// (guard: fails when the allocation fails).
+            /// A new exact iterator over list or tuple op1 (op2: 0 list, 1 tuple), at index 0,
+            /// or an exhausted `range_iterator` of step 1 whose current value and remaining
+            /// count the next stores set (op2 [`NEWITER_RANGE`], op1 the type's constant);
+            /// guard: fails when the allocation fails.
             76 NEWITER [Alloc, Ref, Lit, M],
             /// A fresh exact str with the contents of the rooted exact str constant op1.
             77 NEWSTR [Alloc, Ref, No, M],
@@ -537,6 +539,8 @@ pub const FPM_CEIL: u16 = 1;
 pub const FPM_TRUNC: u16 = 2;
 /// `FPMATH` function: square root.
 pub const FPM_SQRT: u16 = 3;
+/// `NEWITER` kind: a `range_iterator` (0 and 1 are the list and tuple iterators).
+pub const NEWITER_RANGE: u16 = 2;
 /// Names of the `FPMATH` functions, by number.
 pub const FPM_NAMES: [&str; 4] = ["floor", "ceil", "trunc", "sqrt"];
 

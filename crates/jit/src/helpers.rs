@@ -1890,10 +1890,16 @@ unsafe extern "C" fn next_fast(th: *mut Thread, iterator: Value) -> u64 {
 ///
 /// # Safety
 /// `th` is the running thread with the trace's state published; `object` is a live exact
-/// list, tuple, str, dict, dict view or range.
+/// list, tuple, str, dict, dict view or range, or the `range_iterator` type itself (an unsunk
+/// `NEWITER` of kind 2: a fresh `range_iterator` of step 1 whose current value and remaining
+/// count the trace stores next).
 unsafe extern "C" fn new_iter(th: *mut Thread, object: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
+    if object == rt.ty(BuiltinType::RangeIterator).value(rt) {
+        let result = range::exhausted_iter(rt);
+        return allocated(rt, result);
+    }
     // An exact range's iterator directly (its `__iter__`), without the method call.
     let exact_range = Some(object)
         .filter(|&object| rt.is_exact(object, BuiltinType::Range))

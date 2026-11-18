@@ -605,6 +605,28 @@ now; a loop that runs past 4056 passes during an import is traced.
   returns can link into a trace there instead of the interpreter. A root trace of the caller
   whose stitch tail ends at that call (recorded before the callee had an entry trace) is
   retired then, so its re-recording links into the callee (`Link::Call`).
+- **Loop nests (ADR 0161).** A loop trip of a short `for` loop (fewer than `LOOP_UNROLL`
+  items left, `record::iter::remaining`, and fewer than that in all when
+  `record::iter::consumed` knows how many were handed out) does not record it the first
+  time: it sets the hot counter of the innermost loop around it to 1
+  (`Engine::defer_to_enclosing`: the loop of the same code containing it, else the loop of
+  the caller containing the call, `return_continuation`; in `OPTIMIZED` code, not blacklisted,
+  anchored or in `no_nest`), notes the header in `deferred` (handed over once), the outer
+  header in `nests` and the pair in `handed` (codes rooted). `--jit-dump=trace` prints `defer
+  loop at pc A to the loop at pc B`. A trip of a header in `nests` starts a recording with
+  `TraceStart::nest`, put off to the next back edge (at most `NEST_WAITS` = 4 times) while
+  the loop's own iterator has no item left. Such a recording aborts instead of stitching or
+  falling back (`Recorder::fall_back`), instead of linking into another loop's trace, and
+  when its loop optimisation fails (`loop nest does not close`); its abort is an ordinary one
+  for the header (penalty and all), announced as `loop nest at pc A given up`. A hot guard
+  exit of an installed nest root inside a loop that handed its trip on (`Engine::nest_left`:
+  the exit's pc, or the return pc of one of its frames, lies in such a loop's extent, the
+  root's own loop apart) retires the root (`loop nest at pc A left at exit E`, then `loop
+  nest left its path`). Either failure calls `Engine::nest_failed`: the header moves from
+  `nests` to `no_nest`, and every loop that handed it a trip gets its counter set to 1 and
+  enters `nests` when loops handed trips to it in turn, else `prompt` (an ordinary recording,
+  put off like a nest's while its iterator has no item left). A flush clears all of it. An
+  engine without a backend (nothing installs) never hands a trip over.
 - **Short inner loops.** `Engine::unroll_inner(header)` (blacklisted, retired for short runs, or
   last given up as "left the loop") and `Engine::short_inner_trace(header)` (a live loop trace
   whose measured runs, at least 64, average at most `SHORT_INNER_NANOS` = 60 ns modelled plus two passes over its work) let a root
@@ -614,6 +636,7 @@ now; a loop that runs past 4056 passes during an import is traced.
   traces), `X2_JIT_NOFAST` (no fast exit blocks), `X2_JIT_NOELIDE` (no elided raises), `X2_JIT_NOINLINE` (the recorder inlines no
   calls), `X2_JIT_NOSINK` (no allocation sinking); the recorder reads the last two from
   `Options::knobs`. `X2_JIT_NOSUNKSIDE` starts no side trace from an exit with sunk objects.
+  `X2_JIT_NONEST` hands no short loop's first trip to the loop around it.
   `X2_JIT_NOSTITCH` arms no stitch points; `X2_JIT_NODIRECT` makes fast entries call the
   trampoline instead of the direct entry; `X2_JIT_SHORT_NANOS=N` sets the
   short-run limit; `X2_JIT_TRACEMAX=N` / `X2_JIT_SIDEMAX=N` refuse installs after the first `N`
@@ -1012,7 +1035,10 @@ aborting with `inner loop`. This applies when the inner loop is known to be shor
 `Engine::unroll_inner` (blacklisted, retired as short, or it left its recorded iteration), or
 `Engine::short_inner_trace` (its live trace averages a few iterations per entry), or the
 `ITER_NEXT` that took the back edge has an iterator with few enough items left to fit the
-unroll limit (`iter::remaining`: range, list and tuple iterators, `enumerate`, `zip`). The recording
+unroll limit (`iter::remaining`: range, list and tuple iterators, `enumerate`, `zip`). That last
+rule also holds for the loops of a function the recording inlines (plain function frames, no
+inlined consumer or generator; ADR 0161): a nest of short loops in a callee is unrolled into
+the calling loop's trace. The recording
 dispatch runs the anchor's saved instruction for it, as for armed stitch anchors.
 
 **Exhausted iterators.** `iter::iter_next` records the outcome it finds. On exhaustion it
@@ -1041,7 +1067,9 @@ point (`Stitch`). Any recording records through an armed stitch anchor (one with
 as its saved instruction.
 
 **Fused fresh copies.** A loop-frame instruction that makes a fresh copy (a slice of an exact
-sequence) records it with `Recorder::set_fresh`. The next loop-frame instruction that emits
+sequence) records it with `Recorder::set_fresh`. (A `range(…)` call fused with the `GET_ITER`
+after it, with one or two immediate int arguments, is a virtual range iterator: `NEWITER` of
+kind 2, ADR 0161.) The next loop-frame instruction that emits
 IR may fuse with it (`take_fresh`, then `fuse_previous`), under three conditions: it is the
 copy's only user, no other register holds the copy, and the copy's register is dead from
 there on (live sets). The producer's IR is rolled back. The consumer records one operation

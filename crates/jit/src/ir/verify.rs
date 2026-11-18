@@ -764,10 +764,17 @@ impl Checker<'_> {
                 let kind = match a {
                     IrType::LIST => 0,
                     IrType::TUPLE => 1,
+                    // A range iterator names its type (a constant), not a sequence.
+                    _ if ins.op2 == crate::ir::ops::NEWITER_RANGE
+                        && self.buf.op(ins.ref1()) == IrOp::KOBJ =>
+                    {
+                        crate::ir::ops::NEWITER_RANGE
+                    }
                     _ => u16::MAX,
                 };
                 ensure(t == IrType::OBJ && ins.op2 == kind, || {
-                    "NEWITER is obj over a list (#0) or tuple (#1)".to_owned()
+                    "NEWITER is obj over a list (#0), a tuple (#1) or the range iterator type (#2)"
+                        .to_owned()
                 })?;
                 self.check_alloc_snapshot(r)
             }

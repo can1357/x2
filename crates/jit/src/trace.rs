@@ -288,6 +288,9 @@ pub enum SunkKind {
         /// other sunk objects: the sink pass keeps call arguments real).
         args: [SunkValue; 3],
     },
+    /// `NEWITER` of a range iterator: an exhausted `range_iterator` of step 1 (the stores
+    /// set its current value and remaining count).
+    RangeIter,
     /// `NEWITER`: a fresh list (or tuple) iterator at index 0 over `sequence`.
     Iter {
         /// A tuple iterator (else a list iterator).

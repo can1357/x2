@@ -791,6 +791,7 @@ The constructors implement the matching rules on top of §8:
 | `seqiter::new_sequence_iterator(rt, seq) -> PyResult<Value>` | `iter()` over `__getitem__`. |
 | `range::iter_next(rt, Gc<RangeIter>) -> PyResult<Option<Value>>` | |
 | `seqiter::list_next(iterator: Gc<SeqIter>) -> Option<Value>`, `seqiter::tuple_next(iterator: Gc<SeqIter>) -> Option<Value>` | Inline allocation-free/Python-free advancement for an already-guarded exact list_iterator/tuple_iterator. List storage and length are read live; ordinary exhaustion clears the owner and stays exhausted. |
+| `range::exhausted_iter(rt) -> PyResult<Value>` | A fresh exact `range_iterator` with current 0, step 1 and nothing remaining: what a trace's virtual range iterator is materialised from (ADR 0161). |
 | `range::is_small_iterator(iterator: Gc<RangeIter>) -> bool` | Inline predicate: exact range_iterator, immediate current/step/remaining, and immediate current + step when nonempty. An exhausted immediate state needs no addition check. |
 | `range::try_next_small(iterator: Gc<RangeIter>) -> Option<Option<Value>>` | Inline allocation-free/Python-free advancement under that predicate: `None` means a guard miss with no mutation; `Some(None)` means exhaustion; `Some(Some(value))` advances and yields the current immediate integer. |
 

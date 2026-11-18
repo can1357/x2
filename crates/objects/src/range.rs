@@ -346,6 +346,14 @@ fn make_iter(
     Ok(iterator.value(rt))
 }
 
+/// A fresh exhausted `range_iterator` (current 0, step 1, nothing remaining): what a trace's
+/// virtual range iterator is materialised from, its stores then setting the current value
+/// and the remaining count.
+pub fn exhausted_iter(rt: &mut Rt) -> PyResult<Value> {
+    let ty = rt.ty(BuiltinType::RangeIterator);
+    make_iter(rt, ty, ZERO, ONE, ZERO)
+}
+
 /// `iter(range(start, stop, step))` of immediate ints with a nonzero step, made without the
 /// range: the `range_iterator` (`None` for any other parts, nothing allocated).
 pub fn iter_small(rt: &mut Rt, start: Value, stop: Value, step: Value) -> Option<PyResult<Value>> {
