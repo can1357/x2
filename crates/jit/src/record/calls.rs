@@ -74,7 +74,8 @@ enum Leaf {
 
 /// `CALL`/`CALL_KW A, B, C`: callee `R[B-2]`, arguments `R[B..B+C]`. An exact Python
 /// function (or a bound method of one) is inlined, its arguments bound at recording
-/// ([`inline_python`], [`bound_call`], [`inline_keywords`]); keyword calls are never leaves.
+/// ([`inline_python`], [`bound_call`], [`inline_keywords`]); opted-in native bodies also
+/// accept keyword calls.
 pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some(callee_slot) = insn.b.checked_sub(2) else {
         return generic::callg(rec, insn);
@@ -138,6 +139,10 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return bound_call(rec, callee_slot, method, insn.b, insn.c);
     }
     if insn.op != Op::CALL {
+        let names = rec.code().call_sites()[insn.x as usize].kwnames;
+        if trace_call(rec, insn, callee_slot, callee, insn.b..insn.b + insn.c, names)? {
+            return Ok(());
+        }
         return other_call(rec, insn, callee);
     }
     if let Some((class, init)) = class_plan(rec, insn, callee) {
@@ -241,6 +246,9 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         if native_method_leaf(runtime(rec), callee, receiver, rec, insn) {
             return native_method(rec, insn, callee_slot, callee);
+        }
+        if trace_call(rec, insn, callee_slot, callee, insn.b..insn.b + 1 + insn.c, Value::NONE)? {
+            return Ok(());
         }
         return other_call(rec, insn, callee);
     }
@@ -480,6 +488,50 @@ fn native_method(
     )?;
     rec.set(insn.a, result);
     Ok(())
+}
+
+/// Whether this native definition can be called without entering the interpreter.
+pub(super) fn has_trace_body(callee: Value) -> bool {
+    descr::native_def(callee).is_some_and(|def| def.trace.is_some())
+}
+
+/// Calls the definition's checked trace body, exiting before the bytecode on refusal.
+pub(super) fn trace_native(
+    rec: &mut Recorder,
+    callee: IrRef,
+    names: IrRef,
+    args: &[IrRef],
+) -> RecResult<IrRef> {
+    let missing = kval(rec, Value::MISSING)?;
+    let mut window = [missing; 3];
+    window[..args.len()].copy_from_slice(args);
+    let [a0, a1, a2] = window;
+    let result = helpers::call(rec, helpers::TRACE_NATIVE, &[callee, names, a0, a1, a2])?;
+    rec.guard(IrOp::NE, result, missing)?;
+    Ok(result)
+}
+
+fn trace_call(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+    slots: Range<usize>,
+    names: Value,
+) -> RecResult<bool> {
+    if slots.len() > 3 || !has_trace_body(callee) {
+        return Ok(false);
+    }
+    let callee = value_ref(rec, callee_slot)?;
+    let names = rec.constant(names)?;
+    let mut args = [IrRef::NONE; 3];
+    let count = slots.len();
+    for (arg, slot) in args.iter_mut().zip(slots) {
+        *arg = value_ref(rec, slot)?;
+    }
+    let result = trace_native(rec, callee, names, &args[..count])?;
+    rec.set(insn.a, result);
+    Ok(true)
 }
 
 /// The fast arity of `function` and the number of trailing defaults a positional call with
@@ -1529,6 +1581,9 @@ fn call_leaf(
         if let Some(function) = python_call_method(rt, callee) {
             return callable_instance(rec, insn, callee_slot, function, args);
         }
+        if trace_call(rec, insn, callee_slot, callee, args, Value::NONE)? {
+            return Ok(());
+        }
         return other_call(rec, insn, callee);
     };
     let callee_ref = value_ref(rec, callee_slot)?;
@@ -1643,7 +1698,10 @@ const fn is_number(value: Value) -> bool {
 /// the IR with the builtin's exact result (no exception, no other path).
 fn accepts(rt: &Rt, leaf: Leaf, args: &[Value], count: usize) -> bool {
     match (leaf, args) {
-        (Leaf::Len, [x]) => matches!(x.kind(), Kind::List | Kind::Tuple | Kind::Dict | Kind::Str),
+        (Leaf::Len, [x]) => {
+            matches!(x.kind(), Kind::List | Kind::Tuple | Kind::Dict | Kind::Str)
+                || access::dict_slot(rt, *x, Slot::Len).is_some()
+        }
         (Leaf::Iter, [x]) => {
             matches!(x.kind(), Kind::List | Kind::Tuple | Kind::Str | Kind::Dict)
                 || rt.is_exact(*x, BuiltinType::Range)
@@ -1829,7 +1887,13 @@ fn emit_leaf(
     let first = args.start;
     match leaf {
         Leaf::Len => {
-            let x = rec.get(first)?;
+            let x = if values[0].kind() == Kind::Obj {
+                let dict = access::dict_slot(runtime(rec), values[0], Slot::Len)
+                    .ok_or(Abort("len without a matching dict slot"))?;
+                access::guard_dict(rec, first, dict)?
+            } else {
+                rec.get(first)?
+            };
             let base = rec.ir().ty(x).base();
             if base == IrType::STR
                 && let Some(text) = super::join::known_text(rec, x)

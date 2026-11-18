@@ -54,6 +54,9 @@ pub fn len(rt: &mut Rt, obj: Value) -> PyResult<usize> {
     if let Some(map) = Gc::<Dict>::exact(obj) {
         return Ok(dict::len(map));
     }
+    if let Some(map) = dict::base_slot(rt, obj, Slot::Len) {
+        return Ok(dict::len(map));
+    }
     let Some(method) = rt.type_of(obj).slot(Slot::Len) else {
         return Err(rt.raise(
             Exc::TypeError,
@@ -403,6 +406,9 @@ pub fn getitem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
     if let Some(text) = Gc::<Str>::exact(obj) {
         return string::getitem(rt, text, key);
     }
+    if let Some(map) = dict::base_slot(rt, obj, Slot::GetItem) {
+        return dict::getitem(rt, map, key);
+    }
     if let Some(method) = rt.type_of(obj).slot(Slot::GetItem) {
         return call_method_value(rt, method, obj, &[key], Value::NONE);
     }
@@ -438,6 +444,9 @@ pub fn setitem(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<()
         return list::setitem(rt, items, key, value);
     }
     if let Some(map) = Gc::<Dict>::exact(obj) {
+        return dict::setitem(rt, map, key, value);
+    }
+    if let Some(map) = dict::base_slot(rt, obj, Slot::SetItem) {
         return dict::setitem(rt, map, key, value);
     }
     let ty = rt.type_of(obj);
@@ -515,6 +524,9 @@ pub fn contains(rt: &mut Rt, container: Value, item: Value) -> PyResult<bool> {
     }
     if let Some(found) = set::contains_exact(rt, container, item) {
         return found;
+    }
+    if let Some(map) = dict::base_slot(rt, container, Slot::Contains) {
+        return dict::contains(rt, map, item);
     }
     let ty = rt.type_of(container);
     if let Some(method) = ty.slot(Slot::Contains) {

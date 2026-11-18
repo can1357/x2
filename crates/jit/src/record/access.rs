@@ -121,6 +121,25 @@ pub(super) fn heap_ref(rec: &mut Recorder, slot: usize) -> RecResult<Option<IrRe
     Ok(rec.ir().ty(r).is_heap().then_some(r))
 }
 
+/// Dict storage with the base slot, for a receiver whose type is guardable.
+pub(super) fn dict_slot(rt: &Rt, value: Value, slot: Slot) -> Option<Gc<Dict>> {
+    Gc::<Dict>::exact(value)
+        .or_else(|| dict::base_slot(rt, value, slot).filter(|dict| dict.ty().version.get() != 0))
+}
+
+/// Guards a dict subclass's slot by its version; the exact dict tag already proves it.
+pub(super) fn guard_dict(
+    rec: &mut Recorder,
+    slot: usize,
+    dict: Gc<Dict>,
+) -> RecResult<IrRef> {
+    let receiver = rec.get(slot)?;
+    if rec.value(slot).kind() != Kind::Dict {
+        guard_type_version(rec, receiver, dict.ty().version.get())?;
+    }
+    Ok(receiver)
+}
+
 /// The current frame's function: the `KOBJ` of an inlined frame's (whose identity the call
 /// guarded), or the loop frame's function word as a `func` (`XLOAD [BASE - 16]`).
 pub(super) fn frame_function_ref(rec: &mut Recorder) -> RecResult<IrRef> {
@@ -1253,24 +1272,21 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let key = key_operand(rec, insn, key, constant)?;
         return rec.push_above_frame(getter, &[receiver, key], AboveResult::Write(insn.a));
     }
-    let dict_hit = Gc::<Dict>::exact(object).is_some_and(|dict| {
-        dict::lookup_fast(runtime(rec), dict, key)
-            .flatten()
-            .is_some()
-    });
-    if !dict_hit {
+    let rt = runtime(rec);
+    let Some(dict) = dict_slot(rt, object, Slot::GetItem)
+        .filter(|&dict| dict::lookup_fast(rt, dict, key).flatten().is_some())
+    else {
         return generic::callg(rec, insn);
-    }
-    let receiver = rec.get(insn.b)?;
-    if let Some(dict) = Gc::<Dict>::exact(object)
-        && let Some((at, _, _)) = first_probe(
-            rec,
-            dict,
-            receiver,
-            key,
-            (!constant).then_some(insn.c),
-            false,
-        )?
+    };
+    let receiver = guard_dict(rec, insn.b, dict)?;
+    if let Some((at, _, _)) = first_probe(
+        rec,
+        dict,
+        receiver,
+        key,
+        (!constant).then_some(insn.c),
+        false,
+    )?
     {
         let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
         rec.set(insn.a, value);
@@ -1284,8 +1300,8 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
-/// The traced value address, physical entry index and recorded value of `key` in the exact
-/// dict `dict` (typed ref `receiver`, key from `slot` or constant when absent), when
+/// The traced value address, physical entry index and recorded value of `key` in the table
+/// `dict` (guarded ref `receiver`, key from `slot` or constant when absent), when
 /// the first slot of its probe sequence holds it at recording and the key is an immediate
 /// int or an exact str with a cached hash (jit-ir.md §3.6): the key's hash (`NE -1`), the
 /// dict's mode (entry width, not watched), its index width (`dict.slots` bounds), the bucket
@@ -1415,8 +1431,7 @@ fn item_barrier(rec: &mut Recorder, owner: IrRef, index: IrRef, value: IrRef) ->
 }
 
 /// `SET_ITEM`/`SET_ITEM_K`: an exact list at an immediate int in range (`ASTORE` + `ABAR`),
-/// or an exact dict whose key needs no Python (`dict_set` + `ERRCHK` + `MISSING` guard); the
-/// rest through `CALLG`.
+/// a receiver with the base dict slot, or a native slot with a non-reentrant trace body.
 pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let object = rec.value(insn.b);
     let Some((key, constant)) = item_key(rec, insn) else {
@@ -1440,17 +1455,30 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let value = value_ref(rec, insn.a)?;
         return rec.push_above_frame(setter, &[receiver, key, value], AboveResult::Discard);
     }
-    let dict_hit = Gc::<Dict>::exact(object)
-        .is_some_and(|dict| dict::lookup_fast(runtime(rec), dict, key).is_some());
-    if !dict_hit {
+    let rt = runtime(rec);
+    let Some(dict) = dict_slot(rt, object, Slot::SetItem)
+        .filter(|&dict| dict::lookup_fast(rt, dict, key).is_some())
+    else {
+        let ty = rt.type_of(object);
+        if ty.version.get() != 0
+            && let Some(setter) = ty.slot(Slot::SetItem)
+            && calls::has_trace_body(setter)
+            && let Some(receiver) = heap_ref(rec, insn.b)?
+        {
+            guard_type_version(rec, receiver, ty.version.get())?;
+            let setter = rec.kobj(setter)?;
+            let key = key_operand(rec, insn, key, constant)?;
+            let value = value_ref(rec, insn.a)?;
+            calls::trace_native(rec, setter, IrRef::NONE, &[receiver, key, value])?;
+            return Ok(());
+        }
         return generic::callg(rec, insn);
-    }
-    let receiver = rec.get(insn.b)?;
+    };
+    let receiver = guard_dict(rec, insn.b, dict)?;
     let value = value_ref(rec, insn.a)?;
     // Both a generic boxed value and the generic heap-object tag can hold a lazy import.
     let plain = !matches!(rec.ir().ty(value).base(), IrType::VAL | IrType::OBJ);
     if plain
-        && let Some(dict) = Gc::<Dict>::exact(object)
         && let Some((at, entry, previous)) = first_probe(
             rec,
             dict,

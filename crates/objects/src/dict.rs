@@ -31,6 +31,14 @@ pub use frozen::{FrozenDict, frozen_from_dict, frozen_storage, storage};
 use index::width as index_width;
 pub use views::new_view;
 
+/// The dict storage of a receiver whose active slot is the original dict implementation.
+#[inline]
+pub fn base_slot(rt: &Rt, value: Value, slot: Slot) -> Option<Gc<Dict>> {
+    let mapping = Gc::<Dict>::downcast(value)?;
+    let base = rt.ty(BuiltinType::Dict).slot(slot)?;
+    (mapping.ty().slot(slot) == Some(base)).then_some(mapping)
+}
+
 const EMPTY: usize = usize::MAX;
 const DUMMY: usize = usize::MAX - 1;
 
@@ -753,6 +761,24 @@ pub fn move_ordered_key(rt: &mut Rt, dict: Gc<Dict>, key: Value, last: bool) -> 
     move_known_hash(rt, dict, key, hash, last)?.ok_or_else(|| rt.raise(Exc::KeyError, key))
 }
 
+/// Like [`move_ordered_key`], but declines a miss or a probe that would call Python.
+pub fn move_ordered_key_fast(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    key: Value,
+    last: bool,
+) -> Option<PyResult<bool>> {
+    let end = end_index(dict, last)?;
+    if dict.entry_unhashed(end).key == key {
+        return Some(Ok(false));
+    }
+    let hash = fast_key_hash(rt, key)?;
+    let Location::Found { slot, entry } = locate_fast(rt, dict, key, hash)? else {
+        return None;
+    };
+    Some(move_entry(rt, dict, slot, entry, last))
+}
+
 fn move_known_hash(
     rt: &mut Rt,
     dict: Gc<Dict>,
@@ -763,8 +789,12 @@ fn move_known_hash(
     let Location::Found { slot, entry } = locate(rt, dict, key, hash)? else {
         return Ok(None);
     };
+    move_entry(rt, dict, slot, entry, last).map(Some)
+}
+
+fn move_entry(rt: &mut Rt, dict: Gc<Dict>, slot: usize, entry: usize, last: bool) -> PyResult<bool> {
     if end_index(dict, last) == Some(entry) {
-        return Ok(Some(false));
+        return Ok(false);
     }
 
     // Repoint the *same* hash bucket at an unused entry beyond the live range. Neither
@@ -804,7 +834,7 @@ fn move_known_hash(
         let slots = growth_slots(rt, dict.used.get())?;
         rebuild_ordered(rt, dict, slots, kind, Some((entry, last)))?;
     }
-    Ok(Some(true))
+    Ok(true)
 }
 
 /// `OrderedDict.popitem`'s endpoint pair. Use its stored hash (never call `__hash__`
@@ -834,11 +864,49 @@ pub fn pop_ordered_end(
             last && index == entry && epoch == dict.mutations.get(),
         )
     };
+    let removed = remove_ordered_entry(rt, dict, slot, entry, truncate);
+    Ok(Some((endpoint.key, removed.value)))
+}
+
+/// Removes an OrderedDict endpoint only when the probe and deletion cannot call Python.
+pub fn pop_ordered_end_fast(rt: &mut Rt, dict: Gc<Dict>, last: bool) -> Option<(Value, Value)> {
+    if watchers(dict) != 0 {
+        return None;
+    }
+    let index = end_index(dict, last)?;
+    let endpoint = dict.entry(rt, index);
+    let first = Probe::new(endpoint.hash, dict.slots.get()).slot;
+    let slot = if dict.bucket(first) == index {
+        first
+    } else {
+        if !is_fast_key(endpoint.key) {
+            return None;
+        }
+        let Location::Found { slot, entry } = locate_fast(rt, dict, endpoint.key, endpoint.hash)?
+        else {
+            return None;
+        };
+        if entry != index {
+            return None;
+        }
+        slot
+    };
+    let removed = remove_ordered_entry(rt, dict, slot, index, last);
+    Some((removed.key, removed.value))
+}
+
+fn remove_ordered_entry(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    slot: usize,
+    entry: usize,
+    truncate: bool,
+) -> Entry {
     let removed = remove_at(rt, dict, slot, entry);
     if truncate {
         dict.entries_len.set(entry);
     }
-    Ok(Some((endpoint.key, removed.value)))
+    removed
 }
 
 /// Returns the next live entry at `cursor`, without hashing, callbacks, or allocation.

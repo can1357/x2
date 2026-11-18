@@ -1019,7 +1019,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 3 `FLT_MOD` | `flt_mod` | `(th, a: f64, b: f64)` | flt | pure | `b != 0.0` guarded first |
 | 4 `FLT_POW` | `flt_pow` | `(th, a: f64, b: f64)` | val | ALLOC RAISE | result `UNBOX`ed to flt with a guard (complex exits) |
 | 5 `SIN`, 6 `COS` | `sin`, `cos` | the C library's `(x: f64)` | flt | pure | `abs(x) < inf` guarded first |
-| 7 `DICT_GET` | `dict_get` | `(th, dict, key)` | val | LOAD | value or `MISSING` (absent, or the key needs Python): `NE MISSING` guard |
+| 7 `DICT_GET` | `dict_get` | `(th, dict, key)` | val | LOAD | value or `MISSING` (absent, or the key needs Python); a subclass must retain the dict slot behind a type-version guard |
 | 8 `DICT_SET` | `dict_set` | `(th, dict, key, value)` | val | ALLOC RAISE STORE | `None`, `MISSING` (needs Python, nothing stored) or `ERR` |
 | 9 `RANGE_NEW` | `range_new` | `(th, start, stop, step)` | val | ALLOC | three ints (guarded); `MISSING` with nothing pending on failure, guarded `NE MISSING` on the snapshot before the instruction (its exit re-executes it and the interpreter raises), so it is allowed in generator bodies |
 | 10 `NUM_BINARY` | `num_binary` | `(th, a, b, op: u32 = BinOp as u8)` | val | ALLOC RAISE | exact numbers (guarded): never Python |
@@ -1122,8 +1122,10 @@ their `dict.keys_version`, then `XLOAD KPTR(value slot) VALUE`; `LOAD_ATTR_DICT`
 `LOAD_METHOD_FUNC` (no shadow check) are `KOBJ cached` behind the type version (a class
 receiver adds its own `type.version`); `_MODULE` forms guard the module's identity and its
 namespace's keys version; `_POLY` uses the entry whose version is the receiver's; list/tuple
-items, `UNPACK`, cells, range and sequence iteration as in §3.5; exact-dict items through
-`DICT_GET`/`DICT_SET`; the call whitelist (`len`, `abs`, `min`/`max` of two ints or two
+items, `UNPACK`, cells, range and sequence iteration as in §3.5; dict items through
+`DICT_GET`/`DICT_SET` (subclasses must retain the corresponding dict slot). A subscription
+miss replays the lookup so `__missing__` can run.
+The call whitelist (`len`, `abs`, `min`/`max` of two ints or two
 floats, `isinstance` true by the MRO for a class whose metaclass is `type`, `math.sqrt/sin/
 cos/floor`, `range(...)`, `list.append`) behind a callee identity guard. A Python callee aborts
 the recording only when the binder must handle the call (keyword-only or variadic parameters,

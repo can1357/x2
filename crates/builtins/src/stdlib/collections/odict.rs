@@ -235,10 +235,32 @@ fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         before = dict::len(storage);
         dict::setitem_known_hash(rt, storage, args[0], args[1], hash)?;
     }
+    finish_set(rt, storage, before);
+    Ok(Value::NONE)
+}
+
+fn trace_setitem(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[key, value] = args else {
+        return None;
+    };
+    if !names.is_none() {
+        return None;
+    }
+    let storage = table(this);
+    if dict::watchers(storage) != 0 {
+        return None;
+    }
+    let before = dict::len(storage);
+    Some(dict::set_fast(rt, storage, key, value)?.map(|()| {
+        finish_set(rt, storage, before);
+        Value::NONE
+    }))
+}
+
+fn finish_set(rt: &Rt, storage: Gc<dict::Dict>, before: usize) {
     if dict::len(storage) != before {
         bump(rt, storage);
     }
-    Ok(Value::NONE)
 }
 
 /// `PyODict_DelItem`: `KeyError` for a missing key.
@@ -387,6 +409,20 @@ fn popitem(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<V
     let Some((key, value)) = dict::pop_ordered_end(rt, storage, last)? else {
         return Err(rt.raise(Exc::KeyError, "dictionary is empty"));
     };
+    finish_pop(rt, storage, key, value)
+}
+
+fn trace_popitem(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let [last] = match clinic::bind(rt, &POPITEM, args, names) {
+        Ok(args) => args,
+        Err(err) => return Some(Err(err)),
+    };
+    let storage = table(this);
+    let (key, value) = dict::pop_ordered_end_fast(rt, storage, trace_last(last)?)?;
+    Some(finish_pop(rt, storage, key, value))
+}
+
+fn finish_pop(rt: &mut Rt, storage: Gc<dict::Dict>, key: Value, value: Value) -> PyResult<Value> {
     bump(rt, storage);
     tuple::from_slice(rt, &[key, value])
 }
@@ -406,10 +442,39 @@ fn move_to_end(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
     let [key, last] = clinic::bind(rt, &MOVE_TO_END, args, names)?;
     let last = clinic::flag(rt, last, true)?;
     let storage = table(this);
-    if dict::move_ordered_key(rt, storage, key, last)? {
+    let moved = dict::move_ordered_key(rt, storage, key, last)?;
+    Ok(finish_move(rt, storage, moved))
+}
+
+fn trace_move_to_end(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    let [key, last] = match clinic::bind(rt, &MOVE_TO_END, args, names) {
+        Ok(args) => args,
+        Err(err) => return Some(Err(err)),
+    };
+    let storage = table(this);
+    Some(dict::move_ordered_key_fast(rt, storage, key, trace_last(last)?)?.map(|moved| {
+        finish_move(rt, storage, moved)
+    }))
+}
+
+fn trace_last(last: Value) -> Option<bool> {
+    match last {
+        Value::MISSING | Value::TRUE => Some(true),
+        Value::FALSE => Some(false),
+        _ => None,
+    }
+}
+
+fn finish_move(rt: &Rt, storage: Gc<dict::Dict>, moved: bool) -> Value {
+    if moved {
         bump(rt, storage);
     }
-    Ok(Value::NONE)
+    Value::NONE
 }
 
 fn clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -728,7 +793,8 @@ static METHODS: &[MethodDef] = &[
             max: 2,
             f: setitem,
         },
-    ),
+    )
+    .with_trace(trace_setitem),
     MethodDef::method("__delitem__", NativeFn::OneArg(delitem)),
     MethodDef::method("__iter__", NativeFn::NoArgs(iterate)),
     MethodDef::method("__repr__", NativeFn::NoArgs(represent)),
@@ -756,7 +822,7 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("pop", NativeFn::Keywords(pop)).with_doc(
         "pop($self, /, key, default=<unrepresentable>)\n--\n\nod.pop(key[,default]) -> v, remove specified key and return the corresponding value.\n\nIf the key is not found, return the default if given; otherwise,\nraise a KeyError.",
     ),
-    MethodDef::method("popitem", NativeFn::Keywords(popitem)).with_doc(
+    MethodDef::method("popitem", NativeFn::Keywords(popitem)).with_trace(trace_popitem).with_doc(
         "popitem($self, /, last=True)\n--\n\nRemove and return a (key, value) pair from the dictionary.\n\nPairs are returned in LIFO order if last is true or FIFO order if\nfalse.",
     ),
     MethodDef::method("keys", NativeFn::NoArgs(keys)),
@@ -770,7 +836,7 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("__reversed__", NativeFn::NoArgs(reversed)).with_doc(
         "__reversed__($self, /)\n--\n\nod.__reversed__() <==> reversed(od)",
     ),
-    MethodDef::method("move_to_end", NativeFn::Keywords(move_to_end)).with_doc(
+    MethodDef::method("move_to_end", NativeFn::Keywords(move_to_end)).with_trace(trace_move_to_end).with_doc(
         "move_to_end($self, /, key, last=True)\n--\n\nMove an existing element to the end (or beginning if last is false).\n\nRaise KeyError if the element does not exist.",
     ),
 ];

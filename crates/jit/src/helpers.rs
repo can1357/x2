@@ -14,6 +14,7 @@ use std::sync::LazyLock;
 
 use abi::{GcHeader, Kind, Thread, Value};
 use objects::compare::RichOp;
+use objects::descr::{self, NativeEntry};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
@@ -414,6 +415,8 @@ pub const RANGE_ITER: CallId = CallId(94);
 /// key is one (`dict`). The new object, or `MISSING` with nothing pending (other items,
 /// `MemoryError`): the trace exits and the interpreter runs the expression again.
 pub const CONSUMER_BUILD: CallId = CallId(95);
+/// A native definition's non-reentrant implementation, or `MISSING` before any effect.
+pub const TRACE_NATIVE: CallId = CallId(96);
 /// The C library's `pow` (what `float.__pow__` computes for a positive finite base and a
 /// finite exponent; the trace guards both and that the result is finite).
 pub const POW: CallId = CallId(89);
@@ -488,7 +491,7 @@ unsafe extern "C" {
 }
 
 /// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 96]> = LazyLock::new(|| {
+static TABLE: LazyLock<[CallInfo; 97]> = LazyLock::new(|| {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -1173,6 +1176,13 @@ static TABLE: LazyLock<[CallInfo; 96]> = LazyLock::new(|| {
             IrType::VAL,
             Effects::ALLOC,
         ),
+        entry(
+            "trace_native",
+            trace_native as *const () as usize,
+            &[TH, VL, VL, VL, VL, VL],
+            IrType::VAL,
+            ALLOC_RAISE_STORE,
+        ),
     ]
 });
 
@@ -1296,7 +1306,7 @@ unsafe extern "C" fn flt_pow(th: *mut Thread, a: f64, b: f64) -> u64 {
 unsafe extern "C" fn dict_get(th: *mut Thread, dict: Value, key: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    Gc::<Dict>::exact(dict)
+    Gc::<Dict>::downcast(dict)
         .and_then(|dict| dict::lookup_fast(rt, dict, key).flatten())
         .unwrap_or(Value::MISSING)
         .to_bits()
@@ -1745,6 +1755,40 @@ unsafe extern "C" fn native_method(
         &args[..=count],
         Value::NONE,
     ))
+}
+
+/// [`TRACE_NATIVE`].
+///
+/// # Safety
+/// `th` is the running thread with its trace state published; the values are live.
+unsafe extern "C" fn trace_native(
+    th: *mut Thread,
+    callee: Value,
+    names: Value,
+    a0: Value,
+    a1: Value,
+    a2: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let args = [a0, a1, a2];
+    let count = args.iter().position(|arg| arg.is_missing()).unwrap_or(args.len());
+    let args = &args[..count];
+    let keywords = Gc::<Tuple>::exact(names).map_or(0, tuple::len);
+    let result = match descr::native_entry(callee) {
+        Some(NativeEntry::Bound { def, bound }) if count >= keywords => {
+            def.trace.and_then(|call| call(rt, bound, args, names))
+        }
+        Some(NativeEntry::Unbound { def, owner }) if count > keywords => {
+            def.trace.and_then(|call| {
+                descr::receiver_fits(rt.type_of(args[0]), owner)
+                    .then(|| call(rt, args[0], &args[1..], names))
+                    .flatten()
+            })
+        }
+        _ => None,
+    };
+    result.map_or(Value::MISSING.to_bits(), to_abi)
 }
 
 /// The normalised `[lo, lo + count)` range `seq[start:stop]` selects (step 1) of a
@@ -2455,9 +2499,9 @@ unsafe extern "C" fn new_builtin(
 /// # Safety
 /// `th` is the running thread with the trace's state published; the values are live.
 unsafe extern "C" fn dict_set(th: *mut Thread, dict: Value, key: Value, value: Value) -> u64 {
-    // SAFETY: caller contract.
+    // SAFETY: caller contract. The recorder guards the dict implementation of __setitem__.
     let rt = unsafe { runtime(th) };
-    let Some(dict) = Gc::<Dict>::exact(dict) else {
+    let Some(dict) = Gc::<Dict>::downcast(dict).filter(|&dict| dict::watchers(dict) == 0) else {
         return Value::MISSING.to_bits();
     };
     match dict::set_fast(rt, dict, key, value) {
@@ -2784,11 +2828,13 @@ unsafe extern "C" fn contains(th: *mut Thread, item: Value, container: Value) ->
 
 /// `item in container` when no Python can run to decide it, else `None`.
 ///
-/// An exact dict, set or frozenset probed without Python, or an exact list or tuple whose
+/// A dict with the original contains slot, an exact set or frozenset probed without Python, or a list or tuple whose
 /// items are each identical to `item` or compare to it as builtin scalars (int, float, exact
 /// str, `None`).
 pub fn contains_leaf(rt: &Rt, item: Value, container: Value) -> Option<bool> {
-    if let Some(mapping) = Gc::<Dict>::exact(container) {
+    if let Some(mapping) = Gc::<Dict>::exact(container)
+        .or_else(|| dict::base_slot(rt, container, objects::Slot::Contains))
+    {
         return dict::lookup_fast(rt, mapping, item).map(|found| found.is_some());
     }
     if let Some(found) = set::lookup_fast(rt, container, item) {
@@ -3258,6 +3304,7 @@ mod tests {
             (AWAIT_READY, "await_ready"),
             (RANGE_ITER, "range_iter"),
             (CONSUMER_BUILD, "consumer_build"),
+            (TRACE_NATIVE, "trace_native"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");
         for (id, name) in names {

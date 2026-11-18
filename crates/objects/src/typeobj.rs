@@ -498,6 +498,10 @@ pub type SetterFn = fn(&mut Rt, Value, Option<Value>) -> PyResult<()>;
 /// arguments of [`NativeFn::Keywords`].
 pub type ForeignFn = fn(&mut Rt, &'static MethodDef, Value, &[Value], Value) -> PyResult<Value>;
 
+/// A native call which neither runs Python nor inspects the Python frame. Returns `None`
+/// before any observable effect if the arguments require the interpreter.
+pub type TraceFn = fn(&mut Rt, Value, &[Value], Value) -> Option<PyResult<Value>>;
+
 /// A shared attribute reader ([`MethodKind::ForeignGetSet`]): `getter(definition, self)`.
 pub type ForeignGetterFn = fn(&mut Rt, &'static MethodDef, Value) -> PyResult<Value>;
 
@@ -554,6 +558,8 @@ pub struct MethodDef {
     pub member: bool,
     /// The interpreter may answer calls of this builtin inline ([`Intrinsic`]).
     pub intrinsic: Option<Intrinsic>,
+    /// A non-reentrant implementation for calls from compiled traces.
+    pub trace: Option<TraceFn>,
     /// Data for shared bodies ([`NativeFn::Foreign`], [`MethodKind::ForeignGetSet`]): the
     /// address of the C definition they run; 0 for every other definition.
     pub data: usize,
@@ -581,6 +587,7 @@ impl MethodDef {
             method_descriptor: false,
             member: false,
             intrinsic: None,
+            trace: None,
             data: 0,
         }
     }
@@ -643,6 +650,12 @@ impl MethodDef {
     /// Marks a builtin the interpreter may answer inline ([`Intrinsic`]).
     pub const fn as_intrinsic(mut self, intrinsic: Intrinsic) -> Self {
         self.intrinsic = Some(intrinsic);
+        self
+    }
+
+    /// Supplies the implementation to use when calling this native from a trace.
+    pub const fn with_trace(mut self, trace: TraceFn) -> Self {
+        self.trace = Some(trace);
         self
     }
 
