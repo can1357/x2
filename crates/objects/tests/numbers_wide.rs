@@ -126,6 +126,97 @@ fn inline_wide_ints_agree_with_arbitrary_precision_at_every_boundary() {
 }
 
 #[test]
+fn bigint_floor_division_resolves_near_multiples_in_the_low_limb() {
+    let mut runtime = support::Runtime::new();
+    let d: Integer = (Integer::ONE << 223_usize) + (Integer::ONE << 74_usize) + 17_u32;
+    for q in [1, (1_u64 << 35) + 3] {
+        for offset in [-1_i32, 0, 1] {
+            let a = &d * q + offset;
+            for (sx, sy) in [(1_i32, 1_i32), (1, -1), (-1, 1), (-1, -1)] {
+                let x = &a * sx;
+                let y = &d * sy;
+                let mut want_q = Integer::from(q) * (sx * sy);
+                if offset * sx * sy < 0 {
+                    want_q -= 1_u32;
+                }
+                let want_r = &x - &y * &want_q;
+                let result = int::from_big(&mut runtime, x);
+                let left = runtime.ok(result);
+                let result = int::from_big(&mut runtime, y);
+                let right = runtime.ok(result);
+                for (op, want) in [(BinOp::FloorDiv, want_q), (BinOp::Mod, want_r)] {
+                    let result = numeric::binary(&mut runtime, op, left, right);
+                    assert_eq!(
+                        int::to_big(runtime.ok(result)),
+                        want,
+                        "{q} {offset} {sx} {sy} {op:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn run_binary(rt: &mut support::Runtime, op: BinOp, x: Integer, y: Integer) -> Integer {
+    let result = int::from_big(rt, x);
+    let left = rt.ok(result);
+    let result = int::from_big(rt, y);
+    let right = rt.ok(result);
+    let result = numeric::binary(rt, op, left, right);
+    int::to_big(rt.ok(result))
+}
+
+#[test]
+fn near_radix_remainders_fold_carries_and_preserve_divisor_sign() {
+    let mut rt = support::Runtime::new();
+    for (k, c) in [(2, u64::MAX), (3, 1), (7, (1 << 54) + 19), (16, 3)] {
+        let radix = Integer::ONE << (64_usize * k);
+        let m = &radix - c;
+        let square = &m * &m;
+        for a in [
+            &m - 1_u32,
+            m.clone(),
+            &m + 1_u32,
+            &square - 1_u32,
+            square,
+            (&radix - 1_u32).pow(3),
+            radix.pow(2) + 1_u32,
+        ] {
+            for sx in [1_i32, -1] {
+                for sy in [1_i32, -1] {
+                    let (x, y) = (&a * sx, &m * sy);
+                    let expected = numeric::floor_divmod(&x, &y).1;
+                    assert_eq!(run_binary(&mut rt, BinOp::Mod, x, y), expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_powers_promote_without_changing_sign_or_special_bases() {
+    let mut rt = support::Runtime::new();
+    for base in [Integer::from(-7), -((Integer::ONE << 137_usize) + 11_u32)] {
+        for exponent in [0_u32, 1, 2, 3, 96, 127, 512, 513] {
+            assert_eq!(
+                run_binary(&mut rt, BinOp::Pow, base.clone(), exponent.into()),
+                base.pow(exponent)
+            );
+        }
+    }
+    for base in [0_i32, 1, -1] {
+        for parity in [0_u32, 1] {
+            let exponent = (Integer::ONE << 33_usize) + parity;
+            let expected = if base == -1 && parity == 0 { 1 } else { base };
+            assert_eq!(
+                run_binary(&mut rt, BinOp::Pow, base.into(), exponent),
+                Integer::from(expected)
+            );
+        }
+    }
+}
+
+#[test]
 fn inline_wide_ints_convert_hash_and_negate_like_arbitrary_ones() {
     let mut runtime = support::Runtime::new();
     for text in TEXTS {

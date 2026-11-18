@@ -371,8 +371,7 @@ fn getnewargs(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn sizeof(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let inline = typeops::allocation_size(rt, this);
     let external = Gc::<BigInt>::downcast(this)
-        .filter(|value| value.boxed().is_some())
-        .map_or(0, |value| value.high.get());
+        .map_or(0, |value| value.wide().map_or(0, super::digit_bytes));
     from_i128(rt, inline as i128 + external as i128)
 }
 

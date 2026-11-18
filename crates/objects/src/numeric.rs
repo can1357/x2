@@ -3,7 +3,8 @@
 use core::cmp::Ordering;
 
 use abi::Value;
-use num_bigint::{BigInt as Integer, Sign};
+use num_bigint::{BigInt as Integer, BigUint, Sign};
+use num_integer::Integer as _;
 
 use crate::compare::RichOp;
 use crate::error::{Exc, PyResult, Raised};
@@ -78,7 +79,14 @@ pub fn binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
                 return Ok(Value::from_f64(x as f64 / y as f64));
             }
             BinOp::Pow if y < 0 => return float::binary(rt, BinOp::Pow, x as f64, y as f64),
-            BinOp::Pow => return power_value(rt, a, y as u64),
+            BinOp::Pow => {
+                if let Ok(power) = u32::try_from(y)
+                    && let Some(value) = i128::from(x).checked_pow(power)
+                {
+                    return int::from_i128(rt, value);
+                }
+                return word_power(rt, x, y as u64);
+            }
             BinOp::LShift if (0..=80).contains(&y) => {
                 return int::from_i128(rt, i128::from(x) << y as u32);
             }
@@ -111,7 +119,23 @@ pub fn binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
     if op == BinOp::MatMul {
         return Err(unsupported(rt, op, a, b));
     }
-    int::with_big(a, |x| int::with_big(b, |y| integer_binary(rt, op, x, y)))
+    if op == BinOp::Mul {
+        let pair = if a.is_int_or_bool() {
+            Some((a.as_int(), b))
+        } else if b.is_int_or_bool() {
+            Some((b.as_int(), a))
+        } else {
+            None
+        };
+        if let Some((scalar, other)) = pair {
+            return match scalar {
+                0 => int::from_i64(rt, 0),
+                1 => int::to_exact(rt, other),
+                _ => int::with_big(other, |x| int::from_big(rt, x * scalar)),
+            };
+        }
+    }
+    int::with_big(a, |x| int::with_big(b, |y| integer_binary(rt, op, a, x, y)))
 }
 
 /// `x op y` for `i128` operands when machine words compute it exactly; `None` sends
@@ -154,32 +178,13 @@ pub fn small_binary(rt: &mut Rt, op: BinOp, x: i128, y: i128) -> Option<PyResult
     Some(int::from_i128(rt, value))
 }
 
-fn power_value(rt: &mut Rt, base: Value, mut exponent: u64) -> PyResult<Value> {
-    let x = base.as_int();
-    if exponent == 0 {
-        return int::from_i64(rt, 1);
-    }
-    if x == 0 {
-        return int::from_i64(rt, 0);
-    }
-    if x == 1 || x == -1 {
-        return int::from_i64(rt, if x == -1 && exponent & 1 != 0 { -1 } else { 1 });
-    }
-    let mut result = int::from_i64(rt, 1)?;
-    let mut factor = int::to_exact(rt, base)?;
-    while exponent != 0 {
-        if exponent & 1 != 0 {
-            result = binary(rt, BinOp::Mul, result, factor)?;
-        }
-        exponent >>= 1;
-        if exponent != 0 {
-            factor = binary(rt, BinOp::Mul, factor, factor)?;
-        }
-    }
-    Ok(result)
-}
-
-fn integer_binary(rt: &mut Rt, op: BinOp, x: &Integer, y: &Integer) -> PyResult<Value> {
+fn integer_binary(
+    rt: &mut Rt,
+    op: BinOp,
+    left: Value,
+    x: &Integer,
+    y: &Integer,
+) -> PyResult<Value> {
     match op {
         BinOp::Add => int::from_big(rt, x + y),
         BinOp::Sub => int::from_big(rt, x - y),
@@ -192,11 +197,30 @@ fn integer_binary(rt: &mut Rt, op: BinOp, x: &Integer, y: &Integer) -> PyResult<
             if y.sign() == Sign::NoSign {
                 return Err(rt.raise(Exc::ZeroDivisionError, "division by zero"));
             }
-            let (q, r) = floor_divmod(x, y);
             match op {
-                BinOp::FloorDiv => int::from_big(rt, q),
-                BinOp::Mod => int::from_big(rt, r),
+                BinOp::FloorDiv => match short_floor_quotient(x, y) {
+                    Some(q) => int::from_i128(rt, q),
+                    None => int::from_big(rt, x.div_floor(y)),
+                },
+                BinOp::Mod => {
+                    if x.bits() <= y.bits() {
+                        match x.magnitude().cmp(y.magnitude()) {
+                            Ordering::Less if x.sign() == y.sign() || x.sign() == Sign::NoSign => {
+                                return int::to_exact(rt, left);
+                            }
+                            Ordering::Less => return int::from_big(rt, x + y),
+                            Ordering::Equal => return int::from_i64(rt, 0),
+                            // Equal bit lengths imply |x| < 2*|y|.
+                            Ordering::Greater => {
+                                let r = x.magnitude() - y.magnitude();
+                                return int::from_big(rt, signed_remainder(x, y, r));
+                            }
+                        }
+                    }
+                    int::from_big(rt, floor_mod(x, y))
+                }
                 _ => {
+                    let (q, r) = floor_divmod(x, y);
                     let q = int::from_big(rt, q)?;
                     let r = int::from_big(rt, r)?;
                     tuple::from_slice(rt, &[q, r])
@@ -336,12 +360,11 @@ pub fn pow_mod(rt: &mut Rt, a: Value, b: Value, m: Value) -> PyResult<Value> {
 
 fn inverse(rt: &mut Rt, value: &Integer, modulus: &Integer) -> PyResult<Integer> {
     let mut old_r = modulus.clone();
-    let mut r = floor_divmod(value, modulus).1;
+    let mut r = floor_mod(value, modulus);
     let mut old_t = Integer::from(0);
     let mut t = Integer::from(1);
     while r.sign() != Sign::NoSign {
-        let q = &old_r / &r;
-        let next_r = old_r - &q * &r;
+        let (q, next_r) = old_r.div_rem(&r);
         old_r = r;
         r = next_r;
         let next_t = old_t - q * &t;
@@ -354,7 +377,7 @@ fn inverse(rt: &mut Rt, value: &Integer, modulus: &Integer) -> PyResult<Integer>
             "base is not invertible for the given modulus",
         ));
     }
-    Ok(floor_divmod(&old_t, modulus).1)
+    Ok(floor_mod(&old_t, modulus))
 }
 
 fn power_integer(rt: &mut Rt, base: &Integer, exponent: &Integer) -> PyResult<Value> {
@@ -382,30 +405,117 @@ fn power_integer(rt: &mut Rt, base: &Integer, exponent: &Integer) -> PyResult<Va
     let Some(power) = int::integer_i64(exponent) else {
         return Err(rt.raise(Exc::OverflowError, "too many digits in integer"));
     };
-    let mut result = Integer::from(1);
-    let mut factor = base.clone();
-    let mut power = power as u64;
-    while power != 0 {
-        if power & 1 != 0 {
-            result *= &factor;
-        }
-        power >>= 1;
-        if power != 0 {
-            factor = &factor * &factor;
-        }
+    if let Ok(word) = i64::try_from(base) {
+        return word_power(rt, word, power as u64);
     }
-    int::from_big(rt, result)
+    // The backend's inherent pow accepts u32. Keep all intermediate digits there,
+    // not in Python heap objects. For larger exponents, peel only the excess bits.
+    fn pow(base: &Integer, exponent: u64) -> Integer {
+        if exponent == 2 {
+            return base * base;
+        }
+        if let Ok(exp) = u32::try_from(exponent) {
+            return base.pow(exp);
+        }
+        let half = pow(base, exponent >> 1);
+        let square = &half * &half;
+        if exponent & 1 == 0 { square } else { square * base }
+    }
+    int::from_big(rt, pow(base, power as u64))
 }
 
-/// Integer floor quotient and same-sign-as-divisor remainder.
-pub fn floor_divmod(a: &Integer, b: &Integer) -> (Integer, Integer) {
-    let mut q = a / b;
-    let mut r = a % b;
-    if r.sign() != Sign::NoSign && r.sign() != b.sign() {
-        q -= 1;
-        r += b;
+/// Square from the high exponent bit down so every non-square multiply uses the
+/// original machine-word base, not a second growing bigint.
+fn word_power(rt: &mut Rt, base: i64, exponent: u64) -> PyResult<Value> {
+    let Some(top) = exponent.checked_ilog2() else {
+        return int::from_i64(rt, 1);
+    };
+    let word = base.unsigned_abs();
+    let mut magnitude = BigUint::from(word);
+    if word > 1 {
+        for bit in (0..top).rev() {
+            magnitude = &magnitude * &magnitude;
+            if exponent & (1 << bit) != 0 {
+                magnitude *= word;
+            }
+        }
     }
-    (q, r)
+    let sign = if base < 0 && !exponent.is_multiple_of(2) {
+        Sign::Minus
+    } else {
+        Sign::Plus
+    };
+    int::from_big(rt, Integer::from_biguint(sign, magnitude))
+}
+
+/// Floor quotient when the magnitude quotient fits a word and its leading digits settle
+/// the comparison. Neither operand is copied, even when their low digits decide a tie.
+fn short_floor_quotient(a: &Integer, b: &Integer) -> Option<i128> {
+    let mut xs = a.iter_u32_digits().rev();
+    let mut ys = b.iter_u32_digits().rev();
+    let negative = a.sign() != b.sign() && a.sign() != Sign::NoSign;
+    let Some(extra) = xs.len().checked_sub(ys.len()) else {
+        return Some(-i128::from(negative));
+    };
+    if extra > 2 || ys.len() < 2 {
+        return None;
+    }
+
+    // A and D are prefixes at the same scale S: |a| = A*S + x, |b| = D*S + y
+    // with 0 <= x,y < S. Thus q = A/D is an upper bound: (q+1)*D >= A+1.
+    let d = u64::from(ys.next()?) << 32 | u64::from(ys.next()?);
+    let mut head = u128::from(xs.next()?);
+    for _ in 0..=extra {
+        head = head << 32 | u128::from(xs.next()?);
+    }
+    let q = u64::try_from(head / u128::from(d)).ok()?;
+    let mut delta = head - u128::from(q) * u128::from(d);
+    let (q, inexact) = loop {
+        // |a| - q*|b| = delta*S + x - q*y. Once delta >= q the difference
+        // is strictly positive (q == 0 also implies |a| > 0 on this path).
+        if delta >= u128::from(q) {
+            break (q, true);
+        }
+        let Some(y) = ys.next() else {
+            break (q, delta != 0);
+        };
+        let x = xs.next()?;
+        let next = (delta << 32 | u128::from(x)).checked_sub(u128::from(q) * u128::from(y));
+        let Some(next) = next else {
+            // A negative prefix proves |a| < q*|b|. If D >= q-1, the original
+            // A >= q*D >= (q-1)*(D+1) proves |a| > (q-1)*|b| as well.
+            if q - 1 > d {
+                return None;
+            }
+            break (q - 1, true);
+        };
+        delta = next;
+    };
+    let q = i128::from(q);
+    Some(if negative {
+        -q - i128::from(inexact)
+    } else {
+        q
+    })
+}
+
+/// Remainder only. Borrowed magnitude `%` also skips quotient allocation for small divisors.
+fn floor_mod(a: &Integer, b: &Integer) -> Integer {
+    let r = int::magnitude::near_radix_mod(a.magnitude(), b.magnitude())
+        .unwrap_or_else(|| a.magnitude() % b.magnitude());
+    signed_remainder(a, b, r)
+}
+
+fn signed_remainder(a: &Integer, b: &Integer, mut r: BigUint) -> Integer {
+    if a.sign() != b.sign() && r != BigUint::ZERO {
+        r = b.magnitude() - r;
+    }
+    Integer::from_biguint(b.sign(), r)
+}
+
+/// Integer floor quotient and same-sign-as-divisor remainder, from a single division.
+pub fn floor_divmod(a: &Integer, b: &Integer) -> (Integer, Integer) {
+    a.div_mod_floor(b)
 }
 
 /// Exact comparisons between ints, bools and floats, including NaN's unordered semantics.

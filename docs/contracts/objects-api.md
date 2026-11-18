@@ -987,6 +987,12 @@ package's §9 entry points exist with the stated semantics. Everyone also respec
   number dunder including reflected ones (returning `NotImplemented`); `__index__`, `__int__`,
   `__float__`, `__round__`, `__trunc__`, `__floor__`, `__ceil__`; `bit_length`; `int(x, base)`,
   `float(str)`; numeric hashing modulo `2**61-1`; exact mixed comparison; `int_max_str_digits`.
+- **Bigint storage and division:** above `i128`, the object tail owns the `num-bigint`
+  value; only its digit buffer is external. `//` can certify a short quotient from leading
+  limbs; large quotients use the backend divider. `%` can fold bounded products modulo
+  a word-aligned power of two minus a word. `divmod` obtains both signed results from one
+  division. Powers of word-sized bases square from the high exponent bit so the other
+  multiplications stay scalar.
 - **Entry points:** §9 WP2.
 - **Vector operations to register:** `bit_length`, `int` (`int(a)` via `call_type`), `float`,
   `int_parse` (`int(a, b)`), `round` (`round(a)` → `call_slot(Slot::Round)` or the `round`

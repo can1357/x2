@@ -118,6 +118,30 @@ fn constructor_protocol_precedence_and_stored_float_extraction() {
     assert_eq!(int::to_i64(runtime.ok(result)), Some(2));
 }
 
+#[test]
+fn wide_int_subclass_fields_follow_the_digit_owner_across_gc() {
+    let mut rt = support::Runtime::new();
+    let result = native_class(&mut rt, BuiltinType::Int, &SEVEN);
+    let cls = rt.ok(result);
+    let want = (num_bigint::BigInt::ONE << 401_usize) + 31_u32;
+    let result = int::from_big(&mut rt, want.clone());
+    let value = rt.ok(result);
+    let result = call::call(&mut rt, cls, &[value], Value::NONE);
+    let instance = rt.ok(result);
+    let result = string::from_str(&mut rt, "number");
+    let key = rt.ok(result);
+    let result = attribute::setattr(&mut rt, instance, key, value);
+    rt.ok(result);
+    support::with_roots(&mut rt, 2, |rt, roots| {
+        roots.copy_from_slice(&[instance, key]);
+        support::collect(rt);
+    });
+    rt.verify_heap();
+    let result = attribute::getattr(&mut rt, instance, key);
+    assert_eq!(int::to_big(rt.ok(result)), want);
+    assert_eq!(int::to_big(instance), want);
+}
+
 fn reentrant_byte_source(rt: &mut Rt, definition: &'static MethodDef) -> PyResult<Value> {
     let cls = native_class(rt, BuiltinType::Object, definition)?;
     let indexed = call::call(rt, cls, &[], Value::NONE)?;

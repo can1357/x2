@@ -11,6 +11,7 @@ abi.workspace = true
 gc.workspace = true
 memchr.workspace = true
 num-bigint.workspace = true
+num-integer.workspace = true
 ryu.workspace = true
 xutf.workspace = true
 

@@ -110,3 +110,4 @@ The oracle observations, measurements or other evidence supporting it.
 | 0093 | `all`/`any`/`sum` of a generator expression are recorded with the body inlined and no generator object; exits re-run the whole expression from its `GET_ITER` | [0093](0093-inlined-generator-expression-consumers.md) |
 | 0110 | C types over x2's Python `tzinfo`: C-block instances, a static face for the datetime capsule types, C writes to `fold` synced at the next crossing; `_zoneinfo` from CPython C | [0110](0110-capi-tzinfo-subclasses-and-zoneinfo.md) |
 | 0111 | `_asyncio` ported to Rust (`Future`, `Task`, per-thread running loop/task, weak task registry); CPython's C module refused by measurement (supersedes part of 0087) | [0111](0111-native-asyncio-accelerator.md) |
+| 0112 | Use `num-integer` for single-pass bigint division | [0112](0112-single-pass-bigint-division.md) |

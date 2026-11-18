@@ -141,6 +141,7 @@ dependencies = [
  "gc",
  "memchr",
  "num-bigint",
+ "num-integer",
  "ryu",
  "unicode",
  "xutf",

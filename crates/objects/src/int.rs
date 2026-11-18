@@ -1,8 +1,8 @@
 //! Canonical Python integers and the `bool` subclass.
 
-use core::cell::Cell;
 use core::cmp::Ordering;
 use core::hint::black_box;
+use core::ptr;
 
 use abi::{GcHeader, ObjKind, Value};
 use num_bigint::{BigInt as Integer, Sign};
@@ -15,6 +15,7 @@ use crate::runtime::Rt;
 use crate::string::{self, Str};
 use crate::typeobj::{InstanceLayout, Type};
 
+pub(crate) mod magnitude;
 mod methods;
 
 pub(crate) use methods::{bind, keyword_len};
@@ -28,21 +29,24 @@ pub(crate) fn numeric_space(cp: u32) -> bool {
     }
 }
 
-/// Header `aux` of a [`BigInt`] whose value is a boxed arbitrary-precision number. Every
-/// value that fits `i128` is stored inline instead and leaves `aux` 0, so the two
-/// representations never hold the same number.
-const BOXED: u32 = 1;
+/// Header `aux` for the arbitrary-precision representation.
+const WIDE: u32 = 1;
 
-/// Heap integer storage; exact in-range integers never use this family.
-///
-/// Inline (header `aux` 0): the value is the `i128` `high:low`, with no memory outside the
-/// heap. Boxed (`aux` [`BOXED`]): `low` is the exposed address of an owned [`Integer`] and
-/// `high` the bytes it holds outside the heap.
+/// Heap integer storage; exact immediate integers never use this family. The header is
+/// followed by two words (low, high) for `i128`, or by the owned [`Integer`] itself for
+/// wider numbers. Only the latter's digits need a separate allocation.
 #[repr(C)]
 pub struct BigInt {
     header: GcHeader,
-    low: Cell<u64>,
-    high: Cell<u64>,
+}
+
+const INLINE_SIZE: usize = size_of::<BigInt>() + size_of::<[u64; 2]>();
+const WIDE_SIZE: usize = size_of::<BigInt>() + size_of::<Integer>();
+const _: () = assert!(align_of::<BigInt>() >= align_of::<Integer>());
+const _: () = assert!(align_of::<BigInt>() >= align_of::<u64>());
+
+fn digit_bytes(number: &Integer) -> usize {
+    number.bits().div_ceil(64) as usize * size_of::<u64>()
 }
 
 // SAFETY: header first, zero is a valid object (inline 0), and no GC edges are held.
@@ -50,36 +54,49 @@ unsafe impl HeapObject for BigInt {
     const KIND: ObjKind = ObjKind::BigInt;
     const OWNS_EXTERNAL: bool = true;
 
-    unsafe fn release(&self) -> usize {
-        if self.header.aux() != BOXED {
-            return 0;
+    fn size(&self) -> usize {
+        if self.header.aux() == WIDE {
+            WIDE_SIZE
+        } else {
+            INLINE_SIZE
         }
-        let number = core::ptr::with_exposed_provenance_mut::<Integer>(self.low.get() as usize);
-        // SAFETY: `allocate_boxed` exposed this `Box`; it is owned exclusively by this object
-        // and released exactly once, here.
-        drop(unsafe { Box::from_raw(number) });
-        self.high.get() as usize
+    }
+
+    unsafe fn release(&self) -> usize {
+        let Some(number) = self.wide() else {
+            return 0;
+        };
+        let bytes = digit_bytes(number);
+        // SAFETY: this unreachable object's initialized tail is owned exclusively by it;
+        // release runs exactly once. The collector owns the storage itself.
+        unsafe { ptr::drop_in_place(self.payload().cast_mut().cast::<Integer>()) };
+        bytes
     }
 }
 
 impl BigInt {
+    fn payload(&self) -> *const Self {
+        ptr::from_ref(self).wrapping_add(1)
+    }
+
     /// The value, when it fits `i128` (then it is always stored inline).
     #[inline(always)]
     pub fn inline(&self) -> Option<i128> {
-        (self.header.aux() != BOXED)
-            .then(|| (u128::from(self.high.get()) << 64 | u128::from(self.low.get())) as i128)
+        (self.header.aux() != WIDE).then(|| {
+            // SAFETY: `allocate_inline` wrote two aligned words immediately after the header.
+            let [low, high] = unsafe { self.payload().cast::<[u64; 2]>().read() };
+            (u128::from(high) << 64 | u128::from(low)) as i128
+        })
     }
 
     /// The arbitrary-precision payload of a value outside `i128`.
     #[inline]
-    fn boxed(&self) -> Option<&Integer> {
-        if self.header.aux() != BOXED {
-            return None;
-        }
-        let number = core::ptr::with_exposed_provenance::<Integer>(self.low.get() as usize);
-        // SAFETY: `allocate_boxed` installed a live, immutable boxed number before setting
-        // `BOXED`; it lives until `release`, which cannot run while `self` is borrowed.
-        Some(unsafe { &*number })
+    fn wide(&self) -> Option<&Integer> {
+        (self.header.aux() == WIDE).then(|| {
+            // SAFETY: `allocate_wide` wrote this aligned, immutable payload before setting
+            // `WIDE`; it lives until this object is released.
+            unsafe { &*self.payload().cast::<Integer>() }
+        })
     }
 }
 
@@ -89,7 +106,7 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
     rt.set_builtin_layout(
         BuiltinType::Int,
         InstanceLayout {
-            basic_size: size_of::<BigInt>() as u32,
+            basic_size: INLINE_SIZE as u32,
             ..InstanceLayout::family(ObjKind::BigInt)
         },
     );
@@ -128,7 +145,7 @@ pub fn from_big(rt: &mut Rt, value: Integer) -> PyResult<Value> {
         return from_i128(rt, small);
     }
     let ty = rt.ty(BuiltinType::Int);
-    allocate_boxed(rt, ty, value)
+    allocate_wide(rt, ty, value)
 }
 
 /// A `ty` instance holding `value` inline: one heap allocation, nothing outside the heap.
@@ -136,27 +153,36 @@ pub fn from_big(rt: &mut Rt, value: Integer) -> PyResult<Value> {
 fn allocate_inline(rt: &mut Rt, ty: Gc<Type>, value: i128) -> PyResult<Value> {
     // SAFETY: both content words are written below before anything can allocate, and the
     // header's `aux` starts at 0 (inline).
-    let object = unsafe { rt.alloc_uninit::<BigInt>(ty, size_of::<BigInt>()) }?;
-    object.low.set(value as u64);
-    object.high.set((value >> 64) as u64);
+    let object = unsafe { rt.alloc_uninit::<BigInt>(ty, INLINE_SIZE) }?;
+    // SAFETY: this fresh allocation has space for two aligned words after the header.
+    unsafe {
+        object
+            .as_ptr()
+            .add(1)
+            .cast::<[u64; 2]>()
+            .write([value as u64, (value >> 64) as u64]);
+    }
     // SAFETY: just allocated in the inline form (`aux` 0), which owns nothing outside the
-    // heap and never becomes boxed in place, so the sweep need not run `release` on it.
+    // heap and never becomes wide in place, so the sweep need not run `release` on it.
     unsafe { rt.heap_mut().clear_release(object.header_ptr()) };
     Ok(object.value(rt))
 }
 
 /// A `ty` instance owning `value`, which does not fit `i128`.
-fn allocate_boxed(rt: &mut Rt, ty: Gc<Type>, value: Integer) -> PyResult<Value> {
-    debug_assert!(i128::try_from(&value).is_err(), "inline-range value boxed");
-    let object = rt.alloc::<BigInt>(ty, size_of::<BigInt>())?;
-    let external = size_of::<Integer>() + value.bits().div_ceil(64) as usize * size_of::<u64>();
-    object
-        .low
-        .set(Box::into_raw(Box::new(value)).expose_provenance() as u64);
-    object.high.set(external as u64);
-    // SAFETY: the header is live (the object is held); `aux` is a plain word no reference
-    // points into while this runs (as in `Gc::set_ty`), and it holds no pointer.
-    unsafe { (*object.header_ptr().as_ptr()).set_aux(BOXED) };
+fn allocate_wide(rt: &mut Rt, ty: Gc<Type>, value: Integer) -> PyResult<Value> {
+    debug_assert!(
+        i128::try_from(&value).is_err(),
+        "inline-range value stored wide"
+    );
+    let external = digit_bytes(&value);
+    // SAFETY: we initialize the wide content and its tag before anything can collect.
+    let object = unsafe { rt.alloc_uninit::<BigInt>(ty, WIDE_SIZE) }?;
+    // SAFETY: the allocation has an aligned, uninitialized Integer-sized tail; no
+    // references to the payload or aux word exist and no collection intervenes.
+    unsafe {
+        object.as_ptr().add(1).cast::<Integer>().write(value);
+        (*object.header_ptr().as_ptr()).set_aux(WIDE);
+    }
     rt.heap_mut().note_external_alloc(external);
     Ok(object.value(rt))
 }
@@ -192,8 +218,8 @@ pub fn with_big<T>(value: Value, f: impl FnOnce(&Integer) -> T) -> T {
         return f(&Integer::from(small));
     }
     let object = Gc::<BigInt>::downcast(value).expect("integer storage");
-    let result = f(object.boxed().expect("boxed integer"));
-    // The borrowed number is outside the GC heap; keep its owner rooted across `f`.
+    let result = f(object.wide().expect("wide integer"));
+    // A pointer to the payload is not a root; keep the owning header live across `f`.
     black_box(object);
     result
 }
@@ -229,7 +255,7 @@ pub fn is_negative(value: Value) -> bool {
     } else {
         Gc::<BigInt>::downcast(value).is_some_and(|object| match object.inline() {
             Some(small) => small < 0,
-            None => object.boxed().is_some_and(|v| v.sign() == Sign::Minus),
+            None => object.wide().is_some_and(|v| v.sign() == Sign::Minus),
         })
     }
 }
@@ -390,7 +416,7 @@ pub fn hash(value: Value) -> i64 {
     if let Some(small) = integer.inline() {
         return small_hash(small);
     }
-    let number = integer.boxed().expect("boxed integer");
+    let number = integer.wide().expect("wide integer");
     let mut hash = 0_u64;
     let modulus = (1_u64 << 61) - 1;
     for digit in number.iter_u64_digits().rev() {
@@ -720,6 +746,6 @@ pub fn subclass(rt: &mut Rt, ty: Gc<Type>, value: Value) -> PyResult<Value> {
     } else if let Some(small) = small(value) {
         allocate_inline(rt, ty, small)
     } else {
-        allocate_boxed(rt, ty, to_big(value))
+        allocate_wide(rt, ty, to_big(value))
     }
 }
