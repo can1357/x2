@@ -52,9 +52,12 @@ pub unsafe extern "C" fn x2_jit_enter(
 /// return address. The stub builds [`x2_jit_enter`]'s frame, so the exits leave it through
 /// the trampoline epilogue unchanged. Its saved-register slots hold the dispatch table and
 /// `th` (x23, x24), the engine's `running` cell (x27) and the driver's lr (x28), and its lr
-/// slot holds the resume point. No callee-saved register is saved: `rust-preserve-none`
-/// callers keep nothing in them. The resume point lowers `running`, puts the driver's lr
-/// back and jumps to `vm::jit_api::jit_resume` with the exit word in place of `pc`.
+/// slot holds the resume point. The other slots hold their registers as the driver left them:
+/// `rust-preserve-none` callers keep nothing in them, but the epilogue reloads every slot, and
+/// an unwritten one would hand the interpreter a stale stack word (an earlier trace's spill)
+/// that stays a conservative root while nothing overwrites the register (d8-d15 above all,
+/// which interpreter code never writes). The resume point lowers `running`, puts the driver's
+/// lr back and jumps to `vm::jit_api::jit_resume` with the exit word in place of `pc`.
 ///
 /// # Safety
 /// Only the threaded anchor jumps here, with a slot it just claimed.
@@ -64,11 +67,17 @@ pub unsafe extern "C" fn x2_jit_enter_direct() {
         "stp x29, x30, [sp, #-96]!",
         "mov x29, sp",
         "ldr x27, [x20, #{running}]",
+        "stp x19, x20, [sp, #16]",
+        "stp x21, x22, [sp, #32]",
         "stp x23, x24, [sp, #48]",
+        "stp x25, x26, [sp, #64]",
         "stp x27, x30, [sp, #80]",
         "adr x16, 2f",
         "str x16, [sp, #8]",
-        "sub sp, sp, #64",
+        "stp d8, d9, [sp, #-64]!",
+        "stp d10, d11, [sp, #16]",
+        "stp d12, d13, [sp, #32]",
+        "stp d14, d15, [sp, #48]",
         "sub sp, sp, #2048",
         "ldr w16, [x27]",
         "add w16, w16, #1",

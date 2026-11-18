@@ -878,7 +878,11 @@ saves:
 - the return-address slot holds `x2_jit_resume`;
 - the saved-register slots hold the dispatch table, `th`, `&running` and the driver's return
   address;
-- no callee-saved register is saved (`preserve_none` callers keep nothing in them).
+- every other slot holds its register as the driver left it. `preserve_none` callers keep
+  nothing in those registers, but the epilogue reloads every slot: an unwritten slot would
+  hand the interpreter a stale stack word (an earlier trace's spill of an object), which stays
+  a conservative root while nothing overwrites the register (on arm64 d8-d15, which
+  interpreter code never writes). x86-64 has no other slot.
 
 It raises `running` and branches to the trace. The epilogue's `ret` lands in
 `x2_jit_resume`, which lowers `running`, puts the driver's return address back and jumps to
