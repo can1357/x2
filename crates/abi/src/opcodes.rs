@@ -750,14 +750,27 @@ macro_rules! define_ops {
                 }
             }
 
+            /// [`Op::info`] of every opcode by byte; reserved bytes hold an all-unused layout.
+            const INFO: [OpInfo; 256] = {
+                let unused = Operands::Ad {
+                    a: Role::Unused,
+                    d: Role::Unused,
+                };
+                let mut table = [OpInfo {
+                    operands: unused,
+                    x: None,
+                }; 256];
+                $(table[$num] = OpInfo {
+                    operands: define_ops!(@operands $format $($role),+),
+                    x: define_ops!(@x $($x)?),
+                };)*
+                table
+            };
+
             /// Operand roles and X word of this opcode.
+            #[inline]
             pub const fn info(self) -> OpInfo {
-                match self {
-                    $(Self::$name => OpInfo {
-                        operands: define_ops!(@operands $format $($role),+),
-                        x: define_ops!(@x $($x)?),
-                    },)*
-                }
+                Self::INFO[self as usize]
             }
 
             /// The canonical opcode of this opcode's quickening family: itself for every
