@@ -464,6 +464,20 @@ fn finish(
     {
         return Ok(Folded::Drop);
     }
+    if op == IrOp::ABAR && flags.contains(OptFlags::DSE) {
+        let slot = buf.ins(ins.ref2());
+        let header = buf.chain(IrOp::LOOP);
+        // A checked barrier may have started with an untyped input. If loop replay
+        // now supplies a freshly boxed immediate, it cannot add a GC edge. Do not
+        // use a pre-roll box: its value may be replaced by a loop-carried PHI.
+        if slot.op() == IrOp::CARG
+            && header != IrRef::NONE_OPERAND
+            && slot.ref2() > header
+            && crate::opt::mem::immediate_value(buf, slot.ref2())
+        {
+            return Ok(Folded::Drop);
+        }
+    }
     let cse_able = matches!(
         class,
         OpClass::Guard | OpClass::Pure | OpClass::Addr | OpClass::Load
