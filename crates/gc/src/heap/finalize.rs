@@ -199,10 +199,35 @@ impl Heap {
         // An object withdrawn and registered again has two entries.
         let mut seen = AddrSet::with_capacity_and_hasher(dead.len(), BuildHasherDefault::default());
         dead.retain(|&object| seen.insert(object));
-        for object in self.finalization_order(&dead, scope) {
+        let order = if self.isolated(&dead, scope) {
+            dead
+        } else {
+            self.finalization_order(&dead, scope)
+        };
+        for object in order {
             self.queue_finalizer(object);
             tracer.object(object.as_ptr());
         }
+    }
+
+    /// Whether no object of `dead` (newly dead registered objects) reaches another through
+    /// the dead subgraph, judged from their own fields: every dead object each refers to is
+    /// one that refers to nothing (no trace function) and is not registered. Registration
+    /// order is then [`Self::finalization_order`]'s order, which only reachability changes,
+    /// and it costs one trace of each object instead of a walk of everything they reach.
+    fn isolated(&self, dead: &[NonNull<GcHeader>], scope: Scope) -> bool {
+        let mut tracer = Tracer::new();
+        let mut children = Vec::new();
+        dead.iter().all(|&object| {
+            children.clear();
+            self.dead_children(object, scope, &mut tracer, &mut children);
+            children.iter().all(|&child| {
+                // SAFETY: dead children are allocated objects, whose headers are initialised.
+                let kind = unsafe { child.as_ref() }.kind();
+                self.kinds.get(kind).is_none_or(|ops| ops.trace.is_none())
+                    && !self.is_registered(child.addr().get())
+            })
+        })
     }
 
     /// `dead`, newly dead registered objects in registration order, reordered so that every

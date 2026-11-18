@@ -18,6 +18,12 @@ struct Base;
 // SAFETY: the payload contains no GC edges or owned native resources.
 unsafe impl native::NativeObject for Base {}
 
+/// Whether `object` is an instance of a Python subclass of the I/O base classes, with no
+/// native stream state of its own.
+pub(super) fn is_plain(object: Value) -> bool {
+    native::get::<Base>(&object).is_some()
+}
+
 /// Creates the four subclassable base classes and the shared exception type.
 pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
     if vm.registered_type(&UNSUPPORTED_OPERATION).is_none() {
@@ -189,6 +195,12 @@ fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
     let result = call_method(rt, this, "flush", &[]);
     mark_closed(rt, this);
+    if result.is_ok() && !super::finalized(this) {
+        let name = super::closed_name(rt)?;
+        if super::base_closed_for_good(rt, this, name) {
+            super::withdraw_finalizer(rt, this);
+        }
+    }
     result.map(|_| Value::NONE)
 }
 
@@ -402,7 +414,7 @@ fn raw_read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     if count < 0 {
         return call_method(rt, this, "readall", &[]);
     }
-    let buffer = bytes::zeroed_array(rt, count.unsigned_abs())?;
+    let buffer = bytes::read_buffer(rt, count.unsigned_abs())?;
     let read = call_method(rt, this, "readinto", &[buffer])?;
     if read.is_none() {
         return Ok(Value::NONE);
@@ -416,9 +428,7 @@ fn raw_read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     }
     // CPython resizes the buffer to what was read (a `BufferError` while `readinto` kept an
     // export of it, gh-60107), then takes its bytes.
-    let filled = Value::int(read).expect("read size within the buffer size");
-    call_method(rt, buffer, "resize", &[filled])?;
-    call_method(rt, buffer, "take_bytes", &[])
+    bytes::take_read(rt, buffer, read as usize)
 }
 
 fn raw_readall(rt: &mut Rt, this: Value) -> PyResult<Value> {

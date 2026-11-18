@@ -1426,7 +1426,8 @@ checks both the storage family and Rust payload type, borrowing the caller's roo
 `native::layout(fields)` supports trailing slots and dictionaries on Python subclasses.
 The unsafe `NativeObject` trait traces all payload GC edges and permits destruction of only
 owned Rust/native resources: no Python, allocation, or dereferencing another GC object during
-sweep. Constructor rooting includes edges stored inside Rust containers.
+sweep. Constructor rooting includes edges stored inside Rust containers; it allocates nothing
+for up to 8 edges (a per-thread tracer and a stack buffer).
 
 `native::sync_external<T: NativeObject>(rt: &mut Rt, owner: &Value) -> bool` re-reads the
 payload's `external_bytes()`, charges growth with `Heap::note_external_alloc`, removes

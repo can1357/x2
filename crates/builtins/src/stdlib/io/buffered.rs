@@ -452,7 +452,12 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
         rt.clear_exception();
     }
     state(&this).initialized.set(true);
+    // A stream `close` withdrew from finalization (`withdraw_closed`) is open again.
+    let reopened = rt.fields(this).expect("I/O fields").get(1) == Value::TRUE;
     super::mark_open(rt, this);
+    if reopened && rt.type_of(this).has_flags(TypeFlags::HAS_FINALIZER) {
+        rt.register_finalizer(this);
+    }
     Ok(Value::NONE)
 }
 
@@ -1498,7 +1503,36 @@ fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
         super::mark_closed(rt, this);
         result
     })();
-    chain_close_result(rt, earlier, result)
+    let result = chain_close_result(rt, earlier, result);
+    if result.is_ok() && !super::finalized(this) {
+        withdraw_closed(rt, this)?;
+    }
+    result
+}
+
+/// After a successful `close()`: withdraws the stream from finalization
+/// ([`super::withdraw_finalizer`]) when IOBase's finalizer could only find it closed: its
+/// `closed` is this native type's, which reads the raw stream's, and that raw stream is closed
+/// for good ([`super::base_closed_for_good`]). Reinitializing the stream registers it again.
+fn withdraw_closed(rt: &mut Rt, this: Value) -> PyResult<()> {
+    let stream = state(&this);
+    let raw = stream.raw.get();
+    if !stream.initialized.get() || !super::base::is_plain(raw) {
+        return Ok(());
+    }
+    let key = match stream.kind {
+        Kind::Reader => &BUFFERED_READER,
+        Kind::Writer => &BUFFERED_WRITER,
+        Kind::Random => &BUFFERED_RANDOM,
+    };
+    let native = ty(rt, key);
+    let name = super::closed_name(rt)?;
+    if super::reads_native_closed(rt, this, name, native)
+        && super::base_closed_for_good(rt, raw, name)
+    {
+        super::withdraw_finalizer(rt, this);
+    }
+    Ok(())
 }
 
 fn detach(rt: &mut Rt, this: Value) -> PyResult<Value> {

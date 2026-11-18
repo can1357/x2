@@ -430,8 +430,19 @@ pub fn from_fn(rt: &mut Rt, len: usize, fill: impl FnOnce(&mut [u8])) -> PyResul
     Ok(obj.value(rt))
 }
 
-/// Allocates an exact zero-filled bytearray for a native `readinto` request.
-pub fn zeroed_array(rt: &mut Rt, len: usize) -> PyResult<Value> {
+thread_local! {
+    /// The storage [`take_read`] took back from the last native `readinto` request, all zero
+    /// again, for the next request of the same size ([`read_buffer`]).
+    static READ_SPARE: Cell<Option<Box<[u8]>>> = const { Cell::new(None) };
+}
+
+/// Allocates an exact zero-filled bytearray of `len` bytes for a native `readinto` request
+/// (`RawIOBase.read`); [`take_read`] then takes the bytes read out of it.
+///
+/// The storage is the one the previous request of the same size gave back when there is one:
+/// `RawIOBase.readall` reads 128 KiB at a time, which a fresh zeroed allocation per call
+/// costs page-cache work in the allocator for every call.
+pub fn read_buffer(rt: &mut Rt, len: usize) -> PyResult<Value> {
     use std::alloc::{Layout, alloc_zeroed};
 
     let array = rt.alloc::<ByteArray>(rt.ty(BuiltinType::ByteArray), size_of::<ByteArray>())?;
@@ -440,16 +451,62 @@ pub fn zeroed_array(rt: &mut Rt, len: usize) -> PyResult<Value> {
             .checked_add(1)
             .and_then(|count| Layout::array::<u8>(count).ok())
             .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
-        // SAFETY: the layout includes a terminator and has nonzero size.
-        let data = unsafe { alloc_zeroed(layout) };
-        if data.is_null() {
-            return Err(rt.raise(Exc::MemoryError, ""));
-        }
+        let spare = READ_SPARE.take();
+        let data = match spare {
+            Some(spare) if spare.len() == layout.size() => Box::into_raw(spare).cast::<u8>(),
+            spare => {
+                READ_SPARE.set(spare);
+                // SAFETY: the layout includes a terminator and has nonzero size.
+                let data = unsafe { alloc_zeroed(layout) };
+                if data.is_null() {
+                    return Err(rt.raise(Exc::MemoryError, ""));
+                }
+                data
+            }
+        };
         array.replace_storage(rt, data, layout.size());
         array.len.set(len);
         rt.heap_mut().note_external_alloc(layout.size());
     }
     Ok(array.value(rt))
+}
+
+/// The end of a native `readinto` request into `buffer`, from [`read_buffer`], that reported
+/// `read` bytes (at most the buffer's size): CPython's `buffer.resize(read)` then
+/// `buffer.take_bytes()`, which raise `BufferError` while the reader keeps an export of the
+/// buffer (gh-60107), return its first `read` bytes and leave it empty.
+///
+/// When the reader left the buffer as it was given (same storage, window and size), its
+/// storage, with the `read` bytes it reported cleared, goes back for the next request instead
+/// of being freed. A reader that writes past what it reports leaves those bytes in a later
+/// request's buffer, as CPython's uninitialised `readinto` buffers show whatever their memory
+/// held.
+pub fn take_read(rt: &mut Rt, buffer: Value, read: usize) -> PyResult<Value> {
+    let array = Gc::<ByteArray>::downcast(buffer).expect("a read buffer is a bytearray");
+    let (base, len, cap) = (array.base.get(), array.len.get(), array.cap.get());
+    if base.is_null() || array.data.get() != base || cap != len + 1 || read > len {
+        let filled = Value::int(read as i64).expect("read size within the buffer size");
+        mutate::resize(rt, buffer, filled)?;
+        return mutate::take_bytes(rt, buffer, &[]);
+    }
+    check_exports(rt, array)?;
+    // SAFETY: the window holds `len >= read` initialised bytes; `from_bytes` copies them
+    // before anything can change the rooted buffer.
+    let result = from_bytes(rt, unsafe { slice::from_raw_parts(base, read) })?;
+    array.base.set(ptr::null_mut());
+    array.data.set(ptr::null_mut());
+    array.cap.set(0);
+    array.len.set(0);
+    rt.heap_mut().note_external_free(cap);
+    // SAFETY: the storage, `cap` bytes from the global allocator with alignment 1, is no
+    // longer the buffer's; its first `read` bytes are inside it.
+    let spare = unsafe {
+        base.write_bytes(0, read);
+        Box::from_raw(ptr::slice_from_raw_parts_mut(base, cap))
+    };
+    READ_SPARE.set(Some(spare));
+    black_box(array);
+    Ok(result)
 }
 
 fn array_new(rt: &mut Rt, ty: Gc<Type>, data: &[u8]) -> PyResult<Value> {

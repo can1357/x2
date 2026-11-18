@@ -2553,6 +2553,45 @@ mod tests {
         );
     }
 
+    /// Allocates a buffer, a kind that refers to nothing, and returns its hidden address.
+    #[inline(never)]
+    fn garbage_leaf(fixture: &mut Fixture) -> usize {
+        let data = fixture.heap.alloc_buffer(16).expect("buffer");
+        hide(data.addr().get() - GcHeader::SIZE)
+    }
+
+    /// The allocated object hidden as `hidden`, as a value.
+    fn value_of(fixture: &Fixture, hidden: usize) -> Value {
+        value(
+            fixture
+                .heap
+                .object_containing(unhide(hidden))
+                .expect("allocated"),
+        )
+    }
+
+    #[test]
+    fn referrers_of_dead_unregistered_leaves_keep_registration_order() {
+        let mut fixture = Fixture::small();
+        let leaves = [garbage_leaf(&mut fixture), garbage_leaf(&mut fixture)];
+        let pairs = finalizable_graph(&mut fixture, 2, &[1, 0], |fixture, pairs| {
+            link(fixture, pairs[0], value_of(fixture, leaves[0]), int(0));
+            link(fixture, pairs[1], value_of(fixture, leaves[1]), int(1));
+        });
+        assert_eq!(finalization_order(&mut fixture), [pairs[1], pairs[0]]);
+    }
+
+    #[test]
+    fn a_registered_leaf_is_finalized_after_its_referrer() {
+        let mut fixture = Fixture::small();
+        let leaf = garbage_leaf(&mut fixture);
+        register_finalizer(&mut fixture, leaf);
+        let pairs = finalizable_graph(&mut fixture, 1, &[0], |fixture, pairs| {
+            link(fixture, pairs[0], value_of(fixture, leaf), int(0));
+        });
+        assert_eq!(finalization_order(&mut fixture), [pairs[0], leaf]);
+    }
+
     #[test]
     fn per_generation_counters_and_the_growth_policy() {
         let mut fixture = Fixture::small();

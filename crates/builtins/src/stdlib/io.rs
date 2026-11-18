@@ -5,8 +5,8 @@
 
 use abi::Value;
 use objects::{
-    BuiltinType, Exc, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Raised, Rt, Type,
-    TypeFlags, attribute, call, int, intern, native, number, string, tuple,
+    BuiltinType, Exc, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Raised, Rt, Slot, Type,
+    TypeFlags, attribute, call, int, intern, mro, native, number, slots, string, tuple,
 };
 use vm::{StateKey, TypeKey, VmThread};
 
@@ -635,6 +635,60 @@ pub(super) fn check_closed(rt: &mut Rt, this: Value) -> PyResult<()> {
 
 pub(super) fn mark_closed(rt: &Rt, this: Value) {
     rt.fields(this).expect("I/O fields").set(rt, 1, Value::TRUE);
+}
+
+/// The interned name `closed`, which IOBase's finalizer reads.
+pub(super) fn closed_name(rt: &mut Rt) -> PyResult<Gc<string::Str>> {
+    let name = intern::intern_static(rt, "closed")?;
+    Ok(Gc::<string::Str>::downcast(name).expect("interned names are str"))
+}
+
+/// Whether reading `object.closed` runs `owner`'s own native `closed` descriptor and nothing
+/// else: attribute access is the generic one, and the class's lookup finds that very data
+/// descriptor, which an instance dictionary cannot shadow.
+pub(super) fn reads_native_closed(
+    rt: &Rt,
+    object: Value,
+    name: Gc<string::Str>,
+    owner: Gc<Type>,
+) -> bool {
+    let class = rt.type_of(object);
+    class.slot(Slot::GetAttribute) == rt.ty(BuiltinType::Object).slot(Slot::GetAttribute)
+        && mro::own_attribute(owner, name).is_some_and(|descriptor| {
+            mro::lookup_cached(rt, class, name) == Some(descriptor)
+                && slots::is_data_descriptor(rt, descriptor)
+        })
+}
+
+/// Whether `object` is closed for good as IOBase's finalizer would see it: a plain IOBase
+/// subclass instance (no native stream state) whose `closed` is IOBase's own flag, and the
+/// flag is set. Nothing clears it again: only `__new__` writes it open for such an instance.
+pub(super) fn base_closed_for_good(rt: &mut Rt, object: Value, name: Gc<string::Str>) -> bool {
+    let io_base = ty(rt, &IO_BASE);
+    base::is_plain(object)
+        && reads_native_closed(rt, object, name, io_base)
+        && rt.fields(object).expect("I/O fields").get(1) == Value::TRUE
+}
+
+/// Whether `this` was queued for finalization already: its finalizer is running or has run,
+/// so withdrawing it is moot.
+pub(super) fn finalized(this: Value) -> bool {
+    objects::object_of(this).is_some_and(|object| {
+        // SAFETY: the receiver of a native call is live; reading its non-moving header
+        // neither allocates nor runs Python.
+        unsafe { object.as_ref() }
+            .flags()
+            .contains(abi::GcFlags::FINALIZED)
+    })
+}
+
+/// Withdraws `this`, closed for good, from finalization while its class's `__del__` is still
+/// IOBase's: that finalizer reads `closed` and returns, so a dead closed stream is freed by
+/// the first collection that finds it, as CPython's reference counting frees it, instead of
+/// being kept, with what it reaches, for one more cycle.
+pub(super) fn withdraw_finalizer(rt: &mut Rt, this: Value) {
+    let io_base = ty(rt, &IO_BASE);
+    objects::finalize::withdraw_native_finalizer(rt, this, io_base);
 }
 
 pub(super) fn mark_open(rt: &Rt, this: Value) {

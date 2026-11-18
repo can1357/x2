@@ -3,6 +3,7 @@
 use core::any::TypeId;
 use core::cell::Cell;
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::ptr;
 
 use abi::{GcHeader, ObjKind, RootRange, Value};
@@ -118,44 +119,97 @@ pub const fn layout(fields: u16) -> InstanceLayout {
     }
 }
 
+/// Payload edges [`alloc`] roots from a buffer on the native stack; more go to a vector.
+const INLINE_EDGES: usize = 8;
+
+thread_local! {
+    /// The tracer [`alloc`] collects a payload's edges with, kept with its capacity so that
+    /// rooting them allocates nothing.
+    static EDGES: Cell<Tracer> = const { Cell::new(Tracer::new()) };
+}
+
 /// Allocates T inline, rooting even references hidden in its Rust-owned containers.
 pub fn alloc<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResult<Value> {
+    let mut inline = [MaybeUninit::<Value>::uninit(); INLINE_EDGES];
+    let mut spilled = Vec::new();
+    let count = EDGES.with(|edges| {
+        let mut tracer = edges.take();
+        value.trace(&mut tracer);
+        let mut count = 0;
+        while let Some(object) = tracer.pop() {
+            // SAFETY: NativeObject::trace reports only complete, live GC objects.
+            let edge = unsafe { rt.box_object(object) };
+            match inline.get_mut(count) {
+                Some(slot) => {
+                    slot.write(edge);
+                }
+                None => spilled.push(edge),
+            }
+            count += 1;
+        }
+        edges.set(tracer);
+        count
+    });
+    // The range covers only the slots written above.
+    let mut roots = RootRange::new(inline.as_ptr().cast::<Value>(), count.min(INLINE_EDGES));
+    let mut more = RootRange::new(spilled.as_ptr(), spilled.len());
+    // SAFETY: both nodes and their never-resized value buffers stay in place until unlink.
+    unsafe {
+        rt.th.link_roots(&raw mut roots);
+        rt.th.link_roots(&raw mut more);
+    }
+    // SAFETY: the linked ranges root every object the payload's trace reports.
+    let result = unsafe { alloc_reachable(rt, ty, value) };
+    // SAFETY: the ranges were linked above and no early return bypasses this unlink.
+    unsafe {
+        rt.th.unlink_roots(&raw mut more);
+        rt.th.unlink_roots(&raw mut roots);
+    }
+    result
+}
+
+/// Allocates T inline without rooting its references for the allocation, which may collect.
+///
+/// # Safety
+/// Every object `value.trace` reports is reachable, for the whole call, from a root the
+/// collector scans: a frame slot or argument window, a rooted handle, or an object already
+/// reachable from one. A reference held only in a Rust local or a register does not count.
+#[inline]
+pub unsafe fn alloc_reachable<T: NativeObject>(
+    rt: &mut Rt,
+    ty: Gc<Type>,
+    value: T,
+) -> PyResult<Value> {
     let Some(size) = size_of::<Native>()
         .checked_add(align_of::<T>() - 1)
         .and_then(|size| size.checked_add(size_of::<T>()))
     else {
         return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
     };
-    let mut tracer = Tracer::new();
-    value.trace(&mut tracer);
-    let mut values = Vec::new();
-    while let Some(object) = tracer.pop() {
-        // SAFETY: NativeObject::trace reports only complete, live GC objects.
-        values.push(unsafe { rt.box_object(object) });
+    // SAFETY: the four `Native` fields are cleared below and the payload written before
+    // anything can allocate; until then only this frame refers to the object.
+    let object = unsafe { rt.alloc_uninit::<Native>(ty, size)? };
+    let base = object.as_ptr().cast::<u8>();
+    // SAFETY: the content holds the whole `Native`; zero is a valid value of its cells.
+    unsafe {
+        base.add(size_of::<GcHeader>())
+            .write_bytes(0, size_of::<Native>() - size_of::<GcHeader>());
     }
-    let mut roots = RootRange::new(values.as_ptr(), values.len());
-    // SAFETY: both the node and its never-resized value buffer stay in place until unlink.
-    unsafe { rt.th.link_roots(&raw mut roots) };
-    let result = (|| {
-        let object = rt.alloc::<Native>(ty, size)?;
-        let base = object.as_ptr().cast::<u8>();
-        let address = base.addr() + size_of::<Native>();
-        let offset = address.next_multiple_of(align_of::<T>()) - base.addr();
-        object.content_size.set(size);
-        object.payload_offset.set(offset);
-        let external = value.external_bytes();
-        // SAFETY: allocation includes enough alignment padding and space for T, and its
-        // trailing fields start after the full content size, not inside the payload.
-        unsafe { base.add(offset).cast::<T>().write(value) };
-        object.operations.set(&For::<T>::OPERATIONS);
-        object.external.set(external);
-        rt.barrier(object);
+    let address = base.addr() + size_of::<Native>();
+    let offset = address.next_multiple_of(align_of::<T>()) - base.addr();
+    object.content_size.set(size);
+    object.payload_offset.set(offset);
+    let external = value.external_bytes();
+    // SAFETY: allocation includes enough alignment padding and space for T, and its
+    // trailing fields start after the full content size, not inside the payload.
+    unsafe { base.add(offset).cast::<T>().write(value) };
+    object.operations.set(&For::<T>::OPERATIONS);
+    object.external.set(external);
+    rt.barrier(object);
+    if external != 0 {
         rt.heap_mut().note_external_alloc(external);
-        Ok(object.value(rt))
-    })();
-    // SAFETY: the range was linked above and no early return bypasses this unlink.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
-    result
+    }
+    Ok(object.value(rt))
 }
 
 fn typed<T: NativeObject>(value: &Value) -> Option<Gc<Native>> {
