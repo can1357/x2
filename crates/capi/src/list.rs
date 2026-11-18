@@ -61,6 +61,28 @@ unsafe fn list_of(rt: &mut Rt, op: *mut PyObject) -> PyResult<Option<Gc<List>>> 
     Ok(Gc::<List>::downcast(value))
 }
 
+/// [`list_of`] with the common case first: the bound mirror of a list, read from its head.
+///
+/// # Safety
+/// As for [`list_of`].
+#[inline]
+unsafe fn list_fast(rt: &mut Rt, op: *mut PyObject) -> PyResult<Option<Gc<List>>> {
+    // SAFETY: null or a valid object (caller contract); the head exists when `has_head` says
+    // so.
+    unsafe {
+        if !op.is_null() && mirror::has_head(op) {
+            let head = mirror::head(op);
+            if (*head).tag == mirror::HEAD_TAG_OBJECT
+                && (*head).kind == MirrorKind::List
+                && (*head).flags & MirrorFlags::BOUND != 0
+            {
+                return Ok(Gc::<List>::downcast((*head).value));
+            }
+        }
+        list_of(rt, op)
+    }
+}
+
 /// The x2 list behind `op`, or `SystemError` (CPython's `PyErr_BadInternalCall` at `line`).
 ///
 /// # Safety
@@ -374,7 +396,7 @@ pub unsafe extern "C" fn _PyX2_ListGetItem(op: *mut PyObject, index: Py_ssize_t)
     // SAFETY: called by C on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded caller contract.
-    let Ok(Some(list)) = (unsafe { list_of(rt, op) }) else {
+    let Ok(Some(list)) = (unsafe { list_fast(rt, op) }) else {
         return null_mut();
     };
     let Some(item) = usize::try_from(index)
@@ -383,6 +405,10 @@ pub unsafe extern "C" fn _PyX2_ListGetItem(op: *mut PyObject, index: Py_ssize_t)
     else {
         return null_mut();
     };
+    // Statics (None, booleans, small ints) are never pinned.
+    if let Some(fixed) = crate::statics::static_for(item) {
+        return fixed;
+    }
     // SAFETY: `op` is the list's mirror.
     unsafe { borrow_item(rt, op, index as usize, item) }
 }

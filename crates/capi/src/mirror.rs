@@ -1607,6 +1607,35 @@ pub unsafe fn ret_fresh(rt: &mut Rt, result: PyResult<Value>) -> *mut PyObject {
     op
 }
 
+/// [`ret_fresh`] of an immediate int or float, without the generic hand-out: a static, a
+/// cached or spare mirror of the value, or a new one, flagged [`MirrorFlags::FRESH`] unless
+/// static; null with an exception on failure.
+///
+/// # Safety
+/// After [`crate::init`], on the interpreter thread; `value` is an immediate int or float.
+pub(crate) unsafe fn fresh_immediate(rt: &mut Rt, value: Value) -> *mut PyObject {
+    if let Some(op) = statics::static_for(value) {
+        return op;
+    }
+    // SAFETY: forwarded caller contract.
+    let made = match unsafe { reuse_immediate(value) } {
+        Some(op) => Ok(op),
+        // SAFETY: as above.
+        None => match unsafe { reuse_spare(rt, value) } {
+            Ok(Some(op)) => Ok(op),
+            // SAFETY: as above; an immediate has no binding to look up.
+            Ok(None) => unsafe { create(rt, value) },
+            Err(raised) => Err(raised),
+        },
+    };
+    let Ok(op) = made else {
+        return null_mut();
+    };
+    // SAFETY: a reused or new immediate mirror with count 1, on no list.
+    unsafe { (*head(op)).flags |= MirrorFlags::FRESH };
+    op
+}
+
 /// `Ok(())` → 0, `Err` → -1.
 pub const fn ret_int(result: PyResult<()>) -> c_int {
     match result {

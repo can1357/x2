@@ -1850,6 +1850,25 @@ pub unsafe extern "C" fn PyUnicode_CompareWithASCIIString(
     let Ok(text) = (unsafe { str_arg(rt, uni) }) else {
         return -1;
     };
+    // A width-1 string's units are its code points: compared with the C string's bytes up to
+    // its NUL, as CPython walks them (no `strlen`).
+    if let Some(units) = string::narrow_units(&text) {
+        let mut cursor = s.cast::<u8>();
+        for &unit in units {
+            // SAFETY: a NUL-terminated C string (C contract), read up to its NUL.
+            let byte = unsafe { cursor.read() };
+            if byte == 0 {
+                return 1;
+            }
+            if unit != byte {
+                return three_way(unit.cmp(&byte));
+            }
+            // SAFETY: `byte` was not the NUL, so the next byte is in the string.
+            cursor = unsafe { cursor.add(1) };
+        }
+        // SAFETY: as above.
+        return if unsafe { cursor.read() } == 0 { 0 } else { -1 };
+    }
     // SAFETY: valid C string (C contract).
     let other = unsafe { c_bytes(s) };
     three_way(string::code_points(text).cmp(other.iter().map(|&byte| u32::from(byte))))

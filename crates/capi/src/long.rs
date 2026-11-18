@@ -132,6 +132,10 @@ fn sign_of(value: Value) -> c_int {
 /// # Safety
 /// After init, on the interpreter thread.
 unsafe fn new_int(rt: &mut Rt, value: i128) -> *mut PyObject {
+    if let Some(small) = i64::try_from(value).ok().and_then(Value::int) {
+        // SAFETY: forwarded caller contract; an immediate int.
+        return unsafe { mirror::fresh_immediate(rt, small) };
+    }
     let result = int::from_i128(rt, value);
     // SAFETY: forwarded caller contract.
     unsafe { mirror::ret_fresh(rt, result) }
