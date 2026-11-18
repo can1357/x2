@@ -80,8 +80,11 @@ directories found no difference. CPython freezes `linecache`, and x2 names the c
 module CPython freezes `<frozen NAME>` (ADR 0028): x2's own file for such a module is named
 the same way (`owned::is_module_file` in `import::module_code_filename`).
 
-**Adding a module.** List its files in `owned::SOURCES` and its name in `TOP_LEVEL`
-(`<name>/…` for a package, `<name>.py` for a module). Keep CPython's lines where they are
+**Adding a module.** List its files in `owned::SOURCES` and its name in `MODULES`
+(`<name>/…` for a package, `<name>.py` for a module, or `<package>/<name>.py` for one
+submodule of a package the standard library keeps, such as `multiprocessing.context` of ADR
+0169: the finder of the standard library's package directory then looks in the matching
+directory of x2's library for that one name). Keep CPython's lines where they are
 when the change allows it, and mark every change in the file.
 
 ## Deviations from CPython 3.15

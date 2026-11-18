@@ -130,3 +130,4 @@ The oracle observations, measurements or other evidence supporting it.
 | 0165 | x2 ships its own json package and linecache module (embedded sources, written to the user cache, found before the standard library's) | [0165](0165-own-json-package.md) |
 | 0166 | The tracing JIT and the baseline tier are on by default on arm64 and x86-64 (`--jit=off`, `--baseline=off` switch them off; `VmConfig::default()` keeps both off); tools and gates name their tiers (`run.py --mode`, `bench.py` `nojit`/`jit`/`baseline`/`default`) | [0166](0166-tracing-jit-and-baseline-tier-on-by-default.md) |
 | 0168 | zmij replaces ryu for the shortest float repr | [0168](0168-zmij-for-float-repr.md) |
+| 0169 | The default multiprocessing start method can be chosen from outside the program (`-X mp_start_method`, `X2_MP_START_METHOD`); without it x2 keeps CPython 3.15's | [0169](0169-default-multiprocessing-start-method-setting.md) |

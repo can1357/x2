@@ -301,6 +301,8 @@ pub const HELP_XOPTIONS: &str = "The following implementation-specific options a
          0 disables the limit; also PYTHONINTMAXSTRDIGITS
 -X lazy_imports=[all|normal]: control global lazy imports;
          default is normal; also PYTHON_LAZY_IMPORTS
+-X mp_start_method=[fork|spawn|forkserver]: the start method multiprocessing
+         uses by default (x2 only); also X2_MP_START_METHOD
 -X pathconfig_warnings=[0|1]: if true (1) then path configuration is allowed
          to log warnings into stderr; if false (0) suppress these warnings;
          set to true by default; also PYTHON_PATHCONFIG_WARNINGS
@@ -341,6 +343,8 @@ PYTHONINSPECT   : inspect interactively after running script (-i)
 PYTHONINTMAXSTRDIGITS: limit the size of int<->str conversions;
                   0 disables the limit (-X int_max_str_digits=N)
 PYTHON_LAZY_IMPORTS: control global lazy imports (-X lazy_imports)
+X2_MP_START_METHOD: the start method multiprocessing uses by default
+                  (-X mp_start_method)
 PYTHONNOUSERSITE: disable user site directory (-s)
 PYTHONOPTIMIZE  : enable level 1 optimizations (-O)
 PYTHONPROFILEIMPORTTIME: show how long each import takes (-X importtime)
@@ -617,6 +621,14 @@ pub fn parse_command_line(
             None => false,
         },
     };
+    match xoption(&xoptions, MP_START_METHOD_OPTION) {
+        Some(value) => mp_start_method(value.text(), "-X mp_start_method")?,
+        None => {
+            if let Some(value) = environment(MP_START_METHOD_VARIABLE) {
+                mp_start_method(Some(&value), MP_START_METHOD_VARIABLE)?;
+            }
+        }
+    }
     match xoption(&xoptions, "pathconfig_warnings") {
         Some(value) => pathconfig_warnings(
             value.text(),
@@ -904,6 +916,28 @@ fn lazy_imports_all(value: Option<&str>, origin: &str) -> Result<bool, CliError>
         _ => Err(fatal(
             "config_init_lazy_imports",
             &format!("{origin}: invalid value; expected 'all' or 'normal'"),
+            "preinitialized",
+        )),
+    }
+}
+
+/// The `-X` option that names the start method `multiprocessing` uses by default (ADR 0169).
+const MP_START_METHOD_OPTION: &str = "mp_start_method";
+
+/// The environment variable of [`MP_START_METHOD_OPTION`]; the option wins over it.
+const MP_START_METHOD_VARIABLE: &str = "X2_MP_START_METHOD";
+
+/// Validates x2's `mp_start_method` setting: `fork`, `spawn` or `forkserver`.
+///
+/// x2's `multiprocessing.context` reads the setting itself when the default start method is
+/// first needed (ADR 0169); this only refuses a value it could not use, a bare
+/// `-X mp_start_method` included, before the program starts.
+fn mp_start_method(value: Option<&str>, origin: &str) -> Result<(), CliError> {
+    match value {
+        Some("fork" | "spawn" | "forkserver") => Ok(()),
+        _ => Err(fatal(
+            "config_init_mp_start_method",
+            &format!("{origin}: invalid value; expected 'fork', 'spawn' or 'forkserver'"),
             "preinitialized",
         )),
     }
@@ -1210,10 +1244,29 @@ fn decode_flags(encoded: i64) -> Flags {
 ///
 /// # Errors
 /// Allocation failure while building the `-X` dict; `OSError` when the record file cannot
-/// be created.
+/// be created; `RuntimeError` when a default `multiprocessing` start method is asked for
+/// (ADR 0169) and x2's own modules, which honour it, cannot be imported.
 pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
     if let Some(path) = &invocation.record_file {
         vm.set_record_file(path)?;
+    }
+    let origin = if xoption(&invocation.xoptions, MP_START_METHOD_OPTION).is_some() {
+        Some("-X mp_start_method")
+    } else if environment_flag(&invocation.flags, MP_START_METHOD_VARIABLE) {
+        Some(MP_START_METHOD_VARIABLE)
+    } else {
+        None
+    };
+    if let Some(origin) = origin
+        && !import::owned_library_available()
+    {
+        return Err(vm.rt.raise(
+            Exc::RuntimeError,
+            format!(
+                "{origin} needs x2's own multiprocessing.context, which cannot be imported \
+                 (X2_OWN_LIB=0 is set, or no user cache directory is writable)"
+            ),
+        ));
     }
     let program = env::args_os()
         .next()
@@ -1467,7 +1520,7 @@ fn run_configured(vm: &mut VmThread, target: &Target) -> u8 {
     status
 }
 
-/// A `PYTHON*` variable set to a non-empty value, unless `-E`/`-I`.
+/// A `PYTHON*` or `X2_*` variable set to a non-empty value, unless `-E`/`-I`.
 fn environment_flag(flags: &Flags, name: &str) -> bool {
     !flags.ignore_environment && env::var_os(name).is_some_and(|value| !value.is_empty())
 }

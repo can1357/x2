@@ -48,6 +48,14 @@ pub(crate) fn import_name_flags(
     lazy::import_name_mode(vm, name, fromlist, level, flags & 3)
 }
 
+/// Can x2's own standard-library modules (ADR 0165) be imported?
+///
+/// False with `X2_OWN_LIB=0` and when no user cache directory can hold them; the pinned
+/// standard library's modules are imported then.
+pub fn owned_library_available() -> bool {
+    owned::available()
+}
+
 /// Resolves the startup stdlib directory: `X2_STDLIB` overrides the build-time oracle pin.
 pub fn default_stdlib_path() -> PathBuf {
     resolve_stdlib_path(std::env::var_os("X2_STDLIB"))
@@ -2105,9 +2113,10 @@ fn file_find_spec(
     Ok(spec)
 }
 
-/// The spec of x2's own top-level package or module `fullname` (ADR 0165) when the finder's
-/// `directory` is the standard library's: `<library>/<name>/__init__<suffix>` as a package,
-/// else `<library>/<name><suffix>`, for the finder's loaders in order; `None` when x2 ships
+/// The spec of x2's own package or module `fullname` (ADR 0165) when the finder's `directory`
+/// is where the standard library keeps it (its root, or a package's directory for a submodule
+/// such as `multiprocessing.context`): `<library>/…/<name>/__init__<suffix>` as a package,
+/// else `<library>/…/<name><suffix>`, for the finder's loaders in order; `None` when x2 ships
 /// no such module or its library is unavailable.
 fn owned_spec(
     vm: &mut VmThread,
@@ -2121,7 +2130,7 @@ fn owned_spec(
     let Some(library) = owned::overlay(Path::new(directory), &name) else {
         return Ok(None);
     };
-    let package = library.join(&name);
+    let package = library.join(name.rsplit('.').next().unwrap_or(&name));
     let mut loaders = Loaders::of(&mut vm.rt, finder)?;
     while let Some((suffix, class)) = loaders.next(&mut vm.rt)? {
         let init = format!("{}/__init__{}", package.display(), *suffix);

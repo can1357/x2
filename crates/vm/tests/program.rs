@@ -774,6 +774,51 @@ fn tracemalloc_frame_counts() {
 }
 
 /// CPython 3.15.2: UTF-8 mode is on by default (`-X utf8=0`/`PYTHONUTF8=0` turn it off);
+/// `-X mp_start_method` and `X2_MP_START_METHOD` (ADR 0169) take `fork`, `spawn` or
+/// `forkserver`: the option is kept in `sys._xoptions`, anything else is a fatal start-up
+/// error, the option is looked at before the variable, and `-E`/`-I` ignore the variable.
+#[test]
+fn mp_start_method_values_are_checked_at_start_up() {
+    let variable = |value: &'static str| {
+        move |name: &str| (name == "X2_MP_START_METHOD").then(|| value.to_owned())
+    };
+    for method in ["fork", "spawn", "forkserver"] {
+        let option = format!("mp_start_method={method}");
+        let run = invocation(&["-X", &option, "-c", "pass"], &no_environment);
+        assert_eq!(
+            run.xoptions,
+            [("mp_start_method".to_owned(), Some(method.to_owned()))]
+        );
+        assert!(invocation(&["-c", "pass"], &variable(method)).xoptions.is_empty());
+    }
+    let fatal = |origin: &str| {
+        format!(
+            "Fatal Python error: config_init_mp_start_method: {origin}: invalid value; \
+             expected 'fork', 'spawn' or 'forkserver'\nPython runtime state: preinitialized\n\n"
+        )
+    };
+    let rejected = |items: &[&str], env: &dyn Fn(&str) -> Option<String>, origin: &str| {
+        match parse_command_line(&args(items), env) {
+            Err(CliError::Fatal(message)) => assert_eq!(message, fatal(origin), "{items:?}"),
+            other => panic!("expected a fatal error for {items:?}, got {other:?}"),
+        }
+    };
+    let option = "-X mp_start_method";
+    rejected(&["-X", "mp_start_method=threads", "-c", "pass"], &no_environment, option);
+    rejected(&["-X", "mp_start_method=Fork", "-c", "pass"], &no_environment, option);
+    rejected(&["-X", "mp_start_method=", "-c", "pass"], &no_environment, option);
+    rejected(&["-X", "mp_start_method", "-c", "pass"], &no_environment, option);
+    rejected(&["-c", "pass"], &variable("threads"), "X2_MP_START_METHOD");
+    // The option decides alone when given: a bad variable is then not looked at, and a good
+    // one does not excuse a bad option.
+    invocation(&["-X", "mp_start_method=spawn", "-c", "pass"], &variable("threads"));
+    rejected(&["-X", "mp_start_method=threads", "-c", "pass"], &variable("fork"), option);
+    // An empty variable is unset, and `-E`/`-I` do not read it.
+    invocation(&["-c", "pass"], &variable(""));
+    invocation(&["-E", "-c", "pass"], &variable("threads"));
+    invocation(&["-I", "-c", "pass"], &variable("threads"));
+}
+
 /// `-X lazy_imports`/`PYTHON_LAZY_IMPORTS` take `all` or `normal`; `-X pathconfig_warnings`
 /// takes 0, 1 or an empty value.
 /// One rejected lazy-imports setting: arguments, environment lookup and the fatal error.

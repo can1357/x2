@@ -4,7 +4,8 @@
 //! The importer loads modules from files (source loader, code cache, `__file__`, `linecache`,
 //! `runpy`), so the sources are written once per user to
 //! `<user cache>/x2/lib/<digest of the sources>` and the standard library's file finder looks
-//! there for the modules x2 owns ([`overlay`]). Each file is written under a temporary name
+//! there for the modules x2 owns ([`overlay`]), and the finder of one of its package
+//! directories for a submodule x2 owns. Each file is written under a temporary name
 //! and renamed into place, and the first import of a process writes the files that are missing
 //! (all of them the first time, later what a cache cleaner removed); a binary with other
 //! sources uses another directory. Without a writable user cache, or with `X2_OWN_LIB=0`, the
@@ -38,11 +39,13 @@ const SOURCES: &[Source] = sources![
     "json/scanner.py",
     "json/tool.py",
     "linecache.py",
+    "multiprocessing/context.py",
 ];
 
-/// The top-level modules [`SOURCES`] provides: `<name>/…` for a package, `<name>.py` for a
-/// module.
-const TOP_LEVEL: &[&str] = &["json", "linecache"];
+/// The modules [`SOURCES`] provides in place of the standard library's: a package with all its
+/// submodules (`<name>/…`), a top-level module (`<name>.py`), or one submodule of a package
+/// the standard library keeps (`<package>/<name>.py` for `package.name`).
+const MODULES: &[&str] = &["json", "linecache", "multiprocessing.context"];
 
 /// FNV-1a over every path and text of [`SOURCES`], each followed by a zero byte.
 const DIGEST: u64 = {
@@ -70,24 +73,42 @@ const STALE: Duration = Duration::from_hours(30 * 24);
 /// The directory holding [`SOURCES`], if this user has or could be given one.
 static DIRECTORY: LazyLock<Option<PathBuf>> = LazyLock::new(materialise);
 
-/// The directory the file finder of `base` searches for the top-level module `leaf` instead of
-/// `base`: x2's library when `base` is the standard library and x2 ships `leaf`.
-pub(super) fn overlay(base: &Path, leaf: &str) -> Option<PathBuf> {
-    if !TOP_LEVEL.contains(&leaf) || base != super::default_stdlib_path() {
-        return None;
-    }
-    DIRECTORY.clone()
+/// The path of `name`'s parent package below a library directory, and `name`'s last part.
+fn split(name: &str) -> (PathBuf, &str) {
+    let (parent, leaf) = name.rsplit_once('.').unwrap_or(("", name));
+    (parent.split('.').filter(|part| !part.is_empty()).collect(), leaf)
 }
 
-/// Is `path` the file x2's library holds for the top-level module `name` (not a package)?
+/// The directory the file finder of `base` searches for the module `name` instead of `base`:
+/// the directory of x2's library that corresponds to `base`, when x2 ships `name` and `base`
+/// is where the standard library keeps it.
+pub(super) fn overlay(base: &Path, name: &str) -> Option<PathBuf> {
+    if !MODULES.contains(&name) {
+        return None;
+    }
+    let (parent, _) = split(name);
+    if base != super::default_stdlib_path().join(&parent) {
+        return None;
+    }
+    Some(DIRECTORY.as_deref()?.join(parent))
+}
+
+/// Is `path` the file x2's library holds for the module `name` (not a package)?
 ///
 /// The importer names the code of a module `CPython` freezes `<frozen NAME>` when it loads the
 /// standard library's file; x2's file for such a module is named the same way.
 pub(super) fn is_module_file(name: &str, path: &Path) -> bool {
-    TOP_LEVEL.contains(&name)
-        && DIRECTORY
+    MODULES.contains(&name) && {
+        let (parent, leaf) = split(name);
+        DIRECTORY
             .as_deref()
-            .is_some_and(|directory| path == directory.join(format!("{name}.py")))
+            .is_some_and(|directory| path == directory.join(parent).join(format!("{leaf}.py")))
+    }
+}
+
+/// Can x2's own modules be imported: is the library directory there?
+pub(super) fn available() -> bool {
+    DIRECTORY.is_some()
 }
 
 /// The directory holding [`SOURCES`], after writing whichever of them it lacks.
@@ -157,7 +178,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::{DIGEST, SOURCES, TOP_LEVEL, ensure};
+    use super::{DIGEST, MODULES, SOURCES, ensure, split};
 
     /// A directory of this process's own for the test `name`.
     fn scratch(name: &str) -> PathBuf {
@@ -187,13 +208,39 @@ mod tests {
     }
 
     #[test]
-    fn every_source_belongs_to_a_listed_top_level_module() {
+    fn every_source_belongs_to_a_listed_module_and_every_module_has_a_source() {
         for source in SOURCES {
-            let top = source.path.split('/').next().expect("a path component");
-            let top = top.strip_suffix(".py").unwrap_or(top);
-            assert!(TOP_LEVEL.contains(&top), "{}", source.path);
+            // `json/decoder.py` is `json.decoder`, found through the package `json`.
+            let stem = source.path.strip_suffix(".py").expect("a Python file");
+            let name = stem.strip_suffix("/__init__").unwrap_or(stem).replace('/', ".");
+            let listed = MODULES.iter().any(|module| {
+                name == *module
+                    || name
+                        .strip_prefix(module)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            });
+            assert!(listed, "{}", source.path);
             assert!(!source.text.is_empty(), "{}", source.path);
         }
+        for module in MODULES {
+            let (parent, leaf) = split(module);
+            let file = parent.join(format!("{leaf}.py"));
+            let package = parent.join(leaf).join("__init__.py");
+            let found = SOURCES.iter().any(|source| {
+                Path::new(source.path) == file || Path::new(source.path) == package
+            });
+            assert!(found, "{module}");
+        }
+    }
+
+    #[test]
+    fn module_names_split_into_the_package_path_and_the_leaf() {
+        assert_eq!(split("json"), (PathBuf::new(), "json"));
+        assert_eq!(
+            split("multiprocessing.context"),
+            (PathBuf::from("multiprocessing"), "context")
+        );
+        assert_eq!(split("a.b.c"), (PathBuf::from("a/b"), "c"));
     }
 
     #[test]
@@ -223,7 +270,7 @@ mod tests {
         assert_eq!(read(kept.path), "# edited\n");
         assert_eq!(files(&directory).len(), SOURCES.len());
         // A package directory removed whole comes back too, and so does a module's file.
-        fs::remove_dir_all(directory.join(TOP_LEVEL[0])).expect("remove the package");
+        fs::remove_dir_all(directory.join(MODULES[0])).expect("remove the package");
         fs::remove_file(directory.join("linecache.py")).expect("remove the module");
         ensure(&directory).expect("rewrite the library");
         assert_eq!(read(kept.path), kept.text);

@@ -1082,7 +1082,11 @@ Result<Command, CliError>` is CPython 3.15.2's parser (probed) for `-b -B -c -d 
 `CliError::Usage(line)` (the CLI appends `usage_text(argv0)`, status 2: `Unknown option: -Z`,
 `Argument expected for the -c option`) and `CliError::Fatal(text)` (status 1: invalid
 `PYTHONHASHSEED`, `PYTHONUTF8`, `-X utf8`, `int_max_str_digits`, `-X lazy_imports`/`PYTHON_LAZY_IMPORTS`
-(`all` or `normal`), `-X pathconfig_warnings`/`PYTHON_PATHCONFIG_WARNINGS` (0 or 1)). UTF-8 mode
+(`all` or `normal`), `-X pathconfig_warnings`/`PYTHON_PATHCONFIG_WARNINGS` (0 or 1),
+`-X mp_start_method`/`X2_MP_START_METHOD` (`fork`, `spawn` or `forkserver`; x2's own setting, ADR
+0169: the start method `multiprocessing` uses by default, read by x2's `multiprocessing/context.py`
+from `sys._xoptions` and the environment; `configure` raises `RuntimeError` when it is given and
+x2's own modules cannot be imported)). UTF-8 mode
 is on by default (PEP 686): `Flags::utf8_mode` is false only for `-X utf8=0`/`PYTHONUTF8=0`, and
 `Flags::default()` has it on. `Flags::lazy_imports` is `-X lazy_imports=all`/`PYTHON_LAZY_IMPORTS=all`
 (`sys.flags.lazy_imports` 1, else -1; the importer's initial `sys.get_lazy_imports()` mode). `-i`, `-v` and the
