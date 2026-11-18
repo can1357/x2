@@ -1,16 +1,14 @@
 //! `_pickle.Pickler`, its memo proxy and the `dump`/`dumps` save machinery.
 
 use core::cell::{Cell, RefCell};
-use core::hash::{BuildHasherDefault, Hasher};
-use std::collections::HashMap;
 
 use abi::Value;
 use objects::native::{self, NativeObject};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, TypeFlags, attribute,
-    buffer, bytes, container, descr, dict, float, instance, int, intern, list, number, string,
-    tuple,
+    buffer, bytes, container, descr, dict, float, instance, int, intern, list, mro, number,
+    string, tuple,
 };
 use vm::VmThread;
 
@@ -79,6 +77,8 @@ const NEXT_BUFFER: u8 = 0x97;
 const READONLY_BUFFER: u8 = 0x98;
 
 const BATCHSIZE: usize = 1000;
+/// The slots of a memo table's first allocation (a power of two): CPython's `MT_MINSIZE`.
+const MEMO_INITIAL: usize = 8;
 const FAST_NESTING_LIMIT: i64 = 50;
 const FRAME_SIZE_MIN: usize = 4;
 const FRAME_SIZE_TARGET: usize = 64 * 1024;
@@ -94,37 +94,120 @@ const BIN: usize = 4;
 const FAST: usize = 5;
 const FIELDS: u16 = 6;
 
-/// The pickler's identity-keyed memo: object id to (memo index, object).
+/// The pickler's identity-keyed memo: object ([`memo_key`]) to (memo index, object).
 #[derive(Default)]
 struct Memo {
     entries: MemoMap,
 }
 
-type MemoMap = HashMap<u128, (usize, Value), BuildHasherDefault<IdHasher>>;
+/// The memo key of `object`: its raw word, which identifies it exactly as `id()` does (one
+/// word per heap object, and immediates are their bits) but hashes and compares as one word.
+#[inline(always)]
+const fn memo_key(object: Value) -> u64 {
+    object.to_bits()
+}
 
-/// Hashes memo keys, object ids ([`Value::id`]), with one multiply as CPython's
-/// `PyMemoTable` hashes pointers, instead of SipHash: the memo is probed for every container
-/// a pickle saves, and ids are addresses, not caller-chosen data.
-#[derive(Default)]
-struct IdHasher(u64);
+/// CPython's `PyMemoTable`: an open-addressing table from [`memo_key`] to (memo index,
+/// object), probed linearly, kept under two thirds full by growing to four times (twice,
+/// past 50000 entries) its entries, in CPython's sizes (`__sizeof__`). The memo is probed
+/// for every container a pickle saves and grows with each, so it avoids a general hash
+/// map's hashing and growth costs; keys are addresses, not caller-chosen data.
+#[derive(Clone, Default)]
+struct MemoMap {
+    /// A power of two of slots, or none before the first insert.
+    slots: Vec<MemoSlot>,
+    /// The occupied slots.
+    len: usize,
+}
 
-impl Hasher for IdHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
+/// One slot of a [`MemoMap`]; empty while its object is `MISSING`.
+#[derive(Clone, Copy)]
+struct MemoSlot {
+    key: u64,
+    entry: (usize, Value),
+}
 
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+const EMPTY_SLOT: MemoSlot = MemoSlot {
+    key: 0,
+    entry: (0, Value::MISSING),
+};
+
+impl MemoMap {
+    /// The slot holding `key`, or the empty slot that ends its probe sequence. The table
+    /// has slots, and an empty one.
+    #[inline]
+    fn find(&self, key: u64) -> usize {
+        let mask = self.slots.len() - 1;
+        // Heap objects are 16-byte aligned: their low four bits never vary.
+        let mixed = key.rotate_right(4).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut index = (mixed ^ (mixed >> 32)) as usize & mask;
+        loop {
+            let slot = &self.slots[index];
+            if slot.key == key || slot.entry.1.is_missing() {
+                return index;
+            }
+            index = (index + 1) & mask;
         }
     }
 
-    fn write_u128(&mut self, id: u128) {
-        // Heap ids are 16-byte aligned addresses; immediates' ids exceed 64 bits.
-        let folded = (id as u64 ^ (id >> 64) as u64).rotate_right(4);
-        let mixed = folded.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        // Fold the well-mixed high bits down: the table indexes buckets with the low bits.
-        self.0 = mixed ^ (mixed >> 29);
+    #[inline]
+    fn get(&self, key: u64) -> Option<&(usize, Value)> {
+        if self.len == 0 {
+            return None;
+        }
+        let slot = &self.slots[self.find(key)];
+        (!slot.entry.1.is_missing()).then_some(&slot.entry)
+    }
+
+    fn insert(&mut self, key: u64, entry: (usize, Value)) {
+        if self.slots.is_empty() {
+            self.slots = vec![EMPTY_SLOT; MEMO_INITIAL];
+        }
+        let index = self.find(key);
+        if self.slots[index].entry.1.is_missing() {
+            self.len += 1;
+        }
+        self.slots[index] = MemoSlot { key, entry };
+        if self.len * 3 >= self.slots.len() * 2 {
+            self.grow();
+        }
+    }
+
+    /// `_PyMemoTable_ResizeTable`: rehashes into the smallest power of two of at least
+    /// [`MEMO_INITIAL`] slots that holds four (past 50000 entries, two) times the entries.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let wanted = self.len * if self.len > 50_000 { 2 } else { 4 };
+        let size = wanted.next_power_of_two().max(MEMO_INITIAL);
+        let old = core::mem::replace(&mut self.slots, vec![EMPTY_SLOT; size]);
+        for slot in old {
+            if !slot.entry.1.is_missing() {
+                let index = self.find(slot.key);
+                self.slots[index] = slot;
+            }
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// CPython's `mt_allocated`: the slots, of which a new table already has its minimum.
+    fn capacity(&self) -> usize {
+        self.slots.len().max(MEMO_INITIAL)
+    }
+
+    fn clear(&mut self) {
+        self.slots.fill(EMPTY_SLOT);
+        self.len = 0;
+    }
+
+    fn values(&self) -> impl Iterator<Item = &(usize, Value)> {
+        self.slots
+            .iter()
+            .filter(|slot| !slot.entry.1.is_missing())
+            .map(|slot| &slot.entry)
     }
 }
 
@@ -132,6 +215,9 @@ impl Hasher for IdHasher {
 #[derive(Default)]
 struct PicklerObject {
     memo: RefCell<Memo>,
+    /// Counts memo changes: unchanged across a tuple's elements, the memo gained nothing,
+    /// so the tuple (absent before) cannot be in it.
+    memo_epoch: Cell<u64>,
     proto: Cell<u8>,
     fix_imports: Cell<bool>,
     running: Cell<bool>,
@@ -147,8 +233,13 @@ unsafe impl NativeObject for PicklerObject {
     }
 
     fn external_bytes(&self) -> usize {
-        self.memo.borrow().entries.capacity() * 48
+        self.memo.borrow().entries.slots.capacity() * size_of::<MemoSlot>()
     }
+}
+
+/// Records a memo change ([`PicklerObject::memo_epoch`]).
+fn bump_epoch(data: &PicklerObject) {
+    data.memo_epoch.set(data.memo_epoch.get().wrapping_add(1));
 }
 
 fn payload(this: &Value) -> &PicklerObject {
@@ -183,9 +274,38 @@ fn new_tuple(rt: &mut Rt, items: &[Value]) -> PyResult<Value> {
     tuple::from_slice(rt, items)
 }
 
+thread_local! {
+    /// The output buffer of this thread's last finished dump, for the next one: a dump of
+    /// any size then writes into memory that is already allocated and touched.
+    static SPARE_OUTPUT: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+/// The largest output buffer kept for reuse.
+const SPARE_OUTPUT_MAX: usize = 1 << 20;
+
+/// An empty output buffer: the spare one, or a new one of 4 KiB (CPython's first size).
+fn take_output() -> Vec<u8> {
+    let mut out = SPARE_OUTPUT.take();
+    if out.capacity() == 0 {
+        out.reserve_exact(4096);
+    }
+    out
+}
+
+impl Drop for Save<'_> {
+    fn drop(&mut self) {
+        if self.out.capacity() <= SPARE_OUTPUT_MAX {
+            self.out.clear();
+            SPARE_OUTPUT.set(core::mem::take(&mut self.out));
+        }
+    }
+}
+
 /// One `dump` in progress: configuration, output buffer and framing state.
-struct Save {
+struct Save<'p> {
     pickler: Value,
+    /// The payload of `pickler`, which the caller keeps rooted for the dump.
+    state: &'p PicklerObject,
     proto: u8,
     bin: bool,
     fast: bool,
@@ -202,23 +322,50 @@ struct Save {
     frame_start: Option<usize>,
 }
 
-impl Save {
+impl Save<'_> {
     fn memo_index(&self, object: Value) -> Option<usize> {
-        payload(&self.pickler)
+        self.state
             .memo
             .borrow()
             .entries
-            .get(&object.id())
+            .get(memo_key(object))
             .map(|&(index, _)| index)
     }
 
-    /// `_Pickler_Write`.
+    /// `_Pickler_Write`. Inlined so opcode writes of constant length compile to a capacity
+    /// check and a few stores.
+    #[inline(always)]
     fn write(&mut self, data: &[u8]) {
         if self.framing && self.frame_start.is_none() {
-            self.frame_start = Some(self.out.len());
-            self.out.extend_from_slice(&[0xfe; FRAME_HEADER_SIZE]);
+            self.open_frame();
         }
-        self.out.extend_from_slice(data);
+        let length = self.out.len();
+        if self.out.capacity() - length < data.len() {
+            self.grow(data.len());
+        }
+        // SAFETY: the check above leaves room for `data.len()` more bytes past `length`,
+        // which the copy initialises before `set_len` exposes them.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.out.as_mut_ptr().add(length),
+                data.len(),
+            );
+            self.out.set_len(length + data.len());
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, additional: usize) {
+        self.out.reserve(additional);
+    }
+
+    /// Reserves the header of the frame the next write starts.
+    #[cold]
+    fn open_frame(&mut self) {
+        self.frame_start = Some(self.out.len());
+        self.out.extend_from_slice(&[0xfe; FRAME_HEADER_SIZE]);
     }
 
     /// `_Pickler_CommitFrame`.
@@ -251,15 +398,24 @@ impl Save {
     }
 
     /// `_Pickler_OpcodeBoundary`.
+    #[inline(always)]
     fn boundary(&mut self, rt: &mut Rt) -> PyResult<()> {
         let Some(start) = self.frame_start.filter(|_| self.framing) else {
             return Ok(());
         };
         if self.out.len() - start - FRAME_HEADER_SIZE >= FRAME_SIZE_TARGET {
-            self.commit_frame();
-            if self.write.is_some() {
-                self.flush_to_file(rt)?;
-            }
+            return self.end_frame(rt);
+        }
+        Ok(())
+    }
+
+    /// The full frame at an opcode boundary: commits it, and hands it to a file.
+    #[cold]
+    #[inline(never)]
+    fn end_frame(&mut self, rt: &mut Rt) -> PyResult<()> {
+        self.commit_frame();
+        if self.write.is_some() {
+            self.flush_to_file(rt)?;
         }
         Ok(())
     }
@@ -319,11 +475,12 @@ impl Save {
             return Ok(());
         }
         let index = {
-            let mut memo = payload(&self.pickler).memo.borrow_mut();
+            let mut memo = self.state.memo.borrow_mut();
             let index = memo.entries.len();
-            memo.entries.insert(object.id(), (index, object));
+            memo.entries.insert(memo_key(object), (index, object));
             index
         };
+        bump_epoch(self.state);
         barrier(rt, self.pickler);
         if self.proto >= 4 {
             self.write(&[MEMOIZE]);
@@ -396,23 +553,35 @@ impl Save {
         }
     }
 
+    /// `save_long` for an int that fits in 32 bits.
+    #[inline(always)]
+    fn save_int32(&mut self, value: i32) {
+        if self.bin {
+            let data = value.to_le_bytes();
+            if data[2] != 0 || data[3] != 0 {
+                self.write(&[BININT, data[0], data[1], data[2], data[3]]);
+            } else if data[1] != 0 {
+                self.write(&[BININT2, data[0], data[1]]);
+            } else {
+                self.write(&[BININT1, data[0]]);
+            }
+        } else {
+            self.save_int_text(value);
+        }
+    }
+
+    /// Protocol 0's `INT`: the decimal digits on a line.
+    #[inline(never)]
+    fn save_int_text(&mut self, value: i32) {
+        self.write(format!("I{value}\n").as_bytes());
+    }
+
     /// `save_long`.
     fn save_long(&mut self, rt: &mut Rt, object: Value) -> PyResult<()> {
         if let Some(value) = int::to_i64(object)
             && let Ok(value) = i32::try_from(value)
         {
-            if self.bin {
-                let data = value.to_le_bytes();
-                if data[2] != 0 || data[3] != 0 {
-                    self.write(&[BININT, data[0], data[1], data[2], data[3]]);
-                } else if data[1] != 0 {
-                    self.write(&[BININT2, data[0], data[1]]);
-                } else {
-                    self.write(&[BININT1, data[0]]);
-                }
-            } else {
-                self.write(format!("I{value}\n").as_bytes());
-            }
+            self.save_int32(value);
             return Ok(());
         }
         if self.proto >= 2 {
@@ -440,18 +609,24 @@ impl Save {
         Ok(())
     }
 
-    /// `save_float`.
+    /// `save_float`: `BINFLOAT` and the 8 big-endian bytes straight into the buffer.
+    #[inline(always)]
     fn save_float(&mut self, object: Value) {
         let number = object.as_f64();
         if self.bin {
-            let mut data = [BINFLOAT; 9];
-            data[1..].copy_from_slice(&number.to_be_bytes());
-            self.write(&data);
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = number.to_be_bytes();
+            self.write(&[BINFLOAT, b0, b1, b2, b3, b4, b5, b6, b7]);
         } else {
-            self.write(b"F");
-            self.write(float::repr_text(number).as_bytes());
-            self.write(b"\n");
+            self.save_float_text(number);
         }
+    }
+
+    /// Protocol 0's `FLOAT`: the repr on a line.
+    #[inline(never)]
+    fn save_float_text(&mut self, number: f64) {
+        self.write(b"F");
+        self.write(float::repr_text(number).as_bytes());
+        self.write(b"\n");
     }
 
     /// `_save_bytes_data`.
@@ -590,11 +765,21 @@ impl Save {
     fn save_unicode(&mut self, rt: &mut Rt, object: Value) -> PyResult<()> {
         let text = Gc::<string::Str>::downcast(object).expect("str");
         if self.bin {
-            // UTF-8 with surrogatepass: lone surrogates encode as three bytes.
-            let mut data = Vec::with_capacity(string::len(text));
-            for point in string::code_points(text) {
-                push_utf8(&mut data, point);
-            }
+            let encoded;
+            // ASCII is its own UTF-8.
+            let data = if let Some(units) =
+                string::narrow_units(&text).filter(|_| string::is_ascii(text))
+            {
+                units
+            } else {
+                // UTF-8 with surrogatepass: lone surrogates encode as three bytes.
+                let mut data = Vec::with_capacity(string::len(text));
+                for point in string::code_points(text) {
+                    push_utf8(&mut data, point);
+                }
+                encoded = data;
+                &encoded
+            };
             let size = data.len();
             let mut header = [0u8; 9];
             let length = if size <= 0xff && self.proto >= 4 {
@@ -615,7 +800,7 @@ impl Save {
                     "serializing a string larger than 4 GiB requires pickle protocol 4 or higher",
                 ));
             };
-            self.write_bytes(rt, &header[..length], &data, None)?;
+            self.write_bytes(rt, &header[..length], data, None)?;
         } else {
             let data = raw_unicode_escape(text);
             self.write(b"V");
@@ -642,6 +827,12 @@ impl Save {
         Ok(())
     }
 
+    /// Whether saving its elements memoized `tuple`, which was not memoized before, when
+    /// the memo was at `epoch`.
+    fn memoized_since(&self, epoch: u64, tuple: Value) -> bool {
+        self.state.memo_epoch.get() != epoch && self.memo_index(tuple).is_some()
+    }
+
     /// `save_tuple`.
     fn save_tuple(&mut self, rt: &mut Rt, object: Value) -> PyResult<()> {
         let length = tuple::len(Gc::<tuple::Tuple>::downcast(object).expect("tuple"));
@@ -653,9 +844,10 @@ impl Save {
             }
             return Ok(());
         }
+        let epoch = self.state.memo_epoch.get();
         if length <= 3 && self.proto >= 2 {
             self.store_tuple_elements(rt, object)?;
-            if self.memo_index(object).is_some() {
+            if self.memoized_since(epoch, object) {
                 for _ in 0..length {
                     self.write(&[POP]);
                 }
@@ -666,7 +858,7 @@ impl Save {
         }
         self.write(&[MARK]);
         self.store_tuple_elements(rt, object)?;
-        if self.memo_index(object).is_some() {
+        if self.memoized_since(epoch, object) {
             if self.bin {
                 self.write(&[POP_MARK]);
             } else {
@@ -750,35 +942,98 @@ impl Save {
         Ok(())
     }
 
-    /// `batch_list_exact`.
+    /// `batch_list_exact`: batches of `MARK` items `APPENDS`, a last lone item as `APPEND`.
     fn batch_list_exact(&mut self, rt: &mut Rt, object: Value) -> PyResult<()> {
         let items = Gc::<list::List>::downcast(object).expect("list");
-        if list::len(items) == 1 {
-            let item = list::item_at(items, 0).expect("one item");
-            if self.save(rt, item, false).is_err() {
-                return Err(Self::item_note(rt, object, 0));
-            }
-            self.write(&[APPEND]);
-            return Ok(());
-        }
+        let size = list::len(items);
         let mut total = 0;
         loop {
+            if size - total == 1 {
+                self.save_list_item(rt, object, items, total)?;
+                self.write(&[APPEND]);
+                return Ok(());
+            }
             let mut batch = 0;
             self.write(&[MARK]);
-            while let Some(item) = list::item_at(items, total) {
-                if self.save(rt, item, false).is_err() {
-                    return Err(Self::item_note(rt, object, total));
+            while total < list::len(items) {
+                let end = list::len(items).min(total + BATCHSIZE - batch);
+                let run = self.save_float_run(items, total, end);
+                if run == 0 {
+                    self.save_list_item(rt, object, items, total)?;
                 }
-                total += 1;
-                batch += 1;
+                total += run.max(1);
+                batch += run.max(1);
                 if batch == BATCHSIZE {
                     break;
                 }
             }
             self.write(&[APPENDS]);
-            if total >= list::len(items) {
-                break;
+            if list::len(items) != size {
+                return Err(rt.raise(Exc::RuntimeError, "list changed size during iteration"));
             }
+            if total >= size {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Saves the floats of `items` from `index` on, before `end`, while they are floats and
+    /// the current frame has room: what `save` writes for each (`BINFLOAT`), with one
+    /// capacity check for the run. Returns how many it saved.
+    #[inline(always)]
+    fn save_float_run(&mut self, items: Gc<list::List>, index: usize, end: usize) -> usize {
+        if !self.bin || self.persistent_id.is_some() {
+            return 0;
+        }
+        // `boundary` ends the frame before an opcode once it holds `FRAME_SIZE_TARGET`
+        // bytes; the opcode after that, which opens the next frame, is left to `save`.
+        let limit = match (self.framing, self.frame_start) {
+            (false, _) => usize::MAX,
+            (true, Some(start)) => start + FRAME_HEADER_SIZE + FRAME_SIZE_TARGET,
+            (true, None) => return 0,
+        };
+        let room = 9 * (end - index);
+        if self.out.capacity() - self.out.len() < room {
+            self.grow(room);
+        }
+        let mut next = index;
+        while next < end
+            && let Some(item) = list::item_at(items, next)
+            && item.is_float()
+            && self.out.len() < limit
+        {
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = item.as_f64().to_be_bytes();
+            let data = [BINFLOAT, b0, b1, b2, b3, b4, b5, b6, b7];
+            let length = self.out.len();
+            // SAFETY: the room reserved above covers 9 bytes for each item before `end`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    self.out.as_mut_ptr().add(length),
+                    data.len(),
+                );
+                self.out.set_len(length + data.len());
+            }
+            next += 1;
+        }
+        next - index
+    }
+
+    /// Saves `items[index]` of the list `object` (`PyList_GetItemRef` and `save`).
+    #[inline(always)]
+    fn save_list_item(
+        &mut self,
+        rt: &mut Rt,
+        object: Value,
+        items: Gc<list::List>,
+        index: usize,
+    ) -> PyResult<()> {
+        let saved = match list::item_at(items, index) {
+            Some(item) => self.save(rt, item, false),
+            None => Err(rt.raise(Exc::IndexError, "list index out of range")),
+        };
+        if saved.is_err() {
+            return Err(Self::item_note(rt, object, index));
         }
         Ok(())
     }
@@ -871,22 +1126,25 @@ impl Save {
         Ok(())
     }
 
-    /// `batch_dict_exact`.
+    /// `batch_dict_exact`: batches of `MARK` pairs `SETITEMS`, a last lone pair as `SETITEM`.
     fn batch_dict_exact(&mut self, rt: &mut Rt, object: Value) -> PyResult<()> {
         let mapping = Gc::<dict::Dict>::downcast(object).expect("dict");
         let size = dict::len(mapping);
         let mut cursor = 0;
-        if size == 1 {
-            let (key, value) = dict::next_item(mapping, &mut cursor).expect("one item");
-            self.save_pair(rt, object, key, value)?;
-            self.write(&[SETITEM]);
-            return Ok(());
-        }
+        let mut total = 0;
         loop {
+            if size - total == 1 {
+                if let Some((key, value)) = dict::next_item(mapping, &mut cursor) {
+                    self.save_pair(rt, object, key, value)?;
+                }
+                self.write(&[SETITEM]);
+                return Ok(());
+            }
             let mut batch = 0;
             self.write(&[MARK]);
             while let Some((key, value)) = dict::next_item(mapping, &mut cursor) {
                 self.save_pair(rt, object, key, value)?;
+                total += 1;
                 batch += 1;
                 if batch == BATCHSIZE {
                     break;
@@ -899,11 +1157,10 @@ impl Save {
                     "dictionary changed size during iteration",
                 ));
             }
-            if batch != BATCHSIZE {
-                break;
+            if total >= size {
+                return Ok(());
             }
         }
-        Ok(())
     }
 
     /// `save_dict` (exact dicts; subclasses go through `__reduce_ex__`).
@@ -990,11 +1247,10 @@ impl Save {
             if current != size {
                 return Err(rt.raise(Exc::RuntimeError, "set changed size during iteration"));
             }
-            if batch != BATCHSIZE {
-                break;
+            if index >= size {
+                return Ok(());
             }
         }
-        Ok(())
     }
 
     /// `save_frozenset`.
@@ -1517,8 +1773,31 @@ impl Save {
         Ok(())
     }
 
-    /// `save`.
+    /// `save`, with immediate floats and ints (the bulk of numeric data) inlined into the
+    /// container loops; their checks are pure, so testing them before `None` and `bool`
+    /// keeps CPython's dispatch.
+    #[inline(always)]
     fn save(&mut self, rt: &mut Rt, object: Value, pers_save: bool) -> PyResult<()> {
+        if pers_save || self.persistent_id.is_none() {
+            if object.is_float() {
+                self.boundary(rt)?;
+                self.save_float(object);
+                return Ok(());
+            }
+            if object.is_int()
+                && let Ok(value) = i32::try_from(object.as_int())
+            {
+                self.boundary(rt)?;
+                self.save_int32(value);
+                return Ok(());
+            }
+        }
+        self.save_slow(rt, object, pers_save)
+    }
+
+    /// `save` for everything but the inlined atoms.
+    #[inline(never)]
+    fn save_slow(&mut self, rt: &mut Rt, object: Value, pers_save: bool) -> PyResult<()> {
         self.boundary(rt)?;
         if !pers_save
             && let Some(function) = self.persistent_id
@@ -1695,8 +1974,20 @@ fn raw_unicode_escape(text: Gc<string::Str>) -> Vec<u8> {
     out
 }
 
+/// Whether `text` is `expected` (ASCII), without building a Rust string.
+fn str_equals(text: Gc<string::Str>, expected: &str) -> bool {
+    string::len(text) == expected.len()
+        && string::code_points(text).eq(expected.bytes().map(u32::from))
+}
+
 /// `get_dotted_path`: `name.split('.')` as a list of strings.
 fn dotted_path(rt: &mut Rt, name: Value) -> PyResult<Value> {
+    if let Some(text) = Gc::<string::Str>::exact(name)
+        && !string::code_points(text).any(|point| point == u32::from(b'.'))
+    {
+        // `str.split` returns an exact string without the separator itself.
+        return list::from_slice(rt, &[name]);
+    }
     let result = list::from_slice(rt, &[])?;
     let parts = Gc::<list::List>::downcast(result).expect("list");
     let text = Gc::<string::Str>::downcast(name).ok_or_else(|| {
@@ -1814,7 +2105,7 @@ fn check_module(
     if module.is_none() {
         return Ok(false);
     }
-    if Gc::<string::Str>::downcast(module_name).is_some_and(|name| name.to_string() == "__main__") {
+    if Gc::<string::Str>::downcast(module_name).is_some_and(|name| str_equals(name, "__main__")) {
         return Ok(false);
     }
     Ok(get_attribute(rt, module, path, false)? == Some(global))
@@ -1825,7 +2116,7 @@ fn whichmodule(rt: &mut Rt, global: Value, global_name: Value, path: Value) -> P
     let parts = Gc::<list::List>::downcast(path).expect("dotted path");
     let mut index = 0;
     while let Some(part) = list::item_at(parts, index) {
-        if Gc::<string::Str>::downcast(part).is_some_and(|part| part.to_string() == "<locals>") {
+        if Gc::<string::Str>::downcast(part).is_some_and(|part| str_equals(part, "<locals>")) {
             let message = format!("Can't pickle local object {}", repr_text(rt, global)?);
             return Err(pickling_error(rt, &message));
         }
@@ -1961,6 +2252,10 @@ fn resolve_persistent_id(rt: &mut Rt, pickler: Value) -> PyResult<Option<Value>>
     if !assigned.is_missing() {
         return Ok(Some(assigned));
     }
+    if own_getset(rt, pickler, "persistent_id")? {
+        // The getter would bind the default method.
+        return Ok(None);
+    }
     let key = intern::intern_static(rt, "persistent_id")?;
     let function = attribute::getattr(rt, pickler, key)?;
     if descr::native_def(function).is_some_and(|def| core::ptr::eq(def, &PERSISTENT_ID)) {
@@ -1969,8 +2264,28 @@ fn resolve_persistent_id(rt: &mut Rt, pickler: Value) -> PyResult<Option<Value>>
     Ok(Some(function))
 }
 
-fn new_save(rt: &mut Rt, pickler: Value, write: Option<Value>) -> PyResult<Save> {
-    let data = payload(&pickler);
+/// Whether `pickler.<name>` reaches `Pickler`'s own getset descriptor `name` through the
+/// generic attribute protocol (a data descriptor wins over the instance dict), so that its
+/// getter's answer follows from the pickler's fields without the call.
+fn own_getset(rt: &mut Rt, pickler: Value, name: &'static str) -> PyResult<bool> {
+    let ty = rt.type_of(pickler);
+    let base = registered(rt, &PICKLER_TYPE);
+    if ty == base {
+        return Ok(true);
+    }
+    let lookup = |rt: &mut Rt, ty: Gc<Type>, name: &'static str| -> PyResult<Option<Value>> {
+        let key = intern::intern_static(rt, name)?;
+        let key = Gc::<string::Str>::downcast(key).expect("interned str");
+        Ok(mro::lookup_cached(rt, ty, key))
+    };
+    Ok(lookup(rt, ty, "__getattribute__")? == lookup(rt, base, "__getattribute__")?
+        && lookup(rt, ty, "__getattr__")?.is_none()
+        && lookup(rt, ty, name)? == lookup(rt, base, name)?)
+}
+
+fn new_save<'p>(rt: &mut Rt, pickler: &'p Value, write: Option<Value>) -> PyResult<Save<'p>> {
+    let data = payload(pickler);
+    let pickler = *pickler;
     let proto = data.proto.get();
     let fix_imports = data.fix_imports.get();
     let bin = field(rt, pickler, BIN);
@@ -1982,6 +2297,7 @@ fn new_save(rt: &mut Rt, pickler: Value, write: Option<Value>) -> PyResult<Save>
     let reducer_override = attribute::getattr_opt(rt, pickler, key)?;
     Ok(Save {
         pickler,
+        state: data,
         proto,
         bin: bin.as_int() != 0,
         fast: fast.as_int() != 0,
@@ -1994,7 +2310,7 @@ fn new_save(rt: &mut Rt, pickler: Value, write: Option<Value>) -> PyResult<Save>
         buffer_callback: (!callback.is_none()).then_some(callback),
         fast_nesting: 0,
         fast_memo: None,
-        out: Vec::with_capacity(4096),
+        out: take_output(),
         frame_start: None,
     })
 }
@@ -2049,7 +2365,7 @@ pub(super) fn dump_function(
     if let Some(callback) = buffer_callback(rt, callback, proto)? {
         set_field(rt, pickler, BUFFER_CALLBACK, callback);
     }
-    let mut save = new_save(rt, pickler, write)?;
+    let mut save = new_save(rt, &pickler, write)?;
     save.dump(rt, object)?;
     if write.is_some() {
         save.flush_to_file(rt)?;
@@ -2081,6 +2397,7 @@ fn pickler_init(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
     }
     if !field(rt, this, WRITE).is_missing() {
         data.memo.borrow_mut().entries.clear();
+        bump_epoch(data);
         for (index, value) in [
             (WRITE, Value::MISSING),
             (DISPATCH, Value::MISSING),
@@ -2097,7 +2414,9 @@ fn pickler_init(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
         set_field(rt, this, BUFFER_CALLBACK, callback);
     }
     set_field(rt, this, FAST, Value::int(0).expect("zero"));
-    if field(rt, this, DISPATCH).is_missing() {
+    // With `Pickler`'s own getter, the attribute is the (missing) field: skip building the
+    // AttributeError it would raise.
+    if field(rt, this, DISPATCH).is_missing() && !own_getset(rt, this, "dispatch_table")? {
         let key = intern::intern_static(rt, "dispatch_table")?;
         if let Some(table) = attribute::getattr_opt(rt, this, key)? {
             set_field(rt, this, DISPATCH, table);
@@ -2120,7 +2439,7 @@ fn pickler_dump(rt: &mut Rt, this: Value, object: Value) -> PyResult<Value> {
         return Err(rt.raise(Exc::RuntimeError, "Pickler object is already used"));
     }
     data.running.set(true);
-    let result = new_save(rt, this, Some(write)).and_then(|mut save| {
+    let result = new_save(rt, &this, Some(write)).and_then(|mut save| {
         save.dump(rt, object)?;
         save.flush_to_file(rt)
     });
@@ -2129,7 +2448,9 @@ fn pickler_dump(rt: &mut Rt, this: Value, object: Value) -> PyResult<Value> {
 }
 
 fn pickler_clear_memo(_: &mut Rt, this: Value) -> PyResult<Value> {
-    payload(&this).memo.borrow_mut().entries.clear();
+    let data = payload(&this);
+    data.memo.borrow_mut().entries.clear();
+    bump_epoch(data);
     Ok(Value::NONE)
 }
 
@@ -2249,7 +2570,7 @@ fn set_memo(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
             };
             let index = number::index_isize(rt, tuple::item(pair, 0), Some(Exc::OverflowError))?;
             let object = tuple::item(pair, 1);
-            entries.insert(object.id(), (index as usize, object));
+            entries.insert(memo_key(object), (index as usize, object));
         }
     } else {
         return Err(rt.raise(
@@ -2260,7 +2581,9 @@ fn set_memo(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
             ),
         ));
     }
-    payload(&this).memo.borrow_mut().entries = entries;
+    let data = payload(&this);
+    data.memo.borrow_mut().entries = entries;
+    bump_epoch(data);
     barrier(rt, this);
     Ok(())
 }
@@ -2271,7 +2594,9 @@ fn proxy_pickler(rt: &Rt, this: Value) -> Value {
 
 fn proxy_clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let pickler = proxy_pickler(rt, this);
-    payload(&pickler).memo.borrow_mut().entries.clear();
+    let data = payload(&pickler);
+    data.memo.borrow_mut().entries.clear();
+    bump_epoch(data);
     Ok(Value::NONE)
 }
 

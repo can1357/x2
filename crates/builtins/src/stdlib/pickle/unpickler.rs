@@ -29,6 +29,8 @@ const MIN_READ_BUF_SIZE: usize = 1 << 20;
 
 /// `MEMO_SIZE`: the memo array slots an unpickler starts with.
 const MEMO_SIZE: usize = 32;
+/// The `BINFLOAT` opcode.
+const BINFLOAT: u8 = b'G';
 
 // Unpickler instance fields.
 const READ: usize = 0;
@@ -105,7 +107,10 @@ fn buffer_bytes(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
     if let Some(data) = Gc::<bytes::Bytes>::downcast(value) {
         return Ok(bytes::as_bytes(&data).to_vec());
     }
-    buffer::to_vec(rt, value)
+    buffer::with_contiguous_export(rt, value, |_, span| {
+        // SAFETY: the export pins the span for the body, which only copies it.
+        Ok(unsafe { &*span }.to_vec())
+    })
 }
 
 fn calc_binsize(data: &[u8]) -> Option<usize> {
@@ -131,8 +136,10 @@ fn calc_binint(data: &[u8]) -> i64 {
 }
 
 /// One `load` in progress.
-struct Load {
+struct Load<'a> {
     this: Value,
+    /// The payload of `this`, which the caller keeps rooted for the load.
+    state: &'a UnpicklerObject,
     input: Vec<u8>,
     next: usize,
     prefetched: usize,
@@ -144,14 +151,16 @@ struct Load {
     readinto: Option<Value>,
     peek: Option<Value>,
     buffers: Option<Value>,
-    persistent_hook: Value,
+    /// The `persistent_load` to call; `None` for the default, which only raises.
+    persistent_hook: Option<Value>,
     encoding: String,
     errors: String,
 }
 
-impl Load {
-    fn state(&self) -> &UnpicklerObject {
-        payload(&self.this)
+impl Load<'_> {
+    #[inline(always)]
+    const fn state(&self) -> &UnpicklerObject {
+        self.state
     }
 
     fn underflow(&self, rt: &mut Rt) -> Raised {
@@ -208,17 +217,17 @@ impl Load {
         if start < self.fence() {
             return Err(self.underflow(rt));
         }
-        let items: Vec<Value> = self.state().stack.borrow()[start..].to_vec();
-        // The items stay traced on the stack until the tuple holds them.
-        let result = tuple::from_slice(rt, &items)?;
+        // The items stay traced on the stack, which does not change while the tuple is
+        // allocated, until the tuple holds them.
+        let result = tuple::from_slice(rt, &self.state().stack.borrow()[start..])?;
         self.truncate(start);
         Ok(result)
     }
 
     /// `Pdata_poplist`.
     fn pop_list(&self, rt: &mut Rt, start: usize) -> PyResult<Value> {
-        let items: Vec<Value> = self.state().stack.borrow()[start..].to_vec();
-        let result = list::from_slice(rt, &items)?;
+        // As in `pop_tuple`.
+        let result = list::from_slice(rt, &self.state().stack.borrow()[start..])?;
         self.truncate(start);
         Ok(result)
     }
@@ -494,7 +503,7 @@ impl Load {
     }
 
     fn memo_put(&self, rt: &Rt, index: usize, value: Value) {
-        memo_put(rt, self.this, index, value);
+        memo_put(rt, self.this, self.state, index, value);
     }
 
     fn memo_missing(rt: &mut Rt, index: isize) -> Raised {
@@ -588,10 +597,25 @@ impl Load {
         Ok(())
     }
 
+    /// `load_binfloat`, which also takes the `BINFLOAT`s that directly follow in the buffer
+    /// (a list of floats) without a dispatch each: the same reads, one stack borrow.
     fn load_binfloat(&mut self, rt: &mut Rt) -> PyResult<()> {
         let start = self.read(rt, 8)?;
-        let data: [u8; 8] = self.bytes_at(start, 8).try_into().expect("eight bytes");
-        self.push(rt, Value::from_f64(f64::from_be_bytes(data)));
+        let end = self.input_len();
+        let mut next = start;
+        let mut stack = self.state.stack.borrow_mut();
+        loop {
+            let data: [u8; 8] = self.input[next..next + 8].try_into().expect("eight bytes");
+            stack.push(Value::from_f64(f64::from_be_bytes(data)));
+            next += 8;
+            if end - next < 9 || self.input[next] != BINFLOAT {
+                break;
+            }
+            next += 1;
+        }
+        drop(stack);
+        self.next = next;
+        barrier(rt, self.this);
         Ok(())
     }
 
@@ -960,14 +984,22 @@ impl Load {
                 return Err(raised);
             }
         };
-        let value = rt.call(self.persistent_hook, &[pid])?;
+        let value = self.persistent_load(rt, pid)?;
         self.push(rt, value);
         Ok(())
     }
 
+    /// Calls `persistent_load(pid)`.
+    fn persistent_load(&self, rt: &mut Rt, pid: Value) -> PyResult<Value> {
+        match self.persistent_hook {
+            Some(hook) => rt.call(hook, &[pid]),
+            None => Err(no_persistent_load(rt)),
+        }
+    }
+
     fn load_binpersid(&self, rt: &mut Rt) -> PyResult<()> {
         let pid = self.pop(rt)?;
-        let value = rt.call(self.persistent_hook, &[pid])?;
+        let value = self.persistent_load(rt, pid)?;
         self.push(rt, value);
         Ok(())
     }
@@ -1436,7 +1468,7 @@ impl Load {
 
     /// Saves the input position for the next `load` on the same unpickler.
     fn store(self) {
-        let data = payload(&self.this);
+        let data = self.state;
         *data.input.borrow_mut() = self.input;
         data.next_read.set(self.next);
         data.prefetched.set(self.prefetched);
@@ -1445,8 +1477,7 @@ impl Load {
 }
 
 /// `_Unpickler_MemoPut`.
-fn memo_put(rt: &Rt, this: Value, index: usize, value: Value) {
-    let data = payload(&this);
+fn memo_put(rt: &Rt, this: Value, data: &UnpicklerObject, index: usize, value: Value) {
     {
         let mut memo = data.memo.borrow_mut();
         if index >= memo.len() && index > data.memo_len.get() * 2 {
@@ -1528,11 +1559,20 @@ fn optional(value: Value) -> Option<Value> {
 
 /// Runs `load` on an initialised unpickler.
 fn run_load(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let key = intern::intern_static(rt, "persistent_load")?;
-    let persistent_load = attribute::getattr(rt, this, key)?;
+    // An exact `Unpickler` without an assigned `persistent_load` has the default method,
+    // which only raises: skip binding it for every load.
+    let persistent_load = if rt.type_of(this) == registered(rt, &UNPICKLER_TYPE)
+        && field(rt, this, PERSISTENT_LOAD_ATTR).is_missing()
+    {
+        None
+    } else {
+        let key = intern::intern_static(rt, "persistent_load")?;
+        Some(attribute::getattr(rt, this, key)?)
+    };
     let data = payload(&this);
     let mut load = Load {
         this,
+        state: data,
         input: core::mem::take(&mut *data.input.borrow_mut()),
         next: data.next_read.get(),
         prefetched: data.prefetched.get(),
@@ -1714,10 +1754,14 @@ static PERSISTENT_LOAD: MethodDef =
         .with_doc("persistent_load($self, pid, /)\n--\n\n");
 
 fn default_persistent_load(rt: &mut Rt, _: Value, _: Value) -> PyResult<Value> {
-    Err(unpickling_error(
+    Err(no_persistent_load(rt))
+}
+
+fn no_persistent_load(rt: &mut Rt) -> Raised {
+    unpickling_error(
         rt,
         "A load persistent id instruction was encountered, but no persistent_load function was specified.",
-    ))
+    )
 }
 
 fn get_persistent_load(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -1790,7 +1834,7 @@ fn set_memo(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
         if index < 0 {
             return Err(rt.raise(Exc::ValueError, "memo key must be positive integers."));
         }
-        memo_put(rt, this, index as usize, item);
+        memo_put(rt, this, payload(&this), index as usize, item);
     }
     *payload(&this).memo.borrow_mut() = vec![Value::MISSING; size];
     Ok(())
