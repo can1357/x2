@@ -2685,6 +2685,38 @@ impl Engine {
         Ok(true)
     }
 
+    /// Makes the root loop trace `id`, installed without `LOOP` and ending at its own anchor,
+    /// a loop: its tail's fast exit block, which writes the state back to the frame, enters
+    /// the trace again instead of leaving, so every pass runs the trace's slot loads and
+    /// guards once more (its `POLL` still leaves for a pending poll). `false` when the tail
+    /// has no fast exit block: the trace then leaves at the header after every pass.
+    pub(crate) fn link_own_tail(&self, id: u32) -> bool {
+        let Some(trace) = self.trace(id) else {
+            return false;
+        };
+        let Some(exitno) = trace.tail.get() else {
+            return false;
+        };
+        let at_anchor = trace.parent.is_none()
+            && trace.kind == AnchorKind::Loop
+            && trace.tail_code.get().is_none()
+            && trace
+                .snapshots
+                .get(exitno as usize)
+                .is_some_and(|snapshot| snapshot.frames.is_empty() && snapshot.pc == trace.anchor);
+        let linked = at_anchor
+            && self
+                .link_fast_tail(&trace, exitno, trace.entry)
+                .unwrap_or(false);
+        if linked {
+            self.rearm_exit(id, exitno, u32::MAX);
+            self.dump_trace(format_args!(
+                "link tail {exitno} of trace {id} to its own start"
+            ));
+        }
+        linked
+    }
+
     /// Writes the patch `writes` (`(offset from the trace's first byte, bytes)`) linking exit
     /// `exitno` of `trace`, keeping the replaced bytes for `unlink_side`.
     fn apply_link(

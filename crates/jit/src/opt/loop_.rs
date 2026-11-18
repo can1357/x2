@@ -22,6 +22,13 @@
 //! 5. Loop-carried values get `PHI`s below the body: candidates are collected while copying,
 //!    redundant ones (invariants, values whose next-iteration copy is never used) are
 //!    eliminated in LuaJIT's five passes (`loop_emit_phi`).
+//! 6. A loop may carry only as many values of a register class as the backend has registers
+//!    for ([`Carried`]): its assembler gives a `PHI` a register while two are free and
+//!    shuffles no spill slots (`asm::phi`, LuaJIT `LJ_TRERR_NYIPHI`). When the `PHI`s left
+//!    exceed that, the loads whose forwarding to the previous iteration's store made the most
+//!    of them (the value and what is derived from it: its unboxed view, addresses into it,
+//!    fields loaded through it) are copied as loads instead, reading the memory the store
+//!    wrote, and the body is copied again; at most [`CAP_ROUNDS`] times.
 //!
 //! A loop-carried value whose type changes around the loop (a slot loaded as `int` that holds
 //! a `float` at the back edge, a bool that flips) is a type instability (LuaJIT
@@ -42,6 +49,44 @@ use crate::opt::{Folded, Opt};
 
 /// Most `PHI`s a loop may have (LuaJIT `LJ_MAX_PHI`).
 pub const MAX_PHI: usize = 64;
+
+/// Times a loop body is copied again with more loads left unforwarded ([`Carried`]).
+const CAP_ROUNDS: usize = 3;
+
+/// How many loop-carried values of each register class a loop may keep (module docs, 6).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Carried {
+    /// Values in general-purpose registers (everything but floats).
+    pub gpr: usize,
+    /// Float values.
+    pub fpr: usize,
+}
+
+impl Carried {
+    /// No cap but [`MAX_PHI`].
+    pub const UNLIMITED: Self = Self {
+        gpr: MAX_PHI,
+        fpr: MAX_PHI,
+    };
+
+    /// What the host's backend carries in registers: one less than it can allocate of each
+    /// class (the assembler gives a `PHI` a register while two are free).
+    #[cfg(target_arch = "x86_64")]
+    pub const HOST: Self = Self {
+        gpr: crate::target::x64::ALLOCATABLE_GPRS.len() as usize - 1,
+        fpr: crate::target::x64::ALLOCATABLE_FPRS.len() as usize - 1,
+    };
+    /// What the host's backend carries in registers: one less than it can allocate of each
+    /// class (the assembler gives a `PHI` a register while two are free).
+    #[cfg(target_arch = "aarch64")]
+    pub const HOST: Self = Self {
+        gpr: crate::target::arm64::ALLOCATABLE_GPRS.len() as usize - 1,
+        fpr: crate::target::arm64::ALLOCATABLE_FPRS.len() as usize - 1,
+    };
+    /// No backend for this host: no cap.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub const HOST: Self = Self::UNLIMITED;
+}
 
 /// Why a loop could not be optimised; the trace is left unchanged.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -114,6 +159,8 @@ struct Unroll {
     subst: Vec<IrRef>,
     /// `PHI` candidates (pre-roll refs).
     phis: Vec<IrRef>,
+    /// The candidates a forwarded load made, each with that load (a pre-roll instruction).
+    forwarded: Vec<(IrRef, u16)>,
 }
 
 impl Unroll {
@@ -137,12 +184,20 @@ impl Unroll {
     }
 }
 
-/// Optimises the loop the recorder left in `buf` (module docs). On failure `buf` is exactly
-/// as it was.
+/// Optimises the loop the recorder left in `buf` (module docs) for the host's backend. On
+/// failure `buf` is exactly as it was.
 ///
 /// # Errors
 /// Why the loop was left unoptimised.
 pub fn optimize(buf: &mut IrBuf, opt: &mut Opt) -> Result<(), LoopError> {
+    optimize_within(buf, opt, Carried::HOST)
+}
+
+/// [`optimize`] for a backend that carries `carried` values around a loop.
+///
+/// # Errors
+/// Why the loop was left unoptimised.
+pub fn optimize_within(buf: &mut IrBuf, opt: &mut Opt, carried: Carried) -> Result<(), LoopError> {
     let invar = buf.nins();
     let nsnap = buf.snaps().len();
     if nsnap < 2 {
@@ -163,11 +218,106 @@ pub fn optimize(buf: &mut IrBuf, opt: &mut Opt) -> Result<(), LoopError> {
     if loopmap.iter().any(|e| e.is_frame()) {
         return Err(LoopError::Frames);
     }
-    let result = unroll(buf, opt, invar, nsnap, &loopmap);
-    if result.is_err() {
+    // The loads copied as loads (module docs, 6): none at first.
+    let mut unforwarded: Vec<u16> = Vec::new();
+    for round in 0..=CAP_ROUNDS {
+        let state = match unroll(buf, opt, invar, nsnap, &loopmap, &unforwarded) {
+            Ok(state) => state,
+            Err(error) => {
+                loop_undo(buf, invar, looped, &loopmap);
+                return Err(error);
+            }
+        };
+        if round == CAP_ROUNDS {
+            break;
+        }
+        let more: Vec<u16> = over_the_cap(buf, &state, carried)
+            .into_iter()
+            .filter(|load| !unforwarded.contains(load))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
         loop_undo(buf, invar, looped, &loopmap);
+        unforwarded.extend(more);
     }
-    result
+    Ok(())
+}
+
+/// The loads to copy as loads so that the loop `state` describes keeps within `carried`:
+/// empty when it does, or when no forwarded load made the `PHI`s over the cap.
+fn over_the_cap(buf: &IrBuf, state: &Unroll, carried: Carried) -> Vec<u16> {
+    let invar = state.invar;
+    let float = |r: IrRef| buf.ty(r).base() == IrType::FLT;
+    let lefts: Vec<IrRef> = (invar.0 + 1..buf.nins().0)
+        .map(IrRef)
+        .filter(|&r| buf.op(r) == IrOp::PHI)
+        .map(|r| buf.ins(r).ref1())
+        .collect();
+    let floats = lefts.iter().filter(|&&r| float(r)).count();
+    let mut excess = [
+        (lefts.len() - floats).saturating_sub(carried.gpr),
+        floats.saturating_sub(carried.fpr),
+    ];
+    if excess == [0, 0] {
+        return Vec::new();
+    }
+    // The forwarded load a carried value comes from: its own, or that of the value it is
+    // derived from (through its defining instruction's operands, nearest first).
+    let origin = |left: IrRef| -> Option<u16> {
+        let mut work = vec![left];
+        let mut steps = 0;
+        while let Some(r) = work.pop() {
+            if let Some(&(_, load)) = state.forwarded.iter().find(|(made, _)| *made == r) {
+                return Some(load);
+            }
+            steps += 1;
+            if steps > MAX_PHI || r.is_const() || r < IrRef::FIRST || r >= invar {
+                continue;
+            }
+            let ins = buf.ins(r);
+            let info = ins.op().info();
+            for (mode, operand) in [(info.op2, ins.op2), (info.op1, ins.op1)] {
+                if mode == Operand::Ref && operand >= REF_BIAS && operand < r.0 {
+                    work.push(IrRef(operand));
+                }
+            }
+        }
+        None
+    };
+    // Per load: the carried values of each class it accounts for.
+    let mut loads: Vec<(u16, [usize; 2])> = Vec::new();
+    for &left in &lefts {
+        let Some(load) = origin(left) else {
+            continue;
+        };
+        let class = usize::from(float(left));
+        match loads.iter_mut().find(|(known, _)| *known == load) {
+            Some((_, counts)) => counts[class] += 1,
+            None => {
+                let mut counts = [0, 0];
+                counts[class] = 1;
+                loads.push((load, counts));
+            }
+        }
+    }
+    // The costliest first (the later one of two alike: the earlier is the likelier to be
+    // loop state proper), until each class is within its cap.
+    let mut picked = Vec::new();
+    for class in 0..2 {
+        loads.sort_by(|a, b| b.1[class].cmp(&a.1[class]).then(b.0.cmp(&a.0)));
+        for &(load, counts) in &loads {
+            if excess[class] == 0 || counts[class] == 0 {
+                break;
+            }
+            if !picked.contains(&load) {
+                picked.push(load);
+                excess[0] = excess[0].saturating_sub(counts[0]);
+                excess[1] = excess[1].saturating_sub(counts[1]);
+            }
+        }
+    }
+    picked
 }
 
 /// Copy-substitutes the recorded iteration after `LOOP` and emits the `PHI`s.
@@ -177,7 +327,8 @@ fn unroll(
     invar: IrRef,
     nsnap: usize,
     loopmap: &[SnapEntry],
-) -> Result<(), LoopError> {
+    unforwarded: &[u16],
+) -> Result<Unroll, LoopError> {
     // Snapshot 0 at the header with nothing changed covers nothing in the body: the copies of
     // its instructions run under the loop snapshot, the state at the start of every body
     // iteration (LuaJIT starts at snapshot 1). One the recorder moved past the header is
@@ -188,6 +339,7 @@ fn unroll(
         invar,
         subst: (REF_BIAS..invar.0).map(IrRef).collect(),
         phis: Vec::new(),
+        forwarded: Vec::new(),
     };
     let first_callg = (IrRef::FIRST.0..invar.0)
         .map(IrRef)
@@ -268,6 +420,10 @@ fn unroll(
             if let Some(alloc) = carried_unbox(buf, invar, (op, t), op1, op2) {
                 carried.push((IrRef(op1), alloc));
                 alloc
+            } else if unforwarded.contains(&ins) {
+                // Over the cap with it forwarded (module docs, 6): the load itself, which
+                // reads what the previous iteration stored.
+                buf.emit(op, t, op1, op2)?
             } else {
                 match opt.emit(buf, op, t, op1, op2)? {
                     Folded::Ref(r) => r,
@@ -285,6 +441,9 @@ fn unroll(
             // be the recorded one.
             if !r.is_const() && !has(buf, r, IrType::PHI) && !is_pri(buf.ty(r)) {
                 state.candidate(buf, r)?;
+                if memory_load(op) {
+                    state.forwarded.push((r, ins));
+                }
             }
             if buf.ty(r).base() != t.base() {
                 return Err(LoopError::TypeInstability);
@@ -302,6 +461,9 @@ fn unroll(
                 // value (a load from a loop-carried allocation forwarded to the pre-roll's
                 // store).
                 state.candidate(buf, hint)?;
+                if memory_load(op) {
+                    state.forwarded.push((hint, ins));
+                }
             }
         }
     }
@@ -329,7 +491,13 @@ fn unroll(
     buf.snapshot(snap.pc, snap.topslot, 0, snap.flags, &back)?;
     buf.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0)?;
     let carried_values = image_carried(buf, &state);
-    emit_phis(buf, &mut state, onsnap, loopmap, &carried_values)
+    emit_phis(buf, &mut state, onsnap, loopmap, &carried_values)?;
+    Ok(state)
+}
+
+/// True for the loads the memory optimiser forwards (`FLOAD`, `ALOAD`, `ILOAD`, `XLOAD`).
+const fn memory_load(op: IrOp) -> bool {
+    matches!(op, IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD)
 }
 
 /// The pre-roll allocations a generator image slot carries around the loop (jit-ir.md

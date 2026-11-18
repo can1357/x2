@@ -159,3 +159,25 @@ fn a_yield_boxes_no_dead_temporary() {
         "a trace boxes a wide int:\n{listing}"
     );
 }
+
+/// A loop that carries twenty ints, some into each other. Where the registers suffice
+/// (arm64) it is an optimised loop; where they do not (x86-64: twelve) the assembler gives
+/// the loop's `PHI`s up, and the recorded iteration is installed without `LOOP`, its tail
+/// entering it again. Either way the loop anchor keeps a trace: it is not given up to the
+/// interpreter, and not retired for leaving at every pass.
+#[test]
+fn a_loop_carrying_more_values_than_registers_keeps_a_trace() {
+    let program = data!("jit_shape_carried.py");
+    same_everywhere(program, "552381\n");
+    let (_, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
+    assert!(
+        !log.contains("PHI shuffling too complex"),
+        "the loop was given up:\n{log}"
+    );
+    assert!(
+        log.lines()
+            .any(|line| line.starts_with("[jit] install trace") && line.contains(": loop at pc ")),
+        "no trace at the loop anchor:\n{log}"
+    );
+    assert!(!log.contains("retire trace"), "the loop's trace was retired:\n{log}");
+}

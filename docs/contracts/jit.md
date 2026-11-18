@@ -1589,6 +1589,26 @@ follows the last instruction.
   values whose body copy no instruction or snapshot uses. Each remaining candidate gets one
   `PHI lref rref` below the `POLL`; both operands carry the `PHI` flag (pre-roll `lref`, and
   body `rref` when it is above `LOOP`). There are at most `MAX_PHI` = 64.
+- **The cap on carried values** (`loop_::Carried`, `optimize_within`). The assembler gives a
+  `PHI` a register while two of its class are free and shuffles no spill slots (`asm::phi`,
+  LuaJIT `NYIPHI`), so a loop keeps at most one value less than the backend's allocatable
+  registers of a class in `PHI`s (`Carried::HOST`: 11 general and 14 float on x86-64, 23 and
+  31 on arm64). When the `PHI`s left after the five passes exceed that, the forwarded loads
+  that made the most of them are found: each `PHI` is traced through its defining
+  instruction's operands to the body load whose forwarding to the previous iteration's
+  store made its candidate (a carried object costs its boxed value, its unboxed view, the
+  addresses into it and the fields loaded through it). The loop is undone and copied again
+  with those loads emitted as loads (unforwarded, reading what the previous iteration
+  stored), at most `CAP_ROUNDS` = 3 times. Carried values no load made (slots, arithmetic)
+  cannot be given up this way and stay.
+- **A loop the assembler gives up** (`jit::compile`, `AsmError::PhiTooComplex` on a `Link::Loop`
+  trace) is installed as the recorded iteration without `LOOP` (`Finished::plain`, ending at
+  the header with `Link::Stop`), its tail given a fast exit block even though it resumes at
+  the root's anchor (it ran the whole trace: that is progress) and patched to enter the
+  trace again (`Engine::link_own_tail`, the event `link tail N of trace T to its own start`):
+  every pass writes the frame back and runs the trace's slot loads and guards once more.
+  Without this the loop anchor was penalised into a blacklist and the loop ran in the
+  interpreter and in whatever traces its calls grew.
 - **Failures** (`LoopError`): `TypeInstability` (a loop-carried value's type differs from
   the recorded one, e.g. an int slot that ends a float, a flipping bool), `GuardFails`,
   `TooManyPhis`, `Frames`, `NotALoop`, `Full`. Every failure is undone (`loop_undo`): IR and

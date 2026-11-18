@@ -967,3 +967,117 @@ fn range_bounded_loops_exit_like_the_plain_trace() {
         }
     }
 }
+
+// ── the cap on carried values ──────────────────────────────────────────────────────────────
+
+/// `while n > cell.a: cell.a += 1; cell.b += 2` on an instance's two inline values: each
+/// iteration stores what the next one loads, so forwarding carries both in registers.
+fn cells_plain() -> String {
+    trace(
+        "k K004 obj KOBJ 0x5000
+k K006 int KINT 1
+k K008 int KINT 2
+",
+        "snap 0 ins 0002 pc 4 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 ptr IREF K004 #0
+0003 > int ILOAD 0002
+0004 > int ADDOV 0003 K006
+0005 val BOX 0004
+0006 nil ISTORE 0002 0005
+0007 ptr IREF K004 #1
+0008 > int ILOAD 0007
+0009 > int ADDOV 0008 K008
+0010 val BOX 0009
+0011 nil ISTORE 0007 0010
+0012 > int SLOAD #0 #0x1
+0013 > nil GT 0012 0004
+snap 1 ins 0014 pc 4 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+",
+    )
+}
+
+/// [`cells_plain`] optimised for a backend carrying `gpr` values, verified.
+fn cells_looped(gpr: usize) -> IrBuf {
+    let mut buf = load(&cells_plain());
+    let carried = super::Carried {
+        gpr,
+        fpr: super::MAX_PHI,
+    };
+    super::optimize_within(&mut buf, &mut range_opt(), carried)
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    verify(&buf, None).unwrap_or_else(|error| panic!("verify: {error:?}\n{}", dump(&buf)));
+    buf
+}
+
+#[test]
+fn forwarded_loads_over_the_cap_are_loaded_again() {
+    // Room for both: each cell's value is a `PHI`, the body loads nothing.
+    let free = cells_looped(2);
+    assert_eq!(body_count(&free, IrOp::PHI), 2, "\n{}", dump(&free));
+    assert_eq!(body_count(&free, IrOp::ILOAD), 0, "\n{}", dump(&free));
+    // Room for one: the other cell is read from memory in the body.
+    let one = cells_looped(1);
+    assert_eq!(body_count(&one, IrOp::PHI), 1, "\n{}", dump(&one));
+    assert_eq!(body_count(&one, IrOp::ILOAD), 1, "\n{}", dump(&one));
+    // Room for none: both are.
+    let none = cells_looped(0);
+    assert_eq!(body_count(&none, IrOp::PHI), 0, "\n{}", dump(&none));
+    assert_eq!(body_count(&none, IrOp::ILOAD), 2, "\n{}", dump(&none));
+    // Every body store stays: the next iteration's load reads it.
+    for buf in [&free, &one, &none] {
+        assert_eq!(body_count(buf, IrOp::ISTORE), 2, "\n{}", dump(buf));
+    }
+}
+
+#[test]
+fn capped_loops_exit_like_the_plain_trace() {
+    let plain = load(&cells_plain());
+    let int = |v: i64| Value::int(v).expect("immediate").to_bits();
+    let cell = |index: u16| 0x5000 + u64::from(crate::ir::field::inline_value_offset(index));
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for gpr in [0, 1, 2] {
+        let optimised = cells_looped(gpr);
+        for _ in 0..60 {
+            let (n, a, b) = (rng.int(-5, 80), rng.int(-5, 40), rng.int(0, 9));
+            let b = if rng.int(0, 5) == 0 {
+                // The second cell's add overflows after a few iterations.
+                Value::INT_MAX - b
+            } else {
+                b
+            };
+            let slots = [int(n), int(0)];
+            let fresh = || {
+                let mut memory = Memory::frame(&slots);
+                memory.words.insert(cell(0), int(a));
+                memory.words.insert(cell(1), int(b));
+                memory
+            };
+            // The plain trace, iterated until a guard leaves.
+            let mut expected = fresh();
+            let mut left = None;
+            for _ in 0..=LIMIT {
+                let Outcome::Exit(exit) = run(&plain, &mut expected, 1) else {
+                    panic!("a plain trace does not loop");
+                };
+                if exit.kind != ExitKind::End {
+                    left = Some(exit.pc);
+                    break;
+                }
+            }
+            let mut got = fresh();
+            let pc = match run(&optimised, &mut got, LIMIT) {
+                Outcome::Exit(exit) => Some(exit.pc),
+                Outcome::Limit { .. } => None,
+            };
+            assert_eq!(pc, left, "n {n} a {a} b {b} cap {gpr}\n{}", dump(&optimised));
+            for index in [0, 1] {
+                assert_eq!(
+                    got.words.get(&cell(index)),
+                    expected.words.get(&cell(index)),
+                    "cell {index}: n {n} a {a} b {b} cap {gpr}\n{}",
+                    dump(&optimised)
+                );
+            }
+        }
+    }
+}

@@ -15,7 +15,7 @@ use vm::code::Code;
 use vm::jit_api::AnchorKind;
 
 use crate::asm::{AsmError, DownRecLink, Input, UpRecLink};
-use crate::engine::{Engine, MCODE_FULL};
+use crate::engine::{Engine, MCODE_FULL, TraceStart};
 use crate::helpers;
 use crate::ir::{IrBuf, IrOp, IrType};
 use crate::listing::{Listing, TraceLayout};
@@ -62,6 +62,7 @@ impl record::Backend for Compiler {
     fn install(&self, engine: &Engine, trace: Finished) -> Result<u32, Abort> {
         let Finished {
             ir,
+            plain,
             start,
             roots,
             max_top,
@@ -69,10 +70,40 @@ impl record::Backend for Compiler {
             link,
             ..
         } = trace;
+        let extent = (max_top, max_frames);
+        match Self::install_ir(engine, &ir, &roots, start, extent, (link, false)) {
+            // The loop carries more values than the assembler shuffles (LuaJIT `NYIPHI`;
+            // `opt::loop_` caps what forwarded loads carry, not what arithmetic does): the
+            // recorded iteration is installed without `LOOP`, its tail entering it again
+            // through the frame (`Engine::link_own_tail`). Giving the loop up would leave it
+            // to the interpreter and to whatever traces its calls grow.
+            Err(abort) if link == Link::Loop && abort == abort_of(AsmError::PhiTooComplex) => {
+                let ended = (Link::Stop, true);
+                let id = Self::install_ir(engine, &plain, &roots, start, extent, ended)?;
+                engine.link_own_tail(id);
+                Ok(id)
+            }
+            installed => installed,
+        }
+    }
+}
+
+impl Compiler {
+    /// Assembles the trace `ir` recorded from `start` (its `roots` and frame `extent`, ending
+    /// with `link`) and installs it: its trace id. With `own_tail`, the tail of a root trace
+    /// that ends at its own anchor gets a fast exit block (for [`Engine::link_own_tail`]).
+    fn install_ir(
+        engine: &Engine,
+        ir: &IrBuf,
+        roots: &[Value],
+        start: TraceStart,
+        (max_top, max_frames): (u32, u32),
+        (link, own_tail): (Link, bool),
+    ) -> Result<u32, Abort> {
         // Opt-in until the rule has no false positives (jit-ir.md §6.2).
         if cfg!(debug_assertions)
             && std::env::var_os("X2_JIT_VERIFY_SLOTS").is_some_and(|value| value == "1")
-            && let Err(error) = crate::ir::verify::verify_gc_slots(&ir, &|pc, slot| {
+            && let Err(error) = crate::ir::verify::verify_gc_slots(ir, &|pc, slot| {
                 collector_keeps(start.code, pc, slot)
             })
         {
@@ -80,7 +111,7 @@ impl record::Backend for Compiler {
             // stale value only when that collection happens: debug builds fail at once.
             panic!(
                 "trace IR reloads a slot the collector clears: {error}\n{}",
-                crate::ir::dump::dump(&ir)
+                crate::ir::dump::dump(ir)
             );
         }
         // A stitch trace whose only state is its own start recorded nothing (its first
@@ -210,7 +241,7 @@ impl record::Backend for Compiler {
         // pass there too (the same BASE and depth: the new frame's base plus the target's
         // room, the frames pushed plus the target's), once per run instead of twice.
         if let (Some(check), Some(uprec)) = (&mut room_check, &mut uprec)
-            && let Some((base, depth)) = link_frames(&ir)
+            && let Some((base, depth)) = link_frames(ir)
         {
             check.0 = check.0.max(base.saturating_add(uprec.extent));
             check.1 = check.1.max(depth.saturating_add(uprec.frames));
@@ -286,7 +317,7 @@ impl record::Backend for Compiler {
                 .trace(parent.trace)
                 .map(|parent| engine.root_of(&parent))
                 .filter(|root| root.code == start.code)
-                .map(|root| (root.anchor, AnchorKind::Loop));
+                .map(|root| (root.anchor, AnchorKind::Loop, false));
             engine.install_side_trace(
                 parent,
                 start.code,
@@ -295,8 +326,8 @@ impl record::Backend for Compiler {
                 &mut |reservation, trace_id| {
                     let (placed, looped, listed) = assemble(
                         engine,
-                        &ir,
-                        &roots,
+                        ir,
+                        roots,
                         input,
                         root_anchor,
                         reservation,
@@ -314,12 +345,12 @@ impl record::Backend for Compiler {
                 anchor: start.anchor,
                 kind: start.kind,
             };
-            let anchor = Some((start.anchor, start.kind));
+            let anchor = Some((start.anchor, start.kind, own_tail));
             engine.install_trace(spec, &mut |reservation, trace_id| {
                 let (placed, looped, listed) = assemble(
                     engine,
-                    &ir,
-                    &roots,
+                    ir,
+                    roots,
                     input,
                     anchor,
                     reservation,
@@ -372,9 +403,9 @@ impl record::Backend for Compiler {
                     || input.uprec.is_some()
                     || input.downrec.is_some(),
             );
-            let _ = trace.work.set(recorded_work(&ir));
+            let _ = trace.work.set(recorded_work(ir));
             if start.parent.is_none() && start.kind == AnchorKind::Loop {
-                let _ = trace.int_slots.set(int_slots(&ir, start.code.framesize()));
+                let _ = trace.int_slots.set(int_slots(ir, start.code.framesize()));
             }
             // A return link's tail snapshot (its room guard's exit) lies in the caller's code.
             trace
@@ -519,7 +550,9 @@ fn fast_store(store: &crate::trace::StoreRecord) -> bool {
 /// objects or a generator frame that does not resume at the tree root's `anchor` at depth 0,
 /// whose exits the engine sees so the interpreter runs that instruction before the tree is
 /// entered there again, and not an entry trace's entry-guard exit, which the engine counts;
-/// a side trace passes its root's anchor as `AnchorKind::Loop`: its exit 0 is no entry guard);
+/// a side trace passes its root's anchor as `AnchorKind::Loop`: its exit 0 is no entry guard;
+/// the flag beside the anchor gives the tail of a root without `LOOP` a block even at the
+/// anchor: it ran the whole trace, and [`Engine::link_own_tail`] enters the trace from it);
 /// the placement with the runtime snapshots and every root (`roots` from the recording, plus
 /// the code's), the offset of the loop's first instruction from the entry when the trace
 /// loops, and with [`Input::marks`] its listing (titled by
@@ -529,7 +562,7 @@ fn assemble(
     ir: &IrBuf,
     roots: &[Value],
     input: Input<'_>,
-    anchor: Option<(u32, AnchorKind)>,
+    anchor: Option<(u32, AnchorKind, bool)>,
     reservation: &mut Reservation<'_>,
     (trace_id, code, title): (u32, Gc<Code>, &dyn Fn(u32) -> String),
 ) -> Result<(Placed, Option<usize>, Option<Listing>), Abort> {
@@ -587,14 +620,16 @@ fn assemble(
                         .generators
                         .iter()
                         .all(|generator| generator.slots.iter().all(fast_wide))
-                    && anchor.is_none_or(|(anchor, kind)| {
+                    && anchor.is_none_or(|(anchor, kind, own_tail)| {
                         // The loop frame's resume pc: inside generator bodies, the outermost
                         // generator's consumer.
                         let resume = snapshot
                             .generators
                             .first()
                             .map_or(snapshot.pc, |generator| generator.resume);
-                        !(snapshot.frames.is_empty() && resume == anchor
+                        // (A tail that ran the whole trace made progress: `own_tail`.)
+                        let tail = own_tail && exitno + 1 == assembled.snapshots.len();
+                        tail || !(snapshot.frames.is_empty() && resume == anchor
                             || kind == AnchorKind::Entry && exitno == 0)
                     })
             })
