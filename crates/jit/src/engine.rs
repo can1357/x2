@@ -2384,8 +2384,23 @@ impl Engine {
         result
     }
 
-    /// [`Self::assemble_into_area`] in `area`, taken out of the state.
+    /// [`Self::assemble_into_area`] in `area`, taken out of the state; a trace that does not
+    /// fit grows the area and is assembled again before the caller sees [`MCODE_FULL`].
     fn assemble_in(
+        area: &mut McodeArea,
+        id: u32,
+        assemble: &mut dyn FnMut(&mut Reservation<'_>, u32) -> Result<Placed, Abort>,
+    ) -> Result<(u32, Placed, *const u8, *const u8, usize), Abort> {
+        loop {
+            match Self::assemble_once(area, id, assemble) {
+                Err(MCODE_FULL) if area.grow() => {}
+                result => return result,
+            }
+        }
+    }
+
+    /// One attempt of [`Self::assemble_in`] in the area's usable free space.
+    fn assemble_once(
         area: &mut McodeArea,
         id: u32,
         assemble: &mut dyn FnMut(&mut Reservation<'_>, u32) -> Result<Placed, Abort>,

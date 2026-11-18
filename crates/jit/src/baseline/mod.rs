@@ -713,8 +713,8 @@ impl Tier {
     fn place(&self, assembled: &Assembled, runtime: &Runtime) -> Option<*const u8> {
         let mut state = self.state.borrow_mut();
         let area = state.area.as_mut()?;
-        let mut reservation = area.reserve().ok()?;
         let len = assembled.bytes.len();
+        let mut reservation = area.reserve_for(len).ok()?;
         let start = reservation.hi().addr().checked_sub(len)?;
         let buffer = reservation.buffer();
         let at = buffer.len().checked_sub(len)?;
@@ -1212,7 +1212,7 @@ fn exec_bytes(engine: &dyn JitEngine, code: Gc<Code>) -> Box<[u8]> {
 
 /// Writes `code` at the top of `area`'s free space and returns its first byte.
 fn write_code(area: &mut McodeArea, code: &[u8]) -> Option<*const u8> {
-    let mut reservation = area.reserve().ok()?;
+    let mut reservation = area.reserve_for(code.len()).ok()?;
     let buffer = reservation.buffer();
     let at = buffer.len().checked_sub(code.len())?;
     buffer[at..].copy_from_slice(code);

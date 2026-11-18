@@ -7,6 +7,15 @@
 //! (Rust helpers, the exit handler) use absolute addresses (docs/contracts/jit-ir.md §7.1).
 //! Pages are only committed when written, so an unused area costs address space only.
 //!
+//! **Growth.** On macOS arm64 the area's address range is reserved inaccessible and only its
+//! top is mapped `MAP_JIT` ([`FIRST_CHUNK`] bytes, doubling on demand through
+//! [`McodeArea::grow`]): XNU copies a `MAP_JIT` mapping eagerly at `fork`, walking its whole
+//! size, so a fully mapped 32 MiB area made every `os.fork()` cost hundreds of microseconds
+//! more. `MAP_JIT` cannot be combined with `MAP_FIXED`, so a chunk is placed by unmapping
+//! that part of the reservation and mapping it again with its address as the hint; if another
+//! thread took the hole meanwhile, the area stops growing. Elsewhere the whole area is mapped
+//! at once (a private untouched mapping costs nothing at `fork`).
+//!
 //! **Allocation** runs downward, as LuaJIT's: the committed code occupies `[top, end)`; a
 //! [`Reservation`] hands out the free space `[start, top)` writable, the assembler writes the
 //! trace ending at `top` (exit stubs first, backwards), and [`Reservation::commit`] makes the
@@ -29,6 +38,13 @@ use std::io;
 
 /// The largest area: every branch inside it stays within arm64 `b`/`bl` range.
 pub const MAX_AREA: usize = 128 << 20;
+
+/// Bytes of a fresh area made usable at once; [`McodeArea::grow`] doubles that on demand.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const FIRST_CHUNK: usize = 256 << 10;
+/// Bytes of a fresh area made usable at once: all of it where mapping costs nothing at `fork`.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub const FIRST_CHUNK: usize = MAX_AREA;
 
 /// Alignment of the free space's end after every commit; assemblers that want an aligned
 /// first byte place it there themselves.
@@ -77,29 +93,67 @@ pub enum Protection {
 pub struct McodeArea {
     /// Start of the mapping.
     base: NonNull<u8>,
-    /// Bytes mapped (a multiple of the page size).
+    /// Bytes reserved (a multiple of the page size).
     size: usize,
-    /// Offset of the lowest committed byte: `[top, size)` holds code, `[0, top)` is free.
+    /// Offset of the lowest usable byte: `[low, size)` is mapped for code, `[0, low)` is
+    /// reserved only (a multiple of the page size).
+    low: usize,
+    /// End of what the area still owns below `low`: `[0, floor)` is reserved; `[floor, low)`
+    /// was lost to another mapping when a [`Self::grow`] raced one (normally `floor == low`).
+    floor: usize,
+    /// Offset of the lowest committed byte: `[top, size)` holds code, `[low, top)` is free.
     top: usize,
     /// The current protection for this thread.
     protection: Protection,
 }
 
 impl McodeArea {
-    /// Maps an area of `size` bytes (rounded up to whole pages), executable and empty.
+    /// Reserves an area of `size` bytes (rounded up to whole pages), executable and empty,
+    /// and makes its top [`FIRST_CHUNK`] bytes usable.
     pub fn new(size: usize) -> Result<Self, McodeError> {
         if size == 0 || size > MAX_AREA {
             return Err(McodeError::BadSize);
         }
         let page = os::page_size();
         let size = size.div_ceil(page) * page;
-        let base = os::map(size).map_err(McodeError::Map)?;
-        Ok(Self {
+        let base = os::reserve(size).map_err(McodeError::Map)?;
+        let mut area = Self {
             base,
             size,
+            low: size,
+            floor: size,
             top: size,
             protection: Protection::Executable,
-        })
+        };
+        let first = FIRST_CHUNK.div_ceil(page) * page;
+        area.extend(first.min(size)).map_err(McodeError::Map)?;
+        Ok(area)
+    }
+
+    /// Makes more of the reservation usable below the free space (doubling the usable
+    /// part); false when all of it is usable already or no more can be mapped.
+    pub fn grow(&mut self) -> bool {
+        let mapped = self.size - self.low;
+        self.floor == self.low && self.low > 0 && self.extend(mapped.min(self.low)).is_ok()
+    }
+
+    /// Maps the `len` reserved bytes below `low` for code.
+    fn extend(&mut self, len: usize) -> io::Result<()> {
+        let offset = self.low - len;
+        // SAFETY: `[offset, low)` is reserved by this area and holds nothing.
+        match unsafe { os::commit(self.base, offset, len) } {
+            Ok(()) => {
+                self.low = offset;
+                self.floor = offset;
+                Ok(())
+            }
+            Err((error, kept)) => {
+                if !kept {
+                    self.floor = offset;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// The first byte of the area.
@@ -107,7 +161,7 @@ impl McodeArea {
         self.base.as_ptr().cast_const()
     }
 
-    /// Bytes mapped.
+    /// Bytes reserved.
     pub const fn size(&self) -> usize {
         self.size
     }
@@ -128,10 +182,18 @@ impl McodeArea {
         (base + self.top..base + self.size).contains(&addr)
     }
 
-    /// Opens the free space `[start, top)` for writing; [`McodeError::Full`] when none is left.
+    /// Opens the usable free space `[low, top)` for writing; [`McodeError::Full`] when none
+    /// is left (callers needing more [`Self::grow`] the area and reserve again).
     pub fn reserve(&mut self) -> Result<Reservation<'_>, McodeError> {
-        if self.top < CODE_ALIGN {
-            return Err(McodeError::Full);
+        self.reserve_for(CODE_ALIGN)
+    }
+
+    /// [`Self::reserve`] with at least `len` free bytes, growing the area as needed.
+    pub fn reserve_for(&mut self, len: usize) -> Result<Reservation<'_>, McodeError> {
+        while self.top - self.low < len.max(CODE_ALIGN) {
+            if !self.grow() {
+                return Err(McodeError::Full);
+            }
         }
         self.set_protection(Protection::Writable)?;
         Ok(Reservation {
@@ -161,7 +223,9 @@ impl McodeArea {
         if self.protection == protection {
             return Ok(());
         }
-        os::protect(self.base, self.size, protection == Protection::Writable)
+        // SAFETY: `[low, size)` is mapped.
+        let usable = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(self.low)) };
+        os::protect(usable, self.size - self.low, protection == Protection::Writable)
             .map_err(McodeError::Protect)?;
         self.protection = protection;
         Ok(())
@@ -186,8 +250,17 @@ impl McodeArea {
 
 impl Drop for McodeArea {
     fn drop(&mut self) {
-        // SAFETY: the mapping was created by `os::map` with this size and is unmapped once.
-        unsafe { os::unmap(self.base, self.size) };
+        // SAFETY: `[0, floor)` and `[low, size)` are this area's (reserved or mapped), each
+        // unmapped once; `[floor, low)` may belong to another mapping now.
+        unsafe {
+            if self.floor > 0 {
+                os::unmap(self.base, self.floor);
+            }
+            os::unmap(
+                NonNull::new_unchecked(self.base.as_ptr().add(self.low)),
+                self.size - self.low,
+            );
+        }
     }
 }
 
@@ -203,7 +276,7 @@ pub struct Reservation<'a> {
 impl Reservation<'_> {
     /// The address of the free space's first byte.
     pub const fn lo(&self) -> *mut u8 {
-        self.area.base.as_ptr()
+        self.area.base.as_ptr().wrapping_add(self.area.low)
     }
 
     /// The address one past the free space's last byte: the trace's code ends here.
@@ -213,10 +286,15 @@ impl Reservation<'_> {
 
     /// The free space as a byte buffer (writable until the reservation closes).
     pub const fn buffer(&mut self) -> &mut [u8] {
-        // SAFETY: `[base, base + top)` is mapped, writable for this thread while the
+        // SAFETY: `[base + low, base + top)` is mapped, writable for this thread while the
         // reservation is open (the area is borrowed mutably, so nothing else writes it), and
         // the slice's lifetime is tied to this borrow.
-        unsafe { core::slice::from_raw_parts_mut(self.area.base.as_ptr(), self.area.top) }
+        unsafe {
+            core::slice::from_raw_parts_mut(
+                self.area.base.as_ptr().add(self.area.low),
+                self.area.top - self.area.low,
+            )
+        }
     }
 
     /// Commits the code written at `[start, len)` of [`Self::buffer`] (`len` = the buffer's
@@ -224,6 +302,7 @@ impl Reservation<'_> {
     /// The free space now ends at `start` rounded down to [`CODE_ALIGN`].
     pub fn commit(mut self, start: usize) -> Result<*const u8, McodeError> {
         let end = self.area.top;
+        let start = self.area.low + start;
         if start >= end {
             return Err(McodeError::OutOfRange);
         }
@@ -319,16 +398,15 @@ mod os {
         usize::try_from(page).unwrap_or(16384)
     }
 
-    /// Maps `size` bytes with `MAP_JIT` (read, write and execute; this thread's
-    /// `pthread_jit_write_protect_np` state decides which of write and execute applies).
-    pub fn map(size: usize) -> io::Result<NonNull<u8>> {
+    /// Reserves `size` bytes of address space, inaccessible until [`commit`]ted.
+    pub fn reserve(size: usize) -> io::Result<NonNull<u8>> {
         // SAFETY: an anonymous private mapping with no address hint.
         let base = unsafe {
             libc::mmap(
                 core::ptr::null_mut(),
                 size,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
                 -1,
                 0,
             )
@@ -337,6 +415,58 @@ mod os {
             return Err(io::Error::last_os_error());
         }
         NonNull::new(base.cast::<u8>()).ok_or_else(|| io::Error::other("mmap returned null"))
+    }
+
+    /// Maps `[base + offset, base + offset + len)` of a reservation with `MAP_JIT` (read,
+    /// write and execute; this thread's `pthread_jit_write_protect_np` state decides which
+    /// of write and execute applies). `MAP_JIT` refuses `MAP_FIXED`, so the range is
+    /// unmapped and mapped again with its address as the hint. On failure, the flag tells
+    /// whether the range is still reserved (another thread may have mapped into it).
+    ///
+    /// # Safety
+    /// The range lies in a reservation from [`reserve`] and holds nothing.
+    pub unsafe fn commit(
+        base: NonNull<u8>,
+        offset: usize,
+        len: usize,
+    ) -> Result<(), (io::Error, bool)> {
+        /// Maps `len` bytes at the hint `at`; the address the kernel chose, or the error.
+        fn map_at(at: *mut c_void, len: usize, prot: i32, flags: i32) -> io::Result<*mut c_void> {
+            // SAFETY: an anonymous private mapping without `MAP_FIXED`: nothing is replaced.
+            let got = unsafe { libc::mmap(at, len, prot, libc::MAP_PRIVATE | libc::MAP_ANON | flags, -1, 0) };
+            if got == libc::MAP_FAILED {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(got)
+            }
+        }
+        // SAFETY: caller contract.
+        let at = unsafe { base.as_ptr().add(offset) }.cast::<c_void>();
+        // SAFETY: the range is this reservation's (caller contract).
+        if unsafe { libc::munmap(at, len) } != 0 {
+            return Err((io::Error::last_os_error(), true));
+        }
+        let rwx = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+        let error = match map_at(at, len, rwx, libc::MAP_JIT) {
+            Ok(got) if got == at => return Ok(()),
+            Ok(got) => {
+                // SAFETY: the mapping just made elsewhere.
+                unsafe { libc::munmap(got, len) };
+                io::Error::other("the machine-code reservation was taken")
+            }
+            Err(error) => error,
+        };
+        // Reserve the range again if it is still free.
+        let kept = match map_at(at, len, libc::PROT_NONE, 0) {
+            Ok(got) if got == at => true,
+            Ok(got) => {
+                // SAFETY: the mapping just made elsewhere.
+                unsafe { libc::munmap(got, len) };
+                false
+            }
+            Err(_) => false,
+        };
+        Err((error, kept))
     }
 
     /// Switches this thread between writing (`writable`) and executing `MAP_JIT` memory.
@@ -359,10 +489,10 @@ mod os {
         unsafe { sys_icache_invalidate(start.cast::<c_void>(), len) };
     }
 
-    /// Unmaps the area.
+    /// Unmaps part of the area.
     ///
     /// # Safety
-    /// `base`/`size` describe a mapping from [`map`], unmapped once.
+    /// `base`/`size` describe a range from [`reserve`], unmapped once.
     pub unsafe fn unmap(base: NonNull<u8>, size: usize) {
         // SAFETY: caller contract.
         unsafe { libc::munmap(base.as_ptr().cast(), size) };
@@ -382,8 +512,9 @@ mod os {
         usize::try_from(page).unwrap_or(4096)
     }
 
-    /// Maps `size` bytes read-and-execute (nothing written yet).
-    pub fn map(size: usize) -> io::Result<NonNull<u8>> {
+    /// Maps `size` bytes read-execute at once (nothing written yet): an untouched private
+    /// mapping costs nothing at `fork` here, so [`commit`] has nothing left to do.
+    pub fn reserve(size: usize) -> io::Result<NonNull<u8>> {
         // SAFETY: an anonymous private mapping with no address hint.
         let base = unsafe {
             libc::mmap(
@@ -401,7 +532,23 @@ mod os {
         NonNull::new(base.cast::<u8>()).ok_or_else(|| io::Error::other("mmap returned null"))
     }
 
-    /// Makes the whole area read-write (`writable`) or read-execute.
+    /// Nothing: [`reserve`] mapped the whole area.
+    ///
+    /// # Safety
+    /// None (the signature matches the macOS arm64 version).
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the signature is shared with the MAP_JIT version, which can fail"
+    )]
+    pub const unsafe fn commit(
+        _base: NonNull<u8>,
+        _offset: usize,
+        _len: usize,
+    ) -> Result<(), (io::Error, bool)> {
+        Ok(())
+    }
+
+    /// Makes the usable area read-write (`writable`) or read-execute.
     pub fn protect(base: NonNull<u8>, size: usize, writable: bool) -> io::Result<()> {
         let protection = if writable {
             libc::PROT_READ | libc::PROT_WRITE
@@ -453,10 +600,10 @@ mod os {
     #[cfg(not(target_arch = "aarch64"))]
     pub const unsafe fn flush_icache(_start: *mut u8, _len: usize) {}
 
-    /// Unmaps the area.
+    /// Unmaps part of the area.
     ///
     /// # Safety
-    /// `base`/`size` describe a mapping from [`map`], unmapped once.
+    /// `base`/`size` describe a range from [`reserve`], unmapped once.
     pub unsafe fn unmap(base: NonNull<u8>, size: usize) {
         // SAFETY: caller contract.
         unsafe { libc::munmap(base.as_ptr().cast(), size) };
@@ -573,6 +720,26 @@ mod tests {
         assert_eq!(area.used(), 0);
         let again = install(&mut area, RET7);
         assert_eq!(call(again), 7);
+    }
+
+    #[test]
+    fn growing_keeps_the_code_and_reaches_the_whole_area() {
+        let mut area = McodeArea::new(4 << 20).expect("map");
+        let size = area.size();
+        let entry = install(&mut area, RET42);
+        // Everything but the first trace's 16 bytes becomes usable, the bottom included.
+        let mut reservation = area.reserve_for(size - 16).expect("grow");
+        assert_eq!(reservation.lo().cast_const(), area_base(&reservation));
+        reservation.buffer()[..RET7.len()].copy_from_slice(RET7);
+        let low = reservation.commit(0).expect("commit at the bottom");
+        assert_eq!((call(entry), call(low)), (42, 7));
+        assert!(!area.grow());
+        assert!(matches!(area.reserve(), Err(McodeError::Full)));
+    }
+
+    /// The area's first byte, through an open reservation.
+    fn area_base(reservation: &super::Reservation<'_>) -> *const u8 {
+        reservation.area.base()
     }
 
     #[test]
