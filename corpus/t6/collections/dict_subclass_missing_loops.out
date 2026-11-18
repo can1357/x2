@@ -1,0 +1,13 @@
+x2-expect 1
+source 4b2cc187483e8cb8f8bd5f537770d9b05bed410c4ca0741129dee06202f08846
+exit 0
+exception -
+stdout 238
+102 3006 31 1 32 defaultdict
+[(0, 31), (1, 32), (62, 31)]
+3006 3006
+[55, 56, 57, 58, 59] 97 3
+1000 [0, 0, [], [], 'f', 'f', 753, 878, '', ''] [750, 750, 751, 751]
+inner inner
+30 1500
+('KeyError', (0,)) ('KeyError', (1199,)) 0 2398 over 0

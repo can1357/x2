@@ -1374,25 +1374,14 @@ fn dict_get(rec: &mut Recorder, insn: &Insn, callee_slot: usize) -> RecResult<()
     }
     let key = value_ref(rec, insn.b + 1)?;
     let result = helpers::call(rec, helpers::DICT_LOOKUP, &[receiver, key])?;
-    let missing = kval(rec, Value::MISSING)?;
     let value = if found.is_some() {
+        let missing = kval(rec, Value::MISSING)?;
         rec.guard(IrOp::NE, result, missing)?;
         let unbound = kval(rec, Value::UNBOUND)?;
         rec.guard(IrOp::NE, result, unbound)?;
         result
     } else {
-        if !rec.side && !rec.entry && !rec.stitch {
-            // Only a genuine hit should re-train a miss-biased loop, not a callback key
-            // or a different callee. Give just the miss guard its own ordinary restore.
-            let unbound = kval(rec, Value::UNBOUND)?;
-            rec.guard(IrOp::NE, result, unbound)?;
-            rec.take_snapshot(rec.pc, crate::ir::snap::SNAP_DICT_GET_MISS)?;
-            rec.needsnap = false;
-            rec.guard(IrOp::EQ, result, missing)?;
-            rec.needsnap = true;
-        } else {
-            rec.guard(IrOp::EQ, result, missing)?;
-        }
+        access::guard_absent(rec, result)?;
         if insn.c == 2 {
             value_ref(rec, insn.b + 2)?
         } else {

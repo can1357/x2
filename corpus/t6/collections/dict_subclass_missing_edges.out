@@ -1,0 +1,20 @@
+x2-expect 1
+source 3e57935f10eaf60328faf98474a6b3347bdad81f6d8719914230367b0ec32898
+exit 0
+exception -
+stdout 572
+TypeError: range expected at least 1 argument, got 0 True 0
+TypeError: slice expected at least 1 argument, got 0 True 0
+ZeroDivisionError: division by zero True 0
+meta True 50
+['box'] True 50
+NoSet True 50
+False True 50
+frozenset() True 50
+KeyError: 0 False 0
+[0, 0, 0] 50
+setitem
+["TypeError: cannot use 'list' as a dict key (unhashable type: 'list')", "TypeError: cannot use 'dict' as a dict key (unhashable type: 'dict')", 0, 0, 'ValueError: eq']
+['ValueError: eq', 'ValueError: eq', 'ValueError: eq', 0]
+([11, 12, 11, 11, 11, 11], []) (38, 1117, False)
+[0, 0, 0, 0] 1

@@ -1608,8 +1608,10 @@ pub(super) fn cached_latin1_unit(rec: &mut Recorder, item: IrRef) -> Option<IrRe
 }
 
 /// `GET_ITEM`/`GET_ITEM_K`: an exact list or tuple at an immediate int in range (`ALOAD`),
-/// an exact str at an int (inline Latin-1 or `str_item` + `MISSING` guard), or an exact dict
-/// whose key needs no Python; the rest through `CALLG`.
+/// an exact str at an int (inline Latin-1 or `str_item` + `MISSING` guard), or a dict (exact,
+/// or a subclass instance with dict's `__getitem__`) whose key needs no Python: present, or
+/// absent from a subclass instance whose `__missing__` runs without the interpreter
+/// ([`missing_hook`]); the rest through `CALLG`.
 pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let object = rec.value(insn.b);
     let Some((key, constant)) = item_key(rec, insn) else {
@@ -1695,11 +1697,17 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return rec.push_above_frame(getter, &[receiver, key], AboveResult::Write(insn.a));
     }
     let rt = runtime(rec);
-    let Some(dict) = dict_slot(rt, object, Slot::GetItem)
-        .filter(|&dict| dict::lookup_fast(rt, dict, key).flatten().is_some())
+    let Some((dict, found)) = dict_slot(rt, object, Slot::GetItem)
+        .and_then(|dict| Some((dict, dict::lookup_fast(rt, dict, key)?)))
     else {
         return generic::callg(rec, insn);
     };
+    if found.is_none() {
+        if missing_hook(rec, insn, dict, key, constant)? {
+            return Ok(());
+        }
+        return generic::callg(rec, insn);
+    }
     let receiver = guard_dict(rec, insn.b, dict)?;
     if let Some((at, _, _)) = first_probe(
         rec,
@@ -1718,6 +1726,64 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let missing = kval(rec, Value::MISSING)?;
     rec.guard(IrOp::NE, value, missing)?;
     rec.set(insn.a, value);
+    Ok(())
+}
+
+/// `R[B][key]` of a dict subclass instance (`dict`, its storage) without the key, decided
+/// without Python, whose `__missing__` is a plain Python function (inlined above the frame,
+/// as the interpreter's `GET_ITEM_DICT` runs it) or a native one with a trace body
+/// (`defaultdict`'s with a builtin factory): the type version guarded (it fixes the hook),
+/// the absence guarded ([`guard_absent`]), then the hook. `false` with nothing emitted for
+/// an exact dict (`KeyError`) or another hook.
+fn missing_hook(
+    rec: &mut Recorder,
+    insn: &Insn,
+    dict: Gc<Dict>,
+    key: Value,
+    constant: bool,
+) -> RecResult<bool> {
+    let object = rec.value(insn.b);
+    if Gc::<Dict>::exact(object).is_some() {
+        return Ok(false);
+    }
+    let rt = runtime(rec);
+    let python = python_dunder(rt, object, Slot::Missing, 2);
+    let Some(hook) = python.or_else(|| {
+        rt.type_of(object)
+            .slot(Slot::Missing)
+            .filter(|&hook| calls::may_trace_native(rec, hook))
+    }) else {
+        return Ok(false);
+    };
+    let receiver = guard_dict(rec, insn.b, dict)?;
+    let key = key_operand(rec, insn, key, constant)?;
+    let found = helpers::call(rec, helpers::DICT_LOOKUP, &[receiver, key])?;
+    guard_absent(rec, found)?;
+    if python.is_some() {
+        rec.push_above_frame(hook, &[receiver, key], AboveResult::Write(insn.a))?;
+        return Ok(true);
+    }
+    let hook = rec.kobj(hook)?;
+    let value = calls::trace_native(rec, hook, IrRef::NONE, &[receiver, key])?;
+    rec.set(insn.a, value);
+    Ok(true)
+}
+
+/// Guards a `dict_lookup` result absent (`MISSING`; `UNBOUND`, a key needing Python, exits
+/// too). In a root loop the absence guard gets a snapshot of its own, flagged
+/// `SNAP_DICT_GET_MISS`: when it becomes hot (a table filled, then updated) the engine
+/// replaces the trace once, and only a genuine hit, not a key needing Python, re-trains it.
+pub(super) fn guard_absent(rec: &mut Recorder, found: IrRef) -> RecResult<()> {
+    let missing = kval(rec, Value::MISSING)?;
+    if rec.side || rec.entry || rec.stitch {
+        return rec.guard(IrOp::EQ, found, missing);
+    }
+    let unbound = kval(rec, Value::UNBOUND)?;
+    rec.guard(IrOp::NE, found, unbound)?;
+    rec.take_snapshot(rec.pc, crate::ir::snap::SNAP_DICT_GET_MISS)?;
+    rec.needsnap = false;
+    rec.guard(IrOp::EQ, found, missing)?;
+    rec.needsnap = true;
     Ok(())
 }
 

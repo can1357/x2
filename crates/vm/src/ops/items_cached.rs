@@ -4,9 +4,15 @@
 //! str and an in-range int: latin-1 characters are the shared one-character strings, others
 //! are built in the generic variant without a miss) and `GET_ITEM_DICT`. Stores
 //! (`SET_ITEM`): `SET_ITEM_LIST_INT`, a leaf store into an exact list at an immediate index,
-//! and `SET_ITEM_DICT`, an exact dict with a key that hashes and compares without Python
-//! (a leaf overwrite of a key in its first probe slot; anything that may grow the table runs
-//! in the generic variant).
+//! and `SET_ITEM_DICT`, a dict with a key that hashes and compares without Python (a leaf
+//! overwrite of a key in its first probe slot; anything that may grow the table runs in the
+//! generic variant).
+//!
+//! The dict forms take an exact dict or an instance of a subclass whose `__getitem__`
+//! (`__setitem__` for stores) is dict's own, re-checked at every execution
+//! ([`dict::base_slot`]). A key decided absent is no guard miss: `GET_ITEM_DICT` raises
+//! `KeyError` for an exact dict and runs a subclass's `__missing__` (a plain Python one as a
+//! frame of this driver).
 #![expect(
     non_snake_case,
     reason = "handler bodies are named after their opcodes"
@@ -54,12 +60,24 @@ trait Form {
     fn get(rt: &Rt, object: Value, key: Value) -> Option<Value>;
 
     /// The generic variant's second try after a leaf miss, before the site counts a miss:
-    /// `Some(Some(value))` a hit, `Some(None)` when the guard holds but the operation raises
-    /// (an exact dict without the key: `KeyError`, not a guard miss), `None` a guard miss.
+    /// `Some(Some(value))` a hit, `Some(None)` when the guard holds but the key is absent
+    /// ([`Form::absent`] runs, not a guard miss), `None` a guard miss.
     #[inline(always)]
-    #[expect(clippy::option_option, reason = "hit, raising hit, guard miss")]
+    #[expect(clippy::option_option, reason = "hit, absent key, guard miss")]
     fn fallback(_rt: &Rt, _object: Value, _key: Value) -> Option<Option<Value>> {
         None
+    }
+
+    /// The generic variant's step for a key [`Form::fallback`] decided absent: the canonical
+    /// body (`d[k]` of an exact dict without the key raises `KeyError`, a `KeyError` loop's
+    /// normal case), so the site stays quickened.
+    ///
+    /// # Safety
+    /// Handler-body contract; nothing changed and the X word is not consumed.
+    #[inline(always)]
+    unsafe fn absent(st: &mut St, o: impl Operands, _object: Value, _key: Value) -> Ctl {
+        // SAFETY: caller contract.
+        unsafe { super::access::GET_ITEM(st, o) }
     }
 }
 
@@ -109,6 +127,14 @@ impl Form for StrInt {
     }
 }
 
+impl DictKey {
+    /// The storage of an exact dict, or of a dict subclass instance whose `slot` is dict's.
+    #[inline(always)]
+    fn receiver(rt: &Rt, object: Value, slot: Slot) -> Option<Gc<Dict>> {
+        Gc::<Dict>::exact(object).or_else(|| dict::base_slot(rt, object, slot))
+    }
+}
+
 impl Form for DictKey {
     /// The first probe slot only (`dict::probe_first`); a collision, a deleted slot or an
     /// absent key leaves the decision to [`DictKey::fallback`] and the generic protocol.
@@ -119,7 +145,21 @@ impl Form for DictKey {
 
     #[inline(always)]
     fn fallback(rt: &Rt, object: Value, key: Value) -> Option<Option<Value>> {
-        dict::lookup_fast(rt, Gc::<Dict>::exact(object)?, key)
+        dict::lookup_fast(rt, Self::receiver(rt, object, Slot::GetItem)?, key)
+    }
+
+    /// A subclass instance without the key runs [`missing`]; an exact dict raises in the
+    /// canonical body.
+    #[inline(always)]
+    unsafe fn absent(st: &mut St, o: impl Operands, object: Value, key: Value) -> Ctl {
+        // SAFETY: caller contract.
+        unsafe {
+            if Gc::<Dict>::exact(object).is_some() {
+                super::access::GET_ITEM(st, o)
+            } else {
+                missing(st, o, object, key)
+            }
+        }
     }
 }
 
@@ -171,11 +211,8 @@ unsafe fn cached<F: Form>(st: &mut St, o: impl Operands) -> Ctl {
                 }
                 return Ctl::Next;
             }
-            // The plan still describes the operand (`d[k]` of a missing key in an exact dict,
-            // a `KeyError` loop's normal case): the canonical body raises without a miss, so
-            // the site stays quickened.
             // SAFETY: nothing changed; the X word is not consumed.
-            Some(None) => return unsafe { super::access::GET_ITEM(st, o) },
+            Some(None) => return unsafe { F::absent(st, o, object, key) },
             None => {}
         }
         // SAFETY: no operand, iterator state or PC has changed on a failed probe.
@@ -292,7 +329,10 @@ unsafe extern "C" fn str_item(th: *mut Thread, text: Value, key: Value) -> u64 {
     to_abi(container::getitem(rt, text, key))
 }
 
-/// `GET_ITEM` guarded by an exact dict and a lookup requiring no Python hash/equality.
+/// `GET_ITEM` guarded by a dict with dict's `__getitem__` and a lookup requiring no Python
+/// hash/equality.
+///
+/// A key decided absent is no guard miss ([`DictKey`]'s [`Form::absent`]).
 ///
 /// # Safety
 /// Handler-body contract.
@@ -300,6 +340,44 @@ unsafe extern "C" fn str_item(th: *mut Thread, text: Value, key: Value) -> u64 {
 pub unsafe fn GET_ITEM_DICT(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: handler-body contract.
     unsafe { cached::<DictKey>(st, o) }
+}
+
+/// `GET_ITEM_DICT` of a dict subclass instance without `key` (decided without Python): a
+/// plain Python `__missing__(self, key)` as a frame of this driver, else
+/// [`dict::missing`], as the canonical operation does.
+///
+/// # Safety
+/// Handler-body contract; the X word is not consumed.
+#[cold]
+#[inline(never)]
+unsafe fn missing(st: &mut St, o: impl Operands, object: Value, key: Value) -> Ctl {
+    // SAFETY: the verified X word is consumed once, as the canonical form does.
+    let _ = unsafe { st.fetch() };
+    // SAFETY: `st.th` is the running runtime.
+    if let Some(missing) = unsafe { python_dunder(st, object, Slot::Missing, 2) } {
+        // SAFETY: exact arity 2; the X word is fetched.
+        return unsafe {
+            frame::enter_py_above(st, o, missing, &[object, key], AfterCall::Write(o.a()))
+        };
+    }
+    let value = slow!(st, o, dict_missing(st.th, object, key));
+    // SAFETY: A is verified; written only on success.
+    unsafe { st.w(o.a(), value) };
+    Ctl::Next
+}
+
+/// [`dict::missing`] of a dict subclass instance.
+///
+/// # Safety
+/// The running frame/PC are published; `object` (a dict instance) and `key` are rooted by
+/// registers.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn dict_missing(th: *mut Thread, object: Value, key: Value) -> u64 {
+    // SAFETY: slow! published the running thread; no other mutable Rt borrow exists.
+    let rt = unsafe { Rt::from_thread(th) };
+    let dict = Gc::<Dict>::downcast(object).expect("GET_ITEM_DICT checked the receiver");
+    to_abi(dict::missing(rt, dict, key))
 }
 
 /// Canonical `SET_ITEM` with a specialization attempt after a successful store.
@@ -360,8 +438,8 @@ pub unsafe fn SET_ITEM_LIST_INT(st: &mut St, o: impl Operands) -> Ctl {
     unsafe { set_miss(st, o) }
 }
 
-/// `SET_ITEM` guarded by an exact dict and a key that hashes and compares without Python
-/// (`dict::set_fast`).
+/// `SET_ITEM` guarded by a dict with dict's `__setitem__` and a key that hashes and compares
+/// without Python (`dict::set_fast`).
 ///
 /// The fast variant overwrites a first-probe hit with no call when the value needs no GC
 /// barrier (`dict::store_first_unwatched`); anything else (an insertion may grow the table)
@@ -371,13 +449,15 @@ pub unsafe fn SET_ITEM_LIST_INT(st: &mut St, o: impl Operands) -> Ctl {
 /// Handler-body contract.
 #[inline(always)]
 pub unsafe fn SET_ITEM_DICT(st: &mut St, o: impl Operands) -> Ctl {
-    // SAFETY: A, B and C are verified registers (H1: every input is read first).
-    let (object, key, value) = unsafe { (st.r(o.b()), st.r(o.c()), st.r(o.a())) };
-    let exact = Gc::<Dict>::exact(object);
+    // SAFETY: A, B and C are verified registers (H1: every input is read first); the driver
+    // exclusively owns the thread.
+    let (object, key, value, rt) =
+        unsafe { (st.r(o.b()), st.r(o.c()), st.r(o.a()), &*st.th.cast::<Rt>()) };
+    let receiver = DictKey::receiver(rt, object, Slot::SetItem);
     // The generic variant goes straight to `dict::set_fast`, which decides everything the
     // leaf store would, without probing twice.
     if o.fast()
-        && let Some(dict) = exact
+        && let Some(dict) = receiver
         && !watched_store(dict.header_ptr(), value)
         // SAFETY: either the RHS is immediate or the owner's barrier is unarmed; nothing ran
         // since the test.
@@ -388,7 +468,7 @@ pub unsafe fn SET_ITEM_DICT(st: &mut St, o: impl Operands) -> Ctl {
         return Ctl::Next;
     }
     generic!(st, o);
-    if let Some(dict) = exact
+    if let Some(dict) = receiver
         && slow_opt!(st, o, dict_set_fast(st.th, dict, key, value)).is_some()
     {
         // SAFETY: the verified X word is consumed once, after the store succeeded.
@@ -467,7 +547,7 @@ unsafe fn specialize_store(th: *mut Thread, object: Value, key: Value, site: *mu
         let rt = &*th.cast::<Rt>();
         let candidate = if object.is_list() && key.is_int() {
             Some((Op::SET_ITEM_LIST_INT, Op::SET_ITEM_DICT))
-        } else if Gc::<Dict>::exact(object)
+        } else if DictKey::receiver(rt, object, Slot::SetItem)
             .is_some_and(|dict| dict::lookup_fast(rt, dict, key).is_some())
         {
             Some((Op::SET_ITEM_DICT, Op::SET_ITEM_LIST_INT))
@@ -525,7 +605,7 @@ unsafe fn specialize(th: *mut Thread, object: Value, key: Value, site: *mut Item
             Some((Op::GET_ITEM_TUPLE_INT, Op::GET_ITEM_LIST_INT))
         } else if str_index(object, key).is_some() {
             Some((Op::GET_ITEM_STR_INT, Op::GET_ITEM_LIST_INT))
-        } else if Gc::<Dict>::exact(object)
+        } else if DictKey::receiver(rt, object, Slot::GetItem)
             .is_some_and(|dict| dict::lookup_fast(rt, dict, key).is_some())
         {
             Some((Op::GET_ITEM_DICT, Op::GET_ITEM_LIST_INT))

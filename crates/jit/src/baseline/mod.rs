@@ -1489,10 +1489,10 @@ pub unsafe extern "C" fn anchored_byte(th: *mut Thread, at: *const Ins) -> u64 {
 
 /// `container[key]` for the dict item templates, without Python or allocation.
 ///
-/// The value
-/// when `container` is an exact dict and `key` hashes and compares without Python and is
-/// present (`dict::probe_first`, then `dict::lookup_fast`, as `GET_ITEM_DICT`), else
-/// `MISSING` (the generic step decides: another container, a Python key, `KeyError`).
+/// The value when `container` is an exact dict or a dict subclass instance with dict's
+/// `__getitem__` and `key` hashes and compares without Python and is present
+/// (`dict::probe_first`, then `dict::lookup_fast`, as `GET_ITEM_DICT`), else `MISSING` (the
+/// generic step decides: another container, a Python key, `__missing__`, `KeyError`).
 ///
 /// # Safety
 /// `th` is the running thread.
@@ -1500,6 +1500,7 @@ pub unsafe extern "C" fn dict_item(th: *mut Thread, container: Value, key: Value
     // SAFETY: caller contract; the probes neither allocate nor run Python.
     let rt = unsafe { &*th.cast::<objects::Rt>() };
     Gc::<objects::dict::Dict>::exact(container)
+        .or_else(|| objects::dict::base_slot(rt, container, objects::Slot::GetItem))
         .and_then(|map| {
             objects::dict::probe_first(rt, map, key)
                 .or_else(|| objects::dict::lookup_fast(rt, map, key))
@@ -1511,8 +1512,9 @@ pub unsafe extern "C" fn dict_item(th: *mut Thread, container: Value, key: Value
 
 /// `container[key] = value` for the `SET_ITEM_DICT` template (`dict::set_fast`).
 ///
-/// As the interpreter's handler: `None` once stored, `MISSING` when `container` is no exact dict or
-/// the key needs Python (nothing changed), `ERR` when the store raised.
+/// As the interpreter's handler: `None` once stored, `MISSING` when `container` is neither an
+/// exact dict nor a dict subclass instance with dict's `__setitem__`, or the key needs Python
+/// (nothing changed), `ERR` when the store raised.
 ///
 /// # Safety
 /// `th` is the running thread with the instruction published; the values are rooted by the
@@ -1525,7 +1527,9 @@ pub unsafe extern "C" fn dict_store(
 ) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { objects::Rt::from_thread(th) };
-    let Some(map) = Gc::<objects::dict::Dict>::exact(container) else {
+    let Some(map) = Gc::<objects::dict::Dict>::exact(container)
+        .or_else(|| objects::dict::base_slot(rt, container, objects::Slot::SetItem))
+    else {
         return Value::MISSING.to_bits();
     };
     objects::dict::set_fast(rt, map, key, value)

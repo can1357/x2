@@ -535,7 +535,7 @@ Layout column: format, roles of A,B,C or A,D, then `+ x_role` for the X word, th
 | `c1` | `GET_ITEM_STR_INT` | `ABC(W, R, R) + I_ITEM => GET_ITEM` | Quickened `GET_ITEM`: exact str indexed by a small int. |
 | `c2` | `ITER_NEXT_NATIVE` | `ABC(W, R, I_ITER) + J => ITER_NEXT` | Quickened `ITER_NEXT`: exact native iterator advanced through its next hook. |
 | `c3` | `LOAD_METHOD_POLY` | `ABC(W_METHOD, R, I_ATTR) => LOAD_METHOD` | Quickened `LOAD_METHOD`: up to four receiver types cached per site. |
-| `c4` | `SET_ITEM_DICT` | `ABC(R, R, R) + I_ITEM => SET_ITEM` | Quickened `SET_ITEM`: exact dict with a key hashed without running Python. |
+| `c4` | `SET_ITEM_DICT` | `ABC(R, R, R) + I_ITEM => SET_ITEM` | Quickened `SET_ITEM`: exact dict, or a subclass instance with dict's `__setitem__`, with a key hashed without running Python. |
 | `c5` | `SET_ITEM_LIST_INT` | `ABC(R, R, R) + I_ITEM => SET_ITEM` | Quickened `SET_ITEM`: exact list with a small-int index. |
 | `c6` | `LOAD_METHOD_MODULE` | `ABC(W_METHOD, R, I_ATTR) => LOAD_METHOD` | Quickened `LOAD_METHOD`: module attribute guarded by the namespace keys version; writes the value and `NoSelf`. |
 | `c7` | `ITER_NEXT_STR` | `ABC(W, R, I_ITER) + J => ITER_NEXT` | Quickened `ITER_NEXT`: exact str iterator yielding the shared one-character strings. |
@@ -560,7 +560,7 @@ Layout column: format, roles of A,B,C or A,D, then `+ x_role` for the X word, th
 | `da` | `ITER_NEXT_TUPLE` | `ABC(W, R, I_ITER) + J => ITER_NEXT` | Quickened `ITER_NEXT`: exact tuple iterator. |
 | `db` | `ITER_NEXT_RANGE` | `ABC(W, R, I_ITER) + J => ITER_NEXT` | Quickened `ITER_NEXT`: exact range iterator. |
 | `dc` | `LOAD_METHOD_FUNC` | `ABC(W_METHOD, R, I_ATTR) => LOAD_METHOD` | Quickened `LOAD_METHOD`: plain function found on the type, no bound object. |
-| `dd` | `GET_ITEM_DICT` | `ABC(W, R, R) + I_ITEM => GET_ITEM` | Quickened `GET_ITEM`: exact dict with guarded key. |
+| `dd` | `GET_ITEM_DICT` | `ABC(W, R, R) + I_ITEM => GET_ITEM` | Quickened `GET_ITEM`: exact dict, or a subclass instance with dict's `__getitem__`, with guarded key. |
 | `de` | `STORE_ATTR_DICT` | `ABC(R, R, I_ATTR) => STORE_ATTR` | Quickened `STORE_ATTR`: guarded store into the instance's inline values. |
 | `df` | `LOAD_ATTR_MODULE` | `ABC(W, R, I_ATTR) => LOAD_ATTR` | Quickened `LOAD_ATTR`: module attribute; namespace keys-version guard and cached entry index. |
 

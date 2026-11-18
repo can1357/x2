@@ -2344,8 +2344,8 @@ impl Compiler<'_, '_> {
     /// `GET_ITEM_DICT`, and `GET_ITEM_K` with a str constant: `R[A] = R[B][key]` for an exact
     /// dict. The first probe runs inline as `dict::probe_first` (an immediate int or a str
     /// with its hash cached, a one-byte index table, the identical key in the first slot);
-    /// anything else asks [`dict_item`] (no Python, no allocation, so nothing is published),
-    /// and a miss there takes the generic step.
+    /// anything else (a dict subclass instance too) asks [`dict_item`] (no Python, no
+    /// allocation, so nothing is published), and a miss there takes the generic step.
     fn get_dict(&mut self, pc: usize, len: usize, ins: Ins, key: Operand) -> bool {
         if ins.a() * 8 > MAX_SLOT_BYTES || len != 2 {
             return false;
@@ -2361,7 +2361,7 @@ impl Compiler<'_, '_> {
             self.asm.label(),
         );
         let (helper, done) = (self.asm.label(), self.asm.label());
-        self.dict_guard(X1, slow);
+        self.dict_guard(X1, helper);
         // The hash in `x4`.
         self.asm.put(a::shift_imm(Shift::Lsr, X, X5, X2, 47));
         self.asm.imm(X16, INT_HI);
@@ -2431,8 +2431,9 @@ impl Compiler<'_, '_> {
         true
     }
 
-    /// `SET_ITEM_DICT`: `R[B][R[C]] = R[A]` for an exact dict through [`dict_store`] with the
-    /// instruction published; a key that needs Python takes the generic step.
+    /// `SET_ITEM_DICT`: `R[B][R[C]] = R[A]` for a dict through [`dict_store`] with the
+    /// instruction published; another receiver or a key that needs Python takes the generic
+    /// step.
     fn set_dict(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
         if ins.a() * 8 > MAX_SLOT_BYTES || len != 2 {
             return false;
@@ -2444,7 +2445,6 @@ impl Compiler<'_, '_> {
         {
             return false;
         }
-        self.dict_guard(X9, slow);
         let helper: unsafe extern "C" fn(*mut Thread, Value, Value, Value) -> u64 = dict_store;
         let args = [Arg::Reg(X9), Arg::Reg(X10), Arg::Reg(X11)];
         self.call_published(pc, len, helper as usize, &args, None, false);

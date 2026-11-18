@@ -1507,6 +1507,12 @@ pub fn getitem(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<Value> {
     if let Some(value) = lookup(rt, dict, key)? {
         return Ok(value);
     }
+    missing(rt, dict, key)
+}
+
+/// A subscript of `dict` that found no `key`: a subclass's `__missing__(key)`, else
+/// `KeyError(key)`.
+pub fn missing(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<Value> {
     if dict.ty() != rt.ty(BuiltinType::Dict)
         && let Some(method) = dict.ty().slot(Slot::Missing)
     {
@@ -1514,6 +1520,17 @@ pub fn getitem(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<Value> {
         return call::call_method_value(rt, method, this, &[key], Value::NONE);
     }
     Err(rt.raise(Exc::KeyError, key))
+}
+
+/// `dict.setdefault(key, default)`: the value `key` holds, else `default`, inserted.
+pub fn setdefault(rt: &mut Rt, dict: Gc<Dict>, key: Value, default: Value) -> PyResult<Value> {
+    let hash = container_hash(rt, key, "dict key")?;
+    let vacant = locate(rt, dict, key, hash)?;
+    if let Location::Found { entry, .. } = vacant {
+        return Ok(dict.entry_unhashed(entry).value);
+    }
+    insert_absent(rt, dict, key, default, hash, vacant)?;
+    Ok(default)
 }
 
 /// `dict[key] = value` when the key needs no Python to hash or to compare with the keys it

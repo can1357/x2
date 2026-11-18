@@ -557,9 +557,6 @@ pub fn direct_construct(rt: &Rt, ty: Gc<Type>) -> Option<DirectConstruct> {
     {
         return None;
     }
-    if exceptions::constructs_directly(rt, ty, new, init) {
-        return Some(exceptions::construct_direct);
-    }
     if ty == rt.ty(BuiltinType::Int) {
         return Some(construct_int);
     }
@@ -568,6 +565,9 @@ pub fn direct_construct(rt: &Rt, ty: Gc<Type>) -> Option<DirectConstruct> {
     }
     if ty == rt.ty(BuiltinType::Float) {
         return Some(construct_float);
+    }
+    if exceptions::constructs_directly(rt, ty, new, init) {
+        return Some(exceptions::construct_direct);
     }
     Some(construct_native)
 }
@@ -591,9 +591,12 @@ fn construct_float(rt: &mut Rt, ty: Gc<Type>, args: &[Value]) -> PyResult<Value>
     construct_native(rt, ty, args)
 }
 
-/// `int(x)` for an exact number `x`: what `int.__new__` does for a value with `__int__`
-/// (`number::to_int`); `object.__init__` is skipped as `type.__call__` skips it.
+/// `int()` (0) and `int(x)` for an exact number `x`: what `int.__new__` does for a value with
+/// `__int__` (`number::to_int`); `object.__init__` is skipped as `type.__call__` skips it.
 fn construct_int(rt: &mut Rt, ty: Gc<Type>, args: &[Value]) -> PyResult<Value> {
+    if args.is_empty() {
+        return Ok(Value::int(0).expect("zero is an immediate int"));
+    }
     if let [value] = *args
         && (value.is_int() || value.is_bool() || value.is_float() || value.is_bigint())
     {

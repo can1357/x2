@@ -806,6 +806,8 @@ The constructors implement the matching rules on top of §8:
 | `dict::get_str(Gc<Dict>, key: Gc<Str>) -> Option<Value>` | Exact-str key probe that never runs Python (identity, then content); WP5's MRO lookup uses it. |
 | `dict::len(Gc<Dict>) -> usize` | |
 | `dict::getitem(rt, Gc<Dict>, key)` | `KeyError(key)`; on a subclass, `__missing__` first. |
+| `dict::missing(rt, Gc<Dict>, key)` | The absent-key half of `dict::getitem`: a subclass's `__missing__(key)`, else `KeyError(key)`. |
+| `dict::setdefault(rt, Gc<Dict>, key, default)` | `dict.setdefault`: the stored value, or `default` inserted (no `__setitem__`). |
 | `dict::setitem(rt, Gc<Dict>, key, v) -> PyResult<()>`, `dict::delitem(rt, Gc<Dict>, key) -> PyResult<()>` | Unhashable key → `TypeError`. |
 | `dict::contains(rt, Gc<Dict>, key) -> PyResult<bool>`, `dict::iter(rt, Gc<Dict>)`, `dict::repr(rt, Gc<Dict>)` | |
 | `dict::eq(rt, Gc<Dict>, Gc<Dict>) -> PyResult<bool>` | Python (§7). |

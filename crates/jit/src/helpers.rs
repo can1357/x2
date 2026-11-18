@@ -136,8 +136,9 @@ pub const STR_MOD: CallId = CallId(33);
 /// `next(generator)` of any iterator, run to completion (a generator resumes in a nested
 /// activation): the item, `MISSING` when exhausted, or `ERR`.
 pub const GEN_NEXT: CallId = CallId(34);
-/// `dict[key]` of an exact dict decided without Python: the value, `MISSING` when the key
-/// is absent, `UNBOUND` when deciding needs Python (a key's `__hash__`/`__eq__`).
+/// The entry of `key` in a dict's own table (an exact dict or a dict subclass instance whose
+/// type the recorder guarded) decided without Python: the value, `MISSING` when the key is
+/// absent, `UNBOUND` when deciding needs Python (a key's `__hash__`/`__eq__`).
 pub const DICT_LOOKUP: CallId = CallId(35);
 /// A class whose construction from these arguments runs no Python, called.
 ///
@@ -1489,7 +1490,7 @@ unsafe extern "C" fn dict_get(th: *mut Thread, dict: Value, key: Value) -> u64 {
 unsafe extern "C" fn dict_lookup(th: *mut Thread, dict: Value, key: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    let Some(dict) = Gc::<Dict>::exact(dict) else {
+    let Some(dict) = Gc::<Dict>::downcast(dict) else {
         return Value::UNBOUND.to_bits();
     };
     match dict::lookup_fast(rt, dict, key) {

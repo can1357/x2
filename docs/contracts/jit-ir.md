@@ -1111,7 +1111,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 31 `SET_CONTAINS` | `set_contains` | `(th, set, key)` | val | LOAD | `key in set` for a set or frozenset whose exact type the recorder guarded (`objects::set::contains_known`; an immediate int key probes without the str hashing path): `True`/`False`, `MISSING` when a candidate with an equal hash needs Python; guarded to the recorded outcome. (`len(str)` is `FLOAD str.length`.) |
 | 32 `STR_JOIN` | `str_join` | `(th, separator, items)` | val | ALLOC RAISE | `str.join` of a tuple or list of at most 8 exact strs, else `MISSING` |
 | 33 `STR_MOD` | `str_mod` | `(th, template, args)` | val | ALLOC RAISE | `str % args` when every argument formats natively (`helpers::percent_leaf`), else `MISSING` |
-| 35 `DICT_LOOKUP` | `dict_lookup` | `(th, dict, key)` | val | LOAD | the value, `MISSING` (absent) or `UNBOUND` (needs Python) |
+| 35 `DICT_LOOKUP` | `dict_lookup` | `(th, dict, key)` | val | LOAD | in the table of a dict or dict subclass instance: the value, `MISSING` (absent) or `UNBOUND` (needs Python) |
 | 36 `FEED` | `feed` | `(th, g, item)` | val | ALLOC STORE | `vm::generator::feed_traced`: `True` when the feeding sink took `item`, else `False`; never raises (jit.md §11 "Native consumers") |
 | 37 `NEW_BUILTIN` | `new_builtin` | `(th, type, nargs i64, a0, a1)` | val | ALLOC RAISE | `enumerate`/`zip`/`reversed`/`list`/`tuple` of 1–2 exact list/tuple/str/dict arguments, or `str`/`int`/`float` of one exact int/float/str (kind-guarded; runs no Python); through the class's `typeops::direct_construct` entry (the interpreter's `CALL_BUILTIN_TYPE` step) when it has one, else the generic call |
 | 38 `STR_EQ` | `str_eq` | `(a, b)` | val | pure | `True`/`False` for two exact strs (identity first) |
@@ -1196,7 +1196,12 @@ receiver adds its own `type.version`); `_MODULE` forms guard the module's identi
 namespace's keys version; `_POLY` uses the entry whose version is the receiver's; list/tuple
 items, `UNPACK`, cells, range and sequence iteration as in §3.5; dict items through
 `DICT_GET`/`DICT_SET` (subclasses must retain the corresponding dict slot). A subscription
-miss replays the lookup so `__missing__` can run. Exact bytes and bytearray subscripts and
+of a subclass instance whose key was absent at recording (decided without Python) guards the
+type version and `dict_lookup` `MISSING` (`DPROBE` exits on an empty bucket, so absence is the
+helper's; in a root loop a `SNAP_DICT_GET_MISS` snapshot, as `dict.get`), then runs
+`__missing__`: a plain Python one inlined above the frame, a native one
+through its trace body (`defaultdict` with a builtin class factory); other misses replay the
+lookup so `__missing__` can run. Exact bytes and bytearray subscripts and
 iterator steps guard the current length before loading a byte; bytearray reads also load
 the current window pointer. Buffered iteration uses a checked native step only when it
 can return a complete line without a raw callback. A native method may supply a non-reentrant

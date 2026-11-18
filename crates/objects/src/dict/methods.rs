@@ -11,11 +11,11 @@ use crate::{
 
 use super::frozen;
 use super::{
-    Dict, DictEvent, DictIter, EMPTY, Entry, EntryKind, Exc, IterEntry, Location, Probe,
-    append_entry, clear, container_hash, contains, delitem, direct_source, eq, getitem,
-    index_width, insert_absent, iter, iter_entry, iter_next, iter_value, iterator_reduction, len,
-    locate, lookup, new, new_iter, new_with_type, next_entry, next_key_hash, notify, pop_key,
-    rebuild, remove_at, repr, setitem, setitem_known_hash, storage, views,
+    Dict, DictEvent, DictIter, EMPTY, Entry, EntryKind, Exc, IterEntry, Probe, append_entry,
+    clear, contains, delitem, direct_source, eq, getitem, index_width, iter, iter_entry,
+    iter_next, iter_value, iterator_reduction, len, lookup, new, new_iter, new_with_type,
+    next_entry, next_key_hash, notify, pop_key, rebuild, remove_at, repr, setitem,
+    setitem_known_hash, storage, views,
 };
 
 /// Dictionary methods installed at bootstrap.
@@ -216,16 +216,8 @@ fn get(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn setdefault(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    let dict = receiver(this);
-    let key = args[0];
-    let hash = container_hash(rt, key, "dict key")?;
-    let vacant = locate(rt, dict, key, hash)?;
-    if let Location::Found { entry, .. } = vacant {
-        return Ok(dict.entry_unhashed(entry).value);
-    }
     let default = args.get(1).copied().unwrap_or(Value::NONE);
-    insert_absent(rt, dict, key, default, hash, vacant)?;
-    Ok(default)
+    super::setdefault(rt, receiver(this), args[0], default)
 }
 
 fn pop(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {

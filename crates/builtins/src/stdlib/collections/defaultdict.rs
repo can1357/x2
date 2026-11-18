@@ -66,13 +66,44 @@ fn missing(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     if factory.is_none() {
         return Err(rt.raise(Exc::KeyError, key));
     }
-    let value = call::call(rt, factory, &[], Value::NONE)?;
-    // 3.14 uses setdefault: a factory that inserts this key wins over its return
+    let value = match direct_factory(rt, factory) {
+        Some((class, construct)) => construct(rt, class, &[])?,
+        None => call::call(rt, factory, &[], Value::NONE)?,
+    };
+    // 3.14 uses dict.setdefault: a factory that inserts this key wins over its return
     // value, and an overridden __setitem__ must not run.
-    let class = rt.ty(BuiltinType::Dict).value(rt);
-    let name = intern::intern_static(rt, "setdefault")?;
-    let method = attribute::getattr(rt, class, name)?;
-    call::call_with_self(rt, method, this, &[key, value], Value::NONE)
+    let storage = Gc::<dict::Dict>::downcast(this).expect("defaultdict descriptor checked receiver");
+    dict::setdefault(rt, storage, key, value)
+}
+/// [`missing`] from a trace: a factory that is a static class whose call without arguments
+/// runs no Python (`int`, `list`, …), an unwatched table and a key that hashes and compares
+/// without Python.
+fn trace_missing(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    let &[key] = args else {
+        return None;
+    };
+    if !names.is_none() {
+        return None;
+    }
+    let (class, construct) = direct_factory(rt, factory_value(rt, this))
+        .filter(|(class, _)| class.has_flags(TypeFlags::IMMUTABLE))?;
+    let storage = Gc::<dict::Dict>::downcast(this)?;
+    if dict::watchers(storage) != 0 {
+        return None;
+    }
+    dict::lookup_fast(rt, storage, key)?;
+    Some(construct(rt, class, &[]).and_then(|value| dict::setdefault(rt, storage, key, value)))
+}
+/// The factory's direct constructor when it is a class the interpreter's `CALL_BUILTIN_TYPE`
+/// step constructs without the generic call protocol (`typeops::direct_construct`).
+fn direct_factory(rt: &Rt, factory: Value) -> Option<(Gc<Type>, typeops::DirectConstruct)> {
+    let class = Gc::<Type>::downcast(factory)?;
+    Some((class, typeops::direct_construct(rt, class)?))
 }
 fn copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let class = rt.type_of(this).value(rt);
@@ -150,7 +181,7 @@ fn reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
 static METHODS: &[MethodDef] = &[
     MethodDef::method("__init__", NativeFn::Keywords(init)),
     MethodDef::getset("default_factory", factory, set_factory),
-    MethodDef::method("__missing__", NativeFn::OneArg(missing)),
+    MethodDef::method("__missing__", NativeFn::OneArg(missing)).with_trace(trace_missing),
     MethodDef::method("__repr__", NativeFn::NoArgs(represent)),
     MethodDef::method("copy", NativeFn::NoArgs(copy)),
     MethodDef::method("__copy__", NativeFn::NoArgs(copy)),

@@ -2311,8 +2311,8 @@ impl Compiler<'_, '_> {
     /// `GET_ITEM_DICT`, and `GET_ITEM_K` with a str constant: `R[A] = R[B][key]` for an exact
     /// dict. The first probe runs inline as `dict::probe_first` (an immediate int or a str
     /// with its hash cached, a one-byte index table, the identical key in the first slot);
-    /// anything else asks [`dict_item`] (no Python, no allocation, so nothing is published),
-    /// and a miss there takes the generic step.
+    /// anything else (a dict subclass instance too) asks [`dict_item`] (no Python, no
+    /// allocation, so nothing is published), and a miss there takes the generic step.
     fn get_dict(&mut self, pc: usize, len: usize, ins: Ins, key: Operand) -> bool {
         if ins.a() * 8 > MAX_SLOT_BYTES || len != 2 {
             return false;
@@ -2330,7 +2330,7 @@ impl Compiler<'_, '_> {
         let (helper, done) = (self.asm.label(), self.asm.label());
         self.asm.tag(RCX, RSI);
         self.asm.cmpi(RCX, DICT_HI);
-        self.asm.jcc(Cond::Ne, slow);
+        self.asm.jcc(Cond::Ne, helper);
         // The hash in `r8`.
         self.asm.tag(RCX, RDX);
         self.asm.cmpi(RCX, INT_HI);
@@ -2392,8 +2392,9 @@ impl Compiler<'_, '_> {
         true
     }
 
-    /// `SET_ITEM_DICT`: `R[B][R[C]] = R[A]` for an exact dict through [`dict_store`] with the
-    /// instruction published; a key that needs Python takes the generic step.
+    /// `SET_ITEM_DICT`: `R[B][R[C]] = R[A]` for a dict through [`dict_store`] with the
+    /// instruction published; another receiver or a key that needs Python takes the generic
+    /// step.
     fn set_dict(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
         if ins.a() * 8 > MAX_SLOT_BYTES || len != 2 {
             return false;
@@ -2405,9 +2406,6 @@ impl Compiler<'_, '_> {
         {
             return false;
         }
-        self.asm.tag(RCX, R9);
-        self.asm.cmpi(RCX, DICT_HI);
-        self.asm.jcc(Cond::Ne, slow);
         let helper: unsafe extern "C" fn(*mut Thread, Value, Value, Value) -> u64 = dict_store;
         let args = [Arg::Reg(R9), Arg::Reg(R10), Arg::Reg(RAX)];
         self.call_published(pc, len, helper as usize, &args, None, false);
