@@ -4,7 +4,7 @@
 
 use core::ptr::NonNull;
 
-use abi::{GcHeader, Thread, Value};
+use abi::{GcFlags, GcHeader, Thread, Value};
 use gc::{CollectionKind, Liveness, Roots};
 use objects::{CObject, CapiHooks, Gc, Rt, Slot, TypeFlags};
 
@@ -29,7 +29,8 @@ pub static HOOKS: CapiHooks = CapiHooks {
 /// `Py_INCREF` is inline in the headers, so a released pointer can become C-held without x2
 /// seeing it; completeness therefore comes from scanning counts, not from a list maintained on
 /// increments. A minor collection can free only young x2 objects, and every binding to a
-/// young object was made since the previous collection (`CapiState::young`); the verifier
+/// young object is on `CapiState::young` (made since the previous collection, or kept there
+/// by its weak sweep because the object stayed young, see [`sweep_weak`]); the verifier
 /// scans every binding. A major collection roots only the C objects referenced from outside
 /// the C objects it can traverse (trial deletion, [`crate::cycles::report_major`]), so cycles
 /// through C objects are collected.
@@ -75,11 +76,13 @@ unsafe fn report_held(roots: &mut Roots<'_>, op: *mut PyObject) {
 /// for its `tp_dealloc` the same way. Runs after finalizer resurrection, so a dead object is
 /// freed by this collection (a companion with a pending finalizer survived it).
 ///
-/// A minor collection only visits the bindings made since the previous collection (every
-/// older object is live in a minor); a major one visits every binding. In a major collection a
-/// dead object that C still references was referenced only by other unreachable C objects
-/// (trial deletion rooted every other one): it is cyclic garbage, held for
-/// [`crate::cycles::clear_garbage`] with the tracked C-only blocks the marking never reached.
+/// A minor collection only visits `CapiState::young` (old objects are live in a minor); a
+/// survivor that stays young, reached only from a dead object with a finalizer, keeps its
+/// binding there, so the next minor still roots it while C holds it and drops the binding when
+/// it dies. A major one visits every binding. In a major collection a dead object that C
+/// still references was referenced only by other unreachable C objects (trial deletion rooted
+/// every other one): it is cyclic garbage, held for [`crate::cycles::clear_garbage`] with the
+/// tracked C-only blocks the marking never reached.
 unsafe fn sweep_weak(state: *mut (), liveness: &Liveness<'_>, th: &Thread) {
     // SAFETY: `state` is the CapiState registered with these hooks; nothing else uses it
     // during a collection.
@@ -88,26 +91,41 @@ unsafe fn sweep_weak(state: *mut (), liveness: &Liveness<'_>, th: &Thread) {
     let mut queued = false;
     match liveness.kind() {
         CollectionKind::Minor => {
-            let young = core::mem::take(&mut state.young);
-            for op in young {
+            // Compacted in place: entries whose objects stay young keep their order and get
+            // their new index as `link`; the rest are unlisted.
+            let mut young = core::mem::take(&mut state.young);
+            let mut kept = 0_usize;
+            young.retain(|&op| {
                 let op = op.as_ptr();
-                // SAFETY: listed objects are bound headed objects; the entry is unlisted here.
-                let address = unsafe {
+                // SAFETY: listed objects are bound headed objects; the entry is unlisted here
+                // unless it is kept below.
+                let (head, address) = unsafe {
                     let head = mirror::head(op);
                     (*head).link = u32::MAX;
-                    (*head).value.addr()
+                    (head, (*head).value.addr())
                 };
                 let Some(object) = NonNull::new(address as *mut GcHeader) else {
-                    continue;
+                    return false;
                 };
                 // SAFETY: as above.
                 let native = unsafe { is_native_binding(op) };
                 if liveness.is_object_live(object) {
+                    // SAFETY: a live object is allocated; its header is initialised. Marking
+                    // made every survivor old except those the finalizer rescue reached only.
+                    let stays_young = !unsafe { object.as_ref() }
+                        .flags()
+                        .contains(GcFlags::OLD);
+                    if stays_young {
+                        // SAFETY: as above.
+                        unsafe { (*head).link = u32::try_from(kept).unwrap_or(u32::MAX) };
+                        kept += 1;
+                        return true;
+                    }
                     if native {
                         // SAFETY: as above.
                         unsafe { mirror::list_push(&mut state.natives, op) };
                     }
-                    continue;
+                    return false;
                 }
                 // SAFETY: a bound object of a dead x2 object.
                 if let Some(released) = unsafe { orphan(op, state, false) } {
@@ -116,7 +134,9 @@ unsafe fn sweep_weak(state: *mut (), liveness: &Liveness<'_>, th: &Thread) {
                     }
                     queued |= released;
                 }
-            }
+                false
+            });
+            state.young = young;
         }
         CollectionKind::Major => {
             let young = core::mem::take(&mut state.young);

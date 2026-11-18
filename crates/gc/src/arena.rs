@@ -12,9 +12,8 @@
 //! objects of kinds with a release function are visited when they die (the `release`
 //! bitmap), so a sweep costs a few word operations per 64 slots.
 //!
-//! Generations live in place: the `old` bitmap marks objects that survived a collection.
-//! Young objects exist only in the arenas a cursor allocated from since the last collection
-//! (the young list), so a minor sweep visits only those.
+//! Generations live in place. A minor visits only arenas a cursor allocated from or the
+//! previous minor left with objects kept young for finalization.
 
 use core::mem;
 use core::ptr::{self, NonNull};
@@ -37,18 +36,30 @@ const ARENA_SHIFT: u32 = 18;
 /// Which objects a sweep may free.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scope {
-    /// A minor collection: only young objects can die, and only the arenas allocated from
-    /// since the last collection hold young objects.
+    /// A minor collection: only young objects can die.
     Young,
     /// A major collection: every unmarked object dies.
     Full,
+}
+
+/// Which walk discovered an object. Minor roots promote immediately; the later rescue
+/// walk marks without ageing. Majors defer the side age update until their final sweep
+/// so the remark can still find young objects marked between slices.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mark {
+    /// The ordinary roots and remembered edges of a minor.
+    Minor,
+    /// Newly queued finalizers and their referents in a minor.
+    Rescue,
+    /// A full collection, including its finalizer walk.
+    Major,
 }
 
 /// What a sweep kept, freed and promoted. Bytes are slot sizes, or whole pages for large
 /// objects.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Census {
-    /// Objects left allocated in the swept arenas (all of them old now).
+    /// Objects left allocated in the swept arenas.
     pub objects: usize,
     /// Bytes those objects occupy.
     pub bytes: usize,
@@ -60,6 +71,10 @@ pub struct Census {
     pub promoted_objects: usize,
     /// Bytes the promoted objects occupy.
     pub promoted_bytes: usize,
+    /// Objects marked only to keep them alive for a minor's finalizers.
+    pub retained_young: usize,
+    /// Heap bytes occupied by those young objects.
+    pub retained_bytes: usize,
 }
 
 impl Census {
@@ -72,6 +87,8 @@ impl Census {
             freed_bytes: self.freed_bytes + other.freed_bytes,
             promoted_objects: self.promoted_objects + other.promoted_objects,
             promoted_bytes: self.promoted_bytes + other.promoted_bytes,
+            retained_young: self.retained_young + other.retained_young,
+            retained_bytes: self.retained_bytes + other.retained_bytes,
         }
     }
 }
@@ -104,9 +121,11 @@ pub struct Arena {
     /// `ceil(2**32 / class.bytes())`: [`Self::slot_of`] divides by the slot size with one
     /// multiplication.
     slot_magic: u64,
-    /// Set while the arena is on the young list: a cursor allocated from it since the last
-    /// collection, so it may hold young objects.
+    /// Set while the arena may hold young objects and needs the next minor sweep.
     young: bool,
+    /// Index in the class's free-slot list, if listed. A retained young arena can be
+    /// swept again without a cursor having taken it off that list.
+    available: Option<usize>,
     /// Words per bitmap: one bit per slot.
     words: usize,
     /// The [`BITMAPS`] side bitmaps, each `words` long, one after the other: bit `i` of
@@ -146,6 +165,7 @@ impl Arena {
             slot_count,
             slot_magic: (1_u64 << MAGIC_SHIFT).div_ceil(class.bytes() as u64),
             young: false,
+            available: None,
             words,
             bits: vec![0; BITMAPS * words].into_boxed_slice(),
         }
@@ -238,9 +258,8 @@ impl Arena {
         }
     }
 
-    /// Marks the object starting at byte `offset` unless it is old and `skip_old` (a minor
-    /// collection's sticky marks): `(old, newly marked)`.
-    fn mark_unless_old(&mut self, offset: usize, skip_old: bool) -> (bool, bool) {
+    /// Marks the slot for `walk`, returning its previous age and whether the mark is new.
+    fn mark(&mut self, offset: usize, walk: Mark) -> (bool, bool) {
         let slot = self.slot_of(offset);
         debug_assert!(
             offset.is_multiple_of(self.class.bytes())
@@ -250,12 +269,15 @@ impl Arena {
         );
         let (word, bit) = (slot / 64, 1 << (slot % 64));
         let old = self.at(OLD, word) & bit != 0;
-        if old && skip_old {
+        if old && walk != Mark::Major {
             return (true, false);
         }
         let marks = self.at_mut(MARKS, word);
         let unmarked = *marks & bit == 0;
         *marks |= bit;
+        if walk == Mark::Minor {
+            *self.at_mut(OLD, word) |= bit;
+        }
         (old, unmarked)
     }
 
@@ -289,6 +311,7 @@ impl Arena {
         let mut kept = 0;
         let mut freed = 0;
         let mut promoted = 0;
+        let mut retained_young = 0;
         for word in 0..self.word_count() {
             let (allocated, marks, old) = (
                 self.at(ALLOCATED, word),
@@ -310,7 +333,15 @@ impl Arena {
             }
             kept += survivors.count_ones() as usize;
             freed += dead.count_ones() as usize;
-            promoted += (marks & !old).count_ones() as usize;
+            // A minor never marks an already-old slot: marks with OLD are exactly
+            // ordinary promotions; marks without OLD were reached only by rescue.
+            match scope {
+                Scope::Young => {
+                    promoted += (marks & old).count_ones() as usize;
+                    retained_young += (marks & !old).count_ones() as usize;
+                }
+                Scope::Full => promoted += (marks & !old).count_ones() as usize,
+            }
         }
         let slot_size = self.class.bytes();
         Census {
@@ -320,11 +351,12 @@ impl Arena {
             freed_bytes: freed * slot_size,
             promoted_objects: promoted,
             promoted_bytes: promoted * slot_size,
+            retained_young,
+            retained_bytes: retained_young * slot_size,
         }
     }
 
-    /// Frees every slot `scope` frees (by clearing its bits; the bytes stay as they are),
-    /// makes every survivor old, and clears all marks.
+    /// Frees unmarked slots and clears all marks. Minor rescue marks leave the age young.
     fn reclaim(&mut self, scope: Scope) {
         for word in 0..self.word_count() {
             let survivors = match scope {
@@ -332,12 +364,13 @@ impl Arena {
                 Scope::Full => self.at(MARKS, word),
             };
             *self.at_mut(ALLOCATED, word) = survivors;
-            *self.at_mut(OLD, word) = survivors;
+            if scope == Scope::Full {
+                *self.at_mut(OLD, word) = survivors;
+            }
             *self.at_mut(REGISTERED, word) &= survivors;
             *self.at_mut(RELEASE, word) &= survivors;
             *self.at_mut(MARKS, word) = 0;
         }
-        self.young = false;
     }
 
     /// The objects whose bits are set in every bitmap of `maps` and clear in every bitmap of
@@ -412,8 +445,7 @@ pub struct Arenas {
     free_chunks: Vec<usize>,
     /// Per class, the arenas a sweep left with free slots, not yet given to a cursor.
     available: [Vec<usize>; CLASS_COUNT],
-    /// The arenas a cursor allocated from since the last collection: the only ones that can
-    /// hold young objects.
+    /// Arenas that may hold young objects, from allocation or finalizer rescue.
     young: Vec<usize>,
 }
 
@@ -461,7 +493,7 @@ impl Arenas {
         unsafe { arena.as_ref() }?.object_containing(offset)
     }
 
-    /// Marks the arena object starting at `addr` unless it is old and `skip_old`, with one
+    /// Marks the arena object starting at `addr` for `walk`, with one
     /// lookup: `Some((old, newly marked))`, or `None` outside the reservation. A chunk of the
     /// reservation that is not an arena reports `(false, false)`: never marked, never old.
     #[inline]
@@ -469,7 +501,7 @@ impl Arenas {
         clippy::needless_pass_by_ref_mut,
         reason = "marking writes to the arena descriptors this table owns"
     )]
-    pub fn mark_unless_old(&mut self, addr: usize, skip_old: bool) -> Option<(bool, bool)> {
+    pub(crate) fn mark(&mut self, addr: usize, walk: Mark) -> Option<(bool, bool)> {
         let (arena, offset) = self.locate(addr)?;
         debug_assert!(
             !arena.is_null(),
@@ -477,7 +509,7 @@ impl Arenas {
         );
         // SAFETY: non-null table entries are live descriptors owned by this table.
         Some(unsafe { arena.as_mut() }.map_or((false, false), |arena| {
-            arena.mark_unless_old(offset, skip_old)
+            arena.mark(offset, walk)
         }))
     }
 
@@ -567,6 +599,7 @@ impl Arenas {
             // SAFETY: the arena is a live descriptor owned by this table; the place
             // expressions create no references.
             unsafe {
+                (*arena).available = None;
                 if !(*arena).young {
                     (*arena).young = true;
                     self.young.push((*arena).chunk);
@@ -611,6 +644,17 @@ impl Arenas {
     /// Returns `chunk`'s memory to the system and frees its descriptor.
     fn close_arena(&mut self, chunk: usize) {
         let arena = self.table[chunk];
+        // A minor may empty a retained arena before a cursor reuses its free slots.
+        // SAFETY: `chunk` names a live descriptor, still owned by the table.
+        let entry = unsafe { &*arena };
+        if let Some(index) = entry.available {
+            let list = &mut self.available[entry.class.index()];
+            list.swap_remove(index);
+            if let Some(&moved) = list.get(index) {
+                // SAFETY: the free list contains distinct, live chunks.
+                unsafe { (*self.table[moved]).available = Some(index) };
+            }
+        }
         self.table[chunk] = ptr::null_mut();
         // SAFETY: the entry came from `Box::into_raw`, and it was just removed from the table.
         drop(unsafe { Box::from_raw(arena) });
@@ -653,45 +697,56 @@ impl Arenas {
         descriptors + self.table.capacity() * size_of::<*mut Arena>() + lists * size_of::<usize>()
     }
 
-    /// Frees every object `scope` frees, handing it to `release` first, makes every survivor
-    /// old and clears all marks. A minor sweep visits only the young arenas. Empty arenas are
-    /// closed; swept arenas with room become available to their class. Every cursor must be
-    /// reset to [`Cursor::EMPTY`] before the next allocation.
-    ///
-    /// An arena is never on the young list and an `available` list at once: [`Self::refill`]
-    /// moves it from the second to the first, and a minor sweep empties the young list. Were
-    /// it on both, the next minor would sweep it again and could close it (or list it twice)
-    /// while its chunk stays on `available`.
-    pub fn sweep(&mut self, scope: Scope, release: &mut impl FnMut(NonNull<GcHeader>)) -> Census {
-        let chunks = match scope {
-            Scope::Young => mem::take(&mut self.young),
-            Scope::Full => {
-                for list in &mut self.available {
-                    list.clear();
-                }
-                self.young.clear();
-                (0..self.table.len()).collect()
+    /// Releases and frees dead slots. Arenas with room remain available even when the next
+    /// minor must sweep them again. Reset all cursors before the next allocation.
+    pub fn sweep(
+        &mut self,
+        scope: Scope,
+        release: &mut impl FnMut(NonNull<GcHeader>),
+    ) -> Census {
+        let mut young = mem::take(&mut self.young);
+        let slots = self.table.len();
+        if scope == Scope::Full {
+            for list in &mut self.available {
+                list.clear();
             }
-        };
+        }
         let mut census = Census::default();
-        for chunk in chunks {
+        let mut sweep = |chunk: usize| {
             // SAFETY: non-null table entries are live descriptors owned by this table, and
             // nothing else refers to them during the sweep.
             let Some(arena) = (unsafe { self.table[chunk].as_mut() }) else {
-                continue;
+                return false;
             };
+            if scope == Scope::Full {
+                arena.available = None;
+            }
             let counts = arena.release_dead(scope, release);
             let (class, slot_count) = (arena.class, arena.slot_count);
             census = census.plus(counts);
             if counts.objects == 0 {
                 self.close_arena(chunk);
-                continue;
+                return false;
             }
             arena.reclaim(scope);
-            if counts.objects < slot_count {
-                self.available[class.index()].push(chunk);
+            if counts.objects < slot_count && arena.available.is_none() {
+                let list = &mut self.available[class.index()];
+                arena.available = Some(list.len());
+                list.push(chunk);
+            }
+            arena.young = counts.retained_young != 0;
+            arena.young
+        };
+        match scope {
+            Scope::Young => young.retain(|&chunk| sweep(chunk)),
+            Scope::Full => {
+                young.clear();
+                for chunk in 0..slots {
+                    sweep(chunk);
+                }
             }
         }
+        self.young = young;
         census
     }
 
@@ -931,7 +986,7 @@ pub enum Release {
 mod tests {
     use core::ptr::NonNull;
 
-    use super::{ARENA_SIZE, Arena, Arenas, Cursor, Release};
+    use super::{ARENA_SIZE, Arena, Arenas, Cursor, Mark, Release, Scope};
     use crate::size_class::{CLASS_COUNT, SizeClass};
 
     #[test]
@@ -945,6 +1000,33 @@ mod tests {
                 assert_eq!(slot, offset / bytes, "class {bytes}, offset {offset:#x}");
             }
         }
+    }
+
+    #[test]
+    fn retained_arenas_can_be_reused_or_closed_by_the_next_minor() {
+        let mut arenas = Arenas::reserve(3 * ARENA_SIZE).expect("reserve");
+        let class = SizeClass::for_size(48).expect("small");
+        let allocate = |arenas: &mut Arenas| {
+            let mut cursor = Cursor::EMPTY;
+            arenas.refill(&mut cursor, class).expect("refill");
+            cursor.pop(class.bytes(), Release::NotNeeded).expect("slot")
+        };
+        for _ in 0..3 {
+            let slot = allocate(&mut arenas);
+            arenas.mark(slot.addr().get(), Mark::Rescue);
+        }
+        arenas.sweep(Scope::Young, &mut |_| {});
+        // All three have free slots. Take one; the minor closes the other two while
+        // they are still listed as available and promotes the new occupant of the third.
+        let live = allocate(&mut arenas);
+        arenas.mark(live.addr().get(), Mark::Minor);
+        let next = arenas.sweep(Scope::Young, &mut |_| {});
+        assert_eq!((next.freed_objects, next.promoted_objects), (3, 1));
+        assert_eq!(arenas.committed_bytes(), ARENA_SIZE);
+        for _ in 0..3 {
+            assert_ne!(allocate(&mut arenas), live);
+        }
+        assert_eq!(arenas.committed_bytes(), 3 * ARENA_SIZE);
     }
 
     #[test]

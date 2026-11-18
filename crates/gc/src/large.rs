@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use abi::GcHeader;
 
-use crate::arena::{Census, Scope};
+use crate::arena::{Census, Mark, Scope};
 use crate::error::HeapError;
 use crate::mapping::{Access, Mapping, page_size};
 
@@ -253,19 +253,23 @@ impl LargeObjects {
         }
     }
 
-    /// Marks the large object starting at `addr` unless it is old and `skip_old` (a minor
-    /// collection's sticky marks), with one lookup: `Some((old, newly marked))`, or `None`
+    /// Marks the large object starting at `addr` for `walk`, with one lookup:
+    /// `Some((previously old, newly marked))`, or `None`
     /// when no large object starts there. Addresses outside every mapping ever made are
     /// rejected without a lookup.
-    pub fn mark_unless_old(&mut self, addr: usize, skip_old: bool) -> Option<(bool, bool)> {
+    pub(crate) fn mark(&mut self, addr: usize, walk: Mark) -> Option<(bool, bool)> {
         if addr < self.low || addr >= self.high {
             return None;
         }
         let object = self.objects.get_mut(&addr)?;
-        if object.old && skip_old {
+        let old = object.old;
+        if old && walk != Mark::Major {
             return Some((true, false));
         }
-        Some((object.old, !mem::replace(&mut object.marked, true)))
+        if walk == Mark::Minor {
+            object.old = true;
+        }
+        Some((old, !mem::replace(&mut object.marked, true)))
     }
 
     /// Makes the old large object starting at `addr` young again, unless it is frozen or
@@ -326,7 +330,7 @@ impl LargeObjects {
     }
 
     /// Trims the cache to [`CACHE_KEPT`], then caches (or unmaps) every object `scope` frees,
-    /// handing it to `release` first, makes every survivor old and clears all marks.
+    /// handing it to `release` first and clears all marks. Minor rescue marks keep their objects young.
     pub fn sweep(&mut self, scope: Scope, release: &mut impl FnMut(NonNull<GcHeader>)) -> Census {
         // Beyond a small reserve, what the previous sweep freed and nothing reused since
         // goes back to the system.
@@ -344,11 +348,19 @@ impl LargeObjects {
             if survives {
                 census.objects += 1;
                 census.bytes += size;
-                if !object.old {
+                let promoted = match scope {
+                    Scope::Young => marked && object.old,
+                    Scope::Full => !object.old,
+                };
+                if promoted {
+                    object.old = true;
                     census.promoted_objects += 1;
                     census.promoted_bytes += size;
                 }
-                object.old = true;
+                if !object.old {
+                    census.retained_young += 1;
+                    census.retained_bytes += size;
+                }
             } else {
                 census.freed_objects += 1;
                 census.freed_bytes += size;

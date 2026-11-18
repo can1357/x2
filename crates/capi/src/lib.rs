@@ -97,14 +97,16 @@ pub struct CapiState {
     pub(crate) lookup_cache: [(usize, *mut ffi::PyObject); mirror::LOOKUP_CACHE],
     /// Statically allocated extension instance → index of its companion in `roots`.
     pub(crate) static_instances: AddrMap<usize>,
-    /// C objects bound since the last collection: every binding whose x2 object a minor
-    /// collection can free (old objects are live in a minor). Each listed head's `link` is its
-    /// index here; `mirror::unbind` removes the entry, so every listed object is bound.
+    /// Every binding whose x2 object a minor collection can free (old objects are live in a
+    /// minor): those made since the last collection, and those whose object a minor kept young
+    /// (reached only from a dead object with a finalizer; `gc_hooks::sweep_weak`). Each listed
+    /// head's `link` is its index here; `mirror::unbind` removes the entry, so every listed
+    /// object is bound.
     pub(crate) young: Vec<ptr::NonNull<ffi::PyObject>>,
-    /// Extension blocks bound to their companions that survived a collection since binding.
-    /// They are not in `bindings` (the companion holds its block): each one sits in `young`
-    /// until its first weak sweep, then here, its head's `link` being its index in the list
-    /// it is on (`mirror::unbind` removes it).
+    /// Extension blocks bound to their companions that are old. They are not in `bindings`
+    /// (the companion holds its block): each one sits in `young` until a weak sweep finds its
+    /// companion old, then here, its head's `link` being its index in the list it is on
+    /// (`mirror::unbind` removes it).
     pub(crate) natives: Vec<ptr::NonNull<ffi::PyObject>>,
     /// Recycled C blocks per size class (`mirror::block_alloc`), freed at teardown.
     pub(crate) free_blocks: [Vec<ptr::NonNull<u8>>; mirror::BLOCK_CLASSES],

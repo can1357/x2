@@ -924,9 +924,10 @@ companion to `CapiHooks::finalize` after running a Python `__del__` of its class
   (stored-then-released, or a stale borrowed pointer) can become C-held without x2 seeing it:
   completeness comes from scanning counts at collection time, never from a list maintained on
   increments. `gc::Roots::kind()` says which collection asks:
-  - **Minor**: only young x2 objects can be freed, and every binding to a young object was made
-    since the previous collection, so `report_roots` scans the counts of `CapiState::young`
-    (bindings made since the last collection; emptied by every sweep).
+  - **Minor**: only young x2 objects can be freed. `report_roots` scans the counts of
+    `CapiState::young`: new bindings and any whose x2 objects survived the preceding minor
+    only for finalization. The post-finalizer sweep keeps those bindings listed until the
+    object dies or promotes.
   - **Major**: trial deletion (§10.4) roots only the counted objects referenced from outside
     the traversable C objects; the others are kept by the edges the collector follows.
   - **Verifier** (`Roots::is_verify()`): `report_roots` scans the counts of every binding.

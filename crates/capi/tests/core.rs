@@ -174,17 +174,16 @@ fn held_only_by_c(rt: &mut Rt, content: &str) -> usize {
     unsafe { mirror::new_ref(rt, value) }.addr()
 }
 
-/// Mirrors of fresh strs whose counts already went back to zero.
+/// Creates a zero-count mirror and returns its Python value to the caller.
 #[inline(never)]
-fn released_by_c(rt: &mut Rt, count: usize) {
-    for index in 0..count {
-        let value = text(rt, &format!("released {index}"));
-        // SAFETY: as above.
-        unsafe {
-            let op = mirror::new_ref(rt, value);
-            refcnt::decref(op);
-        }
+fn released_by_c(rt: &mut Rt, index: usize) -> Value {
+    let value = text(rt, &format!("released {index}"));
+    // SAFETY: the C API is bound and the new reference belongs to us.
+    unsafe {
+        let op = mirror::new_ref(rt, value);
+        refcnt::decref(op);
     }
+    value
 }
 
 /// Checks that a C reference keeps its object alive across collections.
@@ -222,7 +221,9 @@ fn mirrors_are_released_after_their_objects_die() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut vm = interpreter(false);
     let before = capi::binding_count();
-    released_by_c(&mut vm.rt, 64);
+    for index in 0..64 {
+        released_by_c(&mut vm.rt, index);
+    }
     assert_eq!(capi::binding_count(), before + 64);
     vm.rt.collect();
     vm.service_collector_queues().expect("queues");
@@ -233,6 +234,35 @@ fn mirrors_are_released_after_their_objects_die() {
         "{} of 64 mirrors survived",
         after - before
     );
+}
+
+#[test]
+fn a_minor_releases_the_bindings_of_finalized_objects_it_reclaims() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut vm = interpreter(false);
+    vm.rt.collect();
+    vm.service_collector_queues().expect("queues");
+    let before = capi::binding_count();
+    let addresses: Vec<_> = (0..32)
+        .map(|i| {
+            let object = released_by_c(&mut vm.rt, i);
+            vm.rt.register_finalizer(object);
+            object.addr()
+        })
+        .collect();
+    vm.rt.heap_mut().collect_young();
+    assert!(vm.rt.heap().finalizers_pending() > 0);
+    assert_eq!(capi::binding_count(), before + addresses.len());
+    while vm.rt.heap_mut().pop_finalizer().is_some() {}
+    vm.rt.heap_mut().collect_young();
+    // A spilled native word may still root an object; its binding must survive too.
+    // No allocation reuses an address between the sweep and this count.
+    let survivors = addresses
+        .iter()
+        .filter(|&&addr| vm.rt.heap().object_containing(addr).is_some())
+        .count();
+    assert!(survivors < addresses.len());
+    assert_eq!(capi::binding_count(), before + survivors);
 }
 
 #[test]

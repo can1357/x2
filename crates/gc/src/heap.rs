@@ -133,8 +133,7 @@ pub struct HeapStats {
     pub minor_objects_collected: u64,
     /// Objects freed by major collections so far.
     pub major_objects_collected: u64,
-    /// Objects examined by minor collections so far: the young objects each one freed or
-    /// promoted.
+    /// Young objects examined by minor collections, including those retained for finalizers.
     pub minor_candidates: u64,
     /// Objects examined by major collections so far: every object each final phase swept.
     pub major_candidates: u64,
@@ -147,7 +146,7 @@ pub struct HeapStats {
     pub bytes_collected: u64,
     /// Young objects that survived a collection and became old, so far.
     pub promoted_objects: u64,
-    /// Objects allocated and not freed by the last collection: all of them old.
+    /// Objects left allocated by the last collection.
     pub live_objects: usize,
     /// Heap bytes those objects occupy.
     pub live_bytes: usize,
@@ -276,6 +275,8 @@ pub struct Heap {
     /// Old bytes (heap plus external) left by the last major collection; the next major
     /// cycle starts once the old generation outgrows it by `major_growth_percent`.
     size_after_major: usize,
+    /// Objects and bytes in `stats.live_*` last counted as young finalizer survivors.
+    rescued: (usize, usize),
     /// Bytes of the old large objects: those the last major left, plus those minor
     /// collections promoted since.
     old_large_bytes: usize,
@@ -330,6 +331,7 @@ impl Heap {
             external_since_collection: 0,
             external_at_slice: 0,
             size_after_major: 0,
+            rescued: (0, 0),
             old_large_bytes: 0,
             large_after_major: 0,
             stress_minors: 0,

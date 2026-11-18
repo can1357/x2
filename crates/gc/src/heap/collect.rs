@@ -3,8 +3,8 @@
 //!
 //! **Minor.** Roots are the embedder's precise roots ([`RootSource::report`]), every word of
 //! the native stack and callee-saved registers, and remembered old objects or their dirty
-//! cards. Other old objects count as live without tracing; young objects reached are marked,
-//! get `OLD | WATCH` and are promoted by the sweep, which visits only the young arenas.
+//! cards. Other old objects count as live without tracing. Reachable young objects promote;
+//! objects reached only in the subsequent finalizer walk stay young.
 //!
 //! **Major.** A cycle pushes the same precise and conservative roots plus the frozen objects
 //! and the finalizer queue, then marks in slices between allocations. The barrier keeps
@@ -26,7 +26,7 @@ use std::time::Instant;
 use abi::{GcFlags, GcHeader, Value};
 
 use super::{Heap, HeapStats, PAUSE_BUCKETS, update_flags};
-use crate::arena::{Census, Scope};
+use crate::arena::{Census, Mark, Scope};
 use crate::native_stack;
 use crate::trace::Tracer;
 
@@ -231,8 +231,7 @@ impl<'a> Roots<'a> {
 /// Which generation a collection frees; see [`Liveness::kind`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CollectionKind {
-    /// A minor collection: only objects allocated since the previous collection finished
-    /// can die. Every older object is live.
+    /// A minor collection: only young objects, including those kept for finalizers, can die.
     Minor,
     /// A major collection: any unreachable object dies.
     Major,
@@ -245,9 +244,7 @@ pub struct Liveness<'a> {
 }
 
 impl Liveness<'_> {
-    /// Whether this is a minor or a major collection. In a minor collection every object
-    /// that existed when the previous collection finished is live, so a weak table only has
-    /// to look at entries registered since then.
+    /// Whether this is a minor or a major collection. An old object is always live in a minor.
     pub const fn kind(&self) -> CollectionKind {
         match self.scope {
             Scope::Young => CollectionKind::Minor,
@@ -501,12 +498,12 @@ impl Heap {
             return false;
         }
         let external = self.stats.external_bytes;
-        self.stats.live_bytes + external > self.major_limit()
+        self.stats.live_bytes - self.rescued.1 + external > self.major_limit()
             || self.old_large_bytes + external > self.large_limit()
     }
 
     /// A minor collection: marks the young objects reachable from the roots and the
-    /// remembered owners, frees the rest and promotes the survivors.
+    /// remembered owners, then keeps newly discovered finalizers and their referents young.
     fn minor(&mut self) {
         let started = Instant::now();
         self.verify_point("before a minor collection");
@@ -514,6 +511,10 @@ impl Heap {
         let mut tracer = mem::take(&mut self.tracer);
         self.report_roots(&mut tracer, CollectionKind::Minor);
         self.scan_native_stack(&mut tracer);
+        // A safe point need not have drained the previous minor's queue yet.
+        for object in self.finalizers.queued() {
+            tracer.object(object.as_ptr());
+        }
         for &object in &self.saved {
             tracer.object(object.as_ptr());
         }
@@ -522,10 +523,10 @@ impl Heap {
             self.trace_children(owner, &mut tracer);
         }
         self.trace_dirty_cards(Scope::Young, &mut tracer);
-        self.mark(&mut tracer, Scope::Young, usize::MAX);
+        self.mark(&mut tracer, Mark::Minor, usize::MAX);
         self.sweep_weak(Scope::Young);
         self.queue_dead_finalizers(Scope::Young, &mut tracer);
-        self.mark(&mut tracer, Scope::Young, usize::MAX);
+        self.mark(&mut tracer, Mark::Rescue, usize::MAX);
         self.sweep_after_finalizers(Scope::Young);
         self.tracer = tracer;
         for &owner in &remembered {
@@ -540,10 +541,11 @@ impl Heap {
         self.stats.minor_collections += 1;
         self.stats.minor_collections_since_major += 1;
         self.stats.minor_objects_collected += census.freed_objects as u64;
-        self.stats.minor_candidates += (census.freed_objects + census.promoted_objects) as u64;
+        let candidates =
+            (census.freed_objects + census.promoted_objects + census.retained_young) as u64;
+        self.stats.minor_candidates += candidates;
         self.stats.minor_time += started.elapsed();
-        self.stats.live_objects += census.promoted_objects;
-        self.stats.live_bytes += census.promoted_bytes;
+        self.count_young_survivors(&census);
         self.finish_collection(census);
         self.verify_point("after a minor collection");
     }
@@ -565,7 +567,7 @@ impl Heap {
     fn mark_slice(&mut self, budget: usize) -> bool {
         let started = Instant::now();
         let mut tracer = mem::take(&mut self.tracer);
-        let done = self.mark(&mut tracer, Scope::Full, budget);
+        let done = self.mark(&mut tracer, Mark::Major, budget);
         self.tracer = tracer;
         self.stats.major_time += started.elapsed();
         done
@@ -595,7 +597,7 @@ impl Heap {
         for object in marked_young {
             self.trace_children(object, &mut tracer);
         }
-        self.mark(&mut tracer, Scope::Full, usize::MAX);
+        self.mark(&mut tracer, Mark::Major, usize::MAX);
         if self.save_garbage
             && let Some(found) = self.cyclic_census
         {
@@ -604,7 +606,7 @@ impl Heap {
         self.marking = false;
         self.sweep_weak(Scope::Full);
         self.queue_dead_finalizers(Scope::Full, &mut tracer);
-        self.mark(&mut tracer, Scope::Full, usize::MAX);
+        self.mark(&mut tracer, Mark::Major, usize::MAX);
         // Marks are final here. The census runs before the root source's last sweep, which
         // may cut edges of dead objects (the C API unbinds dead C objects) it must still see.
         if let Some(found) = self.cyclic_census
@@ -631,6 +633,7 @@ impl Heap {
         self.stats.major_objects_collected += census.freed_objects as u64;
         self.stats.major_candidates += (census.freed_objects + census.objects) as u64;
         self.stats.major_time += started.elapsed();
+        self.rescued = (0, 0);
         self.stats.live_objects = census.objects;
         self.stats.live_bytes = census.bytes;
         self.size_after_major = census.bytes + self.stats.external_bytes;
@@ -651,7 +654,7 @@ impl Heap {
         for &object in &garbage {
             tracer.object(object.as_ptr());
         }
-        self.mark(tracer, Scope::Full, usize::MAX);
+        self.mark(tracer, Mark::Major, usize::MAX);
         self.saved.extend(garbage);
     }
 
@@ -673,8 +676,7 @@ impl Heap {
         let large = self.large.promote();
         self.old_large_bytes += large.promoted_bytes;
         let census = self.arenas.promote().plus(large);
-        self.stats.live_objects += census.promoted_objects;
-        self.stats.live_bytes += census.promoted_bytes;
+        self.count_young_survivors(&census);
         self.stats.promoted_objects += census.promoted_objects as u64;
         self.cards.get_mut().clear();
         let remembered = mem::take(self.remembered.get_mut());
@@ -726,6 +728,15 @@ impl Heap {
             // SAFETY: as in `report_roots`.
             unsafe { source.as_mut() }.sweep_after_finalizers(&Liveness { heap: self, scope });
         }
+    }
+
+    /// Keep the old population and replace (don't accumulate) the young population.
+    fn count_young_survivors(&mut self, census: &Census) {
+        self.stats.live_objects =
+            self.stats.live_objects - self.rescued.0 + census.promoted_objects + census.retained_young;
+        self.stats.live_bytes =
+            self.stats.live_bytes - self.rescued.1 + census.promoted_bytes + census.retained_bytes;
+        self.rescued = (census.retained_young, census.retained_bytes);
     }
 
     /// Bookkeeping shared by minor and major collections once the sweep is done.
@@ -805,27 +816,31 @@ impl Heap {
 
     /// Marks and traces objects from `tracer`, the mark stack, until it is empty or `budget`
     /// objects were marked; true when it is empty. In a minor collection old objects are
-    /// skipped. Every young object marked becomes `OLD | WATCH`.
+    /// skipped. Young objects get `OLD | WATCH` unless first reached by the rescue walk.
     ///
-    /// Two shortcuts keep the loop cheap. The age test and the mark share one arena lookup
-    /// ([`Self::mark_unless_old`]). Consecutive objects of one type (a tree's nodes, a list's
-    /// items) push that type once: the first push is still on the mark stack or already
+    /// The age test and mark share one lookup. Consecutive objects of one type (a tree's
+    /// nodes, a list's items) push that type once: the first push is still on the stack or already
     /// marked, and marks hold for the whole collection, so another push would only be popped
     /// and found marked (or old) again.
-    fn mark(&mut self, tracer: &mut Tracer, scope: Scope, budget: usize) -> bool {
+    fn mark(&mut self, tracer: &mut Tracer, walk: Mark, budget: usize) -> bool {
         let mut marked = 0;
         let mut last_type = ptr::null_mut();
         while marked < budget {
             let Some(object) = tracer.pop() else {
                 return true;
             };
-            let (old, fresh) = self.mark_unless_old(object.addr().get(), scope);
+            let addr = object.addr().get();
+            let (old, fresh) = self
+                .arenas
+                .mark(addr, walk)
+                .or_else(|| self.large.mark(addr, walk))
+                .unwrap_or((false, false));
             if !fresh {
                 continue;
             }
             marked += 1;
-            if !old {
-                // SAFETY: a newly marked object is allocated; it is old from now on.
+            if !old && walk != Mark::Rescue {
+                // SAFETY: the newly marked object is allocated and is being promoted.
                 unsafe {
                     update_flags(object, promoted);
                 }
@@ -839,17 +854,6 @@ impl Heap {
             self.trace_fields(object, tracer);
         }
         tracer.is_empty()
-    }
-
-    /// Marks the object starting at `addr` unless `scope` is a minor collection and the
-    /// object is old (sticky marks): `(old, newly marked)`. Addresses outside the heap are
-    /// never marked.
-    fn mark_unless_old(&mut self, addr: usize, scope: Scope) -> (bool, bool) {
-        let skip_old = scope == Scope::Young;
-        self.arenas
-            .mark_unless_old(addr, skip_old)
-            .or_else(|| self.large.mark_unless_old(addr, skip_old))
-            .unwrap_or((false, false))
     }
 
     /// Whether the object starting at `addr` is marked; addresses outside the heap count as
@@ -1661,6 +1665,15 @@ mod tests {
         unsafe { object.as_ref() }.flags()
     }
 
+    /// The collector flags of an object promoted by a collection.
+    const PROMOTED: GcFlags = GcFlags::OLD.with(GcFlags::WATCH);
+
+    /// Whether each allocated object of `hidden` is old, with its collector flags.
+    #[inline(never)]
+    fn ages<const N: usize>(fixture: &Fixture, hidden: [usize; N]) -> [(bool, GcFlags); N] {
+        hidden.map(|hidden| (is_old(fixture, hidden), flags_of(fixture, hidden)))
+    }
+
     /// How a test store into a heap object treats the write barrier.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Store {
@@ -1744,13 +1757,12 @@ mod tests {
         assert_eq!(fixture.heap.verify(), Ok(()));
     }
 
-    /// "After a minor nothing is young", which barrier elision relies on: a caller that
-    /// allocated an owner before a minor stores an object it also held across that minor
-    /// into the owner without a barrier (it believes the owner young). The minor promoted
-    /// both, so the next minor, with the owner unremembered, keeps the stored object. A
-    /// collector that kept the root-only large buffer young through the first minor (the
-    /// Nov 18 05:00–06:53 keep-young rule) frees it at the second and leaves the owner
-    /// pointing at freed memory.
+    /// Ordinary minor roots always promote: a caller that allocated an owner before a minor
+    /// stores an object it also held across that minor into the owner without a barrier (it
+    /// believes the owner young). The minor promoted both, so the next minor, with the owner
+    /// unremembered, keeps the stored object. A collector that kept the root-only large
+    /// buffer young through the first minor (the Nov 18 05:00–06:53 keep-young rule) frees it
+    /// at the second and leaves the owner pointing at freed memory.
     #[test]
     fn a_store_elided_across_a_minor_keeps_its_value_alive() {
         let mut fixture = Fixture::small();
@@ -1762,7 +1774,7 @@ mod tests {
             is_old(&fixture, buffer),
             "only a root reached it, and it is old"
         );
-        store_without_barrier(&fixture, owner, buffer);
+        store_object(&fixture, owner, buffer, Store::Raw);
         fixture.roots().stack[1] = Value::NONE;
         scrub_stack();
         collect_young(&mut fixture);
@@ -1774,9 +1786,10 @@ mod tests {
     }
 
     /// Stores the object hidden as `stored` into the second field of the pair hidden as
-    /// `owner` without a write barrier, as code that believes the owner young does.
+    /// `owner`, through the write barrier or, as code that believes the owner young does,
+    /// without it, as `store` says.
     #[inline(never)]
-    fn store_without_barrier(fixture: &Fixture, owner: usize, stored: usize) {
+    fn store_object(fixture: &Fixture, owner: usize, stored: usize, store: Store) {
         let owner = fixture
             .heap
             .object_containing(unhide(owner))
@@ -1788,6 +1801,9 @@ mod tests {
         // SAFETY: the owner is an allocated pair and nothing else refers to its fields.
         unsafe {
             (*owner.cast::<Pair>().as_ptr()).second = value(stored);
+        }
+        if store == Store::Barriered {
+            fixture.heap.barrier(owner);
         }
     }
 
@@ -2315,7 +2331,11 @@ mod tests {
         assert_eq!(fixture.heap.stats().finalizers_pending, 1);
         assert_eq!(first_of(&fixture, parent), int(1));
         assert_eq!(first_of(&fixture, child), int(2));
-        assert!(flags_of(&fixture, parent).contains(GcFlags::FINALIZED));
+        assert_eq!(
+            ages(&fixture, [parent, child]),
+            [(true, PROMOTED.with(GcFlags::FINALIZED)), (true, PROMOTED)],
+            "a major promotes what its finalizers resurrect"
+        );
         let seen: Vec<_> = fixture
             .roots()
             .weak_seen
@@ -2348,14 +2368,252 @@ mod tests {
         assert_eq!(fixture.heap.stats().finalizers_queued, 1);
     }
 
+    /// A minor queues a dead young registered object and keeps it, and what it reaches,
+    /// young: only the finalizer rescue reached them. The weak sweep saw it dead first.
     #[test]
-    fn minor_collections_queue_dead_young_finalizable_objects() {
+    fn minor_collections_queue_dead_young_finalizable_objects_and_keep_them_young() {
         let mut fixture = Fixture::small();
         let (parent, child) = finalizable_pair(&mut fixture);
         collect_young(&mut fixture);
         assert_eq!(fixture.heap.finalizers_pending(), 1);
-        assert!(is_old(&fixture, parent));
+        assert_eq!(
+            ages(&fixture, [parent, child]),
+            [(false, GcFlags::FINALIZED), (false, GcFlags::EMPTY)]
+        );
+        assert_eq!(first_of(&fixture, parent), int(1));
         assert_eq!(first_of(&fixture, child), int(2));
+        let seen: Vec<_> = fixture
+            .roots()
+            .weak_seen
+            .iter()
+            .map(|&(addr, is_live, first)| (hide(addr), is_live, first))
+            .collect();
+        assert_eq!(
+            seen,
+            [(parent, false, int(1))],
+            "the weak sweep saw it dead"
+        );
+        assert!(fixture.roots().weak.is_empty());
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    /// Allocates, with nothing referring to them, a small pair `leaf = (3, None)`, a large
+    /// pair `big = (leaf, None)`, a large buffer `buffer` and a small pair
+    /// `parent = (big, buffer)`, and registers `big`, then `parent`, for finalization. Returns
+    /// `[parent, big, leaf, buffer]` hidden.
+    #[inline(never)]
+    fn rescuable_graph(fixture: &mut Fixture) -> [usize; 4] {
+        let data = fixture.heap.alloc_buffer(16 << 10).expect("large buffer");
+        // SAFETY: the buffer header precedes the payload in the same allocation.
+        let buffer = unsafe { data.sub(GcHeader::SIZE) }.cast::<GcHeader>();
+        let leaf = fixture.pair(int(3), Value::NONE);
+        let big = fixture
+            .heap
+            .alloc(PAIR, ptr::null_mut(), MAX_SMALL_SIZE + 1)
+            .expect("large pair")
+            .cast::<Pair>();
+        link(fixture, big, value(leaf), Value::NONE);
+        let parent = fixture.pair(value(big), value(buffer));
+        fixture.heap.register_finalizer(big.cast());
+        fixture.heap.register_finalizer(parent.cast());
+        [parent.cast(), big.cast(), leaf.cast(), buffer]
+            .map(|object: NonNull<GcHeader>| hide(object.addr().get()))
+    }
+
+    /// What only a minor's finalizer rescue reaches, small and large alike, survives it
+    /// young: live, but not promoted. Once the embedder has popped
+    /// and dropped the queued objects, the next minor frees all of it, though nothing was
+    /// allocated from its arena since.
+    #[test]
+    fn what_a_minor_rescues_stays_young_and_dies_in_the_minor_after_the_pop() {
+        let mut fixture = Fixture::small();
+        let [parent, big, leaf, buffer] = rescuable_graph(&mut fixture);
+        collect_young(&mut fixture);
+        assert_eq!(fixture.heap.finalizers_pending(), 2);
+        assert_eq!(
+            ages(&fixture, [parent, big, leaf, buffer]),
+            [
+                (false, GcFlags::FINALIZED),
+                (false, GcFlags::FINALIZED),
+                (false, GcFlags::EMPTY),
+                (false, GcFlags::EMPTY),
+            ]
+        );
+        assert_eq!(referents_of(&fixture, parent), [big, buffer]);
+        assert_eq!(referents_of(&fixture, big), [leaf]);
+        assert_eq!(first_of(&fixture, leaf), int(3));
+        let stats = *fixture.heap.stats();
+        assert_eq!((stats.objects_collected, stats.promoted_objects), (0, 0));
+        assert_eq!((stats.live_objects, stats.minor_candidates), (4, 4));
+        assert!(stats.live_bytes >= 16 << 10);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        assert_eq!(pop_finalizer(&mut fixture), Some(parent), "referrer first");
+        assert_eq!(pop_finalizer(&mut fixture), Some(big));
+        assert_eq!(pop_finalizer(&mut fixture), None);
+        collect_young(&mut fixture);
+        for hidden in [parent, big, leaf, buffer] {
+            assert_reclaimed(&fixture, hidden);
+        }
+        let stats = *fixture.heap.stats();
+        assert_eq!((stats.objects_collected, stats.promoted_objects), (4, 0));
+        assert_eq!((stats.live_objects, stats.minor_candidates), (0, 8));
+        assert_eq!(stats.live_bytes, 0);
+        assert_eq!(fixture.heap.stats().finalizers_queued, 2);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    /// A rescued object still queued at the next minor is one of its roots: that minor
+    /// promotes it and what it reaches, as it promotes everything its ordinary marking
+    /// finds, without queueing it again. Popped, it dies in the next major.
+    #[test]
+    fn a_rescued_object_still_queued_at_the_next_minor_is_promoted() {
+        let mut fixture = Fixture::small();
+        let (parent, child) = finalizable_pair(&mut fixture);
+        collect_young(&mut fixture);
+        assert_eq!(
+            ages(&fixture, [parent, child]),
+            [(false, GcFlags::FINALIZED), (false, GcFlags::EMPTY)]
+        );
+        collect_young(&mut fixture);
+        assert_eq!(fixture.heap.finalizers_pending(), 1);
+        assert_eq!(
+            ages(&fixture, [parent, child]),
+            [(true, PROMOTED.with(GcFlags::FINALIZED)), (true, PROMOTED)]
+        );
+        assert_eq!(referents_of(&fixture, parent), [child]);
+        assert_eq!(first_of(&fixture, child), int(2));
+        let stats = *fixture.heap.stats();
+        assert_eq!(
+            (stats.objects_collected, stats.promoted_objects, stats.live_objects),
+            (0, 2, 2)
+        );
+        assert_eq!(stats.finalizers_queued, 1);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        assert_eq!(pop_finalizer(&mut fixture), Some(parent));
+        collect_young(&mut fixture);
+        assert_eq!(first_of(&fixture, child), int(2), "old objects die in majors");
+        collect(&mut fixture);
+        assert_reclaimed(&fixture, parent);
+        assert_reclaimed(&fixture, child);
+        assert_eq!(fixture.heap.stats().finalizers_queued, 1);
+    }
+
+    /// Allocates a registered pair `parent = (shared, private)` that nothing refers to, with
+    /// `shared = (2, None)` and `private = (3, None)`, and roots `owner = (shared, None)` in
+    /// stack slot 0. Returns `[owner, shared, private, parent]` hidden.
+    #[inline(never)]
+    fn rescuable_with_rooted_child(fixture: &mut Fixture) -> [usize; 4] {
+        let shared = fixture.pair(int(2), Value::NONE);
+        let private = fixture.pair(int(3), Value::NONE);
+        let parent = fixture.pair(value(shared), value(private));
+        fixture.heap.register_finalizer(parent.cast());
+        let owner = root_pair(fixture, value(shared));
+        [
+            owner,
+            hide(shared.addr().get()),
+            hide(private.addr().get()),
+            hide(parent.addr().get()),
+        ]
+    }
+
+    /// A child a root reaches is promoted though a rescued object refers to it too; the
+    /// rescued object and what only it reaches stay young and die in the minor after the pop.
+    #[test]
+    fn a_rooted_child_of_a_rescued_object_is_promoted() {
+        let mut fixture = Fixture::small();
+        let [owner, shared, private, parent] = rescuable_with_rooted_child(&mut fixture);
+        collect_young(&mut fixture);
+        assert_eq!(
+            ages(&fixture, [owner, shared, private, parent]),
+            [
+                (true, PROMOTED),
+                (true, PROMOTED),
+                (false, GcFlags::EMPTY),
+                (false, GcFlags::FINALIZED),
+            ]
+        );
+        assert_eq!(referents_of(&fixture, parent), [shared, private]);
+        let stats = *fixture.heap.stats();
+        assert_eq!((stats.promoted_objects, stats.live_objects), (2, 4));
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        assert_eq!(pop_finalizer(&mut fixture), Some(parent));
+        collect_young(&mut fixture);
+        assert_reclaimed(&fixture, parent);
+        assert_reclaimed(&fixture, private);
+        assert_eq!(referents_of(&fixture, owner), [shared]);
+        assert_eq!(first_of(&fixture, shared), int(2));
+        let stats = *fixture.heap.stats();
+        assert_eq!(
+            (stats.objects_collected, stats.promoted_objects, stats.live_objects),
+            (2, 2, 2)
+        );
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    /// A popped object the embedder stores into an old one, through the barrier, is
+    /// resurrected: the next minor promotes it and the young objects it reaches, one stored
+    /// into its young referent after the rescue without a barrier included (a young owner
+    /// needs none). Dropped again, it dies in a major without a second finalization.
+    #[test]
+    fn a_resurrected_object_is_promoted_with_its_referents() {
+        let mut fixture = Fixture::small();
+        let owner = root_pair(&mut fixture, int(1));
+        collect_young(&mut fixture);
+        let (parent, child) = finalizable_pair(&mut fixture);
+        collect_young(&mut fixture);
+        assert_eq!(
+            ages(&fixture, [parent, child]),
+            [(false, GcFlags::FINALIZED), (false, GcFlags::EMPTY)]
+        );
+        assert_eq!(pop_finalizer(&mut fixture), Some(parent));
+        store_object(&fixture, owner, parent, Store::Barriered);
+        let fresh = store_new_pair(&mut fixture, child, Store::Raw);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        collect_young(&mut fixture);
+        assert_eq!(
+            ages(&fixture, [parent, child, fresh]),
+            [
+                (true, PROMOTED.with(GcFlags::FINALIZED)),
+                (true, PROMOTED),
+                (true, PROMOTED),
+            ]
+        );
+        assert_eq!(referents_of(&fixture, owner), [parent]);
+        assert_eq!(referents_of(&fixture, parent), [child]);
+        assert_eq!(referents_of(&fixture, child), [fresh]);
+        assert_eq!(first_of(&fixture, fresh), int(42));
+        let stats = *fixture.heap.stats();
+        assert_eq!(
+            (stats.objects_collected, stats.promoted_objects, stats.live_objects),
+            (0, 4, 4)
+        );
+        assert_eq!(fixture.heap.finalizers_pending(), 0);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        fixture.roots().top = 0;
+        collect(&mut fixture);
+        for hidden in [owner, parent, child, fresh] {
+            assert_reclaimed(&fixture, hidden);
+        }
+        assert_eq!(fixture.heap.finalizers_pending(), 0);
+        assert_eq!(fixture.heap.stats().finalizers_queued, 1);
+    }
+
+    /// Freezing promotes what a minor rescued young, as it promotes every young object, and
+    /// counts it live once.
+    #[test]
+    fn freezing_promotes_rescued_objects() {
+        let mut fixture = Fixture::small();
+        let (parent, child) = finalizable_pair(&mut fixture);
+        collect_young(&mut fixture);
+        assert!(!is_old(&fixture, parent) && !is_old(&fixture, child));
+        fixture.heap.freeze();
+        assert_eq!(
+            ages(&fixture, [parent, child]),
+            [(true, PROMOTED.with(GcFlags::FINALIZED)), (true, PROMOTED)]
+        );
+        assert!(is_frozen(&fixture, parent) && is_frozen(&fixture, child));
+        assert_eq!(fixture.heap.frozen_objects(), 2);
+        assert_eq!(fixture.heap.stats().live_objects, 2);
         assert_eq!(fixture.heap.verify(), Ok(()));
     }
 
