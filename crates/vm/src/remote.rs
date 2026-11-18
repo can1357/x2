@@ -10,7 +10,7 @@
 //! point with its frames published (the last holder's in the active slot, the others' in their
 //! saved slots).
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
@@ -323,6 +323,8 @@ pub struct StackOptions {
     pub native: bool,
     /// Report each frame's opcode name.
     pub opcodes: bool,
+    /// Mark the frame that started a collection's finalizers with a `<GC>` frame.
+    pub gc: bool,
 }
 
 impl StackOptions {
@@ -332,7 +334,8 @@ impl StackOptions {
             | u8::from(self.only_active_thread) << 1
             | u8::from(self.skip_non_matching_threads) << 2
             | u8::from(self.native) << 3
-            | u8::from(self.opcodes) << 4;
+            | u8::from(self.opcodes) << 4
+            | u8::from(self.gc) << 5;
         out.extend_from_slice(&[flags, self.mode]);
     }
 
@@ -346,6 +349,7 @@ impl StackOptions {
             skip_non_matching_threads: flags & 4 != 0,
             native: flags & 8 != 0,
             opcodes: flags & 16 != 0,
+            gc: flags & 32 != 0,
             mode,
         })
     }
@@ -563,26 +567,44 @@ pub fn write_native(out: &mut Writer) {
     out.u8(0);
 }
 
-/// Appends a frame list: its length, then [`write_frame`]/[`write_native`] records; fails
-/// past [`MAX_FRAME_CHAIN_DEPTH`] frames.
+/// Appends the `<GC>` marker record (kind 2).
+pub fn write_gc(out: &mut Writer) {
+    out.u8(2);
+}
+
+/// Appends a frame list: its length, then [`write_frame`]/[`write_native`]/[`write_gc`]
+/// records; fails past [`MAX_FRAME_CHAIN_DEPTH`] frames.
+///
+/// As CPython's frame walk: a `<GC>` record goes before the frame `gc_frame` names, and a
+/// `<native>` record after a frame native code entered unless a `<GC>` record follows.
 fn write_frames(
     out: &mut Writer,
     frames: impl Iterator<Item = Frame>,
     native: bool,
+    gc_frame: Option<*mut Value>,
     opname: Option<OpnameAt>,
 ) -> Result<(), &'static str> {
     let count = out.placeholder();
     let mut records = 0;
+    let mut pending_native = false;
     for (depth, frame) in frames.enumerate() {
         if depth >= MAX_FRAME_CHAIN_DEPTH {
             return Err("Too many stack frames (possible infinite loop)");
         }
-        write_frame(out, frame.function, frame.offset, opname);
-        records += 1;
-        if native && frame.native_caller {
+        if gc_frame == Some(frame.base) {
+            write_gc(out);
+            records += 1;
+        } else if pending_native {
             write_native(out);
             records += 1;
         }
+        write_frame(out, frame.function, frame.offset, opname);
+        records += 1;
+        pending_native = native && frame.native_caller;
+    }
+    if pending_native {
+        write_native(out);
+        records += 1;
     }
     out.patch(count, records);
     Ok(())
@@ -692,7 +714,8 @@ pub unsafe fn write_interpreter(
         }
         out.u64(view.native_id());
         out.u32(status);
-        write_frames(out, view.frames(), options.native, opname)?;
+        let gc_frame = (options.gc && !vm.gc_frame().is_null()).then_some(vm.gc_frame());
+        write_frames(out, view.frames(), options.native, gc_frame, opname)?;
         written += 1;
     }
     out.patch(count, written);
@@ -819,12 +842,14 @@ static SCRIPT_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Stores `path` for the main thread of the interpreter whose poll word is `poll`.
 ///
-/// That thread runs it at its next poll (as a signal handler); a later path replaces one not
-/// run yet. Callable from any thread, without the GIL.
+/// That thread runs it at its next eval-breaker check ([`Thread::POLL_REMOTE`],
+/// `VmThread::service_eval_breaker`), as CPython's `_PyRunRemoteDebugger`: a blocking call
+/// it is in is not interrupted. A later path replaces one not run yet. Callable from any
+/// thread, without the GIL.
 pub fn post_script(path: Vec<u8>, poll: &AtomicU32) {
     *SCRIPT.lock().unwrap_or_else(PoisonError::into_inner) = Some(path);
     SCRIPT_PENDING.store(true, Ordering::Release);
-    poll.fetch_or(Thread::POLL_SIGNAL, Ordering::Release);
+    poll.fetch_or(Thread::POLL_REMOTE, Ordering::Release);
 }
 
 /// Whether a script waits for the main thread ([`post_script`]).
@@ -838,6 +863,9 @@ pub fn script_pending() -> bool {
 /// `io.open_code`, `read()`, `close()`, then `exec(source, ns, ns)` with a fresh dict. Every
 /// failure goes to `sys.unraisablehook` with CPython's message; nothing stays pending.
 pub fn run_pending_script(vm: &mut VmThread) {
+    // The caller cleared `POLL_REMOTE`, a read of the release `fetch_or` in `post_script`:
+    // this fence makes the path stored before it visible.
+    fence(Ordering::Acquire);
     if !script_pending() || !interpreters::is_main(vm) {
         return;
     }

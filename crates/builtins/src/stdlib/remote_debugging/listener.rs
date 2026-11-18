@@ -14,7 +14,9 @@ use vm::gil::Gil;
 use vm::remote::{self, Reader, StackOptions, Writer};
 use vm::{VmThread, interpreters};
 
-use super::channel::{self, ASYNC_STACK, AWAITED, EXEC, FAILED, OK, PAUSE, RESUME, STACK};
+use super::channel::{
+    self, ASYNC_STACK, AWAITED, EXEC, FAILED, GC_STATS, OK, PAUSE, RESUME, STACK,
+};
 use super::tasks;
 use crate::stdlib::x2_introspect::dis_view;
 
@@ -83,14 +85,23 @@ extern "C" fn listener_main(_: *mut libc::c_void) -> *mut libc::c_void {
 /// thread start reads the new thread's attributes, whose cpuset allocation makes glibc map a
 /// malloc arena for the thread, a cost every process would pay at start-up. A failure leaves
 /// the process without a listener, as a process whose socket cannot be created would be.
+///
+/// The thread blocks every signal (it inherits the mask set around its creation): a signal
+/// sent to the process must reach a Python thread, or stay pending while they block it
+/// (`signal.sigpending`), as in CPython, which has no such thread.
 fn spawn_listener() {
-    // SAFETY: `attributes` is initialised before use and destroyed after; the thread runs
-    // `listen`, which touches only this module's statics and its own socket.
+    // SAFETY: `attributes` and the masks are initialised before use and the attributes
+    // destroyed after; the thread runs `listen`, which touches only this module's statics
+    // and its own socket. The calling thread's mask is restored before returning.
     unsafe {
         let mut attributes: libc::pthread_attr_t = core::mem::zeroed();
         if libc::pthread_attr_init(&raw mut attributes) != 0 {
             return;
         }
+        let mut all: libc::sigset_t = core::mem::zeroed();
+        let mut previous: libc::sigset_t = core::mem::zeroed();
+        libc::sigfillset(&raw mut all);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &raw const all, &raw mut previous);
         libc::pthread_attr_setstacksize(&raw mut attributes, LISTENER_STACK_BYTES);
         libc::pthread_attr_setdetachstate(&raw mut attributes, libc::PTHREAD_CREATE_DETACHED);
         let mut thread: libc::pthread_t = core::mem::zeroed();
@@ -98,6 +109,11 @@ fn spawn_listener() {
             &raw mut thread,
             &raw const attributes,
             listener_main,
+            core::ptr::null_mut(),
+        );
+        libc::pthread_sigmask(
+            libc::SIG_SETMASK,
+            &raw const previous,
             core::ptr::null_mut(),
         );
         libc::pthread_attr_destroy(&raw mut attributes);
@@ -171,6 +187,12 @@ fn serve(mut stream: UnixStream, uid: u32, pid: u32) {
                 continue;
             }
             Some(RESUME) => ok(&[0]),
+            Some(EXEC) => {
+                if exec(&mut stream, request.get(1..).unwrap_or_default()).is_err() {
+                    return;
+                }
+                continue;
+            }
             _ => {
                 let result = inspect(|vm, holder| answer(vm, holder, &request));
                 result
@@ -181,6 +203,26 @@ fn serve(mut stream: UnixStream, uid: u32, pid: u32) {
         if channel::send(&mut stream, &reply).is_err() {
             return;
         }
+    }
+}
+
+/// `sys.remote_exec` outside a pause: replies, then posts the script.
+///
+/// In this order because the main thread may run the script and end the process at once,
+/// before a reply sent afterwards would leave (the caller would see the connection drop).
+fn exec(stream: &mut UnixStream, path: &[u8]) -> io::Result<()> {
+    let posted = inspect(|vm, _| -> io::Result<()> {
+        if !enabled() {
+            let message = "Remote debugging is not enabled in the remote process";
+            return channel::send(stream, &failed(message));
+        }
+        channel::send(stream, &ok(&[]))?;
+        remote::post_script(path.to_vec(), &vm.rt.th.poll);
+        Ok(())
+    });
+    match posted {
+        Some(result) => result,
+        None => channel::send(stream, &failed(&no_interpreter())),
     }
 }
 
@@ -240,6 +282,8 @@ fn answer(vm: &VmThread, holder: usize, request: &[u8]) -> Result<Vec<u8>, Strin
     let malformed = || "Malformed remote debugging request".to_owned();
     match request.first().copied() {
         Some(EXEC) => {
+            // While paused ([`pause`]): the reply leaves before the GIL does, so before the
+            // main thread can run the script.
             if !enabled() {
                 return Err("Remote debugging is not enabled in the remote process".to_owned());
             }
@@ -263,6 +307,10 @@ fn answer(vm: &VmThread, holder: usize, request: &[u8]) -> Result<Vec<u8>, Strin
             // SAFETY: as above.
             unsafe { tasks::write_async_stacks(vm, opcodes, &mut out) }.map_err(str::to_owned)?;
             Ok(out.finish())
+        }
+        Some(GC_STATS) => {
+            let all_interpreters = input.u8().ok_or_else(malformed)? != 0;
+            Ok(gc_stats(vm, all_interpreters))
         }
         _ => Err(malformed()),
     }
@@ -306,6 +354,53 @@ fn stacks(vm: &VmThread, holder: usize, options: StackOptions) -> Result<Vec<u8>
     }
     out.patch(count, written);
     Ok(out.finish())
+}
+
+/// `get_gc_stats`: every collection-log record of the subinterpreters (newest first, each
+/// read under its own GIL) when `all_interpreters`, then the main interpreter's: a count,
+/// then per record its generation, interpreter id and [`gc::CollectionRecord`] fields.
+fn gc_stats(vm: &VmThread, all_interpreters: bool) -> Vec<u8> {
+    let mut out = Writer::new();
+    let count = out.placeholder();
+    let mut written = 0;
+    if all_interpreters {
+        for (address, gil) in interpreters::subinterpreters(vm) {
+            written += gil
+                .inspect(|_| {
+                    let sub = core::ptr::with_exposed_provenance::<VmThread>(address);
+                    // SAFETY: `inspect` holds this interpreter's GIL and refuses once its
+                    // drop retired the GIL, so the interpreter is live.
+                    write_gc_log(unsafe { &*sub }, &mut out)
+                })
+                .unwrap_or(0);
+        }
+    }
+    written += write_gc_log(vm, &mut out);
+    out.patch(count, written);
+    out.finish()
+}
+
+/// Writes `vm`'s collection log; returns how many records it wrote.
+fn write_gc_log(vm: &VmThread, out: &mut Writer) -> u32 {
+    let log = vm.rt.heap().collection_log();
+    let id = interpreters::id_of(vm);
+    let mut written = 0;
+    for generation in 0..3_u8 {
+        for record in log.records(usize::from(generation)) {
+            out.u8(generation);
+            out.i64(id);
+            out.i64(record.ts_start);
+            out.i64(record.ts_stop);
+            out.u64(record.collections);
+            out.u64(record.collected);
+            out.u64(record.uncollectable);
+            out.u64(record.candidates);
+            out.u64(record.heap_size);
+            out.u64(record.duration.to_bits());
+            written += 1;
+        }
+    }
+    written
 }
 
 /// CPython's error when the target has no interpreter to inspect.

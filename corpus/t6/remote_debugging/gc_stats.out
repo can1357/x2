@@ -1,0 +1,18 @@
+x2-expect 1
+source 8828ce8c7720c9deefda40750773e9cfb71e7eaa3529b70435f020fcc23b222e
+exit 0
+exception -
+stdout 632
+list GCStatsInfo ('gen', 'iid', 'ts_start', 'ts_stop', 'collections', 'collected', 'uncollectable', 'candidates', 'heap_size', 'duration')
+[11, 3, 3] [0]
+['int', 'int', 'int', 'int', 'int', 'int', 'int', 'int', 'int', 'float']
+0 True True True True True True True
+1 True True True True True True True
+2 True True True True True True True
+[0]
+True [[0, 1, 2], [0, 1, 2]]
+True
+TypeError get_gc_stats() missing required argument 'pid' (pos 1)
+TypeError get_gc_stats() takes exactly 1 positional argument (2 given)
+TypeError GCMonitor() missing required argument 'pid' (pos 1)
+TypeError 'str' object cannot be interpreted as an integer

@@ -47,6 +47,10 @@ pub static TASK_INFO: TypeKey = TypeKey::new("_remote_debugging.TaskInfo");
 pub static CORO_INFO: TypeKey = TypeKey::new("_remote_debugging.CoroInfo");
 /// Registry identity of `_remote_debugging.AwaitedInfo`.
 pub static AWAITED_INFO: TypeKey = TypeKey::new("_remote_debugging.AwaitedInfo");
+/// Registry identity of `_remote_debugging.GCStatsInfo`.
+pub static GC_STATS_INFO: TypeKey = TypeKey::new("_remote_debugging.GCStatsInfo");
+/// Registry identity of `_remote_debugging.GCMonitor`.
+pub static GC_MONITOR_TYPE: TypeKey = TypeKey::new("_remote_debugging.GCMonitor");
 
 /// CPython's `debugger_script_path_size`: paths of this many bytes or more are refused.
 const SCRIPT_PATH_SIZE: usize = 512;
@@ -130,6 +134,26 @@ static STRUCTS: &[(&TypeKey, &str, &str, &[StructSeqField])] = &[
         &[
             StructSeqField::named("thread_id", Some("Thread ID")),
             StructSeqField::named("awaited_by", Some("List of tasks awaited by this thread")),
+        ],
+    ),
+    (
+        &GC_STATS_INFO,
+        "GCStatsInfo",
+        "Information about a garbage collector stats sample",
+        &[
+            StructSeqField::named("gen", Some("GC generation number")),
+            StructSeqField::named("iid", Some("Interpreter ID")),
+            StructSeqField::named("ts_start", Some("Raw timestamp at collection start")),
+            StructSeqField::named("ts_stop", Some("Raw timestamp at collection stop")),
+            StructSeqField::named("collections", Some("Total number of collections")),
+            StructSeqField::named("collected", Some("Total number of collected objects")),
+            StructSeqField::named(
+                "uncollectable",
+                Some("Total number of uncollectable objects"),
+            ),
+            StructSeqField::named("candidates", Some("Total objects considered and traversed")),
+            StructSeqField::named("heap_size", Some("Number of live objects")),
+            StructSeqField::named("duration", Some("Total collection time, in seconds")),
         ],
     ),
 ];
@@ -454,11 +478,11 @@ fn unwinder_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyRe
     let all_threads = clinic::flag(rt, all_threads, false)?;
     let only_active_thread = clinic::flag(rt, only_active_thread, false)?;
     let mode = clinic::c_int(rt, mode, 0)?;
-    // Accepted as CPython does; x2's answers do not depend on them (ADR 0122).
+    // Accepted as CPython does; x2's answers do not depend on it (ADR 0122).
     clinic::flag(rt, debug, false)?;
     let skip_non_matching_threads = clinic::flag(rt, skip_non_matching_threads, true)?;
     let native = clinic::flag(rt, native, false)?;
-    clinic::flag(rt, gc, false)?;
+    let gc = clinic::flag(rt, gc, false)?;
     let opcodes = clinic::flag(rt, opcodes, false)?;
     let cache_frames = clinic::flag(rt, cache_frames, false)?;
     let stats = clinic::flag(rt, stats, false)?;
@@ -479,6 +503,7 @@ fn unwinder_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyRe
         skip_non_matching_threads,
         native,
         opcodes,
+        gc,
     });
     state.stats.set(stats);
     state.cache_frames.set(cache_frames);
@@ -609,10 +634,12 @@ impl<'a> Decoder<'a> {
     /// One `FrameInfo`.
     fn frame(&mut self, rt: &mut Rt) -> PyResult<Value> {
         self.frames += 1;
-        if self.u8(rt)? == 0 {
-            self.keys.push(vec![0]);
+        let kind = self.u8(rt)?;
+        if kind != 1 {
+            self.keys.push(vec![kind]);
             let filename = string::from_str(rt, "~")?;
-            let funcname = string::from_str(rt, "<native>")?;
+            let marker = if kind == 2 { "<GC>" } else { "<native>" };
+            let funcname = string::from_str(rt, marker)?;
             return new_struct(
                 rt,
                 &FRAME_INFO,
@@ -869,6 +896,157 @@ fn get_stats(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(result)
 }
 
+// ---------------------------------------------------------------------------------------
+// GC statistics
+// ---------------------------------------------------------------------------------------
+
+/// `GCMonitorObject`: the connection to the monitored process.
+struct Monitor {
+    /// The connection; `None` before `__init__` and after it broke.
+    stream: RefCell<Option<UnixStream>>,
+    /// The target's pid.
+    pid: Cell<i32>,
+}
+
+// SAFETY: the payload holds no Python values; dropping it closes the socket.
+unsafe impl native::NativeObject for Monitor {}
+
+fn monitor(value: &Value) -> &Monitor {
+    native::get::<Monitor>(value).expect("method descriptor validates the receiver")
+}
+
+fn monitor_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
+    let ty = Gc::<Type>::downcast(class).expect("__new__ receives its class");
+    native::alloc(
+        rt,
+        ty,
+        Monitor {
+            stream: RefCell::new(None),
+            pid: Cell::new(0),
+        },
+    )
+}
+
+static MONITOR_INIT: Signature = Signature {
+    name: "GCMonitor",
+    qualified: "_remote_debugging.GCMonitor",
+    params: &["pid", "debug"],
+    positional_only: 0,
+    positional: 1,
+    required: 1,
+};
+
+/// `GCMonitor.__init__(pid, *, debug=False)`.
+fn monitor_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [pid, debug] = clinic::bind(rt, &MONITOR_INIT, args, names)?;
+    let pid = clinic::c_int(rt, pid, 0)?;
+    // Accepted as CPython does; x2's answers do not depend on it (ADR 0122).
+    clinic::flag(rt, debug, false)?;
+    let (stream, _) = attach(rt, pid)?;
+    let state = monitor(&this);
+    *state.stream.borrow_mut() = Some(stream);
+    state.pid.set(pid);
+    Ok(Value::NONE)
+}
+
+static MONITOR_GET_GC_STATS: Signature = Signature {
+    name: "get_gc_stats",
+    qualified: "_remote_debugging.GCMonitor.get_gc_stats",
+    params: &["all_interpreters"],
+    positional_only: 0,
+    positional: 1,
+    required: 0,
+};
+
+/// `GCMonitor.get_gc_stats(all_interpreters=False)`.
+fn monitor_get_gc_stats(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [all_interpreters] = clinic::bind(rt, &MONITOR_GET_GC_STATS, args, names)?;
+    let all_interpreters = clinic::flag(rt, all_interpreters, false)?;
+    let state = monitor(&this);
+    let pid = state.pid.get();
+    let Some(stream) = state.stream.borrow_mut().take() else {
+        return Err(io_failure(
+            rt,
+            pid,
+            &io::Error::from(io::ErrorKind::NotConnected),
+        ));
+    };
+    let (stream, reply) = exchange(rt, stream, gc_stats_request(all_interpreters));
+    let reply = reply.map_err(|error| io_failure(rt, pid, &error))?;
+    *monitor(&this).stream.borrow_mut() = Some(stream);
+    decode_gc_stats(rt, reply)
+}
+
+static GET_GC_STATS: Signature = Signature {
+    name: "get_gc_stats",
+    qualified: "_remote_debugging.get_gc_stats",
+    params: &["pid", "all_interpreters"],
+    positional_only: 0,
+    positional: 1,
+    required: 1,
+};
+
+/// `get_gc_stats(pid, *, all_interpreters=False)`: one request on a connection of its own.
+fn get_gc_stats(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [pid, all_interpreters] = clinic::bind(rt, &GET_GC_STATS, args, names)?;
+    let pid = clinic::c_int(rt, pid, 0)?;
+    let all_interpreters = clinic::flag(rt, all_interpreters, false)?;
+    let (stream, _) = attach(rt, pid)?;
+    let (_, reply) = exchange(rt, stream, gc_stats_request(all_interpreters));
+    let reply = reply.map_err(|error| io_failure(rt, pid, &error))?;
+    decode_gc_stats(rt, reply)
+}
+
+/// The `GC_STATS` request.
+fn gc_stats_request(all_interpreters: bool) -> Vec<u8> {
+    vec![channel::GC_STATS, u8::from(all_interpreters)]
+}
+
+/// The `GCStatsInfo` list of a `GC_STATS` reply (the listener's `write_gc_log` records).
+fn decode_gc_stats(rt: &mut Rt, reply: Vec<u8>) -> PyResult<Value> {
+    let body = reply_body(rt, reply)?;
+    let mut input = Reader::new(&body);
+    // The reply's string table is empty: records hold numbers only.
+    if input.u32() != Some(0) {
+        return Err(malformed(rt));
+    }
+    let count = input.u32().ok_or_else(|| malformed(rt))?;
+    let result = list::from_slice(rt, &[])?;
+    let items = Gc::<list::List>::downcast(result).expect("a new list");
+    for _ in 0..count {
+        let generation = input.u8().ok_or_else(|| malformed(rt))?;
+        let iid = input.i64().ok_or_else(|| malformed(rt))?;
+        let ts_start = input.i64().ok_or_else(|| malformed(rt))?;
+        let ts_stop = input.i64().ok_or_else(|| malformed(rt))?;
+        let mut counts = [0_u64; 5];
+        for slot in &mut counts {
+            *slot = input.u64().ok_or_else(|| malformed(rt))?;
+        }
+        let duration = f64::from_bits(input.u64().ok_or_else(|| malformed(rt))?);
+        let mut values = [Value::NONE; 10];
+        values[0] = Value::int(i64::from(generation)).expect("a generation");
+        values[1] = int::from_i64(rt, iid)?;
+        values[2] = int::from_i64(rt, ts_start)?;
+        values[3] = int::from_i64(rt, ts_stop)?;
+        for (slot, &count) in values[4..9].iter_mut().zip(&counts) {
+            *slot = int::from_i128(rt, i128::from(count))?;
+        }
+        values[9] = Value::from_f64(duration);
+        let item = new_struct(rt, &GC_STATS_INFO, &values)?;
+        list::append(rt, items, item)?;
+    }
+    Ok(result)
+}
+
+static MONITOR_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(monitor_new)),
+    MethodDef::method("__init__", NativeFn::Keywords(monitor_init)).with_doc(
+        "__init__($self, /, *args, **kwargs)\n--\n\nInitialize self.  See help(type(self)) for accurate signature.",
+    ),
+    MethodDef::method("get_gc_stats", NativeFn::Keywords(monitor_get_gc_stats))
+        .with_doc(docs::MONITOR_GET_GC_STATS),
+];
+
 static UNWINDER_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(unwinder_new)),
     MethodDef::method("__init__", NativeFn::Keywords(unwinder_init)).with_doc(
@@ -1021,6 +1199,8 @@ static METHODS: &[MethodDef] = &[
         .with_doc(docs::GET_CHILD_PIDS),
     MethodDef::method("is_python_process", NativeFn::Keywords(is_python_process))
         .with_doc(docs::IS_PYTHON_PROCESS),
+    MethodDef::method("get_gc_stats", NativeFn::Keywords(get_gc_stats))
+        .with_doc(docs::GET_GC_STATS),
 ];
 
 fn install_types(vm: &mut VmThread) -> PyResult<()> {
@@ -1037,6 +1217,19 @@ fn install_types(vm: &mut VmThread) -> PyResult<()> {
         &[],
     )?;
     vm.register_type(&UNWINDER_TYPE, ty);
+    let ty = typeops::new_static_type(
+        &mut vm.rt,
+        &StaticTypeSpec {
+            name: "GCMonitor",
+            module: "_remote_debugging",
+            doc: Some(docs::GC_MONITOR),
+            layout: native::layout(0),
+            flags: TypeFlags::NONE,
+            methods: MONITOR_METHODS,
+        },
+        &[],
+    )?;
+    vm.register_type(&GC_MONITOR_TYPE, ty);
     for &(key, name, doc, fields) in STRUCTS {
         let ty = structseq::new_type(
             &mut vm.rt,
@@ -1065,6 +1258,11 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
         .expect("installed above")
         .value(&vm.rt);
     crate::module::add(vm, module, "RemoteUnwinder", ty)?;
+    let ty = vm
+        .registered_type(&GC_MONITOR_TYPE)
+        .expect("installed above")
+        .value(&vm.rt);
+    crate::module::add(vm, module, "GCMonitor", ty)?;
     for &(key, name, _, _) in STRUCTS {
         let ty = vm
             .registered_type(key)

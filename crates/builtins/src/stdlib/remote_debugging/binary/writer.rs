@@ -251,11 +251,9 @@ impl Writer {
         thread_id: u64,
         interpreter_id: u32,
     ) -> Result<usize, Failure> {
-        if let Some(index) = self
-            .threads
-            .iter()
-            .position(|entry| entry.thread_id == thread_id && entry.interpreter_id == interpreter_id)
-        {
+        if let Some(index) = self.threads.iter().position(|entry| {
+            entry.thread_id == thread_id && entry.interpreter_id == interpreter_id
+        }) {
             return Ok(index);
         }
         if u32::try_from(self.threads.len()).is_ok_and(|count| count == u32::MAX) {
@@ -277,7 +275,9 @@ impl Writer {
         if let Some(&index) = self.string_index.get(text) {
             return Ok(index);
         }
-        let Some(index) = u32::try_from(self.strings.len()).ok().filter(|&index| index != u32::MAX)
+        let Some(index) = u32::try_from(self.strings.len())
+            .ok()
+            .filter(|&index| index != u32::MAX)
         else {
             return Err(limit(&mut self.state, "too many strings for binary format"));
         };
@@ -301,7 +301,9 @@ impl Writer {
         if let Some(&index) = self.frame_index.get(&entry) {
             return Ok(index);
         }
-        let Some(index) = u32::try_from(self.frames.len()).ok().filter(|&index| index != u32::MAX)
+        let Some(index) = u32::try_from(self.frames.len())
+            .ok()
+            .filter(|&index| index != u32::MAX)
         else {
             return Err(limit(&mut self.state, "too many frames for binary format"));
         };
@@ -328,8 +330,10 @@ impl Writer {
     /// Starts a record with the sample header: thread id, interpreter id, encoding.
     fn record_header(&mut self, thread: usize, encoding: u8) {
         let entry = &self.threads[thread];
-        self.record.extend_from_slice(&entry.thread_id.to_ne_bytes());
-        self.record.extend_from_slice(&entry.interpreter_id.to_ne_bytes());
+        self.record
+            .extend_from_slice(&entry.thread_id.to_ne_bytes());
+        self.record
+            .extend_from_slice(&entry.interpreter_id.to_ne_bytes());
         self.record.push(encoding);
     }
 
@@ -407,7 +411,11 @@ impl Writer {
             self.stats.full_records += 1;
             stack.len()
         } else {
-            let first = if encoding == format::STACK_SUFFIX { shared } else { pop };
+            let first = if encoding == format::STACK_SUFFIX {
+                shared
+            } else {
+                pop
+            };
             format::put_varint(&mut self.record, first as u32 as u64);
             format::put_varint(&mut self.record, push as u32 as u64);
             for &frame in &stack[..push] {
@@ -506,8 +514,7 @@ impl Writer {
         header[format::HDR_VERSION..][..4].copy_from_slice(&format::VERSION.to_ne_bytes());
         header[format::HDR_PY_VERSION..][..3].copy_from_slice(&format::PYTHON_VERSION);
         header[format::HDR_START_TIME..][..8].copy_from_slice(&self.start_time_us.to_ne_bytes());
-        header[format::HDR_INTERVAL..][..8]
-            .copy_from_slice(&self.sample_interval_us.to_ne_bytes());
+        header[format::HDR_INTERVAL..][..8].copy_from_slice(&self.sample_interval_us.to_ne_bytes());
         header[format::HDR_SAMPLES..][..8].copy_from_slice(&self.total_samples.to_ne_bytes());
         header[format::HDR_THREADS..][..4]
             .copy_from_slice(&(self.threads.len() as u32).to_ne_bytes());

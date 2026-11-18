@@ -1,0 +1,17 @@
+x2-expect 1
+source 172cb5272308922917426851c82e6c50468dff38ddd2ec299db130850b9a64d0
+exit 0
+exception -
+stdout 310
+sleep ready
+  ran after the call / next statement 0
+event ready
+  ran after the call / next statement 0
+lock ready
+  ran after the call / next statement 0
+join ready
+  ran after the call / next statement 0
+select ready
+  ran after the call / next statement 0
+read ready
+  ran after the call / next statement 0

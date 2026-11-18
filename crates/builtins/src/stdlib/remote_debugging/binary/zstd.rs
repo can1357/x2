@@ -148,7 +148,9 @@ mod available {
                 pos: 0,
             };
             while source.pos < source.size {
-                let written = self.step(&mut source, E_CONTINUE, "zstd compression error: ")?.0;
+                let written = self
+                    .step(&mut source, E_CONTINUE, "zstd compression error: ")?
+                    .0;
                 if written > 0 {
                     sink(&self.output[..written])?;
                 }
@@ -225,7 +227,9 @@ mod available {
         // SAFETY: creating a context has no preconditions.
         let context = unsafe { ZSTD_createDCtx() };
         if context.is_null() {
-            return Err(Failure::Memory("Failed to create zstd decompression context"));
+            return Err(Failure::Memory(
+                "Failed to create zstd decompression context",
+            ));
         }
         let context = Decompression(context);
         // SAFETY: `compressed` is readable for its length.

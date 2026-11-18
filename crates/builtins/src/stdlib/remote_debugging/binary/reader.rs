@@ -23,7 +23,14 @@ impl Mapping {
         let flags = libc::MAP_PRIVATE;
         // SAFETY: a fresh read-only mapping of an open descriptor.
         let address = unsafe {
-            libc::mmap(core::ptr::null_mut(), length, libc::PROT_READ, flags, file.as_raw_fd(), 0)
+            libc::mmap(
+                core::ptr::null_mut(),
+                length,
+                libc::PROT_READ,
+                flags,
+                file.as_raw_fd(),
+                0,
+            )
         };
         if address == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
@@ -177,7 +184,11 @@ impl Reader {
             .try_into()
             .expect("four bytes");
         let raw = u32::from_ne_bytes(bytes);
-        if self.needs_swap { raw.swap_bytes() } else { raw }
+        if self.needs_swap {
+            raw.swap_bytes()
+        } else {
+            raw
+        }
     }
 
     fn u64_at(&self, offset: usize) -> u64 {
@@ -185,7 +196,11 @@ impl Reader {
             .try_into()
             .expect("eight bytes");
         let raw = u64::from_ne_bytes(bytes);
-        if self.needs_swap { raw.swap_bytes() } else { raw }
+        if self.needs_swap {
+            raw.swap_bytes()
+        } else {
+            raw
+        }
     }
 
     fn f64_at(&self, offset: usize) -> f64 {
@@ -427,8 +442,11 @@ impl Reader {
     pub(super) fn sample_ids(&self, offset: usize) -> (u64, u32) {
         let data = self.samples();
         let thread = u64::from_ne_bytes(data[offset..offset + 8].try_into().expect("eight bytes"));
-        let interpreter =
-            u32::from_ne_bytes(data[offset + 8..offset + 12].try_into().expect("four bytes"));
+        let interpreter = u32::from_ne_bytes(
+            data[offset + 8..offset + 12]
+                .try_into()
+                .expect("four bytes"),
+        );
         if self.needs_swap {
             (thread.swap_bytes(), interpreter.swap_bytes())
         } else {
@@ -437,12 +455,15 @@ impl Reader {
     }
 
     /// `reader_get_or_create_thread_state`: the thread's index.
-    pub(super) fn thread_state(&self, thread_id: u64, interpreter_id: u32) -> Result<usize, Failure> {
+    pub(super) fn thread_state(
+        &self,
+        thread_id: u64,
+        interpreter_id: u32,
+    ) -> Result<usize, Failure> {
         let mut threads = self.threads.borrow_mut();
-        if let Some(index) = threads
-            .iter()
-            .position(|state| state.thread_id == thread_id && state.interpreter_id == interpreter_id)
-        {
+        if let Some(index) = threads.iter().position(|state| {
+            state.thread_id == thread_id && state.interpreter_id == interpreter_id
+        }) {
             return Ok(index);
         }
         if threads.len() >= self.thread_count as usize {
@@ -486,7 +507,9 @@ pub(super) fn decode_stack(
     if encoding == format::STACK_FULL {
         let depth = next(offset)?;
         if depth as usize > capacity {
-            return Err(value(format!("Stack depth {depth} exceeds capacity {capacity}")));
+            return Err(value(format!(
+                "Stack depth {depth} exceeds capacity {capacity}"
+            )));
         }
         stack.clear();
         for _ in 0..depth {
@@ -509,7 +532,9 @@ pub(super) fn decode_stack(
     };
     let depth = keep as u64 + push as u64;
     if depth > capacity as u64 {
-        return Err(value(format!("Final stack depth {depth} exceeds capacity {capacity}")));
+        return Err(value(format!(
+            "Final stack depth {depth} exceeds capacity {capacity}"
+        )));
     }
     if encoding == format::STACK_SUFFIX && push == 0 {
         // CPython moves nothing then: the innermost `keep` frames stay.

@@ -38,7 +38,9 @@ answers requests itself at a safe point.
    `/tmp/x2-<uid>/<pid>` (`<uid>` is the target's real user id) in a directory the listener
    creates with mode 0700 and refuses when it is a symbolic link, not owned by the user or open
    to group or others. A listener thread (no Python thread state, 64 KiB stack) binds and
-   listens off the main thread, then answers each connection on a thread of its own. A
+   listens off the main thread, then answers each connection on a thread of its own; these
+   threads start with every signal blocked, so a signal sent to the process reaches a Python
+   thread or stays pending (`signal.sigpending`), as in CPython, which has no such thread. A
    connection whose peer (`SO_PEERCRED`/`getpeereid`) is neither the same user nor root is
    closed unanswered. The socket is close-on-exec and (macOS) unlinked at interpreter exit; a
    forked child (`os.fork`, `os.forkpty`, `PyOS_AfterFork_Child`) closes the inherited socket and
@@ -62,15 +64,26 @@ answers requests itself at a safe point.
    (`FileNotFoundError("Script file does not exist")`, `PermissionError("Script file cannot
    be read")`), `ValueError("Debugger script path is too long")` at 512 bytes, then the exec
    request. The target's listener stores the path in a one-entry mailbox (a later request
-   replaces an unexecuted one, as CPython's buffer does) and raises `POLL_SIGNAL` on the main
-   interpreter's poll word; the main thread services it like a signal (a non-main holder hands
-   the GIL over, as for signal handlers) at its next poll and, as `run_remote_debugger_script`:
+   replaces an unexecuted one, as CPython's buffer does) and raises its own poll bit,
+   `POLL_REMOTE`, on the main interpreter's poll word. Only eval-breaker checks run the script
+   (`VmThread::service_eval_breaker`: back edges, `SEND`, entry-counter trips, JIT trace exits),
+   never a native's signal check (`service_poll`, CPython's `PyErr_CheckSignals`); another
+   thread leaves the bit to the main thread, whose switch-in raises it again. The main thread
+   then runs, as `run_remote_debugger_script`:
    audit event `cpython.remote_debugger_script` `(path,)`, `io.open_code(path)`, `read()`,
    `close()`, `exec(source, ns, ns)` with a fresh dict (file name `<string>`), every failure
    reported through `sys.unraisablehook` with CPython's messages. The script's frame is pushed
    on top of the interrupted frame, so `sys._getframe(1)` is the frame the main thread was
-   running (what `pdb.attach` needs). Like CPython, a main thread blocked in a system call or
-   a lock runs the script only once it polls again.
+   running (what `pdb.attach` needs). As in CPython, a main thread blocked in `time.sleep`, a
+   lock, `Event.wait`, `join`, `select` or a read is not interrupted: the script runs at the
+   first eval-breaker check after the call returns (corpus `remote_exec_blocked.py`, blessed
+   against the oracle). Deviation: CPython also checks after every C call returns, x2 only
+   at its poll sites (back edges, `SEND`/`yield`, function-entry counter trips, JIT trace
+   exits), so straight-line code after a blocking call may run before the script does, and a
+   program that ends without reaching a poll site never runs it. Running it from a native's
+   signal check instead (as signal handlers run) made it re-enter the I/O layer (`print`
+   inside the script during the target's own `print`: "reentrant call inside
+   TextIOWrapper").
 4. **Inspection.** For a stack, task or pause request the listener takes the interpreter's GIL
    as an *inspector* (`Gil::inspect`: it asks the holder to drop the GIL at once instead of
    after a switch interval, holds it without installing a thread state, and releases it without
@@ -110,8 +123,11 @@ answers requests itself at a safe point.
   site (typically the loop header or the next call), and a native function that runs long
   without releasing the GIL delays the sample until it returns, then reports the caller's
   line. Machine-code frames that a JIT trace inlined are reported as the interpreter frames
-  the trace has published (`sys._getframe`'s view), and no sample observes a collection in
-  progress (no `<GC>` frames; `gc=True` is accepted).
+  the trace has published (`sys._getframe`'s view). No sample observes the collector's own
+  marking or sweeping (it runs without a safe point); with `gc=True` the `<GC>` frame marks
+  the frame that started the finalizers and weak-reference callbacks running at the sample
+  (`VmThread::gc_frame`, CPython's `gcstate->frame`), so collector-driven Python is
+  attributed as on CPython.
 - **Cost to the target.** Each sample costs the target one GIL hand-off (two context switches,
   a few microseconds) and, for a thread inside a JIT trace, a trace exit; CPython's sampler
   costs the target nothing. Sampling at 10 kHz slows a CPU-bound target measurably;
@@ -121,11 +137,20 @@ answers requests itself at a safe point.
   channel); `get_child_pids` reads `/proc` (Linux) or `proc_listallpids`/`proc_pidinfo`
   (macOS) as CPython does. `get_stats()` reports requests (`memory_reads`), reply bytes
   (`memory_bytes_read`), decoded frames (`frames_read_from_memory`) and samples; the cache
-  counters stay 0 (no client-side frame cache). `debug`, `gc` and `cache_frames` are accepted
-  and change nothing.
-- Not provided yet: the binary profile format (`BinaryWriter`, `BinaryReader`,
-  `zstd_available`: `profiling.sampling --binary` and `replay`) and the remote GC statistics
-  (`get_gc_stats`, `GCMonitor`, `GCStatsInfo`).
+  counters stay 0. With `cache_frames=True` the client reuses the previous sample's
+  `FrameInfo` objects for the frames that equal it, counted from the outermost (CPython
+  reuses them by frame address). `debug` is accepted and changes nothing.
+- The binary profile format (`BinaryWriter`, `BinaryReader`, `zstd_available`) is a port of
+  CPython's `binary_io_*.c`, file for file identical.
+- GC statistics (`get_gc_stats`, `GCMonitor.get_gc_stats`, `GCStatsInfo`): a `GC_STATS`
+  request returns each interpreter's collection log (`gc::CollectionLog`: CPython's rings of
+  11 generation-0 and 3 + 3 older records of running totals, written at the end of every
+  collection). Minor collections are generation 0 and major ones generation 2, or 1 for an
+  explicit `gc.collect(1)`; `ts_start`/`ts_stop` are `time.perf_counter_ns()` values;
+  `uncollectable` is always 0; `candidates` and `duration` are `gc.get_stats()`'s (a major's
+  marking slices count toward its duration); `heap_size` is the objects allocated and not yet
+  freed when the collection started. With `all_interpreters=True` the subinterpreters'
+  records come first (newest first), as with stack traces.
 - Tasks are grouped under the thread whose running event loop owns them, and under thread 0
   when their loop is not running (CPython: under the thread that created them, thread 0 after
   it exited).
@@ -141,5 +166,6 @@ answers requests itself at a safe point.
   `sys._current_frames`, the fork warning count Python thread states), and owns one socket
   file. Start-up pays one `pthread_create` on the main thread; the directory, socket and
   `listen` calls run on the listener thread.
-- The interpreter's hot paths are unchanged: `service_poll` (slow path) gains the mailbox check
-  under the existing `POLL_SIGNAL` branch.
+- The interpreter's hot paths are unchanged: the eval-breaker slow paths call
+  `service_eval_breaker` (`service_poll` plus one bit test), and a main-thread switch-in tests
+  one flag.

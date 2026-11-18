@@ -35,6 +35,8 @@ pub(super) const AWAITED: u8 = b'A';
 /// Request: the running tasks' async stacks (`get_async_stack_trace`); the opcode flag
 /// follows.
 pub(super) const ASYNC_STACK: u8 = b'R';
+/// Request: the collection logs (`get_gc_stats`); the `all_interpreters` flag follows.
+pub(super) const GC_STATS: u8 = b'G';
 /// Request: hold the GIL until `RESUME` (`pause_threads`).
 pub(super) const PAUSE: u8 = b'P';
 /// Request: release a `PAUSE` (`resume_threads`).

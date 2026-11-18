@@ -146,11 +146,19 @@ fn uint(rt: &mut Rt, value: u64) -> PyResult<Value> {
 }
 
 const fn optional_float(present: bool, value: f64) -> Value {
-    if present { Value::from_f64(value) } else { Value::NONE }
+    if present {
+        Value::from_f64(value)
+    } else {
+        Value::NONE
+    }
 }
 
 fn optional_int(rt: &mut Rt, value: i32) -> PyResult<Value> {
-    if value < 0 { Ok(Value::NONE) } else { int::from_i64(rt, i64::from(value)) }
+    if value < 0 {
+        Ok(Value::NONE)
+    } else {
+        int::from_i64(rt, i64::from(value))
+    }
 }
 
 fn set(rt: &mut Rt, table: Gc<dict::Dict>, name: &'static str, value: Value) -> PyResult<()> {
@@ -349,7 +357,9 @@ fn write_thread(
     let frames = field(rt, info, 2)?;
     let thread_id = long_u64(rt, thread_id)?;
     let status = as_long(rt, status)? as u8;
-    with_writer(rt, this, |writer| writer.thread_entry(thread_id, interpreter))?;
+    with_writer(rt, this, |writer| {
+        writer.thread_entry(thread_id, interpreter)
+    })?;
     let stack = build_stack(rt, this, frames)?;
     with_writer(rt, this, |writer| {
         let thread = writer.thread_entry(thread_id, interpreter)?;
@@ -402,7 +412,12 @@ fn build_stack(rt: &mut Rt, this: Value, frames: Value) -> PyResult<Vec<u32>> {
 static SET_STATS: Signature = Signature {
     name: "set_stats",
     qualified: "_remote_debugging.BinaryWriter.set_stats",
-    params: &["duration_sec", "sample_rate", "error_rate", "missed_samples"],
+    params: &[
+        "duration_sec",
+        "sample_rate",
+        "error_rate",
+        "missed_samples",
+    ],
     positional_only: 0,
     positional: 4,
     required: 2,
@@ -460,7 +475,9 @@ fn finalize_and_cache(rt: &mut Rt, this: Value) -> PyResult<()> {
         if writer.state == State::Broken {
             return Err(Failure::Value("Writer is broken".to_owned()));
         }
-        writer.finalize().inspect_err(|_| writer.state = State::Broken)?;
+        writer
+            .finalize()
+            .inspect_err(|_| writer.state = State::Broken)?;
         Ok(writer.total_samples)
     })?;
     let state = writer_object(&this);
@@ -587,9 +604,8 @@ static WRITER_METHODS: &[MethodDef] = &[
         "finalize($self, /)\n--\n\nFinalize and close the binary file.\n\nWrites \
          string/frame tables, footer, and updates header.",
     ),
-    MethodDef::method("close", NativeFn::NoArgs(writer_close)).with_doc(
-        "close($self, /)\n--\n\nClose the writer without finalizing (discards data).",
-    ),
+    MethodDef::method("close", NativeFn::NoArgs(writer_close))
+        .with_doc("close($self, /)\n--\n\nClose the writer without finalizing (discards data)."),
     MethodDef::method("__enter__", NativeFn::NoArgs(enter))
         .with_doc("__enter__($self, /)\n--\n\nEnter context manager."),
     MethodDef::method("__exit__", NativeFn::Keywords(writer_exit)).with_doc(
@@ -602,9 +618,8 @@ static WRITER_METHODS: &[MethodDef] = &[
          written/saved, and\ncompression ratio.",
     ),
     MethodDef::getter("total_samples", total_samples).with_doc("Total samples written"),
-    MethodDef::getter("limit_reached", limit_reached).with_doc(
-        "A format limit was reached; the collected samples can still be finalized",
-    ),
+    MethodDef::getter("limit_reached", limit_reached)
+        .with_doc("A format limit was reached; the collected samples can still be finalized"),
 ];
 
 // ---------------------------------------------------------------------------------------
@@ -706,7 +721,11 @@ fn replay(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Va
         reader,
         strings: Gc::<list::List>::downcast(strings).expect("the string table"),
         collector,
-        progress: if progress.is_missing() { Value::NONE } else { progress },
+        progress: if progress.is_missing() {
+            Value::NONE
+        } else {
+            progress
+        },
     };
     let total = replay.reader.sample_count;
     report_progress(rt, &replay, 0)?;
@@ -894,7 +913,13 @@ fn replay_stack(
     });
     let timestamp = uint(rt, timestamp)?;
     let timestamps = list::from_slice(rt, &[timestamp])?;
-    emit(rt, replay, (thread_id, interpreter, status), &stack[..depth], timestamps)
+    emit(
+        rt,
+        replay,
+        (thread_id, interpreter, status),
+        &stack[..depth],
+        timestamps,
+    )
 }
 
 /// `emit_sample`: `collector.collect([InterpreterInfo(id, [ThreadInfo(...)])], timestamps)`.
@@ -978,10 +1003,15 @@ fn get_info(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let rate = reader.sample_rate.map_or(Value::NONE, Value::from_f64);
     set(rt, table, "sample_rate", rate)?;
     let present = reader.stats_present;
-    let error_rate =
-        optional_float(present & format::STATS_HAS_ERROR_RATE != 0, reader.error_rate);
+    let error_rate = optional_float(
+        present & format::STATS_HAS_ERROR_RATE != 0,
+        reader.error_rate,
+    );
     set(rt, table, "error_rate", error_rate)?;
-    let missed = optional_float(present & format::STATS_HAS_MISSED != 0, reader.missed_samples);
+    let missed = optional_float(
+        present & format::STATS_HAS_MISSED != 0,
+        reader.missed_samples,
+    );
     set(rt, table, "missed_samples", missed)?;
     let mode = optional_int(rt, reader.mode)?;
     set(rt, table, "mode", mode)?;
