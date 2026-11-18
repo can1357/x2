@@ -1709,18 +1709,13 @@ fn compare(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         return guard_tbz(cx, op == IrOp::GE, gpr(left), 63);
     }
     let left = cx.alloc1(a, GPRS)?;
-    let word = match konst(cx.ir, b) {
-        Some(k) if k < 0x1000 || (k & 0xfff == 0 && k < 0x100_0000) => {
-            enc::add_imm_any(AddSub::Subs, Width::X, Gpr::ZR, gpr(left), k).map_err(asm_error)?
-        }
-        Some(k) if (k as i64) < 0 && (k as i64).unsigned_abs() < 0x1000 => {
-            enc::cmn_imm(Width::X, gpr(left), (k as i64).unsigned_abs() as u32, false)
-                .map_err(asm_error)?
-        }
-        _ => {
-            let right = cx.alloc1(b, GPRS.without(left))?;
-            enc::cmp(Width::X, gpr(left), gpr(right), Shift::Lsl, 0).map_err(asm_error)?
-        }
+    let word = if let Some(word) =
+        konst(cx.ir, b).and_then(|k| addsub_imm(true, true, Gpr::ZR, gpr(left), k))
+    {
+        word
+    } else {
+        let right = cx.alloc1(b, GPRS.without(left))?;
+        enc::cmp(Width::X, gpr(left), gpr(right), Shift::Lsl, 0).map_err(asm_error)?
     };
     guard(cx, fail)?;
     cx.be.emit(Ok(word))
@@ -2661,17 +2656,19 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
     add_const(cx, TMP, BASE, shift + 8 * u64::from(link.extent))
 }
 
+/// Stores the PC and base of the same interpreter frame before runtime re-entry.
+fn store_pc_base(pc: Gpr, base: Gpr) -> Result<u32, EmitError> {
+    const { assert!(Field::ThBase.offset() == Field::ThPc.offset() + 8) };
+    let addr = PairAddr::Offset(TH, i64::from(Field::ThPc.offset()));
+    enc::ldst_pair(PairOp::StpX, pc, base, addr)
+}
+
 /// Publishes `th.pc` ([`Asm::publish_pc`]) and `th.base` (the loop BASE, also inside inlined
 /// frames) before a helper that may allocate or raise (jit-ir.md §6, §5.7).
 fn publish(cx: &mut Cx<'_, '_>, r: IrRef) -> Result<(), AsmError> {
     let pc = cx.publish_pc(r);
     let pc_addr = cx.input.code_addr.wrapping_add(4 * u64::from(pc));
-    let base_offset = i64::from(Field::ThBase.offset());
-    let pc_offset = i64::from(Field::ThPc.offset());
-    cx.be
-        .emit(enc::ldst(IntMem::StrX, BASE, Addr::Scaled(TH, base_offset)))?;
-    cx.be
-        .emit(enc::ldst(IntMem::StrX, TMP, Addr::Scaled(TH, pc_offset)))?;
+    cx.be.emit(store_pc_base(TMP, BASE))?;
     cx.be.imm(TMP, pc_addr)
 }
 
@@ -2790,12 +2787,7 @@ fn step(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     let (x0, x1, x2) = (gpr(0), gpr(1), gpr(2));
     cx.be.emit(enc::mov(Width::X, x2, BASE))?;
     cx.be.emit(enc::mov(Width::X, x0, TH))?;
-    let base_offset = i64::from(Field::ThBase.offset());
-    let pc_offset = i64::from(Field::ThPc.offset());
-    cx.be
-        .emit(enc::ldst(IntMem::StrX, BASE, Addr::Scaled(TH, base_offset)))?;
-    cx.be
-        .emit(enc::ldst(IntMem::StrX, x1, Addr::Scaled(TH, pc_offset)))?;
+    cx.be.emit(store_pc_base(x1, BASE))?;
     cx.be.imm(x1, pc_addr)?;
     let snapno = cx.snapno;
     for (slot, value) in cx.snapshot_stores(snapno)? {
@@ -3118,20 +3110,10 @@ fn fast_block(
     // exit stub (a linked side trace starts here: `patch_fast_tail`).
     let tail = e.addr_of(e.pos());
     // th.pc and th.base: the innermost frame's (jit-ir.md §5.3).
-    let th_base = Addr::Scaled(TH, i64::from(Field::ThBase.offset()));
     let innermost = snapshot.frames.last().map_or(0, |frame| frame.base_slot);
-    if innermost == 0 {
-        put(e, enc::ldst(IntMem::StrX, BASE, th_base))?;
-    } else {
-        put(e, enc::ldst(IntMem::StrX, TMP2, th_base))?;
-    }
     put(
         e,
-        enc::ldst(
-            IntMem::StrX,
-            TMP,
-            Addr::Scaled(TH, i64::from(Field::ThPc.offset())),
-        ),
+        store_pc_base(TMP, if innermost == 0 { BASE } else { TMP2 }),
     )?;
     let mut innermost_code = None;
     if let Some(last) = snapshot.frames.last() {

@@ -1330,22 +1330,19 @@ impl Compiler<'_, '_> {
     /// Branches on the truth of the value in `rax` for bools, `None`, immediate ints and exact
     /// lists and tuples; `slow` for anything else.
     fn truth(&mut self, truthy: Label, falsy: Label, slow: Label) {
-        self.asm.imm(R11, FALSE);
         self.asm.mov(RCX, RAX);
-        self.asm.alu(Alu::Xor, RCX, R11);
+        self.asm
+            .pooled(FALSE, |e, mem| e.alu_rm(Alu::Xor, X, RCX, mem));
+        self.asm.jcc(Cond::E, falsy);
         self.asm.cmpi(RCX, 1);
         self.asm.jcc(Cond::E, truthy);
-        self.asm.test(RCX);
-        self.asm.jcc(Cond::E, falsy);
         self.asm.cmpi(RAX, NONE);
         self.asm.jcc(Cond::E, falsy);
         self.asm.tag(RDX, RAX);
         self.asm.cmpi(RDX, INT_HI);
         let not_int = self.asm.label();
         self.asm.jcc(Cond::Ne, not_int);
-        self.asm.mov(RCX, RAX);
-        self.asm.shift(Shift::Shl, RCX, 17);
-        self.asm.test(RCX);
+        self.asm.shift(Shift::Shl, RAX, 17);
         self.asm.jcc(Cond::E, falsy);
         self.asm.jmp(truthy);
         // Exact lists and tuples: true when non-empty (their length cannot be overridden).
@@ -1436,11 +1433,11 @@ impl Compiler<'_, '_> {
         self.asm.jcc(Cond::Ne, mixed);
         self.asm.cmpi(RSI, INT_HI);
         self.asm.jcc(Cond::Ne, mixed);
-        self.asm.mov(RDI, RAX);
-        self.asm.shift(Shift::Shl, RDI, 17);
-        self.asm.mov(R8, RCX);
-        self.asm.shift(Shift::Shl, R8, 17);
-        self.asm.alu(Alu::Cmp, RDI, R8);
+        if !matches!(flags.op(), CmpOp::Eq | CmpOp::Ne) {
+            self.asm.shift(Shift::Shl, RAX, 17);
+            self.asm.shift(Shift::Shl, RCX, 17);
+        }
+        self.asm.alu(Alu::Cmp, RAX, RCX);
         self.asm.jcc(cond, taken);
         self.asm.jmp(next);
         self.asm.bind(mixed);
@@ -1604,17 +1601,27 @@ impl Compiler<'_, '_> {
             return false;
         }
         // A constant operand that is no number: the template could never hit.
-        let number = |constant: Option<Value>| {
-            constant.is_none_or(|value| {
-                let tag = value.to_bits() >> 47;
-                tag == INT_HI || tag < TAG_BASE
-            })
-        };
-        if !number(self.constant(left)) || !number(self.constant(right)) {
+        let tag = |v: Value| v.to_bits() >> 47;
+        let right_const = self.constant(right);
+        let left_tag = self.constant(left).map(tag);
+        let right_tag = right_const.map(tag);
+        let number = |tag: Option<u64>| tag.is_none_or(|t| t == INT_HI || t < TAG_BASE);
+        if !number(left_tag) || !number(right_tag) {
             return false;
         }
+        let shift = matches!(op, Arith::Lshift | Arith::Rshift);
+        let limit = if op == Arith::Rshift { 63 } else { 46 };
+        let count = if let (true, Some(value)) = (shift, right_const) {
+            let count = value.to_bits() ^ INT_TAG;
+            if count > limit {
+                return false;
+            }
+            Some(count as u8)
+        } else {
+            None
+        };
         let slow = self.slow(pc, len);
-        if !self.load(RAX, left) || !self.load(RCX, right) {
+        if !self.load(RAX, left) || (count.is_none() && !self.load(RCX, right)) {
             return false;
         }
         let mixed = self.asm.label();
@@ -1622,66 +1629,80 @@ impl Compiler<'_, '_> {
         if op != Arith::TrueDiv {
             let int_only = op.int_only();
             let other = if int_only { slow } else { mixed };
-            self.asm.tag(RDX, RAX);
-            self.asm.cmpi(RDX, INT_HI);
-            self.asm.jcc(Cond::Ne, other);
-            self.asm.tag(RDX, RCX);
-            self.asm.cmpi(RDX, INT_HI);
-            self.asm.jcc(Cond::Ne, other);
+            if left_tag != Some(INT_HI) {
+                self.asm.tag(RDX, RAX);
+                self.asm.cmpi(RDX, INT_HI);
+                self.asm.jcc(Cond::Ne, other);
+            }
+            if right_tag != Some(INT_HI) && !shift {
+                self.asm.tag(RDX, RCX);
+                self.asm.cmpi(RDX, INT_HI);
+                self.asm.jcc(Cond::Ne, other);
+            }
             match op {
                 Arith::Mod | Arith::FloorDiv => {
                     // Floored division of the sign-extended payloads (Python's sign rules).
-                    self.asm.sext(RDI, RAX);
-                    self.asm.sext(R8, RCX);
-                    self.asm.test(R8);
+                    self.asm.sext(RAX, RAX);
+                    self.asm.sext(RCX, RCX);
                     self.asm.jcc(Cond::E, slow);
-                    self.asm.mov(RAX, RDI);
                     self.asm.e(|e| e.cqo());
-                    self.asm.e(|e| e.idiv_r(X, R8));
+                    self.asm.e(|e| e.idiv_r(X, RCX));
                     let exact = self.asm.label();
                     self.asm.test(RDX);
                     self.asm.jcc(Cond::E, exact);
                     self.asm.mov(R9, RDX);
-                    self.asm.alu(Alu::Xor, R9, R8);
+                    self.asm.alu(Alu::Xor, R9, RCX);
                     self.asm.jcc(Cond::Ns, exact);
-                    self.asm.alui(Alu::Sub, RAX, 1);
-                    self.asm.alu(Alu::Add, RDX, R8);
+                    if op == Arith::Mod {
+                        self.asm.alu(Alu::Add, RDX, RCX);
+                    } else {
+                        self.asm.alui(Alu::Sub, RAX, 1);
+                    }
                     self.asm.bind(exact);
                     if op == Arith::Mod {
-                        self.asm.mov(R9, RDX);
+                        self.asm.mov(RAX, RDX);
                     } else {
-                        self.asm.sext(R10, RAX);
-                        self.asm.alu(Alu::Cmp, R10, RAX);
-                        self.asm.jcc(Cond::Ne, slow);
-                        self.asm.mov(R9, RAX);
+                        // Only the minimum payload divided by -1 exceeds the int range.
+                        self.asm.cmpi(RAX, 1 << 46);
+                        self.asm.jcc(Cond::E, slow);
                     }
-                    self.asm.payload(R9, R9);
+                    self.asm.payload(RAX, RAX);
                 }
                 Arith::Lshift | Arith::Rshift => {
-                    // A negative count raises and counts past the payload are rare: both
-                    // take the generic step. `<<` must lose no bit (64, then 47).
-                    self.asm.sext(RDI, RAX);
-                    self.asm.sext(R8, RCX);
-                    self.asm.test(R8);
-                    self.asm.jcc(Cond::S, slow);
-                    let limit = if op == Arith::Rshift { 63 } else { 46 };
-                    self.asm.cmpi(R8, limit);
-                    self.asm.jcc(Cond::A, slow);
-                    self.asm.mov(RCX, R8);
-                    self.asm.mov(R9, RDI);
+                    if count == Some(0) {
+                        self.asm.st(RAX, BASE, dest as i64 * 8);
+                        return true;
+                    }
+                    // XOR the expected tag: a non-int or negative count is above the
+                    // unsigned limit. CL then holds the actual count.
+                    if count.is_none() {
+                        self.asm
+                            .pooled(INT_TAG, |e, mem| e.alu_rm(Alu::Xor, X, RCX, mem));
+                        self.asm.cmpi(RCX, limit);
+                        self.asm.jcc(Cond::A, slow);
+                    }
+                    let shift_by_count = |asm: &mut Asm, op, rd| match count {
+                        Some(n) => asm.shift(op, rd, n),
+                        None => asm.e(|e| e.shift_cl(op, X, rd)),
+                    };
+                    self.asm.shift(Shift::Shl, RAX, 17);
                     if op == Arith::Rshift {
-                        self.asm.e(|e| e.shift_cl(Shift::Sar, X, R9));
+                        shift_by_count(&mut self.asm, Shift::Sar, RAX);
+                    } else if count == Some(1) {
+                        // SHL defines OF for a count of exactly one.
+                        self.asm.shift(Shift::Shl, RAX, 1);
+                        self.asm.jcc(Cond::O, slow);
                     } else {
-                        self.asm.e(|e| e.shift_cl(Shift::Shl, X, R9));
-                        self.asm.mov(R10, R9);
-                        self.asm.e(|e| e.shift_cl(Shift::Sar, X, R10));
+                        // Align the payload's sign with bit 63 so one round trip checks
+                        // the 47-bit range directly.
+                        self.asm.mov(RDI, RAX);
+                        shift_by_count(&mut self.asm, Shift::Shl, RAX);
+                        self.asm.mov(R10, RAX);
+                        shift_by_count(&mut self.asm, Shift::Sar, R10);
                         self.asm.alu(Alu::Cmp, R10, RDI);
                         self.asm.jcc(Cond::Ne, slow);
-                        self.asm.sext(R10, R9);
-                        self.asm.alu(Alu::Cmp, R10, R9);
-                        self.asm.jcc(Cond::Ne, slow);
                     }
-                    self.asm.payload(R9, R9);
+                    self.asm.shift(Shift::Shr, RAX, 17);
                 }
                 Arith::And | Arith::Or | Arith::Xor => {
                     let alu = match op {
@@ -1689,42 +1710,37 @@ impl Compiler<'_, '_> {
                         Arith::Or => Alu::Or,
                         _ => Alu::Xor,
                     };
-                    self.asm.mov(R9, RAX);
-                    self.asm.alu(alu, R9, RCX);
-                    self.asm.payload(R9, R9);
+                    // Equal int tags survive AND/OR and cancel in XOR.
+                    self.asm.alu(alu, RAX, RCX);
                 }
                 Arith::Mul => {
-                    // The product must fit 64 bits, then 47.
-                    self.asm.sext(RDI, RAX);
-                    self.asm.sext(R8, RCX);
-                    self.asm.mov(R9, RDI);
-                    self.asm.e(|e| e.imul_rr(X, R9, R8));
+                    // (left * 2^17) * right fits signed 64 bits iff left * right
+                    // fits signed 47 bits, including the negative endpoint.
+                    self.asm.shift(Shift::Shl, RAX, 17);
+                    self.asm.sext(RCX, RCX);
+                    self.asm.e(|e| e.imul_rr(X, RAX, RCX));
                     self.asm.jcc(Cond::O, slow);
-                    self.asm.sext(R10, R9);
-                    self.asm.alu(Alu::Cmp, R10, R9);
-                    self.asm.jcc(Cond::Ne, slow);
-                    self.asm.payload(R9, R9);
+                    self.asm.shift(Shift::Shr, RAX, 17);
                 }
                 Arith::Add | Arith::Sub | Arith::TrueDiv => {
                     let alu = if op == Arith::Add { Alu::Add } else { Alu::Sub };
-                    self.asm.mov(R9, RAX);
-                    self.asm.shift(Shift::Shl, R9, 17);
-                    self.asm.mov(R10, RCX);
-                    self.asm.shift(Shift::Shl, R10, 17);
-                    self.asm.alu(alu, R9, R10);
+                    self.asm.shift(Shift::Shl, RAX, 17);
+                    self.asm.shift(Shift::Shl, RCX, 17);
+                    self.asm.alu(alu, RAX, RCX);
                     self.asm.jcc(Cond::O, slow);
-                    self.asm.shift(Shift::Shr, R9, 17);
+                    self.asm.shift(Shift::Shr, RAX, 17);
                 }
             }
-            self.asm.int_tag(R9);
+            if !matches!(op, Arith::And | Arith::Or) {
+                self.asm.int_tag(RAX);
+            }
+            if int_only {
+                self.asm.st(RAX, BASE, dest as i64 * 8);
+                return true;
+            }
             self.asm.jmp(store);
         }
         self.asm.bind(mixed);
-        if op.int_only() {
-            self.asm.bind(store);
-            self.asm.st(R9, BASE, dest as i64 * 8);
-            return true;
-        }
         self.load_double(RAX, XMM0, slow);
         self.load_double(RCX, XMM1, slow);
         let sse = match op {
@@ -1747,9 +1763,9 @@ impl Compiler<'_, '_> {
             | Arith::Rshift => return false,
         };
         self.asm.e(|e| e.sse_rr(sse, XMM0, XMM1));
-        self.asm.e(|e| e.movq_rx(R9, XMM0));
+        self.asm.e(|e| e.movq_rx(RAX, XMM0));
         self.asm.bind(store);
-        self.asm.st(R9, BASE, dest as i64 * 8);
+        self.asm.st(RAX, BASE, dest as i64 * 8);
         true
     }
 

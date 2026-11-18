@@ -1754,13 +1754,23 @@ fn python_shift(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmErro
             cx.be.e.alu_rr(Alu::Xor, Width::W32, TMP, TMP);
             return Ok(());
         }
-        if wide && left_shift && count > 63 {
-            // Program order: `test a, a; jne exit; xor dst, dst` (the interpreter makes the
-            // big int).
-            let value = cx.alloc1(a, GPRS.without(dst))?;
-            cx.be.e.alu_rr(Alu::Xor, Width::W32, gpr(dst), gpr(dst));
+        let width = if wide { 64 } else { 47 };
+        if left_shift && count >= width {
+            // Only zero fits after shifting by the entire payload width, and it stays zero.
             guard(cx, Cond::Ne)?;
-            cx.be.e.test_rr(Width::W64, gpr(value), gpr(value));
+            cx.be.e.test_rr(Width::W64, gpr(dst), gpr(dst));
+            return cx.left(dst, a);
+        }
+        if left_shift && (1..=30).contains(&count) {
+            // Multiplication by a positive simm32 power of two reports signed overflow
+            // directly, including on a shifted int. Only a one-bit SHL defines OF.
+            let src = hint_alloc(cx, a, dst, GPRS)?;
+            guard(cx, Cond::O)?;
+            if count == 1 && src == dst {
+                cx.be.e.shift_r1(Shift::Shl, Width::W64, gpr(dst));
+            } else {
+                cx.be.e.imul_rri(Width::W64, gpr(dst), gpr(src), 1 << count);
+            }
             return Ok(());
         }
         let count = count.min(63) as u8;
@@ -2048,6 +2058,9 @@ fn compare(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
         let left = cx.alloc1(first, FPRS)?;
         let right = fpr_src(cx, second, FPRS.without(left))?;
         match op {
+            // A value compared with itself is either equal or unordered: ZF is always set.
+            IrOp::EQ if first == second => guard(cx, Cond::P)?,
+            IrOp::NE if first == second => guard(cx, Cond::Np)?,
             IrOp::EQ => {
                 guard_plain(cx, Cond::P)?;
                 guard_plain(cx, Cond::Ne)?;
@@ -2079,12 +2092,33 @@ fn compare(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     }
     let unsigned = cx.ir.ty(a).base() == IrType::PTR;
     let fail = int_fail(op, unsigned);
-    let left = cx.alloc1(a, GPRS)?;
     if konst(cx.ir, b) == Some(0) {
+        let band = cx.ir.ins(a);
+        if a.0 == cx.curins.0 - 1
+            && band.op() == IrOp::BAND
+            && !band.t.is_phi()
+            && !band.t.is_guard()
+            && !cx.used(a)
+        {
+            // TEST has the compare-to-zero flags of AND without destroying either input.
+            // Keep a materialized AND if a snapshot or a later instruction reads its value.
+            let left = cx.alloc1(band.ref1(), GPRS)?;
+            let right = gpr_src(cx, band.ref2(), GPRS.without(left), true)?;
+            let left = gpr(left);
+            guard(cx, fail)?;
+            match right {
+                Src::Reg(reg) => cx.be.e.test_rr(Width::W64, left, gpr(reg)),
+                Src::Mem(mem) => cx.be.e.test_mr(Width::W64, mem, left),
+                Src::Imm(k) => cx.be.e.test_ri(Width::W64, left, k),
+            }
+            return Ok(());
+        }
+        let left = cx.alloc1(a, GPRS)?;
         guard(cx, fail)?;
         cx.be.e.test_rr(Width::W64, gpr(left), gpr(left));
         return Ok(());
     }
+    let left = cx.alloc1(a, GPRS)?;
     let right = gpr_src(cx, b, GPRS.without(left), true)?;
     guard(cx, fail)?;
     alu(cx, Alu::Cmp, gpr(left), right);
@@ -2607,18 +2641,24 @@ fn inline_alloc(
     let e = &mut cx.be.e;
     // The payload (a tuple's length and `None` items; an instance's `None` slots and
     // `UNBOUND` fields).
-    for run in plan.payload.iter().rev() {
+    for run in plan.payload.iter().rev().filter(|run| run.count != 0) {
+        let imm = imm32(run.word).filter(|_| !run.relative);
         for index in (0..u32::from(run.count)).rev() {
             let offset = i32::try_from(run.offset + 8 * index)
                 .map_err(|_| AsmError::BadIr("payload offset"))?;
-            if run.relative {
-                let delta =
-                    i32::try_from(run.word).map_err(|_| AsmError::BadIr("payload offset"))?;
-                e.mov_mr(Width::W64, Mem::base(object, offset), TMP);
-                e.lea(Width::W64, TMP, Mem::base(object, delta));
+            let mem = Mem::base(object, offset);
+            if let Some(k) = imm {
+                e.mov_mi(Width::W64, mem, k);
             } else {
-                store_const(e, Mem::base(object, offset), run.word);
+                e.mov_mr(Width::W64, mem, TMP);
             }
+        }
+        // Set up the source once for the whole run (e.g. None in every tuple item).
+        if run.relative {
+            let delta = i32::try_from(run.word).map_err(|_| AsmError::BadIr("payload offset"))?;
+            e.lea(Width::W64, TMP, Mem::base(object, delta));
+        } else if imm.is_none() {
+            e.load_imm(TMP, run.word, true);
         }
     }
     // The header.
@@ -2658,9 +2698,9 @@ fn inline_alloc(
     );
     e.alu_rr(Alu::And, Width::W64, TMP, word);
     e.lea(Width::W64, word, Mem::base(TMP, -1));
-    e.bsf(Width::W64, Gpr::RCX, TMP);
     e.jcc(Cond::E, slow).map_err(asm_error)?;
-    e.test_rr(Width::W64, TMP, TMP);
+    // BSF sets ZF for an empty bitmap; its undefined destination is dead on the slow path.
+    e.bsf(Width::W64, Gpr::RCX, TMP);
     e.mov_rm(
         Width::W64,
         TMP,

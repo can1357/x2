@@ -91,6 +91,8 @@ Rules:
   signed-overflow flag (`adds; b.vs`, `add; jo`) and compares are plain signed compares;
   `BAND/BOR/BXOR` work unchanged (low 17 bits stay zero); `BNOT` is `x ^ 0xffff_ffff_fffe_0000`;
   `MUL` is `x * (y >> 17)` with a 64×64 overflow check; a raw index is `x >> 17` (arithmetic).
+  On x86-64 a checked left shift by a constant from 1 through 30 can use `imul` by the
+  positive power of two and branch on overflow; an in-place one-bit shift uses `shl; jo`.
   A bool unboxed as int (`ints` flag) gives `b << 17`, exactly `Value::shifted_int` of the bool.
   Every signed 47-bit payload converts to f64 exactly. On arm64, `scvtf dD, xN, #17` converts
   the shifted `int` directly; a raw `i64` uses unscaled `scvtf`.
@@ -638,6 +640,9 @@ the recorder pins the callee in `R[B-2]` on the instruction's snapshot (`generic
 class by identity, any other heap callee by `FLOAD hdr.type == KPTR(type)`. The callee ran no
 Python frame at recording, so a polymorphic site that later reaches a Python callee exits
 before the call, where a side trace can inline it.
+
+On arm64, `th.pc` and `th.base` are adjacent words. Calls and fast exits publish the pair
+with one `stp`; an exit from an inlined frame supplies its innermost base.
 
 ### 5.6 Sunk allocations and the unsink protocol
 

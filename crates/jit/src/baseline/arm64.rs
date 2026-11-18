@@ -102,6 +102,7 @@ const _: () = assert!(
     TH_BASE == TH_PC + 8,
     "a generic step loads pc and base as a pair"
 );
+const _: () = assert!(RANGE_STEP == RANGE_CURRENT + 8, "range state load pair");
 const _: () = assert!(
     objects::dict::MODE_GENERAL == 1,
     "the inline dict probe tests the general mode as bit 0"
@@ -247,6 +248,16 @@ impl Asm {
     /// Sign-extends the low 47 payload bits, ignoring the tag.
     fn sext(&mut self, rd: Gpr, rn: Gpr) {
         self.put(a::bitfield_alias(BitfieldAlias::Sbfx, X, rd, rn, 0, 47));
+    }
+
+    /// Boxes a shifted integer using the int tag already in `x16`.
+    fn box_shifted(&mut self, rd: Gpr) {
+        self.put(a::extr(X, rd, X16, rd, 17));
+    }
+
+    /// Extracts an inline slot count from `Instance`'s packed aux word.
+    fn slot_count(&mut self, rd: Gpr, aux: Gpr, shift: u32) {
+        self.put(a::bitfield_alias(BitfieldAlias::Ubfx, W, rd, aux, shift, 8));
     }
 
     /// `rd = value`: a `movz`/`movn`/`movk` sequence of at most two instructions, else one
@@ -1448,8 +1459,7 @@ impl Compiler<'_, '_> {
                 .put(a::ccmp(false, X, X3, CcmpOperand::Reg(X16), 0, Cond::Eq));
             self.asm.b_cond(Cond::Ne, mixed);
             self.asm.put(a::shift_imm(Shift::Lsl, X, X4, X0, 17));
-            self.asm.put(a::shift_imm(Shift::Lsl, X, X5, X1, 17));
-            self.asm.put(a::cmp(X, X4, X5, Shift::Lsl, 0));
+            self.asm.put(a::cmp(X, X4, X1, Shift::Lsl, 17));
             self.asm.b_cond(cond, taken);
             let next = self.pcs[pc + len];
             self.asm.b(Target::Label(next));
@@ -1682,7 +1692,7 @@ impl Compiler<'_, '_> {
                         .put(a::add_shifted(alu, X, X6, X4, X1, Shift::Lsl, 17));
                     self.asm.b_cond(Cond::Vs, slow);
                 }
-                self.asm.put(a::extr(X, X6, X16, X6, 17));
+                self.asm.box_shifted(X6);
                 self.asm.b(Target::Label(store));
             }
         }
@@ -1949,8 +1959,7 @@ impl Compiler<'_, '_> {
     /// Branches to `slow` unless inline slot `index` is below the `Instance`'s used count.
     fn inline_index_check(&mut self, index: u32, slow: Label) {
         self.asm.mem(IntMem::LdrW, X5, X2, HDR_AUX);
-        self.asm.put(a::shift_imm(Shift::Lsr, W, X5, X5, 8));
-        self.asm.put(a::logical_imm(Logic::And, W, X5, X5, 0xff));
+        self.asm.slot_count(X5, X5, 8);
         self.asm.put(a::cmp_imm(W, X5, index, false));
         self.asm.b_cond(Cond::Ls, slow);
     }
@@ -2083,13 +2092,11 @@ impl Compiler<'_, '_> {
         // slot (`Instance::store_appended` without a gap: the value, then `used` + 1).
         let (overwrite, done) = (self.asm.label(), self.asm.label());
         self.asm.mem(IntMem::LdrW, X5, X2, HDR_AUX);
-        self.asm.put(a::shift_imm(Shift::Lsr, W, X6, X5, 8));
-        self.asm.put(a::logical_imm(Logic::And, W, X6, X6, 0xff));
+        self.asm.slot_count(X6, X5, 8);
         self.asm.put(a::cmp_imm(W, X6, index, false));
         self.asm.b_cond(Cond::Hi, overwrite);
         self.asm.b_cond(Cond::Ne, slow);
-        self.asm.put(a::shift_imm(Shift::Lsr, W, X6, X5, 16));
-        self.asm.put(a::logical_imm(Logic::And, W, X6, X6, 0xff));
+        self.asm.slot_count(X6, X5, 16);
         self.asm.put(a::cmp_imm(W, X6, index, false));
         self.asm.b_cond(Cond::Ls, slow);
         self.asm.str(X7, X2, INLINE_VALUES + i64::from(index) * 8);
@@ -2188,17 +2195,12 @@ impl Compiler<'_, '_> {
         self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Lo, float);
         self.asm.b_cond(Cond::Ne, slow);
-        self.asm.put(a::shift_imm(Shift::Lsl, X, X3, X0, 17));
-        self.asm.put(a::neg(X, true, X3, X3, Shift::Lsl, 0));
+        self.asm.put(a::neg(X, true, X3, X0, Shift::Lsl, 17));
         self.asm.b_cond(Cond::Vs, slow);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X3, X3, 17));
-        self.asm
-            .put(a::logical_reg(Logic::Orr, X, X3, X3, X16, Shift::Lsl, 47));
+        self.asm.box_shifted(X3);
         self.asm.b(Target::Label(store));
         self.asm.bind(float);
-        self.asm.put(a::fmov_from_gpr(D0, X0));
-        self.asm.put(Ok(a::fp1(a::Fp1::Fneg, D0, D0)));
-        self.asm.put(a::fmov_to_gpr(X3, D0));
+        self.asm.put(a::logical_imm(Logic::Eor, X, X3, X0, 1 << 63));
         self.asm.bind(store);
         self.asm.str(X3, BASE, ins.a() as i64 * 8);
         true
@@ -2272,8 +2274,7 @@ impl Compiler<'_, '_> {
         self.asm.imm(X16, INT_HI);
         self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Ne, slow);
-        self.asm.put(a::shift_imm(Shift::Lsl, X, X3, X1, 17));
-        self.asm.put(a::shift_imm(Shift::Asr, X, X3, X3, 17));
+        self.asm.sext(X3, X1);
         self.asm.put(a::shift_imm(Shift::Lsr, X, X4, X0, 47));
         self.asm
             .put(a::logical_imm(Logic::And, X, X5, X0, Value::PAYLOAD_MASK));
@@ -2344,8 +2345,7 @@ impl Compiler<'_, '_> {
         self.asm.imm(X16, INT_HI);
         self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Ne, slow);
-        self.asm.put(a::shift_imm(Shift::Lsl, X, X3, X1, 17));
-        self.asm.put(a::shift_imm(Shift::Asr, X, X3, X3, 17));
+        self.asm.sext(X3, X1);
         self.asm
             .put(a::logical_imm(Logic::And, X, X5, X0, Value::PAYLOAD_MASK));
         self.asm.mem(IntMem::LdrW, X9, X5, STR_STATE);
@@ -2409,8 +2409,7 @@ impl Compiler<'_, '_> {
         self.asm.imm(X16, INT_HI);
         self.asm.put(a::cmp(X, X5, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Ne, string);
-        self.asm.put(a::shift_imm(Shift::Lsl, X, X4, X2, 17));
-        self.asm.put(a::shift_imm(Shift::Asr, X, X4, X4, 17));
+        self.asm.sext(X4, X2);
         self.asm.b(Target::Label(hashed));
         self.asm.bind(string);
         self.asm.imm(X16, STR_HI);
@@ -2909,18 +2908,21 @@ impl Compiler<'_, '_> {
         if !self.iterator_of(ins.b(), self.input.range_iterator, slow) {
             return false;
         }
-        self.asm.ldr(X3, X1, RANGE_CURRENT);
-        self.asm.ldr(X4, X1, RANGE_STEP);
+        self.asm.put(a::ldst_pair(
+            PairOp::LdpX,
+            X3,
+            X4,
+            PairAddr::Offset(X1, RANGE_CURRENT),
+        ));
         self.asm.ldr(X5, X1, RANGE_REMAINING);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X6, X3, 47));
         self.asm.put(a::shift_imm(Shift::Lsr, X, X7, X4, 47));
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X6, X5, 47));
         self.asm.imm(X16, INT_HI);
-        self.asm.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+        self.asm.put(a::cmp(X, X16, X3, Shift::Lsr, 47));
         self.asm
             .put(a::ccmp(false, X, X7, CcmpOperand::Reg(X16), 0, Cond::Eq));
-        self.asm.b_cond(Cond::Ne, slow);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X6, X5, 47));
-        self.asm.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+        self.asm
+            .put(a::ccmp(false, X, X6, CcmpOperand::Reg(X16), 0, Cond::Eq));
         self.asm.b_cond(Cond::Ne, slow);
         // The remaining count, shifted to the top: negative takes the generic step, zero is
         // exhaustion (nothing changes).
@@ -2928,13 +2930,10 @@ impl Compiler<'_, '_> {
         self.asm.tbz(true, X6, 63, slow);
         self.asm.cbz(false, X, X6, next);
         self.asm.put(a::shift_imm(Shift::Lsl, X, X7, X3, 17));
-        self.asm.put(a::shift_imm(Shift::Lsl, X, X8, X4, 17));
         self.asm
-            .put(a::add_shifted(AddSub::Adds, X, X7, X7, X8, Shift::Lsl, 0));
+            .put(a::add_shifted(AddSub::Adds, X, X7, X7, X4, Shift::Lsl, 17));
         self.asm.b_cond(Cond::Vs, slow);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X7, X7, 17));
-        self.asm
-            .put(a::logical_reg(Logic::Orr, X, X7, X7, X16, Shift::Lsl, 47));
+        self.asm.box_shifted(X7);
         self.asm.str(X7, X1, RANGE_CURRENT);
         // A positive immediate count minus one never borrows into the tag.
         self.asm.put(a::add_imm(AddSub::Sub, X, X5, X5, 1, false));

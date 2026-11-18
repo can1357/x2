@@ -673,11 +673,12 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   - `BR_CMP_VV`/`_VK`: identity on any values; orderings on int×int exactly, and on any
     int/float mix with `fcmp`, using the ordered-false NaN condition codes.
   - Add/sub/mul/truediv in every form: ints with overflow checks, int/float mixes in double
-    precision, truediv by zero to the slow path. Arm64 keeps add/sub/mul results shifted by 17
-    so a signed 64-bit overflow is exactly a payload overflow; `extr` reboxes the result.
+    precision, truediv by zero to the slow path. Both backends keep add/sub/mul results shifted
+    by 17 so signed 64-bit overflow is exactly payload overflow. Arm64 reboxes with `extr`;
+    on x86-64 a single `imul; jo` checks the product.
   - Int `&`, `|`, `^`, `%`, `//`, `<<` (no lost bit), `>>` (counts 0..63); negative
-    counts, zero divisors and overflows take the slow path. Arm64 operates on the boxed bits
-    for `&`, `|`, `^`: the first two preserve the common int tag, and XOR restores it afterward.
+    counts, zero divisors and overflows take the slow path. Both backends operate on the boxed
+    bits for `&`, `|`, `^`: the first two preserve the common int tag; XOR restores it afterward.
   - `GET_ITEM`/`GET_ITEM_K` on exact lists and tuples, and on exact inline one-byte-wide
     strings (the shared one-character string, as `string::char_at`); `SET_ITEM` on exact unwatched,
     unsorted lists.
