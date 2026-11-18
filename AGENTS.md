@@ -1,0 +1,58 @@
+# Agent notes
+
+## Seeing what the JIT made
+
+Listings and profiler hooks for the tracing JIT and the baseline tier. Full contract:
+docs/contracts/jit.md §10.5 ("Listings", "Profiler hooks"); bench/README.md "Seeing what the JIT
+made".
+
+| V8 | x2 | Output |
+|---|---|---|
+| `--print-opt-code` | `--jit-dump=asm` | stdout: each trace and baseline function as installed |
+| `--print-bytecode` | `--jit-dump=bc` (whole module: `--dump=bc FILE`) | stdout: a code object's bytecode before its first listing |
+| `--trace-turbo` (IR) | `--jit-dump=ir` | stdout: each recorded trace's IR (`[jit] ir`) |
+| `--trace-opt --trace-deopt` | `--jit-dump=trace` | stderr: `[jit]` events (start, abort, install, exits, retire, flush, summary) |
+| `--perf-prof` | `--jit-perf` (`=jitdump`) | `/tmp/jit-<pid>.dump`, `/tmp/x2-jit-<pid>/*.txt`, `/tmp/marker-<pid>.txt` |
+| `--perf-basic-prof` | `--jit-perf=map` | `/tmp/perf-<pid>.map` |
+
+Kinds combine: `--jit-dump=asm,bc,ir,trace`. The trace stream stays on stderr because
+`corpus/tools/jitfuzz.py`, `xtask` gates and the `jit_*` CLI tests parse it; never move it.
+
+```sh
+target/release/x2 --jit=on --jit-dump=asm,bc bench/str_concat.py > listing.txt
+target/release/x2 --baseline=always --jit-dump=asm prog.py > listing.txt   # baseline tier
+target/release/x2 --jit=on --jit-dump=trace prog.py 2>&1 >/dev/null | grep -v 'hot exit'
+```
+
+**Reading `--jit-dump=asm`.** `=== trace N loop at <qualname> (<file>:<line>) pc P: <bytes>
+bytes at <address>`, then regions (`-- fast exit blocks`, `-- body`, `-- tail and exit handler
+call`, `-- exit stubs`). Before the code each note applies to: `;; <file>:<line>  <source>`
+when the line changes, `;; <pc> <line>  <BYTECODE>` and `;; exit N: pc P` for each snapshot,
+`;; <IR line>` (helper names instead of call ids, `@x12 [sp+40]` register/spill allocation).
+Branch targets are named: `; exit 12`, `; -> loop`, `; runtime transfer`. An IR instruction
+with no code is noted where the next one's code starts. `.word`/`.byte` lines are data (exit
+stub block words, the baseline constant pool); anywhere else they mean the in-tree decoder
+(`crates/jit/src/disasm/`) lacks a form the emitters produce: add it with a golden line.
+
+**Profiling JIT code with samply.**
+
+```sh
+samply record target/release/x2 --jit=on --jit-perf bench/nbody.py
+samply record -s -n --presymbolicate -o p.json.gz -- target/release/x2 --jit=on --jit-perf --jit-dump=asm bench/nbody.py > listing.txt
+```
+
+Trace and baseline frames are named by their listing title (category "JIT"), the assembly view
+shows per-instruction samples, and markers show each recording (`record trace N: ...`,
+`abort at pc P: reason`) and flush. The source view maps samples to lines of the trace's IR
+listing (`/tmp/x2-jit-<pid>/`); samply 0.13.1 serves no lines for jitdump code, a samply
+built from git does. Helper time shows as native frames under the trace frame: walk each sample
+up to its nearest JIT frame and look the return address up in the `--jit-dump=asm` listing of
+the same run to find the IR instruction that called the helper. On Linux:
+`perf record -k mono ... --jit-perf`, then `perf inject -j -i perf.data -o jit.data`.
+
+Writing the listing files costs time at each install: with hundreds of traces (deltablue) it
+shows in the profile as `write`/`open`.
+
+**Other levers.** `--jit-hotloop=N` (record sooner), `--jit-stress` / `--deopt-stress` (random
+declines and guard failures), the `X2_JIT_NO*` triage knobs and `X2_JIT_TRACEMAX` /
+`X2_JIT_SKIPTRACE` bisection (docs/contracts/jit.md §10.5 "Triage knobs").
