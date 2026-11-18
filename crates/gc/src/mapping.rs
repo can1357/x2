@@ -129,6 +129,22 @@ impl Mapping {
         self.size
     }
 
+    /// Gives the tail past the first `size` bytes back to the system; `size` is a nonzero
+    /// multiple of the page size no larger than the mapping.
+    pub fn truncate(&mut self, size: usize) {
+        self.assert_inside(0, size);
+        debug_assert!(
+            size > 0 && size.is_multiple_of(page_size()),
+            "mapping size {size} is not whole pages"
+        );
+        // SAFETY: the tail lies inside this mapping, which this value owns, is page-aligned,
+        // and nothing refers to it any more.
+        unsafe {
+            unmap(self.base.as_ptr().wrapping_add(size), self.size - size);
+        }
+        self.size = size;
+    }
+
     /// Makes `len` bytes at `offset` readable and writable; both are multiples of the page
     /// size. Never-touched pages read as zero.
     pub fn commit(&self, offset: usize, len: usize) -> Result<(), HeapError> {

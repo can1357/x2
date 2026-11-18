@@ -103,7 +103,9 @@ impl Heap {
         if slots.is_empty() {
             return;
         }
-        if extent < MIN_ENTRIES || slots.len() >= extent.div_ceil(2) {
+        // A range covering half the object or more remembers the whole object.
+        let most = slots.len() >= extent.div_ceil(2);
+        if extent < MIN_ENTRIES || most {
             self.remember(owner);
         } else {
             self.cards.borrow_mut().record(owner, slots);

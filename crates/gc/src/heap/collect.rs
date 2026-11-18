@@ -23,7 +23,7 @@ use core::slice;
 use core::time::Duration;
 use std::time::Instant;
 
-use abi::{GcFlags, GcHeader, Value};
+use abi::{GcFlags, GcHeader, ObjKind, Value};
 
 use super::{Heap, HeapStats, PAUSE_BUCKETS, update_flags};
 use crate::arena::{Census, Scope};
@@ -41,6 +41,9 @@ const MIN_SLICE: usize = 1024;
 
 /// A marking slice traces this many objects per object allocated since the previous one.
 const SLICE_RATE: usize = 4;
+
+/// Mark-stack capacity, in references, a major collection keeps when it ends (8 KiB).
+const MARK_STACK_KEPT: usize = 1024;
 
 /// The embedder's roots: implemented by the interpreter's thread state and installed with
 /// [`Heap::set_root_source`].
@@ -185,23 +188,43 @@ impl<'a> Roots<'a> {
                 slice::from_raw_parts_mut(stack.top, dead_len),
             )
         };
-        self.tracer.values(live);
+        self.values(live);
         dead.fill(Value::NONE);
     }
 
     /// Reports one root value.
+    #[inline]
     pub fn value(&mut self, value: Value) {
-        self.tracer.value(value);
+        if value.is_heap() {
+            self.object(value.as_ptr::<GcHeader>());
+        }
     }
 
     /// Reports root values held outside the value stack.
     pub fn values(&mut self, values: &[Value]) {
-        self.tracer.values(values);
+        for &value in values {
+            self.value(value);
+        }
     }
 
     /// Reports a root object pointer; null is ignored.
+    ///
+    /// A minor collection drops old roots here: it treats every old object as live without
+    /// marking it, so pushing one only costs a lookup. Outside a major cycle (minors never
+    /// run inside one) the header's `OLD` flag is exactly the side bitmaps' age.
+    #[inline]
     pub fn object<T>(&mut self, object: *mut T) {
-        self.tracer.object(object);
+        let Some(header) = NonNull::new(object.cast::<GcHeader>()) else {
+            return;
+        };
+        if self.kind == CollectionKind::Minor
+            // SAFETY: a reported root is the start of a heap object (the contract of every
+            // reporting function), so its header is initialised and readable.
+            && unsafe { header.as_ref() }.flags().contains(GcFlags::OLD)
+        {
+            return;
+        }
+        self.tracer.object(header.as_ptr());
     }
 }
 
@@ -243,6 +266,14 @@ impl Liveness<'_> {
     #[inline]
     pub fn is_object_live(&self, object: NonNull<GcHeader>) -> bool {
         self.heap.survives(object.addr().get(), self.scope)
+    }
+
+    /// Whether `object` survives this minor collection young: a large buffer or byte string
+    /// only roots reached, which the next minor collection may free. A table that forgets
+    /// its entries for objects that survive a minor (as old ones can no longer die in a
+    /// minor) keeps the entry of such an object. Always false in a major collection.
+    pub fn stays_young(&self, object: NonNull<GcHeader>) -> bool {
+        self.scope == Scope::Young && self.heap.large.is_kept(object.addr().get())
     }
 }
 
@@ -293,7 +324,9 @@ impl Heap {
         let remembered = self.remembered.get_mut();
         remembered.retain(|owner| {
             // SAFETY: remembered owners are allocated objects.
-            unsafe { owner.as_ref() }.flags().contains(GcFlags::REMEMBERED)
+            unsafe { owner.as_ref() }
+                .flags()
+                .contains(GcFlags::REMEMBERED)
         });
         self.marking = false;
         self.tracer.clear();
@@ -329,6 +362,18 @@ impl Heap {
         self.cyclic_census.take().unwrap_or(0)
     }
 
+    /// [`Self::collect_young`] scanning the native stack only from `floor` up, as
+    /// [`Self::collect_with_native_floor`] does for a full collection: words below `floor`
+    /// (frames of calls that returned, and the collector's own) are not roots.
+    ///
+    /// # Panics
+    /// As [`Self::collect`].
+    pub fn collect_young_with_native_floor(&mut self, floor: *const u8) {
+        self.native_floor = Some(floor.addr());
+        self.collect_young();
+        self.native_floor = None;
+    }
+
     /// Records `base` as the native stack base of the calling thread, which runs the
     /// interpreter from now on (a GIL hand-off): the collector's own native scan then reads up
     /// to it without asking the system (docs/design/threads.md §3.4).
@@ -342,6 +387,12 @@ impl Heap {
     /// Other collections ignore the setting.
     pub const fn set_save_cyclic_garbage(&mut self, save: bool) {
         self.save_garbage = save;
+    }
+
+    /// Whether explicit collections keep the cyclic garbage they count
+    /// ([`Self::set_save_cyclic_garbage`]; `gc.DEBUG_SAVEALL`).
+    pub const fn saves_cyclic_garbage(&self) -> bool {
+        self.save_garbage
     }
 
     /// Takes the objects explicit collections saved since the last call (see
@@ -457,7 +508,9 @@ impl Heap {
             }
             return false;
         }
-        self.stats.live_bytes + self.stats.external_bytes > self.major_limit()
+        let external = self.stats.external_bytes;
+        self.stats.live_bytes + external > self.major_limit()
+            || self.old_large_bytes + external > self.large_limit()
     }
 
     /// A minor collection: marks the young objects reachable from the roots and the
@@ -472,24 +525,54 @@ impl Heap {
         for &object in &self.saved {
             tracer.object(object.as_ptr());
         }
+        let deferred = self.defer_young_large_roots(&mut tracer);
         let mut remembered = mem::take(self.remembered.get_mut());
-        for &owner in &remembered {
+        // The young large children of remembered owners that may stay young, with their
+        // owner's index.
+        let mut held = Vec::new();
+        for (index, &owner) in remembered.iter().enumerate() {
+            let start = tracer.len();
             self.trace_children(owner, &mut tracer);
+            tracer.retain_from(start, |child| {
+                let defer = self.may_stay_young_large(child);
+                if defer {
+                    held.push((child, index));
+                }
+                !defer
+            });
         }
         self.trace_dirty_cards(Scope::Young, &mut tracer);
+        self.mark(&mut tracer, Scope::Young, usize::MAX);
+        let deferred: Vec<NonNull<GcHeader>> = deferred
+            .into_iter()
+            .chain(held.iter().map(|&(child, _)| child))
+            .collect();
+        self.keep_young_large_roots(&deferred, &mut tracer);
         self.mark(&mut tracer, Scope::Young, usize::MAX);
         self.sweep_weak(Scope::Young);
         self.queue_dead_finalizers(Scope::Young, &mut tracer);
         self.mark(&mut tracer, Scope::Young, usize::MAX);
         self.sweep_after_finalizers(Scope::Young);
         self.tracer = tracer;
-        for &owner in &remembered {
-            // SAFETY: remembered owners are old, so a minor never frees them.
-            unsafe {
-                update_flags(owner, rewatch);
-            }
+        // An owner of an object kept young stays remembered through the next minor, which
+        // then finds the object through it (and promotes it), or frees it once the owner
+        // dropped it.
+        let mut carried = vec![false; remembered.len()];
+        for &(child, index) in &held {
+            carried[index] |= self.large.is_kept(child.addr().get());
         }
-        remembered.clear();
+        let mut index = 0;
+        remembered.retain(|&owner| {
+            let carry = carried[index];
+            index += 1;
+            if !carry {
+                // SAFETY: remembered owners are old, so a minor never frees them.
+                unsafe {
+                    update_flags(owner, rewatch);
+                }
+            }
+            carry
+        });
         *self.remembered.get_mut() = remembered;
         let census = self.sweep(Scope::Young);
         self.stats.minor_collections += 1;
@@ -501,6 +584,60 @@ impl Heap {
         self.stats.live_bytes += census.promoted_bytes;
         self.finish_collection(census);
         self.verify_point("after a minor collection");
+    }
+
+    /// Takes off the mark stack, before a minor marks anything, the roots that are young
+    /// large buffers or byte strings no minor kept young before: a large temporary alive at
+    /// one minor (a file chunk, a string being rebuilt) then dies at the next one instead of
+    /// waiting, promoted, for a major ([`Self::keep_young_large_roots`]).
+    fn defer_young_large_roots(&self, tracer: &mut Tracer) -> Vec<NonNull<GcHeader>> {
+        let mut deferred = Vec::new();
+        tracer.retain_from(0, |object| {
+            let defer = self.may_stay_young_large(object);
+            if defer {
+                deferred.push(object);
+            }
+            !defer
+        });
+        deferred
+    }
+
+    /// Whether `object` is a young large buffer or byte string that this minor may keep
+    /// young ([`crate::large::LargeObjects::may_stay_young`]).
+    fn may_stay_young_large(&self, object: NonNull<GcHeader>) -> bool {
+        self.large.may_stay_young(object.addr().get())
+            && matches!(
+                // SAFETY: a large object starts there, so its header is initialised.
+                unsafe { object.as_ref() }.kind(),
+                ObjKind::Buffer | ObjKind::Bytes
+            )
+    }
+
+    /// Keeps young, through this minor, the `deferred` objects that marking from everything
+    /// else did not reach: only roots and remembered owners refer to them, roots are
+    /// reported again by the next minor and those owners stay remembered for it, so no
+    /// promoted object refers to them unrecorded (a later store into an old object passes
+    /// the write barrier). Their children are traced as usual. A buffer
+    /// or byte string is in no weak table, and the C API keeps its bindings of objects that
+    /// stay young ([`Liveness::stays_young`]); one that marking reaches from a heap object
+    /// after all (a resurrected finalizable object) is promoted after all.
+    ///
+    /// At most one nursery budget of them stays young: the rest (an 8 MB argument tuple's
+    /// storage) is marked and promoted as before, so keeping never raises the peak by more
+    /// than one nursery.
+    fn keep_young_large_roots(&mut self, deferred: &[NonNull<GcHeader>], tracer: &mut Tracer) {
+        let mut kept = 0;
+        for &object in deferred {
+            let addr = object.addr().get();
+            let size = self.large.capacity(addr).unwrap_or(usize::MAX);
+            let fits = size <= self.config.budget_bytes.saturating_sub(kept);
+            if fits && self.large.keep_young(addr) {
+                kept += size;
+                self.trace_children(object, tracer);
+            } else {
+                tracer.object(object.as_ptr());
+            }
+        }
     }
 
     /// Starts a major cycle: pushes every root onto the mark stack. Marking proceeds in
@@ -568,6 +705,7 @@ impl Heap {
             self.cyclic_census = Some(found + self.cyclic_garbage().len());
         }
         self.sweep_after_finalizers(Scope::Full);
+        tracer.trim(MARK_STACK_KEPT);
         self.tracer = tracer;
         for &owner in &remembered {
             if self.is_marked(owner.addr().get()) {
@@ -588,6 +726,7 @@ impl Heap {
         self.stats.live_objects = census.objects;
         self.stats.live_bytes = census.bytes;
         self.size_after_major = census.bytes + self.stats.external_bytes;
+        self.large_after_major = self.old_large_bytes + self.stats.external_bytes;
         self.stress_minors = 0;
         self.finish_collection(census);
         self.verify_point("after a major collection");
@@ -623,7 +762,9 @@ impl Heap {
             }
         }
         self.reset_cursors();
-        let census = self.arenas.promote().plus(self.large.promote());
+        let large = self.large.promote();
+        self.old_large_bytes += large.promoted_bytes;
+        let census = self.arenas.promote().plus(large);
         self.stats.live_objects += census.promoted_objects;
         self.stats.live_bytes += census.promoted_bytes;
         self.stats.promoted_objects += census.promoted_objects as u64;
@@ -711,23 +852,23 @@ impl Heap {
     fn scan_native_stack(&mut self, tracer: &mut Tracer) {
         let base = self.stack_base.get();
         let own = (&raw const *self).addr();
-        #[cfg(test)]
+        #[cfg(debug_assertions)]
         let mut hits = Vec::new();
-        #[cfg(test)]
+        #[cfg(debug_assertions)]
         let mut spill_start = None;
         let heap = &*self;
         let floor = self.native_floor;
         let skip = own..own + size_of::<Self>();
         native_stack::spill_and_scan(base, floor, skip, &mut |location, word| {
             // The first location visited is the start of the register spill buffer.
-            #[cfg(test)]
+            #[cfg(debug_assertions)]
             let register = location
                 < *spill_start.get_or_insert(location)
                     + native_stack::SPILL_WORDS * size_of::<usize>();
-            #[cfg(not(test))]
+            #[cfg(not(debug_assertions))]
             let _ = location;
             for object in heap.candidates(word).into_iter().flatten() {
-                #[cfg(test)]
+                #[cfg(debug_assertions)]
                 hits.push(ConservativeHit {
                     location,
                     register,
@@ -737,7 +878,7 @@ impl Heap {
                 tracer.object(object.as_ptr());
             }
         });
-        #[cfg(test)]
+        #[cfg(debug_assertions)]
         {
             self.conservative_hits = hits;
         }
@@ -833,6 +974,10 @@ impl Heap {
         let small = self.arenas.sweep(scope, &mut release);
         let large = self.large.sweep(scope, &mut release);
         self.stats.external_bytes = self.stats.external_bytes.saturating_sub(released);
+        self.old_large_bytes = match scope {
+            Scope::Young => self.old_large_bytes + large.promoted_bytes,
+            Scope::Full => large.bytes,
+        };
         small.plus(large)
     }
 }
@@ -854,9 +999,9 @@ fn pause_bucket(pause: Duration) -> usize {
     (micros.ilog2() as usize).min(PAUSE_BUCKETS - 1)
 }
 
-/// A conservative root found by the last collection's native-stack scan (test builds only),
-/// so tests can name the word that kept an object alive.
-#[cfg(test)]
+/// A conservative root found by the last collection's native-stack scan (debug builds only),
+/// so tests can name the word that kept an object alive ([`Heap::conservative_hits`]).
+#[cfg(debug_assertions)]
 #[derive(Clone, Copy, Debug)]
 pub struct ConservativeHit {
     /// Address of the stack word, or of its slot in the register spill buffer.
@@ -1655,6 +1800,92 @@ mod tests {
         assert_eq!(fixture.heap.verify(), Ok(()));
     }
 
+    /// Allocates a large buffer and roots it in stack slot `slot`; returns it hidden.
+    #[inline(never)]
+    fn root_large_buffer(fixture: &mut Fixture, slot: usize) -> usize {
+        let data = fixture.heap.alloc_buffer(16 << 10).expect("buffer");
+        // SAFETY: a buffer's header precedes its data in the same allocation.
+        let header = unsafe { data.sub(GcHeader::SIZE) }.cast::<GcHeader>();
+        let roots = fixture.roots();
+        roots.stack[slot] = value(header);
+        roots.top = roots.top.max(slot + 1);
+        roots.high_water = roots.top;
+        hide(header.addr().get())
+    }
+
+    /// A large buffer that only roots reach survives its first minor young (no `OLD` flag),
+    /// dies at the next minor once the roots drop it, and is promoted by the next minor
+    /// that finds it again; one a heap object reaches is promoted at once.
+    #[test]
+    fn large_buffers_only_roots_reach_stay_young_for_one_minor() {
+        let mut fixture = Fixture::small();
+        let dropped = root_large_buffer(&mut fixture, 0);
+        let kept = root_large_buffer(&mut fixture, 1);
+        let held = root_large_buffer(&mut fixture, 2);
+        let buffer = fixture.roots().stack[2];
+        let holder = fixture.pair(buffer, Value::NONE);
+        fixture.roots().stack[2] = value(holder);
+        collect_young(&mut fixture);
+        assert!(!is_old(&fixture, dropped) && !is_old(&fixture, kept));
+        assert_eq!(flags_of(&fixture, kept), GcFlags::EMPTY);
+        assert!(is_old(&fixture, held), "a heap object reaches it");
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        fixture.roots().stack[0] = Value::NONE;
+        collect_young(&mut fixture);
+        assert_reclaimed(&fixture, dropped);
+        assert!(is_old(&fixture, kept), "promoted at its second minor");
+        assert_eq!(flags_of(&fixture, kept), GcFlags::OLD.with(GcFlags::WATCH));
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    /// Stores a fresh large buffer, or `None`, into the second field of the old pair hidden
+    /// as `owner`, through the write barrier; returns the buffer hidden (0 for `None`).
+    #[inline(never)]
+    fn store_large_buffer(fixture: &mut Fixture, owner: usize, buffer: bool) -> usize {
+        let stored = if buffer {
+            let data = fixture.heap.alloc_buffer(16 << 10).expect("buffer");
+            // SAFETY: a buffer's header precedes its data in the same allocation.
+            Some(unsafe { data.sub(GcHeader::SIZE) }.cast::<GcHeader>())
+        } else {
+            None
+        };
+        let owner = fixture
+            .heap
+            .object_containing(unhide(owner))
+            .expect("allocated");
+        // SAFETY: the owner is an allocated pair and nothing else refers to its fields.
+        unsafe {
+            (*owner.cast::<Pair>().as_ptr()).second = stored.map_or(Value::NONE, value);
+        }
+        fixture.heap.barrier(owner);
+        stored.map_or(0, |header| hide(header.addr().get()))
+    }
+
+    /// A large buffer that only a remembered old owner holds stays young through a minor and
+    /// the owner stays remembered, so the next minor promotes the buffer if the owner still
+    /// holds it, and frees it once the owner dropped it.
+    #[test]
+    fn large_buffers_of_remembered_owners_stay_young_for_one_minor() {
+        let mut fixture = Fixture::small();
+        let owner = root_pair(&mut fixture, int(1));
+        collect_young(&mut fixture);
+        assert!(is_old(&fixture, owner));
+        let dropped = store_large_buffer(&mut fixture, owner, true);
+        collect_young(&mut fixture);
+        assert!(!is_old(&fixture, dropped), "kept young");
+        assert!(flags_of(&fixture, owner).contains(GcFlags::REMEMBERED));
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        store_large_buffer(&mut fixture, owner, false);
+        collect_young(&mut fixture);
+        assert_reclaimed(&fixture, dropped);
+        let kept = store_large_buffer(&mut fixture, owner, true);
+        collect_young(&mut fixture);
+        collect_young(&mut fixture);
+        assert!(is_old(&fixture, kept), "promoted through its owner");
+        assert_eq!(flags_of(&fixture, owner), GcFlags::OLD.with(GcFlags::WATCH));
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
     /// Roots a chain of 40 pairs whose header types are two young pairs (runs of six of the
     /// first, then two of the second) that nothing else refers to; returns the types and the
     /// chain, hidden.
@@ -2346,6 +2577,56 @@ mod tests {
         fixture.heap.set_major_growth_percent(0);
         fixture.heap.size_after_major = 0;
         assert_eq!(fixture.heap.major_limit(), fixture.heap.config.budget_bytes);
+    }
+
+    /// Large objects promoted since the last major start the next one once they outgrow
+    /// the large bytes that major left by the growth percentage (at least one nursery),
+    /// however small the rest of the old generation is.
+    #[test]
+    fn promoted_large_bytes_start_a_major() {
+        let mut fixture = Fixture::small();
+        let owner = root_pair(&mut fixture, int(1));
+        collect(&mut fixture);
+        assert_eq!(fixture.heap.old_large_bytes, 0);
+        assert!(!fixture.heap.major_due());
+        let size = 3 << 20;
+        let data = fixture.heap.alloc_buffer(size).expect("buffer");
+        // SAFETY: a buffer's header precedes its data in the same allocation.
+        let buffer = unsafe { data.sub(GcHeader::SIZE) }.cast::<GcHeader>();
+        let owner_header = fixture
+            .heap
+            .object_containing(unhide(owner))
+            .expect("allocated");
+        // SAFETY: the owner is an allocated pair and nothing else refers to its fields.
+        unsafe {
+            (*owner_header.cast::<Pair>().as_ptr()).second = value(buffer);
+        }
+        fixture.heap.barrier(owner_header);
+        let promoted = fixture
+            .heap
+            .large
+            .capacity(buffer.addr().get())
+            .expect("large");
+        collect_young(&mut fixture);
+        assert!(is_old(&fixture, hide(buffer.addr().get())), "too big to stay young");
+        assert!(fixture.heap.old_large_bytes >= promoted);
+        assert!(
+            fixture.heap.old_large_bytes > fixture.heap.large_limit(),
+            "3 MiB promoted past one nursery"
+        );
+        assert!(fixture.heap.major_due());
+        collect(&mut fixture);
+        let left = fixture.heap.old_large_bytes;
+        assert!(left >= promoted, "still held by the owner");
+        assert_eq!(fixture.heap.large_after_major, left);
+        assert!(!fixture.heap.major_due());
+        assert_eq!(
+            fixture.heap.large_limit(),
+            left + (left / 100 * 50).max(fixture.heap.config.budget_bytes)
+        );
+        store_large_buffer(&mut fixture, owner, false);
+        collect(&mut fixture);
+        assert_eq!(fixture.heap.old_large_bytes, 0);
     }
 
     #[test]

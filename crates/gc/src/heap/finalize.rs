@@ -730,7 +730,7 @@ mod tests {
         components
     }
 
-    /// SplitMix64: the graphs are the same on every run.
+    /// `SplitMix64`: the graphs are the same on every run.
     struct Rng(u64);
 
     impl Rng {
@@ -763,7 +763,10 @@ mod tests {
     fn both_orders(edges: &[Vec<usize>], roots: &[usize]) -> (Vec<usize>, Vec<usize>) {
         let objects: Vec<NonNull<GcHeader>> = roots.iter().map(|&root| node(root)).collect();
         let old = old_referrers_first(&objects, |object| {
-            edges[index_of(object)].iter().map(|&child| node(child)).collect()
+            edges[index_of(object)]
+                .iter()
+                .map(|&child| node(child))
+                .collect()
         });
         let new = referrers_first(&objects, |object, out| {
             out.extend(edges[index_of(object)].iter().map(|&child| node(child)));

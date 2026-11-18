@@ -29,8 +29,8 @@ use abi::{GcFlags, GcHeader, ObjKind, OpaqueType};
 
 pub use collect::{CollectionKind, Liveness, RootSource, Roots, ValueStack};
 
-#[cfg(test)]
-use collect::ConservativeHit;
+#[cfg(debug_assertions)]
+pub use collect::ConservativeHit;
 use finalize::Finalizers;
 
 use crate::arena::{Arenas, Cursor, Release};
@@ -171,6 +171,27 @@ pub struct HeapStats {
     pub pause_histogram: [u64; PAUSE_BUCKETS],
 }
 
+/// Where the heap's memory lies ([`Heap::usage`]): arena slots by size class, large objects
+/// and the collector's own bookkeeping.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HeapUsage {
+    /// Per size class (index of [`SizeClass::from_index`]): the arenas open, each one
+    /// committed chunk.
+    pub class_arenas: [usize; CLASS_COUNT],
+    /// Per size class: bytes of the allocated slots in those arenas.
+    pub class_used_bytes: [usize; CLASS_COUNT],
+    /// Large objects allocated.
+    pub large_objects: usize,
+    /// Bytes mapped for them.
+    pub large_bytes: usize,
+    /// Touched bytes of freed large mappings kept for reuse.
+    pub large_cached_bytes: usize,
+    /// Rust-heap bytes of arena descriptors, side bitmaps and chunk lists.
+    pub side_bytes: usize,
+    /// Rust-heap bytes reserved by the mark stack and the remembered set.
+    pub collector_bytes: usize,
+}
+
 /// Sees every allocation and the death of every object allocated while it is installed
 /// ([`Heap::set_alloc_observer`]; `tracemalloc`). Neither function may use the heap.
 #[derive(Clone, Copy, Debug)]
@@ -255,6 +276,13 @@ pub struct Heap {
     /// Old bytes (heap plus external) left by the last major collection; the next major
     /// cycle starts once the old generation outgrows it by `major_growth_percent`.
     size_after_major: usize,
+    /// Bytes of the old large objects: those the last major left, plus those minor
+    /// collections promoted since.
+    old_large_bytes: usize,
+    /// Bytes of large objects and external memory the last major collection left alive; the
+    /// next major cycle starts once large promotions and external growth outgrow it by
+    /// `major_growth_percent` ([`Heap::large_limit`]).
+    large_after_major: usize,
     /// Minor collections run in stress mode since the last major cycle started.
     stress_minors: u32,
     /// Objects frozen by the last [`Heap::freeze`]: permanent roots.
@@ -263,8 +291,8 @@ pub struct Heap {
     finalizers: Finalizers,
     /// The allocation observer, if any ([`Heap::set_alloc_observer`]).
     observer: Option<AllocObserver>,
-    /// The conservative roots the last collection found.
-    #[cfg(test)]
+    /// The conservative roots the last collection found (debug builds).
+    #[cfg(debug_assertions)]
     conservative_hits: Vec<ConservativeHit>,
 }
 
@@ -302,11 +330,13 @@ impl Heap {
             external_since_collection: 0,
             external_at_slice: 0,
             size_after_major: 0,
+            old_large_bytes: 0,
+            large_after_major: 0,
             stress_minors: 0,
             frozen_objects: 0,
             finalizers: Finalizers::default(),
             observer: None,
-            #[cfg(test)]
+            #[cfg(debug_assertions)]
             conservative_hits: Vec::new(),
         };
         heap.kinds.register(ObjKind::Buffer, BUFFER_OPS);
@@ -412,13 +442,28 @@ impl Heap {
     }
 
     /// Old bytes (heap plus external) past which a minor collection starts a major cycle:
-    /// the size after the last major grown by `major_growth_percent`, and never below four
-    /// nurseries.
+    /// the size after the last major grown by `major_growth_percent`, and never below one
+    /// nursery.
     const fn major_limit(&self) -> usize {
         let growth = 100 + self.config.major_growth_percent as usize;
         let grown = (self.size_after_major / 100).saturating_mul(growth);
         let floor = self.config.budget_bytes;
         if grown > floor { grown } else { floor }
+    }
+
+    /// Old large-object plus external bytes past which a minor collection starts a major
+    /// cycle: those the last major left, plus an allowance of `major_growth_percent` of
+    /// them that is at least one nursery and at least a quarter of the whole heap's
+    /// allowance in [`Self::major_limit`], so that promoted large garbage never runs majors
+    /// more than four times as often as the whole heap's growth would.
+    const fn large_limit(&self) -> usize {
+        let growth = self.config.major_growth_percent as usize;
+        let grown = (self.large_after_major / 100).saturating_mul(growth);
+        let quarter = (self.size_after_major / 400).saturating_mul(growth);
+        let floor = self.config.budget_bytes;
+        let allowance = if grown > quarter { grown } else { quarter };
+        let allowance = if allowance > floor { allowance } else { floor };
+        self.large_after_major.saturating_add(allowance)
     }
 
     /// Recomputes the two collection limits from the trigger settings and the counters at
@@ -650,16 +695,15 @@ impl Heap {
                     ObjKind::Buffer => bytes.saturating_mul(2),
                     _ => bytes,
                 };
-                self.large
-                    .alloc(size, bytes, reserve)
-                    .map(|(slot, zeroed)| {
-                        if !zeroed && matches!(payload, Payload::Zeroed) {
-                            // SAFETY: the reused mapping holds at least `bytes >= size`
-                            // writable bytes that nothing refers to yet.
-                            unsafe { slot.as_ptr().write_bytes(0, size) };
-                        }
-                        (slot, LARGE_LAYOUT)
-                    })
+                self.large.alloc(size, bytes, reserve).map(|(slot, dirty)| {
+                    if matches!(payload, Payload::Zeroed) {
+                        // SAFETY: the reused mapping holds at least `bytes >= size`
+                        // writable bytes that nothing refers to yet; past `dirty` they
+                        // are still zero.
+                        unsafe { slot.as_ptr().write_bytes(0, size.min(dirty)) };
+                    }
+                    (slot, LARGE_LAYOUT)
+                })
             };
             match reserved {
                 Ok((slot, layout)) => {
@@ -1115,8 +1159,12 @@ impl Heap {
 
     /// Records `bytes` of memory a live object obtained outside the heap; it counts toward
     /// the nursery like heap allocation. Cursors holding more slots than the triggers now
-    /// allow give them up, so the next allocation sees the lowered limit.
+    /// allow give them up, so the next allocation sees the lowered limit, and the cache of
+    /// freed large mappings shrinks to its reserve.
     pub fn note_external_alloc(&mut self, bytes: usize) {
+        // The new memory is not touched yet: freed large mappings kept for reuse go back
+        // first, so they never add to the peak.
+        self.large.trim_cache();
         self.stats.external_bytes += bytes;
         self.external_since_collection += bytes;
         self.refresh_limits();
@@ -1133,9 +1181,45 @@ impl Heap {
         self.refresh_limits();
     }
 
+    /// The conservative roots the last collection's native-stack scan found: each stack word
+    /// or spilled register that resolved to an object, so a test can name what kept an
+    /// object alive (debug builds only).
+    #[cfg(debug_assertions)]
+    pub fn conservative_hits(&self) -> &[ConservativeHit] {
+        &self.conservative_hits
+    }
+
     /// Allocation and collection counters.
     pub const fn stats(&self) -> &HeapStats {
         &self.stats
+    }
+
+    /// Where the heap's memory lies now: arenas and their used slots per size class, large
+    /// objects and the bookkeeping beside them.
+    pub fn usage(&self) -> HeapUsage {
+        let classes = self.arenas.class_usage();
+        HeapUsage {
+            class_arenas: classes.map(|(arenas, _)| arenas),
+            class_used_bytes: classes.map(|(_, used)| used),
+            large_objects: self.large.object_count(),
+            large_bytes: self.large.mapped_bytes(),
+            large_cached_bytes: self.large.cached_bytes(),
+            side_bytes: self.arenas.side_bytes(),
+            collector_bytes: self.tracer.reserved_bytes()
+                + self.remembered.borrow().capacity() * size_of::<NonNull<GcHeader>>(),
+        }
+    }
+
+    /// The bytes `object`'s slot occupies: its size class, or the pages of a large object;
+    /// `None` if `object` is not an allocated object.
+    pub fn allocated_size(&self, object: NonNull<GcHeader>) -> Option<usize> {
+        if !self.is_object_start(object) {
+            return None;
+        }
+        let addr = object.addr().get();
+        self.arenas
+            .capacity(addr)
+            .or_else(|| self.large.capacity(addr))
     }
 }
 
@@ -1547,7 +1631,11 @@ mod tests {
         let mut heap = heap_with_budget(4096);
         alloc(&mut heap, 16);
         alloc(&mut heap, 64 << 10);
-        assert_eq!(heap.stats().collections, 1, "the large object collects first");
+        assert_eq!(
+            heap.stats().collections,
+            1,
+            "the large object collects first"
+        );
         alloc(&mut heap, 16);
         assert_eq!(
             heap.stats().collections,

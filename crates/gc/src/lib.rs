@@ -43,8 +43,10 @@ mod trace;
 
 pub use arena::Cursor;
 pub use error::{HeapError, VerifyError};
+#[cfg(debug_assertions)]
+pub use heap::ConservativeHit;
 pub use heap::{
-    AllocObserver, CollectionKind, Heap, HeapConfig, HeapStats, Liveness, PAUSE_BUCKETS,
+    AllocObserver, CollectionKind, Heap, HeapConfig, HeapStats, HeapUsage, Liveness, PAUSE_BUCKETS,
     RootSource, Roots, Stress, ValueStack,
 };
 pub use kind::{KindOps, ReleaseFn, SizeFn, TraceFn};

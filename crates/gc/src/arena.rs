@@ -644,6 +644,35 @@ impl Arenas {
         self.open * ARENA_SIZE
     }
 
+    /// Per size class, the arenas open and the bytes of their allocated slots.
+    pub fn class_usage(&self) -> [(usize, usize); CLASS_COUNT] {
+        let mut usage = [(0, 0); CLASS_COUNT];
+        for arena in self.arenas() {
+            let words = arena.words;
+            let slots: usize = arena.bits[ALLOCATED * words..(ALLOCATED + 1) * words]
+                .iter()
+                .map(|word| word.count_ones() as usize)
+                .sum();
+            let entry = &mut usage[arena.class.index()];
+            entry.0 += 1;
+            entry.1 += slots * arena.class.bytes();
+        }
+        usage
+    }
+
+    /// Bytes of Rust-heap memory the arena bookkeeping holds: descriptors with their side
+    /// bitmaps, the chunk table and the chunk lists.
+    pub fn side_bytes(&self) -> usize {
+        let descriptors: usize = self
+            .arenas()
+            .map(|arena| size_of::<Arena>() + arena.bits.len() * size_of::<u64>())
+            .sum();
+        let lists: usize = self.available.iter().map(Vec::capacity).sum::<usize>()
+            + self.free_chunks.capacity()
+            + self.young.capacity();
+        descriptors + self.table.capacity() * size_of::<*mut Arena>() + lists * size_of::<usize>()
+    }
+
     /// Frees every object `scope` frees, handing it to `release` first, makes every survivor
     /// old and clears all marks. A minor sweep visits only the young arenas. Empty arenas are
     /// closed; swept arenas with room become available to their class. Every cursor must be

@@ -25,6 +25,9 @@ struct LargeObject {
     /// The whole pages of the mapping the slot uses: what the heap counts as mapped and
     /// allocated. The pages past them are reserved address space never touched yet.
     used: usize,
+    /// Bytes of the mapping that may be resident: the slot's pages, or more when a previous
+    /// object of a reused mapping touched more (what the cache counts once it is freed).
+    resident: usize,
     /// Found reachable in the current collection.
     marked: bool,
     /// Survived a collection.
@@ -33,6 +36,10 @@ struct LargeObject {
     frozen: bool,
     /// Registered for finalization.
     registered: bool,
+    /// Kept young by the current minor collection ([`LargeObjects::keep_young`]).
+    kept: bool,
+    /// Kept young by an earlier minor collection: the next one that finds it promotes it.
+    aged: bool,
 }
 
 impl LargeObject {
@@ -53,10 +60,15 @@ pub struct LargeObjects {
     /// Bytes mapped for the objects in the table.
     mapped: usize,
     /// Mappings of freed objects kept for reuse (most recently freed last), so a program
-    /// that keeps replacing large buffers (a growing list's storage) does not map and unmap
-    /// for each: at most [`CACHE_ENTRIES`] mappings holding [`CACHE_BYTES`] of touched pages
-    /// in all. Each comes with the bytes its object used (touched pages; the rest of its
-    /// reservation was never touched and costs no memory).
+    /// that keeps replacing large objects (a growing list's storage, a file read in megabyte
+    /// chunks, a byte string rebuilt by concatenation) reuses resident pages instead of
+    /// mapping, faulting in and unmapping fresh ones for each: at most [`CACHE_ENTRIES`]
+    /// mappings, those of at most [`BIG_ENTRY`] touched bytes holding [`CACHE_SMALL`] in
+    /// all, and at most one bigger (the biggest freed). Each comes with the bytes its object
+    /// used (touched pages; the rest of its reservation was never touched and costs no
+    /// memory). Each sweep, each fresh mapping and each external allocation first unmap the
+    /// oldest until [`CACHE_KEPT`] remain: above that, the cache holds only what the latest
+    /// sweep freed, pages that were resident just before it.
     cache: Vec<(Mapping, usize)>,
     /// Touched bytes of the cached mappings.
     cached: usize,
@@ -65,8 +77,25 @@ pub struct LargeObjects {
 /// The most freed mappings [`LargeObjects`] keeps for reuse: lists just past the small
 /// classes die by the dozen in every minor collection.
 const CACHE_ENTRIES: usize = 64;
-/// The most touched bytes of freed mappings [`LargeObjects`] keeps for reuse.
-const CACHE_BYTES: usize = 1 << 20;
+/// The most touched bytes of the freed mappings of at most [`BIG_ENTRY`] bytes
+/// [`LargeObjects`] keeps for reuse: about what one nursery of allocation replaces.
+const CACHE_SMALL: usize = 4 << 20;
+/// Touched bytes above which a freed mapping is big: [`LargeObjects`] keeps one, the biggest,
+/// for the multi-megabyte byte strings of streaming I/O.
+const BIG_ENTRY: usize = 1 << 20;
+/// The touched bytes of freed mappings [`LargeObjects`] keeps across a sweep.
+const CACHE_KEPT: usize = 1 << 20;
+
+/// The transparent huge page size on x86-64 and aarch64 Linux with 4 KiB pages.
+const HUGE_PAGE: usize = 2 << 20;
+
+/// The start alignment of a fresh mapping of `size` bytes: a huge page when it spans one,
+/// so the kernel can back it with transparent huge pages (one fault and one bulk clear
+/// per 2 MiB rather than 512 faults; a fresh multi-megabyte buffer otherwise spends more
+/// time faulting than being written), else the page alignment.
+const fn huge_page_alignment(size: usize) -> usize {
+    if size >= HUGE_PAGE { HUGE_PAGE } else { 1 }
+}
 
 /// Bytes mapped for a large object of `size` bytes: whole pages.
 pub fn mapped_size(size: usize) -> Result<usize, HeapError> {
@@ -79,18 +108,26 @@ impl LargeObjects {
     /// mapping reserves `reserve` bytes (whole pages, at least `mapped`) of address space;
     /// [`Self::try_grow`] uses the rest in place.
     ///
-    /// Returns the object and whether its memory is zero: a fresh mapping is, a reused cached
-    /// one holds whatever its previous object left.
+    /// Returns the object and how many of its leading bytes may be nonzero: none for a fresh
+    /// mapping, the pages its previous object touched for a reused cached one (the pages
+    /// past them were never touched and read as zero).
     pub fn alloc(
         &mut self,
         size: usize,
         mapped: usize,
         reserve: usize,
-    ) -> Result<(NonNull<u8>, bool), HeapError> {
+    ) -> Result<(NonNull<u8>, usize), HeapError> {
         let wanted = reserve.max(mapped);
-        let (mapping, zeroed) = match self.take_cached(wanted) {
-            Some(mapping) => (mapping, false),
-            None => (Mapping::map_low(wanted, 1, Access::ReadWrite)?, true),
+        let (mapping, dirty) = if let Some(cached) = self.take_cached(wanted) {
+            cached
+        } else {
+            // New pages: give back the cached ones first, so the cache never adds to
+            // the peak.
+            self.trim_cache();
+            (
+                Mapping::map_low(wanted, huge_page_alignment(wanted), Access::ReadWrite)?,
+                0,
+            )
         };
         let base = mapping.base();
         let start = mapping.addr();
@@ -105,38 +142,79 @@ impl LargeObjects {
             mapping,
             slot_size: size.next_multiple_of(16),
             used: mapped,
+            resident: mapped.max(dirty),
             marked: false,
             old: false,
             frozen: false,
             registered: false,
+            kept: false,
+            aged: false,
         };
         self.objects.insert(start, object);
-        Ok((base, zeroed))
+        Ok((base, dirty))
     }
 
-    /// The smallest cached mapping of at least `wanted` bytes and at most twice that (a
-    /// bigger one would hold address space and resident pages the object never uses).
-    fn take_cached(&mut self, wanted: usize) -> Option<Mapping> {
+    /// The smallest cached mapping of at least `wanted` bytes with its touched bytes. A
+    /// bigger one gives its tail back first, so the object holds no address space or
+    /// resident pages past what it asked for.
+    fn take_cached(&mut self, wanted: usize) -> Option<(Mapping, usize)> {
         let index = self
             .cache
             .iter()
             .enumerate()
-            .filter(|(_, (mapping, _))| {
-                (wanted..=wanted.saturating_mul(2)).contains(&mapping.size())
-            })
+            .filter(|(_, (mapping, _))| mapping.size() >= wanted)
             .min_by_key(|(_, (mapping, _))| mapping.size())
             .map(|(index, _)| index)?;
-        let (mapping, touched) = self.cache.swap_remove(index);
+        let (mut mapping, touched) = self.cache.remove(index);
         self.cached -= touched;
-        Some(mapping)
+        if mapping.size() > wanted {
+            mapping.truncate(wanted);
+        }
+        Some((mapping, touched.min(wanted)))
     }
 
-    /// Keeps the mapping of a freed object for reuse when the cache has room; unmaps it
-    /// otherwise.
+    /// Keeps the mapping of a freed object for reuse, unmapping the oldest cached ones to make
+    /// room (the newest frees are the likeliest to be asked for again: a growing object
+    /// leaves its smaller predecessors behind); a big one replaces only a smaller big one.
     fn retire(&mut self, mapping: Mapping, touched: usize) {
-        if self.cache.len() < CACHE_ENTRIES && self.cached + touched <= CACHE_BYTES {
-            self.cached += touched;
-            self.cache.push((mapping, touched));
+        if touched > BIG_ENTRY {
+            if let Some(index) = self.cache.iter().position(|&(_, used)| used > BIG_ENTRY) {
+                if self.cache[index].1 >= touched {
+                    return;
+                }
+                let (_, used) = self.cache.remove(index);
+                self.cached -= used;
+            }
+        } else {
+            let mut small: usize = self
+                .cache
+                .iter()
+                .map(|&(_, used)| used)
+                .filter(|&used| used <= BIG_ENTRY)
+                .sum();
+            while small + touched > CACHE_SMALL {
+                let Some(index) = self.cache.iter().position(|&(_, used)| used <= BIG_ENTRY) else {
+                    break;
+                };
+                let (_, used) = self.cache.remove(index);
+                self.cached -= used;
+                small -= used;
+            }
+        }
+        if self.cache.len() >= CACHE_ENTRIES {
+            let (_, used) = self.cache.remove(0);
+            self.cached -= used;
+        }
+        self.cached += touched;
+        self.cache.push((mapping, touched));
+    }
+
+    /// Unmaps the oldest cached mappings until at most [`CACHE_KEPT`] touched bytes remain:
+    /// before the heap maps new pages or a live object takes memory outside the heap.
+    pub fn trim_cache(&mut self) {
+        while self.cached > CACHE_KEPT {
+            let (_, touched) = self.cache.remove(0);
+            self.cached -= touched;
         }
     }
 
@@ -192,6 +270,11 @@ impl LargeObjects {
         let object = self.objects.get_mut(&addr)?;
         if object.old && skip_old {
             return Some((true, false));
+        }
+        if mem::take(&mut object.kept) {
+            // Kept young as a root's alone, and now reached from a heap object too: marked
+            // anew, so that it is promoted with what refers to it.
+            return Some((false, true));
         }
         Some((object.old, !mem::replace(&mut object.marked, true)))
     }
@@ -253,9 +336,12 @@ impl LargeObjects {
         self.objects.get(&addr).map(|object| object.frozen)
     }
 
-    /// Unmaps (or caches) every object `scope` frees, handing it to `release` first, makes
-    /// every survivor old and clears all marks.
+    /// Trims the cache to [`CACHE_KEPT`], then caches (or unmaps) every object `scope` frees,
+    /// handing it to `release` first, makes every survivor old and clears all marks.
     pub fn sweep(&mut self, scope: Scope, release: &mut impl FnMut(NonNull<GcHeader>)) -> Census {
+        // Beyond a small reserve, what the previous sweep freed and nothing reused since
+        // goes back to the system.
+        self.trim_cache();
         let mut census = Census::default();
         let mut dead = Vec::new();
         for (&start, object) in &mut self.objects {
@@ -266,6 +352,10 @@ impl LargeObjects {
             };
             debug_assert!(survives || !object.frozen, "a frozen object was not kept");
             let size = object.used;
+            if survives && mem::take(&mut object.kept) {
+                // Kept young by this minor: it survives unpromoted.
+                continue;
+            }
             if survives {
                 census.objects += 1;
                 census.bytes += size;
@@ -284,7 +374,7 @@ impl LargeObjects {
         for start in dead {
             let object = self.objects.remove(&start).expect("a dead large object");
             self.mapped -= object.used;
-            self.retire(object.mapping, object.used);
+            self.retire(object.mapping, object.used.max(object.resident));
         }
         census
     }
@@ -292,6 +382,11 @@ impl LargeObjects {
     /// Bytes mapped for large objects.
     pub const fn mapped_bytes(&self) -> usize {
         self.mapped
+    }
+
+    /// Number of large objects allocated.
+    pub const fn object_count(&self) -> usize {
+        self.objects.len()
     }
 
     /// Every large object, in address order.
@@ -350,10 +445,120 @@ impl LargeObjects {
         }
     }
 
+    /// Whether the large object starting at `addr` may stay young through the current minor
+    /// collection: young, never kept young before, unmarked so far, neither frozen nor
+    /// registered for finalization.
+    pub fn may_stay_young(&self, addr: usize) -> bool {
+        addr >= self.low
+            && addr < self.high
+            && self.objects.get(&addr).is_some_and(|object| {
+                !object.old
+                    && !object.aged
+                    && !object.marked
+                    && !object.frozen
+                    && !object.registered
+            })
+    }
+
+    /// Marks the young large object starting at `addr` so that the current minor collection
+    /// keeps it without promoting it; true when it was not marked yet.
+    pub fn keep_young(&mut self, addr: usize) -> bool {
+        let Some(object) = self.objects.get_mut(&addr) else {
+            return false;
+        };
+        if object.old || mem::replace(&mut object.marked, true) {
+            return false;
+        }
+        object.kept = true;
+        object.aged = true;
+        true
+    }
+
+    /// Whether the current minor collection keeps the large object starting at `addr` young.
+    pub fn is_kept(&self, addr: usize) -> bool {
+        addr >= self.low
+            && addr < self.high
+            && self.objects.get(&addr).is_some_and(|object| object.kept)
+    }
+
     /// Unmarks every large object (an abandoned marking cycle).
     pub fn clear_marks(&mut self) {
         for object in self.objects.values_mut() {
             object.marked = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BIG_ENTRY, CACHE_KEPT, LargeObjects, mapped_size};
+    use crate::arena::Scope;
+    use crate::mapping::page_size;
+
+    /// Allocates a large object of `size` bytes: its address and its possibly dirty bytes.
+    fn alloc(objects: &mut LargeObjects, size: usize) -> (usize, usize) {
+        let mapped = mapped_size(size).expect("a mappable size");
+        let (base, dirty) = objects.alloc(size, mapped, mapped).expect("a mapping");
+        (base.addr().get(), dirty)
+    }
+
+    /// Frees every object: none is marked.
+    fn free_all(objects: &mut LargeObjects) {
+        objects.sweep(Scope::Full, &mut |_| {});
+    }
+
+    #[test]
+    fn a_freed_mapping_is_reused_with_its_touched_bytes_dirty() {
+        let mut objects = LargeObjects::default();
+        let size = 64 * page_size();
+        let (first, dirty) = alloc(&mut objects, size);
+        assert_eq!(dirty, 0, "a fresh mapping is zero");
+        free_all(&mut objects);
+        assert_eq!(objects.cached_bytes(), size);
+        let (second, dirty) = alloc(&mut objects, size - 16);
+        assert_eq!(second, first, "the freed mapping comes back");
+        assert_eq!(dirty, size);
+        assert_eq!(objects.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn stale_small_mappings_make_room_for_the_latest_frees() {
+        let mut objects = LargeObjects::default();
+        let page = page_size();
+        // Many small predecessors that no later request fits in, then a sweep's worth of
+        // bigger ones: the bigger ones must be cached and reused.
+        for _ in 0..super::CACHE_ENTRIES {
+            alloc(&mut objects, 3 * page);
+        }
+        free_all(&mut objects);
+        let size = 22 * page - 100;
+        let freed: Vec<usize> = (0..20).map(|_| alloc(&mut objects, size).0).collect();
+        free_all(&mut objects);
+        let reused = (0..20)
+            .filter(|_| freed.contains(&alloc(&mut objects, size + 8).0))
+            .count();
+        assert_eq!(reused, 20);
+    }
+
+    #[test]
+    fn only_the_biggest_big_mapping_is_kept_and_trimming_drops_it() {
+        let mut objects = LargeObjects::default();
+        let big = 4 * BIG_ENTRY;
+        let bigger = 6 * BIG_ENTRY;
+        alloc(&mut objects, big);
+        let (kept, _) = alloc(&mut objects, bigger);
+        free_all(&mut objects);
+        assert_eq!(
+            objects.cached_bytes(),
+            bigger,
+            "one big mapping, the biggest"
+        );
+        let (reused, dirty) = alloc(&mut objects, big);
+        assert_eq!(reused, kept, "a smaller request takes it, cut to its size");
+        assert_eq!(dirty, big);
+        free_all(&mut objects);
+        assert_eq!(objects.cached_bytes(), big);
+        objects.trim_cache();
+        assert!(objects.cached_bytes() <= CACHE_KEPT);
     }
 }
