@@ -168,7 +168,10 @@ Files: `crates/builtins/src/stdlib/{unicodedata,json,csv,cmath,statistics,queue}
   declarations). `init` performs CPython's startup `setlocale(LC_CTYPE, "")`, so
   `locale.getlocale()` reports the environment's locale. C strings decode like
   `PyUnicode_DecodeLocale` (strict `mbrtowc` under the current `LC_CTYPE`, switched to the
-  queried category exactly where `_localemodule.c` switches it).
+  queried category exactly where `_localemodule.c` switches it). `strcoll` returns `wcscoll`'s
+  value unchanged, as CPython does: only its sign is defined (glibc's vectorised `wcscmp`, the
+  C locale's `wcscoll`, returns other magnitudes when a buffer lies near the end of a page, so
+  the value varies with heap layout in both), and tests compare its sign.
 - **`_suggestions`** (`stdlib/suggestions.rs`): `_generate_suggestions` over
   `vm::call::suggestion`, the same metric the native error renderer uses. Keyword-typo hints
   in `traceback` also need `SyntaxError._metadata` from the compiler.

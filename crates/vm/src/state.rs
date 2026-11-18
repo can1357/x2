@@ -37,7 +37,9 @@ use abi::{CommonConst, Entry, GcHeader, Kind, Thread, Value};
 use compiler::{CodeUnit, Intrinsic};
 use gc::{HeapConfig, HeapError, HeapStats, Liveness, NativeFloor, RootSource, Roots};
 use objects::dict::{self, Dict};
+use objects::layout::object_of;
 use objects::slots::{self, Change};
+use objects::string::{self, Str};
 use objects::{
     BuiltinType, Exc, Gc, Hooks, MethodDef, PyResult, Raised, Rt, RtConfig, Type, call, descr,
     finalize, intern,
@@ -475,6 +477,9 @@ pub struct VmThread {
     collections_suppressed: bool,
     /// True while [`Self::service_collector_queues`] runs.
     servicing_queues: bool,
+    /// While [`Self::service_collector_queues`] runs: the frame whose poll or `gc.collect()`
+    /// started it (CPython's `gcstate->frame`); null otherwise.
+    gc_frame: *mut Value,
     /// Flushes `sys.stdout`/`sys.stderr` at CPython's flush points ([`Self::set_flush_hook`]).
     flush_hook: Option<ExitHook>,
     /// The innermost driver's native-stack floor ([`Self::driver_native_sp`]); null outside
@@ -516,6 +521,9 @@ pub struct VmThread {
     superseded_types: Vec<Value>,
     /// `--deopt-stress`'s xorshift state (never 0).
     deopt_rng: u64,
+    /// Module- and class-scope name lookups (`LOAD_NAME`/`STORE_NAME`), direct-mapped by
+    /// name; see [`NameSlot`].
+    pub(crate) name_cache: [Cell<NameSlot>; NAME_SLOTS],
     /// `--cache-stats` counters.
     cache_stats: Option<Box<CacheStats>>,
     /// The collector's view of this state.
@@ -532,6 +540,32 @@ pub struct VmThread {
     /// The thread states and the one filling the active slot (docs/design/threads.md §3);
     /// they own the value stacks, so this is the last field: dropped after the heap.
     threads: Threads,
+}
+
+/// Entries of [`VmThread::name_cache`].
+pub(crate) const NAME_SLOTS: usize = 256;
+
+/// One resolution of a namespace name: the `str` whose bits are `name` is entry `index`
+/// (`u32::MAX`: absent) of the dict whose keys version is `version`, recorded when the heap
+/// had run `epoch` collections. A keys version is unique within a runtime and names a dict
+/// with fixed key positions; no collection since means no object died, so `name` is still
+/// the object the entry was recorded for.
+#[derive(Clone, Copy)]
+pub(crate) struct NameSlot {
+    pub(crate) name: u64,
+    pub(crate) epoch: u64,
+    pub(crate) version: u32,
+    pub(crate) index: u32,
+}
+
+impl NameSlot {
+    /// Matches no name (no `str` has the bits 0).
+    pub(crate) const EMPTY: Self = Self {
+        name: 0,
+        epoch: 0,
+        version: 0,
+        index: 0,
+    };
 }
 
 const _: () = assert!(
@@ -585,6 +619,7 @@ impl VmThread {
             jit_stepping: false,
             baseline_allowed: true,
             deopt_rng: config.deopt_seed | 1,
+            name_cache: [const { Cell::new(NameSlot::EMPTY) }; NAME_SLOTS],
             cache_stats: config.cache_stats.then(Box::default),
             config,
             exc_top: Cell::new(null()),
@@ -607,6 +642,7 @@ impl VmThread {
             collection_pending: None,
             collections_suppressed: false,
             servicing_queues: false,
+            gc_frame: null_mut(),
             flush_hook: None,
             driver_native_sp: null(),
             next_function_version: 1,
@@ -823,6 +859,14 @@ impl VmThread {
     /// The interpreter's thread states (docs/design/threads.md §3).
     pub const fn threads(&self) -> &Threads {
         &self.threads
+    }
+
+    /// The `BASE` of the frame that started the finalizers and weak-reference callbacks
+    /// running now; null when none run.
+    ///
+    /// CPython's `gcstate->frame`: the remote unwinder puts its `<GC>` frame there.
+    pub const fn gc_frame(&self) -> *mut Value {
+        self.gc_frame
     }
 
     /// Registers `state` with this interpreter: the collector scans it from now on, and the
@@ -1069,7 +1113,10 @@ impl VmThread {
         let poll: &AtomicU32 = unsafe { &*(&raw const self.rt.th.poll) };
         let waited = self.allow_threads(|| {
             loop {
-                if word.get() != 0 {
+                // Read before the signal checks and waited on: a signal raised after the
+                // checks changes the word ([`gil::wake_main`]), so the wait returns at once.
+                let seen = word.get();
+                if seen & gil::UNPARKED != 0 {
                     return Wait::Woken;
                 }
                 if main
@@ -1078,7 +1125,7 @@ impl VmThread {
                 {
                     return Wait::Interrupted;
                 }
-                if word.wait(0, deadline) == Wait::TimedOut {
+                if word.wait(seen, deadline) == Wait::TimedOut {
                     return Wait::TimedOut;
                 }
             }
@@ -1086,7 +1133,11 @@ impl VmThread {
         if let Some(key) = key {
             self.parking.remove(key, state);
         }
-        if word.get() != 0 { Wait::Woken } else { waited }
+        if word.get() & gil::UNPARKED != 0 {
+            Wait::Woken
+        } else {
+            waited
+        }
     }
 
     /// Wakes the thread that has waited longest on `key` ([`Self::park`]); false when none
@@ -1144,6 +1195,9 @@ impl VmThread {
         self.rt.th.request_poll(replace(&mut state.saved_poll, 0));
         if state.kind == ThreadKind::Main && gil::take_deferred_signal() {
             self.rt.th.request_poll(Thread::POLL_SIGNAL);
+        }
+        if state.kind == ThreadKind::Main && crate::remote::script_pending() {
+            self.rt.th.request_poll(Thread::POLL_REMOTE);
         }
         self.threads.set_active(incoming.as_ptr());
         if state.stack_base != 0 {
@@ -1390,6 +1444,11 @@ impl VmThread {
     /// Loads a compiled code unit (and its nested units) as a `Code` object.
     pub fn load_code(&mut self, unit: &CodeUnit) -> PyResult<Gc<Code>> {
         code::load(self, unit)
+    }
+
+    /// Loads the root unit of a code cache blob (and its nested units) as a `Code` object.
+    pub fn load_blob(&mut self, blob: &compiler::cache::Blob) -> PyResult<Gc<Code>> {
+        code::load_blob(self, blob)
     }
 
     /// Adds the entries of `methods` to the namespace of a builtin runtime type (`function`,
@@ -2028,6 +2087,7 @@ impl VmThread {
             return Ok(());
         }
         self.servicing_queues = true;
+        self.gc_frame = self.rt.th.base;
         self.rt.service_weakref_callbacks();
         while let Some(object) = self.rt.heap_mut().pop_finalizer() {
             // The popped object stays alive through this local (conservative stack scan).
@@ -2056,6 +2116,7 @@ impl VmThread {
         }
         self.rt.service_capi();
         self.servicing_queues = false;
+        self.gc_frame = null_mut();
         Ok(())
     }
 
@@ -2101,6 +2162,11 @@ impl VmThread {
     /// registered object not finalized yet (suspended generators inside try/with, coroutines
     /// never awaited, objects with `__del__`, …) in registration order, and the queues again.
     ///
+    /// As CPython's `finalize_modules`, in two stages: first everything `sys` and `builtins`
+    /// do not reach, objects bound to module globals in import and global-name order
+    /// ([`Self::exit_order`]); then, with `sys.stdout` and `sys.stderr` gone (CPython has
+    /// cleared `sys` by then, so what those finalizers print is lost), the rest.
+    ///
     /// With the C API bound, the collection repeats (at most 16 passes) while a pass released C
     /// objects or ran finalizers, either of which may have dropped the last reference a C
     /// object held. Without it nothing a finalizer drops needs a collection to be finalized:
@@ -2122,8 +2188,80 @@ impl VmThread {
                 break;
             }
         }
+        let order = self.exit_order();
+        let staged = !order.roots.is_empty();
+        self.rt
+            .heap_mut()
+            .queue_exit_finalizers(&order.first, &order.roots, &order.fence);
+        let _ = self.service_collector_queues();
+        if staged {
+            self.flush_std_streams();
+            self.drop_sys_streams();
+        }
         self.rt.heap_mut().queue_all_finalizers();
         let _ = self.service_collector_queues();
+    }
+
+    /// The first exit stage's order ([`gc::Heap::queue_exit_finalizers`]): the objects bound
+    /// to the globals of the modules in `sys.modules` (but `sys` and `builtins`), in import
+    /// order and then global-name order, as CPython's collection of the module dicts drops
+    /// them; the `sys` and `builtins` dicts as roots; and as fence `sys.modules`, the `sys`
+    /// entries CPython clears before (`finalize_modules_delete_special`) and `builtins._`.
+    /// Allocates nothing on the Python heap.
+    fn exit_order(&self) -> ExitOrder {
+        let mut order = ExitOrder::default();
+        let sys = Gc::<module::Module>::downcast(self.sys_module).map(module::namespace);
+        let builtins = Gc::<Dict>::downcast(self.builtins);
+        if let Some(modules) = Gc::<Dict>::downcast(self.modules) {
+            order.fence.push(modules.header_ptr());
+            let mut cursor = 0;
+            while let Some((_, value)) = dict::next_item(modules, &mut cursor) {
+                let Some(namespace) = Gc::<module::Module>::downcast(value).map(module::namespace)
+                else {
+                    continue;
+                };
+                if Some(namespace) == sys || Some(namespace) == builtins {
+                    continue;
+                }
+                let mut at = 0;
+                while let Some((_, global)) = dict::next_item(namespace, &mut at) {
+                    order.first.extend(object_of(global));
+                }
+            }
+        }
+        for (namespace, cleared) in [(sys, SYS_CLEARED_FIRST), (builtins, BUILTINS_CLEARED_FIRST)] {
+            let Some(namespace) = namespace else {
+                continue;
+            };
+            order.roots.push(namespace.header_ptr());
+            let mut cursor = 0;
+            while let Some((key, value)) = dict::next_item(namespace, &mut cursor) {
+                let Some(key) = Gc::<Str>::downcast(key) else {
+                    continue;
+                };
+                if string::narrow_units(&key).is_some_and(|name| cleared.contains(&name)) {
+                    order.fence.extend(object_of(value));
+                }
+            }
+        }
+        order
+    }
+
+    /// Sets `sys.stdout` and `sys.stderr` to `None` for the last exit stage: `print` then
+    /// writes nothing and the default unraisable hook stays silent, as in CPython once its
+    /// shutdown cleared `sys`.
+    fn drop_sys_streams(&mut self) {
+        let Some(sys) = Gc::<module::Module>::downcast(self.sys_module).map(module::namespace)
+        else {
+            return;
+        };
+        for name in ["stdout", "stderr"] {
+            let stored = intern::intern_static(&mut self.rt, name)
+                .and_then(|key| dict::setitem(&mut self.rt, sys, key, Value::NONE));
+            if stored.is_err() {
+                self.rt.clear_exception();
+            }
+        }
     }
 
     /// The `--cache-stats` report on stderr, when that mode is on.
@@ -2147,10 +2285,11 @@ impl VmThread {
     pub fn service_poll(&mut self) -> PyResult<()> {
         let bits = self.rt.th.pending_poll();
         // The weak-reference and collection bits are cleared by their services, and a
-        // collection run here may raise them again.
-        self.rt
-            .th
-            .clear_poll(bits & !(Thread::POLL_WEAKREF | Thread::POLL_COLLECTED));
+        // collection run here may raise them again. `POLL_REMOTE` waits for an eval-breaker
+        // check ([`Self::service_eval_breaker`]).
+        self.rt.th.clear_poll(
+            bits & !(Thread::POLL_WEAKREF | Thread::POLL_COLLECTED | Thread::POLL_REMOTE),
+        );
         if bits & Thread::POLL_GC != 0 {
             self.rt.collect();
         }
@@ -2198,15 +2337,10 @@ impl VmThread {
         }
         if bits & Thread::POLL_SIGNAL != 0
             && held & Thread::POLL_SIGNAL == 0
-            && (self.signal_hook.is_some() || crate::remote::script_pending())
+            && let Some(hook) = self.signal_hook
         {
             if self.is_main_thread() {
-                if let Some(hook) = self.signal_hook {
-                    hook(self)?;
-                }
-                // A `sys.remote_exec` script runs on the main thread like a signal handler
-                // (ADR 0122).
-                crate::remote::run_pending_script(self);
+                hook(self)?;
             } else {
                 // Python signal handlers run on the main thread only: hand it the GIL.
                 gil::defer_signal();
@@ -2238,6 +2372,33 @@ impl VmThread {
             if !exception.is_none() {
                 return Err(self.rt.raise_value(exception));
             }
+        }
+        Ok(())
+    }
+
+    /// Services the poll bits at an eval-breaker check: [`Self::service_poll`], then the
+    /// `sys.remote_exec` script posted for the main thread ([`Thread::POLL_REMOTE`]).
+    ///
+    /// CPython runs remote debugger scripts from its eval breaker only, never from
+    /// `PyErr_CheckSignals`, so natives that check for signals call `service_poll` alone. As
+    /// signal handlers, the script waits for the end of a JIT recording (bounded by
+    /// [`MAX_DEFERRED_SWITCHES`]); another thread leaves it to the main thread, whose
+    /// switch-in raises the bit again ([`Self::switch_thread`]).
+    ///
+    /// # Errors
+    /// What [`Self::service_poll`] raises.
+    pub fn service_eval_breaker(&mut self) -> PyResult<()> {
+        self.service_poll()?;
+        if self.rt.th.pending_poll() & Thread::POLL_REMOTE == 0 {
+            return Ok(());
+        }
+        if self.recording_now() && self.deferred_switches < MAX_DEFERRED_SWITCHES {
+            self.deferred_switches += 1;
+            return Ok(());
+        }
+        self.rt.th.clear_poll(Thread::POLL_REMOTE);
+        if self.is_main_thread() {
+            crate::remote::run_pending_script(self);
         }
         Ok(())
     }
@@ -2279,6 +2440,37 @@ impl fmt::Debug for VmThread {
     }
 }
 
+/// The `sys` entries CPython's shutdown clears before it collects the module dicts
+/// (`finalize_modules_delete_special`, and `sys.modules` itself is fenced separately).
+const SYS_CLEARED_FIRST: &[&[u8]] = &[
+    b"path",
+    b"argv",
+    b"ps1",
+    b"ps2",
+    b"last_exc",
+    b"last_type",
+    b"last_value",
+    b"last_traceback",
+    b"__interactivehook__",
+    b"meta_path",
+    b"path_hooks",
+    b"path_importer_cache",
+];
+
+/// The `builtins` entry CPython's shutdown clears first (`builtins._`).
+const BUILTINS_CLEARED_FIRST: &[&[u8]] = &[b"_"];
+
+/// What [`VmThread::exit_order`] gives the collector.
+#[derive(Default)]
+struct ExitOrder {
+    /// Objects bound to module globals, in teardown order.
+    first: Vec<NonNull<GcHeader>>,
+    /// The `sys` and `builtins` dicts.
+    roots: Vec<NonNull<GcHeader>>,
+    /// Objects the walk from `roots` does not enter.
+    fence: Vec<NonNull<GcHeader>>,
+}
+
 /// Position of an intrinsic in [`VmThread`]'s table.
 const fn intrinsic_index(intrinsic: Intrinsic) -> usize {
     match intrinsic {
@@ -2318,6 +2510,13 @@ impl RootSource for VmRoots {
         // fields of `VmThread` outside `Rt`.
         unsafe {
             Rt::report_roots(&raw const (*vm).rt, roots);
+            // Each part names itself to the verifier's search for a bad root (`frame` labels
+            // every frame it walks).
+            roots.label(|_| {
+                "the runtime (pending exception, rooted native ranges, types, names, interned \
+                 strings, constants, weak callbacks, method cache, C API)"
+                    .to_owned()
+            });
             frame::report_stack(&raw mut (*vm).rt.th, roots);
             report_parked_threads(vm, roots);
             roots.value((*vm).builtins);
@@ -2332,11 +2531,15 @@ impl RootSource for VmRoots {
             roots.values(&(*vm).states);
             roots.values(&(*vm).intrinsics);
             roots.values(&(*vm).common);
+            roots.label(|_| {
+                "an interpreter field (modules, types, states, common values)".to_owned()
+            });
             if let Some(engine) = (*vm).jit {
                 // `gc.collect()` brackets its collection with suppressed notifications.
                 engine
                     .as_ref()
                     .report_roots(roots, (*vm).collections_suppressed);
+                roots.label(|_| "the JIT engine".to_owned());
             }
         }
     }
@@ -2485,7 +2688,7 @@ fn wake_parked(waiter: NonNull<ThreadState>) {
     // SAFETY: a parked state stays registered until its thread resumes, which needs the GIL
     // that the caller holds.
     let word = unsafe { &(*waiter.as_ptr()).wake };
-    word.set(1);
+    word.set(gil::UNPARKED);
     word.wake_one();
 }
 
@@ -2507,14 +2710,17 @@ unsafe fn report_parked_threads(vm: *mut VmThread, roots: &mut Roots<'_>) {
         // (caller contract); a parked thread's published range lies on its suspended stack.
         unsafe {
             (*state).report_own(roots);
+            roots.label(|_| format!("thread state {state:p}"));
             if state != active {
                 Rt::report_thread_roots(
                     &raw const (*state).saved_rt,
                     &raw const (*state).saved_th,
                     roots,
                 );
+                roots.label(|_| format!("parked thread {state:p}'s runtime part"));
                 frame::report_stack(&raw mut (*state).saved_th, roots);
                 (*state).saved_vm.report(roots);
+                roots.label(|_| format!("parked thread {state:p}'s saved interpreter fields"));
                 let low = (*state).park_low;
                 if low != 0 {
                     roots.conservative(low..(*state).stack_base);

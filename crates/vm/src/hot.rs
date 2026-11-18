@@ -48,14 +48,18 @@ pub const DEFAULT_HOT_FUNC: u16 = 1000;
 /// The number of loop slots `P` (a power of two) for loop headers at word offsets `loops`.
 ///
 /// It is the smallest `P >= max(1, loops.len())` under which the offsets are distinct modulo
-/// `P`. The offsets are distinct, so `P` above the largest offset always works.
-pub fn loop_slots(loops: &[u32]) -> usize {
-    let mut slots = loops.len().max(1).next_power_of_two();
+/// `P`. The offsets are distinct, so `P` above the largest offset always works. `len` is the
+/// number of offsets.
+pub fn loop_slots(loops: impl Iterator<Item = u32> + Clone, len: usize) -> usize {
+    if len < 2 {
+        return 1;
+    }
+    let mut slots = len.next_power_of_two();
     let mut taken = Vec::new();
     loop {
         taken.clear();
         taken.resize(slots, false);
-        let distinct = loops.iter().all(|&header| {
+        let distinct = loops.clone().all(|header| {
             let slot = header as usize & (slots - 1);
             !core::mem::replace(&mut taken[slot], true)
         });
@@ -243,7 +247,7 @@ pub unsafe extern "C" fn service(th: *mut Thread, pc: *const Ins) -> u64 {
     if vm.rt.th.pending_poll() == 0 {
         return Value::NONE.to_bits();
     }
-    let result = vm.service_poll();
+    let result = vm.service_eval_breaker();
     if result.is_err() {
         vm.rt.th.pc = latch;
     }

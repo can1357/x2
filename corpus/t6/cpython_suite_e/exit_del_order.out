@@ -1,0 +1,7 @@
+x2-expect 1
+source 0f1da9371ee9a29b0a3b0b5e262ba46fafcd87ae5dede1712c2237db875e0323
+exit 0
+exception -
+stdout 65
+0 'del x1\ndel x2\ndel y\ndel z\ndel b\ndel a\n' ''
+0 'end\n' ''

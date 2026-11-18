@@ -309,6 +309,48 @@ macro_rules! cached_store {
 cached_store!(STORE_ATTR_SLOT, store_field);
 cached_store!(STORE_ATTR_DICT, store_inline);
 cached_store!(STORE_ATTR_NAMESPACE, store_namespace);
+cached_store!(STORE_ATTR_POLY, poly_store);
+
+/// The `STORE_ATTR_POLY` hit: the entry whose type version is the receiver's, then that
+/// entry's monomorphic store (an inline value or a slot field), as `LOAD_ATTR_POLY` reads.
+#[inline(always)]
+unsafe fn poly_store(
+    rt: &Rt,
+    object: Value,
+    value: Value,
+    site: *const AttrCache,
+    unwatched: bool,
+) -> bool {
+    // SAFETY: the form is installed only once `poly` holds the site's entries.
+    let poly = unsafe { &*(*site).poly };
+    let version = rt.type_of(object).version.get();
+    // `take`, not a slice: no bounds-check panic branch in the fast variant.
+    let Some(entry) = poly
+        .entries
+        .iter()
+        .take(poly.len as usize)
+        .find(|entry| entry.type_version == version)
+    else {
+        return false;
+    };
+    if entry.form == Op::STORE_ATTR_SLOT as u8 {
+        if entry.aux_version == INSTANCE_FIELDS {
+            // SAFETY: the entry's version matched a field plan for an `Instance` receiver.
+            unsafe { instance::set_field_unchecked(rt, object, entry.index, value) };
+        } else {
+            instance::set_field(rt, object, entry.index, value);
+        }
+        return true;
+    }
+    if unwatched {
+        // SAFETY: the version matched an inline-values plan (an Instance), and the fast
+        // variant found the owner unwatched with nothing allocated since.
+        unsafe { instance::set_inline_value_unwatched(object, entry.index, value) }
+    } else {
+        // SAFETY: the version matched an inline-values plan: an Instance.
+        unsafe { instance::set_inline_value_unchecked(rt, object, entry.index, value) }
+    }
+}
 
 #[inline(always)]
 unsafe fn store_field(
@@ -427,11 +469,46 @@ pub unsafe fn LOAD_METHOD_FUNC(st: &mut St, o: impl Operands) -> Ctl {
         return Ctl::Next;
     }
     generic!(st, o);
+    // SAFETY: live record, read by value; the Rt borrow ends before the writes.
+    let unshadowed = unsafe {
+        (*site).aux_version == 0
+            && dict_lacks(
+                &*st.th.cast::<Rt>(),
+                object,
+                (*site).type_version,
+                shadow((*site).index),
+                (*site).name,
+            )
+    };
+    if unshadowed {
+        quicken::plans::taken(Op::LOAD_METHOD_FUNC, "dict_lacks");
+        // SAFETY: the function is traced by the code, and A/A+2 are verified outputs.
+        unsafe {
+            st.w(o.a(), (*site).cached);
+            st.w(o.a() + 2, object);
+        }
+        return Ctl::Next;
+    }
     // SAFETY: same verified instruction and record; canonical fallback keeps H1/H2/F6.
     unsafe {
         quicken::miss(st.th, o.start(), &raw mut (*site).state);
         LOAD_METHOD(st, o)
     }
+}
+
+/// The `NoDict` shadow check of a method plan whose receiver has a materialised `__dict__`
+/// (`vars(obj)`, `obj.__dict__`, a class whose instances outgrew their inline values): the
+/// plan still holds when the type version matches and that dict is an exact `dict` without
+/// `name`. Probes without Python or allocation (`dict::lookup_fast`); false when undecided.
+fn dict_lacks(rt: &Rt, object: Value, version: u32, shadow: ShadowCheck, name: Value) -> bool {
+    let ShadowCheck::NoDict { field } = shadow else {
+        return false;
+    };
+    if version == 0 || rt.type_of(object).version.get() != version {
+        return false;
+    }
+    Gc::<dict::Dict>::exact(instance::field(rt, object, field))
+        .is_some_and(|map| dict::lookup_fast(rt, map, name) == Some(None))
 }
 
 /// `aux_version` of a `LOAD_ATTR_GETSET` plan whose cached value is a Python function found
@@ -778,13 +855,17 @@ fn method_plan(rt: &mut Rt, object: Value, name: Value) -> objects::PyResult<Opt
             type_version,
             function,
             shadow,
-        } if attrs::method_hit(rt, object, type_version, shadow) => Some(Plan {
-            form: Op::LOAD_METHOD_FUNC,
-            version: type_version,
-            index: shadow_index(shadow),
-            auxiliary: 0,
-            value: function,
-        }),
+        } if attrs::method_hit(rt, object, type_version, shadow)
+            || dict_lacks(rt, object, type_version, shadow, name) =>
+        {
+            Some(Plan {
+                form: Op::LOAD_METHOD_FUNC,
+                version: type_version,
+                index: shadow_index(shadow),
+                auxiliary: 0,
+                value: function,
+            })
+        }
         MethodPlan::Method { .. } | MethodPlan::Generic => {
             attrs::probe_wrapped_method(rt, object, name)
                 .filter(|wrapped| {
@@ -829,7 +910,8 @@ unsafe fn prepare(
 
 /// The polymorphic form a plan can be an entry of: `LOAD_ATTR_POLY` for instance-receiver
 /// loads (module and class receivers, properties stay monomorphic), `LOAD_METHOD_POLY` for
-/// `LOAD_METHOD_FUNC` plans (module receivers stay monomorphic); `None` otherwise.
+/// `LOAD_METHOD_FUNC` plans (module receivers stay monomorphic), `STORE_ATTR_POLY` for
+/// inline-value and slot stores; `None` otherwise.
 fn poly_form(plan: &Plan) -> Option<Op> {
     if plan.form == Op::LOAD_ATTR_SLOT
         || plan.form == Op::LOAD_ATTR_DICT
@@ -839,6 +921,8 @@ fn poly_form(plan: &Plan) -> Option<Op> {
         Some(Op::LOAD_ATTR_POLY)
     } else if plan.form == Op::LOAD_METHOD_FUNC && plan.auxiliary == 0 {
         Some(Op::LOAD_METHOD_POLY)
+    } else if plan.form == Op::STORE_ATTR_DICT || plan.form == Op::STORE_ATTR_SLOT {
+        Some(Op::STORE_ATTR_POLY)
     } else {
         None
     }
@@ -943,7 +1027,9 @@ unsafe fn finish(
         // SAFETY: the previous runtime borrow ended; th and record belong to this instruction.
         unsafe {
             let poisoned = quicken::poisoned(th);
-            let entries = plan.form == Op::LOAD_ATTR_POLY || plan.form == Op::LOAD_METHOD_POLY;
+            let entries = plan.form == Op::LOAD_ATTR_POLY
+                || plan.form == Op::LOAD_METHOD_POLY
+                || plan.form == Op::STORE_ATTR_POLY;
             if entries && poisoned {
                 // The newest entry is the one this specialisation added.
                 let poly = &mut *(*site).poly;
@@ -1029,8 +1115,17 @@ pub unsafe extern "C" fn store_and_specialise(
             rt.clear_exception();
             None
         };
-        // SAFETY: site belongs to the rooted owner.
-        unsafe { prepare(rt, owner, site, plan) }
+        let type_addr = rt.type_of(object).as_ptr().addr();
+        // SAFETY: site belongs to the rooted owner; no Python runs while writing it.
+        let plan = unsafe { polymorphic(rt, owner, site, plan, type_addr) }.or_else(|| {
+            // SAFETY: as above.
+            unsafe { prepare(rt, owner, site, plan) }
+        });
+        if plan.is_some() {
+            // SAFETY: as above.
+            unsafe { (*site).type_addr = type_addr };
+        }
+        plan
     };
     // SAFETY: runtime borrow ended; live canonical site.
     unsafe { finish(th, at, site, plan, Op::STORE_ATTR) };

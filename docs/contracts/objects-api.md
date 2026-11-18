@@ -1844,6 +1844,7 @@ type_version`. Post-steps (validation of the Python result; all native, no Pytho
 | `CONT_BOOL` | `bool(obj)`/conditions | `number::bool_result(rt, result) -> PyResult<bool>` (exactly `True`/`False`, else `TypeError: __bool__ should return bool, returned X`); a `__len__` fallback uses `container::length_result(rt, result)? != 0` |
 | `CONT_HASH` | `hash(obj)` | `hashing::hash_result(rt, result) -> PyResult<i64>` |
 | `CONT_NEXT` | `FOR_ITER` over a Python iterator | result is the item; `StopIteration` raised in the frame ends the loop (the unwinder maps it, as `container::next` does in Rust) |
+| `CONT_MAP` / `CONT_FILTER` | `FOR_ITER` over an exact `map`/`filter` whose function is a plain Python function (the source stepped natively first) | map: the result is the item; filter: `number::truthy(rt, result)` keeps the saved item or steps again; `StopIteration` ends the loop as for `CONT_NEXT` |
 | `CONT_ITER` | `GET_ITER` on a Python iterable | `container::iter_result(rt, result) -> PyResult<Value>` (`__next__` required) |
 | `CONT_GETITEM` | `obj[key]` | the result as is |
 | `CONT_COMPARE` / `CONT_BINARY` | `a == b`, `a + b`, `a += b`, … whose next protocol call is a Python function | `compare::compare_resume(rt, a, b, op, stage, result)`, `number::operand_resume(rt, op, form, a, b, stage, result)` (below) |

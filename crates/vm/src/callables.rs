@@ -1031,10 +1031,10 @@ fn co_positions(rt: &mut Rt, this: Value) -> PyResult<Value> {
     if stand_in_field(this, 0).is_some() {
         return empty_iterator(rt);
     }
-    let code = code(this);
-    rooted(rt, code.canon().len(), |rt, slots| {
-        for (pc, slot) in slots.iter_mut().enumerate() {
-            *slot = position_value(rt, code.location(pc as u32))?;
+    let shown = code(this).shown_locations();
+    rooted(rt, shown.len(), |rt, slots| {
+        for (slot, &location) in slots.iter_mut().zip(&shown) {
+            *slot = position_value(rt, location)?;
         }
         let positions = tuple::from_slice(rt, slots)?;
         tuple::iter(rt, Gc::<Tuple>::exact(positions).expect("positions tuple"))
@@ -1045,13 +1045,13 @@ fn co_lines(rt: &mut Rt, this: Value) -> PyResult<Value> {
     if stand_in_field(this, 0).is_some() {
         return empty_iterator(rt);
     }
-    let code = code(this);
-    let length = code.canon().len();
+    let shown = code(this).shown_locations();
+    let length = shown.len();
     let mut runs = Vec::new();
     let mut start = 0;
     // `None` for a run without a position; a module's prologue is at line 0.
     let line_of = |pc: usize| {
-        let location = code.location(pc as u32);
+        let location = shown[pc];
         (location != Location::NONE).then_some(location.line)
     };
     while start < length {
@@ -1076,6 +1076,25 @@ fn co_lines(rt: &mut Rt, this: Value) -> PyResult<Value> {
         }
         let lines = tuple::from_slice(rt, slots)?;
         tuple::iter(rt, Gc::<Tuple>::exact(lines).expect("lines tuple"))
+    })
+}
+
+/// `co_branches()`: `(source, left, right)` offsets (`f_lasti` units) of the branches
+/// `sys.monitoring` reports `BRANCH_LEFT`/`BRANCH_RIGHT` events for (`trace::branches`).
+fn co_branches(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    if stand_in_field(this, 0).is_some() {
+        return empty_iterator(rt);
+    }
+    let branches = crate::trace::branches(&code(this));
+    rooted(rt, branches.len(), |rt, slots| {
+        for (slot, &(source, left, right)) in slots.iter_mut().zip(&branches) {
+            let source = int::from_i64(rt, i64::from(source) * 2)?;
+            let left = int::from_i64(rt, i64::from(left) * 2)?;
+            let right = int::from_i64(rt, i64::from(right) * 2)?;
+            *slot = tuple::from_slice(rt, &[source, left, right])?;
+        }
+        let branches = tuple::from_slice(rt, slots)?;
+        tuple::iter(rt, Gc::<Tuple>::exact(branches).expect("branches tuple"))
     })
 }
 
@@ -1993,6 +2012,7 @@ static CODE_METHODS: &[MethodDef] = &[
     MethodDef::getter("co_exceptiontable", co_table::<15>),
     MethodDef::method("co_positions", NativeFn::NoArgs(co_positions)),
     MethodDef::method("co_lines", NativeFn::NoArgs(co_lines)),
+    MethodDef::method("co_branches", NativeFn::NoArgs(co_branches)),
     MethodDef::method("__repr__", NativeFn::NoArgs(code_repr)),
     MethodDef::method("__eq__", NativeFn::OneArg(code_eq)),
     MethodDef::method("__ne__", NativeFn::OneArg(code_ne)),

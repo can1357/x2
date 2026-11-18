@@ -13,6 +13,7 @@ use crate::function::{Function, frame_function};
 use crate::operand::Operands;
 use crate::quicken;
 use crate::slow::{generic, slow};
+use crate::state::{NAME_SLOTS, NameSlot};
 use crate::{VmThread, dunder, import};
 use abi::{Ctl, FUNC_SLOT, St, Thread, Value};
 use compiler::{CellSource, IterSite, NameIdx};
@@ -173,7 +174,193 @@ unsafe fn local_name(st: &St, o: impl Operands) -> Value {
     unsafe { running_code(st).name_at(NameIdx::new(o.d() as u32)) }
 }
 namespace_store!(STORE_GLOBAL, store_global, global_name);
-namespace_store!(STORE_NAME, store_name, local_name);
+
+/// Stores a module/class name through the locals mapping. An exact dict locals mapping that
+/// holds the name (its first probe slot, or the name cache) is overwritten in place when no
+/// write barrier is due.
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn STORE_NAME(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: all operands are verified before this instruction is run; namespace code
+    // reserves the locals slot.
+    let (name, value, locals) = unsafe { (local_name(st, o), st.r(o.a()), frame_locals(st.base)) };
+    // SAFETY: `Rt` (whose first field is the thread) is the first field of the `#[repr(C)]`
+    // `VmThread` the driver runs; only shared references are made while the store runs, and
+    // it neither allocates nor runs Python.
+    let vm = unsafe { &*st.th.cast::<VmThread>() };
+    if let Some(locals) = Gc::<Dict>::exact(locals)
+        && store_name_fast(vm, locals, name, value)
+    {
+        return Ctl::Next;
+    }
+    let _ = slow!(st, o, store_name(st.th, name, value));
+    Ctl::Next
+}
+
+/// Overwrites the value of `name`, already a key of the unwatched dict `locals`, when no
+/// write barrier is due and the name cache or the first probe slot locates it; `false`
+/// (nothing changed) otherwise, an insertion included.
+#[inline(always)]
+fn store_name_fast(vm: &VmThread, locals: Gc<Dict>, name: Value, value: Value) -> bool {
+    if watched_store(locals.header_ptr(), value) || import::is_lazy(value) {
+        return false;
+    }
+    if let Some(index) = cached_name(vm, locals, name) {
+        if index == ABSENT || dict::watchers(locals) != 0 {
+            return false;
+        }
+        // SAFETY: the cache entry's keys version is the dict's current one, so `index` is
+        // the live entry of `name`; the value is immediate or the barrier is unarmed.
+        unsafe { dict::set_value_at(&vm.rt, locals, index, value) };
+        return true;
+    }
+    // SAFETY: the value is immediate or the owner's barrier is unarmed; nothing ran since.
+    unsafe { dict::store_first_unwatched(locals, name, value) }
+}
+
+/// [`NameSlot::index`] of an absent name.
+const ABSENT: u32 = u32::MAX;
+/// [`NameSlot::index`] of a name missed once in the dict at [`NameSlot::epoch`] (an address):
+/// a second miss records it, so a dict used once (an `exec` namespace) is never versioned.
+const CANDIDATE: u32 = u32::MAX - 1;
+
+/// The first of the two cache slots (a set) for `name` in a dict with keys version `version`
+/// (or, for a [`CANDIDATE`], the dict's address).
+#[inline(always)]
+const fn name_set(name: Value, version: u64) -> usize {
+    ((name.to_bits() >> 4) ^ version.wrapping_mul(0x9e37_79b9)) as usize & (NAME_SLOTS - 2)
+}
+
+/// The entry index (or [`ABSENT`]) the name cache holds for `name` in `dict`, valid while the
+/// dict's keys version and the heap's collection count are those recorded.
+#[inline(always)]
+fn cached_name(vm: &VmThread, dict: Gc<Dict>, name: Value) -> Option<u32> {
+    let version = dict.keys_version.get();
+    let set = name_set(name, u64::from(version));
+    let hit = |slot: NameSlot| {
+        slot.name == name.to_bits()
+            && slot.version == version
+            && slot.version != 0
+            && slot.epoch == vm.rt.heap().stats().collections
+    };
+    let first = vm.name_cache[set].get();
+    if hit(first) {
+        return Some(first.index);
+    }
+    let second = vm.name_cache[set + 1].get();
+    hit(second).then_some(second.index)
+}
+
+/// Puts `entry` into its set: over the way that holds the same name and version (or
+/// candidate address), else in front, the older way dropping out.
+fn insert_name(rt: &mut Rt, set: usize, entry: NameSlot) {
+    // SAFETY: slow paths run on the runtime of a live `VmThread`; only its cache is touched.
+    let cache = &unsafe { VmThread::from_rt(rt) }.name_cache;
+    let same = |slot: NameSlot| {
+        slot.name == entry.name
+            && slot.version == entry.version
+            && (entry.version != 0 || slot.epoch == entry.epoch)
+    };
+    if same(cache[set + 1].get()) {
+        cache[set + 1].set(entry);
+    } else {
+        if !same(cache[set].get()) {
+            cache[set + 1].set(cache[set].get());
+        }
+        cache[set].set(entry);
+    }
+}
+
+/// Records where `name` is in `dict` (or that it is absent) for [`cached_name`], on the second
+/// miss for the same dict. A probe that needs Python, or a dict that cannot be versioned,
+/// records nothing.
+fn record_name(rt: &mut Rt, dict: Gc<Dict>, name: Value) {
+    let address = dict.header_ptr().as_ptr().addr() as u64;
+    let set = name_set(name, address >> 4);
+    let marked = |slot: NameSlot| {
+        slot.name == name.to_bits() && slot.index == CANDIDATE && slot.epoch == address
+    };
+    // SAFETY: slow paths run on the runtime of a live `VmThread`; only its cache is read.
+    let cache = &unsafe { VmThread::from_rt(rt) }.name_cache;
+    if !(marked(cache[set].get()) || marked(cache[set + 1].get())) {
+        let mark = NameSlot {
+            name: name.to_bits(),
+            epoch: address,
+            version: 0,
+            index: CANDIDATE,
+        };
+        insert_name(rt, set, mark);
+        return;
+    }
+    let version = dict::keys_version(rt, dict);
+    if version == 0 {
+        return;
+    }
+    let index = match dict::find_fast(rt, dict, name) {
+        Some(Some(index)) => match u32::try_from(index) {
+            Ok(index) if index < CANDIDATE => index,
+            _ => return,
+        },
+        Some(None) => ABSENT,
+        None => return,
+    };
+    let entry = NameSlot {
+        name: name.to_bits(),
+        epoch: rt.heap().stats().collections,
+        version,
+        index,
+    };
+    insert_name(rt, name_set(name, u64::from(version)), entry);
+}
+
+/// `name` in `dict`, decided without Python: the name cache, else the first probe slot.
+/// `None` sends the instruction to its slow path, which records the name.
+#[inline(always)]
+#[expect(
+    clippy::option_option,
+    reason = "three outcomes: found, known absent, undecided"
+)]
+fn name_probe(vm: &VmThread, dict: Gc<Dict>, name: Value) -> Option<Option<Value>> {
+    if let Some(index) = cached_name(vm, dict, name) {
+        return Some(if index == ABSENT {
+            None
+        } else {
+            // SAFETY: the cache entry's keys version is the dict's current one.
+            Some(unsafe { dict::value_at(dict, index) })
+        });
+    }
+    dict::probe_first(&vm.rt, dict, name)
+}
+
+/// `LOAD_NAME`'s lookups when the locals, the globals and the builtins are dicts it can probe
+/// without Python (exact dicts; the globals may be a subclass, read bypassing overrides as
+/// the slow path does). `None` leaves the name to the slow path, a lazy-import placeholder
+/// included.
+///
+/// # Safety
+/// Handler-body contract: `st.base` is a namespace frame.
+#[inline(always)]
+unsafe fn load_name_fast(st: &St, name: Value) -> Option<Value> {
+    // SAFETY: `Rt` (whose first field is the thread) is the first field of the `#[repr(C)]`
+    // `VmThread` the driver runs; only shared references are made, and nothing below
+    // allocates or runs Python.
+    let vm = unsafe { &*st.th.cast::<VmThread>() };
+    // SAFETY: namespace code reserves the locals slot; the frame header is live.
+    let (locals, function) = unsafe { (frame_locals(st.base), function_at(st.base)) };
+    let locals = Gc::<Dict>::exact(locals)?;
+    let mut found = name_probe(vm, locals, name)?;
+    if found.is_none() {
+        let globals = Gc::<Dict>::downcast(function.globals())?;
+        if globals != locals {
+            found = name_probe(vm, globals, name)?;
+        }
+    }
+    if found.is_none() {
+        found = name_probe(vm, Gc::<Dict>::exact(function.builtins())?, name)?;
+    }
+    found.filter(|&value| !import::is_lazy(value))
+}
 macro_rules! namespace_delete {
     ($op:ident, $helper:ident, $name:expr) => {
         #[doc = concat!("Deletes a namespace binding for `", stringify!($op), "`.")]
@@ -198,7 +385,12 @@ namespace_delete!(DELETE_NAME, delete_name, local_name);
 pub unsafe fn LOAD_NAME(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: verified name operand.
     let name = unsafe { local_name(st, o) };
-    let value = slow!(st, o, load_name(st.th, name));
+    // SAFETY: LOAD_NAME runs only in namespace code.
+    let value = if let Some(value) = unsafe { load_name_fast(st, name) } {
+        value
+    } else {
+        slow!(st, o, load_name(st.th, name))
+    };
     // SAFETY: verified destination.
     unsafe { st.w(o.a(), value) };
     Ctl::Next
@@ -678,12 +870,38 @@ rt_path!(load_name(name: Value) rt => {
         // SAFETY: live frame header. LOAD_NAME bypasses overrides on the globals dict.
         name_fallback(rt, unsafe { function_at(rt.th.base) }, name)
     })();
+    if result.is_ok() {
+        record_load(rt, name);
+    }
     to_abi(result)
 });
 rt_path!(store_name(name: Value, value: Value) rt => {
     let result = locals_mapping(rt, "storing", name).and_then(|locals| container::setitem(rt, locals, name, value));
+    if result.is_ok()
+        // SAFETY: namespace code reserves the locals slot.
+        && let Some(locals) = Gc::<Dict>::exact(unsafe { frame_locals(rt.th.base) })
+    {
+        record_name(rt, locals, name);
+    }
     unit_to_abi(result)
 });
+/// Records the dicts [`load_name_fast`] probes for `name` after the slow path loaded it.
+fn record_load(rt: &mut Rt, name: Value) {
+    // SAFETY: namespace code reserves the locals slot; the frame header is live.
+    let (locals, function) = unsafe { (frame_locals(rt.th.base), function_at(rt.th.base)) };
+    let Some(locals) = Gc::<Dict>::exact(locals) else {
+        return;
+    };
+    record_name(rt, locals, name);
+    if let Some(globals) = Gc::<Dict>::downcast(function.globals())
+        && globals != locals
+    {
+        record_name(rt, globals, name);
+    }
+    if let Some(builtins) = Gc::<Dict>::exact(function.builtins()) {
+        record_name(rt, builtins, name);
+    }
+}
 rt_path!(delete_name(name: Value) rt => {
     let locals = match locals_mapping(rt, "deleting", name) {
         Ok(locals) => locals,

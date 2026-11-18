@@ -20,6 +20,7 @@ use crate::generator::{self, AnyGen, GenKind, GenState};
 use crate::operand::Operands;
 use crate::quicken;
 use crate::slow::{branch, generic, slow, slow_opt};
+use crate::state::VmThread;
 
 trait Form {
     // None is a side-effect-free guard miss; Some(None) is sticky exhaustion.
@@ -297,6 +298,21 @@ pub unsafe fn ITER_NEXT_NATIVE<O: Operands>(st: &mut St, o: O) -> Ctl {
     };
     // SAFETY: consume X exactly once, after the guard passed.
     let jump = unsafe { st.fetch().x_displacement() };
+    // `map` and `filter` have no row writer: an `enumerate` or `zip` step skips their test.
+    if into.is_none()
+        // SAFETY: the driver exclusively owns the running thread; only the registered-type
+        // table and the iterator's fields are read.
+        && let Some(call) = dunder::iter_call(unsafe { VmThread::from_thread(st.th) }, iterator)
+    {
+        quicken::plans::taken(Op::ITER_NEXT_NATIVE, "iter_call");
+        // The source steps natively (it runs no Python); its exhaustion ends the loop.
+        let Some(item) = slow_opt!(st, o, native_next(st.th, call.source)) else {
+            return Ctl::Next;
+        };
+        // SAFETY: the X word was fetched; `call` came from `iter_call`, and the step ran no
+        // Python (the function and its fast arity are as they were).
+        return unsafe { dunder::start_iter_call(st, o, call, item, o.a()) };
+    }
     if !O::WIDE
         && into.is_some()
         // SAFETY: X was fetched, so `st.pc` is where the displacement counts from.
@@ -435,8 +451,16 @@ unsafe extern "C" fn next_into(
     let outcome = match result {
         None => Value::FALSE,
         Some(Ok(true)) => {
-            // SAFETY: caller contract: `count` registers; stack slots need no barrier.
-            unsafe { core::ptr::copy_nonoverlapping(row.as_ptr(), targets, count) };
+            // SAFETY: caller contract: `count` registers; stack slots need no barrier. Pairs
+            // (`enumerate`, two-way `zip`, dict items) are stored without a `memcpy` call.
+            unsafe {
+                if count == 2 {
+                    targets.write(row[0]);
+                    targets.add(1).write(row[1]);
+                } else {
+                    core::ptr::copy_nonoverlapping(row.as_ptr(), targets, count);
+                }
+            }
             Value::TRUE
         }
         Some(Ok(false)) => Value::MISSING,

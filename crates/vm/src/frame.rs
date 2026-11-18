@@ -58,15 +58,22 @@
 //! is published by `slow!` before anything can allocate, so it always names the innermost
 //! frame when a collection runs; every frame push writes all four header words before it
 //! publishes the new `BASE`.
+//!
+//! **The high-water mark.** The invariant holds because nothing is written above the mark:
+//! whatever writes a slot raises the mark over it first, and whatever makes a frame current
+//! raises it to the frame's top (frame pushes, function-entry traces, the JIT's exits, links
+//! and side-trace heads, docs/contracts/gc.md "G1 and the high-water mark"). A collection
+//! lowers it only to the highest top of any frame on the stack, as a return never raises it.
 
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::{hint, slice};
+use core::{hint, ptr, slice};
 
 use abi::{
     CALLER_BASE_SLOT, CallerBase, Ctl, FRAME_HEADER_SLOTS, FUNC_SLOT, FrameInfo, FrameKind,
     FrameRet, INFO_SLOT, Ins, Kind, Op, RET_SLOT, St, Thread, Value, Wide,
 };
 use gc::{NativeFloor, Roots};
+use objects::string::Str;
 use objects::{Exc, Gc, PyResult, Rt, typeops};
 
 use crate::dispatch;
@@ -126,9 +133,10 @@ pub fn note_top(th: &mut Thread, top: *mut Value) {
 
 /// Reports the value stack's live slots to the collector and clears its dead ones.
 ///
-/// See the module docs ("The collector"). Afterwards the high-water mark is the innermost
-/// frame's top (the most its running code can write without pushing a frame, which raises
-/// the mark again): everything above it is `None`.
+/// See the module docs ("The collector"). Afterwards the high-water mark is the highest top
+/// of any frame on the stack (the innermost frame's, or a caller's above it: the most code
+/// running in any of them, after the returns down to it, can write without pushing a frame,
+/// which raises the mark again): everything above it is `None`.
 ///
 /// # Safety
 /// `th` is the collecting thread, or the saved copy of a parked thread's fields
@@ -142,6 +150,11 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>) {
     let mut at_instruction = true;
     let mut limit = high_water;
     let mut innermost_top = None;
+    // Where the innermost frame's dead slots start, and the highest top of any frame.
+    let mut dead_from = high_water;
+    let mut frames_top: *mut Value = ptr::null_mut();
+    // Frames walked so far (0: the innermost).
+    let mut depth = 0;
     loop {
         // SAFETY: `base` is the innermost frame or a caller reached through a complete header,
         // the sentinel included, and every frame has its four header words.
@@ -220,16 +233,88 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>) {
         // SAFETY: `[live_end, limit)` lies inside the value stack and belongs to no live frame.
         unsafe { clear_slots(live_end, limit) };
         // SAFETY: as above.
-        innermost_top.get_or_insert_with(|| unsafe { frame_top(base) }.max(live_end));
+        let top = unsafe { frame_top(base) };
+        if innermost_top.is_none() {
+            dead_from = live_end;
+            innermost_top = Some(top.max(live_end));
+        }
+        frames_top = frames_top.max(top);
+        // SAFETY: `base` is a frame with complete header words.
+        roots.label(|word| unsafe {
+            describe_root(word, base, function, pc, at_instruction, depth, live)
+        });
+        depth += 1;
         // The caller owns its slots up to this frame's header (and saved words).
         limit = base.wrapping_sub(FRAME_HEADER_SLOTS + saved);
         // SAFETY: as above.
         (base, pc, at_instruction) = unsafe { caller_link(base) };
     }
     if let Some(top) = innermost_top {
-        // SAFETY: caller contract.
-        unsafe { (*th).high_water = top };
+        // A return does not raise the mark, so it covers every frame's top. Between the old
+        // mark and that top lie only dead slots (the innermost frame's above its live top, a
+        // caller's above its call window) that code may have written above the old mark
+        // since: cleared, so every slot below the new mark holds a reported value or `None`.
+        let top = top.max(frames_top);
+        // SAFETY: `[max(high_water, dead_from), top)` lies inside the value stack, below a
+        // frame's top, and holds no live value.
+        unsafe {
+            clear_slots(high_water.max(dead_from), top);
+            (*th).high_water = top;
+        }
     }
+}
+
+/// The verifier's description of a root that is no live object held by the word at `word`
+/// (0: reported alone) of the frame at `base`, `depth` frames below the innermost, running
+/// `function` at `pc` with `live` live slots ([`Roots::label`]).
+///
+/// # Safety
+/// `base` is a frame with complete header words.
+unsafe fn describe_root(
+    word: usize,
+    base: *mut Value,
+    function: Gc<Function>,
+    pc: *const Ins,
+    at_instruction: bool,
+    depth: usize,
+    live: usize,
+) -> String {
+    let code = function.code();
+    let slot = match word.checked_sub(base.addr()) {
+        _ if word == 0 => "a value reported alone".to_owned(),
+        Some(bytes) => {
+            let index = bytes / size_of::<Value>();
+            let what = if index < code.nlocals() {
+                "a fixed slot"
+            } else if index < live {
+                "a temporary below the live top"
+            } else {
+                "above the live top"
+            };
+            format!("slot {index}, {what},")
+        }
+        None => format!(
+            "header or saved word BASE-{}",
+            (base.addr() - word) / size_of::<Value>()
+        ),
+    };
+    // SAFETY: caller contract.
+    let kind = FrameRet::from_value(unsafe { header(base, RET_SLOT) }).kind();
+    let name = Gc::<Str>::exact(code.qualname())
+        .map_or_else(|| "?".to_owned(), |name| format!("{}", *name));
+    let at = code.offset_of(pc).map_or_else(
+        || format!("{pc:p} (outside its code)"),
+        |offset| offset.to_string(),
+    );
+    let state = if at_instruction {
+        "executing"
+    } else {
+        "suspended in a call"
+    };
+    format!(
+        "{slot} of the {kind:?} frame of {name} {depth} below the innermost (BASE {base:p}), \
+         {state} at pc {at}, live top {live}"
+    )
 }
 
 /// How many words the frame at `base` keeps below its header (`CONT` and join-fed `GEN`).
@@ -467,6 +552,20 @@ pub const CONT_GETATTR: u16 = 11;
 /// restore ([`ContextHooks::exit`]); the result goes to `R[ret_dst]`.
 pub const CONT_CONTEXT: u16 = 12;
 
+/// Continuation id: the Python function of an exact `map` over one iterator.
+///
+/// `ITER_NEXT` calls it on the item it stepped ([`crate::dunder::start_iter_call`]); the result is
+/// the loop's item and the loop takes its back edge. A `StopIteration` leaving the frame ends
+/// the loop, as `CONT_NEXT`'s does ([`crate::unwind`]).
+pub const CONT_MAP: u16 = 13;
+
+/// Continuation id: the Python predicate of an exact `filter`.
+///
+/// `ITER_NEXT` calls it on the item it stepped, which the frame keeps in its saved word; a true result makes that item
+/// the loop's item (the back edge), a false one runs the `ITER_NEXT` again. A
+/// `StopIteration` leaving the frame ends the loop, as `CONT_NEXT`'s does.
+pub const CONT_FILTER: u16 = 14;
+
 /// `contextvars`' entry points for `Context.run` frames ([`CONT_CONTEXT`]), installed by
 /// `_contextvars` ([`VmThread::set_context_hooks`]).
 #[derive(Clone, Copy, Debug)]
@@ -491,7 +590,7 @@ pub const MAX_SAVED_SLOTS: usize = 2;
 pub const fn cont_saved_slots(flags: u16) -> usize {
     match flags & CONT_ID_MASK {
         CONT_OPERATOR | CONT_COMPARE_BRANCH | CONT_GETATTR | CONT_METHOD_ATTR => 2,
-        CONT_WITH_ENTER | CONT_TRUTH | CONT_ITER | CONT_CONTEXT => 1,
+        CONT_WITH_ENTER | CONT_TRUTH | CONT_ITER | CONT_CONTEXT | CONT_FILTER => 1,
         _ => 0,
     }
 }

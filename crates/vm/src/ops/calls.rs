@@ -213,6 +213,11 @@ enum Window {
 /// the append inline (`list::append_unwatched`), a leaf with no call.
 pub const AUX_LIST_APPEND: u32 = 1 << 10;
 
+/// `CALL_METHOD_NATIVE` `aux` flag beside the window: the descriptor is `str.join(x)`, which
+/// feeds an exact generator through the generator's driver with the JIT on
+/// ([`join_generator`]); every other descriptor skips that test.
+const AUX_STR_JOIN: u32 = 1 << 11;
+
 /// The `aux` window word of a `NO_SELF` method call site (`Window::NoSelf`).
 pub const AUX_NO_SELF: u32 = Window::NoSelf as u32;
 
@@ -530,6 +535,11 @@ fn plan_call(
             // `SelfArg` window's `nargs` counts the receiver.
             let append = if list::is_append(def, defining) && nargs == 2 {
                 AUX_LIST_APPEND
+            } else if nargs == 2
+                && def.name == "join"
+                && defining.builtin.get() == Some(BuiltinType::Str)
+            {
+                AUX_STR_JOIN
             } else {
                 0
             };
@@ -1221,37 +1231,47 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     // yield writes A and falls through, a return raises `StopIteration` at this call. A
     // running generator takes the native body (`ValueError`), a finished one raises there.
     // Under tracing or monitoring the native body runs, so `c_call`/`c_return` pair up.
-    if cache.aux == NATIVE_NEXT
-        && callee == cache.cached
-        && cache.version != quicken::POISON
-        // SAFETY: `st.th` is the running thread; only a plain field is read.
-        && !unsafe { VmThread::from_thread(st.th) }.tracing_active()
-        // SAFETY: B is the verified first argument of the one-argument window.
-        && let Some(object) = AnyGen::downcast(unsafe { st.r(o.b()) })
-        && object.kind() == GenKind::Generator
-        && matches!(object.state(), GenState::Created | GenState::Suspended)
-    {
-        quicken::plans::taken(Op::CALL_NATIVE, "next");
-        // SAFETY: the X word was fetched; the state allows a resume with `None`.
-        return unsafe { generator::resume_from_call(st, o, object, o.a()) };
+    // Each test sits in its own `aux` branch, laid out away from the bail every other plan
+    // takes (without the hint the guards were evaluated branch-free on every native call).
+    if cache.aux == NATIVE_NEXT {
+        core::hint::cold_path();
+        if callee == cache.cached
+            && cache.version != quicken::POISON
+            // SAFETY: `st.th` is the running thread; only a plain field is read.
+            && !unsafe { VmThread::from_thread(st.th) }.tracing_active()
+            // SAFETY: B is the verified first argument of the one-argument window.
+            && let Some(object) = AnyGen::downcast(unsafe { st.r(o.b()) })
+            && object.kind() == GenKind::Generator
+            && matches!(object.state(), GenState::Created | GenState::Suspended)
+        {
+            quicken::plans::taken(Op::CALL_NATIVE, "next");
+            // SAFETY: the X word was fetched; the state allows a resume with `None`.
+            return unsafe { generator::resume_from_call(st, o, object, o.a()) };
+        }
     }
     // `step()` with `step = g.__next__`: the same resume, the generator read from the
     // bound method (immutable, so the cached slot wrapper proves what the call runs).
-    let stepped = cache.aux == NATIVE_GENERATOR_NEXT
-        && cache.version != quicken::POISON
-        && Gc::<BoundMethod>::downcast(callee).is_some_and(|bound| bound.function() == cache.cached);
-    if stepped
-        // SAFETY: `st.th` is the running thread; only a plain field is read.
-        && !unsafe { VmThread::from_thread(st.th) }.tracing_active()
-        && let Some(object) = Gc::<BoundMethod>::downcast(callee)
-            .and_then(|bound| AnyGen::downcast(bound.receiver()))
-        && object.kind() == GenKind::Generator
-        && matches!(object.state(), GenState::Created | GenState::Suspended)
-    {
-        quicken::plans::taken(Op::CALL_NATIVE, "generator_next");
-        // SAFETY: the X word was fetched; the state allows a resume with `None`.
-        return unsafe { generator::resume_from_call(st, o, object, o.a()) };
-    }
+    let stepped = if cache.aux == NATIVE_GENERATOR_NEXT {
+        core::hint::cold_path();
+        let fits = cache.version != quicken::POISON
+            && Gc::<BoundMethod>::downcast(callee)
+                .is_some_and(|bound| bound.function() == cache.cached);
+        if fits
+            // SAFETY: `st.th` is the running thread; only a plain field is read.
+            && !unsafe { VmThread::from_thread(st.th) }.tracing_active()
+            && let Some(object) = Gc::<BoundMethod>::downcast(callee)
+                .and_then(|bound| AnyGen::downcast(bound.receiver()))
+            && object.kind() == GenKind::Generator
+            && matches!(object.state(), GenState::Created | GenState::Suspended)
+        {
+            quicken::plans::taken(Op::CALL_NATIVE, "generator_next");
+            // SAFETY: the X word was fetched; the state allows a resume with `None`.
+            return unsafe { generator::resume_from_call(st, o, object, o.a()) };
+        }
+        fits
+    } else {
+        false
+    };
     generic!(st, o);
     if stepped {
         // A running or finished generator, another receiver, or tracing: the generic call
@@ -1478,8 +1498,10 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
                 unsafe { st.w(o.a(), Value::NONE) };
                 return Ctl::Next;
             }
-            // SAFETY: the verified method window and X word are as in CALL_METHOD.
-            if let Some(result) = unsafe { join_generator(st, o, callee) } {
+            if cache.aux & AUX_STR_JOIN != 0
+                // SAFETY: the verified method window and X word are as in CALL_METHOD.
+                && let Some(result) = unsafe { join_generator(st, o, callee) }
+            {
                 return result;
             }
             // A NO_SELF window's arguments start after the empty receiver slot.

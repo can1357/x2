@@ -136,11 +136,11 @@ impl DictKey {
 }
 
 impl Form for DictKey {
-    /// The first probe slot only (`dict::probe_first`); a collision, a deleted slot or an
+    /// The first probe slot only (`dict::probe_first_str`); a collision, a deleted slot or an
     /// absent key leaves the decision to [`DictKey::fallback`] and the generic protocol.
     #[inline(always)]
     fn get(rt: &Rt, object: Value, key: Value) -> Option<Value> {
-        dict::probe_first(rt, Gc::<Dict>::exact(object)?, key).flatten()
+        dict::probe_first_str(rt, Self::receiver(rt, object, Slot::GetItem)?, key).flatten()
     }
 
     #[inline(always)]

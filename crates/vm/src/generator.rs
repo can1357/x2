@@ -2015,8 +2015,16 @@ unsafe fn deliver_join(st: &mut St, info: FrameInfo, completion: Completion) -> 
         let separator = Gc::<Str>::exact(caller.add(b).read()).expect("join's exact str");
         let list = Gc::<List>::exact(parts).expect("join's private list");
         // Neither the separator nor the parts list can run Python during the final join.
+        // The popped frame's saved slots no longer report the list, and only its items'
+        // storage stays in native locals while the result is allocated: root it, and the
+        // separator (rule G1).
         let rt = &mut VmThread::from_thread(st.th).rt;
-        match string::join_parts(rt, separator, list::items_slice(&list)) {
+        let joined = rooted(rt, 2, |rt, slots| {
+            slots[0] = parts;
+            slots[1] = separator.value(rt);
+            string::join_parts(rt, separator, list::items_slice(&list))
+        });
+        match joined {
             Ok(result) => {
                 caller.add(info.ret_dst()).write(result);
                 st.pc = resume;
@@ -2646,12 +2654,21 @@ unsafe fn end_task_step(
     };
     // SAFETY: `st.th` is the running thread, published at the call.
     let vm = unsafe { VmThread::from_thread(st.th) };
-    let finished = match vm.task_step_hooks() {
-        Some(hooks) => (hooks.finish)(vm, previous, end),
-        None => Err(vm
-            .rt
-            .raise(Exc::SystemError, "x2: task step without asyncio hooks")),
-    };
+    // The caller is now the innermost frame at its `CALL_EX`, whose header words (the saved
+    // context's register among them) a collection clears: the context stays rooted here
+    // while the hook may allocate (rule G1).
+    let finished = rooted(vm, 2, |vm, slots| {
+        slots[0] = previous;
+        if let StepEnd::Yielded(value) | StepEnd::Returned(value) = end {
+            slots[1] = value;
+        }
+        match vm.task_step_hooks() {
+            Some(hooks) => (hooks.finish)(vm, previous, end),
+            None => Err(vm
+                .rt
+                .raise(Exc::SystemError, "x2: task step without asyncio hooks")),
+        }
+    });
     if finished.is_err() {
         return Ctl::Raise;
     }

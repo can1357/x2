@@ -1,0 +1,8 @@
+x2-expect 1
+source 59d4803e888b790924d5b9961dbc91bcc91cef785455355dbbc6a1dd4c2a22b1
+exit 0
+exception -
+stdout 269
+default 1  ["captured:['Traceback (most recent call last):']"]
+missing 1  ['captured:[\'sys.excepthook is missing\', "KeyError: \'boom\'"]']
+failing 1  ['captured:[\'Error in sys.excepthook:\', \'ValueError: hook broke\', \'  File "<string>", line 13, in <module>\']']

@@ -119,6 +119,9 @@ impl Thread {
     /// [`Self::poll`] bit: another thread has waited a switch interval for the GIL; the
     /// holder hands it over at this safepoint (docs/design/threads.md §4.3).
     pub const POLL_GIL: u32 = 1 << 5;
+    /// [`Self::poll`] bit: `sys.remote_exec` posted a script for the main thread, which runs
+    /// it at its next eval-breaker check (ADR 0122); blocking calls are not interrupted.
+    pub const POLL_REMOTE: u32 = 1 << 6;
     /// CPython's default recursion limit.
     pub const DEFAULT_RECURSION_LIMIT: u32 = 1000;
 

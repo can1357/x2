@@ -200,7 +200,7 @@ fn raise_word(rt: &mut Rt, exc: Exc, message: fmt::Arguments<'_>) -> u64 {
 pub unsafe extern "C" fn service_poll(th: *mut Thread) -> u64 {
     // SAFETY: caller contract; nothing else borrows the interpreter state during the call.
     let vm = unsafe { VmThread::from_thread(th) };
-    unit_to_abi(vm.service_poll())
+    unit_to_abi(vm.service_eval_breaker())
 }
 
 /// CPython's message for exceeding the recursion limit.

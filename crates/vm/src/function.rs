@@ -357,7 +357,9 @@ pub fn new(
     function.module.set(rt, function, module);
     function.annotate.set_immediate(Value::NONE);
     function.annotations.set_immediate(Value::UNBOUND);
-    function.type_params.set(rt, function, rt.consts.empty_tuple);
+    function
+        .type_params
+        .set(rt, function, rt.consts.empty_tuple);
     notify(vm, FunctionEvent::Create, function, Value::UNBOUND);
     Ok(function)
 }

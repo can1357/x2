@@ -388,8 +388,8 @@ function that both define.
 
 - Modules only x2 defines natively: `_x2` (its functions keep their own docstrings)
 - Functions only in x2: none
-- Functions only in CPython: `faulthandler._fatal_error_c_thread`, `faulthandler._stack_overflow`,
-  `sys.remote_exec`
+- Functions only in CPython: `faulthandler._fatal_error_c_thread`, `faulthandler._stack_overflow`
+  (`sys.remote_exec` exists since ADR 0122)
 
 Recorded deviation: `_io.open` (also `builtins.open`) is bound to the `builtins` module in x2
 and to `_io` in CPython, so its `__self__` and `__module__` differ; its docstring and text

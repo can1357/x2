@@ -463,6 +463,36 @@ fn method_loads_without_a_call_bind_and_respect_shadowing() {
     }
 }
 
+#[test]
+fn polymorphic_attribute_stores_cover_inline_values_and_slots_and_respect_descriptors() {
+    for (driver, reenter) in MODES {
+        for mode in QUICKEN {
+            let mut vm = interpreter(driver, reenter, mode);
+            let globals = namespace(&mut vm);
+            run(
+                &mut vm,
+                globals,
+                "class A:\n    pass\nclass B(A):\n    pass\nclass S:\n    __slots__ = ('mark', 'other')\ndef set(o, v):\n    o.mark = v\nobjs = [A(), B(), S()]\nfor i in range(60):\n    for o in objs:\n        set(o, i)\nmarks = [o.mark for o in objs]\nlog = []\nclass D:\n    def __get__(self, o, t):\n        return 'd'\n    def __set__(self, o, v):\n        log.append(v)\nclass P(A):\n    mark = D()\np = P()\nset(p, 7)\nset(objs[1], 8)\nB.mark = D()\nset(objs[1], 9)\nafter = [objs[0].mark, objs[1].mark, objs[2].mark, p.mark, log]\n",
+            )
+            .expect("program");
+            assert_eq!(shown(&mut vm, globals, "marks"), "[59, 59, 59]");
+            assert_eq!(
+                shown(&mut vm, globals, "after"),
+                "[59, 'd', 59, 'd', [7, 9]]"
+            );
+            if quickens(&vm) {
+                assert!(has_form(
+                    &mut vm,
+                    globals,
+                    "set",
+                    Op::STORE_ATTR,
+                    Op::STORE_ATTR_POLY
+                ));
+            }
+        }
+    }
+}
+
 const APPENDS: &str = "\
 def appends(n):
     out = []

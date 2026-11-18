@@ -1,0 +1,6 @@
+x2-expect 1
+source cd43b647478be72bcbff5215d7401da2c4cf71034824076b5712a6a730aaa1cb
+exit 0
+exception -
+stdout 56
+0 ['(3, 0)', '(3, 0)', '(0, 0)', '(0, 0)', '(0, 0)'] ''

@@ -564,6 +564,7 @@ Layout column: format, roles of A,B,C or A,D, then `+ x_role` for the X word, th
 | `dd` | `GET_ITEM_DICT` | `ABC(W, R, R) + I_ITEM => GET_ITEM` | Quickened `GET_ITEM`: exact dict, or a subclass instance with dict's `__getitem__`, with guarded key. |
 | `de` | `STORE_ATTR_DICT` | `ABC(R, R, I_ATTR) => STORE_ATTR` | Quickened `STORE_ATTR`: guarded store into the instance's inline values. |
 | `df` | `LOAD_ATTR_MODULE` | `ABC(W, R, I_ATTR) => LOAD_ATTR` | Quickened `LOAD_ATTR`: module attribute; namespace keys-version guard and cached entry index. |
+| `af` | `STORE_ATTR_POLY` | `ABC(R, R, I_ATTR) => STORE_ATTR` | Quickened `STORE_ATTR`: 2–4-way polymorphic cache keyed by the receiver's type version, each entry an inline-value or slot-field store (in the arithmetic block's last spare byte: be–df is full). |
 
 ### 5.4 Consuming `for_each_op!`
 

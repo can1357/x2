@@ -58,7 +58,8 @@ handler and slow path receives is also a `*mut Rt` and a `*mut VmThread`. A slow
 | `vm.set_dispatch(&mut self, table: &[Entry; 256])` | Replaces the threaded dispatch table (D6). |
 | `vm.refresh_dispatch()` (crate), `vm.set_tracing(on)` (crate) | Install the table and `match` key the thread's modes ask for: tracing, recording, then the configured mode ([jit.md](jit.md) §3). |
 | `vm.hot_trips(&self) -> (u64, u64)`, `vm.set_record_file(&mut self, path: &str) -> PyResult<()>`, `vm.take_recording(&mut self) -> String` | Hot-counter trips `(loop, entry)`; the `--record=FILE` output (created at once, `OSError` on failure); the `Record::Buffer` text so far ([jit.md](jit.md) §2, §5). |
-| `vm.load_code(&mut self, unit: &CodeUnit) -> PyResult<Gc<Code>>` | §11.1. |
+| `vm.load_code(&mut self, unit: &CodeUnit) -> PyResult<Gc<Code>>` | §11.1 (encodes the unit as a cache blob, then `load_blob`). |
+| `vm.load_blob(&mut self, blob: &compiler::cache::Blob) -> PyResult<Gc<Code>>` | §11.1: code objects built straight from an indexed cache blob (`code::load_blob`): one str per blob string, tables copied from its records. |
 | `vm.install_methods(&mut self, builtin: BuiltinType, methods: &'static [MethodDef]) -> PyResult<()>` | Adds entries to a builtin type's namespace (via `descr::from_method_def`) and refreshes its slots and version. How packages give `function`, `code`, `cell`, `module`, `generator`, … their Python-visible attributes. |
 | `vm.builtins()` / `vm.set_builtins(dict: Value)` | The interpreter's `builtins` dict (`None` until G installs it). |
 | `vm.modules()` / `vm.set_modules(dict: Value)` | `sys.modules` (`None` until G installs it). |
@@ -224,7 +225,7 @@ friends, `LOAD_LOCALS`, `locals()`, frame objects, the binder, `run_with_locals`
 | `GEN`, resumed from Rust | `generator::resume_native` | the resumer's published `th.pc`; `info.flags` has `frame::INFO_NATIVE_RESUMER` | yield/return → `Ctl::Exit(value)` |
 | `GEN`, resumed by `SEND` | `generator::resume_from_send` | after `SEND`'s X word | yield → after `SEND`; return → `SEND`'s jump target |
 | `GEN`, resumed by `SEND` for an `async_generator_asend` | `generator::resume_from_asend`; `info.flags` has `INFO_ASEND_RESUMER` (ADR 0091) | after `SEND`'s X word | delegated yield → after `SEND`; plain yield → `SEND`'s jump target (step completed); return → `StopAsyncIteration` at the `SEND` |
-| `CONT` | `frame::enter_cont_init` (class calls), `frame::enter_py_above(.., Discard)`, `frame::enter_cont` (module `dunder`); §3.1 | after the instruction (its X word included) | `RETURN` → the continuation its `info.flags` id names, same driver; unwinder → caller like `PY` (`CONT_NEXT` absorbs `StopIteration`) |
+| `CONT` | `frame::enter_cont_init` (class calls), `frame::enter_py_above(.., Discard)`, `frame::enter_cont` (module `dunder`); §3.1 | after the instruction (its X word included) | `RETURN` → the continuation its `info.flags` id names, same driver; unwinder → caller like `PY` (`CONT_NEXT`, `CONT_MAP`, `CONT_FILTER` absorb `StopIteration`) |
 
 **Frame tops (F1).** `frame::frame_top(base) = base + max(framesize, info.nargs)` (the sentinel
 bottom frame, which has no function, has top = base). Rust frames are pushed at
@@ -325,6 +326,7 @@ at the instruction (`th.pc = ret - 1`) and runs the kind's post-step (`dunder::r
 | `start_unary(.., UnaryOp, value, dst)` | `NEG`, `POS`, `INVERT` | `PY` | the result |
 | `start_iter(.., iterable, dst)` | `GET_ITER` | `CONT_ITER` (7) | `iter_result` → `R[dst]` |
 | `start_next(.., iterator, dst)` | `ITER_NEXT` | `CONT_NEXT` (8) | item → `R[dst]`, back edge (X); `StopIteration` → loop exit (unwinder) |
+| `iter_call(vm, iterator)` + `start_iter_call(.., call, item, dst)` | `ITER_NEXT_NATIVE` of an exact `map` over one iterator or an exact `filter`, whose function is an exact Python function of fast arity 1, over an exact list/tuple iterator or a range/dict/set iterator (stepped natively first; its end exits the loop) | `CONT_MAP` (13); `CONT_FILTER` (14), saves the item | map: result → `R[dst]`; filter: a true result (`number::truthy`) → the saved item to `R[dst]`, a false one runs the `ITER_NEXT` again; both take the back edge counting the loop's hot counter; `StopIteration` → loop exit (unwinder, and from the truth test) |
 | `start_getattr(.., object, name, dst, method)` | `LOAD_ATTR`, `LOAD_METHOD` | pre-step `attribute::getattribute_opt` (slow path); on a miss `__getattr__` as `CONT_GETATTR` (11, `LOAD_ATTR`) or `CONT_METHOD_ATTR` (10, writes `NO_SELF` to `R[dst+2]`), both saving `object, name`; an `AttributeError` leaving the frame gets them as `name`/`obj` (`set_attribute_error_context`) | the value |
 | `start_setattr(.., object, name, Option<value>)` | `STORE_ATTR`, `DELETE_ATTR` | `CONT_DISCARD` | dropped |
 | `start_with_enter(.., manager, dst)` | `WITH_ENTER` | binds `__exit__` (slow path), `CONT_WITH_ENTER` (9), saves the exit | `R[dst] = exit`, `R[dst+1] = result` |
@@ -677,7 +679,7 @@ impl Operands, exception: Value) -> Ctl` (`RERAISE` returns it). Per frame, from
 2. **Look up** `code.handler_at(pc)` (binary search). Hit: `R[exc_dst] = exception`, clear the
    pending state and `last_annotated`, continue at `target`.
 3. **Pop** (`pop_depth`): `PY` and `CONT` → caller at faulting PC `ret - 1` (no continuation
-   runs, except that a `StopIteration` leaving a `CONT_NEXT` frame is cleared and the caller
+   runs, except that a `StopIteration` leaving a `CONT_NEXT`, `CONT_MAP` or `CONT_FILTER` frame is cleared and the caller
    continues after its `ITER_NEXT`, the loop's exit); `ENTRY` → `Exit(ERR)`; `GEN`
    → finish the generator (PEP 479: `StopIteration`, or `StopAsyncIteration` in an async
    generator, becomes `RuntimeError: <noun> raised StopIteration` with cause and context set),
@@ -724,7 +726,7 @@ allocation (its tables are views into them, each kept as a `u32` byte offset int
 and a `u32` length; the blocks and `words` are the direct pointers, and the K block starts the block):
 
 - **The block** (`build_block`, at load): the **K block** (`KBlockHeader` then the
-  constants; `KBASE = K[0]`), `canon` (canonical words, immutable), `words` (execution copy;
+  constants; `KBASE = K[0]`), `words` (execution copy;
   quickening rewrites opcode bytes), the position runs (eight bytes each, `pc: u16`, line
   relative to `co_firstlineno`, end-line delta and both columns in a byte, when every run of
   the code fits, which is 99.7% of the stdlib's code objects; the 20-byte `PositionEntry`
@@ -737,6 +739,12 @@ and a `u32` length; the blocks and `words` are the direct pointers, and the K bl
   `item_site_count()`, with `attr_site_count()` … `iter_site_count()`.
 - **The cache arrays** (`attr_sites()` … `iter_sites()`), created cold on the code's first
   execution (`materialise`); empty before, with the K block header's cache pointers null.
+  The same block ends with `canon` (the canonical words, immutable): `materialise` copies
+  them from the execution copy, which equals them until the first run but for its entry
+  byte; `canon()` on code that never ran allocates the block with only them (uncounted
+  until `materialise` completes it). Code that never runs keeps one instruction copy
+  (−0.43 MB after `import asyncio`, where about 700 of 3,790 code objects run); no reader
+  is on a dispatch path.
 
 **Shared strings.** `load` interns `co_name` (an identifier, as CPython does), reuses it as
 `co_qualname` when the two are equal, and gives a nested code unit compiled from the same
@@ -1189,8 +1197,8 @@ fullwidth 2, combining and format characters 0, ANSI escapes 0); a `SyntaxError`
 spaces (tabs are no longer kept).
 
 Code cache (ADR 0033): `source::compile_module(vm, path, filename, &Options) ->
-PyResult<CodeUnit>` compiles every module the importer loads from a source file through
-`compiler::cache::{encode, decode, magic}` blobs stored in `.pyc` files named as `importlib.util.cache_from_source` names them (`__pycache__/<stem>.x2-315.pyc`, ADR 0033),
+PyResult<compiler::cache::Blob>` compiles every module the importer loads from a source file through
+`compiler::cache::{encode, decode, Blob, magic}` blobs (loaded with `vm.load_blob`) stored in `.pyc` files named as `importlib.util.cache_from_source` names them (`__pycache__/<stem>.x2-315.pyc`, ADR 0033),
 under `sys.pycache_prefix`, or in the per-user cache (`$XDG_CACHE_HOME/x2/code`,
 `~/Library/Caches/x2/code`, `~/.cache/x2/code`, one subdirectory per bytecode format magic;
 always for the standard library); keyed by
@@ -1200,6 +1208,23 @@ options; entries carry a checksum and only units that pass `compiler::verify` ar
 `PYTHONDONTWRITEBYTECODE`; embedded interpreters keep `True`), except standard-library entries
 in the per-user cache, written regardless; `X2_CODE_CACHE=0` disables
 it; `source::code_cache_stats(vm) -> CodeCacheStats { hits, misses, writes }`.
+
+Blob format 3 (`compiler::cache`, `FORMAT_VERSION = 3`, Nov 18): `b"X2CO"`, the 64-bit magic,
+a string table (count; one kind byte per string: `0` ASCII, `1` UTF-8, `2` generalised UTF-8
+with a lone surrogate, bit `0x80` interned by the runtime: names and identifier-like
+constants; `u32` end offsets; the bytes), then the root unit: string indices of `co_name`,
+`co_qualname` and `co_filename`; seven `u32` scalars; `u32`-counted tables of fixed-size
+little-endian records (code words, names as string indices, slot names, cells of 9 bytes,
+attribute and global site names, call-site keyword-name constants with `NO_INDEX` =
+`u32::MAX` for none, the item-site count, iterator kinds, exception entries of 16 bytes,
+positions of 20 bytes, loop headers, the docstring constant, live tops as `u16`); the child
+count; the constants (tag byte and payload; a str constant is a string index); the children.
+`Blob::new(bytes)` is the strict parse (every count against the bytes left, nesting at most
+256, strings valid for their kind, every string, earlier-constant, name, child, keyword-name
+and docstring index in range, no trailing bytes) and indexes each unit without copying;
+`UnitView` and `ConstView` read the tables in place (`Records<'_, T, N>`). `code::load_blob`
+builds a unit's code objects from that view: each table string becomes one str (interned when
+flagged), shared by every unit of the blob; `code::load(unit)` encodes and loads the same way.
 
 Frozen-module precedence: on the untouched meta path the modules CPython freezes load from
 the standard library before `sys.path` is searched, so a `site.py` or `os.py` beside a script
@@ -1244,6 +1269,29 @@ the `atexit` callbacks). Every entry remembers its root main interpreter; `list`
   `ImportError: module X does not support loading in subinterpreters` for `_curses`,
   `_curses_panel`, `_suggestions`, `_tkinter`, `_tracemalloc`, `readline` when the
   subinterpreter checks extensions, and for `faulthandler` when it also has its own GIL.
+- `subinterpreters(main)`: the family's subinterpreters, newest first, as (address, GIL);
+  an address is read only under that GIL taken through `Gil::inspect` (ADR 0122).
+
+### 14.3 Remote debugging (`remote`, `gil::Gil::inspect`, ADR 0122)
+
+- `Gil::inspect(f)`: takes the GIL without a thread state (asking the holder to drop it at its
+  next safe point at once), runs `f(holder)` (the state address that held it, 0 for none) and
+  releases it; `None` once the interpreter finalizes. The joined C API lock is not taken.
+- `remote::threads(vm)` (unsafe: GIL held as inspector): every registered thread newest first,
+  reading the active slot for the last holder and the saved slots for parked threads;
+  `ThreadView::frames()` walks `FUNC_SLOT`/caller links without allocating.
+  `write_interpreter`, `write_await_chain`, `write_frames_until` encode `_remote_debugging`'s
+  records into a `remote::Writer` (string table + body; `Reader` decodes); CPython's walk
+  limits (1536 frames, "Too many … (possible infinite loop)") and name truncation apply.
+- `remote::post_script(path, poll)` (any thread) stores a `sys.remote_exec` path and raises
+  `Thread::POLL_REMOTE`; `VmThread::service_eval_breaker` (the eval-breaker sites: `hot::service`,
+  `slow::service_poll`, back edges in `dunder`, JIT exits) runs `remote::run_pending_script` on
+  the main interpreter's main thread (audit `cpython.remote_debugger_script`, `io.open_code`,
+  `exec` in a fresh dict; failures unraisable). `VmThread::service_poll`, which natives call
+  as `PyErr_CheckSignals`, leaves the bit set; blocking waits are not interrupted (CPython).
+- `ThreadState::native_id()`; `VmThread::gc_frame()`: the frame that started the running
+  collector-queue service (the `<GC>` frame); `coro::adapter_target` (asend/athrow → async
+  generator).
 
 ## 15. Work packages
 
@@ -1468,7 +1516,8 @@ Provides: `pub fn template::install(vm: &mut VmThread) -> PyResult<()>`: the `Te
   objects allocated minus collected), `_clear_internal_caches`/`_clear_type_cache` (no-ops; the
   latter warns), `_current_frames`/`_current_exceptions` (the one thread), `_debugmallocstats`
   (prints nothing), `_dump_tracelets` (an empty graph), `sys._jit`, `getdlopenflags`/
-  `setdlopenflags` (`capi::dynload`); `remote_exec` is absent (ADR 0047);
+  `setdlopenflags` (`capi::dynload`); `remote_exec`/`is_remote_debug_enabled` over the
+  remote-debugging channel (ADR 0122, `vm::remote`);
 - installs the intrinsics (`PrintExpr`; Phase 4: the PEP 695 ones through a native `_typing`
   module) and common constants `all`, `any`; calls `class::install`, `callables::install`,
   `modules::install`, `coro::install`, `template::install`;

@@ -323,12 +323,14 @@ unsafe fn membership(st: &St, item: Value, container: Value) -> Option<bool> {
 
 #[inline(always)]
 unsafe fn branch_compare<const CONSTANT: bool>(st: &mut St, o: impl Operands) -> Ctl {
-    // SAFETY: A and B are verified operands; the X word exists and is fetched before jumping.
-    let (x, y, jump) = unsafe {
+    // SAFETY: A and B are verified operands; the X word exists. It is stepped over here and
+    // read only on the taken side, so the displacement is not live across the leaf probes
+    // (a spill on the int path otherwise).
+    let (x, y) = unsafe {
+        let _ = st.fetch();
         (
             st.r(o.a()),
             if CONSTANT { st.k(o.b()) } else { st.r(o.b()) },
-            st.fetch().x_displacement(),
         )
     };
     // SAFETY: the verifier checked C is a comparison-flags byte.
@@ -340,27 +342,31 @@ unsafe fn branch_compare<const CONSTANT: bool>(st: &mut St, o: impl Operands) ->
         && let Some(outcome) = ordering(x, y)
     {
         flags.taken(outcome)
-    } else if op.is_ordering()
-        // SAFETY: handler-body contract.
-        && let Some(holds) = unsafe { quick_equality(st, op, x, y) }
-    {
-        flags.branches_on(holds)
-    } else if !op.is_ordering()
-        // SAFETY: handler-body contract.
-        && let Some(found) = unsafe { quick_membership(st, x, y) }
-    {
-        flags.branches_on(found ^ (op == CmpOp::NotIn))
     } else {
-        // Everything below calls out (D8): the fast variant is the leaf above, so a loop
-        // condition costs no stack frame.
-        generic!(st, o);
-        let probed = if op == CmpOp::In || op == CmpOp::NotIn {
+        // Off the identity and immediate-number paths: cold, so that the leaf probes' register
+        // pressure spills here rather than on a loop condition's int compare (count_loop).
+        core::hint::cold_path();
+        let quick = if op.is_ordering() {
             // SAFETY: handler-body contract.
-            unsafe { membership(st, x, y) }.map(|found| found ^ (op == CmpOp::NotIn))
-        } else if op.is_ordering() {
-            string_equality(op, x, y).or_else(|| int_order(op, x, y))
+            unsafe { quick_equality(st, op, x, y) }
         } else {
-            None
+            // SAFETY: handler-body contract.
+            unsafe { quick_membership(st, x, y) }.map(|found| found ^ (op == CmpOp::NotIn))
+        };
+        let probed = if quick.is_some() {
+            quick
+        } else {
+            // Everything below calls out (D8): the fast variant is the leaf above, so a loop
+            // condition costs no stack frame.
+            generic!(st, o);
+            if op == CmpOp::In || op == CmpOp::NotIn {
+                // SAFETY: handler-body contract.
+                unsafe { membership(st, x, y) }.map(|found| found ^ (op == CmpOp::NotIn))
+            } else if op.is_ordering() {
+                string_equality(op, x, y).or_else(|| int_order(op, x, y))
+            } else {
+                None
+            }
         };
         if let Some(outcome) = probed {
             flags.branches_on(outcome)
@@ -375,6 +381,8 @@ unsafe fn branch_compare<const CONSTANT: bool>(st: &mut St, o: impl Operands) ->
         }
     };
     if taken {
+        // SAFETY: `pc` is one word past the X word stepped over above; no path moves it.
+        let jump = unsafe { (*st.pc.sub(1)).x_displacement() };
         branch!(st, o, jump);
     }
     Ctl::Next

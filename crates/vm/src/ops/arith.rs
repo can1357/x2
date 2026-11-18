@@ -136,6 +136,15 @@ fn fast(op: BinOp, x: Value, y: Value) -> Option<Value> {
                     quotient -= 1;
                     remainder += b;
                 }
+                if op == BinOp::Mod {
+                    // SAFETY: |remainder| < |b| and `b` is an immediate int, so the remainder
+                    // is one too: `Value::int` needs no range test (only `//` can overflow).
+                    unsafe {
+                        core::hint::assert_unchecked(
+                            (Value::INT_MIN..=Value::INT_MAX).contains(&remainder),
+                        );
+                    }
+                }
                 Value::int(if op == BinOp::Mod {
                     remainder
                 } else {
