@@ -302,7 +302,8 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | | `LOAD_ATTR STORE_ATTR DELETE_ATTR LOAD_METHOD LOAD_SUPER_ATTR LOAD_SUPER_METHOD` (canonical) | G |
 | items | `GET_ITEM_LIST_INT GET_ITEM_TUPLE_INT` | P13: kind guards (`UNBOX list/tuple`, `UNBOX int`), `CONV int→i64`, negative index fix-up (`ADD len` under a sign guard), `FLOAD list.len`/`tuple.len`, `ABC`, `FLOAD list.items` / `FREF tuple.item0`, `AREF`, `ALOAD` (val, or typed+guarded when the consumer needs a type) |
 | | `SET_ITEM_LIST_INT` | as above + `ASTORE` + `ABAR list index` when the value may be a heap reference |
-| | `GET_ITEM_DICT SET_ITEM_DICT GET_ITEM_STR_INT` | P14: helper calls (`CALLL`/`CALLS`/`CALLA` + `ERRCHK`); P13: G |
+| | `GET_ITEM_DICT SET_ITEM_DICT` | P14: helper calls (`CALLL`/`CALLS`/`CALLA` + `ERRCHK`); P13: G |
+| | `GET_ITEM_STR_INT` | Exact inline width-1 str: normalize the index, guard bounds and storage, `XLOAD u8` from `str.data`, then load the shared Latin-1 str by code unit; otherwise `str_item` with a `MISSING` exit |
 | | `GET_ITEM SET_ITEM DEL_ITEM GET_ITEM_K SET_ITEM_K` (canonical) | G |
 | unary | `POS NEG INVERT NOT BOOL` | int/flt: `NEG` (int `M`), `BNOT`; `NOT`/`BOOL` of known kinds fold to the branch-specialised constant after a truth guard; else G (P13) |
 | compares | `CMP_EQ CMP_NE CMP_LT CMP_LE CMP_GT CMP_GE` | int/flt (mixed via `CONV int→flt`): guard in the observed outcome, result `KPRI true/false` (P13); `None` equality as below; otherwise G |
@@ -1157,10 +1158,16 @@ exhaustion guards and the source release and fall through (`Pending::IterEnd`). 
 recorder neither inlines nor treats as leaves: builtin functions through `CALLG`; any other
 callee (classes, bound methods, callable instances, functions the binder must handle,
 `CALL_KW`) as one opaque `call_python`/`call_python_args` at depth 0 (inside an inlined frame the
-core rolls back to the depth-0 call). Also `str` items (`str_item`), `len`/`ord` of strs
-(`ord` of a typed one-character width-1 str inline: guards `str.length == 1` and
-`str.state & 6 == 0`, `FLOAD str.data`, guarded `CONV i64→int`),
-`str.join` (`str_join`), `str % args` (`str_mod`), `BUILD_TUPLE` (guarded `NEWTUPLE` +
+core rolls back to the depth-0 call). Exact inline width-1 `str` indexing by an immediate int
+normalizes negative indices and guards the bounds and storage layout before loading the code unit.
+The unit indexes the runtime's rooted Latin-1 cache, preserving the identity of the indexed
+character. `ord` on a direct cache load uses that unit instead of reading the character again.
+Other exact `str`/immediate-int cases use `str_item` with a `MISSING` exit (`IndexError` or
+allocation in the interpreter). Also `len`/`ord` of strs (`ord` of a typed one-character
+width-1 str inline: guards `str.length == 1` and `str.state & 6 == 0`, `FLOAD str.data`,
+guarded `CONV i64→int`),
+`str.join` (`str_join`), `str % args` (constant positional template via `str_plan` and
+guarded exact argument refs; otherwise `str_mod` or `CALLG`), `BUILD_TUPLE` (guarded `NEWTUPLE` +
 `ASTORE`s), and `STORE_ATTR_DICT` appends (guard `used == index < limit` on `hdr.aux`, `ISTORE`,
 then `FSTORE hdr.aux` with `used + 1`, `OBAR`). Class calls `Cls(args)` on the interpreter's Python-`__init__`
 plan (metatype `type`, `Instance` family, `object.__new__`, not abstract): callee identity,

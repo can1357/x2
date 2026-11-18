@@ -117,6 +117,17 @@ pub fn compact_spec(value: Value, spec: Gc<Str>, conversion: u32) -> Option<u64>
     encode(&scanned.ok()?, class, conversion)
 }
 
+/// Encodes an already parsed percent spec for an exact argument kind.
+pub(super) fn percent_word(spec: &Spec, kind: Kind) -> Option<u64> {
+    let class = match kind {
+        Kind::Str => CLASS_STR,
+        Kind::Int | Kind::BigInt => CLASS_INT,
+        Kind::Float => CLASS_FLOAT,
+        _ => return None,
+    };
+    encode(spec, class, 0)
+}
+
 /// The word of `spec`, checked against a value of `class`; `None` when formatting would
 /// reject it or a field does not fit.
 fn encode(spec: &Spec, class: u64, conversion: u32) -> Option<u64> {

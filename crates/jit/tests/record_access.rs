@@ -1618,14 +1618,26 @@ fn refused_calls_classes_generators_and_strings_record_as_specified() {
         "a generator step never runs as a nested activation"
     );
     let traces = fixture.traces("strings", 100, int(529_034_375));
-    assert_lowered(
-        "strings",
-        &traces,
-        &[
-            "call:69", "call:61", "call:62", "call:33", "call:29", "str.data",
-        ],
+    assert_lowered("strings", &traces, &["call:69", "call:61", "call:62", "str.data"]);
+    // The f-string and the only `%` expression each use STR_PLAN, not STR_MOD.
+    assert!(
+        traces.iter().any(|text| {
+            !text.contains("CALLG")
+                && !text.split_whitespace().any(|word| word == "call:33")
+                && text.split_whitespace().filter(|&word| word == "call:69").count() >= 2
+        }),
+        "strings: expected both format plans without CALLG or STR_MOD:\n{}",
+        traces.join("\n")
     );
-    // `ord` of a one-character width-1 str is IR (`str.length`/`str.state`/`str.data`).
+    // All four indexed strings in this fixture use inline Latin-1 storage.
+    assert!(
+        traces
+            .iter()
+            .all(|text| !text.split_whitespace().any(|word| word == "call:29")),
+        "strings: Latin-1 indexing through its helper:\n{}",
+        traces.join("\n")
+    );
+    // `ord` uses the loaded code unit directly.
     assert!(
         traces
             .iter()

@@ -1979,6 +1979,9 @@ fn emit_leaf(
         }
         Leaf::Ord => {
             let x = rec.get(first)?;
+            if let Some(unit) = access::cached_latin1_unit(rec, x) {
+                return access::narrow(rec, unit);
+            }
             let narrow =
                 Gc::<Str>::exact(values[0]).is_some_and(|text| string::unit_width(text) == 1);
             if narrow && rec.ir().ty(x).base() == IrType::STR {

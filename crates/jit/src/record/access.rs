@@ -1346,9 +1346,72 @@ fn key_operand(rec: &mut Recorder, insn: &Insn, key: Value, constant: bool) -> R
     }
 }
 
+/// Load the cached one-character string for an in-range index into an inline Latin-1 str.
+fn latin1_str_item(rec: &mut Recorder, receiver: IrRef, key: Key) -> RecResult<IrRef> {
+    let len = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::StrLength as u16)?;
+    let (raw, negative) = match key {
+        Key::Const(key) => (ki64(rec, key)?, key < 0),
+        Key::Slot { key, negative } => {
+            let mode = conv_mode(IrType::INT, IrType::I64);
+            let raw = rec.emit(IrOp::CONV, IrType::I64, key.0, mode)?;
+            let zero = ki64(rec, 0)?;
+            rec.guard(if negative { IrOp::LT } else { IrOp::GE }, raw, zero)?;
+            (raw, negative)
+        }
+    };
+    let index = if negative {
+        rec.emit(IrOp::ADD, IrType::I64, len.0, raw.0)?
+    } else {
+        raw
+    };
+    rec.guard(IrOp::ABC, len, index)?;
+    let state = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::StrState as u16)?;
+    let state = rec.emit(
+        IrOp::CONV,
+        IrType::I64,
+        state.0,
+        conv_mode(IrType::U32, IrType::I64),
+    )?;
+    let mask = ki64(rec, i64::from(6 | Str::PREFIX_FLAG))?;
+    let indirect_or_wide = rec.emit(IrOp::BAND, IrType::I64, state.0, mask.0)?;
+    let zero = ki64(rec, 0)?;
+    rec.guard(IrOp::EQ, indirect_or_wide, zero)?;
+    let data = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::StrData as u16)?;
+    let at = rec.emit(IrOp::ADD, IrType::PTR, data.0, index.0)?;
+    let unit = rec.emit(IrOp::XLOAD, IrType::U8, at.0, XLOAD_READONLY)?;
+    let unit = rec.emit(
+        IrOp::CONV,
+        IrType::I64,
+        unit.0,
+        conv_mode(IrType::U8, IrType::I64),
+    )?;
+    // The rooted cache is filled with exact one-character strs at startup.
+    let table = kptr(rec, runtime(rec).consts.latin1_chars.as_ptr() as usize)?;
+    let slot = aref(rec, table, unit)?;
+    rec.emit(IrOp::ALOAD, IrType::STR, slot.0, 0)
+}
+
+/// Recover the code point of a value loaded directly from the immutable Latin-1 cache.
+/// Keep the original str ref in its slot so other users and side exits still see the
+/// actual cached object.
+pub(super) fn cached_latin1_unit(rec: &mut Recorder, item: IrRef) -> Option<IrRef> {
+    let table = runtime(rec).consts.latin1_chars.as_ptr() as u64;
+    let ir = rec.ir();
+    let load = ir.get(item)?;
+    if load.op() != IrOp::ALOAD || load.t.base() != IrType::STR {
+        return None;
+    }
+    let slot = ir.get(IrRef(load.op1))?;
+    if slot.op() == IrOp::AREF && ir.const_raw(IrRef(slot.op1)) == Some(table) {
+        Some(IrRef(slot.op2))
+    } else {
+        None
+    }
+}
+
 /// `GET_ITEM`/`GET_ITEM_K`: an exact list or tuple at an immediate int in range (`ALOAD`),
-/// an exact str at an int (`str_item` + `MISSING` guard), or an exact dict whose key needs
-/// no Python (`dict_get` + `MISSING` guard); the rest through `CALLG`.
+/// an exact str at an int (inline Latin-1 or `str_item` + `MISSING` guard), or an exact dict
+/// whose key needs no Python; the rest through `CALLG`.
 pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let object = rec.value(insn.b);
     let Some((key, constant)) = item_key(rec, insn) else {
@@ -1377,7 +1440,20 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         rec.set(insn.a, value);
         return Ok(());
     }
-    if object.is_str() && key.is_int() {
+    if let Some(text) = Gc::<Str>::exact(object)
+        && key.is_int()
+    {
+        let len = objects::string::len(text);
+        if text.has_inline_units()
+            && objects::string::unit_width(text) == 1
+            && position(key.as_int(), len).is_some()
+        {
+            let receiver = rec.get(insn.b)?;
+            let key = int_key(rec, insn, key, constant)?;
+            let value = latin1_str_item(rec, receiver, key)?;
+            rec.set(insn.a, value);
+            return Ok(());
+        }
         // The shared one-character strs (`MISSING` past them or out of range: the
         // interpreter decides, raising or allocating).
         let receiver = rec.get(insn.b)?;
@@ -3131,15 +3207,101 @@ pub(super) fn build_dict(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
-/// `template % args` for an exact-str template and arguments that format without Python
-/// ([`helpers::percent_leaf`], which the caller checked on the runtime values): the
-/// `str_mod` helper, its `ERRCHK` and a `MISSING` guard; the result is a `val` holding an
-/// exact str.
-pub(super) fn percent(rec: &mut Recorder, template: IrRef, args: IrRef) -> RecResult<IrRef> {
-    let result = helpers::call(rec, helpers::STR_MOD, &[template, args])?;
+/// `template % args` for exact values that format without Python. Prefer a constant
+/// template's plan, else call `str_mod` with its normal error and `MISSING` checks.
+pub(super) fn percent(
+    rec: &mut Recorder,
+    template: IrRef,
+    args: IrRef,
+    text: Value,
+    values: Value,
+) -> RecResult<IrRef> {
+    if template.is_const() && !vm::tracemalloc::is_tracing() {
+        if let Some(result) = percent_planned(rec, args, text, values)? {
+            return Ok(result);
+        }
+    }
+    let boxed = rec.boxed(args)?;
+    let result = helpers::call(rec, helpers::STR_MOD, &[template, boxed])?;
     let missing = kval(rec, Value::MISSING)?;
     rec.guard(IrOp::NE, result, missing)?;
     Ok(result)
+}
+
+/// Uses the initialising stores of a trace tuple or the items of a constant tuple.
+fn percent_planned(
+    rec: &mut Recorder,
+    args: IrRef,
+    text: Value,
+    values: Value,
+) -> RecResult<Option<IrRef>> {
+    use objects::format::PercentPart;
+    let Some(template) = Gc::<Str>::exact(text) else {
+        return Ok(None);
+    };
+    let items = Gc::<Tuple>::exact(values);
+    let values = items
+        .as_ref()
+        .map_or(core::slice::from_ref(&values), tuple::as_slice);
+    let Some(parts) =
+        objects::format::percent_plan(template, values, runtime(rec).int_max_str_digits)
+    else {
+        return Ok(None);
+    };
+    let refs = if items.is_none() {
+        vec![args]
+    } else if args.is_const() {
+        values
+            .iter()
+            .map(|&value| rec.constant(value))
+            .collect::<RecResult<Vec<_>>>()?
+    } else if let Some(refs) = tuple_items(rec, args) {
+        refs
+    } else {
+        return Ok(None);
+    };
+    if refs.len() != values.len() {
+        return Ok(None);
+    }
+    let mut typed = Vec::with_capacity(refs.len());
+    for (r, &value) in refs.into_iter().zip(values) {
+        let expected = match value.kind() {
+            Kind::Int => IrType::INT,
+            Kind::BigInt => IrType::BIGINT,
+            Kind::Float => IrType::FLT,
+            Kind::Str => IrType::STR,
+            _ => return Ok(None),
+        };
+        let ty = rec.ir().ty(r).base();
+        let r = if ty == expected {
+            r
+        } else if ty == IrType::VAL {
+            rec.emit(IrOp::UNBOX, expected.guarded(), r.0, 0)?
+        } else {
+            return Ok(None);
+        };
+        typed.push(r);
+    }
+    let mut args = typed.into_iter();
+    let mut plan = Vec::with_capacity(parts.len());
+    for part in parts {
+        plan.push(match part {
+            PercentPart::Literal(points) => {
+                // SAFETY: recording is between instructions and holds no borrow of `rt`.
+                let rt = unsafe { &mut vm::VmThread::from_thread(rec.st().th).rt };
+                let text = objects::string::from_code_points(rt, &points).map_err(|_| {
+                    rt.clear_exception();
+                    Abort("percent plan literal allocation")
+                })?;
+                // The next literal or the plan tuple can collect.
+                rec.kobj(text)?;
+                PlanPart::Const(text)
+            }
+            PercentPart::Text => PlanPart::Arg(args.next().expect("plan arity")),
+            PercentPart::Format(word) => PlanPart::Format(args.next().expect("plan arity"), word),
+        });
+    }
+    build_planned(rec, &plan).map(Some)
 }
 
 // ── generator frames (jit.md §11 "Generator frames: guards and fields") ─────────────────

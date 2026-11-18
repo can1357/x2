@@ -16,7 +16,7 @@
 //!   `CALLG`.
 //! - `list + list` of exact lists: the `list_concat` helper.
 //! - `str + str` of exact strs: both guarded `str`, then the `str_concat` helper; `str % args`
-//!   that needs no Python ([`helpers::percent_leaf`]): the `str_mod` helper.
+//!   that needs no Python ([`helpers::percent_leaf`]): a constant `str_plan` or `str_mod`.
 //! - Unary: `int` `NEG` (guarded) and `BNOT`, `flt` `NEG`, `+x` is `x`.
 //! - Comparisons on numbers guard the observed outcome and produce the constant `True` or
 //!   `False`; `is`/`is not` compare the boxed operands.
@@ -486,14 +486,12 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 return Ok(());
             }
             if binary == BinOp::Mod && helpers::percent_leaf(vx, vy) {
-                // `template % args` without Python: the `str_mod` helper.
                 let template = operand(rec, cx, sx)?;
                 let args = match cy {
                     Some(value) => rec.constant(value)?,
                     None => rec.get_val(sy)?,
                 };
-                let args = rec.boxed(args)?;
-                let formatted = access::percent(rec, template, args)?;
+                let formatted = access::percent(rec, template, args, vx, vy)?;
                 rec.set(insn.a, formatted);
                 return Ok(());
             }

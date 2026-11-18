@@ -1136,6 +1136,13 @@ unwinding must land. While tracing is active the helper gives `UNBOUND` with not
 guard then exits before the instruction. An uncovered raise aborts with `exception`; landing
 anywhere but the handler aborts with `exception left the handler`.
 
+**Percent formatting.** Constant exact-str `%` templates can use `str_plan` with literal pieces,
+`%%`, exact-str `%s` and compact numeric formats. The recorder checks positional arity and guards
+each exact argument kind. A tuple built in the trace supplies its initialising item refs directly
+and sinks when it has no other uses. Cases needing the general percent protocol (including
+mapping keys, `*`, count mismatches, and results whose identity the plan cannot preserve) keep
+the existing helper or interpreter path.
+
 **Pure runs (f-strings).** A `FORMAT_VALUE` of an int, float or exact str whose spec is a
 trace constant (or absent) records `format_spec` with the spec parsed into one word at record
 time, and starts a pure run (`Recorder::begin_run`) unless one is going: until it ends every

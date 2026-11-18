@@ -3,7 +3,7 @@
 use core::fmt;
 use core::iter::repeat_n;
 
-use abi::Value;
+use abi::{Kind, Value};
 
 use super::spec::{Spec, pad, signed_digits};
 use super::{
@@ -162,6 +162,98 @@ pub fn percent_str(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> PyResult<Value> {
     let output = interpolate(rt, &template, args, Domain::Text);
     return_scratch(rt, template);
     output?.finish(rt)
+}
+
+/// A record-time percent plan part. Fields consume arguments in order.
+pub enum PercentPart {
+    Literal(Vec<u32>),
+    Text,
+    Format(u64),
+}
+
+/// Compiles a constant text template for exact positional argument kinds. Unsupported
+/// directives, arguments and arities stay with the interpreter's percent formatter.
+pub fn percent_plan(
+    template: Gc<Str>,
+    args: &[Value],
+    digit_limit: usize,
+) -> Option<Vec<PercentPart>> {
+    let points: Vec<_> = string::code_points(template).collect();
+    if !points.contains(&37) {
+        // The interpreter can return the template itself.
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut literal = Vec::new();
+    let mut at = 0;
+    let mut args_left = args.iter();
+    let mut minimum = 0_usize;
+    let mut non_text = false;
+    while let Some(&point) = points.get(at) {
+        at += 1;
+        if point != 37 || points.get(at) == Some(&37) {
+            at += usize::from(point == 37);
+            literal.push(point);
+            minimum = minimum.saturating_add(1);
+            non_text = true;
+            continue;
+        }
+        let mut spec = Spec::empty(0);
+        let (left, zero) = flags(&points, &mut at, &mut spec);
+        spec.width = scan_decimal(&points, &mut at)?;
+        if points.get(at) == Some(&46) {
+            at += 1;
+            spec.precision = Some(scan_decimal(&points, &mut at)?);
+        }
+        if points.get(at).is_some_and(|c| matches!(c, 104 | 108 | 76)) {
+            at += 1;
+        }
+        let kind = *points.get(at)?;
+        at += 1;
+        let arg = args_left.next()?.kind();
+        if !literal.is_empty() {
+            parts.push(PercentPart::Literal(core::mem::take(&mut literal)));
+        }
+        spec.kind = match (kind, arg) {
+            (115, Kind::Str) => {
+                // Percent string padding ignores every flag except '-'.
+                spec.sign = None;
+                spec.alternate = false;
+                115
+            }
+            (100 | 105 | 117, Kind::Int | Kind::BigInt) => 100,
+            (111 | 120 | 88, Kind::Int | Kind::BigInt)
+            | (101 | 69 | 102 | 70 | 103 | 71, Kind::Int | Kind::BigInt | Kind::Float) => kind,
+            _ => return None,
+        };
+        set_padding(&mut spec, left, zero && kind != 115);
+        minimum = minimum.saturating_add(spec.width.max(usize::from(kind != 115)));
+        non_text |= kind != 115;
+        parts.push(if kind == 115 && spec.width == 0 && spec.precision.is_none() {
+            PercentPart::Text
+        } else {
+            PercentPart::Format(super::compact::percent_word(&spec, arg)?)
+        });
+    }
+    if !literal.is_empty() {
+        parts.push(PercentPart::Literal(literal));
+    }
+    // The general writer can return a sole nonempty text operand verbatim. Its zero-
+    // and one-character results can also be cached, unlike those of the narrow writer.
+    if args_left.next().is_some() || !non_text {
+        return None;
+    }
+    if minimum < 2 {
+        if args.iter().any(|arg| !arg.is_int()) || (digit_limit != 0 && digit_limit < 20) {
+            return None;
+        }
+        let units = string::narrow_units(&template)?;
+        let mut cursor = 0;
+        while cursor < units.len() {
+            narrow_step(units, &mut cursor)?;
+        }
+    }
+    Some(parts)
 }
 
 /// One conversion the narrow fast path supports: `%s`, `%d`, `%i`, `%x`, `%X` or `%o`, with
@@ -625,23 +717,7 @@ fn interpolate(rt: &mut Rt, template: &[u32], args: Value, domain: Domain) -> Py
             ));
         }
         let mut spec = Spec::empty(0);
-        let mut left = false;
-        let mut zero = false;
-        while let Some(flag) = template.get(at) {
-            match *flag {
-                45 => left = true,
-                43 => spec.sign = Some(43),
-                32 => {
-                    if spec.sign.is_none() {
-                        spec.sign = Some(32);
-                    }
-                }
-                35 => spec.alternate = true,
-                48 => zero = true,
-                _ => break,
-            }
-            at += 1;
-        }
+        let (mut left, zero) = flags(template, &mut at, &mut spec);
         if template.get(at) == Some(&42) {
             let (value, source) = star_argument(rt, &mut arguments, keyed.is_some(), start)?;
             let width = star(rt, value, source, Star::Width)?;
@@ -698,14 +774,7 @@ fn interpolate(rt: &mut Rt, template: &[u32], args: Value, domain: Domain) -> Py
         }
         at += 1;
         spec.kind = kind;
-        spec.align = Some(if left {
-            60
-        } else if zero {
-            61
-        } else {
-            62
-        });
-        spec.fill = if zero && !left { 48 } else { 32 };
+        set_padding(&mut spec, left, zero);
         let text = match kind {
             100 | 105 | 117 | 111 | 120 | 88 => integer(rt, argument, source, &spec)?,
             101 | 69 | 102 | 70 | 103 | 71 => {
@@ -804,6 +873,33 @@ fn unsupported(rt: &mut Rt, kind: u32, start: usize, index: usize, domain: Domai
     )
 }
 
+/// Reads the shared percent flags, leaving width and precision to the caller.
+fn flags(template: &[u32], at: &mut usize, spec: &mut Spec) -> (bool, bool) {
+    let mut left = false;
+    let mut zero = false;
+    while let Some(flag) = template.get(*at) {
+        match *flag {
+            45 => left = true,
+            43 => spec.sign = Some(43),
+            32 => {
+                if spec.sign.is_none() {
+                    spec.sign = Some(32);
+                }
+            }
+            35 => spec.alternate = true,
+            48 => zero = true,
+            _ => break,
+        }
+        *at += 1;
+    }
+    (left, zero)
+}
+
+const fn set_padding(spec: &mut Spec, left: bool, zero: bool) {
+    spec.align = Some(if left { 60 } else if zero { 61 } else { 62 });
+    spec.fill = if zero && !left { 48 } else { 32 };
+}
+
 /// A decimal width or precision; `ValueError: <what> too big at position <start>` beyond
 /// `isize`.
 fn decimal(
@@ -813,21 +909,24 @@ fn decimal(
     what: &str,
     start: usize,
 ) -> PyResult<usize> {
+    scan_decimal(template, at).ok_or_else(|| {
+        rt.raise(
+            Exc::ValueError,
+            format_args!("{what} too big at position {start}"),
+        )
+    })
+}
+
+fn scan_decimal(template: &[u32], at: &mut usize) -> Option<usize> {
     let mut value = 0_usize;
     while let Some(c) = template.get(*at).copied().filter(|c| (48..=57).contains(c)) {
         value = value
             .checked_mul(10)
             .and_then(|v| v.checked_add((c - 48) as usize))
-            .filter(|v| isize::try_from(*v).is_ok())
-            .ok_or_else(|| {
-                rt.raise(
-                    Exc::ValueError,
-                    format_args!("{what} too big at position {start}"),
-                )
-            })?;
+            .filter(|v| isize::try_from(*v).is_ok())?;
         *at += 1;
     }
-    Ok(value)
+    Some(value)
 }
 
 #[derive(Clone, Copy)]

@@ -23,7 +23,7 @@ pub use fields::{
     formatter_field_name_first, formatter_field_name_next, formatter_parser_next, str_format,
     str_format_map,
 };
-pub use percent::{percent_bytes, percent_str};
+pub use percent::{PercentPart, percent_bytes, percent_plan, percent_str};
 
 // CPython's string writer retains its first non-empty str verbatim until another
 // write occurs. Even a later empty field forces a copy; leading empty fields do not.

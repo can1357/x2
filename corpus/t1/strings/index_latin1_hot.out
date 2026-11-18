@@ -1,0 +1,7 @@
+x2-expect 1
+source 2d4c1cf0be2e2a90329ee54babfc0c27762198a69012f0f5a84e190b739938db
+exit 0
+exception -
+stdout 172
+200204 303 ['IndexError', 'IndexError', 937, 128578, 233, 90, 233, 233, 'IndexError']
+200204 303 ['IndexError', 'IndexError', 937, 128578, 233, 90, 233, 233, 'IndexError']
