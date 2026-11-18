@@ -304,7 +304,7 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | | `GET_ITEM_DICT SET_ITEM_DICT GET_ITEM_STR_INT` | P14: helper calls (`CALLL`/`CALLS`/`CALLA` + `ERRCHK`); P13: G |
 | | `GET_ITEM SET_ITEM DEL_ITEM GET_ITEM_K SET_ITEM_K` (canonical) | G |
 | unary | `POS NEG INVERT NOT BOOL` | int/flt: `NEG` (int `M`), `BNOT`; `NOT`/`BOOL` of known kinds fold to the branch-specialised constant after a truth guard; else G (P13) |
-| compares | `CMP_EQ CMP_NE CMP_LT CMP_LE CMP_GT CMP_GE` | int/flt (mixed via `CONV int→flt`): guard in the observed outcome, result `KPRI true/false` (P13); other kinds G |
+| compares | `CMP_EQ CMP_NE CMP_LT CMP_LE CMP_GT CMP_GE` | int/flt (mixed via `CONV int→flt`): guard in the observed outcome, result `KPRI true/false` (P13); `None` equality as below; otherwise G |
 | | `CMP_IS CMP_IS_NOT` | `EQ/NE` on boxed bits (P13) |
 | | `CMP_IN CMP_NOT_IN` | G |
 | branches | `BR_TRUE BR_FALSE` | truth of int/flt/bool/None/exact container (`FLOAD *.len`) as a guard in the observed direction (P13); unknown kind G |
@@ -323,6 +323,16 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | containers | `BUILD_LIST BUILD_TUPLE` | P14 `NEWLIST/NEWTUPLE` + stores (sinkable); P13 G |
 | | `BUILD_SET BUILD_DICT BUILD_STR BUILD_SLICE LIST_APPEND SET_ADD DICT_SET LIST_EXTEND SET_UPDATE DICT_UPDATE DICT_MERGE FORMAT_VALUE BUILD_TEMPLATE BUILD_INTERPOLATION` | G (P14: `LIST_APPEND` helper; `SET_ADD` `set_add`, `DICT_SET` `dict_set` when the key needs no Python, `NE MISSING`) |
 | unpacking | `UNPACK UNPACK_EX` | exact tuple/list of the observed length: length guard + `ALOAD`s (P13 for `UNPACK`); of a trace `NEWTUPLE`: length and items forwarded by `opt::mem`, the tuple sinks (§5.6); else G |
+
+**Equality with `None`.** `CMP_EQ`/`CMP_NE` and their fused branches use identity when the
+other operand's tag fixes an exact builtin, or its versioned type inherits `object.__eq__`
+(and `object.__ne__` for `!=`). A guard miss resumes at the comparison, so an override can
+return any object, raise, or run reflected comparison. Unversioned classes use rich dispatch.
+
+**Modular sums.** When an immediate-int sum includes a residue of the same positive constant
+modulus, both native backends try one conditional subtraction. An unsigned range check
+accepts the candidate only in `[0, modulus)`; all other sums take signed remainder. This
+does not assume loop-entry values are already reduced.
 
 **Fused loops.** A loop whose header is an `UNPACK` fused by its `ITER_NEXT`/`ITER_NEXT_NATIVE`
 (the interpreter writes the row into the `UNPACK` targets and continues at header+1) is

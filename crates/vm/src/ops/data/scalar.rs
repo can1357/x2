@@ -144,9 +144,8 @@ unsafe fn comparison(st: &mut St, o: impl Operands, op: CmpOp) -> Ctl {
     let quick = if op == CmpOp::Is || op == CmpOp::IsNot {
         Some(Value::from_bool((x == y) ^ (op == CmpOp::IsNot)))
     } else if op.is_ordering() {
-        ordering(x, y)
-            .map(|outcome| Value::from_bool(op.accepts(outcome)))
-            .or_else(|| quick_string_equality(op, x, y).map(Value::from_bool))
+        // SAFETY: the running thread owns the runtime for this leaf probe.
+        unsafe { quick_ordering(st, op, x, y) }.map(Value::from_bool)
     } else {
         // SAFETY: handler-body contract.
         unsafe { quick_membership(st, x, y) }
@@ -229,14 +228,23 @@ macro_rules! special_handlers {
 }
 special_handlers! { (CMP_IS, Is), (CMP_IS_NOT, IsNot), (CMP_IN, In), (CMP_NOT_IN, NotIn) }
 
-/// `x == y` / `x != y` on two exact strings when it is settled with no call: the same object,
-/// different lengths or cached hashes, or contents of at most 16 bytes compared inline
-/// (`string::eq_short`; json's `char == '"'`). `None`: compare longer contents
-/// ([`string_equality`], a call), or another comparison or operand type.
+/// Leaf numeric comparison or equality for `None` and exact strings.
+///
+/// # Safety
+/// `st.th` is the running runtime.
 #[inline(always)]
-fn quick_string_equality(op: CmpOp, x: Value, y: Value) -> Option<bool> {
-    if op != CmpOp::Eq && op != CmpOp::Ne {
-        return None;
+unsafe fn quick_ordering(st: &St, op: CmpOp, x: Value, y: Value) -> Option<bool> {
+    if let Some(outcome) = ordering(x, y) {
+        return Some(op.accepts(outcome));
+    }
+    let op = match op {
+        CmpOp::Eq => RichOp::Eq,
+        CmpOp::Ne => RichOp::Ne,
+        _ => return None,
+    };
+    // SAFETY: caller contract; the probe reads the effective slots without calling Python.
+    if let Some(holds) = compare::none_equality(unsafe { &*st.th.cast::<Rt>() }, x, y, op) {
+        return Some(holds);
     }
     let (left, right) = (Gc::<Str>::exact(x)?, Gc::<Str>::exact(y)?);
     let equal = if left == right {
@@ -250,7 +258,7 @@ fn quick_string_equality(op: CmpOp, x: Value, y: Value) -> Option<bool> {
             _ => string::eq_short(left, right)?,
         }
     };
-    Some(equal ^ (op == CmpOp::Ne))
+    Some(equal ^ (op == RichOp::Ne))
 }
 
 /// `x == y` / `x != y` on two exact strings, by content (`string::eq`); `None` for any other
@@ -319,13 +327,10 @@ unsafe fn branch_compare<const CONSTANT: bool>(st: &mut St, o: impl Operands) ->
     let taken = if op == CmpOp::Is || op == CmpOp::IsNot {
         flags.branches_on((x == y) ^ (op == CmpOp::IsNot))
     } else if op.is_ordering()
-        && let Some(outcome) = ordering(x, y)
+        // SAFETY: handler-body contract.
+        && let Some(holds) = unsafe { quick_ordering(st, op, x, y) }
     {
-        flags.taken(outcome)
-    } else if op.is_ordering()
-        && let Some(equal) = quick_string_equality(op, x, y)
-    {
-        flags.branches_on(equal)
+        flags.branches_on(holds)
     } else if !op.is_ordering()
         // SAFETY: handler-body contract.
         && let Some(found) = unsafe { quick_membership(st, x, y) }

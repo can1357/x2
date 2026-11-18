@@ -1,0 +1,10 @@
+x2-expect 1
+source 256f498100c9d01d825835061c8d9ae38450fe38a527d864cb69d2c5937657a2
+exit 0
+exception -
+stdout 95
+(False, True, 1)
+('equal', False, 2)
+('equal', 'unequal', 3)
+(True, False, 1)
+(False, True, 2)

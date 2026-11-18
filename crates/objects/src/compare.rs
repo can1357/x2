@@ -8,8 +8,8 @@
 //! **Fast dispatch:** int/int and float/float inline; other exact-number pairs through
 //! `numeric::compare`; exact `str` pairs through `string::eq` / `string::compare`; exact
 //! `list`, `tuple` pairs through their `compare`, and exact `dict` pairs (`==`, `!=`)
-//! through `dict::eq`; two immediates without numeric meaning (`None`, `Ellipsis`,
-//! `NotImplemented`) by identity.
+//! through `dict::eq`; equality with `None` through [`none_equality`] when slots cannot
+//! run Python; `Ellipsis` and `NotImplemented` by identity when compared with each other.
 //!
 //! **Generic dispatch** (CPython's `do_richcompare`): if `type(b)` is a proper subclass of
 //! `type(a)` and defines the reflected method, try it first; then `a.__op__(b)`; then the
@@ -32,6 +32,7 @@ use crate::mro;
 use crate::names::Slot;
 use crate::number::{OperandCall, OperandStage, is_exact_number, truthy};
 use crate::numeric;
+use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::string::{self, Str};
 use crate::tuple::{self, Tuple};
@@ -126,6 +127,37 @@ impl RichOp {
     }
 }
 
+/// Equality with `None` for exact tagged builtins and objects using the default comparison.
+///
+/// Returns `None` for other pairs or operators, or when slots may run Python.
+/// Inherited `object.__ne__` calls the receiver's `__eq__`, so `!=` needs both defaults.
+#[inline(always)]
+pub fn none_equality(rt: &Rt, a: Value, b: Value, op: RichOp) -> Option<bool> {
+    let other = if b.is_none() {
+        a
+    } else if a.is_none() {
+        b
+    } else {
+        return None;
+    };
+    let negate = match op {
+        RichOp::Eq => false,
+        RichOp::Ne => true,
+        _ => return None,
+    };
+    if other.is_obj() {
+        let ty = rt.type_of(other);
+        // SAFETY: a live receiver belongs to a bootstrapped runtime. Keep the VM probe a leaf.
+        let object = unsafe { rt.ty_unchecked(BuiltinType::Object) };
+        if ty.slot(Slot::Eq) != object.slot(Slot::Eq)
+            || (negate && ty.slot(Slot::Ne) != object.slot(Slot::Ne))
+        {
+            return None;
+        }
+    }
+    Some(other.is_none() ^ negate)
+}
+
 /// `a op b`: the comparison's result object.
 pub fn rich_compare(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<Value> {
     if a.is_int_or_bool() && b.is_int_or_bool() {
@@ -133,6 +165,9 @@ pub fn rich_compare(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<Val
     }
     if a.is_float() && b.is_float() {
         return Ok(Value::from_bool(op.holds_f64(a.as_f64(), b.as_f64())));
+    }
+    if let Some(result) = none_equality(rt, a, b, op) {
+        return Ok(Value::from_bool(result));
     }
     if is_exact_number(a) && is_exact_number(b) {
         return Ok(Value::from_bool(numeric::compare(a, b, op)));
@@ -160,7 +195,7 @@ pub fn rich_compare(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<Val
         let equal = dict::eq(rt, x, y)?;
         return Ok(Value::from_bool(equal == (op == RichOp::Eq)));
     }
-    if (a.is_none() || a.is_special()) && (b.is_none() || b.is_special()) {
+    if a.is_special() && b.is_special() {
         match op {
             RichOp::Eq => return Ok(Value::from_bool(a == b)),
             RichOp::Ne => return Ok(Value::from_bool(a != b)),

@@ -19,7 +19,7 @@ use objects::{BuiltinType, Gc, Type, mro};
 use crate::ir::field::Field;
 use crate::ir::ops::conv_mode;
 use crate::ir::{IrBuf, IrOp, IrRef, IrType};
-use crate::record::arith::{big_numbers, compare_guard, numeric, unify};
+use crate::record::arith::{big_numbers, compare_guard, guard_none_equality, numeric, unify};
 use crate::record::{Abort, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, generic};
 
 /// The truth test of slot `slot` of the current frame, or `None` when it needs Python
@@ -346,6 +346,12 @@ fn compare_branch(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let vx = rec.value(insn.a);
     let vy = constant.unwrap_or_else(|| rec.value(insn.b));
     let op = flags.op();
+    if (vx.is_none() || vy.is_none())
+        && let Some(rich) = RichOp::from_cmp(op)
+        && guard_none_equality(rec, rich, insn.a, insn.b, constant)?.is_some()
+    {
+        return Ok(());
+    }
     let second = |rec: &mut Recorder, typed: bool| match constant {
         Some(value) => rec.constant(value),
         None if typed => rec.get(insn.b),
