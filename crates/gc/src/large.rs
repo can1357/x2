@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use abi::GcHeader;
 
-use crate::arena::{Census, Mark, Scope};
+use crate::arena::{Census, Mark, POISON, Scope};
 use crate::error::HeapError;
 use crate::mapping::{Access, Mapping, page_size};
 
@@ -36,6 +36,9 @@ struct LargeObject {
     frozen: bool,
     /// Registered for finalization.
     registered: bool,
+    /// Of a kind whose content holds no references (a byte string, a str, a big int):
+    /// marking it costs nothing.
+    leaf: bool,
 }
 
 impl LargeObject {
@@ -68,6 +71,8 @@ pub struct LargeObjects {
     cache: Vec<(Mapping, usize)>,
     /// Touched bytes of the cached mappings.
     cached: usize,
+    /// Bytes mapped for the old objects of kinds without references.
+    old_leaf: usize,
 }
 
 /// The most freed mappings [`LargeObjects`] keeps for reuse: lists just past the small
@@ -106,12 +111,14 @@ impl LargeObjects {
     ///
     /// Returns the object and how many of its leading bytes may be nonzero: none for a fresh
     /// mapping, the pages its previous object touched for a reused cached one (the pages
-    /// past them were never touched and read as zero).
+    /// past them were never touched and read as zero). `leaf` says that its kind has no
+    /// references ([`Self::old_leaf_bytes`]).
     pub fn alloc(
         &mut self,
         size: usize,
         mapped: usize,
         reserve: usize,
+        leaf: bool,
     ) -> Result<(NonNull<u8>, usize), HeapError> {
         let wanted = reserve.max(mapped);
         let (mapping, dirty) = if let Some(cached) = self.take_cached(wanted) {
@@ -143,6 +150,7 @@ impl LargeObjects {
             old: false,
             frozen: false,
             registered: false,
+            leaf,
         };
         self.objects.insert(start, object);
         Ok((base, dirty))
@@ -165,6 +173,29 @@ impl LargeObjects {
             mapping.truncate(wanted);
         }
         Some((mapping, touched.min(wanted)))
+    }
+
+    /// Retires a large unpublished byte string without waiting for a sweep.
+    pub fn discard_unpublished(&mut self, start: usize, poison: bool) -> (usize, bool, bool) {
+        let object = self.objects.remove(&start).expect("a live large object");
+        debug_assert!(!object.registered);
+        let used = object.used;
+        self.mapped -= used;
+        if object.old && object.leaf {
+            self.old_leaf -= used;
+        }
+        if poison {
+            // SAFETY: the relinquished object's mapping holds `used` writable bytes.
+            unsafe {
+                object
+                    .header()
+                    .cast::<u8>()
+                    .as_ptr()
+                    .write_bytes(POISON, used);
+            }
+        }
+        self.retire(object.mapping, used.max(object.resident));
+        (used, object.old, object.frozen)
     }
 
     /// Keeps the mapping of a freed object for reuse, unmapping the oldest cached ones to make
@@ -236,6 +267,9 @@ impl LargeObjects {
         let added = needed.saturating_sub(object.used);
         object.used += added;
         self.mapped += added;
+        if object.old && object.leaf {
+            self.old_leaf += added;
+        }
         Some(added)
     }
 
@@ -272,8 +306,10 @@ impl LargeObjects {
         Some((old, !mem::replace(&mut object.marked, true)))
     }
 
-    /// Makes the old large object starting at `addr` young again, unless it is frozen or
-    /// registered for finalization; true when it changed.
+    /// Makes the old large object starting at `addr` young again, unless it is frozen,
+    /// registered for finalization, or marked by the major cycle in progress (its sweep keeps
+    /// a marked object and makes it old, so it must keep `OLD` and `WATCH`: it then dies at
+    /// the next major); true when it changed.
     pub fn demote(&mut self, addr: usize) -> bool {
         if addr < self.low || addr >= self.high {
             return false;
@@ -281,7 +317,7 @@ impl LargeObjects {
         let Some(object) = self.objects.get_mut(&addr) else {
             return false;
         };
-        if !object.old || object.frozen || object.registered {
+        if !object.old || object.frozen || object.registered || object.marked {
             return false;
         }
         object.old = false;
@@ -330,8 +366,14 @@ impl LargeObjects {
     }
 
     /// Trims the cache to [`CACHE_KEPT`], then caches (or unmaps) every object `scope` frees,
-    /// handing it to `release` first and clears all marks. Minor rescue marks keep their objects young.
-    pub fn sweep(&mut self, scope: Scope, release: &mut impl FnMut(NonNull<GcHeader>)) -> Census {
+    /// handing it to `release` first (and with `poison` filling its bytes with [`POISON`]
+    /// after) and clears all marks. Minor rescue marks keep their objects young.
+    pub fn sweep(
+        &mut self,
+        scope: Scope,
+        poison: bool,
+        release: &mut impl FnMut(NonNull<GcHeader>),
+    ) -> Census {
         // Beyond a small reserve, what the previous sweep freed and nothing reused since
         // goes back to the system.
         self.trim_cache();
@@ -356,15 +398,32 @@ impl LargeObjects {
                     object.old = true;
                     census.promoted_objects += 1;
                     census.promoted_bytes += size;
+                    if object.leaf {
+                        self.old_leaf += size;
+                    }
                 }
                 if !object.old {
                     census.retained_young += 1;
                     census.retained_bytes += size;
                 }
             } else {
+                if object.old && object.leaf {
+                    self.old_leaf -= size;
+                }
                 census.freed_objects += 1;
                 census.freed_bytes += size;
                 release(object.header());
+                if poison {
+                    // SAFETY: the dead object's mapping holds `size` writable bytes from its
+                    // start; nothing may refer to it any more.
+                    unsafe {
+                        object
+                            .header()
+                            .cast::<u8>()
+                            .as_ptr()
+                            .write_bytes(POISON, size);
+                    }
+                }
                 dead.push(start);
             }
         }
@@ -379,6 +438,12 @@ impl LargeObjects {
     /// Bytes mapped for large objects.
     pub const fn mapped_bytes(&self) -> usize {
         self.mapped
+    }
+
+    /// Bytes mapped for the old large objects whose kind has no references: memory a major
+    /// collection frees or keeps without marking work.
+    pub const fn old_leaf_bytes(&self) -> usize {
+        self.old_leaf
     }
 
     /// Number of large objects allocated.
@@ -414,6 +479,9 @@ impl LargeObjects {
             if !mem::replace(&mut object.old, true) {
                 census.promoted_objects += 1;
                 census.promoted_bytes += object.used;
+                if object.leaf {
+                    self.old_leaf += object.used;
+                }
             }
         }
         census
@@ -459,13 +527,15 @@ mod tests {
     /// Allocates a large object of `size` bytes: its address and its possibly dirty bytes.
     fn alloc(objects: &mut LargeObjects, size: usize) -> (usize, usize) {
         let mapped = mapped_size(size).expect("a mappable size");
-        let (base, dirty) = objects.alloc(size, mapped, mapped).expect("a mapping");
+        let (base, dirty) = objects
+            .alloc(size, mapped, mapped, true)
+            .expect("a mapping");
         (base.addr().get(), dirty)
     }
 
     /// Frees every object: none is marked.
     fn free_all(objects: &mut LargeObjects) {
-        objects.sweep(Scope::Full, &mut |_| {});
+        objects.sweep(Scope::Full, false, &mut |_| {});
     }
 
     #[test]
@@ -485,7 +555,8 @@ mod tests {
     #[test]
     fn stale_small_mappings_make_room_for_the_latest_frees() {
         let mut objects = LargeObjects::default();
-        let page = page_size();
+        // Sizes in bytes, not pages: the cache's budget is in bytes (16 KiB pages on macOS).
+        let page = 4096;
         // Many small predecessors that no later request fits in, then a sweep's worth of
         // bigger ones: the bigger ones must be cached and reused.
         for _ in 0..super::CACHE_ENTRIES {

@@ -180,6 +180,14 @@ impl NativeFloor {
     }
 }
 
+/// Where the current thread's native scan starts.
+pub enum ScanStart {
+    /// Spill the current registers, then scan the stack from the optional explicit floor.
+    Current(Option<usize>),
+    /// Start at the mutator's already-spilled registers, just above the allocator.
+    Allocation(usize),
+}
+
 /// Spills the callee-saved registers into a buffer in this frame, then calls
 /// `visit(location, word)` for every aligned word from that buffer up to `base`, skipping
 /// words stored inside `skip`. The first [`SPILL_WORDS`] locations are the registers.
@@ -187,14 +195,24 @@ impl NativeFloor {
 /// With a `floor` that lies between the spill buffer and `base`, the stack words below
 /// `floor` are not visited (the registers still are); any other `floor` is ignored.
 ///
-/// Never inlined, so the buffer sits below every live frame of the caller.
+/// An allocation instead scans from its entry snapshot; neither the stack nor the
+/// registers of the allocator and collector are mutator roots.
+/// Never inlined, so a local spill buffer sits below every live frame of the caller.
 #[inline(never)]
 pub fn spill_and_scan(
     base: usize,
-    floor: Option<usize>,
+    start: ScanStart,
     skip: Range<usize>,
     visit: &mut impl FnMut(usize, usize),
 ) {
+    let floor = match start {
+        ScanStart::Current(floor) => floor,
+        ScanStart::Allocation(start) => {
+            debug_assert!(start < base && start.is_multiple_of(size_of::<usize>()));
+            scan_words((start..base).step_by(size_of::<usize>()), skip, visit);
+            return;
+        }
+    };
     let mut registers = MaybeUninit::<[usize; SPILL_WORDS]>::uninit();
     let buffer = registers.as_mut_ptr().cast::<usize>();
     // SAFETY: `buffer` has room for exactly `SPILL_WORDS` words.
@@ -210,17 +228,30 @@ pub fn spill_and_scan(
     };
     let word_size = size_of::<usize>();
     let registers_words = (buffer.addr()..spill_end).step_by(word_size);
-    for addr in registers_words.chain((stack_start..base).step_by(word_size)) {
+    scan_words(
+        registers_words.chain((stack_start..base).step_by(word_size)),
+        skip,
+        visit,
+    );
+    // Keeps the spilled registers alive, so their slots are not reused during the scan.
+    black_box(&mut registers);
+}
+
+#[inline(always)]
+fn scan_words(
+    words: impl Iterator<Item = usize>,
+    skip: Range<usize>,
+    visit: &mut impl FnMut(usize, usize),
+) {
+    for addr in words {
         if !skip.contains(&addr) {
-            // SAFETY: `[buffer, base)` is this thread's live stack, mapped and word-aligned.
+            // SAFETY: these words are on this thread's live stack, mapped and word-aligned.
             // Conservative scanning has to read it whatever Rust types live there; the read is
             // volatile so it is never assumed to see a particular type.
             let word = unsafe { ptr::read_volatile(ptr::with_exposed_provenance::<usize>(addr)) };
             visit(addr, word);
         }
     }
-    // Keeps the spilled registers alive, so their slots are not reused during the scan.
-    black_box(&mut registers);
 }
 
 #[cfg(test)]
@@ -228,7 +259,7 @@ mod tests {
     use core::hint::black_box;
     use std::thread;
 
-    use super::{NativeFloor, SPILL_WORDS, StackBase, spill_and_scan};
+    use super::{NativeFloor, SPILL_WORDS, ScanStart, StackBase, spill_and_scan};
 
     #[test]
     fn scan_sees_locals_of_calling_frames_and_skips_the_skip_range() {
@@ -239,13 +270,13 @@ mod tests {
         let local = (&raw const marker).addr();
         assert!(local < base, "locals lie below the stack base");
         let mut seen = 0;
-        spill_and_scan(base, None, 0..0, &mut |_, word| {
+        spill_and_scan(base, ScanStart::Current(None), 0..0, &mut |_, word| {
             seen += usize::from(word == marker);
         });
         assert!(seen >= 1, "the marker local was not scanned");
         let mut skipped = 0;
         let skip = local..local + size_of::<usize>();
-        spill_and_scan(base, None, skip, &mut |_, word| {
+        spill_and_scan(base, ScanStart::Current(None), skip, &mut |_, word| {
             skipped += usize::from(word == marker);
         });
         assert!(skipped < seen, "the skip range was scanned");
@@ -283,14 +314,19 @@ mod tests {
         let pinned = black_box(&marker);
         let mut first = None;
         let mut counts = (0, 0);
-        spill_and_scan(base, Some(floor), 0..0, &mut |location, word| {
-            let start = *first.get_or_insert(location);
-            if location < start + SPILL_WORDS * size_of::<usize>() {
-                return;
-            }
-            counts.0 += usize::from(word == INNER_MARKER);
-            counts.1 += usize::from(word == OUTER_MARKER);
-        });
+        spill_and_scan(
+            base,
+            ScanStart::Current(Some(floor)),
+            0..0,
+            &mut |location, word| {
+                let start = *first.get_or_insert(location);
+                if location < start + SPILL_WORDS * size_of::<usize>() {
+                    return;
+                }
+                counts.0 += usize::from(word == INNER_MARKER);
+                counts.1 += usize::from(word == OUTER_MARKER);
+            },
+        );
         black_box(pinned);
         counts
     }
@@ -316,9 +352,14 @@ mod tests {
         let base = StackBase::default().get();
         for floor in [0, 8, base, base + 64, usize::MAX - 7] {
             let mut seen = 0;
-            spill_and_scan(base, Some(floor), 0..0, &mut |_, word| {
-                seen += usize::from(word == marker);
-            });
+            spill_and_scan(
+                base,
+                ScanStart::Current(Some(floor)),
+                0..0,
+                &mut |_, word| {
+                    seen += usize::from(word == marker);
+                },
+            );
             assert!(seen >= 1, "floor {floor:#x} hid the stack");
         }
         black_box(pinned);
@@ -332,11 +373,16 @@ mod tests {
         assert_eq!(address, (&raw const floor).addr());
         let base = StackBase::default().get();
         let mut found = Vec::new();
-        spill_and_scan(base, Some(address), 0..0, &mut |location, word| {
-            if word == INNER_MARKER && location >= address {
-                found.push(location);
-            }
-        });
+        spill_and_scan(
+            base,
+            ScanStart::Current(Some(address)),
+            0..0,
+            &mut |location, word| {
+                if word == INNER_MARKER && location >= address {
+                    found.push(location);
+                }
+            },
+        );
         let expected = address + (SPILL_WORDS - 1) * size_of::<usize>();
         assert!(
             found.contains(&expected),

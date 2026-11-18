@@ -6,9 +6,14 @@ use std::collections::{HashMap, HashSet};
 
 use abi::{GcFlags, GcHeader, ObjKind};
 
+use super::collect::RootSearch;
 use super::{Heap, Roots};
 use crate::error::VerifyError;
 use crate::trace::Tracer;
+
+/// In stress mode, the verifications between two scans of every free arena byte
+/// ([`Heap::verify`]).
+const FREE_SCAN_PERIOD: u32 = 256;
 
 impl Heap {
     /// Checks every invariant the collector relies on and reports the first violation:
@@ -22,6 +27,12 @@ impl Heap {
     /// object refers to a young one outside its recorded cards ([`VerifyError::UnrecordedEdge`]);
     /// during a major cycle no marked, unremembered object refers from a clean slot to an
     /// object that is neither marked nor on the mark stack ([`VerifyError::LostEdge`]).
+    /// While every sweep has poisoned what it freed (debug builds, verify mode from the
+    /// start), every free arena slot still holds only zeros or the poison
+    /// ([`VerifyError::FreedSlotWritten`]). In stress mode that scan of every free byte runs
+    /// at every [`FREE_SCAN_PERIOD`]th verification only, since stress verifies at every
+    /// allocation: a write to a freed slot is then reported up to that many verifications
+    /// late, or missed if the slot is reused first.
     ///
     /// Costs a walk of the whole heap. Run it between mutator steps (for example after every
     /// allocation in stress mode); it allocates nothing on the heap and never collects. The
@@ -62,7 +73,31 @@ impl Heap {
         for object in self.arenas.objects().chain(self.large.objects()) {
             self.verify_object(object, &mut tracer, &sets)?;
         }
+        let verification = self.verifications.get().wrapping_add(1);
+        self.verifications.set(verification);
+        if self.always_poisoned
+            && (!self.config.stress || verification.is_multiple_of(FREE_SCAN_PERIOD))
+            && let Some((slot, at)) = self.arenas.written_free_slot()
+        {
+            return Err(VerifyError::FreedSlotWritten { slot, at });
+        }
         Ok(())
+    }
+
+    /// Where the root source reported `target`, a root that is no live object
+    /// ([`VerifyError::BadRoot`]), as a suffix of the verifier's message: the word that held
+    /// it and the source's description ([`Roots::label`]), from a second report that looks
+    /// for it. A verifier's report changes nothing but stale stack slots it clears again, so
+    /// the second one reports the same roots.
+    pub(super) fn bad_root_source(&self, target: usize) -> String {
+        let Some(mut source) = self.roots else {
+            return String::new();
+        };
+        let mut tracer = Tracer::for_verifier();
+        let mut search = RootSearch::new(target);
+        // SAFETY: as in `verify`.
+        unsafe { source.as_mut() }.report(&mut Roots::for_search(self, &mut tracer, &mut search));
+        search.describe()
     }
 
     /// Checks one allocated object's kind, size and outgoing references.

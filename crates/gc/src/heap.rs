@@ -19,11 +19,18 @@ mod cards;
 mod collect;
 mod cycles;
 mod finalize;
+mod log;
 mod verify;
 
-use core::cell::RefCell;
+pub use log::{CollectionLog, CollectionRecord};
+
+use core::arch::naked_asm;
+use core::cell::{Cell, RefCell};
+use core::ffi::c_void;
+use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 use core::time::Duration;
+use std::collections::HashSet;
 
 use abi::{GcFlags, GcHeader, ObjKind, OpaqueType};
 
@@ -37,7 +44,7 @@ use crate::arena::{Arenas, Cursor, Release};
 use crate::error::HeapError;
 use crate::kind::{KindOps, KindTable};
 use crate::large::{self, LargeObjects};
-use crate::native_stack::StackBase;
+use crate::native_stack::{NativeFloor, StackBase};
 use crate::size_class::{CLASS_COUNT, LARGE_LAYOUT, SizeClass};
 use crate::trace::Tracer;
 
@@ -126,8 +133,7 @@ pub struct HeapStats {
     pub mark_slices: u64,
     /// Minor collections completed since the last major collection.
     pub minor_collections_since_major: u64,
-    /// Objects freed by all collections so far. The difference across one collection is what
-    /// that collection freed.
+    /// Objects freed by collections or retired immediately.
     pub objects_collected: u64,
     /// Objects freed by minor collections so far.
     pub minor_objects_collected: u64,
@@ -141,8 +147,7 @@ pub struct HeapStats {
     pub minor_time: Duration,
     /// Time spent in major cycles so far: marking slices and final phases.
     pub major_time: Duration,
-    /// Bytes the objects freed by all collections so far occupied, counted like
-    /// `bytes_allocated`.
+    /// Bytes freed by collections or immediate retirement, counted like `bytes_allocated`.
     pub bytes_collected: u64,
     /// Young objects that survived a collection and became old, so far.
     pub promoted_objects: u64,
@@ -197,9 +202,14 @@ pub struct HeapUsage {
 pub struct AllocObserver {
     /// Called after each allocation with the new object and the size asked for.
     pub allocated: fn(NonNull<GcHeader>, usize),
-    /// Called by the sweep, before the slot is freed, for each dead object allocated while an
-    /// observer was installed (and for dead objects of kinds with a release function).
+    /// Called before the slot is freed, by sweep or when a discarded bytes object retires.
     pub freed: fn(NonNull<GcHeader>),
+}
+
+/// Checkpoint for `bytes::from_filled` to retire unused allocations without charging the nursery.
+pub struct UnpublishedAllocation {
+    epoch: u64,
+    allocated: u64,
 }
 
 /// The garbage-collected heap of one interpreter.
@@ -236,11 +246,16 @@ pub struct Heap {
     /// The native-stack floor of the collection in progress, from
     /// [`Heap::collect_with_native_floor`]: stack words below it are not scanned.
     native_floor: Option<usize>,
+    /// Snapshot at the allocation slow path's entry and its sole native GC input.
+    allocation_roots: Option<AllocationRoots>,
     /// The cyclic-garbage census of an explicit collection in progress
     /// ([`Heap::collect_with_native_floor`]): `Some` while one is wanted, accumulating
     /// what each major collection's census finds; `None` otherwise (automatic collections
     /// never take one).
     cyclic_census: Option<usize>,
+    /// Addresses of objects a census counted that the finalizers kept for one more cycle:
+    /// the next census does not count them again. Freed objects leave it after every sweep.
+    census_counted: HashSet<usize>,
     /// Whether an explicit collection keeps the cyclic garbage its census counts
     /// ([`Heap::set_save_cyclic_garbage`]).
     save_garbage: bool,
@@ -249,6 +264,9 @@ pub struct Heap {
     saved: Vec<NonNull<GcHeader>>,
     /// Set while a collection step runs; allocating then is a bug.
     collecting: bool,
+    /// Whether every sweep so far poisoned what it freed ([`Self::poisons`]), so that every
+    /// free slot holds zeros or `arena::POISON` and [`Self::verify`] may check them.
+    always_poisoned: bool,
     /// Set while [`Heap::resize_buffer`] allocates the replacement of a buffer that outgrew
     /// its slot or reservation: a large replacement then reserves [`GROWN_RESERVE`] times
     /// its pages instead of twice.
@@ -267,6 +285,8 @@ pub struct Heap {
     bytes_at_slice: u64,
     /// `stats.objects_allocated` when the last marking slice (or the cycle start) finished.
     objects_at_slice: u64,
+    /// Charges already retired in this collection or marking-slice interval (bytes, objects).
+    reclaimed: (u64, u64),
     /// External bytes noted since the last collection; they count against the nursery.
     external_since_collection: usize,
     /// `external_since_collection` when the last marking slice (or the cycle start) finished:
@@ -277,15 +297,13 @@ pub struct Heap {
     size_after_major: usize,
     /// Objects and bytes in `stats.live_*` last counted as young finalizer survivors.
     rescued: (usize, usize),
-    /// Bytes of the old large objects: those the last major left, plus those minor
-    /// collections promoted since.
-    old_large_bytes: usize,
-    /// Bytes of large objects and external memory the last major collection left alive; the
-    /// next major cycle starts once large promotions and external growth outgrow it by
-    /// `major_growth_percent` ([`Heap::large_limit`]).
+    /// Bytes of large objects without references and of external memory the last major
+    /// collection left alive ([`Heap::large_limit`]).
     large_after_major: usize,
     /// Minor collections run in stress mode since the last major cycle started.
     stress_minors: u32,
+    /// [`Heap::verify`] calls so far (paces the freed-slot scan in stress mode).
+    verifications: Cell<u32>,
     /// Objects frozen by the last [`Heap::freeze`]: permanent roots.
     frozen_objects: usize,
     /// Objects registered for finalization and the queue of dead ones.
@@ -295,11 +313,19 @@ pub struct Heap {
     /// The conservative roots the last collection found (debug builds).
     #[cfg(debug_assertions)]
     conservative_hits: Vec<ConservativeHit>,
+    /// The per-generation records of past collections ([`Heap::collection_log`]).
+    log: CollectionLog,
+    /// The generation a major collection is logged as ([`Heap::set_major_generation`]).
+    major_generation: usize,
+    /// `stats.major_time` when the last major collection was logged.
+    major_time_logged: Duration,
 }
 
 impl Heap {
-    /// Creates an empty heap, reserving its arena address space below `2**47`.
+    /// Creates an empty heap, reserving its arena address space below `2**47`. The first
+    /// heap of the process also fixes glibc's mmap threshold (`scratch::fix_mmap_threshold`).
     pub fn new(config: HeapConfig) -> Result<Self, HeapError> {
+        crate::scratch::fix_mmap_threshold();
         let mut heap = Self {
             cursors: [Cursor::EMPTY; CLASS_COUNT],
             held_bound: (0, 0),
@@ -316,10 +342,13 @@ impl Heap {
             marking: false,
             stack_base: StackBase::default(),
             native_floor: None,
+            allocation_roots: None,
             cyclic_census: None,
+            census_counted: HashSet::new(),
             save_garbage: false,
             saved: Vec::new(),
             collecting: false,
+            always_poisoned: true,
             regrowing: false,
             config,
             automatic: true,
@@ -328,18 +357,22 @@ impl Heap {
             objects_at_collection: 0,
             bytes_at_slice: 0,
             objects_at_slice: 0,
+            reclaimed: (0, 0),
             external_since_collection: 0,
             external_at_slice: 0,
             size_after_major: 0,
             rescued: (0, 0),
-            old_large_bytes: 0,
             large_after_major: 0,
             stress_minors: 0,
+            verifications: Cell::new(0),
             frozen_objects: 0,
             finalizers: Finalizers::default(),
             observer: None,
             #[cfg(debug_assertions)]
             conservative_hits: Vec::new(),
+            log: CollectionLog::default(),
+            major_generation: 2,
+            major_time_logged: Duration::ZERO,
         };
         heap.kinds.register(ObjKind::Buffer, BUFFER_OPS);
         heap.refresh_limits();
@@ -376,6 +409,12 @@ impl Heap {
         } else {
             Stress::Off
         }
+    }
+
+    /// Whether sweeps fill what they free with `arena::POISON`: in debug builds and in
+    /// verify mode. [`Self::verify`] checks the free slots while every sweep so far did.
+    const fn poisons(&self) -> bool {
+        cfg!(debug_assertions) || self.config.verify
     }
 
     /// Switches verify mode: [`Self::verify`] runs before and after every minor collection,
@@ -453,17 +492,30 @@ impl Heap {
         if grown > floor { grown } else { floor }
     }
 
-    /// Old large-object plus external bytes past which a minor collection starts a major
-    /// cycle: those the last major left, plus an allowance of `major_growth_percent` of
-    /// them that is at least one nursery and at least a quarter of the whole heap's
-    /// allowance in [`Self::major_limit`], so that promoted large garbage never runs majors
-    /// more than four times as often as the whole heap's growth would.
+    /// Bytes of old large objects without references (byte strings, strs, big ints) plus
+    /// external memory past which a minor collection starts a major cycle: those the last
+    /// major left plus an allowance, the largest of four nurseries, the rest of what the last
+    /// major left (the bytes it marked), and half `major_growth_percent` of the leaf and
+    /// external bytes it left.
+    ///
+    /// Such memory costs a major no marking, so its garbage is weighed against the marking
+    /// work a major costs: a major runs once it can free at least as many leaf bytes as it
+    /// marks. A loop that replaces a 16 MiB `pickle.dumps` result on a small heap then frees
+    /// the dead results at the next major instead of piling up half the live bytes of them
+    /// first (the io micros' pickle loop: 182 → 114 MB peak RSS); live leaf or external memory
+    /// that keeps growing (a C extension's tracked arrays) still gets geometrically spaced
+    /// majors, 1.25× apart; the four-nursery floor keeps a loop rebuilding a 100 KB byte
+    /// string from running a major every few minors.
     const fn large_limit(&self) -> usize {
         let growth = self.config.major_growth_percent as usize;
-        let grown = (self.large_after_major / 100).saturating_mul(growth);
-        let quarter = (self.size_after_major / 400).saturating_mul(growth);
-        let floor = self.config.budget_bytes;
-        let allowance = if grown > quarter { grown } else { quarter };
+        let by_marked = self.size_after_major.saturating_sub(self.large_after_major);
+        let by_leaf = (self.large_after_major / 200).saturating_mul(growth);
+        let floor = self.config.budget_bytes.saturating_mul(4);
+        let allowance = if by_marked > by_leaf {
+            by_marked
+        } else {
+            by_leaf
+        };
         let allowance = if allowance > floor { allowance } else { floor };
         self.large_after_major.saturating_add(allowance)
     }
@@ -480,14 +532,17 @@ impl Heap {
             self.objects_limit = 0;
         } else if self.marking {
             self.bytes_limit = (self.bytes_at_slice + budget.div_ceil(4))
+                .saturating_add(self.reclaimed.0)
                 .saturating_sub(self.external_since_slice());
             self.objects_limit = u64::MAX;
         } else {
             self.bytes_limit = (self.bytes_at_collection + budget)
+                .saturating_add(self.reclaimed.0)
                 .saturating_sub(self.external_since_collection as u64);
             self.objects_limit = self
                 .objects_at_collection
-                .saturating_add(self.allocation_threshold as u64);
+                .saturating_add(self.allocation_threshold as u64)
+                .saturating_add(self.reclaimed.1);
         }
     }
 
@@ -676,10 +731,8 @@ impl Heap {
         self.alloc_slow(kind, ty, size, payload, release)
     }
 
-    /// The allocation path for empty cursors (where collection triggers are checked) and
-    /// large objects.
-    #[cold]
-    #[inline(never)]
+    /// Passes the cold allocation path its caller's native roots.
+    #[inline(always)]
     fn alloc_slow(
         &mut self,
         kind: ObjKind,
@@ -688,6 +741,138 @@ impl Heap {
         payload: Payload,
         release: Release,
     ) -> Result<NonNull<GcHeader>, HeapError> {
+        let mut out = MaybeUninit::<SlowAllocation>::uninit();
+        // SAFETY: the heap and result slot are valid for the call; the shim writes `out`.
+        unsafe {
+            Self::alloc_slow_entry(
+                ptr::from_mut(self).cast(),
+                ty,
+                size,
+                AllocationFlags {
+                    kind,
+                    payload,
+                    release,
+                },
+                out.as_mut_ptr().cast(),
+            );
+            out.assume_init()
+        }
+    }
+
+    /// Spills the mutator's callee-saved registers in a contiguous extension of its
+    /// native stack, before Rust can reuse them or spill them in allocator frames.
+    #[unsafe(naked)]
+    #[cold]
+    #[cfg(target_arch = "x86_64")]
+    unsafe extern "C-unwind" fn alloc_slow_entry(
+        _heap: *mut c_void,
+        _ty: *mut OpaqueType,
+        _size: usize,
+        _flags: AllocationFlags,
+        _out: *mut c_void,
+    ) {
+        // SAFETY: the first five SysV arguments are forwarded unchanged in registers;
+        // r9 is the sixth. The pushes both align the call and pack the saved registers
+        // next to the caller's return address. CFI describes the wrapper for unwinding.
+        naked_asm!(
+            ".cfi_startproc",
+            "push rbp",
+            ".cfi_adjust_cfa_offset 8",
+            "push rbx",
+            ".cfi_adjust_cfa_offset 8",
+            "push r12",
+            ".cfi_adjust_cfa_offset 8",
+            "push r13",
+            ".cfi_adjust_cfa_offset 8",
+            "push r14",
+            ".cfi_adjust_cfa_offset 8",
+            "push r15",
+            ".cfi_adjust_cfa_offset 8",
+            "push 0",
+            ".cfi_adjust_cfa_offset 8",
+            "lea r9, [rsp + 8]",
+            "call {slow}",
+            "add rsp, 56",
+            ".cfi_adjust_cfa_offset -56",
+            "ret",
+            ".cfi_endproc",
+            slow = sym Self::alloc_slow_at,
+        )
+    }
+
+    #[unsafe(naked)]
+    #[cold]
+    #[cfg(target_arch = "aarch64")]
+    unsafe extern "C-unwind" fn alloc_slow_entry(
+        _heap: *mut c_void,
+        _ty: *mut OpaqueType,
+        _size: usize,
+        _flags: AllocationFlags,
+        _out: *mut c_void,
+    ) {
+        // SAFETY: x0..x4 are passed unchanged and x5 is the snapshot. SP stays aligned;
+        // restore the return address destroyed by `bl`. The other saved registers are
+        // not modified by the shim and the Rust callee preserves them.
+        naked_asm!(
+            ".cfi_startproc",
+            "sub sp, sp, #160",
+            ".cfi_def_cfa_offset 160",
+            "stp x19, x20, [sp]",
+            "stp x21, x22, [sp, #16]",
+            "stp x23, x24, [sp, #32]",
+            "stp x25, x26, [sp, #48]",
+            "stp x27, x28, [sp, #64]",
+            "stp x29, x30, [sp, #80]",
+            ".cfi_offset 30, -72",
+            "stp d8, d9, [sp, #96]",
+            "stp d10, d11, [sp, #112]",
+            "stp d12, d13, [sp, #128]",
+            "stp d14, d15, [sp, #144]",
+            "mov x5, sp",
+            "bl {slow}",
+            "ldr x30, [sp, #88]",
+            ".cfi_restore 30",
+            "add sp, sp, #160",
+            ".cfi_def_cfa_offset 0",
+            "ret",
+            ".cfi_endproc",
+            slow = sym Self::alloc_slow_at,
+        )
+    }
+
+    #[cold]
+    unsafe extern "C-unwind" fn alloc_slow_at(
+        heap: *mut c_void,
+        ty: *mut OpaqueType,
+        size: usize,
+        flags: AllocationFlags,
+        out: *mut c_void,
+        floor: *const NativeFloor,
+    ) {
+        // SAFETY: forwarded directly from `alloc_slow`, with a snapshot from the shim.
+        let heap = unsafe { &mut *heap.cast::<Self>() };
+        let roots = AllocationRoots {
+            floor: floor.addr(),
+            ty,
+        };
+        let result = heap.reserve_slow(size, flags, roots);
+        // SAFETY: the caller allocated an uninitialised result slot for this call.
+        unsafe { out.cast::<SlowAllocation>().write(result) };
+    }
+
+    /// The allocation path for empty cursors and large objects.
+    fn reserve_slow(
+        &mut self,
+        size: usize,
+        flags: AllocationFlags,
+        roots: AllocationRoots,
+    ) -> SlowAllocation {
+        let AllocationFlags {
+            kind,
+            payload,
+            release,
+        } = flags;
+        let ty = roots.ty;
         assert!(!self.collecting, "allocation during a collection");
         let class = SizeClass::for_size(size);
         let bytes = match class {
@@ -695,7 +880,9 @@ impl Heap {
             None => large::mapped_size(size)?,
         };
         if self.collection_due(bytes) {
+            self.allocation_roots = Some(roots);
             self.collection_step(bytes);
+            self.allocation_roots = None;
             self.charge_to_last_step(bytes);
         }
         let release = if self.observer.is_some() {
@@ -719,15 +906,20 @@ impl Heap {
                     ObjKind::Buffer => bytes.saturating_mul(2),
                     _ => bytes,
                 };
-                self.large.alloc(size, bytes, reserve).map(|(slot, dirty)| {
-                    if matches!(payload, Payload::Zeroed) {
-                        // SAFETY: the reused mapping holds at least `bytes >= size`
-                        // writable bytes that nothing refers to yet; past `dirty` they
-                        // are still zero.
-                        unsafe { slot.as_ptr().write_bytes(0, size.min(dirty)) };
-                    }
-                    (slot, LARGE_LAYOUT)
-                })
+                // Byte strings, strs and big ints hold no references in their content
+                // (at most a subclass instance's few trailing fields): marking costs nothing.
+                let leaf = matches!(kind, ObjKind::Str | ObjKind::Bytes | ObjKind::BigInt);
+                self.large
+                    .alloc(size, bytes, reserve, leaf)
+                    .map(|(slot, dirty)| {
+                        if matches!(payload, Payload::Zeroed) {
+                            // SAFETY: the reused mapping holds at least `bytes >= size`
+                            // writable bytes that nothing refers to yet; past `dirty` they
+                            // are still zero.
+                            unsafe { slot.as_ptr().write_bytes(0, size.min(dirty)) };
+                        }
+                        (slot, LARGE_LAYOUT)
+                    })
             };
             match reserved {
                 Ok((slot, layout)) => {
@@ -744,7 +936,9 @@ impl Heap {
                     return Ok(object);
                 }
                 Err(_) if !collected => {
+                    self.allocation_roots = Some(roots);
                     self.collect();
+                    self.allocation_roots = None;
                     collected = true;
                 }
                 Err(error) => return Err(error),
@@ -871,6 +1065,98 @@ impl Heap {
             index += 1;
         }
         self.held_bound = (0, 0);
+    }
+
+    /// Records an allocation of at most one nursery for `bytes::from_filled` to reclaim.
+    pub fn unpublished_allocation(&self, size: usize) -> Option<UnpublishedAllocation> {
+        let budget = self.config.budget_bytes;
+        if size > budget {
+            return None;
+        }
+        let bytes = match SizeClass::for_size(size) {
+            Some(class) => class.bytes(),
+            None => large::mapped_size(size).ok()?,
+        };
+        if bytes > budget {
+            return None;
+        }
+        Some(UnpublishedAllocation {
+            epoch: self.allocation_epoch(),
+            allocated: self.stats.bytes_allocated,
+        })
+    }
+
+    /// Changes at every completed collection or marking slice.
+    const fn allocation_epoch(&self) -> u64 {
+        self.stats.collections.wrapping_add(self.stats.mark_slices)
+    }
+
+    /// Retires an unpublished `bytes` allocation immediately rather than waiting for GC.
+    ///
+    /// # Safety
+    /// `object` is an exact `bytes`, unregistered for finalization and never published even
+    /// indirectly; no caller, root or other thread will use it again. `allocation` was taken
+    /// with the object's size immediately after allocating it, before any other allocation
+    /// or collection; allocations and collections may happen between that and this call
+    /// (they only shift the nursery credit by at most one object).
+    pub unsafe fn discard_unpublished_bytes(
+        &mut self,
+        object: NonNull<GcHeader>,
+        allocation: UnpublishedAllocation,
+    ) {
+        // SAFETY: the caller supplies a live exact bytes and relinquishes it.
+        let header = unsafe { object.as_ref() };
+        debug_assert_eq!(header.kind(), ObjKind::Bytes);
+        debug_assert!(!header.flags().contains(GcFlags::REMEMBERED));
+        let layout = header.layout();
+        let same_epoch = allocation.epoch == self.allocation_epoch();
+        if self.marking && !same_epoch {
+            // A collection during the fill can have pushed it as a root. Remove all
+            // entries before its address is reusable.
+            self.tracer.remove_pending(object);
+        }
+        if let Some(observer) = self.observer {
+            (observer.freed)(object);
+        }
+        let addr = object.addr().get();
+        let (bytes, old, frozen, reissued) = if layout == LARGE_LAYOUT {
+            let poison = self.poisons();
+            let (bytes, old, frozen) = self.large.discard_unpublished(addr, poison);
+            self.note_committed();
+            (bytes, old, frozen, false)
+        } else {
+            let cursor = &mut self.cursors[usize::from(layout)];
+            let reuse = !self.config.stress && self.observer.is_none();
+            let poison = cfg!(debug_assertions) || self.config.verify;
+            // SAFETY: the header of a live arena object names its cursor.
+            unsafe { self.arenas.discard(addr, cursor, reuse, poison) }
+        };
+        self.stats.objects_collected += 1;
+        self.stats.bytes_collected += bytes as u64;
+        if old {
+            self.stats.live_objects -= 1;
+            self.stats.live_bytes -= bytes;
+        }
+        if frozen {
+            self.frozen_objects -= 1;
+        }
+        if same_epoch {
+            // The first allocation after a triggered step may already have been charged
+            // to that step. Never credit those bytes, or ones from any earlier interval.
+            let baseline = if self.marking {
+                self.bytes_at_slice
+            } else {
+                self.bytes_at_collection
+            };
+            self.reclaimed.0 += (bytes as u64).min(allocation.allocated.saturating_sub(baseline));
+            self.reclaimed.1 += 1;
+            self.refresh_limits();
+        }
+        if reissued {
+            self.held_bound.0 += 1;
+            self.held_bound.1 += bytes as u64;
+            self.trim_cursors();
+        }
     }
 
     /// Allocates an uninitialised buffer of `bytes` bytes for another object's out-of-line
@@ -1218,6 +1504,18 @@ impl Heap {
         &self.stats
     }
 
+    /// The per-generation records of past collections, as `_remote_debugging.get_gc_stats`
+    /// reports them (CPython's `gc_stats`).
+    pub const fn collection_log(&self) -> &CollectionLog {
+        &self.log
+    }
+
+    /// Logs the major collections that follow as `generation` (1 or 2; 2 by default), as an
+    /// explicit `gc.collect(1)` asks.
+    pub const fn set_major_generation(&mut self, generation: usize) {
+        self.major_generation = generation;
+    }
+
     /// Where the heap's memory lies now: arenas and their used slots per size class, large
     /// objects and the bookkeeping beside them.
     pub fn usage(&self) -> HeapUsage {
@@ -1281,7 +1579,25 @@ impl Drop for Heap {
     }
 }
 
+type SlowAllocation = Result<NonNull<GcHeader>, HeapError>;
+
+/// Scalar slow-path arguments passed through the native entry stub.
+#[repr(C)]
+struct AllocationFlags {
+    kind: ObjKind,
+    payload: Payload,
+    release: Release,
+}
+
+/// The mutator stack snapshot and the allocation argument not necessarily rooted there.
+#[derive(Clone, Copy)]
+struct AllocationRoots {
+    floor: usize,
+    ty: *mut OpaqueType,
+}
+
 /// Whether an allocation clears the payload.
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Payload {
     /// Every byte after the header is zero.
@@ -1388,6 +1704,54 @@ mod tests {
     const SIZES: [usize; 15] = [
         0, 1, 15, 16, 17, 48, 255, 256, 257, 1000, 8191, 8192, 8193, 20_000, 100_000,
     ];
+
+    #[test]
+    fn unpublished_bytes_return_slots_and_mappings_without_using_the_nursery() {
+        let mut heap = heap_with_budget(512 * 1024);
+        heap.register_kind(ObjKind::Bytes, TUPLE_OPS);
+        heap.set_allocation_threshold(2);
+        for size in [5120, MAX_SMALL_SIZE, 64 * 1024, 256 * 1024] {
+            for _ in 0..1000 {
+                let object = heap.alloc(ObjKind::Bytes, ty(), size).expect("bytes");
+                let allocation = heap.unpublished_allocation(size).expect("within budget");
+                // SAFETY: `object` never escaped and the checkpoint immediately followed it.
+                unsafe { heap.discard_unpublished_bytes(object, allocation) };
+                assert!(heap.object_containing(addr(object)).is_none());
+            }
+        }
+        assert_eq!(heap.stats().objects_allocated, 4000);
+        assert_eq!(heap.stats().objects_collected, 4000);
+        assert_eq!(heap.stats().minor_collections, 0);
+    }
+
+    #[test]
+    fn unpublished_bytes_above_the_nursery_defer_to_sweep() {
+        let budget = 512 * 1024;
+        let heap = heap_with_budget(budget);
+        assert!(heap.unpublished_allocation(budget).is_some());
+        assert!(heap.unpublished_allocation(budget + 1).is_none());
+    }
+
+    #[test]
+    fn unpublished_bytes_can_be_discarded_after_promotion_and_freezing() {
+        let mut heap = heap();
+        heap.register_kind(ObjKind::Bytes, TUPLE_OPS);
+        for (size, freeze) in [(5120, false), (5120, true), (64 * 1024, true)] {
+            let object = heap.alloc(ObjKind::Bytes, ty(), size).expect("bytes");
+            let allocation = heap.unpublished_allocation(size).expect("within budget");
+            heap.collect_young();
+            if freeze {
+                heap.freeze();
+                assert!(heap.is_frozen(object));
+            }
+            // SAFETY: no reference other than this test's conservative stack root existed.
+            unsafe { heap.discard_unpublished_bytes(object, allocation) };
+            assert!(heap.object_containing(addr(object)).is_none());
+            assert_eq!(heap.frozen_objects(), 0);
+            assert_eq!(heap.stats().live_objects, 0);
+            assert_eq!(heap.reclaimed, (0, 0), "the charging epoch ended");
+        }
+    }
 
     #[test]
     fn the_held_bound_never_undercounts_the_cursors() {

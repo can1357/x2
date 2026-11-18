@@ -145,7 +145,12 @@ pub(super) fn collect(
     }
     let mut cyclic = 0;
     rt.heap_mut().set_save_cyclic_garbage(garbage.is_some());
+    // The collection log (`_remote_debugging.get_gc_stats`) files these majors under the
+    // generation asked for, as CPython does.
+    rt.heap_mut()
+        .set_major_generation(if generation == 1 { 1 } else { 2 });
     let passes = collect_passes(rt, &mut cyclic);
+    rt.heap_mut().set_major_generation(2);
     rt.heap_mut().set_save_cyclic_garbage(false);
     let saved = save(rt, garbage, report);
     passes?;

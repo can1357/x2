@@ -341,10 +341,7 @@ fn threshold_argument(rt: &mut Rt, value: Value) -> PyResult<i32> {
 
 fn set_threshold(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     if keyword_count(names) != 0 {
-        return Err(rt.raise(
-            Exc::TypeError,
-            "set_threshold() takes no keyword arguments",
-        ));
+        return Err(rt.raise(Exc::TypeError, "set_threshold() takes no keyword arguments"));
     }
     if !(1..=3).contains(&args.len()) {
         return Err(rt.raise(Exc::TypeError, "gc.set_threshold requires 1 to 3 arguments"));
@@ -427,10 +424,12 @@ fn tracked(rt: &Rt, value: Value) -> bool {
         return true;
     }
     match ty.builtin.get() {
-        // Heap types are tracked: classes, and C API types whose C flags have
+        // Heap types are tracked: classes, native types CPython creates with
+        // `PyType_FromSpec` (`native_heap`), and C API types whose C flags have
         // `Py_TPFLAGS_HEAPTYPE` (`PyType_FromSpec`; x2 non-heap types, ADR 0072).
         Some(BuiltinType::Type) => Gc::<Type>::downcast(value).is_some_and(|ty| {
             ty.has_flags(TypeFlags::HEAP_TYPE)
+                || ty.native_heap.get()
                 || ty
                     .c_flags
                     .get()
@@ -611,7 +610,10 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     let state = instance::new(&mut vm.rt, ty)?;
     vm.set_state(&GC_STATE, state);
     // Expose CPython's defaults without changing the tracing heap's byte pacing.
-    for (index, value) in [i64::from(DEFAULT_THRESHOLD0), 10, 10, 0].into_iter().enumerate() {
+    for (index, value) in [i64::from(DEFAULT_THRESHOLD0), 10, 10, 0]
+        .into_iter()
+        .enumerate()
+    {
         set(
             &vm.rt,
             state,

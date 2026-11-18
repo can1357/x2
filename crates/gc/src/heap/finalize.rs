@@ -79,7 +79,9 @@ impl Heap {
             }
             // SAFETY: the side bit identifies an allocated, registered object.
             let header = unsafe { object.as_ref() };
-            if header.ty() == ty.as_ptr().cast() && header.flags().contains(GcFlags::INERT_FINALIZER) {
+            if header.ty() == ty.as_ptr().cast()
+                && header.flags().contains(GcFlags::INERT_FINALIZER)
+            {
                 // SAFETY: as above.
                 unsafe { Self::clear_finalizer_inert(object) };
             }
@@ -163,14 +165,56 @@ impl Heap {
     /// to, as CPython's reference counting tears them down. Unrelated objects, and the members
     /// of one cycle, keep registration order. Costs one traversal of what they reach.
     pub fn queue_all_finalizers(&mut self) {
+        self.queue_exit_finalizers(&[], &[], &[]);
+    }
+
+    /// [`Self::queue_all_finalizers`] for the first stage of interpreter shutdown, as
+    /// CPython's `finalize_modules` tears objects down: registered objects in `first`
+    /// (module globals in name order) take the place of their registration among unrelated
+    /// objects, ahead of all others, and registered objects `roots` reach (through every
+    /// reference, types and functions included, never entering an object of `fence`) stay
+    /// registered and unqueued: CPython finalizes what `sys` and `builtins` reach only after
+    /// it has cleared them. Costs one traversal of what `roots` reach.
+    pub fn queue_exit_finalizers(
+        &mut self,
+        first: &[NonNull<GcHeader>],
+        roots: &[NonNull<GcHeader>],
+        fence: &[NonNull<GcHeader>],
+    ) {
         let old = mem::take(&mut self.finalizers.old);
         let young = mem::take(&mut self.finalizers.young);
         let mut seen = AddrSet::default();
-        let registered: Vec<NonNull<GcHeader>> = old
+        let mut registered: Vec<NonNull<GcHeader>> = old
             .into_iter()
             .chain(young)
             .filter(|&object| self.is_registered(object.addr().get()) && seen.insert(object))
             .collect();
+        if !roots.is_empty() && !registered.is_empty() {
+            let reached = self.reached_from(roots, fence);
+            let (kept, due): (Vec<_>, Vec<_>) = registered
+                .into_iter()
+                .partition(|object| reached.contains(object));
+            registered = due;
+            for object in kept {
+                if self.is_old(object.addr().get()) {
+                    self.finalizers.old.push(object);
+                } else {
+                    self.finalizers.young.push(object);
+                }
+            }
+        }
+        if !first.is_empty() {
+            let mut due: AddrSet = registered.iter().copied().collect();
+            let mut ordered = Vec::with_capacity(registered.len());
+            ordered.extend(first.iter().copied().filter(|object| due.remove(object)));
+            ordered.extend(
+                registered
+                    .iter()
+                    .copied()
+                    .filter(|object| due.remove(object)),
+            );
+            registered = ordered;
+        }
         // One object needs no ordering, and most processes hold only a few registered ones.
         let order = if registered.len() < 2 {
             registered
@@ -183,6 +227,34 @@ impl Heap {
         for object in order {
             self.queue_finalizer(object);
         }
+    }
+
+    /// Every object `roots` reach through all their references (types included), `roots`
+    /// themselves too, without entering the objects of `fence`.
+    fn reached_from(&self, roots: &[NonNull<GcHeader>], fence: &[NonNull<GcHeader>]) -> AddrSet {
+        let fenced: AddrSet = fence.iter().copied().collect();
+        let mut reached = AddrSet::default();
+        let mut stack: Vec<NonNull<GcHeader>> = roots
+            .iter()
+            .copied()
+            .filter(|&object| self.is_object_start(object) && !fenced.contains(&object))
+            .collect();
+        let mut tracer = Tracer::new();
+        while let Some(object) = stack.pop() {
+            if !reached.insert(object) {
+                continue;
+            }
+            self.trace_children(object, &mut tracer);
+            for child in tracer.drain() {
+                if !reached.contains(&child)
+                    && !fenced.contains(&child)
+                    && self.is_object_start(child)
+                {
+                    stack.push(child);
+                }
+            }
+        }
+        reached
     }
 
     /// Marks `object` finalized and appends it to the queue; an object already finalized is
@@ -232,7 +304,9 @@ impl Heap {
         // a socket, change its class or publish it and observe gc.is_finalized().
         if dead.iter().all(|object| {
             // SAFETY: discovered objects are allocated until the sweep.
-            unsafe { object.as_ref() }.flags().contains(GcFlags::INERT_FINALIZER)
+            unsafe { object.as_ref() }
+                .flags()
+                .contains(GcFlags::INERT_FINALIZER)
         }) {
             return;
         }
@@ -343,7 +417,8 @@ impl Heap {
 /// The strongly connected components of that graph are taken in topological order (referrers
 /// first); among components free to go next, the one holding the earliest registration goes
 /// first, and the members of one component go in registration order. Components without a
-/// member of `objects` (objects in between) only carry edges.
+/// member of `objects` (objects in between) only carry edges and go as soon as they are free,
+/// so they never hold back the objects they lead to.
 ///
 /// Every object of the graph gets a dense index and its children are traced once
 /// ([`Tarjan`]); the components and their edges are flat arrays of indices. Everything is
@@ -383,7 +458,8 @@ fn referrers_first(
                 .iter()
                 .map(|&member| rank[member as usize])
                 .min()
-                .unwrap_or(UNRANKED)
+                .filter(|&position| position != UNRANKED)
+                .unwrap_or(0)
         })
         .collect();
     let mut predecessors = vec![0_usize; count];
@@ -660,7 +736,7 @@ mod tests {
                 .iter()
                 .filter_map(|member| rank.get(member).copied())
                 .min()
-                .unwrap_or(usize::MAX)
+                .unwrap_or(0)
         };
         let mut ready: BinaryHeap<Reverse<(usize, usize)>> = (0..components.len())
             .filter(|&component| predecessors[component] == 0)
@@ -872,6 +948,16 @@ mod tests {
             assert_eq!(old, new, "round {round}: edges {edges:?}, roots {roots:?}");
             assert_eq!(new.len(), roots.len());
         }
+    }
+
+    #[test]
+    fn objects_in_between_do_not_delay_what_they_lead_to() {
+        // 0 refers to 2 through 1 (not one of the objects), 3 is unrelated: 2 is free once 0
+        // went and comes before 3, which was registered after it.
+        let edges = vec![vec![1], vec![2], Vec::new(), Vec::new()];
+        let (old, new) = both_orders(&edges, &[0, 2, 3]);
+        assert_eq!(new, [0, 2, 3]);
+        assert_eq!(old, new);
     }
 
     #[test]

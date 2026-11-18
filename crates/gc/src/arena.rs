@@ -17,6 +17,7 @@
 
 use core::mem;
 use core::ptr::{self, NonNull};
+use core::slice;
 
 use abi::GcHeader;
 
@@ -46,7 +47,7 @@ pub enum Scope {
 /// walk marks without ageing. Majors defer the side age update until their final sweep
 /// so the remark can still find young objects marked between slices.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mark {
+pub enum Mark {
     /// The ordinary roots and remembered edges of a minor.
     Minor,
     /// Newly queued finalizers and their referents in a minor.
@@ -138,6 +139,11 @@ pub struct Arena {
     /// so an arena of large slots costs a few words, not a bitmap for 16-byte slots.
     bits: Box<[u64]>,
 }
+
+/// The byte a sweep fills freed slots (and dead large objects) with while poisoning is on (debug
+/// builds and `--gc-verify`): a freed object then reads as kind 0xcb (unregistered) with a
+/// non-canonical type pointer, so a use after free traps or fails verification at once.
+pub const POISON: u8 = 0xcb;
 
 /// Bitmap of allocated slots.
 const ALLOCATED: usize = 0;
@@ -356,13 +362,22 @@ impl Arena {
         }
     }
 
-    /// Frees unmarked slots and clears all marks. Minor rescue marks leave the age young.
-    fn reclaim(&mut self, scope: Scope) {
+    /// Frees every slot `scope` frees (by clearing its bits; with `poison` the freed slots are
+    /// also filled with [`POISON`], else their bytes stay as they are) and clears all marks.
+    fn reclaim(&mut self, scope: Scope, poison: bool) {
         for word in 0..self.word_count() {
             let survivors = match scope {
                 Scope::Young => self.at(MARKS, word) | self.at(OLD, word),
                 Scope::Full => self.at(MARKS, word),
             };
+            if poison {
+                for bit in Bits(self.at(ALLOCATED, word) & !survivors) {
+                    let slot = self.slot(word * 64 + bit).cast::<u8>();
+                    // SAFETY: a dead object's slot, `class.bytes()` long inside the chunk; the
+                    // sweep released it and nothing may refer to it any more.
+                    unsafe { slot.as_ptr().write_bytes(POISON, self.class.bytes()) };
+                }
+            }
             *self.at_mut(ALLOCATED, word) = survivors;
             if scope == Scope::Full {
                 *self.at_mut(OLD, word) = survivors;
@@ -371,6 +386,25 @@ impl Arena {
             *self.at_mut(RELEASE, word) &= survivors;
             *self.at_mut(MARKS, word) = 0;
         }
+    }
+
+    /// [`Arenas::written_free_slot`] for this arena.
+    fn written_free_slot(&self) -> Option<(usize, usize)> {
+        let size = self.class.bytes();
+        (0..self.slot_count)
+            .filter(|&slot| !self.is_allocated(slot))
+            .find_map(|slot| {
+                let start = self.slot(slot).cast::<u8>().as_ptr();
+                // SAFETY: a free slot of this committed chunk: `size` readable bytes that no
+                // object owns.
+                let bytes = unsafe { slice::from_raw_parts(start, size) };
+                let fill = bytes[0];
+                let fill = if fill == POISON { POISON } else { 0 };
+                bytes
+                    .iter()
+                    .position(|&byte| byte != fill)
+                    .map(|offset| (start.addr(), start.addr() + offset))
+            })
     }
 
     /// The objects whose bits are set in every bitmap of `maps` and clear in every bitmap of
@@ -485,6 +519,55 @@ impl Arenas {
         Some((arena, offset & (ARENA_SIZE - 1)))
     }
 
+    /// Reclaims an unpublished slot, returning its size, age, freeze bit and cursor reuse;
+    /// with `poison` the slot is filled with [`POISON`], as a sweep fills what it frees.
+    ///
+    /// # Safety
+    /// `addr` starts a live unpublished arena object whose size class owns `cursor`.
+    pub unsafe fn discard(
+        &mut self,
+        addr: usize,
+        cursor: &mut Cursor,
+        reuse: bool,
+        poison: bool,
+    ) -> (usize, bool, bool, bool) {
+        let (arena, offset) = self.locate(addr).expect("an arena object");
+        // SAFETY: the address denotes a live arena object.
+        let entry = unsafe { &mut *arena };
+        let slot = entry.slot_of(offset);
+        let word = slot / 64;
+        let bit = 1 << (slot % 64);
+        debug_assert_eq!(entry.slot(slot).addr().get(), addr);
+        debug_assert_ne!(entry.at(ALLOCATED, word) & bit, 0);
+        debug_assert_eq!(entry.at(REGISTERED, word) & bit, 0);
+        let old = entry.at(OLD, word) & bit != 0;
+        let frozen = entry.at(FROZEN, word) & bit != 0;
+        for map in [ALLOCATED, OLD, MARKS, FROZEN, RELEASE] {
+            *entry.at_mut(map, word) &= !bit;
+        }
+        if poison {
+            // SAFETY: the relinquished object's slot, `class.bytes()` long inside the chunk.
+            unsafe {
+                entry
+                    .slot(slot)
+                    .cast::<u8>()
+                    .as_ptr()
+                    .write_bytes(POISON, entry.class.bytes());
+            }
+        }
+        let mut reissued = false;
+        if cursor.arena == arena {
+            if reuse && cursor.alloc_word == entry.at_mut(ALLOCATED, word) {
+                // Preserve a capped cursor's rewind position.
+                cursor.free |= bit;
+                reissued = true;
+            } else {
+                cursor.next_word = cursor.next_word.min(word);
+            }
+        }
+        (entry.class.bytes(), old, frozen, reissued)
+    }
+
     /// The allocated arena object whose slot contains `addr`, if any.
     #[inline]
     pub fn object_containing(&self, addr: usize) -> Option<NonNull<GcHeader>> {
@@ -508,9 +591,7 @@ impl Arenas {
             "{addr:#x} points into a chunk that is not an arena"
         );
         // SAFETY: non-null table entries are live descriptors owned by this table.
-        Some(unsafe { arena.as_mut() }.map_or((false, false), |arena| {
-            arena.mark(offset, walk)
-        }))
+        Some(unsafe { arena.as_mut() }.map_or((false, false), |arena| arena.mark(offset, walk)))
     }
 
     /// Records that the arena object starting at `addr` is registered for finalization:
@@ -697,11 +778,14 @@ impl Arenas {
         descriptors + self.table.capacity() * size_of::<*mut Arena>() + lists * size_of::<usize>()
     }
 
-    /// Releases and frees dead slots. Arenas with room remain available even when the next
-    /// minor must sweep them again. Reset all cursors before the next allocation.
+    /// Frees every object `scope` frees, handing it to `release` first (and with `poison`
+    /// filling its slot with [`POISON`] after). Empty arenas are closed. Arenas with free
+    /// slots are available for allocation even when the next minor must sweep them again.
+    /// Reset all cursors before the next allocation.
     pub fn sweep(
         &mut self,
         scope: Scope,
+        poison: bool,
         release: &mut impl FnMut(NonNull<GcHeader>),
     ) -> Census {
         let mut young = mem::take(&mut self.young);
@@ -728,7 +812,7 @@ impl Arenas {
                 self.close_arena(chunk);
                 return false;
             }
-            arena.reclaim(scope);
+            arena.reclaim(scope, poison);
             if counts.objects < slot_count && arena.available.is_none() {
                 let list = &mut self.available[class.index()];
                 arena.available = Some(list.len());
@@ -748,6 +832,13 @@ impl Arenas {
         }
         self.young = young;
         census
+    }
+
+    /// The first free slot holding bytes other than zeros (never used since its chunk was
+    /// committed) or [`POISON`] (freed by a poisoning sweep), with the address of the first
+    /// such byte; meaningful only while every sweep has poisoned.
+    pub fn written_free_slot(&self) -> Option<(usize, usize)> {
+        self.arenas().find_map(Arena::written_free_slot)
     }
 
     /// Every arena descriptor in use.
@@ -974,6 +1065,7 @@ impl Cursor {
 }
 
 /// Whether a new object's kind has a release function the sweep must call when it dies.
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Release {
     /// The kind owns memory outside the heap.
@@ -1015,12 +1107,12 @@ mod tests {
             let slot = allocate(&mut arenas);
             arenas.mark(slot.addr().get(), Mark::Rescue);
         }
-        arenas.sweep(Scope::Young, &mut |_| {});
+        arenas.sweep(Scope::Young, false, &mut |_| {});
         // All three have free slots. Take one; the minor closes the other two while
         // they are still listed as available and promotes the new occupant of the third.
         let live = allocate(&mut arenas);
         arenas.mark(live.addr().get(), Mark::Minor);
-        let next = arenas.sweep(Scope::Young, &mut |_| {});
+        let next = arenas.sweep(Scope::Young, false, &mut |_| {});
         assert_eq!((next.freed_objects, next.promoted_objects), (3, 1));
         assert_eq!(arenas.committed_bytes(), ARENA_SIZE);
         for _ in 0..3 {

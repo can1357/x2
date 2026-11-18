@@ -25,6 +25,7 @@ use std::time::Instant;
 
 use abi::{GcFlags, GcHeader, Value};
 
+use super::log::{Collection, perf_counter_ns};
 use super::{Heap, HeapStats, PAUSE_BUCKETS, update_flags};
 use crate::arena::{Census, Mark, Scope};
 use crate::native_stack;
@@ -96,6 +97,55 @@ pub struct Roots<'a> {
     kind: CollectionKind,
     /// Set for the verifier's call ([`Heap::verify`]).
     verify: bool,
+    /// Set for the verifier's second report, which looks for where a root that is no live
+    /// object came from ([`Heap::bad_root_source`]).
+    search: Option<&'a mut RootSearch>,
+}
+
+/// What the verifier's second report looks for: a root that is no live object
+/// ([`VerifyError::BadRoot`](crate::VerifyError::BadRoot)), the word that held it and the
+/// source's label for it ([`Roots::label`]).
+pub(super) struct RootSearch {
+    /// The bad root's address.
+    target: usize,
+    /// The address of the word that held it (0 when it was reported alone, as a value or an
+    /// object); `None` until it is reported.
+    found: Option<usize>,
+    /// The source's description of where it came from.
+    label: Option<String>,
+}
+
+impl RootSearch {
+    /// A search for the root `target`.
+    pub(super) const fn new(target: usize) -> Self {
+        Self {
+            target,
+            found: None,
+            label: None,
+        }
+    }
+
+    /// Notes the first word of `values` that holds the target.
+    fn find(&mut self, values: &[Value]) {
+        if self.found.is_none()
+            && let Some(value) = values
+                .iter()
+                .find(|value| value.is_heap() && value.addr() == self.target)
+        {
+            self.found = Some(ptr::from_ref(value).addr());
+        }
+    }
+
+    /// The suffix of the verifier's message: where the target was reported from.
+    pub(super) fn describe(&self) -> String {
+        match (self.found, &self.label) {
+            (None, _) => " (a second report did not find it)".to_owned(),
+            (Some(0), Some(label)) => format!(" (reported by {label})"),
+            (Some(0), None) => " (reported alone, by an unlabelled source)".to_owned(),
+            (Some(word), Some(label)) => format!(" (word {word:#x}: {label})"),
+            (Some(word), None) => format!(" (word {word:#x}, by an unlabelled source)"),
+        }
+    }
 }
 
 impl<'a> Roots<'a> {
@@ -106,6 +156,7 @@ impl<'a> Roots<'a> {
             tracer,
             kind,
             verify: false,
+            search: None,
         }
     }
 
@@ -116,6 +167,39 @@ impl<'a> Roots<'a> {
             tracer,
             kind: CollectionKind::Major,
             verify: true,
+            search: None,
+        }
+    }
+
+    /// The sink of the verifier's second report, which looks for where the root `search`
+    /// names came from: as [`Self::for_verifier`].
+    pub(super) const fn for_search(
+        heap: &'a Heap,
+        tracer: &'a mut Tracer,
+        search: &'a mut RootSearch,
+    ) -> Self {
+        Self {
+            heap,
+            tracer,
+            kind: CollectionKind::Major,
+            verify: true,
+            search: Some(search),
+        }
+    }
+
+    /// Names the source of a root that is no live object, for the verifier's message: when
+    /// this report is the verifier's search for one ([`Heap::verify`] found it) and the
+    /// source reported it since its previous call, `describe` is called once with the address
+    /// of the word that held it (0 when it was reported alone, through [`Self::value`] or
+    /// [`Self::object`]). A source calls this after each part of its report; otherwise it
+    /// costs one test.
+    #[inline]
+    pub fn label(&mut self, describe: impl FnOnce(usize) -> String) {
+        if let Some(search) = self.search.as_deref_mut()
+            && let Some(word) = search.found
+            && search.label.is_none()
+        {
+            search.label = Some(describe(word));
         }
     }
 
@@ -202,6 +286,9 @@ impl<'a> Roots<'a> {
 
     /// Reports root values held outside the value stack.
     pub fn values(&mut self, values: &[Value]) {
+        if let Some(search) = self.search.as_deref_mut() {
+            search.find(values);
+        }
         for &value in values {
             self.value(value);
         }
@@ -217,6 +304,12 @@ impl<'a> Roots<'a> {
         let Some(header) = NonNull::new(object.cast::<GcHeader>()) else {
             return;
         };
+        if let Some(search) = self.search.as_deref_mut()
+            && search.found.is_none()
+            && header.addr().get() == search.target
+        {
+            search.found = Some(0);
+        }
         if self.kind == CollectionKind::Minor
             // SAFETY: a reported root is the start of a heap object (the contract of every
             // reporting function), so its header is initialised and readable.
@@ -425,6 +518,7 @@ impl Heap {
             } else {
                 self.bytes_at_slice = self.stats.bytes_allocated;
                 self.objects_at_slice = self.stats.objects_allocated;
+                self.reclaimed = (0, 0);
                 self.external_at_slice = self.external_since_collection;
                 self.verify_point("after a marking slice");
             }
@@ -432,6 +526,16 @@ impl Heap {
             self.minor();
             if self.major_due() {
                 self.start_major();
+                // An allocation of a nursery or more would finish the cycle at the next step
+                // anyway ([`Self::slice_budget`]); finishing it now frees the garbage it
+                // finds before that allocation adds to the peak.
+                if !self.config.stress && pending >= self.config.budget_bytes {
+                    self.stats.mark_slices += 1;
+                    let budget = self.slice_budget(pending);
+                    if self.mark_slice(budget) {
+                        self.finish_major();
+                    }
+                }
             }
         }
         self.leave(started);
@@ -448,8 +552,9 @@ impl Heap {
     /// floating garbage. Paced by bytes, a cycle finishes within about one budget of
     /// allocation, and a single allocation of a budget or more finishes it at once.
     fn slice_budget(&self, pending: usize) -> usize {
-        let objects = (self.stats.objects_allocated - self.objects_at_slice) as usize;
-        let bytes = (self.stats.bytes_allocated - self.bytes_at_slice)
+        let objects =
+            (self.stats.objects_allocated - self.objects_at_slice - self.reclaimed.1) as usize;
+        let bytes = (self.stats.bytes_allocated - self.bytes_at_slice - self.reclaimed.0)
             .saturating_add(self.external_since_slice())
             .saturating_add(pending as u64);
         let budget = self.config.budget_bytes.max(1) as u128;
@@ -499,13 +604,21 @@ impl Heap {
         }
         let external = self.stats.external_bytes;
         self.stats.live_bytes - self.rescued.1 + external > self.major_limit()
-            || self.old_large_bytes + external > self.large_limit()
+            || self.large.old_leaf_bytes() + external > self.large_limit()
+    }
+
+    /// Objects allocated and not freed yet: the `heap_size` a collection logs.
+    const fn live_object_count(&self) -> u64 {
+        self.stats
+            .objects_allocated
+            .saturating_sub(self.stats.objects_collected)
     }
 
     /// A minor collection: marks the young objects reachable from the roots and the
     /// remembered owners, then keeps newly discovered finalizers and their referents young.
     fn minor(&mut self) {
         let started = Instant::now();
+        let heap_size = self.live_object_count();
         self.verify_point("before a minor collection");
         self.reset_cursors();
         let mut tracer = mem::take(&mut self.tracer);
@@ -544,7 +657,18 @@ impl Heap {
         let candidates =
             (census.freed_objects + census.promoted_objects + census.retained_young) as u64;
         self.stats.minor_candidates += candidates;
-        self.stats.minor_time += started.elapsed();
+        let elapsed = started.elapsed();
+        self.stats.minor_time += elapsed;
+        self.log.record(
+            0,
+            &Collection {
+                ts_stop: perf_counter_ns(),
+                duration: elapsed,
+                collected: census.freed_objects as u64,
+                candidates,
+                heap_size,
+            },
+        );
         self.count_young_survivors(&census);
         self.finish_collection(census);
         self.verify_point("after a minor collection");
@@ -578,6 +702,7 @@ impl Heap {
     /// marking, and sweeps the whole heap.
     fn finish_major(&mut self) {
         let started = Instant::now();
+        let heap_size = self.live_object_count();
         self.verify_point("before a major collection's final phase");
         self.reset_cursors();
         let mut tracer = mem::take(&mut self.tracer);
@@ -605,14 +730,30 @@ impl Heap {
         }
         self.marking = false;
         self.sweep_weak(Scope::Full);
+        // The census includes what the finalizers are about to keep for one more cycle, as
+        // CPython's cycle collector counts the garbage it finalizes and then frees in the same
+        // collection; the next census skips those objects. It runs before the root source's
+        // last sweep, which may cut edges of dead objects (the C API unbinds dead C objects)
+        // it must still see.
+        let garbage =
+            (self.cyclic_census.is_some() && !self.save_garbage).then(|| self.cyclic_garbage());
         self.queue_dead_finalizers(Scope::Full, &mut tracer);
         self.mark(&mut tracer, Mark::Major, usize::MAX);
-        // Marks are final here. The census runs before the root source's last sweep, which
-        // may cut edges of dead objects (the C API unbinds dead C objects) it must still see.
-        if let Some(found) = self.cyclic_census
-            && !self.save_garbage
+        if let Some(garbage) = garbage
+            && let Some(found) = self.cyclic_census
         {
-            self.cyclic_census = Some(found + self.cyclic_garbage().len());
+            let mut counted = 0;
+            for object in garbage {
+                let addr = object.addr().get();
+                if self.census_counted.contains(&addr) {
+                    continue;
+                }
+                counted += 1;
+                if self.is_marked(addr) {
+                    self.census_counted.insert(addr);
+                }
+            }
+            self.cyclic_census = Some(found + counted);
         }
         self.sweep_after_finalizers(Scope::Full);
         tracer.trim(MARK_STACK_KEPT);
@@ -633,11 +774,24 @@ impl Heap {
         self.stats.major_objects_collected += census.freed_objects as u64;
         self.stats.major_candidates += (census.freed_objects + census.objects) as u64;
         self.stats.major_time += started.elapsed();
+        // The cycle's marking slices count toward its duration (`major_time` only grows).
+        let duration = self.stats.major_time.saturating_sub(self.major_time_logged);
+        self.major_time_logged = self.stats.major_time;
+        self.log.record(
+            self.major_generation,
+            &Collection {
+                ts_stop: perf_counter_ns(),
+                duration,
+                collected: census.freed_objects as u64,
+                candidates: (census.freed_objects + census.objects) as u64,
+                heap_size,
+            },
+        );
         self.rescued = (0, 0);
         self.stats.live_objects = census.objects;
         self.stats.live_bytes = census.bytes;
         self.size_after_major = census.bytes + self.stats.external_bytes;
-        self.large_after_major = self.old_large_bytes + self.stats.external_bytes;
+        self.large_after_major = self.large.old_leaf_bytes() + self.stats.external_bytes;
         self.stress_minors = 0;
         self.finish_collection(census);
         self.verify_point("after a major collection");
@@ -673,9 +827,7 @@ impl Heap {
             }
         }
         self.reset_cursors();
-        let large = self.large.promote();
-        self.old_large_bytes += large.promoted_bytes;
-        let census = self.arenas.promote().plus(large);
+        let census = self.arenas.promote().plus(self.large.promote());
         self.count_young_survivors(&census);
         self.stats.promoted_objects += census.promoted_objects as u64;
         self.cards.get_mut().clear();
@@ -730,10 +882,17 @@ impl Heap {
         }
     }
 
+    /// Whether an allocated object starts at `addr`.
+    fn is_allocated_at(&self, addr: usize) -> bool {
+        self.object_containing(addr)
+            .is_some_and(|object| object.addr().get() == addr)
+    }
+
     /// Keep the old population and replace (don't accumulate) the young population.
-    fn count_young_survivors(&mut self, census: &Census) {
-        self.stats.live_objects =
-            self.stats.live_objects - self.rescued.0 + census.promoted_objects + census.retained_young;
+    const fn count_young_survivors(&mut self, census: &Census) {
+        self.stats.live_objects = self.stats.live_objects - self.rescued.0
+            + census.promoted_objects
+            + census.retained_young;
         self.stats.live_bytes =
             self.stats.live_bytes - self.rescued.1 + census.promoted_bytes + census.retained_bytes;
         self.rescued = (census.retained_young, census.retained_bytes);
@@ -741,6 +900,11 @@ impl Heap {
 
     /// Bookkeeping shared by minor and major collections once the sweep is done.
     fn finish_collection(&mut self, census: Census) {
+        if !self.census_counted.is_empty() {
+            let mut counted = mem::take(&mut self.census_counted);
+            counted.retain(|&addr| self.is_allocated_at(addr));
+            self.census_counted = counted;
+        }
         let stats = &mut self.stats;
         stats.collections += 1;
         stats.objects_collected += census.freed_objects as u64;
@@ -748,6 +912,7 @@ impl Heap {
         stats.promoted_objects += census.promoted_objects as u64;
         self.bytes_at_collection = stats.bytes_allocated;
         self.objects_at_collection = stats.objects_allocated;
+        self.reclaimed = (0, 0);
         self.external_since_collection = 0;
         self.note_committed();
         if let Some(mut source) = self.roots {
@@ -756,12 +921,18 @@ impl Heap {
         }
     }
 
-    /// Runs the verifier in verify mode and panics with `point` on the first error.
+    /// Runs the verifier in verify mode and panics with `point` on the first error; a root
+    /// that is no live object is followed by where the root source reported it from.
     fn verify_point(&self, point: &str) {
         if self.config.verify
             && let Err(error) = self.verify()
         {
-            panic!("heap verification failed {point}: {error}");
+            let source = if let crate::VerifyError::BadRoot { target } = error {
+                self.bad_root_source(target)
+            } else {
+                String::new()
+            };
+            panic!("heap verification failed {point}: {error}{source}");
         }
     }
 
@@ -776,9 +947,16 @@ impl Heap {
         #[cfg(debug_assertions)]
         let mut spill_start = None;
         let heap = &*self;
-        let floor = self.native_floor;
+        let start = if let Some(roots) = self.allocation_roots {
+            // The new object's type may be held only in an argument register, and the
+            // header won't point to it until allocation completes.
+            tracer.object(roots.ty);
+            native_stack::ScanStart::Allocation(roots.floor)
+        } else {
+            native_stack::ScanStart::Current(self.native_floor)
+        };
         let skip = own..own + size_of::<Self>();
-        native_stack::spill_and_scan(base, floor, skip, &mut |location, word| {
+        native_stack::spill_and_scan(base, start, skip, &mut |location, word| {
             // The first location visited is the start of the register spill buffer.
             #[cfg(debug_assertions)]
             let register = location
@@ -873,6 +1051,8 @@ impl Heap {
 
     /// Frees every object `scope` frees after running its kind's release function.
     fn sweep(&mut self, scope: Scope) -> Census {
+        let poison = self.poisons();
+        self.always_poisoned &= poison;
         let kinds = &self.kinds;
         let observer = self.observer;
         let mut released = 0;
@@ -883,13 +1063,9 @@ impl Heap {
             // SAFETY: the sweep hands each dead object over exactly once, before freeing it.
             released += unsafe { kinds.release(object) };
         };
-        let small = self.arenas.sweep(scope, &mut release);
-        let large = self.large.sweep(scope, &mut release);
+        let small = self.arenas.sweep(scope, poison, &mut release);
+        let large = self.large.sweep(scope, poison, &mut release);
         self.stats.external_bytes = self.stats.external_bytes.saturating_sub(released);
-        self.old_large_bytes = match scope {
-            Scope::Young => self.old_large_bytes + large.promoted_bytes,
-            Scope::Full => large.bytes,
-        };
         small.plus(large)
     }
 }
@@ -932,11 +1108,12 @@ mod tests {
     use core::ptr::{self, NonNull};
     use core::slice;
 
-    use abi::{GcFlags, GcHeader, Kind, Value};
+    use abi::{GcFlags, GcHeader, Kind, ObjKind, Value};
 
-    use crate::arena::ARENA_SIZE;
+    use crate::arena::{ARENA_SIZE, POISON};
     use crate::error::{HeapError, VerifyError};
     use crate::heap::{CollectionKind, HeapConfig, Stress};
+    use crate::kind::KindOps;
     use crate::size_class::MAX_SMALL_SIZE;
     use crate::test_fixture::{
         Fixture, Holder, NODE, Node, PAIR, Pair, Parked, hide, int, released_nodes, scrub_stack,
@@ -1757,6 +1934,36 @@ mod tests {
         assert_eq!(fixture.heap.verify(), Ok(()));
     }
 
+    /// In a debug build a sweep fills every slot it frees with the poison, and `verify`
+    /// reports a free slot written after that: a read through a dangling reference sees the
+    /// poison, a write through one fails verification.
+    #[test]
+    fn freed_slots_are_poisoned_and_writes_to_them_fail_verification() {
+        let mut fixture = Fixture::small();
+        // A survivor keeps the arena open, so the freed slot stays mapped.
+        root_pair(&mut fixture, int(1));
+        let garbage = garbage_pair(&mut fixture, size_of::<Pair>());
+        scrub_stack();
+        collect_young(&mut fixture);
+        assert_reclaimed(&fixture, garbage);
+        let slot = unhide(garbage) as *mut u8;
+        // SAFETY: the freed slot lies in the open arena chunk of the survivor's class.
+        let bytes = unsafe { slice::from_raw_parts(slot, size_of::<Pair>()) };
+        assert!(bytes.iter().all(|&byte| byte == POISON));
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        // SAFETY: as above; the write is the bug the check exists for.
+        unsafe { slot.add(8).write(0) };
+        assert_eq!(
+            fixture.heap.verify(),
+            Err(VerifyError::FreedSlotWritten {
+                slot: unhide(garbage),
+                at: unhide(garbage) + 8,
+            })
+        );
+        // SAFETY: as above; restores the poison.
+        unsafe { slot.add(8).write(POISON) };
+    }
+
     /// Ordinary minor roots always promote: a caller that allocated an owner before a minor
     /// stores an object it also held across that minor into the owner without a barrier (it
     /// believes the owner young). The minor promoted both, so the next minor, with the owner
@@ -2484,14 +2691,22 @@ mod tests {
         assert_eq!(first_of(&fixture, child), int(2));
         let stats = *fixture.heap.stats();
         assert_eq!(
-            (stats.objects_collected, stats.promoted_objects, stats.live_objects),
+            (
+                stats.objects_collected,
+                stats.promoted_objects,
+                stats.live_objects
+            ),
             (0, 2, 2)
         );
         assert_eq!(stats.finalizers_queued, 1);
         assert_eq!(fixture.heap.verify(), Ok(()));
         assert_eq!(pop_finalizer(&mut fixture), Some(parent));
         collect_young(&mut fixture);
-        assert_eq!(first_of(&fixture, child), int(2), "old objects die in majors");
+        assert_eq!(
+            first_of(&fixture, child),
+            int(2),
+            "old objects die in majors"
+        );
         collect(&mut fixture);
         assert_reclaimed(&fixture, parent);
         assert_reclaimed(&fixture, child);
@@ -2544,7 +2759,11 @@ mod tests {
         assert_eq!(first_of(&fixture, shared), int(2));
         let stats = *fixture.heap.stats();
         assert_eq!(
-            (stats.objects_collected, stats.promoted_objects, stats.live_objects),
+            (
+                stats.objects_collected,
+                stats.promoted_objects,
+                stats.live_objects
+            ),
             (2, 2, 2)
         );
         assert_eq!(fixture.heap.verify(), Ok(()));
@@ -2584,7 +2803,11 @@ mod tests {
         assert_eq!(first_of(&fixture, fresh), int(42));
         let stats = *fixture.heap.stats();
         assert_eq!(
-            (stats.objects_collected, stats.promoted_objects, stats.live_objects),
+            (
+                stats.objects_collected,
+                stats.promoted_objects,
+                stats.live_objects
+            ),
             (0, 4, 4)
         );
         assert_eq!(fixture.heap.finalizers_pending(), 0);
@@ -2835,54 +3058,106 @@ mod tests {
         assert_eq!(fixture.heap.major_limit(), fixture.heap.config.budget_bytes);
     }
 
-    /// Large objects promoted since the last major start the next one once they outgrow
-    /// the large bytes that major left by the growth percentage (at least one nursery),
-    /// however small the rest of the old generation is.
+    /// Old large objects without references start a major once they outgrow what the last
+    /// major left by its allowance (here the four-nursery floor), however small the rest of
+    /// the old generation is.
     #[test]
-    fn promoted_large_bytes_start_a_major() {
+    fn promoted_leaf_bytes_start_a_major() {
         let mut fixture = Fixture::small();
+        register_str(&mut fixture);
         let owner = root_pair(&mut fixture, int(1));
         collect(&mut fixture);
-        assert_eq!(fixture.heap.old_large_bytes, 0);
+        assert_eq!(fixture.heap.large.old_leaf_bytes(), 0);
         assert!(!fixture.heap.major_due());
-        let size = 3 << 20;
-        let data = fixture.heap.alloc_buffer(size).expect("buffer");
-        // SAFETY: a buffer's header precedes its data in the same allocation.
-        let buffer = unsafe { data.sub(GcHeader::SIZE) }.cast::<GcHeader>();
-        let owner_header = fixture
+        let leaf = store_large_str(&mut fixture, owner);
+        collect_young(&mut fixture);
+        assert!(is_old(&fixture, leaf));
+        assert_eq!(fixture.heap.large.old_leaf_bytes(), LEAF);
+        assert!(
+            fixture.heap.major_due(),
+            "9 MiB promoted past four nurseries"
+        );
+        collect(&mut fixture);
+        assert_eq!(
+            fixture.heap.large.old_leaf_bytes(),
+            LEAF,
+            "held by the owner"
+        );
+        assert_eq!(fixture.heap.large_after_major, LEAF);
+        assert!(!fixture.heap.major_due());
+        let marked = fixture.heap.size_after_major - LEAF;
+        assert_eq!(
+            fixture.heap.large_limit(),
+            LEAF + marked
+                .max(LEAF / 200 * 50)
+                .max(4 * fixture.heap.config.budget_bytes)
+        );
+        store_large_buffer(&mut fixture, owner, false);
+        collect(&mut fixture);
+        assert_eq!(fixture.heap.large.old_leaf_bytes(), 0);
+    }
+
+    /// A minor that starts a major cycle before an allocation of a nursery or more finishes
+    /// the cycle at once, so the garbage it finds is freed before that allocation.
+    #[test]
+    fn a_major_started_before_a_nursery_sized_allocation_finishes_at_once() {
+        let mut fixture = Fixture::small();
+        register_str(&mut fixture);
+        let owner = root_pair(&mut fixture, int(1));
+        collect(&mut fixture);
+        let leaf = store_large_str(&mut fixture, owner);
+        collect_young(&mut fixture);
+        assert!(is_old(&fixture, leaf));
+        store_large_buffer(&mut fixture, owner, false);
+        let majors = fixture.heap.stats().major_collections;
+        let budget = fixture.heap.config.budget_bytes;
+        scrub_stack();
+        fixture.heap.alloc_buffer(budget).expect("buffer");
+        assert_eq!(fixture.heap.stats().major_collections, majors + 1);
+        assert!(!fixture.heap.marking);
+        // The str was the only old leaf object (its mapping may hold the new buffer now).
+        assert_eq!(
+            fixture.heap.large.old_leaf_bytes(),
+            0,
+            "freed before the allocation"
+        );
+    }
+
+    /// The size of the strs of [`store_large_str`]: past the leaf trigger's four-nursery
+    /// floor.
+    const LEAF: usize = 9 << 20;
+
+    /// Registers `Str`, a kind without references, for the strs of [`store_large_str`].
+    fn register_str(fixture: &mut Fixture) {
+        const unsafe fn size(_: NonNull<GcHeader>) -> usize {
+            LEAF
+        }
+        let ops = KindOps {
+            trace: None,
+            size,
+            release: None,
+        };
+        fixture.heap.register_kind(ObjKind::Str, ops);
+    }
+
+    /// Stores a fresh [`LEAF`]-byte str (a kind without references) in the second field of
+    /// the pair `owner`; returns it hidden.
+    #[inline(never)]
+    fn store_large_str(fixture: &mut Fixture, owner: usize) -> usize {
+        let leaf = fixture
+            .heap
+            .alloc(ObjKind::Str, ptr::null_mut(), LEAF)
+            .expect("large str");
+        let owner = fixture
             .heap
             .object_containing(unhide(owner))
             .expect("allocated");
         // SAFETY: the owner is an allocated pair and nothing else refers to its fields.
         unsafe {
-            (*owner_header.cast::<Pair>().as_ptr()).second = value(buffer);
+            (*owner.cast::<Pair>().as_ptr()).second = value(leaf);
         }
-        fixture.heap.barrier(owner_header);
-        let promoted = fixture
-            .heap
-            .large
-            .capacity(buffer.addr().get())
-            .expect("large");
-        collect_young(&mut fixture);
-        assert!(is_old(&fixture, hide(buffer.addr().get())), "too big to stay young");
-        assert!(fixture.heap.old_large_bytes >= promoted);
-        assert!(
-            fixture.heap.old_large_bytes > fixture.heap.large_limit(),
-            "3 MiB promoted past one nursery"
-        );
-        assert!(fixture.heap.major_due());
-        collect(&mut fixture);
-        let left = fixture.heap.old_large_bytes;
-        assert!(left >= promoted, "still held by the owner");
-        assert_eq!(fixture.heap.large_after_major, left);
-        assert!(!fixture.heap.major_due());
-        assert_eq!(
-            fixture.heap.large_limit(),
-            left + (left / 100 * 50).max(fixture.heap.config.budget_bytes)
-        );
-        store_large_buffer(&mut fixture, owner, false);
-        collect(&mut fixture);
-        assert_eq!(fixture.heap.old_large_bytes, 0);
+        fixture.heap.barrier(owner);
+        hide(leaf.addr().get())
     }
 
     #[test]
@@ -3205,6 +3480,45 @@ mod tests {
         assert_eq!(flags_of(&fixture, old), GcFlags::EMPTY);
         collect_young(&mut fixture);
         assert_reclaimed(&fixture, old);
+    }
+
+    /// Roots a large buffer in stack slot 0 (its owner), makes it old, marks it in a major
+    /// cycle left running, moves it past its reservation with the root moved to the copy, and
+    /// returns the hidden header address of the buffer left behind.
+    #[inline(never)]
+    fn buffer_moved_while_marked(fixture: &mut Fixture) -> usize {
+        let old = root_large_buffer(fixture, 0);
+        fixture.heap.promote_all();
+        mark_to_completion(fixture);
+        let size = 16 << 10;
+        let header = fixture
+            .heap
+            .object_containing(unhide(old))
+            .expect("allocated");
+        // SAFETY: a buffer's data follows its header in the same allocation.
+        let buffer = unsafe { header.cast::<u8>().add(GcHeader::SIZE) };
+        // SAFETY: the root keeps `buffer`, which holds `size` bytes; four times the size
+        // exceeds its reservation.
+        let moved = unsafe { fixture.heap.resize_buffer(buffer, size, 4 * size) }.expect("moved");
+        assert_ne!(moved, buffer, "past the reservation the buffer is copied");
+        // SAFETY: as above, for the copy.
+        let copy = unsafe { moved.sub(GcHeader::SIZE) }.cast::<GcHeader>();
+        fixture.roots().stack[0] = value(copy);
+        old
+    }
+
+    #[test]
+    fn a_buffer_the_running_major_marked_stays_old_when_moved() {
+        // float_ops under `--jit=on --gc-verify` (Nov 18): the cycle's sweep kept the demoted
+        // buffer (marked) and made it old again without `OLD`/`WATCH` in its header.
+        let mut fixture = Fixture::small();
+        fixture.heap.set_verify(true);
+        let old = buffer_moved_while_marked(&mut fixture);
+        assert!(is_old(&fixture, old), "marked by the cycle: not demoted");
+        assert_eq!(flags_of(&fixture, old), PROMOTED);
+        finish_cycle(&mut fixture);
+        assert!(is_old(&fixture, old), "survives the cycle that marked it");
+        assert_eq!(flags_of(&fixture, old), PROMOTED);
     }
 
     #[test]

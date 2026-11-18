@@ -160,6 +160,11 @@ impl Tracer {
         self.pending.clear();
     }
 
+    /// Removes every pending reference to `object` before its address is reused.
+    pub(crate) fn remove_pending(&mut self, object: NonNull<GcHeader>) {
+        self.pending.retain(|&pending| pending != object);
+    }
+
     /// The reported references not taken yet.
     pub(crate) fn pending(&self) -> &[NonNull<GcHeader>] {
         &self.pending
@@ -173,7 +178,7 @@ impl Tracer {
 
 #[cfg(test)]
 mod tests {
-    use core::ptr;
+    use core::ptr::{self, NonNull};
 
     use abi::{GcHeader, Kind, Value};
 
@@ -201,5 +206,18 @@ mod tests {
         }
         assert_eq!(reported, [0x3000, 0x2000, 0x1000]);
         assert!(tracer.pop().is_none());
+    }
+
+    #[test]
+    fn removes_all_pending_copies_of_a_retired_object() {
+        let [a, b, c] = [0x1000, 0x2000, 0x3000].map(|addr| {
+            NonNull::new(ptr::without_provenance_mut::<GcHeader>(addr)).expect("non-null address")
+        });
+        let mut tracer = Tracer::new();
+        for object in [a, b, a, c, a] {
+            tracer.object(object.as_ptr());
+        }
+        tracer.remove_pending(a);
+        assert_eq!(tracer.pending(), [b, c]);
     }
 }

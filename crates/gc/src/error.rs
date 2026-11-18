@@ -119,6 +119,15 @@ pub enum VerifyError {
         /// The unmarked object it refers to.
         target: usize,
     },
+    /// A free arena slot holds bytes other than zeros (never used) or the poison a sweep
+    /// fills freed slots with: something wrote through a pointer to a dead object (poisoning
+    /// is on in debug builds and under `--gc-verify`).
+    FreedSlotWritten {
+        /// The free slot.
+        slot: usize,
+        /// The first byte that is neither zero nor the poison.
+        at: usize,
+    },
 }
 
 impl fmt::Display for VerifyError {
@@ -165,6 +174,10 @@ impl fmt::Display for VerifyError {
             Self::LostEdge { object, target } => write!(
                 f,
                 "marked object {object:#x} refers to unmarked {target:#x} without being remembered"
+            ),
+            Self::FreedSlotWritten { slot, at } => write!(
+                f,
+                "free slot {slot:#x} was written at {at:#x} after a sweep freed it"
             ),
         }
     }
