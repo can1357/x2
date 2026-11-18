@@ -13,7 +13,11 @@
 //!   program's.
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::hint::black_box;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -45,10 +49,90 @@ static CAPI_OS_HOOKS: capi::pyos::OsHooks = capi::pyos::OsHooks {
     after_fork_child: builtins::stdlib::posix::capi_after_fork_child,
 };
 
+unsafe extern "C" {
+    fn fcntl(fd: core::ffi::c_int, command: core::ffi::c_int, ...) -> core::ffi::c_int;
+    fn close(fd: core::ffi::c_int) -> core::ffi::c_int;
+}
+
+/// `F_GETFD` (1 on macOS and Linux).
+const F_GETFD: core::ffi::c_int = 1;
+
+/// Bit `fd` is set when the standard descriptor `fd` (0–2) was closed when the process started.
+static CLOSED_AT_START: AtomicU8 = AtomicU8::new(0);
+
+/// Records which standard descriptors are closed at start-up. Rust's runtime reopens closed
+/// ones on `/dev/null` before `main` (`std`'s `sanitize_standard_fds`, run by `lang_start`),
+/// after which a closed descriptor and a `/dev/null` redirection look alike; a static
+/// initializer runs before that.
+extern "C" fn probe_standard_fds() {
+    let mut closed = 0;
+    for fd in 0..3 {
+        // SAFETY: `F_GETFD` only queries the descriptor table; it fails only for a descriptor
+        // that is not open.
+        if unsafe { fcntl(fd, F_GETFD) } == -1 {
+            closed |= 1 << fd;
+        }
+    }
+    CLOSED_AT_START.store(closed, Ordering::Relaxed);
+}
+
+/// Runs [`probe_standard_fds`] as a static initializer, before Rust's runtime start-up.
+#[used]
+#[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+static PROBE_STANDARD_FDS: extern "C" fn() = probe_standard_fds;
+
+/// Closes again the standard descriptors that were closed when the process started (Rust's
+/// runtime opened `/dev/null` on them): CPython leaves them closed, so `sys.stdin`,
+/// `sys.stdout` and `sys.stderr` are `None` for them.
+fn reclose_standard_fds() {
+    let closed = CLOSED_AT_START.load(Ordering::Relaxed);
+    for fd in 0..3 {
+        if closed & (1 << fd) != 0 {
+            // SAFETY: closes the `/dev/null` descriptor Rust's runtime opened; nothing holds it.
+            unsafe { close(fd) };
+        }
+    }
+}
+
+/// Records where this binary's build keeps the checkout and the C modules
+/// (`vm::program::BuildTree`, which says why only this crate compiles them in).
+fn record_build_tree() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let checkout = manifest
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(manifest)
+        .to_path_buf();
+    // `OUT_DIR` is `<profile>/build/cli-<hash>/out`, or `<profile>/build/cli/<hash>/out` in
+    // Cargo's newer layout; `vm`'s build script publishes the C modules to
+    // `<profile>/lib-dynload` (`publish_beside_binaries` in `crates/vm/build_cext.rs`).
+    let out = Path::new(env!("OUT_DIR"));
+    let profile = out
+        .ancestors()
+        .skip(2)
+        .take(2)
+        .find(|directory| directory.file_name() == Some("build".as_ref()))
+        .and_then(Path::parent)
+        .unwrap_or(out);
+    program::set_build_tree(program::BuildTree {
+        checkout,
+        dynload: profile.join("lib-dynload"),
+    });
+}
+
 fn main() -> ExitCode {
     // Keeps the C API symbols extensions resolve at load time alive through LTO.
     std::hint::black_box(&capi::exports::KEEP);
-    let args: Vec<String> = env::args().skip(1).collect();
+    reclose_standard_fds();
+    record_build_tree();
+    let raw: Vec<OsString> = env::args_os().skip(1).collect();
+    // Options and targets are parsed from the text; arguments that are not UTF-8 reach
+    // `sys.argv` surrogate-escaped from `raw` ([`run_program`]).
+    let args: Vec<String> = raw
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     if args
         .first()
         .is_some_and(|first| first.starts_with("--dump=") || first == "--parse-throughput")
@@ -61,7 +145,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    run_program(&args)
+    run_program(&args, &raw)
 }
 
 /// Clears the OS name Rust's runtime gives the main thread on Apple targets ("main"): CPython's
@@ -75,11 +159,14 @@ fn clear_main_thread_name() {
     unsafe { pthread_setname_np(c"".as_ptr()) };
 }
 
-/// The run mode: parses the command line, starts an interpreter and runs the target.
-fn run_program(args: &[String]) -> ExitCode {
+/// The run mode: parses the command line (`args`, the text of the OS arguments `raw`),
+/// starts an interpreter and runs the target.
+fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
     #[cfg(target_vendor = "apple")]
     clear_main_thread_name();
-    let program_name = env::args().next().unwrap_or_else(|| "x2".to_owned());
+    let program_name = env::args_os()
+        .next()
+        .map_or_else(|| "x2".to_owned(), |name| name.to_string_lossy().into_owned());
     let invocation = match program::parse_command_line(args, &|name| env::var(name).ok()) {
         Ok(program::Command::Run(invocation)) => invocation,
         Ok(program::Command::Version(level)) => {
@@ -103,6 +190,19 @@ fn run_program(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let trailing = program::trailing_argv(&invocation);
+    let os_tail = &raw[raw.len() - trailing..];
+    if let program::Target::Command(code) = &invocation.target
+        && let Some(arg) = raw.len().checked_sub(trailing + 1).and_then(|at| raw.get(at))
+        && arg.to_str().is_none()
+    {
+        // The argument is the command, or an ASCII option cluster ending in `c` before it.
+        let prefix = arg.to_string_lossy().len() - code.len();
+        if let Some(message) = program::undecodable_command(&arg.as_bytes()[prefix..]) {
+            eprint!("{message}");
+            return ExitCode::FAILURE;
+        }
+    }
     let mut vm = match VmThread::new(invocation.config) {
         Ok(vm) => vm,
         Err(error) => {
@@ -118,6 +218,8 @@ fn run_program(args: &[String]) -> ExitCode {
     };
     if program::configure(&mut vm, &invocation).is_err()
         || builtins::install_with_options(&mut vm, &options).is_err()
+        || (os_tail.iter().any(|arg| arg.to_str().is_none())
+            && program::decode_os_argv(&mut vm, os_tail).is_err())
     {
         let exception = vm.rt.take_exception();
         eprint!("{}", vm::traceback::format_exception(&mut vm, exception));
