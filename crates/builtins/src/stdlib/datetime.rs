@@ -2,13 +2,25 @@
 //! `fold=1` before `tzinfo=` as CPython's C accelerator does (`_pydatetime` prints them in the
 //! other order), and `date`, `time` and `datetime.fromisoformat` running a port of the C
 //! accelerator's ISO 8601 parser, so their accepted inputs and error messages are the C module's.
+//!
+//! The paths behind `email.utils.formatdate` are native too, reading and writing the classes'
+//! `__slots__` fields directly as the C accelerator reads its struct fields:
+//! `datetime.fromtimestamp` with a tzinfo and `utcfromtimestamp` (naive local time, with its
+//! fold detection, and timestamps that are not an int or float in range run `_pydatetime`'s
+//! `_fromtimestamp`), `datetime.timetuple`, `datetime.utctimetuple`, `timezone.fromutc` and
+//! `timezone.__eq__`. An exact `datetime` result is allocated directly; a subclass is called.
+
+use std::sync::OnceLock;
 
 use abi::Value;
 use objects::{
-    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, attribute, call, descr, int,
-    intern, number, repr, string,
+    Exc, Gc, MethodDef, NativeFn, PyResult, RichOp, Rt, Type, TypeFlags, attribute, call,
+    compare, descr, instance, int, intern, mro, number, repr, string, structseq, tuple, typeops,
 };
 use vm::{TypeKey, VmThread};
+
+use super::clinic::{self, Signature};
+use super::time;
 
 /// Registry identity of `datetime.timezone` (`_pydatetime.timezone`).
 pub static TIMEZONE_TYPE: TypeKey = TypeKey::new("_datetime.timezone");
@@ -16,6 +28,8 @@ pub static TIMEZONE_TYPE: TypeKey = TypeKey::new("_datetime.timezone");
 pub static TIMEDELTA_TYPE: TypeKey = TypeKey::new("_datetime.timedelta");
 /// Registry identity of `datetime.datetime` (`_pydatetime.datetime`).
 static DATETIME_TYPE: TypeKey = TypeKey::new("_datetime.datetime");
+/// Registry identity of `datetime.tzinfo` (`_pydatetime.tzinfo`).
+static TZINFO_TYPE: TypeKey = TypeKey::new("_datetime.tzinfo");
 
 /// The names `datetime.py` star-imports: `_pydatetime.__all__`.
 const NAMES: [&str; 9] = [
@@ -56,15 +70,7 @@ fn pure_module(rt: &mut Rt) -> PyResult<Value> {
 /// `datetime.__repr__` with the C accelerator's argument order.
 fn datetime_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let mut fields = Vec::with_capacity(7);
-    for name in [
-        "_year",
-        "_month",
-        "_day",
-        "_hour",
-        "_minute",
-        "_second",
-        "_microsecond",
-    ] {
+    for name in FIELD_NAMES {
         let value = attr(rt, this, name)?;
         let value = number::index(rt, value)?;
         fields.push(int::to_i64(value).unwrap_or(0));
@@ -624,70 +630,621 @@ fn datetime_fromisoformat(rt: &mut Rt, class: Value, value: Value) -> PyResult<V
     )
 }
 
-/// An integer slot (`_year`, `_days`, …) of a `_pydatetime` object.
+/// An integer slot (`_days`, `_seconds`, …) of a `_pydatetime` object, read as an attribute.
 fn field(rt: &mut Rt, object: Value, name: &'static str) -> PyResult<i64> {
     let value = attr(rt, object, name)?;
     let value = number::index(rt, value)?;
     Ok(int::to_i64(value).unwrap_or(0))
 }
 
-/// `timezone.fromutc(dt)`: the C accelerator's `timezone_fromutc`, `dt` plus the fixed
-/// offset as `add_datetime_timedelta` computes it (fold 0, built by calling `type(dt)` with
-/// the eight fields), instead of `_pydatetime`'s detour through `datetime.__add__`,
-/// `timedelta`, `date.fromordinal`, `time` and `datetime.combine`.
-fn timezone_fromutc(rt: &mut Rt, this: Value, dt: Value) -> PyResult<Value> {
+/// The names of `datetime`'s date and time slots, in constructor order.
+const FIELD_NAMES: [&str; 7] = [
+    "_year",
+    "_month",
+    "_day",
+    "_hour",
+    "_minute",
+    "_second",
+    "_microsecond",
+];
+/// The proleptic Gregorian ordinal of 1970-01-01.
+const EPOCH_ORDINAL: i64 = 719_163;
+/// The ordinal of 9999-12-31 (`_MAXORDINAL`).
+const MAX_ORDINAL: i64 = 3_652_059;
+/// The POSIX timestamp of 0001-01-01 00:00:00 UTC.
+const MIN_TIMESTAMP: i64 = (1 - EPOCH_ORDINAL) * 86_400;
+/// The POSIX timestamp of 9999-12-31 23:59:59 UTC.
+const MAX_TIMESTAMP: i64 = (MAX_ORDINAL + 1 - EPOCH_ORDINAL) * 86_400 - 1;
+const RANGE_ERROR: &str = "date value out of range";
+
+/// Trailing-field indices of the `_pydatetime` `__slots__` the natives read and write.
+struct Slots {
+    /// `datetime`'s slots named by [`FIELD_NAMES`].
+    datetime: [usize; 7],
+    /// `datetime._tzinfo`.
+    tzinfo: usize,
+    /// `datetime._hashcode`.
+    hashcode: usize,
+    /// `datetime._fold`.
+    fold: usize,
+    /// `timedelta._days`, `_seconds` and `_microseconds`.
+    timedelta: [usize; 3],
+    /// `timezone._offset`.
+    offset: usize,
+}
+
+/// The slot indices `init` finds; every interpreter's `_pydatetime` declares the same slots.
+static SLOTS: OnceLock<Slots> = OnceLock::new();
+
+/// The slot indices; `init` has found them.
+fn slots() -> &'static Slots {
+    SLOTS.get().expect("_datetime finds the slot indices")
+}
+
+/// The field index of the `__slots__` member `name` of `class`.
+fn member_index(rt: &mut Rt, class: Value, name: &'static str) -> PyResult<usize> {
+    let member = attr(rt, class, name)?;
+    let (_, index) =
+        descr::member_field(member).expect("_pydatetime declares its fields in __slots__");
+    Ok(usize::from(index))
+}
+
+/// Reads the slot indices off the `_pydatetime` classes' member descriptors.
+fn find_slots(rt: &mut Rt, pure: Value) -> PyResult<Slots> {
+    let datetime = attr(rt, pure, "datetime")?;
+    let timedelta = attr(rt, pure, "timedelta")?;
+    let timezone = attr(rt, pure, "timezone")?;
+    let mut fields = [0; 7];
+    for (index, name) in fields.iter_mut().zip(FIELD_NAMES) {
+        *index = member_index(rt, datetime, name)?;
+    }
+    let mut delta = [0; 3];
+    for (index, name) in delta.iter_mut().zip(["_days", "_seconds", "_microseconds"]) {
+        *index = member_index(rt, timedelta, name)?;
+    }
+    Ok(Slots {
+        datetime: fields,
+        tzinfo: member_index(rt, datetime, "_tzinfo")?,
+        hashcode: member_index(rt, datetime, "_hashcode")?,
+        fold: member_index(rt, datetime, "_fold")?,
+        timedelta: delta,
+        offset: member_index(rt, timezone, "_offset")?,
+    })
+}
+
+/// The registered `_pydatetime` classes.
+struct Types {
+    datetime: Gc<Type>,
+    timedelta: Gc<Type>,
+    timezone: Gc<Type>,
+    tzinfo: Gc<Type>,
+}
+
+fn types(rt: &mut Rt) -> Types {
     // SAFETY: builtins native functions run on their enclosing VmThread runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let datetime = vm
-        .registered_type(&DATETIME_TYPE)
-        .expect("_datetime registers datetime");
+    let registered = |key: &'static TypeKey| {
+        vm.registered_type(key)
+            .expect("_datetime registers its classes")
+    };
+    Types {
+        datetime: registered(&DATETIME_TYPE),
+        timedelta: registered(&TIMEDELTA_TYPE),
+        timezone: registered(&TIMEZONE_TYPE),
+        tzinfo: registered(&TZINFO_TYPE),
+    }
+}
+
+/// Slot `index` of `object`, or its attribute `name` when the slot is unset (which raises
+/// the `AttributeError` the Python attribute access raises).
+fn slot_value(rt: &mut Rt, object: Value, index: usize, name: &'static str) -> PyResult<Value> {
+    let value = rt
+        .fields(object)
+        .filter(|fields| index < fields.len())
+        .map_or(Value::UNBOUND, |fields| fields.get(index));
+    if value.is_unbound() {
+        attr(rt, object, name)
+    } else {
+        Ok(value)
+    }
+}
+
+/// `operator.index` of each of `values` into `fields`, `None` for ints beyond `i32` (outside
+/// every field's range).
+fn index_fields(rt: &mut Rt, values: &mut [Value], fields: &mut [Option<i32>]) -> PyResult<()> {
+    for (value, field) in values.iter_mut().zip(fields) {
+        if !value.is_int() {
+            *value = number::index(rt, *value)?;
+        }
+        *field = int::to_i64(*value).and_then(|value| i32::try_from(value).ok());
+    }
+    Ok(())
+}
+
+/// True when the indexed field is in `low..=high`.
+fn within(field: Option<i32>, low: i32, high: i32) -> bool {
+    field.is_some_and(|field| (low..=high).contains(&field))
+}
+
+/// `str(value)` of an indexed field, for range messages.
+fn shown(rt: &mut Rt, value: Value) -> PyResult<String> {
+    Ok(text(repr::to_str(rt, value)?))
+}
+
+/// `_check_date_fields` then `_check_time_fields` (without `fold`): the seven fields as ints,
+/// or their `TypeError` or range `ValueError`.
+fn check_fields(rt: &mut Rt, mut values: [Value; 7]) -> PyResult<[i32; 7]> {
+    let mut fields = [None; 7];
+    index_fields(rt, &mut values[..3], &mut fields[..3])?;
+    if !within(fields[0], MINYEAR, MAXYEAR) {
+        let year = shown(rt, values[0])?;
+        return Err(rt.raise(
+            Exc::ValueError,
+            format!("year must be in {MINYEAR}..{MAXYEAR}, not {year}"),
+        ));
+    }
+    if !within(fields[1], 1, 12) {
+        let month = shown(rt, values[1])?;
+        return Err(rt.raise(
+            Exc::ValueError,
+            format!("month must be in 1..12, not {month}"),
+        ));
+    }
+    let (year, month) = (fields[0].unwrap_or(MINYEAR), fields[1].unwrap_or(1));
+    let month_days = days_in_month(year, month);
+    if !within(fields[2], 1, month_days) {
+        let day = shown(rt, values[2])?;
+        return Err(rt.raise(
+            Exc::ValueError,
+            format!("day {day} must be in range 1..{month_days} for month {month} in year {year}"),
+        ));
+    }
+    index_fields(rt, &mut values[3..], &mut fields[3..])?;
+    for (at, name, high) in [
+        (3, "hour", 23),
+        (4, "minute", 59),
+        (5, "second", 59),
+        (6, "microsecond", 999_999),
+    ] {
+        if !within(fields[at], 0, high) {
+            let value = shown(rt, values[at])?;
+            return Err(rt.raise(
+                Exc::ValueError,
+                format!("{name} must be in 0..{high}, not {value}"),
+            ));
+        }
+    }
+    Ok(fields.map(|field| field.unwrap_or(0)))
+}
+
+/// The date and time fields and the tzinfo of `dt`, an instance of a `datetime` subtype, read
+/// from its slots as the C accelerator reads them (overridden properties are not consulted).
+fn datetime_state(rt: &mut Rt, dt: Value) -> PyResult<([i32; 7], Value)> {
+    let slots = slots();
+    let storage = rt.fields(dt);
+    let read = |index: usize| {
+        storage
+            .filter(|fields| index < fields.len())
+            .map_or(Value::UNBOUND, |fields| fields.get(index))
+    };
+    let mut values = [Value::UNBOUND; 7];
+    for ((value, index), name) in values.iter_mut().zip(slots.datetime).zip(FIELD_NAMES) {
+        *value = read(index);
+        if value.is_unbound() {
+            *value = attr(rt, dt, name)?;
+        }
+    }
+    let mut tzinfo = read(slots.tzinfo);
+    if tzinfo.is_unbound() {
+        tzinfo = attr(rt, dt, "_tzinfo")?;
+    }
+    Ok((check_fields(rt, values)?, tzinfo))
+}
+
+/// A new exact `datetime` of checked `fields`, `tzinfo` and fold 0: what `datetime.__new__`
+/// builds, without running it.
+fn new_datetime(rt: &mut Rt, class: Gc<Type>, fields: [i32; 7], tzinfo: Value) -> PyResult<Value> {
+    let slots = slots();
+    let object = instance::new(rt, class)?;
+    let storage = rt.fields(object).expect("datetime instances have fields");
+    for (value, index) in fields.into_iter().zip(slots.datetime) {
+        storage.set(rt, index, small(value));
+    }
+    storage.set(rt, slots.tzinfo, tzinfo);
+    storage.set(rt, slots.hashcode, small(-1));
+    storage.set(rt, slots.fold, small(0));
+    Ok(object)
+}
+
+/// `class(*fields, tzinfo)`: built directly for the exact `datetime`, by calling `class`
+/// otherwise (a subclass may override construction).
+fn construct(
+    rt: &mut Rt,
+    types: &Types,
+    class: Value,
+    fields: [i32; 7],
+    tzinfo: Value,
+) -> PyResult<Value> {
+    if Gc::<Type>::downcast(class) == Some(types.datetime) {
+        return new_datetime(rt, types.datetime, fields, tzinfo);
+    }
+    let [year, month, day, hour, minute, second, microsecond] = fields.map(small);
+    let arguments = [
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        microsecond,
+        tzinfo,
+    ];
+    call::call(rt, class, &arguments, Value::NONE)
+}
+
+/// The days, seconds and microseconds of the `timedelta` `delta`.
+fn delta_parts(rt: &mut Rt, types: &Types, delta: Value) -> PyResult<[i64; 3]> {
+    if rt.type_of(delta) == types.timedelta
+        && let Some(storage) = rt.fields(delta)
+    {
+        let parts = slots().timedelta.map(|index| storage.get(index));
+        if parts.iter().all(|part| part.is_int()) {
+            return Ok(parts.map(Value::as_int));
+        }
+    }
+    Ok([
+        field(rt, delta, "_days")?,
+        field(rt, delta, "_seconds")?,
+        field(rt, delta, "_microseconds")?,
+    ])
+}
+
+/// The days, seconds and microseconds of the offset of `zone`, a `timezone`.
+fn zone_offset(rt: &mut Rt, types: &Types, zone: Value) -> PyResult<[i64; 3]> {
+    let offset = slot_value(rt, zone, slots().offset, "_offset")?;
+    delta_parts(rt, types, offset)
+}
+
+/// `fields` plus `sign` times the duration `delta` (days, seconds, microseconds), carried into
+/// range as the C accelerator's `normalize_datetime` does; `None` outside years 1..=9999.
+fn shift(fields: [i32; 7], delta: [i64; 3], sign: i128) -> Option<[i32; 7]> {
+    let [year, month, day, hour, minute, second, microsecond] = fields.map(i128::from);
+    let [days, seconds, microseconds] = delta.map(i128::from);
+    let microsecond = microsecond + sign * microseconds;
+    let second = second + sign * seconds + microsecond.div_euclid(1_000_000);
+    let minute = minute + second.div_euclid(60);
+    let hour = hour + minute.div_euclid(60);
+    let day = day + sign * days + hour.div_euclid(24);
+    // Checked fields keep the year and month in range, so `ymd_to_ord` cannot overflow.
+    let ordinal = i128::from(ymd_to_ord(year as i32, month as i32, 1)) + day - 1;
+    if !(1..=i128::from(MAX_ORDINAL)).contains(&ordinal) {
+        return None;
+    }
+    let (year, month, day) = ord_to_ymd(ordinal as i32);
+    Some([
+        year,
+        month,
+        day,
+        hour.rem_euclid(24) as i32,
+        minute.rem_euclid(60) as i32,
+        second.rem_euclid(60) as i32,
+        microsecond.rem_euclid(1_000_000) as i32,
+    ])
+}
+
+/// `_fromtimestamp`'s split of `timestamp` into whole seconds and microseconds (`math.modf`,
+/// then `round`: half to even) for an exact int or float whose UTC date is in years
+/// 1..=9999; `None` for anything else.
+fn split_timestamp(timestamp: Value) -> Option<(i64, i32)> {
+    let (seconds, microsecond) = if timestamp.is_int() {
+        (timestamp.as_int(), 0)
+    } else if timestamp.is_float() {
+        let value = timestamp.as_f64();
+        let mut seconds = value.trunc();
+        let mut microsecond = ((value - seconds) * 1e6).round_ties_even();
+        if microsecond >= 1e6 {
+            seconds += 1.0;
+            microsecond -= 1e6;
+        } else if microsecond < 0.0 {
+            seconds -= 1.0;
+            microsecond += 1e6;
+        }
+        // Also false for infinities and NaN.
+        if !(MIN_TIMESTAMP as f64..=MAX_TIMESTAMP as f64).contains(&seconds) {
+            return None;
+        }
+        (seconds as i64, microsecond as i32)
+    } else {
+        return None;
+    };
+    (MIN_TIMESTAMP..=MAX_TIMESTAMP)
+        .contains(&seconds)
+        .then_some((seconds, microsecond))
+}
+
+/// The UTC date and time `seconds` after the epoch (`time.gmtime`), with `microsecond`.
+const fn utc_fields(seconds: i64, microsecond: i32) -> [i32; 7] {
+    let days = seconds.div_euclid(86_400);
+    let of_day = seconds.rem_euclid(86_400) as i32;
+    let (year, month, day) = ord_to_ymd((days + EPOCH_ORDINAL) as i32);
+    [
+        year,
+        month,
+        day,
+        of_day / 3600,
+        of_day / 60 % 60,
+        of_day % 60,
+        microsecond,
+    ]
+}
+
+/// The C accelerator's `ValueError` for a NaN timestamp (`_PyTime_ObjectToTimeval`).
+fn check_nan(rt: &mut Rt, timestamp: Value) -> PyResult<()> {
+    if timestamp.is_float() && timestamp.as_f64().is_nan() {
+        return Err(rt.raise(Exc::ValueError, "Invalid value NaN (not a number)"));
+    }
+    Ok(())
+}
+
+/// `class._fromtimestamp(timestamp, utc, tz)`: `_pydatetime`'s implementation.
+fn python_fromtimestamp(
+    rt: &mut Rt,
+    class: Value,
+    timestamp: Value,
+    utc: bool,
+    tz: Value,
+) -> PyResult<Value> {
+    let method = attr(rt, class, "_fromtimestamp")?;
+    call::call(
+        rt,
+        method,
+        &[timestamp, Value::from_bool(utc), tz],
+        Value::NONE,
+    )
+}
+
+/// `class._fromtimestamp(timestamp, True, tz)`: the UTC fields built natively when the
+/// timestamp is an int or float in range, then `tz.fromutc` (folded into building the result
+/// for the exact `datetime` and a `timezone`); `_pydatetime`'s implementation otherwise.
+fn from_utc_timestamp(
+    rt: &mut Rt,
+    types: &Types,
+    class: Value,
+    timestamp: Value,
+    tz: Value,
+) -> PyResult<Value> {
+    let Some((seconds, microsecond)) = split_timestamp(timestamp) else {
+        return python_fromtimestamp(rt, class, timestamp, true, tz);
+    };
+    let fields = utc_fields(seconds, microsecond);
+    if Gc::<Type>::downcast(class) == Some(types.datetime)
+        && !tz.is_none()
+        && rt.type_of(tz) == types.timezone
+    {
+        let offset = zone_offset(rt, types, tz)?;
+        let Some(local) = shift(fields, offset, 1) else {
+            return Err(rt.raise(Exc::OverflowError, RANGE_ERROR));
+        };
+        return new_datetime(rt, types.datetime, local, tz);
+    }
+    let result = construct(rt, types, class, fields, tz)?;
+    if tz.is_none() {
+        return Ok(result);
+    }
+    let fromutc = attr(rt, tz, "fromutc")?;
+    call::call(rt, fromutc, &[result], Value::NONE)
+}
+
+static FROMTIMESTAMP_SIGNATURE: Signature = Signature {
+    name: "fromtimestamp",
+    qualified: "datetime.fromtimestamp",
+    params: &["timestamp", "tz"],
+    positional_only: 0,
+    positional: 2,
+    required: 1,
+};
+
+/// `datetime.fromtimestamp(timestamp, tz=None)`: built natively for an aware result
+/// ([`from_utc_timestamp`]); naive local time, with its fold detection, runs `_pydatetime`'s
+/// `_fromtimestamp`.
+fn datetime_fromtimestamp(
+    rt: &mut Rt,
+    class: Value,
+    args: &[Value],
+    names: Value,
+) -> PyResult<Value> {
+    let params = FROMTIMESTAMP_SIGNATURE.params;
+    // Argument Clinic counts keywords too before it looks at their names.
+    if args.len() > params.len() {
+        let message = format!(
+            "fromtimestamp() takes at most {} arguments ({} given)",
+            params.len(),
+            args.len()
+        );
+        return Err(rt.raise(Exc::TypeError, message));
+    }
+    if let Some(names) = Gc::<tuple::Tuple>::downcast(names) {
+        // Argument Clinic's unknown-keyword message, with its spelling suggestion.
+        for index in 0..tuple::len(names) {
+            let keyword = tuple::item(names, index);
+            if !params.iter().any(|&param| crate::module::name_is(keyword, param)) {
+                let keyword = text(keyword);
+                let hint = vm::call::suggestion(&keyword, params)
+                    .map_or_else(String::new, |close| format!(". Did you mean '{close}'?"));
+                let message =
+                    format!("fromtimestamp() got an unexpected keyword argument '{keyword}'{hint}");
+                return Err(rt.raise(Exc::TypeError, message));
+            }
+        }
+    }
+    let [timestamp, tz] = clinic::bind(rt, &FROMTIMESTAMP_SIGNATURE, args, names)?;
+    let tz = if tz.is_missing() { Value::NONE } else { tz };
+    let types = types(rt);
+    if !tz.is_none() && rt.type_of(tz) != types.timezone {
+        let tzinfo = types.tzinfo.value(rt);
+        if !typeops::isinstance(rt, tz, tzinfo)? {
+            let message = format!(
+                "tzinfo argument must be None or of a tzinfo subclass, not type '{}'",
+                rt.type_name(tz)
+            );
+            return Err(rt.raise(Exc::TypeError, message));
+        }
+    }
+    check_nan(rt, timestamp)?;
+    if tz.is_none() {
+        return python_fromtimestamp(rt, class, timestamp, false, tz);
+    }
+    from_utc_timestamp(rt, &types, class, timestamp, tz)
+}
+
+/// `datetime.utcfromtimestamp(timestamp)`: the deprecation warning, then
+/// [`from_utc_timestamp`] without a tzinfo.
+fn datetime_utcfromtimestamp(rt: &mut Rt, class: Value, timestamp: Value) -> PyResult<Value> {
+    rt.warn(
+        Exc::DeprecationWarning,
+        "datetime.datetime.utcfromtimestamp() is deprecated and scheduled for removal in a \
+         future version. Use timezone-aware objects to represent datetimes in UTC: \
+         datetime.datetime.fromtimestamp(timestamp, datetime.UTC).",
+        1,
+    )?;
+    check_nan(rt, timestamp)?;
+    let types = types(rt);
+    from_utc_timestamp(rt, &types, class, timestamp, Value::NONE)
+}
+
+/// `_build_struct_time`: the `time.struct_time` of the date and time in `fields` with
+/// `tm_isdst` `dst`.
+fn struct_time(rt: &mut Rt, fields: [i32; 7], dst: i32) -> PyResult<Value> {
+    let [year, month, day, hour, minute, second, _] = fields;
+    let weekday = (ymd_to_ord(year, month, day) + 6) % 7;
+    let yday = DAYS_BEFORE_MONTH[month as usize] + i32::from(month > 2 && is_leap(year)) + day;
+    // SAFETY: builtins native functions run on their enclosing VmThread runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let ty = vm
+        .registered_type(&time::STRUCT_TIME)
+        .expect("_pydatetime imports time");
+    let values = [year, month, day, hour, minute, second, weekday, yday, dst].map(small);
+    structseq::new(rt, ty, &values)
+}
+
+/// `datetime.timetuple()`: the fields as the C accelerator reads them, `tm_isdst` from
+/// `datetime.dst(self)` (-1 without a tzinfo or for a `timezone`, whose `dst` is `None`).
+fn datetime_timetuple(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let types = types(rt);
+    let (fields, tzinfo) = datetime_state(rt, this)?;
+    let dst = if tzinfo.is_none() || rt.type_of(tzinfo) == types.timezone {
+        -1
+    } else {
+        let class = types.datetime.value(rt);
+        let method = attr(rt, class, "dst")?;
+        let dst = call::call(rt, method, &[this], Value::NONE)?;
+        if dst.is_none() {
+            -1
+        } else {
+            i32::from(number::truthy(rt, dst)?)
+        }
+    };
+    struct_time(rt, fields, dst)
+}
+
+/// `datetime.utctimetuple()`: the fields less `datetime.utcoffset(self)` (a `timezone`'s
+/// offset read directly), `tm_isdst` 0.
+fn datetime_utctimetuple(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let types = types(rt);
+    let (mut fields, tzinfo) = datetime_state(rt, this)?;
+    let offset = if tzinfo.is_none() {
+        None
+    } else if rt.type_of(tzinfo) == types.timezone {
+        Some(zone_offset(rt, &types, tzinfo)?)
+    } else {
+        let class = types.datetime.value(rt);
+        let method = attr(rt, class, "utcoffset")?;
+        let offset = call::call(rt, method, &[this], Value::NONE)?;
+        if offset.is_none() {
+            None
+        } else {
+            Some(delta_parts(rt, &types, offset)?)
+        }
+    };
+    if let Some(offset) = offset {
+        let Some(utc) = shift(fields, offset, -1) else {
+            return Err(rt.raise(Exc::OverflowError, RANGE_ERROR));
+        };
+        fields = utc;
+    }
+    struct_time(rt, fields, 0)
+}
+
+/// `timezone.__eq__`: equal offsets; `NotImplemented` against anything but a `timezone`.
+fn timezone_eq(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
+    let types = types(rt);
+    let theirs = if rt.type_of(other) == types.timezone {
+        slot_value(rt, other, slots().offset, "_offset")?
+    } else {
+        let class = types.timezone.value(rt);
+        if !typeops::isinstance(rt, other, class)? {
+            return Ok(Value::NOT_IMPLEMENTED);
+        }
+        attr(rt, other, "_offset")?
+    };
+    let mine = slot_value(rt, this, slots().offset, "_offset")?;
+    if rt.type_of(mine) == types.timedelta && rt.type_of(theirs) == types.timedelta {
+        let equal = delta_parts(rt, &types, mine)? == delta_parts(rt, &types, theirs)?;
+        return Ok(Value::from_bool(equal));
+    }
+    compare::rich_compare(rt, mine, theirs, RichOp::Eq)
+}
+
+/// `timezone.fromutc(dt)`: the C accelerator's `timezone_fromutc`, `dt` plus the fixed
+/// offset as `add_datetime_timedelta` computes it (fold 0, built as `type(dt)` with the eight
+/// fields builds it), instead of `_pydatetime`'s detour through `datetime.__add__`,
+/// `timedelta`, `date.fromordinal`, `time` and `datetime.combine`.
+fn timezone_fromutc(rt: &mut Rt, this: Value, dt: Value) -> PyResult<Value> {
+    let types = types(rt);
     let class = rt.type_of(dt);
-    if !objects::mro::is_subtype(class, datetime) {
+    if !mro::is_subtype(class, types.datetime) {
         return Err(rt.raise(Exc::TypeError, "fromutc: argument must be a datetime"));
     }
-    let tzinfo = attr(rt, dt, "_tzinfo")?;
+    let tzinfo = slot_value(rt, dt, slots().tzinfo, "_tzinfo")?;
     if tzinfo != this {
         return Err(rt.raise(Exc::ValueError, "fromutc: dt.tzinfo is not self"));
     }
-    let offset = attr(rt, this, "_offset")?;
-    let mut microsecond = field(rt, dt, "_microsecond")? + field(rt, offset, "_microseconds")?;
-    let mut second = field(rt, dt, "_second")? + field(rt, offset, "_seconds")?;
-    let mut minute = field(rt, dt, "_minute")?;
-    let mut hour = field(rt, dt, "_hour")?;
-    let mut day = field(rt, dt, "_day")? + field(rt, offset, "_days")?;
-    let (year, month) = (field(rt, dt, "_year")?, field(rt, dt, "_month")?);
-    // `normalize_datetime`: carry each field into the next, then the days into the date.
-    second += microsecond.div_euclid(1_000_000);
-    microsecond = microsecond.rem_euclid(1_000_000);
-    minute += second.div_euclid(60);
-    second = second.rem_euclid(60);
-    hour += minute.div_euclid(60);
-    minute = minute.rem_euclid(60);
-    day += hour.div_euclid(24);
-    hour = hour.rem_euclid(24);
-    // A valid datetime's year and month are in range, so `ymd_to_ord` cannot overflow.
-    let ordinal = i64::from(ymd_to_ord(year as i32, month as i32, 1)) + day - 1;
-    if !(1..=i64::from(ymd_to_ord(MAXYEAR, 12, 31))).contains(&ordinal) {
-        return Err(rt.raise(Exc::OverflowError, "date value out of range"));
-    }
-    let (year, month, day) = ord_to_ymd(ordinal as i32);
-    let fields = [
-        small(year),
-        small(month),
-        small(day),
-        small(hour as i32),
-        small(minute as i32),
-        small(second as i32),
-        small(microsecond as i32),
-        tzinfo,
-    ];
+    let (fields, _) = datetime_state(rt, dt)?;
+    let offset = zone_offset(rt, &types, this)?;
+    let Some(local) = shift(fields, offset, 1) else {
+        return Err(rt.raise(Exc::OverflowError, RANGE_ERROR));
+    };
     let class = class.value(rt);
-    call::call(rt, class, &fields, Value::NONE)
+    construct(rt, &types, class, local, tzinfo)
 }
 
 static TIMEZONE_FROMUTC: MethodDef =
     MethodDef::method("fromutc", NativeFn::OneArg(timezone_fromutc))
         .with_doc("fromutc($self, dt, /)\n--\n\ndatetime in UTC -> datetime in local time.");
+static TIMEZONE_EQ: MethodDef =
+    MethodDef::method("__eq__", NativeFn::OneArg(timezone_eq)).with_doc("Return self==value.");
+static DATETIME_FROMTIMESTAMP: MethodDef =
+    MethodDef::class_method("fromtimestamp", NativeFn::Keywords(datetime_fromtimestamp))
+        .with_doc(
+            "fromtimestamp($type, /, timestamp, tz=None)\n--\n\nCreate a datetime from a POSIX \
+             timestamp.\n\nThe timestamp is a number, e.g. created via time.time(), that \
+             is\ninterpreted as local time.",
+        );
+static DATETIME_UTCFROMTIMESTAMP: MethodDef =
+    MethodDef::class_method("utcfromtimestamp", NativeFn::OneArg(datetime_utcfromtimestamp))
+        .with_doc(
+            "utcfromtimestamp($type, timestamp, /)\n--\n\nCreate a naive UTC datetime from a \
+             POSIX timestamp.",
+        );
+static DATETIME_TIMETUPLE: MethodDef =
+    MethodDef::method("timetuple", NativeFn::NoArgs(datetime_timetuple)).with_doc(
+        "timetuple($self, /)\n--\n\nReturn time tuple, compatible with time.localtime().",
+    );
+static DATETIME_UTCTIMETUPLE: MethodDef =
+    MethodDef::method("utctimetuple", NativeFn::NoArgs(datetime_utctimetuple)).with_doc(
+        "utctimetuple($self, /)\n--\n\nReturn UTC time tuple, compatible with \
+         time.localtime().",
+    );
 
 static DATE_FROMISOFORMAT: MethodDef =
     MethodDef::class_method("fromisoformat", NativeFn::OneArg(date_fromisoformat)).with_doc(
@@ -702,9 +1259,13 @@ static DATETIME_FROMISOFORMAT: MethodDef =
         "fromisoformat($type, string, /)\n--\n\nConstruct a date from a string in ISO 8601 format.",
     );
 
-/// Creates `_datetime` from `_pydatetime`, installing the C-ordered `datetime.__repr__`.
+/// Creates `_datetime` from `_pydatetime`, installing the native methods.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     let pure = pure_module(&mut vm.rt)?;
+    if SLOTS.get().is_none() {
+        let slots = find_slots(&mut vm.rt, pure)?;
+        let _ = SLOTS.set(slots);
+    }
     let module = crate::module::new(vm, "_datetime")?;
     let doc = string::from_str(&mut vm.rt, "Fast implementation of the datetime module.")?;
     crate::module::add(vm, module, "__doc__", doc)?;
@@ -718,6 +1279,11 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
         ("time", &TIME_FROMISOFORMAT),
         ("datetime", &DATETIME_FROMISOFORMAT),
         ("timezone", &TIMEZONE_FROMUTC),
+        ("timezone", &TIMEZONE_EQ),
+        ("datetime", &DATETIME_FROMTIMESTAMP),
+        ("datetime", &DATETIME_UTCFROMTIMESTAMP),
+        ("datetime", &DATETIME_TIMETUPLE),
+        ("datetime", &DATETIME_UTCTIMETUPLE),
     ] {
         let class = attr(&mut vm.rt, pure, name)?;
         let owner = Gc::<Type>::downcast(class).expect("_pydatetime classes are classes");
@@ -739,6 +1305,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
             "timezone" => vm.register_type(&TIMEZONE_TYPE, ty),
             "timedelta" => vm.register_type(&TIMEDELTA_TYPE, ty),
             "datetime" => vm.register_type(&DATETIME_TYPE, ty),
+            "tzinfo" => vm.register_type(&TZINFO_TYPE, ty),
             _ => {}
         }
     }
