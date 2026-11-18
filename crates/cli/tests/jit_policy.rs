@@ -36,6 +36,37 @@ def main():
 main()
 ";
 
+/// A harness running programs that no import system initialises: `exec` in a namespace with
+/// a name of its own, `exec` in a bare namespace, and `runpy` under another run name.
+const HARNESS: &str = "\
+import runpy, sys
+
+SOURCE = '''
+def run(n):
+    total = 0
+    for i in range(n):
+        total += i & 7
+    return total
+
+print(__name__, run(3000))
+'''
+
+exec(compile(SOURCE, '<bench>', 'exec'), {'__name__': 'bench'})
+exec(compile(SOURCE.replace('& 7', '& 3'), '<bare>', 'exec'), {})
+runpy.run_path(sys.argv[1], run_name='worker')
+";
+
+/// The program [`HARNESS`] runs by path.
+const BODY: &str = "\
+def count(n):
+    total = 0
+    for i in range(n):
+        total += i & 1
+    return total
+
+print(__name__, count(3000))
+";
+
 /// A sieve: each `sift` generator iterates the previous one, 150 deep at the end.
 const CHAIN: &str = "\
 def numbers():
@@ -78,6 +109,45 @@ fn trace_dump(script: &std::path::Path) -> (String, String) {
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(output.status.success(), "x2 failed: {stderr}");
     (String::from_utf8_lossy(&output.stdout).into_owned(), stderr)
+}
+
+/// A module body on the stack is an import only while the import system initialises its
+/// module: 3000 passes under a harness's names record at the first trip (as an import they
+/// would wait three times and end untraced).
+#[test]
+fn bodies_run_outside_the_import_system_do_not_wait() {
+    let dir = scratch("harness");
+    let body = dir.join("x2_policy_body.py");
+    std::fs::write(&body, BODY).expect("write the body");
+    let script = dir.join("main.py");
+    std::fs::write(&script, HARNESS).expect("write the script");
+    let output = Command::new(env!("CARGO_BIN_EXE_x2"))
+        .args(["--jit=on", "--jit-dump=trace"])
+        .arg(&script)
+        .arg(&body)
+        .env("PYTHONHASHSEED", "0")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .expect("run x2");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "x2 failed: {stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "bench 10500\nbuiltins 4500\nworker 1500\n"
+    );
+    assert!(
+        !stderr.contains("a module is being imported"),
+        "no import is running: {stderr}"
+    );
+    let traced = |name: &str| {
+        stderr
+            .lines()
+            .filter(|line| line.contains("summary trace") && line.contains(name))
+            .count()
+    };
+    assert_eq!(traced("Loop at run pc"), 2, "both exec'd programs: {stderr}");
+    assert_eq!(traced("Loop at count pc"), 1, "the program run by path: {stderr}");
 }
 
 #[test]

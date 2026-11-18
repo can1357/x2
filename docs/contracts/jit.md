@@ -515,11 +515,13 @@ comprehension of `os._get_exports_list` and a side trace: about 0.6 ms of a 10 m
 
 **Trips wait while a module is imported.** A loop or entry trip that would start a recording
 while some frame on the Python stack runs a module or class body (code without `OPTIMIZED`)
-whose globals' `__name__` is not `"__main__"` parks the anchor for `IMPORT_TRIP_EDGES` (1000)
+of a module the import system is initialising (its globals' `__spec__` has a true
+`_initializing`, as CPython's `_is_initializing` reads it) parks the anchor for `IMPORT_TRIP_EDGES` (1000)
 more back edges or entries instead (`Engine::waits_for_import`, the event `wait at pc N: a
 module is being imported`); the anchor's `IMPORT_TRIP_WAITS`th (4th) such trip records as
-usual. The script's body, `runpy` and `-m` run as `__main__` and never wait; `exec` of a body
-with other globals counts as an import. Initialisation loops (enum and dataclass construction,
+usual. A body that runs otherwise never waits, whatever its `__name__`: the script, `runpy`
+and `-m`, `exec` of source in any namespace, `importlib.reload`, an embedder's module function
+(a harness that runs a program under another name is no import). Initialisation loops (enum and dataclass construction,
 `re` compilation, tables) mostly end within a few hundred passes: `import asyncio` started 58
 recordings and installed 36 traces, 54 M of its 624 M instructions (w43-linux), none of them
 now; a loop that runs past 4056 passes during an import is traced.

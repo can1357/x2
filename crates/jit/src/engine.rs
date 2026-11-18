@@ -2157,7 +2157,7 @@ impl Engine {
     /// asyncio` started 58 recordings and installed 36 traces, 9% of its instructions
     /// (w43-linux). An anchor that keeps tripping during an import records at its
     /// [`IMPORT_TRIP_WAITS`]th trip. Counted, never timed.
-    fn waits_for_import(&self, vm: &VmThread, start: &TraceStart) -> bool {
+    fn waits_for_import(&self, vm: &mut VmThread, start: &TraceStart) -> bool {
         if start.kind == AnchorKind::Stitch || !importing(vm) {
             return false;
         }
@@ -3865,27 +3865,45 @@ impl Engine {
 }
 
 /// Whether a module is being imported: some frame on the Python stack runs a module or class
-/// body (code without `OPTIMIZED`) whose globals are not `__main__`'s.
+/// body (code without `OPTIMIZED`) in the globals of a module the import system is
+/// initialising.
 ///
-/// The script's own body, `runpy` and `-m` run with `__name__ == "__main__"`; a body run with
-/// other globals (`exec` of source in a fresh namespace) counts as an import.
-fn importing(vm: &VmThread) -> bool {
-    let key = Gc::<Str>::exact(vm.rt.name(objects::Name::DunderName));
-    vm.python_frames().any(|frame| {
-        if frame.function.code().has_flags(compiler::CodeFlags::OPTIMIZED) {
-            return false;
-        }
-        let name = key
-            .zip(Gc::<objects::dict::Dict>::downcast(frame.function.globals()))
-            .and_then(|(key, globals)| objects::dict::get_str(globals, key))
-            .and_then(Gc::<Str>::downcast);
-        let main = "__main__";
-        name.is_none_or(|name| {
-            objects::string::len(name) != main.len()
-                || objects::string::code_points(name)
-                    .zip(main.bytes())
-                    .any(|(point, byte)| point != u32::from(byte))
+/// Such a module's `__spec__` has a true `_initializing` (CPython's
+/// `importlib._bootstrap._is_initializing`): `vm::import` and `importlib` set it while they
+/// run the module's body. A body that runs otherwise is the program, not an import, whatever
+/// its `__name__`: the script, `runpy` and `-m` (no spec, or one not initialising), `exec` of
+/// source in any namespace, `importlib.reload`, an embedder's module function.
+fn importing(vm: &mut VmThread) -> bool {
+    let Some(spec_key) = Gc::<Str>::exact(vm.rt.name(objects::Name::Spec)) else {
+        return false;
+    };
+    // Interned before the walk: nothing allocates while the specs are held.
+    let Ok(flag_key) = objects::intern::intern_static(&mut vm.rt, "_initializing") else {
+        vm.rt.clear_exception();
+        return false;
+    };
+    let specs: Vec<Value> = vm
+        .python_frames()
+        .filter(|frame| {
+            !frame
+                .function
+                .code()
+                .has_flags(compiler::CodeFlags::OPTIMIZED)
         })
+        .filter_map(|frame| {
+            Gc::<objects::dict::Dict>::downcast(frame.function.globals())
+                .and_then(|globals| objects::dict::get_str(globals, spec_key))
+        })
+        .collect();
+    specs.into_iter().any(|spec| {
+        // The spec's own attribute (no descriptor, no Python): the flag is a plain bool.
+        match objects::attrs::instance_attribute(&mut vm.rt, spec, flag_key) {
+            Ok(flag) => flag == Some(Value::TRUE),
+            Err(_) => {
+                vm.rt.clear_exception();
+                false
+            }
+        }
     })
 }
 
