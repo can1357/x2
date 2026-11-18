@@ -567,6 +567,17 @@ pub const RUN_ENTRY_PICOS: u64 = 5_000;
 /// 59; the model's break-even between them is at 7.1 ns.
 pub const ROUND_TRIP_PICOS: u64 = 7_000;
 
+/// The modelled cost of one unsink call of a fast exit block, in picoseconds.
+///
+/// A fast exit block of a snapshot with sunk objects calls into Rust to materialise them
+/// (`exit::x2_jit_unsink`) before it returns to the interpreter: work no slow exit counts,
+/// since the handler never runs ([`Engine::note_unsink`]). Fitted on w-linux builds of main (instructions
+/// retired, x86-64): about 870 a call beside the allocations the interpreter makes too (the
+/// handler's register save and restore, the trace lookup, the frame's publication, the
+/// rooting and the replayed stores), against about 1,100 for a slow exit
+/// ([`SLOW_EXIT_PICOS`]).
+pub const UNSINK_PICOS: u64 = 80_000;
+
 /// The modelled cost of one slow exit (the exit handler, `exit::restore` and the engine's
 /// accounting), in picoseconds.
 pub const SLOW_EXIT_PICOS: u64 = 100_000;
@@ -786,6 +797,9 @@ pub struct Engine {
     poll_resume: Cell<Option<(u32, usize)>>,
     /// The root trace (id, BASE) whose run [`JitEngine::enter`] is measuring now.
     measured: Cell<Option<(u32, usize)>>,
+    /// Unsink calls counted against measured runs so far ([`Engine::note_unsink`]): a run
+    /// charges those it made ([`UNSINK_PICOS`]).
+    unsinks: Cell<u64>,
     /// Slow entries of entry traces from interpreted callers, by the caller's resume address
     /// ([`Engine::note_interpreted_call`]).
     caller_hits: RefCell<WordMap<usize, u32>>,
@@ -969,6 +983,7 @@ impl Engine {
             redirect: Cell::new(None),
             poll_resume: Cell::new(None),
             measured: Cell::new(None),
+            unsinks: Cell::new(0),
             caller_hits: RefCell::new(WordMap::default()),
             unoptimized_trips: RefCell::new(WordMap::default()),
             rng: Cell::new(options.seed | 1),
@@ -3669,10 +3684,32 @@ impl Engine {
         word
     }
 
+    /// Counts one unsink call (`exit::x2_jit_unsink` materialised the sunk objects of exit
+    /// `exitno` of `trace`) against the run being measured, when the call is a fast exit
+    /// block's on the way back to the interpreter from that run's own tree.
+    ///
+    /// Not a side trace's head (the exit is linked: the run goes on in the side trace), not
+    /// the tail of a trace that links into other machine code, and not an exit of another
+    /// tree the run linked into: a linked run's model covers its own pass only, so what the
+    /// code it links to costs or saves is that tree's account.
+    pub(crate) fn note_unsink(&self, trace: &Rc<Trace>, exitno: u32) {
+        let Some((measured, _)) = self.measured.get() else {
+            return;
+        };
+        let linked = trace
+            .linked
+            .get(exitno as usize)
+            .is_none_or(|side| side.get() != 0);
+        let links_on = trace.tail.get() == Some(exitno) && trace.self_link.get();
+        if !linked && !links_on && self.root_of(trace).id == measured {
+            self.unsinks.set(self.unsinks.get() + 1);
+        }
+    }
+
     /// Accounts one measured entry of root `trace` that left the root frame at word `resume`
-    /// (if it did), took `slow` slow exits and, for a `for` loop, made `iterations` passes; at
-    /// the end of a window, retires the trace when its runs cost more than the interpreter
-    /// would have.
+    /// (if it did), took `slow` slow exits, made `unsunk` unsink calls and, for a `for` loop,
+    /// made `iterations` passes; at the end of a window, retires the trace when its runs cost
+    /// more than the interpreter would have.
     ///
     /// Runs are modelled, never timed (the engine's decisions must not depend on the
     /// machine's load): the work is the recorded IR before the exit the run took
@@ -3685,7 +3722,16 @@ impl Engine {
     /// (entry, stitch, a loop root that did not close) when its runs cost more than the
     /// interpreter would for the same work, unless the average is [`LONG_RUN_NANOS`] or more
     /// (it made more than one recorded pass). Windows are counted since the tree last grew.
-    fn note_run(&self, trace: &Trace, resume: Option<u32>, slow: u64, iterations: Option<u64>) {
+    /// Each unsink call of a run whose work is counted takes [`UNSINK_PICOS`] off what the
+    /// window saved (not onto the run's time, which says how long the run was).
+    fn note_run(
+        &self,
+        trace: &Trace,
+        resume: Option<u32>,
+        slow: u64,
+        unsunk: u64,
+        iterations: Option<u64>,
+    ) {
         let knobs = self.options.knobs;
         let looping = trace.kind == AnchorKind::Loop && trace.tail.get().is_none();
         let before = u64::from(trace.work_before(resume));
@@ -3717,9 +3763,13 @@ impl Engine {
         trace.runs.set(runs);
         // In picoseconds: a few-nanosecond run rounded down at every run hid its cost.
         let (spent, saved) = trace.window.get();
+        // A fast exit block that materialises sunk objects leaves through Rust without a
+        // slow exit: without this a trace leaving so at every entry looked free (a chain of
+        // async generators: 41% and 77% more instructions than the interpreter).
+        let unsunk = work.map_or(0, |_| unsunk.saturating_mul(UNSINK_PICOS));
         let (spent, saved) = (
             spent.saturating_add(picos),
-            saved.saturating_add(interpreted),
+            saved.saturating_add(interpreted).saturating_sub(unsunk),
         );
         trace.window.set((spent, saved));
         // Function and continuation traces get a longer first window: they pay off only once
@@ -4234,13 +4284,13 @@ fn importing(vm: &mut VmThread) -> bool {
         .collect();
     specs.into_iter().any(|spec| {
         // The spec's own attribute (no descriptor, no Python): the flag is a plain bool.
-        match objects::attrs::instance_attribute(&mut vm.rt, spec, flag_key) {
-            Ok(flag) => flag == Some(Value::TRUE),
-            Err(_) => {
+        objects::attrs::instance_attribute(&mut vm.rt, spec, flag_key).map_or_else(
+            |_| {
                 vm.rt.clear_exception();
                 false
-            }
-        }
+            },
+            |flag| flag == Some(Value::TRUE),
+        )
     })
 }
 
@@ -4485,6 +4535,7 @@ impl JitEngine for Engine {
                 unsafe { loop_progress(&trace, base) },
             )
         });
+        let unsunk = self.unsinks.get();
         // Read now: the run may suspend or leave the frame.
         let item_run = began.is_some()
             && trace.kind == AnchorKind::Loop
@@ -4531,7 +4582,7 @@ impl JitEngine for Engine {
                 // the pass that left, not a long run (a chain of generators over one function
                 // enters the loop's trace at every level for every item: 12 to 17% slower
                 // than the interpreter, and never judged).
-                let iterations = iterations.or(item_run.then_some(0));
+                let iterations = iterations.or_else(|| item_run.then_some(0));
                 // Where the run left the root frame (`None`: elsewhere, or a raise).
                 // SAFETY: caller contract: `th` is the running thread.
                 let (left, left_base) = unsafe { ((*th).pc, (*th).base) };
@@ -4539,7 +4590,8 @@ impl JitEngine for Engine {
                 let resume = (word == EXIT_CONTINUE && left_base == base && left.addr() >= first)
                     .then(|| u32::try_from((left.addr() - first) / size_of::<Ins>()).ok())
                     .flatten();
-                self.note_run(&trace, resume, slow, iterations);
+                let unsunk = self.unsinks.get().saturating_sub(unsunk);
+                self.note_run(&trace, resume, slow, unsunk, iterations);
             }
             None if continued => {}
             None => {

@@ -198,3 +198,60 @@ fn a_generator_chain_deeper_than_its_trace_is_given_up() {
         "the chain is not unrolled through side traces ({installs}): {stderr}"
     );
 }
+
+/// A sieve of async generators, each over the previous one, driven without an event loop.
+const ASYNC_CHAIN: &str = "\
+import sys
+
+async def numbers():
+    i = 2
+    while True:
+        yield i
+        i += 1
+
+async def sift(source, prime):
+    async for i in source:
+        if i % prime != 0:
+            yield i
+
+async def primes(n):
+    source = numbers()
+    total = 0
+    for _ in range(n):
+        prime = await source.__anext__()
+        total += prime
+        source = sift(source, prime)
+    return total
+
+def run(n):
+    try:
+        primes(n).send(None)
+    except StopIteration as stop:
+        return stop.value
+
+sys.setrecursionlimit(5000)
+print(run(300))
+";
+
+#[test]
+fn runs_that_leave_through_unsinking_fast_exits_are_charged() {
+    let dir = scratch("unsink");
+    let script = dir.join("chain.py");
+    std::fs::write(&script, ASYNC_CHAIN).expect("write the script");
+    let (stdout, stderr) = trace_dump(&script);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(stdout, "271061\n");
+    // The loop trace of `sift` inlines a few levels of the chain and leaves at the next one
+    // through a fast exit block that materialises the step's awaitable: no slow exit, but
+    // more than the interpreter spends on the same work.
+    let loops: Vec<&str> = stderr
+        .lines()
+        .filter(|line| {
+            line.contains("summary trace") && line.contains("Loop") && line.contains(" at sift pc ")
+        })
+        .collect();
+    assert!(!loops.is_empty(), "the loop of `sift` was traced: {stderr}");
+    for line in loops {
+        assert!(line.contains("(retired)"), "kept an unprofitable trace: {line}");
+    }
+}

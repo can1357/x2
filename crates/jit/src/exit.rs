@@ -1127,6 +1127,9 @@ pub unsafe extern "C" fn x2_jit_unsink(
         if made {
             // SAFETY: caller contract.
             unsafe { barrier_written(th, saved, snapshot) };
+            if let Some(engine) = engine {
+                engine.note_unsink(&parent, exitno);
+            }
             return 0;
         }
     }

@@ -47,6 +47,10 @@ fn run(flags: &[&str], script: &std::path::Path) -> (String, String) {
         .args(flags)
         .arg(script)
         .env("PYTHONHASHSEED", "0")
+        // The trace must stay for its exits to be taken: with this knob its runs always look
+        // cheaper than the interpreter's, whatever its unsink calls are charged
+        // (`Engine::note_run`).
+        .env("X2_JIT_IR_PICOS", "1000000")
         .output()
         .expect("run x2");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();

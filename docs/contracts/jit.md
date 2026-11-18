@@ -722,6 +722,18 @@ now; a loop that runs past 4056 passes during an import is traced.
   `INFO_FEED_RESUMER`): that run ends at the frame's next `YIELD` at the latest and is
   modelled as the pass that left (`work_before(resume pc)`, no full iteration). Runs are
   judged on window averages of these modelled times.
+  A fast exit block of a snapshot with sunk objects calls into Rust to materialise them
+  (`exit::x2_jit_unsink`) on its way back to the interpreter, which no slow exit counts:
+  each such call of a measured run takes `UNSINK_PICOS` (80 ns: about 870 instructions a
+  call on x86-64 against about 1,100 for a slow exit) off what the window saved
+  (`Engine::note_unsink`), when the run's work is counted. Only calls of the measured root's
+  own tree that leave to the interpreter count: not a side trace's head (the exit is
+  linked), not the tail of a trace that links into other machine code, and not an exit of
+  another tree the run linked into, whose savings a linked run's model does not hold either.
+  (A loop trace over a chain of async generators left through such a block at every entry
+  and looked profitable at 29 ns a run: 41% and 77% more instructions than the interpreter
+  on coro-prime-sieve 1000 and 4000; an entry trace that links into a loop whose exit
+  unsinks, nbody's `advance`, must not be charged for it.)
   A looping trace is unprofitable when its average run is below `SHORT_RUN_NANOS` (10 ns,
   `X2_JIT_SHORT_NANOS` overrides); a trace in generator code (a fragment re-entered at every
   item) when it is below `RECURSIVE_SHORT_NANOS` (25 ns) or its runs cost more in total than
