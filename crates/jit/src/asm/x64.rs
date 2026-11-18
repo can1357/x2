@@ -651,27 +651,29 @@ fn downrec(cx: &mut Cx<'_, '_>, snapno: u32, link: DownRecLink) -> Result<(), As
     } else {
         jump_to(cx, link.target)?;
     }
-    // th.high_water = max(th.high_water, BASE + 8 * top).
-    let high_water = Mem::base(TH, Field::ThHighWater.offset() as i32);
-    let raised = cx.be.e.addr();
-    cx.be.e.mov_mr(Width::W64, high_water, TMP);
-    cx.be.e.jcc(Cond::Be, raised).map_err(asm_error)?;
-    cx.be.e.alu_rm(Alu::Cmp, Width::W64, TMP, high_water);
-    cx.be.e.lea(Width::W64, TMP, Mem::base(BASE, disp(top)?));
+    // The high-water mark already covers the returning frame's base.
+    if top > u64::from(link.k) {
+        let high_water = Mem::base(TH, Field::ThHighWater.offset() as i32);
+        let raised = cx.be.e.addr();
+        cx.be.e.mov_mr(Width::W64, high_water, TMP);
+        cx.be.e.jcc(Cond::Be, raised).map_err(asm_error)?;
+        cx.be.e.alu_rm(Alu::Cmp, Width::W64, TMP, high_water);
+        cx.be.e.lea(Width::W64, TMP, Mem::base(BASE, disp(top)?));
+    }
     for (slot, value) in cx.snapshot_stores(snapno)? {
         let slot = u16::try_from(slot).map_err(|_| AsmError::BadIr("slot out of range"))?;
         store_value(cx, slot_mem(slot), value)?;
     }
     // Room for the target from the caller's base.
-    let exit = cx.be.stub_addr(snapno);
-    cx.be.e.jcc32(Cond::A, exit).map_err(asm_error)?;
-    let stack_end = Mem::base(TH, Field::ThStackEnd.offset() as i32);
-    cx.be.e.alu_rm(Alu::Cmp, Width::W64, TMP, stack_end);
-    cx.be.e.lea(
-        Width::W64,
-        TMP,
-        Mem::base(BASE, disp(u64::from(link.extent))?),
-    );
+    if let Some(extent) = link.unchecked_extent() {
+        let exit = cx.be.stub_addr(snapno);
+        cx.be.e.jcc32(Cond::A, exit).map_err(asm_error)?;
+        let stack_end = Mem::base(TH, Field::ThStackEnd.offset() as i32);
+        cx.be.e.alu_rm(Alu::Cmp, Width::W64, TMP, stack_end);
+        cx.be
+            .e
+            .lea(Width::W64, TMP, Mem::base(BASE, disp(u64::from(extent))?));
+    }
     let th_depth = Mem::base(TH, Field::ThDepth.offset() as i32);
     cx.be.e.alu_mi(Alu::Sub, Width::W32, th_depth, 1);
     let down = disp(u64::from(link.k))?;
@@ -737,8 +739,12 @@ fn frame_headers(
         for (offset, bits) in words {
             store_const(e, header(offset)?, bits);
         }
-        e.mov_mr(Width::W64, header(abi::CALLER_BASE_SLOT)?, TMP);
-        e.lea(Width::W64, TMP, Mem::base(BASE, slots_disp(caller_slot)?));
+        if caller_slot == 0 {
+            e.mov_mr(Width::W64, header(abi::CALLER_BASE_SLOT)?, BASE);
+        } else {
+            e.mov_mr(Width::W64, header(abi::CALLER_BASE_SLOT)?, TMP);
+            e.lea(Width::W64, TMP, Mem::base(BASE, slots_disp(caller_slot)?));
+        }
         caller_slot = frame.base_slot;
         caller_code = Gc::<Function>::exact(frame.function).map(|function| function.code());
     }

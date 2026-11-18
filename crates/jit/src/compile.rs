@@ -82,6 +82,9 @@ impl record::Backend for Compiler {
             ),
             None => None,
         };
+        // A root checks its own extent on entry. A side may rely only on room actually
+        // guaranteed by its parent or checked in its head.
+        let entry_room = if start.parent.is_none() { max_top } else { 0 };
         // A link writes its last snapshot back in machine code, which cannot box a wide int
         // (it may allocate a big int): such a trace leaves through that snapshot instead, as an
         // exit (which boxes it), and a return link, whose snapshot lies in the caller's frame,
@@ -168,11 +171,13 @@ impl record::Backend for Compiler {
                 k,
                 extent: caller.room(),
                 target: caller.entry.addr() as u64,
+                checked_top: entry_room,
             }),
             (Link::DownRec { k, .. }, None) => Some(DownRecLink {
                 k,
                 extent: max_top,
                 target: 0,
+                checked_top: max_top,
             }),
             _ => None,
         };

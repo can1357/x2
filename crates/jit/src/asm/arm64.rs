@@ -63,7 +63,7 @@ const VALUE_MISSING: u64 = abi::Value::MISSING.to_bits();
 const STEP_CALL: usize = 0;
 /// The call-table id of the write barrier.
 const BARRIER_CALL: usize = 1;
-/// The spill slots `stp` reaches from `sp` (signed 7-bit offsets scaled by 8: at most 504).
+/// The nonnegative slot offsets `stp` reaches (signed 7-bit offsets scaled by 8).
 const STP_SLOTS: u8 = 64;
 
 /// The emitter and state of one arm64 assembly.
@@ -2115,6 +2115,18 @@ fn add_const_e(e: &mut Emitter<'_>, rd: Gpr, rn: Gpr, k: u64) -> Result<(), AsmE
     e.load_imm(TMP2, k).map_err(asm_error)
 }
 
+/// Stores two adjacent header words. Large call windows exceed STP's offset range.
+fn header_pair(e: &mut Emitter<'_>, slot: u16, lo: Gpr, hi: Gpr) -> Result<(), AsmError> {
+    if slot < u16::from(STP_SLOTS) {
+        let at = PairAddr::Offset(BASE, 8 * i64::from(slot));
+        put(e, enc::ldst_pair(PairOp::StpX, lo, hi, at))
+    } else {
+        let at = slot_addr(slot)?;
+        put(e, enc::ldst(IntMem::StrX, hi, slot_addr(slot + 1)?))?;
+        put(e, enc::ldst(IntMem::StrX, lo, at))
+    }
+}
+
 /// Writes the four header words of each inlined frame of `frames` (emitted backwards) as
 /// `exit::restore` does: `caller_base` (the raw address of the caller's base, the root's is
 /// BASE), `ret` (the code address of `ret_pc` in the caller's code | the frame kind), `func`
@@ -2137,26 +2149,21 @@ fn frame_headers(
             (FrameKind::Py, frame.flags)
         };
         let info = FrameInfo::new(frame.ret_dst, flags, u32::from(frame.nargs));
-        let words = [
-            (abi::INFO_SLOT, info.to_value().to_bits()),
-            (abi::FUNC_SLOT, frame.function.to_bits()),
-            (abi::RET_SLOT, ret_pc | kind as u64),
-        ];
         let header = |offset: isize| {
             let slot = i64::from(frame.base_slot) + offset as i64;
-            u16::try_from(slot)
-                .map_err(|_| AsmError::BadIr("frame header below the trace's BASE"))
-                .and_then(slot_addr)
+            u16::try_from(slot).map_err(|_| AsmError::BadIr("frame header below the trace's BASE"))
         };
-        for (offset, bits) in words {
-            put(e, enc::ldst(IntMem::StrX, TMP, header(offset)?))?;
-            e.load_imm(TMP, bits).map_err(asm_error)?;
+        header_pair(e, header(abi::FUNC_SLOT)?, TMP, TMP2)?;
+        e.load_imm(TMP2, info.to_value().to_bits())
+            .map_err(asm_error)?;
+        e.load_imm(TMP, frame.function.to_bits())
+            .map_err(asm_error)?;
+        let caller = if caller_slot == 0 { BASE } else { TMP };
+        header_pair(e, header(abi::CALLER_BASE_SLOT)?, caller, TMP2)?;
+        e.load_imm(TMP2, ret_pc | kind as u64).map_err(asm_error)?;
+        if caller_slot != 0 {
+            add_const_e(e, TMP, BASE, 8 * u64::from(caller_slot))?;
         }
-        put(
-            e,
-            enc::ldst(IntMem::StrX, TMP, header(abi::CALLER_BASE_SLOT)?),
-        )?;
-        add_const_e(e, TMP, BASE, 8 * u64::from(caller_slot))?;
         caller_slot = frame.base_slot;
         caller_code = Gc::<Function>::exact(frame.function).map(|function| function.code());
     }
@@ -2176,6 +2183,18 @@ fn jump_far(cx: &mut Cx<'_, '_>, target: u64) -> Result<(), AsmError> {
         .e
         .ldr_literal(enc::Literal::X, TMP2, literal)
         .map_err(asm_error)
+}
+
+/// Raise the high-water mark only on a new maximum. Most native calls on a
+/// returning-and-recursing path reuse stack slots; don't rewrite the same mark.
+fn link_note_top(cx: &mut Cx<'_, '_>, top: u64) -> Result<(), AsmError> {
+    let high_water = Addr::Scaled(TH, i64::from(Field::ThHighWater.offset()));
+    let done = cx.be.e.addr();
+    cx.be.emit(enc::ldst(IntMem::StrX, TMP2, high_water))?;
+    cx.be.e.b_cond(Cond::Ls, done).map_err(asm_error)?;
+    cx.be.emit(enc::cmp(Width::X, TMP2, TMP, Shift::Lsl, 0))?;
+    cx.be.emit(enc::ldst(IntMem::LdrX, TMP, high_water))?;
+    add_const(cx, TMP2, BASE, 8 * top)
 }
 
 /// The return link (jit.md §14.1, LuaJIT `LJ_TRLINK_DOWNREC`) of a trace whose last snapshot
@@ -2199,29 +2218,21 @@ fn downrec(cx: &mut Cx<'_, '_>, snapno: u32, link: DownRecLink) -> Result<(), As
     } else {
         jump_far(cx, link.target)?;
     }
-    // th.high_water = max(th.high_water, BASE + 8 * top), the caller's BASE.
-    let high_water = Addr::Scaled(TH, i64::from(Field::ThHighWater.offset()));
-    cx.be.emit(enc::ldst(IntMem::StrX, TMP, high_water))?;
-    cx.be.emit(enc::cond_select(
-        CondSel::Csel,
-        Width::X,
-        TMP,
-        TMP2,
-        TMP,
-        Cond::Hi,
-    ))?;
-    cx.be.emit(enc::cmp(Width::X, TMP2, TMP, Shift::Lsl, 0))?;
-    cx.be.emit(enc::ldst(IntMem::LdrX, TMP, high_water))?;
-    add_const(cx, TMP2, BASE, 8 * top)?;
+    // The high-water mark already covers the returning frame's base.
+    if top > u64::from(link.k) {
+        link_note_top(cx, top)?;
+    }
     for (slot, value) in cx.snapshot_stores(snapno)? {
         store_slot(cx, slot, value)?;
     }
     // Room for the caller's trace from the caller's base.
-    let stack_end = Addr::Scaled(TH, i64::from(Field::ThStackEnd.offset()));
-    guard(cx, Cond::Hi)?;
-    cx.be.emit(enc::cmp(Width::X, TMP, TMP2, Shift::Lsl, 0))?;
-    cx.be.emit(enc::ldst(IntMem::LdrX, TMP2, stack_end))?;
-    add_const(cx, TMP, BASE, 8 * u64::from(link.extent))?;
+    if let Some(extent) = link.unchecked_extent() {
+        let stack_end = Addr::Scaled(TH, i64::from(Field::ThStackEnd.offset()));
+        guard(cx, Cond::Hi)?;
+        cx.be.emit(enc::cmp(Width::X, TMP, TMP2, Shift::Lsl, 0))?;
+        cx.be.emit(enc::ldst(IntMem::LdrX, TMP2, stack_end))?;
+        add_const(cx, TMP, BASE, 8 * u64::from(extent))?;
+    }
     // Pop the returning frame: th.depth -= 1, BASE = the caller's base.
     let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
     cx.be.emit(enc::ldst(IntMem::StrW, TMP, th_depth))?;
@@ -2273,32 +2284,7 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
         cx.be.self_links.push(branch);
     }
     add_const(cx, BASE, BASE, shift)?;
-    // th.high_water = max(th.high_water, BASE + 8 * top), like `exit::restore`.
-    let high_water = Addr::Scaled(TH, i64::from(Field::ThHighWater.offset()));
-    cx.be.emit(enc::ldst(IntMem::StrX, TMP, high_water))?;
-    cx.be.emit(enc::cond_select(
-        CondSel::Csel,
-        Width::X,
-        TMP,
-        TMP2,
-        TMP,
-        Cond::Hi,
-    ))?;
-    cx.be.emit(enc::cmp(Width::X, TMP2, TMP, Shift::Lsl, 0))?;
-    cx.be.emit(enc::ldst(IntMem::LdrX, TMP, high_water))?;
-    add_const(cx, TMP2, BASE, 8 * top)?;
-    // th.depth += the frames.
-    let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
-    cx.be.emit(enc::ldst(IntMem::StrW, TMP, th_depth))?;
-    cx.be.emit(enc::add_imm(
-        AddSub::Add,
-        Width::W,
-        TMP,
-        TMP,
-        depth as u32,
-        false,
-    ))?;
-    cx.be.emit(enc::ldst(IntMem::LdrW, TMP, th_depth))?;
+    link_note_top(cx, top)?;
     // The frames' header words (constants but the caller's base).
     frame_headers(&mut cx.be.e, &frames, cx.input.code_addr)?;
     for (slot, value) in values {
@@ -2306,6 +2292,19 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
     }
     // Room for another pass from the new frame: the stack and the recursion depth.
     let limit = Addr::Scaled(TH, i64::from(Field::ThRecursionLimit.offset()));
+    let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
+    // Commit depth only after both room checks. Reuse the guarded sum rather than
+    // loading th.depth again: only the frames of this link have actually been pushed.
+    cx.be.emit(enc::ldst(IntMem::StrW, TMP, th_depth))?;
+    if link.frames != 0 {
+        cx.be.emit(enc::add_imm_any(
+            AddSub::Sub,
+            Width::W,
+            TMP,
+            TMP,
+            u64::from(link.frames),
+        ))?;
+    }
     guard(cx, Cond::Hi)?;
     cx.be.emit(enc::cmp(Width::W, TMP, TMP2, Shift::Lsl, 0))?;
     cx.be.emit(enc::ldst(IntMem::LdrW, TMP2, limit))?;
@@ -2343,9 +2342,16 @@ fn publish(cx: &mut Cx<'_, '_>, r: IrRef) -> Result<(), AsmError> {
 fn store_slot(cx: &mut Cx<'_, '_>, slot: u32, r: IrRef) -> Result<(), AsmError> {
     let slot = u16::try_from(slot).map_err(|_| AsmError::Unsupported(IrOp::CALLG))?;
     let addr = slot_addr(slot)?;
-    if cx.ir.ty(r).is_fp() && !r.is_const() {
-        let src = cx.alloc1(r, FPRS)?;
-        return cx.be.emit(enc::ldst_fp(FpMem::Str, fpr(src), addr));
+    if !r.is_const() {
+        let ty = cx.ir.ty(r);
+        if ty.is_fp() {
+            let src = cx.alloc1(r, FPRS)?;
+            return cx.be.emit(enc::ldst_fp(FpMem::Str, fpr(src), addr));
+        }
+        if ty.base() == IrType::VAL {
+            let src = cx.alloc1(r, GPRS)?;
+            return cx.be.emit(enc::ldst(IntMem::StrX, gpr(src), addr));
+        }
     }
     cx.be.emit(enc::ldst(IntMem::StrX, TMP, addr))?;
     box_into(cx, TMP, r)

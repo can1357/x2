@@ -259,8 +259,17 @@ pub struct DownRecLink {
     pub k: u32,
     /// The target trace's highest slot extent, in slots from the caller's base.
     pub extent: u32,
+    /// The slots already checked from the returning frame's base.
+    pub checked_top: u32,
     /// The entry of the caller's trace; 0: the trace's own start (self down-recursion).
     pub target: u64,
+}
+
+impl DownRecLink {
+    /// Check only room beyond the returning frame's entry check: popping moves BASE down by `k`.
+    fn unchecked_extent(self) -> Option<u32> {
+        (self.extent.saturating_sub(self.k) > self.checked_top).then_some(self.extent)
+    }
 }
 
 /// The result of assembling a trace.
