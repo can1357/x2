@@ -651,7 +651,15 @@ now; a loop that runs past 4056 passes during an import is traced.
   polymorphic header), up to `START_CHAIN_MAX` (4) traces deep; such an exit still unlinks
   the side trace after `UNLINK_START_EXITS` (1024) slow exits. When such an exit of a loop trace is hot and a slot the root loads as
   an `int` now holds a big int (an accumulator crossed 2**46), the root is retired at once: its
-  re-recording reads the slot as a wide int (`Trace::int_slots`). When such an exit of a loop trace is hot and
+  re-recording reads the slot as a wide int (`Trace::int_slots`). A hot exit of a root loop
+  through a snapshot flagged `SNAP_DICT_GET_MISS` or `SNAP_SPECULATED` (a `dict.get` recorded
+  missing now hits; a speculated divisor varies, below) retires the root once per anchor for
+  *retraining* (`Engine::retrain`): the give-up is counted like any other, but the anchor's
+  counter is parked at 1, so its next arrival records again. A wait of the penalty would let
+  the interpreter run the loop, calls included, until the entry anchors of the functions the
+  trace inlined trip (with the baseline tier their threshold is the lower one), and the
+  loop, recorded last, would end at a call link into an entry trace instead of inlining the
+  call (lru: 1920 instead of 1530 instructions per iteration). When such an exit of a loop trace is hot and
   recordable, it first grows a side trace that starts at the anchor itself (the recorder runs
   the anchor's saved instruction and links back to the root at the header). Otherwise, once
   it has fired `hotexit` times and accounts for at least 3/4 of the trace's entries, the
@@ -1389,7 +1397,32 @@ At each `YIELD` the trace leaves the object exactly as the interpreter's `suspen
 (`access::gen_suspend(rec, g, resume_pc, yield_pc, image_top)`): the image slots the `YIELD`
 keeps live stored, `gen.pc`, `gen.yield_pc`, `gen.image_top` and `gen.state = 1` stored, then
 `OBAR g`. Exhaustion (`RETURN` in the generator, the `StopIteration` path) leaves the loop
-through a guard on the recorded outcome.
+through a guard on the recorded outcome. The `YIELD`'s send slot B, when it is a temporary
+(not a local, which `gi_frame.f_locals` shows) and not the item's register, is stored as
+`None`: every resumption writes it before anything reads it and the `YIELD` is under no
+handler, so the interpreter's value there is dead; a wide int (`i64`) there would otherwise
+be boxed into a new big int at every `YIELD` (`seed = (a * seed + c) % m; yield seed`).
+A generator resumed after another one of the same recording is guarded distinct from it
+(`NE g other`, at most `RESUMED_MAX` = 4 remembered): the memory optimiser then keeps each
+one's image slots and state across the other's suspension, so in a loop the slots a body
+never writes are loaded once and the ones it writes are carried in registers.
+
+**Speculated divisors** (`record/divisor.rs`). The divisor of an int `//` or `%` that is not a
+constant of the trace is speculated on when it is an `int` the trace loaded (an `SLOAD`,
+`ALOAD`, `ILOAD`, `FLOAD` or `XLOAD` behind its type guard or a conversion: a local, an
+attribute, a slot of a generator's image; never a value the trace computed, such as an
+induction variable) and its value at recording is a power of two from 2 up: the recorder emits
+`EQ divisor, K` under its own snapshot, flagged `SNAP_SPECULATED` (0x80), and divides by the
+constant, which FOLD turns into `BAND x, K-1` (`%`; the guard bit goes) or `PSAR x, log2 K`
+(`//`), on `int` and on `i64`: both keep Python's floor semantics for either sign of the
+dividend. In a loop the guard is invariant and leaves the body. Other divisors are not
+speculated on: a 64-bit division costs 10 to 18 cycles on current x86-64 cores and under 10
+on arm64, about what a multiplication by the reciprocal and its fix-up would. When exits
+through the flagged snapshot turn hot the divisor varies: the engine remembers the
+instruction's address (`record::refuse_divisor`, a per-thread hint table of at most 4096
+sites; a stale address only costs that site the speculation), no later recording of that
+instruction speculates, and a root loop trace is retired once for retraining (§10.5), so its
+loop body divides instead of leaving through the guard and a side trace at every pass.
 
 **Inlined consumers** (`record/consume.rs`, ADR 0093). `all(…)`, `any(…)`, `sum(…)`, `min(…)` and
 `max(…)` of a generator expression in the loop frame (`GET_ITER` of an exact list, tuple, str, dict or range, the
@@ -1837,7 +1870,11 @@ penalises the anchor like a loop anchor; a blacklist unpatches it.
 - end at a loop header (`Stop`, linking to its trace), at the next stitch point (`Stitch`), or
   at the root frame's `RETURN` (`Return`).
 
-A recording that meets an armed anchor (no trace) records through its saved instruction. A
+A recording that meets an armed anchor (no trace) records through its saved instruction. So
+does a recording that meets a stitch anchor with a trace inside an inlined frame: the
+continuation of a call is no loop, no trace links into another one from an inlined frame,
+and ending there would give up (`inner loop`) every recording that inlines the function
+once one of its continuations has a trace. A
 continuation whose first instruction is itself a call that stitches is given up at once: the
 recorder calls `Engine::move_stitch(code, cont, next)`, which blacklists `cont` and arms the
 word after that call instead, so chains of calls still get continuations. No side trace starts

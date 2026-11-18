@@ -13,7 +13,9 @@
 //! `XSTORE`). Two locations of different kinds never alias except raw memory, which may alias
 //! everything but heap memory when its region is known ([`Region`]: a frame slot at `BASE`
 //! plus a constant, or a summing sink's state on the native stack; neither overlaps a field,
-//! an inline value, an item of a known heap array or the other region). Two raw addresses
+//! an inline value, an item of a known heap array or the other region; a dict's storage
+//! buffer, addressed from `dict.entries` or `dict.indices`, likewise, except that it holds
+//! the items of dict entries). Two raw addresses
 //! that are one base plus different constants are disjoint when their bytes do not overlap.
 //! Fields alias only with the same field id (objects never have two layouts), inline values
 //! only with the same index; then the objects decide ([`obj_alias`]): the same
@@ -35,6 +37,10 @@
 //! the thread's fields die at every call and allocation (the trace publishes `th.pc`/`th.base`
 //! there); `th.poll`, `hdr.gc` and volatile `XLOAD`s are never forwarded. `CALLN`, `CALLL`,
 //! `CALLA` and allocations write no memory a trace can read.
+//!
+//! A store that only may write the location does not end the search when a store that does
+//! write it lies before it and both wrote the same value (two generators of one function
+//! suspended at the same `YIELD` store the same resume state).
 //!
 //! # Dead stores
 //!
@@ -626,7 +632,8 @@ pub fn alias_at(buf: &IrBuf, a: Loc, b: Loc, at: Option<IrRef>) -> Alias {
                         field: Field::StrData,
                         ..
                     }
-                ) =>
+                )
+                && !shares_dict_buffer(buf, ptr, other) =>
         {
             Alias::No
         }
@@ -649,6 +656,12 @@ enum Region {
     /// after its fixed fields, so no field but `str.data` itself (the first byte), no inline
     /// value, no item of a known array, no frame slot and no sink's state.
     StrData,
+    /// A dict's storage buffer (its entries, then its index table): an address derived from
+    /// `FLOAD d dict.entries` or `FLOAD d dict.indices` (the load itself, or an `AREF` or
+    /// `ADD` of it at any offset). The buffer is its own heap allocation, so no field, no
+    /// inline value, no item of a known array but a dict's entries, no frame slot, no sink's
+    /// state and no str bytes.
+    DictBuffer,
     /// Anything else, including the heap.
     Unknown,
 }
@@ -662,6 +675,12 @@ fn region(buf: &IrBuf, base: IrRef) -> Region {
     let str_data = |r: IrRef| {
         !r.is_const() && buf.op(r) == IrOp::FREF && buf.ins(r).op2 == Field::StrData as u16
     };
+    let dict_buffer = |r: IrRef| {
+        !r.is_const()
+            && buf.op(r) == IrOp::FLOAD
+            && (buf.ins(r).op2 == Field::DictEntries as u16
+                || buf.ins(r).op2 == Field::DictIndices as u16)
+    };
     if ins.op() == IrOp::CALLN && (ins.op2 == FEED_FLOAT_SUM.0 || ins.op2 == FEED_INT_SUM.0) {
         Region::Sink
     } else if !base.is_const()
@@ -669,9 +688,27 @@ fn region(buf: &IrBuf, base: IrRef) -> Region {
     {
         // A variable offset is a byte index the trace checked against the length.
         Region::StrData
+    } else if !base.is_const()
+        && (dict_buffer(base)
+            || (matches!(ins.op(), IrOp::ADD | IrOp::AREF) && dict_buffer(ins.ref1())))
+    {
+        // A variable offset is a bucket or an entry word the probe found inside the table.
+        Region::DictBuffer
     } else {
         Region::Unknown
     }
+}
+
+/// Whether raw address `ptr` lies in a dict's buffer ([`Region::DictBuffer`]) and `other` is an
+/// item of a dict's entries, which live in such a buffer (the hash word of an entry is
+/// written raw, its key and value as items).
+fn shares_dict_buffer(buf: &IrBuf, ptr: IrRef, other: Loc) -> bool {
+    region(buf, raw_parts(buf, ptr).0) == Region::DictBuffer
+        && matches!(
+            other,
+            Loc::Item { base, .. }
+                if matches!(items_owner(buf, base), Some((Items::DictEntries, _)))
+        )
 }
 
 /// Raw address `ptr` as a base and a constant byte offset: `ADD base k` gives `base` and the
@@ -787,7 +824,8 @@ fn kills(calls: &[CallInfo], life: Life, ins: IrIns, outside_dicts: bool) -> boo
 }
 
 /// Whether `loc` may be memory a dict helper writes: a `dict.*` field, an item of a dict's
-/// entries or of an array of unknown owner, or raw memory of unknown region (index buffers).
+/// entries or of an array of unknown owner, or raw memory of unknown region or in a dict's
+/// buffer (index tables, hash words).
 fn dict_memory(buf: &IrBuf, loc: Loc) -> bool {
     match loc {
         Loc::Field { field, .. } => field.name().starts_with("dict."),
@@ -795,7 +833,10 @@ fn dict_memory(buf: &IrBuf, loc: Loc) -> bool {
             items_owner(buf, base).is_none_or(|(kind, _)| kind == Items::DictEntries)
         }
         Loc::Inline { .. } => false,
-        Loc::Raw { ptr, .. } => region(buf, raw_parts(buf, ptr).0) == Region::Unknown,
+        Loc::Raw { ptr, .. } => matches!(
+            region(buf, raw_parts(buf, ptr).0),
+            Region::Unknown | Region::DictBuffer
+        ),
     }
 }
 
@@ -874,26 +915,47 @@ pub fn forward_load(
     let floor = loc.anchor().max(IrRef::TH);
     let now = buf.nins();
     let mut r = now;
+    // The value every store met so far that may write the location wrote: the search goes
+    // on only for a store that does write it and wrote that same value (whichever of them
+    // was the last, the memory holds it).
+    let mut maybe: Option<IrRef> = None;
     while r.0 > floor.0 + 1 {
         r = IrRef(r.0 - 1);
         let other = buf.ins(r);
         let op = other.op();
         if is_store(op) {
-            match store_loc(buf, other).map(|stored| alias_at(buf, loc, stored, Some(now))) {
+            let stored = store_loc(buf, other);
+            match stored.map(|stored| alias_at(buf, loc, stored, Some(now))) {
                 Some(Alias::No) => {}
                 Some(Alias::Must) => {
-                    if loc_same_width(buf, ins, other) {
+                    if loc_same_width(buf, ins, other)
+                        && maybe.is_none_or(|value| value == other.ref2())
+                    {
                         return adapt(buf, ins, value_memory, other.ref2());
                     }
                     return Ok(None);
                 }
+                // (Raw memory may overlap in part: only whole heap words and fields.)
+                Some(Alias::May)
+                    if !matches!(loc, Loc::Raw { .. })
+                        && !matches!(stored, Some(Loc::Raw { .. }))
+                        && maybe.is_none_or(|value| value == other.ref2()) =>
+                {
+                    maybe = Some(other.ref2());
+                }
                 _ => return Ok(None),
             }
         } else if op == ins.op() && other.op1 == ins.op1 && other.op2 == ins.op2 {
+            if maybe.is_some() {
+                return Ok(None);
+            }
             return adapt(buf, ins, value_memory, r);
         } else if is_call_point(op) && kills(calls, life, other, outside_dicts) {
             return Ok(None);
         }
+    }
+    if maybe.is_some() {
+        return Ok(None);
     }
     // Nothing since the allocation changed the length: it is the allocated count.
     match loc {
@@ -1094,6 +1156,9 @@ pub fn eliminate_store(
         return Ok(StoreAction::Emit);
     };
     let value = ins.op2;
+    // A helper whose stores stay inside dicts leaves the memory of a store elsewhere as the
+    // earlier store wrote it (a generator's resume state across a `dict_set`).
+    let outside_dicts = !dict_memory(buf, loc);
     let floor = loc.anchor().max(IrRef::TH);
     let now = buf.nins();
     let mut r = now;
@@ -1123,7 +1188,7 @@ pub fn eliminate_store(
                 }
             }
         } else if matches!(op, IrOp::CALLS | IrOp::CALLG)
-            && kills(calls, Life::Mutable, other, false)
+            && kills(calls, Life::Mutable, other, outside_dicts)
         {
             return Ok(StoreAction::Emit);
         }

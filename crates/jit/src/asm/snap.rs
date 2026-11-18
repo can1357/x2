@@ -560,6 +560,7 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
             pc: snap.pc,
             kind: kinds[n],
             dict_get_miss: snap.flags & crate::ir::snap::SNAP_DICT_GET_MISS != 0,
+            speculated: snap.flags & crate::ir::snap::SNAP_SPECULATED != 0,
             top: u32::from(snap.topslot),
             frames: Vec::new(),
             entries: Vec::new(),

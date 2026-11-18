@@ -1,0 +1,161 @@
+//! Trace shapes of the tracing JIT on small programs (`tests/data/jit_shape_*.py`, outputs from
+//! CPython 3.15): a loop retired for retraining is recorded again before the entry anchors of
+//! the functions it inlines; a continuation's stitch anchor inside an inlined function is
+//! recorded through; `%` and `//` by a power of two kept in a local become a mask and a shift
+//! (jit.md §11 "Speculated divisors") with Python's floor semantics, and stop speculating when
+//! the divisor varies; a `yield` boxes no dead 64-bit temporary.
+
+use std::process::Command;
+
+/// The path of `tests/data/NAME`.
+macro_rules! data {
+    ($name:literal) => {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/", $name)
+    };
+}
+
+/// Runs x2 with `flags` on `program`: its stdout and stderr.
+fn run(flags: &[&str], program: &str) -> (String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_x2"))
+        .args(flags)
+        .arg(program)
+        .env("PYTHONHASHSEED", "0")
+        .output()
+        .expect("run x2");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "x2 {flags:?} failed: {stderr}");
+    (String::from_utf8_lossy(&output.stdout).into_owned(), stderr)
+}
+
+/// The tier combinations a program's output is checked under.
+const TIERS: [&[&str]; 4] = [
+    &["--jit=off", "--baseline=off"],
+    &["--jit=on", "--baseline=off"],
+    &["--jit=on", "--baseline=on"],
+    &["--jit=on", "--baseline=on", "--jit-hotloop=3"],
+];
+
+/// `program` prints `expected` under every tier combination.
+fn same_everywhere(program: &str, expected: &str) {
+    for flags in TIERS {
+        let (stdout, _) = run(flags, program);
+        assert_eq!(stdout, expected, "under {flags:?}");
+    }
+}
+
+/// The first `[jit] start …` line after the line retiring a trace for `reason`.
+fn start_after_retire<'a>(log: &'a str, reason: &str) -> Option<&'a str> {
+    let mut lines = log
+        .lines()
+        .skip_while(|line| !(line.contains("retire trace") && line.contains(reason)));
+    lines.next()?;
+    lines.find(|line| line.starts_with("[jit] start "))
+}
+
+/// The loop fills a table through two methods (every `dict.get` misses), then updates it:
+/// the miss guard turns hot and the loop trace is retired for retraining. Until the loop is
+/// recorded again the interpreter calls the methods, whose entry counters (the baseline
+/// tier's lower threshold) are about to trip: the loop must come first, or it would end at a
+/// link into an entry trace instead of inlining the calls.
+#[test]
+fn a_retrained_loop_is_recorded_before_its_callees_entries() {
+    let program = data!("jit_shape_retrain.py");
+    same_everywhere(program, "1256 11588 412\n");
+    let (_, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
+    let next = start_after_retire(&log, "dict.get miss guard became hot");
+    assert!(
+        next.is_some_and(|line| line.starts_with("[jit] start loop at pc ")),
+        "the retired loop is not the next recording ({next:?}):\n{log}"
+    );
+}
+
+/// A cache of a dict and a linked list, driven from one loop: function-entry and
+/// continuation traces of its methods exist by the time the loop's side traces are recorded.
+/// A stitch anchor inside an inlined method is recorded through, so no side trace is given
+/// up as an inner loop, and the retrained loop comes before the entries.
+#[test]
+fn side_traces_inline_through_continuation_anchors() {
+    let program = data!("jit_shape_cache.py");
+    same_everywhere(program, "764 3079167 50 228 344\n");
+    let (_, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
+    let given_up: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("abort") && line.contains("inner loop"))
+        .collect();
+    assert!(given_up.is_empty(), "recordings given up: {given_up:?}\n{log}");
+    let next = start_after_retire(&log, "dict.get miss guard became hot");
+    assert!(
+        next.is_none_or(|line| line.starts_with("[jit] start loop at pc ")),
+        "the retired loop is not the next recording ({next:?}):\n{log}"
+    );
+}
+
+/// The whole program: divisors of both signs of the dividend, wide ints, a divisor that
+/// varies at every pass, one that changes between calls, a zero divisor, an attribute.
+const DIVISORS: &str = "12037000
+943381120589522
+4066830912183763560
+5350541242 5225264903
+2050890
+-788129934789892731
+-4000 -4000
+5999000 11993000
+";
+
+#[test]
+fn divisors_keep_floor_semantics_under_every_tier() {
+    let program = data!("jit_shape_divisors.py");
+    same_everywhere(program, DIVISORS);
+    // A divisor that varies gives the speculation up: its loop is recorded again.
+    let (stdout, log) = run(&["--jit=on", "--jit-dump=trace"], program);
+    assert_eq!(stdout, DIVISORS);
+    assert!(
+        log.contains("speculated divisor varies"),
+        "no speculation was given up:\n{log}"
+    );
+}
+
+/// One loop dividing by two locals that hold powers of two: its IR has a mask and a shift
+/// and no division.
+#[test]
+fn power_of_two_divisors_in_locals_are_masked_and_shifted() {
+    let path = std::env::temp_dir().join(format!("x2_jit_pow2_{}.py", std::process::id()));
+    let source = "\
+def masks(n, m, q):
+    total = 0
+    x = -n
+    for i in range(2 * n):
+        total += (x % m) * 3 + (x // q)
+        x += 7
+    return total
+
+print(masks(5000, 8, 4))
+";
+    std::fs::write(&path, source).expect("write the program");
+    let (stdout, _) = run(
+        &["--jit=on", "--jit-dump=ir"],
+        path.to_str().expect("a UTF-8 path"),
+    );
+    let _ = std::fs::remove_file(&path);
+    assert!(stdout.ends_with("75092500\n"), "{stdout}");
+    let has = |op: &str| stdout.lines().any(|line| line.contains(op));
+    assert!(has(" BAND ") && has(" PSAR "), "no mask or shift:\n{stdout}");
+    assert!(!has(" MOD ") && !has(" FLOORDIV "), "still divides:\n{stdout}");
+}
+
+/// `seed = (a * seed + c) % m; yield seed`: the product is a 64-bit temporary in the yield's
+/// send slot, dead while the generator is suspended. The trace stores `None` there and
+/// allocates no big int per `next()`; locals stay visible in `gi_frame.f_locals`.
+#[test]
+fn a_yield_boxes_no_dead_temporary() {
+    let program = data!("jit_shape_sendslot.py");
+    same_everywhere(
+        program,
+        "86368517632 ['a', 'c', 'm', 'seed'] 31996000\n",
+    );
+    let (listing, _) = run(&["--jit=on", "--jit-dump=asm"], program);
+    assert!(
+        !listing.contains("call:box_wide"),
+        "a trace boxes a wide int:\n{listing}"
+    );
+}

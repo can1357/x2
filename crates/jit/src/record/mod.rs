@@ -35,6 +35,7 @@ mod calls;
 mod consume;
 mod control;
 mod coro;
+mod divisor;
 mod format_length;
 mod generic;
 mod iter;
@@ -60,7 +61,7 @@ use vm::VmThread;
 use vm::code::Code;
 use vm::function::Function;
 use vm::generator::{AnyGen, GenKind, GenState, INFO_FEED_RESUMER};
-use vm::jit_api::{AnchorKind, JitEngine, RecordSink, is_anchor};
+use vm::jit_api::{AnchorKind, JSTITCH, JitEngine, RecordSink, is_anchor};
 use vm::quicken::core_word;
 use vm::state::{JIT_DUMP_IR, JIT_DUMP_TRACE};
 
@@ -73,6 +74,7 @@ use crate::opt::{Folded, Opt};
 use crate::opt::{dce, narrow, sink};
 
 pub use crate::trace::Abort;
+pub(crate) use divisor::refuse as refuse_divisor;
 
 /// The result of a recording step: an [`Abort`] stops the recording.
 pub type RecResult<T> = Result<T, Abort>;
@@ -296,6 +298,10 @@ const INIT_SAVED_SLOTS: usize = 2;
 
 /// Saved words a `CONT_CONTEXT` frame keeps below its header (the previous context).
 const CONTEXT_SAVED_SLOTS: usize = 1;
+
+/// Generators a recording tells apart from the ones it resumes later
+/// (`Recorder::push_gen_frame`): each pair costs a guard.
+const RESUMED_MAX: usize = 4;
 
 /// Most share (percent) of a trace's recorded instructions that may be `CALLG` steps, each
 /// weighted [`CALLG_WEIGHT`]; a trace beyond it is not installed (`mostly fallback`;
@@ -622,6 +628,9 @@ pub struct Recorder {
     count: u32,
     /// Of those, the ones recorded as `CALLG` steps.
     callgs: u32,
+    /// The generators whose bodies this recording resumed inline, each with its object's
+    /// bits at that time ([`Self::push_gen_frame`] guards a later one distinct from them).
+    resumed: Vec<(IrRef, u64)>,
     /// Instructions run nested inside the instruction being recorded ([`NESTED_MAX`]).
     nested: u32,
     /// Where a `BUILD_SLICE` being recorded goes on (after its fused subscript, or its next).
@@ -835,6 +844,7 @@ impl Recorder {
             scratch: Scratch::EMPTY,
             count: 0,
             callgs: 0,
+            resumed: Vec::new(),
             nested: 0,
             slice_next: 0,
             callg_ops: describe.then(Vec::new),
@@ -1661,6 +1671,22 @@ impl Recorder {
         for outer in enclosing {
             self.guard(IrOp::NE, g, outer)?;
         }
+        // So are the generators resumed one after the other (two `next()` calls of a loop
+        // body): told apart, each one's image slots and state stay known across the other's
+        // suspension, and what a body never writes is loaded once per trace.
+        let address = g_value.to_bits();
+        let others: Vec<IrRef> = self
+            .resumed
+            .iter()
+            .filter(|&&(other, other_address)| other != g && other_address != address)
+            .map(|&(other, _)| other)
+            .collect();
+        for other in others {
+            self.guard(IrOp::NE, g, other)?;
+        }
+        if self.resumed.len() < RESUMED_MAX && self.resumed.iter().all(|&(other, _)| other != g) {
+            self.resumed.push((g, address));
+        }
         let object = AnyGen::downcast(g_value).ok_or(Abort("not a generator"))?;
         // A fresh generator (`Created`) starts its body: `ENTER`, then `RESUME` takes `None`.
         if !matches!(
@@ -1826,11 +1852,22 @@ impl Recorder {
             && insn.a >= self.code.nlocals()
             && (insn.a == insn.b || insn.a >= self.code.live_top(resume))
             && insn.a < image_top;
+        // The send slot B is written by every resumption before anything reads it, and this
+        // `YIELD` is under no handler: a temporary there is dead in the image. `None` goes
+        // there instead of its value, which for a wide int would be a new big int per yield.
+        // (A local stays: `gi_frame.f_locals` shows it while the object is suspended.)
+        let dead_send = insn.b != insn.a && insn.b >= self.code.nlocals();
         let mut stored = Vec::with_capacity(live.len() + 1);
         for (slot, r) in live {
-            if !(drop_item && slot == insn.a) {
-                stored.push((slot, self.boxed(r)?));
+            if drop_item && slot == insn.a {
+                continue;
             }
+            if dead_send && slot == insn.b {
+                let none = self.kval(Value::NONE)?;
+                stored.push((slot, none));
+                continue;
+            }
+            stored.push((slot, self.boxed(r)?));
         }
         if drop_item {
             let none = self.kval(Value::NONE)?;
@@ -2694,7 +2731,11 @@ impl Recorder {
             return Step::Stop(End::Abort(abort));
         }
         // An armed stitch anchor (no trace yet) is recorded through: its saved instruction.
-        let anchor = is_anchor(st.ins.op_byte()) && !self.armed(vm, offset);
+        // So is a stitch anchor with a trace inside an inlined frame: the continuation of a
+        // call is no loop, and no trace links into another one from an inlined frame, so
+        // ending there would give up every recording that inlines the function.
+        let stitch_inlined = st.ins.op_byte() == JSTITCH && !self.frames.is_empty();
+        let anchor = is_anchor(st.ins.op_byte()) && !self.armed(vm, offset) && !stitch_inlined;
         let backward = self.last.is_some_and(|last| offset <= last);
         // So is the anchor of a stitch trace in straight-line code (the continuation of a call
         // or of a return): the recording goes on to its frame's `RETURN`, its next call or a

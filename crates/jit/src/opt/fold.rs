@@ -203,7 +203,9 @@ fold_rules! {
     (MUL, any, KFLT) => simplify_mul_k;
     (DIV, any, KFLT) => simplify_div_k;
     (FLOORDIV, any, KINT) => simplify_floordiv_k;
+    (FLOORDIV, any, KI64) => simplify_floordiv_k;
     (MOD, any, KINT) => simplify_mod_k;
+    (MOD, any, KI64) => simplify_mod_k;
     (PSHL | PSAR, any, KI64) => simplify_pshift_k;
     (BAND | BOR | BXOR, any, KINT) => simplify_bit_k;
     (BAND | BOR | BXOR, any, KI64) => simplify_bit_k;
@@ -1100,28 +1102,72 @@ fn simplify_div_k(cx: &mut Fold<'_>) -> Fx {
     Fx::Next
 }
 
-/// `x // 0` always fails, `x // 1 ==> x`, `x // -1 ==> -x` (failing on the same overflow).
-fn simplify_floordiv_k(cx: &mut Fold<'_>) -> Fx {
-    let Some(k) = cx.raw(cx.b()) else {
-        return Fx::Next;
-    };
-    match int_payload(k) {
-        0 => Fx::Fail,
-        1 => Fx::Ref(cx.a()),
-        -1 => cx.set(IrOp::NEG, cx.ins.op1, 0),
-        _ => Fx::Next,
+/// The constant divisor of a `FLOORDIV`/`MOD` (operand 2): an `int` payload or an `i64`.
+fn divisor_k(cx: &Fold<'_>) -> Option<i64> {
+    let k = cx.raw(cx.b())?;
+    Some(if cx.t() == IrType::I64 {
+        k.cast_signed()
+    } else {
+        int_payload(k)
+    })
+}
+
+/// `log2(k)` for a power of two `k >= 2`.
+const fn power_of_two(k: i64) -> Option<u32> {
+    if k >= 2 && k & (k - 1) == 0 {
+        Some(k.trailing_zeros())
+    } else {
+        None
     }
 }
 
-/// `x % 0` always fails, `x % 1` and `x % -1` are 0.
-fn simplify_mod_k(cx: &mut Fold<'_>) -> Fx {
-    let Some(k) = cx.raw(cx.b()) else {
+/// `x // 0` always fails, `x // 1 ==> x`, `x // -1 ==> -x` on `int` (failing on the same
+/// overflow), `x // 2^n ==> x >> n`: Python's shift rounds toward minus infinity like its
+/// floor division, and its count guard never fails for a constant `n >= 1`.
+fn simplify_floordiv_k(cx: &mut Fold<'_>) -> Fx {
+    let Some(k) = divisor_k(cx) else {
         return Fx::Next;
     };
-    match int_payload(k) {
+    match k {
         0 => Fx::Fail,
-        1 | -1 => cx.konst(IrType::INT, 0),
-        _ => Fx::Next,
+        1 => Fx::Ref(cx.a()),
+        -1 if cx.t() == IrType::INT => cx.set(IrOp::NEG, cx.ins.op1, 0),
+        _ => {
+            let Some(count) = power_of_two(k).and_then(|n| cx.ki64(i64::from(n))) else {
+                return Fx::Next;
+            };
+            cx.set(IrOp::PSAR, cx.ins.op1, count.0)
+        }
+    }
+}
+
+/// `x % 0` always fails, `x % 1` and `x % -1` are 0, `x % 2^n ==> x & (2^n - 1)`: in two's
+/// complement the low bits are the remainder of the floor division for either sign of `x`
+/// (on a shifted `int` the mask is shifted too, so the tag bits stay clear). The mask cannot
+/// fail, so the guard bit goes.
+fn simplify_mod_k(cx: &mut Fold<'_>) -> Fx {
+    let Some(k) = divisor_k(cx) else {
+        return Fx::Next;
+    };
+    let t = cx.t();
+    match k {
+        0 => Fx::Fail,
+        1 | -1 => cx.konst(t, 0),
+        _ => {
+            if power_of_two(k).is_none() {
+                return Fx::Next;
+            }
+            let mask = if t == IrType::I64 {
+                Some((k - 1).cast_unsigned())
+            } else {
+                int_raw(k - 1)
+            };
+            let Some(mask) = mask.and_then(|raw| cx.kraw(t, raw)) else {
+                return Fx::Next;
+            };
+            cx.ins.t = cx.ins.t.without(IrType::GUARD);
+            cx.set(IrOp::BAND, cx.ins.op1, mask.0)
+        }
     }
 }
 

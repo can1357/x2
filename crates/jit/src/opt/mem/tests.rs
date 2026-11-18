@@ -270,6 +270,120 @@ fn version_loads_survive_stores_and_allocations_but_not_storing_helpers() {
 }
 
 #[test]
+fn a_may_aliasing_store_of_the_same_value_does_not_end_forwarding() {
+    let mut t = T::new();
+    let (a, b) = (t.slot_obj(0), t.slot_obj(1));
+    let (five, six) = (t.kint(5), t.kint(6));
+    // Whichever of the two stores was the last to write `a`'s field, it holds 5.
+    t.fstore(a, Field::CellContents, five);
+    t.fstore(b, Field::CellContents, five);
+    assert_eq!(t.fload(a, Field::CellContents, IrType::INT), Some(five));
+    // Another value through the object that may be `a`: unknown.
+    t.fstore(b, Field::CellContents, six);
+    assert_eq!(t.fload(a, Field::CellContents, IrType::INT), None);
+    // An earlier load does not say what a later may-aliasing store left.
+    let mut t = T::new();
+    let (a, b) = (t.slot_obj(0), t.slot_obj(1));
+    let five = t.kint(5);
+    t.emit(IrOp::FLOAD, IrType::VAL, a, Field::CellContents as u16);
+    t.fstore(b, Field::CellContents, five);
+    assert_eq!(t.fload(a, Field::CellContents, IrType::VAL), None);
+    // Nor does the allocation's initial value.
+    let mut t = T::new();
+    let holder = t.kobj(IrType::OBJ, 0x6000);
+    let list = t.emit(IrOp::NEWLIST, IrType::LIST.guarded(), IrRef(3), 0);
+    t.fstore(holder, Field::CellContents, list);
+    let loaded = t.emit(
+        IrOp::FLOAD,
+        IrType::LIST.guarded(),
+        holder,
+        Field::CellContents as u16,
+    );
+    let two = t.ki64(2);
+    t.fstore(loaded, Field::ListLen, two);
+    assert_eq!(t.fload(list, Field::ListLen, IrType::I64), None);
+}
+
+#[test]
+fn raw_stores_into_a_dict_buffer_spare_other_heap_memory() {
+    // The inline `del d[k]`: a tombstone into the index table (`ADD indices, bucket`) and a
+    // zero hash word (`AREF entries, first`), both raw stores.
+    let mut t = T::new();
+    let obj = t.slot_obj(0);
+    let dict = t.kobj(IrType::DICT, 0x6000);
+    let list = t.kobj(IrType::LIST, 0x7000);
+    let state = t.emit(IrOp::FLOAD, IrType::U8, obj, Field::GenState as u16);
+    let iref = t.emit(IrOp::IREF, IrType::PTR, obj, 1);
+    let inline = t.emit(IrOp::ILOAD, IrType::VAL, iref, 0);
+    let items = t.emit(IrOp::FLOAD, IrType::PTR, list, Field::ListItems as u16);
+    let k0 = t.ki64(0);
+    let item_at = t.emit(IrOp::AREF, IrType::PTR, items, k0.0);
+    let item = t.emit(IrOp::ALOAD, IrType::VAL, item_at, 0);
+    let entries = t.emit(IrOp::FLOAD, IrType::PTR, dict, Field::DictEntries as u16);
+    let indices = t.emit(IrOp::FLOAD, IrType::PTR, dict, Field::DictIndices as u16);
+    let k1 = t.ki64(1);
+    let key_at = t.emit(IrOp::AREF, IrType::PTR, entries, k1.0);
+    t.emit(IrOp::ALOAD, IrType::VAL, key_at, 0);
+    let slot = t.emit(IrOp::SLOAD, IrType::INT.guarded(), IrRef(2), SLOAD_TYPECHECK);
+    let bucket = t.emit(
+        IrOp::CONV,
+        IrType::I64,
+        slot,
+        conv_mode(IrType::INT, IrType::I64),
+    );
+    let bucket_at = t.emit(IrOp::ADD, IrType::PTR, indices, bucket.0);
+    let dummy = t.buf.k32(IrType::U8, 0xfe).expect("room");
+    assert_eq!(t.store(IrOp::XSTORE, bucket_at, dummy), StoreAction::Emit);
+    let hash_at = t.emit(IrOp::AREF, IrType::PTR, entries, k0.0);
+    assert_eq!(t.store(IrOp::XSTORE, hash_at, k0), StoreAction::Emit);
+    // A generator's state, an instance's value and a list's item are elsewhere...
+    assert_eq!(t.fload(obj, Field::GenState, IrType::U8), Some(state));
+    assert_eq!(t.load(IrOp::ILOAD, IrType::VAL, iref, 0), Some(inline));
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, item_at, 0), Some(item));
+    // ...a dict entry's key is in the buffer the raw stores wrote.
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, key_at, 0), None);
+    // A raw store of unknown region still ends everything.
+    let ptr = t.emit(IrOp::FLOAD, IrType::PTR, obj, Field::SeqItIndex as u16);
+    let state = t.emit(IrOp::FLOAD, IrType::U8, obj, Field::GenState as u16);
+    assert_eq!(t.store(IrOp::XSTORE, ptr, k0), StoreAction::Emit);
+    assert_ne!(t.fload(obj, Field::GenState, IrType::U8), Some(state));
+    // And a dict-confined helper still kills raw memory of a dict's buffer.
+    let bucket_load = t.emit(IrOp::XLOAD, IrType::U8, bucket_at, 0);
+    let five = t.kint(5);
+    let carg = t.emit(IrOp::CARG, IrType::NIL, dict, five.0);
+    let carg = t.emit(IrOp::CARG, IrType::NIL, carg, five.0);
+    t.call(IrOp::CALLS, IrType::VAL, carg, 4);
+    assert_ne!(
+        t.load(IrOp::XLOAD, IrType::U8, bucket_at, 0),
+        Some(bucket_load)
+    );
+}
+
+#[test]
+fn a_repeated_store_outside_dicts_is_dropped_across_a_dict_store() {
+    let mut t = T::new();
+    let obj = t.slot_obj(0);
+    let dict = t.kobj(IrType::DICT, 0x6000);
+    let pc = t.buf.k32(IrType::U32, 10).expect("room");
+    let (six, used) = (t.kint(6), t.ki64(3));
+    assert_eq!(t.fstore(obj, Field::GenPc, pc), StoreAction::Emit);
+    assert_eq!(t.fstore(dict, Field::DictUsed, used), StoreAction::Emit);
+    // A helper whose stores stay inside dicts (id 4)...
+    let carg = t.emit(IrOp::CARG, IrType::NIL, dict, six.0);
+    let carg = t.emit(IrOp::CARG, IrType::NIL, carg, six.0);
+    t.call(IrOp::CALLS, IrType::VAL, carg, 4);
+    // ...leaves the generator's field as the earlier store wrote it, not the dict's.
+    assert_eq!(t.fload(obj, Field::GenPc, IrType::U32), Some(pc));
+    assert_eq!(t.fstore(obj, Field::GenPc, pc), StoreAction::Drop);
+    assert_eq!(t.fstore(dict, Field::DictUsed, used), StoreAction::Emit);
+    // A helper that stores anywhere (id 0) ends that.
+    let ptr = t.buf.kptr(0x9000).expect("room");
+    let carg = t.emit(IrOp::CARG, IrType::NIL, ptr, six.0);
+    t.call(IrOp::CALLS, IrType::NIL, carg, 0);
+    assert_eq!(t.fstore(obj, Field::GenPc, pc), StoreAction::Emit);
+}
+
+#[test]
 fn immutable_and_volatile_fields() {
     let mut t = T::new();
     let tuple = t.emit(

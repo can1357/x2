@@ -1,0 +1,92 @@
+//! Speculation on the divisor of `//` and `%` (jit.md §11 "Speculated divisors").
+//!
+//! A divisor that is not a constant of the trace is usually one of the program: a modulus
+//! or a table size kept in a local, an attribute or a generator's frame. When it is a power
+//! of two at recording, the recorder guards the divisor's value and divides by the constant,
+//! which FOLD turns into a mask (`%`) or a shift (`//`) with Python's floor semantics for
+//! either sign of the dividend. In a loop the guard is invariant and leaves the body.
+//!
+//! The guard's snapshot carries [`SNAP_SPECULATED`]. When exits through it turn hot the
+//! divisor varies: the engine calls [`refuse`] with the instruction's address, and no later
+//! recording of that instruction speculates; a root loop trace is recorded again once
+//! (`Engine::exit`), so its body does not run through the failing guard and a side trace.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+
+use abi::Value;
+
+use super::{Insn, RecResult, Recorder};
+use crate::ir::snap::SNAP_SPECULATED;
+use crate::ir::{IrOp, IrRef, IrType};
+
+/// Sites remembered at most: a hint table, so further sites just never speculate.
+const REFUSED_MAX: usize = 4096;
+
+thread_local! {
+    /// Addresses of the `//` and `%` instructions whose divisor turned out to vary. A stale
+    /// address (its code was freed) only costs the instruction now there the speculation.
+    static REFUSED: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+}
+
+/// Stops speculating on the divisor of the instruction at address `site`.
+pub(crate) fn refuse(site: usize) {
+    REFUSED.with(|refused| {
+        let mut refused = refused.borrow_mut();
+        if refused.len() < REFUSED_MAX {
+            refused.insert(site);
+        }
+    });
+}
+
+/// Whether the instruction at address `site` may speculate.
+fn allowed(site: usize) -> bool {
+    REFUSED.with(|refused| {
+        let refused = refused.borrow();
+        refused.len() < REFUSED_MAX && !refused.contains(&site)
+    })
+}
+
+/// True when `r` is a value the trace loaded (through its type guard or a conversion), not
+/// one it computed: an induction variable or an arithmetic result differs at every pass.
+fn loaded(rec: &Recorder, mut r: IrRef) -> bool {
+    loop {
+        if r.is_const() {
+            return false;
+        }
+        let ins = rec.ir.ins(r);
+        match ins.op() {
+            IrOp::CONV | IrOp::UNBOX => r = ins.ref1(),
+            IrOp::SLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::FLOAD | IrOp::XLOAD => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// The divisor `y` (an `int` ref whose value at recording is `value`) of the `//` or `%`
+/// instruction `insn`: the constant `value`, behind a guard that `y` holds it, when `value`
+/// is a power of two from 2 up and `y` is a loaded value of a site not refused; else `y`.
+pub(super) fn speculate(
+    rec: &mut Recorder,
+    insn: &Insn,
+    y: IrRef,
+    value: Value,
+) -> RecResult<IrRef> {
+    if !value.is_int() || y.is_const() || rec.ty(y) != IrType::INT {
+        return Ok(y);
+    }
+    let divisor = value.as_int();
+    if divisor < 2 || divisor & (divisor - 1) != 0 {
+        return Ok(y);
+    }
+    if !loaded(rec, y) || !allowed(rec.code().at(insn.pc).addr()) {
+        return Ok(y);
+    }
+    let constant = rec.kint(divisor)?;
+    // The guard gets its own snapshot, which tells the engine what a hot exit means.
+    rec.take_snapshot(rec.pc, SNAP_SPECULATED)?;
+    rec.needsnap = false;
+    rec.guard(IrOp::EQ, y, constant)?;
+    rec.needsnap = true;
+    Ok(constant)
+}

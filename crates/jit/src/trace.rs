@@ -124,6 +124,8 @@ pub struct ExitSnapshot {
     pub kind: ExitKind,
     /// This guard exits when an exact `dict.get` recorded missing finds a key instead.
     pub dict_get_miss: bool,
+    /// This guard exits when a value the recording speculated on (a divisor) is another one.
+    pub speculated: bool,
     /// The highest slot extent (exclusive) over all frames, relative to the loop BASE.
     pub top: u32,
     /// Inlined frames, outermost first (none at depth 0).

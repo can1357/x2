@@ -1123,6 +1123,33 @@ fn python_shl(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError>
 fn python_sar(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let dst = cx.dest(r, GPRS)?;
     let value = cx.alloc1(ins.ref1(), GPRS)?;
+    if let Some(count) = konst(cx.ir, ins.ref2())
+        .map(u64::cast_signed)
+        .filter(|count| *count >= 0)
+    {
+        // A constant count needs no check (`x // 2**n` folds to this): program order
+        // `asr`, then on a shifted int `and` clears the tag bits again.
+        let count = count.min(63) as u32;
+        if ins.t.base() == IrType::I64 {
+            return cx.be.emit(enc::shift_imm(
+                Shift::Asr,
+                Width::X,
+                gpr(dst),
+                gpr(value),
+                count,
+            ));
+        }
+        cx.be.emit(enc::logical_imm(
+            Logic::And,
+            Width::X,
+            gpr(dst),
+            TMP,
+            INT_HIGH_MASK,
+        ))?;
+        return cx
+            .be
+            .emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(value), count));
+    }
     let count = cx.alloc1(ins.ref2(), GPRS.without(value))?;
     if ins.t.base() == IrType::I64 {
         cx.be.emit(enc::data_reg(

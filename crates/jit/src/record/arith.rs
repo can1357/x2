@@ -563,7 +563,10 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 return generic::callg(rec, insn);
             }
             let x = operand(rec, cx, sx)?;
-            let y = operand(rec, cy, sy)?;
+            let mut y = operand(rec, cy, sy)?;
+            if cy.is_none() && ints && matches!(binary, BinOp::FloorDiv | BinOp::Mod) {
+                y = super::divisor::speculate(rec, insn, y, vy)?;
+            }
             rec.scratch = Scratch {
                 x,
                 y,

@@ -240,6 +240,150 @@ k K012 i64 KI64 0
 }
 
 #[test]
+fn power_of_two_divisors_become_masks_and_shifts() {
+    let consts = "k K004 int KINT 8
+k K006 i64 KI64 2147483648
+k K008 int KINT 6
+";
+    let input = trace(
+        consts,
+        "0002 > int SLOAD #0 #0x1
+0003 > int MOD 0002 K004
+0004 > int FLOORDIV 0002 K004
+0005 i64 CONV 0002 int.i64
+0006 > i64 MOD 0005 K006
+0007 > i64 FLOORDIV 0005 K006
+0008 > int MOD 0002 K008
+0009 > int FLOORDIV 0002 K008
+",
+    );
+    let expected = trace(
+        &format!(
+            "{consts}k K010 int KINT 7
+k K012 i64 KI64 3
+k K014 i64 KI64 2147483647
+k K016 i64 KI64 31
+"
+        ),
+        "0002 > int SLOAD #0 #0x1
+0003 int BAND 0002 K010
+0004 > int PSAR 0002 K012
+0005 i64 CONV 0002 int.i64
+0006 i64 BAND 0005 K014
+0007 > i64 PSAR 0005 K016
+0008 > int MOD 0002 K008
+0009 > int FLOORDIV 0002 K008
+",
+    );
+    check(&input, &expected);
+}
+
+/// `%` and `//` by every power of two against the unfolded instructions, for both signs of
+/// the dividend and the ends of the `int` and `i64` ranges.
+#[test]
+fn power_of_two_divisors_keep_floor_semantics() {
+    let dividends = [
+        Value::INT_MIN,
+        Value::INT_MIN + 1,
+        -(1 << 31) - 1,
+        -(1 << 31),
+        -1025,
+        -1024,
+        -9,
+        -8,
+        -7,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        7,
+        8,
+        9,
+        1023,
+        1024,
+        (1 << 31) - 1,
+        1 << 31,
+        Value::INT_MAX - 1,
+        Value::INT_MAX,
+    ];
+    for shift in 1..=45_u32 {
+        let divisor = 1_i64 << shift;
+        let mut buf = IrBuf::new(1, 0, 0, 0);
+        let k = buf.kint(divisor).expect("room");
+        let wide_k = buf.ki64(divisor << 16).expect("room");
+        let scale = buf.ki64(1 << 16).expect("room");
+        let sixteen = buf.ki64(16).expect("room");
+        buf.snapshot(1, 16, 0, 0, &[]).expect("room");
+        let x = buf
+            .emit(IrOp::SLOAD, IrType::INT.guarded(), 0, SLOAD_TYPECHECK)
+            .expect("room");
+        let rem = buf
+            .emit(IrOp::MOD, IrType::INT.guarded(), x.0, k.0)
+            .expect("room");
+        let quot = buf
+            .emit(IrOp::FLOORDIV, IrType::INT.guarded(), x.0, k.0)
+            .expect("room");
+        // The same on wide ints up to 2**62: `x * 2**16` by `divisor * 2**16`.
+        let wide = buf
+            .emit(IrOp::CONV, IrType::I64, x.0, conv_mode(IrType::INT, IrType::I64))
+            .expect("room");
+        let wide = buf.emit(IrOp::MUL, IrType::I64, wide.0, scale.0).expect("room");
+        let wide_rem = buf
+            .emit(IrOp::MOD, IrType::I64.guarded(), wide.0, wide_k.0)
+            .expect("room");
+        let wide_quot = buf
+            .emit(IrOp::FLOORDIV, IrType::I64.guarded(), wide.0, wide_k.0)
+            .expect("room");
+        let wide_rem = buf
+            .emit(IrOp::BSAR, IrType::I64, wide_rem.0, sixteen.0)
+            .expect("room");
+        buf.snapshot(2, 16, 0, 0, &[]).expect("room");
+        let wide_rem = buf
+            .emit(
+                IrOp::CONV,
+                IrType::INT.guarded(),
+                wide_rem.0,
+                conv_mode(IrType::I64, IrType::INT),
+            )
+            .expect("room");
+        let wide_quot = buf
+            .emit(
+                IrOp::CONV,
+                IrType::INT.guarded(),
+                wide_quot.0,
+                conv_mode(IrType::I64, IrType::INT),
+            )
+            .expect("room");
+        let entries: Vec<SnapEntry> = [rem, quot, wide_rem, wide_quot]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, value)| SnapEntry::new(LOADED_SLOTS + slot as u32, value, 0))
+            .collect();
+        buf.snapshot(9999, 16, 0, 0, &entries).expect("room");
+        let folded = replay(&buf, OptFlags::ALL);
+        let text = dump(&folded);
+        assert!(
+            !text.contains(" MOD ") && !text.contains(" FLOORDIV "),
+            "divisor 2**{shift} still divides:\n{text}"
+        );
+        for dividend in dividends {
+            let frame = [Value::int(dividend).expect("immediate").to_bits()];
+            let expected = summary(&run(&buf, &frame));
+            assert_eq!(expected.1, 9999, "the reference runs to the end");
+            let payload = |bits: u64| Value::from_bits(bits).as_int();
+            assert_eq!(payload(expected.2[0].1), dividend.rem_euclid(divisor));
+            assert_eq!(payload(expected.2[1].1), dividend.div_euclid(divisor));
+            assert_eq!(
+                summary(&run(&folded, &frame)),
+                expected,
+                "{dividend} by 2**{shift}\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn float_algebra_keeps_ieee_semantics() {
     let consts = "k K004 flt KFLT 0x3ff0000000000000
 k K006 flt KFLT 0x4000000000000000

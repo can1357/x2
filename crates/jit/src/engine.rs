@@ -2837,6 +2837,28 @@ impl Engine {
         self.abort(&start, reason);
     }
 
+    /// [`Self::retire`] for a root trace whose guard showed that the program changed its ways
+    /// (a table that was filled is now updated, a speculated divisor varies): the anchor's
+    /// next arrival records again, without the wait of its penalty. Meanwhile the interpreter
+    /// runs the loop, calls included, and every function the trace inlined counts entries: a
+    /// wait would let their entry anchors trip first (with the baseline tier their threshold
+    /// is the lower one), and the loop, recorded last, would end at a link into an entry
+    /// trace instead of inlining the call. The give-up is still counted, so an anchor that
+    /// keeps retraining is blacklisted as any other.
+    fn retrain(&self, trace: &Trace, reason: Abort) {
+        let pc = trace.code.at(trace.anchor);
+        let anchored = self
+            .state
+            .borrow()
+            .anchors
+            .get(&pc.addr())
+            .is_some_and(|entry| entry.trace == trace.id);
+        self.retire(trace, reason, false);
+        if anchored && !self.is_blacklisted(pc) {
+            self.park(trace.code, trace.kind, trace.anchor, 1);
+        }
+    }
+
     /// Drops the traces and empties the machine-code area. When entries of the current
     /// generation still run (a thread parked inside a trace's helper call, docs/design/
     /// threads.md §7.5), the generation is retired instead: every way into its code from
@@ -3262,8 +3284,13 @@ impl Engine {
         // see (another receiver class at a polymorphic header) grows a side trace there in
         // turn, which records that value's path: up to `START_CHAIN_MAX` deep.
         let start_chain = no_progress && recordable && self.start_chain(&trace) < START_CHAIN_MAX;
+        if hot && snapshot.speculated {
+            // The divisor the recording speculated on varies: the instruction (where the
+            // exit resumes) divides in every later recording.
+            crate::record::refuse_divisor(resume.addr());
+        }
         if hot
-            && snapshot.dict_get_miss
+            && (snapshot.dict_get_miss || snapshot.speculated)
             && trace.kind == AnchorKind::Loop
             && trace.parent.is_none()
             && trace.tail.get().is_none()
@@ -3272,7 +3299,14 @@ impl Engine {
             // Filling a table often precedes updating it. A side trace would run the
             // miss-root lookup on every later hit before doing the lookup again. Allow a
             // fresh root once per anchor; persistently mixed keys get normal side traces.
-            self.retire(&trace, Abort("dict.get miss guard became hot"), false);
+            // A wrong divisor speculation likewise: the fresh root divides in its loop body
+            // instead of leaving it through the guard and a side trace at every pass.
+            let reason = if snapshot.speculated {
+                "speculated divisor varies"
+            } else {
+                "dict.get miss guard became hot"
+            };
+            self.retrain(&trace, Abort(reason));
         } else if no_progress {
             if start_chain && counter.get() >= self.options.hotexit {
                 self.start_side(vm, &trace, exitno, snapshot, resume, true);

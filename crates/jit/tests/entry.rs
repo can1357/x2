@@ -187,6 +187,7 @@ impl Fixture {
             pc: AFTER_LOOP,
             kind: ExitKind::Guard,
             dict_get_miss: false,
+            speculated: false,
             top: 3,
             frames: Vec::new(),
             entries: vec![
@@ -235,6 +236,7 @@ impl Fixture {
             pc: HEADER,
             kind: ExitKind::Sync,
             dict_get_miss: false,
+            speculated: false,
             top: 3,
             frames: Vec::new(),
             entries: Vec::new(),
@@ -675,6 +677,7 @@ fn exits_materialise_sunk_objects() {
             pc: AFTER_LOOP,
             kind: ExitKind::Guard,
             dict_get_miss: false,
+            speculated: false,
             top: 3,
             frames: Vec::new(),
             entries: vec![
