@@ -143,7 +143,8 @@ impl Interner {
         }
         let name = Name::from_index(self.ends.len());
         self.text.push_str(text);
-        self.ends.push(u32::try_from(self.text.len()).expect("interned names fit 4 GiB"));
+        self.ends
+            .push(u32::try_from(self.text.len()).expect("interned names fit 4 GiB"));
         self.index.insert(hash, name.0.get() - 1);
         name
     }
@@ -365,7 +366,6 @@ impl Ast {
         self.names.text.reserve(tokens);
         self.names.ends.reserve(tokens / 8);
     }
-
 
     /// Add an expression node.
     pub fn new_expr(&mut self, node: Expr, span: Span) -> ExprId {

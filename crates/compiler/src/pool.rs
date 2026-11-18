@@ -17,7 +17,10 @@ impl ConstPool {
     /// The index of `constant`, adding it on first use. Equality is by kind and exact value.
     pub fn add(&mut self, constant: Constant) -> ConstIdx {
         let hash = hash_of(&constant);
-        if let Some(at) = self.index.find(hash, |at| self.items[at as usize] == constant) {
+        if let Some(at) = self
+            .index
+            .find(hash, |at| self.items[at as usize] == constant)
+        {
             return ConstIdx::new(at);
         }
         let index = self.push(constant);
@@ -67,7 +70,10 @@ impl NamePool {
     /// The index of `name`, adding it on first use.
     pub fn intern(&mut self, name: &str) -> NameIdx {
         let hash = hash_of(name);
-        if let Some(at) = self.index.find(hash, |at| *self.names[at as usize] == *name) {
+        if let Some(at) = self
+            .index
+            .find(hash, |at| *self.names[at as usize] == *name)
+        {
             return NameIdx::new(at);
         }
         let at = u32::try_from(self.names.len()).expect("fewer than 2**32 names");

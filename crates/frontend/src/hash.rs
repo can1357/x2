@@ -29,11 +29,10 @@ impl FastHasher {
 impl Hasher for FastHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            self.mix(u64::from_le_bytes(chunk.try_into().expect("an 8-byte chunk")));
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.mix(u64::from_le_bytes(*chunk));
         }
-        let rest = chunks.remainder();
         let mut last = [0_u8; 8];
         last[..rest.len()].copy_from_slice(rest);
         // The length in the top byte keeps `"a"` and `"a\0"` apart.
@@ -149,7 +148,7 @@ impl IndexTable {
         }
     }
 
-    fn place(slots: &mut [(u32, u32)], short: u32, entry: u32) {
+    const fn place(slots: &mut [(u32, u32)], short: u32, entry: u32) {
         let mask = slots.len() - 1;
         let mut at = short as usize & mask;
         while slots[at].1 != Self::EMPTY {
@@ -174,10 +173,16 @@ mod tests {
         }
         for (entry, key) in (0..).zip(&keys) {
             let hash = hash_of(key.as_str());
-            assert_eq!(index.find(hash, |at| keys[at as usize] == *key), Some(entry));
+            assert_eq!(
+                index.find(hash, |at| keys[at as usize] == *key),
+                Some(entry)
+            );
         }
         let missing = hash_of("missing");
-        assert_eq!(index.find(missing, |at| keys[at as usize] == "missing"), None);
+        assert_eq!(
+            index.find(missing, |at| keys[at as usize] == "missing"),
+            None
+        );
     }
 
     #[test]
