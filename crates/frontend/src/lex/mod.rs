@@ -55,9 +55,15 @@ struct Literal {
     raw: bool,
     template: bool,
     line: u32,
+    /// Offset of the literal's first byte (its prefix included).
+    start: usize,
 }
 
 impl Literal {
+    /// CPython's `TOK_GET_STRING_PREFIX`: the letter its f-/t-string messages start with.
+    const fn prefix(self) -> char {
+        if self.template { 't' } else { 'f' }
+    }
     const fn start_kind(self) -> TokenKind {
         if self.template {
             TokenKind::TstringStart
@@ -233,11 +239,7 @@ impl Lexer<'_> {
                 | Mode::Field { literal, .. }
                 | Mode::Format { literal, .. } => literal,
             };
-            return Err(Self::error_at(
-                "unterminated string literal",
-                literal.line,
-                self.at,
-            ));
+            return Err(self.unterminated_literal(literal));
         }
         if self.logical_line {
             self.emit(TokenKind::Newline, self.at, self.at);
@@ -274,6 +276,40 @@ impl Lexer<'_> {
 
     fn error(&self, message: &str) -> SyntaxError {
         Self::error_at(message, self.line, self.at)
+    }
+
+    /// A CPython tokenizer error (`_PyTokenizer_syntaxerror`) at `at`.
+    fn tok_error_at(message: &str, line: u32, at: usize) -> SyntaxError {
+        Self::error_at(message, line, at).from_tokenizer()
+    }
+
+    fn tok_error(&self, message: &str) -> SyntaxError {
+        Self::tok_error_at(message, self.line, self.at)
+    }
+
+    /// The line CPython's tokenizer is on when it stops at `self.at`: at the end of a source
+    /// ending in a newline, the last line, not the empty one after it.
+    fn detected_line(&self) -> u32 {
+        if self.at >= self.bytes.len() && self.bytes.ends_with(b"\n") {
+            self.line - 1
+        } else {
+            self.line
+        }
+    }
+
+    /// CPython's `unterminated [triple-quoted ]f-string literal` (or t-string) for `literal`,
+    /// reported at its start.
+    fn unterminated_literal(&self, literal: Literal) -> SyntaxError {
+        let triple = if literal.width == 3 { "triple-quoted " } else { "" };
+        Self::tok_error_at(
+            &format!(
+                "unterminated {triple}{}-string literal (detected at line {})",
+                literal.prefix(),
+                self.detected_line()
+            ),
+            literal.line,
+            literal.start,
+        )
     }
 
     fn byte(&self) -> Option<u8> {
@@ -350,6 +386,13 @@ impl Lexer<'_> {
             if self.byte() != Some(b'\\') {
                 break;
             }
+            if self.at + 1 == self.bytes.len() {
+                return Err(Self::error_at(
+                    "unexpected EOF while parsing",
+                    self.line,
+                    self.at + 1,
+                ));
+            }
             if self.bytes.get(self.at + 1) != Some(&b'\n') {
                 return Err(self.error("unexpected character after line continuation character"));
             }
@@ -362,7 +405,7 @@ impl Lexer<'_> {
                 return Err(Self::error_at(
                     "unexpected EOF while parsing",
                     self.line - 1,
-                    self.at,
+                    self.at - 1,
                 ));
             }
             // The INDENT span belongs to the final physical line, but the
@@ -470,6 +513,25 @@ impl Lexer<'_> {
         if byte == b'\\' {
             let lo = self.at;
             self.at += 1;
+            // A continuation at the end of the input (CPython's tokenizer adds the missing
+            // newline): the parser's "unexpected EOF while parsing" after the backslash, or the
+            // open bracket's error.
+            let at_end = match self.byte() {
+                None => true,
+                Some(b'\n') => self.at + 1 == self.bytes.len(),
+                Some(_) => false,
+            };
+            if at_end {
+                if self.brackets.is_empty() {
+                    return Err(Self::error_at(
+                        "unexpected EOF while parsing",
+                        self.line,
+                        self.at,
+                    ));
+                }
+                self.at = self.bytes.len();
+                return Ok(());
+            }
             if self.byte() != Some(b'\n') {
                 return Err(Self::error_at(
                     "unexpected character after line continuation character",
@@ -481,13 +543,6 @@ impl Lexer<'_> {
             self.line += 1;
             self.line_start = false;
             self.continued = true;
-            if self.at == self.bytes.len() {
-                return Err(Self::error_at(
-                    "unexpected EOF in multi-line statement",
-                    self.line - 1,
-                    lo,
-                ));
-            }
             return Ok(());
         }
         self.logical_line = true;
@@ -524,14 +579,14 @@ impl Lexer<'_> {
                     .next()
                     .is_some_and(|(_, ch)| ch == '_' || unicode::is_xid_start(u32::from(ch)));
                 if !valid_start {
-                    return Err(Self::error_at(
+                    return Err(Self::tok_error_at(
                         "invalid character in identifier",
                         self.line,
                         lo,
                     ));
                 }
                 if let Some((offset, _)) = chars.find(|&(_, ch)| !identifier_continue(ch)) {
-                    return Err(Self::error_at(
+                    return Err(Self::tok_error_at(
                         "invalid character in identifier",
                         self.line,
                         lo + offset,
@@ -569,7 +624,7 @@ impl Lexer<'_> {
             self.open(byte, lo)?;
         } else if matches!(kind, TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace) {
             let Some(opening) = self.brackets.pop() else {
-                return Err(self.error(&format!("unmatched '{}'", char::from(byte))));
+                return Err(self.tok_error(&format!("unmatched '{}'", char::from(byte))));
             };
             if !matches!(
                 (opening.byte, byte),
@@ -580,7 +635,7 @@ impl Lexer<'_> {
                     && *level == self.brackets.len() + 1
                 {
                     let prefix = if literal.template { 't' } else { 'f' };
-                    return Err(self.error(&format!(
+                    return Err(self.tok_error(&format!(
                         "{prefix}-string: unmatched '{}'",
                         char::from(byte)
                     )));
@@ -593,7 +648,7 @@ impl Lexer<'_> {
                 if opening.line != self.line {
                     write!(message, " on line {}", opening.line).expect("writing to a String");
                 }
-                return Err(self.error(&message));
+                return Err(self.tok_error(&message));
             }
         }
         self.at += width;
@@ -603,7 +658,7 @@ impl Lexer<'_> {
 
     fn open(&mut self, byte: u8, at: usize) -> Result<(), SyntaxError> {
         if self.brackets.len() == 200 {
-            return Err(self.error("too many nested parentheses"));
+            return Err(self.tok_error("too many nested parentheses"));
         }
         self.brackets.push(Bracket {
             byte,
@@ -616,7 +671,7 @@ impl Lexer<'_> {
     /// `invalid <kind> literal` where CPython's tokenizer reports it: its cursor is just past
     /// `at`, the last character of the malformed number.
     fn number_error(&self, kind: &str, at: usize) -> SyntaxError {
-        Self::error_at(&format!("invalid {kind} literal"), self.line, at)
+        Self::tok_error_at(&format!("invalid {kind} literal"), self.line, at)
     }
 
     /// Digits of `radix` with single underscores between them; a decimal digit an octal or
@@ -648,7 +703,7 @@ impl Lexer<'_> {
     /// `invalid digit 'd' in octal literal` (or binary), past the digit at the cursor.
     fn invalid_digit(&self, byte: u8, kind: &str) -> SyntaxError {
         let message = format!("invalid digit '{}' in {kind} literal", char::from(byte));
-        Self::error_at(&message, self.line, self.at)
+        Self::tok_error_at(&message, self.line, self.at)
     }
 
     fn number(&mut self) -> Result<(), SyntaxError> {
@@ -791,11 +846,12 @@ impl Lexer<'_> {
             raw: prefix.iter().any(|byte| matches!(byte, b'r' | b'R')),
             template: prefix.iter().any(|byte| matches!(byte, b't' | b'T')),
             line: self.line,
+            start: lo,
         };
         self.at = quote_at + width;
         if literal.template || prefix.iter().any(|byte| matches!(byte, b'f' | b'F')) {
             if self.literal_depth == 149 {
-                return Err(self.error("too many nested f-strings or t-strings"));
+                return Err(self.tok_error("too many nested f-strings or t-strings"));
             }
             self.literal_depth += 1;
             self.emit(literal.start_kind(), lo, self.at);
@@ -807,6 +863,7 @@ impl Lexer<'_> {
         } else {
             STRING_DOUBLE
         };
+        let mut escaped_quote = false;
         loop {
             self.at += special
                 .find::<Utf8>(&self.bytes[self.at..])
@@ -819,17 +876,15 @@ impl Lexer<'_> {
             }
             if byte == b'\n' {
                 if width == 1 {
-                    return Err(Self::error_at(
-                        "unterminated string literal",
-                        literal.line,
-                        lo,
-                    ));
+                    return Err(self.unterminated_string(literal, escaped_quote));
                 }
                 self.line += 1;
             } else if byte == b'\\' {
                 self.at += 1;
-                if self.byte() == Some(b'\n') {
-                    self.line += 1;
+                match self.byte() {
+                    Some(b'\n') => self.line += 1,
+                    Some(byte) if byte == quote => escaped_quote = true,
+                    _ => {}
                 }
                 if self.at == self.bytes.len() {
                     break;
@@ -837,11 +892,39 @@ impl Lexer<'_> {
             }
             self.at += 1;
         }
-        Err(Self::error_at(
-            "unterminated string literal",
-            literal.line,
-            lo,
-        ))
+        Err(self.unterminated_string(literal, escaped_quote))
+    }
+
+    /// CPython's error for the plain string `literal` running to the end of its line or of
+    /// the source. Inside a replacement field, a string opened by the f-string's own quotes is
+    /// the field's missing `}`.
+    fn unterminated_string(&self, literal: Literal, escaped_quote: bool) -> SyntaxError {
+        if let Some(&Mode::Field { literal: outer, level }) = self.modes.last()
+            && outer.quote == literal.quote
+            && outer.width == literal.width
+        {
+            let opened = self.brackets.get(level - 1).map_or(literal.line, |b| b.line);
+            let message = if opened == literal.line {
+                format!("{}-string: expecting '}}'", outer.prefix())
+            } else {
+                format!(
+                    "{}-string: expecting '}}' to close '{{' on line {opened}",
+                    outer.prefix()
+                )
+            };
+            return Self::tok_error_at(&message, literal.line, literal.start);
+        }
+        let detected = self.detected_line();
+        let message = if literal.width == 3 {
+            format!("unterminated triple-quoted string literal (detected at line {detected})")
+        } else if escaped_quote {
+            format!(
+                "unterminated string literal (detected at line {detected}); perhaps you escaped the end quote?"
+            )
+        } else {
+            format!("unterminated string literal (detected at line {detected})")
+        };
+        Self::tok_error_at(&message, literal.line, literal.start)
     }
 
     fn closing(&self, literal: Literal) -> bool {
@@ -862,17 +945,14 @@ impl Lexer<'_> {
                 .find::<Utf8>(&self.bytes[self.at..])
                 .unwrap_or(self.bytes.len() - self.at);
             let Some(byte) = self.byte() else {
-                let escaped_eof = self.bytes.ends_with(b"\\\n") || self.bytes.ends_with(b"\\");
-                let line = if format_level.is_some() && literal.width == 1 && !escaped_eof {
-                    self.line
-                } else {
-                    literal.line
-                };
-                return Err(Self::error_at("unterminated string literal", line, lo));
+                return Err(self.unterminated_literal(literal));
             };
             if self.closing(literal) {
                 if format_level.is_some() {
-                    return Err(self.error("expecting '}', or format specs"));
+                    return Err(self.error(&format!(
+                        "{}-string: expecting '}}', or format specs",
+                        literal.prefix()
+                    )));
                 }
                 if lo != self.at {
                     self.emit(literal.middle_kind(), lo, self.at);
@@ -903,7 +983,16 @@ impl Lexer<'_> {
                             .count()
                             >= 3
                     {
-                        return Err(self.error("expressions nested too deeply"));
+                        // CPython reports it with its cursor on the `{`: one column before.
+                        let before = self.src[..brace_lo]
+                            .char_indices()
+                            .next_back()
+                            .map_or(0, |(at, _)| at);
+                        return Err(Self::tok_error_at(
+                            &format!("{}-string: expressions nested too deeply", literal.prefix()),
+                            self.line,
+                            before,
+                        ));
                     }
                     self.open(byte, brace_lo)?;
                     self.at += 1;
@@ -918,18 +1007,22 @@ impl Lexer<'_> {
                     self.emit(TokenKind::Rbrace, brace_lo, self.at);
                     self.modes.pop();
                 } else {
-                    return Err(self.error("single '}' is not allowed"));
+                    return Err(self.tok_error(&format!(
+                        "{}-string: single '}}' is not allowed",
+                        literal.prefix()
+                    )));
                 }
                 return Ok(());
             }
             if byte == b'\n' {
                 if literal.width == 1 {
-                    let line = if format_level.is_some() {
-                        self.line
-                    } else {
-                        literal.line
-                    };
-                    return Err(Self::error_at("unterminated string literal", line, self.at));
+                    if format_level.is_some() {
+                        let prefix = literal.prefix();
+                        return Err(self.tok_error(&format!(
+                            "{prefix}-string: newlines are not allowed in format specifiers for single quoted {prefix}-strings"
+                        )));
+                    }
+                    return Err(self.unterminated_literal(literal));
                 }
                 self.line += 1;
             } else if byte == b'\\' {
@@ -942,14 +1035,12 @@ impl Lexer<'_> {
                     Some(b'{' | b'}') => {}
                     Some(b'N') if !literal.raw && self.bytes.get(self.at + 1) == Some(&b'{') => {
                         self.at += 2;
-                        while self.byte().is_some_and(|byte| byte != b'}') {
+                        // CPython's tokenizer still ends the literal at its closing quote.
+                        while self.byte().is_some_and(|byte| byte != b'}') && !self.closing(literal)
+                        {
                             if self.byte() == Some(b'\n') {
                                 if literal.width == 1 {
-                                    return Err(Self::error_at(
-                                        "unterminated string literal",
-                                        literal.line,
-                                        self.at,
-                                    ));
+                                    return Err(self.unterminated_literal(literal));
                                 }
                                 self.line += 1;
                             }

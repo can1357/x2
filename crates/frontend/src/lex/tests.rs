@@ -916,7 +916,7 @@ fn injected_lookup_and_decode_failures_follow_the_selected_entry_point() {
                 filename: "source.py",
             },
             0,
-            "encoding problem: XYZ",
+            "unknown encoding: XYZ",
         ),
         (
             &b"#coding:cp1252\nx=\"\x81\"\n"[..],
@@ -930,7 +930,7 @@ fn injected_lookup_and_decode_failures_follow_the_selected_entry_point() {
                 filename: "source.py",
             },
             0,
-            "encoding problem: cp1252",
+            "'charmap' codec can't decode byte 0x81 in position 4: character maps to <undefined>",
         ),
         (
             &b"#coding:shift_jis\nx=\"\x82"[..],
@@ -990,14 +990,14 @@ fn injected_codec_names_preserve_non_native_cookie_spelling() {
 }
 
 #[test]
-fn codec_value_errors_use_the_original_message_only_for_bytes() {
+fn codec_value_errors_use_the_original_message() {
     for (source, message) in [
         (SourceKind::Bytes, "bad codec value"),
         (
             SourceKind::File {
                 filename: "source.py",
             },
-            "encoding problem: custom",
+            "bad codec value",
         ),
     ] {
         let mut decoder = |_: &str, _: &[u8]| {
@@ -1078,7 +1078,7 @@ fn file_native_encoding_errors_differ_from_byte_compilation() {
         (
             &b"#coding:ascii\nx=\"\xff\"\n"[..],
             0,
-            "encoding problem: ascii",
+            "'ascii' codec can't decode byte 0xff in position 4: ordinal not in range(128)",
         ),
     ] {
         let error = decode_with_options(
@@ -1148,7 +1148,7 @@ fn file_nul_errors_locate_the_decoded_line_prefix() {
         },
     )
     .unwrap_err();
-    assert_eq!(error.message.as_ref(), "encoding problem: XYZ");
+    assert_eq!(error.message.as_ref(), "unknown encoding: XYZ");
     assert_eq!(error.line, 0);
 }
 

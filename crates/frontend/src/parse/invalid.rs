@@ -157,7 +157,7 @@ impl<'src> Parser<'src> {
         // The innermost expression the following one touches: a conditional's `else`
         // operand, a lambda's body or a starred value runs its own `invalid_expression`.
         let mut a = element;
-        while !self.parenthesized(a) {
+        while !self.is_grouped(a) {
             a = match self.ast[a] {
                 Expr::IfExp { orelse, .. } => orelse,
                 Expr::Lambda { body, .. } => body,
@@ -208,7 +208,7 @@ impl<'src> Parser<'src> {
     }
 
     /// Whether `expr` is wrapped in parentheses of its own (a group).
-    fn parenthesized(&self, expr: ExprId) -> bool {
+    fn is_grouped(&self, expr: ExprId) -> bool {
         let span = self.ast.span(expr);
         let index = self.token_at(span.lo);
         index > 0

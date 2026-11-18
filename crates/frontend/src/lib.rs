@@ -81,6 +81,9 @@ pub struct SyntaxError {
     /// (`PyErr_ProgramTextObject`), so a source without such a file (`-c`, `compile` of a
     /// string, `exec`) gets `text = None` and no caret line.
     pub source_text: bool,
+    /// Whether the error is one of CPython's tokenizer errors (`_PyTokenizer_syntaxerror`):
+    /// those report `end_offset == offset` for an empty span and a `text` without its newline.
+    pub tokenizer: bool,
 }
 
 impl SyntaxError {
@@ -92,7 +95,15 @@ impl SyntaxError {
             line,
             span,
             source_text: true,
+            tokenizer: false,
         }
+    }
+
+    /// The same error, raised by the tokenizer (see [`SyntaxError::tokenizer`]).
+    #[must_use]
+    pub const fn from_tokenizer(mut self) -> Self {
+        self.tokenizer = true;
+        self
     }
 
     /// The same error, raised after parsing: its text comes from the file, not the source.

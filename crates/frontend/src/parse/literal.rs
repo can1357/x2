@@ -5,11 +5,11 @@ use std::mem;
 
 use unicode::lookup;
 
-use crate::CompileWarning;
+use crate::{CompileWarning, SyntaxError};
 use crate::ast::{Ast, ConstantKind, Conversion, Expr, ExprId, PyStr, PyString};
 use crate::token::{Keyword, Span, TokenKind};
 
-use super::{PResult, Parser};
+use super::{PResult, Parser, is_generic};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StringFamily {
@@ -247,7 +247,7 @@ impl<'src> Parser<'src> {
                     },
                     target,
                 )
-                .map_err(|message| self.error(token.span, message))?;
+                .map_err(|message| self.error(token.span, &message))?;
                 if let Some(escape) = escape {
                     let body_lo = token.span.lo + prefix.body_start as u32;
                     // CPython locates the error from the token start plus its leading quotes,
@@ -329,6 +329,7 @@ impl<'src> Parser<'src> {
             template,
             raw: prefix.raw,
             depth: 0,
+            prefix: if template { 't' } else { 'f' },
         };
         while !self.at(end) {
             if self.at(middle) {
@@ -365,8 +366,8 @@ impl<'src> Parser<'src> {
             },
             DecodeTarget::Text(&mut pending.text),
         )
-        // CPython reports a middle token's ending line for decoding errors.
-        .map_err(|message| self.error(Span::empty(token.span.hi), message))?;
+        // CPython reports decoding errors over the middle token.
+        .map_err(|message| self.error(token.span, &message))?;
         if let Some(escape) = escape {
             self.escape_warning(token.span.lo, text, escape, 0, defer);
         }
@@ -497,19 +498,57 @@ impl<'src> Parser<'src> {
     }
 
     fn replacement_field(&mut self, pending: &mut PendingText, mode: FieldMode) -> PResult<()> {
+        let prefix = mode.prefix;
         let open = self.expect(TokenKind::Lbrace)?;
         if mode.depth >= 3 {
-            return Err(self.error(open.span, "f-string: expressions nested too deeply"));
+            return Err(self.error(
+                open.span,
+                &format!("{prefix}-string: expressions nested too deeply"),
+            ));
         }
-        if self.at_keyword(Keyword::Lambda) {
-            return Err(self.error_here("lambda expressions are not allowed without parentheses"));
+        if self.at_keyword(Keyword::Lambda)
+            && let Some(error) = self.field_lambda(prefix)
+        {
+            return Err(error);
+        }
+        // invalid_fstring_replacement_field: '{' followed by '=', '!', ':' or '}'.
+        let first = self.peek();
+        let symbol = match first.kind {
+            TokenKind::Equal => Some('='),
+            TokenKind::Exclamation => Some('!'),
+            TokenKind::Colon => Some(':'),
+            TokenKind::Rbrace => Some('}'),
+            _ => None,
+        };
+        if let Some(symbol) = symbol {
+            return Err(self.error(
+                first.span,
+                &format!("{prefix}-string: valid expression required before '{symbol}'"),
+            ));
         }
         let expression_start = self.pos;
-        let value = if self.at_keyword(Keyword::Yield) {
-            self.yield_expr()?
+        let parsed = if self.at_keyword(Keyword::Yield) {
+            self.yield_expr()
         } else {
-            self.star_expressions()?
+            self.star_expressions()
         };
+        let value = match parsed {
+            Ok(value) => value,
+            Err(error) if is_generic(&error) => {
+                return Err(self.invalid_field_expression(prefix, expression_start));
+            }
+            Err(error) => return Err(error),
+        };
+        if !matches!(
+            self.peek().kind,
+            TokenKind::Equal | TokenKind::Exclamation | TokenKind::Colon | TokenKind::Rbrace
+        ) {
+            let last = self.pos;
+            if let Some(error) = self.field_lambda_in(prefix, expression_start, last) {
+                return Err(error);
+            }
+            return Err(self.field_expression_end(prefix, value));
+        }
         let expression_end = self.pos;
         let expression_span = Span::new(open.span.hi, self.peek().span.lo);
         let source = if mode.template {
@@ -520,6 +559,14 @@ impl<'src> Parser<'src> {
             None
         };
         let debug = self.eat(TokenKind::Equal).is_some();
+        if debug
+            && !matches!(
+                self.peek().kind,
+                TokenKind::Exclamation | TokenKind::Colon | TokenKind::Rbrace
+            )
+        {
+            return Err(self.error_here(&format!("{prefix}-string: expecting '!', or ':', or '}}'")));
+        }
         if debug {
             let span = Span::new(open.span.hi, self.peek().span.lo);
             let text = self.literal_source(span, expression_start, self.pos);
@@ -528,24 +575,43 @@ impl<'src> Parser<'src> {
         }
         pending.flush(&mut self.ast);
         let conversion = if let Some(bang) = self.eat(TokenKind::Exclamation) {
-            let letter = self.expect(TokenKind::Name)?;
+            let next = self.peek();
+            if matches!(next.kind, TokenKind::Colon | TokenKind::Rbrace) {
+                return Err(
+                    self.error_here(&format!("{prefix}-string: missing conversion character"))
+                );
+            }
+            if next.kind != TokenKind::Name || next.keyword.is_some_and(|kw| !kw.is_soft()) {
+                return Err(
+                    self.error_here(&format!("{prefix}-string: invalid conversion character"))
+                );
+            }
+            let letter = self.bump();
             if bang.span.hi != letter.span.lo {
                 return Err(self.error(
-                    bang.span,
-                    "conversion type must come right after the exclamation mark",
+                    Span::new(bang.span.lo, letter.span.hi),
+                    &format!(
+                        "{prefix}-string: conversion type must come right after the exclamation mark"
+                    ),
                 ));
             }
-            match self.text(letter.span) {
+            let conversion = match self.text(letter.span) {
                 "s" => Conversion::Str,
                 "r" => Conversion::Repr,
                 "a" => Conversion::Ascii,
-                _ => {
+                name => {
                     return Err(self.error(
-                        bang.span,
-                        "invalid conversion character: expected 's', 'r', or 'a'",
+                        letter.span,
+                        &format!(
+                            "{prefix}-string: invalid conversion character '{name}': expected 's', 'r', or 'a'"
+                        ),
                     ));
                 }
+            };
+            if !matches!(self.peek().kind, TokenKind::Colon | TokenKind::Rbrace) {
+                return Err(self.error_here(&format!("{prefix}-string: expecting ':' or '}}'")));
             }
+            conversion
         } else if debug && !self.at(TokenKind::Colon) {
             Conversion::Repr
         } else {
@@ -576,6 +642,136 @@ impl<'src> Parser<'src> {
         Ok(())
     }
 
+    /// `invalid_expression`'s `a='lambda' [lambda_params] b=':' &FSTRING_MIDDLE` with the
+    /// current token on `lambda`: the lexer took the lambda's `:` for a format spec.
+    fn field_lambda(&self, prefix: char) -> Option<SyntaxError> {
+        let lambda = self.peek();
+        let mut depth = 0_usize;
+        for (index, token) in self.tokens.iter().enumerate().skip(self.pos + 1) {
+            match token.kind {
+                TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => depth += 1,
+                TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace if depth > 0 => depth -= 1,
+                TokenKind::Colon if depth == 0 => {
+                    let next = self.tokens.get(index + 1).map(|token| token.kind);
+                    return matches!(
+                        next,
+                        Some(
+                            TokenKind::FstringMiddle
+                                | TokenKind::TstringMiddle
+                                | TokenKind::Rbrace
+                        )
+                    )
+                    .then(|| {
+                        self.error(
+                            Span::new(lambda.span.lo, token.span.hi),
+                            &format!(
+                                "{prefix}-string: lambda expressions are not allowed without parentheses"
+                            ),
+                        )
+                    });
+                }
+                TokenKind::Rpar
+                | TokenKind::Rsqb
+                | TokenKind::Rbrace
+                | TokenKind::Newline
+                | TokenKind::EndMarker => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// `invalid_expression`'s lambda alternative for a `lambda` among tokens `start..=last`
+    /// of a field's expression (`{1, lambda:x}`); the cursor is restored.
+    fn field_lambda_in(&mut self, prefix: char, start: usize, last: usize) -> Option<SyntaxError> {
+        let pos = self.pos;
+        let mut found = None;
+        for index in start..=last.min(self.tokens.len() - 1) {
+            if self.tokens[index].keyword == Some(Keyword::Lambda) {
+                self.pos = index;
+                found = self.field_lambda(prefix);
+                if found.is_some() {
+                    break;
+                }
+            }
+        }
+        self.pos = pos;
+        found
+    }
+
+    /// The error for a replacement field whose expression starting at token `start` failed
+    /// to parse: CPython's PEG parser keeps the longest expression before the failure
+    /// (`'{' annotated_rhs !('=' | '!' | ':' | '}')`), or reports `'{' !annotated_rhs`.
+    fn invalid_field_expression(&mut self, prefix: char, start: usize) -> SyntaxError {
+        let furthest = self.furthest.get();
+        let limit = furthest.min(self.tokens.len() - 1);
+        if let Some(error) = self.field_lambda_in(prefix, start, limit) {
+            return error;
+        }
+        self.quiet += 1;
+        let mut prefix_expression = None;
+        for end in (start + 1..=limit).rev() {
+            // Parse the tokens before `end` as if the field closed there.
+            let saved = self.tokens[end];
+            self.tokens[end].kind = TokenKind::Rbrace;
+            self.tokens[end].keyword = None;
+            self.pos = start;
+            let parsed = if self.at_keyword(Keyword::Yield) {
+                self.yield_expr()
+            } else {
+                self.star_expressions()
+            };
+            let complete = self.pos == end;
+            self.tokens[end] = saved;
+            // The expression must cover every token before `end` (an operator whose operand
+            // failed may have been consumed without becoming part of it).
+            if let Ok(value) = parsed
+                && complete
+                && (self.ast.span(value).hi >= self.tokens[end - 1].span.hi
+                    || matches!(
+                        self.tokens[end - 1].kind,
+                        TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace
+                    ))
+            {
+                prefix_expression = Some(value);
+                break;
+            }
+        }
+        self.quiet -= 1;
+        self.furthest.set(furthest);
+        match prefix_expression {
+            Some(value) => self.field_expression_end(prefix, value),
+            None => {
+                self.pos = start;
+                self.error_here(&format!(
+                    "{prefix}-string: expecting a valid expression after '{{'"
+                ))
+            }
+        }
+    }
+
+    /// The error for the field expression `value` followed by the current token, which is
+    /// none of `=`, `!`, `:` or `}`: a missing comma, else CPython's
+    /// `f-string: expecting '=', or '!', or ':', or '}'`.
+    fn field_expression_end(&mut self, prefix: char, value: ExprId) -> SyntaxError {
+        if let Some(error) = self.missing_comma(value) {
+            // CPython's rule looks at the token after the second expression; at the end of
+            // the tokens before a lexical error, that raises the lexical error instead.
+            let after = self.tokens.partition_point(|token| token.span.lo < error.span.hi);
+            if self
+                .tokens
+                .get(after)
+                .is_none_or(|token| token.kind == TokenKind::EndMarker)
+            {
+                self.furthest.set(self.tokens.len() - 1);
+            }
+            return error;
+        }
+        self.error_here(&format!(
+            "{prefix}-string: expecting '=', or '!', or ':', or '}}'"
+        ))
+    }
+
     fn format_spec(&mut self, colon: Span, mode: FieldMode) -> PResult<ExprId> {
         let values = self.ast.begin::<ExprId>();
         let mut pending = PendingText::default();
@@ -592,10 +788,16 @@ impl<'src> Parser<'src> {
                             template: false,
                             raw: mode.raw,
                             depth: mode.depth + 1,
+                            prefix: mode.prefix,
                         },
                     )?;
                 }
-                _ => return Err(self.error_here("expecting '}' in format specifier")),
+                _ => {
+                    return Err(self.error_here(&format!(
+                        "{}-string: expecting '}}', or format specs",
+                        mode.prefix
+                    )));
+                }
             }
         }
         pending.flush(&mut self.ast);
@@ -638,6 +840,8 @@ struct FieldMode {
     template: bool,
     raw: bool,
     depth: u8,
+    /// The enclosing literal's letter for CPython's `f-string: …`/`t-string: …` messages.
+    prefix: char,
 }
 
 #[derive(Clone, Copy)]
@@ -724,12 +928,21 @@ fn decode_literal(
     text: &str,
     mode: DecodeMode,
     mut target: DecodeTarget<'_>,
-) -> Result<Option<InvalidEscape>, &'static str> {
+) -> Result<Option<InvalidEscape>, String> {
     let mut invalid = None;
     let bytes_literal = matches!(&target, DecodeTarget::Bytes(_));
     if bytes_literal && !text.is_ascii() {
-        return Err("bytes can only contain ASCII literal characters");
+        return Err("bytes can only contain ASCII literal characters".to_owned());
     }
+    // CPython's messages: `unicode_escape` decoding errors over the body (each non-ASCII
+    // character counted as its 10-byte `\U` spelling), and `bytes` escape errors.
+    let unicode_error = |start: usize, end: usize, reason: &str| {
+        format!(
+            "(unicode error) 'unicodeescape' codec can't decode bytes in position {}-{}: {reason}",
+            escape_position(text, start),
+            escape_position(text, end)
+        )
+    };
     let bytes = text.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
@@ -784,12 +997,22 @@ fn decode_literal(
                     }
                     point
                 }
-                b'x' => hex_escape(bytes, &mut index, 2)?,
-                b'u' if !bytes_literal => hex_escape(bytes, &mut index, 4)?,
-                b'U' if !bytes_literal => hex_escape(bytes, &mut index, 8)?,
+                b'x' if bytes_literal => hex_escape(bytes, &mut index, 2).ok_or_else(|| {
+                    format!("(value error) invalid \\x escape at position {backslash}")
+                })?,
+                b'x' | b'u' | b'U' if !bytes_literal => {
+                    let (length, reason) = match escape {
+                        b'x' => (2, "truncated \\xXX escape"),
+                        b'u' => (4, "truncated \\uXXXX escape"),
+                        _ => (8, "truncated \\UXXXXXXXX escape"),
+                    };
+                    hex_escape(bytes, &mut index, length)
+                        .ok_or_else(|| unicode_error(backslash, index - 1, reason))?
+                }
                 b'N' if !bytes_literal => {
+                    let malformed = "malformed \\N character escape";
                     if bytes.get(index) != Some(&b'{') {
-                        return Err("malformed \\N character escape");
+                        return Err(unicode_error(backslash, index - 1, malformed));
                     }
                     index += 1;
                     let start = index;
@@ -797,11 +1020,13 @@ fn decode_literal(
                         index += 1;
                     }
                     if index == bytes.len() {
-                        return Err("malformed \\N character escape");
+                        return Err(unicode_error(backslash, index - 1, malformed));
                     }
                     let name = &text[start..index];
                     index += 1;
-                    lookup(name).ok_or("unknown Unicode character name")?
+                    lookup(name).ok_or_else(|| {
+                        unicode_error(backslash, index - 1, "unknown Unicode character name")
+                    })?
                 }
                 _ => {
                     // Invalid escapes are SyntaxWarnings, not syntax errors. Leave the
@@ -816,7 +1041,7 @@ fn decode_literal(
                 }
             };
             if point > 0x10_ffff {
-                return Err("illegal Unicode character");
+                return Err(unicode_error(backslash, index - 1, "illegal Unicode character"));
             }
             target.push(point);
         }
@@ -824,17 +1049,26 @@ fn decode_literal(
     Ok(invalid)
 }
 
-fn hex_escape(bytes: &[u8], index: &mut usize, length: usize) -> Result<u32, &'static str> {
+/// `length` hex digits at `index` (advanced past those read); `None` at the first non-digit.
+fn hex_escape(bytes: &[u8], index: &mut usize, length: usize) -> Option<u32> {
     let mut point = 0;
     for _ in 0..length {
         let digit = bytes
             .get(*index)
-            .and_then(|byte| char::from(*byte).to_digit(16))
-            .ok_or("truncated hexadecimal escape")?;
+            .and_then(|byte| char::from(*byte).to_digit(16))?;
         point = (point << 4) | digit;
         *index += 1;
     }
-    Ok(point)
+    Some(point)
+}
+
+/// The position of byte `at` of `text` in the buffer CPython's `unicode_escape` decoder
+/// reads: non-ASCII characters are spelt `\UXXXXXXXX` there.
+fn escape_position(text: &str, at: usize) -> usize {
+    text[..at]
+        .chars()
+        .map(|ch| if ch.is_ascii() { 1 } else { 10 })
+        .sum()
 }
 
 #[cfg(test)]
@@ -886,19 +1120,19 @@ mod tests {
             ),
             (
                 "f'''first\n\\N{NOT A CHARACTER}\nlast'''",
-                "SyntaxError line=3\n",
+                "SyntaxError line=1\n",
             ),
             (
                 "t'''first\n\\N{NOT A CHARACTER}\nlast'''",
-                "SyntaxError line=3\n",
+                "SyntaxError line=1\n",
             ),
             (
                 "f'''first\n\\N{KEYCAP NUMBER SIGN}\nlast'''",
-                "SyntaxError line=3\n",
+                "SyntaxError line=1\n",
             ),
             (
                 "t'''first\n\\N{LATIN SMALL LETTER A WITH MACRON AND GRAVE}\nlast'''",
-                "SyntaxError line=3\n",
+                "SyntaxError line=1\n",
             ),
         ] {
             assert_eq!(dump(DumpKind::Ast, source.as_bytes()), expected, "{source}");

@@ -900,20 +900,25 @@ impl Parser<'_> {
         let start = self.snapshot();
         let unpack = self.bump();
         let failure = match self.expression() {
-            Ok(key) if self.starts_comprehension() => match self.comprehensions() {
-                Ok(generators) => {
-                    self.expect(TokenKind::Rbrace)?;
-                    return Ok(self.ast.new_expr(
-                        Expr::DictComp {
-                            key,
-                            value: None,
-                            generators,
-                        },
-                        self.span_from(lo),
-                    ));
+            Ok(key) if self.starts_comprehension() => {
+                match self
+                    .comprehensions()
+                    .and_then(|generators| self.expect(TokenKind::Rbrace).map(|_| generators))
+                {
+                    Ok(generators) => {
+                        return Ok(self.ast.new_expr(
+                            Expr::DictComp {
+                                key,
+                                value: None,
+                                generators,
+                            },
+                            self.span_from(lo),
+                        ));
+                    }
+                    // `{**a for a in b: c}`: the set display's `'**' bitwise_or` follows.
+                    Err(error) => error,
                 }
-                Err(error) => error,
-            },
+            }
             Err(error) if !is_generic(&error) => return Err(error),
             _ => {
                 self.restore(start);

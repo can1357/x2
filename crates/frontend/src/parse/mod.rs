@@ -485,6 +485,11 @@ impl<'src> Parser<'src> {
     fn first_error(&self, error: SyntaxError, lexical: SyntaxError) -> SyntaxError {
         let furthest = self.furthest.get();
         if furthest + 1 == self.tokens.len() {
+            // CPython's tokenizer passes a character no token starts with to the parser as an
+            // error token, so a rule naming the next token (`f-string: expecting '='…`) wins.
+            if is_generic(&lexical) && !is_generic(&error) && error.span.lo == lexical.span.lo {
+                return error;
+            }
             return lexical;
         }
         let error = self.locate(error);

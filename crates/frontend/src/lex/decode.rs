@@ -85,6 +85,8 @@ pub fn decode_with_options<'src>(
     let mut encoding = Encoding::Utf8 { recoded: false };
     let mut declared = bom;
     let mut encoding_name = "utf-8";
+    // The cookie's line and the offset just past it (file-mode decode errors are relative).
+    let mut cookie_at = (0, 0);
     let cookie_bytes = if matches!(options.source, SourceKind::File { .. }) {
         bytes.split(|&byte| byte == 0).next().unwrap_or_default()
     } else {
@@ -92,6 +94,7 @@ pub fn decode_with_options<'src>(
     };
     if !unicode && let Some((written_name, line)) = source_cookie(cookie_bytes) {
         declared = true;
+        cookie_at = (line, line_end(bytes, line));
         let folded: String = written_name
             .bytes()
             .map(|byte| {
@@ -149,7 +152,7 @@ pub fn decode_with_options<'src>(
                 && let Some(at) = bytes.iter().position(|&byte| byte == 0)
             {
                 let prefix = str::from_utf8(&bytes[..at]).map_err(|err| {
-                    utf8_error(bytes, err, recoded, declared, encoding_name, options.source)
+                    utf8_error(bytes, err, recoded, declared, cookie_at, options.source)
                 })?;
                 let prefix = universal_newlines(Cow::Borrowed(prefix));
                 return Err(file_null_error(&prefix, prefix.len()));
@@ -162,7 +165,7 @@ pub fn decode_with_options<'src>(
                         err,
                         recoded,
                         declared,
-                        encoding_name,
+                        cookie_at,
                         options.source,
                     ));
                 }
@@ -170,10 +173,14 @@ pub fn decode_with_options<'src>(
         }
         Encoding::Ascii => {
             if let Some(at) = bytes.iter().position(|byte| !byte.is_ascii()) {
-                if matches!(options.source, SourceKind::File { .. }) {
-                    return Err(encoding_problem(encoding_name));
-                }
                 let byte = bytes[at];
+                if matches!(options.source, SourceKind::File { .. }) {
+                    return Err(file_decode_error(at, cookie_at, |position| {
+                        format!(
+                            "'ascii' codec can't decode byte 0x{byte:02x} in position {position}: ordinal not in range(128)"
+                        )
+                    }));
+                }
                 let position = normalized_offset(bytes, at);
                 return Err(error(
                     format!(
@@ -193,13 +200,20 @@ pub fn decode_with_options<'src>(
         }
         Encoding::External(name) => {
             let Some(decoder) = options.decoder else {
-                return Err(unknown_encoding(name, options.source));
+                return Err(unknown_encoding(name));
             };
             let (input, appended_newline) = codec_input(bytes, options.source);
             let mut decoded = match decoder(name, &input) {
                 Ok(decoded) => decoded,
                 Err(failure) => {
-                    return Err(codec_error(decoder, name, &input, options.source, failure));
+                    return Err(codec_error(
+                        decoder,
+                        name,
+                        &input,
+                        options.source,
+                        cookie_at,
+                        failure,
+                    ));
                 }
             };
             if appended_newline && decoded.ends_with('\n') {
@@ -283,10 +297,11 @@ fn codec_error(
     name: &str,
     bytes: &[u8],
     source: SourceKind<'_>,
+    cookie_at: (u32, usize),
     failure: DecodeError,
 ) -> SyntaxError {
     match failure {
-        DecodeError::UnknownEncoding => unknown_encoding(name, source),
+        DecodeError::UnknownEncoding => unknown_encoding(name),
         DecodeError::Invalid {
             message,
             start,
@@ -325,20 +340,22 @@ fn codec_error(
                     }
                 }
             }
-            encoding_problem(name)
+            // Past the cookie's line, CPython decodes from that line's newline on.
+            let relative = cookie_at.1.checked_sub(1).filter(|&from| start >= cookie_at.1);
+            let message = relative
+                .and_then(|from| match decoder(name, &bytes[from..]) {
+                    Err(DecodeError::Invalid { message, .. }) => Some(message),
+                    _ => None,
+                })
+                .unwrap_or(message);
+            file_decode_error(start, cookie_at, |_| message.to_string())
         }
-        DecodeError::Other { message } => match source {
-            SourceKind::Bytes | SourceKind::Unicode => error(message, 0),
-            SourceKind::File { .. } => encoding_problem(name),
-        },
+        DecodeError::Other { message } => error(message, 0),
     }
 }
 
-fn unknown_encoding(name: &str, source: SourceKind<'_>) -> SyntaxError {
-    match source {
-        SourceKind::Bytes | SourceKind::Unicode => error(format!("unknown encoding: {name}"), 0),
-        SourceKind::File { .. } => encoding_problem(name),
-    }
+fn unknown_encoding(name: &str) -> SyntaxError {
+    error(format!("unknown encoding: {name}"), 0)
 }
 
 fn file_null_error(text: &str, at: usize) -> SyntaxError {
@@ -354,8 +371,30 @@ fn file_null_error(text: &str, at: usize) -> SyntaxError {
     )
 }
 
-fn encoding_problem(name: &str) -> SyntaxError {
-    error(format!("encoding problem: {name}"), 0)
+/// A script file's decode error at byte `at`, as CPython's file tokenizer reports it: inside
+/// the lines read to find the cookie (`cookie_at` = its line and the offset past it), a
+/// `(unicode error)` on the cookie's line with the absolute position; after them, the codec's
+/// own message with the position counted from the cookie line's newline, on line 0.
+fn file_decode_error(
+    at: usize,
+    cookie_at: (u32, usize),
+    message: impl FnOnce(usize) -> String,
+) -> SyntaxError {
+    let (line, end) = cookie_at;
+    if at < end {
+        error(format!("(unicode error) {}", message(at)), line)
+    } else {
+        error(message(at + 1 - end), 0)
+    }
+}
+
+/// The offset just past physical line `line` (1 or 2) of `bytes`.
+fn line_end(bytes: &[u8], line: u32) -> usize {
+    let (_, mut rest) = physical_line(bytes);
+    if line > 1 {
+        rest = physical_line(rest).1;
+    }
+    bytes.len() - rest.len()
 }
 
 fn utf8_error(
@@ -363,7 +402,7 @@ fn utf8_error(
     err: str::Utf8Error,
     recoded: bool,
     declared: bool,
-    name: &str,
+    cookie_at: (u32, usize),
     source: SourceKind<'_>,
 ) -> SyntaxError {
     let at = err.valid_up_to();
@@ -388,7 +427,9 @@ fn utf8_error(
                     line.saturating_sub(1).max(1),
                 )
             } else {
-                encoding_problem(name)
+                file_decode_error(at, cookie_at, |position| {
+                    utf8_message(byte, position, width, utf8_reason(byte))
+                })
             };
         }
         if declared {
