@@ -127,7 +127,15 @@ const STRINGS: &[(&str, &str)] = &[
 /// Integer configuration values.
 const INTEGERS: &[(&str, i64)] = &[
     ("ALT_SOABI", 0),
+    // How `os.urandom` gets its bytes and whether `select.epoll` exists, as the oracle's
+    // `configure` found them (`test_os`, `test_select` consult these).
+    #[cfg(target_os = "linux")]
+    ("HAVE_EPOLL", 1),
     ("HAVE_FORK", 1),
+    #[cfg(target_os = "macos")]
+    ("HAVE_GETENTROPY", 1),
+    #[cfg(target_os = "linux")]
+    ("HAVE_GETRANDOM_SYSCALL", 1),
     // The vendored `_ssl.c` is built with its default cipher selection (ADR 0082).
     ("PY_SSL_DEFAULT_CIPHERS", 1),
     ("Py_DEBUG", 0),
@@ -140,6 +148,7 @@ const INTEGERS: &[(&str, i64)] = &[
     ("SIZEOF_LONG", 8),
     ("SIZEOF_SIZE_T", 8),
     ("SIZEOF_VOID_P", 8),
+    ("SIZEOF_WCHAR_T", 4),
     ("WITH_DOC_STRINGS", 1),
     #[cfg(target_os = "macos")]
     ("WITH_DYLD", 1),
@@ -159,9 +168,9 @@ fn checkout_root() -> Option<&'static Path> {
 /// `target/wheels` when `tools/build_pip_wheel.py` has written a wheel there (ADR 0078).
 fn paths() -> Vec<(&'static str, String)> {
     let checkout = checkout_root();
-    let include = checkout
-        .map(|root| root.join("capi").join("include").display().to_string())
-        .unwrap_or_default();
+    let include = checkout.map_or_else(String::new, |root| {
+        root.join("capi").join("include").display().to_string()
+    });
     let bindir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))

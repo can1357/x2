@@ -400,13 +400,13 @@ static EXTRAS: &[Extra] = &[
         || &raw mut PyFrame_Type,
         c"frame",
         f(152, 8, 0x5182, 0, 0, 0),
-        Resolve::Attr("types", "FrameType"),
+        Resolve::Attr("_types", "FrameType"),
     ),
     extra(
         || &raw mut PyTraceBack_Type,
         c"traceback",
         f(40, 0, 0x5102, 0, 0, 0),
-        Resolve::Attr("types", "TracebackType"),
+        Resolve::Attr("_types", "TracebackType"),
     ),
     extra(
         || &raw mut PyEnum_Type,
@@ -442,19 +442,19 @@ static EXTRAS: &[Extra] = &[
         || &raw mut Py_GenericAliasType,
         c"types.GenericAlias",
         f(64, 0, 0x5d02, 40, 0, 56),
-        Resolve::Attr("types", "GenericAlias"),
+        Resolve::Attr("_types", "GenericAlias"),
     ),
     extra(
         || &raw mut _PyUnion_Type,
         c"typing.Union",
         f(56, 0, 0x5182, 48, 0, 0),
-        Resolve::Attr("types", "UnionType"),
+        Resolve::Attr("_types", "UnionType"),
     ),
     extra(
         || &raw mut PyLazyImport_Type,
         c"lazy_import",
         f(56, 0, 0x5182, 0, 0, 0),
-        Resolve::Attr("types", "LazyImportType"),
+        Resolve::Attr("_types", "LazyImportType"),
     ),
     extra(
         || &raw mut PySentinel_Type,
@@ -520,7 +520,7 @@ static EXTRAS: &[Extra] = &[
         || &raw mut PyODict_Type,
         c"collections.OrderedDict",
         f(112, 0, 0x2040_5542, 104, 96, 0),
-        Resolve::Attr("collections", "OrderedDict"),
+        Resolve::Attr("_collections", "OrderedDict"),
     ),
     extra(
         || &raw mut PyODictIter_Type,
@@ -661,9 +661,11 @@ unsafe fn bind_static(
         record.version = ty.version.get();
         (*tp).tp_cache = ty.header_ptr().as_ptr().cast();
         let value = ty.value(rt);
-        crate::state()
-            .bindings
-            .insert(value.addr(), NonNull::new_unchecked(tp.cast()));
+        crate::mirror::bindings_insert(
+            crate::state(),
+            value.addr(),
+            NonNull::new_unchecked(tp.cast()),
+        );
         crate::add_root(value);
     }
     Ok(())

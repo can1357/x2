@@ -22,8 +22,8 @@ use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Exc, Gc, PyResult, Raised, Rt, Type};
 
 use crate::ffi::{
-    Py_TPFLAGS_DISALLOW_INSTANTIATION, Py_TPFLAGS_TUPLE_SUBCLASS, Py_hash_t, Py_ssize_t,
-    PyObject, PyStructSequence_Desc, PyTypeObject, PyVarObject,
+    Py_TPFLAGS_DISALLOW_INSTANTIATION, Py_TPFLAGS_TUPLE_SUBCLASS, Py_hash_t, Py_ssize_t, PyObject,
+    PyStructSequence_Desc, PyTypeObject, PyVarObject,
 };
 use crate::mirror::{self, KindOps, MirrorFlags, MirrorKind};
 use crate::refcnt;

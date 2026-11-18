@@ -16,9 +16,9 @@
 //! `thread_id`, `native_thread_id`, `id`, `dict`, `gilstate_counter`, `exc_info`, the recursion
 //! limit); the fields that mirror CPython's evaluation loop stay zero.
 
+use core::cell::Cell;
 use core::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use core::hint::spin_loop;
-use core::cell::Cell;
 use core::mem::{MaybeUninit, offset_of, size_of};
 use core::ptr::{self, NonNull, null_mut};
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
@@ -71,7 +71,7 @@ pub struct PyThreadState {
     /// Whether the thread requests the GIL (zero).
     pub gil_requested: c_int,
     /// How the thread state was created.
-    pub _whence: c_int,
+    pub whence: c_int,
     /// CPython's attachment state.
     pub state: c_int,
     /// CPython's remaining Python recursion depth.
@@ -142,7 +142,7 @@ pub struct PyThreadState {
     pub exc_state: PyErrStackItem,
     /// The remaining CPython fields (`current_executor` …
     /// `remote_debugger_support`), zero.
-    pub _tail: [u8; 584],
+    pub tail: [u8; 584],
 }
 
 const _: () = {
@@ -293,13 +293,13 @@ thread_local! {
 }
 
 /// Publishes the runtime area's state of the binding made active (null: none).
-pub(crate) fn publish(state: *mut RuntimeState) {
+pub fn publish(state: *mut RuntimeState) {
     RUNTIME.store(state, Ordering::Release);
 }
 
 /// Makes the calling OS thread's records of binding `id` the live [`THIS`] and [`ATTACHED`]
 /// (the thread took the C API lock for that binding, or adopts into it).
-pub(crate) fn sync_thread(id: u64) {
+pub fn sync_thread(id: u64) {
     let slot = SLOT.with(Cell::get);
     if slot == id {
         return;
@@ -387,7 +387,7 @@ fn thread_runtime() -> Option<(*mut RuntimeState, bool)> {
 ///
 /// # Safety
 /// `state` is a live runtime state; the child has one thread.
-pub(crate) unsafe fn after_fork_gil(state: *mut RuntimeState, gil: &Arc<Gil>) {
+pub unsafe fn after_fork_gil(state: *mut RuntimeState, gil: &Arc<Gil>) {
     // SAFETY: caller contract.
     let old = unsafe { core::mem::replace(&mut (*state).gil, Arc::clone(gil)) };
     core::mem::forget(old);
@@ -648,7 +648,7 @@ unsafe fn clear_thread_state(tstate: *mut PyThreadState) {
 
 /// The end of a thread that ran Python (a thread exit hook, under the GIL, on that thread):
 /// frees its thread state unless it is the main one.
-pub(crate) fn thread_exit() {
+pub fn thread_exit() {
     let this = THIS.with(Cell::get);
     if this.is_null() || this.cast::<PyThreadState>() == main_tstate() {
         return;
@@ -1031,7 +1031,7 @@ pub unsafe extern "C" fn PyThreadState_SetAsyncExc(id: c_ulong, exc: *mut PyObje
             Err(_) => return -1,
         }
     };
-    c_int::from(vm.post_async_exception(u64::from(id), exception))
+    c_int::from(vm.post_async_exception(id, exception))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1263,7 +1263,9 @@ pub unsafe extern "C" fn PyEval_RestoreThread(tstate: *mut PyThreadState) {
         } else if (*record).vm_state.is_null() {
             let gil = Arc::clone(&(*state).gil);
             let vm_state = vm::threads::adopt_foreign((*state).vm, &gil).unwrap_or_else(|error| {
-                crate::fatal(&format!("PyEval_RestoreThread: cannot adopt the thread: {error}"))
+                crate::fatal(&format!(
+                    "PyEval_RestoreThread: cannot adopt the thread: {error}"
+                ))
             });
             bind_record(record, vm_state.as_ptr());
             (*record).adopted = true;
@@ -1414,7 +1416,9 @@ unsafe fn ensure_in(state: *mut RuntimeState, own: bool) -> PyGILState_STATE {
         } else {
             let gil = Arc::clone(&(*state).gil);
             let adopted = vm::threads::adopt_foreign((*state).vm, &gil).unwrap_or_else(|error| {
-                crate::fatal(&format!("PyGILState_Ensure: cannot adopt the thread: {error}"))
+                crate::fatal(&format!(
+                    "PyGILState_Ensure: cannot adopt the thread: {error}"
+                ))
             });
             let record = fresh_record();
             bind_record(record, adopted.as_ptr());
@@ -1447,7 +1451,9 @@ pub extern "C" fn PyGILState_Release(oldstate: PyGILState_STATE) {
     unsafe {
         (*this).ts.gilstate_counter -= 1;
         if (*this).ts.gilstate_counter < 0 {
-            crate::fatal("PyGILState_Release: auto-releasing thread-state, but no thread-state for this thread");
+            crate::fatal(
+                "PyGILState_Release: auto-releasing thread-state, but no thread-state for this thread",
+            );
         }
         if oldstate != PyGILState_UNLOCKED {
             return;
@@ -2131,7 +2137,7 @@ static PENDING: Mutex<VecDeque<PendingCall>> = Mutex::new(VecDeque::new());
 static PENDING_LEN: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether `Py_AddPendingCall` queued calls that have not run yet.
-pub(crate) fn has_pending_calls() -> bool {
+pub fn has_pending_calls() -> bool {
     PENDING_LEN.load(Ordering::Acquire) != 0
 }
 
@@ -2199,7 +2205,11 @@ pub fn run_pending_calls(rt: &mut Rt) {
     }
     if !on_interpreter_thread() {
         // CPython runs pending calls on the main thread only: ask again for its next poll.
-        if !PENDING.lock().unwrap_or_else(PoisonError::into_inner).is_empty() {
+        if !PENDING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+        {
             rt.th.request_poll(Thread::POLL_WEAKREF);
         }
         return;

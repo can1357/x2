@@ -45,7 +45,9 @@ unsafe fn report_roots(state: *mut (), roots: &mut Roots<'_>) {
             }
         }
         CollectionKind::Major if roots.is_verify() => {
-            for &op in state.bindings.values() {
+            let bound = state.bindings.values().chain(&state.natives);
+            // Young extension blocks are not in `bindings`; young mirrors are reported twice.
+            for &op in bound.chain(&state.young) {
                 // SAFETY: as above.
                 unsafe { report_held(roots, op.as_ptr()) };
             }
@@ -54,13 +56,15 @@ unsafe fn report_roots(state: *mut (), roots: &mut Roots<'_>) {
         CollectionKind::Major => unsafe { crate::cycles::report_major(state, roots) },
     }
     roots.values(&state.roots);
+    state.held_views.report(roots);
+    roots.values(&state.saved_garbage);
 }
 
 /// Reports the value of the bound C object `op` when C references it.
 unsafe fn report_held(roots: &mut Roots<'_>, op: *mut PyObject) {
     // SAFETY: a valid bound object (caller contract); statics have no head.
     unsafe {
-        if mirror::has_head(op) && refcnt::count(op) > 0 {
+        if mirror::has_head(op) && mirror::c_count(op) > 0 {
             roots.value((*mirror::head(op)).value);
         }
     }
@@ -80,6 +84,7 @@ unsafe fn sweep_weak(state: *mut (), liveness: &Liveness<'_>, th: &Thread) {
     // SAFETY: `state` is the CapiState registered with these hooks; nothing else uses it
     // during a collection.
     let state = unsafe { &mut *state.cast::<CapiState>() };
+    state.epoch = state.epoch.wrapping_add(1);
     let mut queued = false;
     match liveness.kind() {
         CollectionKind::Minor => {
@@ -95,20 +100,61 @@ unsafe fn sweep_weak(state: *mut (), liveness: &Liveness<'_>, th: &Thread) {
                 let Some(object) = NonNull::new(address as *mut GcHeader) else {
                     continue;
                 };
+                // SAFETY: as above.
+                let native = unsafe { is_native_binding(op) };
                 if liveness.is_object_live(object) {
+                    if liveness.stays_young(object) {
+                        // A large object the minor kept young can still die in a minor: its
+                        // binding stays listed.
+                        // SAFETY: a bound headed object, unlisted above.
+                        unsafe { mirror::list_push(&mut state.young, op) };
+                    } else if native {
+                        // SAFETY: as above.
+                        unsafe { mirror::list_push(&mut state.natives, op) };
+                    }
                     continue;
                 }
                 // SAFETY: a bound object of a dead x2 object.
                 if let Some(released) = unsafe { orphan(op, state, false) } {
-                    state.bindings.remove(&address);
+                    if !native {
+                        mirror::bindings_remove(state, address);
+                    }
                     queued |= released;
                 }
             }
         }
         CollectionKind::Major => {
-            for op in state.young.drain(..) {
+            let young = core::mem::take(&mut state.young);
+            for op in young {
+                let op = op.as_ptr();
                 // SAFETY: listed objects are bound headed objects.
-                unsafe { (*mirror::head(op.as_ptr())).link = u32::MAX };
+                unsafe {
+                    (*mirror::head(op)).link = u32::MAX;
+                    if is_native_binding(op) {
+                        mirror::list_push(&mut state.natives, op);
+                    }
+                }
+            }
+            let dead_natives: Vec<NonNull<PyObject>> = state
+                .natives
+                .iter()
+                .copied()
+                .filter(|&op| {
+                    // SAFETY: listed objects are bound headed objects.
+                    let address = unsafe { (*mirror::head(op.as_ptr())).value.addr() };
+                    NonNull::new(address as *mut GcHeader)
+                        .is_some_and(|object| !liveness.is_object_live(object))
+                })
+                .collect();
+            for op in dead_natives {
+                let op = op.as_ptr();
+                // SAFETY: a listed extension block whose companion died.
+                unsafe {
+                    mirror::list_remove(&mut state.natives, op);
+                    if let Some(released) = orphan(op, state, true) {
+                        queued |= released;
+                    }
+                }
             }
             let dead: Vec<(usize, NonNull<PyObject>)> = state
                 .bindings
@@ -122,7 +168,7 @@ unsafe fn sweep_weak(state: *mut (), liveness: &Liveness<'_>, th: &Thread) {
             for (address, op) in dead {
                 // SAFETY: a bound object of a dead x2 object.
                 if let Some(released) = unsafe { orphan(op.as_ptr(), state, true) } {
-                    state.bindings.remove(&address);
+                    mirror::bindings_remove(state, address);
                     queued |= released;
                 }
             }
@@ -133,6 +179,16 @@ unsafe fn sweep_weak(state: *mut (), liveness: &Liveness<'_>, th: &Thread) {
     if queued {
         th.request_poll(Thread::POLL_WEAKREF);
     }
+}
+
+/// True for an extension block bound to its companion (listed on `young` or `natives`, never
+/// in `bindings`; `mirror::bind`).
+///
+/// # Safety
+/// `op` is a bound headed object; its value is intact (dead values are, during the sweep).
+unsafe fn is_native_binding(op: *mut PyObject) -> bool {
+    // SAFETY: caller contract.
+    Gc::<CObject>::downcast(unsafe { (*mirror::head(op)).value }).is_some()
 }
 
 /// Orphans the C object of a dead x2 object: `None` keeps the binding (statics), `Some(queued)`
@@ -149,15 +205,18 @@ unsafe fn orphan(op: *mut PyObject, state: &mut CapiState, cyclic: bool) -> Opti
         let head = mirror::head(op);
         if (*head).kind == mirror::MirrorKind::Native {
             // Dead objects are intact during the sweep, their types too.
-            let Some(companion) = Gc::<CObject>::downcast((*head).value) else {
-                return None;
-            };
+            let companion = Gc::<CObject>::downcast((*head).value)?;
             companion.set_block(0);
             (*head).value = Value::UNBOUND;
             (*head).flags &= !MirrorFlags::BOUND;
         } else {
             (*head).value = Value::UNBOUND;
             (*head).flags = ((*head).flags & !MirrorFlags::BOUND) | MirrorFlags::ORPHAN;
+        }
+        if (*head).flags & MirrorFlags::X2_REF != 0 {
+            // The x2 object died: the binding's reference goes with it.
+            (*head).flags &= !MirrorFlags::X2_REF;
+            refcnt::set_count(op, refcnt::count(op).saturating_sub(1));
         }
         if refcnt::count(op) == 0 {
             if (*head).flags & MirrorFlags::QUEUED == 0 {

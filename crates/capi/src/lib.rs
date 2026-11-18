@@ -9,8 +9,8 @@
 //! x2-to-C transition enters ([`CallScope`]).
 
 pub(crate) mod abstract_;
-pub mod boolobject;
 pub(crate) mod binding;
+pub mod boolobject;
 pub mod buffer;
 pub mod buildvalue;
 pub mod bytearray;
@@ -72,7 +72,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use std::io::{self, Write};
 
 use abi::Value;
-use objects::{PyResult, Rt, cobject};
+use objects::{CObject, Gc, PyResult, Rt, cobject};
 use vm::VmThread;
 
 use crate::mirror::{AddrMap, KindOps, MirrorKind, NativeSize, TypeToC};
@@ -90,15 +90,29 @@ static BOUND_VM: AtomicPtr<VmThread> = AtomicPtr::new(null_mut());
 /// Process-wide state of the C API interpreter (`docs/contracts/capi.md` §3.1).
 pub struct CapiState {
     /// x2 heap object address → its C object (mirror, extension block, static type).
-    pub(crate) bindings: AddrMap<ptr::NonNull<ffi::PyObject>>,
+    pub(crate) bindings: mirror::BindingMap,
+    /// Direct-mapped cache of `bindings` (`mirror::lookup`): (address, C object) pairs, each a
+    /// current entry of the map or `(0, null)`; `mirror::bindings_insert`/`bindings_remove`
+    /// keep it so.
+    pub(crate) lookup_cache: [(usize, *mut ffi::PyObject); mirror::LOOKUP_CACHE],
     /// Statically allocated extension instance → index of its companion in `roots`.
     pub(crate) static_instances: AddrMap<usize>,
     /// C objects bound since the last collection: every binding whose x2 object a minor
     /// collection can free (old objects are live in a minor). Each listed head's `link` is its
     /// index here; `mirror::unbind` removes the entry, so every listed object is bound.
     pub(crate) young: Vec<ptr::NonNull<ffi::PyObject>>,
+    /// Extension blocks bound to their companions that survived a collection since binding.
+    /// They are not in `bindings` (the companion holds its block): each one sits in `young`
+    /// until its first weak sweep, then here, its head's `link` being its index in the list
+    /// it is on (`mirror::unbind` removes it).
+    pub(crate) natives: Vec<ptr::NonNull<ffi::PyObject>>,
     /// Recycled C blocks per size class (`mirror::block_alloc`), freed at teardown.
     pub(crate) free_blocks: [Vec<ptr::NonNull<u8>>; mirror::BLOCK_CLASSES],
+    /// Bytes held by `free_blocks` (at most `mirror::BLOCK_CACHE_BYTES`).
+    pub(crate) free_bytes: usize,
+    /// Freed blocks kept poisoned and out of reuse while poisoning is on
+    /// (`mirror::enable_poison`), oldest first; freed at teardown.
+    pub(crate) quarantine: std::collections::VecDeque<ptr::NonNull<mirror::MirrorHead>>,
     /// The collector's view of the C objects: tracked blocks and cyclic garbage (ADR 0051).
     pub(crate) cycles: cycles::CycleState,
     /// C objects whose x2 objects died, released at the next service.
@@ -113,6 +127,13 @@ pub struct CapiState {
     pub(crate) trash: Vec<ptr::NonNull<ffi::PyObject>>,
     /// Nesting depth of [`CallScope`]s of the thread `scopes_owner`.
     pub(crate) depth: u32,
+    /// Advanced by every weak sweep (which empties or rebuilds `young`) and every switch of
+    /// `scopes_owner`: a `call_mark` taken under another epoch says nothing.
+    pub(crate) epoch: u32,
+    /// `epoch << 32 | young.len()` when the innermost [`CallScope`] was entered: the young
+    /// entries at or past that index were bound during its C call
+    /// (`mirror::steal_result`); `u64::MAX` outside every scope.
+    pub(crate) call_mark: u64,
     /// Address of the vm thread state whose depth and drain list are `depth` and `drain`.
     scopes_owner: usize,
     /// The depth and drain list of the other threads that are inside C or have mirrors to
@@ -123,9 +144,18 @@ pub struct CapiState {
     /// Ended C buffer exports (`Box<Py_buffer>` addresses) whose `bf_releasebuffer` and
     /// exporter reference wait for the service (`buffer::drain_releases`).
     pub buffer_releases: Vec<*mut core::ffi::c_void>,
+    /// C buffer views filled from x2 exporters and not released yet: their exports' roots
+    /// are reported to every collection (`buffer::HeldViews`).
+    pub(crate) held_views: buffer::HeldViews,
+    /// Allocations of released view holds, reused by the next `PyObject_GetBuffer`.
+    pub(crate) hold_cache: buffer::HoldCache,
     /// Strong roots reported to the collector: x2 types of static C types, companions of
     /// statically allocated C instances, module-level objects C keeps for the process.
     pub roots: Vec<Value>,
+    /// The x2 values of C-only cyclic garbage an explicit collection kept under
+    /// `gc.DEBUG_SAVEALL` (`cycles::clear_garbage`), rooted until `gc` takes them
+    /// ([`take_saved_garbage`]).
+    pub(crate) saved_garbage: Vec<Value>,
     /// Kind operations registered by the owning areas.
     pub(crate) kind_ops: [Option<&'static KindOps>; MirrorKind::COUNT],
     /// The types area's state (type watchers).
@@ -150,21 +180,30 @@ pub struct CapiState {
 impl CapiState {
     fn new() -> Self {
         Self {
-            bindings: AddrMap::default(),
+            bindings: mirror::BindingMap::default(),
+            lookup_cache: [(0, ptr::null_mut()); mirror::LOOKUP_CACHE],
             static_instances: AddrMap::default(),
             young: Vec::new(),
+            natives: Vec::new(),
             free_blocks: [const { Vec::new() }; mirror::BLOCK_CLASSES],
+            free_bytes: 0,
+            quarantine: std::collections::VecDeque::new(),
             cycles: cycles::CycleState::default(),
             release: Vec::new(),
             drain: Vec::new(),
             depth: 0,
+            epoch: 0,
+            call_mark: u64::MAX,
             scopes_owner: 0,
             dealloc_depth: 0,
             trash: Vec::new(),
             parked_scopes: AddrMap::default(),
             servicing: false,
             buffer_releases: Vec::new(),
+            held_views: buffer::HeldViews::default(),
+            hold_cache: buffer::HoldCache::default(),
             roots: Vec::new(),
+            saved_garbage: Vec::new(),
             kind_ops: [None; MirrorKind::COUNT],
             type_to_c: None,
             native_size: None,
@@ -187,6 +226,9 @@ pub fn init(vm: &mut VmThread) -> PyResult<()> {
         return Ok(());
     }
     cobject::register(&mut vm.rt);
+    if vm.config().gc_verify || cfg!(debug_assertions) {
+        mirror::enable_poison();
+    }
     let state = Box::into_raw(Box::new(CapiState::new()));
     let first = binding::create(vm, state);
     vm.rt.set_capi_hooks(&gc_hooks::HOOKS, state.cast());
@@ -257,7 +299,24 @@ fn teardown(vm: &mut VmThread) {
             // SAFETY: recycled blocks came from the system allocator and are unused.
             unsafe { libc::free(block.as_ptr().cast()) };
         }
+        for head in &state.quarantine {
+            // SAFETY: quarantined blocks came from the system allocator and are unused.
+            unsafe { libc::free(head.as_ptr().cast()) };
+        }
     }
+}
+
+/// The x2 values of the C-only cyclic garbage kept under `gc.DEBUG_SAVEALL`, for `gc.garbage`.
+///
+/// They are what the explicit collections of the interpreter whose runtime is `rt` kept since
+/// the last call (C-only blocks get their companions); empty when the C API is not bound to
+/// it. From now on the caller roots them.
+pub fn take_saved_garbage(rt: &Rt) -> Vec<Value> {
+    if !is_bound(rt) {
+        return Vec::new();
+    }
+    // SAFETY: bound to this interpreter, whose GIL the caller holds.
+    core::mem::take(&mut unsafe { state() }.saved_garbage)
 }
 
 /// The child side of `fork()` after the interpreter replaced its GIL: the bound interpreters'
@@ -401,8 +460,17 @@ pub fn binding_count() -> usize {
     if state.is_null() {
         return 0;
     }
-    // SAFETY: the state lives from `init` to teardown; only the map's length is read.
-    unsafe { (*state).bindings.len() }
+    // SAFETY: the state lives from `init` to teardown; listed objects are bound headed
+    // objects. Extension blocks are on `natives` or `young`, not in `bindings`.
+    unsafe {
+        let state = &*state;
+        let young_natives = state
+            .young
+            .iter()
+            .filter(|op| Gc::<CObject>::downcast((*mirror::head(op.as_ptr())).value).is_some())
+            .count();
+        state.bindings.len() + state.natives.len() + young_natives
+    }
 }
 
 /// The runtime of the C API interpreter, for exported functions.
@@ -488,10 +556,13 @@ pub(crate) fn sync_scopes(state: &mut CapiState, rt: &mut Rt) {
 /// Parks the live depth and drain list under their thread and installs `running`'s.
 #[cold]
 fn switch_scopes(state: &mut CapiState, running: usize) {
+    state.epoch = state.epoch.wrapping_add(1);
     let depth = core::mem::take(&mut state.depth);
     let drain = core::mem::take(&mut state.drain);
     if depth != 0 || !drain.is_empty() {
-        state.parked_scopes.insert(state.scopes_owner, (depth, drain));
+        state
+            .parked_scopes
+            .insert(state.scopes_owner, (depth, drain));
     }
     let (depth, drain) = state.parked_scopes.remove(&running).unwrap_or_default();
     state.depth = depth;
@@ -548,6 +619,8 @@ fn thread_exit(vm: &mut VmThread) {
 #[must_use = "a scope covers the C call made while it is alive"]
 pub struct CallScope {
     previous: *mut Rt,
+    /// The enclosing scope's `CapiState::call_mark`, restored on exit.
+    mark: u64,
 }
 
 impl CallScope {
@@ -573,7 +646,9 @@ impl CallScope {
         let state = unsafe { state() };
         sync_scopes(state, rt);
         state.depth += 1;
-        Self { previous }
+        let mark = state.call_mark;
+        state.call_mark = (u64::from(state.epoch) << 32) | state.young.len() as u64;
+        Self { previous, mark }
     }
 }
 
@@ -593,6 +668,7 @@ impl Drop for CallScope {
         // SAFETY: as above.
         let state = unsafe { state() };
         state.depth -= 1;
+        state.call_mark = self.mark;
         RT.store(self.previous, Ordering::Relaxed);
     }
 }

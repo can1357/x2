@@ -412,6 +412,29 @@ pub unsafe fn sync(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()>
     attrs::generic_setattr(rt, value, hash_key, Some(unset))
 }
 
+/// Visits the reference a datetime or time mirror owns (`tzinfo`), for the C API's cycle
+/// detection (`cycles::owned`).
+///
+/// # Safety
+/// `op` is a `DateTime` mirror.
+pub unsafe fn visit_owned(op: *mut PyObject, f: &mut dyn FnMut(*mut PyObject)) {
+    // SAFETY: the category byte was written by `datetime_init` (0 when it filled nothing).
+    let kind = unsafe { op.cast::<u8>().add(CATEGORY_OFFSET).read() };
+    // SAFETY: the struct matches the category; the field is null or an owned reference.
+    let tzinfo = unsafe {
+        if kind == Category::DateTime as u8 {
+            (*op.cast::<DateTimeObject>()).tzinfo
+        } else if kind == Category::Time as u8 {
+            (*op.cast::<TimeObject>()).tzinfo
+        } else {
+            return;
+        }
+    };
+    if !tzinfo.is_null() {
+        f(tzinfo);
+    }
+}
+
 /// Releases the `tzinfo` reference of a datetime or time mirror.
 ///
 /// # Safety
@@ -457,11 +480,7 @@ pub fn init(rt: &mut Rt) {
     unsafe {
         mirror::register_kind(MirrorKind::DateTime, &DATETIME_OPS);
         // The table and the kept type are per interpreter (ADR 0113).
-        crate::binding::region(
-            (&raw mut CAPI).cast(),
-            size_of::<PyDateTime_CAPI>(),
-            false,
-        );
+        crate::binding::region((&raw mut CAPI).cast(), size_of::<PyDateTime_CAPI>(), false);
         crate::binding::region(
             (&raw mut TIMEZONE).cast(),
             size_of::<*mut PyObject>(),

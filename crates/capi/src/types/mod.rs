@@ -109,6 +109,13 @@ pub(crate) struct TypeRecord {
     /// A mirror of a Python class standing in for a CPython static type
     /// (`mirror::present_as_static`): no `Py_TPFLAGS_HEAPTYPE`, module-qualified `tp_name`.
     pub(crate) static_face: bool,
+    /// The kind and `NATIVE` flag of a C-primary instance (`alloc::c_primary_shape`), valid
+    /// while the x2 type's version is the first field.
+    pub(crate) shape: Option<(u32, MirrorKind, bool)>,
+    /// The class whose `tp_new` a `__new__` builtin calls for this type
+    /// (`slots_fwd::new_owner`): the builtin's definition address, the x2 type's version it
+    /// was found at, and that class (on this type's MRO, so alive while the version holds).
+    pub(crate) new_owner: Option<(usize, u32, ptr::NonNull<abi::GcHeader>)>,
 }
 
 /// The record of a bound type object, if it has one.
@@ -147,6 +154,8 @@ pub(crate) unsafe fn attach_record<'a>(
         name: None,
         doc: None,
         static_face: false,
+        shape: None,
+        new_owner: None,
     }));
     // SAFETY: valid type object; the record was just leaked for it.
     unsafe {
@@ -241,6 +250,10 @@ pub(crate) fn init_late(rt: &mut Rt) -> PyResult<()> {
 /// # Safety
 /// After [`crate::init`], on the interpreter thread.
 pub(crate) unsafe fn type_to_c(rt: &mut Rt, ty: Gc<Type>) -> PyResult<*mut PyTypeObject> {
+    if let Some(builtin) = ty.builtin.get() {
+        // `builtin::bind_all` bound every builtin to its static, whose record never refreshes.
+        return Ok(builtin::static_type(builtin));
+    }
     let value = ty.value(rt);
     // SAFETY: after init.
     if let Some(op) = unsafe { crate::mirror::lookup(value) } {
@@ -277,8 +290,13 @@ pub(crate) unsafe fn native_size(tp: *mut PyTypeObject) -> usize {
     while !current.is_null() {
         // SAFETY: valid type objects along the base chain.
         unsafe {
-            if is_c_defined(current) {
-                return usize::try_from((*current).tp_basicsize).unwrap_or(0);
+            match record(current).map(|record| record.origin) {
+                Some(Origin::CStatic | Origin::CHeap) | None => {
+                    return usize::try_from((*current).tp_basicsize).unwrap_or(0);
+                }
+                // A builtin's bases are builtins.
+                Some(Origin::Builtin) => return 0,
+                Some(Origin::Adopted | Origin::Mirror) => {}
             }
             current = (*current).tp_base;
         }

@@ -110,7 +110,7 @@ pub unsafe fn foreign_slot(def: &MethodDef) -> Option<&'static ForeignSlot> {
 ///
 /// # Safety
 /// `def` was made by [`wrapper_def`] or [`new_def`].
-unsafe fn own_slot(def: &MethodDef) -> &'static ForeignSlot {
+const unsafe fn own_slot(def: &MethodDef) -> &'static ForeignSlot {
     // SAFETY: those definitions carry the address of their leaked `ForeignSlot` (caller
     // contract), which lives for the process.
     unsafe { &*ptr::with_exposed_provenance::<ForeignSlot>(def.data) }
@@ -392,6 +392,20 @@ impl Owned {
             None => Ok(Self(null_mut())),
         }
     }
+
+    /// Releases the reference to the mirror of a temporary of the call (an argument tuple or
+    /// keyword dict the trampoline made), freeing it when C kept none
+    /// (`mirror::release_temporary`).
+    ///
+    /// # Safety
+    /// Inside the call's scope; the guarded object is the mirror of such a temporary (or null).
+    unsafe fn release_temporary(self, rt: &mut Rt) {
+        let op = core::mem::ManuallyDrop::new(self).0;
+        if !op.is_null() {
+            // SAFETY: caller contract; the guard's reference passes to the release.
+            unsafe { mirror::release_temporary(rt, op) };
+        }
+    }
 }
 
 impl Drop for Owned {
@@ -410,8 +424,9 @@ unsafe fn raw_object(rt: &mut Rt, op: *mut PyObject) -> Raw {
     if op.is_null() {
         return Err(());
     }
-    // SAFETY: a new reference returned by C (caller contract).
-    unsafe { mirror::steal(rt, op) }.map_err(drop)
+    // SAFETY: a new reference returned by C (caller contract), converted inside the call's
+    // scope.
+    unsafe { mirror::steal_result(rt, op) }.map_err(drop)
 }
 
 /// `_Py_CheckFunctionResult` for a call of the callable `describe` names: an error return
@@ -807,13 +822,20 @@ unsafe fn call_wrapped(
                 let s = Owned::new(rt, self_)?;
                 let a = Owned::new(rt, positional)?;
                 let k = Owned::new_or_null(rt, kwargs)?;
-                if kind == WrapperKind::Call {
+                let result = if kind == WrapperKind::Call {
                     let result = cast::<TernaryFn>(func)(s.0, a.0, k.0);
-                    Ok(raw_object(rt, result))
+                    raw_object(rt, result)
                 } else {
                     let status = cast::<ObjObjArgFn>(func)(s.0, a.0, k.0);
-                    Ok(none_unless_error(status < 0))
+                    none_unless_error(status < 0)
+                };
+                // The argument tuple (unless the shared empty one) and the keyword dict are
+                // the call's own.
+                if positional != rt.consts.empty_tuple {
+                    a.release_temporary(rt);
                 }
+                k.release_temporary(rt);
+                Ok(result)
             }
         }
         WrapperKind::SetAttr | WrapperKind::DelAttr => {
@@ -1056,9 +1078,14 @@ fn tp_new_body(
     let subtype_c = unsafe { super::type_to_c(rt, subtype) }?;
     // CPython's tp_new_wrapper calls `type->tp_new` of the class holding the builtin as read
     // now: C code may assign `tp_new` after PyType_Ready (numpy's string DTypes).
-    let owner = new_owner(rt, subtype, def);
-    // SAFETY: after init.
-    let owner_c = unsafe { super::type_to_c(rt, owner) }?;
+    // SAFETY: `subtype_c` is the C type of `subtype`.
+    let owner = unsafe { cached_new_owner(rt, subtype, subtype_c, def) };
+    let owner_c = if owner == subtype {
+        subtype_c
+    } else {
+        // SAFETY: after init.
+        unsafe { super::type_to_c(rt, owner) }?
+    };
     // SAFETY: a valid type object.
     let current = unsafe { (*owner_c).tp_new };
     let (positional, kwargs) = pack_call(rt, args, kwnames)?;
@@ -1071,7 +1098,14 @@ fn tp_new_body(
             let k = Owned::new_or_null(rt, kwargs)?;
             let func = current.unwrap_or_else(|| cast::<NewFn>(slot.func));
             let result = func(subtype_c, a.0, k.0);
-            raw_object(rt, result)
+            let raw = raw_object(rt, result);
+            // The argument tuple (unless the shared empty one) and the keyword dict are the
+            // call's own.
+            if positional != rt.consts.empty_tuple {
+                a.release_temporary(rt);
+            }
+            k.release_temporary(rt);
+            raw
         }
     };
     let describe = move |rt: &mut Rt| {
@@ -1082,6 +1116,41 @@ fn tp_new_body(
         format!("<built-in method __new__ of type object at {address:#x}>")
     };
     check_result(rt, raw, &describe)
+}
+
+/// [`new_owner`] through `subtype`'s record, which keeps the answer for one definition while
+/// the x2 type's version holds (any change to its namespace, bases or MRO, or a base's, bumps
+/// it).
+///
+/// # Safety
+/// After init; `subtype_c` is the C type of `subtype`.
+unsafe fn cached_new_owner(
+    rt: &mut Rt,
+    subtype: Gc<Type>,
+    subtype_c: *mut PyTypeObject,
+    def: &'static MethodDef,
+) -> Gc<Type> {
+    let version = subtype.version.get();
+    let key = ptr::from_ref(def).addr();
+    if version != 0
+        // SAFETY: a valid type object (caller contract); the reference ends in this statement.
+        && let Some(record) = unsafe { super::record(subtype_c) }
+        && let Some((found, filled, owner)) = record.new_owner
+        && found == key
+        && filled == version
+    {
+        // SAFETY: the class was on `subtype`'s MRO at this version, so it is alive.
+        return unsafe { Gc::from_header(owner) };
+    }
+    let owner = new_owner(rt, subtype, def);
+    if version != 0
+        && subtype.version.get() == version
+        // SAFETY: as above.
+        && let Some(record) = unsafe { super::record(subtype_c) }
+    {
+        record.new_owner = Some((key, version, owner.header_ptr()));
+    }
+    owner
 }
 
 /// The class of `subtype`'s MRO whose own `__new__` is `def`.

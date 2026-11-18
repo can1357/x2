@@ -20,15 +20,20 @@ tests are skipped and reported as such; their results are reported on a separate
 
 Stable-ABI tests live in capi/tests/abi3/: <name>.c (which defines Py_LIMITED_API itself) plus
 run_<name>.py.  Each module is compiled once, against the oracle's own headers, to
-target/capi-tests/abi3/<name>.abi3.so, and both interpreters load that same binary (ADR 0078).
+target/capi-tests/abi3/<name>.abi3.so (<name>.abi3t.so when it defines Py_TARGET_ABI3T), and both
+interpreters load that same binary (ADRs 0078, 0123).
 A script whose header lines include `# x2-only: <reason>` checks behaviour CPython does not
 share: it runs under x2 only and must exit with status 0 (skipped with --oracle-only).
 
 Usage:
-  test.py [NAME ...] [--x2 PATH] [--gc-stress] [--driver match|threaded] [--keep-going]
+  test.py [NAME ...] [--x2 PATH] [--mode interp|baseline|jit|tiers|default] [--gc-stress]
+          [--driver match|threaded] [--keep-going]
   test.py --oracle-only [NAME ...]   build against the oracle's headers and run under the oracle
                                      only (validates new tests without x2)
   test.py --build-only [NAME ...]    compile both variants, run nothing
+
+--mode names x2's execution tiers as in corpus/tools/run.py: interp (the default:
+--jit=off --baseline=off), baseline, jit, tiers, or default (x2's own defaults, both on).
 """
 
 import argparse
@@ -43,6 +48,9 @@ import sysconfig
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "corpus" / "tools"))
+from run import MODES  # noqa: E402  (the tier flags of each execution mode)
+
 TESTS = ROOT / "capi" / "tests"
 INCLUDE = ROOT / "capi" / "include"
 OUT = ROOT / "target" / "capi-tests"
@@ -118,6 +126,7 @@ def describe(result):
 
 ABI3_TESTS = TESTS / "abi3"
 ABI3_SUFFIX = ".abi3.so"
+ABI3T_SUFFIX = ".abi3t.so"
 
 CYTHON_TESTS = TESTS / "cython"
 CYTHON_DEFINES = ["-DCYTHON_LIMITED_API=1", "-DCYTHON_USE_FREELISTS=0"]
@@ -168,6 +177,8 @@ def main():
     parser = argparse.ArgumentParser(description="C API test extensions: x2 against CPython.")
     parser.add_argument("names", nargs="*", help="run scripts by test name (default: all)")
     parser.add_argument("--x2", default=str(ROOT / "target" / "release" / "x2"))
+    parser.add_argument("--mode", choices=tuple(MODES), default="interp",
+                        help="x2's execution tiers (default interp: --jit=off --baseline=off)")
     parser.add_argument("--gc-stress", action="store_true", help="run x2 with --gc-stress")
     parser.add_argument("--gc-verify", action="store_true", help="run x2 with --gc-verify")
     parser.add_argument("--driver", choices=("match", "threaded"))
@@ -252,7 +263,8 @@ def main():
         if not source.is_file():
             failures.append(f"{name}: missing {source.relative_to(ROOT)}")
             continue
-        _, error = compile_module(source, cpython_include, ABI3_SUFFIX, abi3_dir)
+        suffix = ABI3T_SUFFIX if "Py_TARGET_ABI3T" in source.read_text() else ABI3_SUFFIX
+        _, error = compile_module(source, cpython_include, suffix, abi3_dir)
         if error:
             failures.append(f"{name}: build against CPython headers failed\n{error}")
     built = len(sources) + len(cy_sources) + len(abi3_sources)
@@ -262,7 +274,7 @@ def main():
         print(f"capi-test: built {built} modules, {len(failures)} build failures")
         return 1 if failures else 0
 
-    x2_cmd = [args.x2]
+    x2_cmd = [args.x2, *MODES[args.mode]]
     if args.driver:
         x2_cmd.append(f"--driver={args.driver}")
     if args.gc_stress:

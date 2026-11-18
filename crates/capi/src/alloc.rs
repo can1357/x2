@@ -315,7 +315,7 @@ fn constructor_base(ty: Gc<Type>) -> Gc<Type> {
 
 /// CPython 3.15.2's `tp_basicsize` of the builtin struct behind `kind` (when the type bridge
 /// cannot answer).
-const fn builtin_basic_size(kind: MirrorKind) -> isize {
+pub(crate) const fn builtin_basic_size(kind: MirrorKind) -> isize {
     match kind {
         MirrorKind::Long | MirrorKind::Float => 24,
         MirrorKind::Complex | MirrorKind::Tuple => 32,
@@ -345,8 +345,34 @@ unsafe fn base_basic_size(rt: &mut Rt, ty: Gc<Type>, kind: MirrorKind) -> isize 
     builtin_basic_size(kind)
 }
 
-/// The kind and `NATIVE` flag of a C-primary instance of `tp`.
+/// The kind and `NATIVE` flag of a C-primary instance of `tp`, cached in the type's record
+/// for the x2 type's current version.
 unsafe fn c_primary_shape(rt: &mut Rt, tp: *mut PyTypeObject) -> (MirrorKind, bool) {
+    // SAFETY: a valid type object (caller contract).
+    let version = unsafe { mirror::type_of_c(tp) }.map_or(0, |ty| ty.version.get());
+    if version != 0
+        // SAFETY: as above; the record reference ends in this statement.
+        && let Some(record) = unsafe { crate::types::record(tp) }
+        && let Some((filled, kind, native)) = record.shape
+        && filled == version
+    {
+        return (kind, native);
+    }
+    // SAFETY: forwarded caller contract.
+    let shape = unsafe { compute_shape(rt, tp) };
+    if version != 0
+        // SAFETY: as above.
+        && unsafe { mirror::type_of_c(tp) }.is_some_and(|ty| ty.version.get() == version)
+        // SAFETY: as above.
+        && let Some(record) = unsafe { crate::types::record(tp) }
+    {
+        record.shape = Some((version, shape.0, shape.1));
+    }
+    shape
+}
+
+/// [`c_primary_shape`] computed from the type's flags, layout and base chain.
+unsafe fn compute_shape(rt: &mut Rt, tp: *mut PyTypeObject) -> (MirrorKind, bool) {
     // SAFETY: a valid type object (caller contract).
     let Some(ty) = (unsafe { mirror::type_of_c(tp) }) else {
         // SAFETY: as above.
@@ -764,7 +790,8 @@ unsafe fn alloc_no_track(
     }
     // SAFETY: as above.
     if let Some(ty) = unsafe { mirror::type_of_c(tp) } {
-        let kind = kind_for_type(rt, ty);
+        // SAFETY: as above.
+        let (kind, _) = unsafe { c_primary_shape(rt, tp) };
         if !is_c_primary_kind(kind) {
             return x2_instance(rt, ty, kind, nitems);
         }

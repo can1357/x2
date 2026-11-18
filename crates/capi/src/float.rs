@@ -81,7 +81,7 @@ pub unsafe extern "C" fn PyFloat_FromDouble(value: f64) -> *mut PyObject {
     // SAFETY: exported-function contract (interpreter thread, after init).
     let rt = unsafe { crate::rt() };
     // SAFETY: as above.
-    unsafe { mirror::new_ref(rt, Value::from_f64(value)) }
+    unsafe { mirror::ret_fresh(rt, Ok(Value::from_f64(value))) }
 }
 
 /// `PyFloat_AsDouble`: the value of a float (subclass storage included), else `__float__`,

@@ -418,7 +418,7 @@ unsafe fn unbind_failed(rt: &Rt, tp: *mut PyTypeObject, headed: bool) {
         if headed {
             crate::mirror::unbind(tp.cast());
         } else if let Some(ty) = type_of_c(tp) {
-            crate::state().bindings.remove(&ty.value(rt).addr());
+            crate::mirror::bindings_remove(crate::state(), ty.value(rt).addr());
         }
         (*tp).tp_cache = null_mut();
         drop_record(tp);
@@ -554,9 +554,11 @@ unsafe fn ready_steps(rt: &mut Rt, tp: *mut PyTypeObject, headed: bool) -> PyRes
         if headed {
             crate::mirror::bind(rt, tp.cast(), ty_value);
         } else {
-            crate::state()
-                .bindings
-                .insert(ty_value.addr(), NonNull::new_unchecked(tp.cast()));
+            crate::mirror::bindings_insert(
+                crate::state(),
+                ty_value.addr(),
+                NonNull::new_unchecked(tp.cast()),
+            );
             crate::add_root(ty_value);
         }
         // A spec-made type has its record (owning `tp_name`/`tp_doc`) already.

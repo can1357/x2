@@ -1,12 +1,14 @@
 //! The buffer protocol (`pybuffer.h`): C consumers of x2 exporters, x2 consumers of C
 //! exporters, and the `PyBuffer_*` helpers.
 //!
-//! A C consumer of an x2 object gets its `Py_buffer` from a memoryview acquired with the
-//! consumer's flags (the view pins the export and the `Py_buffer` keeps the view alive until
-//! `PyBuffer_Release`). An x2 consumer of a C exporter goes through [`C_BUFFER_PROCS`], whose
-//! export lease queues the C release for the next safe point.
+//! A C consumer of an x2 object gets its `Py_buffer` from an export acquired with the
+//! consumer's flags (`objects::buffer::HeldExport`): the export count stays raised and its
+//! roots are reported to every collection ([`HeldViews`]) until `PyBuffer_Release`, from any
+//! thread holding the GIL, in any order. An x2 consumer of a C exporter goes through
+//! [`C_BUFFER_PROCS`], whose export lease queues the C release for the next safe point.
 
 use core::ffi::{CStr, c_char, c_int, c_void};
+use core::mem::MaybeUninit;
 use core::ptr::{self, null_mut};
 use std::ffi::CString;
 use std::rc::Rc;
@@ -256,13 +258,132 @@ pub(crate) unsafe fn drain_releases(rt: &mut Rt) {
     }
 }
 
-/// What a `Py_buffer` filled from an x2 exporter owns: the pinning memoryview and the C
-/// copies of its format, shape and strides.
-struct Hold {
-    view: *mut PyObject,
-    format: CString,
-    shape: Vec<Py_ssize_t>,
-    strides: Vec<Py_ssize_t>,
+/// Bytes of a format string kept inside its [`Hold`] (NUL included).
+const FORMAT_INLINE: usize = 16;
+
+/// Most recycled [`Hold`] slots kept ([`HoldCache`]).
+const HOLD_CACHE: usize = 64;
+
+/// What a `Py_buffer` filled from an x2 exporter owns (its `internal`): the held export, whose
+/// shape and strides the view points into, and the export's format as a C string. Listed in
+/// [`HeldViews`] while held.
+pub(crate) struct Hold {
+    export: buffer::HeldExport,
+    /// The NUL-terminated format when it fits (the common one- or two-character codes).
+    format: [u8; FORMAT_INLINE],
+    /// The format when it does not fit inline.
+    long_format: Option<CString>,
+    /// Its index in [`HeldViews`].
+    index: usize,
+    /// The bytes it owns outside the heap, counted as external heap memory while held.
+    bytes: usize,
+}
+
+impl Hold {
+    /// A hold of `export` with its format as a C string (`B` for a format holding a NUL).
+    fn new(export: buffer::HeldExport) -> Self {
+        let text = export.parts().format.as_bytes();
+        let mut format = [0; FORMAT_INLINE];
+        let long_format = if text.len() < FORMAT_INLINE && !text.contains(&0) {
+            format[..text.len()].copy_from_slice(text);
+            None
+        } else {
+            Some(CString::new(text).unwrap_or_else(|_| CString::from(c"B")))
+        };
+        let bytes = size_of::<Self>()
+            + export.external_bytes()
+            + long_format
+                .as_ref()
+                .map_or(0, |text| text.as_bytes_with_nul().len());
+        Self {
+            export,
+            format,
+            long_format,
+            index: 0,
+            bytes,
+        }
+    }
+
+    /// The format as a C string.
+    fn format(&self) -> *const c_char {
+        self.long_format
+            .as_deref()
+            .map_or_else(|| self.format.as_ptr().cast(), CStr::as_ptr)
+    }
+}
+
+/// Allocations of released [`Hold`]s kept for the next views (`CapiState::hold_cache`), so a
+/// `PyObject_GetBuffer`/`PyBuffer_Release` pair allocates nothing on the C API's side.
+#[derive(Default)]
+#[expect(
+    clippy::vec_box,
+    reason = "each allocation is handed out by pointer and must not move with the vector"
+)]
+pub(crate) struct HoldCache(Vec<Box<MaybeUninit<Hold>>>);
+
+impl HoldCache {
+    /// A recycled (or new) allocation for a hold.
+    fn slot(&mut self) -> Box<MaybeUninit<Hold>> {
+        self.0
+            .pop()
+            .unwrap_or_else(|| Box::new(MaybeUninit::uninit()))
+    }
+
+    /// Keeps an allocation for the next hold.
+    fn recycle(&mut self, slot: Box<MaybeUninit<Hold>>) {
+        if self.0.len() < HOLD_CACHE {
+            self.0.push(slot);
+        }
+    }
+
+    /// Moves the hold out of an allocation from [`Self::slot`], written and leaked by
+    /// `fill_from_value`, and keeps the allocation.
+    ///
+    /// # Safety
+    /// `hold` is such an allocation's initialised hold and is not used after.
+    unsafe fn take(&mut self, hold: ptr::NonNull<Hold>) -> Hold {
+        // SAFETY: a placed, initialised hold (caller contract), read once.
+        let value = unsafe { hold.as_ptr().read() };
+        // SAFETY: `place` made this pointer with `Box::into_raw`; its contents were moved out
+        // above.
+        let slot = unsafe { Box::from_raw(hold.as_ptr().cast::<MaybeUninit<Hold>>()) };
+        self.recycle(slot);
+        value
+    }
+}
+
+/// The holds of the C buffer views filled from x2 exporters and not released yet
+/// (`CapiState::held_views`, per interpreter). Every collection keeps their exports' roots
+/// alive, whichever thread filled them; a view is released in any order (swap removal).
+#[derive(Default)]
+pub(crate) struct HeldViews(Vec<ptr::NonNull<Hold>>);
+
+impl HeldViews {
+    /// Reports the roots of every held export.
+    pub(crate) fn report(&self, roots: &mut gc::Roots<'_>) {
+        for hold in &self.0 {
+            // SAFETY: listed holds are live: a hold leaves the list before it is freed.
+            roots.values(unsafe { hold.as_ref() }.export.roots());
+        }
+    }
+
+    /// Lists `hold`.
+    fn push(&mut self, mut hold: ptr::NonNull<Hold>) {
+        // SAFETY: a live hold the caller owns.
+        unsafe { hold.as_mut().index = self.0.len() };
+        self.0.push(hold);
+    }
+
+    /// Unlists `hold` (listed).
+    fn remove(&mut self, hold: ptr::NonNull<Hold>) {
+        // SAFETY: a listed hold is live.
+        let index = unsafe { hold.as_ref().index };
+        self.0.swap_remove(index);
+        if let Some(mut moved) = self.0.get(index).copied() {
+            // SAFETY: as above.
+            unsafe { moved.as_mut().index = index };
+        }
+    }
 }
 
 /// Fills `view` from the x2 exporter `value` with the consumer's `flags`; 0 or -1.
@@ -276,69 +397,90 @@ pub(crate) unsafe fn fill_from_value(
     flags: c_int,
 ) -> c_int {
     let result = (|| {
-        let memory =
-            buffer::memoryview_with_flags(rt, value, BufferFlags::from_bits(flags as u32))?;
-        let Some(parts) = buffer::raw_parts(&memory) else {
-            return Err(rt.raise(Exc::SystemError, "the exported memoryview was released"));
-        };
-        let format = CString::new(parts.format).unwrap_or_else(|_| CString::from(c"B"));
-        let shape: Vec<Py_ssize_t> = parts
-            .shape
-            .iter()
-            .map(|&extent| extent as Py_ssize_t)
-            .collect();
-        let strides = parts.strides.to_vec();
-        let (buf, len, readonly, itemsize) = (parts.buf, parts.len, parts.readonly, parts.itemsize);
-        // SAFETY: after init.
-        let pin = unsafe { mirror::try_new_ref(rt, memory) }?;
-        // SAFETY: as above.
-        let obj = match unsafe { mirror::try_new_ref(rt, value) } {
-            Ok(obj) => obj,
+        // SAFETY: after init, on the interpreter thread.
+        let mut slot = unsafe { crate::state() }.hold_cache.slot();
+        let requested = BufferFlags::from_bits(flags as u32);
+        let export = match buffer::HeldExport::acquire(rt, value, requested) {
+            Ok(export) => export,
             Err(raised) => {
-                // SAFETY: our reference.
-                unsafe { refcnt::decref(pin) };
+                // SAFETY: as above.
+                unsafe { crate::state() }.hold_cache.recycle(slot);
                 return Err(raised);
             }
         };
-        let mut hold = Box::new(Hold {
-            view: pin,
-            format,
-            shape,
-            strides,
-        });
+        let bytes = slot.write(Hold::new(export)).bytes;
+        // Leaked here (built in place: the export is large); `end_hold` takes it back.
+        let hold = ptr::NonNull::from(Box::leak(slot)).cast::<Hold>();
+        // SAFETY: as above.
+        let state = unsafe { crate::state() };
+        // Rooted from here on, before anything can collect.
+        state.held_views.push(hold);
+        rt.heap_mut().note_external_alloc(bytes);
+        // SAFETY: after init.
+        let obj = match unsafe { mirror::try_new_ref(rt, value) } {
+            Ok(obj) => obj,
+            Err(raised) => {
+                // SAFETY: the hold made above, listed and not handed out.
+                unsafe { end_hold(rt, hold) };
+                return Err(raised);
+            }
+        };
+        // SAFETY: the hold is live until `release_view` and stays at its address, so the
+        // view's shape and strides may point into its export.
+        let held = unsafe { hold.as_ref() };
+        let parts = held.export.parts();
         // SAFETY: `view` is valid for writes (caller contract); the hold outlives it until
         // `release_view`.
         unsafe {
             view.write(Py_buffer {
-                buf: buf.cast(),
+                buf: parts.buf.cast(),
                 obj,
-                len: len as Py_ssize_t,
-                itemsize: itemsize as Py_ssize_t,
-                readonly: c_int::from(readonly),
-                ndim: hold.shape.len() as c_int,
+                len: parts.len as Py_ssize_t,
+                itemsize: parts.itemsize as Py_ssize_t,
+                readonly: c_int::from(parts.readonly),
+                ndim: parts.shape.len() as c_int,
                 format: if flags & PyBUF_FORMAT != 0 {
-                    hold.format.as_ptr().cast_mut()
+                    held.format().cast_mut()
                 } else {
                     null_mut()
                 },
+                // Extents fit `Py_ssize_t`; C consumers only read the layout arrays.
                 shape: if flags & PyBUF_ND != 0 {
-                    hold.shape.as_mut_ptr()
+                    parts.shape.as_ptr().cast::<Py_ssize_t>().cast_mut()
                 } else {
                     null_mut()
                 },
                 strides: if flags & PyBUF_STRIDES == PyBUF_STRIDES {
-                    hold.strides.as_mut_ptr()
+                    parts.strides.as_ptr().cast_mut()
                 } else {
                     null_mut()
                 },
                 suboffsets: null_mut(),
-                internal: null_mut(),
+                internal: hold.as_ptr().cast(),
             });
-            (*view).internal = Box::into_raw(hold).cast();
         }
         Ok(())
     })();
     ret_int(result)
+}
+
+/// Unlists and frees `hold`, ending its export (a Python exporter's `__release_buffer__`
+/// error is cleared, as `PyBuffer_Release` cannot report it).
+///
+/// # Safety
+/// After `crate::init`; `hold` is a listed hold made by [`fill_from_value`], not used after.
+unsafe fn end_hold(rt: &mut Rt, hold: ptr::NonNull<Hold>) {
+    // SAFETY: after init, on the interpreter thread.
+    let state = unsafe { crate::state() };
+    state.held_views.remove(hold);
+    // SAFETY: placed by `fill_from_value`, unlisted above and not used after.
+    let hold = unsafe { state.hold_cache.take(hold) };
+    rt.heap_mut().note_external_free(hold.bytes);
+    let had_exception = rt.is_pending();
+    hold.export.release(rt);
+    if rt.is_pending() && !had_exception {
+        rt.clear_exception();
+    }
 }
 
 /// Releases a `Py_buffer` filled by [`fill_from_value`].
@@ -352,16 +494,8 @@ pub(crate) unsafe fn release_view(rt: &mut Rt, view: *mut Py_buffer) {
         let hold = (*view).internal.cast::<Hold>();
         (*view).obj = null_mut();
         (*view).internal = null_mut();
-        if !hold.is_null() {
-            let hold = Box::from_raw(hold);
-            if let Ok(memory) = mirror::value(rt, hold.view) {
-                if buffer::release_memoryview(rt, memory).is_err() {
-                    rt.clear_exception();
-                }
-            } else {
-                rt.clear_exception();
-            }
-            refcnt::decref(hold.view);
+        if let Some(hold) = ptr::NonNull::new(hold) {
+            end_hold(rt, hold);
         }
         if !obj.is_null() {
             refcnt::decref(obj);
@@ -855,7 +989,7 @@ pub unsafe extern "C" fn PyObject_CheckReadBuffer(obj: *mut PyObject) -> c_int {
     if unsafe { PyObject_CheckBuffer(obj) } == 0 {
         return 0;
     }
-    let mut view = core::mem::MaybeUninit::<Py_buffer>::zeroed();
+    let mut view = MaybeUninit::<Py_buffer>::zeroed();
     // SAFETY: valid object and a writable view.
     if unsafe { PyObject_GetBuffer(obj, view.as_mut_ptr(), PyBUF_SIMPLE) } == -1 {
         // SAFETY: exported-function contract.
@@ -879,7 +1013,7 @@ unsafe fn as_read_buffer(
         let _raised = crate::object::null_error(unsafe { crate::rt() });
         return -1;
     }
-    let mut view = core::mem::MaybeUninit::<Py_buffer>::zeroed();
+    let mut view = MaybeUninit::<Py_buffer>::zeroed();
     // SAFETY: valid object and a writable view.
     if unsafe { PyObject_GetBuffer(obj, view.as_mut_ptr(), PyBUF_SIMPLE) } != 0 {
         return -1;
@@ -937,7 +1071,7 @@ pub unsafe extern "C" fn PyObject_AsWriteBuffer(
         let _raised = crate::object::null_error(unsafe { crate::rt() });
         return -1;
     }
-    let mut view = core::mem::MaybeUninit::<Py_buffer>::zeroed();
+    let mut view = MaybeUninit::<Py_buffer>::zeroed();
     // SAFETY: valid object and a writable view.
     let exported = unsafe { PyObject_CheckBuffer(obj) } != 0
         // SAFETY: as above.

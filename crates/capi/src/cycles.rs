@@ -25,7 +25,7 @@ use std::collections::HashSet;
 
 use abi::Value;
 use gc::{Roots, TraceMode, Tracer};
-use objects::Rt;
+use objects::{CObject, Gc, Rt};
 
 use crate::ffi::{Py_TPFLAGS_HAVE_GC, PyObject};
 use crate::mirror::{self, AddrMap, MirrorFlags, MirrorKind};
@@ -33,7 +33,7 @@ use crate::{CallScope, CapiState, pins, refcnt};
 
 /// The collector's view of the C objects (`CapiState::cycles`).
 #[derive(Default)]
-pub(crate) struct CycleState {
+pub struct CycleState {
     /// `PyObject_GC_Track`ed headed objects; each head's `track` is its index here.
     tracked: Vec<NonNull<PyObject>>,
     /// True from a major collection's first root report until its weak sweep.
@@ -52,12 +52,12 @@ pub(crate) struct CycleState {
 /// Number of C-only blocks the cyclic garbage of the collections since the last call held
 /// (`gc.collect()` adds them to the census of x2 objects, as CPython counts every unreachable
 /// object).
-pub(crate) fn take_found(state: &mut CapiState) -> usize {
+pub fn take_found(state: &mut CapiState) -> usize {
     core::mem::take(&mut state.cycles.found)
 }
 
 /// Whether the C API service has cycle work: C-only blocks to count or garbage to clear.
-pub(crate) fn has_work(state: &CapiState) -> bool {
+pub const fn has_work(state: &CapiState) -> bool {
     state.cycles.found != 0 || !state.cycles.garbage.is_empty()
 }
 
@@ -65,7 +65,7 @@ pub(crate) fn has_work(state: &CapiState) -> bool {
 ///
 /// # Safety
 /// After init; `op` is a valid headed object that is not tracked.
-pub(crate) unsafe fn track(op: *mut PyObject) {
+pub unsafe fn track(op: *mut PyObject) {
     // SAFETY: caller contract.
     unsafe {
         let tracked = &mut crate::state().cycles.tracked;
@@ -80,7 +80,7 @@ pub(crate) unsafe fn track(op: *mut PyObject) {
 ///
 /// # Safety
 /// After init; `op` is a valid headed object.
-pub(crate) unsafe fn untrack(op: *mut PyObject) {
+pub unsafe fn untrack(op: *mut PyObject) {
     // SAFETY: caller contract.
     unsafe {
         let head = mirror::head(op);
@@ -104,7 +104,7 @@ pub(crate) unsafe fn untrack(op: *mut PyObject) {
 ///
 /// # Safety
 /// After init; `op` is a valid headed object.
-pub(crate) unsafe fn moved(op: *mut PyObject) {
+pub unsafe fn moved(op: *mut PyObject) {
     // SAFETY: caller contract.
     unsafe {
         let head = mirror::head(op);
@@ -159,16 +159,39 @@ unsafe fn owned(op: *mut PyObject, f: &mut dyn FnMut(*mut PyObject)) {
         traverse(op, &mut *f);
         pins::visit(op, &mut *f);
         let head = mirror::head(op);
-        if (*head).kind == MirrorKind::Tuple && (*head).flags & MirrorFlags::BOUND != 0 {
-            let total =
-                usize::try_from((*op.cast::<crate::tuple::PyTupleObject>()).x2_hash).unwrap_or(0);
-            let items = crate::tuple::items(op);
-            for index in 0..total {
-                let item = *items.add(index);
-                if !item.is_null() {
-                    f(item);
+        if (*head).flags & MirrorFlags::BOUND == 0 {
+            return;
+        }
+        let mut visit = |item: *mut PyObject| {
+            if !item.is_null() {
+                f(item);
+            }
+        };
+        match (*head).kind {
+            MirrorKind::Tuple => {
+                let total = usize::try_from((*op.cast::<crate::tuple::PyTupleObject>()).x2_hash)
+                    .unwrap_or(0);
+                let items = crate::tuple::items(op);
+                for index in 0..total {
+                    visit(*items.add(index));
                 }
             }
+            MirrorKind::Slice => {
+                let slice = op.cast::<crate::slice::PySliceObject>();
+                visit((*slice).start);
+                visit((*slice).stop);
+                visit((*slice).step);
+            }
+            MirrorKind::CFunction => {
+                let function = op.cast::<crate::ffi::PyCFunctionObject>();
+                visit((*function).m_self);
+                visit((*function).m_module);
+            }
+            MirrorKind::DateTime => crate::datetime::visit_owned(op, &mut visit),
+            MirrorKind::Descr => crate::descr::visit_owned(op, &mut visit),
+            MirrorKind::Code => crate::eval::visit_owned(op, &mut visit),
+            MirrorKind::Module => crate::module::visit_owned(op, &mut visit),
+            _ => {}
         }
     }
 }
@@ -255,15 +278,43 @@ unsafe fn rescan(stack: &mut Vec<*mut PyObject>, op: *mut PyObject, report: &mut
     }
 }
 
+/// Calls `f` with every bound C object once: the `bindings`, and the extension blocks bound
+/// to their companions, which are only on `natives` and `young`.
+///
+/// # Safety
+/// The lists hold valid headed objects.
+unsafe fn for_each_bound(
+    bindings: &mirror::BindingMap,
+    natives: &[NonNull<PyObject>],
+    young: &[NonNull<PyObject>],
+    mut f: impl FnMut(*mut PyObject),
+) {
+    for op in bindings.values().chain(natives) {
+        f(op.as_ptr());
+    }
+    for op in young {
+        let op = op.as_ptr();
+        // SAFETY: a listed headed object (caller contract).
+        let value = unsafe { (*mirror::head(op)).value };
+        if Gc::<CObject>::downcast(value).is_some() {
+            f(op);
+        }
+    }
+}
+
 /// The major-collection root report of the C objects (see the module docs): trial deletion,
 /// then the objects referenced from outside the C objects as roots, and at the final phase
 /// the re-traversal of the live tracked blocks.
 ///
 /// # Safety
 /// Called by the root report of a major collection (not the verifier's).
-pub(crate) unsafe fn report_major(state: &mut CapiState, roots: &mut Roots<'_>) {
+pub unsafe fn report_major(state: &mut CapiState, roots: &mut Roots<'_>) {
     let CapiState {
-        bindings, cycles, ..
+        bindings,
+        natives,
+        young,
+        cycles,
+        ..
     } = state;
     let final_phase = cycles.marking;
     cycles.marking = true;
@@ -278,12 +329,11 @@ pub(crate) unsafe fn report_major(state: &mut CapiState, roots: &mut Roots<'_>) 
     // `tp_traverse`, which only reports references.
     unsafe {
         let c_only = |op: *mut PyObject| (*mirror::head(op)).flags & MirrorFlags::BOUND == 0;
-        for &op in bindings.values() {
-            let op = op.as_ptr();
-            if mirror::has_head(op) && refcnt::count(op) > 0 {
-                refs.insert(op.addr(), i64::from(refcnt::count(op)));
+        for_each_bound(bindings, natives, young, |op| {
+            if mirror::has_head(op) && mirror::c_count(op) > 0 {
+                refs.insert(op.addr(), i64::from(mirror::c_count(op)));
             }
-        }
+        });
         for &op in tracked.iter() {
             let op = op.as_ptr();
             if c_only(op) && refcnt::count(op) > 0 {
@@ -295,12 +345,11 @@ pub(crate) unsafe fn report_major(state: &mut CapiState, roots: &mut Roots<'_>) 
                 *remaining -= 1;
             }
         };
-        for &op in bindings.values() {
-            let op = op.as_ptr();
+        for_each_bound(bindings, natives, young, |op| {
             if mirror::has_head(op) {
                 owned(op, &mut subtract);
             }
-        }
+        });
         for &op in tracked.iter() {
             if c_only(op.as_ptr()) {
                 owned(op.as_ptr(), &mut subtract);
@@ -347,7 +396,7 @@ pub(crate) unsafe fn report_major(state: &mut CapiState, roots: &mut Roots<'_>) 
 ///
 /// # Safety
 /// `block` is a live C object; called by the collector on the interpreter thread.
-pub(crate) unsafe fn trace_block(block: usize, tracer: &mut Tracer) {
+pub unsafe fn trace_block(block: usize, tracer: &mut Tracer) {
     let op = block as *mut PyObject;
     // SAFETY: a live C object (caller contract); the C API is bound while the hook is set.
     unsafe {
@@ -395,7 +444,7 @@ pub(crate) unsafe fn trace_block(block: usize, tracer: &mut Tracer) {
 ///
 /// # Safety
 /// `op` is a valid headed object.
-pub(crate) unsafe fn hold_garbage(state: &mut CapiState, op: *mut PyObject) {
+pub unsafe fn hold_garbage(state: &mut CapiState, op: *mut PyObject) {
     // SAFETY: caller contract.
     unsafe {
         // A tracked block is held once: [`sweep_major`] skips it (and clears the mark).
@@ -414,7 +463,7 @@ pub(crate) unsafe fn hold_garbage(state: &mut CapiState, op: *mut PyObject) {
 ///
 /// # Safety
 /// Called once by the weak sweep of a major collection, after the bindings were swept.
-pub(crate) unsafe fn sweep_major(state: &mut CapiState) -> bool {
+pub unsafe fn sweep_major(state: &mut CapiState) -> bool {
     let cycles = &mut state.cycles;
     let final_phase = cycles.marking;
     cycles.marking = false;
@@ -452,11 +501,30 @@ pub(crate) unsafe fn sweep_major(state: &mut CapiState) -> bool {
 /// whose counts reach zero are deallocated. A finalizer may resurrect objects, so a pass that
 /// ran one only releases the holds and leaves the rest to the next collection. Returns whether
 /// there was garbage.
-pub(crate) fn clear_garbage(rt: &mut Rt) -> bool {
+///
+/// Under `gc.DEBUG_SAVEALL` (an explicit collection that keeps its cyclic garbage) nothing is
+/// cleared: each object gets its x2 value (a C-only block its companion) for `gc.garbage`
+/// ([`crate::take_saved_garbage`]), as CPython saves every unreachable object.
+pub fn clear_garbage(rt: &mut Rt) -> bool {
     // SAFETY: after init, on the interpreter thread; the reference ends with the statement.
     let garbage = core::mem::take(&mut unsafe { crate::state() }.cycles.garbage);
     if garbage.is_empty() {
         return false;
+    }
+    if rt.heap().saves_cyclic_garbage() {
+        for op in garbage {
+            // SAFETY: a held object; binding it makes its companion, rooted as saved garbage
+            // before anything else allocates.
+            match unsafe { mirror::value(rt, op.as_ptr()) } {
+                // SAFETY: after init, on the interpreter thread.
+                Ok(value) => unsafe { crate::state() }.saved_garbage.push(value),
+                Err(_) => rt.clear_exception(),
+            }
+            // SAFETY: the hold taken by `hold_garbage`; the object is bound now (or stays held
+            // by its cycle).
+            unsafe { refcnt::decref(op.as_ptr()) };
+        }
+        return true;
     }
     {
         let _scope = CallScope::enter(rt);

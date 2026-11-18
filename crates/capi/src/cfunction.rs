@@ -225,6 +225,19 @@ pub(crate) fn method_pointer(rt: &mut Rt, def: &'static MethodDef) -> PyResult<*
 
 /// The C side of `def` when [`method_def`] made it.
 pub(crate) fn c_method_of(def: &'static MethodDef) -> Option<&'static CMethod> {
+    let body = match def.kind {
+        MethodKind::Method(body)
+        | MethodKind::ClassMethod(body)
+        | MethodKind::StaticMethod(body) => Some(body),
+        _ => None,
+    };
+    if let Some(NativeFn::Foreign(f)) = body
+        && ptr::fn_addr_eq(f, call_c_method as objects::ForeignFn)
+    {
+        // SAFETY: `method_def` gives every definition with this body its leaked CMethod as
+        // data (what `call_c_method` reads).
+        return Some(unsafe { &*(def.data as *const CMethod) });
+    }
     with_registry(|registry| registry.by_def.get(&ptr::from_ref(def).addr()).copied())
 }
 
@@ -732,9 +745,13 @@ fn invoke(
         }
     };
     let (scope, raw) = raw;
-    let result = finish(rt, scope, raw, def, cmethod, self_);
-    owned.release();
-    result
+    // The argument tuple and keyword dict are the call's own (the empty tuple is shared).
+    if nargs == 0 {
+        owned.release();
+    } else {
+        owned.release_temporaries(rt);
+    }
+    finish(rt, scope, raw, def, cmethod, self_)
 }
 
 /// Converts the result of a C method call before its scope ends.

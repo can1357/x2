@@ -360,14 +360,20 @@ unsafe fn file_is_terminal(file: *mut libc::FILE) -> bool {
     unsafe { libc::isatty(libc::fileno(file)) != 0 }
 }
 
-/// `PyOS_Readline`: reads a line with `PyOS_ReadlineFunctionPointer` when both streams are
-/// terminals and with `PyOS_StdioReadline` otherwise, without the thread state; returns a
+/// `PyOS_Readline`: reads a line without the thread state.
+///
+/// It reads with `PyOS_ReadlineFunctionPointer` when both streams are terminals and with
+/// `PyOS_StdioReadline` otherwise, and returns a
 /// `PyMem_Malloc` buffer (empty at end of input), or NULL with an exception (re-entry, a
 /// signal handler's exception) or with none (the reader was interrupted).
 ///
 /// # Safety
 /// As for `PyOS_StdioReadline`; on the interpreter thread with a current thread state.
 #[unsafe(no_mangle)]
+#[expect(
+    clippy::used_underscore_items,
+    reason = "`_PyOS_ReadlineTState` is CPython's exported name"
+)]
 pub unsafe extern "C" fn PyOS_Readline(
     sys_stdin: *mut libc::FILE,
     sys_stdout: *mut libc::FILE,
@@ -386,12 +392,11 @@ pub unsafe extern "C" fn PyOS_Readline(
     // valid (caller contract).
     let line = unsafe {
         _PyOS_ReadlineTState = tstate;
-        let reader = match PyOS_ReadlineFunctionPointer {
-            Some(reader) => reader,
-            None => {
-                PyOS_ReadlineFunctionPointer = Some(PyOS_StdioReadline);
-                PyOS_StdioReadline
-            }
+        let reader = if let Some(reader) = PyOS_ReadlineFunctionPointer {
+            reader
+        } else {
+            PyOS_ReadlineFunctionPointer = Some(PyOS_StdioReadline);
+            PyOS_StdioReadline
         };
         if file_is_terminal(sys_stdin) && file_is_terminal(sys_stdout) {
             reader(sys_stdin, sys_stdout, prompt)
@@ -435,8 +440,9 @@ pub fn line_editor_installed() -> bool {
     reader.is_some_and(|reader| !ptr::fn_addr_eq(reader, PyOS_StdioReadline as ReadlineFn))
 }
 
-/// Reads a line of terminal input as CPython's `input()` and interactive loop do: one
-/// [`PyOS_Readline`] call over the C library's `stdin` and `stdout` showing `prompt`. The
+/// Reads a line of terminal input as CPython's `input()` and interactive loop do.
+///
+/// It makes one [`PyOS_Readline`] call over the C library's `stdin` and `stdout` showing `prompt`. The
 /// bytes keep their line terminator and are empty at end of input; an interrupted read raises
 /// the pending signal handler's exception, or `KeyboardInterrupt`.
 ///

@@ -23,7 +23,7 @@ use crate::mirror::AddrMap;
 use crate::runtime::RuntimeState;
 
 /// One interpreter's binding of the C API.
-pub(crate) struct Binding {
+pub struct Binding {
     /// Unique in the process, never reused (the key of its `GilShared` values).
     pub(crate) id: u64,
     /// The interpreter.
@@ -87,7 +87,7 @@ fn registry() -> MutexGuard<'static, Registry> {
 }
 
 /// The active binding, or null.
-pub(crate) fn active() -> *mut Binding {
+pub fn active() -> *mut Binding {
     ACTIVE.load(Ordering::Acquire)
 }
 
@@ -96,7 +96,7 @@ pub(crate) fn active() -> *mut Binding {
 /// binding that makes it joins the GIL of the one bound before (the only one) and then its
 /// own; later bindings join their own. A process that binds one interpreter never has the
 /// lock. Returns whether it is the first binding of the process.
-pub(crate) fn create(vm: &mut VmThread, state: *mut CapiState) -> bool {
+pub fn create(vm: &mut VmThread, state: *mut CapiState) -> bool {
     let main = vm::interpreters::is_main(vm);
     let vm_ptr = ptr::from_mut(vm);
     let me = vm.threads().active();
@@ -186,14 +186,14 @@ unsafe fn switch(from: *mut Binding, to: *mut Binding) {
                 if saved.len() <= index {
                     saved.resize_with(index + 1, || None);
                 }
-                let copy = saved[index]
-                    .get_or_insert_with(|| vec![0; len].into_boxed_slice());
+                let copy = saved[index].get_or_insert_with(|| vec![0; len].into_boxed_slice());
                 ptr::copy_nonoverlapping(place, copy.as_mut_ptr(), len);
             }
             let source = if to.is_null() {
                 &region.pristine
             } else {
-                (&(*to).saved)
+                let saved = &(*to).saved;
+                saved
                     .get(index)
                     .and_then(Option::as_ref)
                     .unwrap_or(&region.pristine)
@@ -226,7 +226,7 @@ fn publish(to: *mut Binding) {
 /// # Safety
 /// `addr` is statically allocated memory of `len` bytes, written only by the holder of the
 /// C API lock.
-pub(crate) unsafe fn region(addr: *mut u8, len: usize, is_type: bool) {
+pub unsafe fn region(addr: *mut u8, len: usize, is_type: bool) {
     let mut registry = registry();
     let key = addr.expose_provenance();
     if registry.index.contains_key(&key) {
@@ -247,13 +247,13 @@ pub(crate) unsafe fn region(addr: *mut u8, len: usize, is_type: bool) {
 ///
 /// # Safety
 /// `tp` is a statically allocated type object.
-pub(crate) unsafe fn static_type(tp: *mut PyTypeObject) {
+pub unsafe fn static_type(tp: *mut PyTypeObject) {
     // SAFETY: forwarded caller contract.
     unsafe { region(tp.cast(), size_of::<PyTypeObject>(), true) };
 }
 
 /// Records the runtime area's state of the active binding (null at its teardown).
-pub(crate) fn set_runtime(runtime: *mut RuntimeState) {
+pub fn set_runtime(runtime: *mut RuntimeState) {
     let binding = active();
     if !binding.is_null() {
         // The registry orders this write with the readers of other threads.
@@ -264,14 +264,14 @@ pub(crate) fn set_runtime(runtime: *mut RuntimeState) {
 }
 
 /// The number of live bindings.
-pub(crate) fn count() -> usize {
+pub fn count() -> usize {
     registry().bindings.len()
 }
 
 /// The runtime states of the live bindings in CPython's interpreter list order
 /// (`PyInterpreterState_Head`/`Next`): the newest subinterpreter first, the main interpreter
 /// last.
-pub(crate) fn runtimes() -> Vec<*mut RuntimeState> {
+pub fn runtimes() -> Vec<*mut RuntimeState> {
     let registry = registry();
     let mut ordered: Vec<*mut Binding> = registry.bindings.iter().rev().copied().collect();
     // SAFETY: registered bindings are live.
@@ -285,7 +285,7 @@ pub(crate) fn runtimes() -> Vec<*mut RuntimeState> {
 }
 
 /// The runtime state of the binding `id`, if it is live and has one.
-pub(crate) fn runtime_of(id: u64) -> Option<*mut RuntimeState> {
+pub fn runtime_of(id: u64) -> Option<*mut RuntimeState> {
     registry()
         .bindings
         .iter()
@@ -300,7 +300,7 @@ pub(crate) fn runtime_of(id: u64) -> Option<*mut RuntimeState> {
 /// API lock held): a subinterpreter's static type records are dropped and the pristine
 /// contents put back (a main interpreter's are left in place, as at CPython's exit); the
 /// binding leaves the registry and the lock.
-pub(crate) fn destroy(vm: &VmThread) {
+pub fn destroy(vm: &VmThread) {
     let binding = active();
     if binding.is_null() {
         return;
@@ -336,7 +336,7 @@ pub(crate) fn destroy(vm: &VmThread) {
 /// the C API lock exists, a thread that vanished may have held its mutex, so the bound
 /// interpreters' GILs join a fresh lock, held by the forking thread when `vm` is bound (it held
 /// the old one then, and its binding is the active one) and free otherwise.
-pub(crate) fn after_fork_child(vm: &VmThread) {
+pub fn after_fork_child(vm: &VmThread) {
     let me = vm.threads().active();
     let vm_ptr = ptr::from_ref(vm).cast_mut();
     let mut registry = registry();

@@ -9,10 +9,12 @@
 //! Policy (`docs/adr/0056-capi-extension-abi.md`, `docs/adr/0078-capi-stable-abi-binaries.md`):
 //! files ending in [`EXT_SUFFIX`] (`.x2-315-<multiarch>.so`, compiled against `capi/include`)
 //! and stable-ABI files (`.abi3-<multiarch>.so`, `.abi3.so`, compiled against any CPython 3
-//! headers with `Py_LIMITED_API`) are loaded, in CPython's order. A stable-ABI module whose
-//! `Py_mod_abi` slot does not declare the stable ABI is refused when its module is created.
-//! CPython's version-specific binaries (`.cpython-315-*.so`) and free-threaded stable-ABI files
-//! (`.abi3t*.so`) are refused before `dlopen` with an `ImportError` naming their ABI tag; the
+//! headers with `Py_LIMITED_API`; `.abi3t-<multiarch>.so`, `.abi3t.so`, compiled with
+//! `Py_TARGET_ABI3T` against an opaque `PyObject`, ADR 0123) are loaded, in CPython's order. A
+//! stable-ABI module whose `Py_mod_abi` slot does not declare the stable ABI is refused when its
+//! module is created. CPython's version-specific binaries (`.cpython-315-*.so`, and
+//! `.cpython-315t-*.so` of its free-threaded build) are refused before `dlopen` with an
+//! `ImportError` naming their ABI tag; the
 //! import system finds them through [`foreign_extension_suffixes`] after the source loaders, so
 //! a pure-Python module of the same name wins. Hooks are looked up as in CPython 3.15: PEP 793
 //! `PyModExport_<name>` first, then `PyInit_<name>` (`PyModExportU_`/`PyInitU_` with punycode
@@ -64,55 +66,89 @@ pub const EXT_SUFFIX: &str = ".x2-315-x86_64-linux-gnu.so";
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub const EXT_SUFFIX: &str = ".x2-315-aarch64-linux-gnu.so";
 
-/// The suffixes of stable-ABI (`abi3`) files, platform-tagged first, as CPython orders them
-/// (`.abi3-<SOABI_PLATFORM>.so`, `.abi3.so`; ADR 0078).
+/// The suffixes of stable-ABI files, platform-tagged first, as CPython orders them.
+///
+/// First `abi3` (`.abi3-<SOABI_PLATFORM>.so`, `.abi3.so`; ADR 0078), then the free-threading-agnostic
+/// `abi3t` (`.abi3t-<SOABI_PLATFORM>.so`, `.abi3t.so`; PEP 803, ADR 0123), which CPython's
+/// default (GIL) build loads too.
 #[cfg(target_os = "macos")]
-pub const STABLE_SUFFIXES: &[&str] = &[".abi3-darwin.so", ".abi3.so"];
-/// The suffixes of stable-ABI (`abi3`) files, platform-tagged first, as CPython orders them
-/// (`.abi3-<SOABI_PLATFORM>.so`, `.abi3.so`; ADR 0078).
+pub const STABLE_SUFFIXES: &[&str] = &[
+    ".abi3-darwin.so",
+    ".abi3.so",
+    ".abi3t-darwin.so",
+    ".abi3t.so",
+];
+/// The suffixes of stable-ABI files, platform-tagged first, as CPython orders them.
+///
+/// First `abi3` (`.abi3-<SOABI_PLATFORM>.so`, `.abi3.so`; ADR 0078), then the free-threading-agnostic
+/// `abi3t` (`.abi3t-<SOABI_PLATFORM>.so`, `.abi3t.so`; PEP 803, ADR 0123), which CPython's
+/// default (GIL) build loads too.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub const STABLE_SUFFIXES: &[&str] = &[".abi3-x86_64-linux-gnu.so", ".abi3.so"];
-/// The suffixes of stable-ABI (`abi3`) files, platform-tagged first, as CPython orders them
-/// (`.abi3-<SOABI_PLATFORM>.so`, `.abi3.so`; ADR 0078).
+pub const STABLE_SUFFIXES: &[&str] = &[
+    ".abi3-x86_64-linux-gnu.so",
+    ".abi3.so",
+    ".abi3t-x86_64-linux-gnu.so",
+    ".abi3t.so",
+];
+/// The suffixes of stable-ABI files, platform-tagged first, as CPython orders them.
+///
+/// First `abi3` (`.abi3-<SOABI_PLATFORM>.so`, `.abi3.so`; ADR 0078), then the free-threading-agnostic
+/// `abi3t` (`.abi3t-<SOABI_PLATFORM>.so`, `.abi3t.so`; PEP 803, ADR 0123), which CPython's
+/// default (GIL) build loads too.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub const STABLE_SUFFIXES: &[&str] = &[".abi3-aarch64-linux-gnu.so", ".abi3.so"];
+pub const STABLE_SUFFIXES: &[&str] = &[
+    ".abi3-aarch64-linux-gnu.so",
+    ".abi3.so",
+    ".abi3t-aarch64-linux-gnu.so",
+    ".abi3t.so",
+];
 
 /// `_imp.extension_suffixes()`: the suffixes the import system loads, in CPython's order: the
-/// runtime's own ABI ([`EXT_SUFFIX`]), then the stable ABI ([`STABLE_SUFFIXES`]).
+/// runtime's own ABI ([`EXT_SUFFIX`]), then the stable ABIs ([`STABLE_SUFFIXES`]).
 ///
-/// The free-threaded stable ABI (`.abi3t.so`) and an untagged `.so` (which may have been built
-/// for CPython) are never loaded.
+/// An untagged `.so` (which may have been built for CPython) is never loaded.
 #[cfg(target_os = "macos")]
-pub const EXTENSION_SUFFIXES: &[&str] = &[EXT_SUFFIX, ".abi3-darwin.so", ".abi3.so"];
+pub const EXTENSION_SUFFIXES: &[&str] = &[
+    EXT_SUFFIX,
+    ".abi3-darwin.so",
+    ".abi3.so",
+    ".abi3t-darwin.so",
+    ".abi3t.so",
+];
 /// `_imp.extension_suffixes()`: the suffixes the import system loads, in CPython's order: the
-/// runtime's own ABI ([`EXT_SUFFIX`]), then the stable ABI ([`STABLE_SUFFIXES`]).
+/// runtime's own ABI ([`EXT_SUFFIX`]), then the stable ABIs ([`STABLE_SUFFIXES`]).
 ///
-/// The free-threaded stable ABI (`.abi3t.so`) and an untagged `.so` (which may have been built
-/// for CPython) are never loaded.
+/// An untagged `.so` (which may have been built for CPython) is never loaded.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub const EXTENSION_SUFFIXES: &[&str] = &[EXT_SUFFIX, ".abi3-x86_64-linux-gnu.so", ".abi3.so"];
+pub const EXTENSION_SUFFIXES: &[&str] = &[
+    EXT_SUFFIX,
+    ".abi3-x86_64-linux-gnu.so",
+    ".abi3.so",
+    ".abi3t-x86_64-linux-gnu.so",
+    ".abi3t.so",
+];
 /// `_imp.extension_suffixes()`: the suffixes the import system loads, in CPython's order: the
-/// runtime's own ABI ([`EXT_SUFFIX`]), then the stable ABI ([`STABLE_SUFFIXES`]).
+/// runtime's own ABI ([`EXT_SUFFIX`]), then the stable ABIs ([`STABLE_SUFFIXES`]).
 ///
-/// The free-threaded stable ABI (`.abi3t.so`) and an untagged `.so` (which may have been built
-/// for CPython) are never loaded.
+/// An untagged `.so` (which may have been built for CPython) is never loaded.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub const EXTENSION_SUFFIXES: &[&str] = &[EXT_SUFFIX, ".abi3-aarch64-linux-gnu.so", ".abi3.so"];
+pub const EXTENSION_SUFFIXES: &[&str] = &[
+    EXT_SUFFIX,
+    ".abi3-aarch64-linux-gnu.so",
+    ".abi3.so",
+    ".abi3t-aarch64-linux-gnu.so",
+    ".abi3t.so",
+];
 
-/// Suffixes of binaries x2 refuses: CPython's version-specific ones and the free-threaded
-/// stable ABI's.
+/// Suffixes of binaries x2 refuses: CPython's version-specific ones, for its default and its
+/// free-threaded build.
 ///
 /// The import system matches them after the source loaders, so that importing such a file
 /// raises the refusal.
 #[cfg(target_os = "macos")]
-pub const FOREIGN_SUFFIXES: &[&str] = &[
-    ".cpython-315-darwin.so",
-    ".cpython-315t-darwin.so",
-    ".abi3t-darwin.so",
-    ".abi3t.so",
-];
-/// Suffixes of binaries x2 refuses: CPython's version-specific ones and the free-threaded
-/// stable ABI's.
+pub const FOREIGN_SUFFIXES: &[&str] = &[".cpython-315-darwin.so", ".cpython-315t-darwin.so"];
+/// Suffixes of binaries x2 refuses: CPython's version-specific ones, for its default and its
+/// free-threaded build.
 ///
 /// The import system matches them after the source loaders, so that importing such a file
 /// raises the refusal.
@@ -120,11 +156,9 @@ pub const FOREIGN_SUFFIXES: &[&str] = &[
 pub const FOREIGN_SUFFIXES: &[&str] = &[
     ".cpython-315-x86_64-linux-gnu.so",
     ".cpython-315t-x86_64-linux-gnu.so",
-    ".abi3t-x86_64-linux-gnu.so",
-    ".abi3t.so",
 ];
-/// Suffixes of binaries x2 refuses: CPython's version-specific ones and the free-threaded
-/// stable ABI's.
+/// Suffixes of binaries x2 refuses: CPython's version-specific ones, for its default and its
+/// free-threaded build.
 ///
 /// The import system matches them after the source loaders, so that importing such a file
 /// raises the refusal.
@@ -132,8 +166,6 @@ pub const FOREIGN_SUFFIXES: &[&str] = &[
 pub const FOREIGN_SUFFIXES: &[&str] = &[
     ".cpython-315-aarch64-linux-gnu.so",
     ".cpython-315t-aarch64-linux-gnu.so",
-    ".abi3t-aarch64-linux-gnu.so",
-    ".abi3t.so",
 ];
 
 /// `PYTHON_API_VERSION` passed to `PyModule_FromDefAndSpec2`.
@@ -204,7 +236,7 @@ pub fn is_loadable(path: &str) -> bool {
 }
 
 /// The ABI a loadable `path` promises by its suffix: [`FileAbi::Stable`] for
-/// [`STABLE_SUFFIXES`], [`FileAbi::Own`] otherwise.
+/// [`STABLE_SUFFIXES`] (`abi3` and `abi3t`), [`FileAbi::Own`] otherwise.
 fn file_abi(path: &str) -> FileAbi {
     if has_suffix(path, STABLE_SUFFIXES) {
         FileAbi::Stable
@@ -356,16 +388,28 @@ fn refuse(rt: &mut Rt, name: Value, name_text: &str, path: Value, path_text: &st
         .filter(|&(first, last)| last > first && &base[last..] == ".so")
         .map(|(first, last)| &base[first + 1..last]);
     let message = match tag {
-        Some(tag) => format!(
-            "{path_text}: cannot load extension module {name_text} built for the unsupported \
-             ABI '{tag}': x2 loads only extension modules built against its own headers \
-             ({SOABI}) or for the stable ABI (abi3), see \
-             importlib.machinery.EXTENSION_SUFFIXES; build the package from source with x2"
-        ),
+        Some(tag) => {
+            // `cpython-315t-<multiarch>`: CPython's free-threaded build.
+            let free_threaded = tag
+                .split('-')
+                .nth(1)
+                .is_some_and(|version| version.ends_with('t'));
+            let build = if free_threaded {
+                " (free-threaded CPython; x2 runs Python under a GIL)"
+            } else {
+                ""
+            };
+            format!(
+                "{path_text}: cannot load extension module {name_text} built for the \
+                 unsupported ABI '{tag}'{build}: x2 loads only extension modules built against \
+                 its own headers ({SOABI}) or for the stable ABI (abi3, abi3t), see \
+                 importlib.machinery.EXTENSION_SUFFIXES; build the package from source with x2"
+            )
+        }
         None => format!(
             "{path_text}: cannot load extension module {name_text} with an untagged or \
              unknown ABI (suffix '{}'): x2 loads only extension modules built against its \
-             own headers ({SOABI}) or for the stable ABI (abi3), see \
+             own headers ({SOABI}) or for the stable ABI (abi3, abi3t), see \
              importlib.machinery.EXTENSION_SUFFIXES",
             base.find('.').map_or("", |dot| &base[dot..])
         ),
@@ -932,6 +976,8 @@ mod tests {
         assert_eq!(EXTENSION_SUFFIXES[0], EXT_SUFFIX);
         assert_eq!(&EXTENSION_SUFFIXES[1..], STABLE_SUFFIXES);
         assert_eq!(STABLE_SUFFIXES[0], format!(".abi3-{MULTIARCH}.so"));
+        assert_eq!(STABLE_SUFFIXES[2], format!(".abi3t-{MULTIARCH}.so"));
+        assert_eq!(STABLE_SUFFIXES[3], ".abi3t.so");
         assert!(is_loadable(&format!("/x/spam{EXT_SUFFIX}")));
         assert!(file_abi(&format!("/x/spam{EXT_SUFFIX}")) == FileAbi::Own);
         for suffix in STABLE_SUFFIXES {

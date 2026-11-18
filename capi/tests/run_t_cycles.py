@@ -126,3 +126,32 @@ print("tuple chain", m.tuple_depth(chain))
 del chain
 collect()
 print("tuple chain freed", m.stats())
+
+# Cycles through the storage of slice, builtin-method and cell mirrors are collected.
+import types
+
+a = Node(20)
+a.ref = slice(a, None, 2)
+del a
+collect()
+print("slice cycle", m.stats())
+a = Node(21)
+a.ref = a.__sizeof__
+del a
+collect()
+print("builtin method cycle", m.stats())
+a = Node(22)
+a.ref = types.CellType(a)
+del a
+collect()
+print("cell cycle", m.stats())
+
+# DEBUG_SAVEALL saves C-only members too.
+gc.set_debug(gc.DEBUG_SAVEALL)
+m.c_self_cycle()
+collect()
+print("saved c-only", sorted(type(o).__name__ for o in gc.garbage), m.stats())
+gc.set_debug(0)
+gc.garbage.clear()
+collect()
+print("c-only garbage cleared", m.stats())

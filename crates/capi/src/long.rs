@@ -134,7 +134,7 @@ fn sign_of(value: Value) -> c_int {
 unsafe fn new_int(rt: &mut Rt, value: i128) -> *mut PyObject {
     let result = int::from_i128(rt, value);
     // SAFETY: forwarded caller contract.
-    unsafe { mirror::ret(rt, result) }
+    unsafe { mirror::ret_fresh(rt, result) }
 }
 
 /// New reference to an int built from a big integer.
@@ -152,6 +152,10 @@ unsafe fn new_big(rt: &mut Rt, value: Integer) -> *mut PyObject {
 
 /// `max(sizeof(PyLongObject), tp_basicsize)` of the value's C type.
 fn long_size(rt: &Rt, value: Value) -> usize {
+    if !value.is_heap() {
+        // An exact int (or bool): `PyLong_Type`'s struct, which the kind struct covers.
+        return size_of::<StaticLong>();
+    }
     kind_size(rt, value, size_of::<StaticLong>())
 }
 
@@ -159,9 +163,13 @@ fn long_size(rt: &Rt, value: Value) -> usize {
 /// value's type is a C type with a larger `tp_basicsize`.
 pub(crate) fn kind_size(rt: &Rt, value: Value, base: usize) -> usize {
     let ty = rt.type_of(value);
-    // SAFETY: bindings are read on the interpreter thread after init.
-    let Some(tp) = (unsafe { mirror::lookup(ty.value(rt)) }) else {
-        return base;
+    let tp = match ty.builtin.get() {
+        Some(builtin) => crate::types::builtin::static_type(builtin).cast::<PyObject>(),
+        // SAFETY: bindings are read on the interpreter thread after init.
+        None => match unsafe { mirror::lookup(ty.value(rt)) } {
+            Some(tp) => tp,
+            None => return base,
+        },
     };
     // SAFETY: a bound type's C object is a valid type object.
     let basic = unsafe { (*tp.cast::<PyTypeObject>()).tp_basicsize };

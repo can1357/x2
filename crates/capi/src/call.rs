@@ -100,6 +100,25 @@ impl CArgs {
     }
 }
 
+impl CArgs {
+    /// [`Self::release`] for arguments that are all temporaries of the call (an argument
+    /// tuple, a keyword dict): mirrors C kept no reference to are freed now
+    /// (`mirror::release_temporary`).
+    pub(crate) fn release_temporaries(&mut self, rt: &mut Rt) {
+        let len = core::mem::take(&mut self.len);
+        let spilled = core::mem::take(&mut self.spilled);
+        let ops = if spilled.is_empty() {
+            &self.inline[..len]
+        } else {
+            &spilled[..]
+        };
+        for &op in ops {
+            // SAFETY: the references `push` took, to mirrors of the call's temporaries.
+            unsafe { mirror::release_temporary(rt, op) };
+        }
+    }
+}
+
 impl Drop for CArgs {
     fn drop(&mut self) {
         self.release();
@@ -199,8 +218,8 @@ pub(crate) unsafe fn check_result(
         let message = format!("{} returned a result with an exception set", describe(&*rt));
         return Err(raise_from_cause(rt, &message));
     }
-    // SAFETY: a new reference (caller contract).
-    unsafe { mirror::steal(rt, raw) }
+    // SAFETY: a new reference (caller contract), converted inside the call's scope.
+    unsafe { mirror::steal_result(rt, raw) }
 }
 
 /// The `repr()` of a C object for result messages (`%R`); `?` when it fails.
@@ -537,8 +556,24 @@ unsafe fn call_through_x2(
 ) -> PyResult<Value> {
     // SAFETY: valid objects (caller contract).
     let function = unsafe { mirror::value(rt, callable) }?;
-    // SAFETY: as above.
-    let values = unsafe { values_of(rt, args) }?;
+    // Up to eight arguments convert into a native-stack buffer (no allocation; the native
+    // stack is a collector root, and the C caller keeps every argument alive anyway).
+    let mut inline = [Value::NONE; 8];
+    let spilled;
+    let values: &[Value] = if let Some(buffer) = inline.get_mut(..args.len()) {
+        for (slot, &op) in buffer.iter_mut().zip(args) {
+            if op.is_null() {
+                return Err(rt.raise(Exc::SystemError, "null argument to internal routine"));
+            }
+            // SAFETY: as above.
+            *slot = unsafe { mirror::value(rt, op) }?;
+        }
+        buffer
+    } else {
+        // SAFETY: as above.
+        spilled = unsafe { values_of(rt, args) }?;
+        &spilled
+    };
     let names = if kwnames.is_null() {
         Value::NONE
     } else {
@@ -553,7 +588,7 @@ unsafe fn call_through_x2(
     if keyword_count(names) > values.len() {
         return Err(bad_internal_call(rt, ""));
     }
-    objects::call::call(rt, function, &values, names)
+    objects::call::call(rt, function, values, names)
 }
 
 /// The non-variadic call core (area W8's `PyObject_CallFunction*` use it): `callable(*args)`
@@ -1169,18 +1204,17 @@ pub unsafe extern "C" fn PyVectorcall_Function(callable: *mut PyObject) -> vecto
         if let Some(found) = native_vectorcall(callable, true) {
             return found;
         }
-        match mirror::value(rt, callable) {
-            Ok(value) => crate::descr::function_vectorcall(value).unwrap_or_else(|| {
+        if let Ok(value) = mirror::value(rt, callable) {
+            crate::descr::function_vectorcall(value).unwrap_or_else(|| {
                 if x2_has_vectorcall(rt, value) {
                     Some(x2_vectorcall)
                 } else {
                     None
                 }
-            }),
-            Err(_) => {
-                rt.clear_exception();
-                None
-            }
+            })
+        } else {
+            rt.clear_exception();
+            None
         }
     }
 }

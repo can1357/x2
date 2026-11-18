@@ -1,4 +1,6 @@
-"""Per-operation cost of the C API: x2 (--jit=off, --jit=on) against CPython.
+"""Per-operation cost of the C API: x2 (``off``: the interpreter, ``on``: the JIT) against CPython.
+
+``off`` runs ``x2 --jit=off --baseline=off``, ``on`` runs ``x2 --jit=on --baseline=off``.
 
 Builds capi/bench/capibench.c twice (against capi/include and against the oracle's headers, as
 capi/tools/test.py does), then times every case in a fresh process per implementation:
@@ -148,6 +150,8 @@ def run_child(cmd, build_dir, case, n, repeats, insn, path=None):
     env.update(PYTHONHASHSEED="0")
     if path:
         env["PYTHONPATH"] = path
+    # `perf stat` counts every thread: BLAS worker threads must not spin beside the loop.
+    env.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
     count = None
     if insn:
         with tempfile.NamedTemporaryFile("r", suffix=".perf") as stat:
@@ -183,8 +187,8 @@ def main():
     x2_dir, cpython_dir = build()
     impls = {
         "oracle": ([sys.executable], cpython_dir),
-        "off": ([args.x2, "--jit=off"], x2_dir),
-        "on": ([args.x2, "--jit=on"], x2_dir),
+        "off": ([args.x2, "--jit=off", "--baseline=off"], x2_dir),
+        "on": ([args.x2, "--jit=on", "--baseline=off"], x2_dir),
     }
     chosen = [name for name in args.impls.split(",") if name]
     insn = not args.no_insn and sys.platform == "linux"

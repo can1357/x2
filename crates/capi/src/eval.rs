@@ -1910,6 +1910,33 @@ unsafe fn code_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()
     Ok(())
 }
 
+/// Visits the references a code mirror owns, for the C API's cycle detection
+/// (`cycles::owned`).
+///
+/// # Safety
+/// `op` is a Code mirror.
+pub unsafe fn visit_owned(op: *mut PyObject, f: &mut dyn FnMut(*mut PyObject)) {
+    let fields = op.cast::<PyCodeObject>();
+    // SAFETY: the fields hold null or owned references.
+    unsafe {
+        for field in [
+            (*fields).co_consts,
+            (*fields).co_names,
+            (*fields).co_exceptiontable,
+            (*fields).co_localsplusnames,
+            (*fields).co_localspluskinds,
+            (*fields).co_filename,
+            (*fields).co_name,
+            (*fields).co_qualname,
+            (*fields).co_linetable,
+        ] {
+            if !field.is_null() {
+                f(field);
+            }
+        }
+    }
+}
+
 /// Releases the references a code mirror owns (`KindOps` `clear`).
 ///
 /// # Safety

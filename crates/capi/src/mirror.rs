@@ -21,7 +21,7 @@ use crate::ffi::{
     PyTypeObject, PyVarObject,
 };
 use crate::pins::{self, PinKey};
-use crate::{CallScope, refcnt, statics};
+use crate::{CallScope, CapiState, refcnt, statics};
 
 /// The head preceding every runtime-allocated C object (`op - 32`).
 #[repr(C)]
@@ -90,6 +90,32 @@ impl MirrorFlags {
     pub const IMMORTAL: u16 = 0x0400;
     /// A tracked C-only block the running major collection reached (`cycles`).
     pub const REACHED: u16 = 0x0800;
+    /// An immediate mirror a C API constructor (`PyLong_FromLong`, `PyFloat_FromDouble`, …)
+    /// made for its C caller, whose value x2 has not read since ([`value`] clears it): no x2
+    /// object can stand for it, so `_Py_Dealloc` frees it at count 0 instead of draining it.
+    pub const FRESH: u16 = 0x1000;
+    /// The binding holds one counted reference for x2: a C-made object C still references
+    /// was handed to x2, so C code sees the count of a shared object (CPython's
+    /// `Py_REFCNT(result) == 1` reuse checks). Released when the x2 object dies (`orphan`);
+    /// never a root ([`c_count`]).
+    pub const X2_REF: u16 = 0x2000;
+}
+
+/// The references C code holds to `op`: its count without the binding's own
+/// ([`MirrorFlags::X2_REF`]). What the collector treats as roots.
+///
+/// # Safety
+/// `op` is a valid object.
+pub unsafe fn c_count(op: *mut PyObject) -> u32 {
+    // SAFETY: valid object (caller contract).
+    unsafe {
+        let count = refcnt::count(op);
+        if has_head(op) && (*head(op)).flags & MirrorFlags::X2_REF != 0 {
+            count.saturating_sub(1)
+        } else {
+            count
+        }
+    }
 }
 
 /// Which C struct follows the `PyObject` header (`docs/contracts/capi.md` §4.3).
@@ -181,13 +207,19 @@ pub type TypeToC = unsafe fn(&mut Rt, Gc<Type>) -> PyResult<*mut PyTypeObject>;
 /// there is none): how large a mirror of an x2 object of that type must be.
 pub type NativeSize = unsafe fn(*mut PyTypeObject) -> usize;
 
+/// [`KindOps::bind`]: the x2 value of a C-primary object of the kind.
+type KindBindFn = unsafe fn(&mut Rt, *mut PyObject) -> PyResult<Value>;
+
 /// A hasher for addresses and small keys: one multiply per word.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct AddrHasher(u64);
 
 impl Hasher for AddrHasher {
+    /// The product with its high half folded into the low bits: the table indexes buckets by
+    /// the low bits, which a multiply leaves as poorly mixed as the key's (16-byte aligned
+    /// addresses end in four zero bits), and tags entries with the top seven, which it mixes.
     fn finish(&self) -> u64 {
-        self.0
+        self.0 ^ (self.0 >> 29)
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -207,6 +239,140 @@ impl Hasher for AddrHasher {
 
 /// A hash map keyed by addresses.
 pub type AddrMap<V> = HashMap<usize, V, BuildHasherDefault<AddrHasher>>;
+
+/// An empty [`BindingMap`] slot.
+const EMPTY_SLOT: (usize, NonNull<PyObject>) = (0, NonNull::dangling());
+
+/// The binding table (`CapiState::bindings`, contract §4.5): x2 heap object address → its
+/// C object, by open addressing with linear probing (Fibonacci hashing of the address) and
+/// deletion by backward shift, so a lookup, insert or removal is one multiply and a few loads.
+#[derive(Default)]
+pub(crate) struct BindingMap {
+    /// `(address, object)` slots, address 0 marking an empty one; empty or a power of two long.
+    slots: Vec<(usize, NonNull<PyObject>)>,
+    /// Occupied slots.
+    len: usize,
+    /// `64 - log2(slots.len())`: turns a hash into a slot index.
+    shift: u32,
+}
+
+impl BindingMap {
+    /// Number of bindings.
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The slot index probing for `key` starts at (the table is not empty).
+    const fn home(&self, key: usize) -> usize {
+        ((key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
+    }
+
+    /// The C object bound to `key`.
+    pub(crate) fn get(&self, key: usize) -> Option<&NonNull<PyObject>> {
+        if self.len == 0 {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut index = self.home(key);
+        loop {
+            let slot = &self.slots[index];
+            if slot.0 == key {
+                return Some(&slot.1);
+            }
+            if slot.0 == 0 {
+                return None;
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    /// Binds `key` to `op` (replacing an earlier binding).
+    pub(crate) fn insert(&mut self, key: usize, op: NonNull<PyObject>) {
+        // At most half full: most probes are misses (a value crossing for the first time).
+        if (self.len + 1) * 2 > self.slots.len() {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut index = self.home(key);
+        loop {
+            let slot = &mut self.slots[index];
+            if slot.0 == key {
+                slot.1 = op;
+                return;
+            }
+            if slot.0 == 0 {
+                *slot = (key, op);
+                self.len += 1;
+                return;
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    /// Removes the binding of `key`, if any.
+    pub(crate) fn remove(&mut self, key: usize) {
+        if self.len == 0 {
+            return;
+        }
+        let mask = self.slots.len() - 1;
+        let mut hole = self.home(key);
+        loop {
+            let found = self.slots[hole].0;
+            if found == key {
+                break;
+            }
+            if found == 0 {
+                return;
+            }
+            hole = (hole + 1) & mask;
+        }
+        self.len -= 1;
+        let mut next = hole;
+        loop {
+            next = (next + 1) & mask;
+            let key = self.slots[next].0;
+            if key == 0 {
+                break;
+            }
+            // The entry may fill the hole unless its home lies after the hole (cyclically).
+            let home = self.home(key);
+            if next.wrapping_sub(home) & mask >= next.wrapping_sub(hole) & mask {
+                self.slots[hole] = self.slots[next];
+                hole = next;
+            }
+        }
+        self.slots[hole] = EMPTY_SLOT;
+    }
+
+    /// The bound C objects.
+    pub(crate) fn values(&self) -> impl Iterator<Item = &NonNull<PyObject>> {
+        self.slots
+            .iter()
+            .filter(|slot| slot.0 != 0)
+            .map(|slot| &slot.1)
+    }
+
+    /// The bindings as `(address, object)` pairs.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&usize, &NonNull<PyObject>)> {
+        self.slots
+            .iter()
+            .filter(|slot| slot.0 != 0)
+            .map(|slot| (&slot.0, &slot.1))
+    }
+
+    /// Doubles the table (1024 slots at first) and reinserts every binding.
+    fn grow(&mut self) {
+        let capacity = (self.slots.len() * 2).max(1024);
+        let old = core::mem::replace(&mut self.slots, vec![EMPTY_SLOT; capacity]);
+        self.shift = 64 - capacity.trailing_zeros();
+        self.len = 0;
+        for (key, op) in old {
+            if key != 0 {
+                self.insert(key, op);
+            }
+        }
+    }
+}
 
 /// The type every mirror carries before the types area registers [`TypeToC`].
 static mut PLACEHOLDER_TYPE: PyTypeObject = PyTypeObject {
@@ -293,11 +459,15 @@ pub(crate) fn usable_size(block: *mut c_void) -> usize {
 
 /// Size classes of recycled C blocks: totals of 16 to `16 * BLOCK_CLASSES` bytes, head included.
 pub const BLOCK_CLASSES: usize = 32;
-/// Most recycled blocks kept per size class.
-const BLOCK_CACHE: usize = 512;
+/// Most bytes of recycled blocks kept over all size classes.
+///
+/// They are the blocks a minor collection's sweep releases at once (C blocks count toward the 2 MiB nursery budget as external memory),
+/// so that the next nursery's objects reuse them instead of the system allocator.
+pub const BLOCK_CACHE_BYTES: usize = 2 << 20;
 
-/// A block of at least `total` bytes for a C object and its head (zeroed when asked): a recycled
-/// block of its size class, else the system allocator's. Returns the block and its size class
+/// A block of at least `total` bytes for a C object and its head (zeroed when asked).
+///
+/// It is a recycled block of its size class, else the system allocator's. Returns the block and its size class
 /// (`total` rounded up to 16, divided by 16; 0 for blocks too large to recycle), which the caller
 /// stores in the head's `reserved`. Counts the block as external heap memory. Null on failure.
 ///
@@ -308,8 +478,10 @@ pub unsafe fn block_alloc(rt: &mut Rt, total: usize, zeroed: bool) -> (*mut c_vo
     let class = rounded / 16;
     if (1..=BLOCK_CLASSES).contains(&class) {
         // SAFETY: forwarded caller contract.
-        let cached = unsafe { crate::state() }.free_blocks[class - 1].pop();
+        let state = unsafe { crate::state() };
+        let cached = state.free_blocks[class - 1].pop();
         if let Some(block) = cached {
+            state.free_bytes -= rounded;
             if zeroed {
                 // SAFETY: a recycled block of this class holds at least `rounded` bytes.
                 unsafe { block.as_ptr().write_bytes(0, rounded) };
@@ -360,13 +532,84 @@ pub unsafe fn block_free(rt: &mut Rt, head: *mut MirrorHead) {
     // SAFETY: caller contract.
     let size = unsafe { block_size(head) };
     rt.heap_mut().note_external_free(size);
+    if !POISON.load(core::sync::atomic::Ordering::Relaxed) {
+        // SAFETY: forwarded caller contract.
+        unsafe { block_release(head, size) };
+        return;
+    }
+    // SAFETY: the block is `size` bytes, head included, and nothing uses it any more.
+    if let Some(oldest) = unsafe { quarantine(head, size) } {
+        let oldest = oldest.as_ptr();
+        // SAFETY: a quarantined block, unused; its head still holds its size class.
+        unsafe { block_release(oldest, block_size(oldest)) };
+    }
+}
+
+/// Byte the object part of a poisoned block is filled with.
+const POISON_BYTE: u8 = 0xDB;
+/// `ob_refcnt` of a poisoned object: no `_Py_STATICALLY_ALLOCATED_FLAG` (its head stays
+/// reachable) and a count the inline `Py_INCREF`/`Py_DECREF` treat as immortal (no
+/// `_Py_Dealloc` of a freed block).
+const POISON_REFCNT: isize = 0xDBDB_DBDB;
+/// Blocks kept out of reuse while poisoning is on.
+const QUARANTINE: usize = 8192;
+
+/// Whether freed blocks are poisoned and quarantined ([`enable_poison`]).
+static POISON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Turns on poisoning (`--gc-verify`, debug builds).
+///
+/// Every freed C block is filled with
+/// [`POISON_BYTE`] after its head (tagged [`HEAD_TAG_FREED`]) and kept out of reuse for the
+/// next [`QUARANTINE`] frees, so a C API function handed a dangling `PyObject*` aborts naming
+/// its caller ([`value`]) and C code reading one finds a poisoned type pointer, instead of
+/// reading a reused block.
+pub fn enable_poison() {
+    POISON.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Poisons the freed block at `head` (`size` bytes) and quarantines it; returns the oldest
+/// quarantined block once the quarantine is full, for the caller to release.
+///
+/// # Safety
+/// After [`crate::init`]; `head` starts a block of `size` bytes nothing uses any more.
+unsafe fn quarantine(head: *mut MirrorHead, size: usize) -> Option<NonNull<MirrorHead>> {
+    // SAFETY: caller contract: the object part follows the head inside the block.
+    unsafe {
+        (*head).tag = HEAD_TAG_FREED;
+        (*head).value = Value::UNBOUND;
+        let object = head.cast::<u8>().add(HEAD_SIZE);
+        if size > HEAD_SIZE {
+            object.write_bytes(POISON_BYTE, size - HEAD_SIZE);
+        }
+        if size >= HEAD_SIZE + size_of::<PyObject>() {
+            let op = object.cast::<PyObject>();
+            (*op).ob_refcnt = POISON_REFCNT;
+        }
+        let queue = &mut crate::state().quarantine;
+        queue.push_back(NonNull::new_unchecked(head));
+        if queue.len() > QUARANTINE {
+            queue.pop_front()
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns the block starting at `head` (`size` bytes) to its size-class cache, or to the
+/// system allocator.
+///
+/// # Safety
+/// After [`crate::init`]; `head` starts a block nothing refers to any more.
+unsafe fn block_release(head: *mut MirrorHead, size: usize) {
     let class = size / 16;
     if size.is_multiple_of(16) && (1..=BLOCK_CLASSES).contains(&class) {
         // SAFETY: forwarded caller contract.
-        let cache = &mut unsafe { crate::state() }.free_blocks[class - 1];
-        if cache.len() < BLOCK_CACHE {
+        let state = unsafe { crate::state() };
+        if state.free_bytes + size <= BLOCK_CACHE_BYTES {
+            state.free_bytes += size;
             // SAFETY: `head` is non-null (a live block).
-            cache.push(unsafe { NonNull::new_unchecked(head.cast()) });
+            state.free_blocks[class - 1].push(unsafe { NonNull::new_unchecked(head.cast()) });
             return;
         }
     }
@@ -432,8 +675,10 @@ pub unsafe fn free_object(rt: &mut Rt, op: *mut PyObject) {
     }
 }
 
-/// Makes `value` the x2 value of the headed object `op`: heap values are registered in the
-/// bindings, immediates are flagged `IMMEDIATE`.
+/// Makes `value` the x2 value of the headed object `op`.
+///
+/// Heap values are registered in the bindings (an extension block bound to its companion only on `young`: the companion holds
+/// its block), immediates are flagged `IMMEDIATE`.
 ///
 /// # Safety
 /// After [`crate::init`]; `op` has a head and no value yet; a heap `value` has no C object yet.
@@ -447,45 +692,48 @@ pub unsafe fn bind(_rt: &Rt, op: *mut PyObject, value: Value) {
         if value.is_heap() {
             (*head).flags |= MirrorFlags::BOUND;
             let state = crate::state();
-            state
-                .bindings
-                .insert(value.addr(), NonNull::new_unchecked(op));
-            young_push(&mut state.young, op);
+            if Gc::<CObject>::downcast(value).is_none() {
+                bindings_insert(state, value.addr(), NonNull::new_unchecked(op));
+            }
+            list_push(&mut state.young, op);
         } else {
             (*head).flags |= MirrorFlags::IMMEDIATE;
         }
     }
 }
 
-/// Lists the headed object `op` on `young` (its head's `link` becomes the index).
+/// Lists the headed object `op` on `list` (`CapiState::young` or `natives`); its head's
+/// `link` becomes the index.
 ///
 /// # Safety
-/// `op` has a head and is not listed; `young` is `CapiState::young`.
-pub(crate) unsafe fn young_push(young: &mut Vec<NonNull<PyObject>>, op: *mut PyObject) {
+/// `op` has a head and is not listed.
+pub(crate) unsafe fn list_push(list: &mut Vec<NonNull<PyObject>>, op: *mut PyObject) {
     // SAFETY: caller contract.
     unsafe {
-        (*head(op)).link = u32::try_from(young.len()).unwrap_or(u32::MAX);
-        young.push(NonNull::new_unchecked(op));
+        (*head(op)).link = u32::try_from(list.len()).unwrap_or(u32::MAX);
+        list.push(NonNull::new_unchecked(op));
     }
 }
 
-/// Removes the headed object `op` from `young` when it is listed.
+/// Removes the headed object `op` from `list` (`CapiState::young` or `natives`) when it is
+/// listed there; true when it was.
 ///
 /// # Safety
-/// `op` has a head; `young` is `CapiState::young`, whose entries are valid headed objects.
-pub(crate) unsafe fn young_remove(young: &mut Vec<NonNull<PyObject>>, op: *mut PyObject) {
+/// `op` has a head; the entries of `list` are valid headed objects.
+pub(crate) unsafe fn list_remove(list: &mut Vec<NonNull<PyObject>>, op: *mut PyObject) -> bool {
     // SAFETY: caller contract.
     unsafe {
         let head = head(op);
         let index = (*head).link as usize;
-        (*head).link = u32::MAX;
-        if index >= young.len() || young[index].as_ptr() != op {
-            return;
+        if index >= list.len() || list[index].as_ptr() != op {
+            return false;
         }
-        young.swap_remove(index);
-        if let Some(moved) = young.get(index) {
+        (*head).link = u32::MAX;
+        list.swap_remove(index);
+        if let Some(moved) = list.get(index) {
             (*self::head(moved.as_ptr())).link = u32::try_from(index).unwrap_or(u32::MAX);
         }
+        true
     }
 }
 
@@ -501,9 +749,14 @@ pub unsafe fn unbind(op: *mut PyObject) {
         let value = (*head).value;
         if (*head).flags & MirrorFlags::BOUND != 0 && value.is_heap() {
             let state = crate::state();
-            state.bindings.remove(&value.addr());
-            young_remove(&mut state.young, op);
+            if Gc::<CObject>::downcast(value).is_none() {
+                bindings_remove(state, value.addr());
+            }
+            if !list_remove(&mut state.young, op) {
+                list_remove(&mut state.natives, op);
+            }
         }
+        (*head).link = u32::MAX;
         (*head).value = Value::UNBOUND;
         (*head).flags &= !(MirrorFlags::BOUND | MirrorFlags::IMMEDIATE);
     }
@@ -677,16 +930,21 @@ unsafe fn create(rt: &mut Rt, value: Value) -> PyResult<*mut PyObject> {
     };
     // SAFETY: after init.
     let tp = unsafe { ob_type_of(rt, value) }?;
+    let registered = ops.is_some();
     // A C subtype of a builtin (numpy's float64, str_) has C fields after the builtin struct:
     // the instance size of the nearest C-defined type on its base chain (types area).
-    // SAFETY: after init; `tp` is a valid type object.
-    let basic = match unsafe { crate::state() }.native_size {
-        // SAFETY: the registered function is called with a valid type object.
-        Some(native_size) => unsafe { native_size(tp) },
-        None => 0,
+    // Immediates are exact builtins.
+    let basic = if registered && value.is_heap() {
+        // SAFETY: after init; `tp` is a valid type object.
+        match unsafe { crate::state() }.native_size {
+            // SAFETY: the registered function is called with a valid type object.
+            Some(native_size) => unsafe { native_size(tp) },
+            None => 0,
+        }
+    } else {
+        0
     };
-    let registered = ops.is_some();
-    let native = registered && value.is_heap() && basic > size;
+    let native = basic > size;
     if native {
         size = basic;
     }
@@ -765,11 +1023,46 @@ pub unsafe fn lookup(value: Value) -> Option<*mut PyObject> {
     if !value.is_heap() {
         return None;
     }
+    if let Some(companion) = Gc::<CObject>::downcast(value) {
+        return NonNull::new(companion.block() as *mut PyObject).map(NonNull::as_ptr);
+    }
     // SAFETY: forwarded caller contract.
-    unsafe { crate::state() }
-        .bindings
-        .get(&value.addr())
-        .map(|op| op.as_ptr())
+    let state = unsafe { crate::state() };
+    let address = value.addr();
+    let slot = cache_slot(address);
+    let (cached, op) = state.lookup_cache[slot];
+    if cached == address {
+        return Some(op);
+    }
+    let op = state.bindings.get(address)?.as_ptr();
+    state.lookup_cache[slot] = (address, op);
+    Some(op)
+}
+
+/// Entries of `CapiState::lookup_cache`.
+pub const LOOKUP_CACHE: usize = 256;
+
+/// The `lookup_cache` entry an address maps to.
+const fn cache_slot(address: usize) -> usize {
+    (address >> 4) % LOOKUP_CACHE
+}
+
+/// Binds the heap object at `address` to `op` in `bindings` (and its cache entry).
+pub(crate) fn bindings_insert(state: &mut CapiState, address: usize, op: NonNull<PyObject>) {
+    state.bindings.insert(address, op);
+    let entry = &mut state.lookup_cache[cache_slot(address)];
+    if entry.0 == address {
+        entry.1 = op.as_ptr();
+    }
+}
+
+/// Removes the binding of the heap object at `address` from `bindings` (and its cache entry).
+pub(crate) fn bindings_remove(state: &mut CapiState, address: usize) {
+    state.bindings.remove(address);
+    let entry = &mut state.lookup_cache[cache_slot(address)];
+    if entry.0 == address {
+        *entry = (0, null_mut());
+    }
 }
 
 /// Borrowed reference to the C object of `value`, valid while `owner` lives and its slot
@@ -817,6 +1110,7 @@ pub unsafe fn borrow_in(
 ///
 /// # Safety
 /// After [`crate::init`]; `op` is null or a valid object.
+#[track_caller]
 pub unsafe fn value(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
     if op.is_null() {
         return Err(rt.raise(Exc::SystemError, "NULL object passed to the C API"));
@@ -832,9 +1126,21 @@ pub unsafe fn value(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
     let (tag, flags, current, kind) =
         unsafe { ((*head).tag, (*head).flags, (*head).value, (*head).kind) };
     if tag != HEAD_TAG_OBJECT {
-        crate::fatal("a freed or raw C object crossed into Python");
+        let caller = core::panic::Location::caller();
+        crate::fatal(&format!(
+            "{} C object {op:p} passed to the C API at {caller}",
+            if tag == HEAD_TAG_FREED {
+                "a freed (poisoned)"
+            } else {
+                "a raw"
+            }
+        ));
     }
     if flags & (MirrorFlags::BOUND | MirrorFlags::IMMEDIATE) != 0 {
+        if flags & MirrorFlags::FRESH != 0 {
+            // SAFETY: the head is valid; x2 may keep the value from here on.
+            unsafe { (*head).flags = flags & !MirrorFlags::FRESH };
+        }
         if kind == MirrorKind::DateTime {
             // SAFETY: a bound datetime mirror of `current`.
             unsafe { crate::datetime::sync(rt, op, current) }?;
@@ -926,16 +1232,189 @@ unsafe fn bind_native(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
 
 /// [`value`] then one reference released (also on failure).
 ///
+/// A tuple, str or bytes C hands over while it keeps another reference (a result tuple an
+/// iterator reuses when `Py_REFCNT(result) == 1`, a cached object) keeps the handed-over
+/// reference as the binding's own ([`MirrorFlags::X2_REF`]): while the x2 object lives, C
+/// code sees the object shared, as CPython's count would show the new owner's reference.
+///
 /// # Safety
 /// As for [`value`]; the caller owns one reference to a non-null `op`.
+#[track_caller]
 pub unsafe fn steal(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
     // SAFETY: forwarded caller contract.
     let result = unsafe { value(rt, op) };
-    if !op.is_null() {
-        // SAFETY: the caller's reference.
-        unsafe { refcnt::decref(op) };
+    if op.is_null() {
+        return result;
+    }
+    // SAFETY: the caller's reference keeps `op` valid until released here.
+    unsafe {
+        if result.is_ok()
+            && has_head(op)
+            && matches!(
+                (*head(op)).kind,
+                MirrorKind::Tuple | MirrorKind::Str | MirrorKind::Bytes
+            )
+            && refcnt::count(op) > 1
+            && (*head(op)).flags & (MirrorFlags::BOUND | MirrorFlags::X2_REF) == MirrorFlags::BOUND
+        {
+            // C keeps it: the caller's reference becomes the binding's.
+            (*head(op)).flags |= MirrorFlags::X2_REF;
+        } else {
+            refcnt::decref(op);
+        }
     }
     result
+}
+
+/// [`steal`] for the result a C function returns to x2 (the trampolines' conversion, inside
+/// the call's [`CallScope`](crate::CallScope)).
+///
+/// A result whose mirror was bound during this C call and that C no longer references once
+/// the result's reference is consumed (a bound method `PyObject_GenericGetAttr` made, a
+/// scalar or tuple C built) is unbound and freed now: no C code outside the call ever saw it,
+/// and the call has returned, so CPython's object would be owned by its caller alone. Mirrors
+/// that may hold C state x2 does not copy (extension instances, instances of C subtypes that
+/// add fields, types, modules, buffers C may point into) are left to the weak sweep.
+///
+/// # Safety
+/// As for [`steal`].
+#[track_caller]
+pub unsafe fn steal_result(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
+    // SAFETY: valid object (caller contract).
+    if let Some(bind_copy) = unsafe { unshared_copy(op) } {
+        // A number or tuple C made and hands over with its only reference: x2 takes a copy
+        // and the block goes now, without a binding made and dropped (numpy's scalars and
+        // shapes).
+        // SAFETY: an unbound C-primary object of this kind (the KindOps contract).
+        let result = unsafe { bind_copy(rt, op) };
+        // SAFETY: the caller's reference, the only one: `_Py_Dealloc` frees the block.
+        unsafe { refcnt::decref(op) };
+        return result;
+    }
+    // SAFETY: forwarded caller contract.
+    let result = unsafe { steal(rt, op) };
+    // SAFETY: a bound object stays allocated after `steal` released the caller's reference.
+    if result.is_ok() && unsafe { made_in_call(op) } {
+        // SAFETY: bound, unreferenced by C, not on a Core list (checked).
+        unsafe {
+            unbind(op);
+            free_mirror(rt, op);
+        }
+    }
+    result
+}
+
+/// The kind's `bind` when `op` is a C-primary int, float, complex or exact tuple (unbound,
+/// never handed out, not an extension's instance with fields of its own) whose only reference
+/// is the caller's: its x2 value is a copy, so the block can go once it is made.
+///
+/// # Safety
+/// After [`crate::init`]; `op` is a valid object.
+unsafe fn unshared_copy(op: *mut PyObject) -> Option<KindBindFn> {
+    // SAFETY: valid object (caller contract); the head exists when `has_head` says so.
+    unsafe {
+        if !has_head(op) || refcnt::count(op) != 1 || crate::state().depth == 0 {
+            return None;
+        }
+        let head = head(op);
+        let excluded = MirrorFlags::BOUND
+            | MirrorFlags::IMMEDIATE
+            | MirrorFlags::ORPHAN
+            | MirrorFlags::QUEUED
+            | MirrorFlags::DEALLOC
+            | MirrorFlags::NATIVE
+            | MirrorFlags::IMMORTAL;
+        let kind = (*head).kind;
+        let copied = match kind {
+            MirrorKind::Long | MirrorKind::Float | MirrorKind::Complex => {
+                (*head).flags & MirrorFlags::TRACKED == 0
+            }
+            MirrorKind::Tuple => is_exact_tuple(op),
+            _ => false,
+        };
+        if !copied
+            || (*head).tag != HEAD_TAG_OBJECT
+            || (*head).flags & excluded != 0
+            || !(*head).pins.is_null()
+            || adds_c_fields(op)
+        {
+            return None;
+        }
+        kind_ops(kind).and_then(|ops| ops.bind)
+    }
+}
+
+/// True when `op` is an exact tuple (a struct sequence or other tuple subtype may keep fields
+/// past `ob_size` only in C).
+///
+/// # Safety
+/// `op` is a valid object.
+unsafe fn is_exact_tuple(op: *mut PyObject) -> bool {
+    // SAFETY: caller contract.
+    unsafe { (*op).ob_type == crate::types::builtin::static_type(BuiltinType::Tuple) }
+}
+
+/// True when `op`'s type is an extension type (or a subclass of one) whose instances carry C
+/// fields past the builtin struct of `op`'s kind (a C subtype of `float` adding a field; not
+/// numpy's `float64`, whose struct is `float`'s).
+///
+/// # Safety
+/// After [`crate::init`]; `op` is a valid headed object.
+unsafe fn adds_c_fields(op: *mut PyObject) -> bool {
+    // SAFETY: caller contract.
+    let (tp, kind) = unsafe { ((*op).ob_type, (*head(op)).kind) };
+    // SAFETY: after init (caller contract).
+    let size = match unsafe { crate::state() }.native_size {
+        // SAFETY: a valid object's non-null type is a valid type object.
+        Some(native_size) if !tp.is_null() => unsafe { native_size(tp) },
+        _ => 0,
+    };
+    isize::try_from(size).unwrap_or(isize::MAX) > crate::alloc::builtin_basic_size(kind)
+}
+
+/// True when `op` is a bound, unreferenced mirror listed in `young` at or past the innermost
+/// call scope's mark of the current epoch, of a kind whose mirror only reflects its x2 value.
+///
+/// # Safety
+/// After [`crate::init`]; `op` is a valid object.
+unsafe fn made_in_call(op: *mut PyObject) -> bool {
+    // SAFETY: valid object (caller contract); the head exists when `has_head` says so.
+    unsafe {
+        if !has_head(op) || refcnt::count(op) != 0 {
+            return false;
+        }
+        let head = head(op);
+        let flags = (*head).flags;
+        let unsafe_flags = MirrorFlags::NATIVE
+            | MirrorFlags::QUEUED
+            | MirrorFlags::DEALLOC
+            | MirrorFlags::X2_REF
+            | MirrorFlags::IMMORTAL;
+        if flags & (MirrorFlags::BOUND | unsafe_flags) != MirrorFlags::BOUND
+            || matches!(
+                (*head).kind,
+                MirrorKind::Native
+                    | MirrorKind::Type
+                    | MirrorKind::Module
+                    | MirrorKind::Raw
+                    | MirrorKind::MemoryView
+                    | MirrorKind::ByteArray
+            )
+            || adds_c_fields(op)
+            || ((*head).kind == MirrorKind::Tuple && !is_exact_tuple(op))
+        {
+            return false;
+        }
+        let state = crate::state();
+        let epoch = state.call_mark >> 32;
+        let first = state.call_mark & u64::from(u32::MAX);
+        let link = (*head).link;
+        let listed = state.young.get(link as usize).map(|listed| listed.as_ptr());
+        state.depth != 0
+            && epoch == u64::from(state.epoch)
+            && u64::from(link) >= first
+            && listed == Some(op)
+    }
 }
 
 /// The value of a C call's result: null means an exception (a `SystemError` when none is
@@ -966,6 +1445,27 @@ pub unsafe fn ret(rt: &mut Rt, result: PyResult<Value>) -> *mut PyObject {
     }
 }
 
+/// [`ret`] for C API constructors returning a new number to their C caller: a fresh immediate
+/// mirror (the caller holds its only reference) is flagged [`MirrorFlags::FRESH`].
+///
+/// # Safety
+/// As for [`new_ref`]; the result goes to C code as a new reference.
+pub unsafe fn ret_fresh(rt: &mut Rt, result: PyResult<Value>) -> *mut PyObject {
+    // SAFETY: forwarded caller contract.
+    let op = unsafe { ret(rt, result) };
+    // SAFETY: a non-null result is a valid object; the head exists when `has_head` says so.
+    unsafe {
+        if !op.is_null() && has_head(op) && refcnt::count(op) == 1 {
+            let head = head(op);
+            let flags = (*head).flags;
+            if flags & MirrorFlags::IMMEDIATE != 0 && flags & MirrorFlags::QUEUED == 0 {
+                (*head).flags = flags | MirrorFlags::FRESH;
+            }
+        }
+    }
+    op
+}
+
 /// `Ok(())` → 0, `Err` → -1.
 pub const fn ret_int(result: PyResult<()>) -> c_int {
     match result {
@@ -988,6 +1488,35 @@ pub const fn ret_ssize(result: PyResult<isize>) -> isize {
     match result {
         Ok(n) => n,
         Err(_) => -1,
+    }
+}
+
+/// Drops a reference to the mirror of a *temporary*.
+///
+/// A temporary is a value a trampoline made for one C call that nothing in x2 keeps (the
+/// argument tuple, the keyword dict). When C kept no reference
+/// the mirror is unbound and freed now, as CPython frees a call's argument tuple when the call
+/// returns; otherwise it stays bound like any other mirror. Statics and headless objects are
+/// only released.
+///
+/// # Safety
+/// After [`crate::init`], on the interpreter thread; `op` is a reference the caller owns to
+/// the mirror of such a temporary.
+pub unsafe fn release_temporary(rt: &mut Rt, op: *mut PyObject) {
+    // SAFETY: caller contract.
+    unsafe {
+        refcnt::decref(op);
+        if !has_head(op) || refcnt::count(op) != 0 {
+            return;
+        }
+        let flags = (*head(op)).flags;
+        if flags & MirrorFlags::BOUND == 0
+            || flags & (MirrorFlags::QUEUED | MirrorFlags::DEALLOC | MirrorFlags::NATIVE) != 0
+        {
+            return;
+        }
+        unbind(op);
+        free_mirror(rt, op);
     }
 }
 
@@ -1069,4 +1598,40 @@ pub unsafe fn is_type_object(op: *mut PyObject) -> bool {
 /// The address of the placeholder type (tests and early bring-up).
 pub fn placeholder_type() -> *mut PyTypeObject {
     &raw mut PLACEHOLDER_TYPE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BindingMap, NonNull, PyObject};
+
+    /// A non-null object pointer that is never dereferenced.
+    fn object(n: usize) -> NonNull<PyObject> {
+        NonNull::new(core::ptr::without_provenance_mut::<PyObject>(n * 16)).expect("non-null")
+    }
+
+    #[test]
+    fn binding_map_agrees_with_a_hash_map_under_churn() {
+        let mut map = BindingMap::default();
+        let mut model = std::collections::HashMap::new();
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        for step in 1..=50_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let key = usize::try_from(seed % 5000).expect("small") * 16 + 16;
+            if step % 3 == 0 {
+                map.remove(key);
+                model.remove(&key);
+            } else {
+                map.insert(key, object(step));
+                model.insert(key, object(step));
+            }
+            assert_eq!(map.len(), model.len());
+        }
+        for key in (1..=5000).map(|k| k * 16) {
+            assert_eq!(map.get(key), model.get(&key));
+        }
+        assert_eq!(map.values().count(), model.len());
+        assert!(map.iter().all(|(key, op)| model.get(key) == Some(op)));
+    }
 }

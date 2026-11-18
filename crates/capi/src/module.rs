@@ -172,6 +172,19 @@ unsafe fn module_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<
     Ok(())
 }
 
+/// Visits the reference a module mirror owns (`md_name`), for the C API's cycle detection
+/// (`cycles::owned`).
+///
+/// # Safety
+/// `op` is a Module mirror.
+pub unsafe fn visit_owned(op: *mut PyObject, f: &mut dyn FnMut(*mut PyObject)) {
+    // SAFETY: a module mirror; `md_name` is null or an owned reference.
+    let name = unsafe { (*op.cast::<PyModuleObject>()).md_name };
+    if !name.is_null() {
+        f(name);
+    }
+}
+
 /// The module died: `m_free` (CPython's `module_dealloc` rule), then the state and name.
 unsafe fn module_clear(rt: &mut Rt, op: *mut PyObject) {
     let module = op.cast::<PyModuleObject>();
@@ -218,7 +231,7 @@ unsafe fn module_clear(rt: &mut Rt, op: *mut PyObject) {
 /// The end of a bound subinterpreter (ADR 0113 §7, CPython's `finalize_modules`): every live
 /// module with a state hook gets `m_clear`, then `m_free`, and its state is freed; errors are
 /// reported as unraisable.
-pub(crate) fn finalize_all(rt: &mut Rt) {
+pub fn finalize_all(rt: &mut Rt) {
     // SAFETY: after init, by the holder of the C API lock; the objects are only collected.
     let modules: Vec<*mut PyObject> = unsafe { crate::state() }
         .bindings
