@@ -282,6 +282,11 @@ fn take(rt: &mut Rt, this: Value, end: End) -> PyResult<Value> {
 fn append(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     push(rt, this, value, End::Right)
 }
+
+/// `deque.append(value)` on a deque, for native callers ([`super::deque_append`]).
+pub(super) fn append_value(rt: &mut Rt, this: Value, value: Value) -> PyResult<()> {
+    push(rt, this, value, End::Right).map(drop)
+}
 fn appendleft(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     push(rt, this, value, End::Left)
 }

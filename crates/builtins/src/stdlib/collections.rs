@@ -34,6 +34,12 @@ pub static ODICT_ITEMS: TypeKey = TypeKey::new("collections.odict_items");
 /// Registry identity of `odict_iterator`.
 pub static ODICT_ITERATOR: TypeKey = TypeKey::new("collections.odict_iterator");
 
+/// `deque.append(value)` on an exact `collections.deque`, without a method call (asyncio's
+/// ready queue).
+pub fn deque_append(rt: &mut Rt, this: Value, value: Value) -> PyResult<()> {
+    deque::append_value(rt, this, value)
+}
+
 /// Creates `_collections`; the importer invokes this lazily.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     let module = crate::module::new(vm, "_collections")?;

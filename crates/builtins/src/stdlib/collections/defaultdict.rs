@@ -72,7 +72,8 @@ fn missing(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     };
     // 3.14 uses dict.setdefault: a factory that inserts this key wins over its return
     // value, and an overridden __setitem__ must not run.
-    let storage = Gc::<dict::Dict>::downcast(this).expect("defaultdict descriptor checked receiver");
+    let storage =
+        Gc::<dict::Dict>::downcast(this).expect("defaultdict descriptor checked receiver");
     dict::setdefault(rt, storage, key, value)
 }
 /// [`missing`] from a trace: a factory that is a static class whose call without arguments
