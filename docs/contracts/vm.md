@@ -582,7 +582,10 @@ frame; it may not keep pointers into list or dict storage across such calls.
 `poll!` services `th.poll` bits (`vm.service_poll()`), in this order: `POLL_GC` → a full
 collection; `POLL_WEAKREF` (raised by the weak sweep when callbacks were queued, possibly by
 that collection) → `rt.service_weakref_callbacks()`, which runs the queued callbacks (Python;
-errors reported by the runtime) and clears the bit; `POLL_COLLECTED` (raised by the root
+errors reported by the runtime) and clears the bit (JIT trace code does not leave for it; a
+collection that ends with it still pending for the `QUEUES_DUE_COLLECTIONS`th time, or a C-API
+pending call from another thread, also raises `POLL_QUEUES_DUE`, which traces leave for and the
+service clears: jit.md §10.5 "Determinism"); `POLL_COLLECTED` (raised by the root
 source's `collection_finished`) → the collection hook with the recorded snapshot;
 `POLL_SIGNAL` → the installed `SignalHook` (G's `signal` module) on the main thread (another
 thread defers the bit to the main thread and hands the GIL over); `POLL_ASYNC_EXC` → raises the

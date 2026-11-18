@@ -707,7 +707,9 @@ impl Machine<'_> {
                     self.config.th + u64::from(Field::ThPoll.offset()),
                     Width::W32,
                 );
-                return Ok(if poll == 0 { Step::Next } else { Step::Fail });
+                // As the backends: only the trace poll bits make the trace leave.
+                let pending = poll & u64::from(abi::Thread::TRACE_POLL_BITS);
+                return Ok(if pending == 0 { Step::Next } else { Step::Fail });
             }
             IrOp::NOP | IrOp::LOOP | IrOp::PHI | IrOp::USE | IrOp::RENAME => 0,
             IrOp::BASE => self.config.base,

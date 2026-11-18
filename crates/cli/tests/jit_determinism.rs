@@ -148,12 +148,13 @@ def walk(source, rounds):
 print(walk(open(SAMPLE, encoding='utf-8').read() * 6, 30))
 ";
 
-/// The `--jit-dump=trace` lines of `program` run on `sample`, sizes masked.
-fn walk_dump(program: &std::path::Path, sample: &std::path::Path) -> (String, Vec<String>) {
+/// The `--jit-dump=trace` lines of `program` run with the argument `arg` (a sample file, a
+/// pad size), sizes masked.
+fn walk_dump(program: &std::path::Path, arg: impl AsRef<std::ffi::OsStr>) -> (String, Vec<String>) {
     let output = Command::new(support::x2())
         .args(["--jit=on", "--baseline=off", "--jit-dump=trace"])
         .arg(program)
-        .arg(sample)
+        .arg(arg)
         .env("PYTHONHASHSEED", "0")
         .output()
         .expect("run x2");
@@ -182,11 +183,12 @@ _sleeping.start()
 
 #[test]
 fn the_collectors_schedule_makes_no_trace_decisions() {
-    // A ballast list moves every later collection, so the polls they request arrive at other
-    // exits (fast exit blocks divert to the handler, root loops leave at their `POLL`), and so
-    // do another thread's GIL requests: exits taken only for a poll count nowhere, a run
-    // continues after its `POLL`, collector and signal Python waits for recordings, forced
-    // switches too, so the decisions stay the same.
+    // A ballast list moves every later collection, so the work they queue waits for other
+    // exits or interpreter polls (trace code does not leave for it), and another thread's GIL
+    // requests arrive at other exits (fast exit blocks divert to the handler, root loops leave
+    // at their `POLL`): exits taken only for a poll count nowhere, a run continues after its
+    // `POLL`, collector and signal Python waits for recordings, forced switches too, so the
+    // decisions stay the same.
     let dir = std::env::temp_dir();
     let id = std::process::id();
     let sample = dir.join(format!("x2_jit_gc_schedule_{id}.sample"));
@@ -210,6 +212,61 @@ fn the_collectors_schedule_makes_no_trace_decisions() {
         assert_eq!(plain, lines, "the {name} variant changed the decisions");
     }
     let _ = std::fs::remove_file(&sample);
+    assert!(
+        plain.iter().any(|line| line.contains("install side trace")),
+        "the program grows side traces: {plain:?}"
+    );
+}
+
+/// A loop that drops suspended generators (each collection queues their finalizers, which
+/// request `POLL_WEAKREF`) and takes a branch every seventh pass, run by a short function
+/// many times after a pad whose size (the argument) moves the collections. On x2-w48 a
+/// collection that queued work while the loop's trace ran made it leave at its `POLL`, and
+/// the pass after ran the trace's peeled first iteration, whose exit for the branch had no
+/// side trace: three of five pads changed the trace summaries.
+const QUEUED_WORK: &str = "\
+import sys
+
+
+def finishing():
+    try:
+        yield 1
+    finally:
+        pass
+
+
+def churn(k):
+    t = 0
+    for i in range(k):
+        next(finishing())
+        if i % 7 == 3:
+            t += 1
+        else:
+            t += 2
+    return t
+
+
+pad = [None] * int(sys.argv[1])
+total = 0
+for j in range(1500):
+    total += churn(60)
+print(total)
+";
+
+#[test]
+fn the_collectors_queued_work_makes_no_trace_decisions() {
+    // Trace code does not leave for the collector's queued work (`Thread::POLL_WEAKREF`): it
+    // runs at the interpreter's next poll or the next slow exit, so where a collection falls
+    // in the loop changes no path through the trace.
+    let path = std::env::temp_dir().join(format!("x2_jit_queued_work_{}.py", std::process::id()));
+    std::fs::write(&path, QUEUED_WORK).expect("write the program");
+    let (plain_out, plain) = walk_dump(&path, "0");
+    for pad in ["10", "21", "34", "100", "1000"] {
+        let (out, lines) = walk_dump(&path, pad);
+        assert_eq!(plain_out, out, "pad {pad}");
+        assert_eq!(plain, lines, "pad {pad} changed the decisions");
+    }
+    let _ = std::fs::remove_file(&path);
     assert!(
         plain.iter().any(|line| line.contains("install side trace")),
         "the program grows side traces: {plain:?}"

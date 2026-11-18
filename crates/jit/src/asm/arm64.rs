@@ -430,9 +430,10 @@ impl Backend for Arm64<'_> {
             }
             IrOp::POLL => {
                 guard_cbz(cx, true, Width::W, TMP)?;
+                // The poll word's low byte: `Thread::TRACE_POLL_BITS`.
                 let offset = i64::from(Field::ThPoll.offset());
                 cx.be
-                    .emit(enc::ldst(IntMem::LdrW, TMP, Addr::Scaled(TH, offset)))
+                    .emit(enc::ldst(IntMem::Ldrb, TMP, Addr::Scaled(TH, offset)))
             }
             IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::DIV if ins.t.is_fp() => fp_arith(cx, r, ins),
             IrOp::ADD | IrOp::ADDOV => int_arith(cx, r, ins, false),
@@ -684,10 +685,11 @@ impl Backend for Arm64<'_> {
         {
             fast_store(&mut cx.be.e, store)?;
         }
-        // The slots it writes above the loop frame lie below the high-water mark first (after
-        // the unsink call, which may collect).
+        // The slots it writes above the loop frame lie below the high-water mark plus the
+        // margin each collection clears (`trace::HEAD_MARGIN_MAX`); a head that writes further
+        // raises the mark first (after the unsink call, which may collect).
         let written = parent.head_extent(inherits);
-        if written > 0 {
+        if crate::trace::ExitSnapshot::head_raises(written) {
             link_note_top(cx, u64::from(written))?;
         }
         // (`unsinks`: sunk objects or wide ints, which `x2_jit_unsink` boxes.)
@@ -1005,8 +1007,7 @@ fn div_pair(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         cx.alloc1(d2, allow.without(d1))?
     };
     // (Emitted backwards: the low dividend is moved in first.)
-    cx.be
-        .emit(Ok(enc::fdiv_2d(fpr(dst), fpr(dst), fpr(tmp))))?;
+    cx.be.emit(Ok(enc::fdiv_2d(fpr(dst), fpr(dst), fpr(tmp))))?;
     cx.be.emit(Ok(enc::ins_high(fpr(tmp), fpr(d2))))?;
     cx.be.emit(Ok(enc::fp1(Fp1::Fmov, fpr(tmp), fpr(d1))))?;
     cx.be
@@ -2945,7 +2946,13 @@ pub fn assemble_into(
     input: Input<'_>,
 ) -> Result<(Assembled, usize), AsmError> {
     let handler = crate::entry::exit_handler_address() as u64;
-    let backend = Arm64::new(buffer, origin, trace_id, handler, target::CpuFeatures::detect());
+    let backend = Arm64::new(
+        buffer,
+        origin,
+        trace_id,
+        handler,
+        target::CpuFeatures::detect(),
+    );
     let (assembled, mut backend) = assemble(ir, backend, input)?;
     if let Some(error) = backend.error {
         return Err(error);
@@ -3238,12 +3245,13 @@ fn fast_block(
     for entry in wide {
         fast_wide_check(e, entry, slow)?;
     }
-    // A pending poll takes the slow path.
+    // A pending poll takes the slow path: the poll word's low byte (`Thread::TRACE_POLL_BITS`,
+    // collector work waits for the interpreter).
     e.cbz(true, Width::W, TMP2, slow).map_err(asm_error)?;
     put(
         e,
         enc::ldst(
-            IntMem::LdrW,
+            IntMem::Ldrb,
             TMP2,
             Addr::Scaled(TH, i64::from(Field::ThPoll.offset())),
         ),

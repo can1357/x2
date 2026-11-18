@@ -775,6 +775,9 @@ pub struct Engine {
     options: Options,
     /// Traces, anchors, penalties, machine code.
     state: RefCell<State>,
+    /// The largest [`crate::trace::ExitSnapshot::head_extent`] of every side trace assembled
+    /// so far within `trace::HEAD_MARGIN_MAX`, never lowered (`JitEngine::stack_margin`).
+    head_margin: Cell<u32>,
     /// Set while tracing or monitoring is on.
     inhibited: Cell<bool>,
     /// Cleared while the interpreter starts up (`JitEngine::set_recording_allowed`): trips
@@ -987,6 +990,7 @@ impl Engine {
                 mcode_failed: false,
                 stats: Stats::default(),
             }),
+            head_margin: Cell::new(0),
             inhibited: Cell::new(false),
             recording_allowed: Cell::new(true),
             generation: RefCell::new(Rc::default()),
@@ -1042,6 +1046,14 @@ impl Engine {
     /// The registered recorder and assembler, if any.
     pub fn compiler(&self) -> Option<&dyn TraceCompiler> {
         self.compiler.get().map(|compiler| &**compiler)
+    }
+
+    /// Widens the margin collections clear above the mark to a side-trace head's `extent`,
+    /// before its code can run.
+    pub fn note_head_extent(&self, extent: u32) {
+        if extent > self.head_margin.get() {
+            self.head_margin.set(extent);
+        }
     }
 
     /// The runtime constants of the inline allocation fast path (`None` before installation).
@@ -3201,15 +3213,17 @@ impl Engine {
             };
         }
         // An exit taken only because a poll is pending: a fast exit block that diverted to
-        // this handler with its hot count not run down (it tests the poll word), or a root
-        // loop's `POLL` at the loop header. When a collection request, a signal or a GIL
-        // hand-off arrives depends on the allocator's schedule (which the code cache's hits
-        // change) or the OS, not on the program: such an exit feeds no counter, no hot exit,
-        // no retirement and no run model (§10.5 "Determinism"). It restores as the block would
-        // and services the poll; after a `POLL` the run goes on in the trace as one run.
-        // (Write barriers a collection armed are taken by the blocks themselves.)
+        // this handler with its hot count not run down to zero (it tests the poll word's
+        // trace bits), or a root loop's `POLL` at the loop header. When a signal, a GIL
+        // hand-off or overdue collector work arrives depends on the OS or the allocator's
+        // schedule (which the code cache's hits change), not on the program: such an exit
+        // feeds no counter, no hot exit, no retirement and no run model (§10.5
+        // "Determinism"). It restores as the block would and services the poll; after a
+        // `POLL` the run goes on in the trace as one run. Collector work alone
+        // (`POLL_WEAKREF`) makes no trace code leave: it is serviced below at an exit taken
+        // anyway. (Write barriers a collection armed are taken by the blocks themselves.)
         // SAFETY: caller contract: `th` is the running thread.
-        let polled = unsafe { (*th).pending_poll() } != 0;
+        let polled = unsafe { (*th).pending_poll() } & Thread::TRACE_POLL_BITS != 0;
         let diverted = polled
             && self.has_fast_block(id, exitno)
             && self.exit_counter(id, exitno).is_some_and(|left| left != 0);
@@ -4727,6 +4741,10 @@ impl JitEngine for Engine {
 
     fn resume(&self, _vm: &mut VmThread) {
         self.inhibited.set(false);
+    }
+
+    fn stack_margin(&self) -> usize {
+        self.head_margin.get() as usize
     }
 
     fn report_roots(&self, roots: &mut Roots<'_>, explicit: bool) {

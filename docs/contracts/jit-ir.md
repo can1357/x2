@@ -196,7 +196,7 @@ set), **M** guard bit mandatory.
 | 9 | `NE` | ref | ref | G M C | nil | negation of `EQ` |
 | 10 | `ABC` | ref | ref | G M | nil | bounds: `op2 <u op1` (op1 length i64, op2 index i64) |
 | 11 | `ERRCHK` | ref | — | G M | nil | `op1 != Value::ERR`; failing exits with the helper's exception pending (§5.4) |
-| 12 | `POLL` | — | — | G M | nil | `th.poll == 0` (32-bit volatile load at `Thread+16`) |
+| 12 | `POLL` | — | — | G M | nil | `th.poll & Thread::TRACE_POLL_BITS == 0` (8-bit volatile load of the low byte at `Thread+16`; jit.md §10.5 "Determinism") |
 | 13 | `NOP` | — | — | X | nil | nothing |
 | 14 | `BASE` | lit | lit | X | ptr | the loop frame's BASE (pinned); op1 parent trace, op2 parent exit (0 for roots) |
 | 15 | `TH` | — | — | X | ptr | the running `*mut Thread` (pinned) |
@@ -1137,8 +1137,10 @@ The side trace's IR, before anything that may collect:
 1. Unchecked `SLOAD`s (flag `PARENT`) of the inherit slots: `val` for items and `Value`
    fields, `tuple`/`list` for an iterator's sequence, `obj` for a generator. A collection or
    call refills the stack above the loop frame's top (§6.2), so these loads come first. The
-   head raises `th.high_water` over the inherit slots it writes (`ExitSnapshot::head_extent`,
-   gc.md "G1 and the high-water mark").
+   head writes the inherit slots without raising `th.high_water`; each collection clears
+   the margin above the mark that covers them (`ExitSnapshot::head_extent`,
+   `JitEngine::stack_margin`, gc.md "G1 and the high-water mark"); debug builds check the
+   loads' order (`ir::verify::verify_inherit_loads`).
 2. The **first copy**: each object allocated after the objects it stores or iterates, its
    stores right after it. The slot map names it in the slots whose exit entry was the object.
 3. **Snapshot 0** at the exit pc, its map led by `S g@k=v~` entries for the exit's delayed image

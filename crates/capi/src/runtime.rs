@@ -2161,8 +2161,11 @@ pub extern "C" fn Py_AddPendingCall(
     }
     let poll = POLL.load(Ordering::Acquire);
     if !poll.is_null() {
+        // Due at once, inside JIT traces too: when another thread queues a call depends on
+        // the OS, never on the allocator's schedule.
+        let bits = Thread::POLL_WEAKREF | Thread::POLL_QUEUES_DUE;
         // SAFETY: the poll word lives as long as the interpreter.
-        unsafe { (*poll).fetch_or(Thread::POLL_WEAKREF, Ordering::Relaxed) };
+        unsafe { (*poll).fetch_or(bits, Ordering::Relaxed) };
     }
     0
 }

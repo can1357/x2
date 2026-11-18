@@ -111,9 +111,20 @@ impl Thread {
     pub const POLL_SIGNAL: u32 = 1 << 1;
     /// [`Self::poll`] bit: an asynchronous exception was delivered to this thread.
     pub const POLL_ASYNC_EXC: u32 = 1 << 2;
+    /// [`Self::poll`] bit: the work [`Self::POLL_WEAKREF`] requested must not wait for JIT
+    /// trace code to leave.
+    ///
+    /// It has waited through further collections (the vm's `QUEUES_DUE_COLLECTIONS`), or
+    /// another thread queued a C-API pending call. Trace code leaves for it (it is in
+    /// [`Self::TRACE_POLL_BITS`]); the service is `POLL_WEAKREF`'s.
+    pub const POLL_QUEUES_DUE: u32 = 1 << 3;
     /// [`Self::poll`] bit: requests the "collector queues" service (Phase 7,
     /// `docs/contracts/gc.md`): queued weak-reference callbacks run first, then finalizers.
-    pub const POLL_WEAKREF: u32 = 1 << 3;
+    ///
+    /// Outside [`Self::TRACE_POLL_BITS`]: JIT trace code does not leave for it, since when a
+    /// collection queues work depends on the allocator's schedule, not on the program; the
+    /// work runs at the interpreter's next poll or the trace's next exit.
+    pub const POLL_WEAKREF: u32 = 1 << 8;
     /// [`Self::poll`] bit: a collection finished and its statistics await the collection hook.
     pub const POLL_COLLECTED: u32 = 1 << 4;
     /// [`Self::poll`] bit: another thread has waited a switch interval for the GIL; the
@@ -122,6 +133,11 @@ impl Thread {
     /// [`Self::poll`] bit: `sys.remote_exec` posted a script for the main thread, which runs
     /// it at its next eval-breaker check (ADR 0122); blocking calls are not interrupted.
     pub const POLL_REMOTE: u32 = 1 << 6;
+    /// The poll bits JIT trace code leaves for: every bit but [`Self::POLL_WEAKREF`].
+    ///
+    /// They are the low byte of [`Self::poll`], which a loop trace's `POLL` and its fast
+    /// exit blocks load (docs/contracts/jit.md §10.5 "Determinism").
+    pub const TRACE_POLL_BITS: u32 = 0xff;
     /// CPython's default recursion limit.
     pub const DEFAULT_RECURSION_LIMIT: u32 = 1000;
 

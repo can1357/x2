@@ -372,8 +372,9 @@ impl Backend for X64<'_> {
             }
             IrOp::POLL => {
                 guard(cx, Cond::Ne)?;
+                // The poll word's low byte: `Thread::TRACE_POLL_BITS`.
                 let poll = Mem::base(TH, Field::ThPoll.offset() as i32);
-                cx.be.e.alu_mi(Alu::Cmp, Width::W32, poll, 0);
+                cx.be.e.alu_mi8(Alu::Cmp, poll, 0);
                 Ok(())
             }
             IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::DIV if ins.t.is_fp() => fp_arith(cx, r, ins),
@@ -620,10 +621,11 @@ impl Backend for X64<'_> {
         for store in stores.iter().rev() {
             delayed_store(cx, store, scratch)?;
         }
-        // The slots it writes above the loop frame lie below the high-water mark first (after
-        // the unsink call, which may collect).
+        // The slots it writes above the loop frame lie below the high-water mark plus the
+        // margin each collection clears (`trace::HEAD_MARGIN_MAX`); a head that writes further
+        // raises the mark first (after the unsink call, which may collect).
         let written = parent.head_extent(inherits);
-        if written > 0 {
+        if crate::trace::ExitSnapshot::head_raises(written) {
             let high_water = Mem::base(TH, Field::ThHighWater.offset() as i32);
             let raised = cx.be.e.addr();
             cx.be.e.mov_mr(Width::W64, high_water, TMP);
@@ -3288,14 +3290,10 @@ pub fn fast_exits(
         for entry in wides.filter(|entry| entry.ty == crate::trace::BoxType::Wide) {
             fast_wide_check(&mut e, entry, slow)?;
         }
-        // The hot count and pending polls.
+        // The hot count and pending polls: the poll word's low byte
+        // (`Thread::TRACE_POLL_BITS`, collector work waits for the interpreter).
         e.jcc32(Cond::Ne, slow).map_err(asm_error)?;
-        e.alu_mi(
-            Alu::Cmp,
-            Width::W32,
-            Mem::base(TH, Field::ThPoll.offset() as i32),
-            0,
-        );
+        e.alu_mi8(Alu::Cmp, Mem::base(TH, Field::ThPoll.offset() as i32), 0);
         e.jcc32(Cond::E, slow).map_err(asm_error)?;
         e.alu_mi(Alu::Sub, Width::W32, Mem::base(TMP, 0), 1);
         e.load_imm(TMP, counters.wrapping_add(4 * u64::from(exitno)), true);

@@ -456,8 +456,10 @@ objects the same way, first, through `x2_jit_unsink_handler` and `exit::x2_jit_u
 (jit-ir.md §5.6), taking the parent exit when that fails, unless the side trace inherits
 them (`IrBuf::inherits`, jit-ir.md §5.11, behind `ir::inherit::ENABLED`): then the head makes no
 unsink call and writes the inherit slots instead. A head that writes slots above the loop
-frame (an inlined frame's, the inherit slots) raises the high-water mark over them after its
-unsink call and before its stores (`ExitSnapshot::head_extent`). A fast exit block of a snapshot
+frame (an inlined frame's, the inherit slots) leaves them to the margin every collection
+clears above the high-water mark (`ExitSnapshot::head_extent`, `JitEngine::stack_margin`, gc.md
+"G1 and the high-water mark"); only one that writes more than `trace::HEAD_MARGIN_MAX` slots
+raises the mark, after its unsink call and before its stores. A fast exit block of a snapshot
 with sunk objects calls it too, before its write-barrier tests (the call may collect), and
 nothing after the call may take the slow path: the handler would materialise the sunk
 objects a second time and drop the first ones unused, which a finalizer shows (an
@@ -777,7 +779,9 @@ now; a loop that runs past 4056 passes during an import is traced.
   (`asm::{x64,arm64}::fast_exits`), its stub patched to jump there: it decrements the exit's
   hot counter (`Engine::exit_counters`, a `u32` per exit armed with `hotexit`, RW memory owned
   by the engine until the next flush), takes the slow path (the stub's old code, through
-  `x2_jit_exit`) when it reaches zero or a poll is pending, else writes the snapshot's
+  `x2_jit_exit`) when it reaches zero or a trace poll bit is pending (the poll word's low
+  byte, `Thread::TRACE_POLL_BITS`: not the collector's queued work, §10.5
+  "Determinism"), else writes the snapshot's
   entries boxed into their slots, raises the high-water mark, publishes `th.pc`/`th.base` and
   returns `EXIT_CONTINUE` from the `x2_jit_enter` frame. A slow exit with a zero counter is
   hot (side-trace start) and re-arms the counter (`u32::MAX` when nothing can grow there).
@@ -801,10 +805,24 @@ now; a loop that runs past 4056 passes during an import is traced.
   use the modelled run times above, recordings the count budgets. Two runs of a program
   (same seed, same options) print the same `--jit-dump=trace` sequence, but for machine-code
   sizes, which depend on the addresses constants load
-  (`crates/cli/tests/jit_determinism.rs`). Nor does any decision read the collector's schedule:
-  an exit taken only because a poll is pending (a fast exit block diverted to the handler with
-  its hot count not run down, or a root loop's `POLL` at its header) restores, services the poll
-  and counts nowhere (no exit count, hot exit, retirement or modelled slow exit). A fast exit
+  (`crates/cli/tests/jit_determinism.rs`). Nor does any decision read the collector's schedule.
+  Trace code does not leave for the work a collection queues (`Thread::POLL_WEAKREF`:
+  weak-reference callbacks, finalizers, C-API releases): a loop's `POLL` and the fast exit
+  blocks load only the poll word's low byte (`Thread::TRACE_POLL_BITS`), and the work runs at
+  the interpreter's next poll or at the next slow exit (`x2_jit_exit` services every pending
+  bit). Leaving for it changed the path: the run re-entered the trace at its start, whose
+  peeled first iteration has other exits, hot counters and side traces than the loop body it
+  interrupted (fuzz findings `n-x2-w48-192728074759517` and `n-x2-w48-113379044930494`: one
+  entry more of a stitch or loop trace; the fuzzer ran both runs of a pair in a directory its
+  other workers changed, and the import system's listing of the script's directory moved the
+  collections). Work still queued when `QUEUES_DUE_COLLECTIONS` (4) collections have ended
+  raises `Thread::POLL_QUEUES_DUE`, which trace code leaves for, so the memory the queues hold
+  stays bounded (a C-API pending call from another thread raises it at once): a run of trace
+  code across that many collections without an interpreter poll or a slow exit is the case
+  left where the schedule reaches decisions. An exit taken only because a trace poll bit is
+  pending (a fast exit block diverted to the handler with its hot count not run down to zero,
+  or a root loop's `POLL` at its header) restores, services the poll and counts nowhere (no
+  exit count, hot exit, retirement or modelled slow exit). A fast exit
   block never diverts for a write barrier a collection armed: it calls the `barrier` helper
   itself (saving the call-clobbered registers its snapshot names) before writing. Neither do
   the slow exits of the Python the poll runs there (finalizers, callbacks, signal handlers,
@@ -820,7 +838,8 @@ now; a loop that runs past 4056 passes during an import is traced.
   collection is requested depends on what was allocated before, which a code-cache hit for an
   imported module changes (fuzz finding `n-x2-w22-98557030092698`: on x2-w22 a run with
   `X2_CODE_CACHE=0`, or with one ballast allocation at the start, decided differently). The
-  test runs the program again with a ballast allocation that moves every collection.
+  test runs the program again with a ballast allocation that moves every collection, and a
+  loop that drops suspended generators (finalizers) with pads that move its collections.
 
 - **Listings** (`jit::listing`). With `--jit-dump=asm` or `bc`, or the profiler hooks on,
   the assembler records where each IR instruction's code starts (`asm::Input::marks`,

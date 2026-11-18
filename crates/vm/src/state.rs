@@ -395,6 +395,11 @@ const INTRINSICS: usize = 10;
 /// release aborts it (docs/design/threads.md §7.3): a loop recording ends within an iteration,
 /// a recording suspended around a callee that never returns would starve the other threads.
 const MAX_DEFERRED_SWITCHES: u32 = 1024;
+/// How many collections may end with the collector's queues (`POLL_WEAKREF`) unserviced
+/// before they request `POLL_QUEUES_DUE`, which JIT trace code leaves for (docs/contracts/jit.md
+/// §10.5 "Determinism"): queued work waits at most three further collections inside traces,
+/// which bounds the memory it holds (the service frees C-API objects).
+const QUEUES_DUE_COLLECTIONS: u8 = 4;
 /// Number of `LOAD_COMMON_CONST` ids ([`abi::CommonConst`]).
 const COMMON_CONSTS: usize = 5;
 
@@ -477,6 +482,9 @@ pub struct VmThread {
     collections_suppressed: bool,
     /// True while [`Self::service_collector_queues`] runs.
     servicing_queues: bool,
+    /// Collections that ended with `POLL_WEAKREF` pending since the queues were last serviced
+    /// ([`QUEUES_DUE_COLLECTIONS`]).
+    queued_collections: u8,
     /// While [`Self::service_collector_queues`] runs: the frame whose poll or `gc.collect()`
     /// started it (CPython's `gcstate->frame`); null otherwise.
     gc_frame: *mut Value,
@@ -642,6 +650,7 @@ impl VmThread {
             collection_pending: None,
             collections_suppressed: false,
             servicing_queues: false,
+            queued_collections: 0,
             gc_frame: null_mut(),
             flush_hook: None,
             driver_native_sp: null(),
@@ -2087,6 +2096,7 @@ impl VmThread {
             return Ok(());
         }
         self.servicing_queues = true;
+        self.queued_collections = 0;
         self.gc_frame = self.rt.th.base;
         self.rt.service_weakref_callbacks();
         while let Some(object) = self.rt.heap_mut().pop_finalizer() {
@@ -2326,6 +2336,7 @@ impl VmThread {
             if self.rt.heap().automatic_collection() && !self.servicing_queues {
                 self.service_collector_queues()?;
             } else {
+                self.queued_collections = 0;
                 self.rt.th.clear_poll(Thread::POLL_WEAKREF);
             }
         }
@@ -2555,6 +2566,16 @@ impl RootSource for VmRoots {
             }
             if stats.finalizers_pending > 0 {
                 (*vm).rt.th.request_poll(Thread::POLL_WEAKREF);
+            }
+            // JIT trace code does not leave for `POLL_WEAKREF` (docs/contracts/jit.md §10.5
+            // "Determinism"): work it still waits for at the end of a further collection is
+            // due everywhere.
+            if (*vm).rt.th.pending_poll() & Thread::POLL_WEAKREF != 0 {
+                let waited = (*vm).queued_collections.saturating_add(1);
+                (*vm).queued_collections = waited;
+                if waited >= QUEUES_DUE_COLLECTIONS {
+                    (*vm).rt.th.request_poll(Thread::POLL_QUEUES_DUE);
+                }
             }
         }
     }
