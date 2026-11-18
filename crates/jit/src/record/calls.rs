@@ -66,6 +66,8 @@ enum Leaf {
     Floor,
     /// The `range` class.
     Range,
+    /// The one-argument `type` constructor.
+    Type,
     /// `builtins.ord`.
     Ord,
     /// `builtins.iter` of one builtin container.
@@ -1660,8 +1662,13 @@ fn is_builtin(rt: &Rt, callee: Value, name: &str) -> bool {
 
 /// The leaf `callee` is: the `range` class, or a `builtins` or `math` function by name.
 fn leaf_of(rt: &Rt, callee: Value) -> Option<Leaf> {
-    if Gc::<Type>::downcast(callee) == Some(rt.ty(BuiltinType::Range)) {
-        return Some(Leaf::Range);
+    if let Some(ty) = Gc::<Type>::downcast(callee) {
+        if ty == rt.ty(BuiltinType::Range) {
+            return Some(Leaf::Range);
+        }
+        if ty == rt.ty(BuiltinType::Type) {
+            return Some(Leaf::Type);
+        }
     }
     let (name, def_name) = module_function(rt, callee)?;
     if text_is(name, "builtins") {
@@ -1706,6 +1713,7 @@ fn accepts(rt: &Rt, leaf: Leaf, args: &[Value], count: usize) -> bool {
             matches!(x.kind(), Kind::List | Kind::Tuple | Kind::Str | Kind::Dict)
                 || rt.is_exact(*x, BuiltinType::Range)
         }
+        (Leaf::Type, [_]) => true,
         (Leaf::Ord, [x]) => Gc::<Str>::exact(*x)
             .and_then(string::single_code_point)
             .is_some(),
@@ -1886,6 +1894,10 @@ fn emit_leaf(
 ) -> RecResult<IrRef> {
     let first = args.start;
     match leaf {
+        Leaf::Type => {
+            let value = value_ref(rec, first)?;
+            helpers::call(rec, helpers::TYPE_OF, &[value])
+        }
         Leaf::Len => {
             let x = if values[0].kind() == Kind::Obj {
                 let dict = access::dict_slot(runtime(rec), values[0], Slot::Len)

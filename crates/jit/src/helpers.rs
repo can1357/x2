@@ -423,6 +423,8 @@ pub const BYTES_EQ: CallId = CallId(97);
 pub const BYTES_ADD: CallId = CallId(98);
 /// A checked native iterator step, or `MISSING` when the ordinary step is required.
 pub const NEXT_FAST: CallId = CallId(99);
+/// The type object returned by the single-argument `type(x)`.
+pub const TYPE_OF: CallId = CallId(100);
 /// The C library's `pow` (what `float.__pow__` computes for a positive finite base and a
 /// finite exponent; the trace guards both and that the result is finite).
 pub const POW: CallId = CallId(89);
@@ -497,7 +499,7 @@ unsafe extern "C" {
 }
 
 /// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 100]> = LazyLock::new(|| {
+static TABLE: LazyLock<[CallInfo; 101]> = LazyLock::new(|| {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -1210,6 +1212,13 @@ static TABLE: LazyLock<[CallInfo; 100]> = LazyLock::new(|| {
             IrType::VAL,
             ALLOC_RAISE_STORE,
         ),
+        entry(
+            "type_of",
+            type_of as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            Effects::LOAD,
+        ),
     ]
 });
 
@@ -1653,6 +1662,13 @@ unsafe extern "C" fn bytes_add(th: *mut Thread, a: Value, b: Value, inplace: i64
         objects::bytes::inplace_concat_exact(rt, a, b)
     };
     result.map_or(Value::MISSING.to_bits(), to_abi)
+}
+
+/// [`TYPE_OF`]; `th` and the operand are live.
+unsafe extern "C" fn type_of(th: *mut Thread, operand: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    rt.type_of(operand).value(rt).to_bits()
 }
 
 /// [`NEXT_FAST`]; `th` is published and the iterator is live.
@@ -3365,6 +3381,7 @@ mod tests {
             (BYTES_EQ, "bytes_eq"),
             (BYTES_ADD, "bytes_add"),
             (NEXT_FAST, "next_fast"),
+            (TYPE_OF, "type_of"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");
         for (id, name) in names {

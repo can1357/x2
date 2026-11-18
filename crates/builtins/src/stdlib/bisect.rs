@@ -284,9 +284,69 @@ fn search(rt: &mut Rt, args: &Arguments, item: Value, side: Side) -> PyResult<is
 }
 
 fn bisect(rt: &mut Rt, name: &str, args: &[Value], names: Value, side: Side) -> PyResult<Value> {
+    if let Some(result) = trace_bisect(rt, args, names, side) {
+        return result;
+    }
     let args = bind(rt, name, args, names)?;
     let index = search(rt, &args, args.item, side)?;
     int::from_i64(rt, index as i64)
+}
+
+// Update both bounds as selections. Float equality and unordered compares retain the
+// strict `<` of bisect_left, and the negated `<` (not `>=`) of bisect_right.
+fn float_position(
+    mut hi: usize,
+    mut item_at: impl FnMut(usize) -> Option<Value>,
+    item: f64,
+    side: Side,
+) -> Option<usize> {
+    let mut lo = 0;
+    while lo < hi {
+        let mid = lo.midpoint(hi);
+        let element = item_at(mid)?;
+        if !element.is_float() {
+            return None;
+        }
+        let element = element.as_f64();
+        let advance = match side {
+            Side::Left => element < item,
+            Side::Right => !(item < element),
+        };
+        lo = if advance { mid + 1 } else { lo };
+        hi = if advance { hi } else { mid };
+    }
+    Some(lo)
+}
+
+fn trace_bisect(
+    rt: &mut Rt,
+    args: &[Value],
+    names: Value,
+    side: Side,
+) -> Option<PyResult<Value>> {
+    let &[sequence, item] = args else {
+        return None;
+    };
+    if !names.is_none() || !item.is_float() {
+        return None;
+    }
+    let item = item.as_f64();
+    let index = if let Some(items) = Gc::<list::List>::exact(sequence) {
+        float_position(list::len(items), |i| list::item_at(items, i), item, side)?
+    } else {
+        let items = Gc::<tuple::Tuple>::exact(sequence)?;
+        let items = tuple::as_slice(&items);
+        float_position(items.len(), |i| items.get(i).copied(), item, side)?
+    };
+    Some(int::from_i64(rt, index as i64))
+}
+
+fn trace_left(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    trace_bisect(rt, args, names, Side::Left)
+}
+
+fn trace_right(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    trace_bisect(rt, args, names, Side::Right)
 }
 
 fn insort(rt: &mut Rt, name: &str, args: &[Value], names: Value, side: Side) -> PyResult<Value> {
@@ -323,8 +383,8 @@ fn insort_right(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult
 }
 
 static METHODS: &[MethodDef] = &[
-    MethodDef::method("bisect_left", NativeFn::Keywords(bisect_left)),
-    MethodDef::method("bisect_right", NativeFn::Keywords(bisect_right)),
+    MethodDef::method("bisect_left", NativeFn::Keywords(bisect_left)).with_trace(trace_left),
+    MethodDef::method("bisect_right", NativeFn::Keywords(bisect_right)).with_trace(trace_right),
     MethodDef::method("insort_left", NativeFn::Keywords(insort_left)),
     MethodDef::method("insort_right", NativeFn::Keywords(insort_right)),
 ];

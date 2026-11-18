@@ -615,6 +615,25 @@ pub fn encode_builtin(
     .into_value(rt)
 }
 
+pub(super) fn trace_encode(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    if !crate::codec_registry::ascii_codec_call(args, names) {
+        return None;
+    }
+    let text = Gc::<Str>::downcast(this)?;
+    if !super::is_ascii(text) {
+        return None;
+    }
+    let data = super::narrow_units(&text)?;
+    let result = bytes::from_bytes(rt, data);
+    core::hint::black_box(text);
+    Some(result)
+}
+
 /// Encode a string, returning registry-provided bytes directly without copying.
 pub(super) fn encode_method(
     rt: &mut Rt,
@@ -622,6 +641,9 @@ pub(super) fn encode_method(
     args: &[Value],
     kwnames: Value,
 ) -> PyResult<Value> {
+    if let Some(result) = trace_encode(rt, this, args, kwnames) {
+        return result;
+    }
     let args =
         super::methods::arguments(rt, args, kwnames, "encode", &["encoding", "errors"], 0, 0)?;
     rt.check_codec_arguments(args[0], args[1])?;

@@ -57,10 +57,10 @@ fn bind<const N: usize>(
     for i in positional..required {
         let present = i >= positional_only
             && (0..keywords).any(|k| {
-                name_text(tuple::item(
-                    Gc::<tuple::Tuple>::downcast(names).expect("keyword tuple"),
-                    k,
-                )) == parameters[i]
+                crate::module::name_is(
+                    tuple::item(Gc::<tuple::Tuple>::downcast(names).expect("keyword tuple"), k),
+                    parameters[i],
+                )
             });
         if !present {
             return Err(rt.raise(
@@ -75,15 +75,13 @@ fn bind<const N: usize>(
     }
     let mut result = Value::padded::<N>(&args[..positional]);
     for i in 0..keywords {
-        let key = name_text(tuple::item(
-            Gc::<tuple::Tuple>::downcast(names).expect("keyword tuple"),
-            i,
-        ));
+        let key = tuple::item(Gc::<tuple::Tuple>::downcast(names).expect("keyword tuple"), i);
         let Some(index) = parameters
             .iter()
-            .position(|parameter| *parameter == key)
+            .position(|parameter| crate::module::name_is(key, parameter))
             .filter(|index| *index >= positional_only)
         else {
+            let key = name_text(key);
             return Err(rt.raise(
                 Exc::TypeError,
                 format!("{name}() got an unexpected keyword argument '{key}'"),
@@ -322,6 +320,65 @@ fn getattr(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn hasattr(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     attribute::getattr_opt(rt, args[0], args[1]).map(|value| boolean(value.is_some()))
 }
+// A probe computes the current plan but doesn't execute any descriptor.
+fn plain_attribute(rt: &mut Rt, obj: Value, name: Value) -> Option<Value> {
+    use objects::attrs::LoadPlan;
+
+    if rt.type_of(obj).slot(Slot::GetAttribute) == rt.ty(BuiltinType::Module).slot(Slot::GetAttribute) {
+        return None;
+    }
+    let value = match objects::attrs::probe_load(rt, obj, name).ok()? {
+        LoadPlan::InlineValue { index, .. } => objects::instance::inline_value(obj, index)?,
+        LoadPlan::Field { field, .. } => rt.fields(obj)?.get(field as usize),
+        LoadPlan::DictValue { type_version, keys_version, index } => {
+            objects::attrs::dict_value(rt, obj, type_version, keys_version, index)?
+        }
+        LoadPlan::ClassValue { value, .. } | LoadPlan::TypeAttribute { value, .. } => value,
+        _ => return None,
+    };
+    (!value.is_unbound() && !rt.is_lazy_import(value)).then_some(value)
+}
+
+fn trace_getattr(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[obj, name, ..] = args else {
+        return None;
+    };
+    if !names.is_none() || args.len() > 3 {
+        return None;
+    }
+    plain_attribute(rt, obj, name).map(Ok)
+}
+
+fn trace_hasattr(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[obj, name] = args else {
+        return None;
+    };
+    if !names.is_none() {
+        return None;
+    }
+    plain_attribute(rt, obj, name).map(|_| Ok(Value::TRUE))
+}
+
+fn trace_sorted(rt: &mut Rt, bound: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let keys = Gc::<tuple::Tuple>::exact(names);
+    match args {
+        [_] if names.is_none() => {}
+        [_, reverse] if reverse.is_bool() && keys.is_some_and(|keys| {
+            let names = tuple::as_slice(&keys);
+            names.len() == 1 && crate::module::name_is(names[0], "reverse")
+        }) => {}
+        _ => return None,
+    }
+    let leaf = |value: Value| value.is_str() || value.is_int_or_bool() || value.is_float();
+    let comparable = if let Some(items) = Gc::<list::List>::exact(args[0]) {
+        (0..list::len(items)).all(|index| list::item_at(items, index).is_some_and(leaf))
+    } else {
+        let items = Gc::<tuple::Tuple>::exact(args[0])?;
+        tuple::as_slice(&items).iter().copied().all(leaf)
+    };
+    comparable.then(|| sorted(rt, bound, args, names))
+}
+
 fn setattr(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     attribute::setattr(rt, args[0], args[1], args[2])?;
     Ok(Value::NONE)
@@ -1061,7 +1118,8 @@ static FUNCTIONS: &[MethodDef] = &[
             max: 3,
             f: getattr,
         },
-    ),
+    )
+    .with_trace(trace_getattr),
     MethodDef::method(
         "hasattr",
         NativeFn::Positional {
@@ -1069,7 +1127,8 @@ static FUNCTIONS: &[MethodDef] = &[
             max: 2,
             f: hasattr,
         },
-    ),
+    )
+    .with_trace(trace_hasattr),
     MethodDef::method(
         "setattr",
         NativeFn::Positional {
@@ -1121,7 +1180,7 @@ static FUNCTIONS: &[MethodDef] = &[
     ),
     MethodDef::method("pow", NativeFn::Keywords(pow)),
     MethodDef::method("round", NativeFn::Keywords(round)),
-    MethodDef::method("sorted", NativeFn::Keywords(sorted)),
+    MethodDef::method("sorted", NativeFn::Keywords(sorted)).with_trace(trace_sorted),
     MethodDef::method("max", NativeFn::Keywords(max)),
     MethodDef::method("min", NativeFn::Keywords(min)),
     MethodDef::method("sum", NativeFn::Keywords(sum)),

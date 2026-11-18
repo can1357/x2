@@ -9,7 +9,7 @@ use objects::{
 };
 use vm::VmThread;
 
-static PRINT: MethodDef = MethodDef::method("print", NativeFn::Keywords(print));
+static PRINT: MethodDef = MethodDef::method("print", NativeFn::Keywords(print)).with_trace(trace_print);
 static INPUT: MethodDef = MethodDef::method("input", NativeFn::Keywords(input));
 
 /// Installs the dedicated flush hook, which runs after shutdown finalizers.
@@ -143,6 +143,22 @@ fn print(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult<Valu
     }
     Ok(Value::NONE)
 }
+fn trace_print(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[text, file] = args else {
+        return None;
+    };
+    let keys = Gc::<tuple::Tuple>::exact(names)?;
+    let &[key] = tuple::as_slice(&keys) else {
+        return None;
+    };
+    if !module::name_is(key, "file") {
+        return None;
+    }
+    let text = Gc::<Str>::exact(text)?;
+    let end = Gc::<Str>::exact(rt.consts.latin1_chars[10])?;
+    crate::stdlib::io::exact_write_pair(rt, file, text, end)
+}
+
 fn stream_fileno(rt: &mut Rt, stream: Value) -> PyResult<Option<i64>> {
     let Ok(value) = call_method(rt, stream, "fileno", &[]) else {
         rt.clear_exception();

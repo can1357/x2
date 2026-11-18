@@ -203,7 +203,30 @@ impl Decoder<'_> {
     }
 }
 
+pub(super) fn trace_decode(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    if !crate::codec_registry::ascii_codec_call(args, names) {
+        return None;
+    }
+    let owner = Gc::<super::Bytes>::downcast(this)?;
+    let data = super::as_bytes(&owner);
+    if !data.is_ascii() {
+        return None;
+    }
+    // SAFETY: ASCII is valid UTF-8.
+    let result = string::from_str(rt, unsafe { core::str::from_utf8_unchecked(data) });
+    black_box(owner);
+    Some(result)
+}
+
 pub(super) fn decode(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
+    if let Some(result) = trace_decode(rt, this, args, kw) {
+        return result;
+    }
     let a = bind(
         rt,
         "decode",

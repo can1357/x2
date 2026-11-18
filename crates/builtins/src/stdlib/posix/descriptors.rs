@@ -346,6 +346,14 @@ macro_rules! identity {
 }
 identity!(getpid);
 identity!(getppid);
+
+fn trace_getpid(rt: &mut Rt, bound: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    (args.is_empty() && names.is_none()).then(|| getpid(rt, bound))
+}
+
+fn trace_getppid(rt: &mut Rt, bound: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    (args.is_empty() && names.is_none()).then(|| getppid(rt, bound))
+}
 identity!(getuid);
 identity!(geteuid);
 identity!(getgid);
@@ -980,8 +988,8 @@ static METHODS: &[MethodDef] = &[
             f: set_blocking,
         },
     ),
-    MethodDef::method("getpid", NativeFn::NoArgs(getpid)),
-    MethodDef::method("getppid", NativeFn::NoArgs(getppid)),
+    MethodDef::method("getpid", NativeFn::NoArgs(getpid)).with_trace(trace_getpid),
+    MethodDef::method("getppid", NativeFn::NoArgs(getppid)).with_trace(trace_getppid),
     MethodDef::method("getuid", NativeFn::NoArgs(getuid)),
     MethodDef::method("geteuid", NativeFn::NoArgs(geteuid)),
     MethodDef::method("getgid", NativeFn::NoArgs(getgid)),

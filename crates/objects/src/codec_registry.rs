@@ -22,6 +22,29 @@ use crate::layout::Gc;
 use crate::runtime::Rt;
 use crate::string::Str;
 
+/// These codecs produce the same bytes and code points for ASCII input, regardless of registry.
+pub(crate) fn ascii_codec_call(args: &[Value], names: Value) -> bool {
+    let units = |value| {
+        let text = Gc::<Str>::exact(value)?;
+        // Return the owner, so the string's borrowed contents never outlive it.
+        Some(text)
+    };
+    if !names.is_none() || args.len() > 2 {
+        return false;
+    }
+    if let Some(&name) = args.first() {
+        let Some(name) = units(name) else {
+            return false;
+        };
+        if !matches!(crate::string::narrow_units(&name), Some(b"utf-8" | b"ascii" | b"latin-1")) {
+            return false;
+        }
+    }
+    args.get(1).is_none_or(|&errors| {
+        units(errors).is_some_and(|s| crate::string::narrow_units(&s) == Some(b"strict"))
+    })
+}
+
 /// A codec name as the fixed codecs match it, into `buffer` without allocating: ASCII
 /// alphanumerics and dots lowercased, every other run one `_` between words. `None` when it
 /// outgrows `buffer`, which no fixed codec name does.

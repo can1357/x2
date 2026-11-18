@@ -1300,7 +1300,7 @@ macro_rules! common_methods {
         MethodDef::static_method("maketrans", NativeFn::Positional { min: 2, max: 2, f: methods::maketrans }),
         MethodDef::class_method("fromhex", NativeFn::OneArg(methods::fromhex)),
         MethodDef::method("hex", NativeFn::Keywords(methods::hex)),
-        MethodDef::method("decode", NativeFn::Keywords(codecs::decode)),
+        MethodDef::method("decode", NativeFn::Keywords(codecs::decode)).with_trace(codecs::trace_decode),
         $($extra,)*
     ] };
 }
