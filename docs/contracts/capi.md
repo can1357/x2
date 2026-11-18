@@ -262,7 +262,7 @@ such as numpy's `float64` or `str_`), `mirror::create` allocates that many bytes
 | `Native = 2` | `PyObject` + `tp_basicsize` | W2 | extension instance over `object` (§9) |
 | `Type = 3` | `PyHeapTypeObject` | W3 | every field (§8) |
 | `Module = 4` | `PyModuleObject` (Tools' header) | W6 | `md_def`, `md_state`, `md_dict` (borrowed pin), name |
-| `CFunction = 5` | `PyCMethodObject` | W5 | `m_ml`, `m_self`, `m_module`, `vectorcall`, `mm_class` |
+| `CFunction = 5` | `PyCMethodObject` + x2's `descriptor` word (§4.9) | W5 | `m_ml`, `m_self`, `m_module`, `vectorcall`, `mm_class`; C-primary when `PyObject_GenericGetAttr` made it |
 | `Descr = 6` | largest `PyDescrObject` variant | W5 | `d_type`, `d_name`, `d_qualname`, `d_method`/`d_getset`/`d_member` |
 | `Long = 7` | `PyLongObject` (opaque) | W10 | private; `_PyX2_LongIsCompact/CompactValue` read the `value` |
 | `Float = 8` | `PyFloatObject` | W10 | `ob_fval` |
@@ -418,7 +418,12 @@ mirror::free_object(op)` frees a block whose last reference is gone (Core and W2
   the view is `PyBuffer_FillInfo` over the object's data (`internal` null for `bytes`, which
   counts nothing; for a `bytearray` the array's own `ExportCounter` raised by `enter()`, its
   address tagged with bit 0 in `internal` and lowered by `PyBuffer_Release`); `view->obj`'s
-  counted reference keeps the object rooted (§10.3). An extension
+  counted reference keeps the object rooted (§10.3). An exact `memoryview` asked for
+  `PyBUF_SIMPLE`/`PyBUF_WRITABLE` whose layout is at most one-dimensional and C-contiguous is
+  filled the same way from its own export (`buffer::raw_parts`; CPython's `memory_getbuf`:
+  `ndim` 1, no format, shape or strides, the base `itemsize`), its acquisition counted in the
+  view's `ExportCounter` (`buffer::memoryview_exports`, tagged in `internal`), so `release()`
+  refuses while C holds it; other requests and layouts take the hold. An extension
   instance (`CObject`) whose type
   chain has a C `bf_getbuffer` (reverse trampolines skipped,
   `types::slots_rev::is_reverse_getbuffer`) is called directly. x2 consumers of C exporters
@@ -456,7 +461,16 @@ mirror::free_object(op)` frees a block whose last reference is gone (Core and W2
 - **Mirror kinds**: `CFunction` mirrors (`PyCMethodObject`) hold `m_ml` (the C definition, or
   a synthesized `METH_VARARGS|METH_KEYWORDS` one for x2 builtins, ADR 0059), an owned
   `m_self`, `m_module` (set by `PyCMethod_New`), `vectorcall` = `call::x2_vectorcall` and
-  `mm_class`. `Descr` mirrors hold owned `d_type`/`d_name` and the definition pointer of
+  `mm_class`, followed by x2's private `descriptor` word (`cfunction::CFunctionBlock`).
+  `PyObject_GenericGetAttr` (no explicit dict) that finds the `method_descriptor` of a C
+  definition on the type of an extension instance without an instance dict makes CPython's
+  `method_get` result in C (`cfunction::bound_method`, ADR 0125 §13): a C-primary
+  `CFunction` object with `m_self` = the instance (counted) and `descriptor` = a counted
+  reference to the descriptor's mirror, no x2 object; its kind `bind` makes the x2 bound
+  method (`descr::native_get` of the descriptor on `m_self`) when it crosses into Python, and a
+  result handed straight back to x2 is copied and freed (§5.3). C may keep it, call it,
+  read its fields and pass it back like any bound method; the descriptor reference keeps the
+  definition's owner alive while it lives. `Descr` mirrors hold owned `d_type`/`d_name` and the definition pointer of
   their variant (`d_method`, `d_getset`, `d_member`, `d_base`/`d_wrapped`).
 - **Calls from C** (`call.rs`): arguments are converted with `mirror::value` (the C caller
   keeps them alive) and run through `objects::call::call`; an extension object whose type has
@@ -595,10 +609,15 @@ that caller ever held it, as in CPython (`PyList_Append` reads its value and cle
 ### 5.3 Temporaries and shared hand-overs
 
 A bound mirror normally lives until its x2 object dies (the weak sweep orphans it). The
-argument tuple and keyword dict a trampoline makes for one C call (`METH_VARARGS`, `tp_new`,
-the `tp_call`/`tp_init` wrappers; never the shared empty tuple) are *temporaries*: when the
+argument tuple and keyword dict a trampoline makes for one C call (`tp_new`, the
+`tp_call`/`tp_init` wrappers; never the shared empty tuple) are *temporaries*: when the
 call returns and C holds no reference, their mirrors are unbound and freed at once
-(`mirror::release_temporary`), CPython's timing for a call's argument tuple.
+(`mirror::release_temporary`), CPython's timing for a call's argument tuple. A
+`METH_VARARGS` call's argument tuple is made in C from the arguments' C objects
+(`tuple::from_values`, CPython's `_PyTuple_FromArray`): count 1 and no x2 tuple during the
+call (`_PyObject_IsUniquelyReferenced` holds), bound only if C lets it cross into Python, freed
+by the call's release when C kept no reference, otherwise C's like any C-primary tuple (ADR
+0125 §12).
 
 A tuple, str or bytes C hands to x2 as a new reference while C keeps another
 reference (an iterator's reused result tuple, a cached object) keeps the handed-over
@@ -615,10 +634,11 @@ advances), C holds no counted reference after the hand-over, and its kind only r
 value (not `Native`, `NATIVE`, an instance of a C subtype that adds fields (its nearest
 extension type's `tp_basicsize` exceeds the kind's builtin struct), a tuple subtype (struct
 sequences keep hidden fields in C), `Type`, `Module`, `MemoryView`, `ByteArray`, `X2_REF` or
-immortal), the mirror is unbound and freed now (ADR 0125): the bound method
-`PyObject_GenericGetAttr` made, a scalar or tuple C built. A C-primary int, float, complex or
-exact tuple result that was never bound and whose only reference is the one handed over (numpy's
-scalars) is not bound at all: x2 takes the value and `_Py_Dealloc` frees the block. C code that
+immortal), the mirror is unbound and freed now (ADR 0125): a scalar or tuple C built. A C-primary int,
+float, complex, exact tuple or bound C method (§4.9) result that was never bound and whose only
+reference is the one handed over (numpy's scalars, `PyObject_GenericGetAttr`'s methods) is not
+bound at all: x2 takes the value (copies it; makes the bound method) and `_Py_Dealloc` frees
+the block. C code that
 kept an uncounted pointer to an object it returned (valid in CPython while Python holds the
 object) sees a freed block; `--gc-verify` poisons it.
 
@@ -1210,7 +1230,9 @@ Core (Wave 0) owns `Py_SIZE`, `Py_SET_SIZE`, `Py_TYPE`, `Py_IS_TYPE`, `Py_Is*`, 
   `t_handover.c` covers the early frees of ADR 0119/0125 (results, fresh numbers, bound
   methods made by a C `tp_getattro`); `t_trace_foreign.c` the C calls traces make directly
   (memory the call changes, raising calls, a callback turning `sys.setprofile` on), run under
-  `--mode jit` and `--jit-stress` too.
+  `--mode jit` and `--jit-stress` too. `t_percall.c` covers the objects of ADR 0125 §12–§17
+  (C-made bound methods and argument tuples kept by C, borrowed list items across a mutation,
+  an overridden `tp_alloc`, memoryview buffers held across `release()`).
 - `crates/capi/tests/layout.rs` (Core) compares every `ffi` struct and constant with
   `capi/tests/layout_probe.expected`, generated by compiling `capi/tests/layout_probe.c` against
   the oracle's headers.

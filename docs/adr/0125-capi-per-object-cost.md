@@ -83,6 +83,52 @@ Most of the gap was bookkeeping around objects whose life CPython ends at once:
     reused for any value (contract §4.5); `PyLong_FromLong` in a C loop no longer allocates.
 11. **Call-scope exit**: the outermost `CallScope` calls the service only when it has work
     (`gc_hooks::service_due`).
+12. **`METH_VARARGS` argument tuples** (Nov 18, CapiSub5): the tuple is made in C from the
+    arguments' C objects (`tuple::from_values`, CPython's `_PyTuple_FromArray`) instead of an
+    x2 tuple and its bound mirror. *Lifetime:* count 1 while the call runs (C may test
+    `Py_REFCNT(args) == 1` as on CPython); the trampoline releases its reference after the
+    call, which frees the tuple and its item references when C kept none; a tuple C kept
+    (stored, returned, appended) is an ordinary C-primary tuple, bound at its first crossing
+    into Python, so its identity is stable from then on. `PyTuple_GET_ITEM` pointers into it
+    stay valid while C holds the tuple (they are its owned item references).
+13. **Bound methods `PyObject_GenericGetAttr` makes** (CapiSub5): for a `method_descriptor`
+    of a C definition found on the type of an extension instance that has no instance dict,
+    `PyObject_GenericGetAttr` makes CPython's `method_get` result in C
+    (`cfunction::bound_method`): a C-primary `PyCMethodObject` (`m_ml`, `m_self` = the
+    instance, counted, `mm_class` for `METH_METHOD`) followed by x2's `descriptor` word, a
+    counted reference to the descriptor's mirror; no x2 object. *Lifetime:* C may hold it,
+    call it (`PyObject_Call`, vectorcall: it binds first), read its fields and keep it for any
+    time; its kind `bind` makes the x2 bound method (`descr::native_get` of the descriptor on
+    `m_self`) the first time it crosses into Python, after which it is an ordinary bound
+    mirror; a result handed straight back to x2 with its only reference (a C `tp_getattro`
+    returning it) is converted and freed at once (`mirror::unshared_copy`). The block holds
+    the instance and the descriptor until it is freed, so neither dies under C. Instances
+    with an instance dict, x2 objects, other descriptors and `_PyObject_GenericGetAttrWithDict`
+    keep the generic path. A subclass's or a late `__getattribute__` never reaches
+    `PyObject_GenericGetAttr` unless it calls `object.__getattribute__`/`super()`, which takes
+    the same path.
+14. **Small handed-over tuples** (CapiSub5): the copy of a C-primary tuple handed to x2
+    (`tuple::plain_items`) keeps up to eight values on the stack (rooted) instead of a heap
+    vector (numpy's shapes).
+15. **`PyObject_CallMethod` names** (CapiSub5): the method name is interned, as
+    `PyObject_GetAttrString` does. A fresh name per call was stored as the key of the global
+    method cache (`mro::lookup_cached`), whose young names are roots of the next minor
+    collection, so every call promoted its name string (numpy's `str(dtype)` and
+    `dtype.__reduce__` loops: the "1–2 objects per call kept past a collection").
+16. **`tp_alloc` of class statements** (CapiSub5): the C mirror of a Python class allocates
+    with `PyType_GenericAlloc` whatever its C base's `tp_alloc` is, as CPython's `type_new`
+    sets it; an extension's own `tp_alloc` runs only for its own type and C subtypes.
+17. **Buffers of `memoryview`** (CapiSub5): `PyObject_GetBuffer` of an exact memoryview for
+    `PyBUF_SIMPLE`/`PyBUF_WRITABLE` (at most one-dimensional, C-contiguous) fills the view from
+    the memoryview's own export and counts the acquisition in the memoryview's
+    `ExportCounter` (`objects::buffer::memoryview_exports`), as CPython's `memory_getbuf`
+    counts `exports`, instead of cloning the export into a `HeldExport`/hold. *Lifetime:* `buf`
+    stays valid while the count is raised: the memoryview refuses `release()` (and the `with`
+    exit) with CPython's `BufferError`, its own export keeps the exporter under it pinned, and
+    `view->obj`'s counted reference keeps the memoryview alive (a root) through collections;
+    `PyBuffer_Release` lowers the count. `array.array` keeps the generic export (two `Rc`
+    leases and the shape/stride vectors per acquisition in `builtins::stdlib::array::export`):
+    a direct fill needs an exporter hook outside the C API.
 
 ## Consequences
 
