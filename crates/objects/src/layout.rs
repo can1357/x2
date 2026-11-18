@@ -616,6 +616,26 @@ impl Rt {
         Ok(self.finish_object(ty, object, size, true))
     }
 
+    /// [`Rt::alloc`] for a family with a release function that this object never needs: the
+    /// sweep frees it without calling `T::release` (`gc::Heap::alloc_unreleased`).
+    ///
+    /// # Safety
+    /// Until the object dies, nothing gives it memory `T::release` would have to free.
+    #[inline(always)]
+    pub unsafe fn alloc_unreleased<T: HeapObject>(
+        &mut self,
+        ty: Gc<Type>,
+        size: usize,
+    ) -> PyResult<Gc<T>> {
+        let total = self.object_total::<T>(ty, size)?;
+        // SAFETY: forwarded caller contract.
+        let object = unsafe { self.heap.alloc_unreleased(T::KIND, ty.as_ptr().cast(), total) };
+        let Ok(object) = object else {
+            return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
+        };
+        Ok(self.finish_object(ty, object, size, true))
+    }
+
     /// [`Rt::alloc_uninit`] that leaves the object unregistered for finalization even when
     /// `ty` has `__del__`: for a native type whose own `__del__` the caller knows has nothing
     /// to do for this instance (vm's `async for` step awaitable, awaited at once, whose

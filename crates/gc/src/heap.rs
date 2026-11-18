@@ -550,7 +550,26 @@ impl Heap {
         ty: *mut OpaqueType,
         size: usize,
     ) -> Result<NonNull<GcHeader>, HeapError> {
-        self.allocate(kind, ty, size, Payload::Zeroed)
+        let release = self.kinds.release_of(kind);
+        self.allocate(kind, ty, size, Payload::Zeroed, release)
+    }
+
+    /// [`Self::alloc`] for an object of a kind with a release function that this object never
+    /// needs (an `int` whose digits are inline): its release bit stays clear, so the sweep
+    /// frees a small object without calling the function. While an allocation observer is
+    /// installed the bit is set as usual, because the observer needs every death reported.
+    ///
+    /// # Safety
+    /// Until the object dies, nothing gives it memory its kind's release function would have
+    /// to free.
+    #[inline(always)]
+    pub unsafe fn alloc_unreleased(
+        &mut self,
+        kind: ObjKind,
+        ty: *mut OpaqueType,
+        size: usize,
+    ) -> Result<NonNull<GcHeader>, HeapError> {
+        self.allocate(kind, ty, size, Payload::Zeroed, Release::NotNeeded)
     }
 
     /// [`Self::alloc`] without clearing the payload: every byte after the header holds
@@ -568,7 +587,8 @@ impl Heap {
         ty: *mut OpaqueType,
         size: usize,
     ) -> Result<NonNull<GcHeader>, HeapError> {
-        self.allocate(kind, ty, size, Payload::Uninitialised)
+        let release = self.kinds.release_of(kind);
+        self.allocate(kind, ty, size, Payload::Uninitialised, release)
     }
 
     /// The cursor of size class `class`, for compiled code that inlines the allocation fast
@@ -630,7 +650,8 @@ impl Heap {
         words
     }
 
-    /// The allocation fast path shared by [`Self::alloc`] and [`Self::alloc_uninit`].
+    /// The allocation fast path shared by [`Self::alloc`], [`Self::alloc_uninit`] and
+    /// [`Self::alloc_unreleased`]; `release` is whether a small object gets its release bit.
     #[inline(always)]
     fn allocate(
         &mut self,
@@ -638,10 +659,10 @@ impl Heap {
         ty: *mut OpaqueType,
         size: usize,
         payload: Payload,
+        release: Release,
     ) -> Result<NonNull<GcHeader>, HeapError> {
         if let Some(class) = SizeClass::for_size(size) {
             let bytes = class.bytes();
-            let release = self.kinds.release_of(kind);
             if let Some(slot) = self.cursors[class.index()].pop(bytes, release) {
                 let object = self.publish(slot, bytes, kind, ty, class.layout());
                 if matches!(payload, Payload::Zeroed) {
@@ -650,7 +671,7 @@ impl Heap {
                 return Ok(object);
             }
         }
-        self.alloc_slow(kind, ty, size, payload)
+        self.alloc_slow(kind, ty, size, payload, release)
     }
 
     /// The allocation path for empty cursors (where collection triggers are checked) and
@@ -663,6 +684,7 @@ impl Heap {
         ty: *mut OpaqueType,
         size: usize,
         payload: Payload,
+        release: Release,
     ) -> Result<NonNull<GcHeader>, HeapError> {
         assert!(!self.collecting, "allocation during a collection");
         let class = SizeClass::for_size(size);
@@ -677,7 +699,7 @@ impl Heap {
         let release = if self.observer.is_some() {
             Release::Needed
         } else {
-            self.kinds.release_of(kind)
+            release
         };
         let mut collected = false;
         loop {

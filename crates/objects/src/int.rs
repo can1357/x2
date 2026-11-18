@@ -165,9 +165,9 @@ pub fn from_big(rt: &mut Rt, value: Integer) -> PyResult<Value> {
 /// A `ty` instance holding `value` inline: one heap allocation, nothing outside the heap.
 #[inline]
 fn allocate_inline(rt: &mut Rt, ty: Gc<Type>, value: i128) -> PyResult<Value> {
-    // SAFETY: both content words are written below before anything can allocate, and the
-    // header's `aux` starts at 0 (inline).
-    let object = unsafe { rt.alloc_uninit::<BigInt>(ty, INLINE_SIZE) }?;
+    // SAFETY: the inline form (`aux` 0, as allocated) owns nothing outside the heap and never
+    // becomes wide in place.
+    let object = unsafe { rt.alloc_unreleased::<BigInt>(ty, INLINE_SIZE) }?;
     // SAFETY: this fresh allocation has space for two aligned words after the header.
     unsafe {
         object
@@ -176,9 +176,6 @@ fn allocate_inline(rt: &mut Rt, ty: Gc<Type>, value: i128) -> PyResult<Value> {
             .cast::<[u64; 2]>()
             .write([value as u64, (value >> 64) as u64]);
     }
-    // SAFETY: just allocated in the inline form (`aux` 0), which owns nothing outside the
-    // heap and never becomes wide in place, so the sweep need not run `release` on it.
-    unsafe { rt.heap_mut().clear_release(object.header_ptr()) };
     Ok(object.value(rt))
 }
 
@@ -223,50 +220,113 @@ pub fn small(value: Value) -> Option<i128> {
 /// Most 64-bit limbs stored in an inline magnitude.
 pub(crate) const MEDIUM_LIMBS: usize = 8;
 
-/// A small magnitude expanded from `i128`, or a borrow of the heap object's inline limbs.
-pub(crate) enum Digits<'a> {
-    Small([u64; 2], usize),
-    Inline(&'a [u64]),
-}
-
-impl Digits<'_> {
-    /// Normalized little-endian limbs.
-    pub fn as_slice(&self) -> &[u64] {
-        match self {
-            Self::Small(digits, len) => &digits[..*len],
-            Self::Inline(digits) => digits,
+/// The sign and normalized little-endian limbs of an int or bool whose digits need no
+/// external buffer: a value within `i128` is expanded into `scratch`, an inline magnitude is
+/// borrowed from its object. `None` for wide ints and non-integers.
+#[inline(always)]
+pub(crate) fn limbs<'a>(
+    value: &'a Value,
+    scratch: &'a mut [u64; 2],
+) -> Option<(bool, &'a [u64])> {
+    let small = if value.is_int_or_bool() {
+        i128::from(value.as_int())
+    } else {
+        let object = Gc::<BigInt>::downcast(*value)?;
+        // SAFETY: the borrowed Value roots the immutable payload for the entire borrow, and
+        // the collector never moves objects.
+        let object = unsafe { &*object.as_ptr() };
+        match object.inline() {
+            Some(small) => small,
+            None => return object.magnitude(),
         }
-    }
+    };
+    let magnitude = small.unsigned_abs();
+    *scratch = [magnitude as u64, (magnitude >> 64) as u64];
+    let len = magnitude.bit_width().div_ceil(64) as usize;
+    Some((small < 0, &scratch[..len]))
 }
 
-/// The sign and normalized limbs of an integer that does not need an external digit buffer.
-pub(crate) fn limbs(value: &Value) -> Option<(bool, Digits<'_>)> {
-    if let Some(small) = small(*value) {
-        let magnitude = small.unsigned_abs();
-        let words = [magnitude as u64, (magnitude >> 64) as u64];
-        return Some((
-            small < 0,
-            Digits::Small(words, magnitude.bit_width().div_ceil(64) as usize),
-        ));
-    }
-    let object = Gc::<BigInt>::downcast(*value)?;
-    // SAFETY: the borrowed Value roots the immutable inline payload for the entire borrow.
-    let object = unsafe { &*object.as_ptr() };
-    let (negative, digits) = object.magnitude()?;
-    Some((negative, Digits::Inline(digits)))
+/// An exact int of `capacity` zeroed limbs that owns nothing outside the heap, still in the
+/// inline `i128` form (`aux` 0) until the caller tags it.
+fn allocate_magnitude(rt: &mut Rt, ty: Gc<Type>, capacity: usize) -> PyResult<Gc<BigInt>> {
+    let size = size_of::<BigInt>() + capacity.max(2) * size_of::<u64>();
+    // SAFETY: the inline forms (`aux` 0 or a limb count) own nothing outside the heap, and
+    // an object never becomes wide in place.
+    unsafe { rt.alloc_unreleased::<BigInt>(ty, size) }
+}
+
+/// The `capacity` limbs after the header of a fresh [`allocate_magnitude`] object.
+///
+/// # Safety
+/// `object` came from `allocate_magnitude(.., capacity)` and is not yet published; the
+/// slice is not used past the next allocation.
+unsafe fn tail<'a>(object: Gc<BigInt>, capacity: usize) -> &'a mut [u64] {
+    // SAFETY: the zeroed tail holds at least `capacity` aligned words nothing else refers to.
+    unsafe { core::slice::from_raw_parts_mut(object.as_ptr().add(1).cast::<u64>(), capacity) }
+}
+
+/// Tags a fresh inline-magnitude object with its limb count and sign.
+fn set_magnitude(object: Gc<BigInt>, negative: bool, len: usize) {
+    let aux = len as u32 | if negative { NEGATIVE } else { 0 };
+    // SAFETY: the object is fresh and unpublished; no reference to its header exists.
+    unsafe { (*object.header_ptr().as_ptr()).set_aux(aux) };
 }
 
 fn allocate_limbs(rt: &mut Rt, ty: Gc<Type>, negative: bool, words: &[u64]) -> PyResult<Value> {
-    let size = size_of::<BigInt>() + size_of_val(words);
-    // SAFETY: all content words are written before the object can be observed by the GC.
-    let object = unsafe { rt.alloc_uninit::<BigInt>(ty, size) }?;
-    let aux = words.len() as u32 | if negative { NEGATIVE } else { 0 };
-    // SAFETY: the fresh tail is disjoint from the rooted input and holds exactly `words`.
-    unsafe {
-        ptr::copy_nonoverlapping(words.as_ptr(), object.as_ptr().add(1).cast(), words.len());
-        (*object.header_ptr().as_ptr()).set_aux(aux);
-        rt.heap_mut().clear_release(object.header_ptr());
+    let object = allocate_magnitude(rt, ty, words.len())?;
+    // SAFETY: just allocated with `words.len()` limbs; nothing allocates below.
+    unsafe { tail(object, words.len()) }.copy_from_slice(words);
+    set_magnitude(object, negative, words.len());
+    Ok(object.value(rt))
+}
+
+/// The exact int `±m`, where `fill` writes the magnitude `m` into `capacity` zeroed limbs
+/// (least significant first) and returns how many of them it covers, high zero limbs
+/// allowed. Within [`MEDIUM_LIMBS`] limbs `fill` computes straight into the new object,
+/// which is then trimmed, or reused in the `i128` form; it must not allocate.
+#[inline(always)]
+pub(crate) fn from_fill(
+    rt: &mut Rt,
+    negative: bool,
+    capacity: usize,
+    fill: impl FnOnce(&mut [u64]) -> usize,
+) -> PyResult<Value> {
+    if capacity <= 2 || capacity > MEDIUM_LIMBS {
+        let mut words = [0; 2 * MEDIUM_LIMBS];
+        let len = fill(&mut words[..capacity]);
+        return from_limbs(rt, negative, &words[..len]);
     }
+    let ty = rt.ty(BuiltinType::Int);
+    let object = allocate_magnitude(rt, ty, capacity)?;
+    // SAFETY: just allocated with `capacity` limbs; `words` dies before the next allocation.
+    let words = unsafe { tail(object, capacity) };
+    let len = fill(words);
+    let len = words[..len]
+        .iter()
+        .rposition(|&digit| digit != 0)
+        .map_or(0, |i| i + 1);
+    // `fill` may leave stale limbs past the length it returns.
+    let low = if len > 0 { words[0] } else { 0 };
+    let high = if len > 1 { words[1] } else { 0 };
+    if len > 2 || (high >> 63 != 0 && !(negative && high == 1 << 63 && low == 0)) {
+        set_magnitude(object, negative, len);
+        return Ok(object.value(rt));
+    }
+    // Within `i128` (the magnitude is at most 2**127, and exactly that only when negative):
+    // an immediate, or this object in the inline form it was allocated in.
+    let magnitude = (u128::from(high) << 64 | u128::from(low)) as i128;
+    let value = if negative {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    };
+    if let Ok(small) = i64::try_from(value)
+        && let Some(immediate) = Value::int(small)
+    {
+        return Ok(immediate);
+    }
+    words[0] = value as u64;
+    words[1] = (value >> 64) as u64;
     Ok(object.value(rt))
 }
 

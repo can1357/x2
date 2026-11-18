@@ -13,16 +13,16 @@ pub fn order(a: &[u64], b: &[u64]) -> Ordering {
         .then_with(|| a.iter().rev().cmp(b.iter().rev()))
 }
 
-/// Adds two magnitudes into caller-provided scratch.
+/// Adds two magnitudes into caller-provided scratch of more limbs than either.
 pub fn add(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    let (low, high) = out.split_at_mut(b.len());
     let mut carry = false;
-    for ((digit, &x), y) in out
-        .iter_mut()
-        .zip(a)
-        .zip(b.iter().copied().chain(core::iter::repeat(0)))
-    {
+    for ((digit, &x), &y) in low.iter_mut().zip(a).zip(b) {
         (*digit, carry) = x.carrying_add(y, carry);
+    }
+    for (digit, &x) in high.iter_mut().zip(&a[b.len()..]) {
+        (*digit, carry) = x.overflowing_add(u64::from(carry));
     }
     if carry {
         out[a.len()] = 1;
@@ -30,18 +30,31 @@ pub fn add(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     a.len() + usize::from(carry)
 }
 
-/// Subtracts normalized or zero-padded `b` from `a` (which must be at least as large).
+/// Subtracts normalized `b` from `a` (which must be at least as large, so no longer) into
+/// the first `a.len()` limbs of `out`.
 pub fn sub(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    let (low, high) = out[..a.len()].split_at_mut(b.len());
     let mut borrow = false;
-    for ((digit, &x), y) in out
-        .iter_mut()
-        .zip(a)
-        .zip(b.iter().copied().chain(core::iter::repeat(0)))
-    {
+    for ((digit, &x), &y) in low.iter_mut().zip(a).zip(b) {
         (*digit, borrow) = x.borrowing_sub(y, borrow);
+    }
+    for (digit, &x) in high.iter_mut().zip(&a[b.len()..]) {
+        (*digit, borrow) = x.overflowing_sub(u64::from(borrow));
     }
     debug_assert!(!borrow);
     a.len()
+}
+
+/// Replaces the magnitude `out[..len]` with `b - out[..len]` (`b` at least as large), in
+/// all `b.len()` limbs of `out`; the limbs of `out` past `len` are read as zero.
+pub fn sub_from(b: &[u64], out: &mut [u64], len: usize) -> usize {
+    let mut borrow = false;
+    for (index, (digit, &x)) in out.iter_mut().zip(b).enumerate() {
+        let y = if index < len { *digit } else { 0 };
+        (*digit, borrow) = x.borrowing_sub(y, borrow);
+    }
+    debug_assert!(!borrow);
+    b.len()
 }
 
 /// Multiplies normalized magnitudes into zeroed caller-provided scratch.

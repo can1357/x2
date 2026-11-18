@@ -2109,7 +2109,7 @@ unsafe extern "C" fn num_arith(th: *mut Thread, a: Value, b: Value, op: u32) -> 
     let Some(&op) = BinOp::ALL.get(op as usize).filter(|_| exact) else {
         return Value::UNBOUND.to_bits();
     };
-    to_abi(number::binary_op(rt, op, a, b))
+    to_abi(objects::numeric::binary(rt, op, a, b))
 }
 
 /// [`STR_BUILD`].

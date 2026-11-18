@@ -114,8 +114,9 @@ pub struct Arena {
     /// reachable in the current collection, of [`OLD`] while it holds an object that survived
     /// a collection, of [`FROZEN`] while it holds a permanent root, of [`REGISTERED`] once its
     /// object is registered for finalization, and of [`RELEASE`] while its object's kind has
-    /// a release function (the only dead objects a sweep visits). Sized by the class, so an
-    /// arena of large slots costs a few words, not a bitmap for 16-byte slots.
+    /// a release function and the object was not allocated without it
+    /// (`Heap::alloc_unreleased`): the only dead objects a sweep visits. Sized by the class,
+    /// so an arena of large slots costs a few words, not a bitmap for 16-byte slots.
     bits: Box<[u64]>,
 }
 
@@ -273,12 +274,6 @@ impl Arena {
     fn unregister(&mut self, offset: usize) {
         let slot = self.slot_of(offset);
         *self.at_mut(REGISTERED, slot / 64) &= !(1 << (slot % 64));
-    }
-
-    /// Clears the release bit of the object starting at byte `offset`.
-    fn clear_release(&mut self, offset: usize) {
-        let slot = self.slot_of(offset);
-        *self.at_mut(RELEASE, slot / 64) &= !(1 << (slot % 64));
     }
 
     /// Whether bit `offset / slot size` of bitmap `map` is set.
@@ -484,21 +479,6 @@ impl Arenas {
         Some(unsafe { arena.as_mut() }.map_or((false, false), |arena| {
             arena.mark_unless_old(offset, skip_old)
         }))
-    }
-
-    /// Clears the release bit of the arena object starting at `addr`; nothing outside the
-    /// reservation or in a chunk that is not an arena.
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "clearing writes to the arena descriptors this table owns"
-    )]
-    pub fn clear_release(&mut self, addr: usize) {
-        if let Some((arena, offset)) = self.locate(addr) {
-            // SAFETY: non-null table entries are live descriptors owned by this table.
-            if let Some(arena) = unsafe { arena.as_mut() } {
-                arena.clear_release(offset);
-            }
-        }
     }
 
     /// Records that the arena object starting at `addr` is registered for finalization:

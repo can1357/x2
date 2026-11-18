@@ -112,7 +112,8 @@ pub fn binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
             _ => {}
         }
     }
-    if let (Some(x), Some(y)) = (int::small(a), int::small(b))
+    if let Some(x) = int::small(a)
+        && let Some(y) = int::small(b)
         && let Some(result) = small_binary(rt, op, x, y)
     {
         return result;
@@ -142,49 +143,58 @@ pub fn binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
     int::with_big(a, |x| int::with_big(b, |y| integer_binary(rt, op, a, x, y)))
 }
 
-/// Operations on inline magnitudes allocate only the final Python integer.
+/// `+`, `-`, `*`, `%` and `** 2` on exact ints whose digits are inline: the result is
+/// computed straight into the one Python integer allocated (`int::from_fill`). `None` for
+/// other operators and for wide operands.
 fn medium_binary(rt: &mut Rt, op: BinOp, left: Value, right: Value) -> Option<PyResult<Value>> {
-    use int::magnitude::{add, mul, order, remainder, sub};
+    use int::magnitude::{add, mul, order, remainder, sub, sub_from};
 
     let (op, square) = match op {
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => (op, false),
         BinOp::Pow if right == Value::int(2)? => (BinOp::Mul, true),
         _ => return None,
     };
-    let (neg_a, a) = int::limbs(&left)?;
-    let (neg_b, b) = int::limbs(if square { &left } else { &right })?;
-    let (a, b) = (a.as_slice(), b.as_slice());
-    let mut words = [0; 2 * int::MEDIUM_LIMBS];
-    let (negative, len) = match op {
+    let (mut low_a, mut low_b) = ([0; 2], [0; 2]);
+    let (neg_a, a) = int::limbs(&left, &mut low_a)?;
+    let (neg_b, b) = int::limbs(if square { &left } else { &right }, &mut low_b)?;
+    // The kernel, its operands, the result's sign and an upper bound on its limbs.
+    let (op, a, b, negative, capacity) = match op {
         BinOp::Add | BinOp::Sub => {
             let neg_b = neg_b ^ (op == BinOp::Sub);
             if neg_a == neg_b {
-                (neg_a, add(a, b, &mut words))
+                (BinOp::Add, a, b, neg_a, a.len().max(b.len()) + 1)
             } else if order(a, b).is_lt() {
-                (neg_b, sub(b, a, &mut words))
+                (BinOp::Sub, b, a, neg_b, b.len())
             } else {
-                (neg_a, sub(a, b, &mut words))
+                (BinOp::Sub, a, b, neg_a, a.len())
             }
         }
-        BinOp::Mul => (neg_a != neg_b, mul(a, b, &mut words)),
-        BinOp::Mod => {
+        BinOp::Mul => (op, a, b, neg_a != neg_b, a.len() + b.len()),
+        _ => {
             if b.is_empty() {
                 return Some(Err(rt.raise(Exc::ZeroDivisionError, "division by zero")));
             }
             if neg_a == neg_b && order(a, b).is_lt() {
                 return Some(int::to_exact(rt, left));
             }
-            let len = remainder(a, b, &mut words);
-            if neg_a != neg_b && words[..len].iter().any(|&digit| digit != 0) {
-                let mut corrected = [0; int::MEDIUM_LIMBS];
-                let len = sub(b, &words[..len], &mut corrected);
-                return Some(int::from_limbs(rt, neg_b, &corrected[..len]));
-            }
-            (neg_b, len)
+            (op, a, b, neg_b, b.len())
         }
-        _ => unreachable!("operation selected above"),
     };
-    let result = int::from_limbs(rt, negative, &words[..len]);
+    let result = int::from_fill(rt, negative, capacity, |out| match op {
+        BinOp::Add => add(a, b, out),
+        BinOp::Sub => sub(a, b, out),
+        BinOp::Mul => mul(a, b, out),
+        _ => {
+            // Floor modulo: a nonzero remainder of operands with different signs is `b - r`.
+            let len = remainder(a, b, out);
+            if neg_a != neg_b && out[..len].iter().any(|&digit| digit != 0) {
+                sub_from(b, out, len)
+            } else {
+                len
+            }
+        }
+    });
+    // `a` and `b` may borrow the operands' payloads, which only these values keep alive.
     black_box((left, right));
     Some(result)
 }

@@ -254,6 +254,7 @@ a traced field.
 | `rt.register_kind::<T>()` | Register family `T` with the collector (trace, size, release, fields handling). Once, in the module's `init`, before the first allocation of the family. |
 | `rt.alloc::<T>(ty: Gc<Type>, size: usize) -> PyResult<Gc<T>>` | `size` zeroed content bytes (≥ `size_of::<T>()`, header included) plus `ty`'s fields set to `UNBOUND`. May collect. Raises `MemoryError`. Debug-asserts `ty.layout().kind == Some(T::KIND)`. |
 | `unsafe rt.alloc_uninit::<T>(ty, size) -> PyResult<Gc<T>>` | `rt.alloc` without clearing the content (header and trailing `UNBOUND` fields are written). Before the next call that can allocate, collect or verify, initialise every byte `T`'s trace and size functions read; until then only native locals may refer to it. For constructors that write every field at once. `string::unfilled_allocation(rt, length, maximum)` is the exact-`str` form (terminator written; the caller writes every code unit). |
+| `unsafe rt.alloc_unreleased::<T>(ty, size) -> PyResult<Gc<T>>` | `rt.alloc` for an object of a family with a release function that this object never needs (`Heap::alloc_unreleased`): the sweep frees it without calling `T::release`. Safety: until it dies, nothing gives it memory `release` would have to free. |
 | `rt.heap_buffer::<E>(cap) -> PyResult<NonNull<E>>` | Garbage-collected buffer (`ObjKind::Buffer`), uninitialised, 16-byte aligned. The owner reports it with `tracer.buffer(ptr)` from its trace function (a null pointer is ignored) and runs `rt.barrier(owner)` after publishing it, with no allocation in between. No free: it dies when no owner reports it. Owners on heap buffers keep `OWNS_EXTERNAL = false`. Hold the owner, not the buffer, across allocations (G2). May collect. Used by `list`, `set`/`frozenset`, and `dict` (one buffer: the entries, then the index table). |
 | `unsafe rt.resize_heap_buffer::<E>(buf, used, new_cap) -> PyResult<NonNull<E>>` | A new heap buffer holding the first `min(used, new_cap)` elements of `buf`; publish it with the barrier as above. |
 | `rt.buffer_alloc::<E>(cap) -> PyResult<NonNull<E>>` | Out-of-line buffer from the system allocator, uninitialised, counted toward the collection budget. Zero bytes → dangling pointer. |
@@ -990,8 +991,12 @@ package's §9 entry points exist with the stated semantics. Everyone also respec
   `__float__`, `__round__`, `__trunc__`, `__floor__`, `__ceil__`; `bit_length`; `int(x, base)`,
   `float(str)`; numeric hashing modulo `2**61-1`; exact mixed comparison; `int_max_str_digits`.
 - **Bigint storage and division:** above `i128`, up to eight limbs live inline. Addition,
-  subtraction, multiplication, squaring and remainder operate directly on these limbs.
-  Larger results own a `num-bigint` value with an external digit buffer. `//` can certify a
+  subtraction, multiplication, squaring and remainder operate directly on these limbs and
+  write a result of at most eight limbs straight into the new object, allocated at the
+  result's upper bound and then trimmed (its limb count only covers the result), or kept in
+  the `i128` form when the value fits; inline forms are allocated with
+  `Rt::alloc_unreleased`, so the sweep never calls `BigInt::release` for them. Larger
+  results own a `num-bigint` value with an external digit buffer. `//` can certify a
   short quotient from leading limbs; large quotients use the backend divider. `%` can fold bounded products modulo
   a word-aligned power of two minus a word. `divmod` obtains both signed results from one
   division, and returns `x` itself (or `x + y`) when `|x| < |y|`, as `%` does. Above
