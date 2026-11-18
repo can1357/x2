@@ -194,16 +194,16 @@ impl<'a> Units<'a> for Narrow<'a> {
     #[inline(always)]
     fn skip_whitespace(self, index: usize) -> usize {
         match self.0.get(index) {
-            Some(&byte) if is_whitespace(u32::from(byte)) => {
-                skip_whitespace_run(self.0, index + 1)
-            }
+            Some(&byte) if is_whitespace(u32::from(byte)) => skip_whitespace_run(self.0, index + 1),
             _ => index,
         }
     }
 
     #[inline(always)]
     fn starts_with(self, index: usize, word: &[u8]) -> bool {
-        self.0.get(index..).is_some_and(|rest| rest.starts_with(word))
+        self.0
+            .get(index..)
+            .is_some_and(|rest| rest.starts_with(word))
     }
 
     fn extend(self, range: Range<usize>, out: &mut Vec<u32>) {
@@ -469,8 +469,8 @@ fn key_slot(body: &[u8]) -> usize {
     };
     let head = word(&body[..body.len().min(8)]);
     let tail = word(&body[body.len().saturating_sub(8)..]);
-    let mixed = (head ^ tail.rotate_left(29) ^ body.len() as u64)
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mixed =
+        (head ^ tail.rotate_left(29) ^ body.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     (mixed >> (64 - KEY_SLOTS.trailing_zeros())) as usize
 }
 
@@ -489,7 +489,14 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
         match u8::try_from(first) {
             Ok(b'"') => {
                 let strict = self.config.strict;
-                return scan_string(rt, units, self.object, self.text, index as isize + 1, strict);
+                return scan_string(
+                    rt,
+                    units,
+                    self.object,
+                    self.text,
+                    index as isize + 1,
+                    strict,
+                );
             }
             Ok(b'{') => {
                 rt.check_native_stack(" while decoding a JSON object from a unicode string")?;
@@ -735,8 +742,14 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
     /// The key whose body starts at `start`, through the memo.
     fn memo_key(&self, rt: &mut Rt, start: usize) -> PyResult<(Value, usize)> {
         let strict = self.config.strict;
-        let (key, next) =
-            scan_string(rt, self.units, self.object, self.text, start as isize, strict)?;
+        let (key, next) = scan_string(
+            rt,
+            self.units,
+            self.object,
+            self.text,
+            start as isize,
+            strict,
+        )?;
         Ok((self.memoize(rt, key)?, next))
     }
 

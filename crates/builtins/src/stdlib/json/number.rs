@@ -123,7 +123,9 @@ fn eight_digits(bytes: &[u8], index: usize) -> Option<u64> {
         return None;
     }
     // Pairs of digits, then pairs of pairs: the first digit of the text is the lowest byte.
-    let pairs = (word - ZEROS).wrapping_mul(10).wrapping_add((word - ZEROS) >> 8);
+    let pairs = (word - ZEROS)
+        .wrapping_mul(10)
+        .wrapping_add((word - ZEROS) >> 8);
     let low = (pairs & 0x0000_00ff_0000_00ff).wrapping_mul(0x000f_4240_0000_0064);
     let high = ((pairs >> 16) & 0x0000_00ff_0000_00ff).wrapping_mul(0x0000_2710_0000_0001);
     Some(low.wrapping_add(high) >> 32)
@@ -190,7 +192,9 @@ const INFINITE_POWER: i32 = 0x7ff;
 /// Rust's `core::num::dec2flt::lemire::compute_float::<f64>`: the double nearest to `w * 10^q`.
 fn eisel_lemire(mut w: u64, q: i64) -> Option<f64> {
     let build = |significand: u64, power: i32| {
-        Some(f64::from_bits(significand | (power as u64) << SIGNIFICAND_BITS))
+        Some(f64::from_bits(
+            significand | (power as u64) << SIGNIFICAND_BITS,
+        ))
     };
     if w == 0 || q < pow5::SMALLEST {
         return Some(0.0);
@@ -220,10 +224,7 @@ fn eisel_lemire(mut w: u64, q: i64) -> Option<f64> {
         significand >>= -power + 1;
         significand += significand & 1;
         significand >>= 1;
-        return build(
-            significand,
-            i32::from(significand >= 1 << SIGNIFICAND_BITS),
-        );
+        return build(significand, i32::from(significand >= 1 << SIGNIFICAND_BITS));
     }
     // Exactly halfway between two doubles (only possible when `5^q` fits 64 bits): round to
     // even instead of up.

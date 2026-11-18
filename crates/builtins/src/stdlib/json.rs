@@ -432,7 +432,12 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     let module = crate::module::new(vm, "_json")?;
     let doc = string::from_str(&mut vm.rt, "json speedups\n")?;
     crate::module::add(vm, module, "__doc__", doc)?;
-    for definition in [&ENCODE_BASESTRING_ASCII, &ENCODE_BASESTRING, &SCANSTRING, &DECODE] {
+    for definition in [
+        &ENCODE_BASESTRING_ASCII,
+        &ENCODE_BASESTRING,
+        &SCANSTRING,
+        &DECODE,
+    ] {
         crate::module::native(&mut vm.rt, module, definition)?;
     }
     let scanner = scanner::install(vm)?;
