@@ -177,8 +177,9 @@ def bench_env(impl: "Impl") -> dict[str, str]:
     return env
 
 
-def measure(cmd: list[str], timeout: float, env: dict[str, str] | None = None) -> Measurement:
-    """Run ``cmd`` once, reporting wall time, the child's CPU time (user + system) and its peak resident set size in bytes."""
+def measure(cmd: list[str], timeout: float, env: dict[str, str] | None = None,
+            cwd: Path = oracle.ROOT) -> Measurement:
+    """Run ``cmd`` once in ``cwd``, reporting wall time, the child's CPU time (user + system) and its peak resident set size in bytes."""
     linux = sys.platform == "linux"
     if linux and not os.access(GNU_TIME, os.X_OK):
         oracle.die(f"{GNU_TIME} (GNU time) is needed to measure peak RSS on Linux; install the `time` package")
@@ -186,7 +187,7 @@ def measure(cmd: list[str], timeout: float, env: dict[str, str] | None = None) -
         launcher = [str(GNU_TIME), "--format=%M", f"--output={report.name}"] if linux else []
         start = time.perf_counter()
         # On Linux the run is GNU time's child: a session of its own lets a timeout kill both.
-        proc = subprocess.Popen([*launcher, *cmd], cwd=oracle.ROOT, env=env or oracle.child_env(),
+        proc = subprocess.Popen([*launcher, *cmd], cwd=cwd, env=env or oracle.child_env(),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr,
                                 start_new_session=linux)
         def kill_session() -> None:

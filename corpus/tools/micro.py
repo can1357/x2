@@ -521,6 +521,23 @@ def run(board: Board, display: Display, timeout: float) -> None:
             return
 
 
+def measure_table(impls: list[bench.Impl], programs: list[Program], runs: int, metric: str,
+                  timeout: float) -> Board:
+    """Measure ``programs`` under ``impls`` (oracle first) while drawing the table; returns the
+    finished board. ``plb_standing.py`` reuses it for its harness ratios."""
+    x2 = Path(next(impl.cmd[0] for impl in impls if not impl.is_oracle))
+    tty = sys.stdout.isatty()
+    terminal = shutil.get_terminal_size()
+    rows = [Row(program, [Cell() for _ in impls]) for program in programs]
+    board = Board(impls, rows, max(1, runs), metric, x2, Style(tty and "NO_COLOR" not in os.environ))
+    if tty:
+        board.fit(terminal.columns - 1)
+    live = tty and board.width() < terminal.columns and len(board.lines(0, terminal.lines - 1)) < terminal.lines
+    with Display(board, live) as display:
+        run(board, display, timeout)
+    return board
+
+
 def main() -> int:
     """Command-line entry point."""
     oracle.ensure()
@@ -548,17 +565,8 @@ def main() -> int:
         programs = micro_plb.programs(args.programs)
     else:
         programs = local_programs(args.programs)
-    x2 = Path(next(impl.cmd[0] for impl in impls if not impl.is_oracle))
-    tty = sys.stdout.isatty()
-    terminal = shutil.get_terminal_size()
-    rows = [Row(program, [Cell() for _ in impls]) for program in programs]
-    board = Board(impls, rows, max(1, args.runs), args.metric, x2, Style(tty and "NO_COLOR" not in os.environ))
-    if tty:
-        board.fit(terminal.columns - 1)
-    live = tty and board.width() < terminal.columns and len(board.lines(0, terminal.lines - 1)) < terminal.lines
     try:
-        with Display(board, live) as display:
-            run(board, display, args.timeout)
+        board = measure_table(impls, programs, args.runs, args.metric, args.timeout)
     except KeyboardInterrupt:
         return 130
     for problem in board.problems:

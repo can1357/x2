@@ -36,10 +36,12 @@ const USAGE: &str = "usage: cargo x <command> [args]
   bench [kernel ...] [flags]      check and time bench/ kernels; appends to bench/history.jsonl
   micro [name|path ...] [flags]   live table of x2 against the oracle on bench/micro/ snippets (or any
                                   programs) with start-up-corrected multipliers; records nothing
+  plb [problem[/variant] ...] [flags]  estimated Programming Language Benchmarks standing of x2
+                                  against V8 and LuaJIT, from published results; records nothing
   asm <crate> <symbol-substring> [--target TRIPLE]
                                   release assembly of the matching functions
 
-`cargo x <command> --help` shows the options of the Python tool behind corpus, t0, bless, lint, status, bench, micro, fuzz
+`cargo x <command> --help` shows the options of the Python tool behind corpus, t0, bless, lint, status, bench, micro, plb, fuzz
 and import-probe.";
 
 fn main() -> ExitCode {
@@ -64,6 +66,7 @@ fn dispatch(args: &[String]) -> Result<(), Failure> {
         "t0" => interpreter_tool("t0.py", rest),
         "bench" => interpreter_tool("bench.py", rest),
         "micro" => interpreter_tool("micro.py", rest),
+        "plb" => interpreter_tool("plb_standing.py", rest),
         "import-probe" => interpreter_tool("import_probe.py", rest),
         "capi-test" => capi::test_command(rest),
         "capi-sync" => capi::sync_command(rest),

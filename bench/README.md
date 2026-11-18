@@ -91,6 +91,27 @@ Both phases use process CPU time (user + system) by default, or elapsed time wit
 Clock readings still have finite resolution; very short snippets can need a larger loop to give a
 useful eval ratio. Status reports still cite `cargo x bench` lines from the history file.
 
+## Standing on Programming Language Benchmarks
+
+```sh
+cargo x plb                       # every pinned problem, x2 --jit=on
+cargo x plb nbody lru --runs=3    # chosen problems
+tools/remote.py cargo x plb       # on the x86-64 box, like PLB's Linux x86-64 runner
+```
+
+`cargo x plb` (`corpus/tools/plb_standing.py`) estimates the time PLB would publish for x2 and
+compares it with the fastest V8 runtime (node or deno) and with LuaJIT. It reads the published
+problem pages at the inputs `--plb` pins and measures x2's speedup over CPython twice: the `micro`
+table above (warm eval time against the oracle), and end to end, the best wall time of `--runs`
+fresh processes against a local CPython of PLB's minor version (`uv python install 3.13` when it is
+missing). Like PLB, the end-to-end time counts startup, imports, child processes and teardown.
+Each estimate is PLB's CPython time for the same program ÷ that speedup, best variant per problem;
+the verdict's `×` is the rival's published time ÷ the end-to-end estimate. `†` marks harness
+estimates from multiprocessing programs, whose harness time counts only the parent. The harness
+forks their workers; end to end, each interpreter keeps its own start method on Linux, as PLB
+would run it (CPython 3.13 forks, x2 starts a forkserver), and macOS forces `fork` because its
+default `spawn` breaks the upstream programs. Nothing is recorded.
+
 ## Seeing what the JIT made
 
 ```sh
