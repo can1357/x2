@@ -3,7 +3,7 @@
 use core::any::Any;
 use core::cell::{Cell, RefCell};
 use core::ops::{BitOr, BitOrAssign};
-use core::ptr::NonNull;
+use core::ptr::{self, NonNull};
 use core::slice;
 use std::rc::Rc;
 
@@ -11,7 +11,7 @@ use abi::{RootRange, Value};
 use gc::Tracer;
 
 use crate::native::NativeObject;
-use crate::{BuiltinType, ErrArg, Exc, PyResult, Rt, ValueCell, bytes, native};
+use crate::{BuiltinType, ErrArg, Exc, Gc, PyResult, Rt, ValueCell, bytes, native};
 
 mod element;
 mod indexing;
@@ -110,8 +110,12 @@ impl ExportCounter {
     }
     /// Pins an exporter until the last shared reference to this acquisition is dropped.
     pub fn acquire(counter: &Rc<Self>) -> Rc<dyn BufferLease> {
-        counter.active.set(counter.active.get() + 1);
-        Rc::new(CounterLease(Rc::clone(counter)))
+        Rc::new(Self::pin(counter))
+    }
+
+    fn pin(counter: &Rc<Self>) -> CounterLease {
+        counter.active.update(|n| n + 1);
+        CounterLease(Rc::clone(counter))
     }
 }
 
@@ -120,7 +124,7 @@ struct CounterLease(Rc<ExportCounter>);
 unsafe impl BufferLease for CounterLease {}
 impl Drop for CounterLease {
     fn drop(&mut self) {
-        self.0.active.set(self.0.active.get() - 1);
+        self.0.active.update(|n| n - 1);
     }
 }
 
@@ -186,9 +190,11 @@ impl BufferExport {
     ///
     /// # Safety
     /// All shape/stride-addressed elements fit readable backing storage; Writable grants
-    /// writable storage. shape/strides have equal length <=64, and nbytes equals
-    /// product(shape)*itemsize; itemsize may be 0 (an empty ctypes `Structure`, format
-    /// `T{}`), and then nbytes is 0. The exporter and lease keep storage stable.
+    /// writable storage. shape/strides have equal length <=64, and nbytes is at least
+    /// product(shape)*itemsize, with `nbytes` readable bytes at `data` (more only for a
+    /// ctypes object grown by `ctypes.resize()`, whose export spans the whole block as
+    /// CPython's `view->len` does); itemsize may be 0 (an empty ctypes `Structure`). The
+    /// exporter and lease keep storage stable.
     pub unsafe fn new(
         data: *mut u8,
         nbytes: usize,
@@ -271,12 +277,17 @@ impl BufferExport {
         offset
     }
 
+    /// A raw span for an export already checked for C contiguity.
+    fn span_ptr(&self) -> *const [u8] {
+        ptr::slice_from_raw_parts(self.data.as_ptr().wrapping_offset(self.offset), self.nbytes)
+    }
+
     fn span(&self) -> Option<&[u8]> {
         if !self.contiguous(Order::C) {
             return None;
         }
         // SAFETY: the exporter guarantees live readable storage; C contiguity covers nbytes.
-        Some(unsafe { slice::from_raw_parts(self.data.as_ptr().offset(self.offset), self.nbytes) })
+        Some(unsafe { &*self.span_ptr() })
     }
 
     fn copy(&self, rt: &mut Rt, order: Order) -> PyResult<Vec<u8>> {
@@ -664,13 +675,23 @@ fn with_acquired_export<R>(
     export: BufferExport,
     body: impl FnOnce(&mut Rt, &BufferExport) -> PyResult<R>,
 ) -> PyResult<R> {
-    let roots = export.roots(value);
+    with_export_roots(rt, &export.roots(value), |rt| {
+        let result = body(rt, &export);
+        export.release(rt);
+        result
+    })
+}
+
+fn with_export_roots<R>(
+    rt: &mut Rt,
+    roots: &[Value],
+    body: impl FnOnce(&mut Rt) -> PyResult<R>,
+) -> PyResult<R> {
     let mut range = RootRange::new(roots.as_ptr(), roots.len());
-    // SAFETY: node and never-resized root slots remain in this frame through cleanup.
+    // SAFETY: the node and the borrowed, immovable slots are live throughout body.
     unsafe { rt.th.link_roots(&raw mut range) };
-    let result = body(rt, &export);
-    export.release(rt);
-    // SAFETY: linked above; no fallible return bypasses cleanup/unlink.
+    let result = body(rt);
+    // SAFETY: linked above; no fallible return bypasses unlink.
     unsafe { rt.th.unlink_roots(&raw mut range) };
     result
 }
@@ -706,6 +727,41 @@ pub fn supports(rt: &mut Rt, value: Value) -> PyResult<bool> {
 /// Copies any supported bytes-like object's logical contents, including strided views.
 pub fn to_vec(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
     get(rt, value, BufferFlags::FULL_RO)?.to_vec()
+}
+
+/// Pins a C-contiguous exporter through a Python-capable callback (e.g. a ctypes audit hook).
+/// The span is valid only inside `body`. Its address stays fixed but its contents need not:
+/// never hold a Rust slice of mutable backing storage across a callback or GIL handoff.
+pub fn with_contiguous_export<R>(
+    rt: &mut Rt,
+    value: Value,
+    body: impl FnOnce(&mut Rt, *const [u8]) -> PyResult<R>,
+) -> PyResult<R> {
+    if rt.is_exact(value, BuiltinType::Bytes) {
+        let owner = Gc::<bytes::Bytes>::downcast(value).expect("exact bytes");
+        return with_export_roots(rt, slice::from_ref(&value), |rt| {
+            body(rt, bytes::as_bytes(&owner))
+        });
+    }
+    if rt.is_exact(value, BuiltinType::MemoryView) {
+        let view = receiver(&value);
+        view.live(rt)?;
+        if !view.export.contiguous(Order::C) {
+            return Err(rt.raise(
+                Exc::BufferError,
+                "memoryview: underlying buffer is not C-contiguous",
+            ));
+        }
+        // Rooting and pinning the view retains its existing acquisition; its shape, strides
+        // and lease chain need not be cloned for a scoped PyBUF_SIMPLE request.
+        let _pin = ExportCounter::pin(&view.exports);
+        return with_export_roots(rt, slice::from_ref(&value), |rt| {
+            body(rt, view.export.span_ptr())
+        });
+    }
+    with_export(rt, value, BufferFlags::SIMPLE, |rt, export| {
+        body(rt, export.span_ptr())
+    })
 }
 
 /// Lends bytes for a native-only callback; strided inputs are gathered once.
@@ -784,6 +840,12 @@ unsafe impl NativeObject for MemoryView {
 }
 
 impl MemoryView {
+    /// True only if the backing storage itself cannot change. A readonly alias
+    /// of writable storage is not immutable. The caller still needs a live pin.
+    pub const fn immutable(&self) -> bool {
+        self.export.immutable
+    }
+
     fn live(&self, rt: &mut Rt) -> PyResult<()> {
         if self.released.get() {
             Err(rt.raise(
@@ -934,6 +996,18 @@ pub struct RawParts<'a> {
     pub shape: &'a [usize],
     /// Byte step per dimension.
     pub strides: &'a [isize],
+}
+
+/// `memoryview.release()` of the memoryview `view` without the attribute lookup and call (the
+/// C API's `PyBuffer_Release` of a view it filled from a memoryview).
+///
+/// # Errors
+/// `BufferError` while other views still use its export.
+pub fn release_memoryview(rt: &mut Rt, view: Value) -> PyResult<()> {
+    if native::get::<MemoryView>(&view).is_none() {
+        return Err(rt.raise(Exc::TypeError, "release_memoryview of a non-memoryview"));
+    }
+    methods::release(rt, view).map(drop)
 }
 
 /// The [`RawParts`] of a memoryview value; `None` for other values and released views.

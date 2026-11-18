@@ -321,6 +321,7 @@ impl Rt {
     }
 
     /// Drops the pending exception, if any.
+    #[inline]
     pub fn clear_exception(&mut self) {
         self.th.exc = Value::NONE;
         self.local.pending_arg = ErrArg::Empty;
@@ -330,7 +331,18 @@ impl Rt {
     ///
     /// If building the instance raises, that exception replaces the original, as in CPython.
     /// Returns `Value::NONE` when nothing is pending.
+    #[inline]
     pub fn exception_value(&mut self) -> Value {
+        if self.lazy_class().is_some() {
+            self.materialize_pending();
+        }
+        self.th.exc
+    }
+
+    /// [`Self::exception_value`] for a lazily raised exception: builds the instance (again,
+    /// while building it raises lazily).
+    #[inline(never)]
+    fn materialize_pending(&mut self) {
         while let Some(class) = self.lazy_class() {
             let arg = mem::take(&mut self.local.pending_arg);
             self.th.exc = Value::NONE;
@@ -338,7 +350,6 @@ impl Rt {
                 self.th.exc = instance;
             }
         }
-        self.th.exc
     }
 
     /// Takes the pending exception instance out of the runtime, leaving nothing pending.
@@ -349,6 +360,7 @@ impl Rt {
     }
 
     /// The class of a lazily raised exception, if the pending exception is lazy.
+    #[inline]
     fn lazy_class(&self) -> Option<Gc<Type>> {
         let object = object_of(self.th.exc)?;
         // SAFETY: `th.exc` is a GC root, so the object is live and its header initialised.

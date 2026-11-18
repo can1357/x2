@@ -393,14 +393,6 @@ fn subtract_iterable(rt: &mut Rt, target: SetRef, source: Value) -> PyResult<()>
             Ok(())
         });
     }
-    // An exact dict's keys keep their hashes (CPython does not rehash them).
-    if let Some(source) = Gc::<crate::dict::Dict>::exact(source) {
-        let mut cursor = 0;
-        while let Some((key, hash)) = crate::dict::next_key_hash(rt, source, &mut cursor) {
-            remove_hash(rt, target, key, hash)?;
-        }
-        return Ok(());
-    }
     let iterator = container::iter(rt, source)?;
     while let Some(key) = container::next(rt, iterator)? {
         let hash = container_hash(rt, key, "set element")?;
@@ -420,6 +412,22 @@ fn multi(rt: &mut Rt, this: Value, others: &[Value], operation: Operation) -> Py
         match operation {
             Operation::Union => iterable_into(rt, result, *other)?,
             Operation::Intersection => result = intersect_iterable(rt, result, *other)?,
+            // `set_difference`: an exact dict not much smaller than the set is probed with
+            // stored hashes, so its keys are not rehashed (`difference_update` rehashes them).
+            Operation::Difference if core::ptr::eq(other, &others[0]) => {
+                if let Some(source) = Gc::<crate::dict::Dict>::exact(*other)
+                    && result.table().used.get() >> 2 <= crate::dict::len(source)
+                {
+                    let mut cursor = 0;
+                    while let Some((key, hash)) =
+                        crate::dict::next_key_hash(rt, source, &mut cursor)
+                    {
+                        remove_hash(rt, result, key, hash)?;
+                    }
+                } else {
+                    subtract_iterable(rt, result, *other)?;
+                }
+            }
             Operation::Difference => subtract_iterable(rt, result, *other)?,
             Operation::SymmetricDifference => {
                 let other = coerce(rt, *other)?;

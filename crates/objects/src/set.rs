@@ -346,6 +346,7 @@ fn add_hash(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<()> {
 
 /// [`locate`] for an immediate number or exact string: `None` when a probed element with an
 /// equal hash needs the general equality (which could run Python).
+#[inline]
 fn locate_fast(_rt: &Rt, set: SetRef, key: Value, hash: i64) -> Option<Location> {
     let table = set.table();
     if table.cap.get() == 0 {
@@ -477,6 +478,7 @@ fn any_set(rt: &mut Rt, value: Value) -> PyResult<SetRef> {
 }
 
 /// The number of elements of a set or frozenset (or subclass instance); `None` otherwise.
+#[inline]
 pub fn len_any(value: Value) -> Option<usize> {
     SetRef::downcast(value).map(|set| set.table().used.get())
 }
@@ -787,8 +789,28 @@ pub fn contains_known_int(container: Value, key: Value) -> Option<bool> {
     contains_int(SetRef::downcast(container)?.table(), key)
 }
 
-/// [`contains_fast`] for an immediate int or bool key: the probe loop alone, without the
-/// str hashing path (and the register saves it costs every call).
+/// `key in container` for an immediate int or bool `key` when the first slot of its probe
+/// sequence decides it (an identical key, an empty slot, or an empty table); `None` for
+/// anything else (a collision, another container): ask [`contains_known_int`]. No call.
+#[inline(always)]
+pub fn contains_int_first(container: Value, key: Value) -> Option<bool> {
+    let table = SetRef::downcast(container)?;
+    let table = table.table();
+    let cap = table.cap.get();
+    if cap == 0 {
+        return Some(false);
+    }
+    let hash = crate::hashing::reserve(key.as_int());
+    let first = table.entry(hash as usize & (cap - 1)).key;
+    if first == key {
+        return Some(true);
+    }
+    first.is_unbound().then_some(false)
+}
+
+/// [`contains_fast`] for an immediate int or bool key, without the str hashing path (and the
+/// register saves it costs every call): the first slot decides an identical key or an empty
+/// slot inline, [`contains_int_probe`] the rest.
 #[inline(always)]
 fn contains_int(table: &Table, key: Value) -> Option<bool> {
     let cap = table.cap.get();
@@ -796,7 +818,20 @@ fn contains_int(table: &Table, key: Value) -> Option<bool> {
         return Some(false);
     }
     let hash = crate::hashing::reserve(key.as_int());
-    let mut probe = Probe::new(hash, cap);
+    let first = table.entry(hash as usize & (cap - 1)).key;
+    if first == key {
+        return Some(true);
+    }
+    if first.is_unbound() {
+        return Some(false);
+    }
+    contains_int_probe(table, key, hash)
+}
+
+/// The whole probe sequence of [`contains_int`] (`table` allocated, `hash` the key's).
+#[inline(never)]
+fn contains_int_probe(table: &Table, key: Value, hash: i64) -> Option<bool> {
+    let mut probe = Probe::new(hash, table.cap.get());
     loop {
         let entry = table.entry(probe.slot);
         if entry.key == key {
@@ -828,6 +863,7 @@ fn contains_int(table: &Table, key: Value) -> Option<bool> {
 /// `set.add(key)` with one probe when no Python hashes or compares `key` (an immediate number
 /// or exact str): `None` when it would (nothing added), else the insertion's outcome (growing
 /// the table may raise `MemoryError`).
+#[inline]
 pub fn add_fast(rt: &mut Rt, set: Gc<Set>, key: Value) -> Option<PyResult<()>> {
     let set = SetRef::Mutable(set);
     let hash = dict::fast_key_hash(rt, key)?;
@@ -837,6 +873,7 @@ pub fn add_fast(rt: &mut Rt, set: Gc<Set>, key: Value) -> Option<PyResult<()>> {
 
 /// `set.discard(key)` with one probe when no Python hashes or compares `key`: whether it was
 /// present (and is removed now), `None` when the probe needs Python (nothing changed).
+#[inline]
 pub fn remove_fast(rt: &Rt, set: Gc<Set>, key: Value) -> Option<bool> {
     let set = SetRef::Mutable(set);
     let hash = dict::fast_key_hash(rt, key)?;

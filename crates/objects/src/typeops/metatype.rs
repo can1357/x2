@@ -387,10 +387,57 @@ fn type_set_bases(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()
             ));
         }
     }
+    set_bases(rt, ty, new_bases)
+}
+
+/// The rest of `cls.__bases__ = new_bases` once the tuple was checked (non-empty, classes
+/// only, no cycle): the layout check, then [`replace_bases`].
+fn set_bases(rt: &mut Rt, ty: Gc<Type>, new_bases: Gc<Tuple>) -> PyResult<()> {
     let new_base = mro::best_base(rt, new_bases)?;
     let old_base = ty.base.get().unwrap_or_else(|| rt.ty(BuiltinType::Object));
     mro::check_compatible(rt, old_base, new_base, "__bases__")?;
+    replace_bases(rt, ty, new_bases, new_base)
+}
 
+/// Puts the native class `ty` (also an immutable one) under `new_bases`, keeping its own
+/// instance layout: what the runtime uses to make a native class a subclass of the Python
+/// classes CPython's equivalent is (the import system's file loaders under
+/// `importlib._bootstrap_external`'s), so `isinstance` and the inherited methods agree with
+/// CPython while the native methods stay in front. Every base must lay out its instances
+/// like `ty`'s own base does (the same solid base: Python classes that only add a
+/// `__dict__` to `object`), and none may derive from `ty`.
+///
+/// # Errors
+/// `TypeError` for a base with another layout or one that derives from `ty`, or whatever an
+/// MRO computation raises.
+pub fn graft_bases(rt: &mut Rt, ty: Gc<Type>, new_bases: Gc<Tuple>) -> PyResult<()> {
+    let solid = mro::solid_base(ty);
+    for base in mro::bases_types(new_bases) {
+        if mro::is_subtype(base, ty) || mro::solid_base(base) != solid {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "cannot graft '{}' onto '{}': layout differs",
+                    ty.display_name(),
+                    base.display_name()
+                ),
+            ));
+        }
+    }
+    let keep = ty.base.get().unwrap_or_else(|| rt.ty(BuiltinType::Object));
+    replace_bases(rt, ty, new_bases, keep)
+}
+
+/// Installs `new_bases` and the layout base `new_base` on `ty`: the MRO of `ty` and its
+/// subclasses (restored if one fails), the subclass lists and the slots of the subtree.
+fn replace_bases(
+    rt: &mut Rt,
+    ty: Gc<Type>,
+    new_bases: Gc<Tuple>,
+    new_base: Gc<Type>,
+) -> PyResult<()> {
+    let value = new_bases.value(rt);
+    let old_base = ty.base.get().unwrap_or_else(|| rt.ty(BuiltinType::Object));
     let old_bases = ty.bases.get();
     ty.bases.set(rt, ty, value);
     ty.base.set(Some(new_base));
@@ -780,14 +827,24 @@ fn type_set_annotations(rt: &mut Rt, this: Value, value: Option<Value>) -> PyRes
     }
     let ns = namespace(ty);
     let cache = intern::intern_static(rt, "__annotations_cache__")?;
-    if let Some(value) = value {
-        dict::setitem(rt, ns, cache, value)?;
-    } else {
-        if dict::lookup(rt, ns, cache)?.is_none() {
-            let name = rt.name(Name::Annotations);
-            return Err(rt.raise(Exc::AttributeError, name));
+    let annotations = rt.name(Name::Annotations);
+    // An `__annotations__` the class body stored (`from __future__ import annotations`) is
+    // updated in place, and the cache dropped; otherwise only the cache changes.
+    let target = if dict::lookup(rt, ns, annotations)?.is_some() {
+        if dict::lookup(rt, ns, cache)?.is_some() {
+            dict::delitem(rt, ns, cache)?;
         }
-        dict::delitem(rt, ns, cache)?;
+        annotations
+    } else {
+        cache
+    };
+    if let Some(value) = value {
+        dict::setitem(rt, ns, target, value)?;
+    } else {
+        if dict::lookup(rt, ns, target)?.is_none() {
+            return Err(rt.raise(Exc::AttributeError, annotations));
+        }
+        dict::delitem(rt, ns, target)?;
     }
     let annotate_func = intern::intern_static(rt, "__annotate_func__")?;
     let annotate = rt.name(Name::Annotate);
@@ -866,6 +923,9 @@ fn type_get_flags(rt: &mut Rt, this: Value) -> PyResult<Value> {
         if flags.contains(flag) {
             bits |= 1 << bit;
         }
+    }
+    if ty.native_heap.get() {
+        bits |= (1 << 9) | (1 << 14);
     }
     if ty.has_flags(TypeFlags::HEAP_TYPE) {
         bits |= 1 << 14;

@@ -260,6 +260,7 @@ impl Dict {
         }
     }
 
+    #[inline]
     fn bucket(&self, slot: usize) -> usize {
         // SAFETY: probes supply slots within this initialized index allocation.
         unsafe { index::load(self.indices.get(), slot, index_width(self.slots.get())) }
@@ -295,6 +296,7 @@ impl Dict {
 
     /// Sets the keys version outside [`Dict::changed`], reporting the change to the JIT when
     /// the dict is marked ([`watch_keys_for_jit`]).
+    #[inline]
     fn set_keys_version(&self, rt: &Rt, version: u32) {
         self.keys_version.set(version);
         if self.mode.get() & MODE_JIT != 0 {
@@ -312,7 +314,9 @@ impl Dict {
 }
 
 /// Publishes an absent entry at the end of the current layout. Remember the entry
-/// index, not the hash bucket, since the visitor walks the ordered entries.
+/// index, not the hash bucket, since the visitor walks the ordered entries. Inlined: every
+/// new key goes through it, and a call costs `insert_absent` its leaf shape.
+#[inline(always)]
 fn append_entry(rt: &Rt, dict: Gc<Dict>, slot: usize, entry: Entry) {
     let index = dict.entries_len.get();
     let end = index + 1;
@@ -1058,11 +1062,13 @@ fn set_entry_value(rt: &Rt, dict: Gc<Dict>, index: usize, value: Value) {
 }
 
 /// Probes an exact string without Python calls or allocation.
+#[inline]
 pub fn get_str(dict: Gc<Dict>, key: Gc<Str>) -> Option<Value> {
     str_entry(dict, key).map(|index| entry_value(dict, index))
 }
 
 /// Finds a string-key entry without Python or allocation; oversized indices cannot be cached.
+#[inline]
 pub fn str_entry_index(dict: Gc<Dict>, key: Gc<Str>) -> Option<u32> {
     str_entry(dict, key).and_then(|index| u32::try_from(index).ok())
 }
@@ -1388,6 +1394,20 @@ pub fn set_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option
             Ok(())
         }
         vacant => insert_absent(rt, dict, key, value, hash, vacant),
+    })
+}
+
+/// `del dict[key]` for a key that hashes and compares without Python (the baseline tier's
+/// `DEL_ITEM` template): `Some(true)` once removed, `Some(false)` when absent, `None` when a
+/// probed key needs the general equality (nothing changed).
+pub fn remove_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<bool> {
+    let hash = fast_key_hash(rt, key)?;
+    Some(match locate_fast(rt, dict, key, hash)? {
+        Location::Found { slot, entry } => {
+            remove_at(rt, dict, slot, entry);
+            true
+        }
+        _ => false,
     })
 }
 

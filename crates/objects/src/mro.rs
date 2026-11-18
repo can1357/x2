@@ -89,6 +89,7 @@ impl Iterator for MroTypes {
 
 /// `issubclass(sub, sup)` for two types, by `sub`'s MRO (`PyType_IsSubtype`). Never runs
 /// Python code.
+#[inline]
 pub fn is_subtype(sub: Gc<Type>, sup: Gc<Type>) -> bool {
     if sub == sup {
         return true;

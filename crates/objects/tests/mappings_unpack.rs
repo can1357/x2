@@ -364,7 +364,7 @@ fn mapping_unpack_preserves_key_error_after_partial_insertion() {
     dict::setitem(rt, state, i(5), i(3)).expect("KeyError mode");
     let target = dictionary(rt);
     let result = dict::update_mapping(rt, target, source);
-    expect_error(rt, result, Exc::KeyError, "missing");
+    expect_error(rt, result, Exc::KeyError, "'missing'");
     assert_eq!(
         dict::lookup(rt, target, i(1)).expect("partial update"),
         Some(i(10))

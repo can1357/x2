@@ -109,11 +109,8 @@ fn small_length(start: Value, stop: Value, step: Value) -> Option<Value> {
     if !(start.is_int() && stop.is_int() && step.is_int()) {
         return None;
     }
-    let (start, stop, step) = (
-        i128::from(start.as_int()),
-        i128::from(stop.as_int()),
-        i128::from(step.as_int()),
-    );
+    // Immediate ints have 47 bits, so differences fit an i64 (no 128-bit division).
+    let (start, stop, step) = (start.as_int(), stop.as_int(), step.as_int());
     let length = if step > 0 && start < stop {
         (stop - start - 1) / step + 1
     } else if step < 0 && start > stop {
@@ -121,7 +118,7 @@ fn small_length(start: Value, stop: Value, step: Value) -> Option<Value> {
     } else {
         0
     };
-    Value::int(i64::try_from(length).ok()?)
+    Value::int(length)
 }
 
 fn range_length(rt: &mut Rt, start: Value, stop: Value, step: Value) -> PyResult<Value> {
@@ -151,10 +148,23 @@ fn range_length(rt: &mut Rt, start: Value, stop: Value, step: Value) -> PyResult
 
 /// Constructs a range, applying the integer index protocol to each supplied part.
 pub fn new(rt: &mut Rt, start: Value, stop: Value, step: Value) -> PyResult<Value> {
-    let start = number::index(rt, start)?;
-    let stop = number::index(rt, stop)?;
-    let step = number::index(rt, step)?;
-    if compare::eq(rt, step, ZERO)? {
+    // Immediate ints are their own index and compare by bits.
+    let immediate = start.is_int() && stop.is_int() && step.is_int();
+    let (start, stop, step) = if immediate {
+        (start, stop, step)
+    } else {
+        (
+            number::index(rt, start)?,
+            number::index(rt, stop)?,
+            number::index(rt, step)?,
+        )
+    };
+    let zero_step = if immediate {
+        step == ZERO
+    } else {
+        compare::eq(rt, step, ZERO)?
+    };
+    if zero_step {
         return Err(rt.raise(Exc::ValueError, "range() arg 3 must not be zero"));
     }
     let length = match small_length(start, stop, step) {
@@ -334,6 +344,18 @@ fn make_iter(
     iterator.step.set(rt, iterator, step);
     iterator.remaining.set(rt, iterator, length);
     Ok(iterator.value(rt))
+}
+
+/// `iter(range(start, stop, step))` of immediate ints with a nonzero step, made without the
+/// range: the `range_iterator` (`None` for any other parts, nothing allocated).
+pub fn iter_small(rt: &mut Rt, start: Value, stop: Value, step: Value) -> Option<PyResult<Value>> {
+    if step == ZERO {
+        return None;
+    }
+    let length = small_length(start, stop, step)?;
+    // Immediate parts fit an `i64` with room for a step: the fast iterator type.
+    let ty = rt.ty(BuiltinType::RangeIterator);
+    Some(make_iter(rt, ty, start, step, length))
 }
 
 /// Creates an iterator whose arithmetic stays immediate while its values fit.

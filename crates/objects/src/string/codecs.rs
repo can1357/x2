@@ -258,6 +258,21 @@ fn backslash(cp: u32) -> Replacement {
     result
 }
 
+/// Imports `unicodedata`, as CPython's `namereplace` and `\N` decoding do through
+/// `_PyUnicode_GetNameCAPI` (the module then shows in `sys.modules`).
+///
+/// Before the import system is installed (bootstrap), the built-in database serves alone.
+pub(crate) fn name_capi(rt: &mut Rt) -> PyResult<()> {
+    if !rt.has_import_hook() || rt.import_module("unicodedata").is_ok() {
+        return Ok(());
+    }
+    rt.clear_exception();
+    Err(rt.raise(
+        Exc::ImportError,
+        "PyCapsule_Import could not import module \"unicodedata\"",
+    ))
+}
+
 fn replacement(cp: u32, policy: Policy) -> Replacement {
     match policy {
         Policy::Replace => {
@@ -529,6 +544,9 @@ fn encode_data(
                 continue;
             }
         };
+        if policy == Policy::NameReplace {
+            name_capi(rt)?;
+        }
         match policy {
             Policy::Strict => return Err(encode_error(rt, text, encoding, position, end)?),
             Policy::SurrogatePass => {
@@ -606,5 +624,6 @@ pub(super) fn encode_method(
 ) -> PyResult<Value> {
     let args =
         super::methods::arguments(rt, args, kwnames, "encode", &["encoding", "errors"], 0, 0)?;
+    rt.check_codec_arguments(args[0], args[1])?;
     dispatch(rt, receiver(this), args[0], args[1], Fallback::Registry)?.into_value(rt)
 }

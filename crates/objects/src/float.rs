@@ -341,7 +341,15 @@ fn power(rt: &mut Rt, a: f64, b: f64) -> PyResult<Value> {
     }
     let result = a.abs().powf(b);
     if result.is_infinite() {
-        let message = string::from_str(rt, "Result too large")?;
+        // `strerror(ERANGE)` of the C library, which CPython's message comes from.
+        let message = string::from_str(
+            rt,
+            if cfg!(target_os = "linux") {
+                "Numerical result out of range"
+            } else {
+                "Result too large"
+            },
+        )?;
         let errno = int::from_i64(rt, 34)?;
         let args = tuple::from_slice(rt, &[errno, message])?;
         return Err(rt.raise(Exc::OverflowError, ErrArg::Args(args)));

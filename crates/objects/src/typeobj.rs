@@ -304,6 +304,11 @@ pub struct Type {
     /// writes the row into a caller buffer instead of allocating the tuple. Same rules as
     /// `iternext`: set by the owner of the exact type only, never inherited, not traced.
     pub iternext_into: Cell<Option<IterNextIntoFn>>,
+    /// A native type CPython creates with `PyType_FromSpec` (an extension module's class):
+    /// `__flags__` reports `Py_TPFLAGS_HEAPTYPE` and `Py_TPFLAGS_HAVE_GC` for it, which
+    /// `copyreg` reads to find the first non-heap base of a pickled subclass. Set by the
+    /// module that creates the type; never inherited. Only `__flags__` reads it.
+    pub native_heap: Cell<bool>,
     /// The special-method slot table, indexed by [`Slot`]: what an MRO lookup of the dunder
     /// finds, or `Value::MISSING`. Refreshed whenever the version changes.
     pub slots: [ValueCell; Slot::COUNT],
@@ -790,4 +795,5 @@ fn init_type(ty: Gc<Type>) {
     ty.c_flags.set(None);
     ty.c_base.set(None);
     ty.c_number_absent.set(0);
+    ty.native_heap.set(false);
 }

@@ -53,6 +53,7 @@ pub fn hash(rt: &mut Rt, value: Value) -> PyResult<i64> {
 }
 
 /// Compute `CPython`'s raw keyed source hash using `SipHash-1-3` with key `[key, 0]`.
+#[inline]
 pub fn keyed_hash(data: &[u8], key: u64) -> u64 {
     string::siphash13(data, [key, 0])
 }

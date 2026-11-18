@@ -213,6 +213,7 @@ pub(super) fn decode(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyR
         2,
         [Value::MISSING; 2],
     )?;
+    rt.check_codec_arguments(a[0], a[1])?;
     // Immutable `bytes` lend their payload directly; a `bytearray` is snapshotted, since an
     // error handler may resize it.
     let result = match Gc::<super::Bytes>::downcast(this) {
@@ -603,6 +604,13 @@ fn escapes(rt: &mut Rt, d: &mut Decoder<'_>, kind: Codec) -> PyResult<usize> {
                 }
             }
             b'N' => {
+                if string::name_capi(rt).is_err() {
+                    rt.clear_exception();
+                    return Err(rt.raise(
+                        Exc::UnicodeError,
+                        "\\N escapes not supported (can't load unicodedata module)",
+                    ));
+                }
                 if i == d.data.len() && d.incremental() {
                     return Ok(start);
                 }

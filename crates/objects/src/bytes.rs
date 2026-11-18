@@ -43,6 +43,8 @@ pub struct ByteArray {
     header: GcHeader,
     len: Cell<usize>,
     cap: Cell<usize>,
+    base: Cell<*mut u8>,
+    // data..data+len is the live window in base..base+cap, followed by a NUL.
     data: Cell<*mut u8>,
     exports: Cell<*const ExportCounter>,
 }
@@ -57,7 +59,7 @@ unsafe impl HeapObject for ByteArray {
             // SAFETY: this field owns exactly one strong reference installed by buffer_export.
             drop(unsafe { Rc::from_raw(exports) });
         }
-        match NonNull::new(self.data.get()) {
+        match NonNull::new(self.base.get()) {
             // SAFETY: buffer is owned exclusively and was allocated with this capacity.
             Some(data) => unsafe { release_buffer(data, self.cap.get()) },
             None => 0,
@@ -149,7 +151,7 @@ pub fn new_zeroed_with_type(rt: &mut Rt, ty: Gc<Type>, len: usize) -> PyResult<G
     alloc_bytes_raw(rt, ty, len)
 }
 
-/// Address of a bytearray's first byte, or null when it has no storage.
+/// Address of the NUL-terminated logical window, or null when the array has no storage.
 pub fn array_data_ptr(value: Gc<ByteArray>) -> *mut u8 {
     value.data.get()
 }
@@ -261,11 +263,15 @@ pub fn decode(rt: &mut Rt, data: &[u8], encoding: Value, errors: Value) -> PyRes
     codecs::decode_data(rt, data, encoding, errors)
 }
 
-fn alloc_bytes_raw(rt: &mut Rt, ty: Gc<Type>, len: usize) -> PyResult<Gc<Bytes>> {
-    let size = size_of::<Bytes>()
+fn bytes_size(rt: &mut Rt, len: usize) -> PyResult<usize> {
+    size_of::<Bytes>()
         .checked_add(len)
         .and_then(|size| size.checked_add(1))
-        .ok_or_else(|| rt.raise(Exc::OverflowError, "byte string is too large"))?;
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "byte string is too large"))
+}
+
+fn alloc_bytes_raw(rt: &mut Rt, ty: Gc<Type>, len: usize) -> PyResult<Gc<Bytes>> {
+    let size = bytes_size(rt, len)?;
     // The zeroed allocation ends with the NUL byte after the payload.
     let obj = rt.alloc::<Bytes>(ty, size)?;
     obj.len.set(len);
@@ -274,9 +280,19 @@ fn alloc_bytes_raw(rt: &mut Rt, ty: Gc<Type>, len: usize) -> PyResult<Gc<Bytes>>
 }
 
 fn alloc_bytes(rt: &mut Rt, ty: Gc<Type>, data: &[u8]) -> PyResult<Value> {
-    let obj = alloc_bytes_raw(rt, ty, data.len())?;
-    // SAFETY: inline payload has exactly data.len() writable bytes, with no overlap.
-    unsafe { ptr::copy_nonoverlapping(data.as_ptr(), obj.as_ptr().add(1).cast(), data.len()) };
+    let len = data.len();
+    let size = bytes_size(rt, len)?;
+    // SAFETY: len and hash, the payload and its NUL are initialized before publication
+    // or any further allocation. No references live in the payload.
+    let obj = unsafe { rt.alloc_uninit::<Bytes>(ty, size)? };
+    obj.len.set(len);
+    obj.hash.set(-1);
+    let dest = data_ptr(obj);
+    // SAFETY: dest is unpublished and has len + 1 bytes of space.
+    unsafe {
+        ptr::copy_nonoverlapping(data.as_ptr(), dest, len);
+        dest.add(len).write(0);
+    }
     Ok(obj.value(rt))
 }
 
@@ -321,10 +337,45 @@ fn array_new(rt: &mut Rt, ty: Gc<Type>, data: &[u8]) -> PyResult<Value> {
     Ok(array.value(rt))
 }
 
+impl ByteArray {
+    /// Publishes a nonempty initialized window, including its C string terminator.
+    fn set_len(&self, len: usize) {
+        debug_assert!(len != 0);
+        // SAFETY: callers have reserved len payload bytes and one trailing byte.
+        unsafe { self.data.get().add(len).write(0) };
+        self.len.set(len);
+    }
+
+    fn replace_storage(&self, rt: &mut Rt, base: *mut u8, cap: usize) {
+        if let Some(old) = NonNull::new(self.base.replace(base)) {
+            // SAFETY: this is the allocation base (not necessarily the logical start).
+            unsafe { rt.buffer_free(old, self.cap.get()) };
+        }
+        self.cap.set(cap);
+        self.data.set(base);
+    }
+
+    fn discard(&self, rt: &mut Rt) {
+        if !self.base.get().is_null() {
+            self.replace_storage(rt, ptr::null_mut(), 0);
+            self.len.set(0);
+        }
+    }
+}
+
+/// Reserves space for growth. Compact only when it buys a proportional amount of
+/// tail room: consuming one byte then appending one must not move the window each time.
 fn reserve(rt: &mut Rt, array: Gc<ByteArray>, needed: usize) -> PyResult<()> {
     check_resize(rt, array, needed)?;
     let old_cap = array.cap.get();
-    if needed < old_cap || (needed == 0 && old_cap == 0) {
+    let head = array.data.get().addr() - array.base.get().addr();
+    if needed < old_cap - head || needed == 0 {
+        return Ok(());
+    }
+    if needed < old_cap && old_cap - needed - 1 >= needed / 8 {
+        // SAFETY: both ranges belong to this allocation; copy allows overlap.
+        unsafe { ptr::copy(array.data.get(), array.base.get(), array.len.get()) };
+        array.data.set(array.base.get());
         return Ok(());
     }
     let cap = if needed <= old_cap.saturating_add(old_cap / 8) {
@@ -336,29 +387,18 @@ fn reserve(rt: &mut Rt, array: Gc<ByteArray>, needed: usize) -> PyResult<()> {
     }
     .filter(|n| isize::try_from(*n).is_ok())
     .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
-    let data = match NonNull::new(array.data.get()) {
-        // SAFETY: uniquely owned buffer allocated with cap.get(). No borrowed view survives.
-        Some(data) => unsafe { rt.buffer_resize(data, array.cap.get(), cap)? },
+    let base = match NonNull::new(array.base.get()) {
+        // SAFETY: exclusively owned allocation; failure leaves the old window intact.
+        Some(base) => unsafe { rt.buffer_resize(base, old_cap, cap)? },
         None => rt.buffer_alloc::<u8>(cap)?,
     };
-    array.data.set(data.as_ptr());
+    if head != 0 {
+        // SAFETY: growth retained the old window at offset head. Overlap is possible.
+        unsafe { ptr::copy(base.as_ptr().add(head), base.as_ptr(), array.len.get()) };
+    }
+    array.base.set(base.as_ptr());
+    array.data.set(base.as_ptr());
     array.cap.set(cap);
-    Ok(())
-}
-
-fn shrink(rt: &mut Rt, array: Gc<ByteArray>) -> PyResult<()> {
-    let cap = array.cap.get();
-    if array.len.get() >= cap / 2 {
-        return Ok(());
-    }
-    if let Some(data) = NonNull::new(array.data.get()) {
-        check_exports(rt, array)?;
-        let new_cap = array.len.get() + 1;
-        // SAFETY: exclusively owned runtime buffer; retained bytes fit the new allocation.
-        let data = unsafe { rt.buffer_resize(data, cap, new_cap)? };
-        array.data.set(data.as_ptr());
-        array.cap.set(new_cap);
-    }
     Ok(())
 }
 
@@ -367,8 +407,10 @@ fn replace_array(rt: &mut Rt, array: Gc<ByteArray>, data: &[u8]) -> PyResult<()>
     if !data.is_empty() {
         // SAFETY: capacity covers data and caller provides a nonaliasing snapshot.
         unsafe { ptr::copy_nonoverlapping(data.as_ptr(), array.data.get(), data.len()) };
+        array.set_len(data.len());
+    } else {
+        array.discard(rt);
     }
-    array.len.set(data.len());
     Ok(())
 }
 
@@ -383,8 +425,8 @@ fn build(rt: &mut Rt, this: Value, len: usize, fill: impl FnOnce(&mut [u8])) -> 
             unsafe { ptr::write_bytes(obj.data.get(), 0, len) };
             // SAFETY: uniquely borrowed buffer with len initialized bytes.
             fill(unsafe { slice::from_raw_parts_mut(obj.data.get(), len) });
+            obj.set_len(len);
         }
-        obj.len.set(len);
         obj.value(rt)
     } else {
         from_fn(rt, len, fill)?
@@ -1019,9 +1061,8 @@ fn array_init(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<V
     )?;
     constructor_options(rt, &bound, "bytearray")?;
     let array = Gc::<ByteArray>::downcast(this).expect("array receiver");
-    check_resize(rt, array, 0)?;
-    array.len.set(0);
-    shrink(rt, array)?;
+    check_exports(rt, array)?;
+    array.discard(rt);
     if !bound[0].is_missing()
         && bound[1].is_missing()
         && bound[2].is_missing()
@@ -1032,8 +1073,10 @@ fn array_init(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<V
         if count != 0 {
             // SAFETY: reserved capacity covers every byte being initialized.
             unsafe { ptr::write_bytes(array.data.get(), 0, count) };
+            array.set_len(count);
+        } else {
+            array.discard(rt);
         }
-        array.len.set(count);
         return Ok(Value::NONE);
     }
     if bound[1].is_missing()
@@ -1057,8 +1100,10 @@ fn array_init(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<V
         if count != 0 {
             // SAFETY: initialize every exposed byte, including the suffix visible on error.
             unsafe { ptr::write_bytes(array.data.get(), 0, count) };
+            array.set_len(count);
+        } else {
+            array.discard(rt);
         }
-        array.len.set(count);
         for i in 0..count {
             let key = int::from_i64(rt, i as i64)?;
             let item = container::getitem(rt, source, key)?;

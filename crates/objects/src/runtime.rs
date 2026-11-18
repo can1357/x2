@@ -360,6 +360,7 @@ impl Rt {
 
     /// Bytes of native stack the caller may still use before deep Rust recursion raises
     /// `RecursionError` ([`Rt::check_native_stack`]).
+    #[inline]
     pub fn native_stack_budget(&self) -> usize {
         native_stack_position().saturating_sub(self.local.native_stack_limit)
     }
@@ -659,6 +660,11 @@ impl Rt {
     /// Installs the import hook (`vm`, after bootstrap).
     pub const fn set_import_hook(&mut self, hook: ImportHook) {
         self.import_hook = Some(hook);
+    }
+
+    /// Whether the import hook is installed (the vm does so after bootstrap).
+    pub const fn has_import_hook(&self) -> bool {
+        self.import_hook.is_some()
     }
 
     /// Imports the module `name` (absolute, dotted) through the import hook, for runtime code

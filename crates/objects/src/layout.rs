@@ -666,6 +666,7 @@ impl Rt {
     }
 
     /// The trailing fields of the object behind `value`; `None` for immediates.
+    #[inline]
     pub fn fields(&self, value: Value) -> Option<Fields> {
         let object = object_of(value)?;
         // SAFETY: a heap value points at a live object.

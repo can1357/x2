@@ -89,6 +89,8 @@ pub(crate) struct CodecState {
     lookup: Option<CodecLookupHook>,
     /// One bit per [`ErrorHandler`] whose name Python re-registered.
     overridden: u8,
+    /// Development mode (`-X dev`): [`Rt::check_codec_arguments`] looks the names up.
+    dev_mode: bool,
 }
 
 /// The built-in error handlers, which the fixed codecs implement natively.
@@ -293,6 +295,42 @@ impl Rt {
     ) -> Option<PyResult<Value>> {
         let hooks = self.codecs.hooks?;
         Some((hooks.decode)(self, data, encoding, errors))
+    }
+
+    /// Turns on development mode's codec argument checks ([`Rt::check_codec_arguments`]).
+    pub const fn set_codec_dev_mode(&mut self) {
+        self.codecs.dev_mode = true;
+    }
+
+    /// CPython's `unicode_check_encoding_errors`: in development mode, `str(bytes, …)`,
+    /// `bytes.decode()` and `str.encode()` look up a named codec (other than UTF-8) and error
+    /// handler (other than the five built into the fast paths) even when the data needs
+    /// neither, so a misspelled name fails on empty input too. Arguments that were not passed
+    /// (`Value::MISSING`) are not checked, nor is anything before the codec registry exists.
+    ///
+    /// # Errors
+    /// `LookupError` for an unknown name, or what the registry raises.
+    pub fn check_codec_arguments(&mut self, encoding: Value, errors: Value) -> PyResult<()> {
+        if !self.codecs.dev_mode || self.codecs.lookup.is_none() {
+            return Ok(());
+        }
+        if let Some(name) = Gc::<Str>::downcast(encoding)
+            && !matches!(&*name.to_string(), "utf-8" | "utf8")
+        {
+            self.lookup_codec(encoding)?;
+        }
+        if let Some(name) = Gc::<Str>::downcast(errors)
+            && !matches!(
+                &*name.to_string(),
+                "strict" | "ignore" | "replace" | "surrogateescape" | "surrogatepass"
+            )
+        {
+            let codecs = self.import_module("_codecs")?;
+            let lookup_error = crate::intern::intern_static(self, "lookup_error")?;
+            let lookup_error = crate::attribute::getattr(self, codecs, lookup_error)?;
+            crate::call::call(self, lookup_error, &[errors], Value::NONE)?;
+        }
+        Ok(())
     }
 
     /// Installs the codec lookup hook (`builtins`, next to [`Rt::set_codec_hooks`]).

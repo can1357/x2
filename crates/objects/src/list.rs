@@ -338,6 +338,42 @@ pub unsafe fn set_item_unchecked(rt: &Rt, list: Gc<List>, index: usize, value: V
     changed(list);
 }
 
+/// [`set_item_unchecked`] without the barrier, for interpreter leaf handlers that tested that
+/// the store needs none, as [`crate::dict::store_first_unwatched`] does for dicts: the handler
+/// keeps no call and no stack frame.
+///
+/// # Safety
+/// `index < len(list)` (for example from [`index_for`] with no call in between), and the
+/// store needs no barrier: `value` is not a heap reference or `list`'s header lacks `WATCH`
+/// (`Heap::needs_barrier`), with nothing run since that test.
+#[inline(always)]
+pub unsafe fn set_item_unwatched(list: Gc<List>, index: usize, value: Value) {
+    // SAFETY: `index` is below the current initialised length (caller contract).
+    unsafe { list.items.get().add(index).write(value) };
+    changed(list);
+}
+
+/// [`append_within_capacity`] without the barrier, for interpreter leaf handlers that tested
+/// that the store needs none: `false`, with nothing changed, when the storage is full (or not
+/// allocated) or the list is being sorted.
+///
+/// # Safety
+/// The store needs no barrier: `value` is not a heap reference or `list`'s header lacks
+/// `WATCH` (`Heap::needs_barrier`), with nothing run since that test.
+#[inline(always)]
+pub unsafe fn append_unwatched(list: Gc<List>, value: Value) -> bool {
+    let length = len(list);
+    if length >= list.cap.get() || list.sorting.get() {
+        return false;
+    }
+    // SAFETY: `length < cap`, so the slot lies in the current storage (a nonzero capacity
+    // always has storage); nothing runs between reading the length and the store.
+    unsafe { list.items.get().add(length).write(value) };
+    list.len.set(length + 1);
+    changed(list);
+    true
+}
+
 fn changed(list: Gc<List>) {
     if list.sorting.get() {
         list.modified.set(true);
@@ -401,12 +437,12 @@ pub fn append(rt: &mut Rt, list: Gc<List>, value: Value) -> PyResult<()> {
     append_growing(rt, list, value)
 }
 
-/// `list.append(value)` without allocating, for interpreter fast paths: `false`, with
-/// nothing changed, when the storage is full (or not allocated) or the list is being sorted.
+/// [`append`]'s inlined case, a store into spare capacity: `false`, with nothing changed,
+/// when the storage is full (or not allocated) or the list is being sorted.
 ///
 /// The barrier runs before the store (rule G3 allows either order).
 #[inline(always)]
-pub fn append_within_capacity(rt: &Rt, list: Gc<List>, value: Value) -> bool {
+fn append_within_capacity(rt: &Rt, list: Gc<List>, value: Value) -> bool {
     let length = len(list);
     if length >= list.cap.get() || list.sorting.get() {
         return false;
@@ -1436,7 +1472,13 @@ impl Merge {
         let (src_keys, src_values) = self.lists(src);
         debug_assert!(to + count <= len(dst_keys) && from + count <= len(src_keys));
         // SAFETY: both ranges lie inside initialised storage of the private lists.
-        unsafe { ptr::copy(src_keys.items.get().add(from), dst_keys.items.get().add(to), count) };
+        unsafe {
+            ptr::copy(
+                src_keys.items.get().add(from),
+                dst_keys.items.get().add(to),
+                count,
+            )
+        };
         barrier_items(rt, dst_keys, to..to + count);
         if let (Some(dst_values), Some(src_values)) = (dst_values, src_values) {
             // SAFETY: the value lists are as long as the key lists.
@@ -1477,7 +1519,10 @@ impl Merge {
     /// Makes the scratch lists hold at least `need` items (`merge_getmem`); their contents
     /// are not kept.
     fn scratch(&self, rt: &mut Rt, need: usize) -> PyResult<()> {
-        for list in [Some(self.temp_keys), self.temp_values].into_iter().flatten() {
+        for list in [Some(self.temp_keys), self.temp_values]
+            .into_iter()
+            .flatten()
+        {
             if need <= len(list) {
                 continue;
             }
@@ -1695,7 +1740,12 @@ impl Merge {
         };
         if let Ok(MergeEnd::LastOne) = end {
             self.copy(rt, (Area::Main, at(c.dest)), (Area::Main, at(c.b)), c.nb);
-            self.copy(rt, (Area::Main, at(c.dest) + c.nb), (Area::Temp, at(c.a)), 1);
+            self.copy(
+                rt,
+                (Area::Main, at(c.dest) + c.nb),
+                (Area::Temp, at(c.a)),
+                1,
+            );
             return Ok(());
         }
         self.copy(rt, (Area::Main, at(c.dest)), (Area::Temp, at(c.a)), c.na);
@@ -1886,7 +1936,12 @@ impl Merge {
                 if k > 0 {
                     c.dest -= k as isize;
                     c.a -= k as isize;
-                    self.copy(rt, (Area::Main, at(c.dest + 1)), (Area::Main, at(c.a + 1)), k);
+                    self.copy(
+                        rt,
+                        (Area::Main, at(c.dest + 1)),
+                        (Area::Main, at(c.a + 1)),
+                        k,
+                    );
                     c.na -= k;
                     if c.na == 0 {
                         return Ok(MergeEnd::Done);
@@ -1905,7 +1960,12 @@ impl Merge {
                 if k > 0 {
                     c.dest -= k as isize;
                     c.b -= k as isize;
-                    self.copy(rt, (Area::Main, at(c.dest + 1)), (Area::Temp, at(c.b + 1)), k);
+                    self.copy(
+                        rt,
+                        (Area::Main, at(c.dest + 1)),
+                        (Area::Temp, at(c.b + 1)),
+                        k,
+                    );
                     c.nb -= k;
                     if c.nb == 1 {
                         return Ok(MergeEnd::LastOne);
@@ -1933,8 +1993,12 @@ impl Merge {
 
     /// Merges pending runs `i` and `i + 1` (`merge_at`).
     fn merge_at(&mut self, rt: &mut Rt, i: usize) -> PyResult<()> {
-        let Run { base: a, len: na, .. } = self.pending[i];
-        let Run { base: b, len: nb, .. } = self.pending[i + 1];
+        let Run {
+            base: a, len: na, ..
+        } = self.pending[i];
+        let Run {
+            base: b, len: nb, ..
+        } = self.pending[i + 1];
         self.pending[i].len = na + nb;
         self.pending.remove(i + 1);
         // Items of the first run before the second run's first item are in place already.

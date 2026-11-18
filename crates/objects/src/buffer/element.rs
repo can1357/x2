@@ -5,7 +5,7 @@ use core::ptr;
 use abi::Value;
 use num_bigint::Sign;
 
-use crate::{Exc, PyResult, Raised, Rt, TypeFlags, bytes, int, number};
+use crate::{Exc, PyResult, Raised, Rt, TypeFlags, bytes, complex, int, number};
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -17,6 +17,10 @@ enum Kind {
     Half,
     Float,
     Double,
+    /// `Zf`: two `float`s, real then imaginary.
+    ComplexFloat,
+    /// `Zd`: two `double`s, real then imaginary.
+    ComplexDouble,
 }
 
 #[derive(Clone, Copy)]
@@ -29,10 +33,21 @@ pub(super) struct Format {
 impl Format {
     pub(super) fn parse(text: &str) -> Option<Self> {
         let text = text.strip_prefix('@').unwrap_or(text).as_bytes();
-        let &[code] = text else {
-            return None;
-        };
-        Self::from_code(code)
+        match text {
+            [code] => Self::from_code(*code),
+            // The complex formats keep the code of their part (`f`, `d`) behind a `Z`.
+            b"Zf" => Some(Self {
+                code: b'f',
+                kind: Kind::ComplexFloat,
+                size: 8,
+            }),
+            b"Zd" => Some(Self {
+                code: b'd',
+                kind: Kind::ComplexDouble,
+                size: 16,
+            }),
+            _ => None,
+        }
     }
 
     pub(super) const fn from_code(code: u8) -> Option<Self> {
@@ -69,6 +84,16 @@ impl Format {
     }
     pub(super) const fn byte(self) -> bool {
         matches!(self.code, b'b' | b'B' | b'c')
+            && !matches!(self.kind, Kind::ComplexFloat | Kind::ComplexDouble)
+    }
+
+    /// The format as CPython's messages name it (`'B'`, `'Zd'`).
+    fn name(self) -> String {
+        let code = char::from(self.code);
+        match self.kind {
+            Kind::ComplexFloat | Kind::ComplexDouble => format!("Z{code}"),
+            _ => code.to_string(),
+        }
     }
 }
 
@@ -125,6 +150,26 @@ pub(super) unsafe fn unpack(rt: &mut Rt, format: Format, data: *const u8) -> PyR
                 ptr::read_unaligned(data.cast::<f64>())
             }))
         }
+        Kind::ComplexFloat => {
+            // SAFETY: the element holds two unaligned f32s; all bit patterns are valid.
+            let (real, imag) = unsafe {
+                (
+                    ptr::read_unaligned(data.cast::<f32>()),
+                    ptr::read_unaligned(data.add(4).cast::<f32>()),
+                )
+            };
+            complex::new(rt, f64::from(real), f64::from(imag))
+        }
+        Kind::ComplexDouble => {
+            // SAFETY: the element holds two unaligned f64s; all bit patterns are valid.
+            let (real, imag) = unsafe {
+                (
+                    ptr::read_unaligned(data.cast::<f64>()),
+                    ptr::read_unaligned(data.add(8).cast::<f64>()),
+                )
+            };
+            complex::new(rt, real, imag)
+        }
     }
 }
 
@@ -136,10 +181,7 @@ fn invalid(rt: &mut Rt, format: Format, exception: Exc) -> Raised {
     };
     rt.raise(
         exception,
-        format!(
-            "memoryview: invalid {kind} for format '{}'",
-            char::from(format.code)
-        ),
+        format!("memoryview: invalid {kind} for format '{}'", format.name()),
     )
 }
 
@@ -171,9 +213,22 @@ fn unsigned(value: Value) -> Option<u64> {
 }
 
 /// Converts completely before any target-buffer write, including callbacks and errors.
-pub(super) fn pack(rt: &mut Rt, format: Format, value: Value) -> PyResult<[u8; 8]> {
-    let mut result = [0; 8];
+pub(super) fn pack(rt: &mut Rt, format: Format, value: Value) -> PyResult<[u8; 16]> {
+    let mut result = [0; 16];
     let bits = match format.kind {
+        Kind::ComplexFloat | Kind::ComplexDouble => {
+            // `PyComplex_AsCComplex`; its errors become CPython's format errors.
+            let converted = complex::as_c_complex(rt, value);
+            let (real, imag) = conversion(rt, format, converted)?;
+            if matches!(format.kind, Kind::ComplexFloat) {
+                result[..4].copy_from_slice(&(real as f32).to_ne_bytes());
+                result[4..8].copy_from_slice(&(imag as f32).to_ne_bytes());
+            } else {
+                result[..8].copy_from_slice(&real.to_ne_bytes());
+                result[8..].copy_from_slice(&imag.to_ne_bytes());
+            }
+            return Ok(result);
+        }
         Kind::Char => {
             if !rt.has_type_flags(value, TypeFlags::BYTES_SUBCLASS) {
                 return Err(invalid(rt, format, Exc::TypeError));

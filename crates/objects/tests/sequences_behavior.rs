@@ -124,8 +124,15 @@ fn minor_collection_keeps_a_young_item_moved_off_its_dirty_card() {
         let child = list::from_slice(rt, &[integer(42)]).expect("child");
         list::setitem(rt, rhs, integer(0), child).expect("prepare replacement");
         let replacement = rhs.value(rt);
-        list::set_slice(rt, list, integer(3840), Value::NONE, integer(-2048), replacement)
-            .expect("strided assignment");
+        list::set_slice(
+            rt,
+            list,
+            integer(3840),
+            Value::NONE,
+            integer(-2048),
+            replacement,
+        )
+        .expect("strided assignment");
         list::setitem(rt, rhs, integer(0), Value::NONE).expect("release source reference");
     }
 

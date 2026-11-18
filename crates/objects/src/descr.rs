@@ -418,6 +418,7 @@ pub enum NativeEntry {
 
 /// The [`NativeEntry`] of `callable`, or `None` when it must keep the generic path (`__new__`
 /// builtins, class-method descriptors, getset descriptors, anything not native). Pure.
+#[inline]
 pub fn native_entry(callable: Value) -> Option<NativeEntry> {
     let function = Gc::<NativeFunction>::downcast(callable)?;
     let def = function.def.get()?;
@@ -510,6 +511,7 @@ pub fn getset_get(rt: &mut Rt, descriptor: Value, obj: Value) -> PyResult<Value>
 }
 
 /// The [`MethodDef`] behind a native function or descriptor.
+#[inline]
 pub fn native_def(value: Value) -> Option<&'static MethodDef> {
     Gc::<NativeFunction>::downcast(value).and_then(|function| function.def.get())
 }

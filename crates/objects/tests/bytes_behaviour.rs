@@ -134,6 +134,65 @@ fn slices_assignment_deletion_and_resize() {
 }
 
 #[test]
+fn prefix_deletion_preserves_the_exported_c_string_and_allocation_charge() {
+    use objects::buffer::{self, BufferFlags};
+
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let value = array(rt, b"abcdefghijkl");
+    let obj = Gc::<bytes::ByteArray>::downcast(value).unwrap();
+    let capacity = method(rt, value, "__alloc__", &[]).unwrap().as_int();
+    let prefix = slice(rt, Value::NONE, integer(3), Value::NONE);
+    container::delitem(rt, value, prefix).unwrap();
+    assert_eq!(
+        method(rt, value, "__alloc__", &[]).unwrap().as_int(),
+        capacity
+    );
+    let start = bytes::array_data_ptr(obj);
+    {
+        let mut view = buffer::get(rt, value, BufferFlags::WRITABLE).unwrap();
+        let span = view.as_mut_slice().unwrap();
+        assert_eq!(span.as_mut_ptr(), start);
+        assert_eq!(span, b"defghijkl");
+        span[0] = b'D';
+    }
+    // SAFETY: value owns nine initialized bytes and their C terminator; no resize yet.
+    assert_eq!(
+        unsafe { core::slice::from_raw_parts(start, 10) },
+        b"Defghijkl\0"
+    );
+    // SAFETY: value remains rooted until the export is dropped.
+    let pin = unsafe { bytes::buffer_export(rt, value, BufferFlags::SIMPLE) }.unwrap();
+    assert!(method(rt, value, "take_bytes", &[integer(0)]).is_err());
+    assert!(rt.catch(Exc::BufferError));
+    assert!(container::delitem(rt, value, prefix).is_err());
+    assert!(rt.catch(Exc::BufferError));
+    let replacement = binary(rt, b"XYZ");
+    container::setitem(rt, value, prefix, replacement).unwrap();
+    assert_eq!(bytes::array_data_ptr(obj), start);
+    expect_data(value, b"XYZghijkl");
+    drop(pin);
+    method(rt, value, "resize", &[integer(6)]).unwrap();
+    let start = bytes::array_data_ptr(obj);
+    // SAFETY: six live bytes followed by the new NUL, replacing the former 'j'.
+    assert_eq!(
+        unsafe { core::slice::from_raw_parts(start, 7) },
+        b"XYZghi\0"
+    );
+
+    let clear_name = text(rt, "clear");
+    let clear = attribute::getattr(rt, value, clear_name).unwrap();
+    let charged = rt.heap().stats().external_bytes;
+    call::call(rt, clear, &[], Value::NONE).unwrap();
+    assert_eq!(
+        rt.heap().stats().external_bytes,
+        charged - capacity as usize
+    );
+    assert!(bytes::array_data_ptr(obj).is_null());
+    assert_eq!(method(rt, value, "__alloc__", &[]).unwrap(), integer(0));
+}
+
+#[test]
 fn iteration_observes_current_bytearray_length() {
     let mut runtime = support::Runtime::new();
     let rt = &mut *runtime;

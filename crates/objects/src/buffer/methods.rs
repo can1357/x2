@@ -13,8 +13,8 @@ use crate::{
 };
 
 use super::{
-    BufferExport, BufferFlags, MemoryView, Order, acquire, element, from_visible_export, indexing,
-    memoryview, receiver,
+    BufferExport, BufferFlags, ExportCounter, MemoryView, Order, acquire, element,
+    from_visible_export, indexing, memoryview, receiver,
 };
 
 fn new(rt: &mut Rt, _cls: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -283,6 +283,11 @@ fn tolist(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn hex(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let view = receiver(&this);
+    view.live(rt)?;
+    // The view counts as exported while the separator's methods run (CPython gh-143195):
+    // `release()` from them raises `BufferError`.
+    let _pin = ExportCounter::pin(&view.exports);
     let data = tobytes(rt, this, &[], Value::NONE)?;
     // Reuse bytes.hex's one implementation of separator validation and signed grouping.
     let name = intern::intern_static(rt, "hex")?;
@@ -448,7 +453,12 @@ fn hash(rt: &mut Rt, this: Value) -> PyResult<Value> {
             "memoryview: hashing is restricted to formats 'B', 'b' or 'c'",
         ));
     }
-    hashing::hash(rt, view.visible.get())?;
+    {
+        // The view counts as exported while the exporter's `__hash__` runs (CPython
+        // gh-142664): `release()` from it raises `BufferError`.
+        let _pin = ExportCounter::pin(&view.exports);
+        hashing::hash(rt, view.visible.get())?;
+    }
     view.live(rt)?;
     let hash = if let Some(data) = view.export.span() {
         hashing::hash_bytes(rt, data)

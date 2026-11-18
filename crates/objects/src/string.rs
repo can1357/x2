@@ -23,6 +23,7 @@ mod search;
 mod split;
 
 pub use codecs::{encode, encode_builtin};
+pub(crate) use codecs::name_capi;
 pub use search::count_range;
 pub use split::{join_parts, split_word_count};
 
@@ -1183,6 +1184,7 @@ pub fn data_ptr(rt: &mut Rt, text: Gc<Str>) -> PyResult<*mut u8> {
 
 /// Writable units of a fresh, unpublished string from [`new_zeroed`] or
 /// [`new_zeroed_with_type`]. The caller finishes writing before publishing it.
+#[inline]
 pub fn fresh_data_ptr(text: Gc<Str>) -> *mut u8 {
     assert!(text.has_inline_units());
     text.tail().cast_mut()
@@ -1196,6 +1198,7 @@ pub fn unit_width(text: Gc<Str>) -> usize {
 /// A fresh exact `str` of `length` zeroed code units sized for `maximum` (ASCII when
 /// `maximum < 128`), unhashed and never a shared singleton; the caller writes the units
 /// before publishing it.
+#[inline]
 pub fn new_zeroed(rt: &mut Rt, length: usize, maximum: u32) -> PyResult<Gc<Str>> {
     let ty = rt.ty(BuiltinType::Str);
     allocation(rt, ty, length, maximum)

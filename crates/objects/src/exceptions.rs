@@ -376,6 +376,7 @@ pub(crate) fn constructs_directly(rt: &Rt, ty: Gc<Type>, new: Value, init: Value
 /// True when calling the exception class `ty` only allocates an instance holding the
 /// positional arguments ([`constructs_directly`] on its own `__new__` and `__init__`): the
 /// call runs nothing and fails only for memory.
+#[inline]
 pub fn allocates_only(rt: &Rt, ty: Gc<Type>) -> bool {
     match (ty.slot(crate::names::Slot::New), ty.slot(crate::names::Slot::Init)) {
         (Some(new), Some(init)) => constructs_directly(rt, ty, new, init),

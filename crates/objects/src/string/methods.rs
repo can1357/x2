@@ -370,6 +370,7 @@ fn new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyResult<Va
                 ));
             }
         }
+        rt.check_codec_arguments(args[1], args[2])?;
         buffer::with_bytes_rt(rt, args[0], |rt, data| {
             bytes::decode(rt, data, args[1], args[2])
         })?

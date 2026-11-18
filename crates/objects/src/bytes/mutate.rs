@@ -2,7 +2,7 @@
 
 use core::hint::black_box;
 use core::iter::successors;
-use core::ptr;
+use core::ptr::{self, NonNull};
 use core::slice::from_raw_parts_mut;
 
 use abi::Value;
@@ -12,8 +12,8 @@ use crate::string::Str;
 use crate::{BuiltinType, Exc, Gc, PyResult, Rt, Slot, TypeFlags, int, number};
 
 use super::{
-    ByteArray, Collect, View, array_new, buffer, build, byte, check_exports, check_resize,
-    iterable_bytes, receiver, reserve, shrink, ssize,
+    ByteArray, Collect, View, array_new, build, byte, check_exports, check_resize, iterable_bytes,
+    receiver, reserve, ssize,
 };
 
 fn array(this: Value) -> Gc<ByteArray> {
@@ -57,9 +57,7 @@ pub(super) fn getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
         if step == 1 {
             // A contiguous slice (`normalize` clamps `start` into range when `count > 0`).
             let start = start.max(0) as usize;
-            return build(rt, this, count, |out| {
-                out.copy_from_slice(&view.data()[start..start + count]);
-            });
+            return super::result_like(rt, this, &view.data()[start..start + count]);
         }
         return build(rt, this, count, |out| {
             for (slot, index) in out
@@ -88,7 +86,14 @@ pub(super) fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Valu
     let value = args[1];
     if let Some(slice) = Gc::<Slice>::downcast(key) {
         let (start, stop, step) = slice::unpack(rt, slice)?;
-        let initial = slice::normalize(start, stop, step, obj.len.get());
+        if let Some(other) = Gc::<ByteArray>::downcast(value).filter(|v| *v != obj) {
+            // CPython takes a distinct bytearray's native contents, even for a subclass.
+            let bounds = slice::normalize(start, stop, step, obj.len.get());
+            let result = assign_slice(rt, obj, bounds, View::Array(other).data());
+            black_box(other);
+            result?;
+            return Ok(Value::NONE);
+        }
         if value.is_int_or_bool()
             || value.is_bigint()
             || value.is_float()
@@ -102,35 +107,16 @@ pub(super) fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Valu
                 "can assign only bytes, buffers, or iterables of ints in range(0, 256)",
             ));
         }
-        let replacement = iterable_bytes(rt, value, Collect::Array)?;
-        let (start, stop, step, count) =
-            if Gc::<ByteArray>::downcast(value).is_some_and(|v| v != obj) {
-                initial
-            } else {
-                let (start, stop, step) = slice::unpack(rt, slice)?;
-                slice::normalize(start, stop, step, obj.len.get())
-            };
-        if step != 1 && replacement.is_empty() {
-            delete_selected(rt, obj, start, step, count)?;
-            shrink(rt, obj)?;
-        } else if step == 1 {
-            let start = (start.max(0) as usize).min(obj.len.get());
-            let stop = (stop.max(start as isize) as usize).min(obj.len.get());
-            splice(rt, obj, start, stop, &replacement)?;
+        if rt.is_exact(value, BuiltinType::Bytes) {
+            let (start, stop, step) = slice::unpack(rt, slice)?;
+            let bounds = slice::normalize(start, stop, step, obj.len.get());
+            assign_slice(rt, obj, bounds, receiver(value).data())?;
         } else {
-            if replacement.len() != count {
-                return Err(rt.raise(
-                    Exc::ValueError,
-                    format_args!(
-                        "attempt to assign bytes of size {} to extended slice of size {count}",
-                        replacement.len()
-                    ),
-                ));
-            }
-            for (i, &b) in positions(start, step, count, obj.len.get()).zip(&replacement) {
-                // SAFETY: positions revalidated against current length after all callbacks.
-                unsafe { obj.data.get().add(i).write(b) };
-            }
+            // Self-assignment needs a snapshot before the second index conversion.
+            let replacement = iterable_bytes(rt, value, Collect::Array)?;
+            let (start, stop, step) = slice::unpack(rt, slice)?;
+            let bounds = slice::normalize(start, stop, step, obj.len.get());
+            assign_slice(rt, obj, bounds, &replacement)?;
         }
         return Ok(Value::NONE);
     }
@@ -143,6 +129,140 @@ pub(super) fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Valu
     unsafe { obj.data.get().add(index).write(b) };
     Ok(Value::NONE)
 }
+fn assign_slice(
+    rt: &mut Rt,
+    obj: Gc<ByteArray>,
+    (start, stop, step, count): (isize, isize, isize, usize),
+    replacement: &[u8],
+) -> PyResult<()> {
+    if step == 1 {
+        return splice(
+            rt,
+            obj,
+            start as usize,
+            stop.max(start) as usize,
+            replacement,
+        );
+    }
+    if replacement.is_empty() {
+        return delete_selected(rt, obj, start, step, count);
+    }
+    if replacement.len() != count {
+        return Err(rt.raise(
+            Exc::ValueError,
+            format_args!(
+                "attempt to assign bytes of size {} to extended slice of size {count}",
+                replacement.len()
+            ),
+        ));
+    }
+    for (i, &b) in positions(start, step, count, obj.len.get()).zip(replacement) {
+        // SAFETY: the bounds reflect the current length after all callbacks.
+        unsafe { obj.data.get().add(i).write(b) };
+    }
+    Ok(())
+}
+
+/// Rebuilds a nonempty, substantially smaller payload without changing the old one on OOM.
+fn rebuild_shorter(
+    rt: &mut Rt,
+    obj: Gc<ByteArray>,
+    len: usize,
+    fill: impl FnOnce(*mut u8),
+) -> PyResult<()> {
+    let cap = len + 1;
+    let base = rt.buffer_alloc::<u8>(cap)?.as_ptr();
+    fill(base);
+    obj.replace_storage(rt, base, cap);
+    obj.set_len(len);
+    Ok(())
+}
+
+/// Applies a shrinking splice after the export check. Prefix splices consume headroom;
+/// the unread suffix and its NUL stay in place. When occupancy falls below a quarter,
+/// release excess storage rather than keeping a large allocation for a small remainder.
+fn shrink_splice(
+    rt: &mut Rt,
+    obj: Gc<ByteArray>,
+    start: usize,
+    stop: usize,
+    replacement: &[u8],
+    len: usize,
+) -> PyResult<()> {
+    if len == 0 {
+        obj.discard(rt);
+        return Ok(());
+    }
+    let old_len = obj.len.get();
+    let data = obj.data.get();
+    let cap = obj.cap.get();
+    if len < cap / 4 {
+        let head = data.addr() - obj.base.get().addr();
+        if stop == old_len && head <= len {
+            // A tail-only shrink can retain the window at its current offset. Bound the
+            // retained dead prefix too; otherwise rebuild from the small live spans.
+            let base = NonNull::new(obj.base.get()).expect("nonempty window has storage");
+            let new_cap = head + len + 1;
+            // SAFETY: the retained prefix fits; failure does not change the allocation.
+            let base = unsafe { rt.buffer_resize(base, cap, new_cap)? };
+            obj.base.set(base.as_ptr());
+            obj.cap.set(new_cap);
+            // SAFETY: head is within the resized allocation.
+            obj.data.set(unsafe { base.as_ptr().add(head) });
+        } else {
+            return rebuild_shorter(rt, obj, len, |dest| {
+                // SAFETY: the three source spans remain valid until copying finishes;
+                // dest is a fresh len + 1 byte allocation.
+                unsafe {
+                    ptr::copy_nonoverlapping(data, dest, start);
+                    ptr::copy_nonoverlapping(
+                        replacement.as_ptr(),
+                        dest.add(start),
+                        replacement.len(),
+                    );
+                    ptr::copy_nonoverlapping(
+                        data.add(stop),
+                        dest.add(start + replacement.len()),
+                        old_len - stop,
+                    );
+                }
+            });
+        }
+    }
+    if stop == old_len {
+        obj.set_len(len);
+    } else if start == 0 {
+        // SAFETY: consume the removed bytes; the logical end and NUL do not change.
+        obj.data.set(unsafe { data.add(old_len - len) });
+        obj.len.set(len);
+    } else {
+        // SAFETY: both spans are in the current window. Move the NUL along with the tail.
+        unsafe {
+            ptr::copy(
+                data.add(stop),
+                data.add(start + replacement.len()),
+                old_len - stop + 1,
+            );
+        }
+        obj.len.set(len);
+    }
+    write_replacement(obj, start, replacement);
+    Ok(())
+}
+
+fn write_replacement(obj: Gc<ByteArray>, start: usize, replacement: &[u8]) {
+    if !replacement.is_empty() {
+        // SAFETY: replacement is independent of the now-sized destination.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                replacement.as_ptr(),
+                obj.data.get().add(start),
+                replacement.len(),
+            );
+        }
+    }
+}
+
 fn splice(
     rt: &mut Rt,
     obj: Gc<ByteArray>,
@@ -151,34 +271,32 @@ fn splice(
     replacement: &[u8],
 ) -> PyResult<()> {
     let old_len = obj.len.get();
-    let len = old_len
-        .checked_sub(stop - start)
-        .and_then(|n| n.checked_add(replacement.len()))
+    let len = (old_len - (stop - start))
+        .checked_add(replacement.len())
         .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
-    reserve(rt, obj, len)?;
-    // SAFETY: current capacity covers the new length; overlapping tail movement uses copy.
-    unsafe {
-        if old_len > stop {
-            ptr::copy(
-                obj.data.get().add(stop),
-                obj.data.get().add(start + replacement.len()),
-                old_len - stop,
-            );
-        }
-        if !replacement.is_empty() {
-            ptr::copy_nonoverlapping(
-                replacement.as_ptr(),
-                obj.data.get().add(start),
-                replacement.len(),
-            );
-        }
-    }
-    obj.len.set(len);
     if len < old_len {
-        shrink(rt, obj)?;
+        check_exports(rt, obj)?;
+        return shrink_splice(rt, obj, start, stop, replacement, len);
     }
+    if len > old_len {
+        reserve(rt, obj, len)?;
+        if stop != old_len {
+            // SAFETY: reserve provided room for the right shift.
+            unsafe {
+                let data = obj.data.get();
+                ptr::copy(
+                    data.add(stop),
+                    data.add(start + replacement.len()),
+                    old_len - stop,
+                );
+            }
+        }
+        obj.set_len(len);
+    }
+    write_replacement(obj, start, replacement);
     Ok(())
 }
+
 fn delete_selected(
     rt: &mut Rt,
     obj: Gc<ByteArray>,
@@ -195,24 +313,40 @@ fn delete_selected(
     } else {
         (start, step)
     };
-    let mut selected = positions(start, step, count, obj.len.get()).peekable();
-    let mut write = 0;
-    for read in 0..obj.len.get() {
-        if selected.peek() == Some(&read) {
-            selected.next();
-        } else {
-            // SAFETY: read is in bounds and write <= read; no callbacks occur.
-            unsafe {
-                obj.data
-                    .get()
-                    .add(write)
-                    .write(obj.data.get().add(read).read());
-            };
-            write += 1;
-        }
+    let old_len = obj.len.get();
+    if count == 0 {
+        return Ok(());
     }
-    obj.len.set(write);
-    Ok(())
+    if step == 1 {
+        let start = start as usize;
+        return splice(rt, obj, start, start + count, &[]);
+    }
+    let len = old_len - count;
+    if len == 0 {
+        obj.discard(rt);
+        return Ok(());
+    }
+    let data = obj.data.get();
+    let retain = |dest: *mut u8| {
+        let mut selected = positions(start, step, count, old_len).peekable();
+        let mut write = 0;
+        for read in 0..old_len {
+            if selected.peek() == Some(&read) {
+                selected.next();
+            } else {
+                // SAFETY: dest is fresh or equals data, with write <= read.
+                unsafe { dest.add(write).write(data.add(read).read()) };
+                write += 1;
+            }
+        }
+    };
+    if len < obj.cap.get() / 4 {
+        rebuild_shorter(rt, obj, len, retain)
+    } else {
+        retain(data);
+        obj.set_len(len);
+        Ok(())
+    }
 }
 
 pub(super) fn delitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
@@ -228,7 +362,6 @@ pub(super) fn delitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
             }
         } else {
             delete_selected(rt, obj, start, step, count)?;
-            shrink(rt, obj)?;
         }
     } else {
         let index = index_arg(rt, this, key)?;
@@ -249,12 +382,18 @@ pub(super) fn append(rt: &mut Rt, this: Value, item: Value) -> PyResult<Value> {
     reserve(rt, obj, needed)?;
     // SAFETY: reserve ensures room and no callbacks intervene.
     unsafe { obj.data.get().add(n).write(b) };
-    obj.len.set(n + 1);
+    obj.set_len(needed);
     Ok(Value::NONE)
 }
 pub(super) fn extend(rt: &mut Rt, this: Value, items: Value) -> PyResult<Value> {
+    let obj = array(this);
+    if items == this {
+        repeat_array(rt, obj, 2)?;
+        return Ok(Value::NONE);
+    }
     if super::has_buffer(rt, items)? {
-        iadd(rt, this, items)?;
+        // Unlike +=, extend fixes its insertion position before acquiring the buffer.
+        extend_buffer(rt, obj, items, Some(obj.len.get()))?;
         return Ok(Value::NONE);
     }
     // CPython's `bytearray_extend` rewords two `TypeError`s: an object that is not
@@ -276,46 +415,85 @@ pub(super) fn extend(rt: &mut Rt, this: Value, items: Value) -> PyResult<Value> 
         }
         other => other?,
     };
-    let obj = array(this);
     let n = obj.len.get();
     splice(rt, obj, n, n, &data)?;
     Ok(Value::NONE)
 }
 pub(super) fn iadd(rt: &mut Rt, this: Value, items: Value) -> PyResult<Value> {
-    let view = buffer(rt, items)?;
-    let obj = array(this);
-    let n = obj.len.get();
-    if items == this {
-        let data = iterable_bytes(rt, items, Collect::Array)?;
-        splice(rt, obj, n, n, &data)?;
-    } else {
-        let result = splice(rt, obj, n, n, view.data());
-        black_box(view);
-        result?;
-    }
+    extend_buffer(rt, array(this), items, None)?;
     Ok(this)
+}
+
+/// Keep an export (including a Python-provided alias of obj) pinned through the splice.
+fn extend_buffer(
+    rt: &mut Rt,
+    obj: Gc<ByteArray>,
+    items: Value,
+    insert_at: Option<usize>,
+) -> PyResult<()> {
+    if rt.is_exact(items, BuiltinType::Bytes)
+        || (rt.is_exact(items, BuiltinType::ByteArray) && items != obj.value(rt))
+    {
+        let pos = obj.len.get();
+        let result = splice(rt, obj, pos, pos, receiver(items).data());
+        black_box(items);
+        return result;
+    }
+    let pin = match crate::buffer::get(rt, items, super::BufferFlags::SIMPLE)
+        .map(crate::buffer::BufferView::detach)
+    {
+        Ok(pin) => pin,
+        Err(_) => {
+            rt.clear_exception();
+            return Err(if insert_at.is_some() {
+                rt.raise(
+                    Exc::TypeError,
+                    format_args!("can't set bytearray slice from {}", rt.type_name(items)),
+                )
+            } else {
+                rt.raise(
+                    Exc::TypeError,
+                    format_args!(
+                        "can't concat {} to {}",
+                        rt.type_name(items),
+                        rt.type_name(obj.value(rt))
+                    ),
+                )
+            });
+        }
+    };
+    let pos = insert_at.unwrap_or(usize::MAX).min(obj.len.get());
+    let span = pin.as_raw().expect("SIMPLE requires a contiguous buffer");
+    // SAFETY: the pin roots the exporter and prevents resizing. Nonempty aliases of obj
+    // fail the export check before splice writes; an empty insertion does not write.
+    let result = splice(rt, obj, pos, pos, unsafe { span.as_slice() });
+    pin.release(rt);
+    result
 }
 pub(super) fn imul(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     let count = number::index_isize(rt, count, Some(Exc::OverflowError))?.max(0) as usize;
-    let obj = array(this);
+    repeat_array(rt, array(this), count)?;
+    Ok(this)
+}
+fn repeat_array(rt: &mut Rt, obj: Gc<ByteArray>, count: usize) -> PyResult<()> {
     let n = obj.len.get();
     let len = n
         .checked_mul(count)
         .filter(|n| isize::try_from(*n).is_ok())
         .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
-    if len == n {
-        return Ok(this);
-    }
-    reserve(rt, obj, len)?;
-    if n != 0 {
-        for i in 1..count {
-            // SAFETY: destination chunks do not overlap the initialized first chunk.
-            unsafe { ptr::copy_nonoverlapping(obj.data.get(), obj.data.get().add(i * n), n) };
+    if len != n {
+        reserve(rt, obj, len)?;
+        if len == 0 {
+            obj.discard(rt);
+        } else {
+            for i in 1..count {
+                // SAFETY: destination chunks do not overlap the initialized first chunk.
+                unsafe { ptr::copy_nonoverlapping(obj.data.get(), obj.data.get().add(i * n), n) };
+            }
+            obj.set_len(len);
         }
     }
-    obj.len.set(len);
-    shrink(rt, obj)?;
-    Ok(this)
+    Ok(())
 }
 pub(super) fn insert(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let index = ssize(rt, args[0])?;
@@ -374,8 +552,7 @@ pub(super) fn reverse(_rt: &mut Rt, this: Value) -> PyResult<Value> {
 pub(super) fn clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let obj = array(this);
     check_resize(rt, obj, 0)?;
-    obj.len.set(0);
-    shrink(rt, obj)?;
+    obj.discard(rt);
     Ok(Value::NONE)
 }
 pub(super) fn resize(rt: &mut Rt, this: Value, size: Value) -> PyResult<Value> {
@@ -392,13 +569,15 @@ pub(super) fn resize(rt: &mut Rt, this: Value, size: Value) -> PyResult<Value> {
     if n == old {
         return Ok(Value::NONE);
     }
-    reserve(rt, obj, n)?;
     if n > old {
+        reserve(rt, obj, n)?;
         // SAFETY: newly exposed bytes lie inside capacity and contain no references.
         unsafe { ptr::write_bytes(obj.data.get().add(old), 0, n - old) };
+        obj.set_len(n);
+    } else {
+        check_exports(rt, obj)?;
+        shrink_splice(rt, obj, n, old, &[], n)?;
     }
-    obj.len.set(n);
-    shrink(rt, obj)?;
     Ok(Value::NONE)
 }
 pub(super) fn copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -418,10 +597,14 @@ pub(super) fn take_bytes(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<V
         None => size,
         Some(n) if n.is_none() => size,
         Some(n) => {
-            if rt.type_of(n).slot(Slot::Index).is_none() {
-                return Err(rt.raise(Exc::TypeError, "n must be an integer or None"));
-            }
-            let n = number::index_isize(rt, n, Some(Exc::IndexError))?;
+            let n = if n.is_int() {
+                n.as_int() as isize
+            } else {
+                if rt.type_of(n).slot(Slot::Index).is_none() {
+                    return Err(rt.raise(Exc::TypeError, "n must be an integer or None"));
+                }
+                number::index_isize(rt, n, Some(Exc::IndexError))?
+            };
             let size = obj.len.get();
             let adjusted = if n < 0 { n + size as isize } else { n };
             if adjusted < 0 || adjusted as usize > size {
@@ -435,12 +618,10 @@ pub(super) fn take_bytes(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<V
     };
     let size = obj.len.get();
     check_exports(rt, obj)?;
-    let taken = receiver(this).data()[..count].to_vec();
-    let result = super::from_bytes(rt, &taken)?;
-    // SAFETY: both ranges lie inside the array's `size` initialized bytes, `ptr::copy`
-    // allows them to overlap, and no callback runs between the length read and the move.
-    unsafe { ptr::copy(obj.data.get().add(count), obj.data.get(), size - count) };
-    obj.len.set(size - count);
-    shrink(rt, obj)?;
+    let result = super::from_bytes(rt, &View::Array(obj).data()[..count])?;
+    if count != 0 {
+        shrink_splice(rt, obj, 0, count, &[], size - count)?;
+    }
+    black_box(obj);
     Ok(result)
 }
