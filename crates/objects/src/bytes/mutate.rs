@@ -54,6 +54,13 @@ pub(super) fn getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
         let (start, stop, step) = slice::unpack(rt, slice)?;
         let (start, _, step, count) = slice::normalize(start, stop, step, receiver(this).len());
         let view = receiver(this);
+        if step == 1 {
+            // A contiguous slice (`normalize` clamps `start` into range when `count > 0`).
+            let start = start.max(0) as usize;
+            return build(rt, this, count, |out| {
+                out.copy_from_slice(&view.data()[start..start + count]);
+            });
+        }
         return build(rt, this, count, |out| {
             for (slot, index) in out
                 .iter_mut()

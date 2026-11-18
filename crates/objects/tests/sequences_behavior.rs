@@ -97,6 +97,60 @@ fn extended_slices_assignment_deletion_and_aliasing() {
 }
 
 #[test]
+fn extending_an_old_list_with_immediates_keeps_it_clean() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let keep = list::from_slice(rt, &[]).expect("heap item in the unchanged prefix");
+    let target = list::from_slice(rt, &[keep, Value::NONE, Value::NONE]).expect("list");
+    let target = Gc::<List>::exact(target).expect("exact list");
+    for _ in 0..2 {
+        list::delitem(rt, target, integer(-1)).expect("leave spare capacity");
+    }
+    let ints = list::from_slice(rt, &[integer(7)]).expect("list suffix");
+    let floats = tuple::from_slice(rt, &[Value::from_f64(1.5)]).expect("tuple suffix");
+    rt.collect();
+
+    for suffix in [ints, floats] {
+        list::extend(rt, target, suffix).expect("extend without growing storage");
+        assert!(target.header().flags().contains(abi::GcFlags::WATCH));
+    }
+    assert_eq!(list::item_at(target, 2), Some(Value::from_f64(1.5)));
+}
+
+#[test]
+fn minor_collection_keeps_a_young_item_moved_off_its_dirty_card() {
+    #[inline(never)]
+    fn place_item(rt: &mut Rt, list: Gc<List>, rhs: Gc<List>) {
+        let child = list::from_slice(rt, &[integer(42)]).expect("child");
+        list::setitem(rt, rhs, integer(0), child).expect("prepare replacement");
+        let replacement = rhs.value(rt);
+        list::set_slice(rt, list, integer(3840), Value::NONE, integer(-2048), replacement)
+            .expect("strided assignment");
+        list::setitem(rt, rhs, integer(0), Value::NONE).expect("release source reference");
+    }
+
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let slots = vec![Value::NONE; 4096];
+    let list = list::from_slice(rt, &slots).expect("list");
+    let list = Gc::<List>::exact(list).expect("exact list");
+    let rhs = list::from_slice(rt, &[Value::NONE; 2]).expect("replacement");
+    let rhs = Gc::<List>::exact(rhs).expect("exact list");
+    rt.collect();
+
+    place_item(rt, list, rhs);
+    rt.heap().verify().expect("strided store covered its slot");
+    // Deleting an immediate moves the only reference across a card boundary.
+    list::delitem(rt, list, integer(3839)).expect("shift tail left");
+    rt.heap().verify().expect("shift covered the new slot");
+    support::scrub_stack();
+    rt.heap_mut().collect_young();
+    runtime.verify_heap();
+    let child = Gc::<List>::exact(list::item_at(list, 3839).expect("moved item")).expect("child");
+    assert_eq!(list::item_at(child, 0), Some(integer(42)));
+}
+
+#[test]
 fn huge_slice_indices_do_not_narrow_python_results() {
     let mut runtime = support::Runtime::new();
     let rt = &mut *runtime;

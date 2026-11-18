@@ -9,6 +9,7 @@ use objects::container;
 use objects::descr;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
+use objects::repr;
 use objects::set::{self, Set};
 use objects::string;
 use objects::tuple;
@@ -63,11 +64,14 @@ fn expect_error<T>(rt: &mut Rt, result: PyResult<T>, class: Exc, message: &str) 
         "{}",
         support::describe_pending(rt)
     );
+    // A re-raised exception is already an instance (`describe_pending` shows only its class),
+    // so the message is read from `str(exception)`.
+    let exception = rt.take_exception();
+    let text = repr::to_str(rt, exception).expect("exception str");
     assert_eq!(
-        support::describe_pending(rt),
+        format!("{}: {}", rt.type_name(exception), support::text(text)),
         format!("{}: {message}", rt.ty(class.builtin()).display_name())
     );
-    let exception = rt.take_exception();
     for name in ["__context__", "__cause__"] {
         let name = string::from_str(rt, name).expect("exception attribute");
         assert_eq!(
@@ -295,7 +299,7 @@ fn dict_subclasses_only_use_the_mapping_protocol_when_builtin_iteration_is_overr
 }
 
 #[test]
-fn mapping_unpack_replaces_attribute_error_from_lookup_keys_or_item_but_not_other_errors() {
+fn mapping_unpack_replaces_attribute_error_only_without_keys_and_not_other_errors() {
     let mut runtime = support::Runtime::new();
     let rt = &mut *runtime;
     for stage in [6, 4, 5] {
@@ -304,13 +308,21 @@ fn mapping_unpack_replaces_attribute_error_from_lookup_keys_or_item_but_not_othe
             dict::setitem(rt, state, i(stage), i(mode)).expect("callback error mode");
             let target = dictionary(rt);
             let result = dict::update_mapping(rt, target, source);
-            if mode == 1 {
+            if mode == 1 && stage == 6 {
                 expect_error(
                     rt,
                     result,
                     Exc::TypeError,
                     "'MappingSource' object is not a mapping",
                 );
+            } else if mode == 1 {
+                // CPython 3.15: with a `keys` attribute present, the error propagates.
+                let message = if stage == 4 {
+                    "keys method failed"
+                } else {
+                    "item failed"
+                };
+                expect_error(rt, result, Exc::AttributeError, message);
             } else {
                 let message = match stage {
                     6 => "keys attribute failed",
@@ -319,7 +331,9 @@ fn mapping_unpack_replaces_attribute_error_from_lookup_keys_or_item_but_not_othe
                 };
                 expect_error(rt, result, Exc::ValueError, message);
             }
-            assert_eq!(get(rt, state, 2).expect("one keys lookup"), i(1));
+            // An `AttributeError` looks `keys` up once more (`PyObject_HasAttrWithError`).
+            let lookups = if mode == 1 { 2 } else { 1 };
+            assert_eq!(get(rt, state, 2).expect("keys lookups"), i(lookups));
             if stage == 5 {
                 assert_eq!(
                     dict::lookup(rt, target, i(1)).expect("partial update"),
@@ -443,7 +457,8 @@ fn exact_dict_unpack_uses_cached_hashes_and_checks_source_size_not_key_version()
         let result = dict::update_mapping(rt, target, source_value);
         match action {
             1 => expect_error(rt, result, Exc::RuntimeError, "dict mutated during update"),
-            4 => expect_error(rt, result, Exc::TypeError, "'dict' object is not a mapping"),
+            // CPython 3.15: a dict has `keys`, so the comparison's `AttributeError` propagates.
+            4 => expect_error(rt, result, Exc::AttributeError, "equality failed"),
             5 => expect_error(rt, result, Exc::ValueError, "equality failed"),
             _ => {
                 result.expect("same-size changes are tolerated");

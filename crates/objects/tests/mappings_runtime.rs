@@ -9,7 +9,7 @@ mod support;
 
 use core::cell::Cell;
 
-use abi::Value;
+use abi::{GcFlags, Value};
 use objects::attribute;
 use objects::call;
 use objects::compare;
@@ -378,7 +378,20 @@ fn dict_methods_updates_keywords_fromkeys_and_union() {
         let mapping_arg_2 = &[bad];
         method(rt, mapping_arg_0, mapping_arg_1, mapping_arg_2)
     };
-    expect_error(rt, error, Exc::TypeError, "object is not iterable");
+    // CPython 3.15 notes the element on the `TypeError`, which materialises it.
+    assert!(error.is_err());
+    assert!(rt.pending_matches(Exc::TypeError));
+    let exception = rt.take_exception();
+    assert_eq!(
+        rendered(rt, exception),
+        "TypeError('object is not iterable')"
+    );
+    let notes = string::from_str(rt, "__notes__").expect("name");
+    let notes = attribute::getattr(rt, exception, notes).expect("notes");
+    assert_eq!(
+        rendered(rt, notes),
+        "['Cannot convert dictionary update sequence element #0 to a sequence']"
+    );
     let short = tuple::from_slice(rt, &[i(1)]).expect("short pair");
     let bad = list::from_slice(rt, &[short]).expect("bad pair iterable");
     let error = {
@@ -764,6 +777,27 @@ fn frozenset_hashes_cache_and_mutable_set_membership_conversion() {
         Exc::TypeError,
         "cannot use 'set' as a set element (unhashable type: 'set')",
     );
+}
+
+#[test]
+fn promoted_frozenset_remembers_the_physical_bucket_during_initialization() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let frozen = construct(rt, BuiltinType::FrozenSet, &[]);
+    let owner = Gc::<set::FrozenSet>::downcast(frozen).expect("fresh frozenset");
+    for n in 0..2048 {
+        set::add_any(rt, frozen, i(n)).expect("fill through PySet_Add storage path");
+    }
+    rt.collect();
+
+    // This heap int hashes to a bucket well beyond the live count. Remembering a
+    // dense insertion ordinal, or clamping the scan to used instead of cap, loses it.
+    let key = int::from_i64(rt, (1 << 55) + 8190).expect("heap integer");
+    set::add_any(rt, frozen, key).expect("add high bucket");
+    assert!(owner.header().flags().contains(GcFlags::WATCH), "sparse write");
+    rt.heap().verify().expect("young key is covered by its bucket's card");
+    rt.heap_mut().collect_young();
+    assert!(set::contains_any(rt, frozen, key).expect("promoted key"));
 }
 
 #[test]

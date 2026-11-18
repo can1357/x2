@@ -1,11 +1,12 @@
 //! Mutable Python sequences with traced, amortised-growth item storage.
 use core::cell::Cell;
 use core::cmp::Ordering;
+use core::ops::Range;
 use core::ptr::{self, NonNull};
 use core::slice::from_raw_parts_mut;
 
 use abi::{GcHeader, ObjKind, Value};
-use gc::Tracer;
+use gc::{Heap, Tracer};
 
 use crate::call;
 use crate::compare::{self, RichOp};
@@ -56,9 +57,12 @@ unsafe impl HeapObject for List {
             // Reported even when empty: a reserved buffer must outlive the next append.
             tracer.buffer(self.items.get());
         }
-        if self.len.get() != 0 {
-            // SAFETY: len items are initialised in the current storage.
-            tracer.values(unsafe { core::slice::from_raw_parts(self.items.get(), self.len.get()) });
+        let slots = tracer.item_range(self.len.get());
+        if !slots.is_empty() {
+            // SAFETY: the requested range lies within the initialised, non-null storage.
+            tracer.values(unsafe {
+                core::slice::from_raw_parts(self.items.get().add(slots.start), slots.len())
+            });
         }
     }
     fn size(&self) -> usize {
@@ -210,7 +214,7 @@ pub fn from_slice(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
         // SAFETY: fresh buffer has capacity for all source values; they do not overlap.
         unsafe { copy_values(values.as_ptr(), list.items.get(), values.len()) };
         list.len.set(values.len());
-        rt.barrier(list);
+        barrier_items(rt, list, 0..values.len());
     }
     Ok(list.value(rt))
 }
@@ -219,6 +223,12 @@ pub fn from_slice(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
 #[inline]
 pub fn len(list: Gc<List>) -> usize {
     list.len.get()
+}
+
+/// Number of allocated item slots, including space that an append can publish without growth.
+#[inline]
+pub fn capacity(list: Gc<List>) -> usize {
+    list.cap.get()
 }
 
 /// The current items of `list`, borrowed for a native pass over them.
@@ -237,6 +247,32 @@ pub unsafe fn items_slice(list: &Gc<List>) -> &[Value] {
     unsafe { core::slice::from_raw_parts(list.items.get(), length) }
 }
 
+/// Barrier for one item; on append `extent` includes the slot being published.
+#[inline(always)]
+fn barrier_item(rt: &Rt, list: Gc<List>, extent: usize, index: usize, value: Value) {
+    if value.is_heap() {
+        rt.barrier_range(list, extent, index..index + 1);
+    }
+}
+
+/// Does a copy of these values need a barrier? Don't scan the payload of an unwatched list.
+fn copy_needs_barrier(list: Gc<List>, slots: Range<usize>) -> bool {
+    // SAFETY: `list` is a live list object.
+    if slots.is_empty() || !unsafe { Heap::needs_barrier(list.header_ptr()) } {
+        return false;
+    }
+    // SAFETY: the writes and length change are complete, and nothing runs during the scan.
+    let items = unsafe { items_slice(&list) };
+    items[slots].iter().any(|value| value.is_heap())
+}
+
+/// Barrier for a copy or permutation. A moved reference may lie outside its original card.
+fn barrier_items(rt: &Rt, list: Gc<List>, slots: Range<usize>) {
+    if copy_needs_barrier(list, slots.clone()) {
+        rt.barrier_range(list, len(list), slots);
+    }
+}
+
 /// Reverses the `count` items from `lo` in place (`a[lo:lo + n] = a[lo:lo + n][::-1]`); the
 /// part of the range past the end is ignored. One barrier covers the permutation.
 pub fn reverse_range(rt: &Rt, list: Gc<List>, lo: usize, count: usize) {
@@ -246,7 +282,7 @@ pub fn reverse_range(rt: &Rt, list: Gc<List>, lo: usize, count: usize) {
     }
     // SAFETY: `lo..hi` lies below the initialised length and nothing runs during the swaps.
     unsafe { core::slice::from_raw_parts_mut(list.items.get().add(lo), hi - lo) }.reverse();
-    rt.barrier(list);
+    barrier_items(rt, list, lo..hi);
     changed(list);
 }
 
@@ -282,7 +318,7 @@ pub fn index_for(list: Gc<List>, index: Value) -> Option<usize> {
 /// `index < len(list)` (for example from [`index_for`] with no call in between).
 #[inline(always)]
 pub unsafe fn set_item_unchecked(rt: &Rt, list: Gc<List>, index: usize, value: Value) {
-    rt.barrier(list);
+    barrier_item(rt, list, len(list), index, value);
     // SAFETY: `index` is below the current initialised length (caller contract).
     unsafe { list.items.get().add(index).write(value) };
     changed(list);
@@ -355,7 +391,7 @@ pub fn append_within_capacity(rt: &Rt, list: Gc<List>, value: Value) -> bool {
     if length >= list.cap.get() || list.sorting.get() {
         return false;
     }
-    rt.barrier(list);
+    barrier_item(rt, list, length + 1, length, value);
     // SAFETY: `length < cap`, so the slot lies in the current storage (a nonzero capacity
     // always has storage); nothing runs between reading the length and the store.
     unsafe { list.items.get().add(length).write(value) };
@@ -389,7 +425,7 @@ fn append_growing(rt: &mut Rt, list: Gc<List>, value: Value) -> PyResult<()> {
     // SAFETY: reserve provided the slot, and no Python ran between length and store.
     unsafe { list.items.get().add(length).write(value) };
     list.len.set(required);
-    rt.barrier(list);
+    barrier_item(rt, list, required, length, value);
     changed(list);
     Ok(())
 }
@@ -416,7 +452,7 @@ pub fn insert(rt: &mut Rt, list: Gc<List>, index: isize, value: Value) -> PyResu
         list.items.get().add(index).write(value);
     }
     list.len.set(required);
-    rt.barrier(list);
+    barrier_items(rt, list, index..required);
     changed(list);
     Ok(())
 }
@@ -433,18 +469,17 @@ pub fn extend(rt: &mut Rt, list: Gc<List>, iterable: Value) -> PyResult<()> {
             .checked_add(count)
             .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
         reserve(rt, list, total)?;
-        for index in 0..count {
-            // SAFETY: reserve covers the full appended range; tuple reads cannot run Python.
-            unsafe {
-                list.items
-                    .get()
-                    .add(old + index)
-                    .write(tuple::item(other, index));
-            };
-        }
-        list.len.set(total);
-        rt.barrier(list);
         if count != 0 {
+            // SAFETY: the tuple's items cannot overlap the reserved list slots.
+            unsafe {
+                copy_values(
+                    tuple::as_slice(&other).as_ptr(),
+                    list.items.get().add(old),
+                    count,
+                );
+            }
+            list.len.set(total);
+            barrier_items(rt, list, old..total);
             changed(list);
         }
         return Ok(());
@@ -582,6 +617,9 @@ fn copy_slice(
 ) -> PyResult<Value> {
     let (start, _, step, count) = slice::normalize(start, stop, step, len(list));
     let result = with_capacity(rt, count)?;
+    if count == 0 {
+        return Ok(result.value(rt));
+    }
     // The slice bounds were normalised against the current length, and nothing below
     // runs Python, so the source storage is read directly after the allocation (G2).
     let source = list.items.get();
@@ -601,7 +639,7 @@ fn copy_slice(
         }
     }
     result.len.set(count);
-    rt.barrier(result);
+    barrier_items(rt, result, 0..count);
     Ok(result.value(rt))
 }
 
@@ -668,12 +706,14 @@ fn assign_parts(
             .and_then(|n| n.checked_add(inserted))
             .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
         reserve(rt, list, new_len)?;
-        if stop != old {
+        let tail_start = start + inserted;
+        let move_tail = tail_start != stop && stop != old;
+        if move_tail {
             // SAFETY: both source and destination fit the resized buffer, and may overlap.
             unsafe {
                 ptr::copy(
                     list.items.get().add(stop),
-                    list.items.get().add(start + inserted),
+                    list.items.get().add(tail_start),
                     old - stop,
                 );
             };
@@ -683,12 +723,21 @@ fn assign_parts(
             unsafe { copy_values(saved.items.get(), list.items.get().add(start), inserted) };
         }
         list.len.set(new_len);
+        let end = if move_tail { new_len } else { tail_start };
+        barrier_items(rt, list, start..end);
     } else if replacement.is_some() {
         let mut index = start;
-        for offset in 0..count {
-            let value = item_at(saved, offset).expect("equal slice lengths");
+        // SAFETY: the source is distinct from `list` and unchanged during these stores.
+        let values = unsafe { items_slice(&saved) };
+        // SAFETY: the target is live. No collection can turn WATCH on during the loop.
+        let watched = unsafe { Heap::needs_barrier(list.header_ptr()) };
+        for &value in values {
+            let slot = index as usize;
             // SAFETY: adjusted extended slice is in bounds.
-            unsafe { list.items.get().add(index as usize).write(value) };
+            unsafe { list.items.get().add(slot).write(value) };
+            if watched {
+                barrier_item(rt, list, old, slot, value);
+            }
             index = index.wrapping_add(step);
         }
     } else if count != 0 {
@@ -700,12 +749,10 @@ fn assign_parts(
         } else {
             start as usize
         };
-        let mut write = 0;
-        for read in 0..old {
-            let selected = read >= low && {
-                let relative = read - low;
-                relative % stride == 0 && relative / stride < count
-            };
+        let mut write = low;
+        for read in low..old {
+            let relative = read - low;
+            let selected = relative % stride == 0 && relative / stride < count;
             if !selected {
                 // SAFETY: compacting initialised elements within the same buffer.
                 unsafe {
@@ -716,8 +763,8 @@ fn assign_parts(
             }
         }
         list.len.set(write);
+        barrier_items(rt, list, low..write);
     }
-    rt.barrier(list);
     if count != 0 || inserted != 0 {
         changed(list);
     }
@@ -731,9 +778,7 @@ pub fn setitem(rt: &mut Rt, list: Gc<List>, key: Value, value: Value) -> PyResul
             return Err(rt.raise(Exc::IndexError, "list assignment index out of range"));
         };
         // SAFETY: the index is in the current buffer and no callback intervenes.
-        unsafe { list.items.get().add(index).write(value) };
-        rt.barrier(list);
-        changed(list);
+        unsafe { set_item_unchecked(rt, list, index, value) };
         return Ok(());
     }
     if let Some(key) = Gc::<Slice>::downcast(key) {
@@ -743,9 +788,7 @@ pub fn setitem(rt: &mut Rt, list: Gc<List>, key: Value, value: Value) -> PyResul
     let index = normal_index(index, len(list))
         .ok_or_else(|| rt.raise(Exc::IndexError, "list assignment index out of range"))?;
     // SAFETY: index is in the current buffer and no callback intervenes.
-    unsafe { list.items.get().add(index).write(value) };
-    rt.barrier(list);
-    changed(list);
+    unsafe { set_item_unchecked(rt, list, index, value) };
     Ok(())
 }
 
@@ -772,7 +815,7 @@ fn delete_at(rt: &Rt, list: Gc<List>, index: usize) {
         );
     };
     list.len.set(old - 1);
-    rt.barrier(list);
+    barrier_items(rt, list, index..old - 1);
     changed(list);
 }
 
@@ -865,7 +908,7 @@ fn copy_into(rt: &mut Rt, output: Gc<List>, source: Gc<List>) -> PyResult<()> {
         // SAFETY: reserve covers the output range; copy also permits self-extension.
         unsafe { ptr::copy(source.items.get(), output.items.get().add(old), count) };
         output.len.set(total);
-        rt.barrier(output);
+        barrier_items(rt, output, old..total);
         changed(output);
     }
     Ok(())
@@ -917,8 +960,11 @@ fn repeat_count(rt: &mut Rt, list: Gc<List>, count: isize) -> PyResult<()> {
         }
     }
     list.len.set(total);
-    rt.barrier(list);
     if total != old {
+        // All appended runs have the same contents: inspect just the first one.
+        if copy_needs_barrier(list, old..2 * old) {
+            rt.barrier_range(list, total, old..total);
+        }
         changed(list);
     }
     Ok(())
@@ -985,7 +1031,8 @@ fn sort_uniform(values: Gc<List>, key: Value, reverse: bool) -> bool {
         return false;
     }
     // SAFETY: `values` is the sort's private list of `count` initialised items; nothing
-    // below allocates on the managed heap or runs Python, and the items are only permuted.
+    // below allocates on the managed heap or runs Python. A successful sort transfers the
+    // permuted buffer back behind a full barrier before the next safepoint.
     let items = unsafe { from_raw_parts_mut(values.items.get(), count) };
     if items.iter().all(|item| item.is_int()) {
         items.sort_unstable_by_key(|item| item.as_int());
@@ -1295,7 +1342,7 @@ impl Merge {
         debug_assert!(to + count <= len(dst_keys) && from + count <= len(src_keys));
         // SAFETY: both ranges lie inside initialised storage of the private lists.
         unsafe { ptr::copy(src_keys.items.get().add(from), dst_keys.items.get().add(to), count) };
-        rt.barrier(dst_keys);
+        barrier_items(rt, dst_keys, to..to + count);
         if let (Some(dst_values), Some(src_values)) = (dst_values, src_values) {
             // SAFETY: the value lists are as long as the key lists.
             unsafe {
@@ -1305,7 +1352,7 @@ impl Merge {
                     count,
                 );
             }
-            rt.barrier(dst_values);
+            barrier_items(rt, dst_values, to..to + count);
         }
     }
 
@@ -1328,7 +1375,7 @@ impl Merge {
                 ptr::copy(base.add(to), base.add(to + 1), from - to);
                 base.add(to).write(item);
             }
-            rt.barrier(list);
+            barrier_items(rt, list, to..from + 1);
         }
     }
 

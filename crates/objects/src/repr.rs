@@ -69,8 +69,12 @@ pub fn to_str(rt: &mut Rt, value: Value) -> PyResult<Value> {
 
 /// `ascii(value)`: `repr(value)` with every non-ASCII character escaped.
 pub fn ascii(rt: &mut Rt, value: Value) -> PyResult<Value> {
-    let text = repr(rt, value)?;
-    let text = Gc::<Str>::downcast(text).expect("repr returns a str");
+    let result = repr(rt, value)?;
+    let text = Gc::<Str>::downcast(result).expect("repr returns a str");
+    // `PyObject_ASCII`: an ASCII repr is returned as it is (a str subclass stays one).
+    if string::is_ascii(text) {
+        return Ok(result);
+    }
     string::ascii_escape(rt, text)
 }
 

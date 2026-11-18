@@ -1,7 +1,7 @@
 //! Open-addressed mutable sets and immutable, hash-cached frozensets.
 
 use core::cell::Cell;
-use core::ptr::null_mut;
+use core::ptr::{NonNull, null_mut};
 
 use abi::{GcHeader, ObjKind, Value};
 use gc::Tracer;
@@ -39,7 +39,7 @@ impl Table {
 
     fn trace(&self, tracer: &mut Tracer) {
         tracer.buffer(self.entries.get());
-        for index in 0..self.cap.get() {
+        for index in tracer.item_range(self.cap.get()) {
             let key = self.entry(index).key;
             if !key.is_unbound() && !key.is_missing() {
                 tracer.value(key);
@@ -105,6 +105,25 @@ impl SetRef {
             Self::Mutable(s) => s.value(rt),
             Self::Frozen(s) => s.value(rt),
         }
+    }
+
+    /// Replacing the buffer invalidates any remembered bucket positions, including when
+    /// all keys in the new table are immediate: the buffer itself is a new heap edge.
+    fn install_table(
+        self,
+        rt: &Rt,
+        entries: NonNull<Entry>,
+        cap: usize,
+        used: usize,
+        filled: usize,
+    ) {
+        let table = self.table();
+        table.entries.set(entries.as_ptr());
+        table.cap.set(cap);
+        table.used.set(used);
+        table.filled.set(filled);
+        table.mutations.set(table.mutations.get().wrapping_add(1));
+        self.barrier(rt);
     }
 
     fn barrier(self, rt: &Rt) {
@@ -197,9 +216,29 @@ fn locate(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<Location>
 }
 
 fn store(rt: &Rt, set: SetRef, index: usize, entry: Entry) {
+    let table = set.table();
     // SAFETY: caller reserves this initialized bucket, no callback occurs before the barrier.
-    unsafe { set.table().entries.get().add(index).write(entry) };
-    set.barrier(rt);
+    unsafe { table.entries.get().add(index).write(entry) };
+    if entry.key.is_heap() {
+        let cap = table.cap.get();
+        match set {
+            SetRef::Mutable(s) => rt.barrier_range(s, cap, index..index + 1),
+            SetRef::Frozen(s) => rt.barrier_range(s, cap, index..index + 1),
+        }
+    }
+}
+
+/// Clones every bucket (including dummies) in one copy and remembers the new table once.
+fn clone_table(rt: &mut Rt, target: SetRef, source: &Table) -> PyResult<()> {
+    let cap = source.cap.get();
+    if cap != 0 {
+        let fresh = rt.heap_buffer::<Entry>(cap)?;
+        // SAFETY: distinct buffers of `cap` buckets, all initialized in the source.
+        // No Python or safepoint separates the copy and publication.
+        unsafe { core::ptr::copy_nonoverlapping(source.entries.get(), fresh.as_ptr(), cap) };
+        target.install_table(rt, fresh, cap, source.used.get(), source.filled.get());
+    }
+    Ok(())
 }
 
 fn resize(rt: &mut Rt, set: SetRef, cap: usize) -> PyResult<()> {
@@ -223,12 +262,8 @@ fn resize(rt: &mut Rt, set: SetRef, cap: usize) -> PyResult<()> {
         // SAFETY: the fresh buffer has `cap` initialised buckets and room for every entry.
         unsafe { place(fresh.as_ptr(), cap, entry) };
     }
-    table.entries.set(fresh.as_ptr());
-    table.cap.set(cap);
-    table.filled.set(table.used.get());
-    table.mutations.set(table.mutations.get().wrapping_add(1));
-    // The old buffer is no longer reported, so the collector reclaims it.
-    set.barrier(rt);
+    let used = table.used.get();
+    set.install_table(rt, fresh, cap, used, used);
     Ok(())
 }
 
@@ -272,12 +307,14 @@ fn compact(rt: &Rt, set: SetRef) {
     };
     let mut live = [empty; COMPACT_MAX];
     let mut count = 0;
+    let mut has_heap_keys = false;
     let entries = table.entries.get();
     for index in 0..cap {
         let entry = table.entry(index);
         if !entry.key.is_unbound() && !entry.key.is_missing() {
             live[count] = entry;
             count += 1;
+            has_heap_keys |= entry.key.is_heap();
         }
         // SAFETY: `index < cap`; the live entries are kept in `live` (a stack root).
         unsafe { entries.add(index).write(empty) };
@@ -287,7 +324,10 @@ fn compact(rt: &Rt, set: SetRef) {
         unsafe { place(entries, cap, entry) };
     }
     table.filled.set(count);
-    set.barrier(rt);
+    if has_heap_keys {
+        // A live key may no longer occupy the card its insertion dirtied.
+        set.barrier(rt);
+    }
 }
 
 fn add_hash(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<()> {
@@ -564,15 +604,7 @@ fn iterable_into(rt: &mut Rt, target: SetRef, source: Value) -> PyResult<()> {
             return Ok(());
         }
         if target.table().used.get() == 0 {
-            if source_set.table().cap.get() != 0 {
-                resize(rt, target, source_set.table().cap.get())?;
-                for index in 0..source_set.table().cap.get() {
-                    store(rt, target, index, source_set.table().entry(index));
-                }
-                target.table().used.set(source_set.table().used.get());
-                target.table().filled.set(source_set.table().filled.get());
-            }
-            return Ok(());
+            return clone_table(rt, target, source_set.table());
         }
         let mut index = 0;
         while index < source_set.table().cap.get() {
@@ -734,6 +766,86 @@ pub fn lookup_fast(rt: &Rt, container: Value, key: Value) -> Option<bool> {
         return None;
     };
     contains_fast(rt, set, key)
+}
+
+/// [`lookup_fast`] for a `container` whose exact `set` or `frozenset` type the caller already
+/// checked (a trace's type guard): `None` for another key type or a candidate with an equal
+/// hash that needs the general protocol.
+#[inline]
+pub fn contains_known(rt: &Rt, container: Value, key: Value) -> Option<bool> {
+    let set = SetRef::downcast(container)?;
+    if key.is_int_or_bool() {
+        return contains_int(set.table(), key);
+    }
+    contains_fast(rt, set, key)
+}
+
+/// [`contains_known`] for an immediate int or bool `key` (the caller checked): the probe loop
+/// alone, no runtime needed.
+#[inline]
+pub fn contains_known_int(container: Value, key: Value) -> Option<bool> {
+    contains_int(SetRef::downcast(container)?.table(), key)
+}
+
+/// [`contains_fast`] for an immediate int or bool key: the probe loop alone, without the
+/// str hashing path (and the register saves it costs every call).
+#[inline(always)]
+fn contains_int(table: &Table, key: Value) -> Option<bool> {
+    let cap = table.cap.get();
+    if cap == 0 {
+        return Some(false);
+    }
+    let hash = crate::hashing::reserve(key.as_int());
+    let mut probe = Probe::new(hash, cap);
+    loop {
+        let entry = table.entry(probe.slot);
+        if entry.key == key {
+            return Some(true);
+        }
+        if entry.key.is_unbound() {
+            return Some(false);
+        }
+        let candidate = entry.key;
+        if !candidate.is_missing() && entry.hash == hash {
+            // An equal int or float matches; an exact str or a canonical big int never
+            // equals an immediate int; anything else compares in Python.
+            if candidate.is_int_or_bool() {
+                if candidate.int_eq(key) {
+                    return Some(true);
+                }
+            } else if candidate.is_float() {
+                if candidate.as_f64() == key.as_int() as f64 {
+                    return Some(true);
+                }
+            } else if !candidate.is_str() && !candidate.is_bigint() {
+                return None;
+            }
+        }
+        probe.advance();
+    }
+}
+
+/// `set.add(key)` with one probe when no Python hashes or compares `key` (an immediate number
+/// or exact str): `None` when it would (nothing added), else the insertion's outcome (growing
+/// the table may raise `MemoryError`).
+pub fn add_fast(rt: &mut Rt, set: Gc<Set>, key: Value) -> Option<PyResult<()>> {
+    let set = SetRef::Mutable(set);
+    let hash = dict::fast_key_hash(rt, key)?;
+    let location = locate_fast(rt, set, key, hash)?;
+    Some(insert_located(rt, set, key, hash, location))
+}
+
+/// `set.discard(key)` with one probe when no Python hashes or compares `key`: whether it was
+/// present (and is removed now), `None` when the probe needs Python (nothing changed).
+pub fn remove_fast(rt: &Rt, set: Gc<Set>, key: Value) -> Option<bool> {
+    let set = SetRef::Mutable(set);
+    let hash = dict::fast_key_hash(rt, key)?;
+    let Location::Found(index) = locate_fast(rt, set, key, hash)? else {
+        return Some(false);
+    };
+    remove_index(rt, set, index);
+    compact(rt, set);
+    Some(true)
 }
 
 /// `item in container` for an exact `set` or `frozenset`: `None` when `container` is not one

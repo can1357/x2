@@ -29,7 +29,7 @@ use core::alloc::Layout;
 use core::cell::Cell;
 use core::fmt;
 use core::hash::{Hash, Hasher};
-use core::ops::Deref;
+use core::ops::{Deref, Range};
 use core::ptr::{self, NonNull};
 use core::slice;
 use std::alloc;
@@ -653,6 +653,14 @@ impl Rt {
     #[inline(always)]
     pub fn barrier<T>(&self, owner: Gc<T>) {
         self.heap.barrier(owner.0.cast());
+    }
+
+    /// Records new heap edges in the specified logical slots of a list or hash table.
+    /// Replacing the backing storage requires [`Rt::barrier`] instead.
+    #[inline]
+    pub fn barrier_range<T>(&self, owner: Gc<T>, extent: usize, slots: Range<usize>) {
+        // SAFETY: Gc points at the live owner. Callers use the visitor's logical slot numbers.
+        unsafe { self.heap.barrier_range(owner.0.cast(), extent, slots) };
     }
 
     /// Write barrier for a store into an untyped owner.

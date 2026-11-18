@@ -13,9 +13,9 @@ use crate::typeops;
 use crate::{BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, RichOp, Rt, Type};
 
 use super::{
-    Entry, FrozenSet, Location, SetIter, SetRef, add_hash, allocate, clear_table, container_hash,
-    contains, frozen_hash, iter_next, iterable_into, iterator, locate, next_key, pop_entry,
-    remove_hash, resize, search_key, store,
+    Entry, FrozenSet, Location, SetIter, SetRef, add_hash, allocate, clear_table, clone_table,
+    container_hash, contains, frozen_hash, iter_next, iterable_into, iterator, locate, next_key,
+    pop_entry, remove_hash, search_key,
 };
 
 macro_rules! method_table {
@@ -146,7 +146,13 @@ fn frozen_new(rt: &mut Rt, cls: Value, args: &[Value], names: Value) -> PyResult
     let ty = Gc::<Type>::downcast(cls).expect("__new__ receiver class");
     let nkw = Gc::<Tuple>::downcast(names).map_or(0, tuple::len);
     let args = &args[..args.len() - nkw];
-    let checked_names = if ty == rt.ty(BuiltinType::FrozenSet) {
+    // `frozenset_new`: keywords are refused unless a subclass defines its own `__init__`
+    // (`type->tp_init == PyFrozenSet_Type.tp_init`).
+    let frozenset = rt.ty(BuiltinType::FrozenSet);
+    let init = Gc::<Str>::downcast(rt.name(crate::names::Name::Init)).expect("interned name");
+    let checked_names = if ty == frozenset
+        || crate::mro::lookup(ty, init) == crate::mro::lookup(frozenset, init)
+    {
         names
     } else {
         Value::NONE
@@ -255,18 +261,10 @@ fn empty_like(rt: &mut Rt, set: SetRef) -> PyResult<SetRef> {
 
 fn copy_set(rt: &mut Rt, set: SetRef) -> PyResult<SetRef> {
     let copy = empty_like(rt, set)?;
-    // Fresh table insertion cannot call equality: every source key is already unique.
     let table = set.table();
-    if table.used.get() == 0 {
-        return Ok(copy);
+    if table.used.get() != 0 {
+        clone_table(rt, copy, table)?;
     }
-    resize(rt, copy, table.cap.get())?;
-    for index in 0..table.cap.get() {
-        let entry = table.entry(index);
-        store(rt, copy, index, entry);
-    }
-    copy.table().used.set(table.used.get());
-    copy.table().filled.set(table.filled.get());
     Ok(copy)
 }
 
@@ -394,6 +392,14 @@ fn subtract_iterable(rt: &mut Rt, target: SetRef, source: Value) -> PyResult<()>
             remove_hash(rt, target, entry.key, entry.hash)?;
             Ok(())
         });
+    }
+    // An exact dict's keys keep their hashes (CPython does not rehash them).
+    if let Some(source) = Gc::<crate::dict::Dict>::exact(source) {
+        let mut cursor = 0;
+        while let Some((key, hash)) = crate::dict::next_key_hash(rt, source, &mut cursor) {
+            remove_hash(rt, target, key, hash)?;
+        }
+        return Ok(());
     }
     let iterator = container::iter(rt, source)?;
     while let Some(key) = container::next(rt, iterator)? {

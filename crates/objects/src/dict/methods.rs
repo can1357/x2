@@ -11,11 +11,11 @@ use crate::{
 
 use super::frozen;
 use super::{
-    Dict, DictEvent, DictIter, EMPTY, Entry, EntryKind, Exc, IterEntry, Location, Probe, clear,
-    container_hash, contains, delitem, direct_source, eq, getitem, index_width, insert_absent,
-    iter, iter_entry, iter_next, iter_value, iterator_reduction, len, locate, lookup, new,
-    new_iter, new_with_type, next_entry, next_key_hash, notify, pop_key, rebuild, remove_at, repr,
-    setitem, setitem_known_hash, storage, store_entry, views,
+    Dict, DictEvent, DictIter, EMPTY, Entry, EntryKind, Exc, IterEntry, Location, Probe,
+    append_entry, clear, container_hash, contains, delitem, direct_source, eq, getitem, index_width,
+    insert_absent, iter, iter_entry, iter_next, iter_value, iterator_reduction, len, locate, lookup,
+    new, new_iter, new_with_type, next_entry, next_key_hash, notify, pop_key, rebuild, remove_at,
+    repr, setitem, setitem_known_hash, storage, views,
 };
 
 /// Dictionary methods installed at bootstrap.
@@ -315,10 +315,10 @@ fn copy_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, mode: CopyMode)
                 slots * index_width(slots),
             );
         }
-        rt.barrier(target);
         target.entries_len.set(source.entries_len.get());
         target.used.set(len(source));
         target.usable.set(source.usable.get());
+        rt.barrier(target);
         return Ok(());
     }
     let mut slots = 8_usize;
@@ -337,17 +337,11 @@ fn copy_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, mode: CopyMode)
 
 fn append_unique(rt: &mut Rt, target: Gc<Dict>, entry: Entry) {
     notify(rt, target, DictEvent::Added, entry.key, entry.value);
-    let index = target.entries_len.get();
     let mut probe = Probe::new(entry.hash, target.slots.get());
     while target.bucket(probe.slot) != EMPTY {
         probe.advance();
     }
-    store_entry(rt, target, index, entry);
-    target.set_bucket(probe.slot, index);
-    target.entries_len.set(index + 1);
-    target.used.set(index + 1);
-    target.usable.set(target.usable.get() - 1);
-    target.changed(rt);
+    append_entry(rt, target, probe.slot, entry);
 }
 
 fn copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -429,8 +423,9 @@ pub(super) fn merge_keys(
                 Ok(iterator) => iterator,
                 Err(_) if rt.catch(Exc::TypeError) => {
                     // CPython 3.15's `method_output_as_list`.
-                    let owner = typeops::fully_qualified_name(rt, rt.type_of(source))?;
-                    let result = typeops::fully_qualified_name(rt, rt.type_of(keys))?;
+                    let (source_type, keys_type) = (rt.type_of(source), rt.type_of(keys));
+                    let owner = typeops::fully_qualified_name(rt, source_type)?;
+                    let result = typeops::fully_qualified_name(rt, keys_type)?;
                     return Err(rt.raise(
                         Exc::TypeError,
                         format_args!("{owner}.keys() must return an iterable, not {result}"),

@@ -242,7 +242,7 @@ fn finish_ready(rt: &mut Rt, ty: Gc<Type>) -> PyResult<()> {
         add_subclass(rt, base, ty);
     }
     slots::refresh(rt, ty);
-    let version = rt.new_type_version();
+    let version = slots::fresh_version(rt, ty);
     ty.version.set(version);
     ty.flags.set(ty.flags().union(TypeFlags::READY));
     Ok(())

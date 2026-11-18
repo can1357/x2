@@ -20,6 +20,7 @@ use crate::names::{Name, Slot};
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::string::Str;
+use crate::tuple::Tuple;
 use crate::typeobj::{MethodKind, Type, TypeFlags};
 
 /// The flags [`derive_flags`] computes from the slot table.
@@ -119,7 +120,7 @@ pub fn slot_named(rt: &Rt, name: Value) -> Option<Slot> {
 /// recursively, and refreshes the slots `change` may have affected.
 pub fn type_modified(rt: &mut Rt, ty: Gc<Type>, change: Change) -> PyResult<()> {
     rt.check_native_stack(" while updating a class hierarchy")?;
-    let version = rt.new_type_version();
+    let version = fresh_version(rt, ty);
     ty.version.set(version);
     rt.jit_dep_changed(ty.header_ptr());
     let had_finalizer = ty.has_flags(TypeFlags::HAS_FINALIZER);
@@ -144,6 +145,35 @@ pub fn type_modified(rt: &mut Rt, ty: Gc<Type>, change: Change) -> PyResult<()> 
         index += 1;
     }
     Ok(())
+}
+
+/// A fresh version tag for `ty`, or 0 (uncacheable) where CPython's `type_mro_modified`
+/// clears the tag: the metaclass overrides `mro()`, or a class in the MRO or the bases is
+/// uncacheable. A class that appears only in a custom MRO does not list `ty` among its
+/// subclasses, so its changes never reach `ty`'s version (gh-127773); being uncacheable
+/// carries over to every subclass.
+pub fn fresh_version(rt: &mut Rt, ty: Gc<Type>) -> u32 {
+    if version_tag_allowed(rt, ty) {
+        rt.new_type_version()
+    } else {
+        0
+    }
+}
+
+/// See [`fresh_version`]. Runs no Python code (plain MRO lookups of `mro`).
+fn version_tag_allowed(rt: &Rt, ty: Gc<Type>) -> bool {
+    let metatype = ty.ty();
+    let type_type = rt.ty(BuiltinType::Type);
+    if metatype != type_type
+        && mro::lookup_name(rt, metatype, Name::MroMethod)
+            != mro::lookup_name(rt, type_type, Name::MroMethod)
+    {
+        return false;
+    }
+    let cacheable = |class: Gc<Type>| class == ty || class.version.get() != 0;
+    mro::mro_types(ty).all(cacheable)
+        && Gc::<Tuple>::downcast(ty.bases.get())
+            .is_none_or(|bases| mro::bases_types(bases).all(cacheable))
 }
 
 /// A list index as an int value.

@@ -79,7 +79,7 @@ unsafe impl HeapObject for Dict {
     fn trace(&self, tracer: &mut Tracer) {
         // One heap buffer holds the entries followed by the index table (`rebuild`).
         tracer.buffer(self.entries.get());
-        for index in 0..self.entries_len.get() {
+        for index in tracer.item_range(self.entries_len.get()) {
             let entry = self.entry_unhashed(index);
             if !entry.key.is_missing() {
                 tracer.value(entry.key);
@@ -215,6 +215,21 @@ impl Dict {
         }
     }
 
+    fn write_entry(&self, index: usize, entry: Entry) {
+        // SAFETY: callers supply a reserved entry and publish any new edges before a safepoint.
+        unsafe {
+            let p = self.entries.get().add(index * self.entry_words());
+            if self.general() {
+                p.cast::<i64>().write(entry.hash);
+                p.add(1).write(entry.key);
+                p.add(2).write(entry.value);
+            } else {
+                p.write(entry.key);
+                p.add(1).write(entry.value);
+            }
+        }
+    }
+
     fn entry(&self, rt: &Rt, index: usize) -> Entry {
         let mut entry = self.entry_unhashed(index);
         entry.hash = self.entry_hash(rt, entry);
@@ -284,20 +299,20 @@ impl Dict {
     }
 }
 
-fn store_entry(rt: &Rt, dict: Gc<Dict>, index: usize, entry: Entry) {
-    // SAFETY: index is reserved in the owner's buffer and no safepoint separates store and barrier.
-    unsafe {
-        let p = dict.entries.get().add(index * dict.entry_words());
-        if dict.general() {
-            p.cast::<i64>().write(entry.hash);
-            p.add(1).write(entry.key);
-            p.add(2).write(entry.value);
-        } else {
-            p.write(entry.key);
-            p.add(1).write(entry.value);
-        }
+/// Publishes an absent entry at the end of the current layout. Remember the entry
+/// index, not the hash bucket, since the visitor walks the ordered entries.
+fn append_entry(rt: &Rt, dict: Gc<Dict>, slot: usize, entry: Entry) {
+    let index = dict.entries_len.get();
+    let end = index + 1;
+    dict.write_entry(index, entry);
+    dict.set_bucket(slot, index);
+    dict.entries_len.set(end);
+    dict.used.set(dict.used.get() + 1);
+    dict.usable.set(dict.usable.get() - 1);
+    if entry.key.is_heap() || entry.value.is_heap() {
+        rt.barrier_range(dict, end, index..end);
     }
-    rt.barrier(dict);
+    dict.changed(rt);
 }
 
 fn rebuild(rt: &mut Rt, dict: Gc<Dict>, slots: usize, kind: EntryKind) -> PyResult<()> {
@@ -692,7 +707,9 @@ fn direct_source(rt: &Rt, source: Value) -> Option<Gc<Dict>> {
     (source.is_dict() || dict.ty().slot(Slot::Iter) == rt.ty(base).slot(Slot::Iter)).then_some(dict)
 }
 
-/// Implements mapping-only dictionary unpacking, replacing `AttributeError` without chaining it.
+/// Implements mapping-only dictionary unpacking (`{**source}`). An `AttributeError` becomes
+/// `TypeError: 'T' object is not a mapping`, without chaining, only when `source` has no
+/// `keys` attribute (CPython 3.15's `DICT_UPDATE`); otherwise it propagates.
 pub fn update_mapping(rt: &mut Rt, target: Gc<Dict>, source: Value) -> PyResult<()> {
     let result = if let Some(dict) = direct_source(rt, source) {
         methods::merge_dict(rt, target, dict)
@@ -704,10 +721,18 @@ pub fn update_mapping(rt: &mut Rt, target: Gc<Dict>, source: Value) -> PyResult<
         }
     };
     match result {
-        Err(_) if rt.catch(Exc::AttributeError) => Err(rt.raise(
-            Exc::TypeError,
-            format_args!("'{}' object is not a mapping", rt.type_name(source)),
-        )),
+        Err(error) if rt.pending_matches(Exc::AttributeError) => {
+            let exception = rt.take_exception();
+            let name = rt.name(Name::Keys);
+            match attribute::getattr_opt(rt, source, name) {
+                Ok(None) => Err(rt.raise(
+                    Exc::TypeError,
+                    format_args!("'{}' object is not a mapping", rt.type_name(source)),
+                )),
+                Ok(Some(_)) => Err(rt.raise_value(exception)),
+                Err(_) => Err(error),
+            }
+        }
         other => other,
     }
 }
@@ -873,7 +898,9 @@ fn set_entry_value(rt: &Rt, dict: Gc<Dict>, index: usize, value: Value) {
     if unsafe { slot.read() } != value {
         // SAFETY: the owner exclusively owns the slot; no references into its buffer escape.
         unsafe { slot.write(value) };
-        rt.barrier(dict);
+        if value.is_heap() {
+            rt.barrier_range(dict, dict.entries_len.get(), index..index + 1);
+        }
         dict.mutations.set(dict.mutations.get().wrapping_add(1));
     }
 }
@@ -1148,8 +1175,9 @@ pub fn store_first(rt: &Rt, dict: Gc<Dict>, key: Value, value: Value) -> bool {
 /// tested that it would do nothing.
 ///
 /// # Safety
-/// `gc::Heap::needs_barrier` returned false for `dict`'s header with no allocation,
-/// collection or safepoint since (gc.md (b), "Barrier tests in fast handlers").
+/// `value` is not a heap pointer, or `gc::Heap::needs_barrier` returned false for
+/// `dict`'s header with no allocation, collection or safepoint since (gc.md (b),
+/// "Barrier tests in fast handlers").
 #[inline(always)]
 pub unsafe fn store_first_unwatched(dict: Gc<Dict>, key: Value, value: Value) -> bool {
     if dict.mode.get() & MODE_WATCHED != 0 {
@@ -1300,13 +1328,7 @@ fn insert_absent(
         };
         slot
     };
-    let index = dict.entries_len.get();
-    dict.usable.set(dict.usable.get() - 1);
-    store_entry(rt, dict, index, Entry { hash, key, value });
-    dict.entries_len.set(index + 1);
-    dict.set_bucket(slot, index);
-    dict.used.set(dict.used.get() + 1);
-    dict.changed(rt);
+    append_entry(rt, dict, slot, Entry { hash, key, value });
     Ok(())
 }
 
@@ -1353,9 +1375,7 @@ fn insert_slot(
 fn remove_at(rt: &mut Rt, dict: Gc<Dict>, slot: usize, index: usize) -> Entry {
     let old = dict.entry_unhashed(index);
     notify(rt, dict, DictEvent::Deleted, old.key, Value::UNBOUND);
-    store_entry(
-        rt,
-        dict,
+    dict.write_entry(
         index,
         Entry {
             hash: 0,
@@ -1683,4 +1703,59 @@ pub fn iter_next(rt: &mut Rt, it: Gc<DictIter>) -> PyResult<Option<Value>> {
     };
     let ty = it.ty().builtin.get().expect("builtin iterator type");
     iter_value(rt, ty, entry).map(Some)
+}
+
+/// What the next step of the dict iterator `it` finds, without taking it: `Some(true)` when
+/// it is exhausted, `Some(false)` an entry, `None` when the step raises.
+pub fn entry_ahead(it: Gc<DictIter>) -> Option<bool> {
+    let Some(dict) = storage(it.dict.get()) else {
+        return Some(true);
+    };
+    if it.failed.get() || len(dict) != it.size.get() {
+        return None;
+    }
+    let ty = it.ty().builtin.get()?;
+    let mut cursor = it.cursor.get();
+    let mut remaining = it.remaining.get();
+    match iter_entry(dict, ty, &mut cursor, &mut remaining) {
+        IterEntry::Item(_) => Some(false),
+        IterEntry::End => Some(true),
+        IterEntry::KeysChanged => None,
+    }
+}
+
+/// One step of the dict iterator `it` for compiled code that loads the entry itself: the
+/// address of the next entry's key word (its value word follows), null once exhausted (as
+/// [`iter_next`] leaves it), or `None` when the step raises (the dict changed size or keys,
+/// or the iterator failed before); nothing moved then, so the interpreter's step raises.
+///
+/// The address is valid until the next allocation or mutation of the dict.
+pub fn next_entry_slot(it: Gc<DictIter>) -> Option<*const Value> {
+    let Some(dict) = storage(it.dict.get()) else {
+        return Some(core::ptr::null());
+    };
+    if it.failed.get() || len(dict) != it.size.get() {
+        return None;
+    }
+    let ty = it.ty().builtin.get()?;
+    let mut cursor = it.cursor.get();
+    let mut remaining = it.remaining.get();
+    match iter_entry(dict, ty, &mut cursor, &mut remaining) {
+        IterEntry::Item(_) => {
+            it.cursor.set(cursor);
+            it.remaining.set(remaining);
+            // The forward step leaves the cursor after the entry, the reverse one on it.
+            let index = if is_reverse(ty) { cursor } else { cursor - 1 };
+            let words = dict.entry_words();
+            // SAFETY: `index` is an initialised entry below `entries_len`.
+            Some(unsafe { dict.entries.get().add(index * words + words - 2) }.cast_const())
+        }
+        IterEntry::End => {
+            it.cursor.set(cursor);
+            it.remaining.set(remaining);
+            it.dict.set_immediate(Value::NONE);
+            Some(core::ptr::null())
+        }
+        IterEntry::KeysChanged => None,
+    }
 }

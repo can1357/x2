@@ -176,7 +176,7 @@ fn next_item_skips_tombstones_and_observes_entries_appended_between_calls() {
 }
 
 #[test]
-fn reverse_dictionary_iterators_can_outproduce_their_unsigned_length_hint() {
+fn reverse_dictionary_iterators_stop_at_their_expected_count() {
     let mut runtime = support::Runtime::new();
     let rt = &mut *runtime;
     for view in ["dict", "keys", "values", "items"] {
@@ -187,19 +187,13 @@ fn reverse_dictionary_iterators_can_outproduce_their_unsigned_length_hint() {
         assert_eq!(next_text(rt, iterator), Some(projection(view, 4, 40)));
         assert_eq!(next_text(rt, iterator), Some(projection(view, 3, 30)));
         mutate(rt, dict, Mutation::ClearRefill, 3);
-        for (key, hint) in [
-            (12, "0"),
-            (11, "18446744073709551615"),
-            (10, "18446744073709551614"),
-        ] {
-            assert_eq!(
-                next_text(rt, iterator),
-                Some(projection(view, key, key * 10))
-            );
-            let actual =
-                method(rt, iterator, "__length_hint__", &[]).expect("unsigned reverse hint");
-            assert_eq!(int::decimal_text(actual), hint);
-        }
+        assert_eq!(next_text(rt, iterator), Some(projection(view, 12, 120)));
+        let hint = method(rt, iterator, "__length_hint__", &[]).expect("reverse hint");
+        assert_eq!(int::decimal_text(hint), "0");
+        // CPython 3.15: one entry beyond the expected count is a keys change.
+        assert!(container::next(rt, iterator).is_err());
+        assert!(rt.pending_matches(Exc::RuntimeError));
+        rt.clear_exception();
         assert_eq!(container::next(rt, iterator).expect("exhausted"), None);
         assert_eq!(
             method(rt, iterator, "__length_hint__", &[]).expect("exhausted hint"),

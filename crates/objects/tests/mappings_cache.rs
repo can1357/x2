@@ -4,7 +4,7 @@ mod support;
 
 use std::collections::HashSet;
 
-use abi::Value;
+use abi::{GcFlags, Value};
 use objects::attribute;
 use objects::bytes;
 use objects::call;
@@ -96,6 +96,41 @@ fn cached_indices_load_live_values_and_store_with_barriers_in_both_layouts() {
     assert_eq!(dict::str_entry_index(dict, text), None);
     // The old index is deliberately never dereferenced after deletion invalidates its guard.
     runtime.verify_heap();
+}
+
+#[test]
+fn cached_store_remembers_its_entry_until_a_rebuild_moves_it() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let dict = new(rt);
+    let (key, text) = name(rt, "card_key");
+    dict::setitem(rt, dict, key, i(0)).expect("string table");
+    rt.collect();
+
+    let index = dict::str_entry_index(dict, text).expect("entry");
+    assert_ne!(dict::keys_version(rt, dict), 0);
+    // SAFETY: the key version is nonzero and the table is unchanged.
+    unsafe { dict::set_value_at(rt, dict, index, i(1)) };
+    dict::delitem(rt, dict, key).expect("delete heap key");
+    assert!(dict.header().flags().contains(GcFlags::WATCH), "no new heap edge");
+
+    for n in 0..2048 {
+        dict::setitem(rt, dict, i(n), i(n)).expect("fill general table");
+    }
+    dict::setitem(rt, dict, key, i(0)).expect("last entry");
+    rt.collect();
+    let index = dict::str_entry_index(dict, text).expect("last index");
+    assert_ne!(dict::keys_version(rt, dict), 0);
+    let payload = string::from_str(rt, "young cached value").expect("payload");
+    // SAFETY: no key or layout change since the refreshed lookup.
+    unsafe { dict::set_value_at(rt, dict, index, payload) };
+    assert!(dict.header().flags().contains(GcFlags::WATCH), "sparse write");
+    rt.heap().verify().expect("cached slot is covered by its dirty card");
+
+    assert!(dict::move_to_end(rt, dict, key, false).expect("move to first entry"));
+    rt.heap().verify().expect("the moved value and new buffer are covered");
+    rt.heap_mut().collect_young();
+    assert_eq!(dict::lookup(rt, dict, key).expect("moved entry"), Some(payload));
 }
 
 #[test]

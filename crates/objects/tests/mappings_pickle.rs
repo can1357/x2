@@ -514,19 +514,21 @@ fn reductions_preserve_negative_length_hint_failures_without_consuming() {
     for key in 10..13 {
         dict::setitem(rt, dict, i(key), i(key)).expect("refill");
     }
-    container::next(rt, iterator).expect("12");
-    container::next(rt, iterator).expect("11");
-    let result = method(rt, iterator, "__reduce__", &[]);
+    assert_eq!(container::next(rt, iterator).expect("12"), Some(i(12)));
+    // CPython 3.15: an entry beyond the expected count is a keys change, and the iterator
+    // is exhausted afterwards (it no longer over-produces into a negative length hint).
+    let result = container::next(rt, iterator);
     expect_error(
         rt,
         result,
-        Exc::OverflowError,
-        "Python int too large to convert to C ssize_t",
+        Exc::RuntimeError,
+        "dictionary keys changed during iteration",
     );
-    assert_eq!(
-        container::next(rt, iterator).expect("original not consumed"),
-        Some(i(10))
-    );
+    let reduced = method(rt, iterator, "__reduce__", &[]).expect("exhausted reduction");
+    let reduced = Gc::<Tuple>::downcast(reduced).expect("reduction tuple");
+    let state = Gc::<Tuple>::downcast(tuple::item(reduced, 1)).expect("reduction arguments");
+    assert_eq!(container::len(rt, tuple::item(state, 0)).expect("empty list"), 0);
+    assert_eq!(container::next(rt, iterator).expect("exhausted"), None);
 }
 
 #[test]

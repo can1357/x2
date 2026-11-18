@@ -748,12 +748,12 @@ fn type_get_annotations(rt: &mut Rt, this: Value) -> PyResult<Value> {
         let one = Value::int(1).expect("small int");
         let result = call(rt, annotate, &[one], Value::NONE)?;
         if !rt.has_type_flags(result, TypeFlags::DICT_SUBCLASS) {
+            // `type_get_annotations` (3.15).
+            let returned = rt.type_of(result);
+            let returned = super::fully_qualified_name(rt, returned)?;
             return Err(rt.raise(
                 Exc::TypeError,
-                format_args!(
-                    "__annotate__ returned non-dict of type '{}'",
-                    rt.type_name(result)
-                ),
+                format_args!("__annotate__() must return a dict, not {returned}"),
             ));
         }
         result
