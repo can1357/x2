@@ -956,6 +956,29 @@ fn text_read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 fn text_readline(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     text_read_common(rt, this, args, true)
 }
+/// `StringIO.__next__`, CPython's `stringio_iternext`: an exact `StringIO` reads its next
+/// line directly, a subclass through its `readline`; an empty line ends the iteration.
+fn text_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let line = if rt.type_of(this) == super::ty(rt, &STRING_IO) {
+        text_read_common(rt, this, &[], true)?
+    } else {
+        let line = super::call_method(rt, this, "readline", &[])?;
+        if Gc::<string::Str>::downcast(line).is_none() {
+            return Err(rt.raise(
+                Exc::OSError,
+                format!(
+                    "readline() should have returned a str object, not '{}'",
+                    rt.type_name(line)
+                ),
+            ));
+        }
+        line
+    };
+    match Gc::<string::Str>::downcast(line) {
+        Some(text) if string::len(text) == 0 => Err(rt.raise(Exc::StopIteration, ErrArg::Empty)),
+        _ => Ok(line),
+    }
+}
 fn text_write(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     let input = points(rt, value, false)?;
     text_live(rt, this)?;
@@ -1129,6 +1152,7 @@ static TEXT_METHODS: &[MethodDef] = &[
     MethodDef::method("seekable", io_noargs!(StringIo, text_capability)),
     MethodDef::method("tell", io_noargs!(StringIo, text_tell)),
     MethodDef::method("getvalue", io_noargs!(StringIo, text_value)),
+    MethodDef::method("__next__", io_noargs!(StringIo, text_next)),
     MethodDef::method("read", io_positional!(StringIo, 0, 1, text_read)),
     MethodDef::method("readline", io_positional!(StringIo, 0, 1, text_readline)),
     MethodDef::method("write", io_onearg!(StringIo, text_write)),

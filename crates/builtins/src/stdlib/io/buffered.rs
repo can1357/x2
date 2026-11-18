@@ -2,12 +2,14 @@
 
 use core::cell::{Cell, RefCell};
 use core::mem;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use abi::Value;
 use gc::Tracer;
+use objects::buffer::{BufferAccess, BufferExport, BufferFlags, BufferProcs, ExportCounter};
 use objects::{
-    BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, ValueCell,
+    ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, ValueCell,
     attribute, buffer, bytes, call, container, int, native, number, repr, slice, string, tuple,
     typeops,
 };
@@ -19,6 +21,8 @@ use super::{BUFFERED_IO_BASE, bind, call_method, default, getattr, ty, unsupport
 
 /// Registry identity of `_io.BufferedReader`.
 pub static BUFFERED_READER: TypeKey = TypeKey::new("_io.BufferedReader");
+/// Registry identity of the private exporter that lends a stream's bytes to `raw.readinto`.
+static BUFFERED_WINDOW: TypeKey = TypeKey::new("_io._BufferedWindow");
 /// Registry identity of `_io.BufferedWriter`.
 pub static BUFFERED_WRITER: TypeKey = TypeKey::new("_io.BufferedWriter");
 /// Registry identity of `_io.BufferedRandom`.
@@ -345,6 +349,38 @@ fn zeroed_window(capacity: usize) -> Option<Vec<u8>> {
     Some(unsafe { Vec::from_raw_parts(data, capacity, capacity) })
 }
 
+/// Most windows a thread keeps from closed streams for reuse.
+const SPARE_WINDOWS: usize = 2;
+
+thread_local! {
+    /// Windows of closed streams. A program that opens and closes streams in turn (a socket's
+    /// `makefile` per request) reuses one instead of zeroing a fresh 128 KiB window each time.
+    static SPARES: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A window of `capacity` (> 0) bytes: a spare one of that size, else a zeroed allocation.
+/// A spare window holds a closed stream's stale bytes, as CPython's reused `PyMem_Malloc`
+/// buffers do; a stream only ever exposes bytes it has filled.
+fn take_window(capacity: usize) -> Option<Vec<u8>> {
+    let spare = SPARES.with_borrow_mut(|spares| {
+        let index = spares.iter().position(|window| window.len() == capacity)?;
+        Some(spares.swap_remove(index))
+    });
+    spare.or_else(|| zeroed_window(capacity))
+}
+
+/// Keeps a window a stream no longer uses for [`take_window`], unless enough are kept.
+fn recycle_window(window: Vec<u8>) {
+    if window.is_empty() {
+        return;
+    }
+    SPARES.with_borrow_mut(|spares| {
+        if spares.len() < SPARE_WINDOWS {
+            spares.push(window);
+        }
+    });
+}
+
 fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let constructor = match state(&this).kind {
         Kind::Reader => "BufferedReader",
@@ -371,9 +407,10 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
         return Err(rt.raise(Exc::ValueError, "buffer size must be strictly positive"));
     }
     let capacity = capacity as usize;
-    let window = zeroed_window(capacity).ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    let window = take_window(capacity).ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
     state(&this).capacity.set(capacity);
-    *state(&this).buffer.borrow_mut() = window;
+    let previous = mem::replace(&mut *state(&this).buffer.borrow_mut(), window);
+    recycle_window(previous);
     super::sync_payload::<Buffered>(rt, this)?;
     state(&this).pos.set(0);
     state(&this).read_end.set(None);
@@ -500,24 +537,108 @@ fn raw_read_into(rt: &mut Rt, this: Value, view: Value, length: usize) -> PyResu
     Ok(result)
 }
 
-fn read_block(rt: &mut Rt, this: Value, length: usize) -> PyResult<Option<Vec<u8>>> {
-    let size = int::from_i64(rt, length as i64)?;
-    let array_type = rt.ty(BuiltinType::ByteArray).value(rt);
-    let array = call::call(rt, array_type, &[size], Value::NONE)?;
-    let view = buffer::anonymous_memoryview(rt, array)?;
-    let Some(n) = raw_read_into(rt, this, view, length)? else {
-        return Ok(None);
-    };
-    buffer::with_bytes(rt, array, |data| Some(data[..n].to_vec()))
+/// The bytes a stream lends to `raw.readinto` through an anonymous memoryview, as CPython's
+/// `_bufferedreader_raw_read` lends its buffer: raw writes straight into the window, with no
+/// zeroed temporary to allocate and copy out of.
+struct Lent {
+    data: RefCell<Vec<u8>>,
+    start: usize,
+    length: usize,
+    exports: Rc<ExportCounter>,
 }
 
-fn fill(rt: &mut Rt, this: Value, window: &mut [u8]) -> PyResult<Option<usize>> {
-    let start = state(&this).read_end.get().unwrap_or(0);
-    let Some(data) = read_block(rt, this, window.len() - start)? else {
+// SAFETY: no Python edges; destruction only frees the Rust vector.
+unsafe impl native::NativeObject for Lent {
+    fn trace(&self, _: &mut Tracer) {}
+}
+
+unsafe fn export_lent(rt: &mut Rt, this: Value, _: BufferFlags) -> PyResult<BufferExport> {
+    super::validate_payload::<Lent>(rt, this)?;
+    let lent = native::get::<Lent>(&this).expect("lent window payload");
+    let pointer = lent.data.borrow_mut().as_mut_ptr().wrapping_add(lent.start);
+    let lease = ExportCounter::acquire(&lent.exports);
+    // SAFETY: `lend` sized the vector to cover `start + length` and neither resizes nor takes
+    // it back while an export is live; the exporter owns it until then.
+    Ok(unsafe { BufferExport::bytes(pointer, lent.length, BufferAccess::Writable, Some(lease)) })
+}
+
+static LENT_PROCS: BufferProcs = BufferProcs { get: export_lent };
+
+fn lent_new(rt: &mut Rt, _: Value, _: &[Value], _: Value) -> PyResult<Value> {
+    Err(rt.raise(
+        Exc::TypeError,
+        "cannot create '_io._BufferedWindow' instances",
+    ))
+}
+
+static LENT_METHODS: &[MethodDef] = &[MethodDef::new(NativeFn::Keywords(lent_new))];
+
+/// `raw.readinto` into `data[start..start + length]`. The view is released afterwards; a
+/// view raw kept alive past `release()` keeps the lent vector, and `data` gets a copy.
+fn lend(
+    rt: &mut Rt,
+    this: Value,
+    data: &mut Vec<u8>,
+    start: usize,
+    length: usize,
+) -> PyResult<Option<usize>> {
+    let class = ty(rt, &BUFFERED_WINDOW);
+    let owner = native::alloc(
+        rt,
+        class,
+        Lent {
+            data: RefCell::new(Vec::new()),
+            start,
+            length,
+            exports: Rc::new(ExportCounter::new()),
+        },
+    )?;
+    let lent = native::get::<Lent>(&owner).expect("lent window payload");
+    *lent.data.borrow_mut() = mem::take(data);
+    let result = buffer::anonymous_memoryview(rt, owner)
+        .and_then(|view| {
+            let result = raw_read_into(rt, this, view, length);
+            let pending = if result.is_err() {
+                rt.take_exception()
+            } else {
+                Value::NONE
+            };
+            if call_method(rt, view, "release", &[]).is_err() {
+                rt.clear_exception();
+            }
+            if pending.is_none() {
+                result
+            } else {
+                Err(rt.raise_value(pending))
+            }
+        });
+    let lent = native::get::<Lent>(&owner).expect("lent window payload");
+    *data = if lent.exports.active() == 0 {
+        mem::take(&mut *lent.data.borrow_mut())
+    } else {
+        lent.data.borrow().clone()
+    };
+    result
+}
+
+fn read_block(rt: &mut Rt, this: Value, length: usize) -> PyResult<Option<Vec<u8>>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(length)
+        .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    data.resize(length, 0);
+    let Some(n) = lend(rt, this, &mut data, 0, length)? else {
         return Ok(None);
     };
-    let n = data.len();
-    window[start..start + n].copy_from_slice(&data);
+    data.truncate(n);
+    Ok(Some(data))
+}
+
+fn fill(rt: &mut Rt, this: Value, window: &mut Vec<u8>) -> PyResult<Option<usize>> {
+    let start = state(&this).read_end.get().unwrap_or(0);
+    let length = window.len() - start;
+    let Some(n) = lend(rt, this, window, start, length)? else {
+        return Ok(None);
+    };
     state(&this).read_end.set(Some(start + n));
     state(&this).raw_pos.set((start + n) as i64);
     Ok(Some(n))
@@ -790,7 +911,7 @@ fn read1(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 fn readline_window(
     rt: &mut Rt,
     this: Value,
-    window: &mut [u8],
+    window: &mut Vec<u8>,
     mut limit: isize,
 ) -> PyResult<Value> {
     let start = state(&this).pos.get();
@@ -1278,7 +1399,7 @@ fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
         let _busy = enter(rt, &this)?;
         let raw = raw(rt, this)?;
         let result = call_method(rt, raw, "close", &[]);
-        *state(&this).buffer.borrow_mut() = Vec::new();
+        recycle_window(mem::take(&mut *state(&this).buffer.borrow_mut()));
         super::sync_payload::<Buffered>(rt, this)?;
         state(&this).live.set(false);
         state(&this).read_end.set(Some(0));
@@ -1684,6 +1805,22 @@ static PAIR_METHODS: &[MethodDef] = &[
 
 /// Registers the four buffered stream types, without creating an `_io` module.
 pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
+    if vm.registered_type(&BUFFERED_WINDOW).is_none() {
+        let window = typeops::new_static_type(
+            &mut vm.rt,
+            &typeops::StaticTypeSpec {
+                name: "_BufferedWindow",
+                module: "_io",
+                doc: None,
+                layout: native::layout(0),
+                flags: TypeFlags::NONE,
+                methods: LENT_METHODS,
+            },
+            &[],
+        )?;
+        window.buffer.set(Some(&LENT_PROCS));
+        vm.register_type(&BUFFERED_WINDOW, window);
+    }
     let base = ty(&mut vm.rt, &BUFFERED_IO_BASE);
     for (key, name, methods) in [
         (&BUFFERED_READER, "BufferedReader", READER_METHODS),

@@ -411,8 +411,8 @@ fn raw_read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             format!("readinto returned {read} outside buffer size {count}"),
         ));
     }
-    let mut data = buffer::to_vec(rt, buffer)?;
     let read = read as usize;
+    let mut data = buffer::with_bytes(rt, buffer, |data| data[..read.min(data.len())].to_vec())?;
     if data.len() < read {
         data.try_reserve(read - data.len())
             .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
