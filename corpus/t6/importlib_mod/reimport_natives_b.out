@@ -1,0 +1,9 @@
+x2-expect 1
+source 0c41f48aa612687aeb42e60ccad931b923feb1104bd9820e6d0f400285015ef6
+exit 0
+exception -
+stdout 118
+_struct: b'\x01\x00\x00\x00\x02\x00' (3, 4) 6
+_contextvars: 7 7 True
+_datetime: 2024-03-01 True
+array: [1, 2, 3] True

@@ -1,0 +1,15 @@
+x2-expect 1
+source 71a9f81cc942dc55451d23451f71c9cd063f9143aa325cbcc46811974103be7c
+exit 0
+exception -
+stdout 315
+Zf 8 24 Zd 16
+[0j, (-0-1.5j), (1+2j)] [0j, (-0-1.5j), (1+2j)] True (1+2j)
+False True True
+3 (3+0j)
+2.5 (2.5+0j)
+(1-1j) (1-1j)
+'x' TypeError memoryview: invalid type for format 'Zd'
+None TypeError memoryview: invalid type for format 'Zd'
+b'1' TypeError memoryview: invalid type for format 'Zd'
+@Zf infj [0, 0, 0, 0]

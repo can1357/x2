@@ -1,0 +1,13 @@
+x2-expect 1
+source fbc45fa95bdfebdaac22c2fea00fac9e4750c670b8cdc5d8410c9edb931cdea3
+exit 0
+exception -
+stdout 298
+release in __hash__: memoryview has 1 exported buffer
+hash: BufferError memoryview has 1 exported buffer
+release in __hash__: memoryview has 1 exported buffer
+hash: BufferError memoryview has 1 exported buffer
+16 b'AAAA'
+hex: BufferError memoryview has 1 exported buffer
+8 4141:4141:4141:4141
+True

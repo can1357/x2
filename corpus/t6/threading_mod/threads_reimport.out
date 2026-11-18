@@ -1,0 +1,13 @@
+x2-expect 1
+source d1d122739183f8b2b0f2171fa7953b0a507c0d170e10c3d27f2026dd8ad6bcae
+exit 0
+exception -
+stdout 208
+new modules: True True
+stack size kept: 1048576
+reentrant: True
+rlock repr: <unlocked _thread.RLock
+lock blocks: True False
+condition notify: True
+thread ran: ['after-reimport']
+atexit with the old RLock: ok

@@ -1,0 +1,8 @@
+x2-expect 1
+source e4815e6d05d3b8449f3c989e23b182fdf025701e96d7036a2438299c94b5e477
+exit 0
+exception -
+stdout 80
+[('MainThread', 'g')] [True, True] True
+[('O', 'g')] None
+[('MainThread', 'g')]

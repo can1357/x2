@@ -1,0 +1,10 @@
+x2-expect 1
+source fd59793effdbc9c6a16327d9d308b9a871570bca6a9781004f9a17bf3313a33d
+exit 0
+exception -
+stdout 148
+_random: 0.134364 0.134364
+_operator: b 5 3
+_queue: 1 2 True True
+_json: {'a': [1, 2.5, None]} "\u00e9"
+atexit: registered before the re-import ran

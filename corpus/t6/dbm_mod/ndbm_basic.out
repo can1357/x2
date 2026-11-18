@@ -1,9 +1,9 @@
 x2-expect 1
-source 53aa47a42c204503631deb5f5d368d4c52c46543f08daee4df97ca1cf65b4319
+source c664379e296ba5bcc035a55b996cc52d93d7595dd42eca806cc2547ccbc5f530
 exit 0
 exception -
-stdout 344
-GNU gdbm OSError
+stdout 325
+OSError
 _dbm dbm 0 False
 4 True [b'alpha', b'beta', b'gamma', b'\xc3\xa9t\xc3\xa9']
 b'1' b'2' b'\x00\xff' b''
@@ -11,7 +11,7 @@ True True False
 b'1' None 5 b'2'
 b'' v b'v' b'1'
 [b'alpha', b'delta', b'epsilon', b'gamma', b'\xc3\xa9t\xc3\xa9'] 5
-['db.db'] dbm.ndbm
+dbm.ndbm
 dbm [b'alpha', b'delta', b'epsilon', b'gamma', b'\xc3\xa9t\xc3\xa9'] b'1'
 0 False []
 1000

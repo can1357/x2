@@ -9,7 +9,7 @@ import tempfile
 
 with tempfile.TemporaryDirectory() as directory:
     os.chdir(directory)
-    print(dbm.ndbm.library, dbm.ndbm.error.__mro__[1].__name__)
+    print(dbm.ndbm.error.__mro__[1].__name__)
     with dbm.ndbm.open('db', 'c', 0o600) as db:
         print(type(db).__module__, type(db).__name__, len(db), bool(db))
         db[b'alpha'] = b'1'
@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory() as directory:
         print(db.setdefault('delta'), db.setdefault('epsilon', 'v'), db['epsilon'], db.setdefault('alpha', 'x'))
         del db['beta']
         print(sorted(db.keys()), len(db))
-    print(sorted(os.listdir('.')), dbm.whichdb('db'))
+    print(dbm.whichdb('db'))
     db = dbm.open('db', 'r')
     print(type(db).__name__, sorted(db.keys()), db['alpha'])
     db.close()

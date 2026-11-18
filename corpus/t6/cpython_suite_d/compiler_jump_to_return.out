@@ -1,0 +1,12 @@
+x2-expect 1
+source 1d69668b2440820a672b33a72c19fa3b9c231cdc52d3f436c80e4343e087d6de
+exit 0
+exception -
+stdout 459
+choose 2 False 0 []
+assign_then_return 2 False 0 []
+double_negation 1 False 1 []
+minus_one 1 False 0 [('LOAD_COMMON_CONSTANT', -1)]
+[1, 2] t f
+(False, True) (True, False) -1
+[('assign_then_return', 'call', 0), ('assign_then_return', 'line', 1), ('assign_then_return', 'line', 2), ('assign_then_return', 'return', 2), ('assign_then_return', 'call', 0), ('assign_then_return', 'line', 1), ('assign_then_return', 'line', 2), ('assign_then_return', 'return', 2)]

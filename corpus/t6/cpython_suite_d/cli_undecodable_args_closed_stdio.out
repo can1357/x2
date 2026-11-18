@@ -1,0 +1,30 @@
+x2-expect 1
+source fadf4a083564889c38d653557d3d8b5372faf1e364e0e44ba65b8e83280df66f
+exit 0
+exception -
+stdout 1310
+0 ["'-c'", "'\\udcff\\udcc3\\udcff\\xe9\\udced\\udca0\\udc80\\udcfd\\udcbf\\udcbf\\udcbb\\udcba\\udcba'", "'-x'", "'ok\\udce9'"] [b'\xff\xc3\xff\xc3\xa9\xed\xa0\x80\xfd\xbf\xbf\xbb\xba\xba', b'-x', b'ok\xe9'] b''
+1 b'' Unable to decode the command from the command line:
+UnicodeEncodeError: 'utf-8' codec can't encode characters in position 3-5: surrogates not allowed
+
+1 b'' Unable to decode the command from the command line:
+UnicodeEncodeError: 'utf-8' codec can't encode characters in position 3-5: surrogates not allowed
+
+1 b'' Unable to decode the command from the command line:
+UnicodeEncodeError: 'utf-8' codec can't encode character '\udcff' in position 0: surrogates not allowed
+
+1 b'' Unable to decode the command from the command line:
+UnicodeEncodeError: 'utf-8' codec can't encode character '\udcff' in position 0: surrogates not allowed
+
+1 b'' Unable to decode the command from the command line:
+UnicodeEncodeError: 'utf-8' codec can't encode characters in position 9-10: surrogates not allowed
+
+1 b'' Unable to decode the command from the command line:
+UnicodeEncodeError: 'utf-8' codec can't encode characters in position 9-10: surrogates not allowed
+
+0 b"['-', '\\udcff']\n"
+['stdin'] 42 b'' b''
+['stdout'] 42 b'' b''
+['stderr'] 42 b'' b''
+['stdin', 'stdout', 'stderr'] 42 b'' b''
+b'False\n'

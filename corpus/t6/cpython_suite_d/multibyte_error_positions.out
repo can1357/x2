@@ -1,0 +1,63 @@
+x2-expect 1
+source ec8644aaaed80a81fe3c61e9929dafeabfc75db049772d2645796f73d5e75a7f
+exit 0
+exception -
+stdout 4346
+enc gb2312 9223372036854775808 IndexError position -1 from error handler out of bounds 
+dec gb2312 9223372036854775808 IndexError position -1 from error handler out of bounds 
+enc iso2022_jp 9223372036854775808 IndexError position -1 from error handler out of bounds 
+dec iso2022_jp 9223372036854775808 IndexError position -1 from error handler out of bounds 
+enc big5 9223372036854775808 IndexError position -1 from error handler out of bounds 
+dec big5 9223372036854775808 IndexError position -1 from error handler out of bounds 
+enc gb2312 -9223372036854775809 IndexError position -1 from error handler out of bounds 
+dec gb2312 -9223372036854775809 IndexError position -1 from error handler out of bounds 
+enc iso2022_jp -9223372036854775809 IndexError position -1 from error handler out of bounds 
+dec iso2022_jp -9223372036854775809 IndexError position -1 from error handler out of bounds 
+enc big5 -9223372036854775809 IndexError position -1 from error handler out of bounds 
+dec big5 -9223372036854775809 IndexError position -1 from error handler out of bounds 
+enc gb2312 100 IndexError position 100 from error handler out of bounds 
+dec gb2312 100 IndexError position 100 from error handler out of bounds 
+enc iso2022_jp 100 IndexError position 100 from error handler out of bounds 
+dec iso2022_jp 100 IndexError position 100 from error handler out of bounds 
+enc big5 100 IndexError position 100 from error handler out of bounds 
+dec big5 100 IndexError position 100 from error handler out of bounds 
+enc gb2312 -100 IndexError position -97 from error handler out of bounds 
+dec gb2312 -100 IndexError position -97 from error handler out of bounds 
+enc iso2022_jp -100 IndexError position -97 from error handler out of bounds 
+dec iso2022_jp -100 IndexError position -97 from error handler out of bounds 
+enc big5 -100 IndexError position -97 from error handler out of bounds 
+dec big5 -100 IndexError position -97 from error handler out of bounds 
+enc gb2312 3 b'ax'
+dec gb2312 3 'ax'
+enc iso2022_jp 3 b'ax'
+dec iso2022_jp 3 'ax'
+enc big5 3 b'ax'
+dec big5 3 'ax'
+rep gb2312 ['x'] TypeError encoding error handler must return (str, int) tuple 
+rep iso2022_jp ['x'] TypeError encoding error handler must return (str, int) tuple 
+rep dec ['x'] TypeError decoding error handler must return (str, int) tuple 
+rep gb2312 (b'x', 3) b'ax'
+rep iso2022_jp (b'x', 3) b'ax'
+rep dec (b'x', 3) TypeError decoding error handler must return (str, int) tuple 
+rep gb2312 ('x', 1.0) TypeError encoding error handler must return (str, int) tuple 
+rep iso2022_jp ('x', 1.0) TypeError encoding error handler must return (str, int) tuple 
+rep dec ('x', 1.0) TypeError decoding error handler must return (str, int) tuple 
+rep gb2312 ('€\udc80', 3) UnicodeEncodeError 'gb2312' codec can't encode character '\u20ac' in position 0: illegal multibyte sequence ('€\udc80', 0, 1)
+rep iso2022_jp ('€\udc80', 3) UnicodeEncodeError 'iso2022_jp' codec can't encode character '\u20ac' in position 0: illegal multibyte sequence ('€\udc80', 0, 1)
+rep dec ('€\udc80', 3) 'a€\udc80'
+rep gb2312 ('\udc80', 1000000000000000000000000000000) UnicodeEncodeError 'gb2312' codec can't encode character '\udc80' in position 0: illegal multibyte sequence ('\udc80', 0, 1)
+rep iso2022_jp ('\udc80', 1000000000000000000000000000000) UnicodeEncodeError 'iso2022_jp' codec can't encode character '\udc80' in position 0: illegal multibyte sequence ('\udc80', 0, 1)
+rep dec ('\udc80', 1000000000000000000000000000000) IndexError position -1 from error handler out of bounds 
+incremental enc IndexError position -1 from error handler out of bounds 
+incremental dec 'a'
+final enc b'ab'
+final dec 'ab'
+dec setstate 123 TypeError setstate() argument must be tuple, not int 
+dec setstate ('invalid', 0) TypeError setstate(): illegal state argument 
+dec setstate (b'1234', 'invalid') TypeError setstate(): illegal state argument 
+dec setstate (b'123456789', 0) UnicodeDecodeError 'euc_jp' codec can't decode bytes in position 0-8: pending buffer too large (b'123456789', 0, 9)
+dec setstate (b'1',) TypeError setstate(): illegal state argument 
+dec setstate (b'1', True) (None, (b'1', 1))
+enc setstate -1 OverflowError can't convert negative int to unsigned 
+enc setstate 9 UnicodeError pending buffer too large 
+enc setstate 'x' TypeError setstate() argument must be int, not str 

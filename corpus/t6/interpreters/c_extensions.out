@@ -1,0 +1,26 @@
+x2-expect 1
+source 643777d7208432ee5ebe6c258233a5dab05011367ab1c54b1a05dbbf8fece1e3
+exit 0
+exception -
+stdout 676
+sub0 zoneinfo UTC 2024-05-01T12:00:00+00:00
+sub0 True 0.1428571428571428571428571429
+sub0 1.414213562 decimal
+sub0 Element 1 <a><b x="1" />text</a>
+sub0 16 2
+sub0 28
+sub1 zoneinfo UTC 2024-05-01T12:00:00+00:00
+sub1 True 0.1428571428571428571428571429
+sub1 1.4142135624 decimal
+sub1 Element 1 <a><b x="1" />text</a>
+sub1 16 2
+sub1 28
+main zoneinfo UTC 2024-05-01T12:00:00+00:00
+main True 0.1428571428571428571428571429
+main 1.4142 decimal
+main Element 1 <a><b x="1" />text</a>
+main 16 2
+main 5 1.4142
+readline ImportError module readline does not support loading in subinterpreters
+_curses ImportError module _curses does not support loading in subinterpreters
+main UTC 1.7321

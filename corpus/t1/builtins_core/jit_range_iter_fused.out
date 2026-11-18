@@ -1,0 +1,7 @@
+x2-expect 1
+source ea61f31b02daa8cf2634e040605ed7368a073699432cd7666a2595ac052f593a
+exit 0
+exception -
+stdout 56
+(13593596, 750, 'range() arg 3 must not be zero')
+-1334

@@ -1,8 +1,8 @@
 x2-expect 1
-source 4d17b728e584f3846124b9dd661eb7b7174ceea073c41b871b001abedd692b14
+source 34db1d4a593baf17fe89dbd58e3eda8471f1e4d491106db70a1ef6fa7713f20b
 exit 0
 exception -
-stdout 1457
+stdout 1499
 <_SSLMethod.PROTOCOL_TLS_CLIENT: 16> <VerifyMode.CERT_REQUIRED: 2> <TLSVersion.TLSv1_3: 772>
 True True True True True
 2 True 771 16
@@ -30,7 +30,7 @@ ValueError Cannot set verify_mode to CERT_NONE when check_hostname is enabled.
 SSLError ('No cipher can be selected.',)
 ValueError check_hostname requires server_hostname
 TypeError a bytes-like object is required, not 'str'
-['TLS_AES_128_GCM_SHA256', 'TLS_AES_256_GCM_SHA384', 'TLS_CHACHA20_POLY1305_SHA256'] 2
+True ['aead', 'alg_bits', 'auth', 'description', 'digest', 'id', 'kea', 'name', 'protocol', 'strength_bits', 'symmetric'] True 2
 3 3 b'ab' False
 b'c' True
 SSLError ('cannot write() after write_eof()',)

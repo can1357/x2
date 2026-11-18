@@ -3,7 +3,7 @@
 # expect: stdout
 # Python signal handlers run on the main thread; pthread_kill, pthread_sigmask, sigwait and
 # set_wakeup_fd with several threads.
-import signal, threading, os
+import signal, threading, os, sys
 got = []
 def h(s, f): got.append((s, threading.current_thread() is threading.main_thread()))
 signal.signal(signal.SIGUSR1, h)
@@ -39,5 +39,6 @@ print(signal.set_wakeup_fd(wfd))
 t = threading.Thread(target=signal.raise_signal, args=(signal.SIGUSR1,)); t.start(); t.join()
 print(os.read(r, 10), got)
 print(signal.set_wakeup_fd(-1) == wfd)
-try: signal.pthread_kill(0, 0)
-except Exception as e: print(type(e).__name__)
+if sys.platform != "linux":  # glibc dereferences the pthread_t 0: CPython crashes there
+    try: signal.pthread_kill(0, 0)
+    except Exception as e: print(type(e).__name__)

@@ -1,0 +1,10 @@
+x2-expect 1
+source 609652d4bd32fd757140ee901cc51d455392980dc1a47a270eb8a88eabcd7ab5
+exit 0
+exception -
+stdout 705
+[('os', 0, None), ('sys', 0, None), ('', 1, ('sibling',)), ('pkg.mod', 1, ('a', 'b')), ('foo', 0, None), ('bar', 0, ('baz',)), ('star', 0, ('*',))]
+['os', 'system', 'sibling', 'a', 'c', 'foo', 'baz', 'g', 'f']
+[('store', ('os',)), ('store', ('system',)), ('store', ('sibling',)), ('store', ('a',)), ('store', ('c',)), ('store', ('foo',)), ('store', ('baz',)), ('store', ('g',)), ('store', ('f',)), ('absolute_import', (None, 'os')), ('absolute_import', (None, 'sys')), ('relative_import', (1, ('sibling',), '')), ('relative_import', (1, ('a', 'b'), 'pkg.mod')), ('absolute_import', (None, 'foo')), ('absolute_import', (('baz',), 'bar')), ('absolute_import', (('*',), 'star'))]
+True True
+['(os)', '(sys)']

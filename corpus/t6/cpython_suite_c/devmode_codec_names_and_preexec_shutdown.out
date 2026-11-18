@@ -1,0 +1,24 @@
+x2-expect 1
+source 2c99174125a582a5ec6fe61a6451f0410f5301fdb923df0964af4f4e846d991b
+exit 0
+exception -
+stdout 341
+[] 0
+''
+'x'
+''
+''
+LookupError unknown encoding: Boom
+b'x'
+b''
+''
+['-X', 'dev'] 0
+LookupError unknown encoding: Boom
+LookupError unknown error handler name 'Boom'
+LookupError unknown encoding: Boom
+LookupError unknown error handler name 'Boom'
+LookupError unknown encoding: Boom
+LookupError unknown error handler name 'Boom'
+b''
+''
+0 OK True

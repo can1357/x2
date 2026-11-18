@@ -235,10 +235,14 @@ def module(name):
 
 
 for name, functions in MODULE_FUNCTIONS.items():
-    namespace = module(name)
+    try:
+        namespace = module(name)
+    except ImportError:  # a macOS-only module (_scproxy)
+        continue
     for function in functions.split():
-        value = getattr(namespace, function)
-        print(f"{name}.{function}", repr(value.__text_signature__), repr(value.__doc__))
+        value = getattr(namespace, function, None)
+        if value is not None:  # None: macOS-only (such as _ctypes._dyld_shared_cache_contains_path)
+            print(f"{name}.{function}", repr(value.__text_signature__), repr(value.__doc__))
 
 SIGNATURES = 'math.sqrt posix.getcwd time.sleep sys.getrefcount math.gcd math.log'
 for path in SIGNATURES.split():

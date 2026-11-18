@@ -1,4 +1,4 @@
-# tier: 4
+# tier: 6
 # features: py315, threading, trace
 # expect: stdout
 # settrace_all_threads / setprofile_all_threads reach running threads; sys.monitoring

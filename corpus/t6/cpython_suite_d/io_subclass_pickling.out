@@ -1,0 +1,11 @@
+x2-expect 1
+source cb4d26714e30e95cd2f4b7078d7470a3483dd7926930e056254ce55c7b1ba208
+exit 0
+exception -
+stdout 139
+[]
+False False
+2 MyBuffered b'data' ham False
+3 MyBuffered b'data' ham False
+4 MyBuffered b'data' ham False
+5 MyBuffered b'data' ham False

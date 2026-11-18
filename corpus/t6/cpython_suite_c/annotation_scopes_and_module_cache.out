@@ -1,0 +1,13 @@
+x2-expect 1
+source 4138ca7a3edab23333e677d83b352228065b878359e64ad0d1934b73dee1192b
+exit 0
+exception -
+stdout 319
+Outer.method.__annotate__ f.__annotate__ f.<locals>.nested.__annotate__ Outer.__annotate__ Outer.coro.__annotate__
+{'x': <class 'int'>}
+{'x': <class 'str'>} True
+annotations after del: {}
+{'x': 'int'}
+{'x': <class 'str'>} False
+annotations after del: {}
+{'v1': <class 'int'>, 'v2': <class 'int'>} {'v1': <class 'int'>}

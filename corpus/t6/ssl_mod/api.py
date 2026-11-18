@@ -40,7 +40,8 @@ with tempfile.TemporaryDirectory() as tmp:
             print("ok", attempt())
         except Exception as error:
             print(type(error).__name__, error)
-print(sorted(c["name"] for c in ctx.get_ciphers())[:3], ctx.verify_mode)
+ciphers = ctx.get_ciphers()  # which ones is the OpenSSL build's configuration
+print(bool(ciphers), sorted(ciphers[0]), all(isinstance(c["name"], str) for c in ciphers), ctx.verify_mode)
 bio = ssl.MemoryBIO()
 print(bio.write(b"abc"), bio.pending, bio.read(2), bio.eof)
 bio.write_eof()

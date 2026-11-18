@@ -1,0 +1,48 @@
+x2-expect 1
+source a7b711eff7604c0979dd6021c2c14b7fd1cb685b49a1ba87e391bca99b0d25d7
+exit 0
+exception -
+stdout 1471
+srcmod source
+  mro ['SourceFileLoader', 'FileLoader', 'SourceLoader', '_LoaderBasics', 'object']
+  origin <root>/srcmod.py cached <root>/__pycache__/srcmod.<tag>.pyc
+  isinstance SourceFileLoader True
+  isinstance SourcelessFileLoader False
+  isinstance ExtensionFileLoader False
+  isinstance FileLoader True
+  isinstance SourceLoader True
+  isinstance InspectLoader True
+  is machinery class True
+pkg package
+  mro ['SourceFileLoader', 'FileLoader', 'SourceLoader', '_LoaderBasics', 'object']
+  origin <root>/pkg/__init__.py cached <root>/pkg/__pycache__/__init__.<tag>.pyc
+  isinstance SourceFileLoader True
+  isinstance SourcelessFileLoader False
+  isinstance ExtensionFileLoader False
+  isinstance FileLoader True
+  isinstance SourceLoader True
+  isinstance InspectLoader True
+  is machinery class True
+ns None
+  mro ['NamespaceLoader', 'object']
+  origin None cached None
+  isinstance SourceFileLoader False
+  isinstance SourcelessFileLoader False
+  isinstance ExtensionFileLoader False
+  isinstance FileLoader False
+  isinstance SourceLoader False
+  isinstance InspectLoader True
+  is machinery class True
+math None
+  mro ['type', 'object']
+  origin built-in cached None
+  isinstance SourceFileLoader False
+  isinstance SourcelessFileLoader False
+  isinstance ExtensionFileLoader False
+  isinstance FileLoader False
+  isinstance SourceLoader False
+  isinstance InspectLoader False
+  is machinery class True
+subclass rewritten value = 'rewritten'
+ False
+equal True

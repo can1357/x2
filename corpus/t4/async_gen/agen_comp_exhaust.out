@@ -1,0 +1,8 @@
+x2-expect 1
+source 4d1d9898fcd4869842e3a51a481995632b4b649f5f0c924f30ef78fed39c3435
+exit 0
+exception -
+stdout 24
+3 13
+33 1393
+300 113250

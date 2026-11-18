@@ -1,7 +1,9 @@
 # tier: 6
-# features: zlib, compression
+# features: zlib, compression, zlib-oracle-version
 # expect: stdout
-# Streaming compression output per call: flush modes, dictionaries, copies.
+# Streaming compression output per call: flush modes, dictionaries, copies. The bytes are the
+# oracle's zlib build's: run.py skips this test when x2's differs
+# (library_independent_streams.py checks what every libz guarantees).
 import zlib
 
 data = b''.join(b'record %05d payload ' % i for i in range(3000))

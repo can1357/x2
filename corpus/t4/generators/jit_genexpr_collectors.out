@@ -1,0 +1,7 @@
+x2-expect 1
+source 6ec99b3bb12fb211864a435ec3be8afc65b52e58682fddfc46ebcb4776854312
+exit 0
+exception -
+stdout 163
+(2275250, [((0, 2, 4), [1358, 1359, 1360], 'a-bb', 'cccddeffg'), ((), [], 'a-bb-', 'abbcccdde')])
+(77635, 30, 'sequence item 2: expected str instance, int found')

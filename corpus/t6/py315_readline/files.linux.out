@@ -1,0 +1,13 @@
+x2-expect 1
+source 702bb9c1fa411cae7e43cbb1a65dda7400ec523e4b6269dff2998d463a620301
+exit 0
+exception -
+stdout 177
+editline
+b'_HiStOrY_V2_\nalpha\nbeta\\040gamma\nx\\040=\\0401\n'
+3 beta gamma
+b'_HiStOrY_V2_\nx\\040=\\0401\n'
+True
+FileNotFoundError 2 None
+FileNotFoundError 2 None
+OSError -1

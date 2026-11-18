@@ -1,0 +1,9 @@
+x2-expect 1
+source 1bbaa46be97c44a248dc7ed42d68442b5c383abeda71a4473b15a142253a21a0
+exit 0
+exception -
+stdout 60
+first 5 1 7
+second 0 False 28
+same thread True
+third 0 True

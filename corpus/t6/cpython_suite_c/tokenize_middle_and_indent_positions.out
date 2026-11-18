@@ -1,0 +1,297 @@
+x2-expect 1
+source cc73e6026ddafde169c127a236349f792d3c2bd64d232fa73ca10d2cacd69ccc
+exit 0
+exception -
+stdout 10743
+"f'''__{\n    x:a\n}__'''"
+   FSTRING_START "f'''" (1, 0) (1, 4) "f'''__{\n"
+   FSTRING_MIDDLE '__' (1, 4) (1, 6) "f'''__{\n"
+   OP '{' (1, 6) (1, 7) "f'''__{\n"
+   NL '\n' (1, 7) (1, 8) "f'''__{\n"
+   NAME 'x' (2, 4) (2, 5) '    x:a\n'
+   OP ':' (2, 5) (2, 6) '    x:a\n'
+   FSTRING_MIDDLE 'a\n' (2, 6) (3, 0) "    x:a\n}__'''"
+   OP '}' (3, 0) (3, 1) "}__'''"
+   FSTRING_MIDDLE '__' (3, 1) (3, 3) "}__'''"
+   FSTRING_END "'''" (3, 3) (3, 6) "}__'''"
+   NEWLINE '' (3, 6) (3, 7) "}__'''"
+   ENDMARKER '' (4, 0) (4, 0) ''
+  c FSTRING_START "f'''" (1, 0) (1, 4)
+  c FSTRING_MIDDLE '__' (1, 4) (1, 6)
+  c LBRACE '{' (1, 6) (1, 7)
+  c NAME 'x' (2, 4) (2, 5)
+  c COLON ':' (2, 5) (2, 6)
+  c FSTRING_MIDDLE 'a\n' (2, 6) (3, 0)
+  c RBRACE '}' (3, 0) (3, 1)
+  c FSTRING_MIDDLE '__' (3, 1) (3, 3)
+  c FSTRING_END "'''" (3, 3) (3, 6)
+  c NEWLINE '' (3, 6) (3, 6)
+  c ENDMARKER '' (3, -1) (3, -1)
+   roundtrip True
+"f'''__{\n    x:a\n    b\n     c\n      d\n}__'''"
+   FSTRING_START "f'''" (1, 0) (1, 4) "f'''__{\n"
+   FSTRING_MIDDLE '__' (1, 4) (1, 6) "f'''__{\n"
+   OP '{' (1, 6) (1, 7) "f'''__{\n"
+   NL '\n' (1, 7) (1, 8) "f'''__{\n"
+   NAME 'x' (2, 4) (2, 5) '    x:a\n'
+   OP ':' (2, 5) (2, 6) '    x:a\n'
+   FSTRING_MIDDLE 'a\n    b\n     c\n      d\n' (2, 6) (6, 0) "    x:a\n    b\n     c\n      d\n}__'''"
+   OP '}' (6, 0) (6, 1) "}__'''"
+   FSTRING_MIDDLE '__' (6, 1) (6, 3) "}__'''"
+   FSTRING_END "'''" (6, 3) (6, 6) "}__'''"
+   NEWLINE '' (6, 6) (6, 7) "}__'''"
+   ENDMARKER '' (7, 0) (7, 0) ''
+  c FSTRING_START "f'''" (1, 0) (1, 4)
+  c FSTRING_MIDDLE '__' (1, 4) (1, 6)
+  c LBRACE '{' (1, 6) (1, 7)
+  c NAME 'x' (2, 4) (2, 5)
+  c COLON ':' (2, 5) (2, 6)
+  c FSTRING_MIDDLE 'a\n    b\n     c\n      d\n' (2, 6) (6, 0)
+  c RBRACE '}' (6, 0) (6, 1)
+  c FSTRING_MIDDLE '__' (6, 1) (6, 3)
+  c FSTRING_END "'''" (6, 3) (6, 6)
+  c NEWLINE '' (6, 6) (6, 6)
+  c ENDMARKER '' (6, -1) (6, -1)
+   roundtrip True
+'f"""abc\ndef{x:\nfoo}"""\n'
+   FSTRING_START 'f"""' (1, 0) (1, 4) 'f"""abc\n'
+   FSTRING_MIDDLE 'abc\ndef' (1, 4) (2, 3) 'f"""abc\ndef{x:\n'
+   OP '{' (2, 3) (2, 4) 'def{x:\n'
+   NAME 'x' (2, 4) (2, 5) 'def{x:\n'
+   OP ':' (2, 5) (2, 6) 'def{x:\n'
+   FSTRING_MIDDLE '\nfoo' (2, 6) (3, 3) 'def{x:\nfoo}"""\n'
+   OP '}' (3, 3) (3, 4) 'foo}"""\n'
+   FSTRING_END '"""' (3, 4) (3, 7) 'foo}"""\n'
+   NEWLINE '\n' (3, 7) (3, 8) 'foo}"""\n'
+   ENDMARKER '' (4, 0) (4, 0) ''
+  c FSTRING_START 'f"""' (1, 0) (1, 4)
+  c FSTRING_MIDDLE 'abc\ndef' (1, 4) (2, 3)
+  c LBRACE '{' (2, 3) (2, 4)
+  c NAME 'x' (2, 4) (2, 5)
+  c COLON ':' (2, 5) (2, 6)
+  c FSTRING_MIDDLE '\nfoo' (2, 6) (3, 3)
+  c RBRACE '}' (3, 3) (3, 4)
+  c FSTRING_END '"""' (3, 4) (3, 7)
+  c NEWLINE '' (3, 7) (3, 7)
+  c ENDMARKER '' (3, -1) (3, -1)
+   roundtrip True
+'"""\nabc\\\n"""+f"""a{x}b\n{y:abc}"""\n'
+   STRING '"""\nabc\\\n"""' (1, 0) (3, 3) '"""\nabc\\\n"""+f"""a{x}b\n'
+   OP '+' (3, 3) (3, 4) '"""+f"""a{x}b\n'
+   FSTRING_START 'f"""' (3, 4) (3, 8) '"""+f"""a{x}b\n'
+   FSTRING_MIDDLE 'a' (3, 8) (3, 9) '"""+f"""a{x}b\n'
+   OP '{' (3, 9) (3, 10) '"""+f"""a{x}b\n'
+   NAME 'x' (3, 10) (3, 11) '"""+f"""a{x}b\n'
+   OP '}' (3, 11) (3, 12) '"""+f"""a{x}b\n'
+   FSTRING_MIDDLE 'b\n' (3, 12) (4, 0) '"""+f"""a{x}b\n{y:abc}"""\n'
+   OP '{' (4, 0) (4, 1) '{y:abc}"""\n'
+   NAME 'y' (4, 1) (4, 2) '{y:abc}"""\n'
+   OP ':' (4, 2) (4, 3) '{y:abc}"""\n'
+   FSTRING_MIDDLE 'abc' (4, 3) (4, 6) '{y:abc}"""\n'
+   OP '}' (4, 6) (4, 7) '{y:abc}"""\n'
+   FSTRING_END '"""' (4, 7) (4, 10) '{y:abc}"""\n'
+   NEWLINE '\n' (4, 10) (4, 11) '{y:abc}"""\n'
+   ENDMARKER '' (5, 0) (5, 0) ''
+  c STRING '"""\nabc\\\n"""' (1, 0) (3, 3)
+  c PLUS '+' (3, 3) (3, 4)
+  c FSTRING_START 'f"""' (3, 4) (3, 8)
+  c FSTRING_MIDDLE 'a' (3, 8) (3, 9)
+  c LBRACE '{' (3, 9) (3, 10)
+  c NAME 'x' (3, 10) (3, 11)
+  c RBRACE '}' (3, 11) (3, 12)
+  c FSTRING_MIDDLE 'b\n' (3, 12) (4, 0)
+  c LBRACE '{' (4, 0) (4, 1)
+  c NAME 'y' (4, 1) (4, 2)
+  c COLON ':' (4, 2) (4, 3)
+  c FSTRING_MIDDLE 'abc' (4, 3) (4, 6)
+  c RBRACE '}' (4, 6) (4, 7)
+  c FSTRING_END '"""' (4, 7) (4, 10)
+  c NEWLINE '' (4, 10) (4, 10)
+  c ENDMARKER '' (4, -1) (4, -1)
+   roundtrip True
+"x = f'''\n{1:\\\n}'''\n"
+   NAME 'x' (1, 0) (1, 1) "x = f'''\n"
+   OP '=' (1, 2) (1, 3) "x = f'''\n"
+   FSTRING_START "f'''" (1, 4) (1, 8) "x = f'''\n"
+   FSTRING_MIDDLE '\n' (1, 8) (2, 0) "x = f'''\n{1:\\\n"
+   OP '{' (2, 0) (2, 1) '{1:\\\n'
+   NUMBER '1' (2, 1) (2, 2) '{1:\\\n'
+   OP ':' (2, 2) (2, 3) '{1:\\\n'
+   FSTRING_MIDDLE '\\\n' (2, 3) (3, 0) "{1:\\\n}'''\n"
+   OP '}' (3, 0) (3, 1) "}'''\n"
+   FSTRING_END "'''" (3, 1) (3, 4) "}'''\n"
+   NEWLINE '\n' (3, 4) (3, 5) "}'''\n"
+   ENDMARKER '' (4, 0) (4, 0) ''
+  c NAME 'x' (1, 0) (1, 1)
+  c EQUAL '=' (1, 2) (1, 3)
+  c FSTRING_START "f'''" (1, 4) (1, 8)
+  c FSTRING_MIDDLE '\n' (1, 8) (2, 0)
+  c LBRACE '{' (2, 0) (2, 1)
+  c NUMBER '1' (2, 1) (2, 2)
+  c COLON ':' (2, 2) (2, 3)
+  c FSTRING_MIDDLE '\\\n' (2, 3) (3, 0)
+  c RBRACE '}' (3, 0) (3, 1)
+  c FSTRING_END "'''" (3, 1) (3, 4)
+  c NEWLINE '' (3, 4) (3, 4)
+  c ENDMARKER '' (3, -1) (3, -1)
+   roundtrip True
+"f'''x\n\\\n{y}'''\n"
+   FSTRING_START "f'''" (1, 0) (1, 4) "f'''x\n"
+   FSTRING_MIDDLE 'x\n\\\n' (1, 4) (3, 0) "f'''x\n\\\n{y}'''\n"
+   OP '{' (3, 0) (3, 1) "{y}'''\n"
+   NAME 'y' (3, 1) (3, 2) "{y}'''\n"
+   OP '}' (3, 2) (3, 3) "{y}'''\n"
+   FSTRING_END "'''" (3, 3) (3, 6) "{y}'''\n"
+   NEWLINE '\n' (3, 6) (3, 7) "{y}'''\n"
+   ENDMARKER '' (4, 0) (4, 0) ''
+  c FSTRING_START "f'''" (1, 0) (1, 4)
+  c FSTRING_MIDDLE 'x\n\\\n' (1, 4) (3, 0)
+  c LBRACE '{' (3, 0) (3, 1)
+  c NAME 'y' (3, 1) (3, 2)
+  c RBRACE '}' (3, 2) (3, 3)
+  c FSTRING_END "'''" (3, 3) (3, 6)
+  c NEWLINE '' (3, 6) (3, 6)
+  c ENDMARKER '' (3, -1) (3, -1)
+   roundtrip True
+"t'''a\n{b}\n'''\n"
+   TSTRING_START "t'''" (1, 0) (1, 4) "t'''a\n"
+   TSTRING_MIDDLE 'a\n' (1, 4) (2, 0) "t'''a\n{b}\n"
+   OP '{' (2, 0) (2, 1) '{b}\n'
+   NAME 'b' (2, 1) (2, 2) '{b}\n'
+   OP '}' (2, 2) (2, 3) '{b}\n'
+   TSTRING_MIDDLE '\n' (2, 3) (3, 0) "{b}\n'''\n"
+   TSTRING_END "'''" (3, 0) (3, 3) "'''\n"
+   NEWLINE '\n' (3, 3) (3, 4) "'''\n"
+   ENDMARKER '' (4, 0) (4, 0) ''
+  c TSTRING_START "t'''" (1, 0) (1, 4)
+  c TSTRING_MIDDLE 'a\n' (1, 4) (2, 0)
+  c LBRACE '{' (2, 0) (2, 1)
+  c NAME 'b' (2, 1) (2, 2)
+  c RBRACE '}' (2, 2) (2, 3)
+  c TSTRING_MIDDLE '\n' (2, 3) (3, 0)
+  c TSTRING_END "'''" (3, 0) (3, 3)
+  c NEWLINE '' (3, 3) (3, 3)
+  c ENDMARKER '' (3, -1) (3, -1)
+   roundtrip True
+"\ndef fib(n):\n    \\\n'''Print a Fibonacci series up to n.'''\n    \\\na, b = 0, 1\n"
+   NL '\n' (1, 0) (1, 1) '\n'
+   NAME 'def' (2, 0) (2, 3) 'def fib(n):\n'
+   NAME 'fib' (2, 4) (2, 7) 'def fib(n):\n'
+   OP '(' (2, 7) (2, 8) 'def fib(n):\n'
+   NAME 'n' (2, 8) (2, 9) 'def fib(n):\n'
+   OP ')' (2, 9) (2, 10) 'def fib(n):\n'
+   OP ':' (2, 10) (2, 11) 'def fib(n):\n'
+   NEWLINE '\n' (2, 11) (2, 12) 'def fib(n):\n'
+   INDENT '' (4, 0) (4, 0) "'''Print a Fibonacci series up to n.'''\n"
+   STRING "'''Print a Fibonacci series up to n.'''" (4, 0) (4, 39) "'''Print a Fibonacci series up to n.'''\n"
+   NEWLINE '\n' (4, 39) (4, 40) "'''Print a Fibonacci series up to n.'''\n"
+   NAME 'a' (6, 0) (6, 1) 'a, b = 0, 1\n'
+   OP ',' (6, 1) (6, 2) 'a, b = 0, 1\n'
+   NAME 'b' (6, 3) (6, 4) 'a, b = 0, 1\n'
+   OP '=' (6, 5) (6, 6) 'a, b = 0, 1\n'
+   NUMBER '0' (6, 7) (6, 8) 'a, b = 0, 1\n'
+   OP ',' (6, 8) (6, 9) 'a, b = 0, 1\n'
+   NUMBER '1' (6, 10) (6, 11) 'a, b = 0, 1\n'
+   NEWLINE '\n' (6, 11) (6, 12) 'a, b = 0, 1\n'
+   DEDENT '' (7, 0) (7, 0) ''
+   ENDMARKER '' (7, 0) (7, 0) ''
+  c NAME 'def' (2, 0) (2, 3)
+  c NAME 'fib' (2, 4) (2, 7)
+  c LPAR '(' (2, 7) (2, 8)
+  c NAME 'n' (2, 8) (2, 9)
+  c RPAR ')' (2, 9) (2, 10)
+  c COLON ':' (2, 10) (2, 11)
+  c NEWLINE '' (2, 11) (2, 11)
+  c INDENT '' (4, -1) (4, -1)
+  c STRING "'''Print a Fibonacci series up to n.'''" (4, 0) (4, 39)
+  c NEWLINE '' (4, 39) (4, 39)
+  c NAME 'a' (6, 0) (6, 1)
+  c COMMA ',' (6, 1) (6, 2)
+  c NAME 'b' (6, 3) (6, 4)
+  c EQUAL '=' (6, 5) (6, 6)
+  c NUMBER '0' (6, 7) (6, 8)
+  c COMMA ',' (6, 8) (6, 9)
+  c NUMBER '1' (6, 10) (6, 11)
+  c NEWLINE '' (6, 11) (6, 11)
+  c DEDENT '' (6, -1) (6, -1)
+  c ENDMARKER '' (6, -1) (6, -1)
+   roundtrip False
+'\npass\n    \\\n\npass\n'
+   NL '\n' (1, 0) (1, 1) '\n'
+   NAME 'pass' (2, 0) (2, 4) 'pass\n'
+   NEWLINE '\n' (2, 4) (2, 5) 'pass\n'
+   NL '\n' (4, 0) (4, 1) '\n'
+   NAME 'pass' (5, 0) (5, 4) 'pass\n'
+   NEWLINE '\n' (5, 4) (5, 5) 'pass\n'
+   ENDMARKER '' (6, 0) (6, 0) ''
+  c NAME 'pass' (2, 0) (2, 4)
+  c NEWLINE '' (2, 4) (2, 4)
+  c NAME 'pass' (5, 0) (5, 4)
+  c NEWLINE '' (5, 4) (5, 4)
+  c ENDMARKER '' (5, -1) (5, -1)
+   roundtrip False
+'\nif x:\n    y = 1\n    \\\n            \\\n        \\\n    \\\n    foo = 1\n'
+   NL '\n' (1, 0) (1, 1) '\n'
+   NAME 'if' (2, 0) (2, 2) 'if x:\n'
+   NAME 'x' (2, 3) (2, 4) 'if x:\n'
+   OP ':' (2, 4) (2, 5) 'if x:\n'
+   NEWLINE '\n' (2, 5) (2, 6) 'if x:\n'
+   INDENT '    ' (3, 0) (3, 4) '    y = 1\n'
+   NAME 'y' (3, 4) (3, 5) '    y = 1\n'
+   OP '=' (3, 6) (3, 7) '    y = 1\n'
+   NUMBER '1' (3, 8) (3, 9) '    y = 1\n'
+   NEWLINE '\n' (3, 9) (3, 10) '    y = 1\n'
+   NAME 'foo' (8, 4) (8, 7) '    foo = 1\n'
+   OP '=' (8, 8) (8, 9) '    foo = 1\n'
+   NUMBER '1' (8, 10) (8, 11) '    foo = 1\n'
+   NEWLINE '\n' (8, 11) (8, 12) '    foo = 1\n'
+   DEDENT '' (9, 0) (9, 0) ''
+   ENDMARKER '' (9, 0) (9, 0) ''
+  c NAME 'if' (2, 0) (2, 2)
+  c NAME 'x' (2, 3) (2, 4)
+  c COLON ':' (2, 4) (2, 5)
+  c NEWLINE '' (2, 5) (2, 5)
+  c INDENT '' (3, -1) (3, -1)
+  c NAME 'y' (3, 4) (3, 5)
+  c EQUAL '=' (3, 6) (3, 7)
+  c NUMBER '1' (3, 8) (3, 9)
+  c NEWLINE '' (3, 9) (3, 9)
+  c NAME 'foo' (8, 4) (8, 7)
+  c EQUAL '=' (8, 8) (8, 9)
+  c NUMBER '1' (8, 10) (8, 11)
+  c NEWLINE '' (8, 11) (8, 11)
+  c DEDENT '' (8, -1) (8, -1)
+  c ENDMARKER '' (8, -1) (8, -1)
+   roundtrip False
+'if x:\n  \\\n    y = 1\n  z = 2\n'
+   NAME 'if' (1, 0) (1, 2) 'if x:\n'
+   NAME 'x' (1, 3) (1, 4) 'if x:\n'
+   OP ':' (1, 4) (1, 5) 'if x:\n'
+   NEWLINE '\n' (1, 5) (1, 6) 'if x:\n'
+   INDENT '    ' (3, 0) (3, 4) '    y = 1\n'
+   NAME 'y' (3, 4) (3, 5) '    y = 1\n'
+   OP '=' (3, 6) (3, 7) '    y = 1\n'
+   NUMBER '1' (3, 8) (3, 9) '    y = 1\n'
+   NEWLINE '\n' (3, 9) (3, 10) '    y = 1\n'
+   NAME 'z' (4, 2) (4, 3) '  z = 2\n'
+   OP '=' (4, 4) (4, 5) '  z = 2\n'
+   NUMBER '2' (4, 6) (4, 7) '  z = 2\n'
+   NEWLINE '\n' (4, 7) (4, 8) '  z = 2\n'
+   DEDENT '' (5, 0) (5, 0) ''
+   ENDMARKER '' (5, 0) (5, 0) ''
+  c NAME 'if' (1, 0) (1, 2)
+  c NAME 'x' (1, 3) (1, 4)
+  c COLON ':' (1, 4) (1, 5)
+  c NEWLINE '' (1, 5) (1, 5)
+  c INDENT '' (3, -1) (3, -1)
+  c NAME 'y' (3, 4) (3, 5)
+  c EQUAL '=' (3, 6) (3, 7)
+  c NUMBER '1' (3, 8) (3, 9)
+  c NEWLINE '' (3, 9) (3, 9)
+  c NAME 'z' (4, 2) (4, 3)
+  c EQUAL '=' (4, 4) (4, 5)
+  c NUMBER '2' (4, 6) (4, 7)
+  c NEWLINE '' (4, 7) (4, 7)
+  c DEDENT '' (4, -1) (4, -1)
+  c ENDMARKER '' (4, -1) (4, -1)
+   roundtrip False

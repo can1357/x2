@@ -1,0 +1,15 @@
+x2-expect 1
+source 92147d1574b4ea0a926e5a1b4a317e98eb58ed0607724b6395bf534bf77addf3
+exit 0
+exception -
+stdout 113
+audit True 4 1
+pinned
+independent b'XY'
+audit True 4 0
+pinned
+audit denied
+acquired 0
+offset
+released
+bad offset

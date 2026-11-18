@@ -1,0 +1,11 @@
+x2-expect 1
+source 5f54fe9719a9d5795a0ffe6a236b4ac858b2ec82fb61a27b881d97c61ff55b2f
+exit 0
+exception -
+stdout 105
+5 5 B () 0 0
+5 (5,)
+b'abcde' b'abcde'
+8 8 (2,) 2 b'xy\x00\x00\x00\x00\x00\x00'
+minimum size is 2
+16 16 7

@@ -400,6 +400,8 @@ PAIRS = {
 
 types = native_types()
 for name, attributes in PAIRS.items():
-    namespace = vars(types[name])
+    # A type or member missing here is macOS-only (select.kqueue, os.stat_result.st_birthtime).
+    namespace = vars(types[name]) if name in types else {}
     for attribute in attributes.split():
-        show(f"{name}.{attribute}", namespace[attribute])
+        if attribute in namespace:
+            show(f"{name}.{attribute}", namespace[attribute])

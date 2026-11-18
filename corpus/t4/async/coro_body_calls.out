@@ -1,0 +1,7 @@
+x2-expect 1
+source 31b1297c8722ec7d1c94a8f030c1fd17ca3c39094f794de960db58f4b324a333
+exit 0
+exception -
+stdout 70
+4498500.0 (4484690.0, 3000, False)
+1999000.0 (1992556.5, 2000, False)

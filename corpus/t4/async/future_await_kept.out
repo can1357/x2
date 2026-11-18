@@ -1,0 +1,8 @@
+x2-expect 1
+source dc09fbd6f34b936aed0f4e797cb11da092a65c094e511e43e98ef4ac11d5bfdb
+exit 0
+exception -
+stdout 148
+1 (1, 2.5, (3, 'ab', None, [1])) (2, 7) 8
+30 (30, 75.0, (3, 'ab', None, [1])) (60, 7) 240
+3000 (3000, 7500.0, (3, 'ab', None, [1])) (6000, 7) 24000

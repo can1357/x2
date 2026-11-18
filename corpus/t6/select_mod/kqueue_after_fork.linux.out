@@ -1,0 +1,8 @@
+x2-expect 1
+source 84bb094ed04542b930ff0a408be2db8aa6bd1761343ce47ea2e13f339bd49b44
+exit 0
+exception -
+stdout 59
+closed in child: True
+child close: ok
+parent closed: False

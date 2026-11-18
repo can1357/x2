@@ -1,0 +1,7 @@
+x2-expect 1
+source b6b24a598fa8b32913e8400c80481903c5f3830d1855706a868c61accd546a27
+exit 0
+exception -
+stdout 98
+0 SourcelessFileLoader script.pyc None ['a', 'b'] 
+1  RuntimeError: Bad magic number in .pyc file

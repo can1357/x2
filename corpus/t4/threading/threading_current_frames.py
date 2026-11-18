@@ -29,7 +29,7 @@ with tempfile.TemporaryFile("w+") as out:
     out.seek(0)
     for line in out.read().splitlines():
         if line.startswith(("Thread", "Current")):
-            print(re.sub(r"0x[0-9a-f]+", "0x?", line))
+            print(re.sub(r"0x[0-9a-f]+", "0x?", re.sub(r"^(Current thread \S+) \[.*?\]", r"\1", line)))
         elif os.path.basename(__file__) in line:
             print(line.replace(__file__, "FILE"))
     out.seek(0); out.truncate()

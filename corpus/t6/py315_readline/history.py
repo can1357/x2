@@ -3,7 +3,7 @@
 # expect: stdout
 import readline
 
-print(readline.backend, type(readline._READLINE_VERSION).__name__)
+print(type(readline._READLINE_VERSION).__name__)
 readline.clear_history()
 for line in ("first", "second", "third"):
     readline.add_history(line)

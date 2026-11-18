@@ -1,9 +1,13 @@
 # tier: 6
-# features: readline
+# features: readline, readline-oracle-library
 # expect: stdout
+# The history file format and its functions are the readline library's (GNU readline or
+# libedit, and which libedit): run.py skips this test when x2's library differs from the oracle's.
 import os
 import readline
 import tempfile
+
+print(readline.backend)
 
 with tempfile.TemporaryDirectory() as directory:
     path = os.path.join(directory, "history")

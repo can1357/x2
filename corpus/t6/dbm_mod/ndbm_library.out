@@ -1,0 +1,7 @@
+x2-expect 1
+source 61afcaffc888d304ff884659e107f8963e487ffb960a6e94b3d5d767a2d53670
+exit 0
+exception -
+stdout 28
+GNU gdbm
+['db.db'] dbm.ndbm

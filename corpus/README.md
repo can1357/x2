@@ -208,6 +208,8 @@ was compared. `--files PATH…` restricts the file set. The last line is `t0-sum
 ```sh
 python3 corpus/tools/jitfuzz.py --count 10000 --seed 1           # newest target/x2-wN
 python3 corpus/tools/jitfuzz.py --count 3000 --seed 2 --x64      # newest x2-wN-x64, Rosetta
+python3 corpus/tools/jitfuzz.py --remote --count 3000 --seed 3
+                                                                 # the Linux build box (native x86-64 JIT)
 python3 corpus/tools/jitfuzz.py --gen 1234                       # print the program of one seed
 python3 corpus/tools/jitfuzz.py --triage <id>                    # bisect builds and JIT knobs
 python3 corpus/tools/jitfuzz.py --retest --x2 target/x2-w7     # which saved findings are fixed
@@ -229,7 +231,17 @@ over linked objects (deltablue's shape); range and attribute-store loops that ar
 raise, or resumed after an exception, with the loop variable, iterator and attributes read
 afterwards (deferred stores); `warnings.warn` under filters switched mid-loop; `ast.NodeVisitor`
 walks over real stdlib sources and a self-contained visitor clone (a generator created and run
-inline per node); recursion close to the recursion limit followed by a hot loop.
+inline per node); recursion close to the recursion limit followed by a hot loop; async generators
+(`asend`, `athrow`, `aclose`, `anext` with a default, async comprehensions) and awaits of completed,
+failed and cancelled futures in hot loops, under a real event loop and without one; `sorted`,
+`min`, `max`, `sum`, `any`, `all`, `set`, `dict`, `tuple`, `next` over generator expressions and
+nested `join(<genexpr>)`; float `**`, `pow` and `math.pow` with constant exponents over negative
+bases, NaN, infinities, overflow and `0 ** -1`, and `range` iteration, indexing and `len` with
+huge or negative steps; two names bound to distinct objects that become the same object after the
+loop is compiled, with stores through both, and row-aliased nested lists; instantiation while
+`__init__`/`__new__` are replaced or deleted and builtins are shadowed (module globals and the
+`builtins` module) mid-loop; native and Python modules deleted from `sys.modules` and imported
+again, or reloaded, mid-loop while the old and the new module are both called.
 Shapes behind recent JIT bugs are weighted up (`WEIGHTS` in the tool). Every program prints
 checkpoints and a checksum of its globals.
 
@@ -254,7 +266,19 @@ outputs (in `<id>.txt` instead when the comments stop a `--gc-stress` finding fr
 together with `<id>.json` and `<id>.orig.py`. Options: `--seed`, `--count`, `--x2`,
 `--jobs` (default 4), `--x64`, `--keep` (save every failing original), `--stress-seeds`, `--also
 FLAGS` (an extra mode), `--no-baseline`, `--no-gc-stress`, `--no-thread-stress`,
-`--no-determinism`, `--weight SHAPE=W` (focus a campaign), `--per-signature`, `--timeout`. The
+`--no-determinism`, `--weight SHAPE=W` (focus a campaign), `--per-signature`, `--timeout`.
+
+`--remote` runs x2 and the oracle on the Linux build box through `tools/remote.py --no-sync -q`
+(`--x2` is the box binary's path relative to the checkout; the default is the newest frozen
+`target/frozen/wN-linux/x2` there; the x86-64 baseline tier exists from w26-linux on, so
+`--no-baseline` is for older box builds).
+Programs are generated and validated here; `--batch` programs (default 16) go to the box in one
+call, sent with a small driver on stdin. The driver runs at most 4 processes at once, each under
+`timeout -s KILL` in its own session without core dumps, killed above 2 GB resident (it reads as
+signal 9), and the box's own `python3.15` is the reference. Minimisation and `--retest` (which
+retests only findings saved with `--remote`) go through the same driver. Such a finding's replay
+line sends the saved file on stdin to `tools/remote.py`, which recreates the box path layout
+(`/tmp/jf.XXXXXXXX/0000/p.py`) so `--gc-stress` collection points match. The
 last line reads `jitfuzz summary: N programs in S s (R programs/s), … findings: jit J, gc-stress
 only G, nondeterministic jit log D, interp I; signatures: …`. The exit status is 1 when there is
 any finding.

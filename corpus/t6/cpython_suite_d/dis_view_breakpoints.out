@@ -1,0 +1,14 @@
+x2-expect 1
+source 7c7596742daf8eafb55e569253d7bf1b3c50fae3c41647db9b8256e07f560725
+exit 0
+exception -
+stdout 133
+plain 2
+closure 1
+inner 1
+generator 2
+coroutine 1
+method 1
+True
+['a', 'c']
+True ['K'] ['len', 'print'] ['attribute', 'unbound_name']

@@ -1,0 +1,38 @@
+x2-expect 1
+source 8997c78b32c53a3b34d5a63dd0d0244e21a8307d98960918ab5bd7d664639a1f
+exit 0
+exception -
+stdout 365
+0 True True
+1 True True
+2400 True True
+10240 True True
+30269 True True
+0 1 True
+0 8 True
+0 9 True
+1 1 True
+1 8 True
+1 9 True
+2 1 True
+2 8 True
+2 9 True
+3 1 True
+3 8 True
+3 9 True
+4 1 True
+4 8 True
+4 9 True
+b'abc' 1 5
+2 True True
+3 True True
+1 True True
+5 True True
+2 True True
+3 True True
+1 True True
+True True
+True True
+True
+1000 True True False
+True True b'' b''

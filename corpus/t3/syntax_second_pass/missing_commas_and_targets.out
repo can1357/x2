@@ -1,0 +1,64 @@
+x2-expect 1
+source 0385f9cb52d686f0343bb37fcd6dffb32d10c845e08f465c7efa081b78d9032c
+exit 0
+exception -
+stdout 5087
+SyntaxError 'f(a b)' | invalid syntax. Perhaps you forgot a comma? 1 3 1 6
+SyntaxError 'f(a, b c)' | invalid syntax. Perhaps you forgot a comma? 1 6 1 9
+SyntaxError 'f(x=1 y)' | invalid syntax. Perhaps you forgot a comma? 1 5 1 8
+SyntaxError 'f(*a b)' | invalid syntax. Perhaps you forgot a comma? 1 4 1 7
+SyntaxError 'f(**a b)' | invalid syntax. Perhaps you forgot a comma? 1 5 1 8
+SyntaxError 'f(a b=1)' | invalid syntax. Perhaps you forgot a comma? 1 3 1 6
+SyntaxError 'f(a if b else c d)' | invalid syntax. Perhaps you forgot a comma? 1 15 1 18
+SyntaxError 'x[a b]' | invalid syntax. Perhaps you forgot a comma? 1 3 1 6
+SyntaxError 'x[a, b c]' | invalid syntax. Perhaps you forgot a comma? 1 6 1 9
+SyntaxError 'x[a:b c]' | invalid syntax. Perhaps you forgot a comma? 1 5 1 8
+SyntaxError 'x[a::b c]' | invalid syntax. Perhaps you forgot a comma? 1 6 1 9
+SyntaxError 'x[*a b]' | invalid syntax. Perhaps you forgot a comma? 1 4 1 7
+SyntaxError 'x[(a, b) c]' | invalid syntax. Perhaps you forgot a comma? 1 3 1 11
+SyntaxError 'x[a := 1 2]' | invalid syntax. Perhaps you forgot a comma? 1 8 1 11
+SyntaxError 'f(lambda: 1 2)' | invalid syntax. Perhaps you forgot a comma? 1 11 1 14
+SyntaxError 'f(a := 1 2)' | invalid syntax. Perhaps you forgot a comma? 1 8 1 11
+SyntaxError 'f(not a b)' | invalid syntax. Perhaps you forgot a comma? 1 3 1 10
+SyntaxError 'f(a\nb)' | invalid syntax. Perhaps you forgot a comma? 1 3 2 2
+SyntaxError 'f(-a b)' | invalid syntax. Perhaps you forgot a comma? 1 3 1 7
+SyntaxError 'f(print x)' | Missing parentheses in call to 'print'. Did you mean print(...)? 1 3 1 10
+SyntaxError 'class C(a b): pass' | invalid syntax. Perhaps you forgot a comma? 1 9 1 12
+SyntaxError '[a := 1 2]' | invalid syntax. Perhaps you forgot a comma? 1 7 1 10
+SyntaxError '[\n"a"\n"b" c]' | invalid syntax. Perhaps you forgot a comma? 3 1 3 4
+SyntaxError 'f(\n"a"\n"b"\nc)' | invalid syntax. Perhaps you forgot a comma? 3 1 3 4
+SyntaxError 'print(\n    "line1"\n    "line2"\n    "line3"\n    x=1\n)' | invalid syntax. Perhaps you forgot a comma? 4 5 4 12
+SyntaxError '"The interesting object "The important object" is very important"' | invalid syntax. Is this intended to be part of the string? 1 26 1 46
+SyntaxError 'x = "a" b c "d"' | invalid syntax. Is this intended to be part of the string? 1 9 1 12
+SyntaxError 'f(a b' | '(' was never closed 1 2 1 0
+SyntaxError '(a, b c' | '(' was never closed 1 1 1 0
+SyntaxError 'x[a b' | '[' was never closed 1 2 1 0
+SyntaxError '[\n123 fur x\nin range(3)\nif x\n]' | invalid syntax. Perhaps you forgot a comma? 2 1 2 8
+SyntaxError '1<>2' | invalid syntax.  Maybe you meant '!=' instead of '<>'? 1 2 1 4
+SyntaxError '1 <> 2 <> 3' | invalid syntax.  Maybe you meant '!=' instead of '<>'? 1 3 1 5
+ok    'from __future__ import barry_as_FLUFL\n1<>2'
+SyntaxError 'from __future__ import barry_as_FLUFL\na != b' | with Barry as BDFL, use '<>' instead of '!=' 2 3 2 5
+SyntaxError 'try: pass\nexcept ValueError: pass\nexcept* TypeError: pass' | cannot have both 'except' and 'except*' on the same 'try' 3 1 3 8
+SyntaxError 'try: pass\nexcept* ValueError: pass\nexcept TypeError: pass' | cannot have both 'except' and 'except*' on the same 'try' 3 1 3 7
+SyntaxError 'match 1:\n    case x as obj.attr:\n        ...\n' | cannot use attribute as pattern target 2 15 2 23
+SyntaxError 'match x:\n  case 42 as 1+2+4:\n    ...\n' | cannot use expression as pattern target 2 14 2 19
+SyntaxError 'match x:\n  case (32 as x) | (42 as a()):\n    ...\n' | cannot use function call as pattern target 2 27 2 30
+SyntaxError 'match x:\n  case 42 as (a, b):\n    ...\n' | cannot use tuple as pattern target 2 14 2 20
+SyntaxError 'match y:\n case e(e=v,v,' | '(' was never closed 2 8 2 0
+SyntaxError 'match y:\n case C(a=1, b, c):\n  pass\n' | positional patterns follow keyword patterns 2 14 2 18
+SyntaxError '(a, "b", c) = (1, 2, 3)' | cannot assign to literal 1 5 1 8
+SyntaxError '(a, True, c) = (1, 2, 3)' | cannot assign to True 1 5 1 9
+SyntaxError '(a, *True, c) = (1, 2, 3)' | cannot assign to True 1 6 1 10
+SyntaxError '(a, f(), c) = 1' | cannot assign to function call 1 5 1 8
+SyntaxError '(a, b + 1, c) = 1' | cannot assign to expression 1 5 1 10
+SyntaxError '("b", a) = 1' | cannot assign to literal 1 2 1 5
+SyntaxError 'with(0,,):\n\x01' | invalid non-printable character U+0001 2 1 2 1
+SyntaxError 'x = (1,,)\n\x01' | invalid non-printable character U+0001 2 1 2 1
+SyntaxError 'f(,)\x01' | invalid non-printable character U+0001 1 5 1 5
+SyntaxError 'a = 3 \\ 4' | unexpected character after line continuation character 1 8 1 0
+SyntaxError '1,\\#\n2' | unexpected character after line continuation character 1 4 1 0
+SyntaxError '\nfgdfgf\n1,\\#\n2\n' | unexpected character after line continuation character 3 4 3 0
+SyntaxError '(1\\ 2)' | unexpected character after line continuation character 1 4 1 0
+SyntaxError "f'{a + }'" | f-string: expecting '=', or '!', or ':', or '}' 1 6 1 7
+SyntaxError "f'{a - }'" | f-string: expecting '=', or '!', or ':', or '}' 1 6 1 7
+SyntaxError "f'{a + b + }'" | f-string: expecting '=', or '!', or ':', or '}' 1 10 1 11

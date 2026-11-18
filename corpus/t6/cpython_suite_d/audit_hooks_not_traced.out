@@ -1,0 +1,16 @@
+x2-expect 1
+source 3051d3e71f54c67b34d98bfa46fe1cbccd36e74b79f49778622003b8bc6dcbcc
+exit 0
+exception -
+stdout 289
+('call', 'work')
+('hook', 't.one')
+('call', 'traced_hook')
+('traced_hook', 't.one')
+('profile', 'call', 'work')
+('profile', 'c_call', 'audit')
+('hook', 't.one')
+('profile', 'call', 'traced_hook')
+('profile', 'c_call', 'startswith')
+('profile', 'c_call', 'append')
+('traced_hook', 't.one')

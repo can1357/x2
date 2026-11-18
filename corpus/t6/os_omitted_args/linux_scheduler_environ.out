@@ -1,0 +1,14 @@
+x2-expect 1
+source 816cf6c523f2667e3430b36e168a072b5d0db63d322768c3f62f96aa66547905
+exit 0
+exception -
+stdout 289
+[] False
+None 0
+spawn env ValueError embedded null byte
+spawn env ValueError embedded null byte
+spawn env ValueError embedded null byte
+spawn env ValueError illegal environment variable name
+spawn env ValueError illegal environment variable name
+spawn argv ValueError embedded null byte
+0

@@ -1,0 +1,21 @@
+x2-expect 1
+source d4eee2919e218bb4dea0a275967e34e237c9fd3dd812bdd97f7948e377decf88
+exit 0
+exception -
+stdout 1105
+SetBillionLaughsAttackProtectionActivationThreshold None
+SetBillionLaughsAttackProtectionActivationThreshold ExpatError parser must be a root parser 41
+SetBillionLaughsAttackProtectionMaximumAmplification None
+SetBillionLaughsAttackProtectionMaximumAmplification ExpatError parser must be a root parser 41
+SetBillionLaughsAttackProtectionMaximumAmplification ExpatError 'max_factor' must be at least 1.0 41
+SetBillionLaughsAttackProtectionMaximumAmplification ExpatError 'max_factor' must be at least 1.0 41
+SetAllocTrackerActivationThreshold None
+SetAllocTrackerActivationThreshold ExpatError parser must be a root parser 41
+SetAllocTrackerActivationThreshold ValueError Cannot convert negative int None
+SetAllocTrackerActivationThreshold ValueError Cannot convert negative int None
+SetAllocTrackerMaximumAmplification None
+SetAllocTrackerMaximumAmplification ExpatError parser must be a root parser 41
+SetAllocTrackerMaximumAmplification ExpatError 'max_factor' must be at least 1.0 41
+SetAllocTrackerMaximumAmplification ExpatError 'max_factor' must be at least 1.0 41
+True True True
+False False False

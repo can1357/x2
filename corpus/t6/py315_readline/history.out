@@ -1,9 +1,9 @@
 x2-expect 1
-source d321fc0246c2edb075622462c58c111f48e62e92fbe9aee1670bbfdb1c9edc80
+source c703f6ab83a04165853670d9655956015c718c41188b8da3af50afb63207d7f1
 exit 0
 exception -
-stdout 304
-editline int
+stdout 295
+int
 3
 [None, 'first', 'second', 'third', None]
 [None, 'SECOND', 'third', None]

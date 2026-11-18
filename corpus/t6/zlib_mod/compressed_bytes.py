@@ -1,7 +1,10 @@
 # tier: 6
-# features: zlib, compression
+# features: zlib, compression, zlib-oracle-version
 # expect: stdout
-# Compressed bytes are libz's: every level, window and container, strategies, memory levels.
+# Compressed bytes are libz's: every level, window and container, strategies, memory levels,
+# and libz's own edges (adler32 of nothing from an out-of-range start, an 8-bit window). They
+# hold for the oracle's zlib build only: run.py skips this test when x2's differs
+# (library_independent_streams.py checks what every libz guarantees).
 import hashlib
 import zlib
 
@@ -15,6 +18,7 @@ for text in texts:
     print(len(text), len(zlib.compress(text)), digest.hexdigest()[:24])
 print(zlib.compress(b'abcabcabc').hex(), zlib.compress(b'abc', 1, -15).hex())
 print(zlib.compress(b'gzip!', wbits=31).hex())
+print(zlib.adler32(b'', 0xffffffff), zlib.compress(b'abc', 1, 8).hex())
 for strategy in (zlib.Z_DEFAULT_STRATEGY, zlib.Z_FILTERED, zlib.Z_HUFFMAN_ONLY,
                  zlib.Z_RLE, zlib.Z_FIXED):
     for mem_level in (1, 8, 9):

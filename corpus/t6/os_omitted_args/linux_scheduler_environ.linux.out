@@ -1,0 +1,32 @@
+x2-expect 1
+source 816cf6c523f2667e3430b36e168a072b5d0db63d322768c3f62f96aa66547905
+exit 0
+exception -
+stdout 1397
+['sched_getscheduler', 'sched_setscheduler', 'sched_getparam', 'sched_setparam', 'sched_rr_get_interval', '_clearenv'] True
+getscheduler True
+getscheduler bad pid OSError [Errno 22] Invalid argument
+getscheduler float TypeError 'float' object cannot be interpreted as an integer
+getparam posix.sched_param(sched_priority=0)
+setparam None
+setparam tuple TypeError must have a sched_param object
+setparam range OverflowError sched_priority out of range
+setparam huge OverflowError Python int too large to convert to C long
+setparam float TypeError 'float' object cannot be interpreted as an integer
+setscheduler None
+setscheduler bad OSError [Errno 22] Invalid argument
+setscheduler arity TypeError sched_setscheduler expected 3 arguments, got 2
+getscheduler arity TypeError posix.sched_getscheduler() takes exactly one argument (0 given)
+rr interval True
+_clearenv arity TypeError posix._clearenv() takes no arguments (1 given)
+cpuclock ('int', True)
+cpuclock float TypeError pthread_getcpuclockid() argument 1 must be int, not float
+cpuclock arity TypeError pthread_getcpuclockid() takes exactly 1 argument (0 given)
+None 0
+spawn env ValueError embedded null byte
+spawn env ValueError embedded null byte
+spawn env ValueError embedded null byte
+spawn env ValueError illegal environment variable name
+spawn env ValueError illegal environment variable name
+spawn argv ValueError embedded null byte
+0

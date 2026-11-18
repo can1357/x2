@@ -1,0 +1,9 @@
+x2-expect 1
+source d7ee1df1c69b990bb4885a53ec9389ef570705ef903eb1fbfb9876b8e0bbdc3c
+exit 0
+exception -
+stdout 138
+repr RuntimeError Struct object is not initialized
+format AttributeError '_struct.Struct' object has no attribute 'format'
+size -1
+0 2 2 

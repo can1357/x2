@@ -1,0 +1,12 @@
+x2-expect 1
+source 561f148c26e2847286d09f7ebc9562f24f2eda7ca8d4d391fce909d76bad6f19
+exit 0
+exception -
+stdout 574
+compiled compiled <root>/compiled.pyc ['SourcelessFileLoader', 'FileLoader', '_LoaderBasics', 'object']
+  origin <root>/compiled.pyc cached <root>/compiled.pyc package False
+  sourceless True abc.FileLoader True get_source None locations []
+pkg package <root>/pkg/__init__.pyc ['SourcelessFileLoader', 'FileLoader', '_LoaderBasics', 'object']
+  origin <root>/pkg/__init__.pyc cached <root>/pkg/__init__.pyc package True
+  sourceless True abc.FileLoader True get_source None locations ['<root>/pkg']
+foreign ImportError bad magic number in 'foreign': b'\x00\x00\r\n' foreign
