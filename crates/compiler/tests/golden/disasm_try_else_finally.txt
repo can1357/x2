@@ -43,7 +43,7 @@ code f name=f file=try_else_finally.py line=1
      27     7  RERAISE r4, 0
      28     9  LOAD_GLOBAL r4, @z
      29     9  CALL r2, r6, #0 +C3
-     31     9  JMP -> 40
+     31     9  RETURN_NONE
      32     9  EXC_ENTER r2, r1
      33     9  LOAD_GLOBAL r6, @z
      34     9  CALL r4, r8, #0 +C4
@@ -51,7 +51,6 @@ code f name=f file=try_else_finally.py line=1
      37     9  RERAISE r1, 0
      38     9  EXC_LEAVE r2
      39     9  RERAISE r3, 0
-     40     9  RETURN_NONE
   exceptions:
     [2, 5) -> 9 exc r2
     [5, 10) -> 32 exc r1

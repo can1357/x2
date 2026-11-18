@@ -19,7 +19,7 @@ code f name=f file=for_else.py line=1
       0     1  ENTER
       1     2  GET_ITER r2, r0 +T0
       3     2  JMP -> 9
-      4     3  BR_TRUE r1, -> 14
+      4     3  BR_TRUE r1, -> 15
       5     4  LOAD_GLOBAL r5, @g
       6     4  MOVE r7, r1
       7     4  CALL r3, r7, #1 +C0
@@ -27,4 +27,5 @@ code f name=f file=for_else.py line=1
      11     6  LOAD_GLOBAL r5, @h
      12     6  CALL r3, r7, #0 +C1
      14     6  RETURN_NONE
+     15     3  RETURN_NONE
   loops: 4

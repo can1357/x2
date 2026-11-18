@@ -19,7 +19,7 @@ pub(super) fn joined(cx: &mut Compiler<'_>, values: List<ExprId>) -> ExprDesc {
     if let [only] = &ast[values] {
         return expr(cx, *only);
     }
-    display::window(cx, &ast[values], Op::BUILD_STR)
+    display::strings(cx, &ast[values])
 }
 
 /// Evaluates a field before its spec, then applies conversion and formatting.

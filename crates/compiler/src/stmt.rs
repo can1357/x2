@@ -206,7 +206,24 @@ fn assign(cx: &mut Compiler<'_>, targets: List<ExprId>, value: ExprId) {
             parallel_assign(cx, left, right);
             return;
         }
+        let value_span = ast.span(value);
         let value = expr::expr(cx, value);
+        // A literal assigned to a non-local name is loaded where the store needs it; CPython
+        // loads it at its own position (the store keeps the target's), as `co_positions` and
+        // code equality see.
+        let value = if let Expr::Name { id, .. } = ast[target]
+            && !matches!(cx.resolve(id).access, Access::Fast(_))
+            && matches!(
+                value,
+                ExprDesc::None | ExprDesc::Bool(_) | ExprDesc::SmallInt(_) | ExprDesc::Const(_)
+            ) {
+            let location = cx.set_location(value_span);
+            let value = cx.materialize_any_reg(value);
+            cx.restore_location(location);
+            value
+        } else {
+            value
+        };
         store(cx, target, value);
         return;
     }
@@ -290,6 +307,16 @@ fn unpack_store(cx: &mut Compiler<'_>, target: ExprId, elts: List<ExprId>, value
                 cx.fail(
                     ast.span(target),
                     "multiple starred expressions in assignment",
+                );
+                cx.discard(value);
+                return;
+            }
+            // `unpack_helper`: CPython's `UNPACK_EX` packs both counts into one oparg
+            // (at most 255 before the star, fewer than `INT_MAX >> 8` after it).
+            if index >= 1 << 8 || ast[elts].len() - index - 1 >= 0x7f_ffff {
+                cx.fail(
+                    ast.span(target),
+                    "too many expressions in star-unpacking assignment",
                 );
                 cx.discard(value);
                 return;

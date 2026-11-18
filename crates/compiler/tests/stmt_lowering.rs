@@ -212,6 +212,8 @@ fn async_for_contract_example() {
             Op::EXC_MATCH,
             Op::BR_TRUE,
             Op::RERAISE,
+            Op::RETURN_NONE,
+            // The handler's branch on StopAsyncIteration gets its own copy, at its line.
             Op::RETURN_NONE
         ]
     );
@@ -234,7 +236,7 @@ fn async_for_contract_example() {
     assert_eq!(code.loops, [decoded[3].pc as u32]);
     assert_eq!(decoded[6].op, Op::YIELD);
     assert_eq!(decoded[5].pc, send.pc);
-    assert_eq!(decoded[3].target(), decoded.last().expect("return").pc);
+    assert_eq!(decoded[3].target(), decoded[decoded.len() - 2].pc);
 }
 
 #[test]
@@ -950,6 +952,7 @@ fn for_continue_targets_bottom_and_break_skips_else() {
         .find(|ins| ins.op == Op::ITER_NEXT)
         .expect("next");
     let jumps: Vec<_> = decoded.iter().filter(|ins| ins.op == Op::JMP).collect();
+    assert_eq!(jumps.len(), 1);
     assert_eq!(jumps[0].target(), next.pc);
     // `if x: continue` is one inverted branch to the bottom `ITER_NEXT`.
     assert!(
@@ -957,7 +960,15 @@ fn for_continue_targets_bottom_and_break_skips_else() {
             .iter()
             .any(|ins| ins.op == Op::BR_TRUE && ins.target() == next.pc)
     );
-    assert_eq!(jumps[1].target(), decoded.last().expect("return").pc);
+    // `break` skips the `else` by returning in place: its jump to the implicit return became
+    // a copy of it, inside the loop body.
+    let returns: Vec<_> = decoded
+        .iter()
+        .filter(|ins| ins.op == Op::RETURN_NONE)
+        .collect();
+    assert_eq!(returns.len(), 2);
+    assert!(returns[0].pc < next.pc);
+    assert_eq!(returns[1].pc, decoded.last().expect("return").pc);
 }
 
 #[test]
@@ -990,10 +1001,11 @@ fn async_for_else_break_and_continue_use_distinct_exits() {
             .any(|ins| ins.op == Op::BR_TRUE && ins.pc > next.pc && ins.target() == next.pc),
         "`if x: continue` is one inverted branch back to AITER_NEXT"
     );
+    // `break` returns in place: a copy of the implicit return before the `else`.
     assert!(
         decoded
             .iter()
-            .any(|ins| ins.op == Op::JMP && ins.pc < otherwise && ins.target() == returned)
+            .any(|ins| ins.op == Op::RETURN_NONE && ins.pc < otherwise)
     );
     assert_eq!(code.exceptions.len(), 1);
 }

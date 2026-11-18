@@ -148,6 +148,25 @@ fn chunked(cx: &mut Compiler<'_>, elements: &[ExprId], op: Op) -> ExprDesc {
     }
 }
 
+/// Concatenates f-string pieces with `BUILD_STR`, in windows of at most [`DISPLAY_CHUNK`]
+/// pieces: each later window's string is joined onto the running result.
+pub(super) fn strings(cx: &mut Compiler<'_>, pieces: &[ExprId]) -> ExprDesc {
+    if pieces.len() <= DISPLAY_CHUNK {
+        return window(cx, pieces, Op::BUILD_STR);
+    }
+    let mut windows = pieces.chunks(DISPLAY_CHUNK);
+    let first = window(cx, windows.next().expect("a non-empty join"), Op::BUILD_STR);
+    let result = cx.materialize_next_reg(first);
+    for pieces in windows {
+        let part = window(cx, pieces, Op::BUILD_STR);
+        let part = cx.materialize_next_reg(part);
+        cx.regs().free(part);
+        cx.emit()
+            .abc(Op::BUILD_STR, result, result, Count(2));
+    }
+    ExprDesc::Temp(result)
+}
+
 /// `tuple(result)` for the list in the temporary `result`, which it frees.
 fn list_to_tuple(cx: &mut Compiler<'_>, result: Reg) -> ExprDesc {
     let mut call = cx.open_call();

@@ -31,7 +31,7 @@ code f name=f file=async_with.py line=1
      14     2  SEND r6, r5, r6, -> 17
      16     2  YIELD r6, r6, DELEGATED
      17     2  MOVE r5, r6
-     18     3  JMP -> 32
+     18     3  RETURN_NONE
      19     2  EXC_ENTER r5, r4
      20     2  ASYNC_WITH_EXIT r7, r2, r4
      21     2  LOAD_NONE r8
@@ -41,10 +41,9 @@ code f name=f file=async_with.py line=1
      26     2  BR_TRUE r7, -> 28
      27     2  RERAISE r4, 0
      28     2  EXC_LEAVE r5
-     29     2  JMP -> 32
+     29     2  RETURN_NONE
      30     2  EXC_LEAVE r5
      31     2  RERAISE r6, 0
-     32     3  RETURN_NONE
   exceptions:
     [8, 11) -> 19 exc r4
     [20, 28) -> 30 exc r6

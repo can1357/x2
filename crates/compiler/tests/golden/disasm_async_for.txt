@@ -32,9 +32,10 @@ code f name=f file=async_for.py line=1
      15     3  JMP -> 4
      16     2  LOAD_CONST r5, K0
      17     2  EXC_MATCH r5, r4, r5
-     18     2  BR_TRUE r5, -> 20
+     18     2  BR_TRUE r5, -> 21
      19     2  RERAISE r4, 0
      20     2  RETURN_NONE
+     21     2  RETURN_NONE
   exceptions:
     [6, 11) -> 16 exc r4
   loops: 4

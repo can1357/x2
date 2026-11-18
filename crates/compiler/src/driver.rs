@@ -2157,7 +2157,8 @@ mod tests {
                 Op::ENTER,
                 Op::LOAD_GLOBAL,
                 Op::CALL,
-                // Both jumps to the implicit `return None` became copies of it.
+                // Both jumps to the implicit `return None` became copies of it; the original,
+                // unreachable after the RERAISE, is gone.
                 Op::RETURN_NONE,
                 Op::EXC_ENTER,
                 Op::LOAD_GLOBAL,
@@ -2168,7 +2169,6 @@ mod tests {
                 Op::DELETE_LOCAL,
                 Op::RETURN_NONE,
                 Op::RERAISE,
-                Op::RETURN_NONE,
             ]
         );
         assert_eq!(

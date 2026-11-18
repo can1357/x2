@@ -22,7 +22,7 @@ code f name=f file=exception_group.py line=1
       1     2  NOP
       2     3  LOAD_GLOBAL r4, @g
       3     3  CALL r2, r6, #0 +C0
-      5     3  JMP -> 34
+      5     3  RETURN_NONE
       6     3  EXC_ENTER r2, r1
       7     3  BUILD_LIST r4, r4, #0
       8     3  MOVE r6, r1
@@ -45,10 +45,9 @@ code f name=f file=exception_group.py line=1
      28     3  EXC_LEAVE r2
      29     3  RERAISE r7, 0
      30     3  EXC_LEAVE r2
-     31     3  JMP -> 34
+     31     3  RETURN_NONE
      32     3  EXC_LEAVE r2
      33     3  RERAISE r3, 0
-     34     3  RETURN_NONE
   exceptions:
     [2, 5) -> 6 exc r1
     [7, 14) -> 32 exc r3

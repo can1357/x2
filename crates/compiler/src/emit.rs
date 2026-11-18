@@ -878,7 +878,15 @@ impl Emitter {
     /// it becomes a copy that keeps the jump's position (`duplicate_exits_without_lineno`),
     /// so returning starts no line of its own.
     pub fn implicit_return(&mut self) -> InsId {
-        let saved = self.set_location(self.last_location());
+        // After only the prologue (`ENTER`, `RESUME`, no position) it stays where the body
+        // left it: a docstring-only function returns on its `def` line.
+        let previous = self.last_location();
+        let location = if previous.line == 0 {
+            self.location
+        } else {
+            previous
+        };
+        let saved = self.set_location(location);
         let id = self.ad(Op::RETURN_NONE, (), ());
         self.set_location(saved);
         if id != InsId::DEAD {
@@ -902,7 +910,8 @@ impl Emitter {
     /// (CPython's `basicblock_remove_redundant_nops`): one without a position, one whose
     /// fall-through predecessor is on its line (when no jump or handler enters it), and one
     /// whose successor is on its line (a `JMP` successor counts only once `jumps_final`, after
-    /// [`Emitter::optimise_jumps`]; the implicit return never). A marker that stays is the only
+    /// [`Emitter::optimise_jumps`]; the implicit return only then, for a marker no jump enters).
+    /// A marker that stays is the only
     /// instruction of its line on
     /// its path. `NOP`s cannot raise, so the exception table of every other instruction is
     /// unchanged.
@@ -924,12 +933,12 @@ impl Emitter {
                         before.falls_through() && before.location.line == line
                     });
                 // Before jump optimisation a `JMP` successor may still go (a branch over it is
-                // inverted), taking the line with it: only the final pass trusts it. The
-                // implicit return never carries a marker's line: a branch to it gets a copy at
-                // the branch's own line.
+                // inverted), taking the line with it: only the final pass trusts it. Nor may
+                // the implicit return carry the line of a marker some jump enters: branches to
+                // it get a copy at their own line.
                 let before_same = self.insts.get(index + 1).is_some_and(|next| {
                     next.location.line == line
-                        && !next.implicit_return
+                        && (!next.implicit_return || (jumps_final && !entered[index]))
                         && (jumps_final || next.op != Op::JMP)
                 });
                 if line == 0 || after_same || before_same {
