@@ -89,12 +89,24 @@ impl Heap {
         slots: Range<usize>,
     ) {
         // SAFETY: as for `barrier`, the mutator supplies the live owner of the written slots.
-        if unsafe { Self::needs_barrier(owner) } && !slots.is_empty() {
-            if extent < MIN_ENTRIES || slots.len() >= extent.div_ceil(2) {
-                self.remember(owner);
-            } else {
-                self.cards.borrow_mut().record(owner, slots);
-            }
+        if unsafe { Self::needs_barrier(owner) } {
+            self.barrier_range_slow(owner, extent, slots);
+        }
+    }
+
+    /// [`Self::barrier_range`] for an owner with `WATCH`: remembers it or dirties the cards
+    /// of `slots`. Out of line, so the inlined barrier stays one load and one test (a leaf
+    /// interpreter handler gets no stack frame from it).
+    #[cold]
+    #[inline(never)]
+    fn barrier_range_slow(&self, owner: NonNull<GcHeader>, extent: usize, slots: Range<usize>) {
+        if slots.is_empty() {
+            return;
+        }
+        if extent < MIN_ENTRIES || slots.len() >= extent.div_ceil(2) {
+            self.remember(owner);
+        } else {
+            self.cards.borrow_mut().record(owner, slots);
         }
     }
 

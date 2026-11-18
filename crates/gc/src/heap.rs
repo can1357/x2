@@ -1577,7 +1577,11 @@ mod tests {
     fn external_memory_noted_while_a_cursor_holds_slots_triggers_the_next_allocation() {
         let mut heap = heap_with_budget(4096);
         alloc(&mut heap, 16);
-        assert_eq!(heap.stats().collections, 0, "the refill took slots for later allocations");
+        assert_eq!(
+            heap.stats().collections,
+            0,
+            "the refill took slots for later allocations"
+        );
         heap.note_external_alloc(4096);
         alloc(&mut heap, 16);
         assert_eq!(heap.stats().collections, 1);

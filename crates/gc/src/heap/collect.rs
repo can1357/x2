@@ -126,6 +126,7 @@ impl<'a> Roots<'a> {
     /// Whether `value` survives this collection as marking stands now: an immediate, a value
     /// outside the heap, a marked object, or in a minor an old one.
     #[must_use]
+    #[inline]
     pub fn is_live(&self, value: Value) -> bool {
         let scope = match self.kind {
             CollectionKind::Minor => Scope::Young,
@@ -233,11 +234,13 @@ impl Liveness<'_> {
 
     /// Whether `value` survives: immediates always do, heap values when marked (or old, in
     /// a minor collection).
+    #[inline]
     pub fn is_live(&self, value: Value) -> bool {
         !value.is_heap() || self.heap.survives(value.addr(), self.scope)
     }
 
     /// Whether the object starting at `object` survives. Objects outside the heap always do.
+    #[inline]
     pub fn is_object_live(&self, object: NonNull<GcHeader>) -> bool {
         self.heap.survives(object.addr().get(), self.scope)
     }
