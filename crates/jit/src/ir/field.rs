@@ -239,6 +239,9 @@ fields! {
     62 SetFilled "set.filled" 40 U64 false,
     /// Bumped by every modification; a reentrant lookup restarts when it moves.
     63 SetMutations "set.mutations" 48 U64 false,
+    /// The handled exception of a generator's own entry (`GenCore.exc.value`): `None` unless
+    /// the object was suspended inside an `except` clause.
+    64 GenExc "gen.exc" 104 Val false,
 }
 
 const _: () = {
@@ -254,6 +257,10 @@ const _: () = {
     assert!(Field::SetCap.offset() as usize == objects::set::Set::CAP_OFFSET);
     assert!(Field::SetFilled.offset() as usize == objects::set::Set::FILLED_OFFSET);
     assert!(Field::SetMutations.offset() as usize == objects::set::Set::MUTATIONS_OFFSET);
+    assert!(
+        Field::GenExc.offset() as usize
+            == vm::generator::GenCore::EXC_OFFSET + vm::state::ExcEntry::VALUE_OFFSET
+    );
 };
 
 impl Field {

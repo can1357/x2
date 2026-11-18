@@ -803,6 +803,10 @@ pub struct Engine {
     poll_resume: Cell<Option<(u32, usize)>>,
     /// The root trace (id, BASE) whose run [`JitEngine::enter`] is measuring now.
     measured: Cell<Option<(u32, usize)>>,
+    /// Slow exits taken while an exit serviced a poll ([`Engine::service_poll`]): the Python
+    /// it runs (finalizers, weak-reference callbacks, signal handlers, other threads) is not
+    /// part of the measured run around it.
+    serviced_exits: Cell<u64>,
     /// Unsink calls counted against measured runs so far ([`Engine::note_unsink`]): a run
     /// charges those it made ([`UNSINK_PICOS`]).
     unsinks: Cell<u64>,
@@ -989,6 +993,7 @@ impl Engine {
             decline_once: Cell::new(0),
             redirect: Cell::new(None),
             poll_resume: Cell::new(None),
+            serviced_exits: Cell::new(0),
             measured: Cell::new(None),
             unsinks: Cell::new(0),
             caller_hits: RefCell::new(WordMap::default()),
@@ -1936,6 +1941,38 @@ impl Engine {
         self.dump_trace(format_args!("arm stitch at pc {cont}"));
     }
 
+    /// Whether a bare return link out of the frame at `base` should wait for its caller's
+    /// continuation to get a trace: the caller is Python code whose resume word has none yet
+    /// and can still be armed (not a `YIELD`/`SEND`/`WIDE` word, which carry no anchor, nor
+    /// blacklisted, and stitching is on). A continuation that can never be armed would keep
+    /// the link waiting forever (`json_encode`'s `encode` returning into the list generator
+    /// expression's `YIELD`: 19 k hot exits per run).
+    ///
+    /// # Safety
+    /// `base` is a live frame's base on the running thread's value stack.
+    unsafe fn waits_for_continuation(&self, base: *mut Value) -> bool {
+        // SAFETY: caller contract.
+        let Some((code, offset)) = (unsafe { return_continuation(base) }) else {
+            return false;
+        };
+        if self.trace_at(code, offset).is_some()
+            || self.compile_off.get()
+            || self.options.knobs.nostitch
+            || self.options.knobs.noreclink
+            || self
+                .state
+                .borrow()
+                .blacklist
+                .contains(&code.at(offset).addr())
+        {
+            return false;
+        }
+        !code
+            .canon()
+            .get(offset as usize)
+            .is_some_and(|ins| matches!(ins.op(), Some(Op::YIELD | Op::SEND | Op::WIDE)))
+    }
+
     /// Arms a stitch point at the resume pc of the caller of the frame at `base`, which a
     /// trace's hot `Return` tail returns from (docs/contracts/jit.md §14.1): the code after
     /// the call is then traced as a continuation. Nothing unless the caller is Python code
@@ -2032,13 +2069,10 @@ impl Engine {
             .get(start.anchor as usize)
             .is_some_and(|ins| matches!(ins.op(), Some(Op::RETURN | Op::RETURN_NONE)))
             // SAFETY: caller contract: `base` is the anchor's live frame.
-            && unsafe { return_continuation(base) }
-                .is_none_or(|(code, offset)| self.trace_at(code, offset).is_none())
+            && unsafe { self.waits_for_continuation(base) }
         {
-            if !self.options.knobs.noreclink {
-                // SAFETY: as above.
-                unsafe { self.arm_return_continuation(base, None) };
-            }
+            // SAFETY: as above.
+            unsafe { self.arm_return_continuation(base, None) };
             self.disarm(pc.addr());
             return NOT_ENTERED;
         }
@@ -2405,7 +2439,11 @@ impl Engine {
         {
             // A fragment is what the path from this exit is (it runs to the generator's next
             // `YIELD` or step): one seeded and one restored recording find out, not two each.
-            let weight = if reason.0 == "generator fragment" { 2 } else { 1 };
+            let weight = if reason.0 == "generator fragment" {
+                2
+            } else {
+                1
+            };
             aborts.set(aborts.get().saturating_add(weight));
             blacklisted = aborts.get() >= SIDE_MAX_ABORTS;
             if let Some(counter) = trace.exit_counts.get(parent.exit as usize) {
@@ -3166,6 +3204,7 @@ impl Engine {
         // change) or the OS, not on the program: such an exit feeds no counter, no hot exit,
         // no retirement and no run model (§10.5 "Determinism"). It restores as the block would
         // and services the poll; after a `POLL` the run goes on in the trace as one run.
+        // (Write barriers a collection armed are taken by the blocks themselves.)
         // SAFETY: caller contract: `th` is the running thread.
         let polled = unsafe { (*th).pending_poll() } != 0;
         let diverted = polled
@@ -3196,7 +3235,7 @@ impl Engine {
             // whole iteration: progress without `decline_once`.)
             // SAFETY: caller contract; nothing else borrows the interpreter state here.
             let vm = unsafe { VmThread::from_thread(th) };
-            if vm.rt.th.pending_poll() != 0 && vm.service_poll().is_err() {
+            if vm.rt.th.pending_poll() != 0 && !self.service_poll(vm) {
                 return EXIT_RAISE;
             }
             if at_poll {
@@ -3534,12 +3573,14 @@ impl Engine {
             // that caller's continuation. Until that has a trace, the continuation is armed and
             // the exit waits `RETURN_REARM` more exits instead of recording an abort
             // (json_encode's `quote` returns into a generator expression and into `encode`,
-            // whose `return quote(value)` returns into two generator expressions).
-            // SAFETY: as below.
+            // whose `return quote(value)` returns into two generator expressions). A
+            // continuation that can never be armed (a `YIELD`, a blacklisted word, a native
+            // caller) does not wait (`waits_for_continuation`): the side trace is tried, and
+            // its aborts give the exit up as anywhere else.
             let waits = returns
                 && resume == anchor
-                && unsafe { return_continuation(state.base()) }
-                    .is_none_or(|(code, offset)| self.trace_at(code, offset).is_none());
+                // SAFETY: the exit restored and published the returning frame at its BASE.
+                && unsafe { self.waits_for_continuation(state.base()) };
             if waits {
                 // SAFETY: the exit restored and published the returning frame at its BASE.
                 unsafe { self.arm_return_continuation(state.base(), None) };
@@ -3604,10 +3645,23 @@ impl Engine {
                 }
             }
         }
-        if vm.rt.th.pending_poll() != 0 && vm.service_poll().is_err() {
+        if vm.rt.th.pending_poll() != 0 && !self.service_poll(vm) {
             return EXIT_RAISE;
         }
         EXIT_CONTINUE
+    }
+
+    /// Services the pending poll at an exit (`VmThread::service_poll`); false when it raised.
+    /// When a poll arrives depends on the allocator's schedule or the OS, so the slow exits
+    /// of the Python it runs are kept out of the measured run around the exit, as the poll's
+    /// own exit is (§10.5 "Determinism").
+    fn service_poll(&self, vm: &mut VmThread) -> bool {
+        let exits = || self.state.borrow().stats.exits;
+        let before = exits();
+        let serviced = vm.service_eval_breaker().is_ok();
+        self.serviced_exits
+            .set(self.serviced_exits.get() + exits().saturating_sub(before));
+        serviced
     }
 
     /// Accounts one exit of entry trace `trace` through its entry guards (snapshot 0): once
@@ -4072,7 +4126,11 @@ impl Engine {
             }
             state.deferred.insert(pc);
             state.nests.insert(outer_pc);
-            state.handed.entry(outer_pc).or_default().push((code, anchor));
+            state
+                .handed
+                .entry(outer_pc)
+                .or_default()
+                .push((code, anchor));
         }
         self.dump_trace(format_args!(
             "defer loop at pc {anchor} to the loop at pc {outer}"
@@ -4301,13 +4359,12 @@ fn importing(vm: &mut VmThread) -> bool {
         .collect();
     specs.into_iter().any(|spec| {
         // The spec's own attribute (no descriptor, no Python): the flag is a plain bool.
-        objects::attrs::instance_attribute(&mut vm.rt, spec, flag_key).map_or_else(
-            |_| {
-                vm.rt.clear_exception();
-                false
-            },
-            |flag| flag == Some(Value::TRUE),
-        )
+        if let Ok(flag) = objects::attrs::instance_attribute(&mut vm.rt, spec, flag_key) {
+            flag == Some(Value::TRUE)
+        } else {
+            vm.rt.clear_exception();
+            false
+        }
     })
 }
 
@@ -4551,6 +4608,7 @@ impl JitEngine for Engine {
         let began = (untimed == 0 && !continued).then(|| {
             (
                 self.state.borrow().stats.exits,
+                self.serviced_exits.get(),
                 // SAFETY: `base` is the anchor's live frame (caller contract).
                 unsafe { loop_progress(&trace, base) },
             )
@@ -4588,8 +4646,15 @@ impl JitEngine for Engine {
         self.measured.set(outer);
         running.set(running.get() - 1);
         match began {
-            Some((exits, progress)) => {
-                let slow = self.state.borrow().stats.exits.saturating_sub(exits);
+            Some((exits, serviced, progress)) => {
+                // (Not the exits of Python run by the polls serviced meanwhile.)
+                let slow = self
+                    .state
+                    .borrow()
+                    .stats
+                    .exits
+                    .saturating_sub(exits)
+                    .saturating_sub(self.serviced_exits.get() - serviced);
                 // The iterations of a `for` loop whose iterator stayed the same object.
                 // SAFETY: as above; the frame is still live (a run returns to its anchor's
                 // frame or leaves it through an exit that published it).
@@ -4679,11 +4744,13 @@ impl JitEngine for Engine {
                 .get()
                 .is_none_or(|compiler| compiler.record_sink().is_none());
         let state = self.state.borrow();
+        // Each part names itself to the verifier's search for a bad root.
         for trace in state.traces.values() {
             roots.object(trace.code.as_ptr());
             if !weak {
                 roots.values(&trace.roots);
             }
+            roots.label(|_| format!("JIT trace {}'s code object or constants", trace.id));
         }
         // Every patched word must outlive its anchor: armed stitch anchors (a return
         // continuation in a caller) have no trace holding their code.
@@ -4693,6 +4760,7 @@ impl JitEngine for Engine {
         for anchor in state.anchors.values() {
             roots.object(anchor.code.as_ptr());
         }
+        roots.label(|_| "a JIT anchor's code object".to_owned());
         drop(state);
         // Retired generations' code still runs on some stack: its constants stay strong.
         for trace in self
@@ -4703,12 +4771,15 @@ impl JitEngine for Engine {
         {
             roots.object(trace.code.as_ptr());
             roots.values(&trace.roots);
+            roots.label(|_| format!("retired JIT trace {}'s code object or constants", trace.id));
         }
         if let Some(compiler) = self.compiler.get() {
             compiler.report_roots(roots);
+            roots.label(|_| "the trace recorder's live values".to_owned());
         }
         if let Some(tier) = &self.baseline {
             tier.report_roots(roots);
+            roots.label(|_| "the baseline tier".to_owned());
         }
     }
 

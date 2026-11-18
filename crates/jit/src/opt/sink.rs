@@ -238,43 +238,6 @@ fn image_covered(entries: &[SnapEntry], generator: IrRef, slot: u16) -> bool {
     false
 }
 
-/// Whether a snapshot map has a generator marker.
-fn has_generator_marker(entries: &[SnapEntry]) -> bool {
-    let mut index = 0;
-    while let Some(entry) = entries.get(index) {
-        if entry.is_frame() {
-            if entry.is_gen() {
-                return true;
-            }
-            index += 2;
-        } else {
-            index += 1;
-        }
-    }
-    false
-}
-
-/// Whether an exit through snapshot `n` that carries the deferred store of image slot `slot`
-/// of `generator` (the snapshot comes after `store` and does not restore the slot itself,
-/// [`image_covered`]) would also restore inlined generator frames. Such exits are the hot
-/// side exits of generator pipelines; materialising the carried object there through the
-/// unsink handler costs more than the allocations the loop saves (jit-ir.md §11.4), so a
-/// carrier never puts its store there.
-pub(crate) fn generator_exit_needs(
-    buf: &IrBuf,
-    n: usize,
-    store: IrRef,
-    generator: IrRef,
-    slot: u16,
-) -> bool {
-    let snap = buf.snaps()[n];
-    let entries = buf.snap_entries(n as u32);
-    snap.ins > store
-        && !snap.is_sync()
-        && has_generator_marker(entries)
-        && !image_covered(entries, generator, slot)
-}
-
 /// The generator image stores that may carry an allocation (jit-ir.md §11.4): a slot of a
 /// loop-invariant generator stored exactly twice, in the pre-roll and in the body, each time
 /// an allocation (or its box) made before the store, the two of one opcode; the slot read by an
@@ -617,10 +580,7 @@ pub fn sink(buf: &mut IrBuf) -> usize {
                 }
                 let paired =
                     alloc_phis.contains(&(c.left, c.right)) && strict(c.left, c.right, loop_ref);
-                let slow = (0..nsnap).any(|n| {
-                    taken[n] && generator_exit_needs(buf, n, c.first, c.generator, c.slot)
-                });
-                if ml || mr || slow || (reach.left_in_body(c) && !paired) {
+                if ml || mr || (reach.left_in_body(c) && !paired) {
                     changed |= mark_value(buf, &mut marked, c.left);
                     changed |= mark_value(buf, &mut marked, c.right);
                 }

@@ -48,8 +48,12 @@ iteration, its exhaustion, and explicit `asend()`/`__anext__()` calls aborted.
   sunk awaitable as `AITER_NEXT`, with `v` as its payload, which the inlined body receives in
   its send slot. The body's `RETURN` closes the object and raises `StopAsyncIteration` at the
   `SEND` through `raise_caught` into the loop frame's handler (the `async for`'s), the
-  exception made by `agen_exhausted`. `athrow()`, `aclose()` and an `await` inside the body
-  still end the recording.
+  exception made by `agen_exhausted`. An `await` inside the body still ends the recording.
+  The `SEND` driving an `athrow()`/`aclose()` awaitable is the interpreter's step (`CALLG`,
+  its async generator resumed in a nested driver) in the loop frame (Nov 18, corpus
+  `t4/async/agen_athrow_loop.py`); inside an inlined frame it ends the recording. Inlining
+  the thrown-into body needs a frameless `athrow` resume in the interpreter, which
+  `asend` has (`resume_from_asend`) and `athrow` does not.
 
 ## Consequences
 

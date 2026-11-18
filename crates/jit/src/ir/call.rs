@@ -43,6 +43,11 @@ impl Effects {
     /// set's table) and immutable memory (object types, the contents of ints, floats and
     /// strs), so a pending store elsewhere is invisible to it.
     pub const LOAD_SET: Self = Self(0x40);
+    /// With [`Self::STORE`]: every write is to the private state of the iterator the helper
+    /// steps (memory no IR field names), and no Python runs: loads of everything but raw
+    /// memory of unknown region and items of arrays of unknown owner survive the call, and no
+    /// dict, set or class changes.
+    pub const STORE_ITER: Self = Self(0x80);
 
     /// True when every bit of `other` is set.
     pub const fn contains(self, other: Self) -> bool {
@@ -70,6 +75,13 @@ impl Effects {
     /// True for a helper that only reads set and immutable memory ([`Self::LOAD_SET`]).
     pub const fn reads_only_sets(self) -> bool {
         self.0 == Self::LOAD.0 | Self::LOAD_SET.0
+    }
+
+    /// True for a helper whose stores stay inside an iterator's private state
+    /// ([`Self::STORE_ITER`]) and that runs no Python: it changes no dict's keys, no class and
+    /// no function a trace depends on.
+    pub const fn keeps_versions(self) -> bool {
+        !self.contains(Self::PYTHON) && self.contains(Self::STORE_ITER)
     }
 
     /// True when the call publishes `th.pc`/`th.base` first (it may allocate or raise).

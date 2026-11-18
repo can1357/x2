@@ -398,7 +398,10 @@ impl PlanWords {
 fn plan_words(rec: &Recorder, insn: &Insn, object: Value) -> Option<PlanWords> {
     let code = rec.code();
     let site = *code.attr_sites().get(insn.c)?;
-    if !matches!(insn.form, Op::LOAD_ATTR_POLY | Op::LOAD_METHOD_POLY) {
+    if !matches!(
+        insn.form,
+        Op::LOAD_ATTR_POLY | Op::LOAD_METHOD_POLY | Op::STORE_ATTR_POLY
+    ) {
         return Some(PlanWords::of_site(&site, insn.form));
     }
     if site.poly.is_null() {
@@ -451,6 +454,13 @@ fn load_plan(rt: &Rt, object: Value, plan: PlanWords) -> Option<Load> {
         Some(Load::Inline(plan.index))
     } else if plan.form == Op::LOAD_ATTR_CLASS as u8 || plan.form == Op::LOAD_METHOD_FUNC as u8 {
         if plan.form == Op::LOAD_METHOD_FUNC as u8 || plan.aux == 0 {
+            // A `staticmethod`/`classmethod` staged as `LOAD_METHOD_FUNC` (the wrapper cached)
+            // is not called with the receiver: only `wrapper_plan` lowers it.
+            let wrapped = rt.is_exact(plan.cached, BuiltinType::StaticMethod)
+                || rt.is_exact(plan.cached, BuiltinType::ClassMethod);
+            if plan.form == Op::LOAD_METHOD_FUNC as u8 && wrapped {
+                return None;
+            }
             if plan.index == NO_DICT_FIELD {
                 return Some(Load::Constant(plan.cached));
             }
@@ -1044,9 +1054,11 @@ fn wrapper_method(rec: &mut Recorder, insn: &Insn, plan: WrapperPlan) -> RecResu
 }
 
 /// `STORE_ATTR` by the site's plan: an inline value (`STORE_ATTR_DICT`, [`store_inline`]), an
-/// `Instance` slot field ([`store_field`]), a property setter inlined ([`accessor`]); a site
-/// the interpreter keeps generic takes the plan `objects::attrs::probe_store` resolves at
-/// recording; anything else through `CALLG`.
+/// `Instance` slot field ([`store_field`]), a property setter inlined ([`accessor`]); a
+/// polymorphic site (`STORE_ATTR_POLY`) by its entry for the receiver's type version (either
+/// store guards that version); a site the interpreter keeps generic, or a polymorphic one
+/// without an entry for the receiver, takes the plan `objects::attrs::probe_store` resolves
+/// at recording; anything else through `CALLG`.
 pub(super) fn store_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if insn.form == Op::STORE_ATTR_PROPERTY {
         return accessor(rec, insn, false);
@@ -1055,6 +1067,16 @@ pub(super) fn store_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some(site) = code.attr_sites().get(insn.c).copied() else {
         return generic::callg(rec, insn);
     };
+    if insn.form == Op::STORE_ATTR_POLY
+        && let Some(words) = plan_words(rec, insn, rec.value(insn.b))
+    {
+        if words.form == Op::STORE_ATTR_DICT as u8 {
+            return store_inline(rec, insn, words.version, words.index);
+        }
+        if words.form == Op::STORE_ATTR_SLOT as u8 {
+            return store_field(rec, insn, words.version, words.index);
+        }
+    }
     match insn.form {
         Op::STORE_ATTR_DICT => store_inline(rec, insn, site.type_version, site.index),
         Op::STORE_ATTR_SLOT => store_field(rec, insn, site.type_version, site.index),
@@ -1584,7 +1606,10 @@ fn latin1_str_item(rec: &mut Recorder, receiver: IrRef, key: Key) -> RecResult<I
         conv_mode(IrType::U8, IrType::I64),
     )?;
     // The rooted cache is filled with exact one-character strs at startup.
-    let table = kptr(rec, runtime(rec).consts.latin1_chars.as_ptr() as usize)?;
+    let address = runtime(rec).consts.latin1_chars.as_ptr() as usize;
+    // The optimiser folds the length, width and unit of a str loaded from it (`opt::mem`).
+    rec.ir().note_char_table(address as u64);
+    let table = kptr(rec, address)?;
     let slot = aref(rec, table, unit)?;
     rec.emit(IrOp::ALOAD, IrType::STR, slot.0, 0)
 }
@@ -3208,10 +3233,16 @@ pub(super) fn build_slice(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             }
         }
         None => {
-            // Constant parts (`[::-1]` with the interpreter not fusing): one slice object made
-            // now, so the instruction emits nothing (a fresh copy before it stays fusable).
+            // `[::-1]` of a fresh copy the next instruction reverses (the interpreter not
+            // fusing): the slice object never escapes, so one made now serves every
+            // iteration and the instruction emits nothing (the fresh copy stays fusable).
+            // Any other slice is a new object per execution, as in the interpreter: a
+            // constant would hand one object to every iteration's consumer.
             let constant_parts = refs.map(|part| rec.ir().const_bits(part).map(Value::from_bits));
-            if let [Some(a), Some(b), Some(c)] = constant_parts {
+            if let [Some(a), Some(b), Some(c)] = constant_parts
+                && reverses(rec, refs)
+                && feeds_fresh_reversal(rec, insn)
+            {
                 let slice = objects::slice::new(runtime_mut(rec), a, b, c)
                     .map_err(|_| Abort("slice constant"))?;
                 let slice = rec.kobj(slice)?;
@@ -3223,6 +3254,33 @@ pub(super) fn build_slice(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
     }
     Ok(())
+}
+
+/// True when the next instruction is a `GET_ITEM` taking `insn`'s slice (a `BUILD_SLICE`
+/// result) as its key and a fresh slice copy that dies there as its receiver
+/// ([`reversed_fresh_copy`] fuses them), with the slice's register dead after it: nothing
+/// but that fusion sees the slice object.
+fn feeds_fresh_reversal(rec: &Recorder, insn: &Insn) -> bool {
+    let Some(next) = super::decode(rec.code(), insn.next) else {
+        return false;
+    };
+    if next.op != Op::GET_ITEM || next.c != insn.a || next.b == insn.a {
+        return false;
+    }
+    let Some(&receiver) = rec.slots.get(rec.baseslot + next.b) else {
+        return false;
+    };
+    let slice_dead = next.a == insn.a
+        || u32::try_from(insn.a).is_ok_and(|reg| {
+            rec.live
+                .index_of(next.next)
+                .is_some_and(|row| !rec.live.contains(row, reg))
+        });
+    slice_dead
+        && matches!(
+            rec.take_fresh(receiver, next.next, Some(next.a)),
+            Some(FreshKind::Slice(_) | FreshKind::SliceBy { .. })
+        )
 }
 
 /// True when the slice parts `[start, stop, step]` are the constants `None`, `None`, `-1`

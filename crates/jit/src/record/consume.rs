@@ -345,7 +345,7 @@ impl Recorder {
             && self
                 .frames
                 .iter()
-                .all(|frame| frame.generator.is_none() && !frame.context)
+                .all(|frame| frame.generator.is_none() && frame.plain_return())
             && self.consumer.is_none()
             && self.run.is_none()
             && self.elided.is_none()
@@ -495,6 +495,7 @@ impl Recorder {
             asend: None,
             context: false,
             task: false,
+            iter_call: None,
         });
         self.code = code;
         self.baseslot = base_slot;

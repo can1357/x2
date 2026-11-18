@@ -1,0 +1,7 @@
+x2-expect 1
+source 958e259a1c015d0b70b4d2aebf0c81943e649470591f8f47253e2bc48992d56c
+exit 0
+exception -
+stdout 88
+(10273935, [(True, 'gen'), (True, 'gen')])
+(15410910, [(True, 'g3'), (True, 'g3')], 30)

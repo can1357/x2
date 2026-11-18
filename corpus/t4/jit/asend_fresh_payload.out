@@ -1,0 +1,6 @@
+x2-expect 1
+source c09407dc2cd4eefaa9690640f25d0f583170ab145e143f445165139e4c139de4
+exit 0
+exception -
+stdout 135
+(3001, ["can't send non-None value to a just-started async generator", "can't send non-None value to a just-started async generator"])

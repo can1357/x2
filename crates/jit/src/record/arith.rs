@@ -855,12 +855,13 @@ fn inline_half_power(
 }
 
 /// `x ** y` on `flt` operands. With a constant finite nonzero exponent: for a half-integer
-/// exponent on a base guarded inside `halfpow::base_range`, where the power is finite (ADR
-/// 0160), [`inline_half_power`] or `float::positive_power` (`helpers::POW`, a pure call);
-/// else that call on a base guarded positive, its result guarded finite. There
-/// `float.__pow__` computes exactly that, and every other base (zero, negative, NaN, out of
-/// range) or an overflow exits to the interpreter. Otherwise the `FLT_POW` helper. `base` is
-/// the base as the recording met it.
+/// exponent on a base guarded inside `halfpow::base_range`, where the power is finite, the
+/// correctly rounded power (ADR 0160), [`inline_half_power`] or a pure call of
+/// `helpers::HALF_POW`; else on a base guarded positive, the C library's `pow` (`helpers::POW`,
+/// no exponent test per call), its result guarded finite. There `float.__pow__` computes
+/// exactly that, and every other base (zero, negative, NaN, out of range) or an overflow exits
+/// to the interpreter. Otherwise the `FLT_POW` helper. `base` is the base as the recording met
+/// it.
 fn flt_pow(rec: &mut Recorder, x: IrRef, y: IrRef, base: Option<f64>) -> RecResult<IrRef> {
     let exponent = rec.ir().const_raw(y).map(f64::from_bits);
     if rec.ty(y) == IrType::FLT
@@ -876,7 +877,7 @@ fn flt_pow(rec: &mut Recorder, x: IrRef, y: IrRef, base: Option<f64>) -> RecResu
             if let Some(power) = inline_half_power(rec, x, n, base)? {
                 return Ok(power);
             }
-            return helpers::call(rec, helpers::POW, &[x, y]);
+            return helpers::call(rec, helpers::HALF_POW, &[x, y]);
         }
         let zero = rec.kflt(0.0)?;
         rec.guard(IrOp::GT, x, zero)?;

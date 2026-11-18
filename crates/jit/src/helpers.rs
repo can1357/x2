@@ -20,8 +20,8 @@ use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::tuple::Tuple;
 use objects::{BinOp, BuiltinType, Gc, PyResult, Rt, Type, attribute, container, float, instance};
+use objects::{ForeignFn, MethodDef, MethodKind, NativeFn, lookup_to_abi, number};
 use objects::{format, range, set, to_abi, tuple, unit_to_abi};
-use objects::{lookup_to_abi, number};
 use vm::VmThread;
 use vm::generator::{self, AnyGen};
 
@@ -136,8 +136,10 @@ pub const STR_MOD: CallId = CallId(33);
 /// `next(generator)` of any iterator, run to completion (a generator resumes in a nested
 /// activation): the item, `MISSING` when exhausted, or `ERR`.
 pub const GEN_NEXT: CallId = CallId(34);
-/// The entry of `key` in a dict's own table (an exact dict or a dict subclass instance whose
-/// type the recorder guarded) decided without Python: the value, `MISSING` when the key is
+/// The entry of `key` in a dict's own table, decided without Python.
+///
+/// The table is an exact dict's or a dict subclass instance's whose type the recorder guarded.
+/// The result is the value, `MISSING` when the key is
 /// absent, `UNBOUND` when deciding needs Python (a key's `__hash__`/`__eq__`).
 pub const DICT_LOOKUP: CallId = CallId(35);
 /// A class whose construction from these arguments runs no Python, called.
@@ -278,7 +280,7 @@ pub const STR_JOIN_ITEMS: CallId = CallId(62);
 
 /// `exception` raised through the trace's inlined frames into a handler of the loop frame.
 ///
-/// `vm::unwind::raise_through_shared` (the frames' locals in one list): `shape` a constant
+/// `vm::unwind::raise_through_shared` (the frames' locals in one tuple): `shape` a constant
 /// exact tuple `(f1, pc1, …, fk, pck,
 /// loop_function, loop_pc)` (inlined frames innermost first, pcs as ints), `locals` an exact
 /// tuple of every inlined frame's `nlocals` slot values in the same order. The exception
@@ -375,7 +377,8 @@ pub const ALLOCS_OBSERVED: CallId = CallId(81);
 /// An inlined body's `RETURN` just stored its finished state
 /// (`vm::generator::withdraw_finalizer`); never allocates or raises.
 pub const GEN_WITHDRAW: CallId = CallId(82);
-/// `min(xs)` (`I64` 0), `max(xs)` (1) or `sum(xs)` (2) of the exact list or tuple `xs`.
+/// `min(xs)` (`I64` 0), `max(xs)` (1) or `sum(xs)` (2) of the exact list or tuple `xs`, or
+/// `sum(d.values())` of an exact `dict_values` view of an exact dict.
 ///
 /// Only without Python: every item an immediate int (or, for `min`/`max`, every item a float, compared as
 /// the builtins do, the first of equal items winning), and an int sum within the immediate
@@ -482,11 +485,36 @@ pub const TASK_STEP_FINISH: CallId = CallId(111);
 /// float, and an `I64` flag (nonzero: `bisect_right`). The index, or `-1` (another sequence
 /// or item kind: the interpreter decides). Reads only.
 pub const BISECT_FLOAT: CallId = CallId(112);
-/// `float::positive_power`: what `float.__pow__` computes for a positive finite base and a
-/// finite exponent, before its range check.
+/// `float::positive_power` for a half-integer exponent with the base in its range: the
+/// correctly rounded power (ADR 0160).
+pub const HALF_POW: CallId = CallId(113);
+/// A C API definition's shared body (`NativeFn::Foreign`) called with the window
+/// [`TRACE_NATIVE`] takes.
 ///
-/// The trace guards the base, and the result is finite unless the exponent is a half-integer
-/// with the base in its range (ADR 0160).
+/// The body is a C function of any calling convention, or a C slot's wrapper, of a definition
+/// without a trace body (`docs/design/jit-c-calls.md`). `MISSING` before any effect
+/// when the callee is no such definition or the receiver does not fit; once the C function
+/// ran, its result or `Value::ERR` with the exception pending (never `MISSING`). C code may run
+/// Python and release the GIL: every effect.
+pub const TRACE_FOREIGN: CallId = CallId(114);
+/// 1 while no profile or trace function and no monitoring tool is active on the running
+/// thread, else 0.
+///
+/// It is checked after a [`TRACE_FOREIGN`] call (whose C code may have run Python
+/// that turned one on), whose exit then resumes after the call. Reads thread state only.
+pub const TRACING_OFF: CallId = CallId(115);
+/// A direct call of a C API method definition through the site the C API made for its
+/// guarded callee (`objects::descr::ForeignDirect`, `docs/design/jit-c-calls.md` §2).
+///
+/// `(site, callee, a0, a1, a2)`: the site's address, the callee it was made for, and the
+/// [`TRACE_NATIVE`] argument window (the receiver first for a method descriptor, whose type
+/// the trace guards). `MISSING` before any effect while a profile or trace function or a
+/// monitoring tool is active (as [`TRACE_FOREIGN`]); otherwise the C function runs and the
+/// result is its result or `Value::ERR` with the exception pending. Every effect.
+pub const TRACE_CDIRECT: CallId = CallId(116);
+/// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
+/// exponent that is not a half-integer (the trace guards the base positive and the result
+/// finite).
 pub const POW: CallId = CallId(89);
 
 /// [`SEQ_FOLD`]'s operations.
@@ -554,15 +582,18 @@ unsafe extern "C" {
     safe fn sin(x: f64) -> f64;
     /// The platform C math library's `cos` (the one `math.cos` calls).
     safe fn cos(x: f64) -> f64;
+    /// The platform C math library's `pow` (the one `float.__pow__` calls outside ADR 0160).
+    #[link_name = "pow"]
+    safe fn libm_pow(x: f64, y: f64) -> f64;
 }
 
-/// [`POW`].
-extern "C" fn pow(x: f64, y: f64) -> f64 {
+/// [`HALF_POW`].
+extern "C" fn half_pow(x: f64, y: f64) -> f64 {
     float::positive_power(x, y)
 }
 
 /// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 113]> = LazyLock::new(|| {
+static TABLE: LazyLock<[CallInfo; 117]> = LazyLock::new(|| {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -1183,7 +1214,7 @@ static TABLE: LazyLock<[CallInfo; 113]> = LazyLock::new(|| {
             dict_iter_next as *const () as usize,
             &[VL, ArgKind::I64],
             IrType::PTR,
-            Effects::STORE,
+            Effects::STORE.with(Effects::STORE_ITER),
         ),
         entry(
             "await_iter",
@@ -1201,7 +1232,7 @@ static TABLE: LazyLock<[CallInfo; 113]> = LazyLock::new(|| {
         ),
         entry(
             "pow",
-            pow as *const () as usize,
+            libm_pow as *const () as usize,
             &[FP, FP],
             IrType::FLT,
             Effects::PURE,
@@ -1366,6 +1397,34 @@ static TABLE: LazyLock<[CallInfo; 113]> = LazyLock::new(|| {
             &[VL, FP, ArgKind::I64],
             IrType::I64,
             Effects::LOAD,
+        ),
+        entry(
+            "half_pow",
+            half_pow as *const () as usize,
+            &[FP, FP],
+            IrType::FLT,
+            Effects::PURE,
+        ),
+        entry(
+            "trace_foreign",
+            trace_foreign as *const () as usize,
+            &[TH, VL, VL, VL, VL, VL],
+            IrType::VAL,
+            ANYTHING,
+        ),
+        entry(
+            "tracing_off",
+            tracing_off as *const () as usize,
+            &[TH],
+            IrType::I64,
+            Effects::LOAD,
+        ),
+        entry(
+            "trace_cdirect",
+            trace_cdirect as *const () as usize,
+            &[TH, ArgKind::Ptr, VL, VL, VL, VL],
+            IrType::VAL,
+            ANYTHING,
         ),
     ]
 });
@@ -1609,8 +1668,33 @@ unsafe extern "C" fn gen_retire(th: *mut Thread, g: Value) {
     }
 }
 
+/// The exact dict an exact `dict_values` view shows (`sum(d.values())` in [`seq_fold`]).
+fn values_view_dict(view: Value) -> Option<Gc<Dict>> {
+    let view = Gc::<instance::Instance>::downcast(view)?;
+    if view.ty().builtin.get() != Some(BuiltinType::DictValues) {
+        return None;
+    }
+    Gc::<Dict>::exact(view.fields().get(0))
+}
+
 /// [`SEQ_FOLD`].
 extern "C" fn seq_fold(seq: Value, op: i64) -> u64 {
+    if op == SEQ_SUM
+        && let Some(dict) = values_view_dict(seq)
+    {
+        let missing = Value::MISSING.to_bits();
+        let (mut sum, mut cursor) = (0_i64, 0);
+        while let Some((_, item)) = dict::next_item(dict, &mut cursor) {
+            if !item.is_int() {
+                return missing;
+            }
+            let Some(next) = sum.checked_add(item.as_int()) else {
+                return missing;
+            };
+            sum = next;
+        }
+        return Value::int(sum).map_or(missing, Value::to_bits);
+    }
     let (list, tuple);
     let items: &[Value] = if let Some(found) = Gc::<List>::exact(seq) {
         list = found;
@@ -1955,11 +2039,15 @@ unsafe extern "C" fn slice_get(
 ) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    if ![start, stop, step].into_iter().all(plain_part) || !sliceable(rt, sequence) {
-        return Value::UNBOUND.to_bits();
-    }
+    let plain = [start, stop, step].into_iter().all(plain_part);
     if let Some(items) = Gc::<List>::exact(sequence) {
+        if !plain {
+            return Value::UNBOUND.to_bits();
+        }
         return to_abi(list::get_slice(rt, items, start, stop, step));
+    }
+    if !plain || !sliceable(rt, sequence) {
+        return Value::UNBOUND.to_bits();
     }
     // The parts are ints or `None`: no root needed across the allocation.
     let Ok(key) = objects::slice::new(rt, start, stop, step) else {
@@ -2054,6 +2142,10 @@ unsafe extern "C" fn trace_native(
 ) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
+    if tool_active(rt) {
+        // As in `trace_foreign`: the call's events need the interpreter.
+        return Value::MISSING.to_bits();
+    }
     let args = [a0, a1, a2];
     let count = args
         .iter()
@@ -2075,6 +2167,111 @@ unsafe extern "C" fn trace_native(
         _ => None,
     };
     result.map_or(Value::MISSING.to_bits(), to_abi)
+}
+
+/// [`TRACE_FOREIGN`].
+///
+/// # Safety
+/// As [`trace_native`].
+unsafe extern "C" fn trace_foreign(
+    th: *mut Thread,
+    callee: Value,
+    names: Value,
+    a0: Value,
+    a1: Value,
+    a2: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    if tool_active(rt) {
+        // A profile or trace function or a monitoring tool turned on while the trace ran (a
+        // Python callback inside an earlier call): the interpreter runs this call, with its
+        // events, and what follows.
+        return Value::MISSING.to_bits();
+    }
+    // A native-stack array: the conservative scan keeps the arguments alive.
+    let args = [a0, a1, a2];
+    let count = args
+        .iter()
+        .position(|arg| arg.is_missing())
+        .unwrap_or(args.len());
+    let args = &args[..count];
+    let keywords = Gc::<Tuple>::exact(names).map_or(0, tuple::len);
+    let (def, self_, args) = match descr::native_entry(callee) {
+        Some(NativeEntry::Bound { def, bound }) if count >= keywords => (def, bound, args),
+        Some(NativeEntry::Unbound { def, owner })
+            if count > keywords && descr::receiver_fits(rt.type_of(args[0]), owner) =>
+        {
+            (def, args[0], &args[1..])
+        }
+        _ => return Value::MISSING.to_bits(),
+    };
+    match foreign_body(def) {
+        Some(f) if def.trace.is_none() => to_abi(f(rt, def, self_, args, names)),
+        _ => Value::MISSING.to_bits(),
+    }
+}
+
+/// [`TRACE_CDIRECT`].
+///
+/// # Safety
+/// As [`trace_native`]; `site` came from the registered `ForeignDirect::site` for `callee`
+/// and the number of arguments passed, and a method descriptor's receiver fits its owner
+/// (the trace guards its type version).
+unsafe extern "C" fn trace_cdirect(
+    th: *mut Thread,
+    site: usize,
+    callee: Value,
+    a0: Value,
+    a1: Value,
+    a2: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let Some(direct) = descr::foreign_direct().filter(|_| !tool_active(rt)) else {
+        // As in `trace_foreign`: the call's events need the interpreter.
+        return Value::MISSING.to_bits();
+    };
+    // A native-stack array: the conservative scan keeps the arguments alive.
+    let args = [a0, a1, a2];
+    let count = args
+        .iter()
+        .position(|arg| arg.is_missing())
+        .unwrap_or(args.len());
+    // SAFETY: caller contract.
+    to_abi(unsafe { (direct.call)(rt, site, callee, &args[..count]) })
+}
+
+/// [`TRACING_OFF`].
+///
+/// # Safety
+/// `th` is the running thread.
+unsafe extern "C" fn tracing_off(th: *mut Thread) -> i64 {
+    // SAFETY: caller contract.
+    i64::from(!tool_active(unsafe { runtime(th) }))
+}
+
+/// True while `sys.settrace`, `sys.setprofile` or a `sys.monitoring` tool is active on the
+/// running thread: a traced call of a native definition then declines (before any effect),
+/// so the interpreter runs it with its `c_call`/`c_return` events.
+const fn tool_active(rt: &mut Rt) -> bool {
+    // SAFETY: every helper's runtime is the `rt` field of the running `VmThread`; only the
+    // returned reference is used here.
+    unsafe { VmThread::from_rt(rt) }.tracing_active()
+}
+
+/// The shared body of a C API method definition (`NativeFn::Foreign`).
+///
+/// That is a C function of any calling convention, or a C slot's wrapper, which
+/// [`TRACE_NATIVE`] calls for a definition
+/// without a trace body (the direct C calls of `docs/design/jit-c-calls.md`).
+pub fn foreign_body(def: &MethodDef) -> Option<ForeignFn> {
+    match def.kind {
+        MethodKind::Method(NativeFn::Foreign(f))
+        | MethodKind::ClassMethod(NativeFn::Foreign(f))
+        | MethodKind::StaticMethod(NativeFn::Foreign(f)) => Some(f),
+        _ => None,
+    }
 }
 
 /// The normalised `[lo, lo + count)` range `seq[start:stop]` selects (step 1) of a
@@ -2270,8 +2467,8 @@ unsafe extern "C" fn raise_through(
     if !rest.is_empty() || inlined.len() > RAISE_THROUGH_FRAMES {
         return unbound;
     }
-    // The frame list and the shared locals list live on the native stack (conservatively
-    // scanned, as are `exception`, `shape` and `locals`) across the list allocation.
+    // The frame list lives on the native stack (conservatively scanned, as are `exception`,
+    // `shape` and `locals`, the immutable tuple the entries share) across the allocations.
     let mut frames = [(Value::NONE, 0_u32, Value::NONE, 0_usize); RAISE_THROUGH_FRAMES];
     let mut offset = 0;
     for (frame, &[function, pc]) in frames.iter_mut().zip(inlined) {
@@ -2280,28 +2477,14 @@ unsafe extern "C" fn raise_through(
             return unbound;
         };
         let count = callee.code().nlocals();
-        // A frame with locals gets the shared list below.
-        let marker = if count == 0 {
-            Value::NONE
-        } else {
-            Value::UNBOUND
-        };
-        *frame = (function, pc, marker, offset);
+        let shared = if count == 0 { Value::NONE } else { locals };
+        *frame = (function, pc, shared, offset);
         offset += count;
     }
     if offset != tuple::len(values) {
         return unbound;
     }
-    let frames = &mut frames[..inlined.len()];
-    if offset != 0 {
-        let Ok(shared) = list::from_slice(&mut vm.rt, tuple::as_slice(&values)) else {
-            vm.rt.clear_exception();
-            return unbound;
-        };
-        for frame in frames.iter_mut().filter(|frame| frame.2.is_unbound()) {
-            frame.2 = shared;
-        }
-    }
+    let frames = &frames[..inlined.len()];
     vm::unwind::raise_through_shared(vm, exception, frames, loop_function, loop_pc)
         .unwrap_or(Value::UNBOUND)
         .to_bits()
@@ -2568,29 +2751,8 @@ unsafe extern "C" fn list_reverse_range(
     else {
         return Value::UNBOUND.to_bits();
     };
-    let (lo, count) = unit_range(start, stop, list::len(items));
-    list::reverse_range(rt, items, lo, count);
+    list::reverse_unit_slice(rt, items, start, stop);
     Value::NONE.to_bits()
-}
-
-/// `(first index, count)` of `start:stop` with step 1 over `len` items, for parts that are
-/// immediate ints or `None` ([`plain_part`]), clamped as `slice.indices` clamps them.
-fn unit_range(start: Value, stop: Value, len: usize) -> (usize, usize) {
-    let signed_len = i64::try_from(len).unwrap_or(i64::MAX);
-    let bound = |part: Value, default: usize| {
-        if part.is_none() {
-            return default;
-        }
-        let index = part.as_int();
-        let index = if index < 0 {
-            index.saturating_add(signed_len)
-        } else {
-            index
-        };
-        usize::try_from(index).map_or(0, |index| index.min(len))
-    };
-    let (lo, hi) = (bound(start, 0), bound(stop, len));
-    (lo, hi.saturating_sub(lo))
 }
 
 /// [`SET_REMOVE`].
@@ -3225,11 +3387,11 @@ unsafe extern "C" fn dict_del(th: *mut Thread, target: Value, key: Value) -> u64
     let Some(target) = Gc::<Dict>::exact(target).filter(|&dict| dict::watchers(dict) == 0) else {
         return Value::MISSING.to_bits();
     };
-    // Present and located without Python: the delete repeats the same probe.
-    if !matches!(dict::lookup_fast(rt, target, key), Some(Some(_))) {
-        return Value::MISSING.to_bits();
+    // Present and located without Python: removed by the same probe.
+    match dict::remove_fast(rt, target, key) {
+        Some(true) => Value::NONE.to_bits(),
+        Some(false) | None => Value::MISSING.to_bits(),
     }
-    unit_to_abi(dict::delitem(rt, target, key))
 }
 
 /// [`CONTAINS`].
@@ -3755,6 +3917,10 @@ mod tests {
             (TASK_STEP_ENTER, "task_step_enter"),
             (TASK_STEP_FINISH, "task_step_finish"),
             (BISECT_FLOAT, "bisect_float"),
+            (HALF_POW, "half_pow"),
+            (TRACE_FOREIGN, "trace_foreign"),
+            (TRACING_OFF, "tracing_off"),
+            (TRACE_CDIRECT, "trace_cdirect"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");
         for (id, name) in names {
@@ -3781,29 +3947,42 @@ mod tests {
         assert_eq!(sin_addr(0.0).to_bits(), 0.0_f64.to_bits(), "sin(0.0)");
         assert!((cos(0.0) - 1.0).abs() < f64::EPSILON, "cos(0.0)");
         assert_eq!(
-            pow(2.0, 1.25).to_bits(),
+            libm_pow(2.0, 1.25).to_bits(),
             2.0_f64.powf(1.25).to_bits(),
             "pow(2.0, 1.25)"
         );
-        assert_eq!(pow(4.0, -1.5).to_bits(), 0.125_f64.to_bits(), "4.0 ** -1.5");
+        // A half-integer exponent is correctly rounded (ADR 0160).
+        assert_eq!(
+            half_pow(4.0, -1.5).to_bits(),
+            0.125_f64.to_bits(),
+            "4.0 ** -1.5"
+        );
     }
 
     #[test]
     fn unit_ranges_clamp_like_slice_indices() {
         let int = |i: i64| Value::int(i).expect("immediate");
         let none = Value::NONE;
-        assert_eq!(unit_range(none, none, 9), (0, 9), "[:]");
-        assert_eq!(unit_range(int(2), int(5), 9), (2, 3), "[2:5]");
-        assert_eq!(unit_range(int(-3), none, 9), (6, 3), "[-3:]");
-        assert_eq!(unit_range(none, int(-4), 9), (0, 5), "[:-4]");
-        assert_eq!(unit_range(int(7), int(100), 9), (7, 2), "stop past the end");
+        assert_eq!(list::unit_bounds(none, none, 9), (0, 9), "[:]");
+        assert_eq!(list::unit_bounds(int(2), int(5), 9), (2, 3), "[2:5]");
+        assert_eq!(list::unit_bounds(int(-3), none, 9), (6, 3), "[-3:]");
+        assert_eq!(list::unit_bounds(none, int(-4), 9), (0, 5), "[:-4]");
         assert_eq!(
-            unit_range(int(-100), int(2), 9),
+            list::unit_bounds(int(7), int(100), 9),
+            (7, 2),
+            "stop past the end"
+        );
+        assert_eq!(
+            list::unit_bounds(int(-100), int(2), 9),
             (0, 2),
             "start before the start"
         );
-        assert_eq!(unit_range(int(6), int(3), 9), (6, 0), "empty");
-        assert_eq!(unit_range(int(12), none, 9), (9, 0), "start past the end");
-        assert_eq!(unit_range(none, none, 0), (0, 0), "empty list");
+        assert_eq!(list::unit_bounds(int(6), int(3), 9), (6, 0), "empty");
+        assert_eq!(
+            list::unit_bounds(int(12), none, 9),
+            (9, 0),
+            "start past the end"
+        );
+        assert_eq!(list::unit_bounds(none, none, 0), (0, 0), "empty list");
     }
 }

@@ -13,8 +13,8 @@ use crate::ir::verify::verify;
 use crate::ir::{ArgKind, CallId, SnapEntry};
 
 /// Helpers the tests call: a store anywhere, a pure function, an allocation, Python, a store
-/// that stays inside dicts.
-static CALLS: [CallInfo; 5] = [
+/// that stays inside dicts, an iterator's step.
+static CALLS: [CallInfo; 6] = [
     CallInfo {
         name: "write",
         addr: 0,
@@ -52,6 +52,13 @@ static CALLS: [CallInfo; 5] = [
             .with(Effects::RAISE)
             .with(Effects::STORE)
             .with(Effects::STORE_DICT),
+    },
+    CallInfo {
+        name: "dict_iter_next",
+        addr: 0,
+        args: &[ArgKind::Val, ArgKind::I64],
+        ret: IrType::PTR,
+        effects: Effects::STORE.with(Effects::STORE_ITER),
     },
 ];
 
@@ -324,7 +331,12 @@ fn raw_stores_into_a_dict_buffer_spare_other_heap_memory() {
     let k1 = t.ki64(1);
     let key_at = t.emit(IrOp::AREF, IrType::PTR, entries, k1.0);
     t.emit(IrOp::ALOAD, IrType::VAL, key_at, 0);
-    let slot = t.emit(IrOp::SLOAD, IrType::INT.guarded(), IrRef(2), SLOAD_TYPECHECK);
+    let slot = t.emit(
+        IrOp::SLOAD,
+        IrType::INT.guarded(),
+        IrRef(2),
+        SLOAD_TYPECHECK,
+    );
     let bucket = t.emit(
         IrOp::CONV,
         IrType::I64,
@@ -614,14 +626,22 @@ fn blockers_name_the_objects_an_identity_guard_would_separate() {
     let (a, b, c) = (t.slot_obj(0), t.slot_obj(1), t.slot_obj(2));
     let (five, six) = (t.kint(5), t.kint(6));
     let slot = |t: &mut T, obj: IrRef, index: u16| t.emit(IrOp::IREF, IrType::PTR, obj, index);
-    let (a0, b0, c0, b1) = (slot(&mut t, a, 0), slot(&mut t, b, 0), slot(&mut t, c, 0), slot(&mut t, b, 1));
+    let (a0, b0, c0, b1) = (
+        slot(&mut t, a, 0),
+        slot(&mut t, b, 0),
+        slot(&mut t, c, 0),
+        slot(&mut t, b, 1),
+    );
     let load = IrIns::new(IrOp::ILOAD, IrType::INT.guarded(), a0.0, 0);
     // No earlier access: nothing to forward from, nothing to guard.
     assert!(alias_blockers(&t.buf, &CALLS, load).is_empty());
     t.store(IrOp::ISTORE, a0, five);
     // Forwards as it is.
     assert!(alias_blockers(&t.buf, &CALLS, load).is_empty());
-    assert_eq!(t.load(IrOp::ILOAD, IrType::INT.guarded(), a0, 0), Some(five));
+    assert_eq!(
+        t.load(IrOp::ILOAD, IrType::INT.guarded(), a0, 0),
+        Some(five)
+    );
     // Stores to the same slot of two other objects and to another slot of one of them: the
     // first two block the load, each by one pair.
     t.store(IrOp::ISTORE, b0, six);
@@ -636,7 +656,10 @@ fn blockers_name_the_objects_an_identity_guard_would_separate() {
     assert_eq!(t.load(IrOp::ILOAD, IrType::INT.guarded(), a0, 0), None);
     t.emit(IrOp::NE, IrType::NIL.guarded(), c, a.0);
     assert!(alias_blockers(&t.buf, &CALLS, load).is_empty());
-    assert_eq!(t.load(IrOp::ILOAD, IrType::INT.guarded(), a0, 0), Some(five));
+    assert_eq!(
+        t.load(IrOp::ILOAD, IrType::INT.guarded(), a0, 0),
+        Some(five)
+    );
     // A call that may store ends it: no guard helps.
     let arg = t.ki64(0);
     t.call(IrOp::CALLS, IrType::NIL, arg, 0);
@@ -648,7 +671,12 @@ fn blockers_name_the_objects_an_identity_guard_would_separate() {
 fn blockers_of_list_items_are_the_lists() {
     let mut t = T::new();
     let list = |t: &mut T, slot: u16| {
-        t.emit(IrOp::SLOAD, IrType::LIST.guarded(), IrRef(slot), SLOAD_TYPECHECK)
+        t.emit(
+            IrOp::SLOAD,
+            IrType::LIST.guarded(),
+            IrRef(slot),
+            SLOAD_TYPECHECK,
+        )
     };
     let (x, y) = (list(&mut t, 0), list(&mut t, 1));
     let k0 = t.ki64(0);
@@ -1953,4 +1981,144 @@ fn dict_stores_kill_only_dict_memory() {
         Some(again)
     );
     let _ = (used, entry);
+}
+
+#[test]
+fn iterator_steps_kill_only_unnamed_memory() {
+    // dict_churn: `dict_iter_next` writes only the iterator's private state, which no field
+    // names: the loop frame function's `func.globals` and a dict's fields survive it (no
+    // per-iteration namespace guards); an array of unknown owner does not.
+    let mut t = T::new();
+    let function = t.slot_obj(0);
+    let dict = t.slot_obj(1);
+    let it = t.slot_obj(2);
+    let set = t.slot_obj(3);
+    let base = t.emit(IrOp::FLOAD, IrType::PTR, set, Field::SetEntries as u16);
+    let globals = t.emit(
+        IrOp::FLOAD,
+        IrType::VAL,
+        function,
+        Field::FuncGlobals as u16,
+    );
+    let used = t.emit(IrOp::FLOAD, IrType::I64, dict, Field::DictUsed as u16);
+    let k0 = t.ki64(0);
+    let unknown_at = t.emit(IrOp::AREF, IrType::PTR, base, k0.0);
+    let unknown = t.emit(IrOp::ALOAD, IrType::VAL, unknown_at, 0);
+    let args = t.emit(IrOp::CARG, IrType::NIL, it, k0.0);
+    t.call(IrOp::CALLS, IrType::PTR, args, 5);
+    assert_eq!(
+        t.load(
+            IrOp::FLOAD,
+            IrType::VAL,
+            function,
+            Field::FuncGlobals as u16
+        ),
+        Some(globals)
+    );
+    assert_eq!(
+        t.load(IrOp::FLOAD, IrType::I64, dict, Field::DictUsed as u16),
+        Some(used)
+    );
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, unknown_at, 0), None);
+    let _ = unknown;
+}
+
+#[test]
+fn latin1_table_strs_have_known_length_unit_and_width() {
+    // json_encode: a character of a str iterated one byte at a time is the shared one-unit str
+    // of the runtime's Latin-1 table at that byte; its length is 1, its unit the byte, and its
+    // width and prefix bits 0 (its ASCII and interned bits vary, so the state is no constant).
+    let mut t = T::new();
+    let table = 0x7000;
+    t.buf.note_char_table(table);
+    let s = t.slot_obj(0);
+    let data = t.emit(IrOp::FREF, IrType::PTR, s, Field::StrData as u16);
+    let k3 = t.ki64(3);
+    let at = t.emit(IrOp::ADD, IrType::PTR, data, k3.0);
+    let unit = t.emit(IrOp::XLOAD, IrType::U8, at, crate::ir::ops::XLOAD_READONLY);
+    let index = t.emit(
+        IrOp::CONV,
+        IrType::I64,
+        unit,
+        conv_mode(IrType::U8, IrType::I64),
+    );
+    let base = t.buf.kptr(table).expect("room");
+    let slot = t.emit(IrOp::AREF, IrType::PTR, base, index.0);
+    let char_ = t.emit(IrOp::ALOAD, IrType::STR, slot, 0);
+    let one = t.ki64(1);
+    assert_eq!(t.fload(char_, Field::StrLength, IrType::I64), Some(one));
+    assert_eq!(t.fload(char_, Field::StrData, IrType::U8), Some(unit));
+    assert_eq!(t.fload(char_, Field::StrState, IrType::U32), None);
+    let state = t.emit(IrOp::FLOAD, IrType::U32, char_, Field::StrState as u16);
+    let wide = t.emit(
+        IrOp::CONV,
+        IrType::I64,
+        state,
+        conv_mode(IrType::U32, IrType::I64),
+    );
+    let mut opt = crate::opt::Opt::new();
+    let mask = t.ki64(6 | 64);
+    let zero = t.ki64(0);
+    assert_eq!(
+        opt.emit(&mut t.buf, IrOp::BAND, IrType::I64, wide.0, mask.0),
+        Ok(crate::opt::Folded::Ref(zero))
+    );
+    // The ASCII bit is not known.
+    let ascii = t.ki64(8);
+    assert!(!matches!(
+        opt.emit(&mut t.buf, IrOp::BAND, IrType::I64, wide.0, ascii.0),
+        Ok(crate::opt::Folded::Ref(r)) if r.is_const()
+    ));
+    // Another table is not this one.
+    let other = t.buf.kptr(0x8000).expect("room");
+    let slot = t.emit(IrOp::AREF, IrType::PTR, other, index.0);
+    let stranger = t.emit(IrOp::ALOAD, IrType::STR, slot, 0);
+    assert_eq!(t.fload(stranger, Field::StrLength, IrType::I64), None);
+}
+
+#[test]
+fn set_tables_are_their_own_region() {
+    // nqueens' inline `in` probe reads a set's table raw (`XLOAD (AREF (FLOAD s set.entries)
+    // i)`, the stored hash): that is the set's own buffer, no field (a range iterator's
+    // `current`, a list's `len`) and no item of a known array; an item through the same
+    // table may overlap it.
+    let mut t = T::new();
+    let set = t.slot_obj(0);
+    let it = t.slot_obj(1);
+    let list = t.slot_obj(2);
+    let entries = t.emit(IrOp::FLOAD, IrType::PTR, set, Field::SetEntries as u16);
+    let i = t.emit(IrOp::SLOAD, IrType::I64, IrRef(3), 0);
+    let hash_at = t.emit(IrOp::AREF, IrType::PTR, entries, i.0);
+    let raw = Loc::Raw {
+        ptr: hash_at,
+        width: 8,
+    };
+    let current = Loc::Field {
+        obj: it,
+        field: Field::RangeItCurrent,
+    };
+    assert_eq!(alias(&t.buf, current, raw), Alias::No);
+    let items = t.emit(IrOp::FLOAD, IrType::PTR, list, Field::ListItems as u16);
+    let item_at = t.emit(IrOp::AREF, IrType::PTR, items, i.0);
+    let item = Loc::Item {
+        aref: item_at,
+        base: items,
+        index: i,
+    };
+    assert_eq!(alias(&t.buf, item, raw), Alias::No);
+    let k1 = t.ki64(1);
+    let key_at = t.emit(IrOp::AREF, IrType::PTR, entries, k1.0);
+    let key = Loc::Item {
+        aref: key_at,
+        base: entries,
+        index: k1,
+    };
+    assert_eq!(alias(&t.buf, key, raw), Alias::May);
+    // A range iterator's field survives the probe's raw load and its stores defer past it.
+    let before = t.emit(IrOp::FLOAD, IrType::INT, it, Field::RangeItCurrent as u16);
+    let _ = t.emit(IrOp::XLOAD, IrType::I64, hash_at, 3);
+    assert_eq!(
+        t.fload(it, Field::RangeItCurrent, IrType::INT),
+        Some(before)
+    );
 }

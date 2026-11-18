@@ -82,7 +82,10 @@ fn side_traces_inline_through_continuation_anchors() {
         .lines()
         .filter(|line| line.contains("abort") && line.contains("inner loop"))
         .collect();
-    assert!(given_up.is_empty(), "recordings given up: {given_up:?}\n{log}");
+    assert!(
+        given_up.is_empty(),
+        "recordings given up: {given_up:?}\n{log}"
+    );
     let next = start_after_retire(&log, "dict.get miss guard became hot");
     assert!(
         next.is_none_or(|line| line.starts_with("[jit] start loop at pc ")),
@@ -139,8 +142,14 @@ print(masks(5000, 8, 4))
     let _ = std::fs::remove_file(&path);
     assert!(stdout.ends_with("75092500\n"), "{stdout}");
     let has = |op: &str| stdout.lines().any(|line| line.contains(op));
-    assert!(has(" BAND ") && has(" PSAR "), "no mask or shift:\n{stdout}");
-    assert!(!has(" MOD ") && !has(" FLOORDIV "), "still divides:\n{stdout}");
+    assert!(
+        has(" BAND ") && has(" PSAR "),
+        "no mask or shift:\n{stdout}"
+    );
+    assert!(
+        !has(" MOD ") && !has(" FLOORDIV "),
+        "still divides:\n{stdout}"
+    );
 }
 
 /// `seed = (a * seed + c) % m; yield seed`: the product is a 64-bit temporary in the yield's
@@ -149,10 +158,7 @@ print(masks(5000, 8, 4))
 #[test]
 fn a_yield_boxes_no_dead_temporary() {
     let program = data!("jit_shape_sendslot.py");
-    same_everywhere(
-        program,
-        "86368517632 ['a', 'c', 'm', 'seed'] 31996000\n",
-    );
+    same_everywhere(program, "86368517632 ['a', 'c', 'm', 'seed'] 31996000\n");
     let (listing, _) = run(&["--jit=on", "--jit-dump=asm"], program);
     assert!(
         !listing.contains("call:box_wide"),
@@ -179,5 +185,8 @@ fn a_loop_carrying_more_values_than_registers_keeps_a_trace() {
             .any(|line| line.starts_with("[jit] install trace") && line.contains(": loop at pc ")),
         "no trace at the loop anchor:\n{log}"
     );
-    assert!(!log.contains("retire trace"), "the loop's trace was retired:\n{log}");
+    assert!(
+        !log.contains("retire trace"),
+        "the loop's trace was retired:\n{log}"
+    );
 }

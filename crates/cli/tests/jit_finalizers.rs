@@ -156,13 +156,21 @@ fn check(flags: &[&str]) {
     let counts: Vec<(char, usize)> = TAGS
         .iter()
         .map(|&tag| {
+            #[expect(
+                clippy::naive_bytecount,
+                reason = "no `bytecount` dependency in a test"
+            )]
             let count = output.stdout.iter().filter(|&&byte| byte == tag).count();
             (char::from(tag), count)
         })
         .collect();
     let expected: Vec<(char, usize)> = TAGS.iter().map(|&tag| (char::from(tag), N)).collect();
     assert_eq!(counts, expected, "x2 {flags:?}, stderr: {stderr}");
-    assert_eq!(output.stdout.len(), TAGS.len() * N, "x2 {flags:?}: stray output");
+    assert_eq!(
+        output.stdout.len(),
+        TAGS.len() * N,
+        "x2 {flags:?}: stray output"
+    );
 }
 
 #[test]

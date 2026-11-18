@@ -336,7 +336,10 @@ fn set_membership_tests_do_not_observe_deferred_stores() {
     // iterator's stores reads only the set and the key, so the stores still defer and the
     // trace verifies against the call table; a helper reading any memory (`dict_get`) keeps
     // them.
-    for (id, defers) in [(crate::helpers::SET_CONTAINS.0, true), (crate::helpers::DICT_GET.0, false)] {
+    for (id, defers) in [
+        (crate::helpers::SET_CONTAINS.0, true),
+        (crate::helpers::DICT_GET.0, false),
+    ] {
         let body = format!("0025 nil CARG 0005 0012\n0026 val CALLL 0025 call:{id}\n");
         let text = range_loop(&body)
             .replace("snap 4 ins 0025 pc 9", "snap 4 ins 0027 pc 9")
@@ -345,7 +348,8 @@ fn set_membership_tests_do_not_observe_deferred_stores() {
                 "0027 > nil POLL\n0028 int PHI 0004 0019\n0029 int PHI 0008 0012\n0030 int PHI 0012 0021\n0031 int PHI 0013 0022",
             );
         let plain = parse(&text).unwrap_or_else(|error| panic!("{id}: {error}"));
-        verify(&plain, Some(crate::helpers::table())).unwrap_or_else(|error| panic!("{id}: {error}"));
+        verify(&plain, Some(crate::helpers::table()))
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
         let mut deferred = plain.clone();
         assert_eq!(defer_stores(&mut deferred) == 2, defers, "{id}");
         verify(&deferred, Some(crate::helpers::table()))
@@ -411,7 +415,9 @@ snap 1 ins 0006 pc 5 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
     );
     let (mut snap, mut ins) = (2, 10);
     let head = |snap: i32, ins: i32, pc: i32, entries: &str| {
-        format!("snap {snap} ins {ins:04} pc {pc} top 2 depth 0 flags 0 count 0 mcofs 0 [ {entries}]\n")
+        format!(
+            "snap {snap} ins {ins:04} pc {pc} top 2 depth 0 flags 0 count 0 mcofs 0 [ {entries}]\n"
+        )
     };
     for instruction in extra {
         text += &head(snap, ins, 6, "");
@@ -466,7 +472,14 @@ fn every_store_of_an_iteration_moves_to_the_exits() {
     }
     // Leaving at the guard between the two stores of the pre-roll or of a later iteration,
     // at the loop test, and never (the limit): memory is what the plain loop leaves.
-    for (start, step) in [(0.0, 0.5), (0.0, 3.0), (5.0, 7.25), (990.0, 4.0), (2.0, 2.5), (0.0, 1e9)] {
+    for (start, step) in [
+        (0.0, 0.5),
+        (0.0, 3.0),
+        (5.0, 7.25),
+        (990.0, 4.0),
+        (2.0, 2.5),
+        (0.0, 1e9),
+    ] {
         assert_eq!(
             run_cell(&plain, start, step),
             run_cell(&deferred, start, step),
@@ -543,7 +556,12 @@ fn a_pre_roll_observer_leaves_the_body_stores_deferred() {
     // (The body's first store is dead: no guard stands between it and the second.)
     assert_eq!(stores.len(), 3, "{}", crate::ir::dump::dump(&deferred));
     for store in stores {
-        assert_eq!(sunk(store), store > loop_ref, "{}", crate::ir::dump::dump(&deferred));
+        assert_eq!(
+            sunk(store),
+            store > loop_ref,
+            "{}",
+            crate::ir::dump::dump(&deferred)
+        );
     }
     let offset = u64::from(crate::ir::field::inline_value_offset(0));
     let run = |buf: &IrBuf, other: u64, start: f64, step: f64| {

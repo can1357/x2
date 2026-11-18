@@ -123,6 +123,23 @@ fn plain_object_truth(rec: &mut Recorder, slot: usize, value: Value) -> RecResul
     }))
 }
 
+/// The truth of slot `slot` of the current frame (a `filter` predicate's result) as it is
+/// now, guarded ([`truth`]); a value whose truth needs a call (`__bool__`, `__len__`) ends the
+/// recording.
+pub(super) fn guard_result_truth(rec: &mut Recorder, slot: usize) -> RecResult<bool> {
+    let value = rec.value(slot);
+    let scratch = truth(rec, slot)?.ok_or(Abort("call into Python: truth of a filter result"))?;
+    // Only kinds whose truth runs no Python come here.
+    let rt = access::runtime_mut(rec);
+    let truthy = objects::number::truthy(rt, value).map_err(|_| {
+        rt.clear_exception();
+        Abort("truth of a filter result")
+    })?;
+    rec.scratch = scratch;
+    guard_truth(rec, truthy)?;
+    Ok(truthy)
+}
+
 /// Guards that the operand prepared by [`truth`] has truth `truthy`.
 fn guard_truth(rec: &mut Recorder, truthy: bool) -> RecResult<()> {
     let Scratch { x, y, mode } = rec.scratch;
@@ -152,8 +169,10 @@ pub(super) fn exc_leave(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
-/// `EXC_MATCH A, B, C` of an elided raise's exception (jit.md §11): its type is fixed by the
-/// raise's own guards, so only the class's identity is guarded; A the constant outcome. A
+/// `EXC_MATCH A, B, C` of an elided raise's exception (jit.md §11): its type and that type's
+/// MRO are fixed by the raise's own guards (the raised class's identity and version:
+/// `Recorder::guard_raised_class`, or `calls::construct_natively` before the construction
+/// the raise drops), so only the class's identity is guarded; A the constant outcome. A
 /// tuple or a class that is no `BaseException` ends the recording.
 pub(super) fn exc_match_elided(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let target = rec.value(insn.c);
@@ -168,10 +187,11 @@ pub(super) fn exc_match_elided(rec: &mut Recorder, insn: &Insn) -> RecResult<()>
     Ok(())
 }
 
-/// `EXC_MATCH A, B, C` of an exception against one class (no tuple): the exception's exact
-/// type and the class's identity guarded, A the constant outcome (`isinstance` of the
-/// recorded type); a tuple, a class that is no `BaseException` (the interpreter's
-/// `TypeError`) or a non-object exception through `CALLG`.
+/// `EXC_MATCH A, B, C` of an exception against one class (no tuple): the version of the
+/// exception's type (which fixes the type and its MRO: assigning `__bases__` changes it) and
+/// the class's identity guarded, A the constant outcome (`isinstance` of the recorded type);
+/// a tuple, a class that is no `BaseException` (the interpreter's `TypeError`), an
+/// unversioned type or a non-object exception through `CALLG`.
 pub(super) fn exc_match(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let target = rec.value(insn.c);
     let rt = access::runtime(rec);
@@ -182,10 +202,14 @@ pub(super) fn exc_match(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     }
     let ty = rt.type_of(rec.value(insn.b));
+    let version = ty.version.get();
+    if version == 0 {
+        return generic::callg(rec, insn);
+    }
     let Some(exception) = access::heap_ref(rec, insn.b)? else {
         return generic::callg(rec, insn);
     };
-    access::guard_type_is(rec, exception, ty)?;
+    access::guard_type_version(rec, exception, version)?;
     let class_ref = rec.get_val(insn.c)?;
     crate::record::calls::guard_identity(rec, class_ref, target)?;
     rec.set(insn.a, IrBuf::kbool(mro::is_subtype(ty, class)));

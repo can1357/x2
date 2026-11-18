@@ -1500,10 +1500,7 @@ G:K008/12/6/4/2 1:0002 3:0003 ]
         assert_eq!(flt_op(IrOp::MULERR, 1.0 + e, 1.0 - e), (-(e * e)).to_bits());
         assert_eq!(flt_op(IrOp::MULERR, 3.0, 0.5), 0.0f64.to_bits());
         let (a, b) = (0.1f64, 0.3f64);
-        assert_eq!(
-            flt_op(IrOp::MULERR, a, b),
-            a.mul_add(b, -(a * b)).to_bits()
-        );
+        assert_eq!(flt_op(IrOp::MULERR, a, b), a.mul_add(b, -(a * b)).to_bits());
     }
 
     /// `a op b` on wide ints (`i64`): the Python int an exit restores, or `None` when the

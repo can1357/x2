@@ -27,9 +27,7 @@
 
 use super::mem::{Alias, Loc, alias_at, load_loc, store_loc};
 use crate::ir::sunk::{exit_allocates, is_alloc};
-use crate::ir::{
-    Field, IrBuf, IrOp, IrRef, IrType, RID_NONE, RID_SINK, SnapEntry, StoreTarget,
-};
+use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType, RID_NONE, RID_SINK, SnapEntry, StoreTarget};
 
 /// Most locations of a trace whose stores are deferred.
 pub const MAX_DEFERRED: usize = 32;

@@ -656,6 +656,10 @@ enum Region {
     /// after its fixed fields, so no field but `str.data` itself (the first byte), no inline
     /// value, no item of a known array, no frame slot and no sink's state.
     StrData,
+    /// A set's entry table (`AREF (FLOAD s set.entries) i`, read raw for the stored hashes):
+    /// the set's own buffer, no field, inline value, item of another known array, frame slot,
+    /// sink state or str byte. Items through the same table (an unknown owner) may overlap it.
+    SetEntries,
     /// A dict's storage buffer (its entries, then its index table): an address derived from
     /// `FLOAD d dict.entries` or `FLOAD d dict.indices` (the load itself, or an `AREF` or
     /// `ADD` of it at any offset). The buffer is its own heap allocation, so no field, no
@@ -683,6 +687,12 @@ fn region(buf: &IrBuf, base: IrRef) -> Region {
     };
     if ins.op() == IrOp::CALLN && (ins.op2 == FEED_FLOAT_SUM.0 || ins.op2 == FEED_INT_SUM.0) {
         Region::Sink
+    } else if !base.is_const()
+        && ins.op() == IrOp::AREF
+        && buf.op(ins.ref1()) == IrOp::FLOAD
+        && buf.ins(ins.ref1()).op2 == Field::SetEntries as u16
+    {
+        Region::SetEntries
     } else if !base.is_const()
         && (str_data(base) || (ins.op() == IrOp::ADD && str_data(ins.ref1())))
     {
@@ -803,9 +813,11 @@ fn effects(calls: &[CallInfo], id: u16) -> Effects {
 }
 
 /// Whether the call or allocation `ins` ends the validity of a load with lifetime `life`;
-/// `outside_dicts` when the load's memory is no dict memory ([`dict_memory`]), which a helper
-/// whose stores stay inside dicts (`Effects::STORE_DICT`, no `PYTHON`) leaves alone.
-fn kills(calls: &[CallInfo], life: Life, ins: IrIns, outside_dicts: bool) -> bool {
+/// `spared` names the confined store classes that cannot write the load's memory
+/// ([`spared_by`]): a helper whose stores stay inside dicts (`Effects::STORE_DICT`) or an
+/// iterator's private state (`Effects::STORE_ITER`), without `PYTHON`, leaves that memory
+/// alone.
+fn kills(calls: &[CallInfo], life: Life, ins: IrIns, spared: Effects) -> bool {
     let op = ins.op();
     match life {
         Life::Volatile => true,
@@ -815,11 +827,34 @@ fn kills(calls: &[CallInfo], life: Life, ins: IrIns, outside_dicts: bool) -> boo
             IrOp::CALLG => true,
             IrOp::CALLS => {
                 let e = effects(calls, ins.op2);
-                let confined = e.contains(Effects::STORE_DICT) && outside_dicts;
+                let confined = e.0 & spared.0 != 0;
                 (e.contains(Effects::STORE) && !confined) || e.contains(Effects::PYTHON)
             }
             _ => false,
         },
+    }
+}
+
+/// The confined store classes (`Effects::STORE_DICT`, `Effects::STORE_ITER`) whose helpers
+/// cannot write `loc`.
+fn spared_by(buf: &IrBuf, loc: Loc) -> Effects {
+    let mut spared = Effects::PURE;
+    if !dict_memory(buf, loc) {
+        spared = spared.with(Effects::STORE_DICT);
+    }
+    if !iterator_memory(buf, loc) {
+        spared = spared.with(Effects::STORE_ITER);
+    }
+    spared
+}
+
+/// Whether `loc` may be an iterator's private state (`Effects::STORE_ITER`): memory no field
+/// names, so only an item of an array of unknown owner or raw memory of unknown region.
+fn iterator_memory(buf: &IrBuf, loc: Loc) -> bool {
+    match loc {
+        Loc::Field { .. } | Loc::Inline { .. } => false,
+        Loc::Item { base, .. } => items_owner(buf, base).is_none(),
+        Loc::Raw { ptr, .. } => matches!(region(buf, raw_parts(buf, ptr).0), Region::Unknown),
     }
 }
 
@@ -890,6 +925,22 @@ fn adapt(
     Ok(None)
 }
 
+/// The index of a str loaded from the runtime's one-character Latin-1 table
+/// (`ALOAD (AREF Ktable i)` typed `str`, `IrBuf::char_table`): that str is the exact one-unit
+/// compact str of code point `i`, whose length, width and unit never change.
+pub(crate) fn table_char(buf: &IrBuf, r: IrRef) -> Option<IrRef> {
+    let table = buf.char_table()?;
+    if r.is_const() || r < IrRef::FIRST {
+        return None;
+    }
+    let load = buf.ins(r);
+    if load.op() != IrOp::ALOAD || load.t.base() != IrType::STR {
+        return None;
+    }
+    let slot = buf.ins(load.ref1());
+    (slot.op() == IrOp::AREF && buf.const_raw(slot.ref1()) == Some(table)).then(|| slot.ref2())
+}
+
 /// The most pairs [`alias_blockers`] reports for one load.
 pub const MAX_BLOCKERS: usize = 16;
 
@@ -938,7 +989,7 @@ pub fn alias_blockers(buf: &IrBuf, calls: &[CallInfo], ins: IrIns) -> Vec<(IrRef
     if life == Life::Volatile {
         return pairs;
     }
-    let outside_dicts = !dict_memory(buf, loc);
+    let spared = spared_by(buf, loc);
     let floor = loc.anchor().max(IrRef::TH);
     let now = buf.nins();
     let mut r = now;
@@ -967,7 +1018,7 @@ pub fn alias_blockers(buf: &IrBuf, calls: &[CallInfo], ins: IrIns) -> Vec<(IrRef
             }
         } else if op == ins.op() && other.op1 == ins.op1 && other.op2 == ins.op2 {
             return pairs;
-        } else if is_call_point(op) && kills(calls, life, other, outside_dicts) {
+        } else if is_call_point(op) && kills(calls, life, other, spared) {
             return Vec::new();
         }
     }
@@ -995,7 +1046,28 @@ pub fn forward_load(
         return Ok(None);
     }
     let value_memory = reads_value(ins, loc);
-    let outside_dicts = !dict_memory(buf, loc);
+    // A one-character str of the Latin-1 table: length 1, its unit the table index.
+    if let Loc::Field { obj, field } = loc
+        && let Some(index) = table_char(buf, obj)
+    {
+        match field {
+            Field::StrLength => {
+                let one = buf.ki64(1)?;
+                return adapt(buf, ins, value_memory, one);
+            }
+            Field::StrData => {
+                let unit = buf.ins(index);
+                if !index.is_const()
+                    && unit.op() == IrOp::CONV
+                    && buf.ty(unit.ref1()).base() == IrType::U8
+                {
+                    return adapt(buf, ins, value_memory, unit.ref1());
+                }
+            }
+            _ => {}
+        }
+    }
+    let spared = spared_by(buf, loc);
     let floor = loc.anchor().max(IrRef::TH);
     let now = buf.nins();
     let mut r = now;
@@ -1034,7 +1106,7 @@ pub fn forward_load(
                 return Ok(None);
             }
             return adapt(buf, ins, value_memory, r);
-        } else if is_call_point(op) && kills(calls, life, other, outside_dicts) {
+        } else if is_call_point(op) && kills(calls, life, other, spared) {
             return Ok(None);
         }
     }
@@ -1252,9 +1324,9 @@ pub fn eliminate_store(
         return Ok(StoreAction::Emit);
     };
     let value = ins.op2;
-    // A helper whose stores stay inside dicts leaves the memory of a store elsewhere as the
-    // earlier store wrote it (a generator's resume state across a `dict_set`).
-    let outside_dicts = !dict_memory(buf, loc);
+    // A helper whose stores stay inside dicts or an iterator leaves the memory of a store
+    // elsewhere as the earlier store wrote it (a generator's resume state across a `dict_set`).
+    let spared = spared_by(buf, loc);
     let floor = loc.anchor().max(IrRef::TH);
     let now = buf.nins();
     let mut r = now;
@@ -1284,7 +1356,7 @@ pub fn eliminate_store(
                 }
             }
         } else if matches!(op, IrOp::CALLS | IrOp::CALLG)
-            && kills(calls, Life::Mutable, other, outside_dicts)
+            && kills(calls, Life::Mutable, other, spared)
         {
             return Ok(StoreAction::Emit);
         }

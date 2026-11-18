@@ -1,0 +1,7 @@
+x2-expect 1
+source 49a065f1c69477f0f683264b2203114d0c50941d5147d1539fd1250217d7511a
+exit 0
+exception -
+stdout 494
+(23988, ([('run', 49, [('context', False), ('count', 3000), ('i', 2999), ('total', 23988)]), ('outer', 23, [('value', 3)]), ('middle', 19, [('offset', 4), ('value', 3)]), ('deepest', 14, [('doubled', 8), ('scale', 2), ('value', 4)])], 'None'))
+(23988, ([('run', 47, [('context', True), ('count', 3000), ('i', 2999), ('total', 23988)]), ('outer', 23, [('value', 3)]), ('middle', 19, [('offset', 4), ('value', 3)]), ('deepest', 14, [('doubled', 8), ('scale', 2), ('value', 4)])], 'KeyError(2)'))

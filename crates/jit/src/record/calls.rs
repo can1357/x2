@@ -41,7 +41,7 @@ use super::consume::ConsumerKind;
 use super::{Abort, AboveResult, FreshKind, Insn, RecResult, Recorder, access, generic, iter};
 use crate::helpers::{self, ir_ok};
 use crate::ir::ops::{FPM_FLOOR, FPM_SQRT, FPM_TRUNC, conv_mode};
-use crate::ir::{Field, IrOp, IrRef, IrType};
+use crate::ir::{CallId, Field, IrOp, IrRef, IrType};
 
 /// A whitelisted builtin.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -543,6 +543,13 @@ pub(super) fn has_trace_body(callee: Value) -> bool {
     descr::native_def(callee).is_some_and(|def| def.trace.is_some())
 }
 
+/// Whether `callee` is a C API definition without a trace body, which a call site runs
+/// through [`helpers::TRACE_FOREIGN`] (`docs/design/jit-c-calls.md`).
+fn has_foreign_body(callee: Value) -> bool {
+    descr::native_def(callee)
+        .is_some_and(|def| def.trace.is_none() && helpers::foreign_body(def).is_some())
+}
+
 /// Whether the instruction being recorded may call the native definition `callee` through
 /// its trace body ([`trace_native`]): it has one, and the instruction is neither the first of
 /// a side trace nor one where that happened before. A side trace starts where its parent's
@@ -551,9 +558,12 @@ pub(super) fn has_trace_body(callee: Value) -> bool {
 /// trace's own start every time, so there it takes the interpreter's path, and so does every
 /// later recording of that instruction (`Recorder::refused_natives`).
 pub(super) fn may_trace_native(rec: &Recorder, callee: Value) -> bool {
-    if !has_trace_body(callee) {
-        return false;
-    }
+    has_trace_body(callee) && site_allows_native(rec)
+}
+
+/// The site half of [`may_trace_native`]: neither the first instruction of a side trace nor
+/// one where that happened before.
+fn site_allows_native(rec: &Recorder) -> bool {
     let site = rec.code.at(rec.pc).addr();
     if rec.side && rec.count <= 1 {
         rec.refused_natives.borrow_mut().insert(site);
@@ -569,11 +579,24 @@ pub(super) fn trace_native(
     names: IrRef,
     args: &[IrRef],
 ) -> RecResult<IrRef> {
+    native_window(rec, helpers::TRACE_NATIVE, callee, names, args)
+}
+
+/// Calls helper `id` ([`helpers::TRACE_NATIVE`] or [`helpers::TRACE_FOREIGN`]) with the
+/// callee, the keyword names and up to three arguments, exiting before the bytecode when it
+/// declines (`MISSING`).
+fn native_window(
+    rec: &mut Recorder,
+    id: CallId,
+    callee: IrRef,
+    names: IrRef,
+    args: &[IrRef],
+) -> RecResult<IrRef> {
     let missing = kval(rec, Value::MISSING)?;
     let mut window = [missing; 3];
     window[..args.len()].copy_from_slice(args);
     let [a0, a1, a2] = window;
-    let result = helpers::call(rec, helpers::TRACE_NATIVE, &[callee, names, a0, a1, a2])?;
+    let result = helpers::call(rec, id, &[callee, names, a0, a1, a2])?;
     rec.guard(IrOp::NE, result, missing)?;
     Ok(result)
 }
@@ -649,34 +672,99 @@ fn trace_call(
     slots: Range<usize>,
     names: Value,
 ) -> RecResult<bool> {
-    if slots.len() > 3
-        || !may_trace_native(rec, callee)
-        || trace_declines(rec, callee, &slots, names)
-    {
+    let id = if has_trace_body(callee) {
+        helpers::TRACE_NATIVE
+    } else if has_foreign_body(callee) {
+        helpers::TRACE_FOREIGN
+    } else {
+        return Ok(false);
+    };
+    if slots.len() > 3 || !site_allows_native(rec) || trace_declines(rec, callee, &slots, names) {
         return Ok(false);
     }
+    let direct = if id == helpers::TRACE_FOREIGN {
+        direct_site(rec, callee, &slots, names)
+    } else {
+        None
+    };
+    // A method descriptor's receiver is guarded through its object ref.
+    let receiver = match direct {
+        Some((_, Some(_))) => heap_ref(rec, slots.start)?,
+        _ => None,
+    };
+    let direct = direct.filter(|&(_, version)| version.is_none() || receiver.is_some());
+    let callee_value = callee;
     let callee = value_ref(rec, callee_slot)?;
-    let names = rec.constant(names)?;
     let mut args = [IrRef::NONE; 3];
     let count = slots.len();
     for (arg, slot) in args.iter_mut().zip(slots) {
         *arg = value_ref(rec, slot)?;
     }
-    let result = trace_native(rec, callee, names, &args[..count])?;
+    let result = if let Some((site, receiver_version)) = direct {
+        // The site's facts (definition, convention, arity, bound `self`) follow from the
+        // callee's identity; a method descriptor's receiver check from its type's version.
+        // The site is never freed (`ForeignDirect::site`), so the trace may keep its address.
+        guard_identity(rec, callee, callee_value)?;
+        if let (Some(version), Some(object)) = (receiver_version, receiver) {
+            guard_type_version(rec, object, version)?;
+        }
+        let site = access::kptr(rec, site)?;
+        native_window(rec, helpers::TRACE_CDIRECT, site, callee, &args[..count])?
+    } else {
+        let names = rec.constant(names)?;
+        native_window(rec, id, callee, names, &args[..count])?
+    };
     rec.set(insn.a, result);
+    if id == helpers::TRACE_FOREIGN {
+        // C code may have run Python that turned a profile or trace function or a monitoring
+        // tool on: the trace then leaves after the call (its result stored), so the
+        // interpreter reports the events of what follows.
+        rec.snap_after(insn.next)?;
+        let off = helpers::call(rec, helpers::TRACING_OFF, &[])?;
+        let one = ir_ok(rec.ir().ki64(1))?;
+        rec.guard(IrOp::EQ, off, one)?;
+    }
     Ok(true)
+}
+
+/// The direct call site of the C API definition `callee` called with the arguments in
+/// `slots` and no keywords ([`helpers::TRACE_CDIRECT`]), and for a method descriptor the
+/// version of its receiver's type, which the trace guards (the receiver fits the
+/// descriptor's owner now); `None` keeps [`helpers::TRACE_FOREIGN`].
+fn direct_site(
+    rec: &Recorder,
+    callee: Value,
+    slots: &Range<usize>,
+    names: Value,
+) -> Option<(usize, Option<u32>)> {
+    if Gc::<Tuple>::exact(names).is_some_and(|names| tuple::len(names) != 0) {
+        return None;
+    }
+    let direct = descr::foreign_direct()?;
+    let receiver_version = match descr::native_entry(callee)? {
+        NativeEntry::Bound { .. } => None,
+        NativeEntry::Unbound { owner, .. } => {
+            let receiver = rec.value(slots.start);
+            if receiver.kind() != Kind::Obj {
+                return None;
+            }
+            let ty = runtime(rec).type_of(receiver);
+            let version = ty.version.get();
+            if version == 0 || !descr::receiver_fits(ty, owner) {
+                return None;
+            }
+            Some(version)
+        }
+    };
+    let site = (direct.site)(runtime_mut(rec), callee, slots.len())?;
+    Some((site, receiver_version))
 }
 
 /// Whether the trace body of `callee` would decline the arguments in `slots` and the keyword
 /// names `names` as they are now, by the definition's probe (`objects::ProbeFn`; none: no).
 /// The receiver is found as the `trace_native` helper finds it. Such a call stays on `CALLG`
 /// instead of leaving the trace at every execution.
-fn trace_declines(
-    rec: &Recorder,
-    callee: Value,
-    slots: &Range<usize>,
-    names: Value,
-) -> bool {
+fn trace_declines(rec: &Recorder, callee: Value, slots: &Range<usize>, names: Value) -> bool {
     let Some(probe) = descr::native_def(callee).and_then(|def| def.probe) else {
         return false;
     };
@@ -1918,7 +2006,15 @@ fn call_leaf(
         // A `GET_ITER` of it right after makes the iterator without the range
         // (`iter::get_iter`).
         let count = u8::try_from(count).map_err(|_| Abort("too many arguments"))?;
-        rec.set_fresh(result, insn.a, FreshKind::Range { first, count });
+        rec.set_fresh(
+            result,
+            insn.a,
+            FreshKind::Range {
+                callee: callee_slot,
+                first,
+                count,
+            },
+        );
     }
     Ok(())
 }
@@ -2103,8 +2199,22 @@ const MAX_EXTREME_ITEMS: usize = 8;
 /// The kind of the items of the exact list or tuple `items` when `min(items)`/`max(items)`
 /// (`sum` false) or `sum(items)` (`sum` true) runs without Python in the `seq_fold` helper:
 /// every item an int, or for `min`/`max` every item a float (at least one item); `sum` of no
-/// items too (its kind `Int`).
+/// items too (its kind `Int`). `sum` of an exact `dict_values` view of an exact dict whose
+/// values are all ints too (the helper checks the view and its values at run time).
 fn fold_kind(items: Value, sum: bool) -> Option<Kind> {
+    if sum
+        && let Some(view) = Gc::<objects::instance::Instance>::downcast(items)
+        && view.ty().builtin.get() == Some(BuiltinType::DictValues)
+    {
+        let dict = Gc::<objects::dict::Dict>::exact(view.fields().get(0))?;
+        let mut cursor = 0;
+        while let Some((_, value)) = objects::dict::next_item(dict, &mut cursor) {
+            if !value.is_int() {
+                return None;
+            }
+        }
+        return Some(Kind::Int);
+    }
     let values: Vec<Value> = if let Some(list) = Gc::<objects::list::List>::exact(items) {
         (0..list::len(list))
             .map(|index| list::item_at(list, index))

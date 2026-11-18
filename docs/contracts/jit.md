@@ -445,13 +445,19 @@ below the spill area, decodes `(trace_id, exit)` from the stub (§7.4), calls
 Int `payload << 17`, Float with NaN canonicalisation, Bool, Ptr(kind)) into its slot relative
 to the loop BASE (the pinned BASE register at the exit); each inlined `FrameRecord`
 (outermost first) gets the four header words `frame::enter_py` writes; `th.depth` grows by
-the frames; the high-water mark covers `top`; `(th.pc, th.base)` = the snapshot pc in the
-innermost frame. Restoring runs no Python; it allocates only to materialise sunk objects
+the frames; the high-water mark covers `top`, which `asm::snap::exit_snapshots` raises to
+each inlined frame's top (`FrameRecord::top`: `base_slot + max(framesize, nargs)`, what a
+frame push covers: the interpreter then writes any register of the frame, gc.md "G1 and the
+high-water mark"); `(th.pc, th.base)` = the snapshot pc in the innermost frame. Restoring runs no Python; it allocates only to materialise sunk objects
 (`ExitSnapshot::sunk`, jit-ir.md §5.6: allocate all, rooted; replay the stores; barrier; then
 the entries at `Loc::Sunk(i)` get object `i`), and a failed allocation turns the exit into
 `EXIT_RAISE` with `MemoryError` pending at the resume point. A side trace's head materialises its parent exit's sunk
 objects the same way, first, through `x2_jit_unsink_handler` and `exit::x2_jit_unsink`
-(jit-ir.md §5.6), taking the parent exit when that fails. A fast exit block of a snapshot
+(jit-ir.md §5.6), taking the parent exit when that fails, unless the side trace inherits
+them (`IrBuf::inherits`, jit-ir.md §5.11, behind `ir::inherit::ENABLED`): then the head makes no
+unsink call and writes the inherit slots instead. A head that writes slots above the loop
+frame (an inlined frame's, the inherit slots) raises the high-water mark over them after its
+unsink call and before its stores (`ExitSnapshot::head_extent`). A fast exit block of a snapshot
 with sunk objects calls it too, before its write-barrier tests (the call may collect), and
 nothing after the call may take the slow path: the handler would materialise the sunk
 objects a second time and drop the first ones unused, which a finalizer shows (an
@@ -797,7 +803,12 @@ now; a loop that runs past 4056 passes during an import is traced.
   (`crates/cli/tests/jit_determinism.rs`). Nor does any decision read the collector's schedule:
   an exit taken only because a poll is pending (a fast exit block diverted to the handler with
   its hot count not run down, or a root loop's `POLL` at its header) restores, services the poll
-  and counts nowhere (no exit count, hot exit, retirement or modelled slow exit). After a `POLL`
+  and counts nowhere (no exit count, hot exit, retirement or modelled slow exit). A fast exit
+  block never diverts for a write barrier a collection armed: it calls the `barrier` helper
+  itself (saving the call-clobbered registers its snapshot names) before writing. Neither do
+  the slow exits of the Python the poll runs there (finalizers, callbacks, signal handlers,
+  other threads) count in the measured run around it (`Engine::service_poll`,
+  `serviced_exits`). After a `POLL`
   exit the run goes on as the same run: no `decline_once`; a measured run's `enter` enters the
   trace again itself, an unmeasured engine entry's next entry there is uncounted
   (`Engine::poll_resume`), and a fast entry gets its slot count back before the interpreter
@@ -1116,17 +1127,28 @@ arguments).
 - Its `RETURN` finishes the object as `retire` does (`gen.image_top = 0`, `gen.state =
   Finished`), leaves the body and goes on as `deliver` does: a `SEND`'s A gets the value and
   control is at its jump target; an `ITER_NEXT` is exhausted, A unwritten
-  (`Recorder::gen_return`). Not under a handler, and only for a body entered `Created` or of
-  code without handlers (its handled-exception entry is then empty).
-- `CALLG` and a `YIELD` under a handler end the recording; a raising helper in the body is a
+  (`Recorder::gen_return`). Not under a handler. The body's handled-exception entry is empty
+  there: a resumed body whose code has handlers guards it empty on entry (`FLOAD gen.exc` ==
+  `None`, `Recorder::guard_gen_exc_empty`; the recording ends for an object suspended inside
+  an `except` clause), and the body runs with the entry unlinked.
+- `CALLG` ends the recording. A `YIELD` under a handler (in a try body) is recorded when the
+  body's running frame holds no handled exception at recording (not inside an `except`
+  clause) and the body did not start before the recording (a side trace's seeded body): the
+  object is registered for finalization as `suspend` does (`gen.flags` guarded to have
+  `FINALIZER_REGISTERED`, else the `gen_register` helper). A raising helper in the body is a
   raise exit through a running snapshot without function frames (ADR 0117 slice 3). A Python call is
   inlined as a function frame above the body (ADR 0117): its snapshots are running snapshots
   (jit-ir.md §5.8), whose exits push the bodies as the running frames their consumers'
-  resumes push; links from such a callee (recursion, a callee with loops) and native reads of
-  a generator's state (`gi_running`, ...) end the recording, a raising helper in the callee is
-  recorded. Generators and coroutines are treated alike (an exact `generator` or `coroutine`,
-  its type guarded by the code's family); an async generator stepped by an `asend` awaitable
-  takes no calls.
+  resumes push. A call that needs a link (recursion, a callee with loops) from bodies an exit
+  can push ends the trace with its call or up-recursion link, which `compile` turns into the
+  last snapshot's exit when that snapshot has generator markers (the link tail writes function
+  frames only): the exit pushes the bodies and the callee's frame, the interpreter enters the
+  callee and its traces take over. Native reads of a generator's state (`gi_running`, ...)
+  end the recording, a raising helper in the callee is recorded. A `SEND` into an `athrow()`
+  /`aclose()` awaitable is the interpreter's step (`CALLG`) in the loop frame and ends the
+  recording in an inlined frame. Generators and coroutines are treated alike (an exact
+  `generator` or `coroutine`, its type guarded by the code's family); an async generator
+  stepped by an `asend` awaitable takes no calls.
 - **Fresh objects.** A `CALL` of an exact resumable function with exactly its plain
   positional parameters is `gen_new` (row 71) plus the arguments stored into the image and
   `OBAR` (`calls::new_generator`); a body the trace enters later reads them from the slot map
@@ -1391,7 +1413,8 @@ frame's plus the inline depth.
 | `super().m(...)` (`LOAD_SUPER_METHOD`) | as `LOAD_METHOD_FUNC` | `super` and the class by identity, the instance's type version; (function, instance) |
 | Python `__getitem__`/`__setitem__` (`GET_ITEM`/`SET_ITEM` on an instance whose type slot holds an exact function) | above the current frame (`push_above_frame`) | the instance's type version; result to A / dropped |
 | an operator whose first protocol step is a Python special method (`vm::dunder::operator_step`: binary, in-place, value-producing comparison) | the interpreter's `CONT_OPERATOR` frame above the current one | instance operands' type versions; `push_above_frame(.., AboveResult::Operator)`, whose `RETURN` guards a result other than `NotImplemented` |
-| leaf builtins (whitelist) | — | IR or a pure/raising helper behind an identity guard; `min(xs)`/`max(xs)` of an exact list or tuple of 1–8 ints or floats: its length guarded, each item loaded and unboxed, a `MIN`/`MAX` chain; longer ones and `sum(xs)` of ints: the `seq_fold` helper (row 83, `MISSING` for another item kind or an int sum past the immediate range, guarded); `set.add(x)`, `set.remove(x)` and `set.discard(x)` on an exact set: guarded first-slot mutation or helper ([jit-ir.md §3.6](jit-ir.md#36-inline-fast-paths-gate-14-round-2)); `bisect.bisect_left(a, x)` / `bisect_right(a, x)` of a float in an exact list or tuple whose probed items are floats at recording: the load-only `bisect_float` helper (row 112: sequence boxed, the float in an FP register, the side as an `i64`; `objects::float::bisect`), its `i64` result guarded `>= 0` (`-1`: another sequence or item kind, the interpreter decides) and narrowed to an int; as a `CALLL` it forwards nothing and kills nothing |
+| `ITER_NEXT_NATIVE` of an exact `map`/`filter` whose Python function the interpreter calls as a frame (`vm::dunder::iter_call`; narrow only) | the source's step (a leaf iterator inline, a dict/set iterator through `container_next`) and the function as the interpreter's `CONT_MAP`/`CONT_FILTER` frame | before the source moves: the iterator's exact type and no inline values, `map`'s one source, the function's identity and `FuncVersion`; `push_above_frame(.., AboveResult::IterCall)`; a filter's `RETURN` guards the truth of the result as recorded (`control::guard_result_truth`); exits inside the function list the loop's registers live at the `ITER_NEXT` and its A; links, `raise_through` and consumers refuse these frames (`InlineFrame::plain_return`) |
+| leaf builtins (whitelist) | — | IR or a pure/raising helper behind an identity guard; `min(xs)`/`max(xs)` of an exact list or tuple of 1–8 ints or floats: its length guarded, each item loaded and unboxed, a `MIN`/`MAX` chain; longer ones, `sum(xs)` of ints and `sum(d.values())` of an exact dict's int values: the `seq_fold` helper (row 83, `MISSING` for another item kind or an int sum past the immediate range, guarded); `set.add(x)`, `set.remove(x)` and `set.discard(x)` on an exact set: guarded first-slot mutation or helper ([jit-ir.md §3.6](jit-ir.md#36-inline-fast-paths-gate-14-round-2)); `bisect.bisect_left(a, x)` / `bisect_right(a, x)` of a float in an exact list or tuple whose probed items are floats at recording: the load-only `bisect_float` helper (row 112: sequence boxed, the float in an FP register, the side as an `i64`; `objects::float::bisect`), its `i64` result guarded `>= 0` (`-1`: another sequence or item kind, the interpreter decides) and narrowed to an int; as a `CALLL` it forwards nothing and kills nothing |
 | builtin container constructors (`enumerate`, `zip`, `reversed`, `list`, `tuple` over 1–2 exact list/tuple/str/dict; `str`, `int`, `float` of one exact int/float/str) | — | callee identity and argument kinds guarded; `new_builtin` helper, `ERRCHK` |
 | `isinstance(x, C)` / `isinstance(x, (C1, …))` with plain classes (metaclass `type`) | — | the class identity (or the tuple's length and items), x's kind or type version; the constant outcome, `True` or `False` |
 | an exception class (metaclass `type`, native `__new__`/`__init__`; ≤ 2 arguments) | — | callee identity and class version guarded; `new_builtin` helper, `ERRCHK` (works in inlined frames) |
@@ -1781,7 +1804,9 @@ return continuations.
 - **Tail** (as `tail_uprec`): room and recursion-limit guards from the new BASE, which exit
   through the final snapshot so the interpreter makes the call and raises `RecursionError` as
   usual. Then values and header words exactly as `exit::restore` writes them, `th.depth += d`,
-  the high-water mark, `BASE :=` the innermost frame, and a jump to `target`.
+  the high-water mark (over the snapshot's top and every linked frame's whole top,
+  `trace::frames_top`: the callee trace writes any slot of its frame without raising it),
+  `BASE :=` the innermost frame, and a jump to `target`.
 - **Callee side.** The callee trace runs with its frame in memory. Its exits resume in the
   interpreter in that frame, which later returns into the caller frame normally.
 

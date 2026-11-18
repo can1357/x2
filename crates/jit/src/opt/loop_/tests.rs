@@ -388,11 +388,8 @@ fn a_watched_guard_must_be_loop_invariant() {
         "snap 3 ins 0010",
         "0010 > nil GT 0008 K004\nsnap 3 ins 0011",
     );
-    let guards = |buf: &IrBuf| -> Vec<_> {
-        buf.inst_refs()
-            .filter(|&r| buf.op(r) == IrOp::GT)
-            .collect()
-    };
+    let guards =
+        |buf: &IrBuf| -> Vec<_> { buf.inst_refs().filter(|&r| buf.op(r) == IrOp::GT).collect() };
     let plain = load(&text);
     let [varying, invariant] = guards(&plain)[..] else {
         panic!("two GT guards\n{text}");
@@ -406,7 +403,10 @@ fn a_watched_guard_must_be_loop_invariant() {
     assert_eq!(dump(&buf), dump(&plain));
     // `n > 1` stays in the pre-roll.
     let mut buf = load(&text);
-    assert_eq!(optimize_watching(&mut buf, &mut Opt::new(), &[invariant]), Ok(()));
+    assert_eq!(
+        optimize_watching(&mut buf, &mut Opt::new(), &[invariant]),
+        Ok(())
+    );
     let out = dump(&buf);
     let body = &out[out.find("LOOP").expect("LOOP")..];
     // (The loop test's copy is canonicalised to `LT i n`.)
@@ -1065,7 +1065,11 @@ fn forwarded_loads_over_the_cap_are_loaded_again() {
 /// `swap` `cell.a, cell.b = cell.b, cell.a`, optimised for a backend with no float register
 /// to carry a value in.
 fn float_cells_looped(swap: bool) -> IrBuf {
-    let (first, second) = if swap { ("0006", "0003") } else { ("0004", "0007") };
+    let (first, second) = if swap {
+        ("0006", "0003")
+    } else {
+        ("0004", "0007")
+    };
     let text = trace(
         "k K004 obj KOBJ 0x5000
 k K006 flt KFLT 0x3ff0000000000000
@@ -1150,7 +1154,12 @@ fn capped_loops_exit_like_the_plain_trace() {
                 Outcome::Exit(exit) => Some(exit.pc),
                 Outcome::Limit { .. } => None,
             };
-            assert_eq!(pc, left, "n {n} a {a} b {b} cap {gpr}\n{}", dump(&optimised));
+            assert_eq!(
+                pc,
+                left,
+                "n {n} a {a} b {b} cap {gpr}\n{}",
+                dump(&optimised)
+            );
             for index in [0, 1] {
                 assert_eq!(
                     got.words.get(&cell(index)),

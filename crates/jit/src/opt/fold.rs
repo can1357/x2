@@ -192,6 +192,10 @@ fold_rules! {
     (EQ | NE, BOX, KVAL) => eq_box_k;
     (LT | GE | LE | GT | ULT | UGE | ULE | UGT | EQ | NE, CONV, CONV) => cmp_conv;
 
+    // ── zero tests of a clamp or an exclusive or (one-character str compares) ──────────
+    (EQ | NE, MIN, any) => eq_min_zero;
+    (EQ | NE, BXOR, any) => eq_bxor_zero;
+
     // ── algebraic simplification with a constant operand ───────────────────────────
     (ADDOV | SUBOV, any, KINT) => simplify_addsub_k;
     (ADD | SUB, any, KINT) => simplify_addsub_k;
@@ -990,6 +994,36 @@ fn eq_box_k(cx: &mut Fold<'_>) -> Fx {
     }
 }
 
+/// Whether `r` is the integer constant 0 (`int` or a raw integer type).
+fn int_zero(cx: &Fold<'_>, r: IrRef) -> bool {
+    let t = cx.ty_of(r);
+    (t == IrType::INT || t.is_raw_int()) && cx.raw(r) == Some(0)
+}
+
+/// `MIN(v, c) == 0` for a constant `c >= 1` is `v == 0` (`NE` alike): below 0 the minimum is
+/// `v`, from 1 on at least 1. A char of the Latin-1 table compared with a one-character
+/// constant in a loop body is `MIN(unit ^ point, 1) != 0` (`record::access`).
+fn eq_min_zero(cx: &mut Fold<'_>) -> Fx {
+    if cx.is_phi(cx.a()) || !int_zero(cx, cx.b()) {
+        return Fx::Next;
+    }
+    let min = cx.left();
+    let at_least_one = cx.raw(min.ref2()).is_some_and(|c| c.cast_signed() >= 1);
+    if !at_least_one {
+        return Fx::Next;
+    }
+    cx.set(cx.op(), min.op1, cx.ins.op2)
+}
+
+/// `a ^ b == 0` is `a == b` (`NE` alike).
+fn eq_bxor_zero(cx: &mut Fold<'_>) -> Fx {
+    if cx.is_phi(cx.a()) || !int_zero(cx, cx.b()) {
+        return Fx::Next;
+    }
+    let x = cx.left();
+    cx.set(cx.op(), x.op1, x.op2)
+}
+
 /// A float compare of two ints converted to float is the int compare (the conversions are
 /// exact and never NaN).
 fn cmp_conv(cx: &mut Fold<'_>) -> Fx {
@@ -1193,6 +1227,14 @@ fn simplify_bit_k(cx: &mut Fold<'_>) -> Fx {
     let ones = all_ones(t);
     match cx.op() {
         IrOp::BAND if k == 0 => cx.konst(t, 0),
+        // The width and prefix bits of a one-character str of the Latin-1 table are 0 (a
+        // one-byte compact str; only its ASCII and interned bits vary).
+        IrOp::BAND
+            if k & !u64::from(6 | objects::string::Str::PREFIX_FLAG) == 0
+                && table_char_state(cx.buf, cx.a()) =>
+        {
+            cx.konst(t, 0)
+        }
         IrOp::BAND | IrOp::BOR | IrOp::BXOR
             if (k == ones && cx.op() == IrOp::BAND) || (k == 0 && cx.op() != IrOp::BAND) =>
         {
@@ -1204,6 +1246,17 @@ fn simplify_bit_k(cx: &mut Fold<'_>) -> Fx {
         }
         _ => Fx::Next,
     }
+}
+
+/// Whether `r` is `CONV u32.i64 (FLOAD c str.state)` of a Latin-1 table str `c`.
+fn table_char_state(buf: &IrBuf, r: IrRef) -> bool {
+    if r.is_const() || r < IrRef::FIRST || buf.op(r) != IrOp::CONV {
+        return false;
+    }
+    let load = buf.ins(buf.ins(r).ref1());
+    load.op() == IrOp::FLOAD
+        && load.op2 == crate::ir::Field::StrState as u16
+        && crate::opt::mem::table_char(buf, load.ref1()).is_some()
 }
 
 /// Raw shifts by a constant: a count of 0 (mod 64) is the identity, larger counts are masked.

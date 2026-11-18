@@ -1447,6 +1447,65 @@ fn linked_calls() {
     }
 }
 
+/// `pick` is inlined into `exiting`'s loop trace, and its guard on `o % 50` exits inside it:
+/// the exit writes `pick`'s frame, where the interpreter then builds the list in registers
+/// above the slots live at the exit.
+const FRAME_TOPS: &str = "\
+def pick(o):
+    if o % 50 == 49:
+        return len([o, o, o, o])
+    return 1
+
+def exiting(n):
+    total = 0
+    for i in range(n):
+        total += pick(i)
+    return total
+";
+
+#[test]
+fn exits_that_write_inlined_frames_raise_the_mark_to_their_tops() {
+    deep(frame_tops);
+}
+
+/// The body of [`exits_that_write_inlined_frames_raise_the_mark_to_their_tops`]: an exit
+/// raises the high-water mark to its snapshot's `top`, which must cover every frame it writes
+/// up to the frame's top, as a frame push does, since the code running in it writes any of
+/// its slots without raising the mark. Covering only the slots live at the exit pc let the
+/// callee leave heap values above the mark, which no collection clears and a later frame
+/// reports as stale temporaries (deltablue under `--gc-verify`, Nov 18).
+fn frame_tops() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::with_builtins(recording_config(driver), FRAME_TOPS);
+        assert_eq!(
+            fixture.call("exiting", 300),
+            300 + 6 * 3,
+            "exiting on {driver:?}"
+        );
+        let engine = fixture.engine();
+        let mut frames = 0;
+        for id in 1..=256 {
+            let Some(trace) = engine.trace(id) else {
+                continue;
+            };
+            for (exit, snapshot) in trace.snapshots.iter().enumerate() {
+                for frame in &snapshot.frames {
+                    frames += 1;
+                    assert!(
+                        snapshot.top >= frame.top(),
+                        "trace {id} exit {exit}: top {} below the top {} of the frame at slot {} \
+                         on {driver:?}",
+                        snapshot.top,
+                        frame.top(),
+                        frame.base_slot
+                    );
+                }
+            }
+        }
+        assert!(frames > 0, "no exit writes an inlined frame on {driver:?}");
+    }
+}
+
 /// Loops reading a global and an instance attribute through dicts whose keys change between
 /// iterations (a key added then removed, the read key deleted and re-added at a new entry
 /// position): the keys-version guards must fail, so every iteration reads the live value.
@@ -1928,10 +1987,7 @@ fn recursion_shapes() {
     let unrolled = stitches.iter().any(|trace| {
         trace.snapshots.iter().enumerate().any(|(exit, snapshot)| {
             trace.tail.get() != u32::try_from(exit).ok()
-                && snapshot
-                    .frames
-                    .iter()
-                    .any(|frame| frame.function == method)
+                && snapshot.frames.iter().any(|frame| frame.function == method)
         })
     });
     assert!(unrolled, "a continuation trace inlines the recursion");

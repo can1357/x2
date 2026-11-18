@@ -1,0 +1,8 @@
+x2-expect 1
+source 8320c5dd15c3072b80f9bdb418de015dfc9f2c5bfd4655d8fb54c45b16604ee0
+exit 0
+exception -
+stdout 103
+(720000, [None, 'NoneType', 'ValueError', 'int'])
+(180000, ['KeyError', 'ValueError', 'int'])
+KeyError

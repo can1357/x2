@@ -129,6 +129,24 @@ trace the objects stay `Suspended`/`Created` and off the stack; after a running 
    interpreter needed nothing new). Tests: `t4/generators/gen_raise_escapes.py`,
    `gen_raise_handlers.py`, `t4/async/coro_raise_body.py`; 1,000 jitfuzz programs on
    w33-linux (seed 51173, 10 modes): no finding.
+4. Links from inside generator bodies (Nov 18, in w54-linux / x2-w40). A call that needs a
+   link (recursion, a callee with loops of its own) above bodies an exit can push
+   (`Recorder::calls_run_at_exits`: bodies, then function frames only) ends the trace with
+   its call or up-recursion link as before; `compile` gives such a link no tail when the last
+   snapshot has generator markers (`gen_tail`): the trace leaves through that snapshot, whose
+   running exit pushes the bodies and the callee's frame, and the interpreter enters the
+   callee, whose own traces take over. (A tail that pushes the generator frames itself is not
+   built: the backends' link tails write function frames only.) Tests:
+   `t4/generators/gen_body_links.py`, `gen_body_link_raise.py`.
+5. Handled exceptions of inlined bodies (Nov 18, same builds). A resumed body whose code has
+   handlers guards its object's handled-exception entry empty on entry (`FLOAD gen.exc`, field
+   64); the recording ends for an object suspended inside an `except` clause. Its `RETURN`
+   is then recorded under the same rule as a fresh body's, and a `YIELD` in a try body (not
+   in an `except` clause: the running frame's entry is empty at recording; not in a body a
+   side trace seeded) is recorded with `suspend`'s finalizer registration (`gen.flags`
+   guarded, else `gen_register`). Tests: `t4/generators/gen_return_handlers.py`,
+   `gen_yield_try.py`, `t6/asyncio_native/task_step_return.py`. Effect (M insns, JIT, w50 →
+   w54-linux): Queue put/get 751 → 649, Queue 758 → 711, TaskGroup 1061 → 1014.
 
 Every slice is accepted only after 1,000 `jitfuzz` programs on a rolling build show no new
 finding, besides the corpus in the four JIT modes: slice 2 first shipped pushing a generator

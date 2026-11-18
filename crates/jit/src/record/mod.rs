@@ -38,6 +38,7 @@ mod coro;
 mod divisor;
 mod format_length;
 mod generic;
+mod inherit;
 pub(crate) mod iter;
 mod join;
 mod set_probe;
@@ -311,6 +312,19 @@ const INIT_SAVED_SLOTS: usize = 2;
 /// Saved words a `CONT_CONTEXT` frame keeps below its header (the previous context).
 const CONTEXT_SAVED_SLOTS: usize = 1;
 
+/// Saved words a `CONT_FILTER` frame keeps below its header (the item the predicate tests).
+const FILTER_SAVED_SLOTS: usize = 1;
+
+/// The `map`/`filter` step an inlined frame's function runs for (`vm::dunder::iter_call`):
+/// the interpreter's `CONT_MAP` or `CONT_FILTER` frame above the loop's `ITER_NEXT`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IterCallKind {
+    /// `map(f, it)`: the result is the loop's item.
+    Map,
+    /// `filter(f, it)`: the item (the frame's saved word) when the result is true, else the
+    /// `ITER_NEXT` again.
+    Filter,
+}
 /// Generators a recording tells apart from the ones it resumes later
 /// (`Recorder::push_gen_frame`): each pair costs a guard.
 const RESUMED_MAX: usize = 4;
@@ -383,6 +397,16 @@ pub enum AboveResult {
         dst: usize,
         /// The context current before the call (`CONTEXT_ENTER`'s result).
         previous: IrRef,
+    },
+    /// The Python function of a `map`/`filter` step (`vm::dunder::start_iter_call`): a
+    /// `CONT_MAP` or `CONT_FILTER` frame on the item (the args), the filter's keeping the item
+    /// in its saved word; its `RETURN` makes the loop's item (to `dst`) and takes the back
+    /// edge, or (a false predicate) runs the `ITER_NEXT` again.
+    IterCall {
+        /// The `ITER_NEXT`'s A.
+        dst: usize,
+        /// Which step.
+        kind: IterCallKind,
     },
 }
 
@@ -470,6 +494,9 @@ struct InlineFrame {
     /// its consumer's `CALL_EX` of `Context.run(step)`; its `YIELD` and `RETURN` end the step
     /// (`TASK_STEP_FINISH`) with the context the consumer keeps in its saved register.
     task: bool,
+    /// The function of a `map`/`filter` step: a `CONT_MAP`/`CONT_FILTER` frame called by the
+    /// caller's `ITER_NEXT` (narrow: its X word at `ret_pc - 1`).
+    iter_call: Option<IterCallKind>,
 }
 
 impl InlineFrame {
@@ -484,6 +511,11 @@ impl InlineFrame {
             flags | FRAME_CONT
         } else if self.context {
             vm::frame::CONT_CONTEXT | FRAME_CONT
+        } else if let Some(kind) = self.iter_call {
+            match kind {
+                IterCallKind::Map => vm::frame::CONT_MAP | FRAME_CONT,
+                IterCallKind::Filter => vm::frame::CONT_FILTER | FRAME_CONT,
+            }
         } else {
             0
         }
@@ -497,9 +529,17 @@ impl InlineFrame {
             INIT_SAVED_SLOTS
         } else if self.context {
             CONTEXT_SAVED_SLOTS
+        } else if matches!(self.iter_call, Some(IterCallKind::Filter)) {
+            FILTER_SAVED_SLOTS
         } else {
             0
         }
+    }
+
+    /// True for a frame whose return or unwinding the interpreter continues as a plain call's
+    /// (no `Context.run` exit, no `map`/`filter` step): one a call link's tail may write.
+    const fn plain_return(&self) -> bool {
+        !self.context && self.iter_call.is_none()
     }
 }
 
@@ -901,7 +941,15 @@ impl Recorder {
             snap_pc = exit_pc;
             recorder.pc = exit_pc;
         }
+        // The parent exit's sunk objects, replayed (jit-ir.md §5.11).
+        let inherited = match start.parent {
+            Some(parent) => recorder.inherit(vm, parent)?,
+            None => None,
+        };
         recorder.take_snapshot(snap_pc, 0)?;
+        if let Some(inherited) = &inherited {
+            recorder.inherited(inherited, snap_pc)?;
+        }
         if fed {
             // Entered only while a native consumer feeds the generator.
             iter::guard_fed(&mut recorder)?;
@@ -956,9 +1004,17 @@ impl Recorder {
             let discard = frame.flags == vm::frame::CONT_DISCARD | FRAME_CONT;
             // Any other continuation frame of the recorder's is an operator's (`CONT_OPERATOR`).
             let context = frame.flags == vm::frame::CONT_CONTEXT | FRAME_CONT;
-            let operator = (frame.flags & FRAME_CONT != 0 && !init && !discard && !context)
-                .then_some(frame.flags & !FRAME_CONT);
-            if frame.flags != 0 && !init && !discard && operator.is_none() {
+            let iter_call = if frame.flags == vm::frame::CONT_MAP | FRAME_CONT {
+                Some(IterCallKind::Map)
+            } else if frame.flags == vm::frame::CONT_FILTER | FRAME_CONT {
+                Some(IterCallKind::Filter)
+            } else {
+                None
+            };
+            let other = frame.flags & FRAME_CONT != 0 && !context && iter_call.is_none();
+            let operator = (other && !init && !discard).then_some(frame.flags & !FRAME_CONT);
+            let known = init || discard || operator.is_some() || iter_call.is_some();
+            if frame.flags != 0 && !known {
                 return Err(Abort("side trace in a continuation frame"));
             }
             let callee =
@@ -986,6 +1042,13 @@ impl Recorder {
             } else {
                 None
             };
+            if iter_call == Some(IterCallKind::Filter) {
+                // The filter's item, its saved word (the exit restored it).
+                let saved = base_slot
+                    .checked_sub(FRAME_HEADER_SLOTS + FILTER_SAVED_SLOTS + self.baseslot)
+                    .ok_or(Abort("side trace in a continuation frame"))?;
+                self.get_val(saved)?;
+            }
             // SAFETY: the slow restore built every inlined frame of the exit in the value
             // stack at the loop BASE plus its base slot.
             let base = unsafe { self.frame_base.add(base_slot) };
@@ -1010,6 +1073,7 @@ impl Recorder {
                 asend: None,
                 context: false,
                 task: false,
+                iter_call,
             });
             self.code = code;
             self.baseslot = base_slot;
@@ -1153,6 +1217,11 @@ impl Recorder {
             // The object's own function (a closure of the code, not the one seen here): the
             // body's globals and free variables are read through it.
             let function = self.emit(IrOp::FLOAD, IrType::FUNC, g.0, Field::GenFunc as u16)?;
+            // The parent inlined this body with its handled-exception entry empty
+            // ([`Self::guard_gen_exc_empty`]) and never fills it.
+            if !object.exc().value().is_none() {
+                return Err(moved);
+            }
             self.frames.push(InlineFrame {
                 base_slot,
                 function,
@@ -1175,6 +1244,7 @@ impl Recorder {
                 asend: None,
                 context: false,
                 task: false,
+                iter_call: None,
             });
             // The parent's exit raised the image top only to the extent at this body's
             // suspension: every slot from there up is dead and gets `None` (as
@@ -1314,8 +1384,13 @@ impl Recorder {
         ) {
             self.stored = true;
         }
-        if matches!(op, IrOp::CALLG | IrOp::CALLS) && !self.dependencies.is_empty() {
-            // Code the call runs may change what the trace depends on.
+        let keeps = op == IrOp::CALLS
+            && crate::helpers::table()
+                .get(usize::from(op2))
+                .is_some_and(|info| info.effects.keeps_versions());
+        if matches!(op, IrOp::CALLG | IrOp::CALLS) && !keeps && !self.dependencies.is_empty() {
+            // Code the call runs may change what the trace depends on (not a helper that
+            // stores only into sets or an iterator's state).
             self.deps_stale = true;
         }
         match full(self.opt.emit(&mut self.ir, op, t, op1, op2))? {
@@ -1390,10 +1465,14 @@ impl Recorder {
         // the instruction the ref still is counts.)
         let address = |r: IrRef| {
             let now = self.ir.ins(r);
-            self.objects.iter().rev().find_map(|&(object, ins, address)| {
-                (object == r && (ins.o, ins.t, ins.op1, ins.op2) == (now.o, now.t, now.op1, now.op2))
-                    .then_some(address)
-            })
+            self.objects
+                .iter()
+                .rev()
+                .find_map(|&(object, ins, address)| {
+                    (object == r
+                        && (ins.o, ins.t, ins.op1, ins.op2) == (now.o, now.t, now.op1, now.op2))
+                        .then_some(address)
+                })
         };
         let differ = pairs
             .iter()
@@ -1682,7 +1761,11 @@ impl Recorder {
         let Some(insn) = self.insn else {
             return false;
         };
-        let shape = match self.frames.iter().position(|frame| frame.generator.is_some()) {
+        let shape = match self
+            .frames
+            .iter()
+            .position(|frame| frame.generator.is_some())
+        {
             None => self.frames.is_empty() || insn.op == Op::CALL_EX,
             Some(first) => {
                 self.frames[first..]
@@ -1694,10 +1777,7 @@ impl Recorder {
         self.consumer.is_none()
             && self.frames.len() < MAX_INLINE_DEPTH
             && shape
-            && matches!(
-                insn.op,
-                Op::ITER_NEXT | Op::SEND | Op::CALL | Op::CALL_EX
-            )
+            && matches!(insn.op, Op::ITER_NEXT | Op::SEND | Op::CALL | Op::CALL_EX)
     }
 
     /// Marks the generator body just pushed ([`Self::push_gen_frame`]) as an asyncio task
@@ -1720,10 +1800,8 @@ impl Recorder {
         kind: i64,
     ) -> RecResult<()> {
         let insn = decode(self.code, call).ok_or(Abort("undecodable instruction"))?;
-        let previous = self.get_val(vm::generator::task_saved_slot(
-            insn.b,
-            usize::from(ret_dst),
-        ))?;
+        let previous =
+            self.get_val(vm::generator::task_saved_slot(insn.b, usize::from(ret_dst)))?;
         let previous = self.boxed(previous)?;
         let kind = self.ki64(kind)?;
         crate::helpers::call(
@@ -1802,6 +1880,9 @@ impl Recorder {
         let loaded = self.emit(IrOp::FLOAD, IrType::U32, g.0, Field::GenSendSlot as u16)?;
         let expected = full(self.ir.k32(IrType::U32, send))?;
         self.guard(IrOp::EQ, loaded, expected)?;
+        if object.state() != GenState::Created {
+            self.guard_gen_exc_empty(g, object, code)?;
+        }
         let live = live_of(code)?;
         let ret_dst = u16::try_from(insn.a).map_err(|_| Abort("slot out of range"))?;
         // The body's slots get slot-map indices above the loop frame's; they stand for image
@@ -1838,6 +1919,7 @@ impl Recorder {
             asend: None,
             context: false,
             task: false,
+            iter_call: None,
         });
         self.code = code;
         self.baseslot = base_slot;
@@ -1899,6 +1981,24 @@ impl Recorder {
         Ok(())
     }
 
+    /// Guards the handled-exception entry of the resumed generator `g` (`object`, running
+    /// `code`) empty. An inlined body runs with its own entry unlinked (an `EXC_ENTER` in it
+    /// changes the resumer's top entry, its `EXC_LEAVE` restores it), so the entry must hold
+    /// nothing: the object was not suspended inside an `except` clause. Its `RETURN` then
+    /// leaves the entry as `retire` does, and exits link an empty entry. Code without
+    /// handlers never fills the entry.
+    fn guard_gen_exc_empty(&mut self, g: IrRef, object: AnyGen, code: Gc<Code>) -> RecResult<()> {
+        if code.exceptions().is_empty() {
+            return Ok(());
+        }
+        if !object.exc().value().is_none() {
+            return Err(Abort("generator suspended in an except clause"));
+        }
+        let entry = self.emit(IrOp::FLOAD, IrType::VAL, g.0, Field::GenExc as u16)?;
+        let none = self.kval(Value::NONE)?;
+        self.guard(IrOp::EQ, entry, none)
+    }
+
     /// `YIELD` in an inlined generator body: the object is suspended as `suspend` leaves it
     /// (`access::gen_suspend`: the image slots live at the `YIELD`, the resume and yield pcs,
     /// the image top, the state, the barrier), the body's frame is left and the item goes to
@@ -1921,9 +2021,29 @@ impl Recorder {
         } else {
             insn.next
         };
-        if self.code.handler_at(insn.pc).is_some() {
-            // `suspend` registers the object for finalization there.
-            return Err(Abort("yield under a handler"));
+        // Under a handler `suspend` registers the object for finalization (its cleanup runs
+        // when it dies). Only in a try body, outside every `except` clause: the trace never
+        // saves the body's handled exception, which its running frame holds while recording
+        // (a resumed body starts with it guarded empty, a fresh one empty, and the recorded
+        // path decides the rest; a body a side trace starts in began before the recording).
+        let protected = self.code.handler_at(insn.pc).is_some();
+        if protected {
+            let seeded = self.frames.last().is_some_and(|frame| frame.seeded);
+            let in_clause = AnyGen::downcast(self.value(0))
+                .is_none_or(|object| !object.exc().value().is_none());
+            if seeded || in_clause {
+                return Err(Abort("yield under a handler"));
+            }
+            if registered && asend.is_none() {
+                // Registered once: the flag stays set while the object lives.
+                let flags = self.emit(IrOp::FLOAD, IrType::U32, g.0, Field::GenFlags as u16)?;
+                let mask = full(
+                    self.ir
+                        .k32(IrType::U32, vm::generator::FINALIZER_REGISTERED),
+                )?;
+                let set = self.emit(IrOp::BAND, IrType::U32, flags.0, mask.0)?;
+                self.guard(IrOp::EQ, set, mask)?;
+            }
         }
         let item = self.get_val(insn.a)?;
         // An int, float, bool or `None` holds no reference: keeping it in the image is
@@ -1987,6 +2107,11 @@ impl Recorder {
         // (a collection there frees the consumer's slots by liveness at that pc).
         self.pc = frame.ret_pc;
         self.needsnap = true;
+        if protected && !registered && asend.is_none() {
+            // (The helper registers an object only once.)
+            let object = self.boxed(g)?;
+            crate::helpers::call(self, crate::helpers::GEN_REGISTER, &[object])?;
+        }
         if frame.task {
             return self.finish_task_step(frame.ret_pc, frame.ret_dst, item, 0);
         }
@@ -2003,8 +2128,9 @@ impl Recorder {
     /// on as `deliver` makes it: a `SEND` gets the value in A (control at its jump target), an
     /// `ITER_NEXT` is exhausted (control past it, A unwritten).
     ///
-    /// The object's handled-exception entry is empty there: the body started fresh or its code
-    /// has no handlers, and the `RETURN` is outside a handler (else the recording ends).
+    /// The object's handled-exception entry is empty there: the body started fresh, its code
+    /// has no handlers, or [`Self::push_gen_frame`] guarded the entry empty; and the `RETURN`
+    /// is outside a handler (else the recording ends).
     fn gen_return(&mut self, insn: &Insn) -> RecResult<()> {
         let frame = self
             .frames
@@ -2015,9 +2141,7 @@ impl Recorder {
             .ok_or(Abort("return outside a generator body"))?;
         // An async generator's return raises `StopAsyncIteration` in its consumer.
         let asend = frame.asend;
-        if self.code.handler_at(insn.pc).is_some()
-            || !(frame.created || self.code.exceptions().is_empty())
-        {
+        if self.code.handler_at(insn.pc).is_some() {
             return Err(Abort("generator returned under a handler"));
         }
         let resumer =
@@ -2211,18 +2335,25 @@ impl Recorder {
         // So does a callee with a loop of its own: inlining it would end at its loop (a
         // stitch), while its entry trace already leads into the loop's trace.
         let has_loops = !callee.code().loops().is_empty();
-        if below_generators && (refused || active > 0 || has_loops) {
-            // A link's tail writes function frames only, not the generator frames below.
+        if below_generators && (refused || active > 0 || has_loops) && !self.calls_run_at_exits() {
+            // A link inside generator bodies leaves through its last snapshot, whose exit
+            // pushes the bodies as running frames (`compile`): only bodies an exit can push.
             return Err(Abort("call link in a generator body"));
         }
         let context = match binding {
             Binding::Above(_, AboveResult::Context { previous, .. }) => Some(previous),
             _ => None,
         };
-        if (context.is_some() || self.frames.iter().any(|frame| frame.context))
-            && (refused || active > 0 || has_loops)
-        {
-            // A link's tail writes plain frame markers, not a `CONT_CONTEXT` frame.
+        let iter_call = match binding {
+            Binding::Above(_, AboveResult::IterCall { kind, .. }) => Some(kind),
+            _ => None,
+        };
+        let plain = context.is_none()
+            && iter_call.is_none()
+            && self.frames.iter().all(InlineFrame::plain_return);
+        if !plain && (refused || active > 0 || has_loops) {
+            // A link's tail writes plain frame markers, not a `CONT_CONTEXT`, `CONT_MAP` or
+            // `CONT_FILTER` frame.
             return Err(Abort("call link in a context frame"));
         }
         let link_call = if refused || active >= UPREC_DEPTH || has_loops {
@@ -2248,7 +2379,8 @@ impl Recorder {
                 _,
                 AboveResult::Write(slot)
                 | AboveResult::Operator { dst: slot, .. }
-                | AboveResult::Context { dst: slot, .. },
+                | AboveResult::Context { dst: slot, .. }
+                | AboveResult::IterCall { dst: slot, .. },
             ) => slot,
         };
         let operator = match binding {
@@ -2273,6 +2405,8 @@ impl Recorder {
                     INIT_SAVED_SLOTS
                 } else if context.is_some() {
                     CONTEXT_SAVED_SLOTS
+                } else if iter_call == Some(IterCallKind::Filter) {
+                    FILTER_SAVED_SLOTS
                 } else {
                     0
                 };
@@ -2308,6 +2442,7 @@ impl Recorder {
             asend: None,
             context: context.is_some(),
             task: false,
+            iter_call,
         });
         self.code = code;
         self.baseslot = base_slot;
@@ -2332,6 +2467,10 @@ impl Recorder {
                 base_slot - FRAME_HEADER_SLOTS - CONTEXT_SAVED_SLOTS,
                 previous,
             );
+        }
+        if let (Some(IterCallKind::Filter), Binding::Above(&[item], _)) = (iter_call, binding) {
+            // The item the predicate tests, kept below the header for the continuation.
+            self.put(base_slot - FRAME_HEADER_SLOTS - FILTER_SAVED_SLOTS, item);
         }
         let extent = base_slot + code.framesize() + FRAME_HEADER_SLOTS;
         self.max_top = self.max_top.max(u32::try_from(extent).unwrap_or(u32::MAX));
@@ -2589,6 +2728,24 @@ impl Recorder {
             .all(|frame| frame.generator.is_some_and(|g| g != IrRef::NONE) && frame.asend.is_none())
     }
 
+    /// True when the inlined frames are generator bodies an exit can push as running frames
+    /// ([`Self::bodies_run_at_exits`]), then only function frames called from the innermost
+    /// one: the running layout of an exit inside a call made in a body (ADR 0117).
+    fn calls_run_at_exits(&self) -> bool {
+        let bodies = self
+            .frames
+            .iter()
+            .take_while(|frame| frame.generator.is_some())
+            .count();
+        bodies > 0
+            && self.frames[..bodies]
+                .iter()
+                .all(|frame| frame.generator != Some(IrRef::NONE) && frame.asend.is_none())
+            && self.frames[bodies..]
+                .iter()
+                .all(|frame| frame.generator.is_none())
+    }
+
     /// What [`Self::take_snapshot`] records at `pc`, but its flags.
     fn snapshot_parts(&self, pc: u32) -> RecResult<SnapParts> {
         self.snapshot_layout(pc, false)
@@ -2604,6 +2761,17 @@ impl Recorder {
             let callee = self.frames.get(level);
             let saved = callee.map_or(0, InlineFrame::saved_slots);
             let (live, base, at, end, ret_dst) = match callee {
+                // A `map`/`filter` step's caller goes on in the loop body, at its `ITER_NEXT`
+                // or after the loop: the registers live at the `ITER_NEXT` (narrow, two
+                // words), its A included (not written when the loop ends or the item is
+                // rejected).
+                Some(callee) if callee.iter_call.is_some() => (
+                    &callee.caller_live,
+                    callee.caller_baseslot,
+                    callee.ret_pc.saturating_sub(2),
+                    callee.base_slot.saturating_sub(FRAME_HEADER_SLOTS + saved),
+                    None,
+                ),
                 Some(callee) => (
                     &callee.caller_live,
                     callee.caller_baseslot,
@@ -2667,13 +2835,22 @@ impl Recorder {
                 }
             }
             let row = live.index_of(at);
-            for slot in base..end.min(self.slots.len()) {
+            // A generator body's image is listed up to its top, the call window of a function
+            // frame inlined above it included (ADR 0117: the exit raises the image top, and
+            // the collector traces every image slot below it; the pushes copy the image over
+            // the window, whose header and arguments the stack entries then write).
+            let stop = if image {
+                base + image_top as usize
+            } else {
+                end
+            };
+            for slot in base..stop.min(self.slots.len()) {
                 let r = self.slots[slot];
                 // (Only the loop frame's slots stay in memory: an inlined frame's, a seeded
                 // one's included, are listed whenever the map has them.)
                 if r == IrRef::NONE_OPERAND
                     || (level == 0 && self.unmodified(slot, r))
-                    || ret_dst == Some(slot - base)
+                    || (!image && ret_dst == Some(slot - base))
                 {
                     continue;
                 }
@@ -2687,8 +2864,7 @@ impl Recorder {
                     }
                     continue;
                 }
-                if !row.is_none_or(|row| live.contains(row, relative)) && task_saved != Some(slot)
-                {
+                if !row.is_none_or(|row| live.contains(row, relative)) && task_saved != Some(slot) {
                     continue;
                 }
                 entries.push(SnapEntry::new(slot as u32, r, 0));
@@ -2905,7 +3081,7 @@ impl Recorder {
         if offset == 0
             && self.frames.len() == 1
             && self.frames[0].generator.is_none()
-            && !self.frames[0].context
+            && self.frames[0].plain_return()
         {
             // The callee of a loop-frame call starts: until the call returns, the trace can
             // still end here with a call link ([`Self::close_call`]).
@@ -3082,7 +3258,7 @@ impl Recorder {
             && self
                 .frames
                 .iter()
-                .all(|frame| frame.generator.is_none() && !frame.context)
+                .all(|frame| frame.generator.is_none() && frame.plain_return())
         {
             // A generator-expression consumer may start in an inlined function's frame too.
             self.track_mark(&insn, st);
@@ -3293,7 +3469,7 @@ impl Recorder {
             && self
                 .frames
                 .iter()
-                .all(|frame| frame.generator.is_none() && !frame.context)
+                .all(|frame| frame.generator.is_none() && frame.plain_return())
             && self.consumer.is_none()
             && self.deferred_gen.is_none()
             && self.elided.is_none()
@@ -3657,6 +3833,7 @@ impl Recorder {
             Op::SEND if coro::drives_fresh_asend(self, insn) => coro::asend_send(self, insn),
             Op::SEND if coro::awaited_delegate(self, insn) => coro::awaited_send(self, insn),
             Op::SEND if coro::native_delegate(self, insn) => coro::native_send(self, insn),
+            Op::SEND if coro::athrow_delegate(self, insn) => generic::callg(self, insn),
             Op::SEND => iter::send(self, insn),
             Op::RAISE if !self.frames.is_empty() => self.raise_through(insn),
             // A raise no handler of the trace's frame takes leaves the trace: an entry trace of
@@ -4192,6 +4369,28 @@ impl Recorder {
             let previous = self.boxed(previous)?;
             crate::helpers::call(self, crate::helpers::CONTEXT_EXIT, &[previous])?;
         }
+        // A `map` step's result is the loop's item; a `filter` step's item (its saved word) is
+        // when the predicate's result is true (guarded: the exit re-runs the `RETURN` in the
+        // rebuilt `CONT_FILTER` frame, whose continuation tests it), else the `ITER_NEXT`
+        // runs again.
+        let iter_call = self.frames.last().and_then(|frame| frame.iter_call);
+        let value = if iter_call == Some(IterCallKind::Filter) {
+            let accepted = if insn.op == Op::RETURN_NONE {
+                false
+            } else {
+                control::guard_result_truth(self, insn.a)?
+            };
+            let saved = self.baseslot - FRAME_HEADER_SLOTS - FILTER_SAVED_SLOTS;
+            let item = self
+                .slots
+                .get(saved)
+                .copied()
+                .filter(|&r| r != IrRef::NONE_OPERAND)
+                .ok_or(Abort("filter frame without its saved word"))?;
+            accepted.then_some(item)
+        } else {
+            Some(value)
+        };
         let frame = self.frames.pop().ok_or(Abort("loop frame left"))?;
         self.code = frame.caller_code;
         self.live = frame.caller_live;
@@ -4199,8 +4398,12 @@ impl Recorder {
         self.cur_base = frame.caller_base;
         self.last = frame.caller_last;
         self.slots.truncate(frame.base_slot);
-        if !frame.discard {
-            self.set(usize::from(frame.ret_dst), value);
+        match value {
+            Some(value) if !frame.discard => self.set(usize::from(frame.ret_dst), value),
+            Some(_) => {}
+            // A rejected `filter` item: the interpreter runs the `ITER_NEXT` again, which is
+            // no back edge.
+            None => self.last = None,
         }
         Ok(())
     }
@@ -4234,7 +4437,7 @@ impl Recorder {
             frame.generator.is_none()
                 && frame.operator.is_none()
                 && frame.instance.is_none()
-                && !frame.context
+                && frame.plain_return()
         });
         if insn.c as u32 != RAISE_EXC || !(instance || class.is_some()) || !plain {
             return Err(Abort("exception"));
@@ -4256,8 +4459,7 @@ impl Recorder {
                 // The construction goes with the raise: an exit replays both.
                 self.ir.rollback(new.mark);
                 Some(self.snapshot_with(new.pc, new.slots)?)
-            } else if let Some(class) =
-                class.filter(|&class| calls::droppable_exception(rt, class))
+            } else if let Some(class) = class.filter(|&class| calls::droppable_exception(rt, class))
             {
                 self.guard_raised_class(insn.a, class)?;
                 Some(self.snapshot_with(insn.pc, self.slots.clone())?)
@@ -4405,8 +4607,7 @@ impl Recorder {
                 self.put(new.slot, before);
                 self.insn_slots.clone_from(&self.slots);
                 Some(self.snapshot_with(new.pc, new.slots)?)
-            } else if let Some(class) =
-                class.filter(|&class| calls::droppable_exception(rt, class))
+            } else if let Some(class) = class.filter(|&class| calls::droppable_exception(rt, class))
             {
                 self.guard_raised_class(insn.a, class)?;
                 Some(self.snapshot_with(insn.pc, self.insn_slots.clone())?)
@@ -5017,8 +5218,11 @@ pub enum FreshKind {
         len: u8,
     },
     /// `range(…)` of immediate ints in the call window's registers `first..first + count`
-    /// (read again at the group's start after a fusion).
+    /// (read again at the group's start after a fusion, the callee's identity guarded again:
+    /// the rollback drops the call's guard).
     Range {
+        /// The callee register (`range`).
+        callee: usize,
         /// The first argument register.
         first: usize,
         /// How many arguments (1 to 3).

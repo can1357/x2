@@ -31,7 +31,9 @@ use super::access::{
     aref, as_wide, byte_at, bytes_len, gen_frame_guards, guard_type_is, heap_ref, k32, ki64, kptr,
     kval, runtime, value_ref,
 };
-use super::{Abort, FreshKind, Insn, Pending, RecResult, Recorder, generic};
+use super::{
+    Abort, AboveResult, FreshKind, Insn, IterCallKind, Pending, RecResult, Recorder, generic,
+};
 use crate::helpers::{self, ir_ok};
 use crate::ir::ops::{NEWITER_RANGE, XLOAD_READONLY, XLOAD_VALUE, XLOAD_WIDTH, conv_mode};
 use crate::ir::{Field, IrOp, IrRef, IrType};
@@ -79,10 +81,13 @@ pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // ints without it (`range_iter`); a refusal exits before the call, which runs again.
     if rt.is_exact(value, BuiltinType::Range)
         && let Some(range) = rec.peek(source)
-        && let Some(FreshKind::Range { first, count }) =
-            rec.take_fresh(range, insn.next, Some(insn.a))
+        && let Some(FreshKind::Range {
+            callee,
+            first,
+            count,
+        }) = rec.take_fresh(range, insn.next, Some(insn.a))
     {
-        let iterator = rec.fuse_previous(|rec| range_iter(rec, first, count))?;
+        let iterator = rec.fuse_previous(|rec| range_iter(rec, callee, first, count))?;
         rec.set(insn.a, iterator);
         return Ok(());
     }
@@ -116,8 +121,12 @@ pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 }
 
 /// `iter(range(…))` of the immediate ints in registers `first..first + count` (inside
-/// [`Recorder::fuse_previous`]): the `range_iter` helper, its refusal guarded.
-fn range_iter(rec: &mut Recorder, first: usize, count: u8) -> RecResult<IrRef> {
+/// [`Recorder::fuse_previous`]): the callee in register `callee` guarded to be `range` (the
+/// rollback dropped the call's own guard), then the `range_iter` helper, its refusal guarded.
+fn range_iter(rec: &mut Recorder, callee: usize, first: usize, count: u8) -> RecResult<IrRef> {
+    let range = runtime(rec).ty(BuiltinType::Range).value(runtime(rec));
+    let callee_ref = value_ref(rec, callee)?;
+    super::calls::guard_identity(rec, callee_ref, range)?;
     let mut parts = [IrRef::NONE_OPERAND; 3];
     for (part, slot) in parts.iter_mut().zip(first..first + usize::from(count)) {
         *part = rec.get(slot)?;
@@ -240,6 +249,9 @@ pub(super) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             }
         }
         Op::ITER_NEXT_NATIVE => {
+            if let Some(call) = vm::dunder::iter_call(super::coro::recording_vm(rec), iterator) {
+                return iter_call_next(rec, insn, iterator, call);
+            }
             if let Some(row) = row_of(rt, iterator) {
                 match row_end(rt, iterator, &row) {
                     RowEnd::Ends(index, end) => {
@@ -577,6 +589,8 @@ fn narrow_source(iterator: Value) -> bool {
 /// typed `str`.
 fn str_step(rec: &mut Recorder, it: IrRef) -> RecResult<IrRef> {
     let table = runtime(rec).consts.latin1_chars.as_ptr() as usize;
+    // The optimiser folds the length, width and unit of a str loaded from it (`opt::mem`).
+    rec.ir().note_char_table(table as u64);
     let field = Field::SeqItSequence as u16;
     let source = rec.emit(IrOp::FLOAD, IrType::STR.guarded(), it.0, field)?;
     let index = rec.emit(IrOp::FLOAD, IrType::I64, it.0, Field::SeqItIndex as u16)?;
@@ -1108,6 +1122,109 @@ fn single_next(rec: &mut Recorder, insn: &Insn, leaf: Leaf) -> RecResult<()> {
     flush(rec, &stores)?;
     rec.set(insn.a, item);
     Ok(())
+}
+
+/// `ITER_NEXT_NATIVE` of an exact `map` over one iterator or an exact `filter`, whose Python
+/// function the interpreter calls as a frame of the loop (`vm::dunder::iter_call`). Guards,
+/// all before the source moves: the iterator's exact type and its layout (no inline values),
+/// `map`'s one source (its tuple's length), the function's identity and version (the version
+/// guard the frame push adds comes after the step's stores; this one makes it never fail);
+/// then the source's step (a leaf iterator inline, a dict or set iterator through
+/// `container_next`, its type guarded and its item guarded present) and the function inlined
+/// on the item as the interpreter's `CONT_MAP`/`CONT_FILTER` frame
+/// ([`AboveResult::IterCall`]). A leaf source found exhausted records the loop's end. A wide
+/// instruction or another source ends the recording: a `CALLG` of the step would enter the
+/// frame.
+fn iter_call_next(
+    rec: &mut Recorder,
+    insn: &Insn,
+    iterator: Value,
+    call: vm::dunder::IterCall,
+) -> RecResult<()> {
+    let refused = Abort("call into Python: map or filter step");
+    // The continuation reads the X word at the return pc minus one: narrow only.
+    if insn.next != insn.pc + 2 {
+        return Err(refused);
+    }
+    let rt = runtime(rec);
+    let ty = rt.type_of(iterator);
+    // SAFETY: an exact `map`/`filter` is a heap instance; `hdr.aux` is its header's word.
+    let aux = unsafe {
+        iterator
+            .as_ptr::<u32>()
+            .add((Field::HdrAux.offset() / 4) as usize)
+            .read()
+    };
+    let source = call.source;
+    let end = exhausted_of(rt, source);
+    let leaf = leaf_of(rt, source);
+    let container = is_container_iterator(rt, source);
+    if aux & CAPACITY_MASK != 0 || (end.is_none() && leaf.is_none() && !container) {
+        return Err(refused);
+    }
+    let Some(it) = heap_ref(rec, insn.b)? else {
+        return Err(refused);
+    };
+    guard_type_is(rec, it, ty)?;
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, it.0, Field::HdrAux as u16)?;
+    let mask = k32(rec, CAPACITY_MASK)?;
+    let capacity = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+    let zero = k32(rec, 0)?;
+    rec.guard(IrOp::EQ, capacity, zero)?;
+    let source_word = rec.emit(IrOp::IREF, IrType::PTR, it.0, 0)?;
+    let source_ref = if call.filter {
+        rec.emit(IrOp::ILOAD, IrType::OBJ.guarded(), source_word.0, 0)?
+    } else {
+        let sources = rec.emit(IrOp::ILOAD, IrType::TUPLE.guarded(), source_word.0, 0)?;
+        let len = rec.emit(IrOp::FLOAD, IrType::I64, sources.0, Field::TupleLen as u16)?;
+        let one = ki64(rec, 1)?;
+        rec.guard(IrOp::EQ, len, one)?;
+        let first = rec.emit(IrOp::FREF, IrType::PTR, sources.0, Field::TupleItem0 as u16)?;
+        let offset = ki64(rec, 0)?;
+        let at = aref(rec, first, offset)?;
+        rec.emit(IrOp::ALOAD, IrType::OBJ.guarded(), at.0, 0)?
+    };
+    let function_word = rec.emit(IrOp::IREF, IrType::PTR, it.0, 1)?;
+    let function_ref = rec.emit(IrOp::ILOAD, IrType::VAL, function_word.0, 0)?;
+    let function = call.function.value(rt);
+    super::calls::guard_identity(rec, function_ref, function)?;
+    let constant = rec.kobj(function)?;
+    let version = call.function.version();
+    crate::deps::guard_version(
+        rec,
+        function,
+        constant,
+        Field::FuncVersion,
+        version,
+        version,
+    )?;
+    if let Some(end) = end {
+        end_guard(rec, source_ref, end)?;
+        rec.pending = Pending::IterEnd;
+        return Ok(());
+    }
+    let item = if let Some(leaf) = leaf {
+        let mut stores = Vec::with_capacity(2);
+        let item = leaf_step(rec, source_ref, leaf, &mut stores)?;
+        flush(rec, &stores)?;
+        item
+    } else {
+        guard_type_is(rec, source_ref, rt.type_of(source))?;
+        let item = helpers::call(rec, helpers::CONTAINER_NEXT, &[source_ref])?;
+        let missing = kval(rec, Value::MISSING)?;
+        rec.guard(IrOp::NE, item, missing)?;
+        item
+    };
+    let kind = if call.filter {
+        IterCallKind::Filter
+    } else {
+        IterCallKind::Map
+    };
+    rec.push_above_frame(
+        function,
+        &[item],
+        AboveResult::IterCall { dst: insn.a, kind },
+    )
 }
 
 /// An exact `enumerate` (one source, an immediate count) or `zip` (up to [`FUSED_ROW`]

@@ -1,0 +1,6 @@
+x2-expect 1
+source 58515e6d5eb63a3f9527353a520e7a2d1df08e383940a1d9c4319636717000d0
+exit 0
+exception -
+stdout 45
+ValueError 777 ['<module>', 'raiser', 'bad']

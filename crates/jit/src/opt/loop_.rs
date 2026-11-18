@@ -212,11 +212,7 @@ pub fn optimize_within(buf: &mut IrBuf, opt: &mut Opt, carried: Carried) -> Resu
 ///
 /// # Errors
 /// As [`optimize`].
-pub fn optimize_watching(
-    buf: &mut IrBuf,
-    opt: &mut Opt,
-    watch: &[IrRef],
-) -> Result<(), LoopError> {
+pub fn optimize_watching(buf: &mut IrBuf, opt: &mut Opt, watch: &[IrRef]) -> Result<(), LoopError> {
     optimize_with(buf, opt, Carried::HOST, watch)
 }
 
@@ -292,14 +288,17 @@ fn over_the_cap(buf: &IrBuf, state: &Unroll, carried: Carried) -> Vec<u16> {
     // Float values none of which is carried into another need no shuffling: the assembler
     // keeps those beyond its registers in spill slots, each `PHI` sharing one slot between
     // its operands (`asm::phi`), which costs less than the load and its type guard.
-    let apart = phis.iter().filter(|&&(left, _)| float(left)).all(|&(left, right)| {
-        !lefts.contains(&right)
-            && phis
-                .iter()
-                .filter(|&&(l, r)| l == left || r == right)
-                .count()
-                == 1
-    });
+    let apart = phis
+        .iter()
+        .filter(|&&(left, _)| float(left))
+        .all(|&(left, right)| {
+            !lefts.contains(&right)
+                && phis
+                    .iter()
+                    .filter(|&&(l, r)| l == left || r == right)
+                    .count()
+                    == 1
+        });
     if apart {
         excess[1] = 0;
     }
@@ -390,6 +389,8 @@ fn unroll(
         .find(|&r| buf.op(r) == IrOp::CALLG);
     let has_callg = first_callg.is_some();
     let bounds = closed_range_bounds(buf, invar, nsnap, loopmap);
+    // Guards of counters without one of their own, under the loop snapshot (never copied).
+    crate::opt::narrow::bound_counters(buf, invar, loopmap)?;
     buf.emit(IrOp::LOOP, IrType::NIL.guarded(), 0, 0)?;
     let mut after_callg = false;
     // Pre-roll `unbox_wide` calls whose body copy is the loop-carried `i64` ([`wide_forward`]).
@@ -564,29 +565,11 @@ fn image_carried(buf: &IrBuf, state: &Unroll) -> Vec<IrRef> {
     };
     let pre_roll_alloc =
         |r: IrRef| !r.is_const() && r >= IrRef::FIRST && r < invar && is_alloc(buf.op(r));
-    // The snapshots a guard other than an allocation's exits through.
-    let mut exits = vec![false; buf.snaps().len()];
-    for r in buf.inst_refs() {
-        if buf.ins(r).t.is_guard()
-            && !is_alloc(buf.op(r))
-            && let Some(n) = buf.snapshot_at(r)
-            && let Some(exit) = exits.get_mut(n as usize)
-        {
-            *exit = true;
-        }
-    }
     let mut work: Vec<IrRef> = (IrRef::FIRST.0..invar.0)
         .map(IrRef)
         .filter_map(|r| {
             let ins = buf.ins(r);
-            let (generator, slot) = crate::ir::sunk::image_slot(buf, ins)?;
-            // A store the sink pass would not defer (an exit with generator markers needs it).
-            let blocked = (0..exits.len()).any(|n| {
-                exits[n] && crate::opt::sink::generator_exit_needs(buf, n, r, generator, slot)
-            });
-            if blocked {
-                return None;
-            }
+            crate::ir::sunk::image_slot(buf, ins)?;
             let alloc = inner(ins.ref2());
             (pre_roll_alloc(alloc) && IrRef(state.sub(alloc.0)) > invar).then_some(alloc)
         })

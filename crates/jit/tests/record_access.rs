@@ -1293,6 +1293,24 @@ def truth_changes_class(n):
         if o:
             t += 1
     return t
+
+def triple(v):
+    return v * 3
+
+def is_odd(v):
+    return v % 2 == 1
+
+def mapped(n):
+    t = 0
+    for v in map(triple, range(n)):
+        t = t + v
+    return t
+
+def filtered(n):
+    t = 0
+    for v in filter(is_odd, list(range(n))):
+        t = t + v
+    return t
 "#;
 
 /// The configuration: JIT on, loops hot after a few iterations (every site has specialised
@@ -2264,6 +2282,22 @@ fn globals_whose_keys_change_are_read_again() {
             "global_churn({n})"
         );
     }
+}
+
+/// `map(f, xs)` and `filter(f, xs)` loops, whose Python function the interpreter calls as a
+/// frame of the loop (`CONT_MAP`/`CONT_FILTER`), record the source's step inline and the
+/// function's body as an inlined frame, without `CALLG` (CPython 3.15 results), and run
+/// compiled.
+#[test]
+fn map_and_filter_steps_inline_their_function() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("mapped", 100, int(14_850));
+    assert_lowered("map", &traces, &["rangeit."]);
+    let traces = fixture.traces("filtered", 100, int(2500));
+    assert_lowered("filter", &traces, &["seqit.index"]);
+    let mut compiled = Fixture::start(true);
+    assert_eq!(compiled.call("mapped", 300), int(134_550), "mapped(300)");
+    assert_eq!(compiled.call("filtered", 300), int(22_500), "filtered(300)");
 }
 
 /// Instances with a Python `__call__`, keyword calls bound at recording,

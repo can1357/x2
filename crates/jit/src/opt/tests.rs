@@ -326,9 +326,16 @@ fn power_of_two_divisors_keep_floor_semantics() {
             .expect("room");
         // The same on wide ints up to 2**62: `x * 2**16` by `divisor * 2**16`.
         let wide = buf
-            .emit(IrOp::CONV, IrType::I64, x.0, conv_mode(IrType::INT, IrType::I64))
+            .emit(
+                IrOp::CONV,
+                IrType::I64,
+                x.0,
+                conv_mode(IrType::INT, IrType::I64),
+            )
             .expect("room");
-        let wide = buf.emit(IrOp::MUL, IrType::I64, wide.0, scale.0).expect("room");
+        let wide = buf
+            .emit(IrOp::MUL, IrType::I64, wide.0, scale.0)
+            .expect("room");
         let wide_rem = buf
             .emit(IrOp::MOD, IrType::I64.guarded(), wide.0, wide_k.0)
             .expect("room");
@@ -456,6 +463,43 @@ fn compares_are_canonical_and_conversions_chain() {
 0007 flt CONV 0003 int.flt
 0008 > nil GT 0003 0002
 0009 i64 CONV 0002 int.i64
+",
+    );
+    check(&input, &expected);
+}
+
+#[test]
+fn zero_tests_of_clamps_and_exclusive_ors_compare_the_operands() {
+    // json_encode's loop body: `char == '"'` of a Latin-1 table char is `MIN(unit ^ 34, 1)`
+    // tested against 0, which is `unit != 34`; a clamp at 0 is no such test.
+    let consts = "k K004 i64 KI64 1
+k K006 i64 KI64 34
+k K008 i64 KI64 0
+";
+    let input = trace(
+        consts,
+        "snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > str SLOAD #0 #0x1
+0003 u8 FLOAD 0002 str.data
+0004 i64 CONV 0003 u8.i64
+0005 i64 BXOR 0004 K006
+0006 i64 MIN 0005 K004
+0007 > nil NE 0006 K008
+0008 i64 MIN 0005 K008
+0009 > nil NE 0008 K008
+",
+    );
+    let expected = trace(
+        consts,
+        "snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > str SLOAD #0 #0x1
+0003 u8 FLOAD 0002 str.data
+0004 i64 CONV 0003 u8.i64
+0005 i64 BXOR 0004 K006
+0006 i64 MIN 0005 K004
+0007 > nil NE 0004 K006
+0008 i64 MIN 0005 K008
+0009 > nil NE 0008 K008
 ",
     );
     check(&input, &expected);

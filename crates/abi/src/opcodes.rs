@@ -14,7 +14,8 @@
 //! 01-67     core opcodes, 67 = ENTER (PLAN §2.6 change 1)
 //! 68-6d     t-strings and PEP 649 annotation scopes (PLAN §2.6 change 3)
 //! 6e-6f     `super().name` without a `super` object (CPython's `LOAD_SUPER_ATTR`)
-//! 70-bc     arithmetic: VV 70-7c, VK 80-8c, KV 90-9c, in-place VV a0-ac, in-place VK b0-bc
+//! 70-bc     arithmetic: VV 70-7c, VK 80-8c, KV 90-9c, in-place VV a0-ac, in-place VK b0-bc;
+//!           af STORE_ATTR_POLY (a quickened form: be-df is full)
 //! be-df     quickened forms, runtime only (cf and de-df requested by the inline-cache
 //!           contract, `docs/contracts/caches.md` §3; c6-ce by the vm for module methods, str
 //!           iteration, namespace and polymorphic attributes, native methods, properties and
@@ -576,6 +577,10 @@ macro_rules! for_each_op {
             0xab IXORVV [ABC(W, R, R)],
             /// `R[A] = R[B] |= R[C]`.
             0xac IORVV [ABC(W, R, R)],
+            /// Quickened `STORE_ATTR`: 2–4-way polymorphic cache keyed by the receiver's type
+            /// version, each entry an inline-value or slot-field store (ADR 0018's entries).
+            /// In the last spare byte of the arithmetic block: the quickened range is full.
+            0xaf STORE_ATTR_POLY [ABC(R, R, I_ATTR) => STORE_ATTR],
             /// `R[A] = R[B] += K[C]` (`__iadd__` first).
             0xb0 IADDVK [ABC(W, R, K)],
             /// `R[A] = R[B] -= K[C]`.
@@ -844,7 +849,7 @@ mod tests {
     #[test]
     fn table_has_every_opcode_of_the_plan() {
         // Core, eight additions, five arithmetic families, range count, quickened opcodes.
-        assert_eq!(Op::ALL.len(), 0x68 + 8 + 5 * 13 + 1 + 34);
+        assert_eq!(Op::ALL.len(), 0x68 + 8 + 5 * 13 + 1 + 35);
         assert_eq!(Op::from_u8(0xbd), Some(Op::TRY_COUNT_RANGE_BIT));
         for byte in 0x00..=0x6f {
             assert!(Op::from_u8(byte).is_some(), "{byte:#04x}");
@@ -881,7 +886,7 @@ mod tests {
             0x7d..=0x7f,
             0x8d..=0x8f,
             0x9d..=0x9f,
-            0xad..=0xaf,
+            0xad..=0xae,
             JIT_OPCODES,
             INSTRUMENTATION_OPCODES,
         ];
@@ -933,12 +938,13 @@ mod tests {
             assert!(!canonical.is_quickened(), "{op:?}");
             assert_eq!(
                 op.is_quickened(),
-                (0xbe..=0xdf).contains(&(op as u8)),
+                (0xbe..=0xdf).contains(&(op as u8)) || op == Op::STORE_ATTR_POLY,
                 "{op:?}"
             );
         }
         assert_eq!(Op::LOAD_ATTR_SLOT.canonical(), Op::LOAD_ATTR);
         assert_eq!(Op::LOAD_ATTR_POLY.canonical(), Op::LOAD_ATTR);
+        assert_eq!(Op::STORE_ATTR_POLY.canonical(), Op::STORE_ATTR);
         assert_eq!(Op::LOAD_ATTR_NAMESPACE.canonical(), Op::LOAD_ATTR);
         assert_eq!(Op::STORE_ATTR_NAMESPACE.canonical(), Op::STORE_ATTR);
         assert_eq!(Op::LOAD_GLOBAL_CACHED.canonical(), Op::LOAD_GLOBAL);

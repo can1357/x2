@@ -1480,7 +1480,12 @@ fn a_bound_join_of_a_long_list_stays_in_the_trace() {
         .find(|trace| native(&trace.ir))
         .unwrap_or_else(|| panic!("a join in a trace: {:?}", fixture.recorder().aborts()));
     check_ir(&joined.ir);
-    assert!(!joined.ir.inst_refs().any(|r| joined.ir.op(r) == IrOp::CALLG));
+    assert!(
+        !joined
+            .ir
+            .inst_refs()
+            .any(|r| joined.ir.op(r) == IrOp::CALLG)
+    );
     let mut compiled = Fixture::compiled(Driver::Threaded);
     for _ in 0..8 {
         assert_eq!(compiled.call("joined", &[int(300)]), int(6900));

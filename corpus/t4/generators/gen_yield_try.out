@@ -1,0 +1,8 @@
+x2-expect 1
+source f08814c77650acadfadee8b87b679b187d6075479b042e187b7e6fea64fe2d42
+exit 0
+exception -
+stdout 68
+(1200, ['ValueError', None, 398, 'ValueError', None, 399])
+None
+500

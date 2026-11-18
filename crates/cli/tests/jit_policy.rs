@@ -146,8 +146,16 @@ fn bodies_run_outside_the_import_system_do_not_wait() {
             .filter(|line| line.contains("summary trace") && line.contains(name))
             .count()
     };
-    assert_eq!(traced("Loop at run pc"), 2, "both exec'd programs: {stderr}");
-    assert_eq!(traced("Loop at count pc"), 1, "the program run by path: {stderr}");
+    assert_eq!(
+        traced("Loop at run pc"),
+        2,
+        "both exec'd programs: {stderr}"
+    );
+    assert_eq!(
+        traced("Loop at count pc"),
+        1,
+        "the program run by path: {stderr}"
+    );
 }
 
 #[test]
@@ -252,6 +260,9 @@ fn runs_that_leave_through_unsinking_fast_exits_are_charged() {
         .collect();
     assert!(!loops.is_empty(), "the loop of `sift` was traced: {stderr}");
     for line in loops {
-        assert!(line.contains("(retired)"), "kept an unprofitable trace: {line}");
+        assert!(
+            line.contains("(retired)"),
+            "kept an unprofitable trace: {line}"
+        );
     }
 }

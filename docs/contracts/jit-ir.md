@@ -92,7 +92,8 @@ Rules:
   `BAND/BOR/BXOR` work unchanged (low 17 bits stay zero); `BNOT` is `x ^ 0xffff_ffff_fffe_0000`;
   `MUL` is `x * (y >> 17)` with a 64×64 overflow check; a raw index is `x >> 17` (arithmetic).
   A bool unboxed as int (`ints` flag) gives `b << 17`, exactly `Value::shifted_int` of the bool.
-  Every int converts to f64 exactly (|v| < 2^46).
+  Every signed 47-bit payload converts to f64 exactly. On arm64, `scvtf dD, xN, #17` converts
+  the shifted `int` directly; a raw `i64` uses unscaled `scvtf`.
 - **flt and NaN canonicalisation (audited).** A `Value` is a float iff `bits <u TAGGED_MIN =
   0xfff8_8000_0000_0000`; the tagged range is exactly the negative quiet NaNs whose payload
   (mantissa bits 0–50) is ≥ 2^47. `Value::from_f64` maps every NaN to `0x7ff8_0000_0000_0000
@@ -903,7 +904,22 @@ fast exit block); the engine records no side trace from them. An `ERRCHK` in the
 body itself takes the running layout with no `F` markers (`depth` = `k`, `topslot` covering
 `Gk`'s frame extent): the raise exit pushes the generators and the interpreter unwinds from
 the exit pc in `Gk`'s frame, through the body's handlers and out of the `GEN` frames to their
-consumers as an interpreted raise would.
+consumers as an interpreted raise would. A raise snapshot lists the innermost body's whole
+frame (its image top is the code's frame size), and every image's entries run up to its
+top, an inlined call's window included: an exit raises the object's image top, and a fresh
+object's image above its old top is unwritten memory.
+
+**Task-step coroutines (ADR 0121).** An asyncio task step's coroutine, resumed by the
+`CALL_EX` of `Context.run(step)` (`calls::task_step`), is the one generator body that may
+sit above inlined function frames: its suspended snapshots have the function markers first
+and the generator markers after them (`depth` = the function markers; `topslot` the
+consuming frame's extent at its `CALL_EX`), the marker's flags are `INFO_TASK_RESUMER`, and
+the `CALL_EX`'s saved register (`vm::generator::task_saved_slot`, the context before the
+step) is always listed. `exit::restore` writes the frames, suspends the bodies, undoes the
+step (`TaskStepHooks::abandon`: `leave_task`, the context's exit) and resumes at the
+`CALL_EX` in the innermost function frame (or the loop frame), which steps the task again;
+such snapshots get no fast exit block and seed no side trace. Calls and raising helpers in
+such a body stay refused.
 
 **Native consumers** (`sum`, `any`/`all`, `min`/`max`, `list`, `tuple`, `set`, `dict`,
 `sorted`, `''.join` over a generator): `generator::consume` runs the generator's frame in a
@@ -1092,6 +1108,53 @@ snapshot (verifier).
 
 The reference interpreter does exactly this (`interp` exits, `deferred_store`).
 
+### 5.11 Side traces that inherit sunk objects (`ir::inherit`, LuaJIT `snap_replay`)
+
+A side trace entered through its parent exit's head (compile.rs `head_parent`: no generator
+markers, or a seeded step-C start) inherits the exit's sunk objects instead of having the head
+materialise them, when `ir::inherit::plan(exit)` accepts the exit: every sunk object an exact
+tuple, list or list/tuple iterator whose replayed stores are items or `seqit.*` fields, no
+wide int anywhere in the exit, no generator object or image slot entry naming a sunk object,
+every delayed store that names one a generator image store of it (§11.4), no cycle among the
+objects. The recorder (`record::inherit`) sets `IrBuf::inherits`; the head then skips its
+unsink call and writes `ir::inherit::inherit_entries(exit)` as slot entries, after its room
+check: the values the objects are made of (each with its exit boxing; a delayed store's
+generator boxed as an `obj`) into inherit slots `top`, `top + 1`, … above the exit's top.
+Raw field values are constants of the record and need no slot.
+
+The side trace's IR, before anything that may collect:
+1. Unchecked `SLOAD`s (flag `PARENT`) of the inherit slots: `val` for items and `Value`
+   fields, `tuple`/`list` for an iterator's sequence, `obj` for a generator. A collection or
+   call refills the stack above the loop frame's top (§6.2), so these loads come first. The
+   head raises `th.high_water` over the inherit slots it writes (`ExitSnapshot::head_extent`,
+   gc.md "G1 and the high-water mark").
+2. The **first copy**: each object allocated after the objects it stores or iterates, its
+   stores right after it. The slot map names it in the slots whose exit entry was the object.
+3. **Snapshot 0** at the exit pc, its map led by `S g@k=v~` entries for the exit's delayed image
+   stores of the first copy.
+4. The **second copy** (same instructions; its allocations' snapshot is snapshot 0), then the
+   delayed image stores made for real (`ASTORE` through `gen.image` + `OBAR`); the slot map
+   names the second copy from here on.
+5. A snapshot at the exit pc again, under which the recording continues.
+
+*Proof.* Only snapshot 0's entries and stores into first-copy objects name the first copy (the
+slot map moves to the second copy before any other snapshot), so the sink pass removes every
+first-copy allocation: no instruction runs before snapshot 0 that could exit or collect, and
+the verifier accepts a sunk allocation without a snapshot. An exit through snapshot 0 (only the
+second copy's allocation guards and stores precede snapshot 1) materialises the first copy from
+the inherit loads, which hold the parent's values, writes the image stores and restores the
+slots: exactly the parent exit's restore, so the interpreter resumes at the exit pc with the
+state the parent left. Past snapshot 0 the second copy is a fresh object with the same contents
+and the image holds it, so every later read sees what the materialising head would have built;
+no object identity is lost, since the parent's objects never existed in the heap. Snapshot 0's
+image entries stand for a store made right after it with no call in between, so they are
+pending only until it (verifier: `image_made_later`). The second copy sinks when it does not
+escape.
+
+Tests: `ir::inherit` (plans, refusals; differential through the reference interpreter against
+a side trace whose head materialised the objects, including an exit through snapshot 0 when
+the second copy's allocation fails).
+
 ## 6. Helper calls (`ir::CallInfo`)
 
 ```rust
@@ -1104,7 +1167,7 @@ pub struct CallInfo {
 }
 pub enum ArgKind { Thread, Val, I64, Ptr, F64, I32 }
 pub struct Effects(u8); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE 0x08, LOAD 0x10,
-                        // STORE_DICT 0x20, LOAD_SET 0x40
+                        // STORE_DICT 0x20, LOAD_SET 0x40, STORE_ITER 0x80
 ```
 
 - `LOAD_SET` (with `LOAD` alone): the helper reads only set memory (`set.*` fields, the
@@ -1118,6 +1181,13 @@ pub struct Effects(u8); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE 
   helper's owner):* the helper runs no Python (no user `__hash__`/`__eq__`: keys it is called
   with are guarded exact ints or strs, or it fails without writing) and writes nothing else;
   a fresh table it allocates is collection, not a write.
+- `STORE_ITER` (with `STORE`, without `PYTHON`): every write is to the private state of the
+  iterator the helper steps, which no IR field names. A load survives unless it reads an item
+  of an array of unknown owner or raw memory of unknown region. *Obligation:* `dict_iter_next`
+  (`dict::next_entry_slot`) writes only the iterator's cursor, remaining count and dict word.
+- A helper with `STORE_ITER` and no `PYTHON` changes no dict's keys, class or
+  function, so the recorder does not re-check its version dependencies at the loop header after
+  it (`Effects::keeps_versions`, `Recorder::recheck_dependencies`).
 
 - Calls follow the platform C ABI (AAPCS64; SysV x86-64): integer-class arguments in
   x0–x7 / rdi rsi rdx rcx r8 r9 in order, `F64` in d0–d7 / xmm0–7, results in x0/rax (d0/xmm0 for
@@ -1219,14 +1289,18 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 83 `SEQ_FOLD` | `seq_fold` | `(xs, op: i64)` | val | LOAD | `min` (op 0), `max` (1) or `sum` (2) of an exact list or tuple, without Python: all items immediate ints (or, for `min`/`max`, all floats; `item < best` / `item > best`, the first wins ties), an int sum within the immediate range; else `MISSING`, guarded `NE MISSING` by the recorder |
 | 84 `LIST_BARRIER` | `list_barrier` | `(th, list, index: i64)` | nil | STORE | remember the appended or overwritten list slot |
 | 85 `DICT_BARRIER` | `dict_barrier` | `(th, dict, index: i64)` | nil | STORE | remember an overwritten ordered entry |
-| 86 `DICT_ITER_NEXT` | `dict_iter_next` | `(it, end_only: i64)` | ptr | STORE | one step of an exact forward dict key/value/item iterator (`objects::dict::next_entry_slot`): the address of the entry's key word (the value word follows), loaded by `ALOAD`s right after the call; 0 when exhausted (the dict released, sticky), 1 when the step raises (nothing moved). Guarded `UGT 1` for an entry; a recorded exhaustion passes `end_only` 1 (the step is taken only when it finds the end, else 1 and nothing moved) and guards `EQ 0`: every rejected outcome leaves the iterator as it was. The item row is a `NEWTUPLE` emitted before the call (sunk unless it escapes) |
+| 86 `DICT_ITER_NEXT` | `dict_iter_next` | `(it, end_only: i64)` | ptr | STORE STORE_ITER | one step of an exact forward dict key/value/item iterator (`objects::dict::next_entry_slot`): the address of the entry's key word (the value word follows), loaded by `ALOAD`s right after the call; 0 when exhausted (the dict released, sticky), 1 when the step raises (nothing moved). Guarded `UGT 1` for an entry; a recorded exhaustion passes `end_only` 1 (the step is taken only when it finds the end, else 1 and nothing moved) and guards `EQ 0`: every rejected outcome leaves the iterator as it was. The item row is a `NEWTUPLE` emitted before the call (sunk unless it escapes) |
 | 94 `RANGE_ITER` | `range_iter` | `(th, start, stop, step)` | val | ALLOC | `iter(range(start, stop, step))` of immediate ints without the range (`objects::range::iter_small`): the loop frame's `CALL` of `range` and the `GET_ITER` of its result right after (the range dead after it) fuse, also in an inlined callee or generator body when the `GET_ITER` is the call's next instruction (`Recorder::inner_group`) (`FreshKind::Range`, `Recorder::fuse_previous`): the call's IR is rolled back and this helper made instead, `MISSING` (zero step, other parts, `MemoryError`; nothing pending) guarded `NE MISSING` on the call's snapshot. With one or two `int` arguments (step 1) the fused pair is no call: `SUBOV stop start`, `MAX … 0` and `NEWITER type #2` with its two stores (ADR 0161) |
 | 95 `CONSUMER_BUILD` | `consumer_build` | `(th, op: i64, items)` | val | ALLOC | `sorted` (op 0), `set` (1), `frozenset` (2) or `dict` (3) of the tuple an inlined consumer collected (`record/consume.rs`), when that runs no Python: numbers or exact strs to sort, numbers, exact strs or `None` to hash, exact pairs with such keys for `dict`; `MISSING` otherwise or on `MemoryError` (nothing pending), guarded `NE MISSING` under the mark's snapshot |
-| 89 `POW` | `pow` | `(x: f64, y: f64)`: `float::positive_power` (the C library's `pow`; a half-integer exponent on a base in `halfpow::base_range` is correctly rounded, ADR 0160) | flt | pure | `x ** y` with a constant finite nonzero exponent (`record::arith::flt_pow`): `x > 0.0` guarded first and the result `< inf` after (an overflow exits; the interpreter raises `OverflowError`), or, for a half-integer exponent, `x` guarded inside its base range (`GE`, `LE`; the power is finite there); there it is exactly `float.__pow__`. A half-integer exponent with `|2y| <= 7` on a host with a fused multiply is not a call: `record::arith::inline_half_power` emits `halfpow::candidates` (the fast path's own operations through `halfpow::Ops`: `FPMATH sqrt`, `ADD`, `SUB`, `MUL`, `DIV`, `MULERR`) and guards `EQ more less`, the rounding test `half_power` makes before its exact fallback; it does so only when the test passes for the base the recording met, so the guard's exit (the interpreter computes the exact power) is taken for about one base in 2^39 |
+| 89 `POW` | `pow` | the C library's `(x: f64, y: f64)` | flt | pure | `x ** y` with a constant finite nonzero exponent that is not a half-integer (`record::arith::flt_pow`): `x > 0.0` guarded first and the result `< inf` after (an overflow exits; the interpreter raises `OverflowError`); there it is exactly `float.__pow__` |
 | 34 `GEN_NEXT` | `gen_next` | `(th, iterator)` | val | all | `next()` of a generator (or any iterator): item, `MISSING` (exhausted) or `ERR`; the outcome guard follows on a snapshot taken after the call (`Recorder::snap_after`), never the pre-call one |
 | 26 `ALLOC_OBJECT` | `alloc_object` | `(th, class: *mut GcHeader, slots: i64)` | val | ALLOC | unsunk `NEWOBJ`: `instance::new(class)` with its first `slots` inline values bound to `None` (as an exit's unsink binds them); `MISSING` (exception cleared) on failure or when `slots` exceeds the class's inline capacity |
 | 107 `CONTEXT_ENTER` | `context_enter` | `(th, callee)` | val | STORE | `Context.run`'s entry for a `CONT_CONTEXT` frame (ADR 0121, `calls::context_run`): when `callee` is `Context.run` bound to a context that is not entered, enters it and returns the context current before (any value, `UNBOUND` included); else `MISSING` with nothing done, guarded `NE MISSING` after every other guard of the `CALL_EX` |
 | 108 `CONTEXT_EXIT` | `context_exit` | `(th, previous)` | nil | STORE | the `CONT_CONTEXT` frame's `RETURN` (`Recorder::return_frame`): back to `previous`, the frame's saved word |
+| 109 `TASK_STEP_PROBE` | `task_step_probe` | `(th, callee, positional, keywords)` | val | LOAD | the coroutine of the asyncio task step a `CALL_EX` of `Context.run(step)` makes (ADR 0121, `vm::generator::TaskStepHooks::probe`), `MISSING` otherwise; no effect |
+| 110 `TASK_STEP_ENTER` | `task_step_enter` | `(th, callee, positional, keywords)` | val | ALLOC RAISE STORE LOAD | the step's entry (probe, then `enter`): the context current before it, `MISSING` with nothing done when the probe declines; guarded `NE MISSING` after every guard of the step (`calls::task_step`) |
+| 111 `TASK_STEP_FINISH` | `task_step_finish` | `(th, previous, value, kind: i64)` | val | all | the step's end at its coroutine body's `YIELD` (kind 0) or `RETURN` (1) (`TaskStepHooks::finish`: the task's bookkeeping, may call `loop.call_soon`, then `leave_task` and the context's exit): `None`, or an error raised at the `CALL_EX` |
+| 112 `HALF_POW` | `half_pow` | `(x: f64, y: f64)`: `float::positive_power` | flt | pure | `x ** y` with a constant half-integer exponent (`halfpow::twice`) on a base guarded inside `halfpow::base_range`: the correctly rounded power (ADR 0160), finite there. With `|2y| <= 7` on a host with a fused multiply it is not a call: `record::arith::inline_half_power` emits `halfpow::candidates` (the fast path's own operations through `halfpow::Ops`: `FPMATH sqrt`, `ADD`, `SUB`, `MUL`, `DIV`, `MULERR`) and guards `EQ more less`, the rounding test `half_power` makes before its exact fallback; it does so only when the test passes for the base the recording met, so the guard's exit (the interpreter computes the exact power) is taken for about one base in 2^39 |
 
 **Allocation helpers and the collector.** Rows 11, 25 and 26 are the backend's lowering of an
 unsunk `NEWTUPLE`/`NEWLIST`/`NEWOBJ` (guarded, with the snapshot of the allocating instruction):
@@ -1702,6 +1776,10 @@ rows, tried from `(op, l, r)` to `(op, any, any)`. It does the following:
 - `CONV` chains.
 - Compare canonicalisation: lower ref on the right, `op ^ 3` swap; `x op x` folded for non-floats and non-NaN floats; float compares of two `CONV int→flt` become int compares.
 - `BOX`/`UNBOX` pairs, identity compares of boxed values, and `UNBOX` against an earlier `UNBOX` of the same value (reuse, or `Fail` when the types are disjoint).
+- Zero tests (`EQ`/`NE` against an integer 0): `MIN(v, c)` with a constant `c >= 1` tests `v`
+  (below 0 the minimum is `v`, from 1 on at least 1), `a ^ b` tests `a == b`. A Latin-1 table
+  char compared with a one-character constant, `MIN(unit ^ point, 1)` in a loop body, becomes
+  `unit != point`.
 - `ABC` elimination:
   - constants;
   - a smaller constant index under an earlier larger one on the same length (LuaJIT's widening of the earlier check is not done: it would move the exit);
@@ -1768,8 +1846,23 @@ base of the other region:
   bases are one base only when they are the same `FREF` (different offsets then disjoint).
   Strs are immutable, so the only stores into these bytes build a fresh string.
 
+- *Set tables*: `AREF (FLOAD s set.entries) i`, the raw view of a set's entry table (the inline
+  `in` probe reads stored hashes through it): the set's own buffer, so no field, inline value,
+  item of another known array or other region. An `Item` through the same table has no known
+  owner and stays `May`.
+
 Any other raw base (`FLOAD th.base`, a loaded pointer, a pointer constant against a non-constant
 address) may alias everything; an `Item` of an unknown base may alias any raw address.
+
+**Latin-1 table strs (`opt::mem::table_char`).** A str loaded as `ALOAD (AREF Ktable i)` typed
+`str`, where `Ktable` is the runtime's table of one-character Latin-1 strs
+(`IrBuf::note_char_table`, set by the recorder when it indexes the table), is the exact
+one-unit compact str of code point `i`: `str.length` forwards to 1, `str.data` (its unit, `u8`)
+to the byte `i` was converted from, and FOLD makes `BAND (CONV (FLOAD c str.state)) k` 0 when
+`k` has only width and prefix bits (`6 | PREFIX_FLAG`). *Holds:* `string::init` fills the table
+once at start-up with such strs and nothing replaces them; their length, width and unit
+never change; their state's ASCII bit depends on the code point and the interned bit may be
+set later, so the state itself is not a constant.
 
 **Identity guards.** For two references that are neither allocations nor different constants
 (`obj_alias` would say `May`), a guard `NE a b` (either operand order) with `a, b < g < at`
@@ -1950,11 +2043,38 @@ provably keep the slot traced; an image store of a value that is not a sunk allo
 heads' machine code makes no image store); a carrier's entry in a snapshot that `SNAP_SYNC`
 or `CALLG` uses.
 
-*Exits that restore generator frames.* No carrier entry goes into a snapshot an exit can
-leave through that has generator markers (`opt::sink::generator_exit_needs`;
-`loop_::image_carried` adds no `PHI`s for such a store either). In a generator pipeline those
-are the filters' side exits, taken every few iterations: x2-w39 (no fast exit block for them)
-took exit 44 of generators trace 8 1.08 M times through the slow handler, +89 %; x2-w46 (fast
-blocks calling the unsink handler) still +34 %, since every such exit materialises the tuple
-and its iterator. Lifting the gate needs the exit's side trace to inherit the sunk objects
-instead of materialising them.
+*Exits that restore generator frames.* A carrier's entry may go into any snapshot, those with
+generator markers included. In a generator pipeline those are the filters' side exits, taken
+every few iterations; their side traces inherit the carried objects (§5.11) instead of
+materialising them, so only exits without a side trace build them (x2-w46, before the
+inheritance, paid +34 % for that on generators).
+
+### 11.5 Counters bounded through another counter (`opt::narrow::bound_counters`)
+
+`opt::narrow` turns an `ADDOV`/`SUBOV` with a constant into `ADD`/`SUB` when a compare guard
+bounds its operand (the module documentation). A counter without a guard of its own (`s += 1`
+beside `i += 1` under `while i < n`) is bounded through the guarded one. Right before `LOOP`,
+after the loop snapshot, `opt::loop_` calls `bound_counters` on the pre-roll:
+- a *counter* is a slot whose loop-snapshot entry is `ADDOV`/`ADD` of the slot's own header
+  value (`SLOAD`, or `UNBOX` of one) and a positive constant `k`;
+- a counter `i` is *guarded* when a pre-roll guard `i' < n` (strict) holds for its end value
+  `i'`, with `n` a constant or the header load of a slot the loop does not change;
+- for every other counter `s` with the same `k` (not guarded itself), it emits in `i64`
+  `CONV s0`, `CONV i0`, `c = s0 - i0`, `c + n` and the guard `LE (c + n) (INT_MAX - k + 1)`,
+  covered by the loop snapshot and never copied into the body, and records a
+  `CounterBound { carried: s', step: k, guard }` (`IrBuf::counter_bounds`).
+
+A pre-roll with a `CALLG` gets none. `narrow` then narrows a body `ADDOV s', d` with
+`0 < d <= k`.
+
+*Proof.* Both counters gain `k` per iteration from the same header state, so `s - i = c` at the
+end of the pre-roll and of every iteration. A body iteration runs only after the previous one
+(or the pre-roll) passed `i < n` on its `i`, so its `s' + d <= (n - 1 + c) + k`, which the
+guard keeps at or below `INT_MAX` (`c + n` is exact in `i64`: both are immediate ints). When
+the guard fails the exit restores the loop snapshot, the state at the loop header, and the
+interpreter goes on with checked arithmetic. Loop rollback (`loop_undo`) drops the guard and
+its bounds with the instructions above `invar`.
+
+Tests: `opt::narrow` (`a_counter_in_step_with_a_bounded_one_is_narrowed_in_the_body`,
+`narrowed_counters_agree_with_checked_ones`: differential through the reference interpreter,
+also at the int limit).

@@ -147,7 +147,7 @@ pub(super) fn awaited_send(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 }
 
 /// The recording's interpreter state, for the registries `vm::coro` keeps per type.
-const fn recording_vm(rec: &Recorder) -> &VmThread {
+pub(super) const fn recording_vm(rec: &Recorder) -> &VmThread {
     // SAFETY: the recording's thread is the running one, stopped between two instructions;
     // only its registered-type table is read.
     unsafe { VmThread::from_thread(rec.st().th) }
@@ -157,6 +157,16 @@ const fn recording_vm(rec: &Recorder) -> &VmThread {
 /// (`vm::coro::native_send`: asyncio's `FutureIter`).
 pub(super) fn native_delegate(rec: &Recorder, insn: &Insn) -> bool {
     vm::coro::native_send(recording_vm(rec), rec.value(insn.b)).is_some()
+}
+
+/// True when `SEND`'s delegate (B) is an `athrow()`/`aclose()` awaitable (an exact
+/// `async_generator_athrow`): the interpreter's `SEND` steps its async generator in a nested
+/// driver, which the trace runs as the instruction's `CALLG` step.
+pub(super) fn athrow_delegate(rec: &Recorder, insn: &Insn) -> bool {
+    let vm = recording_vm(rec);
+    let delegate = rec.value(insn.b);
+    vm::coro::adapter_target(vm, delegate).is_some()
+        && vm::coro::asend_type(vm).is_none_or(|asend| runtime(rec).type_of(delegate) != asend)
 }
 
 /// `SEND A, B, C + J` of `None` into a native iterator ([`native_delegate`]) whose result is
@@ -412,6 +422,11 @@ pub(super) fn asend_send(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let g = rec.emit(IrOp::ILOAD, IrType::OBJ.guarded(), at.0, 0)?;
     let at = rec.emit(IrOp::IREF, IrType::PTR, asend.0, ASEND_PAYLOAD_FIELD)?;
     let payload = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    if object.state() == GenState::Created {
+        // A created generator starts only with `None` (`vm::coro::asend_step`); anything
+        // else raises in the interpreter.
+        rec.guard(IrOp::EQ, payload, none)?;
+    }
     let (code, pc) = (object.func().code(), object.pc());
     gen_frame_guards(rec, g, code, pc, object.state())?;
     guard_flags(rec, g, object.flags())?;

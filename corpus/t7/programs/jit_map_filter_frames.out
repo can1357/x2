@@ -1,0 +1,16 @@
+x2-expect 1
+source fc1e9a53b9a7c634e7cb64b6c9a4bd9407b14547800f6c262bcbf3d73cd9270e
+exit 0
+exception -
+stdout 138
+a 185487 2
+b 777
+c 777 777
+d ('bad item', 1234) 946248
+e 108 ['k35', 'k42', 'k49'] 948819
+f 2000
+g 42000
+h 1999000
+i 125000
+j 4
+k 8997000
