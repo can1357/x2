@@ -2737,6 +2737,9 @@ mod tests {
     fn a_rooted_child_of_a_rescued_object_is_promoted() {
         let mut fixture = Fixture::small();
         let [owner, shared, private, parent] = rescuable_with_rooted_child(&mut fixture);
+        // The fixture's frame held `private`; the helper's frame sits there next, and a slot
+        // it never writes (x86-64 debug) would keep that copy as a conservative root.
+        scrub_stack();
         collect_young(&mut fixture);
         assert_eq!(
             ages(&fixture, [owner, shared, private, parent]),
