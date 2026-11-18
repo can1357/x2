@@ -1268,6 +1268,15 @@ impl HeldExport {
     }
 }
 
+/// The export counter of a memoryview value, made on its first use.
+///
+/// Acquisitions counted here (the C API's `PyObject_GetBuffer`) refuse `release()` as views
+/// of the memoryview do. The view owns it; it is valid while the view lives. `None` for
+/// other values.
+pub fn memoryview_exports(view: &Value) -> Option<*const ExportCounter> {
+    native::get::<MemoryView>(view).map(|view| Rc::as_ptr(view.exports()))
+}
+
 /// The [`RawParts`] of a memoryview value; `None` for other values and released views.
 pub fn raw_parts(view: &Value) -> Option<RawParts<'_>> {
     let view = native::get::<MemoryView>(view)?;

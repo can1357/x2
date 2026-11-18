@@ -506,8 +506,8 @@ pub(crate) unsafe fn release_view(rt: &mut Rt, view: *mut Py_buffer) {
         (*view).obj = null_mut();
         (*view).internal = null_mut();
         if internal.addr() & EXPORT_TAG != 0 {
-            // A `bytearray`'s counted export (`PyObject_GetBuffer`): its array is alive
-            // until `obj`'s reference goes below.
+            // A `bytearray`'s or `memoryview`'s counted export (`PyObject_GetBuffer`): its
+            // owner is alive until `obj`'s reference goes below.
             let counter = internal.map_addr(|a| a & !EXPORT_TAG);
             (*counter.cast::<buffer::ExportCounter>()).leave();
         } else if let Some(hold) = ptr::NonNull::new(internal.cast::<Hold>()) {
@@ -516,6 +516,16 @@ pub(crate) unsafe fn release_view(rt: &mut Rt, view: *mut Py_buffer) {
         if !obj.is_null() {
             refcnt::decref(obj);
         }
+    }
+}
+
+/// True when a memoryview's layout is at most one-dimensional and C-contiguous, so a
+/// `PyBUF_SIMPLE` view of it is its bytes in order (else the generic export decides).
+const fn simple_contiguous(parts: &buffer::RawParts<'_>) -> bool {
+    match (parts.shape, parts.strides) {
+        ([], _) => true,
+        ([count], [stride]) => *count <= 1 || *stride == parts.itemsize as isize,
+        _ => false,
     }
 }
 
@@ -600,6 +610,41 @@ pub unsafe extern "C" fn PyObject_GetBuffer(
                 .cast_mut()
                 .cast::<c_void>()
                 .map_addr(|a| a | EXPORT_TAG);
+        }
+        return 0;
+    }
+    if flags & !PyBUF_WRITABLE == 0
+        && rt.is_exact(value, BuiltinType::MemoryView)
+        && let Some(parts) = buffer::raw_parts(&value)
+        && (flags & PyBUF_WRITABLE == 0 || !parts.readonly)
+        && simple_contiguous(&parts)
+        && let Some(counter) = buffer::memoryview_exports(&value)
+    {
+        // CPython's `memory_getbuf` for `PyBUF_SIMPLE`/`PyBUF_WRITABLE`: the view's own
+        // buffer as bytes, its export counted in the memoryview (so `release()` refuses
+        // while C holds it, and the exporter under it stays pinned by the view's export).
+        // SAFETY: valid view and object (C contract); the memoryview, kept alive by the
+        // view's reference to `obj`, owns its counter and keeps its data in place while the
+        // export is counted.
+        unsafe {
+            refcnt::incref(obj);
+            view.write(Py_buffer {
+                buf: parts.buf.cast(),
+                obj,
+                len: parts.len as Py_ssize_t,
+                itemsize: parts.itemsize as Py_ssize_t,
+                readonly: c_int::from(parts.readonly),
+                ndim: 1,
+                format: null_mut(),
+                shape: null_mut(),
+                strides: null_mut(),
+                suboffsets: null_mut(),
+                internal: counter
+                    .cast_mut()
+                    .cast::<c_void>()
+                    .map_addr(|a| a | EXPORT_TAG),
+            });
+            (*counter).enter();
         }
         return 0;
     }
