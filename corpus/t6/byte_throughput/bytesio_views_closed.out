@@ -1,0 +1,23 @@
+x2-expect 1
+source ba1620615fba8b35befb6b2636ba6a61a324e493db3b4f4861f1c53c4436ee1d
+exit 0
+exception -
+stdout 840
+BufferError Existing exports of data: object cannot be re-sized
+b'ab' b'c'
+1 b'abcx'
+1 b'abcxy'
+BufferError Existing exports of data: object cannot be re-sized
+read ValueError I/O operation on closed file.
+read ValueError I/O operation on closed file.
+readline ValueError I/O operation on closed file.
+read1 ValueError I/O operation on closed file.
+write ValueError I/O operation on closed file.
+write ValueError I/O operation on closed file.
+write ValueError I/O operation on closed file.
+next ValueError I/O operation on closed file.
+TypeError argument should be integer or None, not 'str'
+b'override' b'on' b'e\n' [b'two\n'] []
+[b'one\n', b'two\n'] []
+TypeError descriptor 'read' for '_io.BytesIO' objects doesn't apply to a '_io.StringIO' object
+TypeError descriptor 'write' for '_io.BytesIO' objects doesn't apply to a 'object' object

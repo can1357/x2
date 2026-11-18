@@ -145,6 +145,24 @@ pub(super) fn exact_readinto(
     raw: Value,
     data: &mut [u8],
 ) -> Option<PyResult<Option<usize>>> {
+    // SAFETY: MaybeUninit<u8> has u8's layout; the bytes are initialized already and the read
+    // only writes initialized bytes into this exclusive span.
+    let data = unsafe {
+        core::slice::from_raw_parts_mut(
+            data.as_mut_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+            data.len(),
+        )
+    };
+    exact_readinto_uninit(rt, raw, data)
+}
+
+/// [`exact_readinto`] into uninitialized storage (a result's payload being filled): only the
+/// prefix of the reported count becomes initialized.
+pub(super) fn exact_readinto_uninit(
+    rt: &mut Rt,
+    raw: Value,
+    data: &mut [core::mem::MaybeUninit<u8>],
+) -> Option<PyResult<Option<usize>>> {
     // SAFETY: built-in I/O runs on the runtime embedded in a live VmThread.
     if !unsafe { VmThread::from_rt(rt) }.is_registered_exact(raw, &FILE_IO) {
         return None;
@@ -153,12 +171,29 @@ pub(super) fn exact_readinto(
         Ok(descriptor) => descriptor,
         Err(error) => return Some(Err(error)),
     };
-    Some(match fd::read(rt, descriptor, data) {
+    Some(match fd::read_uninit(rt, descriptor, data) {
         Ok(Ok(count)) => Ok(Some(count)),
         Ok(Err(errno)) if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK => Ok(None),
         Ok(Err(errno)) => Err(fd::raise_errno(rt, errno, Value::NONE)),
         Err(error) => Err(error),
     })
+}
+
+/// Whether an exact `FileIO` is closed, read from its descriptor as CPython's
+/// `_PyFileIO_closed` does for a buffered stream's `fast_closed_checks`: `None` when `raw` is
+/// not an exact `FileIO` (a subclass may override `closed`).
+pub(super) fn exact_closed(rt: &mut Rt, raw: Value) -> Option<bool> {
+    // SAFETY: built-in I/O runs on the runtime embedded in a live VmThread.
+    if !unsafe { VmThread::from_rt(rt) }.is_registered_exact(raw, &FILE_IO) {
+        return None;
+    }
+    native::get::<File>(&raw).map(|file| file.descriptor.get() < 0)
+}
+
+/// [`exact_closed`] for a raw stream the caller already knows is an exact `FileIO` (`FileIO`
+/// is immutable: an instance's class never changes).
+pub(super) fn known_closed(raw: Value) -> bool {
+    native::get::<File>(&raw).is_none_or(|file| file.descriptor.get() < 0)
 }
 
 fn writable_descriptor(rt: &mut Rt, this: Value) -> PyResult<i32> {

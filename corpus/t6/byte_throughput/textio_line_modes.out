@@ -1,0 +1,39 @@
+x2-expect 1
+source aea5b18c45e30b82d0ee7d6dfef21fcbc8a91be0a79541ffb9495316f8a8148d
+exit 0
+exception -
+stdout 3828
+None 2 utf-8 ['one\n', 'two\n', 'three\n', 'fouré\n', '\n', 'last € line\n'] ['one', '\n', 'two\n', 'three\n', ''] ('\r', '\n', '\r\n')
+None 2 latin-1 ['café\n', 'naïve\n', 'line\n', '\n', '\n', '\n', 'end'] ['caf', 'é\n', 'naïv', 'e\n', ''] ('\r', '\r\n')
+None 2 utf-8 ['café\n', 'naïve\n', 'line\n', '\n', '\n', '\n', 'end'] ['caf', 'é\n', 'naïv', 'e\n', ''] ('\r', '\r\n')
+None 8192 utf-8 ['one\n', 'two\n', 'three\n', 'fouré\n', '\n', 'last € line\n'] ['one', '\n', 'two\n', 'three\n', ''] ('\r', '\n', '\r\n')
+None 8192 latin-1 ['café\n', 'naïve\n', 'line\n', '\n', '\n', '\n', 'end'] ['caf', 'é\n', 'naïv', 'e\n', ''] ('\r', '\n', '\r\n')
+None 8192 utf-8 ['café\n', 'naïve\n', 'line\n', '\n', '\n', '\n', 'end'] ['caf', 'é\n', 'naïv', 'e\n', ''] ('\r', '\n', '\r\n')
+'' 2 utf-8 ['one\n', 'two\r\n', 'three\r', 'fouré\n', '\r\n', 'last € line\r'] ['one', '\n', 'two\r', '\n', ''] ('\n', '\r\n')
+'' 2 latin-1 ['café\r\n', 'naïve\r', 'line\n', '\n', '\r', '\r', 'end'] ['caf', 'é\r\n', 'naïv', 'e\r', ''] ('\r', '\r\n')
+'' 2 utf-8 ['café\r\n', 'naïve\r', 'line\n', '\n', '\r', '\r', 'end'] ['caf', 'é\r\n', 'naïv', 'e\r', ''] ('\r', '\r\n')
+'' 8192 utf-8 ['one\n', 'two\r\n', 'three\r', 'fouré\n', '\r\n', 'last € line\r'] ['one', '\n', 'two\r', '\n', ''] ('\r', '\n', '\r\n')
+'' 8192 latin-1 ['café\r\n', 'naïve\r', 'line\n', '\n', '\r', '\r', 'end'] ['caf', 'é\r\n', 'naïv', 'e\r', ''] ('\r', '\n', '\r\n')
+'' 8192 utf-8 ['café\r\n', 'naïve\r', 'line\n', '\n', '\r', '\r', 'end'] ['caf', 'é\r\n', 'naïv', 'e\r', ''] ('\r', '\n', '\r\n')
+'\n' 2 utf-8 ['one\n', 'two\r\n', 'three\rfouré\n', '\r\n', 'last € line\r'] ['one', '\n', 'two\r', '\n', ''] None
+'\n' 2 latin-1 ['café\r\n', 'naïve\rline\n', '\n', '\r\rend'] ['caf', 'é\r\n', 'naïv', 'e\rline\n', ''] None
+'\n' 2 utf-8 ['café\r\n', 'naïve\rline\n', '\n', '\r\rend'] ['caf', 'é\r\n', 'naïv', 'e\rline\n', ''] None
+'\n' 8192 utf-8 ['one\n', 'two\r\n', 'three\rfouré\n', '\r\n', 'last € line\r'] ['one', '\n', 'two\r', '\n', ''] None
+'\n' 8192 latin-1 ['café\r\n', 'naïve\rline\n', '\n', '\r\rend'] ['caf', 'é\r\n', 'naïv', 'e\rline\n', ''] None
+'\n' 8192 utf-8 ['café\r\n', 'naïve\rline\n', '\n', '\r\rend'] ['caf', 'é\r\n', 'naïv', 'e\rline\n', ''] None
+'\r' 2 utf-8 ['one\ntwo\r', '\nthree\r', 'fouré\n\r', '\nlast € line\r'] ['one', '\ntwo\r', '\nthr', 'ee\r', ''] None
+'\r' 2 latin-1 ['café\r', '\nnaïve\r', 'line\n\n\r', '\r', 'end'] ['caf', 'é\r', '\nnaï', 've\r', ''] None
+'\r' 2 utf-8 ['café\r', '\nnaïve\r', 'line\n\n\r', '\r', 'end'] ['caf', 'é\r', '\nnaï', 've\r', ''] None
+'\r' 8192 utf-8 ['one\ntwo\r', '\nthree\r', 'fouré\n\r', '\nlast € line\r'] ['one', '\ntwo\r', '\nthr', 'ee\r', ''] None
+'\r' 8192 latin-1 ['café\r', '\nnaïve\r', 'line\n\n\r', '\r', 'end'] ['caf', 'é\r', '\nnaï', 've\r', ''] None
+'\r' 8192 utf-8 ['café\r', '\nnaïve\r', 'line\n\n\r', '\r', 'end'] ['caf', 'é\r', '\nnaï', 've\r', ''] None
+'\r\n' 2 utf-8 ['one\ntwo\r\n', 'three\rfouré\n\r\n', 'last € line\r'] ['one', '\ntwo\r\n', 'thre', 'e\rfouré\n\r\n', ''] None
+'\r\n' 2 latin-1 ['café\r\n', 'naïve\rline\n\n\r\rend'] ['caf', 'é\r\n', 'naïv', 'e\rline\n\n\r\rend', ''] None
+'\r\n' 2 utf-8 ['café\r\n', 'naïve\rline\n\n\r\rend'] ['caf', 'é\r\n', 'naïv', 'e\rline\n\n\r\rend', ''] None
+'\r\n' 8192 utf-8 ['one\ntwo\r\n', 'three\rfouré\n\r\n', 'last € line\r'] ['one', '\ntwo\r\n', 'thre', 'e\rfouré\n\r\n', ''] None
+'\r\n' 8192 latin-1 ['café\r\n', 'naïve\rline\n\n\r\rend'] ['caf', 'é\r\n', 'naïv', 'e\rline\n\n\r\rend', ''] None
+'\r\n' 8192 utf-8 ['café\r\n', 'naïve\rline\n\n\r\rend'] ['caf', 'é\r\n', 'naïv', 'e\rline\n\n\r\rend', ''] None
+latin-1 [10, 10, 10, 10, 10, 8] ''
+utf-8 [10, 10, 10, 10, 10, 8] ''
+ascii [10, 10, 10, 10, 10, 8] ''
+'ab\n' 3 'c' 'd\n' 6 'ef'

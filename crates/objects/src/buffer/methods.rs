@@ -144,7 +144,7 @@ fn release_view(rt: &mut Rt, this: Value) -> PyResult<()> {
         .borrow()
         .as_ref()
         .is_some_and(|lease| Rc::strong_count(lease) > 1);
-    if view.exports.active() != 0 || (shared && python) {
+    if view.active_exports() != 0 || (shared && python) {
         // A tracing runtime may still own an unreachable slice/export temporary. Reclaim
         // those before explicit release, which fails while views of this one remain, and
         // before a Python exporter's `__release_buffer__` would run in CPython. A native
@@ -152,7 +152,7 @@ fn release_view(rt: &mut Rt, this: Value) -> PyResult<()> {
         // collect before refusing (`ExportCounter::held`).
         rt.collect();
     }
-    let count = view.exports.active();
+    let count = view.active_exports();
     if count != 0 {
         return Err(rt.raise(
             Exc::BufferError,
@@ -290,7 +290,7 @@ fn hex(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value
     view.live(rt)?;
     // The view counts as exported while the separator's methods run (CPython gh-143195):
     // `release()` from them raises `BufferError`.
-    let _pin = ExportCounter::pin(&view.exports);
+    let _pin = ExportCounter::pin(view.exports());
     let data = tobytes(rt, this, &[], Value::NONE)?;
     // Reuse bytes.hex's one implementation of separator validation and signed grouping.
     let name = intern::intern_static(rt, "hex")?;
@@ -459,7 +459,7 @@ fn hash(rt: &mut Rt, this: Value) -> PyResult<Value> {
     {
         // The view counts as exported while the exporter's `__hash__` runs (CPython
         // gh-142664): `release()` from it raises `BufferError`.
-        let _pin = ExportCounter::pin(&view.exports);
+        let _pin = ExportCounter::pin(view.exports());
         hashing::hash(rt, view.visible.get())?;
     }
     view.live(rt)?;

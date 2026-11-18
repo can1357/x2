@@ -442,6 +442,16 @@ pub(super) fn iadd(rt: &mut Rt, this: Value, items: Value) -> PyResult<Value> {
 
 pub(super) fn append_data(rt: &mut Rt, obj: Gc<ByteArray>, data: &[u8]) -> PyResult<()> {
     let pos = obj.len.get();
+    let room = obj.cap.get() - (obj.data.get().addr() - obj.base.get().addr());
+    // Never exported and the bytes and terminator fit after the window: no resize check or
+    // reservation is needed, as `reserve` would find.
+    if !data.is_empty() && obj.exports.get().is_null() && pos + data.len() < room {
+        // SAFETY: the window has room for `data` and the terminator past `pos`; `data`
+        // belongs to another object (callers exclude `obj` itself), so it cannot overlap.
+        unsafe { ptr::copy_nonoverlapping(data.as_ptr(), obj.data.get().add(pos), data.len()) };
+        obj.set_len(pos + data.len());
+        return Ok(());
+    }
     splice(rt, obj, pos, pos, data)
 }
 

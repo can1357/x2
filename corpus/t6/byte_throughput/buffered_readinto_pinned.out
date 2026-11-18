@@ -1,0 +1,37 @@
+x2-expect 1
+source b139109d7efdb3501d89960185795b6aa626c6a45ff5943fe729c7f4675906dd
+exit 0
+exception -
+stdout 1546
+7 b'\x03\n\x11\x18\x1f&-'
+2300 b'4;BI' b'\x00\x00'
+1200 7960 4
+5000 5000 0
+36493 50000 bytearray(b',\x00') 0
+7 b'\x03\n\x11\x18\x1f&-'
+2300 b'4;BI' b'\x00\x00'
+1200 7960 4
+5000 5000 0
+36493 50000 bytearray(b',\x00') 0
+readinto TypeError readinto() argument must be read-write bytes-like object, not bytes
+readinto1 TypeError readinto1() argument must be read-write bytes-like object, not bytes
+readinto TypeError readinto() argument must be read-write bytes-like object, not None
+readinto1 TypeError readinto1() argument must be read-write bytes-like object, not None
+readinto TypeError readinto() argument must be read-write bytes-like object, not memoryview
+readinto1 TypeError readinto1() argument must be read-write bytes-like object, not memoryview
+readinto TypeError readinto() argument must be read-write bytes-like object, not memoryview
+readinto1 TypeError readinto1() argument must be read-write bytes-like object, not memoryview
+readinto TypeError readinto() argument must be read-write bytes-like object, not str
+readinto1 TypeError readinto1() argument must be read-write bytes-like object, not str
+readinto TypeError readinto() argument must be read-write bytes-like object, not int
+readinto1 TypeError readinto1() argument must be read-write bytes-like object, not int
+ValueError readinto of closed file
+resize Existing exports of data: object cannot be re-sized
+3000 3000 True
+acquire 1
+release
+acquire 1
+release
+4 bytearray(b'\x03\n\x11\x18') 2000
+acquire 1
+readinto() argument must be read-write bytes-like object, not Exporter

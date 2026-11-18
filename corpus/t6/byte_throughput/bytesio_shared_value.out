@@ -1,0 +1,11 @@
+x2-expect 1
+source 47d968fb4270dfadd83dfce638b9c62027cbea5e67401fbcc749f25a94d343af
+exit 0
+exception -
+stdout 80
+True True
+True True
+False 0
+b'abcd' b'abcd'
+b'abcdef' b'abcd'
+b'no newline' b''

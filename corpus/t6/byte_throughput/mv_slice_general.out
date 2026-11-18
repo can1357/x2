@@ -1,0 +1,12 @@
+x2-expect 1
+source 4d8a8c9359e5c196a3ccaf7e685e2ac85bf960435e161e00ac4be78720418bb5
+exit 0
+exception -
+stdout 321
+b'\x03\x04\x05\x06\x07\x08' b'\x01\x02\x03' b'\x00\x01' 1022
+3
+released operation forbidden on released memoryview object
+0-dim invalid indexing of 0-dim memory
+(2, 6) (6, 1) [[6, 7, 8, 9, 10, 11], [12, 13, 14, 15, 16, 17]]
+multi multi-dimensional slicing is not implemented
+I 4 12 (8,) [117835012, 252579084, 387323156]

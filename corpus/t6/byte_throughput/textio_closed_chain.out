@@ -1,0 +1,19 @@
+x2-expect 1
+source b3c5ae5898b75402b5b31c8a86a04125ce7fa8fa165188fb9765787dfbac5a0f
+exit 0
+exception -
+stdout 419
+19 False
+'alpha\n' 'beta é\n'
+closed raw: I/O operation on closed file.
+closed raw: I/O operation on closed file.
+closed raw: I/O operation on closed file.
+closed: I/O operation on closed file.
+closed: I/O operation on closed file.
+'alpha\n'
+subclass closed: I/O operation on closed file.
+'beta é\n'
+'alpha\n'
+raw subclass closed: I/O operation on closed file.
+detached: underlying buffer has been detached
+'alpha\n'

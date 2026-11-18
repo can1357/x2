@@ -1,0 +1,27 @@
+x2-expect 1
+source 2decfe6b55cbd77f75267192890a77af96fdfa23daac778e5a372d5b2049c29f
+exit 0
+exception -
+stdout 606
+16000 16000 b'abcdefghijklmnopabcd' b'lmnop'
+3 6 b'abcXYZghij'
+4 16002 b'mn1234' 16002
+1 b'34\x00\x00\x00\x00\x00!' 16008
+0 16008 1 b'\x00!z'
+300000 300000 300000 300000 1200000 b'AB' b'D' 300000
+5 b'hello there' b'hello world'
+1 b'Jello there' b'ello there'
+13 b'first message' 1 b'first message+' b'first message'
+3 2 2
+4 b'subbamv\x01\x00\x02\x00'
+0 4 2 b'heldel'
+TypeError a bytes-like object is required, not 'str'
+TypeError a bytes-like object is required, not 'int'
+TypeError a bytes-like object is required, not 'NoneType'
+[10] 44
+[10, 1] 44
+[2] 36
+[2, 1] 36
+[16, 16, 16] 82
+[100] 134
+[3, 0, 4] 41

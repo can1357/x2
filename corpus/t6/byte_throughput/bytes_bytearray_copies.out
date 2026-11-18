@@ -1,0 +1,20 @@
+x2-expect 1
+source 321e2876f8a88fbe38fa140d021f4deb453a5baa663f7861c01802e92d10b161
+exit 0
+exception -
+stdout 750
+76800 True 76800 True
+b'' bytearray(b'') bytearray(b'')
+b'\x00' bytearray(b'\x00') bytearray(b'\x00')
+b'\x00\x01' bytearray(b'\x00\x01') bytearray(b'\x00\x01')
+b'\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10' bytearray(b'\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10') bytearray(b'\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10')
+bytearray(b'')
+bytearray(b'xyz123') 6
+bytearray(b'')
+bytearray(b'tail!')
+pinned Existing exports of data: object cannot be re-sized
+bytearray(b'other')
+b'from __bytes__' bytearray(b'from __buffer__') b'array __buffer__' bytearray(b'array __buffer__')
+SubBytes b'\x00\x01\x02\x03' bytearray(b'\x00\x01\x02') SubArray
+True True
+encoding encoding without a string argument

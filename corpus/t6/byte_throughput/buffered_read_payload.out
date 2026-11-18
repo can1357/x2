@@ -1,0 +1,23 @@
+x2-expect 1
+source 6c577fb325fa54cb3f48d8edf3dc21cf80949335a85ddb8340d9b64f358cf83e
+exit 0
+exception -
+stdout 836
+(0, b'') (10, b'\x03\n\x11') (990, b'IPW') (2500, b'[bi') (1, b'\xb7') (4321, b'\xbe\xc5\xcc') (30000, b'\xe5\xec\xf3') (12178, b'5<C') (0, b'') (0, b'')
+True 50000 []
+(3, b'\x03\n\x11') (5000, b'\x18\x1f&') (5000, b'\xd0\xd7\xde') (0, b'') (1000, b'\x88\x8f\x96')
+(10, b'\xed\xf4\xfb') (0, b'')
+(0, b'') (10, b'\x03\n\x11') (990, b'IPW') (2500, b'[bi') (1, b'\xb7') (4321, b'\xbe\xc5\xcc') (30000, b'\xe5\xec\xf3') (12178, b'5<C') (0, b'') (0, b'')
+True 50000 [1000, 2000, 1000, 3000, 1000, 29000]
+(3, b'\x03\n\x11') (5000, b'\x18\x1f&') (5000, b'\xd0\xd7\xde') (0, b'') (1000, b'\x88\x8f\x96')
+(10, b'\xed\xf4\xfb') (0, b'')
+ValueError read length must be non-negative or -1
+MemoryError 
+(10, b'\x03\n\x11')
+4 14
+(3, b'els') (2000, b'z\x81\x88') (7, b'*18')
+3 50003 2500 52503
+52503 b';BWXYZel' b'....'
+None None b''
+200 None
+90 None

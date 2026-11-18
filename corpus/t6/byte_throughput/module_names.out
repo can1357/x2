@@ -1,0 +1,31 @@
+x2-expect 1
+source e6d5c2e50f7ca794333d5e392d704ea85c2c141ad3ca5a2e531fa7050950df10
+exit 0
+exception -
+stdout 278
+4498500 True [2999]
+-1
+3
+4496500 seven
+eq zz zz
+eq zz zz
+eq zz zz
+eq zz zz
+2
+['__builtins__', 'i', 'zz']
+get range
+set i 0
+get i
+set x 0
+set i 1
+get i
+set x 1
+get print
+get x
+get abs
+1 3
+99 1999
+local
+NameError name 'missing' is not defined missing
+499500 2 4496500
+499500 True

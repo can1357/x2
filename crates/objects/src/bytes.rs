@@ -258,6 +258,18 @@ pub unsafe fn buffer_export(
     }
 }
 
+/// The export counter of `array`, made on its first use: what every resize of the array
+/// checks. The array owns it; it is valid while the array lives.
+pub fn bytearray_exports(array: Gc<ByteArray>) -> *const ExportCounter {
+    let raw = array.exports.get();
+    if !raw.is_null() {
+        return raw;
+    }
+    let raw = Rc::into_raw(Rc::new(ExportCounter::new()));
+    array.exports.set(raw);
+    raw
+}
+
 fn check_exports(rt: &mut Rt, array: Gc<ByteArray>) -> PyResult<()> {
     let counter = array.exports.get();
     // SAFETY: a nonnull counter is owned by a strong reference in the live array, which
@@ -367,9 +379,9 @@ pub fn from_bytes(rt: &mut Rt, data: &[u8]) -> PyResult<Value> {
 /// `Ok(Ok(n))`); `Ok(Err(e))` and `Err` pass through with nothing published.
 ///
 /// The fresh object stays rooted while `fill` runs, which may release the GIL or run Python
-/// (a signal handler). A short result is copied into a right-sized object when it uses less
-/// than half the payload, else the object is shortened in place (CPython's
-/// `_PyBytes_Resize`), the capacity past it staying unused.
+/// (a signal handler). A result that uses less than half the payload, or at most one byte,
+/// is copied into exact-size or cached bytes; the unused allocation is reclaimed immediately
+/// if it fits the nursery. Other results finish in place without copying.
 pub fn from_filled<E>(
     rt: &mut Rt,
     capacity: usize,
@@ -384,6 +396,7 @@ pub fn from_filled<E>(
     let data = data_ptr(obj);
     // SAFETY: the allocation holds `capacity` payload bytes and the terminator.
     unsafe { data.add(capacity).write(0) };
+    let allocation = rt.heap().unpublished_allocation(size);
     let roots = [obj.value(rt)];
     let mut range = abi::RootRange::new(roots.as_ptr(), roots.len());
     // SAFETY: `roots` and `range` stay at fixed addresses in this frame until unlinked below.
@@ -391,21 +404,40 @@ pub fn from_filled<E>(
     // SAFETY: the unpublished payload is `capacity` bytes that nothing else refers to.
     let payload = unsafe { slice::from_raw_parts_mut(data.cast::<MaybeUninit<u8>>(), capacity) };
     let filled = fill(rt, payload);
+    // `obj` stays rooted until its payload is no longer read: copying a short result
+    // allocates, and a collection there must not free the source.
+    let mut in_place = false;
+    let result = match filled {
+        Ok(Ok(count)) => {
+            let count = count.min(capacity);
+            if count > 1 && count >= capacity / 2 {
+                obj.len.set(count);
+                // SAFETY: `count` is within the allocation, including the terminator.
+                unsafe { data.add(count).write(0) };
+                in_place = true;
+                Ok(Ok(obj.value(rt)))
+            } else {
+                // SAFETY: `fill` initialised this prefix of the rooted object's payload.
+                let written = unsafe { slice::from_raw_parts(data, count) };
+                from_bytes(rt, written).map(Ok)
+            }
+        }
+        Ok(Err(error)) => Ok(Err(error)),
+        Err(raised) => Err(raised),
+    };
     // SAFETY: linked above in this frame.
     unsafe { rt.th.unlink_roots(&raw mut range) };
-    let count = match filled? {
-        Ok(count) => count.min(capacity),
-        Err(error) => return Ok(Err(error)),
-    };
-    // SAFETY: `fill` initialised the first `count` payload bytes.
-    let written = unsafe { slice::from_raw_parts(data, count) };
-    if count <= 1 || count < capacity / 2 {
-        return from_bytes(rt, written).map(Ok);
+    if in_place {
+        return result;
     }
-    obj.len.set(count);
-    // SAFETY: `count` is within the payload; the terminator follows the shortened window.
-    unsafe { data.add(count).write(0) };
-    Ok(Ok(obj.value(rt)))
+    if let Some(allocation) = allocation {
+        // SAFETY: the root is gone, and the result cannot refer to the unpublished object.
+        unsafe {
+            rt.heap_mut()
+                .discard_unpublished_bytes(obj.header_ptr(), allocation);
+        }
+    }
+    result
 }
 
 /// Builds exact bytes in place from a zeroed slice without an intermediate buffer.
@@ -427,6 +459,45 @@ pub fn from_fn(rt: &mut Rt, len: usize, fill: impl FnOnce(&mut [u8])) -> PyResul
     obj.hash.set(-1);
     // SAFETY: the allocation is zeroed and remains unpublished until filling finishes.
     fill(unsafe { slice::from_raw_parts_mut(obj.as_ptr().add(1).cast(), len) });
+    Ok(obj.value(rt))
+}
+
+/// [`from_fn`] for a `fill` that writes every byte, so the payload is not cleared first.
+///
+/// # Safety
+/// `fill` initialises all `len` bytes of the slice it is given, without running Python or
+/// allocating through this runtime.
+unsafe fn from_fn_uninit(
+    rt: &mut Rt,
+    len: usize,
+    fill: impl FnOnce(&mut [MaybeUninit<u8>]),
+) -> PyResult<Value> {
+    if len <= 1 {
+        let mut one = [MaybeUninit::new(0_u8); 1];
+        fill(&mut one[..len]);
+        // SAFETY: `one` started initialised and `fill` only writes initialised bytes.
+        let one = unsafe { one[0].assume_init() };
+        return from_bytes(rt, &[one][..len]);
+    }
+    let size = size_of::<Bytes>()
+        .checked_add(len)
+        .and_then(|size| size.checked_add(1))
+        .filter(|size| isize::try_from(*size).is_ok())
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
+    // SAFETY: len and hash are set before anything can allocate and the payload is written
+    // below before publication; it holds no references, so the collector never reads it.
+    let obj = unsafe { rt.alloc_uninit::<Bytes>(rt.ty(BuiltinType::Bytes), size)? };
+    obj.len.set(len);
+    obj.hash.set(-1);
+    let data = data_ptr(obj);
+    // SAFETY: the allocation holds `len` payload bytes and the terminator, unpublished.
+    unsafe {
+        data.add(len).write(0);
+        fill(slice::from_raw_parts_mut(
+            data.cast::<MaybeUninit<u8>>(),
+            len,
+        ));
+    }
     Ok(obj.value(rt))
 }
 
@@ -471,8 +542,9 @@ pub fn read_buffer(rt: &mut Rt, len: usize) -> PyResult<Value> {
     Ok(array.value(rt))
 }
 
-/// The end of a native `readinto` request into `buffer`, from [`read_buffer`], that reported
-/// `read` bytes (at most the buffer's size): CPython's `buffer.resize(read)` then
+/// Ends a native `readinto` request into `buffer` (from [`read_buffer`]) that read `read` bytes.
+///
+/// `read` is at most the buffer's size. This is CPython's `buffer.resize(read)` then
 /// `buffer.take_bytes()`, which raise `BufferError` while the reader keeps an export of the
 /// buffer (gh-60107), return its first `read` bytes and leave it empty.
 ///
@@ -511,7 +583,14 @@ pub fn take_read(rt: &mut Rt, buffer: Value, read: usize) -> PyResult<Value> {
 
 fn array_new(rt: &mut Rt, ty: Gc<Type>, data: &[u8]) -> PyResult<Value> {
     let array = rt.alloc::<ByteArray>(ty, size_of::<ByteArray>())?;
-    replace_array(rt, array, data)?;
+    if !data.is_empty() {
+        // The bytes and the terminator, as `PyByteArray_FromStringAndSize` allocates.
+        let base = rt.buffer_alloc::<u8>(data.len() + 1)?;
+        // SAFETY: the fresh buffer holds `data.len() + 1` bytes and cannot overlap `data`.
+        unsafe { ptr::copy_nonoverlapping(data.as_ptr(), base.as_ptr(), data.len()) };
+        array.replace_storage(rt, base.as_ptr(), data.len() + 1);
+        array.set_len(data.len());
+    }
     Ok(array.value(rt))
 }
 
@@ -608,6 +687,35 @@ fn build(rt: &mut Rt, this: Value, len: usize, fill: impl FnOnce(&mut [u8])) -> 
         obj.value(rt)
     } else {
         from_fn(rt, len, fill)?
+    };
+    black_box(this);
+    Ok(result)
+}
+
+/// [`build`] for a `fill` that writes every byte, so the result is not cleared first.
+///
+/// # Safety
+/// `fill` initialises all `len` bytes of the slice it is given, without running Python or
+/// allocating through this runtime.
+unsafe fn build_uninit(
+    rt: &mut Rt,
+    this: Value,
+    len: usize,
+    fill: impl FnOnce(&mut [MaybeUninit<u8>]),
+) -> PyResult<Value> {
+    let result = if Gc::<ByteArray>::downcast(this).is_some() {
+        let obj = rt.alloc::<ByteArray>(rt.ty(BuiltinType::ByteArray), size_of::<ByteArray>())?;
+        reserve(rt, obj, len)?;
+        if len != 0 {
+            // SAFETY: the fresh storage holds `len` bytes and a terminator nothing refers to;
+            // the caller's `fill` initialises the bytes before `set_len` publishes them.
+            fill(unsafe { slice::from_raw_parts_mut(obj.data.get().cast(), len) });
+            obj.set_len(len);
+        }
+        obj.value(rt)
+    } else {
+        // SAFETY: forwarded caller contract.
+        unsafe { from_fn_uninit(rt, len, fill)? }
     };
     black_box(this);
     Ok(result)
@@ -913,11 +1021,14 @@ fn concat_data(rt: &mut Rt, this: Value, lhs: View, rhs: &[u8]) -> PyResult<Valu
         .len()
         .checked_add(rhs.len())
         .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
-    let result = build(rt, this, n, |out| {
-        let (head, tail) = out.split_at_mut(lhs.len());
-        head.copy_from_slice(lhs.data());
-        tail.copy_from_slice(rhs);
-    });
+    // SAFETY: the two copies write all `n` bytes.
+    let result = unsafe {
+        build_uninit(rt, this, n, |out| {
+            let (head, tail) = out.split_at_mut(lhs.len());
+            head.write_copy_of_slice(lhs.data());
+            tail.write_copy_of_slice(rhs);
+        })
+    };
     black_box(this);
     result
 }
@@ -977,13 +1088,16 @@ fn repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
         .checked_mul(count)
         .filter(|n| isize::try_from(*n).is_ok())
         .ok_or_else(|| rt.raise(Exc::OverflowError, "repeated bytes are too long"))?;
-    build(rt, this, n, |out| {
-        if !out.is_empty() {
-            out[..view.len()].copy_from_slice(view.data());
-            // SAFETY: `out` is a whole writable slice whose first copy is in place.
-            unsafe { fill_repeated(out.as_mut_ptr(), out.len(), view.len()) };
-        }
-    })
+    // SAFETY: the first copy and `fill_repeated` write all `n` bytes.
+    unsafe {
+        build_uninit(rt, this, n, |out| {
+            if !out.is_empty() {
+                out[..view.len()].write_copy_of_slice(view.data());
+                // SAFETY: `out` is a whole writable slice whose first copy is in place.
+                fill_repeated(out.as_mut_ptr().cast(), out.len(), view.len());
+            }
+        })
+    }
 }
 fn modulo(rt: &mut Rt, this: Value, args: Value) -> PyResult<Value> {
     crate::buffer::with_bytes_rt(rt, this, |rt, _| format::percent_bytes(rt, this, args))
@@ -1231,6 +1345,19 @@ fn bytes_new(rt: &mut Rt, class: Value, args: &[Value], kw: Value) -> PyResult<V
         return alloc_bytes_raw(rt, ty, count).map(|obj| obj.value(rt));
     }
     if !bound[0].is_missing() && bound[1].is_missing() && bound[2].is_missing() {
+        if ty == rt.ty(BuiltinType::Bytes)
+            && let Some(source @ View::Array(_)) = View::exact(rt, bound[0])
+        {
+            // An exact bytearray has neither `__bytes__` nor a Python `__buffer__`: copy its
+            // window straight into the result, read after the allocation.
+            // SAFETY: the copy writes all `len` bytes; the rooted argument keeps the array,
+            // and the allocation runs no Python that could resize it.
+            return unsafe {
+                from_fn_uninit(rt, source.len(), |out| {
+                    out.write_copy_of_slice(source.data());
+                })
+            };
+        }
         if let Some(value) = call::call_slot(rt, Slot::Bytes, bound[0], &[])? {
             let Some(bytes) = Gc::<Bytes>::downcast(value) else {
                 return Err(typeops::bad_result(
@@ -1306,6 +1433,23 @@ fn array_init(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<V
             array.set_len(count);
         } else {
             array.discard(rt);
+        }
+        return Ok(Value::NONE);
+    }
+    if bound[1].is_missing()
+        && bound[2].is_missing()
+        && let Some(source) = View::exact(rt, bound[0])
+    {
+        // Exact bytes or another exact bytearray (this one is empty by now): one copy
+        // into the new storage, as `PyByteArray`'s buffer path makes, with no snapshot.
+        let len = source.len();
+        reserve(rt, array, len)?;
+        if len != 0 {
+            // SAFETY: the reservation holds `len` bytes; the source is a distinct object
+            // (this array was emptied above), rooted by the argument, and reserving ran no
+            // Python that could resize it.
+            unsafe { ptr::copy_nonoverlapping(source.data().as_ptr(), array.data.get(), len) };
+            array.set_len(len);
         }
         return Ok(Value::NONE);
     }

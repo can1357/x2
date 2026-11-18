@@ -25,6 +25,11 @@ pub static ERROR_TYPE: TypeKey = TypeKey::new("struct.error");
 pub static COMPILED_TYPE: TypeKey = TypeKey::new("_struct._Format");
 /// Interpreter-local, bounded module-function format cache.
 pub static CACHE: StateKey = StateKey::new("_struct.cache");
+/// The format object of the last cache hit or insertion, compared by identity before the
+/// cache dict is consulted.
+static LAST_FORMAT: StateKey = StateKey::new("_struct.last_format");
+/// The Struct cached for [`LAST_FORMAT`].
+static LAST_STRUCT: StateKey = StateKey::new("_struct.last_struct");
 
 // SAFETY: compiled layouts own only byte buffers and numeric metadata, with no GC edges.
 unsafe impl native::NativeObject for format::Compiled {
@@ -271,6 +276,11 @@ fn cache(rt: &mut Rt) -> PyResult<Gc<Dict>> {
 }
 
 fn cached(rt: &mut Rt, format: Value) -> PyResult<Value> {
+    // The same format object as last time (a constant in a loop) needs no dict probe.
+    if vm(rt).state(&LAST_FORMAT) == format {
+        return Ok(vm(rt).state(&LAST_STRUCT));
+    }
+    let original = format;
     // CPython keys the cache by `str`: an equal `bytes` and `str` format would collide and be
     // compared, a `BytesWarning` under `-bb`.
     let ascii = Gc::<bytes::Bytes>::downcast(format)
@@ -286,6 +296,7 @@ fn cached(rt: &mut Rt, format: Value) -> PyResult<Value> {
     };
     let cache = cache(rt)?;
     if let Some(value) = dict::lookup(rt, cache, format)? {
+        remember(rt, original, value);
         return Ok(value);
     }
     let value = new_layout(rt, format)?;
@@ -297,12 +308,19 @@ fn cached(rt: &mut Rt, format: Value) -> PyResult<Value> {
         dict::clear(rt, cache);
     }
     dict::setitem(rt, cache, format, result)?;
+    remember(rt, original, result);
     Ok(result)
+}
+
+fn remember(rt: &mut Rt, format: Value, structure: Value) {
+    vm(rt).set_state(&LAST_FORMAT, format);
+    vm(rt).set_state(&LAST_STRUCT, structure);
 }
 
 fn clearcache(rt: &mut Rt, _: Value) -> PyResult<Value> {
     let cache = cache(rt)?;
     dict::clear(rt, cache);
+    remember(rt, Value::UNBOUND, Value::UNBOUND);
     Ok(Value::NONE)
 }
 
@@ -365,20 +383,26 @@ fn struct_pack(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             ),
         ));
     }
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(format.size)
-        .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-    output.resize(format.size, 0);
-    codec::pack(rt, format, args, &mut codec::Target::Bytes(&mut output))?;
-    // A conversion callback may reinitialize the Struct: CPython finishes its writer with
-    // the current size, which must not exceed the allocation made for the original one.
-    let current = compiled(rt, this)?;
-    let size = layout(&current).size;
-    if size > output.len() {
-        return Err(rt.raise(Exc::ValueError, "size larger than allocated size"));
-    }
-    bytes::from_bytes(rt, &output[..size])
+    // Packed straight into the result's payload, zeroed first for the padding bytes.
+    let capacity = format.size;
+    let packed = bytes::from_filled(rt, capacity, |rt, payload| {
+        // SAFETY: the payload is writable for its length; zeroing initialises every byte.
+        let output = unsafe {
+            payload.as_mut_ptr().write_bytes(0, payload.len());
+            core::slice::from_raw_parts_mut(payload.as_mut_ptr().cast::<u8>(), payload.len())
+        };
+        codec::pack(rt, format, args, &mut codec::Target::Bytes(output))?;
+        // A conversion callback may reinitialize the Struct: CPython finishes its writer with
+        // the current size, which must not exceed the allocation made for the original one.
+        let current = compiled(rt, this)?;
+        let size = layout(&current).size;
+        if size > capacity {
+            return Err(rt.raise(Exc::ValueError, "size larger than allocated size"));
+        }
+        Ok(Ok::<usize, core::convert::Infallible>(size))
+    })?;
+    let Ok(packed) = packed;
+    Ok(packed)
 }
 
 #[derive(Clone, Copy)]
@@ -555,6 +579,12 @@ fn pack_into(rt: &mut Rt, this: Value, args: &[Value], position: usize) -> PyRes
 }
 
 fn record(rt: &mut Rt, format: &format::Compiled, view: Value, position: usize) -> PyResult<Value> {
+    // Exact bytes cannot change or move, and the caller keeps `view` reachable.
+    if rt.is_exact(view, BuiltinType::Bytes) {
+        let data = Gc::<bytes::Bytes>::downcast(view).expect("exact bytes");
+        let data = &bytes::as_bytes(&data)[position..position + format.size];
+        return codec::unpack(rt, format, data);
+    }
     if rt.has_type_flags(view, TypeFlags::BYTES_SUBCLASS) {
         return buffer::with_bytes_rt(rt, view, |rt, data| {
             codec::unpack(rt, format, &data[position..position + format.size])
@@ -692,18 +722,29 @@ fn iterator_hint(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn iterator_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let structure = field(rt, this, 0);
-    if structure.is_none() {
-        return Err(rt.raise(Exc::StopIteration, ErrArg::Empty));
+    match iterator_step(rt, this)? {
+        Some(item) => Ok(item),
+        None => Err(rt.raise(Exc::StopIteration, ErrArg::Empty)),
     }
-    let view = field(rt, this, 1);
-    let position = int::to_i64(field(rt, this, 2)).expect("iterator position") as usize;
-    let length = int::to_i64(field(rt, this, 3)).expect("iterator length") as usize;
+}
+
+/// The iterator's native step ([`Type::iternext`]): `Ok(None)` once exhausted, when it lets
+/// go of its Struct and buffer.
+fn iterator_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    // The fields live in the iterator's own allocation: valid across the calls below.
+    let fields = rt.fields(this).expect("_struct fixed fields");
+    let structure = fields.get(0);
+    if structure.is_none() {
+        return Ok(None);
+    }
+    let view = fields.get(1);
+    let position = int::to_i64(fields.get(2)).expect("iterator position") as usize;
+    let length = int::to_i64(fields.get(3)).expect("iterator length") as usize;
     if position >= length {
         store(rt, this, 0, Value::NONE);
         store(rt, this, 1, Value::NONE);
         release(rt, view)?;
-        return Err(rt.raise(Exc::StopIteration, ErrArg::Empty));
+        return Ok(None);
     }
     let value = compiled(rt, structure)?;
     let format = layout(&value);
@@ -718,8 +759,8 @@ fn iterator_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     )?;
     let result = record(rt, format, view, position);
     let position = int::from_i64(rt, (position + format.size) as i64)?;
-    store(rt, this, 2, position);
-    result
+    fields.set(rt, 2, position);
+    result.map(Some)
 }
 
 fn module_pack(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -969,6 +1010,10 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
             },
             &[],
         )?;
+        // `__iter__` returns the iterator itself, and the type cannot be subclassed.
+        iterator
+            .iternext
+            .set(Some(iterator_step as objects::IterNextFn));
         vm.register_type(&UNPACK_ITERATOR_TYPE, iterator);
     }
     let module = crate::module::new(vm, "_struct")?;

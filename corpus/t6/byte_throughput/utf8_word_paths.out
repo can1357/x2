@@ -1,0 +1,109 @@
+x2-expect 1
+source f2c5fa3a231ca6cc8645fa2e7208b685b285318bd34ffeba269856c8e2e3dae5
+exit 0
+exception -
+stdout 7573
+'a' ok; 'é' ok; 'ÿ' ok; 'Ā' ok; '€' ok; '😀' ok; '\n' ok; 
+latin range 384
+c080 0 0 1 invalid start byte | '��tail' '\udcc0\udc80tail'
+c080 3 3 4 invalid start byte | 'abc��tail' 'abc\udcc0\udc80tail'
+c080 8 8 9 invalid start byte | 'abcdefgh��tail' 'abcdefgh\udcc0\udc80tail'
+c080 15 15 16 invalid start byte | 'abcdefghijklmno��tail' 'abcdefghijklmno\udcc0\udc80tail'
+end c080 10 11 invalid start byte
+c1bf 0 0 1 invalid start byte | '��tail' '\udcc1\udcbftail'
+c1bf 3 3 4 invalid start byte | 'abc��tail' 'abc\udcc1\udcbftail'
+c1bf 8 8 9 invalid start byte | 'abcdefgh��tail' 'abcdefgh\udcc1\udcbftail'
+c1bf 15 15 16 invalid start byte | 'abcdefghijklmno��tail' 'abcdefghijklmno\udcc1\udcbftail'
+end c1bf 10 11 invalid start byte
+e08080 0 0 1 invalid continuation byte | '���tail' '\udce0\udc80\udc80tail'
+e08080 3 3 4 invalid continuation byte | 'abc���tail' 'abc\udce0\udc80\udc80tail'
+e08080 8 8 9 invalid continuation byte | 'abcdefgh���tail' 'abcdefgh\udce0\udc80\udc80tail'
+e08080 15 15 16 invalid continuation byte | 'abcdefghijklmno���tail' 'abcdefghijklmno\udce0\udc80\udc80tail'
+end e08080 10 11 invalid continuation byte
+e09fbf 0 0 1 invalid continuation byte | '���tail' '\udce0\udc9f\udcbftail'
+e09fbf 3 3 4 invalid continuation byte | 'abc���tail' 'abc\udce0\udc9f\udcbftail'
+e09fbf 8 8 9 invalid continuation byte | 'abcdefgh���tail' 'abcdefgh\udce0\udc9f\udcbftail'
+e09fbf 15 15 16 invalid continuation byte | 'abcdefghijklmno���tail' 'abcdefghijklmno\udce0\udc9f\udcbftail'
+end e09fbf 10 11 invalid continuation byte
+eda080 0 0 1 invalid continuation byte | '���tail' '\udced\udca0\udc80tail'
+eda080 3 3 4 invalid continuation byte | 'abc���tail' 'abc\udced\udca0\udc80tail'
+eda080 8 8 9 invalid continuation byte | 'abcdefgh���tail' 'abcdefgh\udced\udca0\udc80tail'
+eda080 15 15 16 invalid continuation byte | 'abcdefghijklmno���tail' 'abcdefghijklmno\udced\udca0\udc80tail'
+end eda080 10 11 invalid continuation byte
+edbfbf 0 0 1 invalid continuation byte | '���tail' '\udced\udcbf\udcbftail'
+edbfbf 3 3 4 invalid continuation byte | 'abc���tail' 'abc\udced\udcbf\udcbftail'
+edbfbf 8 8 9 invalid continuation byte | 'abcdefgh���tail' 'abcdefgh\udced\udcbf\udcbftail'
+edbfbf 15 15 16 invalid continuation byte | 'abcdefghijklmno���tail' 'abcdefghijklmno\udced\udcbf\udcbftail'
+end edbfbf 10 11 invalid continuation byte
+f0808080 0 0 1 invalid continuation byte | '����tail' '\udcf0\udc80\udc80\udc80tail'
+f0808080 3 3 4 invalid continuation byte | 'abc����tail' 'abc\udcf0\udc80\udc80\udc80tail'
+f0808080 8 8 9 invalid continuation byte | 'abcdefgh����tail' 'abcdefgh\udcf0\udc80\udc80\udc80tail'
+f0808080 15 15 16 invalid continuation byte | 'abcdefghijklmno����tail' 'abcdefghijklmno\udcf0\udc80\udc80\udc80tail'
+end f0808080 10 11 invalid continuation byte
+f08fbfbf 0 0 1 invalid continuation byte | '����tail' '\udcf0\udc8f\udcbf\udcbftail'
+f08fbfbf 3 3 4 invalid continuation byte | 'abc����tail' 'abc\udcf0\udc8f\udcbf\udcbftail'
+f08fbfbf 8 8 9 invalid continuation byte | 'abcdefgh����tail' 'abcdefgh\udcf0\udc8f\udcbf\udcbftail'
+f08fbfbf 15 15 16 invalid continuation byte | 'abcdefghijklmno����tail' 'abcdefghijklmno\udcf0\udc8f\udcbf\udcbftail'
+end f08fbfbf 10 11 invalid continuation byte
+f4908080 0 0 1 invalid continuation byte | '����tail' '\udcf4\udc90\udc80\udc80tail'
+f4908080 3 3 4 invalid continuation byte | 'abc����tail' 'abc\udcf4\udc90\udc80\udc80tail'
+f4908080 8 8 9 invalid continuation byte | 'abcdefgh����tail' 'abcdefgh\udcf4\udc90\udc80\udc80tail'
+f4908080 15 15 16 invalid continuation byte | 'abcdefghijklmno����tail' 'abcdefghijklmno\udcf4\udc90\udc80\udc80tail'
+end f4908080 10 11 invalid continuation byte
+f5808080 0 0 1 invalid start byte | '����tail' '\udcf5\udc80\udc80\udc80tail'
+f5808080 3 3 4 invalid start byte | 'abc����tail' 'abc\udcf5\udc80\udc80\udc80tail'
+f5808080 8 8 9 invalid start byte | 'abcdefgh����tail' 'abcdefgh\udcf5\udc80\udc80\udc80tail'
+f5808080 15 15 16 invalid start byte | 'abcdefghijklmno����tail' 'abcdefghijklmno\udcf5\udc80\udc80\udc80tail'
+end f5808080 10 11 invalid start byte
+80 0 0 1 invalid start byte | '�tail' '\udc80tail'
+80 3 3 4 invalid start byte | 'abc�tail' 'abc\udc80tail'
+80 8 8 9 invalid start byte | 'abcdefgh�tail' 'abcdefgh\udc80tail'
+80 15 15 16 invalid start byte | 'abcdefghijklmno�tail' 'abcdefghijklmno\udc80tail'
+end 80 10 11 invalid start byte
+bf 0 0 1 invalid start byte | '�tail' '\udcbftail'
+bf 3 3 4 invalid start byte | 'abc�tail' 'abc\udcbftail'
+bf 8 8 9 invalid start byte | 'abcdefgh�tail' 'abcdefgh\udcbftail'
+bf 15 15 16 invalid start byte | 'abcdefghijklmno�tail' 'abcdefghijklmno\udcbftail'
+end bf 10 11 invalid start byte
+ff 0 0 1 invalid start byte | '�tail' '\udcfftail'
+ff 3 3 4 invalid start byte | 'abc�tail' 'abc\udcfftail'
+ff 8 8 9 invalid start byte | 'abcdefgh�tail' 'abcdefgh\udcfftail'
+ff 15 15 16 invalid start byte | 'abcdefghijklmno�tail' 'abcdefghijklmno\udcfftail'
+end ff 10 11 invalid start byte
+e282 0 0 2 invalid continuation byte | '�tail' '\udce2\udc82tail'
+e282 3 3 5 invalid continuation byte | 'abc�tail' 'abc\udce2\udc82tail'
+e282 8 8 10 invalid continuation byte | 'abcdefgh�tail' 'abcdefgh\udce2\udc82tail'
+e282 15 15 17 invalid continuation byte | 'abcdefghijklmno�tail' 'abcdefghijklmno\udce2\udc82tail'
+end e282 10 12 unexpected end of data
+e2 0 0 1 invalid continuation byte | '�tail' '\udce2tail'
+e2 3 3 4 invalid continuation byte | 'abc�tail' 'abc\udce2tail'
+e2 8 8 9 invalid continuation byte | 'abcdefgh�tail' 'abcdefgh\udce2tail'
+e2 15 15 16 invalid continuation byte | 'abcdefghijklmno�tail' 'abcdefghijklmno\udce2tail'
+end e2 10 11 unexpected end of data
+f09f98 0 0 3 invalid continuation byte | '�tail' '\udcf0\udc9f\udc98tail'
+f09f98 3 3 6 invalid continuation byte | 'abc�tail' 'abc\udcf0\udc9f\udc98tail'
+f09f98 8 8 11 invalid continuation byte | 'abcdefgh�tail' 'abcdefgh\udcf0\udc9f\udc98tail'
+f09f98 15 15 18 invalid continuation byte | 'abcdefghijklmno�tail' 'abcdefghijklmno\udcf0\udc9f\udc98tail'
+end f09f98 10 13 unexpected end of data
+e228a1 0 0 1 invalid continuation byte | '�(�tail' '\udce2(\udca1tail'
+e228a1 3 3 4 invalid continuation byte | 'abc�(�tail' 'abc\udce2(\udca1tail'
+e228a1 8 8 9 invalid continuation byte | 'abcdefgh�(�tail' 'abcdefgh\udce2(\udca1tail'
+e228a1 15 15 16 invalid continuation byte | 'abcdefghijklmno�(�tail' 'abcdefghijklmno\udce2(\udca1tail'
+end e228a1 10 11 invalid continuation byte
+f09f28 0 0 2 invalid continuation byte | '�(tail' '\udcf0\udc9f(tail'
+f09f28 3 3 5 invalid continuation byte | 'abc�(tail' 'abc\udcf0\udc9f(tail'
+f09f28 8 8 10 invalid continuation byte | 'abcdefgh�(tail' 'abcdefgh\udcf0\udc9f(tail'
+f09f28 15 15 17 invalid continuation byte | 'abcdefghijklmno�(tail' 'abcdefghijklmno\udcf0\udc9f(tail'
+end f09f28 10 12 invalid continuation byte
+'' e282 0 2 unexpected end of data / 0
+'abcdefghijk' e282 0 2 unexpected end of data / 11
+'été ' e282 0 2 unexpected end of data / 6
+'' f09f98 0 3 unexpected end of data / 0
+'abcdefghijk' f09f98 0 3 unexpected end of data / 11
+'été ' f09f98 0 3 unexpected end of data / 6
+'' c3 0 1 unexpected end of data / 0
+'abcdefghijk' c3 0 1 unexpected end of data / 11
+'été ' c3 0 1 unexpected end of data / 6
+'€'  '' / 3
+'abcdefghijk€'  '' / 14
+'été €'  '' / 9

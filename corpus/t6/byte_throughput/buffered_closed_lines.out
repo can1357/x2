@@ -1,0 +1,18 @@
+x2-expect 1
+source ec55c5e9feb7f696ab11476543cebd11ff1becd41c60f13b4928d70d64cb6dba
+exit 0
+exception -
+stdout 508
+(5, b'ne ') (985, b'x\nl')
+ValueError read of closed file
+ValueError readline of closed file
+ValueError peek of closed file
+ValueError readline of closed file
+ValueError readinto of closed file
+ValueError read of closed file
+(3, b'ine') (4, b' 0 ') (900, b'lin')
+3001 b'line 0 \n' b'line 2999 xx\n' b'tail' True
+3001 b'line 0 \n' b'line 2999 xx\n' b'tail' True
+3001 b'line 0 \n' b'line 2999 xx\n' b'tail' True
+b'line 0 \n' b'line 1 x\n' b'line ' b'2 xx\n' 2998
+False ValueError I/O operation on closed file.

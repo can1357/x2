@@ -1,0 +1,25 @@
+x2-expect 1
+source c48a62cce0f93d9f191cb7bf2bd13febfd5f03b6ef21b36a40dac76ba0a1d1ff
+exit 0
+exception -
+stdout 548
+bytes 64 1b8546f9a8ff b'\xff\xf8\xf1\xea\xe3' b''
+bytearray 64 1b8546f9a8ff bytearray(b'\xff\xf8\xf1\xea\xe3') bytearray(b'')
+bytes 0 da39a3ee5e6b
+bytes 1 86f7e437faa5
+bytes 1 e9d71f5ee7c9
+bytes 4 81fe8bfe8757
+bytes 225901 bc13a5a2b625
+bytes 451800 32f93335c613
+bytearray 3 66b27417d37e
+bytearray 451800 32f93335c613
+24000 5df5cc83dd40
+bytes 0 da39a3ee5e6b
+bytes 0 da39a3ee5e6b
+bytes 1 11f6ad8ec52a
+bytes 7 2db6d21d365f
+bytes 131072 13ac662bca3a
+bytes 300003 1fe8b2cc907f
+bytearray 6 1863a4a99253
+bytearray 0 da39a3ee5e6b
+bytes 677700 7fd26d8bec8f

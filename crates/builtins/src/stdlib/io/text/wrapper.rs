@@ -5,8 +5,11 @@ mod position;
 
 struct Text {
     buffer: Cell<Value>,
+    /// CPython's cached raw stream: an exact `FileIO` under an exact buffered `buffer` at
+    /// construction, whose own state answers the `closed` checks of an exact wrapper.
+    raw: Cell<Value>,
     encoder: Cell<Value>,
-    native_utf8: Cell<bool>,
+    native: Cell<codec::Native>,
     write_newline: Cell<&'static [u8]>,
     decoder: Cell<Value>,
     encoding: Cell<Value>,
@@ -47,6 +50,7 @@ unsafe impl native::NativeObject for Text {
     fn trace(&self, tracer: &mut gc::Tracer) {
         for value in [
             self.buffer.get(),
+            self.raw.get(),
             self.encoder.get(),
             self.decoder.get(),
             self.encoding.get(),
@@ -99,22 +103,55 @@ pub(super) fn is_standard(this: Value) -> bool {
 }
 
 fn ready(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if !state(&this).initialized.get() {
+    let stream = state(&this);
+    if !stream.initialized.get() {
         return Err(rt.raise(Exc::ValueError, "I/O operation on uninitialized object"));
     }
-    if state(&this).detached.get() {
+    if stream.detached.get() {
         return Err(rt.raise(Exc::ValueError, "underlying buffer has been detached"));
     }
-    Ok(state(&this).buffer.get())
+    Ok(stream.buffer.get())
 }
 
 fn open(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let buffer = ready(rt, this)?;
-    let closed = super::super::buffered::stream_closed(rt, buffer)?;
-    if number::truthy(rt, closed)? {
+    let raw = state(&this).raw.get();
+    // SAFETY: installed methods receive the runtime embedded in a live VmThread.
+    let closed = if !raw.is_none()
+        && unsafe { VmThread::from_rt(rt) }.is_registered_exact(this, &TEXT_IO_WRAPPER)
+    {
+        super::super::file::closed(rt, raw)?.as_bool()
+    } else {
+        let closed = super::super::buffered::stream_closed(rt, buffer)?;
+        number::truthy(rt, closed)?
+    };
+    if closed {
         return Err(closed_error(rt));
     }
     Ok(buffer)
+}
+
+/// The raw stream CPython caches for `closed` checks: the `raw` of an exact buffered
+/// reader, writer or random-access stream when that is an exact `FileIO`, else `None`.
+fn file_raw(rt: &mut Rt, buffer: Value) -> PyResult<Value> {
+    // SAFETY: installed methods receive the runtime embedded in a live VmThread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if !(vm.is_registered_exact(buffer, &super::super::BUFFERED_READER)
+        || vm.is_registered_exact(buffer, &super::super::BUFFERED_WRITER)
+        || vm.is_registered_exact(buffer, &super::super::BUFFERED_RANDOM))
+    {
+        return Ok(Value::NONE);
+    }
+    let Some(raw) = optional_attr(rt, buffer, "raw")? else {
+        return Ok(Value::NONE);
+    };
+    // SAFETY: as above.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    Ok(if vm.is_registered_exact(raw, &super::super::FILE_IO) {
+        raw
+    } else {
+        Value::NONE
+    })
 }
 
 fn guarded<T>(rt: &mut Rt, this: Value, body: impl FnOnce(&mut Rt) -> PyResult<T>) -> PyResult<T> {
@@ -137,8 +174,9 @@ fn new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
         class,
         Text {
             buffer: Cell::new(Value::NONE),
+            raw: Cell::new(Value::NONE),
             encoder: Cell::new(Value::NONE),
-            native_utf8: Cell::new(false),
+            native: Cell::new(codec::Native::None),
             write_newline: Cell::new(b"\n"),
             decoder: Cell::new(Value::NONE),
             encoding: Cell::new(Value::NONE),
@@ -237,9 +275,7 @@ fn setup_codecs(
     };
     state(&this).decoder.set(decoder);
     state(&this).encoder.set(encoder);
-    state(&this)
-        .native_utf8
-        .set(codec::native_utf8(rt, encoder));
+    state(&this).native.set(codec::native_encoding(rt, encoder));
     let replacement: &'static [u8] = match Gc::<string::Str>::downcast(newline)
         .as_ref()
         .and_then(string::narrow_units)
@@ -321,7 +357,9 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     let value = call_method(rt, buffer, "seekable", &[])?;
     let seekable = number::truthy(rt, value)?;
     let read1 = optional_attr(rt, buffer, "read1")?.is_some();
+    let raw = file_raw(rt, buffer)?;
     state(&this).buffer.set(buffer);
+    state(&this).raw.set(raw);
     state(&this).readable.set(readable);
     state(&this).writable.set(writable);
     state(&this).seekable.set(seekable);
@@ -421,37 +459,84 @@ fn push_range(points: &mut Vec<u32>, text: Gc<string::Str>, start: usize, end: u
     }
 }
 
-/// Offset of the first byte of `units` equal to `a` or `b`: words of eight bytes without
-/// either are skipped whole (a zero-byte test on the word xor each target).
-fn find_either_unit(units: &[u8], a: u8, b: u8) -> Option<usize> {
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const HIGHS: u64 = 0x8080_8080_8080_8080;
-    let has_zero = |word: u64| word.wrapping_sub(ONES) & !word & HIGHS != 0;
-    let (spread_a, spread_b) = (ONES * u64::from(a), ONES * u64::from(b));
+const ONES: u64 = 0x0101_0101_0101_0101;
+
+/// The high bit of every zero byte of `word` set, and possibly of bytes above the first
+/// one (a borrow): the lowest set bit marks the first zero byte exactly.
+const fn zero_bytes(word: u64) -> u64 {
+    word.wrapping_sub(ONES) & !word & 0x8080_8080_8080_8080
+}
+
+/// Offset of the first byte of `units` that `matches`, where `hits` marks the matching bytes
+/// of a little-endian word as [`zero_bytes`] does: sixteen bytes per step, then one word,
+/// then bytes.
+#[inline(always)]
+fn find_by_word(
+    units: &[u8],
+    hits: impl Fn(u64) -> u64,
+    matches: impl Fn(u8) -> bool,
+) -> Option<usize> {
+    let first = |word: u64| (word.trailing_zeros() / 8) as usize;
     let (words, _) = units.as_chunks::<8>();
-    let skipped = words
-        .iter()
-        .position(|word| {
-            let word = u64::from_ne_bytes(*word);
-            has_zero(word ^ spread_a) || has_zero(word ^ spread_b)
-        })
-        .unwrap_or(words.len())
-        * 8;
+    let (pairs, single) = words.as_chunks::<2>();
+    for (index, [low, high]) in pairs.iter().enumerate() {
+        let (low, high) = (
+            hits(u64::from_le_bytes(*low)),
+            hits(u64::from_le_bytes(*high)),
+        );
+        if low | high != 0 {
+            let offset = if low != 0 {
+                first(low)
+            } else {
+                8 + first(high)
+            };
+            return Some(index * 16 + offset);
+        }
+    }
+    let mut skipped = pairs.len() * 16;
+    if let [word] = single {
+        let word = hits(u64::from_le_bytes(*word));
+        if word != 0 {
+            return Some(skipped + first(word));
+        }
+        skipped += 8;
+    }
     units[skipped..]
         .iter()
-        .position(|&unit| unit == a || unit == b)
+        .position(|&unit| matches(unit))
         .map(|offset| skipped + offset)
+}
+
+/// Offset of the first byte of `units` equal to `target`.
+pub(in crate::stdlib::io) fn find_unit(units: &[u8], target: u8) -> Option<usize> {
+    let spread = ONES * u64::from(target);
+    find_by_word(
+        units,
+        |word| zero_bytes(word ^ spread),
+        |unit| unit == target,
+    )
+}
+
+/// Offset of the first byte of `units` equal to `a` or `b`.
+pub(in crate::stdlib::io) fn find_either_unit(units: &[u8], a: u8, b: u8) -> Option<usize> {
+    if a == b {
+        return find_unit(units, a);
+    }
+    let (spread_a, spread_b) = (ONES * u64::from(a), ONES * u64::from(b));
+    find_by_word(
+        units,
+        |word| zero_bytes(word ^ spread_a) | zero_bytes(word ^ spread_b),
+        |unit| unit == a || unit == b,
+    )
 }
 
 /// Offset from `start` of the first code point in `start..end` of `text` equal to `a` or `b`.
 fn find_either(text: Gc<string::Str>, start: usize, end: usize, a: u32, b: u32) -> Option<usize> {
     match string::narrow_units(&text) {
-        // A target above U+00FF never occurs in Latin-1 units: search for the other twice.
+        // A target above U+00FF never occurs in Latin-1 units: search for the other alone.
         Some(units) => match (u8::try_from(a).ok(), u8::try_from(b).ok()) {
             (Some(a), Some(b)) => find_either_unit(&units[start..end], a, b),
-            (Some(only), None) | (None, Some(only)) => {
-                find_either_unit(&units[start..end], only, only)
-            }
+            (Some(only), None) | (None, Some(only)) => find_unit(&units[start..end], only),
             (None, None) => None,
         },
         None => (start..end).position(|index| {
@@ -593,8 +678,12 @@ fn flush_pending(rt: &mut Rt, this: Value) -> PyResult<()> {
 
 fn check_readable(rt: &mut Rt, this: Value) -> PyResult<()> {
     open(rt, this)?;
-    if !state(&this).readable.get() {
+    let stream = state(&this);
+    if !stream.readable.get() {
         return Err(unsupported(rt, "not readable"));
+    }
+    if stream.pending.borrow().is_empty() {
+        return Ok(());
     }
     flush_pending(rt, this)
 }
@@ -657,20 +746,77 @@ fn read_impl(rt: &mut Rt, this: Value, limit: isize) -> PyResult<Value> {
 }
 
 fn read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    super::super::validate_payload::<Text>(rt, this)?;
     let limit = size(rt, args.first().copied().unwrap_or(Value::MISSING))?;
     guarded(rt, this, |rt| read_impl(rt, this, limit))
 }
 
+/// The end (exclusive) of the line starting at `used` in the width-1 decoded `units` when
+/// it ends inside them, for line ending `newline`: `None` for `"\n"` and a translating
+/// decoder, which leaves no CR, `Some([])` for universal newlines, else the fixed newline.
+/// `None` also when the line may continue in the next chunk (a final CR in universal mode)
+/// and for `"\r\n"`, which the general loop handles.
+fn line_end(units: &[u8], used: usize, newline: Option<&[u8]>) -> Option<usize> {
+    let rest = &units[used..];
+    let length = match newline {
+        None | Some(b"\n") => find_unit(rest, b'\n')? + 1,
+        Some(b"\r") => find_unit(rest, b'\r')? + 1,
+        Some([]) => {
+            let at = find_either_unit(rest, b'\n', b'\r')?;
+            match rest.get(at + 1) {
+                _ if rest[at] == b'\n' => at + 1,
+                Some(b'\n') => at + 2,
+                Some(_) => at + 1,
+                None => return None,
+            }
+        }
+        Some(_) => return None,
+    };
+    Some(used + length)
+}
+
+/// The next line when it ends inside the current width-1 decoded chunk: one search and
+/// one substring, without the general loop's per-piece bookkeeping.
+fn line_in_chunk(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    let stream = state(&this);
+    let Some(text) = decoded(this) else {
+        return Ok(None);
+    };
+    let Some(units) = string::narrow_units(&text) else {
+        return Ok(None);
+    };
+    let newline = Gc::<string::Str>::downcast(stream.newline.get());
+    let used = stream.used.get();
+    let Some(end) = line_end(units, used, newline.as_ref().and_then(string::narrow_units)) else {
+        return Ok(None);
+    };
+    let line = string::substring(rt, text, used, end)?;
+    stream.used.set(end);
+    Ok(Some(line))
+}
+
 fn readline_impl(rt: &mut Rt, this: Value, limit: isize) -> PyResult<Value> {
     check_readable(rt, this)?;
+    state(&this).eof.set(false);
+    if limit < 0
+        && let Some(line) = line_in_chunk(rt, this)?
+    {
+        return Ok(line);
+    }
     let newline = state(&this).newline.get();
     let universal = universal(this);
-    let newline: Vec<u32> =
-        Gc::<string::Str>::downcast(newline).map_or_default(|s| string::code_points(s).collect());
+    // A fixed newline is "\n", "\r" or "\r\n" (validated by the constructor).
+    let newline: &[u32] = match Gc::<string::Str>::downcast(newline)
+        .as_ref()
+        .and_then(string::narrow_units)
+    {
+        Some(b"\r\n") => &[13, 10],
+        Some(b"\r") => &[13],
+        _ => &[10],
+    };
     let mut output = Gathered::Empty;
     let mut gathered = 0;
     let mut last = None;
-    state(&this).eof.set(false);
     if limit == 0 && state(&this).used.get() == decoded_len(this) {
         read_chunk(rt, this, 0)?;
     }
@@ -717,7 +863,7 @@ fn readline_impl(rt: &mut Rt, this: Value, limit: isize) -> PyResult<Value> {
                 Some(at) => (at + 1, true),
                 None => (remaining, false),
             }
-        } else if let Some(at) = find_newline(text, used, end, &newline) {
+        } else if let Some(at) = find_newline(text, used, end, newline) {
             (at + newline.len(), true)
         } else {
             (remaining, false)
@@ -734,11 +880,13 @@ fn readline_impl(rt: &mut Rt, this: Value, limit: isize) -> PyResult<Value> {
 }
 
 fn readline(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    super::super::validate_payload::<Text>(rt, this)?;
     let limit = size(rt, args.first().copied().unwrap_or(Value::MISSING))?;
     guarded(rt, this, |rt| readline_impl(rt, this, limit))
 }
 
 fn next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    super::super::validate_payload::<Text>(rt, this)?;
     state(&this).telling.set(false);
     // SAFETY: installed methods receive the runtime embedded in a live VmThread.
     let exact = unsafe { VmThread::from_rt(rt) }.is_registered_exact(this, &TEXT_IO_WRAPPER);
@@ -764,12 +912,60 @@ fn next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(result)
 }
 
-/// Append encoded scalars directly. A surrogate sends the original string through
-/// the encoder, so the configured error handler sees the full translated input.
+/// Appends code units that are their own encoding (ASCII text, or Latin-1 text to a Latin-1
+/// stream), translating `"\n"` to `newline`.
 #[expect(
     clippy::naive_bytecount,
     reason = "no `bytecount` dependency; the iterator count vectorises"
 )]
+fn append_units(rt: &mut Rt, stream: &Text, bytes: &[u8], newline: &[u8]) -> PyResult<()> {
+    let extra = if newline.len() == 2 {
+        bytes.iter().filter(|&&b| b == b'\n').count()
+    } else {
+        0
+    };
+    let mut pending = stream.pending.borrow_mut();
+    if pending.try_reserve(bytes.len() + extra).is_err() {
+        drop(pending);
+        return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty));
+    }
+    if matches!(newline, [b'\n']) {
+        pending.extend_from_slice(bytes);
+    } else {
+        let mut rest = bytes;
+        while let Some(at) = find_unit(rest, b'\n') {
+            pending.extend_from_slice(&rest[..at]);
+            pending.extend_from_slice(newline);
+            rest = &rest[at + 1..];
+        }
+        pending.extend_from_slice(rest);
+    }
+    Ok(())
+}
+
+/// Appends the encoding of `input` for the wrapper's inline encoding, `false` (nothing
+/// appended) when the encoder must see it: no inline encoding, text outside Latin-1 or
+/// ASCII for those, or a surrogate for UTF-8, so the configured error handler sees the
+/// full translated input.
+fn append_native(
+    rt: &mut Rt,
+    stream: &Text,
+    input: Gc<string::Str>,
+    newline: &[u8],
+) -> PyResult<bool> {
+    let units = string::narrow_units(&input);
+    match (stream.native.get(), units) {
+        (codec::Native::None, _) => Ok(false),
+        (native, Some(units)) if native == codec::Native::Latin1 || string::is_ascii(input) => {
+            append_units(rt, stream, units, newline)?;
+            Ok(true)
+        }
+        (codec::Native::Utf8, _) => append_utf8(rt, stream, input, newline),
+        (codec::Native::Latin1 | codec::Native::Ascii, _) => Ok(false),
+    }
+}
+
+/// Appends the UTF-8 encoding of non-ASCII `input`; `false` for a surrogate.
 fn append_utf8(
     rt: &mut Rt,
     stream: &Text,
@@ -777,33 +973,7 @@ fn append_utf8(
     newline: &[u8],
 ) -> PyResult<bool> {
     let memory_error = |rt: &mut Rt| rt.raise(Exc::MemoryError, objects::ErrArg::Empty);
-    if string::is_ascii(input)
-        && let Some(bytes) = string::narrow_units(&input)
-    {
-        let extra = if newline.len() == 2 {
-            bytes.iter().filter(|&&b| b == b'\n').count()
-        } else {
-            0
-        };
-        let mut pending = stream.pending.borrow_mut();
-        if pending.try_reserve(bytes.len() + extra).is_err() {
-            drop(pending);
-            return Err(memory_error(rt));
-        }
-        if newline == b"\n" {
-            pending.extend_from_slice(bytes);
-        } else {
-            let mut rest = bytes;
-            while let Some(at) = rest.iter().position(|&b| b == b'\n') {
-                pending.extend_from_slice(&rest[..at]);
-                pending.extend_from_slice(newline);
-                rest = &rest[at + 1..];
-            }
-            pending.extend_from_slice(rest);
-        }
-        return Ok(true);
-    }
-    if newline == b"\n" {
+    if matches!(newline, [b'\n']) {
         let mut pending = stream.pending.borrow_mut();
         return match string::utf8_into(input, &mut pending) {
             Some(Ok(())) => Ok(true),
@@ -879,14 +1049,14 @@ fn exact_sink(rt: &mut Rt, this: Value) -> bool {
     }
 }
 
-/// Whether `stream` appends `growth` more bytes to its pending buffer as they are: a plain
-/// UTF-8 text layer (no newline translation, line buffering, write-through or decoder state
-/// to reset) with room below its chunk size, so that nothing flushes.
+/// Whether `stream` appends `growth` more bytes of ASCII to its pending buffer as they are: a
+/// natively encoded text layer (no newline translation, line buffering, write-through or
+/// decoder state to reset) with room below its chunk size, so that nothing flushes.
 fn pair_room(stream: &Text, growth: usize) -> bool {
     stream.initialized.get()
         && !stream.detached.get()
         && stream.writable.get()
-        && stream.native_utf8.get()
+        && stream.native.get() != codec::Native::None
         && stream.write_newline.get() == b"\n"
         && !stream.line_buffering.get()
         && !stream.write_through.get()
@@ -921,7 +1091,8 @@ pub fn exact_pair_fits(
         )
 }
 
-/// Writes two ASCII strings to a native buffered UTF-8 sink without a callback or flush.
+/// Writes two ASCII strings to a native buffered sink (UTF-8, Latin-1 or ASCII: the same
+/// bytes) without a callback or flush.
 /// Declines before appending either string if the separate writes could flush or run Python.
 pub fn exact_write_pair(
     rt: &mut Rt,
@@ -970,14 +1141,14 @@ fn write(rt: &mut Rt, this: Value, input: Value) -> PyResult<Value> {
     };
     guarded(rt, this, |rt| {
         open(rt, this)?;
-        if !state(&this).writable.get() {
+        let stream = state(&this);
+        if !stream.writable.get() {
             return Err(unsupported(rt, "not writable"));
         }
         let length = string::len(input_str);
-        let stream = state(&this);
         let replacement = stream.write_newline.get();
         let capacity = stream.pending.borrow().capacity();
-        if !stream.native_utf8.get() || !append_utf8(rt, stream, input_str, replacement)? {
+        if !append_native(rt, stream, input_str, replacement)? {
             let translated =
                 if replacement != b"\n" && string::code_points(input_str).any(|cp| cp == 10) {
                     let mut output = Vec::with_capacity(length);
@@ -1012,22 +1183,21 @@ fn write(rt: &mut Rt, this: Value, input: Value) -> PyResult<Value> {
         }
         let line_flush = stream.line_buffering.get()
             && string::code_points(input_str).any(|cp| matches!(cp, 10 | 13));
-        if state(&this).write_through.get()
+        if stream.write_through.get()
             || line_flush
-            || state(&this).pending.borrow().len() >= state(&this).chunk_size.get()
+            || stream.pending.borrow().len() >= stream.chunk_size.get()
         {
             flush_pending(rt, this)?;
         }
         if line_flush {
-            let buffer = state(&this).buffer.get();
-            call_method(rt, buffer, "flush", &[])?;
+            call_method(rt, stream.buffer.get(), "flush", &[])?;
         }
         clear_read(this);
-        let decoder = state(&this).decoder.get();
+        let decoder = stream.decoder.get();
         if !decoder.is_none() {
             call_method(rt, decoder, "reset", &[])?;
         }
-        int::from_i128(rt, length as i128)
+        int::from_i64(rt, length as i64)
     })
 }
 
@@ -1095,6 +1265,7 @@ fn detach(rt: &mut Rt, this: Value) -> PyResult<Value> {
         let buffer = ready(rt, this)?;
         flush_stream(rt, this)?;
         state(&this).buffer.set(Value::NONE);
+        state(&this).raw.set(Value::NONE);
         state(&this).detached.set(true);
         barrier(rt, this);
         Ok(buffer)
@@ -1274,7 +1445,11 @@ fn isatty(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn getstate(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Err(rt.raise(
         Exc::TypeError,
-        format!("cannot pickle '{}' instances", rt.type_name(this)),
+        // CPython names the type by `_PyType_Name` (no module).
+        format!(
+            "cannot pickle '{}' instances",
+            super::super::short_type_name(rt, this)
+        ),
     ))
 }
 
@@ -1324,10 +1499,25 @@ pub(super) static ALLOCATOR: MethodDef = MethodDef::new(NativeFn::Keywords(new))
 pub(super) static METHODS: &[MethodDef] = &[
     MethodDef::method("__init__", io_keywords!(Text, init)),
     MethodDef::method("__repr__", io_noargs!(Text, representation)),
-    MethodDef::method("__next__", io_noargs!(Text, next)),
+    // Reading accounts storage growth where it happens (`read_chunk`, `flush_pending`).
+    MethodDef::method("__next__", NativeFn::NoArgs(next)),
     MethodDef::method("__getstate__", io_noargs!(Text, getstate)),
-    MethodDef::method("read", io_positional!(Text, 0, 1, read)),
-    MethodDef::method("readline", io_positional!(Text, 0, 1, readline)),
+    MethodDef::method(
+        "read",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: read,
+        },
+    ),
+    MethodDef::method(
+        "readline",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: readline,
+        },
+    ),
     // `write` accounts pending-storage growth before calling Python.
     MethodDef::method("write", NativeFn::OneArg(write)),
     MethodDef::method("seek", io_positional!(Text, 1, 2, position::seek)),

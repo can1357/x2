@@ -70,8 +70,105 @@ enum Newline {
     Cr,
     CrLf,
 }
+/// `StringIO` text: Latin-1 code units until a wider code point is stored, then UCS-4.
+enum Units {
+    Narrow(Vec<u8>),
+    Wide(Vec<u32>),
+}
+impl Units {
+    const fn new() -> Self {
+        Self::Narrow(Vec::new())
+    }
+    const fn len(&self) -> usize {
+        match self {
+            Self::Narrow(data) => data.len(),
+            Self::Wide(data) => data.len(),
+        }
+    }
+    const fn capacity_bytes(&self) -> usize {
+        match self {
+            Self::Narrow(data) => data.capacity(),
+            Self::Wide(data) => data.capacity() * size_of::<u32>(),
+        }
+    }
+    fn truncate(&mut self, length: usize) {
+        match self {
+            Self::Narrow(data) => data.truncate(length),
+            Self::Wide(data) => data.truncate(length),
+        }
+    }
+    /// The code units of `text`, Latin-1 storage copied as it is.
+    fn from_text(rt: &mut Rt, text: Gc<string::Str>) -> PyResult<Self> {
+        if let Some(units) = string::narrow_units(&text) {
+            let mut data = Vec::new();
+            reserve(rt, &mut data, units.len())?;
+            data.extend_from_slice(units);
+            return Ok(Self::Narrow(data));
+        }
+        let mut data = Vec::new();
+        reserve(rt, &mut data, string::len(text))?;
+        data.extend(string::code_points(text));
+        Ok(Self::Wide(data))
+    }
+    /// The code points of `points`, narrowed when every one is below U+0100.
+    fn from_points(rt: &mut Rt, points: Vec<u32>) -> PyResult<Self> {
+        if points.iter().any(|&point| point > 0xFF) {
+            return Ok(Self::Wide(points));
+        }
+        let mut data = Vec::new();
+        reserve(rt, &mut data, points.len())?;
+        data.extend(points.iter().map(|&point| point as u8));
+        Ok(Self::Narrow(data))
+    }
+    /// The UCS-4 storage, widening Latin-1 units first with room for `extra` more.
+    fn wide(&mut self, rt: &mut Rt, extra: usize) -> PyResult<&mut Vec<u32>> {
+        if let Self::Narrow(units) = self {
+            let length = units
+                .len()
+                .checked_add(extra)
+                .ok_or_else(|| rt.raise(Exc::OverflowError, "new position too large"))?;
+            let mut data = Vec::new();
+            reserve(rt, &mut data, length)?;
+            data.extend(units.iter().map(|&unit| u32::from(unit)));
+            *self = Self::Wide(data);
+        }
+        match self {
+            Self::Wide(data) => Ok(data),
+            Self::Narrow(_) => unreachable!("widened above"),
+        }
+    }
+    /// The exact `str` of units `start..end`.
+    fn text(&self, rt: &mut Rt, start: usize, end: usize) -> PyResult<Value> {
+        match self {
+            Self::Narrow(data) => string::from_latin1(rt, &data[start..end]),
+            Self::Wide(data) => string::from_code_points(rt, &data[start..end]),
+        }
+    }
+}
+/// A `StringIO` storage unit, searched for line endings.
+trait Unit: Copy + Into<u32> {
+    fn find(span: &[Self], target: u8) -> Option<usize>;
+    fn find_either(span: &[Self], a: u8, b: u8) -> Option<usize>;
+}
+impl Unit for u8 {
+    fn find(span: &[Self], target: u8) -> Option<usize> {
+        super::text::find_unit(span, target)
+    }
+    fn find_either(span: &[Self], a: u8, b: u8) -> Option<usize> {
+        super::text::find_either_unit(span, a, b)
+    }
+}
+impl Unit for u32 {
+    fn find(span: &[Self], target: u8) -> Option<usize> {
+        span.iter().position(|&point| point == Self::from(target))
+    }
+    fn find_either(span: &[Self], a: u8, b: u8) -> Option<usize> {
+        span.iter()
+            .position(|&point| point == Self::from(a) || point == Self::from(b))
+    }
+}
 struct StringIo {
-    data: RefCell<Vec<u32>>,
+    data: RefCell<Units>,
     position: Cell<usize>,
     newline: Cell<Newline>,
     seen: Cell<u8>,
@@ -81,12 +178,22 @@ struct StringIo {
 // SAFETY: code points and scalar cells contain no Python edges.
 unsafe impl native::NativeObject for StringIo {
     fn external_bytes(&self) -> usize {
-        self.data.borrow().capacity() * size_of::<u32>()
+        self.data.borrow().capacity_bytes()
     }
 }
 
 fn binary(this: &Value) -> &BytesIo {
     native::get(this).expect("BytesIO descriptor receiver")
+}
+/// The payload of a `BytesIO` method's receiver, checked once per call by the hot methods
+/// that bypass the `io_*` wrappers (which validate and resynchronise on every call).
+fn receiver<'a>(rt: &mut Rt, this: &'a Value) -> PyResult<&'a BytesIo> {
+    native::get::<BytesIo>(this).ok_or_else(|| {
+        rt.raise(
+            Exc::TypeError,
+            format!("invalid native payload for '{}'", rt.type_name(*this)),
+        )
+    })
 }
 fn text(this: &Value) -> &StringIo {
     native::get(this).expect("StringIO descriptor receiver")
@@ -130,10 +237,17 @@ fn reserve<T>(rt: &mut Rt, data: &mut Vec<T>, length: usize) -> PyResult<()> {
     }
     Ok(())
 }
+#[inline]
 fn count(rt: &mut Rt, value: Value) -> PyResult<isize> {
-    if value.is_missing() || value.is_none() {
-        return Ok(-1);
+    if value.is_int() {
+        Ok(value.as_int() as isize)
+    } else if value.is_missing() || value.is_none() {
+        Ok(-1)
+    } else {
+        count_object(rt, value)
     }
+}
+fn count_object(rt: &mut Rt, value: Value) -> PyResult<isize> {
     if !rt.has_type_flags(value, TypeFlags::INT_SUBCLASS)
         && rt.type_of(value).slot(objects::Slot::Index).is_none()
     {
@@ -162,8 +276,7 @@ fn optional(args: &[Value]) -> Value {
     args.first().copied().unwrap_or(Value::MISSING)
 }
 
-fn binary_span(this: &Value) -> (*const u8, usize) {
-    let stream = binary(this);
+fn binary_span(stream: &BytesIo) -> (*const u8, usize) {
     if let Some(snapshot) = Gc::<bytes::Bytes>::downcast(stream.snapshot.get()) {
         let data = bytes::as_bytes(&snapshot);
         (data.as_ptr(), data.len())
@@ -176,7 +289,7 @@ fn materialize(rt: &mut Rt, this: Value) -> PyResult<()> {
     let stream = binary(&this);
     let snapshot = stream.snapshot.get();
     if !snapshot.is_missing() {
-        let (pointer, length) = binary_span(&this);
+        let (pointer, length) = binary_span(binary(&this));
         let mut output = Vec::new();
         reserve(rt, &mut output, length)?;
         // SAFETY: the rooted snapshot is immutable and remains alive through the copy.
@@ -189,6 +302,9 @@ fn materialize(rt: &mut Rt, this: Value) -> PyResult<()> {
     Ok(())
 }
 fn seek_integer(rt: &mut Rt, value: Value) -> PyResult<i64> {
+    if value.is_int() {
+        return Ok(value.as_int());
+    }
     let index = objects::number::index(rt, value)?;
     int::to_i64(index).ok_or_else(|| {
         rt.raise(
@@ -198,6 +314,9 @@ fn seek_integer(rt: &mut Rt, value: Value) -> PyResult<i64> {
     })
 }
 fn whence_integer(rt: &mut Rt, value: Value) -> PyResult<i64> {
+    if value.is_int() && i32::try_from(value.as_int()).is_ok() {
+        return Ok(value.as_int());
+    }
     let index = objects::number::index(rt, value)?;
     int::to_i64(index)
         .and_then(|value| i32::try_from(value).ok())
@@ -212,7 +331,8 @@ fn whence_integer(rt: &mut Rt, value: Value) -> PyResult<i64> {
 
 fn bytes_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
     let class = Gc::<Type>::downcast(class).expect("BytesIO class");
-    let empty = rt.consts.empty_bytes;
+    // Empty in the vector form: a payload without references needs no rooting while
+    // `native::alloc` allocates. `__init__` installs the initial value.
     let stream = native::alloc(
         rt,
         class,
@@ -221,7 +341,7 @@ fn bytes_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value
                 data: RefCell::new(Vec::new()),
                 exports: Rc::new(ExportCounter::new()),
             }),
-            snapshot: ValueCell::new(empty),
+            snapshot: ValueCell::new(Value::MISSING),
             allocated: Cell::new(0),
             position: Cell::new(0),
             closed: Cell::new(false),
@@ -241,23 +361,23 @@ fn bytes_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
     let [initial] = super::bind(rt, "BytesIO", args, names, ["initial_bytes"], 0, 1)?;
     unexported(rt, this)?;
     // Clear first: CPython leaves an empty, open stream when conversion fails.
-    *binary(&this).storage.data.borrow_mut() = Vec::new();
+    let given = !initial.is_missing() && !initial.is_none();
+    let shared = given && rt.is_exact(initial, BuiltinType::Bytes);
+    drop(binary(&this).storage.data.take());
     binary(&this).snapshot.set(
         rt,
         Gc::<native::Native>::downcast(this).expect("BytesIO object"),
-        rt.consts.empty_bytes,
+        if shared {
+            initial
+        } else {
+            rt.consts.empty_bytes
+        },
     );
     binary(&this).allocated.set(0);
     binary(&this).closed.set(false);
     super::mark_open(rt, this);
     binary(&this).position.set(0);
-    if !initial.is_missing() && !initial.is_none() && rt.is_exact(initial, BuiltinType::Bytes) {
-        binary(&this).snapshot.set(
-            rt,
-            Gc::<native::Native>::downcast(this).expect("BytesIO object"),
-            initial,
-        );
-    } else if !initial.is_missing() && !initial.is_none() {
+    if given && !shared {
         super::sync_payload::<BytesIo>(rt, this)?;
         let mut view = buffer::get(rt, initial, BufferFlags::SIMPLE)?;
         let data = view.to_vec()?;
@@ -309,7 +429,7 @@ fn bytes_value(rt: &mut Rt, this: Value) -> PyResult<Value> {
         binary(&this).allocated.set(0);
         return Ok(snapshot);
     }
-    let (pointer, length) = binary_span(&this);
+    let (pointer, length) = binary_span(binary(&this));
     // SAFETY: bytes construction does not run Python or mutate this rooted storage.
     let value = bytes::from_bytes(rt, unsafe { core::slice::from_raw_parts(pointer, length) })?;
     if binary(&this).storage.exports.active() == 0 {
@@ -323,41 +443,58 @@ fn bytes_value(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
     Ok(value)
 }
-fn bytes_read_common(rt: &mut Rt, this: Value, args: &[Value], line: bool) -> PyResult<Value> {
-    let limit = count(rt, optional(args))?;
-    binary_live(rt, this)?;
-    let stream = binary(&this);
-    let (pointer, length, end) = {
-        let (pointer, length) = binary_span(&this);
-        // SAFETY: this scope neither allocates nor runs Python; the stream is rooted.
-        let data = unsafe { core::slice::from_raw_parts(pointer, length) };
-        let start = stream.position.get().min(data.len());
-        let mut end = if limit < 0 {
-            data.len()
-        } else {
-            start.saturating_add(limit as usize).min(data.len())
-        };
-        if line && let Some(index) = data[start..end].iter().position(|byte| *byte == b'\n') {
-            end = start + index + 1;
-        }
-        (data.as_ptr().wrapping_add(start), end - start, end)
-    };
-    let result = if binary(&this).position.get() == 0 && end == binary_span(&this).1 {
-        bytes_value(rt, this)?
-    } else {
-        // SAFETY: bytes construction only allocates and copies; it never reenters this stream.
-        bytes::from_bytes(rt, unsafe { core::slice::from_raw_parts(pointer, length) })?
-    };
-    if length != 0 {
-        binary(&this).position.set(end);
+/// The bytes from the position on, at most `limit` of them (all for a negative `limit`) and
+/// through the first newline for `line`, the position moved past them; `None` at the end.
+///
+/// Reading everything from position 0 returns the shared value (`getvalue()`), as CPython
+/// does; anything else is one exact bytes object copied straight from the backing store.
+fn bytes_take(
+    rt: &mut Rt,
+    this: Value,
+    stream: &BytesIo,
+    limit: isize,
+    line: bool,
+) -> PyResult<Option<Value>> {
+    if stream.closed.get() {
+        return Err(rt.raise(Exc::ValueError, "I/O operation on closed file."));
     }
-    Ok(result)
+    let (pointer, size) = binary_span(stream);
+    // SAFETY: the rooted stream's snapshot or vector stays unchanged until the copy below:
+    // bytes construction only allocates, and never reenters this stream.
+    let data = unsafe { core::slice::from_raw_parts(pointer, size) };
+    let start = stream.position.get().min(size);
+    let rest = &data[start..];
+    let mut length = usize::try_from(limit).map_or(rest.len(), |limit| limit.min(rest.len()));
+    if line && let Some(index) = memchr::memchr(b'\n', &rest[..length]) {
+        length = index + 1;
+    }
+    if length == 0 {
+        return Ok(None);
+    }
+    let result = if length == size {
+        let value = bytes_value(rt, this)?;
+        super::sync_payload::<BytesIo>(rt, this)?;
+        value
+    } else {
+        bytes::from_bytes(rt, &rest[..length])?
+    };
+    stream.position.set(start + length);
+    Ok(Some(result))
 }
+/// `BytesIO.read(size)` and `read1(size)`: the size is converted before the closed check, as
+/// CPython's argument clinic does.
 fn bytes_read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    bytes_read_common(rt, this, args, false)
+    let stream = receiver(rt, &this)?;
+    let limit = count(rt, optional(args))?;
+    let data = bytes_take(rt, this, stream, limit, false)?;
+    Ok(data.unwrap_or(rt.consts.empty_bytes))
 }
+/// `BytesIO.readline(size)`.
 fn bytes_readline(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    bytes_read_common(rt, this, args, true)
+    let stream = receiver(rt, &this)?;
+    let limit = count(rt, optional(args))?;
+    let data = bytes_take(rt, this, stream, limit, true)?;
+    Ok(data.unwrap_or(rt.consts.empty_bytes))
 }
 /// `BytesIO.readlines(size)`, CPython's `_io_BytesIO_readlines_impl`: lines read directly (a
 /// subclass's `readline` and `__next__` are not consulted) until their total length reaches
@@ -378,12 +515,8 @@ fn bytes_readlines(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> 
     let result = list::from_slice(rt, &[])?;
     let lines = Gc::<list::List>::exact(result).expect("list");
     let mut total = 0usize;
-    loop {
-        let line = bytes_read_common(rt, this, &[], true)?;
+    while let Some(line) = bytes_take(rt, this, binary(&this), -1, true)? {
         let length = bytes::len(line).unwrap_or(0);
-        if length == 0 {
-            break;
-        }
         list::append(rt, lines, line)?;
         total = total.saturating_add(length);
         if limit > 0 && total >= limit.unsigned_abs() {
@@ -395,11 +528,9 @@ fn bytes_readlines(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> 
 /// `BytesIO.__next__`, CPython's `bytesio_iternext`: the next line read directly (a
 /// subclass's `readline` is not consulted); an empty line ends the iteration.
 fn bytes_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let line = bytes_read_common(rt, this, &[], true)?;
-    if bytes::len(line) == Some(0) {
-        return Err(rt.raise(Exc::StopIteration, ErrArg::Empty));
-    }
-    Ok(line)
+    let stream = receiver(rt, &this)?;
+    bytes_take(rt, this, stream, -1, true)?
+        .ok_or_else(|| rt.raise(Exc::StopIteration, ErrArg::Empty))
 }
 fn bytes_readinto(rt: &mut Rt, this: Value, target: Value) -> PyResult<Value> {
     // Acquire before testing closed: exporters may run Python and mutate this stream.
@@ -434,7 +565,7 @@ fn bytes_readinto(rt: &mut Rt, this: Value, target: Value) -> PyResult<Value> {
         None
     } else if let Some(output) = view.as_mut_slice() {
         let stream = binary(&this);
-        let (pointer, size) = binary_span(&this);
+        let (pointer, size) = binary_span(binary(&this));
         let start = stream.position.get().min(size);
         let length = output.len().min(size - start);
         // SAFETY: both spans are live for length bytes, and copy permits overlap
@@ -462,32 +593,77 @@ fn bytes_readinto(rt: &mut Rt, this: Value, target: Value) -> PyResult<Value> {
     };
     int::from_i64(rt, length as i64)
 }
+/// `BytesIO.write(b)`: exact bytes and bytearrays are copied straight from their payload; any
+/// other source (or a stream with live views, which may be unreachable ones to collect first)
+/// is pinned through the buffer protocol for the copy.
 fn bytes_write(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
-    let stream = binary(&this);
-    if rt.is_exact(source, BuiltinType::Bytes)
+    let stream = receiver(rt, &this)?;
+    let shared =
+        Gc::<bytes::Bytes>::downcast(source).filter(|_| rt.is_exact(source, BuiltinType::Bytes));
+    let array = Gc::<bytes::ByteArray>::downcast(source)
+        .filter(|_| rt.is_exact(source, BuiltinType::ByteArray));
+    let (pointer, length) = match (shared, array) {
+        (Some(data), _) if stream.storage.exports.active() == 0 => (
+            bytes::as_bytes(&data).as_ptr(),
+            bytes::as_bytes(&data).len(),
+        ),
+        (None, Some(array)) if stream.storage.exports.active() == 0 => (
+            bytes::array_data_ptr(array).cast_const(),
+            bytes::len(source).unwrap_or(0),
+        ),
+        _ => {
+            let result = bytes_write_export(rt, this, source);
+            super::sync_payload::<BytesIo>(rt, this)?;
+            return result;
+        }
+    };
+    let input = if length == 0 {
+        &[]
+    } else {
+        // SAFETY: the rooted argument's live window holds `length` initialised bytes, and
+        // nothing below runs Python or allocates through the runtime until the copy is done.
+        unsafe { core::slice::from_raw_parts(pointer, length) }
+    };
+    if shared.is_some()
+        && length > 1
         && !stream.closed.get()
-        && stream.storage.exports.active() == 0
         && stream.position.get() == 0
         && stream.allocated.get() == 0
-        && binary_span(&this).1 == 0
+        && binary_span(stream).1 == 0
     {
-        let data = Gc::<bytes::Bytes>::downcast(source).expect("exact bytes");
-        let length = bytes::as_bytes(&data).len();
-        if length > 1 {
-            // Bytes written into a fresh, empty stream become its snapshot, as `initial_bytes`
-            // do: `getvalue()` (a pipe message read whole) then returns them without a copy,
-            // and the next change copies them out. The size is the buffer CPython's resize
-            // would allocate (`resize_buffer` from nothing), for `__sizeof__`.
-            stream.snapshot.set(
-                rt,
-                Gc::<native::Native>::downcast(this).expect("BytesIO object"),
-                source,
-            );
-            stream.allocated.set(length + 1);
-            stream.position.set(length);
-            return int::from_i64(rt, length as i64);
-        }
+        // Bytes written into a fresh, empty stream become its snapshot, as `initial_bytes`
+        // do: `getvalue()` (a pipe message read whole) then returns them without a copy,
+        // and the next change copies them out. The size is the buffer CPython's resize
+        // would allocate (`resize_buffer` from nothing), for `__sizeof__`.
+        stream.snapshot.set(
+            rt,
+            Gc::<native::Native>::downcast(this).expect("BytesIO object"),
+            source,
+        );
+        stream.allocated.set(length + 1);
+        stream.position.set(length);
+        return int::from_i64(rt, length as i64);
     }
+    // Nothing below allocates or runs Python, so the payload stays put; the owned-memory
+    // charge changes only with the vector's capacity.
+    let capacity = stream.storage.data.borrow().capacity();
+    let result = bytes_write_span(stream, input);
+    if stream.storage.data.borrow().capacity() != capacity {
+        super::sync_payload::<BytesIo>(rt, this)?;
+    }
+    if let Err(error) = result {
+        return Err(write_error(rt, error));
+    }
+    int::from_i64(rt, length as i64)
+}
+fn write_error(rt: &mut Rt, (exception, message): (Exc, &'static str)) -> objects::Raised {
+    if message.is_empty() {
+        rt.raise(exception, ErrArg::Empty)
+    } else {
+        rt.raise(exception, message)
+    }
+}
+fn bytes_write_export(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
     // Unreachable views of this stream give their exports back first (ADR 0120); the
     // source's own export, taken next, still counts in `bytes_write_span`.
     binary(&this).storage.exports.held(rt);
@@ -495,23 +671,18 @@ fn bytes_write(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
         // SAFETY: `span` is pinned for this call; no Python runs while copying its bytes.
         let input = unsafe { &*span };
         let length = input.len();
-        let result = bytes_write_span(&this, input);
+        let result = bytes_write_span(binary(&this), input);
         // Charge growth before exporting code's release callback can run.
         super::sync_payload::<BytesIo>(rt, this)?;
-        if let Err((exception, message)) = result {
-            return Err(if message.is_empty() {
-                rt.raise(exception, ErrArg::Empty)
-            } else {
-                rt.raise(exception, message)
-            });
+        if let Err(error) = result {
+            return Err(write_error(rt, error));
         }
         int::from_i64(rt, length as i64)
     })
 }
 
-fn bytes_write_span(this: &Value, input: &[u8]) -> Result<(), (Exc, &'static str)> {
+fn bytes_write_span(stream: &BytesIo, input: &[u8]) -> Result<(), (Exc, &'static str)> {
     let length = input.len();
-    let stream = binary(this);
     // Keep the export alive until the copy is complete. In particular, a source
     // exporting this very stream must prohibit a write even when it is empty.
     if stream.closed.get() {
@@ -531,11 +702,11 @@ fn bytes_write_span(this: &Value, input: &[u8]) -> Result<(), (Exc, &'static str
             Ok(())
         } else {
             let position = stream.position.get();
-            let (pointer, size) = binary_span(this);
+            let (pointer, size) = binary_span(stream);
             let mut output = stream.storage.data.borrow_mut();
             let required = end.max(size);
-            let additional = required.saturating_sub(output.len());
-            if output.try_reserve(additional).is_err() {
+            let used = output.len();
+            if required > output.capacity() && output.try_reserve(required - used).is_err() {
                 Err((Exc::MemoryError, ""))
             } else {
                 if !stream.snapshot.get().is_missing() {
@@ -543,7 +714,8 @@ fn bytes_write_span(this: &Value, input: &[u8]) -> Result<(), (Exc, &'static str
                     // vector; no Python or GC allocation occurs while copying it.
                     output.extend_from_slice(unsafe { core::slice::from_raw_parts(pointer, size) });
                     stream.snapshot.set_immediate(Value::MISSING);
-                    stream.allocated.set(size);
+                    // A first write's snapshot already counts CPython's `size + 1` buffer.
+                    stream.allocated.set(stream.allocated.get().max(size));
                 }
                 let allocated = stream.allocated.get();
                 if end > allocated {
@@ -555,10 +727,24 @@ fn bytes_write_span(this: &Value, input: &[u8]) -> Result<(), (Exc, &'static str
                     };
                     stream.allocated.set(capacity);
                 }
-                if end > output.len() {
-                    output.resize(end, 0);
+                // A gap past the end reads as zero bytes; the rest is appended, never
+                // zero-filled first.
+                if position > output.len() {
+                    output.resize(position, 0);
                 }
-                output[position..end].copy_from_slice(input);
+                let initialised = output.len();
+                // SAFETY: the vector holds `end` bytes of capacity (reserved above) and is
+                // initialised up to at least `position`; the bytes written past its length
+                // are initialised before it is extended to them. The source is a separate
+                // object (a pinned export or immutable bytes), never this vector.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        input.as_ptr(),
+                        output.as_mut_ptr().add(position),
+                        length,
+                    );
+                    output.set_len(end.max(initialised));
+                }
                 stream.position.set(end);
                 Ok(())
             }
@@ -567,15 +753,18 @@ fn bytes_write_span(this: &Value, input: &[u8]) -> Result<(), (Exc, &'static str
         Err((Exc::OverflowError, "new position too large"))
     }
 }
+/// `BytesIO.seek(pos, whence=0)`; it never changes the owned memory.
 fn bytes_seek(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let stream = receiver(rt, &this)?;
     let offset = seek_integer(rt, args[0])?;
     let whence = if args.len() > 1 {
         whence_integer(rt, args[1])?
     } else {
         0
     };
-    binary_live(rt, this)?;
-    let stream = binary(&this);
+    if stream.closed.get() {
+        return Err(rt.raise(Exc::ValueError, "I/O operation on closed file."));
+    }
     let base = match whence {
         0 => {
             if offset < 0 {
@@ -584,7 +773,7 @@ fn bytes_seek(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             0
         }
         1 => stream.position.get(),
-        2 => binary_span(&this).1,
+        2 => binary_span(stream).1,
         _ => {
             return Err(rt.raise(
                 Exc::ValueError,
@@ -592,12 +781,15 @@ fn bytes_seek(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             ));
         }
     };
-    let position = (base as i128 + i128::from(offset)).max(0);
-    if position > isize::MAX as i128 {
+    // `base` is at most `isize::MAX`, so only a positive offset can overflow.
+    let Some(position) = (base as i64)
+        .checked_add(offset)
+        .map(|position| position.max(0))
+    else {
         return Err(rt.raise(Exc::OverflowError, "new position too large"));
-    }
+    };
     stream.position.set(position as usize);
-    int::from_i64(rt, position as i64)
+    int::from_i64(rt, position)
 }
 fn bytes_truncate(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     binary_live(rt, this)?;
@@ -613,7 +805,7 @@ fn bytes_truncate(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     if length < 0 {
         return Err(rt.raise(Exc::ValueError, format!("negative size value {length}")));
     }
-    if (length as usize) < binary_span(&this).1 {
+    if (length as usize) < binary_span(binary(&this)).1 {
         materialize(rt, this)?;
         let allocated = binary(&this).allocated.get();
         if (length as usize) < allocated / 2 {
@@ -760,7 +952,7 @@ fn text_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value>
         rt,
         class,
         StringIo {
-            data: RefCell::new(Vec::new()),
+            data: RefCell::new(Units::new()),
             position: Cell::new(0),
             newline: Cell::new(Newline::Lf),
             seen: Cell::new(0),
@@ -811,8 +1003,42 @@ fn points(rt: &mut Rt, value: Value, constructor: bool) -> PyResult<Vec<u32>> {
     let value = text_argument(rt, value, constructor)?;
     let mut result = Vec::new();
     reserve(rt, &mut result, string::len(value))?;
-    result.extend(string::code_points(value));
+    match string::narrow_units(&value) {
+        Some(units) => result.extend(units.iter().map(|&unit| u32::from(unit))),
+        None => result.extend(string::code_points(value)),
+    }
     Ok(result)
+}
+/// The end of the line starting at `start` in `data[..end]`: just past its line ending,
+/// or `end`.
+fn text_line_end<T: Unit>(data: &[T], start: usize, end: usize, newline: Newline) -> usize {
+    let span = &data[start..end];
+    let unit = |at: usize| -> Option<u32> { span.get(at).map(|&unit| unit.into()) };
+    let found = match newline {
+        Newline::Lf | Newline::Universal => T::find(span, b'\n'),
+        Newline::Cr => T::find(span, b'\r'),
+        Newline::CrLf => {
+            let mut from = 0;
+            loop {
+                let Some(at) = T::find(&span[from..], b'\r') else {
+                    break None;
+                };
+                let at = from + at;
+                if unit(at + 1) == Some(10) {
+                    break Some(at + 1);
+                }
+                from = at + 1;
+            }
+        }
+        Newline::Preserve => T::find_either(span, b'\n', b'\r').map(|at| {
+            if unit(at) == Some(13) && unit(at + 1) == Some(10) {
+                at + 1
+            } else {
+                at
+            }
+        }),
+    };
+    found.map_or(end, |at| start + at + 1)
 }
 
 fn text_argument(rt: &mut Rt, value: Value, constructor: bool) -> PyResult<Gc<string::Str>> {
@@ -903,12 +1129,16 @@ fn text_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult
         2,
     )?;
     let newline = parse_newline(rt, newline)?;
-    let input = if initial.is_missing() || initial.is_none() {
-        Vec::new()
+    let (data, seen) = if initial.is_missing() || initial.is_none() {
+        (Units::new(), 0)
+    } else if matches!(newline, Newline::Lf) {
+        let initial = text_argument(rt, initial, true)?;
+        (Units::from_text(rt, initial)?, 0)
     } else {
-        points(rt, initial, true)?
+        let input = points(rt, initial, true)?;
+        let (input, seen) = translate(rt, input, newline)?;
+        (Units::from_points(rt, input)?, seen)
     };
-    let (data, seen) = translate(rt, input, newline)?;
     let stream = text(&this);
     *stream.data.borrow_mut() = data;
     stream.position.set(0);
@@ -933,7 +1163,7 @@ fn text_closed(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn text_close(rt: &Rt, this: Value) -> PyResult<Value> {
     let stream = text(&this);
     stream.closed.set(true);
-    *stream.data.borrow_mut() = Vec::new();
+    *stream.data.borrow_mut() = Units::new();
     super::mark_closed(rt, this);
     Ok(Value::NONE)
 }
@@ -954,62 +1184,32 @@ fn text_tell(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 fn text_value(rt: &mut Rt, this: Value) -> PyResult<Value> {
     text_live(rt, this)?;
-    let (pointer, length) = {
-        let data = text(&this).data.borrow();
-        (data.as_ptr(), data.len())
-    };
-    // SAFETY: rooted backing vector is unchanged by string construction, which never runs Python.
-    string::from_code_points(rt, unsafe { core::slice::from_raw_parts(pointer, length) })
+    let data = text(&this).data.borrow();
+    // String construction never runs Python, so the borrow cannot be contended.
+    data.text(rt, 0, data.len())
 }
 fn text_read_common(rt: &mut Rt, this: Value, args: &[Value], line: bool) -> PyResult<Value> {
     let limit = count(rt, optional(args))?;
     text_live(rt, this)?;
     let stream = text(&this);
-    let (pointer, length, end) = {
-        let data = stream.data.borrow();
-        let start = stream.position.get().min(data.len());
-        let mut end = if limit < 0 {
-            data.len()
-        } else {
-            start.saturating_add(limit as usize).min(data.len())
-        };
-        if line {
-            let mut index = start;
-            while index < end {
-                let width = match stream.newline.get() {
-                    Newline::Lf | Newline::Universal if data[index] == 10 => 1,
-                    Newline::Cr if data[index] == 13 => 1,
-                    Newline::CrLf
-                        if data[index] == 13
-                            && data.get(index + 1) == Some(&10)
-                            && index + 1 < end =>
-                    {
-                        2
-                    }
-                    Newline::Preserve if data[index] == 10 => 1,
-                    Newline::Preserve if data[index] == 13 => {
-                        if data.get(index + 1) == Some(&10) && index + 1 < end {
-                            2
-                        } else {
-                            1
-                        }
-                    }
-                    _ => 0,
-                };
-                if width != 0 {
-                    end = index + width;
-                    break;
-                }
-                index += 1;
-            }
-        }
-        (data.as_ptr().wrapping_add(start), end - start, end)
+    let data = stream.data.borrow();
+    let start = stream.position.get().min(data.len());
+    let mut end = if limit < 0 {
+        data.len()
+    } else {
+        start.saturating_add(limit as usize).min(data.len())
     };
-    // SAFETY: allocating the result cannot reenter or resize the rooted stream.
-    let result =
-        string::from_code_points(rt, unsafe { core::slice::from_raw_parts(pointer, length) })?;
-    if length != 0 {
-        text(&this).position.set(end);
+    if line {
+        let newline = stream.newline.get();
+        end = match &*data {
+            Units::Narrow(units) => text_line_end(units.as_slice(), start, end, newline),
+            Units::Wide(points) => text_line_end(points.as_slice(), start, end, newline),
+        };
+    }
+    // String construction never runs Python, so the borrow cannot be contended.
+    let result = data.text(rt, start, end)?;
+    if end != start {
+        stream.position.set(end);
     }
     Ok(result)
 }
@@ -1048,46 +1248,88 @@ fn text_write(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     let length = string::len(input);
     let stream = text(&this);
     let newline = stream.newline.get();
-    if matches!(newline, Newline::Lf) {
-        write_text_points(rt, this, stream, length, string::code_points(input))?;
+    if matches!(newline, Newline::Lf) && stream.position.get() == stream.data.borrow().len() {
+        // Appending, the common case: one copy into reserved storage.
+        let grew = {
+            let mut data = stream.data.borrow_mut();
+            let capacity = data.capacity_bytes();
+            let end = data
+                .len()
+                .checked_add(length)
+                .ok_or_else(|| rt.raise(Exc::OverflowError, "new position too large"))?;
+            match (&mut *data, string::narrow_units(&input)) {
+                (Units::Narrow(data), Some(units)) => {
+                    reserve(rt, data, end)?;
+                    data.extend_from_slice(units);
+                }
+                (Units::Wide(data), Some(units)) => {
+                    reserve(rt, data, end)?;
+                    data.extend(units.iter().map(|&unit| u32::from(unit)));
+                }
+                (data, None) => {
+                    let data = data.wide(rt, length)?;
+                    reserve(rt, data, end)?;
+                    data.extend(string::code_points(input));
+                }
+            }
+            stream.position.set(end);
+            data.capacity_bytes() != capacity
+        };
+        if grew {
+            super::sync_payload::<StringIo>(rt, this)?;
+        }
     } else {
         let mut points = Vec::new();
         reserve(rt, &mut points, length)?;
         points.extend(string::code_points(input));
         let (output, seen) = translate(rt, points, newline)?;
         stream.seen.set(stream.seen.get() | seen);
-        write_text_points(rt, this, stream, output.len(), output.into_iter())?;
+        write_text_points(rt, this, stream, &output)?;
     }
     int::from_i64(rt, length as i64)
 }
 
-fn write_text_points(
-    rt: &mut Rt,
-    this: Value,
-    stream: &StringIo,
-    length: usize,
-    mut points: impl Iterator<Item = u32>,
-) -> PyResult<()> {
-    if length == 0 {
+/// Writes `points` at the stream position, padding a gap before it with NULs.
+fn write_text_points(rt: &mut Rt, this: Value, stream: &StringIo, points: &[u32]) -> PyResult<()> {
+    if points.is_empty() {
         return Ok(());
     }
     let position = stream.position.get();
     let end = position
-        .checked_add(length)
+        .checked_add(points.len())
         .ok_or_else(|| rt.raise(Exc::OverflowError, "new position too large"))?;
     let grew = {
         let mut data = stream.data.borrow_mut();
-        let capacity = data.capacity();
-        reserve(rt, &mut data, end)?;
-        if position > data.len() {
-            data.resize(position, 0);
+        let capacity = data.capacity_bytes();
+        if points.iter().any(|&point| point > 0xFF) {
+            let extra = end.saturating_sub(data.len());
+            data.wide(rt, extra)?;
         }
-        let overwrite = end.min(data.len());
-        for (slot, point) in data[position..overwrite].iter_mut().zip(&mut points) {
-            *slot = point;
+        match &mut *data {
+            Units::Narrow(data) => {
+                reserve(rt, data, end)?;
+                if position > data.len() {
+                    data.resize(position, 0);
+                }
+                let overwrite = end.min(data.len());
+                let (old, new) = points.split_at(overwrite - position);
+                for (slot, &point) in data[position..overwrite].iter_mut().zip(old) {
+                    *slot = point as u8;
+                }
+                data.extend(new.iter().map(|&point| point as u8));
+            }
+            Units::Wide(data) => {
+                reserve(rt, data, end)?;
+                if position > data.len() {
+                    data.resize(position, 0);
+                }
+                let overwrite = end.min(data.len());
+                let (old, new) = points.split_at(overwrite - position);
+                data[position..overwrite].copy_from_slice(old);
+                data.extend_from_slice(new);
+            }
         }
-        data.extend(points);
-        data.capacity() != capacity
+        data.capacity_bytes() != capacity
     };
     stream.position.set(end);
     if grew {
@@ -1192,9 +1434,10 @@ fn text_setstate(rt: &mut Rt, this: Value, state: Value) -> PyResult<Value> {
     // Pickle state contains already translated text. Restore it without a second
     // translation; initialization above still reconstructs universal-newline history.
     let data = if initial.is_none() {
-        Vec::new()
+        Units::new()
     } else {
-        points(rt, initial, true)?
+        let initial = text_argument(rt, initial, true)?;
+        Units::from_text(rt, initial)?
     };
     *text(&this).data.borrow_mut() = data;
     super::sync_payload::<StringIo>(rt, this)?;
@@ -1217,15 +1460,45 @@ static BYTES_METHODS: &[MethodDef] = &[
     MethodDef::method("tell", io_noargs!(BytesIo, bytes_tell)),
     MethodDef::method("getvalue", io_noargs!(BytesIo, bytes_value)),
     MethodDef::method("getbuffer", io_noargs!(BytesIo, bytes_getbuffer)),
-    MethodDef::method("read", io_positional!(BytesIo, 0, 1, bytes_read)),
-    MethodDef::method("read1", io_positional!(BytesIo, 0, 1, bytes_read)),
-    MethodDef::method("readline", io_positional!(BytesIo, 0, 1, bytes_readline)),
+    // The hot methods validate their receiver themselves and charge owned memory only when
+    // it changes.
+    MethodDef::method(
+        "read",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: bytes_read,
+        },
+    ),
+    MethodDef::method(
+        "read1",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: bytes_read,
+        },
+    ),
+    MethodDef::method(
+        "readline",
+        NativeFn::Positional {
+            min: 0,
+            max: 1,
+            f: bytes_readline,
+        },
+    ),
     MethodDef::method("readlines", io_positional!(BytesIo, 0, 1, bytes_readlines)),
-    MethodDef::method("__next__", io_noargs!(BytesIo, bytes_next)),
+    MethodDef::method("__next__", NativeFn::NoArgs(bytes_next)),
     MethodDef::method("readinto", io_onearg!(BytesIo, bytes_readinto)),
     MethodDef::method("readinto1", io_onearg!(BytesIo, bytes_readinto)),
-    MethodDef::method("write", io_onearg!(BytesIo, bytes_write)),
-    MethodDef::method("seek", io_positional!(BytesIo, 1, 2, bytes_seek)),
+    MethodDef::method("write", NativeFn::OneArg(bytes_write)),
+    MethodDef::method(
+        "seek",
+        NativeFn::Positional {
+            min: 1,
+            max: 2,
+            f: bytes_seek,
+        },
+    ),
     MethodDef::method("truncate", io_positional!(BytesIo, 0, 1, bytes_truncate)),
     MethodDef::method("__getstate__", io_noargs!(BytesIo, bytes_getstate)),
     MethodDef::method("__setstate__", io_onearg!(BytesIo, bytes_setstate)),

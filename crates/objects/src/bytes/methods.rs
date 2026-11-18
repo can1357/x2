@@ -391,15 +391,34 @@ pub(super) fn istitle(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::from_bool(seen))
 }
 
-fn parts_list(rt: &mut Rt, this: Value, spans: &[(usize, usize)]) -> PyResult<Value> {
-    let out = list::from_slice(rt, &[])?;
-    let array = Gc::<list::List>::downcast(out).expect("fresh list");
-    let view = receiver(this);
-    for &(a, b) in spans {
-        let item = result_like(rt, this, &view.data()[a..b])?;
-        list::append(rt, array, item)?;
+/// The parts of a split or `splitlines`, appended to `out` as each is found: no span vector
+/// beside the list (a split into millions of parts kept one of 16 bytes per part).
+struct Parts {
+    this: Value,
+    out: Value,
+    list: Gc<list::List>,
+    count: usize,
+}
+
+impl Parts {
+    fn new(rt: &mut Rt, this: Value) -> PyResult<Self> {
+        let out = list::from_slice(rt, &[])?;
+        let list = Gc::<list::List>::downcast(out).expect("fresh list");
+        Ok(Self {
+            this,
+            out,
+            list,
+            count: 0,
+        })
     }
-    Ok(out)
+
+    /// Appends `this[start..end]` (the receiver's type, as `result_like` makes it).
+    fn push(&mut self, rt: &mut Rt, start: usize, end: usize) -> PyResult<()> {
+        let item = result_like(rt, self.this, &receiver(self.this).data()[start..end])?;
+        list::append(rt, self.list, item)?;
+        self.count += 1;
+        Ok(())
+    }
 }
 fn split_impl(
     rt: &mut Rt,
@@ -435,21 +454,23 @@ fn split_impl(
     if sep.as_ref().is_some_and(|v| v.len() == 0) {
         return Err(rt.raise(Exc::ValueError, "empty separator"));
     }
+    // The receiver is rooted by the caller, and no Python runs below: a bytearray's storage
+    // neither moves nor changes while the parts are built, so `data` stays valid.
     let view = receiver(this);
     let data = view.data();
-    let mut spans = Vec::new();
+    let mut parts = Parts::new(rt, this)?;
     match direction {
         Direction::Forward => {
             let mut pos = 0;
             if let Some(sep) = sep {
-                while spans.len() < limit {
+                while parts.count < limit {
                     let Some(n) = find_bytes(&data[pos..], sep.data(), Direction::Forward) else {
                         break;
                     };
-                    spans.push((pos, pos + n));
+                    parts.push(rt, pos, pos + n)?;
                     pos += n + sep.len();
                 }
-                spans.push((pos, data.len()));
+                parts.push(rt, pos, data.len())?;
             } else {
                 let ws = xutf::UnitSet::ASCII_WHITESPACE;
                 pos += ws
@@ -457,14 +478,14 @@ fn split_impl(
                     .unwrap_or(data.len() - pos);
                 while pos < data.len() {
                     let start = pos;
-                    if spans.len() == limit {
-                        spans.push((start, data.len()));
+                    if parts.count == limit {
+                        parts.push(rt, start, data.len())?;
                         break;
                     }
                     pos += ws
                         .find::<xutf::Utf8>(&data[pos..])
                         .unwrap_or(data.len() - pos);
-                    spans.push((start, pos));
+                    parts.push(rt, start, pos)?;
                     pos += ws
                         .find_not::<xutf::Utf8>(&data[pos..])
                         .unwrap_or(data.len() - pos);
@@ -474,14 +495,14 @@ fn split_impl(
         Direction::Reverse => {
             let mut end = data.len();
             if let Some(sep) = sep {
-                while spans.len() < limit {
+                while parts.count < limit {
                     let Some(n) = find_bytes(&data[..end], sep.data(), Direction::Reverse) else {
                         break;
                     };
-                    spans.push((n + sep.len(), end));
+                    parts.push(rt, n + sep.len(), end)?;
                     end = n;
                 }
-                spans.push((0, end));
+                parts.push(rt, 0, end)?;
             } else {
                 let ws = xutf::UnitSet::ASCII_WHITESPACE;
                 end = ws
@@ -489,21 +510,21 @@ fn split_impl(
                     .map_or(0, |i| i + 1);
                 while end > 0 {
                     let stop = end;
-                    if spans.len() == limit {
-                        spans.push((0, stop));
+                    if parts.count == limit {
+                        parts.push(rt, 0, stop)?;
                         break;
                     }
                     end = ws.rfind::<xutf::Utf8>(&data[..end]).map_or(0, |i| i + 1);
-                    spans.push((end, stop));
+                    parts.push(rt, end, stop)?;
                     end = ws
                         .rfind_not::<xutf::Utf8>(&data[..end])
                         .map_or(0, |i| i + 1);
                 }
             }
-            spans.reverse();
+            list::reverse_range(rt, parts.list, 0, parts.count);
         }
     }
-    parts_list(rt, this, &spans)
+    Ok(parts.out)
 }
 pub(super) fn split(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
     split_impl(rt, this, args, kw, Direction::Forward)
@@ -514,19 +535,19 @@ pub(super) fn rsplit(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyR
 pub(super) fn splitlines(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
     let a = bind(rt, "splitlines", args, kw, ["keepends"], 1, [Value::FALSE])?;
     let keep = number::truthy(rt, a[0])?;
+    // As in `split_impl`: no Python runs while the parts are built.
     let view = receiver(this);
     let data = view.data();
-    let spans: Vec<_> = xutf::lines::<xutf::Utf8>(data, xutf::LineEnds::Universal)
-        .map(|line| {
-            let len = if keep {
-                line.with_end().len()
-            } else {
-                line.text().len()
-            };
-            (line.at(), line.at() + len)
-        })
-        .collect();
-    parts_list(rt, this, &spans)
+    let mut parts = Parts::new(rt, this)?;
+    for line in xutf::lines::<xutf::Utf8>(data, xutf::LineEnds::Universal) {
+        let len = if keep {
+            line.with_end().len()
+        } else {
+            line.text().len()
+        };
+        parts.push(rt, line.at(), line.at() + len)?;
+    }
+    Ok(parts.out)
 }
 fn partition_impl(rt: &mut Rt, this: Value, sep: Value, direction: Direction) -> PyResult<Value> {
     let separator = sep;
@@ -565,16 +586,22 @@ fn join_exact(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Option<Valu
     let View::Bytes(separator) = receiver(this) else {
         return Ok(None);
     };
-    let mut parts = Vec::new();
-    if let Some(items) = Gc::<Tuple>::exact(iterable) {
-        parts.extend(tuple::as_slice(&items).iter().copied());
-    } else if let Some(items) = Gc::<list::List>::exact(iterable) {
-        parts.extend((0..list::len(items)).filter_map(|index| list::item_at(items, index)));
-    } else {
-        return Ok(None);
-    }
-    let mut chunks = Vec::with_capacity(parts.len());
-    for part in parts {
+    let tuple = Gc::<Tuple>::exact(iterable);
+    let list = Gc::<list::List>::exact(iterable);
+    let count = match (tuple, list) {
+        (Some(items), _) => tuple::len(items),
+        (None, Some(items)) => list::len(items),
+        (None, None) => return Ok(None),
+    };
+    // The items are held by the rooted tuple or list too: nothing runs Python before the
+    // copy, and the result's allocation does not mutate either.
+    let mut chunks = Vec::with_capacity(count);
+    for index in 0..count {
+        let part = match (tuple, list) {
+            (Some(items), _) => tuple::item(items, index),
+            (None, Some(items)) => list::item_at(items, index).expect("unchanged list"),
+            (None, None) => unreachable!("checked above"),
+        };
         if !rt.is_exact(part, BuiltinType::Bytes) {
             return Ok(None);
         }
@@ -598,18 +625,21 @@ fn join_exact(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Option<Valu
             )
         })
         .ok_or_else(|| rt.raise(Exc::OverflowError, "join() result is too long"))?;
-    super::from_fn(rt, size, |out| {
-        let mut at = 0;
-        for (index, chunk) in chunks.iter().enumerate() {
-            if index > 0 {
-                out[at..at + separator.len()].copy_from_slice(separator);
-                at += separator.len();
+    // SAFETY: the separators and chunks written back to back fill exactly `size` bytes.
+    unsafe {
+        super::from_fn_uninit(rt, size, |out| {
+            let mut at = 0;
+            for (index, chunk) in chunks.iter().enumerate() {
+                if index > 0 {
+                    out[at..at + separator.len()].write_copy_of_slice(separator);
+                    at += separator.len();
+                }
+                let chunk = super::as_bytes(chunk);
+                out[at..at + chunk.len()].write_copy_of_slice(chunk);
+                at += chunk.len();
             }
-            let chunk = super::as_bytes(chunk);
-            out[at..at + chunk.len()].copy_from_slice(chunk);
-            at += chunk.len();
-        }
-    })
+        })
+    }
     .map(Some)
 }
 

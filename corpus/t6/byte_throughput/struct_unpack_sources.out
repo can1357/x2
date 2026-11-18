@@ -1,0 +1,16 @@
+x2-expect 1
+source eae42c27852906766746f6a2dea0e5594fe508b7800075d1828e37bf126fe159
+exit 0
+exception -
+stdout 706
+(1, 2, 3) (1, 2, 3) (16777216, 512, 216172782113783808)
+(1, 2, 3) (1, 2, 3) (1, 2, 3)
+error: unpack requires a buffer of 14 bytes error: unpack requires a buffer of 14 bytes
+(-56, 201, -13366, 52684, -774844466, 3587494866, -2459849563446913066, 16565615892967251934, True)
+(-36, 221, -8481, 57569, -488381211, 3873958121, -1518859942647303951, 17506605513766861049)
+(1.5, -2.25, 1e+300) b'abcd'
+[(1, 2, 3), (1, 2, 3), (1, 2, 3)]
+(1, 2, 3) error: unpack_from requires a buffer of at least 55 bytes for unpacking 14 bytes at offset 41 (actual buffer size is 42)
+[(1,), (2,), (65535,)] [(1, 2, 3), (1, 2, 3), (1, 2, 3)]
+4 (256, 2) [(1027, 5), (1798, 8), (2569, 11)] 0 StopIteration: 
+8085701136 [6, 6, 6] []

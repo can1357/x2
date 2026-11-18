@@ -24,14 +24,36 @@ fn state(this: &Value) -> &Codec {
     native::get(this).expect("builtin text codec")
 }
 
+/// An encoding whose text the wrapper encodes inline instead of calling the encoder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Native {
+    /// Every write calls the encoder.
+    None,
+    /// UTF-8; a surrogate goes through the encoder.
+    Utf8,
+    /// Latin-1; text above U+00FF goes through the encoder.
+    Latin1,
+    /// ASCII; non-ASCII text goes through the encoder.
+    Ascii,
+}
+
 /// Only the private immutable adapter is safe to bypass, never a registry encoder.
-pub(super) fn native_utf8(rt: &mut Rt, encoder: Value) -> bool {
-    !encoder.is_none()
-        && rt.type_of(encoder) == ty(rt, &CODEC)
-        && native::get::<Codec>(&encoder).is_some_and(|codec| {
-            Gc::<string::Str>::downcast(codec.encoding)
-                .is_some_and(|s| string::narrow_units(&s) == Some(b"utf-8"))
-        })
+pub(super) fn native_encoding(rt: &mut Rt, encoder: Value) -> Native {
+    if encoder.is_none() || rt.type_of(encoder) != ty(rt, &CODEC) {
+        return Native::None;
+    }
+    let Some(codec) = native::get::<Codec>(&encoder) else {
+        return Native::None;
+    };
+    match Gc::<string::Str>::downcast(codec.encoding)
+        .as_ref()
+        .and_then(string::narrow_units)
+    {
+        Some(b"utf-8") => Native::Utf8,
+        Some(b"latin-1") => Native::Latin1,
+        Some(b"ascii") => Native::Ascii,
+        _ => Native::None,
+    }
 }
 
 pub(super) fn create(

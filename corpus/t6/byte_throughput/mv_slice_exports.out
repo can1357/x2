@@ -1,0 +1,12 @@
+x2-expect 1
+source 81d5704083a38eb1f02af07bed406a568a84aa824e558ef8aead02e22a2a4e06
+exit 0
+exception -
+stdout 187
+b'2345' True
+pinned Existing exports of data: object cannot be re-sized
+bytearray(b'01X3456789')
+bytearray(b'01X3456789!')
+b'\x00\x00\x00\x00' True True
+b'thon-b' False
+python released 1

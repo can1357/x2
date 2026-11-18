@@ -1,0 +1,21 @@
+x2-expect 1
+source 81ce86354bf956363cca692e08d680bc289e21abed97b652b7bbda6b54bd2131
+exit 0
+exception -
+stdout 1047
+slice(0, 8, None) 8 8 (1,) (8,) True True True True 67423ebfa845 True
+slice(None, 5, None) 5 5 (1,) (5,) True True True True 1cf251472d59 True
+slice(1020, None, None) 4 4 (1,) (4,) True True True True 293fb217c11d True
+slice(-5, None, None) 5 5 (1,) (5,) True True True True cdef49bf5235 True
+slice(-3, -1, None) 2 2 (1,) (2,) True True True True 8b1513d35ae8 True
+slice(None, None, 3) 342 342 (3,) (342,) False False True True 9487978426fd True
+slice(10, 2, -2) 4 4 (-2,) (4,) False False True True 5e09f2925fc2 True
+slice(None, None, -1) 1024 1024 (-1,) (1024,) False False True True c3bfe3da7ceb True
+slice(5, 5, None) 0 0 (1,) (0,) True True True True da39a3ee5e6b True
+slice(2000, 3000, None) 0 0 (1,) (0,) True True True True da39a3ee5e6b True
+slice(-5000, 3, None) 3 3 (1,) (3,) True True True True 0c7a623fd2bb True
+slice(7, 1, None) 0 0 (1,) (0,) True True True True da39a3ee5e6b True
+slice(0, 1024, 1000) 2 2 (1000,) (2,) False False True True d2f27cd1b6d2 True
+95 (-6,) True True
+step slice step cannot be zero
+True 00010203 True False

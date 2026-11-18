@@ -100,14 +100,7 @@ fn selection(rt: &mut Rt, this: Value, key: Value, access: Access) -> PyResult<S
             export = Some(view.export.clone());
         }
         let mut export = export.expect("selected view");
-        if count != 0 {
-            export.offset = export
-                .offset
-                .wrapping_add(start.wrapping_mul(export.strides[0]));
-        }
-        export.shape[0] = count;
-        export.strides[0] = export.strides[0].wrapping_mul(step);
-        export.nbytes = export.shape.iter().product::<usize>() * export.itemsize;
+        narrow(&mut export, start, step, count);
         return Ok(Selection::View(owner, visible, export));
     }
     if let Some(tuple) = Gc::<Tuple>::downcast(key) {
@@ -164,7 +157,52 @@ fn selection(rt: &mut Rt, this: Value, key: Value, access: Access) -> PyResult<S
     ))
 }
 
+/// Narrows the first dimension of `export` to the `count` elements from `start` by `step`.
+fn narrow(export: &mut BufferExport, start: isize, step: isize, count: usize) {
+    if count != 0 {
+        export.offset = export
+            .offset
+            .wrapping_add(start.wrapping_mul(export.strides[0]));
+    }
+    export.shape[0] = count;
+    export.strides[0] = export.strides[0].wrapping_mul(step);
+    export.nbytes = export.shape.iter().product::<usize>() * export.itemsize;
+}
+
+/// `this[slice]` of a live view with dimensions, for a slice whose parts are small ints or
+/// `None`: no conversion callback can run, so the subview is built straight from the parent,
+/// sharing its acquisition. `None` leaves every other case to [`selection`].
+fn plain_slice(rt: &mut Rt, this: Value, slice: Gc<Slice>) -> Option<PyResult<Value>> {
+    let view = receiver(&this);
+    let (start, stop, step) = slice::parts(slice);
+    let plain = |part: Value| part.is_int() || part.is_none();
+    if view.released.get()
+        || view.export.shape.is_empty()
+        || !(plain(start) && plain(stop) && plain(step))
+    {
+        return None;
+    }
+    let (start, stop, step) = match slice::unpack_parts(rt, start, stop, step) {
+        Ok(bounds) => bounds,
+        Err(error) => return Some(Err(error)),
+    };
+    let (start, _, step, count) = slice::normalize(start, stop, step, view.export.shape[0]);
+    let mut export = view.export.clone();
+    narrow(&mut export, start, step, count);
+    Some(from_visible_export(
+        rt,
+        view.owner.get(),
+        view.visible.get(),
+        export,
+    ))
+}
+
 pub(super) fn getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
+    if let Some(slice) = Gc::<Slice>::downcast(key)
+        && let Some(result) = plain_slice(rt, this, slice)
+    {
+        return result;
+    }
     match selection(rt, this, key, Access::Read)? {
         Selection::View(owner, visible, export) => from_visible_export(rt, owner, visible, export),
         Selection::Element(offset) => {

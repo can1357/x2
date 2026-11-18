@@ -1,7 +1,7 @@
 //! Shared bytes-like exports and Python memoryview, with independently owned export leases.
 
 use core::any::Any;
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use core::ops::{BitOr, BitOrAssign, Deref, DerefMut};
 use core::ptr::{self, NonNull};
 use core::slice;
@@ -128,6 +128,17 @@ impl ExportCounter {
         }
         self.active.get()
     }
+    /// Counts one acquisition without a lease (a C consumer's `Py_buffer`, released by
+    /// [`ExportCounter::leave`]).
+    pub fn enter(&self) {
+        self.active.update(|n| n + 1);
+    }
+
+    /// Ends an acquisition [`ExportCounter::enter`] counted.
+    pub fn leave(&self) {
+        self.active.update(|n| n - 1);
+    }
+
     /// Pins an exporter until the last shared reference to this acquisition is dropped.
     pub fn acquire(counter: &Rc<Self>) -> Rc<dyn BufferLease> {
         Rc::new(Self::pin(counter))
@@ -256,7 +267,12 @@ impl Clone for BufferExport {
             immutable: self.immutable,
             lease: RefCell::new(self.lease.borrow().clone()),
             object: Cell::new(self.object.get()),
-            python: self.python.clone(),
+            // Native exports (nearly all) carry no Python records: skip the clone call.
+            python: if self.python.is_empty() {
+                Vec::new()
+            } else {
+                self.python.clone()
+            },
         }
     }
 }
@@ -918,7 +934,7 @@ pub fn with_contiguous_export<R>(
         }
         // Rooting and pinning the view retains its existing acquisition; its shape, strides
         // and lease chain need not be cloned for a scoped PyBUF_SIMPLE request.
-        let _pin = ExportCounter::pin(&view.exports);
+        let _pin = ExportCounter::pin(view.exports());
         return with_export_roots(rt, slice::from_ref(&value), |rt| {
             body(rt, view.export.span_ptr())
         });
@@ -989,7 +1005,9 @@ pub struct MemoryView {
     owner: ValueCell,
     visible: ValueCell,
     export: BufferExport,
-    exports: Rc<ExportCounter>,
+    /// Acquisitions of this view, counted from the first one: a view nothing exports (a
+    /// slice taken for its length or bytes) allocates no counter.
+    exports: OnceCell<Rc<ExportCounter>>,
     released: Cell<bool>,
     hash: Cell<Option<i64>>,
 }
@@ -1012,6 +1030,15 @@ impl MemoryView {
     /// of writable storage is not immutable. The caller still needs a live pin.
     pub const fn immutable(&self) -> bool {
         self.export.immutable
+    }
+
+    fn exports(&self) -> &Rc<ExportCounter> {
+        self.exports.get_or_init(|| Rc::new(ExportCounter::new()))
+    }
+
+    /// Outstanding acquisitions of this view.
+    fn active_exports(&self) -> usize {
+        self.exports.get().map_or(0, |counter| counter.active())
     }
 
     fn live(&self, rt: &mut Rt) -> PyResult<()> {
@@ -1046,7 +1073,7 @@ fn from_visible_export(
         owner: ValueCell::new(owner),
         visible: ValueCell::new(visible),
         export,
-        exports: Rc::new(ExportCounter::new()),
+        exports: OnceCell::new(),
         released: Cell::new(false),
         hash: Cell::new(None),
     };
@@ -1129,7 +1156,7 @@ unsafe fn export_view(rt: &mut Rt, value: Value, flags: BufferFlags) -> PyResult
         export.shape = Dims::one(export.elements());
         export.strides = Dims::one(export.itemsize as isize);
     }
-    export.add_lease(ExportCounter::acquire(&view.exports));
+    export.add_lease(ExportCounter::acquire(view.exports()));
     Ok(export)
 }
 

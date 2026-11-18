@@ -1,0 +1,27 @@
+x2-expect 1
+source 0f6645f3cfec4964b5f1539f439c2bedd85bde5810c1636e2d67d6fb6b287c7e
+exit 0
+exception -
+stdout 875
+'\n' ['a\n', 'b\r\n', 'c\rdé€\n', '😀'] None
+['a\n', 'b\r\n', 'c\rdé€\n']
+'x\r\ny\rz\né\n' 9 None
+None ['a\n', 'b\n', 'c\n', 'dé€\n', '😀'] ('\r', '\n', '\r\n')
+['a\n', 'b\n', 'c\n']
+'x\ny\nz\né\n' 8 ('\r', '\n', '\r\n')
+'' ['a\n', 'b\r\n', 'c\r', 'dé€\n', '😀'] ('\r', '\n', '\r\n')
+['a\n', 'b\r\n', 'c\r']
+'x\r\ny\rz\né\n' 9 ('\r', '\n', '\r\n')
+'\r' ['a\r', 'b\r', '\r', 'c\r', 'dé€\r', '😀'] None
+['a\r', 'b\r', '\r']
+'x\r\ry\rz\ré\r' 9 None
+'\r\n' ['a\r\n', 'b\r\r\n', 'c\rdé€\r\n', '😀'] None
+['a\r', '\nb\r\r\n', 'c\rdé€\r\n']
+'x\r\r\ny\rz\r\né\r\n' 12 None
+3 3 1 0 2 20 'abcété€😀!xxxxxxxxxxxxxxxxxxxx' 29
+'abZZĀé€😀!xxxxxxxxxxxxxxxxxxxx\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00end' 43
+['abZZĀé€😀!xxxxxxxxxxxxxxxxxxxx\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00end']
+café
+ lin e two
+no end ''
+['AB\n', 'CD']

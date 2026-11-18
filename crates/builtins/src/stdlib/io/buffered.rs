@@ -2,13 +2,15 @@
 
 use core::cell::{Cell, RefCell};
 use core::hint::black_box;
-use core::mem;
+use core::mem::{self, MaybeUninit};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use abi::Value;
 use gc::Tracer;
-use objects::buffer::{BufferAccess, BufferExport, BufferFlags, BufferProcs, ExportCounter};
+use objects::buffer::{
+    BufferAccess, BufferExport, BufferFlags, BufferProcs, ExportCounter, RawSliceMut,
+};
 use objects::{
     ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, ValueCell, attribute,
     buffer, bytes, call, container, int, native, number, repr, slice, string, tuple, typeops,
@@ -17,7 +19,9 @@ use vm::{TypeKey, VmThread};
 
 use crate::stdlib::release::{NativeGuard, NativeMutex};
 
-use super::{BUFFERED_IO_BASE, bind, call_method, default, getattr, ty, unsupported};
+use super::{
+    BUFFERED_IO_BASE, bind, call_method, default, getattr, short_type_name, ty, unsupported,
+};
 
 /// Registry identity of `_io.BufferedReader`.
 pub static BUFFERED_READER: TypeKey = TypeKey::new("_io.BufferedReader");
@@ -57,6 +61,9 @@ struct Buffered {
     initialized: Cell<bool>,
     detached: Cell<bool>,
     live: Cell<bool>,
+    /// The raw stream is an exact `FileIO` (CPython's `fast_closed_checks`): its closed check
+    /// runs no Python, so the window-only paths need none.
+    raw_file: Cell<bool>,
     /// CPython's `ENTER_BUFFERED` lock: held across raw calls, which may release the GIL.
     lock: NativeMutex,
     repr_busy: Cell<bool>,
@@ -162,10 +169,10 @@ fn raw(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn ahead(this: Value) -> usize {
-    state(&this)
-        .read_end
+    let s = state(&this);
+    s.read_end
         .get()
-        .map_or(0, |end| end.saturating_sub(state(&this).pos.get()))
+        .map_or(0, |end| end.saturating_sub(s.pos.get()))
 }
 
 fn raw_offset(this: Value) -> i64 {
@@ -178,9 +185,10 @@ fn raw_offset(this: Value) -> i64 {
 }
 
 fn adjust_position(this: Value, pos: usize) {
-    state(&this).pos.set(pos);
-    if let Some(end) = state(&this).read_end.get() {
-        state(&this).read_end.set(Some(end.max(pos)));
+    let s = state(&this);
+    s.pos.set(pos);
+    if let Some(end) = s.read_end.get() {
+        s.read_end.set(Some(end.max(pos)));
     }
 }
 
@@ -222,10 +230,18 @@ fn enter<'a>(rt: &mut Rt, this: &'a Value) -> PyResult<NativeGuard<'a>> {
 }
 
 fn is_closed(rt: &mut Rt, this: Value) -> PyResult<bool> {
-    if !state(&this).live.get() {
+    let s = state(&this);
+    if !s.live.get() {
         return Ok(true);
     }
-    let raw = raw(rt, this)?;
+    if !s.initialized.get() {
+        initialized(rt, this)?;
+    }
+    let raw = s.raw.get();
+    // CPython's `fast_closed_checks`: an exact FileIO's `closed` is its descriptor.
+    if s.raw_file.get() {
+        return Ok(super::file::known_closed(raw));
+    }
     let closed = raw_closed(rt, raw)?;
     number::truthy(rt, closed)
 }
@@ -241,13 +257,17 @@ fn locked<R>(
     body: impl FnOnce(&mut Rt, Value, &mut Vec<u8>) -> PyResult<R>,
 ) -> PyResult<R> {
     let _busy = lock_stream(rt, &this, message, allow_ahead)?;
-    if state(&this).buffer.borrow().is_empty() {
-        let window = take_window(state(&this).capacity.get())
+    let s = state(&this);
+    if s.buffer.borrow().is_empty() {
+        let window = take_window(s.capacity.get())
             .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-        *state(&this).buffer.borrow_mut() = window;
+        *s.buffer.borrow_mut() = window;
         super::sync_payload::<Buffered>(rt, this)?;
     }
-    with_window(rt, this, body)
+    let mut window = mem::take(&mut *s.buffer.borrow_mut());
+    let result = body(rt, this, &mut window);
+    *state(&this).buffer.borrow_mut() = window;
+    result
 }
 
 fn lock_stream<'a>(
@@ -286,6 +306,7 @@ fn allocate(rt: &mut Rt, class: Value, kind: Kind) -> PyResult<Value> {
             initialized: Cell::new(false),
             detached: Cell::new(false),
             live: Cell::new(false),
+            raw_file: Cell::new(false),
             lock: NativeMutex::new(),
             repr_busy: Cell::new(false),
             finalizing: Cell::new(false),
@@ -426,6 +447,9 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
     }
     let owner = Gc::<native::Native>::downcast(this).expect("native owner");
     state(&this).raw.set(rt, owner, raw);
+    // SAFETY: `_io` entry points run only inside a VmThread, whose Rt is its first field.
+    let raw_file = unsafe { VmThread::from_rt(rt) }.is_registered_exact(raw, &super::FILE_IO);
+    state(&this).raw_file.set(raw_file);
     if capacity <= 0 {
         return Err(rt.raise(Exc::ValueError, "buffer size must be strictly positive"));
     }
@@ -571,6 +595,12 @@ fn raw_read_into(rt: &mut Rt, this: Value, view: Value, length: usize) -> PyResu
     let raw = raw(rt, this)?;
     let result = raw_call(rt, raw, "readinto", view)?;
     let result = length_result(rt, result, length, true)?;
+    counted(this, Ok(result))
+}
+
+/// Advances the stream's absolute position past the bytes a raw read reports.
+fn counted(this: Value, result: PyResult<Option<usize>>) -> PyResult<Option<usize>> {
+    let result = result?;
     if let Some(n) = result {
         advanced(this, n);
     }
@@ -627,11 +657,7 @@ fn lend(
     if let Some(result) =
         super::file::exact_readinto(rt, raw_stream, &mut data[start..start + length])
     {
-        let result = result?;
-        if let Some(n) = result {
-            advanced(this, n);
-        }
-        return Ok(result);
+        return counted(this, result);
     }
     let class = ty(rt, &BUFFERED_WINDOW);
     let owner = native::alloc(
@@ -681,6 +707,25 @@ fn read_block(rt: &mut Rt, this: Value, length: usize) -> PyResult<Option<Vec<u8
     };
     data.truncate(n);
     Ok(Some(data))
+}
+
+/// A raw read of up to `out.len()` bytes straight into a result's payload, as CPython's
+/// `_bufferedreader_raw_read` reads into the bytes it returns: an exact `FileIO` reads into it,
+/// any other raw into a lent block that is copied in (raw may keep its view).
+fn read_raw_uninit(
+    rt: &mut Rt,
+    this: Value,
+    out: &mut [MaybeUninit<u8>],
+) -> PyResult<Option<usize>> {
+    let raw_stream = raw(rt, this)?;
+    if let Some(result) = super::file::exact_readinto_uninit(rt, raw_stream, out) {
+        return counted(this, result);
+    }
+    let Some(data) = read_block(rt, this, out.len())? else {
+        return Ok(None);
+    };
+    out[..data.len()].write_copy_of_slice(&data);
+    Ok(Some(data.len()))
 }
 
 fn fill(rt: &mut Rt, this: Value, window: &mut Vec<u8>) -> PyResult<Option<usize>> {
@@ -815,7 +860,8 @@ fn read_size(rt: &mut Rt, args: &[Value], allow_none: bool) -> PyResult<isize> {
         return Ok(-1);
     }
     if allow_none {
-        number::index_isize(rt, value, Some(Exc::OverflowError))
+        // `_Py_convert_optional_to_ssize_t`, with its message for a non-index.
+        super::size(rt, value)
     } else {
         ssize(rt, value)
     }
@@ -837,7 +883,7 @@ fn read_all(rt: &mut Rt, this: Value, window: &[u8]) -> PyResult<Value> {
     }
     state(&this).read_end.set(None);
     let raw = raw(rt, this)?;
-    let readall_name = string::from_str(rt, "readall")?;
+    let readall_name = objects::intern::intern_static(rt, "readall")?;
     if let Some(readall) = attribute::getattr_opt(rt, raw, readall_name)? {
         let result = call::call(rt, readall, &[], Value::NONE)?;
         if !result.is_none() && Gc::<bytes::Bytes>::downcast(result).is_none() {
@@ -885,55 +931,74 @@ fn read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         let _busy = lock_stream(rt, &this, "read of closed file", true)?;
         return with_window(rt, this, |rt, this, window| read_all(rt, this, window));
     }
+    let n = n as usize;
     locked(rt, this, "read of closed file", true, |rt, this, window| {
-        let mut output = Vec::new();
-        output
-            .try_reserve_exact(n as usize)
-            .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-        let mut remaining = n as usize;
-        remaining -= take_available(this, window, remaining, &mut output);
-        if remaining == 0 {
-            return bytes::from_bytes(rt, &output);
+        let pos = state(&this).pos.get();
+        if n <= ahead(this) {
+            // CPython's `_bufferedreader_read_fast`: the bytes straight from the window.
+            let result = bytes::from_bytes(rt, &window[pos..pos + n])?;
+            state(&this).pos.set(pos + n);
+            return Ok(result);
         }
-        if state(&this).kind.writable() {
-            flush_rewind(rt, this, window)?;
-        }
-        state(&this).read_end.set(None);
-        while remaining >= window.len() {
-            let length = remaining / window.len() * window.len();
-            match read_block(rt, this, length)? {
-                Some(data) if !data.is_empty() => {
-                    remaining -= data.len();
-                    output.extend_from_slice(&data);
-                }
-                result => {
-                    return if result.is_none() && output.is_empty() {
-                        Ok(Value::NONE)
-                    } else {
-                        bytes::from_bytes(rt, &output)
-                    };
-                }
-            }
-        }
-        state(&this).pos.set(0);
-        state(&this).raw_pos.set(0);
-        state(&this).read_end.set(Some(0));
-        while remaining > 0 && state(&this).read_end.get().unwrap_or(0) < window.len() {
-            match fill(rt, this, window)? {
-                Some(n) if n > 0 => {
-                    remaining -= take_available(this, window, remaining, &mut output);
-                }
-                result => {
-                    return if result.is_none() && output.is_empty() {
-                        Ok(Value::NONE)
-                    } else {
-                        bytes::from_bytes(rt, &output)
-                    };
-                }
-            }
-        }
-        bytes::from_bytes(rt, &output)
+        let result = bytes::from_filled(rt, n, |rt, out| read_generic(rt, this, window, out))?;
+        Ok(result.unwrap_or(Value::NONE))
     })
+}
+
+/// CPython's `_bufferedreader_read_generic` into the payload of the result: the window's
+/// bytes, then whole blocks read straight into the payload, then the tail through the window.
+/// `Err(())` when a non-blocking raw would block before any byte arrived.
+fn read_generic(
+    rt: &mut Rt,
+    this: Value,
+    window: &mut Vec<u8>,
+    out: &mut [MaybeUninit<u8>],
+) -> PyResult<Result<usize, ()>> {
+    let pos = state(&this).pos.get();
+    let mut written = ahead(this);
+    out[..written].write_copy_of_slice(&window[pos..pos + written]);
+    state(&this).pos.set(pos + written);
+    if state(&this).kind.writable() {
+        flush_rewind(rt, this, window)?;
+    }
+    state(&this).read_end.set(None);
+    let capacity = window.len();
+    loop {
+        let length = (out.len() - written) / capacity * capacity;
+        if length == 0 {
+            break;
+        }
+        match read_raw_uninit(rt, this, &mut out[written..written + length])? {
+            Some(n) if n > 0 => written += n,
+            result => return Ok(cut_short(result, written)),
+        }
+    }
+    state(&this).pos.set(0);
+    state(&this).raw_pos.set(0);
+    state(&this).read_end.set(Some(0));
+    while written < out.len() && state(&this).read_end.get().unwrap_or(0) < capacity {
+        match fill(rt, this, window)? {
+            Some(n) if n > 0 => {
+                let pos = state(&this).pos.get();
+                let n = ahead(this).min(out.len() - written);
+                out[written..written + n].write_copy_of_slice(&window[pos..pos + n]);
+                state(&this).pos.set(pos + n);
+                written += n;
+            }
+            result => return Ok(cut_short(result, written)),
+        }
+    }
+    Ok(Ok(written))
+}
+
+/// The outcome of a read cut short by EOF (`Some(0)`) or by a raw that would block (`None`):
+/// the count read, or `Err(())` when blocking left nothing to return.
+const fn cut_short(result: Option<usize>, written: usize) -> Result<usize, ()> {
+    if result.is_none() && written == 0 {
+        Err(())
+    } else {
+        Ok(written)
+    }
 }
 
 fn read1(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
@@ -955,8 +1020,13 @@ fn read1(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             flush_rewind(rt, this, window)?;
         }
         state(&this).read_end.set(None);
-        let data = read_block(rt, this, n)?.unwrap_or_default();
-        bytes::from_bytes(rt, &data)
+        let result = bytes::from_filled(rt, n, |rt, out| {
+            Ok(Ok::<_, core::convert::Infallible>(
+                read_raw_uninit(rt, this, out)?.unwrap_or(0),
+            ))
+        })?;
+        let Ok(result) = result;
+        Ok(result)
     })
 }
 
@@ -1042,13 +1112,16 @@ fn next_in_window(rt: &mut Rt, this: Value) -> Option<PyResult<Value>> {
         return None;
     }
     let raw = stream.raw.get();
-    // SAFETY: installed I/O methods receive the running VmThread's runtime.
-    if !unsafe { VmThread::from_rt(rt) }.is_registered_exact(raw, &super::BYTES_IO) {
-        return None;
-    }
-    // `locked` permits buffered bytes to be returned even after the raw stream closed.
-    if let Err(raised) = super::memory::bytes_closed(rt, raw) {
-        return Some(Err(raised));
+    // `locked` permits buffered bytes to be returned even after the raw stream closed, so the
+    // check matters only for its side effects: an exact FileIO's has none.
+    if super::file::exact_closed(rt, raw).is_none() {
+        // SAFETY: installed I/O methods receive the running VmThread's runtime.
+        if !unsafe { VmThread::from_rt(rt) }.is_registered_exact(raw, &super::BYTES_IO) {
+            return None;
+        }
+        if let Err(raised) = super::memory::bytes_closed(rt, raw) {
+            return Some(Err(raised));
+        }
     }
     let window = stream.buffer.borrow();
     let available = window.get(start..end)?;
@@ -1119,20 +1192,20 @@ fn view_window(rt: &mut Rt, view: Value, start: usize, length: usize) -> PyResul
     buffer::anonymous_memoryview(rt, view)
 }
 
-fn copy_to_view(rt: &mut Rt, view: Value, offset: usize, data: &[u8]) -> PyResult<()> {
-    let mut target = buffer::get(rt, view, buffer::BufferFlags::WRITABLE)?;
-    let target = target
-        .as_mut_slice()
-        .expect("pinned contiguous writable view");
+/// Copies `data` into the target `readinto` pinned, at `offset`.
+fn copy_to_target(target: &mut RawSliceMut, offset: usize, data: &[u8]) {
+    // SAFETY: `readinto` keeps the target exported (pinned, not resizable) for its whole call;
+    // this slice ends with the copy, before any Python code can run.
+    let target = unsafe { target.as_mut_slice() };
     target[offset..offset + data.len()].copy_from_slice(data);
-    Ok(())
 }
 
-fn copy_from_view(rt: &mut Rt, view: Value, offset: usize, data: &mut [u8]) -> PyResult<()> {
-    let source = buffer::get(rt, view, buffer::BufferFlags::SIMPLE)?;
-    let source = source.as_slice().expect("pinned contiguous view");
-    data.copy_from_slice(&source[offset..offset + data.len()]);
-    Ok(())
+/// Copies `out.len()` bytes from `offset` of the source `write` pinned.
+fn copy_from_source(source: *const [u8], offset: usize, out: &mut [u8]) {
+    // SAFETY: `write` keeps the source exported (pinned, not resizable) for its whole call;
+    // this borrow ends with the copy, before any Python code can run.
+    let source = unsafe { &*source };
+    out.copy_from_slice(&source[offset..offset + out.len()]);
 }
 
 fn release_view<R>(rt: &mut Rt, view: Value, result: PyResult<R>) -> PyResult<R> {
@@ -1150,197 +1223,473 @@ fn release_view<R>(rt: &mut Rt, view: Value, result: PyResult<R>) -> PyResult<R>
     result
 }
 
-fn readinto_generic(rt: &mut Rt, this: Value, target: Value, once: bool) -> PyResult<Value> {
-    let target =
-        match buffer::memoryview_with_flags(rt, target, buffer::BufferFlags::WRITABLE) {
-            Ok(view) => view,
-            Err(_)
-                if rt.pending_matches(Exc::TypeError) || rt.pending_matches(Exc::BufferError) =>
-            {
-                rt.clear_exception();
-                let method = if once { "readinto1" } else { "readinto" };
-                let target_type = if target.is_none() {
-                    "None".to_owned()
-                } else {
-                    rt.type_name(target).to_string()
-                };
-                return Err(rt.raise(Exc::TypeError, format!(
-                "{method}() argument must be read-write bytes-like object, not {target_type}")));
-            }
-            Err(error) => return Err(error),
+/// The stream for a window-only fast path: initialized over an exact `FileIO` (whose closed
+/// check runs no Python, so skipping it where the general path would pass is unobservable)
+/// and its lock free. `None` sends the call down the general path, which reports every error.
+fn fast_stream<'a>(rt: &mut Rt, this: &'a Value) -> Option<(&'a Buffered, NativeGuard<'a>)> {
+    let s = native::get::<Buffered>(this)?;
+    if !s.initialized.get() || !s.raw_file.get() {
+        return None;
+    }
+    let guard = s.lock.try_lock(rt)?;
+    Some((s, guard))
+}
+
+/// The bytes read ahead in the window: `(pos, count)`, `None` when there are none (the only
+/// case where a read's closed check can fail).
+fn ahead_span(s: &Buffered) -> Option<(usize, usize)> {
+    let pos = s.pos.get();
+    let end = s.read_end.get()?;
+    (end > pos).then(|| (pos, end - pos))
+}
+
+/// `read(n)` served from the window's read-ahead bytes (CPython's
+/// `_bufferedreader_read_fast`), without the general path's lock and payload bookkeeping.
+fn read_from_window(rt: &mut Rt, this: Value, args: &[Value]) -> Option<PyResult<Value>> {
+    let n = args.first().filter(|n| n.is_int())?.as_int();
+    let n = usize::try_from(n).ok()?;
+    let (s, _lock) = fast_stream(rt, &this)?;
+    let (pos, available) = ahead_span(s)?;
+    if n > available {
+        return None;
+    }
+    let window = s.buffer.borrow();
+    let data = window.get(pos..pos + n)?;
+    let result = bytes::from_bytes(rt, data);
+    drop(window);
+    if result.is_ok() {
+        s.pos.set(pos + n);
+    }
+    black_box(this);
+    Some(result)
+}
+
+/// `readline(limit)` of a line the window holds whole.
+fn readline_from_window(rt: &mut Rt, this: Value, args: &[Value]) -> Option<PyResult<Value>> {
+    let limit = match args.first() {
+        None => -1,
+        Some(limit) if limit.is_none() => -1,
+        Some(limit) if limit.is_int() => limit.as_int(),
+        Some(_) => return None,
+    };
+    let (s, _lock) = fast_stream(rt, &this)?;
+    let (pos, mut n) = ahead_span(s)?;
+    if let Ok(limit) = usize::try_from(limit) {
+        n = n.min(limit);
+    }
+    let window = s.buffer.borrow();
+    let available = window.get(pos..pos + n)?;
+    let length = match memchr::memchr(b'\n', available) {
+        Some(index) => index + 1,
+        None if usize::try_from(limit) == Ok(n) => n,
+        None => return None,
+    };
+    let line = bytes::from_bytes(rt, &available[..length]);
+    drop(window);
+    if line.is_ok() {
+        s.pos.set(pos + length);
+    }
+    black_box(this);
+    Some(line)
+}
+
+/// `readinto` of an exact `bytearray` the window's bytes fill entirely: no Python code or GIL
+/// release can run while its storage is written, so it needs no export.
+fn readinto_from_window(rt: &mut Rt, this: Value, target: Value) -> Option<PyResult<Value>> {
+    if !rt.is_exact(target, objects::BuiltinType::ByteArray) {
+        return None;
+    }
+    let array = Gc::<bytes::ByteArray>::downcast(target)?;
+    let length = bytes::len(target)?;
+    let (s, _lock) = fast_stream(rt, &this)?;
+    let (pos, available) = ahead_span(s)?;
+    if length > available {
+        return None;
+    }
+    let window = s.buffer.borrow();
+    let data = window.get(pos..pos + length)?;
+    if length > 0 {
+        // SAFETY: the exact bytearray, rooted by the caller, holds `length` initialized bytes
+        // at its data pointer, which cannot change before the copy (nothing runs between).
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), bytes::array_data_ptr(array), length);
+        }
+    }
+    drop(window);
+    s.pos.set(pos + length);
+    black_box(target);
+    Some(int::from_i64(rt, length as i64))
+}
+
+/// The bytes of an exact `bytes`, `bytearray` or C-contiguous byte-addressed `memoryview`,
+/// read without an export: the caller copies them before anything can run.
+fn plain_source(rt: &Rt, source: Value) -> Option<*const [u8]> {
+    if rt.is_exact(source, objects::BuiltinType::Bytes) {
+        let data = Gc::<bytes::Bytes>::downcast(source)?;
+        return Some(core::ptr::from_ref(bytes::as_bytes(&data)));
+    }
+    if rt.is_exact(source, objects::BuiltinType::ByteArray) {
+        let array = Gc::<bytes::ByteArray>::downcast(source)?;
+        let length = bytes::len(source)?;
+        let data = if length == 0 {
+            core::ptr::NonNull::<u8>::dangling().as_ptr()
+        } else {
+            bytes::array_data_ptr(array)
         };
-    let result = (|| {
-        let length = buffer::get(rt, target, buffer::BufferFlags::WRITABLE)?.nbytes();
-        locked(
-            rt,
-            this,
-            "readinto of closed file",
-            true,
-            |rt, this, window| {
-                let mut written = ahead(this).min(length);
-                if written > 0 {
-                    let pos = state(&this).pos.get();
-                    copy_to_view(rt, target, 0, &window[pos..pos + written])?;
-                    state(&this).pos.set(pos + written);
-                }
-                if written == length {
-                    return int::from_i64(rt, written as i64);
-                }
-                if state(&this).kind.writable() {
-                    flush_rewind(rt, this, window)?;
-                }
-                state(&this).read_end.set(None);
-                state(&this).pos.set(0);
-                while written < length {
-                    let remaining = length - written;
-                    let n = if remaining > window.len() {
-                        let view = view_window(rt, target, written, remaining)?;
-                        raw_read_into(rt, this, view, remaining)?
-                    } else if !(once && written > 0) {
-                        let n = fill(rt, this, window)?;
-                        if let Some(n) = n.filter(|n| *n > 0) {
-                            let n = n.min(remaining);
-                            let pos = state(&this).pos.get();
-                            copy_to_view(rt, target, written, &window[pos..pos + n])?;
-                            state(&this).pos.set(pos + n);
-                            written += n;
-                            continue;
-                        }
-                        n
-                    } else {
-                        Some(0)
-                    };
-                    match n {
-                        Some(0) => break,
-                        None if written == 0 => return Ok(Value::NONE),
-                        None => break,
-                        Some(n) => written += n,
-                    }
-                    if once {
-                        break;
-                    }
-                }
-                int::from_i64(rt, written as i64)
-            },
-        )
-    })();
-    release_view(rt, target, result)
+        return Some(core::ptr::slice_from_raw_parts(data, length));
+    }
+    let parts = buffer::raw_parts(&source)?;
+    let contiguous = match (parts.shape, parts.strides) {
+        ([], []) => true,
+        ([_], [stride]) => *stride == parts.itemsize as isize,
+        _ => false,
+    };
+    if !contiguous {
+        return None;
+    }
+    let data = if parts.len == 0 {
+        core::ptr::NonNull::<u8>::dangling().as_ptr()
+    } else {
+        parts.buf
+    };
+    Some(core::ptr::slice_from_raw_parts(data, parts.len))
 }
 
-fn readinto(rt: &mut Rt, this: Value, target: Value) -> PyResult<Value> {
-    readinto_generic(rt, this, target, false)
+/// `write(b)` of bytes that fit the window as it stands (the first branch of CPython's
+/// `_io__Buffered_write_impl`), for a plain source over an open exact `FileIO`.
+fn write_to_window(rt: &mut Rt, this: Value, source: Value) -> Option<PyResult<Value>> {
+    let data = plain_source(rt, source)?;
+    let (s, _lock) = fast_stream(rt, &this)?;
+    if !s.live.get() || super::file::known_closed(s.raw.get()) {
+        return None;
+    }
+    let mut window = s.buffer.try_borrow_mut().ok()?;
+    let length = data.len();
+    let reset = s.read_end.get().is_none() && s.write_end.get().is_none();
+    let pos = if reset { 0 } else { s.pos.get() };
+    if length >= window.len() || length > window.len() - pos {
+        return None;
+    }
+    if reset {
+        s.pos.set(0);
+        s.raw_pos.set(0);
+    }
+    // SAFETY: `plain_source` read the span of the caller-rooted source just now; nothing has
+    // run since that could resize or release it.
+    window[pos..pos + length].copy_from_slice(unsafe { &*data });
+    drop(window);
+    let write_end = s.write_end.get();
+    if write_end.is_none() || s.write_start.get() > pos {
+        s.write_start.set(pos);
+    }
+    adjust_position(this, pos + length);
+    s.write_end
+        .set(Some(write_end.unwrap_or(0).max(pos + length)));
+    black_box(source);
+    Some(int::from_i64(rt, length as i64))
 }
 
-fn readinto1(rt: &mut Rt, this: Value, target: Value) -> PyResult<Value> {
-    readinto_generic(rt, this, target, true)
+/// Runs a method's general path with the payload checked first and its accounting synced
+/// after (what the `io_*` wrappers do).
+fn checked(
+    rt: &mut Rt,
+    this: Value,
+    body: impl FnOnce(&mut Rt, Value) -> PyResult<Value>,
+) -> PyResult<Value> {
+    super::validate_payload::<Buffered>(rt, this)?;
+    let result = body(rt, this);
+    super::sync_payload::<Buffered>(rt, this)?;
+    result
+}
+
+fn read_entry(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(result) = read_from_window(rt, this, args) {
+        return result;
+    }
+    checked(rt, this, |rt, this| read(rt, this, args))
+}
+
+fn readline_entry(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(result) = readline_from_window(rt, this, args) {
+        return result;
+    }
+    checked(rt, this, |rt, this| readline(rt, this, args))
+}
+
+fn next_entry(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    // SAFETY: installed methods receive the runtime embedded in a live VmThread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    // A subclass's `readline` decides its lines.
+    if (vm.is_registered_exact(this, &BUFFERED_READER)
+        || vm.is_registered_exact(this, &BUFFERED_RANDOM))
+        && let Some(result) = readline_from_window(rt, this, &[])
+    {
+        return result;
+    }
+    checked(rt, this, next)
+}
+
+fn readinto_entry(rt: &mut Rt, this: Value, target: Value) -> PyResult<Value> {
+    if let Some(result) = readinto_from_window(rt, this, target) {
+        return result;
+    }
+    checked(rt, this, |rt, this| {
+        readinto_generic(rt, this, target, false)
+    })
+}
+
+fn readinto1_entry(rt: &mut Rt, this: Value, target: Value) -> PyResult<Value> {
+    if let Some(result) = readinto_from_window(rt, this, target) {
+        return result;
+    }
+    checked(rt, this, |rt, this| {
+        readinto_generic(rt, this, target, true)
+    })
+}
+
+fn write_entry(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
+    if let Some(result) = write_to_window(rt, this, source) {
+        return result;
+    }
+    checked(rt, this, |rt, this| write(rt, this, source))
+}
+
+fn readinto_generic(rt: &mut Rt, this: Value, target: Value, once: bool) -> PyResult<Value> {
+    // The target stays exported for the whole call, as CPython's `w*` argument does: the
+    // window's bytes are copied straight into it.
+    let acquired = buffer::get(rt, target, BufferFlags::WRITABLE).map(buffer::BufferView::detach);
+    let pinned = match acquired {
+        Ok(pinned) => pinned,
+        Err(_) if rt.pending_matches(Exc::TypeError) || rt.pending_matches(Exc::BufferError) => {
+            rt.clear_exception();
+            let method = if once { "readinto1" } else { "readinto" };
+            let target_type = if target.is_none() {
+                "None".to_owned()
+            } else {
+                rt.type_name(target).to_string()
+            };
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!(
+                    "{method}() argument must be read-write bytes-like object, not {target_type}"
+                ),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    // `get` validated a writable C-contiguous export.
+    let mut raw_target = pinned
+        .as_raw_mut()
+        .expect("pinned contiguous writable view");
+    let length = pinned.nbytes();
+    let result = locked(
+        rt,
+        this,
+        "readinto of closed file",
+        true,
+        |rt, this, window| {
+            let mut written = ahead(this).min(length);
+            if written > 0 {
+                let pos = state(&this).pos.get();
+                copy_to_target(&mut raw_target, 0, &window[pos..pos + written]);
+                state(&this).pos.set(pos + written);
+            }
+            if written == length {
+                return int::from_i64(rt, written as i64);
+            }
+            if state(&this).kind.writable() {
+                flush_rewind(rt, this, window)?;
+            }
+            state(&this).read_end.set(None);
+            state(&this).pos.set(0);
+            while written < length {
+                let remaining = length - written;
+                let n = if remaining > window.len() {
+                    read_into_target(rt, this, target, &mut raw_target, written, remaining)?
+                } else if !(once && written > 0) {
+                    let n = fill(rt, this, window)?;
+                    if let Some(n) = n.filter(|n| *n > 0) {
+                        let n = n.min(remaining);
+                        let pos = state(&this).pos.get();
+                        copy_to_target(&mut raw_target, written, &window[pos..pos + n]);
+                        state(&this).pos.set(pos + n);
+                        written += n;
+                        continue;
+                    }
+                    n
+                } else {
+                    Some(0)
+                };
+                match n {
+                    Some(0) => break,
+                    None if written == 0 => return Ok(Value::NONE),
+                    None => break,
+                    Some(n) => written += n,
+                }
+                if once {
+                    break;
+                }
+            }
+            int::from_i64(rt, written as i64)
+        },
+    );
+    pinned.release(rt);
+    result
+}
+
+/// A raw read of `target[start..start + length]` (CPython's `_bufferedreader_raw_read` into
+/// the caller's buffer): an exact `FileIO` reads straight into the pinned bytes, any other
+/// raw gets a memoryview of the span.
+fn read_into_target(
+    rt: &mut Rt,
+    this: Value,
+    target: Value,
+    raw_target: &mut RawSliceMut,
+    start: usize,
+    length: usize,
+) -> PyResult<Option<usize>> {
+    let raw_stream = raw(rt, this)?;
+    // SAFETY: `readinto` keeps the target exported (pinned, not resizable) for its whole call;
+    // this slice ends with the read, which runs no Python code.
+    let data = unsafe { raw_target.as_mut_slice() };
+    if let Some(result) =
+        super::file::exact_readinto(rt, raw_stream, &mut data[start..start + length])
+    {
+        return counted(this, result);
+    }
+    let view = buffer::memoryview_with_flags(rt, target, buffer::BufferFlags::WRITABLE)?;
+    let result = view_window(rt, view, start, length)
+        .and_then(|window| raw_read_into(rt, this, window, length));
+    release_view(rt, view, result)
 }
 
 fn write(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
-    let source = buffer::memoryview_with_flags(rt, source, buffer::BufferFlags::SIMPLE)?;
-    let result = (|| {
-        let length = buffer::get(rt, source, buffer::BufferFlags::SIMPLE)?.nbytes();
+    // The source stays exported for the whole call, as CPython's `y*` argument does: its
+    // bytes are copied straight into the window.
+    buffer::with_contiguous_export(rt, source, |rt, data| {
         locked(
             rt,
             this,
             "write to closed file",
             false,
-            |rt, this, window| {
-                if state(&this).read_end.get().is_none() && state(&this).write_end.get().is_none() {
-                    state(&this).pos.set(0);
-                    state(&this).raw_pos.set(0);
-                }
-                let pos = state(&this).pos.get();
-                let available = window.len() - pos;
-                if length <= available && length < window.len() {
-                    copy_from_view(rt, source, 0, &mut window[pos..pos + length])?;
-                    if state(&this).write_end.get().is_none()
-                        || state(&this).write_start.get() > pos
-                    {
-                        state(&this).write_start.set(pos);
-                    }
-                    adjust_position(this, pos + length);
-                    state(&this).write_end.set(Some(
-                        state(&this).write_end.get().unwrap_or(0).max(pos + length),
-                    ));
-                    return int::from_i64(rt, length as i64);
-                }
-                if let Err(error) = flush_write(rt, this, window) {
-                    if !rt.pending_matches(Exc::BlockingIOError) {
-                        return Err(error);
-                    }
-                    if state(&this).kind.readable() {
-                        state(&this).read_end.set(None);
-                    }
-                    let start = state(&this).write_start.get();
-                    let end = state(&this).write_end.get().unwrap_or(start);
-                    window.copy_within(start..end, 0);
-                    let end = end - start;
-                    state(&this).write_end.set(Some(end));
-                    state(&this)
-                        .raw_pos
-                        .set(state(&this).raw_pos.get() - start as i64);
-                    state(&this).pos.set(state(&this).pos.get() - start);
-                    state(&this).write_start.set(0);
-                    let available = (window.len() - end).min(length);
-                    // Clear before buffer acquisition: Python never runs with a stale
-                    // pending error while accepting the next chunk into the window.
-                    rt.clear_exception();
-                    copy_from_view(rt, source, 0, &mut window[end..end + available])?;
-                    state(&this).write_end.set(Some(end + available));
-                    state(&this).pos.set(state(&this).pos.get() + available);
-                    return if available == length {
-                        int::from_i64(rt, length as i64)
-                    } else {
-                        Err(blocking(rt, this, available))
-                    };
-                }
-                let offset = raw_offset(this);
-                if offset != 0 {
-                    raw_seek(rt, this, -offset, 1)?;
-                    state(&this)
-                        .raw_pos
-                        .set(state(&this).raw_pos.get() - offset);
-                }
-                let mut written = 0;
-                let mut remaining = length;
-                while remaining >= window.len() {
-                    let view = view_window(rt, source, written, remaining)?;
-                    let view = call_method(rt, view, "toreadonly", &[])?;
-                    match raw_write_view(rt, this, view, remaining)? {
-                        Some(n) => {
-                            written += n;
-                            remaining -= n;
-                            // As above (CPython's `_io__Buffered_write_impl`).
-                            check_signals(rt)?;
-                        }
-                        None if remaining > window.len() => {
-                            let capacity = window.len();
-                            copy_from_view(rt, source, written, window)?;
-                            state(&this).raw_pos.set(0);
-                            adjust_position(this, capacity);
-                            state(&this).write_start.set(0);
-                            state(&this).write_end.set(Some(capacity));
-                            return Err(blocking(rt, this, written + capacity));
-                        }
-                        None => break,
-                    }
-                }
-                if state(&this).kind.readable() {
-                    state(&this).read_end.set(None);
-                }
-                if remaining > 0 {
-                    copy_from_view(rt, source, written, &mut window[..remaining])?;
-                    written += remaining;
-                }
-                state(&this).write_start.set(0);
-                state(&this).write_end.set(Some(remaining));
-                adjust_position(this, remaining);
-                state(&this).raw_pos.set(0);
-                int::from_i64(rt, written as i64)
-            },
+            |rt, this, window| write_window(rt, this, source, data, window),
         )
-    })();
-    release_view(rt, source, result)
+    })
+}
+
+/// CPython's `_io__Buffered_write_impl` with the lock held and `data` pinned.
+fn write_window(
+    rt: &mut Rt,
+    this: Value,
+    source: Value,
+    data: *const [u8],
+    window: &mut [u8],
+) -> PyResult<Value> {
+    let length = data.len();
+    let s = state(&this);
+    if s.read_end.get().is_none() && s.write_end.get().is_none() {
+        s.pos.set(0);
+        s.raw_pos.set(0);
+    }
+    let pos = s.pos.get();
+    let available = window.len() - pos;
+    if length <= available && length < window.len() {
+        copy_from_source(data, 0, &mut window[pos..pos + length]);
+        let write_end = s.write_end.get();
+        if write_end.is_none() || s.write_start.get() > pos {
+            s.write_start.set(pos);
+        }
+        adjust_position(this, pos + length);
+        s.write_end
+            .set(Some(write_end.unwrap_or(0).max(pos + length)));
+        return int::from_i64(rt, length as i64);
+    }
+    if let Err(error) = flush_write(rt, this, window) {
+        if !rt.pending_matches(Exc::BlockingIOError) {
+            return Err(error);
+        }
+        if state(&this).kind.readable() {
+            state(&this).read_end.set(None);
+        }
+        let start = state(&this).write_start.get();
+        let end = state(&this).write_end.get().unwrap_or(start);
+        window.copy_within(start..end, 0);
+        let end = end - start;
+        state(&this).write_end.set(Some(end));
+        state(&this)
+            .raw_pos
+            .set(state(&this).raw_pos.get() - start as i64);
+        state(&this).pos.set(state(&this).pos.get() - start);
+        state(&this).write_start.set(0);
+        let available = (window.len() - end).min(length);
+        // Python never runs with a stale pending error while accepting the next chunk.
+        rt.clear_exception();
+        copy_from_source(data, 0, &mut window[end..end + available]);
+        state(&this).write_end.set(Some(end + available));
+        state(&this).pos.set(state(&this).pos.get() + available);
+        return if available == length {
+            int::from_i64(rt, length as i64)
+        } else {
+            Err(blocking(rt, this, available))
+        };
+    }
+    let offset = raw_offset(this);
+    if offset != 0 {
+        raw_seek(rt, this, -offset, 1)?;
+        state(&this)
+            .raw_pos
+            .set(state(&this).raw_pos.get() - offset);
+    }
+    let view = buffer::memoryview_with_flags(rt, source, buffer::BufferFlags::SIMPLE)?;
+    let result = write_through(rt, this, view, data, window);
+    release_view(rt, view, result)
+}
+
+/// The part of a write too large for the window: whole blocks go to raw through readonly
+/// views of the source, the tail into the window.
+fn write_through(
+    rt: &mut Rt,
+    this: Value,
+    source: Value,
+    data: *const [u8],
+    window: &mut [u8],
+) -> PyResult<Value> {
+    let mut written = 0;
+    let mut remaining = data.len();
+    while remaining >= window.len() {
+        let view = view_window(rt, source, written, remaining)?;
+        let view = call_method(rt, view, "toreadonly", &[])?;
+        match raw_write_view(rt, this, view, remaining)? {
+            Some(n) => {
+                written += n;
+                remaining -= n;
+                // As above (CPython's `_io__Buffered_write_impl`).
+                check_signals(rt)?;
+            }
+            None if remaining > window.len() => {
+                let capacity = window.len();
+                copy_from_source(data, written, window);
+                state(&this).raw_pos.set(0);
+                adjust_position(this, capacity);
+                state(&this).write_start.set(0);
+                state(&this).write_end.set(Some(capacity));
+                return Err(blocking(rt, this, written + capacity));
+            }
+            None => break,
+        }
+    }
+    if state(&this).kind.readable() {
+        state(&this).read_end.set(None);
+    }
+    if remaining > 0 {
+        copy_from_source(data, written, &mut window[..remaining]);
+        written += remaining;
+    }
+    state(&this).write_start.set(0);
+    state(&this).write_end.set(Some(remaining));
+    adjust_position(this, remaining);
+    state(&this).raw_pos.set(0);
+    int::from_i64(rt, written as i64)
 }
 
 fn tell(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -1511,7 +1860,7 @@ fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 /// After a successful `close()`: withdraws the stream from finalization
-/// ([`super::withdraw_finalizer`]) when IOBase's finalizer could only find it closed: its
+/// ([`super::withdraw_finalizer`]) when `IOBase`'s finalizer could only find it closed: its
 /// `closed` is this native type's, which reads the raw stream's, and that raw stream is closed
 /// for good ([`super::base_closed_for_good`]). Reinitializing the stream registers it again.
 fn withdraw_closed(rt: &mut Rt, this: Value) -> PyResult<()> {
@@ -1667,7 +2016,8 @@ fn buffered_sizeof(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn buffered_getstate(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Err(rt.raise(
         Exc::TypeError,
-        format!("cannot pickle '{}' instances", rt.type_name(this)),
+        // CPython names the type by `_PyType_Name` (no module).
+        format!("cannot pickle '{}' instances", short_type_name(rt, this)),
     ))
 }
 
@@ -1894,33 +2244,46 @@ static WRITER_ALLOCATOR: MethodDef = MethodDef::new(NativeFn::Keywords(writer_ne
 static RANDOM_ALLOCATOR: MethodDef = MethodDef::new(NativeFn::Keywords(random_new));
 static PAIR_ALLOCATOR: MethodDef = MethodDef::new(NativeFn::Keywords(pair_new));
 
+// The hot methods' entries try a window-only fast path before the payload-checked general
+// path (`checked`, what the `io_*` wrappers do).
+const READ: NativeFn = NativeFn::Positional {
+    min: 0,
+    max: 1,
+    f: read_entry,
+};
+const READLINE: NativeFn = NativeFn::Positional {
+    min: 0,
+    max: 1,
+    f: readline_entry,
+};
+
 static READER_METHODS: &[MethodDef] = buffered_methods!(
     MethodDef::method("readable", io_noargs!(Buffered, readable)),
-    MethodDef::method("read", io_positional!(Buffered, 0, 1, read)),
+    MethodDef::method("read", READ),
     MethodDef::method("read1", io_positional!(Buffered, 0, 1, read1)),
     MethodDef::method("peek", io_positional!(Buffered, 0, 1, peek)),
-    MethodDef::method("readline", io_positional!(Buffered, 0, 1, readline)),
-    MethodDef::method("__next__", io_noargs!(Buffered, next)),
-    MethodDef::method("readinto", io_onearg!(Buffered, readinto)),
-    MethodDef::method("readinto1", io_onearg!(Buffered, readinto1)),
+    MethodDef::method("readline", READLINE),
+    MethodDef::method("__next__", NativeFn::NoArgs(next_entry)),
+    MethodDef::method("readinto", NativeFn::OneArg(readinto_entry)),
+    MethodDef::method("readinto1", NativeFn::OneArg(readinto1_entry)),
 );
 
 static WRITER_METHODS: &[MethodDef] = buffered_methods!(
     MethodDef::method("writable", io_noargs!(Buffered, writable)),
-    MethodDef::method("write", io_onearg!(Buffered, write)),
+    MethodDef::method("write", NativeFn::OneArg(write_entry)),
 );
 
 static RANDOM_METHODS: &[MethodDef] = buffered_methods!(
     MethodDef::method("readable", io_noargs!(Buffered, readable)),
     MethodDef::method("writable", io_noargs!(Buffered, writable)),
-    MethodDef::method("read", io_positional!(Buffered, 0, 1, read)),
+    MethodDef::method("read", READ),
     MethodDef::method("read1", io_positional!(Buffered, 0, 1, read1)),
     MethodDef::method("peek", io_positional!(Buffered, 0, 1, peek)),
-    MethodDef::method("readline", io_positional!(Buffered, 0, 1, readline)),
-    MethodDef::method("__next__", io_noargs!(Buffered, next)),
-    MethodDef::method("readinto", io_onearg!(Buffered, readinto)),
-    MethodDef::method("readinto1", io_onearg!(Buffered, readinto1)),
-    MethodDef::method("write", io_onearg!(Buffered, write)),
+    MethodDef::method("readline", READLINE),
+    MethodDef::method("__next__", NativeFn::NoArgs(next_entry)),
+    MethodDef::method("readinto", NativeFn::OneArg(readinto_entry)),
+    MethodDef::method("readinto1", NativeFn::OneArg(readinto1_entry)),
+    MethodDef::method("write", NativeFn::OneArg(write_entry)),
 );
 
 static PAIR_METHODS: &[MethodDef] = &[

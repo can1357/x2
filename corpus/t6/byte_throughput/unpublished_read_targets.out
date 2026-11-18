@@ -1,0 +1,9 @@
+x2-expect 1
+source eb2fdd9cdc6f15a8dc16e83fb18b270a99fd0abddeed9d02612c8bd1898a3a6e
+exit 0
+exception -
+stdout 70
+BlockingIOError
+retained True True
+eof b'' b''
+bad descriptor OSError

@@ -1,0 +1,29 @@
+x2-expect 1
+source 830840ecec735f851e6b2d3d9a1cef6f9095782661bbce296311a2197273a424
+exit 0
+exception -
+stdout 1050
+b'012' b'3' b'' b'45' 6
+b'6789\n' b'ab' b'c\n' b'\n' b'xyz' b''
+b'' b'' b'' 19
+b'0123456789\nabc\n\nxyz' b'' b''
+b'0123456789\nabc\n\nxyz'
+OverflowError cannot fit 'int' into an index-sized integer
+OverflowError cannot fit 'int' into an index-sized integer
+TypeError argument should be integer or None, not 'str'
+TypeError argument should be integer or None, not 'str'
+TypeError argument should be integer or None, not 'float'
+TypeError argument should be integer or None, not 'float'
+TypeError argument should be integer or None, not 'list'
+TypeError argument should be integer or None, not 'list'
+OverflowError cannot fit 'Index' into an index-sized integer
+100 b'' b'' b'' 100
+b'ab' b'cdef' b'' b''
+3 5 6 0 1 4
+ValueError negative seek value -1
+ValueError invalid whence (3, should be 0, 1 or 2)
+OverflowError new position too large
+OverflowError Python int too large to convert to C ssize_t
+OverflowError Python int too large to convert to C int
+ValueError I/O operation on closed file.
+TypeError 'str' object cannot be interpreted as an integer

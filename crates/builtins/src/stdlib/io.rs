@@ -521,6 +521,15 @@ pub(super) fn finalize_stream(rt: &mut Rt, this: Value) -> PyResult<Value> {
     base::finalize(rt, this)
 }
 
+/// `type(value)`'s name without its module (CPython's `_PyType_Name`), for messages.
+pub(super) fn short_type_name(rt: &Rt, value: Value) -> String {
+    let name = rt.type_name(value).to_string();
+    match name.rsplit_once('.') {
+        Some((_, short)) => short.to_owned(),
+        None => name,
+    }
+}
+
 pub(super) fn validate_payload<T: native::NativeObject>(rt: &mut Rt, this: Value) -> PyResult<()> {
     if native::get::<T>(&this).is_some() {
         Ok(())
@@ -637,7 +646,7 @@ pub(super) fn mark_closed(rt: &Rt, this: Value) {
     rt.fields(this).expect("I/O fields").set(rt, 1, Value::TRUE);
 }
 
-/// The interned name `closed`, which IOBase's finalizer reads.
+/// The interned name `closed`, which `IOBase`'s finalizer reads.
 pub(super) fn closed_name(rt: &mut Rt) -> PyResult<Gc<string::Str>> {
     let name = intern::intern_static(rt, "closed")?;
     Ok(Gc::<string::Str>::downcast(name).expect("interned names are str"))
@@ -660,8 +669,10 @@ pub(super) fn reads_native_closed(
         })
 }
 
-/// Whether `object` is closed for good as IOBase's finalizer would see it: a plain IOBase
-/// subclass instance (no native stream state) whose `closed` is IOBase's own flag, and the
+/// Whether `object` is closed for good as `IOBase`'s finalizer would see it.
+///
+/// That is a plain `IOBase` subclass instance (no native stream state) whose `closed` is
+/// `IOBase`'s own flag, and the
 /// flag is set. Nothing clears it again: only `__new__` writes it open for such an instance.
 pub(super) fn base_closed_for_good(rt: &mut Rt, object: Value, name: Gc<string::Str>) -> bool {
     let io_base = ty(rt, &IO_BASE);
@@ -683,7 +694,7 @@ pub(super) fn finalized(this: Value) -> bool {
 }
 
 /// Withdraws `this`, closed for good, from finalization while its class's `__del__` is still
-/// IOBase's: that finalizer reads `closed` and returns, so a dead closed stream is freed by
+/// `IOBase`'s: that finalizer reads `closed` and returns, so a dead closed stream is freed by
 /// the first collection that finds it, as CPython's reference counting frees it, instead of
 /// being kept, with what it reaches, for one more cycle.
 pub(super) fn withdraw_finalizer(rt: &mut Rt, this: Value) {

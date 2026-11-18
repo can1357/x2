@@ -1,0 +1,27 @@
+x2-expect 1
+source 8fc1817a2dc9827f94cc01007efd3c91bbf1e98466f7649ebe883ecd372ccfdc
+exit 0
+exception -
+stdout 637
+b'' list 589824 5e2c55140aec
+b'' tuple 589824 5e2c55140aec
+b'' list 1 86f7e437faa5
+b'' tuple 0 da39a3ee5e6b
+b'' list 0 da39a3ee5e6b
+b'' list 2 5f8459982f9f
+b'-' list 589832 e2cfca8cc5e7
+b'-' tuple 589832 e2cfca8cc5e7
+b'-' list 1 86f7e437faa5
+b'-' tuple 1 3bc15c8aae3e
+b'-' list 0 da39a3ee5e6b
+b'-' list 4 a5699a6f2e35
+b'<sep>' list 589864 a41c50dd6599
+b'<sep>' tuple 589864 a41c50dd6599
+b'<sep>' list 1 86f7e437faa5
+b'<sep>' tuple 5 5819625acb24
+b'<sep>' list 0 da39a3ee5e6b
+b'<sep>' list 12 37f944bd73d6
+b'a+b+c+d'
+bytearray(b'a+b')
+join sequence item 1: expected a bytes-like object, str found
+1048576 8487b56e8166 225900 6da2b1447814

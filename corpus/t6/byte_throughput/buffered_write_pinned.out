@@ -1,0 +1,27 @@
+x2-expect 1
+source 646f0738096b632b5f75faf99e706b33b65f308432ae5dc04992717cc52cea52
+exit 0
+exception -
+stdout 957
+acquire 0
+release
+[3, 2, 3, 4, 0, 2, 2560, 999, 1000] 4573 []
+TypeError a bytes-like object is required, not 'str'
+BufferError memoryview: underlying buffer is not C-contiguous
+TypeError a bytes-like object is required, not 'NoneType'
+TypeError a bytes-like object is required, not 'int'
+ValueError operation forbidden on released memoryview object
+4573 b'abcde234\x01\x00\x02\x00zz\x00\x01\x02\x03\x04\x05' b'rrr'
+ValueError write
+acquire 0
+release
+[3, 2, 3, 4, 0, 2, 2560, 999, 1000] 4573 [(14, True), (2560, True), (999, True), (1000, True)]
+TypeError a bytes-like object is required, not 'str'
+BufferError memoryview: underlying buffer is not C-contiguous
+TypeError a bytes-like object is required, not 'NoneType'
+TypeError a bytes-like object is required, not 'int'
+ValueError operation forbidden on released memoryview object
+4573 b'abcde234\x01\x00\x02\x00zz\x00\x01\x02\x03\x04\x05' b'rrr'
+ValueError write
+BlockingIOError True True
+BrokenPipeError

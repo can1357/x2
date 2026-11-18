@@ -1,0 +1,30 @@
+x2-expect 1
+source 60867258153fc9564179a995a229416b0a1674543255599e3bb9f85745211553
+exit 0
+exception -
+stdout 818
+6 6 0
+1 6
+0 0 63 82
+3 3 2
+BufferError memoryview: underlying buffer is not C-contiguous
+BufferError memoryview: underlying buffer is not C-contiguous
+b'abcdefabcdefxabcdefQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQsubarrmv'
+b'<0\n' b'[1\n2' b'<\n' b'<3' b'\n4'
+196
+0 b''
+None b'\n'
+True b'1'
+False b''
+cannot fit 'int' into an index-sized integer
+-1 b'\n'
+1 b'2'
+3 b'\n'
+b'3' b'' b'' b'\n4\n5\n6'
+3 Target(b'\n1\n') 2 bytearray(b'3\n') 2 bytearray(b'3\n')
+TypeError argument should be integer or None, not 'str'
+TypeError argument should be integer or None, not 'str'
+TypeError argument should be integer or None, not 'float'
+TypeError argument should be integer or None, not 'float'
+TypeError argument should be integer or None, not 'list'
+TypeError argument should be integer or None, not 'list'

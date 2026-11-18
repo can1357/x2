@@ -20,6 +20,10 @@ enum FloatOverflow {
 }
 
 fn index(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    // Immediate ints and bools are read as their value by every caller.
+    if value.is_int_or_bool() {
+        return Ok(value);
+    }
     if !rt.has_type_flags(value, TypeFlags::INT_SUBCLASS)
         && rt.type_of(value).slot(Slot::Index).is_none()
     {
@@ -109,6 +113,57 @@ fn float_bits(rt: &mut Rt, value: f64, code: u8, overflow: FloatOverflow) -> PyR
         }
         b'd' => Ok(value.to_bits()),
         _ => unreachable!("float scalar format"),
+    }
+}
+
+/// Whether an integer format code is signed; `None` for every other code (`P` included).
+const fn integer_signed(code: u8) -> Option<bool> {
+    match code {
+        b'b' | b'h' | b'i' | b'l' | b'q' | b'n' => Some(true),
+        b'B' | b'H' | b'I' | b'L' | b'Q' | b'N' => Some(false),
+        _ => None,
+    }
+}
+
+/// An immediate int's bytes in a field of `size` (at most 8) bytes, or `None` when it is out
+/// of range (the general path raises CPython's message).
+fn small_integer(value: i64, size: usize, signed: bool, order: ByteOrder) -> Option<[u8; 8]> {
+    let bits = size as u32 * 8;
+    let fits = if signed {
+        bits >= 64 || matches!(value >> (bits - 1), 0 | -1)
+    } else {
+        value >= 0 && (bits >= 64 || value >> bits == 0)
+    };
+    if !fits {
+        return None;
+    }
+    let mut data = [0_u8; 8];
+    match order {
+        ByteOrder::Little => data[..size].copy_from_slice(&value.to_le_bytes()[..size]),
+        ByteOrder::Big => data[..size].copy_from_slice(&value.to_be_bytes()[8 - size..]),
+    }
+    Some(data)
+}
+
+/// Reads an integer field of at most 8 bytes.
+fn read_integer(rt: &mut Rt, data: &[u8], signed: bool, order: ByteOrder) -> PyResult<Value> {
+    let size = data.len();
+    let mut word = [0_u8; 8];
+    let raw = match order {
+        ByteOrder::Little => {
+            word[..size].copy_from_slice(data);
+            u64::from_le_bytes(word)
+        }
+        ByteOrder::Big => {
+            word[8 - size..].copy_from_slice(data);
+            u64::from_be_bytes(word)
+        }
+    };
+    if signed {
+        let shift = 64 - size as u32 * 8;
+        int::from_i64(rt, ((raw << shift) as i64) >> shift)
+    } else {
+        int::from_i128(rt, i128::from(raw))
     }
 }
 
@@ -273,6 +328,11 @@ pub(super) fn pack(
                     format.order,
                 );
                 target.write(rt, offset + size, &data[..size])?;
+            } else if let Some(signed) = integer_signed(field.code)
+                && value.is_int_or_bool()
+                && let Some(data) = small_integer(value.as_int(), field.size, signed, format.order)
+            {
+                target.write(rt, offset, &data[..field.size])?;
             } else {
                 let data = scalar(rt, format, field, value)?;
                 target.write(rt, offset, &data[..field.size])?;
@@ -329,7 +389,10 @@ pub(super) fn unpack(rt: &mut Rt, format: &Compiled, data: &[u8]) -> PyResult<Va
                     let imaginary = decode(rt, code, &data[size..], format.order)?;
                     complex::new(rt, real.as_f64(), imaginary.as_f64())?
                 }
-                code => decode(rt, code, data, format.order)?,
+                code => match integer_signed(code) {
+                    Some(signed) => read_integer(rt, data, signed, format.order)?,
+                    None => decode(rt, code, data, format.order)?,
+                },
             };
             // SAFETY: the tuple is private and each initialized slot is written once.
             unsafe { tuple::set_initial_item(rt, result, index, value) };

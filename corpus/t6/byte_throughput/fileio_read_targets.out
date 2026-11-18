@@ -1,0 +1,10 @@
+x2-expect 1
+source c0edd0a70ffdb0481cdbdfa7d2a857d95ed8b5d2cd98b9db2ecf596615847f3f
+exit 0
+exception -
+stdout 106
+would block None None
+retained True True
+readinto 3 b'abc---'
+readall partial b'all' None
+eof b'' b'' b''

@@ -318,31 +318,19 @@ pub(super) fn decode_impl(
     } else {
         0
     };
-    if matches!(
-        kind,
-        Codec::Utf8 | Codec::Utf8Sig | Codec::Ascii | Codec::Latin1 | Codec::Cp1252
-    ) && data[offset..].is_ascii()
+    if matches!(kind, Codec::Utf8 | Codec::Utf8Sig) {
+        // Well-formed UTF-8 (in incremental mode up to a sequence the input cuts short)
+        // decodes the same under every error handler: build the string directly.
+        let partial = matches!(mode, DecodeMode::Incremental);
+        if let Some((text, consumed)) = string::decode_utf8(rt, &data[offset..], partial)? {
+            return Ok((text, offset + consumed));
+        }
+    } else if matches!(kind, Codec::Ascii | Codec::Latin1 | Codec::Cp1252)
+        && data[offset..].is_ascii()
     {
         // Every one of these maps ASCII to itself: the bytes are the string's code units.
         let text = core::str::from_utf8(&data[offset..]).expect("ASCII is UTF-8");
         return Ok((string::from_str(rt, text)?, data.len()));
-    }
-    if matches!(kind, Codec::Utf8 | Codec::Utf8Sig) {
-        // Well-formed UTF-8 (in incremental mode up to a sequence the input cuts short)
-        // decodes the same under every error handler: build the string directly.
-        let body = &data[offset..];
-        let valid = match core::str::from_utf8(body) {
-            Ok(text) => Some(text),
-            Err(error)
-                if error.error_len().is_none() && matches!(mode, DecodeMode::Incremental) =>
-            {
-                Some(core::str::from_utf8(&body[..error.valid_up_to()]).expect("validated prefix"))
-            }
-            Err(_) => None,
-        };
-        if let Some(text) = valid {
-            return Ok((string::from_str(rt, text)?, offset + text.len()));
-        }
     }
     if matches!(kind, Codec::Latin1) {
         return Ok((string::from_latin1(rt, data)?, data.len()));
