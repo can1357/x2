@@ -1,12 +1,16 @@
 //! `_json` against `CPython` 3.14.6: encoder option matrix, decoder errors and hooks.
 //!
-//! By-design budget: four Match-driver interpreters. The matrix encodes 37 objects
+//! By-design budget: five Match-driver interpreters. The matrix encodes 37 objects
 //! (subclasses, special floats, big ints, surrogates, mixed keys) under 60 option sets
 //! and decodes every result, comparing one digest; the edge-case program checks
 //! error messages, `JSONDecodeError` positions, notes, hooks and argument binding;
 //! one small native-only program (no stdlib imports) runs under GC stress; the last program
 //! checks what x2's own `json` package changed (ADR 0165): `decode` through `_json.decode`
 //! with its fallbacks, and the patterns made on first use.
+//! The scanner program decodes 4,000 generated documents (valid and broken, narrow and wide,
+//! every number form, whitespace runs around the sixteen-byte blocks) with four decoder
+//! configurations and compares one digest of the results and errors, then checks key
+//! identity across the key cache and a decoder re-entered from its own hook.
 
 mod support;
 
@@ -54,6 +58,11 @@ fn native_scanner_and_encoder_survive_gc_stress() {
 #[test]
 fn owned_package_decodes_and_makes_patterns_like_cpython() {
     execute(false, OWNED);
+}
+
+#[test]
+fn scanner_decodes_generated_documents_like_cpython() {
+    execute(false, SCANNER);
 }
 
 const MATRIX: &str = r#"
@@ -485,4 +494,110 @@ assert json.encoder.py_encode_basestring_ascii('a"\n\xe9\u20ac\U0001f600') == '"
 assert json.dumps({'k': [1, 2.5, None, 'x']}) == '{"k": [1, 2.5, null, "x"]}'
 assert ''.join(json.JSONEncoder(indent=1).iterencode({'k': [1, 'x']})) == '{\n "k": [\n  1,\n  "x"\n ]\n}'
 assert OWNED, 'the pinned standard library json was imported, not x2\'s'
+"#;
+
+const SCANNER: &str = r#"
+import json, hashlib
+
+state = 0x2545F4914F6CDD1D
+def rnd(n):
+    global state
+    state = (state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+    return (state >> 33) % n
+
+WS = [' ', '\n', '\t', '\r', '  ', '\n    ', ' ' * 15, ' ' * 16, ' ' * 17, '\n' + ' ' * 31, '\r\n' + '\t' * 33, '']
+KEYS = ['a', 'key', 'type', 'coordinates', 'k' * 63, 'k' * 64, 'k' * 65, 'caf\xe9', 'esc\\n', 'q\\"', '\\u00e9',
+        '', 'x y', 'geometry', 'properties', 'name', '\u20ac', 'id', 'Id', 'ID']
+NUMBERS = ['0', '-0', '1', '-1', '12', '123456789', '9223372036854775807', '-9223372036854775808',
+           '9223372036854775808', '123456789012345678901234567890', '0.0', '-0.0', '1.5', '-65.613616999999977',
+           '43.420273000000009', '1e5', '1E5', '1e+5', '1e-5', '1.5e300', '1e400', '-1e400', '1e-400',
+           '0.1', '0.30000000000000004', '9007199254740993', '9007199254740993.0', '5e-324', '2.5e-324',
+           '1.7976931348623157e308', '1.7976931348623159e308', '123456789012345678901234567890.5',
+           '0.000000000000000000000000000001234567890123456789', '1234567890123456789e-19', '4.9e-324',
+           '100000000000000000000000', '1e22', '1e23', '8.5e-309', '0e0', '0E-999999999999999999999']
+BROKEN = ['01', '1.', '1.e5', '1e', '1e+', '-', '--1', '+1', '.5', '1.5.5', '0x10', 'nul', 'tru', 'fals', 'NaN',
+          'Infinity', '-Infinity', '-Inf', 'N', '"unterminated', '"bad\\x"', '"\\u12"', '"ctl\x01"', "'single'",
+          '\x0b1', '\xa01', '\u20281', '1 2', '[1,]', '{"a":1,}', '{,}', '{"a" 1}', '{"a":}', '{1:2}', '[1 2]', '', ' ']
+SCALARS = ['null', 'true', 'false', '"s"', '"caf\xe9"', '"\\ud83d\\ude00"', '"\\ud83d"', '"a\\tb"', '""', '"\u20ac"']
+
+def value(depth):
+    kind = rnd(10 if depth < 4 else 6)
+    if kind < 3:
+        return NUMBERS[rnd(len(NUMBERS))]
+    if kind < 5:
+        return SCALARS[rnd(len(SCALARS))]
+    if kind == 5:
+        return BROKEN[rnd(len(BROKEN))] if rnd(6) == 0 else NUMBERS[rnd(len(NUMBERS))]
+    w = lambda: WS[rnd(len(WS))]
+    if kind < 8:
+        return '[' + w() + (',' + w()).join(value(depth + 1) + w() for _ in range(rnd(5))) + ']'
+    members = []
+    for _ in range(rnd(6)):
+        members.append('"' + KEYS[rnd(len(KEYS))] + '"' + w() + ':' + w() + value(depth + 1) + w())
+    return '{' + w() + (',' + w()).join(members) + '}'
+
+def outcome(function, *args, **kwargs):
+    try:
+        return repr(function(*args, **kwargs))
+    except json.JSONDecodeError as e:
+        return f'JSONDecodeError({e.msg!r}, {e.pos}, {e.lineno}, {e.colno})'
+    except Exception as e:
+        return f'{type(e).__name__}({e})'
+
+digest = hashlib.sha256()
+decoders = [json.loads, json.JSONDecoder(strict=False).decode,
+            json.JSONDecoder(parse_float=lambda t: 'F' + t, parse_int=lambda t: 'I' + t).decode,
+            json.JSONDecoder(object_pairs_hook=tuple, array_hook=tuple).decode]
+for case in range(4000):
+    doc = WS[rnd(len(WS))] + value(0) + WS[rnd(len(WS))]
+    if case % 7 == 3:
+        doc = doc[:rnd(len(doc) + 1)]
+    decode = decoders[case % len(decoders)]
+    digest.update(outcome(decode, doc).encode('utf-8', 'surrogatepass'))
+    digest.update(outcome(json.JSONDecoder().scan_once, doc, rnd(4)).encode('utf-8', 'surrogatepass'))
+assert digest.hexdigest() == 'f5eaf0a3e5e2dbcf45a93770f3efa86b950c1111a1b482b4e229cec535b66c9a', digest.hexdigest()
+
+# Equal keys of one document are one object, whatever the key cache does with them.
+def same_keys(doc, loads=json.loads):
+    first, second, third = loads(doc)
+    for a, b, c in zip(sorted(first), sorted(second), sorted(third)):
+        assert a == b == c and a is b and b is c, (a, b, c)
+many = {f'key{i}': i for i in range(300)}
+many.update({'k' * n: n for n in (63, 64, 65, 200)})
+many.update({'caf\xe9': 1, 'tab\t': 2, 'quote"': 3, '\u20ac': 4, '': 5})
+for ensure_ascii in (True, False):
+    text = json.dumps([many, many, many], ensure_ascii=ensure_ascii)
+    same_keys(text)
+    same_keys(text)
+    decoder = json.JSONDecoder()
+    same_keys(text, decoder.decode)
+    same_keys(' ' + text, decoder.decode)
+    same_keys(text, lambda doc: decoder.scan_once(doc, 0)[0])
+alternating = json.dumps([{f'key{i % 150}': i} for i in range(450)])
+keys = [next(iter(d)) for d in json.loads(alternating)]
+for i in range(150):
+    assert keys[i] is keys[i + 150] is keys[i + 300], i
+
+# A decoder used again inside its own hook, and after its own errors.
+inner_results = []
+def hook(d):
+    if 'outer' in d:
+        inner_results.append(nested.decode('[1, {"inner": [2, 3]}, 4]'))
+        try:
+            nested.decode('[1, 2, {"inner": [5, 6,')
+        except json.JSONDecodeError as e:
+            inner_results.append((e.msg, e.pos))
+    return d
+nested = json.JSONDecoder(object_hook=hook)
+assert nested.decode('[0, {"a": [1, 2], "outer": [3, {"b": 4}], "z": 5}, 6]') == [0, {'a': [1, 2], 'outer': [3, {'b': 4}], 'z': 5}, 6]
+assert inner_results == [[1, {'inner': [2, 3]}, 4], ('Expecting value', 23)], inner_results
+plain = json.JSONDecoder()
+for _ in range(3):
+    try:
+        plain.decode('[1, 2, [3, 4, {"a": [5, 6, }]]')
+    except json.JSONDecodeError as e:
+        assert (e.msg, e.pos) == ('Expecting value', 27)
+    assert plain.decode('[7, [8], {"a": [9]}]') == [7, [8], {'a': [9]}]
+big = json.dumps(list(range(5000)))
+assert plain.decode(big) == list(range(5000)) and plain.decode('[1, [2]]') == [1, [2]]
 "#;

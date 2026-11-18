@@ -12,8 +12,8 @@ gc.workspace = true
 memchr.workspace = true
 num-bigint.workspace = true
 num-integer.workspace = true
-ryu.workspace = true
 xutf.workspace = true
+zmij.workspace = true
 
 [lints]
 workspace = true

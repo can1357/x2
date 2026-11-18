@@ -75,6 +75,9 @@ works unchanged.
 - `_json` has one more function than CPython's, `decode`.
 - A hook that returns the function `JSONDecoder.raw_decode` itself as the whole document's
   value is called twice: that function is `_json.decode`'s "not handled" answer.
+- A decoder keeps its 64 most recently decoded short keys (one-byte strings of at most 64
+  characters) and gives equal keys of later documents the same string object; CPython shares
+  keys within one document only. Within a document equal keys are still one object.
 - A decode error's traceback has the frames `loads`, `decode`; CPython's has `raw_decode`
   below them for `Expecting value`. The exception, its `__context__` (the scanner's
   `StopIteration`) and `__suppress_context__` are the same.

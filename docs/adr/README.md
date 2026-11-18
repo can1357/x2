@@ -127,3 +127,4 @@ The oracle observations, measurements or other evidence supporting it.
 | 0160 | Half-integer float powers are correctly rounded, not the C library's | [0160](0160-half-integer-float-powers.md) |
 | 0165 | x2 ships its own json package (embedded sources, written to the user cache, found before the standard library's) | [0165](0165-own-json-package.md) |
 | 0166 | The tracing JIT and the baseline tier are on by default on arm64 and x86-64 (`--jit=off`, `--baseline=off` switch them off; `VmConfig::default()` keeps both off); tools and gates name their tiers (`run.py --mode`, `bench.py` `nojit`/`jit`/`baseline`/`default`) | [0166](0166-tracing-jit-and-baseline-tier-on-by-default.md) |
+| 0168 | zmij replaces ryu for the shortest float repr | [0168](0168-zmij-for-float-repr.md) |

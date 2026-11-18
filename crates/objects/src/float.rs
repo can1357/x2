@@ -75,11 +75,11 @@ pub fn with_repr<T>(number: f64, emit: impl FnOnce(&str) -> T) -> T {
             "inf"
         });
     }
-    let mut buffer = ryu::Buffer::new();
+    let mut buffer = zmij::Buffer::new();
     let raw = buffer.format_finite(number);
-    // In the positional range, ryu's fixed form already has the required `.0` for
-    // whole numbers, including signed zero.
-    if number == 0.0 || ((1e-4..1e16).contains(&number.abs()) && !raw.contains('e')) {
+    // zmij writes positional notation for decimal exponents -5 to 15, which covers the range
+    // `repr` uses it for, with the `.0` of whole numbers and of signed zero (ADR 0168).
+    if number == 0.0 || (1e-4..1e16).contains(&number.abs()) {
         return emit(raw);
     }
     let mut adjusted = [0_u8; 32];
@@ -93,10 +93,10 @@ fn adjust_repr<'a>(raw: &str, out: &'a mut [u8; 32]) -> &'a str {
 
     let (sign, magnitude) = raw.strip_prefix('-').map_or(("", raw), |m| ("-", m));
     let (mantissa, exponent) = magnitude.split_once('e').map_or((magnitude, 0), |(m, e)| {
-        (m, e.parse::<i32>().expect("ryu exponent"))
+        (m, e.parse::<i32>().expect("a decimal exponent"))
     });
     let point = mantissa.find('.').unwrap_or(mantissa.len()) as i32;
-    // ryu's entire formatted binary64 fits in 24 bytes, even with positional zeros.
+    // A formatted binary64 fits in 24 bytes, even with positional zeros.
     let mut digits = [0_u8; 24];
     let mut n = 0;
     let mut leading = 0;
@@ -112,7 +112,7 @@ fn adjust_repr<'a>(raw: &str, out: &'a mut [u8; 32]) -> &'a str {
         n -= 1;
     }
     let scientific = exponent + point - leading - 1;
-    let digits = core::str::from_utf8(&digits[..n]).expect("ryu digits");
+    let digits = core::str::from_utf8(&digits[..n]).expect("ASCII digits");
     let mut dst = &mut out[..];
     if !(-4..16).contains(&scientific) {
         let (first, rest) = digits.split_at(1);

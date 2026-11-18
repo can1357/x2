@@ -12,6 +12,7 @@ use vm::VmThread;
 use super::clinic::{self, Signature};
 
 mod encoder;
+mod number;
 mod scanner;
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -29,15 +30,23 @@ impl Output {
         Self::Utf8(String::with_capacity(capacity))
     }
 
+    #[inline(always)]
     fn ascii(&mut self, bytes: &[u8]) {
         debug_assert!(bytes.is_ascii());
         match self {
-            // SAFETY: all callers pass ASCII syntax, digits or checked plain runs.
-            Self::Utf8(out) => out.push_str(unsafe { core::str::from_utf8_unchecked(bytes) }),
+            Self::Utf8(out) => {
+                // The room is tested here so that the common append does not call `reserve`.
+                if out.capacity() - out.len() < bytes.len() {
+                    out.reserve(bytes.len());
+                }
+                // SAFETY: all callers pass ASCII syntax, digits or checked plain runs.
+                out.push_str(unsafe { core::str::from_utf8_unchecked(bytes) });
+            }
             Self::Wide(out) => out.extend(bytes.iter().copied().map(u32::from)),
         }
     }
 
+    #[inline(always)]
     fn byte(&mut self, byte: u8) {
         debug_assert!(byte.is_ascii());
         match self {
@@ -373,7 +382,7 @@ fn scanstring(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult
     };
     let end = objects::number::index_isize(rt, end, Some(Exc::OverflowError))?;
     let strict = clinic::flag(rt, strict, true)?;
-    let (value, next) = scanner::scanstring(rt, scanner::Input::new(&text), pystr, end, strict)?;
+    let (value, next) = scanner::scanstring(rt, text, pystr, end, strict)?;
     let next = int::from_i64(rt, next as i64)?;
     tuple::from_slice(rt, &[value, next])
 }

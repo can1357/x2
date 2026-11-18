@@ -68,10 +68,15 @@ struct LazyMarkers {
 }
 
 impl LazyMarkers {
-    fn contains(&self, id: u128) -> bool {
+    /// Is the container `object` (a heap object, so its value is its identity) entered?
+    #[expect(
+        clippy::manual_contains,
+        reason = "`contains` calls `SliceContains` out of line; nesting is a few levels deep"
+    )]
+    fn contains(&self, object: Value) -> bool {
         let shallow = &self.stack[..self.stack.len().min(SHALLOW_MARKERS)];
-        shallow.iter().any(|entered| entered.id() == id)
-            || (self.stack.len() > SHALLOW_MARKERS && self.deep.contains(&id))
+        shallow.iter().any(|&entered| entered == object)
+            || (self.stack.len() > SHALLOW_MARKERS && self.deep.contains(&object.id()))
     }
 
     fn push(&mut self, object: Value) {
@@ -100,6 +105,40 @@ enum Marker {
     Ident(Value),
 }
 
+/// A separator, with its bytes at hand when it is one or two ASCII characters (the usual
+/// `", "`, `": "`, `","` and `":"`).
+#[derive(Clone, Copy)]
+struct Separator {
+    text: Gc<string::Str>,
+    short: Option<(u8, Option<u8>)>,
+}
+
+impl Separator {
+    fn new(text: Gc<string::Str>) -> Self {
+        let short = match string::narrow_units(&text) {
+            Some(&[first]) if first.is_ascii() => Some((first, None)),
+            Some(&[first, second]) if first.is_ascii() && second.is_ascii() => {
+                Some((first, Some(second)))
+            }
+            _ => None,
+        };
+        Self { text, short }
+    }
+
+    #[inline(always)]
+    fn write(self, out: &mut Output) {
+        match self.short {
+            Some((first, second)) => {
+                out.byte(first);
+                if let Some(second) = second {
+                    out.byte(second);
+                }
+            }
+            None => out.text(self.text),
+        }
+    }
+}
+
 /// One encoder call's configuration and output.
 struct Encode {
     markers: Option<Gc<dict::Dict>>,
@@ -109,8 +148,8 @@ struct Encode {
     encoder: Value,
     fast: Option<FastEscape>,
     indent: Value,
-    key_separator: Gc<string::Str>,
-    item_separator: Gc<string::Str>,
+    key_separator: Separator,
+    item_separator: Separator,
     sort_keys: bool,
     skipkeys: bool,
     allow_nan: bool,
@@ -154,7 +193,7 @@ impl Encode {
 
     /// Writes the separator between items at `level` (with its newline indent when indented).
     fn write_item_separator(&mut self, level: usize) {
-        self.out.text(self.item_separator);
+        self.item_separator.write(&mut self.out);
         if self.indented() {
             self.write_newline_indent(level);
         }
@@ -225,7 +264,7 @@ impl Encode {
             return Ok(Marker::None);
         };
         if let Some(lazy) = &mut self.lazy {
-            if lazy.contains(object.id()) {
+            if lazy.contains(object) {
                 return Err(rt.raise(Exc::ValueError, "Circular reference detected"));
             }
             lazy.push(object);
@@ -286,6 +325,19 @@ impl Encode {
 
     /// `encoder_listencode_obj`.
     fn object(&mut self, rt: &mut Rt, value: Value, level: usize) -> PyResult<()> {
+        // The two commonest scalars are immediates, which no other test below can match.
+        if value.is_float() {
+            let number = value.as_f64();
+            if number.is_finite() {
+                float::with_repr(number, |s| self.out.ascii(s.as_bytes()));
+                return Ok(());
+            }
+        } else if value.is_int() {
+            let mut buffer = [0_u8; 20];
+            self.out
+                .ascii(format_i64(value.as_int(), &mut buffer).as_bytes());
+            return Ok(());
+        }
         if value.is_none() {
             self.out.ascii(b"null");
         } else if value == Value::TRUE {
@@ -294,6 +346,15 @@ impl Encode {
             self.out.ascii(b"false");
         } else if Gc::<string::Str>::downcast(value).is_some() {
             self.write_string(rt, value)?;
+        } else if Gc::<list::List>::downcast(value).is_some()
+            || Gc::<tuple::Tuple>::downcast(value).is_some()
+        {
+            // No list, tuple or dict is an int or a float, so the containers go first.
+            rt.check_native_stack(RECURSION)?;
+            self.sequence(rt, value, level)?;
+        } else if let Some(mapping) = dict::storage(value) {
+            rt.check_native_stack(RECURSION)?;
+            self.mapping(rt, value, mapping, level)?;
         } else if is_int(rt, value) {
             self.write_int(rt, value)?;
         } else if let Some(number) = float::value(rt, value) {
@@ -303,14 +364,6 @@ impl Encode {
                 let text = self.nonfinite(rt, value, number)?;
                 self.out.ascii(text.as_bytes());
             }
-        } else if Gc::<list::List>::downcast(value).is_some()
-            || Gc::<tuple::Tuple>::downcast(value).is_some()
-        {
-            rt.check_native_stack(RECURSION)?;
-            self.sequence(rt, value, level)?;
-        } else if let Some(mapping) = dict::storage(value) {
-            rt.check_native_stack(RECURSION)?;
-            self.mapping(rt, value, mapping, level)?;
         } else {
             let marker = self.enter(rt, value)?;
             self.expose(rt)?;
@@ -332,13 +385,10 @@ impl Encode {
     /// `encoder_listencode_list` for a list or tuple (subclasses included, items read
     /// directly as `PySequence_Fast` does).
     fn sequence(&mut self, rt: &mut Rt, value: Value, mut level: usize) -> PyResult<()> {
-        let length = |value: Value| {
-            Gc::<list::List>::downcast(value).map_or_else(
-                || tuple::len(Gc::<tuple::Tuple>::downcast(value).expect("tuple")),
-                list::len,
-            )
-        };
-        if length(value) == 0 {
+        let items = Gc::<list::List>::downcast(value);
+        let fixed = Gc::<tuple::Tuple>::downcast(value);
+        let length = || items.map_or_else(|| tuple::len(fixed.expect("tuple")), list::len);
+        if length() == 0 {
             self.out.ascii(b"[]");
             return Ok(());
         }
@@ -350,14 +400,14 @@ impl Encode {
             self.write_newline_indent(level);
         }
         let mut index = 0;
-        while index < length(value) {
+        while index < length() {
             // A list may shrink while its items run Python code; the loop re-reads its size.
-            let item = match Gc::<list::List>::downcast(value) {
+            let item = match items {
                 Some(items) => match list::item_at(items, index) {
                     Some(item) => item,
                     None => break,
                 },
-                None => tuple::item(Gc::<tuple::Tuple>::downcast(value).expect("tuple"), index),
+                None => tuple::item(fixed.expect("tuple"), index),
             };
             if index != 0 {
                 self.write_item_separator(level);
@@ -482,7 +532,7 @@ impl Encode {
             self.write_item_separator(level);
         }
         self.write_string(rt, key_text)?;
-        self.out.text(self.key_separator);
+        self.key_separator.write(&mut self.out);
         if self.object(rt, value, level).is_err() {
             return Err(self.note(rt, |rt| {
                 let shown = repr::repr(rt, key)?;
@@ -646,8 +696,9 @@ fn encoder_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
         }
         newline_indents.push(newline);
     }
-    let separator =
-        |rt: &Rt, index: usize| Gc::<string::Str>::downcast(field(rt, this, index)).expect("str");
+    let separator = |rt: &Rt, index: usize| {
+        Separator::new(Gc::<string::Str>::downcast(field(rt, this, index)).expect("str"))
+    };
     let markers = Gc::<dict::Dict>::downcast(field(rt, this, MARKERS));
     let mut encode = Encode {
         markers,
