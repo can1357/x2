@@ -6,11 +6,16 @@ use std::process::Command;
 
 mod build_cext;
 
+/// The workspace root relative to this package. `rerun-if-changed` paths are printed relative
+/// (Cargo resolves them against the package), so a target directory copied to another checkout
+/// stays fresh: an absolute one stops matching there and reruns the script.
+const ROOT: &str = "../..";
+
 fn main() {
     let manifest =
         env::var_os("CARGO_MANIFEST_DIR").expect("Cargo supplies its manifest directory");
-    let pin_file = Path::new(&manifest).join("../../corpus/ORACLE");
-    println!("cargo:rerun-if-changed={}", pin_file.display());
+    let pin_file = Path::new(&manifest).join(ROOT).join("corpus/ORACLE");
+    println!("cargo:rerun-if-changed={ROOT}/corpus/ORACLE");
     println!("cargo:rerun-if-env-changed=UV_PYTHON_INSTALL_DIR");
     println!("cargo:rerun-if-env-changed=PATH");
     let pin = std::fs::read_to_string(&pin_file).expect("read corpus/ORACLE");
@@ -50,5 +55,5 @@ fn main() {
         "pinned CPython returned an empty stdlib directory"
     );
     println!("cargo:rustc-env=X2_BUILD_STDLIB={directory}");
-    build_cext::build(&Path::new(&manifest).join("../.."));
+    build_cext::build(&Path::new(&manifest).join(ROOT));
 }

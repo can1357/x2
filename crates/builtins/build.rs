@@ -7,6 +7,14 @@
 //! prefix, and the library must contain the target architecture (`lipo -archs`). With a
 //! usable libzstd the build links it and sets `cfg(x2_zstd)`; without one `_zstd` is left out,
 //! as CPython leaves it out when configure finds no libzstd.
+//!
+//! On Linux `_dbm` needs an `ndbm` library, which glibc lacks: Berkeley DB's (`libdb.so` or
+//! `libdb-<version>.so` in the system library directories), the one CPython's builds there use.
+//! With it the build sets `cfg(x2_ndbm_bdb)` and `X2_NDBM_LIBRARY`, the library's run-time
+//! name, which `_dbm` opens on import (`stdlib/system_library.rs`: CPython loads it only with
+//! its `_dbm` extension module, so start-up does not pay for it); without it `_dbm` is left
+//! out. Likewise `_uuid` opens util-linux's `libuuid` there (`cfg(x2_uuid)`,
+//! `X2_UUID_LIBRARY`); macOS has both libraries in libSystem.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -14,6 +22,17 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(x2_zstd)");
+    println!("cargo:rustc-check-cfg=cfg(x2_ndbm_bdb)");
+    println!("cargo:rustc-check-cfg=cfg(x2_uuid)");
+    for (stem, cfg, variable) in [
+        ("db", "x2_ndbm_bdb", "X2_NDBM_LIBRARY"),
+        ("uuid", "x2_uuid", "X2_UUID_LIBRARY"),
+    ] {
+        if let Some(name) = find_linux_library(stem).and_then(|path| runtime_name(&path)) {
+            println!("cargo:rustc-env={variable}={name}");
+            println!("cargo:rustc-cfg={cfg}");
+        }
+    }
     println!("cargo:rerun-if-env-changed=X2_ZSTD_LIB_DIR");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     if let Some((directory, kind)) = find_zstd() {
@@ -45,6 +64,60 @@ fn find_zstd() -> Option<(PathBuf, &'static str)> {
                 println!("cargo:rerun-if-changed={}", path.display());
                 return Some((directory, kind));
             }
+        }
+    }
+    None
+}
+
+/// The name `dlopen` finds the library at `path` by: the file it resolves to, with only the
+/// major version after `.so` (`libuuid.so` → `libuuid.so.1.3.0` → `libuuid.so.1`, the soname;
+/// `libdb-5.3.so` stays).
+fn runtime_name(path: &Path) -> Option<String> {
+    let real = std::fs::canonicalize(path).ok()?;
+    let name = real.file_name()?.to_str()?;
+    Some(match name.split_once(".so.") {
+        Some((base, version)) => format!("{base}.so.{}", version.split('.').next()?),
+        None => name.to_owned(),
+    })
+}
+
+/// The shared library `lib<stem>.so`, else the newest `lib<stem>-<version>.so`, of the system
+/// library directories, when building for a Linux host.
+fn find_linux_library(stem: &str) -> Option<PathBuf> {
+    if env::var("CARGO_CFG_TARGET_OS").ok()? != "linux"
+        || env::var("HOST").ok()? != env::var("TARGET").ok()?
+    {
+        return None;
+    }
+    let multiarch = format!(
+        "/usr/lib/{}-linux-gnu",
+        env::var("CARGO_CFG_TARGET_ARCH").ok()?
+    );
+    for directory in ["/usr/lib64", multiarch.as_str(), "/usr/lib"] {
+        let directory = Path::new(directory);
+        let plain = directory.join(format!("lib{stem}.so"));
+        if plain.is_file() {
+            return Some(plain);
+        }
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        let prefix = format!("lib{stem}-");
+        // `libdb-5.3.so`: the newest version present.
+        let newest = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let version = name.strip_prefix(prefix.as_str())?.strip_suffix(".so")?;
+                let parts = version
+                    .split('.')
+                    .map(|part| part.parse::<u32>().ok())
+                    .collect::<Option<Vec<_>>>()?;
+                Some((parts, name))
+            })
+            .max();
+        if let Some((_, name)) = newest {
+            return Some(directory.join(name));
         }
     }
     None

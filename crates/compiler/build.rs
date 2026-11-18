@@ -13,9 +13,10 @@ fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo supplies it"));
     let mut files = Vec::new();
     for tree in SOURCES {
-        let root = manifest.join(tree);
-        println!("cargo:rerun-if-changed={}", root.display());
-        collect(&root, &mut files);
+        // Relative, as Cargo resolves it against this package: an absolute path would stop
+        // matching once the target directory is copied to another checkout, and rerun.
+        println!("cargo:rerun-if-changed={tree}");
+        collect(&manifest.join(tree), &mut files);
     }
     files.sort();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;

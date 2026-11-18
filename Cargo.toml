@@ -159,7 +159,7 @@ too_many_arguments = "allow" # Argument count is rarely the real complexity sign
 too_many_lines = "allow"     # Arbitrary limits don't account for necessary complexity
 
 [profile.release]
-codegen-units = 1
-lto = "fat"
+codegen-units = 16
+lto = false # thin-local only
 debug = "line-tables-only"
 panic = "abort"
