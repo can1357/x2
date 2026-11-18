@@ -469,6 +469,15 @@ pub fn parse_command_line(
     if version > 0 {
         return Ok(Command::Version(version));
     }
+    let cwd = env::current_dir().ok();
+    // A `._pth` file overrides `sys.path` and implies isolated mode without `site` (unless it
+    // has an `import site` line).
+    let underpth = underpth_file(cwd.as_deref())
+        .map(|(directory, text)| underpth_path(&directory, &text));
+    if let Some((_, site)) = &underpth {
+        flags.isolated = true;
+        flags.no_site = !site;
+    }
     if flags.isolated {
         flags.ignore_environment = true;
         flags.no_user_site = true;
@@ -623,8 +632,10 @@ pub fn parse_command_line(
     if argv.is_empty() {
         argv.push(String::new());
     }
-    let cwd = env::current_dir().ok();
-    let (path0, path) = search_path(&target, &flags, environment("PYTHONPATH"), cwd.as_deref());
+    let (path0, path) = match underpth {
+        Some((entries, _)) => (None, entries),
+        None => search_path(&target, &flags, environment("PYTHONPATH"), cwd.as_deref()),
+    };
     Ok(Command::Run(Box::new(Invocation {
         target,
         argv,
@@ -945,6 +956,31 @@ static XOPTIONS: StateKey = StateKey::new("program.xoptions");
 /// sys._base_executable, venv prefix or None, sys.path[0] entry or None, tracemalloc frames)`. Unbound when the
 /// interpreter is embedded (no `site`, no start-up steps).
 static STARTUP: StateKey = StateKey::new("program.startup");
+
+/// Set once an uncaught `KeyboardInterrupt` was reported (CPython's
+/// `_PyRuntime.signals.unhandled_keyboard_interrupt`): the process then ends through
+/// `SIGINT` ([`exit_via_sigint`]).
+static UNHANDLED_KEYBOARD_INTERRUPT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Whether a `KeyboardInterrupt` went unhandled: reported as uncaught by the program or by
+/// `PyErr_Print`.
+pub fn unhandled_keyboard_interrupt() -> bool {
+    UNHANDLED_KEYBOARD_INTERRUPT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ends the process through `SIGINT`'s default action, so that a calling shell sees the
+/// interrupt (CPython's `exit_sigint`, bpo-1054041); returns the status 130 to exit with
+/// should the process survive. Call it after the interpreter is gone.
+pub fn exit_via_sigint() -> u8 {
+    // SAFETY: restoring a default disposition and signalling this process touch no memory.
+    unsafe {
+        if libc::signal(libc::SIGINT, libc::SIG_DFL) != libc::SIG_ERR {
+            libc::kill(libc::getpid(), libc::SIGINT);
+        }
+    }
+    130
+}
 
 /// The boolean [`Flags`] fields in their bit order; `optimize` sits above them.
 const FLAG_BITS: usize = 17;
@@ -1441,18 +1477,7 @@ pub fn locate(
     path_variable: Option<&str>,
     current_exe: Option<&Path>,
 ) -> Installation {
-    let executable = if program.contains('/') {
-        absolute_path(program, cwd)
-    } else {
-        path_variable
-            .into_iter()
-            .flat_map(|value| value.split(':'))
-            .filter(|_| !program.is_empty())
-            .map(|directory| absolute_path(&format!("{directory}/{program}"), cwd))
-            .find(|candidate| is_executable_file(Path::new(candidate)))
-            .or_else(|| current_exe.map(|path| path.to_string_lossy().into_owned()))
-            .unwrap_or_default()
-    };
+    let executable = executable_path(program, cwd, path_variable, current_exe);
     let executable_dir = Path::new(&executable)
         .parent()
         .map_or_default(Path::to_path_buf);
@@ -1506,6 +1531,76 @@ pub fn locate(
         executable,
         venv_prefix: None,
     }
+}
+
+/// `sys.executable` for `program` (`argv[0]`): made absolute when it contains `/`, else the
+/// first executable `PATH` entry of that name, else the running binary.
+fn executable_path(
+    program: &str,
+    cwd: &Path,
+    path_variable: Option<&str>,
+    current_exe: Option<&Path>,
+) -> String {
+    if program.contains('/') {
+        absolute_path(program, cwd)
+    } else {
+        path_variable
+            .into_iter()
+            .flat_map(|value| value.split(':'))
+            .filter(|_| !program.is_empty())
+            .map(|directory| absolute_path(&format!("{directory}/{program}"), cwd))
+            .find(|candidate| is_executable_file(Path::new(candidate)))
+            .or_else(|| current_exe.map(|path| path.to_string_lossy().into_owned()))
+            .unwrap_or_default()
+    }
+}
+
+/// A `._pth` file next to the executable (as invoked, then its `realpath`), as CPython's
+/// `getpath` looks for it: `(its directory, its text)`.
+fn underpth_file(cwd: Option<&Path>) -> Option<(PathBuf, String)> {
+    let program = env::args_os()
+        .next()
+        .map_or_default(|program| program.to_string_lossy().into_owned());
+    let path_variable = env::var("PATH").ok();
+    let current = env::current_exe().ok();
+    let executable = executable_path(
+        &program,
+        cwd.unwrap_or(Path::new("/")),
+        path_variable.as_deref(),
+        current.as_deref(),
+    );
+    let real = fs::canonicalize(&executable).ok();
+    [Some(PathBuf::from(&executable)), real]
+        .into_iter()
+        .flatten()
+        .find_map(|path| {
+            let mut file = path.into_os_string();
+            file.push("._pth");
+            let file = PathBuf::from(file);
+            let text = fs::read_to_string(&file).ok()?;
+            Some((file.parent()?.to_path_buf(), text))
+        })
+}
+
+/// `sys.path` from a `._pth` file's `text` in `directory`, and whether it asks for `site`:
+/// comments and blank lines are skipped, other lines are paths relative to `directory`.
+fn underpth_path(directory: &Path, text: &str) -> (Vec<String>, bool) {
+    let mut site = false;
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "import site" {
+            site = true;
+        } else if line.starts_with("import ") {
+            eprintln!("unsupported 'import' line in ._pth file");
+        } else {
+            entries.push(absolute_path(line, directory));
+        }
+    }
+    (entries, site)
 }
 
 /// The value of `key` in a `pyvenv.cfg` text (keys compare case-insensitively).
@@ -1731,6 +1826,9 @@ fn main_namespace(vm: &mut VmThread) -> PyResult<Gc<Dict>> {
 enum Line {
     /// The line, without its newline.
     Text(String),
+    /// The last line of the input, which has no newline: CPython's tokenizer asks for more
+    /// (showing `sys.ps2`) before the end of input completes it.
+    Partial(String),
     /// Ctrl-C while waiting for input.
     Interrupt,
     /// End of input.
@@ -1767,6 +1865,13 @@ pub fn base_repl(vm: &mut VmThread) -> PyResult<()> {
         let prompt = prompt_text(vm, if pending.is_some() { "ps2" } else { "ps1" });
         let line = match read_line(vm, &prompt) {
             Line::Text(line) => line,
+            Line::Partial(line) => {
+                pending = Some(match pending.take() {
+                    Some(previous) => format!("{previous}\n{line}"),
+                    None => line,
+                });
+                continue;
+            }
             Line::Interrupt => {
                 eprint!("\nKeyboardInterrupt\n");
                 pending = None;
@@ -1910,8 +2015,7 @@ fn read_line(vm: &mut VmThread, prompt: &str) -> Line {
             Ok(bytes) if bytes.is_empty() => Line::Eof,
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
-                let text = text.strip_suffix('\n').unwrap_or(&text);
-                Line::Text(text.strip_suffix('\r').unwrap_or(text).to_owned())
+                line_of(&text)
             }
             Err(_) if vm.rt.catch(Exc::KeyboardInterrupt) => Line::Interrupt,
             Err(_) => {
@@ -1939,8 +2043,7 @@ fn read_line(vm: &mut VmThread, prompt: &str) -> Line {
             if text.is_empty() {
                 return Line::Eof;
             }
-            let text = text.strip_suffix('\n').unwrap_or(&text);
-            Line::Text(text.strip_suffix('\r').unwrap_or(text).to_owned())
+            line_of(&text)
         }
         Err(_) if vm.rt.catch(Exc::KeyboardInterrupt) => Line::Interrupt,
         Err(_) => {
@@ -1948,6 +2051,15 @@ fn read_line(vm: &mut VmThread, prompt: &str) -> Line {
             let _ = print_exception(vm, exception);
             Line::Eof
         }
+    }
+}
+
+/// A line read with its terminator: [`Line::Text`] without it, [`Line::Partial`] when
+/// there is none (the end of the input).
+fn line_of(text: &str) -> Line {
+    match text.strip_suffix('\n') {
+        Some(text) => Line::Text(text.strip_suffix('\r').unwrap_or(text).to_owned()),
+        None => Line::Partial(text.to_owned()),
     }
 }
 
@@ -2407,6 +2519,12 @@ fn uncaught(vm: &mut VmThread) -> u8 {
 /// [`uncaught`]'s report of a non-`SystemExit` exception (`sys.last_exc`, the audit event,
 /// `sys.excepthook`); `Some(status)` only when the hook itself raised `SystemExit`.
 fn print_exception(vm: &mut VmThread, exception: Value) -> Option<u8> {
+    if mro::is_subtype(
+        vm.rt.type_of(exception),
+        vm.rt.ty(BuiltinType::KeyboardInterrupt),
+    ) {
+        UNHANDLED_KEYBOARD_INTERRUPT.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     let sys = vm.sys_module();
     if sys.is_none() {
         eprint!("{}", traceback::format_exception(vm, exception));
@@ -2492,6 +2610,42 @@ fn set_sys_attribute(vm: &mut VmThread, sys: Value, name: &'static str, value: V
 
 /// The exit status for an uncaught `SystemExit` (CPython's `_Py_HandleSystemExit`).
 fn system_exit(vm: &mut VmThread, exception: Value) -> u8 {
+    let code = exit_code(vm, exception);
+    if let Some(status) = code.0 {
+        return status;
+    }
+    let message = code.1;
+    // `PyFile_WriteObject(code, sys.stderr, Py_PRINT_RAW)` and a newline, so the stream's
+    // error handler (`backslashreplace`) applies to lone surrogates.
+    let written = (|| -> PyResult<bool> {
+        let sys = vm.sys_module();
+        if sys.is_none() {
+            return Ok(false);
+        }
+        let key = intern::intern_static(&mut vm.rt, "stderr")?;
+        let Some(stream) =
+            attribute::getattr_opt(&mut vm.rt, sys, key)?.filter(|stream| !stream.is_none())
+        else {
+            return Ok(false);
+        };
+        let key = intern::intern_static(&mut vm.rt, "write")?;
+        let write = attribute::getattr(&mut vm.rt, stream, key)?;
+        call::call_value(vm, write, &[message], Value::NONE)?;
+        let newline = string::from_str(&mut vm.rt, "\n")?;
+        call::call_value(vm, write, &[newline], Value::NONE)?;
+        Ok(true)
+    })();
+    if !matches!(written, Ok(true)) {
+        vm.rt.clear_exception();
+        let text = Gc::<Str>::downcast(message).map_or_else(String::new, |text| text.to_string());
+        eprintln!("{text}");
+    }
+    1
+}
+
+/// A `SystemExit`'s status, or (`None`, its code as `str`) when the code is printed and
+/// the status is 1 (CPython's `_Py_HandleSystemExit`).
+fn exit_code(vm: &mut VmThread, exception: Value) -> (Option<u8>, Value) {
     let rt = &mut vm.rt;
     let code = intern::intern_static(rt, "code")
         .and_then(|key| attribute::getattr_opt(rt, exception, key))
@@ -2500,7 +2654,7 @@ fn system_exit(vm: &mut VmThread, exception: Value) -> u8 {
         .unwrap_or(Value::NONE);
     rt.clear_exception();
     if code.is_none() {
-        return 0;
+        return (Some(0), Value::NONE);
     }
     // An instance of an int subclass (`enum.IntEnum`: pytest's `ExitCode.OK`) is an int code too,
     // as CPython's `PyLong_Check` accepts it; its value is what `int.__index__` gives.
@@ -2516,19 +2670,18 @@ fn system_exit(vm: &mut VmThread, exception: Value) -> u8 {
         code
     };
     if code.is_int_or_bool() {
-        return code.as_int() as u8;
+        return (Some(code.as_int() as u8), Value::NONE);
     }
     if code.is_bigint() {
-        return u8::MAX;
+        return (Some(u8::MAX), Value::NONE);
     }
     match repr::to_str(rt, code) {
-        Ok(text) => {
-            let text = Gc::<Str>::downcast(text).map_or_else(String::new, |text| text.to_string());
-            eprintln!("{text}");
+        Ok(text) => (None, text),
+        Err(_) => {
+            rt.clear_exception();
+            (Some(1), Value::NONE)
         }
-        Err(_) => rt.clear_exception(),
     }
-    1
 }
 
 #[cfg(test)]

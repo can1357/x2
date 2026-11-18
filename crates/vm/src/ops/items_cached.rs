@@ -43,6 +43,12 @@ pub(super) const fn watched(owner: NonNull<GcHeader>) -> bool {
     unsafe { Heap::needs_barrier(owner) }
 }
 
+/// A single boxed element store may add an edge only when the value is a heap pointer.
+#[inline(always)]
+pub(super) const fn watched_store(owner: NonNull<GcHeader>, value: Value) -> bool {
+    value.is_heap() && watched(owner)
+}
+
 trait Form {
     /// The leaf hit: no call, no allocation, no Python (D8).
     fn get(rt: &Rt, object: Value, key: Value) -> Option<Value>;
@@ -321,7 +327,7 @@ pub unsafe fn SET_ITEM_LIST_INT(st: &mut St, o: impl Operands) -> Ctl {
         && let Some(index) = list::index_for(list, key)
     {
         // An owner the barrier must remember stores in the generic variant (D8).
-        if watched(list.header_ptr()) {
+        if watched_store(list.header_ptr(), value) {
             generic!(st, o);
         }
         // SAFETY: the verified X word is consumed once; `index` is in range and nothing ran
@@ -340,8 +346,8 @@ pub unsafe fn SET_ITEM_LIST_INT(st: &mut St, o: impl Operands) -> Ctl {
 /// `SET_ITEM` guarded by an exact dict and a key that hashes and compares without Python
 /// (`dict::set_fast`).
 ///
-/// The fast variant overwrites a key found in its first probe slot of an unwatched dict with
-/// no call (`dict::store_first_unwatched`); anything else (an insertion may grow the table)
+/// The fast variant overwrites a first-probe hit with no call when the value needs no GC
+/// barrier (`dict::store_first_unwatched`); anything else (an insertion may grow the table)
 /// runs in the generic variant (D8), skipping the subscript protocol's dispatch.
 ///
 /// # Safety
@@ -352,8 +358,8 @@ pub unsafe fn SET_ITEM_DICT(st: &mut St, o: impl Operands) -> Ctl {
     let (object, key, value) = unsafe { (st.r(o.b()), st.r(o.c()), st.r(o.a())) };
     let exact = Gc::<Dict>::exact(object);
     if let Some(dict) = exact
-        && !watched(dict.header_ptr())
-        // SAFETY: the barrier would do nothing for this unwatched dict, and nothing ran
+        && !watched_store(dict.header_ptr(), value)
+        // SAFETY: either the RHS is immediate or the owner's barrier is unarmed; nothing ran
         // since the test.
         && unsafe { dict::store_first_unwatched(dict, key, value) }
     {

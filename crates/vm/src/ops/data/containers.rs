@@ -13,7 +13,7 @@ use objects::list::{self, List};
 use objects::set::{self, Set};
 use objects::{Exc, Gc, Rt, Slot, format, slice, to_abi, tuple, unit_to_abi};
 
-use super::super::items_cached::watched;
+use super::super::items_cached::watched_store;
 use crate::code::{Code, item_site, running_code};
 use crate::operand::{Narrow, Operands};
 use crate::slow::{generic, slow};
@@ -439,7 +439,7 @@ pub unsafe fn LIST_APPEND(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: both operands are verified registers (H1).
     let (target, source) = unsafe { (st.r(o.a()), st.r(o.d())) };
     if let Some(list) = Gc::<List>::exact(target)
-        && !watched(list.header_ptr())
+        && !watched_store(list.header_ptr(), source)
         // SAFETY: `st.th` is the running runtime; the append allocates nothing.
         && list::append_within_capacity(unsafe { &*st.th.cast::<Rt>() }, list, source)
     {

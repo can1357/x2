@@ -357,6 +357,11 @@ pub type ThreadExitHook = fn(&mut VmThread);
 
 /// Number of compiler intrinsics ([`compiler::Intrinsic`]).
 const INTRINSICS: usize = 10;
+
+/// How many polls in a row a forced GIL switch waits for a recording to end before the
+/// release aborts it (docs/design/threads.md §7.3): a loop recording ends within an iteration,
+/// a recording suspended around a callee that never returns would starve the other threads.
+const MAX_DEFERRED_SWITCHES: u32 = 1024;
 /// Number of `LOAD_COMMON_CONST` ids ([`abi::CommonConst`]).
 const COMMON_CONSTS: usize = 5;
 
@@ -457,6 +462,9 @@ pub struct VmThread {
     teardown_hooks: Vec<TeardownHook>,
     /// Set once the exit hooks have run ([`Self::is_finalizing`]).
     finalizing: bool,
+    /// Forced switches the GIL holder has put off in a row because a recording was in progress
+    /// (reset at each hand-off; see [`MAX_DEFERRED_SWITCHES`]).
+    deferred_switches: u32,
     /// Native-module initialisers by module name (Rust only; holds no GC values).
     native_modules: BTreeMap<&'static str, NativeModule>,
     /// `--deopt-stress`'s xorshift state (never 0).
@@ -556,6 +564,7 @@ impl VmThread {
             exit_hooks: Vec::new(),
             teardown_hooks: Vec::new(),
             finalizing: false,
+            deferred_switches: 0,
             native_modules: BTreeMap::new(),
             roots: VmRoots { vm: null_mut() },
             gil: Arc::new(Gil::new(null())),
@@ -1400,6 +1409,58 @@ impl VmThread {
         self.rt.th.request_poll(Thread::POLL_ASYNC_EXC);
     }
 
+    /// Posts an exception to the thread whose `_thread.get_ident()` is `ident`, raised at
+    /// that thread's next poll (CPython's `PyThreadState_SetAsyncExc`); false when no thread
+    /// of this interpreter has that ident.
+    ///
+    /// A `BaseException` subclass is instantiated without arguments on the target thread;
+    /// `None` withdraws a pending post; any other value makes the target raise CPython's
+    /// `SystemError` "_PyErr_SetObject: exception … is not a BaseException subclass" instead
+    /// (its text is formatted here). A thread blocked in a wait raises once the wait ends.
+    /// The call may run Python (`repr`).
+    pub fn post_async_exception(&mut self, ident: u64, exception: Option<Value>) -> bool {
+        let pending = match exception {
+            None => Value::NONE,
+            Some(value) if self.is_exception_class(value) => value,
+            Some(value) => {
+                // A failing `repr` posts its own exception, as CPython's `%R` would raise it.
+                if let Ok(text) = objects::repr::repr(&mut self.rt, value) {
+                    let text = Gc::<objects::string::Str>::downcast(text)
+                        .map_or_else(String::new, |text| text.to_string());
+                    let _ = self.rt.raise(
+                        Exc::SystemError,
+                        format!("_PyErr_SetObject: exception {text} is not a BaseException subclass"),
+                    );
+                }
+                self.rt.take_exception()
+            }
+        };
+        // Looked up after `repr`, which may have let the target end; states not bound to an
+        // OS thread yet have ident 0, which no thread has.
+        let Some(state) = self.thread_state_of(ident).filter(|_| ident != 0) else {
+            return false;
+        };
+        if state.as_ptr() == self.threads.active() {
+            self.async_exc = pending;
+            self.rt.th.request_poll(Thread::POLL_ASYNC_EXC);
+        } else {
+            // SAFETY: the state is registered and parked (not active), and only the GIL
+            // holder, this thread, touches a parked state's saved fields.
+            unsafe {
+                (*state.as_ptr()).saved_vm.async_exc = pending;
+                (*state.as_ptr()).saved_poll |= Thread::POLL_ASYNC_EXC;
+            }
+        }
+        true
+    }
+
+    /// Whether `value` is `BaseException` or a subclass of it.
+    fn is_exception_class(&self, value: Value) -> bool {
+        Gc::<Type>::downcast(value).is_some_and(|class| {
+            objects::mro::is_subtype(class, self.rt.ty(Exc::BaseException.builtin()))
+        })
+    }
+
     /// A fresh `Function.version` tag; 0 once the counter is exhausted ("never cache").
     pub const fn new_function_version(&mut self) -> u32 {
         // Never `u32::MAX` (`quicken::POISON`): after `u32::MAX - 1` every version is 0.
@@ -1920,10 +1981,14 @@ impl VmThread {
         }
         let stress = self.config.thread_stress.is_some() && self.threads.several();
         if bits & Thread::POLL_GIL != 0 || stress {
-            if self.recording_now() {
-                // A recording never spans a hand-off: switch at the first poll after it.
+            if self.recording_now() && self.deferred_switches < MAX_DEFERRED_SWITCHES {
+                // A recording never spans a hand-off: switch at the first poll after it. A
+                // recording suspended in an outer activation may never end (its callee loops
+                // forever), so after a bounded number of polls the release aborts it.
+                self.deferred_switches += 1;
                 self.rt.th.request_poll(Thread::POLL_GIL);
             } else {
+                self.deferred_switches = 0;
                 self.yield_gil();
                 if stress {
                     self.rt.th.request_poll(Thread::POLL_GIL);
@@ -1932,6 +1997,10 @@ impl VmThread {
         }
         if bits & Thread::POLL_ASYNC_EXC != 0 {
             let exception = replace(&mut self.async_exc, Value::NONE);
+            if let Some(class) = Gc::<Type>::downcast(exception) {
+                // Posted by `post_async_exception`: instantiated here, without arguments.
+                return Err(self.rt.raise_class(class, objects::ErrArg::Empty));
+            }
             if !exception.is_none() {
                 return Err(self.rt.raise_value(exception));
             }

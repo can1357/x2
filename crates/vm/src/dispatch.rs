@@ -89,6 +89,11 @@ use crate::unwind::unwind;
 /// No `Value` has these bits (tag 15 is reserved).
 pub const STEP_EXIT: u64 = u64::MAX;
 
+/// Exit word of a quick-run handler ([`QUICK_RUN`]): the run reached its stop word in the same
+/// frame with the baseline tier still allowed; nothing is published (the tier's code goes on
+/// at the stop and publishes before anything that can collect). No `Value` has these bits.
+pub const RUN_STOP: u64 = u64::MAX - 6;
+
 /// `run_match` mode: plain dispatch.
 pub const PLAIN: u8 = 0;
 /// `run_match` mode: count executions per opcode byte (`--cache-stats`).
@@ -935,8 +940,9 @@ macro_rules! stepping_handler {
 /// variant, its generic variant on a bail (D8), the poll a completed instruction left pending
 /// ([`hot::service`]) and the unwinder, then the next one through [`QUICK_RUN`] while control
 /// stays in the run: the same frame, at or after this instruction's second word and before
-/// `stop` (carried in the `dispatch` argument), with the tier still allowed. Otherwise it
-/// publishes the boundary and returns [`STEP_EXIT`], or the driver's exit word.
+/// `stop` (carried in the `dispatch` argument), with the tier still allowed. At `stop` in the
+/// same frame with the tier allowed it returns [`RUN_STOP`]; otherwise it publishes the
+/// boundary and returns [`STEP_EXIT`], or the driver's exit word.
 macro_rules! quick_run_handler {
     ($name:ident, $body:path) => {
         pub unsafe extern "rust-preserve-none" fn $name(
@@ -983,15 +989,16 @@ macro_rules! quick_run_handler {
                 match settle(&mut st, ctl) {
                     Ctl::Exit(word) => word,
                     _ => {
-                        if st.pc < stop.cast::<Ins>()
-                            && st.pc >= pc
-                            && st.base == base
-                            && VmThread::from_thread(st.th).baseline_allowed
-                        {
-                            let next = st.fetch();
-                            become (QUICK_RUN[usize::from(next.op_byte())].0)(
-                                st.pc, st.base, st.kbase, stop, st.th, next,
-                            )
+                        if st.base == base && VmThread::from_thread(st.th).baseline_allowed {
+                            if st.pc < stop.cast::<Ins>() && st.pc >= pc {
+                                let next = st.fetch();
+                                become (QUICK_RUN[usize::from(next.op_byte())].0)(
+                                    st.pc, st.base, st.kbase, stop, st.th, next,
+                                )
+                            }
+                            if st.pc == stop.cast::<Ins>() {
+                                return RUN_STOP;
+                            }
                         }
                         (*st.th).pc = st.pc;
                         (*st.th).base = st.base;

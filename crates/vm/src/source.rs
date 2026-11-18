@@ -433,11 +433,13 @@ pub fn lexical_message(error: SyntaxError, text: &str) -> SyntaxError {
         return error;
     };
     let point = u32::from(character);
+    let mut tokenizer = error.tokenizer;
     let message = match message {
         "unclosed bracket" => format!("'{character}' was never closed"),
         "invalid syntax" | "invalid character in identifier"
             if character != '\n' && !unicode::isprintable(point) =>
         {
+            tokenizer = true;
             format!("invalid non-printable character U+{point:04X}")
         }
         "invalid character in identifier" => {
@@ -447,6 +449,7 @@ pub fn lexical_message(error: SyntaxError, text: &str) -> SyntaxError {
     };
     SyntaxError {
         message: message.into(),
+        tokenizer,
         ..error
     }
 }
@@ -490,12 +493,12 @@ pub fn syntax_error(vm: &mut VmThread, error: SyntaxError, text: &str, filename:
         .get(start..hi)
         .map_or(offset - 1, |prefix| prefix.chars().count() as i64)
         + 1;
-    let unterminated = error.message.starts_with("unterminated ");
+    let tokenizer = error.tokenizer;
     let line = if !error.source_text {
         // Symbol-table and compiler errors read their line from the file, as CPython's
         // `PyErr_ProgramTextObject` does: a source without one has no text.
         program_text(filename, error.line)
-    } else if unterminated {
+    } else if tokenizer {
         Some(line.trim_end_matches('\n').to_owned())
     } else if line.ends_with('\n') {
         Some(line.to_owned())
@@ -504,8 +507,13 @@ pub fn syntax_error(vm: &mut VmThread, error: SyntaxError, text: &str, filename:
     };
     if error.message.ends_with("was never closed") {
         end_offset = 0;
-    } else if unterminated {
-        end_offset = offset;
+    } else if error.message.as_ref() == "unexpected EOF while parsing" {
+        // The EOF token's column is -1.
+        end_offset = -1;
+    } else if tokenizer {
+        if hi == lo {
+            end_offset = offset;
+        }
     } else if end_offset == offset {
         end_offset += 1;
     }
@@ -569,6 +577,12 @@ fn syntax_value(
     location: Option<Location<'_>>,
 ) -> PyResult<Value> {
     let argument = if let Some(location) = location.filter(|_| kind.is_syntax()) {
+        // CPython's decoding errors carry `(filename, lineno, offset, text)` only.
+        let width = if location.end_line.is_none() && location.end_offset.is_none() {
+            4
+        } else {
+            6
+        };
         let mut fields = [Value::NONE; 6];
         fields[0] = string::from_str(rt, location.filename)?;
         fields[1] = int::from_i64(rt, location.line)?;
@@ -582,7 +596,7 @@ fn syntax_value(
         if let Some(offset) = location.end_offset {
             fields[5] = int::from_i64(rt, offset)?;
         }
-        let location = tuple::from_slice(rt, &fields)?;
+        let location = tuple::from_slice(rt, &fields[..width])?;
         objects::ErrArg::Args(tuple::from_slice(rt, &[message, location])?)
     } else {
         objects::ErrArg::Value(message)
@@ -635,9 +649,7 @@ fn decoding_error(
     kind: SourceKind<'_>,
 ) -> Raised {
     if error.line == 0 {
-        if matches!(kind, SourceKind::File { .. })
-            || error.message.as_ref() == "source code string cannot contain null bytes"
-        {
+        if error.message.as_ref() == "source code string cannot contain null bytes" {
             return raise_syntax(&mut vm.rt, &error, None);
         }
         return raise_syntax(

@@ -22,7 +22,7 @@ use objects::{
     to_abi, typeops, unit_to_abi,
 };
 
-use super::items_cached::watched;
+use super::items_cached::watched_store;
 use crate::call;
 use crate::cell;
 use crate::code::{self, CallCache, Code, call_site, global_site, running_code};
@@ -423,7 +423,7 @@ fn plan_call(
         Window::NoSelf => match descr::native_entry(callee) {
             // A builtin function reached through a module or class attribute (`math.sin(x)`):
             // the entry is fixed for the callable, so its identity is the whole guard.
-            Some(NativeEntry::Bound { .. }) => {
+            Some(NativeEntry::Bound { bound, .. }) if long_lived_receiver(bound) => {
                 Some(Plan::new(Op::CALL_METHOD_NATIVE, 1, window as u32, callee))
             }
             _ => None,
@@ -458,11 +458,22 @@ fn plan_call(
     }
 }
 
+/// Whether a plan may hold a native callable bound to `bound` strongly: its receiver is
+/// `None`, a module or a class, which live as long as such callables usually do. A method
+/// bound to an instance (`getattr(obj, "m")()`, `m = obj.m; m()`) is made per lookup, so its
+/// plan would rarely hit again and would keep the instance alive.
+fn long_lived_receiver(bound: Value) -> bool {
+    bound.is_none()
+        || Gc::<crate::module::Module>::downcast(bound).is_some()
+        || Gc::<Type>::downcast(bound).is_some()
+}
+
 /// The plan of a plain `CALL` of something that is not an exact Python function.
 fn plan_plain(rt: &Rt, callee: Value, nargs: usize) -> Option<Plan> {
     if Gc::<NativeFunction>::downcast(callee).is_some() {
         // `len(x)` / `ord(c)`: the fast variant may answer them inline.
         let kind = match descr::native_entry(callee) {
+            Some(NativeEntry::Bound { bound, .. }) if !long_lived_receiver(bound) => return None,
             Some(NativeEntry::Bound { def, .. }) if nargs == 1 => match def.intrinsic {
                 Some(Intrinsic::Len) => NATIVE_LEN,
                 Some(Intrinsic::Ord) => NATIVE_ORD,
@@ -1174,12 +1185,14 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
                 // SAFETY: `st.th` is the running runtime, borrowed only for this check.
                 let rt = unsafe { &*st.th.cast::<Rt>() };
                 // The append allocates nothing.
-                if !watched(list.header_ptr()) && list::append_within_capacity(rt, list, item) {
+                if !watched_store(list.header_ptr(), item)
+                    && list::append_within_capacity(rt, list, item)
+                {
                     // SAFETY: A is a verified register.
                     unsafe { st.w(o.a(), Value::NONE) };
                     return Ctl::Next;
                 }
-                // A full (or watched) list grows in the generic variant (D8), straight through
+                // Growth or a watched heap store runs in the generic variant (D8), straight through
                 // `list::append` rather than the descriptor's entry decoding.
                 generic!(st, o);
                 let _ = slow!(st, o, list_append(st.th, list, item));
@@ -1564,8 +1577,9 @@ fn merge_mapping(rt: &mut Rt, target: Gc<Dict>, source: Value) -> PyResult<Optio
         Ok(iterator) => iterator,
         Err(_) if rt.catch(Exc::TypeError) => {
             // CPython 3.15's `method_output_as_list`.
-            let owner = objects::typeops::fully_qualified_name(rt, rt.type_of(source))?;
-            let result = objects::typeops::fully_qualified_name(rt, rt.type_of(keys))?;
+            let (source_type, keys_type) = (rt.type_of(source), rt.type_of(keys));
+            let owner = objects::typeops::fully_qualified_name(rt, source_type)?;
+            let result = objects::typeops::fully_qualified_name(rt, keys_type)?;
             return Err(rt.raise(
                 Exc::TypeError,
                 format_args!("{owner}.keys() must return an iterable, not {result}"),

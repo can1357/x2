@@ -71,6 +71,49 @@ fn a_parked_thread_keeps_its_fields() {
     assert_eq!(vm.last_annotated(), main_exception);
 }
 
+#[test]
+fn posted_async_exceptions_reach_parked_and_running_threads() {
+    let mut vm = start(config(Driver::Match, false, false));
+    let main = main_state(&vm);
+    let ident = vm.main_thread_ident();
+    let value_error = vm.rt.ty(Exc::ValueError.builtin()).value(&vm.rt);
+    assert!(!vm.post_async_exception(0, Some(value_error)));
+    assert!(!vm.post_async_exception(ident ^ 1, Some(value_error)));
+    // The running thread: the class is instantiated at its next poll.
+    assert!(vm.post_async_exception(ident, Some(value_error)));
+    assert!(vm.service_poll().is_err());
+    assert!(vm.rt.pending_matches(Exc::ValueError));
+    vm.rt.clear_exception();
+    // A withdrawn post raises nothing.
+    assert!(vm.post_async_exception(ident, Some(value_error)));
+    assert!(vm.post_async_exception(ident, None));
+    assert!(vm.service_poll().is_ok());
+    // A parked thread (bound to this OS thread too; the registry finds the newest first).
+    let other = vm.register_thread(ThreadState::new(1 << 20, 7).expect("thread state"));
+    // SAFETY: the state is registered and parked; this test is the interpreter's only thread.
+    unsafe { (*other.as_ptr()).bind_current_thread(1 << 20) };
+    let instance = exception(&mut vm, Exc::TypeError, "not a class");
+    assert!(vm.post_async_exception(ident, Some(instance)));
+    assert!(vm.service_poll().is_ok(), "the post belongs to the parked thread");
+    vm.rt.collect();
+    // SAFETY: both states are registered with `vm`, and this test is its only thread.
+    unsafe { vm.switch_thread(other) };
+    assert!(vm.service_poll().is_err());
+    assert!(vm.rt.pending_matches(Exc::SystemError));
+    let raised = vm.rt.take_exception();
+    assert_eq!(
+        objects::repr::to_str(&mut vm.rt, raised)
+            .ok()
+            .and_then(Gc::<objects::string::Str>::downcast)
+            .expect("a str")
+            .to_string(),
+        "_PyErr_SetObject: exception TypeError('not a class') is not a BaseException subclass"
+    );
+    // SAFETY: as above.
+    unsafe { vm.switch_thread(main) };
+    assert!(vm.service_poll().is_ok());
+}
+
 /// A worker: calls `boot[0](boot[1])`, allocates (collections run while the other threads
 /// are parked), appends the result to the list `boot[2]` and wakes the main thread.
 fn worker(vm: &mut VmThread, boot: [Value; 4]) {

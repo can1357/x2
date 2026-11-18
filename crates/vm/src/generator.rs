@@ -824,6 +824,12 @@ fn alloc_object(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<
     // Nothing below allocates: the object is complete before anything can trace it again.
     object.nslots.set(count);
     object.image_top.set(0);
+    // Every image slot holds a value from the start (`UNBOUND`, a dead slot before the first
+    // run), so raising the initialised top never exposes uninitialised memory: a JIT exit
+    // suspends a generator its trace created and ran inline at a live top above the slots it
+    // writes (`exit::restore_generator`, fast exit blocks, seeded side-trace heads; numpy's
+    // `test_warnings` collected a stale word of a fresh `ast.iter_fields` image as a dict).
+    object.fill_image(0, nslots);
     rt.barrier_object(object.header_ptr());
     object.func.set(Value::heap(Kind::Func, function.as_ptr()));
     object.name.set(function.field(FunctionField::Name));
@@ -1927,7 +1933,7 @@ fn throw_raw(
         };
     }
     object.set_state(GenState::Running);
-    let delegated = delegate_throw(vm, delegate, args, on_exit);
+    let delegated = delegate_throw(vm, object, delegate, args, on_exit);
     object.set_state(GenState::Suspended);
     match delegated {
         Ok(None) => inject(vm, object, args),
@@ -1946,10 +1952,12 @@ fn throw_raw(
     }
 }
 
-/// Throws the raw arguments into a delegate: an exact generator or coroutine directly,
-/// anything else through its `throw` method. `Ok(None)` when it has none.
+/// Throws the raw arguments into the delegate of `object`: an exact generator or coroutine
+/// directly, anything else through its `throw` method. `Ok(None)` when it has none. While the
+/// delegate runs, `object`'s frame is linked as the innermost one ([`with_linked_frame`]).
 fn delegate_throw(
     vm: &mut VmThread,
+    object: AnyGen,
     delegate: Value,
     args: &[Value],
     on_exit: OnGeneratorExit,
@@ -1957,13 +1965,64 @@ fn delegate_throw(
     if let Some(inner) = AnyGen::downcast(delegate)
         && inner.kind() != GenKind::AsyncGenerator
     {
-        return throw_raw(vm, inner, args, on_exit).map(Some);
+        return with_linked_frame(vm, object, |vm| throw_raw(vm, inner, args, on_exit))
+            .map(Some);
     }
     let name = vm.rt.name(Name::Throw);
     let Some(method) = attribute::getattr_opt(&mut vm.rt, delegate, name)? else {
         return Ok(None);
     };
-    call::call(&mut vm.rt, method, args, Value::NONE).map(|value| Some(Sent::Yielded(value)))
+    with_linked_frame(vm, object, |vm| {
+        call::call(&mut vm.rt, method, args, Value::NONE)
+    })
+    .map(|value| Some(Sent::Yielded(value)))
+}
+
+/// Runs `body` with the suspended frame of `object` linked as the innermost frame.
+///
+/// CPython's `_gen_throw` links a delegating frame into the thread's frame chain while it
+/// throws into the delegate, so the delegate's frames have it as their caller (`f_back`,
+/// `sys._getframe`) and `gi_frame.f_back` of `object` is the thrower's frame. Here the
+/// image's live prefix is copied above the innermost frame under a `GEN` header (resumed from
+/// Rust, at its `YIELD`), published for the duration of `body`, then dropped: no instruction
+/// of `object` runs and its image stays the authoritative copy of its slots. As in CPython the
+/// linked frame does not count against the recursion limit.
+fn with_linked_frame<R>(
+    vm: &mut VmThread,
+    object: AnyGen,
+    body: impl FnOnce(&mut VmThread) -> PyResult<R>,
+) -> PyResult<R> {
+    let nslots = object.nslots();
+    let th = &mut vm.rt.th;
+    let caller = th.base;
+    let saved_pc = th.pc;
+    // SAFETY: the published base is the innermost frame; the linked frame starts above its top.
+    let base = unsafe { frame::frame_top(caller).add(FRAME_HEADER_SLOTS) };
+    let room = th.stack_end.addr().saturating_sub(base.addr()) / size_of::<Value>();
+    if nslots + FRAME_HEADER_SLOTS > room {
+        return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
+    }
+    let code = object.func().code();
+    // SAFETY: the frame and its header fit the stack (checked above); the image and the stack
+    // never overlap, and the image's first `image_top` slots are initialised.
+    unsafe {
+        copy_values(object.slots(), base, object.image_top());
+        base.offset(CALLER_BASE_SLOT)
+            .write(CallerBase::new(caller).to_value());
+        base.offset(RET_SLOT)
+            .write(FrameRet::new(saved_pc, FrameKind::Gen).to_value());
+        base.offset(FUNC_SLOT).write(object.func.get());
+        base.offset(INFO_SLOT)
+            .write(FrameInfo::new(0, frame::INFO_NATIVE_RESUMER, 0).to_value());
+        th.base = base;
+        th.pc = code.at(object.yield_pc());
+        frame::note_top(th, base.add(nslots));
+    }
+    let result = body(vm);
+    let th = &mut vm.rt.th;
+    th.base = caller;
+    th.pc = saved_pc;
+    result
 }
 
 /// CPython's `PyErr_GivenExceptionMatches(first, GeneratorExit)` for a raw `throw()`

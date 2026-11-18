@@ -420,11 +420,13 @@ fn function_new(rt: &mut Rt, _this: Value, args: &[Value], kwnames: Value) -> Py
 static FUNCTION_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(function_new)),
     MethodDef::getset("__code__", get_code, set_code),
-    MethodDef::getset("__globals__", field_get::<0>, readonly),
-    MethodDef::getset("__builtins__", field_get::<1>, readonly),
+    // CPython's `func_memberlist`: read-only members (`types.MemberDescriptorType` is
+    // `type(FunctionType.__globals__)`).
+    MethodDef::getset("__globals__", field_get::<0>, readonly).as_member(),
+    MethodDef::getset("__builtins__", field_get::<1>, readonly).as_member(),
     MethodDef::getset("__defaults__", field_get::<2>, field_set::<2>),
     MethodDef::getset("__kwdefaults__", field_get::<3>, field_set::<3>),
-    MethodDef::getset("__closure__", field_get::<4>, readonly),
+    MethodDef::getset("__closure__", field_get::<4>, readonly).as_member(),
     MethodDef::getset("__name__", field_get::<5>, field_set::<5>),
     MethodDef::getset("__qualname__", field_get::<6>, field_set::<6>),
     MethodDef::getset("__doc__", field_get::<7>, field_set::<7>),

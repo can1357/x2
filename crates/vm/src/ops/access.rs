@@ -5,7 +5,7 @@
 )]
 use super::attrs_cached;
 use super::globals_cached::specialise_global;
-use super::items_cached::{constant_dict_hit, constant_key_hit, watched};
+use super::items_cached::{constant_dict_hit, constant_key_hit, watched_store};
 use crate::cell::ClosureCell;
 use crate::code::{self, attr_site, global_site, running_code};
 use crate::frame::{self, AfterCall, header};
@@ -475,7 +475,7 @@ pub unsafe fn SET_ITEM_K(st: &mut St, o: impl Operands) -> Ctl {
     if let Some(list) = Gc::<List>::exact(object) {
         if let Some(index) = list::index_for(list, key) {
             // An owner the barrier must remember stores in the generic variant (D8).
-            if watched(list.header_ptr()) {
+            if watched_store(list.header_ptr(), value) {
                 generic!(st, o);
             }
             // SAFETY: `index` is in range and nothing ran since it was computed; the driver

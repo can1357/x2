@@ -39,7 +39,7 @@ use crate::code::{Code, running_code_at};
 use crate::frame::note_top;
 use crate::state::VmThread;
 
-pub use crate::dispatch::{STEP_EXIT, jit_resume, x2_jit_step};
+pub use crate::dispatch::{RUN_STOP, STEP_EXIT, jit_resume, x2_jit_step};
 pub use crate::ops::{AUX_LIST_APPEND, AUX_NO_SELF, native_method_cached};
 
 /// The quick-run dispatch table (`dispatch::QUICK_RUN`, the baseline tier's generic runs):
