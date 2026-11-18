@@ -164,7 +164,7 @@ fn int_bound(ast: &Ast, id: ExprId, target: Name) -> Option<(u32, u32)> {
             let Literal::Int(value) = ast.constant(value) else {
                 return None;
             };
-            Some((0, u64::BITS - value.to_u64()?.leading_zeros()))
+            Some((0, value.to_u64()?.bit_width()))
         }
         Expr::UnaryOp {
             op: UnaryOp::UAdd | UnaryOp::USub,
@@ -175,9 +175,11 @@ fn int_bound(ast: &Ast, id: ExprId, target: Name) -> Option<(u32, u32)> {
             let (c, d) = int_bound(ast, right, target)?;
             match op {
                 Operator::Mult => Some((a.checked_add(c)?, b.checked_add(d)?)),
-                Operator::Add | Operator::Sub | Operator::BitAnd | Operator::BitOr | Operator::BitXor => {
-                    Some((a.max(c), b.max(d).checked_add(1)?))
-                }
+                Operator::Add
+                | Operator::Sub
+                | Operator::BitAnd
+                | Operator::BitOr
+                | Operator::BitXor => Some((a.max(c), b.max(d).checked_add(1)?)),
                 _ => None,
             }
         }
@@ -188,7 +190,7 @@ fn int_bound(ast: &Ast, id: ExprId, target: Name) -> Option<(u32, u32)> {
 /// Emits a guarded, constant-time count for `len([pure_int for x in iterable if x & bit])`.
 /// Save the actual callable before evaluating the iterable. A guard miss (including tracing)
 /// runs the normal comprehension and calls that same callable with the resulting list.
-pub(crate) fn try_count_list(cx: &mut Compiler<'_>, func: ExprId, id: ExprId) -> Option<ExprDesc> {
+pub fn try_count_list(cx: &mut Compiler<'_>, func: ExprId, id: ExprId) -> Option<ExprDesc> {
     let ast = cx.ast;
     let Expr::ListComp { elt, generators } = ast[id] else {
         return None;
@@ -206,7 +208,8 @@ pub(crate) fn try_count_list(cx: &mut Compiler<'_>, func: ExprId, id: ExprId) ->
         left,
         op: Operator::BitAnd,
         right,
-    } = ast[pred] else {
+    } = ast[pred]
+    else {
         return None;
     };
     let mask = if matches!(ast[left], Expr::Name { id, .. } if id == target) {

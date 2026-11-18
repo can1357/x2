@@ -4,7 +4,7 @@ use abi::{BranchSense, Op};
 use frontend::ast::{Alias, Expr, ExprId, List, Name, Operator, PyStr, Stmt, StmtId};
 use frontend::scope::ScopeFlags;
 
-use crate::code::{CodeFlags, Constant, Int, Intrinsic, IterSite};
+use crate::code::{CodeFlags, Constant, Int, Intrinsic, IterSite, Location};
 use crate::desc::ExprDesc;
 use crate::driver::{BlockKind, Compiler, UnitKind};
 use crate::names::Access;
@@ -168,8 +168,23 @@ fn expression_statement(cx: &mut Compiler<'_>, value: ExprId) {
         let result = cx.finish_call(call, &[]);
         cx.discard(result);
     } else if !matches!(cx.ast[value], Expr::Constant { .. }) {
+        let joins = matches!(cx.ast[value], Expr::BoolOp { .. } | Expr::IfExp { .. });
         let value = expr::expr(cx, value);
         cx.discard(value);
+        if joins
+            && matches!(
+                cx.emit().last_op(),
+                Some(Op::CALL | Op::CALL_KW | Op::CALL_METHOD | Op::CALL_EX)
+            )
+        {
+            // CPython discards the value of an `and`/`or`/conditional expression at their
+            // join, where its `POP_TOP` has no line: the instruction after a call that ends
+            // the last arm is not on the call's line, so `breakpoint()` there stops on the
+            // next line (the tracer's event for a call's consumer, `trace::instruction_events`).
+            let location = cx.emit().set_location(Location::NONE);
+            cx.emit().ad(Op::NOP, (), ());
+            cx.restore_location(location);
+        }
     }
 }
 
@@ -313,7 +328,7 @@ fn unpack_store(cx: &mut Compiler<'_>, target: ExprId, elts: List<ExprId>, value
             }
             // `unpack_helper`: CPython's `UNPACK_EX` packs both counts into one oparg
             // (at most 255 before the star, fewer than `INT_MAX >> 8` after it).
-            if index >= 1 << 8 || ast[elts].len() - index - 1 >= 0x7f_ffff {
+            if index >= 1 << 8 || ast[elts].len() - index > 0x7f_ffff {
                 cx.fail(
                     ast.span(target),
                     "too many expressions in star-unpacking assignment",
@@ -559,15 +574,21 @@ fn assertion(cx: &mut Compiler<'_>, stmt: StmtId, test: ExprId, message: Option<
     }
     let ok = cx.label();
     expr::branch(cx, test, BranchSense::IfTrue, ok);
+    // The raise carries the test's position, as CPython's `RAISE_VARARGS` does
+    // (`LOC(s->v.Assert.test)`), so tracebacks underline the failed condition.
     if let Some(message) = message {
         let value = expr::expr(cx, message);
         let value = cx.materialize_any_reg(value);
         cx.release(value);
+        let previous = cx.set_location(cx.ast.span(test));
         cx.emit().ad(Op::ASSERT_FAIL, value.reg(), Flags(0));
+        cx.restore_location(previous);
     } else {
         let scratch = cx.regs().alloc();
+        let previous = cx.set_location(cx.ast.span(test));
         cx.emit()
             .ad(Op::ASSERT_FAIL, scratch, Flags(ASSERT_NO_MESSAGE));
+        cx.restore_location(previous);
         cx.regs().free(scratch);
     }
     cx.bind(ok);
@@ -871,8 +892,7 @@ fn async_for(
 }
 
 /// CPython's error for a `break`, `continue` or `return` leaving an `except*` clause.
-const EXCEPT_STAR_EXIT: &str =
-    "'break', 'continue' and 'return' cannot appear in an except* block";
+const EXCEPT_STAR_EXIT: &str = "'break', 'continue' and 'return' cannot appear in an except* block";
 
 fn loop_exit(cx: &mut Compiler<'_>, stmt: StmtId) {
     let is_break = matches!(cx.ast[stmt], Stmt::Break);

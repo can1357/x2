@@ -478,6 +478,15 @@ impl Location {
         end_col: 0,
     };
 
+    /// A module's prologue: line 0, which CPython gives a module's `RESUME` (its position is
+    /// `(0, 1, 0, 0)`), unlike [`Location::NONE`].
+    pub const MODULE_PROLOGUE: Self = Self {
+        line: 0,
+        end_line: 1,
+        col: 0,
+        end_col: 0,
+    };
+
     /// A whole-line position on `line`.
     pub const fn line(line: u32) -> Self {
         Self {

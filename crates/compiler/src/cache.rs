@@ -32,8 +32,9 @@ use crate::code::{
     PositionEntry, Sites,
 };
 
-/// Version of this serialised form, part of [`magic`]. The code cache shares entries between
-/// every x2 build with the same magic and decodes them
+/// Version of this serialised form, part of [`magic`].
+///
+/// The code cache shares entries between every x2 build with the same magic and decodes them
 /// without verifying again (ADR 0033). Edits to the compiler's, front end's, `abi`'s and
 /// `unicode`'s sources change [`magic`] by themselves (the build script hashes them); bump this
 /// for a deliberate format change.
@@ -86,10 +87,11 @@ pub const fn fnv1a64(bytes: &[u8]) -> u64 {
     fnv1a(FNV_BASIS, bytes)
 }
 
-/// The blob magic: [`FORMAT_VERSION`], every opcode's byte, mnemonic, operand layout and
-/// canonical opcode, and `X2_CODEGEN_HASH` (the build script's hash of this crate's, the front
-/// end's, `abi`'s and `unicode`'s sources), hashed: any edit to the code that decides the
-/// emitted bytecode changes it.
+/// The blob magic, a hash of everything that decides the emitted bytecode.
+///
+/// It covers [`FORMAT_VERSION`], every opcode's byte, mnemonic, operand layout and canonical
+/// opcode, and `X2_CODEGEN_HASH` (the build script's hash of this crate's, the front end's,
+/// `abi`'s and `unicode`'s sources): any edit to that code changes it.
 pub fn magic() -> u64 {
     *MAGIC
 }

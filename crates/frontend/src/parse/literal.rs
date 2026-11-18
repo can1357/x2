@@ -6,9 +6,9 @@ use std::mem;
 
 use unicode::lookup;
 
-use crate::{CompileWarning, SyntaxError};
 use crate::ast::{Ast, ConstantKind, Conversion, Expr, ExprId, PyStr, PyString};
 use crate::token::{Keyword, Span, TokenKind};
+use crate::{CompileWarning, SyntaxError};
 
 use super::{PResult, Parser, is_generic};
 
@@ -138,11 +138,10 @@ impl<'src> Parser<'src> {
                 return Err(self.error(token.span, "invalid integer literal"));
             }
             if radix == 10 {
-                if digits.len() > 4300 && digits.bytes().any(|byte| byte != b'0') {
-                    return Err(self.error(
-                        token.span,
-                        "exceeds the limit (4300 digits) for integer string conversion",
-                    ));
+                if digits.bytes().any(|byte| byte != b'0')
+                    && let Some(message) = crate::int_literal_too_long(digits.len())
+                {
+                    return Err(self.error(token.span, &message));
                 }
                 if digits.starts_with('0') && digits.bytes().any(|byte| byte != b'0') {
                     return Err(self.error(
@@ -580,7 +579,9 @@ impl<'src> Parser<'src> {
                 TokenKind::Exclamation | TokenKind::Colon | TokenKind::Rbrace
             )
         {
-            return Err(self.error_here(&format!("{prefix}-string: expecting '!', or ':', or '}}'")));
+            return Err(
+                self.error_here(&format!("{prefix}-string: expecting '!', or ':', or '}}'"))
+            );
         }
         if debug {
             let span = Span::new(open.span.hi, self.peek().span.lo);
@@ -767,14 +768,13 @@ impl<'src> Parser<'src> {
         }
         self.quiet -= 1;
         self.furthest.set(furthest);
-        match prefix_expression {
-            Some(value) => self.field_expression_end(prefix, value),
-            None => {
-                self.pos = start;
-                self.error_here(&format!(
-                    "{prefix}-string: expecting a valid expression after '{{'"
-                ))
-            }
+        if let Some(value) = prefix_expression {
+            self.field_expression_end(prefix, value)
+        } else {
+            self.pos = start;
+            self.error_here(&format!(
+                "{prefix}-string: expecting a valid expression after '{{'"
+            ))
         }
     }
 
@@ -786,7 +786,9 @@ impl<'src> Parser<'src> {
         if let Some(error) = self.missing_comma(value) {
             // CPython's rule looks at the token after the second expression; at the end of
             // the tokens before a lexical error, that raises the lexical error instead.
-            let after = self.tokens.partition_point(|token| token.span.lo < error.span.hi);
+            let after = self
+                .tokens
+                .partition_point(|token| token.span.lo < error.span.hi);
             if self
                 .tokens
                 .get(after)
@@ -1111,7 +1113,11 @@ fn decode_literal(
                 }
             };
             if point > 0x10_ffff {
-                return Err(unicode_error(backslash, index - 1, "illegal Unicode character"));
+                return Err(unicode_error(
+                    backslash,
+                    index - 1,
+                    "illegal Unicode character",
+                ));
             }
             target.push(point);
         }
@@ -1703,5 +1709,19 @@ mod tests {
         );
         let binary = format!("0b1{}", "0".repeat(14_300));
         assert!(!dump(DumpKind::Ast, binary.as_bytes()).starts_with("SyntaxError"));
+        let over = "9".repeat(641);
+        assert_eq!(
+            crate::with_int_max_str_digits(640, || dump(DumpKind::Ast, over.as_bytes())),
+            "SyntaxError line=1\n"
+        );
+        let long = "9".repeat(5000);
+        assert!(
+            !crate::with_int_max_str_digits(0, || dump(DumpKind::Ast, long.as_bytes()))
+                .starts_with("SyntaxError")
+        );
+        assert!(
+            !crate::with_int_max_str_digits(5000, || dump(DumpKind::Ast, long.as_bytes()))
+                .starts_with("SyntaxError")
+        );
     }
 }

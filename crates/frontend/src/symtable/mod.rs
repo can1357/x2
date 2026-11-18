@@ -9,12 +9,11 @@ mod options_tests;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
-
 use crate::ast::{
     Alias, Arg, Arguments, Ast, Constant, Expr, ExprContext, ExprId, Keyword, List, Mod, Name,
     Stmt, StmtId, TypeParam,
 };
+use crate::hash::{FastMap, FastSet};
 use crate::scope::{Scope, ScopeFlags, ScopeId, ScopeKey, ScopeKind, SymbolFlags, SymbolTable};
 use crate::token::Span;
 use crate::{SyntaxError, SyntaxErrorKind};
@@ -32,7 +31,7 @@ pub struct SymtableOptions {
 
 #[derive(Default)]
 struct Block {
-    directives: HashMap<Name, Span>,
+    directives: FastMap<Name, Span>,
     annotations: Option<ScopeId>,
     conditional: bool,
     /// Inside a `try` statement of this scope (any clause), for the PEP 810 lazy-import check.
@@ -41,7 +40,7 @@ struct Block {
     iter_target: bool,
     iter_expression: usize,
     mangle_only: Option<ScopeId>,
-    mangled_names: HashSet<Name>,
+    mangled_names: FastSet<Name>,
     key: Option<ScopeKey>,
     /// What a type-variable scope evaluates, for its error messages (`ste_scope_info`).
     scope_info: Option<&'static str>,
@@ -55,8 +54,8 @@ struct Builder<'a> {
     private: Option<Name>,
     future_annotations: bool,
     top_level_await: bool,
-    future_statements: HashSet<StmtId>,
-    mangled: HashMap<(Name, Name), Name>,
+    future_statements: FastSet<StmtId>,
+    mangled: FastMap<(Name, Name), Name>,
     /// The native-stack address nested expressions may not pass ([`crate::stack::limit`]).
     stack_limit: usize,
 }
@@ -76,8 +75,8 @@ pub fn build_with_options(ast: &mut Ast, options: SymtableOptions) -> Result<Sym
         private: None,
         future_annotations: options.future_annotations,
         top_level_await: options.top_level_await,
-        future_statements: HashSet::new(),
-        mangled: HashMap::new(),
+        future_statements: FastSet::default(),
+        mangled: FastMap::default(),
         stack_limit: crate::stack::limit(),
     };
     let top = builder.ast.intern("top");

@@ -18,13 +18,14 @@
 //! ```
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::mem;
 
 use abi::Op;
 use frontend::ast::{
     Ast, ConstId, Constant as Literal, Expr, ExprId, List, Mod, Mode, Name, Stmt, StmtId,
 };
+use frontend::hash::FastMap;
 use frontend::scope::{
     Scope, ScopeFlags, ScopeId, ScopeKey, ScopeKind, SymbolFlags, SymbolScope, SymbolTable,
 };
@@ -35,7 +36,7 @@ use crate::code::{
     CellDesc, CellIdx, CellSource, CodeFlags, CodeUnit, ConstIdx, Location, NameIdx,
 };
 use crate::desc::ExprDesc;
-use crate::emit::{Emitter, Region, UnitMeta};
+use crate::emit::{Emitter, Region, Scratch, UnitMeta};
 use crate::flow::SlotSet;
 use crate::names::mangle;
 use crate::operand::{Flags, Label, Reg};
@@ -233,7 +234,7 @@ pub struct Unit {
     /// Frame slot of symbol-table slot 0: 1 for resumable code, else 0.
     pub slot_base: u32,
     /// Hidden slots of comprehension variables the symbol table gave no slot, by name.
-    pub hidden: HashMap<Box<str>, Reg>,
+    pub hidden: FastMap<Box<str>, Reg>,
     /// Local slots some walrus of the unit assigns; `pin` copies them.
     pub walrus: SlotSet,
     /// `co_name`.
@@ -249,7 +250,7 @@ pub struct Unit {
     kwonly: u32,
     nlocals: u32,
     slot_names: Vec<NameIdx>,
-    cells: HashMap<Box<str>, CellIdx>,
+    cells: FastMap<Box<str>, CellIdx>,
     make_cells: Vec<(Reg, u32)>,
     static_attributes: Option<BTreeSet<Box<str>>>,
     docstring: Option<ConstIdx>,
@@ -279,6 +280,8 @@ pub struct Compiler<'a> {
     pub symbols: &'a SymbolTable,
     filename: Box<str>,
     units: Vec<Unit>,
+    /// Emitter buffers of closed units, for the next units to open.
+    scratch: Vec<Scratch>,
     error: Option<SyntaxError>,
     /// `SyntaxWarning`s issued so far, in code generation order.
     warnings: Vec<CompileWarning>,
@@ -288,7 +291,7 @@ pub struct Compiler<'a> {
     future_annotations: bool,
     options: Options,
     interactive: bool,
-    inlined: HashMap<ScopeId, Vec<ScopeId>>,
+    inlined: FastMap<ScopeId, Vec<ScopeId>>,
     /// The native-stack address nested code may not pass ([`frontend::stack::limit`]).
     stack_limit: usize,
 }
@@ -308,22 +311,22 @@ const CLASS_CELLS: [(&str, ScopeFlags); 3] = [
 const CONDITIONAL_ANNOTATIONS: &str = "__conditional_annotations__";
 
 /// A cell of the frame layout before the emitter interns its name.
-struct FrameCell {
-    name: Box<str>,
+struct FrameCell<'a> {
+    name: &'a str,
     source: CellSource,
     make: Option<u32>,
 }
 
 /// Fixed slots and cells of a unit.
-struct Frame {
-    names: Vec<Box<str>>,
-    hidden: HashMap<Box<str>, Reg>,
-    cells: Vec<FrameCell>,
+struct Frame<'a> {
+    names: Vec<&'a str>,
+    hidden: FastMap<Box<str>, Reg>,
+    cells: Vec<FrameCell<'a>>,
 }
 
 impl<'a> Compiler<'a> {
     fn new(ast: &'a Ast, symbols: &'a SymbolTable, filename: &str, options: Options) -> Self {
-        let mut inlined: HashMap<ScopeId, Vec<ScopeId>> = HashMap::new();
+        let mut inlined: FastMap<ScopeId, Vec<ScopeId>> = FastMap::default();
         for (index, scope) in symbols.scopes.iter().enumerate() {
             if !scope.flags.contains(ScopeFlags::COMP_INLINED) {
                 continue;
@@ -344,6 +347,7 @@ impl<'a> Compiler<'a> {
             symbols,
             filename: filename.into(),
             units: Vec::new(),
+            scratch: Vec::new(),
             error: None,
             warnings: Vec::new(),
             quiet: 0,
@@ -746,9 +750,10 @@ impl<'a> Compiler<'a> {
         if overflow {
             self.overflow();
         }
-        let mut emit = Emitter::new(bound, stable);
+        let scratch = self.scratch.pop().unwrap_or_default();
+        let mut emit = Emitter::new(bound, stable, scratch);
         let slot_names = frame.names.iter().map(|name| emit.name(name)).collect();
-        let mut cells = HashMap::new();
+        let mut cells: FastMap<Box<str>, CellIdx> = FastMap::default();
         let mut make_cells = Vec::new();
         for cell in frame.cells {
             let name = emit.name(&cell.name);
@@ -759,7 +764,7 @@ impl<'a> Compiler<'a> {
             if let (Some(flags), CellSource::Slot(slot)) = (cell.make, cell.source) {
                 make_cells.push((Reg::new(slot), flags));
             }
-            cells.entry(cell.name).or_insert(index);
+            cells.entry(cell.name.into()).or_insert(index);
         }
         let (argcount, posonly, kwonly) = arg_counts(ast, key, scope);
         Unit {
@@ -799,7 +804,7 @@ impl<'a> Compiler<'a> {
         id: ScopeId,
         private: Option<Name>,
         base: u32,
-        frame: &Frame,
+        frame: &Frame<'_>,
     ) -> (SlotSet, SlotSet, bool) {
         let ast = self.ast;
         let scope = &self.symbols[id];
@@ -838,24 +843,24 @@ impl<'a> Compiler<'a> {
     }
 
     /// Fixed slots and cells: symbol-table slots, hidden slots, then closure cells.
-    fn frame_layout(&self, key: ScopeKey, id: ScopeId, kind: UnitKind, base: u32) -> Frame {
+    fn frame_layout(&self, key: ScopeKey, id: ScopeId, kind: UnitKind, base: u32) -> Frame<'a> {
         let ast = self.ast;
         let scope = &self.symbols[id];
         let mut frame = Frame {
-            names: vec![Box::from(""); (base + scope.slot_count) as usize],
-            hidden: HashMap::new(),
+            names: vec![""; (base + scope.slot_count) as usize],
+            hidden: FastMap::default(),
             cells: Vec::new(),
         };
         if !kind.is_function_like() {
-            frame.names[base as usize - 1] = ".locals".into();
+            frame.names[base as usize - 1] = ".locals";
         }
         if base > u32::from(!kind.is_function_like()) {
-            frame.names[0] = ".generator".into();
+            frame.names[0] = ".generator";
         }
         for symbol in scope.symbols() {
             let Some(slot) = symbol.slot else { continue };
             let slot = base + slot;
-            frame.names[slot as usize] = ast[symbol.name].into();
+            frame.names[slot as usize] = &ast[symbol.name];
             if symbol.scope == SymbolScope::Cell
                 || symbol.flags.contains(SymbolFlags::DEF_COMP_CELL)
             {
@@ -867,7 +872,7 @@ impl<'a> Compiler<'a> {
                 let make =
                     (kind.is_function_like() && symbol.scope == SymbolScope::Cell).then_some(keep);
                 frame.cells.push(FrameCell {
-                    name: ast[symbol.name].into(),
+                    name: &ast[symbol.name],
                     source: CellSource::Slot(slot),
                     make,
                 });
@@ -879,15 +884,15 @@ impl<'a> Compiler<'a> {
                 if scope.flags.contains(flag) {
                     let slot = u32::try_from(frame.names.len()).expect("fixed slots fit u32");
                     frame.cells.push(FrameCell {
-                        name: name.into(),
+                        name,
                         source: CellSource::Slot(slot),
                         make: Some(0),
                     });
-                    frame.names.push(name.into());
+                    frame.names.push(name);
                 }
             }
         }
-        let mut free: Vec<&str> = scope
+        let mut free: Vec<&'a str> = scope
             .symbols()
             .iter()
             .filter(|symbol| {
@@ -904,7 +909,7 @@ impl<'a> Compiler<'a> {
         for (closure, name) in (0..).zip(free) {
             let source = CellSource::Closure(closure);
             frame.cells.push(FrameCell {
-                name: name.into(),
+                name,
                 source,
                 make: None,
             });
@@ -933,7 +938,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Hidden slots for variables of inlined comprehensions that have no slot of their own in the unit's scope.
-    fn hidden_slots(&self, id: ScopeId, frame: &mut Frame) {
+    fn hidden_slots(&self, id: ScopeId, frame: &mut Frame<'a>) {
         let ast = self.ast;
         let scope = &self.symbols[id];
         for comprehension in self.inlined_comprehensions(id) {
@@ -954,20 +959,19 @@ impl<'a> Compiler<'a> {
                 if !local || has_home {
                     continue;
                 }
-                if let Entry::Vacant(entry) =
-                    frame.hidden.entry(Box::<str>::from(&ast[symbol.name]))
-                {
+                let name = &ast[symbol.name];
+                if let Entry::Vacant(entry) = frame.hidden.entry(Box::from(name)) {
                     let slot =
                         Reg::new(u32::try_from(frame.names.len()).expect("fixed slots fit u32"));
                     if symbol.scope == SymbolScope::Cell {
                         let source = CellSource::Slot(slot.index());
                         frame.cells.push(FrameCell {
-                            name: entry.key().clone(),
+                            name,
                             source,
                             make: None,
                         });
                     }
-                    frame.names.push(entry.key().clone());
+                    frame.names.push(name);
                     entry.insert(slot);
                 }
             }
@@ -1065,11 +1069,18 @@ impl<'a> Compiler<'a> {
     }
 
     fn prologue(&mut self) {
-        let line = self.unit().first_line;
+        // A module's prologue (and the implicit return of an empty one) is at line 0, as
+        // CPython places a module's `RESUME`: `co_lines()` starts with line 0 and the frame's
+        // `call` event shows it.
+        let location = if self.unit().kind == UnitKind::Module {
+            Location::MODULE_PROLOGUE
+        } else {
+            Location::line(self.unit().first_line)
+        };
         let resumable = self.unit().flags.is_resumable();
         let cells = mem::take(&mut self.unit_mut().make_cells);
         let emit = self.emit();
-        emit.set_location(Location::line(line));
+        emit.set_location(location);
         emit.ad(Op::ENTER, (), ());
         for (slot, flags) in cells {
             emit.ad(Op::MAKE_CELL, slot, Flags(flags));
@@ -1113,7 +1124,9 @@ impl<'a> Compiler<'a> {
             slot_names: unit.slot_names,
             docstring: unit.docstring,
         };
-        unit.emit.finish(meta)
+        let (code, scratch) = unit.emit.finish(meta);
+        self.scratch.push(scratch);
+        code
     }
 
     /// The module unit's body for each parse mode.

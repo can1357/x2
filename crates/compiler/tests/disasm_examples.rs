@@ -4,7 +4,7 @@
 
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
 
 use abi::{Op, Operands, Role};
 use compiler::{CodeUnit, compile, disassemble};
@@ -98,7 +98,11 @@ fn compiled(source: &str, filename: &str) -> CodeUnit {
 
 #[test]
 fn part_two_examples_match_full_format_goldens() {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+    // Cargo's value when the test runs: it does not recompile the test for a target directory
+    // copied from another checkout, whose compiled-in path names that checkout.
+    let directory = env::var_os("CARGO_MANIFEST_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from)
+        .join("tests/golden");
     let rewrite = env::var_os("X2_REWRITE_DISASM_GOLDENS").is_some_and(|value| value == "1");
     if rewrite {
         fs::create_dir_all(&directory).expect("create golden directory");

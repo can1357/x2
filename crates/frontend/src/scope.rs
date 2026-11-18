@@ -5,10 +5,10 @@
 //! oracle. On top of that each scope records what code generation needs:
 //! frame slots and whole-function flags.
 
-use std::collections::HashMap;
 use std::ops::{BitOr, BitOrAssign, Index, IndexMut};
 
 use crate::ast::{ExprId, Name, StmtId};
+use crate::hash::FastMap;
 
 macro_rules! flag_set {
     (
@@ -302,7 +302,7 @@ pub struct Scope {
     /// The type parameters a generic class header mangles (for the scope that owns them).
     pub mangled_names: Vec<Name>,
     symbols: Vec<Symbol>,
-    by_name: HashMap<Name, u32>,
+    by_name: FastMap<Name, u32>,
 }
 
 impl Scope {
@@ -321,7 +321,7 @@ impl Scope {
             mangle_only: None,
             mangled_names: Vec::new(),
             symbols: Vec::new(),
-            by_name: HashMap::new(),
+            by_name: FastMap::default(),
         }
     }
 
@@ -363,7 +363,7 @@ pub struct SymbolTable {
     /// Every scope, inlined comprehensions included; the module first.
     pub scopes: Vec<Scope>,
     /// Scope opened by each construct.
-    pub keys: HashMap<ScopeKey, ScopeId>,
+    pub keys: FastMap<ScopeKey, ScopeId>,
 }
 
 impl SymbolTable {

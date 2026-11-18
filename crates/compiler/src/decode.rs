@@ -92,7 +92,8 @@ pub fn decode(code: &[Ins]) -> Result<Vec<Instruction>, DecodeError> {
             detail: "code length exceeds the PC representation".into(),
         });
     }
-    let mut instructions = Vec::new();
+    // Every instruction takes at least one word.
+    let mut instructions = Vec::with_capacity(code.len());
     let mut offset = 0_usize;
     while offset < code.len() {
         let pc = offset as u32;

@@ -240,7 +240,7 @@ fn decorated_function_contract_example() {
     let names: Vec<_> = f.slot_names.iter().map(|&name| f.name(name)).collect();
     assert_eq!(names, ["a", "b", "d", "e", "c", "g"]);
     assert_eq!(ops(f), [Op::ENTER, Op::RETURN_NONE]);
-    let annotate = unit(&code, "__annotate__");
+    let annotate = unit(&code, "f.__annotate__");
     assert_eq!(
         ops(annotate),
         [
@@ -325,7 +325,7 @@ fn private_keyword_default_and_annotation_keys_are_mangled() {
         .map(text)
         .collect();
     assert!(keys.contains(&"_C__k"), "{keys:?}");
-    let annotate = unit(&code, "C.__annotate__");
+    let annotate = unit(&code, "C.m.__annotate__");
     let strs: Vec<_> = annotate
         .consts
         .iter()
@@ -340,7 +340,7 @@ fn annotation_keys_follow_cpython_order() {
     // CPython 3.15 (3.14 put positional-or-keyword first): positional-only,
     // positional-or-keyword, *args, keyword-only, **kwargs, return.
     let code = module("def f(a: 1, /, b: 2, *c: 3, d: 4, **e: 5) -> 6: pass\n");
-    let annotate = unit(&code, "__annotate__");
+    let annotate = unit(&code, "f.__annotate__");
     let decoded = instructions(annotate);
     let keys: Vec<_> = decoded
         .iter()
@@ -1015,20 +1015,20 @@ def h[T](): pass
     qualnames_and_flags(&module(source), &mut actual);
     let expected = [
         ("<module>", 0x0),
-        ("__annotate__", 0x3),
+        ("f.__annotate__", 0x3),
         ("f", 0x3),
         ("outer", 0x3),
-        ("outer.<locals>.__annotate__", 0x13),
+        ("outer.<locals>.g.__annotate__", 0x13),
         ("outer.<locals>.g", 0x13),
         ("outer.<locals>.<lambda>", 0x13),
         ("outer.<locals>.<genexpr>", 0x33),
         ("C", 0x0),
-        ("C.__annotate__", 0x3),
+        ("C.m.__annotate__", 0x3),
         ("C.m", 0x3),
         ("C.<generic parameters of pick>", 0x3),
         ("C.T", 0x13),
         ("C.T", 0x13),
-        ("C.__annotate__", 0x13),
+        ("C.pick.__annotate__", 0x13),
         ("C.pick", 0x13),
         ("<generic parameters of h>", 0x3),
         ("h", 0x13),
@@ -1045,7 +1045,7 @@ def h[T](): pass
 /// The annotation dict of the annotate unit of `f`, as (key, value) source texts.
 fn future_annotations(source: &str) -> Vec<(String, String)> {
     let code = module(source);
-    let annotate = unit(&code, "__annotate__");
+    let annotate = unit(&code, "f.__annotate__");
     let texts: Vec<String> = instructions(annotate)
         .iter()
         .filter(|ins| ins.op == Op::LOAD_CONST)
@@ -1155,7 +1155,7 @@ def f(
 #[test]
 fn future_annotations_still_make_an_annotate_function() {
     let code = module("from __future__ import annotations\ndef f(a: int, *b: str) -> None: pass\n");
-    let annotate = unit(&code, "__annotate__");
+    let annotate = unit(&code, "f.__annotate__");
     assert!(
         !ops(annotate).contains(&Op::LOAD_GLOBAL),
         "nothing is evaluated"
@@ -1756,12 +1756,12 @@ class Box[T](list[T], metaclass=type):
         ("<module>", 0x0),
         ("<generic parameters of Box>", 0x3),
         ("Box", 0x0),
-        ("Box.__annotate__", 0x13),
+        ("Box.m.__annotate__", 0x13),
         ("Box.m", 0x13),
         ("Box.<generic parameters of Nested>", 0x13),
         ("Box.Nested", 0x0),
         ("Box.Nested.<generic parameters of n>", 0x13),
-        ("Box.Nested.__annotate__", 0x13),
+        ("Box.Nested.n.__annotate__", 0x13),
         ("Box.Nested.n", 0x13),
     ];
     let expected: Vec<_> = expected
@@ -1773,7 +1773,7 @@ class Box[T](list[T], metaclass=type):
     let class = unit(&code, "Box");
     assert_eq!(class.free_vars().collect::<Vec<_>>(), [".type_params", "T"]);
     assert_eq!(
-        unit(&code, "Box.__annotate__")
+        unit(&code, "Box.m.__annotate__")
             .free_vars()
             .collect::<Vec<_>>(),
         ["T", "__classdict__"]

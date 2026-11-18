@@ -418,7 +418,49 @@ impl Keyword {
 
     /// Keyword spelled exactly `ident`, if any.
     pub fn from_ident(ident: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|kw| kw.as_str() == ident)
+        Some(match ident {
+            "False" => Self::False,
+            "None" => Self::None,
+            "True" => Self::True,
+            "and" => Self::And,
+            "as" => Self::As,
+            "assert" => Self::Assert,
+            "async" => Self::Async,
+            "await" => Self::Await,
+            "break" => Self::Break,
+            "class" => Self::Class,
+            "continue" => Self::Continue,
+            "def" => Self::Def,
+            "del" => Self::Del,
+            "elif" => Self::Elif,
+            "else" => Self::Else,
+            "except" => Self::Except,
+            "finally" => Self::Finally,
+            "for" => Self::For,
+            "from" => Self::From,
+            "global" => Self::Global,
+            "if" => Self::If,
+            "import" => Self::Import,
+            "in" => Self::In,
+            "is" => Self::Is,
+            "lambda" => Self::Lambda,
+            "nonlocal" => Self::Nonlocal,
+            "not" => Self::Not,
+            "or" => Self::Or,
+            "pass" => Self::Pass,
+            "raise" => Self::Raise,
+            "return" => Self::Return,
+            "try" => Self::Try,
+            "while" => Self::While,
+            "with" => Self::With,
+            "yield" => Self::Yield,
+            "_" => Self::Underscore,
+            "case" => Self::Case,
+            "lazy" => Self::Lazy,
+            "match" => Self::Match,
+            "type" => Self::Type,
+            _ => return None,
+        })
     }
 
     /// Whether this is a soft keyword, valid as an ordinary name outside its statement.
@@ -456,6 +498,9 @@ mod tests {
         assert_eq!(Keyword::from_ident("None"), Some(Keyword::None));
         assert_eq!(Keyword::from_ident("none"), None);
         assert_eq!(Keyword::from_ident("print"), None);
+        for kw in Keyword::ALL {
+            assert_eq!(Keyword::from_ident(kw.as_str()), Some(kw));
+        }
         assert_eq!(Keyword::ALL.iter().filter(|kw| !kw.is_soft()).count(), 35);
         // `keyword.softkwlist` of CPython 3.15.2, in order.
         let soft: Vec<_> = Keyword::ALL

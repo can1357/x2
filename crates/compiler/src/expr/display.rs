@@ -161,8 +161,7 @@ pub(super) fn strings(cx: &mut Compiler<'_>, pieces: &[ExprId]) -> ExprDesc {
         let part = window(cx, pieces, Op::BUILD_STR);
         let part = cx.materialize_next_reg(part);
         cx.regs().free(part);
-        cx.emit()
-            .abc(Op::BUILD_STR, result, result, Count(2));
+        cx.emit().abc(Op::BUILD_STR, result, result, Count(2));
     }
     ExprDesc::Temp(result)
 }
@@ -199,7 +198,10 @@ pub(super) fn pairs(cx: &mut Compiler<'_>, keys: &[Option<ExprId>], values: &[Ex
     }
     let first = pair_window(cx, &keys[..chunk], &values[..chunk]);
     let result = cx.materialize_next_reg(first);
-    for (keys, values) in keys[chunk..].chunks(chunk).zip(values[chunk..].chunks(chunk)) {
+    for (keys, values) in keys[chunk..]
+        .chunks(chunk)
+        .zip(values[chunk..].chunks(chunk))
+    {
         let part = pair_window(cx, keys, values);
         let part = cx.materialize_any_reg(part);
         cx.release(part);

@@ -5,13 +5,13 @@ code <module> name=<module> file=decorated_function.py line=1
     K0 = 1
     K1 = (1,)
     K2 = 'e'
-    K3 = <code __annotate__>
+    K3 = <code f.__annotate__>
     K4 = spec{base r9, cells 0}
     K5 = <code f>
     K6 = spec{DEFAULTS|KWDEFAULTS|ANNOTATE, base r6, cells 0}
   sites: attr ; global ; call C0; item 0; iter 
   code:
-      0     1  ENTER
+      0     -  ENTER
       1     1  LOAD_NAME r3, N'deco'
       2     2  LOAD_CONST r6, K1
       3     2  LOAD_CONST r8, K2
@@ -23,7 +23,7 @@ code <module> name=<module> file=decorated_function.py line=1
      10     2  STORE_NAME r1, N'f'
      11     2  RETURN_NONE
 
-code __annotate__ name=__annotate__ file=decorated_function.py line=2
+code f.__annotate__ name=__annotate__ file=decorated_function.py line=2
   flags=OPTIMIZED|NEWLOCALS argcount=1 posonly=1 kwonly=0 nlocals=1 framesize=3
   slots: r0 format
   consts:

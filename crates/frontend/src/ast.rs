@@ -12,7 +12,6 @@ mod constant;
 mod list;
 mod nodes;
 
-use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::ops::{Index, IndexMut};
 
@@ -24,6 +23,7 @@ pub use nodes::{
     UnaryOp, WithItem,
 };
 
+use crate::hash::{IndexTable, hash_of};
 use crate::token::{LineIndex, Position, Span};
 use constant::ConstPool;
 use list::ArenaSizes;
@@ -115,21 +115,36 @@ pub struct TypeIgnore {
     pub tag: Box<str>,
 }
 
-/// Interning table for identifiers.
+/// Interning table for identifiers: every text once, back to back in one buffer.
 #[derive(Debug, Default)]
 struct Interner {
-    ids: HashMap<Box<str>, Name>,
-    texts: Vec<Box<str>>,
+    text: String,
+    /// End offset in `text` of each name; a name starts where the previous one ends.
+    ends: Vec<u32>,
+    index: IndexTable,
 }
 
 impl Interner {
+    fn text(&self, index: usize) -> &str {
+        let start = index.checked_sub(1).map_or(0, |before| self.ends[before]);
+        &self.text[start as usize..self.ends[index] as usize]
+    }
+
+    fn find(&self, hash: u64, text: &str) -> Option<Name> {
+        self.index
+            .find(hash, |at| self.text(at as usize) == text)
+            .map(|at| Name::from_index(at as usize))
+    }
+
     fn intern(&mut self, text: &str) -> Name {
-        if let Some(&name) = self.ids.get(text) {
+        let hash = hash_of(text);
+        if let Some(name) = self.find(hash, text) {
             return name;
         }
-        let name = Name::from_index(self.texts.len());
-        self.texts.push(text.into());
-        self.ids.insert(text.into(), name);
+        let name = Name::from_index(self.ends.len());
+        self.text.push_str(text);
+        self.ends.push(u32::try_from(self.text.len()).expect("interned names fit 4 GiB"));
+        self.index.insert(hash, name.0.get() - 1);
         name
     }
 }
@@ -307,7 +322,7 @@ impl Index<Name> for Ast {
     type Output = str;
 
     fn index(&self, name: Name) -> &str {
-        &self.names.texts[name.index()]
+        self.names.text(name.index())
     }
 }
 
@@ -336,6 +351,21 @@ impl Ast {
     }
 
     // ── building ────────────────────────────────────────────────────────────
+    /// Reserves arena room for the parse of `tokens` tokens, so the busiest arenas rarely
+    /// regrow (typical code has under 2/3 of an expression and 1/4 of a statement per token).
+    pub fn reserve(&mut self, tokens: usize) {
+        let exprs = tokens * 2 / 3;
+        let stmts = tokens / 4;
+        self.exprs.reserve(exprs);
+        self.expr_spans.reserve(exprs);
+        self.stmts.reserve(stmts);
+        self.stmt_spans.reserve(stmts);
+        self.lists.exprs.reserve(exprs / 2, 32);
+        self.lists.stmts.reserve(stmts, 32);
+        self.names.text.reserve(tokens);
+        self.names.ends.reserve(tokens / 8);
+    }
+
 
     /// Add an expression node.
     pub fn new_expr(&mut self, node: Expr, span: Span) -> ExprId {
@@ -528,7 +558,7 @@ impl Ast {
 
     /// The id of `text` if it has been interned.
     pub fn lookup_name(&self, text: &str) -> Option<Name> {
-        self.names.ids.get(text).copied()
+        self.names.find(hash_of(text), text)
     }
 
     /// Line starts of the source, for offset → line lookups.

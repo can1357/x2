@@ -263,6 +263,16 @@ struct Layout {
     wide: Vec<bool>,
 }
 
+/// Buffers a finished [`Emitter`] hands on to the next one, so the units of one compilation
+/// grow them once instead of each from empty.
+#[derive(Debug, Default)]
+pub struct Scratch {
+    insts: Vec<Inst>,
+    labels: Vec<LabelState>,
+    handlers: Vec<Handler>,
+    active: Vec<u32>,
+}
+
 /// Builder of one code unit.
 #[derive(Debug)]
 pub struct Emitter {
@@ -282,16 +292,16 @@ pub struct Emitter {
 }
 
 impl Emitter {
-    /// An empty emitter.
+    /// An empty emitter that builds in the buffers of `scratch`.
     ///
     /// `bound` holds the slots bound on entry (parameters), `stable` the slots no statement of the
     /// unit unbinds; both are sized to the fixed slots.
-    pub fn new(bound: SlotSet, stable: SlotSet) -> Self {
+    pub fn new(bound: SlotSet, stable: SlotSet, scratch: Scratch) -> Self {
         Self {
-            insts: Vec::new(),
-            labels: Vec::new(),
-            handlers: Vec::new(),
-            active: Vec::new(),
+            insts: scratch.insts,
+            labels: scratch.labels,
+            handlers: scratch.handlers,
+            active: scratch.active,
             location: Location::NONE,
             last_target: 0,
             flow: Flow::new(bound, stable),
@@ -799,12 +809,13 @@ impl Emitter {
 
     // ── layout and encoding ──────────────────────────────────────────────────────
 
-    /// Lays out and encodes the unit.
+    /// Lays out and encodes the unit; also returns the emitter's buffers, emptied, for the
+    /// next unit.
     ///
     /// Panics on compiler bugs: a missing `ENTER`, an open region, a pending destination or
     /// a jump to a label that was never bound. Operands beyond the `WIDE` range are
     /// reported by [`Emitter::limit`] and truncated here.
-    pub fn finish(mut self, meta: UnitMeta) -> CodeUnit {
+    pub fn finish(mut self, meta: UnitMeta) -> (CodeUnit, Scratch) {
         assert!(self.active.is_empty(), "exception regions left open");
         assert_eq!(
             self.insts.first().map(|inst| inst.op),
@@ -863,14 +874,30 @@ impl Emitter {
         if !limited {
             unit.live_tops = live_tops(&unit).expect("emitted code has a live-top table");
         }
-        unit
+        self.insts.clear();
+        self.labels.clear();
+        self.handlers.clear();
+        let scratch = Scratch {
+            insts: self.insts,
+            labels: self.labels,
+            handlers: self.handlers,
+            active: self.active,
+        };
+        (unit, scratch)
     }
 
     // ── line markers ─────────────────────────────────────────────────────────────
 
     /// The position of the last instruction emitted ([`Location::NONE`] before any).
     pub fn last_location(&self) -> Location {
-        self.insts.last().map_or(Location::NONE, |inst| inst.location)
+        self.insts
+            .last()
+            .map_or(Location::NONE, |inst| inst.location)
+    }
+
+    /// The opcode of the last instruction emitted (`None` before any).
+    pub fn last_op(&self) -> Option<Op> {
+        self.insts.last().map(|inst| inst.op)
     }
 
     /// Emits the `return None` that falls off the end of a body, CPython's exit block without
@@ -1092,9 +1119,8 @@ impl Emitter {
                 copy.implicit_return = true;
             } else {
                 // A branch gets a copy of its own after the last instruction, at its line.
-                let label = Label::new(
-                    u32::try_from(self.labels.len()).expect("fewer than 2**32 labels"),
-                );
+                let label =
+                    Label::new(u32::try_from(self.labels.len()).expect("fewer than 2**32 labels"));
                 let at = u32::try_from(self.insts.len()).expect("fewer than 2**32 instructions");
                 self.labels.push(LabelState {
                     at: Some(at),
@@ -1284,7 +1310,7 @@ impl Emitter {
     }
 
     fn position_table(&self, layout: &Layout) -> Vec<PositionEntry> {
-        let mut positions: Vec<PositionEntry> = Vec::new();
+        let mut positions: Vec<PositionEntry> = Vec::with_capacity(self.insts.len());
         for (i, inst) in self.insts.iter().enumerate() {
             if positions
                 .last()
@@ -1304,7 +1330,7 @@ impl Emitter {
 mod tests {
     use abi::{BranchSense, CmpFlags, CmpOp, Ins, Op, Operands, Role, Wide};
 
-    use super::{Emitter, InsId, UnitMeta};
+    use super::{Emitter, InsId, Scratch, UnitMeta};
     use crate::code::{
         CodeFlags, CodeUnit, Constant, ExceptionEntry, Int, Location, PositionEntry,
     };
@@ -1312,7 +1338,11 @@ mod tests {
     use crate::operand::{Count, Flags, Imm, Reg};
 
     fn emitter(nlocals: u32) -> Emitter {
-        let mut e = Emitter::new(SlotSet::empty(nlocals), SlotSet::full(nlocals));
+        let mut e = Emitter::new(
+            SlotSet::empty(nlocals),
+            SlotSet::full(nlocals),
+            Scratch::default(),
+        );
         e.ad(Op::ENTER, (), ());
         e
     }
@@ -1333,6 +1363,7 @@ mod tests {
             slot_names: Vec::new(),
             docstring: None,
         })
+        .0
     }
 
     /// One decoded instruction: its PC, opcode, whether it is wide, and its jump target.
@@ -1746,7 +1777,7 @@ mod tests {
     fn loop_headers_keep_only_stable_slots() {
         let mut stable = SlotSet::full(2);
         stable.remove(1);
-        let mut e = Emitter::new(SlotSet::empty(2), stable);
+        let mut e = Emitter::new(SlotSet::empty(2), stable, Scratch::default());
         e.ad(Op::ENTER, (), ());
         e.ad(Op::LOAD_NONE, Reg::new(0), ());
         e.ad(Op::LOAD_NONE, Reg::new(1), ());

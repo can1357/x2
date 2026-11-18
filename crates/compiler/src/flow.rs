@@ -10,7 +10,10 @@
 /// A fixed-size set of frame slots.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SlotSet {
-    words: Vec<u64>,
+    /// Slots `0 .. 64`.
+    low: u64,
+    /// Slots from 64 up, 64 per word: empty, so never allocated, for at most 64 slots.
+    high: Vec<u64>,
     len: u32,
 }
 
@@ -18,8 +21,17 @@ impl SlotSet {
     /// No slot of `0 .. len`.
     pub fn empty(len: u32) -> Self {
         Self {
-            words: vec![0; len.div_ceil(64) as usize],
+            low: 0,
+            high: vec![0; len.div_ceil(64).saturating_sub(1) as usize],
             len,
+        }
+    }
+
+    /// The word holding `slot`, which is below the length.
+    fn word_mut(&mut self, slot: u32) -> &mut u64 {
+        match (slot / 64).checked_sub(1) {
+            None => &mut self.low,
+            Some(index) => &mut self.high[index as usize],
         }
     }
 
@@ -32,20 +44,27 @@ impl SlotSet {
 
     /// Whether `slot` is in the set; slots at or above the length never are.
     pub fn contains(&self, slot: u32) -> bool {
-        slot < self.len && self.words[(slot / 64) as usize] & (1 << (slot % 64)) != 0
+        if slot >= self.len {
+            return false;
+        }
+        let word = match (slot / 64).checked_sub(1) {
+            None => self.low,
+            Some(index) => self.high[index as usize],
+        };
+        word & (1 << (slot % 64)) != 0
     }
 
     /// Adds `slot`; slots at or above the length are ignored.
     pub fn insert(&mut self, slot: u32) {
         if slot < self.len {
-            self.words[(slot / 64) as usize] |= 1 << (slot % 64);
+            *self.word_mut(slot) |= 1 << (slot % 64);
         }
     }
 
     /// Removes `slot`.
     pub fn remove(&mut self, slot: u32) {
         if slot < self.len {
-            self.words[(slot / 64) as usize] &= !(1 << (slot % 64));
+            *self.word_mut(slot) &= !(1 << (slot % 64));
         }
     }
 
@@ -65,7 +84,8 @@ impl SlotSet {
 
     /// Keeps only slots also in `other`.
     pub fn intersect(&mut self, other: &Self) {
-        for (word, other) in self.words.iter_mut().zip(&other.words) {
+        self.low &= other.low;
+        for (word, other) in self.high.iter_mut().zip(&other.high) {
             *word &= other;
         }
     }

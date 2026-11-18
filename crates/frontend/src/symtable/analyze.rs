@@ -1,9 +1,9 @@
 //! Lexical binding resolution and PEP 709 comprehension inlining.
 
-use std::collections::HashSet;
 use std::mem;
 
 use crate::ast::Name;
+use crate::hash::FastSet;
 use crate::scope::{Scope, ScopeFlags, ScopeId, ScopeKind, SymbolFlags, SymbolScope};
 use crate::token::Span;
 
@@ -11,7 +11,7 @@ use super::{Builder, Result, function_like};
 
 impl Builder<'_> {
     pub(super) fn analyze(&mut self) -> Result<()> {
-        let empty = HashSet::new();
+        let empty = FastSet::default();
         self.analyze_block(ScopeId::MODULE, None, &empty, &empty, None, &empty)?;
         // Future-annotations blocks exist in the arena, but cannot affect their parent.
         for i in 1..self.table.scopes.len() {
@@ -38,12 +38,12 @@ impl Builder<'_> {
     fn analyze_block(
         &mut self,
         id: ScopeId,
-        inherited_bound: Option<&HashSet<Name>>,
-        inherited_globals: &HashSet<Name>,
-        inherited_types: &HashSet<Name>,
+        inherited_bound: Option<&FastSet<Name>>,
+        inherited_globals: &FastSet<Name>,
+        inherited_types: &FastSet<Name>,
         class: Option<ScopeId>,
-        inherited_free: &HashSet<Name>,
-    ) -> Result<HashSet<Name>> {
+        inherited_free: &FastSet<Name>,
+    ) -> Result<FastSet<Name>> {
         let kind = self.table[id].kind;
         let is_class = kind == ScopeKind::Class;
         let class_visible = self.table[id]
@@ -53,9 +53,9 @@ impl Builder<'_> {
         let mut globals = inherited_globals.clone();
         let mut types = inherited_types.clone();
         let mut free = inherited_free.clone();
-        let mut locals = HashSet::new();
-        let mut child_bound = HashSet::new();
-        let mut child_globals = HashSet::new();
+        let mut locals = FastSet::default();
+        let mut child_bound = FastSet::default();
+        let mut child_globals = FastSet::default();
         if is_class {
             child_bound.extend(inherited_bound.into_iter().flatten().copied());
             child_globals.extend(inherited_globals.iter().copied());
@@ -133,8 +133,8 @@ impl Builder<'_> {
             child_bound.extend(bound.iter().flatten().copied());
             child_globals.extend(globals);
         }
-        let mut child_free = HashSet::new();
-        let mut inlined_cells = HashSet::new();
+        let mut child_free = FastSet::default();
+        let mut inlined_cells = FastSet::default();
         for index in 0..self.table[id].children.len() {
             let child = self.table[id].children[index];
             let child_class = if self.table[child]
@@ -227,8 +227,8 @@ impl Builder<'_> {
         &mut self,
         parent: ScopeId,
         comp: ScopeId,
-        free: &mut HashSet<Name>,
-        cells: &mut HashSet<Name>,
+        free: &mut FastSet<Name>,
+        cells: &mut FastSet<Name>,
     ) {
         let class = self.table[parent].kind == ScopeKind::Class;
         let mut remove_special = false;

@@ -204,7 +204,8 @@ pub fn tokenize_prefix_with(src: &str, type_comments: bool) -> Lexed {
         brackets: Vec::new(),
         modes: Vec::new(),
         literal_depth: 0,
-        tokens: Vec::with_capacity(src.len() / 4),
+        // Python code averages two to four bytes per token.
+        tokens: Vec::with_capacity(src.len() / 2 + 8),
         type_comments,
         continued: false,
         type_ignores: Vec::new(),
@@ -300,7 +301,11 @@ impl Lexer<'_> {
     /// CPython's `unterminated [triple-quoted ]f-string literal` (or t-string) for `literal`,
     /// reported at its start.
     fn unterminated_literal(&self, literal: Literal) -> SyntaxError {
-        let triple = if literal.width == 3 { "triple-quoted " } else { "" };
+        let triple = if literal.width == 3 {
+            "triple-quoted "
+        } else {
+            ""
+        };
         Self::tok_error_at(
             &format!(
                 "unterminated {triple}{}-string literal (detected at line {})",
@@ -790,12 +795,10 @@ impl Lexer<'_> {
                     lo,
                 ));
             }
-            if digits > 4300 && self.bytes[lo] != b'0' {
-                return Err(Self::error_at(
-                    "exceeds the limit (4300 digits) for integer string conversion",
-                    self.line,
-                    lo,
-                ));
+            if self.bytes[lo] != b'0'
+                && let Some(message) = crate::int_literal_too_long(digits)
+            {
+                return Err(Self::error_at(&message, self.line, lo));
             }
         }
         self.number_end(if imaginary { "imaginary" } else { "decimal" })?;
@@ -899,11 +902,17 @@ impl Lexer<'_> {
     /// the source. Inside a replacement field, a string opened by the f-string's own quotes is
     /// the field's missing `}`.
     fn unterminated_string(&self, literal: Literal, escaped_quote: bool) -> SyntaxError {
-        if let Some(&Mode::Field { literal: outer, level }) = self.modes.last()
+        if let Some(&Mode::Field {
+            literal: outer,
+            level,
+        }) = self.modes.last()
             && outer.quote == literal.quote
             && outer.width == literal.width
         {
-            let opened = self.brackets.get(level - 1).map_or(literal.line, |b| b.line);
+            let opened = self
+                .brackets
+                .get(level - 1)
+                .map_or(literal.line, |b| b.line);
             let message = if opened == literal.line {
                 format!("{}-string: expecting '}}'", outer.prefix())
             } else {
@@ -1084,7 +1093,9 @@ const fn digit(byte: u8, radix: u8) -> bool {
 fn incompatible_prefixes(prefix: &[u8]) -> Option<&'static str> {
     let mut seen = [false; 5];
     for byte in prefix {
-        let index = b"bruft".iter().position(|&letter| letter == byte.to_ascii_lowercase())?;
+        let index = b"bruft"
+            .iter()
+            .position(|&letter| letter == byte.to_ascii_lowercase())?;
         if seen[index] {
             return None;
         }

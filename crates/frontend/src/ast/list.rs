@@ -139,6 +139,12 @@ impl<T: Copy> ListArena<T> {
         }
     }
 
+    /// Reserves room for `items` more stored items and `scratch` more open ones.
+    pub(super) fn reserve(&mut self, items: usize, scratch: usize) {
+        self.items.reserve(items);
+        self.scratch.reserve(scratch);
+    }
+
     /// Drop every list and open item added since `sizes` was taken.
     pub(super) fn rollback(&mut self, sizes: ArenaSizes) {
         self.items.truncate(sizes.items as usize);

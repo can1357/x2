@@ -8,7 +8,7 @@ code <module> name=<module> file=imports.py line=1
     K3 = ('*',)
   sites: attr ; global ; call ; item 0; iter 
   code:
-      0     1  ENTER
+      0     -  ENTER
       1     1  MAKE_FUNCTION r1, K0, K1
       2     1  STORE_NAME r1, N'f'
       3     5  LOAD_CONST r3, K3

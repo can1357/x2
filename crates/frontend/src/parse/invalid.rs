@@ -52,7 +52,10 @@ impl<'src> Parser<'src> {
         let span = self.ast.span(expr);
         let after = self.token_at(span.hi);
         let grouped = self.group_start(expr) < span.lo
-            && self.tokens.get(after).is_some_and(|token| token.kind == TokenKind::Rpar);
+            && self
+                .tokens
+                .get(after)
+                .is_some_and(|token| token.kind == TokenKind::Rpar);
         grouped
             || !matches!(
                 self.ast[expr],
@@ -178,7 +181,10 @@ impl<'src> Parser<'src> {
         let mut after = self.token_at(self.ast.span(a).hi);
         while index > 0
             && self.tokens[index - 1].kind == TokenKind::Lpar
-            && self.tokens.get(after).is_some_and(|token| token.kind == TokenKind::Rpar)
+            && self
+                .tokens
+                .get(after)
+                .is_some_and(|token| token.kind == TokenKind::Rpar)
         {
             index -= 1;
             after += 1;
@@ -213,7 +219,11 @@ impl<'src> Parser<'src> {
         // multi-line `a` (a string concatenation) is reported on its last line, from its
         // column there to its end (`_PyPegen_raise_error_for_missing_comma`).
         let end = span.hi;
-        let line_of = |offset: u32| self.src[..offset as usize].rfind('\n').map_or(0, |at| at + 1);
+        let line_of = |offset: u32| {
+            self.src[..offset as usize]
+                .rfind('\n')
+                .map_or(0, |at| at + 1)
+        };
         let last_line = line_of(end);
         let multi_line = (line_of(span.lo) != last_line).then(|| {
             let column = span.lo as usize - line_of(span.lo);
@@ -275,7 +285,11 @@ impl<'src> Parser<'src> {
     pub(super) fn is_enclosed(&self, span: Span) -> bool {
         let first = self.token_at(span.lo);
         let end = self.token_at(span.hi);
-        if self.tokens.get(first).is_none_or(|token| token.kind != TokenKind::Lpar) {
+        if self
+            .tokens
+            .get(first)
+            .is_none_or(|token| token.kind != TokenKind::Lpar)
+        {
             return false;
         }
         let mut depth = 0_u32;
@@ -538,14 +552,19 @@ impl<'src> Parser<'src> {
     }
 
     /// `a="/" ','`: `at least one parameter must precede /`.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "one of the `ParameterAlternative` function pointers, which share this signature"
+    )]
     fn invalid_leading_slash(&mut self, _style: ParamStyle) -> Matched<SyntaxError> {
         if !self.at(TokenKind::Slash) || self.nth(1).kind != TokenKind::Comma {
             return Ok(None);
         }
         let slash = self.bump();
-        Ok(Some(
-            self.error(slash.span, "at least one parameter must precede /"),
-        ))
+        Ok(Some(self.error(
+            slash.span,
+            "at least one parameter must precede /",
+        )))
     }
 
     /// `(slash_no_default | slash_with_default) param_maybe_default* a='/'`.
@@ -564,8 +583,7 @@ impl<'src> Parser<'src> {
     fn invalid_missing_default(&mut self, style: ParamStyle) -> Matched<SyntaxError> {
         self.rule_slash_no_default(style)?;
         self.rule_plain_params(style)?;
-        if self.rule_slash_with_default(style)?.is_none() && self.rule_default_params(style)? == 0
-        {
+        if self.rule_slash_with_default(style)?.is_none() && self.rule_default_params(style)? == 0 {
             return Ok(None);
         }
         Ok(self.rule_param_no_default(style)?.map(|span| {
@@ -981,11 +999,9 @@ impl<'src> Parser<'src> {
         }
         // `((','.positional+ ',' kwargs) | kwargs) a=',' ','.(starred_expression !'=')+`
         self.restore(start);
-        let prefix = if self.rule_positional_arguments()? != 0 {
-            self.eat(TokenKind::Comma).is_some() && self.rule_kwargs()?.is_some()
-        } else {
-            false
-        };
+        let prefix = self.rule_positional_arguments()? != 0
+            && self.eat(TokenKind::Comma).is_some()
+            && self.rule_kwargs()?.is_some();
         if !prefix {
             self.restore(start);
         }
@@ -1064,7 +1080,9 @@ impl<'src> Parser<'src> {
             } else {
                 "positional argument follows keyword argument"
             };
-            return Ok(Some(self.furthest_error(crate::SyntaxErrorKind::Syntax, message)));
+            return Ok(Some(
+                self.furthest_error(crate::SyntaxErrorKind::Syntax, message),
+            ));
         }
         Ok(None)
     }

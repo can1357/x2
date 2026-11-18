@@ -69,13 +69,13 @@ impl LiveCode for CodeUnit {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ranges {
     items: [(u32, u32); 4],
-    len: usize,
+    len: u8,
 }
 
 impl Ranges {
     const fn push(&mut self, start: u32, end: u32) {
         if start < end {
-            self.items[self.len] = (start, end);
+            self.items[self.len as usize] = (start, end);
             self.len += 1;
         }
     }
@@ -86,7 +86,7 @@ impl Ranges {
 
     /// The ranges, as `(first, end)` pairs.
     pub fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.items[..self.len].iter().copied()
+        self.items[..usize::from(self.len)].iter().copied()
     }
 
     fn end(&self) -> u32 {
@@ -232,8 +232,10 @@ pub struct Edge {
 pub struct Graph {
     /// Effects of each instruction.
     pub effects: Vec<Effects>,
-    /// Successors of each instruction: fall-through, jump, exception handler, delegation exit.
-    pub edges: Vec<Vec<Edge>>,
+    /// The successors of every instruction, back to back ([`Graph::edges`]).
+    edges: Vec<Edge>,
+    /// Where each instruction's successors start in `edges`, then their end.
+    starts: Vec<u32>,
 }
 
 impl Graph {
@@ -249,14 +251,16 @@ impl Graph {
             instructions.binary_search_by_key(&pc, |ins| ins.pc).ok()
         };
         let mut touched = Vec::with_capacity(instructions.len());
-        let mut edges = Vec::with_capacity(instructions.len());
+        // Room for two successors per instruction: most have one, jumps and handlers add more.
+        let mut out = Vec::with_capacity(instructions.len() * 2);
+        let mut starts = Vec::with_capacity(instructions.len() + 1);
         for (index, ins) in instructions.iter().enumerate() {
             let effect = effects(ins, code)?;
             if effect.end() > framesize {
                 return None;
             }
             touched.push(effect);
-            let mut out = Vec::with_capacity(2);
+            starts.push(u32::try_from(out.len()).ok()?);
             let terminator = matches!(
                 ins.op,
                 Op::JMP | Op::RETURN | Op::RETURN_NONE | Op::RAISE | Op::RERAISE | Op::ASSERT_FAIL
@@ -317,12 +321,19 @@ impl Graph {
                     kill: Kill::Register(entry.exc_dst),
                 });
             }
-            edges.push(out);
         }
+        starts.push(u32::try_from(out.len()).ok()?);
         Some(Self {
             effects: touched,
-            edges,
+            edges: out,
+            starts,
         })
+    }
+
+    /// Successors of instruction `index`: fall-through, jump, delegation exits, exception
+    /// handler.
+    pub fn edges(&self, index: usize) -> &[Edge] {
+        &self.edges[self.starts[index] as usize..self.starts[index + 1] as usize]
     }
 
     /// The registers edge `edge` from instruction `from` writes.
@@ -544,28 +555,25 @@ fn solve<C: LiveCode + ?Sized>(code: &C) -> Option<(Vec<Instruction>, Graph, Tem
     let instructions = decode(code.words()).ok()?;
     let graph = Graph::new(code, &instructions)?;
     let mut live = TempSets::new(code, instructions.len());
-    let mut next = live.scratch();
-    let mut successor = live.scratch();
     let mut changed = true;
     while changed {
         changed = false;
         for index in (0..instructions.len()).rev() {
-            next.fill(0);
-            for (start, end) in graph.effects[index].reads.iter() {
-                live.insert(&mut next, start, end);
-            }
-            for &edge in &graph.edges[index] {
-                successor.copy_from_slice(live.row(edge.to));
-                for (start, end) in graph.written(index, edge).iter() {
-                    live.remove(&mut successor, start, end);
+            let reads = &graph.effects[index].reads;
+            let edges = graph.edges(index);
+            // Word `w` of a row depends only on word `w` of its successors' rows, so updating
+            // the row in place word by word equals updating it whole, a self-loop included.
+            for word in 0..live.words {
+                let mut bits = live.mask(reads, word);
+                for &edge in edges {
+                    let written = live.mask(&graph.written(index, edge), word);
+                    bits |= live.row(edge.to)[word] & !written;
                 }
-                for (word, bits) in next.iter_mut().zip(&successor) {
-                    *word |= bits;
+                let row = live.row_mut(index);
+                if row[word] != bits {
+                    row[word] = bits;
+                    changed = true;
                 }
-            }
-            if live.row(index) != next.as_slice() {
-                live.row_mut(index).copy_from_slice(&next);
-                changed = true;
             }
         }
     }
@@ -900,7 +908,8 @@ mod tests {
             ],
         );
         let sets = collector_sets(&code).expect("valid code");
-        sets.registers(sets.index_of(3).expect("the call")).collect()
+        sets.registers(sets.index_of(3).expect("the call"))
+            .collect()
     }
 
     #[test]

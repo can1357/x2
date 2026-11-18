@@ -98,7 +98,7 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
                 return if negate {
                     cx.unary(UnaryOp::Not, value)
                 } else {
-                    cx.to_bool(value)
+                    cx.coerce_bool(value)
                 };
             }
             let operand = expr(cx, operand);
@@ -220,7 +220,11 @@ pub fn iterable(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
 /// Lowers an expression into a fresh temporary or a reserved call-window slot.
 pub fn expr_to(cx: &mut Compiler<'_>, id: ExprId, dst: Reg) {
     let value = expr(cx, id);
+    // A constant or a name is loaded only now: at the expression's own position, as CPython
+    // emits it (a call argument on its own line gets a line event).
+    let location = cx.set_location(cx.ast.span(id));
     cx.materialize_reg(value, dst);
+    cx.restore_location(location);
 }
 
 /// For a single identity or membership comparison `left op right`, its operands and the

@@ -298,7 +298,9 @@ impl Compiler<'_> {
         } else {
             index
         };
-        let index = usize::try_from(index).ok().filter(|&index| index < length)?;
+        let index = usize::try_from(index)
+            .ok()
+            .filter(|&index| index < length)?;
         Some(match container {
             Constant::Tuple(items) => match self.unit().emit.constant_at(items[index]).clone() {
                 Constant::None => ExprDesc::None,
@@ -603,7 +605,7 @@ impl Compiler<'_> {
     }
 
     /// `bool(operand)` (`BOOL`), a constant's truth folded: what `not not operand` computes.
-    pub fn to_bool(&mut self, operand: ExprDesc) -> ExprDesc {
+    pub fn coerce_bool(&mut self, operand: ExprDesc) -> ExprDesc {
         if let Some(truth) = self.truth(operand) {
             return ExprDesc::Bool(truth);
         }

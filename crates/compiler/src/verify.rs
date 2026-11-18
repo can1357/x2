@@ -910,8 +910,8 @@ fn verify_live_reads(
     // only incoming edge.
     let mut incoming = vec![0_u32; count];
     let mut leader = vec![false; count];
-    for (index, edges) in graph.edges.iter().enumerate() {
-        for edge in edges {
+    for index in 0..count {
+        for edge in graph.edges(index) {
             incoming[edge.to] = incoming[edge.to].saturating_add(1);
             if edge.to != index + 1 {
                 leader[edge.to] = true;
@@ -962,7 +962,7 @@ fn verify_live_reads(
                 .map_or(tops[index], |(header, _)| header.min(tops[index]));
             layout.union_from(&mut dropped, &held, from);
             let mut fall_through = None;
-            for &edge in &graph.edges[index] {
+            for &edge in graph.edges(index) {
                 let kill = graph.written(index, edge);
                 if edge.to == index + 1 && !leader[edge.to] {
                     // The next instruction's only predecessor: continue the block in place.

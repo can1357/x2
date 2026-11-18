@@ -850,8 +850,12 @@ fn tuple_assert_remains_an_ordinary_truth_test_without_compile_warning() {
 #[test]
 fn literal_expression_statements_are_silent_but_interactive_literals_display() {
     let code = module("1\nNone\nTrue\n'not a docstring'\n");
-    // Lines 2 and 3 keep a line marker; line 1 is `ENTER`'s and line 4 the return's.
-    assert_eq!(ops(&code), [Op::ENTER, Op::NOP, Op::NOP, Op::RETURN_NONE]);
+    // Lines 1 to 3 keep a line marker (`ENTER` is at line 0, as CPython's module `RESUME`);
+    // line 4 is the return's.
+    assert_eq!(
+        ops(&code),
+        [Op::ENTER, Op::NOP, Op::NOP, Op::NOP, Op::RETURN_NONE]
+    );
     let interactive = compile_mode("42\n", Mode::Interactive).expect("interactive expression");
     verify(&interactive).expect("interactive code verifies");
     assert!(

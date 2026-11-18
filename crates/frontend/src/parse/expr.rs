@@ -5,8 +5,8 @@ use crate::ast::{
     Arg, Arguments, ArgumentsId, BoolOp, CmpOp, Comprehension, ConstId, Constant, ConstantKind,
     Expr, ExprContext, ExprId, Keyword as AstKeyword, List, Operator, TypeCommentOwner, UnaryOp,
 };
-use crate::{SyntaxError, SyntaxErrorKind};
 use crate::token::{Keyword, Span, Token, TokenKind};
+use crate::{SyntaxError, SyntaxErrorKind};
 
 const UNPACKING_HERE: &str = "cannot use dict unpacking here";
 const STARRED_CONDITIONAL: &str =
@@ -362,10 +362,7 @@ impl Parser<'_> {
         self.ast.push(op);
         let right = self.bitwise_or()?;
         self.ast.push(right);
-        loop {
-            let Some(op) = self.comparison_operator()? else {
-                break;
-            };
+        while let Some(op) = self.comparison_operator()? {
             self.ast.push(op);
             let right = self.bitwise_or()?;
             self.ast.push(right);
@@ -450,7 +447,9 @@ impl Parser<'_> {
                 Ok(right) => right,
                 // `invalid_arithmetic`: `sum ('+'|'-'|'*'|'/'|'%'|'//'|'@') 'not' inversion`.
                 Err(error) if level >= 4 => {
-                    return Err(self.not_after_operator(after, Self::inversion).unwrap_or(error));
+                    return Err(self
+                        .not_after_operator(after, Self::inversion)
+                        .unwrap_or(error));
                 }
                 Err(error) => return Err(error),
             };
@@ -561,9 +560,7 @@ impl Parser<'_> {
                         // The last subscript element's `invalid_expression`: a missing comma.
                         let failure = self.invalid_syntax();
                         let last = match self.ast[slice] {
-                            Expr::Tuple { elts, .. }
-                                if !self.is_enclosed(self.ast.span(slice)) =>
-                            {
+                            Expr::Tuple { elts, .. } if !self.is_enclosed(self.ast.span(slice)) => {
                                 self.ast[elts].last().copied()
                             }
                             _ => Some(slice),

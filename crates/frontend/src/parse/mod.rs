@@ -63,7 +63,7 @@
 //!   raises an exception replaces the parser error, unless it occurs inside
 //!   an f/t-string. Errors the tokenizer only signals through `tok->done`
 //!   (`IndentationError`, `TabError`, line continuation, EOF) and characters
-//!   no token spells (`$`) never replace it, nor does the 4300-digit limit
+//!   no token spells (`$`) never replace it, nor does the decimal digit limit
 //!   (a parser action). A bracket left open at the end of the file replaces it
 //!   only if the parser's furthest token is on a later line than the bracket.
 
@@ -128,7 +128,7 @@ impl LexicalPrecedence {
     fn of(error: &SyntaxError) -> Self {
         if error.kind != SyntaxErrorKind::Syntax
             || DEFERRED_LEXICAL.contains(&&*error.message)
-            || error.message.starts_with("exceeds the limit")
+            || error.is_digit_limit()
         {
             Self::Deferred
         } else if &*error.message == UNCLOSED_BRACKET {
@@ -224,7 +224,10 @@ pub fn parse_with_options(
 fn bare_continuation(src: &str, mode: Mode, tokens: &[Token], error: SyntaxError) -> SyntaxError {
     if mode == Mode::Module
         || !src.ends_with('\\')
-        || !matches!(&*error.message, "unexpected EOF while parsing" | UNCLOSED_BRACKET)
+        || !matches!(
+            &*error.message,
+            "unexpected EOF while parsing" | UNCLOSED_BRACKET
+        )
     {
         return error;
     }
@@ -238,7 +241,11 @@ fn bare_continuation(src: &str, mode: Mode, tokens: &[Token], error: SyntaxError
         .min(at);
     // A comment on the last line holds the `\`: no continuation.
     let gap = &src[last_token..at];
-    if gap.rsplit('\n').next().is_some_and(|line| line.contains('#')) {
+    if gap
+        .rsplit('\n')
+        .next()
+        .is_some_and(|line| line.contains('#'))
+    {
         return error;
     }
     let line = u32::try_from(src[..at].matches('\n').count() + 1).unwrap_or(u32::MAX);
@@ -297,11 +304,13 @@ impl<'src> Parser<'src> {
                 .last()
                 .is_some_and(|token| token.kind == TokenKind::EndMarker)
         );
+        let mut ast = Ast::new(src);
+        ast.reserve(tokens.len());
         Self {
             src,
             tokens,
             pos: 0,
-            ast: Ast::new(src),
+            ast,
             furthest: Cell::new(0),
             second_furthest: 0,
             barry: false,
@@ -602,7 +611,11 @@ impl<'src> Parser<'src> {
             }
             LexicalPrecedence::Deferred => false,
         };
-        if replaces { self.settled(lexical) } else { error }
+        if replaces {
+            self.settled(lexical)
+        } else {
+            error
+        }
     }
 
     /// Whether CPython's tokenizer is at the end of the input once it returned token `index`.
@@ -762,7 +775,10 @@ mod tests {
         };
         let assign = ast[body][0];
         let def = ast[body][1];
-        assert_eq!(ast.type_comment(TypeCommentOwner::Stmt(assign)), Some("int"));
+        assert_eq!(
+            ast.type_comment(TypeCommentOwner::Stmt(assign)),
+            Some("int")
+        );
         assert_eq!(ast.span(assign).hi, 18);
         assert_eq!(
             ast.type_comment(TypeCommentOwner::Stmt(def)),
@@ -776,7 +792,10 @@ mod tests {
             ast.type_comment(TypeCommentOwner::Arg(params[0].span.lo)),
             Some("str")
         );
-        assert_eq!(ast.type_comment(TypeCommentOwner::Arg(params[1].span.lo)), None);
+        assert_eq!(
+            ast.type_comment(TypeCommentOwner::Arg(params[1].span.lo)),
+            None
+        );
         assert_eq!(
             ast.type_ignores(),
             [TypeIgnore {
@@ -792,13 +811,22 @@ mod tests {
             let error = super::parse_with_options(source, Mode::Module, true)
                 .0
                 .expect_err(source);
-            assert_eq!((&*error.message, error.line), ("invalid syntax", line), "{source:?}");
+            assert_eq!(
+                (&*error.message, error.line),
+                ("invalid syntax", line),
+                "{source:?}"
+            );
         }
-        let error = super::parse_with_options("def f(*, # type: int\n a): pass\n", Mode::Module, true)
-            .0
-            .expect_err("bare star");
+        let error =
+            super::parse_with_options("def f(*, # type: int\n a): pass\n", Mode::Module, true)
+                .0
+                .expect_err("bare star");
         assert_eq!(&*error.message, "bare * has associated type comment");
-        assert!(super::parse_with_options("x = 1  # type: int\n", Mode::Module, false).0.is_ok());
+        assert!(
+            super::parse_with_options("x = 1  # type: int\n", Mode::Module, false)
+                .0
+                .is_ok()
+        );
     }
 
     #[test]

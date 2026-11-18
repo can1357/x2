@@ -1,6 +1,6 @@
 //! The per-unit constant pool and names table, both deduplicated by exact value.
 
-use std::collections::HashMap;
+use frontend::hash::{IndexTable, hash_of};
 
 use crate::code::{CodeUnit, ConstIdx, Constant, NameIdx};
 
@@ -8,18 +8,20 @@ use crate::code::{CodeUnit, ConstIdx, Constant, NameIdx};
 #[derive(Debug, Default)]
 pub struct ConstPool {
     items: Vec<Constant>,
-    index: HashMap<Constant, ConstIdx>,
+    /// Positions in `items` of the constants [`ConstPool::add`] shares.
+    index: IndexTable,
     children: Vec<CodeUnit>,
 }
 
 impl ConstPool {
     /// The index of `constant`, adding it on first use. Equality is by kind and exact value.
     pub fn add(&mut self, constant: Constant) -> ConstIdx {
-        if let Some(&index) = self.index.get(&constant) {
-            return index;
+        let hash = hash_of(&constant);
+        if let Some(at) = self.index.find(hash, |at| self.items[at as usize] == constant) {
+            return ConstIdx::new(at);
         }
-        let index = self.push(constant.clone());
-        self.index.insert(constant, index);
+        let index = self.push(constant);
+        self.index.insert(hash, index.index() as u32);
         index
     }
 
@@ -57,19 +59,21 @@ impl ConstPool {
 #[derive(Debug, Default)]
 pub struct NamePool {
     names: Vec<Box<str>>,
-    index: HashMap<Box<str>, NameIdx>,
+    /// Positions in `names`.
+    index: IndexTable,
 }
 
 impl NamePool {
     /// The index of `name`, adding it on first use.
     pub fn intern(&mut self, name: &str) -> NameIdx {
-        if let Some(&index) = self.index.get(name) {
-            return index;
+        let hash = hash_of(name);
+        if let Some(at) = self.index.find(hash, |at| *self.names[at as usize] == *name) {
+            return NameIdx::new(at);
         }
-        let index = NameIdx::new(u32::try_from(self.names.len()).expect("fewer than 2**32 names"));
+        let at = u32::try_from(self.names.len()).expect("fewer than 2**32 names");
         self.names.push(name.into());
-        self.index.insert(name.into(), index);
-        index
+        self.index.insert(hash, at);
+        NameIdx::new(at)
     }
 
     /// Number of names.

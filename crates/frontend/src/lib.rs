@@ -16,6 +16,7 @@
 
 pub mod ast;
 pub mod dump;
+pub mod hash;
 pub mod lex;
 pub mod parse;
 pub mod scope;
@@ -23,10 +24,47 @@ pub mod stack;
 pub mod symtable;
 pub mod token;
 
+use std::cell::Cell;
 use std::error::Error;
 use std::fmt;
 
 use token::Span;
+
+/// CPython's default `sys.get_int_max_str_digits()` (`sys.int_info.default_max_str_digits`).
+pub const DEFAULT_INT_MAX_STR_DIGITS: usize = 4300;
+
+thread_local! {
+    /// The digit limit of decimal integer literals ([`with_int_max_str_digits`]).
+    static INT_MAX_STR_DIGITS: Cell<usize> = const { Cell::new(DEFAULT_INT_MAX_STR_DIGITS) };
+}
+
+/// Runs `body` with decimal integer literals limited to `limit` digits (0: no limit).
+///
+/// CPython's parser converts literals under the interpreter's `sys.get_int_max_str_digits()`;
+/// outside this call the default limit applies.
+pub fn with_int_max_str_digits<T>(limit: usize, body: impl FnOnce() -> T) -> T {
+    let saved = INT_MAX_STR_DIGITS.replace(limit);
+    let result = body();
+    INT_MAX_STR_DIGITS.set(saved);
+    result
+}
+
+/// How the message of [`int_literal_too_long`] starts.
+const DIGIT_LIMIT_PREFIX: &str = "Exceeds the limit (";
+
+/// CPython's `SyntaxError` message for a nonzero decimal integer literal of `digits` digits
+/// (underscores not counted) when they exceed the current limit.
+fn int_literal_too_long(digits: usize) -> Option<String> {
+    let limit = INT_MAX_STR_DIGITS.get();
+    (limit != 0 && digits > limit).then(|| {
+        format!(
+            "{DIGIT_LIMIT_PREFIX}{limit} digits) for integer string conversion: value has \
+             {digits} digits; use sys.set_int_max_str_digits() to increase the limit - \
+             Consider hexadecimal for huge integer literals to avoid decimal conversion \
+             limits."
+        )
+    })
+}
 
 /// Python exception class raised for a rejected source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -110,6 +148,12 @@ impl SyntaxError {
     pub const fn from_tokenizer(mut self) -> Self {
         self.tokenizer = true;
         self
+    }
+
+    /// Whether this is the error for a decimal integer literal over the digit limit
+    /// ([`with_int_max_str_digits`]), which CPython reports with no column (offset 0).
+    pub fn is_digit_limit(&self) -> bool {
+        self.message.starts_with(DIGIT_LIMIT_PREFIX)
     }
 
     /// The same error, raised after parsing: its text comes from the file, not the source.
