@@ -559,7 +559,58 @@ pub(super) fn partition(rt: &mut Rt, this: Value, sep: Value) -> PyResult<Value>
 pub(super) fn rpartition(rt: &mut Rt, this: Value, sep: Value) -> PyResult<Value> {
     partition_impl(rt, this, sep, Direction::Reverse)
 }
+/// `bytes.join` of an exact list or tuple of exact `bytes`: sized in one pass and copied
+/// once into the result. `None` for anything else, which takes the general path.
+fn join_exact(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Option<Value>> {
+    let View::Bytes(separator) = receiver(this) else {
+        return Ok(None);
+    };
+    let mut parts = Vec::new();
+    if let Some(items) = Gc::<Tuple>::exact(iterable) {
+        parts.extend(tuple::as_slice(&items).iter().copied());
+    } else if let Some(items) = Gc::<list::List>::exact(iterable) {
+        parts.extend((0..list::len(items)).filter_map(|index| list::item_at(items, index)));
+    } else {
+        return Ok(None);
+    }
+    let mut chunks = Vec::with_capacity(parts.len());
+    for part in parts {
+        if !rt.is_exact(part, BuiltinType::Bytes) {
+            return Ok(None);
+        }
+        chunks.push(Gc::<super::Bytes>::downcast(part).expect("exact bytes"));
+    }
+    if let [only] = chunks[..] {
+        // CPython returns a lone exact `bytes` item itself.
+        return Ok(Some(only.value(rt)));
+    }
+    let separator = super::as_bytes(&separator);
+    let size = chunks
+        .iter()
+        .try_fold(0_usize, |size, chunk| size.checked_add(super::as_bytes(chunk).len()))
+        .and_then(|size| {
+            size.checked_add(separator.len().checked_mul(chunks.len().saturating_sub(1))?)
+        })
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "join() result is too long"))?;
+    super::from_fn(rt, size, |out| {
+        let mut at = 0;
+        for (index, chunk) in chunks.iter().enumerate() {
+            if index > 0 {
+                out[at..at + separator.len()].copy_from_slice(separator);
+                at += separator.len();
+            }
+            let chunk = super::as_bytes(chunk);
+            out[at..at + chunk.len()].copy_from_slice(chunk);
+            at += chunk.len();
+        }
+    })
+    .map(Some)
+}
+
 pub(super) fn join(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value> {
+    if let Some(result) = join_exact(rt, this, iterable)? {
+        return Ok(result);
+    }
     // `PySequence_Fast(iterable, "can only join an iterable")`, as `str.join` words it.
     let iterator = match container::iter(rt, iterable) {
         Err(_)

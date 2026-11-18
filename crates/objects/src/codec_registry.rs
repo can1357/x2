@@ -22,6 +22,28 @@ use crate::layout::Gc;
 use crate::runtime::Rt;
 use crate::string::Str;
 
+/// A codec name as the fixed codecs match it, into `buffer` without allocating: ASCII
+/// alphanumerics and dots lowercased, every other run one `_` between words. `None` when it
+/// outgrows `buffer`, which no fixed codec name does.
+pub(crate) fn normalize_name<'a>(name: &str, buffer: &'a mut [u8; 32]) -> Option<&'a str> {
+    let mut length = 0;
+    let mut separator = false;
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'.' {
+            if separator && length != 0 {
+                *buffer.get_mut(length)? = b'_';
+                length += 1;
+            }
+            *buffer.get_mut(length)? = byte.to_ascii_lowercase();
+            length += 1;
+            separator = false;
+        } else {
+            separator = true;
+        }
+    }
+    core::str::from_utf8(&buffer[..length]).ok()
+}
+
 /// Encodes with a registered Python codec: `(text, encoding, errors)` → an exact `bytes`.
 ///
 /// `text` is a `str`, `encoding` the `str` the caller received, `errors` a `str` or

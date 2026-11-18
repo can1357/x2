@@ -479,8 +479,73 @@ fn write_piece(sink: &mut impl Latin1Sink, spec: NarrowSpec, piece: NarrowPiece<
 }
 
 /// Interpolates a bytes or bytearray template, preserving the template's storage family.
+/// `bytes % tuple` when the template's only directives are `%s` and `%%` and the tuple holds
+/// exactly one exact `bytes` per `%s` (`b'%s: %s' % (name, value)`): the pieces are
+/// concatenated directly, as `%s` copies a `bytes` argument unchanged. `None` otherwise.
+fn percent_bytes_plain(rt: &mut Rt, template: &[u8], args: Value) -> PyResult<Option<Value>> {
+    let Some(arguments) = Gc::<Tuple>::exact(args) else {
+        return Ok(None);
+    };
+    let arguments = tuple::as_slice(&arguments);
+    let mut size = 0;
+    let mut used = 0;
+    let mut at = 0;
+    while at < template.len() {
+        if template[at] != b'%' {
+            size += 1;
+            at += 1;
+            continue;
+        }
+        match template.get(at + 1) {
+            Some(b'%') => size += 1,
+            Some(b's') => {
+                let Some(&argument) = arguments.get(used) else {
+                    return Ok(None);
+                };
+                if !rt.is_exact(argument, BuiltinType::Bytes) {
+                    return Ok(None);
+                }
+                size += bytes::len(argument).expect("exact bytes");
+                used += 1;
+            }
+            _ => return Ok(None),
+        }
+        at += 2;
+    }
+    if used != arguments.len() {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(size)
+        .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    let mut pieces = arguments.iter();
+    let mut at = 0;
+    while at < template.len() {
+        let byte = template[at];
+        at += 1;
+        if byte != b'%' {
+            out.push(byte);
+            continue;
+        }
+        if template[at] == b'%' {
+            out.push(b'%');
+        } else {
+            let piece = Gc::<bytes::Bytes>::downcast(*pieces.next().expect("counted"))
+                .expect("exact bytes");
+            out.extend_from_slice(bytes::as_bytes(&piece));
+        }
+        at += 1;
+    }
+    bytes::from_bytes(rt, &out).map(Some)
+}
+
 pub fn percent_bytes(rt: &mut Rt, fmt: Value, args: Value) -> PyResult<Value> {
     let template = bytes::as_vec(fmt).expect("binary formatting receiver is bytes or bytearray");
+    if !rt.has_type_flags(fmt, TypeFlags::BYTEARRAY_SUBCLASS)
+        && let Some(result) = percent_bytes_plain(rt, &template, args)?
+    {
+        return Ok(result);
+    }
     let template: Vec<u32> = template.into_iter().map(u32::from).collect();
     let text = interpolate(rt, &template, args, Domain::Binary)?.into_points();
     let data: Vec<u8> = text.into_iter().map(|c| c as u8).collect();

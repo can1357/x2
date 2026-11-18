@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use abi::Value;
 
 use crate::codec_registry::{CodecFamily, Direction, ErrorHandler as Policy, ErrorRoute};
@@ -33,9 +35,20 @@ const CP1252: [u32; 32] = [
     0x203A, 0x153, 0, 0x17E, 0x178,
 ];
 
-fn parameter(rt: &mut Rt, value: Value, default: &'static str, name: &str) -> PyResult<String> {
+/// A codec parameter's text, borrowed when absent or an ASCII name (`text` is `value` as a
+/// `str`, if it is one).
+fn parameter<'a>(
+    rt: &mut Rt,
+    value: Value,
+    text: Option<&'a Gc<Str>>,
+    default: &'static str,
+    name: &str,
+) -> PyResult<Cow<'a, str>> {
     if value.is_missing() {
-        return Ok(default.to_owned());
+        return Ok(Cow::Borrowed(default));
+    }
+    if let Some(name) = text.and_then(super::ascii_name) {
+        return Ok(Cow::Borrowed(name));
     }
     let Some(text) = Gc::<Str>::downcast(value) else {
         return Err(rt.raise(
@@ -47,7 +60,7 @@ fn parameter(rt: &mut Rt, value: Value, default: &'static str, name: &str) -> Py
         ));
     };
     validate_name(rt, text)?;
-    Ok(text.to_string())
+    Ok(Cow::Owned(text.to_string()))
 }
 
 /// Validate the UTF-8 C-string conversion used by builtin codec parameters.
@@ -66,20 +79,9 @@ pub(super) fn validate_name(rt: &mut Rt, text: Gc<Str>) -> PyResult<()> {
 }
 
 fn encoding(original: &str) -> Option<Encoding> {
-    let mut normalized = String::new();
-    let mut separator = false;
-    for byte in original.bytes() {
-        if byte.is_ascii_alphanumeric() || byte == b'.' {
-            if separator && !normalized.is_empty() {
-                normalized.push('_');
-            }
-            separator = false;
-            normalized.push(char::from(byte.to_ascii_lowercase()));
-        } else {
-            separator = true;
-        }
-    }
-    let result = match normalized.as_str() {
+    let mut buffer = [0; 32];
+    let normalized = crate::codec_registry::normalize_name(original, &mut buffer)?;
+    let result = match normalized {
         "utf8" | "utf_8" | "u8" | "utf" | "cp65001" | "utf8_ucs2" | "utf8_ucs4" => Encoding::Utf8,
         "utf_8_sig" => Encoding::Utf8Sig,
         "ascii" | "us_ascii" | "646" | "ansi_x3.4_1968" | "ansi_x3.4_1986" | "ansi_x3_4_1968"
@@ -384,8 +386,10 @@ fn dispatch(
     errors_value: Value,
     fallback: Fallback,
 ) -> PyResult<Encoded> {
-    let encoding_name = parameter(rt, encoding_value, "utf-8", "encoding")?;
-    let error_name = parameter(rt, errors_value, "strict", "errors")?;
+    let encoding_text = Gc::<Str>::downcast(encoding_value);
+    let encoding_name = parameter(rt, encoding_value, encoding_text.as_ref(), "utf-8", "encoding")?;
+    let errors_text = Gc::<Str>::downcast(errors_value);
+    let error_name = parameter(rt, errors_value, errors_text.as_ref(), "strict", "errors")?;
     let Some(encoding) = encoding(&encoding_name) else {
         if matches!(fallback, Fallback::Registry)
             && let Some(result) =

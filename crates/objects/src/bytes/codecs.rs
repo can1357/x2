@@ -59,20 +59,9 @@ impl Codec {
     }
 }
 fn codec(name: &str) -> Option<Codec> {
-    let mut normalized = String::new();
-    let mut separator = false;
-    for c in name.chars() {
-        if c.is_ascii_alphanumeric() || c == '.' {
-            if separator && !normalized.is_empty() {
-                normalized.push('_');
-            }
-            normalized.push(c.to_ascii_lowercase());
-            separator = false;
-        } else {
-            separator = true;
-        }
-    }
-    Some(match normalized.as_str() {
+    let mut buffer = [0; 32];
+    let normalized = crate::codec_registry::normalize_name(name, &mut buffer)?;
+    Some(match normalized {
         "utf_8" | "utf8" | "utf" | "u8" | "utf8_ucs2" | "utf8_ucs4" | "cp65001" => Codec::Utf8,
         "utf_8_sig" => Codec::Utf8Sig,
         "ascii" | "646" | "ansi_x3.4_1968" | "ansi_x3_4_1968" | "ansi_x3.4_1986" | "cp367"
@@ -224,7 +213,12 @@ pub(super) fn decode(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyR
         2,
         [Value::MISSING; 2],
     )?;
-    let result = buffer::with_bytes_rt(rt, this, |rt, data| super::decode(rt, data, a[0], a[1]));
+    // Immutable `bytes` lend their payload directly; a `bytearray` is snapshotted, since an
+    // error handler may resize it.
+    let result = match Gc::<super::Bytes>::downcast(this) {
+        Some(owner) => super::decode(rt, super::as_bytes(&owner), a[0], a[1]),
+        None => buffer::with_bytes_rt(rt, this, |rt, data| super::decode(rt, data, a[0], a[1])),
+    };
     black_box(this);
     result
 }
@@ -260,15 +254,21 @@ pub(super) fn decode_impl(
     mode: DecodeMode,
     registry: Registry,
 ) -> PyResult<(Value, usize)> {
+    let encoding_text = Gc::<Str>::downcast(encoding_value);
     let encoding = if encoding_value.is_missing() {
-        "utf-8".to_owned()
+        Cow::Borrowed("utf-8")
+    } else if let Some(name) = encoding_text.as_ref().and_then(string::ascii_name) {
+        Cow::Borrowed(name)
     } else {
-        text_arg(rt, encoding_value, "decode() argument 'encoding'")?
+        Cow::Owned(text_arg(rt, encoding_value, "decode() argument 'encoding'")?)
     };
+    let errors_text = Gc::<Str>::downcast(errors_value);
     let errors = if errors_value.is_missing() {
-        "strict".to_owned()
+        Cow::Borrowed("strict")
+    } else if let Some(name) = errors_text.as_ref().and_then(string::ascii_name) {
+        Cow::Borrowed(name)
     } else {
-        text_arg(rt, errors_value, "decode() argument 'errors'")?
+        Cow::Owned(text_arg(rt, errors_value, "decode() argument 'errors'")?)
     };
     if data.is_empty() {
         return Ok((rt.consts.empty_str, 0));
@@ -290,6 +290,15 @@ pub(super) fn decode_impl(
     } else {
         0
     };
+    if matches!(
+        kind,
+        Codec::Utf8 | Codec::Utf8Sig | Codec::Ascii | Codec::Latin1 | Codec::Cp1252
+    ) && data[offset..].is_ascii()
+    {
+        // Every one of these maps ASCII to itself: the bytes are the string's code units.
+        let text = core::str::from_utf8(&data[offset..]).expect("ASCII is UTF-8");
+        return Ok((string::from_str(rt, text)?, data.len()));
+    }
     let mut out = Vec::new();
     out.try_reserve_exact(data.len() - offset)
         .map_err(|_| rt.raise(Exc::MemoryError, ""))?;

@@ -225,6 +225,13 @@ pub fn is_ascii(text: Gc<Str>) -> bool {
     text.state.get() & ASCII != 0
 }
 
+/// The text of an ASCII string without NUL, borrowed: how codec and error-handler names are
+/// matched without copying them. `None` for any other string, which takes the general path.
+pub(crate) fn ascii_name(text: &Gc<Str>) -> Option<&str> {
+    let units = text.narrow().filter(|units| is_ascii(*text) && !units.contains(&0))?;
+    core::str::from_utf8(units).ok()
+}
+
 /// Return whether the string is an entry in the runtime's weak intern table.
 pub fn is_interned(text: Gc<Str>) -> bool {
     text.state.get() & INTERNED != 0
