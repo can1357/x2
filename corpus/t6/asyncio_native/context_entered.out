@@ -1,0 +1,12 @@
+x2-expect 1
+source 8a03ea6aae3d027a2367bccdf929d3782ed46c9a3775c15c0a91d4bc1109ca69
+exit 0
+exception -
+stdout 129
+nested_call True
+nested_ex True
+after_raise 0
+gen_in_run (5, 5, 5)
+call_inner True
+[('task', True), ('call_soon', True), 5]
+free

@@ -1,0 +1,21 @@
+x2-expect 1
+source 5abd8abf68155351b799c4483bec0da74892403e4f3a1c55474d03f48fbe5e5f
+exit 0
+exception -
+stdout 561
+_UnixSelectorEventLoop (10, 'deque') False
+  1 ["('done', 7)"]
+Sub (10, 'deque') False
+  21 ["('done', 7)", 'call_soon']
+Inner (10, 'deque') False
+  21 ["('_call_soon', 'Handle', 0, True)", "('_call_soon', 'Handle', 1, True)", "('done', 7)"]
+Closed (10, 'deque') False
+  30 ["('done', 7)", '_check_closed']
+_UnixSelectorEventLoop (10, 'deque') True
+  1 ["('done', 7)"]
+_UnixSelectorEventLoop (10, 'deque') False
+  22 ["('done', 7)", 'MyHandle']
+_UnixSelectorEventLoop (10, 'deque') False
+  1 ["('done', 7)"]
+profiled True True
+RuntimeError Event loop is closed

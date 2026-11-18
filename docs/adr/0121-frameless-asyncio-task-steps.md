@@ -1,6 +1,6 @@
 # 0121 — Frameless asyncio task steps: `Context.run` and `Task.__step` as continuation frames
 
-Status: accepted; slices 1–3 built (see Slices), slice 4 open.
+Status: accepted; slices 1–4 built (see Slices).
 
 ## Context
 
@@ -114,10 +114,17 @@ the value stack, and then let the recorder inline them like any frame.
    findings, `cmutb`, belong to the baseline tier).
 3. Recorder: `Context.run` of a Python callee inlined. Built; corpus
    `t6/asyncio_native/context_run_traced.py`.
-4. Recorder: task steps inlined: the coroutine as a generator body above the inlined
-   `Handle._run` (a suspended snapshot with function-frame markers before the generator
-   markers, which `exit::restore` handles: the step is abandoned and the interpreter runs the
-   `CALL_EX` again), its `YIELD`/`RETURN` calling the step's `finish` as a helper. Open.
+4. Recorder: task steps inlined. Built: `calls::task_step` (rows 109–111: probe, every
+   guard, then enter), the coroutine a generator body above the inlined `Handle._run`
+   (suspended snapshots with function-frame markers before the generator markers;
+   `exit::restore` abandons the step and the interpreter runs the `CALL_EX` again), its
+   `YIELD`/`RETURN` calling the step's `finish` (`Recorder::finish_task_step`). A body that
+   returns after an earlier step (the result to the Task, its callbacks scheduled by
+   `finish`) is recorded since w53: a resumed body whose code has handlers guards its
+   handled-exception entry empty on entry (`gen.exc`), and `YIELD`s in try bodies are
+   recorded (asyncio's `Queue.get`/`put`). Calls and raising helpers in a task-step body above
+   inlined frames are refused; corpus `t6/asyncio_native/task_step_traced.py`,
+   `task_step_return.py`.
 
 ## Consequences
 

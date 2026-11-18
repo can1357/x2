@@ -557,11 +557,21 @@ fn var_set(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
 /// The trace bodies (`MethodDef::with_trace`) of `ContextVar.get` and `.set`: the context's
 /// mapping is keyed by the variables themselves (identity hashes, no `__eq__`), so neither
 /// runs Python, and each completes or raises before an observable effect.
-fn trace_var_get(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+fn trace_var_get(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
     (args.len() <= 1 && names.is_none() && traced_state(rt, this)).then(|| var_get(rt, this, args))
 }
 
-fn trace_var_set(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+fn trace_var_set(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
     let &[value] = args else {
         return None;
     };

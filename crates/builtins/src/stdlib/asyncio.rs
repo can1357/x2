@@ -43,6 +43,10 @@ static HELPERS: StateKey = StateKey::new("_asyncio.helpers");
 static TASKS: StateKey = StateKey::new("_asyncio.tasks");
 /// The last task-name counter handed out (`Task-N`).
 static NAME_COUNTER: StateKey = StateKey::new("_asyncio.name_counter");
+/// The stock objects `BaseEventLoop.call_soon` runs on and the loop type checked against
+/// them (`SOON_*`), resolved the first time a loop's `call_soon` is that function
+/// ([`soon_parts`]); the loop part is replaced when another loop type (or version) comes.
+static SOON: StateKey = StateKey::new("_asyncio.call_soon");
 
 // Fields of a Future (and the head of a Task).
 const F_LOOP: usize = 0;
@@ -103,7 +107,7 @@ const H_NON_ASYNCIO_TASKS: usize = 9;
 const H_NON_ASYNCIO_EAGER: usize = 10;
 const H_TYPECACHE: usize = 11;
 const H_CONTEXT_KWNAMES: usize = 12;
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 39] = [
     "call_soon",
     "get_debug",
     "get_event_loop",
@@ -124,6 +128,25 @@ const NAMES: [&str; 20] = [
     "PENDING",
     "CANCELLED",
     "FINISHED",
+    "_check_closed",
+    "_call_soon",
+    "_closed",
+    "_debug",
+    "_ready",
+    "events",
+    "Handle",
+    "_context",
+    "_callback",
+    "_args",
+    "_cancelled",
+    "_repr",
+    "_source_traceback",
+    "BaseEventLoop",
+    "__name__",
+    "BaseEventLoop.call_soon",
+    "asyncio.base_events",
+    "Handle.__init__",
+    "asyncio.events",
 ];
 const N_FIRST: usize = 13;
 const N_CALL_SOON: usize = N_FIRST;
@@ -144,6 +167,63 @@ const N_ADD: usize = N_FIRST + 14;
 const N_DISCARD: usize = N_FIRST + 15;
 const N_VALUE: usize = N_FIRST + 16;
 const N_PENDING: usize = N_FIRST + 17;
+const N_CHECK_CLOSED: usize = N_FIRST + 20;
+const N_CALL_SOON_INNER: usize = N_FIRST + 21;
+const N_CLOSED: usize = N_FIRST + 22;
+const N_DEBUG: usize = N_FIRST + 23;
+const N_READY: usize = N_FIRST + 24;
+const N_EVENTS: usize = N_FIRST + 25;
+const N_HANDLE: usize = N_FIRST + 26;
+const N_CONTEXT_ATTR: usize = N_FIRST + 27;
+const N_CALLBACK: usize = N_FIRST + 28;
+const N_ARGS: usize = N_FIRST + 29;
+const N_CANCELLED_ATTR: usize = N_FIRST + 30;
+const N_REPR: usize = N_FIRST + 31;
+const N_SOURCE_TB: usize = N_FIRST + 32;
+const N_BASE_EVENT_LOOP: usize = N_FIRST + 33;
+const N_DUNDER_NAME: usize = N_FIRST + 34;
+const Q_CALL_SOON: usize = N_FIRST + 35;
+const Q_BASE_EVENTS: usize = N_FIRST + 36;
+const Q_HANDLE_INIT: usize = N_FIRST + 37;
+const Q_EVENTS: usize = N_FIRST + 38;
+/// The `Handle` attributes `Handle.__init__` sets, in its order.
+const HANDLE_SLOTS: [usize; 7] = [
+    N_CONTEXT_ATTR,
+    N_LOOP,
+    N_CALLBACK,
+    N_ARGS,
+    N_CANCELLED_ATTR,
+    N_REPR,
+    N_SOURCE_TB,
+];
+// The parts of [`SOON`].
+const SOON_CALL_SOON: usize = 0;
+const SOON_CHECK_CLOSED: usize = 1;
+const SOON_INNER: usize = 2;
+const SOON_GET_DEBUG: usize = 3;
+const SOON_GLOBALS: usize = 4;
+const SOON_EVENTS: usize = 5;
+const SOON_HANDLE: usize = 6;
+const SOON_HANDLE_VERSION: usize = 7;
+const SOON_HANDLE_META_VERSION: usize = 8;
+/// The globals of `Handle.__init__`: the `events` module's dict.
+const SOON_EVENTS_GLOBALS: usize = 9;
+const SOON_FIELDS: usize = 10;
+const SOON_LOOP_TYPE: usize = SOON_FIELDS + HANDLE_SLOTS.len();
+const SOON_LOOP_VERSION: usize = SOON_LOOP_TYPE + 1;
+const SOON_LOOP_SHADOW: usize = SOON_LOOP_TYPE + 2;
+/// The keys version of the loop dict whose entries the codes that follow name ([`INLINE_ONLY`]
+/// when none does; `0`: none cached; `-1`: the attributes are not plain instance values for
+/// this loop type version).
+const SOON_KEYS: usize = SOON_LOOP_TYPE + 3;
+/// Where `_closed`, `_debug` and `_ready` are (the order of [`LOOP_STATE`]): a dict entry
+/// index, or `-1 - index` for inline value `index`.
+const SOON_STATE_AT: usize = SOON_LOOP_TYPE + 4;
+const SOON_COUNT: usize = SOON_STATE_AT + LOOP_STATE.len();
+/// [`SOON_KEYS`] when every attribute of [`LOOP_STATE`] is an inline value.
+const INLINE_ONLY: i64 = 1 << 32;
+/// The loop attributes `call_soon` reads.
+const LOOP_STATE: [usize; 3] = [N_CLOSED, N_DEBUG, N_READY];
 const HELPER_COUNT: usize = N_FIRST + NAMES.len();
 
 /// Creates `_asyncio`: the types, then (as CPython's `module_exec` does after adding them,
@@ -570,6 +650,371 @@ fn event_loop(rt: &mut Rt) -> PyResult<Value> {
     call_attr(rt, policy, N_GET_EVENT_LOOP, &[], Value::NONE)
 }
 
+/// The helper string `index`.
+fn name_str(rt: &mut Rt, index: usize) -> Gc<string::Str> {
+    Gc::<string::Str>::exact(helper(rt, index)).expect("interned name")
+}
+
+/// True when the string `value` spells the helper string `index`.
+fn spells(rt: &mut Rt, value: Value, index: usize) -> bool {
+    let expected = name_str(rt, index);
+    Gc::<string::Str>::exact(value).is_some_and(|value| string::eq(value, expected))
+}
+
+/// True when `function` is a Python function whose code is `qualname` (a helper string) and
+/// whose globals are the module named `module` (a helper string).
+fn stock_function(rt: &mut Rt, function: Value, qualname: usize, module: usize) -> bool {
+    let Some(function) = Gc::<vm::function::Function>::exact(function) else {
+        return false;
+    };
+    let Some(globals) = Gc::<dict::Dict>::exact(function.globals()) else {
+        return false;
+    };
+    let name_key = name_str(rt, N_DUNDER_NAME);
+    let name = dict::get_str(globals, name_key).unwrap_or(Value::NONE);
+    spells(rt, function.code().qualname(), qualname) && spells(rt, name, module)
+}
+
+/// The class attribute `name` (a helper string) of `class`, through its MRO.
+fn class_attribute(rt: &mut Rt, class: Gc<Type>, name: usize) -> Option<Value> {
+    let key = name_str(rt, name);
+    mro::lookup(class, key)
+}
+
+/// The trailing field of the `__slots__` member `name` (a helper string) `class` declares.
+fn member_index(rt: &mut Rt, class: Gc<Type>, name: usize) -> Option<i64> {
+    let descriptor = class_attribute(rt, class, name)?;
+    let (owner, field) = descr::member_field(descriptor)?;
+    (owner == class).then_some(i64::from(field))
+}
+
+/// The stock part of [`SOON`] when `function` is asyncio's own `BaseEventLoop.call_soon`
+/// (its code and its module's name): its class's `_check_closed`, `_call_soon` and
+/// `get_debug`, its module's globals, the `events` module, `events.Handle` (whose call is the
+/// plain `__init__` call of asyncio's `Handle.__init__`) with its class and metaclass
+/// versions and its member fields; the loop part is left `None`.
+fn resolve_soon(rt: &mut Rt, function: Value) -> PyResult<Option<[Value; SOON_COUNT]>> {
+    if !stock_function(rt, function, Q_CALL_SOON, Q_BASE_EVENTS) {
+        return Ok(None);
+    }
+    let globals_value =
+        Gc::<vm::function::Function>::exact(function).map_or(Value::NONE, |f| f.globals());
+    let Some(globals) = Gc::<dict::Dict>::exact(globals_value) else {
+        return Ok(None);
+    };
+    let class_key = name_str(rt, N_BASE_EVENT_LOOP);
+    let Some(class) = dict::get_str(globals, class_key).and_then(Gc::<Type>::downcast) else {
+        return Ok(None);
+    };
+    let events_key = name_str(rt, N_EVENTS);
+    let Some(events) = dict::get_str(globals, events_key) else {
+        return Ok(None);
+    };
+    let methods = [N_CALL_SOON, N_CHECK_CLOSED, N_CALL_SOON_INNER, N_GET_DEBUG]
+        .map(|name| class_attribute(rt, class, name));
+    let [Some(own), Some(check_closed), Some(inner), Some(get_debug)] = methods else {
+        return Ok(None);
+    };
+    let handle_key = helper(rt, N_HANDLE);
+    let Some(handle) = attribute::getattr_opt(rt, events, handle_key)? else {
+        return Ok(None);
+    };
+    let Some(handle_class) = Gc::<Type>::downcast(handle) else {
+        return Ok(None);
+    };
+    let typeops::ClassCallPlan::PythonInit {
+        class_version,
+        metatype_version,
+        init,
+    } = typeops::class_call_plan(rt, handle_class)
+    else {
+        return Ok(None);
+    };
+    if own != function || !stock_function(rt, init, Q_HANDLE_INIT, Q_EVENTS) {
+        return Ok(None);
+    }
+    let mut parts = [Value::NONE; SOON_COUNT];
+    parts[..SOON_FIELDS].copy_from_slice(&[
+        function,
+        check_closed,
+        inner,
+        get_debug,
+        globals_value,
+        events,
+        handle,
+        small(i64::from(class_version)),
+        small(i64::from(metatype_version)),
+        Gc::<vm::function::Function>::exact(init).map_or(Value::NONE, |f| f.globals()),
+    ]);
+    for (offset, name) in HANDLE_SLOTS.into_iter().enumerate() {
+        let Some(field) = member_index(rt, handle_class, name) else {
+            return Ok(None);
+        };
+        parts[SOON_FIELDS + offset] = small(field);
+    }
+    Ok(Some(parts))
+}
+
+/// True when the instance dict of a loop (field `shadow` of the cached [`SOON`] loop part,
+/// `-1`: instances have none) holds none of the four method names the fast path relies on.
+fn methods_unshadowed(rt: &mut Rt, event_loop: Value, shadow: i64) -> bool {
+    let Ok(field) = u32::try_from(shadow) else {
+        return true;
+    };
+    let namespace = instance::field(rt, event_loop, field);
+    if namespace.is_unbound() {
+        return true;
+    }
+    let Some(namespace) = Gc::<dict::Dict>::exact(namespace) else {
+        return false;
+    };
+    [N_CALL_SOON, N_CHECK_CLOSED, N_CALL_SOON_INNER, N_GET_DEBUG]
+        .into_iter()
+        .all(|name| {
+            let key = name_str(rt, name);
+            dict::get_str(namespace, key).is_none()
+        })
+}
+
+/// The [`SOON`] parts when `event_loop`'s `call_soon`, `_check_closed`, `_call_soon` and
+/// `get_debug` are `BaseEventLoop`'s: from the cache when its type and type version are the
+/// cached ones (and its dict holds none of those names), else checked once with
+/// `attrs::probe_method` and cached for this type version.
+fn soon_parts(rt: &mut Rt, event_loop: Value) -> PyResult<Option<Gc<tuple::Tuple>>> {
+    let ty = rt.type_of(event_loop);
+    let version = ty.version.get();
+    if version == 0 {
+        return Ok(None);
+    }
+    let type_value = ty.value(rt);
+    let cached = Gc::<tuple::Tuple>::exact(vm(rt).state(&SOON));
+    if let Some(parts) = cached
+        && tuple::item(parts, SOON_LOOP_TYPE) == type_value
+        && tuple::item(parts, SOON_LOOP_VERSION) == small(i64::from(version))
+        && loop_unshadowed(rt, event_loop, parts)
+    {
+        return Ok(Some(parts));
+    }
+    let key = helper(rt, N_CALL_SOON);
+    let attrs::MethodPlan::Method {
+        type_version,
+        function,
+        shadow,
+    } = attrs::probe_method(rt, event_loop, key)?
+    else {
+        return Ok(None);
+    };
+    if type_version != version {
+        return Ok(None);
+    }
+    // (A stack array: the native stack is scanned, a `Vec`'s buffer is not.)
+    let mut parts = match cached {
+        Some(cached) if tuple::item(cached, SOON_CALL_SOON) == function => {
+            core::array::from_fn(|index| tuple::item(cached, index))
+        }
+        _ => match resolve_soon(rt, function)? {
+            Some(parts) => parts,
+            None => return Ok(None),
+        },
+    };
+    for (name, part) in [
+        (N_CHECK_CLOSED, SOON_CHECK_CLOSED),
+        (N_CALL_SOON_INNER, SOON_INNER),
+        (N_GET_DEBUG, SOON_GET_DEBUG),
+    ] {
+        let key = helper(rt, name);
+        let same = matches!(
+            attrs::probe_method(rt, event_loop, key)?,
+            attrs::MethodPlan::Method { function: found, shadow: found_shadow, .. }
+                if found == parts[part] && found_shadow == shadow
+        );
+        if !same {
+            return Ok(None);
+        }
+    }
+    let shadow = match shadow {
+        attrs::ShadowCheck::None => -1,
+        attrs::ShadowCheck::NoDict { field } => i64::from(field),
+    };
+    parts[SOON_LOOP_TYPE] = type_value;
+    parts[SOON_LOOP_VERSION] = small(i64::from(version));
+    parts[SOON_LOOP_SHADOW] = small(shadow);
+    parts[SOON_KEYS..SOON_COUNT].fill(small(0));
+    let value = tuple::from_slice(rt, &parts)?;
+    vm(rt).set_state(&SOON, value);
+    Ok(Gc::<tuple::Tuple>::exact(value))
+}
+
+/// True when the loop's dict holds none of the four method names: its keys are the ones
+/// [`cache_loop_state`] saw (the same keys version), or a lookup finds none of them.
+fn loop_unshadowed(rt: &mut Rt, event_loop: Value, parts: Gc<tuple::Tuple>) -> bool {
+    let shadow = tuple::item(parts, SOON_LOOP_SHADOW).as_int();
+    let keys = tuple::item(parts, SOON_KEYS).as_int();
+    if keys != 0
+        && let Ok(field) = u32::try_from(shadow)
+        && let Some(namespace) = Gc::<dict::Dict>::exact(instance::field(rt, event_loop, field))
+        && i64::from(namespace.keys_version.get()) == keys
+    {
+        return true;
+    }
+    methods_unshadowed(rt, event_loop, shadow)
+}
+
+/// `event_loop.<LOOP_STATE[which]>`: the loop dict's entry at the index cached for its keys
+/// version, else `getattr`.
+fn loop_state(
+    rt: &mut Rt,
+    event_loop: Value,
+    parts: Gc<tuple::Tuple>,
+    which: usize,
+) -> PyResult<(Value, bool)> {
+    let version = rt.type_of(event_loop).version.get();
+    let keys = tuple::item(parts, SOON_KEYS).as_int();
+    let code = tuple::item(parts, SOON_STATE_AT + which).as_int();
+    if keys > 0 {
+        // ([`soon_parts`] checked the loop's type version for this call.)
+        let found = match (u32::try_from(code), u32::try_from(-1 - code)) {
+            (Ok(index), _) => u32::try_from(keys)
+                .ok()
+                .and_then(|keys| attrs::dict_value(rt, event_loop, version, keys, index)),
+            (_, Ok(index)) => instance::inline_value(event_loop, index),
+            _ => None,
+        };
+        if let Some(value) = found {
+            return Ok((value, true));
+        }
+    }
+    let key = helper(rt, LOOP_STATE[which]);
+    attribute::getattr(rt, event_loop, key).map(|value| (value, false))
+}
+
+/// Caches where the attributes of [`LOOP_STATE`] are in [`SOON`] when each is an inline
+/// value or an entry of the loop's dict (no descriptor of its type in the way): the codes and
+/// the dict's keys version; otherwise records (`-1`) that they are not, which [`soon_parts`]
+/// forgets with the loop type version.
+fn cache_loop_state(rt: &mut Rt, event_loop: Value, parts: Gc<tuple::Tuple>) -> PyResult<()> {
+    let version = rt.type_of(event_loop).version.get();
+    let mut keys = Some(INLINE_ONLY);
+    let mut codes = [0_i64; LOOP_STATE.len()];
+    for (which, name) in LOOP_STATE.into_iter().enumerate() {
+        let key = helper(rt, name);
+        match attrs::probe_load(rt, event_loop, key)? {
+            attrs::LoadPlan::DictValue {
+                type_version,
+                keys_version,
+                index,
+            } if type_version == version
+                && keys.is_some_and(|seen| seen == INLINE_ONLY || seen == keys_version.into()) =>
+            {
+                keys = Some(i64::from(keys_version));
+                codes[which] = i64::from(index);
+            }
+            attrs::LoadPlan::InlineValue {
+                type_version,
+                index,
+            } if type_version == version => {
+                codes[which] = -1 - i64::from(index);
+            }
+            _ => {
+                keys = None;
+                break;
+            }
+        }
+    }
+    let mut values: [Value; SOON_COUNT] = core::array::from_fn(|index| tuple::item(parts, index));
+    values[SOON_KEYS] = small(keys.unwrap_or(-1));
+    for (which, code) in codes.into_iter().enumerate() {
+        values[SOON_STATE_AT + which] = small(code);
+    }
+    let value = tuple::from_slice(rt, &values)?;
+    vm(rt).set_state(&SOON, value);
+    Ok(())
+}
+
+/// `loop.call_soon(func[, arg], context=ctx)` as asyncio's own Python code does it, without
+/// running that code: when the loop's `call_soon`, `_check_closed`, `_call_soon` and
+/// `get_debug` are `BaseEventLoop`'s ([`soon_parts`]), its `events.Handle` is asyncio's with
+/// the class and metaclass versions seen then, the loop is open and not in debug mode, its
+/// `_ready` is an exact deque, `ctx` is a context and no trace or profile function or
+/// monitoring tool is active: the `Handle` with its seven members set as `Handle.__init__`
+/// sets them, appended to `loop._ready`. False (nothing done) otherwise: the caller calls
+/// `loop.call_soon`.
+fn call_soon_stock(
+    rt: &mut Rt,
+    event_loop: Value,
+    func: Value,
+    arg: Option<Value>,
+    ctx: Option<Value>,
+) -> PyResult<bool> {
+    let Some(context) = ctx.filter(|context| !context.is_none()) else {
+        return Ok(false);
+    };
+    if vm(rt).tracing_active() {
+        return Ok(false);
+    }
+    let Some(parts) = soon_parts(rt, event_loop)? else {
+        return Ok(false);
+    };
+    // `_check_closed`, then the debug tests of `call_soon` and `Handle.__init__`.
+    let mut cached = true;
+    for which in 0..2 {
+        let (value, hit) = loop_state(rt, event_loop, parts, which)?;
+        cached &= hit;
+        if value != Value::FALSE {
+            return Ok(false);
+        }
+    }
+    // `_call_soon`'s `events.Handle(callback, args, self, context)`.
+    let globals =
+        Gc::<dict::Dict>::exact(tuple::item(parts, SOON_GLOBALS)).expect("module globals");
+    let events_key = name_str(rt, N_EVENTS);
+    let events = tuple::item(parts, SOON_EVENTS);
+    if dict::get_str(globals, events_key) != Some(events) {
+        return Ok(false);
+    }
+    // `events.Handle`: the module's dict is `Handle.__init__`'s globals.
+    let handle_key = name_str(rt, N_HANDLE);
+    let handle = tuple::item(parts, SOON_HANDLE);
+    let events_globals = Gc::<dict::Dict>::exact(tuple::item(parts, SOON_EVENTS_GLOBALS));
+    if events_globals.and_then(|globals| dict::get_str(globals, handle_key)) != Some(handle) {
+        return Ok(false);
+    }
+    let class = Gc::<Type>::downcast(handle).expect("a class");
+    if small(i64::from(class.version.get())) != tuple::item(parts, SOON_HANDLE_VERSION)
+        || small(i64::from(class.ty().version.get()))
+            != tuple::item(parts, SOON_HANDLE_META_VERSION)
+    {
+        return Ok(false);
+    }
+    let (ready, hit) = loop_state(rt, event_loop, parts, 2)?;
+    if !(cached && hit) && tuple::item(parts, SOON_KEYS).as_int() >= 0 {
+        cache_loop_state(rt, event_loop, parts)?;
+    }
+    if !vm(rt).is_registered_exact(ready, &super::collections::DEQUE) {
+        return Ok(false);
+    }
+    let args = match arg {
+        Some(value) => tuple::from_slice(rt, &[value])?,
+        None => tuple::from_slice(rt, &[])?,
+    };
+    let instance = typeops::allocate_instance(rt, class, &[], Value::NONE)?;
+    let values = [
+        context,
+        event_loop,
+        func,
+        args,
+        Value::FALSE,
+        Value::NONE,
+        Value::NONE,
+    ];
+    for (offset, value) in values.into_iter().enumerate() {
+        let field = tuple::item(parts, SOON_FIELDS + offset).as_int();
+        instance::set_field(rt, instance, u32::try_from(field).expect("a field"), value);
+    }
+    super::collections::deque_append(rt, ready, instance)?;
+    Ok(true)
+}
+
 /// `loop.call_soon(func[, arg][, context=ctx])`.
 fn call_soon(
     rt: &mut Rt,
@@ -578,6 +1023,9 @@ fn call_soon(
     arg: Option<Value>,
     ctx: Option<Value>,
 ) -> PyResult<()> {
+    if call_soon_stock(rt, event_loop, func, arg, ctx)? {
+        return Ok(());
+    }
     let kwnames = if ctx.is_some() {
         helper(rt, H_CONTEXT_KWNAMES)
     } else {
