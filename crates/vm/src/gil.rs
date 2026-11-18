@@ -564,8 +564,14 @@ impl Gil {
         if guard.holder != me {
             guard.holder = me;
             guard.switches += 1;
+            // `switched` has one kind of waiter: a forced `release` by the previous holder,
+            // waiting under this mutex while `waiting > 0 && holder == its state && !locked`.
+            // A take by that same state cannot happen while it waits (its thread is the one
+            // blocked in `release`), so its condition changes only here, where the holder
+            // changes, or in the finalizing exit above, which notifies itself. A take that
+            // keeps the holder has no one to wake, and skips the futex wake.
+            self.switched.notify_all();
         }
-        self.switched.notify_all();
         true
     }
 
@@ -581,7 +587,13 @@ impl Gil {
         let me = state.addr();
         let mut guard = self.lock();
         guard.locked = false;
-        self.released.notify_one();
+        // Every thread that waits on `released` counted itself in `waiting` in the same
+        // critical section where it saw `locked`, before waiting, and uncounts itself only
+        // under this mutex after its wait: with `waiting == 0` here, no thread waits or is
+        // about to, so no wakeup is lost by skipping the notify (a futex wake syscall).
+        if guard.waiting > 0 {
+            self.released.notify_one();
+        }
         if forced {
             while guard.waiting > 0 && guard.holder == me && !guard.locked {
                 guard = self
