@@ -1033,7 +1033,7 @@ impl Recorder {
                 return Err(moved);
             }
             let consumer = decode(self.code, record.resume).ok_or(moved)?;
-            if !matches!(consumer.op, Op::ITER_NEXT | Op::SEND) {
+            if !matches!(consumer.op, Op::ITER_NEXT | Op::SEND | Op::CALL) {
                 return Err(moved);
             }
             // The generator object and its ref: the exit's restore wrote the loop frame's
@@ -1488,7 +1488,7 @@ impl Recorder {
             && self.frames.iter().all(|frame| frame.generator.is_some())
             && self
                 .insn
-                .is_some_and(|insn| matches!(insn.op, Op::ITER_NEXT | Op::SEND))
+                .is_some_and(|insn| matches!(insn.op, Op::ITER_NEXT | Op::SEND | Op::CALL))
     }
 
     /// Records that the generator `g` was made by the instruction being recorded with the
@@ -1713,6 +1713,10 @@ impl Recorder {
         }
         let resumer =
             decode(frame.caller_code, frame.ret_pc).ok_or(Abort("undecodable instruction"))?;
+        // `next(g)` raises `StopIteration` at the call when its generator returns.
+        if resumer.op == Op::CALL {
+            return Err(Abort("generator returned to next()"));
+        }
         let value = if insn.op == Op::RETURN {
             let value = self.get_val(insn.a)?;
             self.boxed(value)?

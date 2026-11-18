@@ -29,7 +29,7 @@ use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, Name, Rt, Slot, Type, TypeFlags, list, mro, set};
 use vm::function::{Function, NO_FAST_ARITY};
-use vm::generator::AnyGen;
+use vm::generator::{AnyGen, GenKind};
 use vm::module::{self, Module};
 
 use super::access::{
@@ -101,6 +101,20 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             if iter::next_leaf(rec, insn, iterator)? {
                 return Ok(());
             }
+        }
+        // `next(g)` of a suspended exact generator: the interpreter's `CALL_NATIVE` resumes it
+        // in the driver (`generator::resume_from_call`), so its body is inlined as for
+        // `ITER_NEXT_GEN`; its `YIELD` writes A and control goes on after the call.
+        if insn.form == Op::CALL_NATIVE
+            && let Some(object) = iter::inlinable_generator(rec, iterator)
+            && object.kind() == GenKind::Generator
+            && let Some(g) = heap_ref(rec, insn.b)?
+        {
+            let callee_ref = value_ref(rec, callee_slot)?;
+            guard_identity(rec, callee_ref, callee)?;
+            let (code, pc) = (object.func().code(), object.pc());
+            access::gen_frame_guards(rec, g, code, pc, object.state())?;
+            return rec.push_gen_frame(g, iterator);
         }
     }
     if Gc::<Function>::exact(callee).is_some() {

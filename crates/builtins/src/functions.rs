@@ -1101,7 +1101,8 @@ static FUNCTIONS: &[MethodDef] = &[
             max: 2,
             f: next,
         },
-    ),
+    )
+    .as_intrinsic(Intrinsic::Next),
     MethodDef::method(
         "format",
         NativeFn::Positional {

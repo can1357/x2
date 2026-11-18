@@ -3404,6 +3404,7 @@ unsafe fn return_continuation(base: *mut Value) -> Option<(Gc<Code>, u32)> {
         && info.flags()
             & (vm::frame::INFO_NATIVE_RESUMER
                 | vm::generator::INFO_ITER_RESUMER
+                | vm::generator::INFO_CALL_RESUMER
                 | vm::generator::INFO_FEED_RESUMER)
             == 0;
     if !(plain || sent) || caller_base.is_null() {

@@ -562,6 +562,8 @@ pub enum Intrinsic {
     Len,
     /// `ord(c)`.
     Ord,
+    /// `next(it)`: an exact generator is resumed in the caller's driver.
+    Next,
 }
 
 impl MethodDef {

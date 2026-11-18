@@ -197,7 +197,7 @@ pub(super) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 /// The generator `value` when the instruction being recorded may inline its body: an exact
 /// generator, suspended or created and not started, without a `gi_frame` object, and room
 /// for a generator frame.
-fn inlinable_generator(rec: &Recorder, value: Value) -> Option<AnyGen> {
+pub(super) fn inlinable_generator(rec: &Recorder, value: Value) -> Option<AnyGen> {
     let room = rec.can_push_gen();
     AnyGen::downcast(value).filter(|object| {
         room && matches!(object.kind(), GenKind::Generator | GenKind::Coroutine)

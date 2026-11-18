@@ -1229,9 +1229,35 @@ pub unsafe fn resume_from_iter<O: Operands>(
 /// body, a return falls through (see [`resume_from_iter`]).
 pub const INFO_ITER_RESUMER: u16 = 2;
 
-/// `FrameInfo` flag next to [`INFO_ITER_RESUMER`] and [`INFO_ASEND_RESUMER`]: the resuming
-/// `ITER_NEXT_GEN` or `SEND` has a `WIDE` prefix, so its first word is three words before the
-/// return PC (two without).
+/// Resumes a generator from a `CALL_NATIVE` of the builtin `next` with one argument.
+///
+/// Pushes its `GEN` frame above the running frame with [`INFO_CALL_RESUMER`] and continues
+/// there: a yield writes the item to `R[ret_dst]` (the call's A) and continues after the
+/// call, as a `SEND`'s yield does; a return raises `StopIteration` (its value as the
+/// argument unless it is `None`, CPython's `gen_send_ex2`) at the call. The call has fetched
+/// its X word; the generator is `Created` or `Suspended`.
+///
+/// # Safety
+/// `st` is a running handler's state.
+#[inline(always)]
+pub unsafe fn resume_from_call<O: Operands>(
+    st: &mut St,
+    o: O,
+    object: AnyGen,
+    ret_dst: usize,
+) -> Ctl {
+    let flags = INFO_CALL_RESUMER | if O::WIDE { INFO_ITER_WIDE } else { 0 };
+    // SAFETY: caller contract.
+    unsafe { resume_in_driver(st, o, object, Value::NONE, ret_dst, flags) }
+}
+
+/// `FrameInfo` flag of a `GEN` frame resumed by `next(g)` ([`resume_from_call`]): a yield
+/// falls through after the call, a return raises `StopIteration` there.
+pub const INFO_CALL_RESUMER: u16 = 32;
+
+/// `FrameInfo` flag next to [`INFO_ITER_RESUMER`], [`INFO_ASEND_RESUMER`] and
+/// [`INFO_CALL_RESUMER`]: the resuming `ITER_NEXT_GEN`, `SEND` or `CALL_NATIVE` has a `WIDE`
+/// prefix, so its first word is three words before the return PC (two without).
 pub const INFO_ITER_WIDE: u16 = 8;
 
 /// `FrameInfo` flag of an async generator's `GEN` frame resumed by `SEND` for an
@@ -1758,6 +1784,9 @@ unsafe fn deliver(st: &mut St, object: AnyGen, value: Value, completion: Complet
         if info.flags() & frame::INFO_NATIVE_RESUMER != 0 {
             return Ctl::Exit(value.to_bits());
         }
+        if matches!(completion, Completion::Returned) && info.flags() & INFO_CALL_RESUMER != 0 {
+            return deliver_call_return(st, value, info);
+        }
         let resume = FrameRet::from_value(frame::header(st.base, RET_SLOT)).pc();
         let caller = CallerBase::from_value(frame::header(st.base, CALLER_BASE_SLOT)).base();
         st.base = caller;
@@ -1799,6 +1828,37 @@ unsafe fn deliver(st: &mut St, object: AnyGen, value: Value, completion: Complet
         };
     }
     Ctl::Next
+}
+
+/// [`deliver`] of a return to an [`INFO_CALL_RESUMER`] frame's `next(g)`: the call raises
+/// `StopIteration` (with `value` as its argument unless it is `None`), published at the call.
+/// The frame's depth is already uncounted. Only reached from the generic `RETURN` path.
+///
+/// # Safety
+/// `st` is a running handler's state in such a `GEN` frame, whose `FrameInfo` is `info`.
+#[cold]
+#[inline(never)]
+unsafe fn deliver_call_return(st: &mut St, value: Value, info: FrameInfo) -> Ctl {
+    // SAFETY: caller contract: the header is intact; the caller is a live frame whose call
+    // (core word, X word, after a `WIDE` prefix when the flag says so) ends just before the
+    // return PC.
+    unsafe {
+        let resume = FrameRet::from_value(frame::header(st.base, RET_SLOT)).pc();
+        let caller = CallerBase::from_value(frame::header(st.base, CALLER_BASE_SLOT)).base();
+        let start = resume.sub(if info.flags() & INFO_ITER_WIDE != 0 { 3 } else { 2 });
+        st.base = caller;
+        st.kbase = frame_function(caller.offset(FUNC_SLOT).read()).kbase();
+        (*st.th).pc = start;
+        (*st.th).base = caller;
+        let vm = VmThread::from_thread(st.th);
+        let argument = if value.is_none() {
+            ErrArg::Empty
+        } else {
+            ErrArg::Value(value)
+        };
+        let _ = vm.rt.raise(Exc::StopIteration, argument);
+    }
+    Ctl::Raise
 }
 
 /// Classifies the exit word of [`resume_native`].

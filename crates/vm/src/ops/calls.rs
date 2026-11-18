@@ -28,6 +28,7 @@ use crate::cell;
 use crate::code::{self, CallCache, Code, call_site, global_site, running_code};
 use crate::frame;
 use crate::function::{self, Function, FunctionField, NO_FAST_ARITY, frame_function};
+use crate::generator::{self, AnyGen, GenKind, GenState};
 use crate::operand::Operands;
 use crate::quicken;
 use crate::slow::{branch, generic, recursion_error, slow};
@@ -218,7 +219,11 @@ const CLASS_ALLOCATE_ONLY: u32 = 3;
 const NATIVE_LEN: u32 = 4;
 /// A one-argument call of the builtin `ord` ([`Intrinsic::Ord`]): a `NATIVE_FUNCTION` plan
 /// whose fast variant answers an exact one-character str inline.
-const NATIVE_ORD: u32 = 5;
+pub const NATIVE_ORD: u32 = 5;
+/// A one-argument call of the builtin `next` ([`Intrinsic::Next`]): a `NATIVE_FUNCTION` plan
+/// whose hit on an exact generator that is not running resumes it in this driver
+/// ([`generator::resume_from_call`]), as `ITER_NEXT_GEN` does.
+const NATIVE_NEXT: u32 = 6;
 
 // The `aux` word of the Python forms (`CALL_PY_EXACT`, `CALL_METHOD_PY_EXACT`): the window in
 // the low byte, the callee's shape in two flags, the number of trailing defaults to fill
@@ -477,6 +482,7 @@ fn plan_plain(rt: &Rt, callee: Value, nargs: usize) -> Option<Plan> {
             Some(NativeEntry::Bound { def, .. }) if nargs == 1 => match def.intrinsic {
                 Some(Intrinsic::Len) => NATIVE_LEN,
                 Some(Intrinsic::Ord) => NATIVE_ORD,
+                Some(Intrinsic::Next) => NATIVE_NEXT,
                 None => NATIVE_FUNCTION,
             },
             _ => NATIVE_FUNCTION,
@@ -1018,21 +1024,41 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         unsafe { st.w(o.a(), value) };
         return Ctl::Next;
     }
+    // `next(g)` of an exact generator that can be resumed: its frame runs in this driver, a
+    // yield writes A and falls through, a return raises `StopIteration` at this call. A
+    // running generator takes the native body (`ValueError`), a finished one raises there.
+    // Under tracing or monitoring the native body runs, so `c_call`/`c_return` pair up.
+    if cache.aux == NATIVE_NEXT
+        && callee == cache.cached
+        && cache.version != quicken::POISON
+        // SAFETY: `st.th` is the running thread; only a plain field is read.
+        && !unsafe { VmThread::from_thread(st.th) }.tracing_active()
+        // SAFETY: B is the verified first argument of the one-argument window.
+        && let Some(object) = AnyGen::downcast(unsafe { st.r(o.b()) })
+        && object.kind() == GenKind::Generator
+        && matches!(object.state(), GenState::Created | GenState::Suspended)
+    {
+        // SAFETY: the X word was fetched; the state allows a resume with `None`.
+        return unsafe { generator::resume_from_call(st, o, object, o.a()) };
+    }
     generic!(st, o);
     if callee == cache.cached {
         // A builtin function is checked first: its plan needs no class downcast.
-        let (valid, class) =
-            if cache.aux == NATIVE_FUNCTION || cache.aux == NATIVE_LEN || cache.aux == NATIVE_ORD {
-                (cache.version != quicken::POISON, None)
-            } else {
-                // A class plan caches a class; the downcast only re-proves it, so no panic path.
-                let class = Gc::<Type>::downcast(callee);
-                let valid = class.is_some_and(|class| {
-                    class.ty().version.get() == cache.version
-                        && class.version.get() == cache.class_version
-                });
-                (valid, class)
-            };
+        let (valid, class) = if cache.aux == NATIVE_FUNCTION
+            || cache.aux == NATIVE_LEN
+            || cache.aux == NATIVE_ORD
+            || cache.aux == NATIVE_NEXT
+        {
+            (cache.version != quicken::POISON, None)
+        } else {
+            // A class plan caches a class; the downcast only re-proves it, so no panic path.
+            let class = Gc::<Type>::downcast(callee);
+            let valid = class.is_some_and(|class| {
+                class.ty().version.get() == cache.version
+                    && class.version.get() == cache.class_version
+            });
+            (valid, class)
+        };
         if valid {
             if let Some(class) = class
                 && (cache.aux == CLASS_PY_INIT || cache.aux == CLASS_ALLOCATE_ONLY)
