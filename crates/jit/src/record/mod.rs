@@ -313,8 +313,12 @@ pub const CALLG_WEIGHT: u64 = 4;
 pub const MAX_INLINE_DEPTH: usize = 8;
 
 /// Most frames of one function active at once on the inline stack, the loop frame included
-/// (LuaJIT's `recunroll`): deeper recursion ends the recording.
-pub const MAX_RECURSION: usize = 2;
+/// (LuaJIT's `recunroll`, which is 2): deeper recursion ends the recording.
+///
+/// With 3, a trace covers the two bottom levels of a tree recursion without a frame (ADR
+/// 0162): on x86-64, `fib` 3108 M to 1964 M instructions and `binary_trees` 2003 M to 1569 M
+/// against 2; 4 gains less than it costs in code (the paths double with each level).
+pub const MAX_RECURSION: usize = 3;
 
 /// Most bytecode instructions the interpreter may run nested inside one recorded instruction.
 ///
@@ -325,10 +329,11 @@ pub const NESTED_MAX: u32 = 50_000;
 
 /// The inline-stack depth of an entry trace's own function at which a self call closes the trace.
 ///
-/// The root frame counts, so 2 means the second self call: a pass inlines one level below the
+/// The root frame counts, so 3 means the third self call: a pass inlines two levels below the
 /// root and closes with an up-recursion link. With 1, the root's base-case exit is taken before
-/// the return continuations have traces, which leaves every call to the interpreter.
-pub const UPREC_DEPTH: usize = 2;
+/// the return continuations have traces, which leaves every call to the interpreter. A self
+/// call below this depth is inlined in every kind of trace ([`MAX_RECURSION`]).
+pub const UPREC_DEPTH: usize = 3;
 
 /// Where the result of a frame pushed above the current frame's top goes
 /// ([`Recorder::push_above_frame`], the interpreter's `frame::AfterCall`).
@@ -2064,8 +2069,10 @@ impl Recorder {
         // A call not inlined (too deep, recursion) links to the callee's entry trace when it
         // has one (jit.md §14.1); any other deep call is not recorded.
         let refused = too_deep || (active >= MAX_RECURSION && !uprec);
-        // A recursive call (its function already runs in the recording) links to the callee's
-        // live entry trace rather than unrolling the recursion; so does a refused one.
+        // A recursive call at the unroll depth (its function already runs `UPREC_DEPTH` times
+        // in the recording) links to the callee's live entry trace; so does a refused one.
+        // Below that depth it is inlined, in side and continuation traces as in the entry
+        // trace: the base cases of a tree recursion then run without frames or links.
         // (A class call's `__init__` frame links too: the tail builds it as the interpreter
         // does, and its return links back through the `CONT_INIT` continuation.)
         // So does a callee with a loop of its own: inlining it would end at its loop (a
@@ -2085,7 +2092,7 @@ impl Recorder {
             // A link's tail writes plain frame markers, not a `CONT_CONTEXT` frame.
             return Err(Abort("call link in a context frame"));
         }
-        let link_call = if refused || active > 0 || has_loops {
+        let link_call = if refused || active >= UPREC_DEPTH || has_loops {
             self.entry_trace(callee.code())
         } else {
             None
@@ -2689,6 +2696,11 @@ impl Recorder {
         // An armed stitch anchor (no trace yet) is recorded through: its saved instruction.
         let anchor = is_anchor(st.ins.op_byte()) && !self.armed(vm, offset);
         let backward = self.last.is_some_and(|last| offset <= last);
+        // So is the anchor of a stitch trace in straight-line code (the continuation of a call
+        // or of a return): the recording goes on to its frame's `RETURN`, its next call or a
+        // loop header instead of ending with a link there, which would write every live value
+        // back for the continuation to load and guard again.
+        let anchor = anchor && (backward || !self.continuation(vm, offset));
         // A root loop recording unrolls an inner loop whose trace runs only a few iterations
         // per entry, recording through its anchor (one trace for the loop nest).
         let short_inner = anchor
@@ -3725,6 +3737,19 @@ impl Recorder {
                 .and_then(|id| engine.trace(id));
             traced.is_none() && engine.saved_byte(self.code.at(offset)).is_some()
         })
+    }
+
+    /// True when the anchor at word offset `offset` of the current frame's code, no loop
+    /// header, holds a stitch trace: the continuation of a call or a return.
+    fn continuation(&self, vm: &VmThread, offset: u32) -> bool {
+        !self.code.loops().contains(&offset)
+            // SAFETY: the recording's thread has its engine registered for the recording's life.
+            && unsafe { Engine::of(vm) }.is_some_and(|engine| {
+                engine
+                    .trace_at(self.code, offset)
+                    .and_then(|id| engine.trace(id))
+                    .is_some_and(|trace| trace.kind == AnchorKind::Stitch)
+            })
     }
 
     /// Records that the instruction being recorded left the fresh object `value`

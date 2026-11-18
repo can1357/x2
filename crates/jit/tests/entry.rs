@@ -1771,10 +1771,9 @@ fn retired_links() {
     }
 }
 
-/// A prime sieve of chained async generators, driven without an event loop: the loop trace of
-/// `sift` leaves inside the inlined generator bodies at most passes, where nothing can grow,
-/// and is retired for it while a stitch trace of `sift` still links into its machine code.
-const DEAD_END_LINKS: &str = "\
+/// A prime sieve of chained async generators, driven without an event loop: a stitch trace of
+/// `sift` links into the loop trace of `sift`, which is retired while that link exists.
+const SIEVE_LINKS: &str = "\
 async def generate():
     i = 2
     while True:
@@ -1806,28 +1805,31 @@ def run(n):
 ";
 
 #[test]
-fn links_into_a_dead_end_root_are_cut() {
-    deep(dead_end_links);
+fn links_into_a_retired_loop_root_are_moved_or_cut() {
+    deep(retired_loop_links);
 }
 
-/// The body of [`links_into_a_dead_end_root_are_cut`]: the retired loop trace's entry is cut,
-/// so the stitch trace that links into it leaves there instead of running the tree to its
-/// dead exits at every pass (1,189 M instructions against 611 M for `run(1000)` on x86-64);
-/// the sums are CPython 3.15's.
-fn dead_end_links() {
+/// The body of [`links_into_a_retired_loop_root_are_moved_or_cut`]: once the loop trace is
+/// retired, the stitch trace that links into it continues in the loop's next root (the retired
+/// entry becomes a jump to it) or, for a root retired for dead-end exits, leaves at the cut
+/// entry, instead of running the retired tree at every pass. Which retirement rule fires
+/// depends on what the recorder inlines of the generator bodies, so the test asks for either
+/// outcome; the sums are CPython 3.15's.
+fn retired_loop_links() {
     for driver in [Driver::Threaded, Driver::Match] {
         let mut fixture = Fixture::with_builtins(
             VmConfig {
-                hot_func: 4,
+                hot_func: 16,
+                jit_hotloop: 16,
                 ..recording_config(driver)
             },
-            DEAD_END_LINKS,
+            SIEVE_LINKS,
         );
         assert_eq!(fixture.call("run", 200), 111_587, "run(200) on {driver:?}");
         let stats = fixture.engine().stats();
         assert!(
-            stats.retired > 0 && stats.links_cut > 0,
-            "a dead-end root's links were cut on {driver:?}: {stats:?}"
+            stats.retired > 0 && stats.links_moved + stats.links_cut > 0,
+            "a retired loop root's links were moved or cut on {driver:?}: {stats:?}"
         );
         assert_eq!(fixture.call("run", 100), 24_133, "run(100) on {driver:?}");
         fixture.engine().flush(&mut fixture.vm);
@@ -1837,4 +1839,116 @@ fn dead_end_links() {
             "run(200) after a flush on {driver:?}"
         );
     }
+}
+
+/// A walk over binary trees whose method calls itself for both children and then two small
+/// methods: recursion that side and continuation traces unroll, with continuation anchors in
+/// the method's straight-line code. `CAL` names the method for the test.
+const RECURSION_SHAPES: &str = "\
+class Node:
+    def __init__(self, value, left, right):
+        self.value = value
+        self.left = left
+        self.right = right
+        self.hash = None
+
+    def cal_hash(self):
+        if self.hash == None:
+            if self.value != None:
+                self.hash = self.value
+            elif self.left and self.right:
+                self.left.cal_hash()
+                self.right.cal_hash()
+                self.hash = self.left.get_hash() + self.right.get_hash()
+
+    def get_hash(self):
+        if self.hash == None:
+            return -1
+        else:
+            return self.hash
+
+
+CAL = Node.cal_hash
+
+
+def make(d):
+    if d > 0:
+        d -= 1
+        return Node(None, make(d), make(d))
+    return Node(1, None, None)
+
+
+def run(n):
+    total = 0
+    for d in range(4, n + 1, 2):
+        for _ in range(2 ** (n + 4 - d)):
+            tree = make(d)
+            tree.cal_hash()
+            total += tree.get_hash()
+    return total
+";
+
+#[test]
+fn recursion_unrolls_in_side_traces_and_through_continuations() {
+    deep(recursion_shapes);
+}
+
+/// The body of [`recursion_unrolls_in_side_traces_and_through_continuations`] (ADR 0162): a
+/// continuation trace of the method inlines a recursive call of it (a root stitch trace, which
+/// starts without frames, has a guard inside a frame of the method), and a trace recorded
+/// after a stitch trace was anchored in the method's straight-line code runs through that
+/// anchor (snapshots of its root frame on both sides of it); the sums are CPython 3.15's.
+fn recursion_shapes() {
+    let mut fixture = Fixture::with_builtins(
+        VmConfig {
+            hot_func: 4,
+            ..recording_config(Driver::Threaded)
+        },
+        RECURSION_SHAPES,
+    );
+    assert_eq!(fixture.call("run", 8), 12_288);
+    assert_eq!(fixture.call("run", 10), 65_536);
+    let method = fixture.global("CAL");
+    let code = Gc::<Function>::exact(method).expect("a function").code();
+    let engine = fixture.engine();
+    let installed = u32::try_from(engine.stats().installed).expect("trace count");
+    // Trace ids count installs from 1 (aborted installs may skip a few).
+    let traces: Vec<_> = (1..=installed + 64)
+        .filter_map(|id| engine.trace(id))
+        .filter(|trace| trace.code == code)
+        .collect();
+    let stitches: Vec<_> = traces
+        .iter()
+        .filter(|trace| trace.parent.is_none() && trace.kind == AnchorKind::Stitch)
+        .collect();
+    // (A call link's tail snapshot holds the callee's frame too: only guards inside count.)
+    let unrolled = stitches.iter().any(|trace| {
+        trace.snapshots.iter().enumerate().any(|(exit, snapshot)| {
+            trace.tail.get() != u32::try_from(exit).ok()
+                && snapshot
+                    .frames
+                    .iter()
+                    .any(|frame| frame.function == method)
+        })
+    });
+    assert!(unrolled, "a continuation trace inlines the recursion");
+    // A stitch trace still anchored was anchored when every later trace was recorded.
+    let through = stitches
+        .iter()
+        .filter(|stitch| engine.trace_at(code, stitch.anchor) == Some(stitch.id))
+        .any(|stitch| {
+            traces.iter().any(|trace| {
+                let root = |pc: &dyn Fn(u32) -> bool| {
+                    trace
+                        .snapshots
+                        .iter()
+                        .any(|snapshot| snapshot.frames.is_empty() && pc(snapshot.pc))
+                };
+                trace.id > stitch.id
+                    && trace.tail_code.get().is_none()
+                    && root(&|pc| pc < stitch.anchor)
+                    && root(&|pc| pc > stitch.anchor)
+            })
+        });
+    assert!(through, "a trace runs through a continuation anchor");
 }

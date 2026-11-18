@@ -1003,8 +1003,9 @@ fn entry_traces(traces: &[Finished]) -> Vec<&Finished> {
         .collect()
 }
 
-/// A recursive function's entry trace inlines its own call once and links back to its own
-/// entry from the second (up-recursion): the last snapshot is at word 1 of a new frame.
+/// A recursive function's entry trace inlines its own call below the unroll depth and links
+/// back to its own entry at it (up-recursion): the last snapshot is at word 1 of a new frame,
+/// `UPREC_DEPTH` frames above the root.
 #[test]
 fn a_recursive_function_records_an_up_recursion_link() {
     let mut fixture = Fixture::with(entry_config());
@@ -1018,7 +1019,12 @@ fn a_recursive_function_records_an_up_recursion_link() {
     check_ir(&uprec.ir);
     let last = uprec.ir.snaps().last().expect("a final snapshot");
     assert_eq!(last.pc, 1, "the final snapshot is at the callee's word 1");
-    assert!(last.depth >= 1, "{}", dump::dump(&uprec.ir));
+    assert_eq!(
+        usize::from(last.depth),
+        jit::record::UPREC_DEPTH,
+        "{}",
+        dump::dump(&uprec.ir)
+    );
     assert!(uprec.max_frames >= 1);
     assert_eq!(fixture.call("fib", &[int(10)]), int(55));
 }

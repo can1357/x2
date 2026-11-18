@@ -979,7 +979,11 @@ exit numbers. It has no loop range, no `LOOP` and no loop optimisation. A `RETUR
 snapshot at the `RETURN`, which the interpreter then runs). It records through loops
 that have no trace, back edges included (at most `LOOP_UNROLL` = 15 back edges per loop header, then
 `loop unroll limit`), and closes at the first compiled one (an anchor byte, normally the loop it
-left; LuaJIT `rec_loop_interp`) or at its start pc again: the final snapshot
+left; LuaJIT `rec_loop_interp`) or at its start pc again. The anchor of a stitch trace outside
+loop headers (the continuation of a call or a return, reached by falling into it) closes no
+recording: side, entry and stitch recordings run through it to their frame's `RETURN`, next
+call or loop header, instead of writing every live value back for the continuation to load
+and guard again (`Recorder::continuation`, ADR 0162). At a closing anchor the final snapshot
 is the state before that instruction, and the trace ends through it. A side recording whose
 first instruction is an anchor aborts (`side trace starts at a compiled loop`). For both kinds
 of recording, `before` never records an anchor byte: a root's own header closes it, and any
@@ -1595,7 +1599,7 @@ exit grows a side trace for the other shape, as loop exits do.
 |---|---|---|
 | `Return` (LuaJIT `LJ_TRLINK_RETURN`) | `RETURN` of the root frame | final snapshot at the `RETURN`; tail exit: the interpreter returns (a fast exit block) |
 | `Trace(id)` (`LJ_TRLINK_ROOT`) | the recording reaches a loop header (depth 0) | the loop's trace exists: write back, jump to its entry (`Input::link`); else tail exit at the header (the loop gets its own root trace later) |
-| `UpRec` (`LJ_TRLINK_UPREC`) | a self-recursive call reaches the recorded function's entry at depth `recunroll` (2) | write back the final snapshot *with its frames* (headers as `exit::restore` writes them), `th.depth += frames`, high-water, then `BASE := innermost frame's BASE`, `ENTER`'s work for that frame (stack check and recursion limit as guards on the final snapshot), jump to the trace's own entry |
+| `UpRec` (`LJ_TRLINK_UPREC`) | a self-recursive call reaches the recorded function's entry at depth `UPREC_DEPTH` (3; LuaJIT's `recunroll` is 2) | write back the final snapshot *with its frames* (headers as `exit::restore` writes them), `th.depth += frames`, high-water, then `BASE := innermost frame's BASE`, `ENTER`'s work for that frame (stack check and recursion limit as guards on the final snapshot), jump to the trace's own entry |
 | `TailRec` (`LJ_TRLINK_TAILREC`) | a self tail call (frame replaced) | as `UpRec` without a new frame |
 | `DownRec` (`LJ_TRLINK_DOWNREC`) | a `RETURN` below the root frame into the same function's continuation | phase 2 (needs the caller frame's shape as a guard) |
 
@@ -1614,8 +1618,11 @@ link restore relative to the current BASE: the outer recursion levels are alread
 
 An entry recording skips word 0, both the root frame's and every inlined callee's `ENTER` or
 `JENTER` (the latter's locals become `UNBOUND` in the slot map). Its snapshot 0 is at word 1.
-A self call that would make a third active frame of the function closes it with `UpRec`
-(`MAX_RECURSION` = 2, LuaJIT `recunroll`); deeper recursion of other functions falls back to an
+A self call that would make a fourth active frame of the function closes it with `UpRec`
+(`MAX_RECURSION` = `UPREC_DEPTH` = 3; LuaJIT's `recunroll` is 2; ADR 0162). Below that depth a
+self call is inlined in every kind of trace, so a side or continuation trace of a tree
+recursion covers its two bottom levels without frames; at that depth it links into the
+function's entry trace (`Link::Call`, §14.1). Deeper recursion of other functions falls back to an
 opaque call.
 
 **Engine.** Entry trips start recordings (`TraceStart { kind: Entry, anchor: 0, pc: word 0 }`);
@@ -1745,9 +1752,10 @@ checks the side trace's floor. Test `entry.rs` `side_traces_of_linked_targets_ch
   interpreter;
 - deep non-tail recursion returning through many traces;
 - a callee whose entry trace is retired or flushed while callers link to it;
-- a retired entry trace whose callers' links move to its re-recording, and a loop trace
-  retired for dead-end exits whose stitch trace's link is cut (`entry.rs`
-  `links_into_a_retired_root_move_to_its_successor`, `links_into_a_dead_end_root_are_cut`);
+- a retired entry trace whose callers' links move to its re-recording, and a retired loop
+  trace whose stitch trace's link moves to the loop's next root or is cut (`entry.rs`
+  `links_into_a_retired_root_move_to_its_successor`,
+  `links_into_a_retired_loop_root_are_moved_or_cut`);
 - `--jit-stress`.
 
 ### 14.2 Nested loops (LuaJIT `LJ_TRLINK_ROOT`)
