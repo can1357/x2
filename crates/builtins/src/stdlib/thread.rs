@@ -737,18 +737,17 @@ fn set_name(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
             ),
         ));
     };
-    let mut text = name.to_string();
-    // CPython hands the encoded bytes to pthread as a C string: it ends at the first NUL.
-    if let Some(nul) = text.find('\0') {
-        text.truncate(nul);
-    }
+    // CPython encodes to the filesystem encoding (UTF-8 here) with "replace", cuts the bytes
+    // at the platform limit even inside a character, and hands them to pthread as a C string,
+    // which ends at the first NUL.
+    let errors = intern::intern_static(rt, "replace")?;
+    let mut encoded = string::encode(rt, name, Value::MISSING, errors)?;
     let limit = if cfg!(target_os = "macos") { 63 } else { 15 };
-    let mut length = text.len().min(limit);
-    while !text.is_char_boundary(length) {
-        length -= 1;
+    encoded.truncate(limit);
+    if let Some(nul) = encoded.iter().position(|&byte| byte == 0) {
+        encoded.truncate(nul);
     }
-    text.truncate(length);
-    let c_name = CString::new(text).expect("the name ends before its first NUL");
+    let c_name = CString::new(encoded).expect("the name ends before its first NUL");
     // SAFETY: the CString is valid throughout the pthread name update.
     #[cfg(target_os = "macos")]
     let result = unsafe { pthread_setname_np(c_name.as_ptr()) };
@@ -776,8 +775,10 @@ fn get_name(rt: &mut Rt, _: Value) -> PyResult<Value> {
         ));
     }
     // SAFETY: pthread_getname_np writes a terminated string on success.
-    let text = unsafe { CStr::from_ptr(name.as_ptr().cast()) }.to_string_lossy();
-    string::from_str(rt, &text)
+    let raw = unsafe { CStr::from_ptr(name.as_ptr().cast()) }.to_bytes();
+    // `PyUnicode_DecodeFSDefault`: UTF-8 with "surrogateescape".
+    let errors = intern::intern_static(rt, "surrogateescape")?;
+    objects::bytes::decode(rt, raw, Value::MISSING, errors)
 }
 
 fn interrupt_main(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

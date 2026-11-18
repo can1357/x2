@@ -34,12 +34,14 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use abi::{FUNC_SLOT, Thread, Value};
+use objects::set::{self, FrozenSet};
 use objects::string::{self, Str};
 use objects::{
-    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, call, dict, instance, int,
-    intern, number, typeops,
+    Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Type, TypeFlags, attribute, call, dict,
+    instance, int, intern, number, typeops,
 };
 use vm::function::Function;
+use vm::module as pymodule;
 use vm::threads::Threads;
 use vm::{StateKey, TypeKey, VmThread, frame};
 
@@ -83,6 +85,8 @@ static OWNER: AtomicPtr<Thread> = AtomicPtr::new(ptr::null_mut());
 static OWNER_ID: AtomicU64 = AtomicU64::new(0);
 /// The owner interpreter's thread registry, walked for `all_threads` dumps (null: none).
 static OWNER_THREADS: AtomicPtr<Threads> = AtomicPtr::new(ptr::null_mut());
+/// The owner interpreter, whose `sys.modules` the fatal handler lists (null: none).
+static OWNER_VM: AtomicPtr<VmThread> = AtomicPtr::new(ptr::null_mut());
 
 static FATAL_ENABLED: AtomicBool = AtomicBool::new(false);
 static FATAL_FD: AtomicI32 = AtomicI32::new(2);
@@ -466,6 +470,111 @@ fn dump_c_stack(fd: c_int) {
     }
 }
 
+/// Whether `value` is a `str` equal to `expected`.
+fn text_is(value: Value, expected: &str) -> bool {
+    Gc::<Str>::downcast(value)
+        .is_some_and(|text| string::code_points(text).eq(expected.chars().map(u32::from)))
+}
+
+/// CPython's `_PyModule_IsExtension` for x2: a module with a spec whose loader is
+/// `BuiltinImporter` (the native modules) or an `ExtensionFileLoader` (C API extensions).
+/// `__main__` run from `-c` also has `BuiltinImporter` as its loader, but no spec.
+fn is_extension(rt: &Rt, value: Value) -> bool {
+    let Some(module) = Gc::<pymodule::Module>::downcast(value) else {
+        return false;
+    };
+    let namespace = pymodule::namespace(module);
+    let get = |name| Gc::<Str>::downcast(rt.name(name)).and_then(|key| dict::get_str(namespace, key));
+    if get(Name::Spec).is_none_or(|spec| spec.is_none()) {
+        return false;
+    }
+    let Some(loader) = get(Name::Loader) else {
+        return false;
+    };
+    Gc::<Type>::downcast(loader).is_some_and(|class| type_name_is(class, "BuiltinImporter"))
+        || type_name_is(rt.type_of(loader), "ExtensionFileLoader")
+}
+
+/// Whether the `__name__` of `class` is `expected`: native types keep their dotted
+/// `module.name` in `Type::name`, so only the part after the last dot counts.
+fn type_name_is(class: Gc<Type>, expected: &str) -> bool {
+    let Some(text) = Gc::<Str>::downcast(class.name.get()) else {
+        return false;
+    };
+    let mut points = string::code_points(text).rev();
+    expected
+        .chars()
+        .rev()
+        .all(|wanted| points.next() == Some(u32::from(wanted)))
+        && matches!(points.next(), None | Some(0x2e))
+}
+
+/// `sys.stdlib_module_names` when it is a frozenset, found by walking the `sys` namespace
+/// (nothing is allocated).
+fn stdlib_module_names(sys: Value) -> Option<Value> {
+    let namespace = pymodule::namespace(Gc::<pymodule::Module>::downcast(sys)?);
+    let mut cursor = 0;
+    while let Some((key, value)) = dict::next_item(namespace, &mut cursor) {
+        if text_is(key, "stdlib_module_names") {
+            return Gc::<FrozenSet>::downcast(value).map(|_| value);
+        }
+    }
+    None
+}
+
+/// Whether the module name `key` is in the frozenset `names` or names a submodule of one of
+/// its packages (`math.integer` for `math`).
+fn is_stdlib_name(names: Value, key: Gc<Str>) -> bool {
+    let mut cursor = 0;
+    while let Some((item, _)) = set::next_entry(names, &mut cursor) {
+        let Some(item) = Gc::<Str>::downcast(item) else {
+            continue;
+        };
+        let mut rest = string::code_points(key);
+        if string::code_points(item).all(|point| rest.next() == Some(point))
+            && matches!(rest.next(), None | Some(0x2e))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// CPython's `_Py_DumpExtensionModules`: `Extension modules: a, b (total: 2)` for the
+/// extension modules in `sys.modules` (in its order) that are not in
+/// `sys.stdlib_module_names`; nothing when there are none.
+///
+/// # Safety
+/// `vm` is the live owner interpreter (read racily, as CPython reads `sys.modules` from its
+/// fatal handler).
+unsafe fn dump_extension_modules(fd: c_int, vm: *const VmThread) {
+    // SAFETY: caller contract.
+    let vm = unsafe { &*vm };
+    let Some(modules) = Gc::<dict::Dict>::downcast(vm.modules()) else {
+        return;
+    };
+    let stdlib = stdlib_module_names(vm.sys_module());
+    let mut count = 0;
+    let mut cursor = 0;
+    while let Some((key, value)) = dict::next_item(modules, &mut cursor) {
+        let Some(name) = Gc::<Str>::downcast(key) else {
+            continue;
+        };
+        if !is_extension(&vm.rt, value) || stdlib.is_some_and(|names| is_stdlib_name(names, name))
+        {
+            continue;
+        }
+        put(fd, if count == 0 { &b"\nExtension modules: "[..] } else { b", " });
+        put_text(fd, key);
+        count += 1;
+    }
+    if count != 0 {
+        put(fd, b" (total: ");
+        put_decimal(fd, count);
+        put(fd, b")\n");
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Signal handlers.
 
@@ -506,6 +615,11 @@ extern "C" fn fatal_handler(signum: c_int) {
         if FATAL_C_STACK.load(Ordering::Relaxed) {
             put(fd, b"\n");
             dump_c_stack(fd);
+        }
+        let vm = OWNER_VM.load(Ordering::Acquire);
+        if !vm.is_null() {
+            // SAFETY: the owner is live while registered (teardown clears it first).
+            unsafe { dump_extension_modules(fd, vm) };
         }
     }
     // SAFETY: restores this thread's errno; `raise` is async-signal-safe.
@@ -642,6 +756,7 @@ fn claim(rt: &mut Rt) {
     // SAFETY: `pthread_self` has no preconditions.
     OWNER_ID.store(unsafe { libc::pthread_self() } as u64, Ordering::Relaxed);
     claim_threads(rt);
+    OWNER_VM.store(ptr::from_mut(vm(rt)), Ordering::Release);
 }
 
 /// Publishes the calling interpreter's thread registry for `all_threads` dumps.
@@ -1166,6 +1281,7 @@ fn teardown(vm: &mut VmThread) {
     }
     OWNER.store(ptr::null_mut(), Ordering::Release);
     OWNER_THREADS.store(ptr::null_mut(), Ordering::Release);
+    OWNER_VM.store(ptr::null_mut(), Ordering::Release);
 }
 
 fn install_state(vm: &mut VmThread) -> PyResult<()> {

@@ -116,6 +116,11 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     })
 }
 
+/// Whether `message` is the lexer's `unterminated [triple-quoted ][f-|t-]string literal …`.
+fn unterminated_literal(message: &str) -> bool {
+    message.starts_with("unterminated ") && message.contains("string literal (detected at line ")
+}
+
 fn rooted<T>(
     rt: &mut Rt,
     body: impl FnOnce(&mut Rt, &mut [Value; 6]) -> PyResult<T>,
@@ -601,7 +606,7 @@ impl State {
         let incomplete = lexed.error.as_ref().is_some_and(|error| {
             error.message.as_ref() == "unclosed bracket"
                 || error.message.starts_with("unexpected EOF")
-                || (error.message.as_ref() == "unterminated string literal"
+                || (unterminated_literal(&error.message)
                     && self.multiline_string(error))
         });
         // The compiler lexer coalesces an entire literal middle, but CPython
@@ -610,7 +615,7 @@ impl State {
         if lexed
             .error
             .as_ref()
-            .is_some_and(|error| error.message.as_ref() == "unterminated string literal")
+            .is_some_and(|error| unterminated_literal(&error.message))
             && let Some(Mode::Literal { middle, .. }) = modes.last().copied()
         {
             let mut begin = at;
@@ -632,7 +637,7 @@ impl State {
         }
         if extra {
             let end = lexed.error.as_ref().map_or(self.source.len(), |error| {
-                if error.message.as_ref() == "unterminated string literal" {
+                if unterminated_literal(&error.message) {
                     at
                 } else if incomplete {
                     self.source.len()
@@ -680,7 +685,7 @@ impl State {
         if let Some(error) = lexed.error
             && (self.eof || !incomplete)
         {
-            self.error_literal = if error.message.as_ref() == "unterminated string literal"
+            self.error_literal = if unterminated_literal(&error.message)
                 && matches!(
                     modes.last(),
                     Some(Mode::Literal { .. } | Mode::Format { .. })
@@ -907,20 +912,19 @@ impl State {
         if nul {
             "source code cannot contain null bytes".clone_into(&mut message);
         }
-        if message == "unterminated string literal" {
-            let literal_start = self.error_literal.map_or(offset, |(start, _)| start);
-            let tail = &self.source[literal_start..];
-            let triple = tail.find(['\'', '"']).is_some_and(|quote| {
-                tail[quote..].starts_with("'''") || tail[quote..].starts_with("\"\"\"")
-            });
-            let family = self.error_literal.map_or("", |(start, middle)| {
+        if unterminated_literal(&message)
+            && let Some(detected) = message.find("(detected at line ")
+            && let Some(close) = message[detected..].find(')')
+        {
+            // The lexer saw the whole source; the tokenizer stops on the line it has read.
+            if let Some((start, _)) = self.error_literal {
                 offset = start;
-                if middle == 60 { "f-" } else { "t-" }
-            });
+            }
             message = format!(
-                "unterminated {}{family}string literal (detected at line {})",
-                if triple { "triple-quoted " } else { "" },
-                self.rows
+                "{}(detected at line {}){}",
+                &message[..detected],
+                self.rows,
+                &message[detected + close + 1..]
             );
         }
         let result = rooted(rt, |rt, values| {

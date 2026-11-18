@@ -212,6 +212,12 @@ q = w.proxy(f)
 assert type(q) is w.CallableProxyType
 assert callable(q)
 assert q(4, b=5) == 9
+try:
+    next(q)
+except TypeError as error:
+    assert str(error) == "Weakref proxy referenced a non-iterator 'function' object", error
+else:
+    raise AssertionError('a proxy to a function is not an iterator')
 "#;
 
 const COLLECTION: &str = r"

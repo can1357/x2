@@ -118,10 +118,13 @@ def peak():
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale
 def bounded(make, count):
     before = peak()
-    for _ in range(count):
+    for index in range(count):
         c = make()
         c.compress(b'abc')
         c.flush()
+        if index % 200 == 0:
+            # Stop at the first sign of growth rather than allocating gigabytes.
+            assert peak() - before < 300 << 20, (make, index, peak() - before)
     assert peak() - before < 300 << 20, (make, peak() - before)
 bounded(zlib.compressobj, 4000)
 bounded(lambda: _bz2.BZ2Compressor(1), 1000)

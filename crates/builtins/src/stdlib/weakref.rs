@@ -341,7 +341,11 @@ fn proxy_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let Some(method) = rt.type_of(target).slot(Slot::Next) else {
         return Err(rt.raise(
             Exc::TypeError,
-            format!("'{}' object is not an iterator", rt.type_name(target)),
+            // `proxy_iternext`.
+            format!(
+                "Weakref proxy referenced a non-iterator '{}' object",
+                rt.type_name(target)
+            ),
         ));
     };
     call::call_method_value(rt, method, target, &[], Value::NONE)

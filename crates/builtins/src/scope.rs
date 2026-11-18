@@ -339,7 +339,9 @@ pub fn syntax_error_text(
             .split_inclusive('\n')
             .next()
             .unwrap_or("");
-        let text = if matches!(mode, Mode::Module) && !text.ends_with('\n') {
+        let text = if error.tokenizer {
+            text.trim_end_matches('\n').to_owned()
+        } else if matches!(mode, Mode::Module) && !text.ends_with('\n') {
             format!("{text}\n")
         } else {
             text.to_owned()
@@ -355,10 +357,22 @@ pub fn syntax_error_text(
             .map_or(offset, |s| xutf::Text::transcoded_len::<u32>(s) + 1);
         let end_offset = if error.message.ends_with("was never closed") {
             0
+        } else if error.tokenizer {
+            if hi == lo { offset } else { end_offset }
         } else if matches!(mode, Mode::Module) {
             end_offset.max(offset + 1)
         } else {
             end_offset
+        };
+        // A range ending on a later line: its end line and column there.
+        let range = source.get(start..hi).unwrap_or("");
+        let range = range.strip_suffix('\n').unwrap_or(range);
+        let (end_line, end_offset) = match range.rfind('\n') {
+            Some(last) if !error.tokenizer && !error.message.ends_with("was never closed") => (
+                line + range[..=last].matches('\n').count(),
+                xutf::Text::transcoded_len::<u32>(&range[last + 1..]) + 1,
+            ),
+            _ => (line, end_offset),
         };
         // Errors raised after parsing take their line from the file (`PyErr_ProgramTextObject`).
         let text = if error.source_text {
@@ -375,7 +389,19 @@ pub fn syntax_error_text(
         let n = |v| Value::int(v as i64).expect("source coordinate");
         let details = tuple::from_slice(
             rt,
-            &[filename, n(line), n(offset), text, n(line), n(end_offset)],
+            &[
+                filename,
+                n(line),
+                n(offset),
+                text,
+                n(end_line),
+                // CPython reports the end-of-input error with the EOF token's column -1.
+                if error.message.as_ref() == "unexpected EOF while parsing" {
+                    Value::int(-1).expect("small int")
+                } else {
+                    n(end_offset)
+                },
+            ],
         )?;
         let args = tuple::from_slice(rt, &[message, details])?;
         Ok(rt.raise(class, objects::ErrArg::Args(args)))

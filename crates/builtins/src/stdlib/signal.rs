@@ -246,6 +246,7 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
     if !vm::interpreters::is_main(vm) || !bridge::claim(poll) {
         return Ok(());
     }
+    vm.at_exit(finalize);
     let result = (|| {
         if field(vm, libc::SIGINT as usize) == Value::int(0).expect("zero") {
             set_action(
@@ -268,6 +269,34 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         cleanup(vm);
     }
     result
+}
+
+/// CPython's `_PySignal_Fini`, which `Py_FinalizeEx` runs after the `atexit` callbacks and
+/// before the last finalizers: pending signals are dropped, every Python handler is cleared
+/// (`None`), and signals that had one get the default disposition back. An
+/// `_thread.interrupt_main()` from a later `__del__` then reports "Signal 2 ignored due to
+/// race condition". Registered first among the exit hooks, so it runs last.
+fn finalize(vm: &mut VmThread) {
+    if !bridge::owns(poll_word(vm)) {
+        return;
+    }
+    for number in 1..NSIG {
+        bridge::take(number);
+        let handler = field(vm, number as usize);
+        if handler.is_none() {
+            continue;
+        }
+        if !is_default_or_ignore(handler) {
+            // SAFETY: restoring the default disposition of a valid signal number.
+            unsafe { libc::signal(number, libc::SIG_DFL) };
+        }
+        store(vm, number as usize, Value::NONE);
+    }
+}
+
+/// `SIG_DFL` and `SIG_IGN` are exact immediate ints, unlike the lazy SIGINT handler marker.
+fn is_default_or_ignore(handler: Value) -> bool {
+    handler.is_int() && matches!(handler.as_int(), 0 | 1)
 }
 
 fn cleanup(vm: &mut VmThread) {
@@ -325,7 +354,7 @@ pub fn interrupt_main(vm: &mut VmThread, number: i32) -> PyResult<()> {
     validate_signum(&mut vm.rt, number)?;
     install(vm)?;
     let handler = field(vm, number as usize);
-    if (handler == Value::MISSING || callable(&vm.rt, handler)) && bridge::owns(poll_word(vm)) {
+    if !is_default_or_ignore(handler) && bridge::owns(poll_word(vm)) {
         bridge::trip(number);
     }
     Ok(())

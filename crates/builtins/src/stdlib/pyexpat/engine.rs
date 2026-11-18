@@ -404,6 +404,34 @@ impl Core {
         self.resolved = Some(Encoding::Table(table));
     }
 
+    /// Fails with `unknown encoding` at the declared encoding name: libexpat's
+    /// `XmlInitUnknownEncoding` refused the codec's table.
+    pub(super) fn reject_encoding(&mut self) {
+        let head = &self.head;
+        let at = head
+            .windows(8)
+            .position(|window| window == b"encoding")
+            .map_or(0, |start| {
+                let mut index = start + 8;
+                while head
+                    .get(index)
+                    .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'='))
+                {
+                    index += 1;
+                }
+                // Past the opening quote.
+                (index + 1).min(head.len())
+            });
+        // Nothing is decoded yet; the declaration is ASCII, so its bytes locate the error.
+        if self.chars.is_empty() {
+            for (index, &byte) in head[..at].iter().enumerate() {
+                self.chars.push(char::from(byte));
+                self.offsets.push(index as u64);
+            }
+        }
+        self.failure = Some((code::UNKNOWN_ENCODING, at));
+    }
+
     /// Appends input.
     pub(super) fn feed(&mut self, data: &[u8], fin: bool) {
         self.started = true;
@@ -536,6 +564,20 @@ impl Core {
             Some((table, 0))
         } else if let Some(name) = self.forced.clone() {
             match Encoding::builtin(&name) {
+                // expat's `UTF-16` has no byte order of its own: a BOM (or a NUL byte, as in
+                // `initScan`) decides it.
+                Some(encoding) if encoding.is_utf16() && name.eq_ignore_ascii_case("utf-16") => {
+                    if self.head.len() < 2 && !self.fin {
+                        return Ok(false);
+                    }
+                    self.utf16 = true;
+                    Some(match self.head.as_slice() {
+                        [0xFE, 0xFF, ..] => (Encoding::Utf16Be, 2),
+                        [0xFF, 0xFE, ..] => (Encoding::Utf16Le, 2),
+                        [0x00, _, ..] => (Encoding::Utf16Be, 0),
+                        _ => (Encoding::Utf16Le, 0),
+                    })
+                }
                 Some(encoding) => {
                     self.utf16 = encoding.is_utf16();
                     Some((encoding, 0))
@@ -562,11 +604,13 @@ impl Core {
                     (Encoding::Utf16Le, 2)
                 }
                 [0xEF, 0xBB, 0xBF, ..] => (Encoding::Utf8, 3),
-                [0x00, 0x3C, 0x00, 0x3F, ..] => {
+                // xmltok's `initScan`: a document starts with ASCII, so a NUL first byte is
+                // big-endian UTF-16 and a NUL second byte little-endian.
+                [0x00, _, ..] => {
                     self.utf16 = true;
                     (Encoding::Utf16Be, 0)
                 }
-                [0x3C, 0x00, 0x3F, 0x00, ..] => {
+                [_, 0x00, ..] => {
                     self.utf16 = true;
                     (Encoding::Utf16Le, 0)
                 }

@@ -1037,10 +1037,13 @@ fn breakpointhook(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResu
 }
 
 fn exit(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Err(rt.raise(
-        Exc::SystemExit,
-        args.first().copied().unwrap_or(Value::NONE),
-    ))
+    let status = args.first().copied().unwrap_or(Value::NONE);
+    // `PyErr_SetObject(PyExc_SystemExit, status)`: a tuple supplies the arguments
+    // (`sys.exit((42,))` exits with 42).
+    if Gc::<tuple::Tuple>::downcast(status).is_some() {
+        return Err(rt.raise(Exc::SystemExit, objects::ErrArg::Args(status)));
+    }
+    Err(rt.raise(Exc::SystemExit, status))
 }
 fn getrecursionlimit(rt: &mut Rt, _: Value) -> PyResult<Value> {
     let limit = rt.th.recursion_limit as i64;
@@ -1132,7 +1135,19 @@ fn getframemodulename(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 }
 fn excepthook(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     // SAFETY: builtin functions are called in a VmThread.
-    vm::exc::print_exception(unsafe { VmThread::from_rt(rt) }, args[1]);
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let value = args[1];
+    let base = vm.rt.ty(BuiltinType::BaseException);
+    if !objects::mro::is_subtype(vm.rt.type_of(value), base) {
+        // CPython's `print_exception_invalid_type`.
+        let text = format!(
+            "TypeError: print_exception(): Exception expected for value, {} found\n",
+            vm.rt.type_name(value)
+        );
+        traceback::write_to_sys_stderr(vm, &text);
+        return Ok(Value::NONE);
+    }
+    vm::exc::print_exception(vm, value);
     Ok(Value::NONE)
 }
 fn unraisablehook(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
@@ -1850,7 +1865,7 @@ fn install_info(vm: &mut VmThread, sys: Value) -> PyResult<()> {
     let hook_type = structseq::new_type(&mut vm.rt, &ASYNCGEN_HOOK_SPEC)?;
     vm.register_type(&ASYNCGEN_HOOKS_TYPE, hook_type);
     let thread_name = intern::intern_static(&mut vm.rt, "pthread")?;
-    let lock_name = intern::intern_static(&mut vm.rt, "mutex+cond")?;
+    let lock_name = intern::intern_static(&mut vm.rt, "pymutex")?;
     info(
         vm,
         sys,

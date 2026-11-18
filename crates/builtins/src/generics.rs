@@ -370,7 +370,7 @@ pub fn install(vm: &mut VmThread, builtins: Value) -> PyResult<()> {
             name: "Union",
             module: "typing",
             doc: Some("Union type; Union[X, Y] means either X or Y."),
-            layout: instance::layout(4),
+            layout: instance::layout(union::FIELDS),
             // Subscriptable through `mp_subscript` only: not iterable (no `sq_item`).
             flags: TypeFlags::SUPPORTS_WEAKREF.union(TypeFlags::NO_SEQUENCE_ITEM),
             methods: union::METHODS,

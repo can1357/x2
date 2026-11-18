@@ -388,19 +388,20 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
                 "Python int too large to convert to C int",
             ));
         };
-        if family == -1 {
-            let mut address = SockAddr::empty();
-            // SAFETY: address is a writable sockaddr_storage with its length.
-            let result = unsafe {
-                libc::getsockname(descriptor, address.as_mut_ptr(), &raw mut address.len)
-            };
-            if result == 0 {
+        // CPython validates every descriptor this way: a bad descriptor or a non-socket
+        // fails even when the family is given.
+        let mut address = SockAddr::empty();
+        // SAFETY: address is a writable sockaddr_storage with its length.
+        let result =
+            unsafe { libc::getsockname(descriptor, address.as_mut_ptr(), &raw mut address.len) };
+        if result == 0 {
+            if family == -1 {
                 family = address.family();
-            } else {
-                let code = errno();
-                if code == libc::EBADF || code == libc::ENOTSOCK {
-                    return Err(os_error(rt, code));
-                }
+            }
+        } else {
+            let code = errno();
+            if family == -1 || code == libc::EBADF || code == libc::ENOTSOCK {
+                return Err(os_error(rt, code));
             }
         }
         if kind == -1 {

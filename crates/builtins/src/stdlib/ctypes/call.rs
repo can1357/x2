@@ -407,17 +407,29 @@ fn call_function_pointer(
         };
         return Err(rt.raise(Exc::RuntimeError, message));
     }
-    let use_errno = flags & FUNCFLAG_USE_ERRNO != 0;
+    let call = ForeignCall {
+        cif: &raw mut cif,
+        function,
+        result,
+        avalues: avalues.as_mut_ptr(),
+        use_errno: flags & FUNCFLAG_USE_ERRNO != 0,
+    };
     let scope = capi::is_bound(rt).then(|| capi::CallScope::enter(rt));
-    super::with_current(rt, |_| {
-        if use_errno {
-            super::swap_errno();
-        }
-        // SAFETY: the interface describes `function`'s signature as the caller declared it;
-        // every argument pointer refers to live storage and `result` holds the result type.
-        unsafe { ffi::ffi_call(&raw mut cif, function, result, avalues.as_mut_ptr()) };
-        if use_errno {
-            super::swap_errno();
+    super::with_current(rt, |raw| {
+        if flags & FUNCFLAG_PYTHONAPI != 0 {
+            // SAFETY: as `ForeignCall::run`'s contract, below.
+            unsafe { call.run() };
+        } else {
+            // CPython releases the GIL around every foreign call but those of `PyDLL`
+            // functions; a callback into Python takes it back (`callback::closure_entry`).
+            // SAFETY: `raw` is the runtime `with_current` was given, borrowed by nobody else
+            // while the body runs.
+            let rt = unsafe { &mut *raw };
+            // SAFETY: the interface describes `function`'s signature as the caller declared
+            // it; every argument pointer refers to Rust-owned storage or to objects the
+            // caller's frame keeps alive (objects never move), and `result` holds the result
+            // type. Nothing in the call touches the interpreter.
+            crate::stdlib::release::released(rt, move || unsafe { call.run() });
         }
     });
     drop(scope);
@@ -425,6 +437,38 @@ fn call_function_pointer(
         return Err(rt.raised());
     }
     Ok(())
+}
+
+/// One prepared libffi call: what `ffi_call` needs, sent to the code that runs it with the GIL
+/// released.
+struct ForeignCall {
+    cif: *mut FfiCif,
+    function: *const c_void,
+    result: *mut c_void,
+    avalues: *mut *mut c_void,
+    use_errno: bool,
+}
+
+// SAFETY: the pointers refer to storage the calling frame owns or keeps alive until the call
+// returns; the call runs on the thread that prepared it.
+unsafe impl Send for ForeignCall {}
+
+impl ForeignCall {
+    /// Calls the function, exchanging `errno` with ctypes' private copy around it when asked.
+    ///
+    /// # Safety
+    /// `cif` describes `function`'s signature; every argument pointer refers to live storage
+    /// of its type and `result` holds the result type.
+    unsafe fn run(self) {
+        if self.use_errno {
+            super::swap_errno();
+        }
+        // SAFETY: caller contract.
+        unsafe { ffi::ffi_call(self.cif, self.function, self.result, self.avalues) };
+        if self.use_errno {
+            super::swap_errno();
+        }
+    }
 }
 
 /// Converts the C result to Python (`GetResult`).

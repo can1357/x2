@@ -4,14 +4,14 @@
 //! unraisable, as CPython does.
 
 use core::cell::Cell;
-use core::ffi::c_void;
+use core::ffi::{c_int, c_void};
 use core::ptr::{self, NonNull};
 
 use abi::{GcHeader, Value};
 use objects::layout::object_of;
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{Exc, Gc, PyResult, Rt, TypeFlags, call as pycall, native, tuple};
-use vm::VmThread;
+use vm::{VmThread, gil};
 
 use super::ffi::{self, FfiCif, FfiClosure, FfiType};
 use super::fields::{self, Accessor, Kind};
@@ -84,6 +84,8 @@ pub fn alloc(
     restype: Value,
     flags: i32,
 ) -> PyResult<Value> {
+    // A call of the thunk takes the GIL through the C API (`closure_entry`).
+    super::ensure_capi(rt)?;
     let types = Gc::<tuple::Tuple>::downcast(converters).expect("argument type tuple");
     let count = tuple::len(types);
     let mut atypes: Vec<*mut FfiType> = (0..count)
@@ -177,11 +179,37 @@ unsafe extern "C" fn closure_entry(
     // SAFETY: the user data is the thunk this closure was prepared with, alive while C can
     // call it (its function object keeps it).
     let thunk = unsafe { &*user_data.cast::<Thunk>() };
-    // SAFETY: C calls back while the interpreter runs the foreign call (or a C extension).
+    if gil::holds_gil() {
+        // SAFETY: C calls back while the interpreter runs a `PyDLL` foreign call or a C
+        // extension on this thread.
+        let rt = unsafe { super::current_rt() };
+        // SAFETY: libffi passes one value pointer per declared argument and a result buffer
+        // for the declared result type.
+        unsafe { call_python_object(rt, thunk, result.cast(), args) };
+        return;
+    }
+    // CPython's callbacks run under `PyGILState_Ensure`: a foreign call released the GIL on
+    // this thread (or C code calls from a thread of its own), so take it for the call.
+    if !capi::is_initialized() {
+        capi::fatal("ctypes: C code called into Python with no interpreter running on this thread");
+    }
+    // SAFETY: the C API is initialized; the matching release follows below on this thread.
+    let state = unsafe { PyGILState_Ensure() };
+    // SAFETY: this thread holds the GIL now; the foreign call that released it is suspended
+    // below us, or the thread was adopted by the C API.
     let rt = unsafe { super::current_rt() };
-    // SAFETY: libffi passes one value pointer per declared argument and a result buffer
-    // for the declared result type.
+    // SAFETY: as above.
     unsafe { call_python_object(rt, thunk, result.cast(), args) };
+    // SAFETY: matches the `PyGILState_Ensure` above, on the same thread.
+    unsafe { PyGILState_Release(state) };
+}
+
+unsafe extern "C" {
+    /// The C API's `PyGILState_Ensure` (`crates/capi`): takes the GIL for the calling thread,
+    /// adopting a thread x2 did not start.
+    fn PyGILState_Ensure() -> c_int;
+    /// The C API's `PyGILState_Release`.
+    fn PyGILState_Release(state: c_int);
 }
 
 /// Reports the pending exception as unraisable with `prefix` and the callable's repr.

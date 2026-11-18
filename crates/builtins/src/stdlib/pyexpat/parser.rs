@@ -721,7 +721,11 @@ fn run(rt: &mut Rt, this: Value, parser: &Parser) -> PyResult<()> {
             }
             Step::Encoding(name) => {
                 let table = encoding_table(rt, &name)?;
-                parser.core.borrow_mut().resolve_encoding(table);
+                if expat_accepts(&table) {
+                    parser.core.borrow_mut().resolve_encoding(table);
+                } else {
+                    parser.core.borrow_mut().reject_encoding();
+                }
             }
             Step::Failed => {
                 let pending: Vec<Event> = parser.core.borrow_mut().events.drain(..).collect();
@@ -755,6 +759,30 @@ fn encoding_table(rt: &mut Rt, name: &str) -> PyResult<Box<[Option<char>; 256]>>
         *slot = char::from_u32(point).filter(|&c| c != '\u{FFFD}');
     }
     Ok(table)
+}
+
+/// libexpat's `XmlInitUnknownEncoding` check of a one-byte codec table: each ASCII character
+/// XML gives a meaning to (all below 0x80 except the controls, `$`, `@`, backslash, `^`, the
+/// backquote, `{`, `}`, `~` and DEL) must be decoded from its own byte and from no other, and
+/// no byte may decode beyond the BMP.
+fn expat_accepts(table: &[Option<char>; 256]) -> bool {
+    let significant = |c: u32| {
+        c < 0x80
+            && !matches!(
+                c,
+                0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x24 | 0x40 | 0x5C | 0x5E | 0x60
+                    | 0x7B | 0x7D..=0x7F
+            )
+    };
+    table.iter().enumerate().all(|(byte, decoded)| {
+        let byte = byte as u32;
+        match decoded.map(u32::from) {
+            None => !significant(byte),
+            Some(c) => {
+                (!significant(byte) || c == byte) && (!significant(c) || c == byte) && c <= 0xFFFF
+            }
+        }
+    })
 }
 
 fn parse_method(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {

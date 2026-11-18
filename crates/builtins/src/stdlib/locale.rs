@@ -80,8 +80,14 @@ fn locale_error(rt: &mut Rt, message: &str) -> Raised {
     }
 }
 
+/// Serialises the process-wide `setlocale` calls: several interpreters (threads of one
+/// process, test threads included) each set `LC_CTYPE` at start-up, and concurrent
+/// `setlocale` calls corrupt the C library's locale tables (a double free in `loadlocale`).
+static SETLOCALE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// `setlocale(category, NULL)`, copied before the C library can overwrite it.
 fn query(category: c_int) -> Option<Vec<u8>> {
+    let _guard = SETLOCALE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // SAFETY: a NULL locale only queries; the returned string is copied immediately.
     let current = unsafe { libc::setlocale(category, core::ptr::null()) };
     if current.is_null() {
@@ -93,6 +99,7 @@ fn query(category: c_int) -> Option<Vec<u8>> {
 
 /// Sets `category` to `name`; `None` when the C library refuses it.
 fn set(category: c_int, name: &CStr) -> Option<Vec<u8>> {
+    let _guard = SETLOCALE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // SAFETY: `name` is NUL-terminated; the returned string is copied immediately.
     let result = unsafe { libc::setlocale(category, name.as_ptr()) };
     if result.is_null() {

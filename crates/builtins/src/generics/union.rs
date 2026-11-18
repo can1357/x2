@@ -2,6 +2,40 @@ use super::*;
 use objects::{compare, hashing, int};
 const ARGS: usize = 1;
 const PARAMETERS: usize = 2;
+/// The hashable arguments as a frozenset (`unionobject.hashable_args`).
+const HASHABLE: usize = 3;
+/// The unhashable arguments as a tuple, or `None` (`unionobject.unhashable_args`).
+const UNHASHABLE: usize = 4;
+/// The number of fields of a union instance.
+pub(super) const FIELDS: u16 = 5;
+
+/// `unionbuilder`: the arguments in order, with the hashable ones in a set and the others in
+/// a list, so duplicates are found by hash first and by `==` only among unhashable ones.
+struct Builder {
+    args: Gc<list::List>,
+    hashable: Value,
+    unhashable: Gc<list::List>,
+}
+fn builder(rt: &mut Rt) -> PyResult<Builder> {
+    let args = empty_list(rt)?;
+    let hashable = objects::set::new(rt)?;
+    let unhashable = empty_list(rt)?;
+    Ok(Builder {
+        args,
+        hashable,
+        unhashable,
+    })
+}
+/// Whether `items` holds a value equal to `value` (`PySequence_Contains`).
+fn contains(rt: &mut Rt, items: Value, value: Value) -> PyResult<bool> {
+    let iterator = container::iter(rt, items)?;
+    while let Some(item) = container::next(rt, iterator)? {
+        if item == value || compare::eq(rt, item, value)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// CPython's `is_unionable`: `None`, a type, a sentinel, a generic alias, a union or a
 /// `TypeAliasType` (exactly).
@@ -50,7 +84,7 @@ fn type_check(rt: &mut Rt, value: Value) -> PyResult<Value> {
     call::call(rt, check, &[value, message], Value::NONE)
 }
 /// `unionbuilder_add_single`: unions contribute their arguments, duplicates are dropped.
-fn append(rt: &mut Rt, values: Gc<list::List>, value: Value, checked: bool) -> PyResult<()> {
+fn append(rt: &mut Rt, builder: &Builder, value: Value, checked: bool) -> PyResult<()> {
     let value = if value.is_none() {
         rt.ty(BuiltinType::NoneType).value(rt)
     } else {
@@ -59,7 +93,7 @@ fn append(rt: &mut Rt, values: Gc<list::List>, value: Value, checked: bool) -> P
     if with_vm(rt, |vm| is_kind(vm, value, &UNION))? {
         let args = Gc::<tuple::Tuple>::downcast(fields(rt, value).get(ARGS)).expect("args");
         for i in 0..tuple::len(args) {
-            append(rt, values, tuple::item(args, i), checked)?;
+            append(rt, builder, tuple::item(args, i), checked)?;
         }
         return Ok(());
     }
@@ -68,22 +102,32 @@ fn append(rt: &mut Rt, values: Gc<list::List>, value: Value, checked: bool) -> P
     } else {
         value
     };
-    for index in 0..list::len(values) {
-        let existing = list::item_at(values, index).expect("item");
-        if compare::eq(rt, existing, value)? {
+    // `unionbuilder_add_single_unchecked`.
+    if hashing::hash(rt, value).is_ok() {
+        if objects::set::contains_any(rt, builder.hashable, value)? {
             return Ok(());
         }
+        objects::set::add_any(rt, builder.hashable, value)?;
+    } else {
+        rt.clear_exception();
+        let unhashable = builder.unhashable.value(rt);
+        if contains(rt, unhashable, value)? {
+            return Ok(());
+        }
+        list::append(rt, builder.unhashable, value)?;
     }
-    list::append(rt, values, value)
+    list::append(rt, builder.args, value)
 }
 fn build(rt: &mut Rt, args: &[Value], checked: bool) -> PyResult<Value> {
-    let values = empty_list(rt)?;
+    let builder = builder(rt)?;
     for &arg in args {
-        append(rt, values, arg, checked)?;
+        append(rt, &builder, arg, checked)?;
     }
-    finish(rt, values)
+    finish(rt, &builder)
 }
-fn finish(rt: &mut Rt, values: Gc<list::List>) -> PyResult<Value> {
+/// `make_union`: the single argument itself, or a union of them.
+fn finish(rt: &mut Rt, builder: &Builder) -> PyResult<Value> {
+    let values = builder.args;
     if list::len(values) == 0 {
         return Err(rt.raise(Exc::TypeError, "Cannot take a Union of no types."));
     }
@@ -91,6 +135,13 @@ fn finish(rt: &mut Rt, values: Gc<list::List>) -> PyResult<Value> {
         return Ok(list::item_at(values, 0).expect("item"));
     }
     let args = as_tuple(rt, values)?;
+    let frozenset = rt.ty(BuiltinType::FrozenSet).value(rt);
+    let hashable = call::call(rt, frozenset, &[builder.hashable], Value::NONE)?;
+    let unhashable = if list::len(builder.unhashable) == 0 {
+        Value::NONE
+    } else {
+        as_tuple(rt, builder.unhashable)?
+    };
     let params = Value::MISSING;
     let ty = with_vm(rt, |vm| registered(vm, &UNION))?;
     let value = instance::new(rt, ty)?;
@@ -99,6 +150,8 @@ fn finish(rt: &mut Rt, values: Gc<list::List>) -> PyResult<Value> {
     f.set(rt, 0, origin);
     f.set(rt, ARGS, args);
     f.set(rt, PARAMETERS, params);
+    f.set(rt, HASHABLE, hashable);
+    f.set(rt, UNHASHABLE, unhashable);
     Ok(value)
 }
 fn construct(rt: &mut Rt, _: Value, _: &[Value], _: Value) -> PyResult<Value> {
@@ -107,11 +160,11 @@ fn construct(rt: &mut Rt, _: Value, _: &[Value], _: Value) -> PyResult<Value> {
 fn class_getitem(rt: &mut Rt, _: Value, item: Value) -> PyResult<Value> {
     let args = tuple_of(rt, item)?;
     let args = Gc::<tuple::Tuple>::downcast(args).expect("tuple");
-    let values = empty_list(rt)?;
+    let builder = builder(rt)?;
     for index in 0..tuple::len(args) {
-        append(rt, values, tuple::item(args, index), true)?;
+        append(rt, &builder, tuple::item(args, index), true)?;
     }
-    finish(rt, values)
+    finish(rt, &builder)
 }
 fn args(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(fields(rt, this).get(ARGS))
@@ -129,12 +182,12 @@ fn getitem(rt: &mut Rt, this: Value, supplied: Value) -> PyResult<Value> {
     let f = fields(rt, this);
     let params = parameters_for(rt, this)?;
     let args = substitute(rt, this, params, supplied, f.get(ARGS))?;
-    let values = empty_list(rt)?;
+    let builder = builder(rt)?;
     let args = Gc::<tuple::Tuple>::downcast(args).expect("args");
     for index in 0..tuple::len(args) {
-        append(rt, values, tuple::item(args, index), true)?;
+        append(rt, &builder, tuple::item(args, index), true)?;
     }
-    finish(rt, values)
+    finish(rt, &builder)
 }
 fn repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     rt.check_native_stack(" while getting the repr of an object")?;
@@ -153,28 +206,36 @@ fn repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
     string::from_str(rt, &output)
 }
+/// `unions_equal`: equal hashable sets, and the same unhashable arguments both ways.
 fn eq(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
     if !with_vm(rt, |vm| is_kind(vm, other, &UNION))? {
         return Ok(Value::NOT_IMPLEMENTED);
     }
-    let a = Gc::<tuple::Tuple>::downcast(fields(rt, this).get(ARGS)).expect("args");
-    let b = Gc::<tuple::Tuple>::downcast(fields(rt, other).get(ARGS)).expect("args");
-    if tuple::len(a) != tuple::len(b) {
+    let (a, b) = (fields(rt, this), fields(rt, other));
+    if !compare::eq(rt, a.get(HASHABLE), b.get(HASHABLE))? {
         return Ok(Value::FALSE);
     }
-    for i in 0..tuple::len(a) {
-        let mut found = false;
-        for j in 0..tuple::len(b) {
-            if compare::eq(rt, tuple::item(a, i), tuple::item(b, j))? {
-                found = true;
-                break;
+    let (left, right) = (a.get(UNHASHABLE), b.get(UNHASHABLE));
+    match (
+        Gc::<tuple::Tuple>::downcast(left),
+        Gc::<tuple::Tuple>::downcast(right),
+    ) {
+        (Some(items_a), Some(items_b)) => {
+            if tuple::len(items_a) != tuple::len(items_b) {
+                return Ok(Value::FALSE);
             }
+            for (items, other_items) in [(items_a, right), (items_b, left)] {
+                for index in 0..tuple::len(items) {
+                    if !contains(rt, other_items, tuple::item(items, index))? {
+                        return Ok(Value::FALSE);
+                    }
+                }
+            }
+            Ok(Value::TRUE)
         }
-        if !found {
-            return Ok(Value::FALSE);
-        }
+        (None, None) => Ok(Value::TRUE),
+        _ => Ok(Value::FALSE),
     }
-    Ok(Value::TRUE)
 }
 fn ne(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
     let result = eq(rt, this, other)?;
@@ -184,11 +245,20 @@ fn ne(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
         Value::from_bool(!result.as_bool())
     })
 }
+/// `union_hash`: the hash of the hashable arguments' frozenset; a union with unhashable
+/// arguments raises their error (or `union contains N unhashable elements`).
 fn hash(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let args = fields(rt, this).get(ARGS);
-    let ty = rt.ty(BuiltinType::FrozenSet).value(rt);
-    let frozen = call::call(rt, ty, &[args], Value::NONE)?;
-    let hash = hashing::hash(rt, frozen)?;
+    let f = fields(rt, this);
+    if let Some(items) = Gc::<tuple::Tuple>::downcast(f.get(UNHASHABLE)) {
+        for index in 0..tuple::len(items) {
+            hashing::hash(rt, tuple::item(items, index))?;
+        }
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("union contains {} unhashable elements", tuple::len(items)),
+        ));
+    }
+    let hash = hashing::hash(rt, f.get(HASHABLE))?;
     int::from_i64(rt, hash)
 }
 fn instancecheck(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {

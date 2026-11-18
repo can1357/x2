@@ -106,6 +106,8 @@ fn getattribute(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
             | "__copy__"
             | "__deepcopy__"
             | "__class__"
+            // `attr_blocked`: never the origin's `__bases__` (issubclass needs a class).
+            | "__bases__"
     ) {
         if let Some(value) = attrs::generic_getattr(rt, this, name)? {
             return Ok(value);

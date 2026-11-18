@@ -52,6 +52,8 @@ struct UnpicklerObject {
     input: RefCell<Vec<u8>>,
     next_read: Cell<usize>,
     prefetched: Cell<usize>,
+    /// `frame_end`: where the current frame ends in `input`, `None` outside a frame.
+    frame_end: Cell<Option<usize>>,
     encoding: RefCell<String>,
     errors: RefCell<String>,
     proto: Cell<u8>,
@@ -134,6 +136,9 @@ struct Load {
     input: Vec<u8>,
     next: usize,
     prefetched: usize,
+    /// CPython's `frame_end`: reads stop here while a frame is open (PEP 3154); its
+    /// `input_len` is this or, outside a frame, `input.len()` ([`Load::input_len`]).
+    frame_end: Option<usize>,
     read: Option<Value>,
     readline: Option<Value>,
     readinto: Option<Value>,
@@ -230,11 +235,29 @@ impl Load {
         unpickling_error(rt, "pickle data was truncated")
     }
 
+    /// CPython's `input_len`: the end of the readable input, capped at the current frame's
+    /// end while one is open.
+    fn input_len(&self) -> usize {
+        self.frame_end.unwrap_or(self.input.len())
+    }
+
+    /// `_Unpickler_LeaveFrame`: a read reached the end of the current frame. With `straddle`
+    /// it crosses the frame boundary (PEP 3154) and fails; otherwise the frame ends
+    /// (`_Unpickler_EndFrame`).
+    fn leave_frame(&mut self, rt: &mut Rt, straddle: bool) -> PyResult<()> {
+        if straddle {
+            return Err(unpickling_error(rt, "pickle exhausted before end of frame"));
+        }
+        self.frame_end = None;
+        Ok(())
+    }
+
     /// `_Unpickler_SetStringInput`.
     fn set_input(&mut self, rt: &mut Rt, data: Value) -> PyResult<usize> {
         self.input = buffer_bytes(rt, data)?;
         self.next = 0;
         self.prefetched = self.input.len();
+        self.frame_end = None;
         Ok(self.input.len())
     }
 
@@ -288,6 +311,7 @@ impl Load {
                     self.input = data;
                     self.next = 0;
                     self.prefetched = self.input.len();
+                    self.frame_end = None;
                     return Ok(self.input.len());
                 }
             }
@@ -297,7 +321,7 @@ impl Load {
 
     /// `_Unpickler_Read`: the start of `count` bytes in `self.input`.
     fn read(&mut self, rt: &mut Rt, count: usize) -> PyResult<usize> {
-        if count <= self.input.len() - self.next {
+        if count <= self.input_len() - self.next {
             let start = self.next;
             self.next += count;
             return Ok(start);
@@ -307,6 +331,15 @@ impl Load {
                 rt,
                 "read would overflow (invalid bytecode)",
             ));
+        }
+        if let Some(end) = self.frame_end {
+            self.leave_frame(rt, self.next < end)?;
+            // The frame ended; the read may now be satisfied from the buffer.
+            if count <= self.input.len() - self.next {
+                let start = self.next;
+                self.next += count;
+                return Ok(start);
+            }
         }
         if self.read.is_none() {
             return Err(Self::truncated(rt));
@@ -338,12 +371,24 @@ impl Load {
     /// One `_Unpickler_ReadInto` call: appends `count` bytes to `data`, from the input buffer
     /// first and then from the file.
     fn read_chunk(&mut self, rt: &mut Rt, count: usize, data: &mut Vec<u8>) -> PyResult<()> {
-        let available = (self.input.len() - self.next).min(count);
+        let in_buffer = self.input_len() - self.next;
+        let available = in_buffer.min(count);
         data.extend_from_slice(&self.input[self.next..self.next + available]);
         self.next += available;
-        let missing = count - available;
+        let mut missing = count - available;
         if missing == 0 {
             return Ok(());
+        }
+        if self.frame_end.is_some() {
+            // Frame data consumed above means the read crosses the frame boundary.
+            self.leave_frame(rt, in_buffer > 0)?;
+            let available = (self.input.len() - self.next).min(missing);
+            data.extend_from_slice(&self.input[self.next..self.next + available]);
+            self.next += available;
+            missing -= available;
+            if missing == 0 {
+                return Ok(());
+            }
         }
         if self.read.is_none() {
             return Err(Self::truncated(rt));
@@ -395,13 +440,20 @@ impl Load {
 
     /// `_Unpickler_Readline`: the line including its newline.
     fn readline(&mut self, rt: &mut Rt) -> PyResult<Vec<u8>> {
-        if let Some(offset) = self.input[self.next..]
-            .iter()
-            .position(|&byte| byte == b'\n')
-        {
-            let line = self.input[self.next..=(self.next + offset)].to_vec();
-            self.next += offset + 1;
-            return Ok(line);
+        loop {
+            if let Some(offset) = self.input[self.next..self.input_len()]
+                .iter()
+                .position(|&byte| byte == b'\n')
+            {
+                let line = self.input[self.next..=(self.next + offset)].to_vec();
+                self.next += offset + 1;
+                return Ok(line);
+            }
+            let Some(end) = self.frame_end else {
+                break;
+            };
+            // The frame ends here; the line continues past its end.
+            self.leave_frame(rt, self.next < end)?;
         }
         if self.read.is_none() {
             return Err(Self::truncated(rt));
@@ -460,7 +512,8 @@ impl Load {
         let digits = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
         let digits = digits.strip_suffix('\n').unwrap_or(digits);
         let value = match digits.parse::<i64>() {
-            Ok(value) if line.len() == 3 && (value == 0 || value == 1) => {
+            // Only the exact spellings `00` and `01` are booleans (`I+0`, `I 0` are ints).
+            Ok(value) if line.len() == 3 && line[0] == b'0' && matches!(line[1], b'0' | b'1') => {
                 Value::from_bool(value == 1)
             }
             Ok(value) => int::from_i64(rt, value)?,
@@ -1041,13 +1094,12 @@ impl Load {
     }
 
     /// `do_append`.
+    /// `do_append`: no shortcut for an empty slice, so a target without `extend`/`append`
+    /// fails even when there is nothing to add.
     fn do_append(&self, rt: &mut Rt, mark: usize) -> PyResult<()> {
         let length = self.len();
         if mark > length || mark <= self.fence() {
             return Err(self.underflow(rt));
-        }
-        if length == mark {
-            return Ok(());
         }
         let target = self.at(mark - 1);
         if let Some(items) = Gc::<list::List>::exact(target) {
@@ -1131,9 +1183,6 @@ impl Load {
         let length = self.len();
         if mark > length || mark <= self.fence() {
             return Err(self.underflow(rt));
-        }
-        if length == mark {
-            return Ok(());
         }
         let target = self.at(mark - 1);
         if let Some(target_set) = Gc::<set::Set>::downcast(target) {
@@ -1236,8 +1285,21 @@ impl Load {
                 ),
             ));
         };
+        // A new frame must not begin before the current one ends (PEP 3154); its header
+        // may lie at the tail of the current frame if it drains it.
+        if let Some(end) = self.frame_end {
+            if self.next < end {
+                return Err(unpickling_error(
+                    rt,
+                    "beginning of a new frame before end of current frame",
+                ));
+            }
+            self.frame_end = None;
+        }
         self.read(rt, length)?;
         self.next -= length;
+        // Reads stop at the frame's end until it is fully read.
+        self.frame_end = Some(self.next + length);
         Ok(())
     }
 
@@ -1372,6 +1434,7 @@ impl Load {
         *data.input.borrow_mut() = self.input;
         data.next_read.set(self.next);
         data.prefetched.set(self.prefetched);
+        data.frame_end.set(self.frame_end);
     }
 }
 
@@ -1467,6 +1530,7 @@ fn run_load(rt: &mut Rt, this: Value) -> PyResult<Value> {
         input: core::mem::take(&mut *data.input.borrow_mut()),
         next: data.next_read.get(),
         prefetched: data.prefetched.get(),
+        frame_end: data.frame_end.get(),
         read: optional(field(rt, this, READ)),
         readline: optional(field(rt, this, READLINE)),
         readinto: optional(field(rt, this, READINTO)),
@@ -1534,6 +1598,7 @@ fn unpickler_init(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> P
         data.input.borrow_mut().clear();
         data.next_read.set(0);
         data.prefetched.set(0);
+        data.frame_end.set(None);
     }
     configure(rt, this, options)?;
     Ok(Value::NONE)

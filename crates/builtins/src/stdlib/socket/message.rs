@@ -32,7 +32,9 @@ fn cmsg_len(length: usize) -> Option<usize> {
 }
 
 fn cmsg_space(length: usize) -> Option<usize> {
-    if length > LIMIT {
+    // CPython compares with `CMSG_SPACE(1)`, which counts the padding before and after.
+    // SAFETY: CMSG_SPACE is pure arithmetic on its argument.
+    if length > LIMIT - unsafe { libc::CMSG_SPACE(1) } as usize {
         return None;
     }
     // SAFETY: CMSG_SPACE is pure arithmetic; length <= INT_MAX cannot overflow c_uint.
