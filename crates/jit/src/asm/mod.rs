@@ -41,6 +41,22 @@ use crate::trace::ExitSnapshot;
 
 pub use ra::{MAX_SPILL, Reg, RegSet, has_reg};
 
+/// An immediate-int sum with a term reduced by the same positive modulus. One subtraction
+/// often suffices, especially when a loop carries residues. This is a profitability hint,
+/// not a range proof: a PHI can change either operand and the entry values are arbitrary.
+fn is_modular_sum(ir: &IrBuf, ins: IrIns) -> bool {
+    let m = ins.ref2();
+    if ins.op() != IrOp::MOD || ir.op(m) != IrOp::KINT || ir.payload(m) as i64 <= 0 {
+        return false;
+    }
+    let sum = ir.ins(ins.ref1());
+    matches!(sum.op(), IrOp::ADD | IrOp::ADDOV)
+        && [sum.ref1(), sum.ref2()].into_iter().any(|term| {
+            let term = ir.ins(term);
+            term.op() == IrOp::MOD && term.ref2() == m
+        })
+}
+
 /// Registers used by a conditional, noncollecting write barrier call.
 struct BarrierCall {
     addr: usize,

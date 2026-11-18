@@ -1134,6 +1134,9 @@ fn python_sar(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError>
 /// whose quotient leaves the int range); the quotient rounds toward minus infinity and the
 /// remainder takes the divisor's sign.
 fn floordiv_mod(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    if super::is_modular_sum(cx.ir, ins) {
+        return modular_sum(cx, r, ins);
+    }
     let floordiv = ins.op() == IrOp::FLOORDIV;
     let dst = cx.dest(r, GPRS)?;
     let left = cx.alloc1(ins.ref1(), GPRS)?;
@@ -1238,6 +1241,59 @@ fn floordiv_mod(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmErro
     cx.be
         .emit(enc::shift_imm(Shift::Asr, Width::X, TMP2, y, 17))?;
     cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP, x, 17))
+}
+
+/// Try `x >= m ? x - m : x` (signed); an unsigned compare then recognizes exactly
+/// `[0, m)`. Otherwise divide the congruent candidate. Keeping both operands shifted gives
+/// an unscaled quotient and an already-shifted remainder, including for negative `x`.
+fn modular_sum(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = cx.dest(r, GPRS)?;
+    let x = hint_alloc(cx, ins.ref1(), dst, GPRS)?;
+    let m = cx.alloc1(ins.ref2(), GPRS.without(x).without(dst))?;
+    let (dst, x, m) = (gpr(dst), gpr(x), gpr(m));
+    let done = cx.be.e.addr();
+    // Slow path: rem + (m & (rem >> 63)) is Python's nonnegative remainder.
+    cx.be.emit(enc::add_shifted(
+        AddSub::Add,
+        Width::X,
+        dst,
+        TMP,
+        TMP2,
+        Shift::Lsl,
+        0,
+    ))?;
+    cx.be.emit(enc::logical_reg(
+        Logic::And,
+        Width::X,
+        TMP2,
+        m,
+        TMP,
+        Shift::Asr,
+        63,
+    ))?;
+    cx.be
+        .emit(enc::mul3(enc::MulOp::Msub, Width::X, TMP, TMP, m, dst))?;
+    cx.be
+        .emit(enc::data_reg(DataReg::Sdiv, Width::X, TMP, dst, m))?;
+    cx.be.e.b_cond(Cond::Lo, done).map_err(asm_error)?;
+    cx.be.emit(enc::cmp(Width::X, dst, m, Shift::Lsl, 0))?;
+    cx.be.emit(enc::cond_select(
+        CondSel::Csel,
+        Width::X,
+        dst,
+        TMP,
+        x,
+        Cond::Ge,
+    ))?;
+    cx.be.emit(enc::add_shifted(
+        AddSub::Subs,
+        Width::X,
+        TMP,
+        x,
+        m,
+        Shift::Lsl,
+        0,
+    ))
 }
 
 /// Python `a // b` and `a % b` on wide ints (raw 64-bit words, jit-ir.md §2.1): exit for

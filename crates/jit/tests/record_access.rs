@@ -832,6 +832,12 @@ class Rng:
         self.state = (1664525 * self.state + 1013904223) % 4294967296
         return self.state
 
+def modular_pair(seed):
+    a, b = 0, seed
+    for _ in range(35):
+        a, b = b, (a + b) % 29
+    return b
+
 def big_lcg(n):
     rng = Rng()
     total = 0
@@ -1755,6 +1761,31 @@ fn string_concatenation_chains_build_once() {
         int(52_300),
         "str_joins(300)"
     );
+}
+
+#[test]
+fn modular_sum_handles_unreduced_loop_entries() {
+    let mut fixture = Fixture::start(true);
+    // After the pre-roll the next dividend is seed + seed % 29. Cover both sides of
+    // the single-subtraction range, negative dividends, and an overflowing sum.
+    for seed in [
+        1,
+        -29,
+        -1,
+        -30,
+        14,
+        29,
+        43,
+        58,
+        Value::INT_MIN,
+        Value::INT_MAX,
+    ] {
+        let (mut a, mut b) = (0, seed);
+        for _ in 0..35 {
+            (a, b) = (b, (a + b).rem_euclid(29));
+        }
+        assert_eq!(fixture.call("modular_pair", seed), int(b), "seed {seed}");
+    }
 }
 
 /// Int arithmetic whose operands or results leave the immediate range records wide `i64`

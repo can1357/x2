@@ -1404,6 +1404,27 @@ fn floordiv_mod(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmErro
     cx.scratch(RegSet::single(RDX))?;
     let divisor = gpr(cx.alloc1(ins.ref2(), GPRS.without(RAX).without(RDX))?);
     let (rax, rdx) = (gpr(RAX), gpr(RDX));
+    if super::is_modular_sum(cx.ir, ins) {
+        // Try one subtraction first, as on arm64. Keep the original in rax for idiv
+        // when the candidate is negative or still >= the divisor.
+        let e = &mut cx.be.e;
+        if dst != RDX {
+            e.mov_rr(Width::W64, gpr(dst), rdx);
+        }
+        let done = e.addr();
+        e.alu_rr(Alu::Add, Width::W64, rdx, TMP);
+        e.alu_rr(Alu::And, Width::W64, TMP, divisor);
+        e.shift_ri(Shift::Sar, Width::W64, TMP, 63);
+        e.mov_rr(Width::W64, TMP, rdx);
+        e.idiv_r(Width::W64, divisor);
+        e.cqo();
+        e.jcc(Cond::B, done).map_err(asm_error)?;
+        e.alu_rr(Alu::Cmp, Width::W64, rdx, divisor);
+        e.cmov_rr(Cond::L, Width::W64, rdx, rax);
+        e.alu_rr(Alu::Sub, Width::W64, rdx, divisor);
+        e.mov_rr(Width::W64, rdx, rax);
+        return cx.left(RAX, ins.ref1());
+    }
     // Program order: rax = a, zero check, cqo, idiv, sign fix-up, result.
     if floordiv {
         if wide {
