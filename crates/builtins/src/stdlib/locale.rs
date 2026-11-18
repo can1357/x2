@@ -469,6 +469,9 @@ const LANGINFO: &[(&str, libc::nl_item, c_int)] = &[
     ("ALT_DIGITS", libc::ALT_DIGITS, libc::LC_TIME),
     ("YESEXPR", libc::YESEXPR, libc::LC_MESSAGES),
     ("NOEXPR", libc::NOEXPR, libc::LC_MESSAGES),
+    // glibc's `date(1)` format, `_NL_ITEM(LC_TIME, 0x6C)`.
+    #[cfg(target_os = "linux")]
+    ("_DATE_FMT", 0x2006C, libc::LC_TIME),
 ];
 
 /// `nl_langinfo(item)` copied; glibc's NUL-separated `ERA`/`ALT_DIGITS` lists become
@@ -546,6 +549,132 @@ fn getencoding(rt: &mut Rt, _: Value) -> PyResult<Value> {
     decode_locale(rt, &codeset)
 }
 
+// glibc's built-in libintl (`<libintl.h>`): CPython has the gettext functions where it is.
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn gettext(message: *const c_char) -> *mut c_char;
+    fn dgettext(domain: *const c_char, message: *const c_char) -> *mut c_char;
+    fn dcgettext(domain: *const c_char, message: *const c_char, category: c_int) -> *mut c_char;
+    fn textdomain(domain: *const c_char) -> *mut c_char;
+    fn bindtextdomain(domain: *const c_char, directory: *const c_char) -> *mut c_char;
+    fn bind_textdomain_codeset(domain: *const c_char, codeset: *const c_char) -> *mut c_char;
+}
+
+/// A `str` argument as a C string (the `s` and, with `none`, `z` formats); `position` is the
+/// argument's number in the message, `None` for a function of one argument.
+#[cfg(target_os = "linux")]
+fn text_argument(
+    rt: &mut Rt,
+    value: Value,
+    function: &str,
+    position: Option<u8>,
+    none: bool,
+) -> PyResult<Option<CString>> {
+    if none && value.is_none() {
+        return Ok(None);
+    }
+    let Some(text) = Gc::<string::Str>::downcast(value) else {
+        let argument = position.map_or_else(|| "argument".to_owned(), |n| format!("argument {n}"));
+        let wanted = if none { "str or None" } else { "str" };
+        let found = crate::stdlib::posixsubprocess::argument_type(rt, value);
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("{function}() {argument} must be {wanted}, not {found}"),
+        ));
+    };
+    CString::new(text.to_string())
+        .map(Some)
+        .map_err(|_| rt.raise(Exc::ValueError, "embedded null character"))
+}
+
+/// A C string the C library returned, decoded as `PyUnicode_DecodeLocale` does.
+#[cfg(target_os = "linux")]
+fn decode_result(rt: &mut Rt, result: *const c_char) -> PyResult<Value> {
+    // SAFETY: the libintl functions return NUL-terminated strings, copied at once.
+    let text = unsafe { CStr::from_ptr(result) }.to_bytes().to_vec();
+    decode_locale(rt, &text)
+}
+
+/// A pointer to `text`, or null for `None`.
+#[cfg(target_os = "linux")]
+fn optional_pointer(text: Option<&CString>) -> *const c_char {
+    text.map_or(core::ptr::null(), |text| text.as_ptr())
+}
+
+#[cfg(target_os = "linux")]
+fn gettext_function(rt: &mut Rt, _: Value, message: Value) -> PyResult<Value> {
+    let message = text_argument(rt, message, "gettext", None, false)?.expect("str");
+    // SAFETY: a NUL-terminated message.
+    let result = unsafe { gettext(message.as_ptr()) };
+    decode_result(rt, result)
+}
+
+#[cfg(target_os = "linux")]
+fn dgettext_function(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let domain = text_argument(rt, args[0], "dgettext", Some(1), true)?;
+    let message = text_argument(rt, args[1], "dgettext", Some(2), false)?.expect("str");
+    // SAFETY: NUL-terminated strings or a null domain.
+    let result = unsafe { dgettext(optional_pointer(domain.as_ref()), message.as_ptr()) };
+    decode_result(rt, result)
+}
+
+#[cfg(target_os = "linux")]
+fn dcgettext_function(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let domain = text_argument(rt, args[0], "dcgettext", Some(1), true)?;
+    let message = text_argument(rt, args[1], "dcgettext", Some(2), false)?.expect("str");
+    let category = clinic::c_int(rt, args[2], 0)?;
+    // SAFETY: NUL-terminated strings or a null domain.
+    let result =
+        unsafe { dcgettext(optional_pointer(domain.as_ref()), message.as_ptr(), category) };
+    decode_result(rt, result)
+}
+
+#[cfg(target_os = "linux")]
+fn textdomain_function(rt: &mut Rt, _: Value, domain: Value) -> PyResult<Value> {
+    let domain = text_argument(rt, domain, "textdomain", None, true)?;
+    // SAFETY: a NUL-terminated domain or null (a query).
+    let result = unsafe { textdomain(optional_pointer(domain.as_ref())) };
+    if result.is_null() {
+        let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOMEM);
+        return Err(crate::stdlib::posix::fd::raise_errno(rt, error, Value::NONE));
+    }
+    decode_result(rt, result)
+}
+
+#[cfg(target_os = "linux")]
+fn bindtextdomain_function(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let domain = text_argument(rt, args[0], "bindtextdomain", Some(1), false)?.expect("str");
+    if domain.as_bytes().is_empty() {
+        return Err(locale_error(rt, "domain must be a non-empty string"));
+    }
+    let directory = if args[1].is_none() {
+        None
+    } else {
+        Some(crate::stdlib::posixsubprocess::fs_path(rt, args[1])?)
+    };
+    // SAFETY: NUL-terminated strings or a null directory (a query).
+    let result = unsafe { bindtextdomain(domain.as_ptr(), optional_pointer(directory.as_ref())) };
+    if result.is_null() {
+        let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOMEM);
+        return Err(crate::stdlib::posix::fd::raise_errno(rt, error, Value::NONE));
+    }
+    decode_result(rt, result)
+}
+
+#[cfg(target_os = "linux")]
+fn bind_textdomain_codeset_function(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let domain =
+        text_argument(rt, args[0], "bind_textdomain_codeset", Some(1), false)?.expect("str");
+    let codeset = text_argument(rt, args[1], "bind_textdomain_codeset", Some(2), true)?;
+    // SAFETY: NUL-terminated strings or a null codeset (a query).
+    let result =
+        unsafe { bind_textdomain_codeset(domain.as_ptr(), optional_pointer(codeset.as_ref())) };
+    if result.is_null() {
+        return Ok(Value::NONE);
+    }
+    decode_result(rt, result)
+}
+
 static FUNCTIONS: &[MethodDef] = &[
     MethodDef::method(
         "setlocale",
@@ -567,6 +696,46 @@ static FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("strxfrm", NativeFn::OneArg(strxfrm)),
     MethodDef::method("nl_langinfo", NativeFn::OneArg(nl_langinfo)),
     MethodDef::method("getencoding", NativeFn::NoArgs(getencoding)),
+    #[cfg(target_os = "linux")]
+    MethodDef::method("gettext", NativeFn::OneArg(gettext_function)),
+    #[cfg(target_os = "linux")]
+    MethodDef::method(
+        "dgettext",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: dgettext_function,
+        },
+    ),
+    #[cfg(target_os = "linux")]
+    MethodDef::method(
+        "dcgettext",
+        NativeFn::Positional {
+            min: 3,
+            max: 3,
+            f: dcgettext_function,
+        },
+    ),
+    #[cfg(target_os = "linux")]
+    MethodDef::method("textdomain", NativeFn::OneArg(textdomain_function)),
+    #[cfg(target_os = "linux")]
+    MethodDef::method(
+        "bindtextdomain",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: bindtextdomain_function,
+        },
+    ),
+    #[cfg(target_os = "linux")]
+    MethodDef::method(
+        "bind_textdomain_codeset",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: bind_textdomain_codeset_function,
+        },
+    ),
 ];
 
 /// Creates `_locale`, the C-library layer under the `locale` module.

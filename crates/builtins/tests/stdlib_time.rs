@@ -32,13 +32,15 @@ fn run_configured(source: &str, config: vm::VmConfig) {
 fn native_record_roots_under_gc_stress() {
     run_configured(
         r"
-import time
+import sys, time
+# gmtime's zone name is the C library's: 'UTC' on macOS, 'GMT' with glibc (CPython alike).
+GMT_ZONE = 'GMT' if sys.platform == 'linux' else 'UTC'
 s = time.gmtime(0)
 t = time.struct_time(tuple(s), {'tm_zone': 'UTC', 'tm_gmtoff': 3600})
 info = time.get_clock_info('monotonic')
 assert time.strftime('%Y-%m-%d %Z', t) == '1970-01-01 UTC'
 assert t.tm_gmtoff == 3600
-assert s.tm_zone == 'UTC'
+assert s.tm_zone == GMT_ZONE
 assert info.monotonic is True
 assert info.resolution > 0
 ",
@@ -49,7 +51,9 @@ assert info.resolution > 0
 #[test]
 fn clocks_and_calendar_records() {
     run(r"
-import time
+import sys, time
+# gmtime's zone name is the C library's: 'UTC' on macOS, 'GMT' with glibc (CPython alike).
+GMT_ZONE = 'GMT' if sys.platform == 'linux' else 'UTC'
 assert isinstance(time.time(), float)
 assert isinstance(time.time_ns(), int)
 assert abs(time.time_ns() / 1_000_000_000 - time.time()) < 1
@@ -75,24 +79,24 @@ s = time.gmtime(0)
 assert isinstance(s, tuple)
 assert type(s) is time.struct_time
 assert tuple(s) == (1970, 1, 1, 0, 0, 0, 3, 1, 0)
-assert s.tm_zone == 'UTC'
+assert s.tm_zone == GMT_ZONE
 assert s.tm_gmtoff == 0
 assert repr(s) == 'time.struct_time(tm_year=1970, tm_mon=1, tm_mday=1, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=3, tm_yday=1, tm_isdst=0)'
 assert time.struct_time.n_fields == 11
 assert time.struct_time.n_sequence_fields == 9
 assert time.struct_time.n_unnamed_fields == 0
 assert time.struct_time.__match_args__ == ('tm_year', 'tm_mon', 'tm_mday', 'tm_hour', 'tm_min', 'tm_sec', 'tm_wday', 'tm_yday', 'tm_isdst')
-t = time.struct_time(tuple(s), {'tm_zone': 'UTC', 'tm_gmtoff': 0})
+t = time.struct_time(tuple(s), {'tm_zone': GMT_ZONE, 'tm_gmtoff': 0})
 assert t == s
 assert hash(t) == hash(s)
-assert t.tm_zone == 'UTC'
+assert t.tm_zone == GMT_ZONE
 assert t.tm_gmtoff == 0
 assert len(t) == 9
 assert time.struct_time(tuple(s)).tm_zone is None
 assert time.struct_time(tuple(s) + ('UTC', 3600)).tm_gmtoff == 3600
 assert time.gmtime(-0.1).tm_sec == 59
 assert time.asctime(s) == 'Thu Jan  1 00:00:00 1970'
-assert time.strftime('%Y-%m-%d %H:%M:%S %j %w %Z', s) == '1970-01-01 00:00:00 001 4 UTC'
+assert time.strftime('%Y-%m-%d %H:%M:%S %j %w %Z', s) == '1970-01-01 00:00:00 001 4 ' + GMT_ZONE
 assert time.strftime('a\0b\ud800%Y', s) == 'a\0b\ud8001970'
 assert time.strftime('%Z', time.struct_time(tuple(s) + ('a\0b', 0))) == 'a'
 try:

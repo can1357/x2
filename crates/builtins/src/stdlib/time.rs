@@ -89,6 +89,7 @@ const CLOCKS: &[(&str, i64)] = &[
     ("CLOCK_MONOTONIC_RAW", 4),
     ("CLOCK_PROCESS_CPUTIME_ID", 2),
     ("CLOCK_THREAD_CPUTIME_ID", 3),
+    ("CLOCK_BOOTTIME", 7),
 ];
 
 fn clock_id(name: &str) -> c_int {
@@ -100,7 +101,11 @@ fn clock_id(name: &str) -> c_int {
 }
 
 fn os_error(rt: &mut Rt) -> objects::Raised {
-    let error = std::io::Error::last_os_error();
+    os_error_from(rt, &std::io::Error::last_os_error())
+}
+
+/// `OSError(errno, strerror)` for `error`.
+fn os_error_from(rt: &mut Rt, error: &std::io::Error) -> objects::Raised {
     let errno = error.raw_os_error().unwrap_or(22);
     let message = error.to_string();
     // std's Display appends " (os error N)"; OSError formats that itself.
@@ -994,6 +999,58 @@ macro_rules! one_argument {
     };
 }
 
+/// `pthread_getcpuclockid(thread_id)`: the CPU-time clock of a thread of this interpreter.
+///
+/// CPython hands any integer to `pthread_getcpuclockid(3)`, which glibc dereferences as a
+/// `pthread_t`; only the idents of this interpreter's threads name a live thread here, any other
+/// raises `OSError(ESRCH)`.
+#[cfg(target_os = "linux")]
+fn pthread_getcpuclockid(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = args.first().copied().unwrap_or(Value::NONE);
+    if !(value.is_int_or_bool() || rt.has_type_flags(value, objects::TypeFlags::INT_SUBCLASS)) {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "pthread_getcpuclockid() argument 1 must be int, not {}",
+                crate::stdlib::posixsubprocess::argument_type(rt, value)
+            ),
+        ));
+    }
+    // `unsigned long` with bitwise conversion (`k`): the low 64 bits.
+    let id: libc::pthread_t = int::with_big(value, |integer| {
+        let low = integer.iter_u64_digits().next().unwrap_or(0);
+        if integer.sign() == num_bigint::Sign::Minus {
+            low.wrapping_neg()
+        } else {
+            low
+        }
+    });
+    // SAFETY: pthread_self has no preconditions.
+    let current = unsafe { libc::pthread_self() };
+    // SAFETY: native functions run only in a VmThread, whose Rt is its first field.
+    if id != current && !unsafe { VmThread::from_rt(rt) }.is_thread_ident(id) {
+        let error = std::io::Error::from_raw_os_error(libc::ESRCH);
+        return Err(os_error_from(rt, &error));
+    }
+    let mut clock: libc::clockid_t = 0;
+    // SAFETY: `id` is a live thread of this interpreter and `clock` is writable.
+    let result = unsafe { libc::pthread_getcpuclockid(id, &raw mut clock) };
+    if result != 0 {
+        let error = std::io::Error::from_raw_os_error(result);
+        return Err(os_error_from(rt, &error));
+    }
+    int::from_i64(rt, i64::from(clock))
+}
+
+#[cfg(target_os = "linux")]
+varargs_function!(
+    pthread_getcpuclockid_varargs,
+    pthread_getcpuclockid,
+    "pthread_getcpuclockid",
+    "pthread_getcpuclockid",
+    (1, 1),
+    Arity::ParseTuple
+);
 one_argument!(clock_getres_one, clock_getres);
 one_argument!(get_clock_info_one, get_clock_info);
 varargs_function!(
@@ -1106,6 +1163,11 @@ static METHODS: &[MethodDef] = &[
         NativeFn::Keywords(clock_settime_ns_varargs),
     ),
     MethodDef::method("tzset", NativeFn::NoArgs(tzset)),
+    #[cfg(target_os = "linux")]
+    MethodDef::method(
+        "pthread_getcpuclockid",
+        NativeFn::Keywords(pthread_getcpuclockid_varargs),
+    ),
 ];
 
 /// Creates the native `time` module and registers its struct-sequence type.

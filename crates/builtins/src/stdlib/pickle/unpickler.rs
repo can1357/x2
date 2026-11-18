@@ -237,8 +237,11 @@ impl Load {
 
     /// CPython's `input_len`: the end of the readable input, capped at the current frame's
     /// end while one is open.
-    fn input_len(&self) -> usize {
-        self.frame_end.unwrap_or(self.input.len())
+    const fn input_len(&self) -> usize {
+        match self.frame_end {
+            Some(end) => end,
+            None => self.input.len(),
+        }
     }
 
     /// `_Unpickler_LeaveFrame`: a read reached the end of the current frame. With `straddle`

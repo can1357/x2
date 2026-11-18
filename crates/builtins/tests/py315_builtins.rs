@@ -7,9 +7,13 @@ use vm::Driver;
 
 #[test]
 fn python_315_builtins_behave_as_cpython() {
+    run(PROGRAM);
+}
+
+fn run(program: &str) {
     let mut vm = support::start(support::config(Driver::Match, false, false));
     builtins::install(&mut vm).expect("install");
-    let unit = support::compile(&mut vm, PROGRAM, "<py315 builtins>");
+    let unit = support::compile(&mut vm, program, "<py315 builtins>");
     let code = vm
         .load_code(&unit)
         .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
@@ -18,6 +22,78 @@ fn python_315_builtins_behave_as_cpython() {
     let function = vm::function::new(&mut vm, code, globals, builtins).expect("function");
     vm::call::run_with_locals(&mut vm, function, globals)
         .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+}
+
+#[test]
+fn bytearray_prefix_consumption_refill_and_reentrant_aliases() {
+    run(r#"
+b = bytearray(range(64))
+expected = bytes(b)
+for i in range(96):
+    if i % 2:
+        assert b.take_bytes(5) == expected[:5]
+    else:
+        del b[:5]
+    block = bytes([i]) * 5
+    b.extend(block)
+    expected = expected[5:] + block
+    assert b == expected
+b[:32] = b'X'
+expected = b'X' + expected[32:]
+b.resize(5)
+assert b == expected[:5]
+b.resize(8)
+assert b == expected[:5] + b'\0\0\0'
+expected = bytes(b) * 2
+b.extend(b)
+assert b == expected
+try:
+    b += b
+except BufferError:
+    pass
+else:
+    raise AssertionError("nonempty self-concatenation must pin the RHS")
+assert b.take_bytes() == expected
+b += b
+assert b == b''
+
+class Index:
+    def __index__(self):
+        del b[:2]
+        return -1
+b.extend(b'abcde')
+assert b.take_bytes(Index()) == b'cd' and b == b'e'
+import sys
+try:
+    b.resize(sys.maxsize)
+except MemoryError:
+    pass
+else:
+    raise AssertionError("capacity must include room for the trailing NUL")
+assert b == b'e'
+
+class Provider:
+    def __buffer__(self, flags):
+        b.append(33)
+        return memoryview(self.source)
+    def __release_buffer__(self, view):
+        released.append(bytes(b))
+
+p = Provider()
+p.source = b'x'
+released = []
+b.extend(p)
+b += p
+assert released == [b'ex!', b'ex!!x']
+p.source = b
+try:
+    b += p
+except BufferError:
+    pass
+else:
+    raise AssertionError("resize while the provider exports the receiver")
+assert released[-1] == b'ex!!x!' and b == b'ex!!x!'
+"#);
 }
 
 const PROGRAM: &str = r#"

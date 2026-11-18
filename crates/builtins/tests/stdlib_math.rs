@@ -284,8 +284,10 @@ assert bits(math.fmax(1, 2)) == bits(2.0) and bits(math.fmin(1, 2)) == bits(1.0)
 assert bits(math.fmax(nan, 1)) == bits(1.0) and bits(math.fmax(1, nan)) == bits(1.0)
 assert bits(math.fmin(nan, 1)) == bits(1.0) and bits(math.fmin(1, nan)) == bits(1.0)
 assert math.isnan(math.fmax(nan, nan)) and math.isnan(math.fmin(nan, nan))
-assert bits(math.fmax(0.0, -0.0)) == bits(0.0) and bits(math.fmax(-0.0, 0.0)) == bits(0.0)
-assert bits(math.fmin(0.0, -0.0)) == bits(-0.0) and bits(math.fmin(-0.0, 0.0)) == bits(-0.0)
+# Equal zeros: macOS's oracle orders +0.0 above -0.0; on Linux (x86-64) it returns the first.
+first = sys.platform == 'linux'
+assert bits(math.fmax(0.0, -0.0)) == bits(0.0) and bits(math.fmax(-0.0, 0.0)) == bits(-0.0 if first else 0.0)
+assert bits(math.fmin(0.0, -0.0)) == bits(0.0 if first else -0.0) and bits(math.fmin(-0.0, 0.0)) == bits(-0.0)
 assert bits(math.fmax(-inf, inf)) == bits(inf) and bits(math.fmin(-inf, inf)) == bits(-inf)
 assert type(math.fmax(True, 2)) is float
 assert err(math.fmax, 1) == 'TypeError: fmax expected 2 arguments, got 1'
@@ -4207,6 +4209,90 @@ const MULTI: &[(&str, &[u64], u64)] = &[
     ),
 ];
 
+/// The Linux oracle's bits where they differ from the tables above (glibc's libm and no FMA
+/// contraction on x86-64): `UNARY` and `MULTI` evaluated by the box's CPython 3.15.2, by function
+/// name and argument bits.
+#[cfg(target_os = "linux")]
+const PLATFORM_DIFFERENCES: &[(&str, &[u64], u64)] = &[
+    ("acos", &[0x3fe0000000000000], 0x3ff0c152382d7366),
+    ("acos", &[0x3fe14f0aaf991be0], 0x3feffa316ce9fe21),
+    ("acos", &[0x3fb9e4a3e89f6700], 0x3ff782fb6991b745),
+    ("acosh", &[0x4000000000000000], 0x3ff5124271980435),
+    ("asin", &[0x3fe0000000000000], 0x3fe0c152382d7366),
+    ("asin", &[0xbfe0000000000000], 0xbfe0c152382d7366),
+    ("asinh", &[0x4022be591255a724], 0x4007782f3ba9f65e),
+    ("asinh", &[0xc0167b9382ef6eac], 0xc0036b5ba44b4b3c),
+    ("asinh", &[0xc0134abeb984948c], 0xc002378ac52d0ee3),
+    ("atan", &[0x3fe0000000000000], 0x3fddac670561bb4f),
+    ("atan", &[0x4000000000000000], 0x3ff1b6e192ebbe44),
+    ("atan", &[0xbfe0000000000000], 0xbfddac670561bb4f),
+    ("cbrt", &[0x4000000000000000], 0x3ff428a2f98d728c),
+    ("cbrt", &[0xc00f029e50085fc0], 0xbff922414bb058b8),
+    ("cbrt", &[0x40063619e66cd090], 0x3ff67ce49c25bb12),
+    ("cbrt", &[0xc01eb0fd9ccf9858], 0xbfff8ec5be49b54a),
+    ("cbrt", &[0xc021387cc90c9f5f], 0xc000659ed67353a5),
+    ("cbrt", &[0x401b9091c6319020], 0x3ffe728d5bab1bc1),
+    ("cbrt", &[0x40210d0827255546], 0x400057c855316b4b),
+    ("cos", &[0xbfe781803aee1e20], 0x3fe7bf80fd0d2f32),
+    ("cosh", &[0xbfee19863b77d8a0], 0x3ff79d95aaeb6435),
+    ("cosh", &[0x4010c63b2431bf36], 0x4040919992770bd5),
+    ("cosh", &[0xc01a207b495dd95b], 0x407574a3608d8f40),
+    ("erf", &[0x3ff0000000000000], 0x3feaf767a741088b),
+    ("erf", &[0x01a56e1fc2f8f359], 0x01a82e6d98711d3a),
+    ("erf", &[0x3fcf8c66e4849980], 0x3fd172028d3f8f66),
+    ("erf", &[0x4015c3dba5d1c304], 0x3fefffffffffff81),
+    ("erfc", &[0x3ff0000000000000], 0x3fc4226162fbddd5),
+    ("erfc", &[0x4000000000000000], 0x3f7328f5ec350e67),
+    ("erfc", &[0x400af691ac0fe024], 0x3ebf74bd45b32d03),
+    ("erfc", &[0x3fed18b554e22400], 0x3fc967c401e0c73e),
+    ("erfc", &[0x40099e6e1fb33450], 0x3ed8e0d419a45f56),
+    ("expm1", &[0x3ff0000000000000], 0x3ffb7e151628aed2),
+    ("expm1", &[0x401451b06466d220], 0x4063f79c07c6f7f4),
+    ("expm1", &[0x4005bd3bafcb0e54], 0x402c4822abfbc39c),
+    ("gamma", &[0x400e85d99b0b4f24], 0x4013203c012b7753),
+    ("gamma", &[0x3ffe8244e7d0d168], 0x3feeda074a179563),
+    ("lgamma", &[0xc00f8dec1287fba4], 0xbfc9cfec2033b9b8),
+    ("lgamma", &[0x40095a6bd0d16150], 0x3feb5a3f677261a0),
+    ("lgamma", &[0x40187208a8a21cf0], 0x4013ea171f12f81f),
+    ("lgamma", &[0xc007dbf5514bc9f0], 0x40022a80c1649bd8),
+    ("lgamma", &[0x401f71c8f8355a6c], 0x40207e378781131e),
+    ("lgamma", &[0xbfecd18de1ed8aa0], 0x4002e87020b9e726),
+    ("lgamma", &[0xc0062465aa962f58], 0x3fa5c2143870dec0),
+    ("lgamma", &[0xbffb33b2550b7b08], 0x3fed813a6bd0faa8),
+    ("lgamma", &[0x401fc01e41872aa4], 0x4020cca25bee0023),
+    ("lgamma", &[0x4022ad807fde80ba], 0x4026ac5f2dc12834),
+    ("lgamma", &[0x400f8f133b273ef8], 0x3ffb91211fd72d42),
+    ("log10", &[0x401f9d5131bcd264], 0x3fecbafedb692a00),
+    ("log1p", &[0x4000000000000000], 0x3ff193ea7aad030a),
+    ("sin", &[0x4019fb84ef87f464], 0x3fcafcf568ba1e1f),
+    ("sinh", &[0x4000000000000000], 0x400d03cf63b6e1a0),
+    ("sinh", &[0xc0156487c75f062e], 0xc05a4705083d6c24),
+    ("sinh", &[0xc01f44326e1c0be6], 0xc09362e68c9dfe83),
+    ("sinh", &[0x3ff376b4efb41328], 0x3ff8a1d49bbdb5ec),
+    ("tan", &[0x3ff0000000000000], 0x3ff8eb245cbee3a6),
+    ("tan", &[0x54b249ad2594c37d], 0xbfda5807d6f76f7d),
+    ("tan", &[0x3ff19982e474e620], 0x3fff6f397637f802),
+    ("tan", &[0xc00fb99ee5e6f4f4], 0xbff149785d56be13),
+    ("tan", &[0xc016656edf049501], 0x3fea18b1758eecf4),
+    ("tan", &[0x401b9d322c0ab974], 0x3fe6dc61501db9a7),
+    ("tan", &[0x401dcd7b63283ef8], 0x4002bf8bbcdedb74),
+    ("tan", &[0xbff39a0398a2e678], 0xc0063665982dc7ed),
+    ("tan", &[0xc0205dd254236272], 0x400769852f016a11),
+    ("tan", &[0x40091941b7f22db8], 0xbf71733f8f3909c6),
+    ("tanh", &[0xbfe0dfc752b55b80], 0xbfdeeed5ac4bcd88),
+];
+/// None outside Linux: the tables are the macOS oracle's.
+#[cfg(not(target_os = "linux"))]
+const PLATFORM_DIFFERENCES: &[(&str, &[u64], u64)] = &[];
+
+/// The oracle's bits on this platform for `name(*inputs)`, `expected` being macOS's.
+fn platform_expected(name: &str, inputs: &[u64], expected: u64) -> u64 {
+    PLATFORM_DIFFERENCES
+        .iter()
+        .find(|&&(entry, arguments, _)| entry == name && arguments == inputs)
+        .map_or(expected, |&(_, _, bits)| bits)
+}
+
 #[test]
 fn platform_libm_and_compensated_norms_match_oracle_bits() {
     let mut vm = interpreter(GcMode::Normal);
@@ -4225,16 +4311,16 @@ fn platform_libm_and_compensated_norms_match_oracle_bits() {
         assert!(actual.is_float(), "{name}: expected float");
         assert_eq!(
             actual.as_f64().to_bits(),
-            expected,
+            platform_expected(name, &[input.as_f64().to_bits()], expected),
             "{name}({:?})",
             input.as_f64()
         );
     }
-    for &(name, inputs, expected) in MULTI {
+    for &(name, inputs_bits, expected) in MULTI {
         let key = intern::intern_static(&mut vm.rt, name).expect("function name");
         let f = attribute::getattr(&mut vm.rt, module, key).expect("math function");
         // These buffers contain floats only, so no GC root range is needed.
-        let inputs: Vec<Value> = inputs
+        let inputs: Vec<Value> = inputs_bits
             .iter()
             .map(|&bits| Value::from_f64(f64::from_bits(bits)))
             .collect();
@@ -4245,7 +4331,7 @@ fn platform_libm_and_compensated_norms_match_oracle_bits() {
         assert!(actual.is_float(), "{name}: expected float");
         assert_eq!(
             actual.as_f64().to_bits(),
-            expected,
+            platform_expected(name, inputs_bits, expected),
             "{name} ({} coordinates)",
             inputs.len()
         );

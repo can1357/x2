@@ -28,6 +28,7 @@ pub static FUTURE_TYPE: TypeKey = TypeKey::new("_asyncio.Future");
 pub static TASK_TYPE: TypeKey = TypeKey::new("_asyncio.Task");
 /// Registry identity of `_asyncio.FutureIter`.
 pub static FUTURE_ITER_TYPE: TypeKey = TypeKey::new("_asyncio.FutureIter");
+static NATIVE_AWAITABLES: [&TypeKey; 2] = [&FUTURE_TYPE, &TASK_TYPE];
 /// Registry identity of `_asyncio.TaskStepMethWrapper`.
 pub static STEP_WRAPPER_TYPE: TypeKey = TypeKey::new("_asyncio.TaskStepMethWrapper");
 
@@ -180,6 +181,14 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
         None,
         &[],
     )?;
+    vm::coro::register_native_send(vm::coro::NativeSend {
+        ty: &FUTURE_ITER_TYPE,
+        send: iter_am_send,
+        ready: iter_ready,
+        awaitables: &NATIVE_AWAITABLES,
+        awaited: future_awaited,
+        await_ready: future_ready,
+    });
     install_type(
         vm,
         &STEP_WRAPPER_TYPE,
@@ -1227,21 +1236,57 @@ const fn iter_self(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(this)
 }
 
-/// `FutureIter_am_send` as `__next__`: yields the pending future once, then returns its result
-/// through `StopIteration`.
-fn iter_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+/// `FutureIter_am_send`: yields the pending future once; a done future's result is returned
+/// (every time, as CPython 3.15's does); an iterator without a future (after `throw()` or
+/// `close()`) returns `None`. `SEND` steps the iterator through this directly
+/// (`vm::coro::register_native_send`), without a `StopIteration`.
+fn iter_am_send(rt: &mut Rt, this: Value, _sent: Value) -> PyResult<Sent> {
     let Some(fut) = opt(rt, this, ITER_FUTURE) else {
-        return Err(rt.raise(Exc::StopIteration, ErrArg::Empty));
+        return Ok(Sent::Returned(Value::NONE));
     };
     if fut_state(rt, fut) == PENDING {
         if !flag(rt, fut, BLOCKING) {
             set_flag(rt, fut, BLOCKING, true);
-            return Ok(fut);
+            return Ok(Sent::Yielded(fut));
         }
         return Err(rt.raise(Exc::RuntimeError, "await wasn't used with future"));
     }
-    let result = future_result(rt, fut)?;
-    Err(rt.raise(Exc::StopIteration, ErrArg::Value(result)))
+    future_result(rt, fut).map(Sent::Returned)
+}
+
+/// True when [`iter_am_send`] now returns a result without raising: the future is finished
+/// with a result (not an exception, not cancelled).
+fn iter_ready(rt: &Rt, this: Value) -> bool {
+    opt(rt, this, ITER_FUTURE).is_some_and(|fut| {
+        alive(rt, fut) && fut_state(rt, fut) == FINISHED && opt(rt, fut, F_EXCEPTION).is_none()
+    })
+}
+
+/// What `await fut` gives now for an exact `Future` or `Task` whose result is ready (finished
+/// with a result): its result, with `__await__` and the first send's effects (the traceback
+/// is no longer logged); `None`, with nothing done, otherwise.
+fn future_awaited(rt: &mut Rt, fut: Value) -> Option<Value> {
+    if !future_ready(rt, fut) {
+        return None;
+    }
+    clear_log_tb(rt, fut);
+    Some(or_none(rt, fut, F_RESULT))
+}
+
+/// True when `await fut` of an exact `Future` or `Task` now gives its result
+/// ([`future_awaited`]): finished with a result, not an exception.
+fn future_ready(rt: &Rt, fut: Value) -> bool {
+    alive(rt, fut) && fut_state(rt, fut) == FINISHED && opt(rt, fut, F_EXCEPTION).is_none()
+}
+
+/// `FutureIter_iternext`: [`iter_am_send`], its result raised as `StopIteration`.
+fn iter_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let empty = opt(rt, this, ITER_FUTURE).is_none();
+    match iter_am_send(rt, this, Value::NONE)? {
+        Sent::Yielded(fut) => Ok(fut),
+        Sent::Returned(_) if empty => Err(rt.raise(Exc::StopIteration, ErrArg::Empty)),
+        Sent::Returned(result) => Err(rt.raise(Exc::StopIteration, ErrArg::Value(result))),
+    }
 }
 
 fn iter_send_method(rt: &mut Rt, this: Value, _value: Value) -> PyResult<Value> {

@@ -584,9 +584,11 @@ unsafe fn export(rt: &mut Rt, this: Value, _flags: BufferFlags) -> PyResult<Buff
         *stride = step;
         step *= dim as isize;
     }
-    let nbytes = shape.iter().product::<usize>() * itemsize;
-    // SAFETY: the memory holds `nbytes` bytes laid out C-contiguously as described and
-    // cannot be resized while the lease counts this export.
+    // `view->len = self->b_size`: after `resize()` the block is larger than the class's
+    // shape describes, and the export spans all of it (a cast to "B" sees every byte).
+    let nbytes = data.size.get().max(0) as usize;
+    // SAFETY: the memory holds `nbytes` bytes (at least the elements the shape addresses,
+    // laid out C-contiguously) and cannot be resized while the lease counts this export.
     Ok(unsafe {
         BufferExport::new(
             pointer,

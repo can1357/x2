@@ -548,7 +548,7 @@ impl State {
             }
             if complete {
                 if token.kind == TokenKind::Indent {
-                    stack.push(self.source[lo..hi].to_owned());
+                    stack.push(self.indent_text(lo, hi).to_owned());
                 } else if token.kind == TokenKind::Dedent && lo < self.source.len() {
                     stack.pop();
                 }
@@ -701,6 +701,28 @@ impl State {
         }
     }
 
+    /// The whitespace that reproduces the width of the INDENT token at `lo..hi`.
+    ///
+    /// The token spans the last physical line, but after whitespace-only `\` continuation
+    /// lines the lexer (like CPython) measures the first of them with a nonzero width.
+    fn indent_text(&self, lo: usize, hi: usize) -> &str {
+        let bytes = self.source.as_bytes();
+        let mut text = &self.source[lo..hi];
+        let mut start = lo;
+        while start >= 2 && bytes[start - 1] == b'\n' && bytes[start - 2] == b'\\' {
+            let line_start = self.source[..start - 2].rfind('\n').map_or(0, |index| index + 1);
+            let blank = &self.source[line_start..start - 2];
+            if !blank.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\x0c')) {
+                break;
+            }
+            if blank.rsplit('\x0c').next().is_some_and(|tail| !tail.is_empty()) {
+                text = blank;
+            }
+            start = line_start;
+        }
+        text
+    }
+
     fn gaps(&self, mut at: usize, end: usize, records: &mut Vec<Record>) {
         let bytes = self.source.as_bytes();
         while at < end {
@@ -768,7 +790,21 @@ impl State {
             self.line_at(record.lo)
         };
         let mut start = self.coordinate(record.lo, false);
-        let mut end = self.coordinate(record.hi, record.hi > record.lo);
+        // CPython ends an f/t-string middle that ends with a newline at the start of the
+        // next line, whose text then belongs to the token's physical lines.
+        let next_line = if matches!(record.kind, 60 | 63)
+            && record.hi > record.lo
+            && self.source.as_bytes()[record.hi - 1] == b'\n'
+        {
+            self.line_at(record.hi).filter(|next| next.start == record.hi)
+        } else {
+            None
+        };
+        let mut end = if next_line.is_some() {
+            self.coordinate(record.hi, false)
+        } else {
+            self.coordinate(record.hi, record.hi > record.lo)
+        };
         let lo = record.lo;
         let mut hi = record.hi;
         let mut newline_text = None;
@@ -808,8 +844,10 @@ impl State {
         } else if eof {
             &self.last_line
         } else if let Some(first) = line {
-            let last = self
-                .line_at(record.hi.saturating_sub(usize::from(record.hi > record.lo)))
+            let last = next_line
+                .or_else(|| {
+                    self.line_at(record.hi.saturating_sub(usize::from(record.hi > record.lo)))
+                })
                 .unwrap_or(first);
             &self.raw[first.raw_start..last.raw_end]
         } else {
@@ -933,7 +971,13 @@ impl State {
             let col = if nul { -1 } else { col };
             if eof {
                 values[1] = rt.call(rt.ty(BuiltinType::SyntaxError).value(rt), &[values[0]])?;
-                let column = if error.message.as_ref() == "unclosed bracket" {
+                // A bracket left open sits at column 0 unless a `\` continues the last line.
+                let continued = self.lines.last().is_some_and(|line| {
+                    self.raw[line.raw_start..line.raw_end]
+                        .trim_end_matches(['\n', '\r'])
+                        .ends_with('\\')
+                });
+                let column = if error.message.as_ref() == "unclosed bracket" && !continued {
                     0
                 } else {
                     self.continuation_column()

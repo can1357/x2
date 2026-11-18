@@ -399,7 +399,7 @@ pub(super) fn unit(code: Code<'_>, pc: usize, ch: u32) -> Option<bool> {
 // its delimiter. Work in poll-sized chunks, just as the scalar repeat loop does.
 fn until_byte(
     vm: &mut VmThread,
-    bytes: &[u8],
+    subject: &Subject,
     mut pos: usize,
     end: usize,
     excluded: u32,
@@ -408,7 +408,10 @@ fn until_byte(
     let needle = u8::try_from(excluded).ok().map(|b| [b]);
     while pos < end {
         let limit = (pos + (4096 - (*steps & 4095))).min(end);
-        let found = needle.and_then(|b| xutf::find::<xutf::Utf8>(&bytes[pos..limit], &b));
+        let found = needle.and_then(|b| {
+            let bytes = subject.narrow(&vm.rt).expect("one-byte subject");
+            xutf::find::<xutf::Utf8>(&bytes[pos..limit], &b)
+        });
         *steps += found.map_or(limit - pos, |offset| offset + 1);
         if *steps & 4095 == 0 {
             vm.service_poll()?;
@@ -460,6 +463,10 @@ pub(super) fn run(
     };
     let mut alternatives = Vec::<State>::new();
     let mut beginning = start;
+    // `AT` (6) with `AT_BEGINNING` (0) or `AT_BEGINNING_STRING` (2) first.
+    let anchored = matches!(mode, Mode::Search)
+        && code.get(entry) == Some(6)
+        && matches!(code.get(entry + 1), Some(0 | 2));
     while beginning <= last_start {
         if let Some(prefix) = filter {
             let Some((found, complete_width)) = prefix.find(vm, subject, beginning, end, &mut steps)?
@@ -783,9 +790,12 @@ pub(super) fn run(
                                 Some(20) => code.get(pc + 5),
                                 _ => None,
                             };
-                            if let (Some(delimiter), Some(bytes)) = (excluded, subject.narrow()) {
-                                state.pos =
-                                    until_byte(vm, bytes, state.pos, target, delimiter, &mut steps)?;
+                            if let Some(delimiter) = excluded
+                                && subject.narrow(&vm.rt).is_some()
+                            {
+                                state.pos = until_byte(
+                                    vm, subject, state.pos, target, delimiter, &mut steps,
+                                )?;
                             } else {
                                 while state.pos < target {
                                     steps += 1;
@@ -877,6 +887,11 @@ pub(super) fn run(
                     None => break,
                 }
             }
+        }
+        // A pattern that starts with `^` (without MULTILINE) or `\A` can match only where the
+        // string begins: one attempt is enough (`SRE(search)`).
+        if anchored {
+            break;
         }
         beginning += 1;
     }

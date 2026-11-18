@@ -283,3 +283,81 @@ else:
 ",
     );
 }
+
+#[test]
+fn native_modules_imported_again_keep_their_types_and_interpreter_settings() {
+    // Expected values from CPython 3.15.2: a lock made before `_thread` is imported again
+    // stays an RLock; `stack_size` and the collector's settings are the interpreter's.
+    execute(
+        "\
+import sys, _thread, gc, _weakref
+rlock = _thread.RLock()
+_thread.stack_size(1 << 20)
+gc.set_threshold(5000, 20, 20)
+hook = lambda phase, info: None
+gc.callbacks.append(hook)
+class Box:
+    pass
+box = Box()
+ref = _weakref.ref(box)
+for name in ('_thread', 'gc', '_weakref'):
+    del sys.modules[name]
+import _thread as thread2, gc as gc2, _weakref as weakref2
+assert thread2 is not _thread and gc2 is not gc
+assert rlock.acquire() and rlock.acquire(timeout=1), 'reentrant after re-import'
+rlock.release(); rlock.release()
+assert thread2.stack_size() == 1 << 20
+thread2.stack_size(0)
+assert gc2.get_threshold() == (5000, 20, 20)
+assert gc2.callbacks is gc.callbacks and hook in gc2.callbacks
+gc.callbacks.remove(hook)
+gc.set_threshold(2000, 10, 10)
+assert type(ref) is weakref2.ref and ref() is box
+",
+    );
+}
+
+#[test]
+fn deep_recursion_in_threads_raises_recursion_error_at_every_stack_size() {
+    // The native-recursion guard of a started thread is anchored in its own stack (the
+    // bounds `pthread_getattr_np` reports on Linux, `pthread_get_stackaddr_np` on macOS): deep
+    // Python recursion and deep Rust recursion (`repr` of nested lists) raise
+    // `RecursionError` instead of overflowing, with the default size and with
+    // `_thread.stack_size(...)` sizes, as on CPython 3.15.2.
+    execute(
+        "\
+import _thread, sys
+sys.setrecursionlimit(100000)
+def depth(n):
+    try:
+        return depth(n + 1)
+    except RecursionError:
+        return n
+def nest(k):
+    x = []
+    for _ in range(k):
+        x = [x]
+    return x
+def deep_repr():
+    try:
+        repr(nest(200000))
+    except RecursionError as error:
+        return str(error).startswith('Stack overflow (used ')
+    return False
+results = []
+done = _thread.allocate_lock()
+def worker():
+    results.append((depth(0) > 100, deep_repr()))
+    done.release()
+for size in (0, 256 << 10, 1 << 20, 8 << 20):
+    _thread.stack_size(size)
+    done.acquire()
+    _thread.start_new_thread(worker, ())
+    done.acquire()
+    done.release()
+_thread.stack_size(0)
+assert results == [(True, True)] * 4, results
+assert depth(0) > 100 and deep_repr()
+",
+    );
+}

@@ -606,3 +606,58 @@ fn abandoned_generators_are_not_cyclic_garbage() {
     builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
     run(&mut vm, GENERATOR_CYCLES);
 }
+
+const DEAD_CALL_RESULTS: &str = r#"
+import gc
+import _weakref
+import sys
+# A call's result register holds the value it had before the call until the call returns.
+# For a `NO_SELF` method call (a function reached as a module or instance attribute) that
+# register lies below the callee's frame, and the collector must not report its old value.
+module = type(sys)("helpers")
+def collect():
+    gc.collect()
+module.collect = collect
+class Holder:
+    pass
+holder = Holder()
+holder.collect = collect
+class Node:
+    pass
+# `node.link.back = node` leaves `node.link` in a temporary that the next call's result
+# register reuses: until that call returns, the register still holds it.
+def through_module():
+    node = Node()
+    node.link = Node()
+    node.link.back = node
+    ref = _weakref.ref(node)
+    del node
+    module.collect()
+    return ref() is None
+def through_instance():
+    node = Node()
+    node.link = Node()
+    node.link.back = node
+    ref = _weakref.ref(node)
+    del node
+    holder.collect()
+    return ref() is None
+def plain():
+    node = Node()
+    node.link = Node()
+    node.link.back = node
+    ref = _weakref.ref(node)
+    del node
+    collect()
+    return ref() is None
+assert through_module(), "module attribute call"
+assert through_instance(), "instance attribute call"
+assert plain(), "plain call"
+"#;
+
+#[test]
+fn a_running_method_calls_old_result_register_keeps_nothing_alive() {
+    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
+    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    run(&mut vm, DEAD_CALL_RESULTS);
+}

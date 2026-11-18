@@ -327,6 +327,13 @@ fn fork_exec(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Va
     let child_umask = clinic::c_int(rt, args[20], 0)?;
     let preexec_fn = args[21];
 
+    // SAFETY: native functions run on their VmThread's runtime.
+    if !preexec_fn.is_none() && unsafe { VmThread::from_rt(rt) }.is_finalizing() {
+        return Err(rt.raise(
+            Exc::PythonFinalizationError,
+            "preexec_fn not supported at interpreter shutdown",
+        ));
+    }
     if close_fds && errpipe_write < 3 {
         return Err(rt.raise(Exc::ValueError, "errpipe_write must be >= 3"));
     }

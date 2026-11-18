@@ -92,6 +92,15 @@ impl ToPy<'_> {
                 "Positional-only parameters are only supported in Python 3.8 and greater",
             ));
         }
+        if name == "is_async"
+            && value == Value::int(1).expect("ASDL integer flag")
+            && (0..6).contains(&self.feature_version)
+        {
+            return Err(self.vm.rt.raise(
+                Exc::SyntaxError,
+                "Async comprehensions are only supported in Python 3.6 and greater",
+            ));
+        }
         if name == "default_value"
             && !value.is_none()
             && self.feature_version >= 0
@@ -170,6 +179,12 @@ impl ToPy<'_> {
     }
 
     pub(super) fn singleton(&mut self, name: &'static str) -> PyResult<Value> {
+        if name == "MatMult" && (0..5).contains(&self.feature_version) {
+            return Err(self.vm.rt.raise(
+                Exc::SyntaxError,
+                "The '@' operator is only supported in Python 3.5 and greater",
+            ));
+        }
         singleton(self.vm, name)
     }
 

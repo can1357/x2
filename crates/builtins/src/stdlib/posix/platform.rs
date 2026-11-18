@@ -5,6 +5,8 @@
 
 /// Native integer constants exported by the target POSIX module.
 pub(super) static CONSTANTS: &[(&str, i64)] = &[
+    #[cfg(target_os = "linux")]
+    ("AT_NO_AUTOMOUNT", libc::AT_NO_AUTOMOUNT as i64),
     ("CLD_CONTINUED", libc::CLD_CONTINUED as i64),
     ("CLD_DUMPED", libc::CLD_DUMPED as i64),
     ("CLD_EXITED", libc::CLD_EXITED as i64),
@@ -61,6 +63,9 @@ pub(super) static CONSTANTS: &[(&str, i64)] = &[
     ("EX_TEMPFAIL", 75),
     ("EX_UNAVAILABLE", 69),
     ("EX_USAGE", 64),
+    // glibc's `NODEV`, `(dev_t) -1`, which CPython exports as -1.
+    #[cfg(target_os = "linux")]
+    ("NODEV", -1),
     ("F_LOCK", libc::F_LOCK as i64),
     ("F_OK", libc::F_OK as i64),
     ("F_TEST", libc::F_TEST as i64),

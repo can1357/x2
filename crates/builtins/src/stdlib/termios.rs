@@ -850,6 +850,8 @@ static CONSTANTS: &[(&str, i64)] = &[
     ("VSTOP", libc::VSTOP as i64),
     ("VSUSP", libc::VSUSP as i64),
     ("VSWTC", libc::VSWTC as i64),
+    // glibc's `<termios.h>` spells it both ways.
+    ("VSWTCH", libc::VSWTC as i64),
     ("VT0", libc::VT0 as i64),
     ("VT1", libc::VT1 as i64),
     ("VTDLY", libc::VTDLY as i64),

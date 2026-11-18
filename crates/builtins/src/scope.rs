@@ -254,6 +254,10 @@ fn compile_unit(
     let (result, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
         compiler::compile_source(source, mode, filename, options)
     });
+    let result = match (result, vm::source::named_escape_check(vm)) {
+        (Ok(_), Some(error)) => Err(error),
+        (result, _) => result,
+    };
     Ok(
         match vm::source::warn_compile(vm, &warnings, filename, module, false)? {
             Some(error) => Err(error),
@@ -339,7 +343,11 @@ pub fn syntax_error_text(
             .split_inclusive('\n')
             .next()
             .unwrap_or("");
-        let text = if error.tokenizer {
+        // CPython reads the line of a bracket left open from its tokenizer's buffers, which
+        // drop the newline, once the tokenizer has gone past that line.
+        let past_line =
+            error.message.ends_with("was never closed") && start + text.len() < source.len();
+        let text = if error.tokenizer || past_line {
             text.trim_end_matches('\n').to_owned()
         } else if matches!(mode, Mode::Module) && !text.ends_with('\n') {
             format!("{text}\n")
@@ -348,14 +356,18 @@ pub fn syntax_error_text(
         };
         let lo = (error.span.lo as usize).min(source.len());
         let hi = (error.span.hi as usize).min(source.len());
+        // CPython reports a stray character after `\` at that character, with no end.
+        let after_backslash =
+            error.message.as_ref() == "unexpected character after line continuation character";
         let offset = source
             .get(start..lo)
             .map_or(0, xutf::Text::transcoded_len::<u32>)
-            + 1;
+            + 1
+            + usize::from(after_backslash && lo + 1 < source.len());
         let end_offset = source
             .get(start..hi)
             .map_or(offset, |s| xutf::Text::transcoded_len::<u32>(s) + 1);
-        let end_offset = if error.message.ends_with("was never closed") {
+        let end_offset = if error.message.ends_with("was never closed") || after_backslash {
             0
         } else if error.tokenizer {
             if hi == lo { offset } else { end_offset }
@@ -373,6 +385,17 @@ pub fn syntax_error_text(
                 xutf::Text::transcoded_len::<u32>(&range[last + 1..]) + 1,
             ),
             _ => (line, end_offset),
+        };
+        // The end marker of `single`/`eval` input has no column in CPython: a generic error
+        // there is at offset 0, and so is its end (on line 0 for an empty source).
+        let at_marker = !matches!(mode, Mode::Module)
+            && error.message.as_ref() == "invalid syntax"
+            && lo >= source.len();
+        let (line, offset, end_line, end_offset) = if at_marker {
+            let line = if source.is_empty() { 0 } else { line };
+            (line, 0, line, 0)
+        } else {
+            (line, offset, end_line, end_offset)
         };
         // Errors raised after parsing take their line from the file (`PyErr_ProgramTextObject`).
         let text = if error.source_text {

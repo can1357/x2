@@ -40,7 +40,8 @@ pub(super) fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
     Ok(())
 }
 
-pub(super) fn lookup(rt: &mut Rt, policy: &str) -> PyResult<Value> {
+/// `PyCodec_LookupError`: the handler registered under `policy`.
+pub fn lookup(rt: &mut Rt, policy: &str) -> PyResult<Value> {
     let table = error_table(rt)?;
     let key = string::from_str(rt, policy)?;
     dict::lookup(rt, table, key)?.ok_or_else(|| {

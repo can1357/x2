@@ -567,6 +567,16 @@ static METHODS: &[MethodDef] = &[
 /// Creates the collector module, including rooted mutable state and public lists.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     let module = crate::module::new(vm, "gc")?;
+    // The collector's settings are the interpreter's (CPython's `interp->gc`): a re-import
+    // of `gc` shares the thresholds, `garbage` and `callbacks` of the first one.
+    let existing = vm.state(&GC_STATE);
+    if !existing.is_unbound() {
+        for (name, index) in [("garbage", GARBAGE), ("callbacks", CALLBACKS)] {
+            let value = field(&vm.rt, existing, index);
+            crate::module::add(vm, module, name, value)?;
+        }
+        return finish_module(vm, module);
+    }
     let ty = typeops::new_static_type(
         &mut vm.rt,
         &typeops::StaticTypeSpec {
@@ -599,6 +609,11 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     set(&vm.rt, state, COLLECTING, Value::FALSE);
     runtime::install(&mut vm.rt, automatic_collection);
     runtime::set_thresholds(&mut vm.rt, 2000, 10);
+    finish_module(vm, module)
+}
+
+/// Adds the functions, constants and docstring of the `gc` module.
+fn finish_module(vm: &mut VmThread, module: Value) -> PyResult<Value> {
     for def in METHODS {
         crate::module::native(&mut vm.rt, module, def)?;
     }

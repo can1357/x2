@@ -62,37 +62,63 @@ assert names == ['__enter__', '__exit__', '__aenter__', '__aexit__']
 }
 
 #[test]
-fn dis_prints_register_listings_and_rejects_instruction_decoding() {
+fn dis_views_x2_code_in_cpython_opnames() {
     let mut vm = interpreter();
     run(
         &mut vm,
         r"
-import dis
+import dis, io
 assert dis.COMPILER_FLAG_NAMES[1] == 'OPTIMIZED'
 assert dis.opname[dis.opmap['LOAD_CONST']] == 'LOAD_CONST'
 def function(x):
     return x + 1
-import io, _x2
+first = function.__code__.co_firstlineno
+ins = list(dis.get_instructions(function))
+assert all(i.opcode == dis.opmap[i.opname] for i in ins), ins
+assert ins[0].opname == 'RESUME' and ins[1].positions.lineno == first + 1, ins
+assert ('BINARY_OP', '+') in [(i.opname, i.argrepr) for i in ins], ins
+assert ins[-1].opname == 'RETURN_VALUE', ins
+assert [i.offset for i in ins] == sorted({i.offset for i in ins})
 out = io.StringIO()
 dis.dis(function, file=out)
-expected = io.StringIO()
-_x2.dis(function.__code__, file=expected)
-assert out.getvalue() == expected.getvalue(), out.getvalue()
-assert 'RETURN' in out.getvalue()
-assert dis.Bytecode(function).dis() == expected.getvalue()
-def outer():
+assert 'RESUME' in out.getvalue() and '(+)' in out.getvalue(), out.getvalue()
+assert dis.Bytecode(function).dis() == out.getvalue()
+assert [i.opname for i in dis.Bytecode(function)] == [i.opname for i in ins]
+assert [i.line_number for i in dis.get_instructions(function, first_line=100)][1] == 101
+def outer(a):
     def inner():
-        return 1
+        return a
     return inner
 out = io.StringIO()
 dis.dis(outer, file=out)
 assert '\nDisassembly of <code object inner' in out.getvalue(), out.getvalue()
-try:
-    list(dis.get_instructions(function))
-except NotImplementedError as error:
-    assert str(error) == 'CPython bytecode is not available for x2 code objects'
-else:
-    raise AssertionError('x2 bytecode must not masquerade as CPython instructions')
+assert [i.opname for i in dis.get_instructions(outer)][:2] == ['MAKE_CELL', 'RESUME']
+assert ('LOAD_DEREF', 'a') in [(i.opname, i.argval) for i in dis.get_instructions(outer(1))]
+assert outer.__code__._varname_from_oparg(0) == 'a'
+def loop(n):
+    total = 0
+    for i in range(n):
+        if i % 2:
+            total += i
+    return total
+co = loop.__code__
+ins = list(dis.get_instructions(loop))
+labels = {i.offset: i.label for i in ins if i.label is not None}
+jumps = [i for i in ins if i.opcode in dis.hasjump]
+assert jumps and all(j.argval in labels and j.jump_target == j.argval for j in jumps), jumps
+assert all(j.argrepr == f'to L{labels[j.argval]}' for j in jumps)
+assert set(dis.findlabels(co.co_code)) == {j.argval for j in jumps}
+assert ('LOAD_GLOBAL', 'range') in [(i.opname, i.argval) for i in ins]
+lines = list(co.co_lines())
+assert lines[-1][1] == 2 * len(list(co.co_positions())), lines
+first = co.co_firstlineno
+assert set(range(first, first + 6)) <= {line for _, line in dis.findlinestarts(co)}
+module = compile('import os\nfrom . import x\nlazy import foo\nglobal g\ng = 1\n', 'm', 'exec')
+assert list(dis._find_imports(module)) == [('os', 0, None), ('', 1, ('x',)), ('foo', 0, None)]
+assert list(dis._find_store_names(module)) == ['os', 'x', 'foo', 'g']
+out = io.StringIO()
+dis.dis(module, file=out)
+assert 'IMPORT_NAME' in out.getvalue() and '(foo + lazy)' in out.getvalue(), out.getvalue()
 ",
     );
 }

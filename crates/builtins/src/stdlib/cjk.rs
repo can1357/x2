@@ -144,6 +144,16 @@ fn exception(
     )
 }
 
+/// What an error handler returned, checked as `multibytecodec_encerror`/`_decerror` check it:
+/// the replacement (str, or bytes when encoding) and the new position, an int that
+/// [`new_position`] converts only after the caller has written the replacement.
+struct Resolved {
+    replacement: Value,
+    position: Value,
+}
+
+/// Builds the codec error for `input[start..end]` and resolves it through `policy` as the
+/// multibyte codecs do: `strict` raises it, any other name calls the registered handler.
 fn error(
     rt: &mut Rt,
     index: usize,
@@ -153,9 +163,55 @@ fn error(
     end: usize,
     reason: &str,
     policy: &str,
-) -> PyResult<(Value, usize)> {
+) -> PyResult<Resolved> {
     let exception = exception(rt, index, direction, input, start, end, reason)?;
-    rt.call_error_handler(policy, exception)
+    if policy == "strict" {
+        return Err(rt.raise_value(exception));
+    }
+    let handler = super::codecs::lookup_error(rt, policy)?;
+    let result = call::call(rt, handler, &[exception], Value::NONE)?;
+    let message = match direction {
+        Direction::Encode => "encoding error handler must return (str, int) tuple",
+        Direction::Decode => "decoding error handler must return (str, int) tuple",
+    };
+    let Some(result) = Gc::<tuple::Tuple>::downcast(result).filter(|t| tuple::len(*t) == 2)
+    else {
+        return Err(rt.raise(Exc::TypeError, message));
+    };
+    let replacement = tuple::item(result, 0);
+    let position = tuple::item(result, 1);
+    let valid_replacement = Gc::<Str>::downcast(replacement).is_some()
+        || (matches!(direction, Direction::Encode)
+            && Gc::<bytes::Bytes>::downcast(replacement).is_some());
+    if !valid_replacement || !rt.has_type_flags(position, TypeFlags::INT_SUBCLASS) {
+        return Err(rt.raise(Exc::TypeError, message));
+    }
+    Ok(Resolved {
+        replacement,
+        position,
+    })
+}
+
+/// The position an error handler returned, as an index into the `length` units of the
+/// codec's input: `PyLong_AsSsize_t`, a negative value counted from the end, and an overflow
+/// read as -1; outside `0..=length` it is `IndexError: position N from error handler out of
+/// bounds`.
+fn new_position(rt: &mut Rt, position: Value, length: usize) -> PyResult<usize> {
+    let raw = match number::index_isize(rt, position, Some(Exc::OverflowError)) {
+        Ok(value) if value < 0 => value.saturating_add_unsigned(length),
+        Ok(value) => value,
+        Err(_) => {
+            rt.clear_exception();
+            -1
+        }
+    };
+    match usize::try_from(raw) {
+        Ok(position) if position <= length => Ok(position),
+        _ => Err(rt.raise(
+            Exc::IndexError,
+            format_args!("position {raw} from error handler out of bounds"),
+        )),
+    }
 }
 
 fn policy(rt: &mut Rt, args: &[Value], index: usize) -> PyResult<Value> {
@@ -270,21 +326,18 @@ fn encode_data(
             append(&mut output, encoded.as_slice(), rt)?;
             i += 1;
         } else {
-            let (replacement, next) =
-                error(rt, n, Direction::Encode, input, i, i + 1, ILLEGAL, policy)?;
-            if let Some(b) = Gc::<bytes::Bytes>::downcast(replacement) {
-                append(&mut output, bytes::as_bytes(&b), rt)?;
-            } else {
-                let replacement = Gc::<Str>::downcast(replacement).expect("validated replacement");
-                for cp in string::code_points(replacement) {
-                    let Some(encoded) = mapping::encode(n, cp) else {
-                        let exc = exception(rt, n, Direction::Encode, input, i, i + 1, ILLEGAL)?;
-                        return Err(rt.raise_value(exc));
-                    };
-                    append(&mut output, encoded.as_slice(), rt)?;
+            let resolved = error(rt, n, Direction::Encode, input, i, i + 1, ILLEGAL, policy)?;
+            // A str replacement is encoded strictly on its own (its errors name it).
+            let replacement = match Gc::<bytes::Bytes>::downcast(resolved.replacement) {
+                Some(b) => b,
+                None => {
+                    let (encoded, _) =
+                        encode_data(rt, n, resolved.replacement, "strict", Mode::Final)?;
+                    Gc::<bytes::Bytes>::downcast(encoded).expect("encoder output is bytes")
                 }
-            }
-            i = next;
+            };
+            append(&mut output, bytes::as_bytes(&replacement), rt)?;
+            i = new_position(rt, resolved.position, string::len(text))?;
         }
     }
     Ok((bytes::from_bytes(rt, &output)?, i))
@@ -413,7 +466,7 @@ fn encode_run(
                 pos += size;
             }
             _ => {
-                let (replacement, next) = error(
+                let resolved = error(
                     rt,
                     n,
                     Direction::Encode,
@@ -423,14 +476,14 @@ fn encode_run(
                     ILLEGAL,
                     policy,
                 )?;
-                if let Some(b) = Gc::<bytes::Bytes>::downcast(replacement) {
+                if let Some(b) = Gc::<bytes::Bytes>::downcast(resolved.replacement) {
                     append(&mut output, bytes::as_bytes(&b), rt)?;
                 } else {
                     let (encoded, _) =
-                        encode_run(rt, n, replacement, state, "strict", Mode::Final)?;
+                        encode_run(rt, n, resolved.replacement, state, "strict", Mode::Final)?;
                     append(&mut output, &encoded, rt)?;
                 }
-                pos = next;
+                pos = new_position(rt, resolved.position, points.len())?;
             }
         }
     }
@@ -470,7 +523,7 @@ fn decode_stateful(
                     input = Some(bytes::from_bytes(rt, data)?);
                 }
                 let input = input.expect("decode input created");
-                let (replacement, next) = error(
+                let resolved = error(
                     rt,
                     n,
                     Direction::Decode,
@@ -481,9 +534,9 @@ fn decode_stateful(
                     policy,
                 )?;
                 output.extend(string::code_points(
-                    Gc::<Str>::downcast(replacement).expect("validated replacement"),
+                    Gc::<Str>::downcast(resolved.replacement).expect("validated replacement"),
                 ));
-                pos = next;
+                pos = new_position(rt, resolved.position, data.len())?;
             }
         }
     }
@@ -504,16 +557,13 @@ fn expected(n: usize, data: &[u8]) -> usize {
     if n == 2 && first == 142 {
         return 2;
     }
+    // CPython's decoders ask for a second byte (`REQUIRE_INBUF(2)`) before they judge the
+    // first, so an unmapped byte at the end is incomplete, not illegal: every byte from 0x80
+    // on, except where Shift-JIS reads single bytes (`shift_jis`'s leads end at 0xea).
     let lead = match n {
-        0 | 1 | 3 | 6 => (0x81..=0x9f).contains(&first) || (0xe0..=0xfc).contains(&first),
-        2 | 4 | 5 => first == 0x8e || first == 0x8f || (0xa1..=0xfe).contains(&first),
-        7 => (0xa1..=0xfe).contains(&first),
-        9 => {
-            (0x84..=0xd3).contains(&first)
-                || (0xd8..=0xde).contains(&first)
-                || (0xe0..=0xf9).contains(&first)
-        }
-        _ => (0x81..=0xfe).contains(&first),
+        0 => (0x81..=0x9f).contains(&first) || (0xe0..=0xea).contains(&first),
+        1 | 3 | 6 => (0x81..=0x9f).contains(&first) || (0xe0..=0xfc).contains(&first),
+        _ => first >= 0x80,
     };
     if lead { 2 } else { 1 }
 }
@@ -548,11 +598,11 @@ fn decode_data(
         }
         let reason = if incomplete { INCOMPLETE } else { ILLEGAL };
         let end = if incomplete { data.len() } else { i + 1 };
-        let (replacement, next) = error(rt, n, Direction::Decode, input, i, end, reason, policy)?;
+        let resolved = error(rt, n, Direction::Decode, input, i, end, reason, policy)?;
         output.extend(string::code_points(
-            Gc::<Str>::downcast(replacement).expect("validated replacement"),
+            Gc::<Str>::downcast(resolved.replacement).expect("validated replacement"),
         ));
-        i = next;
+        i = new_position(rt, resolved.position, data.len())?;
     }
     Ok((string::from_code_points(rt, &output)?, i))
 }

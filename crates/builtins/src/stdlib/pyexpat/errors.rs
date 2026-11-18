@@ -1,5 +1,7 @@
 //! Expat error codes, their `XML_ERROR_*` names and messages (expat 2.8.1).
 
+/// `XML_ERROR_NO_MEMORY`.
+pub(super) const NO_MEMORY: u8 = 1;
 /// `XML_ERROR_SYNTAX`.
 pub(super) const SYNTAX: u8 = 2;
 /// `XML_ERROR_NO_ELEMENTS`.

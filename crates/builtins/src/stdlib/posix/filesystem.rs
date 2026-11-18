@@ -547,7 +547,7 @@ fn utime(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
     } else {
         core::ptr::null()
     };
-    if let PathOrFd::Descriptor(descriptor, _) = &source {
+    if let PathOrFd::Descriptor(..) = &source {
         if directory != libc::AT_FDCWD {
             return Err(rt.raise(
                 Exc::ValueError,

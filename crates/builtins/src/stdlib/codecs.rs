@@ -22,6 +22,7 @@ mod primitives;
 mod utf7;
 
 pub use charmap::ENCODING_MAP_TYPE;
+pub(crate) use errors::lookup as lookup_error;
 
 /// Rooted identity of the interpreter's private codec registry owner.
 pub static CODEC_REGISTRY_TYPE: TypeKey = TypeKey::new("_codecs._Registry");

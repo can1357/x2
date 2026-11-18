@@ -6,7 +6,7 @@
 use abi::Value;
 use objects::{
     BuiltinType, Exc, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Raised, Rt, Type,
-    attribute, call, int, intern, native, number, string, tuple,
+    TypeFlags, attribute, call, int, intern, native, number, string, tuple,
 };
 use vm::{StateKey, TypeKey, VmThread};
 
@@ -103,6 +103,7 @@ pub static SHUTDOWN_STREAMS: StateKey = StateKey::new("_io.shutdown_streams");
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     install_stream_types(vm)?;
     memory::install(vm)?;
+    mark_heap_types(vm, &[&BYTES_IO, &STRING_IO, &BYTES_IO_BUFFER]);
     let module = crate::module::new(vm, "_io")?;
     let doc = string::from_str(
         &mut vm.rt,
@@ -149,7 +150,36 @@ fn install_stream_types(vm: &mut VmThread) -> PyResult<()> {
     base::install(vm)?;
     file::install(vm)?;
     buffered::install(vm)?;
-    text::install(vm)
+    text::install(vm)?;
+    mark_heap_types(
+        vm,
+        &[
+            &IO_BASE,
+            &RAW_IO_BASE,
+            &BUFFERED_IO_BASE,
+            &TEXT_IO_BASE,
+            &FILE_IO,
+            &BUFFERED_READER,
+            &BUFFERED_WRITER,
+            &BUFFERED_RANDOM,
+            &BUFFERED_RW_PAIR,
+            &TEXT_IO_WRAPPER,
+            &INCREMENTAL_NEWLINE_DECODER,
+        ],
+    );
+    Ok(())
+}
+
+/// Marks native `_io` classes as heap types ([`Type::native_heap`]): CPython
+/// creates every `_io` class with `PyType_FromSpec`.
+fn mark_heap_types(vm: &VmThread, keys: &[&'static TypeKey]) {
+    for &key in keys {
+        if let Some(class) = vm.registered_type(key)
+            && !class.has_flags(TypeFlags::HEAP_TYPE)
+        {
+            class.native_heap.set(true);
+        }
+    }
 }
 
 /// Installs the dedicated standard-stream flush, run after all shutdown finalizers.

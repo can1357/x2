@@ -905,6 +905,8 @@ fn external_parser(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> 
     }
     new.ordered.set(parser.ordered.get());
     new.specified.set(parser.specified.get());
+    // libexpat's `XML_ExternalEntityParserCreate` copies the parent's reparse deferral.
+    new.reparse.set(parser.reparse.get());
     new.prefixes.set(parser.prefixes.get());
     new.buffer_size.set(parser.buffer_size.get());
     if parser.buffer.borrow().is_some() {
@@ -984,9 +986,24 @@ fn amplification(rt: &mut Rt, value: Value) -> PyResult<f32> {
     Ok(factor as f32)
 }
 
+/// libexpat's amplification setters fail for a child parser: `ExpatError: parser must be a
+/// root parser` (`set_invalid_arg`), after the argument was converted and checked.
+fn require_root(rt: &mut Rt, parser: &Parser) -> PyResult<()> {
+    if parser.core.borrow().is_root() {
+        return Ok(());
+    }
+    Err(raise_error(
+        rt,
+        "parser must be a root parser",
+        code::INVALID_ARGUMENT,
+        None,
+    ))
+}
+
 fn set_bl_threshold(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     let parser = state(rt, &this)?;
     let threshold = threshold(rt, value)?;
+    require_root(rt, parser)?;
     parser.core.borrow_mut().threshold = threshold;
     Ok(Value::NONE)
 }
@@ -994,19 +1011,24 @@ fn set_bl_threshold(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
 fn set_bl_amplification(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     let parser = state(rt, &this)?;
     let factor = amplification(rt, value)?;
+    require_root(rt, parser)?;
     parser.core.borrow_mut().amplification = factor;
     Ok(Value::NONE)
 }
 
 fn set_alloc_threshold(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
-    state(rt, &this)?;
-    threshold(rt, value)?;
+    let parser = state(rt, &this)?;
+    let threshold = threshold(rt, value)?;
+    require_root(rt, parser)?;
+    parser.core.borrow_mut().alloc_threshold = threshold;
     Ok(Value::NONE)
 }
 
 fn set_alloc_amplification(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
-    state(rt, &this)?;
-    amplification(rt, value)?;
+    let parser = state(rt, &this)?;
+    let factor = amplification(rt, value)?;
+    require_root(rt, parser)?;
+    parser.core.borrow_mut().alloc_amplification = factor;
     Ok(Value::NONE)
 }
 
@@ -1206,19 +1228,18 @@ fn error_code(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(small(i64::from(code)))
 }
 
+// libexpat's `XML_GetErrorLineNumber`, `XML_GetErrorColumnNumber` and `XML_GetErrorByteIndex`
+// are its `XML_GetCurrent*` functions: inside a handler they give the current position.
 fn error_line(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let (_, line, _, _) = error_position(rt, this)?;
-    int::from_i64(rt, line as i64)
+    current_line(rt, this)
 }
 
 fn error_column(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let (_, _, column, _) = error_position(rt, this)?;
-    int::from_i64(rt, column as i64)
+    current_column(rt, this)
 }
 
 fn error_byte(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let (_, _, _, byte) = error_position(rt, this)?;
-    int::from_i64(rt, byte)
+    current_byte(rt, this)
 }
 
 static METHODS: &[MethodDef] = &[

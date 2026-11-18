@@ -91,7 +91,13 @@ for z in points[::5]:
         call(cmath.isclose, z, w)
         call(lambda x, y: cmath.isclose(x, y, rel_tol=0.5, abs_tol=1e-3), z, w)
 assert len(points) == 440
-assert h.hexdigest() == '82f44c924c89b5050508ff7a12d98aae1e1bf0d0a9303e0681c41fd37a373386', h.hexdigest()
+# The oracle's digest on each platform: its C math library and FMA contraction differ.
+import sys
+expected = {
+    'darwin': '82f44c924c89b5050508ff7a12d98aae1e1bf0d0a9303e0681c41fd37a373386',
+    'linux': '53ec370bbd8263f706be8f440f16bebb7085d29a6279a39f0b71fbc4c5985f0f',
+}[sys.platform]
+assert h.hexdigest() == expected, h.hexdigest()
 ";
 
 const CHECKS: &str = r#"

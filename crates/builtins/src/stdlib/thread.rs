@@ -1421,7 +1421,11 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     vm.register_type(&EXCEPT_ARGS_TYPE, ty);
     let value = ty.value(&vm.rt);
     crate::module::add(vm, module, "_ExceptHookArgs", value)?;
-    vm.set_state(&THREAD_STATE, Value::int(0).expect("default stack size"));
+    // `stack_size()` is the interpreter's setting (CPython's `interp->threads.stacksize`): a
+    // re-import of `_thread` keeps it.
+    if vm.state(&THREAD_STATE).is_unbound() {
+        vm.set_state(&THREAD_STATE, Value::int(0).expect("default stack size"));
+    }
     if vm.state(&RUNNING).is_unbound() {
         vm.set_state(&RUNNING, Value::int(0).expect("no thread yet"));
     }

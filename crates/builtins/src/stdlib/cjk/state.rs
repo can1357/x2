@@ -1,6 +1,7 @@
 //! Incremental buffering and CPython's packed integer state.
 
 use super::*;
+use crate::stdlib::clinic;
 
 fn new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let ty = Gc::<Type>::downcast(class).expect("class");
@@ -166,6 +167,40 @@ pub(super) fn incdecode(rt: &mut Rt, value: Value, args: &[Value]) -> PyResult<V
     set(rt, value, 2, pending);
     Ok(output)
 }
+static ENCODE_SIGNATURE: clinic::Signature = clinic::Signature {
+    name: "encode",
+    qualified: "encode",
+    params: &["input", "final"],
+    positional_only: 0,
+    positional: 2,
+    required: 1,
+};
+static DECODE_SIGNATURE: clinic::Signature = clinic::Signature {
+    name: "decode",
+    qualified: "decode",
+    params: &["input", "final"],
+    positional_only: 0,
+    positional: 2,
+    required: 1,
+};
+/// `MultibyteIncrementalEncoder.encode(input, final=False)`.
+fn encode_method(rt: &mut Rt, value: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [input, last] = clinic::bind(rt, &ENCODE_SIGNATURE, args, names)?;
+    if last.is_missing() {
+        incencode(rt, value, &[input])
+    } else {
+        incencode(rt, value, &[input, last])
+    }
+}
+/// `MultibyteIncrementalDecoder.decode(input, final=False)`.
+fn decode_method(rt: &mut Rt, value: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [input, last] = clinic::bind(rt, &DECODE_SIGNATURE, args, names)?;
+    if last.is_missing() {
+        incdecode(rt, value, &[input])
+    } else {
+        incdecode(rt, value, &[input, last])
+    }
+}
 /// CPython's `MAXDECPENDING`: the most undecoded bytes a decoder carries between calls.
 const MAX_PENDING: usize = 8;
 fn getstate(rt: &mut Rt, value: Value) -> PyResult<Value> {
@@ -174,20 +209,41 @@ fn getstate(rt: &mut Rt, value: Value) -> PyResult<Value> {
     tuple::from_slice(rt, &[pending, state])
 }
 fn setstate(rt: &mut Rt, value: Value, state: Value) -> PyResult<Value> {
-    let Some(state) = Gc::<tuple::Tuple>::downcast(state).filter(|t| tuple::len(*t) == 2) else {
-        return Err(rt.raise(Exc::TypeError, "setstate(): illegal state argument"));
+    let Some(state) = Gc::<tuple::Tuple>::downcast(state) else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!("setstate() argument must be tuple, not {}", rt.type_name(state)),
+        ));
     };
-    let pending = tuple::item(state, 0);
-    if Gc::<bytes::Bytes>::downcast(pending).is_none() {
-        return Err(rt.raise(Exc::TypeError, "setstate(): illegal state argument"));
+    // `PyArg_ParseTuple(state, "SO!;setstate(): illegal state argument", …, &PyLong_Type)`.
+    let illegal = |rt: &mut Rt| rt.raise(Exc::TypeError, "setstate(): illegal state argument");
+    if tuple::len(state) != 2 {
+        return Err(illegal(rt));
     }
+    let pending = tuple::item(state, 0);
     let integer = tuple::item(state, 1);
+    if Gc::<bytes::Bytes>::downcast(pending).is_none()
+        || !rt.has_type_flags(integer, TypeFlags::INT_SUBCLASS)
+    {
+        return Err(illegal(rt));
+    }
     unsigned(rt, integer)?;
     if int::radix_text(integer, 16).len() > 16 {
         return Err(rt.raise(Exc::OverflowError, "int too big to convert"));
     }
-    if bytes::len(pending).expect("bytes") > MAX_PENDING {
-        return Err(rt.raise(Exc::UnicodeError, "pending buffer too large"));
+    let size = bytes::len(pending).expect("bytes");
+    if size > MAX_PENDING {
+        let n = id(rt, value);
+        let exc = exception(
+            rt,
+            n,
+            Direction::Decode,
+            pending,
+            0,
+            size,
+            "pending buffer too large",
+        )?;
+        return Err(rt.raise_value(exc));
     }
     let integer = low_state(rt, integer)?;
     set(rt, value, 2, pending);
@@ -196,7 +252,10 @@ fn setstate(rt: &mut Rt, value: Value, state: Value) -> PyResult<Value> {
 }
 fn unsigned(rt: &mut Rt, value: Value) -> PyResult<()> {
     if !rt.has_type_flags(value, TypeFlags::INT_SUBCLASS) {
-        return Err(rt.raise(Exc::TypeError, "state must be an integer"));
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!("setstate() argument must be int, not {}", rt.type_name(value)),
+        ));
     }
     if int::is_negative(value) {
         return Err(rt.raise(Exc::OverflowError, "can't convert negative int to unsigned"));
@@ -248,11 +307,7 @@ pub(super) static ENC_METHODS: &[MethodDef] = &[
     MethodDef::method("__init__", NativeFn::Keywords(init)),
     MethodDef::method(
         "encode",
-        NativeFn::Positional {
-            min: 1,
-            max: 2,
-            f: incencode,
-        },
+        NativeFn::Keywords(encode_method),
     ),
     MethodDef::method("reset", NativeFn::NoArgs(encoder_reset)),
     MethodDef::method("getstate", NativeFn::NoArgs(estate)),
@@ -264,11 +319,7 @@ pub(super) static DEC_METHODS: &[MethodDef] = &[
     MethodDef::method("__init__", NativeFn::Keywords(init)),
     MethodDef::method(
         "decode",
-        NativeFn::Positional {
-            min: 1,
-            max: 2,
-            f: incdecode,
-        },
+        NativeFn::Keywords(decode_method),
     ),
     MethodDef::method("reset", NativeFn::NoArgs(decoder_reset)),
     MethodDef::method("getstate", NativeFn::NoArgs(getstate)),

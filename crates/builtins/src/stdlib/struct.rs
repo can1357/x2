@@ -271,6 +271,15 @@ fn cache(rt: &mut Rt) -> PyResult<Gc<Dict>> {
 }
 
 fn cached(rt: &mut Rt, format: Value) -> PyResult<Value> {
+    // CPython keys the cache by `str`: an equal `bytes` and `str` format would collide and be
+    // compared, a `BytesWarning` under `-bb`.
+    let ascii = Gc::<bytes::Bytes>::downcast(format)
+        .and_then(|data| std::str::from_utf8(bytes::as_bytes(&data)).ok().map(str::to_owned))
+        .filter(|text| text.is_ascii());
+    let format = match ascii {
+        Some(text) => string::from_str(rt, &text)?,
+        None => format,
+    };
     let cache = cache(rt)?;
     if let Some(value) = dict::lookup(rt, cache, format)? {
         return Ok(value);
@@ -318,6 +327,7 @@ fn struct_size(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn struct_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    compiled(rt, this)?;
     let format = struct_format(rt, this)?;
     let format = repr::repr(rt, format)?;
     let format = Gc::<string::Str>::downcast(format).expect("format repr");

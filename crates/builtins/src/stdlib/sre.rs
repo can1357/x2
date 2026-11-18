@@ -44,6 +44,7 @@ const S_CURRENT: usize = 4;
 const S_ADVANCE: usize = 5;
 const S_DONE: usize = 6;
 const S_BUSY: usize = 7;
+const S_EXPORT: usize = 8;
 
 struct PatternData {
     code: Vec<u32>,
@@ -110,33 +111,40 @@ fn hit_span(hit: &Hit, index: usize) -> (i64, i64) {
     }
 }
 
-// Immutable strings and bytes are read directly. Other buffer exporters are
-// snapshotted until the shared buffer protocol can hold an export across polls.
+// An export pins an address, not its contents. Keep only that address across polls;
+// each byte borrow ends before anything can run Python or drop the GIL.
 enum Subject {
     Text(Gc<string::Str>),
     Bytes(Gc<bytes::Bytes>),
-    Array(Vec<u8>),
+    Export(*const [u8]),
 }
 impl Subject {
     fn len(&self) -> usize {
         match self {
             Self::Text(value) => string::len(*value),
             Self::Bytes(value) => bytes::as_bytes(value).len(),
-            Self::Array(value) => value.len(),
+            Self::Export(span) => span.len(),
         }
     }
     fn at(&self, index: usize) -> u32 {
         match self {
             Self::Text(value) => string::code_point_at(*value, index),
             Self::Bytes(value) => u32::from(bytes::as_bytes(value)[index]),
-            Self::Array(value) => u32::from(value[index]),
+            Self::Export(span) => {
+                assert!(index < span.len());
+                // SAFETY: with_subject pins this contiguous span. This scalar load
+                // runs under the GIL and leaves no reference into mutable storage.
+                u32::from(unsafe { *span.cast::<u8>().add(index) })
+            }
         }
     }
-    fn narrow(&self) -> Option<&[u8]> {
+    fn narrow<'a>(&'a self, _rt: &'a Rt) -> Option<&'a [u8]> {
         match self {
             Self::Text(value) => string::narrow_units(value),
             Self::Bytes(value) => Some(bytes::as_bytes(value)),
-            Self::Array(value) => Some(value),
+            // SAFETY: rooted export, held GIL. Borrowing the runtime prevents a
+            // poll/callback while a search window references the exporter.
+            Self::Export(span) => Some(unsafe { &**span }),
         }
     }
 
@@ -148,40 +156,39 @@ impl Subject {
             Self::Text(value) => string::substring(rt, *value, start, end),
             Self::Bytes(value) => {
                 let source = value.value(rt);
-                if start == 0
-                    && end == bytes::as_bytes(value).len()
-                    && rt.is_exact(source, BuiltinType::Bytes)
-                {
+                if start == 0 && end == bytes::as_bytes(value).len() {
                     Ok(source)
                 } else {
                     bytes::from_bytes(rt, &bytes::as_bytes(value)[start..end])
                 }
             }
-            Self::Array(value) => bytes::from_bytes(rt, &value[start..end]),
+            Self::Export(span) => {
+                assert!(start <= end && end <= span.len());
+                bytes::from_fn(rt, end - start, |out| {
+                    // SAFETY: only the address is retained across allocation. The
+                    // output is unpublished; the source remains pinned and in bounds.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            span.cast::<u8>().add(start),
+                            out.as_mut_ptr(),
+                            out.len(),
+                        );
+                    }
+                })
+            }
         }
     }
 }
 
-fn subject_bytes(rt: &mut Rt, value: Value) -> PyResult<Subject> {
-    if let Some(value) = Gc::<bytes::Bytes>::downcast(value) {
-        return Ok(Subject::Bytes(value));
-    }
-    let bytes = buffer::get(rt, value, buffer::BufferFlags::FULL_RO)
-        .map(|view| view.as_slice().map(<[u8]>::to_vec));
-    match bytes {
-        Ok(Some(bytes)) => Ok(Subject::Array(bytes)),
-        Ok(None) => Err(subject_type_error(rt, value)),
-        Err(_)
-            if rt.pending_matches(Exc::TypeError)
-                && matches!(
-                    rt.pending_arg(),
-                    objects::ErrArg::Text(text) if text.starts_with("a bytes-like object is required, not '")
-                ) =>
-        {
-            rt.clear_exception();
-            Err(subject_type_error(rt, value))
-        }
-        Err(error) => Err(error),
+fn direct_subject(rt: &Rt, value: Value) -> Option<Subject> {
+    if let Some(text) = Gc::<string::Str>::downcast(value) {
+        Some(Subject::Text(text))
+    } else if rt.is_exact(value, BuiltinType::Bytes) {
+        Some(Subject::Bytes(
+            Gc::<bytes::Bytes>::downcast(value).expect("bytes"),
+        ))
+    } else {
+        None
     }
 }
 
@@ -195,12 +202,29 @@ fn subject_type_error(rt: &mut Rt, value: Value) -> objects::Raised {
     )
 }
 
-fn subject(rt: &mut Rt, value: Value) -> PyResult<Subject> {
-    if let Some(value) = Gc::<string::Str>::downcast(value) {
-        Ok(Subject::Text(value))
-    } else {
-        subject_bytes(rt, value)
+fn with_subject(
+    rt: &mut Rt,
+    value: Value,
+    body: impl FnOnce(&mut Rt, &Subject) -> PyResult<Value>,
+) -> PyResult<Value> {
+    if let Some(input) = direct_subject(rt, value) {
+        return body(rt, &input);
     }
+    rooted(rt, 1, |rt, roots| {
+        let mut acquired = false;
+        let result = buffer::with_contiguous_export(rt, value, |rt, span| {
+            acquired = true;
+            // __release_buffer__ may collect before the helper returns.
+            roots[0] = body(rt, &Subject::Export(span))?;
+            Ok(())
+        });
+        if result.is_err() && !acquired && !rt.pending_matches(Exc::MemoryError) {
+            rt.clear_exception();
+            return Err(subject_type_error(rt, value));
+        }
+        result?;
+        Ok(roots[0])
+    })
 }
 
 fn field(rt: &Rt, this: Value, index: usize) -> Value {
@@ -228,11 +252,13 @@ fn rooted<R>(
     body: impl FnOnce(&mut Rt, &mut [Value]) -> PyResult<R>,
 ) -> PyResult<R> {
     let mut local = [Value::NONE; 8];
-    let mut heap;
+    let mut heap = Vec::new();
     let values = if count <= local.len() {
         &mut local[..count]
     } else {
-        heap = vec![Value::NONE; count];
+        heap.try_reserve_exact(count)
+            .map_err(|_| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
+        heap.resize(count, Value::NONE);
         &mut heap[..]
     };
     let mut roots = RootRange::new(values.as_ptr(), values.len());
@@ -304,26 +330,33 @@ fn bind<const N: usize>(
     Ok(result)
 }
 
-fn checked_subject(rt: &mut Rt, pattern: Value, value: Value) -> PyResult<Subject> {
-    let input = subject(rt, value)?;
+fn subject_mismatch(rt: &Rt, pattern: Value, is_bytes: bool) -> Option<&'static str> {
     let source = field(rt, pattern, P_PATTERN);
-    if !source.is_none() {
-        let pattern_bytes = Gc::<string::Str>::downcast(source).is_none();
-        if input.is_bytes() != pattern_bytes {
-            return Err(rt.raise(
-                Exc::TypeError,
-                if pattern_bytes {
-                    "cannot use a bytes pattern on a string-like object"
-                } else {
-                    "cannot use a string pattern on a bytes-like object"
-                },
-            ));
-        }
+    if source.is_none() {
+        return None;
     }
-    Ok(input)
+    match (Gc::<string::Str>::downcast(source).is_some(), is_bytes) {
+        (true, true) => Some("cannot use a string pattern on a bytes-like object"),
+        (false, false) => Some("cannot use a bytes pattern on a string-like object"),
+        _ => None,
+    }
 }
 
-fn bounds(rt: &mut Rt, pos: Value, endpos: Value, len: usize) -> PyResult<(usize, usize)> {
+fn with_checked_subject(
+    rt: &mut Rt,
+    pattern: Value,
+    value: Value,
+    body: impl FnOnce(&mut Rt, &Subject) -> PyResult<Value>,
+) -> PyResult<Value> {
+    with_subject(rt, value, |rt, input| {
+        if let Some(message) = subject_mismatch(rt, pattern, input.is_bytes()) {
+            return Err(rt.raise(Exc::TypeError, message));
+        }
+        body(rt, input)
+    })
+}
+
+fn bounds(rt: &mut Rt, pos: Value, endpos: Value) -> PyResult<(usize, usize)> {
     let pos = if pos == Value::MISSING {
         0
     } else {
@@ -334,10 +367,7 @@ fn bounds(rt: &mut Rt, pos: Value, endpos: Value, len: usize) -> PyResult<(usize
     } else {
         number::index_isize(rt, endpos, Some(Exc::OverflowError))?
     };
-    Ok((
-        (pos.max(0) as usize).min(len),
-        (end.max(0) as usize).min(len),
-    ))
+    Ok((pos.max(0) as usize, end.max(0) as usize))
 }
 
 fn execute(
@@ -411,12 +441,14 @@ fn pattern_run(
     mode: Mode,
 ) -> PyResult<Value> {
     let [source, pos, end] = bind(rt, name, args, names, ["string", "pos", "endpos"], 1)?;
-    let input = checked_subject(rt, this, source)?;
-    let (pos, end) = bounds(rt, pos, end, input.len())?;
-    match execute(rt, this, &input, pos, end, mode, false)? {
-        Some(hit) => make_match(rt, this, source, pos, end, hit),
-        None => Ok(Value::NONE),
-    }
+    let (pos, end) = bounds(rt, pos, end)?;
+    with_checked_subject(rt, this, source, |rt, input| {
+        let (pos, end) = (pos.min(input.len()), end.min(input.len()));
+        match execute(rt, this, input, pos, end, mode, false)? {
+            Some(hit) => make_match(rt, this, source, pos, end, hit),
+            None => Ok(Value::NONE),
+        }
+    })
 }
 /// `prefixmatch`, which `match` aliases (argument errors name `prefixmatch`).
 fn pattern_prefixmatch(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -429,10 +461,7 @@ fn pattern_search(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyR
     pattern_run(rt, this, args, names, "search", Mode::Search)
 }
 
-fn scanner(rt: &mut Rt, pattern: Value, source: Value, pos: usize, end: usize) -> PyResult<Value> {
-    let result = new(rt, &SCANNER_TYPE)?;
-    set(rt, result, S_PATTERN, pattern);
-    set(rt, result, S_STRING, source);
+fn scanner_bounds(rt: &Rt, result: Value, pos: usize, end: usize) {
     let pos = Value::int(pos as i64).expect("position");
     set(rt, result, S_POS, pos);
     set(rt, result, S_CURRENT, pos);
@@ -445,22 +474,72 @@ fn scanner(rt: &mut Rt, pattern: Value, source: Value, pos: usize, end: usize) -
     set(rt, result, S_ADVANCE, Value::FALSE);
     set(rt, result, S_DONE, Value::FALSE);
     set(rt, result, S_BUSY, Value::FALSE);
-    Ok(result)
 }
+
+enum ScannerResult {
+    Scanner,
+    Iterator,
+}
+
 fn make_scanner(
     rt: &mut Rt,
     this: Value,
     args: &[Value],
     names: Value,
-    name: &str,
+    output: ScannerResult,
 ) -> PyResult<Value> {
+    let name = match output {
+        ScannerResult::Scanner => "scanner",
+        ScannerResult::Iterator => "finditer",
+    };
     let [source, pos, end] = bind(rt, name, args, names, ["string", "pos", "endpos"], 1)?;
-    let input = checked_subject(rt, this, source)?;
-    let (pos, end) = bounds(rt, pos, end, input.len())?;
-    scanner(rt, this, source, pos, end)
+    let (pos, end) = bounds(rt, pos, end)?;
+    let direct = direct_subject(rt, source);
+    if let Some(message) = subject_mismatch(rt, this, direct.as_ref().is_none_or(Subject::is_bytes))
+    {
+        // Probe non-string inputs before reporting the pattern mismatch, including
+        // a synchronous release if the exporter was successfully acquired.
+        return with_subject(rt, source, |rt, _| Err(rt.raise(Exc::TypeError, message)));
+    }
+    rooted(rt, 2, |rt, roots| {
+        let scanner = new(rt, &SCANNER_TYPE)?;
+        roots[0] = scanner;
+        set(rt, scanner, S_PATTERN, this);
+        set(rt, scanner, S_STRING, source);
+        set(rt, scanner, S_DONE, Value::TRUE);
+        // Finish all fallible construction before transferring a persistent export.
+        let result = if matches!(output, ScannerResult::Iterator) {
+            roots[1] = get_attr(rt, scanner, "search")?;
+            let iter = seqiter::new_callable_iterator(rt, roots[1], Value::NONE)?;
+            roots[1] = iter;
+            iter
+        } else {
+            scanner
+        };
+        let len = if let Some(input) = direct {
+            set(rt, scanner, S_EXPORT, Value::NONE);
+            input.len()
+        } else {
+            // Unlike memoryview(source), this acquires an actual export of a view.
+            // The GC-owned pin traces its exporter and handles PEP 688 finalization.
+            let pin = buffer::memoryview_with_flags(rt, source, buffer::BufferFlags::SIMPLE)
+                .map_err(|err| {
+                    if rt.pending_matches(Exc::MemoryError) {
+                        err
+                    } else {
+                        rt.clear_exception();
+                        subject_type_error(rt, source)
+                    }
+                })?;
+            set(rt, scanner, S_EXPORT, pin);
+            buffer::raw_parts(&pin).expect("new contiguous view").len
+        };
+        scanner_bounds(rt, scanner, pos.min(len), end.min(len));
+        Ok(result)
+    })
 }
 fn pattern_scanner(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    make_scanner(rt, this, args, names, "scanner")
+    make_scanner(rt, this, args, names, ScannerResult::Scanner)
 }
 
 fn scan_guard<R>(
@@ -485,17 +564,17 @@ fn scan(rt: &mut Rt, this: Value, mode: Mode) -> PyResult<Value> {
         if field(rt, this, S_DONE) == Value::TRUE {
             return Ok(Value::NONE);
         }
-        let pattern = field(rt, this, S_PATTERN);
-        let source = field(rt, this, S_STRING);
-        let input = checked_subject(rt, pattern, source)?;
-        scan_unlocked(rt, this, &input, mode)
+        let pin = field(rt, this, S_EXPORT);
+        let source = if pin.is_none() {
+            field(rt, this, S_STRING)
+        } else {
+            pin
+        };
+        with_subject(rt, source, |rt, input| scan_unlocked(rt, this, input, mode))
     })
 }
 
 fn scan_unlocked(rt: &mut Rt, this: Value, input: &Subject, mode: Mode) -> PyResult<Value> {
-    if field(rt, this, S_DONE) == Value::TRUE {
-        return Ok(Value::NONE);
-    }
     let pattern = field(rt, this, S_PATTERN);
     let source = field(rt, this, S_STRING);
     let current = integer(field(rt, this, S_CURRENT));
@@ -531,9 +610,7 @@ fn scanner_pattern(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(field(rt, this, S_PATTERN))
 }
 fn pattern_finditer(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    let scanner = make_scanner(rt, this, args, names, "finditer")?;
-    let search = get_attr(rt, scanner, "search")?;
-    seqiter::new_callable_iterator(rt, search, Value::NONE)
+    make_scanner(rt, this, args, names, ScannerResult::Iterator)
 }
 const fn identity(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(this)
@@ -584,22 +661,25 @@ impl Cursor {
 
 fn pattern_findall(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [source, pos, end] = bind(rt, "findall", args, names, ["string", "pos", "endpos"], 1)?;
-    let input = checked_subject(rt, this, source)?;
-    let (pos, end) = bounds(rt, pos, end, input.len())?;
-    let mut cursor = Cursor::new(pos, end);
-    let result = list::from_slice(rt, &[])?;
-    let target = Gc::<list::List>::exact(result).expect("list");
-    let groups = integer(field(rt, this, P_GROUPS));
-    let empty = input.slice(rt, 0, 0)?;
-    while let Some(hit) = cursor.next(rt, this, &input)? {
-        let value = match groups {
-            0 => hit_slice(rt, &hit, &input, 0, empty)?,
-            1 => hit_slice(rt, &hit, &input, 1, empty)?,
-            _ => hit_groups(rt, &hit, &input, empty)?,
-        };
-        list::append(rt, target, value)?;
-    }
-    Ok(result)
+    let (pos, end) = bounds(rt, pos, end)?;
+    with_checked_subject(rt, this, source, |rt, input| {
+        let mut cursor = Cursor::new(pos.min(input.len()), end.min(input.len()));
+        let groups = integer(field(rt, this, P_GROUPS));
+        rooted(rt, 2, |rt, roots| {
+            roots[0] = list::from_slice(rt, &[])?;
+            let target = Gc::<list::List>::exact(roots[0]).expect("list");
+            let empty = input.slice(rt, 0, 0)?;
+            while let Some(hit) = cursor.next(rt, this, input)? {
+                roots[1] = match groups {
+                    0 => hit_slice(rt, &hit, input, 0, empty)?,
+                    1 => hit_slice(rt, &hit, input, 1, empty)?,
+                    _ => hit_groups(rt, &hit, input, empty)?,
+                };
+                list::append(rt, target, roots[1])?;
+            }
+            Ok(roots[0])
+        })
+    })
 }
 
 fn pattern_split(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -609,29 +689,32 @@ fn pattern_split(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyRe
     } else {
         number::index_isize(rt, maxsplit, Some(Exc::OverflowError))?
     };
-    let input = checked_subject(rt, this, source)?;
-    let mut cursor = Cursor::new(0, input.len());
-    let result = list::from_slice(rt, &[])?;
-    let target = Gc::<list::List>::exact(result).expect("list");
-    let groups = integer(field(rt, this, P_GROUPS));
-    let mut previous = 0;
-    let mut count = 0;
-    while maxsplit == 0 || count < maxsplit {
-        let Some(hit) = cursor.next(rt, this, &input)? else {
-            break;
-        };
-        let value = input.slice(rt, previous, hit.start)?;
-        list::append(rt, target, value)?;
-        for index in 1..=groups {
-            let value = hit_slice(rt, &hit, &input, index, Value::NONE)?;
-            list::append(rt, target, value)?;
-        }
-        previous = hit.end;
-        count += 1;
-    }
-    let tail = input.slice(rt, previous, input.len())?;
-    list::append(rt, target, tail)?;
-    Ok(result)
+    with_checked_subject(rt, this, source, |rt, input| {
+        let mut cursor = Cursor::new(0, input.len());
+        let groups = integer(field(rt, this, P_GROUPS));
+        rooted(rt, 2, |rt, roots| {
+            roots[0] = list::from_slice(rt, &[])?;
+            let target = Gc::<list::List>::exact(roots[0]).expect("list");
+            let mut previous = 0;
+            let mut count = 0;
+            while maxsplit == 0 || count < maxsplit {
+                let Some(hit) = cursor.next(rt, this, input)? else {
+                    break;
+                };
+                roots[1] = input.slice(rt, previous, hit.start)?;
+                list::append(rt, target, roots[1])?;
+                for index in 1..=groups {
+                    roots[1] = hit_slice(rt, &hit, input, index, Value::NONE)?;
+                    list::append(rt, target, roots[1])?;
+                }
+                previous = hit.end;
+                count += 1;
+            }
+            roots[1] = input.slice(rt, previous, input.len())?;
+            list::append(rt, target, roots[1])?;
+            Ok(roots[0])
+        })
+    })
 }
 
 fn get_attr(rt: &mut Rt, object: Value, name: &'static str) -> PyResult<Value> {
@@ -670,13 +753,20 @@ fn compile_template(rt: &mut Rt, pattern: Value, replacement: Value) -> PyResult
                 && !rt.is_exact(replacement, BuiltinType::Bytes) =>
         {
             let original = rt.take_exception();
-            let converted = if let Ok(input) = subject(rt, replacement) {
-                input.slice(rt, 0, input.len())?
-            } else {
-                rt.clear_exception();
-                return Err(rt.raise_value(original));
-            };
-            call::call(rt, compiler, &[pattern, converted], Value::NONE)?
+            rooted(rt, 2, |rt, roots| {
+                roots[0] = original;
+                roots[1] = match with_subject(rt, replacement, |rt, input| {
+                    input.slice(rt, 0, input.len())
+                }) {
+                    Ok(bytes) => bytes,
+                    Err(error) if rt.pending_matches(Exc::MemoryError) => return Err(error),
+                    Err(_) => {
+                        rt.clear_exception();
+                        return Err(rt.raise_value(original));
+                    }
+                };
+                call::call(rt, compiler, &[pattern, roots[1]], Value::NONE)
+            })?
         }
         result => result?,
     };
@@ -700,11 +790,10 @@ fn template_expand(rt: &mut Rt, template: Value, matched: Value) -> PyResult<Val
         return Ok(tuple::item(pieces, 0));
     }
     let source = field(rt, matched, M_STRING);
-    let input = subject(rt, source)?;
-    expand_parts(rt, template, &input, self::matched(&matched))
+    expand_parts(rt, template, source, self::matched(&matched))
 }
 
-fn expand_parts(rt: &mut Rt, template: Value, input: &Subject, hit: &Hit) -> PyResult<Value> {
+fn expand_parts(rt: &mut Rt, template: Value, source: Value, hit: &Hit) -> PyResult<Value> {
     let pieces = Gc::<tuple::Tuple>::downcast(field(rt, template, 0)).expect("template pieces");
     let first = tuple::item(pieces, 0);
     if tuple::len(pieces) == 1 {
@@ -723,7 +812,7 @@ fn expand_parts(rt: &mut Rt, template: Value, input: &Subject, hit: &Hit) -> PyR
             if index >= group_count(hit) {
                 return Err(rt.raise(Exc::IndexError, "no such group"));
             }
-            let capture = hit_slice(rt, hit, input, index, Value::NONE)?;
+            let capture = source_slice(rt, source, hit, index, Value::NONE)?;
             if !capture.is_none() {
                 values[used] = capture;
                 used += 1;
@@ -763,11 +852,15 @@ fn replacement(rt: &mut Rt, pattern: Value, value: Value) -> PyResult<Replacemen
     if value.is_func() || rt.type_of(value).slot(objects::Slot::Call).is_some() {
         return Ok(Replacement::Callable(value));
     }
-    let literal = if let Ok(input) = subject(rt, value) {
-        (0..input.len()).all(|index| input.at(index) != 92)
-    } else {
-        rt.clear_exception();
-        false
+    let literal = match with_subject(rt, value, |_, input| {
+        Ok(boolean((0..input.len()).all(|index| input.at(index) != 92)))
+    }) {
+        Ok(result) => result == Value::TRUE,
+        Err(error) if rt.pending_matches(Exc::MemoryError) => return Err(error),
+        Err(_) => {
+            rt.clear_exception();
+            false
+        }
     };
     if literal {
         return Ok(Replacement::Literal(value));
@@ -789,22 +882,32 @@ fn literal_sub(
     rt: &mut Rt,
     pattern: Value,
     input: &Subject,
+    owner: Value,
     replacement: Value,
     count: isize,
 ) -> PyResult<Option<(Value, usize)>> {
     let text = Gc::<string::Str>::exact(replacement);
     let bytes = Gc::<bytes::Bytes>::downcast(replacement)
         .filter(|_| rt.is_exact(replacement, BuiltinType::Bytes));
-    let literal = match (input, &text, &bytes) {
+    let (source, literal) = match (input, &text, &bytes) {
         (Subject::Text(source), Some(repl), _)
             if string::is_ascii(*source) && string::is_ascii(*repl) =>
         {
-            string::narrow_units(repl).expect("ASCII string")
+            (
+                string::narrow_units(source).expect("ASCII string"),
+                string::narrow_units(repl).expect("ASCII string"),
+            )
         }
-        (Subject::Bytes(_) | Subject::Array(_), _, Some(repl)) => bytes::as_bytes(repl),
+        (Subject::Bytes(source), _, Some(repl)) => (bytes::as_bytes(source), bytes::as_bytes(repl)),
+        (Subject::Export(span), _, Some(repl))
+            if native::get::<buffer::MemoryView>(&owner).is_some_and(buffer::MemoryView::immutable) =>
+        {
+            // SAFETY: this is the pinned export of this exact memoryview, whose
+            // storage (not just this alias) is immutable even across cursor polls.
+            (unsafe { &**span }, bytes::as_bytes(repl))
+        }
         _ => return Ok(None),
     };
-    let source = input.narrow().expect("one-byte subject");
     let mut cursor = Cursor::new(0, source.len());
     let mut spans = Vec::new();
     let mut removed = 0;
@@ -884,46 +987,53 @@ fn substitute(
         number::index_isize(rt, count, Some(Exc::OverflowError))?
     };
     let replacement = self::replacement(rt, this, replacement)?;
-    let input = checked_subject(rt, this, source)?;
-    if let Replacement::Literal(value) = replacement
-        && let Some((result, n)) = literal_sub(rt, this, &input, value, count)?
-    {
-        return sub_result(rt, result, n, with_count);
-    }
-    let mut cursor = Cursor::new(0, input.len());
-    let pieces = list::from_slice(rt, &[])?;
-    let target = Gc::<list::List>::exact(pieces).expect("list");
-    let mut previous = 0;
-    let mut replaced = 0;
-    while count == 0 || replaced < count {
-        let Some(hit) = cursor.next(rt, this, &input)? else {
-            break;
+    rooted(rt, 3, |rt, roots| {
+        roots[0] = match replacement {
+            Replacement::Literal(v) | Replacement::Template(v) | Replacement::Callable(v) => v,
         };
-        if previous < hit.start {
-            let value = input.slice(rt, previous, hit.start)?;
-            list::append(rt, target, value)?;
-        }
-        let end = hit.end;
-        let value = match replacement {
-            Replacement::Literal(value) => value,
-            Replacement::Template(template) => expand_parts(rt, template, &input, &hit)?,
-            Replacement::Callable(callable) => {
-                let matched = make_match(rt, this, source, 0, input.len(), hit)?;
-                call::call(rt, callable, &[matched], Value::NONE)?
+        with_checked_subject(rt, this, source, |rt, input| {
+            if let Replacement::Literal(value) = replacement
+                && let Some((result, n)) = literal_sub(rt, this, input, source, value, count)?
+            {
+                roots[2] = result;
+                return sub_result(rt, result, n, with_count);
             }
-        };
-        if !value.is_none() {
-            list::append(rt, target, value)?;
-        }
-        previous = end;
-        replaced += 1;
-    }
-    let tail = input.slice(rt, previous, input.len())?;
-    list::append(rt, target, tail)?;
-    let empty = input.slice(rt, 0, 0)?;
-    let method = get_attr(rt, empty, "join")?;
-    let result = call::call(rt, method, &[pieces], Value::NONE)?;
-    sub_result(rt, result, replaced as usize, with_count)
+            let mut cursor = Cursor::new(0, input.len());
+            roots[1] = list::from_slice(rt, &[])?;
+            let target = Gc::<list::List>::exact(roots[1]).expect("list");
+            let mut previous = 0;
+            let mut replaced = 0;
+            while count == 0 || replaced < count {
+                let Some(hit) = cursor.next(rt, this, input)? else {
+                    break;
+                };
+                if previous < hit.start {
+                    roots[2] = input.slice(rt, previous, hit.start)?;
+                    list::append(rt, target, roots[2])?;
+                }
+                let end = hit.end;
+                roots[2] = match replacement {
+                    Replacement::Literal(value) => value,
+                    Replacement::Template(template) => expand_parts(rt, template, source, &hit)?,
+                    Replacement::Callable(callable) => {
+                        roots[2] = make_match(rt, this, source, 0, input.len(), hit)?;
+                        call::call(rt, callable, &[roots[2]], Value::NONE)?
+                    }
+                };
+                if !roots[2].is_none() {
+                    list::append(rt, target, roots[2])?;
+                }
+                previous = end;
+                replaced += 1;
+            }
+            roots[2] = input.slice(rt, previous, input.len())?;
+            list::append(rt, target, roots[2])?;
+            let empty = input.slice(rt, 0, 0)?;
+            let method = get_attr(rt, empty, "join")?;
+            roots[2] = call::call(rt, method, &[roots[1]], Value::NONE)?;
+            sub_result(rt, roots[2], replaced as usize, with_count)
+        })
+    })
 }
 fn pattern_sub(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     substitute(rt, this, args, names, false)
@@ -958,8 +1068,23 @@ fn span_indices(_rt: &Rt, this: Value, index: usize) -> (i64, i64) {
 }
 fn group_slice(rt: &mut Rt, this: Value, index: usize, default: Value) -> PyResult<Value> {
     let source = field(rt, this, M_STRING);
-    let input = subject(rt, source)?;
-    hit_slice(rt, matched(&this), &input, index, default)
+    source_slice(rt, source, matched(&this), index, default)
+}
+
+// Match objects retain offsets and the original source, not an export. CPython
+// re-acquires once per participating group, even within a single groups() call.
+fn source_slice(
+    rt: &mut Rt,
+    source: Value,
+    hit: &Hit,
+    index: usize,
+    default: Value,
+) -> PyResult<Value> {
+    let (start, end) = hit_span(hit, index);
+    if start < 0 {
+        return Ok(default);
+    }
+    with_subject(rt, source, |rt, input| capture(rt, input, start, end))
 }
 
 fn hit_slice(
@@ -973,6 +1098,10 @@ fn hit_slice(
     if start < 0 {
         return Ok(default);
     }
+    capture(rt, input, start, end)
+}
+
+fn capture(rt: &mut Rt, input: &Subject, start: i64, end: i64) -> PyResult<Value> {
     if start > end {
         return Err(rt.raise(
             Exc::SystemError,
@@ -994,12 +1123,10 @@ fn match_group(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         let index = group_index(rt, this, args[0])?;
         return group_slice(rt, this, index, Value::NONE);
     }
-    let source = field(rt, this, M_STRING);
-    let input = subject(rt, source)?;
     rooted(rt, args.len(), |rt, values| {
         for (slot, &group) in values.iter_mut().zip(args) {
             let index = group_index(rt, this, group)?;
-            *slot = hit_slice(rt, matched(&this), &input, index, Value::NONE)?;
+            *slot = group_slice(rt, this, index, Value::NONE)?;
         }
         tuple::from_slice(rt, values)
     })
@@ -1007,11 +1134,6 @@ fn match_group(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 fn match_getitem(rt: &mut Rt, this: Value, group: Value) -> PyResult<Value> {
     let index = group_index(rt, this, group)?;
     group_slice(rt, this, index, Value::NONE)
-}
-fn all_groups(rt: &mut Rt, this: Value, default: Value) -> PyResult<Value> {
-    let source = field(rt, this, M_STRING);
-    let input = subject(rt, source)?;
-    hit_groups(rt, matched(&this), &input, default)
 }
 
 fn hit_groups(rt: &mut Rt, hit: &Hit, input: &Subject, default: Value) -> PyResult<Value> {
@@ -1024,15 +1146,17 @@ fn hit_groups(rt: &mut Rt, hit: &Hit, input: &Subject, default: Value) -> PyResu
 }
 fn match_groups(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [default] = bind(rt, "groups", args, names, ["default"], 0)?;
-    all_groups(
-        rt,
-        this,
-        if default == Value::MISSING {
-            Value::NONE
-        } else {
-            default
-        },
-    )
+    let default = if default.is_missing() {
+        Value::NONE
+    } else {
+        default
+    };
+    rooted(rt, group_count(matched(&this)) - 1, |rt, values| {
+        for (index, slot) in values.iter_mut().enumerate() {
+            *slot = group_slice(rt, this, index + 1, default)?;
+        }
+        tuple::from_slice(rt, values)
+    })
 }
 fn match_groupdict(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [default] = bind(rt, "groupdict", args, names, ["default"], 0)?;
@@ -1043,17 +1167,17 @@ fn match_groupdict(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Py
     };
     let pattern = field(rt, this, M_PATTERN);
     let mapping = Gc::<dict::Dict>::downcast(field(rt, pattern, P_GROUPINDEX)).expect("mapping");
-    let result = dict::new(rt)?;
-    let target = Gc::<dict::Dict>::exact(result).expect("dict");
-    let source = field(rt, this, M_STRING);
-    let input = subject(rt, source)?;
-    let mut cursor = 0;
-    while let Some((key, _)) = dict::next_item(mapping, &mut cursor) {
-        let index = group_index(rt, this, key)?;
-        let value = hit_slice(rt, matched(&this), &input, index, default)?;
-        dict::setitem(rt, target, key, value)?;
-    }
-    Ok(result)
+    rooted(rt, 2, |rt, roots| {
+        roots[0] = dict::new(rt)?;
+        let target = Gc::<dict::Dict>::exact(roots[0]).expect("dict");
+        let mut cursor = 0;
+        while let Some((key, _)) = dict::next_item(mapping, &mut cursor) {
+            let index = group_index(rt, this, key)?;
+            roots[1] = group_slice(rt, this, index, default)?;
+            dict::setitem(rt, target, key, roots[1])?;
+        }
+        Ok(roots[0])
+    })
 }
 fn match_start(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let index = group_index(
@@ -1091,8 +1215,10 @@ fn match_span(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 fn match_expand(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [replacement] = bind(rt, "expand", args, names, ["template"], 1)?;
     let pattern = field(rt, this, M_PATTERN);
-    let template = compile_template(rt, pattern, replacement)?;
-    template_expand(rt, template, this)
+    rooted(rt, 1, |rt, roots| {
+        roots[0] = compile_template(rt, pattern, replacement)?;
+        template_expand(rt, roots[0], this)
+    })
 }
 fn match_lastgroup(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let index = field(rt, this, M_LASTINDEX);
@@ -1388,7 +1514,7 @@ fn compile(rt: &mut Rt, _this: Value, args: &[Value], names: Value) -> PyResult<
         words.push(word as u32);
     }
     if !pattern.is_none() {
-        subject(rt, pattern)?;
+        with_subject(rt, pattern, |_, _| Ok(Value::NONE))?;
     }
     if !(0..=1_073_741_823).contains(&groups) || !validate::valid(Code(&words), groups as usize) {
         return Err(rt.raise(Exc::RuntimeError, "invalid SRE code"));
@@ -1578,7 +1704,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     for (key, name, module_name, fields, methods) in [
         (&PATTERN_TYPE, "Pattern", "re", 5, PATTERN_METHODS),
         (&MATCH_TYPE, "Match", "re", 6, MATCH_METHODS),
-        (&SCANNER_TYPE, "SRE_Scanner", "_sre", 8, SCANNER_METHODS),
+        (&SCANNER_TYPE, "SRE_Scanner", "_sre", 9, SCANNER_METHODS),
         (&TEMPLATE_TYPE, "SRE_Template", "_sre", 1, TEMPLATE_METHODS),
         (&STATE_TYPE, "_State", "_sre", 0, TEMPLATE_METHODS),
     ] {

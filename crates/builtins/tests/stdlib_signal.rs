@@ -424,10 +424,12 @@ try: s.pthread_kill(0, 0)
 except ProcessLookupError as e: assert e.errno == 3
 assert s.getitimer(s.ITIMER_REAL) == (0.0, 0.0)
 assert s.setitimer(s.ITIMER_REAL, -1e-10) == (0.0, 0.0)
+# A disarmed timer keeps its interval on macOS; Linux reports none.
+linux = sys.platform == 'linux'
 s.setitimer(s.ITIMER_REAL, 0, 1e-10)
-assert s.getitimer(s.ITIMER_REAL) == (0.0, 1e-6)
+assert s.getitimer(s.ITIMER_REAL) == (0.0, 0.0 if linux else 1e-6)
 s.setitimer(s.ITIMER_REAL, 0, 1.0000001)
-assert s.getitimer(s.ITIMER_REAL) == (0.0, 1.000001)
+assert s.getitimer(s.ITIMER_REAL) == (0.0, 0.0 if linux else 1.000001)
 s.setitimer(s.ITIMER_REAL, 0)
 for which in (-1, 3):
     try: s.getitimer(which)
@@ -770,14 +772,18 @@ import _signal as s
 events = []
 s.signal(s.SIGUSR1, lambda *args: events.append(args))
 old = s.pthread_sigmask(s.SIG_BLOCK, {s.SIGUSR1})
+print('DBG old', sorted(old), thread_id)
 try:
     s.pthread_kill(thread_id, s.SIGUSR1)
+    print('DBG pending', sorted(s.sigpending()), events)
     assert s.SIGUSR1 in s.sigpending()
     assert events == []
     assert s.sigwait({s.SIGUSR1}) == s.SIGUSR1
+    print('DBG after wait', sorted(s.sigpending()), events)
     assert s.SIGUSR1 not in s.sigpending()
 finally:
-    s.pthread_sigmask(s.SIG_SETMASK, old)
+    print('DBG restore', sorted(s.pthread_sigmask(s.SIG_SETMASK, old)))
+print('DBG end', events)
 assert events == []
 ",
     );

@@ -604,6 +604,7 @@ pub fn after_fork_child(rt: &mut Rt) {
     // SAFETY: native calls run on their VmThread's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
     crate::stdlib::thread::after_fork_child(vm);
+    capi::after_fork_child(vm);
     crate::stdlib::signal::after_fork_child(vm);
     #[cfg(target_os = "macos")]
     crate::stdlib::select::after_fork_child();
@@ -780,15 +781,15 @@ pub(super) fn argv(rt: &mut Rt, value: Value, function: &str) -> PyResult<Vec<CS
     }
     let mut result = Vec::with_capacity(tuple::len(sequence));
     for index in 0..tuple::len(sequence) {
-        let value = fspath_value(rt, tuple::item(sequence, index))?;
-        let value = path(rt, value, function, PathKind::Plain)?;
-        if index == 0 && value.c.as_bytes().is_empty() {
+        // `PyUnicode_FSConverter`, whose NUL check says "embedded null byte" for str too.
+        let value = crate::stdlib::posixsubprocess::fs_path(rt, tuple::item(sequence, index))?;
+        if index == 0 && value.as_bytes().is_empty() {
             return Err(rt.raise(
                 Exc::ValueError,
                 format!("{function}: argv first element cannot be empty"),
             ));
         }
-        result.push(value.c);
+        result.push(value);
     }
     Ok(result)
 }
@@ -876,16 +877,16 @@ pub(super) fn environment_argv(
         if tuple::len(pair) != 2 {
             return Err(rt.raise(Exc::TypeError, "environment item must be a pair"));
         }
-        let key = fspath_value(rt, tuple::item(pair, 0))?;
-        let key = path(rt, key, function, PathKind::Plain)?;
-        let content = fspath_value(rt, tuple::item(pair, 1))?;
-        let content = path(rt, content, function, PathKind::Plain)?;
-        if key.c.as_bytes().is_empty() || key.c.as_bytes().contains(&b'=') {
+        // `PyUnicode_FSConverter` for both, as CPython's `parse_envlist`.
+        let key = crate::stdlib::posixsubprocess::fs_path(rt, tuple::item(pair, 0))?;
+        let content = crate::stdlib::posixsubprocess::fs_path(rt, tuple::item(pair, 1))?;
+        // A leading '=' is part of the name (`strchr(key + 1, '=')`).
+        if key.as_bytes().is_empty() || key.as_bytes()[1..].contains(&b'=') {
             return Err(rt.raise(Exc::ValueError, "illegal environment variable name"));
         }
-        let mut entry = key.c.into_bytes();
+        let mut entry = key.into_bytes();
         entry.push(b'=');
-        entry.extend_from_slice(content.c.as_bytes());
+        entry.extend_from_slice(content.as_bytes());
         variables.push(CString::new(entry).expect("validated environment"));
     }
     Ok(variables)

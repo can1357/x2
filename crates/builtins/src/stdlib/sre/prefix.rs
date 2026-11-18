@@ -216,9 +216,10 @@ impl Prefix {
             return Ok(None);
         }
         let stop = end - self.width + 1;
-        let narrow = subject.narrow();
         while start < stop {
             let limit = (start + (4096 - (*steps & 4095))).min(stop);
+            let narrow = subject.narrow(&vm.rt);
+            let complete = (self.exact && narrow.is_some()).then_some(self.width);
             // Overlap by width - 1 so a candidate can cross a poll boundary.
             let offset = if let Some(bytes) = narrow {
                 let window = &bytes[start..limit + self.width - 1];
@@ -246,7 +247,6 @@ impl Prefix {
                 vm.service_poll()?;
             }
             if let Some(offset) = offset {
-                let complete = (self.exact && narrow.is_some()).then_some(self.width);
                 return Ok(Some((start + offset, complete)));
             }
             start = limit;

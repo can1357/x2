@@ -935,9 +935,38 @@ fn audit_values(vm: &mut VmThread, event: Value, args: &[Value]) -> PyResult<()>
     }
     vm.rt.check_native_stack(" while calling an audit hook")?;
     let args = tuple::from_slice(&mut vm.rt, args)?;
+    // As CPython's `sys_audit_tstate`: hooks run with tracing off unless the hook's
+    // `__cantrace__` is true, which restores the caller's state for that hook.
+    let outer = vm.suspend_events(true);
+    let result = call_audit_hooks(vm, hooks, event, args, outer);
+    vm.suspend_events(outer);
+    result
+}
+
+/// The hook loop of [`audit_values`]; `outer` is the event-delivery state of the caller.
+fn call_audit_hooks(
+    vm: &mut VmThread,
+    hooks: Gc<list::List>,
+    event: Value,
+    args: Value,
+    outer: bool,
+) -> PyResult<()> {
+    let can_trace = intern::intern_static(&mut vm.rt, "__cantrace__")?;
     let mut index = 0;
     while let Some(hook) = list::item_at(hooks, index) {
-        objects::call::call(&mut vm.rt, hook, &[event, args], Value::NONE)?;
+        let flag = objects::attribute::getattr_opt(&mut vm.rt, hook, can_trace)?;
+        let traced = flag
+            .map(|flag| objects::number::truthy(&mut vm.rt, flag))
+            .transpose()?
+            .unwrap_or(false);
+        if traced {
+            vm.suspend_events(outer);
+        }
+        let called = objects::call::call(&mut vm.rt, hook, &[event, args], Value::NONE);
+        if traced {
+            vm.suspend_events(true);
+        }
+        called?;
         index += 1;
     }
     Ok(())

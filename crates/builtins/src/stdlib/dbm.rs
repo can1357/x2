@@ -1,11 +1,14 @@
-//! `_dbm`: the `ndbm` database interface over the C library's `ndbm` (ADR 0086), the
+//! `_dbm`: the `ndbm` database interface over the C library's `ndbm` (ADR 0086; on Linux,
+//! whose C library has none, Berkeley DB's, `cfg(x2_ndbm_bdb)` from `build.rs`), the
 //! implementation module of `dbm.ndbm`.
 //!
 //! A port of CPython 3.15's `Modules/_dbmmodule.c`: the same `dbm_*` calls, open flags,
 //! cached length, argument conversions and messages.
 
 use core::cell::RefCell;
-use core::ffi::{CStr, c_char, c_int, c_void};
+#[cfg(not(x2_ndbm_bdb))]
+use core::ffi::c_char;
+use core::ffi::{CStr, c_int, c_void};
 use core::ptr;
 
 use abi::Value;
@@ -25,20 +28,51 @@ pub static DBM_TYPE: TypeKey = TypeKey::new("_dbm.dbm");
 
 // ---- ndbm ----
 
+/// The length field of `datum`: `size_t` in macOS's `ndbm.h`.
+#[cfg(not(x2_ndbm_bdb))]
+type DatumSize = usize;
+/// The length field of `datum`: `int` in Berkeley DB's `db.h`.
+#[cfg(x2_ndbm_bdb)]
+type DatumSize = c_int;
+
+/// A length as a datum's.
+#[cfg(not(x2_ndbm_bdb))]
+const fn datum_size(length: usize) -> DatumSize {
+    length
+}
+
+/// A length as a datum's (`int`; C's conversion of a longer one would not fit either).
+#[cfg(x2_ndbm_bdb)]
+fn datum_size(length: usize) -> DatumSize {
+    c_int::try_from(length).unwrap_or(c_int::MAX)
+}
+
+/// A datum's length in bytes.
+#[cfg(not(x2_ndbm_bdb))]
+const fn datum_length(size: DatumSize) -> usize {
+    size
+}
+
+/// A datum's length in bytes (a negative `int` is no data).
+#[cfg(x2_ndbm_bdb)]
+fn datum_length(size: DatumSize) -> usize {
+    usize::try_from(size).unwrap_or(0)
+}
+
 /// `datum` of `ndbm.h`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Datum {
     dptr: *mut c_void,
-    dsize: usize,
+    dsize: DatumSize,
 }
 
 impl Datum {
     /// A datum over `data` for the duration of one call.
-    const fn of(data: &[u8]) -> Self {
+    fn of(data: &[u8]) -> Self {
         Self {
             dptr: data.as_ptr().cast_mut().cast(),
-            dsize: data.len(),
+            dsize: datum_size(data.len()),
         }
     }
 
@@ -49,7 +83,7 @@ impl Datum {
         } else {
             // SAFETY: `ndbm` returned a datum of `dsize` bytes at `dptr`, valid until the
             // next call on the database; the caller copies it before that.
-            unsafe { core::slice::from_raw_parts(self.dptr.cast(), self.dsize) }
+            unsafe { core::slice::from_raw_parts(self.dptr.cast(), datum_length(self.dsize)) }
         }
     }
 }
@@ -63,6 +97,7 @@ struct Dbm {
 const DBM_INSERT: c_int = 0;
 const DBM_REPLACE: c_int = 1;
 
+#[cfg(not(x2_ndbm_bdb))]
 unsafe extern "C" {
     fn dbm_open(file: *const c_char, flags: c_int, mode: libc::mode_t) -> *mut Dbm;
     fn dbm_close(db: *mut Dbm);
@@ -75,8 +110,120 @@ unsafe extern "C" {
     fn dbm_clearerr(db: *mut Dbm) -> c_int;
 }
 
+#[cfg(x2_ndbm_bdb)]
+use berkeley::{
+    dbm_clearerr, dbm_close, dbm_delete, dbm_error, dbm_fetch, dbm_firstkey, dbm_nextkey,
+    dbm_open, dbm_store,
+};
+
+/// Berkeley DB's `ndbm` functions (`db.h` maps the `dbm_*` names to `__db_ndbm_*`), from the
+/// library `build.rs` found, opened when `_dbm` is first imported.
+#[cfg(x2_ndbm_bdb)]
+mod berkeley {
+    use core::ffi::{c_char, c_int};
+    use std::sync::LazyLock;
+
+    use super::{Datum, Dbm};
+    use crate::stdlib::system_library::Library;
+
+    /// The resolved functions.
+    struct Functions {
+        open: unsafe extern "C" fn(*const c_char, c_int, libc::mode_t) -> *mut Dbm,
+        close: unsafe extern "C" fn(*mut Dbm),
+        fetch: unsafe extern "C" fn(*mut Dbm, Datum) -> Datum,
+        store: unsafe extern "C" fn(*mut Dbm, Datum, Datum, c_int) -> c_int,
+        delete: unsafe extern "C" fn(*mut Dbm, Datum) -> c_int,
+        firstkey: unsafe extern "C" fn(*mut Dbm) -> Datum,
+        nextkey: unsafe extern "C" fn(*mut Dbm) -> Datum,
+        error: unsafe extern "C" fn(*mut Dbm) -> c_int,
+        clearerr: unsafe extern "C" fn(*mut Dbm) -> c_int,
+    }
+
+    static FUNCTIONS: LazyLock<Result<Functions, String>> = LazyLock::new(resolve);
+
+    fn resolve() -> Result<Functions, String> {
+        // `option_env!`: rustdoc compiles the crate without the build script's variables.
+        let name = option_env!("X2_NDBM_LIBRARY").ok_or("Berkeley DB was not found at build time")?;
+        let library = Library::open(name)?;
+        // SAFETY: each type is the C declaration of that function in Berkeley DB's `db.h`.
+        unsafe {
+            Ok(Functions {
+                open: library.function(c"__db_ndbm_open")?,
+                close: library.function(c"__db_ndbm_close")?,
+                fetch: library.function(c"__db_ndbm_fetch")?,
+                store: library.function(c"__db_ndbm_store")?,
+                delete: library.function(c"__db_ndbm_delete")?,
+                firstkey: library.function(c"__db_ndbm_firstkey")?,
+                nextkey: library.function(c"__db_ndbm_nextkey")?,
+                error: library.function(c"__db_ndbm_error")?,
+                clearerr: library.function(c"__db_ndbm_clearerr")?,
+            })
+        }
+    }
+
+    /// Opens Berkeley DB once; why it cannot be.
+    pub(super) fn load() -> Result<(), &'static str> {
+        FUNCTIONS.as_ref().map(|_| ()).map_err(String::as_str)
+    }
+
+    fn functions() -> &'static Functions {
+        FUNCTIONS
+            .as_ref()
+            .expect("`_dbm` loads Berkeley DB when it is imported")
+    }
+
+    pub(super) unsafe fn dbm_open(file: *const c_char, flags: c_int, mode: libc::mode_t) -> *mut Dbm {
+        // SAFETY: the caller's contract is the C function's.
+        unsafe { (functions().open)(file, flags, mode) }
+    }
+
+    pub(super) unsafe fn dbm_close(db: *mut Dbm) {
+        // SAFETY: as above.
+        unsafe { (functions().close)(db) }
+    }
+
+    pub(super) unsafe fn dbm_fetch(db: *mut Dbm, key: Datum) -> Datum {
+        // SAFETY: as above.
+        unsafe { (functions().fetch)(db, key) }
+    }
+
+    pub(super) unsafe fn dbm_store(db: *mut Dbm, key: Datum, content: Datum, mode: c_int) -> c_int {
+        // SAFETY: as above.
+        unsafe { (functions().store)(db, key, content, mode) }
+    }
+
+    pub(super) unsafe fn dbm_delete(db: *mut Dbm, key: Datum) -> c_int {
+        // SAFETY: as above.
+        unsafe { (functions().delete)(db, key) }
+    }
+
+    pub(super) unsafe fn dbm_firstkey(db: *mut Dbm) -> Datum {
+        // SAFETY: as above.
+        unsafe { (functions().firstkey)(db) }
+    }
+
+    pub(super) unsafe fn dbm_nextkey(db: *mut Dbm) -> Datum {
+        // SAFETY: as above.
+        unsafe { (functions().nextkey)(db) }
+    }
+
+    pub(super) unsafe fn dbm_error(db: *mut Dbm) -> c_int {
+        // SAFETY: as above.
+        unsafe { (functions().error)(db) }
+    }
+
+    pub(super) unsafe fn dbm_clearerr(db: *mut Dbm) -> c_int {
+        // SAFETY: as above.
+        unsafe { (functions().clearerr)(db) }
+    }
+}
+
 /// The value of `_dbm.library`: CPython names the `ndbm.h` build `GNU gdbm` too.
+#[cfg(not(x2_ndbm_bdb))]
 const LIBRARY: &str = "GNU gdbm";
+/// The value of `_dbm.library` of a Berkeley DB build.
+#[cfg(x2_ndbm_bdb)]
+const LIBRARY: &str = "Berkeley DB";
 
 const CLOSED: &str = "DBM object has already been closed";
 
@@ -689,6 +836,9 @@ static MODULE_METHODS: &[MethodDef] = &[MethodDef::method("open", NativeFn::Keyw
 
 /// Creates `_dbm`.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    // A missing library fails the import, as a missing dependency of CPython's extension does.
+    #[cfg(x2_ndbm_bdb)]
+    berkeley::load().map_err(|message| vm.rt.raise(Exc::ImportError, message.to_owned()))?;
     if vm.registered_type(&DBM_TYPE).is_none() {
         let ty = typeops::new_static_type(
             &mut vm.rt,

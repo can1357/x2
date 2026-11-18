@@ -306,6 +306,11 @@ pub(super) struct Core {
     indirect: u64,
     pub(super) amplification: f32,
     pub(super) threshold: u64,
+    /// The allocation tracker's maximum amplification (`SetAllocTrackerMaximumAmplification`).
+    pub(super) alloc_amplification: f32,
+    /// The allocation tracker's activation threshold in bytes
+    /// (`SetAllocTrackerActivationThreshold`).
+    pub(super) alloc_threshold: u64,
 }
 
 const fn predefined(name: &str) -> Option<char> {
@@ -375,6 +380,8 @@ impl Core {
             indirect: 0,
             amplification: 100.0,
             threshold: 8 * 1024 * 1024,
+            alloc_amplification: 100.0,
+            alloc_threshold: 64 * 1024 * 1024,
         }
     }
 
@@ -515,6 +522,12 @@ impl Core {
         self.pos
     }
 
+    /// True for a parser made by `ParserCreate`, false for an `ExternalEntityParserCreate`
+    /// child (libexpat's "root parser", which alone takes the amplification settings).
+    pub(super) fn is_root(&self) -> bool {
+        self.mode == Mode::Document
+    }
+
     /// The buffered input bytes from character `at` on (`GetInputContext`).
     pub(super) fn input_context(&self, at: usize) -> Vec<u8> {
         let byte = self.offsets.get(at).copied().unwrap_or(self.end_offset);
@@ -547,6 +560,31 @@ impl Core {
             raw,
             unless: &[],
         });
+    }
+
+    /// Character data read from the document: expat converts a document that is not in
+    /// UTF-8 (or ASCII) through its 1024-byte data buffer (`INIT_DATA_BUF_SIZE`) and reports
+    /// each filled buffer as its own piece, never splitting a character.
+    fn push_converted(&mut self, text: String, at: usize, raw: String) {
+        const DATA_BUFFER: usize = 1024;
+        let converted = self
+            .decoder
+            .as_ref()
+            .is_some_and(|decoder| !matches!(decoder.encoding, Encoding::Utf8 | Encoding::Ascii));
+        if !converted || text.len() <= DATA_BUFFER {
+            self.push(Kind::Characters(text), at, Some(raw));
+            return;
+        }
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            let mut cut = rest.len().min(DATA_BUFFER);
+            while !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let piece = rest[..cut].to_owned();
+            self.push(Kind::Characters(piece.clone()), at, Some(piece));
+            rest = &rest[cut..];
+        }
     }
 
     fn push_default(&mut self, text: String, at: usize, unless: &'static [Handler]) {
@@ -614,6 +652,11 @@ impl Core {
                     self.utf16 = true;
                     (Encoding::Utf16Le, 0)
                 }
+                // `initScan` on a final lone NUL byte: an unfinished UTF-16 token.
+                [0x00] => {
+                    self.utf16 = true;
+                    (Encoding::Utf16Be, 0)
+                }
                 _ if head.starts_with(b"<?xml") => {
                     let Some(end) = head.windows(2).position(|pair| pair == b"?>") else {
                         if !self.fin && head.len() < 4096 {
@@ -675,11 +718,13 @@ impl Core {
                 Err(name) => return Step::Encoding(name),
             }
         }
-        let result = if self.frames.is_empty() {
-            self.main_step(options)
-        } else {
-            self.frame_step(options)
-        };
+        let result = self.check_allocation().and_then(|()| {
+            if self.frames.is_empty() {
+                self.main_step(options)
+            } else {
+                self.frame_step(options)
+            }
+        });
         match result {
             Ok(true) => Step::Progress,
             Ok(false) if self.finished => Step::Finished,
@@ -713,6 +758,12 @@ impl Core {
             Phase::Done => Ok(false),
         };
         match outcome {
+            // The final input ends inside a character: nothing after the decoded text can
+            // complete the token waiting for it.
+            Ok(false) | Err((code::UNCLOSED_TOKEN, _)) if self.fin && !fin => {
+                let error = self.decoder.as_ref().and_then(Decoder::pending_error);
+                Err((error.unwrap_or(code::PARTIAL_CHAR), self.chars.len()))
+            }
             Err((code::UNCLOSED_TOKEN, _)) if !fin => Ok(false),
             other => other,
         }
@@ -720,8 +771,8 @@ impl Core {
 
     fn finish(&mut self) -> Res<bool> {
         let end = self.chars.len();
-        if self.decoder.as_ref().is_some_and(Decoder::has_pending) {
-            return Err((code::PARTIAL_CHAR, end));
+        if let Some(error) = self.decoder.as_ref().and_then(Decoder::pending_error) {
+            return Err((error, end));
         }
         match (self.mode, self.phase) {
             (Mode::Document, Phase::Epilog)
@@ -836,6 +887,7 @@ impl Core {
         self.advance(base, unit.end());
         let at = |index: usize| base.unwrap_or(index);
         match unit {
+            Unit::Data { text, .. } if base.is_none() => self.push_converted(text, start, raw),
             Unit::Data { text, .. } => self.push(Kind::Characters(text), at(start), Some(raw)),
             Unit::Newline { .. } => {
                 self.push(Kind::Characters("\n".into()), at(start), Some("\n".into()));
@@ -970,6 +1022,25 @@ impl Core {
         items.extend(self.open_entities.iter().cloned());
         items.push(name.to_owned());
         items.join("\x0c")
+    }
+
+    /// libexpat's allocation tracker (`expat_heap_increase_tolerable`) over this parser's
+    /// memory: the input it holds (bytes, decoded characters and their offsets) and the text
+    /// its entity references expanded to. Past the activation threshold, that memory may be
+    /// at most the maximum amplification times the input read so far, or the parse fails
+    /// with `out of memory` at the current position.
+    fn check_allocation(&self) -> Res<()> {
+        let held = self.raw.capacity()
+            + self.head.capacity()
+            + self.chars.capacity() * size_of::<char>()
+            + self.offsets.capacity() * size_of::<u64>();
+        let total = held as u64 + self.indirect;
+        if total >= self.alloc_threshold
+            && total as f64 > f64::from(self.alloc_amplification) * self.total as f64
+        {
+            return Err((code::NO_MEMORY, self.pos));
+        }
+        Ok(())
     }
 
     /// Counts entity expansion against the billion-laughs protection.
@@ -1367,6 +1438,27 @@ impl Core {
             }
             '&' => Err((code::INVALID_TOKEN, pos)),
             c if !is_char(c) => Err((code::INVALID_TOKEN, pos)),
+            // Expat's prolog tokenizer reads a name or name token to its end first: a
+            // character that cannot end one is an invalid token there (`foobar<`).
+            c if c == ':' || super::text::is_name_char(c) => {
+                let mut end = pos;
+                while end < self.chars.len()
+                    && (self.chars[end] == ':' || super::text::is_name_char(self.chars[end]))
+                {
+                    end += 1;
+                }
+                match self.chars.get(end) {
+                    None if !fin => Ok(false),
+                    Some(&after)
+                        if !is_space(after)
+                            && !matches!(after, '>' | ')' | ',' | '|' | '[' | '%' | '+' | '*' | '?') =>
+                    {
+                        Err((code::INVALID_TOKEN, end))
+                    }
+                    _ if epilog => Err((code::JUNK_AFTER_DOC_ELEMENT, pos)),
+                    _ => Err((code::SYNTAX, pos)),
+                }
+            }
             _ if epilog => Err((code::JUNK_AFTER_DOC_ELEMENT, pos)),
             _ => Err((code::SYNTAX, pos)),
         }

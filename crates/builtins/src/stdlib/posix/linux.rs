@@ -1,6 +1,7 @@
 //! Linux-only `posix` services: `pipe2`, `eventfd`, `timerfd`, `memfd_create`, `splice`,
 //! `copy_file_range`, `fdatasync`, `posix_fallocate`/`posix_fadvise`, extended attributes,
-//! CPU affinity, `pidfd_open`, `getrandom` and namespaces (`unshare`, `setns`).
+//! CPU affinity, scheduling policy and parameters, `pidfd_open`, `getrandom`, namespaces
+//! (`unshare`, `setns`) and `_clearenv`.
 
 use super::*;
 use crate::stdlib::clinic::{self, Signature};
@@ -727,6 +728,111 @@ fn sched_setaffinity(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyR
     status(rt, result, Value::NONE, Value::NONE)
 }
 
+fn sched_getscheduler(rt: &mut Rt, _: Value, pid: Value) -> PyResult<Value> {
+    let pid = fd(rt, pid)?;
+    // SAFETY: scalar argument.
+    let policy = unsafe { libc::sched_getscheduler(pid) };
+    if policy < 0 {
+        return Err(last_error(rt, Value::NONE, Value::NONE));
+    }
+    int::from_i64(rt, i64::from(policy))
+}
+
+/// CPython's `convert_sched_param`: an `os.sched_param` whose priority fits a C `int`.
+fn sched_parameter(rt: &mut Rt, value: Value) -> PyResult<libc::sched_param> {
+    // SAFETY: native POSIX functions receive their current VmThread runtime.
+    let expected = unsafe { VmThread::from_rt(rt) }
+        .registered_type(&super::spawn::SCHED_PARAM)
+        .expect("scheduler parameter type installed");
+    if rt.type_of(value) != expected {
+        return Err(rt.raise(Exc::TypeError, "must have a sched_param object"));
+    }
+    let priority = objects::container::getitem(rt, value, Value::int(0).expect("zero"))?;
+    let priority = objects::number::index(rt, priority)?;
+    let Some(priority) = int::to_i64(priority) else {
+        return Err(rt.raise(
+            Exc::OverflowError,
+            "Python int too large to convert to C long",
+        ));
+    };
+    let Ok(priority) = libc::c_int::try_from(priority) else {
+        return Err(rt.raise(Exc::OverflowError, "sched_priority out of range"));
+    };
+    // SAFETY: Linux sched_param consists entirely of integer C fields, so zero is valid.
+    let mut parameter = unsafe { core::mem::zeroed::<libc::sched_param>() };
+    parameter.sched_priority = priority;
+    Ok(parameter)
+}
+
+static SETSCHEDULER: Signature = positional(
+    "sched_setscheduler",
+    "posix.sched_setscheduler",
+    &["pid", "policy", "param"],
+    3,
+);
+
+fn sched_setscheduler(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [pid, policy, parameter] = clinic::bind(rt, &SETSCHEDULER, args, names)?;
+    let pid = fd(rt, pid)?;
+    let policy = fd(rt, policy)?;
+    let parameter = sched_parameter(rt, parameter)?;
+    // SAFETY: `parameter` is an initialised sched_param.
+    let result = unsafe { libc::sched_setscheduler(pid, policy, &raw const parameter) };
+    status(rt, result, Value::NONE, Value::NONE)
+}
+
+fn sched_getparam(rt: &mut Rt, _: Value, pid: Value) -> PyResult<Value> {
+    let pid = fd(rt, pid)?;
+    // SAFETY: an all-zero sched_param is valid; the call fills it.
+    let mut parameter = unsafe { core::mem::zeroed::<libc::sched_param>() };
+    // SAFETY: `parameter` is writable.
+    if unsafe { libc::sched_getparam(pid, &raw mut parameter) } != 0 {
+        return Err(last_error(rt, Value::NONE, Value::NONE));
+    }
+    // SAFETY: native POSIX functions receive their current VmThread runtime.
+    let class = unsafe { VmThread::from_rt(rt) }
+        .registered_type(&super::spawn::SCHED_PARAM)
+        .expect("scheduler parameter type installed");
+    let priority = int::from_i64(rt, i64::from(parameter.sched_priority))?;
+    objects::structseq::new(rt, class, &[priority])
+}
+
+static SETPARAM: Signature =
+    positional("sched_setparam", "posix.sched_setparam", &["pid", "param"], 2);
+
+fn sched_setparam(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [pid, parameter] = clinic::bind(rt, &SETPARAM, args, names)?;
+    let pid = fd(rt, pid)?;
+    let parameter = sched_parameter(rt, parameter)?;
+    // SAFETY: `parameter` is an initialised sched_param.
+    let result = unsafe { libc::sched_setparam(pid, &raw const parameter) };
+    status(rt, result, Value::NONE, Value::NONE)
+}
+
+fn sched_rr_get_interval(rt: &mut Rt, _: Value, pid: Value) -> PyResult<Value> {
+    let pid = fd(rt, pid)?;
+    let mut interval = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `interval` is writable.
+    if unsafe { libc::sched_rr_get_interval(pid, &raw mut interval) } != 0 {
+        return Err(last_error(rt, Value::NONE, Value::NONE));
+    }
+    Ok(Value::from_f64(
+        interval.tv_sec as f64 + 1e-9 * interval.tv_nsec as f64,
+    ))
+}
+
+fn clearenv(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: the process environment's writers run with the GIL held.
+    let result = unsafe { libc::clearenv() };
+    if result != 0 {
+        return Err(last_error(rt, Value::NONE, Value::NONE));
+    }
+    Ok(Value::NONE)
+}
+
 fn pidfd_open(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [pid, flags] = bind(rt, "pidfd_open", args, names, ["pid", "flags"], 1, 2)?;
     let pid = fd(rt, pid)?;
@@ -794,6 +900,12 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("listxattr", NativeFn::Keywords(listxattr)),
     MethodDef::method("sched_getaffinity", NativeFn::Keywords(sched_getaffinity)),
     MethodDef::method("sched_setaffinity", NativeFn::Keywords(sched_setaffinity)),
+    MethodDef::method("sched_getscheduler", NativeFn::OneArg(sched_getscheduler)),
+    MethodDef::method("sched_setscheduler", NativeFn::Keywords(sched_setscheduler)),
+    MethodDef::method("sched_getparam", NativeFn::OneArg(sched_getparam)),
+    MethodDef::method("sched_setparam", NativeFn::Keywords(sched_setparam)),
+    MethodDef::method("sched_rr_get_interval", NativeFn::OneArg(sched_rr_get_interval)),
+    MethodDef::method("_clearenv", NativeFn::NoArgs(clearenv)),
     MethodDef::method("pidfd_open", NativeFn::Keywords(pidfd_open)),
     MethodDef::method("getrandom", NativeFn::Keywords(getrandom)),
     MethodDef::method("unshare", NativeFn::Keywords(unshare)),

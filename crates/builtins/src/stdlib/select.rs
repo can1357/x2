@@ -96,6 +96,7 @@ static CONSTANTS: &[(&str, i64)] = &[
     ("EPOLLRDBAND", libc::EPOLLRDBAND as i64),
     ("EPOLLRDHUP", libc::EPOLLRDHUP as i64),
     ("EPOLLRDNORM", libc::EPOLLRDNORM as i64),
+    ("EPOLLWAKEUP", libc::EPOLLWAKEUP as i64),
     ("EPOLLWRBAND", libc::EPOLLWRBAND as i64),
     ("EPOLLWRNORM", libc::EPOLLWRNORM as i64),
     ("EPOLL_CLOEXEC", libc::EPOLL_CLOEXEC as i64),

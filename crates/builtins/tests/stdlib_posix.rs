@@ -381,12 +381,15 @@ else:
     assert parameter.sched_priority == parameter[0] == 0
     child = p.posix_spawn('/bin/sh', ['sh', '-c', 'exit 0'], {},
                           scheduler=(p.SCHED_OTHER, parameter), setsid=True,
-                          setsigmask=(64,), file_actions=[(p.POSIX_SPAWN_CLOSEFROM, 3)])
+                          setsigmask=(64,),
+                          # The oracle's glibc headers predate POSIX_SPAWN_CLOSEFROM.
+                          file_actions=[(p.POSIX_SPAWN_CLOSEFROM, 3)] if hasattr(p, 'POSIX_SPAWN_CLOSEFROM') else [])
     assert p.waitstatus_to_exitcode(p.waitpid(child, 0)[1]) == 0
     try:
         p.execve(path=-2, argv=['x'], env={})
     except OSError as error:
-        assert error.errno == errno.EBADF and error.filename == -2
+        # glibc's fexecve rejects a negative descriptor itself (EINVAL).
+        assert error.errno == errno.EINVAL and error.filename == -2
     else:
         raise AssertionError('invalid fd execve succeeded')
 "#,
@@ -581,7 +584,10 @@ assert (got := p.lseek(fd, 0, 0)) == 0, ('p.lseek(fd, 0, 0) == 0', got)
 assert p.readv(fd, [first, second]) == 5 and (first, second) == (bytearray(b'012'), bytearray(b'34')), "p.readv(fd, [first, second]) == 5 and (first, second) == (bytearray(b'012'), bytearray(b'34'))"
 assert (got := error(p.readv, fd, [b'xx'])) == 'BufferError: Object is not writable.', ("error(p.readv, fd, [b'xx']) == 'BufferError: Object is not writable.'", got)
 assert (got := error(p.readv, fd, 5)) == 'TypeError: readv() arg 2 must be a sequence', ("error(p.readv, fd, 5) == 'TypeError: readv() arg 2 must be a sequence'", got)
-assert (got := error(p.readv, fd, [])) == 'OSError: [Errno 22] Invalid argument', ("error(p.readv, fd, []) == 'OSError: [Errno 22] Invalid argument'", got)
+if darwin:
+    assert (got := error(p.readv, fd, [])) == 'OSError: [Errno 22] Invalid argument', ("error(p.readv, fd, []) == 'OSError: [Errno 22] Invalid argument'", got)
+else:
+    assert p.readv(fd, []) == 0  # Linux reads nothing into no buffers
 assert (got := p.writev(fd, [b'a', bytearray(b'bc')])) == 3, ("p.writev(fd, [b'a', bytearray(b'bc')]) == 3", got)
 assert (got := error(p.writev, fd, 5)) == 'TypeError: writev() arg 2 must be a sequence', ("error(p.writev, fd, 5) == 'TypeError: writev() arg 2 must be a sequence'", got)
 assert (got := error(p.writev, fd, [5])) == "TypeError: a bytes-like object is required, not 'int'", ('error(p.writev, fd, [5]) == "TypeError: a bytes-like object is required, not \'int\'"', got)

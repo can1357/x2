@@ -15,8 +15,8 @@ use abi::{GcHeader, Value};
 use objects::layout::object_of;
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, TypeFlags, call as pycall,
-    descr, dict, int, list, mro, native, number, string, tuple,
+    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, TypeFlags, buffer,
+    call as pycall, descr, dict, int, list, mro, native, number, string, tuple,
 };
 use vm::VmThread;
 
@@ -459,16 +459,37 @@ fn offset_arg(rt: &mut Rt, args: &[Value]) -> PyResult<isize> {
     Ok(offset)
 }
 
+fn check_buffer_size(rt: &mut Rt, length: isize, offset: isize, size: isize) -> PyResult<()> {
+    if size > length - offset {
+        // CPython formats the required end as a Py_ssize_t, even if that display wraps.
+        return Err(rt.raise(
+            Exc::ValueError,
+            format_args!(
+                "Buffer size too small ({length} instead of at least {} bytes)",
+                offset.wrapping_add(size)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn audit_buffer(rt: &mut Rt, data: *const u8, length: isize, offset: isize) -> PyResult<()> {
+    let address = super::from_pointer(rt, data)?;
+    let length = int::from_i64(rt, length as i64)?;
+    let offset = int::from_i64(rt, offset as i64)?;
+    super::audit(rt, "ctypes.cdata/buffer", &[address, length, offset])
+}
+
 fn from_buffer(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let Some(info) = from_type(this) else {
         return Err(abstract_class(rt));
     };
     let offset = offset_arg(rt, args)?;
-    let view = objects::buffer::memoryview(rt, args[0])?;
+    let view = buffer::memoryview(rt, args[0])?;
     rooted::<2, _>(rt, |rt, values| {
         values[0] = view;
         let (data, length, readonly, contiguous) = {
-            let parts = objects::buffer::raw_parts(&view).expect("fresh memoryview");
+            let parts = buffer::raw_parts(&view).expect("fresh memoryview");
             let mut stride = parts.itemsize as isize;
             let mut contiguous = true;
             for (&size, &step) in parts.shape.iter().zip(parts.strides).rev() {
@@ -490,23 +511,8 @@ fn from_buffer(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         if !contiguous {
             return Err(rt.raise(Exc::TypeError, "underlying buffer is not C contiguous"));
         }
-        if info.size.get() > length - offset {
-            return Err(rt.raise(
-                Exc::ValueError,
-                format!(
-                    "Buffer size too small ({length} instead of at least {} bytes)",
-                    info.size.get() + offset
-                ),
-            ));
-        }
-        let address = super::from_pointer(rt, data)?;
-        let audit_length = int::from_i64(rt, length as i64)?;
-        let audit_offset = int::from_i64(rt, offset as i64)?;
-        super::audit(
-            rt,
-            "ctypes.cdata/buffer",
-            &[address, audit_length, audit_offset],
-        )?;
+        check_buffer_size(rt, length, offset, info.size.get())?;
+        audit_buffer(rt, data, length, offset)?;
         values[1] = cdata::at_address(rt, this, data.wrapping_offset(offset))?;
         cdata::keep_ref(rt, values[1], -1, view)?;
         Ok(values[1])
@@ -514,35 +520,32 @@ fn from_buffer(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn from_buffer_copy(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    let Some(info) = from_type(this) else {
-        return Err(abstract_class(rt));
-    };
-    let offset = offset_arg(rt, args)?;
-    let data = objects::buffer::to_vec(rt, args[0])?;
-    let length = data.len() as isize;
-    if info.size.get() > length - offset {
-        return Err(rt.raise(
-            Exc::ValueError,
-            format!(
-                "Buffer size too small ({length} instead of at least {} bytes)",
-                info.size.get() + offset
-            ),
-        ));
-    }
-    let address = super::from_pointer(rt, data.as_ptr())?;
-    let audit_length = int::from_i64(rt, length as i64)?;
-    let audit_offset = int::from_i64(rt, offset as i64)?;
-    super::audit(
-        rt,
-        "ctypes.cdata/buffer",
-        &[address, audit_length, audit_offset],
-    )?;
-    let result = cdata::generic_new(rt, this)?;
-    let target = cdata::get(&result).expect("fresh CData");
-    let size = info.size.get() as usize;
-    // SAFETY: the fresh object owns `size` bytes and the copy holds at least `offset + size`.
-    unsafe { ptr::copy_nonoverlapping(data.as_ptr().add(offset as usize), target.ptr.get(), size) };
-    Ok(result)
+    // Argument Clinic acquires PyBUF_SIMPLE before converting the offset with __index__.
+    buffer::with_contiguous_export(rt, args[0], |rt, span| {
+        let offset = offset_arg(rt, args)?;
+        let info = from_type(this).ok_or_else(|| abstract_class(rt))?;
+        let length = span.len() as isize;
+        let size = info.size.get();
+        check_buffer_size(rt, length, offset, size)?;
+        audit_buffer(rt, span.cast(), length, offset)?;
+        let result = cdata::generic_new(rt, this)?;
+        let target = cdata::get(&result).expect("fresh CData");
+        let allocated = target.size.get();
+        // An audit hook can finish the layout of a previously incomplete ctypes class.
+        if allocated != size {
+            check_buffer_size(rt, length, offset, allocated)?;
+        }
+        // SAFETY: the export is still pinned, offset and allocated fit its span, and the
+        // new CData owns a disjoint block of allocated bytes. No callback runs during copy.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                span.cast::<u8>().add(offset as usize),
+                target.ptr.get(),
+                allocated as usize,
+            );
+        }
+        Ok(result)
+    })
 }
 
 fn in_dll(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {

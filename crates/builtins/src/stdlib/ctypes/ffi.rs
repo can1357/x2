@@ -67,12 +67,17 @@ pub struct FfiClosure {
     _private: [u8; 0],
 }
 
-/// Byte size of `ffi_closure` (trampoline storage, cif, function, user data).
-#[cfg(target_arch = "aarch64")]
+/// Byte size of `ffi_closure` (trampoline table and entry, cif, function, user data).
+#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
 pub const CLOSURE_SIZE: usize = 5 * size_of::<usize>();
-/// Byte size of `ffi_closure` (trampoline storage, cif, function, user data).
-#[cfg(target_arch = "x86_64")]
+/// Byte size of `ffi_closure` (`FFI_TRAMPOLINE_SIZE` 24, cif, function, user data).
+#[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
 pub const CLOSURE_SIZE: usize = 24 + 3 * size_of::<usize>();
+/// Byte size of `ffi_closure` (`FFI_TRAMPOLINE_SIZE` 32 since libffi 3.4: ENDBR64, LEA, JMP,
+/// padding, pointer; cif, function, user data). libffi writes the user data at offset 48, so a
+/// smaller allocation lets `ffi_prep_closure_loc` overrun the block.
+#[cfg(target_arch = "x86_64")]
+pub const CLOSURE_SIZE: usize = 32 + 3 * size_of::<usize>();
 
 /// `FFI_DEFAULT_ABI` (`FFI_SYSV` on arm64).
 #[cfg(target_arch = "aarch64")]

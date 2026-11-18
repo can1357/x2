@@ -603,6 +603,10 @@ pub fn from_text(
     let (parsed, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
         frontend::parse::parse_with_options(source, options.mode, options.type_comments)
     });
+    let parsed = match (parsed, vm::source::named_escape_check(vm)) {
+        (Ok(_), Some(error)) => Err(error),
+        (parsed, _) => parsed,
+    };
     let escapes_deprecated = (0..12).contains(&options.feature_version);
     let parsed =
         match vm::source::warn_compile(vm, &warnings, filename, module, escapes_deprecated)? {
@@ -612,6 +616,19 @@ pub fn from_text(
     let ast = parsed.map_err(|error| {
         crate::scope::syntax_error_text(&mut vm.rt, error, source, filename, options.mode)
     })?;
+    if (0..6).contains(&options.feature_version)
+        && frontend::lex::tokenize(source).is_ok_and(|tokens| {
+            tokens.iter().any(|token| {
+                token.kind == frontend::token::TokenKind::Number
+                    && source[token.span.lo as usize..token.span.hi as usize].contains('_')
+            })
+        })
+    {
+        return Err(vm.rt.raise(
+            Exc::SyntaxError,
+            "Underscores in numeric literals are only supported in Python 3.6 and greater",
+        ));
+    }
     let mut cx = convert::ToPy {
         vm,
         ast: &ast,

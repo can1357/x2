@@ -26,6 +26,7 @@ pub(crate) mod libm {
         /// The platform C math-library entry point of the same name.
         pub(crate) fn atanh(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
+        #[cfg(not(target_os = "linux"))]
         pub(crate) fn cbrt(x: f64) -> f64;
         /// The platform C math-library entry point of the same name.
         pub(crate) fn cos(x: f64) -> f64;
@@ -75,6 +76,31 @@ pub(crate) mod libm {
         pub(crate) fn fma(x: f64, y: f64, z: f64) -> f64;
         /// The platform C math-library entry point of the same name.
         pub(crate) fn hypot(x: f64, y: f64) -> f64;
+    }
+
+    /// glibc's `cbrt`, which CPython calls. A plain declaration would bind to the executable's
+    /// own `cbrt`: compiler-builtins' port of musl's, a local definition the linker takes
+    /// before libm's, whose last bit differs from glibc's on some inputs.
+    ///
+    /// # Safety
+    /// None beyond the C function's: it accepts every binary64.
+    #[cfg(target_os = "linux")]
+    pub(crate) unsafe extern "C" fn cbrt(x: f64) -> f64 {
+        static GLIBC: std::sync::LazyLock<unsafe extern "C" fn(f64) -> f64> =
+            std::sync::LazyLock::new(|| {
+                // SAFETY: a lookup of a NUL-terminated name in the global scope, where the
+                // executable's local `cbrt` is not visible.
+                let address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"cbrt".as_ptr()) };
+                assert!(!address.is_null(), "libm exports cbrt");
+                // SAFETY: libm's `cbrt` is `double cbrt(double)`.
+                unsafe {
+                    core::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(f64) -> f64>(
+                        address,
+                    )
+                }
+            });
+        // SAFETY: the caller's contract.
+        unsafe { (*GLIBC)(x) }
     }
 }
 
@@ -352,7 +378,13 @@ fn atan2_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     // SAFETY: atan2 accepts every binary64 pair.
     Ok(Value::from_f64(unsafe { libm::atan2(x, y) }))
 }
-// C99 fmax/fmin: a NaN argument yields the other one, and +0.0 orders above -0.0.
+/// Which of two equal operands (`-0.0` and `+0.0`) C99 `fmax`/`fmin` return in the oracle:
+/// clang inlines both, and arm64's `fmaxnm`/`fminnm` order `+0.0` above `-0.0` (macOS, both
+/// architectures' expectations), while x86-64's `maxsd`/`minsd` lowering returns the first
+/// operand (Linux).
+const FIRST_OF_EQUAL_ZEROS: bool = cfg!(target_os = "linux");
+
+// C99 fmax/fmin: a NaN argument yields the other one; equal zeros as [`FIRST_OF_EQUAL_ZEROS`].
 fn fmax_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     let (x, y) = pair(rt, args)?;
     let r = if x.is_nan() {
@@ -360,7 +392,7 @@ fn fmax_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     } else if y.is_nan() {
         x
     } else if x == y {
-        if x.is_sign_negative() { y } else { x }
+        if FIRST_OF_EQUAL_ZEROS || !x.is_sign_negative() { x } else { y }
     } else if x > y {
         x
     } else {
@@ -375,7 +407,7 @@ fn fmin_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     } else if y.is_nan() {
         x
     } else if x == y {
-        if x.is_sign_negative() { x } else { y }
+        if FIRST_OF_EQUAL_ZEROS || x.is_sign_negative() { x } else { y }
     } else if x < y {
         x
     } else {
@@ -1191,16 +1223,26 @@ const GAMMA_INTEGRAL: [f64; 23] = [
     51090942171709440000.0,
     1124000727777607680000.0,
 ];
+/// `a * b + c` as the oracle's clang compiles it: fused into one rounding on arm64, where
+/// clang contracts it, and rounded twice on x86-64, whose baseline has no FMA instruction.
+#[inline]
+fn contracted(a: f64, b: f64, c: f64) -> f64 {
+    if cfg!(target_arch = "aarch64") {
+        // SAFETY: fma accepts every triple of doubles.
+        unsafe { libm::fma(a, b, c) }
+    } else {
+        a * b + c
+    }
+}
+
 fn lanczos_sum(x: f64) -> f64 {
     let mut numerator = 0.0;
     let mut denominator = 0.0;
     if x < 5.0 {
         for i in (0..13).rev() {
-            // SAFETY: all operands are finite; Clang contracts these polynomial
-            // steps in the pinned CPython build, so preserve its single rounding.
-            numerator = unsafe { libm::fma(numerator, x, LANCZOS_NUM[i]) };
-            // SAFETY: same finite-operands argument as for the numerator.
-            denominator = unsafe { libm::fma(denominator, x, LANCZOS_DEN[i]) };
+            // Clang contracts these polynomial steps on arm64 (`contracted`).
+            numerator = contracted(numerator, x, LANCZOS_NUM[i]);
+            denominator = contracted(denominator, x, LANCZOS_DEN[i]);
         }
     } else {
         for i in 0..13 {
@@ -1261,7 +1303,7 @@ fn gamma(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
         unsafe {
             if x < 0.0 {
                 let mut r = -core::f64::consts::PI / sinpi(a) / a * libm::exp(y) / lanczos_sum(a);
-                r = libm::fma(-z, r, r);
+                r = contracted(-z, r, r);
                 if a < 140.0 {
                     r /= libm::pow(y, a - 0.5);
                 } else {
@@ -1272,7 +1314,7 @@ fn gamma(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
                 r
             } else {
                 let mut r = lanczos_sum(a) / libm::exp(y);
-                r = libm::fma(z, r, r);
+                r = contracted(z, r, r);
                 if a < 140.0 {
                     r *= libm::pow(y, a - 0.5);
                 } else {
@@ -1314,7 +1356,7 @@ fn lgamma(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
             -libm::log(a)
         } else {
             let mut r = libm::log(lanczos_sum(a)) - LANCZOS_G;
-            r = libm::fma(a - 0.5, libm::log(a + LANCZOS_G - 0.5) - 1.0, r);
+            r = contracted(a - 0.5, libm::log(a + LANCZOS_G - 0.5) - 1.0, r);
             if x < 0.0 {
                 r = 1.1447298858494002 - libm::log(sinpi(a).abs()) - libm::log(a) - r;
             }

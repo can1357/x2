@@ -725,7 +725,7 @@ for record in [sys.version_info, sys.flags]:
         raise AssertionError('constructor should be disabled: ' + type(record).__name__)
 for record in [sys.float_info, sys.int_info, sys.hash_info, sys.thread_info]:
     assert type(record)(tuple(record)) == record
-assert sys.thread_info == ('pthread', 'mutex+cond', None)
+assert sys.thread_info == ('pthread', 'pymutex', None)
 assert '_warnings' in sys.builtin_module_names
 assert 'warnings' not in sys.builtin_module_names
 assert tuple(sorted(set(sys.builtin_module_names))) == sys.builtin_module_names

@@ -180,6 +180,9 @@ fn pidfd_send_signal(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Va
     if result < 0 {
         return Err(error(rt, errno(), None));
     }
+    // A signal sent to this process runs its handler before the next statement, as with
+    // `raise_signal` and `pthread_kill` (CPython's eval breaker trips at the call's return).
+    vm_of(rt).service_poll()?;
     Ok(Value::NONE)
 }
 

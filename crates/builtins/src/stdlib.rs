@@ -26,7 +26,7 @@ pub mod contextvars;
 pub mod csv;
 pub mod ctypes;
 pub mod datetime;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", x2_ndbm_bdb))]
 pub mod dbm;
 pub mod errno;
 pub mod faulthandler;
@@ -85,13 +85,15 @@ pub mod suggestions;
 pub mod symtable;
 pub mod sysconfig;
 pub mod syslog;
+#[cfg(any(x2_ndbm_bdb, x2_uuid))]
+pub mod system_library;
 pub mod termios;
 pub mod thread;
 pub mod time;
 pub mod tokenize;
 pub mod tracemalloc;
 pub mod unicodedata;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", x2_uuid))]
 pub mod uuid;
 pub mod warnings;
 pub mod weakref;
@@ -125,7 +127,7 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "_pickle", pickle::init);
     register_native(vm, "_hmac", hmac::init);
     register_native(vm, "_hashlib", hashlib::init);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", x2_uuid))]
     register_native(vm, "_uuid", uuid::init);
     register_native(vm, "syslog", syslog::init);
     register_native(vm, "_multiprocessing", multiprocessing::init);
@@ -148,7 +150,7 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "fcntl", fcntl::init);
     register_native(vm, "faulthandler", faulthandler::init);
     register_native(vm, "_bz2", bz2::init);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", x2_ndbm_bdb))]
     register_native(vm, "_dbm", dbm::init);
     #[cfg(x2_zstd)]
     register_native(vm, "_zstd", zstd::init);

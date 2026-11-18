@@ -87,6 +87,18 @@ impl Decoder {
         !self.pending.is_empty()
     }
 
+    /// The error for bytes still pending at the end of the input: expat's UTF-16 scanners
+    /// see a lone odd byte as an unfinished token, anything else as a partial character.
+    pub(super) fn pending_error(&self) -> Option<u8> {
+        if self.pending.is_empty() {
+            None
+        } else if self.encoding.is_utf16() && self.pending.len() == 1 {
+            Some(super::errors::UNCLOSED_TOKEN)
+        } else {
+            Some(super::errors::PARTIAL_CHAR)
+        }
+    }
+
     /// The stream offset just past the last decoded character.
     pub(super) const fn decoded_end(&self) -> u64 {
         self.pending_offset

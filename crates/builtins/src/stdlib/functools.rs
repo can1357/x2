@@ -45,9 +45,14 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
             "The type of the Placeholder singleton.\n\nUsed as a placeholder for partial arguments.",
         ),
     )?;
-    let placeholder_class = registered(vm, &PLACEHOLDER_TYPE);
-    let placeholder = instance::new(&mut vm.rt, placeholder_class)?;
-    vm.set_state(&PLACEHOLDER, placeholder);
+    // The singleton lives as long as its registered type: a re-import keeps both (ADR 0115),
+    // so partials made before it still find their placeholders.
+    let mut placeholder = vm.state(&PLACEHOLDER);
+    if placeholder.is_unbound() {
+        let placeholder_class = registered(vm, &PLACEHOLDER_TYPE);
+        placeholder = instance::new(&mut vm.rt, placeholder_class)?;
+        vm.set_state(&PLACEHOLDER, placeholder);
+    }
     crate::module::add(vm, module, "Placeholder", placeholder)?;
     let placeholder_type = registered(vm, &PLACEHOLDER_TYPE).value(&vm.rt);
     crate::module::add(vm, module, "_PlaceholderType", placeholder_type)?;

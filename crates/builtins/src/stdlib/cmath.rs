@@ -1,13 +1,14 @@
 //! The native `cmath` module, a faithful port of `CPython` 3.14's `Modules/cmathmodule.c`.
 //!
-//! Results are bit-identical to the reference build on macOS arm64. Two details matter
-//! for that: every transcendental call goes to the platform C math library (Rust's own
+//! Results are bit-identical to the reference builds (macOS arm64, Linux x86-64). Two details
+//! matter for that: every transcendental call goes to the platform C math library (Rust's own
 //! `asinh`, for example, rounds differently), and `CPython` is compiled by clang with
-//! `-ffp-contract=on`, which fuses `a*b + c` and `a*b - c` inside one C expression into a
-//! single fused multiply-add (the left product when both operands are products). Those
-//! expressions are written here with [`f64::mul_add`] in exactly the fused positions;
-//! everything else is evaluated unfused, as in C. The C `errno` protocol is modelled by
-//! [`Errno`], threaded through each function as the C code sets and clears it.
+//! `-ffp-contract=on`, which on arm64 fuses `a*b + c` and `a*b - c` inside one C expression
+//! into a single fused multiply-add (the left product when both operands are products); the
+//! x86-64 baseline has no FMA, so nothing is fused there. Those expressions are written here
+//! with [`fused`] in exactly the fused positions; everything else is evaluated unfused, as in
+//! C. The C `errno` protocol is modelled by [`Errno`], threaded through each function as the
+//! C code sets and clears it.
 
 use core::f64::consts::{E, LN_2, LN_10, PI, TAU};
 
@@ -59,6 +60,17 @@ enum Errno {
 struct C {
     re: f64,
     im: f64,
+}
+
+/// `a * b + c` as the oracle's clang compiles a contractible C expression: one fused rounding
+/// on arm64, two on x86-64.
+#[inline]
+fn fused(a: f64, b: f64, c: f64) -> f64 {
+    if cfg!(target_arch = "aarch64") {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
 }
 
 const fn c(re: f64, im: f64) -> C {
@@ -263,7 +275,7 @@ fn c_acos(z: C) -> (C, Errno) {
         let (s2, _) = c_sqrt(c(1. + z.re, z.im));
         c(
             2. * atan2(s1.re, s2.re),
-            asinh(s2.re.mul_add(s1.im, -(s2.im * s1.re))),
+            asinh(fused(s2.re, s1.im, -(s2.im * s1.re))),
         )
     };
     (r, Errno::Clear)
@@ -282,7 +294,7 @@ fn c_acosh(z: C) -> (C, Errno) {
         let (s1, _) = c_sqrt(c(z.re - 1., z.im));
         let (s2, _) = c_sqrt(c(z.re + 1., z.im));
         c(
-            asinh(s1.re.mul_add(s2.re, s1.im * s2.im)),
+            asinh(fused(s1.re, s2.re, s1.im * s2.im)),
             2. * atan2(s1.im, s2.re),
         )
     };
@@ -310,8 +322,8 @@ fn c_asinh(z: C) -> (C, Errno) {
         let (s1, _) = c_sqrt(c(1. + z.im, -z.re));
         let (s2, _) = c_sqrt(c(1. - z.im, z.re));
         c(
-            asinh(s1.re.mul_add(s2.im, -(s2.re * s1.im))),
-            atan2(z.im, s1.re.mul_add(s2.re, -(s1.im * s2.im))),
+            asinh(fused(s1.re, s2.im, -(s2.re * s1.im))),
+            atan2(z.im, fused(s1.re, s2.re, -(s1.im * s2.im))),
         )
     };
     (r, Errno::Clear)
@@ -347,8 +359,8 @@ fn c_atanh(z: C) -> (C, Errno) {
             )
         }
     } else {
-        let re = m_log1p(4. * z.re / (1. - z.re).mul_add(1. - z.re, ay * ay)) / 4.;
-        let im = -atan2(-2. * z.im, (1. - z.re).mul_add(1. + z.re, -(ay * ay))) / 2.;
+        let re = m_log1p(4. * z.re / fused(1. - z.re, 1. - z.re, ay * ay)) / 4.;
+        let im = -atan2(-2. * z.im, fused(1. - z.re, 1. + z.re, -(ay * ay))) / 2.;
         (c(re, im), Errno::Clear)
     }
 }
@@ -444,7 +456,7 @@ fn c_log(z: C) -> (C, Errno) {
         let h = hypot(ax, ay);
         if (0.71..=1.73).contains(&h) {
             let (am, an) = if ax > ay { (ax, ay) } else { (ay, ax) };
-            m_log1p((am - 1.).mul_add(am + 1., an * an)) / 2.
+            m_log1p(fused(am - 1., am + 1., an * an)) / 2.
         } else {
             log(h)
         }
@@ -551,8 +563,8 @@ fn c_tanh(z: C) -> (C, Errno) {
         let ty = tan(z.im);
         let cx = 1. / cosh(z.re);
         let txty = tx * ty;
-        let denom = txty.mul_add(txty, 1.);
-        c(tx * ty.mul_add(ty, 1.) / denom, ((ty / denom) * cx) * cx)
+        let denom = fused(txty, txty, 1.);
+        c(tx * fused(ty, ty, 1.) / denom, ((ty / denom) * cx) * cx)
     };
     (r, Errno::Clear)
 }
@@ -568,18 +580,18 @@ fn c_quot(a: C, b: C) -> (C, Errno) {
             c(0., 0.)
         } else {
             let ratio = b.im / b.re;
-            let denom = b.im.mul_add(ratio, b.re);
+            let denom = fused(b.im, ratio, b.re);
             c(
-                a.im.mul_add(ratio, a.re) / denom,
-                (-a.re).mul_add(ratio, a.im) / denom,
+                fused(a.im, ratio, a.re) / denom,
+                fused(-a.re, ratio, a.im) / denom,
             )
         }
     } else if abs_bimag >= abs_breal {
         let ratio = b.re / b.im;
-        let denom = b.re.mul_add(ratio, b.im);
+        let denom = fused(b.re, ratio, b.im);
         c(
-            a.re.mul_add(ratio, a.im) / denom,
-            a.im.mul_add(ratio, -a.re) / denom,
+            fused(a.re, ratio, a.im) / denom,
+            fused(a.im, ratio, -a.re) / denom,
         )
     } else {
         c(N, N)
@@ -589,8 +601,8 @@ fn c_quot(a: C, b: C) -> (C, Errno) {
             let x = (if a.re.is_infinite() { 1.0_f64 } else { 0.0 }).copysign(a.re);
             let y = (if a.im.is_infinite() { 1.0_f64 } else { 0.0 }).copysign(a.im);
             r = c(
-                INF * x.mul_add(b.re, y * b.im),
-                INF * y.mul_add(b.re, -(x * b.im)),
+                INF * fused(x, b.re, y * b.im),
+                INF * fused(y, b.re, -(x * b.im)),
             );
         } else if (abs_breal.is_infinite() || abs_bimag.is_infinite())
             && a.re.is_finite()
@@ -599,8 +611,8 @@ fn c_quot(a: C, b: C) -> (C, Errno) {
             let x = (if b.re.is_infinite() { 1.0_f64 } else { 0.0 }).copysign(b.re);
             let y = (if b.im.is_infinite() { 1.0_f64 } else { 0.0 }).copysign(b.im);
             r = c(
-                0.0 * a.re.mul_add(x, a.im * y),
-                0.0 * a.im.mul_add(x, -(a.re * y)),
+                0.0 * fused(a.re, x, a.im * y),
+                0.0 * fused(a.im, x, -(a.re * y)),
             );
         }
     }

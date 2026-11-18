@@ -156,6 +156,139 @@ for operation, expected in [
 }
 
 #[test]
+fn contiguous_views_use_byte_offsets_and_keep_the_original_subject() {
+    let mut vm = interpreter(vm::Driver::Match, gc::Stress::On);
+    run(
+        &mut vm,
+        r#"
+import re, gc
+base = memoryview(b'--\xffa\0b\xffa\0b++')
+words = base[2:-2].cast('H')
+view = memoryview(words).cast('B', (2, 4))
+base.release()
+words.release()
+rx = re.compile(b'\xff(a\0b)')
+assert len(view) == 2 and view.nbytes == 8
+m = rx.search(view, 1)
+assert m.string is view and (m.pos, m.endpos) == (1, 8)
+assert m.regs == ((4, 8), (5, 8)) and m[1] == b'a\0b'
+assert rx.sub(b'!', view) == b'!!'
+it = rx.finditer(view)
+assert [(m.string is view, m.span(1)) for m in it] == [(True, (1, 4)), (True, (5, 8))]
+gc.collect()
+view.release()
+assert m.span() == (4, 8)
+try:
+    m.group()
+except TypeError:
+    pass
+else:
+    raise AssertionError('matched groups must reacquire a released view')
+assert [m.span() for m in re.finditer(b'', memoryview(b'abc')[2:2])] == [(0, 0)]
+"#,
+    );
+}
+
+#[test]
+fn mutable_views_keep_scanner_pins_but_matches_read_live_captures() {
+    let mut vm = interpreter(vm::Driver::Match, gc::Stress::On);
+    run(
+        &mut vm,
+        r#"
+import re, gc
+rx = re.compile(b'(a)')
+backing = bytearray(b'xabx')
+view = memoryview(backing)[1:3].toreadonly()
+def check_pinned(action):
+    try:
+        action()
+    except BufferError:
+        return
+    raise AssertionError('expected a live export')
+s = rx.scanner(view)
+first = s.search()
+check_pinned(view.release)
+backing[1:3] = b'za'
+assert first.string is view and first.group() == b'z' and first.span() == (0, 1)
+assert s.search().span() == (1, 2) and s.search() is None
+check_pinned(view.release)
+del s
+gc.collect()
+view.release()
+
+it = re.finditer(b'.', backing)
+first = next(it)
+check_pinned(lambda: backing.append(0))
+del it
+gc.collect()
+backing.clear()
+assert first[0] == b'' and first.span() == (0, 1)
+
+backing.extend(b'aa')
+m = rx.match(backing)
+class Shrink:
+    def __index__(self):
+        backing.clear()
+        return 1
+assert m.group(1, Shrink()) == (b'a', b'')
+backing.extend(b'ab')
+def replace(m):
+    check_pinned(lambda: backing.append(0))
+    backing[1] = ord('a')
+    return b'!'
+assert rx.sub(replace, backing) == b'!!'
+"#,
+    );
+}
+
+#[test]
+fn python_buffer_callbacks_pin_once_per_scanner_and_reacquire_each_group() {
+    let mut vm = interpreter(vm::Driver::Match, gc::Stress::On);
+    run(
+        &mut vm,
+        r#"
+import re, gc
+class Source:
+    def __init__(self):
+        self.data = iter([b'ab', b'XY', b'12'])
+        self.events = []
+    def __buffer__(self, flags):
+        data = next(self.data)
+        self.events.append(('get', flags, data))
+        return memoryview(data)
+    def __release_buffer__(self, view):
+        self.events.append(('release', bytes(view)))
+        view.release()
+        gc.collect()
+src = Source()
+s = re.compile(b'(a)(b)(c)?').scanner(src)
+m = s.match()
+assert m.string is src and s.search() is None
+assert src.events == [('get', 0, b'ab')]
+assert m.groups() == (b'X', b'2', None)
+assert src.events == [('get', 0, b'ab'), ('get', 0, b'XY'), ('release', b'XY'),
+                      ('get', 0, b'12'), ('release', b'12')]
+del s
+gc.collect()
+assert src.events[-1] == ('release', b'ab') and len(src.events) == 6
+src = Source()
+try:
+    re.compile('a').scanner(src)
+except TypeError:
+    pass
+else:
+    raise AssertionError('incompatible pattern')
+assert src.events == [('get', 0, b'ab'), ('release', b'ab')]
+class Alternate(bytes):
+    def __buffer__(self, flags):
+        assert flags == 0
+        return memoryview(b'actual')
+assert re.fullmatch(b'actual', Alternate(b'original')).group() == b'actual'
+"#,
+    );
+}
+
+#[test]
 fn executable_prefixes_preserve_order_bounds_and_captures() {
     let mut vm = interpreter(vm::Driver::Match, gc::Stress::On);
     run(
