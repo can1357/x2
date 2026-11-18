@@ -81,30 +81,64 @@ const CONSTANTS: [u32; 64] = [
     0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
 ];
 
+/// One block of the four MD5 rounds, written out step by step: as a 64-iteration loop the
+/// per-step function, message index and rotation stay data-dependent and LLVM keeps the
+/// loop, which runs at less than half the speed of the unrolled form.
+///
+/// MD5 is latency-bound: only the round function of `b`, the add, the rotate and the final
+/// add depend on the previous step. Each step therefore sums `a + K + M` and the part of the
+/// round function that ignores `b` (`c & !d` in round 2) before adding the `b`-dependent
+/// part. LLVM moves immediate constants to the end of an add chain, which would put `+ K`
+/// on the critical path; reading the constants through `black_box` keeps them operands.
 fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
     let mut message = [0u32; 16];
     for (word, bytes) in message.iter_mut().zip(block.as_chunks::<4>().0) {
         *word = u32::from_le_bytes(*bytes);
     }
     let [mut a, mut b, mut c, mut d] = *state;
-    for i in 0..64 {
-        let (function, index) = match i {
-            0..=15 => ((b & c) | (!b & d), i),
-            16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-            32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-            _ => (c ^ (b | !d), (7 * i) % 16),
+    let constants: &[u32; 64] = core::hint::black_box(&CONSTANTS);
+    // Each returns (the part independent of `b`, the part that reads `b`); for round 2 the
+    // disjoint `(b & d) | (c & !d)` is the sum of its two halves.
+    let f = |b: u32, c: u32, d: u32| (0, d ^ (b & (c ^ d)));
+    let g = |b: u32, c: u32, d: u32| (c & !d, d & b);
+    let h = |b: u32, c: u32, d: u32| (0, b ^ (c ^ d));
+    let i = |b: u32, c: u32, d: u32| (0, c ^ (b | !d));
+    macro_rules! step {
+        ($function:ident, $a:ident, $b:ident, $c:ident, $d:ident, $step:expr, $index:expr) => {
+            let (early, late) = $function($b, $c, $d);
+            $a = $b.wrapping_add(
+                $a.wrapping_add(constants[$step])
+                    .wrapping_add(message[$index])
+                    .wrapping_add(early)
+                    .wrapping_add(late)
+                    .rotate_left(ROTATIONS[$step]),
+            );
         };
-        let next = b.wrapping_add(
-            a.wrapping_add(function)
-                .wrapping_add(CONSTANTS[i])
-                .wrapping_add(message[index])
-                .rotate_left(ROTATIONS[i]),
-        );
-        a = d;
-        d = c;
-        c = b;
-        b = next;
     }
+    macro_rules! four {
+        ($function:ident, $step:expr, $i0:expr, $i1:expr, $i2:expr, $i3:expr) => {
+            step!($function, a, b, c, d, $step, $i0);
+            step!($function, d, a, b, c, $step + 1, $i1);
+            step!($function, c, d, a, b, $step + 2, $i2);
+            step!($function, b, c, d, a, $step + 3, $i3);
+        };
+    }
+    four!(f, 0, 0, 1, 2, 3);
+    four!(f, 4, 4, 5, 6, 7);
+    four!(f, 8, 8, 9, 10, 11);
+    four!(f, 12, 12, 13, 14, 15);
+    four!(g, 16, 1, 6, 11, 0);
+    four!(g, 20, 5, 10, 15, 4);
+    four!(g, 24, 9, 14, 3, 8);
+    four!(g, 28, 13, 2, 7, 12);
+    four!(h, 32, 5, 8, 11, 14);
+    four!(h, 36, 1, 4, 7, 10);
+    four!(h, 40, 13, 0, 3, 6);
+    four!(h, 44, 9, 12, 15, 2);
+    four!(i, 48, 0, 7, 14, 5);
+    four!(i, 52, 12, 3, 10, 1);
+    four!(i, 56, 8, 15, 6, 13);
+    four!(i, 60, 4, 11, 2, 9);
     for (word, value) in state.iter_mut().zip([a, b, c, d]) {
         *word = word.wrapping_add(value);
     }
