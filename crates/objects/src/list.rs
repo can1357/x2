@@ -310,6 +310,15 @@ pub fn item_at(list: Gc<List>, index: usize) -> Option<Value> {
     Some(unsafe { list.items.get().add(index).read() })
 }
 
+/// Drops the items from `length` on, keeping the storage (`del list[length:]` without
+/// Python); a list no longer than `length` is left as it is.
+pub fn truncate(list: Gc<List>, length: usize) {
+    if length < len(list) {
+        list.len.set(length);
+        changed(list);
+    }
+}
+
 /// The position that the immediate-int subscript `index` selects in `list` now.
 ///
 /// Returns `None` when `index` is not an immediate int (bools included) or is out of range;

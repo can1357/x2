@@ -2,6 +2,7 @@
 //! decoder over the code points of one string.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::ops::Range;
 
 use abi::Value;
@@ -44,6 +45,45 @@ const fn is_whitespace(c: u32) -> bool {
     matches!(c, 0x20 | 0x09 | 0x0a | 0x0d)
 }
 
+/// The high bit of every byte of `word` that is zero (exact, no borrow between bytes).
+const fn zero_bytes(word: u64) -> u64 {
+    const LOW7: u64 = u64::from_ne_bytes([0x7f; 8]);
+    !(((word & LOW7) + LOW7) | word | LOW7)
+}
+
+/// The high bit of every byte of `word` that is not JSON whitespace.
+const fn non_whitespace_bytes(word: u64) -> u64 {
+    const fn splat(byte: u8) -> u64 {
+        u64::from_ne_bytes([byte; 8])
+    }
+    let whitespace = zero_bytes(word ^ splat(b' '))
+        | zero_bytes(word ^ splat(b'\n'))
+        | zero_bytes(word ^ splat(b'\r'))
+        | zero_bytes(word ^ splat(b'\t'));
+    !whitespace & splat(0x80)
+}
+
+/// The index of the first non-whitespace byte of `bytes` at or after `index`, eight bytes
+/// at a time: indented documents put long runs of spaces between tokens.
+fn skip_byte_whitespace(bytes: &[u8], mut index: usize) -> usize {
+    match bytes.get(index) {
+        Some(&c) if is_whitespace(u32::from(c)) => index += 1,
+        _ => return index,
+    }
+    while let Some(chunk) = bytes.get(index..index + 8) {
+        let word = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+        let other = non_whitespace_bytes(word);
+        if other != 0 {
+            return index + (other.trailing_zeros() / 8) as usize;
+        }
+        index += 8;
+    }
+    while index < bytes.len() && is_whitespace(u32::from(bytes[index])) {
+        index += 1;
+    }
+    index
+}
+
 const fn hex_value(c: u32) -> Option<u32> {
     match c {
         0x30..=0x39 => Some(c - 0x30),
@@ -51,6 +91,56 @@ const fn hex_value(c: u32) -> Option<u32> {
         0x41..=0x46 => Some(c - 0x41 + 10),
         _ => None,
     }
+}
+
+/// `_match_number_unicode`'s grammar over the `len` code points `point` reads, from `start`
+/// (`start < len`): the end of the number and whether it is a float, or `None` when no
+/// number starts there.
+#[inline(always)]
+fn match_number(len: usize, point: impl Fn(usize) -> u32, start: usize) -> Option<(usize, bool)> {
+    let end = len - 1;
+    let digit = |index: usize| (0x30..=0x39).contains(&point(index));
+    let mut index = start;
+    if point(index) == u32::from(b'-') {
+        index += 1;
+        if index > end {
+            return None;
+        }
+    }
+    if (0x31..=0x39).contains(&point(index)) {
+        index += 1;
+        while index <= end && digit(index) {
+            index += 1;
+        }
+    } else if point(index) == u32::from(b'0') {
+        index += 1;
+    } else {
+        return None;
+    }
+    let mut is_float = false;
+    if index < end && point(index) == u32::from(b'.') && digit(index + 1) {
+        is_float = true;
+        index += 2;
+        while index <= end && digit(index) {
+            index += 1;
+        }
+    }
+    if index < end && matches!(point(index), 0x45 | 0x65) {
+        let exponent_start = index;
+        index += 1;
+        if index < end && matches!(point(index), 0x2b | 0x2d) {
+            index += 1;
+        }
+        while index <= end && digit(index) {
+            index += 1;
+        }
+        if digit(index - 1) {
+            is_float = true;
+        } else {
+            index = exponent_start;
+        }
+    }
+    Some((index, is_float))
 }
 
 /// Python string indices address code units (never UTF-8 offsets). Latin-1 input
@@ -252,15 +342,52 @@ struct Scan<'a> {
     parse_int: Option<Value>,
     parse_constant: Value,
     memo: Gc<dict::Dict>,
+    /// The members of the arrays and objects being decoded, innermost last: each container
+    /// is built at its final size once its closing bracket is seen.
+    stack: Gc<list::List>,
+    /// Recently memoized keys by their bytes in the input, so a repeated key needs no new
+    /// string or memo lookup. Each key is also in `memo`, which keeps it alive.
+    keys: [Cell<CachedKey>; KEY_SLOTS],
+}
+
+/// Entries of [`Scan::keys`], a direct-mapped cache.
+const KEY_SLOTS: usize = 64;
+
+/// A memoized key and the input bytes `start..start + len` it was decoded from.
+#[derive(Clone, Copy)]
+struct CachedKey {
+    start: usize,
+    len: usize,
+    key: Value,
+}
+
+impl CachedKey {
+    /// An entry no key matches.
+    const EMPTY: Self = Self {
+        start: 0,
+        len: usize::MAX,
+        key: Value::NONE,
+    };
+}
+
+/// The [`Scan::keys`] slot of the key whose input bytes are `body`.
+fn key_slot(body: &[u8]) -> usize {
+    let word = |chunk: &[u8]| {
+        let mut bytes = [0; 8];
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        u64::from_le_bytes(bytes)
+    };
+    let head = word(&body[..body.len().min(8)]);
+    let tail = word(&body[body.len().saturating_sub(8)..]);
+    let mixed = (head ^ tail.rotate_left(29) ^ body.len() as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (mixed >> (64 - KEY_SLOTS.trailing_zeros())) as usize
 }
 
 impl Scan<'_> {
     fn skip_whitespace(&self, mut index: usize) -> usize {
         if let Some(bytes) = self.points.bytes {
-            return bytes[index..]
-                .iter()
-                .position(|&c| !is_whitespace(u32::from(c)))
-                .map_or(bytes.len(), |offset| index + offset);
+            return skip_byte_whitespace(bytes, index);
         }
         let len = self.points.len();
         while index < len && is_whitespace(self.points.point(index)) {
@@ -332,48 +459,13 @@ impl Scan<'_> {
     /// `_match_number_unicode`.
     fn number(&self, rt: &mut Rt, start: usize) -> PyResult<(Value, usize)> {
         let points = self.points;
-        let end = points.len() - 1;
-        let digit = |index: usize| (0x30..=0x39).contains(&points.point(index));
-        let mut index = start;
-        if points.point(index) == u32::from(b'-') {
-            index += 1;
-            if index > end {
-                return Err(stop_iteration(rt, start as isize));
-            }
-        }
-        if (0x31..=0x39).contains(&points.point(index)) {
-            index += 1;
-            while index <= end && digit(index) {
-                index += 1;
-            }
-        } else if points.point(index) == u32::from(b'0') {
-            index += 1;
-        } else {
+        let matched = match points.bytes {
+            Some(bytes) => match_number(bytes.len(), |i| u32::from(bytes[i]), start),
+            None => match_number(points.len(), |i| points.point(i), start),
+        };
+        let Some((index, is_float)) = matched else {
             return Err(stop_iteration(rt, start as isize));
-        }
-        let mut is_float = false;
-        if index < end && points.point(index) == u32::from(b'.') && digit(index + 1) {
-            is_float = true;
-            index += 2;
-            while index <= end && digit(index) {
-                index += 1;
-            }
-        }
-        if index < end && matches!(points.point(index), 0x45 | 0x65) {
-            let exponent_start = index;
-            index += 1;
-            if index < end && matches!(points.point(index), 0x2b | 0x2d) {
-                index += 1;
-            }
-            while index <= end && digit(index) {
-                index += 1;
-            }
-            if digit(index - 1) {
-                is_float = true;
-            } else {
-                index = exponent_start;
-            }
-        }
+        };
         let custom = if is_float {
             self.parse_float
         } else {
@@ -408,11 +500,8 @@ impl Scan<'_> {
     /// `_parse_object_unicode`: the members after `{` at `index`.
     fn parse_object(&self, rt: &mut Rt, mut index: usize) -> PyResult<(Value, usize)> {
         let pairs = !self.object_pairs_hook.is_none();
-        let result = if pairs {
-            list::from_slice(rt, &[])?
-        } else {
-            dict::new(rt)?
-        };
+        let stack = self.stack;
+        let base = list::len(stack);
         index = self.skip_whitespace(index);
         if !self.at(index, b'}') {
             loop {
@@ -424,14 +513,7 @@ impl Scan<'_> {
                         index as isize,
                     ));
                 }
-                let (key, next) =
-                    scanstring(rt, self.points, self.text, index as isize + 1, self.strict)?;
-                let key = if let Some(existing) = dict::lookup(rt, self.memo, key)? {
-                    existing
-                } else {
-                    dict::setitem(rt, self.memo, key, key)?;
-                    key
-                };
+                let (key, next) = self.member_key(rt, index + 1)?;
                 index = self.skip_whitespace(next);
                 if !self.at(index, b':') {
                     return Err(decode_error(
@@ -445,14 +527,10 @@ impl Scan<'_> {
                 let (value, next) = self.scan_once(rt, index)?;
                 if pairs {
                     let item = tuple::from_slice(rt, &[key, value])?;
-                    list::append(rt, Gc::<list::List>::downcast(result).expect("pairs"), item)?;
+                    list::append(rt, stack, item)?;
                 } else {
-                    dict::setitem(
-                        rt,
-                        Gc::<dict::Dict>::downcast(result).expect("object"),
-                        key,
-                        value,
-                    )?;
+                    list::append(rt, stack, key)?;
+                    list::append(rt, stack, value)?;
                 }
                 index = self.skip_whitespace(next);
                 if self.at(index, b'}') {
@@ -480,8 +558,20 @@ impl Scan<'_> {
         }
         let next = index + 1;
         if pairs {
+            let result = self.pop_list(rt, base)?;
             return Ok((rt.call(self.object_pairs_hook, &[result])?, next));
         }
+        // The members in document order, so a repeated key keeps its first position and
+        // its last value.
+        let count = (list::len(stack) - base) / 2;
+        let object = dict::with_capacity(rt, count)?;
+        for member in 0..count {
+            let key = list::item_at(stack, base + 2 * member).expect("member key");
+            let value = list::item_at(stack, base + 2 * member + 1).expect("member value");
+            dict::setitem(rt, object, key, value)?;
+        }
+        list::truncate(stack, base);
+        let result = object.value(rt);
         if !self.object_hook.is_none() {
             return Ok((rt.call(self.object_hook, &[result])?, next));
         }
@@ -490,13 +580,12 @@ impl Scan<'_> {
 
     /// `_parse_array_unicode`: the items after `[` at `index`.
     fn parse_array(&self, rt: &mut Rt, mut index: usize) -> PyResult<(Value, usize)> {
-        let result = list::from_slice(rt, &[])?;
-        let items = Gc::<list::List>::downcast(result).expect("new list");
+        let base = list::len(self.stack);
         index = self.skip_whitespace(index);
         if !self.at(index, b']') {
             loop {
                 let (value, next) = self.scan_once(rt, index)?;
-                list::append(rt, items, value)?;
+                list::append(rt, self.stack, value)?;
                 index = self.skip_whitespace(next);
                 if self.at(index, b']') {
                     break;
@@ -525,10 +614,70 @@ impl Scan<'_> {
             let last = self.points.len() as isize - 1;
             return Err(decode_error(rt, "Expecting value", self.text, last));
         }
+        let result = self.pop_list(rt, base)?;
         if !self.array_hook.is_none() {
             return Ok((rt.call(self.array_hook, &[result])?, index + 1));
         }
         Ok((result, index + 1))
+    }
+
+    /// The memoized key whose body starts at `start`, and the index after its closing quote.
+    /// A key without escapes that [`Self::keys`] holds skips the decoding and the memo.
+    fn member_key(&self, rt: &mut Rt, start: usize) -> PyResult<(Value, usize)> {
+        let Some(bytes) = self.points.bytes else {
+            return self.memo_key(rt, start);
+        };
+        let mut end = start;
+        while let Some(&c) = bytes.get(end) {
+            if c == b'"' {
+                break;
+            }
+            if c == b'\\' || (c < 0x20 && self.strict) {
+                return self.memo_key(rt, start);
+            }
+            end += 1;
+        }
+        if end >= bytes.len() {
+            // Unterminated: scanstring raises.
+            return self.memo_key(rt, start);
+        }
+        let body = &bytes[start..end];
+        let slot = &self.keys[key_slot(body)];
+        let cached = slot.get();
+        if cached.len == body.len() && bytes.get(cached.start..cached.start + cached.len) == Some(body)
+        {
+            return Ok((cached.key, end + 1));
+        }
+        let (key, next) = self.memo_key(rt, start)?;
+        slot.set(CachedKey {
+            start,
+            len: body.len(),
+            key,
+        });
+        Ok((key, next))
+    }
+
+    /// `scanstring` of the key whose body starts at `start`, through the memo: equal keys of
+    /// one document are one object, as in `CPython`.
+    fn memo_key(&self, rt: &mut Rt, start: usize) -> PyResult<(Value, usize)> {
+        let (key, next) = scanstring(rt, self.points, self.text, start as isize, self.strict)?;
+        let key = if let Some(existing) = dict::lookup(rt, self.memo, key)? {
+            existing
+        } else {
+            dict::setitem(rt, self.memo, key, key)?;
+            key
+        };
+        Ok((key, next))
+    }
+
+    /// A new list of the values pushed on [`Self::stack`] from `base` on, which it pops.
+    fn pop_list(&self, rt: &mut Rt, base: usize) -> PyResult<Value> {
+        // SAFETY: only allocation happens while the slice is borrowed; the stack stays
+        // rooted by this frame, and nothing else changes it.
+        let members = unsafe { &list::items_slice(&self.stack)[base..] };
+        let result = list::from_slice(rt, members)?;
+        list::truncate(self.stack, base);
+        Ok(result)
     }
 }
 
@@ -552,6 +701,7 @@ fn scanner_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
         return Err(not_a_string(rt, text));
     };
     let memo = dict::new(rt)?;
+    let stack = list::from_slice(rt, &[])?;
     let custom_parser = |index, builtin| {
         let parser = field(rt, this, index);
         (parser != rt.ty(builtin).value(rt)).then_some(parser)
@@ -567,6 +717,8 @@ fn scanner_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
         parse_int: custom_parser(PARSE_INT, BuiltinType::Int),
         parse_constant: field(rt, this, PARSE_CONSTANT),
         memo: Gc::<dict::Dict>::downcast(memo).expect("new dict"),
+        stack: Gc::<list::List>::downcast(stack).expect("new list"),
+        keys: [const { Cell::new(CachedKey::EMPTY) }; KEY_SLOTS],
     };
     if index < 0 {
         return Err(rt.raise(Exc::ValueError, "idx cannot be negative"));

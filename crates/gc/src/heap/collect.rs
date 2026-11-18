@@ -248,7 +248,7 @@ impl Liveness<'_> {
 
 impl Heap {
     /// Runs a full stop-the-world collection now: an explicit safepoint (rule G4). A major
-    /// cycle in progress is finished first.
+    /// cycle in progress is abandoned first ([`Self::abandon_major`]).
     ///
     /// # Panics
     /// If called from inside a collection (a root source, weak hook or release function), or
@@ -257,11 +257,48 @@ impl Heap {
     pub fn collect(&mut self) {
         let started = self.enter();
         if self.marking {
-            self.finish_major();
+            self.abandon_major();
         }
         self.start_major();
         self.finish_major();
         self.leave(started);
+    }
+
+    /// Drops a major cycle in progress without collecting: its marks and gray stack. The
+    /// full collection that follows marks from today's roots, so it keeps a subset of what
+    /// finishing the cycle would have kept, without first tracing everything that was live
+    /// when the cycle started (a program that drops a large structure and exits).
+    ///
+    /// Allocation does not mark, so the cycle's state is its marks, its gray stack and the
+    /// young objects it marked, which marking flagged old (and watched, or remembered since
+    /// a store into them). Those become young again: their flags are cleared and they leave
+    /// the remembered set, which only holds old owners outside a cycle.
+    fn abandon_major(&mut self) {
+        let marked_young: Vec<NonNull<GcHeader>> = self
+            .arenas
+            .marked_young()
+            .chain(self.large.marked_young())
+            .collect();
+        for object in marked_young {
+            // SAFETY: a marked object is allocated; its flags are the collector's.
+            unsafe {
+                update_flags(object, |flags| {
+                    flags
+                        .without(GcFlags::OLD)
+                        .without(GcFlags::WATCH)
+                        .without(GcFlags::REMEMBERED)
+                });
+            }
+        }
+        let remembered = self.remembered.get_mut();
+        remembered.retain(|owner| {
+            // SAFETY: remembered owners are allocated objects.
+            unsafe { owner.as_ref() }.flags().contains(GcFlags::REMEMBERED)
+        });
+        self.marking = false;
+        self.tracer.clear();
+        self.arenas.clear_marks();
+        self.large.clear_marks();
     }
 
     /// [`Self::collect`] for an explicit `gc.collect()` from Python: the conservative scan
@@ -1895,6 +1932,30 @@ mod tests {
         collect(&mut fixture);
         assert_reclaimed(&fixture, child);
         assert_eq!(first_of(&fixture, young), int(42));
+    }
+
+    #[test]
+    fn an_explicit_collection_abandons_the_cycle_in_progress() {
+        let mut fixture = Fixture::small();
+        let owner = root_pair(&mut fixture, int(1));
+        let child = store_new_pair(&mut fixture, owner, Store::Barriered);
+        collect_young(&mut fixture);
+        // Young when the cycle starts: marking flags it old, and a store then remembers it.
+        let marked_young = store_new_pair(&mut fixture, owner, Store::Barriered);
+        mark_to_completion(&mut fixture);
+        assert!(fixture.heap.marking);
+        let grandchild = store_new_pair(&mut fixture, marked_young, Store::Barriered);
+        fixture.heap.set_verify(true);
+        collect(&mut fixture);
+        fixture.heap.set_verify(false);
+        assert!(!fixture.heap.marking);
+        assert_eq!(fixture.heap.stats().major_collections, 1);
+        // The abandoned cycle had marked `child`; the collection marks from today's roots.
+        assert_reclaimed(&fixture, child);
+        assert_eq!(first_of(&fixture, marked_young), int(42));
+        assert_eq!(first_of(&fixture, grandchild), int(42));
+        assert!(is_old(&fixture, grandchild));
+        assert_eq!(fixture.heap.verify(), Ok(()));
     }
 
     #[test]

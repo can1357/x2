@@ -141,6 +141,11 @@ impl Tracer {
         self.pending.is_empty()
     }
 
+    /// Drops every reported reference not taken yet.
+    pub(crate) fn clear(&mut self) {
+        self.pending.clear();
+    }
+
     /// The reported references not taken yet.
     pub(crate) fn pending(&self) -> &[NonNull<GcHeader>] {
         &self.pending

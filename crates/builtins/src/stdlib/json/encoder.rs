@@ -50,9 +50,61 @@ fn field(rt: &Rt, this: Value, index: usize) -> Value {
     rt.fields(this).expect("encoder instance").get(index)
 }
 
+/// How far [`LazyMarkers::contains`] scans the stack before consulting the hash set.
+const SHALLOW_MARKERS: usize = 64;
+
+/// The containers being encoded while the markers dict is still private to this call: it
+/// was empty when the call started, and no Python code has run since. The dict is filled
+/// with exactly these entries ([`Encode::expose`]) before anything could look at it, so it
+/// is never observed in another state than `CPython`'s; until then cycle checks need no
+/// ident ints and no dict.
+#[derive(Default)]
+struct LazyMarkers {
+    /// The entered containers, outermost first (the dict's insertion order). Each is
+    /// also an argument of the native frame encoding it, which keeps it alive.
+    stack: Vec<Value>,
+    /// The identities of the entries past [`SHALLOW_MARKERS`], for deep nesting.
+    deep: std::collections::HashSet<u128>,
+}
+
+impl LazyMarkers {
+    fn contains(&self, id: u128) -> bool {
+        let shallow = &self.stack[..self.stack.len().min(SHALLOW_MARKERS)];
+        shallow.iter().any(|entered| entered.id() == id)
+            || (self.stack.len() > SHALLOW_MARKERS && self.deep.contains(&id))
+    }
+
+    fn push(&mut self, object: Value) {
+        if self.stack.len() >= SHALLOW_MARKERS {
+            self.deep.insert(object.id());
+        }
+        self.stack.push(object);
+    }
+
+    fn pop(&mut self) {
+        let object = self.stack.pop().expect("an entered container");
+        if self.stack.len() >= SHALLOW_MARKERS {
+            self.deep.remove(&object.id());
+        }
+    }
+}
+
+/// What [`Encode::enter`] recorded for a container.
+#[derive(Clone, Copy)]
+enum Marker {
+    /// No markers (`check_circular=False`).
+    None,
+    /// Pushed on the [`LazyMarkers`]; in the dict instead if it was exposed since.
+    Lazy,
+    /// Stored in the markers dict under this ident.
+    Ident(Value),
+}
+
 /// One encoder call's configuration and output.
 struct Encode {
     markers: Option<Gc<dict::Dict>>,
+    /// Set while `markers` is private to this call (see [`LazyMarkers`]).
+    lazy: Option<LazyMarkers>,
     default: Value,
     encoder: Value,
     fast: Option<FastEscape>,
@@ -113,6 +165,7 @@ impl Encode {
         match (self.fast, Gc::<string::Str>::downcast(text)) {
             (Some(mode), Some(text)) => quote_into(text, mode, &mut self.out),
             _ => {
+                self.expose(rt)?;
                 let encoded = rt.call(self.encoder, &[text])?;
                 let Some(encoded) = Gc::<string::Str>::downcast(encoded) else {
                     return Err(rt.raise(
@@ -129,8 +182,10 @@ impl Encode {
         Ok(())
     }
 
-    fn nonfinite(&self, rt: &mut Rt, value: Value, number: f64) -> PyResult<&'static str> {
+    fn nonfinite(&mut self, rt: &mut Rt, value: Value, number: f64) -> PyResult<&'static str> {
         if !self.allow_nan {
+            // A float subclass's repr runs Python.
+            self.expose(rt)?;
             let shown = repr::repr(rt, value)?;
             let shown = Gc::<string::Str>::downcast(shown).expect("repr is a str");
             return Err(rt.raise(
@@ -166,23 +221,68 @@ impl Encode {
     }
 
     /// Adds the identity of `object` to the markers, failing on a cycle.
-    fn enter(&self, rt: &mut Rt, object: Value) -> PyResult<Option<Value>> {
+    fn enter(&mut self, rt: &mut Rt, object: Value) -> PyResult<Marker> {
         let Some(markers) = self.markers else {
-            return Ok(None);
+            return Ok(Marker::None);
         };
+        if let Some(lazy) = &mut self.lazy {
+            if lazy.contains(object.id()) {
+                return Err(rt.raise(Exc::ValueError, "Circular reference detected"));
+            }
+            lazy.push(object);
+            return Ok(Marker::Lazy);
+        }
         let ident = int::from_i128(rt, object.id() as i128)?;
         if dict::contains(rt, markers, ident)? {
             return Err(rt.raise(Exc::ValueError, "Circular reference detected"));
         }
         dict::setitem(rt, markers, ident, object)?;
-        Ok(Some(ident))
+        Ok(Marker::Ident(ident))
     }
 
-    fn leave(&self, rt: &mut Rt, ident: Option<Value>) -> PyResult<()> {
-        match (self.markers, ident) {
-            (Some(markers), Some(ident)) => dict::delitem(rt, markers, ident),
-            _ => Ok(()),
+    /// Removes the marker [`Self::enter`] recorded for `object`.
+    fn leave(&mut self, rt: &mut Rt, object: Value, marker: Marker) -> PyResult<()> {
+        let Some(markers) = self.markers else {
+            return Ok(());
+        };
+        let ident = match marker {
+            Marker::None => return Ok(()),
+            Marker::Lazy => {
+                if let Some(lazy) = &mut self.lazy {
+                    lazy.pop();
+                    return Ok(());
+                }
+                int::from_i128(rt, object.id() as i128)?
+            }
+            Marker::Ident(ident) => ident,
+        };
+        dict::delitem(rt, markers, ident)
+    }
+
+    /// Stores the lazily kept markers in the markers dict, as `CPython` holds them now, and
+    /// keeps them there from now on: called before anything that may run Python code.
+    fn expose(&mut self, rt: &mut Rt) -> PyResult<()> {
+        let (Some(markers), Some(lazy)) = (self.markers, self.lazy.take()) else {
+            return Ok(());
+        };
+        for object in lazy.stack {
+            let ident = int::from_i128(rt, object.id() as i128)?;
+            dict::setitem(rt, markers, ident, object)?;
         }
+        Ok(())
+    }
+
+    /// [`add_note`] for a failure inside a container: the note may run Python, which must
+    /// find the markers `CPython` leaves behind (the containers still entered).
+    fn note(&mut self, rt: &mut Rt, note: impl FnOnce(&mut Rt) -> PyResult<String>) -> Raised {
+        if self.lazy.is_some() {
+            let exception = rt.take_exception();
+            if let Err(raised) = self.expose(rt) {
+                return raised;
+            }
+            let _ = rt.raise_value(exception);
+        }
+        add_note(rt, note)
     }
 
     /// `encoder_listencode_obj`.
@@ -213,18 +313,19 @@ impl Encode {
             rt.check_native_stack(RECURSION)?;
             self.mapping(rt, value, mapping, level)?;
         } else {
-            let ident = self.enter(rt, value)?;
+            let marker = self.enter(rt, value)?;
+            self.expose(rt)?;
             let replacement = rt.call(self.default, &[value])?;
             rt.check_native_stack(RECURSION)?;
             if self.object(rt, replacement, level).is_err() {
-                return Err(add_note(rt, |rt| {
+                return Err(self.note(rt, |rt| {
                     Ok(format!(
                         "when serializing {} object",
                         qualified_type_name(rt, value)?
                     ))
                 }));
             }
-            self.leave(rt, ident)?;
+            self.leave(rt, value, marker)?;
         }
         Ok(())
     }
@@ -242,7 +343,7 @@ impl Encode {
             self.out.ascii(b"[]");
             return Ok(());
         }
-        let ident = self.enter(rt, value)?;
+        let marker = self.enter(rt, value)?;
         self.out.byte(b'[');
         if self.indented() {
             level += 1;
@@ -263,7 +364,7 @@ impl Encode {
                 self.write_item_separator(level);
             }
             if self.object(rt, item, level).is_err() {
-                return Err(add_note(rt, |rt| {
+                return Err(self.note(rt, |rt| {
                     Ok(format!(
                         "when serializing {} item {index}",
                         qualified_type_name(rt, value)?
@@ -272,7 +373,7 @@ impl Encode {
             }
             index += 1;
         }
-        self.leave(rt, ident)?;
+        self.leave(rt, value, marker)?;
         if self.indented() {
             level -= 1;
             self.write_newline_indent(level);
@@ -293,7 +394,7 @@ impl Encode {
             self.out.ascii(b"{}");
             return Ok(());
         }
-        let ident = self.enter(rt, value)?;
+        let marker = self.enter(rt, value)?;
         self.out.byte(b'{');
         if self.indented() {
             level += 1;
@@ -301,6 +402,8 @@ impl Encode {
         }
         let mut first = true;
         if self.sort_keys || !is_exact_mapping(rt, value) {
+            // `items()` of a subclass and the comparisons of the sort may run Python.
+            self.expose(rt)?;
             let items = mapping_items(rt, value, mapping)?;
             let items_list = Gc::<list::List>::downcast(items).expect("items list");
             if self.sort_keys {
@@ -323,7 +426,7 @@ impl Encode {
                 self.key_value(rt, &mut first, value, key, item_value, level)?;
             }
         }
-        self.leave(rt, ident)?;
+        self.leave(rt, value, marker)?;
         if self.indented() && !first {
             level -= 1;
             self.write_newline_indent(level);
@@ -382,7 +485,7 @@ impl Encode {
         self.write_string(rt, key_text)?;
         self.out.text(self.key_separator);
         if self.object(rt, value, level).is_err() {
-            return Err(add_note(rt, |rt| {
+            return Err(self.note(rt, |rt| {
                 let shown = repr::repr(rt, key)?;
                 let shown = Gc::<string::Str>::downcast(shown).expect("repr is a str");
                 Ok(format!(
@@ -547,8 +650,12 @@ fn encoder_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
     let separator = |rt: &Rt, index: usize| {
         Gc::<string::Str>::downcast(field(rt, this, index)).expect("str")
     };
+    let markers = Gc::<dict::Dict>::downcast(field(rt, this, MARKERS));
     let mut encode = Encode {
-        markers: Gc::<dict::Dict>::downcast(field(rt, this, MARKERS)),
+        markers,
+        lazy: markers
+            .is_some_and(|markers| dict::len(markers) == 0)
+            .then(LazyMarkers::default),
         default: field(rt, this, DEFAULT),
         encoder: field(rt, this, ENCODER),
         fast: fast_escape(field(rt, this, ENCODER)),
@@ -561,7 +668,15 @@ fn encoder_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
         newline_indents,
         out: Output::new(0),
     };
-    encode.object(rt, object, 0)?;
+    if encode.object(rt, object, 0).is_err() {
+        // `CPython` leaves the containers still entered in the markers.
+        if encode.lazy.is_some() {
+            let exception = rt.take_exception();
+            encode.expose(rt)?;
+            return Err(rt.raise_value(exception));
+        }
+        return Err(rt.raised());
+    }
     let text = encode.out.finish(rt)?;
     tuple::from_slice(rt, &[text])
 }

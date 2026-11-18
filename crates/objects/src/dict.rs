@@ -690,6 +690,23 @@ pub fn new(rt: &mut Rt) -> PyResult<Value> {
     Ok(dict.value(rt))
 }
 
+/// Creates an empty exact dictionary whose table already holds `count` string keys, so
+/// filling it never rebuilds (a decoder that knows the member count up front).
+pub fn with_capacity(rt: &mut Rt, count: usize) -> PyResult<Gc<Dict>> {
+    let ty = rt.ty(BuiltinType::Dict);
+    let dict = new_with_type(rt, ty)?;
+    if count != 0 {
+        let mut slots = 8_usize;
+        while entry_capacity(slots) < count {
+            slots = slots
+                .checked_mul(2)
+                .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+        }
+        rebuild(rt, dict, slots, EntryKind::Strings)?;
+    }
+    Ok(dict)
+}
+
 /// Number of active entries.
 pub fn len(dict: Gc<Dict>) -> usize {
     dict.used.get()

@@ -349,4 +349,11 @@ impl LargeObjects {
             object.frozen = false;
         }
     }
+
+    /// Unmarks every large object (an abandoned marking cycle).
+    pub fn clear_marks(&mut self) {
+        for object in self.objects.values_mut() {
+            object.marked = false;
+        }
+    }
 }

@@ -395,6 +395,12 @@ impl Arena {
         let words = self.words;
         self.bits[FROZEN * words..(FROZEN + 1) * words].fill(0);
     }
+
+    /// Unmarks every object.
+    fn clear_marks(&mut self) {
+        let words = self.words;
+        self.bits[MARKS * words..(MARKS + 1) * words].fill(0);
+    }
 }
 
 /// The arena reservation and the descriptor of every chunk in use.
@@ -750,6 +756,16 @@ impl Arenas {
             // SAFETY: as in `freeze`.
             if let Some(arena) = unsafe { (*arena).as_mut() } {
                 arena.unfreeze();
+            }
+        }
+    }
+
+    /// Unmarks every arena object (an abandoned marking cycle).
+    pub fn clear_marks(&mut self) {
+        for arena in &mut self.table {
+            // SAFETY: as in `freeze`.
+            if let Some(arena) = unsafe { (*arena).as_mut() } {
+                arena.clear_marks();
             }
         }
     }
