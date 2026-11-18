@@ -1,0 +1,29 @@
+x2-expect 1
+source e1398380001817b4ba316ab5f9b27d10b2df47783851321fdeea0418b261a8c9
+exit 0
+exception -
+stdout 1510
+IterNone 1 TypeError: argument of type 'IterNone' is not a container or iterable
+IterNone 7 TypeError: argument of type 'IterNone' is not a container or iterable
+ContainsNone 1 TypeError: 'ContainsNone' object is not a container
+ContainsNone 7 TypeError: 'ContainsNone' object is not a container
+ContainsNoneIterable 1 TypeError: 'ContainsNoneIterable' object is not a container
+ContainsNoneIterable 7 TypeError: 'ContainsNoneIterable' object is not a container
+IterNoneSequence 1 TypeError: argument of type 'IterNoneSequence' is not a container or iterable
+IterNoneSequence 7 TypeError: argument of type 'IterNoneSequence' is not a container or iterable
+BothNone 1 TypeError: 'BothNone' object is not a container
+BothNone 7 TypeError: 'BothNone' object is not a container
+Sequence 1 True False
+Sequence 7 False True
+SequenceContainsNone 1 TypeError: 'SequenceContainsNone' object is not a container
+SequenceContainsNone 7 TypeError: 'SequenceContainsNone' object is not a container
+Plain 1 TypeError: argument of type 'Plain' is not a container or iterable
+Plain 7 TypeError: argument of type 'Plain' is not a container or iterable
+Restored 1 False True
+Restored 7 True False
+("argument of type 'IterNone' is not a container or iterable", 300)
+("'ContainsNone' object is not a container", 300)
+(True, 300)
+TypeError: argument of type 'int' is not a container or iterable
+TypeError: argument of type 'NoneType' is not a container or iterable
+TypeError: argument of type 'float' is not a container or iterable

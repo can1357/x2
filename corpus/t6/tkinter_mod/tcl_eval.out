@@ -1,0 +1,24 @@
+x2-expect 1
+source fe1b01da377c920ab4d62ae586667853d941f39144c0d71e7782fe2a94473cd5
+exit 0
+exception -
+stdout 564
+1180591620717411303424 1180591620717411303424
+'a {b c} d' ('a', 'b c', 'd')
+(1, 2.5, 'x y', (1, (2, 3)), 1, -1208925819614629174706176, 70368744177664, b'raw')
+3 float
+3 HÉ
+b'ab\x00' (2, 3)
+True 1.5 16
+getint TclError expected integer but got "nope"
+getdouble TclError expected floating-point number but got "nope"
+getboolean TclError expected boolean value but got "nope"
+ret:1|2 3 ret:a|7
+'42' 43
+TclError TclError('')
+
+TclError tcl err
+TclError invalid command name "pycb"
+[('myvar', 'write', 'hello'), ('myvar', 'write', 'again')] quiet []
+5 True 0.25
+x ax 0

@@ -1,0 +1,29 @@
+x2-expect 1
+source 0cee9fae4cca75094f8df49960bb756a392874db0e8aed09ce132f6e9d79c8b6
+exit 0
+exception -
+stdout 588
+kill SIGSEGV True 
+kill SIGBUS True 
+kill SIGILL True 
+kill SIGFPE True 
+kill SIGABRT True 
+kill SIGTRAP True 
+raise SIGSEGV True 
+raise SIGBUS True 
+raise SIGILL True 
+raise SIGFPE True 
+raise SIGABRT True 
+raise SIGTRAP True 
+faulthandler-on SIGSEGV True 
+faulthandler-on SIGBUS True 
+faulthandler-on SIGILL True 
+faulthandler-on SIGFPE True 
+faulthandler-on SIGABRT True 
+faulthandler-on SIGTRAP True 
+faulthandler-off SIGSEGV True 
+faulthandler-off SIGBUS True 
+faulthandler-off SIGILL True 
+faulthandler-off SIGFPE True 
+faulthandler-off SIGABRT True 
+faulthandler-off SIGTRAP True 

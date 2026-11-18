@@ -1,0 +1,7 @@
+x2-expect 1
+source 0f5ee8f8986b4f3460c15b4a8aacce1e3170bbc516edb41f1fbd806a1d00332f
+exit 0
+exception -
+stdout 84
+Keeps BufferError: Existing exports of data: object cannot be re-sized
+Drops b'abc'

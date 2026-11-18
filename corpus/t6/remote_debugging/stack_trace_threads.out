@@ -1,0 +1,15 @@
+x2-expect 1
+source 0e420c1313bed83d2da45b01f1f503c8dc94b0c5966d12e3b13480cd5fa52904
+exit 0
+exception -
+stdout 325
+ready
+1 InterpreterInfo 0 1
+ThreadInfo True [('leaf', 4, 4, 11, 28), ('middle', 6, 6, 11, 23), ('<module>', 15, 15, 0, 17)]
+True
+False 0 [('worker', 9, 9, 4, 16)]
+True 0 [('leaf', 4, 4, 11, 28), ('middle', 6, 6, 11, 23), ('<module>', 15, 15, 0, 17)]
+[]
+[]
+ValueError all_threads and only_active_thread cannot both be True
+0 

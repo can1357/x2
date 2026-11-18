@@ -1,0 +1,9 @@
+x2-expect 1
+source 21a7ff1bd6801040f555c4369b3e2bfc04ef4f3710d15b15330384def268d1a1
+exit 0
+exception -
+stdout 380
+4 (3, 'pop from an empty deque') (2, 'pop from an empty deque') (5, 4, [1, 0, 0, 2]) (28, [0, 1, 2])
+100 (3267, 'pop from an empty deque') (1650, 'pop from an empty deque') (4949, 4, [1, 0, 0, 2]) (700, [0, 1, 2])
+2000 (1332667, 'pop from an empty deque') (667666, 'pop from an empty deque') (1998999, 4, [1, 0, 0, 2]) (14000, [0, 1, 2])
+deque.append() takes no keyword arguments

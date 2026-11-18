@@ -1,0 +1,91 @@
+x2-expect 1
+source 4470f6215d47d6288b3b7d44df58a88fb92fdabb734705994b31f62fe0998494
+exit 0
+exception -
+stdout 2496
+640 704 exec Exceeds the limit (640 digits) for integer string conversion|1|0|1|0
+640 704 eval-ish Exceeds the limit (640 digits) for integer string conversion|1|0|1|0
+640 704 ast Exceeds the limit (640 digits) for integer string conversion|1|0|1|0
+640 704 codeop Exceeds the limit (640 digits) for integer string conversion|1|0|1|0
+640 1403 exec Exceeds the limit (640 digits) for integer string conversion|1|0|1|0
+640 1403 eval-ish Exceeds the limit (640 digits) for integer string conversion|1|0|1|0
+640 1403 ast Exceeds the limit (640 digits) for integer string conversion|1|0|1|0
+640 1403 codeop Exceeds the limit (640 digits) for integer string conversion|1|0|1|0
+640 706 exec Exceeds the limit (640 digits) for integer string conversion|2|0|2|0
+640 706 eval-ish Exceeds the limit (640 digits) for integer string conversion|2|0|2|0
+640 706 ast Exceeds the limit (640 digits) for integer string conversion|2|0|2|0
+640 706 codeop Exceeds the limit (640 digits) for integer string conversion|2|0|2|0
+640 704 exec ok
+640 704 eval-ish ok
+640 704 ast ok
+640 704 codeop ok
+640 7007 exec ok
+640 7007 eval-ish ok
+640 7007 ast ok
+640 7007 codeop ok
+640 706 exec ok
+640 706 eval-ish ok
+640 706 ast ok
+640 706 codeop ok
+640 705 exec ok
+640 705 eval-ish ok
+640 705 ast ok
+640 705 codeop ok
+11111 704 exec ok
+11111 704 eval-ish ok
+11111 704 ast ok
+11111 704 codeop ok
+11111 1403 exec ok
+11111 1403 eval-ish ok
+11111 1403 ast ok
+11111 1403 codeop ok
+11111 706 exec ok
+11111 706 eval-ish ok
+11111 706 ast ok
+11111 706 codeop ok
+11111 704 exec ok
+11111 704 eval-ish ok
+11111 704 ast ok
+11111 704 codeop ok
+11111 7007 exec ok
+11111 7007 eval-ish ok
+11111 7007 ast ok
+11111 7007 codeop ok
+11111 706 exec ok
+11111 706 eval-ish ok
+11111 706 ast ok
+11111 706 codeop ok
+11111 705 exec ok
+11111 705 eval-ish ok
+11111 705 ast ok
+11111 705 codeop ok
+0 704 exec ok
+0 704 eval-ish ok
+0 704 ast ok
+0 704 codeop ok
+0 1403 exec ok
+0 1403 eval-ish ok
+0 1403 ast ok
+0 1403 codeop ok
+0 706 exec ok
+0 706 eval-ish ok
+0 706 ast ok
+0 706 codeop ok
+0 704 exec ok
+0 704 eval-ish ok
+0 704 ast ok
+0 704 codeop ok
+0 7007 exec ok
+0 7007 eval-ish ok
+0 7007 ast ok
+0 7007 codeop ok
+0 706 exec ok
+0 706 eval-ish ok
+0 706 ast ok
+0 706 codeop ok
+0 705 exec ok
+0 705 eval-ish ok
+0 705 ast ok
+0 705 codeop ok
+4300
+Exceeds the limit (4300 digits) for integer string conversion: value has 4301 digits; use sys.set_int_max_str_digits() to increase the limit - Consider hexadecimal for huge integer literals to avoid decimal conversion limits.

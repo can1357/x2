@@ -1,0 +1,28 @@
+x2-expect 1
+source 87064ddc7e921a4b2cbe75f40dea950bdaf692a9cb5e3fb51fa05890c73c1ee9
+exit 0
+exception -
+stdout 1366
+True
+(True, False, False, True, False, False, False, False, True, True)
+(False, True, False, False, False, False, False, False, False, False)
+(True, False, True, True, False, False, False, False, True, True)
+(False, False, False, False, False, False, True, True, False, False)
+(False, False, False, False, False, False, True, False, False, False)
+(True, True, True, True, True, True, True, True, True, True)
+(False, False, False, True, False, False, False, False, False, False)
+(False, False, False, False, False, False, False, False, False, True)
+(False, False, False, False, False, True, True, True, False, False)
+(False, True, False, False, False, False, False, False, False, True)
+TypeError isinstance() arg 2 must be a type, a tuple of types, or a union
+TypeError isinstance() arg 2 must be a type, a tuple of types, or a union
+TypeError isinstance() arg 2 must be a type, a tuple of types, or a union
+True
+True
+True
+TypeError isinstance() arg 2 must be a type, a tuple of types, or a union
+TypeError isinstance() arg 2 must be a type, a tuple of types, or a union
+TypeError isinstance() arg 2 must be a type, a tuple of types, or a union
+TypeError isinstance() arg 2 must be a type, a tuple of types, or a union
+TypeError isinstance() arg 2 must be a type, a tuple of types, or a union
+TypeError isinstance() arg 2 must be a type, a tuple of types, or a union

@@ -1,0 +1,13 @@
+x2-expect 1
+source 2f803211047f0cebe15c884dabad976012d0b446f069133ff71cd9b28421a163
+exit 0
+exception -
+stdout 355
+RuntimeError Task got bad yield: 'not a future' NoneType
+RuntimeError Task cannot await on itself: <Task pendi NoneType
+RuntimeError wrapped KeyError
+escaped SystemExit stop
+RuntimeError Task got bad yield: 'not a future' NoneType
+RuntimeError Task cannot await on itself: <Task pendi NoneType
+RuntimeError wrapped KeyError
+escaped KeyboardInterrupt stop

@@ -1,0 +1,8 @@
+x2-expect 1
+source da9e40a56529f9936ab36cf898d20c1a174aaa44af984e703e3198633dffbd9f
+exit 0
+exception -
+stdout 124
+((391, ['KeyError', 1, 2, 'KeyError', 4]), 40, 288, 161)
+((45013, ['KeyError', 1, 2, 'KeyError', 4]), 73, 289, 141)
+4801912

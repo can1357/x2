@@ -1,0 +1,15 @@
+x2-expect 1
+source 12b9fa4b095921bd9a11c1c6825957d4fd0ce40eadd4a10d8fc490041986502a
+exit 0
+exception -
+stdout 127
+exec '' 0 0
+exec '\n\nx = 1\n' 0 3
+eval '1' 0 1
+single 'y = 2\n' 0 1
+  call 0
+  line 0
+  return 0
+  call 0
+  line 1
+  return 1

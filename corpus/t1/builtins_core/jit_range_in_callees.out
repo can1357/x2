@@ -1,0 +1,6 @@
+x2-expect 1
+source 9d1c34d4c75637b3cdce393f8a52d8482614465528b955a37fddb24855af2f31
+exit 0
+exception -
+stdout 42
+183677 750 range() arg 3 must not be zero

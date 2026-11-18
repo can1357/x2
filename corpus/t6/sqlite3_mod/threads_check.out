@@ -1,0 +1,8 @@
+x2-expect 1
+source dcc8fd6b4c8355805a7b4bd42e10237e706aa1e9fb2edc614da74eb440fd2b3b
+exit 0
+exception -
+stdout 542
+['SQLite objects created in a thread can only be used in that same thread', 'SQLite objects created in a thread can only be used in that same thread', 'SQLite objects created in a thread can only be used in that same thread', 'SQLite objects created in a thread can only be used in that same thread', 'SQLite objects created in a thread can only be used in that same thread', 'SQLite objects created in a thread can only be used in that same thread', 'SQLite objects created in a thread can only be used in that same thread', True]
+(4,)
+(1,)

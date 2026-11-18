@@ -1,0 +1,12 @@
+x2-expect 1
+source 3eaa03a9fca5c832b76c3d3cabe9653f2b9a16f33418ff541a1707766a8252f7
+exit 0
+exception -
+stdout 255
+-1 Constant(value=True) 2 Constant(value=True)
+0 Constant(value=True) 2 Constant(value=True)
+1 Constant(value=False) 2 Constant(value=False)
+2 Constant(value=False) 1 Constant(value=False)
+Name(id='__debug__') 2
+Constant(value=False)
+Constant(value=True)

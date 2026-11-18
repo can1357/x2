@@ -1,0 +1,18 @@
+x2-expect 1
+source 247af1e8760daf3a7a806d0ff03f8050dcd2a9c2609dbfe8740c837a8408acd5
+exit 0
+exception -
+stdout 276
+UnicodeEncodeError 4 5 2 Short
+b'abcd?'
+UnicodeEncodeError 4 5 2 Short
+b'abcd?f'
+b'?c'
+b'\xe9abc'
+b'?c'
+b'ab\xe2\x82\xac'
+b'ab<3>'
+IndexError position 7 from error handler out of bounds
+IndexError position 7 from error handler out of bounds
+UnicodeDecodeError 2 3 5 bytes
+ab?

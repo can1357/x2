@@ -1,0 +1,8 @@
+x2-expect 1
+source 1404791e9ce8e6f25f14969b0ad66e7f449599523f635125e70e2c1dfbd2bd28
+exit 0
+exception -
+stdout 450
+0 [('call', 0), ('line', 1), ('line', 4), ('line', 5), ('line', 4), ('line', 7), ('line', 8), ('line', 7), ('return', 7)]
+1 [('call', 0), ('line', 1), ('line', 4), ('jumped', 1), ('line', 4), ('line', 5), ('line', 4), ('line', 7), ('line', 8), ('line', 7), ('return', 7)]
+2 [('call', 0), ('line', 1), ('line', 4), ('jumped', 1), ('line', 4), ('jumped', 1), ('line', 4), ('line', 5), ('line', 4), ('line', 7), ('line', 8), ('line', 7), ('return', 7)]

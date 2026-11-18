@@ -1,0 +1,24 @@
+x2-expect 1
+source 6fcd173e79d7cab3db69387e2e64da5bb6320e95da13854104c7700b6a21213d
+exit 0
+exception -
+stdout 537
+BufferedReader False True
+BufferedWriter False True
+BufferedRandom False True
+BufferedRWPair False True
+TextIOWrapper False True
+IncrementalNewlineDecoder False True
+FileIO True False
+BytesIO True False
+StringIO True False
+ValueError I/O operation on uninitialized object
+0 MyBufferedIO b'data' ham b'data'
+1 MyBufferedIO b'data' ham b'data'
+2 MyBufferedIO b'data' ham b'data'
+3 MyBufferedIO b'data' ham b'data'
+4 MyBufferedIO b'data' ham b'data'
+5 MyBufferedIO b'data' ham b'data'
+TypeError cannot pickle 'BufferedReader' instances
+ab
+

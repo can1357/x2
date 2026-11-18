@@ -1,0 +1,11 @@
+x2-expect 1
+source f9ba6ebcce72cfd6c2ce76ab664292c5d1c7e24b5d16fc6a5e092fcea9c02ad1
+exit 0
+exception -
+stdout 125
+20
+183 174 45
+[('k1', 1), ('k2', 2), ('k4', 4), ('k5', 5)] 45
+['int', 'int', 'float', 'str', 'seven'] 4
+[0, 5, 10, 15]
+-3 20

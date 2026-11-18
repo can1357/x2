@@ -1,0 +1,17 @@
+x2-expect 1
+source 977b157970dbbfd9d5d2f2c010483ac82662d741620196fe65e7ae0cef386ddd
+exit 0
+exception -
+stdout 443
+ready
+audit cpython.remote_debugger_script True
+first ran
+0 audit cpython.remote_debugger_script True
+unraisable ['Error', 'executing', 'debugger', 'script'] ZeroDivisionError
+state [('spin', ['__main__', 'frame', 'sys']), 'failing']
+
+FileNotFoundError Script file does not exist
+TypeError expected str, bytes or os.PathLike object, not int
+ValueError embedded null byte
+TypeError 'str' object cannot be interpreted as an integer
+RuntimeError

@@ -1,0 +1,13 @@
+x2-expect 1
+source 357b4e7033e9078dff964e3835ad0352dde8f535f083343f644072ae04acd7b5
+exit 0
+exception -
+stdout 460
+5 (2, 57) (0, 'escaped', ('pop from empty list',), True)
+60 (25, 736) (1, 'escaped', ('pop from empty list',), True)
+300 (128, 3717) (1, 'escaped', ('pop from empty list',), True)
+1000 (428, 12417) (1, 'escaped', ('pop from empty list',), True)
+5 (2, -2) (0, ('caught', 'pop from empty list'))
+60 (20, 405) (1, ('caught', 'pop from empty list'))
+300 (100, 11025) (1, ('caught', 'pop from empty list'))
+1000 (334, 124250) (1, ('caught', 'pop from empty list'))

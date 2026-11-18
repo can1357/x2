@@ -1,0 +1,6 @@
+x2-expect 1
+source c0600be81def505bb88758de4afcd037533858870f3b8713b0db132b28eeab3e
+exit 0
+exception -
+stdout 139
+[((1, 2), 'caller'), (1, 2), 'outer', (('x',), ['caller', 'fails'], 'outer', 'inside'), 'cannot enter context', 50, [0, 1, 2], 1000] outer

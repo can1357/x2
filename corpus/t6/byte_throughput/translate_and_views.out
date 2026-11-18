@@ -1,0 +1,21 @@
+x2-expect 1
+source 8616cb6af4563f9c773027f420f41c0798d4851586b240242698935b4a1417a1
+exit 0
+exception -
+stdout 509
+b'HEllo worlD' b'\xfe\xffhe wrd' 10166
+b'\x02\x03\x04\x05' bytearray(b'xzxz')
+b'' b'abc' bytearray(b'ABC')
+ValueError translation table must be 256 characters long
+TypeError a bytes-like object is required, not 'str'
+BufferError Existing exports of data: object cannot be re-sized
+b'bcd' True
+bytearray(b'abcdefg')
+b'aceg'
+bytearray(b'abcdefg!!')
+1 2304000 756886 1
+1000 2304000 543456 500
+65536 2304000 0 32768
+300000 2304000 250410 150000
+2097152 2304000 0 1048576
+4 bytearray(b'0453') 2 bytearray(b'0453')

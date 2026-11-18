@@ -1,0 +1,15 @@
+x2-expect 1
+source 6d9fa75d39f6417e3416e766d395563f9250e06886409cd691d98021b5090845
+exit 0
+exception -
+stdout 491
+'\\' 1 ['    \\', 'SyntaxError: unexpected EOF while parsing']
+   compile: 1 2 '\\\n' -1
+'ä = 6\\' 1 ['    ä = 6\\', '          ^', 'SyntaxError: unexpected EOF while parsing']
+   compile: 1 7 'ä = 6\\\n' -1
+'x = 1\n\\' 1 ['    \\', 'SyntaxError: unexpected EOF while parsing']
+   compile: 2 2 '\\\n' -1
+'  \\' 1 ['    \\', 'SyntaxError: unexpected EOF while parsing']
+   compile: 1 4 '  \\\n' -1
+'\\\n' 1 ['    \\', 'SyntaxError: unexpected EOF while parsing']
+   compile: 1 2 '\\\n' -1

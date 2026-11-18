@@ -143,6 +143,11 @@ cargo x corpus --impl=oracle            # harness self-check: must be 100%
 ```
 
 `run.py` options: `--impl=x2|oracle`, `--x2=PATH` (default `target/release/x2`),
+`--mode=interp|baseline|jit|tiers|default` (the execution tiers, always as explicit flags since
+x2's defaults are `--jit=on --baseline=on`: `interp`, the default, is `--jit=off --baseline=off`,
+the interpreter alone; `baseline` is `--jit=off --baseline=on`; `jit` is `--jit=on
+--baseline=off`; `tiers` is `--jit=on --baseline=on`; `default` passes no tier flag; `--jit=on|off`,
+`--jit-stress` and `--baseline=off|on|always` follow the mode's flags and override them),
 `--driver=match|threaded`, `--gc-stress`, `--gc-verify`, `--no-quicken`, `--deopt-stress`, `--deopt-seed=N`,
 `--step-reenter`, `--cache-stats` (all passed to `x2` unchanged and listed in the summary's
 `flags`), `--features=a,b`, `--strict` (ignore `# xfail:`; gates use it, `--impl=oracle` implies
@@ -245,10 +250,14 @@ again, or reloaded, mid-loop while the old and the new module are both called.
 Shapes behind recent JIT bugs are weighted up (`WEIGHTS` in the tool). Every program prints
 checkpoints and a checksum of its globals.
 
-Each program runs under the oracle, `x2 --jit=off`, `--jit=on --jit-hotloop=3`,
-`--baseline=always`, `--baseline=on --baseline-hotfunc=2`, `--baseline=on`, `--gc-stress --jit=on
---jit-hotloop=3`, `--jit=on --jit-hotloop=3 --thread-stress=N` and `--jit-stress` with three
-`X2_JIT_STRESS_SEED`s. The environment is always the same: `env -i` with `PATH`, `HOME`,
+Each program runs under the oracle and eleven x2 modes, each naming both tiers (the defaults
+are `--jit=on --baseline=on`): `--jit=off --baseline=off` (the reference), `--jit=on
+--jit-hotloop=3 --baseline=off`, `--baseline=always`, `--baseline=on --baseline-hotfunc=2` and
+`--baseline=on` (each with `--jit=off`), `--baseline=on --jit=on --jit-hotloop=3`, `--gc-stress
+--jit=on --jit-hotloop=3 --baseline=off`, `--jit=on --jit-hotloop=3 --baseline=off
+--thread-stress=N` and `--jit-stress --baseline=off` with three `X2_JIT_STRESS_SEED`s; the
+determinism runs use `--jit=on --jit-hotloop=3 --baseline=off --jit-dump=trace`. `--retest`
+adds `--baseline=off` to findings saved before the flip that do not name the tier. The environment is always the same: `env -i` with `PATH`, `HOME`,
 `PYTHONHASHSEED=0` (`--hash-seed`), `PYTHONUTF8`, `PYTHONDONTWRITEBYTECODE` and
 `PYTHONNOUSERSITE`. The `os.environ` strings move `--gc-stress` collection points, so a finding
 replays only with the environment printed in its replay line. Instead of varying the environment,
@@ -256,7 +265,11 @@ every program starts with `_PAD`, garbage of random volume. `--jit=off` differin
 is an interpreter finding; another mode differing from `--jit=off` is a JIT finding, counted
 separately when only `--gc-stress` shows it. Two runs with `--jit=on --jit-hotloop=3
 --jit-dump=trace` must log the same `[jit]` lines (machine-code sizes masked: they follow ASLR;
-programs with threads are exempt); a difference is a `nondet` finding (`--no-determinism` skips
+both run with address-space randomisation disabled (`target/scratch/Fuzz/noaslr`, built from
+the tool's C source with `cc` on first use, on macOS; `setarch $(uname -m) -R` on the box),
+because programs and the stdlib they import iterate sets of objects hashed by address and
+finalise abandoned async generators in address order, which legitimately changes what the JIT
+sees between runs; programs with threads are exempt, the OS orders GIL hand-overs); a difference is a `nondet` finding (`--no-determinism` skips
 the check). Findings are classified
 (panic location or signal, timeout, exception type and message, or the shape that printed the
 first wrong line). Then they are minimised by AST delta debugging: deleting statement chunks,
@@ -267,6 +280,13 @@ together with `<id>.json` and `<id>.orig.py`. Options: `--seed`, `--count`, `--x
 `--jobs` (default 4), `--x64`, `--keep` (save every failing original), `--stress-seeds`, `--also
 FLAGS` (an extra mode), `--no-baseline`, `--no-gc-stress`, `--no-thread-stress`,
 `--no-determinism`, `--weight SHAPE=W` (focus a campaign), `--per-signature`, `--timeout`.
+
+Every campaign keeps `target/scratch/Fuzz/verdict-<build>.txt` (`w30`, `w31-linux`) current: after
+300 programs, every 500 and at the end it rewrites its own block, headed `## jitfuzz seed=S
+count=C`, with `<build> programs=N findings: jit J, gc-stress only G, nondeterministic D, interp
+I; errors E` and one line per signature with its count, owner (from
+`target/scratch/Fuzz/owners.json`, signature to owner; `untriaged` otherwise) and replay command.
+Blocks of other runs on the same build stay; Main reads the file before calling a build clean.
 
 `--remote` runs x2 and the oracle on the Linux build box through `tools/remote.py --no-sync -q`
 (`--x2` is the box binary's path relative to the checkout; the default is the newest frozen

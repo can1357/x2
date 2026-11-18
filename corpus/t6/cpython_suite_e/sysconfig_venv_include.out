@@ -1,0 +1,9 @@
+x2-expect 1
+source 3e17f8f9391a634164c285cb8a26c50c8fbe8356a0ded13449faecab7c77555d
+exit 0
+exception -
+stdout 201
+posix_venv venv/include/python<v> venv/include/python<v> venv/bin True
+nt_venv venv/Include venv/Include venv/Scripts True
+posix_prefix venv/include/python<v> venv/include/python<v> venv/bin True
+True

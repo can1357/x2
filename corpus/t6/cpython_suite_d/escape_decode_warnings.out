@@ -1,0 +1,16 @@
+x2-expect 1
+source 80af90fc4d586ef2ff36c7350672efabe309281bac6c54919cdd8b5a19eb20f7
+exit 0
+exception -
+stdout 1119
+b'\\z' (b'\\z', 2) [('DeprecationWarning', 'b"\\z" is an invalid escape sequence. Such sequences will not work in the future. ')]
+b'\\Z' (b'\\Z', 2) [('DeprecationWarning', 'b"\\Z" is an invalid escape sequence. Such sequences will not work in the future. ')]
+b'\\8' (b'\\8', 2) [('DeprecationWarning', 'b"\\8" is an invalid escape sequence. Such sequences will not work in the future. ')]
+b'\\\xfa' (b'\\\xfa', 2) [('DeprecationWarning', 'b"\\ú" is an invalid escape sequence. Such sequences will not work in the future. ')]
+b'\\400' (b'\x00', 4) [('DeprecationWarning', 'b"\\400" is an invalid octal escape sequence. Such sequences will not work in the future. ')]
+b'\\777' (b'\xff', 4) [('DeprecationWarning', 'b"\\777" is an invalid octal escape sequence. Such sequences will not work in the future. ')]
+b'\\q\\400' (b'\\q\x00', 6) [('DeprecationWarning', 'b"\\q" is an invalid escape sequence. Such sequences will not work in the future. ')]
+b'\\x41' (b'A', 4) []
+b'\\n\\t\\0' (b'\n\t\x00', 6) []
+b'ok' (b'ok', 2) []
+error filter: b"\z" is an invalid escape sequence. Such sequences will not work in the future. 

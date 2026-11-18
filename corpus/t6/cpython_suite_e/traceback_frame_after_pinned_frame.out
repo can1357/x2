@@ -1,0 +1,9 @@
+x2-expect 1
+source c7f0f7d0350e95a8e7d8e2917b8b4898c4b512283dff7953463e8b360608d0b4
+exit 0
+exception -
+stdout 67
+victim
+<module> 27 True False
+call 22 True True
+other 18 True True

@@ -1,0 +1,9 @@
+x2-expect 1
+source c0b1b356371df35af4f2cfe7be2d06c11b52fdc536ed3586d6a458b21b744d22
+exit 0
+exception -
+stdout 161
+5 (140, ['int', 'str'], 0, 15, None, 0)
+100 (690829, ['int', 'str'], 14, 5050, None, 0)
+2000 (5343046000, ['int', 'str'], 285, 2001000, None, 0)
+(3000, 6000, 0)

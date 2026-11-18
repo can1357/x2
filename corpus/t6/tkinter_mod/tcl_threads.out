@@ -1,0 +1,8 @@
+x2-expect 1
+source 9fba0642ee435252114e5c768fb0ce427a442d59bd950b8ff39be4187ce54a67
+exit 0
+exception -
+stdout 117
+['Calling Tcl from different apartment']
+spinner ran while Tcl waited: [True]
+[(True, ('x',)), (True, ('y', 'z w'))]

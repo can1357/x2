@@ -1,0 +1,8 @@
+x2-expect 1
+source 58798f3eb016d4a2de1436bd0ad5b659a45fd3f54e337ea63e0fe173bb9b125b
+exit 0
+exception -
+stdout 274
+[('a', 0), ('a', 1), ('a', 2), ('a', 3), ('a', 4), ('a', 5), ('a', 6), ('a', 7), ('a', 8), ('a', 9), ('a', 10), ('a', 11)]
+[('b', 0), ('b', 1), ('b', 2), ('extra', 2), ('extra', 1), ('extra', 0), ('b', 3), ('b', 4), ('b', 5), ('b', 6), ('b', 7)]
+identical in all runs: True

@@ -1,0 +1,19 @@
+x2-expect 1
+source 4825c93b06d004be0debbc7ed481afec1b0098a1c7abfccb5c3d2b4c3f37590a
+exit 0
+exception -
+stdout 308
+settrace 1
+  caller exception 1 StopIteration (1,)
+  sub exception 5 StopIteration (1,)
+  caller exception 8 StopIteration (1,)
+settrace None
+  sub exception 5 StopIteration ()
+monitoring 2
+  STOP caller (2,)
+  STOP sub (2,)
+  STOP caller (2,)
+monitoring None
+  STOP caller ()
+  STOP sub ()
+  STOP caller ()

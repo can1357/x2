@@ -1,0 +1,8 @@
+x2-expect 1
+source 44c4c238ebbe9b0799e76dc4bf525dea1d366bee2884b0350dda4361eb7654bb
+exit 0
+exception -
+stdout 147
+[('sys.settrace', ()), ('sys.setprofile', ()), ('sys.settrace', ()), ('sys.setprofile', ())]
+blocked sys.settrace None
+blocked sys.setprofile None

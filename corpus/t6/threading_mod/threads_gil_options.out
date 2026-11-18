@@ -1,0 +1,27 @@
+x2-expect 1
+source 07ff4a73a5a198ff43adc5131e144a22f7f843e191fa30a6b82d5533a6784fee
+exit 0
+exception -
+stdout 2250
+True 1
+0 ''
+['.abi3-ARCH.so', '.abi3.so', '.abi3t-ARCH.so', '.abi3t.so']
+True
+[] {} 0 'True 1 None\n' ''
+['-X', 'gil=1'] {} 0 'True 1 1\n' ''
+['-X', 'gil=0'] {} 1 '' 'Fatal Python error: config_read_gil: Disabling the GIL is not supported by this build\nPython runtime state: preinitialized\n\n'
+['-X', 'gil=2'] {} 1 '' 'Fatal Python error: config_read_gil: PYTHON_GIL / -X gil must be "0" or "1"\nPython runtime state: preinitialized\n\n'
+['-X', 'gil'] {} 1 '' 'Fatal Python error: config_read_gil: PYTHON_GIL / -X gil must be "0" or "1"\nPython runtime state: preinitialized\n\n'
+['-X', 'gil='] {} 1 '' 'Fatal Python error: config_read_gil: PYTHON_GIL / -X gil must be "0" or "1"\nPython runtime state: preinitialized\n\n'
+['-X', 'gil=01'] {} 1 '' 'Fatal Python error: config_read_gil: PYTHON_GIL / -X gil must be "0" or "1"\nPython runtime state: preinitialized\n\n'
+[] {'PYTHON_GIL': '1'} 0 'True 1 None\n' ''
+[] {'PYTHON_GIL': '0'} 1 '' 'Fatal Python error: config_read_gil: Disabling the GIL is not supported by this build\nPython runtime state: preinitialized\n\n'
+[] {'PYTHON_GIL': 'x'} 1 '' 'Fatal Python error: config_read_gil: PYTHON_GIL / -X gil must be "0" or "1"\nPython runtime state: preinitialized\n\n'
+[] {'PYTHON_GIL': ''} 0 'True 1 None\n' ''
+['-E'] {'PYTHON_GIL': '0'} 0 'True 1 None\n' ''
+['-I'] {'PYTHON_GIL': '2'} 0 'True 1 None\n' ''
+['-X', 'gil=1'] {'PYTHON_GIL': '0'} 1 '' 'Fatal Python error: config_read_gil: Disabling the GIL is not supported by this build\nPython runtime state: preinitialized\n\n'
+['-X', 'gil=0'] {'PYTHON_GIL': '1'} 1 '' 'Fatal Python error: config_read_gil: Disabling the GIL is not supported by this build\nPython runtime state: preinitialized\n\n'
+['-X', 'gil=0', '-X', 'int_max_str_digits=1'] {} 1 '' 'Fatal Python error: config_read_gil: Disabling the GIL is not supported by this build\nPython runtime state: preinitialized\n\n'
+['-X', 'gil=0'] {'PYTHONHASHSEED': 'x'} 1 '' 'Fatal Python error: config_init_hash_seed: PYTHONHASHSEED must be "random" or an integer in range [0; 4294967295]\nPython runtime state: preinitialized\n\n'
+['-X', 'utf8=x'] {'PYTHON_GIL': '0'} 1 '' 'Fatal Python error: preconfig_init_utf8_mode: invalid -X utf8 option value\nPython runtime state: preinitializing\n\n'

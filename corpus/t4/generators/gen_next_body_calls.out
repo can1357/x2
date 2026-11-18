@@ -1,0 +1,8 @@
+x2-expect 1
+source a87fa573b6c1c37fb1ad0a8593f09678ea1ffd1afa2ad8232465c5a6fccc5068
+exit 0
+exception -
+stdout 76
+6 6 0 end (0, None)
+40 40 5.0 end (5.0, None)
+400 400 57.0 end (57.0, None)

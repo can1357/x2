@@ -1,0 +1,37 @@
+x2-expect 1
+source ceda0f2092f34967edf42b3e2e2197c178df6c641b2d91b172a3a6f997144772
+exit 0
+exception -
+stdout 1620
+legacy
+[0, 1, -1, 0]
+  _suggestions 0 loaded
+  _suggestions 1 ImportError: module _suggestions does not support loading in subinterpreters
+  _suggestions -1 loaded
+  _suggestions 0 loaded
+  faulthandler 0 loaded
+  faulthandler 1 loaded
+  faulthandler -1 loaded
+  faulthandler 0 loaded
+  _tracemalloc 0 loaded
+  _tracemalloc 1 ImportError: module _tracemalloc does not support loading in subinterpreters
+  _tracemalloc -1 loaded
+  _tracemalloc 0 loaded
+legacy None
+isolated
+[0, 1, -1, 0]
+  _suggestions 0 ImportError: module _suggestions does not support loading in subinterpreters
+  _suggestions 1 ImportError: module _suggestions does not support loading in subinterpreters
+  _suggestions -1 loaded
+  _suggestions 0 ImportError: module _suggestions does not support loading in subinterpreters
+  faulthandler 0 ImportError: module faulthandler does not support loading in subinterpreters
+  faulthandler 1 ImportError: module faulthandler does not support loading in subinterpreters
+  faulthandler -1 loaded
+  faulthandler 0 ImportError: module faulthandler does not support loading in subinterpreters
+  _tracemalloc 0 ImportError: module _tracemalloc does not support loading in subinterpreters
+  _tracemalloc 1 ImportError: module _tracemalloc does not support loading in subinterpreters
+  _tracemalloc -1 loaded
+  _tracemalloc 0 ImportError: module _tracemalloc does not support loading in subinterpreters
+isolated None
+RuntimeError _imp._override_multi_interp_extensions_check() cannot be used in the main interpreter
+RuntimeError _imp._override_multi_interp_extensions_check() cannot be used in the main interpreter

@@ -1,0 +1,10 @@
+x2-expect 1
+source eacf972ed3262ce3df71bb682538ccf19439c8e4bb011407ba3af3921a260aee
+exit 0
+exception -
+stdout 158
+[(0, ['child', '_run']), (1, ['child', '_run']), (2, ['child', '_run'])] main
+ValueError boom ['fails']
+cancelled-inside
+cancelled-before True
+42 main Task-1

@@ -1,0 +1,8 @@
+x2-expect 1
+source 55e5ae09348b12a104cc270949ca60fd32659dd23a8db66e42fc8d17a71365ad
+exit 0
+exception -
+stdout 133
+5 4 (20, None, True) (5, 9, 5)
+60 22740 (1560, (40,), True) (14030, 768, 60)
+600 23879400 (1560, (40,), True) (14363900, 72480, 600)

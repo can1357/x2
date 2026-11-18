@@ -1,0 +1,51 @@
+x2-expect 1
+source d82023ab7d37c15d522dc1bc3e9c9de13aec7c5f1c57a276aee770f0358a7309
+exit 0
+exception -
+stdout 1720
+0 b'' 0 b''
+1 b'Cw==' 4 b'Cw=='
+2 b'CzA=' 4 b'CzA='
+3 b'CzBV' 4 b'CzBV'
+4 b'CzBVeg==' 8 b'BVeg=='
+5 b'CzBVep8=' 8 b'BVep8='
+6 b'CzBVep/E' 8 b'BVep_E'
+7 b'ep/E6Q==' 12 b'_E6Q=='
+64 b't9wBJg==' 88 b'wBJg=='
+1000 b'/yRJbg==' 1336 b'RJbg=='
+2999 b'xeoPNFk=' 4000 b'oPNFk='
+3000 b'xeoPNFl+' 4000 b'oPNFl-'
+b'QUJD' False b'ABC'
+b'QUJD' True b'ABC'
+b'QUJDRA==' False b'ABCD'
+b'QUJDRA==' True b'ABCD'
+b'QUJDRA=' False Error Incorrect padding
+b'QUJDRA=' True Error Incorrect padding
+b'QUJDRA' False Error Incorrect padding
+b'QUJDRA' True Error Incorrect padding
+b'QU JD\nRA==' False b'ABCD'
+b'QU JD\nRA==' True Error Only base64 data is allowed
+b'QUJD====' False b'ABC'
+b'QUJD====' True Error Excess padding not allowed
+b'=QUJD' False b'ABC'
+b'=QUJD' True Error Leading padding not allowed
+b'QUJDR' False Error Invalid base64-encoded string: number of data characters (5) cannot be 1 more than a multiple of 4
+b'QUJDR' True Error Invalid base64-encoded string: number of data characters (5) cannot be 1 more than a multiple of 4
+b'QU=JD' False b'ABC'
+b'QU=JD' True Error Discontinuous padding not allowed
+b'QUJD!!RA==' False b'ABCD'
+b'QUJD!!RA==' True Error Only base64 data is allowed
+b'QUJDRA==QUJD' False Error Incorrect padding
+b'QUJDRA==QUJD' True Error Excess data after padding
+b'Q' False Error Invalid base64-encoded string: number of data characters (1) cannot be 1 more than a multiple of 4
+b'Q' True Error Invalid base64-encoded string: number of data characters (1) cannot be 1 more than a multiple of 4
+b'QUI=' False b'AB'
+b'QUI=' True b'AB'
+b'QUJ=' False b'AB'
+b'QUJ=' True b'AB'
+b'QR==' False b'A'
+b'QR==' True b'A'
+b'\xfb\xff\xbf' b'\x00\x01\x02\xff\xef'
+validate Only base64 data is allowed
+b'ABCD' b'ABCD'
+9000

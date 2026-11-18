@@ -1,0 +1,16 @@
+x2-expect 1
+source 8af66acbd8b1bc0622bf1a890628b8f3e89d3739350edab3b9bf58263e23507e
+exit 0
+exception -
+stdout 233
+4950 1683 4950 1250 0 4950
+4950 1683 4950 1250 0 4950
+4950 1683 4950 1250 0 4950
+(1225, None)
+(4950, None)
+(4950, 'list index out of range')
+1770
+(18000, 210)
+(2211, 'list index out of range')
+12015
+(4950, 'list index out of range')

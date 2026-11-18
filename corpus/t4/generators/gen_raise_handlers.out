@@ -1,0 +1,9 @@
+x2-expect 1
+source e8ba462361294cb68b0b2a84f5c762e25f13766e026ec6e8f938092ccd543105
+exit 0
+exception -
+stdout 555
+5 [1, ('pop from empty list', [5]), ('generator raised StopIteration', 'StopIteration'), "'object' object has no attribute 'value'"]
+60 [840, ('pop from empty list', [60]), ('generator raised StopIteration', 'StopIteration'), "'object' object has no attribute 'value'"]
+300 [22200, ('pop from empty list', [300]), ('generator raised StopIteration', 'StopIteration'), "'object' object has no attribute 'value'"]
+1000 [249000, ('pop from empty list', [1000]), ('generator raised StopIteration', 'StopIteration'), "'object' object has no attribute 'value'"]

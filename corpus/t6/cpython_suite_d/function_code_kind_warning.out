@@ -1,0 +1,7 @@
+x2-expect 1
+source 72ad9ececf3cf056f91d2a1e06941ff2023416980685460a3bd5438d75c330ab
+exit 0
+exception -
+stdout 266
+24 ['Assigning a code object of non-matching type is deprecated (e.g., from a generator to a plain function)'] ['DeprecationWarning'] [23, 24]
+error filter: Assigning a code object of non-matching type is deprecated (e.g., from a generator to a plain function) True

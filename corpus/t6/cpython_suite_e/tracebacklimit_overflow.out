@@ -1,0 +1,13 @@
+x2-expect 1
+source 661139303c0f760b204e7d815662790a227c1565e6af67b4b0464104eb0fa641
+exit 0
+exception -
+stdout 488
+10 ['in <module>', 'in f2', 'in f1'] ZeroDivisionError: division by zero
+1 ['in f1'] ZeroDivisionError: division by zero
+0 [] ZeroDivisionError: division by zero
+-1 [] ZeroDivisionError: division by zero
+107150860718 ['in <module>', 'in f2', 'in f1'] ZeroDivisionError: division by zero
+-10715086071 [] ZeroDivisionError: division by zero
+None ['in <module>', 'in f2', 'in f1'] ZeroDivisionError: division by zero
+'x' ['in <module>', 'in f2', 'in f1'] ZeroDivisionError: division by zero

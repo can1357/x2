@@ -1,0 +1,10 @@
+x2-expect 1
+source db97c1d08e56c0cb52c017759cb3cd16eabcdd4ac50bae62faf9883060d51684
+exit 0
+exception -
+stdout 255
+[(0, (400020000, 200010000)), (1, (400020000, 200010000)), (2, (400020000, 200010000)), (3, (400020000, 200010000))]
+callback raised: user-defined function raised exception
+[('c',), ('b',), ('a',)]
+['SELECT count(*) FROM t']
+progress aborted: interrupted

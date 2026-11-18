@@ -1,0 +1,25 @@
+x2-expect 1
+source a783368dc866ff6429acac5d5d13852896c1e6e06322152e5ce5e9de5d3b5db1
+exit 0
+exception -
+stdout 789
+ready
+2 0 [4, 0]
+True
+Task-1 [['main:11']] []
+Task-2 [['sleep', 'leaf:3']] [('mid', ['TaskGroup._aexit', 'TaskGroup.__aexit__', 'mid:5'])]
+leaf-1 [['sleep', 'leaf:3']] [('mid', ['TaskGroup._aexit', 'TaskGroup.__aexit__', 'mid:5'])]
+mid [['TaskGroup._aexit', 'TaskGroup.__aexit__', 'mid:5']] [('Task-1', ['main:11'])]
+[]
+└── (T) Task-1
+    └──  main
+        └── (T) mid
+            └──  mid
+                └──  TaskGroup.__aexit__
+                    └──  TaskGroup._aexit
+                        ├── (T) leaf-1
+                        │   └──  leaf
+                        │       └──  sleep
+                        └── (T) Task-2
+                            └──  leaf
+                                └──  sleep

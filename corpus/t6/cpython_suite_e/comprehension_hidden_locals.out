@@ -1,0 +1,12 @@
+x2-expect 1
+source da2692724048764c476c18ec3a098c602c5f39096aab0b158534e3f70c143c51
+exit 0
+exception -
+stdout 104
+[{'x': 1}]
+[['x']]
+[{'q': 2}]
+FrameLocalsProxy
+dict True
+[['k']] ['FrameLocalsProxy'] True
+[['v', 'w']]

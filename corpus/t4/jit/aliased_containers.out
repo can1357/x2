@@ -1,0 +1,6 @@
+x2-expect 1
+source d3ef48a6829e4c85dd6ae2d4e95f25db366230446a4689565648d33db8b65499
+exit 0
+exception -
+stdout 71
+121200 ['b', 'c', 'd', 'e', 'e'] {'x': 5, 'y': 4, 'z': 5} [0, 2, 4, 5]

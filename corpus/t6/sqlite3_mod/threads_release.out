@@ -1,0 +1,7 @@
+x2-expect 1
+source fd27741c49a6f8f7ff36005da6b9b55338048e19161ab8120432869b93fc0f8e
+exit 0
+exception -
+stdout 32
+[(1,)]
+interrupted: interrupted

@@ -1,0 +1,59 @@
+x2-expect 1
+source bd78951929bdd7a272deb7679a9f7176f2af321f40e4830a87087a2eb9d55ddb
+exit 0
+exception -
+stdout 3865
+None 1 utf-8 ['alpha\n', 'béta\n', 'gamma\n', '€uro\n', '😀 wide\n', 'last'] ['alp', 'ha\n', 'béta\n', 'gamma\n€', 'uro\n😀 wide\nlast'] ('\r', '\n', '\r\n')
+None 1 utf-1 ['alpha\n', 'béta\n', 'gamma\n', '€uro\n', '😀 wide\n', 'last'] ['alp', 'ha\n', 'béta\n', 'gamma\n€', 'uro\n😀 wide\nlast'] ('\r', '\n', '\r\n')
+None 2 utf-8 6 33
+None 2 utf-1 6 33
+None 3 utf-8 6 33
+None 3 utf-1 6 33
+None 5 utf-8 6 33
+None 5 utf-1 6 33
+None 64 utf-8 ['alpha\n', 'béta\n', 'gamma\n', '€uro\n', '😀 wide\n', 'last'] ['alp', 'ha\n', 'béta\n', 'gamma\n€', 'uro\n😀 wide\nlast'] ('\r', '\n', '\r\n')
+None 64 utf-1 ['alpha\n', 'béta\n', 'gamma\n', '€uro\n', '😀 wide\n', 'last'] ['alp', 'ha\n', 'béta\n', 'gamma\n€', 'uro\n😀 wide\nlast'] ('\r', '\n', '\r\n')
+'' 1 utf-8 ['alpha\n', 'béta\r\n', 'gamma\r', '€uro\n', '😀 wide\r\n', 'last'] ['alp', 'ha\n', 'béta\r\n', 'gamma\r€', 'uro\n😀 wide\r\nlast'] ('\r', '\n', '\r\n')
+'' 1 utf-1 ['alpha\n', 'béta\r\n', 'gamma\r', '€uro\n', '😀 wide\r\n', 'last'] ['alp', 'ha\n', 'béta\r\n', 'gamma\r€', 'uro\n😀 wide\r\nlast'] ('\r', '\n', '\r\n')
+'' 2 utf-8 6 35
+'' 2 utf-1 6 35
+'' 3 utf-8 6 35
+'' 3 utf-1 6 35
+'' 5 utf-8 6 35
+'' 5 utf-1 6 35
+'' 64 utf-8 ['alpha\n', 'béta\r\n', 'gamma\r', '€uro\n', '😀 wide\r\n', 'last'] ['alp', 'ha\n', 'béta\r\n', 'gamma\r€', 'uro\n😀 wide\r\nlast'] ('\r', '\n', '\r\n')
+'' 64 utf-1 ['alpha\n', 'béta\r\n', 'gamma\r', '€uro\n', '😀 wide\r\n', 'last'] ['alp', 'ha\n', 'béta\r\n', 'gamma\r€', 'uro\n😀 wide\r\nlast'] ('\r', '\n', '\r\n')
+'\n' 1 utf-8 ['alpha\n', 'béta\r\n', 'gamma\r€uro\n', '😀 wide\r\n', 'last'] ['alp', 'ha\n', 'béta\r\n', 'gamma\r€', 'uro\n😀 wide\r\nlast'] None
+'\n' 1 utf-1 ['alpha\n', 'béta\r\n', 'gamma\r€uro\n', '😀 wide\r\n', 'last'] ['alp', 'ha\n', 'béta\r\n', 'gamma\r€', 'uro\n😀 wide\r\nlast'] None
+'\n' 2 utf-8 5 35
+'\n' 2 utf-1 5 35
+'\n' 3 utf-8 5 35
+'\n' 3 utf-1 5 35
+'\n' 5 utf-8 5 35
+'\n' 5 utf-1 5 35
+'\n' 64 utf-8 ['alpha\n', 'béta\r\n', 'gamma\r€uro\n', '😀 wide\r\n', 'last'] ['alp', 'ha\n', 'béta\r\n', 'gamma\r€', 'uro\n😀 wide\r\nlast'] None
+'\n' 64 utf-1 ['alpha\n', 'béta\r\n', 'gamma\r€uro\n', '😀 wide\r\n', 'last'] ['alp', 'ha\n', 'béta\r\n', 'gamma\r€', 'uro\n😀 wide\r\nlast'] None
+'\r' 1 utf-8 ['alpha\nbéta\r', '\ngamma\r', '€uro\n😀 wide\r', '\nlast'] ['alp', 'ha\nb', 'éta\r', '\ngamma\r', '€uro\n😀 wide\r\nlast'] None
+'\r' 1 utf-1 ['alpha\nbéta\r', '\ngamma\r', '€uro\n😀 wide\r', '\nlast'] ['alp', 'ha\nb', 'éta\r', '\ngamma\r', '€uro\n😀 wide\r\nlast'] None
+'\r' 2 utf-8 4 35
+'\r' 2 utf-1 4 35
+'\r' 3 utf-8 4 35
+'\r' 3 utf-1 4 35
+'\r' 5 utf-8 4 35
+'\r' 5 utf-1 4 35
+'\r' 64 utf-8 ['alpha\nbéta\r', '\ngamma\r', '€uro\n😀 wide\r', '\nlast'] ['alp', 'ha\nb', 'éta\r', '\ngamma\r', '€uro\n😀 wide\r\nlast'] None
+'\r' 64 utf-1 ['alpha\nbéta\r', '\ngamma\r', '€uro\n😀 wide\r', '\nlast'] ['alp', 'ha\nb', 'éta\r', '\ngamma\r', '€uro\n😀 wide\r\nlast'] None
+'\r\n' 1 utf-8 ['alpha\nbéta\r\n', 'gamma\r€uro\n😀 wide\r\n', 'last'] ['alp', 'ha\nb', 'éta\r\n', 'gamma\r€', 'uro\n😀 wide\r\nlast'] None
+'\r\n' 1 utf-1 ['alpha\nbéta\r\n', 'gamma\r€uro\n😀 wide\r\n', 'last'] ['alp', 'ha\nb', 'éta\r\n', 'gamma\r€', 'uro\n😀 wide\r\nlast'] None
+'\r\n' 2 utf-8 3 35
+'\r\n' 2 utf-1 3 35
+'\r\n' 3 utf-8 3 35
+'\r\n' 3 utf-1 3 35
+'\r\n' 5 utf-8 3 35
+'\r\n' 5 utf-1 3 35
+'\r\n' 64 utf-8 ['alpha\nbéta\r\n', 'gamma\r€uro\n😀 wide\r\n', 'last'] ['alp', 'ha\nb', 'éta\r\n', 'gamma\r€', 'uro\n😀 wide\r\nlast'] None
+'\r\n' 64 utf-1 ['alpha\nbéta\r\n', 'gamma\r€uro\n😀 wide\r\n', 'last'] ['alp', 'ha\nb', 'éta\r\n', 'gamma\r€', 'uro\n😀 wide\r\nlast'] None
+'alpha\n' 'béta\n' True 'gamma' '\n€uro\n😀 wide\nlast'
+10001 'yyy' ''
+4999 'ā' '\n' ''
+['abc\r', 'def', '']

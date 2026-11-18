@@ -1,0 +1,9 @@
+x2-expect 1
+source 0b22f9c6b80803520bd498a89a4a3f9243557012c6c87f9c447b3a55746ba653
+exit 0
+exception -
+stdout 218
+'assert 1 > 2' 1 1 7 12 AssertionError()
+'assert None' 1 1 7 11 AssertionError()
+"assert 1 > 2, 'message'" 1 1 7 12 AssertionError('message')
+"assert (\n    1 > 2), \\\n    'message'" 2 2 4 9 AssertionError('message')

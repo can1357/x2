@@ -1,0 +1,9 @@
+x2-expect 1
+source 6094cdff13b4a3f60a85e12d9a55dc4db61d9f1608f5eaae6ef04186df1f89b1
+exit 0
+exception -
+stdout 58
+[(b'key', b'other')]
+1 [b'key']
+[(0,), (1,)]
+[(2,), (3,)]

@@ -1,0 +1,9 @@
+x2-expect 1
+source bf2066ba3ae68283e4e215dd1a332caa2b208e7705bbf16635e57dfcead1d407
+exit 0
+exception -
+stdout 153
+{a:[119,[],[x,True]],b:{z:119}} 360 <genexpr> one/two
+sequence item 1: expected str instance, int found ['old', 1, 'tail', 'new']
+skip
+at the end closed

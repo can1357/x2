@@ -1,0 +1,13 @@
+x2-expect 1
+source ad3dba0d0e055330e10b3009356db49c4ec57c93feedb7b9d3b172a5df377b8b
+exit 0
+exception -
+stdout 330
+b'needle' 40000 40000 40000 -1 40000 40000 -1
+b'\xffdef' 3 39995 107 91 -1 -1 -1
+b'abc' 0 39992 104 96 -1 -1 -1
+b'' 0 40016 100 100 39996 40013 -1
+b'zzz' -1 -1 -1 -1 -1 -1 -1
+b'\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff' 40006 40006 40006 -1 40006 -1 -1
+b'\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff' -1 -1 -1 -1 -1 -1 -1
+24 20 23

@@ -1,0 +1,14 @@
+x2-expect 1
+source 25ce1341e605ad6fca0dfb80ff55b8db781d283d4f3668c6e104e32db305d49d
+exit 0
+exception -
+stdout 239
+[('base', 0, 2), ('base', 1, 2), ('base', 2, 2)] ('base', 59, 2)
+True True
+instance
+('patched', 5, 6)
+(0, 10, 1) (49, 10, 50)
+('shadow', 3, 4)
+('new', 4, 0, 5)
+('new', 19, 0, 20)
+TypeError <lambda>() got an unexpected keyword argument 'w'

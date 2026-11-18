@@ -1,0 +1,11 @@
+x2-expect 1
+source 7a36d109587111f9606ad718bcea2c99980bc009887c7dd81eb95f7ce3ede07d
+exit 0
+exception -
+stdout 155
+[b'a\n', b'b\n'] [b'one\n', b'two\n', b'\n', b'last'] []
+b'x\n' 2 b'y\n' b''
+StopIteration
+ValueError I/O operation on closed file.
+1000 12
+[b'q\n', b'r']

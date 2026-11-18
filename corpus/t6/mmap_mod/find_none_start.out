@@ -1,0 +1,46 @@
+x2-expect 1
+source f64fe3649e678d17624e7ba642cdafec0028f40d6c1a95979c119c21d157ce68
+exit 0
+exception -
+stdout 1646
+find (b'abc',) 3
+find (b'abc', None) 3
+find (b'abc', None, 5) 3
+find (b'abc', None, 'x') 3
+find (b'abc', None, 1208925819614629174706176) 3
+find (b'abc', None, -3) 3
+find (b'abc', None, 1.5) 3
+find (b'', None, 2) 1
+find (b'abc', 0, None) 0
+find (b'abc', 2, 8) 3
+find (b'abc', 0, -5) 0
+find (b'abc', -5) 12
+find (b'abc', -100, 100) 0
+find (b'abc', True, 5) -1
+find (b'', 20) -1
+find (b'abc', 1208925819614629174706176) OverflowError Python int too large to convert to C ssize_t
+find (b'abc', 0, 1208925819614629174706176) OverflowError Python int too large to convert to C ssize_t
+find (b'a', 0, 'x') TypeError 'str' object cannot be interpreted as an integer
+find (b'a', 1.5) TypeError 'float' object cannot be interpreted as an integer
+find ('a',) TypeError a bytes-like object is required, not 'str'
+rfind (b'abc',) 12
+rfind (b'abc', None) 12
+rfind (b'abc', None, 5) 12
+rfind (b'abc', None, 'x') 12
+rfind (b'abc', None, 1208925819614629174706176) 12
+rfind (b'abc', None, -3) 12
+rfind (b'abc', None, 1.5) 12
+rfind (b'', None, 2) 16
+rfind (b'abc', 0, None) 12
+rfind (b'abc', 2, 8) 3
+rfind (b'abc', 0, -5) 6
+rfind (b'abc', -5) 12
+rfind (b'abc', -100, 100) 12
+rfind (b'abc', True, 5) -1
+rfind (b'', 20) -1
+rfind (b'abc', 1208925819614629174706176) OverflowError Python int too large to convert to C ssize_t
+rfind (b'abc', 0, 1208925819614629174706176) OverflowError Python int too large to convert to C ssize_t
+rfind (b'a', 0, 'x') TypeError 'str' object cannot be interpreted as an integer
+rfind (b'a', 1.5) TypeError 'float' object cannot be interpreted as an integer
+rfind ('a',) TypeError a bytes-like object is required, not 'str'
+16 16 -1 -1

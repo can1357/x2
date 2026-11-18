@@ -1,0 +1,10 @@
+x2-expect 1
+source 5442a120b4903a1d66d6bd4237f1d09cae52b433ebbe6464e1612b987384016d
+exit 0
+exception -
+stdout 438
+5 [40080, (20, 'pop from empty list', True), 'empty separator', (60, 'pop from empty list')]
+60 [74800, (3540, 'pop from empty list', True), 'empty separator', (885, 'pop from empty list')]
+300 [934000, (89700, 'pop from empty list', True), 'empty separator', (4485, 'pop from empty list')]
+1000 [10020000, (999000, 'pop from empty list', True), 'empty separator', (14985, 'pop from empty list')]
+([('tb_pop', 50), ('popper', 10)], True)

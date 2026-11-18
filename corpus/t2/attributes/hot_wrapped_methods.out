@@ -1,0 +1,11 @@
+x2-expect 1
+source 2a2760f1bdadb8c34fa8900d309016b09f6fa017e3027bea5da8a0930671167c
+exit 0
+exception -
+stdout 281
+[(0, ('Child', 1)), (2, ('Base', 8)), (4, ('Base', 9))] (118, ('Base', 66))
+(('instance', 5), ('Child', 6))
+(('reinit', 6), ('Base', 13)) (('reinit', 6), ('Child', 7))
+(('reinit', 7), ('new', 'Child', 7)) (('reinit', 7), ('Base', 14))
+3
+TypeError object of type 'int' has no len()

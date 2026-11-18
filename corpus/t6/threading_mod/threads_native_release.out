@@ -1,0 +1,17 @@
+x2-expect 1
+source a6e1bf1585dc7a4af4c74c59e189ed083012aa861d2aa888b6a7bd0fb5c18a73
+exit 0
+exception -
+stdout 301
+('file', 0, True, True) 4
+('file', 1, True, True) 4
+('file', 1048579, True, True) 4
+('file', 70000, True, True) 4
+('file', 8191, True, True) 4
+('file', 8192, True, True) 4
+('file', 8193, True, True) 4
+('grown', 1148579, True) 4
+pipe 200000
+empty nonblocking None
+partial nonblocking b'abc'
+closed b''

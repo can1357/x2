@@ -1,0 +1,31 @@
+x2-expect 1
+source ae5734c2a84e2911afb1e70c421df25592b22880eda92fc2766d0d1293434329
+exit 0
+exception -
+stdout 931
+0 [3, 3, 3, 3, 3, 3]
+3 [1, 1, 1, 1, 1, 1]
+4 [2, 1, 2, 2, 2, 2]
+5 [2, 2, 2, 2, 2, 2]
+7 [2, 2, 2, 2, 2, 2]
+8 [3, 2, 3, 3, 3, 3]
+9 [3, 3, 3, 3, 3, 3]
+-1 [3, 3, 3, 3, 3, 3]
+None [3, 3, 3, 3, 3, 3]
+BytesIO TypeError integer argument expected, got 'float'
+BytesIO TypeError integer argument expected, got 'str'
+BytesIO TypeError integer argument expected, got 'Index'
+BytesIO [b'ab\n']
+BytesIO OverflowError Python int too large to convert to C ssize_t
+BytesIO I/O operation on closed file.
+[b'ab\n'] 3 [b'cd\n'] []
+StringIO TypeError argument should be integer or None, not 'float'
+StringIO TypeError argument should be integer or None, not 'str'
+StringIO ['ab\n', 'cd\n']
+StringIO ['ab\n']
+StringIO OverflowError cannot fit 'int' into an index-sized integer
+StringIO I/O operation on closed file.
+['ab\n'] 3 ['cd\n'] []
+[b'a\n', b'b\n'] [b'a\n']
+['P\n', 'Q\n'] ['P\n', 'Q\n']
+[b'ab', b'cd', b'ef'] [b'ab', b'cd'] [b'ab', b'cd', b'ef']

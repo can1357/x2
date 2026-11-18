@@ -1,0 +1,25 @@
+x2-expect 1
+source 711ea7bd9dd8970ab097e97755f5d4b25a4be4b5f2b652a1d645802b8d92c4e8
+exit 0
+exception -
+stdout 1583
+Name() !! TypeError ast.Name.__init__ missing 1 required positional argument: 'id'
+BinOp(left) !! TypeError ast.BinOp.__init__ missing 2 required positional arguments: 'op' and 'right'
+FunctionDef() !! TypeError ast.FunctionDef.__init__ missing 2 required positional arguments: 'name' and 'args'
+Name extra !! TypeError ast.Name.__init__ got an unexpected keyword argument 'foo'
+Name twice !! TypeError ast.Name got multiple values for argument 'id'
+AST(1) !! TypeError AST constructor takes at most 0 positional arguments
+operator() -> operator() ['Instantiating abstract AST node class ast.operator is deprecated. This will become an error in Python 3.20']
+Name ctx -> Load() []
+Custom() !! TypeError Custom.__init__ missing 1 required positional argument: 'a'
+Custom(1) -> Custom(a=1) []
+replace missing !! TypeError ast.Name.__init__ missing 1 required positional argument: 'id'
+replace unknown !! TypeError ast.Name.__init__ got an unexpected keyword argument 'unknown'
+replace ok -> Name(id='y') []
+validate comp !! ValueError expression must have Store context but has Load instead
+validate args !! ValueError expression must have Load context but has Store instead
+frozenset item !! TypeError got an invalid type in Constant: type
+pep758 3.13 !! SyntaxError except expressions without parentheses are only supported in Python 3.14 and greater
+pep758 3.14 -> 1 []
+positions {'lineno': -2, 'col_offset': 0} -> code []
+positions {'lineno': 3, 'col_offset': -1, 'end_lineno': 3, 'end_col_offset': 4} !! ValueError AST node column range (-1, 4) for line range (3, 3) is not valid

@@ -1,0 +1,8 @@
+x2-expect 1
+source 8b9921e1394744bdcef374ea48a00e85228da79528f44f36134037f14a2be4fd
+exit 0
+exception -
+stdout 18
+4
+81004.0
+81001.0

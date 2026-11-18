@@ -1,0 +1,11 @@
+x2-expect 1
+source ccba0b227f6167b1a6a12d6da6aff5d4d70aafe6b0173644aefbd6e48784855c
+exit 0
+exception -
+stdout 81
+3051 ['MyTask', 'Task']
+2051 1000
+249500 2051
+2051 100
+2050 3001225 True
+11 90 1
