@@ -323,7 +323,9 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | returns | `RETURN RETURN_NONE` | inlined frame: result rename, frame pop (P14); loop frame: abort |
 | exceptions | `RAISE RERAISE EXC_ENTER EXC_LEAVE EXC_MATCH EXC_GROUP_SPLIT EXC_GROUP_MERGE WITH_ENTER WITH_EXIT ASYNC_WITH_ENTER ASYNC_WITH_EXIT ASSERT_FAIL` | G (a raise unwinds in the interpreter and the following `th.pc` guard exits) |
 | containers | `BUILD_LIST BUILD_TUPLE` | P14 `NEWLIST/NEWTUPLE` + stores (sinkable); P13 G |
-| | `BUILD_SET BUILD_DICT BUILD_STR BUILD_SLICE LIST_APPEND SET_ADD DICT_SET LIST_EXTEND SET_UPDATE DICT_UPDATE DICT_MERGE FORMAT_VALUE BUILD_TEMPLATE BUILD_INTERPOLATION` | G (P14: `LIST_APPEND` helper; `SET_ADD` `set_add`, `DICT_SET` `dict_set` when the key needs no Python, `NE MISSING`) |
+| | `LIST_APPEND` | exact list: inline when there is capacity, `list_append` for growth (see §3.6) |
+| | `SET_ADD` | exact set: guarded first-slot insertion of an immediate int or `set_add` when no Python is needed (see §3.6); else G |
+| | `BUILD_SET BUILD_DICT BUILD_STR BUILD_SLICE DICT_SET LIST_EXTEND SET_UPDATE DICT_UPDATE DICT_MERGE FORMAT_VALUE BUILD_TEMPLATE BUILD_INTERPOLATION` | G (P14: `DICT_SET` `dict_set` when the key needs no Python, `NE MISSING`) |
 | unpacking | `UNPACK UNPACK_EX` | exact tuple/list of the observed length: length guard + `ALOAD`s (P13 for `UNPACK`); of a trace `NEWTUPLE`: length and items forwarded by `opt::mem`, the tuple sinks (§5.6); else G |
 
 **Equality with `None`.** `CMP_EQ`/`CMP_NE` and their fused branches use identity when the
@@ -393,6 +395,31 @@ val  = ALOAD (AREF e (ADD o KI64 words-1)) val
     hashing helper may cache the hash after the load.
   - `dict.entries`/`dict.indices` are interior pointers into a buffer the dict owns. They die
     at every call (the only place a resize can happen) and never appear in snapshots.
+
+**Set probe.** An exact `set` or `frozenset` type guard proves the `[hash, key]`
+bucket layout and that `set.cap` is zero or a power of two. `in`/`not in` can
+guard an unallocated table, an empty bucket (`UNBOUND`), or a bucket holding
+the key by identity. The first index is `hash & (cap - 1)`; the capacity is
+checked before dereferencing `set.entries`. The key is a guarded immediate
+int (hash is its payload, with `-1` remapped to `-2`), or exact str (guard
+the cached `str.hash` against `-1`). Up to four buckets can be recorded:
+before advancing past a bucket, guard the observed hash mismatch or dummy
+and whether the next step is linear or perturbs the index. Longer chains
+and nonidentical keys with a matching hash use the existing lookup. Bucket
+loads are mutable: aliasing stores and calls that can mutate the set
+invalidate them. Interior pointers never appear in snapshots.
+
+**Set mutation.** `SET_ADD` and `set.add` can insert an immediate int only
+into an empty first bucket when `(filled + 1) * 5 < (cap - 1) * 3`.
+`set.remove` and `set.discard` can remove an identical first-bucket key
+when no compaction is due (`cap > 64` or `(filled - used + 1) * 8 <= cap`).
+Method calls also guard the callee identity. All guards precede stores.
+Insertion writes hash and key and increments `filled` and `used`; deletion
+stores hash zero and the dummy (`MISSING`), and decrements `used` without
+changing `filled`. Both increment `mutations` just like the interpreter.
+Neither adds a heap edge or replaces the bucket buffer, so no barrier is
+required. Helpers handle other cases, including growth, compaction, and
+inserting heap keys with the runtime's indexed write barrier.
 
 **List tail operations** (exact lists, with the callee identity guarded for method calls).
 `LIST_APPEND` and `list.append(v)` with spare capacity:
@@ -517,6 +544,11 @@ private; offsets are derived from the `#[repr(C)]` definitions cited and re-chec
 | 52 | `str.length` | 24 | u64 ro | `Str.length` (`Str::LENGTH_OFFSET`): code points; `Immutable` lifetime |
 | 53 | `str.state` | 32 | u32 ro | `Str.state` (`Str::STATE_OFFSET`): bits 0-2 the unit width (1, 2, 4; 0 reads as 1), bit 3 ASCII, bit 4 interned (set later, hence `Version` lifetime; the width bits never change), bit 6 `Str::PREFIX_FLAG` (units in an append buffer, not inline) |
 | 54 | `str.data` | 40 | u8 ro | first payload byte (`Str::DATA_OFFSET`; zero for the empty str); a one-byte read is valid for every str; `FREF` base of indexed unit loads (`ADD` + `XLOAD`) only behind a `str.state & PREFIX_FLAG == 0` guard; `Immutable` lifetime |
+| 59 | `set.used` | 32 | u64 | The number of live keys (`set` and `frozenset`) |
+| 60 | `set.entries` | 16 | ptr | The bucket array, each bucket an `i64` hash followed by its boxed key |
+| 61 | `set.cap` | 24 | u64 | Bucket count, zero or a power of two |
+| 62 | `set.filled` | 40 | u64 | Live keys plus dummies |
+| 63 | `set.mutations` | 48 | u64 | Mutation epoch (checked after reentrant equality) |
 
 Instance inline values: `IREF obj, i` → `obj + 16 + 8*i` (`Instance` is a bare header followed by
 `capacity` values; crates/objects/src/instance.rs:38-80). The `th.*` fields take `REF_TH` as op1.
@@ -1154,8 +1186,9 @@ too many values, keywords); an exact function called positionally is inlined: ca
 guard, trailing defaults as constants under a `func.version` guard, then
 `Recorder::push_frame` (frames, snapshots and returns are the recorder core's). A generator
 function's call runs through `CALLG`. Container bytecodes: `LIST_APPEND` (helper),
-`SET_ADD`/`DICT_SET`/`DEL_ITEM` (helpers + `NE MISSING`), `CMP_IN`/`CMP_NOT_IN` and `BR_CMP`
-membership (an exact set or frozenset: its type guarded, `set_contains`; else `contains`;
+`SET_ADD` (inline or helper, §3.6), `DICT_SET`/`DEL_ITEM` (helpers + `NE MISSING`),
+`CMP_IN`/`CMP_NOT_IN` and `BR_CMP` membership (an exact set or frozenset: its type guarded,
+inline probe or `set_contains`; else `contains`;
 guarded to the outcome), `FORMAT_VALUE` (an exact str as itself, else `format`),
 `BUILD_STR` (left-to-right `str_concat`), str `+` (`str_concat`), `ITER_NEXT_NATIVE` of a leaf
 `enumerate`/`zip` (inlined over list/tuple/small-range sources as in §3.5: every guard first

@@ -376,11 +376,11 @@ fn compare_branch(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             let Some(found) = access::membership_outcome(rec, vx, vy) else {
                 return generic::callg(rec, insn);
             };
-            // Decided before the instruction runs: the helper's result is guarded to the
-            // outcome, which fixes the branch direction (nothing left for `after`).
+            // Decided before the instruction runs: the outcome guard fixes the branch
+            // direction (nothing left for `after`).
             let item = rec.get_val(insn.a)?;
             let container = second(rec, vy.is_heap())?;
-            return access::membership(rec, item, (container, vy), found);
+            return access::membership(rec, (item, vx), (container, vy), found);
         }
         CmpOp::Eq | CmpOp::Ne | CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge
             if {

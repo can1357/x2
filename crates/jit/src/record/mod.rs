@@ -39,6 +39,7 @@ mod format_length;
 mod generic;
 mod iter;
 mod join;
+mod set_probe;
 mod split_count;
 mod unstable;
 

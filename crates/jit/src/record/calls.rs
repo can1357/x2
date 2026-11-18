@@ -310,24 +310,16 @@ fn is_set_add(rt: &Rt, callee: Value, receiver: Value, item: Value, insn: &Insn)
         && set::lookup_fast(rt, receiver, item).is_some()
 }
 
-/// An [`is_set_add`] call: the callee's identity guarded, the `set_add` helper on the receiver
-/// (which checks its exact type and an item it adds without Python, else gives `MISSING` with
-/// nothing changed) and the `MISSING` guard, `None` to A.
+/// An [`is_set_add`] call: the callee's identity guarded, the mutation recorded, `None` to A.
 fn set_add(rec: &mut Recorder, insn: &Insn, callee_slot: usize, callee: Value) -> RecResult<()> {
     let callee_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, callee_ref, callee)?;
-    let target = value_ref(rec, insn.b)?;
-    let item = value_ref(rec, insn.b + 1)?;
-    let done = helpers::call(rec, helpers::SET_ADD, &[target, item])?;
-    let missing = kval(rec, Value::MISSING)?;
-    rec.guard(IrOp::NE, done, missing)?;
+    super::set_probe::add(rec, insn.b, insn.b + 1)?;
     rec.set(insn.a, IrRef::NONE);
     Ok(())
 }
 
-/// A [`set_removal`] call: the callee's identity guarded, the `set_remove` helper on the
-/// receiver (its exact type checked by the helper) and an `UNBOUND` guard (a probe that
-/// needs Python, or `remove`'s absent key, exits before anything changed), `None` to A.
+/// A [`set_removal`] call: the callee's identity guarded, the mutation recorded, `None` to A.
 fn set_remove(
     rec: &mut Recorder,
     insn: &Insn,
@@ -337,12 +329,7 @@ fn set_remove(
 ) -> RecResult<()> {
     let callee_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, callee_ref, callee)?;
-    let target = value_ref(rec, insn.b)?;
-    let key = value_ref(rec, insn.b + 1)?;
-    let flag = ki64(rec, i64::from(missing_ok))?;
-    let done = helpers::call(rec, helpers::SET_REMOVE, &[target, key, flag])?;
-    let unbound = kval(rec, Value::UNBOUND)?;
-    rec.guard(IrOp::NE, done, unbound)?;
+    super::set_probe::remove(rec, insn.b, insn.b + 1, missing_ok)?;
     rec.set(insn.a, IrRef::NONE);
     Ok(())
 }

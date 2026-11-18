@@ -16,6 +16,7 @@ use crate::{
 mod methods;
 
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct Entry {
     hash: i64,
     key: Value,
@@ -80,6 +81,31 @@ unsafe impl HeapObject for FrozenSet {
     }
 }
 
+impl Set {
+    /// Byte offset of the bucket array pointer, for JIT field loads.
+    pub const ENTRIES_OFFSET: usize = core::mem::offset_of!(Self, table.entries);
+    /// Byte offset of the bucket capacity (zero or a power of two).
+    pub const CAP_OFFSET: usize = core::mem::offset_of!(Self, table.cap);
+    /// Byte offset of the element count (`len(set)`), for JIT field loads.
+    pub const USED_OFFSET: usize = core::mem::offset_of!(Self, table.used);
+    /// Byte offset of the occupied bucket count, including dummies.
+    pub const FILLED_OFFSET: usize = core::mem::offset_of!(Self, table.filled);
+    /// Byte offset of the mutation counter used by reentrant lookups.
+    pub const MUTATIONS_OFFSET: usize = core::mem::offset_of!(Self, table.mutations);
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(Set, table) == core::mem::offset_of!(FrozenSet, table));
+    assert!(size_of::<Entry>() == 16);
+    assert!(core::mem::offset_of!(Entry, hash) == 0);
+    assert!(core::mem::offset_of!(Entry, key) == 8);
+};
+
+impl FrozenSet {
+    /// Byte offset of the element count (`len(frozenset)`), for JIT field loads.
+    pub const USED_OFFSET: usize = core::mem::offset_of!(Self, table.used);
+}
+
 #[derive(Clone, Copy)]
 enum SetRef {
     Mutable(Gc<Set>),
@@ -134,6 +160,13 @@ impl SetRef {
     }
 }
 
+/// Additional adjacent buckets per linear run when the run fits before the end of the table.
+pub const PROBE_LINEAR: usize = 9;
+/// Shift of the remaining hash bits before each non-linear step.
+pub const PROBE_SHIFT: usize = 5;
+/// Multiplier of the preceding run's base bucket in a non-linear step.
+pub const PROBE_MULTIPLIER: usize = 5;
+
 struct Probe {
     slot: usize,
     base: usize,
@@ -151,7 +184,11 @@ impl Probe {
             base: slot,
             perturb: hash as usize,
             mask,
-            linear: if slot + 9 <= mask { 9 } else { 0 },
+            linear: if slot + PROBE_LINEAR <= mask {
+                PROBE_LINEAR
+            } else {
+                0
+            },
         }
     }
 
@@ -161,16 +198,20 @@ impl Probe {
             self.linear -= 1;
             return;
         }
-        self.perturb >>= 5;
+        self.perturb >>= PROBE_SHIFT;
         // The perturb recurrence uses the start of the preceding linear run, not its last bucket.
         self.slot = self
             .base
-            .wrapping_mul(5)
+            .wrapping_mul(PROBE_MULTIPLIER)
             .wrapping_add(1)
             .wrapping_add(self.perturb)
             & self.mask;
         self.base = self.slot;
-        self.linear = if self.slot + 9 <= self.mask { 9 } else { 0 };
+        self.linear = if self.slot + PROBE_LINEAR <= self.mask {
+            PROBE_LINEAR
+        } else {
+            0
+        };
     }
 }
 
@@ -289,7 +330,13 @@ const unsafe fn place(entries: *mut Entry, cap: usize, entry: Entry) {
 }
 
 /// The largest table [`compact`] rebuilds in place, through a stack copy of its entries.
-const COMPACT_MAX: usize = 64;
+pub const COMPACT_MAX: usize = 64;
+/// Rebuild small tables when the number of dummies times this factor exceeds capacity.
+pub const COMPACT_FACTOR: usize = 8;
+/// Grow after an insertion into an empty slot if `filled * FILLED_FACTOR >= (cap - 1) * CAP_FACTOR`.
+pub const FILLED_FACTOR: usize = 5;
+/// The capacity's factor in the growth test.
+pub const CAP_FACTOR: usize = 3;
 
 /// Rebuilds a small table in place once deleted slots exceed an eighth of it. Add/remove
 /// churn (backtracking search) otherwise leaves dummies that every miss walks past until
@@ -397,7 +444,7 @@ fn insert_located(
     store(rt, set, index, Entry { hash, key });
     table.used.set(table.used.get() + 1);
     table.mutations.set(table.mutations.get().wrapping_add(1));
-    if was_empty && table.filled.get() * 5 >= (table.cap.get() - 1) * 3 {
+    if was_empty && table.filled.get() * FILLED_FACTOR >= (table.cap.get() - 1) * CAP_FACTOR {
         // Insertion precedes rebuilding, and dummy reuse does not trigger a rebuild.
         // Both details affect the bucket positions an already-live iterator visits.
         let factor = if table.used.get() > 50_000 { 2 } else { 4 };
@@ -749,6 +796,99 @@ pub fn probe_first(rt: &Rt, container: Value, key: Value) -> Option<bool> {
     let stored = entry.key;
     (stored == key || (stored.is_int_or_bool() && key.is_int_or_bool() && stored.int_eq(key)))
         .then_some(true)
+}
+
+/// The layout seen by the trace recorder when an immediate int or cached string probes a set.
+pub struct FirstProbe {
+    /// The allocated bucket count, a power of two.
+    pub cap: usize,
+    /// An insertion at this empty bucket would not grow the table.
+    pub can_insert: bool,
+    /// Removal of this identical key would not compact the table.
+    pub can_remove: bool,
+}
+
+/// The mutation paths available at an exact set's first bucket without growth or compaction.
+/// The caller checks the receiver's exact type. No pointer into the table escapes.
+pub fn first_probe_layout(container: Value, key: Value) -> Option<FirstProbe> {
+    if !key.is_int() && !key.is_str() {
+        return None;
+    }
+    let hash = dict::first_probe_hash(key)?;
+    let set = Gc::<Set>::downcast(container)?;
+    let table = &set.table;
+    let cap = table.cap.get();
+    if cap == 0 {
+        return None;
+    }
+    let stored = table.entry(Probe::new(hash, cap).slot).key;
+    let filled = table.filled.get();
+    let used = table.used.get();
+    Some(FirstProbe {
+        cap,
+        can_insert: stored.is_unbound() && (filled + 1) * FILLED_FACTOR < (cap - 1) * CAP_FACTOR,
+        can_remove: stored == key
+            && (cap > COMPACT_MAX || (filled - used + 1) * COMPACT_FACTOR <= cap),
+    })
+}
+
+/// Maximum number of buckets emitted by a trace lookup. A linear run can never be
+/// exhausted within this prefix.
+const JIT_PROBES: usize = 4;
+const _: () = assert!(JIT_PROBES <= PROBE_LINEAR);
+
+/// A chained probe that did not decide membership and can be skipped without equality.
+#[derive(Clone, Copy)]
+pub struct ProbeAdvance {
+    /// Check the dummy marker rather than looking for a different hash.
+    pub dummy: bool,
+    /// The next slot is adjacent; otherwise take a perturb step.
+    pub linear: bool,
+}
+
+/// A prefix of the probe sequence that proves membership/absence without Python equality.
+pub enum MembershipProbe {
+    /// No bucket array has been allocated.
+    Empty,
+    /// Skip these buckets in order, then test the decisive bucket.
+    Buckets([Option<ProbeAdvance>; JIT_PROBES - 1]),
+}
+
+/// The exact set's or frozenset's observed probe prefix for an immediate int or a
+/// cached exact str.
+///
+/// The caller guards the container type and `found` is the interpreter
+/// outcome. A live same-hash key with different bits must use the equality path.
+pub fn membership_probe(container: Value, key: Value, found: bool) -> Option<MembershipProbe> {
+    if !key.is_int() && !key.is_str() {
+        return None;
+    }
+    let hash = dict::first_probe_hash(key)?;
+    let set = SetRef::downcast(container)?;
+    let table = set.table();
+    let cap = table.cap.get();
+    if cap == 0 {
+        return (!found).then_some(MembershipProbe::Empty);
+    }
+    let mut probe = Probe::new(hash, cap);
+    let mut steps = [None; JIT_PROBES - 1];
+    for i in 0..JIT_PROBES {
+        let entry = table.entry(probe.slot);
+        if entry.key.is_unbound() || entry.key == key {
+            return ((entry.key == key) == found).then_some(MembershipProbe::Buckets(steps));
+        }
+        let step = steps.get_mut(i)?;
+        let same_hash = entry.hash == hash;
+        if same_hash && !entry.key.is_missing() {
+            return None;
+        }
+        *step = Some(ProbeAdvance {
+            dummy: same_hash,
+            linear: probe.linear != 0,
+        });
+        probe.advance();
+    }
+    None
 }
 
 /// `key in container` for an exact `set` or `frozenset`, without allocating or running Python.

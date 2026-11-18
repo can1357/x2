@@ -226,6 +226,27 @@ def membership(n):
         i = i + 1
     return t
 
+def membership_str(n):
+    key = "cached string key"
+    s = {key}
+    t = 0
+    i = 0
+    while i < n:
+        if key in s:
+            t = t + 1
+        i = i + 1
+    return t
+
+def membership_equal_float(n):
+    s = {1.0}
+    t = 0
+    i = 0
+    while i < n:
+        if 1 in s:
+            t = t + 1
+        i = i + 1
+    return t
+
 def formatted_length_row(n):
     t = 0
     for i in range(n):
@@ -1548,9 +1569,26 @@ fn inlined_calls_and_container_operations_record_without_fallback() {
     assert_lowered("adds", &traces, &["call:19"]);
     let traces = fixture.traces("deletes", 100, int(0));
     assert_lowered("deletes", &traces, &["call:8", "call:20"]);
-    let traces = fixture.traces("membership", 100, int(75));
     let probe = format!("call:{}", jit::helpers::SET_CONTAINS.0);
-    assert_lowered("membership", &traces, &["hdr.type", &probe]);
+    for (name, hits, hash_op) in [
+        ("membership", 75, "CONV"),
+        ("membership_str", 100, "str.hash"),
+    ] {
+        let traces = fixture.traces(name, 100, int(hits));
+        assert!(
+            traces.iter().any(|text| {
+                ["hdr.type", "set.cap", "set.entries", "ALOAD", hash_op]
+                    .iter()
+                    .all(|op| text.contains(op))
+                    && !text.contains(&probe)
+                    && !text.contains("CALLG")
+            }),
+            "{name}: expected an inline set probe without a helper:\n{}",
+            traces.join("\n")
+        );
+    }
+    let traces = fixture.traces("membership_equal_float", 100, int(100));
+    assert_lowered("membership_equal_float", &traces, &["hdr.type", &probe]);
     let traces = fixture.traces("formatted", 100, int(390));
     assert_lowered("formatted", &traces, &["call:78", "VSTR"]);
     let traces = fixture.traces("enumerated", 100, int(4950));

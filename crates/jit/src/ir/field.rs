@@ -229,6 +229,16 @@ fields! {
     57 ByteArrayLen "bytearray.len" 16 U64 false,
     /// Base of the current live window.
     58 ByteArrayData "bytearray.data" 40 Ptr false,
+    /// The element count of a `set` or `frozenset` (`len()`).
+    59 SetUsed "set.used" 32 U64 false,
+    /// A set's `[hash, key]` bucket array.
+    60 SetEntries "set.entries" 16 Ptr false,
+    /// The size of the array (zero or a power of two).
+    61 SetCap "set.cap" 24 U64 false,
+    /// Occupied buckets, live keys and dummies alike.
+    62 SetFilled "set.filled" 40 U64 false,
+    /// Bumped by every modification; a reentrant lookup restarts when it moves.
+    63 SetMutations "set.mutations" 48 U64 false,
 }
 
 const _: () = {
@@ -238,6 +248,12 @@ const _: () = {
     assert!(Field::BytesData.offset() as usize == Bytes::DATA_OFFSET);
     assert!(Field::ByteArrayLen.offset() as usize == ByteArray::LEN_OFFSET);
     assert!(Field::ByteArrayData.offset() as usize == ByteArray::DATA_OFFSET);
+    assert!(Field::SetUsed.offset() as usize == objects::set::Set::USED_OFFSET);
+    assert!(Field::SetUsed.offset() as usize == objects::set::FrozenSet::USED_OFFSET);
+    assert!(Field::SetEntries.offset() as usize == objects::set::Set::ENTRIES_OFFSET);
+    assert!(Field::SetCap.offset() as usize == objects::set::Set::CAP_OFFSET);
+    assert!(Field::SetFilled.offset() as usize == objects::set::Set::FILLED_OFFSET);
+    assert!(Field::SetMutations.offset() as usize == objects::set::Set::MUTATIONS_OFFSET);
 };
 
 impl Field {

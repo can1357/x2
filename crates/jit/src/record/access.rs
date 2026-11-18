@@ -1947,22 +1947,15 @@ fn set_list_len(rec: &mut Recorder, items: IrRef, length: IrRef) -> RecResult<()
     Ok(())
 }
 
-/// `SET_ADD A, D`: the `set_add` helper on the exact set in A when the item needs no Python
-/// to hash and compare; else `CALLG`.
+/// `SET_ADD A, D`: a guarded insertion or the `set_add` helper on the exact set in A
+/// when the item needs no Python to hash and compare; else `CALLG`.
 pub(super) fn set_add(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let (target, item) = (rec.value(insn.a), rec.value(insn.d as usize));
     let rt = runtime(rec);
     if !rt.is_exact(target, BuiltinType::Set) || set::lookup_fast(rt, target, item).is_none() {
         return generic::callg(rec, insn);
     }
-    let Some(receiver) = heap_ref(rec, insn.a)? else {
-        return generic::callg(rec, insn);
-    };
-    guard_type_is(rec, receiver, rt.ty(BuiltinType::Set))?;
-    let item = value_ref(rec, insn.d as usize)?;
-    let result = helpers::call(rec, helpers::SET_ADD, &[receiver, item])?;
-    let missing = kval(rec, Value::MISSING)?;
-    rec.guard(IrOp::NE, result, missing)
+    super::set_probe::add(rec, insn.a, insn.d as usize)
 }
 
 /// `DICT_SET A, B, C` (a dict display or comprehension): R[C] stored under R[B] in the exact
@@ -2007,12 +2000,11 @@ pub(super) fn membership_outcome(rec: &Recorder, item: Value, container: Value) 
 }
 
 /// Emits `item in container` guarded to the recorded outcome `found` (a `MISSING` result,
-/// decided by Python, fails the guard too): `container` (its ref and recorded value) an exact
-/// set or frozenset held as a heap ref goes to the `set_contains` probe behind its type
-/// guard, anything else to the `contains` helper.
+/// decided by Python, fails the guard too). Exact sets and frozensets use a guarded inline
+/// probe when it decides membership, else `set_contains`; other containers use `contains`.
 pub(super) fn membership(
     rec: &mut Recorder,
-    item: IrRef,
+    (item, key): (IrRef, Value),
     (container, value): (IrRef, Value),
     found: bool,
 ) -> RecResult<()> {
@@ -2021,17 +2013,21 @@ pub(super) fn membership(
         .into_iter()
         .find(|&ty| rt.is_exact(value, ty))
         .map(|ty| rt.ty(ty));
-    let item = rec.boxed(item)?;
     let result = match set_type {
         Some(ty) if rec.ir().ty(container).is_heap() => {
             if !container.is_const() {
                 guard_type_is(rec, container, ty)?;
             }
+            if super::set_probe::membership(rec, container, value, item, key, found)? {
+                return Ok(());
+            }
             let container = rec.boxed(container)?;
+            let item = rec.boxed(item)?;
             helpers::call(rec, helpers::SET_CONTAINS, &[container, item])?
         }
         _ => {
             let container = rec.boxed(container)?;
+            let item = rec.boxed(item)?;
             helpers::call(rec, helpers::CONTAINS, &[item, container])?
         }
     };
@@ -2046,12 +2042,12 @@ pub(super) fn contains(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some(found) = membership_outcome(rec, item, container) else {
         return generic::callg(rec, insn);
     };
-    let item = value_ref(rec, insn.b)?;
+    let item_ref = value_ref(rec, insn.b)?;
     let container_ref = match heap_ref(rec, insn.c)? {
         Some(typed) => typed,
         None => value_ref(rec, insn.c)?,
     };
-    membership(rec, item, (container_ref, container), found)?;
+    membership(rec, (item_ref, item), (container_ref, container), found)?;
     let negate = insn.op == Op::CMP_NOT_IN;
     rec.set(insn.a, IrBuf::kbool(found != negate));
     Ok(())
