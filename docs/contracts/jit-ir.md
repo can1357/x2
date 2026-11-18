@@ -129,9 +129,10 @@ and memory rule that reads `int` operands stays sound without change.
      immediate range).
    - **Recorder rule (VmCallFast lowering, VmDunder slot map):** an int operation whose result
      at record time leaves the immediate range but fits 64 bits is recorded on `i64`: the
-     operands are widened and the result stays `i64` in the slot map. Each later operation with
-     a wide operand stays wide. A consumer that needs an immediate gets `CONV i64.int`, which
-     guards that the value has narrowed (chaos's `% 4294967296`). A wide value stored into
+     operands are widened. Later operations with wide operands stay wide unless the result is
+     bounded by an immediate divisor (`%`) or a nonnegative immediate mask (`&`). These results
+     and consumers that need an immediate use `CONV i64.int`, which guards the immediate range.
+     A wide value stored into
      `Value` memory or passed as a `val` argument is boxed by the helper `box_wide(th, i64) ->
      val`. That helper is `ALLOC` (`CALLA`) and returns an immediate int, or a new big int
      outside the immediate range. Never use `BOX`, which does not take `i64`.

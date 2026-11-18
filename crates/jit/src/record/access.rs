@@ -2700,8 +2700,8 @@ pub(super) fn int_binary(rec: &mut Recorder, insn: &Insn, x: IrRef, y: IrRef) ->
 /// `A = B op C` (`insn` an int arithmetic opcode) on wide ints (jit-ir.md §2.1): when the
 /// result the interpreter produced (`result`) fits 64 bits, the operands are `int` or `i64`
 /// refs, and the operator has an `i64` form, the operands are widened (`CONV int.i64`) and
-/// the operation emitted on `i64` with its 64-bit guards; the `i64` result, which the slot
-/// map keeps. `Ok(None)` otherwise (the caller takes the boxed path, [`int_binary`]).
+/// the operation emitted on `i64` with its 64-bit guards. Results stay wide unless the
+/// operands guarantee an immediate result. `Ok(None)` selects the boxed path ([`int_binary`]).
 pub(super) fn wide_binary(
     rec: &mut Recorder,
     insn: &Insn,
@@ -2735,7 +2735,24 @@ pub(super) fn wide_binary(
     }
     let x = widen(rec, x)?;
     let y = widen(rec, y)?;
-    rec.emit(ir.0, ir.1, x.0, y.0).map(Some)
+    let mut small_mask = |r| {
+        rec.ir()
+            .const_raw(r)
+            .is_some_and(|bits| bits <= Value::INT_MAX.cast_unsigned())
+    };
+    let immediate = match ir.0 {
+        // The remainder has the divisor's sign and a strictly smaller magnitude.
+        IrOp::MOD => ty == IrType::INT,
+        IrOp::BAND => small_mask(x) || small_mask(y),
+        _ => false,
+    };
+    let r = rec.emit(ir.0, ir.1, x.0, y.0)?;
+    // Publish the bounded result as an INT so the back edge can feed an INT SLOAD.
+    if immediate {
+        narrow(rec, r).map(Some)
+    } else {
+        Ok(Some(r))
+    }
 }
 
 /// `r` (an `int` or `i64` ref) as an `i64`: itself, or `CONV int.i64`.
