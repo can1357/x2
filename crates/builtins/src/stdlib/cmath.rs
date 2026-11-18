@@ -569,6 +569,15 @@ fn c_tanh(z: C) -> (C, Errno) {
     (r, Errno::Clear)
 }
 
+/// A numerator of `_Py_c_quot`, `a * b + c` with `c` the term outside the product. When both
+/// `c` and the product are NaN the result is `c`'s NaN, sign included, as on both oracles: arm64
+/// fuses the expression and FMA propagates the addend's NaN first, and on x86-64 clang
+/// vectorises the two numerators as `addpd` with the addends as the first operand.
+#[inline]
+fn numerator(a: f64, b: f64, c: f64) -> f64 {
+    if c.is_nan() { c } else { fused(a, b, c) }
+}
+
 /// `_Py_c_quot`, with its `EDOM` on division by zero.
 fn c_quot(a: C, b: C) -> (C, Errno) {
     let abs_breal = b.re.abs();
@@ -582,16 +591,16 @@ fn c_quot(a: C, b: C) -> (C, Errno) {
             let ratio = b.im / b.re;
             let denom = fused(b.im, ratio, b.re);
             c(
-                fused(a.im, ratio, a.re) / denom,
-                fused(-a.re, ratio, a.im) / denom,
+                numerator(a.im, ratio, a.re) / denom,
+                numerator(-a.re, ratio, a.im) / denom,
             )
         }
     } else if abs_bimag >= abs_breal {
         let ratio = b.re / b.im;
         let denom = fused(b.re, ratio, b.im);
         c(
-            fused(a.re, ratio, a.im) / denom,
-            fused(a.im, ratio, -a.re) / denom,
+            numerator(a.re, ratio, a.im) / denom,
+            numerator(a.im, ratio, -a.re) / denom,
         )
     } else {
         c(N, N)
@@ -705,9 +714,45 @@ fn log_fn(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     complex_result(rt, (r, errno))
 }
 
+/// The calling thread's `errno` slot.
+#[cfg(target_vendor = "apple")]
+fn errno_location() -> *mut libc::c_int {
+    // SAFETY: `__error` has no preconditions.
+    unsafe { libc::__error() }
+}
+
+/// The calling thread's `errno` slot.
+#[cfg(not(target_vendor = "apple"))]
+fn errno_location() -> *mut libc::c_int {
+    // SAFETY: `__errno_location` has no preconditions.
+    unsafe { libc::__errno_location() }
+}
+
 fn phase_fn(rt: &mut Rt, _: Value, z: Value) -> PyResult<Value> {
     let z = argument(rt, z)?;
-    Ok(Value::from_f64(atan2(z.im, z.re)))
+    // CPython clears `errno` around `atan2` and raises whatever the C library left there:
+    // glibc reports an angle that underflows as `ERANGE`, Apple's libm never sets it.
+    let errno = errno_location();
+    // SAFETY: the calling thread's own `errno`, written and read on this thread only.
+    unsafe { errno.write(0) };
+    let phi = atan2(z.im, z.re);
+    // SAFETY: as above.
+    match unsafe { errno.read() } {
+        0 => Ok(Value::from_f64(phi)),
+        libc::EDOM => Err(math_error(rt, Errno::Domain)),
+        libc::ERANGE => Err(math_error(rt, Errno::Range)),
+        // `math_error`'s fallback: `PyErr_SetFromErrno(PyExc_ValueError)`.
+        other => {
+            // SAFETY: `strerror` accepts every integer and returns a C string.
+            let text = unsafe { core::ffi::CStr::from_ptr(libc::strerror(other)) }
+                .to_string_lossy()
+                .into_owned();
+            let text = string::from_str(rt, &text)?;
+            let number = Value::int(i64::from(other)).expect("an errno is a small int");
+            let args = tuple::from_slice(rt, &[number, text])?;
+            Err(rt.raise(Exc::ValueError, objects::ErrArg::Args(args)))
+        }
+    }
 }
 
 fn polar_fn(rt: &mut Rt, _: Value, z: Value) -> PyResult<Value> {
