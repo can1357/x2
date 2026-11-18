@@ -87,7 +87,7 @@ WEIGHTS = {
     "typeswitch": 3, "globals": 2, "arith": 2, "nested": 2, "cont": 2, "fstr": 2, "delete": 2,
     "calls": 1.5, "closure": 1, "rec": 1.5, "builtins": 1, "walrus": 1, "match": 1,
     "bound": 3, "with": 1.5, "attrs": 1.5, "sink": 3, "calleeloop": 3,
-    "genrec": 4, "async": 3, "widesum": 5, "threads": 2, "defer": 5, "warn": 2, "visitor": 3,
+    "genrec": 4, "async": 3, "widesum": 5, "widerot": 4, "threads": 2, "defer": 5, "warn": 2, "visitor": 3,
     "astwalk": 4, "deeprec": 3, "agen": 4, "genexpr": 4, "fpow": 3, "alias": 4, "initmut": 4, "reimport": 2, "excuse": 5, "gencall": 8, "iteralias": 8, "stditer": 6, "ctxvar": 6, "ideq": 8,
 }
 
@@ -1102,6 +1102,28 @@ class Gen:
             lines += e
         lines += ["    return t, lo, hi, sum(data) % (2**61 - 1), len(data)", f"_cp('{tag}', ws{u}({n}))",
                   f"_cp('{tag}b', sum([{step.replace('i', '3')}] * {n}) + sum(range({n})) * 2**45)"]
+        return lines
+
+    def s_widerot(self) -> list[str]:
+        """Many ints carried around a loop into each other while their sums cross 2**46 and 2**63:
+        more values live at the links between the int, wide and big-int traces than registers."""
+        u = self.u()
+        k = self.ri(3, 34)
+        v = [f"q{j}" for j in range(k)]
+        # The sums about double every k iterations: enough of them to cross both edges.
+        n = k * self.ri(18, 40)
+        start = self.pick(("1", "2**30", "2**44", "2**45 + 3", "-(2**44)", "2**61", "-(2**62)"))
+        new = self.pick((f"{v[0]} + {v[1]}", f"{v[0]} + {v[-1]}", f"{v[0]} + {v[k // 2]} + 1",
+                         f"{v[1]} - {v[0]} * 2", f"{v[0]} + {v[1]} + {v[-1]}", f"{v[0]} + i"))
+        lines = [f"def wr{u}(n):", f"    {' = '.join(v)} = {start}", "    for i in range(n):",
+                 f"        {', '.join(v)} = {', '.join(v[1:])}, {new}"]
+        extra = [["        if i % 97 == 96:", f"            {v[0]} = -{v[0]}"],
+                 [f"        if {v[-1]} > 2**63:", f"            {v[k // 2]} -= 1"],
+                 [f"        {v[self.ri(0, k - 1)]} ^= i"],
+                 [f"        if {v[0]} < -(2**46):", "            continue"]]
+        for e in self.r.sample(extra, self.ri(0, 2)):
+            lines += e
+        lines += [f"    return [{', '.join(v)}]", f"_cp('wr{u}', wr{u}({n}))"]
         return lines
 
     def s_threads(self) -> list[str]:

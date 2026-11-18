@@ -1,0 +1,25 @@
+x2-expect 1
+source 7e1faf3d077cf90885ae7155d1dade378730af48e2fee78a02bcaaf885ce3108
+exit 0
+exception -
+stdout 745
+rotate14 100 ['int'] 2496 8 9
+rotate14 700 ['int'] 918580 52 53
+rotate14 860 ['int'] 918756 64 65
+rotate14 900 ['int'] 344149 67 68
+rotate14 1500 ['int'] 774694 111 112
+rotate14 3000 ['int'] 714411 222 223
+rotate30 500 ['int'] 826226 17 18
+rotate30 1500 ['int'] 277277 51 52
+rotate30 1900 ['int'] 714211 64 65
+rotate30 2000 ['int'] 628711 68 69
+rotate30 2300 ['int'] 703771 78 79
+rotate30 3000 ['int'] 444250 102 103
+rotate30_down 300 ['int'] 421803 79 75
+rotate30_down 900 ['int'] 707195 151 148
+rotate30_down 1200 ['int'] 463239 188 184
+rotate30_down 2000 ['int'] 339792 285 281
+rotate20_mixed 100 ['int'] 514118 26 31
+rotate20_mixed 300 ['int'] 835113 81 86
+rotate20_mixed 500 ['int'] 253923 135 141
+rotate20_mixed 800 ['int'] 326133 218 223

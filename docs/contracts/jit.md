@@ -470,7 +470,10 @@ constant beyond the immediates gets no block. A seeded step-C head's unsink call
 the wide generator image slots (an immediate, or a big int written into the image above its
 top, which the head raises next with nothing allocating in between); the head writes the other
 slots. A `Stop` link stores a wide int of its last snapshot as an immediate after the same range
-check and leaves through that snapshot otherwise (`store_link_value`/`store_link_slot`); so do
+check and leaves through that snapshot otherwise (`store_link_values`/`store_link_slots`). Every
+range check of a link runs before its first store: the stores reload spilled values into
+registers whose value is already in its slot, so an exit taken between two stores would read
+another value's word from the register the snapshot names. So do
 call and up-recursion links (their stores come before the frames and `th.depth` are committed;
 arm64 then commits the depth after the stores) and return links (their stores come after BASE
 and the depth moved down, where their room check's exit already leaves). A generator call link

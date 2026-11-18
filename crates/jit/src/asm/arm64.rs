@@ -572,11 +572,8 @@ impl Backend for Arm64<'_> {
             let th_base = Addr::Scaled(TH, i64::from(Field::ThBase.offset()));
             cx.be.emit(enc::ldst(IntMem::LdrX, BASE, th_base))?;
         }
-        let exit = cx.be.stub_addr(snapno);
-        for (slot, value) in cx.snapshot_stores(snapno)? {
-            store_link_slot(cx, slot, value, exit)?;
-        }
-        Ok(())
+        let values = cx.snapshot_stores(snapno)?;
+        store_link_slots(cx, &values, snapno)
     }
 
     fn tail_uprec(cx: &mut Asm<'_, Self>, snapno: u32, link: UpRecLink) -> Result<(), AsmError> {
@@ -2436,12 +2433,10 @@ fn downrec(cx: &mut Cx<'_, '_>, snapno: u32, link: DownRecLink) -> Result<(), As
         link_note_top(cx, top)?;
     }
     // The values (caller-relative): a wide int beyond the immediates leaves through the
-    // snapshot (`store_link_slot`), whose exit restores against the caller's base as the
+    // snapshot (`store_link_slots`), whose exit restores against the caller's base as the
     // room check's does.
-    let exit = cx.be.stub_addr(snapno);
-    for (slot, value) in cx.snapshot_stores(snapno)? {
-        store_link_slot(cx, slot, value, exit)?;
-    }
+    let values = cx.snapshot_stores(snapno)?;
+    store_link_slots(cx, &values, snapno)?;
     // Room for the caller's trace from the caller's base.
     if let Some(extent) = link.unchecked_extent() {
         let stack_end = Addr::Scaled(TH, i64::from(Field::ThStackEnd.offset()));
@@ -2506,7 +2501,7 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
     frame_headers(&mut cx.be.e, &frames, cx.input.code_addr)?;
     let limit = Addr::Scaled(TH, i64::from(Field::ThRecursionLimit.offset()));
     let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
-    // A wide int beyond the immediates leaves through the snapshot (`store_link_slot`), so
+    // A wide int beyond the immediates leaves through the snapshot (`store_link_slots`), so
     // with one among the values the frames' depth is committed after the stores (reloaded),
     // not from the room check's sum before them.
     let wide = values
@@ -2518,10 +2513,7 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
             .emit(enc::add_imm_any(AddSub::Add, Width::W, TMP, TMP, depth))?;
         cx.be.emit(enc::ldst(IntMem::LdrW, TMP, th_depth))?;
     }
-    let exit = cx.be.stub_addr(snapno);
-    for (slot, value) in values {
-        store_link_slot(cx, slot, value, exit)?;
-    }
+    store_link_slots(cx, &values, snapno)?;
     // Room for another pass from the new frame: the stack and the recursion depth.
     if !link.check && wide {
         return Ok(());
@@ -2600,30 +2592,68 @@ fn store_slot(cx: &mut Cx<'_, '_>, slot: u32, r: IrRef) -> Result<(), AsmError> 
     box_into(cx, TMP, r)
 }
 
-/// [`store_slot`] for a link's last snapshot (emitted backwards): a wide (`i64`) value in the
-/// immediate range is stored as an int; beyond it the link leaves through that snapshot's
-/// exit `exit`, which boxes it as a big int (jit-ir.md §2.1). Uses `x16` and `x17`.
-fn store_link_slot(cx: &mut Cx<'_, '_>, slot: u32, r: IrRef, exit: u64) -> Result<(), AsmError> {
+/// Stores the values of a link's last snapshot `snapno` into their slots (emitted backwards).
+///
+/// A wide (`i64`) value in the immediate range is stored as an int; beyond it the link
+/// leaves through that snapshot's exit, which boxes it as a big int (jit-ir.md §2.1). In
+/// program order every range check comes before the first store: the exit reads the
+/// snapshot's values where the allocator has them at the snapshot, and the stores reload
+/// spilled values into registers whose value was stored already.
+fn store_link_slots(
+    cx: &mut Cx<'_, '_>,
+    values: &[(u32, IrRef)],
+    snapno: u32,
+) -> Result<(), AsmError> {
+    for &(slot, value) in values {
+        store_link_slot(cx, slot, value)?;
+    }
+    let exit = cx.be.stub_addr(snapno);
+    for &(_, value) in values {
+        link_wide_check(cx, value, exit)?;
+    }
+    Ok(())
+}
+
+/// [`store_slot`] for a link's last snapshot (emitted backwards): a wide (`i64`) value is
+/// stored as the int it is ([`link_wide_check`] left otherwise). Uses `x16` and `x17`.
+fn store_link_slot(cx: &mut Cx<'_, '_>, slot: u32, r: IrRef) -> Result<(), AsmError> {
     if cx.ir.ty(r).base() != IrType::I64 {
         return store_slot(cx, slot, r);
     }
     let slot = u16::try_from(slot).map_err(|_| AsmError::Unsupported(IrOp::CALLG))?;
     let addr = slot_addr(slot)?;
     if let Some(raw) = konst(cx.ir, r) {
+        // (Beyond the immediates the check is a branch: nothing to store.)
+        if let Some(boxed) = abi::Value::int(raw.cast_signed()) {
+            cx.be.emit(enc::ldst(IntMem::StrX, TMP, addr))?;
+            cx.be.imm(TMP, boxed.to_bits())?;
+        }
+        return Ok(());
+    }
+    let src = gpr(cx.alloc1(r, GPRS)?);
+    // Program order: `x16 = v << 17` boxed as an int (`extr` with `x17` = `TAG_INT >> 47`,
+    // as `box_into`); the store.
+    cx.be.emit(enc::ldst(IntMem::StrX, TMP, addr))?;
+    cx.be.emit(enc::extr(Width::X, TMP, TMP2, TMP, 17))?;
+    cx.be.imm(TMP2, !14)?;
+    cx.be
+        .emit(enc::shift_imm(Shift::Lsl, Width::X, TMP, src, 17))
+}
+
+/// The range check of a link's wide (`i64`) value (emitted backwards): beyond the immediate
+/// ints the link leaves through `exit`. Other values need none. Uses `x16`.
+fn link_wide_check(cx: &mut Cx<'_, '_>, r: IrRef, exit: u64) -> Result<(), AsmError> {
+    if cx.ir.ty(r).base() != IrType::I64 {
+        return Ok(());
+    }
+    if let Some(raw) = konst(cx.ir, r) {
         return match abi::Value::int(raw.cast_signed()) {
-            Some(boxed) => {
-                cx.be.emit(enc::ldst(IntMem::StrX, TMP, addr))?;
-                cx.be.imm(TMP, boxed.to_bits())
-            }
+            Some(_) => Ok(()),
             None => cx.be.e.b(exit).map_err(asm_error),
         };
     }
     let src = gpr(cx.alloc1(r, GPRS)?);
-    // Program order: `x16 = v << 17`, exit unless `x16 >> 17` is `v`; `x16` boxed as an int
-    // (`extr` with `x17` = `TAG_INT >> 47`, as `box_into`); the store.
-    cx.be.emit(enc::ldst(IntMem::StrX, TMP, addr))?;
-    cx.be.emit(enc::extr(Width::X, TMP, TMP2, TMP, 17))?;
-    cx.be.imm(TMP2, !14)?;
+    // Program order: `x16 = v << 17`, exit unless `x16 >> 17` is `v`.
     cx.be.e.b_cond(Cond::Ne, exit).map_err(asm_error)?;
     cx.be.emit(enc::cmp(Width::X, src, TMP, Shift::Asr, 17))?;
     cx.be

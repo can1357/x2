@@ -505,12 +505,8 @@ impl Backend for X64<'_> {
                 Mem::base(TH, Field::ThBase.offset() as i32),
             );
         }
-        let exit = cx.be.stub_addr(snapno);
-        for (slot, value) in cx.snapshot_stores(snapno)? {
-            let slot = u16::try_from(slot).map_err(|_| AsmError::BadIr("slot out of range"))?;
-            store_link_value(cx, slot_mem(slot), value, exit)?;
-        }
-        Ok(())
+        let values = cx.snapshot_stores(snapno)?;
+        store_link_values(cx, &values, snapno)
     }
 
     fn tail_uprec(cx: &mut Asm<'_, Self>, snapno: u32, link: UpRecLink) -> Result<(), AsmError> {
@@ -709,12 +705,9 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
     // The frames' header words.
     frame_headers(&mut cx.be.e, &frames, cx.input.code_addr)?;
     // The values, before anything is committed: a wide int beyond the immediates leaves
-    // through the snapshot (`store_link_value`), as the room checks do.
+    // through the snapshot (`store_link_values`), as the room checks do.
+    store_link_values(cx, &values, snapno)?;
     let exit = cx.be.stub_addr(snapno);
-    for (slot, value) in values {
-        let slot = u16::try_from(slot).map_err(|_| AsmError::BadIr("slot out of range"))?;
-        store_link_value(cx, slot_mem(slot), value, exit)?;
-    }
     if !link.check {
         // The trace's head checked this room from the same BASE (`UpRecLink::check`).
         return Ok(());
@@ -779,13 +772,11 @@ fn downrec(cx: &mut Cx<'_, '_>, snapno: u32, link: DownRecLink) -> Result<(), As
         cx.be.e.lea(Width::W64, TMP, Mem::base(BASE, disp(top)?));
     }
     // The values (caller-relative): a wide int beyond the immediates leaves through the
-    // snapshot (`store_link_value`), whose exit restores against the caller's base as the
+    // snapshot (`store_link_values`), whose exit restores against the caller's base as the
     // room check's does.
+    let values = cx.snapshot_stores(snapno)?;
+    store_link_values(cx, &values, snapno)?;
     let exit = cx.be.stub_addr(snapno);
-    for (slot, value) in cx.snapshot_stores(snapno)? {
-        let slot = u16::try_from(slot).map_err(|_| AsmError::BadIr("slot out of range"))?;
-        store_link_value(cx, slot_mem(slot), value, exit)?;
-    }
     // Room for the target from the caller's base.
     if let Some(extent) = link.unchecked_extent() {
         cx.be.e.jcc32(Cond::A, exit).map_err(asm_error)?;
@@ -802,35 +793,68 @@ fn downrec(cx: &mut Cx<'_, '_>, snapno: u32, link: DownRecLink) -> Result<(), As
     Ok(())
 }
 
-/// [`store_value`] for a link's last snapshot (emitted backwards): a wide (`i64`) value in
-/// the immediate range is stored as an int; beyond it the link leaves through that
-/// snapshot's exit `exit`, which boxes it as a big int (jit-ir.md §2.1). Uses `r11`.
-fn store_link_value(
+/// Stores the values of a link's last snapshot `snapno` into their slots (emitted backwards).
+///
+/// A wide (`i64`) value in the immediate range is stored as an int; beyond it the link
+/// leaves through that snapshot's exit, which boxes it as a big int (jit-ir.md §2.1). In
+/// program order every range check comes before the first store: the exit reads the
+/// snapshot's values where the allocator has them at the snapshot, and the stores reload
+/// spilled values into registers whose value was stored already.
+fn store_link_values(
     cx: &mut Cx<'_, '_>,
-    mem: Mem,
-    value: IrRef,
-    exit: u64,
+    values: &[(u32, IrRef)],
+    snapno: u32,
 ) -> Result<(), AsmError> {
+    for &(slot, value) in values {
+        let slot = u16::try_from(slot).map_err(|_| AsmError::BadIr("slot out of range"))?;
+        store_link_value(cx, slot_mem(slot), value)?;
+    }
+    let exit = cx.be.stub_addr(snapno);
+    for &(_, value) in values {
+        link_wide_check(cx, value, exit)?;
+    }
+    Ok(())
+}
+
+/// [`store_value`] for a link's last snapshot (emitted backwards): a wide (`i64`) value is
+/// stored as the int it is ([`link_wide_check`] left otherwise). Uses `r11`.
+fn store_link_value(cx: &mut Cx<'_, '_>, mem: Mem, value: IrRef) -> Result<(), AsmError> {
     if cx.ir.ty(value).base() != IrType::I64 {
         return store_value(cx, mem, value);
     }
     if let Some(raw) = konst(cx.ir, value) {
-        return match abi::Value::int(raw.cast_signed()) {
-            Some(boxed) => {
-                store_const(&mut cx.be.e, mem, boxed.to_bits());
-                Ok(())
-            }
-            None => cx.be.e.jmp32(exit).map_err(asm_error),
-        };
+        // (Beyond the immediates the check is a jump: nothing to store.)
+        if let Some(boxed) = abi::Value::int(raw.cast_signed()) {
+            store_const(&mut cx.be.e, mem, boxed.to_bits());
+        }
+        return Ok(());
     }
     let src = gpr(cx.alloc1(value, GPRS)?);
-    // Program order: `r11 = (v << 17) >> 17`, exit unless it is `v`; `r11 = v << 17` boxed as
-    // an int; the store.
+    // Program order: `r11 = v << 17` boxed as an int; the store.
     let e = &mut cx.be.e;
     e.mov_mr(Width::W64, mem, TMP);
     e.shift_ri(Shift::Ror, Width::W64, TMP, 17);
     e.alu_ri(Alu::Add, Width::W64, TMP, TAG17_INT);
     e.shift_ri(Shift::Shl, Width::W64, TMP, 17);
+    e.mov_rr(Width::W64, TMP, src);
+    Ok(())
+}
+
+/// The range check of a link's wide (`i64`) value (emitted backwards): beyond the immediate
+/// ints the link leaves through `exit`. Other values need none. Uses `r11`.
+fn link_wide_check(cx: &mut Cx<'_, '_>, value: IrRef, exit: u64) -> Result<(), AsmError> {
+    if cx.ir.ty(value).base() != IrType::I64 {
+        return Ok(());
+    }
+    if let Some(raw) = konst(cx.ir, value) {
+        return match abi::Value::int(raw.cast_signed()) {
+            Some(_) => Ok(()),
+            None => cx.be.e.jmp32(exit).map_err(asm_error),
+        };
+    }
+    let src = gpr(cx.alloc1(value, GPRS)?);
+    // Program order: `r11 = (v << 17) >> 17`, exit unless it is `v`.
+    let e = &mut cx.be.e;
     e.jcc32(Cond::Ne, exit).map_err(asm_error)?;
     e.alu_rr(Alu::Cmp, Width::W64, TMP, src);
     e.shift_ri(Shift::Sar, Width::W64, TMP, 17);
