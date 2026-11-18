@@ -22,11 +22,11 @@ code f name=f file=with.py line=1
       3     3  LOAD_GLOBAL r7, @g
       4     3  CALL r5, r9, #0 +C0
       6     2  LOAD_NONE r5
-      7     2  WITH_EXIT r5, r2, r5
+      7     2  WITH_EXIT r2, r2, r5
       8     3  RETURN_NONE
       9     2  EXC_ENTER r5, r4
-     10     2  WITH_EXIT r7, r2, r4
-     11     2  BR_TRUE r7, -> 13
+     10     2  WITH_EXIT r2, r2, r4
+     11     2  BR_TRUE r2, -> 13
      12     2  RERAISE r4, 0
      13     2  EXC_LEAVE r5
      14     2  RETURN_NONE

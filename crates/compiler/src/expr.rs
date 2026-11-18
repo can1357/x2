@@ -66,6 +66,41 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
             cx.binary(op, left, right)
         }
         Expr::UnaryOp { op, operand } => {
+            if op == UnaryOp::Not
+                && let Some((left, inverse, right)) = negatable_comparison(cx, operand)
+            {
+                // CPython's flowgraph rewrites `IS_OP`/`CONTAINS_OP` + `UNARY_NOT` into the
+                // inverted operation: `not (x is y)` is `x is not y`, `not (x in y)` is
+                // `x not in y` (their results are always bools).
+                compare_warning(cx, operand);
+                let location = cx.set_location(ast.span(operand));
+                let left = expr(cx, left);
+                let left = cx.pin(left);
+                let right = fold::comparator(cx, right, inverse);
+                let result = cx.compare(inverse, left, right);
+                cx.restore_location(location);
+                return result;
+            }
+            if op == UnaryOp::Not {
+                // CPython's flowgraph folds `UNARY_NOT` pairs: `not not x` is `bool(x)`
+                // (`TO_BOOL`), so a chain of `not`s is one truth test.
+                let mut inner = operand;
+                let mut negate = true;
+                while let Expr::UnaryOp {
+                    op: UnaryOp::Not,
+                    operand: next,
+                } = ast[inner]
+                {
+                    inner = next;
+                    negate = !negate;
+                }
+                let value = expr(cx, inner);
+                return if negate {
+                    cx.unary(UnaryOp::Not, value)
+                } else {
+                    cx.to_bool(value)
+                };
+            }
             let operand = expr(cx, operand);
             cx.unary(op, operand)
         }
@@ -173,10 +208,44 @@ fn lower(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
     }
 }
 
+/// Lowers the iterable of a `for` statement: a list display without starred items is built
+/// as a tuple ([`fold::tuple_for_list`]).
+pub fn iterable(cx: &mut Compiler<'_>, id: ExprId) -> ExprDesc {
+    match fold::tuple_for_list(cx, id) {
+        Some(tuple) => tuple,
+        None => expr(cx, id),
+    }
+}
+
 /// Lowers an expression into a fresh temporary or a reserved call-window slot.
 pub fn expr_to(cx: &mut Compiler<'_>, id: ExprId, dst: Reg) {
     let value = expr(cx, id);
     cx.materialize_reg(value, dst);
+}
+
+/// For a single identity or membership comparison `left op right`, its operands and the
+/// inverse operation (`is` ↔ `is not`, `in` ↔ `not in`); `None` for anything else.
+fn negatable_comparison(cx: &Compiler<'_>, id: ExprId) -> Option<(ExprId, CmpOp, ExprId)> {
+    let ast = cx.ast;
+    let Expr::Compare {
+        left,
+        ops,
+        comparators,
+    } = ast[id]
+    else {
+        return None;
+    };
+    let &[op] = &ast[ops] else {
+        return None;
+    };
+    let inverse = match op {
+        CmpOp::Is => CmpOp::IsNot,
+        CmpOp::IsNot => CmpOp::Is,
+        CmpOp::In => CmpOp::NotIn,
+        CmpOp::NotIn => CmpOp::In,
+        _ => return None,
+    };
+    Some((left, inverse, ast[comparators][0]))
 }
 
 /// `codegen_check_compare`: warns once per comparison about `is` with a literal.

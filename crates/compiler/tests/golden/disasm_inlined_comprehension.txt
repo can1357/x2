@@ -29,10 +29,9 @@ code f name=f file=inlined_comprehension.py line=1
       9     1  LIST_APPEND r2, r6
      10     1  ITER_NEXT r1, r3, T0, -> 7
      12     1  MOVE r1, r4
-     13     1  JMP -> 16
+     13     1  RETURN r2
      14     1  MOVE r1, r4
      15     1  RERAISE r5, 0
-     16     1  RETURN r2
   exceptions:
     [6, 12) -> 14 exc r5
   loops: 7

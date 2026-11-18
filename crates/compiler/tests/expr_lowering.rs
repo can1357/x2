@@ -193,7 +193,7 @@ fn boolean_join_example_and_conditional_expression() {
             Op::ENTER,
             Op::BR_FALSE,
             Op::MOVE,
-            Op::JMP,
+            Op::RETURN,
             Op::MOVE,
             Op::RETURN
         ]

@@ -26,7 +26,7 @@
 //!   destination only on success, so `x = f()` leaves `x` alone when `f` raises.
 
 use abi::{BranchSense, CmpFlags, CmpOp as Comparison, Op};
-use frontend::ast::{CmpOp, ConstId, Constant as Literal, Operator, UnaryOp};
+use frontend::ast::{CmpOp, ConstId, Constant as Literal, Operator, PyString, UnaryOp};
 
 use crate::code::{ConstIdx, Constant, Int};
 use crate::driver::Compiler;
@@ -112,6 +112,69 @@ const fn arithmetic_index(op: Operator) -> u8 {
     }
 }
 
+/// The positions `container[start:stop:step]` selects in a sequence of `length` items
+/// (`PySlice_Unpack` + `PySlice_AdjustIndices`), for constant parts: `None` or an int (ints
+/// beyond `i64` clamp, as `_PyEval_SliceIndex` does). `None` for a zero step or a part of
+/// another type (a lookup that raises at run time).
+fn slice_indices(
+    length: usize,
+    start: &Constant,
+    stop: &Constant,
+    step: &Constant,
+) -> Option<Vec<usize>> {
+    let part = |value: &Constant| -> Option<Option<i64>> {
+        match value {
+            Constant::None => Some(None),
+            Constant::Bool(value) => Some(Some(i64::from(*value))),
+            Constant::Int(Int::Small(value)) => Some(Some(*value)),
+            Constant::Int(Int::Big { negative, .. }) => {
+                Some(Some(if *negative { i64::MIN } else { i64::MAX }))
+            }
+            _ => None,
+        }
+    };
+    let step = part(step)?.unwrap_or(1);
+    if step == 0 {
+        return None;
+    }
+    let length = i64::try_from(length).ok()?;
+    // `PySlice_AdjustIndices`.
+    let adjust = |value: Option<i64>, default: i64| -> i64 {
+        let Some(value) = value else {
+            return default;
+        };
+        if value < 0 {
+            let value = value.saturating_add(length);
+            if value < 0 {
+                if step < 0 { -1 } else { 0 }
+            } else {
+                value
+            }
+        } else if value >= length {
+            if step < 0 { length - 1 } else { length }
+        } else {
+            value
+        }
+    };
+    let (default_start, default_stop) = if step < 0 {
+        (length - 1, -1)
+    } else {
+        (0, length)
+    };
+    let start = adjust(part(start)?, default_start);
+    let stop = adjust(part(stop)?, default_stop);
+    let mut indices = Vec::new();
+    let mut index = start;
+    while (step > 0 && index < stop) || (step < 0 && index > stop) {
+        indices.push(usize::try_from(index).ok()?);
+        let Some(next) = index.checked_add(step) else {
+            break;
+        };
+        index = next;
+    }
+    Some(indices)
+}
+
 /// The `BR_CMP` comparison id of a source comparison.
 const fn comparison(op: CmpOp) -> Comparison {
     match op {
@@ -187,6 +250,69 @@ impl Compiler<'_> {
             _ => return None,
         };
         Some(self.emit().constant(constant))
+    }
+
+    /// `obj[key]` of two constants, folded as CPython's flowgraph folds `BINARY_OP
+    /// NB_SUBSCR` (`PyObject_GetItem` at compile time; a lookup that would raise is left for
+    /// run time): a tuple, `str` or `bytes` indexed by an int or `bool`, or sliced by a
+    /// constant slice. `None` when the operands are not such constants.
+    pub fn fold_subscript(&mut self, obj: ExprDesc, key: ExprDesc) -> Option<ExprDesc> {
+        let container = self.constant_value(obj)?;
+        let key = self.constant_value(key)?;
+        let points: Vec<u32> = match &container {
+            Constant::Str(text) => text.as_py_str().code_points().collect(),
+            Constant::Tuple(_) | Constant::Bytes(_) => Vec::new(),
+            _ => return None,
+        };
+        let length = match &container {
+            Constant::Tuple(items) => items.len(),
+            Constant::Bytes(bytes) => bytes.len(),
+            _ => points.len(),
+        };
+        if let Constant::Slice { start, stop, step } = key {
+            let part = |index: ConstIdx| self.unit().emit.constant_at(index).clone();
+            let indices = slice_indices(length, &part(start), &part(stop), &part(step))?;
+            return Some(match container {
+                Constant::Tuple(items) => {
+                    self.constant(Constant::Tuple(indices.iter().map(|&i| items[i]).collect()))
+                }
+                Constant::Bytes(bytes) => {
+                    self.constant(Constant::Bytes(indices.iter().map(|&i| bytes[i]).collect()))
+                }
+                _ => {
+                    let mut text = PyString::new();
+                    for &i in &indices {
+                        text.push_code_point(points[i]);
+                    }
+                    self.constant(Constant::Str(text))
+                }
+            });
+        }
+        let index = match key {
+            Constant::Int(Int::Small(index)) => index,
+            Constant::Bool(value) => i64::from(value),
+            _ => return None,
+        };
+        let index = if index < 0 {
+            index.checked_add(i64::try_from(length).ok()?)?
+        } else {
+            index
+        };
+        let index = usize::try_from(index).ok().filter(|&index| index < length)?;
+        Some(match container {
+            Constant::Tuple(items) => match self.unit().emit.constant_at(items[index]).clone() {
+                Constant::None => ExprDesc::None,
+                Constant::Bool(value) => ExprDesc::Bool(value),
+                Constant::Int(value) => self.int(value),
+                _ => ExprDesc::Const(items[index]),
+            },
+            Constant::Bytes(bytes) => self.int(Int::Small(i64::from(bytes[index]))),
+            _ => {
+                let mut text = PyString::new();
+                text.push_code_point(points[index]);
+                self.constant(Constant::Str(text))
+            }
+        })
     }
 
     /// The value of a literal descriptor, without adding anything to the pool.
@@ -474,6 +600,16 @@ impl Compiler<'_> {
         let operand = self.materialize_any_reg(operand);
         self.release(operand);
         ExprDesc::Reloc(self.emit().ad(opcode, Reg::PENDING, operand.reg()))
+    }
+
+    /// `bool(operand)` (`BOOL`), a constant's truth folded: what `not not operand` computes.
+    pub fn to_bool(&mut self, operand: ExprDesc) -> ExprDesc {
+        if let Some(truth) = self.truth(operand) {
+            return ExprDesc::Bool(truth);
+        }
+        let operand = self.materialize_any_reg(operand);
+        self.release(operand);
+        ExprDesc::Reloc(self.emit().ad(Op::BOOL, Reg::PENDING, operand.reg()))
     }
 
     /// `left op right` as a value: the rich-comparison result is kept. Pin `left` first.

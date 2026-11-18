@@ -699,8 +699,10 @@ pub fn live_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
 /// That is the live-in set of [`live_sets`], plus every register the instruction reads or
 /// writes and a call's header `B-4 .. B`, minus a call's own result register `A` when the
 /// instruction does not also read it: the vm writes that register only after the callee
-/// returns, so its old value is dead while the call runs. Fixed slots are always members.
-/// `None` exactly when [`live_sets`] is.
+/// returns, so its old value is dead while the call runs. That holds as well when `A` is one
+/// of the two header words only a pushed callee writes (`B-4 .. B-2`, `CallerBase` and
+/// `FrameRet`); the callee `B-2` and the rest of the header stay. Fixed slots are always
+/// members. `None` exactly when [`live_sets`] is.
 pub fn collector_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
     let (instructions, graph, mut live) = solve(code)?;
     for (index, ins) in instructions.iter().enumerate() {
@@ -716,6 +718,19 @@ pub fn collector_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
         if let Some((start, end)) = effects.header {
             live.insert(&mut row, start, end);
         }
+        // A result in `B-4 .. B-2` is dead across the call for every consumer of these sets:
+        // - `vm::frame::report_stack`: with a Python callee whose frame starts at `B` the
+        //   words belong to the callee's header (reported by the callee's scan; the caller's
+        //   scan stops below them), before a push or with a native callee `call_header_gap`
+        //   clears them, and for a `NO_SELF` method call the callee's frame starts at `B+1`,
+        //   so `B-4` is the caller's and holds only the value `A` had before the call;
+        // - JIT and baseline exits restore a frame at a call PC to re-run the call, which
+        //   writes `A`; an exit after the call uses the next instruction's set;
+        // - generator images use the sets of `YIELD`s and resume points, never of calls;
+        // - the unwinder and handlers: a call that raises leaves `A` unwritten, and the frame
+        //   continues at a handler whose code writes a call result before reading it, the
+        //   same fact this rule already uses for an `A` outside the header;
+        // - `f_locals` and every named slot: fixed slots, always members, never `A` here.
         if let Some(result) = result
             && !effects
                 .reads
@@ -723,7 +738,7 @@ pub fn collector_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
                 .any(|(start, end)| (start..end).contains(&result))
             && !effects
                 .header
-                .is_some_and(|(start, end)| (start..end).contains(&result))
+                .is_some_and(|(start, end)| (start + 2..end).contains(&result))
         {
             live.remove(&mut row, result, result + 1);
         }
@@ -866,6 +881,46 @@ mod tests {
         assert_eq!(sets.top(3), 4);
         assert_eq!(sets.index_of(4), Some(4));
         assert!(sets.loop_headers().is_empty());
+    }
+
+    /// The collector-set row of the call at word 3 of `LOAD_NONE r4; LOAD_NONE r6;
+    /// <call> A, 6, count; X; MOVE r0, A; RETURN_NONE` (header `r2 .. r6`, callee r4).
+    fn call_row(call: Op, result: u8, count: u8) -> Vec<u32> {
+        let code = unit(
+            1,
+            10,
+            vec![
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::ad(Op::LOAD_NONE, 4, 0),
+                Ins::ad(Op::LOAD_NONE, 6, 0),
+                Ins::abc(call, result, 6, count),
+                Ins::x(0),
+                Ins::ad(Op::MOVE, 0, u16::from(result)),
+                Ins::ad(Op::RETURN_NONE, 0, 0),
+            ],
+        );
+        let sets = collector_sets(&code).expect("valid code");
+        sets.registers(sets.index_of(3).expect("the call")).collect()
+    }
+
+    #[test]
+    fn collector_sets_drop_a_result_in_the_callee_written_header_words() {
+        // `B-4` and `B-3` (CallerBase, FrameRet) are written only by a pushed callee; a
+        // `NO_SELF` method call's callee frame starts at `B+1`, leaving `B-4` to the caller.
+        for (call, count) in [(Op::CALL, 1), (Op::CALL_KW, 1), (Op::CALL_METHOD, 0)] {
+            for result in [2_u8, 3] {
+                let row = call_row(call, result, count);
+                let result = u32::from(result);
+                assert!(!row.contains(&result), "{call:?} A = r{result}: {row:?}");
+                // The callee, the rest of the header and the first argument (a method call's
+                // receiver slot) stay.
+                let kept = [4, 5, 6].into_iter().filter(|&reg| reg != result);
+                assert!(
+                    kept.clone().all(|reg| row.contains(&reg)),
+                    "{call:?} A = r{result}: {row:?}"
+                );
+            }
+        }
     }
 
     #[test]

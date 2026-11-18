@@ -712,7 +712,20 @@ impl<'a> Compiler<'a> {
         let scope = &symbols[id];
         let kind = unit_kind(ast, key);
         let name = unit_name(ast, key);
-        let qualname = self.qualname(kind, &name);
+        // A function's `__annotate__` is compiled beside the function, which names it
+        // (`ste_function_name`): `Outer.method.__annotate__`.
+        let function = match key {
+            ScopeKey::Annotations(stmt)
+                if matches!(
+                    ast[stmt],
+                    Stmt::FunctionDef { .. } | Stmt::AsyncFunctionDef { .. }
+                ) =>
+            {
+                Some(&ast[defined_name(ast, stmt)])
+            }
+            _ => None,
+        };
+        let qualname = self.qualname(kind, &name, function);
         let private = match key {
             ScopeKey::Class(stmt) => Some(defined_name(ast, stmt)),
             ScopeKey::TypeParams(stmt) if matches!(ast[stmt], Stmt::ClassDef { .. }) => {
@@ -1006,11 +1019,15 @@ impl<'a> Compiler<'a> {
         flags
     }
 
-    /// CPython's `compiler_set_qualname` for a unit about to be pushed.
-    fn qualname(&self, kind: UnitKind, name: &str) -> String {
+    /// CPython's `compiler_set_qualname` for a unit about to be pushed; `function` is the
+    /// name of the function whose annotations the unit computes.
+    fn qualname(&self, kind: UnitKind, name: &str, function: Option<&str>) -> String {
         let depth = self.units.len();
         if depth <= 1 {
-            return name.to_owned();
+            return match function {
+                Some(function) => format!("{function}.{name}"),
+                None => name.to_owned(),
+            };
         }
         let mut parent = &self.units[depth - 1];
         if parent.kind == UnitKind::Annotations {
@@ -1033,13 +1050,17 @@ impl<'a> Compiler<'a> {
                 return name.to_owned();
             }
         }
-        if matches!(
+        let base = if matches!(
             parent.kind,
             UnitKind::Function | UnitKind::AsyncFunction | UnitKind::Lambda
         ) {
-            format!("{}.<locals>.{name}", parent.qualname)
+            format!("{}.<locals>", parent.qualname)
         } else {
-            format!("{}.{name}", parent.qualname)
+            parent.qualname.to_string()
+        };
+        match function {
+            Some(function) => format!("{base}.{function}.{name}"),
+            None => format!("{base}.{name}"),
         }
     }
 

@@ -1062,12 +1062,25 @@ impl Emitter {
                 self.insts[index].set_jump_label(threaded);
             }
             let to = self.labels[threaded.index()].at.map(|at| at as usize);
-            let Some(exit) = to
-                .and_then(|at| self.insts.get(at).copied())
-                .filter(|exit| {
-                    exit.implicit_return && (to != Some(index + 1) || inst.op != Op::JMP)
-                })
-            else {
+            let exit = to.and_then(|at| self.insts.get(at).copied());
+            // CPython inlines a small exit block into the jump reaching it: a forward jump to
+            // an explicit `return` returns in place. The copy keeps the return's position and
+            // handler, so it behaves as the original; only the jump is saved.
+            if inst.op == Op::JMP
+                && let Some(exit) = exit
+                && !exit.implicit_return
+                && matches!(exit.op, Op::RETURN | Op::RETURN_NONE)
+                && to.is_some_and(|at| at > index + 1)
+            {
+                self.insts[index] = Inst {
+                    line_marker: false,
+                    ..exit
+                };
+                continue;
+            }
+            let Some(exit) = exit.filter(|exit| {
+                exit.implicit_return && (to != Some(index + 1) || inst.op != Op::JMP)
+            }) else {
                 continue;
             };
             if inst.op == Op::JMP {
@@ -1098,13 +1111,18 @@ impl Emitter {
                 self.insts[index].set_jump_label(label);
             }
         }
-        // An implicit return that every predecessor now has a copy of is unreachable.
+        // A return that every predecessor now has a copy of is unreachable.
         let entered = self.entered();
         let removed: Vec<bool> = (0..self.insts.len())
             .map(|index| {
-                self.insts[index].implicit_return
-                    && !entered[index]
-                    && (index == 0 || !self.insts[index - 1].falls_through())
+                let inst = &self.insts[index];
+                let after_exit = index > 0 && !self.insts[index - 1].falls_through();
+                !entered[index]
+                    && if inst.implicit_return {
+                        index == 0 || after_exit
+                    } else {
+                        after_exit && matches!(inst.op, Op::RETURN | Op::RETURN_NONE)
+                    }
             })
             .collect();
         if removed.contains(&true) {
@@ -1417,10 +1435,12 @@ mod tests {
         }
         e.jump(top);
         e.bind(far);
+        // Not a return at `far`: a jump to a return would become a copy of it.
+        e.ad(Op::LOAD_NONE, Reg::new(0), ());
         e.ad(Op::RETURN_NONE, (), ());
         let code = finish(e);
         let decoded = decode(&code.code);
-        let far_pc = decoded.last().expect("RETURN_NONE").pc;
+        let far_pc = decoded[decoded.len() - 2].pc;
         assert_eq!(
             (decoded[1].op, decoded[1].target),
             (Op::BR_CMP_VV, Some(far_pc))
@@ -1431,7 +1451,7 @@ mod tests {
             (decoded[4].op, decoded[4].wide.is_some(), decoded[4].target),
             (Op::JMP, true, Some(far_pc))
         );
-        let back = &decoded[decoded.len() - 2];
+        let back = &decoded[decoded.len() - 3];
         assert_eq!(
             (back.op, back.wide.is_some(), back.target),
             (Op::JMP, true, Some(1))

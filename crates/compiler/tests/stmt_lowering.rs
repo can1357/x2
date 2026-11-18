@@ -473,7 +473,7 @@ fn conditional_expression_assigned_to_a_local_has_no_join_temporary() {
             Op::ENTER,
             Op::BR_FALSE,
             Op::MOVE,
-            Op::JMP,
+            Op::RETURN,
             Op::MOVE,
             Op::RETURN
         ]

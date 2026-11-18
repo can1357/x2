@@ -87,6 +87,7 @@ impl<'a> Compiler<'a> {
         let symbol_name = self.ast.lookup_name(&text);
         let unit = self.unit();
         let mut scope = None;
+        let mut free_in_comprehension = false;
         for &comp in unit.inlined.iter().rev() {
             let Some(symbol) = symbol_name.and_then(|name| self.symbols[comp].lookup(name)) else {
                 continue;
@@ -104,8 +105,18 @@ impl<'a> Compiler<'a> {
                     scope = Some(symbol.scope);
                     break;
                 }
-                SymbolScope::Free | SymbolScope::Unresolved => {}
+                // A name free in a nested comprehension may still be a variable of an
+                // enclosing one: keep looking outwards.
+                SymbolScope::Free => free_in_comprehension = true,
+                SymbolScope::Unresolved => {}
             }
+        }
+        // In a class body the outermost comprehension's symbols override the class's own
+        // (CPython's `push_inlined_comprehension_state`): a name free in the comprehensions
+        // reads the enclosing function's cell, never the class namespace or a `global` the
+        // class declared.
+        if scope.is_none() && free_in_comprehension && unit.kind == UnitKind::Class {
+            scope = Some(SymbolScope::Free);
         }
         let own = symbol_name
             .and_then(|name| self.scope().lookup(name))
@@ -344,6 +355,9 @@ impl<'a> Compiler<'a> {
     /// `obj[key]`; `obj` was pinned before `key` was compiled. A literal key uses `GET_ITEM_K`.
     pub fn get_item(&mut self, obj: ExprDesc, key: ExprDesc) -> ExprDesc {
         let key = self.discharge(key);
+        if let Some(folded) = self.fold_subscript(obj, key) {
+            return folded;
+        }
         let site = self.emit().item_site();
         if let Some(k) = self.konst(key) {
             let obj = self.materialize_any_reg(obj);

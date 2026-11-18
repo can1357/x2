@@ -323,10 +323,20 @@ fn with_handler(cx: &mut Compiler<'_>, kind: WithKind, exit: Reg, exception: Reg
     cx.emit().ad(Op::EXC_ENTER, saved, exception);
     cx.push_block(BlockKind::Handler { saved, name: None });
     let region = cx.push_handler(cleanup, cleanup_exception);
-    let result = cx.regs().alloc();
-    cx.emit().abc(kind.exit(), result, exit, exception);
-    kind.await_result(cx, result);
-    cx.branch_truth(ExprDesc::Temp(result), BranchSense::IfTrue, suppressed);
+    let result = match kind {
+        // The result replaces the bound `__exit__` (see `exit_block`).
+        WithKind::Synchronous => {
+            cx.emit().abc(Op::WITH_EXIT, exit, exit, exception);
+            ExprDesc::Slot(exit)
+        }
+        WithKind::Asynchronous => {
+            let result = cx.regs().alloc();
+            cx.emit().abc(Op::ASYNC_WITH_EXIT, result, exit, exception);
+            kind.await_result(cx, result);
+            ExprDesc::Temp(result)
+        }
+    };
+    cx.branch_truth(result, BranchSense::IfTrue, suppressed);
     reraise(cx, exception);
     cx.pop_handler(region);
     cx.pop_block();
@@ -383,7 +393,10 @@ pub fn exit_block(cx: &mut Compiler<'_>, block: BlockKind) {
             };
             let result = cx.regs().alloc();
             cx.emit().ad(Op::LOAD_NONE, result, ());
-            cx.emit().abc(kind.exit(), result, exit, result);
+            // A synchronous exit's result replaces the bound `__exit__`, as CPython pops it:
+            // a dead register would keep the context manager alive until the slot is reused.
+            let destination = if asynchronous { result } else { exit };
+            cx.emit().abc(kind.exit(), destination, exit, result);
             kind.await_result(cx, result);
             cx.regs().free(result);
             cx.restore_location(previous);

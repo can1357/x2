@@ -475,10 +475,9 @@ fn inlined_list_comprehension_contract_example() {
             Op::LIST_APPEND,
             Op::ITER_NEXT,
             Op::MOVE,
-            Op::JMP,
+            Op::RETURN,
             Op::MOVE,
             Op::RERAISE,
-            Op::RETURN,
         ]
     );
     let d = instructions(f);
@@ -491,10 +490,9 @@ fn inlined_list_comprehension_contract_example() {
     assert_eq!((d[8].a, d[8].d), (2, 6), "LIST_APPEND r2, r6");
     assert_eq!((d[9].a, d[9].b, d[9].target()), (1, 3, d[6].pc));
     assert_eq!((d[10].a, d[10].d), (1, 4), "restore x");
-    assert_eq!(d[11].target(), d[14].pc);
+    assert_eq!(d[11].a, 2, "the jump to `RETURN r2` is a copy of it");
     assert_eq!((d[12].a, d[12].d), (1, 4), "the handler restores x too");
     assert_eq!((d[13].a, d[13].d), (5, 0), "RERAISE r5, 0");
-    assert_eq!(d[14].a, 2);
     assert_eq!(f.exceptions.len(), 1);
     let region = f.exceptions[0];
     assert_eq!(
@@ -549,10 +547,9 @@ fn inlined_comprehension_cell_variable_gets_a_fresh_cell() {
             Op::LIST_APPEND,
             Op::ITER_NEXT,
             Op::MOVE,
-            Op::JMP,
+            Op::RETURN,
             Op::MOVE,
             Op::RERAISE,
-            Op::RETURN,
         ]
     );
     let d = instructions(f);
@@ -715,10 +712,9 @@ fn async_comprehension_inlined_in_a_coroutine() {
             Op::BR_TRUE,
             Op::RERAISE,
             Op::MOVE,
-            Op::JMP,
+            Op::RETURN,
             Op::MOVE,
             Op::RERAISE,
-            Op::RETURN,
         ]
     );
     assert_eq!(f.sites.iter, [IterSite::AsyncFor]);

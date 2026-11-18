@@ -792,7 +792,7 @@ fn for_statement(
     // CPython's `codegen_for` places `GET_ITER` and `FOR_ITER` at the iterable: an error
     // from `__iter__` or `__next__` points at that expression.
     let location = cx.set_location(cx.ast.span(iterable));
-    let value = expr::expr(cx, iterable);
+    let value = expr::iterable(cx, iterable);
     let iter = cx.get_iter(value, IterSite::For);
     cx.restore_location(location);
     let fast = match cx.ast[target] {

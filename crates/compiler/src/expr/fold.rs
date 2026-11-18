@@ -1,12 +1,15 @@
 //! The deliberately bounded literal folding of codegen §2.2.1.
 
+use abi::Op;
 use frontend::ast::{CmpOp, Expr, ExprId, List, UnaryOp};
 
 use crate::code::{ConstIdx, Constant, Int};
 use crate::desc::ExprDesc;
 use crate::driver::Compiler;
+use crate::folding;
 
-/// Folds only literals, recursively literal tuples and numeric unary operations.
+/// Folds only literals, recursively literal tuples, numeric unary operations, and binary
+/// operations and subscripts of foldable operands.
 pub(super) fn literal(cx: &mut Compiler<'_>, id: ExprId) -> Option<ExprDesc> {
     // Too deep to fold: lowering the expression reports the overflow.
     if cx.stack_exhausted() {
@@ -40,6 +43,25 @@ pub(super) fn literal(cx: &mut Compiler<'_>, id: ExprId) -> Option<ExprDesc> {
                 cx.konst(value).expect("a literal has a constant")
             });
             Some(cx.constant(Constant::Slice { start, stop, step }))
+        }
+        // CPython's flowgraph folds a constant `BINARY_OP` (arithmetic and subscripts) before
+        // it folds the tuple holding it: `(1 + 2,)` is the constant `(3,)`.
+        Expr::BinOp { left, op, right } => {
+            let left = literal(cx, left)?;
+            let left = cx.konst(left)?;
+            let right = literal(cx, right)?;
+            let right = cx.konst(right)?;
+            let emit = &cx.unit().emit;
+            let folded = folding::binary(op, emit.constant_at(left), emit.constant_at(right))?;
+            Some(match folded {
+                Constant::Int(value) => cx.int(value),
+                other => cx.constant(other),
+            })
+        }
+        Expr::Subscript { value, slice, .. } => {
+            let object = literal(cx, value)?;
+            let key = literal(cx, slice)?;
+            cx.fold_subscript(object, key)
         }
         Expr::UnaryOp { op, operand } if op != UnaryOp::Not => {
             let value = literal(cx, operand)?;
@@ -78,16 +100,36 @@ pub(super) fn items(cx: &mut Compiler<'_>, elts: List<ExprId>) -> Option<Box<[Co
 /// Lowers a terminal comparator, allowing immutable membership-container folding.
 pub(super) fn comparator(cx: &mut Compiler<'_>, id: ExprId, op: CmpOp) -> ExprDesc {
     if matches!(op, CmpOp::In | CmpOp::NotIn) {
-        let constant = match cx.ast[id] {
-            Expr::List { elts, .. } => items(cx, elts).map(Constant::Tuple),
-            Expr::Set { elts } => items(cx, elts).map(Constant::FrozenSet),
-            _ => None,
-        };
-        if let Some(constant) = constant {
-            return cx.constant(constant);
+        if let Some(tuple) = tuple_for_list(cx, id) {
+            return tuple;
+        }
+        if let Expr::Set { elts } = cx.ast[id]
+            && let Some(items) = items(cx, elts)
+        {
+            return cx.constant(Constant::FrozenSet(items));
         }
     }
     super::expr(cx, id)
+}
+
+/// A list display that is only iterated (`for x in [a, b]`) or searched (`x in [a, b]`)
+/// becomes a tuple, a constant one when its items are literals, as CPython's flowgraph does
+/// (`optimize_lists_and_sets`); `None` for anything else, or a display with a starred item.
+pub(super) fn tuple_for_list(cx: &mut Compiler<'_>, id: ExprId) -> Option<ExprDesc> {
+    let ast = cx.ast;
+    let Expr::List { elts, .. } = ast[id] else {
+        return None;
+    };
+    if ast[elts]
+        .iter()
+        .any(|&element| matches!(ast[element], Expr::Starred { .. }))
+    {
+        return None;
+    }
+    if let Some(items) = items(cx, elts) {
+        return Some(cx.constant(Constant::Tuple(items)));
+    }
+    Some(super::display::sequence(cx, &ast[elts], Op::BUILD_TUPLE))
 }
 
 fn invert(value: &Int) -> Int {
