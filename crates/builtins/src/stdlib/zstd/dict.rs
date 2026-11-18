@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use abi::Value;
-use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, buffer, bytes, int, native, string, tuple};
+use objects::{
+    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, buffer, bytes, int, native, string, tuple,
+};
 
 use super::super::clinic::{self, Signature};
 use super::super::release::{self, Detached, NativeMutex};
@@ -195,8 +197,7 @@ pub(super) static METHODS: &[MethodDef] = &[
         .with_doc(docs::DICT_ID),
     MethodDef::getter("dict_content", dict_content).with_doc(docs::DICT_CONTENT),
     MethodDef::getter("as_digested_dict", as_digested_dict).with_doc(docs::AS_DIGESTED_DICT),
-    MethodDef::getter("as_undigested_dict", as_undigested_dict)
-        .with_doc(docs::AS_UNDIGESTED_DICT),
+    MethodDef::getter("as_undigested_dict", as_undigested_dict).with_doc(docs::AS_UNDIGESTED_DICT),
     MethodDef::getter("as_prefix", as_prefix).with_doc(docs::AS_PREFIX),
     MethodDef::method("__len__", NativeFn::NoArgs(length)),
     MethodDef::method("__repr__", NativeFn::NoArgs(repr)),

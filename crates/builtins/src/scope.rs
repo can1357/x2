@@ -251,8 +251,11 @@ fn compile_unit(
     options: compiler::Options,
     module: Value,
 ) -> PyResult<Result<compiler::CodeUnit, SyntaxError>> {
+    let digits = vm.rt.int_max_str_digits;
     let (result, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
-        compiler::compile_source(source, mode, filename, options)
+        frontend::with_int_max_str_digits(digits, || {
+            compiler::compile_source(source, mode, filename, options)
+        })
     });
     let result = match (result, vm::source::named_escape_check(vm)) {
         (Ok(_), Some(error)) => Err(error),
@@ -391,8 +394,11 @@ pub fn syntax_error_text(
         let at_marker = !matches!(mode, Mode::Module)
             && error.message.as_ref() == "invalid syntax"
             && lo >= source.len();
+        // So is a decimal literal over the digit limit.
         let (line, offset, end_line, end_offset) = if at_marker {
             let line = if source.is_empty() { 0 } else { line };
+            (line, 0, line, 0)
+        } else if error.is_digit_limit() {
             (line, 0, line, 0)
         } else {
             (line, offset, end_line, end_offset)
@@ -579,11 +585,7 @@ fn compile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
     let source_options = crate::stdlib::ast::SourceOptions {
         mode,
         feature_version,
-        optimize: if flags & 0x8000 != 0 {
-            options.optimize
-        } else {
-            0
-        },
+        optimize: (flags & 0x8000 != 0).then_some(options.optimize),
         type_comments: flags & 0x1000 != 0,
     };
     // SAFETY: builtin runtime is a VmThread runtime.

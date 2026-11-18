@@ -49,8 +49,8 @@ pub struct SourceOptions {
     pub mode: Mode,
     /// CPython minor grammar version, or -1 for the current grammar.
     pub feature_version: isize,
-    /// AST optimization level (0, 1 or 2).
-    pub optimize: u8,
+    /// `PyCF_OPTIMIZED_AST` at this optimization level (0, 1 or 2); `None` for a plain AST.
+    pub optimize: Option<u8>,
     /// Whether to preserve PEP 484 type comments.
     pub type_comments: bool,
 }
@@ -219,87 +219,121 @@ fn warn(rt: &mut Rt, message: String) -> PyResult<()> {
     crate::stdlib::warnings::warn(as_vm(rt), category, &message, 1)
 }
 
+/// `repr(value)` as Rust text, for messages.
+fn repr_text(rt: &mut Rt, value: Value) -> PyResult<String> {
+    let text = repr::repr(rt, value)?;
+    Ok(Gc::<string::Str>::downcast(text).expect("repr").to_string())
+}
+
+/// The index of the first entry of `fields` equal to `key` (`PySequence_Contains`'s test).
+fn field_index(rt: &mut Rt, fields: Value, count: usize, key: Value) -> PyResult<Option<usize>> {
+    for i in 0..count {
+        let field = container::getitem(rt, fields, Value::int(i as i64).expect("field index"))?;
+        if objects::compare::eq(rt, field, key)? {
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
+}
+
+/// `AST.__init__` as CPython 3.15's `ast_type_init`: abstract node classes warn; positional
+/// arguments fill `_fields` in order; a keyword names a field (once) or one of
+/// `_attributes`, anything else is a `TypeError`; fields left out get their default from
+/// `_field_types` (optional: the class's `None`, list: `[]`, `expr_context`: `Load()`), and
+/// the others are reported missing, in `_fields` order.
 fn initialize(rt: &mut Rt, this: Value, args: &[Value], keywords: Value) -> PyResult<Value> {
-    let class = rt.type_of(this).value(rt);
+    let class_type = rt.type_of(this);
+    let class = class_type.value(rt);
+    let vm = as_vm(rt);
+    let abstract_class = ABSTRACT.iter().any(|&index| {
+        vm.registered_type(&AST_TYPES[index])
+            .is_some_and(|ty| ty == class_type)
+    });
+    if abstract_class {
+        let name = typeops::fully_qualified_name(rt, class_type)?;
+        warn(
+            rt,
+            format!(
+                "Instantiating abstract AST node class {name} is deprecated. This will become an error in Python 3.20"
+            ),
+        )?;
+    }
     let fields = names(rt, class, "_fields")?;
     let count = container::len(rt, fields)?;
     let keys = Gc::<tuple::Tuple>::downcast(keywords);
     let keyword_count = keys.map_or(0, tuple::len);
     let positional = args.len() - keyword_count;
     if positional > count {
+        let name = rt.type_name(this).to_string();
+        let short = name.rsplit('.').next().unwrap_or(&name);
         return Err(rt.raise(
             Exc::TypeError,
             format!(
-                "{} constructor takes at most {count} positional argument{}",
-                rt.type_name(this),
+                "{short} constructor takes at most {count} positional argument{}",
                 if count == 1 { "" } else { "s" }
             ),
         ));
     }
+    // `remaining[i]`: field `i` (the first of equal names) has not been given yet.
+    let mut remaining = vec![true; count];
     for (i, &value) in args[..positional].iter().enumerate() {
         let key = container::getitem(rt, fields, Value::int(i as i64).expect("field index"))?;
+        let first = field_index(rt, fields, count, key)?.unwrap_or(i);
+        remaining[first] = false;
         attribute::setattr(rt, this, key, value)?;
     }
-    let attributes = names(rt, class, "_attributes")?;
+    let mut attributes = None;
     for i in 0..keyword_count {
         let key = tuple::item(keys.expect("keyword tuple"), i);
-        if container::contains(rt, fields, key)? {
-            for j in 0..positional {
-                let positional_key =
-                    container::getitem(rt, fields, Value::int(j as i64).expect("field index"))?;
-                if objects::compare::eq(rt, key, positional_key)? {
-                    let key_repr = repr::repr(rt, key)?;
-                    let text = Gc::<string::Str>::downcast(key_repr).expect("repr");
-                    return Err(rt.raise(
-                        Exc::TypeError,
-                        format!(
-                            "{} got multiple values for argument {}",
-                            rt.type_name(this),
-                            *text
-                        ),
-                    ));
-                }
+        if let Some(index) = field_index(rt, fields, count, key)? {
+            if !remaining[index] {
+                let name = typeops::fully_qualified_name(rt, class_type)?;
+                let key = repr_text(rt, key)?;
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!("{name} got multiple values for argument {key}"),
+                ));
             }
-        } else if !container::contains(rt, attributes, key)? {
-            let key_repr = repr::repr(rt, key)?;
-            let text = Gc::<string::Str>::downcast(key_repr).expect("repr");
-            let message = format!(
-                "{}.__init__ got an unexpected keyword argument {}. Support for arbitrary keyword arguments is deprecated and will be removed in Python 3.15.",
-                rt.type_name(this),
-                *text
-            );
-            warn(rt, message)?;
+            remaining[index] = false;
+        } else {
+            let known = if let Some(known) = attributes {
+                known
+            } else {
+                let known = names(rt, class, "_attributes")?;
+                attributes = Some(known);
+                known
+            };
+            if !container::contains(rt, known, key)? {
+                let name = typeops::fully_qualified_name(rt, class_type)?;
+                let key = repr_text(rt, key)?;
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!("{name}.__init__ got an unexpected keyword argument {key}"),
+                ));
+            }
         }
         attribute::setattr(rt, this, key, args[positional + i])?;
     }
+    if !remaining.contains(&true) {
+        return Ok(Value::NONE);
+    }
     let type_key = intern::intern_static(rt, "_field_types")?;
     let Some(types) = attribute::getattr_opt(rt, class, type_key)? else {
+        // A user-defined subclass without `_field_types`: fields left out stay unset.
         return Ok(Value::NONE);
     };
     let mapping = Gc::<dict::Dict>::downcast(types)
         .ok_or_else(|| rt.raise(Exc::TypeError, "_field_types must be a dict"))?;
-    for i in positional..count {
+    let mut missing = Vec::new();
+    for (i, _) in remaining.iter().enumerate().filter(|(_, left)| **left) {
         let key = container::getitem(rt, fields, Value::int(i as i64).expect("field index"))?;
-        let mut supplied = false;
-        for j in 0..keyword_count {
-            if objects::compare::eq(rt, key, tuple::item(keys.expect("keyword tuple"), j))? {
-                supplied = true;
-                break;
-            }
-        }
-        if supplied {
-            continue;
-        }
-        let key_repr = repr::repr(rt, key)?;
-        let text = Gc::<string::Str>::downcast(key_repr).expect("repr");
         let Some(field_type) = dict::lookup(rt, mapping, key)? else {
-            let message = format!(
-                "Field {} is missing from {}._field_types. This will become an error in Python 3.15.",
-                *text,
-                rt.type_name(this)
-            );
-            warn(rt, message)?;
-            continue;
+            let key = repr_text(rt, key)?;
+            let name = typeops::fully_qualified_name(rt, class_type)?;
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("Field {key} is missing from {name}._field_types"),
+            ));
         };
         let vm = as_vm(rt);
         if vm.is_registered_exact(field_type, &crate::generics::UNION) {
@@ -312,15 +346,32 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], keywords: Value) -> PyRe
             let value = singleton(vm, "Load")?;
             attribute::setattr(&mut vm.rt, this, key, value)?;
         } else {
-            let message = format!(
-                "{}.__init__ missing 1 required positional argument: {}. This will become an error in Python 3.15.",
-                vm.rt.type_name(this),
-                *text
-            );
-            warn(&mut vm.rt, message)?;
+            missing.push(repr_text(rt, key)?);
         }
     }
-    Ok(Value::NONE)
+    if missing.is_empty() {
+        return Ok(Value::NONE);
+    }
+    let total = missing.len();
+    let mut list = String::new();
+    for (i, name) in missing.iter().enumerate() {
+        let left = total - i;
+        list.push_str(name);
+        list.push_str(match (left, total) {
+            (1, _) => "",
+            (_, 2) => " and ",
+            (2, _) => ", and ",
+            _ => ", ",
+        });
+    }
+    let name = typeops::fully_qualified_name(rt, class_type)?;
+    Err(rt.raise(
+        Exc::TypeError,
+        format!(
+            "{name}.__init__ missing {total} required positional argument{}: {list}",
+            if total == 1 { "" } else { "s" }
+        ),
+    ))
 }
 
 fn singleton(vm: &mut VmThread, name: &'static str) -> PyResult<Value> {
@@ -470,55 +521,12 @@ fn replace(rt: &mut Rt, this: Value, args: &[Value], keywords: Value) -> PyResul
     }
     let keys = Gc::<tuple::Tuple>::downcast(keywords);
     for (i, &value) in args.iter().enumerate() {
-        let key = tuple::item(keys.expect("keyword tuple"), i);
-        if !container::contains(rt, fields, key)? && !container::contains(rt, attributes, key)? {
-            let key_repr = repr::repr(rt, key)?;
-            let text = Gc::<string::Str>::downcast(key_repr).expect("repr");
-            return Err(rt.raise(
-                Exc::TypeError,
-                format!(
-                    "{}.__replace__ got an unexpected keyword argument {}.",
-                    rt.type_name(this),
-                    *text
-                ),
-            ));
-        }
-        dict::setitem(rt, mapping, key, value)?;
-    }
-    let mut missing = Vec::new();
-    for i in 0..container::len(rt, fields)? {
-        let key = container::getitem(rt, fields, Value::int(i as i64).expect("field index"))?;
-        let type_key = intern::intern_static(rt, "_field_types")?;
-        let optional = if let Some(types) = attribute::getattr_opt(rt, class, type_key)? {
-            if let Some(types) = Gc::<dict::Dict>::downcast(types) {
-                if let Some(field_type) = dict::lookup(rt, types, key)? {
-                    as_vm(rt).is_registered_exact(field_type, &crate::generics::UNION)
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if dict::lookup(rt, mapping, key)?.is_none() && !optional {
-            let text = repr::repr(rt, key)?;
-            missing.push(Gc::<string::Str>::downcast(text).expect("repr").to_string());
-        }
-    }
-    if !missing.is_empty() {
-        let count = missing.len();
-        missing.sort();
-        let fields = missing.join(", ");
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!(
-                "{}.__replace__ missing {count} keyword argument{}: {fields}.",
-                rt.type_name(this),
-                if count == 1 { "" } else { "s" }
-            ),
-        ));
+        dict::setitem(
+            rt,
+            mapping,
+            tuple::item(keys.expect("keyword tuple"), i),
+            value,
+        )?;
     }
     call_with_mapping(rt, class, mapping)
 }
@@ -600,8 +608,11 @@ pub fn from_text(
     ensure(vm)?;
     // `ast.parse` issues the tokenizer's and parser's warnings too; escape sequences are
     // `DeprecationWarning`s for a `feature_version` below 3.12.
+    let digits = vm.rt.int_max_str_digits;
     let (parsed, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
-        frontend::parse::parse_with_options(source, options.mode, options.type_comments)
+        frontend::with_int_max_str_digits(digits, || {
+            frontend::parse::parse_with_options(source, options.mode, options.type_comments)
+        })
     });
     let parsed = match (parsed, vm::source::named_escape_check(vm)) {
         (Ok(_), Some(error)) => Err(error),
@@ -651,7 +662,7 @@ pub fn from_object(
     clone_node(vm, object, options.optimize)
 }
 
-fn clone_node(vm: &mut VmThread, object: Value, optimize: u8) -> PyResult<Value> {
+fn clone_node(vm: &mut VmThread, object: Value, optimize: Option<u8>) -> PyResult<Value> {
     vm.rt.check_native_stack(" while copying an AST")?;
     let index = NODES
         .iter()
@@ -671,7 +682,9 @@ fn clone_node(vm: &mut VmThread, object: Value, optimize: u8) -> PyResult<Value>
     }) {
         return singleton(vm, spec.name);
     }
-    if optimize > 0 && spec.name == "Name" {
+    if let Some(level) = optimize
+        && spec.name == "Name"
+    {
         let id = names(&mut vm.rt, object, "id")?;
         let ctx = names(&mut vm.rt, object, "ctx")?;
         if crate::module::name_is(id, "__debug__")
@@ -680,7 +693,10 @@ fn clone_node(vm: &mut VmThread, object: Value, optimize: u8) -> PyResult<Value>
             let ty = node_type(vm, "Constant");
             let output = instance::new(&mut vm.rt, ty)?;
             let mapping = namespace(&mut vm.rt, output)?;
-            for (name, value) in [("value", Value::FALSE), ("kind", Value::NONE)] {
+            for (name, value) in [
+                ("value", Value::from_bool(level == 0)),
+                ("kind", Value::NONE),
+            ] {
                 let key = intern::intern_static(&mut vm.rt, name)?;
                 dict::setitem(&mut vm.rt, mapping, key, value)?;
             }
@@ -703,7 +719,7 @@ fn clone_node(vm: &mut VmThread, object: Value, optimize: u8) -> PyResult<Value>
                     spec.name,
                     "Module" | "FunctionDef" | "AsyncFunctionDef" | "ClassDef"
                 );
-                let skip = if optimize >= 2 && name == "body" && doc_owner {
+                let skip = if matches!(optimize, Some(2..)) && name == "body" && doc_owner {
                     if let Some(item) = list::item_at(source, 0) {
                         usize::from(is_docstring(vm, item)?)
                     } else {

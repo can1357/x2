@@ -78,7 +78,11 @@ fn start(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
         }
         None => 1,
     };
-    set(rt, LIMIT, Value::int(limit).expect("a frame limit is a small int"));
+    set(
+        rt,
+        LIMIT,
+        Value::int(limit).expect("a frame limit is a small int"),
+    );
     traces::start(rt, usize::try_from(limit).expect("a positive frame limit"));
     Ok(Value::NONE)
 }
@@ -132,7 +136,7 @@ fn traceback_tuple(rt: &mut Rt, traceback: &Traceback) -> PyResult<Value> {
         .collect();
     let result = tuple::from_slice(rt, &items);
     // `frames` keeps the pairs alive until the tuple holds them.
-    drop(core::hint::black_box(frames));
+    core::hint::black_box(frames);
     result
 }
 

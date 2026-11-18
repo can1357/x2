@@ -244,8 +244,16 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         ),
         ("_Unpack", UNPACK_METHODS, TypeFlags::NONE),
         ("_UnpackSpecialForm", UNPACK_FORM_METHODS, TypeFlags::NONE),
-        ("ParamSpecArgs", PARAMSPEC_PART_METHODS, TypeFlags::SUPPORTS_WEAKREF),
-        ("ParamSpecKwargs", PARAMSPEC_PART_METHODS, TypeFlags::SUPPORTS_WEAKREF),
+        (
+            "ParamSpecArgs",
+            PARAMSPEC_PART_METHODS,
+            TypeFlags::SUPPORTS_WEAKREF,
+        ),
+        (
+            "ParamSpecKwargs",
+            PARAMSPEC_PART_METHODS,
+            TypeFlags::SUPPORTS_WEAKREF,
+        ),
         ("NoDefaultType", NO_DEFAULT_METHODS, TypeFlags::NONE),
         ("_ConstEvaluator", CONST_EVAL_METHODS, TypeFlags::NONE),
     ] {
@@ -482,7 +490,11 @@ fn reduce_by_name(rt: &mut Rt, this: Value) -> PyResult<Value> {
 /// `__mro_entries__` of the type-parameter types: they cannot be base classes.
 fn no_mro_entries(rt: &mut Rt, this: Value, _bases: Value) -> PyResult<Value> {
     let qualified = rt.type_name(this).to_string();
-    let name = qualified.rsplit('.').next().unwrap_or(&qualified).to_owned();
+    let name = qualified
+        .rsplit('.')
+        .next()
+        .unwrap_or(&qualified)
+        .to_owned();
     Err(rt.raise(
         Exc::TypeError,
         format!("Cannot subclass an instance of {name}"),
@@ -509,9 +521,6 @@ fn alias_qualname(rt: &mut Rt, this: Value) -> PyResult<Value> {
         }
     }
     Ok(get(rt, this, NAME))
-}
-fn module_name(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(get(rt, this, MODULE))
 }
 /// `TypeAliasType.__module__`: the assigned module, else that of the value function
 /// (`typealias_module`), else `None`.

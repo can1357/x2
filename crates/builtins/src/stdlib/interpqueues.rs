@@ -96,7 +96,7 @@ fn int_arg(rt: &mut Rt, value: Value) -> PyResult<i64> {
 }
 
 /// A small int as a value.
-fn small(value: i64) -> Value {
+const fn small(value: i64) -> Value {
     Value::int(value).expect("small int")
 }
 
@@ -159,7 +159,10 @@ fn q_info(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
         None => Ok(Value::NONE),
         Some((maxsize, count, unboundop, fallback)) => {
             let maxsize = int::from_i64(rt, maxsize)?;
-            tuple::from_slice(rt, &[maxsize, small(count), small(unboundop), small(fallback)])
+            tuple::from_slice(
+                rt,
+                &[maxsize, small(count), small(unboundop), small(fallback)],
+            )
         }
     }
 }
@@ -334,7 +337,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
 }
 
 /// The Python layer of `_interpqueues`; see the module docs.
-const GLUE: &str = r##"
+const GLUE: &str = r#"
 _INT64_MAX = (1 << 63) - 1
 _NOT_FOUND = -14
 _EMPTY = -21
@@ -542,4 +545,4 @@ def _register_heap_types(queuetype, emptyerror, fullerror):
 
 
 _xi['_decoders']['queue'] = _decode_queue
-"##;
+"#;

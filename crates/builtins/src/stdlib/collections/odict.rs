@@ -239,7 +239,12 @@ fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
-fn trace_setitem(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+fn trace_setitem(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
     let &[key, value] = args else {
         return None;
     };
@@ -412,7 +417,12 @@ fn popitem(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<V
     finish_pop(rt, storage, key, value)
 }
 
-fn trace_popitem(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+fn trace_popitem(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
     let [last] = match clinic::bind(rt, &POPITEM, args, names) {
         Ok(args) => args,
         Err(err) => return Some(Err(err)),
@@ -457,12 +467,13 @@ fn trace_move_to_end(
         Err(err) => return Some(Err(err)),
     };
     let storage = table(this);
-    Some(dict::move_ordered_key_fast(rt, storage, key, trace_last(last)?)?.map(|moved| {
-        finish_move(rt, storage, moved)
-    }))
+    Some(
+        dict::move_ordered_key_fast(rt, storage, key, trace_last(last)?)?
+            .map(|moved| finish_move(rt, storage, moved)),
+    )
 }
 
-fn trace_last(last: Value) -> Option<bool> {
+const fn trace_last(last: Value) -> Option<bool> {
     match last {
         Value::MISSING | Value::TRUE => Some(true),
         Value::FALSE => Some(false),

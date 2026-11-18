@@ -146,7 +146,6 @@ fn enter_branch(
     Ok(at + 1)
 }
 
-
 /// CPython's simple lowercase mapping, accepting the complete unsigned C range.
 pub(super) fn lower(ch: u32) -> u32 {
     if ch > 0x10ffff {
@@ -469,7 +468,8 @@ pub(super) fn run(
         && matches!(code.get(entry + 1), Some(0 | 2));
     while beginning <= last_start {
         if let Some(prefix) = filter {
-            let Some((found, complete_width)) = prefix.find(vm, subject, beginning, end, &mut steps)?
+            let Some((found, complete_width)) =
+                prefix.find(vm, subject, beginning, end, &mut steps)?
             else {
                 break;
             };
@@ -677,7 +677,13 @@ pub(super) fn run(
                         }
                         7 => {
                             match viable_branch(
-                                vm, code, subject, pc + 1, state.pos, end, &mut steps,
+                                vm,
+                                code,
+                                subject,
+                                pc + 1,
+                                state.pos,
+                                end,
+                                &mut steps,
                             )? {
                                 Some(at) => {
                                     next = enter_branch(

@@ -6,10 +6,10 @@
 //! parameter checks, messages and docstrings.
 
 mod compressor;
+mod decompressor;
 mod dict;
 mod docs;
 mod ffi;
-mod decompressor;
 
 use core::ffi::{CStr, c_int, c_uint, c_void};
 
@@ -78,9 +78,7 @@ impl Operation {
             Self::Decompress => "Unable to decompress Zstandard data: ",
             Self::Compress => "Unable to compress Zstandard data: ",
             Self::SetPledgedInputSize => "Unable to set pledged uncompressed content size: ",
-            Self::LoadDDict => {
-                "Unable to load Zstandard dictionary or prefix for decompression: "
-            }
+            Self::LoadDDict => "Unable to load Zstandard dictionary or prefix for decompression: ",
             Self::LoadCDict => "Unable to load Zstandard dictionary or prefix for compression: ",
             Self::GetCBounds => "Unable to get zstd compression parameter bounds: ",
             Self::GetDBounds => "Unable to get zstd decompression parameter bounds: ",
@@ -163,7 +161,10 @@ fn parameter_error(rt: &mut Rt, is_compress: bool, key: c_int, value: c_int) -> 
     let name = list
         .iter()
         .find(|(parameter, _)| *parameter == key)
-        .map_or_else(|| format!("unknown parameter (key {key})"), |(_, name)| (*name).to_owned());
+        .map_or_else(
+            || format!("unknown parameter (key {key})"),
+            |(_, name)| (*name).to_owned(),
+        );
     let bounds = parameter_bounds(is_compress, key);
     if ffi::is_error(bounds.error) {
         return rt.raise(
@@ -228,9 +229,7 @@ fn for_each_option(
         if forbidden.is_some_and(|ty| rt.type_of(key) == ty) {
             return Err(rt.raise(
                 Exc::TypeError,
-                format!(
-                    "{forbidden_name} options dictionary key must not be a {other} attribute"
-                ),
+                format!("{forbidden_name} options dictionary key must not be a {other} attribute"),
             ));
         }
         let key = as_int(rt, key)?;
@@ -292,12 +291,7 @@ fn is_dict(rt: &mut Rt, value: Value) -> bool {
 // ---- module functions ----
 
 /// A bytes argument (`PyBytes_Check`), `_PyArg_BadArgument` otherwise.
-fn bytes_argument(
-    rt: &mut Rt,
-    function: &str,
-    position: usize,
-    value: Value,
-) -> PyResult<Vec<u8>> {
+fn bytes_argument(rt: &mut Rt, function: &str, position: usize, value: Value) -> PyResult<Vec<u8>> {
     if !rt.has_type_flags(value, TypeFlags::BYTES_SUBCLASS) {
         return Err(rt.raise(
             Exc::TypeError,
@@ -609,8 +603,11 @@ static METHODS: &[MethodDef] = &[
         .with_doc(docs::GET_FRAME_SIZE),
     MethodDef::method("get_frame_info", NativeFn::Keywords(get_frame_info))
         .with_doc(docs::GET_FRAME_INFO),
-    MethodDef::method("set_parameter_types", NativeFn::Keywords(set_parameter_types))
-        .with_doc(docs::SET_PARAMETER_TYPES),
+    MethodDef::method(
+        "set_parameter_types",
+        NativeFn::Keywords(set_parameter_types),
+    )
+    .with_doc(docs::SET_PARAMETER_TYPES),
 ];
 
 /// Creates a non-subclassable native type of `compression.zstd` once per interpreter.
@@ -658,6 +655,10 @@ fn add_end_directives(rt: &mut Rt, ty: Gc<Type>) -> PyResult<()> {
 
 /// Creates `_zstd`.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    // A missing library fails the import, as a missing dependency of CPython's extension does.
+    #[cfg(x2_dlopen_zstd)]
+    ffi::load_system_library()
+        .map_err(|message| vm.rt.raise(objects::Exc::ImportError, message.to_owned()))?;
     let module = crate::module::new(vm, "_zstd")?;
     let doc = string::from_str(&mut vm.rt, docs::MODULE)?;
     crate::module::add(vm, module, "__doc__", doc)?;

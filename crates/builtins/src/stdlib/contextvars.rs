@@ -130,6 +130,17 @@ fn current_context(rt: &mut Rt) -> PyResult<Value> {
     Ok(current)
 }
 
+/// Drops the running thread's current context, as `PyThreadState_Clear` does when a thread
+/// ends; true when that context held any variable.
+pub fn clear_thread_context(vm: &mut VmThread) -> bool {
+    let context = vm.state(&CURRENT_CONTEXT);
+    if context.is_unbound() {
+        return false;
+    }
+    vm.set_state(&CURRENT_CONTEXT, Value::UNBOUND);
+    field(&vm.rt, context, SIZE) != small(0)
+}
+
 fn missing(rt: &mut Rt) -> Value {
     vm(rt).state(&TOKEN_MISSING)
 }
@@ -543,6 +554,29 @@ fn var_set(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     Ok(token)
 }
 
+/// The trace bodies (`MethodDef::with_trace`) of `ContextVar.get` and `.set`: the context's
+/// mapping is keyed by the variables themselves (identity hashes, no `__eq__`), so neither
+/// runs Python, and each completes or raises before an observable effect.
+fn trace_var_get(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    (args.len() <= 1 && names.is_none() && traced_state(rt, this)).then(|| var_get(rt, this, args))
+}
+
+fn trace_var_set(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[value] = args else {
+        return None;
+    };
+    (names.is_none() && traced_state(rt, this)).then(|| var_set(rt, this, value))
+}
+
+/// True when the trace bodies may run: `this` is an exact `ContextVar` and the current
+/// context is none yet or an exact `Context` (anything else refuses before any effect).
+fn traced_state(rt: &mut Rt, this: Value) -> bool {
+    let vm = vm(rt);
+    let current = vm.state(&CURRENT_CONTEXT);
+    vm.is_registered_exact(this, &CONTEXT_VAR_TYPE)
+        && (current.is_unbound() || vm.is_registered_exact(current, &CONTEXT_TYPE))
+}
+
 fn token_error(rt: &mut Rt, token: Value, exc: Exc, suffix: &'static str) -> objects::Raised {
     let text = repr::repr(rt, token);
     match text {
@@ -715,6 +749,34 @@ fn context_run(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
     vm(rt).set_state(&CURRENT_CONTEXT, previous);
     store(rt, this, ENTERED, Value::FALSE);
     result
+}
+
+/// The context `callee` enters when it is `Context.run` bound to a `Context` that is not
+/// entered: the call an asyncio task step runs in (ADR 0121, `asyncio::probe_step`).
+pub fn run_target(rt: &Rt, callee: Value) -> Option<Value> {
+    let Some(descr::NativeEntry::Bound { def, bound }) = descr::native_entry(callee) else {
+        return None;
+    };
+    (core::ptr::eq(def, &CONTEXT_METHODS[CONTEXT_RUN]) && field(rt, bound, ENTERED) != Value::TRUE)
+        .then_some(bound)
+}
+
+/// `Context.run`'s entry into `context` (not entered, [`run_target`]): returns the context
+/// current before, which [`run_exit`] restores.
+pub fn run_enter(vm: &mut VmThread, context: Value) -> Value {
+    let previous = vm.state(&CURRENT_CONTEXT);
+    store(&vm.rt, context, ENTERED, Value::TRUE);
+    vm.set_state(&CURRENT_CONTEXT, context);
+    previous
+}
+
+/// `Context.run`'s exit from the current context back to `previous` ([`run_enter`]'s).
+pub fn run_exit(vm: &mut VmThread, previous: Value) {
+    let current = vm.state(&CURRENT_CONTEXT);
+    if vm.is_registered_exact(current, &CONTEXT_TYPE) {
+        store(&vm.rt, current, ENTERED, Value::FALSE);
+    }
+    vm.set_state(&CURRENT_CONTEXT, previous);
 }
 
 /// `PyContext_Enter`: makes `context` (a `Context`) current, remembering the previous one;
@@ -994,8 +1056,9 @@ static VAR_METHODS: &[MethodDef] = &[
             max: 1,
             f: var_get,
         },
-    ),
-    MethodDef::method("set", NativeFn::OneArg(var_set)),
+    )
+    .with_trace(trace_var_get),
+    MethodDef::method("set", NativeFn::OneArg(var_set)).with_trace(trace_var_set),
     MethodDef::method("reset", NativeFn::OneArg(var_reset)),
     MethodDef::class_method("__class_getitem__", NativeFn::OneArg(generic)),
 ];
@@ -1016,6 +1079,9 @@ static TOKEN_METHODS: &[MethodDef] = &[
     MethodDef::class_method("__class_getitem__", NativeFn::OneArg(generic)),
     MethodDef::none("__hash__"),
 ];
+/// The index of `run` in [`CONTEXT_METHODS`].
+const CONTEXT_RUN: usize = 1;
+
 static CONTEXT_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(context_new)),
     MethodDef::method("run", NativeFn::Keywords(context_run)),
@@ -1085,7 +1151,18 @@ fn ensure_type(
 }
 
 /// Creates the `_contextvars` native module, retaining canonical types across reimports.
+/// [`vm::frame::ContextHooks::target`]: [`run_target`].
+fn hook_target(vm: &VmThread, callee: Value) -> Option<Value> {
+    run_target(&vm.rt, callee)
+}
+
+/// Creates the native `_contextvars` module and installs the context hooks.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    vm.set_context_hooks(vm::frame::ContextHooks {
+        target: hook_target,
+        enter: run_enter,
+        exit: run_exit,
+    });
     let context = ensure_type(
         vm,
         &CONTEXT_TYPE,

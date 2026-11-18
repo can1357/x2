@@ -195,9 +195,9 @@ pub(super) fn call_ex<T: Send>(
                 None => Ok(false),
                 // A closed socket counts as ready, as in CPython's `internal_select`.
                 Some(_) if descriptor < 0 => Ok(true),
-                Some(interval) => release::released(rt, || {
-                    wait_ready(descriptor, writing, connect, interval)
-                }),
+                Some(interval) => {
+                    release::released(rt, || wait_ready(descriptor, writing, connect, interval))
+                }
             };
             match ready {
                 Ok(true) => {}
@@ -241,12 +241,11 @@ pub(super) fn sock_call<T: Send>(
 /// Pins a `y*` argument for a send that runs with the GIL released.
 fn pin_readable(rt: &mut Rt, value: Value) -> PyResult<(PinnedView, RawSlice)> {
     let pinned = buffer::get(rt, value, BufferFlags::SIMPLE)?.detach();
-    match pinned.as_raw() {
-        Some(data) => Ok((pinned, data)),
-        None => {
-            pinned.release(rt);
-            Err(os_error(rt, libc::EFAULT))
-        }
+    if let Some(data) = pinned.as_raw() {
+        Ok((pinned, data))
+    } else {
+        pinned.release(rt);
+        Err(os_error(rt, libc::EFAULT))
     }
 }
 
@@ -275,12 +274,11 @@ fn pin_writable(
             return Err(error);
         }
     };
-    match pinned.as_raw_mut() {
-        Some(output) => Ok((pinned, output)),
-        None => {
-            pinned.release(rt);
-            Err(os_error(rt, libc::EFAULT))
-        }
+    if let Some(output) = pinned.as_raw_mut() {
+        Ok((pinned, output))
+    } else {
+        pinned.release(rt);
+        Err(os_error(rt, libc::EFAULT))
     }
 }
 
@@ -475,18 +473,19 @@ fn finalize(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 /// Accepts one connection as a close-on-exec descriptor, returning `errno` on failure.
-fn accept_raw(descriptor: c_int, address: &mut SockAddr) -> Result<c_int, c_int> {
+fn accept_raw(descriptor: c_int, address: &mut SockAddr, family: c_int) -> Result<c_int, c_int> {
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: address is writable sockaddr storage with its length.
-        let accepted = unsafe {
-            libc::accept4(
-                descriptor,
-                address.as_mut_ptr(),
-                &raw mut address.len,
-                libc::SOCK_CLOEXEC,
-            )
+        // An `AF_ALG` socket accepts no address (the kernel aborts the call): CPython passes
+        // none and returns `None` for it.
+        let (name, length) = if family == libc::AF_ALG {
+            address.len = 0;
+            (core::ptr::null_mut(), core::ptr::null_mut())
+        } else {
+            (address.as_mut_ptr(), &raw mut address.len)
         };
+        // SAFETY: name/length are null or address's writable storage and its length.
+        let accepted = unsafe { libc::accept4(descriptor, name, length, libc::SOCK_CLOEXEC) };
         if accepted < 0 {
             Err(errno())
         } else {
@@ -495,6 +494,7 @@ fn accept_raw(descriptor: c_int, address: &mut SockAddr) -> Result<c_int, c_int>
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = family;
         // SAFETY: address is writable sockaddr storage with its length.
         let accepted =
             unsafe { libc::accept(descriptor, address.as_mut_ptr(), &raw mut address.len) };
@@ -512,9 +512,10 @@ fn accept_raw(descriptor: c_int, address: &mut SockAddr) -> Result<c_int, c_int>
 
 fn accept(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let sock = state(rt, &this)?;
+    let family = sock.family.get();
     let (descriptor, address) = sock_call(rt, sock, false, |fd| {
         let mut address = SockAddr::empty();
-        accept_raw(fd, &mut address).map(|accepted| (accepted, address))
+        accept_raw(fd, &mut address, family).map(|accepted| (accepted, address))
     })?;
     let address = match address::to_python(rt, &address) {
         Ok(address) => address,
@@ -529,7 +530,7 @@ fn accept(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn bind_address(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     let sock = state(rt, &this)?;
-    let address = address::parse(rt, sock.family.get(), value, "bind")?;
+    let address = address::parse_for(rt, sock, value, "bind")?;
     audit(rt, "socket.bind", &[this, value])?;
     // SAFETY: address holds len initialized bytes of a sockaddr.
     if unsafe { libc::bind(sock.fd.get(), address.as_ptr(), address.len) } < 0 {
@@ -604,7 +605,7 @@ fn internal_connect(
 
 fn connect(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     let sock = state(rt, &this)?;
-    let address = address::parse(rt, sock.family.get(), value, "connect")?;
+    let address = address::parse_for(rt, sock, value, "connect")?;
     audit(rt, "socket.connect", &[this, value])?;
     internal_connect(rt, sock, &address, true)?;
     Ok(Value::NONE)
@@ -612,7 +613,7 @@ fn connect(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
 
 fn connect_ex(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     let sock = state(rt, &this)?;
-    let address = address::parse(rt, sock.family.get(), value, "connect_ex")?;
+    let address = address::parse_for(rt, sock, value, "connect_ex")?;
     audit(rt, "socket.connect", &[this, value])?;
     let code = internal_connect(rt, sock, &address, false)?;
     Ok(small(i64::from(code)))
@@ -642,7 +643,7 @@ fn name_of(rt: &mut Rt, this: Value, peer: bool) -> PyResult<Value> {
     if result < 0 {
         return Err(last_error(rt));
     }
-    address::to_python(rt, &address)
+    address::to_python_for(rt, sock, &address)
 }
 
 fn getsockname(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -1045,7 +1046,7 @@ fn sendto(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     // SAFETY: the view stays pinned until `with_pinned` releases it.
     let payload = unsafe { payload.as_slice() };
     let sent = with_pinned(rt, pinned, |rt| {
-        let address = address::parse(rt, sock.family.get(), target, "sendto")?;
+        let address = address::parse_for(rt, sock, target, "sendto")?;
         audit(rt, "socket.sendto", &[this, target])?;
         let timeout = sock.timeout.get();
         call_ex(rt, sock, true, false, timeout, |fd| {
@@ -1162,6 +1163,10 @@ static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("recv", NativeFn::Positional { min: 1, max: 2, f: recv }).with_doc(
         "recv(buffersize[, flags]) -> data\n\nReceive up to buffersize bytes from the socket.  For the optional flags\nargument, see the Unix manual.  When no data is available, block until\nat least one byte is available or until the remote end is closed.  When\nthe remote end is closed and all data is read, return the empty string.",
+    ),
+    #[cfg(target_os = "linux")]
+    MethodDef::method("sendmsg_afalg", NativeFn::Keywords(super::message::sendmsg_afalg)).with_doc(
+        "sendmsg_afalg([msg], *, op[, iv[, assoclen[, flags=MSG_MORE]]])\n\nSet operation mode, IV and length of associated data for an AF_ALG\noperation socket.",
     ),
     MethodDef::method("recv_into", NativeFn::Keywords(recv_into)).with_doc(
         "recv_into(buffer, [nbytes[, flags]]) -> nbytes_read\n\nA version of recv() that stores its data into a buffer rather than creating\na new string.  Receive up to buffersize bytes from the socket.  If buffersize\nis not specified (or 0), receive up to the size available in the given buffer.\n\nSee recv() for documentation about the flags.",

@@ -17,7 +17,7 @@ use vm::VmThread;
 use super::{
     EXTENSION_CACHE, HIGHEST_PROTOCOL, IMPORT_MAPPING_2TO3, INVERTED_REGISTRY, LoadOptions,
     NAME_MAPPING_2TO3, UNPICKLER_MEMO_PROXY_TYPE, UNPICKLER_TYPE, UNPICKLING_ERROR, bind,
-    call_method_named, import_module, load_options, raise_with_context, registered, repr_text,
+    call_method_named, load_options, raise_with_context, registered, repr_text,
     state, state_dict, unpickling_error, vm,
 };
 
@@ -411,12 +411,7 @@ impl Load<'_> {
 
     /// `_Unpickler_ReadIntoFromFile`: appends exactly `missing` bytes read from the file with
     /// `readinto()` (or `read()` without it) to `data`; fewer is a truncated pickle.
-    fn read_file_exact(
-        &mut self,
-        rt: &mut Rt,
-        missing: usize,
-        data: &mut Vec<u8>,
-    ) -> PyResult<()> {
+    fn read_file_exact(&self, rt: &mut Rt, missing: usize, data: &mut Vec<u8>) -> PyResult<()> {
         let size = int::from_i64(rt, missing as i64)?;
         if let Some(readinto) = self.readinto {
             let bytearray_type = rt.ty(BuiltinType::ByteArray).value(rt);
@@ -682,8 +677,14 @@ impl Load<'_> {
 
     fn load_counted_binbytes(&mut self, rt: &mut Rt, size: usize) -> PyResult<()> {
         let count = self.counted_size(rt, size, "BINBYTES")?;
-        let data = self.read_into(rt, count)?;
-        let value = bytes::from_bytes(rt, &data)?;
+        // A payload already in the input buffer is copied once, into the result.
+        let value = if count <= self.input_len() - self.next {
+            let start = self.read(rt, count)?;
+            bytes::from_bytes(rt, self.bytes_at(start, count))?
+        } else {
+            let data = self.read_into(rt, count)?;
+            bytes::from_bytes(rt, &data)?
+        };
         self.push(rt, value);
         Ok(())
     }
@@ -1717,7 +1718,7 @@ fn unpickler_find_class(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Va
             }
         }
     }
-    let module = import_module(rt, module_name)?;
+    let module = vm::import::import_module(vm(rt), module_name)?;
     if payload(&this).proto.get() >= 4 {
         let Some(text) = Gc::<string::Str>::downcast(global_name) else {
             return attribute::getattr(rt, module, global_name);

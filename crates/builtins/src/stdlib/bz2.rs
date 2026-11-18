@@ -79,8 +79,9 @@ const BZ_IO_ERROR: c_int = -6;
 const BZ_UNEXPECTED_EOF: c_int = -7;
 const BZ_CONFIG_ERROR: c_int = -9;
 
-#[link(name = "bz2")]
-unsafe extern "C" {
+crate::stdlib::system_library::system_functions! {
+    #[link(name = "bz2")]
+    library = "libbz2", dlopen = x2_dlopen_bz2, variable = "X2_LIBBZ2_LIBRARY";
     fn BZ2_bzCompressInit(
         strm: *mut BzStream,
         block_size_100k: c_int,
@@ -719,6 +720,10 @@ pub(super) fn new_type(
 
 /// Creates `_bz2`.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    // A missing library fails the import, as a missing dependency of CPython's extension does.
+    #[cfg(x2_dlopen_bz2)]
+    load_system_library()
+        .map_err(|message| vm.rt.raise(objects::Exc::ImportError, message.to_owned()))?;
     let module = crate::module::new(vm, "_bz2")?;
     let compressor = new_type(
         vm,

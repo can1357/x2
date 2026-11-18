@@ -146,11 +146,13 @@ fn sigtimedwait(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> 
             Err(code) => return Err(error(rt, code, None)),
         }
         vm_of(rt).service_poll()?;
-        let elapsed = started.elapsed();
-        if elapsed >= timeout {
+        let Some(rest) = timeout
+            .checked_sub(started.elapsed())
+            .filter(|rest| !rest.is_zero())
+        else {
             return Ok(Value::NONE);
-        }
-        remaining = timeout - elapsed;
+        };
+        remaining = rest;
     }
 }
 

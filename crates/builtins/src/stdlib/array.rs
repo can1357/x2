@@ -586,8 +586,10 @@ fn exact_array(rt: &mut Rt, code: Code, data: Vec<u8>) -> PyResult<Value> {
     new_array(rt, ty, code, data)
 }
 
+/// Refuses a size change while a reachable consumer holds an export (ADR 0120: unreachable
+/// views are collected first). `array` belongs to a rooted object (the receiver).
 fn resize_check(rt: &mut Rt, array: &ArrayObject) -> PyResult<()> {
-    if array.storage.exports.active() != 0 {
+    if array.storage.exports.held(rt) != 0 {
         return Err(rt.raise(
             Exc::BufferError,
             "cannot resize an array that is exporting buffers",

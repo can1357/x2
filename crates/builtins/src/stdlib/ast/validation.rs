@@ -250,14 +250,14 @@ impl Validate for ExprId {
             Expr::ListComp {
                 elt, generators, ..
             } => {
-                elt.validate(cx, ExprContext::Load)?;
                 generators.validate(cx, ExprContext::Load)?;
+                elt.validate(cx, ExprContext::Load)?;
             }
             Expr::SetComp {
                 elt, generators, ..
             } => {
-                elt.validate(cx, ExprContext::Load)?;
                 generators.validate(cx, ExprContext::Load)?;
+                elt.validate(cx, ExprContext::Load)?;
             }
             Expr::DictComp {
                 key,
@@ -265,17 +265,17 @@ impl Validate for ExprId {
                 generators,
                 ..
             } => {
+                generators.validate(cx, ExprContext::Load)?;
                 key.validate(cx, ExprContext::Load)?;
                 if let Some(value) = value {
                     value.validate(cx, ExprContext::Load)?;
                 }
-                generators.validate(cx, ExprContext::Load)?;
             }
             Expr::GeneratorExp {
                 elt, generators, ..
             } => {
-                elt.validate(cx, ExprContext::Load)?;
                 generators.validate(cx, ExprContext::Load)?;
+                elt.validate(cx, ExprContext::Load)?;
             }
             Expr::Await { value, .. } => {
                 value.validate(cx, ExprContext::Load)?;
@@ -413,14 +413,14 @@ impl Validate for TypeParam {
 }
 impl Validate for Arguments {
     fn validate(self, cx: &mut Validator<'_>, _: ExprContext) -> PyResult<()> {
-        cx.check_arguments(self)?;
         self.posonlyargs.validate(cx, ExprContext::Load)?;
         self.args.validate(cx, ExprContext::Load)?;
         self.vararg.validate(cx, ExprContext::Load)?;
         self.kwonlyargs.validate(cx, ExprContext::Load)?;
-        self.kw_defaults.validate(cx, ExprContext::Load)?;
         self.kwarg.validate(cx, ExprContext::Load)?;
+        cx.check_arguments(self)?;
         self.defaults.validate(cx, ExprContext::Load)?;
+        self.kw_defaults.validate(cx, ExprContext::Load)?;
         Ok(())
     }
 }

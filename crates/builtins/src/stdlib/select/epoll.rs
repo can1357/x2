@@ -69,8 +69,8 @@ fn state<'a>(rt: &mut Rt, this: &'a Value) -> PyResult<&'a Epoll> {
     })
 }
 
-fn open_descriptor(rt: &mut Rt, this: &Value) -> PyResult<c_int> {
-    let descriptor = state(rt, this)?.fd.get();
+fn open_descriptor(rt: &mut Rt, this: Value) -> PyResult<c_int> {
+    let descriptor = state(rt, &this)?.fd.get();
     if descriptor < 0 {
         return Err(rt.raise(Exc::ValueError, "I/O operation on closed epoll object"));
     }
@@ -136,12 +136,12 @@ fn closed(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn fileno(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let descriptor = open_descriptor(rt, &this)?;
+    let descriptor = open_descriptor(rt, this)?;
     Ok(Value::int(i64::from(descriptor)).expect("descriptor fits"))
 }
 
 fn control(rt: &mut Rt, this: Value, operation: c_int, target: c_int, events: u32) -> PyResult<()> {
-    let descriptor = open_descriptor(rt, &this)?;
+    let descriptor = open_descriptor(rt, this)?;
     let mut event = libc::epoll_event {
         events,
         u64: target as u32 as u64,
@@ -185,7 +185,7 @@ fn unregister(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
 /// `poll(timeout=None, maxevents=-1)`: `epoll_wait` with the GIL released.
 fn poll(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [timeout, maximum] = bind(rt, "poll", args, names, ["timeout", "maxevents"], 0)?;
-    open_descriptor(rt, &this)?;
+    open_descriptor(rt, this)?;
     let timeout = if timeout.is_missing() || timeout.is_none() {
         None
     } else {
@@ -263,7 +263,7 @@ fn poll(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
 }
 
 fn enter(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    open_descriptor(rt, &this)?;
+    open_descriptor(rt, this)?;
     Ok(this)
 }
 

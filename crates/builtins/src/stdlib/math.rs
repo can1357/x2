@@ -85,7 +85,7 @@ pub(crate) mod libm {
     /// # Safety
     /// None beyond the C function's: it accepts every binary64.
     #[cfg(target_os = "linux")]
-    pub(crate) unsafe extern "C" fn cbrt(x: f64) -> f64 {
+    pub unsafe extern "C" fn cbrt(x: f64) -> f64 {
         static GLIBC: std::sync::LazyLock<unsafe extern "C" fn(f64) -> f64> =
             std::sync::LazyLock::new(|| {
                 // SAFETY: a lookup of a NUL-terminated name in the global scope, where the
@@ -392,7 +392,11 @@ fn fmax_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     } else if y.is_nan() {
         x
     } else if x == y {
-        if FIRST_OF_EQUAL_ZEROS || !x.is_sign_negative() { x } else { y }
+        if FIRST_OF_EQUAL_ZEROS || !x.is_sign_negative() {
+            x
+        } else {
+            y
+        }
     } else if x > y {
         x
     } else {
@@ -407,7 +411,11 @@ fn fmin_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     } else if y.is_nan() {
         x
     } else if x == y {
-        if FIRST_OF_EQUAL_ZEROS || x.is_sign_negative() { x } else { y }
+        if FIRST_OF_EQUAL_ZEROS || x.is_sign_negative() {
+            x
+        } else {
+            y
+        }
     } else if x < y {
         x
     } else {
@@ -485,8 +493,13 @@ fn pow_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
             0.0
         }
     } else {
-        // SAFETY: pow accepts every finite binary64 pair.
-        let r = unsafe { libm::pow(x, y) };
+        let r = if x > 0.0 {
+            // `x ** y` exactly, half-integer powers included (ADR 0160).
+            float::positive_power(x, y)
+        } else {
+            // SAFETY: pow accepts every finite binary64 pair.
+            unsafe { libm::pow(x, y) }
+        };
         if r.is_nan() || (x == 0.0 && r.is_infinite()) {
             return Err(domain(rt));
         }

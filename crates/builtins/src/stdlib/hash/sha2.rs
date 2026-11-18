@@ -161,7 +161,133 @@ const K32: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+/// One SHA-256 block: with the CPU's SHA extensions when it has them.
 fn compress32(state: &mut [u32; 8], block: &[u8; 64]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sha")
+        && std::arch::is_x86_feature_detected!("ssse3")
+        && std::arch::is_x86_feature_detected!("sse4.1")
+    {
+        // SAFETY: the CPU supports every feature the function enables.
+        unsafe { compress32_sha_ni(state, block) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("sha2") {
+        // SAFETY: the CPU supports every feature the function enables.
+        unsafe { compress32_armv8(state, block) };
+        return;
+    }
+    compress32_portable(state, block);
+}
+
+/// [`compress32`] with the x86 SHA extensions (the round and message-schedule
+/// instructions work on the state as the lane pairs ABEF and CDGH).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3,sse4.1")]
+fn compress32_sha_ni(state: &mut [u32; 8], block: &[u8; 64]) {
+    use core::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_blend_epi16, _mm_set_epi32,
+        _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi32,
+    };
+    let lanes = |words: &[u32]| {
+        _mm_set_epi32(
+            words[3].cast_signed(),
+            words[2].cast_signed(),
+            words[1].cast_signed(),
+            words[0].cast_signed(),
+        )
+    };
+    let mut words = [0u32; 16];
+    for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
+    }
+    let cdab = _mm_shuffle_epi32::<0xB1>(lanes(&state[..4]));
+    let hgfe = _mm_shuffle_epi32::<0x1B>(lanes(&state[4..]));
+    let mut abef = _mm_alignr_epi8::<8>(cdab, hgfe);
+    let mut cdgh = _mm_blend_epi16::<0xF0>(hgfe, cdab);
+    let (abef_start, cdgh_start) = (abef, cdgh);
+    let mut message = [
+        lanes(&words[..4]),
+        lanes(&words[4..8]),
+        lanes(&words[8..12]),
+        lanes(&words[12..]),
+    ];
+    for group in 0..16 {
+        if group >= 4 {
+            let partial = _mm_sha256msg1_epu32(message[group % 4], message[(group + 1) % 4]);
+            let middle = _mm_alignr_epi8::<4>(message[(group + 3) % 4], message[(group + 2) % 4]);
+            message[group % 4] =
+                _mm_sha256msg2_epu32(_mm_add_epi32(partial, middle), message[(group + 3) % 4]);
+        }
+        let input = _mm_add_epi32(message[group % 4], lanes(&K32[4 * group..4 * group + 4]));
+        cdgh = _mm_sha256rnds2_epu32(cdgh, abef, input);
+        abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32::<0x0E>(input));
+    }
+    abef = _mm_add_epi32(abef, abef_start);
+    cdgh = _mm_add_epi32(cdgh, cdgh_start);
+    let feba = _mm_shuffle_epi32::<0x1B>(abef);
+    let dchg = _mm_shuffle_epi32::<0xB1>(cdgh);
+    // SAFETY: a 128-bit vector and four `u32` have the same size, and every bit pattern is
+    // valid for both.
+    let (low, high) = unsafe {
+        (
+            core::mem::transmute::<__m128i, [u32; 4]>(_mm_blend_epi16::<0xF0>(feba, dchg)),
+            core::mem::transmute::<__m128i, [u32; 4]>(_mm_alignr_epi8::<8>(dchg, feba)),
+        )
+    };
+    state[..4].copy_from_slice(&low);
+    state[4..].copy_from_slice(&high);
+}
+
+/// [`compress32`] with the Armv8 SHA-256 instructions.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha2")]
+fn compress32_armv8(state: &mut [u32; 8], block: &[u8; 64]) {
+    use core::arch::aarch64::{
+        vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+        vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+    };
+    // SAFETY: every load reads 16 bytes inside `state` or `block`.
+    let (mut abcd, mut efgh, mut message) = unsafe {
+        (
+            vld1q_u32(state.as_ptr()),
+            vld1q_u32(state.as_ptr().add(4)),
+            [
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr()))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16)))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(32)))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(48)))),
+            ],
+        )
+    };
+    let (abcd_start, efgh_start) = (abcd, efgh);
+    for group in 0..16 {
+        if group >= 4 {
+            message[group % 4] = vsha256su1q_u32(
+                vsha256su0q_u32(message[group % 4], message[(group + 1) % 4]),
+                message[(group + 2) % 4],
+                message[(group + 3) % 4],
+            );
+        }
+        // SAFETY: the load reads four of the 64 round constants.
+        let constants = unsafe { vld1q_u32(K32.as_ptr().add(4 * group)) };
+        let input = vaddq_u32(message[group % 4], constants);
+        let previous = abcd;
+        abcd = vsha256hq_u32(previous, efgh, input);
+        efgh = vsha256h2q_u32(efgh, previous, input);
+    }
+    abcd = vaddq_u32(abcd, abcd_start);
+    efgh = vaddq_u32(efgh, efgh_start);
+    // SAFETY: both stores write 16 bytes inside `state`.
+    unsafe {
+        vst1q_u32(state.as_mut_ptr(), abcd);
+        vst1q_u32(state.as_mut_ptr().add(4), efgh);
+    }
+}
+
+/// [`compress32`] in portable code.
+fn compress32_portable(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut schedule = [0u32; 64];
     for (word, bytes) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
         *word = u32::from_be_bytes(*bytes);

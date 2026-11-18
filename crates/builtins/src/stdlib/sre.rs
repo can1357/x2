@@ -56,7 +56,10 @@ struct PatternData {
 unsafe impl native::NativeObject for PatternData {
     fn external_bytes(&self) -> usize {
         self.code.capacity() * size_of::<u32>()
-            + self.prefix.as_ref().map_or(0, prefix::Prefix::external_bytes)
+            + self
+                .prefix
+                .as_ref()
+                .map_or(0, prefix::Prefix::external_bytes)
     }
 }
 
@@ -900,7 +903,8 @@ fn literal_sub(
         }
         (Subject::Bytes(source), _, Some(repl)) => (bytes::as_bytes(source), bytes::as_bytes(repl)),
         (Subject::Export(span), _, Some(repl))
-            if native::get::<buffer::MemoryView>(&owner).is_some_and(buffer::MemoryView::immutable) =>
+            if native::get::<buffer::MemoryView>(&owner)
+                .is_some_and(buffer::MemoryView::immutable) =>
         {
             // SAFETY: this is the pinned export of this exact memoryview, whose
             // storage (not just this alias) is immutable even across cursor polls.

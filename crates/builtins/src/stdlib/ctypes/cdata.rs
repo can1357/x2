@@ -446,7 +446,8 @@ pub fn resize(rt: &mut Rt, object: Value, size: isize) -> PyResult<()> {
             "Memory cannot be resized because this object doesn't own it",
         ));
     }
-    if data.exports.active() != 0 {
+    // Unreachable views are collected first (ADR 0120).
+    if data.exports.held(rt) != 0 {
         return Err(rt.raise(
             Exc::BufferError,
             "Existing exports of data: object cannot be re-sized",

@@ -18,6 +18,19 @@ static SCHED_FIELDS: &[objects::structseq::StructSeqField] =
 static SCHED_NEW: MethodDef = MethodDef::new(NativeFn::Keywords(sched_param_new));
 
 #[cfg(target_os = "linux")]
+static SCHED_REDUCE: MethodDef =
+    MethodDef::method("__reduce__", NativeFn::NoArgs(sched_param_reduce));
+
+/// `sched_param.__reduce__`: `(type(self), (self.sched_priority,))`, as CPython's.
+#[cfg(target_os = "linux")]
+fn sched_param_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let class = rt.type_of(this).value(rt);
+    let priority = objects::container::getitem(rt, this, Value::int(0).expect("zero"))?;
+    let args = tuple::from_slice(rt, &[priority])?;
+    tuple::from_slice(rt, &[class, args])
+}
+
+#[cfg(target_os = "linux")]
 fn sched_param_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [priority] = bind(rt, "sched_param", args, names, ["sched_priority"], 1, 1)?;
     let class = Gc::<objects::Type>::downcast(class).expect("sched_param class");
@@ -44,7 +57,10 @@ fn install_scheduler(vm: &mut VmThread, module: Value) -> PyResult<()> {
         let key = intern::intern_static(&mut vm.rt, "__new__")?;
         let namespace = Gc::<dict::Dict>::downcast(class.dict.get()).expect("type namespace");
         dict::setitem(&mut vm.rt, namespace, key, constructor)?;
-        objects::slots::refresh(&mut vm.rt, class);
+        let reduce = objects::descr::from_method_def(&mut vm.rt, class, &SCHED_REDUCE)?;
+        let key = intern::intern_static(&mut vm.rt, "__reduce__")?;
+        dict::setitem(&mut vm.rt, namespace, key, reduce)?;
+        objects::slots::refresh(&vm.rt, class);
         vm.register_type(&SCHED_PARAM, class);
         class
     };

@@ -210,6 +210,10 @@ fn deadline(rt: &mut Rt, timeout: Value) -> PyResult<libc::timespec> {
     let whole = seconds as i64;
     let nanos = (1e9 * (seconds - whole as f64) + 0.5) as i64;
     let mut sec = now.tv_sec + whole;
+    #[cfg_attr(
+        target_os = "linux",
+        expect(clippy::useless_conversion, reason = "`suseconds_t` is `i32` on macOS")
+    )]
     let mut nsec = i64::from(now.tv_usec) * 1000 + nanos;
     sec += nsec / 1_000_000_000;
     nsec %= 1_000_000_000;

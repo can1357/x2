@@ -135,9 +135,13 @@ fn is_number(rt: &Rt, value: Value) -> bool {
         return true;
     }
     let ty = rt.type_of(value);
-    [objects::Slot::Index, objects::Slot::Int, objects::Slot::Float]
-        .into_iter()
-        .any(|slot| ty.slot(slot).is_some())
+    [
+        objects::Slot::Index,
+        objects::Slot::Int,
+        objects::Slot::Float,
+    ]
+    .into_iter()
+    .any(|slot| ty.slot(slot).is_some())
         || objects::mro::is_subtype(ty, rt.ty(BuiltinType::Complex))
 }
 

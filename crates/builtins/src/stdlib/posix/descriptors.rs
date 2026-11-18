@@ -71,18 +71,11 @@ fn read(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             "Python int too large to convert to C ssize_t",
         )
     })?;
-    let mut buffer = Vec::<u8>::new();
-    buffer
-        .try_reserve_exact(length)
-        .map_err(|_| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
-    let count =
-        super::fd::read_uninit(rt, descriptor, &mut buffer.spare_capacity_mut()[..length])?
-            .map_err(|errno| os_error(rt, errno, Value::NONE, Value::NONE))?;
-    // SAFETY: read_uninit initialized exactly this prefix of the reserved capacity.
-    unsafe {
-        buffer.set_len(count);
-    }
-    bytes::from_bytes(rt, &buffer)
+    // Straight into the result's payload, without an intermediate buffer.
+    bytes::from_filled(rt, length, |rt, payload| {
+        super::fd::read_uninit(rt, descriptor, payload)
+    })?
+    .map_err(|errno| os_error(rt, errno, Value::NONE, Value::NONE))
 }
 
 fn write(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -347,11 +340,21 @@ macro_rules! identity {
 identity!(getpid);
 identity!(getppid);
 
-fn trace_getpid(rt: &mut Rt, bound: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+fn trace_getpid(
+    rt: &mut Rt,
+    bound: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
     (args.is_empty() && names.is_none()).then(|| getpid(rt, bound))
 }
 
-fn trace_getppid(rt: &mut Rt, bound: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+fn trace_getppid(
+    rt: &mut Rt,
+    bound: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
     (args.is_empty() && names.is_none()).then(|| getppid(rt, bound))
 }
 identity!(getuid);
@@ -366,33 +369,44 @@ fn urandom(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
         return Err(rt.raise(Exc::ValueError, "negative argument not allowed"));
     }
     let length = length as usize;
-    let mut buffer = Vec::<u8>::new();
-    buffer
-        .try_reserve_exact(length)
-        .map_err(|_| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
-    let mut initialized = 0;
-    while initialized < length {
-        let count = (length - initialized).min(256);
-        // SAFETY: the reserved buffer has count writable bytes at this offset.
-        // getentropy accepts at most 256 bytes and initializes them all on success.
-        let result =
-            unsafe { libc::getentropy(buffer.as_mut_ptr().add(initialized).cast(), count) };
-        if result == 0 {
-            initialized += count;
-        } else {
-            let errno = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            if errno != libc::EINTR {
-                return Err(os_error(rt, errno, Value::NONE, Value::NONE));
-            }
-        }
+    // Straight into the result's payload with the GIL released, as CPython's `py_getrandom`
+    // and `py_getentropy`: the pages of a large result are first touched off the GIL.
+    bytes::from_filled(rt, length, |rt, payload| {
+        let mut filled = 0;
+        let done = release::syscall(rt, || fill_random(payload, &mut filled))?;
+        Ok(done.map(|()| length))
+    })?
+    .map_err(|errno| os_error(rt, errno, Value::NONE, Value::NONE))
+}
+
+/// Fills `payload[*filled..]` from the kernel's random number generator; `*filled` keeps the
+/// progress across an `EINTR`, which [`release::syscall`] retries after the signal handlers.
+fn fill_random(
+    payload: &mut [core::mem::MaybeUninit<u8>],
+    filled: &mut usize,
+) -> Result<(), libc::c_int> {
+    while *filled < payload.len() {
+        *filled += random_chunk(&mut payload[*filled..])?;
     }
-    // SAFETY: every byte in the reserved prefix was initialized by successful getentropy calls.
-    unsafe {
-        buffer.set_len(length);
-    }
-    bytes::from_bytes(rt, &buffer)
+    Ok(())
+}
+
+/// One `getrandom(2)` call: the length of the prefix of `rest` it initialized.
+#[cfg(target_os = "linux")]
+fn random_chunk(rest: &mut [core::mem::MaybeUninit<u8>]) -> Result<usize, libc::c_int> {
+    // SAFETY: `rest` is writable for its length; getrandom initializes the prefix it reports.
+    release::check_size(unsafe { libc::getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) })
+}
+
+/// One `getentropy(3)` call (at most 256 bytes): the length of the prefix of `rest` it
+/// initialized.
+#[cfg(not(target_os = "linux"))]
+fn random_chunk(rest: &mut [core::mem::MaybeUninit<u8>]) -> Result<usize, libc::c_int> {
+    let count = rest.len().min(256);
+    // SAFETY: `rest` is writable for at least `count` bytes; getentropy initializes all of
+    // them on success.
+    release::check(unsafe { libc::getentropy(rest.as_mut_ptr().cast(), count) })?;
+    Ok(count)
 }
 
 fn strerror(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
@@ -642,6 +656,7 @@ pub fn capi_after_fork_parent(vm: &mut VmThread) -> PyResult<()> {
 /// lock, then the `after_in_child` callbacks in registration order.
 pub fn capi_after_fork_child(vm: &mut VmThread) -> PyResult<()> {
     after_fork_child(&mut vm.rt);
+    crate::stdlib::remote_debugging::after_fork_child(vm);
     crate::stdlib::imp::release_after_fork(vm);
     run_callbacks(&mut vm.rt, 1)
 }
@@ -656,7 +671,10 @@ fn warn_about_fork_with_threads(rt: &mut Rt, name: &str) -> PyResult<()> {
     }
     // SAFETY: getpid has no preconditions.
     let pid = unsafe { libc::getpid() };
-    let category = vm.rt.ty(objects::BuiltinType::DeprecationWarning).value(&vm.rt);
+    let category = vm
+        .rt
+        .ty(objects::BuiltinType::DeprecationWarning)
+        .value(&vm.rt);
     vm.warn(
         category,
         &format!(
@@ -711,6 +729,8 @@ fn fork(rt: &mut Rt, _: Value) -> PyResult<Value> {
         .unwrap_or(libc::EIO);
     if pid == 0 {
         after_fork_child(rt);
+        // SAFETY: native calls run on their VmThread's runtime.
+        crate::stdlib::remote_debugging::after_fork_child(unsafe { VmThread::from_rt(rt) });
     }
     // SAFETY: native calls run on their VmThread's runtime.
     crate::stdlib::imp::release_after_fork(unsafe { VmThread::from_rt(rt) });
@@ -751,6 +771,8 @@ fn forkpty(rt: &mut Rt, _: Value) -> PyResult<Value> {
         .unwrap_or(libc::EIO);
     if pid == 0 {
         after_fork_child(rt);
+        // SAFETY: native calls run on their VmThread's runtime.
+        crate::stdlib::remote_debugging::after_fork_child(unsafe { VmThread::from_rt(rt) });
     }
     // SAFETY: native calls run on their VmThread's runtime.
     crate::stdlib::imp::release_after_fork(unsafe { VmThread::from_rt(rt) });
@@ -760,6 +782,10 @@ fn forkpty(rt: &mut Rt, _: Value) -> PyResult<Value> {
     }
     if pid < 0 {
         return Err(os_error(rt, errno, Value::NONE, Value::NONE));
+    }
+    if pid > 0 {
+        // The parent's master end is non-inheritable, as CPython makes it (PEP 446).
+        super::fd::set_cloexec(rt, master)?;
     }
     let pid = int::from_i64(rt, i64::from(pid))?;
     let master = int::from_i64(rt, i64::from(master))?;
@@ -868,26 +894,25 @@ pub(super) fn environment_argv(
     environment: Value,
     function: &str,
 ) -> PyResult<Vec<CString>> {
-    let items_name = intern::intern_static(rt, "items")?;
-    let items = objects::attribute::getattr_opt(rt, environment, items_name)?;
-    let Some(items) = items else {
+    // CPython's `parse_envlist`: a mapping (`__getitem__`), whose `keys()` and `values()` are
+    // taken whole before any item is converted (a key's `__fspath__` may mutate them).
+    let getitem = intern::intern_static(rt, "__getitem__")?;
+    if objects::attribute::getattr_opt(rt, environment, getitem)?.is_none() {
         return Err(rt.raise(
             Exc::TypeError,
             format!("{function}: environment must be a mapping object"),
         ));
-    };
-    let items = call::call(rt, items, &[], Value::NONE)?;
-    let iterator = objects::container::iter(rt, items)?;
+    }
+    let keys = mapping_view(rt, environment, "keys")?;
+    let values = mapping_view(rt, environment, "values")?;
     let mut variables = Vec::new();
-    while let Some(pair) = objects::container::next(rt, iterator)? {
-        let pair = objects::typeops::sequence_tuple(rt, pair)?;
-        let pair = Gc::<tuple::Tuple>::downcast(pair).expect("tuple");
-        if tuple::len(pair) != 2 {
-            return Err(rt.raise(Exc::TypeError, "environment item must be a pair"));
-        }
-        // `PyUnicode_FSConverter` for both, as CPython's `parse_envlist`.
-        let key = crate::stdlib::posixsubprocess::fs_path(rt, tuple::item(pair, 0))?;
-        let content = crate::stdlib::posixsubprocess::fs_path(rt, tuple::item(pair, 1))?;
+    for index in 0..tuple::len(keys) {
+        let Some(value) = tuple::item_at(values, index) else {
+            return Err(rt.raise(Exc::IndexError, "list index out of range"));
+        };
+        // `PyUnicode_FSConverter` for both.
+        let key = crate::stdlib::posixsubprocess::fs_path(rt, tuple::item(keys, index))?;
+        let content = crate::stdlib::posixsubprocess::fs_path(rt, value)?;
         // A leading '=' is part of the name (`strchr(key + 1, '=')`).
         if key.as_bytes().is_empty() || key.as_bytes()[1..].contains(&b'=') {
             return Err(rt.raise(Exc::ValueError, "illegal environment variable name"));
@@ -898,6 +923,15 @@ pub(super) fn environment_argv(
         variables.push(CString::new(entry).expect("validated environment"));
     }
     Ok(variables)
+}
+
+/// `list(mapping.<method>())` as a tuple (`PyMapping_Keys`/`PyMapping_Values`).
+fn mapping_view(rt: &mut Rt, mapping: Value, method: &'static str) -> PyResult<Gc<tuple::Tuple>> {
+    let name = intern::intern_static(rt, method)?;
+    let bound = objects::attribute::getattr(rt, mapping, name)?;
+    let view = call::call(rt, bound, &[], Value::NONE)?;
+    let items = objects::typeops::sequence_tuple(rt, view)?;
+    Ok(Gc::<tuple::Tuple>::downcast(items).expect("tuple"))
 }
 
 macro_rules! wait_flag {

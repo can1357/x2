@@ -183,13 +183,15 @@ fn save(rt: &mut Rt, garbage: Option<Gc<List>>, report: bool) -> PyResult<()> {
     let Some(garbage) = garbage else {
         return Ok(());
     };
-    let saved: Vec<Value> = rt
+    let mut saved: Vec<Value> = rt
         .heap_mut()
         .take_saved_garbage()
         .into_iter()
         // SAFETY: the heap kept each saved object alive until this hand-over.
         .map(|object| unsafe { rt.box_object(object) })
         .collect();
+    // The C-only members of the garbage, as the C API kept them (rooted until this call).
+    saved.extend(capi::take_saved_garbage(rt));
     // The heap no longer roots them: root the copies while the list grows (G1).
     let mut roots = RootRange::new(saved.as_ptr(), saved.len());
     // SAFETY: `roots` stays on this frame until unlinked, and `saved` is not resized.
@@ -279,6 +281,20 @@ pub(super) fn objects(rt: &Rt, mut visitor: impl FnMut(Value)) {
 pub(super) fn referents(rt: &Rt, value: Value, mut visitor: impl FnMut(Value)) {
     let Some(object) = objects::object_of(value) else {
         return;
+    };
+    // The runtime's private markers (an unset slot, a missing entry, a cleared cell) are no
+    // Python objects: handing one out would let it into containers whose iteration it ends.
+    let mut visitor = |referent: Value| {
+        let private = [
+            Value::UNBOUND,
+            Value::NO_SELF,
+            Value::MISSING,
+            Value::ERR,
+            Value::CLEARED,
+        ];
+        if !private.contains(&referent) {
+            visitor(referent);
+        }
     };
     let direct = if let Some(list) = objects::Gc::<objects::list::List>::downcast(value) {
         for index in (0..objects::list::len(list)).rev() {

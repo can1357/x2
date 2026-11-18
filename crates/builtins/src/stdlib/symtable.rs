@@ -12,8 +12,8 @@ use frontend::scope::{ScopeId, ScopeKind, SymbolFlags, SymbolScope, SymbolTable}
 use objects::string::Str;
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
-    Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, TypeFlags, attribute, buffer, bytes,
-    call, dict, instance, int, intern, list, string,
+    Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, TypeFlags, attribute, buffer, bytes, call,
+    dict, instance, int, intern, list, string,
 };
 use vm::{TypeKey, VmThread};
 
@@ -110,7 +110,7 @@ fn represent(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let lineno = Gc::<Str>::downcast(lineno).expect("repr str");
     string::from_str(
         rt,
-        &format!("<symtable entry {}({}), line {}>", &*name, &*id, &*lineno),
+        &format!("<symtable entry {}({}), line {}>", *name, *id, *lineno),
     )
 }
 
@@ -231,11 +231,13 @@ fn filename_text(rt: &mut Rt, filename: Value) -> PyResult<String> {
         || rt.has_type_flags(filename, TypeFlags::BYTES_SUBCLASS)
     {
         filename
-    } else if let Some(method) = objects::slots::lookup_special(rt, filename, objects::Name::Fspath)?
-        .filter(|method| !method.is_none())
+    } else if let Some(method) =
+        objects::slots::lookup_special(rt, filename, objects::Name::Fspath)?
+            .filter(|method| !method.is_none())
     {
         let path = call::call(rt, method, &[], Value::NONE)?;
-        if Gc::<Str>::downcast(path).is_none() && !rt.has_type_flags(path, TypeFlags::BYTES_SUBCLASS)
+        if Gc::<Str>::downcast(path).is_none()
+            && !rt.has_type_flags(path, TypeFlags::BYTES_SUBCLASS)
         {
             return Err(rt.raise(
                 Exc::TypeError,
@@ -301,7 +303,10 @@ fn located_error(
         let values = [
             ("filename", string::from_str(&mut vm.rt, filename)?),
             ("lineno", int::from_i64(&mut vm.rt, i64::from(line))?),
-            ("offset", int::from_i64(&mut vm.rt, (lo - start + 1) as i64)?),
+            (
+                "offset",
+                int::from_i64(&mut vm.rt, (lo - start + 1) as i64)?,
+            ),
             ("end_lineno", int::from_i64(&mut vm.rt, end_line as i64)?),
             (
                 "end_offset",
@@ -373,8 +378,11 @@ fn symtable(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
         frontend::lex::SourceKind::Bytes
     };
     let text = vm::source::decode(vm, &raw, &filename, kind)?;
+    let digits = vm.rt.int_max_str_digits;
     let (parsed, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
-        frontend::parse::parse_with_warnings(&text, mode)
+        frontend::with_int_max_str_digits(digits, || {
+            frontend::parse::parse_with_warnings(&text, mode)
+        })
     });
     let parsed = match vm::source::warn_compile(vm, &warnings, &filename, module, false)? {
         Some(error) => Err(error),
@@ -434,7 +442,10 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
             ("TYPE_MODULE", block_type(ScopeKind::Module)),
             ("TYPE_ANNOTATION", block_type(ScopeKind::Annotation)),
             ("TYPE_TYPE_ALIAS", block_type(ScopeKind::TypeAlias)),
-            ("TYPE_TYPE_PARAMETERS", block_type(ScopeKind::TypeParameters)),
+            (
+                "TYPE_TYPE_PARAMETERS",
+                block_type(ScopeKind::TypeParameters),
+            ),
             ("TYPE_TYPE_VARIABLE", block_type(ScopeKind::TypeVariable)),
             ("LOCAL", SymbolScope::Local as i64),
             ("GLOBAL_EXPLICIT", SymbolScope::GlobalExplicit as i64),

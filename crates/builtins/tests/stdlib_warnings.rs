@@ -884,8 +884,13 @@ assert sys.float_repr_style == 'short', sys.float_repr_style
 assert sys.getunicodeinternedsize() > 0, sys.getunicodeinternedsize()
 assert sys.getunicodeinternedsize(_only_immortal=True) == 0
 assert sys.is_remote_debug_enabled() is False
-# Approved absence: no remote execution (ADR 0047).
-assert not hasattr(sys, 'remote_exec')
+# An embedded interpreter runs no debugging listener and refuses to send scripts (ADR 0122).
+try:
+    sys.remote_exec(1, '/')
+except RuntimeError as e:
+    assert str(e) == 'Remote debugging is not enabled', e
+else:
+    raise AssertionError('remote_exec without remote debugging')
 # No reference counts (ADR 0047): immortal objects report CPython 3.15's immortal count.
 immortal = 3221225472
 for value in [None, True, False, Ellipsis, NotImplemented, -5, 0, 256, (), '', 'x', b'', int, str]:

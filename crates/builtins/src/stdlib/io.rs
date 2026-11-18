@@ -87,8 +87,8 @@ pub use buffered::{BUFFERED_RANDOM, BUFFERED_READER, BUFFERED_RW_PAIR, BUFFERED_
 pub use file::FILE_IO;
 pub use memory::{BYTES_IO, BYTES_IO_BUFFER, STRING_IO};
 pub use open::OPEN_FUNCTION;
-pub(crate) use text::{exact_write, exact_write_pair};
 pub use text::{INCREMENTAL_NEWLINE_DECODER, TEXT_CODEC, TEXT_IO_WRAPPER};
+pub(crate) use text::{exact_write, exact_write_pair};
 
 /// CPython 3.14's default binary buffer size, in bytes.
 pub const DEFAULT_BUFFER_SIZE: usize = 131_072;

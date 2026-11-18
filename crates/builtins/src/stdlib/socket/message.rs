@@ -88,6 +88,22 @@ fn control_buffer(rt: &mut Rt, ancillary: Value) -> PyResult<(Vec<u64>, usize)> 
     let mut total = 0_usize;
     for index in 0..tuple::len(items) {
         let item = tuple::item(items, index);
+        // `(iiy*)` takes any sequence but `str` and `bytes`: a list is copied into a tuple.
+        let item = if Gc::<list::List>::downcast(item).is_some() {
+            let fields = objects::typeops::sequence_tuple(rt, item)?;
+            let length = tuple::len(Gc::<tuple::Tuple>::downcast(fields).expect("tuple"));
+            if length != 3 {
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!(
+                        "[sendmsg() ancillary data items]() argument must be sequence of length 3, not {length}"
+                    ),
+                ));
+            }
+            fields
+        } else {
+            item
+        };
         let Some(fields) = Gc::<tuple::Tuple>::downcast(item) else {
             return Err(rt.raise(
                 Exc::TypeError,
@@ -118,9 +134,15 @@ fn control_buffer(rt: &mut Rt, ancillary: Value) -> PyResult<(Vec<u64>, usize)> 
         };
         parsed.push((level, kind, data));
     }
+    Ok(fill_control(parsed, total))
+}
+
+/// Lays out `(level, type, data)` items as control messages in `total` bytes (the sum of
+/// their `CMSG_SPACE`s), returning the u64-aligned storage and its used byte length.
+fn fill_control(parsed: Vec<(c_int, c_int, Vec<u8>)>, total: usize) -> (Vec<u64>, usize) {
     let mut control = vec![0_u64; total.div_ceil(size_of::<u64>())];
     if total == 0 {
-        return Ok((control, 0));
+        return (control, 0);
     }
     let message = header(
         ptr::null_mut(),
@@ -142,7 +164,137 @@ fn control_buffer(rt: &mut Rt, ancillary: Value) -> PyResult<(Vec<u64>, usize)> 
             cursor = libc::CMSG_NXTHDR(&raw const message, cursor);
         }
     }
-    Ok((control, total))
+    (control, total)
+}
+
+/// `sendmsg_afalg([msg], *, op, iv=None, assoclen=None, flags=0)`.
+#[cfg(target_os = "linux")]
+static SENDMSG_AFALG: crate::stdlib::clinic::Signature = crate::stdlib::clinic::Signature {
+    name: "sendmsg_afalg",
+    qualified: "sendmsg_afalg",
+    params: &["msg", "op", "iv", "assoclen", "flags"],
+    positional_only: 0,
+    positional: 1,
+    required: 0,
+};
+
+/// A keyword-only `int` argument of `sendmsg_afalg` (`O!` with `PyLong_Type`, then
+/// `PyLong_AsInt`).
+#[cfg(target_os = "linux")]
+fn afalg_int(rt: &mut Rt, value: Value, name: &str) -> PyResult<c_int> {
+    if !value.is_int_or_bool() && !rt.has_type_flags(value, objects::TypeFlags::INT_SUBCLASS) {
+        let found = crate::stdlib::posixsubprocess::argument_type(rt, value);
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("sendmsg_afalg() argument '{name}' must be int, not {found}"),
+        ));
+    }
+    int::to_i64(value)
+        .and_then(|number| c_int::try_from(number).ok())
+        .ok_or_else(|| {
+            rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C int",
+            )
+        })
+}
+
+/// `sendmsg_afalg`: one message to an `AF_ALG` operation socket, with the operation, the
+/// initialisation vector and the AEAD associated-data length as `SOL_ALG` control messages.
+#[cfg(target_os = "linux")]
+pub(super) fn sendmsg_afalg(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> PyResult<Value> {
+    /// `<linux/if_alg.h>`.
+    const ALG_SET_IV: c_int = 2;
+    const ALG_SET_OP: c_int = 3;
+    const ALG_SET_AEAD_ASSOCLEN: c_int = 4;
+    let sock = state(rt, &this)?;
+    let [message, op, iv, assoclen, flags] =
+        crate::stdlib::clinic::bind(rt, &SENDMSG_AFALG, args, names)?;
+    let op = if op.is_missing() {
+        -1
+    } else {
+        afalg_int(rt, op, "op")?
+    };
+    if op < 0 {
+        return Err(rt.raise(Exc::TypeError, "Invalid or missing argument 'op'"));
+    }
+    let iv = if iv.is_missing() || iv.is_none() {
+        None
+    } else {
+        Some(buffer::to_vec(rt, iv)?)
+    };
+    let assoclen = if assoclen.is_missing() {
+        None
+    } else {
+        let length = afalg_int(rt, assoclen, "assoclen")?;
+        if length < 0 {
+            return Err(rt.raise(Exc::TypeError, "assoclen must be positive"));
+        }
+        Some(length)
+    };
+    let flags = if flags.is_missing() {
+        0
+    } else {
+        c_int_arg(rt, flags)?
+    };
+    let mut items = vec![(
+        libc::SOL_ALG,
+        ALG_SET_OP,
+        op.unsigned_abs().to_ne_bytes().to_vec(),
+    )];
+    if let Some(iv) = iv {
+        let Ok(length) = u32::try_from(iv.len()) else {
+            return Err(rt.raise(Exc::OverflowError, "iv too long"));
+        };
+        // `struct af_alg_iv { __u32 ivlen; __u8 iv[]; }`.
+        let mut data = length.to_ne_bytes().to_vec();
+        data.extend_from_slice(&iv);
+        items.push((libc::SOL_ALG, ALG_SET_IV, data));
+    }
+    if let Some(length) = assoclen {
+        items.push((
+            libc::SOL_ALG,
+            ALG_SET_AEAD_ASSOCLEN,
+            length.unsigned_abs().to_ne_bytes().to_vec(),
+        ));
+    }
+    let mut total = 0_usize;
+    for (_, _, data) in &items {
+        let Some(space) = cmsg_space(data.len()) else {
+            return Err(rt.raise(Exc::OverflowError, "ancillary data item too large"));
+        };
+        total += space;
+    }
+    let mut data = Vec::new();
+    if !message.is_missing() {
+        let parts = sequence(rt, message, "sendmsg() argument 1 must be an iterable")?;
+        for index in 0..tuple::len(parts) {
+            let part = buffer::to_vec(rt, tuple::item(parts, index))?;
+            data.extend_from_slice(&part);
+        }
+    }
+    let (mut control, control_length) = fill_control(items, total);
+    let count = sock_call(rt, sock, true, |fd| {
+        let mut vector = libc::iovec {
+            iov_base: data.as_mut_ptr().cast(),
+            iov_len: data.len(),
+        };
+        let message = header(
+            ptr::null_mut(),
+            0,
+            &raw mut vector,
+            control.as_mut_ptr().cast(),
+            control_length,
+        );
+        // SAFETY: the header points at live data and control storage.
+        release::check_size(unsafe { libc::sendmsg(fd, &raw const message, flags) })
+    })?;
+    int::from_i64(rt, count as i64)
 }
 
 /// `sendmsg(buffers[, ancdata[, flags[, address]]])`.
@@ -156,7 +308,7 @@ pub(super) fn sendmsg(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Valu
     let mut address = if target.is_none() {
         None
     } else {
-        Some(address::parse(rt, sock.family.get(), target, "sendmsg")?)
+        Some(address::parse_for(rt, sock, target, "sendmsg")?)
     };
     audit(rt, "socket.sendmsg", &[this, target])?;
     let parts = sequence(rt, args[0], "sendmsg() argument 1 must be an iterable")?;

@@ -1,7 +1,9 @@
-//! Native `_datetime`: the pure-Python `_pydatetime` types, with `datetime.__repr__` printing
-//! `fold=1` before `tzinfo=` as CPython's C accelerator does (`_pydatetime` prints them in the
-//! other order), and `date`, `time` and `datetime.fromisoformat` running a port of the C
-//! accelerator's ISO 8601 parser, so their accepted inputs and error messages are the C module's.
+//! Native `_datetime`: the pure-Python `_pydatetime` types with the C accelerator's behaviour.
+//!
+//! `datetime.__repr__` prints `fold=1` before `tzinfo=` as CPython's C accelerator does
+//! (`_pydatetime` prints them in the other order), and `date`, `time` and
+//! `datetime.fromisoformat` run a port of the C accelerator's ISO 8601 parser, so their accepted
+//! inputs and error messages are the C module's.
 //!
 //! The paths behind `email.utils.formatdate` are native too, reading and writing the classes'
 //! `__slots__` fields directly as the C accelerator reads its struct fields:
@@ -14,8 +16,8 @@ use std::sync::OnceLock;
 
 use abi::Value;
 use objects::{
-    Exc, Gc, MethodDef, NativeFn, PyResult, RichOp, Rt, Type, TypeFlags, attribute, call,
-    compare, descr, instance, int, intern, mro, number, repr, string, structseq, tuple, typeops,
+    Exc, Gc, MethodDef, NativeFn, PyResult, RichOp, Rt, Type, TypeFlags, attribute, call, compare,
+    descr, instance, int, intern, mro, number, repr, string, structseq, tuple, typeops,
 };
 use vm::{TypeKey, VmThread};
 
@@ -91,12 +93,7 @@ fn datetime_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     };
     let qualname = attr(rt, class, "__qualname__")?;
     let arguments: Vec<String> = fields.iter().map(i64::to_string).collect();
-    let mut result = format!(
-        "{}{}({}",
-        prefix,
-        text(qualname),
-        arguments.join(", ")
-    );
+    let mut result = format!("{}{}({}", prefix, text(qualname), arguments.join(", "));
     let fold = attr(rt, this, "_fold")?;
     if number::truthy(rt, fold)? {
         result.push_str(", fold=1");
@@ -553,7 +550,11 @@ fn datetime_fromisoformat(rt: &mut Rt, class: Value, value: Value) -> PyResult<V
     let surrogate = [7, 8, 10]
         .into_iter()
         .take_while(|&at| at <= points.len())
-        .find(|&at| points.get(at).is_some_and(|&point| (0xd800..0xe000).contains(&point)));
+        .find(|&at| {
+            points
+                .get(at)
+                .is_some_and(|&point| (0xd800..0xe000).contains(&point))
+        });
     if let Some(at) = surrogate {
         points[at] = u32::from(b'T');
     }
@@ -869,16 +870,7 @@ fn construct(
         return new_datetime(rt, types.datetime, fields, tzinfo);
     }
     let [year, month, day, hour, minute, second, microsecond] = fields.map(small);
-    let arguments = [
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        second,
-        microsecond,
-        tzinfo,
-    ];
+    let arguments = [year, month, day, hour, minute, second, microsecond, tzinfo];
     call::call(rt, class, &arguments, Value::NONE)
 }
 
@@ -1067,7 +1059,10 @@ fn datetime_fromtimestamp(
         // Argument Clinic's unknown-keyword message, with its spelling suggestion.
         for index in 0..tuple::len(names) {
             let keyword = tuple::item(names, index);
-            if !params.iter().any(|&param| crate::module::name_is(keyword, param)) {
+            if !params
+                .iter()
+                .any(|&param| crate::module::name_is(keyword, param))
+            {
                 let keyword = text(keyword);
                 let hint = vm::call::suggestion(&keyword, params)
                     .map_or_else(String::new, |close| format!(". Did you mean '{close}'?"));
@@ -1224,18 +1219,19 @@ static TIMEZONE_FROMUTC: MethodDef =
 static TIMEZONE_EQ: MethodDef =
     MethodDef::method("__eq__", NativeFn::OneArg(timezone_eq)).with_doc("Return self==value.");
 static DATETIME_FROMTIMESTAMP: MethodDef =
-    MethodDef::class_method("fromtimestamp", NativeFn::Keywords(datetime_fromtimestamp))
-        .with_doc(
-            "fromtimestamp($type, /, timestamp, tz=None)\n--\n\nCreate a datetime from a POSIX \
+    MethodDef::class_method("fromtimestamp", NativeFn::Keywords(datetime_fromtimestamp)).with_doc(
+        "fromtimestamp($type, /, timestamp, tz=None)\n--\n\nCreate a datetime from a POSIX \
              timestamp.\n\nThe timestamp is a number, e.g. created via time.time(), that \
              is\ninterpreted as local time.",
-        );
-static DATETIME_UTCFROMTIMESTAMP: MethodDef =
-    MethodDef::class_method("utcfromtimestamp", NativeFn::OneArg(datetime_utcfromtimestamp))
-        .with_doc(
-            "utcfromtimestamp($type, timestamp, /)\n--\n\nCreate a naive UTC datetime from a \
+    );
+static DATETIME_UTCFROMTIMESTAMP: MethodDef = MethodDef::class_method(
+    "utcfromtimestamp",
+    NativeFn::OneArg(datetime_utcfromtimestamp),
+)
+.with_doc(
+    "utcfromtimestamp($type, timestamp, /)\n--\n\nCreate a naive UTC datetime from a \
              POSIX timestamp.",
-        );
+);
 static DATETIME_TIMETUPLE: MethodDef =
     MethodDef::method("timetuple", NativeFn::NoArgs(datetime_timetuple)).with_doc(
         "timetuple($self, /)\n--\n\nReturn time tuple, compatible with time.localtime().",
@@ -1297,7 +1293,14 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     }
     // The C accelerator's types are static, hence immutable (`datetime.date.x = 1` raises), and
     // C subclasses such as `zoneinfo.ZoneInfo` may only be immutable over immutable bases.
-    for name in ["date", "time", "datetime", "timedelta", "tzinfo", "timezone"] {
+    for name in [
+        "date",
+        "time",
+        "datetime",
+        "timedelta",
+        "tzinfo",
+        "timezone",
+    ] {
         let class = attr(&mut vm.rt, pure, name)?;
         let ty = Gc::<Type>::downcast(class).expect("_pydatetime classes are classes");
         ty.flags.set(ty.flags().union(TypeFlags::IMMUTABLE));

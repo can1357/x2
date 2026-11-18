@@ -298,7 +298,8 @@ pub(super) fn seek(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> 
                 if string::len(output) < cookie.skip as usize {
                     return Err(rt.raise(Exc::OSError, "can't restore logical file position"));
                 }
-                *state(&this).decoded.borrow_mut() = string::code_points(output).collect();
+                state(&this).decoded.set(output.value(rt));
+                barrier(rt, this);
                 state(&this).used.set(cookie.skip as usize);
                 *state(&this).snapshot.borrow_mut() = bytes::as_bytes(&input_bytes).to_vec();
                 state(&this).has_read.set(true);

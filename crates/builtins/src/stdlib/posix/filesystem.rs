@@ -1,8 +1,8 @@
 //! Filesystem path operations, descriptor-relative mutations and nanosecond timestamps.
 //! Mutation audits use converted paths and CPython's platform-independent dir-fd sentinel.
 
-use super::*;
 use super::descriptors::released_status;
+use super::*;
 use crate::stdlib::release;
 
 /// Installs the path-based filesystem operations.

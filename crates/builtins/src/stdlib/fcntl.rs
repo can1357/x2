@@ -137,6 +137,37 @@ static CONSTANTS: &[(&str, i64)] = &[
     ("RWH_WRITE_LIFE_NONE", 1),
     ("RWH_WRITE_LIFE_NOT_SET", 0),
     ("RWH_WRITE_LIFE_SHORT", 2),
+    // glibc's STREAMS ioctls (`<bits/stropts.h>`), which `libc` lacks; CPython has them
+    // where `<stropts.h>` exists.
+    ("I_ATMARK", 21279),
+    ("I_CANPUT", 21282),
+    ("I_CKBAND", 21277),
+    ("I_FDINSERT", 21264),
+    ("I_FIND", 21259),
+    ("I_FLUSH", 21253),
+    ("I_FLUSHBAND", 21276),
+    ("I_GETBAND", 21278),
+    ("I_GETCLTIME", 21281),
+    ("I_GETSIG", 21258),
+    ("I_GRDOPT", 21255),
+    ("I_GWROPT", 21268),
+    ("I_LINK", 21260),
+    ("I_LIST", 21269),
+    ("I_LOOK", 21252),
+    ("I_NREAD", 21249),
+    ("I_PEEK", 21263),
+    ("I_PLINK", 21270),
+    ("I_POP", 21251),
+    ("I_PUNLINK", 21271),
+    ("I_PUSH", 21250),
+    ("I_RECVFD", 21262),
+    ("I_SENDFD", 21265),
+    ("I_SETCLTIME", 21280),
+    ("I_SETSIG", 21257),
+    ("I_SRDOPT", 21254),
+    ("I_STR", 21256),
+    ("I_SWROPT", 21267),
+    ("I_UNLINK", 21261),
 ];
 
 static METHODS: &[MethodDef] = &[
@@ -454,15 +485,19 @@ fn mutable_ioctl(rt: &mut Rt, fd: c_int, request: c_ulong, arg: Value) -> PyResu
         copy[..length].copy_from_slice(data);
         copy[length..length + GUARD.len()].copy_from_slice(GUARD);
         // SAFETY: the copy is writable for the argument plus the guard.
-        let outcome = retry(rt, || unsafe { libc::ioctl(fd, request, copy.as_mut_ptr()) });
+        let outcome = retry(rt, || unsafe {
+            libc::ioctl(fd, request, copy.as_mut_ptr())
+        });
         if matches!(outcome, Ok(Ok(_))) {
             data.copy_from_slice(&copy[..length]);
         }
         outcome.map(|outcome| (outcome, copy[length..length + GUARD.len()] != GUARD[..]))
     } else {
         // SAFETY: the pinned export is writable for its whole length.
-        retry(rt, || unsafe { libc::ioctl(fd, request, data.as_mut_ptr()) })
-            .map(|outcome| (outcome, false))
+        retry(rt, || unsafe {
+            libc::ioctl(fd, request, data.as_mut_ptr())
+        })
+        .map(|outcome| (outcome, false))
     };
     pinned.release(rt);
     let (outcome, clobbered) = result?;

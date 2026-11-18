@@ -161,25 +161,17 @@ assert ast.Constant(1).kind is None
 assert ast.Name.__match_args__ == ('id', 'ctx')
 assert issubclass(ast.FunctionDef, ast.stmt)
 assert issubclass(ast.TypeVar, ast.type_param)
-with warnings.catch_warnings(record=True) as records:
-    warnings.simplefilter('always')
-    value = ast.Name(foo=1)
-assert len(records) == 2
-messages = {str(w.message) for w in records}
-assert messages == {
-    "Name.__init__ got an unexpected keyword argument 'foo'. Support for arbitrary keyword arguments is deprecated and will be removed in Python 3.15.",
-    "Name.__init__ missing 1 required positional argument: 'id'. This will become an error in Python 3.15.",
-}
-assert value.foo == 1 and not hasattr(value, 'id')
 for operation, message in [
+    (lambda: ast.Name(foo=1), "ast.Name.__init__ got an unexpected keyword argument 'foo'"),
+    (lambda: ast.Name(), "ast.Name.__init__ missing 1 required positional argument: 'id'"),
     (lambda: ast.Name(1, 2, 3), 'Name constructor takes at most 2 positional arguments'),
-    (lambda: ast.Name('x', id='y'), "Name got multiple values for argument 'id'"),
-    (lambda: n.__replace__(bad=1), "Name.__replace__ got an unexpected keyword argument 'bad'."),
+    (lambda: ast.Name('x', id='y'), "ast.Name got multiple values for argument 'id'"),
+    (lambda: n.__replace__(bad=1), "ast.Name.__init__ got an unexpected keyword argument 'bad'"),
 ]:
     try:
         operation()
     except TypeError as error:
-        assert str(error) == message
+        assert str(error) == message, str(error)
     else:
         raise AssertionError(message)
 class User(ast.AST):

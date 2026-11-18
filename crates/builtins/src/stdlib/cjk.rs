@@ -174,8 +174,7 @@ fn error(
         Direction::Encode => "encoding error handler must return (str, int) tuple",
         Direction::Decode => "decoding error handler must return (str, int) tuple",
     };
-    let Some(result) = Gc::<tuple::Tuple>::downcast(result).filter(|t| tuple::len(*t) == 2)
-    else {
+    let Some(result) = Gc::<tuple::Tuple>::downcast(result).filter(|t| tuple::len(*t) == 2) else {
         return Err(rt.raise(Exc::TypeError, message));
     };
     let replacement = tuple::item(result, 0);
@@ -328,13 +327,11 @@ fn encode_data(
         } else {
             let resolved = error(rt, n, Direction::Encode, input, i, i + 1, ILLEGAL, policy)?;
             // A str replacement is encoded strictly on its own (its errors name it).
-            let replacement = match Gc::<bytes::Bytes>::downcast(resolved.replacement) {
-                Some(b) => b,
-                None => {
-                    let (encoded, _) =
-                        encode_data(rt, n, resolved.replacement, "strict", Mode::Final)?;
-                    Gc::<bytes::Bytes>::downcast(encoded).expect("encoder output is bytes")
-                }
+            let replacement = if let Some(b) = Gc::<bytes::Bytes>::downcast(resolved.replacement) {
+                b
+            } else {
+                let (encoded, _) = encode_data(rt, n, resolved.replacement, "strict", Mode::Final)?;
+                Gc::<bytes::Bytes>::downcast(encoded).expect("encoder output is bytes")
             };
             append(&mut output, bytes::as_bytes(&replacement), rt)?;
             i = new_position(rt, resolved.position, string::len(text))?;

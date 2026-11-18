@@ -87,7 +87,9 @@ static SETLOCALE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// `setlocale(category, NULL)`, copied before the C library can overwrite it.
 fn query(category: c_int) -> Option<Vec<u8>> {
-    let _guard = SETLOCALE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = SETLOCALE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // SAFETY: a NULL locale only queries; the returned string is copied immediately.
     let current = unsafe { libc::setlocale(category, core::ptr::null()) };
     if current.is_null() {
@@ -99,7 +101,9 @@ fn query(category: c_int) -> Option<Vec<u8>> {
 
 /// Sets `category` to `name`; `None` when the C library refuses it.
 fn set(category: c_int, name: &CStr) -> Option<Vec<u8>> {
-    let _guard = SETLOCALE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = SETLOCALE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // SAFETY: `name` is NUL-terminated; the returned string is copied immediately.
     let result = unsafe { libc::setlocale(category, name.as_ptr()) };
     if result.is_null() {
@@ -624,8 +628,13 @@ fn dcgettext_function(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
     let message = text_argument(rt, args[1], "dcgettext", Some(2), false)?.expect("str");
     let category = clinic::c_int(rt, args[2], 0)?;
     // SAFETY: NUL-terminated strings or a null domain.
-    let result =
-        unsafe { dcgettext(optional_pointer(domain.as_ref()), message.as_ptr(), category) };
+    let result = unsafe {
+        dcgettext(
+            optional_pointer(domain.as_ref()),
+            message.as_ptr(),
+            category,
+        )
+    };
     decode_result(rt, result)
 }
 
@@ -635,8 +644,14 @@ fn textdomain_function(rt: &mut Rt, _: Value, domain: Value) -> PyResult<Value> 
     // SAFETY: a NUL-terminated domain or null (a query).
     let result = unsafe { textdomain(optional_pointer(domain.as_ref())) };
     if result.is_null() {
-        let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOMEM);
-        return Err(crate::stdlib::posix::fd::raise_errno(rt, error, Value::NONE));
+        let error = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::ENOMEM);
+        return Err(crate::stdlib::posix::fd::raise_errno(
+            rt,
+            error,
+            Value::NONE,
+        ));
     }
     decode_result(rt, result)
 }
@@ -655,8 +670,14 @@ fn bindtextdomain_function(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
     // SAFETY: NUL-terminated strings or a null directory (a query).
     let result = unsafe { bindtextdomain(domain.as_ptr(), optional_pointer(directory.as_ref())) };
     if result.is_null() {
-        let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOMEM);
-        return Err(crate::stdlib::posix::fd::raise_errno(rt, error, Value::NONE));
+        let error = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::ENOMEM);
+        return Err(crate::stdlib::posix::fd::raise_errno(
+            rt,
+            error,
+            Value::NONE,
+        ));
     }
     decode_result(rt, result)
 }

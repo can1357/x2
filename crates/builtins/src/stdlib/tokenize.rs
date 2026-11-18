@@ -606,8 +606,7 @@ impl State {
         let incomplete = lexed.error.as_ref().is_some_and(|error| {
             error.message.as_ref() == "unclosed bracket"
                 || error.message.starts_with("unexpected EOF")
-                || (unterminated_literal(&error.message)
-                    && self.multiline_string(error))
+                || (unterminated_literal(&error.message) && self.multiline_string(error))
         });
         // The compiler lexer coalesces an entire literal middle, but CPython
         // publishes a middle immediately at each doubled brace, even if the
@@ -710,12 +709,21 @@ impl State {
         let mut text = &self.source[lo..hi];
         let mut start = lo;
         while start >= 2 && bytes[start - 1] == b'\n' && bytes[start - 2] == b'\\' {
-            let line_start = self.source[..start - 2].rfind('\n').map_or(0, |index| index + 1);
+            let line_start = self.source[..start - 2]
+                .rfind('\n')
+                .map_or(0, |index| index + 1);
             let blank = &self.source[line_start..start - 2];
-            if !blank.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\x0c')) {
+            if !blank
+                .bytes()
+                .all(|byte| matches!(byte, b' ' | b'\t' | b'\x0c'))
+            {
                 break;
             }
-            if blank.rsplit('\x0c').next().is_some_and(|tail| !tail.is_empty()) {
+            if blank
+                .rsplit('\x0c')
+                .next()
+                .is_some_and(|tail| !tail.is_empty())
+            {
                 text = blank;
             }
             start = line_start;
@@ -796,7 +804,8 @@ impl State {
             && record.hi > record.lo
             && self.source.as_bytes()[record.hi - 1] == b'\n'
         {
-            self.line_at(record.hi).filter(|next| next.start == record.hi)
+            self.line_at(record.hi)
+                .filter(|next| next.start == record.hi)
         } else {
             None
         };

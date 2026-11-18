@@ -88,6 +88,20 @@ pub(super) fn decode(rt: &mut Rt, this: Value, input: Value, final_: bool) -> Py
     let translate = state(&this).translate.get();
     if !pending {
         let mut seen = state(&this).seen.get();
+        // Text without CR passes through unchanged: one byte search for each of CR and
+        // (until one is seen) LF on Latin-1 storage.
+        let narrow = string::narrow_units(&output);
+        let has = |unit: u8| match narrow {
+            Some(units) => units.contains(&unit),
+            None => string::code_points(output).any(|cp| cp == u32::from(unit)),
+        };
+        if !has(13) {
+            if seen & 2 == 0 && has(10) {
+                seen |= 2;
+            }
+            state(&this).seen.set(seen);
+            return Ok(output.value(rt));
+        }
         let mut points = string::code_points(output).peekable();
         let mut has_cr = false;
         while let Some(cp) = points.next() {
@@ -241,8 +255,11 @@ pub(super) fn newlines(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
 }
 
+/// `IncrementalNewlineDecoder`'s payload allocator: CPython's class inherits
+/// `object.__new__`.
+pub(super) static ALLOCATOR: MethodDef = MethodDef::new(NativeFn::Keywords(new));
+
 pub(super) static METHODS: &[MethodDef] = &[
-    MethodDef::new(NativeFn::Keywords(new)),
     MethodDef::method("__init__", io_keywords!(Decoder, init)),
     MethodDef::method("decode", io_keywords!(Decoder, decode_method)),
     MethodDef::method("getstate", io_noargs!(Decoder, getstate)),

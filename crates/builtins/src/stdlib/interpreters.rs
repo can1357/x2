@@ -16,15 +16,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use abi::{Ins, Op, Value};
 use num_bigint::BigInt;
-use objects::buffer::{self, BufferAccess, BufferExport, BufferFlags, BufferProcs};
-use objects::native::{self, NativeObject};
-use objects::typeops::{self, StaticTypeSpec};
 use objects::TypeFlags;
+use objects::buffer::{self, BufferAccess, BufferExport, BufferFlags, BufferProcs};
 use objects::bytes::{self, Bytes};
 use objects::dict::{self, Dict};
 use objects::list;
+use objects::native::{self, NativeObject};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
+use objects::typeops::{self, StaticTypeSpec};
 use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, call, descr, int, intern};
 use vm::interpreters::{self as registry, Config, EnterError, GilMode, WHENCE_STDLIB};
 use vm::program::{self, Invocation};
@@ -122,7 +122,7 @@ impl XiData {
 }
 
 /// The interpreter a native function runs in.
-fn vm(rt: &mut Rt) -> &mut VmThread {
+const fn vm(rt: &mut Rt) -> &mut VmThread {
     // SAFETY: native module functions receive the `Rt` prefix of their `VmThread`.
     unsafe { VmThread::from_rt(rt) }
 }
@@ -133,7 +133,7 @@ fn id_arg(rt: &mut Rt, value: Value) -> PyResult<i64> {
 }
 
 /// A small int as a value.
-fn small(value: i64) -> Value {
+const fn small(value: i64) -> Value {
     Value::int(value).expect("small int")
 }
 
@@ -305,7 +305,10 @@ fn handlers(vm: &mut VmThread) -> PyResult<Gc<Tuple>> {
     }
     Gc::<Tuple>::exact(vm.state(&HANDLER))
         .filter(|found| tuple::len(*found) == 4)
-        .ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "_interpreters has no request handlers"))
+        .ok_or_else(|| {
+            vm.rt
+                .raise(Exc::RuntimeError, "_interpreters has no request handlers")
+        })
 }
 
 /// Whether the wire request is a call (`('call', func, args, kwargs)`).
@@ -381,11 +384,11 @@ fn serve(target: &mut VmThread, request: &XiData) -> Result<XiData, String> {
 fn plain_script(request: &XiData) -> Option<&[u8]> {
     match request {
         XiData::Tuple(items) => match items.as_slice() {
-            [XiData::Text(op), XiData::Tuple(shared), XiData::Bytes(script)]
-                if op == "exec" && shared.is_empty() =>
-            {
-                Some(script)
-            }
+            [
+                XiData::Text(op),
+                XiData::Tuple(shared),
+                XiData::Bytes(script),
+            ] if op == "exec" && shared.is_empty() => Some(script),
             _ => None,
         },
         _ => None,
@@ -409,16 +412,25 @@ fn main_namespace(vm: &mut VmThread) -> PyResult<Option<Gc<Dict>>> {
 fn serve_plain_exec(target: &mut VmThread, script: &[u8], namespace: Gc<Dict>) -> PyResult<Value> {
     let ran = (|| -> PyResult<()> {
         let name = intern::intern_static(&mut target.rt, "marshal")?;
-        let marshal =
-            vm::import::import_name(target, name, Value::NONE, Value::NONE, Value::NONE, small(0))?;
+        let marshal = vm::import::import_name(
+            target,
+            name,
+            Value::NONE,
+            Value::NONE,
+            Value::NONE,
+            small(0),
+        )?;
         let key = intern::intern_static(&mut target.rt, "loads")?;
         let loads = objects::attribute::getattr(&mut target.rt, marshal, key)?;
         let data = bytes::from_bytes(&mut target.rt, script)?;
         let code = call::call(&mut target.rt, loads, &[data], Value::NONE)?;
         let builtins = Gc::<Dict>::downcast(target.builtins()).expect("the builtins namespace");
         let key = intern::intern_static(&mut target.rt, "exec")?;
-        let exec = dict::lookup(&mut target.rt, builtins, key)?
-            .ok_or_else(|| target.rt.raise(Exc::RuntimeError, "builtins.exec is missing"))?;
+        let exec = dict::lookup(&mut target.rt, builtins, key)?.ok_or_else(|| {
+            target
+                .rt
+                .raise(Exc::RuntimeError, "builtins.exec is missing")
+        })?;
         let globals = namespace.value(&target.rt);
         call::call(&mut target.rt, exec, &[code, globals, globals], Value::NONE).map(drop)
     })();
@@ -596,8 +608,18 @@ fn unpin_released(vm: &mut VmThread) -> PyResult<()> {
     Ok(())
 }
 
-/// Forgets the pins of an interpreter that ends; views of its memory elsewhere must not
-/// outlive it (as in CPython, whose shared buffers die with their interpreter's allocator).
+/// Whether another interpreter still views memory interpreter `owner` shared: such an
+/// interpreter is finalized but never freed (`vm::interpreters::set_viewed_check`), so the
+/// views stay valid, as CPython leaks objects other interpreters reference.
+fn shared_viewed(owner: i64) -> bool {
+    SHARED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|pin| pin.owner == owner && !pin.released.load(Ordering::Acquire))
+}
+
+/// Forgets the pins of an interpreter that ends with no view of its memory left elsewhere.
 fn forget_pins(vm: &mut VmThread) {
     let owner = registry::id_of(vm);
     SHARED
@@ -633,14 +655,13 @@ fn x_pin(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
         .map(|&n| i64::try_from(n).unwrap_or(i64::MAX))
         .collect();
     let token = NEXT_PIN.fetch_add(1, Ordering::Relaxed);
-    let pins = match Gc::<Dict>::downcast(vm.state(&PINS)) {
-        Some(pins) => pins,
-        None => {
-            let fresh = dict::new(&mut vm.rt)?;
-            vm.set_state(&PINS, fresh);
-            vm.at_teardown(forget_pins);
-            Gc::<Dict>::downcast(fresh).expect("a fresh dict")
-        }
+    let pins = if let Some(pins) = Gc::<Dict>::downcast(vm.state(&PINS)) {
+        pins
+    } else {
+        let fresh = dict::new(&mut vm.rt)?;
+        vm.set_state(&PINS, fresh);
+        vm.at_teardown(forget_pins);
+        Gc::<Dict>::downcast(fresh).expect("a fresh dict")
     };
     dict::setitem(&mut vm.rt, pins, small(token), view)?;
     let owner = registry::id_of(vm);
@@ -730,9 +751,10 @@ fn x_view(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
         released,
     };
     let vm = vm(rt);
-    let ty = vm
-        .registered_type(&BUFFER_VIEW_TYPE)
-        .ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "_interpreters is not initialised"))?;
+    let ty = vm.registered_type(&BUFFER_VIEW_TYPE).ok_or_else(|| {
+        vm.rt
+            .raise(Exc::RuntimeError, "_interpreters is not initialised")
+    })?;
     let exporter = native::alloc(&mut vm.rt, ty, payload)?;
     buffer::memoryview(&mut vm.rt, exporter)
 }
@@ -860,8 +882,10 @@ pub(crate) fn run_glue(
     }
     let builtins = Gc::<Dict>::downcast(builtins).expect("the builtins namespace is a dict");
     let key = intern::intern_static(&mut vm.rt, "compile")?;
-    let compile = dict::lookup(&mut vm.rt, builtins, key)?
-        .ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "builtins.compile is missing"))?;
+    let compile = dict::lookup(&mut vm.rt, builtins, key)?.ok_or_else(|| {
+        vm.rt
+            .raise(Exc::RuntimeError, "builtins.compile is missing")
+    })?;
     let key = intern::intern_static(&mut vm.rt, "exec")?;
     let exec = dict::lookup(&mut vm.rt, builtins, key)?
         .ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "builtins.exec is missing"))?;
@@ -895,12 +919,15 @@ pub(crate) fn glue(vm: &mut VmThread) -> PyResult<Gc<Dict>> {
         let name = intern::intern_static(&mut vm.rt, "_interpreters")?;
         vm::import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, small(0))?;
     }
-    Gc::<Dict>::downcast(vm.state(&GLUE_NAMESPACE))
-        .ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "_interpreters did not initialise"))
+    Gc::<Dict>::downcast(vm.state(&GLUE_NAMESPACE)).ok_or_else(|| {
+        vm.rt
+            .raise(Exc::RuntimeError, "_interpreters did not initialise")
+    })
 }
 
 /// Creates `_interpreters`.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    registry::set_viewed_check(shared_viewed);
     let module = crate::module::new(vm, "_interpreters")?;
     let doc = string::from_str(
         &mut vm.rt,
@@ -921,7 +948,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
 }
 
 /// The Python layer of `_interpreters`; see the module docs.
-const GLUE: &str = r##"
+const GLUE: &str = r#"
 import sys as _sys
 
 _builtin_exec = exec
@@ -1599,7 +1626,7 @@ def call(id, callable, args=(), kwargs={}, *, preserve_exc=False, restrict=False
 
 _x_set_handler((_target, _call_prepare, _call_finish, _call_failed))
 _x_set_glue(globals())
-"##;
+"#;
 
 #[cfg(test)]
 mod tests {

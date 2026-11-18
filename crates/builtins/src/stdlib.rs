@@ -66,6 +66,7 @@ pub mod pyexpat;
 pub mod queue;
 pub mod random;
 pub mod release;
+pub mod remote_debugging;
 pub mod resource;
 #[cfg(target_os = "macos")]
 pub mod scproxy;
@@ -85,7 +86,6 @@ pub mod suggestions;
 pub mod symtable;
 pub mod sysconfig;
 pub mod syslog;
-#[cfg(any(x2_ndbm_bdb, x2_uuid))]
 pub mod system_library;
 pub mod termios;
 pub mod thread;
@@ -141,6 +141,7 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "unicodedata", unicodedata::init);
     register_native(vm, "_tracemalloc", tracemalloc::init);
     register_native(vm, "termios", termios::init);
+    register_native(vm, "_remote_debugging", remote_debugging::init);
     register_native(vm, "resource", resource::init);
     register_native(vm, "pwd", pwd::init);
     register_native(vm, "_posixsubprocess", posixsubprocess::init);

@@ -89,7 +89,7 @@ impl Decoder {
 
     /// The error for bytes still pending at the end of the input: expat's UTF-16 scanners
     /// see a lone odd byte as an unfinished token, anything else as a partial character.
-    pub(super) fn pending_error(&self) -> Option<u8> {
+    pub(super) const fn pending_error(&self) -> Option<u8> {
         if self.pending.is_empty() {
             None
         } else if self.encoding.is_utf16() && self.pending.len() == 1 {

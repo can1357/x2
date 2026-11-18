@@ -161,8 +161,9 @@ const FILTER_SPARC: u64 = 0x09;
 const PRESET_DEFAULT: u32 = 6;
 const PRESET_EXTREME: u32 = 0x8000_0000;
 
-#[link(name = "lzma")]
-unsafe extern "C" {
+crate::stdlib::system_library::system_functions! {
+    #[link(name = "lzma")]
+    library = "liblzma", dlopen = x2_dlopen_lzma, variable = "X2_LIBLZMA_LIBRARY";
     fn lzma_code(strm: *mut LzmaStream, action: c_int) -> c_int;
     fn lzma_end(strm: *mut LzmaStream);
     fn lzma_get_check(strm: *const LzmaStream) -> c_int;
@@ -672,7 +673,7 @@ fn compressor_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> Py
         uint32(rt, preset)?
     };
     let mut stream = Box::new(LzmaStream::new());
-    let mut usage = 0;
+    let usage;
     let code = match format {
         FORMAT_XZ => {
             if check_id == -1 {
@@ -1066,8 +1067,7 @@ fn decompress_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> 
             // thread uses the state; it holds no heap object.
             let state = unsafe { Detached::new(&mut *borrowed) };
             let input = held.as_slice();
-            release::released(rt, move || decompress(state.into_inner(), input, max))
-                .map_err(Some)
+            release::released(rt, move || decompress(state.into_inner(), input, max)).map_err(Some)
         }
     };
     native::sync_external::<Decompressor>(rt, &this);
@@ -1207,6 +1207,10 @@ static FUNCTIONS: &[MethodDef] = &[
 
 /// Creates `_lzma`.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    // A missing library fails the import, as a missing dependency of CPython's extension does.
+    #[cfg(x2_dlopen_lzma)]
+    load_system_library()
+        .map_err(|message| vm.rt.raise(objects::Exc::ImportError, message.to_owned()))?;
     let module = crate::module::new(vm, "_lzma")?;
     for definition in FUNCTIONS {
         crate::module::native(&mut vm.rt, module, definition)?;

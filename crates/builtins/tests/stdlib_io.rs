@@ -505,29 +505,28 @@ _expect('readinto bounds', _message(lambda: Overread().read(3)), 'ValueError: re
 }
 
 #[test]
-fn native_allocation_contract_rejects_foreign_payload_allocators() {
+fn buffered_and_text_classes_inherit_object_new() {
     let directory = Directory::new();
     let mut vm = interpreter(Collection::Normal);
-    // Unlike CPython's common C allocator, the runtime's Native family requires the
-    // concrete Rust payload allocator (objects-api.md §14.5).
+    // CPython 3.15: these classes have no `__new__` of their own; `object.__new__` (also
+    // reached as `_io._IOBase.__new__`) allocates an uninitialized instance.
     run(
         &mut vm,
         r"
 import _io
 for class_ in [_io.BufferedReader, _io.BufferedWriter, _io.BufferedRandom,
-               _io.BufferedRWPair, _io.TextIOWrapper]:
-    label = '_IOBase.__new__(' + class_.__name__ + ')'
-    expected = '_io._IOBase.__new__(_io.' + class_.__name__ + ') is not safe, use _io.' + class_.__name__ + '.__new__()'
+               _io.BufferedRWPair, _io.TextIOWrapper, _io._IOBase]:
+    assert '__new__' not in class_.__dict__, class_
+    assert class_.__new__ is object.__new__, class_
+    returned = _io._IOBase.__new__(class_)
+    assert type(returned) is class_, returned
+for class_ in [_io.BufferedReader, _io.TextIOWrapper]:
     try:
-        returned = _io._IOBase.__new__(class_)
-    except TypeError as error:
-        assert str(error) == expected, label + ': actual=' + repr(str(error)) + '; expected=' + repr(expected)
+        object.__new__(class_).readable()
+    except ValueError as error:
+        assert str(error) == 'I/O operation on uninitialized object', str(error)
     else:
-        try:
-            actual = repr(returned)
-        except Exception as error:
-            actual = '<' + type(returned).__name__ + '; repr raised ' + repr(error) + '>'
-        raise AssertionError(label + ': actual=' + actual + '; expected TypeError')
+        raise AssertionError(class_)
 ",
         &directory,
     );

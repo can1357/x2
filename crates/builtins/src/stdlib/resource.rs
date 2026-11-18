@@ -345,9 +345,7 @@ fn prlimit(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
     };
     // SAFETY: an all-zero rlimit is valid output storage.
     let mut old: libc::rlimit = unsafe { core::mem::zeroed() };
-    let new_pointer = new
-        .as_ref()
-        .map_or(core::ptr::null(), |limit| core::ptr::from_ref(limit));
+    let new_pointer = new.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
     // SAFETY: `new_pointer` is null or a valid rlimit; `old` is writable.
     if unsafe { libc::prlimit(pid, resource, new_pointer, &raw mut old) } == -1 {
         return Err(match std::io::Error::last_os_error().raw_os_error() {

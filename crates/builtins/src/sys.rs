@@ -117,7 +117,11 @@ static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method(
         "is_remote_debug_enabled",
-        NativeFn::NoArgs(inactive_facility),
+        NativeFn::NoArgs(crate::stdlib::remote_debugging::sys_is_remote_debug_enabled),
+    ),
+    MethodDef::method(
+        "remote_exec",
+        NativeFn::Keywords(crate::stdlib::remote_debugging::sys_remote_exec),
     ),
     MethodDef::method(
         "getunicodeinternedsize",
@@ -1046,9 +1050,7 @@ fn breakpointhook(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResu
             })();
             match callable {
                 Ok(callable) => Some(callable),
-                Err(_) if vm.rt.catch(Exc::ImportError) || vm.rt.catch(Exc::AttributeError) => {
-                    None
-                }
+                Err(_) if vm.rt.catch(Exc::ImportError) || vm.rt.catch(Exc::AttributeError) => None,
                 Err(error) => return Err(error),
             }
         }

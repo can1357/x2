@@ -9,7 +9,7 @@ use objects::{
     Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, bytes, int, native, number, slice,
 };
 
-use super::connection::check_connection;
+use super::connection::{check_connection, check_thread};
 use super::ffi::{self, BlobHandle};
 use super::util::{self, pending};
 use super::{DbError, docs, raise, with_rt, with_simple_buffer};
@@ -82,6 +82,7 @@ pub(super) fn close(value: Value) {
 fn check_blob(rt: &mut Rt, this: &Value) -> PyResult<*mut BlobHandle> {
     let state = blob(this);
     check_connection(rt, &state.connection)?;
+    check_thread(rt, state.connection)?;
     let handle = state.handle.get();
     if handle.is_null() {
         return Err(raise(
@@ -152,6 +153,7 @@ fn inner_write(rt: &mut Rt, handle: *mut BlobHandle, data: &[u8], offset: usize)
 /// `Blob.close()`.
 fn close_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
     check_connection(rt, &blob(&this).connection)?;
+    check_thread(rt, blob(&this).connection)?;
     blob(&this).close();
     Ok(Value::NONE)
 }

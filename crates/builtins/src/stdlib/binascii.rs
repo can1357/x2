@@ -161,7 +161,27 @@ fn decode_base64(data: &[u8], options: &Base64Decode<'_>) -> Result<Vec<u8>, Str
     let mut quad = 0_usize;
     let mut left = 0_u8;
     let mut pads = 0_usize;
-    for &byte in data {
+    let mut rest = data;
+    loop {
+        // Whole groups of four symbols, the common case, without the state machine.
+        if quad == 0 && pads == 0 {
+            while let [a, b, c, d, ..] = *rest {
+                let [va, vb, vc, vd] = [a, b, c, d].map(|byte| options.table[usize::from(byte)]);
+                if (va | vb | vc | vd) >= 64 || (options.padded && [a, b, c, d].contains(&PAD)) {
+                    break;
+                }
+                out.extend_from_slice(&[
+                    (va << 2) | (vb >> 4),
+                    (vb << 4) | (vc >> 2),
+                    (vc << 6) | vd,
+                ]);
+                rest = &rest[4..];
+            }
+        }
+        let Some((&byte, tail)) = rest.split_first() else {
+            break;
+        };
+        rest = tail;
         if options.padded && byte == PAD {
             pads += 1;
             if quad >= 2 && quad + pads <= 4 {
@@ -877,34 +897,6 @@ pub fn encode_hex(data: &[u8], sep: Option<u8>, per: isize) -> Vec<u8> {
     out
 }
 
-/// The CRC-32 of `data` continuing from `crc` (zlib's polynomial; `crc32(b"") == 0`).
-pub fn crc32(data: &[u8], crc: u32) -> u32 {
-    static TABLE: [u32; 256] = {
-        let mut table = [0u32; 256];
-        let mut index = 0;
-        while index < 256 {
-            let mut value = index as u32;
-            let mut bit = 0;
-            while bit < 8 {
-                value = if value & 1 != 0 {
-                    0xedb8_8320 ^ (value >> 1)
-                } else {
-                    value >> 1
-                };
-                bit += 1;
-            }
-            table[index] = value;
-            index += 1;
-        }
-        table
-    };
-    let mut crc = !crc;
-    for &byte in data {
-        crc = TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
-    }
-    !crc
-}
-
 fn crc_hqx_update(data: &[u8], crc: u32) -> u32 {
     let mut crc = crc & 0xffff;
     for &byte in data {
@@ -1374,7 +1366,7 @@ fn crc32_function(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResu
     let [data, crc] = clinic::bind(rt, &CRC32, args, names)?;
     let data = binary_data(rt, data)?;
     let crc = clinic::u32_mask(rt, crc, 0)?;
-    objects::int::from_i64(rt, i64::from(crc32(&data, crc)))
+    objects::int::from_i64(rt, i64::from(super::zlib::crc32_update(&data, crc)))
 }
 
 static METHODS: &[MethodDef] = &[

@@ -100,6 +100,12 @@ struct Mmap {
     fd: Cell<c_int>,
     access: Access,
     trackfd: bool,
+    /// The `mmap(2)` flags the mapping was made with (`MAP_ANON` for an anonymous one).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "read by the Linux-only `set_name` and `resize`")
+    )]
+    flags: c_int,
 }
 
 // SAFETY: no GC references; destruction unmaps (through `Mapping`) and closes the descriptor.
@@ -422,6 +428,7 @@ fn mmap_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult
             fd: Cell::new(own_fd),
             access,
             trackfd,
+            flags,
         },
     )
 }
@@ -431,7 +438,8 @@ fn mmap_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult
 
 fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let object = payload(rt, &this)?;
-    if object.exports.active() > 0 {
+    // Unreachable views are collected first (ADR 0120).
+    if object.exports.held(rt) > 0 {
         return Err(rt.raise(Exc::BufferError, "cannot close exported pointers exist"));
     }
     let fd = object.fd.replace(-1);
@@ -453,7 +461,12 @@ fn search(rt: &mut Rt, this: Value, args: &[Value], reverse: bool) -> PyResult<V
     let object = payload(rt, &this)?;
     let needle = buffer::to_vec(rt, args[0])?;
     let start = args.get(1).copied().filter(|value| !value.is_none());
-    let end = args.get(2).copied().filter(|value| !value.is_none());
+    // CPython's `find`/`rfind` read `end` only when `start` is given: with
+    // `start=None` any `end` (even a non-integer) is ignored.
+    let end = args
+        .get(2)
+        .copied()
+        .filter(|value| start.is_some() && !value.is_none());
     let start = start.map(|value| ssize(rt, value)).transpose()?;
     let end = end.map(|value| ssize(rt, value)).transpose()?;
     let mapping = valid(rt, object)?;
@@ -469,20 +482,14 @@ fn search(rt: &mut Rt, this: Value, args: &[Value], reverse: bool) -> PyResult<V
     let found = if start > end || end - start < needle.len() {
         None
     } else {
+        // The byte-string searchers of `bytes.find`/`rfind` (raw bytes, any content).
         let window = &data[start..end];
-        let mut positions = window.windows(needle.len().max(1)).enumerate();
-        if needle.is_empty() {
-            Some(if reverse { end } else { start })
-        } else if reverse {
-            positions
-                .rev()
-                .find(|(_, candidate)| *candidate == needle.as_slice())
-                .map(|(index, _)| start + index)
+        if reverse {
+            xutf::rfind::<xutf::Utf8>(window, &needle)
         } else {
-            positions
-                .find(|(_, candidate)| *candidate == needle.as_slice())
-                .map(|(index, _)| start + index)
+            xutf::find::<xutf::Utf8>(window, &needle)
         }
+        .map(|index| start + index)
     };
     Ok(found.map_or_else(|| Value::int(-1).expect("-1"), small))
 }
@@ -660,9 +667,11 @@ fn readline(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(result)
 }
 
-/// `set_name(name, /)`: CPython annotates anonymous maps only on Linux; elsewhere the
-/// name is validated and annotation is reported unsupported.
-fn set_name(rt: &mut Rt, _this: Value, name: Value) -> PyResult<Value> {
+/// `set_name(name, /)`: CPython annotates anonymous maps only on Linux
+/// (`prctl(PR_SET_VMA_ANON_NAME)`, whose failure it ignores, as a kernel without
+/// `CONFIG_ANON_VMA_NAME` fails it); elsewhere the name is validated and annotation is
+/// reported unsupported.
+fn set_name(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     let Some(text) = Gc::<Str>::downcast(name) else {
         return Err(rt.raise(
             Exc::TypeError,
@@ -679,10 +688,43 @@ fn set_name(rt: &mut Rt, _this: Value, name: Value) -> PyResult<Value> {
     if string::code_points(text).any(|code| code == 0) {
         return Err(rt.raise(Exc::ValueError, "embedded null character"));
     }
-    Err(rt.raise(
-        Exc::NotImplementedError,
-        "Annotation of mmap is not supported on this platform",
-    ))
+    #[cfg(target_os = "linux")]
+    {
+        const PREFIX: &str = "cpython:mmap:";
+        let object = payload(rt, &this)?;
+        let name = text.to_string();
+        if name.len() + PREFIX.len() > 79 {
+            return Err(rt.raise(Exc::ValueError, "name is too long"));
+        }
+        if object.flags & libc::MAP_ANON == 0 {
+            return Err(rt.raise(
+                Exc::ValueError,
+                "Cannot set annotation on non-anonymous mappings",
+            ));
+        }
+        let mapping = valid(rt, object)?;
+        let label = std::ffi::CString::new(format!("{PREFIX}{name}")).expect("no NUL");
+        // SAFETY: the range is this live mapping and the label a NUL-terminated string the
+        // kernel copies; a kernel without the option fails with EINVAL, which CPython ignores.
+        unsafe {
+            libc::prctl(
+                libc::PR_SET_VMA,
+                libc::PR_SET_VMA_ANON_NAME as libc::c_ulong,
+                mapping.data.get() as libc::c_ulong,
+                mapping.size.get() as libc::c_ulong,
+                label.as_ptr() as libc::c_ulong,
+            );
+        }
+        Ok(Value::NONE)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = this;
+        Err(rt.raise(
+            Exc::NotImplementedError,
+            "Annotation of mmap is not supported on this platform",
+        ))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -690,7 +732,7 @@ fn resize(rt: &mut Rt, this: Value, size: Value) -> PyResult<Value> {
     let object = payload(rt, &this)?;
     let mapping = valid(rt, object)?;
     let new_size = ssize(rt, size)?;
-    if object.exports.active() > 0 {
+    if object.exports.held(rt) > 0 {
         return Err(rt.raise(
             Exc::BufferError,
             "mmap can't resize with extant buffers exported.",
@@ -707,6 +749,16 @@ fn resize(rt: &mut Rt, this: Value, size: Value) -> PyResult<Value> {
     }
     if new_size < 0 || (isize::MAX as i64) - (new_size as i64) < object.offset {
         return Err(rt.raise(Exc::ValueError, "new size out of range"));
+    }
+    // Linux cannot grow a shared anonymous mapping (kernel bug 8691); CPython refuses it.
+    if object.fd.get() == -1
+        && object.flags & libc::MAP_PRIVATE == 0
+        && new_size as usize > mapping.size.get()
+    {
+        return Err(rt.raise(
+            Exc::ValueError,
+            "mmap: can't expand a shared anonymous mapping",
+        ));
     }
     remap(rt, object, &mapping, new_size as usize)
 }

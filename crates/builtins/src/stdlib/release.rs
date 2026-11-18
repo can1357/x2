@@ -27,15 +27,19 @@ const fn vm_of(rt: &mut Rt) -> &mut VmThread {
 }
 
 /// Runs `blocking` once with the GIL released (CPython's `Py_BEGIN_ALLOW_THREADS` ...
-/// `Py_END_ALLOW_THREADS`): other threads run Python meanwhile, so for the caller this is a
-/// call that may run any Python and collect (rule R0). `blocking` touches no heap object,
+/// `Py_END_ALLOW_THREADS`).
+///
+/// Other threads run Python meanwhile, so for the caller this is a call that may run any
+/// Python and collect (rule R0). `blocking` touches no heap object,
 /// `Value`, interpreter field or reference count, and raises nothing (rule R1).
 pub fn released<R: Send>(rt: &mut Rt, blocking: impl FnOnce() -> R + Send) -> R {
     vm_of(rt).allow_threads(blocking)
 }
 
 /// Runs the system call wrapper `call` with the GIL released until it ends with anything but
-/// `EINTR` (PEP 475): after each `EINTR` the GIL is taken back and the poll bits are serviced,
+/// `EINTR` (PEP 475).
+///
+/// After each `EINTR` the GIL is taken back and the poll bits are serviced,
 /// so the main thread runs the due Python signal handlers, whose exception ends the call.
 /// `call` returns the failing `errno` (read inside the closure, see [`errno`]); it obeys the
 /// rules of [`released`].
@@ -62,7 +66,11 @@ pub fn errno() -> c_int {
 
 /// The result of a C call that returns `-1` and sets `errno` on failure.
 pub fn check(result: c_int) -> Result<c_int, c_int> {
-    if result == -1 { Err(errno()) } else { Ok(result) }
+    if result == -1 {
+        Err(errno())
+    } else {
+        Ok(result)
+    }
 }
 
 /// The result of a C call that returns a byte count, or `-1` and sets `errno` on failure.
@@ -71,63 +79,55 @@ pub fn check_size(result: isize) -> Result<usize, c_int> {
 }
 
 /// The bytes of a bytes-like argument kept readable for code running without the GIL (CPython's
-/// `y*` arguments): the pinned export when it is C-contiguous (a `bytearray` cannot resize
-/// meanwhile), otherwise a contiguous copy. Release it with [`Self::release`] on every path.
+/// `y*` arguments).
+///
+/// They are the pinned export (a `bytearray` cannot resize meanwhile), requested as
+/// `PyBUF_SIMPLE`: a non-contiguous exporter such as a strided `memoryview` raises
+/// `BufferError`, as in CPython. Release it with [`Self::release`] on every path.
 #[must_use = "held bytes must be released with `HeldBytes::release`"]
 pub struct HeldBytes {
-    pinned: Option<PinnedView>,
+    pinned: PinnedView,
     /// The pinned export's bytes.
-    raw: Option<RawSlice>,
-    copy: Vec<u8>,
+    raw: RawSlice,
 }
 
 impl HeldBytes {
     /// Holds the bytes of `value`, raising `TypeError` for an object without the buffer
-    /// protocol.
+    /// protocol and `BufferError` for a non-contiguous export.
     pub fn new(rt: &mut Rt, value: Value) -> PyResult<Self> {
-        let mut view = buffer::get(rt, value, BufferFlags::FULL_RO)?;
-        if view.as_slice().is_none() {
-            let copy = view.to_vec()?;
-            return Ok(Self {
-                pinned: None,
-                raw: None,
-                copy,
-            });
-        }
+        let view = buffer::get(rt, value, BufferFlags::SIMPLE)?;
         let pinned = view.detach();
-        // `Some`: the export is C-contiguous.
-        let raw = pinned.as_raw();
-        Ok(Self {
-            pinned: Some(pinned),
-            raw,
-            copy: Vec::new(),
-        })
+        let raw = pinned
+            .as_raw()
+            .expect("a PyBUF_SIMPLE export is C-contiguous");
+        Ok(Self { pinned, raw })
     }
 
     /// The bytes; the slice may go into a closure passed to [`released`] or [`syscall`].
-    pub fn as_slice(&self) -> &[u8] {
-        match &self.raw {
-            // SAFETY: the view stays pinned until `release`, which takes `self`.
-            Some(raw) => unsafe { raw.as_slice() },
-            None => &self.copy,
-        }
+    pub const fn as_slice(&self) -> &[u8] {
+        // SAFETY: the view stays pinned until `release`, which takes `self`.
+        unsafe { self.raw.as_slice() }
     }
 
     /// Ends the pin, with the GIL held.
     pub fn release(self, rt: &mut Rt) {
-        if let Some(pinned) = self.pinned {
-            pinned.release(rt);
-        }
+        self.pinned.release(rt);
     }
 }
 
 /// A native object's interior state handed to code that runs without the GIL although its
-/// type is not `Send` (a codec stream holding C pointers): the caller guards it with a
+/// type is not `Send` (a codec stream holding C pointers).
+///
+/// The caller guards it with a
 /// [`NativeMutex`] so no other thread uses it meanwhile (rule R3). Use it through
 /// [`Self::get_mut`] or [`Self::into_inner`] inside the closure, so the closure captures the
 /// wrapper rather than its field.
 pub struct Detached<T>(T);
 
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "the point of `Detached`: `new`'s contract stands in for `T: Send`"
+)]
 // SAFETY: `Detached::new`'s contract: the wrapped state is used by one thread at a time (the
 // releasing thread's closure, then the same thread under the GIL again) and holds no heap
 // object or `Value`.
@@ -163,8 +163,10 @@ const HELD: u32 = 1;
 const CONTENDED: u32 = 2;
 
 /// A lock taken and dropped under the GIL that guards a native object's state while its holder
-/// releases the GIL (CPython's per-object `PyMutex`: `ENTER_ZLIB`, `ENTER_HASHLIB`, the
-/// buffered streams' lock). A thread finding it held waits with the GIL released; the wait is
+/// releases the GIL.
+///
+/// It is CPython's per-object `PyMutex` (`ENTER_ZLIB`, `ENTER_HASHLIB`, the buffered streams'
+/// lock). A thread finding it held waits with the GIL released; the wait is
 /// not interrupted by signals (handlers run once the waiter is back in Python).
 #[derive(Debug, Default)]
 pub struct NativeMutex {

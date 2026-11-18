@@ -9,7 +9,8 @@ use objects::{
 };
 use vm::VmThread;
 
-static PRINT: MethodDef = MethodDef::method("print", NativeFn::Keywords(print)).with_trace(trace_print);
+static PRINT: MethodDef =
+    MethodDef::method("print", NativeFn::Keywords(print)).with_trace(trace_print);
 static INPUT: MethodDef = MethodDef::method("input", NativeFn::Keywords(input));
 
 /// Installs the dedicated flush hook, which runs after shutdown finalizers.

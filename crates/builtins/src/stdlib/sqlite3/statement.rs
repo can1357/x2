@@ -1,5 +1,6 @@
 //! `statement.c`: `sqlite3.Statement`, one prepared statement.
 
+use core::cell::Cell;
 use core::ffi::c_char;
 use core::ptr;
 use std::rc::Rc;
@@ -12,38 +13,52 @@ use super::ffi::{self, Stmt};
 use super::util::{self, pending};
 use super::{DbError, STATEMENT_TYPE, chain, raise, registered, utf8, with_rt};
 
-/// An owned prepared statement, finalized when its last owner drops it.
+/// An owned prepared statement, finalized when its last owner drops it or its connection
+/// closes, whichever comes first.
 ///
 /// The `Statement` object owns one reference; a cursor executing or fetching the statement
 /// owns another, so collecting the cursor can reset the statement (CPython's
-/// `cursor_clear`) whatever order the collector sweeps the two objects in.
-pub(super) struct Prepared(*mut Stmt);
+/// `cursor_clear`) whatever order the collector sweeps the two objects in. CPython's
+/// reference counting finalizes statements as soon as their cursors go away; the collector
+/// here may keep them longer, so closing the connection finalizes the ones still alive
+/// ([`Prepared::finalize`]) and the close completes (checkpointing a WAL, releasing locks)
+/// instead of waiting for them.
+pub(super) struct Prepared(Cell<*mut Stmt>);
 
 impl Prepared {
     /// The prepared statement handle; null for SQL with no statement (only whitespace and
-    /// comments).
+    /// comments) and once finalized.
     pub(super) const fn handle(&self) -> *mut Stmt {
-        self.0
+        self.0.get()
     }
 
     /// `stmt_reset`: `SQLITE_OK` for a null statement.
     pub(super) fn reset(&self) -> i32 {
-        if self.0.is_null() {
+        let st = self.0.get();
+        if st.is_null() {
             return ffi::SQLITE_OK;
         }
         // SAFETY: a live prepared statement.
-        unsafe { ffi::sqlite3_reset(self.0) }
+        unsafe { ffi::sqlite3_reset(st) }
+    }
+
+    /// Finalizes the statement now; later uses see no statement. A failing finalize only
+    /// repeats the statement's last error, which nobody can receive here.
+    pub(super) fn finalize(&self) {
+        let st = self.0.replace(ptr::null_mut());
+        if !st.is_null() {
+            // SAFETY: the statement was prepared by `create`; the null left behind makes
+            // this the only finalize.
+            unsafe { ffi::sqlite3_finalize(st) };
+        }
     }
 }
 
 impl Drop for Prepared {
     /// `stmt_dealloc`. A failing finalize cannot be reported here (no Python may run while
-    /// the collector sweeps); `sqlite3_finalize` only reports the statement's last error.
+    /// the collector sweeps).
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: the statement was prepared by `create` and is finalized once.
-            unsafe { ffi::sqlite3_finalize(self.0) };
-        }
+        self.finalize();
     }
 }
 
@@ -172,8 +187,10 @@ pub(super) fn create(rt: &mut Rt, owner: Value, sql: Value) -> PyResult<Value> {
         );
         return Err(finalize_failed(rt, st));
     }
+    let prepared = Rc::new(Prepared(Cell::new(st)));
+    connection::connection(&owner).register_statement(&prepared);
     let payload = Statement {
-        prepared: Rc::new(Prepared(st)),
+        prepared,
         is_dml: is_dml(&text),
     };
     let ty = registered(rt, &STATEMENT_TYPE);

@@ -10,8 +10,8 @@
 
 use abi::{BranchSense, CmpFlags, CmpOp, Ins, Op, Operands, Role, Value, Wide};
 use compiler::opflags::{
-    FORMAT_HAS_SPEC, IMPORT_LEVEL_SHIFT, IMPORT_MODE_MASK, RAISE_CAUSE, RAISE_EXC,
-    SUPER_TWO_ARGS, YIELD_DELEGATED,
+    FORMAT_HAS_SPEC, IMPORT_LEVEL_SHIFT, IMPORT_MODE_MASK, RAISE_CAUSE, RAISE_EXC, SUPER_TWO_ARGS,
+    YIELD_DELEGATED,
 };
 use compiler::{CellSource, IterSite};
 use objects::dict::{self, Dict};
@@ -287,12 +287,20 @@ impl Tables {
 
     /// The `co_consts` position of `K[index]`.
     fn constant(&self, index: usize) -> Option<i64> {
-        self.consts.get(index).copied().flatten().map(|position| position as i64)
+        self.consts
+            .get(index)
+            .copied()
+            .flatten()
+            .map(|position| position as i64)
     }
 
     /// The `co_names` position of names-tuple entry `index`.
     fn name(&self, index: usize) -> Option<i64> {
-        self.names.get(index).copied().flatten().map(|position| position as i64)
+        self.names
+            .get(index)
+            .copied()
+            .flatten()
+            .map(|position| position as i64)
     }
 
     /// The `co_names` position of a site's name.
@@ -422,7 +430,10 @@ const fn comparison(op: CmpOp, as_bool: bool) -> (&'static str, i64) {
         CmpOp::In => return ("CONTAINS_OP", 0),
         CmpOp::NotIn => return ("CONTAINS_OP", 1),
     };
-    ("COMPARE_OP", (index << 5) | mask | if as_bool { 16 } else { 0 })
+    (
+        "COMPARE_OP",
+        (index << 5) | mask | if as_bool { 16 } else { 0 },
+    )
 }
 
 /// The `_nb_ops` index of an x2 arithmetic opcode (VV, VK, KV and in-place families), or
@@ -438,6 +449,21 @@ fn binary_op(op: Op) -> Option<i64> {
     }
     // The in-place families (0xa0, 0xb0) follow the binary ones in `_nb_ops`.
     Some(NB[position] + if byte >= 0xa0 { 13 } else { 0 })
+}
+
+/// The CPython 3.15 opname `dis` presents for the x2 instruction covering word `pc` of `code`.
+///
+/// The first of two when the instruction presents as two; `_remote_debugging` reports it as
+/// a frame's opcode (ADR 0122). Reads the code only and allocates nothing on the heap.
+pub fn opname_at(code: Gc<Code>, pc: u32) -> Option<&'static str> {
+    let offset = 2 * pc as usize;
+    rows(code)
+        .into_iter()
+        .find(|row| {
+            row.owner
+                .is_some_and(|(start, end)| (start..end).contains(&offset))
+        })
+        .map(|row| row.opname)
 }
 
 /// The view of `code`, in offset order.
@@ -491,9 +517,10 @@ fn project(t: &Tables, ins: &Decoded, rows: &mut Vec<Row>) {
             (None, Some(source)) => first("LOAD_FAST", Some(source)),
             (None, None) => first("COPY", Some(1)),
         },
-        Op::CLEAR | Op::DELETE_LOCAL => t
-            .slot(ins.a)
-            .map_or_else(|| first("POP_TOP", None), |slot| first("DELETE_FAST", Some(slot))),
+        Op::CLEAR | Op::DELETE_LOCAL => t.slot(ins.a).map_or_else(
+            || first("POP_TOP", None),
+            |slot| first("DELETE_FAST", Some(slot)),
+        ),
         Op::LOAD_LOCAL => t.slot(ins.d).map_or_else(
             || first("COPY", Some(1)),
             |slot| first("LOAD_FAST_CHECK", Some(slot)),
@@ -503,7 +530,10 @@ fn project(t: &Tables, ins: &Decoded, rows: &mut Vec<Row>) {
         Op::LOAD_SMALLINT if ins.sd == -1 => first("LOAD_COMMON_CONSTANT", Some(11)),
         Op::LOAD_SMALLINT => first("LOAD_SMALL_INT", Some(ins.sd as i64)),
         Op::LOAD_NONE => first("LOAD_COMMON_CONSTANT", Some(7)),
-        Op::LOAD_BOOL => first("LOAD_COMMON_CONSTANT", Some(if ins.d == 1 { 9 } else { 10 })),
+        Op::LOAD_BOOL => first(
+            "LOAD_COMMON_CONSTANT",
+            Some(if ins.d == 1 { 9 } else { 10 }),
+        ),
         Op::LOAD_COMMON_CONST => first("LOAD_COMMON_CONSTANT", Some(ins.d as i64)),
         Op::LOAD_CELL => first("LOAD_DEREF", t.cell(ins.d)),
         Op::STORE_CELL => first("STORE_DEREF", t.cell(ins.a)),
@@ -586,7 +616,10 @@ fn project(t: &Tables, ins: &Decoded, rows: &mut Vec<Row>) {
             let if_true = flags.sense() == BranchSense::IfTrue;
             let against_none = ins.op == Op::BR_CMP_VK
                 && matches!(flags.op(), CmpOp::Is | CmpOp::IsNot)
-                && t.code.consts().get(ins.b).is_some_and(|value| value.is_none());
+                && t.code
+                    .consts()
+                    .get(ins.b)
+                    .is_some_and(|value| value.is_none());
             if against_none {
                 let if_none = (flags.op() == CmpOp::Is) == if_true;
                 let opname = if if_none {
@@ -731,7 +764,8 @@ fn build(
         while let Some(entry) = container::next(rt, iterator)? {
             for field in ["start", "end", "target"] {
                 let value = get(rt, entry, field)?;
-                if let Some(offset) = int::to_i64(value).and_then(|value| usize::try_from(value).ok())
+                if let Some(offset) =
+                    int::to_i64(value).and_then(|value| usize::try_from(value).ok())
                 {
                     labels.push(offset);
                 }
@@ -765,7 +799,12 @@ fn build(
     let consts = get(rt, co, "co_consts")?;
     let names = get(rt, co, "co_names")?;
     let varname = get(rt, co, "_varname_from_oparg")?;
-    let resolver = call_method(rt, module, "ArgResolver", &[consts, names, varname, labels_map])?;
+    let resolver = call_method(
+        rt,
+        module,
+        "ArgResolver",
+        &[consts, names, varname, labels_map],
+    )?;
     let resolve = get(rt, resolver, "get_argval_argrepr")?;
     let instruction = get(rt, module, "Instruction")?;
     let positions = get(rt, module, "Positions")?;
@@ -775,7 +814,9 @@ fn build(
     for row in &rows {
         let opname = intern::intern_static(rt, row.opname)?;
         let opcode = container::getitem(rt, opmap, opname)?;
-        let arg = row.arg.map_or(Ok(Value::NONE), |arg| int::from_i64(rt, arg))?;
+        let arg = row
+            .arg
+            .map_or(Ok(Value::NONE), |arg| int::from_i64(rt, arg))?;
         let offset = int::from_i64(rt, row.offset as i64)?;
         let resolved = rt.call(resolve, &[opcode, arg, offset])?;
         let Some(resolved) = Gc::<Tuple>::exact(resolved).filter(|pair| tuple::len(*pair) == 2)
@@ -787,8 +828,7 @@ fn build(
         };
         let start_offset = int::from_i64(rt, row.start_offset as i64)?;
         let location = code.location(row.word as u32);
-        let starts_line =
-            row.word == 0 || code.location(row.word as u32 - 1).line != location.line;
+        let starts_line = row.word == 0 || code.location(row.word as u32 - 1).line != location.line;
         let line_number = if location.line == 0 {
             Value::NONE
         } else {
@@ -896,8 +936,14 @@ fn print_view(
     co: Value,
     listing: &Listing,
 ) -> PyResult<()> {
-    let (instructions, rows, label_count) =
-        build(rt, module, code, co, listing.line_offset, Some(listing.entries))?;
+    let (instructions, rows, label_count) = build(
+        rt,
+        module,
+        code,
+        co,
+        listing.line_offset,
+        Some(listing.entries),
+    )?;
     let show_positions = number::truthy(rt, listing.show_positions)?;
     let lineno_width = if show_positions {
         call_method(rt, module, "_get_positions_width", &[co])?
@@ -976,23 +1022,30 @@ pub(super) fn get_instructions(
 /// show_offsets=False, show_positions=False)` (also `dis.disco`).
 pub(super) fn disassemble(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     check_positional(rt, "disassemble", args, names, 2)?;
-    let [co, lasti, file, show_caches, _adaptive, show_offsets, show_positions] =
-        crate::scope::bind(
-            rt,
-            "disassemble",
-            args,
-            names,
-            [
-                "co",
-                "lasti",
-                "file",
-                "show_caches",
-                "adaptive",
-                "show_offsets",
-                "show_positions",
-            ],
-            1,
-        )?;
+    let [
+        co,
+        lasti,
+        file,
+        show_caches,
+        _adaptive,
+        show_offsets,
+        show_positions,
+    ] = crate::scope::bind(
+        rt,
+        "disassemble",
+        args,
+        names,
+        [
+            "co",
+            "lasti",
+            "file",
+            "show_caches",
+            "adaptive",
+            "show_offsets",
+            "show_positions",
+        ],
+        1,
+    )?;
     let Some(code) = compiled(co) else {
         let original = state_item(rt, "disassemble")?;
         return rt.call_kw(original, args, names);

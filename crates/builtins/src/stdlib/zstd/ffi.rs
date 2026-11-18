@@ -130,7 +130,9 @@ pub(super) const CONTENTSIZE_UNKNOWN: c_ulonglong = u64::MAX;
 /// `ZSTD_CONTENTSIZE_ERROR`.
 pub(super) const CONTENTSIZE_ERROR: c_ulonglong = u64::MAX - 1;
 
-unsafe extern "C" {
+// `build.rs` links libzstd (statically on macOS) unless it is opened on first use.
+crate::stdlib::system_library::system_functions! {
+    library = "libzstd", dlopen = x2_dlopen_zstd, variable = "X2_LIBZSTD_LIBRARY";
     pub(super) fn ZSTD_versionNumber() -> c_uint;
     pub(super) fn ZSTD_versionString() -> *const c_char;
     pub(super) fn ZSTD_isError(code: usize) -> c_uint;

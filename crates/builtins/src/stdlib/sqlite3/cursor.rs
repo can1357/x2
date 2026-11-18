@@ -12,7 +12,9 @@ use objects::{
 };
 
 use super::clinic::{self, Signature};
-use super::connection::{self, Autocommit, Connection, check_connection, raw_bytes};
+use super::connection::{
+    self, Autocommit, Connection, check_thread, check_thread_connection, raw_bytes,
+};
 use super::ffi::{self, Stmt};
 use super::statement::{self, Prepared, handle_of};
 use super::util::{self, long_as_int64, pending};
@@ -167,6 +169,7 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     cur.closed.set(false);
     cur.rowcount.set(-1);
     cur.row_factory.set(Value::NONE);
+    check_thread(rt, owner)?;
     cur.initialized.set(true);
     Ok(Value::NONE)
 }
@@ -426,7 +429,7 @@ fn check_cursor(rt: &mut Rt, this: Value) -> PyResult<()> {
         ));
     }
     let owner = cur.connection.get();
-    check_connection(rt, &owner)?;
+    check_thread_connection(rt, &owner)?;
     check_cursor_locked(rt, this)
 }
 
@@ -710,6 +713,7 @@ fn execute_locked(
     if !previous.is_none() && statement::reset(previous) != ffi::SQLITE_OK {
         return Err(Failure::Reset);
     }
+    conn.release_abandoned_statements(rt);
     let cache = conn.statement_cache();
     let mut stmt = call::call(rt, cache, &[operation], Value::NONE)?;
     set_statement(rt, this, stmt);
@@ -1126,7 +1130,7 @@ fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
             "Base Cursor.__init__ not called.",
         ));
     }
-    check_connection(rt, &owner)?;
+    check_thread_connection(rt, &owner)?;
     let stmt = cur.statement.get();
     if !stmt.is_none() {
         let code = statement::reset(stmt);

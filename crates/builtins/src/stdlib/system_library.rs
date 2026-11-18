@@ -1,21 +1,31 @@
-//! Shared libraries of optional native modules, opened when the module is first imported
-//! (`dlopen`) rather than linked: CPython builds those modules as extension modules, so a
-//! process that never imports them never loads (nor relocates) their libraries.
+//! Shared libraries of optional native modules, opened on first use (`dlopen`), not linked.
 //!
-//! `build.rs` names each library by its run-time name (`X2_NDBM_LIBRARY`, `X2_UUID_LIBRARY`).
+//! CPython builds those modules as extension modules, so a process that never imports them
+//! never loads (nor relocates) their libraries.
+//!
+//! `build.rs` decides per library: on Linux, when it finds the shared library, it sets
+//! `cfg(x2_dlopen_<name>)` and the library's run-time name (`X2_<NAME>_LIBRARY`); elsewhere
+//! (macOS, whose system libraries live in the shared cache) the functions are linked.
+//! [`system_functions!`] declares a library's functions once for both.
 
+#[cfg(target_os = "linux")]
 use core::ffi::{CStr, c_void};
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
 
 /// An opened library, kept for the rest of the process.
+#[cfg(target_os = "linux")]
 pub struct Library(*mut c_void);
 
 // SAFETY: a `dlopen` handle is valid on every thread and the library is never closed.
+#[cfg(target_os = "linux")]
 unsafe impl Send for Library {}
 // SAFETY: as above; lookups through the handle are thread-safe (`dlsym`).
+#[cfg(target_os = "linux")]
 unsafe impl Sync for Library {}
 
 /// The message of the last `dlopen`/`dlsym` failure on this thread.
+#[cfg(target_os = "linux")]
 fn last_error(fallback: &str) -> String {
     // SAFETY: `dlerror` returns null or a NUL-terminated message valid until the next call.
     let message = unsafe { libc::dlerror() };
@@ -29,6 +39,7 @@ fn last_error(fallback: &str) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Library {
     /// Opens the shared library `name` (a run-time name such as `libdb-5.3.so`), resolving all
     /// its symbols now; `dlerror`'s message when it cannot.
@@ -57,3 +68,79 @@ impl Library {
         Ok(unsafe { core::mem::transmute_copy::<*mut c_void, T>(&address) })
     }
 }
+
+/// Declares the C functions of one system library, in the calling module: with
+/// `cfg($dlopen)`, wrappers of the same names and signatures that open the library named by
+/// the build-time variable `$variable` on first use; otherwise an `extern` block carrying the
+/// leading attributes (`#[link(name = "z")]`, or none when `build.rs` links the library).
+/// Also defines `load_system_library()`, which a module's `init` calls under `cfg($dlopen)` to
+/// fail its import when the library cannot be opened; `$library` names it in messages.
+macro_rules! system_functions {
+    (
+        $(#[$block:meta])*
+        library = $library:literal, dlopen = $dlopen:meta, variable = $variable:literal;
+        $( $(#[$meta:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?; )*
+    ) => {
+        #[cfg(not($dlopen))]
+        $(#[$block])*
+        unsafe extern "C" {
+            $( $(#[$meta])* $vis fn $name($($arg: $ty),*) $(-> $ret)?; )*
+        }
+
+        /// The library's functions, resolved together.
+        #[cfg($dlopen)]
+        #[allow(
+            non_snake_case,
+            reason = "fields carry the C names; `expect` would fail for all-snake-case libraries"
+        )]
+        struct SystemFunctions {
+            $( $name: unsafe extern "C" fn($($ty),*) $(-> $ret)?, )*
+        }
+
+        /// The library opened on first use; why it cannot be.
+        #[cfg($dlopen)]
+        static SYSTEM_FUNCTIONS: std::sync::LazyLock<Result<SystemFunctions, String>> =
+            std::sync::LazyLock::new(|| {
+                // `option_env!`: rustdoc compiles the crate without the build script's variables.
+                let name = option_env!($variable)
+                    .ok_or(concat!($library, " was not found at build time"))?;
+                let library = $crate::stdlib::system_library::Library::open(name)?;
+                // SAFETY: each field's type is the C declaration of the function of its name.
+                unsafe {
+                    Ok(SystemFunctions {
+                        $( $name: library.function(
+                            ::core::ffi::CStr::from_bytes_with_nul(
+                                concat!(stringify!($name), "\0").as_bytes(),
+                            )
+                            .expect("a NUL-terminated symbol name"),
+                        )?, )*
+                    })
+                }
+            });
+
+        /// Opens the library once; why it cannot be.
+        #[cfg($dlopen)]
+        pub(super) fn load_system_library() -> Result<(), &'static str> {
+            SYSTEM_FUNCTIONS.as_ref().map(|_| ()).map_err(String::as_str)
+        }
+
+        $(
+            $(#[$meta])*
+            #[cfg($dlopen)]
+            #[inline]
+            #[allow(
+                non_snake_case,
+                reason = "the C function's own name; `expect` would fail for snake-case ones"
+            )]
+            $vis unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
+                let functions = SYSTEM_FUNCTIONS
+                    .as_ref()
+                    .expect(concat!($library, " opens when its module is imported"));
+                // SAFETY: the caller's contract is the C function's.
+                unsafe { (functions.$name)($($arg),*) }
+            }
+        )*
+    };
+}
+
+pub(crate) use system_functions;

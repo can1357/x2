@@ -1451,7 +1451,10 @@ impl Core {
                     None if !fin => Ok(false),
                     Some(&after)
                         if !is_space(after)
-                            && !matches!(after, '>' | ')' | ',' | '|' | '[' | '%' | '+' | '*' | '?') =>
+                            && !matches!(
+                                after,
+                                '>' | ')' | ',' | '|' | '[' | '%' | '+' | '*' | '?'
+                            ) =>
                     {
                         Err((code::INVALID_TOKEN, end))
                     }

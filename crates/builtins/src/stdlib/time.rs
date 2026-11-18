@@ -148,7 +148,11 @@ fn time_ns(rt: &mut Rt, _: Value) -> PyResult<Value> {
     clock_ns(rt, clock_id("CLOCK_REALTIME"))
 }
 
-fn monotonic_ticks(_rt: &mut Rt) -> PyResult<(u64, u32, u32)> {
+#[cfg_attr(
+    target_os = "macos",
+    expect(unused_variables, reason = "the Mach clock needs no interpreter")
+)]
+fn monotonic_ticks(rt: &mut Rt) -> PyResult<(u64, u32, u32)> {
     #[cfg(target_os = "macos")]
     {
         let mut base = Timebase::default();
@@ -161,7 +165,7 @@ fn monotonic_ticks(_rt: &mut Rt) -> PyResult<(u64, u32, u32)> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let value = read_clock(_rt, clock_id("CLOCK_MONOTONIC"))?;
+        let value = read_clock(rt, clock_id("CLOCK_MONOTONIC"))?;
         Ok(((value.sec as u64) * 1_000_000_000 + value.nsec as u64, 1, 1))
     }
 }

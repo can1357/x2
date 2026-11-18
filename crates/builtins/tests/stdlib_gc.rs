@@ -661,3 +661,42 @@ fn a_running_method_calls_old_result_register_keeps_nothing_alive() {
     builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
     run(&mut vm, DEAD_CALL_RESULTS);
 }
+
+const DEAD_CALL_HEADERS: &str = r#"
+import gc
+import _weakref
+import sys
+# A call to a native function leaves its window's `INFO` header word unwritten: it still
+# holds whatever an earlier callee left there (here `__init__`'s local `x`, from the class
+# call's frame at the same height), and the collector must not report it.
+class Node:
+    def __init__(self):
+        x = self
+def collect():
+    gc.collect()
+module = type(sys)("helpers")
+module.collect = collect
+def plain(cls):
+    node = cls()
+    ref = _weakref.ref(node)
+    del node
+    collect()
+    return ref() is None
+def through_module(cls):
+    node = cls()
+    ref = _weakref.ref(node)
+    del node
+    module.collect()
+    return ref() is None
+# Repeated so that the class calls and method loads run quickened as well.
+for _ in range(4):
+    assert plain(Node), "plain call"
+    assert through_module(Node), "module attribute call"
+"#;
+
+#[test]
+fn a_native_calls_unwritten_header_word_keeps_nothing_alive() {
+    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
+    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    run(&mut vm, DEAD_CALL_HEADERS);
+}

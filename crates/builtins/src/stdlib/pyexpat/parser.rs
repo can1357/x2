@@ -778,9 +778,7 @@ fn expat_accepts(table: &[Option<char>; 256]) -> bool {
         let byte = byte as u32;
         match decoded.map(u32::from) {
             None => !significant(byte),
-            Some(c) => {
-                (!significant(byte) || c == byte) && (!significant(c) || c == byte) && c <= 0xFFFF
-            }
+            Some(c) => (c == byte || !significant(byte) && !significant(c)) && c <= 0xFFFF,
         }
     })
 }

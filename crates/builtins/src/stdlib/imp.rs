@@ -311,12 +311,20 @@ fn override_frozen(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value>
     Ok(Value::NONE)
 }
 
+/// `_imp._override_multi_interp_extensions_check(override)`: sets the running
+/// subinterpreter's extension check override and returns the previous one.
 fn override_extensions(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
-    c_integer(rt, value, "int")?;
-    Err(rt.raise(
-        Exc::RuntimeError,
-        "_imp._override_multi_interp_extensions_check() cannot be used in the main interpreter",
-    ))
+    let value = c_integer(rt, value, "int")?;
+    // SAFETY: native module functions run on the Rt prefix of their VmThread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if vm::interpreters::is_main(vm) {
+        return Err(vm.rt.raise(
+            Exc::RuntimeError,
+            "_imp._override_multi_interp_extensions_check() cannot be used in the main interpreter",
+        ));
+    }
+    let previous = vm::interpreters::override_extensions_check(vm, value);
+    Ok(Value::int(previous).expect("C int override"))
 }
 
 fn fix_co_filename(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {

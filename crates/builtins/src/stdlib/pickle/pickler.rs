@@ -7,15 +7,15 @@ use objects::native::{self, NativeObject};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, TypeFlags, attribute,
-    buffer, bytes, container, descr, dict, float, instance, int, intern, list, mro, number,
-    string, tuple,
+    buffer, bytes, container, descr, dict, float, instance, int, intern, list, mro, number, string,
+    tuple,
 };
 use vm::VmThread;
 
 use super::{
     CODECS_ENCODE, DISPATCH_TABLE, EXTENSION_REGISTRY, GETATTR, HIGHEST_PROTOCOL,
     IMPORT_MAPPING_3TO2, NAME_MAPPING_3TO2, PARTIAL, PICKLE_BUFFER_TYPE, PICKLER_MEMO_PROXY_TYPE,
-    PICKLER_TYPE, PICKLING_ERROR, bind, bool_argument, import_module, pickling_error,
+    PICKLER_TYPE, PICKLING_ERROR, bind, bool_argument, pickling_error,
     raise_with_context, registered, repr_text, state, state_dict, str_text, vm,
 };
 use crate::stdlib::json::{add_note, qualified_type_name};
@@ -663,9 +663,12 @@ impl Save<'_> {
 
     /// `save_bytes`.
     fn save_bytes(&mut self, rt: &mut Rt, object: Value) -> PyResult<()> {
-        let data = bytes::as_bytes(&Gc::<bytes::Bytes>::downcast(object).expect("bytes")).to_vec();
+        // The payload is immutable and the object stays rooted by the caller and the memo:
+        // borrowed, not copied (a 16 MiB bytes was copied once more before it was written).
+        let object_bytes = Gc::<bytes::Bytes>::downcast(object).expect("bytes");
+        let data = bytes::as_bytes(&object_bytes);
         if self.proto >= 3 {
-            return self.save_bytes_data(rt, object, &data, Some(object));
+            return self.save_bytes_data(rt, object, data, Some(object));
         }
         let reduce_value = if data.is_empty() {
             let bytes_type = rt.ty(BuiltinType::Bytes).value(rt);
@@ -2150,7 +2153,7 @@ fn whichmodule(rt: &mut Rt, global: Value, global_name: Value, path: Value) -> P
             None => intern::intern_static(rt, "__main__")?,
         };
     }
-    let module = match import_module(rt, module_name) {
+    let module = match vm::import::import_module(vm(rt), module_name) {
         Ok(module) => module,
         Err(raised) => {
             if rt.pending_matches(Exc::ImportError) || rt.pending_matches(Exc::ValueError) {
@@ -2278,9 +2281,11 @@ fn own_getset(rt: &mut Rt, pickler: Value, name: &'static str) -> PyResult<bool>
         let key = Gc::<string::Str>::downcast(key).expect("interned str");
         Ok(mro::lookup_cached(rt, ty, key))
     };
-    Ok(lookup(rt, ty, "__getattribute__")? == lookup(rt, base, "__getattribute__")?
-        && lookup(rt, ty, "__getattr__")?.is_none()
-        && lookup(rt, ty, name)? == lookup(rt, base, name)?)
+    Ok(
+        lookup(rt, ty, "__getattribute__")? == lookup(rt, base, "__getattribute__")?
+            && lookup(rt, ty, "__getattr__")?.is_none()
+            && lookup(rt, ty, name)? == lookup(rt, base, name)?,
+    )
 }
 
 fn new_save<'p>(rt: &mut Rt, pickler: &'p Value, write: Option<Value>) -> PyResult<Save<'p>> {

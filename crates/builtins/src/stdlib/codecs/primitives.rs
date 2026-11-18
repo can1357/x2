@@ -3,7 +3,8 @@
 use abi::Value;
 use objects::string::Str;
 use objects::{
-    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, bytes, int, intern, number, string, tuple,
+    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, bytes, int, intern, number, string,
+    tuple,
 };
 use vm::VmThread;
 
@@ -259,6 +260,9 @@ fn escape_decode(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         .expect("validated errors")
         .to_string();
     let mut output = Vec::new();
+    // The first invalid escape (`_PyBytes_DecodeEscape2`): an unknown character, or an octal
+    // value above 0o377.
+    let mut first_invalid: Option<u16> = None;
     let mut i = 0;
     while i < data.len() {
         let b = data[i];
@@ -291,6 +295,9 @@ fn escape_decode(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
                     } else {
                         break;
                     }
+                }
+                if value > 0o377 && first_invalid.is_none() {
+                    first_invalid = Some(value);
                 }
                 output.push(value as u8);
             }
@@ -328,8 +335,32 @@ fn escape_decode(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
                     }
                 }
             }
-            _ => output.extend([b'\\', b]),
+            _ => {
+                if first_invalid.is_none() {
+                    first_invalid = Some(u16::from(b));
+                }
+                output.extend([b'\\', b]);
+            }
         }
+    }
+    if let Some(escape) = first_invalid {
+        // CPython's `PyBytes_DecodeEscape` warns about the first one.
+        let message = if escape > 0xff {
+            format!(
+                "b\"\\{escape:o}\" is an invalid octal escape sequence. Such sequences will not \
+                 work in the future. "
+            )
+        } else {
+            format!(
+                "b\"\\{}\" is an invalid escape sequence. Such sequences will not work in the \
+                 future. ",
+                char::from(escape as u8)
+            )
+        };
+        // SAFETY: codec natives run on their interpreter's runtime.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        let category = vm.rt.ty(BuiltinType::DeprecationWarning).value(&vm.rt);
+        vm.warn(category, &message, 1)?;
     }
     let output = bytes::from_bytes(rt, &output)?;
     pair(rt, output, data.len())

@@ -203,7 +203,7 @@ fn getgrouplist(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult
         #[cfg(target_os = "macos")]
         let value = int::from_i128(rt, i128::from(group as libc::c_ulong))?;
         #[cfg(not(target_os = "macos"))]
-        let value = id_value(rt, group as u32)?;
+        let value = id_value(rt, group)?;
         list::append(rt, items, value)?;
     }
     Ok(result)

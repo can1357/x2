@@ -13,8 +13,8 @@ use super::super::clinic::{self, Signature};
 use super::super::release::{self, Detached, HeldBytes, NativeMutex};
 use super::dict::DictData;
 use super::{
-    DictType, Failure, Operation, commit, docs, ffi, for_each_option, out_buffer,
-    parameter_error, parse_zstd_dict, raise_error, raise_failure, zstd_error,
+    DictType, Failure, Operation, commit, docs, ffi, for_each_option, out_buffer, parameter_error,
+    parse_zstd_dict, raise_error, raise_failure, zstd_error,
 };
 
 struct DecompressorState {
@@ -72,7 +72,11 @@ impl DecompressorState {
     /// CPython's `decompress_lock_held`: `ZSTD_decompressStream` until the frame ends, the
     /// input is consumed or the output reaches `max`; returns the output and the input
     /// consumed.
-    fn decompress(&mut self, input: &[u8], max: Option<usize>) -> Result<(Vec<u8>, usize), Failure> {
+    fn decompress(
+        &mut self,
+        input: &[u8],
+        max: Option<usize>,
+    ) -> Result<(Vec<u8>, usize), Failure> {
         let mut source = ffi::InBuffer {
             src: input.as_ptr().cast(),
             size: input.len(),
@@ -260,10 +264,9 @@ fn decompress_method(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> 
     held.release(rt);
     match result {
         Ok(output) => bytes::from_bytes(rt, &output),
-        Err(Refusal::Eof) => Err(rt.raise(
-            Exc::EOFError,
-            "Already at the end of a Zstandard frame.",
-        )),
+        Err(Refusal::Eof) => {
+            Err(rt.raise(Exc::EOFError, "Already at the end of a Zstandard frame."))
+        }
         Err(Refusal::Failed(failure)) => Err(raise_failure(rt, failure)),
     }
 }
@@ -300,7 +303,9 @@ pub(super) static METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(decompressor_new)),
     MethodDef::method("decompress", NativeFn::Keywords(decompress_method))
         .with_doc(docs::DECOMPRESS),
-    MethodDef::getter("eof", eof).as_member().with_doc(docs::EOF),
+    MethodDef::getter("eof", eof)
+        .as_member()
+        .with_doc(docs::EOF),
     MethodDef::getter("needs_input", needs_input)
         .as_member()
         .with_doc(docs::NEEDS_INPUT),

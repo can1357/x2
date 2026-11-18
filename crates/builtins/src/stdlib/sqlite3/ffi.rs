@@ -106,6 +106,7 @@ pub(super) const SQLITE_NULL: c_int = 5;
 pub(super) const SQLITE_OPEN_READWRITE: c_int = 0x02;
 pub(super) const SQLITE_OPEN_CREATE: c_int = 0x04;
 pub(super) const SQLITE_OPEN_URI: c_int = 0x40;
+pub(super) const SQLITE_OPEN_FULLMUTEX: c_int = 0x0001_0000;
 
 pub(super) const SQLITE_UTF8: c_int = 1;
 pub(super) const SQLITE_DETERMINISTIC: c_int = 0x800;

@@ -37,7 +37,7 @@ pub(super) fn is_standard(this: Value) -> bool {
 }
 
 pub use codec::CODEC as TEXT_CODEC;
-pub(crate) use wrapper::{exact_write, exact_write_pair};
+pub use wrapper::{exact_write, exact_write_pair};
 
 /// Registry identity of `_io.TextIOWrapper`.
 pub static TEXT_IO_WRAPPER: TypeKey = TypeKey::new("_io.TextIOWrapper");
@@ -97,6 +97,7 @@ pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
         },
         &[],
     )?;
+    typeops::set_native_allocator(&mut vm.rt, decoder, &newline::ALLOCATOR)?;
     vm.register_type(&INCREMENTAL_NEWLINE_DECODER, decoder);
     let base = vm
         .registered_type(&super::TEXT_IO_BASE)
@@ -113,6 +114,7 @@ pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
         },
         &[base],
     )?;
+    typeops::set_native_allocator(&mut vm.rt, wrapper, &wrapper::ALLOCATOR)?;
     vm.register_type(&TEXT_IO_WRAPPER, wrapper);
     Ok(())
 }

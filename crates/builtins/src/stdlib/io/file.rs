@@ -20,6 +20,9 @@ struct File {
     seekable: Cell<Option<bool>>,
     block_size: Cell<usize>,
     initial_size: Cell<i64>,
+    /// The descriptor was not a character device when opened (CPython's `stat_atopen`, which
+    /// truncation discards): `_isatty_open_only()` is false without an `ioctl`.
+    known_not_terminal: Cell<bool>,
     finalizing: Cell<bool>,
     standard_stream: Cell<bool>,
 }
@@ -37,6 +40,7 @@ impl File {
             seekable: Cell::new(None),
             block_size: Cell::new(DEFAULT_BUFFER_SIZE),
             initial_size: Cell::new(0),
+            known_not_terminal: Cell::new(false),
             finalizing: Cell::new(false),
             standard_stream: Cell::new(false),
         }
@@ -130,6 +134,31 @@ fn readable_descriptor(rt: &mut Rt, this: Value) -> PyResult<i32> {
         return Err(unsupported(rt, "File not open for reading"));
     }
     Ok(descriptor)
+}
+
+/// `FileIO.readinto` of an exact `FileIO` into bytes the buffered layer owns, without the
+/// memoryview and method call of the general path: `None` when `raw` is not an exact
+/// `FileIO` (a subclass's `readinto` must be called), else the count read, `Ok(None)` when a
+/// non-blocking read would block.
+pub(super) fn exact_readinto(
+    rt: &mut Rt,
+    raw: Value,
+    data: &mut [u8],
+) -> Option<PyResult<Option<usize>>> {
+    // SAFETY: built-in I/O runs on the runtime embedded in a live VmThread.
+    if !unsafe { VmThread::from_rt(rt) }.is_registered_exact(raw, &FILE_IO) {
+        return None;
+    }
+    let descriptor = match readable_descriptor(rt, raw) {
+        Ok(descriptor) => descriptor,
+        Err(error) => return Some(Err(error)),
+    };
+    Some(match fd::read(rt, descriptor, data) {
+        Ok(Ok(count)) => Ok(Some(count)),
+        Ok(Err(errno)) if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK => Ok(None),
+        Ok(Err(errno)) => Err(fd::raise_errno(rt, errno, Value::NONE)),
+        Err(error) => Err(error),
+    })
 }
 
 fn writable_descriptor(rt: &mut Rt, this: Value) -> PyResult<i32> {
@@ -349,7 +378,12 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
         fd::set_cloexec(rt, descriptor.descriptor)?;
     }
     let metadata = fd::metadata(rt, descriptor.descriptor)?;
-    if u32::from(metadata.st_mode) & 0o170000 == 0o040000 {
+    #[cfg_attr(
+        target_os = "linux",
+        expect(clippy::useless_conversion, reason = "`mode_t` is `u16` on macOS")
+    )]
+    let st_mode = u32::from(metadata.st_mode);
+    if st_mode & 0o170000 == 0o040000 {
         return Err(fd::raise_errno(rt, libc::EISDIR, name));
     }
     file.block_size.set(if metadata.st_blksize > 0 {
@@ -358,6 +392,7 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
         DEFAULT_BUFFER_SIZE
     });
     file.initial_size.set(metadata.st_size);
+    file.known_not_terminal.set(st_mode & 0o170000 != 0o020000);
     if mode.appending {
         match fd::seek_raw(descriptor.descriptor, 0, libc::SEEK_END) {
             Ok(_) => file.seekable.set(Some(true)),
@@ -444,25 +479,28 @@ fn isatty(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::from_bool(fd::isatty(descriptor(rt, this)?)))
 }
 
+/// `FileIO._isatty_open_only()`: `open()`'s line-buffering test, answered from the stat taken
+/// at open for anything but a character device (no `ioctl`, as in CPython 3.15).
+fn isatty_open_only(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let file = state(&this);
+    if file.descriptor.get() >= 0 && file.known_not_terminal.get() {
+        return Ok(Value::FALSE);
+    }
+    isatty(rt, this)
+}
+
 fn read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let descriptor = readable_descriptor(rt, this)?;
     let length = size(rt, args.first().copied().unwrap_or(Value::MISSING))?;
     if length < 0 {
         return readall(rt, this);
     }
-    let length = length as usize;
-    let mut output = Vec::<u8>::new();
-    output
-        .try_reserve_exact(length)
-        .map_err(|_| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
-    match fd::read_uninit(rt, descriptor, &mut output.spare_capacity_mut()[..length])? {
-        Ok(count) => {
-            // SAFETY: the shared reader initialized exactly this reserved prefix.
-            unsafe {
-                output.set_len(count);
-            }
-            bytes::from_bytes(rt, &output)
-        }
+    // Straight into the result's payload: no intermediate buffer, one copy (the kernel's).
+    let read = bytes::from_filled(rt, length as usize, |rt, payload| {
+        fd::read_uninit(rt, descriptor, payload)
+    })?;
+    match read {
+        Ok(data) => Ok(data),
         Err(errno) if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK => Ok(Value::NONE),
         Err(errno) => Err(fd::raise_errno(rt, errno, Value::NONE)),
     }
@@ -489,10 +527,47 @@ fn readall(rt: &mut Rt, this: Value) -> PyResult<Value> {
     } else {
         DEFAULT_BUFFER_SIZE
     };
+    // Straight into the result's payload, so a large result is first touched off the GIL; a
+    // file that outgrows the estimate continues in a growing buffer.
+    let mut end = None;
+    let first = bytes::from_filled(rt, estimate, |rt, payload| {
+        let mut filled = 0;
+        while filled < payload.len() {
+            match fd::read_uninit(rt, descriptor, &mut payload[filled..])? {
+                Ok(0) => {
+                    end = Some(Ok(()));
+                    break;
+                }
+                Ok(count) => filled += count,
+                Err(errno) => {
+                    end = Some(Err(errno));
+                    break;
+                }
+            }
+        }
+        Ok(Ok::<usize, core::convert::Infallible>(filled))
+    })?;
+    let Ok(first) = first;
+    match end {
+        Some(Ok(())) => return Ok(first),
+        Some(Err(errno)) if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK => {
+            return Ok(if bytes::len(first) == Some(0) {
+                Value::NONE
+            } else {
+                first
+            });
+        }
+        Some(Err(errno)) => return Err(fd::raise_errno(rt, errno, Value::NONE)),
+        None => {}
+    }
+    let read = bytes::len(first).unwrap_or(0);
     let mut output = Vec::<u8>::new();
     output
-        .try_reserve_exact(estimate)
+        .try_reserve_exact(read.saturating_mul(2).max(DEFAULT_BUFFER_SIZE))
         .map_err(|_| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
+    if let Some(prefix) = Gc::<bytes::Bytes>::downcast(first) {
+        output.extend_from_slice(bytes::as_bytes(&prefix));
+    }
     loop {
         if output.len() == output.capacity() {
             let extra = if output.len() > 65536 {
@@ -597,6 +672,7 @@ fn truncate(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         integer(rt, requested)?
     };
     fd::truncate(rt, descriptor, length)?;
+    state(&this).known_not_terminal.set(false);
     int::from_i64(rt, length)
 }
 
@@ -726,7 +802,7 @@ static METHODS: &[MethodDef] = &[
         io_set!(File, set_finalizing),
     ),
     MethodDef::method("_dealloc_warn", io_onearg!(File, dealloc_warn)),
-    MethodDef::method("_isatty_open_only", io_noargs!(File, isatty)),
+    MethodDef::method("_isatty_open_only", io_noargs!(File, isatty_open_only)),
     MethodDef::method("fileno", io_noargs!(File, fileno)),
     MethodDef::method("isatty", io_noargs!(File, isatty)),
     MethodDef::method("readable", io_noargs!(File, readable)),

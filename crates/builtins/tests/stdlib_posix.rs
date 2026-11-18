@@ -321,6 +321,15 @@ assert len(p.uname()) == 5
 assert p.times().elapsed > 0
 assert len(p.urandom(17)) == 17
 assert p.urandom(0) == b''
+for size in (1, 255, 256, 257, 70000, (1 << 20) + 3):
+    first, second = p.urandom(size), p.urandom(size)
+    assert type(first) is bytes and len(first) == len(second) == size
+    assert size < 16 or first != second
+assert len(set(p.urandom(4096))) > 200
+try:
+    p.urandom(-1)
+except ValueError as error:
+    assert str(error) == 'negative argument not allowed'
 assert p.cpu_count() is None or p.cpu_count() > 0
 assert p.getpid() > 0 and p.getppid() > 0
 assert p.getuid() >= 0 and p.geteuid() >= 0 and p.getgid() >= 0 and p.getegid() >= 0

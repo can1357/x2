@@ -665,7 +665,12 @@ const SETSTATE_DOC: &str =
 
 /// `(type(this), args)`, or `(type(this), args, state)` with a state, `args` built from
 /// `items` in rooted storage.
-fn reduce_value(rt: &mut Rt, this: Value, items: &[Value], state: Option<Value>) -> PyResult<Value> {
+fn reduce_value(
+    rt: &mut Rt,
+    this: Value,
+    items: &[Value],
+    state: Option<Value>,
+) -> PyResult<Value> {
     with_values(rt, 3, |rt, values| {
         values[0] = rt.type_of(this).value(rt);
         values[1] = tuple::from_slice(rt, items)?;
@@ -787,6 +792,5 @@ static REVERSED_METHODS: &[MethodDef] = &[
     MethodDef::method("__next__", NativeFn::NoArgs(reversed_dunder_next)),
     MethodDef::method("__length_hint__", NativeFn::NoArgs(reversed_hint)),
     MethodDef::method("__reduce__", NativeFn::NoArgs(reversed_reduce)).with_doc(REDUCE_DOC),
-    MethodDef::method("__setstate__", NativeFn::OneArg(reversed_setstate))
-        .with_doc(SETSTATE_DOC),
+    MethodDef::method("__setstate__", NativeFn::OneArg(reversed_setstate)).with_doc(SETSTATE_DOC),
 ];

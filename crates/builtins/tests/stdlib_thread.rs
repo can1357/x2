@@ -361,3 +361,25 @@ assert depth(0) > 100 and deep_repr()
 ",
     );
 }
+
+#[test]
+fn a_finished_threads_context_is_cleared_before_its_handle_is_done() {
+    // CPython 3.15.2 (gh-159041): `PyThreadState_Clear` drops the thread's context, whose
+    // values are finalized before `join()` returns.
+    execute(
+        "\
+import _thread, _contextvars
+var = _contextvars.ContextVar('var')
+seen = []
+class Finalized:
+    def __del__(self):
+        seen.append('finalized')
+def worker():
+    var.set(Finalized())
+handle = _thread.start_joinable_thread(worker)
+handle.join()
+assert seen == ['finalized'], seen
+assert var.get(None) is None
+",
+    );
+}

@@ -48,7 +48,12 @@ impl Drop for CompressorState {
             // SAFETY: the context is live; empty buffers are valid.
             unsafe {
                 ffi::ZSTD_CCtx_reset(self.cctx, ffi::RESET_SESSION_ONLY);
-                ffi::ZSTD_compressStream2(self.cctx, &raw mut output, &raw mut input, ffi::E_CONTINUE);
+                ffi::ZSTD_compressStream2(
+                    self.cctx,
+                    &raw mut output,
+                    &raw mut input,
+                    ffi::E_CONTINUE,
+                );
             }
         }
         // SAFETY: created by `ZSTD_createCCtx` and freed once; the dictionary is released
@@ -70,9 +75,8 @@ impl CompressorState {
         }
         self.compression_level = level;
         // SAFETY: the context is live.
-        let code = unsafe {
-            ffi::ZSTD_CCtx_setParameter(self.cctx, ffi::C_COMPRESSION_LEVEL, level)
-        };
+        let code =
+            unsafe { ffi::ZSTD_CCtx_setParameter(self.cctx, ffi::C_COMPRESSION_LEVEL, level) };
         if ffi::is_error(code) {
             return Err(zstd_error(rt, Operation::SetCLevel, code));
         }
@@ -439,11 +443,11 @@ fn set_pledged_input_size(
     let code = {
         let _guard = object.lock.lock(rt);
         let state = object.state.borrow();
-        if state.last_mode != ffi::E_END {
-            None
-        } else {
+        if state.last_mode == ffi::E_END {
             // SAFETY: the context is live.
             Some(unsafe { ffi::ZSTD_CCtx_setPledgedSrcSize(state.cctx, size) })
+        } else {
+            None
         }
     };
     match code {

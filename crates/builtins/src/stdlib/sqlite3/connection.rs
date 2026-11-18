@@ -15,6 +15,7 @@ use objects::{
 
 use super::clinic::{self, Signature};
 use super::ffi::{self, Db, FunctionContext, SqlValue};
+use super::statement::Prepared;
 use super::util::{self, long_as_int64, pending};
 use super::{
     BLOB_TYPE, CONNECTION_TYPE, CURSOR_TYPE, DbError, LEGACY_TRANSACTION_CONTROL, LRU_CACHE,
@@ -73,6 +74,19 @@ pub(super) struct Connection {
     progress_ctx: RefCell<Option<Rc<Callback>>>,
     authorizer_ctx: RefCell<Option<Rc<Callback>>>,
     functions: Rc<Registry>,
+    /// `check_same_thread`: only the thread that opened the connection may use it.
+    check_same_thread: Cell<bool>,
+    /// The `threading.get_ident()` of the thread that opened the connection.
+    thread_ident: Cell<i64>,
+    /// The statements prepared on this connection, finalized when it closes.
+    statements: RefCell<Vec<Weak<Prepared>>>,
+    /// How many of those statements were still running after the last collection
+    /// [`Connection::release_abandoned_statements`] ran.
+    busy_survivors: Cell<usize>,
+    /// Executions since that collection, and how many more of them (doubling while the same
+    /// statements keep running) wait before the next one.
+    busy_waited: Cell<u32>,
+    busy_backoff: Cell<u32>,
 }
 
 impl Connection {
@@ -105,6 +119,80 @@ impl Connection {
     pub(super) const fn statement_cache(&self) -> Value {
         self.statement_cache.get()
     }
+
+    /// Records a statement prepared on this connection, so closing it finalizes the statement
+    /// even while an uncollected cursor still holds it; drops the records of statements
+    /// already gone whenever the list would grow.
+    pub(super) fn register_statement(&self, prepared: &Rc<Prepared>) {
+        let mut statements = self.statements.borrow_mut();
+        if statements.len() == statements.capacity() {
+            statements.retain(|statement| statement.strong_count() > 0);
+        }
+        statements.push(Rc::downgrade(prepared));
+    }
+
+    /// Resets the statements that cursors nobody references left running, before this
+    /// connection runs another one. CPython's reference counting resets such a statement
+    /// when its cursor goes away (`PRAGMA journal_mode = wal` executed and dropped unfetched,
+    /// as `dbm.sqlite3` does): while it runs it holds a read transaction, so the writes of
+    /// an autocommit connection are never committed and `VACUUM` fails. When more
+    /// statements run than survived the previous such collection, a young collection
+    /// reclaims the unreachable cursors, whose sweep resets their statements, and a full one
+    /// follows when that left the count above the survivors' (the abandoned cursor was
+    /// promoted). While survivors keep running, the collection is retried after 1, 2, 4, …
+    /// executions: a stale native-stack word can keep a dropped cursor alive through one.
+    pub(super) fn release_abandoned_statements(&self, rt: &mut Rt) {
+        let survivors = self.busy_survivors.get();
+        let mut busy = self.busy_statements();
+        if busy == 0 {
+            self.busy_waited.set(0);
+            self.busy_backoff.set(1);
+        } else if busy > survivors {
+            rt.heap_mut().collect_young();
+            busy = self.busy_statements();
+            if busy > survivors {
+                rt.collect();
+                busy = self.busy_statements();
+            }
+            self.busy_waited.set(0);
+        } else {
+            let waited = self.busy_waited.get() + 1;
+            if waited < self.busy_backoff.get() {
+                self.busy_waited.set(waited);
+            } else {
+                rt.collect();
+                busy = self.busy_statements();
+                self.busy_waited.set(0);
+                self.busy_backoff
+                    .set(self.busy_backoff.get().saturating_mul(2));
+            }
+        }
+        self.busy_survivors.set(busy);
+    }
+
+    /// How many statements prepared on this connection are running (stepped, not reset).
+    fn busy_statements(&self) -> usize {
+        self.statements
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|statement| {
+                let st = statement.handle();
+                // SAFETY: a live prepared statement.
+                !st.is_null() && unsafe { ffi::sqlite3_stmt_busy(st) } != 0
+            })
+            .count()
+    }
+
+    /// Finalizes every statement still alive, so `sqlite3_close_v2` closes the database at
+    /// once (checkpointing a WAL, releasing its locks) instead of deferring the close until
+    /// the collector reclaims their cursors, which CPython's reference counting does at once.
+    fn finalize_statements(&self) {
+        let statements = self.statements.take();
+        for statement in statements.iter().filter_map(Weak::upgrade) {
+            statement.finalize();
+        }
+    }
 }
 
 impl Drop for Connection {
@@ -112,6 +200,7 @@ impl Drop for Connection {
     fn drop(&mut self) {
         let db = self.db.replace(ptr::null_mut());
         if !db.is_null() {
+            self.finalize_statements();
             // SAFETY: an open handle, closed once; `sqlite3_close_v2` defers the close
             // while statements, blobs or backups remain.
             unsafe { ffi::sqlite3_close_v2(db) };
@@ -154,6 +243,32 @@ pub(super) fn connection(value: &Value) -> &Connection {
 }
 
 /// `pysqlite_check_connection`.
+/// `pysqlite_check_thread`: with `check_same_thread`, only the thread that opened the
+/// connection may use it.
+pub(super) fn check_thread(rt: &mut Rt, value: Value) -> PyResult<()> {
+    let conn = connection(&value);
+    let here = crate::stdlib::thread::ident();
+    if conn.check_same_thread.get() && here != conn.thread_ident.get() {
+        let message = format!(
+            "SQLite objects created in a thread can only be used in that same thread. The \
+             object was created in thread id {} and this is thread id {}.",
+            conn.thread_ident.get() as u64,
+            here as u64
+        );
+        return Err(raise(rt, DbError::ProgrammingError, message));
+    }
+    Ok(())
+}
+
+/// `pysqlite_check_thread` followed by [`check_connection`].
+pub(super) fn check_thread_connection<'a>(
+    rt: &mut Rt,
+    value: &'a Value,
+) -> PyResult<&'a Connection> {
+    check_thread(rt, *value)?;
+    check_connection(rt, value)
+}
+
 pub(super) fn check_connection<'a>(rt: &mut Rt, value: &'a Value) -> PyResult<&'a Connection> {
     let conn = connection(value);
     if !conn.initialized.get() {
@@ -194,6 +309,12 @@ fn new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
             progress_ctx: RefCell::new(None),
             authorizer_ctx: RefCell::new(None),
             functions: Rc::new(RefCell::new(Vec::new())),
+            check_same_thread: Cell::new(false),
+            thread_ident: Cell::new(0),
+            statements: RefCell::new(Vec::new()),
+            busy_survivors: Cell::new(0),
+            busy_waited: Cell::new(0),
+            busy_backoff: Cell::new(1),
         },
     )
 }
@@ -329,8 +450,7 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     } else {
         isolation_level_converter(rt, isolation_level)?
     };
-    // Threads are out of scope: the only thread always passes the same-thread check.
-    clinic::flag(rt, check_same_thread, true)?;
+    let check_same_thread = clinic::flag(rt, check_same_thread, true)?;
     let cache_size = clinic::c_int(rt, cache_size, 128)?;
     let uri = clinic::flag(rt, uri, false)?;
     let autocommit = if autocommit.is_missing() {
@@ -349,9 +469,12 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     let mut db: *mut Db = ptr::null_mut();
     let flags = ffi::SQLITE_OPEN_READWRITE
         | ffi::SQLITE_OPEN_CREATE
+        | ffi::SQLITE_OPEN_FULLMUTEX
         | if uri { ffi::SQLITE_OPEN_URI } else { 0 };
     // SAFETY: a NUL-terminated path and a valid output.
-    let code = unsafe { ffi::sqlite3_open_v2(path.as_ptr(), &raw mut db, flags, ptr::null()) };
+    let code = with_rt(rt, || unsafe {
+        ffi::sqlite3_open_v2(path.as_ptr(), &raw mut db, flags, ptr::null())
+    });
     if code == ffi::SQLITE_OK {
         // SAFETY: the handle opened above.
         unsafe { ffi::sqlite3_busy_timeout(db, (timeout * 1000.0) as c_int) };
@@ -379,6 +502,8 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     };
     let text_factory = rt.ty(BuiltinType::Str).value(rt);
     conn.db.set(db);
+    conn.check_same_thread.set(check_same_thread);
+    conn.thread_ident.set(crate::stdlib::thread::ident());
     conn.detect_types.set(detect_types);
     conn.isolation_level.set(isolation_level);
     conn.autocommit.set(autocommit);
@@ -418,6 +543,9 @@ fn remove_callbacks(db: *mut Db) {
 
 /// `connection_close`: rolls back a transaction `autocommit=False` opened, closes the
 /// handle and drops the callback contexts.
+/// Re-initialization closes through here alone, leaving live cursors their statements on
+/// the old database (`sqlite3_close_v2` keeps it open for them); `close()` and `__del__`
+/// first finalize the statements ([`Connection::finalize_statements`]).
 fn connection_close(rt: &mut Rt, this: &Value) -> PyResult<()> {
     let conn = connection(this);
     let db = conn.db();
@@ -432,8 +560,9 @@ fn connection_close(rt: &mut Rt, this: &Value) -> PyResult<()> {
         Ok(())
     };
     conn.db.set(ptr::null_mut());
-    // SAFETY: an open handle, closed once (deferred while statements or blobs remain).
-    unsafe { ffi::sqlite3_close_v2(db) };
+    // SAFETY: an open handle, closed once (deferred while blobs or backups remain); SQLite
+    // calls back only into `destructor_callback`, which touches no Python object.
+    with_rt(rt, || unsafe { ffi::sqlite3_close_v2(db) });
     drop(conn.trace_ctx.take());
     drop(conn.progress_ctx.take());
     drop(conn.authorizer_ctx.take());
@@ -474,6 +603,7 @@ fn finalize(rt: &mut Rt, this: Value) -> PyResult<Value> {
         }
         rt.clear_exception();
     }
+    connection(&this).finalize_statements();
     if connection_close(rt, &this).is_err() {
         if teardown {
             rt.clear_exception();
@@ -509,7 +639,7 @@ static CURSOR: Signature = Signature {
 
 /// `pysqlite_connection_cursor_impl`.
 fn cursor_impl(rt: &mut Rt, this: Value, factory: Option<Value>) -> PyResult<Value> {
-    let conn = check_connection(rt, &this)?;
+    let conn = check_thread_connection(rt, &this)?;
     let factory = match factory {
         Some(factory) => factory,
         None => registered(rt, &CURSOR_TYPE).value(rt),
@@ -563,7 +693,7 @@ fn blobopen(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<
     } else {
         c_string(rt, "blobopen", "argument 'name'", database)?
     };
-    let db = check_connection(rt, &this)?.db();
+    let db = check_thread_connection(rt, &this)?.db();
     let mut handle: *mut ffi::BlobHandle = ptr::null_mut();
     // SAFETY: an open connection, NUL-terminated names and a valid output.
     let code = with_rt(rt, || unsafe {
@@ -610,6 +740,7 @@ fn close_all_blobs(rt: &Rt, this: Value) {
 
 /// `Connection.close()`.
 fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    check_thread(rt, this)?;
     if !connection(&this).initialized.get() {
         return Err(raise(
             rt,
@@ -619,13 +750,14 @@ fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
     close_all_blobs(rt, this);
     connection(&this).statement_cache.set(Value::NONE);
+    connection(&this).finalize_statements();
     connection_close(rt, &this)?;
     Ok(Value::NONE)
 }
 
 /// `Connection.commit()`.
 fn commit(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let conn = check_connection(rt, &this)?;
+    let conn = check_thread_connection(rt, &this)?;
     match conn.autocommit() {
         Autocommit::Legacy => {
             // SAFETY: an open connection.
@@ -644,7 +776,7 @@ fn commit(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 /// `Connection.rollback()`.
 fn rollback(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let conn = check_connection(rt, &this)?;
+    let conn = check_thread_connection(rt, &this)?;
     match conn.autocommit() {
         Autocommit::Legacy => {
             // SAFETY: an open connection.
@@ -843,7 +975,7 @@ unsafe extern "C" fn func_callback(
     argv: *mut *mut SqlValue,
 ) {
     // SAFETY: SQLite runs the function inside a call made through `with_rt`.
-    let rt = unsafe { callback_rt() };
+    let (_gil, rt) = unsafe { callback_rt() };
     // SAFETY: SQLite passes the function's context.
     let callback = unsafe { function_callback(context) };
     let callable = callback.callable;
@@ -915,7 +1047,7 @@ unsafe extern "C" fn step_callback(
     params: *mut *mut SqlValue,
 ) {
     // SAFETY: SQLite runs the aggregate inside a call made through `with_rt`.
-    let rt = unsafe { callback_rt() };
+    let (_gil, rt) = unsafe { callback_rt() };
     // SAFETY: SQLite passes the aggregate's context.
     let callback = unsafe { function_callback(context) };
     let callable = callback.callable;
@@ -1009,7 +1141,7 @@ unsafe extern "C" fn step_callback(
 /// `final_callback`.
 unsafe extern "C" fn final_callback(context: *mut FunctionContext) {
     // SAFETY: SQLite runs the aggregate inside a call made through `with_rt`.
-    let rt = unsafe { callback_rt() };
+    let (_gil, rt) = unsafe { callback_rt() };
     // SAFETY: SQLite passes the aggregate's context; size 0 does not allocate.
     let Ok(Some((marker, key))) = (unsafe { aggregate_slot(rt, context, false) }) else {
         return;
@@ -1064,7 +1196,7 @@ unsafe extern "C" fn inverse_callback(
     params: *mut *mut SqlValue,
 ) {
     // SAFETY: SQLite runs the window function inside a call made through `with_rt`.
-    let rt = unsafe { callback_rt() };
+    let (_gil, rt) = unsafe { callback_rt() };
     // SAFETY: SQLite passes the window function's context.
     let callback = unsafe { function_callback(context) };
     let callable = callback.callable;
@@ -1106,7 +1238,7 @@ unsafe extern "C" fn inverse_callback(
 /// `value_callback`.
 unsafe extern "C" fn value_callback(context: *mut FunctionContext) {
     // SAFETY: SQLite runs the window function inside a call made through `with_rt`.
-    let rt = unsafe { callback_rt() };
+    let (_gil, rt) = unsafe { callback_rt() };
     // SAFETY: SQLite passes the window function's context.
     let callback = unsafe { function_callback(context) };
     let callable = callback.callable;
@@ -1260,7 +1392,7 @@ fn create_function(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Py
     let function_name = c_string(rt, "create_function", "argument 1", function_name)?;
     let narg = clinic::c_int(rt, narg, 0)?;
     let deterministic = clinic::flag(rt, deterministic, false)?;
-    let conn = check_connection(rt, &this)?;
+    let conn = check_thread_connection(rt, &this)?;
     check_num_params(rt, conn, narg, "narg")?;
     let mut flags = ffi::SQLITE_UTF8;
     if deterministic {
@@ -1304,7 +1436,7 @@ fn create_window_function(
         positional_only(rt, "create_window_function", args, names)?;
     let function_name = c_string(rt, "create_window_function", "argument 1", function_name)?;
     let num_params = clinic::c_int(rt, num_params, 0)?;
-    let conn = check_connection(rt, &this)?;
+    let conn = check_thread_connection(rt, &this)?;
     check_num_params(rt, conn, num_params, "num_params")?;
     let code = if aggregate_class.is_none() {
         // SAFETY: an open connection; no callbacks clears the function.
@@ -1354,7 +1486,7 @@ fn create_aggregate(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> P
         positional_only(rt, "create_aggregate", args, names)?;
     let function_name = c_string(rt, "create_aggregate", "argument 1", function_name)?;
     let n_arg = clinic::c_int(rt, n_arg, 0)?;
-    let conn = check_connection(rt, &this)?;
+    let conn = check_thread_connection(rt, &this)?;
     check_num_params(rt, conn, n_arg, "n_arg")?;
     let data = register(rt, this, aggregate_class, true)?;
     // SAFETY: an open connection; SQLite releases `data` through the destructor.
@@ -1392,7 +1524,7 @@ unsafe extern "C" fn authorizer_callback(
     source: *const c_char,
 ) -> c_int {
     // SAFETY: SQLite authorizes inside a call made through `with_rt`.
-    let rt = unsafe { callback_rt() };
+    let (_gil, rt) = unsafe { callback_rt() };
     // SAFETY: the authorizer context of the connection.
     let callback = unsafe { callback_of(data) };
     let callable = callback.callable;
@@ -1442,7 +1574,7 @@ unsafe extern "C" fn authorizer_callback(
 /// `progress_callback`.
 unsafe extern "C" fn progress_callback(data: *mut c_void) -> c_int {
     // SAFETY: SQLite reports progress inside a call made through `with_rt`.
-    let rt = unsafe { callback_rt() };
+    let (_gil, rt) = unsafe { callback_rt() };
     // SAFETY: the progress context of the connection.
     let callback = unsafe { callback_of(data) };
     let callable = callback.callable;
@@ -1467,7 +1599,7 @@ unsafe extern "C" fn trace_callback(
         return 0;
     }
     // SAFETY: SQLite traces inside a call made through `with_rt`.
-    let rt = unsafe { callback_rt() };
+    let (_gil, rt) = unsafe { callback_rt() };
     // SAFETY: the trace context of the connection.
     let callback = unsafe { callback_of(data) };
     let callable = callback.callable;
@@ -1508,7 +1640,7 @@ unsafe extern "C" fn trace_callback(
 /// `Connection.set_authorizer(authorizer_callback, /)`.
 fn set_authorizer(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [callable] = positional_only(rt, "set_authorizer", args, names)?;
-    let db = check_connection(rt, &this)?.db();
+    let db = check_thread_connection(rt, &this)?.db();
     let conn = connection(&this);
     let code = if callable.is_none() {
         // SAFETY: an open connection.
@@ -1558,7 +1690,7 @@ fn set_progress_handler(rt: &mut Rt, this: Value, args: &[Value], names: Value) 
     }
     let [callable, n] = clinic::bind(rt, &SET_PROGRESS_HANDLER, args, names)?;
     let n = clinic::c_int(rt, n, 0)?;
-    let db = check_connection(rt, &this)?.db();
+    let db = check_thread_connection(rt, &this)?.db();
     let conn = connection(&this);
     if callable.is_none() {
         // SAFETY: an open connection; clearing cannot fail.
@@ -1577,7 +1709,7 @@ fn set_progress_handler(rt: &mut Rt, this: Value, args: &[Value], names: Value) 
 /// `Connection.set_trace_callback(trace_callback, /)`.
 fn set_trace_callback(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [callable] = positional_only(rt, "set_trace_callback", args, names)?;
-    let db = check_connection(rt, &this)?.db();
+    let db = check_thread_connection(rt, &this)?.db();
     let conn = connection(&this);
     if callable.is_none() {
         // SAFETY: an open connection; clearing cannot fail.
@@ -1639,7 +1771,7 @@ fn get_in_transaction(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 /// `autocommit`.
 fn get_autocommit(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let conn = check_connection(rt, &this)?;
+    let conn = check_thread_connection(rt, &this)?;
     Ok(match conn.autocommit() {
         Autocommit::Enabled => Value::TRUE,
         Autocommit::Disabled => Value::FALSE,
@@ -1652,7 +1784,7 @@ fn set_autocommit(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()
     let Some(value) = value else {
         return Err(rt.raise(Exc::AttributeError, "cannot delete autocommit attribute"));
     };
-    let conn = check_connection(rt, &this)?;
+    let conn = check_thread_connection(rt, &this)?;
     let mode = autocommit_converter(rt, value)?;
     conn.autocommit.set(mode);
     // SAFETY: an open connection.
@@ -1719,7 +1851,7 @@ error_member!(not_supported_error_member, NotSupportedError);
 
 /// `Connection.__call__(sql)`: a new prepared statement (the statement cache's factory).
 fn call_statement(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    check_connection(rt, &this)?;
+    check_thread_connection(rt, &this)?;
     if Gc::<tuple::Tuple>::downcast(names).is_some_and(|names| tuple::len(names) > 0) {
         return Err(rt.raise(
             Exc::TypeError,
@@ -1787,7 +1919,7 @@ unsafe extern "C" fn collation_callback(
     text2: *const c_void,
 ) -> c_int {
     // SAFETY: SQLite collates inside a call made through `with_rt`.
-    let rt = unsafe { callback_rt() };
+    let (_gil, rt) = unsafe { callback_rt() };
     // This callback may run several times per `sqlite3_step()`; bail if a previous call
     // failed.
     if rt.is_pending() {
@@ -1822,7 +1954,7 @@ unsafe extern "C" fn collation_callback(
 fn create_collation(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [collation_name, callable] = positional_only(rt, "create_collation", args, names)?;
     let collation_name = c_string(rt, "create_collation", "argument 1", collation_name)?;
-    let db = check_connection(rt, &this)?.db();
+    let db = check_thread_connection(rt, &this)?.db();
     let (data, code) = if callable.is_none() {
         // SAFETY: an open connection; no callback removes the collation.
         let code = unsafe {
@@ -1950,7 +2082,7 @@ fn backup(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Va
     };
     let sleep = double(rt, sleep, 0.250)?;
     let sleep_ms = (sleep * 1000.0) as c_int;
-    let source = check_connection(rt, &this)?.db();
+    let source = check_thread_connection(rt, &this)?.db();
     let destination = check_connection(rt, &target)?.db();
     if target == this {
         return Err(rt.raise(
@@ -1965,9 +2097,9 @@ fn backup(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Va
         pages = -1;
     }
     // SAFETY: both connections are open; the names are NUL-terminated.
-    let handle = unsafe {
+    let handle = with_rt(rt, || unsafe {
         ffi::sqlite3_backup_init(destination, c"main".as_ptr(), source, database.as_ptr())
-    };
+    });
     if handle.is_null() {
         util::set_error_from_db(rt, destination);
         return Err(pending(rt));
@@ -1999,7 +2131,7 @@ fn backup(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Va
         // Sleep while further pages remain and the engine could make no progress.
         if code == ffi::SQLITE_BUSY || code == ffi::SQLITE_LOCKED {
             // SAFETY: no preconditions.
-            unsafe { ffi::sqlite3_sleep(sleep_ms) };
+            with_rt(rt, || unsafe { ffi::sqlite3_sleep(sleep_ms) });
         }
         if !matches!(code, ffi::SQLITE_OK | ffi::SQLITE_BUSY | ffi::SQLITE_LOCKED) {
             break;
@@ -2032,7 +2164,7 @@ fn serialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult
     } else {
         c_string(rt, "serialize", "argument 'name'", database)?
     };
-    let db = check_connection(rt, &this)?.db();
+    let db = check_thread_connection(rt, &this)?.db();
     // Try without copying first: SQLite may hold the database contiguously.
     let mut size: i64 = 0;
     let mut flags = ffi::SQLITE_SERIALIZE_NOCOPY;
@@ -2083,7 +2215,7 @@ fn deserialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
     } else {
         c_string(rt, "deserialize", "argument 'name'", database)?
     };
-    let db = check_connection(rt, &this)?.db();
+    let db = check_thread_connection(rt, &this)?.db();
     let size = data.len() as i64;
     // SAFETY: no preconditions; SQLite owns the buffer (FREEONCLOSE).
     let copy = unsafe { ffi::sqlite3_malloc64(data.len() as u64) }.cast::<u8>();
@@ -2146,7 +2278,7 @@ fn getlimit(rt: &mut Rt, this: Value, category: Value) -> PyResult<Value> {
 }
 
 fn limit_impl(rt: &mut Rt, this: Value, category: c_int, limit: c_int) -> PyResult<Value> {
-    let conn = check_connection(rt, &this)?;
+    let conn = check_thread_connection(rt, &this)?;
     // SAFETY: an open connection; SQLite validates the category.
     let old = unsafe { ffi::sqlite3_limit(conn.db(), category, limit) };
     if old < 0 {
@@ -2170,7 +2302,7 @@ fn is_int_config(op: c_int) -> bool {
 fn setconfig(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let op = clinic::c_int(rt, args[0], 0)?;
     let enable = clinic::flag(rt, args.get(1).copied().unwrap_or(Value::MISSING), true)?;
-    let conn = check_connection(rt, &this)?;
+    let conn = check_thread_connection(rt, &this)?;
     if !is_int_config(op) {
         return Err(rt.raise(Exc::ValueError, format!("unknown config 'op': {op}")));
     }
@@ -2191,7 +2323,7 @@ fn setconfig(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 /// `Connection.getconfig(op, /)`.
 fn getconfig(rt: &mut Rt, this: Value, op: Value) -> PyResult<Value> {
     let op = clinic::c_int(rt, op, 0)?;
-    let conn = check_connection(rt, &this)?;
+    let conn = check_thread_connection(rt, &this)?;
     if !is_int_config(op) {
         return Err(rt.raise(Exc::ValueError, format!("unknown config 'op': {op}")));
     }

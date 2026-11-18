@@ -290,11 +290,11 @@ impl ToValue for ExprId {
     fn to_value(self, cx: &mut ToPy<'_>) -> PyResult<Value> {
         let ast = cx.ast;
         let span = ast.span(self);
-        if cx.optimize > 0
+        if let Some(level) = cx.optimize
             && matches!(ast[self], Expr::Name { id, ctx: ExprContext::Load } if &ast[id] == "__debug__")
         {
             let node = cx.node("Constant", Some(span))?;
-            cx.set(node, "value", Value::FALSE)?;
+            cx.set(node, "value", Value::from_bool(level == 0))?;
             cx.none(node, "kind")?;
             return Ok(node);
         }

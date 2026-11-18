@@ -169,7 +169,14 @@ fn parse_result(rt: &mut Rt, result: Value, exception: Value) -> PyResult<(Value
     }
     let position = number::index_isize(rt, position, Some(Exc::OverflowError))?;
     let object = get_attr(rt, exception, "object")?;
-    let length = container::len(rt, object)?;
+    // The data's own length, as CPython's: a `str` subclass's `__len__` is not consulted.
+    let length = match Gc::<Str>::downcast(object) {
+        Some(text) => string::len(text),
+        None => match bytes::len(object) {
+            Some(length) => length,
+            None => container::len(rt, object)?,
+        },
+    };
     let adjusted = if position < 0 {
         length as i128 + position as i128
     } else {
@@ -346,13 +353,13 @@ fn surrogate_format(encoding: &str) -> Option<Format> {
     if rest == "8" {
         return Some(Format::Utf8);
     }
-    let (little, big, order) = if let Some(order) = rest.strip_prefix("16") {
-        (Format::Utf16Le, Format::Utf16Be, order)
-    } else if let Some(order) = rest.strip_prefix("32") {
-        (Format::Utf32Le, Format::Utf32Be, order)
-    } else {
-        return None;
-    };
+    let (little, big, order) = rest
+        .strip_prefix("16")
+        .map(|order| (Format::Utf16Le, Format::Utf16Be, order))
+        .or_else(|| {
+            rest.strip_prefix("32")
+                .map(|order| (Format::Utf32Le, Format::Utf32Be, order))
+        })?;
     if order.is_empty() {
         return Some(little);
     }

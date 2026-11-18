@@ -308,6 +308,10 @@ fn float_position(
             return None;
         }
         let element = element.as_f64();
+        #[expect(
+            clippy::neg_cmp_op_on_partial_ord,
+            reason = "`bisect_right` tests `not item < element`, which is true for a NaN"
+        )]
         let advance = match side {
             Side::Left => element < item,
             Side::Right => !(item < element),
@@ -318,12 +322,7 @@ fn float_position(
     Some(lo)
 }
 
-fn trace_bisect(
-    rt: &mut Rt,
-    args: &[Value],
-    names: Value,
-    side: Side,
-) -> Option<PyResult<Value>> {
+fn trace_bisect(rt: &mut Rt, args: &[Value], names: Value, side: Side) -> Option<PyResult<Value>> {
     let &[sequence, item] = args else {
         return None;
     };

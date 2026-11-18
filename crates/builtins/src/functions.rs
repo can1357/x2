@@ -58,7 +58,10 @@ fn bind<const N: usize>(
         let present = i >= positional_only
             && (0..keywords).any(|k| {
                 crate::module::name_is(
-                    tuple::item(Gc::<tuple::Tuple>::downcast(names).expect("keyword tuple"), k),
+                    tuple::item(
+                        Gc::<tuple::Tuple>::downcast(names).expect("keyword tuple"),
+                        k,
+                    ),
                     parameters[i],
                 )
             });
@@ -75,7 +78,10 @@ fn bind<const N: usize>(
     }
     let mut result = Value::padded::<N>(&args[..positional]);
     for i in 0..keywords {
-        let key = tuple::item(Gc::<tuple::Tuple>::downcast(names).expect("keyword tuple"), i);
+        let key = tuple::item(
+            Gc::<tuple::Tuple>::downcast(names).expect("keyword tuple"),
+            i,
+        );
         let Some(index) = parameters
             .iter()
             .position(|parameter| crate::module::name_is(key, parameter))
@@ -271,41 +277,10 @@ fn divmod(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     number::binary_op(rt, BinOp::DivMod, args[0], args[1])
 }
 fn isinstance(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    if let Some(found) = exact_isinstance(rt, args[0], args[1]) {
+    if let Some(found) = typeops::isinstance_quick(rt, args[0], args[1]) {
         return Ok(boolean(found));
     }
     typeops::isinstance(rt, args[0], args[1]).map(boolean)
-}
-
-/// `isinstance` without Python for an instance of a builtin with a dedicated value tag
-/// (whose `__class__` is always its type) against a class or a flat tuple of classes whose
-/// metaclass is exactly `type` (so no `__instancecheck__` override applies); `None` when
-/// the general protocol is needed.
-fn exact_isinstance(rt: &Rt, instance: Value, cls: Value) -> Option<bool> {
-    // CPython's `PyObject_IsInstance` answers `type(inst) is cls` before anything else.
-    if Gc::<Type>::downcast(cls).is_some_and(|class| rt.type_of(instance) == class) {
-        return Some(true);
-    }
-    if instance.kind() == Kind::Obj {
-        return None;
-    }
-    let metatype = rt.ty(BuiltinType::Type);
-    let class_of = |candidate: Value| {
-        Gc::<Type>::downcast(candidate).filter(|_| rt.type_of(candidate) == metatype)
-    };
-    let ty = rt.type_of(instance);
-    if let Some(class) = class_of(cls) {
-        return Some(mro::is_subtype(ty, class));
-    }
-    // Like CPython's `object_recursive_isinstance`, the first matching entry answers; an
-    // entry before it that is not a plain class sends the whole check to the protocol.
-    let classes = Gc::<tuple::Tuple>::exact(cls)?;
-    for index in 0..tuple::len(classes) {
-        if mro::is_subtype(ty, class_of(tuple::item(classes, index))?) {
-            return Some(true);
-        }
-    }
-    Some(false)
 }
 fn issubclass(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     typeops::issubclass(rt, args[0], args[1]).map(boolean)
@@ -324,15 +299,19 @@ fn hasattr(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn plain_attribute(rt: &mut Rt, obj: Value, name: Value) -> Option<Value> {
     use objects::attrs::LoadPlan;
 
-    if rt.type_of(obj).slot(Slot::GetAttribute) == rt.ty(BuiltinType::Module).slot(Slot::GetAttribute) {
+    if rt.type_of(obj).slot(Slot::GetAttribute)
+        == rt.ty(BuiltinType::Module).slot(Slot::GetAttribute)
+    {
         return None;
     }
     let value = match objects::attrs::probe_load(rt, obj, name).ok()? {
         LoadPlan::InlineValue { index, .. } => objects::instance::inline_value(obj, index)?,
         LoadPlan::Field { field, .. } => rt.fields(obj)?.get(field as usize),
-        LoadPlan::DictValue { type_version, keys_version, index } => {
-            objects::attrs::dict_value(rt, obj, type_version, keys_version, index)?
-        }
+        LoadPlan::DictValue {
+            type_version,
+            keys_version,
+            index,
+        } => objects::attrs::dict_value(rt, obj, type_version, keys_version, index)?,
         LoadPlan::ClassValue { value, .. } | LoadPlan::TypeAttribute { value, .. } => value,
         _ => return None,
     };
@@ -359,14 +338,21 @@ fn trace_hasattr(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<
     plain_attribute(rt, obj, name).map(|_| Ok(Value::TRUE))
 }
 
-fn trace_sorted(rt: &mut Rt, bound: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+fn trace_sorted(
+    rt: &mut Rt,
+    bound: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
     let keys = Gc::<tuple::Tuple>::exact(names);
     match args {
         [_] if names.is_none() => {}
-        [_, reverse] if reverse.is_bool() && keys.is_some_and(|keys| {
-            let names = tuple::as_slice(&keys);
-            names.len() == 1 && crate::module::name_is(names[0], "reverse")
-        }) => {}
+        [_, reverse]
+            if reverse.is_bool()
+                && keys.is_some_and(|keys| {
+                    let names = tuple::as_slice(&keys);
+                    names.len() == 1 && crate::module::name_is(names[0], "reverse")
+                }) => {}
         _ => return None,
     }
     let leaf = |value: Value| value.is_str() || value.is_int_or_bool() || value.is_float();
@@ -533,8 +519,7 @@ fn extrema(rt: &mut Rt, args: &[Value], names: Value, op: RichOp, name: &str) ->
         };
         let mut items = if let Some((table, values)) = source {
             // An exact dict or dict view is read in place while its items compare natively.
-            let scanned =
-                scan_dict(rt, table, values, |_, item| Ok(extreme.take_native(item)))?;
+            let scanned = scan_dict(rt, table, values, |_, item| Ok(extreme.take_native(item)))?;
             let Some((item, taken)) = scanned else {
                 return extreme.finish(rt, default, name);
             };
@@ -883,7 +868,9 @@ impl SumState {
     /// nothing changed, otherwise.
     fn native(&mut self, rt: &mut Rt, item: Value) -> PyResult<bool> {
         let number = |value: Value| value.is_int_or_bool() || value.is_bigint();
-        if number(item) && let Some(item) = int::to_i64(item) {
+        if number(item)
+            && let Some(item) = int::to_i64(item)
+        {
             if self.ints.active {
                 self.add_i64(self.ints.total, item);
                 return Ok(true);
@@ -892,13 +879,18 @@ impl SumState {
                 if let Some(next) = wide.checked_add(i128::from(item)) {
                     if let Ok(total) = i64::try_from(next) {
                         self.wide = None;
-                        self.ints = IntSum { total, active: true };
+                        self.ints = IntSum {
+                            total,
+                            active: true,
+                        };
                     } else {
                         self.wide = Some(next);
                     }
                     return Ok(true);
                 }
-            } else if number(self.sum.total) && let Some(total) = int::to_i64(self.sum.total) {
+            } else if number(self.sum.total)
+                && let Some(total) = int::to_i64(self.sum.total)
+            {
                 self.add_i64(total, item);
                 return Ok(true);
             }
@@ -1102,7 +1094,8 @@ static FUNCTIONS: &[MethodDef] = &[
             max: 2,
             f: isinstance,
         },
-    ),
+    )
+    .as_intrinsic(Intrinsic::IsInstance),
     MethodDef::method(
         "issubclass",
         NativeFn::Positional {

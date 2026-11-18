@@ -112,8 +112,8 @@ unsafe extern "C" {
 
 #[cfg(x2_ndbm_bdb)]
 use berkeley::{
-    dbm_clearerr, dbm_close, dbm_delete, dbm_error, dbm_fetch, dbm_firstkey, dbm_nextkey,
-    dbm_open, dbm_store,
+    dbm_clearerr, dbm_close, dbm_delete, dbm_error, dbm_fetch, dbm_firstkey, dbm_nextkey, dbm_open,
+    dbm_store,
 };
 
 /// Berkeley DB's `ndbm` functions (`db.h` maps the `dbm_*` names to `__db_ndbm_*`), from the
@@ -143,7 +143,8 @@ mod berkeley {
 
     fn resolve() -> Result<Functions, String> {
         // `option_env!`: rustdoc compiles the crate without the build script's variables.
-        let name = option_env!("X2_NDBM_LIBRARY").ok_or("Berkeley DB was not found at build time")?;
+        let name =
+            option_env!("X2_NDBM_LIBRARY").ok_or("Berkeley DB was not found at build time")?;
         let library = Library::open(name)?;
         // SAFETY: each type is the C declaration of that function in Berkeley DB's `db.h`.
         unsafe {
@@ -172,7 +173,11 @@ mod berkeley {
             .expect("`_dbm` loads Berkeley DB when it is imported")
     }
 
-    pub(super) unsafe fn dbm_open(file: *const c_char, flags: c_int, mode: libc::mode_t) -> *mut Dbm {
+    pub(super) unsafe fn dbm_open(
+        file: *const c_char,
+        flags: c_int,
+        mode: libc::mode_t,
+    ) -> *mut Dbm {
         // SAFETY: the caller's contract is the C function's.
         unsafe { (functions().open)(file, flags, mode) }
     }
@@ -308,7 +313,9 @@ const fn vm(rt: &mut Rt) -> &mut VmThread {
 }
 
 fn error(rt: &mut Rt, message: &'static str) -> Raised {
-    let class = vm(rt).registered_type(&ERROR_TYPE).expect("_dbm initialized");
+    let class = vm(rt)
+        .registered_type(&ERROR_TYPE)
+        .expect("_dbm initialized");
     rt.raise_class(class, message)
 }
 
@@ -343,13 +350,10 @@ fn key_bytes(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
 
 /// `key_bytes`, with any failure replaced by a `TypeError` saying `message`.
 fn stored_bytes(rt: &mut Rt, value: Value, message: &'static str) -> PyResult<Vec<u8>> {
-    match key_bytes(rt, value) {
-        Ok(data) => Ok(data),
-        Err(_) => {
-            rt.clear_exception();
-            Err(rt.raise(Exc::TypeError, message))
-        }
-    }
+    key_bytes(rt, value).map_err(|_| {
+        rt.clear_exception();
+        rt.raise(Exc::TypeError, message)
+    })
 }
 
 fn length(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -375,15 +379,14 @@ fn truth(rt: &mut Rt, this: Value) -> PyResult<Value> {
         if state.db.is_null() {
             None
         } else {
-            Some(match state.size {
-                Some(size) => size > 0,
-                None => {
-                    let any = state.has_keys();
-                    if !any {
-                        state.size = Some(0);
-                    }
-                    any
+            Some(if let Some(size) = state.size {
+                size > 0
+            } else {
+                let any = state.has_keys();
+                if !any {
+                    state.size = Some(0);
                 }
+                any
             })
         }
     };
@@ -590,7 +593,8 @@ fn key_and_default(
         .filter(|_| keywords > 0)
         .map(|names| tuple::item(names, 0))
     {
-        let keyword = Gc::<string::Str>::downcast(keyword).map_or_else(String::new, |text| text.to_string());
+        let keyword =
+            Gc::<string::Str>::downcast(keyword).map_or_else(String::new, |text| text.to_string());
         return Err(rt.raise(
             Exc::TypeError,
             format!("{name}() got an unexpected keyword argument '{keyword}'"),
@@ -636,7 +640,11 @@ fn setdefault(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
     let (content, result) = match default {
         None => (Vec::new(), None),
         Some(default) => (
-            stored_bytes(rt, default, "dbm mappings have bytes or string elements only")?,
+            stored_bytes(
+                rt,
+                default,
+                "dbm mappings have bytes or string elements only",
+            )?,
             Some(default),
         ),
     };
@@ -699,7 +707,7 @@ fn clear(rt: &mut Rt, this: Value, args: &[Value], _: Value) -> PyResult<Value> 
     }
 }
 
-fn enter(_: &mut Rt, this: Value) -> PyResult<Value> {
+const fn enter(_: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(this)
 }
 

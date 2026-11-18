@@ -212,7 +212,10 @@ fn setstate(rt: &mut Rt, value: Value, state: Value) -> PyResult<Value> {
     let Some(state) = Gc::<tuple::Tuple>::downcast(state) else {
         return Err(rt.raise(
             Exc::TypeError,
-            format_args!("setstate() argument must be tuple, not {}", rt.type_name(state)),
+            format_args!(
+                "setstate() argument must be tuple, not {}",
+                rt.type_name(state)
+            ),
         ));
     };
     // `PyArg_ParseTuple(state, "SO!;setstate(): illegal state argument", …, &PyLong_Type)`.
@@ -254,7 +257,10 @@ fn unsigned(rt: &mut Rt, value: Value) -> PyResult<()> {
     if !rt.has_type_flags(value, TypeFlags::INT_SUBCLASS) {
         return Err(rt.raise(
             Exc::TypeError,
-            format_args!("setstate() argument must be int, not {}", rt.type_name(value)),
+            format_args!(
+                "setstate() argument must be int, not {}",
+                rt.type_name(value)
+            ),
         ));
     }
     if int::is_negative(value) {
@@ -305,10 +311,7 @@ fn eset(rt: &mut Rt, value: Value, state: Value) -> PyResult<Value> {
 pub(super) static ENC_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(new)),
     MethodDef::method("__init__", NativeFn::Keywords(init)),
-    MethodDef::method(
-        "encode",
-        NativeFn::Keywords(encode_method),
-    ),
+    MethodDef::method("encode", NativeFn::Keywords(encode_method)),
     MethodDef::method("reset", NativeFn::NoArgs(encoder_reset)),
     MethodDef::method("getstate", NativeFn::NoArgs(estate)),
     MethodDef::method("setstate", NativeFn::OneArg(eset)),
@@ -317,10 +320,7 @@ pub(super) static ENC_METHODS: &[MethodDef] = &[
 pub(super) static DEC_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(new)),
     MethodDef::method("__init__", NativeFn::Keywords(init)),
-    MethodDef::method(
-        "decode",
-        NativeFn::Keywords(decode_method),
-    ),
+    MethodDef::method("decode", NativeFn::Keywords(decode_method)),
     MethodDef::method("reset", NativeFn::NoArgs(decoder_reset)),
     MethodDef::method("getstate", NativeFn::NoArgs(getstate)),
     MethodDef::method("setstate", NativeFn::OneArg(setstate)),

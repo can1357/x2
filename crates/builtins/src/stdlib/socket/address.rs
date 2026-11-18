@@ -271,8 +271,8 @@ pub(super) fn resolve(rt: &mut Rt, name: &CStr, family: c_int) -> PyResult<SockA
         family,
         ..Hints::default()
     };
-    let list = AddrInfo::lookup(rt, Some(name), None, hints)
-        .map_err(|failure| gai_error(rt, failure))?;
+    let list =
+        AddrInfo::lookup(rt, Some(name), None, hints).map_err(|failure| gai_error(rt, failure))?;
     let first = list
         .entries()
         .next()
@@ -371,8 +371,275 @@ pub(super) fn parse(rt: &mut Rt, family: c_int, value: Value, caller: &str) -> P
             }
             Ok(address)
         }
+        #[cfg(target_os = "linux")]
+        libc::AF_ALG => parse_alg(rt, value, caller),
+        #[cfg(target_os = "linux")]
+        AF_QIPCRTR => parse_qrtr(rt, value, caller),
         _ => Err(rt.raise(Exc::OSError, format!("{caller}(): bad family"))),
     }
+}
+
+/// Converts a Python address for `sock` (`getsockaddrarg`): [`parse`] for its family, and on
+/// Linux the `AF_CAN` forms, which depend on the socket's protocol.
+pub(super) fn parse_for(
+    rt: &mut Rt,
+    sock: &super::object::Socket,
+    value: Value,
+    caller: &str,
+) -> PyResult<SockAddr> {
+    #[cfg(target_os = "linux")]
+    if sock.family.get() == libc::AF_CAN {
+        return parse_can(rt, sock.proto.get(), value, caller);
+    }
+    parse(rt, sock.family.get(), value, caller)
+}
+
+/// Converts a C address of `sock` to Python (`makesockaddr`): [`to_python`], and on Linux the
+/// `AF_CAN` forms, which depend on the socket's protocol.
+pub(super) fn to_python_for(
+    rt: &mut Rt,
+    sock: &super::object::Socket,
+    address: &SockAddr,
+) -> PyResult<Value> {
+    #[cfg(target_os = "linux")]
+    if address.len != 0 && address.family() == libc::AF_CAN {
+        return can_to_python(rt, sock.proto.get(), address);
+    }
+    let _ = sock;
+    to_python(rt, address)
+}
+
+/// `IFNAMSIZ` of `<net/if.h>`, which `libc` lacks on Linux.
+#[cfg(target_os = "linux")]
+const IFNAMSIZ: usize = 16;
+
+/// `<linux/can.h>` protocols.
+#[cfg(target_os = "linux")]
+const CAN_RAW: c_int = 1;
+#[cfg(target_os = "linux")]
+const CAN_BCM: c_int = 2;
+#[cfg(target_os = "linux")]
+const CAN_ISOTP: c_int = 6;
+#[cfg(target_os = "linux")]
+const CAN_J1939: c_int = 7;
+
+/// `struct sockaddr_can`: the interface index and a 16-byte, 8-aligned union of the ISO-TP
+/// identifiers (`rx_id`, `tx_id`) and the J1939 name, PGN and address.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[expect(clippy::struct_field_names, reason = "the C struct's field names")]
+struct SockaddrCan {
+    #[allow(dead_code, reason = "read by the kernel, written here")]
+    can_family: libc::sa_family_t,
+    can_ifindex: c_int,
+    can_addr: [u64; 2],
+}
+
+/// The bytes of the union of a `sockaddr_can`.
+#[cfg(target_os = "linux")]
+fn can_union(can: &mut SockaddrCan) -> &mut [u8; 16] {
+    // SAFETY: two u64 are exactly 16 bytes, and u8 has no alignment requirement.
+    unsafe { &mut *(&raw mut can.can_addr).cast::<[u8; 16]>() }
+}
+
+/// An `AF_CAN` address (`(interface,)`, ISO-TP's `(interface, rx_id, tx_id)` or J1939's
+/// `(interface, name, pgn, addr)`), the interface named by its index.
+#[cfg(target_os = "linux")]
+fn parse_can(rt: &mut Rt, proto: c_int, value: Value, caller: &str) -> PyResult<SockAddr> {
+    let (count, form) = match proto {
+        CAN_RAW | CAN_BCM => (1, "(interface, )"),
+        CAN_ISOTP => (3, "(interface, rx_addr, tx_addr)"),
+        CAN_J1939 => (4, "(interface, name, pgn, addr)"),
+        _ => {
+            return Err(rt.raise(
+                Exc::OSError,
+                format!("{caller}(): unsupported CAN protocol"),
+            ));
+        }
+    };
+    let items = address_tuple(rt, value, caller, "AF_CAN")?;
+    if tuple::len(items) != count {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("AF_CAN address must be a tuple {form}"),
+        ));
+    }
+    let interface = fs_path(rt, tuple::item(items, 0))?;
+    let index = if interface.as_bytes().is_empty() {
+        0
+    } else if interface.as_bytes().len() < IFNAMSIZ {
+        // SAFETY: the name is NUL-terminated.
+        let index = unsafe { libc::if_nametoindex(interface.as_ptr()) };
+        if index == 0 {
+            return Err(super::last_error(rt));
+        }
+        c_int::try_from(index).unwrap_or(c_int::MAX)
+    } else {
+        return Err(rt.raise(Exc::OSError, "AF_CAN interface name too long"));
+    };
+    let mut address = SockAddr::empty();
+    // SAFETY: sockaddr_storage is large and aligned enough for sockaddr_can.
+    let can = unsafe { &mut *address.as_mut_ptr().cast::<SockaddrCan>() };
+    can.can_family = libc::AF_CAN as libc::sa_family_t;
+    can.can_ifindex = index;
+    match proto {
+        CAN_ISOTP => {
+            let rx = u32_mask(rt, tuple::item(items, 1))?;
+            let tx = u32_mask(rt, tuple::item(items, 2))?;
+            let union = can_union(can);
+            union[..4].copy_from_slice(&rx.to_ne_bytes());
+            union[4..8].copy_from_slice(&tx.to_ne_bytes());
+        }
+        CAN_J1939 => {
+            let name = unsigned(rt, tuple::item(items, 1), u64::MAX, "unsigned long long")?;
+            let pgn = u32_mask(rt, tuple::item(items, 2))?;
+            let node = u32_mask(rt, tuple::item(items, 3))? as u8;
+            let union = can_union(can);
+            union[..8].copy_from_slice(&name.to_ne_bytes());
+            union[8..12].copy_from_slice(&pgn.to_ne_bytes());
+            union[12] = node;
+        }
+        _ => {}
+    }
+    address.len = size_of::<SockaddrCan>() as libc::socklen_t;
+    Ok(address)
+}
+
+/// An `AF_CAN` address as Python: the interface's name and the protocol's fields.
+#[cfg(target_os = "linux")]
+fn can_to_python(rt: &mut Rt, proto: c_int, address: &SockAddr) -> PyResult<Value> {
+    // SAFETY: the family says the storage holds a sockaddr_can.
+    let mut can = unsafe { address.as_ptr().cast::<SockaddrCan>().read() };
+    let mut name = [0 as c_char; IFNAMSIZ];
+    let interface = if can.can_ifindex > 0
+        // SAFETY: the buffer holds IFNAMSIZ bytes, as if_indextoname requires.
+        && !unsafe { libc::if_indextoname(can.can_ifindex as u32, name.as_mut_ptr()) }.is_null()
+    {
+        // SAFETY: if_indextoname NUL-terminated the name.
+        unsafe { CStr::from_ptr(name.as_ptr()) }.to_bytes().to_vec()
+    } else {
+        Vec::new()
+    };
+    let interface = fs_decode(rt, &interface)?;
+    let union = *can_union(&mut can);
+    let word =
+        |at: usize| u32::from_ne_bytes([union[at], union[at + 1], union[at + 2], union[at + 3]]);
+    match proto {
+        CAN_ISOTP => {
+            let rx = int::from_i64(rt, i64::from(word(0)))?;
+            let tx = int::from_i64(rt, i64::from(word(4)))?;
+            tuple::from_slice(rt, &[interface, rx, tx])
+        }
+        CAN_J1939 => {
+            let mut bytes = [0_u8; 8];
+            bytes.copy_from_slice(&union[..8]);
+            let name = int::from_i128(rt, i128::from(u64::from_ne_bytes(bytes)))?;
+            let pgn = int::from_i64(rt, i64::from(word(8)))?;
+            let node = small(i64::from(union[12]));
+            tuple::from_slice(rt, &[interface, name, pgn, node])
+        }
+        _ => tuple::from_slice(rt, &[interface]),
+    }
+}
+
+/// `AF_QIPCRTR` (`<linux/qrtr.h>`), which `libc` lacks.
+#[cfg(target_os = "linux")]
+const AF_QIPCRTR: c_int = 42;
+
+/// `struct sockaddr_qrtr`.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[expect(clippy::struct_field_names, reason = "the C struct's field names")]
+struct SockaddrQrtr {
+    #[allow(dead_code, reason = "read by the kernel, written here")]
+    sq_family: libc::sa_family_t,
+    sq_node: u32,
+    sq_port: u32,
+}
+
+/// The tuple of a Linux-only address family, or CPython's `TypeError`.
+#[cfg(target_os = "linux")]
+fn address_tuple(
+    rt: &mut Rt,
+    value: Value,
+    caller: &str,
+    family: &str,
+) -> PyResult<Gc<tuple::Tuple>> {
+    Gc::<tuple::Tuple>::downcast(value).ok_or_else(|| {
+        rt.raise(
+            Exc::TypeError,
+            format!(
+                "{caller}(): {family} address must be tuple, not {}",
+                rt.type_name(value)
+            ),
+        )
+    })
+}
+
+/// `(node, port)` of a Qualcomm IPC router socket (`II`).
+#[cfg(target_os = "linux")]
+fn parse_qrtr(rt: &mut Rt, value: Value, caller: &str) -> PyResult<SockAddr> {
+    let items = address_tuple(rt, value, caller, "AF_QIPCRTR")?;
+    if tuple::len(items) != 2 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!(
+                "getsockaddrarg() takes exactly 2 arguments ({} given)",
+                tuple::len(items)
+            ),
+        ));
+    }
+    let node = u32_mask(rt, tuple::item(items, 0))?;
+    let port = u32_mask(rt, tuple::item(items, 1))?;
+    let mut address = SockAddr::empty();
+    // SAFETY: sockaddr_storage is large and aligned enough for sockaddr_qrtr.
+    let qrtr = unsafe { &mut *address.as_mut_ptr().cast::<SockaddrQrtr>() };
+    qrtr.sq_family = AF_QIPCRTR as libc::sa_family_t;
+    qrtr.sq_node = node;
+    qrtr.sq_port = port;
+    address.len = size_of::<SockaddrQrtr>() as libc::socklen_t;
+    Ok(address)
+}
+
+/// `(type, name[, feat[, mask]])` of a kernel crypto API socket (`ss|HH`).
+#[cfg(target_os = "linux")]
+fn parse_alg(rt: &mut Rt, value: Value, caller: &str) -> PyResult<SockAddr> {
+    let items = address_tuple(rt, value, caller, "AF_ALG")?;
+    let count = tuple::len(items);
+    if !(2..=4).contains(&count) {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("getsockaddrarg() takes at least 2 arguments ({count} given)"),
+        ));
+    }
+    let kind = c_text(rt, tuple::item(items, 0), "getsockaddrarg", 1)?;
+    let name = c_text(rt, tuple::item(items, 1), "getsockaddrarg", 2)?;
+    let feat = match tuple::item_at(items, 2) {
+        Some(value) => u32_mask(rt, value)? & 0xffff,
+        None => 0,
+    };
+    let mask = match tuple::item_at(items, 3) {
+        Some(value) => u32_mask(rt, value)? & 0xffff,
+        None => 0,
+    };
+    let mut address = SockAddr::empty();
+    // SAFETY: sockaddr_storage is large and aligned enough for sockaddr_alg.
+    let alg = unsafe { &mut *address.as_mut_ptr().cast::<libc::sockaddr_alg>() };
+    let kind = kind.as_bytes();
+    if kind.len() >= alg.salg_type.len() {
+        return Err(rt.raise(Exc::ValueError, "AF_ALG type too long."));
+    }
+    let name = name.as_bytes();
+    if name.len() >= alg.salg_name.len() {
+        return Err(rt.raise(Exc::ValueError, "AF_ALG name too long."));
+    }
+    alg.salg_family = libc::AF_ALG as libc::sa_family_t;
+    alg.salg_type[..kind.len()].copy_from_slice(kind);
+    alg.salg_name[..name.len()].copy_from_slice(name);
+    alg.salg_feat = feat;
+    alg.salg_mask = mask;
+    address.len = size_of::<libc::sockaddr_alg>() as libc::socklen_t;
+    Ok(address)
 }
 
 fn parse_unix(rt: &mut Rt, value: Value) -> PyResult<SockAddr> {
@@ -460,6 +727,14 @@ pub(super) fn to_python(rt: &mut Rt, address: &SockAddr) -> PyResult<Value> {
                 .position(|&byte| byte == 0)
                 .unwrap_or(path.len());
             fs_decode(rt, &path[..end])
+        }
+        #[cfg(target_os = "linux")]
+        AF_QIPCRTR => {
+            // SAFETY: the family says the storage holds a sockaddr_qrtr.
+            let qrtr = unsafe { &*address.as_ptr().cast::<SockaddrQrtr>() };
+            let node = int::from_i64(rt, i64::from(qrtr.sq_node))?;
+            let port = int::from_i64(rt, i64::from(qrtr.sq_port))?;
+            tuple::from_slice(rt, &[node, port])
         }
         family => {
             // SAFETY: every sockaddr starts with the generic header and its sa_data bytes.

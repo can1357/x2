@@ -274,7 +274,11 @@ fn cached(rt: &mut Rt, format: Value) -> PyResult<Value> {
     // CPython keys the cache by `str`: an equal `bytes` and `str` format would collide and be
     // compared, a `BytesWarning` under `-bb`.
     let ascii = Gc::<bytes::Bytes>::downcast(format)
-        .and_then(|data| std::str::from_utf8(bytes::as_bytes(&data)).ok().map(str::to_owned))
+        .and_then(|data| {
+            std::str::from_utf8(bytes::as_bytes(&data))
+                .ok()
+                .map(str::to_owned)
+        })
         .filter(|text| text.is_ascii());
     let format = match ascii {
         Some(text) => string::from_str(rt, &text)?,

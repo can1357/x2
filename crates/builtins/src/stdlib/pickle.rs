@@ -127,22 +127,6 @@ pub(super) fn str_text(rt: &mut Rt, value: Value) -> PyResult<String> {
         .to_string())
 }
 
-/// `PyImport_Import(name)` for a dynamic module name: imports it and returns
-/// `sys.modules[name]`.
-pub(super) fn import_module(rt: &mut Rt, name: Value) -> PyResult<Value> {
-    let globals = dict::new(rt)?;
-    let fromlist = tuple::from_slice(rt, &[])?;
-    let level = Value::int(0).expect("zero");
-    let thread = vm(rt);
-    vm::import::import_name(thread, name, globals, Value::NONE, fromlist, level)?;
-    let modules = Gc::<dict::Dict>::downcast(vm(rt).modules());
-    let found = match modules {
-        Some(modules) => dict::lookup(rt, modules, name)?,
-        None => None,
-    };
-    found.ok_or_else(|| rt.raise(Exc::KeyError, name))
-}
-
 /// Argument Clinic's `_PyArg_UnpackKeywords` for a fixed signature: the first `positional_only`
 /// parameters are positional-only, at most `max_positional` may be passed positionally,
 /// parameters after `max_positional` are keyword-only and the first `required` are

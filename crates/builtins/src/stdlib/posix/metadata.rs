@@ -361,6 +361,10 @@ fn device_arg(rt: &mut Rt, value: Value) -> PyResult<libc::dev_t> {
 
 /// `_PyLong_FromDev`: the device number as an unsigned long long.
 fn device_value(rt: &mut Rt, device: libc::dev_t) -> PyResult<Value> {
+    // `_PyLong_FromDev`: `NODEV` is -1, every other device unsigned.
+    if device == NODEV {
+        return int::from_i64(rt, -1);
+    }
     int::from_i128(rt, i128::from(device as i64 as u64))
 }
 
@@ -426,16 +430,25 @@ const fn minor_of(device: libc::dev_t) -> i64 {
 const fn make_device(major: libc::dev_t, minor: libc::dev_t) -> libc::dev_t {
     (major << 24) | minor
 }
+/// A major or minor number as CPython returns it: `(unsigned int)NODEV` becomes -1.
+#[cfg(target_os = "linux")]
+fn device_part(part: libc::c_uint) -> i64 {
+    if part == libc::c_uint::MAX {
+        -1
+    } else {
+        i64::from(part)
+    }
+}
 #[cfg(target_os = "linux")]
 fn major_of(device: libc::dev_t) -> i64 {
-    i64::from(libc::major(device))
+    device_part(libc::major(device))
 }
 #[cfg(target_os = "linux")]
 fn minor_of(device: libc::dev_t) -> i64 {
-    i64::from(libc::minor(device))
+    device_part(libc::minor(device))
 }
 #[cfg(target_os = "linux")]
-fn make_device(major: libc::dev_t, minor: libc::dev_t) -> libc::dev_t {
+const fn make_device(major: libc::dev_t, minor: libc::dev_t) -> libc::dev_t {
     libc::makedev(major as u32, minor as u32)
 }
 
@@ -453,9 +466,23 @@ fn minor(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
 
 fn makedev(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [major, minor] = clinic::bind(rt, &MAKEDEV, args, names)?;
-    let major = device_arg(rt, major)?;
-    let minor = device_arg(rt, minor)?;
+    let major = device_part_arg(rt, major)?;
+    let minor = device_part_arg(rt, minor)?;
     device_value(rt, make_device(major, minor))
+}
+
+/// A `makedev` argument: a device number that, on Linux, fits a C `unsigned int` unless it is
+/// `NODEV` (CPython's `major_minor_conv`).
+fn device_part_arg(rt: &mut Rt, value: Value) -> PyResult<libc::dev_t> {
+    let part = device_arg(rt, value)?;
+    #[cfg(target_os = "linux")]
+    if part != NODEV && part > libc::dev_t::from(libc::c_uint::MAX) {
+        return Err(rt.raise(
+            Exc::OverflowError,
+            "Python int too large to convert to C unsigned int",
+        ));
+    }
+    Ok(part)
 }
 
 /// `os.statvfs_result` for one `statvfs` structure.

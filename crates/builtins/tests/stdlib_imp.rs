@@ -124,7 +124,8 @@ import _imp
 assert _imp._frozen_module_names() == []
 import sys
 arch = sys.implementation._multiarch
-assert _imp.extension_suffixes() == ['.x2-315-' + arch + '.so', '.abi3-' + arch + '.so', '.abi3.so']
+assert _imp.extension_suffixes() == ['.x2-315-' + arch + '.so', '.abi3-' + arch + '.so', '.abi3.so',
+                                     '.abi3t-' + arch + '.so', '.abi3t.so']
 assert _imp.extension_suffixes() is not _imp.extension_suffixes()
 assert _imp.exec_dynamic(1) == 0
 for args, message in [((), 'create_dynamic expected at least 1 argument, got 0'),

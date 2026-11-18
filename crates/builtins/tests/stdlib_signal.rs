@@ -28,6 +28,8 @@ use vm::{VmThread, call, function};
 static PROCESS_SIGNALS: Mutex<()> = Mutex::new(());
 const CHILD_MARKER: &str = "X2_SIGNAL_BLOCKING_CHILD";
 const BLOCKING_TEST: &str = "blocking_waits_are_thread_directed_and_have_a_hard_deadline";
+const SENT_SEGV_MARKER: &str = "X2_SIGNAL_SENT_SEGV_CHILD";
+const SENT_SEGV_TEST: &str = "a_sent_sigsegv_ends_the_process_with_the_default_action";
 
 fn empty_mask() -> libc::sigset_t {
     // SAFETY: sigemptyset initialises this correctly sized, writable C storage.
@@ -754,6 +756,36 @@ fn blocking_waits_are_thread_directed_and_have_a_hard_deadline() {
     assert!(
         !timed_out && output.status.success(),
         "bounded signal child failed with {} (8-second deadline exceeded: {timed_out}):\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// CPython has no `SIGSEGV` handler, so a `kill()`-sent `SIGSEGV` ends it; Rust's
+/// stack-overflow handler would swallow it (it only re-arms the default action and returns).
+#[test]
+fn a_sent_sigsegv_ends_the_process_with_the_default_action() {
+    if std::env::var_os(SENT_SEGV_MARKER).is_some() {
+        let mut vm = interpreter(normal_config());
+        run(
+            &mut vm,
+            "import _signal as s\nassert s.getsignal(s.SIGSEGV) == s.SIG_DFL\n",
+        );
+        // SAFETY: signalling this process; the default action ends it.
+        unsafe { libc::kill(libc::getpid(), libc::SIGSEGV) };
+        println!("survived");
+        return;
+    }
+    let output = Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", SENT_SEGV_TEST, "--nocapture"])
+        .env(SENT_SEGV_MARKER, "1")
+        .output()
+        .expect("run the SIGSEGV child");
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&output.status),
+        Some(libc::SIGSEGV),
+        "child ended with {}:\n{}\n{}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)

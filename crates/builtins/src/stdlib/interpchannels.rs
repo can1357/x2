@@ -236,7 +236,7 @@ fn int_arg(rt: &mut Rt, value: Value) -> PyResult<i64> {
 }
 
 /// A small int as a value.
-fn small(value: i64) -> Value {
+const fn small(value: i64) -> Value {
     Value::int(value).expect("small int")
 }
 
@@ -348,9 +348,7 @@ fn c_lookup(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
     match found {
         Err(code) => Ok(small(code)),
         Ok((_, _, true)) if sending => Ok(small(CLOSED)),
-        Ok((unboundop, fallback, _)) => {
-            tuple::from_slice(rt, &[small(unboundop), small(fallback)])
-        }
+        Ok((unboundop, fallback, _)) => tuple::from_slice(rt, &[small(unboundop), small(fallback)]),
     }
 }
 
@@ -418,7 +416,13 @@ fn c_send(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
         return Ok(small(added.err().unwrap_or(0)));
     };
     let waiting = Arc::new(Waiting::default());
-    let id = match add(cid, interpreter, data, unboundop, Some(Arc::clone(&waiting))) {
+    let id = match add(
+        cid,
+        interpreter,
+        data,
+        unboundop,
+        Some(Arc::clone(&waiting)),
+    ) {
         Ok(id) => id,
         Err(code) => return Ok(small(code)),
     };
@@ -429,7 +433,9 @@ fn c_send(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
     let vm = unsafe { VmThread::from_rt(rt) };
     loop {
         let slice = deadline.map_or(WAIT_SLICE, |deadline| {
-            deadline.saturating_duration_since(Instant::now()).min(WAIT_SLICE)
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(WAIT_SLICE)
         });
         let shared = Arc::clone(&waiting);
         let (released, received) = vm.allow_threads(move || shared.wait(slice));
@@ -624,9 +630,10 @@ fn c_info(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
     }
     // SAFETY: native module functions receive the `Rt` prefix of their `VmThread`.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let ty = vm
-        .registered_type(&CHANNEL_INFO)
-        .ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "ChannelInfo is not registered"))?;
+    let ty = vm.registered_type(&CHANNEL_INFO).ok_or_else(|| {
+        vm.rt
+            .raise(Exc::RuntimeError, "ChannelInfo is not registered")
+    })?;
     structseq::new(&mut vm.rt, ty, &values)
 }
 
@@ -802,12 +809,18 @@ const INFO_FIELDS: &[StructSeqField<'static>] = &[
     StructSeqField::named("closing", Some("send is closed, recv is non-empty")),
     StructSeqField::named("closed", Some("both ends are closed")),
     StructSeqField::named("count", Some("queued objects")),
-    StructSeqField::named("num_interp_send", Some("interpreters bound to the send end")),
+    StructSeqField::named(
+        "num_interp_send",
+        Some("interpreters bound to the send end"),
+    ),
     StructSeqField::named(
         "num_interp_send_released",
         Some("interpreters bound to the send end and released"),
     ),
-    StructSeqField::named("num_interp_recv", Some("interpreters bound to the send end")),
+    StructSeqField::named(
+        "num_interp_recv",
+        Some("interpreters bound to the send end"),
+    ),
     StructSeqField::named(
         "num_interp_recv_released",
         Some("interpreters bound to the send end and released"),
@@ -884,7 +897,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
 }
 
 /// The Python layer of `_interpchannels`; see the module docs.
-const GLUE: &str = r##"
+const GLUE: &str = r#"
 _INT64_MAX = (1 << 63) - 1
 _NOT_FOUND = -2
 _CLOSED = -3
@@ -1274,4 +1287,4 @@ def _register_end_types(send, recv):
 _xi['_registered'][ChannelID] = ('channelid', _encode_id)
 _xi['_decoders']['channelid'] = _decode_id
 _xi['_decoders']['channelend'] = _decode_end
-"##;
+"#;

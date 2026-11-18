@@ -160,7 +160,7 @@ fn contiguous_views_use_byte_offsets_and_keep_the_original_subject() {
     let mut vm = interpreter(vm::Driver::Match, gc::Stress::On);
     run(
         &mut vm,
-        r#"
+        r"
 import re, gc
 base = memoryview(b'--\xffa\0b\xffa\0b++')
 words = base[2:-2].cast('H')
@@ -185,7 +185,7 @@ except TypeError:
 else:
     raise AssertionError('matched groups must reacquire a released view')
 assert [m.span() for m in re.finditer(b'', memoryview(b'abc')[2:2])] == [(0, 0)]
-"#,
+",
     );
 }
 
@@ -194,7 +194,7 @@ fn mutable_views_keep_scanner_pins_but_matches_read_live_captures() {
     let mut vm = interpreter(vm::Driver::Match, gc::Stress::On);
     run(
         &mut vm,
-        r#"
+        r"
 import re, gc
 rx = re.compile(b'(a)')
 backing = bytearray(b'xabx')
@@ -237,7 +237,7 @@ def replace(m):
     backing[1] = ord('a')
     return b'!'
 assert rx.sub(replace, backing) == b'!!'
-"#,
+",
     );
 }
 
@@ -246,7 +246,7 @@ fn python_buffer_callbacks_pin_once_per_scanner_and_reacquire_each_group() {
     let mut vm = interpreter(vm::Driver::Match, gc::Stress::On);
     run(
         &mut vm,
-        r#"
+        r"
 import re, gc
 class Source:
     def __init__(self):
@@ -284,7 +284,7 @@ class Alternate(bytes):
         assert flags == 0
         return memoryview(b'actual')
 assert re.fullmatch(b'actual', Alternate(b'original')).group() == b'actual'
-"#,
+",
     );
 }
 
@@ -293,7 +293,7 @@ fn executable_prefixes_preserve_order_bounds_and_captures() {
     let mut vm = interpreter(vm::Driver::Match, gc::Stress::On);
     run(
         &mut vm,
-        r#"
+        r"
 import re, _sre
 # Structurally valid INFO claiming the wrong literal and minimum width.
 p = _sre.compile(None, 0, [14, 8, 3, 90, 90, 1, 1, 113, 0, 16, 120, 1], 0, {}, ())
@@ -317,7 +317,7 @@ assert re.findall('<[^>]+?>', '<><ok><x>') == ['<ok>', '<x>']
 assert re.subn(br'\|[^|]+\|', b'', b'|ab||c|z|') == (b'z|', 2)
 assert re.subn('(?=x)|x', 'yy', 'xyx', count=3) == ('yyyyyyyx', 3)
 assert re.subn('a', 'b', 'aaaa', count=-1) == ('aaaa', 0)
-"#,
+",
     );
 }
 
@@ -6299,7 +6299,7 @@ fn repeat_zero_width_guard_starts_after_minimum() {
     let mut vm = interpreter(vm::Driver::Match, gc::Stress::Off);
     run(
         &mut vm,
-        r#"
+        r"
 import re
 rows = [
 ('(b.?|(|[^a])){1,3}', '1bab', [((0, 0), ('', '')), ((0, 3), ('ba', '1')), ((3, 4), ('', '')), ((4, 4), ('', ''))]),
@@ -6319,7 +6319,7 @@ rows = [
 for pattern, subject, wanted in rows:
     actual = [(m.span(), m.groups()) for m in re.finditer(pattern, subject)]
     assert actual == wanted, (pattern, subject, actual, wanted)
-"#,
+",
     );
 }
 

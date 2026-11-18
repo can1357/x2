@@ -162,9 +162,9 @@ for category, idtype in [('Mod', None), ('Stmt', 'StmtId'), ('Expr', 'ExprId'),
         forward += ['        let ast = cx.ast;', '        let span = ast.span(self);']
         if category == 'Expr':
             forward += [
-                '        if cx.optimize > 0 && matches!(ast[self], Expr::Name { id, ctx: ExprContext::Load } if &ast[id] == "__debug__") {',
+                '        if let Some(level) = cx.optimize && matches!(ast[self], Expr::Name { id, ctx: ExprContext::Load } if &ast[id] == "__debug__") {',
                 '            let node = cx.node("Constant", Some(span))?;',
-                '            cx.set(node, "value", Value::FALSE)?;',
+                '            cx.set(node, "value", Value::from_bool(level == 0))?;',
                 '            cx.none(node, "kind")?;',
                 '            return Ok(node);',
                 '        }']
@@ -283,6 +283,9 @@ for category, idtype in [('Mod', None), ('Stmt', 'StmtId'), ('Expr', 'ExprId'),
         if fs:
             pattern += ' { ' + ', '.join(f for f, _ in used) + (', ..' if used else '..') + ' }'
         validation += [f'            {pattern} => {{']
+        if category == 'Expr' and variant in ('ListComp', 'SetComp', 'DictComp', 'GeneratorExp'):
+            # CPython's validate_expr checks the generators before the element(s).
+            used = [u for u in used if u[0] == 'generators'] + [u for u in used if u[0] != 'generators']
         for field, ty in used:
             validation += [f'                {field}.validate(cx, {context(category, variant, field)})?;']
         validation += ['            }']
@@ -291,12 +294,18 @@ for struct in ['Arguments', 'Arg', 'Keyword', 'Alias', 'WithItem', 'MatchCase', 
     fs = fields(block_at(source.index('pub struct ' + struct + ' {')))
     validation += [f'impl Validate for {struct} {{',
                    '    fn validate(self, cx: &mut Validator<\'_>, _: ExprContext) -> PyResult<()> {']
-    if struct == 'Arguments':
-        validation += ['        cx.check_arguments(self)?;']
     if struct in ('ExceptHandler', 'MatchCase'):
         validation += [f'        cx.nonempty(self.body, "body", "{name_map.get(struct, struct)}")?;']
+    if struct == 'Arguments':
+        # CPython's validate_arguments: the parameters' annotations, then the default counts,
+        # then the defaults.
+        order = ['posonlyargs', 'args', 'vararg', 'kwonlyargs', 'kwarg', None, 'defaults', 'kw_defaults']
+        assert sorted(f for f, ty in fs if is_child(ty)) == sorted(o for o in order if o)
+        fs = [(f, None) for f in order]
     for field, ty in fs:
-        if is_child(ty):
+        if field is None:
+            validation += ['        cx.check_arguments(self)?;']
+        elif ty is None or is_child(ty):
             validation += [f'        self.{field}.validate(cx, {context(struct, struct, field)})?;']
     validation += ['        Ok(())', '    }', '}']
 (HERE / 'validation.rs').write_text('\n'.join(validation) + '\n')

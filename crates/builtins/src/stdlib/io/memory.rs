@@ -15,7 +15,7 @@ use objects::buffer::{
 };
 use objects::{
     BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, ValueCell,
-    attrs, bytes, dict, int, native, string, tuple, typeops,
+    attrs, bytes, dict, int, list, native, string, tuple, typeops,
 };
 use vm::{TypeKey, VmThread};
 
@@ -108,8 +108,10 @@ fn text_live(rt: &mut Rt, this: Value) -> PyResult<()> {
         Ok(())
     }
 }
+/// Refuses a change of the buffer while a reachable view of it exists (unreachable views are
+/// collected first, ADR 0120).
 fn unexported(rt: &mut Rt, this: Value) -> PyResult<()> {
-    if binary(&this).storage.exports.active() != 0 {
+    if binary(&this).storage.exports.held(rt) != 0 {
         Err(rt.raise(
             Exc::BufferError,
             "Existing exports of data: object cannot be re-sized",
@@ -357,6 +359,48 @@ fn bytes_read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 fn bytes_readline(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     bytes_read_common(rt, this, args, true)
 }
+/// `BytesIO.readlines(size)`, CPython's `_io_BytesIO_readlines_impl`: lines read directly (a
+/// subclass's `readline` and `__next__` are not consulted) until their total length reaches
+/// a positive `size`.
+fn bytes_readlines(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    binary_live(rt, this)?;
+    let size = optional(args);
+    let limit = if size.is_missing() || size.is_none() {
+        -1
+    } else if rt.has_type_flags(size, TypeFlags::INT_SUBCLASS) {
+        crate::stdlib::clinic::ssize(rt, size, -1)?
+    } else {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("integer argument expected, got '{}'", rt.type_name(size)),
+        ));
+    };
+    let result = list::from_slice(rt, &[])?;
+    let lines = Gc::<list::List>::exact(result).expect("list");
+    let mut total = 0usize;
+    loop {
+        let line = bytes_read_common(rt, this, &[], true)?;
+        let length = bytes::len(line).unwrap_or(0);
+        if length == 0 {
+            break;
+        }
+        list::append(rt, lines, line)?;
+        total = total.saturating_add(length);
+        if limit > 0 && total >= limit.unsigned_abs() {
+            break;
+        }
+    }
+    Ok(result)
+}
+/// `BytesIO.__next__`, CPython's `bytesio_iternext`: the next line read directly (a
+/// subclass's `readline` is not consulted); an empty line ends the iteration.
+fn bytes_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let line = bytes_read_common(rt, this, &[], true)?;
+    if bytes::len(line) == Some(0) {
+        return Err(rt.raise(Exc::StopIteration, ErrArg::Empty));
+    }
+    Ok(line)
+}
 fn bytes_readinto(rt: &mut Rt, this: Value, target: Value) -> PyResult<Value> {
     // Acquire before testing closed: exporters may run Python and mutate this stream.
     let acquired = buffer::get(rt, target, BufferFlags::FULL_RO);
@@ -444,6 +488,9 @@ fn bytes_write(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
             return int::from_i64(rt, length as i64);
         }
     }
+    // Unreachable views of this stream give their exports back first (ADR 0120); the
+    // source's own export, taken next, still counts in `bytes_write_span`.
+    binary(&this).storage.exports.held(rt);
     buffer::with_contiguous_export(rt, source, |rt, span| {
         // SAFETY: `span` is pinned for this call; no Python runs while copying its bytes.
         let input = unsafe { &*span };
@@ -1165,6 +1212,8 @@ static BYTES_METHODS: &[MethodDef] = &[
     MethodDef::method("read", io_positional!(BytesIo, 0, 1, bytes_read)),
     MethodDef::method("read1", io_positional!(BytesIo, 0, 1, bytes_read)),
     MethodDef::method("readline", io_positional!(BytesIo, 0, 1, bytes_readline)),
+    MethodDef::method("readlines", io_positional!(BytesIo, 0, 1, bytes_readlines)),
+    MethodDef::method("__next__", io_noargs!(BytesIo, bytes_next)),
     MethodDef::method("readinto", io_onearg!(BytesIo, bytes_readinto)),
     MethodDef::method("readinto1", io_onearg!(BytesIo, bytes_readinto)),
     MethodDef::method("write", io_onearg!(BytesIo, bytes_write)),

@@ -156,7 +156,8 @@ static TIMERFD_CREATE: Signature = Signature {
 fn timerfd_create(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [clock, flags] = clinic::bind(rt, &TIMERFD_CREATE, args, names)?;
     let clock = fd(rt, clock)?;
-    let flags = clinic::c_int(rt, flags, 0)?;
+    // CPython's descriptors are non-inheritable (PEP 446): `TFD_CLOEXEC` is always added.
+    let flags = clinic::c_int(rt, flags, 0)? | libc::TFD_CLOEXEC;
     // SAFETY: scalar arguments.
     let descriptor = unsafe { libc::timerfd_create(clock, flags) };
     if descriptor < 0 {
@@ -208,12 +209,10 @@ fn timer_spec(
         }
         (seconds * 1e9).round() as i128
     };
-    if total < 0 {
-        return Err(rt.raise(Exc::ValueError, format!("{name} must be non-negative")));
-    }
+    // A negative time reaches the kernel, which rejects it with EINVAL, as in CPython.
     Ok(libc::timespec {
-        tv_sec: (total / 1_000_000_000) as libc::time_t,
-        tv_nsec: (total % 1_000_000_000) as libc::c_long,
+        tv_sec: total.div_euclid(1_000_000_000) as libc::time_t,
+        tv_nsec: total.rem_euclid(1_000_000_000) as libc::c_long,
     })
 }
 
@@ -450,7 +449,7 @@ fn check_descriptor(rt: &mut Rt, source: &PathOrFd, follow: bool, function: &str
     Ok(())
 }
 
-fn source_value(source: &PathOrFd) -> Value {
+const fn source_value(source: &PathOrFd) -> Value {
     match source {
         PathOrFd::Path(path) => path.value,
         PathOrFd::Descriptor(_, value) => *value,
@@ -712,7 +711,13 @@ fn sched_setaffinity(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyR
                 ),
             ));
         }
-        let cpu = int::to_i64(item).unwrap_or(-1);
+        // `PyLong_AsLong`, then the range checks.
+        let Some(cpu) = int::to_i64(item) else {
+            return Err(rt.raise(
+                Exc::OverflowError,
+                "Python int too large to convert to C long",
+            ));
+        };
         if cpu < 0 {
             return Err(rt.raise(Exc::ValueError, "negative CPU number"));
         }
@@ -797,8 +802,12 @@ fn sched_getparam(rt: &mut Rt, _: Value, pid: Value) -> PyResult<Value> {
     objects::structseq::new(rt, class, &[priority])
 }
 
-static SETPARAM: Signature =
-    positional("sched_setparam", "posix.sched_setparam", &["pid", "param"], 2);
+static SETPARAM: Signature = positional(
+    "sched_setparam",
+    "posix.sched_setparam",
+    &["pid", "param"],
+    2,
+);
 
 fn sched_setparam(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [pid, parameter] = clinic::bind(rt, &SETPARAM, args, names)?;
@@ -904,7 +913,10 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("sched_setscheduler", NativeFn::Keywords(sched_setscheduler)),
     MethodDef::method("sched_getparam", NativeFn::OneArg(sched_getparam)),
     MethodDef::method("sched_setparam", NativeFn::Keywords(sched_setparam)),
-    MethodDef::method("sched_rr_get_interval", NativeFn::OneArg(sched_rr_get_interval)),
+    MethodDef::method(
+        "sched_rr_get_interval",
+        NativeFn::OneArg(sched_rr_get_interval),
+    ),
     MethodDef::method("_clearenv", NativeFn::NoArgs(clearenv)),
     MethodDef::method("pidfd_open", NativeFn::Keywords(pidfd_open)),
     MethodDef::method("getrandom", NativeFn::Keywords(getrandom)),

@@ -10,9 +10,8 @@ use abi::Value;
 use gc::Tracer;
 use objects::buffer::{BufferAccess, BufferExport, BufferFlags, BufferProcs, ExportCounter};
 use objects::{
-    ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, ValueCell,
-    attribute, buffer, bytes, call, container, int, native, number, repr, slice, string, tuple,
-    typeops,
+    ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, ValueCell, attribute,
+    buffer, bytes, call, container, int, native, number, repr, slice, string, tuple, typeops,
 };
 use vm::{TypeKey, VmThread};
 
@@ -209,7 +208,10 @@ fn enter<'a>(rt: &mut Rt, this: &'a Value) -> PyResult<NativeGuard<'a>> {
     if let Some(guard) = lock.lock_until(rt, Some(deadline)) {
         return Ok(guard);
     }
-    let text = match repr::ascii(rt, *this).ok().and_then(Gc::<string::Str>::downcast) {
+    let text = match repr::ascii(rt, *this)
+        .ok()
+        .and_then(Gc::<string::Str>::downcast)
+    {
         Some(text) => text.to_string(),
         None => String::from("<ascii(self) failed>"),
     };
@@ -354,6 +356,10 @@ fn offset(rt: &mut Rt, value: Value) -> PyResult<i64> {
 /// A zero-filled buffer of `capacity` (> 0) bytes from the allocator's zeroed path, so pages
 /// the stream never reaches are never touched (a 128 KiB window per standard stream otherwise
 /// costs resident memory in every interpreter); `None` when the allocation fails.
+#[expect(
+    clippy::same_length_and_capacity,
+    reason = "the zeroed allocation is initialised over its whole capacity"
+)]
 fn zeroed_window(capacity: usize) -> Option<Vec<u8>> {
     let layout = std::alloc::Layout::array::<u8>(capacity).ok()?;
     // SAFETY: the layout has a non-zero size (the caller checked `capacity > 0`).
@@ -499,6 +505,12 @@ fn interrupted(rt: &mut Rt) -> bool {
     interrupted
 }
 
+/// Runs pending signal handlers (`PyErr_CheckSignals`).
+fn check_signals(rt: &mut Rt) -> PyResult<()> {
+    // SAFETY: every native I/O entry point belongs to a VmThread.
+    unsafe { VmThread::from_rt(rt) }.service_poll()
+}
+
 fn raw_call(rt: &mut Rt, raw: Value, name: &'static str, view: Value) -> PyResult<Value> {
     loop {
         match call_method(rt, raw, name, &[view]) {
@@ -605,6 +617,17 @@ fn lend(
     start: usize,
     length: usize,
 ) -> PyResult<Option<usize>> {
+    // An exact FileIO reads straight into the window: no lent object, view or method call.
+    let raw_stream = raw(rt, this)?;
+    if let Some(result) =
+        super::file::exact_readinto(rt, raw_stream, &mut data[start..start + length])
+    {
+        let result = result?;
+        if let Some(n) = result {
+            advanced(this, n);
+        }
+        return Ok(result);
+    }
     let class = ty(rt, &BUFFERED_WINDOW);
     let owner = native::alloc(
         rt,
@@ -618,23 +641,22 @@ fn lend(
     )?;
     let lent = native::get::<Lent>(&owner).expect("lent window payload");
     *lent.data.borrow_mut() = mem::take(data);
-    let result = buffer::anonymous_memoryview(rt, owner)
-        .and_then(|view| {
-            let result = raw_read_into(rt, this, view, length);
-            let pending = if result.is_err() {
-                rt.take_exception()
-            } else {
-                Value::NONE
-            };
-            if call_method(rt, view, "release", &[]).is_err() {
-                rt.clear_exception();
-            }
-            if pending.is_none() {
-                result
-            } else {
-                Err(rt.raise_value(pending))
-            }
-        });
+    let result = buffer::anonymous_memoryview(rt, owner).and_then(|view| {
+        let result = raw_read_into(rt, this, view, length);
+        let pending = if result.is_err() {
+            rt.take_exception()
+        } else {
+            Value::NONE
+        };
+        if call_method(rt, view, "release", &[]).is_err() {
+            rt.clear_exception();
+        }
+        if pending.is_none() {
+            result
+        } else {
+            Err(rt.raise_value(pending))
+        }
+    });
     let lent = native::get::<Lent>(&owner).expect("lent window payload");
     *data = if lent.exports.active() == 0 {
         mem::take(&mut *lent.data.borrow_mut())
@@ -743,6 +765,9 @@ fn flush_write(rt: &mut Rt, this: Value, window: &[u8]) -> PyResult<()> {
             };
             state(&this).write_start.set(start + n);
             state(&this).raw_pos.set((start + n) as i64);
+            // A partial write may have been cut short by a signal: run its handlers before
+            // blocking again (CPython's `_bufferedwriter_flush_unlocked`).
+            check_signals(rt)?;
         }
     }
     state(&this).write_start.set(0);
@@ -990,9 +1015,13 @@ fn readline_window(
 
 fn readline(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let limit = super::size(rt, args.first().copied().unwrap_or(Value::MISSING))?;
-    locked(rt, this, "readline of closed file", true, |rt, this, window| {
-        readline_window(rt, this, window, limit)
-    })
+    locked(
+        rt,
+        this,
+        "readline of closed file",
+        true,
+        |rt, this, window| readline_window(rt, this, window, limit),
+    )
 }
 
 // A complete line already in the window needs neither a raw callback nor a refill.
@@ -1034,9 +1063,13 @@ fn next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let exact = vm.is_registered_exact(this, &BUFFERED_READER)
         || vm.is_registered_exact(this, &BUFFERED_RANDOM);
     let line = if exact {
-        locked(rt, this, "readline of closed file", true, |rt, this, window| {
-            readline_window(rt, this, window, -1)
-        })?
+        locked(
+            rt,
+            this,
+            "readline of closed file",
+            true,
+            |rt, this, window| readline_window(rt, this, window, -1),
+        )?
     } else {
         call_method(rt, this, "readline", &[])?
     };
@@ -1272,6 +1305,8 @@ fn write(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
                         Some(n) => {
                             written += n;
                             remaining -= n;
+                            // As above (CPython's `_io__Buffered_write_impl`).
+                            check_signals(rt)?;
                         }
                         None if remaining > window.len() => {
                             let capacity = window.len();
@@ -1594,6 +1629,14 @@ fn buffered_sizeof(rt: &mut Rt, this: Value) -> PyResult<Value> {
     int::from_i64(rt, 152 + buffer as i64)
 }
 
+/// `__getstate__`: buffered objects do not pickle (CPython's `_io__Buffered___getstate__`).
+fn buffered_getstate(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    Err(rt.raise(
+        Exc::TypeError,
+        format!("cannot pickle '{}' instances", rt.type_name(this)),
+    ))
+}
+
 fn pair_sizeof(rt: &mut Rt, _: Value) -> PyResult<Value> {
     int::from_i64(rt, 48)
 }
@@ -1784,12 +1827,12 @@ fn pair_isatty(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 macro_rules! buffered_methods {
-    ($new:ident, $($extra:expr),* $(,)?) => {
+    ($($extra:expr),* $(,)?) => {
         &[
-            MethodDef::new(NativeFn::Keywords($new)),
             MethodDef::method("__init__", io_keywords!(Buffered, initialize)),
             MethodDef::method("__repr__", io_noargs!(Buffered, buffered_repr)),
             MethodDef::method("__sizeof__", io_noargs!(Buffered, buffered_sizeof)),
+            MethodDef::method("__getstate__", io_noargs!(Buffered, buffered_getstate)),
             MethodDef::getter("raw", io_get!(Buffered, raw_get)),
             MethodDef::getter("closed", io_get!(Buffered, closed)),
             MethodDef::getter("name", io_get!(Buffered, name)),
@@ -1810,8 +1853,14 @@ macro_rules! buffered_methods {
     };
 }
 
+// Payload allocators: CPython's buffered classes inherit `object.__new__`
+// (`typeops::set_native_allocator`).
+static READER_ALLOCATOR: MethodDef = MethodDef::new(NativeFn::Keywords(reader_new));
+static WRITER_ALLOCATOR: MethodDef = MethodDef::new(NativeFn::Keywords(writer_new));
+static RANDOM_ALLOCATOR: MethodDef = MethodDef::new(NativeFn::Keywords(random_new));
+static PAIR_ALLOCATOR: MethodDef = MethodDef::new(NativeFn::Keywords(pair_new));
+
 static READER_METHODS: &[MethodDef] = buffered_methods!(
-    reader_new,
     MethodDef::method("readable", io_noargs!(Buffered, readable)),
     MethodDef::method("read", io_positional!(Buffered, 0, 1, read)),
     MethodDef::method("read1", io_positional!(Buffered, 0, 1, read1)),
@@ -1823,13 +1872,11 @@ static READER_METHODS: &[MethodDef] = buffered_methods!(
 );
 
 static WRITER_METHODS: &[MethodDef] = buffered_methods!(
-    writer_new,
     MethodDef::method("writable", io_noargs!(Buffered, writable)),
     MethodDef::method("write", io_onearg!(Buffered, write)),
 );
 
 static RANDOM_METHODS: &[MethodDef] = buffered_methods!(
-    random_new,
     MethodDef::method("readable", io_noargs!(Buffered, readable)),
     MethodDef::method("writable", io_noargs!(Buffered, writable)),
     MethodDef::method("read", io_positional!(Buffered, 0, 1, read)),
@@ -1843,7 +1890,6 @@ static RANDOM_METHODS: &[MethodDef] = buffered_methods!(
 );
 
 static PAIR_METHODS: &[MethodDef] = &[
-    MethodDef::new(NativeFn::Keywords(pair_new)),
     MethodDef::method("__init__", io_keywords!(Pair, pair_initialize)),
     MethodDef::method("__del__", io_noargs!(Pair, pair_finalize)),
     MethodDef::method("__sizeof__", io_noargs!(Pair, pair_sizeof)),
@@ -1898,11 +1944,31 @@ pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
         vm.register_type(&BUFFERED_WINDOW, window);
     }
     let base = ty(&mut vm.rt, &BUFFERED_IO_BASE);
-    for (key, name, methods) in [
-        (&BUFFERED_READER, "BufferedReader", READER_METHODS),
-        (&BUFFERED_WRITER, "BufferedWriter", WRITER_METHODS),
-        (&BUFFERED_RANDOM, "BufferedRandom", RANDOM_METHODS),
-        (&BUFFERED_RW_PAIR, "BufferedRWPair", PAIR_METHODS),
+    for (key, name, methods, allocator) in [
+        (
+            &BUFFERED_READER,
+            "BufferedReader",
+            READER_METHODS,
+            &READER_ALLOCATOR,
+        ),
+        (
+            &BUFFERED_WRITER,
+            "BufferedWriter",
+            WRITER_METHODS,
+            &WRITER_ALLOCATOR,
+        ),
+        (
+            &BUFFERED_RANDOM,
+            "BufferedRandom",
+            RANDOM_METHODS,
+            &RANDOM_ALLOCATOR,
+        ),
+        (
+            &BUFFERED_RW_PAIR,
+            "BufferedRWPair",
+            PAIR_METHODS,
+            &PAIR_ALLOCATOR,
+        ),
     ] {
         if vm.registered_type(key).is_some() {
             continue;
@@ -1922,6 +1988,7 @@ pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
         if core::ptr::eq(key, &BUFFERED_READER) || core::ptr::eq(key, &BUFFERED_RANDOM) {
             class.iternext_fast.set(Some(next_in_window));
         }
+        typeops::set_native_allocator(&mut vm.rt, class, allocator)?;
         vm.register_type(key, class);
     }
     Ok(())

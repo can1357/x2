@@ -15,7 +15,8 @@ pub(super) struct ToPy<'a> {
     pub(super) vm: &'a mut VmThread,
     pub(super) ast: &'a Ast,
     pub(super) feature_version: isize,
-    pub(super) optimize: u8,
+    /// `PyCF_OPTIMIZED_AST` at this optimization level; `None` for a plain AST.
+    pub(super) optimize: Option<u8>,
 }
 
 impl ToPy<'_> {
@@ -101,6 +102,14 @@ impl ToPy<'_> {
                 "Async comprehensions are only supported in Python 3.6 and greater",
             ));
         }
+        // `except A, B:` (PEP 758): a handler type that is a tuple without its own parentheses
+        // starts at its first element or ends at its last.
+        if name == "type" && (0..14).contains(&self.feature_version) && self.bare_tuple(value)? {
+            return Err(self.vm.rt.raise(
+                Exc::SyntaxError,
+                "except expressions without parentheses are only supported in Python 3.14 and greater",
+            ));
+        }
         if name == "default_value"
             && !value.is_none()
             && self.feature_version >= 0
@@ -112,6 +121,43 @@ impl ToPy<'_> {
             ));
         }
         self.set(this, name, value)
+    }
+
+    /// Whether `value` is a non-empty `Tuple` node sharing its start with its first element
+    /// or its end with its last: a tuple written without parentheses.
+    fn bare_tuple(&mut self, value: Value) -> PyResult<bool> {
+        if self.vm.rt.type_of(value) != node_type(self.vm, "Tuple") {
+            return Ok(false);
+        }
+        let rt = &mut self.vm.rt;
+        let key = intern::intern_static(rt, "elts")?;
+        let elts = attribute::getattr(rt, value, key)?;
+        let Some(elts) = Gc::<list::List>::downcast(elts) else {
+            return Ok(false);
+        };
+        let count = list::len(elts);
+        let (Some(first), Some(last)) = (
+            list::item_at(elts, 0),
+            count
+                .checked_sub(1)
+                .and_then(|end| list::item_at(elts, end)),
+        ) else {
+            return Ok(false);
+        };
+        let mut same = |a: Value, b: Value, names: [&'static str; 2]| -> PyResult<bool> {
+            for name in names {
+                let key = intern::intern_static(rt, name)?;
+                let left = attribute::getattr_opt(rt, a, key)?;
+                let right = attribute::getattr_opt(rt, b, key)?;
+                match (left, right) {
+                    (Some(left), Some(right)) if objects::compare::eq(rt, left, right)? => {}
+                    _ => return Ok(false),
+                }
+            }
+            Ok(true)
+        };
+        Ok(same(value, first, ["lineno", "col_offset"])?
+            || same(value, last, ["end_lineno", "end_col_offset"])?)
     }
 
     pub(super) fn none(&mut self, this: Value, name: &'static str) -> PyResult<()> {
@@ -148,7 +194,7 @@ impl ToPy<'_> {
         let ast = self.ast;
         let statements = &ast[body];
         let skip = usize::from(
-            self.optimize >= 2
+            matches!(self.optimize, Some(2..))
                 && statements.first().is_some_and(|&id| {
                     matches!(ast[id], Stmt::Expr { value } if matches!(ast[value],
                 Expr::Constant { value, .. } if matches!(ast.constant(value), Constant::Str(_))))
@@ -222,7 +268,7 @@ impl ToPy<'_> {
     /// is a `Constant`.
     fn pattern_value(&mut self, id: ExprId) -> PyResult<(Value, Option<Value>)> {
         let ast = self.ast;
-        if self.optimize == 0 {
+        if self.optimize.is_none() {
             return Ok((id.to_value(self)?, None));
         }
         let folded = match ast[id] {
@@ -241,7 +287,11 @@ impl ToPy<'_> {
                 objects::number::unary_op(&mut self.vm.rt, objects::number::UnaryOp::Neg, operand)?
             }
             Expr::BinOp { left, op, right } if matches!(op, Operator::Add | Operator::Sub) => {
-                let Expr::Constant { value: right_constant, .. } = ast[right] else {
+                let Expr::Constant {
+                    value: right_constant,
+                    ..
+                } = ast[right]
+                else {
                     return Ok((id.to_value(self)?, None));
                 };
                 let (left_node, left_value) = self.pattern_value(left)?;
@@ -439,22 +489,22 @@ impl FromPy<'_> {
         let column: u32 = self.field(object, class, "col_offset")?;
         let end_line: Option<u32> = self.field(object, class, "end_lineno")?;
         let end_column: Option<u32> = self.field(object, class, "end_col_offset")?;
-        let end_line = end_line.unwrap_or(line);
-        let end_column = end_column.unwrap_or(column);
-        if (line as i32) < 0
-            || (column as i32) < 0
-            || (end_line as i32) < 0
-            || (end_column as i32) < 0
-        {
-            return Err(self.vm.rt.raise(
-                Exc::ValueError,
-                "the frontend cannot represent negative AST source positions",
-            ));
-        }
+        // CPython's `VALIDATE_POSITIONS`, on the signed values.
+        let (line, column) = (line as i32, column as i32);
+        let end_line = end_line.map_or(line, |value| value as i32);
+        let end_column = end_column.map_or(column, |value| value as i32);
         if line > end_line {
             return Err(self.vm.rt.raise(
                 Exc::ValueError,
                 format!("AST node line range ({line}, {end_line}) is not valid"),
+            ));
+        }
+        if (line < 0 && end_line != line) || (column < 0 && column != end_column) {
+            return Err(self.vm.rt.raise(
+                Exc::ValueError,
+                format!(
+                    "AST node column range ({column}, {end_column}) for line range ({line}, {end_line}) is not valid"
+                ),
             ));
         }
         if line == end_line && column > end_column {
@@ -463,6 +513,16 @@ impl FromPy<'_> {
                 format!("line {line}, column {column}-{end_column} is not a valid range"),
             ));
         }
+        // CPython compiles the negative positions that pass (gh-130775: a negative column is
+        // no column, a negative line is kept); byte spans cannot hold them, so they become
+        // line or column 0.
+        let clamp = |value: i32| u32::try_from(value).unwrap_or(0);
+        let (line, column, end_line, end_column) = (
+            clamp(line),
+            clamp(column),
+            clamp(end_line),
+            clamp(end_column),
+        );
         let offset = |line: u32, col: u32| {
             self.starts
                 .get(line.saturating_sub(1) as usize)
@@ -800,6 +860,17 @@ impl FromValue for ConstId {
             return Ok(cx.ast.const_bytes(&bytes));
         }
         if cx.vm.rt.is_exact(object, BuiltinType::FrozenSet) {
+            // CPython's `validate_constant` names the first element of a type a constant
+            // cannot hold, at any depth.
+            if let Some(invalid) = invalid_constant_item(cx.vm, object) {
+                return Err(cx.vm.rt.raise(
+                    Exc::TypeError,
+                    format!(
+                        "got an invalid type in Constant: {}",
+                        cx.vm.rt.type_name(invalid)
+                    ),
+                ));
+            }
             return Err(cx.vm.rt.raise(
                 Exc::ValueError,
                 "the frontend cannot represent frozenset AST constants",
@@ -813,6 +884,39 @@ impl FromValue for ConstId {
             ),
         ))
     }
+}
+
+/// The first item, at any depth of the tuples and frozensets in `value`, whose type an AST
+/// constant cannot hold (CPython's `validate_constant`).
+fn invalid_constant_item(vm: &VmThread, value: Value) -> Option<Value> {
+    let rt = &vm.rt;
+    let scalar = value.is_none()
+        || value == Value::ELLIPSIS
+        || value.is_int()
+        || value.is_bigint()
+        || value.is_float()
+        || value == Value::TRUE
+        || value == Value::FALSE
+        || rt.is_exact(value, BuiltinType::Complex)
+        || rt.is_exact(value, BuiltinType::Str)
+        || rt.is_exact(value, BuiltinType::Bytes);
+    if scalar {
+        return None;
+    }
+    if let Some(items) = Gc::<tuple::Tuple>::exact(value) {
+        return (0..tuple::len(items))
+            .find_map(|i| invalid_constant_item(vm, tuple::item(items, i)));
+    }
+    if rt.is_exact(value, BuiltinType::FrozenSet) {
+        let mut cursor = 0;
+        while let Some((item, _)) = objects::set::next_entry(value, &mut cursor) {
+            if let Some(invalid) = invalid_constant_item(vm, item) {
+                return Some(invalid);
+            }
+        }
+        return None;
+    }
+    Some(value)
 }
 
 fn coordinate(vm: &mut VmThread, node: Value, name: &'static str) -> PyResult<Option<usize>> {

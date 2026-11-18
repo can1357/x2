@@ -7,7 +7,7 @@
 //! Everything is built as Rust text first, so the only values held across allocations are
 //! the ones kept in rooted scratch slots. [`dis_view`] serves the stdlib `dis` module.
 
-mod dis_view;
+pub(crate) mod dis_view;
 
 use std::fmt::{self, Write};
 
@@ -41,8 +41,6 @@ fn rooted<R>(
     unsafe { rt.th.unlink_roots(&raw mut range) };
     result
 }
-
-/// The text of a `str` value (`""` for anything else).
 
 /// Follows `__func__`, then `__code__` or a generator's `gi_code`/`cr_code`/`ag_code`, to a
 /// code object; `None` when `obj` leads to none.
@@ -571,7 +569,7 @@ fn cache_stats(rt: &mut Rt, _: Value) -> PyResult<Value> {
 /// `_x2.gc_stats()`: the collector's counters (the `--gc-stats` line's fields and more).
 fn gc_stats(rt: &mut Rt, _: Value) -> PyResult<Value> {
     let stats = *rt.heap().stats();
-    let fields: [(&'static str, u64); 14] = [
+    let fields: [(&'static str, u64); 16] = [
         ("collections", stats.collections),
         ("minor", stats.minor_collections),
         ("major", stats.major_collections),
@@ -583,7 +581,9 @@ fn gc_stats(rt: &mut Rt, _: Value) -> PyResult<Value> {
         ("bytes_collected", stats.bytes_collected),
         ("live_objects", stats.live_objects as u64),
         ("live_bytes", stats.live_bytes as u64),
+        ("committed_bytes", stats.committed_bytes as u64),
         ("peak_committed_bytes", stats.peak_committed_bytes as u64),
+        ("external_bytes", stats.external_bytes as u64),
         ("max_pause_us", stats.max_pause.as_micros() as u64),
         ("total_pause_us", stats.total_pause.as_micros() as u64),
     ];
@@ -599,6 +599,107 @@ fn gc_stats(rt: &mut Rt, _: Value) -> PyResult<Value> {
         put(rt, slots, "pause_histogram", |rt| {
             int_sequence(rt, &histogram, true)
         })
+    })
+}
+
+/// One type's row of [`heap_census`].
+#[derive(Default)]
+struct CensusRow {
+    /// Objects of the type.
+    count: i64,
+    /// Bytes of their heap slots.
+    bytes: i64,
+    /// Bytes of the heap buffers they own (list items, dict tables).
+    buffers: i64,
+}
+
+/// `_x2.heap_census()`: every allocated object counted by type, the code objects' own
+/// memory, and where the heap's memory lies.
+///
+/// Returns `(types, code, usage)`: `types` maps a type name to `(objects, slot bytes, buffer
+/// bytes)`; `code` gives the code objects' load blocks and cache arrays (outside the heap)
+/// and the parts of the blocks that are instruction words, constants and position runs;
+/// `usage` gives per size class `(slot bytes, arenas, used bytes)` and the large-object and
+/// bookkeeping figures of [`gc::HeapUsage`].
+fn heap_census(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let mut rows: std::collections::BTreeMap<String, CensusRow> = std::collections::BTreeMap::new();
+    let mut code_figures = [0_usize; 6];
+    {
+        let heap = rt.heap();
+        let rt = &*rt;
+        heap.visit_objects(|object| {
+            // SAFETY: allocated objects start with an initialised header.
+            if unsafe { object.as_ref() }.ty().is_null() {
+                // A buffer: counted with the object that owns it.
+                return;
+            }
+            // SAFETY: the visitor yields allocated objects and nothing runs Python meanwhile.
+            let value = unsafe { rt.box_object(object) };
+            let row = rows.entry(rt.type_name(value).to_string()).or_default();
+            row.count += 1;
+            row.bytes += heap.allocated_size(object).unwrap_or(0) as i64;
+            heap.visit_referents(object, |referent| {
+                // SAFETY: referents the heap reports are allocated objects.
+                if unsafe { referent.as_ref() }.ty().is_null() {
+                    row.buffers += heap.allocated_size(referent).unwrap_or(0) as i64;
+                }
+            });
+            if let Some(code) = Gc::<Code>::downcast(value) {
+                code_figures[0] += 1;
+                code_figures[1] += code.block_bytes();
+                code_figures[2] += code.sites_bytes();
+                code_figures[3] += 2 * code.canon().len() * size_of::<Ins>();
+                code_figures[4] += size_of_val(code.consts());
+                code_figures[5] += code.position_bytes();
+            }
+        });
+    }
+    let usage = rt.heap().usage();
+    rooted(rt, 4, |rt, slots| {
+        slots[0] = dict::new(rt)?;
+        for (name, row) in &rows {
+            slots[2] = string::from_str(rt, name)?;
+            slots[3] = int_sequence(rt, &[row.count, row.bytes, row.buffers], false)?;
+            let target = Gc::<dict::Dict>::exact(slots[0]).expect("a dict");
+            dict::setitem(rt, target, slots[2], slots[3])?;
+        }
+        slots[1] = new_dict(rt, |rt, inner| {
+            let names = [
+                "objects",
+                "block_bytes",
+                "sites_bytes",
+                "instruction_bytes",
+                "constant_bytes",
+                "position_bytes",
+            ];
+            for (name, figure) in names.into_iter().zip(code_figures) {
+                put(rt, inner, name, |rt| int_value(rt, figure))?;
+            }
+            Ok(())
+        })?;
+        slots[2] = new_dict(rt, |rt, inner| {
+            let classes: Vec<Vec<i64>> = (0..usage.class_arenas.len())
+                .map(|index| {
+                    vec![
+                        gc::SizeClass::from_index(index).bytes() as i64,
+                        usage.class_arenas[index] as i64,
+                        usage.class_used_bytes[index] as i64,
+                    ]
+                })
+                .collect();
+            put(rt, inner, "classes", |rt| rows_list(rt, &classes))?;
+            for (name, figure) in [
+                ("large_objects", usage.large_objects),
+                ("large_bytes", usage.large_bytes),
+                ("large_cached_bytes", usage.large_cached_bytes),
+                ("side_bytes", usage.side_bytes),
+                ("collector_bytes", usage.collector_bytes),
+            ] {
+                put(rt, inner, name, |rt| int_value(rt, figure))?;
+            }
+            Ok(())
+        })?;
+        tuple::from_slice(rt, &slots[..3])
     })
 }
 
@@ -666,6 +767,9 @@ static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("gc_stats", NativeFn::NoArgs(gc_stats)).with_doc(
         "gc_stats($module, /)\n--\n\nReturn the garbage collector's counters.",
+    ),
+    MethodDef::method("heap_census", NativeFn::NoArgs(heap_census)).with_doc(
+        "heap_census($module, /)\n--\n\nReturn (types, code, usage): objects and bytes by type, the code objects'\nown memory, and the heap's arenas by size class.",
     ),
     MethodDef::method("code_cache_stats", NativeFn::NoArgs(code_cache_stats)).with_doc(
         "code_cache_stats($module, /)\n--\n\nReturn {'hits', 'misses', 'writes'}: modules loaded from x2's code cache,\ncompiled because no valid entry existed, and entries written.",

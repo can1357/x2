@@ -30,7 +30,9 @@ struct Text {
     lock: NativeMutex,
     chunk_size: Cell<usize>,
     bytes_per_char: Cell<f64>,
-    decoded: RefCell<Vec<u32>>,
+    /// The text the decoder returned for the latest chunk (a `str`, or `None` before the
+    /// first), of which the first `used` code points have been consumed.
+    decoded: Cell<Value>,
     used: Cell<usize>,
     pending: RefCell<Vec<u8>>,
     snapshot: RefCell<Vec<u8>>,
@@ -51,14 +53,13 @@ unsafe impl native::NativeObject for Text {
             self.errors.get(),
             self.newline.get(),
             self.snapshot_flags.get(),
+            self.decoded.get(),
         ] {
             tracer.value(value);
         }
     }
     fn external_bytes(&self) -> usize {
-        self.decoded.borrow().capacity() * size_of::<u32>()
-            + self.pending.borrow().capacity()
-            + self.snapshot.borrow().capacity()
+        self.pending.borrow().capacity() + self.snapshot.borrow().capacity()
     }
 }
 
@@ -159,7 +160,7 @@ fn new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
             lock: NativeMutex::new(),
             chunk_size: Cell::new(8192),
             bytes_per_char: Cell::new(0.0),
-            decoded: RefCell::new(Vec::new()),
+            decoded: Cell::new(Value::NONE),
             used: Cell::new(0),
             pending: RefCell::new(Vec::new()),
             snapshot: RefCell::new(Vec::new()),
@@ -236,7 +237,9 @@ fn setup_codecs(
     };
     state(&this).decoder.set(decoder);
     state(&this).encoder.set(encoder);
-    state(&this).native_utf8.set(codec::native_utf8(rt, encoder));
+    state(&this)
+        .native_utf8
+        .set(codec::native_utf8(rt, encoder));
     let replacement: &'static [u8] = match Gc::<string::Str>::downcast(newline)
         .as_ref()
         .and_then(string::narrow_units)
@@ -340,13 +343,139 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
 
 fn clear_read(this: Value) {
     let stream = state(&this);
-    stream.decoded.borrow_mut().clear();
+    stream.decoded.set(Value::NONE);
     stream.used.set(0);
     stream.snapshot.borrow_mut().clear();
     stream.snapshot_valid.set(false);
     stream.eof.set(false);
     stream.has_read.set(false);
     stream.bytes_per_char.set(0.0);
+}
+
+/// The text the decoder returned for the latest chunk, if any.
+fn decoded(this: Value) -> Option<Gc<string::Str>> {
+    Gc::<string::Str>::downcast(state(&this).decoded.get())
+}
+
+/// Code points in the latest decoded chunk.
+fn decoded_len(this: Value) -> usize {
+    decoded(this).map_or(0, string::len)
+}
+
+/// Text gathered by `read` and `readline`: up to two pieces as a string (a result within one
+/// chunk is a single substring, one that crosses a chunk boundary one concatenation), later
+/// pieces as code points, so a result spanning many chunks still costs one copy of each.
+enum Gathered {
+    Empty,
+    One(Value),
+    Two(Value),
+    Many(Vec<u32>),
+}
+
+impl Gathered {
+    /// Appends code points `start..end` of `text`.
+    fn push(
+        &mut self,
+        rt: &mut Rt,
+        text: Gc<string::Str>,
+        start: usize,
+        end: usize,
+    ) -> PyResult<()> {
+        if start == end {
+            return Ok(());
+        }
+        match self {
+            Self::Empty => *self = Self::One(string::substring(rt, text, start, end)?),
+            Self::One(first) => {
+                let first = Gc::<string::Str>::downcast(*first).expect("gathered text");
+                let piece = string::substring(rt, text, start, end)?;
+                let piece = Gc::<string::Str>::downcast(piece).expect("substring");
+                *self = Self::Two(string::concat(rt, first, piece)?);
+            }
+            Self::Two(first) => {
+                let first = Gc::<string::Str>::downcast(*first).expect("gathered text");
+                let mut points = Vec::with_capacity(string::len(first) + end - start);
+                push_range(&mut points, first, 0, string::len(first));
+                push_range(&mut points, text, start, end);
+                *self = Self::Many(points);
+            }
+            Self::Many(points) => push_range(points, text, start, end),
+        }
+        Ok(())
+    }
+
+    fn finish(self, rt: &mut Rt) -> PyResult<Value> {
+        match self {
+            Self::Empty => Ok(rt.consts.empty_str),
+            Self::One(text) | Self::Two(text) => Ok(text),
+            Self::Many(points) => string::from_code_points(rt, &points),
+        }
+    }
+}
+
+/// Appends code points `start..end` of `text` to `points`.
+fn push_range(points: &mut Vec<u32>, text: Gc<string::Str>, start: usize, end: usize) {
+    match string::narrow_units(&text) {
+        Some(units) => points.extend(units[start..end].iter().map(|&unit| u32::from(unit))),
+        None => points.extend((start..end).map(|index| string::code_point_at(text, index))),
+    }
+}
+
+/// Offset of the first byte of `units` equal to `a` or `b`: words of eight bytes without
+/// either are skipped whole (a zero-byte test on the word xor each target).
+fn find_either_unit(units: &[u8], a: u8, b: u8) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let has_zero = |word: u64| word.wrapping_sub(ONES) & !word & HIGHS != 0;
+    let (spread_a, spread_b) = (ONES * u64::from(a), ONES * u64::from(b));
+    let (words, _) = units.as_chunks::<8>();
+    let skipped = words
+        .iter()
+        .position(|word| {
+            let word = u64::from_ne_bytes(*word);
+            has_zero(word ^ spread_a) || has_zero(word ^ spread_b)
+        })
+        .unwrap_or(words.len())
+        * 8;
+    units[skipped..]
+        .iter()
+        .position(|&unit| unit == a || unit == b)
+        .map(|offset| skipped + offset)
+}
+
+/// Offset from `start` of the first code point in `start..end` of `text` equal to `a` or `b`.
+fn find_either(text: Gc<string::Str>, start: usize, end: usize, a: u32, b: u32) -> Option<usize> {
+    match string::narrow_units(&text) {
+        // A target above U+00FF never occurs in Latin-1 units: search for the other twice.
+        Some(units) => match (u8::try_from(a).ok(), u8::try_from(b).ok()) {
+            (Some(a), Some(b)) => find_either_unit(&units[start..end], a, b),
+            (Some(only), None) | (None, Some(only)) => {
+                find_either_unit(&units[start..end], only, only)
+            }
+            (None, None) => None,
+        },
+        None => (start..end).position(|index| {
+            let cp = string::code_point_at(text, index);
+            cp == a || cp == b
+        }),
+    }
+}
+
+/// Offset from `start` of the first complete `newline` (`"\n"`, `"\r"` or `"\r\n"`) in
+/// `start..end` of `text`.
+fn find_newline(text: Gc<string::Str>, start: usize, end: usize, newline: &[u32]) -> Option<usize> {
+    let (&first, rest) = newline.split_first()?;
+    let mut from = start;
+    while let Some(at) = find_either(text, from, end, first, first) {
+        let index = from + at;
+        if rest.iter().enumerate().all(|(offset, &cp)| {
+            index + 1 + offset < end && string::code_point_at(text, index + 1 + offset) == cp
+        }) {
+            return Some(index - start);
+        }
+        from = index + 1;
+    }
+    None
 }
 
 fn decoder_state(rt: &mut Rt, decoder: Value) -> PyResult<(Vec<u8>, Value)> {
@@ -390,7 +519,9 @@ fn read_chunk(rt: &mut Rt, this: Value, size_hint: usize) -> PyResult<bool> {
             ),
         ));
     }
-    let data = match buffer::to_vec(rt, result) {
+    // A native bytes-like chunk is copied only for the position snapshot.
+    let native_len = bytes::len(result).filter(|_| !snapshot);
+    let data = match native_len.map_or_else(|| buffer::to_vec(rt, result), |_| Ok(Vec::new())) {
         Ok(data) => data,
         Err(_) if rt.catch(Exc::TypeError) => {
             return Err(rt.raise(
@@ -403,7 +534,8 @@ fn read_chunk(rt: &mut Rt, this: Value, size_hint: usize) -> PyResult<bool> {
         }
         Err(error) => return Err(error),
     };
-    let eof = data.is_empty();
+    let data_len = native_len.unwrap_or(data.len());
+    let eof = data_len == 0;
     let result = call_method(rt, decoder, "decode", &[result, Value::from_bool(eof)])?;
     let Some(result) = Gc::<string::Str>::downcast(result) else {
         return Err(rt.raise(
@@ -414,13 +546,14 @@ fn read_chunk(rt: &mut Rt, this: Value, size_hint: usize) -> PyResult<bool> {
             ),
         ));
     };
-    *state(&this).decoded.borrow_mut() = string::code_points(result).collect();
+    state(&this).decoded.set(result.value(rt));
+    barrier(rt, this);
     state(&this).used.set(0);
     let length = string::len(result);
     state(&this).bytes_per_char.set(if length == 0 {
         0.0
     } else {
-        data.len() as f64 / length as f64
+        data_len as f64 / length as f64
     });
     state(&this).eof.set(eof && length == 0);
     state(&this).has_read.set(true);
@@ -432,7 +565,7 @@ fn read_chunk(rt: &mut Rt, this: Value, size_hint: usize) -> PyResult<bool> {
         barrier(rt, this);
     }
     super::super::sync_payload::<Text>(rt, this)?;
-    Ok(!eof || !state(&this).decoded.borrow().is_empty())
+    Ok(!eof || length != 0)
 }
 
 fn flush_pending(rt: &mut Rt, this: Value) -> PyResult<()> {
@@ -472,10 +605,12 @@ fn read_impl(rt: &mut Rt, this: Value, limit: isize) -> PyResult<Value> {
     if limit == 0 {
         return Ok(rt.consts.empty_str);
     }
-    let mut output = Vec::new();
     if limit < 0 {
         let used = state(&this).used.get();
-        output.extend_from_slice(&state(&this).decoded.borrow()[used..]);
+        let rest = match decoded(this) {
+            Some(text) => string::substring(rt, text, used, string::len(text))?,
+            None => rt.consts.empty_str,
+        };
         let buffer = state(&this).buffer.get();
         let decoder = state(&this).decoder.get();
         let data = call_method(rt, buffer, "read", &[])?;
@@ -492,28 +627,33 @@ fn read_impl(rt: &mut Rt, this: Value, limit: isize) -> PyResult<Value> {
                 ),
             ));
         };
-        output.extend(string::code_points(data));
         if state(&this).snapshot_valid.get() {
             clear_read(this);
         } else {
-            state(&this).used.set(state(&this).decoded.borrow().len());
+            state(&this).used.set(decoded_len(this));
         }
-        return string::from_code_points(rt, &output);
+        let rest = Gc::<string::Str>::downcast(rest).expect("decoded text");
+        return string::concat(rt, rest, data);
     }
-    while output.len() < limit as usize {
+    let limit = limit as usize;
+    let mut output = Gathered::Empty;
+    let mut gathered = 0;
+    while gathered < limit {
         let used = state(&this).used.get();
-        let available = state(&this).decoded.borrow().len() - used;
-        let take = available.min(limit as usize - output.len());
-        output.extend_from_slice(&state(&this).decoded.borrow()[used..used + take]);
-        state(&this).used.set(used + take);
-        if output.len() == limit as usize || state(&this).eof.get() {
+        if let Some(text) = decoded(this) {
+            let take = (string::len(text) - used).min(limit - gathered);
+            output.push(rt, text, used, used + take)?;
+            gathered += take;
+            state(&this).used.set(used + take);
+        }
+        if gathered == limit || state(&this).eof.get() {
             break;
         }
-        if !read_chunk(rt, this, limit as usize - output.len())? {
+        if !read_chunk(rt, this, limit - gathered)? {
             break;
         }
     }
-    string::from_code_points(rt, &output)
+    output.finish(rt)
 }
 
 fn read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
@@ -527,60 +667,70 @@ fn readline_impl(rt: &mut Rt, this: Value, limit: isize) -> PyResult<Value> {
     let universal = universal(this);
     let newline: Vec<u32> =
         Gc::<string::Str>::downcast(newline).map_or_default(|s| string::code_points(s).collect());
-    let mut output = Vec::new();
+    let mut output = Gathered::Empty;
+    let mut gathered = 0;
+    let mut last = None;
     state(&this).eof.set(false);
-    if limit == 0 && state(&this).used.get() == state(&this).decoded.borrow().len() {
+    if limit == 0 && state(&this).used.get() == decoded_len(this) {
         read_chunk(rt, this, 0)?;
     }
-    while limit < 0 || output.len() < limit as usize {
+    while limit < 0 || gathered < limit as usize {
         let used = state(&this).used.get();
-        if used == state(&this).decoded.borrow().len() {
+        let Some(text) = decoded(this).filter(|&text| used < string::len(text)) else {
             if state(&this).eof.get() || !read_chunk(rt, this, 0)? {
                 break;
             }
             continue;
-        }
-        let decoded = state(&this).decoded.borrow();
-        let remaining = if limit < 0 {
-            decoded.len() - used
-        } else {
-            (limit as usize - output.len()).min(decoded.len() - used)
         };
-        let chunk = &decoded[used..used + remaining];
-        if universal && output.last() == Some(&13) {
-            if chunk[0] == 10 {
-                output.push(10);
+        let length = string::len(text);
+        let remaining = if limit < 0 {
+            length - used
+        } else {
+            (limit as usize - gathered).min(length - used)
+        };
+        let end = used + remaining;
+        let first = string::code_point_at(text, used);
+        if universal && last == Some(13) {
+            if first == 10 {
+                output.push(rt, text, used, used + 1)?;
                 state(&this).used.set(used + 1);
             }
             break;
         }
-        if !universal && newline == [13, 10] && output.last() == Some(&13) && chunk[0] == 10 {
-            output.push(10);
+        if !universal && newline == [13, 10] && last == Some(13) && first == 10 {
+            output.push(rt, text, used, used + 1)?;
             state(&this).used.set(used + 1);
             break;
         }
         let (take, done) = if universal {
-            let line = xutf::lines::<xutf::Utf32>(chunk, xutf::LineEnds::Universal)
-                .next()
-                .expect("nonempty chunk");
-            let take = line.with_end().len();
-            let end = line.end();
-            // A CR at the end of a decoded chunk may be followed by LF in
-            // the next chunk; defer the decision until that chunk is read.
-            let pending_cr = end == [13] && used + take == decoded.len() && !state(&this).eof.get();
-            (take, !end.is_empty() && !pending_cr)
-        } else if let Some(at) = xutf::find::<xutf::Utf32>(chunk, &newline) {
+            match find_either(text, used, end, 10, 13) {
+                Some(at) if string::code_point_at(text, used + at) == 13 => {
+                    if used + at + 1 < end && string::code_point_at(text, used + at + 1) == 10 {
+                        (at + 2, true)
+                    } else {
+                        // A CR at the end of a decoded chunk may be followed by LF in
+                        // the next chunk; defer the decision until that chunk is read.
+                        let pending_cr = used + at + 1 == length && !state(&this).eof.get();
+                        (at + 1, !pending_cr)
+                    }
+                }
+                Some(at) => (at + 1, true),
+                None => (remaining, false),
+            }
+        } else if let Some(at) = find_newline(text, used, end, &newline) {
             (at + newline.len(), true)
         } else {
-            (chunk.len(), false)
+            (remaining, false)
         };
-        output.extend_from_slice(&chunk[..take]);
+        output.push(rt, text, used, used + take)?;
+        gathered += take;
+        last = Some(string::code_point_at(text, used + take - 1));
         state(&this).used.set(used + take);
         if done {
             break;
         }
     }
-    string::from_code_points(rt, &output)
+    output.finish(rt)
 }
 
 fn readline(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
@@ -616,6 +766,10 @@ fn next(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 /// Append encoded scalars directly. A surrogate sends the original string through
 /// the encoder, so the configured error handler sees the full translated input.
+#[expect(
+    clippy::naive_bytecount,
+    reason = "no `bytecount` dependency; the iterator count vectorises"
+)]
 fn append_utf8(
     rt: &mut Rt,
     stream: &Text,
@@ -649,6 +803,17 @@ fn append_utf8(
         }
         return Ok(true);
     }
+    if newline == b"\n" {
+        let mut pending = stream.pending.borrow_mut();
+        return match string::utf8_into(input, &mut pending) {
+            Some(Ok(())) => Ok(true),
+            Some(Err(_)) => {
+                drop(pending);
+                Err(memory_error(rt))
+            }
+            None => Ok(false),
+        };
+    }
     let mut length = 0usize;
     for cp in string::code_points(input) {
         let Some(ch) = char::from_u32(cp) else {
@@ -680,7 +845,7 @@ fn append_utf8(
 
 /// Direct dispatch for print. Exact native wrappers have an immutable class
 /// and no inline attributes: a shadowing write requires an instance dictionary.
-pub(crate) fn exact_write(rt: &mut Rt, this: Value, input: Value) -> Option<PyResult<Value>> {
+pub fn exact_write(rt: &mut Rt, this: Value, input: Value) -> Option<PyResult<Value>> {
     if !exact_sink(rt, this) {
         return None;
     }
@@ -703,7 +868,7 @@ fn exact_sink(rt: &mut Rt, this: Value) -> bool {
 
 /// Writes two ASCII strings to a native buffered UTF-8 sink without a callback or flush.
 /// Declines before appending either string if the separate writes could flush or run Python.
-pub(crate) fn exact_write_pair(
+pub fn exact_write_pair(
     rt: &mut Rt,
     this: Value,
     text: Gc<string::Str>,
@@ -770,21 +935,20 @@ fn write(rt: &mut Rt, this: Value, input: Value) -> PyResult<Value> {
         let replacement = stream.write_newline.get();
         let capacity = stream.pending.borrow().capacity();
         if !stream.native_utf8.get() || !append_utf8(rt, stream, input_str, replacement)? {
-            let translated = if replacement != b"\n"
-                && string::code_points(input_str).any(|cp| cp == 10)
-            {
-                let mut output = Vec::with_capacity(length);
-                for cp in string::code_points(input_str) {
-                    if cp == 10 {
-                        output.extend(replacement.iter().copied().map(u32::from));
-                    } else {
-                        output.push(cp);
+            let translated =
+                if replacement != b"\n" && string::code_points(input_str).any(|cp| cp == 10) {
+                    let mut output = Vec::with_capacity(length);
+                    for cp in string::code_points(input_str) {
+                        if cp == 10 {
+                            output.extend(replacement.iter().copied().map(u32::from));
+                        } else {
+                            output.push(cp);
+                        }
                     }
-                }
-                string::from_code_points(rt, &output)?
-            } else {
-                input
-            };
+                    string::from_code_points(rt, &output)?
+                } else {
+                    input
+                };
             let encoded = call_method(rt, stream.encoder.get(), "encode", &[translated])?;
             let Some(encoded_bytes) = Gc::<bytes::Bytes>::downcast(encoded) else {
                 return Err(rt.raise(
@@ -1111,8 +1275,10 @@ fn representation(rt: &mut Rt, this: Value) -> PyResult<Value> {
     })
 }
 
+/// `TextIOWrapper`'s payload allocator: CPython's class inherits `object.__new__`.
+pub(super) static ALLOCATOR: MethodDef = MethodDef::new(NativeFn::Keywords(new));
+
 pub(super) static METHODS: &[MethodDef] = &[
-    MethodDef::new(NativeFn::Keywords(new)),
     MethodDef::method("__init__", io_keywords!(Text, init)),
     MethodDef::method("__repr__", io_noargs!(Text, representation)),
     MethodDef::method("__next__", io_noargs!(Text, next)),

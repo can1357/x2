@@ -24,9 +24,22 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(x2_zstd)");
     println!("cargo:rustc-check-cfg=cfg(x2_ndbm_bdb)");
     println!("cargo:rustc-check-cfg=cfg(x2_uuid)");
+    for cfg in [
+        "x2_dlopen_z",
+        "x2_dlopen_bz2",
+        "x2_dlopen_lzma",
+        "x2_dlopen_zstd",
+    ] {
+        println!("cargo:rustc-check-cfg=cfg({cfg})");
+    }
+    // The compression libraries are opened by their modules on first use on Linux
+    // (`stdlib/system_library.rs`); `#[link]` links them where this finds none.
     for (stem, cfg, variable) in [
         ("db", "x2_ndbm_bdb", "X2_NDBM_LIBRARY"),
         ("uuid", "x2_uuid", "X2_UUID_LIBRARY"),
+        ("z", "x2_dlopen_z", "X2_LIBZ_LIBRARY"),
+        ("bz2", "x2_dlopen_bz2", "X2_LIBBZ2_LIBRARY"),
+        ("lzma", "x2_dlopen_lzma", "X2_LIBLZMA_LIBRARY"),
     ] {
         if let Some(name) = find_linux_library(stem).and_then(|path| runtime_name(&path)) {
             println!("cargo:rustc-env={variable}={name}");
@@ -36,8 +49,16 @@ fn main() {
     println!("cargo:rerun-if-env-changed=X2_ZSTD_LIB_DIR");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     if let Some((directory, kind)) = find_zstd() {
-        println!("cargo:rustc-link-search=native={}", directory.display());
-        println!("cargo:rustc-link-lib={kind}=zstd");
+        let linux = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux");
+        if let Some(name) =
+            runtime_name(&directory.join("libzstd.so")).filter(|_| linux && kind == "dylib")
+        {
+            println!("cargo:rustc-env=X2_LIBZSTD_LIBRARY={name}");
+            println!("cargo:rustc-cfg=x2_dlopen_zstd");
+        } else {
+            println!("cargo:rustc-link-search=native={}", directory.display());
+            println!("cargo:rustc-link-lib={kind}=zstd");
+        }
         println!("cargo:rustc-cfg=x2_zstd");
     }
 }

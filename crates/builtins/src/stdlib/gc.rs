@@ -416,7 +416,10 @@ fn tracked(rt: &Rt, value: Value) -> bool {
         // `Py_TPFLAGS_HEAPTYPE` (`PyType_FromSpec`; x2 non-heap types, ADR 0072).
         Some(BuiltinType::Type) => Gc::<Type>::downcast(value).is_some_and(|ty| {
             ty.has_flags(TypeFlags::HEAP_TYPE)
-                || ty.c_flags.get().is_some_and(|bits| bits & PY_TPFLAGS_HEAPTYPE != 0)
+                || ty
+                    .c_flags
+                    .get()
+                    .is_some_and(|bits| bits & PY_TPFLAGS_HEAPTYPE != 0)
         }),
         Some(BuiltinType::Tuple) => {
             Gc::<tuple::Tuple>::downcast(value).is_some_and(|tuple| tuple::len(tuple) != 0)

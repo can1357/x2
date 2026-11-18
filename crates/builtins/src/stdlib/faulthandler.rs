@@ -484,7 +484,8 @@ fn is_extension(rt: &Rt, value: Value) -> bool {
         return false;
     };
     let namespace = pymodule::namespace(module);
-    let get = |name| Gc::<Str>::downcast(rt.name(name)).and_then(|key| dict::get_str(namespace, key));
+    let get =
+        |name| Gc::<Str>::downcast(rt.name(name)).and_then(|key| dict::get_str(namespace, key));
     if get(Name::Spec).is_none_or(|spec| spec.is_none()) {
         return false;
     }
@@ -560,11 +561,17 @@ unsafe fn dump_extension_modules(fd: c_int, vm: *const VmThread) {
         let Some(name) = Gc::<Str>::downcast(key) else {
             continue;
         };
-        if !is_extension(&vm.rt, value) || stdlib.is_some_and(|names| is_stdlib_name(names, name))
-        {
+        if !is_extension(&vm.rt, value) || stdlib.is_some_and(|names| is_stdlib_name(names, name)) {
             continue;
         }
-        put(fd, if count == 0 { &b"\nExtension modules: "[..] } else { b", " });
+        put(
+            fd,
+            if count == 0 {
+                &b"\nExtension modules: "[..]
+            } else {
+                b", "
+            },
+        );
         put_text(fd, key);
         count += 1;
     }

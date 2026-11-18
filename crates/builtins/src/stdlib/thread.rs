@@ -82,7 +82,7 @@ unsafe extern "C" {
 }
 
 /// The interpreter state around a native function's runtime.
-fn vm_of(rt: &mut Rt) -> &mut VmThread {
+const fn vm_of(rt: &mut Rt) -> &mut VmThread {
     // SAFETY: all native functions in this crate run in a VmThread.
     unsafe { VmThread::from_rt(rt) }
 }
@@ -115,7 +115,8 @@ fn count(rt: &Rt, this: Value) -> i64 {
     int::to_i64(field(rt, this, COUNT)).expect("native lock count")
 }
 
-fn ident() -> i64 {
+/// `PyThread_get_thread_ident`: the calling thread's `threading.get_ident()`.
+pub(crate) fn ident() -> i64 {
     // SAFETY: pthread_self is valid on every host thread.
     unsafe { pthread_self() as i64 }
 }
@@ -389,7 +390,12 @@ fn lock_enter(rt: &mut Rt, this: Value) -> Option<PyResult<Value>> {
     }
 }
 
-fn trace_lock_exit(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+fn trace_lock_exit(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
     (args.len() == 3 && names.is_none()).then(|| release(rt, this))
 }
 
@@ -652,8 +658,8 @@ fn clear_thread_locals(vm: &mut VmThread) {
             else {
                 continue;
             };
-            let dicts = Gc::<dict::Dict>::downcast(field(&vm.rt, local, LOCAL_DICTS))
-                .expect("local dicts");
+            let dicts =
+                Gc::<dict::Dict>::downcast(field(&vm.rt, local, LOCAL_DICTS)).expect("local dicts");
             if let Some(found) = dict::lookup(&mut vm.rt, dicts, owner)? {
                 if field(&vm.rt, local, LOCAL_DICT) == found {
                     set(&vm.rt, local, LOCAL_DICT, Value::NONE);
@@ -698,7 +704,11 @@ fn thread_count(rt: &mut Rt, _: Value) -> PyResult<Value> {
 /// Adds `delta` to the count of running `_thread` threads.
 fn add_running(vm: &mut VmThread, delta: i64) {
     let current = vm.state(&RUNNING);
-    let current = if current.is_int() { current.as_int() } else { 0 };
+    let current = if current.is_int() {
+        current.as_int()
+    } else {
+        0
+    };
     let next = Value::int(current + delta).unwrap_or(Value::int(0).expect("zero"));
     vm.set_state(&RUNNING, next);
 }
@@ -896,12 +906,11 @@ fn thread_main(vm: &mut VmThread, boot: [Value; 4]) {
             vm.rt.clear_exception();
         } else {
             let exception = vm.rt.take_exception();
-            let description = match repr::repr(&mut vm.rt, function) {
-                Ok(text) => Gc::<string::Str>::downcast(text).map(|text| text.to_string()),
-                Err(_) => {
-                    vm.rt.clear_exception();
-                    None
-                }
+            let description = if let Ok(text) = repr::repr(&mut vm.rt, function) {
+                Gc::<string::Str>::downcast(text).map(|text| text.to_string())
+            } else {
+                vm.rt.clear_exception();
+                None
             };
             let _raised = vm.rt.raise_value(exception);
             match description {
@@ -912,6 +921,16 @@ fn thread_main(vm: &mut VmThread, boot: [Value; 4]) {
                 ),
                 None => vm::traceback::write_unraisable(vm, Value::NONE),
             }
+        }
+    }
+    // CPython's `PyThreadState_Clear` drops the thread's context before the handle is done,
+    // finalizing at once what only that context held (gh-159041); a young collection finds
+    // what the thread made. The handle stays rooted by the handle lists until below; the
+    // finished call's native frames, below this one, are not scanned.
+    if crate::stdlib::contextvars::clear_thread_context(vm) {
+        let floor = gc::NativeFloor::capture();
+        if vm.finalize_dropped_young(floor.address()).is_err() {
+            vm.rt.clear_exception();
         }
     }
     add_running(vm, -1);
@@ -935,7 +954,9 @@ fn handle_list(vm: &mut VmThread, key: &'static StateKey) -> PyResult<Gc<list::L
 }
 
 /// The child side of `fork()` for threads (CPython's `PyOS_AfterFork_Child` with
-/// `_PyThread_AfterFork`): the forking thread becomes the main thread
+/// `_PyThread_AfterFork`).
+///
+/// The forking thread becomes the main thread
 /// ([`VmThread::after_fork_child`]) and every other thread's handle is done, so joining a
 /// thread that does not exist in the child returns at once. Runs first in the child.
 pub fn after_fork_child(vm: &mut VmThread) {
@@ -1326,8 +1347,14 @@ static METHODS: &[MethodDef] = &[
         NativeFn::NoArgs(get_main_thread_ident),
     ),
     MethodDef::method("_count", NativeFn::NoArgs(thread_count)),
-    MethodDef::method("daemon_threads_allowed", NativeFn::NoArgs(daemon_threads_allowed)),
-    MethodDef::method("_is_main_interpreter", NativeFn::NoArgs(is_main_interpreter)),
+    MethodDef::method(
+        "daemon_threads_allowed",
+        NativeFn::NoArgs(daemon_threads_allowed),
+    ),
+    MethodDef::method(
+        "_is_main_interpreter",
+        NativeFn::NoArgs(is_main_interpreter),
+    ),
     MethodDef::method("_shutdown", NativeFn::NoArgs(shutdown)),
     MethodDef::method(
         "stack_size",
@@ -1403,7 +1430,13 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     )?;
     crate::module::add(vm, module, "__doc__", doc)?;
     for (key, name, fields, methods, flags) in [
-        (&LOCK_TYPE, "lock", 3, LOCK_METHODS, TypeFlags::SUPPORTS_WEAKREF),
+        (
+            &LOCK_TYPE,
+            "lock",
+            3,
+            LOCK_METHODS,
+            TypeFlags::SUPPORTS_WEAKREF,
+        ),
         (
             &RLOCK_TYPE,
             "RLock",

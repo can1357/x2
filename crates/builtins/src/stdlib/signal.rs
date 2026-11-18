@@ -6,6 +6,7 @@
 //! inspect signals but cannot replace handlers, matching main-interpreter restrictions.
 
 mod bridge;
+mod fault;
 #[cfg(target_os = "linux")]
 mod linux;
 
@@ -247,6 +248,14 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         return Ok(());
     }
     vm.at_exit(finalize);
+    // A sent SIGSEGV/SIGBUS takes the default action, as without Rust's handler: the
+    // disposition Python code sees is `SIG_DFL`.
+    fault::install();
+    for number in [libc::SIGSEGV, libc::SIGBUS] {
+        if field(vm, number as usize).is_none() {
+            store(vm, number as usize, Value::int(0).expect("zero"));
+        }
+    }
     let result = (|| {
         if field(vm, libc::SIGINT as usize) == Value::int(0).expect("zero") {
             set_action(
@@ -295,7 +304,7 @@ fn finalize(vm: &mut VmThread) {
 }
 
 /// `SIG_DFL` and `SIG_IGN` are exact immediate ints, unlike the lazy SIGINT handler marker.
-fn is_default_or_ignore(handler: Value) -> bool {
+const fn is_default_or_ignore(handler: Value) -> bool {
     handler.is_int() && matches!(handler.as_int(), 0 | 1)
 }
 
@@ -664,8 +673,16 @@ fn prepare_timer(vm: &mut VmThread, which: i32) -> PyResult<()> {
         return Err(error(&mut vm.rt, errno(), None));
     }
     let first = int::from_i64(&mut vm.rt, timer.it_value.tv_sec)?;
+    #[cfg_attr(
+        target_os = "linux",
+        expect(clippy::useless_conversion, reason = "`suseconds_t` is `i32` on macOS")
+    )]
     let second = int::from_i64(&mut vm.rt, i64::from(timer.it_value.tv_usec))?;
     let third = int::from_i64(&mut vm.rt, timer.it_interval.tv_sec)?;
+    #[cfg_attr(
+        target_os = "linux",
+        expect(clippy::useless_conversion, reason = "`suseconds_t` is `i32` on macOS")
+    )]
     let fourth = int::from_i64(&mut vm.rt, i64::from(timer.it_interval.tv_usec))?;
     let saved = tuple::from_slice(&mut vm.rt, &[first, second, third, fourth])?;
     store(vm, SAVED_TIMERS + which as usize, saved);

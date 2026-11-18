@@ -86,6 +86,9 @@ pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
             },
             &[base],
         )?;
+        if core::ptr::eq(key, &IO_BASE) {
+            typeops::set_native_allocator(&mut vm.rt, class, &BASE_ALLOCATOR)?;
+        }
         vm.register_type(key, class);
     }
     Ok(())
@@ -374,8 +377,10 @@ fn readlines(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     while let Some(line) = container::next(rt, iterator)? {
         list::append(rt, values, line)?;
         if hint > 0 {
+            // CPython's `IOBase.readlines` stops once the total exceeds the hint (`BytesIO`
+            // stops when it reaches it).
             total = total.saturating_add(container::len(rt, line)?);
-            if total >= hint as usize {
+            if total > hint as usize {
                 break;
             }
         }
@@ -409,7 +414,11 @@ fn raw_read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             format!("readinto returned {read} outside buffer size {count}"),
         ));
     }
-    bytes::array_prefix(rt, buffer, read as usize)
+    // CPython resizes the buffer to what was read (a `BufferError` while `readinto` kept an
+    // export of it, gh-60107), then takes its bytes.
+    let filled = Value::int(read).expect("read size within the buffer size");
+    call_method(rt, buffer, "resize", &[filled])?;
+    call_method(rt, buffer, "take_bytes", &[])
 }
 
 fn raw_readall(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -528,9 +537,11 @@ const fn none_attribute(_rt: &mut Rt, _this: Value) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
+/// `_IOBase`'s payload allocator: CPython's I/O base classes inherit `object.__new__`.
+static BASE_ALLOCATOR: MethodDef = MethodDef::new(NativeFn::Keywords(new));
+
 static BASE_METHODS: &[MethodDef] = &[
     MethodDef::method("__del__", NativeFn::NoArgs(finalize)),
-    MethodDef::new(NativeFn::Keywords(new)),
     MethodDef::getset(
         "__dict__",
         objects::attrs::dict_get,

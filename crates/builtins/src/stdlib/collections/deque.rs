@@ -292,6 +292,41 @@ fn popleft(rt: &mut Rt, this: Value) -> PyResult<Value> {
     take(rt, this, End::Left)
 }
 
+/// The trace bodies (`MethodDef::with_trace`) of the endpoint operations and `__len__`: none
+/// runs Python (items are stored and taken, never compared) and every one either completes or
+/// raises before its first effect (`pop from an empty deque`).
+fn trace_append(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[item] = args else {
+        return None;
+    };
+    names.is_none().then(|| append(rt, this, item))
+}
+fn trace_appendleft(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    let &[item] = args else {
+        return None;
+    };
+    names.is_none().then(|| appendleft(rt, this, item))
+}
+fn trace_pop(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    (args.is_empty() && names.is_none()).then(|| pop(rt, this))
+}
+fn trace_popleft(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    (args.is_empty() && names.is_none()).then(|| popleft(rt, this))
+}
+fn trace_len(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    (args.is_empty() && names.is_none()).then(|| len(rt, this))
+}
+
 fn clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
     if length(rt, this) != 0 {
         let values = list::from_slice(rt, &[])?;
@@ -898,12 +933,12 @@ fn iterator_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
 static METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(new)),
     MethodDef::method("__init__", NativeFn::Keywords(init)),
-    MethodDef::method("__len__", NativeFn::NoArgs(len)),
+    MethodDef::method("__len__", NativeFn::NoArgs(len)).with_trace(trace_len),
     MethodDef::getter("maxlen", maxlen),
-    MethodDef::method("append", NativeFn::OneArg(append)),
-    MethodDef::method("appendleft", NativeFn::OneArg(appendleft)),
-    MethodDef::method("pop", NativeFn::NoArgs(pop)),
-    MethodDef::method("popleft", NativeFn::NoArgs(popleft)),
+    MethodDef::method("append", NativeFn::OneArg(append)).with_trace(trace_append),
+    MethodDef::method("appendleft", NativeFn::OneArg(appendleft)).with_trace(trace_appendleft),
+    MethodDef::method("pop", NativeFn::NoArgs(pop)).with_trace(trace_pop),
+    MethodDef::method("popleft", NativeFn::NoArgs(popleft)).with_trace(trace_popleft),
     MethodDef::method("clear", NativeFn::NoArgs(clear)),
     MethodDef::method("extend", NativeFn::OneArg(extend)),
     MethodDef::method("extendleft", NativeFn::OneArg(extendleft)),

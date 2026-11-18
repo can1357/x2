@@ -206,7 +206,12 @@ fn stat_result(rt: &mut Rt, stat: &libc::stat) -> PyResult<Value> {
         values[13 + index] =
             int::from_i128(rt, i128::from(seconds) * 1_000_000_000 + i128::from(nanos))?;
     }
-    values[16] = int::from_i64(rt, i64::from(stat.st_blksize))?;
+    #[cfg_attr(
+        target_os = "linux",
+        expect(clippy::useless_conversion, reason = "`blksize_t` is `i32` on macOS")
+    )]
+    let block_size = i64::from(stat.st_blksize);
+    values[16] = int::from_i64(rt, block_size)?;
     values[17] = int::from_i64(rt, stat.st_blocks)?;
     values[18] = int::from_i128(rt, i128::from(stat.st_rdev))?;
     #[cfg(target_os = "macos")]

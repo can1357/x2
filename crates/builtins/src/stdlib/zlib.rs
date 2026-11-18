@@ -1,6 +1,7 @@
-//! `zlib`: DEFLATE compression and decompression over the system libz (ADR 0086), with the
-//! CPython 3.15 module API (functions, `Compress`/`Decompress` objects, `_ZlibDecompressor`,
-//! constants and `zlib.error` messages).
+//! `zlib`: DEFLATE compression and decompression over the system libz (ADR 0086).
+//!
+//! It has the CPython 3.15 module API (functions, `Compress`/`Decompress` objects,
+//! `_ZlibDecompressor`, constants and `zlib.error` messages).
 //!
 //! A port of CPython 3.15's `Modules/zlibmodule.c`: the same libz calls with the same flush
 //! modes in the same order, so compressed bytes, error messages and streaming state match
@@ -116,8 +117,9 @@ const CRC_CHUNK_SIZE: usize = 0x4000_0000;
 /// `1024*5`: smaller inputs do not pay for the release).
 const CHECKSUM_RELEASE_SIZE: usize = 5 * 1024;
 
-#[link(name = "z")]
-unsafe extern "C" {
+crate::stdlib::system_library::system_functions! {
+    #[link(name = "z")]
+    library = "libz", dlopen = x2_dlopen_z, variable = "X2_LIBZ_LIBRARY";
     fn zlibVersion() -> *const c_char;
     fn deflateInit2_(
         strm: *mut ZStream,
@@ -190,7 +192,7 @@ fn inflate_init(stream: &mut ZStream, wbits: c_int) -> c_int {
 
 /// The base-2 logarithm of the window that `wbits` selects (raw, zlib, gzip or automatic
 /// header; 0 takes the window from the stream, at most 15).
-fn window_log(wbits: c_int) -> u32 {
+const fn window_log(wbits: c_int) -> u32 {
     match wbits.unsigned_abs() & 15 {
         0 => 15,
         log => log,
@@ -206,7 +208,7 @@ fn deflate_bytes(wbits: c_int, mem_level: c_int) -> usize {
 }
 
 /// The memory libz allocates for an inflate stream: its window and its state record.
-fn inflate_bytes(wbits: c_int) -> usize {
+const fn inflate_bytes(wbits: c_int) -> usize {
     (1 << window_log(wbits)) + 7 * 1024
 }
 
@@ -338,7 +340,11 @@ fn set_dictionary(stream: &mut ZStream, dictionary: &[u8]) -> Result<(), Failure
     if err == Z_OK {
         Ok(())
     } else {
-        Err(Failure::Zlib(zlib_message(stream, err, "while setting zdict")))
+        Err(Failure::Zlib(zlib_message(
+            stream,
+            err,
+            "while setting zdict",
+        )))
     }
 }
 
@@ -360,6 +366,11 @@ fn checksum(
     // SAFETY: `rest` is live and at most `chunk` (< 2**32) bytes long.
     let value = unsafe { function(value, rest.as_ptr(), rest.len() as c_uint) };
     (value & 0xffff_ffff) as u32
+}
+
+/// The CRC-32 of `data` continuing from `crc`, computed by libz (vectorised there).
+pub(crate) fn crc32_update(data: &[u8], crc: u32) -> u32 {
+    checksum(data, c_ulong::from(crc), CRC_CHUNK_SIZE, crc32)
 }
 
 /// [`checksum`] of a held argument, with the GIL released for inputs longer than
@@ -462,8 +473,7 @@ fn adler32_combine_function(
     let adler2 = clinic::u32_mask(rt, adler2, 0)?;
     let len2 = combine_length(rt, "adler32_combine", len2)?;
     // SAFETY: a pure computation on integers.
-    let combined =
-        unsafe { adler32_combine(c_ulong::from(adler1), c_ulong::from(adler2), len2) };
+    let combined = unsafe { adler32_combine(c_ulong::from(adler1), c_ulong::from(adler2), len2) };
     int::from_i64(rt, (combined & 0xffff_ffff) as i64)
 }
 
@@ -933,10 +943,7 @@ fn compress_copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
                 stream,
                 initialised: true,
             }),
-            Z_STREAM_ERROR => Err(Failure::Other(
-                Exc::ValueError,
-                "Inconsistent stream state",
-            )),
+            Z_STREAM_ERROR => Err(Failure::Other(Exc::ValueError, "Inconsistent stream state")),
             Z_MEM_ERROR => Err(Failure::Other(
                 Exc::MemoryError,
                 "Can't allocate memory for compression object",
@@ -1348,10 +1355,7 @@ fn decompress_copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
                 unused_data: state.unused_data.clone(),
                 unconsumed_tail: state.unconsumed_tail.clone(),
             }),
-            Z_STREAM_ERROR => Err(Failure::Other(
-                Exc::ValueError,
-                "Inconsistent stream state",
-            )),
+            Z_STREAM_ERROR => Err(Failure::Other(Exc::ValueError, "Inconsistent stream state")),
             Z_MEM_ERROR => Err(Failure::Other(
                 Exc::MemoryError,
                 "Can't allocate memory for decompression object",
@@ -1749,6 +1753,10 @@ fn new_type(
 
 /// Creates `zlib`.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    // A missing library fails the import, as a missing dependency of CPython's extension does.
+    #[cfg(x2_dlopen_z)]
+    load_system_library()
+        .map_err(|message| vm.rt.raise(objects::Exc::ImportError, message.to_owned()))?;
     if vm.registered_type(&ERROR_TYPE).is_none() {
         let base = vm.rt.ty(BuiltinType::Exception).value(&vm.rt);
         let class = super::binascii::new_exception(vm, "zlib", "error", base)?;
