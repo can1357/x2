@@ -1,0 +1,25 @@
+x2-expect 1
+source 4bed34c60fe0dfde691d9ef575593c1432c61c14b67f08239a6b8d8bfbe3a97d
+exit 0
+exception -
+stdout 1016
+loads UnpicklingError pickle exhausted before end of frame
+BytesIO UnpicklingError pickle exhausted before end of frame
+Buffered UnpicklingError pickle exhausted before end of frame
+loads UnpicklingError pickle exhausted before end of frame
+BytesIO UnpicklingError pickle exhausted before end of frame
+Buffered UnpicklingError pickle exhausted before end of frame
+loads UnpicklingError pickle exhausted before end of frame
+BytesIO UnpicklingError pickle exhausted before end of frame
+Buffered UnpicklingError pickle exhausted before end of frame
+loads UnpicklingError pickle exhausted before end of frame
+BytesIO UnpicklingError pickle exhausted before end of frame
+Buffered UnpicklingError pickle exhausted before end of frame
+loads UnpicklingError beginning of a new frame before end of current frame
+BytesIO UnpicklingError beginning of a new frame before end of current frame
+Buffered UnpicklingError beginning of a new frame before end of current frame
+[None, None, None]
+['ok', 'ok', 'ok']
+4 True
+5 True
+1 two

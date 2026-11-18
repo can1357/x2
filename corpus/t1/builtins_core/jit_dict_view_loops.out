@@ -1,0 +1,7 @@
+x2-expect 1
+source 3e99d26b851d3c14235a6088d28abc8dd09b5327db97f9011820379b735fb3de
+exit 0
+exception -
+stdout 117
+(3911600, (11, 4389))
+(13, ['dictionary changed size during iteration', 'dictionary keys changed during iteration'])

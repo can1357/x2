@@ -1,0 +1,17 @@
+x2-expect 1
+source 6ef8314ca11964774badf89837d1ff7709338f95cacd2eedb1aeb4c9ef7fcbfb
+exit 0
+exception -
+stdout 645
+KeysFails AttributeError keys method failed None
+KeysFails AttributeError keys method failed None
+KeysFails AttributeError keys method failed None
+ItemFails AttributeError item failed None
+ItemFails AttributeError item failed None
+ItemFails AttributeError item failed None
+NoAttributes TypeError 'NoAttributes' object is not a mapping None
+NoAttributes TypeError 'NoAttributes' object is not a mapping None
+NoAttributes TypeError Value after ** must be a mapping, not NoAttributes None
+int TypeError 'int' object is not a mapping None
+int TypeError 'int' object is not a mapping None
+int TypeError Value after ** must be a mapping, not int None

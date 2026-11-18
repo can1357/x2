@@ -1,0 +1,16 @@
+x2-expect 1
+source 0c04478e03ce962ee9cc36ba4c97d31d85b5b40c9dce1e0c7b6aed9c1a2f5270
+exit 0
+exception -
+stdout 520
+class posted 1
+class alive False [('Stop', '', 'class')]
+builtin posted 1
+builtin alive False [('KeyError', '', None)]
+instance posted 1
+instance alive False [('SystemError', "_PyErr_SetObject: exception Stop('instance') is not a BaseException subclass", None)]
+none posted 1
+none alive False [('SystemError', '_PyErr_SetObject: exception None is not a BaseException subclass', None)]
+int posted 1
+int alive False [('SystemError', '_PyErr_SetObject: exception 42 is not a BaseException subclass', None)]
+unknown ident 0

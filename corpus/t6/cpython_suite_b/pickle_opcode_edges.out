@@ -1,0 +1,24 @@
+x2-expect 1
+source 2cbdcb7edfbf461348650ef570b3d48cc67486dac29041c2789a79bbb851db47
+exit 0
+exception -
+stdout 374
+b'I00\n.' bool False
+b'I01\n.' bool True
+b'I+0\n.' int 0
+b'I 0\n.' int 0
+b'I010\n.' int 10
+b'I-01\n.' int -1
+b'I1\n.' int 1
+b']Na.' [None]
+b'NNa.' AttributeError
+b'](Ne.' [None]
+b'N(Ne.' AttributeError
+b'N(e.' AttributeError
+b'\x8f(N\x90.' {None}
+b'N(N\x90.' AttributeError
+b'N(\x90.' AttributeError
+b'}NNs.' {None: None}
+b'NNNs.' TypeError
+b'N(u.' None
+b'}(]Nu.' TypeError

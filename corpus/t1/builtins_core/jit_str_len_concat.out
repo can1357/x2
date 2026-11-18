@@ -1,0 +1,7 @@
+x2-expect 1
+source a6d559e36a4d3ba3b970fe6e6262c35be7f9bbf9b801961257e34061133d3910
+exit 0
+exception -
+stdout 52
+(91200, '😀x:😀x!', '[😀x😀x')
+(14250, 375)

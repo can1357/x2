@@ -1,0 +1,14 @@
+x2-expect 1
+source bbd61aef301daca5ea78dc91d7701e51f1ce5b875067e7ff80ad65ec79326aca
+exit 0
+exception -
+stdout 1074
+1   File "TMP/case.py", line 1 | SyntaxError: (unicode error) 'ascii' codec can't decode byte 0xc3 in position 14: ordinal not in range(128)
+1   File "TMP/case.py", line 2 | SyntaxError: (unicode error) 'ascii' codec can't decode byte 0xc3 in position 32: ordinal not in range(128)
+1   File "TMP/case.py", line 2 | SyntaxError: (unicode error) 'ascii' codec can't decode byte 0xc3 in position 8: ordinal not in range(128)
+1   File "TMP/case.py", line 0 | SyntaxError: 'utf-8' codec can't decode byte 0xa4 in position 15: invalid start byte
+1   File "TMP/case.py", line 0 | SyntaxError: 'shift_jis' codec can't decode byte 0x85 in position 9: illegal multibyte sequence
+1   File "TMP/case.py", line 0 | SyntaxError: 'hex_codec' is not a text encoding
+1   File "TMP/case.py", line 0 | SyntaxError: unknown encoding: c1252
+1   File "TMP/case.py", line 0 | SyntaxError: 'charmap' codec can't decode byte 0x81 in position 4: character maps to <undefined>
+1   File "TMP/case.py", line 0 | SyntaxError: 'ascii' codec can't decode byte 0xff in position 4: ordinal not in range(128)

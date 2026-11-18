@@ -227,13 +227,15 @@ and 2**63; two to four threads running hot loops, each writing only its own resu
 allocations that escape only on some exits; hot loops calling methods that run their own loops
 over linked objects (deltablue's shape); range and attribute-store loops that are left early, by a
 raise, or resumed after an exception, with the loop variable, iterator and attributes read
-afterwards (deferred stores).
+afterwards (deferred stores); `warnings.warn` under filters switched mid-loop; `ast.NodeVisitor`
+walks over real stdlib sources and a self-contained visitor clone (a generator created and run
+inline per node); recursion close to the recursion limit followed by a hot loop.
 Shapes behind recent JIT bugs are weighted up (`WEIGHTS` in the tool). Every program prints
 checkpoints and a checksum of its globals.
 
 Each program runs under the oracle, `x2 --jit=off`, `--jit=on --jit-hotloop=3`,
-`--baseline=always`, `--baseline=on --baseline-hotfunc=2`, `--gc-stress --jit=on --jit-hotloop=3`,
-`--jit=on --jit-hotloop=3 --thread-stress=N` and `--jit-stress` with three
+`--baseline=always`, `--baseline=on --baseline-hotfunc=2`, `--baseline=on`, `--gc-stress --jit=on
+--jit-hotloop=3`, `--jit=on --jit-hotloop=3 --thread-stress=N` and `--jit-stress` with three
 `X2_JIT_STRESS_SEED`s. The environment is always the same: `env -i` with `PATH`, `HOME`,
 `PYTHONHASHSEED=0` (`--hash-seed`), `PYTHONUTF8`, `PYTHONDONTWRITEBYTECODE` and
 `PYTHONNOUSERSITE`. The `os.environ` strings move `--gc-stress` collection points, so a finding
@@ -248,7 +250,8 @@ the check). Findings are classified
 first wrong line). Then they are minimised by AST delta debugging: deleting statement chunks,
 unwrapping blocks and shrinking integer constants. Each is saved to
 `target/scratch/Fuzz/findings/<id>.py`, whose comment header holds the replay command and both
-outputs, together with `<id>.json` and `<id>.orig.py`. Options: `--seed`, `--count`, `--x2`,
+outputs (in `<id>.txt` instead when the comments stop a `--gc-stress` finding from reproducing),
+together with `<id>.json` and `<id>.orig.py`. Options: `--seed`, `--count`, `--x2`,
 `--jobs` (default 4), `--x64`, `--keep` (save every failing original), `--stress-seeds`, `--also
 FLAGS` (an extra mode), `--no-baseline`, `--no-gc-stress`, `--no-thread-stress`,
 `--no-determinism`, `--weight SHAPE=W` (focus a campaign), `--per-signature`, `--timeout`. The

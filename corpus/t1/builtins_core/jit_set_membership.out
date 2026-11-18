@@ -1,0 +1,7 @@
+x2-expect 1
+source 0a29366896d9df4d3ef649d401d5880bc6e6b7ba321e457c9a03eb0bcede0d8f
+exit 0
+exception -
+stdout 20
+31314
+(15750, True)

@@ -1,0 +1,31 @@
+x2-expect 1
+source 345c183976a9a8d82daf2c3a66ec96d82e20d927a7becf0cc5cd818b8ffb3e26
+exit 0
+exception -
+stdout 961
+__globals__ member_descriptor
+__builtins__ member_descriptor
+__closure__ member_descriptor
+__code__ getset_descriptor
+__defaults__ getset_descriptor
+True
+TypeError: issubclass() arg 1 must be a class
+TypeError: issubclass() arg 1 must be a class
+TypeError: issubclass() argument 2 cannot be a parameterized generic
+TypeError: issubclass() argument 2 cannot be a parameterized generic
+True False
+TypeError: issubclass() arg 1 must be a class
+TypeError: issubclass() arg 1 must be a class
+TypeError: issubclass() argument 2 cannot be a parameterized generic
+TypeError: issubclass() argument 2 cannot be a parameterized generic
+True False
+TypeError: issubclass() arg 1 must be a class
+TypeError: issubclass() arg 1 must be a class
+TypeError: issubclass() argument 2 cannot be a parameterized generic
+TypeError: issubclass() argument 2 cannot be a parameterized generic
+True False
+"'abc'" str
+'<abc>' str
+'<abc>' StrSubclass
+'<\\U0001f40d>' str
+'<\\U0001f40d>' str

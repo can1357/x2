@@ -1,0 +1,21 @@
+x2-expect 1
+source 5b5be645ed5f957be4d442888c1e142c275c5d67a32a18dea411de58740ed35b
+exit 0
+exception -
+stdout 644
+cp037 ascii 18 unknown encoding: line 1, column 30
+cp500 ascii 18 unknown encoding: line 1, column 30
+cp864 cp864 18 unknown encoding: line 1, column 30
+cp864 ascii 18 unknown encoding: line 1, column 30
+mac_arabic mac_arabic 4 not well-formed (invalid token): line 1, column 0
+mac_arabic ascii 18 unknown encoding: line 1, column 30
+cp1252 cp1252 parsed ['root']
+cp1252 ascii parsed ['root']
+koi8_r koi8_r parsed ['root']
+koi8_r ascii parsed ['root']
+iso8859_7 iso8859_7 parsed ['root']
+iso8859_7 ascii parsed ['root']
+mac_roman mac_roman parsed ['root']
+mac_roman ascii parsed ['root']
+cp437 cp437 parsed ['root']
+cp437 ascii parsed ['root']

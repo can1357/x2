@@ -1,0 +1,9 @@
+x2-expect 1
+source e352e68b1a9f4ad410aa8e11ac05cfff9ad63cb5261be05a79585a4b83a24e11
+exit 0
+exception -
+stdout 73
+utf-16be ['€']
+utf-16le ['€']
+['x']
+unclosed token: line 2, column 0

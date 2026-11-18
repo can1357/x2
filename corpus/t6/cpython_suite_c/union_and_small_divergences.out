@@ -1,0 +1,21 @@
+x2-expect 1
+source de14a3fa88945a02724e319d2823863a94915f487a065aef0eb93d7d6ed3396a
+exit 0
+exception -
+stdout 541
+int|bt True
+eq ZeroDivisionError division by zero
+bt|bt2 ZeroDivisionError division by zero
+args True
+hash1 TypeError not hashable
+hash2 TypeError union contains 2 unhashable elements
+dedup (<class 'int'>, <class 'str'>, <class 'NoneType'>)
+hash eq True
+iter TypeError 'typing.Union' object is not iterable
+annotations ['positional', 'normal', 'args', 'kwarg', 'kwargs', 'return']
+exit (42,) 42 (42,)
+exit () None ()
+exit ('msg', 1) ('msg', 1) ('msg', 1)
+exit 3 3 (3,)
+FS kw TypeError frozenset() takes no keyword arguments
+FSInit kw [1, 2]

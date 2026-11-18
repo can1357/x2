@@ -1,0 +1,10 @@
+x2-expect 1
+source e57f82a417fa5c279baa0dfc26d96b45818bec3857e1ac703a7e99ff9814c922
+exit 0
+exception -
+stdout 75
+0 1 1 1 1 base base
+1 2 2 2 2 v0 v0
+2 3 3 3 3 v1 v1
+False False
+True False

@@ -1,0 +1,17 @@
+x2-expect 1
+source f2cfbfea0269bb391c01e9a51a442ad127ec67a164bff3e838b65edddada1e40
+exit 0
+exception -
+stdout 314
+inner start ['inner', 'outer', 'driver']
+inner caught RuntimeError ['inner', 'outer', 'driver']
+outer running True driver
+2
+None
+custom throw ['throw', 'wrap', 'driver']
+7
+custom close ['close', 'driver']
+custom throw ['throw', 'wrap', 'wrap', 'driver']
+7
+custom close ['close', 'driver']
+GeneratorExit propagated

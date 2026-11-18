@@ -1,0 +1,11 @@
+x2-expect 1
+source 3a03f2499e2d5835f7d7cd6c575ac9287636fd76568285c810f09a789ded1c91
+exit 0
+exception -
+stdout 199
+main ran while the thread slept in C: True
+sorted on every thread: [(0, True), (1, True), (2, True), (3, True)]
+pthread_create: 0
+pthread_join: 0
+foreign callback: [(7, True)]
+PyDLL holds the GIL: 1
