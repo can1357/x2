@@ -397,9 +397,7 @@ fn raw_read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     if count < 0 {
         return call_method(rt, this, "readall", &[]);
     }
-    let class = rt.ty(BuiltinType::ByteArray).value(rt);
-    let requested = int::from_i64(rt, count as i64)?;
-    let buffer = call::call(rt, class, &[requested], Value::NONE)?;
+    let buffer = bytes::zeroed_array(rt, count.unsigned_abs())?;
     let read = call_method(rt, this, "readinto", &[buffer])?;
     if read.is_none() {
         return Ok(Value::NONE);
@@ -411,17 +409,11 @@ fn raw_read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             format!("readinto returned {read} outside buffer size {count}"),
         ));
     }
-    let read = read as usize;
-    let mut data = buffer::with_bytes(rt, buffer, |data| data[..read.min(data.len())].to_vec())?;
-    if data.len() < read {
-        data.try_reserve(read - data.len())
-            .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-        data.resize(read, 0);
-    }
-    bytes::from_bytes(rt, &data[..read])
+    bytes::array_prefix(rt, buffer, read as usize)
 }
 
 fn raw_readall(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let mut first = Value::NONE;
     let mut output = Vec::new();
     loop {
         let chunk = call_method(
@@ -430,19 +422,30 @@ fn raw_readall(rt: &mut Rt, this: Value) -> PyResult<Value> {
             "read",
             &[Value::int(DEFAULT_BUFFER_SIZE as i64).expect("buffer size")],
         )?;
-        if chunk.is_none() {
-            return if output.is_empty() {
+        let current = Gc::<bytes::Bytes>::downcast(chunk);
+        if !chunk.is_none() && current.is_none() {
+            return Err(rt.raise(Exc::TypeError, "read() should return bytes"));
+        }
+        let data = current.as_ref().map_or(&[][..], bytes::as_bytes);
+        if data.is_empty() {
+            return if !output.is_empty() {
+                bytes::from_bytes(rt, &output)
+            } else if let Some(first) = Gc::<bytes::Bytes>::downcast(first) {
+                let result = bytes::from_bytes(rt, bytes::as_bytes(&first));
+                core::hint::black_box(first);
+                result
+            } else if chunk.is_none() {
                 Ok(Value::NONE)
             } else {
-                bytes::from_bytes(rt, &output)
+                bytes::from_bytes(rt, &[])
             };
         }
-        let Some(bytes) = Gc::<bytes::Bytes>::downcast(chunk) else {
-            return Err(rt.raise(Exc::TypeError, "read() should return bytes"));
-        };
-        let data = bytes::as_bytes(&bytes);
-        if data.is_empty() {
-            return bytes::from_bytes(rt, &output);
+        if let Some(saved) = Gc::<bytes::Bytes>::downcast(first) {
+            output.extend_from_slice(bytes::as_bytes(&saved));
+            first = Value::NONE;
+        } else if output.is_empty() {
+            first = chunk;
+            continue;
         }
         output.extend_from_slice(data);
     }

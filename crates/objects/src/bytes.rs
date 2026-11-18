@@ -379,6 +379,39 @@ pub fn from_fn(rt: &mut Rt, len: usize, fill: impl FnOnce(&mut [u8])) -> PyResul
     Ok(obj.value(rt))
 }
 
+/// Allocates an exact zero-filled bytearray for a native `readinto` request.
+pub fn zeroed_array(rt: &mut Rt, len: usize) -> PyResult<Value> {
+    use std::alloc::{Layout, alloc_zeroed};
+
+    let array = rt.alloc::<ByteArray>(rt.ty(BuiltinType::ByteArray), size_of::<ByteArray>())?;
+    if len != 0 {
+        let layout = len
+            .checked_add(1)
+            .and_then(|count| Layout::array::<u8>(count).ok())
+            .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
+        // SAFETY: the layout includes a terminator and has nonzero size.
+        let data = unsafe { alloc_zeroed(layout) };
+        if data.is_null() {
+            return Err(rt.raise(Exc::MemoryError, ""));
+        }
+        array.replace_storage(rt, data, layout.size());
+        array.len.set(len);
+        rt.heap_mut().note_external_alloc(layout.size());
+    }
+    Ok(array.value(rt))
+}
+
+/// Copies the requested prefix of a native bytearray, padding a shortened source with zeroes.
+pub fn array_prefix(rt: &mut Rt, source: Value, len: usize) -> PyResult<Value> {
+    let array = Gc::<ByteArray>::downcast(source).expect("native bytearray");
+    let view = View::Array(array);
+    let input = view.data();
+    let length = len.min(input.len());
+    let result = from_fn(rt, len, |out| out[..length].copy_from_slice(&input[..length]));
+    black_box(array);
+    result
+}
+
 fn array_new(rt: &mut Rt, ty: Gc<Type>, data: &[u8]) -> PyResult<Value> {
     let array = rt.alloc::<ByteArray>(ty, size_of::<ByteArray>())?;
     replace_array(rt, array, data)?;

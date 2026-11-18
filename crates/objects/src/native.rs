@@ -32,7 +32,7 @@ pub unsafe trait NativeObject: 'static {
 }
 
 struct Operations {
-    type_id: fn() -> TypeId,
+    type_id: TypeId,
     trace: unsafe fn(*const u8, &mut Tracer),
     release: unsafe fn(*mut u8),
 }
@@ -41,7 +41,7 @@ struct For<T>(PhantomData<T>);
 
 impl<T: NativeObject> For<T> {
     const OPERATIONS: Operations = Operations {
-        type_id: TypeId::of::<T>,
+        type_id: TypeId::of::<T>(),
         trace: trace_payload::<T>,
         release: release_payload::<T>,
     };
@@ -165,7 +165,7 @@ fn typed<T: NativeObject>(value: &Value) -> Option<Gc<Native>> {
         return None;
     }
     // SAFETY: the published operations table is static and belongs to initialized storage.
-    if unsafe { ((*operations).type_id)() } != TypeId::of::<T>() {
+    if unsafe { (*operations).type_id } != TypeId::of::<T>() {
         return None;
     }
     Some(object)

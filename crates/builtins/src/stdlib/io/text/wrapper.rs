@@ -681,10 +681,7 @@ fn append_utf8(
 /// Direct dispatch for print. Exact native wrappers have an immutable class
 /// and no inline attributes: a shadowing write requires an instance dictionary.
 pub(crate) fn exact_write(rt: &mut Rt, this: Value, input: Value) -> Option<PyResult<Value>> {
-    // SAFETY: built-in I/O functions run on the Rt embedded in a VmThread.
-    if !unsafe { VmThread::from_rt(rt) }.is_registered_exact(this, &TEXT_IO_WRAPPER)
-        || objects::attrs::existing_dict(rt, this).is_some()
-    {
+    if !exact_sink(rt, this) {
         return None;
     }
     let args = [this, input];
@@ -696,6 +693,63 @@ pub(crate) fn exact_write(rt: &mut Rt, this: Value, input: Value) -> Option<PyRe
     // SAFETY: args and roots stayed at fixed addresses throughout write.
     unsafe { rt.th.unlink_roots(&raw mut roots) };
     Some(result)
+}
+
+fn exact_sink(rt: &mut Rt, this: Value) -> bool {
+    // SAFETY: built-in I/O functions run on the Rt embedded in a VmThread.
+    unsafe { VmThread::from_rt(rt) }.is_registered_exact(this, &TEXT_IO_WRAPPER)
+        && objects::attrs::existing_dict(rt, this).is_none()
+}
+
+/// Writes two ASCII strings to a native buffered UTF-8 sink without a callback or flush.
+/// Declines before appending either string if the separate writes could flush or run Python.
+pub(crate) fn exact_write_pair(
+    rt: &mut Rt,
+    this: Value,
+    text: Gc<string::Str>,
+    end: Gc<string::Str>,
+) -> Option<PyResult<Value>> {
+    if !string::is_ascii(text) || !string::is_ascii(end) || !exact_sink(rt, this) {
+        return None;
+    }
+    let (text, end) = (string::narrow_units(&text)?, string::narrow_units(&end)?);
+    let stream = native::get::<Text>(&this)?;
+    let _held = stream.lock.try_lock(rt)?;
+    if !stream.initialized.get()
+        || stream.detached.get()
+        || !stream.writable.get()
+        || !stream.native_utf8.get()
+        || stream.write_newline.get() != b"\n"
+        || stream.line_buffering.get()
+        || stream.write_through.get()
+        || !stream.decoder.get().is_none()
+    {
+        return None;
+    }
+    let growth = text.len().checked_add(end.len())?;
+    let len = stream.pending.borrow().len().checked_add(growth)?;
+    if len >= stream.chunk_size.get() {
+        return None;
+    }
+    match super::super::buffered::plain_writer_closed(rt, stream.buffer.get())? {
+        Ok(false) => {}
+        Ok(true) => return Some(Err(closed_error(rt))),
+        Err(raised) => return Some(Err(raised)),
+    }
+    let grew = {
+        let mut pending = stream.pending.borrow_mut();
+        let capacity = pending.capacity();
+        pending.try_reserve(growth).ok()?;
+        pending.extend_from_slice(text);
+        pending.extend_from_slice(end);
+        pending.capacity() != capacity
+    };
+    clear_read(this);
+    Some(if grew {
+        super::super::sync_payload::<Text>(rt, this).map(|()| Value::NONE)
+    } else {
+        Ok(Value::NONE)
+    })
 }
 
 fn write(rt: &mut Rt, this: Value, input: Value) -> PyResult<Value> {

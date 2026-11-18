@@ -321,12 +321,13 @@ impl BufferExport {
         }
     }
 
+    fn root_owner(&self, fallback: Value) -> Value {
+        let owner = self.object.get();
+        if owner.is_missing() { fallback } else { owner }
+    }
+
     fn roots(&self, fallback: Value) -> Vec<Value> {
-        let owner = if self.object.get().is_missing() {
-            fallback
-        } else {
-            self.object.get()
-        };
+        let owner = self.root_owner(fallback);
         let mut roots = Vec::with_capacity(self.python.len() + 1);
         roots.push(owner);
         roots.extend(self.python.iter().map(pep688::PythonExport::root));
@@ -675,11 +676,16 @@ fn with_acquired_export<R>(
     export: BufferExport,
     body: impl FnOnce(&mut Rt, &BufferExport) -> PyResult<R>,
 ) -> PyResult<R> {
-    with_export_roots(rt, &export.roots(value), |rt| {
+    let run = |rt: &mut Rt| {
         let result = body(rt, &export);
         export.release(rt);
         result
-    })
+    };
+    if export.python.is_empty() {
+        with_export_roots(rt, &[export.root_owner(value)], run)
+    } else {
+        with_export_roots(rt, &export.roots(value), run)
+    }
 }
 
 fn with_export_roots<R>(
@@ -766,13 +772,17 @@ pub fn with_contiguous_export<R>(
 
 /// Lends bytes for a native-only callback; strided inputs are gathered once.
 pub fn with_bytes<R>(rt: &mut Rt, value: Value, body: impl FnOnce(&[u8]) -> R) -> PyResult<R> {
-    let mut view = get(rt, value, BufferFlags::FULL_RO)?;
-    if let Some(data) = view.as_slice() {
-        Ok(body(data))
-    } else {
-        let data = view.to_vec()?;
-        Ok(body(&data))
+    if rt.is_exact(value, BuiltinType::Bytes) {
+        let bytes = Gc::<bytes::Bytes>::downcast(value).expect("exact bytes");
+        return Ok(body(bytes::as_bytes(&bytes)));
     }
+    with_export(rt, value, BufferFlags::FULL_RO, |rt, export| {
+        if let Some(data) = export.span() {
+            Ok(body(data))
+        } else {
+            Ok(body(&export.copy(rt, Order::C)?))
+        }
+    })
 }
 
 /// Allows Python callbacks safely, snapshotting writable backing storage before lending it.

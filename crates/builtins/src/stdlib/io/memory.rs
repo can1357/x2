@@ -444,13 +444,30 @@ fn bytes_write(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
             return int::from_i64(rt, length as i64);
         }
     }
-    let mut view = buffer::get(rt, source, BufferFlags::SIMPLE)?;
-    let input = view.as_slice().expect("SIMPLE export is contiguous");
+    buffer::with_contiguous_export(rt, source, |rt, span| {
+        // SAFETY: `span` is pinned for this call; no Python runs while copying its bytes.
+        let input = unsafe { &*span };
+        let length = input.len();
+        let result = bytes_write_span(&this, input);
+        // Charge growth before exporting code's release callback can run.
+        super::sync_payload::<BytesIo>(rt, this)?;
+        if let Err((exception, message)) = result {
+            return Err(if message.is_empty() {
+                rt.raise(exception, ErrArg::Empty)
+            } else {
+                rt.raise(exception, message)
+            });
+        }
+        int::from_i64(rt, length as i64)
+    })
+}
+
+fn bytes_write_span(this: &Value, input: &[u8]) -> Result<(), (Exc, &'static str)> {
     let length = input.len();
-    let stream = binary(&this);
+    let stream = binary(this);
     // Keep the export alive until the copy is complete. In particular, a source
     // exporting this very stream must prohibit a write even when it is empty.
-    let result = if stream.closed.get() {
+    if stream.closed.get() {
         Err((Exc::ValueError, "I/O operation on closed file."))
     } else if stream.storage.exports.active() != 0 {
         Err((
@@ -467,7 +484,7 @@ fn bytes_write(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
             Ok(())
         } else {
             let position = stream.position.get();
-            let (pointer, size) = binary_span(&this);
+            let (pointer, size) = binary_span(this);
             let mut output = stream.storage.data.borrow_mut();
             let required = end.max(size);
             let additional = required.saturating_sub(output.len());
@@ -501,21 +518,7 @@ fn bytes_write(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
         }
     } else {
         Err((Exc::OverflowError, "new position too large"))
-    };
-    // Releasing a Python export may run callbacks, so charge growth while it is pinned.
-    assert!(
-        view.sync_native::<BytesIo>(&this),
-        "BytesIO descriptor receiver"
-    );
-    drop(view);
-    if let Err((exception, message)) = result {
-        return Err(if message.is_empty() {
-            rt.raise(exception, ErrArg::Empty)
-        } else {
-            rt.raise(exception, message)
-        });
     }
-    int::from_i64(rt, length as i64)
 }
 fn bytes_seek(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let offset = seek_integer(rt, args[0])?;
@@ -750,11 +753,16 @@ fn parse_newline(rt: &mut Rt, value: Value) -> PyResult<Newline> {
     }
 }
 fn points(rt: &mut Rt, value: Value, constructor: bool) -> PyResult<Vec<u32>> {
+    let value = text_argument(rt, value, constructor)?;
+    let mut result = Vec::new();
+    reserve(rt, &mut result, string::len(value))?;
+    result.extend(string::code_points(value));
+    Ok(result)
+}
+
+fn text_argument(rt: &mut Rt, value: Value, constructor: bool) -> PyResult<Gc<string::Str>> {
     if let Some(value) = Gc::<string::Str>::downcast(value) {
-        let mut result = Vec::new();
-        reserve(rt, &mut result, string::len(value))?;
-        result.extend(string::code_points(value));
-        return Ok(result);
+        return Ok(value);
     }
     let message = if constructor {
         format!(
@@ -980,30 +988,57 @@ fn text_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
 }
 fn text_write(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
-    let input = points(rt, value, false)?;
+    let input = text_argument(rt, value, false)?;
     text_live(rt, this)?;
-    let length = input.len();
-    let (output, seen) = translate(rt, input, text(&this).newline.get())?;
+    let length = string::len(input);
     let stream = text(&this);
-    stream.seen.set(stream.seen.get() | seen);
-    if !output.is_empty() {
-        let position = stream.position.get();
-        let end = position
-            .checked_add(output.len())
-            .filter(|n| isize::try_from(*n).is_ok())
-            .ok_or_else(|| rt.raise(Exc::OverflowError, "new position too large"))?;
-        {
-            let mut data = stream.data.borrow_mut();
-            reserve(rt, &mut data, end)?;
-            if end > data.len() {
-                data.resize(end, 0);
-            }
-            data[position..end].copy_from_slice(&output);
-        }
-        stream.position.set(end);
-        super::sync_payload::<StringIo>(rt, this)?;
+    let newline = stream.newline.get();
+    if matches!(newline, Newline::Lf) {
+        write_text_points(rt, this, stream, length, string::code_points(input))?;
+    } else {
+        let mut points = Vec::new();
+        reserve(rt, &mut points, length)?;
+        points.extend(string::code_points(input));
+        let (output, seen) = translate(rt, points, newline)?;
+        stream.seen.set(stream.seen.get() | seen);
+        write_text_points(rt, this, stream, output.len(), output.into_iter())?;
     }
     int::from_i64(rt, length as i64)
+}
+
+fn write_text_points(
+    rt: &mut Rt,
+    this: Value,
+    stream: &StringIo,
+    length: usize,
+    mut points: impl Iterator<Item = u32>,
+) -> PyResult<()> {
+    if length == 0 {
+        return Ok(());
+    }
+    let position = stream.position.get();
+    let end = position
+        .checked_add(length)
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "new position too large"))?;
+    let grew = {
+        let mut data = stream.data.borrow_mut();
+        let capacity = data.capacity();
+        reserve(rt, &mut data, end)?;
+        if position > data.len() {
+            data.resize(position, 0);
+        }
+        let overwrite = end.min(data.len());
+        for (slot, point) in data[position..overwrite].iter_mut().zip(&mut points) {
+            *slot = point;
+        }
+        data.extend(points);
+        data.capacity() != capacity
+    };
+    stream.position.set(end);
+    if grew {
+        super::sync_payload::<StringIo>(rt, this)?;
+    }
+    Ok(())
 }
 fn text_seek(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let offset = seek_integer(rt, args[0])?;

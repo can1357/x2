@@ -238,12 +238,28 @@ fn locked<R>(
     allow_ahead: bool,
     body: impl FnOnce(&mut Rt, Value, &mut Vec<u8>) -> PyResult<R>,
 ) -> PyResult<R> {
-    initialized(rt, this)?;
-    let _busy = enter(rt, &this)?;
-    if is_closed(rt, this)? && (!allow_ahead || ahead(this) == 0) {
-        return Err(rt.raise(Exc::ValueError, message));
+    let _busy = lock_stream(rt, &this, message, allow_ahead)?;
+    if state(&this).buffer.borrow().is_empty() {
+        let window = take_window(state(&this).capacity.get())
+            .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+        *state(&this).buffer.borrow_mut() = window;
+        super::sync_payload::<Buffered>(rt, this)?;
     }
     with_window(rt, this, body)
+}
+
+fn lock_stream<'a>(
+    rt: &mut Rt,
+    this: &'a Value,
+    message: &'static str,
+    allow_ahead: bool,
+) -> PyResult<NativeGuard<'a>> {
+    initialized(rt, *this)?;
+    let busy = enter(rt, this)?;
+    if is_closed(rt, *this)? && (!allow_ahead || ahead(*this) == 0) {
+        return Err(rt.raise(Exc::ValueError, message));
+    }
+    Ok(busy)
 }
 
 fn with_window<R>(
@@ -408,7 +424,13 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
         return Err(rt.raise(Exc::ValueError, "buffer size must be strictly positive"));
     }
     let capacity = capacity as usize;
-    let window = take_window(capacity).ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    // Default windows stay virtual until an operation actually needs buffered storage.
+    // Preserve allocation-time failure for explicitly sized, potentially enormous windows.
+    let window = if capacity == DEFAULT_BUFFER_SIZE {
+        Vec::new()
+    } else {
+        take_window(capacity).ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?
+    };
     state(&this).capacity.set(capacity);
     let previous = mem::replace(&mut *state(&this).buffer.borrow_mut(), window);
     recycle_window(previous);
@@ -829,10 +851,11 @@ fn read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     if n < -1 {
         return Err(rt.raise(Exc::ValueError, "read length must be non-negative or -1"));
     }
+    if n == -1 {
+        let _busy = lock_stream(rt, &this, "read of closed file", true)?;
+        return with_window(rt, this, |rt, this, window| read_all(rt, this, window));
+    }
     locked(rt, this, "read of closed file", true, |rt, this, window| {
-        if n == -1 {
-            return read_all(rt, this, window);
-        }
         let mut output = Vec::new();
         output
             .try_reserve_exact(n as usize)
@@ -1486,6 +1509,26 @@ pub(super) fn stream_closed(rt: &mut Rt, stream: Value) -> PyResult<Value> {
 fn closed(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let raw = raw(rt, this)?;
     raw_closed(rt, raw)
+}
+
+/// Checks the exact native writer chain without invoking a raw object's property.
+pub(super) fn plain_writer_closed(rt: &mut Rt, value: Value) -> Option<PyResult<bool>> {
+    // SAFETY: built-in I/O runs on an Rt in a live VmThread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if !vm.is_registered_exact(value, &BUFFERED_WRITER) {
+        return None;
+    }
+    let stream = native::get::<Buffered>(&value)?;
+    if !stream.initialized.get() {
+        return None;
+    }
+    let raw = stream.raw.get();
+    if !vm.is_registered_exact(raw, &super::BYTES_IO)
+        && !vm.is_registered_exact(raw, &super::FILE_IO)
+    {
+        return None;
+    }
+    Some(raw_closed(rt, raw).map(Value::as_bool))
 }
 
 fn raw_get(_: &mut Rt, this: Value) -> PyResult<Value> {

@@ -123,6 +123,13 @@ fn print(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult<Valu
     if end.is_none() {
         end = rt.consts.latin1_chars[10];
     }
+    if !flush
+        && let [text] = args[..positional]
+        && let (Some(text), Some(end)) = (Gc::<Str>::exact(text), Gc::<Str>::exact(end))
+        && let Some(result) = crate::stdlib::io::exact_write_pair(rt, file, text, end)
+    {
+        return result;
+    }
     for (index, &arg) in args[..positional].iter().enumerate() {
         if index != 0 {
             print_write(rt, file, sep)?;
