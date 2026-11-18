@@ -123,6 +123,14 @@ impl Str {
 
 impl fmt::Display for Str {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // An ASCII string is its own UTF-8: one write instead of one per character.
+        if self.state.get() & ASCII != 0
+            && let Some(text) = self
+                .narrow()
+                .and_then(|units| core::str::from_utf8(units).ok())
+        {
+            return f.write_str(text);
+        }
         for index in 0..self.length.get() {
             let mut encoded = [0; 4];
             let character =

@@ -1335,6 +1335,11 @@ extension suffixes first, `.py` second, and CPython's own `.cpython-315-*.so` su
 three through a native `_frozen_importlib_external.ExtensionFileLoader` whose
 `create_module`/`exec_module` call `_imp.create_dynamic`/`_imp.exec_dynamic` (which refuse
 CPython binaries by name). `FileFinder.iter_modules` recognises the loadable suffixes too.
+The finder keeps CPython's directory listing: `_fill_cache()` stores the `os.listdir` names in
+the set `_path_cache` (and, on the case-insensitive platforms, their lower-cased forms in
+`_relaxed_path_cache`, consulted while `PYTHONCASEOK` is in `posix.environ`) whenever the
+directory's `st_mtime` differs from `_path_mtime`, which `invalidate_caches()` resets to `-1`;
+`find_spec` stats the directory once and then only names the listing holds.
 
 #### (C.1) Explicit lazy imports (PEP 810, Phase 10; `src/import/lazy.rs`)
 

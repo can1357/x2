@@ -5,7 +5,8 @@
 //! `importlib.machinery`'s classes once `_frozen_importlib_external` loads (ADR 0116).
 //! Custom meta/path finders can supply any loader, including zip loaders. Path hooks and
 //! importer-cache entries are authoritative.
-//! Directory candidates are statted directly, so `FileFinder` has no stale directory cache;
+//! `FileFinder` keeps CPython's listing of its directory (`_path_cache`, refreshed when the
+//! directory's mtime changes or after `invalidate_caches()`) and stats only listed names;
 //! `PathFinder` invalidation visits custom entry finders and refreshes namespace paths.
 use crate::gil::Wait;
 use crate::modules::text;
@@ -17,7 +18,7 @@ use objects::instance::{self, Instance};
 use objects::string::Str;
 use objects::{
     BuiltinType, Exc, Gc, InstanceLayout, MethodDef, Name, NativeFn, PyResult, Raised, Rt, Type,
-    TypeFlags, attribute, attrs, call as object_call, container, intern, list, number, repr,
+    TypeFlags, attribute, attrs, call as object_call, container, intern, list, number, repr, set,
     string, tuple, typeops,
 };
 use std::fmt::Write;
@@ -1229,9 +1230,36 @@ fn frozen_stdlib_spec(vm: &mut VmThread, name: Value) -> PyResult<Option<Value>>
         directory.extend(parent.split('.'));
     }
     let directory = string::from_str(&mut vm.rt, &directory.to_string_lossy())?;
-    let finder = new_file_finder(vm, directory)?;
+    let finder = frozen_finder(vm, directory)?;
     let spec = file_find_spec(vm, finder, name, Value::NONE)?;
     Ok((!spec.is_none()).then_some(spec))
+}
+
+/// The finders of the standard-library directories that hold [`FROZEN_STDLIB`] modules, by
+/// directory (a dict): private to the importer, so `sys.path_importer_cache` does not gain
+/// them, and kept so that each lists its directory once rather than per module.
+static FROZEN_FINDERS: StateKey = StateKey::new("import.frozen_finders");
+
+/// The interpreter's [`FROZEN_FINDERS`] dict, created on first use.
+fn frozen_finders(vm: &mut VmThread) -> PyResult<Gc<Dict>> {
+    let finders = vm.state(&FROZEN_FINDERS);
+    if !finders.is_unbound() {
+        return Ok(Gc::<Dict>::downcast(finders).expect("frozen finders"));
+    }
+    let finders = dict::new(&mut vm.rt)?;
+    vm.set_state(&FROZEN_FINDERS, finders);
+    Ok(Gc::<Dict>::downcast(finders).expect("new dict"))
+}
+
+/// The [`FROZEN_FINDERS`] finder of the standard-library directory `directory`.
+fn frozen_finder(vm: &mut VmThread, directory: Value) -> PyResult<Value> {
+    let finders = frozen_finders(vm)?;
+    if let Some(finder) = dict::lookup(&mut vm.rt, finders, directory)? {
+        return Ok(finder);
+    }
+    let finder = new_file_finder(vm, directory)?;
+    dict::setitem(&mut vm.rt, finders, directory, finder)?;
+    Ok(finder)
 }
 
 fn prefer_existing_spec(vm: &mut VmThread, name: Value, spec: Value) -> PyResult<Value> {
@@ -1307,32 +1335,57 @@ fn path_find_spec(
     target: Value,
 ) -> PyResult<Value> {
     let path = if path.is_none() { sys_paths(vm)? } else { path };
-    let spec = path_get_spec(vm, fullname, path, target)?;
-    if spec.is_none() {
-        return Ok(Value::NONE);
-    }
-    let loader = get_attr(&mut vm.rt, spec, "loader")?;
-    if !loader.is_none() {
-        return Ok(spec);
-    }
-    let portions = get_attr(&mut vm.rt, spec, "submodule_search_locations")?;
-    if !number::truthy(&mut vm.rt, portions)? {
-        return Ok(Value::NONE);
-    }
+    let portions = match search_path(vm, fullname, path, target)? {
+        PathSearch::Spec(spec) => return Ok(spec),
+        PathSearch::Portions(Some(portions)) if list::len(portions) != 0 => {
+            portions.value(&vm.rt)
+        }
+        PathSearch::Portions(_) => return Ok(Value::NONE),
+    };
+    let spec = new_spec(vm, fullname, Value::NONE, Value::NONE, portions)?;
+    clear_initializing(&mut vm.rt, spec)?;
     let locations = new_namespace_path(vm, fullname, portions)?;
     set_attr(&mut vm.rt, spec, "submodule_search_locations", locations)?;
     set_attr(&mut vm.rt, spec, "origin", Value::NONE)?;
     Ok(spec)
 }
 
+/// `PathFinder._get_spec`: the spec a path entry of `path` has for `fullname`, else a
+/// loader-less spec whose locations are the namespace portions found (maybe none).
 fn path_get_spec(
     vm: &mut VmThread,
     fullname: Value,
     path: Value,
     target: Value,
 ) -> PyResult<Value> {
-    let portions = list::from_slice(&mut vm.rt, &[])?;
-    let output = Gc::<list::List>::downcast(portions).expect("list");
+    let portions = match search_path(vm, fullname, path, target)? {
+        PathSearch::Spec(spec) => return Ok(spec),
+        PathSearch::Portions(Some(portions)) => portions.value(&vm.rt),
+        PathSearch::Portions(None) => list::from_slice(&mut vm.rt, &[])?,
+    };
+    let spec = new_spec(vm, fullname, Value::NONE, Value::NONE, portions)?;
+    clear_initializing(&mut vm.rt, spec)?;
+    Ok(spec)
+}
+
+/// What the entries of a search path know about a module ([`search_path`]).
+enum PathSearch {
+    /// The first spec that has a loader.
+    Spec(Value),
+    /// No such spec: the namespace portions the entries reported, in a list made for the
+    /// first entry that reported any.
+    Portions(Option<Gc<list::List>>),
+}
+
+/// Asks the finder of each string entry of `path` for `fullname`, as `PathFinder._get_spec`
+/// does, without building the loader-less spec of a module no entry has.
+fn search_path(
+    vm: &mut VmThread,
+    fullname: Value,
+    path: Value,
+    target: Value,
+) -> PyResult<PathSearch> {
+    let mut portions = None;
     let iterator = container::iter(&mut vm.rt, path)?;
     while let Some(entry) = container::next(&mut vm.rt, iterator)? {
         if Gc::<Str>::downcast(entry).is_none() {
@@ -1353,20 +1406,24 @@ fn path_get_spec(
         }
         let loader = get_attr(&mut vm.rt, spec, "loader")?;
         if !loader.is_none() {
-            return Ok(spec);
+            return Ok(PathSearch::Spec(spec));
         }
         let locations = get_attr(&mut vm.rt, spec, "submodule_search_locations")?;
         if locations.is_none() {
             return Err(vm.rt.raise(Exc::ImportError, "spec missing loader"));
         }
+        let output = if let Some(output) = portions {
+            output
+        } else {
+            let output = list::from_slice(&mut vm.rt, &[])?;
+            *portions.insert(Gc::<list::List>::downcast(output).expect("list"))
+        };
         let locations = container::iter(&mut vm.rt, locations)?;
         while let Some(location) = container::next(&mut vm.rt, locations)? {
             list::append(&mut vm.rt, output, location)?;
         }
     }
-    let spec = new_spec(vm, fullname, Value::NONE, Value::NONE, portions)?;
-    clear_initializing(&mut vm.rt, spec)?;
-    Ok(spec)
+    Ok(PathSearch::Portions(portions))
 }
 
 /// CPython's `_PyImport_GetImporter` for the launcher: whether a path importer (a directory, a
@@ -1632,6 +1689,12 @@ fn path_finder_invalidate(rt: &mut Rt, _this: Value) -> PyResult<Value> {
         &NAMESPACE_EPOCH,
         Value::int(epoch).unwrap_or(Value::int(0).expect("zero")),
     );
+    // The finders of the frozen standard-library modules are not in the importer cache.
+    let frozen = frozen_finders(vm)?;
+    let mut cursor = 0;
+    while let Some((_, finder)) = dict::next_item(frozen, &mut cursor) {
+        file_finder_invalidate(&mut vm.rt, finder)?;
+    }
     if let Some(ty) = vm.registered_type(&NAMESPACE_PATH_TYPE) {
         let namespace = Gc::<Dict>::downcast(ty.dict.get()).expect("type namespace");
         let epoch = vm.state(&NAMESPACE_EPOCH);
@@ -1687,6 +1750,7 @@ static FILE_FINDER_METHODS: &[MethodDef] = &[
         "invalidate_caches",
         NativeFn::NoArgs(file_finder_invalidate),
     ),
+    MethodDef::method("_fill_cache", NativeFn::NoArgs(file_finder_fill_cache)),
     MethodDef::method("__repr__", NativeFn::NoArgs(file_finder_repr)),
     MethodDef::method(
         "iter_modules",
@@ -1816,6 +1880,10 @@ fn file_finder_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value>
     let path = finder_absolute_path(rt, args[0])?;
     set_attr(rt, this, "path", path)?;
     set_attr(rt, this, "_path_mtime", Value::int(-1).expect("minus one"))?;
+    let listing = set::new(rt)?;
+    set_attr(rt, this, "_path_cache", listing)?;
+    let listing = set::new(rt)?;
+    set_attr(rt, this, "_relaxed_path_cache", listing)?;
     Ok(Value::NONE)
 }
 fn finder_absolute_path(rt: &mut Rt, path: Value) -> PyResult<Value> {
@@ -1902,79 +1970,320 @@ fn file_find_spec(
     fullname: Value,
     _target: Value,
 ) -> PyResult<Value> {
-    let name = text(fullname)
-        .ok_or_else(|| vm.rt.raise(Exc::TypeError, "module name must be a string"))?;
-    let leaf = name.rsplit('.').next().expect("module leaf");
-    // CPython's `FileFinder` matches names against a directory listing, which never holds a
-    // path separator: `__import__('/')` must not find the root directory.
-    if leaf.contains(std::path::is_separator) {
-        return Ok(Value::NONE);
-    }
+    let Some(name) = Gc::<Str>::downcast(fullname) else {
+        return Err(vm.rt.raise(Exc::TypeError, "module name must be a string"));
+    };
     let path = get_attr(&mut vm.rt, finder, "path")?;
-    let base = PathBuf::from(text(path).ok_or_else(|| {
-        vm.rt.raise(
-            Exc::TypeError,
-            format_args!(
-                "expected str, bytes or os.PathLike object, not {}",
-                vm.rt.type_name(path)
-            ),
-        )
-    })?);
-    let directory = base.join(leaf);
-    let is_directory = !leaf.is_empty() && directory.is_dir();
-    for package in [true, false] {
-        if package && !is_directory {
+    let mut candidate = finder_directory(
+        &mut vm.rt,
+        path,
+        "stat: path should be string, bytes, os.PathLike or integer",
+    )?;
+    refresh_listing(vm, finder, &candidate)?;
+    // `fullname.rpartition('.')[2]`, which keeps its casing for `__file__` and friends.
+    let length = string::len(name);
+    let tail = match (0..length)
+        .rev()
+        .find(|&index| string::code_point_at(name, index) == u32::from(b'.'))
+    {
+        Some(dot) => string::substring(&mut vm.rt, name, dot + 1, length)?,
+        None => fullname,
+    };
+    let (cache, listed_name) = if relax_case(vm)? {
+        let lower = get_attr(&mut vm.rt, tail, "lower")?;
+        let lowered = object_call::call(&mut vm.rt, lower, &[], Value::NONE)?;
+        let cache = get_attr(&mut vm.rt, finder, "_relaxed_path_cache")?;
+        (cache, lowered)
+    } else {
+        (get_attr(&mut vm.rt, finder, "_path_cache")?, tail)
+    };
+    let tail = Gc::<Str>::downcast(tail).expect("module name tail");
+    let cache_module = Gc::<Str>::downcast(listed_name)
+        .ok_or_else(|| vm.rt.raise(Exc::TypeError, "module name must be a string"))?;
+    // A listed name may be a directory, and thus a package; without an `__init__` file it is
+    // a namespace portion unless a module file is found below.
+    let mut namespace = None;
+    if listed(&mut vm.rt, cache, listed_name)? {
+        let root = directory_prefix(&mut candidate);
+        let _ = write!(candidate, "{}", *tail);
+        let base = candidate.len();
+        candidate.push_str("/__init__");
+        let init = candidate.len();
+        let mut loaders = Loaders::of(&mut vm.rt, finder)?;
+        while let Some((suffix, class)) = loaders.next(&mut vm.rt)? {
+            candidate.truncate(init);
+            let _ = write!(candidate, "{}", *suffix);
+            if Path::new(&candidate).is_file() {
+                let location = string::from_str(&mut vm.rt, &candidate[..base])?;
+                let locations = list::from_slice(&mut vm.rt, &[location])?;
+                return file_spec(vm, fullname, class, &candidate, locations);
+            }
+        }
+        candidate.truncate(base);
+        if Path::new(&candidate).is_dir() {
+            namespace = Some(string::from_str(&mut vm.rt, &candidate)?);
+        }
+        candidate.truncate(root);
+    }
+    let mut loaders = Loaders::of(&mut vm.rt, finder)?;
+    while let Some((suffix, class)) = loaders.next(&mut vm.rt)? {
+        let file_name = string::concat(&mut vm.rt, cache_module, suffix)?;
+        if !listed(&mut vm.rt, cache, file_name)? {
             continue;
         }
-        let loaders = get_attr(&mut vm.rt, finder, "_loaders")?;
-        let mut index = 0;
-        while index < container::len(&mut vm.rt, loaders)? {
-            let key = objects::int::from_i64(&mut vm.rt, index as i64)?;
-            let pair = container::getitem(&mut vm.rt, loaders, key)?;
-            let (suffix, class) = import_pair(&mut vm.rt, pair)?;
-            let suffix = text(suffix)
-                .ok_or_else(|| vm.rt.raise(Exc::TypeError, "file suffix must be a string"))?;
-            let file = if package {
-                directory.join(format!("__init__{suffix}"))
-            } else {
-                base.join(format!("{leaf}{suffix}"))
-            };
-            index += 1;
-            if !file.is_file() {
-                continue;
-            }
-            let file = string::from_str(&mut vm.rt, &file.to_string_lossy())?;
-            let loader = if Some(class)
-                == vm
-                    .registered_type(&SOURCE_LOADER_TYPE)
-                    .map(|ty| ty.value(&vm.rt))
-            {
-                new_loader(vm, fullname, file, LoaderKind::Source)?
-            } else {
-                object_call::call(&mut vm.rt, class, &[fullname, file], Value::NONE)?
-            };
-            let locations = if package {
-                let location = string::from_str(&mut vm.rt, &directory.to_string_lossy())?;
-                list::from_slice(&mut vm.rt, &[location])?
-            } else {
-                Value::NONE
-            };
-            let spec = new_spec(vm, fullname, loader, file, locations)?;
-            clear_initializing(&mut vm.rt, spec)?;
-            return Ok(spec);
+        let root = directory_prefix(&mut candidate);
+        candidate.truncate(root);
+        let _ = write!(candidate, "{}{}", *tail, *suffix);
+        if Path::new(&candidate).is_file() {
+            return file_spec(vm, fullname, class, &candidate, Value::NONE);
         }
     }
-    if is_directory {
-        let directory = string::from_str(&mut vm.rt, &directory.to_string_lossy())?;
-        let locations = list::from_slice(&mut vm.rt, &[directory])?;
-        let spec = new_spec(vm, fullname, Value::NONE, Value::NONE, locations)?;
-        clear_initializing(&mut vm.rt, spec)?;
-        return Ok(spec);
+    let Some(location) = namespace else {
+        return Ok(Value::NONE);
+    };
+    let locations = list::from_slice(&mut vm.rt, &[location])?;
+    let spec = new_spec(vm, fullname, Value::NONE, Value::NONE, locations)?;
+    clear_initializing(&mut vm.rt, spec)?;
+    Ok(spec)
+}
+
+/// The spec of module `fullname` found at `path`, loaded by `class(fullname, path)`
+/// (`FileFinder._get_spec`); `locations` is the package's search path, `None` for a module.
+/// As `spec_from_file_location` does, the origin is `path` made absolute, which matters only
+/// for a finder whose own path is relative.
+fn file_spec(
+    vm: &mut VmThread,
+    fullname: Value,
+    class: Value,
+    path: &str,
+    locations: Value,
+) -> PyResult<Value> {
+    let file = string::from_str(&mut vm.rt, path)?;
+    let loader = if Some(class)
+        == vm
+            .registered_type(&SOURCE_LOADER_TYPE)
+            .map(|ty| ty.value(&vm.rt))
+    {
+        new_loader(vm, fullname, file, LoaderKind::Source)?
+    } else {
+        object_call::call(&mut vm.rt, class, &[fullname, file], Value::NONE)?
+    };
+    let origin = if path.starts_with('/') {
+        file
+    } else if let Ok(current) = std::env::current_dir() {
+        let current = current.to_string_lossy();
+        let relative = path.strip_prefix("./").unwrap_or(path);
+        let absolute = format!("{}/{relative}", current.trim_end_matches('/'));
+        string::from_str(&mut vm.rt, &absolute)?
+    } else {
+        file
+    };
+    let spec = new_spec(vm, fullname, loader, origin, locations)?;
+    clear_initializing(&mut vm.rt, spec)?;
+    Ok(spec)
+}
+
+/// A finder's `_loaders` as `for suffix, loader_class in self._loaders` visits them: an exact
+/// list by index (so a list that changes meanwhile is read as Python reads it), anything
+/// else through its iterator.
+enum Loaders {
+    /// The list and the index of the next pair.
+    List(Gc<list::List>, usize),
+    /// The iterator of another iterable.
+    Iterator(Value),
+}
+
+impl Loaders {
+    /// Starts iterating `finder._loaders`.
+    fn of(rt: &mut Rt, finder: Value) -> PyResult<Self> {
+        let loaders = get_attr(rt, finder, "_loaders")?;
+        match Gc::<list::List>::exact(loaders) {
+            Some(list) => Ok(Self::List(list, 0)),
+            None => container::iter(rt, loaders).map(Self::Iterator),
+        }
+    }
+
+    /// The next `(suffix, loader class)` pair; the `TypeError` of `name + suffix` for a suffix
+    /// that is no string.
+    fn next(&mut self, rt: &mut Rt) -> PyResult<Option<(Gc<Str>, Value)>> {
+        let pair = match self {
+            Self::List(list, index) => {
+                *index += 1;
+                list::item_at(*list, *index - 1)
+            }
+            Self::Iterator(iterator) => container::next(rt, *iterator)?,
+        };
+        let Some(pair) = pair else {
+            return Ok(None);
+        };
+        let (suffix, class) = import_pair(rt, pair)?;
+        let Some(suffix) = Gc::<Str>::downcast(suffix) else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "can only concatenate str (not \"{}\") to str",
+                    rt.type_name(suffix)
+                ),
+            ));
+        };
+        Ok(Some((suffix, class)))
+    }
+}
+
+/// Whether importlib counts this platform's file systems as case-insensitive
+/// (`_CASE_INSENSITIVE_PLATFORMS`): a finder then also lists its directory lower-cased, for
+/// the imports made while `PYTHONCASEOK` is set ([`relax_case`]).
+const CASE_INSENSITIVE_PLATFORM: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "cygwin"
+));
+
+/// importlib's `_relax_case()`: whether `PYTHONCASEOK` is a key of `posix.environ` (the
+/// mapping behind `os.environ`, so it can change at run time) on a case-insensitive
+/// platform; never under `-E`.
+fn relax_case(vm: &mut VmThread) -> PyResult<bool> {
+    if !CASE_INSENSITIVE_PLATFORM || crate::program::flags(vm).ignore_environment {
+        return Ok(false);
+    }
+    let modules = original_modules(vm)?;
+    let name = intern::intern_static(&mut vm.rt, "posix")?;
+    let Some(posix) = dict::lookup(&mut vm.rt, modules, name)? else {
+        // Nothing has changed `os.environ` before `posix` exists.
+        return Ok(std::env::var_os("PYTHONCASEOK").is_some());
+    };
+    let environ = get_attr(&mut vm.rt, posix, "environ")?;
+    let key = objects::bytes::from_bytes(&mut vm.rt, b"PYTHONCASEOK")?;
+    container::contains(&mut vm.rt, environ, key)
+}
+
+/// `name in cache` for a finder's directory listing: an exact set probed with an exact
+/// string runs no Python.
+fn listed(rt: &mut Rt, cache: Value, name: Value) -> PyResult<bool> {
+    match set::lookup_fast(rt, cache, name) {
+        Some(found) => Ok(found),
+        None => container::contains(rt, cache, name),
+    }
+}
+
+/// The text of a finder's `path`. importlib uses `self.path or _os.getcwd()`, so a false
+/// value of another type is the empty path (the current directory); any other value raises
+/// the `TypeError` of the `os` function named in `expected`.
+fn finder_directory(rt: &mut Rt, path: Value, expected: &str) -> PyResult<String> {
+    if let Some(directory) = text(path) {
+        return Ok(directory);
+    }
+    if !number::truthy(rt, path)? {
+        return Ok(String::new());
+    }
+    Err(rt.raise(
+        Exc::TypeError,
+        format_args!("{expected}, not {}", rt.type_name(path)),
+    ))
+}
+
+/// Makes the finder directory in `directory` the prefix importlib's `_path_join` puts before
+/// a file name: trailing separators dropped, then one separator unless the directory is
+/// empty. Returns the prefix's length; applying it again changes nothing.
+fn directory_prefix(directory: &mut String) -> usize {
+    if !directory.is_empty() {
+        directory.truncate(directory.trim_end_matches('/').len());
+        directory.push('/');
+    }
+    directory.len()
+}
+
+/// Brings a finder's listing up to date before a lookup, as `FileFinder.find_spec` does:
+/// `_fill_cache()` runs when the mtime of `directory` (the finder's path; `-1` when it cannot
+/// be statted) differs from `_path_mtime`, which then records it.
+fn refresh_listing(vm: &mut VmThread, finder: Value, directory: &str) -> PyResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = if directory.is_empty() {
+        std::env::current_dir().and_then(std::fs::metadata)
+    } else {
+        std::fs::metadata(directory)
+    };
+    let mtime = metadata.map_or(Value::int(-1).expect("minus one"), |metadata| {
+        // `os.stat_result.st_mtime`.
+        Value::from_f64(metadata.mtime() as f64 + metadata.mtime_nsec() as f64 * 1e-9)
+    });
+    let known = get_attr(&mut vm.rt, finder, "_path_mtime")?;
+    if !objects::compare::compare_bool(&mut vm.rt, mtime, known, objects::RichOp::Ne)? {
+        return Ok(());
+    }
+    if unshadowed_native(vm, finder, &FILE_FINDER_TYPE, "_fill_cache")? {
+        file_finder_fill_cache(&mut vm.rt, finder)?;
+    } else {
+        let fill = get_attr(&mut vm.rt, finder, "_fill_cache")?;
+        object_call::call(&mut vm.rt, fill, &[], Value::NONE)?;
+    }
+    set_attr(&mut vm.rt, finder, "_path_mtime", mtime)
+}
+
+/// `FileFinder._fill_cache()`: `_path_cache` becomes the set of the names `os.listdir` gives
+/// for the finder's directory, empty when the directory is gone, unreadable or no directory;
+/// on a case-insensitive platform `_relaxed_path_cache` becomes those names lower-cased.
+fn file_finder_fill_cache(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = get_attr(rt, this, "path")?;
+    let directory = finder_directory(
+        rt,
+        path,
+        "listdir: path should be string, bytes, os.PathLike, integer or None",
+    )?;
+    let entries = if directory.is_empty() {
+        std::env::current_dir().and_then(std::fs::read_dir)
+    } else {
+        std::fs::read_dir(&directory)
+    };
+    let entries = match entries {
+        Ok(entries) => Some(entries),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            None
+        }
+        Err(error) => return Err(os_error(rt, error, Path::new(&directory))),
+    };
+    let names = set::new(rt)?;
+    let listing = Gc::<set::Set>::downcast(names).expect("new set");
+    let relaxed = if CASE_INSENSITIVE_PLATFORM {
+        Some(set::new(rt)?)
+    } else {
+        None
+    };
+    for entry in entries.into_iter().flatten() {
+        let file_name = entry
+            .map_err(|error| os_error(rt, error, Path::new(&directory)))?
+            .file_name();
+        let name = if let Some(name) = file_name.to_str() {
+            string::from_str(rt, name)?
+        } else {
+            // `os.listdir` decodes names with the file-system encoding and error handler.
+            let errors = intern::intern_static(rt, "surrogateescape")?;
+            objects::bytes::decode(rt, file_name.as_bytes(), Value::MISSING, errors)?
+        };
+        set::add(rt, listing, name)?;
+        if let Some(relaxed) = relaxed {
+            let lower = get_attr(rt, name, "lower")?;
+            let lowered = object_call::call(rt, lower, &[], Value::NONE)?;
+            set::add_any(rt, relaxed, lowered)?;
+        }
+    }
+    set_attr(rt, this, "_path_cache", names)?;
+    if let Some(relaxed) = relaxed {
+        set_attr(rt, this, "_relaxed_path_cache", relaxed)?;
     }
     Ok(Value::NONE)
 }
 fn file_finder_invalidate(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    // This finder stats candidates directly rather than retaining a directory listing.
     set_attr(rt, this, "_path_mtime", Value::int(-1).expect("minus one"))?;
     Ok(Value::NONE)
 }
@@ -2337,7 +2646,7 @@ fn handle_fromlist(
     vm.rt.check_native_stack(" while importing a module")?;
     let iterator = container::iter(&mut vm.rt, fromlist)?;
     while let Some(item) = container::next(&mut vm.rt, iterator)? {
-        let Some(item_text) = text(item) else {
+        let Some(item_name) = Gc::<Str>::downcast(item) else {
             let context = match context {
                 FromList::Explicit => "``from list''".to_owned(),
                 FromList::All => format!("{}.__all__", module_name(vm, module)?),
@@ -2350,7 +2659,7 @@ fn handle_fromlist(
                 ),
             ));
         };
-        if item_text == "*" {
+        if string::single_code_point(item_name) == Some(u32::from(b'*')) {
             if matches!(context, FromList::Explicit) {
                 let all_key = vm.rt.name(Name::All);
                 if let Some(all) = attribute::getattr_opt(&mut vm.rt, module, all_key)? {
@@ -2358,7 +2667,7 @@ fn handle_fromlist(
                 }
             }
         } else if attribute::getattr_opt(&mut vm.rt, module, item)?.is_none() {
-            let full = format!("{}.{item_text}", module_name(vm, module)?);
+            let full = format!("{}.{}", module_name(vm, module)?, *item_name);
             if find_and_load(vm, &full).is_err() {
                 if !vm.rt.pending_matches(Exc::ModuleNotFoundError) {
                     return Err(vm.rt.raised());
