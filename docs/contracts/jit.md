@@ -1666,7 +1666,8 @@ reaches).
 - **Floats**: `ucomisd` with operands swapped so the "above" conditions (false on unordered)
   decide; `EQ`/`NE` also test parity; `MIN`/`MAX` are `minsd`/`maxsd b, a`, which is Python's
   `b < a ? b : a` exactly; `floor`/`ceil`/`trunc` use SSE4.1 `roundsd` (without it a trace
-  using them aborts); `CONV flt→int` truncates, converts back and compares (unordered exits).
+  using them aborts); `MULERR` is the one VEX instruction, `vfmsub231sd` (FMA3: the recorder
+  asks `target::fused_multiply()` before it emits the op); `CONV flt→int` truncates, converts back and compares (unordered exits).
 - **Not yet**: loop-start alignment (needs a second assembly pass), the allocation ops
   (`NEWTUPLE`/`NEWLIST`/`NEWOBJ`) and sunk allocations, side traces (linking uses
   `patch_exit`).

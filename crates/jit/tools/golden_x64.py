@@ -325,6 +325,10 @@ def groups():
             out.append("roundsd %s, %s, %d" % (XMM[i], XMM[(i + imm) % 16], imm))
     for m in COMPACT:
         out.append("roundsd %s, %s, 9" % (XMM[len(m) % 16], mem("qword", m)))
+    for i in range(16):
+        for j in [0, 3, 8, 15]:
+            out.append("vfmsub231sd %s, %s, %s"
+                       % (XMM[i], XMM[(i + j) % 16], XMM[(i * 5 + j + 1) % 16]))
     g["sse"] = out
     return g
 

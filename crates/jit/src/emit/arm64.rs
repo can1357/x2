@@ -1739,6 +1739,11 @@ pub const fn fp2(op: Fp2, rd: Fpr, rn: Fpr, rm: Fpr) -> u32 {
     0x1e60_0800 | rm.code() << 16 | (op as u32) << 12 | rn.code() << 5 | rd.code()
 }
 
+/// `fnmsub dd, dn, dm, da`: `dn * dm - da`, rounded once.
+pub const fn fnmsub(rd: Fpr, rn: Fpr, rm: Fpr, ra: Fpr) -> u32 {
+    0x1f60_8000 | rm.code() << 16 | ra.code() << 10 | rn.code() << 5 | rd.code()
+}
+
 /// The one-source FP operations.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Fp1 {

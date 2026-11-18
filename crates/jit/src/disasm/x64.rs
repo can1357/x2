@@ -258,6 +258,32 @@ impl Decoder<'_> {
         })
     }
 
+    /// The three-byte VEX instruction the emitter produces: `vfmsub231sd` on registers
+    /// (`VEX.DDS.LIG.66.0F38.W1 BB /r`).
+    fn vex(&mut self) -> Option<(String, Option<i64>)> {
+        let (high, low) = (self.u8()?, self.u8()?);
+        // Map 0F38, X clear (no index), W set, scalar, the `66` prefix.
+        if high & 0x5f != 0x42 || low & 0x87 != 0x81 || self.u8()? != 0xbb {
+            return None;
+        }
+        let modrm = self.u8()?;
+        if modrm & 0xc0 != 0xc0 {
+            return None;
+        }
+        let dst = ((!high >> 4) & 8) | ((modrm >> 3) & 7);
+        let a = (!low >> 3) & 0xf;
+        let b = ((!high >> 2) & 8) | (modrm & 7);
+        Some((
+            format!(
+                "vfmsub231sd {}, {}, {}",
+                XMM[usize::from(dst)],
+                XMM[usize::from(a)],
+                XMM[usize::from(b)]
+            ),
+            None,
+        ))
+    }
+
     #[expect(clippy::too_many_lines, reason = "one arm per one-byte opcode group")]
     fn insn(&mut self) -> Option<(String, Option<i64>)> {
         let mut op = self.u8()?;
@@ -269,6 +295,9 @@ impl Decoder<'_> {
                 _ => break,
             }
             op = self.u8()?;
+        }
+        if op == 0xc4 && !self.opsize && self.rep.is_none() && !self.cs {
+            return self.vex();
         }
         if op & 0xf0 == 0x40 {
             self.rex = op;

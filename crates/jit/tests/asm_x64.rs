@@ -564,6 +564,48 @@ fn float_operations_match_the_interpreter() {
     }
 }
 
+/// The rounding error of a product (`MULERR`), of two values and of a square, with both
+/// operands live after it.
+const PRODUCT_ERRORS: &str = "0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 8 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > flt SLOAD #0 #0x1
+0003 > flt SLOAD #1 #0x1
+0004 flt MULERR 0002 0003
+0005 flt MULERR 0002 0002
+0006 flt MUL 0002 0003
+0007 flt MULERR 0006 0004
+0008 flt ADD 0002 0003
+snap 1 ins 0009 pc 1 top 8 depth 0 flags 0 count 0 mcofs 0 [ 2:0004 3:0005 4:0006 5:0007 6:0008 ]
+0009 > nil NE 0002 0003
+snap 2 ins 0010 pc 2 top 8 depth 0 flags 0 count 0 mcofs 0 [ 2:0004 3:0005 4:0006 5:0007 6:0008 ]
+";
+
+#[test]
+fn product_errors_match_the_interpreter() {
+    if !jit::target::fused_multiply() {
+        // No FMA3 on this host: the recorder never emits the instruction.
+        return;
+    }
+    let mut machine = Machine::new();
+    let text = format!("{PRELUDE}{PRODUCT_ERRORS}");
+    let tiny = f64::EPSILON;
+    let cases = [
+        (1.0 + tiny, 1.0 + tiny),
+        (1.0 + tiny, 1.0 - tiny),
+        (3.0, 2.0),
+        (0.1, 0.3),
+        (-1e155 / 3.0, 1e150 / 7.0),
+        (1.25e-150, 3.0e-150),
+        (0.0, -5.0),
+        (f64::NAN, 1.0),
+        (f64::INFINITY, 2.0),
+    ];
+    for (x, y) in cases {
+        check(&mut machine, &text, &[flt(x), flt(y)]);
+    }
+}
+
 /// One compare guard of `op` on two `ty` slots: exit 1 when it fails, 2 when it holds.
 fn compare_trace(op: &str, ty: &str) -> String {
     format!(

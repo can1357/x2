@@ -406,6 +406,14 @@ fn encode(line: &str) -> R<u32> {
         };
         return enc(ldst_pair(op, reg(ops[0])?, reg(ops[1])?, addr));
     }
+    if mnemonic == "fnmsub" {
+        return Ok(fnmsub(
+            fpr(ops[0])?,
+            fpr(ops[1])?,
+            fpr(ops[2])?,
+            fpr(ops[3])?,
+        ));
+    }
     if let Some(op) = lookup(&FP2, mnemonic) {
         return Ok(fp2(op, fpr(ops[0])?, fpr(ops[1])?, fpr(ops[2])?));
     }

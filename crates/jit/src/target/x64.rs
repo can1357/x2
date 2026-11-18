@@ -230,16 +230,27 @@ pub const fn rel32_reaches(from: u64, to: u64) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Sse41(());
 
+/// Proof that the CPU running the generated code supports FMA3 (`vfmsub231sd`).
+///
+/// Obtained from [`CpuFeatures::fma3`]; the encoder's fused multiply methods require it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Fma(());
+
 /// Optional instruction-set extensions of the CPU the generated code will run on.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct CpuFeatures {
     /// SSE4.1 (`roundsd` for `floor`, `ceil` and `trunc`).
     pub sse4_1: bool,
+    /// FMA3 with AVX (the fused multiply of `MULERR`).
+    pub fma: bool,
 }
 
 impl CpuFeatures {
     /// The baseline (SSE2 only).
-    pub const BASELINE: Self = Self { sse4_1: false };
+    pub const BASELINE: Self = Self {
+        sse4_1: false,
+        fma: false,
+    };
 
     /// The features of the running CPU; the baseline on non-x86-64 hosts.
     #[cfg_attr(
@@ -251,6 +262,9 @@ impl CpuFeatures {
         {
             Self {
                 sse4_1: std::arch::is_x86_feature_detected!("sse4.1"),
+                // (The VEX encoding needs the OS to keep the AVX state: `avx` says it does.)
+                fma: std::arch::is_x86_feature_detected!("fma")
+                    && std::arch::is_x86_feature_detected!("avx"),
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
@@ -262,5 +276,10 @@ impl CpuFeatures {
     /// The SSE4.1 capability, when available.
     pub const fn sse41(self) -> Option<Sse41> {
         if self.sse4_1 { Some(Sse41(())) } else { None }
+    }
+
+    /// The FMA3 capability, when available.
+    pub const fn fma3(self) -> Option<Fma> {
+        if self.fma { Some(Fma(())) } else { None }
     }
 }

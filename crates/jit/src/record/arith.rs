@@ -31,7 +31,7 @@ use objects::string::Str;
 use vm::dunder::Operator;
 
 use crate::helpers;
-use crate::ir::ops::conv_mode;
+use crate::ir::ops::{FPM_SQRT, conv_mode};
 use crate::ir::{IrOp, IrRef, IrType};
 use crate::record::calls::{self, OperandRef};
 use crate::record::{Abort, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, generic};
@@ -570,7 +570,11 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             rec.scratch = Scratch {
                 x,
                 y,
-                mode: Mode::None,
+                mode: if binary == BinOp::Pow && vx.is_float() {
+                    Mode::Power(vx.as_f64().to_bits())
+                } else {
+                    Mode::None
+                },
             };
         }
     }
@@ -622,7 +626,13 @@ pub(super) fn after(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         Op::POS | Op::NEG | Op::INVERT if mode == Mode::BigInt => big_unary(rec, insn, x, result),
         Op::POS | Op::NEG | Op::INVERT => unary(rec, insn, x, result),
         _ if mode == Mode::BigInt => big_binary(rec, insn, x, y, result),
-        _ => binary(rec, insn, x, y, result),
+        _ => {
+            let base = match mode {
+                Mode::Power(bits) => Some(f64::from_bits(bits)),
+                _ => None,
+            };
+            binary(rec, insn, x, y, base, result)
+        }
     }
 }
 
@@ -658,8 +668,16 @@ fn unary(rec: &mut Recorder, insn: &Insn, x: IrRef, result: Value) -> RecResult<
     Ok(())
 }
 
-/// A binary operator on numbers whose result is `result`.
-fn binary(rec: &mut Recorder, insn: &Insn, x: IrRef, y: IrRef, result: Value) -> RecResult<()> {
+/// A binary operator on numbers whose result is `result`; `base` is the `float` left operand
+/// of a `**` as the recording met it.
+fn binary(
+    rec: &mut Recorder,
+    insn: &Insn,
+    x: IrRef,
+    y: IrRef,
+    base: Option<f64>,
+    result: Value,
+) -> RecResult<()> {
     let Some(op) = binop(insn.op) else {
         return rec.generic_after(insn);
     };
@@ -694,7 +712,7 @@ fn binary(rec: &mut Recorder, insn: &Insn, x: IrRef, y: IrRef, result: Value) ->
                 nonzero(rec, y)?;
                 helpers::call(rec, helpers::FLT_MOD, &[x, y])?
             }
-            BinOp::Pow => flt_pow(rec, x, y)?,
+            BinOp::Pow => flt_pow(rec, x, y, base)?,
             _ => return rec.generic_after(insn),
         }
     } else {
@@ -767,13 +785,83 @@ fn big_unary(rec: &mut Recorder, insn: &Insn, x: IrRef, result: Value) -> RecRes
     Ok(())
 }
 
-/// `x ** y` on `flt` operands. With a constant finite nonzero exponent,
-/// `float::positive_power` (`helpers::POW`, a pure call): for a half-integer exponent on a
-/// base guarded inside `halfpow::base_range`, where the power is finite (ADR 0160); else on a
-/// base guarded positive, its result guarded finite. There `float.__pow__` computes exactly
-/// that, and every other base (zero, negative, NaN, out of range) or an overflow exits to
-/// the interpreter. Otherwise the `FLT_POW` helper.
-fn flt_pow(rec: &mut Recorder, x: IrRef, y: IrRef) -> RecResult<IrRef> {
+/// The largest `|2 * exponent|` of a half-integer power computed inline ([`flt_pow`]): 24
+/// to 40 float operations.
+const INLINE_TWICE: i32 = 7;
+
+/// [`halfpow::Ops`] that emits the operations into the trace.
+struct TraceOps<'a>(&'a mut Recorder);
+
+impl TraceOps<'_> {
+    fn flt(&mut self, op: IrOp, a: IrRef, b: IrRef) -> RecResult<IrRef> {
+        self.0.emit(op, IrType::FLT, a.0, b.0)
+    }
+}
+
+impl halfpow::Ops for TraceOps<'_> {
+    type Value = IrRef;
+    type Error = Abort;
+
+    fn constant(&mut self, value: f64) -> RecResult<IrRef> {
+        self.0.kflt(value)
+    }
+    fn sqrt(&mut self, a: IrRef) -> RecResult<IrRef> {
+        self.0.emit(IrOp::FPMATH, IrType::FLT, a.0, FPM_SQRT)
+    }
+    fn add(&mut self, a: IrRef, b: IrRef) -> RecResult<IrRef> {
+        self.flt(IrOp::ADD, a, b)
+    }
+    fn sub(&mut self, a: IrRef, b: IrRef) -> RecResult<IrRef> {
+        self.flt(IrOp::SUB, a, b)
+    }
+    fn mul(&mut self, a: IrRef, b: IrRef) -> RecResult<IrRef> {
+        self.flt(IrOp::MUL, a, b)
+    }
+    fn div(&mut self, a: IrRef, b: IrRef) -> RecResult<IrRef> {
+        self.flt(IrOp::DIV, a, b)
+    }
+    fn mul_error(&mut self, a: IrRef, b: IrRef) -> RecResult<IrRef> {
+        self.flt(IrOp::MULERR, a, b)
+    }
+}
+
+/// The half-integer power `x ** (n / 2)` as trace instructions, for `x` guarded inside
+/// `halfpow::base_range(n)`: the fast path of `halfpow::half_power` (the same operations in
+/// the same order, each correctly rounded, so the same value) under a guard that its two
+/// candidates agree, which is the test `half_power` makes before it falls back to exact
+/// integer arithmetic. `None` when the candidates differ for `now` (the base the recording
+/// met: the guard would fail at once), the host has no fused multiply, or `n` is large.
+fn inline_half_power(
+    rec: &mut Recorder,
+    x: IrRef,
+    n: i32,
+    now: Option<f64>,
+) -> RecResult<Option<IrRef>> {
+    let Some(now) = now else {
+        return Ok(None);
+    };
+    if n.abs() > INLINE_TWICE || !crate::target::fused_multiply() {
+        return Ok(None);
+    }
+    let Ok((more, less)) = halfpow::candidates(&mut halfpow::F64, now, n);
+    if more.to_bits() != less.to_bits() {
+        return Ok(None);
+    }
+    let (more, less) = halfpow::candidates(&mut TraceOps(rec), x, n)?;
+    if more != less {
+        rec.guard(IrOp::EQ, more, less)?;
+    }
+    Ok(Some(more))
+}
+
+/// `x ** y` on `flt` operands. With a constant finite nonzero exponent: for a half-integer
+/// exponent on a base guarded inside `halfpow::base_range`, where the power is finite (ADR
+/// 0160), [`inline_half_power`] or `float::positive_power` (`helpers::POW`, a pure call);
+/// else that call on a base guarded positive, its result guarded finite. There
+/// `float.__pow__` computes exactly that, and every other base (zero, negative, NaN, out of
+/// range) or an overflow exits to the interpreter. Otherwise the `FLT_POW` helper. `base` is
+/// the base as the recording met it.
+fn flt_pow(rec: &mut Recorder, x: IrRef, y: IrRef, base: Option<f64>) -> RecResult<IrRef> {
     let exponent = rec.ir().const_raw(y).map(f64::from_bits);
     if rec.ty(y) == IrType::FLT
         && let Some(exponent) = exponent
@@ -785,6 +873,9 @@ fn flt_pow(rec: &mut Recorder, x: IrRef, y: IrRef) -> RecResult<IrRef> {
             let (low, high) = (rec.kflt(low)?, rec.kflt(high)?);
             rec.guard(IrOp::GE, x, low)?;
             rec.guard(IrOp::LE, x, high)?;
+            if let Some(power) = inline_half_power(rec, x, n, base)? {
+                return Ok(power);
+            }
             return helpers::call(rec, helpers::POW, &[x, y]);
         }
         let zero = rec.kflt(0.0)?;

@@ -159,7 +159,7 @@ fold_rules! {
     (ADDOV | SUBOV | MULOV | FLOORDIV | MOD | ADD | SUB | BAND | BOR | BXOR | MIN | MAX, KINT, KINT) => kfold;
     (NEG | ABS | BNOT | CONV | BOX, KINT, any) => kfold;
     (PSHL | PSAR, KINT, KI64) => kfold;
-    (ADD | SUB | MUL | DIV | MIN | MAX, KFLT, KFLT) => kfold;
+    (ADD | SUB | MUL | DIV | MIN | MAX | MULERR, KFLT, KFLT) => kfold;
     (NEG | ABS | FPMATH | CONV | BOX, KFLT, any) => kfold;
     (ADD | SUB | MUL | BAND | BOR | BXOR | BSHL | BSHR | BSAR | MIN | MAX, KI64, KI64) => kfold;
     (NEG | ABS | BNOT | CONV, KI64, any) => kfold;
@@ -697,6 +697,7 @@ fn eval(op: IrOp, t: IrType, a_t: IrType, a: u64, b: u64) -> Eval {
         IrOp::SUB if flt => Eval::Val(fr(f(a) - f(b))),
         IrOp::MUL if flt => Eval::Val(fr(f(a) * f(b))),
         IrOp::DIV => Eval::Val(fr(f(a) / f(b))),
+        IrOp::MULERR => Eval::Val(fr(f(a).mul_add(f(b), -(f(a) * f(b))))),
         IrOp::ADD => Eval::Val(normalize(base, a.wrapping_add(b))),
         IrOp::SUB => Eval::Val(normalize(base, a.wrapping_sub(b))),
         IrOp::MUL => Eval::Val(normalize(base, a.wrapping_mul(b))),

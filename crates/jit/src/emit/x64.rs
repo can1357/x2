@@ -11,7 +11,7 @@
 //! Scope: 64-bit mode only, the System V register file (16 GPRs, 16 XMM registers), integer
 //! operations in 32- and 64-bit sizes (plus the 8/16-bit loads and stores the backend needs),
 //! SSE2 scalar double arithmetic, and SSE4.1 `roundsd` behind the [`Sse41`] capability token.
-//! There is no x87 and no VEX/AVX. Operands follow Intel order: destination first.
+//! There is no x87, and of VEX/AVX only `vfmsub231sd` behind the [`Fma`] capability token. Operands follow Intel order: destination first.
 //!
 //! Encoding choices match the system assembler (`clang -masm=intel`), so the golden tests can
 //! compare bytes exactly: register-register ALU forms use the `r/m, r` opcode (`01 /r`, `89 /r`,
@@ -24,7 +24,7 @@
 //! [`Emitter::finish`] reports [`EmitError::Full`]. Branch range problems are reported by the
 //! branch methods themselves.
 
-use crate::target::x64::Sse41;
+use crate::target::x64::{Fma, Sse41};
 
 /// A general-purpose register, numbered by its hardware encoding.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -1641,6 +1641,19 @@ impl<'a> Emitter<'a> {
     /// `roundsd dst, src, imm8` (SSE4.1; `imm` is a [`Round`] value or any raw immediate).
     pub const fn roundsd_rr(&mut self, _: Sse41, dst: Xmm, src: Xmm, imm: u8) {
         self.rm_op_imm8(0x66, false, &[0x0f, 0x3a, 0x0b], dst.0, Rm::Reg(src.0), imm);
+    }
+
+    /// `vfmsub231sd dst, a, b` (FMA3): `dst = a * b - dst`, rounded once.
+    pub const fn vfmsub231sd_rrr(&mut self, _: Fma, dst: Xmm, a: Xmm, b: Xmm) {
+        // VEX.DDS.LIG.66.0F38.W1 BB /r: the three-byte prefix carries the inverted high
+        // bits of `dst` (R) and `b` (B), the opcode map, W, and the inverted `a` (vvvv).
+        let mut insn = Insn::new();
+        insn.byte(0xc4);
+        insn.byte((((dst.0 >> 3) ^ 1) << 7) | 0x40 | (((b.0 >> 3) ^ 1) << 5) | 0x02);
+        insn.byte(0x80 | ((!a.0 & 0xf) << 3) | 0x01);
+        insn.byte(0xbb);
+        insn.byte(0xc0 | ((dst.0 & 7) << 3) | (b.0 & 7));
+        self.put(&insn);
     }
 
     /// `roundsd dst, qword [mem], imm8` (SSE4.1).

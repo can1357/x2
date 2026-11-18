@@ -358,6 +358,8 @@ def fp():
     for op in ["fadd", "fsub", "fmul", "fdiv", "fmax", "fmin", "fmaxnm", "fminnm", "fnmul"]:
         for (d, n, m) in regs3:
             out.append("%s d%d, d%d, d%d" % (op, d, n, m))
+    for (d, n, m, a) in [(0, 1, 2, 3), (31, 30, 29, 28), (7, 7, 7, 7), (4, 9, 9, 4), (15, 0, 31, 16)]:
+        out.append("fnmsub d%d, d%d, d%d, d%d" % (d, n, m, a))
     for op in ["fmov", "fabs", "fneg", "fsqrt", "frintn", "frintp", "frintm", "frintz", "frinta", "frintx", "frinti"]:
         for (d, n, _) in regs3:
             out.append("%s d%d, d%d" % (op, d, n))

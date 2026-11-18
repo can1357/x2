@@ -204,9 +204,12 @@ fn branch_result(result: Result<(), EmitError>) -> Result<(), String> {
 /// Emits the instruction described by `mnemonic` and `ops`.
 fn dispatch(e: &mut Emitter, mnemonic: &str, ops: &[Op]) -> Result<(), String> {
     use Op::*;
-    let sse41 = CpuFeatures { sse4_1: true }
-        .sse41()
-        .ok_or("no SSE4.1 token")?;
+    let features = CpuFeatures {
+        sse4_1: true,
+        fma: true,
+    };
+    let sse41 = features.sse41().ok_or("no SSE4.1 token")?;
+    let fma = features.fma3().ok_or("no FMA token")?;
     if let Some(op) = alu_op(mnemonic) {
         match *ops {
             [R(w, dst), R(_, src)] => e.alu_rr(op, w, dst, src),
@@ -363,6 +366,7 @@ fn dispatch(e: &mut Emitter, mnemonic: &str, ops: &[Op]) -> Result<(), String> {
         ("cvttsd2si", &[R(w, dst), M(_, mem)]) => e.cvttsd2si_rm(w, dst, mem),
         ("cvtsd2si", &[R(w, dst), X(src)]) => e.cvtsd2si_rr(w, dst, src),
         ("cvtsd2si", &[R(w, dst), M(_, mem)]) => e.cvtsd2si_rm(w, dst, mem),
+        ("vfmsub231sd", &[X(dst), X(a), X(b)]) => e.vfmsub231sd_rrr(fma, dst, a, b),
         ("roundsd", &[X(dst), X(src), I(mode)]) => e.roundsd_rr(sse41, dst, src, imm(mode)?),
         ("roundsd", &[X(dst), M(_, mem), I(mode)]) => e.roundsd_rm(sse41, dst, mem, imm(mode)?),
         _ => return Err("unmapped instruction form".into()),
@@ -667,4 +671,5 @@ fn register_sets_follow_the_contract() {
     assert!(target::rel32_reaches(0x1000, 0x1000 + i32::MAX as u64));
     assert!(!target::rel32_reaches(0x1000, 0x1000 + (1 << 31)));
     assert!(CpuFeatures::BASELINE.sse41().is_none());
+    assert!(CpuFeatures::BASELINE.fma3().is_none());
 }

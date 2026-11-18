@@ -579,6 +579,10 @@ fn memory(w: u32, rt: u32, rn: u32, rm: u32) -> Option<String> {
 /// Scalar double FP: arithmetic, compares, `fcsel`, `fmov` (register, immediate, to/from a
 /// general register), `movi d`, and integer conversions.
 fn fp(w: u32, sf: bool, rd: u32, rn: u32, rm: u32) -> Option<String> {
+    if w & 0xffe0_8000 == 0x1f60_8000 {
+        let ra = field(w, 10, 5);
+        return Some(format!("fnmsub {}, {}, {}, {}", D(rd), D(rn), D(rm), D(ra)));
+    }
     if w & 0xffe0_0c00 == 0x1e60_0800 {
         let names = [
             "fmul", "fdiv", "fadd", "fsub", "fmax", "fmin", "fmaxnm", "fminnm", "fnmul",

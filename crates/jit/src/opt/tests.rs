@@ -1136,6 +1136,7 @@ impl Gen {
                     IrOp::DIV,
                     IrOp::MIN,
                     IrOp::MAX,
+                    IrOp::MULERR,
                 ]);
                 let (x, y) = (self.flt(), self.flt());
                 let r = self.plain(op, flt, x, y.0);

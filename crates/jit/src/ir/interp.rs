@@ -1008,6 +1008,7 @@ impl Machine<'_> {
             IrOp::SUB if flt => Some(fr(f(a) - f(b))),
             IrOp::MUL if flt => Some(fr(f(a) * f(b))),
             IrOp::DIV => Some(fr(f(a) / f(b))),
+            IrOp::MULERR => Some(fr(f(a).mul_add(f(b), -(f(a) * f(b))))),
             IrOp::ADD => Some(normalize(t, a.wrapping_add(b))),
             IrOp::SUB => Some(normalize(t, a.wrapping_sub(b))),
             IrOp::MUL => Some(normalize(t, a.wrapping_mul(b))),
@@ -1489,6 +1490,20 @@ G:K008/12/6/4/2 1:0002 3:0003 ]
         assert_eq!(int_op(IrOp::BXOR, -6, 3), Some(-7));
         assert_eq!(int_op(IrOp::MIN, 3, -2), Some(-2));
         assert_eq!(int_op(IrOp::MAX, 3, -2), Some(3));
+    }
+
+    #[test]
+    fn the_product_error_is_exact() {
+        // (1 + e)^2 = 1 + 2e + e^2: the product rounds e^2 away, and `MULERR` is it.
+        let e = f64::EPSILON;
+        assert_eq!(flt_op(IrOp::MULERR, 1.0 + e, 1.0 + e), (e * e).to_bits());
+        assert_eq!(flt_op(IrOp::MULERR, 1.0 + e, 1.0 - e), (-(e * e)).to_bits());
+        assert_eq!(flt_op(IrOp::MULERR, 3.0, 0.5), 0.0f64.to_bits());
+        let (a, b) = (0.1f64, 0.3f64);
+        assert_eq!(
+            flt_op(IrOp::MULERR, a, b),
+            a.mul_add(b, -(a * b)).to_bits()
+        );
     }
 
     /// `a op b` on wide ints (`i64`): the Python int an exit restores, or `None` when the

@@ -184,6 +184,8 @@ macro_rules! for_each_irop {
             /// the `CARG` chain op1 (the code constant, the spec, the parent function, two
             /// window values); guard: fails when the allocation fails.
             81 NEWFUNC [Alloc, Ref, No, M],
+            /// The rounding error of the `flt` product `a * b`, exactly: `fma(a, b, -(a * b))`.
+            82 MULERR [Pure, Ref, Ref, C],
         }
     };
 }
@@ -584,7 +586,7 @@ mod tests {
             assert_eq!(IrOp::from_u8(index as u8), Some(*op));
             assert_eq!(IrOp::from_name(op.name()), Some(*op));
         }
-        assert_eq!(IrOp::COUNT, 82);
+        assert_eq!(IrOp::COUNT, 83);
         assert_eq!(IrOp::from_u8(IrOp::COUNT as u8), None);
     }
 

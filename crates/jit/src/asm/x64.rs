@@ -60,7 +60,7 @@ use crate::ir::ops::{
 use crate::ir::types::box_bits;
 use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType};
 use crate::record::FRAME_CONT;
-use crate::target::x64::{self as target, CpuFeatures, Sse41};
+use crate::target::x64::{self as target, CpuFeatures, Fma, Sse41};
 
 /// The scratch GPR.
 const TMP: Gpr = Gpr::R11;
@@ -133,6 +133,8 @@ pub struct X64<'a> {
     self_link: Option<Fixup>,
     /// SSE4.1, when the CPU has it.
     sse41: Option<Sse41>,
+    /// FMA3, when the CPU has it.
+    fma: Option<Fma>,
     /// Buffer offset of the next free undo island entry ([`ISLAND_ENTRY`] bytes each).
     island: usize,
     /// Buffer offset of the end of the undo island.
@@ -191,6 +193,7 @@ impl<'a> X64<'a> {
             inverted: None,
             self_link: None,
             sse41: features.sse41(),
+            fma: features.fma3(),
             island: 0,
             island_end: 0,
         }
@@ -374,6 +377,7 @@ impl Backend for X64<'_> {
             IrOp::NEG | IrOp::ABS => neg_abs(cx, r, ins),
             IrOp::MIN | IrOp::MAX => min_max(cx, r, ins),
             IrOp::FPMATH => fpmath(cx, r, ins),
+            IrOp::MULERR => mul_error(cx, r, ins),
             IrOp::BAND | IrOp::BOR | IrOp::BXOR => bitop(cx, r, ins),
             IrOp::BNOT => bnot(cx, r, ins),
             IrOp::BSHL | IrOp::BSHR | IrOp::BSAR => raw_shift(cx, r, ins),
@@ -1456,6 +1460,27 @@ fn fp_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let right = fpr_src(cx, b, FPRS.without(dst))?;
     sse(cx, op, xmm(dst), right);
     cx.left(dst, a)
+}
+
+/// `MULERR a b`: the product into the destination, then `a * b` minus it in one rounding
+/// (`vfmsub231sd`). Both operands stay in registers other than the destination.
+fn mul_error(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let fma = cx.be.fma.ok_or(AsmError::Unsupported(IrOp::MULERR))?;
+    let (a, b) = (ins.ref1(), ins.ref2());
+    let dst = cx.dest(r, FPRS)?;
+    let left = cx.alloc1(a, FPRS.without(dst))?;
+    let right = if b == a {
+        left
+    } else {
+        cx.alloc1(b, FPRS.without(dst).without(left))?
+    };
+    // (Emitted backwards: the copy runs first.)
+    cx.be
+        .e
+        .vfmsub231sd_rrr(fma, xmm(dst), xmm(left), xmm(right));
+    cx.be.e.sse_rr(SseOp::Mul, xmm(dst), xmm(right));
+    cx.be.e.movaps_rr(xmm(dst), xmm(left));
+    Ok(())
 }
 
 /// `NEG` and `ABS`: floats flip or clear the sign; ints exit on the overflow of `-INT_MIN`.

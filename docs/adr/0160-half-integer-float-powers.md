@@ -37,6 +37,12 @@ interpreter's operation) and traces (`helpers::POW`, which is `float::positive_p
 constant half-integer exponent guards the base range instead of `x > 0` and needs no overflow
 guard). `x ** 0.5` is `math.sqrt(x)`.
 
+A trace computes a constant half-integer power of at most `±3.5` without the call: the
+recorder runs the same fast path over the trait with an implementation that emits IR (the
+product error is the `MULERR` instruction, a fused multiply) and guards that the two
+candidates agree; where they do not, the exit lets the interpreter take the exact path. On an
+x86-64 CPU without FMA3 the trace keeps the call.
+
 Everything else is unchanged and CPython's: zero, negative, infinite and NaN operands,
 `ZeroDivisionError`, the complex result of a negative base, `OverflowError`, bases outside the
 range above (where a power may overflow, underflow or have a subnormal remainder: the C library

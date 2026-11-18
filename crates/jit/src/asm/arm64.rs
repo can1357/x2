@@ -433,6 +433,7 @@ impl Backend for Arm64<'_> {
             IrOp::NEG | IrOp::ABS => neg_abs(cx, r, ins),
             IrOp::MIN | IrOp::MAX => min_max(cx, r, ins),
             IrOp::FPMATH => fpmath(cx, r, ins),
+            IrOp::MULERR => mul_error(cx, r, ins),
             IrOp::BAND | IrOp::BOR | IrOp::BXOR => bitop(cx, r, ins),
             IrOp::BNOT => bnot(cx, r, ins),
             IrOp::BSHL | IrOp::BSHR | IrOp::BSAR => raw_shift(cx, r, ins),
@@ -930,6 +931,28 @@ fn fp_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     };
     cx.be
         .emit(Ok(enc::fp2(op, fpr(dst), fpr(left), fpr(right))))
+}
+
+/// `MULERR a b`: the product into the destination, then `a * b` minus it in one rounding
+/// (`fnmsub`). Both operands stay in registers other than the destination.
+fn mul_error(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let (a, b) = (ins.ref1(), ins.ref2());
+    let dst = cx.dest(r, FPRS)?;
+    let left = cx.alloc1(a, FPRS.without(dst))?;
+    let right = if b == a {
+        left
+    } else {
+        cx.alloc1(b, FPRS.without(dst).without(left))?
+    };
+    // (Emitted backwards: the product runs first.)
+    cx.be.emit(Ok(enc::fnmsub(
+        fpr(dst),
+        fpr(left),
+        fpr(right),
+        fpr(dst),
+    )))?;
+    cx.be
+        .emit(Ok(enc::fp2(Fp2::Fmul, fpr(dst), fpr(left), fpr(right))))
 }
 
 /// `NEG` and `ABS`: floats flip or clear the sign; ints exit on the overflow of `-INT_MIN`.
