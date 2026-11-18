@@ -5,7 +5,9 @@
 //! [`compiler::write_listing`]; with `adaptive=True` every site-bearing instruction also shows
 //! the execution copy's (possibly quickened) opcode and its site's quickening state.
 //! Everything is built as Rust text first, so the only values held across allocations are
-//! the ones kept in rooted scratch slots.
+//! the ones kept in rooted scratch slots. [`dis_view`] serves the stdlib `dis` module.
+
+mod dis_view;
 
 use std::fmt::{self, Write};
 
@@ -424,87 +426,11 @@ fn dis(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
-/// The stdlib's `dis.disassemble(co, lasti=-1, *, file=None, show_caches=False,
-/// adaptive=False, show_offsets=False, show_positions=False)` for x2 code: prints the listing
-/// of `co` alone (`dis` itself recurses into nested code objects).
-fn stdlib_disassemble(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    let keywords = Gc::<tuple::Tuple>::downcast(names).map_or(0, tuple::len);
-    let positional = args.len() - keywords;
-    if positional > 2 {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!("disassemble() takes from 1 to 2 positional arguments but {positional} were given"),
-        ));
-    }
-    let [co, _lasti, file, _show_caches, adaptive, _show_offsets, _show_positions] =
-        crate::scope::bind(
-            rt,
-            "disassemble",
-            args,
-            names,
-            [
-                "co",
-                "lasti",
-                "file",
-                "show_caches",
-                "adaptive",
-                "show_offsets",
-                "show_positions",
-            ],
-            1,
-        )?;
-    let code = require_code(rt, "disassemble", co)?;
-    let adaptive = !adaptive.is_unbound() && objects::number::truthy(rt, adaptive)?;
-    let mut out = String::new();
-    write_code_alone(rt, &mut out, code, adaptive)?;
-    emit(rt, file, &out)?;
-    Ok(Value::NONE)
-}
-
-/// The stdlib's `dis.Bytecode.dis(self)` for x2 code: the listing of `self.codeobj` alone.
-fn stdlib_bytecode_dis(rt: &mut Rt, _: Value, bytecode: Value) -> PyResult<Value> {
-    let key = intern::intern_static(rt, "codeobj")?;
-    let co = attribute::getattr(rt, bytecode, key)?;
-    let code = require_code(rt, "dis", co)?;
-    let key = intern::intern_static(rt, "adaptive")?;
-    let adaptive = attribute::getattr(rt, bytecode, key)?;
-    let adaptive = objects::number::truthy(rt, adaptive)?;
-    let mut out = String::new();
-    write_code_alone(rt, &mut out, code, adaptive)?;
-    string::from_str(rt, &out)
-}
-
-/// Installs the x2 listing into the pinned stdlib's freshly executed `dis` module
-/// (ADR 0081): `dis.disassemble` and `dis.Bytecode.dis` print or return `_x2` listings.
+/// Installs the view of x2 code into the pinned stdlib's freshly executed `dis` module
+/// (ADR 0094, [`dis_view`]).
 fn install_dis(rt: &mut Rt, this: Value, module: Value) -> PyResult<Value> {
-    rooted(rt, 3, |rt, slots| {
-        let key = intern::intern_static(rt, "_stdlib_disassemble")?;
-        slots[0] = attribute::getattr(rt, this, key)?;
-        let key = intern::intern_static(rt, "disassemble")?;
-        attribute::setattr(rt, module, key, slots[0])?;
-        // SAFETY: native functions receive the current interpreter's runtime.
-        let vm = unsafe { VmThread::from_rt(rt) };
-        let name = intern::intern_static(&mut vm.rt, "functools")?;
-        slots[1] = vm::import::import_name(
-            vm,
-            name,
-            Value::NONE,
-            Value::NONE,
-            Value::NONE,
-            Value::int(0).expect("zero"),
-        )?;
-        let rt = &mut vm.rt;
-        let key = intern::intern_static(rt, "partialmethod")?;
-        slots[1] = attribute::getattr(rt, slots[1], key)?;
-        let key = intern::intern_static(rt, "_stdlib_bytecode_dis")?;
-        slots[0] = attribute::getattr(rt, this, key)?;
-        slots[0] = rt.call(slots[1], &[slots[0]])?;
-        let key = intern::intern_static(rt, "Bytecode")?;
-        slots[2] = attribute::getattr(rt, module, key)?;
-        let key = intern::intern_static(rt, "dis")?;
-        attribute::setattr(rt, slots[2], key, slots[0])?;
-        Ok(Value::NONE)
-    })
+    dis_view::install(rt, this, module)?;
+    Ok(Value::NONE)
 }
 
 /// Builds a dict in `slots[0]`, `slots[1]` holding each value until it is inserted.
@@ -804,14 +730,36 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("dis", NativeFn::Keywords(dis)).with_doc(
         "dis($module, x, /, *, file=None, adaptive=False)\n--\n\nPrint the x2 register bytecode of a function, method, generator, code object,\nclass or module in the `x2 --dump=bc` format. With adaptive=True, show each\nsite's quickened form and cache state next to the canonical instruction.",
     ),
-    MethodDef::method("_stdlib_disassemble", NativeFn::Keywords(stdlib_disassemble)).with_doc(
+    MethodDef::method("_dis_get_instructions", NativeFn::Keywords(dis_view::get_instructions))
+        .with_doc(
+            "get_instructions(x, *, first_line=None, show_caches=None, adaptive=False)\n--\n\nIterator for the opcodes in methods, functions or code.",
+        ),
+    MethodDef::method("_dis_disassemble", NativeFn::Keywords(dis_view::disassemble)).with_doc(
         "disassemble(co, lasti=-1, *, file=None, show_caches=False, adaptive=False, show_offsets=False, show_positions=False)\n--\n\nDisassemble a code object.",
     ),
-    MethodDef::method("_stdlib_bytecode_dis", NativeFn::OneArg(stdlib_bytecode_dis)).with_doc(
+    MethodDef::method("_dis_bytecode_iter", NativeFn::OneArg(dis_view::bytecode_iter)).with_doc(
+        "__iter__($self, /)\n--\n\nIterate over the bytecode operations as Instruction instances.",
+    ),
+    MethodDef::method("_dis_bytecode_dis", NativeFn::OneArg(dis_view::bytecode_dis)).with_doc(
         "dis($self, /)\n--\n\nReturn a formatted view of the bytecode operations.",
     ),
+    MethodDef::method("_dis_findlabels", NativeFn::OneArg(dis_view::findlabels)).with_doc(
+        "findlabels(code, /)\n--\n\nDetect all offsets in a byte code which are jump targets.",
+    ),
+    MethodDef::method(
+        "_dis_parse_exception_table",
+        NativeFn::OneArg(dis_view::parse_exception_table),
+    )
+    .with_doc("_parse_exception_table(code, /)\n--\n\nThe exception table entries of a code object."),
+    MethodDef::method("_dis_find_imports", NativeFn::OneArg(dis_view::find_imports)).with_doc(
+        "_find_imports(co, /)\n--\n\nFind import statements in the code.",
+    ),
+    MethodDef::method("_dis_find_store_names", NativeFn::OneArg(dis_view::find_store_names))
+        .with_doc(
+            "_find_store_names(co, /)\n--\n\nFind names of variables which are written in the code.",
+        ),
     MethodDef::method("_install_dis", NativeFn::OneArg(install_dis)).with_doc(
-        "_install_dis($module, dis, /)\n--\n\nInstall x2 listings into the stdlib dis module after it executes.",
+        "_install_dis($module, dis, /)\n--\n\nInstall the view of x2 code into the stdlib dis module after it executes.",
     ),
     MethodDef::method("code_info", NativeFn::OneArg(code_info)).with_doc(
         "code_info($module, code, /)\n--\n\nReturn a dict describing an x2 code object: argument counts, frame size,\nslots, constants, names, loop headers, exception table and live tops.",
