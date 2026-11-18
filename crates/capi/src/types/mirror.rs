@@ -269,7 +269,13 @@ pub(crate) unsafe fn fill_mirror(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type
 
         slots_rev::fill(rt, tp, ty)?;
 
-        (*tp).tp_alloc = (*layout_tp).tp_alloc.or(Some(PyType_GenericAlloc));
+        // A class statement's type allocates generically whatever its C base's `tp_alloc`
+        // is (CPython's `type_new`).
+        (*tp).tp_alloc = if heap_class {
+            Some(PyType_GenericAlloc)
+        } else {
+            (*layout_tp).tp_alloc.or(Some(PyType_GenericAlloc))
+        };
         (*tp).tp_free = Some(PyObject_GC_Del);
         (*tp).tp_dealloc = Some(subtype_dealloc);
         (*tp).tp_traverse = Some(subtype_traverse);
