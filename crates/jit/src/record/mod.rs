@@ -143,6 +143,9 @@ pub(crate) enum Mode {
     },
     /// An identity comparison of the boxed operands.
     Identity,
+    /// An identity comparison of the boxed operands that holds when they differ: `!=` settled
+    /// by the identity fallback (`arith::guard_identity_equality`).
+    Distinct,
     /// A binary operator on ints beyond the immediate range: the boxed operands go to the
     /// big-int lowering (`access::int_binary`).
     BigInt,

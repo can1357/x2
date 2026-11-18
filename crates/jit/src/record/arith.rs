@@ -254,32 +254,42 @@ fn operand(rec: &mut Recorder, constant: Option<Value>, slot: usize) -> RecResul
     }
 }
 
-/// Guards the types that settle a rich comparison with `None`. The guards exit at the
+/// An `==` / `!=` that the identity fallback settles (`objects::compare::identity_equality`).
+pub(super) enum IdentityEquality {
+    /// The guarded types fix the result: an operand is not an object, so identity is known.
+    Known(bool),
+    /// Two objects: `Identity` (`Distinct` for `!=`) of the boxed operands.
+    Compare(Scratch),
+}
+
+/// Guards the types that settle a rich comparison by identity. The guards exit at the
 /// comparison, not its untaken successor: a different type may have to run Python.
-pub(super) fn guard_none_equality(
+pub(super) fn guard_identity_equality(
     rec: &mut Recorder,
     op: RichOp,
     x: usize,
     y: usize,
     constant: Option<Value>,
-) -> RecResult<Option<bool>> {
+) -> RecResult<Option<IdentityEquality>> {
     let a = rec.value(x);
     let b = constant.unwrap_or_else(|| rec.value(y));
     let rt = access::runtime(rec);
-    let Some(holds) = objects::compare::none_equality(rt, a, b, op) else {
+    let Some(holds) = objects::compare::identity_equality(rt, a, b, op) else {
         return Ok(None);
     };
-    for (value, slot) in [(a, Some(x)), (b, constant.is_none().then_some(y))] {
-        if value.is_obj() {
-            let version = rt.type_of(value).version.get();
-            if version == 0 {
-                return Ok(None);
-            }
-            let object = match slot {
+    let versions = [a, b].map(|value| value.is_obj().then(|| rt.type_of(value).version.get()));
+    if versions.contains(&Some(0)) {
+        return Ok(None);
+    }
+    let mut objects = [IrRef::NONE_OPERAND; 2];
+    let operands = [(a, Some(x)), (b, constant.is_none().then_some(y))];
+    for (i, (value, slot)) in operands.into_iter().enumerate() {
+        if let Some(version) = versions[i] {
+            objects[i] = match slot {
                 Some(slot) => rec.get(slot)?,
                 None => rec.constant(value)?,
             };
-            access::guard_type_version(rec, object, version)?;
+            access::guard_type_version(rec, objects[i], version)?;
         } else if let Some(slot) = slot
             && !rec.holds_wide(slot)
         {
@@ -287,7 +297,15 @@ pub(super) fn guard_none_equality(
             rec.get(slot)?;
         }
     }
-    Ok(Some(holds))
+    if versions.contains(&None) {
+        return Ok(Some(IdentityEquality::Known(holds)));
+    }
+    let [x, y] = objects;
+    Ok(Some(IdentityEquality::Compare(Scratch {
+        x: rec.boxed(x)?,
+        y: rec.boxed(y)?,
+        mode: if op == RichOp::Ne { Mode::Distinct } else { Mode::Identity },
+    })))
 }
 
 /// Records the operands of an arithmetic, unary or comparison instruction.
@@ -328,11 +346,18 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         Op::CMP_EQ | Op::CMP_NE | Op::CMP_LT | Op::CMP_LE | Op::CMP_GT | Op::CMP_GE => {
             let (vx, vy) = (rec.value(insn.b), rec.value(insn.c));
-            if (vx.is_none() || vy.is_none())
-                && let Some(rich) = rich_op(insn.op)
-                && let Some(holds) = guard_none_equality(rec, rich, insn.b, insn.c, None)?
+            if let Some(rich) = rich_op(insn.op)
+                && let Some(settled) = guard_identity_equality(rec, rich, insn.b, insn.c, None)?
             {
-                rec.set(insn.a, crate::ir::IrBuf::kbool(holds));
+                match settled {
+                    IdentityEquality::Known(holds) => {
+                        rec.set(insn.a, crate::ir::IrBuf::kbool(holds));
+                    }
+                    IdentityEquality::Compare(scratch) => {
+                        rec.scratch = scratch;
+                        rec.pending = Pending::Arith;
+                    }
+                }
                 return Ok(());
             }
             if (rec.holds_wide(insn.b) || rec.holds_wide(insn.c))
@@ -540,8 +565,8 @@ pub(super) fn after(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             let holds = result.as_bool();
             let op = cmp_op(insn.op);
             let guard = match mode {
-                Mode::Identity => {
-                    if holds ^ (op == CmpOp::IsNot) {
+                Mode::Identity | Mode::Distinct => {
+                    if holds ^ (op == CmpOp::IsNot || mode == Mode::Distinct) {
                         IrOp::EQ
                     } else {
                         IrOp::NE

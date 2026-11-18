@@ -8,8 +8,9 @@
 //! **Fast dispatch:** int/int and float/float inline; other exact-number pairs through
 //! `numeric::compare`; exact `str` pairs through `string::eq` / `string::compare`; exact
 //! `list`, `tuple` pairs through their `compare`, and exact `dict` pairs (`==`, `!=`)
-//! through `dict::eq`; equality with `None` through [`none_equality`] when slots cannot
-//! run Python; `Ellipsis` and `NotImplemented` by identity when compared with each other.
+//! through `dict::eq`; `==` / `!=` that [`identity_equality`] settles (`x == None`,
+//! instances without `__eq__`): every method the protocol would call is known to decline,
+//! so the identity fallback answers without calling them.
 //!
 //! **Generic dispatch** (CPython's `do_richcompare`): if `type(b)` is a proper subclass of
 //! `type(a)` and defines the reflected method, try it first; then `a.__op__(b)`; then the
@@ -21,7 +22,7 @@
 
 use core::cmp::Ordering;
 
-use abi::{CmpOp, Value};
+use abi::{CmpOp, Kind, Value};
 
 use crate::call::call_method_value;
 use crate::dict::{self, Dict};
@@ -127,35 +128,73 @@ impl RichOp {
     }
 }
 
-/// Equality with `None` for exact tagged builtins and objects using the default comparison.
-///
-/// Returns `None` for other pairs or operators, or when slots may run Python.
-/// Inherited `object.__ne__` calls the receiver's `__eq__`, so `!=` needs both defaults.
+/// How the `__eq__` (and `__ne__`) of an operand's type answers an operand of another type,
+/// for [`identity_equality`].
+#[derive(Clone, Copy)]
+enum Equality {
+    /// `object`'s defaults (or `None` itself): `True` for the same object, else
+    /// `NotImplemented`; `__ne__` inverts `type(self).__eq__`. Carries the type's flags, which
+    /// tell whether the builtin method of the other operand accepts this one.
+    Identity(TypeFlags),
+    /// An exact `int`, `bool` or `float`: `NotImplemented` unless the other operand is an
+    /// `int` or `float` (subclass instances included).
+    Number,
+    /// An exact `str`: `NotImplemented` unless the other operand is a `str`.
+    Str,
+}
+
+/// [`Equality`] of `value` for `==` (`ne` false) or `!=`; `None` when its type may answer
+/// otherwise (its own `__eq__` or `__ne__`, or a type this does not model).
 #[inline(always)]
-pub fn none_equality(rt: &Rt, a: Value, b: Value, op: RichOp) -> Option<bool> {
-    let other = if b.is_none() {
-        a
-    } else if a.is_none() {
-        b
-    } else {
-        return None;
-    };
-    let negate = match op {
+fn equality(rt: &Rt, value: Value, ne: bool) -> Option<Equality> {
+    if value.is_none() {
+        // `NoneType.__eq__` / `__ne__` answer `None` itself and decline anything else; the
+        // type is immutable.
+        return Some(Equality::Identity(TypeFlags::NONE));
+    }
+    if value.is_int_or_bool() || value.is_float() || value.is_kind(Kind::BigInt) {
+        return Some(Equality::Number);
+    }
+    if value.is_kind(Kind::Str) {
+        return Some(Equality::Str);
+    }
+    let ty = rt.type_of(value);
+    // SAFETY: a live receiver belongs to a bootstrapped runtime. Keep the VM probe a leaf.
+    let object = unsafe { rt.ty_unchecked(BuiltinType::Object) };
+    let defaults = ty.slot(Slot::Eq) == object.slot(Slot::Eq)
+        && (!ne || ty.slot(Slot::Ne) == object.slot(Slot::Ne));
+    defaults.then(|| Equality::Identity(ty.flags()))
+}
+
+/// `a == b` or `a != b` settled with no call: `Some` when every method the protocol would
+/// call is known to return `NotImplemented` (or `True` for the same object), so the result
+/// is the identity fallback, `a is b` (`a is not b`).
+///
+/// That holds when each operand's type keeps `object`'s `__eq__` (and, for `!=`, `__ne__`,
+/// since inherited `object.__ne__` calls the receiver's `__eq__`) or is `None`, or is an
+/// exact `int`, `float` or `str` whose method declines the other operand (CPython's
+/// `long_richcompare`, `float_richcompare` and `PyUnicode_RichCompare` answer only their
+/// own families; `class X(int): __eq__ = object.__eq__` still makes `5 == X(5)` true). The
+/// methods have no side effects, so skipping them is invisible. `None` for other operators,
+/// or when some method may answer.
+#[inline(always)]
+pub fn identity_equality(rt: &Rt, a: Value, b: Value, op: RichOp) -> Option<bool> {
+    use Equality::{Identity, Number, Str};
+    const NUMBERS: TypeFlags = TypeFlags::INT_SUBCLASS.union(TypeFlags::FLOAT_SUBCLASS);
+    let ne = match op {
         RichOp::Eq => false,
         RichOp::Ne => true,
         _ => return None,
     };
-    if other.is_obj() {
-        let ty = rt.type_of(other);
-        // SAFETY: a live receiver belongs to a bootstrapped runtime. Keep the VM probe a leaf.
-        let object = unsafe { rt.ty_unchecked(BuiltinType::Object) };
-        if ty.slot(Slot::Eq) != object.slot(Slot::Eq)
-            || (negate && ty.slot(Slot::Ne) != object.slot(Slot::Ne))
-        {
-            return None;
+    let declines = match (equality(rt, a, ne)?, equality(rt, b, ne)?) {
+        (Identity(_), Identity(_)) | (Number, Str) | (Str, Number) => true,
+        (Identity(flags), Number) | (Number, Identity(flags)) => !flags.intersects(NUMBERS),
+        (Identity(flags), Str) | (Str, Identity(flags)) => {
+            !flags.intersects(TypeFlags::STR_SUBCLASS)
         }
-    }
-    Some(other.is_none() ^ negate)
+        (Number, Number) | (Str, Str) => false,
+    };
+    declines.then_some((a == b) != ne)
 }
 
 /// `a op b`: the comparison's result object.
@@ -166,7 +205,7 @@ pub fn rich_compare(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<Val
     if a.is_float() && b.is_float() {
         return Ok(Value::from_bool(op.holds_f64(a.as_f64(), b.as_f64())));
     }
-    if let Some(result) = none_equality(rt, a, b, op) {
+    if let Some(result) = identity_equality(rt, a, b, op) {
         return Ok(Value::from_bool(result));
     }
     if is_exact_number(a) && is_exact_number(b) {
@@ -194,13 +233,6 @@ pub fn rich_compare(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<Val
         rt.check_native_stack(" in comparison")?;
         let equal = dict::eq(rt, x, y)?;
         return Ok(Value::from_bool(equal == (op == RichOp::Eq)));
-    }
-    if a.is_special() && b.is_special() {
-        match op {
-            RichOp::Eq => return Ok(Value::from_bool(a == b)),
-            RichOp::Ne => return Ok(Value::from_bool(a != b)),
-            _ => {}
-        }
     }
     generic_compare(rt, a, b, op)
 }

@@ -228,7 +228,7 @@ macro_rules! special_handlers {
 }
 special_handlers! { (CMP_IS, Is), (CMP_IS_NOT, IsNot), (CMP_IN, In), (CMP_NOT_IN, NotIn) }
 
-/// Leaf numeric comparison or equality for `None` and exact strings.
+/// Leaf numeric comparison, equality settled by identity, or equality of exact strings.
 ///
 /// # Safety
 /// `st.th` is the running runtime.
@@ -243,7 +243,7 @@ unsafe fn quick_ordering(st: &St, op: CmpOp, x: Value, y: Value) -> Option<bool>
         _ => return None,
     };
     // SAFETY: caller contract; the probe reads the effective slots without calling Python.
-    if let Some(holds) = compare::none_equality(unsafe { &*st.th.cast::<Rt>() }, x, y, op) {
+    if let Some(holds) = compare::identity_equality(unsafe { &*st.th.cast::<Rt>() }, x, y, op) {
         return Some(holds);
     }
     let (left, right) = (Gc::<Str>::exact(x)?, Gc::<Str>::exact(y)?);

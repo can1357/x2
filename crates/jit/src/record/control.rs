@@ -19,7 +19,9 @@ use objects::{BuiltinType, Gc, Type, mro};
 use crate::ir::field::Field;
 use crate::ir::ops::conv_mode;
 use crate::ir::{IrBuf, IrOp, IrRef, IrType};
-use crate::record::arith::{big_numbers, compare_guard, guard_none_equality, numeric, unify};
+use crate::record::arith::{
+    IdentityEquality, big_numbers, compare_guard, guard_identity_equality, numeric, unify,
+};
 use crate::record::{Abort, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, generic};
 
 /// The truth test of slot `slot` of the current frame, or `None` when it needs Python
@@ -346,10 +348,13 @@ fn compare_branch(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let vx = rec.value(insn.a);
     let vy = constant.unwrap_or_else(|| rec.value(insn.b));
     let op = flags.op();
-    if (vx.is_none() || vy.is_none())
-        && let Some(rich) = RichOp::from_cmp(op)
-        && guard_none_equality(rec, rich, insn.a, insn.b, constant)?.is_some()
+    if let Some(rich) = RichOp::from_cmp(op)
+        && let Some(settled) = guard_identity_equality(rec, rich, insn.a, insn.b, constant)?
     {
+        if let IdentityEquality::Compare(scratch) = settled {
+            rec.scratch = scratch;
+            rec.pending = Pending::Control;
+        }
         return Ok(());
     }
     let second = |rec: &mut Recorder, typed: bool| match constant {
@@ -488,12 +493,9 @@ pub(super) fn after(rec: &mut Recorder, insn: &Insn, next: u32) -> RecResult<()>
             let holds = taken != (flags.sense() == BranchSense::IfFalse);
             let Scratch { x, y, mode } = rec.scratch;
             let guard = match mode {
-                Mode::Identity => {
-                    if holds ^ (flags.op() == CmpOp::IsNot) {
-                        IrOp::EQ
-                    } else {
-                        IrOp::NE
-                    }
+                Mode::Identity | Mode::Distinct => {
+                    let distinct = flags.op() == CmpOp::IsNot || mode == Mode::Distinct;
+                    if holds ^ distinct { IrOp::EQ } else { IrOp::NE }
                 }
                 Mode::Numeric { flt } => compare_guard(flags.op(), flt, holds),
                 _ => return Err(Abort("comparison without operands")),
