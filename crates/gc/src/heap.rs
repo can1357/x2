@@ -1123,9 +1123,14 @@ impl Heap {
         self.trim_cursors();
     }
 
-    /// Records that a live object gave back `bytes` of memory it owned outside the heap.
+    /// Records that a live object gave back `bytes` of memory it owned outside the heap. A
+    /// collection cannot reclaim memory already given back, so it stops counting toward the
+    /// nursery: a stream that allocates its buffer and closes it between two collections
+    /// does not bring the next one closer.
     pub const fn note_external_free(&mut self, bytes: usize) {
         self.stats.external_bytes = self.stats.external_bytes.saturating_sub(bytes);
+        self.external_since_collection = self.external_since_collection.saturating_sub(bytes);
+        self.refresh_limits();
     }
 
     /// Allocation and collection counters.
@@ -1557,6 +1562,15 @@ mod tests {
         heap.note_external_alloc(60);
         alloc(&mut heap, 16);
         assert_eq!(heap.stats().collections, 1);
+    }
+
+    #[test]
+    fn external_memory_given_back_before_a_collection_does_not_count_against_the_budget() {
+        let mut heap = heap_with_budget(64);
+        heap.note_external_alloc(60);
+        heap.note_external_free(60);
+        alloc(&mut heap, 16);
+        assert_eq!(heap.stats().collections, 0);
     }
 
     #[test]
