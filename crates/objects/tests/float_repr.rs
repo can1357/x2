@@ -140,7 +140,11 @@ fn repr_round_trips_and_matches_the_oracle_digest() {
         let value = f64::from_bits(step());
         if value.is_finite() {
             let parsed: f64 = float::with_repr(value, |text| text.parse().expect("a float"));
-            assert_eq!(parsed.to_bits(), value.to_bits(), "{value:e} does not round-trip");
+            assert_eq!(
+                parsed.to_bits(),
+                value.to_bits(),
+                "{value:e} does not round-trip"
+            );
         }
         digest.feed(value);
     }
@@ -166,5 +170,8 @@ fn repr_round_trips_and_matches_the_oracle_digest() {
         digest.feed(-((n >> 30) as f64) / 1024.0);
     }
     assert_eq!(digest.count, SEQUENCE_COUNT);
-    assert_eq!(!digest.crc, SEQUENCE_CRC, "repr differs from CPython's somewhere");
+    assert_eq!(
+        !digest.crc, SEQUENCE_CRC,
+        "repr differs from CPython's somewhere"
+    );
 }

@@ -462,14 +462,48 @@ fn byteorder(rt: &mut Rt, method: &str, value: Value) -> PyResult<bool> {
             format!("{method}() argument 'byteorder' must be str, not {kind}"),
         ));
     };
-    match text.to_string().as_str() {
-        "little" => Ok(true),
-        "big" => Ok(false),
-        _ => Err(rt.raise(
+    let spelled = |word: &str| {
+        string::len(text) == word.len()
+            && string::code_points(text)
+                .zip(word.bytes())
+                .all(|(point, byte)| point == u32::from(byte))
+    };
+    if spelled("little") {
+        Ok(true)
+    } else if spelled("big") {
+        Ok(false)
+    } else {
+        Err(rt.raise(
             Exc::ValueError,
             "byteorder must be either 'little' or 'big'",
-        )),
+        ))
     }
+}
+
+/// The bytes of `value` (an int of at most 64 bits) as `length` bytes, or `None` when
+/// they do not fit; `signed` selects two's complement.
+fn small_to_bytes(value: i64, length: usize, signed: bool, little: bool) -> Option<[u8; 16]> {
+    if length > 16 || (!signed && value < 0) {
+        return None;
+    }
+    let bits = length as u32 * 8;
+    let fits = if bits >= 64 {
+        true
+    } else if signed {
+        // Two's complement in `bits`: the bits from the sign bit up are all equal.
+        (bits != 0 && matches!(value >> (bits - 1), 0 | -1)) || value == 0
+    } else {
+        value >> bits == 0
+    };
+    if !fits {
+        return None;
+    }
+    let word = i128::from(value).to_le_bytes();
+    let mut data = [0_u8; 16];
+    for (index, byte) in data[..length].iter_mut().enumerate() {
+        *byte = word[if little { index } else { length - 1 - index }];
+    }
+    Some(data)
 }
 
 fn to_bytes(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
@@ -496,10 +530,15 @@ fn to_bytes(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyResul
         length
     };
     if length < 0 {
-        return Err(rt.raise(Exc::ValueError, "length argument must be non-negative"));
+        return Err(rt.raise(Exc::ValueError, "length cannot be negative"));
     }
     let little = byteorder(rt, "to_bytes", bound[1])?;
     let signed = !bound[2].is_missing() && number::truthy(rt, bound[2])?;
+    if this.is_int_or_bool()
+        && let Some(data) = small_to_bytes(this.as_int(), length as usize, signed, little)
+    {
+        return bytes::from_bytes(rt, &data[..length as usize]);
+    }
     super::with_big(this, |value| {
         let negative = value.sign() == Sign::Minus;
         if negative && !signed {
@@ -559,6 +598,14 @@ fn from_bytes(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyResu
     let little = byteorder(rt, "from_bytes", bound[1])?;
     let signed = !bound[2].is_missing() && number::truthy(rt, bound[2])?;
     let source = bound[0];
+    if let Some(data) = Gc::<bytes::Bytes>::downcast(source)
+        && Gc::<Type>::downcast(cls) == Some(rt.ty(BuiltinType::Int))
+    {
+        let data = bytes::as_bytes(&data);
+        if data.len() < 16 || (signed && data.len() == 16) {
+            return from_i128(rt, small_from_bytes(data, little, signed));
+        }
+    }
     let data = if let Some(data) = bytes::as_vec(source) {
         data
     } else if let Some(result) = call::call_slot(rt, Slot::Bytes, source, &[])? {
@@ -612,6 +659,26 @@ fn from_bytes(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyResu
     }
 }
 
+/// `int.from_bytes` of at most 16 bytes (15 unsigned: a 128-bit unsigned value need not fit
+/// an `i128`).
+fn small_from_bytes(data: &[u8], little: bool, signed: bool) -> i128 {
+    let mut word = [0_u8; 16];
+    for (index, byte) in data.iter().enumerate() {
+        word[if little {
+            index
+        } else {
+            data.len() - 1 - index
+        }] = *byte;
+    }
+    let value = u128::from_le_bytes(word);
+    let bits = data.len() as u32 * 8;
+    if signed && bits != 0 && bits < 128 {
+        let shift = 128 - bits;
+        ((value << shift) as i128) >> shift
+    } else {
+        value as i128
+    }
+}
 pub(super) static INT_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(int_new)),
     MethodDef::method("__repr__", NativeFn::NoArgs(repr)),

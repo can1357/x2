@@ -458,53 +458,162 @@ pub fn from_ascii_fn(rt: &mut Rt, length: usize, fill: impl FnOnce(&mut [u8])) -
     }
 }
 
-/// Length of the ASCII prefix of `bytes`, eight bytes at a time.
-fn ascii_prefix(bytes: &[u8]) -> usize {
-    let (words, _) = bytes.as_chunks::<8>();
-    let whole = words
-        .iter()
-        .position(|word| u64::from_ne_bytes(*word) & 0x8080_8080_8080_8080 != 0)
-        .unwrap_or(words.len())
-        * 8;
-    whole
-        + bytes[whole..]
-            .iter()
-            .position(|&byte| byte >= 0x80)
-            .unwrap_or(bytes.len() - whole)
+/// The high bit of every byte of a word.
+const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// The little-endian word of the eight bytes of `bytes` at `index`, if eight remain.
+#[inline(always)]
+fn word_at(bytes: &[u8], index: usize) -> Option<u64> {
+    bytes
+        .get(index..)?
+        .first_chunk::<8>()
+        .map(|word| u64::from_le_bytes(*word))
+}
+
+/// The code-point bound of UTF-8 text whose largest byte is `top`: the lead bytes give the
+/// width class without decoding (C4 starts U+0100, F0 starts U+10000).
+const fn utf8_bound(top: u8) -> u32 {
+    if top >= 0xF0 {
+        0x10_FFFF
+    } else if top >= 0xC4 {
+        0xFFFF
+    } else if top >= 0x80 {
+        0xFF
+    } else {
+        127
+    }
+}
+
+/// The code points of valid UTF-8 `bytes` and the code-point bound of its widest character.
+///
+/// Words of eight ASCII bytes are skipped; in the others the characters are the bytes that
+/// do not continue one (`10xxxxxx`), counted and classified eight at a time.
+fn utf8_extent(bytes: &[u8]) -> (usize, u32) {
+    const LOW_BITS: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let (words, rest) = bytes.as_chunks::<8>();
+    let (mut continuations, mut seen, mut wide, mut astral) = (0, 0, 0, 0);
+    let mut tally = |word: u64| {
+        let high = word & HIGH_BITS;
+        seen |= high;
+        // Bit 7 set and bit 6 clear; the shift brings each byte's bit 6 up to its bit 7.
+        let continuing = (high & !(word << 1)) >> 7;
+        continuations += (continuing.wrapping_mul(0x0101_0101_0101_0101) >> 56) as usize;
+        // C4..FF: bit 7 set and the low seven bits at least 0x44 (the sums never carry).
+        wide |= ((word & LOW_BITS) + 0x3C3C_3C3C_3C3C_3C3C) & high;
+        // F0..FF: bits 7 to 4 set.
+        astral |= high & (word << 1) & (word << 2) & (word << 3);
+    };
+    for word in words {
+        let word = u64::from_le_bytes(*word);
+        if word & HIGH_BITS != 0 {
+            tally(word);
+        }
+    }
+    let mut last = [0; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    tally(u64::from_le_bytes(last));
+    let top = if astral != 0 {
+        0xF0
+    } else if wide != 0 {
+        0xC4
+    } else if seen != 0 {
+        0x80
+    } else {
+        0
+    };
+    (bytes.len() - continuations, utf8_bound(top))
+}
+
+/// Validates UTF-8 like `core::str::from_utf8`: the end of the valid prefix, its code points
+/// and their bound, when the input is valid or ends inside a sequence that is valid so far;
+/// `None` at the first invalid sequence. Words of eight ASCII bytes are skipped whole.
+fn utf8_scan(bytes: &[u8]) -> Option<(usize, usize, u32)> {
+    let (mut index, mut length, mut top) = (0, 0, 0u8);
+    while index < bytes.len() {
+        if let Some(word) = word_at(bytes, index) {
+            let high = word & HIGH_BITS;
+            if high == 0 {
+                index += 8;
+                length += 8;
+                continue;
+            }
+            let ascii = (high.trailing_zeros() / 8) as usize;
+            index += ascii;
+            length += ascii;
+        }
+        let lead = bytes[index];
+        if lead < 0x80 {
+            index += 1;
+            length += 1;
+            continue;
+        }
+        // The sequence width and the range of its second byte (Unicode Table 3-7).
+        let (width, second) = match lead {
+            0xC2..=0xDF => (2, 0x80..=0xBF),
+            0xE0 => (3, 0xA0..=0xBF),
+            0xE1..=0xEC | 0xEE..=0xEF => (3, 0x80..=0xBF),
+            0xED => (3, 0x80..=0x9F),
+            0xF0 => (4, 0x90..=0xBF),
+            0xF1..=0xF3 => (4, 0x80..=0xBF),
+            0xF4 => (4, 0x80..=0x8F),
+            _ => return None,
+        };
+        let sequence = &bytes[index..bytes.len().min(index + width)];
+        if !sequence.get(1).is_none_or(|unit| second.contains(unit))
+            || sequence.iter().skip(2).any(|&unit| unit & 0xC0 != 0x80)
+        {
+            return None;
+        }
+        if sequence.len() < width {
+            break;
+        }
+        top = top.max(lead);
+        length += 1;
+        index += width;
+    }
+    Some((index, length, utf8_bound(top)))
+}
+
+/// Decodes UTF-8 `bytes` in one validating pass and one copy.
+///
+/// Returns the string and the number of bytes consumed; `Ok(None)` when `bytes` hold an
+/// invalid sequence, or end inside one and `partial` is false: the caller's general decoder
+/// then reports the error. With `partial`, a final sequence the input cuts short is left
+/// unconsumed.
+pub fn decode_utf8(rt: &mut Rt, bytes: &[u8], partial: bool) -> PyResult<Option<(Value, usize)>> {
+    let Some((end, length, maximum)) = utf8_scan(bytes) else {
+        return Ok(None);
+    };
+    if end < bytes.len() && !partial {
+        return Ok(None);
+    }
+    // SAFETY: `utf8_scan` validated `bytes[..end]` as complete UTF-8 sequences.
+    let text = unsafe { core::str::from_utf8_unchecked(&bytes[..end]) };
+    Ok(Some((build_utf8(rt, text, length, maximum)?, end)))
 }
 
 /// Construct an exact string from UTF-8, using the narrowest canonical storage.
 pub fn from_str(rt: &mut Rt, input: &str) -> PyResult<Value> {
+    let (length, maximum) = if input.is_ascii() {
+        (input.len(), 127)
+    } else {
+        utf8_extent(input.as_bytes())
+    };
+    build_utf8(rt, input, length, maximum)
+}
+
+/// [`from_str`] once the code points of `input` and their bound are known.
+fn build_utf8(rt: &mut Rt, input: &str, length: usize, maximum: u32) -> PyResult<Value> {
     if input.is_empty() {
         return from_known(rt, &[], 0);
     }
-    if input.len() == 1 {
-        return from_known(
-            rt,
-            &[u32::from(input.as_bytes()[0])],
-            u32::from(input.as_bytes()[0]),
-        );
-    }
-    let ascii = input.is_ascii();
     let bytes = input.as_bytes();
-    let (length, maximum) = if ascii {
-        (input.len(), 127)
-    } else {
-        // Valid UTF-8: the characters are the bytes that do not continue one, and the lead
-        // bytes give the width class (C4 starts U+0100, F0 starts U+10000) without decoding.
-        let length = bytes.iter().filter(|&&byte| byte & 0xC0 != 0x80).count();
-        let top = bytes.iter().fold(0, |top: u8, &byte| top.max(byte));
-        let maximum = if top >= 0xF0 {
-            0x10_FFFF
-        } else if top >= 0xC4 {
-            0xFFFF
-        } else {
-            0xFF
-        };
-        (length, maximum)
-    };
     if length == 1 {
-        let cp = u32::from(input.chars().next().expect("one character"));
+        let cp = if maximum < 128 {
+            u32::from(bytes[0])
+        } else {
+            u32::from(input.chars().next().expect("one character"))
+        };
         if cp < 256 {
             return from_known(rt, &[cp], cp);
         }
@@ -514,27 +623,11 @@ pub fn from_str(rt: &mut Rt, input: &str) -> PyResult<Value> {
     // SAFETY: the fresh unpublished payload holds `length` units of the width chosen for
     // `maximum`, which bounds every character of `input`.
     unsafe {
-        if ascii {
+        if maximum < 128 {
             ptr::copy_nonoverlapping(input.as_ptr(), data, input.len());
         } else {
             match text.width() {
-                1 => {
-                    // Every character is below U+0100: runs of ASCII copied whole, each
-                    // other one C2/C3 and one more byte.
-                    let mut index = 0;
-                    let mut rest = bytes;
-                    while !rest.is_empty() {
-                        let run = ascii_prefix(rest);
-                        ptr::copy_nonoverlapping(rest.as_ptr(), data.add(index), run);
-                        index += run;
-                        let [lead, next, ..] = rest[run..] else {
-                            break;
-                        };
-                        data.add(index).write(((lead & 0x03) << 6) | (next & 0x3F));
-                        index += 1;
-                        rest = &rest[run + 2..];
-                    }
-                }
+                1 => write_narrow_utf8(data, length, bytes),
                 2 => {
                     for (index, ch) in input.chars().enumerate() {
                         data.cast::<u16>().add(index).write(u32::from(ch) as u16);
@@ -549,6 +642,63 @@ pub fn from_str(rt: &mut Rt, input: &str) -> PyResult<Value> {
         }
     }
     Ok(text.value(rt))
+}
+
+/// Writes the `length` characters of UTF-8 `bytes`, all below U+0100, as Latin-1 units:
+/// eight bytes stored whole while eight units remain (their ASCII prefix is kept), each
+/// other character ASCII or C2/C3 and one more byte.
+///
+/// # Safety
+///
+/// `data` must be writable for `length` bytes, and `bytes` must be valid UTF-8 of `length`
+/// characters below U+0100.
+unsafe fn write_narrow_utf8(data: *mut u8, length: usize, bytes: &[u8]) {
+    let (mut index, mut written) = (0, 0);
+    while index < bytes.len() {
+        if written + 8 <= length
+            && let Some(word) = word_at(bytes, index)
+        {
+            // SAFETY: eight of the `length` writable units remain.
+            unsafe {
+                let target = data.add(written).cast::<[u8; 8]>();
+                target.write_unaligned(word.to_le_bytes());
+            }
+            let high = word & HIGH_BITS;
+            let ascii = if high == 0 {
+                8
+            } else {
+                (high.trailing_zeros() / 8) as usize
+            };
+            index += ascii;
+            written += ascii;
+            if high == 0 {
+                continue;
+            }
+        }
+        let lead = bytes[index];
+        let (unit, width) = if lead < 0x80 {
+            (lead, 1)
+        } else {
+            (((lead & 0x03) << 6) | (bytes[index + 1] & 0x3F), 2)
+        };
+        // SAFETY: one unit per character, and a character remains.
+        unsafe { data.add(written).write(unit) };
+        index += width;
+        written += 1;
+    }
+}
+
+/// The units of `units` from U+0080 (two UTF-8 bytes each), counted eight at a time.
+fn high_units(units: &[u8]) -> usize {
+    let (words, rest) = units.as_chunks::<8>();
+    let mut count = rest.iter().filter(|&&unit| unit >= 0x80).count();
+    for word in words {
+        let high = u64::from_le_bytes(*word) & HIGH_BITS;
+        if high != 0 {
+            count += ((high >> 7).wrapping_mul(0x0101_0101_0101_0101) >> 56) as usize;
+        }
+    }
+    count
 }
 
 /// Construct an exact string from Latin-1 code units (each byte is its code point).
@@ -919,25 +1069,54 @@ pub fn utf8_into(
     match text.width() {
         1 => {
             let units = text.narrow().expect("width-1 units");
-            let size = length + units.iter().filter(|&&unit| unit >= 0x80).count();
+            if is_ascii(text) {
+                if let Err(error) = output.try_reserve(length) {
+                    return Some(Err(error));
+                }
+                output.extend_from_slice(units);
+                return Some(Ok(()));
+            }
+            let size = length + high_units(units);
             if let Err(error) = output.try_reserve(size) {
                 return Some(Err(error));
             }
-            // Runs of ASCII copied whole, each other unit as two bytes.
-            let mut rest = if is_ascii(text) {
-                output.extend_from_slice(units);
-                &[]
-            } else {
-                units
-            };
-            while !rest.is_empty() {
-                let run = ascii_prefix(rest);
-                output.extend_from_slice(&rest[..run]);
-                let Some((&unit, tail)) = rest[run..].split_first() else {
-                    break;
-                };
-                output.extend_from_slice(&[0xC0 | (unit >> 6), 0x80 | (unit & 63)]);
-                rest = tail;
+            let start = output.len();
+            let (mut index, mut written) = (0, 0);
+            // SAFETY: `size` bytes are reserved after `start`, and every unit writes the
+            // bytes `size` counts for it. A whole word stored where eight units remain stays
+            // within the bytes those units account for; only its ASCII prefix is kept, the
+            // rest is overwritten. All `size` bytes are written before `set_len`.
+            unsafe {
+                let out = output.as_mut_ptr().add(start);
+                while index < units.len() {
+                    if let Some(word) = word_at(units, index) {
+                        let target = out.add(written).cast::<[u8; 8]>();
+                        target.write_unaligned(word.to_le_bytes());
+                        let high = word & HIGH_BITS;
+                        let ascii = if high == 0 {
+                            8
+                        } else {
+                            (high.trailing_zeros() / 8) as usize
+                        };
+                        index += ascii;
+                        written += ascii;
+                        if high == 0 {
+                            continue;
+                        }
+                    }
+                    let unit = units[index];
+                    if unit < 0x80 {
+                        out.add(written).write(unit);
+                        written += 1;
+                    } else {
+                        out.add(written).write(0xC0 | (unit >> 6));
+                        out.add(written + 1).write(0x80 | (unit & 63));
+                        written += 2;
+                    }
+                    index += 1;
+                }
+                debug_assert_eq!(written, size);
+                output.set_len(start + written);
             }
         }
         2 => {

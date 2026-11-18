@@ -15,7 +15,7 @@ use abi::{GcHeader, ObjKind, Value};
 use gc::Tracer;
 
 use crate::error::PyResult;
-use crate::layout::{Gc, HeapObject, ValueCell, header_type, object_of};
+use crate::layout::{Fields, Gc, HeapObject, ValueCell, header_type, object_of};
 use crate::names::Slot;
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
@@ -214,6 +214,9 @@ pub type BufferOps = dyn Any + Sync;
 /// `Err` an exception raised by the iterator.
 pub type IterNextFn = fn(&mut Rt, Value) -> PyResult<Option<Value>>;
 
+/// Reports an object's trailing fields to the cyclic-garbage census ([`Type::census_fields`]).
+pub type CensusFieldsFn = fn(Fields, &mut Tracer);
+
 /// A non-reentrant step of an exact native iterator. `None` leaves it unadvanced, and
 /// the caller runs the ordinary next protocol (including exhaustion).
 pub type IterNextFastFn = fn(&mut Rt, Value) -> Option<PyResult<Value>>;
@@ -321,6 +324,14 @@ pub struct Type {
     /// Uncontended `with` entry for an exact native lock. Returns the bound exit; the
     /// entered value is `True`. `None` leaves the lock unacquired.
     pub lock_enter: Cell<Option<IterNextFastFn>>,
+    /// Reports the trailing fields of instances to the cyclic-garbage census in place of the
+    /// plain walk, for a type whose fields CPython owns differently from how x2 keeps them
+    /// alive (a generator's frame object: CPython's owns the generator's locals once the
+    /// generator is freed, not the generator). Marking always walks the fields.
+    ///
+    /// Set by the owner of a type that cannot be subclassed; never inherited. Not traced (a
+    /// static function).
+    pub census_fields: Cell<Option<CensusFieldsFn>>,
 }
 
 // SAFETY: `#[repr(C)]` with the header first; all-zero is valid (zero cells, `None`
@@ -719,6 +730,9 @@ impl Rt {
         if let Some(object) = object_of(value) {
             return header_type(object);
         }
+        // Off the heap-receiver path that cached attribute and call hits inline: placed out of
+        // their hot code (a compare chain with 64-bit constants in every handler).
+        core::hint::cold_path();
         // Plain tests rather than a `kind()` decode and the checked `ty`: cached attribute
         // hits inline this, and no panic path means no stack frame for them.
         let builtin = if value.is_float() {

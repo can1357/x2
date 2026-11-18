@@ -35,12 +35,12 @@ use core::slice;
 use std::alloc;
 
 use abi::{GcHeader, Kind, ObjKind, OpaqueType, Value};
-use gc::{KindOps, Tracer};
+use gc::{KindOps, TraceMode, Tracer};
 
 use crate::error::{ErrArg, Exc, PyResult};
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
-use crate::typeobj::{Type, TypeFlags};
+use crate::typeobj::{CensusFieldsFn, Type, TypeFlags};
 
 /// A heap object family's storage struct.
 ///
@@ -494,9 +494,34 @@ unsafe fn trace_object<T: HeapObject>(object: NonNull<GcHeader>, tracer: &mut Tr
     this.trace(tracer);
     // SAFETY: as above; `size` is the content size by the trait contract.
     let fields = unsafe { Fields::at(object, this.size()) };
+    // SAFETY: as above.
+    if let Some(census) = unsafe { census_fields(object, tracer) } {
+        census(fields, tracer);
+        return;
+    }
     for index in 0..fields.len() {
         tracer.value(fields.get(index));
     }
+}
+
+/// The census hook of `object`'s type ([`Type::census_fields`]) when `tracer` takes the
+/// cyclic-garbage census, else `None`.
+///
+/// # Safety
+/// `object` is live.
+#[inline]
+unsafe fn census_fields(object: NonNull<GcHeader>, tracer: &Tracer) -> Option<CensusFieldsFn> {
+    if tracer.mode() != TraceMode::Census {
+        return None;
+    }
+    // SAFETY: the caller guarantees a live object; its type pointer is null (only `type`
+    // itself, during its own allocation) or a live type object.
+    let ty = unsafe { object.as_ref() }.ty().cast::<Type>();
+    if ty.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null type pointer refers to a live type object.
+    unsafe { (*ty).census_fields.get() }
 }
 
 /// The collector's size entry for family `T`: content plus trailing fields.
@@ -629,7 +654,10 @@ impl Rt {
     ) -> PyResult<Gc<T>> {
         let total = self.object_total::<T>(ty, size)?;
         // SAFETY: forwarded caller contract.
-        let object = unsafe { self.heap.alloc_unreleased(T::KIND, ty.as_ptr().cast(), total) };
+        let object = unsafe {
+            self.heap
+                .alloc_unreleased(T::KIND, ty.as_ptr().cast(), total)
+        };
         let Ok(object) = object else {
             return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
         };

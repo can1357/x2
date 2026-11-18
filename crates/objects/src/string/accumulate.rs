@@ -81,6 +81,29 @@ pub(super) fn append(
     } else {
         None
     };
+    // Neither the allocation observer nor the collector calls Python. No published
+    // bytes or buffer frontier change before the allocations succeed. The string comes
+    // first: a fresh backing is allocated last, so no collection runs while the only
+    // reference to it is a raw pointer in a native local; until then the string's prefix
+    // has no backing (traced as none).
+    let ty = rt.ty(BuiltinType::Str);
+    let size = size_of::<Str>() + size_of::<Prefix>();
+    // SAFETY: initialize both header fields and the traceable tail before allocating again.
+    // The inputs remain native roots across allocation (GC rule G1).
+    let result = unsafe { rt.alloc_uninit::<Str>(ty, size)? };
+    init_fields(result, length, width, maximum);
+    let tail = result.tail().cast_mut().cast::<Prefix>();
+    // SAFETY: aligned, freshly allocated tail, exclusively initialized before publication.
+    unsafe {
+        tail.write(Prefix {
+            first_byte: 0,
+            backing: previous.unwrap_or(ptr::null_mut()),
+            terminated: Cell::new(ptr::null_mut()),
+        });
+    }
+    result
+        .state
+        .set(result.state.get() | CONCAT | Str::PREFIX_FLAG);
     let backing = if let Some(backing) = previous {
         backing
     } else {
@@ -90,36 +113,18 @@ pub(super) fn append(
         let capacity = length.saturating_add(length / 2).min(max_capacity);
         let bytes = size_of::<Backing>() + capacity * width;
         let backing = rt.heap_buffer::<u8>(bytes)?.cast::<Backing>().as_ptr();
-        // SAFETY: fresh 16-aligned heap buffer with room for header + payload.
+        // SAFETY: fresh 16-aligned heap buffer with room for header + payload; the string
+        // (a native root across the allocation) publishes it at once, and the barrier
+        // below covers a string promoted meanwhile.
         unsafe {
             backing.write(Backing {
                 used: Cell::new(0),
                 capacity,
             });
+            (*tail).backing = backing;
         }
         backing
     };
-
-    // Neither the allocation observer nor the collector calls Python. No published
-    // bytes or buffer frontier change before this final fallible allocation succeeds.
-    let ty = rt.ty(BuiltinType::Str);
-    let size = size_of::<Str>() + size_of::<Prefix>();
-    // SAFETY: initialize both header fields and the traceable tail before allocating again.
-    // Inputs and `backing` remain native roots across allocation (GC rule G1).
-    let result = unsafe { rt.alloc_uninit::<Str>(ty, size)? };
-    init_fields(result, length, width, maximum);
-    let tail = result.tail().cast_mut().cast::<Prefix>();
-    // SAFETY: aligned, freshly allocated tail, exclusively initialized before publication.
-    unsafe {
-        tail.write(Prefix {
-            first_byte: 0,
-            backing,
-            terminated: Cell::new(ptr::null_mut()),
-        });
-    }
-    result
-        .state
-        .set(result.state.get() | CONCAT | Str::PREFIX_FLAG);
     if previous.is_none() {
         copy_into(result, 0, left);
     }

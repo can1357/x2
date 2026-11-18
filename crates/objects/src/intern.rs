@@ -22,8 +22,8 @@ const YOUNG_RETAINED: usize = 256;
 /// entry dies.
 #[derive(Default)]
 pub struct Interned {
-    buckets: HashMap<i64, Value>,
-    collisions: HashMap<i64, Vec<Value>>,
+    buckets: HashMap<i64, Value, BuildHasherDefault<ContentHasher>>,
+    collisions: HashMap<i64, Vec<Value>, BuildHasherDefault<ContentHasher>>,
     /// Entries added since the last collection, with their hashes. Every older entry
     /// survived a collection, so it is old and a minor collection cannot free it.
     young: Vec<(i64, Value)>,
@@ -31,6 +31,27 @@ pub struct Interned {
     /// statically allocated identifiers. Strong roots, so the canonical string stays in the
     /// weak table; a program has a fixed, small set of static spellings.
     statics: HashMap<usize, (usize, Value), BuildHasherDefault<AddressHasher>>,
+}
+
+/// Hashes a key that is a string's keyed content hash already: it is used as it is, as a
+/// dict uses it (hashing it again with a seeded hasher costs a SipHash round per lookup).
+#[derive(Default)]
+struct ContentHasher(u64);
+
+impl Hasher for ContentHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
+    }
+
+    fn write_i64(&mut self, hash: i64) {
+        self.0 = hash as u64;
+    }
 }
 
 /// Hashes a spelling address: no seed is needed, the keys are not attacker controlled.
@@ -58,8 +79,8 @@ impl Interned {
     /// Create an empty table without allocating.
     pub fn new() -> Self {
         Self {
-            buckets: HashMap::new(),
-            collisions: HashMap::new(),
+            buckets: HashMap::default(),
+            collisions: HashMap::default(),
             young: Vec::new(),
             statics: HashMap::default(),
         }

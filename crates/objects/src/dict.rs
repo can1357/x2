@@ -1363,9 +1363,10 @@ fn first_probe_match(stored: Value, key: Value) -> bool {
 
 /// The entry of `key` decided by the first slot of its probe sequence alone:
 /// `Some(Some(index))` when that slot holds `key` identically, as an equal immediate int or
-/// as an equal string of at most 16 payload bytes, `Some(None)` when it is empty (the key is
-/// absent), `None` otherwise (a collision, a deleted slot, a longer string, other key kinds:
-/// the general path decides).
+/// (with `STRINGS`) as an equal string of at most 16 payload bytes, `Some(None)` when it is
+/// empty (the key is absent), `None` otherwise (a collision, a deleted slot, another string,
+/// other key kinds: the general path decides). The string compare costs registers: handlers
+/// that inline many other paths (the compare branches) use the identity probe.
 ///
 /// One slot and no comparison loop, so the interpreter's fast handlers that inline it keep
 /// their few registers (a probe loop made `GET_ITEM_DICT` spill on every hit).
@@ -1374,7 +1375,7 @@ fn first_probe_match(stored: Value, key: Value) -> bool {
     clippy::option_option,
     reason = "three outcomes: found, proven absent, undecided"
 )]
-fn first_entry(dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
+fn first_entry<const STRINGS: bool>(dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
     let hash = first_probe_hash(key)?;
     let slots = dict.slots.get();
     if slots == 0 {
@@ -1391,12 +1392,14 @@ fn first_entry(dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
     if first_probe_match(stored, key) {
         return Some(Some(index));
     }
+    if !STRINGS {
+        return None;
+    }
     // An equal string that is another object (a key built at run time): its cached hash
     // first, then a short inline compare.
     let equal = Gc::<Str>::exact(stored).is_some_and(|stored| {
         string::cached_hash(stored) == Some(hash)
-            && Gc::<Str>::exact(key)
-                .is_some_and(|key| string::eq_short(stored, key) == Some(true))
+            && Gc::<Str>::exact(key).is_some_and(|key| string::eq_short(stored, key) == Some(true))
     });
     equal.then_some(Some(index))
 }
@@ -1410,7 +1413,14 @@ fn first_entry(dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
 /// general path ([`lookup_fast`]).
 #[inline(always)]
 pub fn probe_first(_rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>> {
-    Some(first_entry(dict, key)?.map(|index| entry_value(dict, index)))
+    Some(first_entry::<false>(dict, key)?.map(|index| entry_value(dict, index)))
+}
+
+/// [`probe_first`] that also matches an equal string of at most 16 payload bytes in the first
+/// slot (a key built at run time), for the subscript handlers.
+#[inline(always)]
+pub fn probe_first_str(_rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>> {
+    Some(first_entry::<true>(dict, key)?.map(|index| entry_value(dict, index)))
 }
 
 /// Returns the mode, slot count and value when the compiled probe can find `key` by identity.
@@ -1459,7 +1469,7 @@ pub fn store_first(rt: &Rt, dict: Gc<Dict>, key: Value, value: Value) -> bool {
     if dict.mode.get() & MODE_WATCHED != 0 {
         return false;
     }
-    let Some(Some(index)) = first_entry(dict, key) else {
+    let Some(Some(index)) = first_entry::<true>(dict, key) else {
         return false;
     };
     set_entry_value(rt, dict, index, value);
@@ -1483,7 +1493,7 @@ pub unsafe fn store_first_unwatched(dict: Gc<Dict>, key: Value, value: Value) ->
         // The keys version change must reach the JIT, which needs the runtime.
         return false;
     }
-    let Some(Some(index)) = first_entry(dict, key) else {
+    let Some(Some(index)) = first_entry::<true>(dict, key) else {
         return false;
     };
     let words = dict.entry_words();
@@ -1581,7 +1591,10 @@ pub fn remove_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<bool> {
 }
 
 /// [`locate`] for a key that hashes without Python: `None` when a probed key needs the
-/// general equality (which could run Python).
+/// general equality (which could run Python). Always inlined: the stores, deletes and
+/// `setdefault` of compiled code and the interpreter spend most of their time in it, and
+/// a call returned the location through memory.
+#[inline(always)]
 fn locate_fast(rt: &Rt, dict: Gc<Dict>, key: Value, hash: i64) -> Option<Location> {
     let slots = dict.slots.get();
     if slots == 0 {
@@ -1646,6 +1659,11 @@ fn replace_value(rt: &mut Rt, dict: Gc<Dict>, index: usize, key: Value, value: V
     set_entry_value(rt, dict, index, value);
 }
 
+/// Appends the absent `key` at `vacant`, the miss [`locate`] or [`locate_fast`] found.
+///
+/// Inlined: with room left, the table kind fitting the key and no watcher or JIT mark, the
+/// insertion is a few stores; everything else is [`insert_absent_slow`].
+#[inline(always)]
 fn insert_absent(
     rt: &mut Rt,
     dict: Gc<Dict>,
@@ -1658,17 +1676,31 @@ fn insert_absent(
     let general = mode & MODE_GENERAL != 0 || !key.is_str();
     // One compare covers a full table, a table kind change and a watched or JIT-marked
     // dict (whose `MODE_WATCHED`/`MODE_JIT` bit makes `mode` differ from the wanted kind).
-    let slot = if dict.usable.get() == 0 || mode != u8::from(general) {
-        if mode & MODE_WATCHED != 0 {
-            notify(rt, dict, DictEvent::Added, key, value);
-        }
-        insert_slot(rt, dict, hash, general, vacant)?
-    } else {
-        let Location::Vacant(slot) = vacant else {
-            unreachable!("allocated table")
-        };
-        slot
-    };
+    if dict.usable.get() != 0
+        && mode == u8::from(general)
+        && let Location::Vacant(slot) = vacant
+    {
+        append_entry(rt, dict, slot, Entry { hash, key, value });
+        return Ok(());
+    }
+    insert_absent_slow(rt, dict, key, value, hash, general, vacant)
+}
+
+/// [`insert_absent`] when the table is full, of the other kind, watched or JIT-marked.
+#[inline(never)]
+fn insert_absent_slow(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    key: Value,
+    value: Value,
+    hash: i64,
+    general: bool,
+    vacant: Location,
+) -> PyResult<()> {
+    if dict.mode.get() & MODE_WATCHED != 0 {
+        notify(rt, dict, DictEvent::Added, key, value);
+    }
+    let slot = insert_slot(rt, dict, hash, general, vacant)?;
     append_entry(rt, dict, slot, Entry { hash, key, value });
     Ok(())
 }
@@ -2116,6 +2148,7 @@ pub fn entry_ahead(it: Gc<DictIter>) -> Option<bool> {
 /// or the iterator failed before); nothing moved then, so the interpreter's step raises.
 ///
 /// The address is valid until the next allocation or mutation of the dict.
+#[inline]
 pub fn next_entry_slot(it: Gc<DictIter>) -> Option<*const Value> {
     let Some(dict) = storage(it.dict.get()) else {
         return Some(core::ptr::null());

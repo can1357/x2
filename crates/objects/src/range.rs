@@ -339,10 +339,18 @@ fn make_iter(
     step: Value,
     length: Value,
 ) -> PyResult<Value> {
-    let iterator: Gc<RangeIter> = rt.alloc(ty, size_of::<RangeIter>())?;
-    iterator.current.set(rt, iterator, start);
-    iterator.step.set(rt, iterator, step);
-    iterator.remaining.set(rt, iterator, length);
+    // SAFETY: the three fields, all the content there is, are written below before anything
+    // can allocate.
+    let iterator: Gc<RangeIter> = unsafe { rt.alloc_uninit(ty, size_of::<RangeIter>())? };
+    let fields = iterator.as_ptr();
+    // SAFETY: fresh object; its fields are written in place without reading the old bytes.
+    unsafe {
+        (&raw mut (*fields).current).write(ValueCell::new(start));
+        (&raw mut (*fields).step).write(ValueCell::new(step));
+        (&raw mut (*fields).remaining).write(ValueCell::new(length));
+    }
+    // One barrier for the three stores (a long range's parts are big ints).
+    rt.barrier(iterator);
     Ok(iterator.value(rt))
 }
 

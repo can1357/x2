@@ -1,0 +1,13 @@
+x2-expect 1
+source 4a1d9ac15de16a970cc7dfd92ebe38656950a87c1d3d7d71cbee0bcfbc7f45a0
+exit 0
+exception -
+stdout 201
+372333
+True
+True [1, 2, 3, 4, 5, 6, 7, 8, 10, 19, 28, 37, 46, 55, 64, 73, 82, 91]
+True True True
+[9, 5, 1] [1, 5, 9]
+[1, 2, 3] True
+[0, 7, 8, 9] 4
+('RuntimeError', 'Set changed size during iteration')

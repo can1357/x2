@@ -704,7 +704,10 @@ mod tests {
                     slow += 1;
                 }
             }
-            assert!(slow <= 2, "{slow} random bases of {n} fail the rounding test");
+            assert!(
+                slow <= 2,
+                "{slow} random bases of {n} fail the rounding test"
+            );
         }
     }
 

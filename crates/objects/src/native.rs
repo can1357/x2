@@ -158,8 +158,7 @@ pub fn alloc<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResult<V
         rt.th.link_roots(&raw mut roots);
         rt.th.link_roots(&raw mut more);
     }
-    // SAFETY: the linked ranges root every object the payload's trace reports.
-    let result = unsafe { alloc_reachable(rt, ty, value) };
+    let result = alloc_payload(rt, ty, value);
     // SAFETY: the ranges were linked above and no early return bypasses this unlink.
     unsafe {
         rt.th.unlink_roots(&raw mut more);
@@ -168,18 +167,10 @@ pub fn alloc<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResult<V
     result
 }
 
-/// Allocates T inline without rooting its references for the allocation, which may collect.
-///
-/// # Safety
-/// Every object `value.trace` reports is reachable, for the whole call, from a root the
-/// collector scans: a frame slot or argument window, a rooted handle, or an object already
-/// reachable from one. A reference held only in a Rust local or a register does not count.
+/// The allocation and publication step of [`alloc`], called only while `value`'s edges are
+/// rooted there.
 #[inline]
-pub unsafe fn alloc_reachable<T: NativeObject>(
-    rt: &mut Rt,
-    ty: Gc<Type>,
-    value: T,
-) -> PyResult<Value> {
+fn alloc_payload<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResult<Value> {
     let Some(size) = size_of::<Native>()
         .checked_add(align_of::<T>() - 1)
         .and_then(|size| size.checked_add(size_of::<T>()))

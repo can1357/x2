@@ -20,6 +20,7 @@ use crate::registry::BuiltinType;
 use crate::repr;
 use crate::runtime::Rt;
 use crate::seqiter;
+use crate::set;
 use crate::slice::{self, Slice};
 use crate::string::{self, Str};
 use crate::tuple::{self, Tuple};
@@ -291,13 +292,75 @@ fn barrier_items(rt: &Rt, list: Gc<List>, slots: Range<usize>) {
 /// part of the range past the end is ignored. One barrier covers the permutation.
 pub fn reverse_range(rt: &Rt, list: Gc<List>, lo: usize, count: usize) {
     let hi = lo.saturating_add(count).min(len(list));
-    if hi.saturating_sub(lo) < 2 {
-        return;
+    if hi.saturating_sub(lo) >= 2 {
+        reverse_items(rt, list, lo, hi);
     }
-    // SAFETY: `lo..hi` lies below the initialised length and nothing runs during the swaps.
-    unsafe { core::slice::from_raw_parts_mut(list.items.get().add(lo), hi - lo) }.reverse();
-    barrier_items(rt, list, lo..hi);
+}
+
+/// `list[start:stop] = list[start:stop][::-1]` in place, for parts that [`unit_part`] takes.
+///
+/// Inlined into the trace helper: the ranges compiled code reverses are a few items long
+/// (fannkuch's flips), where calls, clamping twice and the vectorised `<[T]>::reverse`
+/// set-up cost more than the swaps.
+#[inline]
+pub fn reverse_unit_slice(rt: &Rt, list: Gc<List>, start: Value, stop: Value) {
+    let (lo, count) = unit_bounds(start, stop, len(list));
+    if count >= 2 {
+        reverse_items(rt, list, lo, lo + count);
+    }
+}
+
+/// Reverses the items `lo..hi` in place, `lo + 2 <= hi <= len(list)`, behind one barrier.
+#[inline(always)]
+fn reverse_items(rt: &Rt, list: Gc<List>, lo: usize, hi: usize) {
+    debug_assert!(lo + 2 <= hi && hi <= len(list), "unclamped list range");
+    let items = list.items.get();
+    // SAFETY: `lo < hi <= len`, so both cursors stay inside the initialised items until they
+    // meet, and nothing runs during the swaps.
+    unsafe {
+        let mut low = items.add(lo);
+        let mut high = items.add(hi - 1);
+        while low < high {
+            let value = low.read();
+            low.write(high.read());
+            high.write(value);
+            low = low.add(1);
+            high = high.sub(1);
+        }
+    }
+    // SAFETY: `list` is a live list object.
+    if unsafe { Heap::needs_barrier(list.header_ptr()) } {
+        barrier_items(rt, list, lo..hi);
+    }
     changed(list);
+}
+
+/// `(first index, count)` of `start:stop` with step 1 over `len` items, for parts that are
+/// immediate ints or `None`, clamped as `slice.indices` clamps them.
+#[inline]
+pub fn unit_bounds(start: Value, stop: Value, len: usize) -> (usize, usize) {
+    debug_assert!(unit_part(start) && unit_part(stop), "parts need Python");
+    let signed_len = i64::try_from(len).unwrap_or(i64::MAX);
+    let bound = |part: Value, default: usize| {
+        if part.is_none() {
+            return default;
+        }
+        let index = part.as_int();
+        let index = if index < 0 {
+            index.saturating_add(signed_len)
+        } else {
+            index
+        };
+        usize::try_from(index).map_or(0, |index| index.min(len))
+    };
+    let (lo, hi) = (bound(start, 0), bound(stop, len));
+    (lo, hi.saturating_sub(lo))
+}
+
+/// True for a slice part that [`unit_bounds`] takes: an immediate int (not a bool) or `None`.
+#[inline]
+pub const fn unit_part(part: Value) -> bool {
+    part.is_int() || part.is_none()
 }
 
 /// Copies an item out of current storage, or returns None past its current end.
@@ -528,8 +591,31 @@ pub fn extend(rt: &mut Rt, list: Gc<List>, iterable: Value) -> PyResult<()> {
     if let Some(other) = Gc::<Tuple>::exact(iterable) {
         return extend_from_slice(rt, list, tuple::as_slice(&other));
     }
+    if let Some(count) = set::exact_len(rt, iterable) {
+        return extend_from_set(rt, list, iterable, count);
+    }
     let iterator = container::iter(rt, iterable)?;
     extend_iterator(rt, list, iterable, iterator)
+}
+
+/// Appends the `count` members of the exact set or frozenset `iterable` in iteration order,
+/// without an iterator (CPython's `list_extend_set`).
+fn extend_from_set(rt: &mut Rt, list: Gc<List>, iterable: Value, count: usize) -> PyResult<()> {
+    let old = len(list);
+    let total = old
+        .checked_add(count)
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    reserve(rt, list, total)?;
+    // SAFETY: `iterable` is a set (`exact_len`), whose table is not the list's storage;
+    // `reserve` made room for `count` items after the first `old`, and no Python ran since.
+    let written = unsafe { set::copy_members(iterable, list.items.get().add(old), count) };
+    if written != 0 {
+        let total = old + written;
+        list.len.set(total);
+        barrier_items(rt, list, old..total);
+        changed(list);
+    }
+    Ok(())
 }
 
 /// Appends `values` to `list` without a temporary list (a tuple's items, an unpickler's
@@ -656,6 +742,10 @@ pub fn get_slice(
     stop: Value,
     step: Value,
 ) -> PyResult<Value> {
+    if step.is_none() && unit_part(start) && unit_part(stop) {
+        let (lo, count) = unit_bounds(start, stop, len(list));
+        return copy_range(rt, list, lo, count);
+    }
     let (start, stop, step) = slice::unpack_parts(rt, start, stop, step)?;
     copy_slice(rt, list, start, stop, step)
 }
@@ -682,6 +772,10 @@ fn copy_slice(
     step: isize,
 ) -> PyResult<Value> {
     let (start, _, step, count) = slice::normalize(start, stop, step, len(list));
+    if step == 1 {
+        // A selection with step 1 starts at a normalised, non-negative index.
+        return copy_range(rt, list, start as usize, count);
+    }
     let result = with_capacity(rt, count)?;
     if count == 0 {
         return Ok(result.value(rt));
@@ -690,22 +784,37 @@ fn copy_slice(
     // runs Python, so the source storage is read directly after the allocation (G2).
     let source = list.items.get();
     let target = result.items.get();
-    if step == 1 {
-        // SAFETY: start..start+count lies in the source; the result has room for count;
-        // the two storages belong to different objects.
-        unsafe { copy_values(source.add(start as usize), target, count) };
-    } else {
-        // Normalised bounds keep every visited index in range, so plain machine arithmetic
-        // suffices; the index is advanced only after a read.
-        let mut index = start;
-        for offset in 0..count {
-            // SAFETY: every normalised index is in bounds; the result has room for count.
-            unsafe { target.add(offset).write(source.add(index as usize).read()) };
-            index = index.wrapping_add(step);
-        }
+    // Normalised bounds keep every visited index in range, so plain machine arithmetic
+    // suffices; the index is advanced only after a read.
+    let mut index = start;
+    for offset in 0..count {
+        // SAFETY: every normalised index is in bounds; the result has room for count.
+        unsafe { target.add(offset).write(source.add(index as usize).read()) };
+        index = index.wrapping_add(step);
     }
     result.len.set(count);
     barrier_items(rt, result, 0..count);
+    Ok(result.value(rt))
+}
+
+/// A new exact list of the `count` items of `list` from `lo` (`list[lo:lo + count]`), the
+/// bounds already clamped to its current length.
+///
+/// Nothing between the caller's clamping and the copy runs Python (allocation does not), so
+/// the source storage is read directly after the allocation (G2).
+pub fn copy_range(rt: &mut Rt, list: Gc<List>, lo: usize, count: usize) -> PyResult<Value> {
+    debug_assert!(lo + count <= len(list), "unclamped list range");
+    let result = with_capacity(rt, count)?;
+    if count != 0 {
+        // SAFETY: `lo..lo + count` lies in the source's initialised items; the result has
+        // room for `count`; the two storages belong to different objects.
+        unsafe { copy_values(list.items.get().add(lo), result.items.get(), count) };
+        result.len.set(count);
+        // SAFETY: `result` is a live list object.
+        if unsafe { Heap::needs_barrier(result.header_ptr()) } {
+            barrier_items(rt, result, 0..count);
+        }
+    }
     Ok(result.value(rt))
 }
 

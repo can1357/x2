@@ -11,11 +11,11 @@ use crate::{
 
 use super::frozen;
 use super::{
-    Dict, DictEvent, DictIter, EMPTY, Entry, EntryKind, Exc, IterEntry, Probe, append_entry,
-    clear, contains, delitem, direct_source, eq, getitem, index_width, iter, iter_entry,
-    iter_next, iter_value, iterator_reduction, len, lookup, new, new_iter, new_with_type,
-    next_entry, next_key_hash, notify, pop_key, rebuild, remove_at, repr, setitem,
-    setitem_known_hash, storage, views,
+    Dict, DictEvent, DictIter, EMPTY, Entry, EntryKind, Exc, IterEntry, Probe, append_entry, clear,
+    contains, delitem, direct_source, eq, getitem, index_width, iter, iter_entry, iter_next,
+    iter_value, iterator_reduction, len, lookup, new, new_iter, new_with_type, next_entry,
+    next_key_hash, notify, pop_key, rebuild, remove_at, repr, setitem, setitem_known_hash, storage,
+    views,
 };
 
 /// Dictionary methods installed at bootstrap.

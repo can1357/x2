@@ -1,0 +1,13 @@
+x2-expect 1
+source d20aa87bcfabd4ccabe59f2b47da47ce080dad862ae042e52d550ea55e5cab68
+exit 0
+exception -
+stdout 230
+(3600, [('point', 1200)])
+(3600, [('point', 1200)])
+(5400, [('point', 1200), ('sub', 900)])
+(-49500, [('point', 200)])
+(-49500, [('own', 50), ('point', 150)])
+(600, [('point', 200)])
+(6000, [('point', 600)])
+(200, [('wide', 20)])

@@ -509,13 +509,17 @@ impl Staged {
     }
 }
 
+// Out of line: inlined at every piece of the sizing pass, the bounds tests and copies made
+// `percent_str` the largest function of json_encode's hot code.
 impl Latin1Sink for Staged {
+    #[inline(never)]
     fn put(&mut self, units: &[u8]) {
         if let Some(target) = self.reserve(units.len()) {
             target.copy_from_slice(units);
         }
     }
 
+    #[inline(never)]
     fn fill(&mut self, unit: u8, count: usize) {
         if let Some(target) = self.reserve(count) {
             target.fill(unit);

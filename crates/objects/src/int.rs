@@ -224,10 +224,7 @@ pub(crate) const MEDIUM_LIMBS: usize = 8;
 /// external buffer: a value within `i128` is expanded into `scratch`, an inline magnitude is
 /// borrowed from its object. `None` for wide ints and non-integers.
 #[inline(always)]
-pub(crate) fn limbs<'a>(
-    value: &'a Value,
-    scratch: &'a mut [u64; 2],
-) -> Option<(bool, &'a [u64])> {
+pub(crate) fn limbs<'a>(value: &'a Value, scratch: &'a mut [u64; 2]) -> Option<(bool, &'a [u64])> {
     let small = if value.is_int_or_bool() {
         i128::from(value.as_int())
     } else {
@@ -260,7 +257,7 @@ fn allocate_magnitude(rt: &mut Rt, ty: Gc<Type>, capacity: usize) -> PyResult<Gc
 /// # Safety
 /// `object` came from `allocate_magnitude(.., capacity)` and is not yet published; the
 /// slice is not used past the next allocation.
-unsafe fn tail<'a>(object: Gc<BigInt>, capacity: usize) -> &'a mut [u64] {
+const unsafe fn tail<'a>(object: Gc<BigInt>, capacity: usize) -> &'a mut [u64] {
     // SAFETY: the zeroed tail holds at least `capacity` aligned words nothing else refers to.
     unsafe { core::slice::from_raw_parts_mut(object.as_ptr().add(1).cast::<u64>(), capacity) }
 }

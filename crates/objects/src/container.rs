@@ -55,6 +55,9 @@ pub fn len(rt: &mut Rt, obj: Value) -> PyResult<usize> {
     if let Some(map) = Gc::<Dict>::exact(obj) {
         return Ok(dict::len(map));
     }
+    if bytes::exact_type(rt, obj).is_some() {
+        return Ok(bytes::len(obj).expect("exact byte sequence"));
+    }
     if let Some(map) = dict::base_slot(rt, obj, Slot::Len) {
         return Ok(dict::len(map));
     }

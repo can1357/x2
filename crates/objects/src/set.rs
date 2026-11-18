@@ -430,7 +430,9 @@ fn locate_fast(_rt: &Rt, set: SetRef, key: Value, hash: i64) -> Option<Location>
 }
 
 /// Adds `key` at the place [`locate`] or [`locate_fast`] found for it (nothing when it is
-/// already present), growing the table as `set.add` does.
+/// already present), growing the table as `set.add` does. Inlined: an insertion that
+/// neither allocates the first table nor grows it is a store and three counters.
+#[inline(always)]
 fn insert_located(
     rt: &mut Rt,
     set: SetRef,
@@ -438,19 +440,26 @@ fn insert_located(
     hash: i64,
     vacant: Location,
 ) -> PyResult<()> {
-    if matches!(vacant, Location::Found(_)) {
-        return Ok(());
+    match vacant {
+        Location::Found(_) => Ok(()),
+        Location::Vacant(index) => insert_at(rt, set, index, key, hash),
+        Location::Empty => insert_first(rt, set, key, hash),
     }
+}
+
+/// [`insert_located`] into a set without a table: allocates the first one.
+#[cold]
+#[inline(never)]
+fn insert_first(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<()> {
+    resize(rt, set, 8)?;
+    insert_at(rt, set, hash as usize & 7, key, hash)
+}
+
+/// Stores the absent `key` in bucket `index` (empty or a dummy) of the allocated table,
+/// growing the table when it got too full.
+#[inline(always)]
+fn insert_at(rt: &mut Rt, set: SetRef, index: usize, key: Value, hash: i64) -> PyResult<()> {
     let table = set.table();
-    let index = if table.cap.get() == 0 {
-        resize(rt, set, 8)?;
-        hash as usize & 7
-    } else {
-        let Location::Vacant(index) = vacant else {
-            unreachable!("allocated set table")
-        };
-        index
-    };
     let was_empty = table.entry(index).key.is_unbound();
     if was_empty {
         table.filled.set(table.filled.get() + 1);
@@ -459,23 +468,29 @@ fn insert_located(
     table.used.set(table.used.get() + 1);
     table.mutations.set(table.mutations.get().wrapping_add(1));
     if was_empty && table.filled.get() * FILLED_FACTOR >= (table.cap.get() - 1) * CAP_FACTOR {
-        // Insertion precedes rebuilding, and dummy reuse does not trigger a rebuild.
-        // Both details affect the bucket positions an already-live iterator visits.
-        let factor = if table.used.get() > 50_000 { 2 } else { 4 };
-        let minimum = table
-            .used
-            .get()
-            .checked_mul(factor)
-            .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-        let mut cap = 8_usize;
-        while cap <= minimum {
-            cap = cap
-                .checked_mul(2)
-                .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-        }
-        resize(rt, set, cap)?;
+        return grow(rt, set);
     }
     Ok(())
+}
+
+/// Resizes a table that an insertion into an empty bucket made too full.
+#[cold]
+#[inline(never)]
+fn grow(rt: &mut Rt, set: SetRef) -> PyResult<()> {
+    // Insertion precedes rebuilding, and dummy reuse does not trigger a rebuild.
+    // Both details affect the bucket positions an already-live iterator visits.
+    let used = set.table().used.get();
+    let factor = if used > 50_000 { 2 } else { 4 };
+    let minimum = used
+        .checked_mul(factor)
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    let mut cap = 8_usize;
+    while cap <= minimum {
+        cap = cap
+            .checked_mul(2)
+            .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    }
+    resize(rt, set, cap)
 }
 
 fn remove_hash(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<bool> {
@@ -1114,6 +1129,44 @@ fn iterator(rt: &mut Rt, set: SetRef) -> PyResult<Value> {
     it.size.set(set.table().used.get());
     it.remaining.set(it.size.get() as isize);
     Ok(it.value(rt))
+}
+
+/// The member count of `value` when it is an exact `set` or `frozenset`; `None` otherwise.
+///
+/// A subclass may override `__iter__`. [`copy_members`] then writes the members without an
+/// iterator, as CPython's `list.extend` does for them.
+#[inline]
+pub fn exact_len(rt: &Rt, value: Value) -> Option<usize> {
+    let set = SetRef::downcast(value)?;
+    let ty = rt.type_of(value);
+    (ty == rt.ty(BuiltinType::Set) || ty == rt.ty(BuiltinType::FrozenSet))
+        .then(|| set.table().used.get())
+}
+
+/// Writes the members of the set or frozenset `value` to `out` in iteration order, at most
+/// `room` of them, and returns how many it wrote.
+///
+/// # Safety
+/// `value` is a set or frozenset ([`exact_len`]); `out` has room for `room` values and does
+/// not overlap the set's table.
+pub unsafe fn copy_members(value: Value, out: *mut Value, room: usize) -> usize {
+    let Some(set) = SetRef::downcast(value) else {
+        return 0;
+    };
+    let table = set.table();
+    let mut written = 0;
+    for index in 0..table.cap.get() {
+        if written == room {
+            break;
+        }
+        let key = table.entry(index).key;
+        if !key.is_unbound() && !key.is_missing() {
+            // SAFETY: caller contract: `written < room` values fit in `out`.
+            unsafe { out.add(written).write(key) };
+            written += 1;
+        }
+    }
+    written
 }
 
 fn next_key(set: SetRef, cursor: &mut usize) -> Option<Value> {
