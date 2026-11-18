@@ -163,6 +163,10 @@ pub fn register_instances(rt: &mut Rt, ty: Gc<Type>) {
 
 /// After `object.__class__ = new`: registers `object` when `new` has `__del__`.
 pub fn class_assigned(rt: &mut Rt, object: Value, new: Gc<Type>) {
+    if let Some(header) = object_of(object) {
+        // SAFETY: this is a live instance; clearing a hint never elides finalization.
+        unsafe { gc::Heap::clear_finalizer_inert(header) };
+    }
     if new.has_flags(TypeFlags::HAS_FINALIZER) {
         rt.register_finalizer(object);
     }

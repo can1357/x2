@@ -419,6 +419,8 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
         }
         descriptor
     };
+    // SAFETY: `this` is the live socket. `initialize` takes ownership even on a later error.
+    unsafe { gc::Heap::clear_finalizer_inert(objects::object_of(this).expect("socket")) };
     initialize(rt, sock, descriptor, family, kind, proto)?;
     Ok(Value::NONE)
 }
@@ -544,6 +546,7 @@ fn bind_address(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
 fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let sock = state(rt, &this)?;
     let descriptor = sock.fd.replace(-1);
+    descriptor_gone(rt, this);
     if descriptor >= 0 {
         let closed = release::released(rt, || {
             // SAFETY: the socket owned this descriptor and has forgotten it.
@@ -619,9 +622,21 @@ fn connect_ex(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     Ok(small(i64::from(code)))
 }
 
+/// `finalize` on a descriptorless socket returns before calling Python. An override may not.
+fn descriptor_gone(rt: &mut Rt, this: Value) {
+    let base = super::registered(rt, &SOCKET_TYPE);
+    if rt.type_of(this).slot(objects::Slot::Del) == base.slot(objects::Slot::Del) {
+        // SAFETY: the live receiver has no descriptor and still uses the native finalizer.
+        // Reinitialization, class assignment and replacing that slot all clear the hint.
+        unsafe { gc::Heap::mark_finalizer_inert(objects::object_of(this).expect("socket")) };
+    }
+}
+
 fn detach(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let sock = state(rt, &this)?;
-    Ok(small(i64::from(sock.fd.replace(-1))))
+    let fd = sock.fd.replace(-1);
+    descriptor_gone(rt, this);
+    Ok(small(i64::from(fd)))
 }
 
 fn fileno(rt: &mut Rt, this: Value) -> PyResult<Value> {

@@ -150,6 +150,7 @@ pub struct GcFlags(/* private u8 */);
 | `pub const REMEMBERED: GcFlags` | bit 2: old owner already in the remembered set |
 | `pub const FINALIZED: GcFlags` | bit 3: `__del__` has run (it runs at most once) |
 | `pub const MARK: GcFlags` | bit 4: found reachable in the current cycle |
+| `pub const INERT_FINALIZER: GcFlags` | bit 5: registered native finalizer currently has no work (gc.md, “Inert batches”) |
 | `pub const fn from_bits(bits: u8) -> GcFlags` / `bits(self) -> u8` | Raw byte. |
 | `pub const fn contains(self, flags: GcFlags) -> bool` | All bits of `flags` are set. |
 | `pub const fn with(self, flags: GcFlags) -> GcFlags` | Sets bits. |

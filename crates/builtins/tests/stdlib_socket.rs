@@ -26,17 +26,130 @@ fn execute_deep(source: &'static str) {
 
 fn execute_configured(source: &str, config: vm::VmConfig) {
     let _process = PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut vm = start_socket_vm(config);
+    let namespace = dict::new(&mut vm.rt).expect("globals");
+    exec_in(&mut vm, namespace, source);
+}
+
+fn start_socket_vm(config: vm::VmConfig) -> Box<vm::VmThread> {
     let mut vm = support::start(config);
     builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
     vm::import::register_native(&mut vm, "_socket", builtins::stdlib::socket::init);
     vm::import::register_native(&mut vm, "select", builtins::stdlib::select::init);
+    vm
+}
+
+/// Runs `source` with `exec` in the globals `namespace`.
+fn exec_in(vm: &mut vm::VmThread, namespace: Value, source: &str) {
     let key = intern::intern_static(&mut vm.rt, "exec").expect("exec name");
     let builtins = Gc::<dict::Dict>::exact(vm.builtins()).expect("builtins namespace");
     let exec = dict::getitem(&mut vm.rt, builtins, key).expect("exec builtin");
     let source = string::from_str(&mut vm.rt, source).expect("Python source");
-    let namespace = dict::new(&mut vm.rt).expect("globals");
     call::call(&mut vm.rt, exec, &[source, namespace], Value::NONE)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+}
+
+/// A batch of sockets without descriptors (closed, detached) has no work to finalize: each
+/// `__del__` would do nothing, so a collection frees it instead of queueing it. Reopening
+/// it with `__init__` arms the finalizer again, and a `__del__` its class, an ancestor or a
+/// new base gives it later still runs (CPython 3.15.2 runs the same program).
+#[test]
+fn descriptorless_sockets_skip_finalization_until_reopened_or_given_a_del() {
+    let _process = PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut vm = start_socket_vm(support::config(vm::Driver::Match, false, false));
+    let namespace = dict::new(&mut vm.rt).expect("globals");
+    exec_in(
+        &mut vm,
+        namespace,
+        r"
+import socket, _socket, gc, os, warnings
+gc.collect()
+a, b = socket.socketpair()
+raw = _socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+a.close()
+os.close(b.detach())
+raw.close()
+del a, b, raw
+",
+    );
+    let queued = vm.rt.heap().stats().finalizers_queued;
+    exec_in(&mut vm, namespace, "gc.collect()\n");
+    assert_eq!(
+        vm.rt.heap().stats().finalizers_queued,
+        queued,
+        "an entirely descriptorless batch was queued for finalization"
+    );
+    exec_in(
+        &mut vm,
+        namespace,
+        r"
+log = []
+def gone(fd):
+    try:
+        os.fstat(fd)
+    except OSError:
+        return True
+    return False
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter('always')
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.close()
+    s.__init__(socket.AF_INET, socket.SOCK_STREAM)
+    first = s.fileno()
+    raw = _socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    os.close(raw.detach())
+    _socket.socket.__init__(raw, socket.AF_INET, socket.SOCK_STREAM)
+    second = raw.fileno()
+    del s, raw
+    gc.collect()
+messages = sorted(str(w.message).split(' fd=')[0] for w in caught)
+assert messages == ['unclosed <socket object,', 'unclosed <socket.socket'], messages
+assert gone(first) and gone(second)
+class Leaf(socket.socket):
+    pass
+class Mid(socket.socket):
+    pass
+class Low(Mid):
+    pass
+class Mixin:
+    def __del__(self):
+        log.append(('mixin', self.fileno()))
+class Rebased(socket.socket):
+    pass
+a, b, c = Leaf(), Low(), Rebased()
+fds = [a.fileno(), b.fileno(), c.fileno()]
+a.close(); b.close(); c.close()
+Leaf.__del__ = lambda self: log.append(('leaf', self.fileno()))
+Mid.__del__ = lambda self: log.append(('mid', self.fileno()))
+Rebased.__bases__ = (Mixin, socket.socket)
+del a, b, c
+gc.collect()
+assert sorted(log) == [('leaf', -1), ('mid', -1), ('mixin', -1)], log
+assert all(gone(fd) for fd in fds)
+# Another callback can rescue a closed socket. It must still see that socket's
+# finalized flag and the collector must retain its graph through the callback.
+saved = []
+class Owner:
+    def __del__(self):
+        saved.append(self.sock)
+class LeafBase(socket.socket): pass
+def closed_cycle():
+    sock = LeafBase()
+    sock.close()
+    owner = Owner()
+    owner.sock = sock
+    sock.owner = owner
+closed_cycle()
+gc.collect()
+assert len(saved) == 1 and gc.is_finalized(saved[0]) and saved[0].fileno() == -1
+class Late(socket.socket): pass
+s = Late(); s.close(); s.keep = s; del s
+Late.__del__ = lambda self: log.append(('late-cycle', self.fileno()))
+gc.collect()
+assert ('late-cycle', -1) in log
+
+",
+    );
 }
 
 #[test]

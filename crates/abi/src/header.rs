@@ -44,6 +44,10 @@ impl GcFlags {
     /// Found reachable during the current collection cycle.
     pub const MARK: Self = Self(1 << 4);
 
+    /// Its registered finalizer would do nothing in the current state. Cleared before
+    /// the resource is reopened or a different finalizer takes over.
+    pub const INERT_FINALIZER: Self = Self(1 << 5);
+
     /// Flags from a raw `gc` byte.
     #[inline(always)]
     pub const fn from_bits(bits: u8) -> Self {
@@ -380,6 +384,7 @@ mod tests {
             GcFlags::REMEMBERED,
             GcFlags::FINALIZED,
             GcFlags::MARK,
+            GcFlags::INERT_FINALIZER,
         ];
         let mut union = GcFlags::EMPTY;
         for flag in all {
@@ -388,7 +393,7 @@ mod tests {
             union = union.with(flag);
             assert!(union.contains(flag));
         }
-        assert_eq!(union.bits(), 0b1_1111);
+        assert_eq!(union.bits(), 0b11_1111);
         assert_eq!(GcFlags::WATCH.bits(), 1, "barriers test bit 0");
 
         let state = union.without(GcFlags::REMEMBERED);

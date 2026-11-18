@@ -124,6 +124,7 @@ pub fn type_modified(rt: &mut Rt, ty: Gc<Type>, change: Change) -> PyResult<()> 
     ty.version.set(version);
     rt.jit_dep_changed(ty.header_ptr());
     let had_finalizer = ty.has_flags(TypeFlags::HAS_FINALIZER);
+    let previous_del = ty.slot(Slot::Del);
     match change {
         Change::Attribute => {}
         Change::Slot(slot) => {
@@ -134,6 +135,10 @@ pub fn type_modified(rt: &mut Rt, ty: Gc<Type>, change: Change) -> PyResult<()> 
     }
     if !had_finalizer && ty.has_flags(TypeFlags::HAS_FINALIZER) {
         finalize::register_instances(rt, ty);
+    } else if previous_del != ty.slot(Slot::Del)
+        && previous_del.and_then(descr::native_def).is_some()
+    {
+        rt.heap_mut().invalidate_inert_finalizers(ty.header_ptr());
     }
     let mut index = 0;
     // Nothing here runs Python code or adds a subclass, so positions in the row are stable

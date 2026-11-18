@@ -70,6 +70,40 @@ impl Heap {
         }
     }
 
+    /// Rearms inactive native finalizers for this exact type when its `__del__` changes.
+    /// Includes unreachable cycles: they must see the new callback at discovery.
+    pub fn invalidate_inert_finalizers(&mut self, ty: NonNull<GcHeader>) {
+        for &object in self.finalizers.young.iter().chain(&self.finalizers.old) {
+            if !self.is_registered(object.addr().get()) {
+                continue;
+            }
+            // SAFETY: the side bit identifies an allocated, registered object.
+            let header = unsafe { object.as_ref() };
+            if header.ty() == ty.as_ptr().cast() && header.flags().contains(GcFlags::INERT_FINALIZER) {
+                // SAFETY: as above.
+                unsafe { Self::clear_finalizer_inert(object) };
+            }
+        }
+    }
+
+    /// Permits elision of a no-op finalizer, but only in an entirely inert dead batch.
+    ///
+    /// # Safety
+    /// `object` is allocated; its finalizer has no effect until the owner clears the hint.
+    pub unsafe fn mark_finalizer_inert(object: NonNull<GcHeader>) {
+        // SAFETY: the caller guarantees a live object; the collector owns its flags.
+        unsafe { update_flags(object, |flags| flags.with(GcFlags::INERT_FINALIZER)) };
+    }
+
+    /// Restores normal finalization before the resource or its class changes.
+    ///
+    /// # Safety
+    /// `object` is allocated on the current thread's heap.
+    pub unsafe fn clear_finalizer_inert(object: NonNull<GcHeader>) {
+        // SAFETY: the caller guarantees a live object; the collector owns its flags.
+        unsafe { update_flags(object, |flags| flags.without(GcFlags::INERT_FINALIZER)) };
+    }
+
     /// Withdraws `object` from finalization: the owner found that its state needs no
     /// finalizer any more (a finished coroutine, a future whose exception was retrieved), so a
     /// collection that finds it dead frees it at once instead of keeping it, and what it
@@ -193,7 +227,13 @@ impl Heap {
                 dead.push(object);
             }
         }
-        if dead.is_empty() {
+        // When every callback would do nothing, no finalizer can resurrect this dead
+        // graph. In a mixed batch even the no-ops participate: a callback may reopen
+        // a socket, change its class or publish it and observe gc.is_finalized().
+        if dead.iter().all(|object| {
+            // SAFETY: discovered objects are allocated until the sweep.
+            unsafe { object.as_ref() }.flags().contains(GcFlags::INERT_FINALIZER)
+        }) {
             return;
         }
         // An object withdrawn and registered again has two entries.
