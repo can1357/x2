@@ -605,6 +605,44 @@ unsafe fn delayed_store(
     true
 }
 
+/// Runs the write barrier on the objects the caller of [`x2_jit_unsink`] writes after it
+/// returns: every generator whose image the snapshot writes back, and the object of every
+/// delayed store that may add an edge and names no sunk object.
+///
+/// A fast exit block tests those barriers after its unsink call (which may collect) and
+/// leaves through the exit handler when one is armed. The handler materialises the
+/// snapshot's sunk objects again, so the ones the call just made would be dropped unused,
+/// which a finalizer shows: an `async_generator_asend` awaitable dropped before its first
+/// step warns that it was never awaited. With the barriers taken here those tests find
+/// nothing armed (`Heap::barrier` may precede its store, and nothing allocates in between).
+///
+/// # Safety
+/// `th` is the running thread; `saved` is the exit's saved state with its spill area live;
+/// `snapshot` is that exit's, whose generator and store locations hold live objects.
+unsafe fn barrier_written(th: *mut Thread, saved: &ExitState, snapshot: &ExitSnapshot) {
+    // SAFETY: the running thread's runtime; nothing else borrows it here.
+    let rt = unsafe { Rt::from_thread(th) };
+    for generator in &snapshot.generators {
+        // SAFETY: caller contract.
+        let raw = unsafe { saved.raw(generator.object.loc) };
+        if let Some(core) = AnyGen::downcast(box_value(raw, generator.object.ty)) {
+            rt.barrier_object(core.header_ptr());
+        }
+    }
+    let stores = snapshot
+        .stores
+        .iter()
+        .filter(|store| store.needs_barrier() && !store.names_sunk());
+    for store in stores {
+        // SAFETY: caller contract.
+        let object = unsafe { saved.raw(store.object) } & Value::PAYLOAD_MASK;
+        if let Some(header) = NonNull::new(with_exposed_provenance_mut::<GcHeader>(object as usize))
+        {
+            rt.barrier_object(header);
+        }
+    }
+}
+
 /// Publishes the loop frame at `base` (running `code`) as the thread's innermost frame, at
 /// the loop-frame pc of `snapshot` (its resume pc, the outermost inlined call, or the
 /// consumer's `ITER_NEXT` of inlined generator bodies), before an exit or a side trace's head
@@ -1086,6 +1124,8 @@ pub unsafe extern "C" fn x2_jit_unsink(
             unsafe { at.write(value) };
         }
         if made {
+            // SAFETY: caller contract.
+            unsafe { barrier_written(th, saved, snapshot) };
             return 0;
         }
     }

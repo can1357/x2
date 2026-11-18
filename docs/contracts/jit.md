@@ -451,7 +451,14 @@ innermost frame. Restoring runs no Python; it allocates only to materialise sunk
 the entries at `Loc::Sunk(i)` get object `i`), and a failed allocation turns the exit into
 `EXIT_RAISE` with `MemoryError` pending at the resume point. A side trace's head materialises its parent exit's sunk
 objects the same way, first, through `x2_jit_unsink_handler` and `exit::x2_jit_unsink`
-(jit-ir.md §5.6), taking the parent exit when that fails. A wide int entry
+(jit-ir.md §5.6), taking the parent exit when that fails. A fast exit block of a snapshot
+with sunk objects calls it too, before its write-barrier tests (the call may collect), and
+nothing after the call may take the slow path: the handler would materialise the sunk
+objects a second time and drop the first ones unused, which a finalizer shows (an
+`async_generator_asend` awaitable dropped before its first step warns `coroutine method
+'asend' ... was never awaited`). So `x2_jit_unsink` runs the barrier itself
+(`exit::barrier_written`) on every generator the snapshot writes back and on the object of
+every delayed store the block makes; the block's tests after the call then find none armed. A wide int entry
 (`BoxType::Wide`, jit-ir.md §2.1) restores as an immediate int when it fits, else as a big
 int allocated after the sunk objects (rooted with them, one per distinct value). A side
 trace's head of such an exit calls the unsink handler too (`ExitSnapshot::unsinks`: sunk
