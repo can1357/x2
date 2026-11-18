@@ -307,6 +307,25 @@ drop_partial()
 drain()
 assert not caught and not errors, (caught, errors)
 
+# Exact in-memory streams have no finalizer, as CPython's deallocation of one calls no
+# `close` (not even one set on the instance); a subclass's `close` still runs.
+class Memory(_io.StringIO):
+    def close(self):
+        events.append(('memory-close', self.closed))
+        return super().close()
+def drop_memory():
+    stream = Memory('text')
+    stream.cycle = stream
+    for class_ in (_io.StringIO, _io.BytesIO):
+        stream = class_()
+        stream.close = lambda: events.append('instance-close')
+events.clear()
+drop_memory()
+collect_until(lambda: events)
+drain()
+assert events == [('memory-close', False)], events
+assert not caught and not errors, (caught, errors)
+
 context.__exit__(None, None, None)
 sys.unraisablehook = old_hook
 if was_enabled:

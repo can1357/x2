@@ -756,7 +756,7 @@ fn bytes_sizeof(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn text_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
     let class = Gc::<Type>::downcast(class).expect("StringIO class");
-    native::alloc(
+    let stream = native::alloc(
         rt,
         class,
         StringIo {
@@ -767,7 +767,15 @@ fn text_new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value>
             closed: Cell::new(false),
             initialized: Cell::new(false),
         },
-    )
+    )?;
+    // As for an exact BytesIO ([`bytes_new`]): IOBase's `__del__` would only drop the text,
+    // which releasing the payload does too. CPython's `stringio_dealloc` does not finalize
+    // either (only its cycle collector does, for cyclic garbage). Subclasses keep the
+    // finalizer.
+    if class == super::ty(rt, &STRING_IO) {
+        rt.unregister_finalizer(stream);
+    }
+    Ok(stream)
 }
 fn parse_newline(rt: &mut Rt, value: Value) -> PyResult<Newline> {
     if value.is_missing() {
