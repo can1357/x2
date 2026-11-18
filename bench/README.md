@@ -110,9 +110,10 @@ missing). Like PLB, the end-to-end time counts startup, imports, child processes
 Each estimate is PLB's CPython time for the same program ÷ that speedup, best variant per problem;
 the verdict's `×` is the rival's published time ÷ the end-to-end estimate. `†` marks harness
 estimates from multiprocessing programs, whose harness time counts only the parent. The harness
-forks their workers; end to end, each interpreter keeps its own start method on Linux, as PLB
-would run it (CPython 3.13 forks, x2 starts a forkserver), and macOS forces `fork` because its
-default `spawn` breaks the upstream programs. Nothing is recorded.
+forks their workers. End to end, those programs need `fork` (fasta/5-m and knucleotide fail under
+3.15's forkserver default, in CPython 3.15 too): CPython 3.13 forks by default on Linux, x2 runs
+with `X2_MP_START_METHOD=fork` as its PLB entry would (ADR 0169), and on macOS, whose default
+`spawn` breaks them, both are told to fork. Nothing is recorded.
 
 ## Seeing what the JIT made
 
