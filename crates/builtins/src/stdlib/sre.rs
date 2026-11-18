@@ -11,6 +11,7 @@ use vm::{TypeKey, VmThread};
 
 mod engine;
 mod prefix;
+mod sieve;
 mod validate;
 use engine::{Hit, Mode};
 

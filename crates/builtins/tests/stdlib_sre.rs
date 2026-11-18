@@ -322,6 +322,66 @@ assert re.subn('a', 'b', 'aaaa', count=-1) == ('aaaa', 0)
 }
 
 #[test]
+fn prefix_blocks_agree_with_literal_search_in_dense_and_sparse_subjects() {
+    let mut vm = interpreter(vm::Driver::Match, gc::Stress::Off);
+    run(
+        &mut vm,
+        r"
+import re
+
+def expand(arm):
+    literals = ['']
+    for chars in arm:
+        literals = [literal + c for literal in literals for c in chars]
+    return literals
+
+def check(arms, fillers):
+    width = len(arms[0])
+    source = '|'.join(
+        ''.join(re.escape(chars) if len(chars) == 1 else '[' + chars + ']' for chars in arm)
+        for arm in arms)
+    literals = [literal for arm in arms for literal in expand(arm)]
+    for convert in (str, lambda text: text.encode('latin-1')):
+        pattern = re.compile(convert(source))
+        needles = [convert(literal) for literal in literals]
+        def starts(text, pos, end):
+            found = []
+            while True:
+                hits = [i for i in (text.find(needle, pos, end) for needle in needles) if i >= 0]
+                if not hits:
+                    return found
+                found.append(min(hits))
+                pos = found[-1] + width
+        for filler in fillers:
+            base = filler * (4200 // len(filler) + 1)
+            # No occurrence, only occurrences, and one planted around block and poll boundaries.
+            texts = [base, literals[-1] * 300]
+            for at in [0, 1, 15, 16, 17, 33] + list(range(4094 - width, 4098)):
+                texts.append(base[:at] + literals[at % len(literals)] + base[at + width:])
+            for text in texts:
+                text = convert(text)
+                for pos, end in ((0, len(text)), (3, 4096), (4096 - width, 4096 + width)):
+                    got = [m.start() for m in pattern.finditer(text, pos, end)]
+                    assert got == starts(text, pos, end), (source, filler, pos, end, got[:5])
+
+check([list('agggtaaa'), list('tttaccct')], ['a', 'agggtaac', 'ttaccctt', 'acgt'])
+check([['cgt'] + list('gggtaaa'), list('tttaccc') + ['acg']], ['g', 'gggtaa', 'tttaccct'])
+check([['a', 'NSt'], ['B', 'Y']], ['a', 'aB', 'acgtYB', 'aS'])
+check([['>\n']], ['a', ':\x0e', 'ab>'])
+check([[chr(97 + i), 'q', chr(107 + i)] for i in range(10)], ['aq', 'qk', 'bql', 'jqa'])
+check([list('abcdefghij') + ['kK'] + list('lmnopqrst')], ['abcdefghijklmnopqrs', 'abcdefghijK'])
+check([['é', 'ÿ'], ['ÿ', 'aé']], ['é', 'ÿ\x7f', 'éa', 'ÿ'])
+
+body = 'acgtNacgtSacgtBYacgta' * 3
+text = ('>one two\n' + (body + '\n') * 70) * 3
+assert re.sub('>.*\n|\n', '', text) == body * 210
+assert re.sub('a[NSt]|BY', '<2>', body * 210) == 'acgtNacgtSacgt<2>acgta' * 630
+assert re.subn(r'\|[^|][^|]*\|', '-', '|ab|' * 3000 + '||x|') == ('-' * 3000 + '|-', 3001)
+",
+    );
+}
+
+#[test]
 fn explicit_stack_handles_long_subjects_and_interrupts() {
     let mut vm = interpreter(vm::Driver::Threaded, gc::Stress::On);
     run(

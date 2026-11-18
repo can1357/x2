@@ -5,11 +5,18 @@ use core::ops::Range;
 use objects::PyResult;
 use vm::VmThread;
 
+use super::sieve::Sieve;
 use super::{Code, Subject, engine};
+
+/// Starts that a scan reads before its first sieve step. Where prefixes lie this
+/// close together, reading up to the next one costs less than a vector step.
+const LEAD: usize = 16;
 
 /// A necessary, equal-width prefix from every possible leading arm.
 pub(super) struct Prefix {
     probe: Probe,
+    // Rules out blocks of starts for `probe`, which reads them one byte at a time.
+    sieve: Option<Sieve>,
     width: usize,
     // Every alternative ends here, with no captures or continuation to execute.
     exact: bool,
@@ -84,6 +91,31 @@ fn members(code: Code<'_>, pc: usize, mut insert: impl FnMut(u8)) {
     }
 }
 
+impl Probe {
+    /// Index of the unit that completes the leftmost prefix in `bytes`. `active` is
+    /// the Shift-And state before `bytes`: zero, or as left by a call on the bytes
+    /// just before them. A literal keeps no state and reads each window whole.
+    fn resume(&self, active: &mut u64, bytes: &[u8]) -> Option<usize> {
+        match self {
+            Self::Literal(literal) => {
+                Some(xutf::find::<xutf::Utf8>(bytes, literal)? + literal.len() - 1)
+            }
+            Self::Set(set) => bytes
+                .iter()
+                .position(|&b| set[usize::from(b / 64)] & (1 << (b % 64)) != 0),
+            Self::Parallel { mask, first, last } => {
+                let mut state = *active;
+                let found = bytes.iter().position(|&b| {
+                    state = ((state << 1) | *first) & mask[usize::from(b)];
+                    state & *last != 0
+                });
+                *active = state;
+                found
+            }
+        }
+    }
+}
+
 impl Prefix {
     /// Extract a bounded scanner from validated executable code, if none of the
     /// alternatives can bypass its prefix. Always leave capture updates to the VM.
@@ -145,6 +177,7 @@ impl Prefix {
                 let literal = pcs.map(|pc| code.0[pc + 1] as u8).collect();
                 return Some(Self {
                     probe: Probe::Literal(literal),
+                    sieve: None,
                     width,
                     exact,
                 });
@@ -174,8 +207,14 @@ impl Prefix {
             }
             Probe::Parallel { mask, first, last }
         };
+        let sieve = match &probe {
+            Probe::Literal(_) => None,
+            Probe::Set(set) => Sieve::new(1, 1, |b| (set[usize::from(b / 64)] >> (b % 64)) & 1),
+            Probe::Parallel { mask, .. } => Sieve::new(arms.len(), width, |b| mask[usize::from(b)]),
+        };
         Some(Self {
             probe,
+            sieve,
             width,
             exact,
         })
@@ -203,6 +242,38 @@ impl Prefix {
         }
     }
 
+    /// Offset of the leftmost prefix lying within `window`.
+    fn scan(&self, window: &[u8]) -> Option<usize> {
+        // The probe has read `window[..done]`. A stretch that it resumes inside is
+        // not read again, so that the sieve adds no more than its own blocks.
+        let mut done = 0;
+        let mut active = 0;
+        if let Some(sieve) = &self.sieve {
+            done = window.len().min(LEAD + self.width - 1);
+            if let Some(last) = self.probe.resume(&mut active, &window[..done]) {
+                return Some(last + 1 - self.width);
+            }
+            let mut at = (done + 1).saturating_sub(self.width);
+            while let Some(span) = sieve.next(window, &mut at, self.width) {
+                if done < span.start {
+                    done = span.start;
+                    active = 0;
+                }
+                if let Some(last) = self.probe.resume(&mut active, &window[done..span.end]) {
+                    return Some(done + last + 1 - self.width);
+                }
+                done = span.end;
+            }
+            // The sieve has not examined the starts from `at` on.
+            if done < at {
+                done = at;
+                active = 0;
+            }
+        }
+        let last = self.probe.resume(&mut active, &window[done..])?;
+        Some(done + last + 1 - self.width)
+    }
+
     /// Leftmost candidate and, only if already proved, its complete match width.
     pub(super) fn find(
         &self,
@@ -222,23 +293,7 @@ impl Prefix {
             let complete = (self.exact && narrow.is_some()).then_some(self.width);
             // Overlap by width - 1 so a candidate can cross a poll boundary.
             let offset = if let Some(bytes) = narrow {
-                let window = &bytes[start..limit + self.width - 1];
-                match &self.probe {
-                    Probe::Literal(literal) => xutf::find::<xutf::Utf8>(window, literal),
-                    Probe::Set(set) => window
-                        .iter()
-                        .position(|&b| set[usize::from(b / 64)] & (1 << (b % 64)) != 0),
-                    Probe::Parallel { mask, first, last } => {
-                        let mut active = 0;
-                        window
-                            .iter()
-                            .position(|&b| {
-                                active = ((active << 1) | *first) & mask[usize::from(b)];
-                                active & *last != 0
-                            })
-                            .map(|i| i + 1 - self.width)
-                    }
-                }
+                self.scan(&bytes[start..limit + self.width - 1])
             } else {
                 (start..limit).position(|pos| self.possible_first(subject.at(pos)))
             };

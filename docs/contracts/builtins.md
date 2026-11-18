@@ -286,8 +286,10 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
 - **`_sre`**: `Pattern.prefixmatch`/`Scanner.prefixmatch` (`match` is an alias whose
   argument errors name `prefixmatch`); locale-ignoring sets test both cases per member.
   Searches skip only starts ruled out by the executable pattern, not by caller-supplied
-  `INFO` hints. Fixed-width, capture-free literal/class alternatives can finish in the
-  one-byte scanner; other candidates resume the backtracking engine.
+  `INFO` hints. On one-byte subjects, selective class/alternation prefixes can reject
+  sixteen starts at a time using SSSE3 or NEON. Surviving candidates still pass the scalar
+  prefix check in left-to-right order; captures and continuations run in the backtracking
+  engine. Wide subjects and CPUs without the vector feature keep the scalar path.
 - **`_struct`**: `Zf`/`Zd`, non-ASCII formats raise `ValueError`, `__new__` compiles the
   format (subclass `__init__` arguments only warn), explicit re-`__init__` warns
   `FutureWarning`, `format`/`size` are members, clinic-style `pack`/`pack_into` errors.
