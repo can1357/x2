@@ -24,6 +24,16 @@ fn state(this: &Value) -> &Codec {
     native::get(this).expect("builtin text codec")
 }
 
+/// Only the private immutable adapter is safe to bypass, never a registry encoder.
+pub(super) fn native_utf8(rt: &mut Rt, encoder: Value) -> bool {
+    !encoder.is_none()
+        && rt.type_of(encoder) == ty(rt, &CODEC)
+        && native::get::<Codec>(&encoder).is_some_and(|codec| {
+            Gc::<string::Str>::downcast(codec.encoding)
+                .is_some_and(|s| string::narrow_units(&s) == Some(b"utf-8"))
+        })
+}
+
 pub(super) fn create(
     rt: &mut Rt,
     encoding: Value,

@@ -403,7 +403,8 @@ fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
-fn closed(_rt: &mut Rt, this: Value) -> PyResult<Value> {
+pub(super) fn closed(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    super::validate_payload::<File>(rt, this)?;
     Ok(Value::from_bool(state(&this).descriptor.get() < 0))
 }
 
@@ -715,7 +716,7 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("__repr__", io_noargs!(File, file_repr)),
     MethodDef::method("__getstate__", io_noargs!(File, getstate)),
     MethodDef::method("close", io_noargs!(File, close)),
-    MethodDef::getter("closed", io_get!(File, closed)),
+    MethodDef::getter("closed", closed),
     MethodDef::getter("closefd", io_get!(File, closefd)),
     MethodDef::getter("mode", io_get!(File, mode_attribute)),
     MethodDef::getter("_blksize", io_get!(File, block_size)),

@@ -342,6 +342,9 @@ tool is `corpus/tools/native_diff.py` (`dump` under any interpreter, `diff`, `co
   `StringIO.truncate(pos)` converts like `PyLong_AsLong`, the default text encoding is
   `utf-8` in UTF-8 mode and `nl_langinfo(CODESET)` (`_locale.locale_encoding`) otherwise;
   standard streams use `surrogateescape` in UTF-8 mode.
+  Exact unshadowed `TextIOWrapper.write` with its private UTF-8 encoder appends to the
+  pending buffer directly. `print` still resolves every write separately: a callback can
+  replace `write` between the argument and the newline.
 - **`_locale`**: `getencoding()` ignores UTF-8 mode; `setlocale(category, locale=None, /)`.
 - **`_bisect`**, **`itertools`**: `lo`/`n`/`r cannot be negative`, checked while binding.
 - **`_abc`**: an instance without `__class__` checks its type. **`_csv`**: dialect

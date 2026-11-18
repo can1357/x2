@@ -219,7 +219,7 @@ fn is_closed(rt: &mut Rt, this: Value) -> PyResult<bool> {
         return Ok(true);
     }
     let raw = raw(rt, this)?;
-    let closed = getattr(rt, raw, "closed")?;
+    let closed = raw_closed(rt, raw)?;
     number::truthy(rt, closed)
 }
 
@@ -1169,7 +1169,7 @@ fn close(rt: &mut Rt, this: Value) -> PyResult<Value> {
     {
         let _busy = enter(rt, &this)?;
         let raw = raw(rt, this)?;
-        let closed = getattr(rt, raw, "closed")?;
+        let closed = raw_closed(rt, raw)?;
         if number::truthy(rt, closed)? {
             return Ok(Value::NONE);
         }
@@ -1209,9 +1209,36 @@ fn detach(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(raw)
 }
 
+/// The native `closed` properties are data descriptors on immutable classes.
+fn raw_closed(rt: &mut Rt, raw: Value) -> PyResult<Value> {
+    // SAFETY: built-in I/O entry points run with the Rt embedded in a VmThread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if vm.is_registered_exact(raw, &super::BYTES_IO) {
+        super::memory::bytes_closed(rt, raw)
+    } else if vm.is_registered_exact(raw, &super::FILE_IO) {
+        super::file::closed(rt, raw)
+    } else {
+        getattr(rt, raw, "closed")
+    }
+}
+
+pub(super) fn stream_closed(rt: &mut Rt, stream: Value) -> PyResult<Value> {
+    // SAFETY: same I/O entry-point contract as raw_closed.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if vm.is_registered_exact(stream, &BUFFERED_WRITER)
+        || vm.is_registered_exact(stream, &BUFFERED_READER)
+        || vm.is_registered_exact(stream, &BUFFERED_RANDOM)
+    {
+        super::validate_payload::<Buffered>(rt, stream)?;
+        closed(rt, stream)
+    } else {
+        raw_closed(rt, stream)
+    }
+}
+
 fn closed(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let raw = raw(rt, this)?;
-    getattr(rt, raw, "closed")
+    raw_closed(rt, raw)
 }
 
 fn raw_get(_: &mut Rt, this: Value) -> PyResult<Value> {

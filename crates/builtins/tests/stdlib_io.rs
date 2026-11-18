@@ -578,6 +578,73 @@ with _io.FileIO(Path(), 'w+') as raw:
 }
 
 #[test]
+fn text_writes_preserve_callbacks_translation_and_errors() {
+    let directory = Directory::new();
+    let mut vm = interpreter(Collection::Normal);
+    run(
+        &mut vm,
+        r"
+import _io
+
+class Sink:
+    def write(self, text):
+        events.append(('first', text))
+        self.write = lambda s: events.append(('later', s))
+
+events = []
+print('one', 'two', file=Sink())
+assert events == [('first', 'one'), ('later', ' '), ('later', 'two'), ('later', '\n')]
+
+class SwitchingRaw(_io.BytesIO):
+    def write(self, data):
+        changing.write = lambda s: events.append(('shadowed', s))
+        return super().write(data)
+
+switching = SwitchingRaw()
+changing = _io.TextIOWrapper(switching, encoding='utf-8', write_through=True)
+print('first', file=changing)
+assert switching.getvalue() == b'first' and events[-1] == ('shadowed', '\n')
+changing.close()
+
+class Raw(_io.BytesIO):
+    @property
+    def closed(self):
+        return blocked
+
+blocked = False
+raw = Raw()
+text = _io.TextIOWrapper(_io.BufferedWriter(raw), encoding='utf-8', newline='\r\n',
+                         line_buffering=True)
+assert text.write('é🙂\n') == 3
+assert raw.getvalue() == 'é🙂\r\n'.encode()
+assert text.write('keep') == 4
+try:
+    text.write('discard\ud800')
+except UnicodeEncodeError:
+    pass
+else:
+    raise AssertionError('surrogate accepted')
+text.flush()
+assert raw.getvalue() == 'é🙂\r\nkeep'.encode()
+text.reconfigure(errors='surrogatepass', newline='\r')
+assert text.write('\ud800\n') == 2
+assert raw.getvalue().endswith(b'\xed\xa0\x80\r')
+
+blocked = True
+try:
+    text.write('\ud800')
+except ValueError:
+    pass
+else:
+    raise AssertionError('underlying closed override ignored')
+blocked = False
+text.close()
+",
+        &directory,
+    );
+}
+
+#[test]
 fn process_exit_flushes_replaced_stdout_on_every_path() {
     let directory = Directory::new();
     for (index, (ending, expected)) in [

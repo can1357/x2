@@ -349,6 +349,8 @@ enum Fallback {
 }
 
 enum Encoded {
+    /// The source's immutable Latin-1 units are already the encoded bytes.
+    Units(Gc<Str>),
     Buffer(Vec<u8>),
     Object(Value),
 }
@@ -356,16 +358,22 @@ enum Encoded {
 impl Encoded {
     fn into_value(self, rt: &mut Rt) -> PyResult<Value> {
         match self {
+            Self::Units(text) => bytes::from_bytes(rt, text.narrow().expect("width-1 encoding")),
             Self::Buffer(data) => bytes::from_bytes(rt, &data),
             Self::Object(value) => Ok(value),
         }
     }
 
-    fn into_buffer(self) -> Vec<u8> {
-        match self {
+    fn into_buffer(self, rt: &mut Rt) -> PyResult<Vec<u8>> {
+        Ok(match self {
+            Self::Units(text) => {
+                let mut data = Vec::new();
+                append(rt, &mut data, text.narrow().expect("width-1 encoding"))?;
+                data
+            }
             Self::Buffer(data) => data,
             Self::Object(value) => bytes::as_vec(value).expect("encoding hook returns exact bytes"),
-        }
+        })
     }
 }
 
@@ -390,6 +398,15 @@ fn dispatch(
             format_args!("unknown encoding: {encoding_name}"),
         ));
     };
+    if (matches!(encoding, Encoding::Latin1) && text.width() == 1)
+        || (super::is_ascii(text)
+            && matches!(
+                encoding,
+                Encoding::Utf8 | Encoding::Ascii | Encoding::Cp1252
+            ))
+    {
+        return Ok(Encoded::Units(text));
+    }
     encode_data(rt, text, encoding, &error_name).map(Encoded::Buffer)
 }
 
@@ -455,16 +472,7 @@ fn encode_data(
         Encoding::Utf32Bom => append(rt, &mut output, &[0xFF, 0xFE, 0, 0])?,
         _ => {}
     }
-    if super::is_ascii(text)
-        && matches!(
-            encoding,
-            Encoding::Ascii
-                | Encoding::Latin1
-                | Encoding::Cp1252
-                | Encoding::Utf8
-                | Encoding::Utf8Sig
-        )
-    {
+    if matches!(encoding, Encoding::Utf8Sig) && super::is_ascii(text) {
         append(rt, &mut output, text.narrow().expect("ASCII width"))?;
         return Ok(output);
     }
@@ -565,7 +573,7 @@ pub fn encode(
     encoding_value: Value,
     errors_value: Value,
 ) -> PyResult<Vec<u8>> {
-    dispatch(rt, text, encoding_value, errors_value, Fallback::Registry).map(Encoded::into_buffer)
+    dispatch(rt, text, encoding_value, errors_value, Fallback::Registry)?.into_buffer(rt)
 }
 
 /// Encode with fixed codecs and registered error handlers, bypassing codec fallback.

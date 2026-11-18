@@ -37,6 +37,7 @@ pub(super) fn is_standard(this: Value) -> bool {
 }
 
 pub use codec::CODEC as TEXT_CODEC;
+pub(crate) use wrapper::exact_write;
 
 /// Registry identity of `_io.TextIOWrapper`.
 pub static TEXT_IO_WRAPPER: TypeKey = TypeKey::new("_io.TextIOWrapper");

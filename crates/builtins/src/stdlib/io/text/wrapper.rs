@@ -6,6 +6,8 @@ mod position;
 struct Text {
     buffer: Cell<Value>,
     encoder: Cell<Value>,
+    native_utf8: Cell<bool>,
+    write_newline: Cell<&'static [u8]>,
     decoder: Cell<Value>,
     encoding: Cell<Value>,
     errors: Cell<Value>,
@@ -107,7 +109,7 @@ fn ready(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn open(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let buffer = ready(rt, this)?;
-    let closed = getattr(rt, buffer, "closed")?;
+    let closed = super::super::buffered::stream_closed(rt, buffer)?;
     if number::truthy(rt, closed)? {
         return Err(closed_error(rt));
     }
@@ -116,10 +118,14 @@ fn open(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn guarded<T>(rt: &mut Rt, this: Value, body: impl FnOnce(&mut Rt) -> PyResult<T>) -> PyResult<T> {
     let lock = &state(&this).lock;
-    if lock.held_here(rt) {
-        return Err(rt.raise(Exc::RuntimeError, "reentrant call inside TextIOWrapper"));
-    }
-    let _held = lock.lock(rt);
+    let _held = if let Some(guard) = lock.try_lock(rt) {
+        guard
+    } else {
+        if lock.held_here(rt) {
+            return Err(rt.raise(Exc::RuntimeError, "reentrant call inside TextIOWrapper"));
+        }
+        lock.lock(rt)
+    };
     body(rt)
 }
 
@@ -131,6 +137,8 @@ fn new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
         Text {
             buffer: Cell::new(Value::NONE),
             encoder: Cell::new(Value::NONE),
+            native_utf8: Cell::new(false),
+            write_newline: Cell::new(b"\n"),
             decoder: Cell::new(Value::NONE),
             encoding: Cell::new(Value::NONE),
             errors: Cell::new(Value::NONE),
@@ -228,6 +236,16 @@ fn setup_codecs(
     };
     state(&this).decoder.set(decoder);
     state(&this).encoder.set(encoder);
+    state(&this).native_utf8.set(codec::native_utf8(rt, encoder));
+    let replacement: &'static [u8] = match Gc::<string::Str>::downcast(newline)
+        .as_ref()
+        .and_then(string::narrow_units)
+    {
+        Some(b"\r\n") => b"\r\n",
+        Some(b"\r") => b"\r",
+        _ => b"\n",
+    };
+    state(&this).write_newline.set(replacement);
     state(&this).encoding.set(encoding);
     state(&this).errors.set(errors);
     state(&this).newline.set(newline);
@@ -321,13 +339,14 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
 }
 
 fn clear_read(this: Value) {
-    state(&this).decoded.borrow_mut().clear();
-    state(&this).used.set(0);
-    state(&this).snapshot.borrow_mut().clear();
-    state(&this).snapshot_valid.set(false);
-    state(&this).eof.set(false);
-    state(&this).has_read.set(false);
-    state(&this).bytes_per_char.set(0.0);
+    let stream = state(&this);
+    stream.decoded.borrow_mut().clear();
+    stream.used.set(0);
+    stream.snapshot.borrow_mut().clear();
+    stream.snapshot_valid.set(false);
+    stream.eof.set(false);
+    stream.has_read.set(false);
+    stream.bytes_per_char.set(0.0);
 }
 
 fn decoder_state(rt: &mut Rt, decoder: Value) -> PyResult<(Vec<u8>, Value)> {
@@ -420,10 +439,18 @@ fn flush_pending(rt: &mut Rt, this: Value) -> PyResult<()> {
     if state(&this).pending.borrow().is_empty() {
         return Ok(());
     }
-    let data = core::mem::take(&mut *state(&this).pending.borrow_mut());
-    // Keep the moved-out buffer charged until the bytes object has copied it.
+    let stream = state(&this);
+    let mut data = core::mem::take(&mut *stream.pending.borrow_mut());
+    // Keep ordinary chunk storage across flushes, but release oversized single writes.
     let value = bytes::from_bytes(rt, &data);
-    drop(data);
+    if data.capacity() <= stream.chunk_size.get().saturating_mul(2)
+        && stream.pending.borrow().capacity() == 0
+    {
+        data.clear();
+        *stream.pending.borrow_mut() = data;
+    } else {
+        drop(data);
+    }
     super::super::sync_payload::<Text>(rt, this)?;
     let value = value?;
     let buffer = state(&this).buffer.get();
@@ -587,7 +614,92 @@ fn next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(result)
 }
 
+/// Append encoded scalars directly. A surrogate sends the original string through
+/// the encoder, so the configured error handler sees the full translated input.
+fn append_utf8(
+    rt: &mut Rt,
+    stream: &Text,
+    input: Gc<string::Str>,
+    newline: &[u8],
+) -> PyResult<bool> {
+    let memory_error = |rt: &mut Rt| rt.raise(Exc::MemoryError, objects::ErrArg::Empty);
+    if string::is_ascii(input)
+        && let Some(bytes) = string::narrow_units(&input)
+    {
+        let extra = if newline.len() == 2 {
+            bytes.iter().filter(|&&b| b == b'\n').count()
+        } else {
+            0
+        };
+        let mut pending = stream.pending.borrow_mut();
+        if pending.try_reserve(bytes.len() + extra).is_err() {
+            drop(pending);
+            return Err(memory_error(rt));
+        }
+        if newline == b"\n" {
+            pending.extend_from_slice(bytes);
+        } else {
+            let mut rest = bytes;
+            while let Some(at) = rest.iter().position(|&b| b == b'\n') {
+                pending.extend_from_slice(&rest[..at]);
+                pending.extend_from_slice(newline);
+                rest = &rest[at + 1..];
+            }
+            pending.extend_from_slice(rest);
+        }
+        return Ok(true);
+    }
+    let mut length = 0usize;
+    for cp in string::code_points(input) {
+        let Some(ch) = char::from_u32(cp) else {
+            return Ok(false);
+        };
+        length = length
+            .checked_add(if ch == '\n' {
+                newline.len()
+            } else {
+                ch.len_utf8()
+            })
+            .ok_or_else(|| memory_error(rt))?;
+    }
+    let mut pending = stream.pending.borrow_mut();
+    if pending.try_reserve(length).is_err() {
+        drop(pending);
+        return Err(memory_error(rt));
+    }
+    for cp in string::code_points(input) {
+        let ch = char::from_u32(cp).expect("validated Unicode scalar");
+        if ch == '\n' {
+            pending.extend_from_slice(newline);
+        } else {
+            pending.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+    Ok(true)
+}
+
+/// Direct dispatch for print. Exact native wrappers have an immutable class
+/// and no inline attributes: a shadowing write requires an instance dictionary.
+pub(crate) fn exact_write(rt: &mut Rt, this: Value, input: Value) -> Option<PyResult<Value>> {
+    // SAFETY: built-in I/O functions run on the Rt embedded in a VmThread.
+    if !unsafe { VmThread::from_rt(rt) }.is_registered_exact(this, &TEXT_IO_WRAPPER)
+        || objects::attrs::existing_dict(rt, this).is_some()
+    {
+        return None;
+    }
+    let args = [this, input];
+    let mut roots = abi::RootRange::new(args.as_ptr(), args.len());
+    // SAFETY: the receiver and potentially freshly converted str stay rooted
+    // across closed/encoder/buffer callbacks, as for an ordinary method call.
+    unsafe { rt.th.link_roots(&raw mut roots) };
+    let result = write(rt, this, input);
+    // SAFETY: args and roots stayed at fixed addresses throughout write.
+    unsafe { rt.th.unlink_roots(&raw mut roots) };
+    Some(result)
+}
+
 fn write(rt: &mut Rt, this: Value, input: Value) -> PyResult<Value> {
+    super::super::validate_payload::<Text>(rt, this)?;
     let Some(input_str) = Gc::<string::Str>::downcast(input) else {
         return Err(rt.raise(
             Exc::TypeError,
@@ -600,44 +712,45 @@ fn write(rt: &mut Rt, this: Value, input: Value) -> PyResult<Value> {
             return Err(unsupported(rt, "not writable"));
         }
         let length = string::len(input_str);
-        let has_lf = string::code_points(input_str).any(|cp| cp == 10);
-        let has_cr = string::code_points(input_str).any(|cp| cp == 13);
-        let newline = state(&this).newline.get();
-        let replacement: Vec<u32> = if newline.is_none() {
-            vec![10]
-        } else {
-            string::code_points(Gc::<string::Str>::downcast(newline).expect("newline")).collect()
-        };
-        let translated = if has_lf && !replacement.is_empty() && replacement != [10] {
-            let mut output = Vec::with_capacity(length);
-            for cp in string::code_points(input_str) {
-                if cp == 10 {
-                    output.extend_from_slice(&replacement);
-                } else {
-                    output.push(cp);
+        let stream = state(&this);
+        let replacement = stream.write_newline.get();
+        let capacity = stream.pending.borrow().capacity();
+        if !stream.native_utf8.get() || !append_utf8(rt, stream, input_str, replacement)? {
+            let translated = if replacement != b"\n"
+                && string::code_points(input_str).any(|cp| cp == 10)
+            {
+                let mut output = Vec::with_capacity(length);
+                for cp in string::code_points(input_str) {
+                    if cp == 10 {
+                        output.extend(replacement.iter().copied().map(u32::from));
+                    } else {
+                        output.push(cp);
+                    }
                 }
-            }
-            string::from_code_points(rt, &output)?
-        } else {
-            input
-        };
-        let encoder = state(&this).encoder.get();
-        let encoded = call_method(rt, encoder, "encode", &[translated])?;
-        let Some(encoded_bytes) = Gc::<bytes::Bytes>::downcast(encoded) else {
-            return Err(rt.raise(
-                Exc::TypeError,
-                format!(
-                    "encoder should return a bytes object, not '{}'",
-                    rt.type_name(encoded)
-                ),
-            ));
-        };
-        state(&this)
-            .pending
-            .borrow_mut()
-            .extend_from_slice(bytes::as_bytes(&encoded_bytes));
-        super::super::sync_payload::<Text>(rt, this)?;
-        let line_flush = state(&this).line_buffering.get() && (has_lf || has_cr);
+                string::from_code_points(rt, &output)?
+            } else {
+                input
+            };
+            let encoded = call_method(rt, stream.encoder.get(), "encode", &[translated])?;
+            let Some(encoded_bytes) = Gc::<bytes::Bytes>::downcast(encoded) else {
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!(
+                        "encoder should return a bytes object, not '{}'",
+                        rt.type_name(encoded)
+                    ),
+                ));
+            };
+            stream
+                .pending
+                .borrow_mut()
+                .extend_from_slice(bytes::as_bytes(&encoded_bytes));
+        }
+        if capacity != stream.pending.borrow().capacity() {
+            super::super::sync_payload::<Text>(rt, this)?;
+        }
+        let line_flush = stream.line_buffering.get()
+            && string::code_points(input_str).any(|cp| matches!(cp, 10 | 13));
         if state(&this).write_through.get()
             || line_flush
             || state(&this).pending.borrow().len() >= state(&this).chunk_size.get()
@@ -952,7 +1065,8 @@ pub(super) static METHODS: &[MethodDef] = &[
     MethodDef::method("__getstate__", io_noargs!(Text, getstate)),
     MethodDef::method("read", io_positional!(Text, 0, 1, read)),
     MethodDef::method("readline", io_positional!(Text, 0, 1, readline)),
-    MethodDef::method("write", io_onearg!(Text, write)),
+    // `write` accounts pending-storage growth before calling Python.
+    MethodDef::method("write", NativeFn::OneArg(write)),
     MethodDef::method("seek", io_positional!(Text, 1, 2, position::seek)),
     MethodDef::method("tell", io_noargs!(Text, position::tell)),
     MethodDef::method("truncate", io_positional!(Text, 0, 1, position::truncate)),

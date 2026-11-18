@@ -260,12 +260,9 @@ fn bytes_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
     }
     Ok(Value::NONE)
 }
-fn bytes_closed(_: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(if binary(&this).closed.get() {
-        Value::TRUE
-    } else {
-        Value::FALSE
-    })
+pub(super) fn bytes_closed(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    super::validate_payload::<BytesIo>(rt, this)?;
+    Ok(Value::from_bool(binary(&this).closed.get()))
 }
 fn bytes_close(rt: &mut Rt, this: Value) -> PyResult<Value> {
     unexported(rt, this)?;
@@ -1058,7 +1055,7 @@ fn text_setstate(rt: &mut Rt, this: Value, state: Value) -> PyResult<Value> {
 static BYTES_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(bytes_new)),
     MethodDef::method("__init__", io_keywords!(BytesIo, bytes_init)),
-    MethodDef::getter("closed", io_get!(BytesIo, bytes_closed)),
+    MethodDef::getter("closed", bytes_closed),
     MethodDef::method("close", io_noargs!(BytesIo, bytes_close)),
     MethodDef::method("flush", io_noargs!(BytesIo, bytes_flush)),
     MethodDef::method("isatty", io_noargs!(BytesIo, bytes_isatty)),

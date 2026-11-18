@@ -52,6 +52,14 @@ pub fn call_method(
     call::call(rt, method, args, Value::NONE)
 }
 
+/// Resolve each write separately: a sink may replace its method between calls.
+fn print_write(rt: &mut Rt, file: Value, text: Value) -> PyResult<Value> {
+    if let Some(result) = crate::stdlib::io::exact_write(rt, file, text) {
+        return result;
+    }
+    call_method(rt, file, "write", &[text])
+}
+
 fn print(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
     let names = Gc::<tuple::Tuple>::downcast(kwnames);
     let count = names.map_or(0, tuple::len);
@@ -106,12 +114,12 @@ fn print(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult<Valu
     }
     for (index, &arg) in args[..positional].iter().enumerate() {
         if index != 0 {
-            call_method(rt, file, "write", &[sep])?;
+            print_write(rt, file, sep)?;
         }
         let text = repr::to_str(rt, arg)?;
-        call_method(rt, file, "write", &[text])?;
+        print_write(rt, file, text)?;
     }
-    call_method(rt, file, "write", &[end])?;
+    print_write(rt, file, end)?;
     if flush {
         call_method(rt, file, "flush", &[])?;
     }
