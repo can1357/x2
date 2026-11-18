@@ -313,9 +313,36 @@ fn next(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn readline(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let limit = size(rt, args.first().copied().unwrap_or(Value::MISSING))?;
     let read = getattr(rt, this, "read")?;
+    // Like CPython, a stream with `peek` reads up to the next newline in one call.
+    let peek_name = intern::intern_static(rt, "peek")?;
+    let peek = attribute::getattr_opt(rt, this, peek_name)?;
+    let one = Value::int(1).expect("one");
     let mut output = Vec::new();
     while limit < 0 || output.len() < limit as usize {
-        let piece = call::call(rt, read, &[Value::int(1).expect("one")], Value::NONE)?;
+        let mut readahead = 1;
+        if let Some(peek) = peek {
+            let ahead = call::call(rt, peek, &[one], Value::NONE)?;
+            let Some(ahead) = Gc::<bytes::Bytes>::downcast(ahead) else {
+                return Err(rt.raise(
+                    Exc::OSError,
+                    format!(
+                        "peek() should have returned a bytes object, not '{}'",
+                        rt.type_name(ahead)
+                    ),
+                ));
+            };
+            let ahead = bytes::as_bytes(&ahead);
+            if !ahead.is_empty() {
+                let ahead = &ahead[..if limit >= 0 {
+                    ahead.len().min(limit as usize - output.len())
+                } else {
+                    ahead.len()
+                }];
+                readahead = memchr::memchr(b'\n', ahead).map_or(ahead.len(), |index| index + 1);
+            }
+        }
+        let count = int::from_i64(rt, readahead as i64)?;
+        let piece = call::call(rt, read, &[count], Value::NONE)?;
         let Some(piece) = Gc::<bytes::Bytes>::downcast(piece) else {
             return Err(rt.raise(
                 Exc::OSError,

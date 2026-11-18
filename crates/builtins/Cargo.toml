@@ -12,6 +12,7 @@ compiler.workspace = true
 frontend.workspace = true
 gc.workspace = true
 libc.workspace = true
+memchr.workspace = true
 num-bigint.workspace = true
 objects.workspace = true
 unicode.workspace = true

@@ -785,6 +785,99 @@ fn read1(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     })
 }
 
+/// CPython's `_buffered_readline`: finds the line in the window with one `memchr`, and
+/// otherwise refills the window in place until a newline, `limit` bytes, or EOF.
+fn readline_window(
+    rt: &mut Rt,
+    this: Value,
+    window: &mut [u8],
+    mut limit: isize,
+) -> PyResult<Value> {
+    let start = state(&this).pos.get();
+    let mut n = ahead(this);
+    if limit >= 0 {
+        n = n.min(limit as usize);
+    }
+    let available = &window[start..start + n];
+    if let Some(index) = memchr::memchr(b'\n', available) {
+        let result = bytes::from_bytes(rt, &available[..=index])?;
+        state(&this).pos.set(start + index + 1);
+        return Ok(result);
+    }
+    if limit >= 0 && n == limit as usize {
+        let result = bytes::from_bytes(rt, available)?;
+        state(&this).pos.set(start + n);
+        return Ok(result);
+    }
+    let mut output = available.to_vec();
+    state(&this).pos.set(start + n);
+    if limit >= 0 {
+        limit -= n as isize;
+    }
+    if state(&this).kind.writable() {
+        flush_rewind(rt, this, window)?;
+    }
+    loop {
+        state(&this).read_end.set(None);
+        state(&this).pos.set(0);
+        let n = match fill(rt, this, window)? {
+            Some(n) if n > 0 => n,
+            _ => break,
+        };
+        let n = if limit >= 0 { n.min(limit as usize) } else { n };
+        if let Some(index) = memchr::memchr(b'\n', &window[..n]) {
+            output.extend_from_slice(&window[..=index]);
+            state(&this).pos.set(index + 1);
+            break;
+        }
+        output.extend_from_slice(&window[..n]);
+        if limit >= 0 && n == limit as usize {
+            state(&this).pos.set(n);
+            break;
+        }
+        state(&this).pos.set(n);
+        if limit >= 0 {
+            limit -= n as isize;
+        }
+    }
+    bytes::from_bytes(rt, &output)
+}
+
+fn readline(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let limit = super::size(rt, args.first().copied().unwrap_or(Value::MISSING))?;
+    locked(rt, this, "readline of closed file", true, |rt, this, window| {
+        readline_window(rt, this, window, limit)
+    })
+}
+
+/// CPython's `buffered_iternext`: exact readers scan natively, subclasses honour `readline`.
+fn next(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    // SAFETY: installed methods receive the runtime embedded in a live VmThread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let exact = vm.is_registered_exact(this, &BUFFERED_READER)
+        || vm.is_registered_exact(this, &BUFFERED_RANDOM);
+    let line = if exact {
+        locked(rt, this, "readline of closed file", true, |rt, this, window| {
+            readline_window(rt, this, window, -1)
+        })?
+    } else {
+        call_method(rt, this, "readline", &[])?
+    };
+    let Some(data) = Gc::<bytes::Bytes>::downcast(line) else {
+        return Err(rt.raise(
+            Exc::OSError,
+            format!(
+                "readline() should have returned a bytes object, not '{}'",
+                rt.type_name(line)
+            ),
+        ));
+    };
+    if bytes::as_bytes(&data).is_empty() {
+        return Err(rt.raise(Exc::StopIteration, ErrArg::Empty));
+    }
+    Ok(line)
+}
+
 fn peek(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     if let Some(size) = args.first() {
         ssize(rt, *size)?;
@@ -1526,6 +1619,8 @@ static READER_METHODS: &[MethodDef] = buffered_methods!(
     MethodDef::method("read", io_positional!(Buffered, 0, 1, read)),
     MethodDef::method("read1", io_positional!(Buffered, 0, 1, read1)),
     MethodDef::method("peek", io_positional!(Buffered, 0, 1, peek)),
+    MethodDef::method("readline", io_positional!(Buffered, 0, 1, readline)),
+    MethodDef::method("__next__", io_noargs!(Buffered, next)),
     MethodDef::method("readinto", io_onearg!(Buffered, readinto)),
     MethodDef::method("readinto1", io_onearg!(Buffered, readinto1)),
 );
@@ -1543,6 +1638,8 @@ static RANDOM_METHODS: &[MethodDef] = buffered_methods!(
     MethodDef::method("read", io_positional!(Buffered, 0, 1, read)),
     MethodDef::method("read1", io_positional!(Buffered, 0, 1, read1)),
     MethodDef::method("peek", io_positional!(Buffered, 0, 1, peek)),
+    MethodDef::method("readline", io_positional!(Buffered, 0, 1, readline)),
+    MethodDef::method("__next__", io_noargs!(Buffered, next)),
     MethodDef::method("readinto", io_onearg!(Buffered, readinto)),
     MethodDef::method("readinto1", io_onearg!(Buffered, readinto1)),
     MethodDef::method("write", io_onearg!(Buffered, write)),
