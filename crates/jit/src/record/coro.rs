@@ -132,107 +132,6 @@ pub(super) fn aiter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         rec.emit(IrOp::ISTORE, IrType::NIL, at.0, stored.0)?;
     }
     rec.emit(IrOp::OBAR, IrType::NIL, asend.0, 0)?;
-    Ok(asend)
-}
-
-/// `AITER_NEXT A, B, C + J` over an exact async generator no awaitable runs: `__anext__()`
-/// returns a fresh `async_generator_asend` awaitable ([`new_asend`] with payload `None`), so
-/// A gets one and control falls through. Anything else through `CALLG`.
-pub(super) fn aiter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
-    let value = rec.value(insn.b);
-    let (Some(object), Some(class)) = (steppable(rec, value), asend_class(rec)) else {
-        return generic::callg(rec, insn);
-    };
-    let Some(g) = heap_ref(rec, insn.b)? else {
-        return generic::callg(rec, insn);
-    };
-    // `async for`'s `SEND` right after inlines the step's body ([`asend_send`]) under guards
-    // on the async generator's state, code and resume pc. Emitted here, before the awaitable
-    // is made, so an entry for another async generator (each level of an `async for` chain
-    // over one function has the level below as its source) leaves at this instruction with
-    // nothing sunk to materialise, through the anchor exit the engine counts, not after the
-    // `NEWOBJ` with the awaitable to build. `asend_send`'s copies fold into these.
-    if inlinable_step(object, true) {
-        guard_type_is(rec, g, runtime(rec).ty(BuiltinType::AsyncGenerator))?;
-        let (code, pc) = (object.func().code(), object.pc());
-        gen_frame_guards(rec, g, code, pc, object.state())?;
-    }
-    let none = kval(rec, abi::Value::NONE)?;
-    let asend = new_asend(rec, g, object, class, none)?;
-    rec.set(insn.a, asend);
-    Ok(())
-}
-
-/// True when a recorded `SEND` of `None` into a fresh `async_generator_asend` awaitable of
-/// the exact async generator `object` (its payload `None` when `payload_none`) inlines its
-/// body ([`asend_send`]): suspended, or created with a `None` payload, without a `gi_frame`
-/// object, its hooks looked up and no awaitable running it.
-fn inlinable_step(object: AnyGen, payload_none: bool) -> bool {
-    (match object.state() {
-        GenState::Suspended => true,
-        GenState::Created => payload_none,
-        GenState::Running | GenState::Finished => false,
-    }) && object.frame().is_none()
-        && object.flags() & ASYNC_HOOKS_INITED != 0
-        && object.flags() & ASYNC_RUNNING == 0
-}
-
-/// The native method the `async_generator` type defines under `name` (`asend`, `__anext__`):
-/// its own namespace, read without hashing.
-fn agen_method_value(rec: &Recorder, name: &str) -> Option<abi::Value> {
-    let class = runtime(rec).ty(BuiltinType::AsyncGenerator);
-    let namespace = Gc::<objects::dict::Dict>::exact(class.dict.get())?;
-    let mut cursor = 0;
-    while let Some((key, value)) = objects::dict::next_item(namespace, &mut cursor) {
-        let matches = Gc::<objects::string::Str>::exact(key).is_some_and(|key| {
-            objects::string::len(key) == name.len()
-                && objects::string::code_points(key)
-                    .zip(name.bytes())
-                    .all(|(point, byte)| point == u32::from(byte))
-        });
-        if matches {
-            return Some(value);
-        }
-    }
-    None
-}
-
-/// True when `CALL_METHOD A, B, C` calls an exact async generator's own `asend` (one
-/// argument) or `__anext__` (none), which no awaitable runs.
-pub(super) fn agen_method_call(rec: &Recorder, insn: &Insn) -> bool {
-    let Some(callee_slot) = insn.b.checked_sub(2) else {
-        return false;
-    };
-    let callee = rec.value(callee_slot);
-    let name = match insn.c {
-        0 => "__anext__",
-        1 => "asend",
-        _ => return false,
-    };
-    steppable(rec, rec.value(insn.b)).is_some() && agen_method_value(rec, name) == Some(callee)
-}
-
-/// `CALL_METHOD A, B, C` of an async generator's `asend(v)` or `__anext__()`
-/// ([`agen_method_call`]): the method's identity guarded, then the fresh awaitable
-/// ([`new_asend`], payload `v` or `None`) to A.
-pub(super) fn agen_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
-    rec.materialize_deferred()?;
-    let callee_slot = insn.b - 2;
-    let callee = rec.value(callee_slot);
-    let object = steppable(rec, rec.value(insn.b)).ok_or(Abort("coroutine operation"))?;
-    let class = asend_class(rec).ok_or(Abort("coroutine operation"))?;
-    let callee_ref = value_ref(rec, callee_slot)?;
-    super::calls::guard_identity(rec, callee_ref, callee)?;
-    let Some(g) = heap_ref(rec, insn.b)? else {
-        return Err(Abort("coroutine operation"));
-    };
-    let payload = if insn.c == 1 {
-        let arg = value_ref(rec, insn.b + 1)?;
-        rec.boxed(arg)?
-    } else {
-        kval(rec, abi::Value::NONE)?
-    };
-    let asend = new_asend(rec, g, object, class, payload)?;
     rec.set(insn.a, asend);
     Ok(())
 }
@@ -270,9 +169,11 @@ pub(super) fn asend_send(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let fields = rt.fields(delegate).ok_or(refused)?;
     let target = fields.get(usize::from(ASEND_TARGET_FIELD));
     let object = AnyGen::downcast(target)
-        .filter(|&object| {
+        .filter(|object| {
             rt.is_exact(target, BuiltinType::AsyncGenerator)
-                && inlinable_step(object, payload_value.is_none())
+                && matches!(object.state(), GenState::Suspended | GenState::Created)
+                && object.frame().is_none()
+                && steady(object.flags())
         })
         .ok_or(refused)?;
     let sent = value_ref(rec, insn.c)?;
