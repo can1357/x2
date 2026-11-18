@@ -351,18 +351,35 @@ fn rebuild_ordered(
         0
     };
     let words = if general { 3 } else { 2 };
-    // One heap buffer: `cap * words` entry words, then the index table (alignment 1).
     let entry_bytes = cap * words * size_of::<Value>();
-    let storage = rt.heap_buffer::<u8>(entry_bytes + slots * width)?;
-    let entries = storage.cast::<Value>();
-    // SAFETY: the index table starts right after the entries, inside the buffer.
-    let indices = unsafe { storage.add(entry_bytes) };
-    // Buffer allocation cannot invoke Python; the original table remains published until
-    // copying ends, and nothing allocates before the new buffer is published.
-    // SAFETY: fills every byte of the fresh index buffer with the EMPTY representation.
-    unsafe { indices.as_ptr().write_bytes(0xff, slots * width) };
+    // Compacting a table of the same size and layout reuses its buffer: holes left by
+    // deletions, popitem and move_to_end are squeezed out by a forward copy (each live
+    // entry moves to a lower or equal index), so steady churn on a fixed-size dict (an
+    // LRU) never allocates, which for a large-object buffer would map and unmap memory.
+    // A front move opens a gap before the live entries and needs a fresh buffer.
+    let in_place = !matches!(moved, Some((_, false)))
+        && slots == dict.slots.get()
+        && general == dict.general()
+        && !dict.entries.get().is_null();
+    let (entries, indices) = if in_place {
+        // SAFETY: the published buffer is non-null and has room for `cap` entries of
+        // `words` words followed by the `slots * width` index bytes.
+        unsafe {
+            (
+                core::ptr::NonNull::new_unchecked(dict.entries.get()),
+                core::ptr::NonNull::new_unchecked(dict.indices.get()),
+            )
+        }
+    } else {
+        // One heap buffer: `cap * words` entry words, then the index table (alignment 1).
+        let storage = rt.heap_buffer::<u8>(entry_bytes + slots * width)?;
+        // SAFETY: the index table starts right after the entries, inside the buffer.
+        (storage.cast::<Value>(), unsafe { storage.add(entry_bytes) })
+    };
     let old_len = dict.entries_len.get();
-    let live = if moved.is_none() && general == dict.general() && old_len == dict.used.get() {
+    let live = if in_place {
+        copy_live_entries(rt, dict, entries.as_ptr(), general, moved)
+    } else if moved.is_none() && general == dict.general() && old_len == dict.used.get() {
         // No deleted entries and the same entry layout (growth): one block copy.
         if old_len != 0 {
             // SAFETY: the old storage holds `old_len` initialised entries of `words` words,
@@ -387,6 +404,11 @@ fn rebuild_ordered(
         };
         copy_live_entries(rt, dict, start, general, moved)
     };
+    // Buffer allocation cannot invoke Python, and nothing allocated since. The entries are
+    // copied (an in-place copy reads every entry before overwriting it), so the index table
+    // can be cleared now: every byte becomes the EMPTY representation.
+    // SAFETY: `indices` holds `slots * width` bytes.
+    unsafe { indices.as_ptr().write_bytes(0xff, slots * width) };
     dict.indices.set(indices.as_ptr());
     dict.entries.set(entries.as_ptr());
     dict.slots.set(slots);
@@ -407,7 +429,7 @@ fn rebuild_ordered(
             _ => index::fill::<u64>(rt, table, indices, slots, first..first + live),
         }
     }
-    // The old buffer is no longer reported, so the collector reclaims it.
+    // A replaced buffer is no longer reported, so the collector reclaims it.
     dict.changed(rt);
     Ok(())
 }
@@ -424,23 +446,20 @@ fn copy_live_entries(
 ) -> usize {
     let words = if general { 3 } else { 2 };
     // The copy order, without allocating: the moved entry first or last, the rest in place.
+    // An entry moved last is read before the copy, which may overwrite it when `entries`
+    // is the dict's own storage.
     let (skip, first, last) = match moved {
-        Some((index, true)) => (Some(index), None, Some(index)),
+        Some((index, true)) => (Some(index), None, Some(dict.entry(rt, index))),
         Some((index, false)) => (Some(index), Some(index), None),
         None => (None, None, None),
     };
     let order = first
         .into_iter()
-        .chain((0..dict.entries_len.get()).filter(move |&index| Some(index) != skip))
-        .chain(last);
-    let mut live = 0;
-    for index in order {
-        let entry = dict.entry(rt, index);
-        if entry.key.is_missing() {
-            continue;
-        }
-        // SAFETY: `live` is below the fresh buffer's capacity (it holds every live entry);
-        // the old table still roots these values.
+        .chain((0..dict.entries_len.get()).filter(move |&index| Some(index) != skip));
+    let write = |live: usize, entry: Entry| {
+        // SAFETY: `live` is below the capacity of `entries` (it holds every live entry).
+        // In the dict's own storage, `live` never exceeds the index being read, and the
+        // values stay rooted by the table (or the stack, for the saved moved entry).
         unsafe {
             let p = entries.add(live * words);
             if general {
@@ -452,6 +471,18 @@ fn copy_live_entries(
                 p.add(1).write(entry.value);
             }
         }
+    };
+    let mut live = 0;
+    for index in order {
+        let entry = dict.entry(rt, index);
+        if entry.key.is_missing() {
+            continue;
+        }
+        write(live, entry);
+        live += 1;
+    }
+    if let Some(entry) = last {
+        write(live, entry);
         live += 1;
     }
     live
