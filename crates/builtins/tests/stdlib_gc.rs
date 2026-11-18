@@ -1,7 +1,6 @@
 //! Collector controls and diagnostics, with explicit tracing-heap deviations.
 //!
-//! Budget by design: six focused stress fixtures plus one normal-GC batch
-//! fixture, each using one Match interpreter. Stress starts after builtin
+//! Focused fixtures use one Match interpreter each. Stress starts after builtin
 //! bootstrap. No stdlib imports or driver matrix; the automatic workload
 //! retains only sixteen small lists.
 
@@ -264,6 +263,27 @@ gc.enable()
 #[test]
 fn collector_controls_and_errors_match_cpython() {
     check(CONTROLS);
+}
+
+#[test]
+fn importing_gc_and_restoring_its_defaults_leave_byte_pacing_in_charge() {
+    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
+    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    run(
+        &mut vm,
+        "import gc\ngc.saved_threshold = gc.get_threshold()\ngc.disable()\n",
+    );
+    assert_eq!(vm.rt.heap().allocation_threshold(), usize::MAX);
+
+    for (call, limit) in [
+        ("gc.set_threshold(1999)", 1999),
+        ("gc.set_threshold(1)", 1),
+        ("gc.set_threshold(*gc.saved_threshold)", usize::MAX),
+        ("gc.set_threshold(2001)", usize::MAX),
+    ] {
+        run(&mut vm, &format!("import gc\n{call}\n"));
+        assert_eq!(vm.rt.heap().allocation_threshold(), limit, "{call}");
+    }
 }
 
 #[test]

@@ -223,10 +223,16 @@ const fn both(stats: &gc::HeapStats) -> Counters {
     Counters::minor(stats).plus(Counters::major(stats))
 }
 
-pub(super) const fn set_thresholds(rt: &mut Rt, nursery: usize, old_scan: u32) {
-    rt.heap_mut().set_allocation_threshold(nursery);
-    rt.heap_mut()
-        .set_major_growth_percent(old_scan.saturating_mul(5));
+/// Applies explicitly requested Python thresholds without tightening the default byte budget.
+pub(super) const fn set_thresholds(rt: &mut Rt, nursery: i32, old_scan: u32) {
+    let object_limit = match nursery {
+        ..0 => 1,
+        super::DEFAULT_THRESHOLD0.. => usize::MAX,
+        n => n as usize,
+    };
+    let heap = rt.heap_mut();
+    heap.set_allocation_threshold(object_limit);
+    heap.set_major_growth_percent(old_scan.saturating_mul(5));
 }
 
 pub(super) const fn count(rt: &Rt) -> (usize, u64) {

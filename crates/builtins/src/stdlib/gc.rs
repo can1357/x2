@@ -38,6 +38,7 @@ pub static GC_STATE_TYPE: TypeKey = TypeKey::new("gc._State");
 /// Rooted, interpreter-local collector controls and deferred-notification counters.
 pub static GC_STATE: StateKey = StateKey::new("gc");
 
+const DEFAULT_THRESHOLD0: i32 = 2000;
 const THRESHOLD0: usize = 0;
 const THRESHOLD1: usize = 1;
 const THRESHOLD2: usize = 2;
@@ -319,32 +320,46 @@ fn get_threshold(rt: &mut Rt, _: Value) -> PyResult<Value> {
     )
 }
 
+/// `PyArg_ParseTuple`'s `i` conversion, used by `gc.set_threshold`.
+fn threshold_argument(rt: &mut Rt, value: Value) -> PyResult<i32> {
+    let value = number::index(rt, value)?;
+    let value = int::to_i64(value).ok_or_else(|| {
+        rt.raise(
+            Exc::OverflowError,
+            "Python int too large to convert to C long",
+        )
+    })?;
+    i32::try_from(value).map_err(|_| {
+        let message = if value < 0 {
+            "signed integer is less than minimum"
+        } else {
+            "signed integer is greater than maximum"
+        };
+        rt.raise(Exc::OverflowError, message)
+    })
+}
+
 fn set_threshold(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     if keyword_count(names) != 0 {
         return Err(rt.raise(
             Exc::TypeError,
-            "gc.set_threshold() takes no keyword arguments",
+            "set_threshold() takes no keyword arguments",
         ));
     }
     if !(1..=3).contains(&args.len()) {
         return Err(rt.raise(Exc::TypeError, "gc.set_threshold requires 1 to 3 arguments"));
     }
-    let mut thresholds = [0_i64; 3];
+    let mut thresholds = [0_i32; 3];
     for (destination, &argument) in thresholds.iter_mut().zip(args) {
-        *destination = signed_c_int(rt, argument)?;
+        *destination = threshold_argument(rt, argument)?;
     }
     let state = state(rt)?;
     for (index, threshold) in thresholds.into_iter().take(args.len()).enumerate() {
-        let value = int::from_i64(rt, threshold)?;
+        let value = Value::int(i64::from(threshold)).expect("C-int threshold");
         set(rt, state, index, value);
     }
-    let threshold = if thresholds[0] < 0 {
-        1
-    } else {
-        thresholds[0] as usize
-    };
     let old_scan = int::to_i64(field(rt, state, THRESHOLD1)).expect("C-int threshold");
-    runtime::set_thresholds(rt, threshold, old_scan.max(0) as u32);
+    runtime::set_thresholds(rt, thresholds[0], old_scan.max(0) as u32);
     Ok(Value::NONE)
 }
 
@@ -595,7 +610,8 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     vm.register_type(&GC_STATE_TYPE, ty);
     let state = instance::new(&mut vm.rt, ty)?;
     vm.set_state(&GC_STATE, state);
-    for (index, value) in [2000, 10, 10, 0].into_iter().enumerate() {
+    // Expose CPython's defaults without changing the tracing heap's byte pacing.
+    for (index, value) in [i64::from(DEFAULT_THRESHOLD0), 10, 10, 0].into_iter().enumerate() {
         set(
             &vm.rt,
             state,
@@ -611,7 +627,6 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     crate::module::add(vm, module, "callbacks", callbacks)?;
     set(&vm.rt, state, COLLECTING, Value::FALSE);
     runtime::install(&mut vm.rt, automatic_collection);
-    runtime::set_thresholds(&mut vm.rt, 2000, 10);
     finish_module(vm, module)
 }
 

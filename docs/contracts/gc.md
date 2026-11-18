@@ -32,7 +32,7 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
 - **Triggers** (all on the allocation slow path; the fast path stays two counter increments and two compares):
   - **Minor.**
     - When the bytes allocated since the last collection, plus external bytes noted since, would pass `budget_bytes` (the nursery, default 2 MiB).
-    - Or when `allocation_threshold` objects have been allocated since the last collection (`gc.set_threshold`).
+    - Or when the optional object cap is reached after an explicit `gc.set_threshold` request for tighter pacing.
   - **Major cycle start.** At the end of a minor, when old bytes (heap + external) exceed `max(major_floor, old_after_last_major × (100 + major_growth_percent) / 100)`.
     - `major_growth_percent` defaults to 50, so the old space grows to at most 1.5× its last measured live size. That is down from 2× before Phase 7; binary_trees and float_ops RSS is where this is measured.
     - `major_floor` is one nursery (`budget_bytes`): a major on a small old generation is cheap (it marks only live data), and promoted garbage then never holds more than about one nursery of memory.
@@ -309,6 +309,20 @@ An automatic collection step runs on the allocation slow path when a trigger is 
 - **Object threshold:** `allocation_threshold()` objects have already been allocated since the last collection. Due: a minor collection.
 - **During a major cycle:** every `budget_bytes / 4` of allocation. Due: a marking slice; the slice that empties the mark stack also runs the final phase.
 - **Major cycle start:** after a minor, when old bytes plus external bytes exceed `max(budget_bytes, size after the last major × (100 + major_growth_percent) / 100)`. `set_major_growth_percent` changes the policy at run time.
+
+`import gc` reports CPython's default thresholds `(2000, 10, 10)` without changing heap
+pacing. `gc.set_threshold(n, …)` stores the supplied signed C integers, leaving omitted
+thresholds alone. Its first argument maps to heap pacing as follows:
+
+| `n` | Normal automatic collection |
+|---|---|
+| `n >= 2000` | Byte nursery only. Restoring the defaults removes any explicit object cap. |
+| `0 < n < 2000` | Byte nursery plus a cap of `n` heap allocations since the last collection. The cap counts all heap allocations, not CPython's tracked allocations minus deallocations. |
+| `n == 0` | Off, without changing `gc.isenabled()`. Explicit and out-of-memory collections still work. |
+| `n < 0` | Byte nursery plus a one-allocation cap. |
+
+The second threshold sets old-space growth (five percentage points per unit, clamped
+at zero for a negative argument); the third is stored but does not affect the tracing heap.
 
 How the settings combine:
 

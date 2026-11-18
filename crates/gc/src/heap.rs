@@ -402,11 +402,11 @@ impl Heap {
         self.automatic
     }
 
-    /// Sets the object-count trigger (`gc.set_threshold(threshold)`): a minor collection runs
-    /// at the first allocation after `threshold` objects have been allocated since the
-    /// previous collection, in addition to the nursery. 0 turns off every automatic trigger
-    /// except stress mode, leaving explicit and out-of-memory collections. The default,
-    /// `usize::MAX`, leaves only the nursery.
+    /// Sets an optional allocation cap in addition to the byte nursery: a minor collection
+    /// runs at the first allocation after `threshold` heap objects have been allocated since
+    /// the last collection. `0` disables automatic collection except in stress mode;
+    /// `usize::MAX` (the default) leaves byte pacing alone. Python's `gc.set_threshold`
+    /// maps its first argument to this heap setting.
     pub const fn set_allocation_threshold(&mut self, threshold: usize) {
         self.allocation_threshold = threshold;
         self.refresh_limits();

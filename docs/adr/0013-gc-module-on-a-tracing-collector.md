@@ -18,7 +18,10 @@ The native `gc` module maps the interface onto the heap:
 - `collect(0)` requests a young collection; `collect()` and `collect(1|2)` request a full
   major collection. A young request finishes an already-active major cycle instead.
   The return value counts objects actually freed.
-- `get_threshold`/`set_threshold`: threshold zero is the nursery object-count trigger.
+- `get_threshold`/`set_threshold`: importing `gc` reports the Python defaults without
+  changing heap pacing. An explicit first threshold below the default can tighten the
+  nursery's pacing or turn it off; the default and higher values use the byte nursery
+  alone. See [Collection triggers](../contracts/gc.md#collection-triggers).
   Threshold one tunes major growth: five percentage points per unit, so its default
   value of 10 preserves the heap's 50% old-space growth policy. Higher values collect the
   old generation less frequently. Threshold two is retained for interface compatibility;
