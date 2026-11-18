@@ -83,7 +83,7 @@ impl Sieve {
             }
             let test = &mut sieve.tests[sieve.count];
             test.offset = offset;
-            for arm in 0..arms {
+            for (arm, tuple) in tuples.iter_mut().enumerate().take(arms) {
                 let unit = arm * width + offset;
                 let bucket = 1 << (arm % 8);
                 for nibble in 0..BLOCK {
@@ -94,7 +94,7 @@ impl Sieve {
                         test.high[nibble] |= bucket;
                     }
                 }
-                tuples[arm] *= passing(unit);
+                *tuple *= passing(unit);
             }
             sieve.count += 1;
         }

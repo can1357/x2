@@ -252,12 +252,12 @@ pub struct Cssc(());
 /// Optional instruction-set extensions of the CPU the generated code will run on.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct CpuFeatures {
-    /// FEAT_CSSC (scalar signed integer `smin` and `smax`).
+    /// `FEAT_CSSC` (scalar signed integer `smin` and `smax`).
     pub cssc: bool,
 }
 
 impl CpuFeatures {
-    /// Baseline AArch64 without optional extensions.
+    /// Baseline `AArch64` without optional extensions.
     pub const BASELINE: Self = Self { cssc: false };
 
     /// The features of the running CPU; the baseline on non-AArch64 hosts.

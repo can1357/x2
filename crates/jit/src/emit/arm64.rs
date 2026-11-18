@@ -1094,9 +1094,9 @@ pub enum DataReg {
     Asr,
     /// `ror` by register (`rorv`).
     Ror,
-    /// `smin`: signed minimum (FEAT_CSSC).
+    /// `smin`: signed minimum (`FEAT_CSSC`).
     Smin(Cssc),
-    /// `smax`: signed maximum (FEAT_CSSC).
+    /// `smax`: signed maximum (`FEAT_CSSC`).
     Smax(Cssc),
 }
 
