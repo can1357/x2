@@ -28,7 +28,9 @@
 //!    exceed that, the loads whose forwarding to the previous iteration's store made the most
 //!    of them (the value and what is derived from it: its unboxed view, addresses into it,
 //!    fields loaded through it) are copied as loads instead, reading the memory the store
-//!    wrote, and the body is copied again; at most [`CAP_ROUNDS`] times.
+//!    wrote, and the body is copied again; at most [`CAP_ROUNDS`] times. Floats none of
+//!    which is carried into another are exempt: beyond the registers each lives in a spill
+//!    slot of its own, which needs no shuffling.
 //!
 //! A loop-carried value whose type changes around the loop (a slot loaded as `int` that holds
 //! a `float` at the back edge, a bool that flips) is a type instability (LuaJIT
@@ -276,16 +278,31 @@ fn optimize_with(
 fn over_the_cap(buf: &IrBuf, state: &Unroll, carried: Carried) -> Vec<u16> {
     let invar = state.invar;
     let float = |r: IrRef| buf.ty(r).base() == IrType::FLT;
-    let lefts: Vec<IrRef> = (invar.0 + 1..buf.nins().0)
+    let phis: Vec<(IrRef, IrRef)> = (invar.0 + 1..buf.nins().0)
         .map(IrRef)
         .filter(|&r| buf.op(r) == IrOp::PHI)
-        .map(|r| buf.ins(r).ref1())
+        .map(|r| (buf.ins(r).ref1(), buf.ins(r).ref2()))
         .collect();
+    let lefts: Vec<IrRef> = phis.iter().map(|&(left, _)| left).collect();
     let floats = lefts.iter().filter(|&&r| float(r)).count();
     let mut excess = [
         (lefts.len() - floats).saturating_sub(carried.gpr),
         floats.saturating_sub(carried.fpr),
     ];
+    // Float values none of which is carried into another need no shuffling: the assembler
+    // keeps those beyond its registers in spill slots, each `PHI` sharing one slot between
+    // its operands (`asm::phi`), which costs less than the load and its type guard.
+    let apart = phis.iter().filter(|&&(left, _)| float(left)).all(|&(left, right)| {
+        !lefts.contains(&right)
+            && phis
+                .iter()
+                .filter(|&&(l, r)| l == left || r == right)
+                .count()
+                == 1
+    });
+    if apart {
+        excess[1] = 0;
+    }
     if excess == [0, 0] {
         return Vec::new();
     }

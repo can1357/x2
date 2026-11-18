@@ -1061,6 +1061,55 @@ fn forwarded_loads_over_the_cap_are_loaded_again() {
     }
 }
 
+/// `while n > cell.a: cell.a += 1.0; cell.b += 1.0` on two float inline values, or with
+/// `swap` `cell.a, cell.b = cell.b, cell.a`, optimised for a backend with no float register
+/// to carry a value in.
+fn float_cells_looped(swap: bool) -> IrBuf {
+    let (first, second) = if swap { ("0006", "0003") } else { ("0004", "0007") };
+    let text = trace(
+        "k K004 obj KOBJ 0x5000
+k K006 flt KFLT 0x3ff0000000000000
+",
+        &format!(
+            "snap 0 ins 0002 pc 4 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 ptr IREF K004 #0
+0003 > flt ILOAD 0002
+0004 flt ADD 0003 K006
+0005 ptr IREF K004 #1
+0006 > flt ILOAD 0005
+0007 flt ADD 0006 K006
+0008 nil ISTORE 0002 {first}
+0009 nil ISTORE 0005 {second}
+0010 > flt SLOAD #0 #0x1
+0011 > nil GT 0010 {first}
+snap 1 ins 0012 pc 4 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+"
+        ),
+    );
+    let mut buf = load(&text);
+    let carried = super::Carried {
+        gpr: super::MAX_PHI,
+        fpr: 0,
+    };
+    super::optimize_within(&mut buf, &mut range_opt(), carried)
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    verify(&buf, None).unwrap_or_else(|error| panic!("verify: {error:?}\n{}", dump(&buf)));
+    buf
+}
+
+#[test]
+fn floats_carried_apart_are_not_capped() {
+    // Each value feeds only its own next value: both stay `PHI`s whatever the cap (the
+    // assembler keeps them in spill slots).
+    let apart = float_cells_looped(false);
+    assert_eq!(body_count(&apart, IrOp::PHI), 2, "\n{}", dump(&apart));
+    assert_eq!(body_count(&apart, IrOp::ILOAD), 0, "\n{}", dump(&apart));
+    // Each the other's next value, they need shuffling: over the cap they are loaded again.
+    let crossed = float_cells_looped(true);
+    assert_eq!(body_count(&crossed, IrOp::PHI), 0, "\n{}", dump(&crossed));
+    assert_eq!(body_count(&crossed, IrOp::ILOAD), 2, "\n{}", dump(&crossed));
+}
+
 #[test]
 fn capped_loops_exit_like_the_plain_trace() {
     let plain = load(&cells_plain());

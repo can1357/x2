@@ -2014,9 +2014,11 @@ fn slot_mem(slot: u16) -> Mem {
 
 /// The memory operand of address `at` (LuaJIT `asm_fuseahuref`): `FREF`/`IREF`/`AREF`
 /// without a register fuse into `[base + index*8 + disp]` (an `AREF` of an `FREF` fuses both
-/// levels), an `ADD ptr, k` without a register into `[base + k]` (frame and heap-frame slots;
-/// even across the loop, as on arm64: the base register replaces the address register);
-/// anything else is `[reg]`.
+/// levels), an `ADD ptr, k` without a register into `[base + k]` (frame and heap-frame
+/// slots); anything else is `[reg]`. A constant offset fuses even across the loop, as on
+/// arm64: the base register replaces the address register, and one object's register
+/// serves all its fields. An indexed address fuses only within the loop (it needs two
+/// registers).
 fn mem_operand(cx: &mut Cx<'_, '_>, at: IrRef, allow: RegSet) -> Result<Mem, AsmError> {
     let ins = cx.ir.ins(at);
     if !at.is_const()
@@ -2030,7 +2032,7 @@ fn mem_operand(cx: &mut Cx<'_, '_>, at: IrRef, allow: RegSet) -> Result<Mem, Asm
         let base = cx.alloc1(ins.ref1(), allow)?;
         return Ok(Mem::base(gpr(base), disp));
     }
-    if !at.is_const() && !has_reg(cx.reg(at)) && at > cx.fuseref {
+    if !at.is_const() && !has_reg(cx.reg(at)) {
         match ins.op() {
             IrOp::FREF => {
                 let field = Field::from_u16(ins.op2).ok_or(AsmError::BadIr("unknown field"))?;
@@ -2047,7 +2049,6 @@ fn mem_operand(cx: &mut Cx<'_, '_>, at: IrRef, allow: RegSet) -> Result<Mem, Asm
                 if inner.op() == IrOp::FREF
                     && !base_ref.is_const()
                     && !has_reg(cx.reg(base_ref))
-                    && base_ref > cx.fuseref
                     && let Some(field) = Field::from_u16(inner.op2)
                 {
                     disp = field.offset() as i32;
@@ -2062,7 +2063,7 @@ fn mem_operand(cx: &mut Cx<'_, '_>, at: IrRef, allow: RegSet) -> Result<Mem, Asm
                     let base = cx.alloc1(base_ref, allow)?;
                     return Ok(Mem::base(gpr(base), scaled));
                 }
-                if !ins.ref2().is_const() {
+                if !ins.ref2().is_const() && at > cx.fuseref {
                     let base = cx.alloc1(base_ref, allow)?;
                     let index = cx.alloc1(ins.ref2(), allow.without(base))?;
                     return Mem::indexed(gpr(base), gpr(index), Scale::S8, disp)

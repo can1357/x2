@@ -2717,6 +2717,9 @@ impl Engine {
     /// guards once more (its `POLL` still leaves for a pending poll). `false` when the tail
     /// has no fast exit block: the trace then leaves at the header after every pass.
     pub(crate) fn link_own_tail(&self, id: u32) -> bool {
+        self.dump_trace(format_args!(
+            "trace {id} loops through the frame: more values carried than registers"
+        ));
         let Some(trace) = self.trace(id) else {
             return false;
         };

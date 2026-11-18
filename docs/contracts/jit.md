@@ -1615,7 +1615,12 @@ follows the last instruction.
   addresses into it and the fields loaded through it). The loop is undone and copied again
   with those loads emitted as loads (unforwarded, reading what the previous iteration
   stored), at most `CAP_ROUNDS` = 3 times. Carried values no load made (slots, arithmetic)
-  cannot be given up this way and stay.
+  cannot be given up this way and stay. Float values are exempt when none is carried into
+  another (no `PHI`'s right operand is a `PHI`'s left one, and no operand is shared by two
+  `PHI`s): those beyond the registers each live in a spill slot of their own (`asm::phi`
+  shares it between the two operands, or copies it once per iteration), which needs no
+  shuffling and costs less than a load with its type guard (n-body's thirty velocity and
+  position components).
 - **A loop the assembler gives up** (`jit::compile`, `AsmError::PhiTooComplex` on a `Link::Loop`
   trace) is installed as the recorded iteration without `LOOP` (`Finished::plain`, ending at
   the header with `Link::Stop`), its tail given a fast exit block even though it resumes at
@@ -1651,7 +1656,10 @@ reaches).
   whose only remaining use is the instruction being assembled become memory operands, as do
   spill slots and `FREF`/`IREF`/`AREF` addresses (`[base + index*8 + disp]`, an `AREF` of an
   `FREF` in one operand), when no store, call or `CALLG` lies in between; constants that fit
-  a sign-extended 32-bit immediate become immediates.
+  a sign-extended 32-bit immediate become immediates. An address with a constant offset
+  (`FREF`, `IREF`, an `AREF` by a constant, `ADD ptr, k`) fuses even when it is loop
+  invariant, as on arm64: the object's register replaces one address register per field.
+  An indexed `AREF` fuses only within the loop (it needs two registers).
 - **Exits**: stub `k` = `push imm32 k; jmp rel32 common`; `common: push imm32 trace_id; jmp
   handler` (or `jmp [rip]` with a literal). Guards are `jcc rel32`; the loop body's last guard
   is inverted into the back branch. Exit number `nsnap` is the *step exit* (§10.5).
