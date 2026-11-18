@@ -396,6 +396,66 @@ assert message(lambda: next(it)) == 'RuntimeError: OrderedDict changed size duri
 it = iter(od := O(a=1)); assert next(it) == 'a'; od['b'] = 2
 assert message(lambda: next(it)) == 'StopIteration: '
 assert O(a=1) == O(a=1) and O(a=1, b=2) != O(b=2, a=1) and O(a=1, b=2) == {'b': 2, 'a': 1} and O(a=1) == frozendict(a=1)
+
+# Moves retain the stored key, hash the search key only once, and only invalidate
+# an iterator on an actual move (not on an equal key already at the endpoint).
+class Key:
+    def __init__(self, n):
+        self.n = n
+        self.hashes = 0
+    def __hash__(self):
+        self.hashes += 1
+        return self.n
+    def __eq__(self, other):
+        return isinstance(other, Key) and self.n == other.n
+original, equal = Key(7), Key(7)
+keyed = O([(original, 'stored'), (0, 'other')])
+old_hashes = original.hashes
+keyed.move_to_end(equal)
+assert equal.hashes == 1 and original.hashes == old_hashes
+it = iter(keyed)
+keyed.move_to_end(equal)
+assert equal.hashes == 2 and next(it) == 0 and next(it) is original
+old_hashes = original.hashes  # Exclude the iterator's own lookup.
+keyed.move_to_end(original)  # identical endpoint: no lookup
+key, value = keyed.popitem()
+assert key is original and value == 'stored' and original.hashes == old_hashes
+class Keyword(str):
+    pass
+keyed.move_to_end(**{Keyword('key'): 0, Keyword('last'): False})
+try:
+    keyed.popitem(**{'lást': False})
+except TypeError:
+    pass
+else:
+    raise AssertionError("an accented keyword was mistaken for 'last'")
+assert list(keyed) == [0]
+
+# Cross compactions in both directions, with tombstones at the endpoints and within.
+# X2's dict base operations use the same physical order, including after a move.
+churn = O((k, k) for k in range(32))
+order = list(churn)
+for i in range(400):
+    key = order.pop((i * 7) % len(order))
+    if i % 3:
+        churn.move_to_end(key, last=False)
+        order.insert(0, key)
+    else:
+        churn.move_to_end(key)
+        order.append(key)
+    if i % 4 == 0:
+        last = i % 8 == 0
+        removed = order.pop(-1 if last else 0)
+        assert churn.popitem(last=last) == (removed, removed)
+        added = 32 + i
+        dict.__setitem__(churn, added, added)
+        order.append(added)
+assert list(churn) == list(dict.keys(churn)) == list(dict.copy(churn)) == order
+assert list(reversed(churn.values())) == order[::-1]
+assert list(churn.items()) == [(key, key) for key in order]
+dict.clear(churn)
+dict.__setitem__(churn, 'again', 1)
+assert churn.popitem(last=False) == ('again', 1)
 assert repr(O()) == 'OrderedDict()' and repr(O(a=O(b=1))) == "OrderedDict({'a': OrderedDict({'b': 1})})"
 x = O(); x['self'] = x
 assert repr(x) == "OrderedDict({'self': ...})"

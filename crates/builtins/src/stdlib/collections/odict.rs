@@ -117,9 +117,15 @@ fn state_of(rt: &Rt, this: Value) -> i64 {
 }
 
 /// Records a change of the ordering (a key added, removed or moved).
-fn bump(rt: &Rt, this: Value) {
-    let next = state_of(rt, this).wrapping_add(1) & 0x3fff_ffff;
-    set(rt, this, STATE, small(next));
+fn bump(rt: &Rt, storage: Gc<dict::Dict>) {
+    let fields = storage.fields();
+    let state = fields.get(STATE);
+    let state = if state.is_unbound() {
+        0
+    } else {
+        state.as_int()
+    };
+    fields.set(rt, STATE, small((state + 1) & 0x3fff_ffff));
 }
 
 fn mutated(rt: &mut Rt) -> objects::Raised {
@@ -219,12 +225,18 @@ fn add_pairs(rt: &mut Rt, this: Value, pairs: Value) -> PyResult<()> {
 /// `PyODict_SetItem`: a new key extends the order; the key is hashed like any object (an
 /// unhashable key reads `unhashable type: 'T'`, not dict's `cannot use ... as a dict key`).
 fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    let hash = objects::hashing::hash(rt, args[0])?;
     let storage = table(this);
-    let before = dict::len(storage);
-    dict::setitem_known_hash(rt, storage, args[0], args[1], hash)?;
+    let mut before = dict::len(storage);
+    if let Some(result) = dict::set_fast(rt, storage, args[0], args[1]) {
+        result?;
+    } else {
+        let hash = objects::hashing::hash(rt, args[0])?;
+        // Hashing may have run Python and changed the number of entries.
+        before = dict::len(storage);
+        dict::setitem_known_hash(rt, storage, args[0], args[1], hash)?;
+    }
     if dict::len(storage) != before {
-        bump(rt, this);
+        bump(rt, storage);
     }
     Ok(Value::NONE)
 }
@@ -232,10 +244,11 @@ fn setitem(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 /// `PyODict_DelItem`: `KeyError` for a missing key.
 fn delitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     let hash = objects::hashing::hash(rt, key)?;
-    if dict::pop_known_hash(rt, table(this), key, hash)?.is_none() {
+    let storage = table(this);
+    if dict::pop_known_hash(rt, storage, key, hash)?.is_none() {
         return Err(rt.raise(Exc::KeyError, key));
     }
-    bump(rt, this);
+    bump(rt, storage);
     Ok(Value::NONE)
 }
 
@@ -346,9 +359,10 @@ static POP: Signature = Signature {
 fn pop(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [key, default] = clinic::bind(rt, &POP, args, names)?;
     let hash = objects::hashing::hash(rt, key)?;
-    match dict::pop_known_hash(rt, table(this), key, hash)? {
+    let storage = table(this);
+    match dict::pop_known_hash(rt, storage, key, hash)? {
         Some(value) => {
-            bump(rt, this);
+            bump(rt, storage);
             Ok(value)
         }
         None if !default.is_missing() => Ok(default),
@@ -365,30 +379,15 @@ static POPITEM: Signature = Signature {
     required: 0,
 };
 
-/// The first or last key of the order.
-fn end_key(storage: Gc<dict::Dict>, last: bool) -> Option<Value> {
-    if last {
-        let mut cursor = dict::entries_end(storage);
-        dict::prev_item(storage, &mut cursor).map(|(key, _)| key)
-    } else {
-        let mut cursor = 0;
-        dict::next_item(storage, &mut cursor).map(|(key, _)| key)
-    }
-}
-
 /// `OrderedDict.popitem`: LIFO when `last`, FIFO otherwise.
 fn popitem(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [last] = clinic::bind(rt, &POPITEM, args, names)?;
     let last = clinic::flag(rt, last, true)?;
     let storage = table(this);
-    let Some(key) = end_key(storage, last) else {
+    let Some((key, value)) = dict::pop_ordered_end(rt, storage, last)? else {
         return Err(rt.raise(Exc::KeyError, "dictionary is empty"));
     };
-    let hash = objects::hashing::hash(rt, key)?;
-    let Some(value) = dict::pop_known_hash(rt, storage, key, hash)? else {
-        return Err(rt.raise(Exc::KeyError, key));
-    };
-    bump(rt, this);
+    bump(rt, storage);
     tuple::from_slice(rt, &[key, value])
 }
 
@@ -407,24 +406,16 @@ fn move_to_end(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
     let [key, last] = clinic::bind(rt, &MOVE_TO_END, args, names)?;
     let last = clinic::flag(rt, last, true)?;
     let storage = table(this);
-    let Some(end) = end_key(storage, last) else {
-        return Err(rt.raise(Exc::KeyError, key));
-    };
-    if end == key {
-        return Ok(Value::NONE);
+    if dict::move_ordered_key(rt, storage, key, last)? {
+        bump(rt, storage);
     }
-    // `_odict_find_node` hashes with `PyObject_Hash` (its unhashable-key message).
-    objects::hashing::hash(rt, key)?;
-    if !dict::move_to_end(rt, storage, key, last)? {
-        return Err(rt.raise(Exc::KeyError, key));
-    }
-    bump(rt, this);
     Ok(Value::NONE)
 }
 
 fn clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    dict::clear(rt, table(this));
-    bump(rt, this);
+    let storage = table(this);
+    dict::clear(rt, storage);
+    bump(rt, storage);
     Ok(Value::NONE)
 }
 

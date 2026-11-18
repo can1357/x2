@@ -163,7 +163,7 @@ fn sizeof_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let dict = receiver(this);
     let size = typeops::allocation_size(rt, this)
         + dict.slots.get() * index_width(dict.slots.get())
-        + dict.entries_cap.get() * dict.entry_words() * size_of::<Value>();
+        + super::entry_capacity(dict.slots.get()) * dict.entry_words() * size_of::<Value>();
     int::from_i128(rt, size as i128)
 }
 

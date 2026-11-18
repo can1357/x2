@@ -460,7 +460,9 @@ impl Fields {
     #[inline]
     pub fn set(self, rt: &Rt, index: usize, value: Value) {
         assert!(index < self.len, "field {index} out of range");
-        rt.barrier_object(self.owner);
+        if value.is_heap() {
+            rt.barrier_object(self.owner);
+        }
         // SAFETY: in range; fields are only accessed through raw reads and writes.
         unsafe { self.start.add(index).write(value) };
     }

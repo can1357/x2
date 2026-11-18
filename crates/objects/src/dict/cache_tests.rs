@@ -76,6 +76,32 @@ const fn i(value: i64) -> Value {
 }
 
 #[test]
+fn ordered_moves_remember_young_values_at_their_new_entry() {
+    let mut runtime = TestRuntime::new();
+    let rt = &mut *runtime.rt;
+    let dict = Gc::<Dict>::downcast(new(rt).expect("dict")).expect("dict");
+    for key in 0..320 {
+        setitem(rt, dict, i(key), i(key)).expect("insert");
+    }
+    rt.collect();
+    let buffer = dict.entries.get();
+    let young = string::from_str(rt, "young tail").expect("string");
+    setitem(rt, dict, i(0), young).expect("replace first value");
+    assert!(super::move_ordered_key(rt, dict, i(0), true).expect("move to tail"));
+    assert_eq!(dict.entries.get(), buffer, "move used the spare tail entry");
+    rt.heap().verify().expect("destination card remembers the young value");
+    rt.heap_mut().collect_young();
+
+    let young = string::from_str(rt, "young head").expect("string");
+    setitem(rt, dict, i(0), young).expect("replace tail value");
+    assert!(super::move_ordered_key(rt, dict, i(0), false).expect("move to head"));
+    assert_eq!(dict.entries.get(), buffer, "move reused the leading hole");
+    rt.heap().verify().expect("front destination card remembers the young value");
+    rt.heap_mut().collect_young();
+    assert_eq!(super::lookup(rt, dict, i(0)).expect("lookup"), Some(young));
+}
+
+#[test]
 fn key_versions_come_from_the_counter_only_when_a_cache_asks() {
     let mut runtime = TestRuntime::new();
     let rt = &mut *runtime.rt;

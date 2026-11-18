@@ -26,8 +26,9 @@ partly observable, because x2's object model or runtime differs:
 ## Decision
 
 - `_collections.OrderedDict` is native (`stdlib/collections/odict.rs`): a dict subclass
-  whose order **is** the dict's entry order. `move_to_end` reorders the table
-  (`objects::dict::move_to_end`), and a per-instance mutation counter (`od_state`) drives
+  whose order **is** the dict's entry order. A move relocates the entry and repoints its
+  bucket, compacting only when there is no space at the requested end. FIFO pops remember
+  the first live entry. A per-instance mutation counter (`od_state`) drives
   CPython's `OrderedDict mutated during iteration` / `changed size during iteration`
   checks in iterators, `copy()` and order-sensitive equality. Views are static subtypes of
   the dict views (`odict_keys`, `odict_values`, `odict_items`, module `builtins`) that only

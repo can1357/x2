@@ -47,13 +47,25 @@ struct Entry {
     value: Value,
 }
 
+const HOLE: Entry = Entry {
+    hash: 0,
+    key: Value::MISSING,
+    value: Value::MISSING,
+};
+
+const fn entry_capacity(slots: usize) -> usize {
+    slots / 3 * 2 + (slots % 3) * 2 / 3
+}
+
 /// An ordered mapping with compact bucket indices and either string or general entries.
 #[repr(C)]
 pub struct Dict {
     header: GcHeader,
     used: Cell<usize>,
     entries_len: Cell<usize>,
-    entries_cap: Cell<usize>,
+    /// Lower bound on the first live entry, advanced lazily by OrderedDict endpoint
+    /// operations. Capacity needn't be stored: it is a function of `slots`.
+    first: Cell<usize>,
     usable: Cell<usize>,
     slots: Cell<usize>,
     indices: Cell<*mut u8>,
@@ -330,7 +342,14 @@ fn rebuild_ordered(
 ) -> PyResult<()> {
     let general = matches!(kind, EntryKind::General);
     let width = index_width(slots);
-    let cap = slots / 3 * 2 + (slots % 3) * 2 / 3;
+    let cap = entry_capacity(slots);
+    // A front move that ran out of headroom opens a gap proportional to the live
+    // population. Split spare space with appends so alternating ends amortize too.
+    let first = if matches!(moved, Some((_, false))) {
+        (cap - dict.used.get()) / 2
+    } else {
+        0
+    };
     let words = if general { 3 } else { 2 };
     // One heap buffer: `cap * words` entry words, then the index table (alignment 1).
     let entry_bytes = cap * words * size_of::<Value>();
@@ -358,26 +377,34 @@ fn rebuild_ordered(
         }
         old_len
     } else {
-        copy_live_entries(rt, dict, entries.as_ptr(), general, moved)
+        // SAFETY: `first` whole entries precede the live entries in this allocation.
+        // Initialize all their words, including the unused hash in a general table.
+        let start = unsafe {
+            for i in 0..first * words {
+                entries.as_ptr().add(i).write(Value::MISSING);
+            }
+            entries.as_ptr().add(first * words)
+        };
+        copy_live_entries(rt, dict, start, general, moved)
     };
     dict.indices.set(indices.as_ptr());
     dict.entries.set(entries.as_ptr());
     dict.slots.set(slots);
-    dict.entries_cap.set(cap);
-    dict.entries_len.set(live);
-    dict.usable.set(cap - live);
+    dict.first.set(first);
+    dict.entries_len.set(first + live);
+    dict.usable.set(cap - first - live);
     dict.set_general(general);
     rt.barrier(dict);
     let table = TableView::of(&dict);
     let indices = indices.as_ptr();
     // SAFETY: `indices` is the fresh table of `slots` buckets of `width` bytes, all EMPTY,
-    // and `live` entries fit it (`live <= cap < slots`).
+    // and `first..first + live` holds the live entries (`first + live <= cap < slots`).
     unsafe {
         match width {
-            1 => index::fill::<u8>(rt, table, indices, slots, live),
-            2 => index::fill::<u16>(rt, table, indices, slots, live),
-            4 => index::fill::<u32>(rt, table, indices, slots, live),
-            _ => index::fill::<u64>(rt, table, indices, slots, live),
+            1 => index::fill::<u8>(rt, table, indices, slots, first..first + live),
+            2 => index::fill::<u16>(rt, table, indices, slots, first..first + live),
+            4 => index::fill::<u32>(rt, table, indices, slots, first..first + live),
+            _ => index::fill::<u64>(rt, table, indices, slots, first..first + live),
         }
     }
     // The old buffer is no longer reported, so the collector reclaims it.
@@ -656,33 +683,127 @@ pub fn prev_item(dict: Gc<Dict>, cursor: &mut usize) -> Option<(Value, Value)> {
     None
 }
 
-/// Moves `key`'s entry to the end (`last`) or the front of the iteration order.
-///
-/// `OrderedDict.move_to_end`: the same key object, value and hash; `Ok(false)` when the key
-/// is absent. Only the lookup may run Python; a move compacts the entries and changes the
-/// keys version, so iterators see a changed dict.
+/// Returns the live index at an endpoint. Remember a skipped prefix: insertion only
+/// appends, moving to the front explicitly lowers `first`, and rebuilding resets it.
+fn end_index(dict: Gc<Dict>, last: bool) -> Option<usize> {
+    if dict.used.get() == 0 {
+        return None;
+    }
+    if last {
+        let mut index = dict.entries_len.get();
+        prev_item(dict, &mut index)?;
+        Some(index)
+    } else {
+        let mut cursor = dict.first.get();
+        next_entry(dict, &mut cursor)?;
+        dict.first.set(cursor - 1);
+        Some(cursor - 1)
+    }
+}
+
+/// Moves `key`'s entry to the requested end, returning false when absent.
 pub fn move_to_end(rt: &mut Rt, dict: Gc<Dict>, key: Value, last: bool) -> PyResult<bool> {
     let hash = container_hash(rt, key, key_context(dict))?;
-    let Location::Found { entry, .. } = locate(rt, dict, key, hash)? else {
+    Ok(move_known_hash(rt, dict, key, hash, last)?.is_some())
+}
+
+/// `OrderedDict.move_to_end`: bypass even `__hash__` when the endpoint is identical;
+/// distinguish a real move from an equal key already at that end for iterator validity.
+pub fn move_ordered_key(rt: &mut Rt, dict: Gc<Dict>, key: Value, last: bool) -> PyResult<bool> {
+    let end = end_index(dict, last).ok_or_else(|| rt.raise(Exc::KeyError, key))?;
+    if dict.entry_unhashed(end).key == key {
         return Ok(false);
-    };
-    let mut cursor = if last { entry + 1 } else { 0 };
-    let in_place = if last {
-        next_entry(dict, &mut cursor).is_none()
-    } else {
-        next_entry(dict, &mut cursor).is_some() && cursor == entry + 1
-    };
-    if in_place {
-        return Ok(true);
     }
-    let kind = if dict.general() {
-        EntryKind::General
-    } else {
-        EntryKind::Strings
+    let hash = hashing::hash(rt, key)?;
+    move_known_hash(rt, dict, key, hash, last)?.ok_or_else(|| rt.raise(Exc::KeyError, key))
+}
+
+fn move_known_hash(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    key: Value,
+    hash: i64,
+    last: bool,
+) -> PyResult<Option<bool>> {
+    let Location::Found { slot, entry } = locate(rt, dict, key, hash)? else {
+        return Ok(None);
     };
-    let slots = dict.slots.get();
-    rebuild_ordered(rt, dict, slots, kind, Some((entry, last)))?;
-    Ok(true)
+    if end_index(dict, last) == Some(entry) {
+        return Ok(Some(false));
+    }
+
+    // Repoint the *same* hash bucket at an unused entry beyond the live range. Neither
+    // the lookup table's load nor the key/value/hash changes; all mapping APIs still
+    // see the order by walking the entries. No watcher delete/add events for a move.
+    let destination = if last {
+        if dict.usable.get() != 0 {
+            let end = dict.entries_len.get();
+            dict.entries_len.set(end + 1);
+            dict.usable.set(dict.usable.get() - 1);
+            Some(end)
+        } else {
+            None
+        }
+    } else {
+        let front = dict.first.get().checked_sub(1);
+        if let Some(front) = front {
+            dict.first.set(front);
+        }
+        front
+    };
+    if let Some(destination) = destination {
+        let old = dict.entry_unhashed(entry);
+        dict.write_entry(destination, old);
+        dict.write_entry(entry, HOLE);
+        dict.set_bucket(slot, destination);
+        if old.key.is_heap() || old.value.is_heap() {
+            rt.barrier_range(dict, dict.entries_len.get(), destination..destination + 1);
+        }
+        dict.changed(rt);
+    } else {
+        let kind = if dict.general() {
+            EntryKind::General
+        } else {
+            EntryKind::Strings
+        };
+        let slots = growth_slots(rt, dict.used.get())?;
+        rebuild_ordered(rt, dict, slots, kind, Some((entry, last)))?;
+    }
+    Ok(Some(true))
+}
+
+/// `OrderedDict.popitem`'s endpoint pair. Use its stored hash (never call `__hash__`
+/// again), but preserve the key comparisons in a collided probe and their exceptions.
+pub fn pop_ordered_end(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    last: bool,
+) -> PyResult<Option<(Value, Value)>> {
+    let Some(index) = end_index(dict, last) else {
+        return Ok(None);
+    };
+    let endpoint = dict.entry(rt, index);
+    let first_slot = Probe::new(endpoint.hash, dict.slots.get()).slot;
+    let (entry, slot, truncate) = if dict.bucket(first_slot) == index {
+        // The endpoint is the first probe: no equality callbacks precede the match.
+        (index, first_slot, last)
+    } else {
+        let epoch = dict.mutations.get();
+        let Location::Found { entry, slot } = locate(rt, dict, endpoint.key, endpoint.hash)? else {
+            return Err(rt.raise(Exc::KeyError, endpoint.key));
+        };
+        // If equality ran Python, a new key could now follow the formerly last key.
+        (
+            entry,
+            slot,
+            last && index == entry && epoch == dict.mutations.get(),
+        )
+    };
+    let removed = remove_at(rt, dict, slot, entry);
+    if truncate {
+        dict.entries_len.set(entry);
+    }
+    Ok(Some((endpoint.key, removed.value)))
 }
 
 /// Returns the next live entry at `cursor`, without hashing, callbacks, or allocation.
@@ -1332,6 +1453,13 @@ fn insert_absent(
     Ok(())
 }
 
+/// Size a compacted table for the live entries plus amortized growth room.
+fn growth_slots(rt: &mut Rt, live: usize) -> PyResult<usize> {
+    live.checked_mul(3)
+        .and_then(|n| n.max(8).checked_next_power_of_two())
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))
+}
+
 /// The bucket for a new entry when [`insert_absent`]'s fast test failed: rebuilds a full
 /// table or one of the wrong kind, else uses the located vacancy (a watched dict).
 fn insert_slot(
@@ -1344,15 +1472,7 @@ fn insert_slot(
     Ok(if dict.usable.get() == 0 || general != dict.general() {
         // Deleted entries and popitem do not restore append credits. Rebuilding only when
         // those credits run out preserves CPython's observable iterator cursor positions.
-        let minimum = dict
-            .used
-            .get()
-            .checked_mul(3)
-            .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-        let slots = minimum
-            .max(8)
-            .checked_next_power_of_two()
-            .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+        let slots = growth_slots(rt, dict.used.get())?;
         let kind = if general {
             EntryKind::General
         } else {
@@ -1375,14 +1495,7 @@ fn insert_slot(
 fn remove_at(rt: &mut Rt, dict: Gc<Dict>, slot: usize, index: usize) -> Entry {
     let old = dict.entry_unhashed(index);
     notify(rt, dict, DictEvent::Deleted, old.key, Value::UNBOUND);
-    dict.write_entry(
-        index,
-        Entry {
-            hash: 0,
-            key: Value::MISSING,
-            value: Value::MISSING,
-        },
-    );
+    dict.write_entry(index, HOLE);
     dict.set_bucket(slot, DUMMY);
     dict.used.set(dict.used.get() - 1);
     dict.changed(rt);
@@ -1462,7 +1575,7 @@ pub fn clear(rt: &mut Rt, dict: Gc<Dict>) {
     dict.indices.set(null_mut());
     dict.entries.set(null_mut());
     let slots = dict.slots.replace(0);
-    dict.entries_cap.set(0);
+    dict.first.set(0);
     dict.entries_len.set(0);
     dict.used.set(0);
     dict.usable.set(0);

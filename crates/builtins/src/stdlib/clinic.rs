@@ -2,7 +2,7 @@
 //! signatures mix positional-only, positional-or-keyword and keyword-only parameters.
 
 use abi::Value;
-use objects::string::Str;
+use objects::string::{self, Str};
 use objects::{Exc, Gc, PyResult, Rt, number, tuple};
 
 /// A clinic signature: `params[..positional_only]` are positional-only,
@@ -27,8 +27,18 @@ const fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
-fn keyword_text(name: Value) -> String {
-    Gc::<Str>::downcast(name).map_or_else(String::new, |text| text.to_string())
+/// Match Python string contents directly. In particular, an ASCII keyword and an
+/// ASCII parameter already have the same byte representation; no UTF-8 copy is needed.
+fn keyword_slot(params: &[&str], keyword: Value) -> Option<usize> {
+    let text = Gc::<Str>::downcast(keyword)?;
+    if string::is_ascii(text)
+        && let Some(bytes) = string::narrow_units(&text)
+    {
+        return params.iter().position(|name| name.as_bytes() == bytes);
+    }
+    params
+        .iter()
+        .position(|name| string::code_points(text).eq(name.chars().map(u32::from)))
 }
 
 /// Binds `args` (positional values then keyword values) and `names` (the keyword-name tuple
@@ -109,15 +119,18 @@ pub fn bind<const N: usize>(
     values[..positional].copy_from_slice(&args[..positional]);
     for index in 0..keywords {
         let keyword = tuple::item(names.expect("keyword names"), index);
-        let text = keyword_text(keyword);
-        let Some(slot) = (signature.positional_only..N).find(|&i| signature.params[i] == text)
+        let Some(relative) = keyword_slot(&signature.params[signature.positional_only..], keyword)
         else {
+            let text =
+                Gc::<Str>::downcast(keyword).map_or_else(String::new, |text| text.to_string());
             return Err(rt.raise(
                 Exc::TypeError,
                 format!("{name}() got an unexpected keyword argument '{text}'"),
             ));
         };
+        let slot = signature.positional_only + relative;
         if slot < positional {
+            let text = signature.params[slot];
             return Err(rt.raise(
                 Exc::TypeError,
                 format!(

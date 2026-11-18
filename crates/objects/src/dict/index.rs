@@ -26,22 +26,22 @@ macro_rules! units {
 
 units!(u8, u16, u32, u64);
 
-/// Indexes the first `live` entries of `table` into the fresh, all-EMPTY index `indices` of
+/// Indexes the live range of `table` into the fresh, all-EMPTY index `indices` of
 /// `slots` buckets of `U`, by their stored (or cached string) hashes: [`super::rebuild`]'s
 /// last step, monomorphised per width so the probe loop has no width dispatch.
 ///
 /// # Safety
-/// `indices` holds `slots` buckets of `U`, all EMPTY; `live < slots`; `table` views the
-/// dict's new entry storage, whose first `live` entries are live.
+/// `indices` holds `slots` buckets of `U`, all EMPTY; `live.end < slots`; `table` views the
+/// new entry storage, whose entries in `live` are live.
 pub(super) unsafe fn fill<U: Unit>(
     rt: &Rt,
     table: TableView,
     indices: *mut u8,
     slots: usize,
-    live: usize,
+    live: core::ops::Range<usize>,
 ) {
     let buckets = indices.cast::<U>();
-    for entry in 0..live {
+    for entry in live {
         let hash = table.stored_hash(rt, entry, table.key(entry));
         let mut probe = Probe::new(hash, slots);
         // SAFETY: probe slots are below `slots`; buckets are read and written unaligned
