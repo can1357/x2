@@ -155,13 +155,13 @@ pub fn import_builtin(
     import_name(vm, values[0], values[1], values[2], values[3], values[4])
 }
 
-/// CPython's `PyImport_Import`, behind `Rt::import_module` and pickle's global lookups:
-/// imports `name` (absolute, possibly dotted) through the innermost frame's
-/// `__builtins__.__import__` (the interpreter's builtins when no Python code runs) with that
-/// frame's globals, an empty fromlist and level 0, then returns `sys.modules[name]`.
+/// CPython's `PyImport_Import`, behind `Rt::import_module` and pickle's global lookups.
 ///
-/// A replaced `builtins.__import__` sees the import; the unreplaced native importer is called
-/// directly. `KeyError: name` when the import left no `sys.modules` entry.
+/// Imports `name` (absolute, possibly dotted) through the innermost frame's
+/// `__builtins__.__import__` (the interpreter's builtins when no Python code runs) with that
+/// frame's globals, an empty fromlist and level 0, then returns `sys.modules[name]`. A replaced
+/// `builtins.__import__` sees the import; the unreplaced native importer is called directly.
+/// `KeyError: name` when the import left no `sys.modules` entry.
 pub fn import_module(vm: &mut VmThread, name: Value) -> PyResult<Value> {
     let (globals, builtins) = match vm.python_frames().next() {
         Some(frame) => (frame.function.globals(), frame.function.builtins()),

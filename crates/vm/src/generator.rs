@@ -1036,11 +1036,12 @@ fn resume_native_as(vm: &mut VmThread, object: AnyGen, resume: Resume, flags: u1
 /// or with [`INFO_JOIN_RESUMER`] by an exact join in the same driver.
 pub const INFO_FEED_RESUMER: u16 = 4;
 
-/// `info` flag of a `GEN` frame entered by an exception thrown into a never-started object:
-/// it leaves the frame without PEP 479's `RuntimeError` conversion, as CPython raises it
-/// before `RESUME`, outside the handler that converts (`g().throw(StopIteration())` raises
-/// the `StopIteration` itself). No handler of the body covers that position, so nothing else
-/// runs in the frame.
+/// `info` flag of a `GEN` frame entered by an exception thrown into a never-started object.
+///
+/// The exception leaves the frame without PEP 479's `RuntimeError` conversion: CPython raises
+/// it before `RESUME`, outside the handler that converts, so `g().throw(StopIteration())`
+/// raises the `StopIteration` itself. No handler of the body covers that position, so nothing
+/// else runs in the frame.
 pub const INFO_THROWN_UNSTARTED: u16 = 256;
 
 /// Why a [`consume`] run ended at a `YIELD`.

@@ -392,7 +392,7 @@ fn level_int(rt: &mut Rt, level: Value) -> PyResult<i32> {
 }
 
 /// A non-lazy `IMPORT_NAME`: `builtins.__import__`, the native importer when unreplaced.
-pub(crate) fn import_eager(
+pub fn import_eager(
     vm: &mut VmThread,
     builtins: Value,
     globals: Value,
