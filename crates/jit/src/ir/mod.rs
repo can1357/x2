@@ -5,6 +5,7 @@ pub mod buf;
 pub mod call;
 pub mod dump;
 pub mod field;
+pub mod inherit;
 pub mod interp;
 pub mod ops;
 pub mod parse;
@@ -13,7 +14,7 @@ pub mod sunk;
 pub mod types;
 pub mod verify;
 
-pub use buf::{IrBuf, IrError, RangeBound};
+pub use buf::{CounterBound, IrBuf, IrError, RangeBound};
 pub use call::{ArgKind, CallId, CallInfo, Effects};
 pub use field::{Field, FieldKind};
 pub use ops::{IrOp, OpClass, OpInfo, Operand};

@@ -17,7 +17,7 @@ use vm::jit_api::AnchorKind;
 use crate::asm::{AsmError, DownRecLink, Input, UpRecLink};
 use crate::engine::{Engine, MCODE_FULL, TraceStart};
 use crate::helpers;
-use crate::ir::{IrBuf, IrOp, IrType};
+use crate::ir::{IrBuf, IrOp, IrType, SnapEntry};
 use crate::listing::{Listing, TraceLayout};
 use crate::mcode::Reservation;
 use crate::record::{self, Finished, Link};
@@ -155,6 +155,16 @@ impl Compiler {
             }
             wide
         });
+        // A call or up-recursion link whose last snapshot has generator markers (a call made
+        // inside inlined generator bodies, ADR 0117) leaves through that snapshot: its tail
+        // writes function frames only, and the exit pushes the bodies as running frames; the
+        // interpreter then enters the callee, whose traces take over.
+        let gen_tail = ir.snaps().len().checked_sub(1).is_some_and(|last| {
+            ir.snap_entries(last as u32)
+                .iter()
+                .copied()
+                .any(SnapEntry::is_gen)
+        });
         // A trace that stops at an instruction of its root frame (a side trace at an anchor,
         // an entry trace at a loop header) links to the trace anchored there, if any: it
         // writes its last snapshot back and jumps straight into it (docs/contracts/jit.md §14).
@@ -197,6 +207,10 @@ impl Compiler {
             .as_ref()
             .filter(|snapshot| snapshot.generators.is_empty() || start.seed_generators)
             .zip(start.parent);
+        // An inheriting side trace loads the inherit slots its parent's head writes.
+        if ir.inherits && head_parent.is_none() {
+            return Err(Abort("inheriting side trace without a head"));
+        }
         // What the trace needs at its start: its snapshots and recorded frames, and the room
         // of the trace its tail jumps into. A side trace that needs more than every way into
         // its parent guarantees (its floor) checks it in its head: an activation entered
@@ -218,7 +232,7 @@ impl Compiler {
         // A call link enters the callee's entry trace with its frame pushed; a return link
         // pops the frame and continues in the caller's trace (docs/contracts/jit.md §14.1).
         let mut uprec = match link {
-            Link::UpRec if start.parent.is_none() => Some(UpRecLink {
+            Link::UpRec if start.parent.is_none() && !gen_tail => Some(UpRecLink {
                 extent: max_top,
                 frames: max_frames,
                 check: true,
@@ -226,7 +240,7 @@ impl Compiler {
             }),
             // Without its target (flushed meanwhile) the trace leaves through the callee's
             // entry snapshot: the interpreter makes the call.
-            Link::Call(callee) => engine.trace(callee).map(|callee| {
+            Link::Call(callee) if !gen_tail => engine.trace(callee).map(|callee| {
                 let (extent, frames) = callee.link_in();
                 UpRecLink {
                     extent,
@@ -645,6 +659,11 @@ fn assemble(
         // The counters live in the engine (not the machine-code area); the engine allows this
         // call during assembly.
         let counters = engine.exit_counters(trace_id, assembled.snapshots.len());
+        let barrier = helpers::table()
+            .get(usize::from(helpers::BARRIER.0))
+            .filter(|info| info.name == "barrier")
+            .ok_or(Abort("no barrier helper in the call table"))?
+            .addr as u64;
         let mut tails = Vec::with_capacity(fast.len());
         let start = fast_exits(
             reservation.buffer(),
@@ -653,7 +672,7 @@ fn assemble(
             stubs,
             &assembled.snapshots,
             &fast,
-            trace_id,
+            (trace_id, barrier),
             counters,
             input.code_addr,
             &mut tails,

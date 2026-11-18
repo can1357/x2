@@ -339,6 +339,10 @@ impl Checker<'_> {
                 })?;
             }
             for entry in entries.iter().filter(|entry| entry.is_store()) {
+                if location(entry).is_none() && self.image_made_later(*entry, snap.ins) {
+                    // Pending only until that store (an inheriting side trace's snapshot 0).
+                    continue;
+                }
                 let store = location(entry).map_or(snap.ins, |&(_, earliest, _)| earliest);
                 let first = if image(entry) {
                     &mut earliest_image
@@ -375,6 +379,31 @@ impl Checker<'_> {
             )),
             None => Ok(()),
         }
+    }
+
+    /// Whether the generator image store that deferred-store `entry` of a snapshot covering
+    /// instructions from `ins` stands for is made for real after `ins`, with no call before
+    /// it (jit-ir.md §5.11): from there on memory holds what the entry would write.
+    fn image_made_later(&self, entry: SnapEntry, ins: IrRef) -> bool {
+        let buf = self.buf;
+        let crate::ir::StoreTarget::Image(slot) = entry.store_target() else {
+            return false;
+        };
+        for r in buf.inst_refs().filter(|r| *r >= ins) {
+            let store = buf.ins(r);
+            if matches!(
+                store.op(),
+                IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG
+            ) {
+                return false;
+            }
+            let real = !buf.sink_tags || store.r() != crate::ir::RID_SINK;
+            let target = crate::ir::sunk::image_slot(buf, store);
+            if real && target == Some((entry.store_object(), slot)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// The location the sunk store (`RID_SINK`) at `r` writes, as a deferred-store entry names
@@ -589,9 +618,10 @@ impl Checker<'_> {
             ensure(info.guard_allowed(), || {
                 format!("{} cannot be a guard", op.name())
             })?;
-            ensure(self.buf.snapshot_at(r).is_some(), || {
-                "guard without a snapshot".to_owned()
-            })?;
+            // (A sunk allocation runs no code: an inheriting side trace's first copy, §5.11.)
+            let covered =
+                self.buf.snapshot_at(r).is_some() || crate::ir::sunk::is_sunk(self.buf, r);
+            ensure(covered, || "guard without a snapshot".to_owned())?;
         } else {
             ensure(!guard_required, || {
                 format!("{} needs the guard bit", op.name())
@@ -882,10 +912,15 @@ impl Checker<'_> {
     /// snapshot's first instruction and `r` changes state the interpreter sees: no store
     /// (except into an allocation of that stretch) and no `CALLS`/`CALLG`.
     fn check_alloc_snapshot(&self, r: IrRef) -> Res {
-        let n = self
-            .buf
-            .snapshot_at(r)
-            .ok_or_else(|| "allocation without a snapshot".to_owned())?;
+        let Some(n) = self.buf.snapshot_at(r) else {
+            // A sunk allocation runs no code: an inheriting side trace replays its parent's
+            // objects before snapshot 0 (jit-ir.md §5.11).
+            return if crate::ir::sunk::is_sunk(self.buf, r) {
+                Ok(())
+            } else {
+                Err("allocation without a snapshot".to_owned())
+            };
+        };
         let start = self.buf.snaps()[n as usize].ins;
         for other in start.0..r.0 {
             let ins = self.buf.ins(IrRef(other));

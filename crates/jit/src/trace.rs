@@ -25,6 +25,7 @@ use std::rc::Rc;
 use abi::{FRAME_HEADER_SLOTS, Kind, Value};
 use objects::Gc;
 use vm::code::Code;
+use vm::function::Function;
 use vm::jit_api::{AnchorKind, EntrySlot};
 
 /// How an exit resumes.
@@ -105,6 +106,29 @@ pub struct FrameRecord {
     pub nargs: u16,
 }
 
+impl FrameRecord {
+    /// One past the frame's last slot, relative to the loop frame's BASE: `base_slot +
+    /// max(framesize, nargs)`, the extent a frame push raises the high-water mark to
+    /// (`vm::frame::frame_top`).
+    pub fn top(&self) -> u32 {
+        let framesize =
+            Gc::<Function>::exact(self.function).map_or(0, |function| function.code().framesize());
+        let slots = u32::try_from(framesize)
+            .unwrap_or(u32::MAX)
+            .max(u32::from(self.nargs));
+        self.base_slot.saturating_add(slots)
+    }
+}
+
+/// The highest [`FrameRecord::top`] of `frames` (0 without frames).
+///
+/// The high-water mark must cover it once machine code or an exit has written them as real
+/// frames, since the code running in each (the interpreter, or a trace entered there) writes
+/// any slot below its top without raising the mark (docs/contracts/gc.md, "G1 and frames").
+pub fn frames_top(frames: &[FrameRecord]) -> u32 {
+    frames.iter().map(FrameRecord::top).max().unwrap_or(0)
+}
+
 /// One generation of machine code: the traces installed between two flushes, counted while
 /// any of them runs on a thread's native stack (docs/design/threads.md §7.5).
 #[derive(Debug, Default)]
@@ -148,6 +172,29 @@ pub struct ExitSnapshot {
 }
 
 impl ExitSnapshot {
+    /// One past the highest value-stack slot (relative to the loop BASE) a side trace's head
+    /// writes for this exit when the slots lie above the loop frame (its inlined frames' slots,
+    /// and the inherit slots when the side trace `inherits`): the high-water mark covers them
+    /// before the stores, as any write above the loop frame's top must (the side trace loads
+    /// them at once, but a frame pushed there later would scan what they leave). 0 when the
+    /// head writes only the loop frame's slots.
+    pub fn head_extent(&self, inherits: bool) -> u32 {
+        let inherited = if inherits {
+            crate::ir::inherit::inherit_entries(self)
+        } else {
+            Vec::new()
+        };
+        if self.frames.is_empty() && inherited.is_empty() {
+            return 0;
+        }
+        self.entries
+            .iter()
+            .chain(&inherited)
+            .map(|entry| entry.slot + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Whether the exit resumes inside running generator frames (ADR 0117): the generators are
     /// pushed as the frames their consumers' resumes push, and `frames` are the function
     /// frames above the innermost one.

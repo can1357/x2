@@ -579,7 +579,8 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
         };
         let sunk_refs: Vec<IrRef> = objects.iter().map(|object| object.alloc).collect();
         for object in &objects {
-            exit.sunk.push(sunk_record(ir, renames, snapno, object, &sunk_refs)?);
+            exit.sunk
+                .push(sunk_record(ir, renames, snapno, object, &sunk_refs)?);
         }
         let entries = ir.snap_entries(snapno);
         let mut index = 0;
@@ -638,6 +639,10 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
                 loc,
             });
         }
+        // The exit writes the inlined frames as real frames: the high-water mark it raises
+        // covers each one's whole frame, as a frame push does, not only the live slots at the
+        // exit pc (the interpreter then writes any of the innermost frame's registers).
+        exit.top = exit.top.max(crate::trace::frames_top(&exit.frames));
         if exit.running()
             && let (Some(innermost), Some(callee)) =
                 (exit.generators.last_mut(), exit.frames.first())
@@ -758,9 +763,10 @@ mod tests {
             .map(|slot| buf.emit(IrOp::SLOAD, IrType::VAL, slot, 0).expect("room"))
             .collect();
         for (index, value) in values.iter().enumerate() {
-            buf.ins_mut(*value)
-                .expect("ins")
-                .set_regsp(index as u8 + 1, if index % 2 == 0 { 0 } else { 40 + index as u8 });
+            buf.ins_mut(*value).expect("ins").set_regsp(
+                index as u8 + 1,
+                if index % 2 == 0 { 0 } else { 40 + index as u8 },
+            );
         }
         // Renames out of snapshot order, one value renamed twice at the same snapshot (the
         // first in instruction order wins), one never renamed.

@@ -42,6 +42,9 @@ pub struct IrBuf {
     /// True once the sink pass has replaced every chain link by a register word (`RID_SINK` or
     /// `RID_NONE`); from then on `prev` is never a chain link.
     pub sink_tags: bool,
+    /// True for a side trace that replays its parent exit's sunk objects
+    /// ([`crate::ir::inherit`]): its head writes their values instead of materialising them.
+    pub inherits: bool,
     /// Constant slots: `consts[i]` is ref `REF_BIAS - 1 - i`.
     consts: Vec<IrIns>,
     /// Instruction slots: `insts[i]` is ref `REF_BIAS + i`.
@@ -54,12 +57,17 @@ pub struct IrBuf {
     snapmap: Vec<SnapEntry>,
     /// Index bounds of range iterators proved once in the pre-roll (jit-ir.md §11.2).
     range_bounds: Vec<RangeBound>,
+    /// Loop counters whose increments cannot overflow ([`Self::counter_bounds`]).
+    counter_bounds: Vec<CounterBound>,
     /// The first `RENAME` (the register allocator appends them after the trace body), so a
     /// register lookup at an exit scans only from there.
     first_rename: Option<IrRef>,
     /// The class address of the iterator a `NEWITER` of kind 0 (list iterator) and 1 (tuple
     /// iterator) makes, as the recorder found it (0 when it made none).
     iter_classes: [u64; 2],
+    /// The address of the runtime's table of one-character Latin-1 strs, when the trace
+    /// loads from it (0 otherwise).
+    char_table: u64,
 }
 
 /// The items a range iterator has left, proved in range once in the pre-roll.
@@ -83,6 +91,21 @@ pub struct RangeBound {
     pub members: [IrRef; 8],
 }
 
+/// A loop counter whose body increments cannot overflow (jit-ir.md §11.5).
+///
+/// It is the pre-roll's last value `carried` of a slot the loop raises by `step` each iteration, in step with a counter
+/// that a strict upper-bound guard keeps below a loop-invariant bound, under the pre-roll
+/// guard `guard` on their difference.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CounterBound {
+    /// The counter's value at the end of the pre-roll (the left operand of its `PHI`).
+    pub carried: IrRef,
+    /// What one iteration adds (a positive constant).
+    pub step: i64,
+    /// The pre-roll guard that bounds it.
+    pub guard: IrRef,
+}
+
 impl IrBuf {
     /// An empty trace: the fixed constants `None`, `False`, `True` and the instructions
     /// `BASE` (op1 `parent`, op2 `exitno`) and `TH`.
@@ -92,14 +115,17 @@ impl IrBuf {
             start_pc,
             assembled: false,
             sink_tags: false,
+            inherits: false,
             consts: Vec::new(),
             insts: Vec::new(),
             chain: [0; IrOp::COUNT],
             snaps: Vec::new(),
             snapmap: Vec::new(),
             range_bounds: Vec::new(),
+            counter_bounds: Vec::new(),
             first_rename: None,
             iter_classes: [0; 2],
+            char_table: 0,
         };
         for t in [IrType::NONE, IrType::FALSE, IrType::TRUE] {
             buf.push_const(IrIns::new(IrOp::KPRI, t, 0, 0), None);
@@ -121,14 +147,17 @@ impl IrBuf {
             start_pc,
             assembled,
             sink_tags,
+            inherits: false,
             consts: Vec::new(),
             insts: Vec::new(),
             chain: [0; IrOp::COUNT],
             snaps: Vec::new(),
             snapmap: Vec::new(),
             range_bounds: Vec::new(),
+            counter_bounds: Vec::new(),
             first_rename: None,
             iter_classes: [0; 2],
+            char_table: 0,
         }
     }
 
@@ -312,6 +341,7 @@ impl IrBuf {
         }
         self.range_bounds
             .retain(|bound| bound.members.iter().all(|member| *member < r));
+        self.counter_bounds.retain(|bound| bound.guard < r);
         if self.first_rename.is_some_and(|first| first >= r) {
             self.first_rename = None;
         }
@@ -327,6 +357,16 @@ impl IrBuf {
         self.range_bounds.push(bound);
     }
 
+    /// The loop counters proved not to overflow in the loop body (jit-ir.md §11.5).
+    pub fn counter_bounds(&self) -> &[CounterBound] {
+        &self.counter_bounds
+    }
+
+    /// Records a counter bound whose guard is on the buffer.
+    pub fn add_counter_bound(&mut self, bound: CounterBound) {
+        self.counter_bounds.push(bound);
+    }
+
     /// The class of the iterator a `NEWITER` of kind `kind` makes (0 list, 1 tuple), when the
     /// recorder noted it ([`Self::note_iter_class`]).
     pub fn iter_class(&self, kind: u16) -> Option<u64> {
@@ -334,6 +374,18 @@ impl IrBuf {
             .get(usize::from(kind))
             .copied()
             .filter(|class| *class != 0)
+    }
+
+    /// The address of the runtime's one-character Latin-1 str table, when the recorder noted
+    /// it ([`Self::note_char_table`]): its entries are exact one-unit strs that never change
+    /// but for their hash cache and interned bit.
+    pub fn char_table(&self) -> Option<u64> {
+        (self.char_table != 0).then_some(self.char_table)
+    }
+
+    /// Notes the address of the runtime's one-character Latin-1 str table.
+    pub const fn note_char_table(&mut self, table: u64) {
+        self.char_table = table;
     }
 
     /// Notes the class address of the iterator a `NEWITER` of kind `kind` makes.

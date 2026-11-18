@@ -6,8 +6,10 @@ use crate::ir::{IrBuf, IrRef};
 /// nothing and resumes at the published `(th.pc, th.base)`.
 pub const SNAP_SYNC: u8 = 0x01;
 
-/// A root loop's guard that a dict lookup (an exact `dict.get`, a dict subclass subscript
-/// that ran `__missing__`) missed. A hot exit through this guard can replace a warm-up trace
+/// A root loop's guard that a dict lookup missed.
+///
+/// The lookup is an exact `dict.get` or a dict subclass subscript that ran `__missing__`. A hot
+/// exit through this guard can replace a warm-up trace
 /// once; restoring the snapshot is unchanged.
 pub const SNAP_DICT_GET_MISS: u8 = 0x02;
 

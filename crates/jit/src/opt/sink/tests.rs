@@ -983,12 +983,10 @@ fn a_reader_of_the_image_slot_keeps_the_yield_from_stores() {
 }
 
 #[test]
-fn generator_exits_keep_the_yield_from_stores_unless_the_slot_is_theirs() {
-    // A guard after the image store whose snapshot restores the generator's frame: with the
-    // slot live and not listed, its exit would materialise the carried object (generator
-    // pipelines take such exits every few iterations), so nothing is carried; with the slot
-    // dead at that pc (image top 4) or listed by the marker, the exit needs no store and the
-    // carrier stays.
+fn generator_exits_take_the_yield_from_stores_as_deferred_entries() {
+    // A guard after the image store whose snapshot restores the generator's frame: its side
+    // trace inherits the carried object (jit-ir.md §5.11), so the carrier stays whether the
+    // slot is live and unlisted, dead at that pc (image top 4) or listed by the marker.
     let guard = |marker: &str| {
         format!(
             "snap 5 ins 0034 pc 9 top 2 depth 0 flags 0 count 0 mcofs 0 [ 1:0017 {marker} ]\n\
@@ -996,7 +994,7 @@ fn generator_exits_keep_the_yield_from_stores_unless_the_slot_is_theirs() {
         )
     };
     for (marker, carried) in [
-        ("G:0002/9/6", false),
+        ("G:0002/9/6", true),
         ("G:0002/9/4", true),
         ("G:0002/9/6 4:0017", true),
     ] {
