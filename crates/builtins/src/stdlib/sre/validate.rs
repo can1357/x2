@@ -224,7 +224,9 @@ pub(super) fn valid(code: Code<'_>, groups: usize) -> bool {
                     let Some(max) = code.get(pc + 2) else {
                         return false;
                     };
-                    if skip < 4 || min > max {
+                    // REPEAT's body may be empty (`(?:)+`); the *_ONE forms hold one unit.
+                    let header = if op == 23 || op == 28 { 3 } else { 4 };
+                    if skip < header || min > max {
                         return false;
                     }
                     if op == 23 || op == 28 {

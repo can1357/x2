@@ -6292,6 +6292,38 @@ for pattern, subject, count, found, iteration, split, sub in rows:
 }
 
 #[test]
+fn repeat_zero_width_guard_starts_after_minimum() {
+    // CPython 3.15.2 rows: MAX_UNTIL/MIN_UNTIL arm `last_ptr` only for optional iterations,
+    // so an empty mandatory iteration does not stop the first optional one; empty REPEAT
+    // bodies compile.
+    let mut vm = interpreter(vm::Driver::Match, gc::Stress::Off);
+    run(
+        &mut vm,
+        r#"
+import re
+rows = [
+('(b.?|(|[^a])){1,3}', '1bab', [((0, 0), ('', '')), ((0, 3), ('ba', '1')), ((3, 4), ('', '')), ((4, 4), ('', ''))]),
+('(b.?|(|[^a])){1,3}?', '1bab', [((0, 0), ('', '')), ((0, 1), ('1', '1')), ((1, 3), ('ba', None)), ((3, 4), ('b', None)), ((4, 4), ('', ''))]),
+('(b.?|(|[^a])){0,3}', '1bab', [((0, 0), ('', '')), ((0, 4), ('b', '1')), ((4, 4), ('', ''))]),
+('(b.?|(|[^a]))*', '1bab', [((0, 0), ('', '')), ((0, 4), ('', '')), ((4, 4), ('', ''))]),
+('(b.?|(|[^a]))+', '1bab', [((0, 0), ('', '')), ((0, 4), ('', '')), ((4, 4), ('', ''))]),
+('(b.?|(|[^a]))+?', '1bab', [((0, 0), ('', '')), ((0, 1), ('1', '1')), ((1, 3), ('ba', None)), ((3, 4), ('b', None)), ((4, 4), ('', ''))]),
+('(b.?|(|[^a])){2,3}', '1bab', [((0, 0), ('', '')), ((0, 1), ('1', '1')), ((1, 4), ('', '')), ((4, 4), ('', ''))]),
+('(?:b.?|(|[^a])){1,3}+', '1bab', [((0, 0), ('',)), ((1, 4), ('',)), ((4, 4), ('',))]),
+('(?:(|a)){2,}?b', 'aab', [((0, 3), ('a',))]),
+('(?:)+?', 'ab', [((0, 0), ()), ((1, 1), ()), ((2, 2), ())]),
+('(?:){2,3}', 'ab', [((0, 0), ()), ((1, 1), ()), ((2, 2), ())]),
+('[bc](?:)+?b', 'abcb', [((2, 4), ())]),
+('(?:)*+', 'ab', [((0, 0), ()), ((1, 1), ()), ((2, 2), ())]),
+]
+for pattern, subject, wanted in rows:
+    actual = [(m.span(), m.groups()) for m in re.finditer(pattern, subject)]
+    assert actual == wanted, (pattern, subject, actual, wanted)
+"#,
+    );
+}
+
+#[test]
 fn fixed_opcode_family_sample_under_gc_stress() {
     // Exactly 44 fixed rows cover the opcode families and repeated-match APIs under GC stress.
     // The 4,678 matching and 616 repeated-operation rows above run only without stress;

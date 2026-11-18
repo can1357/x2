@@ -593,7 +593,9 @@ pub(super) fn run(
                             min,
                             max,
                             count: count + 1,
-                            previous: Some(state.pos),
+                            // CPython's `last_ptr`: only optional iterations arm the
+                            // zero-width guard, so the first one after `min` always runs.
+                            previous: can_exit.then_some(state.pos),
                             greedy,
                             possessive,
                         };
