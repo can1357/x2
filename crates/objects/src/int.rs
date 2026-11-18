@@ -197,6 +197,88 @@ pub fn small(value: Value) -> Option<i128> {
     Gc::<BigInt>::downcast(value)?.inline()
 }
 
+/// Most 64-bit limbs of an operand that [`crate::numeric`] multiplies on stack limbs.
+pub(crate) const MEDIUM_LIMBS: usize = 8;
+
+/// An int's sign and magnitude in 64-bit limbs, least significant first: `digits[..len]`,
+/// with no high zero limb. One spare limb lets the same buffer hold a carry.
+pub(crate) struct Limbs {
+    pub negative: bool,
+    pub len: usize,
+    pub digits: [u64; MEDIUM_LIMBS + 1],
+}
+
+impl Limbs {
+    pub const ZERO: Self = Self {
+        negative: false,
+        len: 0,
+        digits: [0; MEDIUM_LIMBS + 1],
+    };
+
+    #[inline(always)]
+    pub fn magnitude(&self) -> &[u64] {
+        &self.digits[..self.len]
+    }
+}
+
+/// Writes into `out` (which starts as [`Limbs::ZERO`]) the limbs of an int or bool (int
+/// subclass instances included) of at most [`MEDIUM_LIMBS`] limbs; `None` for larger
+/// values and non-integers.
+#[inline(always)]
+pub(crate) fn limbs(value: Value, out: &mut Limbs) -> Option<()> {
+    if let Some(small) = small(value) {
+        let magnitude = small.unsigned_abs();
+        out.negative = small < 0;
+        out.digits[0] = magnitude as u64;
+        out.digits[1] = (magnitude >> 64) as u64;
+        out.len = if out.digits[1] != 0 {
+            2
+        } else {
+            usize::from(out.digits[0] != 0)
+        };
+        return Some(());
+    }
+    let object = Gc::<BigInt>::downcast(value)?;
+    let number = object.wide()?;
+    let digits = number.iter_u64_digits();
+    if digits.len() > MEDIUM_LIMBS {
+        return None;
+    }
+    out.len = digits.len();
+    for (slot, digit) in out.digits.iter_mut().zip(digits) {
+        *slot = digit;
+    }
+    out.negative = number.sign() == Sign::Minus;
+    // The digits were copied out of the payload; keep its owner live until then.
+    black_box(object);
+    Some(())
+}
+
+/// The exact int `±digits` (least significant limb first, high zero limbs allowed).
+pub(crate) fn from_limbs(rt: &mut Rt, negative: bool, digits: &[u64]) -> PyResult<Value> {
+    let len = digits.iter().rposition(|&digit| digit != 0).map_or(0, |i| i + 1);
+    let digits = &digits[..len];
+    if len <= 2 {
+        let magnitude = u128::from(digits.first().copied().unwrap_or(0))
+            | u128::from(digits.get(1).copied().unwrap_or(0)) << 64;
+        if let Ok(value) = i128::try_from(magnitude) {
+            return from_i128(rt, if negative { -value } else { value });
+        }
+        if negative && magnitude == 1 << 127 {
+            return from_i128(rt, i128::MIN);
+        }
+    }
+    let mut halves = [0_u32; 2 * (MEDIUM_LIMBS + 1)];
+    let halves = &mut halves[..2 * len];
+    for (pair, &digit) in halves.chunks_exact_mut(2).zip(digits) {
+        pair[0] = digit as u32;
+        pair[1] = (digit >> 32) as u32;
+    }
+    let sign = if negative { Sign::Minus } else { Sign::Plus };
+    let ty = rt.ty(BuiltinType::Int);
+    allocate_wide(rt, ty, Integer::from_slice(sign, halves))
+}
+
 /// The order of two exact ints (immediate or `BigInt`-tagged) when it needs no allocation:
 /// both fit `i128`. `None` for other operands or a value outside `i128`.
 #[inline]

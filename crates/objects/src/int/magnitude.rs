@@ -62,3 +62,47 @@ pub(crate) fn near_radix_mod(a: &BigUint, m: &BigUint) -> Option<BigUint> {
     }
     Some(BigUint::from_slice(&digits[..2 * k]))
 }
+
+/// Divisor bits above which num-bigint divides with Burnikel–Ziegler (more than 64 64-bit
+/// digits; it also needs a dividend over 128 digits).
+const SHORT_QUOTIENT_MIN_DIVISOR_BITS: u64 = 64 * 64;
+
+/// Divisor bits kept beyond the quotient's length when estimating it from the top bits;
+/// bounds the estimate's error to one.
+const SHORT_QUOTIENT_GUARD_BITS: u64 = 128;
+
+/// Truncating `(a / b, a % b)` when the quotient is short next to a large divisor, else
+/// `None`.
+///
+/// num-bigint's Burnikel–Ziegler division pads the dividend to a power-of-two digit count
+/// and recurses as if the quotient were as long as the dividend, so a one-digit quotient of
+/// two 8k-bit operands costs several half-size multiplications, where CPython's schoolbook
+/// `x_divrem` costs O(n·(m-n+1)). Here the quotient comes from the top bits: dropping `s` low
+/// bits from both operands while the divisor keeps `k = qbits + 128` bits, the error of
+/// `⌊(a>>s)/(b>>s)⌋` is below `2^(2-128) + 2^(1-k)`, so it is within one of `⌊a/b⌋`. The
+/// exact remainder then costs one short-by-long multiplication and a subtraction.
+pub(crate) fn short_quotient_divrem(a: &BigUint, b: &BigUint) -> Option<(BigUint, BigUint)> {
+    let b_bits = b.bits();
+    let a_bits = a.bits();
+    if b_bits <= SHORT_QUOTIENT_MIN_DIVISOR_BITS || a_bits < b_bits {
+        return None;
+    }
+    let keep = a_bits - b_bits + 1 + SHORT_QUOTIENT_GUARD_BITS;
+    // Only while the truncated problem is much smaller than the original one.
+    if keep.saturating_mul(5) > b_bits {
+        return None;
+    }
+    let shift = (b_bits - keep) as usize;
+    let mut q = (a >> shift) / (b >> shift);
+    let mut product = &q * b;
+    while product > *a {
+        q -= 1_u32;
+        product -= b;
+    }
+    let mut r = a - product;
+    while r >= *b {
+        q += 1_u32;
+        r -= b;
+    }
+    Some((q, r))
+}

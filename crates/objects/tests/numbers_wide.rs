@@ -217,6 +217,47 @@ fn integer_powers_promote_without_changing_sign_or_special_bases() {
 }
 
 #[test]
+fn bigint_short_quotient_division_of_large_operands_is_exact() {
+    let mut runtime = support::Runtime::new();
+    for d in [
+        (Integer::ONE << 8_191_usize) + 1_u32,
+        (Integer::ONE << 8_192_usize) - 1_u32,
+        Integer::from(3_u32).pow(50_000_u32),
+    ] {
+        for q in [
+            Integer::ONE,
+            Integer::from(9_u32),
+            Integer::from(u64::MAX),
+            (Integer::ONE << 1_000_usize) - 1_u32,
+        ] {
+            for offset in [Integer::from(-1), Integer::ZERO, Integer::ONE, &d - 1_u32] {
+                let a = &d * &q + offset;
+                for (sx, sy) in [(1_i32, 1_i32), (1, -1), (-1, 1), (-1, -1)] {
+                    let x = &a * sx;
+                    let y = &d * sy;
+                    // Floor quotient from the exact truncating one.
+                    let mut want_q = &x / &y;
+                    if (&x % &y).sign() != Sign::NoSign && (x.sign() != y.sign()) {
+                        want_q -= 1_u32;
+                    }
+                    let want_r = &x - &y * &want_q;
+                    let result = int::from_big(&mut runtime, x);
+                    let left = runtime.ok(result);
+                    let result = int::from_big(&mut runtime, y);
+                    let right = runtime.ok(result);
+                    for (op, want) in [(BinOp::FloorDiv, &want_q), (BinOp::Mod, &want_r)] {
+                        let result = numeric::binary(&mut runtime, op, left, right);
+                        assert_eq!(&int::to_big(runtime.ok(result)), want, "{op:?} {sx} {sy}");
+                    }
+                    let (dq, dr) = numeric::floor_divmod(&int::to_big(left), &int::to_big(right));
+                    assert_eq!((&dq, &dr), (&want_q, &want_r), "divmod {sx} {sy}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn inline_wide_ints_convert_hash_and_negate_like_arbitrary_ones() {
     let mut runtime = support::Runtime::new();
     for text in TEXTS {

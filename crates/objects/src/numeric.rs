@@ -131,11 +131,31 @@ pub fn binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
             return match scalar {
                 0 => int::from_i64(rt, 0),
                 1 => int::to_exact(rt, other),
-                _ => int::with_big(other, |x| int::from_big(rt, x * scalar)),
+                _ => medium_scalar_mul(rt, other, scalar)
+                    .unwrap_or_else(|| int::with_big(other, |x| int::from_big(rt, x * scalar))),
             };
         }
     }
     int::with_big(a, |x| int::with_big(b, |y| integer_binary(rt, op, a, x, y)))
+}
+
+/// `value * scalar` for an int of at most [`int::MEDIUM_LIMBS`] limbs, computed on stack
+/// limbs: the result is allocated once, at its final size, where num-bigint clones the
+/// operand and grows it again on a carry. `None` for larger values.
+#[inline]
+fn medium_scalar_mul(rt: &mut Rt, value: Value, scalar: i64) -> Option<PyResult<Value>> {
+    let mut x = int::Limbs::ZERO;
+    int::limbs(value, &mut x)?;
+    let factor = scalar.unsigned_abs();
+    let mut out = int::Limbs::ZERO;
+    let mut carry = 0_u64;
+    for (slot, &digit) in out.digits.iter_mut().zip(x.magnitude()) {
+        let product = u128::from(digit) * u128::from(factor) + u128::from(carry);
+        *slot = product as u64;
+        carry = (product >> 64) as u64;
+    }
+    out.digits[x.len] = carry;
+    Some(int::from_limbs(rt, x.negative != (scalar < 0), &out.digits[..=x.len]))
 }
 
 /// `x op y` for `i128` operands when machine words compute it exactly; `None` sends
@@ -200,7 +220,7 @@ fn integer_binary(
             match op {
                 BinOp::FloorDiv => match short_floor_quotient(x, y) {
                     Some(q) => int::from_i128(rt, q),
-                    None => int::from_big(rt, x.div_floor(y)),
+                    None => int::from_big(rt, floor_div(x, y)),
                 },
                 BinOp::Mod => {
                     if x.bits() <= y.bits() {
@@ -220,6 +240,16 @@ fn integer_binary(
                     int::from_big(rt, floor_mod(x, y))
                 }
                 _ => {
+                    if x.magnitude() < y.magnitude() {
+                        // CPython's `long_divrem` shortcut: the quotient is 0 and the
+                        // remainder `x` itself, or -1 and `x + y` when the signs differ.
+                        let (q, r) = if x.sign() == y.sign() || x.sign() == Sign::NoSign {
+                            (int::from_i64(rt, 0)?, int::to_exact(rt, left)?)
+                        } else {
+                            (int::from_i64(rt, -1)?, int::from_big(rt, x + y)?)
+                        };
+                        return tuple::from_slice(rt, &[q, r]);
+                    }
                     let (q, r) = floor_divmod(x, y);
                     let q = int::from_big(rt, q)?;
                     let r = int::from_big(rt, r)?;
@@ -501,8 +531,12 @@ fn short_floor_quotient(a: &Integer, b: &Integer) -> Option<i128> {
 
 /// Remainder only. Borrowed magnitude `%` also skips quotient allocation for small divisors.
 fn floor_mod(a: &Integer, b: &Integer) -> Integer {
-    let r = int::magnitude::near_radix_mod(a.magnitude(), b.magnitude())
-        .unwrap_or_else(|| a.magnitude() % b.magnitude());
+    let (a_magnitude, b_magnitude) = (a.magnitude(), b.magnitude());
+    let r = int::magnitude::near_radix_mod(a_magnitude, b_magnitude)
+        .or_else(|| {
+            int::magnitude::short_quotient_divrem(a_magnitude, b_magnitude).map(|(_, r)| r)
+        })
+        .unwrap_or_else(|| a_magnitude % b_magnitude);
     signed_remainder(a, b, r)
 }
 
@@ -515,7 +549,29 @@ fn signed_remainder(a: &Integer, b: &Integer, mut r: BigUint) -> Integer {
 
 /// Integer floor quotient and same-sign-as-divisor remainder, from a single division.
 pub fn floor_divmod(a: &Integer, b: &Integer) -> (Integer, Integer) {
-    a.div_mod_floor(b)
+    match int::magnitude::short_quotient_divrem(a.magnitude(), b.magnitude()) {
+        Some((q, r)) => floor_adjust(a, b, q, r),
+        None => a.div_mod_floor(b),
+    }
+}
+
+/// Floor quotient only.
+fn floor_div(a: &Integer, b: &Integer) -> Integer {
+    match int::magnitude::short_quotient_divrem(a.magnitude(), b.magnitude()) {
+        Some((q, r)) => floor_adjust(a, b, q, r).0,
+        None => a.div_floor(b),
+    }
+}
+
+/// Signed floor quotient and remainder from the truncating division of the magnitudes.
+fn floor_adjust(a: &Integer, b: &Integer, q: BigUint, r: BigUint) -> (Integer, Integer) {
+    let mut q = Integer::from_biguint(a.sign() * b.sign(), q);
+    let mut r = Integer::from_biguint(a.sign(), r);
+    if r.sign() != Sign::NoSign && r.sign() != b.sign() {
+        q -= 1_u32;
+        r += b;
+    }
+    (q, r)
 }
 
 /// Exact comparisons between ints, bools and floats, including NaN's unordered semantics.
