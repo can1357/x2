@@ -7,15 +7,21 @@ use num_bigint::BigUint;
 use super::MEDIUM_LIMBS;
 
 /// Compares normalized, little-endian magnitudes.
-pub(crate) fn order(a: &[u64], b: &[u64]) -> Ordering {
-    a.len().cmp(&b.len()).then_with(|| a.iter().rev().cmp(b.iter().rev()))
+pub fn order(a: &[u64], b: &[u64]) -> Ordering {
+    a.len()
+        .cmp(&b.len())
+        .then_with(|| a.iter().rev().cmp(b.iter().rev()))
 }
 
 /// Adds two magnitudes into caller-provided scratch.
-pub(crate) fn add(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+pub fn add(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
     let mut carry = false;
-    for ((digit, &x), y) in out.iter_mut().zip(a).zip(b.iter().copied().chain(core::iter::repeat(0))) {
+    for ((digit, &x), y) in out
+        .iter_mut()
+        .zip(a)
+        .zip(b.iter().copied().chain(core::iter::repeat(0)))
+    {
         (*digit, carry) = x.carrying_add(y, carry);
     }
     if carry {
@@ -25,9 +31,13 @@ pub(crate) fn add(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
 }
 
 /// Subtracts normalized or zero-padded `b` from `a` (which must be at least as large).
-pub(crate) fn sub(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+pub fn sub(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     let mut borrow = false;
-    for ((digit, &x), y) in out.iter_mut().zip(a).zip(b.iter().copied().chain(core::iter::repeat(0))) {
+    for ((digit, &x), y) in out
+        .iter_mut()
+        .zip(a)
+        .zip(b.iter().copied().chain(core::iter::repeat(0)))
+    {
         (*digit, borrow) = x.borrowing_sub(y, borrow);
     }
     debug_assert!(!borrow);
@@ -35,7 +45,7 @@ pub(crate) fn sub(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
 }
 
 /// Multiplies normalized magnitudes into zeroed caller-provided scratch.
-pub(crate) fn mul(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+pub fn mul(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
     for (offset, &factor) in b.iter().enumerate() {
         let span = &mut out[offset..=offset + a.len()];
@@ -51,14 +61,17 @@ pub(crate) fn mul(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
 }
 
 /// Unsigned remainder of two inline magnitudes, writing only the divisor-width result.
-pub(crate) fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+pub fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     if order(a, b).is_lt() {
         out[..a.len()].copy_from_slice(a);
         return a.len();
     }
     if let &[word] = b {
         let word = u128::from(word);
-        out[0] = a.iter().rev().fold(0, |r, &digit| (r << 64 | u128::from(digit)) % word) as u64;
+        out[0] = a
+            .iter()
+            .rev()
+            .fold(0, |r, &digit| (r << 64 | u128::from(digit)) % word) as u64;
         return 1;
     }
     if let Some(len) = reduce_near_radix(|| a.iter().copied(), b.iter().copied(), out) {
@@ -123,7 +136,7 @@ pub(crate) fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
 /// Modulo `2^(64k) - c` for a word-sized `c`. Substitute `c` for each power of the
 /// radix: each block costs one scalar multiply-add, with no temporary digit allocations.
 /// Limit the stack workspace and use ordinary division outside the small-product case.
-pub(crate) fn near_radix_mod(a: &BigUint, m: &BigUint) -> Option<BigUint> {
+pub fn near_radix_mod(a: &BigUint, m: &BigUint) -> Option<BigUint> {
     const WORDS: usize = 16;
     let mut words = [0_u64; WORDS];
     let k = reduce_near_radix(|| a.iter_u64_digits(), m.iter_u64_digits(), &mut words)?;
@@ -207,7 +220,7 @@ const SHORT_QUOTIENT_GUARD_BITS: u64 = 128;
 /// bits from both operands while the divisor keeps `k = qbits + 128` bits, the error of
 /// `⌊(a>>s)/(b>>s)⌋` is below `2^(2-128) + 2^(1-k)`, so it is within one of `⌊a/b⌋`. The
 /// exact remainder then costs one short-by-long multiplication and a subtraction.
-pub(crate) fn short_quotient_divrem(a: &BigUint, b: &BigUint) -> Option<(BigUint, BigUint)> {
+pub fn short_quotient_divrem(a: &BigUint, b: &BigUint) -> Option<(BigUint, BigUint)> {
     let b_bits = b.bits();
     let a_bits = a.bits();
     if b_bits <= SHORT_QUOTIENT_MIN_DIVISOR_BITS || a_bits < b_bits {

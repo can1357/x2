@@ -584,6 +584,8 @@ pub enum Intrinsic {
     Ord,
     /// `next(it)`: an exact generator is resumed in the caller's driver.
     Next,
+    /// `isinstance(x, cls)`: answered by `typeops::isinstance_quick` when it can.
+    IsInstance,
 }
 
 impl MethodDef {

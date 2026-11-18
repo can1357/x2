@@ -1,4 +1,4 @@
-//! Oracle operations for immutable bytes methods.
+// Oracle operations for immutable bytes methods.
 
 use crate::registry::Registry;
 

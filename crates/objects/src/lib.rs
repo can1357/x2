@@ -92,6 +92,7 @@ pub mod repr;
 pub mod runtime;
 pub mod typeobj;
 pub mod warnings;
+pub mod weaklist;
 pub mod weakref;
 
 // Strings and bytes.
@@ -104,6 +105,7 @@ pub mod structseq;
 // Numbers.
 pub mod complex;
 pub mod float;
+pub mod halfpow;
 pub mod int;
 pub mod numeric;
 

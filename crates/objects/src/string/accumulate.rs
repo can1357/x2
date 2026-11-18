@@ -46,7 +46,7 @@ impl Prefix {
         size_of::<Backing>() + capacity * width + cached
     }
 
-    pub(super) fn units(&self) -> *const u8 {
+    pub(super) const fn units(&self) -> *const u8 {
         // SAFETY: the live prefix traces the backing. Every backing allocation has room
         // for its aligned header followed by all initialized units of this prefix.
         unsafe { self.backing.add(1).cast() }
@@ -81,24 +81,23 @@ pub(super) fn append(
     } else {
         None
     };
-    let backing = match previous {
-        Some(backing) => backing,
-        None => {
-            // `storage_size` already checked that `length` fits, including the larger
-            // Str header and a terminator. Bound spare capacity without rounding overflow.
-            let max_capacity = (isize::MAX as usize - size_of::<Backing>()) / width;
-            let capacity = length.saturating_add(length / 2).min(max_capacity);
-            let bytes = size_of::<Backing>() + capacity * width;
-            let backing = rt.heap_buffer::<u8>(bytes)?.cast::<Backing>().as_ptr();
-            // SAFETY: fresh 16-aligned heap buffer with room for header + payload.
-            unsafe {
-                backing.write(Backing {
-                    used: Cell::new(0),
-                    capacity,
-                });
-            }
-            backing
+    let backing = if let Some(backing) = previous {
+        backing
+    } else {
+        // `storage_size` already checked that `length` fits, including the larger
+        // Str header and a terminator. Bound spare capacity without rounding overflow.
+        let max_capacity = (isize::MAX as usize - size_of::<Backing>()) / width;
+        let capacity = length.saturating_add(length / 2).min(max_capacity);
+        let bytes = size_of::<Backing>() + capacity * width;
+        let backing = rt.heap_buffer::<u8>(bytes)?.cast::<Backing>().as_ptr();
+        // SAFETY: fresh 16-aligned heap buffer with room for header + payload.
+        unsafe {
+            backing.write(Backing {
+                used: Cell::new(0),
+                capacity,
+            });
         }
+        backing
     };
 
     // Neither the allocation observer nor the collector calls Python. No published

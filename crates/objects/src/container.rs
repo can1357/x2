@@ -543,11 +543,20 @@ pub fn contains(rt: &mut Rt, container: Value, item: Value) -> PyResult<bool> {
     }
     let ty = rt.type_of(container);
     if let Some(method) = ty.slot(Slot::Contains) {
+        if method.is_none() {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!("'{}' object is not a container", ty.display_name()),
+            ));
+        }
         let result = call_method_value(rt, method, container, &[item], Value::NONE)?;
         return truthy(rt, result);
     }
-    let iterable = ty.slot(Slot::Iter).is_some_and(|method| !method.is_none());
-    if !iterable && !sequence_item(ty) {
+    // `__iter__ = None` blocks the `__getitem__` fallback too.
+    let iterable = ty
+        .slot(Slot::Iter)
+        .map_or_else(|| sequence_item(ty), |method| !method.is_none());
+    if !iterable {
         return Err(rt.raise(
             Exc::TypeError,
             format_args!(

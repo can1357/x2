@@ -130,7 +130,7 @@ pub(crate) fn empty(rt: &mut Rt) -> PyResult<Gc<List>> {
 /// so every later minor would keep the buffer (and trace its items) through that old owner
 /// even after the list is dropped. Allocated first, the buffer is pinned by this native
 /// frame (the conservative stack scan) while the owner is allocated, and both stay young.
-pub(crate) fn with_capacity(rt: &mut Rt, count: usize) -> PyResult<Gc<List>> {
+pub fn with_capacity(rt: &mut Rt, count: usize) -> PyResult<Gc<List>> {
     if count == 0 {
         return empty(rt);
     }
@@ -347,9 +347,9 @@ pub unsafe fn set_item_unchecked(rt: &Rt, list: Gc<List>, index: usize, value: V
     changed(list);
 }
 
-/// [`set_item_unchecked`] without the barrier, for interpreter leaf handlers that tested that
-/// the store needs none, as [`crate::dict::store_first_unwatched`] does for dicts: the handler
-/// keeps no call and no stack frame.
+/// [`set_item_unchecked`] without the barrier, for leaf handlers that tested it unneeded.
+///
+/// As [`crate::dict::store_first_unwatched`] does for dicts, the handler keeps no call and no stack frame.
 ///
 /// # Safety
 /// `index < len(list)` (for example from [`index_for`] with no call in between), and the
@@ -362,8 +362,9 @@ pub unsafe fn set_item_unwatched(list: Gc<List>, index: usize, value: Value) {
     changed(list);
 }
 
-/// [`append_within_capacity`] without the barrier, for interpreter leaf handlers that tested
-/// that the store needs none: `false`, with nothing changed, when the storage is full (or not
+/// [`append_within_capacity`] without the barrier, for leaf handlers that tested it unneeded.
+///
+/// `false`, with nothing changed, when the storage is full (or not
 /// allocated) or the list is being sorted.
 ///
 /// # Safety
@@ -390,7 +391,7 @@ fn changed(list: Gc<List>) {
 }
 
 /// The capacity storage for `required` items gets: CPython's over-allocation, or exactly
-/// `required` where that would overflow; MemoryError past the largest possible list.
+/// `required` where that would overflow; `MemoryError` past the largest possible list.
 fn grown_capacity(rt: &mut Rt, required: usize) -> PyResult<usize> {
     if required > isize::MAX as usize / size_of::<Value>() {
         return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
@@ -465,17 +466,14 @@ fn append_within_capacity(rt: &Rt, list: Gc<List>, value: Value) -> bool {
     true
 }
 
-/// Position of `append` in [`METHODS`] (checked by `is_append`'s debug assertion and by a
-/// test).
-const APPEND_INDEX: usize = 23;
-
-/// True when `def` is `list.append`'s definition (pointer identity), for call sites that
-/// specialise a cached `list.append` method.
+/// True when `def`, defined by `owner`, is `list.append`, for call sites that specialise a
+/// cached `list.append` method.
+///
+/// By owner and name: the address of a `MethodDef` is not an
+/// identity, since a build without LTO may give each codegen unit its own copy of `METHODS`.
 #[inline]
-pub fn is_append(def: &MethodDef) -> bool {
-    let append = &METHODS[APPEND_INDEX];
-    debug_assert_eq!(append.name, "append", "APPEND_INDEX is stale");
-    ptr::eq(def, append)
+pub fn is_append(def: &MethodDef, owner: Gc<Type>) -> bool {
+    owner.builtin.get() == Some(BuiltinType::List) && def.name == "append"
 }
 
 /// [`append`] when the storage is full (or not allocated yet): grows it, then stores.
@@ -535,7 +533,9 @@ pub fn extend(rt: &mut Rt, list: Gc<List>, iterable: Value) -> PyResult<()> {
 }
 
 /// Appends `values` to `list` without a temporary list (a tuple's items, an unpickler's
-/// stack). Growing the list may collect, so `values` must be rooted storage that a
+/// stack).
+///
+/// Growing the list may collect, so `values` must be rooted storage that a
 /// collection does not move or change, outside the list's own buffer.
 pub fn extend_from_slice(rt: &mut Rt, list: Gc<List>, values: &[Value]) -> PyResult<()> {
     let count = values.len();
@@ -1486,8 +1486,8 @@ impl Merge {
                 src_keys.items.get().add(from),
                 dst_keys.items.get().add(to),
                 count,
-            )
-        };
+            );
+        }
         barrier_items(rt, dst_keys, to..to + count);
         if let (Some(dst_values), Some(src_values)) = (dst_values, src_values) {
             // SAFETY: the value lists are as long as the key lists.
@@ -1560,7 +1560,7 @@ impl Merge {
             let pivot = self.key(Area::Main, lo + ok);
             let (mut left, mut right) = (0, ok);
             while left < right {
-                let middle = (left + right) >> 1;
+                let middle = usize::midpoint(left, right);
                 if self.less(rt, pivot, self.key(Area::Main, lo + middle))? {
                     right = middle;
                 } else {
@@ -1747,7 +1747,7 @@ impl Merge {
         } else {
             self.merge_lo_loop(rt, &mut c)
         };
-        if let Ok(MergeEnd::LastOne) = end {
+        if matches!(end, Ok(MergeEnd::LastOne)) {
             self.copy(rt, (Area::Main, at(c.dest)), (Area::Main, at(c.b)), c.nb);
             self.copy(
                 rt,
@@ -1876,7 +1876,7 @@ impl Merge {
         } else {
             self.merge_hi_loop(rt, base_a, &mut c)
         };
-        if let Ok(MergeEnd::LastOne) = end {
+        if matches!(end, Ok(MergeEnd::LastOne)) {
             let na = c.na as isize;
             self.copy(
                 rt,

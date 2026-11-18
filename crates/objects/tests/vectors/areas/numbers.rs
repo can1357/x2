@@ -1,4 +1,4 @@
-//! Numeric constructors and rounding; arithmetic operators belong to the core area.
+// Numeric constructors and rounding; arithmetic operators belong to the core area.
 
 use abi::Value;
 use objects::call::call_slot;

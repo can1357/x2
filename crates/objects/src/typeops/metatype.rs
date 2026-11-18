@@ -400,7 +400,9 @@ fn set_bases(rt: &mut Rt, ty: Gc<Type>, new_bases: Gc<Tuple>) -> PyResult<()> {
 }
 
 /// Puts the native class `ty` (also an immutable one) under `new_bases`, keeping its own
-/// instance layout: what the runtime uses to make a native class a subclass of the Python
+/// instance layout.
+///
+/// The runtime uses it to make a native class a subclass of the Python
 /// classes CPython's equivalent is (the import system's file loaders under
 /// `importlib._bootstrap_external`'s), so `isinstance` and the inherited methods agree with
 /// CPython while the native methods stay in front. Every base must lay out its instances

@@ -45,7 +45,7 @@ use crate::{attribute, intern, number};
 use crate::{attrs, descr};
 
 pub(crate) use builtin_docs::{attribute_doc, function_doc, type_doc};
-pub use checks::{isinstance, issubclass};
+pub use checks::{isinstance, isinstance_quick, issubclass};
 pub(crate) use class::mangle;
 pub use class::new_class;
 use docs::native_type_doc;
@@ -388,6 +388,36 @@ pub(crate) fn attribute_key(rt: &mut Rt, name: Value) -> PyResult<Gc<Str>> {
     Ok(text)
 }
 
+/// Installs `def` as the payload allocator of the native type `ty`.
+///
+/// `def` is a native `__new__` body that ignores its arguments, and `ty`'s namespace has no
+/// `__new__`: `object.__new__(cls)`
+/// for `ty` and its subclasses runs it, as CPython's `object_new` allocates a type's own C
+/// struct through `tp_alloc` (the `_io` buffered and text classes inherit `object.__new__`, so
+/// `copyreg` can rebuild their subclasses). Uses [`Type::native_data`].
+///
+/// # Errors
+/// An allocation failure.
+pub fn set_native_allocator(rt: &mut Rt, ty: Gc<Type>, def: &'static MethodDef) -> PyResult<()> {
+    let function = descr::new_native_function(rt, def, Value::NONE)?;
+    ty.native_data.set(rt, ty, function);
+    Ok(())
+}
+
+/// The payload allocator [`set_native_allocator`] installed on `ty` or its nearest base
+/// that has one.
+pub fn native_allocator(ty: Gc<Type>) -> Option<&'static MethodDef> {
+    mro::base_chain(ty).find_map(|class| {
+        descr::native_def(class.native_data.get())
+            .filter(|def| matches!(def.kind, MethodKind::New(_)))
+    })
+}
+
+/// Whether `def` is `object.__new__`'s definition.
+pub fn is_object_new(def: &MethodDef) -> bool {
+    core::ptr::eq(def, &OBJECT_METHODS[0])
+}
+
 /// True when instances of `ty` cannot be created (CPython's `tp_new == NULL`):
 /// - `ty` has [`TypeFlags::DISALLOW_INSTANTIATION`] (set on static types only, never
 ///   inherited), or `ty` is a class that did not define `__new__` and its nearest static
@@ -417,7 +447,7 @@ pub fn instantiation_disallowed(rt: &Rt, ty: Gc<Type>) -> bool {
     if ty.slot(Slot::New) != object.slot(Slot::New) {
         return false;
     }
-    static_base.is_some_and(|class| class != object)
+    static_base.is_some_and(|class| class != object && native_allocator(class).is_none())
 }
 
 /// `TypeError: cannot create 'X' instances`.
@@ -576,11 +606,14 @@ fn construct_int(rt: &mut Rt, ty: Gc<Type>, args: &[Value]) -> PyResult<Value> {
 /// `__init__` step, without the call-time checks of the `__new__` builtin.
 fn construct_native(rt: &mut Rt, ty: Gc<Type>, args: &[Value]) -> PyResult<Value> {
     if let Some(new) = ty.slot(Slot::New)
-        && let Some(MethodKind::New(function)) = descr::native_def(new).map(|def| def.kind)
+        && let Some(def) = descr::native_def(new)
+        && let MethodKind::New(function) = def.kind
     {
         let class = ty.value(rt);
         let created = match function {
             NativeFn::Keywords(f) => Some(f(rt, class, args, Value::NONE)),
+            // A C type's `tp_new` (the C API's body calls it with this class).
+            NativeFn::Foreign(f) => Some(f(rt, def, class, args, Value::NONE)),
             NativeFn::NoArgs(f) if args.is_empty() => Some(f(rt, class)),
             NativeFn::OneArg(f) if args.len() == 1 => Some(f(rt, class, args[0])),
             NativeFn::Positional { min, max, f }

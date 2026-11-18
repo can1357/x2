@@ -794,8 +794,13 @@ fn promoted_frozenset_remembers_the_physical_bucket_during_initialization() {
     // dense insertion ordinal, or clamping the scan to used instead of cap, loses it.
     let key = int::from_i64(rt, (1 << 55) + 8190).expect("heap integer");
     set::add_any(rt, frozen, key).expect("add high bucket");
-    assert!(owner.header().flags().contains(GcFlags::WATCH), "sparse write");
-    rt.heap().verify().expect("young key is covered by its bucket's card");
+    assert!(
+        owner.header().flags().contains(GcFlags::WATCH),
+        "sparse write"
+    );
+    rt.heap()
+        .verify()
+        .expect("young key is covered by its bucket's card");
     rt.heap_mut().collect_young();
     assert!(set::contains_any(rt, frozen, key).expect("promoted key"));
 }

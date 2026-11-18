@@ -119,8 +119,16 @@ fn inline_wide_ints_agree_with_arbitrary_precision_at_every_boundary() {
             let a = runtime.ok(result);
             let result = int::from_str_radix(&mut runtime, right, 10);
             let b = runtime.ok(result);
-            assert_eq!(numeric::compare(a, b, RichOp::Lt), x < y, "{left} < {right}");
-            assert_eq!(numeric::compare(a, b, RichOp::Eq), x == y, "{left} == {right}");
+            assert_eq!(
+                numeric::compare(a, b, RichOp::Lt),
+                x < y,
+                "{left} < {right}"
+            );
+            assert_eq!(
+                numeric::compare(a, b, RichOp::Eq),
+                x == y,
+                "{left} == {right}"
+            );
         }
     }
 }
@@ -268,14 +276,22 @@ fn inline_wide_ints_convert_hash_and_negate_like_arbitrary_ones() {
         assert_eq!(int::decimal_text(parsed), text);
         assert_eq!(int::hash(parsed), python_hash(&x), "hash({text})");
         assert_eq!(int::is_negative(parsed), x.sign() == Sign::Minus);
-        assert_eq!(int::to_i64(parsed), i64::try_from(&x).ok(), "to_i64({text})");
+        assert_eq!(
+            int::to_i64(parsed),
+            i64::try_from(&x).ok(),
+            "to_i64({text})"
+        );
         let result = int::to_f64(&mut runtime, parsed);
         let float = runtime.ok(result);
         let result = int::big_to_f64(&mut runtime, &x);
-        assert_eq!(float.to_bits(), runtime.ok(result).to_bits(), "float({text})");
+        assert_eq!(
+            float.to_bits(),
+            runtime.ok(result).to_bits(),
+            "float({text})"
+        );
         let result = int::repr(&mut runtime, parsed);
         let repr = Gc::<Str>::downcast(runtime.ok(result)).expect("repr is a str");
-        assert_eq!(format!("{}", &*repr), text, "repr({text})");
+        assert_eq!(format!("{}", *repr), text, "repr({text})");
         for (op, want) in [(UnaryOp::Neg, -&x), (UnaryOp::Invert, !&x)] {
             let result = numeric::unary(&mut runtime, op, parsed);
             let got = runtime.ok(result);

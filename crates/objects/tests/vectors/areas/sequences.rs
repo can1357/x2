@@ -1,4 +1,4 @@
-//! Slice normalization, list mutation and stable keyed sorting vectors.
+// Slice normalization, list mutation and stable keyed sorting vectors.
 use abi::Value;
 use objects::container;
 use objects::descr;

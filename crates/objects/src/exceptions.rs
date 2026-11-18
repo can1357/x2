@@ -312,8 +312,7 @@ pub(crate) fn init_is_redundant(
     if keyword_count(kwnames) != 0 {
         return false;
     }
-    let base_init_def = &BASE_METHODS[1];
-    if !descr::native_def(init).is_some_and(|def| ptr::eq(def, base_init_def)) {
+    if !is_base_init(init) {
         return false;
     }
     if !descr::native_def(new).is_some_and(|def| matches!(def.kind, MethodKind::New(_))) {
@@ -349,13 +348,21 @@ pub fn set_attribute_error_context(rt: &Rt, exception: Value, name: Value, obj: 
     instance.detail(1).set(rt, instance, obj);
 }
 
+/// Whether `init` is `BaseException.__init__`: by name and owner, because the address of a
+/// `MethodDef` in a `static` table is not an identity across crates or codegen units.
+fn is_base_init(init: Value) -> bool {
+    descr::native_def(init).is_some_and(|def| def.name == "__init__")
+        && Gc::<descr::NativeFunction>::downcast(init)
+            .and_then(|function| function.owner())
+            .is_some_and(|owner| owner.builtin.get() == Some(BuiltinType::BaseException))
+}
+
 /// True when calling the class `ty` (whose `__new__` and `__init__` slots hold `new` and
 /// `init`) only allocates an exception holding the positional arguments: `new` is an
 /// ordinary builtin exception `__new__` of a base of `ty` and `init` is
 /// `BaseException.__init__`, whose call `typeops::call_type` skips ([`init_is_redundant`]).
 pub(crate) fn constructs_directly(rt: &Rt, ty: Gc<Type>, new: Value, init: Value) -> bool {
-    let base_init_def = &BASE_METHODS[1];
-    if !descr::native_def(init).is_some_and(|def| ptr::eq(def, base_init_def)) {
+    if !is_base_init(init) {
         return false;
     }
     let Some(owner) = Gc::<descr::NativeFunction>::downcast(new).and_then(|new| new.owner()) else {
@@ -374,11 +381,15 @@ pub(crate) fn constructs_directly(rt: &Rt, ty: Gc<Type>, new: Value, init: Value
 }
 
 /// True when calling the exception class `ty` only allocates an instance holding the
-/// positional arguments ([`constructs_directly`] on its own `__new__` and `__init__`): the
-/// call runs nothing and fails only for memory.
+/// positional arguments.
+///
+/// That is [`constructs_directly`] on its own `__new__` and `__init__`: the call runs nothing and fails only for memory.
 #[inline]
 pub fn allocates_only(rt: &Rt, ty: Gc<Type>) -> bool {
-    match (ty.slot(crate::names::Slot::New), ty.slot(crate::names::Slot::Init)) {
+    match (
+        ty.slot(crate::names::Slot::New),
+        ty.slot(crate::names::Slot::Init),
+    ) {
         (Some(new), Some(init)) => constructs_directly(rt, ty, new, init),
         _ => false,
     }

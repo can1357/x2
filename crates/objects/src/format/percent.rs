@@ -166,8 +166,11 @@ pub fn percent_str(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> PyResult<Value> {
 
 /// A record-time percent plan part. Fields consume arguments in order.
 pub enum PercentPart {
+    /// Template text copied as is, as code points.
     Literal(Vec<u32>),
+    /// The next argument, an exact str, inserted unpadded.
     Text,
+    /// The next argument formatted by this compact spec word.
     Format(u64),
 }
 
@@ -229,11 +232,13 @@ pub fn percent_plan(
         set_padding(&mut spec, left, zero && kind != 115);
         minimum = minimum.saturating_add(spec.width.max(usize::from(kind != 115)));
         non_text |= kind != 115;
-        parts.push(if kind == 115 && spec.width == 0 && spec.precision.is_none() {
-            PercentPart::Text
-        } else {
-            PercentPart::Format(super::compact::percent_word(&spec, arg)?)
-        });
+        parts.push(
+            if kind == 115 && spec.width == 0 && spec.precision.is_none() {
+                PercentPart::Text
+            } else {
+                PercentPart::Format(super::compact::percent_word(&spec, arg)?)
+            },
+        );
     }
     if !literal.is_empty() {
         parts.push(PercentPart::Literal(literal));
@@ -631,6 +636,7 @@ fn percent_bytes_plain(rt: &mut Rt, template: &[u8], args: Value) -> PyResult<Op
     bytes::from_bytes(rt, &out).map(Some)
 }
 
+/// `fmt % args` for a `bytes` or `bytearray` `fmt` (PEP 461 binary formatting).
 pub fn percent_bytes(rt: &mut Rt, fmt: Value, args: Value) -> PyResult<Value> {
     let template = bytes::as_vec(fmt).expect("binary formatting receiver is bytes or bytearray");
     if !rt.has_type_flags(fmt, TypeFlags::BYTEARRAY_SUBCLASS)
@@ -896,7 +902,13 @@ fn flags(template: &[u32], at: &mut usize, spec: &mut Spec) -> (bool, bool) {
 }
 
 const fn set_padding(spec: &mut Spec, left: bool, zero: bool) {
-    spec.align = Some(if left { 60 } else if zero { 61 } else { 62 });
+    spec.align = Some(if left {
+        60
+    } else if zero {
+        61
+    } else {
+        62
+    });
     spec.fill = if zero && !left { 48 } else { 32 };
 }
 

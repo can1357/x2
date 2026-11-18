@@ -149,10 +149,9 @@ impl ScanError {
     /// The `ValueError` for this error in `spec`, formatting a value of type `type_name`.
     fn raise(self, rt: &mut Rt, spec: Gc<Str>, type_name: &str) -> Raised {
         match self {
-            Self::TooManyDigits => rt.raise(
-                Exc::ValueError,
-                "Too many decimal digits in format string",
-            ),
+            Self::TooManyDigits => {
+                rt.raise(Exc::ValueError, "Too many decimal digits in format string")
+            }
             Self::BothSeparators => rt.raise(Exc::ValueError, "Cannot specify both ',' and '_'."),
             Self::MissingPrecision => {
                 rt.raise(Exc::ValueError, "Format specifier missing precision")
@@ -206,7 +205,9 @@ fn decimal<T: Copy + Into<u32>>(chars: &[T], at: &mut usize) -> Result<Option<us
 /// The decimal value of the digit `c` (any Unicode decimal digit).
 fn decimal_value(c: u32) -> Option<u8> {
     if c < 128 {
-        c.checked_sub(48).filter(|digit| *digit < 10).map(|digit| digit as u8)
+        c.checked_sub(48)
+            .filter(|digit| *digit < 10)
+            .map(|digit| digit as u8)
     } else {
         unicode::decimal(c)
     }

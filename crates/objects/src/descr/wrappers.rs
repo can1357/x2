@@ -26,7 +26,7 @@ use super::{get_arguments, instance_of, new_bound_method};
 /// Number of fields of `staticmethod` and `classmethod` instances.
 pub(super) const FIELDS: u16 = 2;
 /// Field holding the wrapped callable.
-const CALLABLE: usize = 0;
+pub(super) const CALLABLE: usize = 0;
 /// Field holding the instance `__dict__`.
 pub(super) const DICT_FIELD: u16 = 1;
 

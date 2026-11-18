@@ -72,7 +72,11 @@ fn split_narrow_words(
     let list = list::with_capacity(rt, count)?;
     for (index, (start, field)) in LATIN1_WHITESPACE.fields::<xutf::Utf8>(input).enumerate() {
         let last = index == remaining;
-        let end = if last { input.len() } else { start + field.len() };
+        let end = if last {
+            input.len()
+        } else {
+            start + field.len()
+        };
         let item = super::narrow_substring(rt, text, input, start, end)?;
         list::append(rt, list, item)?;
         if last {
@@ -115,9 +119,12 @@ fn count_words(input: &[u8]) -> usize {
     };
     let mut count = usize::from(!latin1_space(first));
     for (before, after) in input.chunks(255).zip(input[1..].chunks(255)) {
-        let starts = before.iter().zip(after).fold(0_u8, |sum, (&previous, &unit)| {
-            sum + (u8::from(latin1_space(previous)) & u8::from(!latin1_space(unit)))
-        });
+        let starts = before
+            .iter()
+            .zip(after)
+            .fold(0_u8, |sum, (&previous, &unit)| {
+                sum + (u8::from(latin1_space(previous)) & u8::from(!latin1_space(unit)))
+            });
         count += usize::from(starts);
     }
     count
@@ -556,7 +563,9 @@ pub(super) fn join(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value>
     join_parts(rt, separator, parts)
 }
 
-/// Join a rooted sequence of items without iteration or Python callbacks. The first
+/// Join a rooted sequence of items without iteration or Python callbacks.
+///
+/// The first
 /// pass validates their string storage and sizes the result; the second copies it.
 /// An empty result is canonical; a sole exact string is returned unchanged.
 pub fn join_parts(rt: &mut Rt, separator: Gc<Str>, parts: &[Value]) -> PyResult<Value> {
@@ -631,7 +640,11 @@ mod tests {
                 unicode::is_whitespace(cp),
                 "{cp:#x}"
             );
-            assert_eq!(latin1_space(cp as u8), unicode::is_whitespace(cp), "{cp:#x}");
+            assert_eq!(
+                latin1_space(cp as u8),
+                unicode::is_whitespace(cp),
+                "{cp:#x}"
+            );
             assert_eq!(
                 LATIN1_LINE_ENDS.contains(cp),
                 unicode::is_linebreak(cp),
@@ -644,7 +657,11 @@ mod tests {
     fn word_counts_cross_blocks() {
         let mut input = Vec::new();
         for length in 0..600 {
-            input.push(if length % 7 == 3 || length % 11 == 0 { b' ' } else { b'x' });
+            input.push(if length % 7 == 3 || length % 11 == 0 {
+                b' '
+            } else {
+                b'x'
+            });
             let expected = LATIN1_WHITESPACE.fields::<xutf::Utf8>(&input).count();
             assert_eq!(count_words(&input), expected, "{length}");
         }

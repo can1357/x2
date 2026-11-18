@@ -284,7 +284,11 @@ pub(super) fn decode_impl(
     } else if let Some(name) = encoding_text.as_ref().and_then(string::ascii_name) {
         Cow::Borrowed(name)
     } else {
-        Cow::Owned(text_arg(rt, encoding_value, "decode() argument 'encoding'")?)
+        Cow::Owned(text_arg(
+            rt,
+            encoding_value,
+            "decode() argument 'encoding'",
+        )?)
     };
     let errors_text = Gc::<Str>::downcast(errors_value);
     let errors = if errors_value.is_missing() {
@@ -323,6 +327,26 @@ pub(super) fn decode_impl(
         let text = core::str::from_utf8(&data[offset..]).expect("ASCII is UTF-8");
         return Ok((string::from_str(rt, text)?, data.len()));
     }
+    if matches!(kind, Codec::Utf8 | Codec::Utf8Sig) {
+        // Well-formed UTF-8 (in incremental mode up to a sequence the input cuts short)
+        // decodes the same under every error handler: build the string directly.
+        let body = &data[offset..];
+        let valid = match core::str::from_utf8(body) {
+            Ok(text) => Some(text),
+            Err(error)
+                if error.error_len().is_none() && matches!(mode, DecodeMode::Incremental) =>
+            {
+                Some(core::str::from_utf8(&body[..error.valid_up_to()]).expect("validated prefix"))
+            }
+            Err(_) => None,
+        };
+        if let Some(text) = valid {
+            return Ok((string::from_str(rt, text)?, offset + text.len()));
+        }
+    }
+    if matches!(kind, Codec::Latin1) {
+        return Ok((string::from_latin1(rt, data)?, data.len()));
+    }
     let mut out = Vec::new();
     out.try_reserve_exact(data.len() - offset)
         .map_err(|_| rt.raise(Exc::MemoryError, ""))?;
@@ -335,11 +359,7 @@ pub(super) fn decode_impl(
         mode,
     };
     let consumed = match kind {
-        Codec::Latin1 => {
-            d.out.extend(d.data.iter().map(|&b| u32::from(b)));
-            d.data.len()
-        }
-        Codec::Ascii | Codec::Cp1252 => {
+        Codec::Latin1 | Codec::Ascii | Codec::Cp1252 => {
             const CP1252: [u32; 32] = [
                 8364, 0, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 0, 381, 0,
                 0, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 0, 382,

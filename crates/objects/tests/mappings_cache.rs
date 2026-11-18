@@ -112,7 +112,10 @@ fn cached_store_remembers_its_entry_until_a_rebuild_moves_it() {
     // SAFETY: the key version is nonzero and the table is unchanged.
     unsafe { dict::set_value_at(rt, dict, index, i(1)) };
     dict::delitem(rt, dict, key).expect("delete heap key");
-    assert!(dict.header().flags().contains(GcFlags::WATCH), "no new heap edge");
+    assert!(
+        dict.header().flags().contains(GcFlags::WATCH),
+        "no new heap edge"
+    );
 
     for n in 0..2048 {
         dict::setitem(rt, dict, i(n), i(n)).expect("fill general table");
@@ -124,13 +127,23 @@ fn cached_store_remembers_its_entry_until_a_rebuild_moves_it() {
     let payload = string::from_str(rt, "young cached value").expect("payload");
     // SAFETY: no key or layout change since the refreshed lookup.
     unsafe { dict::set_value_at(rt, dict, index, payload) };
-    assert!(dict.header().flags().contains(GcFlags::WATCH), "sparse write");
-    rt.heap().verify().expect("cached slot is covered by its dirty card");
+    assert!(
+        dict.header().flags().contains(GcFlags::WATCH),
+        "sparse write"
+    );
+    rt.heap()
+        .verify()
+        .expect("cached slot is covered by its dirty card");
 
     assert!(dict::move_to_end(rt, dict, key, false).expect("move to first entry"));
-    rt.heap().verify().expect("the moved value and new buffer are covered");
+    rt.heap()
+        .verify()
+        .expect("the moved value and new buffer are covered");
     rt.heap_mut().collect_young();
-    assert_eq!(dict::lookup(rt, dict, key).expect("moved entry"), Some(payload));
+    assert_eq!(
+        dict::lookup(rt, dict, key).expect("moved entry"),
+        Some(payload)
+    );
 }
 
 #[test]

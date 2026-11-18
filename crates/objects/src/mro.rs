@@ -16,11 +16,11 @@
 //! keeps it in the pre-header), so a class that only adds a `__dict__` is not a solid base;
 //! `__slots__` members, a different family or a different fixed size are.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ptr;
 
-use abi::{ObjKind, Value};
-use gc::Roots;
+use abi::{GcFlags, ObjKind, Value};
+use gc::{CollectionKind, Roots};
 
 use crate::call::call_method_value;
 use crate::descr;
@@ -113,8 +113,12 @@ pub fn lookup(ty: Gc<Type>, name: Gc<Str>) -> Option<Value> {
 /// Number of entries of the method cache (a power of two).
 const METHOD_CACHE_ENTRIES: usize = 4096;
 
+/// Capacity the list of young cached names keeps after a collection reported it.
+const FRESH_KEPT: usize = 64;
+
 /// One method-cache entry: the name, the type version (0 for an empty entry) and the result
-/// (`MISSING` for "not found").
+/// (`MISSING` for "not found"). All zero bits are an empty entry (zero bits are an immediate
+/// `Value`), so the table starts as untouched zeroed memory.
 struct MethodCacheEntry {
     name: Cell<Value>,
     version: Cell<u32>,
@@ -130,28 +134,71 @@ struct MethodCacheEntry {
 /// namespaces, unchanged since the lookup (every change bumps the version), hold the result.
 /// A dead type's version is never seen again, so a cached result never keeps its class alive
 /// (a method whose `__class__` cell or a `__slots__` member whose `__objclass__` is the class).
+///
+/// A minor collection can only free names stored since the previous collection (older ones
+/// are old), so the cache lists the young names it stores (`fresh`) and a minor reports just
+/// those; `None` when more were stored than the cache has entries, and then the next report
+/// scans every entry, as a major's does.
 pub struct MethodCache {
     entries: Box<[MethodCacheEntry]>,
+    fresh: RefCell<Option<Vec<Value>>>,
 }
 
 impl MethodCache {
-    /// An empty cache.
+    /// An empty cache. Its table is zeroed memory, untouched until entries are stored.
     pub fn new() -> Self {
+        // SAFETY: an all-zero entry is a valid empty one (`MethodCacheEntry`).
+        let entries = unsafe {
+            Box::<[MethodCacheEntry]>::new_zeroed_slice(METHOD_CACHE_ENTRIES).assume_init()
+        };
         Self {
-            entries: (0..METHOD_CACHE_ENTRIES)
-                .map(|_| MethodCacheEntry {
-                    name: Cell::new(Value::MISSING),
-                    version: Cell::new(0),
-                    result: Cell::new(Value::MISSING),
-                })
-                .collect(),
+            entries,
+            fresh: RefCell::new(Some(Vec::new())),
         }
     }
 
-    /// Reports the cached names, the cache's only strong references.
+    /// Reports the cached names, the cache's only strong references: in a minor collection
+    /// those stored since the previous report, otherwise all.
     pub fn report(&self, roots: &mut Roots<'_>) {
-        for entry in &self.entries {
-            roots.value(entry.name.get());
+        let mut fresh = self.fresh.borrow_mut();
+        match (fresh.as_deref(), roots.kind()) {
+            (Some(names), CollectionKind::Minor) => roots.values(names),
+            _ => {
+                for entry in &self.entries {
+                    roots.value(entry.name.get());
+                }
+            }
+        }
+        if !roots.is_verify() {
+            match fresh.as_mut() {
+                Some(names) => {
+                    names.clear();
+                    // Start-up stores thousands of young names once; later collections
+                    // see a few.
+                    names.shrink_to(FRESH_KEPT);
+                }
+                None => *fresh = Some(Vec::new()),
+            }
+        }
+    }
+
+    /// Notes that the name `stored` replaced `previous` in an entry: a young name joins the
+    /// names the next minor collection reports.
+    fn note_stored(&self, stored: Value, previous: Value) {
+        let Some(header) = object_of(stored) else {
+            return;
+        };
+        // SAFETY: a stored name is a live heap object, whose header is initialised.
+        if stored == previous || unsafe { header.as_ref() }.flags().contains(GcFlags::OLD) {
+            return;
+        }
+        let mut fresh = self.fresh.borrow_mut();
+        if let Some(names) = fresh.as_mut() {
+            if names.len() < METHOD_CACHE_ENTRIES {
+                names.push(stored);
+            } else {
+                *fresh = None;
+            }
         }
     }
 }
@@ -178,7 +225,9 @@ pub fn lookup_cached(rt: &Rt, ty: Gc<Type>, name: Gc<Str>) -> Option<Value> {
         return (!result.is_missing()).then_some(result);
     }
     let found = lookup(ty, name);
-    entry.name.set(name.value(rt));
+    let stored = name.value(rt);
+    let previous = entry.name.replace(stored);
+    rt.method_cache.note_stored(stored, previous);
     entry.version.set(version);
     entry.result.set(found.unwrap_or(Value::MISSING));
     found
@@ -405,10 +454,15 @@ fn native_payload(ty: Gc<Type>) -> Option<&'static MethodDef> {
     if class.layout().kind != Some(ObjKind::Native) {
         return None;
     }
-    class
+    // A type inheriting `object.__new__` names its payload by its allocator.
+    match class
         .slot(Slot::New)
         .and_then(descr::native_def)
         .filter(|def| matches!(def.kind, MethodKind::New(_)))
+    {
+        Some(def) if !crate::typeops::is_object_new(def) => Some(def),
+        _ => crate::typeops::native_allocator(class),
+    }
 }
 
 /// True unless `a` and `b` are native types carrying different payload types: CPython keeps

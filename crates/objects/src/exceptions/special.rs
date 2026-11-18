@@ -549,10 +549,7 @@ fn unicode_str(rt: &mut Rt, this: Value, kind: UnicodeKind) -> PyResult<Value> {
     };
     let object = instance.detail(1).get();
     if object.is_unbound() {
-        return Err(rt.raise(
-            Exc::TypeError,
-            "UnicodeError 'object' attribute is not set",
-        ));
+        return Err(rt.raise(Exc::TypeError, "UnicodeError 'object' attribute is not set"));
     }
     let bytes = if kind == UnicodeKind::Decode {
         if !rt.has_type_flags(object, TypeFlags::BYTES_SUBCLASS) {

@@ -1,4 +1,4 @@
-//! Replacement-field formatting vectors; core owns `format` and `percent_format`.
+// Replacement-field formatting vectors; core owns `format` and `percent_format`.
 
 use abi::Value;
 use objects::attribute::getattr;

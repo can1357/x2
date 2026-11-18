@@ -1,4 +1,4 @@
-//! Unicode string method vector operations; formatting is registered by its owner.
+// Unicode string method vector operations; formatting is registered by its owner.
 
 use crate::registry::Registry;
 

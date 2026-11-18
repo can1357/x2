@@ -10,11 +10,12 @@
 //! that may collect; a row is compacted only when a subclass is added to it and the row is
 //! full.
 
+use core::mem;
 use core::ptr::NonNull;
 use std::collections::HashMap;
 
 use abi::{GcHeader, RootRange, Value};
-use gc::Liveness;
+use gc::{CollectionKind, Liveness};
 
 use crate::error::PyResult;
 use crate::layout::Gc;
@@ -27,6 +28,10 @@ use crate::typeobj::Type;
 pub struct Subclasses {
     /// Subclass headers by base header; `None` marks a dead or removed entry.
     rows: HashMap<NonNull<GcHeader>, Vec<Option<NonNull<GcHeader>>>>,
+    /// Set when a subclass was added since the last sweep. Otherwise every class in the
+    /// table is old, and a minor collection, which frees only young objects, has nothing
+    /// to clear.
+    added: bool,
 }
 
 impl Subclasses {
@@ -41,6 +46,7 @@ impl Subclasses {
             row.reserve(row.len());
         }
         row.push(Some(header(subclass)));
+        self.added = true;
     }
 
     /// Forgets `subclass` as a direct subclass of `base` (a `__bases__` assignment).
@@ -72,6 +78,10 @@ impl Subclasses {
     /// Clears the entries of subclasses that die in this collection and drops the rows of
     /// bases that die. Part of the runtime's weak sweep: never allocates on the heap.
     pub fn sweep(&mut self, liveness: &Liveness<'_>) {
+        if liveness.kind() == CollectionKind::Minor && !mem::take(&mut self.added) {
+            return;
+        }
+        self.added = false;
         self.rows.retain(|&base, row| {
             if !liveness.is_object_live(base) {
                 return false;

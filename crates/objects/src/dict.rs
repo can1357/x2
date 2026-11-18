@@ -71,7 +71,7 @@ pub struct Dict {
     header: GcHeader,
     used: Cell<usize>,
     entries_len: Cell<usize>,
-    /// Lower bound on the first live entry, advanced lazily by OrderedDict endpoint
+    /// Lower bound on the first live entry, advanced lazily by `OrderedDict` endpoint
     /// operations. Capacity needn't be stored: it is a function of `slots`.
     first: Cell<usize>,
     usable: Cell<usize>,
@@ -118,7 +118,9 @@ const KEYS_UNVERSIONED: u32 = 0;
 const KEYS_UNCACHEABLE: u32 = u32::MAX;
 
 /// The keys version a cache records for `dict`, assigned now when the keys changed since
-/// the last call; 0 when `dict` must not be cached (watched, a lazy-import value stored, or
+/// the last call.
+///
+/// 0 when `dict` must not be cached (watched, a lazy-import value stored, or
 /// the version counter exhausted).
 ///
 /// Equal nonzero versions mean the same dict with the same keys at the same entry
@@ -178,9 +180,10 @@ pub const MODE_WATCHED: u8 = 2;
 /// ([`watch_keys_for_jit`]); the next change of the version reports to the JIT.
 pub const MODE_JIT: u8 = 4;
 
-/// Marks `dict` so that the next change of its keys version (a key added or removed, a
-/// rebuild or clear, watchers set, a lazy-import value stored, or a new instance namespace
-/// role) clears the mark and calls [`Rt::jit_dep_changed`] once. Overwriting existing values
+/// Marks `dict` so that the next change of its keys version reports to the JIT once.
+///
+/// A key added or removed, a rebuild or clear, watchers set, a lazy-import value stored, or
+/// a new instance namespace role clears the mark and calls [`Rt::jit_dep_changed`] once. Overwriting existing values
 /// does not report.
 pub fn watch_keys_for_jit(dict: Gc<Dict>) {
     dict.mode.set(dict.mode.get() | MODE_JIT);
@@ -235,7 +238,7 @@ impl Dict {
         }
     }
 
-    fn write_entry(&self, index: usize, entry: Entry) {
+    const fn write_entry(&self, index: usize, entry: Entry) {
         // SAFETY: callers supply a reserved entry and publish any new edges before a safepoint.
         unsafe {
             let p = self.entries.get().add(index * self.entry_words());
@@ -708,6 +711,7 @@ pub fn with_capacity(rt: &mut Rt, count: usize) -> PyResult<Gc<Dict>> {
 }
 
 /// Number of active entries.
+#[inline]
 pub fn len(dict: Gc<Dict>) -> usize {
     dict.used.get()
 }
@@ -809,7 +813,13 @@ fn move_known_hash(
     move_entry(rt, dict, slot, entry, last).map(Some)
 }
 
-fn move_entry(rt: &mut Rt, dict: Gc<Dict>, slot: usize, entry: usize, last: bool) -> PyResult<bool> {
+fn move_entry(
+    rt: &mut Rt,
+    dict: Gc<Dict>,
+    slot: usize,
+    entry: usize,
+    last: bool,
+) -> PyResult<bool> {
     if end_index(dict, last) == Some(entry) {
         return Ok(false);
     }
@@ -885,7 +895,7 @@ pub fn pop_ordered_end(
     Ok(Some((endpoint.key, removed.value)))
 }
 
-/// Removes an OrderedDict endpoint only when the probe and deletion cannot call Python.
+/// Removes an `OrderedDict` endpoint only when the probe and deletion cannot call Python.
 pub fn pop_ordered_end_fast(rt: &mut Rt, dict: Gc<Dict>, last: bool) -> Option<(Value, Value)> {
     if watchers(dict) != 0 {
         return None;
@@ -948,7 +958,9 @@ fn direct_source(rt: &Rt, source: Value) -> Option<Gc<Dict>> {
     (source.is_dict() || dict.ty().slot(Slot::Iter) == rt.ty(base).slot(Slot::Iter)).then_some(dict)
 }
 
-/// Implements mapping-only dictionary unpacking (`{**source}`). An `AttributeError` becomes
+/// Implements mapping-only dictionary unpacking (`{**source}`).
+///
+/// An `AttributeError` becomes
 /// `TypeError: 'T' object is not a mapping`, without chaining, only when `source` has no
 /// `keys` attribute (CPython 3.15's `DICT_UPDATE`); otherwise it propagates.
 pub fn update_mapping(rt: &mut Rt, target: Gc<Dict>, source: Value) -> PyResult<()> {
@@ -1147,13 +1159,11 @@ fn set_entry_value(rt: &Rt, dict: Gc<Dict>, index: usize, value: Value) {
 }
 
 /// Probes an exact string without Python calls or allocation.
-#[inline]
 pub fn get_str(dict: Gc<Dict>, key: Gc<Str>) -> Option<Value> {
     str_entry(dict, key).map(|index| entry_value(dict, index))
 }
 
 /// Finds a string-key entry without Python or allocation; oversized indices cannot be cached.
-#[inline]
 pub fn str_entry_index(dict: Gc<Dict>, key: Gc<Str>) -> Option<u32> {
     str_entry(dict, key).and_then(|index| u32::try_from(index).ok())
 }
@@ -1211,7 +1221,7 @@ pub(crate) fn fast_key_hash(rt: &Rt, key: Value) -> Option<i64> {
 /// Whether `key` is an immediate number or an exact string: [`fast_key_hash`] hashes it and
 /// [`fast_key_eq`] compares it with any stored key without Python.
 #[inline(always)]
-pub(crate) fn is_fast_key(key: Value) -> bool {
+pub(crate) const fn is_fast_key(key: Value) -> bool {
     key.is_int_or_bool() || key.is_float() || key.is_str()
 }
 
@@ -1247,6 +1257,15 @@ pub(crate) fn fast_key_eq(candidate: Value, key: Value) -> Option<bool> {
 /// genuine miss. No pointers into the backing table survive this call.
 #[inline]
 pub fn lookup_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>> {
+    Some(find_fast(rt, dict, key)?.map(|index| entry_value(dict, index)))
+}
+
+/// [`lookup_fast`]'s probe: the entry index of `key`, valid until the table changes.
+///
+/// The entry's value is word `index * words + words - 1` of `dict.entries`, `words` 3 in a
+/// general table, else 2. `Some(None)` when absent, `None` when deciding needs Python.
+#[inline]
+pub fn find_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
     let hash = fast_key_hash(rt, key)?;
     let slots = dict.slots.get();
     if slots == 0 {
@@ -1266,7 +1285,7 @@ pub fn lookup_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>>
             if stored == key
                 || (table.stored_hash(rt, index, stored) == hash && fast_key_eq(stored, key)?)
             {
-                return Some(Some(table.value(index)));
+                return Some(Some(index));
             }
         }
         probe.advance();
@@ -1312,13 +1331,6 @@ impl TableView {
         unsafe { self.entries.add(index * self.words + self.words - 2).read() }
     }
 
-    /// The value of live entry `index`.
-    #[inline(always)]
-    const fn value(self, index: usize) -> Value {
-        // SAFETY: as for `key`; the value is the last word of an entry.
-        unsafe { self.entries.add(index * self.words + self.words - 1).read() }
-    }
-
     /// The hash of live entry `index` (whose key is `key`): stored in a general table, the
     /// key's cached hash in a string table.
     #[inline(always)]
@@ -1332,8 +1344,8 @@ impl TableView {
     }
 }
 
-/// The first-probe hash of an immediate int or an exact `str` whose hash is cached, for
-/// the [`probe_first`] family; `None` for anything else.
+/// The probe hash of an immediate int or an exact `str` whose hash is cached, for the
+/// [`probe_first`] family; `None` for anything else.
 #[inline(always)]
 pub(crate) fn first_probe_hash(key: Value) -> Option<i64> {
     if key.is_int_or_bool() {
@@ -1349,15 +1361,20 @@ fn first_probe_match(stored: Value, key: Value) -> bool {
     stored == key || (stored.is_int_or_bool() && key.is_int_or_bool() && stored.int_eq(key))
 }
 
-/// `dict[key]` decided by the first slot of the probe sequence alone, for interpreter leaf
-/// paths (no call, no allocation, no panic branch).
+/// The entry of `key` decided by the first slot of its probe sequence alone:
+/// `Some(Some(index))` when that slot holds `key` identically, as an equal immediate int or
+/// as an equal string of at most 16 payload bytes, `Some(None)` when it is empty (the key is
+/// absent), `None` otherwise (a collision, a deleted slot, a longer string, other key kinds:
+/// the general path decides).
 ///
-/// `key` must be an immediate int or an exact `str` with a cached hash. `Some(Some(value))`
-/// when the first slot holds an identical (or int-equal) key, `Some(None)` when it is empty
-/// (the key is absent), `None` otherwise (collision, deleted slot, other key kinds): take
-/// the general path.
+/// One slot and no comparison loop, so the interpreter's fast handlers that inline it keep
+/// their few registers (a probe loop made `GET_ITEM_DICT` spill on every hit).
 #[inline(always)]
-pub fn probe_first(_rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>> {
+#[expect(
+    clippy::option_option,
+    reason = "three outcomes: found, proven absent, undecided"
+)]
+fn first_entry(dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
     let hash = first_probe_hash(key)?;
     let slots = dict.slots.get();
     if slots == 0 {
@@ -1370,22 +1387,30 @@ pub fn probe_first(_rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>
     if index == DUMMY {
         return None;
     }
-    let entry = dict.entry_unhashed(index);
-    first_probe_match(entry.key, key).then_some(Some(entry.value))
+    let stored = dict.entry_unhashed(index).key;
+    if first_probe_match(stored, key) {
+        return Some(Some(index));
+    }
+    // An equal string that is another object (a key built at run time): its cached hash
+    // first, then a short inline compare.
+    let equal = Gc::<Str>::exact(stored).is_some_and(|stored| {
+        string::cached_hash(stored) == Some(hash)
+            && Gc::<Str>::exact(key)
+                .is_some_and(|key| string::eq_short(stored, key) == Some(true))
+    });
+    equal.then_some(Some(index))
 }
 
-/// The entry index of `key` when the first slot of its probe sequence holds it (see
-/// [`probe_first`]); `None` otherwise.
+/// `dict[key]` decided by the first slot of the probe sequence alone, for interpreter leaf
+/// paths (no call, no allocation, no panic branch).
+///
+/// `key` must be an immediate int or an exact `str` with a cached hash. `Some(Some(value))`
+/// when the first slot holds the key ([`first_entry`]), `Some(None)` when it is empty (the
+/// key is absent), `None` otherwise (collision, deleted slot, other key kinds): take the
+/// general path ([`lookup_fast`]).
 #[inline(always)]
-fn first_entry(dict: Gc<Dict>, key: Value) -> Option<usize> {
-    let hash = first_probe_hash(key)?;
-    let slots = dict.slots.get();
-    if slots == 0 {
-        return None;
-    }
-    let index = dict.bucket(hash as usize & (slots - 1));
-    (index != EMPTY && index != DUMMY && first_probe_match(dict.entry_unhashed(index).key, key))
-        .then_some(index)
+pub fn probe_first(_rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>> {
+    Some(first_entry(dict, key)?.map(|index| entry_value(dict, index)))
 }
 
 /// Returns the mode, slot count and value when the compiled probe can find `key` by identity.
@@ -1427,15 +1452,14 @@ pub fn identity_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, V
     }
 }
 
-/// `dict[key] = value` for a key already present in the first slot of its probe sequence
-/// (see [`probe_first`]), behind the barrier; `false`, with nothing changed, otherwise (no
-/// insertion, no resize).
+/// `dict[key] = value` for a key already present that [`probe_first`] finds, behind the
+/// barrier; `false`, with nothing changed, otherwise (no insertion, no resize).
 #[inline(always)]
 pub fn store_first(rt: &Rt, dict: Gc<Dict>, key: Value, value: Value) -> bool {
     if dict.mode.get() & MODE_WATCHED != 0 {
         return false;
     }
-    let Some(index) = first_entry(dict, key) else {
+    let Some(Some(index)) = first_entry(dict, key) else {
         return false;
     };
     set_entry_value(rt, dict, index, value);
@@ -1459,7 +1483,7 @@ pub unsafe fn store_first_unwatched(dict: Gc<Dict>, key: Value, value: Value) ->
         // The keys version change must reach the JIT, which needs the runtime.
         return false;
     }
-    let Some(index) = first_entry(dict, key) else {
+    let Some(Some(index)) = first_entry(dict, key) else {
         return false;
     };
     let words = dict.entry_words();
@@ -1524,8 +1548,9 @@ pub fn replace_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> bo
     true
 }
 
-/// `del dict[key]` for a key that hashes and compares without Python (the baseline tier's
-/// `DEL_ITEM` template): `Some(true)` once removed, `Some(false)` when absent, `None` when a
+/// `del dict[key]` for a key that hashes and compares without Python.
+///
+/// The baseline tier's `DEL_ITEM` template. `Some(true)` once removed, `Some(false)` when absent, `None` when a
 /// probed key needs the general equality (nothing changed).
 pub fn remove_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> Option<bool> {
     let hash = fast_key_hash(rt, key)?;
@@ -1843,6 +1868,7 @@ enum IterEntry {
     KeysChanged,
 }
 
+#[inline]
 fn iter_entry(
     dict: Gc<Dict>,
     ty: BuiltinType,
@@ -1996,6 +2022,57 @@ pub fn iter_next(rt: &mut Rt, it: Gc<DictIter>) -> PyResult<Option<Value>> {
     iter_value(rt, ty, entry).map(Some)
 }
 
+/// One forward step of the dict iterator `it` when it iterates `kind`, for leaf paths.
+///
+/// No call, no allocation, no panic branch: `Some(Some(entry))` for the next entry,
+/// `Some(None)` once exhausted (as [`iter_next`] leaves it), `None` when the step would raise
+/// or `it` is another kind of iterator (nothing changed: the general step decides).
+#[inline(always)]
+#[expect(
+    clippy::option_option,
+    reason = "three outcomes: an entry, exhausted, undecided"
+)]
+fn step_leaf(it: Gc<DictIter>, kind: BuiltinType) -> Option<Option<Entry>> {
+    let Some(dict) = storage(it.dict.get()) else {
+        return Some(None);
+    };
+    if it.failed.get() || len(dict) != it.size.get() || it.ty().builtin.get() != Some(kind) {
+        return None;
+    }
+    let mut cursor = it.cursor.get();
+    let mut remaining = it.remaining.get();
+    let entry = match iter_entry(dict, kind, &mut cursor, &mut remaining) {
+        IterEntry::Item(entry) => Some(entry),
+        IterEntry::End => None,
+        IterEntry::KeysChanged => return None,
+    };
+    it.cursor.set(cursor);
+    it.remaining.set(remaining);
+    if entry.is_none() {
+        it.dict.set_immediate(Value::NONE);
+    }
+    Some(entry)
+}
+
+/// [`iter_next`] of a forward key or value iterator for interpreter leaf paths.
+///
+/// No call, no allocation: `Some(Some(item))`, `Some(None)` once exhausted, `None` when the general
+/// step must decide (another iterator kind, or the step raises; nothing changed then).
+#[inline(always)]
+pub fn next_leaf(it: Gc<DictIter>) -> Option<Option<Value>> {
+    if let Some(entry) = step_leaf(it, BuiltinType::DictKeyIterator) {
+        return Some(entry.map(|entry| entry.key));
+    }
+    Some(step_leaf(it, BuiltinType::DictValueIterator)?.map(|entry| entry.value))
+}
+
+/// The next `(key, value)` of a forward item iterator for interpreter leaf paths, as
+/// [`next_leaf`] answers (the row the `UNPACK` of a `for k, v in d.items()` loop takes).
+#[inline(always)]
+pub fn next_item_leaf(it: Gc<DictIter>) -> Option<Option<(Value, Value)>> {
+    Some(step_leaf(it, BuiltinType::DictItemIterator)?.map(|entry| (entry.key, entry.value)))
+}
+
 /// What the next step of the dict iterator `it` finds, without taking it: `Some(true)` when
 /// it is exhausted, `Some(false)` an entry, `None` when the step raises.
 pub fn entry_ahead(it: Gc<DictIter>) -> Option<bool> {
@@ -2015,8 +2092,9 @@ pub fn entry_ahead(it: Gc<DictIter>) -> Option<bool> {
     }
 }
 
-/// One step of the dict iterator `it` for compiled code that loads the entry itself: the
-/// address of the next entry's key word (its value word follows), null once exhausted (as
+/// One step of the dict iterator `it` for compiled code that loads the entry itself.
+///
+/// Returns the address of the next entry's key word (its value word follows), null once exhausted (as
 /// [`iter_next`] leaves it), or `None` when the step raises (the dict changed size or keys,
 /// or the iterator failed before); nothing moved then, so the interpreter's step raises.
 ///

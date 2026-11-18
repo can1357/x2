@@ -262,7 +262,7 @@ fn backslash(cp: u32) -> Replacement {
 /// `_PyUnicode_GetNameCAPI` (the module then shows in `sys.modules`).
 ///
 /// Before the import system is installed (bootstrap), the built-in database serves alone.
-pub(crate) fn name_capi(rt: &mut Rt) -> PyResult<()> {
+pub fn name_capi(rt: &mut Rt) -> PyResult<()> {
     if !rt.has_import_hook() || rt.import_module("unicodedata").is_ok() {
         return Ok(());
     }
@@ -402,7 +402,13 @@ fn dispatch(
     fallback: Fallback,
 ) -> PyResult<Encoded> {
     let encoding_text = Gc::<Str>::downcast(encoding_value);
-    let encoding_name = parameter(rt, encoding_value, encoding_text.as_ref(), "utf-8", "encoding")?;
+    let encoding_name = parameter(
+        rt,
+        encoding_value,
+        encoding_text.as_ref(),
+        "utf-8",
+        "encoding",
+    )?;
     let errors_text = Gc::<Str>::downcast(errors_value);
     let error_name = parameter(rt, errors_value, errors_text.as_ref(), "strict", "errors")?;
     let Some(encoding) = encoding(&encoding_name) else {
@@ -494,6 +500,25 @@ fn encode_data(
     if matches!(encoding, Encoding::Utf8Sig) && super::is_ascii(text) {
         append(rt, &mut output, text.narrow().expect("ASCII width"))?;
         return Ok(output);
+    }
+    // Text every code point of which encodes needs no error handling: no dispatch per point.
+    match encoding {
+        Encoding::Utf8 | Encoding::Utf8Sig => match super::utf8_into(text, &mut output) {
+            Some(Ok(())) => return Ok(output),
+            Some(Err(_)) => return Err(rt.raise(Exc::MemoryError, ErrArg::Empty)),
+            None => {}
+        },
+        Encoding::Ascii if super::is_ascii(text) => {
+            append(rt, &mut output, text.narrow().expect("ASCII width"))?;
+            return Ok(output);
+        }
+        Encoding::Latin1 => {
+            if let Some(units) = text.narrow() {
+                append(rt, &mut output, units)?;
+                return Ok(output);
+            }
+        }
+        _ => {}
     }
     let family = family(encoding);
     let mut position = 0;

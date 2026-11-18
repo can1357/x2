@@ -1,5 +1,5 @@
-//! Operator and protocol operations: each one is a shared cross-type entry point, so the
-//! type owners make them pass by implementing their per-type entry points.
+// Operator and protocol operations: each one is a shared cross-type entry point, so the
+// type owners make them pass by implementing their per-type entry points.
 
 use abi::Value;
 use objects::compare::rich_compare;

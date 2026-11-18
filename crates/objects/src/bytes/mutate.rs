@@ -459,28 +459,25 @@ fn extend_buffer(
         black_box(items);
         return result;
     }
-    let pin = match crate::buffer::get(rt, items, super::BufferFlags::SIMPLE)
+    let Ok(pin) = crate::buffer::get(rt, items, super::BufferFlags::SIMPLE)
         .map(crate::buffer::BufferView::detach)
-    {
-        Ok(pin) => pin,
-        Err(_) => {
-            rt.clear_exception();
-            return Err(if insert_at.is_some() {
-                rt.raise(
-                    Exc::TypeError,
-                    format_args!("can't set bytearray slice from {}", rt.type_name(items)),
-                )
-            } else {
-                rt.raise(
-                    Exc::TypeError,
-                    format_args!(
-                        "can't concat {} to {}",
-                        rt.type_name(items),
-                        rt.type_name(obj.value(rt))
-                    ),
-                )
-            });
-        }
+    else {
+        rt.clear_exception();
+        return Err(if insert_at.is_some() {
+            rt.raise(
+                Exc::TypeError,
+                format_args!("can't set bytearray slice from {}", rt.type_name(items)),
+            )
+        } else {
+            rt.raise(
+                Exc::TypeError,
+                format_args!(
+                    "can't concat {} to {}",
+                    rt.type_name(items),
+                    rt.type_name(obj.value(rt))
+                ),
+            )
+        });
     };
     let pos = insert_at.unwrap_or(usize::MAX).min(obj.len.get());
     let span = pin.as_raw().expect("SIMPLE requires a contiguous buffer");
@@ -506,10 +503,8 @@ fn repeat_array(rt: &mut Rt, obj: Gc<ByteArray>, count: usize) -> PyResult<()> {
         if len == 0 {
             obj.discard(rt);
         } else {
-            for i in 1..count {
-                // SAFETY: destination chunks do not overlap the initialized first chunk.
-                unsafe { ptr::copy_nonoverlapping(obj.data.get(), obj.data.get().add(i * n), n) };
-            }
+            // SAFETY: the reserved window holds `len` bytes, its first `n` initialised.
+            unsafe { super::fill_repeated(obj.data.get(), len, n) };
             obj.set_len(len);
         }
     }

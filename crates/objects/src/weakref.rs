@@ -18,7 +18,8 @@
 //!    never run;
 //! 2. for every unreachable referent, each surviving reference has its target set to `None`
 //!    and its callback moved out of the reference (so `__callback__` reads `None`) into the
-//!    callback queue, in table order;
+//!    callback queue, referents in the order their entries were made (registration order,
+//!    never address order: a run's callbacks run in the same order every time);
 //! 3. if anything was queued, `Thread::POLL_WEAKREF` is raised.
 //!
 //! Queued references and their callbacks are roots until [`Rt::service_weakref_callbacks`]
@@ -316,6 +317,8 @@ struct Referent {
     others: Vec<Gc<WeakRef>>,
     /// In [`WeakTable::young`]: a reference was registered since the last collection.
     young: bool,
+    /// When the entry was made: its place in [`WeakTable::order`].
+    seq: u64,
 }
 
 impl Referent {
@@ -373,6 +376,13 @@ pub(crate) struct WeakTable {
     /// Referents that gained a reference since the last collection: the only entries in which
     /// a minor collection can find anything dead (module docs).
     young: Vec<NonNull<GcHeader>>,
+    /// Every entry by its `seq`, in the order the entries were made, plus entries a minor
+    /// sweep dropped since the last major (a stale `seq` or no entry): a major sweep visits
+    /// the table in this order, so callbacks queue in registration order whatever the
+    /// addresses.
+    order: Vec<(NonNull<GcHeader>, u64)>,
+    /// The `seq` of the next entry.
+    next_seq: u64,
     hook: Option<WeakrefCallbackHook>,
     servicing: bool,
     probes: Cell<u64>,
@@ -389,6 +399,8 @@ impl WeakTable {
             with_callback: 0,
             queue: VecDeque::new(),
             young: Vec::new(),
+            order: Vec::new(),
+            next_seq: 0,
             hook: None,
             servicing: false,
             probes: Cell::new(0),
@@ -418,7 +430,16 @@ impl WeakTable {
         kind: WeakKind,
         has_callback: bool,
     ) {
-        let entry = self.referents.entry(referent).or_default();
+        let (order, next_seq) = (&mut self.order, &mut self.next_seq);
+        let entry = self.referents.entry(referent).or_insert_with(|| {
+            let seq = *next_seq;
+            *next_seq += 1;
+            order.push((referent, seq));
+            Referent {
+                seq,
+                ..Referent::default()
+            }
+        });
         if !entry.young {
             entry.young = true;
             self.young.push(referent);
@@ -464,12 +485,33 @@ impl WeakTable {
                 }
             }
         } else {
-            self.referents.retain(|&referent, entry| {
+            let referents = &mut self.referents;
+            self.order.retain(|&(referent, seq)| {
+                let Some(entry) = referents.get_mut(&referent) else {
+                    return false;
+                };
+                if entry.seq != seq {
+                    return false;
+                }
                 entry.young = false;
-                sweep.settle(referent, entry)
+                let keep = sweep.settle(referent, entry);
+                if !keep {
+                    referents.remove(&referent);
+                }
+                keep
             });
         }
         self.swept += sweep.visited;
+        // Entries minor sweeps dropped stay in `order` until a major; keep it within twice
+        // the table.
+        if self.order.len() > 2 * self.referents.len() + 64 {
+            let referents = &self.referents;
+            self.order.retain(|(referent, seq)| {
+                referents
+                    .get(referent)
+                    .is_some_and(|entry| entry.seq == *seq)
+            });
+        }
         // Every survivor of a collection is old, so no entry is young any more; the list
         // keeps its allocation.
         young.clear();

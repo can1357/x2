@@ -2,7 +2,7 @@
 //! with `__instancecheck__`/`__subclasscheck__` overrides on metaclasses and the abstract
 //! protocol (`__class__`, `__bases__`) for class-like objects that are not types.
 
-use abi::Value;
+use abi::{Kind, Value};
 
 use crate::attribute;
 use crate::call::call;
@@ -14,8 +14,9 @@ use crate::number::truthy;
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::slots;
+use crate::string::Str;
 use crate::tuple::{self, Tuple};
-use crate::typeobj::Type;
+use crate::typeobj::{Type, TypeFlags};
 
 /// `isinstance(instance, cls)`; `cls` may be a class, a class-like object or a tuple of
 /// them (nested).
@@ -42,6 +43,59 @@ pub fn isinstance(rt: &mut Rt, instance: Value, cls: Value) -> PyResult<bool> {
         return truthy(rt, result);
     }
     object_isinstance(rt, instance, cls)
+}
+
+/// [`isinstance`] answered without Python, an allocation or a lookup, `None` when only the
+/// general protocol can tell.
+///
+/// `cls` is a class or a flat exact tuple of classes whose metaclass is exactly `type` (so no
+/// `__instancecheck__` override applies). A subtype check that succeeds answers, as CPython's
+/// `PyObject_TypeCheck` does before anything else; a failed one answers only when the
+/// instance's `__class__` is its type: a builtin with a dedicated value tag, or a type that
+/// neither overrides `__getattribute__` nor finds another `__class__` than `object`'s
+/// (otherwise `__class__` may name a different class).
+pub fn isinstance_quick(rt: &Rt, instance: Value, cls: Value) -> Option<bool> {
+    let ty = rt.type_of(instance);
+    // CPython's `PyObject_IsInstance` answers `type(inst) is cls` before anything else.
+    if Gc::<Type>::downcast(cls) == Some(ty) {
+        return Some(true);
+    }
+    let tagged = instance.kind() != Kind::Obj || plain_class_attribute(rt, ty);
+    let metatype = rt.ty(BuiltinType::Type);
+    let class_of = |candidate: Value| {
+        Gc::<Type>::downcast(candidate).filter(|_| rt.type_of(candidate) == metatype)
+    };
+    if let Some(class) = class_of(cls) {
+        let found = mro::is_subtype(ty, class);
+        return (found || tagged).then_some(found);
+    }
+    // Like CPython's `object_recursive_isinstance`, the first matching entry answers; an
+    // entry before it that is not a plain class, or whose failed check needs `__class__`,
+    // sends the whole check to the protocol.
+    let classes = Gc::<Tuple>::exact(cls)?;
+    for index in 0..tuple::len(classes) {
+        if mro::is_subtype(ty, class_of(tuple::item(classes, index))?) {
+            return Some(true);
+        }
+        if !tagged {
+            return None;
+        }
+    }
+    Some(false)
+}
+
+/// Whether `instance.__class__` is `ty` for every instance of `ty`: no `__getattribute__`
+/// override, and the `__class__` an MRO lookup finds is `object`'s (a data descriptor, so no
+/// instance dict can shadow it). Method-cache lookups only.
+fn plain_class_attribute(rt: &Rt, ty: Gc<Type>) -> bool {
+    if ty.has_flags(TypeFlags::CUSTOM_GETATTRIBUTE) {
+        return false;
+    }
+    let Some(name) = Gc::<Str>::downcast(rt.name(Name::Class)) else {
+        return false;
+    };
+    let object = rt.ty(BuiltinType::Object);
+    mro::lookup_cached(rt, ty, name) == mro::lookup_cached(rt, object, name)
 }
 
 /// `issubclass(derived, cls)`; `cls` may be a class, a class-like object or a tuple of them

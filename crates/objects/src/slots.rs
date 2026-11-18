@@ -148,7 +148,9 @@ pub fn type_modified(rt: &mut Rt, ty: Gc<Type>, change: Change) -> PyResult<()> 
 }
 
 /// A fresh version tag for `ty`, or 0 (uncacheable) where CPython's `type_mro_modified`
-/// clears the tag: the metaclass overrides `mro()`, or a class in the MRO or the bases is
+/// clears the tag.
+///
+/// That is when the metaclass overrides `mro()`, or a class in the MRO or the bases is
 /// uncacheable. A class that appears only in a custom MRO does not list `ty` among its
 /// subclasses, so its changes never reach `ty`'s version (gh-127773); being uncacheable
 /// carries over to every subclass.

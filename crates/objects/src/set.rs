@@ -1,6 +1,7 @@
 //! Open-addressed mutable sets and immutable, hash-cached frozensets.
 
 use core::cell::Cell;
+use core::mem::MaybeUninit;
 use core::ptr::{NonNull, null_mut};
 
 use abi::{GcHeader, ObjKind, Value};
@@ -113,12 +114,14 @@ enum SetRef {
 }
 
 impl SetRef {
+    #[inline]
     fn downcast(value: Value) -> Option<Self> {
         Gc::<Set>::downcast(value)
             .map(Self::Mutable)
             .or_else(|| Gc::<FrozenSet>::downcast(value).map(Self::Frozen))
     }
 
+    #[inline]
     fn table(&self) -> &Table {
         match self {
             Self::Mutable(s) => &s.table,
@@ -342,33 +345,43 @@ pub const CAP_FACTOR: usize = 3;
 /// churn (backtracking search) otherwise leaves dummies that every miss walks past until
 /// the next resize; with this, lookups stay near one probe. Allocates nothing and runs no
 /// Python (hashes are stored).
+#[inline]
 fn compact(rt: &Rt, set: SetRef) {
     let table = set.table();
     let cap = table.cap.get();
-    if cap > COMPACT_MAX || (table.filled.get() - table.used.get()) * 8 <= cap {
-        return;
+    if cap <= COMPACT_MAX && (table.filled.get() - table.used.get()) * COMPACT_FACTOR > cap {
+        rebuild_in_place(rt, set);
     }
+}
+
+/// [`compact`]'s rebuild of a table of at most [`COMPACT_MAX`] buckets.
+#[inline(never)]
+fn rebuild_in_place(rt: &Rt, set: SetRef) {
+    let table = set.table();
+    let cap = table.cap.get();
     let empty = Entry {
         hash: 0,
         key: Value::UNBOUND,
     };
-    let mut live = [empty; COMPACT_MAX];
+    // Only the first `count` are written and read (no 1 KiB of zeroes per rebuild).
+    let mut live = [const { MaybeUninit::<Entry>::uninit() }; COMPACT_MAX];
     let mut count = 0;
     let mut has_heap_keys = false;
     let entries = table.entries.get();
     for index in 0..cap {
         let entry = table.entry(index);
         if !entry.key.is_unbound() && !entry.key.is_missing() {
-            live[count] = entry;
+            live[count].write(entry);
             count += 1;
             has_heap_keys |= entry.key.is_heap();
         }
         // SAFETY: `index < cap`; the live entries are kept in `live` (a stack root).
         unsafe { entries.add(index).write(empty) };
     }
-    for &entry in &live[..count] {
-        // SAFETY: the table now has `cap` empty buckets for at most `cap - 1` entries.
-        unsafe { place(entries, cap, entry) };
+    for slot in &live[..count] {
+        // SAFETY: the first `count` slots were written above; the table now has `cap` empty
+        // buckets for at most `cap - 1` entries.
+        unsafe { place(entries, cap, slot.assume_init()) };
     }
     table.filled.set(count);
     if has_heap_keys {
@@ -392,8 +405,9 @@ fn add_hash(rt: &mut Rt, set: SetRef, key: Value, hash: i64) -> PyResult<()> {
 }
 
 /// [`locate`] for an immediate number or exact string: `None` when a probed element with an
-/// equal hash needs the general equality (which could run Python).
-#[inline]
+/// equal hash needs the general equality (which could run Python). Always inlined: the
+/// interpreter's `set.add` and the JIT's set helpers spend most of their time in it.
+#[inline(always)]
 fn locate_fast(_rt: &Rt, set: SetRef, key: Value, hash: i64) -> Option<Location> {
     let table = set.table();
     if table.cap.get() == 0 {
@@ -910,8 +924,9 @@ pub fn lookup_fast(rt: &Rt, container: Value, key: Value) -> Option<bool> {
     contains_fast(rt, set, key)
 }
 
-/// [`lookup_fast`] for a `container` whose exact `set` or `frozenset` type the caller already
-/// checked (a trace's type guard): `None` for another key type or a candidate with an equal
+/// [`lookup_fast`] for a `container` whose exact `set` or `frozenset` type the caller checked.
+///
+/// The check is a trace's type guard. `None` for another key type or a candidate with an equal
 /// hash that needs the general protocol.
 #[inline]
 pub fn contains_known(rt: &Rt, container: Value, key: Value) -> Option<bool> {
@@ -929,8 +944,9 @@ pub fn contains_known_int(container: Value, key: Value) -> Option<bool> {
     contains_int(SetRef::downcast(container)?.table(), key)
 }
 
-/// `key in container` for an immediate int or bool `key` when the first slot of its probe
-/// sequence decides it (an identical key, an empty slot, or an empty table); `None` for
+/// `key in container` for an immediate int or bool `key` when its first probe decides it.
+///
+/// That is an identical key, an empty slot, or an empty table; `None` for
 /// anything else (a collision, another container): ask [`contains_known_int`]. No call.
 #[inline(always)]
 pub fn contains_int_first(container: Value, key: Value) -> Option<bool> {
@@ -1000,8 +1016,9 @@ fn contains_int_probe(table: &Table, key: Value, hash: i64) -> Option<bool> {
     }
 }
 
-/// `set.add(key)` with one probe when no Python hashes or compares `key` (an immediate number
-/// or exact str): `None` when it would (nothing added), else the insertion's outcome (growing
+/// `set.add(key)` with one probe when no Python hashes or compares `key`.
+///
+/// That is an immediate number or exact str. `None` when it would (nothing added), else the insertion's outcome (growing
 /// the table may raise `MemoryError`).
 #[inline]
 pub fn add_fast(rt: &mut Rt, set: Gc<Set>, key: Value) -> Option<PyResult<()>> {

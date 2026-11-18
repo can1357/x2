@@ -36,7 +36,10 @@ pub(crate) fn ascii_codec_call(args: &[Value], names: Value) -> bool {
         let Some(name) = units(name) else {
             return false;
         };
-        if !matches!(crate::string::narrow_units(&name), Some(b"utf-8" | b"ascii" | b"latin-1")) {
+        if !matches!(
+            crate::string::narrow_units(&name),
+            Some(b"utf-8" | b"ascii" | b"latin-1")
+        ) {
             return false;
         }
     }

@@ -172,7 +172,8 @@ pub(super) static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("zfill", NativeFn::OneArg(zfill)),
     MethodDef::method("expandtabs", NativeFn::Keywords(expandtabs)),
-    MethodDef::method("encode", NativeFn::Keywords(codecs::encode_method)).with_trace(codecs::trace_encode),
+    MethodDef::method("encode", NativeFn::Keywords(codecs::encode_method))
+        .with_trace(codecs::trace_encode),
     MethodDef::method("translate", NativeFn::OneArg(translate)),
     MethodDef::static_method(
         "maketrans",

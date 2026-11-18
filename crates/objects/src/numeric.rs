@@ -480,7 +480,11 @@ fn power_integer(rt: &mut Rt, base: &Integer, exponent: &Integer) -> PyResult<Va
         }
         let half = pow(base, exponent >> 1);
         let square = &half * &half;
-        if exponent & 1 == 0 { square } else { square * base }
+        if exponent & 1 == 0 {
+            square
+        } else {
+            square * base
+        }
     }
     int::from_big(rt, pow(base, power as u64))
 }
@@ -564,9 +568,7 @@ fn short_floor_quotient(a: &Integer, b: &Integer) -> Option<i128> {
 fn floor_mod(a: &Integer, b: &Integer) -> Integer {
     let (a_magnitude, b_magnitude) = (a.magnitude(), b.magnitude());
     let r = int::magnitude::near_radix_mod(a_magnitude, b_magnitude)
-        .or_else(|| {
-            int::magnitude::short_quotient_divrem(a_magnitude, b_magnitude).map(|(_, r)| r)
-        })
+        .or_else(|| int::magnitude::short_quotient_divrem(a_magnitude, b_magnitude).map(|(_, r)| r))
         .unwrap_or_else(|| a_magnitude % b_magnitude);
     signed_remainder(a, b, r)
 }

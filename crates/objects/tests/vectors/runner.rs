@@ -110,9 +110,13 @@ impl Options {
     }
 }
 
-/// The directory `cargo x vectors` writes.
+/// The directory `cargo x vectors` writes, under the package directory Cargo names when the
+/// test runs: it does not recompile the test for a target directory copied from another
+/// checkout, whose compiled-in path names that checkout.
 fn vectors_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/vectors/out")
+    env::var_os("CARGO_MANIFEST_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from)
+        .join("../../corpus/vectors/out")
 }
 
 /// The vector files to run, or the instruction to generate them.

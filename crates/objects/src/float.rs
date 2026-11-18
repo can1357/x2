@@ -14,7 +14,7 @@ use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::string::{self, Str};
 use crate::typeobj::{InstanceLayout, MethodDef, NativeFn, Type, TypeFlags};
-use crate::{bytes, complex, format as formatting, int, numeric, tuple};
+use crate::{bytes, complex, format as formatting, halfpow, int, numeric, tuple};
 
 /// Installs the one-field float subclass layout and float methods.
 pub fn init(rt: &mut Rt) -> PyResult<()> {
@@ -296,6 +296,20 @@ fn divmod(a: f64, b: f64) -> (f64, f64) {
     (floor, remainder)
 }
 
+/// `a ** b` for a positive finite `a` and a finite `b`, before `float.__pow__`'s range
+/// check: correctly rounded for a half-integer `b` and a base in its range (ADR 0160,
+/// [`halfpow`]), else the C library's `pow`.
+#[inline]
+pub fn positive_power(a: f64, b: f64) -> f64 {
+    if let Some(n) = halfpow::twice(b) {
+        let (low, high) = halfpow::base_range(n);
+        if a >= low && a <= high {
+            return halfpow::half_power(a, n);
+        }
+    }
+    a.powf(b)
+}
+
 fn power(rt: &mut Rt, a: f64, b: f64) -> PyResult<Value> {
     if b == 0.0 || a == 1.0 {
         return Ok(Value::from_f64(1.0));
@@ -339,7 +353,7 @@ fn power(rt: &mut Rt, a: f64, b: f64) -> PyResult<Value> {
     if a < 0.0 && b.fract() != 0.0 {
         return complex::binary(rt, BinOp::Pow, (a, 0.0), (b, 0.0));
     }
-    let result = a.abs().powf(b);
+    let result = positive_power(a.abs(), b);
     if result.is_infinite() {
         // `strerror(ERANGE)` of the C library, which CPython's message comes from.
         let message = string::from_str(

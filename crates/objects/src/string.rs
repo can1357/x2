@@ -22,8 +22,8 @@ mod methods;
 mod search;
 mod split;
 
-pub use codecs::{encode, encode_builtin};
 pub(crate) use codecs::name_capi;
+pub use codecs::{encode, encode_builtin};
 pub use search::count_range;
 pub use split::{join_parts, split_word_count};
 
@@ -82,7 +82,7 @@ impl Str {
     pub const PREFIX_FLAG: u32 = 64;
 
     /// Whether code units can be indexed directly starting at [`Self::DATA_OFFSET`].
-    pub fn has_inline_units(&self) -> bool {
+    pub const fn has_inline_units(&self) -> bool {
         self.state.get() & Self::PREFIX_FLAG == 0
     }
 
@@ -237,7 +237,9 @@ pub fn is_ascii(text: Gc<Str>) -> bool {
 /// The text of an ASCII string without NUL, borrowed: how codec and error-handler names are
 /// matched without copying them. `None` for any other string, which takes the general path.
 pub(crate) fn ascii_name(text: &Gc<Str>) -> Option<&str> {
-    let units = text.narrow().filter(|units| is_ascii(*text) && !units.contains(&0))?;
+    let units = text
+        .narrow()
+        .filter(|units| is_ascii(*text) && !units.contains(&0))?;
     core::str::from_utf8(units).ok()
 }
 
@@ -456,6 +458,21 @@ pub fn from_ascii_fn(rt: &mut Rt, length: usize, fill: impl FnOnce(&mut [u8])) -
     }
 }
 
+/// Length of the ASCII prefix of `bytes`, eight bytes at a time.
+fn ascii_prefix(bytes: &[u8]) -> usize {
+    let (words, _) = bytes.as_chunks::<8>();
+    let whole = words
+        .iter()
+        .position(|word| u64::from_ne_bytes(*word) & 0x8080_8080_8080_8080 != 0)
+        .unwrap_or(words.len())
+        * 8;
+    whole
+        + bytes[whole..]
+            .iter()
+            .position(|&byte| byte >= 0x80)
+            .unwrap_or(bytes.len() - whole)
+}
+
 /// Construct an exact string from UTF-8, using the narrowest canonical storage.
 pub fn from_str(rt: &mut Rt, input: &str) -> PyResult<Value> {
     if input.is_empty() {
@@ -469,25 +486,82 @@ pub fn from_str(rt: &mut Rt, input: &str) -> PyResult<Value> {
         );
     }
     let ascii = input.is_ascii();
+    let bytes = input.as_bytes();
     let (length, maximum) = if ascii {
         (input.len(), 127)
     } else {
-        input.chars().fold((0_usize, 0_u32), |(n, max), cp| {
-            (n + 1, max.max(u32::from(cp)))
-        })
+        // Valid UTF-8: the characters are the bytes that do not continue one, and the lead
+        // bytes give the width class (C4 starts U+0100, F0 starts U+10000) without decoding.
+        let length = bytes.iter().filter(|&&byte| byte & 0xC0 != 0x80).count();
+        let top = bytes.iter().fold(0, |top: u8, &byte| top.max(byte));
+        let maximum = if top >= 0xF0 {
+            0x10_FFFF
+        } else if top >= 0xC4 {
+            0xFFFF
+        } else {
+            0xFF
+        };
+        (length, maximum)
     };
-    if length == 1 && maximum < 256 {
-        return from_known(rt, &[maximum], maximum);
-    }
-    let text = unfilled_allocation(rt, length, maximum)?;
-    if ascii {
-        // SAFETY: new width-1 allocation with exactly input.len() initialized bytes.
-        unsafe { ptr::copy_nonoverlapping(input.as_ptr(), text.payload().cast_mut(), input.len()) };
-    } else {
-        for (index, cp) in input.chars().enumerate() {
-            write_point(text, index, u32::from(cp));
+    if length == 1 {
+        let cp = u32::from(input.chars().next().expect("one character"));
+        if cp < 256 {
+            return from_known(rt, &[cp], cp);
         }
     }
+    let text = unfilled_allocation(rt, length, maximum)?;
+    let data = text.payload().cast_mut();
+    // SAFETY: the fresh unpublished payload holds `length` units of the width chosen for
+    // `maximum`, which bounds every character of `input`.
+    unsafe {
+        if ascii {
+            ptr::copy_nonoverlapping(input.as_ptr(), data, input.len());
+        } else {
+            match text.width() {
+                1 => {
+                    // Every character is below U+0100: runs of ASCII copied whole, each
+                    // other one C2/C3 and one more byte.
+                    let mut index = 0;
+                    let mut rest = bytes;
+                    while !rest.is_empty() {
+                        let run = ascii_prefix(rest);
+                        ptr::copy_nonoverlapping(rest.as_ptr(), data.add(index), run);
+                        index += run;
+                        let [lead, next, ..] = rest[run..] else {
+                            break;
+                        };
+                        data.add(index).write(((lead & 0x03) << 6) | (next & 0x3F));
+                        index += 1;
+                        rest = &rest[run + 2..];
+                    }
+                }
+                2 => {
+                    for (index, ch) in input.chars().enumerate() {
+                        data.cast::<u16>().add(index).write(u32::from(ch) as u16);
+                    }
+                }
+                _ => {
+                    for (index, ch) in input.chars().enumerate() {
+                        data.cast::<u32>().add(index).write(u32::from(ch));
+                    }
+                }
+            }
+        }
+    }
+    Ok(text.value(rt))
+}
+
+/// Construct an exact string from Latin-1 code units (each byte is its code point).
+pub fn from_latin1(rt: &mut Rt, units: &[u8]) -> PyResult<Value> {
+    match units {
+        [] => return from_known(rt, &[], 0),
+        &[unit] => return from_known(rt, &[u32::from(unit)], u32::from(unit)),
+        _ => {}
+    }
+    let maximum = if units.is_ascii() { 127 } else { 255 };
+    let text = unfilled_allocation(rt, units.len(), maximum)?;
+    // SAFETY: new width-1 allocation with exactly `units.len()` payload bytes.
+    unsafe { ptr::copy_nonoverlapping(units.as_ptr(), text.payload().cast_mut(), units.len()) };
     Ok(text.value(rt))
 }
 
@@ -647,9 +721,10 @@ fn narrow_with(
         slice::from_raw_parts_mut(text.payload().cast_mut().cast::<MaybeUninit<u8>>(), length)
     };
     fill(units);
-    debug_assert!(
+    debug_assert_eq!(
         // SAFETY: `fill` wrote every unit.
-        unsafe { slice::from_raw_parts(text.payload(), length) }.is_ascii() == (maximum < 128)
+        unsafe { slice::from_raw_parts(text.payload(), length) }.is_ascii(),
+        maximum < 128
     );
     Ok(text.value(rt))
 }
@@ -820,6 +895,81 @@ const fn sipround(v: &mut [u64; 4]) {
     v[1] = v[1].rotate_left(17);
     v[1] ^= v[2];
     v[2] = v[2].rotate_left(32);
+}
+
+/// Appends the UTF-8 encoding of `text` to `output`, sized exactly up front.
+///
+/// `None` when `text` holds a surrogate (the encoder's error handling decides then; nothing is written),
+/// `Some(Err)` when `output` cannot grow.
+pub fn utf8_into(
+    text: Gc<Str>,
+    output: &mut Vec<u8>,
+) -> Option<Result<(), std::collections::TryReserveError>> {
+    fn put(output: &mut Vec<u8>, cp: u32) {
+        let ch = char::from_u32(cp).expect("a surrogate-free code point");
+        output.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+    let length = len(text);
+    let utf8_len = |cp: u32| match cp {
+        0..0x80 => 1,
+        0x80..0x800 => 2,
+        0x800..0x1_0000 => 3,
+        _ => 4,
+    };
+    match text.width() {
+        1 => {
+            let units = text.narrow().expect("width-1 units");
+            let size = length + units.iter().filter(|&&unit| unit >= 0x80).count();
+            if let Err(error) = output.try_reserve(size) {
+                return Some(Err(error));
+            }
+            // Runs of ASCII copied whole, each other unit as two bytes.
+            let mut rest = if is_ascii(text) {
+                output.extend_from_slice(units);
+                &[]
+            } else {
+                units
+            };
+            while !rest.is_empty() {
+                let run = ascii_prefix(rest);
+                output.extend_from_slice(&rest[..run]);
+                let Some((&unit, tail)) = rest[run..].split_first() else {
+                    break;
+                };
+                output.extend_from_slice(&[0xC0 | (unit >> 6), 0x80 | (unit & 63)]);
+                rest = tail;
+            }
+        }
+        2 => {
+            // SAFETY: a width-2 string's payload holds `length` aligned, initialised units.
+            let units = unsafe { slice::from_raw_parts(text.payload().cast::<u16>(), length) };
+            if units.iter().any(|&unit| (0xD800..0xE000).contains(&unit)) {
+                return None;
+            }
+            let size = units.iter().map(|&unit| utf8_len(u32::from(unit))).sum();
+            if let Err(error) = output.try_reserve(size) {
+                return Some(Err(error));
+            }
+            for &unit in units {
+                put(output, u32::from(unit));
+            }
+        }
+        _ => {
+            // SAFETY: a width-4 string's payload holds `length` aligned, initialised units.
+            let units = unsafe { slice::from_raw_parts(text.payload().cast::<u32>(), length) };
+            if units.iter().any(|unit| (0xD800..0xE000).contains(unit)) {
+                return None;
+            }
+            let size = units.iter().map(|&unit| utf8_len(unit)).sum();
+            if let Err(error) = output.try_reserve(size) {
+                return Some(Err(error));
+            }
+            for &unit in units {
+                put(output, unit);
+            }
+        }
+    }
+    Some(Ok(()))
 }
 
 /// The code units of a width-1 (Latin-1) string; `None` for a wider one. The string is
@@ -1072,7 +1222,12 @@ pub fn contains(rt: &mut Rt, text: Gc<Str>, item: Value) -> PyResult<bool> {
             ),
         ));
     };
-    Ok(search::find_range(text, needle, 0, len(text), search::Direction::Forward).is_some())
+    Ok(contains_str(text, needle))
+}
+
+/// `needle in text` for two strings: no Python, no allocation.
+pub fn contains_str(text: Gc<Str>, needle: Gc<Str>) -> bool {
+    search::find_range(text, needle, 0, len(text), search::Direction::Forward).is_some()
 }
 
 /// Construct the appropriate ASCII or Unicode string iterator.
@@ -1232,10 +1387,9 @@ mod tests {
         let bytes = [0x81_u8, 0x02, 0xF3, 0x04, 0x65, 0xA6, 0x07];
         for length in 0..=bytes.len() {
             let tail = &bytes[..length];
-            let expected = tail
-                .iter()
-                .enumerate()
-                .fold(0_u64, |word, (index, &byte)| word | (u64::from(byte) << (index * 8)));
+            let expected = tail.iter().enumerate().fold(0_u64, |word, (index, &byte)| {
+                word | (u64::from(byte) << (index * 8))
+            });
             assert_eq!(tail_word(tail), expected, "length {length}");
         }
     }

@@ -137,15 +137,19 @@ fn release_view(rt: &mut Rt, this: Value) -> PyResult<()> {
     if view.released.get() {
         return Ok(());
     }
+    let python = !view.export.python.is_empty();
     let shared = view
         .export
         .lease
         .borrow()
         .as_ref()
         .is_some_and(|lease| Rc::strong_count(lease) > 1);
-    if shared || view.exports.active() != 0 {
+    if view.exports.active() != 0 || (shared && python) {
         // A tracing runtime may still own an unreachable slice/export temporary. Reclaim
-        // those before explicit release; reachable child views keep their independent pin.
+        // those before explicit release, which fails while views of this one remain, and
+        // before a Python exporter's `__release_buffer__` would run in CPython. A native
+        // exporter's pins held by dead slices need no collection here: its resize checks
+        // collect before refusing (`ExportCounter::held`).
         rt.collect();
     }
     let count = view.exports.active();
@@ -159,7 +163,6 @@ fn release_view(rt: &mut Rt, this: Value) -> PyResult<()> {
         ));
     }
     view.released.set(true);
-    let python = !view.export.python.is_empty();
     view.export.release(rt);
     view.owner.set_immediate(Value::NONE);
     view.visible.set_immediate(Value::NONE);
@@ -381,8 +384,8 @@ fn cast(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     }
     let mut export = view.export.clone();
     export.itemsize = format.size();
-    export.format = text;
-    export.shape = shape;
+    export.format = text.into();
+    export.shape = shape.into();
     export.strides.resize(export.shape.len(), 0);
     let mut stride = export.itemsize;
     for dimension in (0..export.shape.len()).rev() {

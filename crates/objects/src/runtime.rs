@@ -216,6 +216,8 @@ pub struct Rt {
     pub(crate) weak: WeakTable,
     /// Every type's direct subclasses, held weakly ([`crate::subclasses`]).
     pub(crate) subclasses: Subclasses,
+    /// The weak intrusive lists ([`crate::weaklist`]).
+    pub(crate) weak_lists: crate::weaklist::WeakLists,
     /// The global method cache ([`crate::mro::lookup_cached`]).
     pub(crate) method_cache: MethodCache,
     /// Codec hooks and overridden error-handler names ([`crate::codec_registry`]).
@@ -323,6 +325,7 @@ impl Rt {
             interned: Interned::new(),
             weak: WeakTable::new(),
             subclasses: Subclasses::default(),
+            weak_lists: crate::weaklist::WeakLists::default(),
             method_cache: MethodCache::new(),
             codecs: CodecState::default(),
             text_scratch: Vec::new(),
@@ -581,22 +584,25 @@ impl Rt {
     /// Interned strings: dead entries are dropped. Weak references: see
     /// [`crate::weakref`]; dead references are dropped, live ones to dead referents are
     /// cleared and their callbacks queued, raising `Thread::POLL_WEAKREF`.
+    /// Weak intrusive lists: dead members are unlinked ([`crate::weaklist`]).
     ///
     /// # Safety
     /// As for [`Rt::report_roots`]; only the two tables and `th.poll` (atomic) are touched.
     pub unsafe fn sweep_weak(rt: *mut Self, liveness: &Liveness<'_>) {
         // SAFETY: the caller guarantees a live runtime; only these fields are borrowed.
-        let (interned, weak, subclasses, th) = unsafe {
+        let (interned, weak, subclasses, weak_lists, th) = unsafe {
             (
                 &mut (*rt).interned,
                 &mut (*rt).weak,
                 &mut (*rt).subclasses,
+                &mut (*rt).weak_lists,
                 &(*rt).th,
             )
         };
         interned.sweep(liveness);
         weak.sweep(liveness, th);
         subclasses.sweep(liveness);
+        weak_lists.sweep(liveness);
     }
 
     /// The runtime's part of `RootSource::sweep_after_finalizers`: the C API drops the

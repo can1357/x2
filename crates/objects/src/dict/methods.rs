@@ -12,10 +12,10 @@ use crate::{
 use super::frozen;
 use super::{
     Dict, DictEvent, DictIter, EMPTY, Entry, EntryKind, Exc, IterEntry, Location, Probe,
-    append_entry, clear, container_hash, contains, delitem, direct_source, eq, getitem, index_width,
-    insert_absent, iter, iter_entry, iter_next, iter_value, iterator_reduction, len, locate, lookup,
-    new, new_iter, new_with_type, next_entry, next_key_hash, notify, pop_key, rebuild, remove_at,
-    repr, setitem, setitem_known_hash, storage, views,
+    append_entry, clear, container_hash, contains, delitem, direct_source, eq, getitem,
+    index_width, insert_absent, iter, iter_entry, iter_next, iter_value, iterator_reduction, len,
+    locate, lookup, new, new_iter, new_with_type, next_entry, next_key_hash, notify, pop_key,
+    rebuild, remove_at, repr, setitem, setitem_known_hash, storage, views,
 };
 
 /// Dictionary methods installed at bootstrap.
@@ -612,8 +612,7 @@ fn sized_key_source(rt: &Rt, source: Value) -> Option<usize> {
 /// buckets) whose usable two thirds hold `size` entries with room to spare.
 fn presize_slots(size: usize) -> usize {
     let wanted = size.saturating_mul(3).saturating_add(1) / 2;
-    let bits = usize::BITS - wanted.leading_zeros();
-    1_usize << bits.max(3)
+    1_usize << wanted.bit_width().max(3)
 }
 
 fn keys(rt: &mut Rt, this: Value) -> PyResult<Value> {

@@ -319,6 +319,14 @@ const WRAPPER_NAMES: &[&str] = &[
     "__release_buffer__",
 ];
 
+/// The trailing field of a `staticmethod` or `classmethod` instance that holds its callable.
+///
+/// It is `UNBOUND` before `__init__`, and a later `__init__` call replaces it. For compiled
+/// code that guards the callable it relies on.
+pub const WRAPPED_CALLABLE_FIELD: u32 = 0;
+
+const _: () = assert!(wrappers::CALLABLE == WRAPPED_CALLABLE_FIELD as usize);
+
 /// The callable inside a `staticmethod` or `classmethod` object, or a subclass instance.
 ///
 /// `Value::NONE` before the wrapper's `__init__` ran; `None` when `value` is not such a

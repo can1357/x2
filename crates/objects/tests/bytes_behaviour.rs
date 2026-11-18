@@ -156,8 +156,8 @@ fn prefix_deletion_preserves_the_exported_c_string_and_allocation_charge() {
         assert_eq!(span, b"defghijkl");
         span[0] = b'D';
     }
-    // SAFETY: value owns nine initialized bytes and their C terminator; no resize yet.
     assert_eq!(
+        // SAFETY: value owns nine initialized bytes and their C terminator; no resize yet.
         unsafe { core::slice::from_raw_parts(start, 10) },
         b"Defghijkl\0"
     );
@@ -174,8 +174,8 @@ fn prefix_deletion_preserves_the_exported_c_string_and_allocation_charge() {
     drop(pin);
     method(rt, value, "resize", &[integer(6)]).unwrap();
     let start = bytes::array_data_ptr(obj);
-    // SAFETY: six live bytes followed by the new NUL, replacing the former 'j'.
     assert_eq!(
+        // SAFETY: six live bytes followed by the new NUL, replacing the former 'j'.
         unsafe { core::slice::from_raw_parts(start, 7) },
         b"XYZghi\0"
     );

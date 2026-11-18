@@ -85,8 +85,9 @@ thread_local! {
     static FLOAT_TEXT: Cell<String> = const { Cell::new(String::new()) };
 }
 
-/// The compact form of `spec` for formatting `value` after `conversion` (0 none, 1 `!s`,
-/// 2 `!r`, 3 `!a`), or `None` unless the value is an int, float or exact str and the spec is
+/// The compact form of `spec` for formatting `value` after `conversion`, if it has one.
+///
+/// `conversion` is 0 none, 1 `!s`, 2 `!r`, 3 `!a`. `None` unless the value is an int, float or exact str and the spec is
 /// one the compact formatter takes and formatting cannot reject.
 pub fn compact_spec(value: Value, spec: Gc<Str>, conversion: u32) -> Option<u64> {
     let class = match (value.kind(), conversion) {
@@ -151,7 +152,9 @@ fn encode(spec: &Spec, class: u64, conversion: u32) -> Option<u64> {
     if !accepted
         || spec.fraction_grouping.is_some()
         || spec.width > WIDTH_MAX
-        || spec.precision.is_some_and(|precision| precision > PRECISION_MAX)
+        || spec
+            .precision
+            .is_some_and(|precision| precision > PRECISION_MAX)
     {
         return None;
     }
@@ -202,11 +205,8 @@ fn optional_index(table: &[u32], value: Option<u32>) -> Option<u64> {
 #[inline(always)]
 fn decode(word: u64) -> Spec {
     let field = |shift: u32, bits: u32| ((word >> shift) & ((1 << bits) - 1)) as usize;
-    let pick = |table: &[u32], index: usize| {
-        index
-            .checked_sub(1)
-            .and_then(|i| table.get(i).copied())
-    };
+    let pick =
+        |table: &[u32], index: usize| index.checked_sub(1).and_then(|i| table.get(i).copied());
     Spec {
         fill: field(FILL_SHIFT, 21) as u32,
         align: pick(&ALIGNS, field(ALIGN_SHIFT, 3)),
@@ -469,7 +469,9 @@ enum Piece {
     },
 }
 
-/// `BUILD_STR` by a plan: each item an exact str (copied), `None` (the next of `values`, an
+/// `BUILD_STR` by a plan, with one allocation; `None` when the plan or a value is malformed.
+///
+/// Each item is an exact str (copied), `None` (the next of `values`, an
 /// exact str), or two ints holding the high and low halves of a compact word (the next of
 /// `values` formatted by it, laid out in place); one allocation (fields the plan cannot lay
 /// out make their own string first). `None` when the plan or a value is malformed.
@@ -550,7 +552,7 @@ pub fn plan_length(rt: &Rt, items: &[Value], values: &[Value]) -> Option<usize> 
                 Kind::Int if value.is_int() && !digits_limited(rt) => {
                     let number = value.as_int();
                     let magnitude = number.unsigned_abs();
-                    let bits = (u64::BITS - magnitude.leading_zeros()).max(1) as usize;
+                    let bits = magnitude.bit_width().max(1) as usize;
                     let digits = match spec.kind {
                         100 => magnitude.checked_ilog10().unwrap_or(0) as usize + 1,
                         98 => bits,
@@ -558,8 +560,8 @@ pub fn plan_length(rt: &Rt, items: &[Value], values: &[Value]) -> Option<usize> 
                         120 | 88 => bits.div_ceil(4),
                         _ => return None,
                     };
-                    let head = usize::from(sign_of(number < 0, &spec).is_some())
-                        + prefix_of(&spec).len();
+                    let head =
+                        usize::from(sign_of(number < 0, &spec).is_some()) + prefix_of(&spec).len();
                     if spec.grouping.is_none() {
                         spec.width.max(head + digits)
                     } else {
@@ -692,7 +694,11 @@ fn join_pieces(rt: &mut Rt, pieces: &[Piece], arena: &[u8]) -> PyResult<Value> {
                 } else {
                     string::code_points(text).take(count).max().unwrap_or(0)
                 };
-                let bound = if left + right == 0 { kept } else { kept.max(fill) };
+                let bound = if left + right == 0 {
+                    kept
+                } else {
+                    kept.max(fill)
+                };
                 (count + left + right, bound)
             }
         };
@@ -925,7 +931,7 @@ fn numeric_text(rt: &mut Rt, number: &Number<'_>, group: usize, spec: &Spec) -> 
     } = layout;
     let pad = left + middle + right;
     if body + pad == 1 {
-        let only = number.integer.first().or(number.tail.first());
+        let only = number.integer.first().or_else(|| number.tail.first());
         if let Some(shared) = only.and_then(|&unit| shared_char(rt, u32::from(unit))) {
             return Ok(shared);
         }
@@ -934,21 +940,20 @@ fn numeric_text(rt: &mut Rt, number: &Number<'_>, group: usize, spec: &Spec) -> 
     let grouped_len = layout.grouped_len();
     let mut inline = [0_u8; INLINE_TEXT];
     let mut spilled = Vec::new();
-    let grouped: &[u8] = match separator {
-        None => &[],
-        Some(_) => {
-            let text: &mut [u8] = if grouped_len <= INLINE_TEXT {
-                &mut inline[..grouped_len]
-            } else {
-                spilled
-                    .try_reserve_exact(grouped_len)
-                    .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-                spilled.resize(grouped_len, 0);
-                &mut spilled
-            };
-            layout.write_grouped(number, text);
-            text
-        }
+    let grouped: &[u8] = if separator.is_none() {
+        &[]
+    } else {
+        let text: &mut [u8] = if grouped_len <= INLINE_TEXT {
+            &mut inline[..grouped_len]
+        } else {
+            spilled
+                .try_reserve_exact(grouped_len)
+                .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+            spilled.resize(grouped_len, 0);
+            &mut spilled
+        };
+        layout.write_grouped(number, text);
+        text
     };
     let mut head = [0_u8; 3];
     let mut head_len = 0;
@@ -1033,7 +1038,19 @@ mod tests {
     #[test]
     fn digit_pairs_cover_every_magnitude_length() {
         let mut buffer = [0_u8; 20];
-        for value in [0_u64, 7, 10, 99, 100, 101, 999, 1000, 12345, 1 << 46, u64::MAX] {
+        for value in [
+            0_u64,
+            7,
+            10,
+            99,
+            100,
+            101,
+            999,
+            1000,
+            12345,
+            1 << 46,
+            u64::MAX,
+        ] {
             assert_eq!(
                 magnitude_ascii(value, &mut buffer),
                 value.to_string().as_bytes(),

@@ -150,13 +150,12 @@ fn frozen_new(rt: &mut Rt, cls: Value, args: &[Value], names: Value) -> PyResult
     // (`type->tp_init == PyFrozenSet_Type.tp_init`).
     let frozenset = rt.ty(BuiltinType::FrozenSet);
     let init = Gc::<Str>::downcast(rt.name(crate::names::Name::Init)).expect("interned name");
-    let checked_names = if ty == frozenset
-        || crate::mro::lookup(ty, init) == crate::mro::lookup(frozenset, init)
-    {
-        names
-    } else {
-        Value::NONE
-    };
+    let checked_names =
+        if ty == frozenset || crate::mro::lookup(ty, init) == crate::mro::lookup(frozenset, init) {
+            names
+        } else {
+            Value::NONE
+        };
     check_args(rt, "frozenset", args, checked_names)?;
     if ty == rt.ty(BuiltinType::FrozenSet)
         && args.len() == 1
@@ -342,12 +341,11 @@ fn combine(rt: &mut Rt, a: SetRef, b: SetRef, operation: Operation) -> PyResult<
         (a, b)
     };
     for_entries(rt, scan, |rt, entry| {
-        let found = matches!(locate(rt, probe, entry.key, entry.hash)?, Location::Found(_));
-        let keep = if intersection {
-            found
-        } else {
-            !found
-        };
+        let found = matches!(
+            locate(rt, probe, entry.key, entry.hash)?,
+            Location::Found(_)
+        );
+        let keep = if intersection { found } else { !found };
         if keep {
             add_hash(rt, result, entry.key, entry.hash)?;
         }

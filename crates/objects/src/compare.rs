@@ -167,9 +167,11 @@ fn equality(rt: &Rt, value: Value, ne: bool) -> Option<Equality> {
     defaults.then(|| Equality::Identity(ty.flags()))
 }
 
-/// `a == b` or `a != b` settled with no call: `Some` when every method the protocol would
-/// call is known to return `NotImplemented` (or `True` for the same object), so the result
-/// is the identity fallback, `a is b` (`a is not b`).
+/// `a == b` or `a != b` settled with no call, or `None` when a method may have to answer.
+///
+/// `Some` when every method the protocol would call is known to return `NotImplemented` (or
+/// `True` for the same object), so the result is the identity fallback, `a is b`
+/// (`a is not b`).
 ///
 /// That holds when each operand's type keeps `object`'s `__eq__` (and, for `!=`, `__ne__`,
 /// since inherited `object.__ne__` calls the receiver's `__eq__`) or is `None`, or is an

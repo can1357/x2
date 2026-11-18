@@ -105,7 +105,7 @@ fn arithmetic(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
 
 /// [`range_length`] for immediate parts whose length is an immediate int (the common
 /// `range(n)`), computed without allocating; `None` otherwise.
-fn small_length(start: Value, stop: Value, step: Value) -> Option<Value> {
+const fn small_length(start: Value, stop: Value, step: Value) -> Option<Value> {
     if !(start.is_int() && stop.is_int() && step.is_int()) {
         return None;
     }

@@ -354,7 +354,9 @@ pub unsafe fn set_field_unchecked(rt: &Rt, obj: Value, field: u32, value: Value)
 }
 
 /// Stores an immediate in a trailing field of an `Instance`, without a write barrier:
-/// no heap edge can be created. Returns false without writing for a heap value, another
+/// no heap edge can be created.
+///
+/// Returns false without writing for a heap value, another
 /// storage family, or an out-of-bounds field.
 #[inline(always)]
 pub fn set_immediate_field(obj: Value, field: u32, value: Value) -> bool {
@@ -452,6 +454,7 @@ pub fn getstate(rt: &mut Rt, object: Value) -> PyResult<Value> {
 
 /// A new instance of `ty` (an `Instance`-family type), every field `UNBOUND`, with the
 /// type's inline attribute capacity (`Type::inline_capacity`, §15.1). Runs no Python code.
+#[inline]
 pub fn new(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
     let capacity = usize::from(ty.inline_capacity.get());
     let size = size_of::<Instance>() + capacity * size_of::<Value>();
@@ -467,6 +470,7 @@ pub fn new(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
 /// [`new`] without registering the instance for finalization when `ty` has `__del__`: for a
 /// native type whose own `__del__` the caller knows has nothing to do for this instance
 /// ([`Rt::alloc_uninit_unfinalized`]).
+#[inline]
 pub fn new_unfinalized(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
     let capacity = usize::from(ty.inline_capacity.get());
     let size = size_of::<Instance>() + capacity * size_of::<Value>();

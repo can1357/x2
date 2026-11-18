@@ -1,7 +1,7 @@
 //! The methods of `object`, and the `__dict__`/`__weakref__` attributes of instances of
 //! classes that add them.
 
-use abi::Value;
+use abi::{ObjKind, Value};
 
 use crate::call::call_method_value;
 use crate::dict;
@@ -13,7 +13,7 @@ use crate::number::truthy;
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::string::{self, Str};
-use crate::typeobj::{MethodDef, NativeFn, Type, TypeFlags};
+use crate::typeobj::{MethodDef, MethodKind, NativeFn, Type, TypeFlags};
 use crate::{attribute, attrs, container, finalize, instance, int, repr};
 
 use super::metatype::type_module;
@@ -90,6 +90,15 @@ pub(super) fn object_new(
     }
     if cls.has_flags(TypeFlags::ABSTRACT) {
         return Err(abstract_instantiation(rt, cls));
+    }
+    // A native type that inherits `object.__new__` allocates its payload here
+    // (`super::set_native_allocator`).
+    if cls.layout().kind != Some(ObjKind::Instance)
+        && let Some(def) = super::native_allocator(cls)
+        && let MethodKind::New(NativeFn::Keywords(allocate)) = def.kind
+    {
+        let class = cls.value(rt);
+        return allocate(rt, class, &[], Value::NONE);
     }
     instance::new(rt, cls)
 }

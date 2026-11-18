@@ -162,9 +162,7 @@ pub fn intern_static(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
     }
     let value = intern_spelling(rt, spelling)?;
     if rt.interned.statics.try_reserve(1).is_ok() {
-        rt.interned
-            .statics
-            .insert(address, (spelling.len(), value));
+        rt.interned.statics.insert(address, (spelling.len(), value));
     }
     Ok(value)
 }

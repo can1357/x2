@@ -740,6 +740,46 @@ fn class_attribute_plan(
     }
 }
 
+/// A `staticmethod` or `classmethod` that `obj.name` finds on `type(obj)` (see
+/// [`probe_wrapped_method`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WrappedMethod {
+    /// Guard: `type(obj).version` (it also pins the wrapper found).
+    pub type_version: u32,
+    /// The exact `staticmethod` or `classmethod` object; its callable is read at each use,
+    /// since `__init__` can replace it.
+    pub wrapper: Value,
+    /// True for a `classmethod` (called with `type(obj)` first), false for a `staticmethod`.
+    pub class: bool,
+    /// The instance-dict check (a wrapper is not a data descriptor, so a dict entry wins).
+    pub shadow: ShadowCheck,
+}
+
+/// The `obj.name(...)` call through an exact `staticmethod` or `classmethod` on `obj`'s type.
+///
+/// `obj` is an instance (not a class) whose method load can skip the descriptor call: `None`
+/// for anything else. No Python, no allocation.
+pub fn probe_wrapped_method(rt: &Rt, obj: Value, name: Value) -> Option<WrappedMethod> {
+    let (ty, key, version) = probe_subject(rt, obj, name)?;
+    if Gc::<Type>::downcast(obj).is_some() || ty.has_flags(TypeFlags::CUSTOM_GETATTRIBUTE) {
+        return None;
+    }
+    let wrapper = mro::lookup_cached(rt, ty, key)?;
+    let class = if rt.is_exact(wrapper, BuiltinType::StaticMethod) {
+        false
+    } else if rt.is_exact(wrapper, BuiltinType::ClassMethod) {
+        true
+    } else {
+        return None;
+    };
+    Some(WrappedMethod {
+        type_version: version,
+        wrapper,
+        class,
+        shadow: shadow_check(ty, key)?,
+    })
+}
+
 /// Describes how `obj.name` resolves, without running Python, allocating or raising (§15.3).
 pub fn probe_load(rt: &mut Rt, obj: Value, name: Value) -> PyResult<LoadPlan> {
     let Some((ty, key, version)) = probe_subject(rt, obj, name) else {

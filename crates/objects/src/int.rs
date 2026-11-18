@@ -34,7 +34,9 @@ const WIDE: u32 = 1;
 /// Sign bit of an inline magnitude's `aux`; the other bits hold its limb count.
 const NEGATIVE: u32 = 1 << 31;
 
-/// Heap integer storage; exact immediate integers never use this family. The header is
+/// Heap integer storage; exact immediate integers never use this family.
+///
+/// The header is
 /// followed by two words for `i128`, an inline magnitude of up to eight limbs, or an owned
 /// [`Integer`] with a separate digit allocation.
 #[repr(C)]
@@ -77,7 +79,7 @@ unsafe impl HeapObject for BigInt {
 }
 
 impl BigInt {
-    fn payload(&self) -> *const Self {
+    const fn payload(&self) -> *const Self {
         ptr::from_ref(self).wrapping_add(1)
     }
 
@@ -91,7 +93,7 @@ impl BigInt {
         })
     }
 
-    fn magnitude(&self) -> Option<(bool, &[u64])> {
+    const fn magnitude(&self) -> Option<(bool, &[u64])> {
         let aux = self.header.aux();
         let len = (aux & !NEGATIVE) as usize;
         if len < 2 {
@@ -131,12 +133,11 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
 /// Constructs an exact int, using its immediate representation whenever possible.
 #[inline]
 pub fn from_i64(rt: &mut Rt, value: i64) -> PyResult<Value> {
-    match Value::int(value) {
-        Some(value) => Ok(value),
-        None => {
-            let ty = rt.ty(BuiltinType::Int);
-            allocate_inline(rt, ty, i128::from(value))
-        }
+    if let Some(value) = Value::int(value) {
+        Ok(value)
+    } else {
+        let ty = rt.ty(BuiltinType::Int);
+        allocate_inline(rt, ty, i128::from(value))
     }
 }
 
@@ -243,7 +244,10 @@ pub(crate) fn limbs(value: &Value) -> Option<(bool, Digits<'_>)> {
     if let Some(small) = small(*value) {
         let magnitude = small.unsigned_abs();
         let words = [magnitude as u64, (magnitude >> 64) as u64];
-        return Some((small < 0, Digits::Small(words, magnitude.bit_width().div_ceil(64) as usize)));
+        return Some((
+            small < 0,
+            Digits::Small(words, magnitude.bit_width().div_ceil(64) as usize),
+        ));
     }
     let object = Gc::<BigInt>::downcast(*value)?;
     // SAFETY: the borrowed Value roots the immutable inline payload for the entire borrow.
@@ -268,7 +272,10 @@ fn allocate_limbs(rt: &mut Rt, ty: Gc<Type>, negative: bool, words: &[u64]) -> P
 
 /// The exact int `±digits` (least significant limb first, high zero limbs allowed).
 pub(crate) fn from_limbs(rt: &mut Rt, negative: bool, digits: &[u64]) -> PyResult<Value> {
-    let len = digits.iter().rposition(|&digit| digit != 0).map_or(0, |i| i + 1);
+    let len = digits
+        .iter()
+        .rposition(|&digit| digit != 0)
+        .map_or(0, |i| i + 1);
     let digits = &digits[..len];
     if len <= 2 {
         let magnitude = u128::from(digits.first().copied().unwrap_or(0))
@@ -290,7 +297,7 @@ pub(crate) fn from_limbs(rt: &mut Rt, negative: bool, digits: &[u64]) -> PyResul
 fn integer_from_limbs(negative: bool, digits: &[u64]) -> Integer {
     let mut halves = [0_u32; 4 * MEDIUM_LIMBS];
     let halves = &mut halves[..2 * digits.len()];
-    for (pair, &digit) in halves.chunks_exact_mut(2).zip(digits) {
+    for (pair, &digit) in halves.as_chunks_mut::<2>().0.iter_mut().zip(digits) {
         pair[0] = digit as u32;
         pair[1] = (digit >> 32) as u32;
     }
@@ -547,7 +554,7 @@ fn hash_limbs(negative: bool, digits: impl Iterator<Item = u64>) -> i64 {
 
 /// [`hash`] of an `i128`: the magnitude reduced modulo the Mersenne prime 2**61-1 by
 /// folding (2**61 ≡ 1), then the sign.
-fn small_hash(value: i128) -> i64 {
+const fn small_hash(value: i128) -> i64 {
     const MODULUS: u128 = (1 << 61) - 1;
     let mut reduced = value.unsigned_abs();
     while reduced >> 61 != 0 {

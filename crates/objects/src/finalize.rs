@@ -60,9 +60,10 @@ impl Rt {
     }
 }
 
-/// Withdraws `value` from finalization when its class's `__del__` is still the native one of
-/// `base` (an exact `base` instance or a subclass that did not override it), because the
-/// object's state makes that finalizer a no-op (a done `Task`, a `Future` whose exception was
+/// Withdraws `value` from finalization when its class's `__del__` is still `base`'s native one.
+///
+/// That covers an exact `base` instance or a subclass that did not override it; the caller
+/// withdraws because the object's state makes that finalizer a no-op (a done `Task`, a `Future` whose exception was
 /// retrieved, an awaitable already awaited). A subclass with its own `__del__` stays
 /// registered. The owner registers it again ([`Rt::register_finalizer`]) if its state needs
 /// the finalizer once more.

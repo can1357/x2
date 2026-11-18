@@ -543,6 +543,26 @@ impl Rt {
     /// ([`crate::finalize`]). May collect; raises `MemoryError` when the heap is exhausted.
     #[inline]
     pub fn alloc<T: HeapObject>(&mut self, ty: Gc<Type>, size: usize) -> PyResult<Gc<T>> {
+        // A type without trailing fields or `__del__` (every exact builtin: list, tuple,
+        // dict, iterators, functions, …): the object is `size` bytes, usually the caller's
+        // constant, so the heap's size class and payload clearing fold at compile time.
+        if ty.layout().fields == 0 && !ty.has_flags(TypeFlags::HAS_FINALIZER) {
+            debug_assert!(
+                size >= size_of::<T>() && ty.layout().kind == Some(T::KIND),
+                "{:?} instances are not {:?}",
+                ty.layout().kind,
+                T::KIND
+            );
+            let object = self.alloc_object(T::KIND, ty.as_ptr().cast(), size)?;
+            // SAFETY: freshly allocated with family `T::KIND`.
+            return Ok(unsafe { Gc::from_header(object) });
+        }
+        self.alloc_with_fields(ty, size)
+    }
+
+    /// [`Rt::alloc`] of a type with trailing fields or a finalizer, out of line.
+    #[inline(never)]
+    fn alloc_with_fields<T: HeapObject>(&mut self, ty: Gc<Type>, size: usize) -> PyResult<Gc<T>> {
         let total = self.object_total::<T>(ty, size)?;
         let object = self.alloc_object(T::KIND, ty.as_ptr().cast(), total)?;
         Ok(self.finish_object(ty, object, size, true))
@@ -558,6 +578,31 @@ impl Rt {
     /// nothing traced except native locals.
     #[inline(always)]
     pub unsafe fn alloc_uninit<T: HeapObject>(
+        &mut self,
+        ty: Gc<Type>,
+        size: usize,
+    ) -> PyResult<Gc<T>> {
+        // As in `alloc`: without trailing fields or `__del__` the size stays the caller's
+        // constant, so the size class folds.
+        if ty.layout().fields == 0 && !ty.has_flags(TypeFlags::HAS_FINALIZER) {
+            // SAFETY: forwarded caller contract; there are no fields to initialise.
+            let object = unsafe { self.heap.alloc_uninit(T::KIND, ty.as_ptr().cast(), size) };
+            let Ok(object) = object else {
+                return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
+            };
+            // SAFETY: freshly allocated with family `T::KIND`.
+            return Ok(unsafe { Gc::from_header(object) });
+        }
+        // SAFETY: forwarded caller contract.
+        unsafe { self.alloc_uninit_with_fields(ty, size) }
+    }
+
+    /// [`Rt::alloc_uninit`] of a type with trailing fields or a finalizer, out of line.
+    ///
+    /// # Safety
+    /// As [`Rt::alloc_uninit`].
+    #[inline(never)]
+    unsafe fn alloc_uninit_with_fields<T: HeapObject>(
         &mut self,
         ty: Gc<Type>,
         size: usize,

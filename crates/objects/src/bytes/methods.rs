@@ -587,9 +587,15 @@ fn join_exact(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Option<Valu
     let separator = super::as_bytes(&separator);
     let size = chunks
         .iter()
-        .try_fold(0_usize, |size, chunk| size.checked_add(super::as_bytes(chunk).len()))
+        .try_fold(0_usize, |size, chunk| {
+            size.checked_add(super::as_bytes(chunk).len())
+        })
         .and_then(|size| {
-            size.checked_add(separator.len().checked_mul(chunks.len().saturating_sub(1))?)
+            size.checked_add(
+                separator
+                    .len()
+                    .checked_mul(chunks.len().saturating_sub(1))?,
+            )
         })
         .ok_or_else(|| rt.raise(Exc::OverflowError, "join() result is too long"))?;
     super::from_fn(rt, size, |out| {
@@ -922,11 +928,41 @@ pub(super) fn translate(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> 
         Some(buffer(rt, a[1])?)
     };
     let view = receiver(this);
-    let keep = |b: u8| !delete.as_ref().is_some_and(|v| v.data().contains(&b));
-    let len = view.data().iter().filter(|&&b| keep(b)).count();
+    // One table lookup per byte: the translation (identity without a table) and whether the
+    // byte is deleted.
+    let mut map = [0_u8; 256];
+    match &table {
+        Some(table) => map.copy_from_slice(table.data()),
+        None => {
+            for (slot, b) in map.iter_mut().zip(0..=u8::MAX) {
+                *slot = b;
+            }
+        }
+    }
+    let mut deleted = [false; 256];
+    if let Some(delete) = &delete {
+        for &b in delete.data() {
+            deleted[usize::from(b)] = true;
+        }
+    }
+    let len = if delete.is_some() {
+        view.data()
+            .iter()
+            .filter(|&&b| !deleted[usize::from(b)])
+            .count()
+    } else {
+        view.len()
+    };
     build(rt, this, len, |out| {
-        for (slot, &b) in out.iter_mut().zip(view.data().iter().filter(|&&b| keep(b))) {
-            *slot = table.as_ref().map_or(b, |t| t.data()[usize::from(b)]);
+        if delete.is_some() {
+            let kept = view.data().iter().filter(|&&b| !deleted[usize::from(b)]);
+            for (slot, &b) in out.iter_mut().zip(kept) {
+                *slot = map[usize::from(b)];
+            }
+        } else {
+            for (slot, &b) in out.iter_mut().zip(view.data()) {
+                *slot = map[usize::from(b)];
+            }
         }
     })
 }
@@ -969,9 +1005,48 @@ pub(super) fn fromhex(rt: &mut Rt, class: Value, source: Value) -> PyResult<Valu
         _ => None,
     };
     let mut out = byte_vec(rt, data.len() / 2)?;
+    // Latin-1 text and binary input are read as bytes, without a width dispatch per digit.
+    let units = match &data {
+        HexInput::Text(text) => string::narrow_units(text),
+        HexInput::Binary(buffer) => Some(buffer.data()),
+    };
+    let at = |index: usize| match units {
+        Some(units) => u32::from(units[index]),
+        None => data.at(index),
+    };
     let mut i = 0;
+    // Pairs of hex digits without whitespace, the common case, in a tight loop; anything
+    // else continues below one code point at a time.
+    if let Some(units) = units {
+        // Digit values by table, 0xff for anything else: no branch on the digit's case.
+        const VALUES: [u8; 256] = {
+            let mut table = [0xff_u8; 256];
+            let mut byte: u8 = 0;
+            loop {
+                table[byte as usize] = match byte {
+                    b'0'..=b'9' => byte - b'0',
+                    b'A'..=b'F' => byte - b'A' + 10,
+                    b'a'..=b'f' => byte - b'a' + 10,
+                    _ => 0xff,
+                };
+                if byte == u8::MAX {
+                    break;
+                }
+                byte += 1;
+            }
+            table
+        };
+        while let [high, low, ..] = units[i..] {
+            let (high, low) = (VALUES[usize::from(high)], VALUES[usize::from(low)]);
+            if (high | low) > 15 {
+                break;
+            }
+            out.push((high << 4) | low);
+            i += 2;
+        }
+    }
     while i < data.len() {
-        let cp = data.at(i);
+        let cp = at(i);
         if cp < 128 && whitespace(cp as u8) {
             i += 1;
             continue;
@@ -990,7 +1065,7 @@ pub(super) fn fromhex(rt: &mut Rt, class: Value, source: Value) -> PyResult<Valu
                 "fromhex() arg must contain an even number of hexadecimal digits",
             ));
         }
-        let Some(low) = digit(data.at(i)) else {
+        let Some(low) = digit(at(i)) else {
             return Err(rt.raise(
                 Exc::ValueError,
                 format_args!("non-hexadecimal number found in fromhex() arg at position {i}"),
@@ -1053,7 +1128,22 @@ pub(super) fn hex(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResu
         Some(char::from(cp as u8))
     };
     let view = receiver(this);
-    let mut out = String::new();
+    if sep.is_none() || group == 0 {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let length = view
+            .len()
+            .checked_mul(2)
+            .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
+        let result = string::from_ascii_fn(rt, length, |out| {
+            for (pair, &b) in out.as_chunks_mut::<2>().0.iter_mut().zip(view.data()) {
+                pair[0] = HEX[usize::from(b >> 4)];
+                pair[1] = HEX[usize::from(b & 15)];
+            }
+        });
+        core::hint::black_box(this);
+        return result;
+    }
+    let mut out = String::with_capacity(view.len() * 3);
     for (i, &b) in view.data().iter().enumerate() {
         if i > 0
             && group != 0

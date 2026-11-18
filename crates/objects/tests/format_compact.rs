@@ -12,9 +12,13 @@ fn compact_words_format_like_cpython() {
     let text = string::from_str(&mut runtime, "é").expect("str");
     let long = string::from_str(&mut runtime, "abcdef").expect("str");
     for (value, spec, expected) in [
-        (Value::int(-1_234_567).expect("int"), "*>+14,", "****-1,234,567"),
+        (
+            Value::int(-1_234_567).expect("int"),
+            "*>+14,",
+            "****-1,234,567",
+        ),
         (Value::int(255).expect("int"), "#010x", "0x000000ff"),
-        (Value::from_f64(3.14159), ".3f", "3.142"),
+        (Value::from_f64(1.23456), ".3f", "1.235"),
         (Value::from_f64(-0.0), "z.1f", "0.0"),
         (text, "★^5", "★★é★★"),
         (Value::int(42).expect("int"), "", "42"),

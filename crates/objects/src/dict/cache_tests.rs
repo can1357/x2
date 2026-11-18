@@ -89,14 +89,18 @@ fn ordered_moves_remember_young_values_at_their_new_entry() {
     setitem(rt, dict, i(0), young).expect("replace first value");
     assert!(super::move_ordered_key(rt, dict, i(0), true).expect("move to tail"));
     assert_eq!(dict.entries.get(), buffer, "move used the spare tail entry");
-    rt.heap().verify().expect("destination card remembers the young value");
+    rt.heap()
+        .verify()
+        .expect("destination card remembers the young value");
     rt.heap_mut().collect_young();
 
     let young = string::from_str(rt, "young head").expect("string");
     setitem(rt, dict, i(0), young).expect("replace tail value");
     assert!(super::move_ordered_key(rt, dict, i(0), false).expect("move to head"));
     assert_eq!(dict.entries.get(), buffer, "move reused the leading hole");
-    rt.heap().verify().expect("front destination card remembers the young value");
+    rt.heap()
+        .verify()
+        .expect("front destination card remembers the young value");
     rt.heap_mut().collect_young();
     assert_eq!(super::lookup(rt, dict, i(0)).expect("lookup"), Some(young));
 }
@@ -113,11 +117,18 @@ fn key_versions_come_from_the_counter_only_when_a_cache_asks() {
         delitem(rt, churn, i(round)).expect("delete");
     }
     setitem(rt, churn, key, i(1)).expect("insert");
-    assert_eq!(rt.next_type_version, before, "uncached key changes use no versions");
+    assert_eq!(
+        rt.next_type_version, before,
+        "uncached key changes use no versions"
+    );
     assert_eq!(churn.keys_version.get(), 0);
     let version = keys_version(rt, churn);
     assert_ne!(version, 0);
-    assert_eq!(keys_version(rt, churn), version, "an unchanged dict keeps its version");
+    assert_eq!(
+        keys_version(rt, churn),
+        version,
+        "an unchanged dict keeps its version"
+    );
     assert_eq!(rt.next_type_version, before + 1);
 }
 

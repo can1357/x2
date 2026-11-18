@@ -527,7 +527,10 @@ fn reductions_preserve_negative_length_hint_failures_without_consuming() {
     let reduced = method(rt, iterator, "__reduce__", &[]).expect("exhausted reduction");
     let reduced = Gc::<Tuple>::downcast(reduced).expect("reduction tuple");
     let state = Gc::<Tuple>::downcast(tuple::item(reduced, 1)).expect("reduction arguments");
-    assert_eq!(container::len(rt, tuple::item(state, 0)).expect("empty list"), 0);
+    assert_eq!(
+        container::len(rt, tuple::item(state, 0)).expect("empty list"),
+        0
+    );
     assert_eq!(container::next(rt, iterator).expect("exhausted"), None);
 }
 

@@ -136,8 +136,8 @@ pub(super) fn occurrences<E>(
 }
 
 /// [`occurrences`] over Latin-1 units, offsets reported from `base`: `memchr` for a
-/// one-unit needle, `memmem` otherwise (Rabin-Karp per call below 64 units, where a
-/// prepared finder costs more than it saves).
+/// one-unit needle, a first-unit scan below 64 units ([`short_find`], where a prepared
+/// finder or a rolling hash costs more than it saves), `memmem` otherwise.
 fn narrow_occurrences<E>(
     haystack: &[u8],
     needle: &[u8],
@@ -159,16 +159,16 @@ fn narrow_occurrences<E>(
         (Direction::Reverse, &[unit]) => each!(memchr::memrchr_iter(unit, haystack)),
         (Direction::Forward, _) if haystack.len() < 64 => {
             let mut at = 0;
-            while let Some(found) = memmem::find(&haystack[at..], needle) {
-                if !visit(base + at + found)? {
+            while let Some(found) = short_find(haystack, needle, at) {
+                if !visit(base + found)? {
                     break;
                 }
-                at += found + needle.len();
+                at = found + needle.len();
             }
         }
         (Direction::Reverse, _) if haystack.len() < 64 => {
             let mut stop = haystack.len();
-            while let Some(found) = memmem::rfind(&haystack[..stop], needle) {
+            while let Some(found) = short_rfind(haystack, needle, stop) {
                 if !visit(base + found)? {
                     break;
                 }
@@ -179,6 +179,24 @@ fn narrow_occurrences<E>(
         (Direction::Reverse, _) => each!(memmem::rfind_iter(haystack, needle)),
     }
     Ok(())
+}
+
+/// The first offset at or after `from` where the nonempty `needle` occurs in `haystack`:
+/// each candidate's first unit, then the rest.
+fn short_find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    let (&first, rest) = needle.split_first()?;
+    let last = haystack.len().checked_sub(needle.len())?;
+    (from..=last).find(|&at| haystack[at] == first && haystack[at + 1..at + needle.len()] == *rest)
+}
+
+/// The last offset where the nonempty `needle` occurs in `haystack` ending at or before
+/// `stop`, as [`short_find`] compares.
+fn short_rfind(haystack: &[u8], needle: &[u8], stop: usize) -> Option<usize> {
+    let (&first, rest) = needle.split_first()?;
+    let last = stop.checked_sub(needle.len())?;
+    (0..=last)
+        .rev()
+        .find(|&at| haystack[at] == first && haystack[at + 1..at + needle.len()] == *rest)
 }
 
 /// [`occurrences`] of a needle stored narrower than the text, comparing code units as
@@ -615,4 +633,26 @@ fn kept_maximum(text: Gc<Str>, old: Gc<Str>, count: usize) -> u32 {
         Ok(())
     });
     maximum.max(span(position, len(text)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{short_find, short_rfind};
+
+    #[test]
+    fn short_scans_find_every_occurrence_from_both_ends() {
+        let haystack = b"abcabcab";
+        assert_eq!(short_find(haystack, b"ab", 0), Some(0));
+        assert_eq!(short_find(haystack, b"ab", 1), Some(3));
+        assert_eq!(short_find(haystack, b"ab", 4), Some(6));
+        assert_eq!(short_find(haystack, b"ab", 7), None);
+        assert_eq!(short_find(haystack, b"cab", 0), Some(2));
+        assert_eq!(short_find(haystack, b"abcabcabc", 0), None);
+        assert_eq!(short_find(haystack, b"", 0), None);
+        assert_eq!(short_rfind(haystack, b"ab", 8), Some(6));
+        assert_eq!(short_rfind(haystack, b"ab", 7), Some(3));
+        assert_eq!(short_rfind(haystack, b"ab", 1), None);
+        assert_eq!(short_rfind(haystack, b"bca", 8), Some(4));
+        assert_eq!(short_rfind(haystack, b"abcabcab", 8), Some(0));
+    }
 }

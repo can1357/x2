@@ -2,9 +2,10 @@
 
 use core::any::Any;
 use core::cell::{Cell, RefCell};
-use core::ops::{BitOr, BitOrAssign};
+use core::ops::{BitOr, BitOrAssign, Deref, DerefMut};
 use core::ptr::{self, NonNull};
 use core::slice;
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use abi::{RootRange, Value};
@@ -108,6 +109,25 @@ impl ExportCounter {
     pub const fn active(&self) -> usize {
         self.active.get()
     }
+    /// The outstanding acquisitions that something reachable still holds (ADR 0120).
+    ///
+    /// When any are active, collects the young generation and, if some remain, the whole
+    /// heap, so that views no live object or frame references (expression temporaries,
+    /// locals of returned frames: what CPython's reference counting frees at once) give
+    /// their acquisitions back first. Resize checks call it before refusing. A collection
+    /// happens here, so the exporter owning this counter must stay rooted (the receiver of
+    /// the resizing call), and the caller must be at a point where it could allocate. The
+    /// native stack is scanned conservatively, as by an allocation-triggered collection.
+    #[inline]
+    pub fn held(&self, rt: &mut Rt) -> usize {
+        if self.active.get() != 0 {
+            rt.heap_mut().collect_young();
+            if self.active.get() != 0 {
+                rt.collect();
+            }
+        }
+        self.active.get()
+    }
     /// Pins an exporter until the last shared reference to this acquisition is dropped.
     pub fn acquire(counter: &Rc<Self>) -> Rc<dyn BufferLease> {
         Rc::new(Self::pin(counter))
@@ -135,14 +155,85 @@ struct CombinedLease {
 // SAFETY: both members independently satisfy the lease contract.
 unsafe impl BufferLease for CombinedLease {}
 
+/// A dimension list (shape or strides), inline for the one-dimensional exports of the bytes
+/// family, arrays and most views, so acquiring one allocates nothing.
+#[derive(Clone)]
+enum Dims<T> {
+    One([T; 1]),
+    Many(Vec<T>),
+}
+
+impl<T: Copy> Dims<T> {
+    const fn one(value: T) -> Self {
+        Self::One([value])
+    }
+
+    fn resize(&mut self, len: usize, value: T) {
+        match self {
+            Self::One(_) if len == 1 => {}
+            Self::One([first]) => {
+                let mut values = vec![*first];
+                values.resize(len, value);
+                *self = Self::Many(values);
+            }
+            Self::Many(values) => values.resize(len, value),
+        }
+    }
+
+    const fn capacity(&self) -> usize {
+        match self {
+            Self::One(_) => 0,
+            Self::Many(values) => values.capacity(),
+        }
+    }
+
+    const fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(values) => values.len(),
+        }
+    }
+}
+
+impl<T: PartialEq> PartialEq for Dims<T> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<T> Deref for Dims<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::One(values) => values,
+            Self::Many(values) => values,
+        }
+    }
+}
+
+impl<T> DerefMut for Dims<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        match self {
+            Self::One(values) => values,
+            Self::Many(values) => values,
+        }
+    }
+}
+
+impl<T> From<Vec<T>> for Dims<T> {
+    fn from(values: Vec<T>) -> Self {
+        Self::Many(values)
+    }
+}
+
 /// A direct, strided native export; its exporter is rooted separately by the guard/view.
 pub struct BufferExport {
     data: NonNull<u8>,
     nbytes: usize,
-    format: String,
+    format: Cow<'static, str>,
     itemsize: usize,
-    shape: Vec<usize>,
-    strides: Vec<isize>,
+    shape: Dims<usize>,
+    strides: Dims<isize>,
     offset: isize,
     readonly: bool,
     immutable: bool,
@@ -182,8 +273,16 @@ impl BufferExport {
         access: BufferAccess,
         lease: Option<Rc<dyn BufferLease>>,
     ) -> Self {
-        // SAFETY: forwarded constructor contract, with unit-sized contiguous elements.
-        unsafe { Self::new(data, len, "B", 1, vec![len], vec![1], access, lease) }
+        Self::with_layout(
+            data,
+            len,
+            Cow::Borrowed("B"),
+            1,
+            Dims::one(len),
+            Dims::one(1),
+            access,
+            lease,
+        )
     }
 
     /// Constructs a direct native export for array-like extension types.
@@ -205,10 +304,33 @@ impl BufferExport {
         access: BufferAccess,
         lease: Option<Rc<dyn BufferLease>>,
     ) -> Self {
+        Self::with_layout(
+            data,
+            nbytes,
+            Cow::Owned(format.to_owned()),
+            itemsize,
+            shape.into(),
+            strides.into(),
+            access,
+            lease,
+        )
+    }
+
+    /// [`Self::new`] with the layout in its stored form (no copy of a static format).
+    fn with_layout(
+        data: *mut u8,
+        nbytes: usize,
+        format: Cow<'static, str>,
+        itemsize: usize,
+        shape: Dims<usize>,
+        strides: Dims<isize>,
+        access: BufferAccess,
+        lease: Option<Rc<dyn BufferLease>>,
+    ) -> Self {
         Self {
             data: NonNull::new(data).unwrap_or_else(NonNull::dangling),
             nbytes,
-            format: format.to_owned(),
+            format,
             itemsize,
             shape,
             strides,
@@ -240,7 +362,14 @@ impl BufferExport {
         }
     }
 
+    /// Whether the export is contiguous in `order`, by CPython's memoryview flags: one
+    /// dimension needs a single element or the item stride even when empty (so
+    /// `memoryview(b"")[::2]` is not contiguous); other shapes follow
+    /// `PyBuffer_IsContiguous`, where an empty buffer always is.
     fn contiguous(&self, order: Order) -> bool {
+        if let [size] = self.shape[..] {
+            return size == 1 || self.strides[0] == self.itemsize as isize;
+        }
         if self.nbytes == 0 {
             return true;
         }
@@ -278,7 +407,7 @@ impl BufferExport {
     }
 
     /// A raw span for an export already checked for C contiguity.
-    fn span_ptr(&self) -> *const [u8] {
+    const fn span_ptr(&self) -> *const [u8] {
         ptr::slice_from_raw_parts(self.data.as_ptr().wrapping_offset(self.offset), self.nbytes)
     }
 
@@ -321,7 +450,7 @@ impl BufferExport {
         }
     }
 
-    fn root_owner(&self, fallback: Value) -> Value {
+    const fn root_owner(&self, fallback: Value) -> Value {
         let owner = self.object.get();
         if owner.is_missing() { fallback } else { owner }
     }
@@ -341,7 +470,11 @@ impl BufferExport {
     }
 
     const fn external_bytes(&self) -> usize {
-        self.format.capacity()
+        let format = match &self.format {
+            Cow::Borrowed(_) => 0,
+            Cow::Owned(text) => text.capacity(),
+        };
+        format
             + self.shape.capacity() * size_of::<usize>()
             + self.strides.capacity() * size_of::<isize>()
             + self.python.capacity() * size_of::<pep688::PythonExport>()
@@ -360,12 +493,47 @@ pub struct BufferProcs {
     pub get: unsafe fn(&mut Rt, Value, BufferFlags) -> PyResult<BufferExport>,
 }
 
+/// The roots an export guard links into its thread: the exporter in place, or a boxed list
+/// when a Python exporter adds its own. Boxed, so the linked range keeps its address while
+/// the guard moves; one allocation per guard.
+struct RootNode {
+    range: RootRange,
+    owner: Value,
+    more: Box<[Value]>,
+}
+
+impl RootNode {
+    /// Links the roots of `export` (acquired from `value`) into the running thread's list.
+    #[expect(
+        clippy::unnecessary_box_returns,
+        reason = "the thread's root list points into the node: it must not move"
+    )]
+    fn link(rt: &mut Rt, export: &BufferExport, value: Value) -> Box<Self> {
+        let mut node = Box::new(Self {
+            range: RootRange::new(ptr::null(), 0),
+            owner: export.root_owner(value),
+            more: Box::default(),
+        });
+        if !export.python.is_empty() {
+            node.more = export.roots(value).into_boxed_slice();
+        }
+        node.range = if node.more.is_empty() {
+            RootRange::new(&raw const node.owner, 1)
+        } else {
+            RootRange::new(node.more.as_ptr(), node.more.len())
+        };
+        // SAFETY: the boxed node and the slots its range covers keep their addresses until
+        // the guard unlinks it.
+        unsafe { rt.th.link_roots(&raw mut node.range) };
+        node
+    }
+}
+
 /// A runtime-borrowing export guard; moving it never moves its linked root registration.
 pub struct BufferView<'rt> {
     rt: &'rt mut Rt,
     export: Option<BufferExport>,
-    roots: Box<[Value]>,
-    range: Box<RootRange>,
+    node: Box<RootNode>,
 }
 
 impl BufferView<'_> {
@@ -444,7 +612,7 @@ impl BufferView<'_> {
     }
 
     fn into_export(mut self) -> (Value, BufferExport) {
-        let value = self.roots[0];
+        let value = self.node.owner;
         let export = self.export.take().expect("live buffer guard");
         (value, export)
     }
@@ -456,7 +624,7 @@ impl Drop for BufferView<'_> {
             export.release(self.rt);
         }
         // SAFETY: boxed node and slots were linked by get and have never moved or resized.
-        unsafe { self.rt.th.unlink_roots(&raw mut *self.range) };
+        unsafe { self.rt.th.unlink_roots(&raw mut self.node.range) };
     }
 }
 
@@ -467,36 +635,29 @@ impl BufferView<'_> {
     /// the bytes may be used while the GIL is released. Hand the closure only
     /// [`PinnedView::as_raw`] or [`PinnedView::as_raw_mut`], and call [`PinnedView::release`]
     /// on the same thread once the GIL is held again.
-    #[must_use]
     pub fn detach(self) -> PinnedView {
         let mut this = core::mem::ManuallyDrop::new(self);
         let export = this.export.take().expect("live buffer guard");
-        // SAFETY: `this` is never dropped, so each box is moved out exactly once; the root
+        // SAFETY: `this` is never dropped, so the box is moved out exactly once; the root
         // range stays at its boxed address, still linked into this thread's list.
-        let (roots, range) = unsafe {
-            (
-                core::ptr::read(&raw const this.roots),
-                core::ptr::read(&raw const this.range),
-            )
-        };
+        let node = unsafe { core::ptr::read(&raw const this.node) };
         PinnedView {
             export: Some(export),
-            _roots: roots,
-            range,
+            node,
         }
     }
 }
 
-/// A buffer export pinned across a release point ([`BufferView::detach`]): its exporter is
-/// rooted on the thread that detached it and its export count is raised until
-/// [`Self::release`]. Dropping it unreleased would leave a dangling root node: always
+/// A buffer export pinned across a release point ([`BufferView::detach`]).
+///
+/// Its exporter is rooted on the thread that detached it and its export count is raised
+/// until [`Self::release`]. Dropping it unreleased would leave a dangling root node: always
 /// release it.
 #[must_use = "a pinned view must be released with `PinnedView::release`"]
 pub struct PinnedView {
     export: Option<BufferExport>,
-    /// The rooted slots `range` covers.
-    _roots: Box<[Value]>,
-    range: Box<RootRange>,
+    /// The linked roots.
+    node: Box<RootNode>,
 }
 
 impl PinnedView {
@@ -536,7 +697,7 @@ impl PinnedView {
         }
         // SAFETY: the node was linked into this thread's list by `get` and has stayed at its
         // boxed address since; `rt.th` is that thread's state again (caller contract).
-        unsafe { rt.th.unlink_roots(&raw mut *self.range) };
+        unsafe { rt.th.unlink_roots(&raw mut self.node.range) };
     }
 }
 
@@ -705,15 +866,11 @@ fn with_export_roots<R>(
 /// Acquires a rooted, pinned bytes-like export for the guard's exclusive runtime borrow.
 pub fn get(rt: &mut Rt, value: Value, flags: BufferFlags) -> PyResult<BufferView<'_>> {
     let export = acquire(rt, value, flags)?;
-    let roots = export.roots(value).into_boxed_slice();
-    let mut range = Box::new(RootRange::new(roots.as_ptr(), roots.len()));
-    // SAFETY: boxes keep both the node and its covered slot at stable addresses until Drop.
-    unsafe { rt.th.link_roots(&raw mut *range) };
+    let node = RootNode::link(rt, &export, value);
     Ok(BufferView {
         rt,
         export: Some(export),
-        roots,
-        range,
+        node,
     })
 }
 
@@ -736,6 +893,7 @@ pub fn to_vec(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
 }
 
 /// Pins a C-contiguous exporter through a Python-capable callback (e.g. a ctypes audit hook).
+///
 /// The span is valid only inside `body`. Its address stays fixed but its contents need not:
 /// never hold a Rust slice of mutable backing storage across a callback or GIL handoff.
 pub fn with_contiguous_export<R>(
@@ -959,7 +1117,7 @@ unsafe fn export_view(rt: &mut Rt, value: Value, flags: BufferFlags) -> PyResult
         ));
     }
     if !flags.contains(BufferFlags::FORMAT) {
-        "B".clone_into(&mut export.format);
+        export.format = Cow::Borrowed("B");
     }
     if !flags.contains(BufferFlags::ND) {
         if !view.export.contiguous(Order::C) {
@@ -968,8 +1126,8 @@ unsafe fn export_view(rt: &mut Rt, value: Value, flags: BufferFlags) -> PyResult
                 "memoryview: underlying buffer is not C-contiguous",
             ));
         }
-        export.shape = vec![export.elements()];
-        export.strides = vec![export.itemsize as isize];
+        export.shape = Dims::one(export.elements());
+        export.strides = Dims::one(export.itemsize as isize);
     }
     export.add_lease(ExportCounter::acquire(&view.exports));
     Ok(export)
@@ -1008,16 +1166,79 @@ pub struct RawParts<'a> {
     pub strides: &'a [isize],
 }
 
-/// `memoryview.release()` of the memoryview `view` without the attribute lookup and call (the
-/// C API's `PyBuffer_Release` of a view it filled from a memoryview).
+/// A buffer export held by C code (the C API's `Py_buffer`), tied to no thread and no guard.
 ///
-/// # Errors
-/// `BufferError` while other views still use its export.
-pub fn release_memoryview(rt: &mut Rt, view: Value) -> PyResult<()> {
-    if native::get::<MemoryView>(&view).is_none() {
-        return Err(rt.raise(Exc::TypeError, "release_memoryview of a non-memoryview"));
+/// The holder keeps [`Self::roots`] reachable for the collector while it holds the export and
+/// calls [`Self::release`] exactly once, with the GIL held, in any order relative to its other
+/// exports. While held, the exporter's export count stays raised (a `bytearray` refuses to
+/// resize with `BufferError`, a `memoryview` refuses `release()`).
+#[must_use = "a held export must be released with `HeldExport::release`"]
+pub struct HeldExport {
+    export: BufferExport,
+    roots: HeldRoots,
+}
+
+/// The roots of a [`HeldExport`]: the exporter alone, inline (no allocation), or with the
+/// objects of a Python exporter's export.
+enum HeldRoots {
+    One([Value; 1]),
+    Many(Box<[Value]>),
+}
+
+impl HeldExport {
+    /// Acquires an export of `value` with the consumer's `flags` (Python `__buffer__` methods
+    /// included), as `memoryview` does.
+    ///
+    /// # Errors
+    /// `TypeError` for a value without the buffer protocol; `BufferError` when the export
+    /// cannot meet `flags`.
+    pub fn acquire(rt: &mut Rt, value: Value, flags: BufferFlags) -> PyResult<Self> {
+        let export = acquire(rt, value, flags)?;
+        let roots = if export.python.is_empty() {
+            HeldRoots::One([export.root_owner(value)])
+        } else {
+            HeldRoots::Many(export.roots(value).into_boxed_slice())
+        };
+        Ok(Self { export, roots })
     }
-    methods::release(rt, view).map(drop)
+
+    /// The values the collector must keep alive while the export is held: the exporter and
+    /// the objects of a Python exporter's export.
+    pub fn roots(&self) -> &[Value] {
+        match &self.roots {
+            HeldRoots::One(roots) => roots,
+            HeldRoots::Many(roots) => roots,
+        }
+    }
+
+    /// The export's address, length, element format and layout.
+    pub fn parts(&self) -> RawParts<'_> {
+        let export = &self.export;
+        RawParts {
+            buf: export.data.as_ptr().wrapping_offset(export.offset),
+            len: export.nbytes,
+            readonly: export.readonly,
+            itemsize: export.itemsize,
+            format: &export.format,
+            shape: &export.shape,
+            strides: &export.strides,
+        }
+    }
+
+    /// Bytes this export owns outside the heap (its layout vectors and root list).
+    pub fn external_bytes(&self) -> usize {
+        let roots = match &self.roots {
+            HeldRoots::One(_) => 0,
+            HeldRoots::Many(roots) => roots.len() * size_of::<Value>(),
+        };
+        self.export.external_bytes() + roots
+    }
+
+    /// Ends the export: the export count drops and a Python exporter's `__release_buffer__`
+    /// runs (an exception it raises stays pending).
+    pub fn release(self, rt: &mut Rt) {
+        self.export.release(rt);
+    }
 }
 
 /// The [`RawParts`] of a memoryview value; `None` for other values and released views.

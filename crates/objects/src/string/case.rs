@@ -94,9 +94,9 @@ fn convert_ascii(rt: &mut Rt, units: &[u8], conversion: Conversion) -> PyResult<
 /// `None` for the other conversions.
 fn convert_latin1(rt: &mut Rt, units: &[u8], conversion: Conversion) -> Option<PyResult<Value>> {
     let escapes = || {
-        units
-            .iter()
-            .fold(false, |found, &unit| found | matches!(unit, 0xB5 | 0xDF | 0xFF))
+        units.iter().fold(false, |found, &unit| {
+            found | matches!(unit, 0xB5 | 0xDF | 0xFF)
+        })
     };
     let lower = match conversion {
         Conversion::Lower => true,
@@ -233,7 +233,9 @@ pub(super) fn isprintable(_rt: &mut Rt, this: Value) -> PyResult<Value> {
             units.iter().all(|&unit| matches!(unit, b' '..=b'~')),
         ));
     }
-    Ok(Value::from_bool(code_points(text).all(unicode::isprintable)))
+    Ok(Value::from_bool(
+        code_points(text).all(unicode::isprintable),
+    ))
 }
 
 fn uniform_case(text: Gc<Str>, predicate: fn(u32) -> bool, lower: bool) -> bool {
