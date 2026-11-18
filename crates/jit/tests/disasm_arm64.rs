@@ -3,9 +3,10 @@
 //! spelling recorded in `disasm_arm64_exceptions.txt` where the goldens use a non-preferred
 //! spelling; PC-relative forms must report their absolute target.
 
+mod support;
+
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
 
 use jit::disasm::arm64::decode;
 
@@ -32,7 +33,7 @@ fn goldens_decode() {
         .filter(|line| !line.starts_with('#'))
         .filter_map(|line| line.split_once(" => "))
         .collect();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/arm64");
+    let dir = support::goldens("arm64");
     let mut paths: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())

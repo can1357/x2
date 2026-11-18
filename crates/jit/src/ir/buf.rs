@@ -52,6 +52,35 @@ pub struct IrBuf {
     snaps: Vec<SnapShot>,
     /// Snapshot map words.
     snapmap: Vec<SnapEntry>,
+    /// Index bounds of range iterators proved once in the pre-roll (jit-ir.md §11.2).
+    range_bounds: Vec<RangeBound>,
+    /// The first `RENAME` (the register allocator appends them after the trace body), so a
+    /// register lookup at an exit scans only from there.
+    first_rename: Option<IrRef>,
+    /// The class address of the iterator a `NEWITER` of kind 0 (list iterator) and 1 (tuple
+    /// iterator) makes, as the recorder found it (0 when it made none).
+    iter_classes: [u64; 2],
+}
+
+/// The items a range iterator has left, proved in range once in the pre-roll.
+///
+/// See jit-ir.md §11.2: every item a later step yields lies between the lowest and the highest index the
+/// bound checked, so the loop body needs no `ABC len` or `GE 0` check of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RangeBound {
+    /// The range iterator.
+    pub iterator: IrRef,
+    /// The sequence length the bound was checked against.
+    pub len: IrRef,
+    /// The index key at the bound: the loop's item (its slot's load, or the step's item).
+    pub current: IrRef,
+    /// Whether the step is positive (later items are larger).
+    pub ascending: bool,
+    /// The bound's own instructions: the step and the remaining count as `i64`, `remaining -
+    /// 1`, its product with the step, the last item, descending the item just yielded
+    /// (`current - step`), `GE lowest 0` and `ABC len highest` (`NONE` for one not emitted or
+    /// removed by FOLD). A loop body does not copy them while it keeps `len`.
+    pub members: [IrRef; 8],
 }
 
 impl IrBuf {
@@ -68,6 +97,9 @@ impl IrBuf {
             chain: [0; IrOp::COUNT],
             snaps: Vec::new(),
             snapmap: Vec::new(),
+            range_bounds: Vec::new(),
+            first_rename: None,
+            iter_classes: [0; 2],
         };
         for t in [IrType::NONE, IrType::FALSE, IrType::TRUE] {
             buf.push_const(IrIns::new(IrOp::KPRI, t, 0, 0), None);
@@ -94,6 +126,9 @@ impl IrBuf {
             chain: [0; IrOp::COUNT],
             snaps: Vec::new(),
             snapmap: Vec::new(),
+            range_bounds: Vec::new(),
+            first_rename: None,
+            iter_classes: [0; 2],
         }
     }
 
@@ -199,6 +234,9 @@ impl IrBuf {
             ins.prev = self.chain[ins.o as usize % IrOp::COUNT];
             self.chain[ins.o as usize % IrOp::COUNT] = r.0;
         }
+        if ins.op() == IrOp::RENAME && self.first_rename.is_none() {
+            self.first_rename = Some(r);
+        }
         self.insts.push(ins);
         r
     }
@@ -271,6 +309,37 @@ impl IrBuf {
             }
             self.snapmap.truncate(last.mapofs as usize);
             self.snaps.pop();
+        }
+        self.range_bounds
+            .retain(|bound| bound.members.iter().all(|member| *member < r));
+        if self.first_rename.is_some_and(|first| first >= r) {
+            self.first_rename = None;
+        }
+    }
+
+    /// The range bounds proved so far (jit-ir.md §11.2).
+    pub fn range_bounds(&self) -> &[RangeBound] {
+        &self.range_bounds
+    }
+
+    /// Records a range bound whose instructions are on the buffer.
+    pub fn add_range_bound(&mut self, bound: RangeBound) {
+        self.range_bounds.push(bound);
+    }
+
+    /// The class of the iterator a `NEWITER` of kind `kind` makes (0 list, 1 tuple), when the
+    /// recorder noted it ([`Self::note_iter_class`]).
+    pub fn iter_class(&self, kind: u16) -> Option<u64> {
+        self.iter_classes
+            .get(usize::from(kind))
+            .copied()
+            .filter(|class| *class != 0)
+    }
+
+    /// Notes the class address of the iterator a `NEWITER` of kind `kind` makes.
+    pub fn note_iter_class(&mut self, kind: u16, class: u64) {
+        if let Some(slot) = self.iter_classes.get_mut(usize::from(kind)) {
+            *slot = class;
         }
     }
 
@@ -583,8 +652,11 @@ impl IrBuf {
     /// snapshot number wins (LuaJIT `snap_renameref`, lj_snap.c:398-406).
     pub fn regsp(&self, snapno: u32, r: IrRef) -> (u8, u8) {
         let ins = self.ins(r);
+        let Some(first) = self.first_rename else {
+            return (ins.r(), ins.s());
+        };
         let mut best: Option<(u16, IrIns)> = None;
-        for rename_ref in self.inst_refs() {
+        for rename_ref in (first.0..self.nins().0).map(IrRef) {
             let rename = self.ins(rename_ref);
             if rename.op() == IrOp::RENAME
                 && rename.op1 == r.0

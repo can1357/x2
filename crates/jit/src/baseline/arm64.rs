@@ -22,10 +22,11 @@ use vm::code::CallCache;
 
 use super::plan::*;
 use super::{
-    Assembled, Far, Input, RECOMPILE_MISSES, RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, Shared,
-    allocate_instance, anchored_byte, dict_item, dict_remove, dict_store, enter_trace, get_iter,
-    instruction_len, list_append, membership, recompile, record_offsets, return_pcs, service,
-    step,
+    Assembled, Far, ITER_EXHAUSTED, ITER_ITEM, ITER_MISS, ITER_ROW, Input, RECOMPILE_MISSES,
+    RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, Shared, allocate_instance, anchored_byte,
+    build_list, build_tuple, dict_item, dict_leaf, dict_remove, dict_store, enter_trace, exc_match,
+    get_iter, instruction_len, iter_native, list_append, membership, recompile, record_offsets,
+    return_pcs, service, step,
 };
 use crate::emit::arm64::{
     self as a, AddSub, Addr, BranchReg, CcmpOperand, Cond, EmitError, Fpr, Gpr, IndexExt, IntMem,
@@ -102,6 +103,10 @@ const _: () = assert!(
     "a generic step loads pc and base as a pair"
 );
 const _: () = assert!(
+    objects::dict::MODE_GENERAL == 1,
+    "the inline dict probe tests the general mode as bit 0"
+);
+const _: () = assert!(
     SHARED_RUNNING == 0,
     "slots find the shared block through `running`"
 );
@@ -126,6 +131,8 @@ enum Target {
     Label(Label),
     /// A runtime stub (linked when the code is placed).
     Far(Far),
+    /// An entry of the constant pool after the code (`ldr xt, literal`).
+    Pool(usize),
 }
 
 /// A forward assembler with two sections and labels.
@@ -136,6 +143,8 @@ struct Asm {
     section: Section,
     labels: Vec<Option<(Section, usize)>>,
     fixups: Vec<(Section, usize, Target)>,
+    /// The 64-bit constants literal loads read, placed after the code.
+    pool: Vec<u64>,
     ok: bool,
 }
 
@@ -147,6 +156,7 @@ impl Asm {
             section: Section::Hot,
             labels: Vec::new(),
             fixups: Vec::new(),
+            pool: Vec::new(),
             ok: true,
         }
     }
@@ -231,12 +241,26 @@ impl Asm {
         self.put(a::mov(X, rd, rn));
     }
 
+    /// `rd = value`: a `movz`/`movn`/`movk` sequence of at most two instructions, else one
+    /// literal load from the constant pool after the code.
     fn imm(&mut self, rd: Gpr, value: u64) {
         match a::imm_sequence(rd, value) {
-            Ok(sequence) => {
+            Ok(sequence) if sequence.words().len() <= 2 => {
                 for &word in sequence.words() {
                     self.words().push(word);
                 }
+            }
+            Ok(_) => {
+                let index = match self.pool.iter().position(|&entry| entry == value) {
+                    Some(index) => index,
+                    None => {
+                        self.pool.push(value);
+                        self.pool.len() - 1
+                    }
+                };
+                let at = (self.section, self.words().len());
+                self.put(a::ldr_literal(a::Literal::X, rd, 0));
+                self.fixups.push((at.0, at.1, Target::Pool(index)));
             }
             Err(error) => self.put(Err(error)),
         }
@@ -273,8 +297,8 @@ impl Asm {
     }
 
     /// The code: both sections, labels resolved; with the label positions (in words) and the
-    /// runtime branches (in bytes).
-    fn finish(mut self) -> Option<(Vec<u8>, Vec<usize>, Vec<(usize, Far)>)> {
+    /// runtime branches (in bytes), and the bytes before the constant pool.
+    fn finish(mut self) -> Option<(Vec<u8>, Vec<usize>, Vec<(usize, Far)>, usize)> {
         let hot_len = self.hot.len();
         let position = |at: (Section, usize)| match at.0 {
             Section::Hot => at.1,
@@ -282,6 +306,15 @@ impl Asm {
         };
         let mut words = core::mem::take(&mut self.hot);
         words.append(&mut self.cold);
+        // The constant pool, 8-byte aligned (`brk` padding).
+        if words.len() % 2 != 0 {
+            words.push(a::brk(0));
+        }
+        let pool = words.len();
+        for &value in &self.pool {
+            words.push(value as u32);
+            words.push((value >> 32) as u32);
+        }
         let mut far = Vec::new();
         for &(section, index, target) in &self.fixups {
             let at = position((section, index));
@@ -292,6 +325,14 @@ impl Asm {
                     words[at] = a::with_branch_offset(words[at], offset).ok()?;
                 }
                 Target::Far(target) => far.push((at * 4, target)),
+                Target::Pool(index) => {
+                    // `ldr xt, literal`: imm19 words at bits 5..24, within ±1 MiB.
+                    let offset = (pool + index * 2) as i64 - at as i64;
+                    if !(-(1 << 18)..1 << 18).contains(&offset) {
+                        return None;
+                    }
+                    words[at] = words[at] & !(0x7_ffff << 5) | ((offset as u32 & 0x7_ffff) << 5);
+                }
             }
         }
         if !self.ok {
@@ -303,7 +344,7 @@ impl Asm {
             .map(|label| label.map_or(0, position))
             .collect();
         let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        Some((bytes, labels, far))
+        Some((bytes, labels, far, pool * 4))
     }
 }
 
@@ -349,6 +390,11 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
         service_stub,
         trace_stub,
         recompile_stub,
+        traced,
+        traced_not,
+        run,
+        run_header,
+        run_common,
     ] = core::array::from_fn(|_| asm.label());
 
     // The direct entry: handler registers, `x20` = the claimed slot, lr = the driver's.
@@ -453,7 +499,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.cbz(false, X, TABLE, tramp_return);
     asm.mov(HPC, X0);
     pop_activation(&mut asm);
-    asm.imm(X16, (vm::jit_api::jit_resume as usize) as u64);
+    asm.imm(X16, (vm::jit_api::jit_resume as *const () as usize) as u64);
     asm.put(a::branch_reg(BranchReg::Br, X16));
 
     // Move to the code of `x0` in the frame at BASE.
@@ -464,7 +510,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.mem(IntMem::Ldrb, X16, TH, ALLOWED);
     asm.cbz(false, W, X16, exit_continue);
     asm.ldr(X16, KBASE, K_BASELINE);
-    asm.cbz(false, X, X16, exit_continue);
+    asm.cbz(false, X, X16, traced);
     asm.ldr(X17, X16, record_offsets::WORDS as i64);
     asm.ldr(X9, X16, record_offsets::NBYTES as i64);
     asm.put(a::add_shifted(AddSub::Sub, X, X17, X0, X17, Shift::Lsl, 0));
@@ -480,6 +526,112 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.ldr(X16, X16, record_offsets::START as i64);
     asm.put(a::add_shifted(AddSub::Add, X, X16, X16, X9, Shift::Lsl, 0));
     asm.put(a::branch_reg(BranchReg::Br, X16));
+    // Code without machine code of this tier at a function-entry trace's anchor (a callee
+    // entered from a template or a generic step): the trace runs from here, so its return
+    // comes back through the transfer instead of the interpreter and a re-entry anchor. An
+    // exit at the anchor itself continues in the interpreter, as it would there.
+    asm.bind(traced);
+    asm.mem(IntMem::Ldrb, X17, X0, 0);
+    asm.put(a::cmp_imm(W, X17, u32::from(vm::jit_api::JENTER), false));
+    asm.b_cond(Cond::Ne, exit_continue);
+    asm.str(X0, Gpr::FP, F_PC);
+    asm.mov(X2, X0);
+    asm.mov(X0, SHARED);
+    asm.mov(X1, TH);
+    asm.mov(X3, BASE);
+    asm.mov(X4, Gpr::ZR);
+    let trace_entry: HelperFn = enter_trace;
+    asm.imm(X16, (trace_entry as usize) as u64);
+    asm.put(a::branch_reg(BranchReg::Blr, X16));
+    asm.cbz(false, X, X0, traced_not);
+    asm.put(a::cmp_imm(X, X0, STEP_TRANSFER as u32, false));
+    asm.b_cond(Cond::Ne, leave);
+    asm.ldr(X16, TH, TH_PC);
+    asm.ldr(X17, Gpr::FP, F_PC);
+    asm.put(a::cmp(X, X16, X17, Shift::Lsl, 0));
+    asm.b_cond(Cond::Ne, leave);
+    asm.ldr(X0, TH, TH_PC);
+    asm.ldr(BASE, TH, TH_BASE);
+    asm.b(Target::Label(exit_continue));
+    asm.bind(traced_not);
+    asm.ldr(X0, Gpr::FP, F_PC);
+    asm.b(Target::Label(exit_continue));
+
+    // A generic run (`bl` from a function's code): x20 = the first word's `pc` past its core
+    // word, x17 = the run's stop word. The handler gets the interpreter's registers (`ins` in
+    // w25, the stop as its table in x23); the tier's registers come back from the activation
+    // frame; the handler's status returns in x0. `run_header` takes the canonical word in w9
+    // for a word that may carry an anchor byte (a loop header, the entry, a call's return
+    // address).
+    // Under an anchor byte the word runs with the byte the anchor saved NOW
+    // ([`anchored_byte`]): a site requickened since compilation runs its current plan's
+    // handler (a handler trusts its site record to be of its own form), and none saved runs
+    // the canonical word.
+    let canonical = asm.label();
+    asm.bind(run_header);
+    asm.mem(IntMem::LdrW, INS, HPC, -4);
+    asm.put(a::logical_imm(Logic::And, W, X16, INS, 0xff));
+    let jloop = u32::from(vm::jit_api::JLOOP);
+    asm.put(a::add_imm(AddSub::Sub, W, X16, X16, jloop, false));
+    let span = u32::from(vm::jit_api::JSTITCH - vm::jit_api::JLOOP);
+    asm.put(a::cmp_imm(W, X16, span, false));
+    asm.b_cond(Cond::Hi, run_common);
+    asm.str(Gpr::LR, Gpr::FP, F_LR);
+    asm.str(X17, Gpr::FP, F_PC);
+    asm.str(X9, Gpr::FP, F_CANON);
+    asm.mov(X0, TH);
+    asm.put(a::add_imm(AddSub::Sub, X, X1, HPC, 4, false));
+    let saved: unsafe extern "C" fn(*mut Thread, *const Ins) -> u64 = anchored_byte;
+    asm.imm(X16, (saved as usize) as u64);
+    asm.put(a::branch_reg(BranchReg::Blr, X16));
+    asm.ldr(X9, Gpr::FP, F_CANON);
+    asm.ldr(X17, Gpr::FP, F_PC);
+    asm.ldr(Gpr::LR, Gpr::FP, F_LR);
+    asm.put(a::cmp_imm(X, X0, 0xff, false));
+    asm.b_cond(Cond::Hi, canonical);
+    asm.put(a::logical_imm(Logic::And, W, X9, X9, 0xffff_ff00));
+    asm.put(a::logical_reg(Logic::Orr, W, X9, X9, X0, Shift::Lsl, 0));
+    asm.bind(canonical);
+    asm.mov(INS, X9);
+    asm.b(Target::Label(run_common));
+    asm.bind(run);
+    asm.mem(IntMem::LdrW, INS, HPC, -4);
+    asm.bind(run_common);
+    asm.str(Gpr::LR, Gpr::FP, F_LR);
+    asm.put(a::logical_imm(Logic::And, W, X16, INS, 0xff));
+    asm.put(a::ldst(
+        IntMem::LdrX,
+        X16,
+        Addr::Index(QUICK, X16, IndexExt::Lsl, true),
+    ));
+    asm.mov(TABLE, X17);
+    asm.put(a::ldst_pair(
+        PairOp::StpX,
+        BASE,
+        KBASE,
+        PairAddr::Offset(Gpr::FP, F_BASE),
+    ));
+    asm.put(a::branch_reg(BranchReg::Blr, X16));
+    asm.put(a::ldst_pair(
+        PairOp::LdpX,
+        SHARED,
+        TABLE,
+        PairAddr::Offset(Gpr::FP, F_SHARED),
+    ));
+    asm.put(a::ldst_pair(
+        PairOp::LdpX,
+        TH,
+        QUICK,
+        PairAddr::Offset(Gpr::FP, F_TH),
+    ));
+    asm.put(a::ldst_pair(
+        PairOp::LdpX,
+        BASE,
+        KBASE,
+        PairAddr::Offset(Gpr::FP, F_BASE),
+    ));
+    asm.ldr(Gpr::LR, Gpr::FP, F_LR);
+    asm.put(a::branch_reg(BranchReg::Ret, Gpr::LR));
 
     // After a generic step that did not fall through: `x0` is its status.
     asm.bind(leave);
@@ -523,7 +675,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.put(a::branch_reg(BranchReg::Br, X16));
 
     let labels = asm.labels.clone();
-    let (bytes, positions, far) = asm.finish()?;
+    let (bytes, positions, far, _) = asm.finish()?;
     if !far.is_empty() || labels.iter().any(Option::is_none) {
         return None;
     }
@@ -541,6 +693,8 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
             service: at(service_stub),
             enter_trace: at(trace_stub),
             recompile: at(recompile_stub),
+            run: at(run),
+            run_header: at(run_header),
         },
     ))
 }
@@ -550,23 +704,26 @@ type HelperFn =
     unsafe extern "C" fn(*const Shared, *mut Thread, *const Ins, *mut Value, *const Ins) -> u64;
 
 /// Bytes of an activation's native frame: the frame record, then the words a generic step
-/// reloads after the stepping handler (which preserves only `fp`), at [`F_SHARED`] ..
-/// [`F_KBASE`].
-const ACTIVATION: i64 = 80;
-/// Activation-frame slot of the shared block (`x19`).
+/// reloads after the stepping handler (which preserves only `fp`). The slots are stored and
+/// loaded in pairs: the shared block (`x19`) at [`F_SHARED`] with the thread's dispatch
+/// table (`x23`) at +8, TH (`x24`) at [`F_TH`] with the quick-step table (`x26`) at +8,
+/// BASE at [`F_BASE`] with KBASE at +8.
+const ACTIVATION: i64 = 96;
+/// Activation-frame slot of the shared block (`x19`; the dispatch table follows).
 const F_SHARED: i64 = 16;
-/// Activation-frame slot of the thread's dispatch table (`x23`).
-const F_TABLE: i64 = 24;
-/// Activation-frame slot of TH (`x24`).
+/// Activation-frame slot of TH (`x24`; the quick-step table follows).
 const F_TH: i64 = 32;
-/// Activation-frame slot of the quick-step table (`x26`).
-const F_QUICK: i64 = 40;
 /// Activation-frame slot of the address of `VmThread::baseline_allowed`.
 const F_ALLOWED: i64 = 48;
-/// Activation-frame slot where a generic step keeps BASE (then KBASE at [`F_KBASE`]).
+/// Activation-frame slot where a generic step keeps BASE (KBASE follows).
 const F_BASE: i64 = 56;
-/// Activation-frame slot where a generic step keeps KBASE.
-const F_KBASE: i64 = 64;
+/// Activation-frame slot where the transfer keeps the pc of a function-entry trace it enters.
+const F_PC: i64 = 72;
+/// Activation-frame slot where a generic run keeps the link register of its function's
+/// `bl`.
+const F_LR: i64 = 80;
+/// Activation-frame slot where `run_header` keeps the canonical word across its call.
+const F_CANON: i64 = 88;
 /// The quick-step table register.
 const QUICK: Gpr = reg(26);
 
@@ -722,16 +879,19 @@ fn compile(input: &Input<'_>, runs: Runs) -> Option<Assembled> {
     compiler.asm.put(Ok(a::brk(0)));
     let pcs = compiler.pcs.clone();
     let generic = core::mem::take(&mut compiler.generic);
-    let (bytes, positions, far) = compiler.asm.finish()?;
+    let (bytes, positions, far, pool) = compiler.asm.finish()?;
     let mut map = vec![0_u32; words];
     for start in starts {
         map[start] = u32::try_from(positions[pcs[start].0] * 4).ok()?;
     }
+    let hot = positions[pcs[words].0] * 4;
     Some(Assembled {
         bytes,
         map,
         far,
         generic,
+        hot,
+        pool,
     })
 }
 
@@ -776,21 +936,28 @@ impl Compiler<'_, '_> {
             Op::NOT => self.not(pc, len, ins),
             Op::NEG => self.neg(pc, len, ins),
             Op::UNPACK => self.unpack(pc, len, ins),
-            Op::GET_ITEM | Op::GET_ITEM_LIST_INT | Op::GET_ITEM_TUPLE_INT => {
+            // A canonical `GET_ITEM`/`SET_ITEM` the interpreter did not specialise holds
+            // keys its templates miss on (slices): the generic step, counted toward a
+            // recompilation once the site quickens.
+            Op::GET_ITEM_LIST_INT | Op::GET_ITEM_TUPLE_INT | Op::GET_ITEM_STR_INT => {
                 self.get_item(pc, len, ins, Operand::R(ins.c()))
             }
             Op::GET_ITEM_K => self.get_item(pc, len, ins, Operand::K(ins.c())),
             Op::GET_ITEM_DICT => self.get_dict(pc, len, ins, Operand::R(ins.c())),
-            Op::SET_ITEM | Op::SET_ITEM_LIST_INT => self.set_item(pc, len, ins),
+            Op::SET_ITEM_LIST_INT => self.set_item(pc, len, ins),
             Op::SET_ITEM_DICT => self.set_dict(pc, len, ins),
             Op::DEL_ITEM => self.del_item(pc, len, ins),
             Op::ITER_NEXT_RANGE => self.iter_range(pc, len, ins),
+            Op::ITER_NEXT_NATIVE => self.iter_next_native(pc, len, ins),
+            Op::ITER_NEXT_GEN => self.iter_gen(pc, len, ins),
+            Op::YIELD => self.yield_value(pc, len, ins),
+            Op::SEND => self.send(pc, len, ins),
+            Op::EXC_ENTER => self.exc_handled(pc, len, ins, true),
+            Op::EXC_LEAVE => self.exc_handled(pc, len, ins, false),
+            Op::EXC_MATCH => self.exception_match(pc, len, ins),
+            Op::BUILD_LIST => self.build(pc, len, ins, false),
+            Op::BUILD_TUPLE => self.build(pc, len, ins, true),
             Op::LOAD_GLOBAL_CACHED => self.load_global(pc, len, ins),
-            Op::CALL_PY_EXACT | Op::CALL_METHOD_PY_EXACT
-                if frameless_py_site(self.input, pc) =>
-            {
-                false
-            }
             Op::CALL | Op::CALL_PY_EXACT if !self.input.deopt => self.call(pc, len, ins, false),
             Op::CALL_METHOD_NATIVE if !self.input.deopt => self.call_native_method(pc, len, ins),
             Op::CALL_NATIVE if !self.input.deopt => self.call_native(pc, len, ins),
@@ -932,52 +1099,18 @@ impl Compiler<'_, '_> {
     /// runs its canonical word instead (no saved-byte lookup).
     fn quick_step(&mut self, pc: usize, stop: usize) {
         self.asm.add_const(HPC, KBASE, self.delta(pc) + 4);
-        self.asm.mem(IntMem::LdrW, INS, HPC, -4);
+        self.asm.add_const(X17, KBASE, self.delta(stop));
         let loops = self.input.code.loops();
         let header = pc == 0
             || self.returns[pc]
             || loops.contains(&(pc as u32))
             || (pc > 0 && loops.contains(&(pc as u32 - 1)));
         if header {
-            let plain = self.asm.label();
-            self.asm.put(a::logical_imm(Logic::And, W, X16, INS, 0xff));
-            let jloop = u32::from(vm::jit_api::JLOOP);
-            self.asm
-                .put(a::add_imm(AddSub::Sub, W, X17, X16, jloop, false));
-            self.asm.put(a::cmp_imm(W, X17, 2, false));
-            self.asm.b_cond(Cond::Hi, plain);
-            self.asm.imm(INS, u64::from(self.input.canon[pc].bits()));
-            self.asm.bind(plain);
+            self.asm.imm(X9, u64::from(self.input.canon[pc].bits()));
+            self.asm.branch(a::bl(0), Target::Far(Far::RunHeader));
+        } else {
+            self.asm.branch(a::bl(0), Target::Far(Far::Run));
         }
-        self.asm.put(a::logical_imm(Logic::And, W, X16, INS, 0xff));
-        self.asm.put(a::ldst(
-            IntMem::LdrX,
-            X16,
-            Addr::Index(QUICK, X16, IndexExt::Lsl, true),
-        ));
-        self.asm.add_const(TABLE, KBASE, self.delta(stop));
-        self.asm.put(a::ldst_pair(
-            PairOp::StpX,
-            BASE,
-            KBASE,
-            PairAddr::Offset(Gpr::FP, F_BASE),
-        ));
-        self.asm.put(a::branch_reg(BranchReg::Blr, X16));
-        let shared = PairAddr::Offset(Gpr::FP, F_SHARED);
-        self.asm
-            .put(a::ldst_pair(PairOp::LdpX, SHARED, TABLE, shared));
-        self.asm.put(a::ldst_pair(
-            PairOp::LdpX,
-            TH,
-            QUICK,
-            PairAddr::Offset(Gpr::FP, F_TH),
-        ));
-        self.asm.put(a::ldst_pair(
-            PairOp::LdpX,
-            BASE,
-            KBASE,
-            PairAddr::Offset(Gpr::FP, F_BASE),
-        ));
         let exited = self.to_exited;
         self.asm.put(a::cmn_imm(X, X0, RUN_STOP_NEG, false));
         self.asm.b_cond(Cond::Ne, exited);
@@ -1294,8 +1427,8 @@ impl Compiler<'_, '_> {
                 };
                 self.string_equality(equal, unequal, slow);
             }
-            self.to_double(X0, X2, D0, slow);
-            self.to_double(X1, X3, D1, slow);
+            self.load_double(X0, X2, D0, slow);
+            self.load_double(X1, X3, D1, slow);
             self.asm.put(Ok(a::fcmp(false, D0, Some(D1))));
             self.asm.b_cond(float_cond, taken);
             return true;
@@ -1349,7 +1482,7 @@ impl Compiler<'_, '_> {
     /// Falls through, with `x0`..`x3` and `x16` kept, unless both are exact strings.
     fn string_equality(&mut self, equal: Label, unequal: Label, slow: Label) {
         let strings = self.asm.label();
-        // `x16` keeps `INT_HI` for `to_double` after the fall-through.
+        // `x16` keeps `INT_HI` for `load_double` after the fall-through.
         self.asm.imm(X17, STR_HI);
         self.asm.put(a::cmp(X, X2, X17, Shift::Lsl, 0));
         self.asm
@@ -1540,8 +1673,8 @@ impl Compiler<'_, '_> {
             self.asm.str(X6, BASE, dest as i64 * 8);
             return true;
         }
-        self.to_double(X0, X2, D0, slow);
-        self.to_double(X1, X3, D1, slow);
+        self.load_double(X0, X2, D0, slow);
+        self.load_double(X1, X3, D1, slow);
         let fop = match op {
             Arith::Add => a::Fp2::Fadd,
             Arith::Sub => a::Fp2::Fsub,
@@ -1568,7 +1701,7 @@ impl Compiler<'_, '_> {
 
     /// `double = number` for the value in `value` whose `bits >> 47` is in `tag` (x16 holds
     /// `INT_HI`): an immediate int converted exactly, a float as is; else `slow`.
-    fn to_double(&mut self, value: Gpr, tag: Gpr, double: Fpr, slow: Label) {
+    fn load_double(&mut self, value: Gpr, tag: Gpr, double: Fpr, slow: Label) {
         let int = self.asm.label();
         let done = self.asm.label();
         self.asm.put(a::cmp(X, tag, X16, Shift::Lsl, 0));
@@ -1750,6 +1883,13 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Eq, to);
     }
 
+    /// Branches to `slow` unless `w4` is `version`.
+    fn off_version(&mut self, version: u32, slow: Label) {
+        self.asm.imm(X16, u64::from(version));
+        self.asm.put(a::cmp(W, X4, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+    }
+
     /// `x6` = inline value `index` of the `Instance` at `x2`, or `slow` when it is beyond the
     /// instance's used slots or unset.
     fn inline_value(&mut self, index: u32, slow: Label) -> bool {
@@ -1785,14 +1925,22 @@ impl Compiler<'_, '_> {
         if !self.heap_version(source, slow) {
             return false;
         }
-        let arms: Vec<Label> = plans.iter().map(|_| self.asm.label()).collect();
+        let Some(last) = plans.len().checked_sub(1) else {
+            self.asm.b(Target::Label(slow));
+            return true;
+        };
+        let arms: Vec<Label> = plans[..last].iter().map(|_| self.asm.label()).collect();
         for (&(version, _), &arm) in plans.iter().zip(&arms) {
             self.on_version(version, arm);
         }
-        self.asm.b(Target::Label(slow));
-        for (&(_, hit), &arm) in plans.iter().zip(&arms) {
-            self.asm.bind(arm);
-            match hit {
+        // The last plan's hit follows its guard; the other hits jump to `done`, but for the
+        // one emitted last (the caller binds `done` after the chain).
+        self.off_version(plans[last].0, slow);
+        for plan in core::iter::once(last).chain(0..last) {
+            if plan != last {
+                self.asm.bind(arms[plan]);
+            }
+            match plans[plan].1 {
                 Hit::Inline(index) => {
                     if !self.inline_value(index, slow) {
                         return false;
@@ -1826,7 +1974,9 @@ impl Compiler<'_, '_> {
                     self.asm.imm(X6, bits);
                 }
             }
-            self.asm.b(Target::Label(done));
+            if plan != last.saturating_sub(1) {
+                self.asm.b(Target::Label(done));
+            }
         }
         true
     }
@@ -1881,13 +2031,10 @@ impl Compiler<'_, '_> {
             return false;
         }
         let slow = self.ic_slow(pc, len);
-        let hit = self.asm.label();
         if !self.heap_version(ins.b(), slow) {
             return false;
         }
-        self.on_version(version, hit);
-        self.asm.b(Target::Label(slow));
-        self.asm.bind(hit);
+        self.off_version(version, slow);
         self.asm.ldr(X7, BASE, ins.a() as i64 * 8);
         self.guard_element_store(X2, X7, slow);
         // `used > index`: overwrite a set slot; `used == index < limit`: append the next
@@ -2195,8 +2342,10 @@ impl Compiler<'_, '_> {
     }
 
     /// `GET_ITEM_DICT`, and `GET_ITEM_K` with a str constant: `R[A] = R[B][key]` for an exact
-    /// dict through [`dict_item`] (no Python, no allocation, so nothing is published); a miss
-    /// takes the generic step.
+    /// dict. The first probe runs inline as `dict::probe_first` (an immediate int or a str
+    /// with its hash cached, a one-byte index table, the identical key in the first slot);
+    /// anything else asks [`dict_item`] (no Python, no allocation, so nothing is published),
+    /// and a miss there takes the generic step.
     fn get_dict(&mut self, pc: usize, len: usize, ins: Ins, key: Operand) -> bool {
         if ins.a() * 8 > MAX_SLOT_BYTES || len != 2 {
             return false;
@@ -2205,18 +2354,80 @@ impl Compiler<'_, '_> {
         if !self.load(X1, Operand::R(ins.b())) || !self.load(X2, key) {
             return false;
         }
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X3, X1, 47));
-        self.asm.imm(X16, DICT_HI);
-        self.asm.put(a::cmp(X, X3, X16, Shift::Lsl, 0));
-        self.asm.b_cond(Cond::Ne, slow);
+        let (string, hashed, general, compare) = (
+            self.asm.label(),
+            self.asm.label(),
+            self.asm.label(),
+            self.asm.label(),
+        );
+        let (helper, done) = (self.asm.label(), self.asm.label());
+        self.dict_guard(X1, slow);
+        // The hash in `x4`.
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X5, X2, 47));
+        self.asm.imm(X16, INT_HI);
+        self.asm.put(a::cmp(X, X5, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, string);
+        self.asm.put(a::shift_imm(Shift::Lsl, X, X4, X2, 17));
+        self.asm.put(a::shift_imm(Shift::Asr, X, X4, X4, 17));
+        self.asm.b(Target::Label(hashed));
+        self.asm.bind(string);
+        self.asm.imm(X16, STR_HI);
+        self.asm.put(a::cmp(X, X5, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, helper);
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X6, X2, Value::PAYLOAD_MASK));
+        self.asm.ldr(X4, X6, STR_HASH);
+        self.asm.bind(hashed);
+        self.asm.put(a::cmn_imm(X, X4, 1, false));
+        self.asm.b_cond(Cond::Eq, helper);
+        // The first slot of a one-byte index table.
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X6, X1, Value::PAYLOAD_MASK));
+        self.asm.ldr(X7, X6, DICT_SLOTS);
+        self.asm.put(a::add_imm(AddSub::Sub, X, X8, X7, 1, false));
+        self.asm
+            .put(a::cmp_imm(X, X8, (DICT_BYTE_SLOTS - 1) as u32, false));
+        self.asm.b_cond(Cond::Hi, helper);
+        self.asm
+            .put(a::logical_reg(Logic::And, X, X8, X8, X4, Shift::Lsl, 0));
+        self.asm.ldr(X9, X6, DICT_INDICES);
+        self.asm.put(a::ldst(
+            IntMem::Ldrb,
+            X9,
+            Addr::Index(X9, X8, IndexExt::Lsl, false),
+        ));
+        self.asm.put(a::cmp_imm(W, X9, DICT_BYTE_SENTINEL, false));
+        self.asm.b_cond(Cond::Hs, helper);
+        self.asm.ldr(X10, X6, DICT_ENTRIES);
+        self.asm.mem(IntMem::Ldrb, X11, X6, DICT_MODE);
+        self.asm.tbz(true, X11, 0, general);
+        // Compact entries: key, value.
+        self.asm
+            .put(a::add_shifted(AddSub::Add, X, X10, X10, X9, Shift::Lsl, 4));
+        self.asm.b(Target::Label(compare));
+        // General entries: hash, key, value.
+        self.asm.bind(general);
+        self.asm
+            .put(a::add_shifted(AddSub::Add, X, X12, X9, X9, Shift::Lsl, 1));
+        self.asm
+            .put(a::add_shifted(AddSub::Add, X, X10, X10, X12, Shift::Lsl, 3));
+        self.asm.put(a::add_imm(AddSub::Add, X, X10, X10, 8, false));
+        self.asm.bind(compare);
+        self.asm.ldr(X12, X10, 0);
+        self.asm.put(a::cmp(X, X12, X2, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, helper);
+        self.asm.ldr(X0, X10, 8);
+        self.asm.bind(done);
+        self.asm.str(X0, BASE, ins.a() as i64 * 8);
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(helper);
         self.asm.mov(X0, TH);
         let probe: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 = dict_item;
         self.asm.imm(X16, (probe as usize) as u64);
         self.asm.put(a::branch_reg(BranchReg::Blr, X16));
-        self.asm.imm(X16, Value::MISSING.to_bits());
-        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
-        self.asm.b_cond(Cond::Eq, slow);
-        self.asm.str(X0, BASE, ins.a() as i64 * 8);
+        self.missing_slow(slow);
+        self.asm.b(Target::Label(done));
+        self.asm.section = section;
         true
     }
 
@@ -2691,6 +2902,552 @@ impl Compiler<'_, '_> {
         true
     }
 
+    /// `ITER_NEXT_GEN`: an exact generator that is created or suspended, with at most
+    /// `LEAF_SLOTS` image slots, is resumed as `generator::resume_from_iter` does (its `GEN`
+    /// frame pushed above this frame's top with `INFO_ITER_RESUMER`, the image copied, its
+    /// handled-exception entry linked), and the transfer continues at its resume point; a
+    /// finished one exhausts the loop; anything else takes the generic step.
+    fn iter_gen(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        if self.iter_target(pc, len, ins).is_none() {
+            return false;
+        }
+        let top = ((self.input.code.framesize() + abi::FRAME_HEADER_SLOTS) * 8) as i64;
+        if ins.b() * 8 > MAX_SLOT_BYTES || top >= 1 << 24 {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        let next = self.pcs[pc + len];
+        if !self.iterator_of(ins.b(), self.input.generator, slow) {
+            return false;
+        }
+        // x1 = the object.
+        self.asm.mem(IntMem::Ldrb, X2, X1, GEN_STATE);
+        self.asm
+            .put(a::cmp_imm(W, X2, u32::from(GEN_FINISHED), false));
+        self.asm.b_cond(Cond::Eq, next);
+        self.asm
+            .put(a::cmp_imm(W, X2, u32::from(GEN_SUSPENDED), false));
+        self.asm.b_cond(Cond::Hi, slow);
+        let flags = vm::generator::INFO_ITER_RESUMER;
+        self.resume_gen(pc, len, ins.a(), flags, None, slow);
+        true
+    }
+
+    /// `SEND` (`yield from`), as the interpreter's fast variant: with no poll pending, an
+    /// exact generator that is suspended, or created with `None` sent, is resumed as
+    /// `generator::resume_from_send` does ([`Self::resume_gen`], no `FrameInfo` flags); a
+    /// finished one makes `R[A] = None` and jumps; with `None` sent, an exact list or tuple
+    /// iterator steps as `iter_cached::exact_sequence_next` (the item to `R[A]`, or `None`
+    /// and the jump once exhausted); anything else takes the generic step.
+    fn send(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let (dest, delegate, sent) = (ins.a(), ins.b(), ins.c());
+        let top = ((self.input.code.framesize() + abi::FRAME_HEADER_SLOTS) * 8) as i64;
+        let slots = [dest, delegate, sent];
+        if len != 2 || slots.iter().any(|&slot| slot * 8 > MAX_SLOT_BYTES) || top >= 1 << 24 {
+            return false;
+        }
+        let displacement = self.input.canon[pc + 1].x_displacement();
+        let Some(target) = self.target(pc, len, displacement) else {
+            return false;
+        };
+        let slow = self.slow(pc, len);
+        let taken = self.taken(pc, target);
+        let next = self.pcs[pc + len];
+        let [
+            sequence,
+            resume,
+            finished,
+            typed,
+            tuple,
+            have,
+            end,
+            exhausted,
+        ] = core::array::from_fn(|_| self.asm.label());
+        self.asm.mem(IntMem::LdrW, X12, TH, TH_POLL);
+        self.asm.cbz(true, W, X12, slow);
+        self.asm.ldr(X0, BASE, delegate as i64 * 8);
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X1, X0, 47));
+        self.asm.imm(X16, HEAP_HI);
+        self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Lo, slow);
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X1, X0, Value::PAYLOAD_MASK));
+        self.asm.ldr(X2, X1, HDR_TY);
+        self.asm.imm(X16, self.input.generator as u64);
+        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, sequence);
+        self.asm.mem(IntMem::Ldrb, X3, X1, GEN_STATE);
+        self.asm
+            .put(a::cmp_imm(W, X3, u32::from(GEN_SUSPENDED), false));
+        self.asm.b_cond(Cond::Eq, resume);
+        self.asm
+            .put(a::cmp_imm(W, X3, u32::from(GEN_FINISHED), false));
+        self.asm.b_cond(Cond::Eq, finished);
+        self.asm
+            .put(a::cmp_imm(W, X3, u32::from(GEN_RUNNING), false));
+        self.asm.b_cond(Cond::Eq, slow);
+        // Created: only `None` may be sent.
+        self.asm.ldr(X4, BASE, sent as i64 * 8);
+        self.asm.imm(X16, NONE);
+        self.asm.put(a::cmp(X, X4, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.bind(resume);
+        self.resume_gen(pc, len, dest, 0, Some(sent), slow);
+        self.asm.bind(finished);
+        self.asm.imm(X4, NONE);
+        self.asm.str(X4, BASE, dest as i64 * 8);
+        self.asm.b(Target::Label(taken));
+        // `yield from` a list or tuple with nothing sent (x2 = the iterator's type).
+        self.asm.bind(sequence);
+        self.asm.ldr(X4, BASE, sent as i64 * 8);
+        self.asm.imm(X16, NONE);
+        self.asm.put(a::cmp(X, X4, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.imm(X17, self.input.list_iterator as u64);
+        self.asm.put(a::cmp(X, X2, X17, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, typed);
+        self.asm.imm(X17, self.input.tuple_iterator as u64);
+        self.asm.put(a::cmp(X, X2, X17, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.bind(typed);
+        self.asm.ldr(X3, X1, SEQ_SOURCE);
+        self.asm.put(a::cmp(X, X3, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, exhausted);
+        self.asm.ldr(X4, X1, SEQ_INDEX);
+        self.asm.put(a::cmn_imm(X, X4, 1, false));
+        self.asm.b_cond(Cond::Eq, exhausted);
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X5, X3, Value::PAYLOAD_MASK));
+        self.asm.imm(X17, self.input.list_iterator as u64);
+        self.asm.put(a::cmp(X, X2, X17, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, tuple);
+        self.asm.ldr(X6, X5, LIST_LEN);
+        self.asm.ldr(X7, X5, LIST_ITEMS);
+        self.asm.b(Target::Label(have));
+        self.asm.bind(tuple);
+        self.asm.ldr(X6, X5, TUPLE_LEN);
+        self.asm.add_const(X7, X5, TUPLE_ITEMS);
+        self.asm.bind(have);
+        self.asm.put(a::cmp(X, X4, X6, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Hs, end);
+        self.asm.put(a::ldst(
+            IntMem::LdrX,
+            X8,
+            Addr::Index(X7, X4, IndexExt::Lsl, true),
+        ));
+        self.asm.put(a::add_imm(AddSub::Add, X, X4, X4, 1, false));
+        self.asm.str(X4, X1, SEQ_INDEX);
+        self.asm.str(X8, BASE, dest as i64 * 8);
+        self.asm.b(Target::Label(next));
+        // Past the end: the iterator records its exhaustion (no barrier: `None` is no
+        // reference); `R[A] = None` and the jump.
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(end);
+        self.asm.imm(X16, NONE);
+        self.asm.str(X16, X1, SEQ_SOURCE);
+        self.asm.bind(exhausted);
+        self.asm.imm(X16, NONE);
+        self.asm.str(X16, BASE, dest as i64 * 8);
+        self.asm.b(Target::Label(taken));
+        self.asm.section = section;
+        true
+    }
+
+    /// The resume of the created or suspended exact generator in `x1` by the instruction at
+    /// `pc` (`len` words), as `generator::resume_in_driver`'s fast variant: at most
+    /// `LEAF_SLOTS` image slots (else `slow`), the stack room and the recursion limit, then
+    /// its `GEN` frame above this frame's top (`ret_dst`, the `FrameInfo` `flags`, the
+    /// image, `R[sent]` or `None` in the send slot, its handled-exception entry linked) and
+    /// the transfer to its resume point.
+    fn resume_gen(
+        &mut self,
+        pc: usize,
+        len: usize,
+        ret_dst: usize,
+        flags: u16,
+        sent: Option<usize>,
+        slow: Label,
+    ) {
+        let top = ((self.input.code.framesize() + abi::FRAME_HEADER_SLOTS) * 8) as i64;
+        let (copy, copied, no_send, high) = (
+            self.asm.label(),
+            self.asm.label(),
+            self.asm.label(),
+            self.asm.label(),
+        );
+        self.asm.mem(IntMem::LdrW, X3, X1, GEN_IMAGE_TOP);
+        let leaf = vm::generator::LEAF_SLOTS as u32;
+        self.asm.put(a::cmp_imm(W, X3, leaf, false));
+        self.asm.b_cond(Cond::Hi, slow);
+        // x5 = the new frame's BASE above this frame's top, x6 = its top, x7 = its end.
+        self.asm.mem(IntMem::LdrW, X4, X1, GEN_NSLOTS);
+        self.asm.add_const(X5, BASE, top);
+        self.asm
+            .put(a::add_shifted(AddSub::Add, X, X6, X5, X4, Shift::Lsl, 3));
+        self.asm
+            .add_const(X7, X6, (abi::FRAME_HEADER_SLOTS * 8) as i64);
+        self.asm.ldr(X8, TH, TH_STACK_END);
+        self.asm.put(a::cmp(X, X7, X8, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Hi, slow);
+        self.asm.mem(IntMem::LdrW, X8, TH, TH_DEPTH);
+        self.asm.mem(IntMem::LdrW, X9, TH, TH_LIMIT);
+        self.asm.put(a::cmp(W, X8, X9, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Hs, slow);
+        self.asm.put(a::add_imm(AddSub::Add, W, X8, X8, 1, false));
+        self.asm.mem(IntMem::StrW, X8, TH, TH_DEPTH);
+        // The image's initialised prefix.
+        self.asm.cbz(false, W, X3, copied);
+        self.asm.add_const(X8, X1, GEN_IMAGE);
+        self.asm.mov(X9, X5);
+        self.asm.bind(copy);
+        self.asm.put(a::ldst(IntMem::LdrX, X10, Addr::Post(X8, 8)));
+        self.asm.put(a::ldst(IntMem::StrX, X10, Addr::Post(X9, 8)));
+        self.asm.put(a::add_imm(AddSub::Subs, W, X3, X3, 1, false));
+        self.asm.b_cond(Cond::Ne, copy);
+        self.asm.bind(copied);
+        // The sent value (`None` from `next()`).
+        self.asm.mem(IntMem::LdrW, X8, X1, GEN_SEND_SLOT);
+        self.asm.put(a::cmn_imm(W, X8, 1, false));
+        self.asm.b_cond(Cond::Eq, no_send);
+        match sent {
+            Some(sent) => self.asm.ldr(X9, BASE, sent as i64 * 8),
+            None => self.asm.imm(X9, NONE),
+        }
+        self.asm.put(a::ldst(
+            IntMem::StrX,
+            X9,
+            Addr::Index(X5, X8, IndexExt::Uxtw, true),
+        ));
+        self.asm.bind(no_send);
+        // The header: caller, return word (after the X word, `GEN` kind), function, info.
+        self.asm.str(BASE, X5, CALLER_BASE);
+        self.asm.add_const(X8, KBASE, self.delta(pc + len));
+        self.asm
+            .put(a::logical_imm(Logic::Orr, X, X8, X8, RET_GEN as u64));
+        self.asm.str(X8, X5, RET);
+        self.asm.ldr(X10, X1, GEN_FUNC);
+        self.asm.str(X10, X5, FUNC);
+        let info = FrameInfo::new(ret_dst as u16, flags, 0)
+            .to_value()
+            .to_bits();
+        self.asm.imm(X8, info);
+        self.asm.str(X8, X5, INFO);
+        // The object's handled-exception entry on top of the thread's stack.
+        self.asm.add_const(X8, X1, GEN_EXC);
+        self.asm.ldr(X9, TH, TH_EXC_TOP);
+        self.asm.str(X9, X8, EXC_PREVIOUS);
+        self.asm.str(X8, TH, TH_EXC_TOP);
+        // The high-water mark: the frame's top.
+        self.asm.ldr(X9, TH, TH_HIGH_WATER);
+        self.asm.put(a::cmp(X, X6, X9, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ls, high);
+        self.asm.str(X6, TH, TH_HIGH_WATER);
+        self.asm.bind(high);
+        self.asm.imm(X9, u64::from(GEN_RUNNING));
+        self.asm.mem(IntMem::Strb, X9, X1, GEN_STATE);
+        // The resume point: the function's entry word plus the object's pc.
+        self.asm.mem(IntMem::LdrW, X9, X1, GEN_PC);
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X10, X10, Value::PAYLOAD_MASK));
+        self.asm.ldr(X0, X10, FUNC_ENTRY);
+        self.asm
+            .put(a::add_shifted(AddSub::Add, X, X0, X0, X9, Shift::Lsl, 2));
+        self.asm.mov(BASE, X5);
+        self.asm.b(Target::Label(self.to_transfer));
+    }
+
+    /// `YIELD` in a generator's code: `generator::suspend`'s fast variant for a frame resumed
+    /// by an `ITER_NEXT_GEN`, a plain `SEND` or `next()` ([`yield_plan`]: the live slots back
+    /// into the image, the resume state, the handled-exception entry unlinked), then the
+    /// delivery to the resumer's frame (an `ITER_NEXT_GEN`'s loop body, counting the
+    /// consumer's loop as `count_consumer_loop`; after a `SEND` or the call) through the
+    /// transfer. Other resumers, a frame object, a watched object, an unregistered object
+    /// inside a handler take the generic step.
+    fn yield_value(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let Some(plan) = yield_plan(self.input, pc, len) else {
+            return false;
+        };
+        if ins.a() * 8 > MAX_SLOT_BYTES || ins.b() * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        let (resumer, iter, service) = (self.asm.label(), self.asm.label(), self.asm.label());
+        let (iterating, calling) = (
+            u32::from(vm::generator::INFO_ITER_RESUMER),
+            u32::from(vm::generator::INFO_CALL_RESUMER),
+        );
+        // x1 = the object (slot 0); x2 = the frame's info, w3 = its flags: exactly none, the
+        // iterator's or the call's.
+        self.asm.ldr(X1, BASE, 0);
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X1, X1, Value::PAYLOAD_MASK));
+        self.asm.ldr(X2, BASE, INFO);
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X3, X2, 16));
+        self.asm.put(a::logical_imm(Logic::And, X, X3, X3, 0xffff));
+        self.asm.put(a::cmp_imm(W, X3, iterating, false));
+        self.asm.b_cond(Cond::Eq, resumer);
+        self.asm.put(a::cmp_imm(W, X3, calling, false));
+        self.asm.b_cond(Cond::Eq, resumer);
+        self.asm.cbz(true, W, X3, slow);
+        self.asm.bind(resumer);
+        self.asm.ldr(X4, X1, GEN_FRAME);
+        self.asm.imm(X16, NONE);
+        self.asm.put(a::cmp(X, X4, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.mem(IntMem::Ldrb, X4, X1, HDR_GC);
+        self.asm.tbz(true, X4, GC_WATCH.trailing_zeros(), slow);
+        if plan.handler {
+            self.asm.mem(IntMem::LdrW, X4, X1, GEN_FLAGS);
+            let registered = vm::generator::FINALIZER_REGISTERED.trailing_zeros();
+            self.asm.tbz(false, X4, registered, slow);
+        }
+        for slot in 0..plan.live {
+            self.asm.ldr(X4, BASE, slot as i64 * 8);
+            self.asm.str(X4, X1, GEN_IMAGE + slot as i64 * 8);
+        }
+        for (field, value) in [
+            (GEN_IMAGE_TOP, plan.live),
+            (GEN_PC, plan.resume),
+            (GEN_YIELD_PC, pc),
+            (GEN_SEND_SLOT, ins.b()),
+        ] {
+            self.asm.imm(X4, value as u64);
+            self.asm.mem(IntMem::StrW, X4, X1, field);
+        }
+        self.asm.imm(X4, u64::from(GEN_SUSPENDED));
+        self.asm.mem(IntMem::Strb, X4, X1, GEN_STATE);
+        self.asm.add_const(X4, X1, GEN_EXC);
+        self.asm.ldr(X5, X4, EXC_PREVIOUS);
+        self.asm.str(X5, TH, TH_EXC_TOP);
+        self.asm.imm(X5, 0);
+        self.asm.str(X5, X4, EXC_PREVIOUS);
+        // The delivery: the value to the resumer's destination, its frame becomes BASE.
+        self.asm.mem(IntMem::LdrW, X5, TH, TH_DEPTH);
+        self.asm.put(a::add_imm(AddSub::Sub, W, X5, X5, 1, false));
+        self.asm.mem(IntMem::StrW, X5, TH, TH_DEPTH);
+        self.asm.ldr(X0, BASE, ins.a() as i64 * 8);
+        self.asm.ldr(X6, BASE, RET);
+        self.asm.put(a::logical_imm(Logic::And, X, X6, X6, !3));
+        self.asm.ldr(X7, BASE, CALLER_BASE);
+        self.asm.put(a::logical_imm(Logic::And, X, X8, X2, 0xffff));
+        self.asm.put(a::ldst(
+            IntMem::StrX,
+            X0,
+            Addr::Index(X7, X8, IndexExt::Lsl, true),
+        ));
+        self.asm.mov(BASE, X7);
+        self.asm.put(a::cmp_imm(W, X3, iterating, false));
+        self.asm.b_cond(Cond::Eq, iter);
+        // After a `SEND` or the call.
+        self.asm.mov(X0, X6);
+        self.asm.b(Target::Label(self.to_transfer));
+        // The loop body (the `ITER_NEXT_GEN`'s jump from the return word), then the
+        // consumer's safepoint: its loop's hot counter at the body and the poll.
+        self.asm.bind(iter);
+        self.asm.mem(IntMem::Ldrsw, X9, X6, -4);
+        self.asm
+            .put(a::add_shifted(AddSub::Add, X, X0, X6, X9, Shift::Lsl, 2));
+        if self.input.counters {
+            self.asm.ldr(X10, BASE, FUNC);
+            self.asm
+                .put(a::logical_imm(Logic::And, X, X10, X10, Value::PAYLOAD_MASK));
+            self.asm.ldr(X10, X10, FUNC_KBASE);
+            self.asm.mem(IntMem::LdrW, X11, X10, K_HOT_MASK);
+            self.asm.put(a::shift_imm(Shift::Lsr, X, X12, X0, 2));
+            self.asm
+                .put(a::logical_reg(Logic::And, X, X12, X12, X11, Shift::Lsl, 0));
+            self.asm.ldr(X10, X10, K_HOT);
+            self.asm
+                .put(a::add_shifted(AddSub::Add, X, X10, X10, X12, Shift::Lsl, 1));
+            self.asm.mem(IntMem::Ldrh, X11, X10, 0);
+            self.asm.put(a::add_imm(AddSub::Sub, W, X12, X11, 1, false));
+            self.asm.mem(IntMem::Strh, X12, X10, 0);
+            self.asm.put(a::cmp_imm(W, X11, 1, false));
+            self.asm.b_cond(Cond::Eq, service);
+        }
+        self.asm.mem(IntMem::LdrW, X12, TH, TH_POLL);
+        self.asm.cbz(true, W, X12, service);
+        self.asm.b(Target::Label(self.to_transfer));
+        // The safepoint publishes the consumer's `ITER_NEXT_GEN` (the latch, two words before
+        // the return word) and services the trip and the poll.
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(service);
+        self.asm.add_const(X2, X6, -8);
+        self.asm.mov(X4, X0);
+        self.asm.mov(X0, SHARED);
+        self.asm.mov(X1, TH);
+        self.asm.mov(X3, BASE);
+        self.asm.branch(a::bl(0), Target::Far(Far::Service));
+        self.asm.cbz(true, X, X0, self.to_leave);
+        self.asm.ldr(X0, TH, TH_PC);
+        self.asm.b(Target::Label(self.to_transfer));
+        self.asm.section = section;
+        true
+    }
+
+    /// `EXC_ENTER` (`R[A]` = the handled exception, which becomes `R[D]`) or, without
+    /// `enter`, `EXC_LEAVE` (the handled exception becomes `R[A]`), on the thread's top
+    /// handled-exception entry as `VmThread::set_top_handled`: an entry owned by a watched
+    /// object (a generator) takes the generic step for its barrier.
+    fn exc_handled(&mut self, pc: usize, len: usize, ins: Ins, enter: bool) -> bool {
+        let (dest, source) = (ins.a(), if enter { ins.d() } else { ins.a() });
+        if dest * 8 > MAX_SLOT_BYTES || source * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        let store = self.asm.label();
+        self.asm.ldr(X1, TH, TH_EXC_TOP);
+        self.asm.ldr(X2, X1, EXC_OWNER);
+        self.asm.cbz(false, X, X2, store);
+        self.asm.mem(IntMem::Ldrb, X3, X2, HDR_GC);
+        self.asm.tbz(true, X3, GC_WATCH.trailing_zeros(), slow);
+        self.asm.bind(store);
+        self.asm.ldr(X4, BASE, source as i64 * 8);
+        if enter {
+            self.asm.ldr(X0, X1, EXC_VALUE);
+        }
+        self.asm.str(X4, X1, EXC_VALUE);
+        if enter {
+            self.asm.str(X0, BASE, dest as i64 * 8);
+        }
+        true
+    }
+
+    /// `BUILD_LIST`/`BUILD_TUPLE` (`tuple`): [`build_list`]/[`build_tuple`] of the window
+    /// with the instruction published, as the handlers.
+    fn build(&mut self, pc: usize, len: usize, ins: Ins, tuple: bool) -> bool {
+        let (dest, first, count) = (ins.a(), ins.b(), ins.c());
+        if dest * 8 > MAX_SLOT_BYTES || (first + count) * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let list: unsafe extern "C" fn(*mut Thread, *const Value, usize) -> u64 = build_list;
+        let helper = if tuple { build_tuple } else { list };
+        let args = [Arg::Slot(first), Arg::Imm(count as u64)];
+        self.call_published(pc, len, helper as usize, &args, Some(dest), true);
+        true
+    }
+
+    /// `EXC_MATCH`: [`exc_match`] with the instruction published, as the handler's
+    /// `match_slow`.
+    fn exception_match(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let slots = [ins.a(), ins.b(), ins.c()];
+        if slots.iter().any(|&slot| slot * 8 > MAX_SLOT_BYTES) {
+            return false;
+        }
+        self.asm.ldr(X5, BASE, ins.b() as i64 * 8);
+        self.asm.ldr(X6, BASE, ins.c() as i64 * 8);
+        let helper: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 = exc_match;
+        let args = [Arg::Reg(X5), Arg::Reg(X6)];
+        self.call_published(pc, len, helper as usize, &args, Some(ins.a()), true);
+        true
+    }
+
+    /// `ITER_NEXT_NATIVE`: [`iter_native`] with the instruction published, as the
+    /// interpreter's handler (dict key and value leaves; a row straight into the loop body's
+    /// `UNPACK` where [`fused_row`] allows, continuing after it; else the native next body);
+    /// an iterator without a native next body counts a miss and takes the generic step.
+    fn iter_next_native(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let Some((target, _)) = self.iter_target(pc, len, ins) else {
+            return false;
+        };
+        let source = ins.b();
+        let row = fused_row(self.input, pc, len, target);
+        if source * 8 > MAX_SLOT_BYTES
+            || row.is_some_and(|(first, count)| (first + count) * 8 > MAX_SLOT_BYTES)
+        {
+            return false;
+        }
+        let slow = self.ic_slow(pc, len);
+        let taken = self.taken(pc, target);
+        let past = row.map(|_| self.taken(pc, target + 1));
+        let (raise, off, general) = (self.asm.label(), self.asm.label(), self.asm.label());
+        // A dict iterator's leaf steps first ([`dict_leaf`]: nothing published).
+        self.asm.ldr(X1, BASE, source as i64 * 8);
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X1, 47));
+        self.asm.imm(X16, HEAP_HI);
+        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, general);
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X2, X1, Value::PAYLOAD_MASK));
+        self.asm.mem(IntMem::Ldrb, X2, X2, HDR_KIND);
+        self.asm
+            .put(a::cmp_imm(W, X2, ObjKind::DictIter as u32, false));
+        self.asm.b_cond(Cond::Ne, general);
+        self.asm.mov(X0, TH);
+        self.asm.add_const(X2, BASE, ins.a() as i64 * 8);
+        match row {
+            Some((first, 2)) => self.asm.add_const(X3, BASE, first as i64 * 8),
+            _ => self.asm.imm(X3, 0),
+        }
+        let leaf: unsafe extern "C" fn(*mut Thread, Value, *mut Value, *mut Value) -> u64 =
+            dict_leaf;
+        self.asm.imm(X16, (leaf as usize) as u64);
+        self.asm.put(a::branch_reg(BranchReg::Blr, X16));
+        self.asm.put(a::cmp_imm(X, X0, ITER_ITEM as u32, false));
+        self.asm.b_cond(Cond::Eq, taken);
+        if let Some(past) = past {
+            self.asm.put(a::cmp_imm(X, X0, ITER_ROW as u32, false));
+            self.asm.b_cond(Cond::Eq, past);
+        }
+        self.asm.put(a::cmp_imm(X, X0, ITER_MISS as u32, false));
+        self.asm.b_cond(Cond::Ne, self.pcs[pc + len]);
+        self.asm.bind(general);
+        self.asm.add_const(X17, KBASE, self.delta(pc));
+        self.asm.put(a::ldst_pair(
+            PairOp::StpX,
+            X17,
+            BASE,
+            PairAddr::Offset(TH, TH_PC),
+        ));
+        self.asm.ldr(X1, BASE, source as i64 * 8);
+        self.asm.add_const(X2, BASE, ins.a() as i64 * 8);
+        if let Some((first, count)) = row {
+            self.asm.add_const(X3, BASE, first as i64 * 8);
+            self.asm.imm(X4, count as u64);
+        } else {
+            self.asm.imm(X3, 0);
+            self.asm.imm(X4, 0);
+        }
+        self.asm.mov(X0, TH);
+        let helper: unsafe extern "C" fn(*mut Thread, Value, *mut Value, *mut Value, usize) -> u64 =
+            iter_native;
+        self.asm.imm(X16, (helper as usize) as u64);
+        self.asm.put(a::branch_reg(BranchReg::Blr, X16));
+        self.asm.imm(X16, Value::ERR.to_bits());
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, raise);
+        self.asm.put(a::cmp_imm(X, X0, ITER_MISS as u32, false));
+        self.asm.b_cond(Cond::Eq, slow);
+        self.asm.ldr(X17, Gpr::FP, F_ALLOWED);
+        self.asm.mem(IntMem::Ldrb, X17, X17, 0);
+        self.asm.cbz(false, W, X17, off);
+        self.asm.put(a::cmp_imm(X, X0, ITER_ITEM as u32, false));
+        self.asm.b_cond(Cond::Eq, taken);
+        if let Some(past) = past {
+            self.asm.put(a::cmp_imm(X, X0, ITER_ROW as u32, false));
+            self.asm.b_cond(Cond::Eq, past);
+        }
+        // Exhausted: the next instruction. A step that switched the tier off continues in
+        // the interpreter where the outcome leads.
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(raise);
+        self.asm.imm(X0, vm::jit_api::EXIT_RAISE);
+        self.asm.b(Target::Label(self.to_word));
+        self.asm.bind(off);
+        self.asm.mov(X1, X0);
+        self.asm.add_const(X0, KBASE, self.delta(pc + len));
+        self.asm
+            .put(a::cmp_imm(X, X1, ITER_EXHAUSTED as u32, false));
+        self.asm.b_cond(Cond::Eq, self.to_continue);
+        self.asm.add_const(X0, KBASE, self.delta(target));
+        self.asm.put(a::cmp_imm(X, X1, ITER_ITEM as u32, false));
+        self.asm.b_cond(Cond::Eq, self.to_continue);
+        self.asm.add_const(X0, KBASE, self.delta(target + 1));
+        self.asm.b(Target::Label(self.to_continue));
+        self.asm.section = section;
+        true
+    }
+
     /// Branches to `slow` unless the value at `[function + field]` is an exact dict whose
     /// keys version is `version`.
     fn dict_version(&mut self, function: Gpr, field: i64, version: u32, slow: Label) {
@@ -2866,7 +3623,8 @@ impl Compiler<'_, '_> {
             return self.call_class(pc, len, ins, site);
         }
         let (length, ordinal) = (vm::jit_api::NATIVE_LEN, vm::jit_api::NATIVE_ORD);
-        if aux != vm::jit_api::NATIVE_FUNCTION && aux != length && aux != ordinal {
+        let isinstance = aux == vm::jit_api::NATIVE_ISINSTANCE;
+        if aux != vm::jit_api::NATIVE_FUNCTION && aux != length && aux != ordinal && !isinstance {
             return false;
         }
         let site = core::ptr::from_ref(site).addr() as u64;
@@ -2886,6 +3644,9 @@ impl Compiler<'_, '_> {
         self.asm.put(a::cmp(W, X12, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Eq, slow);
         let (call, done) = (self.asm.label(), self.asm.label());
+        if isinstance && count == 2 {
+            self.isinstance(window, dest, call, done);
+        }
         if (aux == length || aux == ordinal) && count == 1 {
             let have = self.asm.label();
             self.asm.ldr(X0, BASE, window as i64 * 8);
@@ -2945,6 +3706,48 @@ impl Compiler<'_, '_> {
         true
     }
 
+    /// The `NATIVE_ISINSTANCE` hit of `isinstance(R[window], R[window + 1])` into `R[dest]`,
+    /// then `done`, as the interpreter's (baseline code runs only while no tracing function
+    /// is active): `type(value) is cls` of two plain heap objects inline, else
+    /// [`vm::jit_api::isinstance_cached`]; the cases only the native body decides go to
+    /// `call` with the callee back in `x11`.
+    fn isinstance(&mut self, window: usize, dest: usize, call: Label, done: Label) {
+        let (quick, answer) = (self.asm.label(), self.asm.label());
+        self.asm.ldr(X1, BASE, window as i64 * 8);
+        self.asm.ldr(X2, BASE, (window as i64 + 1) * 8);
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X3, X1, 47));
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X4, X2, 47));
+        self.asm.imm(X16, HEAP_HI);
+        self.asm.put(a::cmp(X, X3, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, quick);
+        self.asm.put(a::cmp(X, X4, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, quick);
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X3, X1, Value::PAYLOAD_MASK));
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X4, X2, Value::PAYLOAD_MASK));
+        self.asm.ldr(X3, X3, HDR_TY);
+        self.asm.put(a::cmp(X, X3, X4, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, quick);
+        self.asm.imm(X0, TRUE);
+        self.asm.bind(answer);
+        self.asm.str(X0, BASE, dest as i64 * 8);
+        self.asm.b(Target::Label(done));
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(quick);
+        self.asm.mov(X0, TH);
+        let helper: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 =
+            vm::jit_api::isinstance_cached;
+        self.asm.imm(X16, (helper as usize) as u64);
+        self.asm.put(a::branch_reg(BranchReg::Blr, X16));
+        self.asm.imm(X16, Value::MISSING.to_bits());
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, answer);
+        self.asm.ldr(X11, BASE, (window as i64 - 2) * 8);
+        self.asm.b(Target::Label(call));
+        self.asm.section = section;
+    }
+
     /// `CALL_NATIVE` of a class whose plan allocates through `object.__new__` and runs a
     /// Python `__init__` taking exactly the arguments (`CLASS_PY_INIT` without defaults to
     /// fill), as `call::class_from_frame`: under the live guards (class identity, metatype and
@@ -2954,20 +3757,16 @@ impl Compiler<'_, '_> {
     fn call_class(&mut self, pc: usize, len: usize, ins: Ins, site: &CallCache) -> bool {
         let (dest, window, count) = (ins.a(), ins.b(), ins.c());
         let init = site.init;
-        if init.to_bits() >> 47 != FUNC_HI || window < abi::FRAME_HEADER_SLOTS {
+        // The plan holds `init` weakly: nothing of it is read here. The template reads its
+        // arity and frame size once the live class's guards proved it current.
+        if init.to_bits() >> 47 != FUNC_HI
+            || window < abi::FRAME_HEADER_SLOTS
+            || (window + 3 + count) * 8 > MAX_SLOT_BYTES
+            || count + 1 > 4095
+        {
             return false;
         }
-        // SAFETY: an exact function value (its tag checked), kept by the plan while the
-        // class's version guard holds.
-        let function = unsafe { vm::function::frame_function(init) };
-        let arity = function.fast_arity();
-        if arity == vm::function::NO_FAST_ARITY || usize::from(arity) != count + 1 {
-            return false;
-        }
-        let top = (window + 2 + function.code().framesize() + abi::FRAME_HEADER_SLOTS) * 8;
-        if (window + 3 + count) * 8 > MAX_SLOT_BYTES || top >= 1 << 24 {
-            return false;
-        }
+        let frame = ((window + 2 + abi::FRAME_HEADER_SLOTS) * 8) as i64;
         let address = core::ptr::from_ref(site).addr() as u64;
         let slow = self.slow(pc, len);
         self.exec_guard(pc, slow);
@@ -2995,7 +3794,18 @@ impl Compiler<'_, '_> {
         self.asm.imm(X16, init.to_bits());
         self.asm.put(a::cmp(X, X13, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Ne, slow);
-        self.asm.add_const(X14, BASE, top as i64);
+        // `__init__` (live: the current class holds it) takes exactly the arguments; its
+        // frame fits the stack.
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X13, X13, Value::PAYLOAD_MASK));
+        self.asm.mem(IntMem::Ldrh, X14, X13, FUNC_ARITY);
+        self.asm.put(a::cmp_imm(W, X14, (count + 1) as u32, false));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.ldr(X14, X13, FUNC_CODE);
+        self.asm.mem(IntMem::LdrW, X14, X14, CODE_FRAMESIZE);
+        self.asm.add_const(X15, BASE, frame);
+        self.asm
+            .put(a::add_shifted(AddSub::Add, X, X14, X15, X14, Shift::Lsl, 3));
         self.asm.ldr(X15, TH, TH_STACK_END);
         self.asm.put(a::cmp(X, X14, X15, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Hi, slow);
@@ -3064,14 +3874,20 @@ impl Compiler<'_, '_> {
             self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
             self.asm.b_cond(Cond::Eq, no_self);
             self.push_frame(pc, len, ins, window, count + 1, slow, slow);
+            // A `NoSelf` window and a bound method are out of line: a method call's
+            // receiver is in its window when `LOAD_METHOD` found a function.
+            let section = core::mem::replace(&mut self.asm.section, Section::Cold);
             self.asm.bind(no_self);
             self.push_frame(pc, len, ins, window + 1, count, slow, bound);
             self.asm.bind(bound);
             self.push_bound(pc, len, ins, count, slow, false);
+            self.asm.section = section;
         } else {
             self.push_frame(pc, len, ins, window, count, slow, bound);
+            let section = core::mem::replace(&mut self.asm.section, Section::Cold);
             self.asm.bind(bound);
             self.push_bound(pc, len, ins, count, slow, true);
+            self.asm.section = section;
         }
         true
     }
@@ -3194,8 +4010,10 @@ impl Compiler<'_, '_> {
         self.asm.ldr(X17, Gpr::FP, F_ALLOWED);
         self.asm.mem(IntMem::Ldrb, X17, X17, 0);
         self.asm.cbz(false, W, X17, interpret);
+        // No machine code of this tier: the transfer enters a function-entry trace anchored
+        // at word 0, else the interpreter runs the callee.
         self.asm.ldr(X16, KBASE, K_BASELINE);
-        self.asm.cbz(false, X, X16, interpret);
+        self.asm.cbz(false, X, X16, self.to_transfer);
         self.asm.ldr(X16, X16, record_offsets::ENTRY as i64);
         self.asm.put(a::branch_reg(BranchReg::Br, X16));
     }

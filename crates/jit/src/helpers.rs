@@ -121,8 +121,9 @@ pub const CALL_PYTHON_ARGS: CallId = CallId(28);
 pub const STR_ITEM: CallId = CallId(29);
 /// `ord(text)` of an exact one-character str: the int, or `MISSING`.
 pub const ORD: CallId = CallId(30);
-/// `key in s` for a set or frozenset `s` whose exact type the recorder guarded and an
-/// immediate number or exact str key ([`set::contains_known`]): `True`, `False`, or `MISSING`
+/// `key in s` for a set or frozenset `s` whose exact type the recorder guarded.
+///
+/// The key is an immediate number or exact str ([`set::contains_known`]): `True`, `False`, or `MISSING`
 /// when a candidate with an equal hash needs Python. Reads only.
 pub const SET_CONTAINS: CallId = CallId(31);
 /// `separator.join(items)` of an exact str and an exact tuple or list of at most
@@ -296,8 +297,9 @@ pub const NEW_DIRECT: CallId = CallId(64);
 ///
 /// The value or `ERR`.
 pub const GETSET_GET: CallId = CallId(65);
-/// `DICT_MERGE` of an exact dict whose keys are all exact strs into the exact dict `target`
-/// (a `**` pack being built) when none of them is in `target` yet: `None`, `MISSING` (another
+/// `DICT_MERGE` of an exact dict whose keys are all exact strs into the exact dict `target`.
+///
+/// `target` is a `**` pack being built; the merge happens when none of them is in `target` yet: `None`, `MISSING` (another
 /// shape or a repeated keyword: nothing merged, the interpreter raises) or `ERR`.
 pub const DICT_MERGE_STR: CallId = CallId(66);
 /// `LIST_EXTEND` of the exact list `target` by an exact list or tuple (no Python runs):
@@ -307,37 +309,43 @@ pub const LIST_EXTEND: CallId = CallId(67);
 /// (`objects::format::compact_spec`, an `I64`) for the kind the trace guards: the str or
 /// `ERR`; never runs Python.
 pub const FORMAT_SPEC: CallId = CallId(68);
-/// `BUILD_STR` by a plan, an exact tuple of at most [`STR_PLAN_ITEMS`] items
-/// (`objects::format::build_plan`): an exact str is copied, `None` takes the next of the four
+/// `BUILD_STR` by a plan, an exact tuple of at most [`STR_PLAN_ITEMS`] items.
+///
+/// Calls `objects::format::build_plan`: an exact str is copied, `None` takes the next of the four
 /// values (an exact str), two ints (a compact format word's halves) format the next value in
 /// place.
 ///
 /// The new str (`BUILD_STR`'s identity rule) or `ERR`; `UNBOUND` when the plan or a value is
 /// malformed (nothing happened).
 pub const STR_PLAN: CallId = CallId(69);
-/// The address of the float sum of the sink feeding the generator `g`
-/// (`vm::generator::feed_float_sum`), which a fed `YIELD` of a float adds into in place; 0
+/// The address of the float sum of the sink feeding the generator `g`, or 0.
+///
+/// Calls `vm::generator::feed_float_sum`. A fed `YIELD` of a float adds into the sum, a fed `YIELD` of a float adds into in place; 0
 /// when there is none. Pure for a trace: the sink and the address are fixed for the whole
 /// `consume` run the trace runs in.
 pub const FEED_FLOAT_SUM: CallId = CallId(70);
-/// A fresh generator (coroutine, async generator) of the exact resumable function `func`
-/// (`vm::generator::alloc`, state `Created`): slot 0 is the object, the `nargs` parameter
+/// A fresh generator (coroutine, async generator) of the exact resumable function `func`.
+///
+/// Calls `vm::generator::alloc` (state `Created`): slot 0 is the object, the `nargs` parameter
 /// slots from the code's `param_base` hold `None` and the image top covers them, for the trace
 /// to store the arguments into. The object, or `MISSING` with nothing pending (`MemoryError`,
 /// a coroutine origin that raised): the trace exits and the interpreter's call raises.
 pub const GEN_NEW: CallId = CallId(71);
-/// Pushes the generator `g`, which the trace left suspended at a resume point, as the `GEN`
-/// frame of the Python resumer at `caller` (`vm::generator::push_traced`): `ret` is the
+/// Pushes the suspended generator `g` as the `GEN` frame of the Python resumer at `caller`.
+///
+/// The trace left it at a resume point (`vm::generator::push_traced`): `ret` is the
 /// resuming instruction's next word, the last argument packs `ret_dst | flags << 16 | frames
 /// << 24 | room << 32` (`frames`, `room`: the inlined frames and slots the target trace needs
 /// from the new base). The new frame's base (also in `th.base`), or 0 with nothing done.
 pub const GEN_PUSH: CallId = CallId(72);
-/// Finishes the running generator `g` of the innermost `GEN` frame
-/// (`vm::generator::finish_object`: state `Finished`, image dropped, its handled-exception
+/// Finishes the running generator `g` of the innermost `GEN` frame.
+///
+/// Calls `vm::generator::finish_object` (state `Finished`, image dropped, its handled-exception
 /// entry unlinked); the frame itself is popped by the trace's return link.
 pub const GEN_RETIRE: CallId = CallId(73);
-/// The value of an exact int (immediate, or a big int within 64 bits) as a wide int
-/// (`i64`, jit-ir.md §2.1); `i64::MIN` for any other value and for -2**63 itself, which the
+/// The value of an exact int (immediate, or a big int within 64 bits) as a wide int.
+///
+/// The wide int is an `i64` (jit-ir.md §2.1); `i64::MIN` for any other value and for -2**63 itself, which the
 /// caller guards against. Pure: ints are immutable and the argument keeps the object alive.
 pub const UNBOX_WIDE: CallId = CallId(74);
 /// `a + b` of two exact lists (`objects::list::concat`): the new list or `ERR`.
@@ -345,7 +353,9 @@ pub const LIST_CONCAT: CallId = CallId(75);
 /// Stable address of the summing sink's native integer accumulator, or null for other
 /// sinks. Pure within the feed activation; the mode at that address is mutable.
 pub const FEED_INT_SUM: CallId = CallId(76);
-/// The number of whitespace-separated fields of an exact str. With `upper` set, the
+/// The number of whitespace-separated fields of an exact str.
+///
+/// With `upper` set, the
 /// receiver stands for its uppercase result, which is valid only for ASCII. Returns -1
 /// when the shape does not match or allocations are being observed; nothing was allocated.
 pub const STR_SPLIT_COUNT: CallId = CallId(77);
@@ -359,12 +369,14 @@ pub const LIST_ITEMS_MATCH: CallId = CallId(79);
 pub const STR_COPY: CallId = CallId(80);
 /// Nonzero while an observer is tracing Python allocations.
 pub const ALLOCS_OBSERVED: CallId = CallId(81);
-/// Withdraws the generator `g`, whose finished state an inlined body's `RETURN` just stored,
-/// from finalization when it is registered (`vm::generator::withdraw_finalizer`); never
-/// allocates or raises.
+/// Withdraws the finished generator `g` from finalization when it is registered.
+///
+/// An inlined body's `RETURN` just stored its finished state
+/// (`vm::generator::withdraw_finalizer`); never allocates or raises.
 pub const GEN_WITHDRAW: CallId = CallId(82);
-/// `min(xs)` (`I64` 0), `max(xs)` (1) or `sum(xs)` (2) of the exact list or tuple `xs` without
-/// Python: every item an immediate int (or, for `min`/`max`, every item a float, compared as
+/// `min(xs)` (`I64` 0), `max(xs)` (1) or `sum(xs)` (2) of the exact list or tuple `xs`.
+///
+/// Only without Python: every item an immediate int (or, for `min`/`max`, every item a float, compared as
 /// the builtins do, the first of equal items winning), and an int sum within the immediate
 /// range. The result, or `MISSING` for anything else (nothing happened).
 pub const SEQ_FOLD: CallId = CallId(83);
@@ -372,8 +384,9 @@ pub const SEQ_FOLD: CallId = CallId(83);
 pub const LIST_BARRIER: CallId = CallId(84);
 /// `ABAR` slow path for dicts: `(th, owner, physical_index)`.
 pub const DICT_BARRIER: CallId = CallId(85);
-/// One step of a builtin dict iterator (its exact type guarded) whose entry the trace loads:
-/// the address of the entry's key word, its value word next ([`dict::next_entry_slot`]); 0
+/// One step of a builtin dict iterator (its exact type guarded) whose entry the trace loads.
+///
+/// Returns the address of the entry's key word, its value word next ([`dict::next_entry_slot`]); 0
 /// once exhausted, [`DICT_ITER_RAISES`] when the step raises (nothing moved). With `end_only`
 /// (an `I64`) nonzero the step is taken only when it finds the iterator exhausted (0), else
 /// nothing moves ([`DICT_ITER_RAISES`]): every outcome the trace's guard rejects leaves the
@@ -399,16 +412,20 @@ pub const AGEN_EXHAUSTED: CallId = CallId(91);
 /// would register it, for finalization (`vm::generator::register_for_finalization`).
 pub const GEN_REGISTER: CallId = CallId(92);
 /// `await x` of an exact native awaitable (`vm::coro::native_awaitable`) whose result is
-/// ready: the result (with the effects `__await__` and the first send have), or `MISSING` with
+/// ready.
+///
+/// Returns the result (with the effects `__await__` and the first send have), or `MISSING` with
 /// nothing done.
 pub const AWAIT_READY: CallId = CallId(93);
-/// `iter(range(start, stop, step))` of three immediate ints, made without the range
-/// (`objects::range::iter_small`): the `range_iterator`, or `MISSING` with nothing pending (a
+/// `iter(range(start, stop, step))` of three immediate ints, made without the range.
+///
+/// Calls `objects::range::iter_small`: the `range_iterator`, or `MISSING` with nothing pending (a
 /// zero step, other parts, `MemoryError`): the trace exits and the interpreter re-executes the
 /// `range` call.
 pub const RANGE_ITER: CallId = CallId(94);
-/// `sorted(items)` ([`BUILD_SORTED`]), `set(items)` ([`BUILD_SET`]), `frozenset(items)`
-/// ([`BUILD_FROZENSET`]) or `dict(items)` ([`BUILD_DICT`]) of the exact tuple `items` an
+/// `sorted(items)`, `set(items)`, `frozenset(items)` or `dict(items)` of the exact tuple `items`.
+///
+/// The ids are [`BUILD_SORTED`], [`BUILD_SET`], [`BUILD_FROZENSET`] and [`BUILD_DICT`]; an
 /// inlined consumer collected from a generator expression, when that runs no Python: every
 /// item an immediate int or bool or a float, or every item an exact str (`sorted`); every item
 /// such a number, an exact str or `None` (`set`, `frozenset`); every item an exact pair whose
@@ -435,8 +452,34 @@ pub const ATTR_FIELD: CallId = CallId(103);
 pub const ATTR_FIELD_SET: CallId = CallId(104);
 /// Uncontended native `with` entry: returns the bound exit or declines without acquiring.
 pub const LOCK_ENTER: CallId = CallId(105);
-/// The C library's `pow` (what `float.__pow__` computes for a positive finite base and a
-/// finite exponent; the trace guards both and that the result is finite).
+/// An unsunk `NEWFUNC`: [`MAKE_FUNCTION`], but `MISSING` with no exception pending when an
+/// allocation fails (the guard exits and the interpreter's `MAKE_FUNCTION` raises).
+pub const NEW_FUNCTION: CallId = CallId(106);
+/// `Context.run`'s entry for a `CONT_CONTEXT` frame (ADR 0121).
+///
+/// The context the callee (a
+/// bound `Context.run`) enters made current, the previous one returned; `MISSING` with
+/// nothing done when the callee is no `Context.run` of a context that is not entered.
+pub const CONTEXT_ENTER: CallId = CallId(107);
+/// `Context.run`'s exit at a `CONT_CONTEXT` frame's return: back to the given previous
+/// context.
+pub const CONTEXT_EXIT: CallId = CallId(108);
+/// The coroutine an asyncio task step resumes (ADR 0121): `MISSING` unless calling `callee`
+/// with the `CALL_EX` packs is a task step the native hooks take (`TaskStepHooks::probe`);
+/// no effect.
+pub const TASK_STEP_PROBE: CallId = CallId(109);
+/// An asyncio task step's entry (`TaskStepHooks::probe`, then `enter`): the context current
+/// before it, `MISSING` with nothing done when the probe declines, an error raised as the
+/// native step would.
+pub const TASK_STEP_ENTER: CallId = CallId(110);
+/// An asyncio task step's end (`TaskStepHooks::finish`) when its coroutine yielded (`kind`
+/// 0) or returned (1) `value`, with the context current before it: `None`, or an error.
+pub const TASK_STEP_FINISH: CallId = CallId(111);
+/// `float::positive_power`: what `float.__pow__` computes for a positive finite base and a
+/// finite exponent, before its range check.
+///
+/// The trace guards the base, and the result is finite unless the exponent is a half-integer
+/// with the base in its range (ADR 0160).
 pub const POW: CallId = CallId(89);
 
 /// [`SEQ_FOLD`]'s operations.
@@ -504,12 +547,15 @@ unsafe extern "C" {
     safe fn sin(x: f64) -> f64;
     /// The platform C math library's `cos` (the one `math.cos` calls).
     safe fn cos(x: f64) -> f64;
-    /// The platform C math library's `pow` (the one `float.__pow__` calls).
-    safe fn pow(x: f64, y: f64) -> f64;
+}
+
+/// [`POW`].
+extern "C" fn pow(x: f64, y: f64) -> f64 {
+    float::positive_power(x, y)
 }
 
 /// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 106]> = LazyLock::new(|| {
+static TABLE: LazyLock<[CallInfo; 112]> = LazyLock::new(|| {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -583,7 +629,7 @@ static TABLE: LazyLock<[CallInfo; 106]> = LazyLock::new(|| {
             dict_set as *const () as usize,
             &[TH, VL, VL, VL],
             IrType::VAL,
-            ALLOC_RAISE_STORE,
+            ALLOC_RAISE_STORE.with(Effects::STORE_DICT),
         ),
         entry(
             "range_new",
@@ -667,7 +713,7 @@ static TABLE: LazyLock<[CallInfo; 106]> = LazyLock::new(|| {
             dict_del as *const () as usize,
             &[TH, VL, VL],
             IrType::VAL,
-            RAISE_STORE,
+            RAISE_STORE.with(Effects::STORE_DICT),
         ),
         entry(
             "contains",
@@ -744,7 +790,8 @@ static TABLE: LazyLock<[CallInfo; 106]> = LazyLock::new(|| {
             set_contains as *const () as usize,
             &[TH, VL, VL],
             IrType::VAL,
-            Effects::LOAD,
+            // The set's table and the keys' immutable contents only (`set::contains_known`).
+            Effects::LOAD.with(Effects::LOAD_SET),
         ),
         entry(
             "str_join",
@@ -1264,6 +1311,48 @@ static TABLE: LazyLock<[CallInfo; 106]> = LazyLock::new(|| {
             IrType::VAL,
             ALLOC_RAISE_STORE,
         ),
+        entry(
+            "new_function",
+            new_function as *const () as usize,
+            &[TH, VL, ArgKind::I64, VL, VL, VL],
+            IrType::VAL,
+            Effects::ALLOC,
+        ),
+        entry(
+            "context_enter",
+            context_enter as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            Effects::STORE,
+        ),
+        entry(
+            "context_exit",
+            context_exit as *const () as usize,
+            &[TH, VL],
+            IrType::NIL,
+            Effects::STORE,
+        ),
+        entry(
+            "task_step_probe",
+            task_step_probe as *const () as usize,
+            &[TH, VL, VL, VL],
+            IrType::VAL,
+            Effects::LOAD,
+        ),
+        entry(
+            "task_step_enter",
+            task_step_enter as *const () as usize,
+            &[TH, VL, VL, VL],
+            IrType::VAL,
+            Effects(ALLOC_RAISE_STORE.0 | Effects::LOAD.0),
+        ),
+        entry(
+            "task_step_finish",
+            task_step_finish as *const () as usize,
+            &[TH, VL, VL, ArgKind::I64],
+            IrType::VAL,
+            ANYTHING,
+        ),
     ]
 });
 
@@ -1452,9 +1541,15 @@ unsafe extern "C" fn gen_new(th: *mut Thread, func: Value, nargs: i64) -> u64 {
     };
     let made = generator::alloc(rt, kind, function).map(|object| {
         object.set_slot(rt, 0, object.value());
-        let first = code.param_base();
-        for slot in first..first + usize::try_from(nargs).unwrap_or(0) {
-            object.set_slot(rt, slot, Value::NONE);
+        // The trace stores every argument right after (no guard can exit in between that
+        // keeps the object): writing the last parameter slot initialises the image up to it
+        // (the slots below read as dead) with one barrier instead of one per parameter.
+        if let Some(last) = usize::try_from(nargs)
+            .ok()
+            .filter(|&count| count != 0)
+            .map(|count| code.param_base() + count - 1)
+        {
+            object.set_slot(rt, last, Value::NONE);
         }
         object.value()
     });
@@ -1940,7 +2035,10 @@ unsafe extern "C" fn trace_native(
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     let args = [a0, a1, a2];
-    let count = args.iter().position(|arg| arg.is_missing()).unwrap_or(args.len());
+    let count = args
+        .iter()
+        .position(|arg| arg.is_missing())
+        .unwrap_or(args.len());
     let args = &args[..count];
     let keywords = Gc::<Tuple>::exact(names).map_or(0, tuple::len);
     let result = match descr::native_entry(callee) {
@@ -2630,6 +2728,138 @@ unsafe extern "C" fn make_function(
     function.value(&vm.rt).to_bits()
 }
 
+/// `make_function` for an exit materialising a sunk `NEWFUNC`: the function, or `ERR` with the
+/// exception pending.
+///
+/// # Safety
+/// As [`make_function`].
+pub(crate) unsafe fn make_function_at_exit(
+    th: *mut Thread,
+    code: Value,
+    spec: i64,
+    parent: Value,
+    w0: Value,
+    w1: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    unsafe { make_function(th, code, spec, parent, w0, w1) }
+}
+
+/// [`CONTEXT_ENTER`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `callee` is live.
+unsafe extern "C" fn context_enter(th: *mut Thread, callee: Value) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let entered = vm.context_hooks().and_then(|hooks| {
+        let context = (hooks.target)(vm, callee)?;
+        Some((hooks.enter)(vm, context))
+    });
+    entered.unwrap_or(Value::MISSING).to_bits()
+}
+
+/// [`CONTEXT_EXIT`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `previous` is live.
+unsafe extern "C" fn context_exit(th: *mut Thread, previous: Value) {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    if let Some(hooks) = vm.context_hooks() {
+        (hooks.exit)(vm, previous);
+    }
+}
+
+/// [`TASK_STEP_PROBE`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn task_step_probe(
+    th: *mut Thread,
+    callee: Value,
+    positional: Value,
+    keywords: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    vm.task_step_hooks()
+        .and_then(|hooks| (hooks.probe)(vm, callee, positional, keywords))
+        .map_or(Value::MISSING, |step| step.object.value())
+        .to_bits()
+}
+
+/// [`TASK_STEP_ENTER`].
+///
+/// # Safety
+/// As [`task_step_probe`].
+unsafe extern "C" fn task_step_enter(
+    th: *mut Thread,
+    callee: Value,
+    positional: Value,
+    keywords: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let Some(hooks) = vm.task_step_hooks() else {
+        return Value::MISSING.to_bits();
+    };
+    let Some(step) = (hooks.probe)(vm, callee, positional, keywords) else {
+        return Value::MISSING.to_bits();
+    };
+    to_abi((hooks.enter)(vm, &step))
+}
+
+/// [`TASK_STEP_FINISH`].
+///
+/// # Safety
+/// As [`task_step_probe`]; a task step this trace entered is running.
+unsafe extern "C" fn task_step_finish(
+    th: *mut Thread,
+    previous: Value,
+    value: Value,
+    kind: i64,
+) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let end = if kind == 0 {
+        generator::StepEnd::Yielded(value)
+    } else {
+        generator::StepEnd::Returned(value)
+    };
+    let finished = match vm.task_step_hooks() {
+        Some(hooks) => (hooks.finish)(vm, previous, end),
+        None => Err(vm.rt.raise(
+            objects::Exc::SystemError,
+            "x2: task step without asyncio hooks",
+        )),
+    };
+    to_abi(finished.map(|()| Value::NONE))
+}
+
+/// [`NEW_FUNCTION`].
+///
+/// # Safety
+/// As [`make_function`].
+unsafe extern "C" fn new_function(
+    th: *mut Thread,
+    code: Value,
+    spec: i64,
+    parent: Value,
+    w0: Value,
+    w1: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let bits = unsafe { make_function(th, code, spec, parent, w0, w1) };
+    if bits != Value::ERR.to_bits() {
+        return bits;
+    }
+    // SAFETY: caller contract: the running thread, its state published.
+    let vm = unsafe { VmThread::from_thread(th) };
+    vm.rt.clear_exception();
+    Value::MISSING.to_bits()
+}
+
 /// [`NEW_BUILTIN`].
 ///
 /// # Safety
@@ -2718,7 +2948,9 @@ pub(crate) fn plain_sortable(values: &[Value]) -> bool {
     values
         .iter()
         .all(|value| value.is_int_or_bool() || value.is_float())
-        || values.iter().all(|&value| Gc::<Str>::exact(value).is_some())
+        || values
+            .iter()
+            .all(|&value| Gc::<Str>::exact(value).is_some())
 }
 
 /// True when `item` is an exact pair whose key is a [`plain_key`] (a [`BUILD_DICT`] item).
@@ -2745,9 +2977,9 @@ unsafe extern "C" fn consumer_build(th: *mut Thread, op: i64, items: Value) -> u
     let values = tuple::as_slice(&tuple);
     let class = match op {
         BUILD_SORTED if plain_sortable(values) => {
-            let made = match list::from_slice(rt, values) {
-                Ok(made) => made,
-                Err(raised) => return allocated(rt, Err(raised)),
+            let made = list::from_slice(rt, values);
+            let Ok(made) = made else {
+                return allocated(rt, made);
             };
             let Some(sorted) = Gc::<List>::exact(made) else {
                 return missing;
@@ -2762,12 +2994,11 @@ unsafe extern "C" fn consumer_build(th: *mut Thread, op: i64, items: Value) -> u
         _ => return missing,
     };
     let class = rt.ty(class);
-    let made = match objects::typeops::direct_construct(rt, class) {
-        Some(construct) => construct(rt, class, &[items]),
-        None => {
-            let callee = class.value(rt);
-            objects::call::call(rt, callee, &[items], Value::NONE)
-        }
+    let made = if let Some(construct) = objects::typeops::direct_construct(rt, class) {
+        construct(rt, class, &[items])
+    } else {
+        let callee = class.value(rt);
+        objects::call::call(rt, callee, &[items], Value::NONE)
     };
     allocated(rt, made)
 }
@@ -2970,7 +3201,8 @@ unsafe extern "C" fn set_add(th: *mut Thread, target: Value, item: Value) -> u64
 unsafe extern "C" fn dict_del(th: *mut Thread, target: Value, key: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    let Some(target) = Gc::<Dict>::exact(target) else {
+    // (A watched dict's callbacks could run Python: `STORE_DICT` promises none.)
+    let Some(target) = Gc::<Dict>::exact(target).filter(|&dict| dict::watchers(dict) == 0) else {
         return Value::MISSING.to_bits();
     };
     // Present and located without Python: the delete repeats the same probe.
@@ -3482,6 +3714,12 @@ mod tests {
             (ATTR_FIELD, "attr_field"),
             (ATTR_FIELD_SET, "attr_field_set"),
             (LOCK_ENTER, "lock_enter"),
+            (NEW_FUNCTION, "new_function"),
+            (CONTEXT_ENTER, "context_enter"),
+            (CONTEXT_EXIT, "context_exit"),
+            (TASK_STEP_PROBE, "task_step_probe"),
+            (TASK_STEP_ENTER, "task_step_enter"),
+            (TASK_STEP_FINISH, "task_step_finish"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");
         for (id, name) in names {
@@ -3508,10 +3746,11 @@ mod tests {
         assert_eq!(sin_addr(0.0).to_bits(), 0.0_f64.to_bits(), "sin(0.0)");
         assert!((cos(0.0) - 1.0).abs() < f64::EPSILON, "cos(0.0)");
         assert_eq!(
-            pow(2.0, 1.5).to_bits(),
-            2.0_f64.powf(1.5).to_bits(),
-            "pow(2.0, 1.5)"
+            pow(2.0, 1.25).to_bits(),
+            2.0_f64.powf(1.25).to_bits(),
+            "pow(2.0, 1.25)"
         );
+        assert_eq!(pow(4.0, -1.5).to_bits(), 0.125_f64.to_bits(), "4.0 ** -1.5");
     }
 
     #[test]

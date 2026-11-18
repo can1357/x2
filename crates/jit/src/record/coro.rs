@@ -147,7 +147,7 @@ pub(super) fn awaited_send(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 }
 
 /// The recording's interpreter state, for the registries `vm::coro` keeps per type.
-fn recording_vm(rec: &Recorder) -> &VmThread {
+const fn recording_vm(rec: &Recorder) -> &VmThread {
     // SAFETY: the recording's thread is the running one, stopped between two instructions;
     // only its registered-type table is read.
     unsafe { VmThread::from_thread(rec.st().th) }

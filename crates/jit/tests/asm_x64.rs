@@ -11,6 +11,7 @@
 #![cfg(target_arch = "x86_64")]
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use abi::Value;
 use jit::Engine;
@@ -51,7 +52,7 @@ const TH_ADDR: u64 = 0x20_0000;
 const PRELUDE: &str = "trace 1 start 4\nk K001 none KPRI\nk K002 false KPRI\nk K003 true KPRI\n";
 
 /// `add(a, b)` on raw shifted ints.
-extern "C" fn add(a: i64, b: i64) -> i64 {
+const extern "C" fn add(a: i64, b: i64) -> i64 {
     a.wrapping_add(b)
 }
 
@@ -65,14 +66,14 @@ fn calls() -> Vec<CallInfo> {
     vec![
         CallInfo {
             name: "add",
-            addr: add as usize,
+            addr: add as *const () as usize,
             args: &[ArgKind::I64, ArgKind::I64],
             ret: IrType::INT,
             effects: Effects::PURE,
         },
         CallInfo {
             name: "scale",
-            addr: scale as usize,
+            addr: scale as *const () as usize,
             args: &[ArgKind::F64, ArgKind::F64],
             ret: IrType::FLT,
             effects: Effects::PURE,
@@ -276,11 +277,11 @@ fn lookup(vm: &mut VmThread, globals: Value, name: &'static str) -> Value {
         .expect("defined")
 }
 
-fn int(n: i64) -> u64 {
+const fn int(n: i64) -> u64 {
     Value::int(n).expect("int").to_bits()
 }
 
-fn flt(x: f64) -> u64 {
+const fn flt(x: f64) -> u64 {
     Value::from_f64(x).to_bits()
 }
 
@@ -402,38 +403,44 @@ fn phi_cycles_and_overflow_exits() {
 }
 
 /// `count` int slots all live in two snapshots with their partial sums: far more values than
-/// the eleven allocatable GPRs.
+/// the twelve allocatable GPRs.
 fn pressure_trace(count: usize) -> String {
     let mut text = String::from(PRELUDE);
     text.push_str("0000 ptr BASE #0 #0\n0001 ptr TH\n");
     text.push_str("snap 0 ins 0002 pc 0 top 48 depth 0 flags 0 count 0 mcofs 0 [ ]\n");
     for slot in 0..count {
-        text.push_str(&format!("{:04} > int SLOAD #{slot} #0x1\n", 2 + slot));
+        writeln!(text, "{:04} > int SLOAD #{slot} #0x1", 2 + slot).unwrap();
     }
     let first_sum = 2 + count;
-    text.push_str(&format!("{first_sum:04} int ADD 0002 0003\n"));
+    writeln!(text, "{first_sum:04} int ADD 0002 0003").unwrap();
     for k in 1..count - 1 {
-        text.push_str(&format!(
-            "{:04} int ADD {:04} {:04}\n",
+        writeln!(
+            text,
+            "{:04} int ADD {:04} {:04}",
             first_sum + k,
             first_sum + k - 1,
             3 + k
-        ));
+        )
+        .unwrap();
     }
     let last = first_sum + count - 2;
     let mut entries = String::new();
     for k in 0..count - 1 {
-        entries.push_str(&format!("{}:{:04} ", count + k, first_sum + k));
+        write!(entries, "{}:{:04} ", count + k, first_sum + k).unwrap();
     }
-    text.push_str(&format!(
-        "snap 1 ins {:04} pc 1 top 48 depth 0 flags 0 count 0 mcofs 0 [ {entries}]\n",
+    writeln!(
+        text,
+        "snap 1 ins {:04} pc 1 top 48 depth 0 flags 0 count 0 mcofs 0 [ {entries}]",
         last + 1
-    ));
-    text.push_str(&format!("{:04} > nil GT {last:04} 0002\n", last + 1));
-    text.push_str(&format!(
-        "snap 2 ins {:04} pc 2 top 48 depth 0 flags 0 count 0 mcofs 0 [ {entries}0:{last:04} ]\n",
+    )
+    .unwrap();
+    writeln!(text, "{:04} > nil GT {last:04} 0002", last + 1).unwrap();
+    writeln!(
+        text,
+        "snap 2 ins {:04} pc 2 top 48 depth 0 flags 0 count 0 mcofs 0 [ {entries}0:{last:04} ]",
         last + 2
-    ));
+    )
+    .unwrap();
     text
 }
 
@@ -810,6 +817,11 @@ fn wide_int_operations_follow_python() {
         (3, 40),
         (3, 70),
         (-3, 62),
+        (-1, 63),
+        (-1, 64),
+        (0, 64),
+        (0, 1000),
+        (1, 63),
         (1 << 30, 3),
         (Value::INT_MAX, 2),
         (Value::INT_MIN, -1),
@@ -962,10 +974,11 @@ snap 0 ins 0002 pc 0 top 32 depth 0 flags 0 count 0 mcofs 0 [ ]
     );
     let mut live = String::new();
     for slot in 0..14 {
-        text.push_str(&format!("{:04} > int SLOAD #{slot} #0x1\n", 2 + slot));
-        live.push_str(&format!("{}:{:04} ", 16 + slot, 2 + slot));
+        writeln!(text, "{:04} > int SLOAD #{slot} #0x1", 2 + slot).unwrap();
+        write!(live, "{}:{:04} ", 16 + slot, 2 + slot).unwrap();
     }
-    text.push_str(&format!(
+    writeln!(
+        text,
         "0016 > int SLOAD #14 #0x1
 0017 i64 CONV 0016 int.i64
 0018 ptr XLOAD K004 #3
@@ -975,9 +988,9 @@ snap 1 ins 0021 pc 1 top 32 depth 0 flags 0 count 0 mcofs 0 [ ]
 0021 > int UNBOX 0020 #0
 0022 > int ADDOV 0021 0002
 0023 nil ASTORE 0019 0022
-snap 2 ins 0024 pc 2 top 32 depth 0 flags 0 count 0 mcofs 0 [ {live}30:0022 ]
-"
-    ));
+snap 2 ins 0024 pc 2 top 32 depth 0 flags 0 count 0 mcofs 0 [ {live}30:0022 ]"
+    )
+    .unwrap();
     let ir = jit::ir::parse::parse(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
     for index in 0..3 {
         let initial = [int(1), int(2), int(3)];

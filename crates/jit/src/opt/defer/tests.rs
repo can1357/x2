@@ -136,8 +136,7 @@ fn parsed(text: &str) -> IrBuf {
 
 #[test]
 fn the_range_iterator_stores_move_to_the_exits() {
-    let plain = parsed(&range_loop(""));
-    let mut deferred = plain.clone();
+    let mut deferred = parsed(&range_loop(""));
     assert_eq!(defer_stores(&mut deferred), 2);
     verify(&deferred, None).expect("deferred verifies");
     for store in [15, 17, 23, 24] {
@@ -328,4 +327,50 @@ fn a_raw_i64_field_deferred_store_is_no_allocating_exit() {
         &buf,
         &[store, SnapEntry::new(2, wide, 0)]
     ));
+}
+
+#[test]
+fn set_membership_tests_do_not_observe_deferred_stores() {
+    // nqueens: `col not in columns` (`set_contains`, `Effects::LOAD_SET`) after the range
+    // iterator's stores reads only the set and the key, so the stores still defer and the
+    // trace verifies against the call table; a helper reading any memory (`dict_get`) keeps
+    // them.
+    for (id, defers) in [(crate::helpers::SET_CONTAINS.0, true), (crate::helpers::DICT_GET.0, false)] {
+        let body = format!("0025 nil CARG 0005 0012\n0026 val CALLL 0025 call:{id}\n");
+        let text = range_loop(&body)
+            .replace("snap 4 ins 0025 pc 9", "snap 4 ins 0027 pc 9")
+            .replace(
+                "0025 > nil POLL\n0026 int PHI 0004 0019\n0027 int PHI 0008 0012\n0028 int PHI 0012 0021\n0029 int PHI 0013 0022",
+                "0027 > nil POLL\n0028 int PHI 0004 0019\n0029 int PHI 0008 0012\n0030 int PHI 0012 0021\n0031 int PHI 0013 0022",
+            );
+        let plain = parse(&text).unwrap_or_else(|error| panic!("{id}: {error}"));
+        verify(&plain, Some(crate::helpers::table())).unwrap_or_else(|error| panic!("{id}: {error}"));
+        let mut deferred = plain.clone();
+        assert_eq!(defer_stores(&mut deferred) == 2, defers, "{id}");
+        verify(&deferred, Some(crate::helpers::table()))
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        if defers {
+            for (current, step, remaining) in [(0, 1, 0), (0, 1, 3), (5, 3, 17)] {
+                assert_eq!(
+                    run(&plain, current, step, remaining),
+                    run(&deferred, current, step, remaining),
+                    "{current} {step} {remaining}"
+                );
+            }
+        }
+    }
+    // Without the call table the verifier cannot tell the reader and refuses the deferral.
+    let body = format!(
+        "0025 nil CARG 0005 0012\n0026 val CALLL 0025 call:{}\n",
+        crate::helpers::SET_CONTAINS.0
+    );
+    let text = range_loop(&body)
+        .replace("snap 4 ins 0025 pc 9", "snap 4 ins 0027 pc 9")
+        .replace(
+            "0025 > nil POLL\n0026 int PHI 0004 0019\n0027 int PHI 0008 0012\n0028 int PHI 0012 0021\n0029 int PHI 0013 0022",
+            "0027 > nil POLL\n0028 int PHI 0004 0019\n0029 int PHI 0008 0012\n0030 int PHI 0012 0021\n0031 int PHI 0013 0022",
+        );
+    let mut deferred = parse(&text).expect("parses");
+    assert_eq!(defer_stores(&mut deferred), 2);
+    assert!(verify(&deferred, None).is_err());
 }

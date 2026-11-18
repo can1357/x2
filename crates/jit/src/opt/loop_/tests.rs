@@ -13,7 +13,7 @@ use crate::ir::dump::dump;
 use crate::ir::interp::{self, Config, Env, ExitKind, Outcome, Width};
 use crate::ir::parse::parse;
 use crate::ir::verify::verify;
-use crate::ir::{CallId, IrBuf, IrOp};
+use crate::ir::{CallId, Field, IrBuf, IrOp};
 use crate::opt::Opt;
 
 const HEADER: &str = "trace 1 start 4
@@ -745,4 +745,225 @@ fn framed_loop_exits_like_the_plain_trace() {
     differential(&framed_plain(), |rng| {
         vec![rng.value(), rng.value(), rng.value()]
     });
+}
+
+// ── range bounds (jit-ir.md §11.2) ─────────────────────────────────────────────────────────
+
+/// Where the range iterator, the list and its items live in the range-bound tests.
+const ITERATOR: u64 = 0x4000;
+const LIST: u64 = 0x5000;
+const ITEMS: u64 = 0x6000;
+
+/// `for j in it: s += v[j]` over a range iterator `it` (r0), the list `v` (r1), `j` (r2) and
+/// `s` (r3), as the recorder leaves it: `j` from its slot, the range bound of the first index
+/// (0008–0020: the iterator's state, `GT step 0`, the step and the remaining count as `i64`,
+/// `remaining - 1`, its product, `last`, `GE current 0`, `ABC len last`; descending `LT step
+/// 0`, `current - step`, `GE last 0`, `ABC len (current - step)`), the index, then the step
+/// (`ITER_NEXT` at the loop's end). `extra` goes before the step.
+fn range_plain(ascending: bool, extra: &str) -> String {
+    let (sign, previous, low, high) = if ascending {
+        ("GT", "0018 nil NOP", "0012", "0017")
+    } else {
+        ("LT", "0018 i64 SUB 0012 0013", "0017", "0018")
+    };
+    trace(
+        "k K004 int KINT 0
+k K006 int KINT 1
+k K008 i64 KI64 0
+k K010 i64 KI64 1
+",
+        &format!(
+            "snap 0 ins 0002 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > obj SLOAD #0 #0x1
+0003 > int SLOAD #2 #0x1
+0004 > list SLOAD #1 #0x1
+0005 i64 FLOAD 0004 list.len
+0006 i64 CONV 0003 int.i64
+0007 > nil GE 0006 K008
+0008 > int FLOAD 0002 rangeit.current
+0009 > int FLOAD 0002 rangeit.step
+0010 > int FLOAD 0002 rangeit.remaining
+0011 > nil {sign} 0009 K004
+0012 i64 CONV 0008 int.i64
+0013 i64 CONV 0009 int.i64
+0014 i64 CONV 0010 int.i64
+0015 i64 SUB 0014 K010
+0016 i64 MUL 0015 0013
+0017 i64 ADD 0012 0016
+{previous}
+0019 > nil GE {low} K008
+0020 > nil ABC 0005 {high}
+0021 > nil ABC 0005 0006
+0022 ptr FLOAD 0004 list.items
+0023 ptr AREF 0022 0006
+0024 val ALOAD 0023
+0025 > int UNBOX 0024 #0
+0026 > int SLOAD #3 #0x1
+0027 > int ADDOV 0026 0025
+{extra}snap 1 ins 0028 pc 5 top 4 depth 0 flags 0 count 0 mcofs 0 [ 3:0027 ]
+0028 > nil GT 0010 K004
+0029 > int ADDOV 0008 0009
+0030 int SUB 0010 K006
+0031 ptr FREF 0002 rangeit.current
+0032 nil FSTORE 0031 0029
+0033 ptr FREF 0002 rangeit.remaining
+0034 nil FSTORE 0033 0030
+snap 2 ins 0035 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0008 3:0027 ]
+"
+        ),
+    )
+}
+
+/// The bound [`range_plain`] records.
+fn range_bound(ascending: bool, len: u16) -> crate::ir::RangeBound {
+    let r = |n: u16| crate::ir::IrRef(0x8000 + n);
+    crate::ir::RangeBound {
+        iterator: r(2),
+        len: r(len),
+        current: r(3),
+        ascending,
+        members: [
+            r(13),
+            r(14),
+            r(15),
+            r(16),
+            r(17),
+            if ascending {
+                crate::ir::IrRef::NONE_OPERAND
+            } else {
+                r(18)
+            },
+            r(19),
+            r(20),
+        ],
+    }
+}
+
+/// The optimiser the recorder uses: FOLD, CSE and the memory pass (a length the loop does not
+/// store stays one ref).
+fn range_opt() -> Opt {
+    let mut opt = Opt::new();
+    opt.set_mem(Box::new(crate::opt::mem::Mem::new(crate::helpers::table())));
+    opt
+}
+
+/// [`range_plain`] parsed with its bound registered.
+fn range_loaded(ascending: bool, extra: &str) -> IrBuf {
+    let mut buf = load(&range_plain(ascending, extra));
+    buf.add_range_bound(range_bound(ascending, 5));
+    buf
+}
+
+/// The instructions of `buf`'s loop body with opcode `op`.
+fn body_count(buf: &IrBuf, op: IrOp) -> usize {
+    let refs: Vec<_> = buf.inst_refs().collect();
+    let start = refs
+        .iter()
+        .position(|&r| buf.op(r) == IrOp::LOOP)
+        .expect("a loop");
+    refs[start..].iter().filter(|&&r| buf.op(r) == op).count()
+}
+
+#[test]
+fn a_range_bound_removes_the_body_index_checks() {
+    for ascending in [true, false] {
+        let mut buf = range_loaded(ascending, "");
+        optimize(&mut buf, &mut range_opt()).expect("optimises");
+        verify(&buf, None).unwrap_or_else(|error| panic!("{error:?}\n{}", dump(&buf)));
+        assert_eq!(body_count(&buf, IrOp::ABC), 0, "\n{}", dump(&buf));
+        assert_eq!(body_count(&buf, IrOp::GE), 0, "\n{}", dump(&buf));
+        // Nor is the bound itself copied.
+        assert_eq!(body_count(&buf, IrOp::MUL), 0, "\n{}", dump(&buf));
+    }
+}
+
+#[test]
+fn a_length_the_body_changes_keeps_the_checks() {
+    // `v` grows by one each iteration: the body reads the stored length, not the pre-roll's.
+    let extra = "0028 i64 ADD 0005 K010
+0029 ptr FREF 0004 list.len
+0030 nil FSTORE 0029 0028
+";
+    let text = range_plain(true, extra)
+        .replace("snap 1 ins 0028", "snap 1 ins 0031")
+        .replace("0028 > nil GT 0010 K004\n0029 > int ADDOV 0008 0009\n0030 int SUB 0010 K006\n0031 ptr FREF 0002 rangeit.current\n0032 nil FSTORE 0031 0029\n0033 ptr FREF 0002 rangeit.remaining\n0034 nil FSTORE 0033 0030\nsnap 2 ins 0035",
+            "0031 > nil GT 0010 K004\n0032 > int ADDOV 0008 0009\n0033 int SUB 0010 K006\n0034 ptr FREF 0002 rangeit.current\n0035 nil FSTORE 0034 0032\n0036 ptr FREF 0002 rangeit.remaining\n0037 nil FSTORE 0036 0033\nsnap 2 ins 0038");
+    let mut buf = load(&text);
+    buf.add_range_bound(range_bound(true, 5));
+    optimize(&mut buf, &mut range_opt()).expect("optimises");
+    assert!(body_count(&buf, IrOp::ABC) >= 1, "\n{}", dump(&buf));
+}
+
+/// The frame and memory of a range-bound run: an iterator state, a list of `len` ints.
+fn range_memory(rng: &mut Rng) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let int = |v: i64| Value::int(v).expect("immediate").to_bits();
+    let steps = [1, 2, 3, -1, -2];
+    let step = steps[(rng.next() % steps.len() as u64) as usize];
+    let current = rng.int(-3, 9);
+    let remaining = rng.int(0, 8);
+    let len = rng.int(0, 11);
+    let mut words = vec![
+        (
+            ITERATOR + u64::from(Field::RangeItCurrent.offset()),
+            int(current),
+        ),
+        (ITERATOR + u64::from(Field::RangeItStep.offset()), int(step)),
+        (
+            ITERATOR + u64::from(Field::RangeItRemaining.offset()),
+            int(remaining),
+        ),
+        (LIST + u64::from(Field::ListLen.offset()), len as u64),
+        (LIST + u64::from(Field::ListItems.offset()), ITEMS),
+    ];
+    for k in 0..len as u64 {
+        words.push((ITEMS + 8 * k, int(rng.int(-5, 5))));
+    }
+    let slots = vec![
+        crate::ir::types::box_bits(crate::ir::IrType::OBJ, ITERATOR).expect("box"),
+        crate::ir::types::box_bits(crate::ir::IrType::LIST, LIST).expect("box"),
+        int(rng.int(-2, 11)),
+        int(rng.int(-20, 20)),
+    ];
+    (slots, words)
+}
+
+#[test]
+fn range_bounded_loops_exit_like_the_plain_trace() {
+    for ascending in [true, false] {
+        let plain = range_loaded(ascending, "");
+        let mut optimised = plain.clone();
+        optimize(&mut optimised, &mut range_opt()).expect("optimises");
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for _ in 0..300 {
+            let (slots, words) = range_memory(&mut rng);
+            let fill = |memory: &mut Memory| {
+                for &(addr, bits) in &words {
+                    memory.words.insert(addr, bits);
+                }
+            };
+            let mut expected_memory = Memory::frame(&slots);
+            fill(&mut expected_memory);
+            let mut expected = None;
+            for _ in 0..=LIMIT {
+                let Outcome::Exit(exit) = run(&plain, &mut expected_memory, 1) else {
+                    panic!("a plain trace does not loop");
+                };
+                expected_memory.restore(&exit);
+                if exit.kind != ExitKind::End {
+                    expected = Some((exit.pc, expected_memory.slots(slots.len())));
+                    break;
+                }
+            }
+            let mut got_memory = Memory::frame(&slots);
+            fill(&mut got_memory);
+            let got = match run(&optimised, &mut got_memory, LIMIT) {
+                Outcome::Exit(exit) => {
+                    got_memory.restore(&exit);
+                    Some((exit.pc, got_memory.slots(slots.len())))
+                }
+                Outcome::Limit { .. } => None,
+            };
+            assert_eq!(got, expected, "{words:x?} {slots:x?}\n{}", dump(&optimised));
+        }
+    }
 }

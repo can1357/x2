@@ -1033,7 +1033,7 @@ fn stale_frame() {
 #[test]
 fn ascii_iteration_switches_from_inline_units_to_accumulated_prefixes() {
     deep(|| {
-        let source = r#"
+        let source = r"
 def checksum(s):
     total = 0
     for c in s:
@@ -1050,7 +1050,7 @@ def exercise(n):
         if i == 65:
             old = s
     return checksum(s) + checksum(old)
-"#;
+";
         let mut fixture = Fixture::with_builtins(recording_config(Driver::Threaded), source);
         assert_eq!(fixture.call("exercise", 0), 120 * 128);
         assert_eq!(fixture.call("exercise", 128), 330 * (64 + 33));
@@ -1688,6 +1688,153 @@ fn linked_side_room() {
         assert!(
             result == expected || result == -1,
             "main({n}) on {driver:?}: {result}, not {expected} or -1"
+        );
+    }
+}
+
+/// A tree walk whose method steps two truth tests through the interpreter (`...` is no kind
+/// the recorder tests inline): its first entry trace ends at the recursive call with a stitch,
+/// callers' call links jump into it, and it is retired once that call has a trace to link to.
+const RETIRED_LINKS: &str = "\
+class Node:
+    def __init__(self, value, left, right):
+        self.value = value
+        self.left = left
+        self.right = right
+        self.hash = None
+        self.a = ...
+        self.b = ...
+
+    def cal_hash(self):
+        if self.hash == None:
+            if self.value != None:
+                self.hash = self.value
+            elif self.a and self.b:
+                self.left.cal_hash()
+                self.right.cal_hash()
+                self.hash = self.left.get_hash() + self.right.get_hash()
+
+    def get_hash(self):
+        if self.hash == None:
+            return -1
+        else:
+            return self.hash
+
+
+def make(d):
+    if d > 0:
+        d -= 1
+        return Node(None, make(d), make(d))
+    return Node(1, None, None)
+
+
+def run(n):
+    total = 0
+    for d in range(4, n + 1, 2):
+        for _ in range(2 ** (n + 4 - d)):
+            tree = make(d)
+            tree.cal_hash()
+            total += tree.get_hash()
+    return total
+";
+
+#[test]
+fn links_into_a_retired_root_move_to_its_successor() {
+    deep(retired_links);
+}
+
+/// The body of [`links_into_a_retired_root_move_to_its_successor`]: the traces that linked
+/// into the retired entry trace continue in the root recorded at its anchor afterwards
+/// instead of leaving to the interpreter at its stitch for every call (CPython 3.15 results).
+fn retired_links() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::with_builtins(
+            VmConfig {
+                hot_func: 4,
+                ..recording_config(driver)
+            },
+            RETIRED_LINKS,
+        );
+        assert_eq!(fixture.call("run", 8), 12_288, "run(8) on {driver:?}");
+        let stats = fixture.engine().stats();
+        assert!(
+            stats.retired > 0 && stats.links_moved > 0,
+            "a retired root's links moved on {driver:?}: {stats:?}"
+        );
+        assert_eq!(fixture.call("run", 10), 65_536, "run(10) on {driver:?}");
+        fixture.engine().flush(&mut fixture.vm);
+        assert_eq!(
+            fixture.call("run", 8),
+            12_288,
+            "run(8) after a flush on {driver:?}"
+        );
+    }
+}
+
+/// A prime sieve of chained async generators, driven without an event loop: the loop trace of
+/// `sift` leaves inside the inlined generator bodies at most passes, where nothing can grow,
+/// and is retired for it while a stitch trace of `sift` still links into its machine code.
+const DEAD_END_LINKS: &str = "\
+async def generate():
+    i = 2
+    while True:
+        yield i
+        i += 1
+
+
+async def sift(ch, prime):
+    async for i in ch:
+        if i % prime != 0:
+            yield i
+
+
+async def primes(n):
+    ch = generate()
+    total = 0
+    for _ in range(n):
+        prime = await ch.__anext__()
+        total += prime
+        ch = sift(ch, prime)
+    return total
+
+
+def run(n):
+    try:
+        primes(n).send(None)
+    except StopIteration as stop:
+        return stop.value
+";
+
+#[test]
+fn links_into_a_dead_end_root_are_cut() {
+    deep(dead_end_links);
+}
+
+/// The body of [`links_into_a_dead_end_root_are_cut`]: the retired loop trace's entry is cut,
+/// so the stitch trace that links into it leaves there instead of running the tree to its
+/// dead exits at every pass (1,189 M instructions against 611 M for `run(1000)` on x86-64);
+/// the sums are CPython 3.15's.
+fn dead_end_links() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::with_builtins(
+            VmConfig {
+                hot_func: 4,
+                ..recording_config(driver)
+            },
+            DEAD_END_LINKS,
+        );
+        assert_eq!(fixture.call("run", 200), 111_587, "run(200) on {driver:?}");
+        let stats = fixture.engine().stats();
+        assert!(
+            stats.retired > 0 && stats.links_cut > 0,
+            "a dead-end root's links were cut on {driver:?}: {stats:?}"
+        );
+        assert_eq!(fixture.call("run", 100), 24_133, "run(100) on {driver:?}");
+        fixture.engine().flush(&mut fixture.vm);
+        assert_eq!(
+            fixture.call("run", 200),
+            111_587,
+            "run(200) after a flush on {driver:?}"
         );
     }
 }

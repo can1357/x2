@@ -31,7 +31,8 @@ inlined generator frames has the flag `SNAP_GEN_RUNNING` (ir/snap.rs) and the la
   body, image entries after each). Every generator marker, in both layouts, also records its
   consumer: word 1's slot field is the consuming instruction's A (`ret_dst`), word 2's flags
   are the `FrameInfo` flags of the `GEN` frame that instruction's resume pushes (`SEND`: 0;
-  `ITER_NEXT`: `INFO_ITER_RESUMER`, plus `INFO_ITER_WIDE` with a `WIDE` prefix). Suspended
+  `ITER_NEXT`: `INFO_ITER_RESUMER`; a `next(g)` `CALL`: `INFO_CALL_RESUMER`; the last two plus
+  `INFO_ITER_WIDE` with a `WIDE` prefix). Suspended
   snapshots ignore both.
 - `F1 … Fn` are ordinary function frame markers of the frames inlined above `Gk`, with their
   stack entries (loop-BASE-relative slots, bounded by `topslot`). `F1.base_slot` is `Gk`'s
@@ -121,7 +122,19 @@ trace the objects stay `Suspended`/`Created` and off the stack; after a running 
    inspected from the callee, `--gc-stress`. Kernels before/after: asyncio `queue_nowait`,
    `alock`, `tg`, generators, nqueens, deltablue.
 3. Raise exits inside generator bodies themselves (`ERRCHK` in the body: a running snapshot
-   without function frames, the raise unwinding in the innermost pushed body).
+   without function frames, the raise unwinding in the innermost pushed body). Built
+   (`Recorder::emit` takes `snapshot_layout(pc, true)` when every inlined frame is a body an
+   exit can push and no inlined consumer or elided raise stands in for the state; the verifier
+   accepts a flag-4 snapshot with generator markers alone; restore, `asm/snap.rs` and the IR
+   interpreter needed nothing new). Tests: `t4/generators/gen_raise_escapes.py`,
+   `gen_raise_handlers.py`, `t4/async/coro_raise_body.py`; 1,000 jitfuzz programs on
+   w33-linux (seed 51173, 10 modes): no finding.
+
+Every slice is accepted only after 1,000 `jitfuzz` programs on a rolling build show no new
+finding, besides the corpus in the four JIT modes: slice 2 first shipped pushing a generator
+consumed by `next(g)` with `ITER_NEXT`'s frame flags (a quarter of the fuzz programs failed,
+the corpus did not notice); `corpus/t4/generators/gen_next_body_calls.py` and
+`gen_consumers_calls.py` now fail on such builds in every JIT mode.
 
 ## Consequences
 

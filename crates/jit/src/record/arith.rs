@@ -25,6 +25,7 @@ use abi::{CmpOp, Kind, Op, Value};
 use objects::BuiltinType;
 use objects::Gc;
 use objects::compare::RichOp;
+use objects::halfpow;
 use objects::number::OperatorForm;
 use objects::string::Str;
 use vm::dunder::Operator;
@@ -294,17 +295,26 @@ pub(super) fn guard_identity_equality(
             && !rec.holds_wide(slot)
         {
             // The guarded tag fixes an exact builtin; an unboxed wide int is already known.
-            rec.get(slot)?;
+            objects[i] = rec.get(slot)?;
+        } else if slot.is_none() {
+            objects[i] = rec.constant(value)?;
         }
     }
-    if versions.contains(&None) {
+    // Two heap objects (functions, classes, modules: tagged kinds without a type version)
+    // are equal exactly when identical: their identity is compared at run time. With an
+    // immediate operand the guarded tags alone decide.
+    if versions.contains(&None) && !(a.is_heap() && b.is_heap()) {
         return Ok(Some(IdentityEquality::Known(holds)));
     }
     let [x, y] = objects;
     Ok(Some(IdentityEquality::Compare(Scratch {
         x: rec.boxed(x)?,
         y: rec.boxed(y)?,
-        mode: if op == RichOp::Ne { Mode::Distinct } else { Mode::Identity },
+        mode: if op == RichOp::Ne {
+            Mode::Distinct
+        } else {
+            Mode::Identity
+        },
     })))
 }
 
@@ -754,10 +764,12 @@ fn big_unary(rec: &mut Recorder, insn: &Insn, x: IrRef, result: Value) -> RecRes
     Ok(())
 }
 
-/// `x ** y` on `flt` operands. With a constant finite nonzero exponent, the C library's `pow`
-/// (`helpers::POW`, a pure call) on a base guarded positive, its result guarded finite: there
-/// `float.__pow__` computes exactly `pow(x, y)`, and every other base (zero, negative, NaN)
-/// or an overflow exits to the interpreter. Otherwise the `FLT_POW` helper.
+/// `x ** y` on `flt` operands. With a constant finite nonzero exponent,
+/// `float::positive_power` (`helpers::POW`, a pure call): for a half-integer exponent on a
+/// base guarded inside `halfpow::base_range`, where the power is finite (ADR 0160); else on a
+/// base guarded positive, its result guarded finite. There `float.__pow__` computes exactly
+/// that, and every other base (zero, negative, NaN, out of range) or an overflow exits to
+/// the interpreter. Otherwise the `FLT_POW` helper.
 fn flt_pow(rec: &mut Recorder, x: IrRef, y: IrRef) -> RecResult<IrRef> {
     let exponent = rec.ir().const_raw(y).map(f64::from_bits);
     if rec.ty(y) == IrType::FLT
@@ -765,6 +777,13 @@ fn flt_pow(rec: &mut Recorder, x: IrRef, y: IrRef) -> RecResult<IrRef> {
         && exponent.is_finite()
         && exponent != 0.0
     {
+        if let Some(n) = halfpow::twice(exponent) {
+            let (low, high) = halfpow::base_range(n);
+            let (low, high) = (rec.kflt(low)?, rec.kflt(high)?);
+            rec.guard(IrOp::GE, x, low)?;
+            rec.guard(IrOp::LE, x, high)?;
+            return helpers::call(rec, helpers::POW, &[x, y]);
+        }
         let zero = rec.kflt(0.0)?;
         rec.guard(IrOp::GT, x, zero)?;
         let result = helpers::call(rec, helpers::POW, &[x, y])?;

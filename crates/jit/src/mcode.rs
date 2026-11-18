@@ -225,8 +225,12 @@ impl McodeArea {
         }
         // SAFETY: `[low, size)` is mapped.
         let usable = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(self.low)) };
-        os::protect(usable, self.size - self.low, protection == Protection::Writable)
-            .map_err(McodeError::Protect)?;
+        os::protect(
+            usable,
+            self.size - self.low,
+            protection == Protection::Writable,
+        )
+        .map_err(McodeError::Protect)?;
         self.protection = protection;
         Ok(())
     }
@@ -433,7 +437,16 @@ mod os {
         /// Maps `len` bytes at the hint `at`; the address the kernel chose, or the error.
         fn map_at(at: *mut c_void, len: usize, prot: i32, flags: i32) -> io::Result<*mut c_void> {
             // SAFETY: an anonymous private mapping without `MAP_FIXED`: nothing is replaced.
-            let got = unsafe { libc::mmap(at, len, prot, libc::MAP_PRIVATE | libc::MAP_ANON | flags, -1, 0) };
+            let got = unsafe {
+                libc::mmap(
+                    at,
+                    len,
+                    prot,
+                    libc::MAP_PRIVATE | libc::MAP_ANON | flags,
+                    -1,
+                    0,
+                )
+            };
             if got == libc::MAP_FAILED {
                 Err(io::Error::last_os_error())
             } else {

@@ -184,8 +184,9 @@ root, for these reasons:
   completes, and its slow path re-reads its inputs; `--step-reenter` and `--deopt-stress`
   re-execute an instruction from its start, so its reads must survive;
 - **a call's header `B-4 .. B` and argument window**: the callee `B-2`, the receiver or
-  `NoSelf` slot of `CALL_METHOD` and the arguments are reads; `[B-4, B-2)` are cleared by the
-  existing call-header rule (only a pushed callee writes them);
+  `NoSelf` slot of `CALL_METHOD` and the arguments are reads; `[B-4, B-2)` and the `INFO`
+  word `B-1` are cleared by the call-header rule (only a pushed callee writes them; a native
+  callee leaves an earlier callee's local there, which kept it alive across `gc.collect()`);
 - **frames suspended in a call** (`ret - 1`): the collector set of the instruction containing
   that word (`LiveSets::row_containing`): the call's reads and writes minus its result, and
   for a call-family instruction its whole header `B-4 .. B` (the call-header clearing applies

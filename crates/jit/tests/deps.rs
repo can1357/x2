@@ -247,3 +247,37 @@ fn changes_from_a_callee_are_seen_after_the_call() {
         assert_eq!(fixture.int("total"), 147_498);
     });
 }
+
+/// A loop root that inlines `f` depends on `f`'s version (its code) instead of guarding it
+/// per call; a callee the loop calls assigns `f.__code__` halfway (results from the oracle).
+const CODE_SWAP: &str = "\
+def f(x):
+    return x + 1
+
+def g(x):
+    return x * 3
+
+def swap():
+    f.__code__ = g.__code__
+
+def run(n):
+    total = 0
+    for i in range(n):
+        total += f(i)
+        if i == n // 2:
+            swap()
+    return total
+
+total = run(2000)
+";
+
+#[test]
+fn a_loop_root_depends_on_an_inlined_functions_code() {
+    deep(|| {
+        let mut fixture = Fixture::run(config(Driver::Threaded), CODE_SWAP);
+        assert_eq!(fixture.int("total"), 4_997_001);
+        let stats = fixture.stats();
+        assert!(stats.installed >= 1, "{stats:?}");
+        assert!(stats.invalidated >= 1, "{stats:?}");
+    });
+}

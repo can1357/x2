@@ -385,7 +385,7 @@ fn instances_with_appended_values_sink_and_materialise_mid_init() {
         };
         let (expected, got) = (object(&mut a, &x), object(&mut b, &y));
         assert_eq!(expected, got);
-        assert_eq!(got.0, 0x2_0002 | (used as u64) << 8);
+        assert_eq!(got.0, 0x2_0002 | used << 8);
     }
 }
 
@@ -730,4 +730,234 @@ fn sunk_traces_behave_like_unsunk_ones() {
         sunk_total > 0,
         "the generator never produced a sinkable tuple"
     );
+}
+
+/// `yield from (x, x + 1)` in a generator inlined into a loop (bench/generators.py `expand`,
+/// jit-ir.md §11.4), as the recorder leaves one iteration: r0 the generator `g`, r1 `x`;
+/// image slot 4 of `g` holds the delegate iterator. The iteration finds the previous delegate
+/// exhausted (and drops its sequence), makes the next tuple and its iterator, advances it
+/// past both items and stores it into the image; `x < 50` guards the loop. `extra` goes after
+/// the image store.
+fn yield_from_trace(extra: &str) -> String {
+    format!(
+        "trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 i64 KI64 4
+k K006 ptr KPTR {YF_ITER_TYPE:#x}
+k K008 int KINT 1
+k K010 i64 KI64 0
+k K012 i64 KI64 1
+k K014 i64 KI64 2
+k K016 int KINT 50
+k K018 u32 K32 6
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > obj SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 ptr FREF 0002 gen.image
+0005 ptr AREF 0004 K004
+0006 val ALOAD 0005
+snap 1 ins 0007 pc 5 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0007 > obj UNBOX 0006 #0
+0008 ptr FLOAD 0007 hdr.type
+0009 > nil EQ 0008 K006
+0010 > tuple FLOAD 0007 seqit.sequence
+0011 i64 FLOAD 0007 seqit.index
+0012 i64 FLOAD 0010 tuple.len
+0013 > nil ULE 0012 0011
+0014 ptr FREF 0007 seqit.sequence
+0015 nil FSTORE 0014 K001
+snap 2 ins 0016 pc 6 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0016 > nil LT 0003 K016
+0017 > int ADDOV 0003 K008
+snap 3 ins 0018 pc 7 top 2 depth 0 flags 0 count 0 mcofs 0 [ 1:0017 ]
+0018 > tuple NEWTUPLE #2
+0019 ptr FREF 0018 tuple.item0
+0020 ptr AREF 0019 K010
+0021 val BOX 0003
+0022 nil ASTORE 0020 0021
+0023 ptr AREF 0019 K012
+0024 val BOX 0017
+0025 nil ASTORE 0023 0024
+snap 4 ins 0026 pc 8 top 2 depth 0 flags 0 count 0 mcofs 0 [ 1:0017 ]
+0026 > obj NEWITER 0018 #1
+0027 ptr FREF 0026 seqit.index
+0028 nil FSTORE 0027 K014
+0029 val BOX 0026
+0030 nil ASTORE 0005 0029
+0031 ptr FREF 0002 gen.image_top
+0032 nil FSTORE 0031 K018
+0033 nil OBAR 0002
+{extra}snap {last} ins {end} pc 4 top 2 depth 0 flags 0 count 0 mcofs 0 [ 1:0017 ]
+",
+        end = if extra.is_empty() { "0034" } else { "0035" },
+        last = 5 + extra.matches("snap ").count(),
+    )
+}
+
+/// The generator of [`yield_from_trace`], its delegate iterator, that iterator's tuple, and
+/// the tuple iterator class.
+const YF_GEN: u64 = 0x20_0000;
+const YF_ITER: u64 = 0x21_0000;
+const YF_TUPLE: u64 = 0x22_0000;
+const YF_ITER_TYPE: u64 = 0x9000;
+
+/// The image slot 4 word of the generator.
+fn yf_slot() -> u64 {
+    YF_GEN + u64::from(Field::GenImage.offset()) + 32
+}
+
+/// `text` after loop optimisation (with the memory optimiser), and with sinking and store
+/// deferral too; both verified. The recorder notes the tuple iterator class.
+fn yield_from_traces(text: &str) -> (IrBuf, IrBuf) {
+    let mut plain = parse(text).expect("parses");
+    verify(&plain, None).expect("verifies");
+    plain.note_iter_class(1, YF_ITER_TYPE);
+    let mut opt = crate::opt::Opt::new();
+    opt.set_mem(Box::new(crate::opt::mem::Mem::new(crate::helpers::table())));
+    crate::opt::loop_::optimize(&mut plain, &mut opt).expect("loops");
+    verify(&plain, None).expect("looped verifies");
+    let mut sunk = plain.clone();
+    sink(&mut sunk);
+    crate::opt::defer::defer_stores(&mut sunk);
+    verify(&sunk, None)
+        .unwrap_or_else(|error| panic!("{error:?}\n{}", crate::ir::dump::dump(&sunk)));
+    (plain, sunk)
+}
+
+/// Runs a [`yield_from_trace`] from `x`; returns the exit and the delegate in slot 4 then.
+fn yf_run(buf: &IrBuf, x: i64) -> (Exit, Deep) {
+    let mut env = FakeEnv::default();
+    let boxed = |t: IrType, addr: u64| crate::ir::types::box_bits(t, addr).expect("boxes");
+    env.store(CONFIG.base, Width::W64, boxed(IrType::OBJ, YF_GEN));
+    env.store(CONFIG.base + 8, Width::W64, int(x));
+    env.store(yf_slot(), Width::W64, boxed(IrType::OBJ, YF_ITER));
+    env.store(YF_ITER, Width::W64, YF_ITER_TYPE);
+    let at = |base: u64, field: Field| base + u64::from(field.offset());
+    env.store(
+        at(YF_ITER, Field::SeqItSequence),
+        Width::W64,
+        boxed(IrType::TUPLE, YF_TUPLE),
+    );
+    env.store(at(YF_ITER, Field::SeqItIndex), Width::W64, 2);
+    env.store(YF_TUPLE + 16, Width::W64, 2);
+    env.store(YF_TUPLE + 24, Width::W64, int(7));
+    env.store(YF_TUPLE + 32, Width::W64, int(8));
+    env.iterators.push(YF_ITER);
+    let exit = run(buf, &mut env);
+    let delegate = env.load(yf_slot(), Width::W64);
+    let delegate = deep(&mut env, delegate);
+    (exit, delegate)
+}
+
+#[test]
+fn a_generator_image_carries_the_yield_from_iterator_sunk() {
+    let (plain, sunk) = yield_from_traces(&yield_from_trace(""));
+    let text = crate::ir::dump::dump(&sunk);
+    // The body reads the previous delegate through the carried allocation: its class, index
+    // and length forward to constants and the exhaustion guards fold away.
+    let looped = plain
+        .inst_refs()
+        .find(|r| plain.op(*r) == IrOp::LOOP)
+        .expect("loops");
+    for r in plain.inst_refs().filter(|r| *r > looped) {
+        let op = plain.op(r);
+        assert!(
+            !matches!(op, IrOp::UNBOX | IrOp::ULE | IrOp::EQ | IrOp::FLOAD),
+            "body {r:?} {op:?}\n{}",
+            crate::ir::dump::dump(&plain)
+        );
+    }
+    let refs: Vec<IrRef> = plain.inst_refs().collect();
+    let found = carriers(&plain, &refs, looped);
+    assert_eq!(found.len(), 1, "{}", crate::ir::dump::dump(&plain));
+    let phis: Vec<(IrRef, IrRef)> = refs
+        .iter()
+        .filter(|r| plain.op(**r) == IrOp::PHI)
+        .map(|r| (plain.ins(*r).ref1(), plain.ins(*r).ref2()))
+        .collect();
+    let (left, right) = (found[0].left, found[0].right);
+    assert!(same_shape(&plain, left, right, &phis), "shape");
+    assert!(
+        stores_correspond(&plain, left, right, looped, &phis),
+        "stores"
+    );
+    // Both tuples and both iterators sink; the image stores become deferred stores.
+    let sunk_allocs = sunk
+        .inst_refs()
+        .filter(|r| is_alloc(sunk.op(*r)) && sunk.ins(*r).r() == RID_SINK)
+        .count();
+    assert_eq!(sunk_allocs, 4, "{text}");
+    let image_stores: Vec<IrRef> = sunk
+        .inst_refs()
+        .filter(|r| crate::ir::sunk::image_slot(&sunk, sunk.ins(*r)).is_some())
+        .collect();
+    assert_eq!(image_stores.len(), 2, "{text}");
+    assert!(
+        image_stores.iter().all(|r| sunk.ins(*r).r() == RID_SINK),
+        "{text}"
+    );
+    assert!(text.contains("@4="), "{text}");
+    assert_sunk_closed(&sunk);
+    // Every start leaves where the allocating trace leaves, with the same delegate in the
+    // image: the previous iteration's (exhausted, sequence dropped) at `x < 50`.
+    for x in [0, 30, 48, 49] {
+        let (a, da) = yf_run(&plain, x);
+        let (b, db) = yf_run(&sunk, x);
+        assert_eq!(
+            (a.kind, a.pc, a.iterations),
+            (b.kind, b.pc, b.iterations),
+            "x = {x}"
+        );
+        assert_eq!(da, db, "x = {x}");
+        assert_eq!(
+            da,
+            Deep::Iter(Box::new(Deep::Bits(Value::NONE.to_bits())), 2)
+        );
+    }
+}
+
+#[test]
+fn a_reader_of_the_image_slot_keeps_the_yield_from_stores() {
+    // A load of the slot after the image store reads memory: the store must happen.
+    let (_, sunk) = yield_from_traces(&yield_from_trace("0034 val ALOAD 0005\n"));
+    let text = crate::ir::dump::dump(&sunk);
+    for r in sunk.inst_refs() {
+        if crate::ir::sunk::image_slot(&sunk, sunk.ins(r)).is_some() {
+            assert_ne!(sunk.ins(r).r(), RID_SINK, "{text}");
+        }
+    }
+    assert!(!text.contains("@4="), "{text}");
+}
+
+#[test]
+fn generator_exits_keep_the_yield_from_stores_unless_the_slot_is_theirs() {
+    // A guard after the image store whose snapshot restores the generator's frame: with the
+    // slot live and not listed, its exit would materialise the carried object (generator
+    // pipelines take such exits every few iterations), so nothing is carried; with the slot
+    // dead at that pc (image top 4) or listed by the marker, the exit needs no store and the
+    // carrier stays.
+    let guard = |marker: &str| {
+        format!(
+            "snap 5 ins 0034 pc 9 top 2 depth 0 flags 0 count 0 mcofs 0 [ 1:0017 {marker} ]\n\
+             0034 > nil LT 0017 K016\n"
+        )
+    };
+    for (marker, carried) in [
+        ("G:0002/9/6", false),
+        ("G:0002/9/4", true),
+        ("G:0002/9/6 4:0017", true),
+    ] {
+        let (_, sunk) = yield_from_traces(&yield_from_trace(&guard(marker)));
+        let text = crate::ir::dump::dump(&sunk);
+        assert_eq!(text.contains("@4="), carried, "{marker}\n{text}");
+        for r in sunk.inst_refs() {
+            if crate::ir::sunk::image_slot(&sunk, sunk.ins(r)).is_some() {
+                assert_eq!(sunk.ins(r).r() == RID_SINK, carried, "{marker}\n{text}");
+            }
+        }
+    }
 }

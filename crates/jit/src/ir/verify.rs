@@ -156,6 +156,7 @@ const fn collects(op: IrOp) -> bool {
             | IrOp::NEWOBJ
             | IrOp::NEWITER
             | IrOp::NEWSTR
+            | IrOp::NEWFUNC
     )
 }
 
@@ -174,6 +175,7 @@ const fn is_gc_point(op: IrOp) -> bool {
             | IrOp::NEWOBJ
             | IrOp::NEWITER
             | IrOp::NEWSTR
+            | IrOp::NEWFUNC
     )
 }
 
@@ -191,7 +193,7 @@ fn frame_slots(entries: &[SnapEntry]) -> (Option<u32>, Vec<SnapEntry>) {
             index += 2;
         } else if entry.is_frame() {
             image = false;
-            base = Some(base.map_or(entry.slot(), |b| b.min(entry.slot())));
+            base = Some(base.map_or_else(|| entry.slot(), |b| b.min(entry.slot())));
             index += 2;
         } else {
             if !entry.is_store() && !image {
@@ -285,40 +287,70 @@ struct Checker<'a> {
 }
 
 impl Checker<'_> {
-    /// Deferred stores (jit-ir.md §5.10) are pending in memory from their store on: nothing
-    /// after the earliest one may read memory or collect (`CALLL`/`CALLA`/`CALLS`/`CALLG`, an
-    /// allocation), since a collection would trace the object's stale fields (a list's
-    /// `len`); and an exit carrying them allocates nothing (no `SINK`, no `i64` entry).
+    /// Deferred stores (jit-ir.md §5.10) are pending in memory from their store on. After the
+    /// earliest field or inline store nothing may read memory or collect
+    /// (`CALLL`/`CALLA`/`CALLS`/`CALLG`, an allocation), since a collection would trace the
+    /// object's stale fields (a list's `len`), and an exit carrying one allocates nothing (no
+    /// `SINK` entry, no `i64` entry, no store of a sunk value). A generator image store
+    /// (§11.4) may stay pending across collections (its slot keeps a valid older reference),
+    /// but no call may follow the earliest one (a helper or the interpreter could read the
+    /// image).
     fn check_deferred_stores(&self) -> Res {
         let buf = self.buf;
-        let mut earliest: Option<IrRef> = None;
+        let image =
+            |entry: &SnapEntry| matches!(entry.store_target(), crate::ir::StoreTarget::Image(_));
+        let (mut earliest, mut earliest_image): (Option<IrRef>, Option<IrRef>) = (None, None);
+        // Whether some deferred store writes a set's field (a set reader would see it).
+        let mut set_field = false;
         for (n, snap) in buf.snaps().iter().enumerate() {
             let entries = buf.snap_entries(n as u32);
-            let mut stores = entries.iter().filter(|entry| entry.is_store()).peekable();
-            if stores.peek().is_none() {
-                continue;
+            set_field |= entries.iter().any(|entry| {
+                entry.is_store()
+                    && matches!(entry.store_target(), crate::ir::StoreTarget::Field(id)
+                        if Field::from_u16(id).is_some_and(|f| f.name().starts_with("set.")))
+            });
+            if entries
+                .iter()
+                .any(|entry| entry.is_store() && !image(entry))
+            {
+                ensure(!crate::ir::sunk::exit_allocates(buf, entries), || {
+                    format!("snap {n}: deferred stores with an exit that allocates")
+                })?;
             }
-            ensure(!crate::ir::sunk::exit_allocates(buf, entries), || {
-                format!("snap {n}: deferred stores with an exit that allocates")
-            })?;
-            for entry in stores {
+            for entry in entries.iter().filter(|entry| entry.is_store()) {
                 let store = self.deferred_store_of(*entry).unwrap_or(snap.ins);
-                earliest = Some(earliest.map_or(store, |e| e.min(store)));
+                let first = if image(entry) {
+                    &mut earliest_image
+                } else {
+                    &mut earliest
+                };
+                *first = Some(first.map_or(store, |e| e.min(store)));
             }
         }
-        let Some(earliest) = earliest else {
-            return Ok(());
+        // A helper reading only set and immutable memory sees no pending store but a set's.
+        let set_reader = |r: IrRef| {
+            buf.op(r) == IrOp::CALLL
+                && !set_field
+                && self
+                    .calls
+                    .and_then(|calls| calls.get(usize::from(buf.ins(r).op2)))
+                    .is_some_and(|info| info.effects.reads_only_sets())
         };
-        let blocker = buf.inst_refs().filter(|r| *r > earliest).find(|r| {
-            let op = buf.op(*r);
-            crate::ir::sunk::is_alloc(op)
-                || matches!(op, IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG)
-        });
-        match blocker {
-            Some(r) => Err(format!(
+        let after = |from: Option<IrRef>, allocations: bool| {
+            let from = from?;
+            buf.inst_refs().filter(|r| *r > from).find_map(|r| {
+                let op = buf.op(r);
+                let blocks = (allocations && crate::ir::sunk::is_alloc(op))
+                    || (matches!(op, IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG)
+                        && !set_reader(r));
+                blocks.then_some((r, from))
+            })
+        };
+        match after(earliest, true).or_else(|| after(earliest_image, false)) {
+            Some((r, from)) => Err(format!(
                 "{:04} may collect or read memory while a store from {:04} is deferred",
                 r.ins_number(),
-                earliest.ins_number()
+                from.ins_number()
             )),
             None => Ok(()),
         }
@@ -340,6 +372,9 @@ impl Checker<'_> {
                 }
                 (IrOp::ISTORE, crate::ir::StoreTarget::Inline(index)) => {
                     address.op() == IrOp::IREF && address.ref1() == object && address.op2 == index
+                }
+                (IrOp::ASTORE, crate::ir::StoreTarget::Image(slot)) => {
+                    crate::ir::sunk::image_slot(buf, ins) == Some((object, slot))
                 }
                 _ => false,
             }
@@ -736,6 +771,21 @@ impl Checker<'_> {
                 })?;
                 self.check_alloc_snapshot(r)
             }
+            IrOp::NEWFUNC => {
+                let args = crate::ir::sunk::format_args(self.buf, ins.ref1());
+                ensure(
+                    t == IrType::FUNC
+                        && args.is_some_and(|[_, spec, parent, ..]| {
+                            self.ty(spec.0) == IrType::I64
+                                && matches!(self.ty(parent.0), IrType::FUNC | IrType::VAL)
+                        }),
+                    || {
+                        "NEWFUNC is func of (code KOBJ, spec i64, parent func or val, w0, w1)"
+                            .to_owned()
+                    },
+                )?;
+                self.check_alloc_snapshot(r)
+            }
             IrOp::VSTR => ensure(
                 t == IrType::STR && crate::ir::sunk::format_args(self.buf, ins.ref1()).is_some(),
                 || "VSTR requires a compact format plan and its four arguments".to_owned(),
@@ -1093,9 +1143,10 @@ impl Checker<'_> {
             index += 1;
         }
         if running {
-            ensure(above, || {
-                "a running snapshot needs generator markers and a function frame above them"
-                    .to_owned()
+            // Function frames above the innermost body are optional: without them the exit
+            // is a raise in that body (ADR 0117).
+            ensure(generators > 0, || {
+                "a running snapshot needs generator markers".to_owned()
             })?;
             // Its generators are pushed as frames: the depth counts them.
             frames += generators;
@@ -1126,12 +1177,20 @@ impl Checker<'_> {
         ensure(self.ty(object.0).is_heap(), || {
             "deferred store into a non-object".to_owned()
         })?;
-        // The sink pass ran first and marked every stored value: none is a sunk allocation.
-        ensure(
-            !crate::ir::sunk::is_sunk(self.buf, object)
-                && !crate::ir::sunk::is_sunk(self.buf, value),
-            || "deferred store of or into a sunk allocation".to_owned(),
-        )?;
+        ensure(!crate::ir::sunk::is_sunk(self.buf, object), || {
+            "deferred store into a sunk allocation".to_owned()
+        })?;
+        // The sink pass ran first: a field or inline store's value escapes; a generator image
+        // store carries a sunk allocation, which the exit materialises (§11.4).
+        let image = matches!(entry.store_target(), crate::ir::StoreTarget::Image(_));
+        let sunk = crate::ir::sunk::is_sunk(self.buf, value);
+        ensure(sunk == image && entry.is_sink() == image, || {
+            if image {
+                "a generator image store of a value that is not sunk".to_owned()
+            } else {
+                "deferred store of a sunk allocation".to_owned()
+            }
+        })?;
         let t = self.ty(value.0);
         match entry.store_target() {
             crate::ir::StoreTarget::Field(id) => {
@@ -1149,9 +1208,11 @@ impl Checker<'_> {
                     format!("deferred store of {} to {}", t.name(), field.name())
                 })
             }
-            crate::ir::StoreTarget::Inline(_) => ensure(t.is_value(), || {
-                "deferred inline store of a raw value".to_owned()
-            }),
+            crate::ir::StoreTarget::Inline(_) | crate::ir::StoreTarget::Image(_) => {
+                ensure(t.is_value(), || {
+                    "deferred inline store of a raw value".to_owned()
+                })
+            }
         }
     }
 
@@ -1356,11 +1417,21 @@ mcofs 0 [ {entries} ]\n"
         // Generator markers, then a function frame above the innermost body: its entries are
         // value-stack slots below `topslot`; the depth counts both kinds.
         assert_eq!(
-            check(&snap(4, 2, 40, "1:0002 G:0002/9/20/3/0 3:0003 F30:K006/0/9/0/1 31:0003")),
+            check(&snap(
+                4,
+                2,
+                40,
+                "1:0002 G:0002/9/20/3/0 3:0003 F30:K006/0/9/0/1 31:0003"
+            )),
             "ok"
         );
         assert_eq!(
-            check(&snap(4, 3, 40, "G:0002/9/20/3/2 G:0002/12/5 F30:K006/0/9/0/1 31:0003")),
+            check(&snap(
+                4,
+                3,
+                40,
+                "G:0002/9/20/3/2 G:0002/12/5 F30:K006/0/9/0/1 31:0003"
+            )),
             "ok"
         );
         assert_eq!(
@@ -1375,9 +1446,15 @@ mcofs 0 [ {entries} ]\n"
             check(&snap(4, 2, 40, "F30:K006/0/9/0/1 G:0002/9/20")),
             "snap 1: a running snapshot has its generator markers first"
         );
+        // Generator markers alone: a raise in the innermost body; the depth counts them.
+        assert_eq!(check(&snap(4, 1, 40, "G:0002/9/20 3:0003")), "ok");
         assert_eq!(
-            check(&snap(4, 1, 40, "G:0002/9/20")),
-            "snap 1: a running snapshot needs generator markers and a function frame above them"
+            check(&snap(4, 1, 40, "1:0002 31:0003")),
+            "snap 1: a running snapshot needs generator markers"
+        );
+        assert_eq!(
+            check(&snap(4, 0, 40, "G:0002/9/20")),
+            "snap 1: depth 0 but 1 frame markers"
         );
         assert_eq!(
             check(&snap(4, 1, 40, "G:0002/9/20 F30:K006/0/9/0/1")),

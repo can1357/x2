@@ -149,7 +149,9 @@ pub unsafe extern "C" fn x2_jit_exit_handler() {
 }
 
 /// The materialising call at the start of a side trace's head whose parent exit has sunk
-/// objects (`asm::x64::head_unsink`), entered by `call` after pushing the exit number and
+/// objects (`asm::x64::head_unsink`).
+///
+/// It is entered by `call` after pushing the exit number and
 /// then the trace id, so `[rsp] = return`, `[rsp+8] = trace_id`, `[rsp+16] = exit` and
 /// `rsp + 24` is the spill base `S`.
 ///

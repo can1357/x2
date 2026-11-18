@@ -283,18 +283,25 @@ fn entry(text: &str, out: &mut Vec<SnapEntry>) -> Res<()> {
     if let Some(store) = text.strip_prefix('S') {
         let bad = || format!("bad deferred store `{text}`");
         let (place, value) = store.split_once('=').ok_or_else(bad)?;
+        let (value, sunk) = match value.strip_suffix('~') {
+            Some(value) => (value, true),
+            None => (value, false),
+        };
         let (object, target) = if let Some((object, field)) = place.split_once('.') {
             let field = Field::from_name(field).ok_or_else(bad)?;
             (object, StoreTarget::Field(field as u16))
+        } else if let Some((object, slot)) = place.split_once('@') {
+            (object, StoreTarget::Image(number(slot)?))
         } else {
             let (object, index) = place.split_once('#').ok_or_else(bad)?;
             (object, StoreTarget::Inline(number(index)?))
         };
-        out.push(SnapEntry::store(
-            IrRef(reference(object)?),
-            target,
-            IrRef(reference(value)?),
-        ));
+        let entry = SnapEntry::store(IrRef(reference(object)?), target, IrRef(reference(value)?));
+        out.push(if sunk {
+            entry.with_flags(SnapEntry::SINK)
+        } else {
+            entry
+        });
         return Ok(());
     }
     if let Some(marker) = text.strip_prefix("G:") {

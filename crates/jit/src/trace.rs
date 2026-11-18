@@ -150,14 +150,27 @@ impl ExitSnapshot {
     /// pushed as the frames their consumers' resumes push, and `frames` are the function
     /// frames above the innermost one.
     pub fn running(&self) -> bool {
-        self.generators.first().is_some_and(|generator| generator.running)
+        self.generators
+            .first()
+            .is_some_and(|generator| generator.running)
     }
 
     /// Whether a side trace's head of this exit calls `x2_jit_unsink_handler` first: it
     /// materialises the sunk objects and boxes the wide ints (which may allocate big ints)
-    /// into their slots, and the head stores neither (docs/contracts/jit.md §10.4).
+    /// into their slots, and makes the delayed stores that name a sunk object
+    /// ([`StoreRecord::names_sunk`]); the head stores none of those (docs/contracts/jit.md
+    /// §10.4).
     pub fn unsinks(&self) -> bool {
-        !self.sunk.is_empty() || self.entries.iter().any(|entry| entry.ty == BoxType::Wide)
+        !self.sunk.is_empty()
+            || self
+                .entries
+                .iter()
+                .chain(
+                    self.generators
+                        .iter()
+                        .flat_map(|generator| &generator.slots),
+                )
+                .any(|entry| entry.ty == BoxType::Wide)
     }
 }
 
@@ -176,9 +189,15 @@ pub struct StoreRecord {
 }
 
 impl StoreRecord {
+    /// Whether the object or the value is one the exit materialises: the exit (or a head's
+    /// unsink call) makes the store after materialising it, never machine code.
+    pub const fn names_sunk(&self) -> bool {
+        matches!(self.object, Loc::Sunk(_)) || matches!(self.value, Loc::Sunk(_))
+    }
+
     /// Whether this delayed write may add edges, apart from list/dict entries already
     /// covered by their on-trace indexed barrier. Unknown/raw pointer fields stay conservative.
-    pub(crate) fn needs_barrier(&self) -> bool {
+    pub(crate) const fn needs_barrier(&self) -> bool {
         if let crate::ir::sunk::SunkTarget::Field(field) = self.target
             && field.is_item_metadata()
         {
@@ -256,6 +275,16 @@ pub enum SunkKind {
         plan: Value,
         /// Input locations in plan order (unused tail entries are constants).
         args: [SunkValue; 4],
+    },
+    /// `NEWFUNC`: a new function object, `make_function` of these arguments.
+    Function {
+        /// The code constant (rooted by the trace).
+        code: Value,
+        /// The spec constant's int payload.
+        spec: i64,
+        /// The parent function and the two window values, in `make_function`'s order (never
+        /// other sunk objects: the sink pass keeps call arguments real).
+        args: [SunkValue; 3],
     },
     /// `NEWITER`: a fresh list (or tuple) iterator at index 0 over `sequence`.
     Iter {
@@ -354,6 +383,12 @@ pub struct Trace {
     /// Whether a link jumps straight to this root's entry (`link_in`): its later widening no
     /// longer covers what those links checked.
     pub linked_in: Cell<bool>,
+    /// What every jump into this root's entry guarantees (value-stack room, frames), when the
+    /// entry's first bytes may be overwritten with a jump: no loop back edge lands in them.
+    /// The engine then makes the links into a retired root leave at its entry or continue in
+    /// its successor (docs/contracts/jit.md §10.5 "Retired roots"). `None` for a side trace
+    /// or when a back edge lands there. Set by `jit::compile` at installation.
+    pub entry_link: Cell<Option<(u32, u32)>>,
     /// Entries so far.
     pub entries: Cell<u64>,
     /// The parent exit of a side trace (`None` for a root trace).
@@ -481,6 +516,7 @@ impl Trace {
             max_frames: Cell::new(max_frames),
             floor: Cell::new((0, 0)),
             linked_in: Cell::new(false),
+            entry_link: Cell::new(None),
             entries: Cell::new(0),
             parent: None,
             runs: Cell::new(0),

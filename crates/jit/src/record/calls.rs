@@ -142,7 +142,14 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     if insn.op != Op::CALL {
         let names = rec.code().call_sites()[insn.x as usize].kwnames;
-        if trace_call(rec, insn, callee_slot, callee, insn.b..insn.b + insn.c, names)? {
+        if trace_call(
+            rec,
+            insn,
+            callee_slot,
+            callee,
+            insn.b..insn.b + insn.c,
+            names,
+        )? {
             return Ok(());
         }
         return other_call(rec, insn, callee);
@@ -174,14 +181,29 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     };
     let callee = slot_value(rec, callee_slot)?;
     let receiver = slot_value(rec, insn.b)?;
-    // `separator.join(<genexpr>)` with the generator left unmade: its body inlined
-    // (`consume.rs`), or the generator made after all.
-    if let Some(kind) = ConsumerKind::of(runtime(rec), insn, callee, receiver)
+    // Keep the replayable, object-free lowering for simple generator expressions. A
+    // non-virtual join feeds an actual generator frame, whose own traces collect its parts.
+    let consumer = ConsumerKind::of(runtime(rec), insn, callee, receiver);
+    if let Some(kind) = consumer
         && rec.begin_consumer(insn, kind)?
     {
         return Ok(());
     }
     rec.materialize_deferred()?;
+    if consumer == Some(ConsumerKind::Join)
+        && insn.c == 1
+        && AnyGen::downcast(rec.value(insn.b + 1)).is_some_and(|g| {
+            g.kind() == GenKind::Generator
+                && matches!(
+                    g.state(),
+                    vm::generator::GenState::Created | vm::generator::GenState::Suspended
+                )
+        })
+    {
+        // Not a generic step: the method enters a fed frame in this driver and its return
+        // resumes at the stitch continuation.
+        return Err(Abort("join enters a fed generator"));
+    }
     // The typed read guards the window's shape: `NO_SELF` (a constant after
     // `LOAD_METHOD_MODULE`) or a receiver of its kind.
     rec.get(insn.b)?;
@@ -238,7 +260,7 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     let append = insn.c == 1
         && receiver.is_kind(Kind::List)
-        && matches!(descr::native_entry(callee), Some(NativeEntry::Unbound { def, .. }) if list::is_append(def));
+        && matches!(descr::native_entry(callee), Some(NativeEntry::Unbound { def, owner }) if list::is_append(def, owner));
     if !append {
         if let Some(missing_ok) = set_removal(runtime(rec), callee, receiver, insn) {
             return set_remove(rec, insn, callee_slot, callee, missing_ok);
@@ -249,7 +271,14 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         if native_method_leaf(runtime(rec), callee, receiver, rec, insn) {
             return native_method(rec, insn, callee_slot, callee);
         }
-        if trace_call(rec, insn, callee_slot, callee, insn.b..insn.b + 1 + insn.c, Value::NONE)? {
+        if trace_call(
+            rec,
+            insn,
+            callee_slot,
+            callee,
+            insn.b..insn.b + 1 + insn.c,
+            Value::NONE,
+        )? {
             return Ok(());
         }
         return other_call(rec, insn, callee);
@@ -493,6 +522,25 @@ pub(super) fn has_trace_body(callee: Value) -> bool {
     descr::native_def(callee).is_some_and(|def| def.trace.is_some())
 }
 
+/// Whether the instruction being recorded may call the native definition `callee` through
+/// its trace body ([`trace_native`]): it has one, and the instruction is neither the first of
+/// a side trace nor one where that happened before. A side trace starts where its parent's
+/// guard failed; when that was the trace body refusing (`MISSING`, which the recorder cannot
+/// foresee: `sorted` of a set), the same call recorded the same way would fail at the side
+/// trace's own start every time, so there it takes the interpreter's path, and so does every
+/// later recording of that instruction (`Recorder::refused_natives`).
+pub(super) fn may_trace_native(rec: &Recorder, callee: Value) -> bool {
+    if !has_trace_body(callee) {
+        return false;
+    }
+    let site = rec.code.at(rec.pc).addr();
+    if rec.side && rec.count <= 1 {
+        rec.refused_natives.borrow_mut().insert(site);
+        return false;
+    }
+    !rec.refused_natives.borrow().contains(&site)
+}
+
 /// Calls the definition's checked trace body, exiting before the bytecode on refusal.
 pub(super) fn trace_native(
     rec: &mut Recorder,
@@ -509,10 +557,43 @@ pub(super) fn trace_native(
     Ok(result)
 }
 
+/// The `__len__` slot wrapper of `value`'s type when `len(value)` and the value's truth run
+/// that native's trace body without Python: an object of an immutable (static) type without
+/// `__bool__`, whose `__len__` is a native method with a trace body (`collections.deque`).
+pub(super) fn native_len(rt: &Rt, value: Value) -> Option<Value> {
+    if value.kind() != Kind::Obj {
+        return None;
+    }
+    let ty = rt.type_of(value);
+    if !ty.has_flags(TypeFlags::IMMUTABLE) || ty.slot(Slot::Bool).is_some() {
+        return None;
+    }
+    let len = ty.slot(Slot::Len)?;
+    matches!(descr::native_entry(len), Some(NativeEntry::Unbound { def, .. }) if def.trace.is_some())
+        .then_some(len)
+}
+
+/// `len()` of the object in slot `slot` through [`native_len`]'s `len` (which
+/// [`may_trace_native`] allowed): the receiver's exact type guarded (an immutable type's slots
+/// never change), the trace body called, its result an `int`.
+pub(super) fn emit_native_len(rec: &mut Recorder, slot: usize, len: Value) -> RecResult<IrRef> {
+    let value = rec.value(slot);
+    let object = heap_ref(rec, slot)?.ok_or(Abort("len of an immediate"))?;
+    guard_type_is(rec, object, runtime(rec).type_of(value))?;
+    let callee = rec.kobj(len)?;
+    let result = trace_native(rec, callee, IrRef::NONE, &[object])?;
+    rec.emit(IrOp::UNBOX, IrType::INT.guarded(), result.0, 0)
+}
+
 /// Enters an exact lock without a Python frame; contention takes the ordinary `with` path.
 pub(super) fn with_enter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let slot = insn.d as usize;
-    if runtime(rec).type_of(rec.value(slot)).lock_enter.get().is_none() {
+    if runtime(rec)
+        .type_of(rec.value(slot))
+        .lock_enter
+        .get()
+        .is_none()
+    {
         return generic::callg(rec, insn);
     }
     let manager = value_ref(rec, slot)?;
@@ -526,7 +607,7 @@ pub(super) fn with_enter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 
 /// Runs an opted-in native exit on the normal (non-exceptional) `with` edge.
 pub(super) fn with_exit(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
-    if !rec.value(insn.c).is_none() || !has_trace_body(rec.value(insn.b)) {
+    if !rec.value(insn.c).is_none() || !may_trace_native(rec, rec.value(insn.b)) {
         return generic::callg(rec, insn);
     }
     let exception = value_ref(rec, insn.c)?;
@@ -547,7 +628,7 @@ fn trace_call(
     slots: Range<usize>,
     names: Value,
 ) -> RecResult<bool> {
-    if slots.len() > 3 || !has_trace_body(callee) {
+    if slots.len() > 3 || !may_trace_native(rec, callee) {
         return Ok(false);
     }
     let callee = value_ref(rec, callee_slot)?;
@@ -938,12 +1019,11 @@ fn target_inputs(
     method: Option<Gc<BoundMethod>>,
 ) -> RecResult<Vec<IrRef>> {
     let mut inputs = Vec::new();
-    match method {
-        Some(method) => inputs.push(method_receiver(rec, callee_slot, method)?),
-        None => {
-            let callee_ref = value_ref(rec, callee_slot)?;
-            guard_identity(rec, callee_ref, callee)?;
-        }
+    if let Some(method) = method {
+        inputs.push(method_receiver(rec, callee_slot, method)?);
+    } else {
+        let callee_ref = value_ref(rec, callee_slot)?;
+        guard_identity(rec, callee_ref, callee)?;
     }
     Ok(inputs)
 }
@@ -995,6 +1075,9 @@ pub(super) fn call_ex(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     };
     let callee = rec.value(callee_slot);
+    if context_run(rec, insn, callee_slot, callee)? || task_step(rec, insn, callee_slot, callee)? {
+        return Ok(());
+    }
     let Some((function, method)) = python_target(callee) else {
         return generic::callg(rec, insn);
     };
@@ -1019,6 +1102,123 @@ pub(super) fn call_ex(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     inputs.extend(positional);
     inputs.extend(values);
     inline_bound(rec, function, insn.b, &inputs, npos, &names, false)
+}
+
+/// `CALL_EX` of `Context.run(f, *args)` without a `**` pack, `f` an exact non-resumable Python
+/// function taking exactly the `args` (ADR 0121): recorded as the interpreter's
+/// `CONT_CONTEXT` frame. Every guard comes first (the pack, `f`'s identity and version), then
+/// `CONTEXT_ENTER`, whose refusal (no `Context.run`, or an entered context) is the only exit
+/// there and has done nothing; then `f`'s frame above the caller's top with the previous
+/// context in its saved word ([`AboveResult::Context`]). `false`, with nothing emitted, for
+/// any other call.
+fn context_run(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+) -> RecResult<bool> {
+    // SAFETY: the recording's thread runs the handler stopped between two instructions.
+    let vm = unsafe { vm::VmThread::from_thread(rec.st().th) };
+    let Some(hooks) = vm.context_hooks() else {
+        return Ok(false);
+    };
+    let keywords = insn.b + 1;
+    if (hooks.target)(vm, callee).is_none() || !rec.value(keywords).is_none() {
+        return Ok(false);
+    }
+    let pack = rec.value(insn.b);
+    let items: Vec<Value> = if let Some(items) = Gc::<objects::list::List>::exact(pack) {
+        (0..list::len(items))
+            .filter_map(|index| list::item_at(items, index))
+            .collect()
+    } else if let Some(items) = Gc::<Tuple>::exact(pack) {
+        tuple::as_slice(&items).to_vec()
+    } else {
+        return Ok(false);
+    };
+    let Some((&first, rest)) = items.split_first() else {
+        return Ok(false);
+    };
+    let Some(function) = Gc::<Function>::exact(first) else {
+        return Ok(false);
+    };
+    let arity = function.fast_arity();
+    if function.code().is_resumable()
+        || items.len() > MAX_STAR_ITEMS
+        || arity == NO_FAST_ARITY
+        || usize::from(arity) != rest.len()
+    {
+        return Ok(false);
+    }
+    rec.get(keywords)?;
+    let refs = access::pack_items(rec, insn.b, MAX_STAR_ITEMS)?.ok_or(Abort("Context.run pack"))?;
+    guard_identity(rec, refs[0], first)?;
+    let constant = rec.kobj(first)?;
+    let version = function.version();
+    crate::deps::guard_version(rec, first, constant, Field::FuncVersion, version, version)?;
+    let callee_ref = value_ref(rec, callee_slot)?;
+    let previous = helpers::call(rec, helpers::CONTEXT_ENTER, &[callee_ref])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, previous, missing)?;
+    rec.push_above_frame(
+        first,
+        &refs[1..],
+        AboveResult::Context {
+            dst: insn.a,
+            previous,
+        },
+    )?;
+    Ok(true)
+}
+
+/// `CALL_EX` of `Context.run(step)` for an asyncio task step the native hooks take (ADR 0121):
+/// its coroutine recorded as an inlined generator body. Every guard comes first (the
+/// coroutine `TASK_STEP_PROBE` finds, its type, code, state, resume pc, frame object and send
+/// slot), then `TASK_STEP_ENTER`, whose refusal (the probe declining) is the only exit there
+/// and has done nothing; the previous context it returns goes to the call's saved register
+/// (`vm::generator::task_saved_slot`), and the body is pushed with the consumer flags
+/// `INFO_TASK_RESUMER`. Exits inside the body undo the step and run the `CALL_EX` again
+/// (`exit::restore`). `false`, with nothing emitted, for any other call.
+fn task_step(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+) -> RecResult<bool> {
+    // SAFETY: the recording's thread runs the handler stopped between two instructions.
+    let vm = unsafe { vm::VmThread::from_thread(rec.st().th) };
+    let Some(hooks) = vm.task_step_hooks() else {
+        return Ok(false);
+    };
+    let (positional, keywords) = (rec.value(insn.b), rec.value(insn.b + 1));
+    let Some(step) = (hooks.probe)(vm, callee, positional, keywords) else {
+        return Ok(false);
+    };
+    let object = step.object;
+    let code = object.func().code();
+    if !rec.can_push_gen() || !code.has_flags(CodeFlags::OPTIMIZED) {
+        return Ok(false);
+    }
+    let callee_ref = value_ref(rec, callee_slot)?;
+    let positional_ref = value_ref(rec, insn.b)?;
+    let keywords_ref = value_ref(rec, insn.b + 1)?;
+    let packs = [callee_ref, positional_ref, keywords_ref];
+    let probed = helpers::call(rec, helpers::TASK_STEP_PROBE, &packs)?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, probed, missing)?;
+    let g = rec.emit(IrOp::UNBOX, IrType::OBJ.guarded(), probed.0, 0)?;
+    access::gen_frame_guards(rec, g, code, object.pc(), object.state())?;
+    // `push_gen_frame`'s guard on the send slot, before the entry (the same guard there
+    // folds away): nothing may exit between the step's entry and its body.
+    let loaded = rec.emit(IrOp::FLOAD, IrType::U32, g.0, Field::GenSendSlot as u16)?;
+    let expected = ir_ok(rec.ir().k32(IrType::U32, object.send_slot()))?;
+    rec.guard(IrOp::EQ, loaded, expected)?;
+    let previous = helpers::call(rec, helpers::TASK_STEP_ENTER, &packs)?;
+    rec.guard(IrOp::NE, previous, missing)?;
+    rec.set(vm::generator::task_saved_slot(insn.b, insn.a), previous);
+    rec.push_gen_frame(g, object.value())?;
+    rec.mark_task_step();
+    Ok(true)
 }
 
 /// The call of a bound `method` of an exact Python function (`m = obj.f` hoisted, or the
@@ -1603,7 +1803,11 @@ fn call_leaf(
     });
     let count = args.len();
     let leaf = leaf_of(rt, rec.value(callee_slot))
-        .filter(|&leaf| accepts(rt, leaf, &values[..count.min(3)], count));
+        .filter(|&leaf| accepts(rt, leaf, &values[..count.min(3)], count))
+        .filter(|&leaf| {
+            leaf != Leaf::Len
+                || native_len(rt, values[0]).is_none_or(|len| may_trace_native(rec, len))
+        });
     let Some(leaf) = leaf else {
         let callee = rec.value(callee_slot);
         if let Some(function) = python_call_method(rt, callee) {
@@ -1727,13 +1931,20 @@ const fn is_number(value: Value) -> bool {
     value.is_kind(Kind::Int) || value.is_kind(Kind::Float)
 }
 
+/// True for an exact `set` or `frozenset`, whose element count is a field.
+fn exact_set(rt: &Rt, value: Value) -> bool {
+    rt.is_exact(value, BuiltinType::Set) || rt.is_exact(value, BuiltinType::FrozenSet)
+}
+
 /// Whether `leaf` called with the `count` arguments `args` (the first three) is computed by
 /// the IR with the builtin's exact result (no exception, no other path).
 fn accepts(rt: &Rt, leaf: Leaf, args: &[Value], count: usize) -> bool {
     match (leaf, args) {
         (Leaf::Len, [x]) => {
             matches!(x.kind(), Kind::List | Kind::Tuple | Kind::Dict | Kind::Str)
+                || exact_set(rt, *x)
                 || access::dict_slot(rt, *x, Slot::Len).is_some()
+                || native_len(rt, *x).is_some()
         }
         (Leaf::Iter, [x]) => {
             matches!(x.kind(), Kind::List | Kind::Tuple | Kind::Str | Kind::Dict)
@@ -1759,6 +1970,9 @@ fn accepts(rt: &Rt, leaf: Leaf, args: &[Value], count: usize) -> bool {
             isinstance_classes(rt, *class_value).is_some()
                 && (x.kind() != Kind::Obj || ty.version.get() != 0)
                 && x.kind() != Kind::Special
+                // A false MRO answer stands only where `x.__class__` is `type(x)` (fixed by
+                // the type guard below); otherwise the native body consults `__class__`.
+                && objects::typeops::isinstance_quick(rt, *x, *class_value).is_some()
         }
         (Leaf::Range, _) => {
             (1..=3).contains(&count) && args.iter().all(|arg| arg.is_kind(Kind::Int))
@@ -1859,7 +2073,7 @@ fn emit_extreme(rec: &mut Recorder, op: IrOp, slot: usize, items: Value) -> RecR
     let count = if let Some(list) = Gc::<objects::list::List>::exact(items) {
         list::len(list)
     } else {
-        Gc::<Tuple>::exact(items).map_or(0, |items| tuple::len(items))
+        Gc::<Tuple>::exact(items).map_or(0, tuple::len)
     };
     let len = rec.emit(IrOp::FLOAD, IrType::I64, sequence.0, len_field as u16)?;
     let expected = ki64(rec, i64::try_from(count).unwrap_or(0))?;
@@ -1925,6 +2139,21 @@ fn emit_leaf(
             helpers::call(rec, helpers::TYPE_OF, &[value])
         }
         Leaf::Len => {
+            if let Some(len) = native_len(runtime(rec), values[0]) {
+                return emit_native_len(rec, first, len);
+            }
+            if exact_set(runtime(rec), values[0]) {
+                // The exact type guarded (a subclass may define `__len__`), its count read.
+                let object = heap_ref(rec, first)?.ok_or(Abort("len of an immediate"))?;
+                guard_type_is(rec, object, runtime(rec).type_of(values[0]))?;
+                let len = rec.emit(IrOp::FLOAD, IrType::I64, object.0, Field::SetUsed as u16)?;
+                return rec.emit(
+                    IrOp::CONV,
+                    IrType::INT.guarded(),
+                    len.0,
+                    conv_mode(IrType::I64, IrType::INT),
+                );
+            }
             let x = if values[0].kind() == Kind::Obj {
                 let dict = access::dict_slot(runtime(rec), values[0], Slot::Len)
                     .ok_or(Abort("len without a matching dict slot"))?;

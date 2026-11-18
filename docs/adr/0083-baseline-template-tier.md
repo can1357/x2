@@ -93,10 +93,72 @@ template description.
   `rust-preserve-none` registers are pc `r12`, BASE `r13`, KBASE `r14`, table `r15`, th `rdi`,
   ins `rsi`; a generic step and an exit move TH and the table into place. The dispatch table
   (0 in a trampoline activation), the quick-step table and the generic step's saved BASE/KBASE
-  live in the activation frame at `[rsp]` (56 bytes, keeping `rsp` 16-byte aligned at every
+  live in the activation frame at `[rsp]` (72 bytes, keeping `rsp` 16-byte aligned at every
   `call`). Branches are `rel32`; the runtime stubs are linked by patching the field.
 
+## The tier with the tracing JIT (2026-11-18, w28–w30-linux)
+
+- The engine records a function-entry trace before the tier compiles a function, and anchors
+  a loop for the tier only when its header is blacklisted or the code is compiled already
+  (`Engine::entry_trip`, `loop_trip`). An entry or header the trace engine gives up
+  (blacklisted) trips once more and goes to the tier (`Engine::park`). w28-linux,
+  `--jit=on` → `--jit=on --baseline=on`: fib +116 % → 0.0 %, binary_trees +68 % → 0.0 %;
+  w30: fannkuch +16 % → +0.1 %.
+- A compiled caller enters a callee's function-entry trace from its call template (the
+  `enter_trace` stub with the callee's word 0) instead of leaving for the interpreter's
+  anchor and coming back through a re-entry anchor: raytrace's blacklisted `trace` paid
+  163 k round trips of about 650 instructions (+7.7 % with the tier on w30).
+- Call plans hold Python functions and class `__init__`s weakly: the compiler never reads
+  through them; the class-call template reads `__init__`'s arity and frame size at run time
+  after the live class's guards.
+- A call site that is also a re-entry point carries an anchor byte; the execution-byte guard
+  then compares the byte the anchor saved (`anchored_byte`). deltablue's 1 M
+  `all(genexpr)` calls missed their template on every call before.
+- Canonical `GET_ITEM`/`SET_ITEM` (sites the interpreter did not specialise: slices) are
+  generic steps; the templates serve the quickened list, tuple, str and dict forms.
+
+- With the JIT on, function entries arm at the JIT's threshold (`vm::hot::rearm`), not at
+  `--baseline-hotfunc`: the earlier entry trips recorded entry traces at other moments and
+  changed the trace set (richards +2.0 %, json_encode +1.1 %). The transfer stub enters a
+  function-entry trace at a callee's word 0 itself, so traced callees of compiled code return
+  through the transfer. w33-linux, `--jit=on` → `--jit=on --baseline=on`: every kernel within
+  +0.3 % (raytrace +7.7 % → +0.1 %); arm64 x2-w32: equal on every kernel.
+- Code size (x86-64, deltablue, w36-linux): 94 hot bytes per bytecode word (177 with the slow
+  paths). Short branches and a constant pool (`[rip]` operands; arm64 literal loads) took 4 %
+  off the hot code; the tier still has 1.6× the interpreter's L1 instruction-cache misses
+  (408 M against 248 M) for −22 % instructions and −12 % cycles.
+
+- Generic steps call one shared runtime stub (`Far::Run`, `Far::RunHeader`) that loads the
+  quick-run handler, saves BASE/KBASE, calls it and restores the tier's registers; a function
+  keeps two address computations and a call per generic run. deltablue on w38-linux: 103 KB
+  → 83 KB of code, 94 → 89 hot bytes per bytecode word. `perf stat -r 5`, `--jit=off` vs
+  `--jit=off --baseline=on` (cycles; L1 i-cache misses): deltablue −17 % (244 M → 419 M),
+  richards −34 % (9 M → 30 M), raytrace −34 % (41 M → 91 M), json_encode −3.6 % (246 M →
+  328 M).
+- A generic run at a word that may carry an anchor byte runs the opcode byte the anchor
+  saved at that moment (the `run_header` stub asks `anchored_byte`): with the canonical byte
+  an anchored `ITER_NEXT` header re-specialised on every step (Interp2: `for x in gen` 723
+  instructions per element with the tier against 349 without, w38-linux), and a byte fixed at
+  compile time ran a stale quickened handler against a requickened site record (Fuzz2,
+  w39–w41-linux: a subclass attribute that newly shadowed the base's kept the old value).
+
 ## Default policy revisited (2026-11-18, w26-linux)
+
+**Decision (user, 2026-11-18 04:20; ADR 0166): `--jit=on` and `--baseline=on` are both the
+default.** The
+tier takes the code the JIT declines (the entry trip prefers an entry trace when the JIT is on,
+see "The tier with the tracing JIT"), and everything with `--jit=off`. `--jit=off` and
+`--baseline=off` stay as explicit switches; `--record` turns the JIT off (its text recorder takes
+every trip). The defaults live in `vm::program::parse_command_line`
+(`vm::program::TIERS_BY_DEFAULT`: on for arm64 and x86-64, the instruction sets the `jit` crate
+has backends for, off elsewhere); `VmConfig::default()` (embedders, unit tests) keeps both off.
+Tools and gates name their tiers: `run.py --mode=interp|baseline|jit|tiers|default` (default
+`interp`), `bench.py` implementations `nojit`, `baseline`, `jit` and `default`/`x2`; Gates 3–9
+and 11 run the interpreter alone, Gate 12's numpy smoke test and subsets run the interpreter, the
+JIT alone (subsets) and the defaults. Start-up records nothing: `-c pass` retires 58.69 M
+instructions with both tiers on against 58.89 M with both off (w37-linux, best of 3).
+
+The proposal and measurements that led there:
 
 Proposal: **`--baseline=on` becomes the default while the tracing JIT is off** (the default
 today); `--jit=on` keeps the tier off until function-entry traces link into baseline code
@@ -134,7 +196,7 @@ today); `--jit=on` keeps the tier off until function-entry traces link into base
   re-entries after each raise (−2 %). Templates for exact-dict get/set and generator resume
   are what these need.
 
-## Default policy (2026-11-18, x2-w20)
+## Default policy (2026-11-18, x2-w20; superseded by "Default policy revisited")
 
 Recommendation: keep `--baseline=off` as the default; `--baseline=on` stays opt-in.
 
@@ -155,3 +217,35 @@ Recommendation: keep `--baseline=off` as the default; `--baseline=on` stays opt-
   and raytrace are far from 10 % better. The x86-64 port is described in "x86-64 port" above.
 - **Flip the default** when a frozen build shows no kernel above the interpreter on arm64 with
   the tier on, and the x86-64 port passes the corpus in every baseline mode.
+
+## Iteration, generator and exception templates (2026-11-18, w43–w48-linux)
+
+The kernels the tier left flat got the templates their functions lacked (design §17):
+`ITER_NEXT_NATIVE` (dict leaves without a publish, `enumerate`/`zip`/`dict.items` rows
+written into the loop body's `UNPACK` without a tuple), `isinstance` (`NATIVE_ISINSTANCE`),
+the generator resume (`ITER_NEXT_GEN`, `SEND` of an exact generator, `SEND` over a list or
+tuple iterator) and suspension (`YIELD` for `ITER_NEXT_GEN`, plain `SEND` and `next()`
+resumers, a compile-time slot count), `BUILD_LIST`/`BUILD_TUPLE`, and `EXC_ENTER`/`EXC_LEAVE`/
+`EXC_MATCH`. Per element against `--baseline=off` (w45-linux, M instructions / 10 M):
+`for x in gen` 348 → 251, `for k, v in d.items()` 205 → 187, `for k in d` 125 → 114,
+`isinstance` 246 → 75, `enumerate` 389 → 337, `zip` 484 → 433.
+
+**Exception-handler templates.** Baseline4 measured them under 1% on exceptions_hot while
+the kernel's `main` got the "interpret" verdict. Compiled (`--baseline=always`, w45) its
+loop ran 9 M `EXC_*` generic steps (3 M each), about 2% of the kernel at the run cost, and
+the verdict could not pay for them. With the templates the verdict compiles `main`:
+exceptions_hot −7.4% instructions, −11% cycles with the tier alone (w48-linux, was +0.1%).
+The decision: the three opcodes have templates; `RERAISE`, `RAISE` and the unwinder stay
+generic (they run once per raise, which costs thousands of instructions anyway).
+
+**Hot-code size.** Call templates keep only the exact-function push hot (the `NoSelf` and
+bound-method pushes moved to the cold section); a single attribute plan guards with one
+compare-and-branch and falls into its hit; the heap-value check is one compare against a pool
+constant; the tier-allowed check reads `VmThread::baseline_allowed` from TH directly. deltablue
+went from 89.9 to 74.6 hot bytes per instruction word (w45 → w47). Its L1-icache misses stay
+1.9× the interpreter's (w48: 356 M against 185 M; json_encode 1.24×), so deltablue's cycles
+drop only 3% for 29% fewer instructions: two thirds of the tier's misses are in the runtime
+and in the quick-run handler copies a generic run executes (a second copy of every handler
+beside the threaded one), and 1.4% of the cycles in `Engine::saved_byte`, the anchored-word
+lookup of generic runs at call return addresses. Closing that gap needs the generic runs to
+share the threaded handlers' code, not smaller templates.

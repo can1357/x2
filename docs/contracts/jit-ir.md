@@ -251,6 +251,7 @@ set), **M** guard bit mandatory.
 | 76 | `NEWITER` | ref | lit | A M | obj | guard: new exact iterator over list/tuple op1 at index 0 (op2: 0 list, 1 tuple; sinkable, §5.6; unsunk: the `new_iter` helper + `NE MISSING`, §6.2) |
 | 79 | `ABAR` | ref | ref | S | nil | indexed write barrier on exact list/dict op1; op2 is an `i64` physical entry index, or `CARG(index, boxed_value)` to skip immediates |
 | 80 | `DPROBE` | ref | ref | L M | i64 | identity probe of dict entries op1; op2 chains indices, boxed key, hash, mask and layout; returns an entry index or bucket (§3.6) |
+| 81 | `NEWFUNC` | ref | — | A M | func | guard: a new function object, `make_function` with the five arguments of the `CARG` chain op1 (code `KOBJ`, spec `i64`, parent `func`/`val`, window `w0`, `w1`); sinkable (§5.6): only snapshots and the loads `opt::mem` forwards (`func.code` is the code's address, `func.globals`/`func.builtins` the parent's) may use it; its arguments stay real values, which an exit materialising it passes to `make_function` (`SunkKind::Function`). Unsunk: the `new_function` helper (`MISSING` with no exception pending on allocation failure) |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads
@@ -310,7 +311,7 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | compares | `CMP_EQ CMP_NE CMP_LT CMP_LE CMP_GT CMP_GE` | int/flt (mixed via `CONV int→flt`): guard in the observed outcome, result `KPRI true/false` (P13); `None` equality as below; otherwise G |
 | | `CMP_IS CMP_IS_NOT` | `EQ/NE` on boxed bits (P13) |
 | | `CMP_IN CMP_NOT_IN` | G |
-| branches | `BR_TRUE BR_FALSE` | truth of int/flt/bool/None/exact container (`FLOAD *.len`) as a guard in the observed direction (P13); unknown kind G |
+| branches | `BR_TRUE BR_FALSE` | truth of int/flt/bool/None/exact container or `str` (`FLOAD *.len`, `str.length`; a constant for a known `str`) as a guard in the observed direction (P13); an object whose type has neither `__bool__` nor `__len__` is constant true behind its `type.version` guard; a type with either slot, and the `Special` singletons, G |
 | | `BR_CMP_VV BR_CMP_VK` | compare guard in the observed direction (P13 for int/flt/identity; else G). Exact strs `==`/`!=`: against a constant one-character str below U+0100 (`c`) and a typed `str`, no call: `MIN((str.length ^ 1) \| (str.state & 6) \| (str.data ^ c), 1)` guarded `EQ`/`NE` 0 (0 equal); otherwise `str_eq` guarded against `True`/`False` |
 | | `JMP` | forward: nothing; back to the header: `LOOP` + `POLL` (P13) |
 | iteration | `GET_ITER` | range/list/tuple in the pre-roll: G (P13; the iterator object then lives in a slot) |
@@ -354,9 +355,8 @@ is target+1 = the start pc, so the loop closes as an ordinary one does.
 
 ### 3.6 Inline fast paths (Gate 14 round 2)
 
-Three interpreter fast paths written as IR instead of helper calls, so FOLD/CSE and
-`opt::mem` see through them. They need no new opcode. Their alias classes and lifetimes are
-`opt::mem`'s (§11).
+Interpreter fast paths written as IR instead of helper calls. Their alias classes and lifetimes
+are `opt::mem`'s (§11).
 
 **Dict identity probe.** A recorded identity hit for an immediate `int` or exact `str` can
 specialise to the dict's mode and index width, regardless of its position in the probe sequence.
@@ -702,7 +702,11 @@ values. That call is the head's only GC point, and no slot is written before it,
 value above the loop frame's top can be cleared by a collection before the side trace loads it.
 When an allocation fails the handler takes the parent exit instead (`x2_jit_exit`, which raises
 `MemoryError` if materialising fails again) and leaves the trace with its word. The side trace
-sees real objects in those slots; fast exit blocks still never handle sunk objects.
+sees real objects in those slots. A fast exit block of a snapshot with sunk objects (none
+inside inlined frames, none as a generator marker's object or image slot: `compile.rs`) makes
+the same call after its slow-path checks (hot count, poll, wide ranges) and before its barrier
+checks (the call may collect), then writes the other values and stores and keeps its tail, so
+a step-B side trace of a mid-body generator exit is still entered from it.
 
 ### 5.7 Inlined Python calls (recorder, ADR 0063)
 
@@ -779,10 +783,13 @@ the object's heap image, and `vm::generator::suspend` defines the object's state
 `access::gen_frame_guards`: exact `generator`, `gen.state == 1`, code identity, `gen.pc == K32`,
 `gen.send_slot == K32` as recorded):
 
-- **When.** Only from a frame of depth 0 (the loop frame), and the generator frame is always
-  innermost. Calls inside its body are opaque: no inlining, and `CALLG` aborts the frame. A
-  helper that may raise (`ERRCHK`) aborts it too (phase 1). An abort inside the body ends the
-  recording (`call into Python`: the step would otherwise be a nested activation).
+- **When.** Only from a frame of depth 0 (the loop frame) or another generator body. Python
+  calls inside the body are inlined as function frames above it (ADR 0117, running snapshots
+  below); `CALLG` aborts the frame. A helper that may raise (`ERRCHK`) is recorded in the
+  body itself too: its snapshot is a running snapshot without function frames (a raise exit
+  pushes the bodies and unwinds in the innermost), except inside an inlined consumer or an
+  elided raise's handler, which end the recording. An abort inside the body ends the recording
+  (the step would otherwise be a nested activation).
 - **Slots.** A read of image slot `i` that the slot map has no ref for is
   `ALOAD (AREF (FREF g gen.image) KI64 i)` (`access::gen_slot`), typed by an `UNBOX` guard.
   Writes stay in the slot map. The body's backward jumps (the generator's own loop) are
@@ -835,7 +842,8 @@ every marker, with step 2's pc changed for every generator but the innermost:
 code, re-executed when `Gi` resumes. `Gk` gets `snapshot.pc` as before. Step 3 uses `G1`'s
 `resume`. Each `Gi` must hold the iterator `G(i+1)` in the image slot its consuming instruction
 reads; the snapshot carries that slot like any other live slot. `depth` counts no generator
-marker. Image-slot values never sink (`opt::sink`), and a `CALLG` snapshot never has a
+marker. The image entries of a snapshot an exit can leave through never sink (`opt::sink`;
+an untaken snapshot's may: no exit reads them, §11.4), and a `CALLG` snapshot never has a
 generator marker (`CALLG` aborts a generator frame). The loop optimiser merges the loop snapshot's entries
 into body snapshots up to a generator marker, and copies the marker and its entries as they are.
 
@@ -847,7 +855,8 @@ the innermost body, whose value entries are value-stack slots relative to the lo
 (bounded by `topslot`). Every generator marker (both layouts) carries its consumer: word 1's
 `aux` is the consuming instruction's A (`SnapEntry::consumed_generator`), word 2's flags are
 the `FrameInfo` flags of the `GEN` frame that instruction's resume pushes (`SEND` 0,
-`ITER_NEXT` `INFO_ITER_RESUMER`, plus `INFO_ITER_WIDE` after a `WIDE` prefix); suspended
+`ITER_NEXT` `INFO_ITER_RESUMER`, a `next(g)` `CALL` `INFO_CALL_RESUMER`, the last two plus
+`INFO_ITER_WIDE` after a `WIDE` prefix); suspended
 snapshots ignore both, and the dump prints them as `G:ref/resume/top/A/flags` when not 0.
 `Gi`'s frame base is its consumer's base plus the consumer's frame size plus
 `FRAME_HEADER_SLOTS`; `F1`'s base is `Gk`'s plus the call window. `depth` counts both kinds of
@@ -857,7 +866,11 @@ consuming instruction), then, outermost first, each generator pushed as the runn
 frame its consumer's resume pushes (`vm::generator::push_traced`, `ret` = the word after the
 consuming instruction), then the stack entries, the `F` headers above `Gk`'s frame,
 `th.depth += n`, the resume point in the innermost `F`. Only the Rust restore handles them (no
-fast exit block); the engine records no side trace from them.
+fast exit block); the engine records no side trace from them. An `ERRCHK` in the innermost
+body itself takes the running layout with no `F` markers (`depth` = `k`, `topslot` covering
+`Gk`'s frame extent): the raise exit pushes the generators and the interpreter unwinds from
+the exit pc in `Gk`'s frame, through the body's handlers and out of the `GEN` frames to their
+consumers as an interpreted raise would.
 
 **Native consumers** (`sum`, `any`/`all`, `min`/`max`, `list`, `tuple`, `set`, `dict`,
 `sorted`, `''.join` over a generator): `generator::consume` runs the generator's frame in a
@@ -949,7 +962,9 @@ register and leaves the store to its exits. The cases are a range iterator's `cu
 - the trace has exactly two stores to it: one in the pre-roll (`s0` of `v0`) and its body copy
   (`s1` of `v1`), with `PHI v0 v1` (or `v0 == v1`);
 - `o` is a constant, or a pre-roll value that is neither a `PHI` nor an allocation;
-- nothing after `s0` may observe the location: no `CALLL`/`CALLA`/`CALLS`/`CALLG`, no load
+- nothing after `s0` may observe the location: no `CALLL`/`CALLA`/`CALLS`/`CALLG` (a `CALLL` of
+  a helper that reads only set and immutable memory, `Effects::LOAD_SET`, observes only a set's
+  field), no load
   or other store that `opt::mem::alias` cannot separate from it, and no allocation
   (`NEWTUPLE`/`NEWLIST`/`NEWOBJ`/`NEWITER`, sunk or not);
 - no snapshot after `s0` has a `SINK` or `i64` entry (`ir::sunk::exit_allocates`: such an exit
@@ -965,11 +980,17 @@ reference fields, so no per-field `collector_reads` classification is needed.
   register or spill slot that the conservative native-stack scan covers until the exit.
 - **No barrier is missed.** The exit, or a side trace's head, writes the store and then runs
   the write barrier on the object. No collection can fall between the skipped store and that
-  barrier.
+  barrier. A store whose object or value is sunk (`StoreRecord::names_sunk`) is made after
+  that object is materialised and rooted: by `exit::restore`, and for a side trace by the
+  head's unsink call (`exit::x2_jit_unsink`, with its barrier); the head's machine code makes
+  the others.
 
 The verifier enforces all of this (`check_deferred_stores`): no `CALLL`/`CALLA`/`CALLS`/`CALLG`
-and no allocation after the earliest deferred store, and no allocating entry in a snapshot that
-carries deferred stores. The x2-w17…w20 bug deferred `list.len` (`out.append((i, i + 1))`)
+(but a `LOAD_SET` reader when no deferred store writes a set's field, checked against the
+call table) and no allocation after the earliest deferred field or inline store, and no allocating entry
+(a `SINK` entry, an `i64` entry, a store of a sunk value) in a snapshot that carries one.
+Generator image stores (§11.4) are the one relaxation: they may stay pending across
+collections, so after the earliest only calls are refused. The x2-w17…w20 bug deferred `list.len` (`out.append((i, i + 1))`)
 past a `NEWTUPLE`; the entry.rs test `allocations_in_traces_survive_collections` caught it.
 
 **What changes.**
@@ -984,10 +1005,12 @@ past a `NEWTUPLE`; the entry.rs test `allocations_in_traces_survive_collections`
 **Entry.** `SnapEntry::store(object, target, value)`:
 - flag `STORE` (0x10);
 - `value` in the ref bits;
-- `target` in the slot bits (`StoreTarget::Field(id)`, or `Inline(i)` = bit 16 | i);
-- `object` in the aux bits.
+- `target` in the slot bits (`StoreTarget::Field(id)`, `Inline(i)` = bit 16 | i, or
+  `Image(k)` = bit 17 | k, generator image slot `k`, §11.4);
+- `object` in the aux bits;
+- flag `SINK` when the value is a sunk allocation (only an `Image` store's, always).
 
-Text form: `S0005.rangeit.current=0012`, `S0002#0=0013`. Deferred-store entries come before
+Text form: `S0005.rangeit.current=0012`, `S0002#0=0013`, `S0042@4=0293~`. Deferred-store entries come before
 every other entry, at most one per location. They never appear in a `SNAP_SYNC` or `CALLG`
 snapshot (verifier).
 
@@ -997,9 +1020,11 @@ snapshot (verifier).
   - into a `Value` field or an inline value: boxed by its IR type;
   - into a raw field: raw.
 
-  Neither the object nor the value is ever a sunk allocation (verifier: the sink pass runs
-  first and every stored value escapes), and deferral needs a `LOOP`, so link, uprec and
-  downrec tails never see these entries.
+  The object is never a sunk allocation. The value is one only for an image store (§11.4):
+  the exit materialises it with the snapshot's other sunk objects first (`ExitSnapshot::sunk`,
+  `Loc::Sunk`), then writes it into the generator's image slot (`SunkTarget::Item(k)` of a
+  `StoreRecord`) and runs the barrier; a side trace's head leaves such a store to its unsink
+  call. Deferral needs a `LOOP`, so link, uprec and downrec tails never see these entries.
 - It then runs the write barrier on the object, and only after that restores the slots.
 - The snapshot allocation keeps each entry's object and value alive (registers or spill slots,
   or constants).
@@ -1020,8 +1045,21 @@ pub struct CallInfo {
     pub effects: Effects,
 }
 pub enum ArgKind { Thread, Val, I64, Ptr, F64, I32 }
-pub struct Effects(u8); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE 0x08, LOAD 0x10
+pub struct Effects(u8); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE 0x08, LOAD 0x10,
+                        // STORE_DICT 0x20, LOAD_SET 0x40
 ```
+
+- `LOAD_SET` (with `LOAD` alone): the helper reads only set memory (`set.*` fields, the
+  set's table) and immutable memory (object types, int, float and str contents): a deferred
+  store into anything but a set's field may stay pending across it (`opt::defer`, verifier).
+  *Obligation:* `set_contains` (`set::contains_known`) reads nothing else.
+- `STORE_DICT` (with `STORE`, without `PYTHON`): every write the helper makes stays inside
+  dicts (their `dict.*` fields, index and entry buffers, a fresh table). `opt::mem` lets a load
+  survive such a call unless its memory may be a dict's: a `dict.*` field, an item of a dict's
+  entries or of an array of unknown owner, raw memory of unknown region. *Obligation (the
+  helper's owner):* the helper runs no Python (no user `__hash__`/`__eq__`: keys it is called
+  with are guarded exact ints or strs, or it fails without writing) and writes nothing else;
+  a fresh table it allocates is collection, not a write.
 
 - Calls follow the platform C ABI (AAPCS64; SysV x86-64): integer-class arguments in
   x0–x7 / rdi rsi rdx rcx r8 r9 in order, `F64` in d0–d7 / xmm0–7, results in x0/rax (d0/xmm0 for
@@ -1052,7 +1090,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 4 `FLT_POW` | `flt_pow` | `(th, a: f64, b: f64)` | val | ALLOC RAISE | result `UNBOX`ed to flt with a guard (complex exits) |
 | 5 `SIN`, 6 `COS` | `sin`, `cos` | the C library's `(x: f64)` | flt | pure | `abs(x) < inf` guarded first |
 | 7 `DICT_GET` | `dict_get` | `(th, dict, key)` | val | LOAD | value or `MISSING` (absent, or the key needs Python); a subclass must retain the dict slot behind a type-version guard |
-| 8 `DICT_SET` | `dict_set` | `(th, dict, key, value)` | val | ALLOC RAISE STORE | `None`, `MISSING` (needs Python, nothing stored) or `ERR` |
+| 8 `DICT_SET` | `dict_set` | `(th, dict, key, value)` | val | ALLOC RAISE STORE STORE_DICT | `None`, `MISSING` (needs Python, a watched dict; nothing stored) or `ERR` |
 | 9 `RANGE_NEW` | `range_new` | `(th, start, stop, step)` | val | ALLOC | three ints (guarded); `MISSING` with nothing pending on failure, guarded `NE MISSING` on the snapshot before the instruction (its exit re-executes it and the interpreter raises), so it is allowed in generator bodies |
 | 10 `NUM_BINARY` | `num_binary` | `(th, a, b, op: u32 = BinOp as u8)` | val | ALLOC RAISE | exact numbers (guarded): never Python |
 | 11 `ALLOC_TUPLE` | `alloc_tuple` | `(th, n: i64)` | val | ALLOC | unsunk `NEWTUPLE`: `n` items `None`, filled by the trace; `MISSING` (exception cleared) on failure |
@@ -1060,7 +1098,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 13–17 | `getattr` `setattr` `getitem` `setitem` `iter_next` | generic protocols | val | all | Phase 14 (`PYTHON`); `iter_next`: `MISSING` = exhausted |
 | 18 `CALL` | `call` | `(th, callee, args: *const Value, nargs: i64, kwnames)` | val | all | Phase 14 |
 | 19 `SET_ADD` | `set_add` | `(th, set, item)` | val | ALLOC RAISE STORE | one probe (`objects::set::add_fast`): `None`, `MISSING` (needs Python, nothing added) or `ERR` (a table growth's `MemoryError`) |
-| 20 `DICT_DEL` | `dict_del` | `(th, dict, key)` | val | RAISE STORE | `None`; `MISSING` when absent or needs Python (nothing deleted) |
+| 20 `DICT_DEL` | `dict_del` | `(th, dict, key)` | val | RAISE STORE STORE_DICT | `None`; `MISSING` when absent, needs Python or the dict is watched (nothing deleted) |
 | 21 `CONTAINS` | `contains` | `(th, item, container)` | val | LOAD | `True`/`False` decided without Python (dict, set, frozenset, list/tuple of scalars), else `MISSING`; guarded to the recorded outcome |
 | 22 `STR_CONCAT` | `str_concat` | `(th, a, b)` | val | ALLOC RAISE | two exact strs (guarded) |
 | 23 `FORMAT` | `format` | `(th, value, spec, conversion: i32)` | val | ALLOC RAISE | int/big int/float/exact str/bool/`None` (guarded); spec exact str or `UNBOUND` |
@@ -1109,7 +1147,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 68 `FORMAT_SPEC` | `format_spec` | `(th, value, word i64)` | val | ALLOC RAISE | `FORMAT_VALUE` of an int, float or exact str (kind guarded) by a constant spec and conversion the recorder parsed into one word (`objects::format::compact_spec`, `access::format_value`); single-pass `format_compact`; the str or `ERR` |
 | 69 `STR_PLAN` | `str_plan` | `(th, plan, p0, p1, p2, p3)` | val | ALLOC RAISE | `BUILD_STR` by a plan (`access::build_planned`, `objects::format::build_plan`): `plan` an exact tuple (≤ 16 items) of constant strs, `None` for the next part (an exact str) and int pairs (a compact word's high and low 32 bits) for the next part formatted in place: the `format_spec` calls of a pure run (`Recorder::begin_run`: every snapshot until the `BUILD_STR` is the run's first, so exits re-run the f-string) are dropped and their fields laid out in the one allocation; `BUILD_STR`'s identity rule; `UNBOUND` when malformed |
 | 70 `FEED_FLOAT_SUM` | `feed_float_sum` | `(g)` | ptr | pure | `vm::generator::feed_float_sum`: the address of the feeding sink's `objects::FloatSum` (`sum()` with a float total), 0 when there is none; fixed for the `consume` run, so CSE puts it in the pre-roll (`iter::feed_yield`) |
-| 71 `GEN_NEW` | `gen_new` | `(th, func, nargs: i64)` | val | ALLOC | a fresh `Created` generator or coroutine of an exact resumable function: image slot 0 is itself, parameters `pb..pb+nargs` set to `None`, `image_top` covering them; the trace then `ASTORE`s the arguments into the image (`AREF (FREF g gen.image) KI64 i`) and `OBAR g`; `MISSING` with nothing pending on failure, guarded `NE MISSING` (the exit re-executes the call) |
+| 71 `GEN_NEW` | `gen_new` | `(th, func, nargs: i64)` | val | ALLOC | a fresh `Created` generator or coroutine of an exact resumable function: image slot 0 is itself, `image_top` covering parameters `pb..pb+nargs` (the last set to `None`, the ones below dead, one barrier for all); the trace then `ASTORE`s the arguments into the image (`AREF (FREF g gen.image) KI64 i`) and `OBAR g`; `MISSING` with nothing pending on failure, guarded `NE MISSING` (the exit re-executes the call) |
 | 72 `GEN_PUSH` | `gen_push` | `(th, caller: ptr, g, ret: ptr, packed: i64)` | ptr | STORE | pushes `g`, which the trace suspended synthetically, as a generator frame above the caller frame, as `resume_in_driver` does when `SEND`/`ITER_NEXT` resumes it: copies the image, writes the header (`caller`, `ret` = (`ret`, Gen), `func`, info(`ret_dst`, flags, 0)), state `Running`, pushes the handled entry, `th.depth += 1`, `th.base` = the new base. `packed` = `ret_dst \| flags << 16 \| room << 32` (`room`: the slots the target trace needs from the new base). Returns the new base, or 0 with nothing done when there is no room or the recursion limit is reached; the recorder guards `NE 0` (the exit re-executes the instruction) |
 | 73 `GEN_RETIRE` | `gen_retire` | `(th, g)` | nil | STORE | `finish_object` of the running generator `g`: state `Finished`, image dropped, its handled entry popped |
 | 74 `UNBOX_WIDE` | `unbox_wide` | `(x)` | i64 | pure | the wide int (§2.1) of an exact int `x`: an immediate's value, or an inline `BigInt` that fits 64 bits; `i64::MIN` otherwise (also for -2**63, which then takes the boxed path), guarded `NE r KI64 MIN` on the snapshot before the instruction that reads the slot (`access::load_wide`) |
@@ -1124,11 +1162,13 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 84 `LIST_BARRIER` | `list_barrier` | `(th, list, index: i64)` | nil | STORE | remember the appended or overwritten list slot |
 | 85 `DICT_BARRIER` | `dict_barrier` | `(th, dict, index: i64)` | nil | STORE | remember an overwritten ordered entry |
 | 86 `DICT_ITER_NEXT` | `dict_iter_next` | `(it, end_only: i64)` | ptr | STORE | one step of an exact forward dict key/value/item iterator (`objects::dict::next_entry_slot`): the address of the entry's key word (the value word follows), loaded by `ALOAD`s right after the call; 0 when exhausted (the dict released, sticky), 1 when the step raises (nothing moved). Guarded `UGT 1` for an entry; a recorded exhaustion passes `end_only` 1 (the step is taken only when it finds the end, else 1 and nothing moved) and guards `EQ 0`: every rejected outcome leaves the iterator as it was. The item row is a `NEWTUPLE` emitted before the call (sunk unless it escapes) |
-| 94 `RANGE_ITER` | `range_iter` | `(th, start, stop, step)` | val | ALLOC | `iter(range(start, stop, step))` of immediate ints without the range (`objects::range::iter_small`): the loop frame's `CALL` of `range` and the `GET_ITER` of its result right after (the range dead after it) fuse (`FreshKind::Range`, `Recorder::fuse_previous`): the call's IR is rolled back and this helper made instead, `MISSING` (zero step, other parts, `MemoryError`; nothing pending) guarded `NE MISSING` on the call's snapshot |
+| 94 `RANGE_ITER` | `range_iter` | `(th, start, stop, step)` | val | ALLOC | `iter(range(start, stop, step))` of immediate ints without the range (`objects::range::iter_small`): the loop frame's `CALL` of `range` and the `GET_ITER` of its result right after (the range dead after it) fuse, also in an inlined callee or generator body when the `GET_ITER` is the call's next instruction (`Recorder::inner_group`) (`FreshKind::Range`, `Recorder::fuse_previous`): the call's IR is rolled back and this helper made instead, `MISSING` (zero step, other parts, `MemoryError`; nothing pending) guarded `NE MISSING` on the call's snapshot |
 | 95 `CONSUMER_BUILD` | `consumer_build` | `(th, op: i64, items)` | val | ALLOC | `sorted` (op 0), `set` (1), `frozenset` (2) or `dict` (3) of the tuple an inlined consumer collected (`record/consume.rs`), when that runs no Python: numbers or exact strs to sort, numbers, exact strs or `None` to hash, exact pairs with such keys for `dict`; `MISSING` otherwise or on `MemoryError` (nothing pending), guarded `NE MISSING` under the mark's snapshot |
-| 89 `POW` | `pow` | the C library's `(x: f64, y: f64)` | flt | pure | `x ** y` with a constant finite nonzero exponent (`record::arith::flt_pow`): `x > 0.0` guarded first and the result `< inf` after (an overflow exits; the interpreter raises `OverflowError`); there it is exactly `float.__pow__` |
+| 89 `POW` | `pow` | `(x: f64, y: f64)`: `float::positive_power` (the C library's `pow`; a half-integer exponent on a base in `halfpow::base_range` is correctly rounded, ADR 0160) | flt | pure | `x ** y` with a constant finite nonzero exponent (`record::arith::flt_pow`): `x > 0.0` guarded first and the result `< inf` after (an overflow exits; the interpreter raises `OverflowError`), or, for a half-integer exponent, `x` guarded inside its base range (`GE`, `LE`; the power is finite there); there it is exactly `float.__pow__` |
 | 34 `GEN_NEXT` | `gen_next` | `(th, iterator)` | val | all | `next()` of a generator (or any iterator): item, `MISSING` (exhausted) or `ERR`; the outcome guard follows on a snapshot taken after the call (`Recorder::snap_after`), never the pre-call one |
 | 26 `ALLOC_OBJECT` | `alloc_object` | `(th, class: *mut GcHeader, slots: i64)` | val | ALLOC | unsunk `NEWOBJ`: `instance::new(class)` with its first `slots` inline values bound to `None` (as an exit's unsink binds them); `MISSING` (exception cleared) on failure or when `slots` exceeds the class's inline capacity |
+| 107 `CONTEXT_ENTER` | `context_enter` | `(th, callee)` | val | STORE | `Context.run`'s entry for a `CONT_CONTEXT` frame (ADR 0121, `calls::context_run`): when `callee` is `Context.run` bound to a context that is not entered, enters it and returns the context current before (any value, `UNBOUND` included); else `MISSING` with nothing done, guarded `NE MISSING` after every other guard of the `CALL_EX` |
+| 108 `CONTEXT_EXIT` | `context_exit` | `(th, previous)` | nil | STORE | the `CONT_CONTEXT` frame's `RETURN` (`Recorder::return_frame`): back to `previous`, the frame's saved word |
 
 **Allocation helpers and the collector.** Rows 11, 25 and 26 are the backend's lowering of an
 unsunk `NEWTUPLE`/`NEWLIST`/`NEWOBJ` (guarded, with the snapshot of the allocating instruction):
@@ -1296,8 +1336,8 @@ may use its own typed register names, e.g. `emit::x64::{Gpr, Xmm}`).
 | | arm64 (`target::arm64`, VmCore) | x86-64 (`target::x64`, BuiltinsCore) |
 |---|---|---|
 | pinned in traces | BASE x19, TH x20 | BASE rbx, TH r12 |
-| reserved (never value registers) | x16, x17 (exit-stub and helper-call scratch), x18 (Darwin), x19, x20, x29 (fp), x30 (lr), sp | rsp, rbp (frame pointer), rbx, r12, r11 (helper-call and emitter scratch), xmm15 (FP scratch) |
-| allocatable GPR | x0–x15, x21–x28 (24) | rax rcx rdx rsi rdi r8 r9 r10 r13 r14 r15 (11) |
+| reserved (never value registers) | x16, x17 (exit-stub and helper-call scratch), x18 (Darwin), x19, x20, x29 (fp), x30 (lr), sp | rsp (spill base; the trace never addresses through `rbp`), rbx, r12, r11 (helper-call and emitter scratch), xmm15 (FP scratch) |
+| allocatable GPR | x0–x15, x21–x28 (24) | rax rcx rdx rbp rsi rdi r8 r9 r10 r13 r14 r15 (12; fast exit blocks and side-trace heads take a register no restored location names, `exit_scratch`, for object addresses) |
 | allocatable FPR | d0–d31 | xmm0–xmm14 |
 | caller-saved (clobbered by calls) | x0–x17, lr, d0–d7, d16–d31 (d8–d15 keep their low 64 bits) | rax rcx rdx rsi rdi r8–r11, all xmm |
 | C arguments | x0–x7, d0–d7 | rdi rsi rdx rcx r8 r9, xmm0–7 |
@@ -1450,9 +1490,9 @@ end; `exit_stubs_offset` = stub 0 from the trace's first byte, `trace::Placed::e
 write back `snapshot_stores`, `th.pc = code_addr + 4*k`, `th.base = BASE`, call
 `x2_jit_step(th, pc, base)`, leave through the step exit unless it returned `STEP_EXIT`; the
 engine returns `x0`/`rax` of a step exit unchanged. `OBAR`: `ldrb [owner + hdr.gc]`, skip
-unless bit 0 (`WATCH`), call the `barrier` helper (call id 1; `step` is call id 0); arm64 saves
-and restores the call-clobbered registers in use around the call on that cold path (below `sp`)
-instead of evicting them. `ABAR` uses the same `WATCH` test, followed by a heap-tag test for
+unless bit 0 (`WATCH`), call the `barrier` helper (call id 1; `step` is call id 0); both
+backends save and restore the call-clobbered registers in use around the call on that cold path
+(below `sp`/`rsp`, 16-byte aligned) instead of evicting them. `ABAR` uses the same `WATCH` test, followed by a heap-tag test for
 a dynamic boxed value, and passes the physical index to the cold helper. A card does not
 cover an arbitrary subsequent write to the same owner ([gc.md §(b)](gc.md#b-the-write-barrier-gcflagswatch)).
 
@@ -1650,6 +1690,13 @@ base of the other region:
   feeding the trace (`SumState`), a local of that native frame on the machine stack: neither
   the heap nor the value stack.
 
+- *Str bytes*: `FREF s str.data`, or `ADD (FREF s str.data) x` for any `x` (a byte index the
+  trace checked against `str.length`): the inline bytes of a str, inside the object after
+  its fixed fields. They overlap no field but `str.data` itself (their first byte, which the
+  rule leaves `May`), no inline value, no item of a known array and no other region. Two str
+  bases are one base only when they are the same `FREF` (different offsets then disjoint).
+  Strs are immutable, so the only stores into these bytes build a fresh string.
+
 Any other raw base (`FLOAD th.base`, a loaded pointer, a pointer constant against a non-constant
 address) may alias everything; an `Item` of an unknown base may alias any raw address.
 
@@ -1705,3 +1752,130 @@ Obligations:
   same assumption as the `Version` lifetime of `type.version`, which only `CALLS`/`CALLG` kill).
 - *Position and back-edge.* As for `NE`: the facts are about object identity, valid wherever
   the guards ran before `at`; loop bodies get re-emitted copies of the class guards.
+
+### 11.2 Range bounds (`IrBuf::range_bounds`, `opt::loop_`)
+
+The recorder (`record::access::range_bound`) proves the items a loop's range iterator has left
+in range once. At the first `seq[j]` in a root loop trace whose `j` is the loop's item (the
+`SLOAD` of the slot the header's `ITER_NEXT` writes, or the step's `FLOAD it rangeit.current`),
+after `GE (CONV j) 0`, when at least 16 items are left and all of them are in range at
+recording (fewer items do not repay the bound: it runs once per entry), it emits the iterator's
+`hdr.type` guard and state loads `C = current`, `S = step`, `R = remaining`, `GT S 0` (`LT`),
+`last = C + (R - 1) * S` in `i64`, and two guards: ascending `GE C 0`, `ABC len last`;
+descending `GE last 0`, `ABC len (C - S)` (`C - S` is the item just yielded, `>= C`). It
+records a `RangeBound { iterator, len, current: j, ascending, members }` naming the step and
+remaining conversions, `R - 1`, the product, `last`, `C - S` and the two guards. The normal
+`ABC len (CONV j)` follows.
+
+`opt::loop_` uses a bound whose members only one another read (no other pre-roll instruction
+and no snapshot names them), whose `j` comes back as the iterator's item (a step's item itself,
+or a slot whose loop-snapshot entry is the step's `FLOAD it rangeit.current`), and whose `len`
+the body keeps (`subst(len) == len`: no store or call in the loop changes it, so a list
+resized in the loop keeps every check): the members are not copied into the body, and neither
+is a pre-roll `ABC len (CONV j)` or `GE (CONV j) 0`.
+
+Proof obligations:
+- *Iterator invariant.* `current + remaining * step` never changes for a range iterator: a step
+  adds `step` and takes 1 from `remaining`, `__setstate__` advances by whole steps, nothing
+  else writes them. So every item a step yields after the bound is `C + k * S` with `0 <= k <
+  R`: between `C` and `last`. The body's copy of an index check reads such an item (`subst(j)`
+  is the item of the iteration's step).
+- *Bounds.* Ascending: items `>= C >= 0` and `<= last < len`. Descending: items `<= C <= C - S
+  < len` and `>= last >= 0`. When `R` is 0 (the iteration's item is the last), `last = C - S`
+  is the item just yielded, so neither guard fails where the per-item checks would pass.
+- *Length.* The member and the dropped checks compare against the same `len` ref, which the
+  body does not substitute: its value is the pre-roll's in every iteration.
+- *Speculation.* A bound is emitted only when it holds at recording; a later failure exits at
+  the indexing instruction like the normal check (a loop left by `break` before its last index
+  never gets one when its last index is out of range at recording).
+
+### 11.3 Last real uses (`opt::live`)
+
+`last_real_uses(buf)` gives, for every instruction, the last instruction that reads its value
+as an operand (a `CARG` stands for its call; a `PHI` reads at the back edge); `snapshot_only`
+lists the values some snapshot still holds after that point. A register allocator may keep
+such a value in a spill slot from its last real use on and never reload it for the code that
+follows: only an exit reads it.
+
+### 11.4 Allocations a generator image carries (`opt::loop_`, `opt::sink`)
+
+`yield from (x, x + 1)` in a generator inlined into a loop (bench/generators.py `expand`)
+stores a fresh tuple's iterator into the generator's image every iteration, and the next
+iteration reads it back, finds it exhausted and drops its sequence. Four rules let both
+allocations sink; each is stated with what it must hold.
+
+**(a) The carried allocation (`loop_::carried_unbox`, `opt::mem`).** In the loop body, `UNBOX p`
+of type `t`, where `p` is a pre-roll `BOX a` carrying the `PHI` flag and `a` a pre-roll
+allocation of type `t`, is `a` (a loop-carried value, `PHI a b`). *Holds:* in the body `p` is the
+previous iteration's box: `p` itself in the first iteration, the body copy of `p` later; the
+copy of `BOX a` is `BOX (copy of a)`, since FOLD never changes a fresh allocation or its box
+(checked once the body is complete, else the loop is abandoned with `CarriedBox`). The
+unbox's type guard holds on a box of an allocation of its type. Loads from the carried `a`
+then forward through the pre-roll as for any loop-carried object (§10: the body replays the
+pre-roll, so the value of `a.f` at the loop head is the pre-roll's last store to `a.f`, a
+`PHI` of it and its copy); `opt::mem` also knows a fresh `NEWITER`'s class
+(`IrBuf::note_iter_class`, set by the recorder) besides its sequence and index (0). The
+exhaustion check reads class, index and `tuple.len` as constants and folds.
+
+**(b) Stores into the carried object.** The body's `FSTORE (FREF a seqit.sequence) None` is a
+store into a sunk allocation (owner `a`): an exit in the body that materialises the previous
+iteration's object replays it after `a`'s pre-roll stores when the snapshot comes after it
+(`sunk_object` replays the stores before the snapshot's first instruction), so the object is
+what the interpreter had there. A snapshot before it is the state before the step, which the
+interpreter re-executes.
+
+**(c) Sinking through boxes.** `BOX a` of an allocation is the allocation as a `Value`: it
+escapes when the box does (a box marks its allocation only when marked itself), a `PHI` of two
+boxes of allocations is a `PHI` of the allocations, a snapshot entry of a sunk allocation's box
+names the allocation (`SINK`), and the box of a sunk allocation gets `RID_SINK`.
+
+**(d) The image store deferred.** An image slot of generator `g` (`ASTORE` through `AREF (FREF g
+gen.image) KI64 k`) is a *carrier* when the trace stores it exactly twice, `s0` in the
+pre-roll and `s1` in the body, each an allocation (or its box) made before the store, `a` and
+`b` of one opcode; `g` is loop-invariant; an `ALOAD` of the slot precedes `s0`; every store
+that may write `g.image_top` stores a `K32` above `k`; and after `s0` no call
+(`CALLL`/`CALLA`/`CALLS`/`CALLG`) and no load or other store that may alias the slot follows.
+When `a` and `b` sink, `s0` and `s1` get `RID_SINK` and each snapshot an exit can leave
+through after `s0` gets the deferred store `S g@k = a~` (up to `s1`; in the body the previous
+iteration's object) or `b~` (after it), unless a marker of `g` in the snapshot lists slot `k`
+or has its image top at or below `k`. Otherwise both allocations are marked and the stores
+stay. The loop optimiser gives the objects a carrier may rebuild their `PHI`s
+(`loop_::image_carried`: the pre-roll allocation stored into an image slot, the values
+stored into it, its sequence, transitively), so a pair whose left object an exit in the body
+rebuilds has corresponding stores (§5.6); a pair (and a carrier) whose left object no
+exit in the body rebuilds needs none: that object is never rebuilt, and stores into it are
+never replayed.
+
+*What the exits must hold.*
+- *Order.* An exit materialises the snapshot's sunk objects first (the loop frame published,
+  every register and spill slot scanned, the objects rooted), then writes the deferred stores
+  with their barriers, then the generator markers' image entries, which win over a deferred
+  store to the same slot. `gen.image_top`, `gen.state` and `gen.pc` are never deferred
+  (`opt::defer` refuses them), so they are in memory when an exit's allocation collects.
+- *Collections while the store is pending.* Until an exit writes the slot it still holds a
+  value a real store or the interpreter wrote: the slot was below the image top at entry (the
+  trace loaded it), and every image-top store of the trace keeps it below, so the collector
+  traces it every time and the value stays a valid, live object (an older iterator, kept one
+  cycle longer). This is why the image store, alone among deferred stores, may be pending
+  across an allocating exit or an allocation in the trace; calls stay refused because a
+  helper or the interpreter could read the image itself.
+- *Omitted entries.* A slot at or above a marker's image top is dead at that pc
+  (`Code::live_top`: never read before it is written); the stale reference it keeps is valid
+  as above. A slot a marker lists is written by the marker's entry after the deferred stores.
+
+*What stays forbidden.* Deferring any field or inline store across a collection point (an
+allocation in the trace, an allocating exit, including one whose only allocation is a
+carrier's object), and deferring a generator's `image_top`, `state` or `pc`; an image store
+followed by a call, by a possible reader of the slot, or by an image-top store that does not
+provably keep the slot traced; an image store of a value that is not a sunk allocation (the
+heads' machine code makes no image store); a carrier's entry in a snapshot that `SNAP_SYNC`
+or `CALLG` uses.
+
+*Exits that restore generator frames.* No carrier entry goes into a snapshot an exit can
+leave through that has generator markers (`opt::sink::generator_exit_needs`;
+`loop_::image_carried` adds no `PHI`s for such a store either). In a generator pipeline those
+are the filters' side exits, taken every few iterations: x2-w39 (no fast exit block for them)
+took exit 44 of generators trace 8 1.08 M times through the slow handler, +89 %; x2-w46 (fast
+blocks calling the unsink handler) still +34 %, since every such exit materialises the tuple
+and its iterator. Lifting the gate needs the exit's side trace to inherit the sunk objects
+instead of materialising them.

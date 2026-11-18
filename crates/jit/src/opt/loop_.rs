@@ -33,8 +33,10 @@
 use abi::FRAME_HEADER_SLOTS;
 
 use crate::helpers::UNBOX_WIDE;
+use crate::ir::sunk::is_alloc;
 use crate::ir::{
-    IrBuf, IrError, IrOp, IrRef, IrType, OpClass, Operand, REF_BIAS, SnapEntry, SnapShot,
+    Field, IrBuf, IrError, IrOp, IrRef, IrType, OpClass, Operand, REF_BIAS, RangeBound, SnapEntry,
+    SnapShot,
 };
 use crate::opt::{Folded, Opt};
 
@@ -55,6 +57,9 @@ pub enum LoopError {
     TooManyPhis,
     /// The loop snapshot has inlined frames (the loop closes in the loop frame).
     Frames,
+    /// An unbox of a carried box of an allocation was taken as the carried allocation, but
+    /// the body does not box the allocation's copy.
+    CarriedBox,
     /// The IR buffer is full.
     Full,
 }
@@ -68,6 +73,7 @@ impl LoopError {
             Self::GuardFails => "guard always fails",
             Self::TooManyPhis => "too many PHIs",
             Self::Frames => "inlined frames",
+            Self::CarriedBox => "carried box",
             Self::Full => "trace too long",
         }
     }
@@ -187,10 +193,14 @@ fn unroll(
         .map(IrRef)
         .find(|&r| buf.op(r) == IrOp::CALLG);
     let has_callg = first_callg.is_some();
+    let bounds = closed_range_bounds(buf, invar, nsnap, loopmap);
     buf.emit(IrOp::LOOP, IrType::NIL.guarded(), 0, 0)?;
     let mut after_callg = false;
     // Pre-roll `unbox_wide` calls whose body copy is the loop-carried `i64` ([`wide_forward`]).
     let mut elided: Vec<u16> = Vec::new();
+    // `(box, alloc)`: a body `UNBOX` of the carried `BOX alloc` taken as the carried `alloc`
+    // ([`carried_unbox`]), checked once the body is complete.
+    let mut carried: Vec<(IrRef, IrRef)> = Vec::new();
     for ins in IrRef::FIRST.0..invar.0 {
         while osnap < nsnap - 1 && buf.snaps()[osnap].ins.0 <= ins {
             // After a `CALLG` the frame in memory is current: a snapshot there lists what the
@@ -226,6 +236,11 @@ fn unroll(
                 continue;
             }
         }
+        if range_bounded(buf, &bounds, &state, IrRef(ins)) {
+            // A range bound's own instructions, or a check of a later step's index it covers
+            // (jit-ir.md §11.2): nothing to copy.
+            continue;
+        }
         if op == IrOp::NE && elided.contains(&ir.op1) {
             // The refusal guard of an elided `unbox_wide`: the carried `i64` needs no check
             // (it may be -2**63 after an `i64` `ADDOV`).
@@ -250,10 +265,15 @@ fn unroll(
             if op == IrOp::CALLG {
                 after_callg = true;
             }
-            match opt.emit(buf, op, t, op1, op2)? {
-                Folded::Ref(r) => r,
-                Folded::Drop => IrRef::NONE_OPERAND,
-                Folded::Fail(_) => return Err(LoopError::GuardFails),
+            if let Some(alloc) = carried_unbox(buf, invar, (op, t), op1, op2) {
+                carried.push((IrRef(op1), alloc));
+                alloc
+            } else {
+                match opt.emit(buf, op, t, op1, op2)? {
+                    Folded::Ref(r) => r,
+                    Folded::Drop => IrRef::NONE_OPERAND,
+                    Folded::Fail(_) => return Err(LoopError::GuardFails),
+                }
             }
         };
         state.subst[usize::from(ins - REF_BIAS)] = r;
@@ -285,6 +305,20 @@ fn unroll(
             }
         }
     }
+    // The carried box must be the box of the carried allocation in every iteration: the body
+    // boxes the allocation's copy (FOLD never changes a fresh allocation or its box).
+    for &(boxed, alloc) in &carried {
+        let (next_box, next_alloc) = (IrRef(state.sub(boxed.0)), IrRef(state.sub(alloc.0)));
+        let ins = buf.ins(next_box);
+        let boxes = next_box > invar
+            && ins.op() == IrOp::BOX
+            && ins.ref1() == next_alloc
+            && next_alloc > invar
+            && is_alloc(buf.op(next_alloc));
+        if !boxes {
+            return Err(LoopError::CarriedBox);
+        }
+    }
     let onsnap = nsnap;
     // The end of the body: the state back at the header, and the loop's poll.
     let back: Vec<SnapEntry> = loopmap
@@ -294,7 +328,222 @@ fn unroll(
     let snap = buf.snaps()[nsnap - 1];
     buf.snapshot(snap.pc, snap.topslot, 0, snap.flags, &back)?;
     buf.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0)?;
-    emit_phis(buf, &mut state, onsnap, loopmap)
+    let carried_values = image_carried(buf, &state);
+    emit_phis(buf, &mut state, onsnap, loopmap, &carried_values)
+}
+
+/// The pre-roll allocations a generator image slot carries around the loop (jit-ir.md
+/// §11.4), with every value stored into them at a constant location and their iterators'
+/// sequences, transitively: an image store's value (or the allocation it boxes) whose body
+/// copy is another allocation. An exit at the loop head or in the body may rebuild the
+/// previous iteration's objects from these refs once the allocations sink, so they need
+/// `PHI`s like loop snapshot slots.
+fn image_carried(buf: &IrBuf, state: &Unroll) -> Vec<IrRef> {
+    let invar = state.invar;
+    let inner = |r: IrRef| {
+        if !r.is_const() && buf.op(r) == IrOp::BOX {
+            buf.ins(r).ref1()
+        } else {
+            r
+        }
+    };
+    let pre_roll_alloc =
+        |r: IrRef| !r.is_const() && r >= IrRef::FIRST && r < invar && is_alloc(buf.op(r));
+    // The snapshots a guard other than an allocation's exits through.
+    let mut exits = vec![false; buf.snaps().len()];
+    for r in buf.inst_refs() {
+        if buf.ins(r).t.is_guard()
+            && !is_alloc(buf.op(r))
+            && let Some(n) = buf.snapshot_at(r)
+            && let Some(exit) = exits.get_mut(n as usize)
+        {
+            *exit = true;
+        }
+    }
+    let mut work: Vec<IrRef> = (IrRef::FIRST.0..invar.0)
+        .map(IrRef)
+        .filter_map(|r| {
+            let ins = buf.ins(r);
+            let (generator, slot) = crate::ir::sunk::image_slot(buf, ins)?;
+            // A store the sink pass would not defer (an exit with generator markers needs it).
+            let blocked = (0..exits.len()).any(|n| {
+                exits[n] && crate::opt::sink::generator_exit_needs(buf, n, r, generator, slot)
+            });
+            if blocked {
+                return None;
+            }
+            let alloc = inner(ins.ref2());
+            (pre_roll_alloc(alloc) && IrRef(state.sub(alloc.0)) > invar).then_some(alloc)
+        })
+        .collect();
+    let mut out: Vec<IrRef> = Vec::new();
+    while let Some(r) = work.pop() {
+        if out.contains(&r) {
+            continue;
+        }
+        out.push(r);
+        if !pre_roll_alloc(r) {
+            continue;
+        }
+        if buf.op(r) == IrOp::NEWITER {
+            work.push(buf.ins(r).ref1());
+        }
+        for s in (r.0 + 1..invar.0).map(IrRef) {
+            if let Some((owner, _)) = crate::ir::sunk::store_target(buf, buf.ins(s))
+                && owner == r
+            {
+                let value = buf.ins(s).ref2();
+                if !value.is_const() {
+                    work.push(value);
+                    if pre_roll_alloc(inner(value)) {
+                        work.push(inner(value));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The carried allocation a body `UNBOX` of a carried box reads (jit-ir.md §11.4): `UNBOX p`
+/// of type `t` where `p` is a pre-roll `BOX a` with the `PHI` flag (in the body the previous
+/// iteration's box) and `a` a pre-roll allocation of type `t` gives `a`, carried too: in the
+/// first iteration `p` boxes `a`, in later ones the previous body copy of `p` boxes the body
+/// copy of `a` (checked when the body is complete). The unbox's type guard holds on a box
+/// of an allocation of its type.
+fn carried_unbox(
+    buf: &IrBuf,
+    invar: IrRef,
+    (op, t): (IrOp, IrType),
+    op1: u16,
+    op2: u16,
+) -> Option<IrRef> {
+    let boxed = IrRef(op1);
+    if op != IrOp::UNBOX || op2 != 0 || boxed.is_const() || boxed >= invar || boxed < IrRef::FIRST {
+        return None;
+    }
+    if !has(buf, boxed, IrType::PHI) || buf.op(boxed) != IrOp::BOX {
+        return None;
+    }
+    let alloc = buf.ins(boxed).ref1();
+    let fits = !alloc.is_const()
+        && alloc < invar
+        && is_alloc(buf.op(alloc))
+        && buf.ty(alloc).base() == t.base();
+    fits.then_some(alloc)
+}
+
+/// The range bounds (jit-ir.md §11.2) the body may rely on: their instructions only one
+/// another use (neither another pre-roll instruction nor a snapshot names them), and a key
+/// loaded from a slot gets the iterator's item back at the loop's end (the loop snapshot's
+/// entry is the step's `FLOAD iterator rangeit.current`).
+fn closed_range_bounds(
+    buf: &IrBuf,
+    invar: IrRef,
+    nsnap: usize,
+    loopmap: &[SnapEntry],
+) -> Vec<RangeBound> {
+    let item_of = |r: IrRef, iterator: IrRef| {
+        let r = if !r.is_const() && buf.op(r) == IrOp::BOX {
+            buf.ins(r).ref1()
+        } else {
+            r
+        };
+        !r.is_const()
+            && buf.op(r) == IrOp::FLOAD
+            && buf.ins(r).ref1() == iterator
+            && buf.ins(r).op2 == Field::RangeItCurrent as u16
+    };
+    let carried = |bound: &RangeBound| {
+        let mut key = bound.current;
+        if !key.is_const() && buf.op(key) == IrOp::UNBOX {
+            key = buf.ins(key).ref1();
+        }
+        if key.is_const() || buf.op(key) != IrOp::SLOAD {
+            return item_of(key, bound.iterator);
+        }
+        let slot = u32::from(buf.ins(key).op1);
+        loopmap
+            .iter()
+            .find(|entry| !entry.is_frame() && entry.slot() == slot)
+            .is_some_and(|entry| item_of(entry.value(), bound.iterator))
+    };
+    let bounds: Vec<RangeBound> = buf
+        .range_bounds()
+        .iter()
+        .copied()
+        .filter(|bound| {
+            bound
+                .members
+                .iter()
+                .all(|m| *m == IrRef::NONE_OPERAND || (*m >= IrRef::FIRST && *m < invar))
+                && carried(bound)
+        })
+        .collect();
+    let mut closed = vec![true; bounds.len()];
+    for r in (IrRef::FIRST.0..invar.0).map(IrRef) {
+        let ins = buf.ins(r);
+        let info = ins.op().info();
+        let operands = [
+            (info.op1 == Operand::Ref).then_some(ins.op1),
+            (info.op2 == Operand::Ref).then_some(ins.op2),
+        ];
+        for (bound, keep) in bounds.iter().zip(closed.iter_mut()) {
+            if bound.members.contains(&r) {
+                continue;
+            }
+            if operands.iter().flatten().any(|operand| {
+                bound
+                    .members
+                    .iter()
+                    .any(|m| *m != IrRef::NONE_OPERAND && m.0 == *operand)
+            }) {
+                *keep = false;
+            }
+        }
+    }
+    for n in 0..nsnap {
+        for entry in buf.snap_entries(n as u32) {
+            for (bound, keep) in bounds.iter().zip(closed.iter_mut()) {
+                if bound.members.contains(&entry.value()) {
+                    *keep = false;
+                }
+            }
+        }
+    }
+    bounds
+        .into_iter()
+        .zip(closed)
+        .filter_map(|(bound, keep)| keep.then_some(bound))
+        .collect()
+}
+
+/// Whether the pre-roll instruction `r` needs no copy in the body because of a range bound
+/// whose length the body keeps (jit-ir.md §11.2): one of the bound's own instructions (they
+/// hold for every later step), or an `ABC len i`/`GE i 0` of `i = CONV current` of the step
+/// the bound was taken at, whose body copy checks a later step's index.
+fn range_bounded(buf: &IrBuf, bounds: &[RangeBound], state: &Unroll, r: IrRef) -> bool {
+    let ins = buf.ins(r);
+    let index_of = |index: IrRef, bound: &RangeBound| {
+        !index.is_const() && buf.op(index) == IrOp::CONV && buf.ins(index).ref1() == bound.current
+    };
+    bounds.iter().any(|bound| {
+        if state.sub(bound.len.0) != bound.len.0 {
+            return false;
+        }
+        if bound.members.contains(&r) {
+            return true;
+        }
+        match ins.op() {
+            IrOp::ABC => ins.ref1() == bound.len && index_of(ins.ref2(), bound),
+            IrOp::GE => {
+                index_of(ins.ref1(), bound)
+                    && buf.op(ins.ref2()) == IrOp::KI64
+                    && buf.const_raw(ins.ref2()) == Some(0)
+            }
+            _ => false,
+        }
+    })
 }
 
 /// The loop-carried wide int (`i64`, jit-ir.md §2.1) that the recorded `SLOAD val` `sload`
@@ -513,6 +762,7 @@ fn emit_phis(
     state: &mut Unroll,
     onsnap: usize,
     loopmap: &[SnapEntry],
+    carried: &[IrRef],
 ) -> Result<(), LoopError> {
     let invar = state.invar;
     let mark = IrType::MARK;
@@ -605,6 +855,25 @@ fn emit_phis(
                         break;
                     }
                 }
+            }
+        }
+    }
+    // The objects a generator image slot carries and their contents ([`image_carried`]): an
+    // exit may rebuild the previous iteration's, like a loop snapshot slot.
+    for &value in carried {
+        let mut r = value;
+        while !r.is_const()
+            && IrRef(state.sub(r.0)) != r
+            && IrRef(state.sub(r.0)) != IrRef::NONE_OPERAND
+        {
+            flag(buf, r, 0, mark);
+            if has(buf, r, phi) || is_pri(buf.ty(r)) {
+                break;
+            }
+            state.candidate(buf, r)?;
+            r = IrRef(state.sub(r.0));
+            if r > invar {
+                break;
             }
         }
     }

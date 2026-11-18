@@ -60,9 +60,11 @@ pub const STEP_INTERPRET: u64 = 3;
 pub const MAX_WORDS: usize = 16 * 1024;
 
 /// Machine instructions a generic run costs more than the interpreter running the same
-/// instructions, at kernel level (the call and the register reload, measured 12 on a micro
+/// instructions, at kernel level.
+///
+/// That is the call and the register reload, measured 12 on a micro
 /// loop, plus what the run handlers lose against the threaded ones in branch prediction and
-/// code layout: x2-w17 runs 31 more per generic instruction on dict_churn, about 45 on
+/// code layout: x2-w17 runs 31 more per generic instruction on `dict_churn`, about 45 on
 /// deltablue, where most runs are one instruction long), less the 9 the handlers' `RUN_STOP`
 /// saves at the stop (x2-w22).
 pub const RUN_COST: usize = 22;
@@ -72,7 +74,9 @@ pub const RUN_COST: usize = 22;
 pub const RUN_STEP_COST: usize = 10;
 
 /// Machine instructions an interpreted caller pays to call a compiled function and get its
-/// return back (the entry anchor's claim and activation frame, the return's transfer and
+/// return back, more than an interpreted call.
+///
+/// That covers the entry anchor's claim and activation frame, the return's transfer and
 /// `exit_continue`), more than an interpreted call.
 pub const TRANSITION_COST: usize = 60;
 
@@ -82,6 +86,10 @@ pub const TEMPLATE_GAIN: usize = 6;
 /// Entries after which a code object refused only because its caller ran interpreted is
 /// considered again (its entry counter is set to this).
 pub const RETRY_ENTRIES: u16 = 1024;
+
+/// Retries ([`RETRY_ENTRIES`] apart) of a code object refused for its interpreted callers
+/// before its entry counter is parked for good.
+pub const MAX_DEFERRALS: u8 = 8;
 
 /// Inline-cache misses after which a code object is compiled again from its current
 /// quickened state (design §7.4).
@@ -128,7 +136,7 @@ impl Shared {
         x ^= x >> 7;
         x ^= x << 17;
         self.rng.set(x);
-        x % STRESS_ODDS == 0
+        x.is_multiple_of(STRESS_ODDS)
     }
 }
 
@@ -147,7 +155,6 @@ pub struct Record {
     /// Code offset per execution-copy word (0: no instruction starts there).
     pub map: *const u32,
     /// The storage `map` points into.
-    #[expect(dead_code, reason = "owns the storage `map` points into")]
     map_storage: Box<[u32]>,
     /// The code object.
     code: Gc<Code>,
@@ -155,6 +162,10 @@ pub struct Record {
     slot: Box<EntrySlot>,
     /// The slots of loop headers the engine anchored to this code (OSR entries, design
     /// §9.2), boxed so they stay put.
+    #[expect(
+        clippy::vec_box,
+        reason = "machine code points at the slots: they must not move"
+    )]
     osr: RefCell<Vec<Box<EntrySlot>>>,
     /// Inline-cache misses of the current machine code (the templates count them).
     misses: Box<Cell<u32>>,
@@ -210,6 +221,11 @@ pub struct Runtime {
     pub enter_trace: *const u8,
     /// Calls [`recompile`].
     pub recompile: *const u8,
+    /// A generic run: the first instruction's quick-run handler with the interpreter's
+    /// registers (shared by every generic step of an area's functions).
+    pub run: *const u8,
+    /// [`Self::run`] for a word that may carry an anchor byte (its canonical word given).
+    pub run_header: *const u8,
 }
 
 /// A function's code before it is placed: words, the map (offsets in bytes) and the branches
@@ -224,6 +240,11 @@ pub struct Assembled {
     pub far: Vec<(usize, Far)>,
     /// The instructions compiled as generic steps: word offset and (quickened) opcode.
     pub generic: Vec<(usize, abi::Op)>,
+    /// Bytes of the instructions' section (the slow paths follow), for `--jit-dump=trace`.
+    pub hot: usize,
+    /// Bytes before the constant pool (all of them without one): the listing prints the
+    /// pool as data.
+    pub pool: usize,
 }
 
 /// A runtime stub a function's code branches to.
@@ -245,6 +266,10 @@ pub enum Far {
     Recompile,
     /// [`Runtime::exit_word`].
     ExitWord,
+    /// [`Runtime::run`].
+    Run,
+    /// [`Runtime::run_header`].
+    RunHeader,
 }
 
 impl Runtime {
@@ -259,6 +284,8 @@ impl Runtime {
             Far::EnterTrace => self.enter_trace,
             Far::Recompile => self.recompile,
             Far::ExitWord => self.exit_word,
+            Far::Run => self.run,
+            Far::RunHeader => self.run_header,
         }
     }
 
@@ -273,6 +300,8 @@ impl Runtime {
             (Far::EnterTrace, "runtime enter_trace"),
             (Far::Recompile, "runtime recompile"),
             (Far::ExitWord, "runtime exit_word"),
+            (Far::Run, "runtime run"),
+            (Far::RunHeader, "runtime run_header"),
         ]
         .into_iter()
         .map(|(far, name)| (self.target(far).addr() as u64, name))
@@ -303,6 +332,10 @@ pub struct RuntimeOffsets {
     pub enter_trace: usize,
     /// [`Runtime::recompile`].
     pub recompile: usize,
+    /// [`Runtime::run`].
+    pub run: usize,
+    /// [`Runtime::run_header`].
+    pub run_header: usize,
 }
 
 impl RuntimeOffsets {
@@ -319,6 +352,8 @@ impl RuntimeOffsets {
             service: base.wrapping_add(self.service),
             enter_trace: base.wrapping_add(self.enter_trace),
             recompile: base.wrapping_add(self.recompile),
+            run: base.wrapping_add(self.run),
+            run_header: base.wrapping_add(self.run_header),
         }
     }
 }
@@ -397,12 +432,17 @@ struct State {
     /// Records by code object address.
     records: HashMap<usize, Box<Record>>,
     /// Records taken off their code by a flush while activations ran: freed with the area.
+    #[expect(
+        clippy::vec_box,
+        reason = "activations point at the records: they must not move"
+    )]
     retired: Vec<Box<Record>>,
     /// Code objects (addresses) that failed to compile: not tried again before a flush.
     refused: HashSet<usize>,
-    /// Code objects (addresses) refused only because their caller ran interpreted: entry
-    /// trips from interpreted callers refuse them again without compiling.
-    deferred: HashSet<usize>,
+    /// Code objects (addresses) refused only because their caller ran interpreted, with the
+    /// entry trips from interpreted callers that refused them again without compiling; after
+    /// [`MAX_DEFERRALS`] they are parked for good (their callers stayed interpreted).
+    deferred: HashMap<usize, u8>,
     /// Loop headers (code object address, word) whose loops ran faster interpreted: their
     /// trips do not compile the code.
     refused_loops: HashSet<(usize, u32)>,
@@ -554,7 +594,7 @@ impl Tier {
 
     /// The entry counter value after a refused [`Self::compile_entry`]: [`RETRY_ENTRIES`] when
     /// only the caller's tier refused it, else the largest (the code rarely trips again).
-    pub fn refused_entries(&self) -> u16 {
+    pub const fn refused_entries(&self) -> u16 {
         if self.retry.get() {
             RETRY_ENTRIES
         } else {
@@ -596,14 +636,18 @@ impl Tier {
             {
                 return None;
             }
-            if caller == Caller::Interpreted && !self.always && state.deferred.contains(&key) {
-                self.retry.set(true);
+        }
+        if caller == Caller::Interpreted && !self.always {
+            let mut state = self.state.borrow_mut();
+            if let Some(count) = state.deferred.get_mut(&key) {
+                *count = count.saturating_add(1);
+                self.retry.set(*count < MAX_DEFERRALS);
                 return None;
             }
         }
         let compiled = self.compile_new(engine, code, caller);
         if self.retry.get() {
-            self.state.borrow_mut().deferred.insert(key);
+            self.state.borrow_mut().deferred.entry(key).or_insert(0);
         } else if compiled.is_none() {
             let mut state = self.state.borrow_mut();
             match caller {
@@ -692,11 +736,12 @@ impl Tier {
                 .map(|(pc, op)| format!("{pc}:{op:?}"))
                 .collect();
             eprintln!(
-                "[baseline] {} {}: {} words, {} bytes, cost {cost}+{debit}, saving {saving}+{credit}, generic [{}]",
+                "[baseline] {} {}: {} words, {} bytes ({} hot), cost {cost}+{debit}, saving {saving}+{credit}, generic [{}]",
                 if interpreted { "interpret" } else { "compile" },
                 qualname(code),
                 code.canon().len(),
                 assembled.bytes.len(),
+                assembled.hot,
                 generic.join(" ")
             );
         }
@@ -734,7 +779,7 @@ impl Tier {
             start,
             entry: start.wrapping_add(map_storage[0] as usize),
             words: code.at(0),
-            nbytes: (code.canon().len() * size_of::<Ins>()) as u64,
+            nbytes: size_of_val(code.canon()) as u64,
             map: map_storage.as_ptr(),
             map_storage,
             code,
@@ -762,12 +807,11 @@ impl Tier {
             return Some(runtime);
         }
         if state.area.is_none() {
-            match McodeArea::new(self.maxmcode) {
-                Ok(area) => state.area = Some(area),
-                Err(_) => {
-                    state.failed = true;
-                    return None;
-                }
+            if let Ok(area) = McodeArea::new(self.maxmcode) {
+                state.area = Some(area);
+            } else {
+                state.failed = true;
+                return None;
             }
         }
         let (code, offsets) = isa::runtime(&raw const *self.shared)?;
@@ -803,7 +847,8 @@ impl Tier {
         };
         if self.listings != 0 || crate::perf::enabled() {
             let listing =
-                crate::listing::Listing::baseline(code, &assembled.map, runtime.symbols());
+                crate::listing::Listing::baseline(code, &assembled.map, runtime.symbols())
+                    .with_data(assembled.pool);
             // SAFETY: the code was just committed at `[start, start + len)`; the area is not
             // flushed during this call.
             let bytes = unsafe { core::slice::from_raw_parts(start, len) };
@@ -901,7 +946,7 @@ impl Tier {
                 return false;
             }
             record.recompiles.set(record.recompiles.get() + 1);
-            *record.compiled_from.borrow_mut() = now.clone();
+            record.compiled_from.borrow_mut().clone_from(&now);
             ((&raw const *record.misses).addr(), now)
         };
         let Some(runtime) = self.runtime() else {
@@ -1262,7 +1307,9 @@ fn write_code(area: &mut McodeArea, code: &[u8]) -> Option<*const u8> {
     reservation.commit(at).ok()
 }
 
-/// An inline cache of the running code kept missing ([`RECOMPILE_MISSES`]): compiles the
+/// An inline cache of the running code kept missing ([`RECOMPILE_MISSES`]).
+///
+/// Compiles the
 /// code again from its quickened state and continues at the instruction `pc` of the frame at
 /// `base` through the transfer (the new code runs it).
 ///
@@ -1292,7 +1339,9 @@ pub unsafe extern "C" fn recompile(
 }
 
 /// The safepoint of a completed backward jump whose hot counter tripped or found a poll
-/// pending: publishes the jump at `latch` in the frame at `base`, services both
+/// pending.
+///
+/// Publishes the jump at `latch` in the frame at `base`, services both
 /// (`vm::hot::service`, as the interpreter's `poll_then_next`) and reports whether baseline
 /// code continues at `target` ([`STEP_NEXT`]); a raise leaves with `EXIT_RAISE` at the latch.
 ///
@@ -1323,8 +1372,9 @@ pub unsafe extern "C" fn service(
     }
 }
 
-/// A back edge reached the loop header `header`, which carries a trace's anchor: runs the
-/// trace from the frame at `base` (its fast entry, else the engine) and reports where control
+/// A back edge reached the loop header `header`, which carries a trace's anchor.
+///
+/// Runs the trace from the frame at `base` (its fast entry, else the engine) and reports where control
 /// went: [`STEP_NEXT`] when it declined (baseline code runs the header), a transfer to the
 /// boundary the trace left at, or a driver word.
 ///
@@ -1364,8 +1414,9 @@ pub unsafe extern "C" fn enter_trace(
     }
 }
 
-/// The generic step: runs the instruction at `pc` of the frame at `base` in the interpreter
-/// (`x2_jit_step`) and reports where control went ([`STEP_NEXT`] when it fell through to
+/// The generic step: runs the instruction at `pc` of the frame at `base` in the interpreter.
+///
+/// That is `x2_jit_step`; it reports where control went ([`STEP_NEXT`] when it fell through to
 /// `next` in the same frame and baseline code may go on).
 ///
 /// # Safety
@@ -1397,7 +1448,9 @@ pub unsafe extern "C" fn step(
     }
 }
 
-/// `item in container` for the membership templates, without Python or allocation: 1 or 0
+/// `item in container` for the membership templates, without Python or allocation.
+///
+/// 1 or 0
 /// when `container` is an exact `dict`, `set` or `frozenset` and `item` a key those settle
 /// (`dict::lookup_fast`, `set::lookup_fast`, as the interpreter's `BR_CMP` handlers), else 2
 /// (the generic step decides).
@@ -1419,8 +1472,9 @@ pub unsafe extern "C" fn membership(th: *mut Thread, item: Value, container: Val
     found.map_or(2, u64::from)
 }
 
-/// The opcode byte an anchor at `at` saved (the engine keeps it while the anchor's byte is
-/// in the execution copy), for the execution-byte guard of the call templates: a call site
+/// The opcode byte an anchor at `at` saved, or `u64::MAX` without one.
+///
+/// The engine keeps it while the anchor's byte is in the execution copy. It serves the execution-byte guard of the call templates: a call site
 /// that is also a re-entry point carries an anchor byte, and its saved byte tells whether the
 /// site still runs the plan its template was compiled from. `u64::MAX` without one.
 ///
@@ -1433,7 +1487,9 @@ pub unsafe extern "C" fn anchored_byte(th: *mut Thread, at: *const Ins) -> u64 {
         .map_or(u64::MAX, u64::from)
 }
 
-/// `container[key]` for the dict item templates, without Python or allocation: the value
+/// `container[key]` for the dict item templates, without Python or allocation.
+///
+/// The value
 /// when `container` is an exact dict and `key` hashes and compares without Python and is
 /// present (`dict::probe_first`, then `dict::lookup_fast`, as `GET_ITEM_DICT`), else
 /// `MISSING` (the generic step decides: another container, a Python key, `KeyError`).
@@ -1453,8 +1509,9 @@ pub unsafe extern "C" fn dict_item(th: *mut Thread, container: Value, key: Value
         .to_bits()
 }
 
-/// `container[key] = value` for the `SET_ITEM_DICT` template (`dict::set_fast`, as the
-/// interpreter's handler): `None` once stored, `MISSING` when `container` is no exact dict or
+/// `container[key] = value` for the `SET_ITEM_DICT` template (`dict::set_fast`).
+///
+/// As the interpreter's handler: `None` once stored, `MISSING` when `container` is no exact dict or
 /// the key needs Python (nothing changed), `ERR` when the store raised.
 ///
 /// # Safety
@@ -1475,7 +1532,8 @@ pub unsafe extern "C" fn dict_store(
         .map_or(Value::MISSING.to_bits(), objects::unit_to_abi)
 }
 
-/// `del container[key]` for the `DEL_ITEM` template (`dict::remove_fast`, one probe):
+/// `del container[key]` for the `DEL_ITEM` template (`dict::remove_fast`, one probe).
+///
 /// `None` once deleted, `MISSING` when `container` is no exact dict, the key needs Python or
 /// is absent (nothing changed: the generic step raises `KeyError`).
 ///
@@ -1519,8 +1577,214 @@ pub unsafe extern "C" fn get_iter(th: *mut Thread, value: Value) -> u64 {
     objects::to_abi(objects::container::iter(rt, value))
 }
 
-/// A new instance of `class` for the class-call template (`object.__new__` of a class
-/// whose `__init__` runs as a `CONT_INIT` frame, `typeops::allocate_instance` as
+/// `BUILD_LIST` for its template: a new list of the `count` values at `items`
+/// (`list::from_slice`, as the handler's `build_list`); `ERR` when it raised.
+///
+/// # Safety
+/// `th` is the running thread with the instruction published; `items` is a register window
+/// of the published frame.
+pub unsafe extern "C" fn build_list(th: *mut Thread, items: *const Value, count: usize) -> u64 {
+    // SAFETY: caller contract; stack slots never move.
+    let (rt, items) = unsafe {
+        (
+            objects::Rt::from_thread(th),
+            core::slice::from_raw_parts(items, count),
+        )
+    };
+    objects::to_abi(objects::list::from_slice(rt, items))
+}
+
+/// `BUILD_TUPLE` for its template, as [`build_list`] (`tuple::from_slice`).
+///
+/// # Safety
+/// As [`build_list`].
+pub unsafe extern "C" fn build_tuple(th: *mut Thread, items: *const Value, count: usize) -> u64 {
+    // SAFETY: caller contract; stack slots never move.
+    let (rt, items) = unsafe {
+        (
+            objects::Rt::from_thread(th),
+            core::slice::from_raw_parts(items, count),
+        )
+    };
+    objects::to_abi(objects::tuple::from_slice(rt, items))
+}
+
+/// `EXC_MATCH` for its template: whether `exception` matches the class or flat tuple
+/// `target` (`exc::exception_matches`, as the handler's `match_slow`), `TRUE`/`FALSE`, or
+/// `ERR` when the target is invalid.
+///
+/// # Safety
+/// `th` is the running thread with the instruction published; the values are rooted by the
+/// frame.
+pub unsafe extern "C" fn exc_match(th: *mut Thread, exception: Value, target: Value) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    match vm::exc::exception_matches(vm, exception, target) {
+        Ok(found) => Value::from_bool(found).to_bits(),
+        Err(_) => Value::ERR.to_bits(),
+    }
+}
+
+/// [`iter_native`]: the iterator is exhausted (the loop falls through).
+pub const ITER_EXHAUSTED: u64 = 0;
+/// [`iter_native`]: the item is in the item register (the loop jumps to its body).
+pub const ITER_ITEM: u64 = 1;
+/// [`iter_native`]: the row is in the `UNPACK`'s targets (the loop continues after it).
+pub const ITER_ROW: u64 = 2;
+/// [`iter_native`]: no native next body; nothing happened (the generic step decides).
+pub const ITER_MISS: u64 = 3;
+
+/// The largest row [`iter_native`] writes into an `UNPACK`'s targets (the interpreter's
+/// `FUSED_ROW`).
+pub const FUSED_ROW: usize = 8;
+
+/// The leaf steps of `ITER_NEXT_NATIVE` over a dict iterator, as the interpreter's handler
+/// takes them before anything else.
+///
+/// A forward key or value iterator's next item to `*item`
+/// (`dict::next_leaf`), or with `row` (two `UNPACK` targets, the item register dead after
+/// them) a forward item iterator's next row there (`dict::next_item_leaf`, when its type has a
+/// row writer). [`ITER_ITEM`], [`ITER_ROW`], [`ITER_EXHAUSTED`], or [`ITER_MISS`] when
+/// [`iter_native`] must decide (nothing changed). No allocation, no Python, nothing published.
+///
+/// # Safety
+/// `th` is the running thread; `iterator` is a dict iterator rooted by the frame; `item` is
+/// a register of the running frame and `row` null or two registers of it.
+pub unsafe extern "C" fn dict_leaf(
+    th: *mut Thread,
+    iterator: Value,
+    item: *mut Value,
+    row: *mut Value,
+) -> u64 {
+    let Some(it) = Gc::<objects::dict::DictIter>::downcast(iterator) else {
+        return ITER_MISS;
+    };
+    if let Some(step) = objects::dict::next_leaf(it) {
+        let Some(value) = step else {
+            return ITER_EXHAUSTED;
+        };
+        // SAFETY: caller contract; stack slots need no barrier.
+        unsafe { item.write(value) };
+        return ITER_ITEM;
+    }
+    // SAFETY: caller contract; only the type is read.
+    let rt = unsafe { &*th.cast::<objects::Rt>() };
+    if row.is_null() || rt.type_of(iterator).iternext_into.get().is_none() {
+        return ITER_MISS;
+    }
+    let Some(step) = objects::dict::next_item_leaf(it) else {
+        return ITER_MISS;
+    };
+    let Some((key, value)) = step else {
+        return ITER_EXHAUSTED;
+    };
+    // SAFETY: caller contract: two registers; stack slots need no barrier.
+    unsafe {
+        row.write(key);
+        row.add(1).write(value);
+    }
+    ITER_ROW
+}
+
+/// `ITER_NEXT_NATIVE` for its template, as the interpreter's handler runs it.
+///
+/// A forward dict key or value iterator steps without a call (`dict::next_leaf`); any other
+/// iterator without a native next body is an [`ITER_MISS`]. With `row` (the `UNPACK` the
+/// loop body starts with, `count` targets, the item register dead after it), a type with a
+/// row writer writes the row there ([`ITER_ROW`]): a dict item iterator of two targets
+/// through `dict::next_item_leaf`, any other through the writer itself (a row of another
+/// width falls back to the item). Otherwise the item goes to `*item` ([`ITER_ITEM`]).
+/// Exhaustion (a `StopIteration` a source raised included) is [`ITER_EXHAUSTED`]; `ERR` when
+/// the step raised (no register written).
+///
+/// # Safety
+/// `th` is the running thread with the instruction published; `iterator` is rooted by the
+/// frame; `item` is a register of the published frame and `row` null or `count <=`
+/// [`FUSED_ROW`] registers of it.
+pub unsafe extern "C" fn iter_native(
+    th: *mut Thread,
+    iterator: Value,
+    item: *mut Value,
+    row: *mut Value,
+    count: usize,
+) -> u64 {
+    let dict_iterator = Gc::<objects::dict::DictIter>::downcast(iterator);
+    if let Some(it) = dict_iterator
+        && let Some(step) = objects::dict::next_leaf(it)
+    {
+        let Some(value) = step else {
+            return ITER_EXHAUSTED;
+        };
+        // SAFETY: caller contract; stack slots need no barrier.
+        unsafe { item.write(value) };
+        return ITER_ITEM;
+    }
+    // SAFETY: caller contract.
+    let rt = unsafe { objects::Rt::from_thread(th) };
+    let into = match objects::family_of(iterator) {
+        None => return ITER_MISS,
+        Some(abi::ObjKind::DictIter) => rt.type_of(iterator).iternext_into.get(),
+        Some(abi::ObjKind::SeqIter | abi::ObjKind::RangeIter | abi::ObjKind::SetIter) => None,
+        Some(_) => {
+            let ty = rt.type_of(iterator);
+            if ty.iternext.get().is_none() && ty.iternext_fast.get().is_none() {
+                return ITER_MISS;
+            }
+            ty.iternext_into.get()
+        }
+    };
+    if !row.is_null()
+        && count <= FUSED_ROW
+        && let Some(into) = into
+    {
+        if count == 2
+            && let Some(it) = dict_iterator
+            && let Some(step) = objects::dict::next_item_leaf(it)
+        {
+            let Some((key, value)) = step else {
+                return ITER_EXHAUSTED;
+            };
+            // SAFETY: caller contract: two registers; stack slots need no barrier.
+            unsafe {
+                row.write(key);
+                row.add(1).write(value);
+            }
+            return ITER_ROW;
+        }
+        let mut buffer = [Value::NONE; FUSED_ROW];
+        let cells = &mut buffer[..count];
+        let mut roots = abi::RootRange::new(cells.as_ptr(), count);
+        // SAFETY: the range and its storage live until unlinked below, on every path.
+        unsafe { rt.th.link_roots(&raw mut roots) };
+        let result = into(rt, iterator, cells);
+        // SAFETY: linked above.
+        unsafe { rt.th.unlink_roots(&raw mut roots) };
+        match result {
+            None => {}
+            Some(Ok(true)) => {
+                // SAFETY: caller contract: `count` registers; stack slots need no barrier.
+                unsafe { core::ptr::copy_nonoverlapping(cells.as_ptr(), row, count) };
+                return ITER_ROW;
+            }
+            Some(Ok(false)) => return ITER_EXHAUSTED,
+            Some(Err(_)) if rt.catch(objects::Exc::StopIteration) => return ITER_EXHAUSTED,
+            Some(Err(_)) => return Value::ERR.to_bits(),
+        }
+    }
+    match objects::container::next(rt, iterator) {
+        Ok(Some(value)) => {
+            // SAFETY: caller contract; stack slots need no barrier.
+            unsafe { item.write(value) };
+            ITER_ITEM
+        }
+        Ok(None) => ITER_EXHAUSTED,
+        Err(_) => Value::ERR.to_bits(),
+    }
+}
+
+/// A new instance of `class` for the class-call template; `ERR` when it raised.
+///
+/// It is `object.__new__` of a class whose `__init__` runs as a `CONT_INIT` frame, `typeops::allocate_instance` as
 /// `call::class_from_frame`), its `nargs` arguments at `args`; `ERR` when it raised.
 ///
 /// # Safety

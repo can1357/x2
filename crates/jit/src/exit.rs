@@ -26,7 +26,7 @@ use core::ptr::{NonNull, with_exposed_provenance_mut};
 
 use abi::{
     CALLER_BASE_SLOT, CallerBase, FRAME_HEADER_SLOTS, FUNC_SLOT, FrameInfo, FrameKind, FrameRet,
-    INFO_SLOT, Op, RET_SLOT, Thread, Value,
+    INFO_SLOT, Op, RET_SLOT, Thread, Value, Wide,
 };
 use abi::{GcHeader, RootRange};
 use objects::list::{self, List};
@@ -285,6 +285,18 @@ pub unsafe fn restore(
                 caller_code = function.code();
             }
         }
+        // An asyncio task step's coroutine (ADR 0121), consumed by the `CALL_EX` of the
+        // innermost function frame (inlined, or the loop frame): the step is undone, and the
+        // interpreter runs the `CALL_EX` again, which resumes the coroutine at its suspend pc.
+        // (Generator bodies above inlined function frames are only ever such coroutines.)
+        let stepped = snapshot.generators.first().filter(|generator| {
+            !running
+                && (!snapshot.frames.is_empty()
+                    || generator.flags & vm::generator::INFO_TASK_RESUMER != 0)
+        });
+        if let Some(generator) = stepped {
+            abandon_task_step(th, caller_code, caller_base, generator);
+        }
         let thread = &mut *th;
         if !running || pushed {
             thread.depth += snapshot.frames.len() as u32;
@@ -292,7 +304,9 @@ pub unsafe fn restore(
         note_top(thread, base.add(snapshot.top as usize));
         thread.pc = caller_code.at(snapshot.pc);
         thread.base = caller_base;
-        if let Some(generator) = snapshot.generators.first()
+        if let Some(generator) = stepped {
+            thread.pc = caller_code.at(generator.resume);
+        } else if let Some(generator) = snapshot.generators.first()
             && !pushed
         {
             // The exit leaves inside inlined generator bodies: the interpreter re-executes the
@@ -307,6 +321,42 @@ pub unsafe fn restore(
         }
     }
     made
+}
+
+/// Undoes the entry of the asyncio task step whose coroutine `generator` the frame at `base`
+/// (running `code`) consumes with its `CALL_EX` at `generator.resume` (ADR 0121): the task
+/// leaves and the context exits back to the previous one, which the call's saved register
+/// holds ([`vm::generator::task_saved_slot`]). Nothing for any other consumer.
+///
+/// # Safety
+/// `th` is the running thread; `base` is a restored frame running `code`, its slots written.
+unsafe fn abandon_task_step(
+    th: *mut Thread,
+    code: Gc<Code>,
+    base: *mut Value,
+    generator: &GenRecord,
+) {
+    if generator.flags & vm::generator::INFO_TASK_RESUMER == 0 {
+        return;
+    }
+    let canon = code.canon();
+    let at = generator.resume as usize;
+    let window = match canon.get(at).and_then(|word| word.op()) {
+        Some(Op::WIDE) => canon
+            .get(at + 1)
+            .map(|second| Wide::new(canon[at], *second).b()),
+        Some(_) => Some(canon[at].b()),
+        None => None,
+    };
+    // SAFETY: caller contract; nothing else borrows the interpreter state here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let (Some(window), Some(hooks)) = (window, vm.task_step_hooks()) else {
+        return;
+    };
+    let slot = vm::generator::task_saved_slot(window, usize::from(generator.ret_dst));
+    // SAFETY: caller contract: the slot is one of the frame's restored registers.
+    let previous = unsafe { base.add(slot).read() };
+    (hooks.abandon)(vm, previous);
 }
 
 /// Writes the inlined generator frame `generator` of an exit back into its object.
@@ -374,6 +424,27 @@ unsafe fn restore_generator(
     vm.rt.barrier_object(core.header_ptr());
     core.suspend_at(generator.suspend, generator.image_top as usize);
     true
+}
+
+/// The address of image slot `slot` of the generator `generator` records, its object read
+/// from `saved`; `None` for no generator or a slot outside its image (corrupt records only).
+///
+/// # Safety
+/// `saved` is an exit's saved state with its spill area live.
+unsafe fn image_slot(saved: &ExitState, generator: &GenRecord, slot: usize) -> Option<*mut Value> {
+    // SAFETY: caller contract.
+    let raw = unsafe { saved.raw(generator.object.loc) };
+    let core = AnyGen::downcast(box_value(raw, generator.object.ty))?;
+    // SAFETY: the image of `nslots` values follows the core inline
+    // (`GenCore::IMAGE_OFFSET`); `slot` is inside it.
+    (slot < core.nslots()).then(|| unsafe {
+        core.header_ptr()
+            .as_ptr()
+            .cast::<u8>()
+            .add(GenCore::IMAGE_OFFSET)
+            .cast::<Value>()
+            .add(slot)
+    })
 }
 
 /// Pushes the generators of a running exit (ADR 0117) above the loop frame at `base` (running
@@ -504,10 +575,24 @@ unsafe fn delayed_store(
                 let offset = crate::ir::field::inline_value_offset(index) as usize;
                 at.add(offset).cast::<u64>().write_unaligned(bits);
             }
-            SunkTarget::Item(_) => {
-                let _ =
-                    Rt::from_thread(th).raise(Exc::SystemError, "x2: delayed store to an item");
-                return false;
+            // Generator image slot `k` (jit-ir.md §11.4): the image follows the core inline.
+            // The slot lies below the image top (at most the generator's slot count), so the
+            // collector traces the value.
+            SunkTarget::Item(slot) => {
+                let top = at
+                    .add(crate::ir::Field::GenImageTop.offset() as usize)
+                    .cast::<u32>()
+                    .read_unaligned();
+                let Some(slot) = usize::try_from(slot)
+                    .ok()
+                    .filter(|slot| *slot < top as usize)
+                else {
+                    let _ = Rt::from_thread(th)
+                        .raise(Exc::SystemError, "x2: delayed store to a bad image slot");
+                    return false;
+                };
+                let offset = crate::ir::Field::GenImage.offset() as usize + slot * 8;
+                at.add(offset).cast::<u64>().write_unaligned(bits);
             }
         }
         if store.needs_barrier()
@@ -538,10 +623,11 @@ unsafe fn publish_loop_frame(
     snapshot: &ExitSnapshot,
 ) {
     let pc = match (snapshot.generators.first(), snapshot.frames.first()) {
-        (Some(generator), _) => generator.resume,
+        // Generator bodies over the loop frame (a running exit's frames are above them).
+        (Some(generator), frame) if frame.is_none() || snapshot.running() => generator.resume,
         // Inside the call instruction (its X word), as `Asm::publish_pc`.
-        (None, Some(frame)) => frame.ret_pc.saturating_sub(1),
-        (None, None) => snapshot.pc,
+        (_, Some(frame)) => frame.ret_pc.saturating_sub(1),
+        (_, None) => snapshot.pc,
     };
     // SAFETY: caller contract.
     unsafe {
@@ -606,6 +692,24 @@ unsafe fn materialise(
                     return false;
                 };
                 result
+            }
+            SunkKind::Function { code, spec, args } => {
+                // The arguments are values (the sink pass keeps call arguments real), rooted
+                // by the saved state and the conservative scan across the allocation.
+                let [parent, w0, w1] = args.map(|arg| {
+                    // SAFETY: caller contract; only value locations, never other sunk objects.
+                    box_value(unsafe { state.raw(arg.loc) }, arg.ty)
+                });
+                // SAFETY: the running thread with the loop frame published (restore order);
+                // `code` is the trace's code constant and `parent` the frame's function, as
+                // `MAKE_FUNCTION` recorded them.
+                let bits = unsafe {
+                    crate::helpers::make_function_at_exit(th, code, spec, parent, w0, w1)
+                };
+                if bits == Value::ERR.to_bits() {
+                    return false;
+                }
+                Ok(Value::from_bits(bits))
             }
             SunkKind::String(template) => match Gc::<objects::string::Str>::exact(template) {
                 Some(text) => objects::string::fresh_copy(rt, text),
@@ -795,12 +899,15 @@ pub unsafe extern "C" fn x2_jit_exit(
 }
 
 /// The flag a side trace's head sets in the exit number it passes `x2_jit_unsink_handler`
-/// when its value-stack room or frame check failed (`asm::Input::room_check`): the handler
+/// when its value-stack room or frame check failed.
+///
+/// The check is `asm::Input::room_check`; the handler
 /// takes that parent exit at once ([`x2_jit_unsink`]).
 pub const HEAD_ROOM: u32 = 1 << 31;
 
-/// The Rust half of `x2_jit_unsink_handler` (docs/contracts/jit.md §10.4): a side trace's
-/// head materialises the sunk objects of its parent exit `exitno` of trace `trace` from the
+/// The Rust half of `x2_jit_unsink_handler` (docs/contracts/jit.md §10.4).
+///
+/// A side trace's head materialises the sunk objects of its parent exit `exitno` of trace `trace` from the
 /// parent's registers in `state` (jit-ir.md §5.6 steps 1-3) and boxes its wide ints (an
 /// immediate, or a big int beyond the immediate range, jit-ir.md §2.1), and stores each into
 /// its slot relative to the BASE in `state`; the head stores the other values after this
@@ -840,14 +947,27 @@ pub unsafe extern "C" fn x2_jit_unsink(
     let sunk = snapshot.sunk.len();
     // SAFETY: caller contract: the parent's spill area is live.
     let raw_of = |entry: &RestoreEntry| unsafe { saved.raw(entry.loc) } as i64;
-    // The wide ints beyond the immediate range get a big int each, after the sunk objects.
-    let big = snapshot
-        .entries
-        .iter()
-        .filter(|entry| entry.ty == BoxType::Wide && Value::int(raw_of(entry)).is_none())
+    // The wide ints: the exit's slots first, then its generators' image slots (a seeded side
+    // trace's head, §11 step C, writes neither).
+    let wides = || {
+        snapshot
+            .entries
+            .iter()
+            .map(|entry| (None, entry))
+            .chain(snapshot.generators.iter().flat_map(|generator| {
+                generator
+                    .slots
+                    .iter()
+                    .map(move |entry| (Some(generator), entry))
+            }))
+            .filter(|(_, entry)| entry.ty == BoxType::Wide)
+    };
+    // The ones beyond the immediate range get a big int each, after the sunk objects.
+    let big = wides()
+        .filter(|(_, entry)| Value::int(raw_of(entry)).is_none())
         .count();
     let base = saved.base();
-    let made = if sunk + big == 0 {
+    let mut made = if sunk + big == 0 {
         true
     } else {
         // Most exits sink a few objects: those are rooted in a local array, not a heap
@@ -880,9 +1000,9 @@ pub unsafe extern "C" fn x2_jit_unsink(
             // SAFETY: caller contract; nothing else borrows the interpreter state here.
             let vm = unsafe { VmThread::from_thread(th) };
             let mut next = sunk;
-            for entry in &snapshot.entries {
+            for (_, entry) in wides() {
                 let raw = raw_of(entry);
-                if entry.ty != BoxType::Wide || Value::int(raw).is_some() {
+                if Value::int(raw).is_some() {
                     continue;
                 }
                 let Ok(value) = objects::int::from_i64(&mut vm.rt, raw) else {
@@ -913,6 +1033,34 @@ pub unsafe extern "C" fn x2_jit_unsink(
                 // entry, so the slot lies inside the value stack.
                 unsafe { base.add(entry.slot as usize).write(value) };
             }
+            // The big ints of generator image slots, in the same order (above the image top
+            // they may be: the head raises it next, and nothing allocates before).
+            for (generator, entry) in wides().filter_map(|(generator, entry)| {
+                generator
+                    .filter(|_| Value::int(raw_of(entry)).is_none())
+                    .map(|generator| (generator, entry))
+            }) {
+                next += 1;
+                // SAFETY: as above.
+                let value = unsafe { objects_at.add(next - 1).read() };
+                // SAFETY: caller contract: the parent's state is live.
+                let Some(at) = (unsafe { image_slot(saved, generator, entry.slot as usize) })
+                else {
+                    made = false;
+                    break;
+                };
+                // SAFETY: a slot of the generator's image.
+                unsafe { at.write(value) };
+            }
+            // The delayed stores that name a materialised object (the head makes the others
+            // after this returns), with their barriers.
+            for store in snapshot.stores.iter().filter(|store| store.names_sunk()) {
+                // SAFETY: caller contract; `objects_at` holds the materialised objects first.
+                if !unsafe { delayed_store(th, saved, store, objects_at, sunk) } {
+                    made = false;
+                    break;
+                }
+            }
         }
         // SAFETY: linked above.
         unsafe { (*th).unlink_roots(&raw mut roots) };
@@ -920,15 +1068,26 @@ pub unsafe extern "C" fn x2_jit_unsink(
     };
     if made {
         // The wide ints in the immediate range (the head stores no wide entry).
-        for entry in &snapshot.entries {
-            if entry.ty == BoxType::Wide
-                && let Some(value) = Value::int(raw_of(entry))
-            {
+        for (generator, entry) in wides() {
+            let Some(value) = Value::int(raw_of(entry)) else {
+                continue;
+            };
+            let at = match generator {
                 // SAFETY: as above.
-                unsafe { base.add(entry.slot as usize).write(value) };
-            }
+                None => Some(unsafe { base.add(entry.slot as usize) }),
+                // SAFETY: caller contract: the parent's state is live.
+                Some(generator) => unsafe { image_slot(saved, generator, entry.slot as usize) },
+            };
+            let Some(at) = at else {
+                made = false;
+                break;
+            };
+            // SAFETY: a slot of the frame or of the generator's image.
+            unsafe { at.write(value) };
         }
-        return 0;
+        if made {
+            return 0;
+        }
     }
     drop(parent);
     // SAFETY: caller contract; nothing else borrows the interpreter state here.

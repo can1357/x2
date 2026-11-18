@@ -3,8 +3,9 @@
 //! input spelling is not what a disassembler prints, `llvm-mc --output-asm-variant=1`'s) and the
 //! absolute target of every branch and RIP-relative operand.
 
+mod support;
+
 use std::fs;
-use std::path::Path;
 
 use jit::disasm::{Decoded, x64::decode};
 
@@ -74,7 +75,7 @@ fn hex(text: &str) -> Vec<u8> {
 
 #[test]
 fn every_golden_encoding_decodes_back() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/x64");
+    let dir = support::goldens("x64");
     let mut files: Vec<_> = fs::read_dir(&dir)
         .expect("goldens")
         .map(|e| e.expect("entry").path())

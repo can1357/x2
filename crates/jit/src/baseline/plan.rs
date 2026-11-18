@@ -15,6 +15,7 @@ use objects::tuple::Tuple;
 use vm::VmThread;
 use vm::code::{CallCache, PolyEntry};
 use vm::function::Function;
+use vm::generator::{GenCore, GenState};
 use vm::jit_api::EntrySlot;
 
 use super::{Input, Shared, instruction_len};
@@ -31,7 +32,8 @@ pub(super) const INT_HI: u64 = match Value::int(0) {
 };
 /// `bits >> 47` of the tagged space's base (tag 0).
 pub(super) const TAG_BASE: u64 = Value::NAN_BASE >> 47;
-/// `bits >> 47` at or above which a value is a heap pointer.
+/// `bits >> 47` at or above which a value is a heap pointer, and that of a heap object
+/// without a dedicated kind (`Kind::Obj`: instances, classes).
 pub(super) const HEAP_HI: u64 = Value::HEAP_MIN >> 47;
 /// `bits >> 47` of an exact Python function.
 pub(super) const FUNC_HI: u64 = TAG_BASE + Kind::Func as u64;
@@ -72,6 +74,8 @@ pub(super) const SHARED_EXITS: i64 = offset_of!(Shared, exits) as i64;
 pub(super) const FUNC_KBASE: i64 = Function::KBASE_OFFSET as i64;
 pub(super) const FUNC_ENTRY: i64 = Function::ENTRY_OFFSET as i64;
 pub(super) const FUNC_ARITY: i64 = Function::FAST_ARITY_OFFSET as i64;
+pub(super) const FUNC_CODE: i64 = Function::CODE_OFFSET as i64;
+pub(super) const CODE_FRAMESIZE: i64 = vm::code::Code::FRAMESIZE_OFFSET as i64;
 pub(super) const FUNC_GLOBALS: i64 = Function::GLOBALS_OFFSET as i64;
 pub(super) const FUNC_BUILTINS: i64 = Function::BUILTINS_OFFSET as i64;
 pub(super) const FUNC_CLOSURE: i64 = crate::ir::Field::FuncClosure.offset() as i64;
@@ -83,7 +87,8 @@ pub(super) const STR_DATA: i64 = Str::DATA_OFFSET as i64;
 /// The runtime's shared one-character strings (`Singletons::latin1_chars`), relative to TH
 /// (the runtime's first field is its thread).
 pub(super) const TH_LATIN1: i64 = (offset_of!(objects::Rt, consts)
-    + offset_of!(objects::runtime::Singletons, latin1_chars)) as i64;
+    + offset_of!(objects::runtime::Singletons, latin1_chars))
+    as i64;
 pub(super) const TH_LIMIT: i64 = offset_of!(Thread, recursion_limit) as i64;
 pub(super) const HDR_TY: i64 = GcHeader::TY_OFFSET as i64;
 pub(super) const HDR_GC: i64 = GcHeader::GC_OFFSET as i64;
@@ -93,6 +98,14 @@ pub(super) const HDR_KIND: i64 = GcHeader::KIND_OFFSET as i64;
 pub(super) const INLINE_VALUES: i64 = GcHeader::SIZE as i64;
 pub(super) const TYPE_VERSION: i64 = offset_of!(Type, version) as i64;
 pub(super) const DICT_KEYS_VERSION: i64 = offset_of!(Dict, keys_version) as i64;
+pub(super) const DICT_SLOTS: i64 = Dict::SLOTS_OFFSET as i64;
+pub(super) const DICT_INDICES: i64 = Dict::INDICES_OFFSET as i64;
+pub(super) const DICT_ENTRIES: i64 = Dict::ENTRIES_OFFSET as i64;
+pub(super) const DICT_MODE: i64 = Dict::MODE_OFFSET as i64;
+/// The largest slot count whose index table has one-byte entries (`dict::index::width`).
+pub(super) const DICT_BYTE_SLOTS: u64 = 256;
+/// The one-byte index table's `DUMMY` (254) and `EMPTY` (255) entries start here.
+pub(super) const DICT_BYTE_SENTINEL: u32 = 254;
 pub(super) const SEQ_SOURCE: i64 = SeqIter::SEQUENCE_OFFSET as i64;
 pub(super) const SEQ_INDEX: i64 = SeqIter::INDEX_OFFSET as i64;
 pub(super) const LIST_LEN: i64 = List::LEN_OFFSET as i64;
@@ -113,12 +126,43 @@ pub(super) const INFO: i64 = abi::INFO_SLOT as i64 * 8;
 pub(super) const K_BASELINE: i64 = vm::code::KBASE_BASELINE_SLOT as i64 * 8;
 pub(super) const K_HOT: i64 = -7 * 8;
 pub(super) const K_ENTRY_COUNTER: i64 = -8 * 8 + 4;
+/// `KBASE` offset of the loop-slot mask of the hot counters (`KBlockHeader::hot_mask`).
+pub(super) const K_HOT_MASK: i64 = -8 * 8;
+/// [`GenCore`] field offsets.
+pub(super) const GEN_STATE: i64 = GenCore::STATE_OFFSET as i64;
+pub(super) const GEN_FLAGS: i64 = GenCore::FLAGS_OFFSET as i64;
+pub(super) const GEN_PC: i64 = GenCore::PC_OFFSET as i64;
+pub(super) const GEN_YIELD_PC: i64 = GenCore::YIELD_PC_OFFSET as i64;
+pub(super) const GEN_SEND_SLOT: i64 = GenCore::SEND_SLOT_OFFSET as i64;
+pub(super) const GEN_NSLOTS: i64 = GenCore::NSLOTS_OFFSET as i64;
+pub(super) const GEN_IMAGE_TOP: i64 = GenCore::IMAGE_TOP_OFFSET as i64;
+pub(super) const GEN_FUNC: i64 = GenCore::FUNC_OFFSET as i64;
+pub(super) const GEN_FRAME: i64 = GenCore::FRAME_OFFSET as i64;
+pub(super) const GEN_IMAGE: i64 = GenCore::IMAGE_OFFSET as i64;
+pub(super) const GEN_EXC: i64 = GenCore::EXC_OFFSET as i64;
+/// `ExcEntry::previous`.
+pub(super) const EXC_PREVIOUS: i64 = vm::state::ExcEntry::PREVIOUS_OFFSET as i64;
+/// `ExcEntry::value`.
+pub(super) const EXC_VALUE: i64 = vm::state::ExcEntry::VALUE_OFFSET as i64;
+/// `ExcEntry::owner`.
+pub(super) const EXC_OWNER: i64 = vm::state::ExcEntry::OWNER_OFFSET as i64;
+/// The handled-exception stack's top, relative to TH (the thread is the `VmThread`'s start).
+pub(super) const TH_EXC_TOP: i64 = VmThread::EXC_TOP_OFFSET as i64;
+/// `GenState` bytes.
+pub(super) const GEN_SUSPENDED: u8 = GenState::Suspended as u8;
+pub(super) const GEN_RUNNING: u8 = GenState::Running as u8;
+pub(super) const GEN_FINISHED: u8 = GenState::Finished as u8;
+/// The `FrameRet` kind bits of a `GEN` frame's return word.
+pub(super) const RET_GEN: i32 = abi::FrameKind::Gen as i32;
+/// The `GcHeader` gc-byte bit of an object whose stores need the write barrier (`WATCH`).
+pub(super) const GC_WATCH: i32 = 1;
+
 /// The `FrameInfo` bit of a frame with a frame object (flags bit 15, word bit 31).
 pub(super) const INFO_FRAME_OBJECT_BIT: u32 = 16 + 15;
 
 /// The runs of consecutive generic instructions (design §17 "Generic runs"), indexed by
 /// instruction word (one entry past the end).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Runs {
     /// The word after the run a generic instruction belongs to (0: not generic).
     pub(super) stop: Vec<usize>,
@@ -208,7 +252,7 @@ pub(super) enum Hit {
 impl Hit {
     /// The hit of a polymorphic entry, or `None` for a plan this backend leaves to the
     /// generic step (fields, materialised dicts, shadow checks).
-    pub(super) fn of_entry(entry: &PolyEntry) -> Option<Self> {
+    pub(super) const fn of_entry(entry: &PolyEntry) -> Option<Self> {
         if !versioned(entry.type_version) {
             return None;
         }
@@ -340,22 +384,70 @@ pub(super) enum Operand {
     K(usize),
 }
 
+/// [`vm::code::IterCache::fusion`]: the item register is dead after the loop body's `UNPACK`.
+const FUSION_DEAD: u8 = 1;
 
-/// Whether the `CALL_PY_EXACT`/`CALL_METHOD_PY_EXACT` site at word `pc` caches a function
-/// without a fast frame push (a generator or coroutine function, defaults to fill): the
-/// call templates would take their slow path on every call, so the site stays generic.
-pub(super) fn frameless_py_site(input: &Input<'_>, pc: usize) -> bool {
-    let Some(word) = input.canon.get(pc + 1) else {
-        return false;
-    };
-    let Some(site) = input.code.call_sites().get(word.bits() as usize) else {
-        return false;
-    };
-    let cached = site.cached;
-    if cached.to_bits() >> 47 != FUNC_HI {
-        return false;
+/// The `UNPACK` targets (first, count) the `ITER_NEXT_NATIVE` at `pc` writes its rows into,
+/// as the interpreter fuses them: a narrow instruction (`len` 2) whose loop `target` is a
+/// narrow `UNPACK` of its item register into at most [`super::FUSED_ROW`] targets, its
+/// iterator site's verdict "item dead". A verdict still unknown (the site never ran a row)
+/// or "live" fuses nothing: the item and the `UNPACK` run as written.
+pub(super) fn fused_row(
+    input: &Input<'_>,
+    pc: usize,
+    len: usize,
+    target: usize,
+) -> Option<(usize, usize)> {
+    let ins = input.canon[pc];
+    let unpack = *input.canon.get(target)?;
+    let dead = input
+        .code
+        .iter_sites()
+        .get(ins.c())
+        .is_some_and(|site| site.fusion == FUSION_DEAD);
+    (len == 2
+        && dead
+        && unpack.op() == Some(Op::UNPACK)
+        && unpack.b() == ins.a()
+        && unpack.c() <= super::FUSED_ROW
+        && target + 1 < input.canon.len())
+    .then(|| (unpack.a(), unpack.c()))
+}
+
+/// How a `YIELD` template suspends its generator (`generator::suspend`'s fast variant).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct YieldPlan {
+    /// The image slots live at the `YIELD` (copied, and the image's new top).
+    pub(super) live: usize,
+    /// Where the next resume continues: the next instruction, or the `SEND` two words before
+    /// a delegated `YIELD`.
+    pub(super) resume: usize,
+    /// A handler covers the `YIELD`: the object must already be registered for
+    /// finalization (else the generic step registers it).
+    pub(super) handler: bool,
+}
+
+/// The template plan of the narrow `YIELD` at `pc` (`len` 1) of a generator's code: at most
+/// [`vm::generator::LEAF_SLOTS`] live slots, as the fast variant; `None` otherwise
+/// (coroutines and async generators take the generic step).
+pub(super) fn yield_plan(input: &Input<'_>, pc: usize, len: usize) -> Option<YieldPlan> {
+    let code = input.code;
+    if len != 1 || !code.has_flags(compiler::CodeFlags::GENERATOR) {
+        return None;
     }
-    // SAFETY: an exact function value (its tag checked), kept alive by the site's plan.
-    let function = unsafe { vm::function::frame_function(cached) };
-    function.fast_arity() == vm::function::NO_FAST_ARITY
+    let at = u32::try_from(pc).ok()?;
+    let live = code.live_top(at).min(code.framesize());
+    if live > vm::generator::LEAF_SLOTS {
+        return None;
+    }
+    let resume = if input.canon[pc].c() == compiler::opflags::YIELD_DELEGATED as usize {
+        pc.checked_sub(2)?
+    } else {
+        pc + 1
+    };
+    Some(YieldPlan {
+        live,
+        resume,
+        handler: code.handler_at(at).is_some(),
+    })
 }

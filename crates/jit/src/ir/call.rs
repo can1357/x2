@@ -36,6 +36,13 @@ impl Effects {
     pub const STORE: Self = Self(0x08);
     /// Reads memory the trace can write.
     pub const LOAD: Self = Self(0x10);
+    /// With [`Self::STORE`]: every write stays inside dicts (their `dict.*` fields, index and
+    /// entry buffers, a fresh table), so loads of other memory survive the call.
+    pub const STORE_DICT: Self = Self(0x20);
+    /// With [`Self::LOAD`] alone: the helper reads only set memory (`set.*` fields and the
+    /// set's table) and immutable memory (object types, the contents of ints, floats and
+    /// strs), so a pending store elsewhere is invisible to it.
+    pub const LOAD_SET: Self = Self(0x40);
 
     /// True when every bit of `other` is set.
     pub const fn contains(self, other: Self) -> bool {
@@ -58,6 +65,11 @@ impl Effects {
         } else {
             IrOp::CALLN
         }
+    }
+
+    /// True for a helper that only reads set and immutable memory ([`Self::LOAD_SET`]).
+    pub const fn reads_only_sets(self) -> bool {
+        self.0 == Self::LOAD.0 | Self::LOAD_SET.0
     }
 
     /// True when the call publishes `th.pc`/`th.base` first (it may allocate or raise).

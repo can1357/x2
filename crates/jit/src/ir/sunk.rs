@@ -7,11 +7,21 @@ use crate::ir::{Field, IrBuf, IrIns, IrOp, IrRef, IrType, RID_SINK, SnapEntry};
 pub const fn is_alloc(op: IrOp) -> bool {
     matches!(
         op,
-        IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWITER | IrOp::NEWSTR | IrOp::VSTR
+        IrOp::NEWTUPLE
+            | IrOp::NEWLIST
+            | IrOp::NEWOBJ
+            | IrOp::NEWITER
+            | IrOp::NEWSTR
+            | IrOp::VSTR
+            | IrOp::NEWFUNC
     )
 }
 
-/// A string recipe's rooted plan constant followed by the four arguments to `str_plan`.
+/// The five arguments of a `CARG` chain whose base is a constant object.
+///
+/// They are a string recipe's
+/// rooted plan and the four arguments to `str_plan` (`VSTR`), or a function's code constant and
+/// the four other arguments to `make_function` (`NEWFUNC`).
 pub fn format_args(buf: &IrBuf, mut chain: IrRef) -> Option<[IrRef; 5]> {
     let mut args = [IrRef::NONE_OPERAND; 5];
     for arg in args[1..].iter_mut().rev() {
@@ -53,12 +63,13 @@ pub struct SunkStore {
 pub struct SunkObject {
     /// The allocation instruction.
     pub alloc: IrRef,
-    /// `NEWTUPLE`, `NEWLIST`, `NEWOBJ`, `NEWITER` or `NEWSTR`.
+    /// `NEWTUPLE`, `NEWLIST`, `NEWOBJ`, `NEWITER`, `NEWSTR`, `VSTR` or `NEWFUNC`.
     pub op: IrOp,
     /// The allocation's IR type (`tuple`, `list`, `obj`).
     pub ty: IrType,
     /// `NEWOBJ`: the type constant (`KOBJ`); `NEWITER`: the sequence (which may itself be a
-    /// sunk allocation); `NEWSTR`: its constant contents; otherwise ref 0.
+    /// sunk allocation); `NEWSTR`: its constant contents; `NEWFUNC`: its argument chain (the
+    /// code constant, spec, parent and window, [`format_args`]); otherwise ref 0.
     pub class: IrRef,
     /// Items (`NEWTUPLE`, `NEWLIST`), inline slots (`NEWOBJ`) or the iterator kind
     /// (`NEWITER`: 0 list, 1 tuple).
@@ -132,6 +143,7 @@ pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject
     let (class, count) = match op {
         IrOp::NEWOBJ | IrOp::NEWITER | IrOp::NEWSTR => (ins.ref1(), ins.op2),
         IrOp::VSTR => (IrRef::NONE_OPERAND, 0),
+        IrOp::NEWFUNC => (ins.ref1(), 0),
         _ => (IrRef::NONE_OPERAND, ins.op1),
     };
     let mut stores = Vec::new();
@@ -160,7 +172,9 @@ pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject
     })
 }
 
-/// Whether an exit through a snapshot with map `entries` allocates while restoring: a sunk
+/// Whether an exit through a snapshot with map `entries` allocates while restoring.
+///
+/// That takes a sunk
 /// object to materialise or a wide int (`i64`) slot entry to box (frame and generator data
 /// words and deferred stores skipped).
 pub fn exit_allocates(buf: &IrBuf, entries: &[SnapEntry]) -> bool {
@@ -170,13 +184,32 @@ pub fn exit_allocates(buf: &IrBuf, entries: &[SnapEntry]) -> bool {
             index += 2;
             continue;
         }
-        // A deferred store writes its value raw or as stored (never boxed wide: §5.10).
-        if !entry.is_store() && (entry.is_sink() || buf.ty(entry.value()).base() == IrType::I64) {
+        // A deferred store writes its value raw or as stored (never boxed wide: §5.10); one of
+        // a sunk value (a generator image store, §11.4) materialises it.
+        if entry.is_sink() || (!entry.is_store() && buf.ty(entry.value()).base() == IrType::I64) {
             return true;
         }
         index += 1;
     }
     false
+}
+
+/// The generator and slot of an image store (`ASTORE` through `AREF (FREF g gen.image) KI64
+/// k`), if `store` is one.
+pub fn image_slot(buf: &IrBuf, store: IrIns) -> Option<(IrRef, u16)> {
+    if store.op() != IrOp::ASTORE {
+        return None;
+    }
+    let address = buf.ins(store.ref1());
+    if address.op() != IrOp::AREF || buf.op(address.ref2()) != IrOp::KI64 {
+        return None;
+    }
+    let image = buf.ins(address.ref1());
+    if image.op() != IrOp::FREF || image.op2 != Field::GenImage as u16 {
+        return None;
+    }
+    let slot = u16::try_from(buf.payload(address.ref2())).ok()?;
+    Some((image.ref1(), slot))
 }
 
 /// True when `r` is an allocation the sink pass removed (`r = RID_SINK`).
@@ -188,7 +221,9 @@ pub fn is_sunk(buf: &IrBuf, r: IrRef) -> bool {
             .is_some_and(|ins| is_alloc(ins.op()) && ins.r() == RID_SINK)
 }
 
-/// The objects an exit through snapshot `snapno` materialises, once each: those of its `SINK`
+/// The objects an exit through snapshot `snapno` materialises, once each.
+///
+/// Those are the ones of its `SINK`
 /// entries in map order, then the sunk allocations reachable from them through stored values
 /// (and a `NEWITER`'s sequence), breadth first. Every object is allocated before any store is
 /// replayed, so stores may refer to any of them, cycles included (jit-ir.md §5.6).

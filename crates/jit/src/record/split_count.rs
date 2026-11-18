@@ -22,7 +22,8 @@ pub(super) struct Candidate {
     upper: bool,
     /// The exact straight-line consumer in the same recording, with no interpreter steps.
     at: u32,
-    step: u32,
+    /// The recorder's instruction count at the consumer.
+    count: u32,
     callgs: u32,
 }
 
@@ -106,7 +107,7 @@ pub(super) fn producer(
     if rec
         .split_count
         .as_ref()
-        .is_some_and(|p| p.at == len.pc && p.step == step && p.callgs == rec.callgs)
+        .is_some_and(|p| p.at == len.pc && p.count == step && p.callgs == rec.callgs)
     {
         // The `split` inside the already eligible `upper().split()` group.
         return Ok(());
@@ -132,7 +133,7 @@ pub(super) fn producer(
         text,
         upper,
         at: len.pc,
-        step,
+        count: step,
         callgs: rec.callgs,
     });
     Ok(())
@@ -150,7 +151,7 @@ pub(super) fn consume(
     };
     if !rec.frames.is_empty()
         || insn.pc != plan.at
-        || rec.count != plan.step
+        || rec.count != plan.count
         || rec.callgs != plan.callgs
         || !builtin_len(callee)
         || !rec.value(insn.b).is_kind(Kind::List)

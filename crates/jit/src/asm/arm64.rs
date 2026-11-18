@@ -466,9 +466,12 @@ impl Backend for Arm64<'_> {
                 cx.asm_call(r, |cx| publish(cx, r))
             }
             IrOp::CALLG => step(cx, ins),
-            IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWITER | IrOp::NEWSTR => {
-                alloc(cx, r, ins)
-            }
+            IrOp::NEWTUPLE
+            | IrOp::NEWLIST
+            | IrOp::NEWOBJ
+            | IrOp::NEWITER
+            | IrOp::NEWSTR
+            | IrOp::NEWFUNC => alloc(cx, r, ins),
             other => Err(AsmError::Unsupported(other)),
         }
     }
@@ -569,8 +572,9 @@ impl Backend for Arm64<'_> {
             let th_base = Addr::Scaled(TH, i64::from(Field::ThBase.offset()));
             cx.be.emit(enc::ldst(IntMem::LdrX, BASE, th_base))?;
         }
+        let exit = cx.be.stub_addr(snapno);
         for (slot, value) in cx.snapshot_stores(snapno)? {
-            store_slot(cx, slot, value)?;
+            store_link_slot(cx, slot, value, exit)?;
         }
         Ok(())
     }
@@ -651,7 +655,13 @@ impl Backend for Arm64<'_> {
         for entry in &parent.entries {
             parent_store(cx, entry)?;
         }
-        for store in parent.stores.iter().rev() {
+        // (A store naming a sunk object is made by `x2_jit_unsink`, with its barrier.)
+        for store in parent
+            .stores
+            .iter()
+            .rev()
+            .filter(|store| !store.names_sunk())
+        {
             fast_store(&mut cx.be.e, store)?;
         }
         // (`unsinks`: sunk objects or wide ints, which `x2_jit_unsink` boxes.)
@@ -1746,48 +1756,98 @@ fn dict_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError>
     // Advance: perturb >>= 5; slot = (slot * 5 + perturb + 1) & mask.
     cx.be.emit(enc::b(0))?;
     let back = cx.be.e.pos();
-    cx.be.emit(enc::logical_reg(Logic::And, Width::X, slot, slot, mask, Shift::Lsl, 0))?;
-    cx.be.emit(enc::add_imm_any(AddSub::Add, Width::X, slot, slot, 1))?;
+    cx.be.emit(enc::logical_reg(
+        Logic::And,
+        Width::X,
+        slot,
+        slot,
+        mask,
+        Shift::Lsl,
+        0,
+    ))?;
+    cx.be
+        .emit(enc::add_imm_any(AddSub::Add, Width::X, slot, slot, 1))?;
     cx.be.emit(enc::add_shifted(
-        AddSub::Add, Width::X, slot, slot, perturb, Shift::Lsl, 0,
+        AddSub::Add,
+        Width::X,
+        slot,
+        slot,
+        perturb,
+        Shift::Lsl,
+        0,
     ))?;
     cx.be.emit(enc::add_shifted(
-        AddSub::Add, Width::X, slot, slot, slot, Shift::Lsl, 2,
+        AddSub::Add,
+        Width::X,
+        slot,
+        slot,
+        slot,
+        Shift::Lsl,
+        2,
     ))?;
-    cx.be.emit(enc::shift_imm(Shift::Lsr, Width::X, perturb, perturb, 5))?;
+    cx.be
+        .emit(enc::shift_imm(Shift::Lsr, Width::X, perturb, perturb, 5))?;
     let advance = cx.be.e.addr();
 
     cx.be.e.b_cond(Cond::Eq, exit).map_err(asm_error)?;
     cx.be.emit(enc::cmp(Width::X, TMP, hash, Shift::Lsl, 0))?;
     if layout.general {
-        cx.be.emit(enc::ldst(IntMem::LdrX, TMP, Addr::Scaled(TMP2, 0)))?;
+        cx.be
+            .emit(enc::ldst(IntMem::LdrX, TMP, Addr::Scaled(TMP2, 0)))?;
     } else {
         let off = i64::from(Field::StrHash.offset());
-        cx.be.emit(enc::ldst(IntMem::LdrX, TMP, Addr::Scaled(TMP, off)))?;
-        cx.be.emit(enc::logical_imm(Logic::And, Width::X, TMP, TMP, PAYLOAD_MASK))?;
+        cx.be
+            .emit(enc::ldst(IntMem::LdrX, TMP, Addr::Scaled(TMP, off)))?;
+        cx.be.emit(enc::logical_imm(
+            Logic::And,
+            Width::X,
+            TMP,
+            TMP,
+            PAYLOAD_MASK,
+        ))?;
     }
     cx.be.e.b_cond(Cond::Eq, found).map_err(asm_error)?;
     cx.be.emit(enc::cmp(Width::X, TMP, key, Shift::Lsl, 0))?;
     let key_offset = if layout.general { 8 } else { 0 };
-    cx.be.emit(enc::ldst(IntMem::LdrX, TMP, Addr::Scaled(TMP2, key_offset)))?;
+    cx.be
+        .emit(enc::ldst(IntMem::LdrX, TMP, Addr::Scaled(TMP2, key_offset)))?;
     if layout.general {
         // General entry = (index * 3) Value words.
         cx.be.emit(enc::add_shifted(
-            AddSub::Add, Width::X, TMP2, entries, TMP2, Shift::Lsl, 3,
+            AddSub::Add,
+            Width::X,
+            TMP2,
+            entries,
+            TMP2,
+            Shift::Lsl,
+            3,
         ))?;
         cx.be.emit(enc::add_shifted(
-            AddSub::Add, Width::X, TMP2, dst, dst, Shift::Lsl, 1,
+            AddSub::Add,
+            Width::X,
+            TMP2,
+            dst,
+            dst,
+            Shift::Lsl,
+            1,
         ))?;
     } else {
         cx.be.emit(enc::add_shifted(
-            AddSub::Add, Width::X, TMP2, entries, dst, Shift::Lsl, 4,
+            AddSub::Add,
+            Width::X,
+            TMP2,
+            entries,
+            dst,
+            Shift::Lsl,
+            4,
         ))?;
     }
 
     cx.be.e.b_cond(Cond::Eq, advance).map_err(asm_error)?;
     cx.be.e.b_cond(Cond::Hi, exit).map_err(asm_error)?;
     if layout.width_log == 0 {
-        cx.be.emit(enc::cmp_imm(Width::W, dst, layout.dummy(), false))?;
+        cx.be
+            .emit(enc::cmp_imm(Width::W, dst, layout.dummy(), false))?;
     } else {
         cx.be.emit(enc::cmp(Width::W, dst, TMP, Shift::Lsl, 0))?;
         cx.be.imm(TMP, u64::from(layout.dummy()))?;
@@ -1801,7 +1861,15 @@ fn dict_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError>
     cx.be.patch(back, enc::b(offset).map_err(asm_error)?);
 
     cx.be.emit(enc::mov(Width::X, perturb, hash))?;
-    cx.be.emit(enc::logical_reg(Logic::And, Width::X, slot, hash, mask, Shift::Lsl, 0))
+    cx.be.emit(enc::logical_reg(
+        Logic::And,
+        Width::X,
+        slot,
+        hash,
+        mask,
+        Shift::Lsl,
+        0,
+    ))
 }
 
 /// The integer load of `width` bytes.
@@ -2014,6 +2082,7 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         // A fresh list or tuple iterator over op1 (`container::iter`).
         IrOp::NEWITER => ("new_iter", 0),
         IrOp::NEWSTR => ("str_copy", 0),
+        IrOp::NEWFUNC => ("new_function", 0),
         _ => ("alloc_object", ins.op2),
     };
     let info = *cx
@@ -2074,6 +2143,13 @@ fn alloc_slow_call(
         // `(th, source)` placed by the core: the source's register is kept out of the
         // argument registers written before it (`mov x0, TH` must not clobber it).
         cx.call_arguments(&[ins.ref1()], info.args)?;
+        publish(cx, r)?;
+        return Ok(cx.be.e.addr());
+    } else if ins.op() == IrOp::NEWFUNC {
+        // `new_function(th, code, spec, parent, w0, w1)` from the argument chain.
+        let args = crate::ir::sunk::format_args(cx.ir, ins.ref1())
+            .ok_or(AsmError::BadIr("bad NEWFUNC arguments"))?;
+        cx.call_arguments(&args, info.args)?;
         publish(cx, r)?;
         return Ok(cx.be.e.addr());
     } else if ins.op() == IrOp::NEWOBJ {
@@ -2332,8 +2408,12 @@ fn downrec(cx: &mut Cx<'_, '_>, snapno: u32, link: DownRecLink) -> Result<(), As
     if top > u64::from(link.k) {
         link_note_top(cx, top)?;
     }
+    // The values (caller-relative): a wide int beyond the immediates leaves through the
+    // snapshot (`store_link_slot`), whose exit restores against the caller's base as the
+    // room check's does.
+    let exit = cx.be.stub_addr(snapno);
     for (slot, value) in cx.snapshot_stores(snapno)? {
-        store_slot(cx, slot, value)?;
+        store_link_slot(cx, slot, value, exit)?;
     }
     // Room for the caller's trace from the caller's base.
     if let Some(extent) = link.unchecked_extent() {
@@ -2397,12 +2477,28 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
     link_note_top(cx, top)?;
     // The frames' header words (constants but the caller's base).
     frame_headers(&mut cx.be.e, &frames, cx.input.code_addr)?;
-    for (slot, value) in values {
-        store_slot(cx, slot, value)?;
-    }
-    // Room for another pass from the new frame: the stack and the recursion depth.
     let limit = Addr::Scaled(TH, i64::from(Field::ThRecursionLimit.offset()));
     let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
+    // A wide int beyond the immediates leaves through the snapshot (`store_link_slot`), so
+    // with one among the values the frames' depth is committed after the stores (reloaded),
+    // not from the room check's sum before them.
+    let wide = values
+        .iter()
+        .any(|&(_, value)| cx.ir.ty(value).base() == IrType::I64);
+    if wide {
+        cx.be.emit(enc::ldst(IntMem::StrW, TMP, th_depth))?;
+        cx.be
+            .emit(enc::add_imm_any(AddSub::Add, Width::W, TMP, TMP, depth))?;
+        cx.be.emit(enc::ldst(IntMem::LdrW, TMP, th_depth))?;
+    }
+    let exit = cx.be.stub_addr(snapno);
+    for (slot, value) in values {
+        store_link_slot(cx, slot, value, exit)?;
+    }
+    // Room for another pass from the new frame: the stack and the recursion depth.
+    if !link.check && wide {
+        return Ok(());
+    }
     if !link.check {
         // The trace's head checked this room from the same BASE (`UpRecLink::check`): only
         // the frames of this link are committed.
@@ -2413,15 +2509,17 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
     }
     // Commit depth only after both room checks. Reuse the guarded sum rather than
     // loading th.depth again: only the frames of this link have actually been pushed.
-    cx.be.emit(enc::ldst(IntMem::StrW, TMP, th_depth))?;
-    if link.frames != 0 {
-        cx.be.emit(enc::add_imm_any(
-            AddSub::Sub,
-            Width::W,
-            TMP,
-            TMP,
-            u64::from(link.frames),
-        ))?;
+    if !wide {
+        cx.be.emit(enc::ldst(IntMem::StrW, TMP, th_depth))?;
+        if link.frames != 0 {
+            cx.be.emit(enc::add_imm_any(
+                AddSub::Sub,
+                Width::W,
+                TMP,
+                TMP,
+                u64::from(link.frames),
+            ))?;
+        }
     }
     guard(cx, Cond::Hi)?;
     cx.be.emit(enc::cmp(Width::W, TMP, TMP2, Shift::Lsl, 0))?;
@@ -2473,6 +2571,36 @@ fn store_slot(cx: &mut Cx<'_, '_>, slot: u32, r: IrRef) -> Result<(), AsmError> 
     }
     cx.be.emit(enc::ldst(IntMem::StrX, TMP, addr))?;
     box_into(cx, TMP, r)
+}
+
+/// [`store_slot`] for a link's last snapshot (emitted backwards): a wide (`i64`) value in the
+/// immediate range is stored as an int; beyond it the link leaves through that snapshot's
+/// exit `exit`, which boxes it as a big int (jit-ir.md §2.1). Uses `x16` and `x17`.
+fn store_link_slot(cx: &mut Cx<'_, '_>, slot: u32, r: IrRef, exit: u64) -> Result<(), AsmError> {
+    if cx.ir.ty(r).base() != IrType::I64 {
+        return store_slot(cx, slot, r);
+    }
+    let slot = u16::try_from(slot).map_err(|_| AsmError::Unsupported(IrOp::CALLG))?;
+    let addr = slot_addr(slot)?;
+    if let Some(raw) = konst(cx.ir, r) {
+        return match abi::Value::int(raw.cast_signed()) {
+            Some(boxed) => {
+                cx.be.emit(enc::ldst(IntMem::StrX, TMP, addr))?;
+                cx.be.imm(TMP, boxed.to_bits())
+            }
+            None => cx.be.e.b(exit).map_err(asm_error),
+        };
+    }
+    let src = gpr(cx.alloc1(r, GPRS)?);
+    // Program order: `x16 = v << 17`, exit unless `x16 >> 17` is `v`; `x16` boxed as an int
+    // (`extr` with `x17` = `TAG_INT >> 47`, as `box_into`); the store.
+    cx.be.emit(enc::ldst(IntMem::StrX, TMP, addr))?;
+    cx.be.emit(enc::extr(Width::X, TMP, TMP2, TMP, 17))?;
+    cx.be.imm(TMP2, !14)?;
+    cx.be.e.b_cond(Cond::Ne, exit).map_err(asm_error)?;
+    cx.be.emit(enc::cmp(Width::X, src, TMP, Shift::Asr, 17))?;
+    cx.be
+        .emit(enc::shift_imm(Shift::Lsl, Width::X, TMP, src, 17))
 }
 
 /// `CALLG k` (jit-ir.md §5.5): writes the snapshot back, publishes the pc, steps one
@@ -2716,8 +2844,11 @@ fn put(e: &mut Emitter<'_>, word: Result<u32, EmitError>) -> Result<(), AsmError
 /// `th.pc`/`th.base` and returns `EXIT_CONTINUE` from the `x2_jit_enter` frame. Inlined
 /// frames get their header words; inlined generator frames are written back into their
 /// objects as `exit::restore` does (a generator with an armed write barrier takes the slow
-/// path). Snapshots in `fast` have no sunk objects and no wide ints, and generator markers
-/// only at depth 0.
+/// path). A snapshot with sunk objects calls `x2_jit_unsink_handler` (with `trace_id` and
+/// `k`, as a side trace's head does) after the slow-path checks: it materialises them into
+/// their slots and makes the delayed stores naming them; the barrier checks follow it (it
+/// may collect). Snapshots in `fast` have no sunk objects inside inlined frames, and
+/// generator markers only at depth 0.
 pub fn fast_exits(
     buffer: &mut [u8],
     origin: u64,
@@ -2725,6 +2856,7 @@ pub fn fast_exits(
     stubs: usize,
     snapshots: &[crate::trace::ExitSnapshot],
     fast: &[u32],
+    trace_id: u32,
     counters: u64,
     code_addr: u64,
     tails: &mut Vec<(u32, u64)>,
@@ -2746,8 +2878,10 @@ pub fn fast_exits(
         let snapshot = snapshots
             .get(k as usize)
             .ok_or(AsmError::BadIr("fast exit without a snapshot"))?;
-        if !snapshot.sunk.is_empty() {
-            return Err(AsmError::BadIr("fast exit with sunk objects"));
+        if !snapshot.sunk.is_empty() && !snapshot.frames.is_empty() {
+            return Err(AsmError::BadIr(
+                "fast exit with sunk objects in inlined frames",
+            ));
         }
         if !snapshot.generators.is_empty() && !snapshot.frames.is_empty() {
             return Err(AsmError::BadIr(
@@ -2755,7 +2889,19 @@ pub fn fast_exits(
             ));
         }
         let counter = counters.wrapping_add(4 * u64::from(k));
-        let tail = fast_block(&mut e, snapshot, stub_addr(k), common, counter, code_addr)?;
+        let unsink = if snapshot.sunk.is_empty() {
+            None
+        } else {
+            Some(u64::from(trace_id) << 32 | u64::from(k))
+        };
+        let tail = fast_block(
+            &mut e,
+            snapshot,
+            (stub_addr(k), common),
+            counter,
+            code_addr,
+            unsink,
+        )?;
         tails.push((k, tail));
         blocks.push((k, e.addr_of(e.pos())));
     }
@@ -2772,14 +2918,15 @@ pub fn fast_exits(
 }
 
 /// One fast exit block (emitted backwards): see [`fast_exits`]. `stub` is the exit's stub,
-/// `common` the stub block's common entry, `counter` the address of the exit's count.
+/// `common` the stub block's common entry, `counter` the address of the exit's count,
+/// `unsink` the unsink handler's `trace << 32 | exit` word for a snapshot with sunk objects.
 fn fast_block(
     e: &mut Emitter<'_>,
     snapshot: &crate::trace::ExitSnapshot,
-    stub: u64,
-    common: u64,
+    (stub, common): (u64, u64),
     counter: u64,
     code_addr: u64,
+    unsink: Option<u64>,
 ) -> Result<u64, AsmError> {
     // Slow path: exactly what `bl common` at the stub did.
     e.b(common).map_err(asm_error)?;
@@ -2870,14 +3017,51 @@ fn fast_block(
     for generator in snapshot.generators.iter().rev() {
         fast_generator(e, generator)?;
     }
-    // The snapshot's values.
+    // The snapshot's values (the unsink call wrote the sunk objects').
     for entry in snapshot.entries.iter().rev() {
+        if matches!(entry.loc, crate::trace::Loc::Sunk(_)) {
+            continue;
+        }
         let slot = u16::try_from(entry.slot).map_err(|_| AsmError::BadIr("slot out of range"))?;
         fast_restore(e, entry, slot_addr(slot)?)?;
     }
-    // The deferred stores (jit-ir.md §5.10), in snapshot order, before the slots.
-    for store in snapshot.stores.iter().rev() {
+    // The deferred stores (jit-ir.md §5.10), in snapshot order, before the slots (the unsink
+    // call made those naming a sunk object).
+    for store in snapshot
+        .stores
+        .iter()
+        .rev()
+        .filter(|store| !store.names_sunk())
+    {
         fast_store(e, store)?;
+    }
+    // A generator or deferred-store object whose write barrier is armed (`WATCH`) takes the
+    // slow path, before anything is written (after the unsink call, which may collect);
+    // otherwise no barrier is needed.
+    let watched = snapshot
+        .generators
+        .iter()
+        .map(|generator| generator.object)
+        .chain(
+            snapshot
+                .stores
+                .iter()
+                .filter(|store| store.needs_barrier() && !store.names_sunk())
+                .map(|store| store_object(store.object)),
+        );
+    for object in watched {
+        e.tbz(true, TMP, 0, slow).map_err(asm_error)?;
+        let watch = Addr::Scaled(Gpr::LR, i64::from(Field::HdrGc.offset()));
+        put(e, enc::ldst(IntMem::Ldrb, TMP, watch))?;
+        object_to(e, &object, Gpr::LR, 0)?;
+    }
+    // The sunk objects: materialised by the unsink handler, which restores every register
+    // and returns (or leaves through the exit when an allocation fails).
+    if let Some(ids) = unsink {
+        put(e, enc::branch_reg(BranchReg::Blr, TMP))?;
+        e.load_imm(TMP, crate::entry::unsink_handler_address() as u64)
+            .map_err(asm_error)?;
+        e.load_imm(TMP2, ids).map_err(asm_error)?;
     }
     // A wide int beyond the immediate ints takes the slow path (the handler boxes a big int),
     // before anything is written. Constants come only as immediates (compile.rs).
@@ -2893,25 +3077,6 @@ fn fast_block(
         .filter(|entry| entry.ty == crate::trace::BoxType::Wide);
     for entry in wide {
         fast_wide_check(e, entry, slow)?;
-    }
-    // A generator or deferred-store object whose write barrier is armed (`WATCH`) takes the
-    // slow path, before anything is written; otherwise no barrier is needed.
-    let watched = snapshot
-        .generators
-        .iter()
-        .map(|generator| generator.object)
-        .chain(
-            snapshot
-                .stores
-                .iter()
-                .filter(|store| store.needs_barrier())
-                .map(|store| store_object(store.object)),
-        );
-    for object in watched {
-        e.tbz(true, TMP, 0, slow).map_err(asm_error)?;
-        let watch = Addr::Scaled(Gpr::LR, i64::from(Field::HdrGc.offset()));
-        put(e, enc::ldst(IntMem::Ldrb, TMP, watch))?;
-        object_to(e, &object, Gpr::LR, 0)?;
     }
     // A pending poll takes the slow path.
     e.cbz(true, Width::W, TMP2, slow).map_err(asm_error)?;
@@ -3000,10 +3165,12 @@ fn head_generator(
     use vm::generator::GenCore;
     let lr = Gpr::LR;
     for entry in generator.slots.iter().rev() {
-        if matches!(entry.loc, Loc::Sunk(_)) || entry.ty == BoxType::Wide {
-            return Err(AsmError::BadIr(
-                "side trace of an exit with a sunk or wide value",
-            ));
+        if matches!(entry.loc, Loc::Sunk(_)) {
+            return Err(AsmError::BadIr("side trace of an exit with a sunk value"));
+        }
+        if entry.ty == BoxType::Wide {
+            // Written by the unsink call (`exit::x2_jit_unsink`), which may make a big int.
+            continue;
         }
         let offset = GenCore::IMAGE_OFFSET + 8 * entry.slot as usize;
         fast_restore(&mut cx.be.e, entry, Addr::Scaled(lr, offset as i64))?;
@@ -3039,7 +3206,7 @@ fn head_barriers(cx: &mut Cx<'_, '_>, parent: &crate::trace::ExitSnapshot) -> Re
             parent
                 .stores
                 .iter()
-                .filter(|store| store.needs_barrier())
+                .filter(|store| store.needs_barrier() && !store.names_sunk())
                 .map(|store| store_object(store.object)),
         )
         .collect();
@@ -3105,34 +3272,31 @@ fn fast_store(e: &mut Emitter<'_>, store: &crate::trace::StoreRecord) -> Result<
         SunkTarget::Item(_) => return Err(AsmError::BadIr("deferred store into an item")),
     };
     let addr = Addr::Scaled(lr, offset);
-    match store.ty {
-        Some(ty) => {
-            let value = crate::trace::RestoreEntry {
-                slot: 0,
-                ty,
-                loc: store.value,
-            };
-            fast_restore(e, &value, addr)?;
-        }
-        None => {
-            let src = match store.value {
-                Loc::Gpr(index) => gpr(index),
-                _ => TMP,
-            };
-            put(e, enc::ldst(store_op(width), src, addr))?;
-            match store.value {
-                Loc::Spill(slot) => put(
-                    e,
-                    enc::ldst(
-                        IntMem::LdrX,
-                        TMP,
-                        Addr::Scaled(Gpr::SP, 8 * i64::from(slot)),
-                    ),
-                )?,
-                Loc::Fpr(index) => put(e, enc::fmov_to_gpr(TMP, fpr(index)))?,
-                Loc::Const(bits) => e.load_imm(TMP, bits).map_err(asm_error)?,
-                Loc::Gpr(_) | Loc::Sunk(_) => {}
-            }
+    if let Some(ty) = store.ty {
+        let value = crate::trace::RestoreEntry {
+            slot: 0,
+            ty,
+            loc: store.value,
+        };
+        fast_restore(e, &value, addr)?;
+    } else {
+        let src = match store.value {
+            Loc::Gpr(index) => gpr(index),
+            _ => TMP,
+        };
+        put(e, enc::ldst(store_op(width), src, addr))?;
+        match store.value {
+            Loc::Spill(slot) => put(
+                e,
+                enc::ldst(
+                    IntMem::LdrX,
+                    TMP,
+                    Addr::Scaled(Gpr::SP, 8 * i64::from(slot)),
+                ),
+            )?,
+            Loc::Fpr(index) => put(e, enc::fmov_to_gpr(TMP, fpr(index)))?,
+            Loc::Const(bits) => e.load_imm(TMP, bits).map_err(asm_error)?,
+            Loc::Gpr(_) | Loc::Sunk(_) => {}
         }
     }
     object_to(e, &store_object(store.object), lr, 0)

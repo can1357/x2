@@ -17,6 +17,7 @@
 pub mod dce;
 pub mod defer;
 pub mod fold;
+pub mod live;
 pub mod loop_;
 pub mod mem;
 pub mod narrow;

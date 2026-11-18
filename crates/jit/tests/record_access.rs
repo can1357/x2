@@ -1230,6 +1230,69 @@ def nested_all(n):
     for i in range(n):
         t += all_marked(vs, 1)
     return t
+
+class Link:
+    def __init__(self, nxt):
+        self.nxt = nxt
+
+class Empty:
+    def __len__(self):
+        return 0
+
+class Toggle:
+    pass
+
+def never(self):
+    return False
+
+def link_ok(node):
+    if node.nxt:
+        return 1
+    return 0
+
+def plain_truth(n):
+    tail = Link(None)
+    head = Link(tail)
+    t = 0
+    for i in range(n):
+        if head.nxt and head:
+            t += 2
+        if not tail.nxt:
+            t += 1
+        t += link_ok(head)
+    return t
+
+def str_truth(n):
+    words = ["a", "", "bc", ""]
+    t = 0
+    for i in range(n):
+        w = words[i & 3]
+        if w:
+            t += 1
+        if not w:
+            t += 10
+    return t
+
+def truth_gains_bool(n):
+    o = Toggle()
+    t = 0
+    for i in range(n):
+        if i == n - 50:
+            Toggle.__bool__ = never
+        if o:
+            t += 1
+    del Toggle.__bool__
+    return t
+
+def truth_changes_class(n):
+    o = Toggle()
+    t = 0
+    for i in range(n):
+        if i == n - 50:
+            o.__class__ = Empty
+        if o:
+            t += 1
+    return t
 "#;
 
 /// The configuration: JIT on, loops hot after a few iterations (every site has specialised
@@ -1399,17 +1462,9 @@ const fn int(value: i64) -> Value {
 fn globals_attributes_items_and_cells_record_inline() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("globals_loop", 100, int(300));
-    assert_lowered(
-        "globals",
-        &traces,
-        &["func.globals", "dict.keys_version", "XLOAD"],
-    );
+    assert_lowered("globals", &traces, &["func.globals", "XLOAD"]);
     let traces = fixture.traces("attrs", 100, int(4950));
-    assert_lowered(
-        "attrs",
-        &traces,
-        &["type.version", "hdr.aux", "ISTORE", "ILOAD", "OBAR"],
-    );
+    assert_lowered("attrs", &traces, &["hdr.aux", "ISTORE", "ILOAD", "OBAR"]);
     let traces = fixture.traces("items", 100, int(6050));
     assert_lowered(
         "items",
@@ -1462,7 +1517,10 @@ fn dict_get_and_update_share_the_guarded_entry() {
         });
         probes.count() == 1 && shared && !generic
     });
-    assert!(shared_probe, "expected one probe and a shared value address");
+    assert!(
+        shared_probe,
+        "expected one probe and a shared value address"
+    );
 }
 
 #[test]
@@ -1570,9 +1628,17 @@ fn tail_pop_records_inline() {
     let native = format!("call:{}", jit::helpers::NATIVE_METHOD.0);
     assert!(
         traces.iter().any(|text| {
-            ["list.len", "list.items", "NE", "ADD", "ALOAD", "ASTORE", "FSTORE"]
-                .iter()
-                .all(|op| text.contains(op))
+            [
+                "list.len",
+                "list.items",
+                "NE",
+                "ADD",
+                "ALOAD",
+                "ASTORE",
+                "FSTORE",
+            ]
+            .iter()
+            .all(|op| text.contains(op))
                 && !text.contains(&native)
         }),
         "no inline pop in:\n{}",
@@ -1584,7 +1650,7 @@ fn tail_pop_records_inline() {
 fn inlined_calls_and_container_operations_record_without_fallback() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("inlined", 100, int(200));
-    assert_lowered("inlined", &traces, &["func.version", "ADDOV"]);
+    assert_lowered("inlined", &traces, &["ADDOV"]);
     // Within the list's capacity at recording the append is inline (a full list exits to a
     // side trace); at a full list it is the `list_append` helper.
     let traces = fixture.traces("appends", 100, int(100));
@@ -1701,9 +1767,9 @@ fn enumerate_and_zip_rows_record_inline() {
 fn refused_calls_classes_generators_and_strings_record_as_specified() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("opaque", 100, int(5650));
-    assert_bound("opaque", &traces, &["func.version"]);
+    assert_bound("opaque", &traces, &["KOBJ"]);
     let traces = fixture.traces("classes", 100, int(10_100));
-    assert_lowered("classes", &traces, &["NEWOBJ", "type.version", "hdr.aux"]);
+    assert_lowered("classes", &traces, &["NEWOBJ", "hdr.aux"]);
     let traces = fixture.traces("bound", 100, int(700));
     assert_lowered("bound", &traces, &["ADDOV"]);
     assert_eq!(fixture.call("generated", 100), int(4950), "generated(100)");
@@ -1716,13 +1782,21 @@ fn refused_calls_classes_generators_and_strings_record_as_specified() {
         "a generator step never runs as a nested activation"
     );
     let traces = fixture.traces("strings", 100, int(529_034_375));
-    assert_lowered("strings", &traces, &["call:69", "call:61", "call:62", "str.data"]);
+    assert_lowered(
+        "strings",
+        &traces,
+        &["call:69", "call:61", "call:62", "str.data"],
+    );
     // The f-string and the only `%` expression each use STR_PLAN, not STR_MOD.
     assert!(
         traces.iter().any(|text| {
             !text.contains("CALLG")
                 && !text.split_whitespace().any(|word| word == "call:33")
-                && text.split_whitespace().filter(|&word| word == "call:69").count() >= 2
+                && text
+                    .split_whitespace()
+                    .filter(|&word| word == "call:69")
+                    .count()
+                    >= 2
         }),
         "strings: expected both format plans without CALLG or STR_MOD:\n{}",
         traces.join("\n")
@@ -2052,6 +2126,47 @@ fn wrapper_methods_and_slot_fields_record_without_fallback() {
     assert_lowered("slotted", &traces, &["ISTORE", "ILOAD", "hdr.aux"]);
 }
 
+/// Truth tests of instances whose class has neither `__bool__` nor `__len__` (constant true
+/// behind the type's version, also in an inlined frame) and of `str` (its length field)
+/// record inline: no trace steps a branch through `CALLG` (CPython 3.15 results).
+#[test]
+fn plain_instance_and_str_truth_tests_record_inline() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("plain_truth", 300, int(1200));
+    assert_lowered("plain_truth", &traces, &["type.version"]);
+    assert!(
+        traces.iter().all(|text| !text.contains("CALLG")),
+        "plain_truth: a CALLG in\n{}",
+        traces.join("\n")
+    );
+    let traces = fixture.traces("str_truth", 300, int(1650));
+    assert_lowered("str_truth", &traces, &["str.length"]);
+    assert!(
+        traces.iter().all(|text| !text.contains("CALLG")),
+        "str_truth: a CALLG in\n{}",
+        traces.join("\n")
+    );
+}
+
+/// Compiled truth tests follow the class: a `__bool__` the class gains while the loop runs and
+/// a `__class__` assignment to a class with `__len__` both leave through the type-version
+/// guard (CPython 3.15 results; each loop runs twice, the second time on installed traces).
+#[test]
+fn compiled_truth_tests_follow_class_changes() {
+    let mut fixture = Fixture::start(true);
+    let cases: [(&str, i64, i64); 4] = [
+        ("plain_truth", 300, 1200),
+        ("str_truth", 300, 1650),
+        ("truth_gains_bool", 300, 250),
+        ("truth_changes_class", 300, 250),
+    ];
+    for _ in 0..2 {
+        for (name, n, expected) in cases {
+            assert_eq!(fixture.call(name, n), int(expected), "{name}({n})");
+        }
+    }
+}
+
 /// Asserts that one of `traces` holds every one of `needles` (whole words of the dump, such
 /// as `call:42`: a helper call's id may be followed by a sinking tag) and that none steps an
 /// instruction through `CALLG` or calls a function opaquely (`call`, `call_python`,
@@ -2158,13 +2273,13 @@ fn globals_whose_keys_change_are_read_again() {
 fn callable_instances_keyword_calls_and_super_inits_record_inline() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("callable_instances", 100, int(5250));
-    assert_lowered("callable", &traces, &["type.version"]);
+    assert_lowered("callable", &traces, &["KOBJ"]);
     let traces = fixture.traces("keyword_calls", 100, int(15_250));
-    assert_lowered("keywords", &traces, &["func.version"]);
+    assert_lowered("keywords", &traces, &["KOBJ"]);
     let traces = fixture.traces("super_inits", 100, int(5150));
     assert_lowered("super", &traces, &["NEWOBJ"]);
     let traces = fixture.traces("grid_items", 100, int(4465));
-    assert_lowered("dunders", &traces, &["type.version", "list.items"]);
+    assert_lowered("dunders", &traces, &["list.items"]);
     let mut compiled = Fixture::start(true);
     let cases: [(&str, i64, i64); 4] = [
         ("callable_instances", 300, 45_750),
@@ -2189,11 +2304,9 @@ fn consumers_bound_raises_and_reversed_loops_record_inline() {
     assert_lowered("reducers", &traces, &["MIN", "MAX", "call:95"]);
     let traces = fixture.traces("bound_args", 100, int(295));
     assert!(
-        traces
-            .iter()
-            .any(|text| text.contains("call:64")
-                && !text.contains("call:63")
-                && !text.contains("CALLG")),
+        traces.iter().any(|text| text.contains("call:64")
+            && !text.contains("call:63")
+            && !text.contains("CALLG")),
         "bound args: the raise kept its construction only:\n{}",
         traces.join("\n")
     );

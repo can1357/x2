@@ -426,7 +426,7 @@ impl Machine<'_> {
         let mut index = 0;
         while let Some(entry) = entries.get(index) {
             if entry.is_store() {
-                self.deferred_store(*entry)?;
+                self.deferred_store(*entry, snap.ins, &mut sunk)?;
                 index += 1;
                 continue;
             }
@@ -544,9 +544,16 @@ impl Machine<'_> {
         Ok(bits)
     }
 
-    /// Performs the deferred store `entry` of an exit (jit-ir.md §5.10): writes its value into
-    /// the target of its object as the store would have, then runs the write barrier.
-    fn deferred_store(&mut self, entry: SnapEntry) -> Result<(), InterpError> {
+    /// Performs the deferred store `entry` of an exit whose snapshot covers instructions from
+    /// `limit` (jit-ir.md §5.10): writes its value into the target of its object as the store
+    /// would have (a sunk value materialised once per exit, `done`), then runs the write
+    /// barrier.
+    fn deferred_store(
+        &mut self,
+        entry: SnapEntry,
+        limit: IrRef,
+        done: &mut Vec<(IrRef, u64)>,
+    ) -> Result<(), InterpError> {
         let object = self.val(entry.store_object())?;
         let (addr, field) = match entry.store_target() {
             crate::ir::StoreTarget::Field(id) => {
@@ -558,7 +565,18 @@ impl Machine<'_> {
                 object + u64::from(crate::ir::field::inline_value_offset(index)),
                 None,
             ),
+            // A generator image slot (§11.4): the image follows the object's core inline.
+            crate::ir::StoreTarget::Image(slot) => (
+                object + u64::from(Field::GenImage.offset()) + 8 * u64::from(slot),
+                None,
+            ),
         };
+        if entry.is_sink() {
+            let bits = self.materialise(entry.value(), limit, done)?;
+            self.env.store(addr, Width::W64, bits);
+            self.env.barrier(object);
+            return Ok(());
+        }
         self.store_value(addr, entry.value(), field)?;
         let metadata = matches!(entry.store_target(), crate::ir::StoreTarget::Field(id)
             if Field::from_u16(id).is_some_and(Field::is_item_metadata));
@@ -767,6 +785,23 @@ impl Machine<'_> {
                     }
                 }
             }
+            IrOp::NEWFUNC => {
+                let [code, spec, parent, w0, w1] =
+                    crate::ir::sunk::format_args(self.buf, ins.ref1())
+                        .ok_or_else(|| error(r, "bad NEWFUNC arguments"))?;
+                let args = [
+                    self.boxed(code)?,
+                    self.val(spec)?,
+                    self.boxed(parent)?,
+                    self.boxed(w0)?,
+                    self.boxed(w1)?,
+                ];
+                match self.env.call(crate::helpers::MAKE_FUNCTION, &args) {
+                    bits if bits == abi::Value::ERR.to_bits() => return Ok(Step::Fail),
+                    bits => unbox_bits(IrType::FUNC, bits, false)
+                        .ok_or_else(|| error(r, "make_function returned no function"))?,
+                }
+            }
             IrOp::CARG => 0,
             IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => {
                 let args = self.args(ins.ref1())?;
@@ -856,7 +891,9 @@ impl Machine<'_> {
         let mut slot = hash & mask;
         let mut perturb = hash;
         loop {
-            let index = self.env.load(indices + slot * u64::from(layout.width()), width);
+            let index = self
+                .env
+                .load(indices + slot * u64::from(layout.width()), width);
             if index > dummy {
                 return Ok(None);
             }
@@ -1259,6 +1296,50 @@ G:K010/12/6/4/2 1:0002 F30:K006/0/9/0/1 31:0003 ]
         assert_eq!(slot(&exit, 1), int(2));
         assert_eq!(slot(&exit, 31), int(2));
         assert_eq!(exit.slots.len(), 2);
+    }
+
+    /// A raise exit inside the innermost of two inlined generator bodies (ADR 0117): a running
+    /// snapshot of generator markers alone, every entry after them an image slot.
+    #[test]
+    fn a_running_raise_exit_has_only_generator_frames() {
+        let text = "trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT 1
+k K006 obj KOBJ 0x2000
+k K008 obj KOBJ 0x3000
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > + int ADDOV 0002 K004
+snap 1 ins 0004 pc 7 top 40 depth 2 flags 4 count 0 mcofs 0 [ 1:0003 G:K006/9/20/3/0 5:0003 \
+G:K008/12/6/4/2 1:0002 3:0003 ]
+0004 > nil LT 0003 K004
+";
+        let buf = parse(text).expect("parses");
+        verify(&buf, None).expect("verifies");
+        let mut env = FakeEnv::default();
+        frame(&mut env, &[int(1)]);
+        let exit = exit_of(run(&buf, &mut env, &config(1)).expect("runs"));
+        assert_eq!(exit.snapno, 1);
+        assert_eq!(exit.pc, 7);
+        assert!(exit.frames.is_empty());
+        let images: Vec<Vec<(u32, u64)>> = exit
+            .generators
+            .iter()
+            .map(|generator| {
+                generator
+                    .slots
+                    .iter()
+                    .map(|value| (value.slot, value.bits))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(images, [vec![(5, int(2))], vec![(1, int(1)), (3, int(2))]]);
+        assert_eq!(slot(&exit, 1), int(2));
+        assert_eq!(exit.slots.len(), 1);
     }
 
     #[test]

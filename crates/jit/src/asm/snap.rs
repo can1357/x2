@@ -203,9 +203,11 @@ impl<B: Backend> Asm<'_, B> {
             if self.ir.op(r) == IrOp::NEWITER {
                 self.snap_alloc1(self.ir.ins(r).ref1())?;
             }
-            if self.ir.op(r) == IrOp::VSTR {
+            if matches!(self.ir.op(r), IrOp::VSTR | IrOp::NEWFUNC) {
+                // A recipe's arguments (a string plan's inputs, a function's parent and
+                // window) are what the exit calls its constructor with.
                 let args = crate::ir::sunk::format_args(self.ir, self.ir.ins(r).ref1())
-                    .ok_or(AsmError::BadIr("invalid virtual string"))?;
+                    .ok_or(AsmError::BadIr("invalid sunk recipe"))?;
                 for arg in args {
                     self.snap_alloc1(arg)?;
                 }
@@ -230,6 +232,49 @@ impl<B: Backend> Asm<'_, B> {
             }
         }
         Ok(())
+    }
+}
+
+/// The `RENAME`s of an assembled trace by renamed instruction: [`IrBuf::regsp`] without its
+/// scan of every instruction, for the lookup per snapshot entry of [`exit_snapshots`].
+struct Renames {
+    /// `(renamed instruction, snapshot, register, spill slot)` by instruction then snapshot,
+    /// equal pairs in instruction order.
+    sorted: Vec<(u16, u16, u8, u8)>,
+}
+
+impl Renames {
+    /// The renames of `ir`.
+    fn new(ir: &IrBuf) -> Self {
+        let mut sorted: Vec<(u16, u16, u8, u8)> = ir
+            .inst_refs()
+            .map(|r| ir.ins(r))
+            .filter(|ins| ins.op() == IrOp::RENAME)
+            .map(|ins| (ins.op1, ins.op2, ins.r(), ins.s()))
+            .collect();
+        sorted.sort_by_key(|rename| (rename.0, rename.1));
+        Self { sorted }
+    }
+
+    /// [`IrBuf::regsp`]: the register and spill slot of `r` at exit `snapno`.
+    fn regsp(&self, ir: &IrBuf, snapno: u32, r: IrRef) -> (u8, u8) {
+        let start = self.sorted.partition_point(|rename| rename.0 < r.0);
+        let mut best: Option<(u16, u8, u8)> = None;
+        for &(renamed, snap, reg, slot) in &self.sorted[start..] {
+            if renamed != r.0 || u32::from(snap) > snapno {
+                break;
+            }
+            if best.is_none_or(|(found, ..)| snap > found) {
+                best = Some((snap, reg, slot));
+            }
+        }
+        best.map_or_else(
+            || {
+                let ins = ir.ins(r);
+                (ins.r(), ins.s())
+            },
+            |(_, reg, slot)| (reg, slot),
+        )
     }
 }
 
@@ -259,6 +304,7 @@ fn box_type(t: IrType) -> Option<BoxType> {
 /// [`Loc::Sunk`].
 fn sunk_record(
     ir: &IrBuf,
+    renames: &Renames,
     snapno: u32,
     object: &crate::ir::sunk::SunkObject,
     sunk: &[IrRef],
@@ -272,7 +318,7 @@ fn sunk_record(
                 loc: Loc::Sunk(index),
             });
         }
-        let (loc, ty) = location(ir, snapno, r)?;
+        let (loc, ty) = location(ir, renames, snapno, r)?;
         Ok(SunkValue { ty, loc })
     };
     let kind = match object.op {
@@ -282,6 +328,29 @@ fn sunk_record(
             SunkKind::Format {
                 plan: Value::from_bits(ir.const_bits(plan).ok_or(AsmError::BadIr("format plan"))?),
                 args: [value_of(a)?, value_of(b)?, value_of(c)?, value_of(d)?],
+            }
+        }
+        IrOp::NEWFUNC => {
+            let [code, spec, parent, w0, w1] =
+                crate::ir::sunk::format_args(ir, ir.ins(object.alloc).ref1())
+                    .ok_or(AsmError::BadIr("bad NEWFUNC arguments"))?;
+            let spec = ir
+                .const_raw(spec)
+                .ok_or(AsmError::BadIr("NEWFUNC without a spec constant"))?;
+            SunkKind::Function {
+                code: Value::from_bits(
+                    ir.const_bits(code)
+                        .ok_or(AsmError::BadIr("NEWFUNC without a code constant"))?,
+                ),
+                spec: spec.cast_signed(),
+                args: {
+                    let args = [value_of(parent)?, value_of(w0)?, value_of(w1)?];
+                    // The sink pass keeps call arguments real: the exit reads them as values.
+                    if args.iter().any(|arg| matches!(arg.loc, Loc::Sunk(_))) {
+                        return Err(AsmError::BadIr("a sunk NEWFUNC argument"));
+                    }
+                    args
+                },
             }
         }
         IrOp::NEWTUPLE => SunkKind::Tuple(object.count),
@@ -307,7 +376,7 @@ fn sunk_record(
     let mut stores = Vec::with_capacity(object.stores.len());
     for store in &object.stores {
         let (loc, ty) = if ir.ty(store.value).is_raw() {
-            (place(ir, snapno, store.value)?, None)
+            (place(ir, renames, snapno, store.value)?, None)
         } else {
             let value = value_of(store.value)?;
             (value.loc, Some(value.ty))
@@ -328,7 +397,12 @@ fn sunk_record(
 }
 
 /// The location of `r` at exit `snapno` (jit-ir.md §5.3) with its boxing.
-fn location(ir: &IrBuf, snapno: u32, r: IrRef) -> Result<(Loc, BoxType), AsmError> {
+fn location(
+    ir: &IrBuf,
+    renames: &Renames,
+    snapno: u32,
+    r: IrRef,
+) -> Result<(Loc, BoxType), AsmError> {
     let ty = ir.ty(r);
     let boxing = if r.is_const() && ty.is_prim() {
         Some(BoxType::Value)
@@ -336,19 +410,19 @@ fn location(ir: &IrBuf, snapno: u32, r: IrRef) -> Result<(Loc, BoxType), AsmErro
         box_type(ty)
     };
     let boxing = boxing.ok_or(AsmError::BadIr("unboxable snapshot value"))?;
-    Ok((place(ir, snapno, r)?, boxing))
+    Ok((place(ir, renames, snapno, r)?, boxing))
 }
 
 /// Where the raw word of `r` is at exit `snapno`: the constant, else the register a `RENAME`
 /// gives, else the spill slot, else the register.
-fn place(ir: &IrBuf, snapno: u32, r: IrRef) -> Result<Loc, AsmError> {
+fn place(ir: &IrBuf, renames: &Renames, snapno: u32, r: IrRef) -> Result<Loc, AsmError> {
     if r.is_const() {
         let raw = ir
             .const_raw(r)
             .ok_or(AsmError::BadIr("bad constant in a snapshot"))?;
         return Ok(Loc::Const(raw));
     }
-    let (reg, slot) = ir.regsp(snapno, r);
+    let (reg, slot) = renames.regsp(ir, snapno, r);
     let loc = if slot != 0 {
         Loc::Spill(u16::from(slot))
     } else if has_reg(reg) && reg >= 32 {
@@ -395,6 +469,7 @@ fn exit_kinds(ir: &IrBuf) -> Vec<ExitKind> {
 /// entries they took.
 fn generator_records(
     ir: &IrBuf,
+    renames: &Renames,
     snapno: u32,
     entries: &[SnapEntry],
     pc: u32,
@@ -405,7 +480,7 @@ fn generator_records(
     while let Some(entry) = entries.get(index) {
         if entry.is_gen() {
             let data = FrameData(entries.get(index + 1).map_or(0, |word| word.0));
-            let (loc, ty) = location(ir, snapno, entry.value())?;
+            let (loc, ty) = location(ir, renames, snapno, entry.value())?;
             out.push(GenRecord {
                 object: RestoreEntry { slot: 0, ty, loc },
                 resume: data.resume(),
@@ -429,7 +504,7 @@ fn generator_records(
         if entry.is_norestore() {
             continue;
         }
-        let (loc, ty) = location(ir, snapno, entry.value())?;
+        let (loc, ty) = location(ir, renames, snapno, entry.value())?;
         let record = out
             .last_mut()
             .ok_or(AsmError::BadIr("generator image entry before its marker"))?;
@@ -475,6 +550,7 @@ fn exit_targets(ir: &IrBuf) -> Vec<bool> {
 pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
     let kinds = exit_kinds(ir);
     let taken = exit_targets(ir);
+    let renames = &Renames::new(ir);
     let mut out = Vec::with_capacity(ir.snaps().len());
     for (n, snap) in ir.snaps().iter().enumerate() {
         let snapno = n as u32;
@@ -501,7 +577,7 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
         };
         let sunk_refs: Vec<IrRef> = objects.iter().map(|object| object.alloc).collect();
         for object in &objects {
-            exit.sunk.push(sunk_record(ir, snapno, object, &sunk_refs)?);
+            exit.sunk.push(sunk_record(ir, renames, snapno, object, &sunk_refs)?);
         }
         let entries = ir.snap_entries(snapno);
         let mut index = 0;
@@ -515,7 +591,7 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
                 // frames above them follow (ADR 0117).
                 let running = snap.flags & crate::ir::snap::SNAP_GEN_RUNNING != 0;
                 let (records, used) =
-                    generator_records(ir, snapno, &entries[index..], snap.pc, running)?;
+                    generator_records(ir, renames, snapno, &entries[index..], snap.pc, running)?;
                 exit.generators = records;
                 if !running {
                     break;
@@ -534,7 +610,8 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
                 continue;
             }
             if entry.is_store() {
-                exit.stores.push(store_record(ir, snapno, *entry)?);
+                exit.stores
+                    .push(store_record(ir, renames, snapno, *entry, &sunk_refs)?);
                 continue;
             }
             if entry.is_sink() {
@@ -552,7 +629,7 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
                 });
                 continue;
             }
-            let (loc, ty) = location(ir, snapno, entry.value())?;
+            let (loc, ty) = location(ir, renames, snapno, entry.value())?;
             exit.entries.push(RestoreEntry {
                 slot: entry.slot(),
                 ty,
@@ -560,11 +637,16 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
             });
         }
         if exit.running()
-            && let (Some(innermost), Some(callee)) = (exit.generators.last_mut(), exit.frames.first())
+            && let (Some(innermost), Some(callee)) =
+                (exit.generators.last_mut(), exit.frames.first())
         {
             // A running exit's innermost generator runs its call: it resumes after it.
             innermost.suspend = callee.ret_pc;
         }
+        // The records live as long as the trace: they keep no growth slack.
+        exit.entries.shrink_to_fit();
+        exit.frames.shrink_to_fit();
+        exit.sunk.shrink_to_fit();
         out.push(exit);
     }
     Ok(out)
@@ -572,27 +654,51 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
 
 /// The [`StoreRecord`] of the deferred-store entry `entry` of exit `snapno` (jit-ir.md §5.10):
 /// a `Value` field or an inline value is boxed by the value's IR type, a raw field takes the
-/// raw word. Neither the object nor the value is ever a sunk allocation (verifier).
-fn store_record(ir: &IrBuf, snapno: u32, entry: SnapEntry) -> Result<StoreRecord, AsmError> {
+/// raw word. The object is never a sunk allocation; the value of a generator image store
+/// (jit-ir.md §11.4, target [`SunkTarget::Item`] `k`: image slot `k`) is one of the exit's
+/// objects `sunk_refs` ([`Loc::Sunk`]), any other value is not (verifier).
+fn store_record(
+    ir: &IrBuf,
+    renames: &Renames,
+    snapno: u32,
+    entry: SnapEntry,
+    sunk_refs: &[IrRef],
+) -> Result<StoreRecord, AsmError> {
     let (object, value) = (entry.store_object(), entry.value());
     let target = match entry.store_target() {
         crate::ir::StoreTarget::Field(id) => SunkTarget::Field(
             crate::ir::Field::from_u16(id).ok_or(AsmError::BadIr("unknown deferred field"))?,
         ),
         crate::ir::StoreTarget::Inline(index) => SunkTarget::Inline(index),
+        crate::ir::StoreTarget::Image(slot) => SunkTarget::Item(i64::from(slot)),
     };
+    if entry.is_sink() {
+        let index = sunk_refs
+            .iter()
+            .position(|r| *r == value)
+            .ok_or(AsmError::BadIr(
+                "deferred store of an unmaterialised object",
+            ))?;
+        let index = u16::try_from(index).map_err(|_| AsmError::BadIr("too many sunk objects"))?;
+        return Ok(StoreRecord {
+            object: place(ir, renames, snapno, object)?,
+            target,
+            value: Loc::Sunk(index),
+            ty: Some(BoxType::Value),
+        });
+    }
     let boxed = match target {
         SunkTarget::Field(field) => field.kind() == crate::ir::FieldKind::Val,
         _ => true,
     };
     let (value, ty) = if boxed {
-        let (loc, ty) = location(ir, snapno, value)?;
+        let (loc, ty) = location(ir, renames, snapno, value)?;
         (loc, Some(ty))
     } else {
-        (place(ir, snapno, value)?, None)
+        (place(ir, renames, snapno, value)?, None)
     };
     Ok(StoreRecord {
-        object: place(ir, snapno, object)?,
+        object: place(ir, renames, snapno, object)?,
         target,
         value,
         ty,
@@ -637,4 +743,55 @@ pub fn roots(ir: &IrBuf) -> Vec<Value> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rename_index_agrees_with_the_scan() {
+        let mut buf = IrBuf::new(1, 0, 0, 0);
+        let values: Vec<IrRef> = (0..6)
+            .map(|slot| buf.emit(IrOp::SLOAD, IrType::VAL, slot, 0).expect("room"))
+            .collect();
+        for (index, value) in values.iter().enumerate() {
+            buf.ins_mut(*value)
+                .expect("ins")
+                .set_regsp(index as u8 + 1, if index % 2 == 0 { 0 } else { 40 + index as u8 });
+        }
+        // Renames out of snapshot order, one value renamed twice at the same snapshot (the
+        // first in instruction order wins), one never renamed.
+        let renames = [
+            (0, 5, 9),
+            (0, 3, 11),
+            (2, 4, 13),
+            (1, 0, 14),
+            (0, 3, 15),
+            (4, 7, 16),
+            (2, 2, 17),
+            (4, 1, 18),
+        ];
+        for (value, snap, reg) in renames {
+            let rename = buf
+                .emit(IrOp::RENAME, IrType::NIL, values[value].0, snap)
+                .expect("room");
+            buf.ins_mut(rename).expect("ins").set_regsp(reg, 0);
+        }
+        buf.assembled = true;
+        let index = Renames::new(&buf);
+        for value in &values {
+            for snapno in 0..10 {
+                assert_eq!(
+                    index.regsp(&buf, snapno, *value),
+                    buf.regsp(snapno, *value),
+                    "{value:?} at exit {snapno}"
+                );
+            }
+        }
+        assert_eq!(index.regsp(&buf, 3, values[0]), (11, 0));
+        assert_eq!(index.regsp(&buf, 9, values[0]), (9, 0));
+        assert_eq!(index.regsp(&buf, 2, values[0]), (1, 0));
+        assert_eq!(index.regsp(&buf, 9, values[5]), (6, 45));
+    }
 }

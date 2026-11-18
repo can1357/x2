@@ -28,8 +28,8 @@ use objects::{BuiltinType, Gc, Rt, Type, TypeFlags};
 use vm::generator::{AnyGen, GenKind, GenState};
 
 use super::access::{
-    aref, as_wide, byte_at, bytes_len, gen_frame_guards, guard_type_is, heap_ref, k32, ki64,
-    kptr, kval, runtime, value_ref,
+    aref, as_wide, byte_at, bytes_len, gen_frame_guards, guard_type_is, heap_ref, k32, ki64, kptr,
+    kval, runtime, value_ref,
 };
 use super::{Abort, FreshKind, Insn, Pending, RecResult, Recorder, generic};
 use crate::helpers::{self, ir_ok};
@@ -141,6 +141,14 @@ fn range_iter(rec: &mut Recorder, first: usize, count: u8) -> RecResult<IrRef> {
 /// # Errors
 /// As [`Recorder::emit`].
 pub(super) fn new_seq_iter(rec: &mut Recorder, sequence: IrRef, tuple: bool) -> RecResult<IrRef> {
+    // The optimiser forwards a fresh iterator's `hdr.type` to its class (`opt::mem`).
+    let made = if tuple {
+        BuiltinType::TupleIterator
+    } else {
+        BuiltinType::ListIterator
+    };
+    let class = runtime(rec).ty(made).header_ptr().as_ptr() as u64;
+    rec.ir().note_iter_class(u16::from(tuple), class);
     rec.emit(
         IrOp::NEWITER,
         IrType::OBJ.guarded(),
@@ -261,8 +269,12 @@ fn bytes_next(
     };
     guard_type_is(rec, it, ty)?;
     // An exact byte iterator stores its native byte source (any subtype) until exhaustion.
-    let sequence =
-        rec.emit(IrOp::FLOAD, IrType::OBJ.guarded(), it.0, Field::SeqItSequence as u16)?;
+    let sequence = rec.emit(
+        IrOp::FLOAD,
+        IrType::OBJ.guarded(),
+        it.0,
+        Field::SeqItSequence as u16,
+    )?;
     let index = rec.emit(IrOp::FLOAD, IrType::I64, it.0, Field::SeqItIndex as u16)?;
     let len = bytes_len(rec, sequence, source_type)?;
     rec.guard(IrOp::ABC, len, index)?;
@@ -1091,6 +1103,16 @@ fn row_of(rt: &Rt, iterator: Value) -> Option<Row> {
         if items.is_empty() || items.len() > FUSED_ROW {
             return None;
         }
+        // `zip(it, it)`: one iterator stepped twice per row. Each source's step reads its
+        // state before any is stored (all guards, then all stores), so aliased sources
+        // would read the same item: the interpreter's step takes them.
+        if items
+            .iter()
+            .enumerate()
+            .any(|(index, it)| items[..index].contains(it))
+        {
+            return None;
+        }
         let sources = items
             .iter()
             .map(|&it| leaf_of(rt, it))
@@ -1125,13 +1147,21 @@ fn row_sources(rec: &mut Recorder, it: IrRef, row: &Row, ty: Gc<Type>) -> RecRes
     let expected = ki64(rec, width)?;
     rec.guard(IrOp::EQ, len, expected)?;
     let first = rec.emit(IrOp::FREF, IrType::PTR, tuple.0, Field::TupleItem0 as u16)?;
-    (0..width)
+    let sources = (0..width)
         .map(|index| {
             let offset = ki64(rec, index)?;
             let at = aref(rec, first, offset)?;
             rec.emit(IrOp::ALOAD, IrType::OBJ.guarded(), at.0, 0)
         })
-        .collect()
+        .collect::<RecResult<Vec<_>>>()?;
+    // The sources were distinct objects at recording ([`row_of`]); a later `zip(it, it)`
+    // exits here (the steps read every source's state before storing any).
+    for (index, &source) in sources.iter().enumerate() {
+        for &earlier in &sources[..index] {
+            rec.guard(IrOp::NE, source, earlier)?;
+        }
+    }
+    Ok(sources)
 }
 
 /// What the next step of a row iterator finds ([`row_end`]).

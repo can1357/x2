@@ -24,7 +24,11 @@ fn bin(rec: &mut Recorder, op: IrOp, x: IrRef, y: IrRef) -> RecResult<IrRef> {
 }
 
 fn as_key(rec: &mut Recorder, input: IrRef, key: Value) -> RecResult<IrRef> {
-    let ty = if key.is_int() { IrType::INT } else { IrType::STR };
+    let ty = if key.is_int() {
+        IrType::INT
+    } else {
+        IrType::STR
+    };
     match rec.ir().ty(input).base() {
         IrType::VAL => rec.emit(IrOp::UNBOX, ty.guarded(), input.0, 0),
         IrType::I64 => narrow(rec, input),
@@ -153,7 +157,11 @@ pub(super) fn membership(
             base = slot;
         }
     }
-    let expected = if found { key_ref } else { kval(rec, Value::UNBOUND)? };
+    let expected = if found {
+        key_ref
+    } else {
+        kval(rec, Value::UNBOUND)?
+    };
     let at = table.at(rec, slot, true)?;
     guard_key(rec, at, expected)?;
     Ok(true)

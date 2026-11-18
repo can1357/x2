@@ -124,25 +124,25 @@ pub const TMP: Gpr = Gpr::R11;
 /// The floating-point scratch register.
 pub const FP_TMP: Xmm = Xmm::XMM15;
 /// The stack pointer; it points at spill slot 0 for the whole trace.
+///
+/// The trace addresses its frame from `rsp` only, so `x2_jit_enter`'s frame pointer `rbp` is
+/// an allocatable register: the trampoline saves it and its epilogue restores it.
 pub const SP: Gpr = Gpr::RSP;
-/// The frame pointer of `x2_jit_enter`, never allocated.
-pub const FP: Gpr = Gpr::RBP;
 
 /// Every GPR number 0-15.
 pub const ALL_GPRS: RegSet = RegSet(0xffff);
 /// Every XMM register number 32-47.
 pub const ALL_FPRS: RegSet = RegSet(0xffff << 32);
 
-/// Registers that never hold trace values: `rsp`, `rbp`, BASE, TH, `r11`, `xmm15`.
+/// Registers that never hold trace values: `rsp`, BASE, TH, `r11`, `xmm15`.
 pub const RESERVED: RegSet = RegSet::EMPTY
     .with(Gpr::RSP.code())
-    .with(Gpr::RBP.code())
     .with(BASE.code())
     .with(TH.code())
     .with(TMP.code())
     .with(xmm_number(FP_TMP));
 
-/// Allocatable GPRs: `rax rcx rdx rsi rdi r8 r9 r10 r13 r14 r15`.
+/// Allocatable GPRs: `rax rcx rdx rbp rsi rdi r8 r9 r10 r13 r14 r15`.
 pub const ALLOCATABLE_GPRS: RegSet = ALL_GPRS.minus(RESERVED);
 /// Allocatable XMM registers: `xmm0`-`xmm14`.
 pub const ALLOCATABLE_FPRS: RegSet = ALL_FPRS.minus(RESERVED);
@@ -163,7 +163,7 @@ pub const CALLER_SAVED: RegSet = RegSet::EMPTY
     .union(ALL_FPRS);
 /// Registers a System V call preserves: `rbx rbp r12-r15` (and `rsp`).
 pub const CALLEE_SAVED: RegSet = ALL_GPRS.minus(CALLER_SAVED).without(Gpr::RSP.code());
-/// Allocatable registers that survive helper calls: `r13 r14 r15`.
+/// Allocatable registers that survive helper calls: `rbp r13 r14 r15`.
 pub const ALLOCATABLE_CALLEE_SAVED: RegSet = ALLOCATABLE.intersect(CALLEE_SAVED);
 /// Allocatable registers a helper call clobbers (the call's scratch set).
 pub const SCRATCH: RegSet = ALLOCATABLE.intersect(CALLER_SAVED);

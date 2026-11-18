@@ -813,7 +813,7 @@ pub const fn imm_sequence(rd: Gpr, value: u64) -> Result<ImmSequence, EmitError>
         while set < 16 {
             if set.count_ones() == replaced {
                 let low = set.trailing_zeros();
-                let high = 31 - set.leading_zeros();
+                let high = set.ilog2();
                 let mut first = 0usize;
                 while first < choices.len() {
                     let mut second = 0usize;

@@ -12,8 +12,9 @@ use crate::ir::ops::{SLOAD_TYPECHECK, conv_mode};
 use crate::ir::verify::verify;
 use crate::ir::{ArgKind, CallId, SnapEntry};
 
-/// Helpers the tests call: a store anywhere, a pure function, an allocation, Python.
-static CALLS: [CallInfo; 4] = [
+/// Helpers the tests call: a store anywhere, a pure function, an allocation, Python, a store
+/// that stays inside dicts.
+static CALLS: [CallInfo; 5] = [
     CallInfo {
         name: "write",
         addr: 0,
@@ -41,6 +42,16 @@ static CALLS: [CallInfo; 4] = [
         args: &[ArgKind::Val],
         ret: IrType::VAL,
         effects: Effects::PYTHON,
+    },
+    CallInfo {
+        name: "dict_set",
+        addr: 0,
+        args: &[ArgKind::Val, ArgKind::Val, ArgKind::Val],
+        ret: IrType::VAL,
+        effects: Effects::ALLOC
+            .with(Effects::RAISE)
+            .with(Effects::STORE)
+            .with(Effects::STORE_DICT),
     },
 ];
 
@@ -341,6 +352,43 @@ fn identity_guards_spare_barriers_of_other_objects() {
 }
 
 #[test]
+fn a_fresh_function_has_its_code_and_its_parents_globals() {
+    // `NEWFUNC (code, spec, parent, w0, w1)`: `func.code` is the code constant's address,
+    // `func.globals`/`func.builtins` the parent's; other fields are not known.
+    let mut t = T::new();
+    let code = t.kobj(IrType::OBJ, 0x7000);
+    let spec = t.ki64(0);
+    let parent = t.emit(
+        IrOp::SLOAD,
+        IrType::FUNC.guarded(),
+        IrRef(0),
+        SLOAD_TYPECHECK,
+    );
+    let none = t.buf.kval(Value::NONE.to_bits()).expect("room");
+    let mut chain = code;
+    for arg in [spec, parent, none, none] {
+        chain = t.emit(IrOp::CARG, IrType::NIL, chain, arg.0);
+    }
+    let function = t.emit(IrOp::NEWFUNC, IrType::FUNC.guarded(), chain, 0);
+    let code_word = t
+        .fload(function, Field::FuncCode, IrType::PTR)
+        .expect("forwarded");
+    assert_eq!(t.buf.op(code_word), IrOp::KPTR);
+    assert_eq!(t.buf.payload(code_word), 0x7000);
+    let globals = t
+        .fload(function, Field::FuncGlobals, IrType::VAL)
+        .expect("forwarded");
+    assert_eq!(t.buf.op(globals), IrOp::FLOAD);
+    assert_eq!(t.buf.ins(globals).ref1(), parent);
+    assert_eq!(t.buf.ins(globals).op2, Field::FuncGlobals as u16);
+    assert_eq!(t.fload(function, Field::FuncDefaults, IrType::VAL), None);
+    // A call that may store kills what the allocation knew.
+    let five = t.kint(5);
+    t.call(IrOp::CALLS, IrType::NIL, five, 0);
+    assert_eq!(t.fload(function, Field::FuncCode, IrType::PTR), None);
+}
+
+#[test]
 fn dict_entries_are_their_own_alias_class() {
     // The inline probe's shape: key at `2b + 0`, value at `2b + 1` of `dict.entries`.
     let mut t = T::new();
@@ -560,10 +608,7 @@ fn sink_state_is_its_own_region() {
     // A raw address of unknown region may be anywhere.
     let items = t.emit(IrOp::FLOAD, IrType::PTR, list, Field::ListItems as u16);
     t.store(IrOp::XSTORE, items, five);
-    assert_eq!(
-        t.load(IrOp::XLOAD, IrType::FLT.guarded(), sum, word),
-        None
-    );
+    assert_eq!(t.load(IrOp::XLOAD, IrType::FLT.guarded(), sum, word), None);
 }
 
 #[test]
@@ -836,7 +881,9 @@ impl Env for FakeEnv {
                 0
             }
             1 => args[0].wrapping_add(1),
-            id if id == crate::helpers::FEED_FLOAT_SUM.0 || id == crate::helpers::FEED_INT_SUM.0 => {
+            id if id == crate::helpers::FEED_FLOAT_SUM.0
+                || id == crate::helpers::FEED_INT_SUM.0 =>
+            {
                 SINK
             }
             _ => {
@@ -1304,7 +1351,11 @@ fn memory(rng: &mut Rng) -> FakeEnv {
     let int = |v: u64| Value::int(v as i64).expect("immediate").to_bits();
     for (index, ty) in TYPES.into_iter().enumerate() {
         let version = if index == 0 { 7 } else { 7 + rng.below(2) };
-        env.store(ty + u64::from(Field::TypeVersion.offset()), Width::W32, version);
+        env.store(
+            ty + u64::from(Field::TypeVersion.offset()),
+            Width::W32,
+            version,
+        );
     }
     for addr in OBJECTS {
         env.store(addr, Width::W64, TYPES[rng.below(2) as usize]);
@@ -1371,7 +1422,10 @@ fn optimised_programs_behave_like_unoptimised_ones() {
         );
     }
     // The barrier rule fired (the comparison above checked something).
-    assert!(dropped_barriers > 100, "{dropped_barriers} barriers dropped");
+    assert!(
+        dropped_barriers > 100,
+        "{dropped_barriers} barriers dropped"
+    );
 }
 
 // ── differential test of raw memory regions ────────────────────────────────────────────
@@ -1450,12 +1504,8 @@ fn build_raw(steps: &[RawStep], optimise: bool) -> IrBuf {
     }
     // A raw pointer of unknown region (loaded from memory; it points at the sink).
     let cell = buf.kptr(POINTER).expect("room");
-    let unknown = buf
-        .emit(IrOp::XLOAD, IrType::PTR, cell.0, 3)
-        .expect("room");
-    let generator = buf
-        .emit(IrOp::SLOAD, IrType::VAL, 0, 0)
-        .expect("room");
+    let unknown = buf.emit(IrOp::XLOAD, IrType::PTR, cell.0, 3).expect("room");
+    let generator = buf.emit(IrOp::SLOAD, IrType::VAL, 0, 0).expect("room");
     let sum = buf
         .emit(
             IrOp::CALLN,
@@ -1641,4 +1691,88 @@ fn optimised_raw_programs_behave_like_unoptimised_ones() {
     }
     // Loads were forwarded across the stores the regions separate.
     assert!(forwarded > 1000, "{forwarded} loads forwarded");
+}
+
+#[test]
+fn str_bytes_are_their_own_region() {
+    // A str's inline bytes (`FREF s str.data` plus a checked byte index, json_encode's
+    // character loop) are inside the str after its fixed fields: no other field, inline value,
+    // known item array or frame slot; only `str.data` itself is their first byte.
+    let mut t = T::new();
+    let s = t.slot_obj(0);
+    let list = t.slot_obj(1);
+    let index = t.ki64(3);
+    let data = t.emit(IrOp::FREF, IrType::PTR, s, Field::StrData as u16);
+    let byte = t.emit(IrOp::ADD, IrType::PTR, data, index.0);
+    let variable = t.emit(IrOp::SLOAD, IrType::I64, IrRef(2), 0);
+    let at = t.emit(IrOp::ADD, IrType::PTR, data, variable.0);
+    let raw = |ptr| Loc::Raw { ptr, width: 1 };
+    let at_field = |obj, field| Loc::Field { obj, field };
+    for ptr in [data, byte, at] {
+        assert_eq!(
+            alias(&t.buf, at_field(list, Field::ListLen), raw(ptr)),
+            Alias::No
+        );
+        assert_eq!(
+            alias(&t.buf, at_field(s, Field::StrLength), raw(ptr)),
+            Alias::No
+        );
+        assert_eq!(
+            alias(&t.buf, at_field(s, Field::StrData), raw(ptr)),
+            Alias::May
+        );
+    }
+    let minus8 = t.ki64(-8);
+    let frame_word = t.emit(IrOp::ADD, IrType::PTR, IrRef::BASE, minus8.0);
+    assert_eq!(alias(&t.buf, raw(frame_word), raw(at)), Alias::No);
+    let items = t.emit(IrOp::FLOAD, IrType::PTR, list, Field::ListItems as u16);
+    assert_eq!(alias(&t.buf, raw(items), raw(at)), Alias::May);
+    // A list length survives a store into a str's bytes (a fresh string being built).
+    let len = t.emit(IrOp::FLOAD, IrType::I64, list, Field::ListLen as u16);
+    let zero = t.ki64(0);
+    t.store(IrOp::XSTORE, at, zero);
+    assert_eq!(t.fload(list, Field::ListLen, IrType::I64), Some(len));
+}
+
+#[test]
+fn dict_stores_kill_only_dict_memory() {
+    // A helper whose stores stay inside dicts (`dict_set`): a range iterator's fields, a list's
+    // items and a str's bytes survive it; a dict's fields, a dict's entries, an array of
+    // unknown owner and raw memory of unknown region do not.
+    let mut t = T::new();
+    let it = t.slot_obj(0);
+    let list = t.slot_obj(1);
+    let dict = t.slot_obj(2);
+    let current = t.emit(IrOp::FLOAD, IrType::INT, it, Field::RangeItCurrent as u16);
+    let items = t.emit(IrOp::FLOAD, IrType::PTR, list, Field::ListItems as u16);
+    let k0 = t.ki64(0);
+    let item_at = t.emit(IrOp::AREF, IrType::PTR, items, k0.0);
+    let item = t.emit(IrOp::ALOAD, IrType::VAL, item_at, 0);
+    let used = t.emit(IrOp::FLOAD, IrType::I64, dict, Field::DictUsed as u16);
+    let entries = t.emit(IrOp::FLOAD, IrType::PTR, dict, Field::DictEntries as u16);
+    let entry_at = t.emit(IrOp::AREF, IrType::PTR, entries, k0.0);
+    let entry = t.emit(IrOp::ALOAD, IrType::VAL, entry_at, 0);
+    let five = t.kint(5);
+    let args = t.emit(IrOp::CARG, IrType::NIL, dict, five.0);
+    let args = t.emit(IrOp::CARG, IrType::NIL, args, five.0);
+    t.call(IrOp::CALLS, IrType::VAL, args, 4);
+    assert_eq!(
+        t.load(IrOp::FLOAD, IrType::INT, it, Field::RangeItCurrent as u16),
+        Some(current)
+    );
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, item_at, 0), Some(item));
+    assert_eq!(
+        t.load(IrOp::FLOAD, IrType::I64, dict, Field::DictUsed as u16),
+        None
+    );
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, entry_at, 0), None);
+    // A store anywhere kills them all.
+    let again = t.emit(IrOp::FLOAD, IrType::INT, it, Field::RangeItCurrent as u16);
+    let args = t.emit(IrOp::CARG, IrType::NIL, list, five.0);
+    t.call(IrOp::CALLS, IrType::NIL, args, 0);
+    assert_ne!(
+        t.load(IrOp::FLOAD, IrType::INT, it, Field::RangeItCurrent as u16),
+        Some(again)
+    );
+    let _ = (used, entry);
 }

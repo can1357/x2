@@ -6,8 +6,10 @@
 //! sees which way the interpreter went and guards that direction, so the other one is the
 //! guard's exit (the interpreter re-executes the branch there). Truth tests are inline for
 //! `int` (`!= 0`), `float` (`!= 0.0`), the constants `True`/`False`/`None`, exact big ints and
-//! functions (always true) and exact `list`/`tuple`/`dict` (their length); every other kind
-//! goes through `CALLG`. `BR_CMP_*` guards numeric comparisons and identity; membership that
+//! functions (always true), exact `list`/`tuple`/`dict`/`str` (their length) and objects whose
+//! type has neither `__bool__` nor `__len__` (always true, under the type's version); every
+//! other kind goes through `CALLG`.
+//! `BR_CMP_*` guards numeric comparisons and identity; membership that
 //! needs no Python is the `contains` helper guarded to its recorded outcome; other kinds go
 //! through `CALLG`. Forward `JMP`s need nothing; the back edge is where the
 //! recorder closes the loop.
@@ -22,13 +24,29 @@ use crate::ir::{IrBuf, IrOp, IrRef, IrType};
 use crate::record::arith::{
     IdentityEquality, big_numbers, compare_guard, guard_identity_equality, numeric, unify,
 };
-use crate::record::{Abort, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, generic};
+use crate::record::{
+    Abort, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, calls, generic,
+};
 
-/// The truth test of slot `slot` of the current frame, or `None` when it needs Python
-/// (`__bool__`, `__len__`) or a length x2 has no field for (`str`).
+/// The truth test of slot `slot` of the current frame, or `None` when it needs a call
+/// (`__bool__`, `__len__`).
 fn truth(rec: &mut Recorder, slot: usize) -> RecResult<Option<Scratch>> {
     let value = rec.value(slot);
-    if matches!(value.kind(), Kind::Str | Kind::Obj | Kind::Special) {
+    if let Some(len) = calls::native_len(access::runtime(rec), value)
+        && calls::may_trace_native(rec, len)
+    {
+        // A native container (`collections.deque`): its length through the trace body.
+        let len = calls::emit_native_len(rec, slot, len)?;
+        return Ok(Some(Scratch {
+            x: len,
+            y: rec.kint(0)?,
+            mode: Mode::Test,
+        }));
+    }
+    if value.kind() == Kind::Obj {
+        return plain_object_truth(rec, slot, value);
+    }
+    if value.kind() == Kind::Special {
         return Ok(None);
     }
     let r = rec.get(slot)?;
@@ -65,7 +83,43 @@ fn truth(rec: &mut Recorder, slot: usize) -> RecResult<Option<Scratch>> {
         IrType::LIST => length(rec, Field::ListLen)?,
         IrType::TUPLE => length(rec, Field::TupleLen)?,
         IrType::DICT => length(rec, Field::DictUsed)?,
+        IrType::STR => {
+            if let Some(text) = super::join::known_text(rec, r) {
+                // Immutable contents: the outcome is a constant.
+                known(objects::string::len(text) != 0)
+            } else {
+                // A str's code-point count is a field; a `NEWSTR` reads it from its template.
+                let text = super::join::contents(rec, r);
+                let len = rec.emit(IrOp::FLOAD, IrType::I64, text.0, Field::StrLength as u16)?;
+                test(len, rec.ki64(0)?)
+            }
+        }
         _ => return Ok(None),
+    }))
+}
+
+/// The truth test of the heap object `value` in slot `slot`: always true when its type has
+/// neither `__bool__` nor `__len__` (`objects::number::truthy`'s last case), which the type's
+/// version guards (defining either one on the class or a base assigns a new version, and
+/// `__class__` assignment changes the type the guard loads); `None` when a slot exists.
+fn plain_object_truth(rec: &mut Recorder, slot: usize, value: Value) -> RecResult<Option<Scratch>> {
+    let ty = access::runtime(rec).type_of(value);
+    let version = ty.version.get();
+    if version == 0
+        || ty.slot(objects::Slot::Bool).is_some()
+        || ty.slot(objects::Slot::Len).is_some()
+    {
+        return Ok(None);
+    }
+    let r = rec.get(slot)?;
+    if rec.ty(r) != IrType::OBJ {
+        return Ok(None);
+    }
+    access::guard_type_version(rec, r, version)?;
+    Ok(Some(Scratch {
+        x: IrRef::NONE_OPERAND,
+        y: IrRef::NONE_OPERAND,
+        mode: Mode::Known(true),
     }))
 }
 

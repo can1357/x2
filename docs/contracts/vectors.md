@@ -23,6 +23,14 @@ are shared implementation modules, not generators. For a direct invocation:
 PYTHONDONTWRITEBYTECODE=1 /Users/can/.local/share/uv/python/cpython-3.14.6-macos-aarch64-none/bin/python3.14 corpus/vectors/gen_int_arithmetic.py
 ```
 
+Expectations hold for the machine that generated them: CPython's float operations use the CPU
+and the C library, which differ between platforms in two ways the vectors record. A NaN made from
+non-NaN operands (`inf - inf`, `0 * inf`, `divmod(inf, x)`) is the CPU's default NaN,
+`7ff8000000000000` on arm64 and `fff8000000000000` on x86-64; `**` calls the C library's `pow`,
+whose last-bit rounding differs (`9007199254740991 ** -1` is `3ca0000000000000` with macOS's
+libm, the correctly rounded `3ca0000000000001` with glibc). x2 does what the local CPython does,
+so run `cargo x vectors` on the machine that runs the vector test; `out/` is not committed.
+
 The stable interface is the schema and operation table, not line positions.
 There are deliberately repeated cases: random sampling and boundary grids
 intersect. Keep their order when comparing regenerated outputs.

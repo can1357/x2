@@ -4,12 +4,15 @@
 //! A recording that relies on a class, a dict's keys or a function staying as they are now
 //! registers the object here ([`depend`]) instead of comparing its version in machine code,
 //! where an invalidation closes every way into that code ([`Entry`]): from the start of a
-//! root trace without a loop (an invalidation patches its entry into a jump to exit 0) or of
-//! a side trace linked into its parent's exit stub (an invalidation unlinks it), up to the
-//! first call that may store or run Python (`CALLS` with those effects, `CALLG`). Past that
-//! call, in loop traces and in side traces entered through a fast exit block's tail, the
-//! recorder guards versions as before: code the trace called may have changed the object,
-//! and nothing but a guard sees that while the trace runs.
+//! root trace, a loop's included (an invalidation patches its entry into a jump to exit 0),
+//! or of a side trace linked into its parent's exit stub (an invalidation unlinks it), up to
+//! the first call that may store or run Python (`CALLS` with those effects, `CALLG`). Past
+//! that call, and in side traces entered through a fast exit block's tail, the recorder
+//! guards versions as before, and a loop root that recorded such a call guards each version it
+//! depends on again at its header (`Recorder::recheck_dependencies`): code the trace called
+//! may have changed the object, and nothing but a guard sees that while the trace runs (the
+//! next iteration's uses before its first call). Other threads, signals and finalizers act
+//! only at polls and exits, which leave the trace; re-entry meets the patched entry.
 //!
 //! When an object changes, the runtime's dependency hook ([`on_change`], installed as
 //! `Rt::set_jit_dep_hook`) reaches the engine, which takes the object's dependents from the
@@ -52,12 +55,13 @@ const PENDING: u32 = 0;
 /// How a recording's entry is closed when one of its dependencies changes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Entry {
-    /// It is not: the recording guards every version (a loop root, whose loop body runs
-    /// again after its calls; a side trace entered through a fast exit block's tail).
+    /// It is not: the recording guards every version (a side trace entered through a fast
+    /// exit block's tail).
     #[default]
     Checked,
-    /// A root without a loop: its entry is patched into a jump to exit 0, which must be its
-    /// first instruction's snapshot (nothing ran before it) and restore nothing.
+    /// A root trace (with or without a loop): its entry is patched into a jump to exit 0,
+    /// which must be its first instruction's snapshot (nothing ran before it) and restore
+    /// nothing.
     Patched,
     /// A side trace linked into its parent's exit stub: it is unlinked.
     Unlinked,
@@ -222,8 +226,10 @@ impl Inner {
     }
 }
 
-/// Makes the recording depend on the heap object `object` (a class, a dict's keys or a
-/// function) staying as it is now, when the engine allows it and an invalidation closes
+/// Makes the recording depend on the heap object `object` staying as it is now.
+///
+/// The object is a class, a dict's keys or a function. That happens when the engine allows
+/// it and an invalidation closes
 /// every way into the code being recorded (module docs): roots and registers the object and
 /// marks a dict for keys reports. False when the caller must guard the version instead. The
 /// caller has checked that the version it would guard is current.
@@ -262,9 +268,10 @@ pub fn depend(rec: &mut Recorder, object: Value) -> RecResult<bool> {
     Ok(true)
 }
 
-/// Guards that the constant heap object `object` (its constant `constant`) still has
-/// version `version` in its version field `field` (`type.version`, `func.version`), which
-/// reads `current` now: nothing when the trace may depend on the object ([`depend`]), else
+/// Guards that the constant heap object `object` still has version `version`.
+///
+/// `constant` is its constant; the version field `field` (`type.version`,
+/// `func.version`) reads `current` now. Nothing when the trace may depend on the object ([`depend`]), else
 /// `FLOAD field == K32`.
 ///
 /// # Errors
@@ -278,6 +285,7 @@ pub fn guard_version(
     current: u32,
 ) -> RecResult<()> {
     if version != 0 && current == version && depend(rec, object)? {
+        rec.note_dependency(constant, field, version);
         return Ok(());
     }
     let loaded = rec.emit(IrOp::FLOAD, IrType::U32, constant.0, field as u16)?;

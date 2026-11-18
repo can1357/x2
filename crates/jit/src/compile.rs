@@ -21,7 +21,7 @@ use crate::ir::{IrBuf, IrOp, IrType};
 use crate::listing::{Listing, TraceLayout};
 use crate::mcode::Reservation;
 use crate::record::{self, Finished, Link};
-use crate::trace::{Abort, BoxType, ExitKind, Placed, TraceSpec};
+use crate::trace::{Abort, BoxType, ExitKind, Loc, Placed, TraceSpec};
 
 #[cfg(target_arch = "aarch64")]
 use crate::asm::arm64::{assemble_into, fast_exits};
@@ -104,10 +104,13 @@ impl record::Backend for Compiler {
         // A root checks its own extent on entry. A side may rely only on room actually
         // guaranteed by its parent or checked in its head.
         let entry_room = if start.parent.is_none() { max_top } else { 0 };
-        // A link writes its last snapshot back in machine code, which cannot box a wide int
-        // (it may allocate a big int): such a trace leaves through that snapshot instead, as an
-        // exit (which boxes it), and a return link, whose snapshot lies in the caller's frame,
-        // is not installed.
+        // A link writes its last snapshot back in machine code, which cannot allocate a big
+        // int: it stores a wide int in the immediate range as an int and leaves through that
+        // snapshot otherwise (the exit boxes it; `store_link_value`): a `Stop` link, a call
+        // or up-recursion link (the stores come before its frames and depth are committed)
+        // and a return link (after BASE and the depth moved down, as its room check's exit).
+        // A generator call link is not installed: its `gen_push` committed the generator's
+        // frame earlier in the trace, which the snapshot does not describe.
         let wide_tail = ir.snaps().len().checked_sub(1).is_some_and(|last| {
             let mut entries = ir.snap_entries(last as u32).iter();
             let mut wide = false;
@@ -121,15 +124,12 @@ impl record::Backend for Compiler {
             }
             wide
         });
-        if wide_tail && matches!(link, Link::DownRec { .. }) {
-            return Err(Abort("wide int in a return link"));
-        }
         // A trace that stops at an instruction of its root frame (a side trace at an anchor,
         // an entry trace at a loop header) links to the trace anchored there, if any: it
         // writes its last snapshot back and jumps straight into it (docs/contracts/jit.md §14).
         // (A last snapshot inside inlined frames, `Recorder::close_inner`, names a pc of
         // another code: it leaves through its exit.)
-        let target = (link == Link::Stop && !wide_tail)
+        let target = (link == Link::Stop)
             .then(|| ir.snaps().last())
             .flatten()
             .filter(|snap| snap.depth == 0)
@@ -187,7 +187,6 @@ impl record::Backend for Compiler {
         // A call link enters the callee's entry trace with its frame pushed; a return link
         // pops the frame and continues in the caller's trace (docs/contracts/jit.md §14.1).
         let mut uprec = match link {
-            _ if wide_tail => None,
             Link::UpRec if start.parent.is_none() => Some(UpRecLink {
                 extent: max_top,
                 frames: max_frames,
@@ -263,6 +262,8 @@ impl record::Backend for Compiler {
             marks: engine.wants_listings(),
         };
         let mut loops = false;
+        // The loop's first instruction, from the entry (`None` without `LOOP`).
+        let mut loop_at = None;
         let mut listing = None;
         let title = |id: u32| {
             let at = crate::listing::code_title(start.code);
@@ -301,7 +302,8 @@ impl record::Backend for Compiler {
                         reservation,
                         (trace_id, start.code, &title),
                     )?;
-                    loops = looped;
+                    loops = looped.is_some();
+                    loop_at = looped;
                     listing = listed;
                     Ok(placed)
                 },
@@ -323,7 +325,8 @@ impl record::Backend for Compiler {
                     reservation,
                     (trace_id, start.code, &title),
                 )?;
-                loops = looped;
+                loops = looped.is_some();
+                loop_at = looped;
                 listing = listed;
                 Ok(placed)
             })?
@@ -377,6 +380,21 @@ impl record::Backend for Compiler {
             trace
                 .tail_code
                 .set(caller.as_ref().map(|caller| caller.code));
+            // A root whose entry can be overwritten (no back edge lands in the patch) lets
+            // the engine move or cut the links into it once it is retired. They guarantee its
+            // floor; its own recursion link checked only what the recording reached.
+            if start.parent.is_none()
+                && loop_at.is_none_or(|offset| offset >= crate::engine::ENTRY_PATCH_BYTES)
+            {
+                let room = if recursive {
+                    (floor.0.min(max_top), floor.1.min(max_frames))
+                } else {
+                    floor
+                };
+                trace.entry_link.set(Some(room));
+            }
+            // Links into the retired roots of this anchor continue here.
+            engine.adopt_links(&trace);
         }
         Ok(id)
     }
@@ -469,9 +487,9 @@ fn collector_keeps(code: Gc<Code>, pc: u32, slot: u32) -> bool {
 /// Whether a fast exit block can restore `entry`: anything but a wide-int constant beyond
 /// the immediate range (a wide int in a register is range-checked by the block, which leaves
 /// the big ones to the exit handler, jit-ir.md §2.1).
-fn fast_wide(entry: &crate::trace::RestoreEntry) -> bool {
+const fn fast_wide(entry: &crate::trace::RestoreEntry) -> bool {
     match (entry.ty, entry.loc) {
-        (BoxType::Wide, crate::trace::Loc::Const(bits)) => Value::int(bits as i64).is_some(),
+        (BoxType::Wide, Loc::Const(bits)) => Value::int(bits as i64).is_some(),
         _ => true,
     }
 }
@@ -482,9 +500,7 @@ fn fast_wide(entry: &crate::trace::RestoreEntry) -> bool {
 fn fast_store(store: &crate::trace::StoreRecord) -> bool {
     use crate::ir::FieldKind;
     use crate::ir::sunk::SunkTarget;
-    use crate::trace::Loc;
-    !matches!(store.object, Loc::Sunk(_))
-        && !matches!(store.value, Loc::Sunk(_))
+    !store.names_sunk()
         && store.ty != Some(BoxType::Wide)
         && match store.target {
             SunkTarget::Field(field) => {
@@ -505,7 +521,8 @@ fn fast_store(store: &crate::trace::StoreRecord) -> bool {
 /// entered there again, and not an entry trace's entry-guard exit, which the engine counts;
 /// a side trace passes its root's anchor as `AnchorKind::Loop`: its exit 0 is no entry guard);
 /// the placement with the runtime snapshots and every root (`roots` from the recording, plus
-/// the code's), whether the trace loops, and with [`Input::marks`] its listing (titled by
+/// the code's), the offset of the loop's first instruction from the entry when the trace
+/// loops, and with [`Input::marks`] its listing (titled by
 /// `title` of the trace's id; `code` is its root frame's code).
 fn assemble(
     engine: &Engine,
@@ -515,7 +532,7 @@ fn assemble(
     anchor: Option<(u32, AnchorKind)>,
     reservation: &mut Reservation<'_>,
     (trace_id, code, title): (u32, Gc<Code>, &dyn Fn(u32) -> String),
-) -> Result<(Placed, bool, Option<Listing>), Abort> {
+) -> Result<(Placed, Option<usize>, Option<Listing>), Abort> {
     let origin = reservation.lo().addr() as u64;
     // Assembly writes registers and RENAMEs into the IR: every attempt starts from the
     // recorded IR.
@@ -537,16 +554,35 @@ fn assemble(
             .enumerate()
             .filter(|&(exitno, snapshot)| {
                 snapshot.kind == ExitKind::Guard
-                    && snapshot.sunk.is_empty()
+                    // Sunk objects are materialised by the block's unsink call (as a side
+                    // trace's head does), but not inside inlined frames, and not as a
+                    // generator marker's object or image slot.
+                    && (snapshot.sunk.is_empty()
+                        || (snapshot.frames.is_empty()
+                            && snapshot.generators.iter().all(|generator| {
+                                !matches!(generator.object.loc, Loc::Sunk(_))
+                                    && generator
+                                        .slots
+                                        .iter()
+                                        .all(|entry| !matches!(entry.loc, Loc::Sunk(_)))
+                            })))
                     // Delayed stores (jit-ir.md §5.10) the blocks write: 64-bit fields and
-                    // inline values of live objects, no wide ints (both backends).
-                    && snapshot.stores.iter().all(fast_store)
+                    // inline values of live objects, no wide ints (both backends); the unsink
+                    // call makes those naming a sunk object.
+                    && snapshot
+                        .stores
+                        .iter()
+                        .all(|store| store.names_sunk() || fast_store(store))
                     // Wide ints (jit-ir.md §2.1): the block boxes those in the immediate range
                     // and takes the slow path for the others; a constant beyond it never fits.
                     && snapshot.entries.iter().all(fast_wide)
                     // Generator records are written back by the block, but not inside
                     // inlined function frames.
                     && (snapshot.generators.is_empty() || snapshot.frames.is_empty())
+                    // An asyncio task step's coroutine (ADR 0121): its exits undo the step.
+                    && snapshot.generators.first().is_none_or(|generator| {
+                        generator.flags & vm::generator::INFO_TASK_RESUMER == 0
+                    })
                     && snapshot
                         .generators
                         .iter()
@@ -582,6 +618,7 @@ fn assemble(
             stubs,
             &assembled.snapshots,
             &fast,
+            trace_id,
             counters,
             input.code_addr,
             &mut tails,
@@ -615,5 +652,6 @@ fn assemble(
         snapshots: assembled.snapshots,
         roots: all_roots,
     };
-    Ok((placed, assembled.loop_start.is_some(), listing))
+    let loop_at = assembled.loop_start.map(|at| at - assembled.start);
+    Ok((placed, loop_at, listing))
 }

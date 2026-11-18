@@ -94,6 +94,9 @@ pub struct Listing {
     loop_start: Option<usize>,
     /// Absolute addresses named in branch annotations (the baseline runtime stubs).
     symbols: Vec<(u64, &'static str)>,
+    /// Offset of the data after the code (a baseline function's constant pool), printed as
+    /// 64-bit words; `usize::MAX` without.
+    data: usize,
 }
 
 /// Where the parts of an assembled trace lie in its assembly buffer.
@@ -206,6 +209,7 @@ impl Listing {
             }),
             loop_start: layout.loop_start.map(at),
             symbols: Vec::new(),
+            data: usize::MAX,
         }
     }
 
@@ -243,7 +247,15 @@ impl Listing {
             stubs: None,
             loop_start: None,
             symbols,
+            data: usize::MAX,
         }
+    }
+
+    /// This listing with the bytes from offset `data` on printed as data (`.quad` words).
+    #[must_use]
+    pub const fn with_data(mut self, data: usize) -> Self {
+        self.data = data;
+        self
     }
 
     /// The disassembly of `code` (the listed bytes, executing at `origin`) with the notes
@@ -262,6 +274,16 @@ impl Listing {
         while at < code.len() {
             while let Some(note) = notes.next_if(|note| note.offset <= at) {
                 let _ = writeln!(out, "{}{}", prefix(note.kind), note.text);
+            }
+            if at >= self.data {
+                for word in code[at..].chunks(8) {
+                    let mut bytes = [0; 8];
+                    bytes[..word.len()].copy_from_slice(word);
+                    let value = u64::from_le_bytes(bytes);
+                    let _ = writeln!(out, "  {at:08x}  .quad {value:#018x}");
+                    at += 8;
+                }
+                break;
             }
             if let Some(&(_, exit)) = blocks.iter().find(|&&(offset, _)| offset == at) {
                 let _ = writeln!(out, ";; fast exit block of exit {exit}");
@@ -494,7 +516,9 @@ impl Sources {
     }
 }
 
-/// Publishes the listing of machine code `code` (its bytes, at their final address): to stdout
+/// Publishes the listing of machine code `code` (its bytes, at their final address).
+///
+/// It goes to stdout
 /// under `--jit-dump=asm`, after the code object's bytecode under `--jit-dump=bc` the first
 /// time any code of it is published, and to the profiler hooks.
 pub fn publish(listing: &Listing, code: &[u8], dump: u8) {

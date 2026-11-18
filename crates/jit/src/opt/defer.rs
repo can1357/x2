@@ -1,4 +1,6 @@
-//! Store deferral (jit-ir.md §5.10): stores a loop repeats into an object that lives across the
+//! Store deferral (jit-ir.md §5.10).
+//!
+//! Stores a loop repeats into an object that lives across the
 //! loop (a range iterator's `current`/`remaining`, an attribute updated in place) are removed
 //! from the trace and written by the exits instead.
 //!
@@ -18,7 +20,7 @@
 
 use super::mem::{Alias, Loc, alias_at, load_loc, store_loc};
 use crate::ir::sunk::{exit_allocates, is_alloc};
-use crate::ir::{IrBuf, IrOp, IrRef, RID_NONE, RID_SINK, SnapEntry, StoreTarget};
+use crate::ir::{Field, IrBuf, IrOp, IrRef, RID_NONE, RID_SINK, SnapEntry, StoreTarget};
 
 /// One deferred location.
 #[derive(Clone, Copy, Debug)]
@@ -41,6 +43,12 @@ fn place(buf: &IrBuf, r: IrRef) -> Option<(IrRef, StoreTarget, Loc)> {
         _ => return None,
     };
     match loc {
+        // A generator's image extent, state and resume pc stay in memory: an exit materialising
+        // objects may collect over the image they describe (jit-ir.md §11.4).
+        Loc::Field {
+            field: Field::GenImageTop | Field::GenState | Field::GenPc,
+            ..
+        } => None,
         Loc::Field { obj, field } => Some((obj, StoreTarget::Field(field as u16), loc)),
         Loc::Inline { obj, index, .. } => Some((obj, StoreTarget::Inline(index), loc)),
         _ => None,
@@ -51,6 +59,15 @@ fn place(buf: &IrBuf, r: IrRef) -> Option<(IrRef, StoreTarget, Loc)> {
 fn observes(buf: &IrBuf, r: IrRef, loc: Loc, own: (IrRef, IrRef)) -> bool {
     let ins = buf.ins(r);
     match ins.op() {
+        // A helper that reads only set and immutable memory sees a pending store only into a
+        // set (jit-ir.md §5.10).
+        IrOp::CALLL
+            if crate::helpers::table()
+                .get(usize::from(ins.op2))
+                .is_some_and(|info| info.effects.reads_only_sets()) =>
+        {
+            matches!(loc, Loc::Field { field, .. } if field.name().starts_with("set."))
+        }
         IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG => true,
         // A collection reads the object as memory has it (a list's `len` decides which items
         // it traces, an instance's `hdr.aux` its bound slots): no store may be pending there.

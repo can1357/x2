@@ -5,8 +5,9 @@
 //! line `<instruction> => <hex>` is parsed back into operands and mapped to one `Emitter` call
 //! whose output must equal the assembler's bytes; every line is exercised.
 
+mod support;
+
 use std::fs;
-use std::path::Path;
 
 use jit::emit::x64::{
     Alu, Cond, EmitError, Emitter, Ext, FpCmp, Gpr, Mem, Parity, PatchError, PdOp, Scale, Shift,
@@ -406,7 +407,7 @@ fn hex(bytes: &[u8]) -> String {
 
 #[test]
 fn every_golden_line_matches_the_system_assembler() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/x64");
+    let dir = support::goldens("x64");
     let mut files: Vec<_> = fs::read_dir(&dir)
         .expect("golden directory")
         .map(|entry| entry.expect("golden entry").path())
@@ -643,16 +644,17 @@ fn conditions_invert_and_fp_compares_handle_unordered() {
 
 #[test]
 fn register_sets_follow_the_contract() {
-    assert_eq!(target::ALLOCATABLE_GPRS.len(), 11);
+    assert_eq!(target::ALLOCATABLE_GPRS.len(), 12);
     assert_eq!(target::ALLOCATABLE_FPRS.len(), 15);
-    for reserved in [Gpr::RSP, Gpr::RBP, Gpr::RBX, Gpr::R12, Gpr::R11] {
+    for reserved in [Gpr::RSP, Gpr::RBX, Gpr::R12, Gpr::R11] {
         assert!(!target::ALLOCATABLE.contains(reserved.code()));
         assert!(target::RESERVED.contains(reserved.code()));
     }
     assert!(!target::ALLOCATABLE.contains(target::xmm_number(Xmm::XMM15)));
     assert_eq!(
         target::ALLOCATABLE_CALLEE_SAVED,
-        RegSet::gpr(Gpr::R13)
+        RegSet::gpr(Gpr::RBP)
+            .union(RegSet::gpr(Gpr::R13))
             .union(RegSet::gpr(Gpr::R14))
             .union(RegSet::gpr(Gpr::R15))
     );

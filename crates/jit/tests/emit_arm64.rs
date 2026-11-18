@@ -5,8 +5,9 @@
 //! `tools/golden_arm64.py` with `clang -c -target arm64-apple-macos`) is parsed by a small
 //! text-to-call mapper and encoded through `jit::emit::arm64`; the word must match exactly.
 
+mod support;
+
 use std::fs;
-use std::path::Path;
 
 use jit::emit::arm64::*;
 
@@ -701,7 +702,7 @@ fn encode(line: &str) -> R<u32> {
 
 #[test]
 fn every_golden_line_encodes_like_the_system_assembler() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/arm64");
+    let dir = support::goldens("arm64");
     let mut files: Vec<_> = fs::read_dir(&dir)
         .expect("golden directory")
         .map(|entry| entry.expect("golden entry").path())

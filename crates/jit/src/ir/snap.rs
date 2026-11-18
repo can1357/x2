@@ -10,7 +10,9 @@ pub const SNAP_SYNC: u8 = 0x01;
 /// replace a warm-up trace once; restoring the snapshot is unchanged.
 pub const SNAP_DICT_GET_MISS: u8 = 0x02;
 
-/// The exit resumes inside running generator frames (ADR 0117, jit-ir.md §5.8): the generator
+/// The exit resumes inside running generator frames (ADR 0117, jit-ir.md §5.8).
+///
+/// The generator
 /// markers, which come first, are followed by the function frame markers of the frames
 /// inlined above the innermost generator body, whose value entries are value-stack slots. The
 /// exit pushes each generator's `GEN` frame as its consumer's resume would (the marker's `aux`
@@ -173,23 +175,31 @@ pub enum StoreTarget {
     Field(u16),
     /// Instance inline value `i` (`ISTORE` through `IREF obj i`).
     Inline(u16),
+    /// Generator image slot `k` (`ASTORE` through `AREF (FREF g gen.image) KI64 k`; its value
+    /// is a sunk allocation, jit-ir.md §11.4).
+    Image(u16),
 }
 
 impl StoreTarget {
     /// Bit 16 of the code marks an inline value.
     const INLINE: u32 = 1 << 16;
+    /// Bit 17 of the code marks a generator image slot.
+    const IMAGE: u32 = 1 << 17;
 
     /// The entry's slot bits for this target.
     pub const fn code(self) -> u32 {
         match self {
             Self::Field(field) => field as u32,
             Self::Inline(index) => Self::INLINE | index as u32,
+            Self::Image(slot) => Self::IMAGE | slot as u32,
         }
     }
 
     /// The target of slot bits `code`.
     pub const fn from_code(code: u32) -> Self {
-        if code & Self::INLINE != 0 {
+        if code & Self::IMAGE != 0 {
+            Self::Image(code as u16)
+        } else if code & Self::INLINE != 0 {
             Self::Inline(code as u16)
         } else {
             Self::Field(code as u16)
@@ -226,7 +236,9 @@ impl FrameData {
 }
 
 /// The loop-frame pc published to `th.pc` before the instruction at `r` may allocate, raise or
-/// collect (jit-ir.md §6, §5.7, §5.8): the pc of its snapshot; inside inlined function frames
+/// collect.
+///
+/// See jit-ir.md §6, §5.7, §5.8: the pc of its snapshot; inside inlined function frames
 /// the loop frame's call instruction (the outermost marker's `resume - 1`); inside an inlined
 /// generator body the consumer's `ITER_NEXT` (the marker's `resume`); the trace's start pc
 /// before the first snapshot.

@@ -13,7 +13,7 @@ pub mod sunk;
 pub mod types;
 pub mod verify;
 
-pub use buf::{IrBuf, IrError};
+pub use buf::{IrBuf, IrError, RangeBound};
 pub use call::{ArgKind, CallId, CallInfo, Effects};
 pub use field::{Field, FieldKind};
 pub use ops::{IrOp, OpClass, OpInfo, Operand};

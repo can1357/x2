@@ -762,29 +762,28 @@ fn identity_tests_and_bitwise_operations_replay_exactly() {
 /// no allocating helper.
 #[test]
 fn wide_accumulators_loop_on_i64() {
-    for (name, start) in [("above", 1_i64 << 50)] {
-        let mut fixture = Fixture::new(Driver::Threaded);
-        let traces = record(&mut fixture, name, &[int(300)]);
-        let looping = traces
-            .iter()
-            .map(|trace| dump::dump(&trace.ir))
-            .find(|text| text.contains("LOOP"))
-            .expect("a looping trace");
-        assert!(
-            looping.contains("i64 ADDOV"),
-            "{name}: wide add in\n{looping}"
-        );
-        assert!(
-            !looping.contains("CALLA"),
-            "{name}: no allocating helper in\n{looping}"
-        );
-        let result = fixture.call(name, &[int(300)]);
-        assert_eq!(
-            objects::int::to_i64(result),
-            Some(start + 300 * 299 / 2),
-            "{name}"
-        );
-    }
+    let (name, start) = ("above", 1_i64 << 50);
+    let mut fixture = Fixture::new(Driver::Threaded);
+    let traces = record(&mut fixture, name, &[int(300)]);
+    let looping = traces
+        .iter()
+        .map(|trace| dump::dump(&trace.ir))
+        .find(|text| text.contains("LOOP"))
+        .expect("a looping trace");
+    assert!(
+        looping.contains("i64 ADDOV"),
+        "{name}: wide add in\n{looping}"
+    );
+    assert!(
+        !looping.contains("CALLA"),
+        "{name}: no allocating helper in\n{looping}"
+    );
+    let result = fixture.call(name, &[int(300)]);
+    assert_eq!(
+        objects::int::to_i64(result),
+        Some(start + 300 * 299 / 2),
+        "{name}"
+    );
 }
 
 /// A bool that flips every iteration is a type instability after one iteration (`true` at the
@@ -1052,7 +1051,7 @@ fn compiled_float_sums_match_cpython() {
     const EXPECTED: [(&str, [f64; 3]); 4] = [
         (
             "float_sum_big",
-            [0.300_000_000_000_000_04, 122.2, 7979.700_000_000_001],
+            [0.300_000_000_000_000_04, 122.2, 7_979.700_000_000_001],
         ),
         ("float_sum_start", [5.75, 617.75, 39940.25]),
         ("float_sum_mixed", [3.7, 489.7, 32039.7]),

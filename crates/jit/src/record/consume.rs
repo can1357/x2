@@ -27,7 +27,7 @@ use vm::generator::{GenKind, INFO_FEED_RESUMER};
 use super::access::{self, runtime};
 use super::{
     Abort, FRAME_HEADER_SLOTS, InlineFrame, Insn, Pending, RecResult, Recorder, Scratch, decode,
-    generic,
+    generic, live_of,
 };
 use crate::helpers;
 use crate::ir::{IrOp, IrRef, IrType};
@@ -199,8 +199,10 @@ pub(super) struct Consumer {
     native_sp: *const u8,
     /// The generator.
     deferred: DeferredGen,
-    /// The body's frame was entered in the consumer's nested driver.
+    /// The body's frame was entered by the consumer.
     entered: bool,
+    /// The join's body was entered without starting a nested driver.
+    same_driver: bool,
     /// The running sum.
     acc: Option<IrRef>,
     /// A collecting consumer's items so far (`val` refs; typed `str` for `join`).
@@ -226,6 +228,16 @@ impl Consumer {
     /// True once the body's frame was entered in the consumer's nested driver.
     pub(super) const fn entered(&self) -> bool {
         self.entered
+    }
+
+    /// Join can hand control to a fed generator in the same driver instead of stepping.
+    pub(super) const fn is_join(&self) -> bool {
+        matches!(self.kind, ConsumerKind::Join)
+    }
+
+    /// Its body's `RETURN` itself needs the recorder's `after` callback.
+    pub(super) const fn same_driver(&self) -> bool {
+        self.same_driver
     }
 }
 
@@ -330,7 +342,10 @@ impl Recorder {
         // In the loop frame or in inlined function frames (no generator body: the mark's
         // snapshot rebuilds plain frames only).
         let ready = mark.depth == self.frames.len()
-            && self.frames.iter().all(|frame| frame.generator.is_none())
+            && self
+                .frames
+                .iter()
+                .all(|frame| frame.generator.is_none() && !frame.context)
             && self.consumer.is_none()
             && self.run.is_none()
             && self.elided.is_none()
@@ -437,7 +452,7 @@ impl Recorder {
             return Ok(false);
         };
         let code = function.code();
-        let live = self.live_of(runtime(self), code)?;
+        let live = live_of(code)?;
         let ret_dst = u16::try_from(insn.a).map_err(|_| Abort("slot out of range"))?;
         self.snap_override = Some(self.snapshot_with(mark.pc, mark.slots)?);
         self.needsnap = true;
@@ -478,6 +493,8 @@ impl Recorder {
             seeded: false,
             created: true,
             asend: None,
+            context: false,
+            task: false,
         });
         self.code = code;
         self.baseslot = base_slot;
@@ -493,6 +510,7 @@ impl Recorder {
             native_sp: self.native_sp,
             deferred,
             entered: false,
+            same_driver: false,
             acc: None,
             items: Vec::new(),
             textual: None,
@@ -538,20 +556,21 @@ impl Recorder {
             .map_or(self.frame_base, |frame| frame.caller_base);
         // SAFETY: caller contract: the running frame's header is complete, its slot 0 is its
         // object when it runs resumable code; the call's frame is live.
-        let (fed, own) = unsafe {
+        let (flags, own) = unsafe {
             let info = vm::frame::header(st.base, abi::INFO_SLOT);
             (
-                abi::FrameInfo::from_value(info).flags() & INFO_FEED_RESUMER != 0,
+                abi::FrameInfo::from_value(info).flags(),
                 st.base.read() == *caller.add(generator_slot(&consumer.call)),
             )
         };
-        if !(fed && own) {
+        if !own || flags & INFO_FEED_RESUMER == 0 {
             return false;
         }
         // SAFETY: caller contract; only plain fields are read.
         let sp = unsafe { VmThread::from_thread(st.th) }.driver_native_sp();
         if let Some(consumer) = &mut self.consumer {
             consumer.entered = true;
+            consumer.same_driver = flags & vm::generator::INFO_JOIN_RESUMER != 0;
         }
         self.native_sp = sp;
         self.cur_base = st.base;
@@ -655,10 +674,7 @@ impl Recorder {
             ConsumerKind::Sorted => {
                 let textual = Gc::<Str>::exact(value).is_some();
                 let number = value.is_int_or_bool() || value.is_float();
-                let first = self
-                    .consumer
-                    .as_ref()
-                    .and_then(|consumer| consumer.textual);
+                let first = self.consumer.as_ref().and_then(|consumer| consumer.textual);
                 if let Some(consumer) = &mut self.consumer {
                     consumer.textual = Some(textual);
                 }
@@ -798,7 +814,7 @@ impl Recorder {
     }
 
     /// The consumer's `CALL` as the instruction being recorded again.
-    fn restore_call(&mut self, consumer: &Consumer) {
+    const fn restore_call(&mut self, consumer: &Consumer) {
         self.native_sp = consumer.native_sp;
         self.insn = Some(consumer.call);
         self.st = consumer.st;
@@ -810,11 +826,14 @@ impl Recorder {
         self.nested = 0;
     }
 
-    /// Gives the consumer's call back to `CALLG`: the body's frame and IR dropped, the
-    /// generator made (its exits resuming before the mark), then the call's `CALLG`. The
-    /// interpreter's run of the call goes on unrecorded.
-    pub(super) fn abandon_consumer(&mut self) -> RecResult<()> {
-        if self.consumer.as_ref().is_some_and(|consumer| consumer.nested) {
+    /// Rolls an unsupported consumer back to its call. The generator is made before the
+    /// call (with exits resuming at the mark), so it can be handed to a stitch or `CALLG`.
+    pub(super) fn rewind_consumer(&mut self) -> RecResult<Insn> {
+        if self
+            .consumer
+            .as_ref()
+            .is_some_and(|consumer| consumer.nested)
+        {
             // No `CALLG` below the loop frame.
             return Err(Abort("consumer in an inlined frame"));
         }
@@ -833,7 +852,13 @@ impl Recorder {
         self.deferred_gen = Some(consumer.deferred);
         self.materialize_deferred()?;
         self.mark = None;
-        generic::callg(self, &consumer.call)
+        Ok(consumer.call)
+    }
+
+    /// Gives the consumer back to `CALLG`, which runs the call and its nested driver.
+    pub(super) fn abandon_consumer(&mut self) -> RecResult<()> {
+        let call = self.rewind_consumer()?;
+        generic::callg(self, &call)
     }
 
     /// True when the consumer being recorded is a call of an inlined function's frame.

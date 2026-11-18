@@ -611,7 +611,15 @@ pub fn alias_at(buf: &IrBuf, a: Loc, b: Loc, at: Option<IrRef>) -> Alias {
             }
         }
         (Loc::Raw { ptr, .. }, other) | (other, Loc::Raw { ptr, .. })
-            if region(buf, raw_parts(buf, ptr).0) != Region::Unknown && heap_loc(buf, other) =>
+            if region(buf, raw_parts(buf, ptr).0) != Region::Unknown
+                && heap_loc(buf, other)
+                && !matches!(
+                    other,
+                    Loc::Field {
+                        field: Field::StrData,
+                        ..
+                    }
+                ) =>
         {
             Alias::No
         }
@@ -630,6 +638,10 @@ enum Region {
     /// A summing sink's state (`FEED_FLOAT_SUM`, `FEED_INT_SUM`): a local of the native
     /// `sum()` frame on the machine stack.
     Sink,
+    /// The inline bytes of a str (`FREF s str.data`, at any offset): inside the str object
+    /// after its fixed fields, so no field but `str.data` itself (the first byte), no inline
+    /// value, no item of a known array, no frame slot and no sink's state.
+    StrData,
     /// Anything else, including the heap.
     Unknown,
 }
@@ -640,8 +652,16 @@ fn region(buf: &IrBuf, base: IrRef) -> Region {
         return Region::Frame;
     }
     let ins = buf.ins(base);
+    let str_data = |r: IrRef| {
+        !r.is_const() && buf.op(r) == IrOp::FREF && buf.ins(r).op2 == Field::StrData as u16
+    };
     if ins.op() == IrOp::CALLN && (ins.op2 == FEED_FLOAT_SUM.0 || ins.op2 == FEED_INT_SUM.0) {
         Region::Sink
+    } else if !base.is_const()
+        && (str_data(base) || (ins.op() == IrOp::ADD && str_data(ins.ref1())))
+    {
+        // A variable offset is a byte index the trace checked against the length.
+        Region::StrData
     } else {
         Region::Unknown
     }
@@ -697,6 +717,7 @@ const fn is_call_point(op: IrOp) -> bool {
             | IrOp::NEWOBJ
             | IrOp::NEWITER
             | IrOp::NEWSTR
+            | IrOp::NEWFUNC
     )
 }
 
@@ -737,8 +758,10 @@ fn effects(calls: &[CallInfo], id: u16) -> Effects {
     )
 }
 
-/// Whether the call or allocation `ins` ends the validity of a load with lifetime `life`.
-fn kills(calls: &[CallInfo], life: Life, ins: IrIns) -> bool {
+/// Whether the call or allocation `ins` ends the validity of a load with lifetime `life`;
+/// `outside_dicts` when the load's memory is no dict memory ([`dict_memory`]), which a helper
+/// whose stores stay inside dicts (`Effects::STORE_DICT`, no `PYTHON`) leaves alone.
+fn kills(calls: &[CallInfo], life: Life, ins: IrIns, outside_dicts: bool) -> bool {
     let op = ins.op();
     match life {
         Life::Volatile => true,
@@ -748,10 +771,24 @@ fn kills(calls: &[CallInfo], life: Life, ins: IrIns) -> bool {
             IrOp::CALLG => true,
             IrOp::CALLS => {
                 let e = effects(calls, ins.op2);
-                e.contains(Effects::STORE) || e.contains(Effects::PYTHON)
+                let confined = e.contains(Effects::STORE_DICT) && outside_dicts;
+                (e.contains(Effects::STORE) && !confined) || e.contains(Effects::PYTHON)
             }
             _ => false,
         },
+    }
+}
+
+/// Whether `loc` may be memory a dict helper writes: a `dict.*` field, an item of a dict's
+/// entries or of an array of unknown owner, or raw memory of unknown region (index buffers).
+fn dict_memory(buf: &IrBuf, loc: Loc) -> bool {
+    match loc {
+        Loc::Field { field, .. } => field.name().starts_with("dict."),
+        Loc::Item { base, .. } => {
+            items_owner(buf, base).is_none_or(|(kind, _)| kind == Items::DictEntries)
+        }
+        Loc::Inline { .. } => false,
+        Loc::Raw { ptr, .. } => region(buf, raw_parts(buf, ptr).0) == Region::Unknown,
     }
 }
 
@@ -826,6 +863,7 @@ pub fn forward_load(
         return Ok(None);
     }
     let value_memory = reads_value(ins, loc);
+    let outside_dicts = !dict_memory(buf, loc);
     let floor = loc.anchor().max(IrRef::TH);
     let now = buf.nins();
     let mut r = now;
@@ -846,7 +884,7 @@ pub fn forward_load(
             }
         } else if op == ins.op() && other.op1 == ins.op1 && other.op2 == ins.op2 {
             return adapt(buf, ins, value_memory, r);
-        } else if is_call_point(op) && kills(calls, life, other) {
+        } else if is_call_point(op) && kills(calls, life, other, outside_dicts) {
             return Ok(None);
         }
     }
@@ -897,6 +935,17 @@ pub fn forward_load(
             let k = buf.kval(value.to_bits())?;
             adapt(buf, ins, value_memory, k)
         }
+        // A fresh sequence iterator's type is the list or tuple iterator class of its kind.
+        Loc::Field {
+            obj,
+            field: Field::HdrType,
+        } if obj == floor && buf.op(obj) == IrOp::NEWITER => {
+            let Some(class) = buf.iter_class(buf.ins(obj).op2) else {
+                return Ok(None);
+            };
+            let k = buf.kptr(class)?;
+            adapt(buf, ins, value_memory, k)
+        }
         // A fresh iterator holds its sequence at index 0.
         Loc::Field {
             obj,
@@ -910,6 +959,28 @@ pub fn forward_load(
         } if obj == floor && buf.op(obj) == IrOp::NEWITER => {
             let k = buf.ki64(0)?;
             adapt(buf, ins, value_memory, k)
+        }
+        // A fresh function (`make_function`) runs its code constant with its parent's globals
+        // and builtins, which nothing since the allocation changed.
+        Loc::Field { obj, field } if obj == floor && buf.op(obj) == IrOp::NEWFUNC => {
+            let Some([code, _, parent, _, _]) =
+                crate::ir::sunk::format_args(buf, buf.ins(obj).ref1())
+            else {
+                return Ok(None);
+            };
+            match field {
+                Field::FuncCode => {
+                    let k = buf.kptr(buf.payload(code))?;
+                    adapt(buf, ins, value_memory, k)
+                }
+                Field::FuncGlobals | Field::FuncBuiltins
+                    if buf.ty(parent).base() == IrType::FUNC =>
+                {
+                    let from_parent = buf.cse(IrOp::FLOAD, IrType::VAL, parent.0, field as u16)?;
+                    adapt(buf, ins, value_memory, from_parent)
+                }
+                _ => Ok(None),
+            }
         }
         _ => Ok(None),
     }
@@ -977,6 +1048,7 @@ pub fn barrier_needed(buf: &IrBuf, obj: IrRef) -> bool {
                 | IrOp::NEWOBJ
                 | IrOp::NEWITER
                 | IrOp::NEWSTR
+                | IrOp::NEWFUNC
                 | IrOp::CALLA
                 | IrOp::CALLS
                 | IrOp::CALLG
@@ -1043,7 +1115,9 @@ pub fn eliminate_store(
                     return Ok(StoreAction::Emit);
                 }
             }
-        } else if matches!(op, IrOp::CALLS | IrOp::CALLG) && kills(calls, Life::Mutable, other) {
+        } else if matches!(op, IrOp::CALLS | IrOp::CALLG)
+            && kills(calls, Life::Mutable, other, false)
+        {
             return Ok(StoreAction::Emit);
         }
     }

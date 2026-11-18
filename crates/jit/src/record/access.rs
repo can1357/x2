@@ -19,6 +19,7 @@ use objects::{BuiltinType, Gc, Rt, Slot, Type, TypeFlags, instance, set};
 use vm::code::AttrCache;
 use vm::function::frame_function;
 use vm::generator::GenState;
+use vm::jit_api::AnchorKind;
 use vm::module::{self, Module};
 
 use super::{
@@ -27,7 +28,7 @@ use super::{
 };
 use crate::helpers::{self, ir_ok};
 use crate::ir::ops::{DictProbeLayout, XLOAD_READONLY, XLOAD_VALUE, conv_mode};
-use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType, Operand};
+use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType, Operand, RangeBound};
 
 /// `AttrCache::index` of a plan without a `NoDict` shadow check.
 const NO_DICT_FIELD: u32 = u32::MAX;
@@ -128,11 +129,7 @@ pub(super) fn dict_slot(rt: &Rt, value: Value, slot: Slot) -> Option<Gc<Dict>> {
 }
 
 /// Guards a dict subclass's slot by its version; the exact dict tag already proves it.
-pub(super) fn guard_dict(
-    rec: &mut Recorder,
-    slot: usize,
-    dict: Gc<Dict>,
-) -> RecResult<IrRef> {
+pub(super) fn guard_dict(rec: &mut Recorder, slot: usize, dict: Gc<Dict>) -> RecResult<IrRef> {
     let receiver = rec.get(slot)?;
     if rec.value(slot).kind() != Kind::Dict {
         guard_type_version(rec, receiver, dict.ty().version.get())?;
@@ -295,6 +292,7 @@ fn guard_keys_version(
         && mapping.keys_version.get() == version
         && crate::deps::depend(rec, mapping.value(runtime(rec)))?
     {
+        rec.note_dependency(dict, Field::DictKeysVersion, version);
         return Ok(());
     }
     let loaded = rec.emit(
@@ -685,7 +683,9 @@ fn native_getter(rec: &mut Recorder, insn: &Insn, object: Value) -> RecResult<()
         // A generator whose body the trace inlined runs in the interpreter's eyes, but its
         // object says suspended until an exit pushes its frame (ADR 0117): `gi_running`,
         // `gi_frame` and the like would read wrong in a callee of the body.
-        return Err(Abort("generator attribute inside an inlined generator body"));
+        return Err(Abort(
+            "generator attribute inside an inlined generator body",
+        ));
     }
     let code = rec.code();
     let Some(name) = code.attr_sites().get(insn.c).map(|site| site.name) else {
@@ -759,21 +759,32 @@ fn probed_load(rec: &Recorder, insn: &Insn, object: Value, method: bool) -> Opti
         {
             return Some((type_version, Load::Namespace(name)));
         }
-        objects::attrs::LoadPlan::Field { type_version, field }
-            if !method && instance_fields(rt, object, field).is_none() =>
-        {
+        objects::attrs::LoadPlan::Field {
+            type_version,
+            field,
+        } if !method && instance_fields(rt, object, field).is_none() => {
             let bound = !instance::field(rt, object, field).is_unbound();
             return bound.then_some((type_version, Load::NativeField(field)));
         }
-        objects::attrs::LoadPlan::ClassValue { type_version, value, shadow }
-            if !method && native_unshadowed(rt, object, name, shadow) =>
-        {
+        objects::attrs::LoadPlan::ClassValue {
+            type_version,
+            value,
+            shadow,
+        } if !method && native_unshadowed(rt, object, name, shadow) => {
             return Some((type_version, Load::NativeUnshadowed { name, value }));
         }
-        objects::attrs::LoadPlan::Method { type_version, function, shadow }
-            if method && native_unshadowed(rt, object, name, shadow) =>
-        {
-            return Some((type_version, Load::NativeUnshadowed { name, value: function }));
+        objects::attrs::LoadPlan::Method {
+            type_version,
+            function,
+            shadow,
+        } if method && native_unshadowed(rt, object, name, shadow) => {
+            return Some((
+                type_version,
+                Load::NativeUnshadowed {
+                    name,
+                    value: function,
+                },
+            ));
         }
         objects::attrs::LoadPlan::Field {
             type_version,
@@ -812,7 +823,12 @@ fn probed_load(rec: &Recorder, insn: &Insn, object: Value, method: bool) -> Opti
     load_plan(rt, object, words).map(|plan| (words.version, plan))
 }
 
-fn native_unshadowed(rt: &Rt, object: Value, name: Value, shadow: objects::attrs::ShadowCheck) -> bool {
+fn native_unshadowed(
+    rt: &Rt,
+    object: Value,
+    name: Value,
+    shadow: objects::attrs::ShadowCheck,
+) -> bool {
     matches!(shadow, objects::attrs::ShadowCheck::NoDict { .. })
         && Gc::<Instance>::downcast(object).is_none()
         && objects::attrs::existing_dict(rt, object)
@@ -865,10 +881,10 @@ fn accessor(rec: &mut Recorder, insn: &Insn, load: bool) -> RecResult<()> {
 /// untouched, as in the interpreter. The rest through `CALLG`.
 pub(super) fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let object = rec.value(insn.b);
-    if !matches!(
-        insn.form,
-        Op::LOAD_METHOD_FUNC | Op::LOAD_METHOD_POLY | Op::LOAD_METHOD_MODULE
-    ) && let Some(plan) = wrapper_plan(rec, insn)
+    // (The interpreter also stages a `staticmethod`/`classmethod` as `LOAD_METHOD_FUNC`, with
+    // the wrapper as its cached value: what the site finds decides, not its form.)
+    if insn.form != Op::LOAD_METHOD_MODULE
+        && let Some(plan) = wrapper_plan(rec, insn)
     {
         return wrapper_method(rec, insn, plan);
     }
@@ -893,10 +909,14 @@ pub(super) fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 }
 
 /// A `staticmethod`/`classmethod` class attribute reached by `LOAD_METHOD`, resolved at
-/// recording (the interpreter keeps such sites generic).
+/// recording (whatever form the interpreter staged the site in).
 #[derive(Clone, Copy)]
 struct WrapperPlan {
-    /// The callable the wrapper holds.
+    /// The wrapper (fixed by the version guard: the class attribute).
+    wrapper: Value,
+    /// Its inline capacity (where its trailing fields start).
+    capacity: u32,
+    /// The callable the wrapper holds (its `__init__` can replace it: guarded).
     callable: Value,
     /// A `classmethod` (the class goes to A+2) rather than a `staticmethod` (`NO_SELF`).
     class_method: bool,
@@ -944,6 +964,7 @@ fn wrapper_plan(rec: &Recorder, insn: &Insn) -> Option<WrapperPlan> {
         return None;
     };
     let callable = objects::descr::wrapped_callable(rt, found).filter(|value| !value.is_none())?;
+    let capacity = instance_fields(rt, found, objects::descr::WRAPPED_CALLABLE_FIELD)?;
     let shadow = if class.is_some() {
         None
     } else {
@@ -955,6 +976,8 @@ fn wrapper_plan(rec: &Recorder, insn: &Insn) -> Option<WrapperPlan> {
         }
     };
     Some(WrapperPlan {
+        wrapper: found,
+        capacity,
         callable,
         class_method,
         on_class: class.is_some(),
@@ -998,6 +1021,17 @@ fn wrapper_method(rec: &mut Recorder, insn: &Insn, plan: WrapperPlan) -> RecResu
         let ty = rt.type_of(rec.value(insn.b));
         rec.kobj(ty.value(rt))?
     };
+    // The wrapper's callable now (`staticmethod.__init__` may have replaced it since).
+    let wrapper = rec.kobj(plan.wrapper)?;
+    let at = field_ref(
+        rec,
+        wrapper,
+        plan.capacity,
+        objects::descr::WRAPPED_CALLABLE_FIELD,
+    )?;
+    let held = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    let expected = kval(rec, plan.callable)?;
+    rec.guard(IrOp::EQ, held, expected)?;
     let callable = rec.constant(plan.callable)?;
     let second = if plan.class_method {
         class
@@ -1022,9 +1056,6 @@ pub(super) fn store_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     };
     match insn.form {
-        Op::STORE_ATTR_SLOT if site.aux_version == INSTANCE_FIELDS => {
-            store_field(rec, insn, site.type_version, site.index)
-        }
         Op::STORE_ATTR_DICT => store_inline(rec, insn, site.type_version, site.index),
         Op::STORE_ATTR_SLOT => store_field(rec, insn, site.type_version, site.index),
         Op::STORE_ATTR_NAMESPACE => store_namespace(rec, insn, site.type_version, site.name),
@@ -1239,16 +1270,23 @@ fn seq_items(rec: &mut Recorder, seq: Seq, object: IrRef) -> RecResult<IrRef> {
     }
 }
 
-/// The address and physical index of item `key` of the sequence `object`, behind the guards
-/// (`CONV int→i64`, the negative-index fix-up, `ABC`).
-fn item_ref(rec: &mut Recorder, seq: Seq, object: IrRef, key: Key) -> RecResult<(IrRef, IrRef)> {
+/// The address and physical index of item `key` of the sequence `object` (of length
+/// `len_now` at recording), behind the guards (`CONV int→i64`, the negative-index fix-up,
+/// `ABC`).
+fn item_ref(
+    rec: &mut Recorder,
+    seq: Seq,
+    object: IrRef,
+    key: Key,
+    len_now: usize,
+) -> RecResult<(IrRef, IrRef)> {
     let len = seq_len(rec, seq, object)?;
-    let index = checked_index(rec, len, key)?;
+    let index = checked_index(rec, len, key, len_now)?;
     let items = seq_items(rec, seq, object)?;
     Ok((aref(rec, items, index)?, index))
 }
 
-fn checked_index(rec: &mut Recorder, len: IrRef, key: Key) -> RecResult<IrRef> {
+fn checked_index(rec: &mut Recorder, len: IrRef, key: Key, len_now: usize) -> RecResult<IrRef> {
     let index = match key {
         Key::Slot { key, negative } => {
             let mode = conv_mode(IrType::INT, IrType::I64);
@@ -1259,6 +1297,7 @@ fn checked_index(rec: &mut Recorder, len: IrRef, key: Key) -> RecResult<IrRef> {
                 rec.emit(IrOp::ADD, IrType::I64, raw.0, len.0)?
             } else {
                 rec.guard(IrOp::GE, raw, zero)?;
+                range_bound(rec, key, len, len_now)?;
                 raw
             }
         }
@@ -1274,7 +1313,11 @@ fn checked_index(rec: &mut Recorder, len: IrRef, key: Key) -> RecResult<IrRef> {
 
 /// The length of a guarded bytes or bytearray source.
 pub(super) fn bytes_len(rec: &mut Recorder, source: IrRef, ty: BuiltinType) -> RecResult<IrRef> {
-    let field = if ty == BuiltinType::Bytes { Field::BytesLen } else { Field::ByteArrayLen };
+    let field = if ty == BuiltinType::Bytes {
+        Field::BytesLen
+    } else {
+        Field::ByteArrayLen
+    };
     rec.emit(IrOp::FLOAD, IrType::I64, source.0, field as u16)
 }
 
@@ -1286,13 +1329,29 @@ pub(super) fn byte_at(
     index: IrRef,
 ) -> RecResult<IrRef> {
     let (data, flags) = if ty == BuiltinType::Bytes {
-        (rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::BytesData as u16)?, XLOAD_READONLY)
+        (
+            rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::BytesData as u16)?,
+            XLOAD_READONLY,
+        )
     } else {
-        (rec.emit(IrOp::FLOAD, IrType::PTR, source.0, Field::ByteArrayData as u16)?, 0)
+        (
+            rec.emit(
+                IrOp::FLOAD,
+                IrType::PTR,
+                source.0,
+                Field::ByteArrayData as u16,
+            )?,
+            0,
+        )
     };
     let at = rec.emit(IrOp::ADD, IrType::PTR, data.0, index.0)?;
     let b = rec.emit(IrOp::XLOAD, IrType::U8, at.0, flags)?;
-    let raw = rec.emit(IrOp::CONV, IrType::I64, b.0, conv_mode(IrType::U8, IrType::I64))?;
+    let raw = rec.emit(
+        IrOp::CONV,
+        IrType::I64,
+        b.0,
+        conv_mode(IrType::U8, IrType::I64),
+    )?;
     narrow(rec, raw)
 }
 
@@ -1302,6 +1361,140 @@ pub(super) fn bytes_equal(rec: &mut Recorder, a: IrRef, b: IrRef) -> RecResult<I
     let missing = kval(rec, Value::MISSING)?;
     rec.guard(IrOp::NE, result, missing)?;
     Ok(result)
+}
+
+/// Items a range iterator must have left at recording for a range bound (`range_bound`).
+const RANGE_BOUND_ITEMS: i64 = 16;
+
+/// When the index `key` is the loop's range iterator's item (the loop's `ITER_NEXT` writes it:
+/// the slot's `SLOAD`, or the step's `FLOAD it rangeit.current`) and every
+/// item the iterator has left is in range now, guards that once (jit-ir.md §11.2) and records
+/// the bound: the loop body then drops the checks of later items against the same, unchanged
+/// length (`opt::loop_`).
+fn range_bound(rec: &mut Recorder, key: IrRef, len: IrRef, len_now: usize) -> RecResult<()> {
+    if key.is_const()
+        || rec.depth() != 0
+        || rec.baseslot != 0
+        || rec.snap_override.is_some()
+        || rec.elided.is_some()
+        || rec.start.kind != AnchorKind::Loop
+        || rec.start.parent.is_some()
+    {
+        return Ok(());
+    }
+    // The loop's `ITER_NEXT`: at the header, or (a rotated `for` loop) the back edge itself.
+    let iter_next = |pc: u32| super::decode(rec.code(), pc).filter(|i| i.op == Op::ITER_NEXT);
+    let Some(header) = iter_next(rec.header).or_else(|| iter_next(rec.latch)) else {
+        return Ok(());
+    };
+    // The iterator and its state now: the items it has left are `current + k * step` for
+    // `k < remaining`, the last one `current + (remaining - 1) * step`.
+    let Some((current, step, remaining)) = range_state(rec.value(header.b)) else {
+        return Ok(());
+    };
+    let Some(it) = heap_ref(rec, header.b)? else {
+        return Ok(());
+    };
+    let item = rec.ir().ins(key);
+    let loaded =
+        item.op() == IrOp::FLOAD && item.op1 == it.0 && item.op2 == Field::RangeItCurrent as u16;
+    let mut slot = key;
+    if rec.ir().op(slot) == IrOp::UNBOX {
+        slot = rec.ir().ins(slot).ref1();
+    }
+    let slot_ins = rec.ir().ins(slot);
+    let from_slot =
+        !slot.is_const() && slot_ins.op() == IrOp::SLOAD && usize::from(slot_ins.op1) == header.a;
+    if !(loaded || from_slot)
+        || rec
+            .ir()
+            .range_bounds()
+            .iter()
+            .any(|bound| bound.iterator == it && bound.len == len)
+    {
+        return Ok(());
+    }
+    let Some(last) = remaining
+        .checked_sub(1)
+        .and_then(|r| r.checked_mul(step))
+        .and_then(|offset| offset.checked_add(current))
+    else {
+        return Ok(());
+    };
+    let ascending = step > 0;
+    // The lowest and the highest index the guards check: ascending `current` and `last`;
+    // descending `last` and `current - step` (the item just yielded, at least `current`).
+    let in_range = |index: i64| usize::try_from(index).is_ok_and(|index| index < len_now);
+    let (low_now, high_now) = if ascending {
+        (current, last)
+    } else {
+        (last, current.saturating_sub(step))
+    };
+    // The bound costs about as much as the checks of two items: a loop with only a few items
+    // left at recording (an inner `range(3)`, entered once per outer iteration) runs better
+    // without it.
+    if remaining < RANGE_BOUND_ITEMS || !in_range(low_now) || !in_range(high_now) {
+        return Ok(());
+    }
+    let ty = runtime(rec).ty(BuiltinType::RangeIterator);
+    guard_type_is(rec, it, ty)?;
+    let int = IrType::INT.guarded();
+    let current_ref = rec.emit(IrOp::FLOAD, int, it.0, Field::RangeItCurrent as u16)?;
+    let step_ref = rec.emit(IrOp::FLOAD, int, it.0, Field::RangeItStep as u16)?;
+    let remaining_ref = rec.emit(IrOp::FLOAD, int, it.0, Field::RangeItRemaining as u16)?;
+    let zero = ir_ok(rec.ir().kint(0))?;
+    rec.guard(if ascending { IrOp::GT } else { IrOp::LT }, step_ref, zero)?;
+    let mode = conv_mode(IrType::INT, IrType::I64);
+    let first64 = rec.emit(IrOp::CONV, IrType::I64, current_ref.0, mode)?;
+    let step64 = rec.emit(IrOp::CONV, IrType::I64, step_ref.0, mode)?;
+    let remaining64 = rec.emit(IrOp::CONV, IrType::I64, remaining_ref.0, mode)?;
+    let one = ki64(rec, 1)?;
+    let before_last = rec.emit(IrOp::SUB, IrType::I64, remaining64.0, one.0)?;
+    let offset = rec.emit(IrOp::MUL, IrType::I64, before_last.0, step64.0)?;
+    let last_ref = rec.emit(IrOp::ADD, IrType::I64, first64.0, offset.0)?;
+    let (low, high, previous) = if ascending {
+        (first64, last_ref, IrRef::NONE_OPERAND)
+    } else {
+        let previous = rec.emit(IrOp::SUB, IrType::I64, first64.0, step64.0)?;
+        (last_ref, previous, previous)
+    };
+    let zero64 = ki64(rec, 0)?;
+    let low_guard = rec.emit(IrOp::GE, IrType::NIL.guarded(), low.0, zero64.0)?;
+    let high_guard = rec.emit(IrOp::ABC, IrType::NIL.guarded(), len.0, high.0)?;
+    rec.ir().add_range_bound(RangeBound {
+        iterator: it,
+        len,
+        current: key,
+        ascending,
+        members: [
+            step64,
+            remaining64,
+            before_last,
+            offset,
+            last_ref,
+            previous,
+            low_guard,
+            high_guard,
+        ],
+    });
+    Ok(())
+}
+
+/// `(current, step, remaining)` of an exact range iterator whose state is immediate ints.
+fn range_state(iterator: Value) -> Option<(i64, i64, i64)> {
+    let range = Gc::<objects::range::RangeIter>::downcast(iterator)?;
+    if !objects::range::is_small_iterator(range) {
+        return None;
+    }
+    let read = |offset: usize| {
+        // SAFETY: an exact range iterator with immediate state holds three `Value` cells at
+        // these offsets (`objects::range::RangeIter`), live while its frame slot holds it.
+        unsafe { iterator.as_ptr::<u8>().add(offset).cast::<Value>().read() }
+    };
+    let current = read(objects::range::RangeIter::CURRENT_OFFSET);
+    let step = read(objects::range::RangeIter::STEP_OFFSET);
+    let remaining = read(objects::range::RangeIter::REMAINING_OFFSET);
+    Some((current.as_int(), step.as_int(), remaining.as_int()))
 }
 
 /// The exact Python function a type slot of `object`'s type holds when it takes `arity`
@@ -1348,7 +1541,12 @@ fn key_operand(rec: &mut Recorder, insn: &Insn, key: Value, constant: bool) -> R
 
 /// Load the cached one-character string for an in-range index into an inline Latin-1 str.
 fn latin1_str_item(rec: &mut Recorder, receiver: IrRef, key: Key) -> RecResult<IrRef> {
-    let len = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::StrLength as u16)?;
+    let len = rec.emit(
+        IrOp::FLOAD,
+        IrType::I64,
+        receiver.0,
+        Field::StrLength as u16,
+    )?;
     let (raw, negative) = match key {
         Key::Const(key) => (ki64(rec, key)?, key < 0),
         Key::Slot { key, negative } => {
@@ -1417,13 +1615,12 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some((key, constant)) = item_key(rec, insn) else {
         return generic::callg(rec, insn);
     };
-    let sequence_hit = sequence(object)
-        .filter(|&(_, len)| key.is_int() && position(key.as_int(), len).is_some())
-        .map(|(seq, _)| seq);
-    if let Some(seq) = sequence_hit {
+    let sequence_hit =
+        sequence(object).filter(|&(_, len)| key.is_int() && position(key.as_int(), len).is_some());
+    if let Some((seq, len_now)) = sequence_hit {
         let receiver = rec.get(insn.b)?;
         let key = int_key(rec, insn, key, constant)?;
-        let (at, _) = item_ref(rec, seq, receiver, key)?;
+        let (at, _) = item_ref(rec, seq, receiver, key, len_now)?;
         let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
         rec.set(insn.a, value);
         return Ok(());
@@ -1435,7 +1632,12 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         guard_type_is(rec, receiver, runtime(rec).ty(ty))?;
         let key = int_key(rec, insn, key, constant)?;
         let len = bytes_len(rec, receiver, ty)?;
-        let index = checked_index(rec, len, key)?;
+        let index = checked_index(
+            rec,
+            len,
+            key,
+            objects::bytes::len(object).expect("byte storage"),
+        )?;
         let value = byte_at(rec, receiver, ty, index)?;
         rec.set(insn.a, value);
         return Ok(());
@@ -1506,8 +1708,7 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         key,
         (!constant).then_some(insn.c),
         false,
-    )?
-    {
+    )? {
         let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
         rec.set(insn.a, value);
         return Ok(());
@@ -1598,7 +1799,12 @@ fn dict_probe(
     let loaded_mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
     let expected_mode = ir_ok(rec.ir().k32(IrType::U8, u32::from(mode)))?;
     rec.guard(IrOp::EQ, loaded_mode, expected_mode)?;
-    let slots = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::DictSlots as u16)?;
+    let slots = rec.emit(
+        IrOp::FLOAD,
+        IrType::I64,
+        receiver.0,
+        Field::DictSlots as u16,
+    )?;
     let (lower, upper) = layout.slot_bounds();
     let upper = ki64(rec, upper)?;
     rec.guard(IrOp::ULE, slots, upper)?;
@@ -1609,8 +1815,18 @@ fn dict_probe(
     let mask = rec.emit(IrOp::SUB, IrType::I64, slots.0, one.0)?;
     let boxed = rec.boxed(key_ref)?;
     let flags = ir_ok(rec.ir().k32(IrType::U32, layout.bits()))?;
-    let entries = rec.emit(IrOp::FLOAD, IrType::PTR, receiver.0, Field::DictEntries as u16)?;
-    let indices = rec.emit(IrOp::FLOAD, IrType::PTR, receiver.0, Field::DictIndices as u16)?;
+    let entries = rec.emit(
+        IrOp::FLOAD,
+        IrType::PTR,
+        receiver.0,
+        Field::DictEntries as u16,
+    )?;
+    let indices = rec.emit(
+        IrOp::FLOAD,
+        IrType::PTR,
+        receiver.0,
+        Field::DictIndices as u16,
+    )?;
     let args = rec.emit(IrOp::CARG, IrType::NIL, indices.0, boxed.0)?;
     let args = rec.emit(IrOp::CARG, IrType::NIL, args.0, hash.0)?;
     let args = rec.emit(IrOp::CARG, IrType::NIL, args.0, mask.0)?;
@@ -1630,13 +1846,23 @@ fn dict_entry_word(rec: &mut Recorder, entry: IrRef, layout: DictProbeLayout) ->
     rec.emit(IrOp::MUL, IrType::I64, entry.0, stride.0)
 }
 
-fn store_dict_field(rec: &mut Recorder, receiver: IrRef, field: Field, value: IrRef) -> RecResult<()> {
+fn store_dict_field(
+    rec: &mut Recorder,
+    receiver: IrRef,
+    field: Field,
+    value: IrRef,
+) -> RecResult<()> {
     let address = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, field as u16)?;
     rec.emit(IrOp::FSTORE, IrType::NIL, address.0, value.0)?;
     Ok(())
 }
 
-fn adjust_dict_field(rec: &mut Recorder, receiver: IrRef, field: Field, delta: i64) -> RecResult<()> {
+fn adjust_dict_field(
+    rec: &mut Recorder,
+    receiver: IrRef,
+    field: Field,
+    delta: i64,
+) -> RecResult<()> {
     let count = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, field as u16)?;
     let delta = ki64(rec, delta)?;
     let count = rec.emit(IrOp::ADD, IrType::I64, count.0, delta.0)?;
@@ -1670,12 +1896,13 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     };
     let list_hit = Gc::<List>::exact(object)
-        .is_some_and(|items| key.is_int() && position(key.as_int(), list::len(items)).is_some());
-    if list_hit {
+        .map(list::len)
+        .filter(|&len| key.is_int() && position(key.as_int(), len).is_some());
+    if let Some(len_now) = list_hit {
         let receiver = rec.get(insn.b)?;
         let index = int_key(rec, insn, key, constant)?;
         let value = value_ref(rec, insn.a)?;
-        let (at, index) = item_ref(rec, Seq::List, receiver, index)?;
+        let (at, index) = item_ref(rec, Seq::List, receiver, index, len_now)?;
         rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
         return item_barrier(rec, receiver, index, value);
     }
@@ -1694,7 +1921,7 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let ty = rt.type_of(object);
         if ty.version.get() != 0
             && let Some(setter) = ty.slot(Slot::SetItem)
-            && calls::has_trace_body(setter)
+            && calls::may_trace_native(rec, setter)
             && let Some(receiver) = heap_ref(rec, insn.b)?
         {
             guard_type_version(rec, receiver, ty.version.get())?;
@@ -1711,7 +1938,7 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // Both a generic boxed value and the generic heap-object tag can hold a lazy import.
     let plain = !matches!(rec.ir().ty(value).base(), IrType::VAL | IrType::OBJ);
     if plain
-        && let Some((at, entry, previous)) = first_probe(
+        && let Some(found) = first_probe(
             rec,
             dict,
             receiver,
@@ -1722,35 +1949,49 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     {
         // Re-emitting the probe lets the memory optimiser reuse the load's address/key
         // guard, but only if no intervening call/store could have invalidated them.
-        let before = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
-        let value = rec.boxed(value)?;
-        if previous == rec.value(insn.a) {
-            // Same bits: don't bump the epoch (a reentrant key comparison observes it).
-            return rec.guard(IrOp::EQ, before, value);
-        }
-        rec.guard(IrOp::NE, before, value)?;
-        rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
-        let count = rec.emit(
-            IrOp::FLOAD,
-            IrType::I64,
-            receiver.0,
-            Field::DictMutations as u16,
-        )?;
-        let one = ki64(rec, 1)?;
-        let bumped = rec.emit(IrOp::ADD, IrType::I64, count.0, one.0)?;
-        let field = rec.emit(
-            IrOp::FREF,
-            IrType::PTR,
-            receiver.0,
-            Field::DictMutations as u16,
-        )?;
-        rec.emit(IrOp::FSTORE, IrType::NIL, field.0, bumped.0)?;
-        return item_barrier(rec, receiver, entry, value);
+        return store_entry(rec, insn, receiver, found, value);
     }
     let key = key_operand(rec, insn, key, constant)?;
     let result = helpers::call(rec, helpers::DICT_SET, &[receiver, key, value])?;
     let missing = kval(rec, Value::MISSING)?;
     rec.guard(IrOp::NE, result, missing)
+}
+
+/// Stores `value` (register A of `insn`, a plain ref) into the dict entry `entry` of
+/// `receiver` whose value word is at `at` and held `previous` at recording: the value
+/// guarded different (same bits store nothing and bump nothing), the mutation count bumped,
+/// the barrier.
+fn store_entry(
+    rec: &mut Recorder,
+    insn: &Insn,
+    receiver: IrRef,
+    (at, entry, previous): (IrRef, IrRef, Value),
+    value: IrRef,
+) -> RecResult<()> {
+    let before = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+    let value = rec.boxed(value)?;
+    if previous == rec.value(insn.a) {
+        // Same bits: don't bump the epoch (a reentrant key comparison observes it).
+        return rec.guard(IrOp::EQ, before, value);
+    }
+    rec.guard(IrOp::NE, before, value)?;
+    rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
+    let count = rec.emit(
+        IrOp::FLOAD,
+        IrType::I64,
+        receiver.0,
+        Field::DictMutations as u16,
+    )?;
+    let one = ki64(rec, 1)?;
+    let bumped = rec.emit(IrOp::ADD, IrType::I64, count.0, one.0)?;
+    let field = rec.emit(
+        IrOp::FREF,
+        IrType::PTR,
+        receiver.0,
+        Field::DictMutations as u16,
+    )?;
+    rec.emit(IrOp::FSTORE, IrType::NIL, field.0, bumped.0)?;
+    item_barrier(rec, receiver, entry, value)
 }
 
 /// `UNPACK A, B, C`: an exact tuple or list of exactly C items (length guard, `ALOAD`s into
@@ -1827,8 +2068,8 @@ pub(super) fn cell_reference(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 }
 
 /// `MAKE_FUNCTION A, B, C` whose window (optional inputs, then closure cells) holds at most
-/// two values: the `make_function` helper with the code and spec constants, the frame's
-/// function (its globals and builtins) and the window values; anything else through `CALLG`.
+/// two values: a `NEWFUNC` of the code and spec constants, the frame's function (its globals
+/// and builtins) and the window values; anything else through `CALLG`.
 pub(super) fn make_function(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let code = rec.code();
     let (Some(&code_k), Some(&spec_k)) = (code.consts().get(insn.b), code.consts().get(insn.c))
@@ -1857,11 +2098,14 @@ pub(super) fn make_function(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let code_ref = rec.kobj(code_k)?;
     let spec_ref = ki64(rec, spec_k.as_int())?;
     let parent = frame_function_ref(rec)?;
-    let function = helpers::call(
-        rec,
-        helpers::MAKE_FUNCTION,
-        &[code_ref, spec_ref, parent, window[0], window[1]],
-    )?;
+    // A sinkable allocation (jit-ir.md §3, `NEWFUNC`): an inlined generator expression's
+    // function that nothing but snapshots and its forwarded readonly fields use is made only
+    // by an exit that needs it.
+    let mut chain = code_ref;
+    for arg in [spec_ref, parent, window[0], window[1]] {
+        chain = rec.emit(IrOp::CARG, IrType::NIL, chain.0, arg.0)?;
+    }
+    let function = rec.emit(IrOp::NEWFUNC, IrType::FUNC.guarded(), chain.0, 0)?;
     rec.set(insn.a, function);
     Ok(())
 }
@@ -2425,6 +2669,16 @@ pub(super) fn str_equal(
     if let Some((other, point)) = single
         && rec.ir().ty(other).base() == IrType::STR
     {
+        let one = ki64(rec, 1)?;
+        let zero = ki64(rec, 0)?;
+        let expected = ki64(rec, i64::from(point))?;
+        if let Some(unit) = cached_latin1_unit(rec, other) {
+            // A str from the table of shared one-character strs (a str iterator's step, a
+            // Latin-1 item): equal exactly when its index is the constant's code point.
+            let unit_bits = rec.emit(IrOp::BXOR, IrType::I64, unit.0, expected.0)?;
+            let outcome = rec.emit(IrOp::MIN, IrType::I64, unit_bits.0, one.0)?;
+            return Ok([outcome, zero, one]);
+        }
         let len = rec.emit(IrOp::FLOAD, IrType::I64, other.0, Field::StrLength as u16)?;
         let state = rec.emit(IrOp::FLOAD, IrType::U32, other.0, Field::StrState as u16)?;
         let state = rec.emit(
@@ -2440,16 +2694,13 @@ pub(super) fn str_equal(
             unit.0,
             conv_mode(IrType::U8, IrType::I64),
         )?;
-        let one = ki64(rec, 1)?;
         let length_bits = rec.emit(IrOp::BXOR, IrType::I64, len.0, one.0)?;
         let wide_mask = ki64(rec, 6)?;
         let wide_bits = rec.emit(IrOp::BAND, IrType::I64, state.0, wide_mask.0)?;
-        let expected = ki64(rec, i64::from(point))?;
         let unit_bits = rec.emit(IrOp::BXOR, IrType::I64, unit.0, expected.0)?;
         let shape = rec.emit(IrOp::BOR, IrType::I64, length_bits.0, wide_bits.0)?;
         let key = rec.emit(IrOp::BOR, IrType::I64, shape.0, unit_bits.0)?;
         let outcome = rec.emit(IrOp::MIN, IrType::I64, key.0, one.0)?;
-        let zero = ki64(rec, 0)?;
         return Ok([outcome, zero, one]);
     }
     let outcome = helpers::call(rec, helpers::STR_EQ, &[a, b])?;
@@ -3279,10 +3530,11 @@ pub(super) fn percent(
     text: Value,
     values: Value,
 ) -> RecResult<IrRef> {
-    if template.is_const() && !vm::tracemalloc::is_tracing() {
-        if let Some(result) = percent_planned(rec, args, text, values)? {
-            return Ok(result);
-        }
+    if template.is_const()
+        && !vm::tracemalloc::is_tracing()
+        && let Some(result) = percent_planned(rec, args, text, values)?
+    {
+        return Ok(result);
     }
     let boxed = rec.boxed(args)?;
     let result = helpers::call(rec, helpers::STR_MOD, &[template, boxed])?;
@@ -3305,7 +3557,7 @@ fn percent_planned(
     let items = Gc::<Tuple>::exact(values);
     let values = items
         .as_ref()
-        .map_or(core::slice::from_ref(&values), tuple::as_slice);
+        .map_or_else(|| core::slice::from_ref(&values), tuple::as_slice);
     let Some(parts) =
         objects::format::percent_plan(template, values, runtime(rec).int_max_str_digits)
     else {

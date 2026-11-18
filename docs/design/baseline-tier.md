@@ -378,8 +378,9 @@ exit lands in baseline code again), and any other word goes to `exit_word`. Unli
   (the polymorphic case), the engine retires and blacklists it, because baseline code is the floor
   it would otherwise fall back to. Thresholds are VmJit's, set from measurements on
   richards/deltablue/chaos/raytrace in step 2.
-- `--baseline=off` (default until the gate passes), `on`, `always`; `--baseline-hotfunc=N`;
-  `--baseline-maxmcode=MiB` (default 16); `--baseline-stress` (§13). Baseline is forced off with
+- `--baseline=off`, `on` (the command line's default since Nov 18, ADR 0083), `always`;
+  `--baseline-hotfunc=N`; `--baseline-maxmcode=MiB` (default 16); `--baseline-stress` (§13).
+  Baseline is forced off with
   `--step-reenter`, `--record` and `--cache-stats` (those count or step every interpreted
   instruction). It works with `--jit=off`: the engine is then registered with tracing disabled.
 
@@ -420,10 +421,11 @@ close or link the recording there.
 A generator's frame is a `GEN` frame on the value stack with the interpreter layout (F8), so its
 compiled code is the same kind of code. Resume points (the instruction after each `YIELD`, a
 re-executed `SEND`, the handler targets of `throw`) are instruction starts and have map entries.
-`ITER_NEXT_GEN`, `SEND`, `YIELD` and `RESUME` take the generic step: the interpreter copies the
-slots, pushes or pops the `GEN` frame and publishes the next boundary, and the transfer continues
-in the generator's or the consumer's compiled code. An inline resume and suspend with an unrolled
-slot copy of known size is a later template, once the generic path is measured.
+The common resumes and suspensions (`ITER_NEXT_GEN`, `SEND`, `YIELD`) are templates (§17,
+"Generator code"): they copy the slots (a suspension with a compile-time count), push or pop
+the `GEN` frame, and the transfer continues in the generator's or the consumer's compiled code.
+The other cases take the generic step: the interpreter does the same and publishes the next
+boundary.
 
 ## 12. Code lifetime, budget, flushing
 
@@ -702,12 +704,33 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     generic step: its template could never hit.
   - `CALL_NATIVE` of a cached builtin function (the `NATIVE_FUNCTION`, `len` and `ord`
     plans, live guards on callee, plan and poison): `len` of an exact str, list or tuple and
-    `ord` of a one-byte character inline, else `native_cached` with the pc published.
+    `ord` of a one-byte character inline, else `native_cached` with the pc published. The
+    `NATIVE_ISINSTANCE` plan of a two-argument call answers `type(value) is cls` for two
+    plain heap objects inline, then `isinstance_cached` (no publish: it reads types only),
+    and only the cases it leaves open call the native body.
+  - `ITER_NEXT_NATIVE`: a dict iterator's leaf steps first (`baseline::dict_leaf`, nothing
+    published: `dict::next_leaf`, and a forward item iterator's row into a fused two-target
+    `UNPACK`), then `baseline::iter_native` with the instruction published, as the handler's
+    generic variant: rows of `enumerate`/`zip` written straight into the loop body's
+    `UNPACK` when the site's fusion verdict is "item dead" at compile time (an unknown
+    verdict compiles the unfused form: the item, then the `UNPACK`), else the native next
+    body; a raise leaves with `EXIT_RAISE`, a step that switched the tier off continues in
+    the interpreter where its outcome leads, an iterator without a native body counts a
+    miss and takes the generic step.
   - `ITER_NEXT_STR` over an exact, inline, one-byte-wide string: the runtime's shared
     one-character strings (`Singletons::latin1_chars`, reached from TH).
   - `CALL_METHOD_NATIVE` also for a `NoSelf` window (a module function such as `math.sqrt`:
     the empty receiver slot and an unpoisoned site, arguments after the slot) and for
     `list.append` on an exact list (the `LIST_APPEND` template).
+  - `EXC_ENTER`/`EXC_LEAVE` on the thread's top handled-exception entry, as
+    `VmThread::set_top_handled` (an entry owned by a watched object takes the generic step
+    for the barrier); `EXC_MATCH` calls `baseline::exc_match` (`exc::exception_matches`) with
+    the instruction published; `BUILD_LIST`/`BUILD_TUPLE` call `baseline::build_list`/
+    `build_tuple` with the instruction published.
+  - Layout: a call template's hot code is the exact-function push (with the receiver in the
+    window for `CALL_METHOD`); the `NoSelf` window and the bound-method pushes are in the
+    cold section. A single attribute plan guards with one compare-and-branch to the slow
+    path and falls into its hit; the last hit of a chain falls through to the store.
   - Stores into an object with `WATCH` take the generic step only for heap values (gc.md (b):
     a proven immediate needs no barrier).
   - Everything else, every miss and every `--deopt-stress` call site take the generic step.
@@ -732,11 +755,31 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   - Inline templates never allocate or poll, and never run with a stale published state
     across a call.
 - **Generator code** is compiled like any other code under the refusal rule (x2-w20 kept
-  it interpreted). `SEND`, `YIELD` and quickened `ITER_NEXT_GEN` are generic steps: a
-  generator frame pushed or popped by them ends the run, and the transfer continues in the
-  other frame's code (a `YIELD` that feeds a native consumer such as `sum`, `consume`,
-  stays in its frame and continues the run). The `GEN` frame's `RETURN` takes the generic
-  step (its kind bits), and `ENTER` of a generator's first resume is the ordinary template.
+  it interpreted). Resume and suspension are templates mirroring the handlers' fast
+  variants (`generator::resume_in_driver`, `suspend`):
+  - `ITER_NEXT_GEN` and `SEND` of an exact generator that is created or suspended with at
+    most `LEAF_SLOTS` (16) image slots: the stack room and recursion limit checked, its
+    `GEN` frame pushed above the frame's top (the image copied in a loop, the sent value
+    in the send slot, the header with `INFO_ITER_RESUMER` or no flags, the object's
+    handled-exception entry linked, the high-water mark, the state `Running`), then the
+    transfer to the resume point (`entry + pc`). A finished generator exhausts the loop
+    (`SEND`: `None` and the jump); `SEND` with `None` sent steps an exact list or tuple
+    iterator inline; a pending poll, a running generator and anything else take the
+    generic step.
+  - `YIELD` (narrow) in code with the `GENERATOR` flag whose live top is at most
+    `LEAF_SLOTS`: when the frame's `FrameInfo` flags are exactly those of an
+    `ITER_NEXT_GEN`, a plain `SEND` or a `next()` call, the object has no frame object and
+    no `WATCH` bit, and (when a handler covers the `YIELD`) is already registered for
+    finalization, the live slots go back into the image with a compile-time count (`image_top`,
+    `pc` — the `SEND` before a delegated `YIELD` —, `yield_pc`, `send_slot`, `Suspended`),
+    the handled-exception entry is unlinked, the depth drops, the value goes to the
+    resumer's destination, and the transfer continues after the `SEND` or call, or at the
+    `ITER_NEXT_GEN`'s loop body after counting the consumer's loop at the body and the poll
+    (`baseline::service` with the `ITER_NEXT_GEN` published as the latch, as
+    `count_consumer_loop`). A `YIELD` feeding a native consumer (`sum`, `consume`), the
+    other resumers and the other cases take the generic step.
+  - The `GEN` frame's `RETURN` takes the generic step (its kind bits), and `ENTER` of a
+    generator's first resume is the ordinary template.
 - **Recompilation**: inline-cache slow paths count misses in the record. At 1024 the code is
   compiled again from the current quickened state (at most 3 times). The record, its slots
   and `kbase[-9]` stay put and are updated to point at the new code; old code stays in the

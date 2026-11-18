@@ -718,7 +718,8 @@ impl<B: Backend> Asm<'_, B> {
                 | IrOp::NEWLIST
                 | IrOp::NEWOBJ
                 | IrOp::NEWITER
-                | IrOp::NEWSTR => {
+                | IrOp::NEWSTR
+                | IrOp::NEWFUNC => {
                     if inloop {
                         self.modset = self.modset.union(B::SCRATCH);
                     }
@@ -890,7 +891,7 @@ impl<B: Backend> Asm<'_, B> {
     /// the head has read the parent's values, and nothing of this trace reaches those slots,
     /// so a dead object they point to (the exhausted iterator of the loop the parent left)
     /// would stay alive under the conservative scan for as long as this trace and the traces
-    /// it links to run (float_ops: 80000 points kept through each outer iteration, +38 M
+    /// it links to run (`float_ops`: 80000 points kept through each outer iteration, +38 M
     /// instructions of collection on x2-w15). The slots this trace uses are cleared before
     /// its calls ([`Self::clear_dead_roots`]).
     fn clear_parent_spills(&mut self) {

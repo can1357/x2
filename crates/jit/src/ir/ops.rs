@@ -178,6 +178,10 @@ macro_rules! for_each_irop {
             /// Guarded identity probe of dict entries op1; op2 chains indices, boxed key,
             /// hash, mask and layout. Yields the entry index (or bucket for deletion) as `i64`.
             80 DPROBE [Load, Ref, Ref, M],
+            /// A new function object: `helpers::make_function` with the five arguments of
+            /// the `CARG` chain op1 (the code constant, the spec, the parent function, two
+            /// window values); guard: fails when the allocation fails.
+            81 NEWFUNC [Alloc, Ref, No, M],
         }
     };
 }
@@ -576,7 +580,7 @@ mod tests {
             assert_eq!(IrOp::from_u8(index as u8), Some(*op));
             assert_eq!(IrOp::from_name(op.name()), Some(*op));
         }
-        assert_eq!(IrOp::COUNT, 81);
+        assert_eq!(IrOp::COUNT, 82);
         assert_eq!(IrOp::from_u8(IrOp::COUNT as u8), None);
     }
 

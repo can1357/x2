@@ -514,7 +514,7 @@ fn finish(
 }
 
 /// Stores and calls that may write memory a load reads.
-const CLOBBERS: [IrOp; 12] = [
+const CLOBBERS: [IrOp; 13] = [
     IrOp::FSTORE,
     IrOp::ASTORE,
     IrOp::ISTORE,
@@ -524,6 +524,7 @@ const CLOBBERS: [IrOp; 12] = [
     IrOp::NEWOBJ,
     IrOp::NEWITER,
     IrOp::NEWSTR,
+    IrOp::NEWFUNC,
     IrOp::CALLA,
     IrOp::CALLS,
     IrOp::CALLG,
@@ -531,12 +532,13 @@ const CLOBBERS: [IrOp; 12] = [
 
 /// Points where Python code may run (or a collection may happen): they end the CSE of
 /// readonly fields too.
-const CALL_POINTS: [IrOp; 8] = [
+const CALL_POINTS: [IrOp; 9] = [
     IrOp::NEWTUPLE,
     IrOp::NEWLIST,
     IrOp::NEWOBJ,
     IrOp::NEWITER,
     IrOp::NEWSTR,
+    IrOp::NEWFUNC,
     IrOp::CALLA,
     IrOp::CALLS,
     IrOp::CALLG,
@@ -544,12 +546,13 @@ const CALL_POINTS: [IrOp; 8] = [
 
 /// Points after which a collection step may have run: an earlier write barrier no longer
 /// covers a store.
-const GC_STEPS: [IrOp; 9] = [
+const GC_STEPS: [IrOp; 10] = [
     IrOp::NEWTUPLE,
     IrOp::NEWLIST,
     IrOp::NEWOBJ,
     IrOp::NEWITER,
     IrOp::NEWSTR,
+    IrOp::NEWFUNC,
     IrOp::CALLA,
     IrOp::CALLS,
     IrOp::CALLG,
