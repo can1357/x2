@@ -8,6 +8,7 @@ does not report the pinned version, the tool refuses to run.
 
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -51,10 +52,24 @@ def locate() -> str:
     return found.stdout.strip()
 
 
+def default_interrupts() -> None:
+    """Undo the ``SIGINT``/``SIGQUIT`` ignore a shell gives background jobs (``cmd &``).
+
+    Programs inherit an ignored disposition, and Python then installs no ``KeyboardInterrupt``
+    handler: ``_thread.interrupt_main()`` would do nothing, so a program's outcome would depend
+    on how the tool was started. Programs get the dispositions of a foreground run instead.
+    """
+    if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    if signal.getsignal(signal.SIGQUIT) == signal.SIG_IGN:
+        signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+
+
 def ensure() -> None:
     """Make sure this process is the uv-pinned CPython (``locate()``), re-executing under it if needed."""
     exe = locate()
     if os.path.realpath(sys.executable) == os.path.realpath(exe):
+        default_interrupts()
         return
     if os.environ.get(REEXEC_MARK):
         die(f"re-executed under {exe} (the uv pin for CPython {pin()}), but this process runs "

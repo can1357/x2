@@ -250,9 +250,12 @@ again, or reloaded, mid-loop while the old and the new module are both called.
 Shapes behind recent JIT bugs are weighted up (`WEIGHTS` in the tool). Every program prints
 checkpoints and a checksum of its globals.
 
-Each program runs under the oracle and eleven x2 modes, each naming both tiers (the defaults
+Each program runs under the oracle and twelve x2 modes, each naming both tiers (the defaults
 are `--jit=on --baseline=on`): `--jit=off --baseline=off` (the reference), `--jit=on
---jit-hotloop=3 --baseline=off`, `--baseline=always`, `--baseline=on --baseline-hotfunc=2` and
+--jit-hotloop=3 --baseline=off`, `--jit=on --baseline=off` with 0–199 extra environment
+variables (`onenvN`, N from the program seed: `os.environ`'s allocations move every later
+collection point, which the fixed environment of the other modes never varies),
+`--baseline=always`, `--baseline=on --baseline-hotfunc=2` and
 `--baseline=on` (each with `--jit=off`), `--baseline=on --jit=on --jit-hotloop=3`, `--gc-stress
 --jit=on --jit-hotloop=3 --baseline=off`, `--jit=on --jit-hotloop=3 --baseline=off
 --thread-stress=N` and `--jit-stress --baseline=off` with three `X2_JIT_STRESS_SEED`s; the

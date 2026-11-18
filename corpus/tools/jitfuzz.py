@@ -14,7 +14,8 @@ sites, calls, closures, recursion, generators, exceptions, globals and classes m
 loop, type-unstable variables and deletion. It prints checkpoints and a final checksum of all
 observable state. Every mode names both tiers (the defaults are ``--jit=on --baseline=on``).
 A program is run under the oracle, ``x2 --jit=off --baseline=off``, ``--jit=on
---jit-hotloop=3 --baseline=off``, the template tier alone (``--baseline=always``,
+--jit-hotloop=3 --baseline=off``, ``--jit=on --baseline=off`` with 0-199 extra environment
+variables (``onenvN``: they move the collection points), the template tier alone (``--baseline=always``,
 ``--baseline=on --baseline-hotfunc=2`` and ``--baseline=on``, each with ``--jit=off``) and with
 the JIT (``--baseline=on --jit=on --jit-hotloop=3``; ``--no-baseline`` skips these four),
 ``--gc-stress --jit=on --jit-hotloop=3 --baseline=off`` (``--no-gc-stress`` skips it), ``--jit=on
@@ -79,6 +80,9 @@ MODS = ("1000003", "1000000007", "((1 << 61) - 1)", "(2**64 + 13)")
 COUNTS = (3, 4, 5, 6, 8, 9, 12, 13, 17, 20, 25, 33, 40, 50, 64, 80, 100, 128, 150, 200, 300, 500)
 IOPS = ("+", "-", "*", "//", "%", "&", "|", "^", "<<", ">>", "abs", "neg", "min", "max", "if")
 
+# Loop-count multiplier of every program (``--long``: 50, for bugs that need many collections).
+LONG = 1
+
 # Shape weights: higher for the shapes behind today's JIT bugs (exits inside inlined frames,
 # generator bodies, str iteration exhaustion, exception elision, polymorphic loop headers and
 # call sites, class mutation).
@@ -88,7 +92,7 @@ WEIGHTS = {
     "calls": 1.5, "closure": 1, "rec": 1.5, "builtins": 1, "walrus": 1, "match": 1,
     "bound": 3, "with": 1.5, "attrs": 1.5, "sink": 3, "calleeloop": 3,
     "genrec": 4, "async": 3, "widesum": 5, "widerot": 4, "threads": 2, "defer": 5, "warn": 2, "visitor": 3,
-    "astwalk": 4, "deeprec": 3, "agen": 4, "genexpr": 4, "fpow": 3, "alias": 4, "initmut": 4, "reimport": 2, "excuse": 5, "gencall": 8, "iteralias": 8, "stditer": 6, "ctxvar": 6, "ideq": 8,
+    "astwalk": 4, "deeprec": 3, "agen": 4, "genexpr": 4, "fpow": 3, "alias": 4, "initmut": 4, "reimport": 2, "excuse": 5, "gencall": 8, "iteralias": 8, "stditer": 6, "ctxvar": 6, "ideq": 8, "cext": 6, "encoder": 6, "mapfilter": 6, "gcpress": 8, "nummeth": 5,
 }
 
 PRELUDE = '''\
@@ -165,7 +169,8 @@ class Gen:
         return self.r.randint(lo, hi)
 
     def count(self, lo: int = 3, hi: int = 200) -> int:
-        return self.pick([c for c in COUNTS if lo <= c <= hi])
+        """A loop count; ``--long`` multiplies it by ``LONG``."""
+        return self.pick([c for c in COUNTS if lo <= c <= hi]) * LONG
 
     def big(self) -> str:
         return repr(self.pick(INTS))
@@ -1784,6 +1789,225 @@ class Gen:
         lines += ["    return t, sorted(kw.items())", f"_cp('{tag}', si{u}({n}))"]
         return lines
 
+    def s_nummeth(self) -> list[str]:
+        """Methods and attributes of immediate int/float receivers in hot loops (`to_bytes`,
+        `bit_length`, `is_integer`, `as_integer_ratio`, `real`/`imag`, `__add__` …), with the
+        receiver's type switching between int, bool, float, big int and subclasses mid-loop."""
+        u = self.u()
+        n = self.count(8, 150)
+        tag = f"nm{u}"
+        k = self.ri(2, n - 1)
+        exprs = ["x.bit_length()", "x.bit_count()", "len(x.to_bytes(16, 'little', signed=True))",
+                 "int.from_bytes(x.to_bytes(16, 'big', signed=True), 'big', signed=True) % 97",
+                 "x.conjugate() % 89", "x.real % 83", "x.imag", "x.numerator % 79", "x.denominator",
+                 "x.__add__(3) % 73", "x.__mul__(2) % 71", "(-x).__abs__() % 67", "x.__index__() % 61",
+                 "y.is_integer()", "int(y.as_integer_ratio()[1] % 59)", "int(y.__round__(1) * 10) % 53",
+                 "int(y.real * 4) % 47", "int(y.hex()[-2:], 16)", "int(y.__floor__()) % 43", "int(y.__trunc__()) % 41",
+                 "y.__abs__() > 3", "int(y.__mod__(7.5))", "int(y.fromhex(y.hex()) * 2) % 37"]
+        kinds = (f"i", f"i * 2**61 + 1", f"-i", f"I{u}(i)", f"i % 2 == 0", f"(i, i * 2**70)[i % 2]")
+        fkinds = (f"i / 4", f"float(i)", f"F{u}(i * 0.5)", f"-i * 1.5", f"i + 0.0", f"1e300 * (i % 3 + 1)")
+        body = [f"x = {self.pick(kinds)} if i < {k} else {self.pick(kinds)}",
+                f"y = {self.pick(fkinds)} if i % {self.pick((3, 5, 7))} else {self.pick(fkinds)}"]
+        body += [f"t = (t + int({e})) % 1000003" for e in self.r.sample(exprs, self.ri(3, 7))]
+        lines = [f"class I{u}(int):", "    def bit_length(self):", "        return -1",
+                 f"class F{u}(float):", "    def is_integer(self):", "        return 'no' == 'no'",
+                 f"def nm{u}(n):", "    t = 0", "    for i in range(n):"] + ind(body, 2)
+        lines += ind(self.checkpoint(tag, "t"), 2)
+        lines += ["    return t", f"_cp('{tag}', nm{u}({n}))"]
+        return lines
+
+    def s_gcpress(self) -> list[str]:
+        """Allocation pressure inside JIT-compiled loops so minor and major collections interleave
+        with trace code: strings grown with `+`/`+=` and `join` over generators (append buffers),
+        bytes/bytearray growth, large temporaries (0.5-4 MiB) allocated and dropped, containers
+        of fresh objects stored into long-lived ones, all read back and checksummed."""
+        u = self.u()
+        n = self.count(40, 300)
+        tag = f"gp{u}"
+        big = self.pick((1 << 19, 1 << 20, 3 << 19, 1 << 21, 1 << 22))
+        every = self.pick((7, 13, 25, 50))
+        uses = [
+            ["s = ''", f"for j in range(i % {self.ri(20, 200)}):", "    s += chr(97 + j % 26)", "acc.append(s)",
+             "t += len(s) + (ord(s[-1]) if s else 0)"],
+            ["s = 'x'", "for j in range(i % 40):", "    s = s + str(j)", "t += len(s) + ord(s[-1])"],
+            ["s = ''.join(str(j * i) for j in range(i % 60))", "t += len(s)", "keep[i % 8] = s"],
+            ["s = ','.join([chr(65 + j % 26) * (j % 5) for j in range(i % 50)])", "t += len(s) + s.count(',')"],
+            ["b = bytearray()", "for j in range(i % 80):", "    b += bytes([j % 256]) * (j % 7)", "t += len(b) + sum(b[-3:])"],
+            ["b = b''", "for j in range(i % 30):", "    b = b + bytes(j % 9)", "t += len(b)"],
+            [f"if i % {every} == 0:", f"    tmp = bytearray({big})", "    tmp[-1] = i % 256", "    t += tmp[-1] + len(tmp) // 1024",
+             "    del tmp"],
+            [f"if i % {every} == 1:", f"    tmp = [None] * ({big} // 8)", "    tmp[i % len(tmp)] = i", "    t += len(tmp) % 1000",
+             "    tmp = None"],
+            [f"if i % {every} == 2:", f"    tmp = 'q' * {big}", "    t += len(tmp) % 997 + ord(tmp[i % len(tmp)])"],
+            ["row = [str(i), (i, i * 2), {'k': i}, [i] * 3]", "old[i % len(old)] = row", "t += len(old[(i * 7) % len(old)])"],
+            ["d = {str(j): [j] * (j % 4) for j in range(i % 30)}", "keep[(i + 3) % 8] = d", "t += sum(len(v) for v in d.values())"],
+            ["acc.append(str(i) * (i % 20))", "if len(acc) > 200:", "    del acc[:100]", "t += len(acc[-1])"],
+            # a string grown in place across the whole loop to large-object sizes (its append
+            # buffer outlives many collections), read back at every step
+            [f"buf += chr(97 + i % 26) * {self.pick((64, 512, 4096))}", "t += len(buf) + ord(buf[i % len(buf)])",
+             "if len(buf) > 1 << 21:", "    buf = buf[-4096:]"],
+            [f"parts.append(str(i) * {self.pick((8, 100, 1000))})", "if i % 16 == 15:", "    out = ''.join(parts)",
+             "    t += len(out) + ord(out[-1])", "    buf2 += out[: 4096]", "    parts.clear()",
+             "    if len(buf2) > 1 << 21:", "        buf2 = buf2[-4096:]", "t += len(buf2)"],
+            [f"bb += bytes([i % 256]) * {self.pick((64, 1024, 8192))}", "t += len(bb) + bb[i % len(bb)]",
+             "if len(bb) > 1 << 21:", "    del bb[:-4096]"],
+        ]
+        lines = [f"old{u} = [[0]] * 64", f"keep{u} = [None] * 8",
+                 f"def gp{u}(n):", "    t = 0", "    acc = []", "    parts = []", "    buf = buf2 = ''", "    bb = bytearray()",
+                 f"    old = old{u}", f"    keep = keep{u}", "    for i in range(n):"]
+        for use in self.r.sample(uses, self.ri(2, 6)):
+            lines += ind(use, 2)
+        lines += ["        t %= 1000003"]
+        lines += ind(self.checkpoint(tag, "t"), 2)
+        lines += [f"    return t, len(acc), sum(len(repr(x)) for x in keep) % 100003, sum(map(len, old)) % 1000,"
+                  " sum(map(ord, buf[::997])), len(buf2), sum(bb[::991])",
+                  f"for r{u} in range({self.ri(1, 3)}):", f"    _cp('{tag}', gp{u}({n}))"]
+        return lines
+
+    def s_mapfilter(self) -> list[str]:
+        """`for x in map(f, it)` / `filter(f, it)` loops with Python callables that are reassigned,
+        get their `__code__` swapped, raise (StopIteration too), return ints/strs/None/objects with
+        `__bool__`, over list/tuple/range/dict-view/set iterators, nested map(filter(...)), loop
+        variables read after the loop; plus `except C` with `C.__bases__` reassigned mid-loop,
+        a factory swapped between `range` and other callables, slice keys passed to a Python
+        `__getitem__`, `sum(d.values())` with changing value kinds, and `asend(v)` on fresh async
+        generators."""
+        u = self.u()
+        n = self.count(8, 120)
+        tag = f"mf{u}"
+        k = self.ri(2, n - 1)
+        srcs = ("list(range(i % 9))", "tuple(range(i % 7, -1, -1))", "range(i % 11)", "d.keys()", "d.values()",
+                "d.items()", "set(range(i % 6))", "'abcdef'[: i % 7]", "iter([i, i + 1, None, 0])")
+        fns = (f"f{u}", f"g{u}", "lambda v: v", f"lambda v: v if not isinstance(v, int) else v * 2", f"B{u}", "bool", "str")
+        uses = [
+            [f"for x in map({self.pick(fns)}, {self.pick(srcs)}):", "    t += len(repr(x))", "t += len(repr(x)) if 'x' in dir() else 0"],
+            [f"for x in filter({self.pick(fns)}, {self.pick(srcs)}):", "    t += len(repr(x))"],
+            [f"for x in filter(None, {self.pick(srcs)}):", "    t += len(repr(x))"],
+            [f"for x in map(f{u}, filter(p{u}, {self.pick(srcs)})):", "    t += len(repr(x))"],
+            ["try:", f"    for x in map(r{u}, {self.pick(srcs)}):", "        t += len(repr(x))",
+             "except (KeyError, RuntimeError) as e:", "    t += 7"],
+            [f"t += sum(1 for _ in map(f{u}, range(i % 5)))"],
+            [f"if i == {k}:", f"    f{u}.__code__ = g{u}.__code__"],
+            [f"if i == {self.ri(2, n - 1)}:", f"    f{u} = lambda v: (v, v)"],
+            ["try:", "    raise ExcC(i)" if self.coin() else f"    raise KeyError(i)", "except ExcC:", "    t += 2", "except Exception:",
+             "    t += 3", f"if i == {k}:", "    ExcC.__bases__ = (KeyError,) if ExcC.__bases__ == (ValueError,) else (ValueError,)"],
+            [f"for x in fac(i % 6):", "    t += len(repr(x))", f"if i % {self.pick((3, 5))} == 0:",
+             "    fac = range if fac is not range else (lambda m: [m] * m)"],
+            ["t += len(repr(gi[i % 3: i % 7]))", "t += len(repr(gi[::2]))"],
+            ["dv[i % 4] = (i, 'x' * (i % 3), i * 0.5, None)[i % 4]", "try:", "    t += int(sum(v for v in dv.values() if v is not None and not isinstance(v, str)))",
+             "except TypeError:", "    t -= 1"],
+            [f"t += drive{u}(i)"],
+        ]
+        lines = ["import asyncio",
+                 f"def f{u}(v):", "    return v", f"def g{u}(v):", "    return len(repr(v))",
+                 f"def p{u}(v):", f"    return (0, 'x', None, [], B{u}(v))[len(repr(v)) % 5]",
+                 f"def r{u}(v):", "    if len(repr(v)) % 4 == 3:", "        raise StopIteration(v)" if self.coin() else "        raise KeyError(v)",
+                 "    return v",
+                 f"class B{u}:", "    def __init__(self, v):", "        self.v = v", "    def __bool__(self):",
+                 "        return len(repr(self.v)) % 2 == 0", "    def __repr__(self):", "        return 'B'",
+                 "class ExcC(ValueError):", "    pass",
+                 "class GI:", "    def __getitem__(self, key):", "        return (type(key).__name__, key.start, key.stop, key.step)",
+                 f"async def ag{u}(k):", "    total = 0", "    for j in range(k):", "        v = yield total",
+                 "        total += j if v is None else len(repr(v))",
+                 f"def drive{u}(i):", f"    g = ag{u}(i % 4 + 1)", "    c = g.asend(None)", "    try:", "        c.send(None)",
+                 "    except StopIteration as e:", "        first = e.value", "    c = g.asend(i)", "    try:", "        c.send(None)",
+                 "    except StopIteration as e:", "        return first + (e.value or 0)", "    except StopAsyncIteration:",
+                 "        return first", "    return -1",
+                 f"def mf{u}(n):", f"    global f{u}", "    t = 0", "    d = {'a': 1, 'b': 'x', 3: None}", "    dv = {}",
+                 "    fac = range", "    gi = GI()", "    for i in range(n):"]
+        for use in self.r.sample(uses, self.ri(2, 5)):
+            lines += ind(use, 2)
+        lines += ["        t %= 1000003"]
+        lines += ind(self.checkpoint(tag, "t"), 2)
+        lines += ["    return t", f"_cp('{tag}', mf{u}({n}))"]
+        return lines
+
+    def s_encoder(self) -> list[str]:
+        """A recursive serialiser (json/repr/pickle-like): per-character escaping that appends to
+        a parts list joined at the end, `isinstance` dispatch, `join` over generator expressions
+        of recursive calls, dict `items()`, run thousands of times over a long-lived document
+        that the loop mutates (stores of fresh objects into old containers)."""
+        u = self.u()
+        n = self.pick((200, 500, 1000, 2000) if LONG == 1 else (4000, 8000, 16000, 24000))
+        tag = f"en{u}"
+        q = self.pick(('"', "'", "|"))
+        esc = [f"    if ch == {q!r}:", f"        parts.append({('\\' + q)!r})",
+               "    elif ch == '\\\\':", "        parts.append('\\\\\\\\')",
+               f"    elif ord(ch) < {self.pick((32, 48, 97))}:", f"        parts.append({self.pick(('%04x', '\\\\u%04x', '<%d>'))!r} % ord(ch))",
+               "    else:", "        parts.append(ch)"]
+        if self.coin(0.4):
+            esc = ["    if ch.isalnum():", "        parts.append(ch)", "        continue"] + esc
+        lines = [f"def quote{u}(s):", f"    parts = [{q!r}]", "    for ch in s:"] + ind(esc) + [
+            f"    parts.append({q!r})", "    return ''.join(parts)",
+            f"def enc{u}(v):", "    if v is None:", "        return 'null'", "    if isinstance(v, bool):",
+            "        return 'true' if v else 'false'", "    if isinstance(v, str):", f"        return quote{u}(v)",
+            "    if isinstance(v, (int, float)):", "        return str(v)", "    if isinstance(v, (list, tuple)):",
+            f"        return '[' + ','.join(enc{u}(x) for x in v) + ']'", "    if isinstance(v, dict):",
+            f"        return '{{' + ','.join(quote{u}(k) + ':' + enc{u}(x) for k, x in v.items()) + '}}'",
+            "    return repr(type(v).__name__)"]
+        rows = self.ri(2, 14)
+        doc = (f"{{'title': 'a \"b\"\\\\\\n\\t{self.ri(0, 9)}', 'on': True, 'none': None, "
+               f"'rows': [{{'name': 'row' + str(j), 'count': j, 'ratio': j / 8, "
+               f"'vals': [j, False, None, 'tab\\tend', [j + 1, (j, 'x')]]}} for j in range({rows})]}}")
+        muts = ["d['rows'][0]['count'] = i % 100", "d['rows'][i % len(d['rows'])]['name'] = 'n' + str(i % 7)",
+                "d['title'] = d['title'][1:] + d['title'][:1]", "d['rows'][-1]['vals'][0] = i * 0.5",
+                "d['extra'] = [i] * (i % 3)", "d['rows'].append(d['rows'].pop(0))"]
+        lines += [f"doc{u} = {doc}", f"def en{u}(n):", f"    d = doc{u}", "    ck = 0", "    for i in range(n):"]
+        for mut in self.r.sample(muts, self.ri(1, 3)):
+            lines.append("        " + mut)
+        lines += [f"        r = enc{u}(d)", "        ck = (ck + len(r) + ord(r[17 % len(r)]) + ord(r[-2])) % 1000003",
+                  "    return ck, len(r), r[:30], r[-20:]", f"_cp('{tag}', en{u}({n}))"]
+        return lines
+
+    def s_cext(self) -> list[str]:
+        """Hot loops calling functions and methods of C extensions (`_decimal`, `_zoneinfo`,
+        `_elementtree`, `xxsubtype`: real C-API modules in x2) with 0–3 arguments, interleaved
+        with reads of lists, attributes and globals that the call or a Python callback it makes
+        (`__index__`, `__eq__`, `__hash__`, key functions) mutates, and calls that raise every N-th
+        iteration."""
+        u = self.u()
+        n = self.pick((300, 600, 1200, 2000) if LONG == 1 else (6000, 12000, 20000))
+        tag = f"cx{u}"
+        m = self.pick((3, 5, 7, 11))
+        uses = [
+            ["d = D(i) / D(7)", "t += int(d.quantize(D('0.01')) * 100)"],
+            ["t += int(ctx.multiply(D(i), D('1.5')))", "t += ctx.compare(D(i), D(50)).adjusted()"],
+            ["t += int(D(i).sqrt(ctx) * 10) + int(D(i).ln(ctx) * 0) if i else 0"],
+            ["d = D(i) if i % 2 else D(-i)", "t += int(abs(d)) + int(d.copy_sign(D(1))) + d.is_signed()"],
+            ["try:", f"    t += int(D(i) / D(i % {m}))", "except decimal.DivisionByZero:", "    t -= 1",
+             "except decimal.InvalidOperation:", "    t -= 2"],
+            ["t += int(D(i).to_integral_value()) + len(str(D(i).normalize()))"],
+            ["t += len(ctx.create_decimal_from_float(i / 8).as_tuple().digits)"],
+            ["dt = datetime.datetime(2026, 1 + i % 12, 1 + i % 28, i % 24)",
+             "t += int(tz.utcoffset(dt).total_seconds()) // 60 + len(tz.tzname(dt))"],
+            ["e = ET.Element('n', {'k': str(i)})", "ET.SubElement(e, 'c').text = str(i % 9)",
+             "t += len(e) + len(e.get('k')) + len(e.find('c').text)"],
+            ["root.append(ET.Element('x' + str(i % 4)))", "t += len(root.findall('x1'))",
+             f"if len(root) > {m * 3}:", "    del root[0]"],
+            ["t += xxsubtype.spamlist([i, i + 1]).getstate() + len(xxsubtype.spamlist(range(i % 5)))"],
+            ["sl = xxsubtype.spamlist()", "sl.setstate(i)", "sl.append(i)", "t += sl.getstate() + sl[0]"],
+            ["x = Idx(i)", "t += int(D(x.__index__())) + box[0]"],
+            ["t += int(max(dl, key=keyf))", "t += box[0]"],
+            ["t += dl.count(Eq(i % 4)) + box[0]"],
+            ["t += len({D(i % 6), D(i % 6 + 0.0), D(i % 3)}) + int(D(i % 6) in dl)"],
+        ]
+        lines = ["import decimal, datetime, zoneinfo, xxsubtype", "import xml.etree.ElementTree as ET",
+                 "D = decimal.Decimal", "ctx = decimal.Context(prec=12)", "tz = zoneinfo.ZoneInfo('Europe/Berlin')",
+                 "root = ET.Element('root')", "box = [0]", "dl = [D(1), D(2), D(3)]",
+                 "class Idx:", "    def __init__(self, v):", "        self.v = v", "    def __index__(self):",
+                 "        box[0] += 1", "        return self.v",
+                 "def keyf(d):", "    box[0] ^= 1", "    return -d",
+                 "class Eq:", "    def __init__(self, v):", "        self.v = v", "    def __eq__(self, other):",
+                 "        box[0] += 1", "        dl.append(D(self.v)) if len(dl) < 8 else dl.pop()",
+                 "        return other == self.v", "    __hash__ = None",
+                 f"def cx{u}(n):", "    t = 0", "    for i in range(n):"]
+        for use in self.r.sample(uses, self.ri(2, 5)):
+            lines += ind(use, 2)
+        lines += ["        t %= 1000003"]
+        lines += [f"    return t, box[0], len(dl), len(root)", f"for r{u} in range({self.ri(1, 3)}):",
+                  f"    _cp('{tag}', cx{u}({n}))"]
+        return lines
+
     def s_ideq(self) -> list[str]:
         """Identity-based equality in hot short-circuit conditions: `==`/`!=`/`in` between
         functions, classes, bound methods (equal when `__self__` and `__func__` are), modules,
@@ -1841,7 +2065,7 @@ class Gen:
             [f"tok = cvb{u}.set(i)", f"t += cvb{u}.get() + shared{u}.run(lambda: cvb{u}.get('none') == 'none')",
              f"cvb{u}.reset(tok)"],
             ["ctx = contextvars.copy_context()", f"t += ctx.run(nest{u}, i)"],
-            ["try:", f"    shared{u}.run(shared{u}.run, bump{u}, i)", "except RuntimeError as e:", "    t += len(str(e)) % 7"],
+            ["try:", f"    shared{u}.run(shared{u}.run, bump{u}, i)", "except RuntimeError as e:", "    t += ('already entered' in str(e)) + 1"],
             [f"tok = shared{u}.run(cva{u}.set, i)", "try:", f"    cva{u}.reset(tok)", "except ValueError:", "    t += 3",
              f"shared{u}.run(cva{u}.reset, tok)"],
             ["ctx = contextvars.copy_context()", f"g = ctx.run(gen{u}, i % 5 + 1)", "for v in g:", "    t += v",
@@ -2025,6 +2249,13 @@ def modes_for(args: argparse.Namespace, pseed: int) -> list[Mode]:
         modes.append(Mode("baselinehot", ("--baseline=on", "--baseline-hotfunc=2", "--jit=off")))
         modes.append(Mode("baselineon", ("--baseline=on", "--jit=off")))
         modes.append(Mode("tierjit", ("--baseline=on", "--jit=on", "--jit-hotloop=3")))
+    # The JIT with 0-160 extra environment variables (`tools/envscan.py`'s recipe): the size of
+    # the environment block shifts the stack and the collector's schedule, which the fixed
+    # environment of the other modes never varies (the Nov 18 collector bug crashed only at a
+    # few sizes).
+    pad = pseed % 33 * 5
+    modes.append(Mode(f"onenv{pad}", ("--jit=on", "--baseline=off"),
+                      (("X2_CODE_CACHE", "0"), *((f"D{j}", f"xxxxxxxxxxxxxxxx{j}") for j in range(pad)))))
     if not args.no_thread_stress:
         modes.append(Mode("threadstress", ("--jit=on", "--jit-hotloop=3", "--baseline=off",
                                            f"--thread-stress={pseed % 15 + 1}")))
@@ -2383,7 +2614,7 @@ class Fuzzer:
         return self.runner.tmp(label)
 
     def oracle_ok(self, path: Path, budget: float | None = None) -> oracle.Outcome | None:
-        out = run(self.oracle_cmd, path, (), self.args.hash_seed, timeout=2.0)
+        out = run(self.oracle_cmd, path, (), self.args.hash_seed, timeout=max(2.0, 2 * self.args.budget))
         if out.timed_out or out.exit != 0:
             return None
         if budget is not None and out.seconds > budget:
@@ -2860,6 +3091,9 @@ def main() -> int:
     p.add_argument("--remote", action="store_true",
                    help="run x2 and the oracle on the build box through `tools/remote.py --no-sync -q`; --x2 is the "
                         "box binary relative to the checkout (default: the newest target/frozen/wN-linux/x2 there)")
+    p.add_argument("--long", action="store_true",
+                   help="every loop count x50 (oracle budget 15 s, x2 timeout 120 s): fewer, longer programs for "
+                        "bugs that need many collections")
     p.add_argument("--batch", type=int, default=16, help="programs per build-box call under --remote")
     p.add_argument("--keep", action="store_true", help="keep every failing original under findings/raw/")
     p.add_argument("--stress-seeds", type=int, default=3, help="--jit-stress runs per program")
@@ -2883,6 +3117,11 @@ def main() -> int:
     p.add_argument("--triage", metavar="ID", help="bisect one finding over target/x2-1912, x2-w1..wN and the JIT knobs")
     p.add_argument("--tries", type=int, default=3, help="runs per configuration under --triage")
     args = p.parse_args()
+    if args.long:
+        global LONG
+        LONG = 50
+        args.budget = max(args.budget, 15.0)
+        args.timeout = max(args.timeout, 120.0)
     for item in args.weight:
         name, _, value = item.partition("=")
         if name not in WEIGHTS:
@@ -2972,7 +3211,8 @@ def main() -> int:
         """Rewrite this run's block of ``verdict-<build>.txt`` (other runs' blocks stay)."""
         owners_path = SCRATCH / "owners.json"
         owners = json.loads(owners_path.read_text(encoding="utf-8")) if owners_path.exists() else {}
-        build = Path(args.x2).parent.name if args.remote else Path(args.x2).name.removeprefix("x2-")
+        name = Path(args.x2).name
+        build = Path(args.x2).parent.name if args.remote or not name.startswith("x2-") else name.removeprefix("x2-")
         head = f"## jitfuzz seed={args.seed} count={args.count}"
         block = [head, f"{build} programs={done}{'' if final else ' (running)'} findings: jit {jit}, gc-stress only {gc}, "
                        f"nondeterministic {nondet}, interp {interp}; errors {errors}"]
