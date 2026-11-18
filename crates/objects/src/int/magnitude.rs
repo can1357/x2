@@ -90,9 +90,46 @@ pub fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     if let Some(len) = reduce_near_radix(|| a.iter().copied(), b.iter().copied(), out) {
         return len;
     }
+    let n = b.len();
+    let mut u = [0; MEDIUM_LIMBS + 1];
+    let shift = long_division(a, b, &mut u, |_, _| {});
+    for (digit, &[low, high]) in out.iter_mut().zip(u[..=n].array_windows()) {
+        *digit = (low >> shift) | high.unbounded_shl(64 - shift);
+    }
+    n
+}
 
-    // Knuth D without quotient storage. Normalize so the divisor's high bit is set;
-    // its leading two words then bound each digit estimate to at most one too high.
+/// Unsigned quotient of inline magnitudes, `a` no smaller than the nonzero `b`, into the low
+/// `a.len() - b.len() + 1` limbs of zeroed `out`. Returns whether a remainder is left.
+pub fn quotient(a: &[u64], b: &[u64], out: &mut [u64]) -> bool {
+    if let &[word] = b {
+        let word = u128::from(word);
+        let mut rest = 0_u128;
+        for (digit, &limb) in out[..a.len()].iter_mut().zip(a).rev() {
+            let pair = rest << 64 | u128::from(limb);
+            let q = pair / word;
+            *digit = q as u64;
+            rest = pair - q * word;
+        }
+        return rest != 0;
+    }
+    let mut u = [0; MEDIUM_LIMBS + 1];
+    long_division(a, b, &mut u, |index, digit| out[index] = digit);
+    u[..b.len()].iter().any(|&word| word != 0)
+}
+
+/// Knuth's algorithm D for a divisor of at least two limbs and a dividend of no fewer. Each
+/// quotient limb goes to `store` with its index, most significant first; the remainder is
+/// left in the low `b.len()` limbs of `u`, shifted left by the returned count, with a zero
+/// limb above it.
+fn long_division(
+    a: &[u64],
+    b: &[u64],
+    u: &mut [u64; MEDIUM_LIMBS + 1],
+    mut store: impl FnMut(usize, u64),
+) -> u32 {
+    // Normalize so the divisor's high bit is set; its leading two words then bound each
+    // digit estimate to at most one too high.
     let n = b.len();
     let shift = b[n - 1].leading_zeros();
     let normalize = |source: &[u64], out: &mut [u64]| {
@@ -106,8 +143,8 @@ pub fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     let mut divisor = [0; MEDIUM_LIMBS];
     let v = &mut divisor[..n];
     normalize(b, v);
-    let mut u = [0; MEDIUM_LIMBS + 1];
-    u[a.len()] = normalize(a, &mut u);
+    let carry = normalize(a, &mut u[..]);
+    u[a.len()] = carry;
     let top = u128::from(v[n - 1]);
     let next = u128::from(v[n - 2]);
     for j in (0..=a.len() - n).rev() {
@@ -132,18 +169,18 @@ pub fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
             (*digit, borrow) = digit.overflowing_sub(product as u64);
             carry = (product >> 64) + u128::from(borrow);
         }
-        if u128::from(window[n]) < carry {
+        // The estimate was one too high when the subtraction borrowed past the window.
+        let overshot = u128::from(window[n]) < carry;
+        if overshot {
             let mut carry = false;
             for (digit, &word) in window.iter_mut().zip(v.iter()) {
                 (*digit, carry) = digit.carrying_add(word, carry);
             }
         }
+        store(j, (q - u128::from(overshot)) as u64);
     }
     u[n] = 0;
-    for (digit, &[low, high]) in out.iter_mut().zip(u[..=n].array_windows()) {
-        *digit = (low >> shift) | high.unbounded_shl(64 - shift);
-    }
-    n
+    shift
 }
 
 /// Modulo `2^(64k) - c` for a word-sized `c`. Substitute `c` for each power of the

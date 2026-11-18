@@ -993,20 +993,21 @@ package's §9 entry points exist with the stated semantics. Everyone also respec
   number dunder including reflected ones (returning `NotImplemented`); `__index__`, `__int__`,
   `__float__`, `__round__`, `__trunc__`, `__floor__`, `__ceil__`; `bit_length`; `int(x, base)`,
   `float(str)`; numeric hashing modulo `2**61-1`; exact mixed comparison; `int_max_str_digits`.
-- **Bigint storage and division:** above `i128`, up to eight limbs live inline. Addition,
-  subtraction, multiplication, squaring and remainder operate directly on these limbs and
-  write a result of at most eight limbs straight into the new object, allocated at the
-  result's upper bound and then trimmed (its limb count only covers the result), or kept in
-  the `i128` form when the value fits; inline forms are allocated with
+- **Bigint storage and division:** above `i128`, up to sixteen 64-bit limbs live inline.
+  Comparisons read them in place. Addition, subtraction, multiplication, squaring, floor
+  division and remainder operate directly on these limbs. A result whose upper bound fits
+  inline is written into the new object and trimmed to its actual length, or kept in the
+  `i128` form when the value fits. Inline forms are allocated with
   `Rt::alloc_unreleased`, so the sweep never calls `BigInt::release` for them. Larger
-  results own a `num-bigint` value with an external digit buffer. `//` can certify a
-  short quotient from leading limbs; large quotients use the backend divider. `%` can fold bounded products modulo
+  results own a `num-bigint` value with an external digit buffer. For inline operands, `//`
+  computes quotient digits directly and rounds down when the signs differ and a remainder
+  is left. For larger operands it can certify a short quotient from leading limbs; otherwise
+  it uses the backend divider. `%` can fold bounded products modulo
   a word-aligned power of two minus a word. `divmod` obtains both signed results from one
   division, and returns `x` itself (or `x + y`) when `|x| < |y|`, as `%` does. Above
   num-bigint's Burnikel–Ziegler threshold (4096-bit divisors), `//`, `%` and `divmod` with a
   quotient under a fifth of the divisor's length estimate it from the top bits and correct
-  it by one. Multiplying an int of at most 8 limbs by an immediate int builds the product
-  once, at its final size. Powers of word-sized bases square from the high exponent bit so
+  it by one. Powers of word-sized bases square from the high exponent bit so
   the other multiplications stay scalar.
 - **Entry points:** §9 WP2.
 - **Vector operations to register:** `bit_length`, `int` (`int(a)` via `call_type`), `float`,

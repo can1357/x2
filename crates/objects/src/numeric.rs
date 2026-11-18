@@ -143,14 +143,14 @@ pub fn binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
     int::with_big(a, |x| int::with_big(b, |y| integer_binary(rt, op, a, x, y)))
 }
 
-/// `+`, `-`, `*`, `%` and `** 2` on exact ints whose digits are inline: the result is
+/// `+`, `-`, `*`, `//`, `%` and `** 2` on exact ints whose digits are inline: the result is
 /// computed straight into the one Python integer allocated (`int::from_fill`). `None` for
 /// other operators and for wide operands.
 fn medium_binary(rt: &mut Rt, op: BinOp, left: Value, right: Value) -> Option<PyResult<Value>> {
-    use int::magnitude::{add, mul, order, remainder, sub, sub_from};
+    use int::magnitude::{add, mul, order, quotient, remainder, sub, sub_from};
 
     let (op, square) = match op {
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => (op, false),
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod => (op, false),
         BinOp::Pow if right == Value::int(2)? => (BinOp::Mul, true),
         _ => return None,
     };
@@ -170,10 +170,20 @@ fn medium_binary(rt: &mut Rt, op: BinOp, left: Value, right: Value) -> Option<Py
             }
         }
         BinOp::Mul => (op, a, b, neg_a != neg_b, a.len() + b.len()),
-        _ => {
-            if b.is_empty() {
-                return Some(Err(rt.raise(Exc::ZeroDivisionError, "division by zero")));
+        BinOp::FloorDiv | BinOp::Mod if b.is_empty() => {
+            return Some(Err(rt.raise(Exc::ZeroDivisionError, "division by zero")));
+        }
+        BinOp::FloorDiv => {
+            let negative = neg_a != neg_b;
+            if order(a, b).is_lt() {
+                // `|left| < |right|`: 0, or -1 for a nonzero `left` of the other sign.
+                return Some(int::from_i64(rt, -i64::from(negative && !a.is_empty())));
             }
+            // Flooring a negative quotient adds one to its magnitude, which can carry.
+            let capacity = a.len() - b.len() + 1 + usize::from(negative);
+            (op, a, b, negative, capacity)
+        }
+        _ => {
             if neg_a == neg_b && order(a, b).is_lt() {
                 return Some(int::to_exact(rt, left));
             }
@@ -184,6 +194,18 @@ fn medium_binary(rt: &mut Rt, op: BinOp, left: Value, right: Value) -> Option<Py
         BinOp::Add => add(a, b, out),
         BinOp::Sub => sub(a, b, out),
         BinOp::Mul => mul(a, b, out),
+        BinOp::FloorDiv => {
+            if quotient(a, b, out) && negative {
+                for digit in out.iter_mut() {
+                    let carry;
+                    (*digit, carry) = digit.overflowing_add(1);
+                    if !carry {
+                        break;
+                    }
+                }
+            }
+            out.len()
+        }
         _ => {
             // Floor modulo: a nonzero remainder of operands with different signs is `b - r`.
             let len = remainder(a, b, out);
@@ -642,6 +664,18 @@ pub fn compare(a: Value, b: Value, op: RichOp) -> bool {
         }
         if let (Some(x), Some(y)) = (int::small(a), int::small(b)) {
             return op.holds(x.cmp(&y));
+        }
+        let (mut low_a, mut low_b) = ([0; 2], [0; 2]);
+        if let Some((neg_a, x)) = int::limbs(&a, &mut low_a)
+            && let Some((neg_b, y)) = int::limbs(&b, &mut low_b)
+        {
+            // Inline digits compare in place; nothing here allocates, so the borrows hold.
+            return op.holds(match (neg_a, neg_b) {
+                (false, false) => int::magnitude::order(x, y),
+                (true, true) => int::magnitude::order(y, x),
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+            });
         }
         return op.holds(int::with_big(a, |x| int::with_big(b, |y| x.cmp(y))));
     }

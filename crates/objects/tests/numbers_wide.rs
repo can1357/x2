@@ -1,5 +1,6 @@
-//! Integers stored inline (`i128` range) agree with arbitrary-precision arithmetic at every
-//! representation boundary: the immediate range, `i64`, `u64` and `i128`.
+//! Integers stored inline (`i128` range, then limbs) agree with arbitrary-precision arithmetic
+//! at every representation boundary: the immediate range, `i64`, `u64`, `i128` and the inline
+//! limb limit.
 
 mod support;
 
@@ -299,5 +300,212 @@ fn inline_wide_ints_convert_hash_and_negate_like_arbitrary_ones() {
         }
         let radix = int::radix_text(parsed, 16);
         assert_eq!(radix, x.magnitude().to_str_radix(16), "hex({text})");
+    }
+}
+
+/// A deterministic integer of exactly `limbs` 64-bit limbs whose words mix the extremes that
+/// stress carries and quotient estimates with arbitrary bits.
+fn patterned(limbs: usize, seed: u64) -> Integer {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut value = Integer::ZERO;
+    for index in 0..limbs {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let word = match state % 7 {
+            0 => 0,
+            1 => u64::MAX,
+            2 => 1 << 63,
+            3 => 1,
+            4 => u64::MAX - 1,
+            _ => state,
+        };
+        // The most significant word comes first and fixes the limb count.
+        let word = if index == 0 { word.max(1) } else { word };
+        value = (value << 64_usize) + word;
+    }
+    value
+}
+
+fn value(rt: &mut support::Runtime, number: &Integer) -> Value {
+    let result = int::from_big(rt, number.clone());
+    rt.ok(result)
+}
+
+fn apply(rt: &mut support::Runtime, op: BinOp, a: Value, b: Value) -> Value {
+    let result = numeric::binary(rt, op, a, b);
+    rt.ok(result)
+}
+
+const SIGNS: [(i32, i32); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
+
+#[test]
+fn limb_kernels_agree_with_arbitrary_precision_on_both_sides_of_the_inline_limit() {
+    let mut rt = support::Runtime::new();
+    // Limb counts around `i128`, the 512-bit products of 256-bit fields, and the inline limit.
+    let sizes = [1_usize, 2, 3, 4, 5, 8, 9, 12, 15, 16, 17];
+    let two = Value::int(2).expect("small int");
+    let mut seed = 0;
+    for left in sizes {
+        for right in sizes {
+            for _ in 0..4 {
+                seed += 2;
+                let (x, y) = (patterned(left, seed), patterned(right, seed + 1));
+                for (sx, sy) in SIGNS {
+                    let (x, y) = (&x * sx, &y * sy);
+                    let (a, b) = (value(&mut rt, &x), value(&mut rt, &y));
+                    for op in [
+                        BinOp::Add,
+                        BinOp::Sub,
+                        BinOp::Mul,
+                        BinOp::FloorDiv,
+                        BinOp::Mod,
+                    ] {
+                        let want = expected(op, &x, &y).expect("nonzero divisor");
+                        let got = apply(&mut rt, op, a, b);
+                        assert_eq!(int::to_big(got), want, "{x} {op:?} {y}");
+                        let immediate = i64::try_from(&want).ok().and_then(Value::int);
+                        assert_eq!(got.is_int(), immediate.is_some(), "{x} {op:?} {y}");
+                        assert_eq!(int::hash(got), python_hash(&want), "{x} {op:?} {y}");
+                    }
+                    let square = apply(&mut rt, BinOp::Pow, a, two);
+                    assert_eq!(int::to_big(square), &x * &x, "{x} ** 2");
+                    for (op, want) in [
+                        (RichOp::Lt, x < y),
+                        (RichOp::Le, x <= y),
+                        (RichOp::Eq, x == y),
+                        (RichOp::Gt, x > y),
+                    ] {
+                        assert_eq!(numeric::compare(a, b, op), want, "{x} {op:?} {y}");
+                    }
+                    // An equal value in a second object.
+                    let twin = value(&mut rt, &x);
+                    assert!(numeric::compare(a, twin, RichOp::Eq), "{x} == {x}");
+                    assert!(numeric::compare(a, twin, RichOp::Ge), "{x} >= {x}");
+                    assert!(!numeric::compare(a, twin, RichOp::Lt), "{x} < {x}");
+                    assert!(!numeric::compare(a, twin, RichOp::Ne), "{x} != {x}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inline_floor_division_corrects_estimates_and_rounds_negative_quotients_down() {
+    const TOP: u64 = 1 << 63;
+    let mut rt = support::Runtime::new();
+    let from_limbs = |limbs: &[u64]| {
+        limbs
+            .iter()
+            .rev()
+            .fold(Integer::ZERO, |value, &limb| (value << 64_usize) + limb)
+    };
+    let cases = [
+        // A quotient digit estimated one too high, found only by the subtraction.
+        (
+            from_limbs(&[3_u64, 0, TOP]),
+            from_limbs(&[1_u64, 0, TOP >> 2]),
+        ),
+        // Estimates capped at the largest digit.
+        (
+            from_limbs(&[0_u64, u64::MAX - 1, TOP]),
+            from_limbs(&[u64::MAX, TOP]),
+        ),
+        (from_limbs(&[0_u64, 0, TOP]), from_limbs(&[1_u64, TOP])),
+        // All-ones quotients: flooring a negative one carries into a further limb.
+        (from_limbs(&[u64::MAX, u64::MAX]), from_limbs(&[0_u64, 1])),
+        (from_limbs(&[u64::MAX; 4]), from_limbs(&[0_u64, 0, 1])),
+        (from_limbs(&[u64::MAX; 16]), from_limbs(&[0_u64, 1])),
+        (from_limbs(&[u64::MAX, u64::MAX]), from_limbs(&[2_u64])),
+        // One-limb divisors, exact and not.
+        (from_limbs(&[5_u64, 7, 9]), from_limbs(&[u64::MAX])),
+        (from_limbs(&[0_u64, 0, 0, 1]), from_limbs(&[3_u64])),
+        (from_limbs(&[0_u64, 0, 0, 6]), from_limbs(&[3_u64])),
+        // Exact multi-limb quotients, including equal magnitudes.
+        (from_limbs(&[7_u64, 0, 5, 9]), from_limbs(&[7_u64, 0, 5, 9])),
+        (
+            from_limbs(&[7_u64, 0, 5, 9]) * from_limbs(&[u64::MAX, 11, TOP]),
+            from_limbs(&[7_u64, 0, 5, 9]),
+        ),
+    ];
+    for (n, d) in cases {
+        for (sx, sy) in SIGNS {
+            // Both orders: the smaller magnitude divided by the larger floors to 0 or -1.
+            for (x, y) in [(&n * sx, &d * sy), (&d * sx, &n * sy)] {
+                let (want_q, want_r) = numeric::floor_divmod(&x, &y);
+                let (a, b) = (value(&mut rt, &x), value(&mut rt, &y));
+                let q = apply(&mut rt, BinOp::FloorDiv, a, b);
+                assert_eq!(int::to_big(q), want_q, "{x} // {y}");
+                let immediate = i64::try_from(&want_q).ok().and_then(Value::int);
+                assert_eq!(q.is_int(), immediate.is_some(), "{x} // {y}");
+                assert_eq!(int::hash(q), python_hash(&want_q), "{x} // {y}");
+                let r = apply(&mut rt, BinOp::Mod, a, b);
+                assert_eq!(int::to_big(r), want_r, "{x} % {y}");
+            }
+        }
+    }
+    let big = value(&mut rt, &from_limbs(&[1_u64, 2, 3]));
+    let zero = Value::int(0).expect("small int");
+    let result = numeric::binary(&mut rt, BinOp::FloorDiv, big, zero);
+    rt.expect_err(result, objects::Exc::ZeroDivisionError);
+    assert_eq!(
+        int::to_i64(apply(&mut rt, BinOp::FloorDiv, zero, big)),
+        Some(0)
+    );
+}
+
+#[test]
+fn modular_field_arithmetic_on_256_bit_ints_never_leaves_exact_results() {
+    let mut rt = support::Runtime::new();
+    // secp256k1's field prime `2**256 - 2**32 - 977` and a group order with no special form.
+    let prime = (Integer::ONE << 256_usize) - (Integer::ONE << 32_usize) - 977_u32;
+    let order = &prime - (Integer::from(u64::MAX) << 70_usize) - 12_345_u32;
+    for modulus in [prime, order] {
+        let m = value(&mut rt, &modulus);
+        let zero = Value::int(0).expect("small int");
+        let two = Value::int(2).expect("small int");
+        for seed in 1..=24_u64 {
+            let field = |salt: u64| patterned(4, seed * 8 + salt) % &modulus;
+            let (x, y, z) = (field(0), field(1), field(2));
+            let (a, b, c) = (value(&mut rt, &x), value(&mut rt, &y), value(&mut rt, &z));
+            // A sum squared: ten limbs before the reduction.
+            let sum = apply(&mut rt, BinOp::Add, a, b);
+            let square = apply(&mut rt, BinOp::Pow, sum, two);
+            let got = apply(&mut rt, BinOp::Mod, square, m);
+            let want = (&x + &y) * (&x + &y) % &modulus;
+            assert_eq!(int::to_big(got), want, "({x} + {y}) ** 2 % {modulus}");
+            // A triple product: twelve limbs, and its negation, which `%` maps back into range.
+            let product = apply(&mut rt, BinOp::Mul, a, b);
+            let product = apply(&mut rt, BinOp::Mul, product, c);
+            let got = apply(&mut rt, BinOp::Mod, product, m);
+            let want = &x * &y * &z % &modulus;
+            assert_eq!(int::to_big(got), want, "{x} * {y} * {z} % {modulus}");
+            assert!(!numeric::compare(got, zero, RichOp::Lt));
+            assert!(numeric::compare(got, m, RichOp::Lt));
+            let negated = apply(&mut rt, BinOp::Sub, zero, product);
+            let got = apply(&mut rt, BinOp::Mod, negated, m);
+            let want = (&modulus - want) % &modulus;
+            assert_eq!(int::to_big(got), want, "-({x} * {y} * {z}) % {modulus}");
+            // Euclid's extended algorithm, as modular inversion loops write it.
+            if x.sign() == Sign::NoSign {
+                continue;
+            }
+            let (mut low, mut high) = (a, m);
+            let (mut s, mut u) = (zero, Value::int(1).expect("small int"));
+            while !numeric::compare(low, zero, RichOp::Eq) {
+                let q = apply(&mut rt, BinOp::FloorDiv, high, low);
+                let r = apply(&mut rt, BinOp::Mod, high, low);
+                let step = apply(&mut rt, BinOp::Mul, u, q);
+                let next = apply(&mut rt, BinOp::Sub, s, step);
+                (high, low) = (low, r);
+                (s, u) = (u, next);
+            }
+            if int::to_i64(high) == Some(1) {
+                let inverse = apply(&mut rt, BinOp::Mod, s, m);
+                let check = apply(&mut rt, BinOp::Mul, inverse, a);
+                let check = apply(&mut rt, BinOp::Mod, check, m);
+                assert_eq!(int::to_i64(check), Some(1), "1 / {x} mod {modulus}");
+            }
+        }
     }
 }

@@ -169,7 +169,8 @@ fn integer_size_counts_its_actual_tag_or_heap_and_external_storage() {
         typeops::allocation_size(&runtime, value)
     );
 
-    let digits = format!("1{}", "0".repeat(128));
+    // 2**4096 is far past the inline limbs: its digits are an external allocation.
+    let digits = format!("1{}", "0".repeat(1024));
     let result = int::from_str_radix(&mut runtime, &digits, 16);
     let value = runtime.ok(result);
     let result = method(&mut runtime, value, "__sizeof__");

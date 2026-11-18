@@ -37,8 +37,8 @@ const NEGATIVE: u32 = 1 << 31;
 /// Heap integer storage; exact immediate integers never use this family.
 ///
 /// The header is
-/// followed by two words for `i128`, an inline magnitude of up to eight limbs, or an owned
-/// [`Integer`] with a separate digit allocation.
+/// followed by two words for `i128`, an inline magnitude of up to [`MEDIUM_LIMBS`] limbs, or
+/// an owned [`Integer`] with a separate digit allocation.
 #[repr(C)]
 pub struct BigInt {
     header: GcHeader,
@@ -217,8 +217,11 @@ pub fn small(value: Value) -> Option<i128> {
     Gc::<BigInt>::downcast(value)?.inline()
 }
 
-/// Most 64-bit limbs stored in an inline magnitude.
-pub(crate) const MEDIUM_LIMBS: usize = 8;
+/// Most 64-bit limbs stored in an inline magnitude; an int of more owns a `num-bigint` value.
+/// The products of two and of three 256-bit values, and of two 512-bit ones, fit: reducing
+/// them (`x * y % m`, `x * y * z % m`) stays within the word kernels of [`magnitude`] and
+/// never builds an external digit buffer.
+pub(crate) const MEDIUM_LIMBS: usize = 16;
 
 /// The sign and normalized little-endian limbs of an int or bool whose digits need no
 /// external buffer: a value within `i128` is expanded into `scratch`, an inline magnitude is
@@ -288,7 +291,12 @@ pub(crate) fn from_fill(
     capacity: usize,
     fill: impl FnOnce(&mut [u64]) -> usize,
 ) -> PyResult<Value> {
-    if capacity <= 2 || capacity > MEDIUM_LIMBS {
+    if capacity <= 2 {
+        let mut words = [0; 2];
+        let len = fill(&mut words[..capacity]);
+        return from_limbs(rt, negative, &words[..len]);
+    }
+    if capacity > MEDIUM_LIMBS {
         let mut words = [0; 2 * MEDIUM_LIMBS];
         let len = fill(&mut words[..capacity]);
         return from_limbs(rt, negative, &words[..len]);
