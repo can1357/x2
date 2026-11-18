@@ -1892,8 +1892,7 @@ pub(super) fn store_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 
 // ── container mutations, membership and strings ─────────────────────────────────────────
 
-/// `LIST_APPEND A, D`: the `list_append` helper on the exact list in A (the compiler built
-/// it, the trace guards its kind).
+/// `LIST_APPEND A, D`: append to the exact list in A (the compiler built it).
 pub(super) fn list_append(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if !rec.value(insn.a).is_kind(Kind::List) {
         return generic::callg(rec, insn);
@@ -1903,39 +1902,49 @@ pub(super) fn list_append(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     append(rec, rec.value(insn.a), items, item)
 }
 
-/// `list.append(item)` of the exact list `list` (typed ref `items`): within its capacity at
-/// recording, inline (jit-ir.md §3.6: `ULT list.len list.cap`, the item stored at the
-/// length, the length bumped, `ABAR`; a full list exits, and the side trace grown there
-/// appends through the helper); else the `list_append` helper.
+/// Append to an exact list. Specialize both ways: a trace recorded when the list is full
+/// calls the growing helper, but exits before it if the list has room on a later execution.
 pub(super) fn append(rec: &mut Recorder, list: Value, items: IrRef, item: IrRef) -> RecResult<()> {
-    let room = Gc::<List>::exact(list).is_some_and(|target| {
-        // SAFETY: a live exact list; `list.cap` is its capacity word (jit-ir.md §4).
-        let cap = unsafe {
-            target
-                .as_ptr()
-                .cast::<u8>()
-                .add(Field::ListCap.offset() as usize)
-                .cast::<u64>()
-                .read()
-        };
-        u64::try_from(list::len(target)).is_ok_and(|length| length < cap)
-    });
+    let room = Gc::<List>::exact(list).is_some_and(|list| list::len(list) < list::capacity(list));
+    let length = seq_len(rec, Seq::List, items)?;
+    let capacity = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListCap as u16)?;
     if !room {
+        rec.guard(IrOp::EQ, length, capacity)?;
         helpers::call(rec, helpers::LIST_APPEND, &[items, item])?;
         return Ok(());
     }
-    let length = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListLen as u16)?;
-    let capacity = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListCap as u16)?;
     rec.guard(IrOp::ULT, length, capacity)?;
-    let storage = rec.emit(IrOp::FLOAD, IrType::PTR, items.0, Field::ListItems as u16)?;
+    let storage = seq_items(rec, Seq::List, items)?;
     let at = aref(rec, storage, length)?;
-    let item = rec.boxed(item)?;
     rec.emit(IrOp::ASTORE, IrType::NIL, at.0, item.0)?;
     let one = ki64(rec, 1)?;
     let longer = rec.emit(IrOp::ADD, IrType::I64, length.0, one.0)?;
-    let field = rec.emit(IrOp::FREF, IrType::PTR, items.0, Field::ListLen as u16)?;
-    rec.emit(IrOp::FSTORE, IrType::NIL, field.0, longer.0)?;
+    set_list_len(rec, items, longer)?;
     item_barrier(rec, items, length, item)
+}
+
+/// `list.pop()` from an exact list: an empty list exits before the call so the interpreter
+/// raises. With no index argument there is no tail to move and no write barrier is needed.
+/// For both this and in-capacity append, if a sort is active, obtaining nonzero capacity
+/// since the sort emptied the list already marked it modified (`objects::list::sort`).
+pub(super) fn pop_last(rec: &mut Recorder, items: IrRef) -> RecResult<IrRef> {
+    let length = seq_len(rec, Seq::List, items)?;
+    let zero = ki64(rec, 0)?;
+    rec.guard(IrOp::NE, length, zero)?;
+    let one = ki64(rec, 1)?;
+    let last = rec.emit(IrOp::SUB, IrType::I64, length.0, one.0)?;
+    let storage = seq_items(rec, Seq::List, items)?;
+    let at = aref(rec, storage, last)?;
+    let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+    rec.emit(IrOp::ASTORE, IrType::NIL, at.0, IrRef::NONE.0)?;
+    set_list_len(rec, items, last)?;
+    Ok(value)
+}
+
+fn set_list_len(rec: &mut Recorder, items: IrRef, length: IrRef) -> RecResult<()> {
+    let field = rec.emit(IrOp::FREF, IrType::PTR, items.0, Field::ListLen as u16)?;
+    rec.emit(IrOp::FSTORE, IrType::NIL, field.0, length.0)?;
+    Ok(())
 }
 
 /// `SET_ADD A, D`: the `set_add` helper on the exact set in A when the item needs no Python

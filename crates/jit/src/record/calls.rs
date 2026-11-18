@@ -444,19 +444,28 @@ fn native_method_leaf(
 }
 
 /// A [`native_method_leaf`] call: the callee's identity, the receiver's kind and each
-/// argument's kind guarded (`Any` arguments unguarded), then the `native_method` helper
-/// (`ERRCHK`), its result to A.
+/// argument's kind guarded (`Any` arguments unguarded), then an inline body or the
+/// `native_method` helper (`ERRCHK`), its result to A.
 fn native_method(
     rec: &mut Recorder,
     insn: &Insn,
     callee_slot: usize,
     callee: Value,
 ) -> RecResult<()> {
-    let receiver = rec.value(insn.b);
-    let rules = native_rules(runtime(rec), callee, receiver).map_or(&[][..], |(_, rules)| rules);
+    let observed = rec.value(insn.b);
+    let rules = native_rules(runtime(rec), callee, observed).map_or(&[][..], |(_, rules)| rules);
     let callee_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, callee_ref, callee)?;
     let receiver = rec.get(insn.b)?;
+    if insn.c == 0
+        && rec.ty(receiver) == IrType::LIST
+        && descr::native_def(callee).is_some_and(|def| def.name == "pop")
+        && Gc::<list::List>::exact(observed).is_some_and(|list| list::len(list) != 0)
+    {
+        let value = access::pop_last(rec, receiver)?;
+        rec.set(insn.a, value);
+        return Ok(());
+    }
     if insn.c == 0 && rec.ty(receiver) == IrType::STR {
         super::split_count::producer(rec, insn, callee, receiver)?;
     }

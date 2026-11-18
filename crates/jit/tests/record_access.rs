@@ -192,6 +192,16 @@ def appends(n):
     xs = [i for i in range(n)]
     return len(xs)
 
+def pops(n):
+    xs = list(range(n))
+    total = 0
+    for i in range(n + 2):
+        try:
+            total += xs.pop()
+        except IndexError:
+            total += 1
+    return total
+
 def adds(n):
     s = {i & 7 for i in range(n)}
     return len(s)
@@ -1498,6 +1508,23 @@ fn whitelisted_builtins_record_as_ir_and_helpers() {
         "leaves",
         &traces,
         &["FPMATH", "list.len", "ABS", "MIN", "MAX", "call:6"],
+    );
+}
+
+#[test]
+fn tail_pop_records_inline() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("pops", 100, int(4952));
+    let native = format!("call:{}", jit::helpers::NATIVE_METHOD.0);
+    assert!(
+        traces.iter().any(|text| {
+            ["list.len", "list.items", "NE", "ADD", "ALOAD", "ASTORE", "FSTORE"]
+                .iter()
+                .all(|op| text.contains(op))
+                && !text.contains(&native)
+        }),
+        "no inline pop in:\n{}",
+        traces.join("\n")
     );
 }
 

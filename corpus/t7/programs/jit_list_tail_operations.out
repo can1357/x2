@@ -1,0 +1,10 @@
+x2-expect 1
+source d219cf3a73f381a4dad08c13a9c7752d9c0b8d1edd90728f6012bfd90aa3f90e
+exit 0
+exception -
+stdout 79
+[(3,), (3,)] 143 (8,) (135,)
+2016 64
+(4032, 2) []
+5216 64 (163,)
+(20032, 2) []

@@ -860,6 +860,19 @@ pub fn forward_load(
             let k = buf.ki64(i64::from(count))?;
             adapt(buf, ins, value_memory, k)
         }
+        // A fresh inline list's capacity equals its initial count. Larger lists may have
+        // been overallocated by the helper.
+        Loc::Field {
+            obj,
+            field: Field::ListCap,
+        } if obj == floor && buf.op(obj) == IrOp::NEWLIST => {
+            let count = buf.ins(obj).op1;
+            if objects::list::fresh_layout(usize::from(count)).is_none() {
+                return Ok(None);
+            }
+            let k = buf.ki64(i64::from(count))?;
+            adapt(buf, ins, value_memory, k)
+        }
         // A fresh instance's type is its class (`alloc_object`'s header).
         Loc::Field {
             obj,

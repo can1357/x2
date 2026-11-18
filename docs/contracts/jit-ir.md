@@ -394,7 +394,8 @@ val  = ALOAD (AREF e (ADD o KI64 words-1)) val
   - `dict.entries`/`dict.indices` are interior pointers into a buffer the dict owns. They die
     at every call (the only place a resize can happen) and never appear in snapshots.
 
-**List append within capacity** (`list.append(v)` on an exact list):
+**List tail operations** (exact lists, with the callee identity guarded for method calls).
+`LIST_APPEND` and `list.append(v)` with spare capacity:
 
 ```
 n = FLOAD l list.len; c = FLOAD l list.cap; ULT n c   (exit: full, the helper grows it)
@@ -406,6 +407,15 @@ the inline instance store (§3.5). There is no GC point between them. `opt::mem`
 later `list.len` to `n + 1`. The variable-index `ASTORE` may alias every item of possibly
 aliasing lists, so it kills them. A sunk `NEWLIST` never takes an append: `ir::sunk::store_target`
 refuses list header stores and items at or past the count, so the list escapes instead.
+
+On the full path, `EQ n c` guards the `list_append` helper: a later execution with spare
+capacity can take a side trace with inline stores instead. For a fresh inline list whose
+length and capacity are both known, the comparison folds away.
+
+`list.pop()` without an index guards `list.len != 0`, loads the last value, clears that
+slot to `None`, and stores the decremented length. Removing the reference does not need a
+barrier. The empty-list guard exits before the call so the interpreter raises `IndexError`;
+indexed pop and subclass methods do not use this path.
 
 **Allocation fast path:** not an IR form. `NEWTUPLE`/`NEWLIST`/`NEWOBJ` stay single guarded
 instructions (§6.2), and the backend may inline the GC's size-class cursor pop in their
