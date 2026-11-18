@@ -425,6 +425,16 @@ pub const BYTES_ADD: CallId = CallId(98);
 pub const NEXT_FAST: CallId = CallId(99);
 /// The type object returned by the single-argument `type(x)`.
 pub const TYPE_OF: CallId = CallId(100);
+/// A checked instance namespace probe: `MISSING` on absence, `UNBOUND` when not safe.
+pub const ATTR_LOOKUP: CallId = CallId(101);
+/// Replaces an existing instance attribute with no callbacks or allocation.
+pub const ATTR_REPLACE: CallId = CallId(102);
+/// Accesses a guarded trailing field, at its family's current content size.
+pub const ATTR_FIELD: CallId = CallId(103);
+/// Writes a guarded trailing field and records its write barrier.
+pub const ATTR_FIELD_SET: CallId = CallId(104);
+/// Uncontended native `with` entry: returns the bound exit or declines without acquiring.
+pub const LOCK_ENTER: CallId = CallId(105);
 /// The C library's `pow` (what `float.__pow__` computes for a positive finite base and a
 /// finite exponent; the trace guards both and that the result is finite).
 pub const POW: CallId = CallId(89);
@@ -499,7 +509,7 @@ unsafe extern "C" {
 }
 
 /// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 101]> = LazyLock::new(|| {
+static TABLE: LazyLock<[CallInfo; 106]> = LazyLock::new(|| {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -1219,6 +1229,41 @@ static TABLE: LazyLock<[CallInfo; 101]> = LazyLock::new(|| {
             IrType::VAL,
             Effects::LOAD,
         ),
+        entry(
+            "attr_lookup",
+            attr_lookup as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            Effects::LOAD,
+        ),
+        entry(
+            "attr_replace",
+            attr_replace as *const () as usize,
+            &[TH, VL, VL, VL],
+            IrType::VAL,
+            Effects::STORE,
+        ),
+        entry(
+            "attr_field",
+            attr_field as *const () as usize,
+            &[TH, VL, ArgKind::I64],
+            IrType::VAL,
+            Effects::LOAD,
+        ),
+        entry(
+            "attr_field_set",
+            attr_field_set as *const () as usize,
+            &[TH, VL, ArgKind::I64, VL],
+            IrType::VAL,
+            Effects::STORE,
+        ),
+        entry(
+            "lock_enter",
+            lock_enter as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            ALLOC_RAISE_STORE,
+        ),
     ]
 });
 
@@ -1669,6 +1714,56 @@ unsafe extern "C" fn type_of(th: *mut Thread, operand: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     rt.type_of(operand).value(rt).to_bits()
+}
+
+/// [`ATTR_LOOKUP`]; the recorder guards `obj`'s attribute plan. The inputs are live.
+unsafe extern "C" fn attr_lookup(th: *mut Thread, obj: Value, name: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let Some(namespace) = objects::attrs::existing_dict(rt, obj) else {
+        return Value::MISSING.to_bits();
+    };
+    match dict::lookup_fast(rt, namespace, name) {
+        Some(None) => Value::MISSING,
+        Some(Some(value)) if !rt.is_lazy_import(value) => value,
+        _ => Value::UNBOUND,
+    }
+    .to_bits()
+}
+
+/// [`ATTR_REPLACE`]; the recorder guards `obj`'s attribute plan. The inputs are live.
+unsafe extern "C" fn attr_replace(th: *mut Thread, obj: Value, name: Value, value: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let replaced = objects::attrs::existing_dict(rt, obj)
+        .is_some_and(|namespace| dict::replace_fast(rt, namespace, name, value));
+    Value::from_bool(replaced).to_bits()
+}
+
+/// [`ATTR_FIELD`]; `field` belongs to the guarded object's layout.
+unsafe extern "C" fn attr_field(th: *mut Thread, obj: Value, field: i64) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    objects::instance::field(rt, obj, field as u32).to_bits()
+}
+
+/// [`ATTR_FIELD_SET`]; `field` belongs to the guarded object's layout.
+unsafe extern "C" fn attr_field_set(th: *mut Thread, obj: Value, field: i64, value: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    objects::instance::set_field(rt, obj, field as u32, value);
+    Value::NONE.to_bits()
+}
+
+/// [`LOCK_ENTER`]; the thread's state is published; the manager is live.
+unsafe extern "C" fn lock_enter(th: *mut Thread, manager: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    rt.type_of(manager)
+        .lock_enter
+        .get()
+        .and_then(|enter| enter(rt, manager))
+        .map_or(Value::MISSING.to_bits(), to_abi)
 }
 
 /// [`NEXT_FAST`]; `th` is published and the iterator is live.
@@ -3382,6 +3477,11 @@ mod tests {
             (BYTES_ADD, "bytes_add"),
             (NEXT_FAST, "next_fast"),
             (TYPE_OF, "type_of"),
+            (ATTR_LOOKUP, "attr_lookup"),
+            (ATTR_REPLACE, "attr_replace"),
+            (ATTR_FIELD, "attr_field"),
+            (ATTR_FIELD_SET, "attr_field_set"),
+            (LOCK_ENTER, "lock_enter"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");
         for (id, name) in names {

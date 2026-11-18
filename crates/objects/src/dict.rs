@@ -1465,6 +1465,20 @@ pub fn set_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option
     })
 }
 
+/// Replaces a known-safe existing key without running a comparison or watcher in Python.
+pub fn replace_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> bool {
+    if watchers(dict) != 0 {
+        return false;
+    }
+    let Some(Location::Found { entry, .. }) =
+        fast_key_hash(rt, key).and_then(|hash| locate_fast(rt, dict, key, hash))
+    else {
+        return false;
+    };
+    replace_value(rt, dict, entry, key, value);
+    true
+}
+
 /// `del dict[key]` for a key that hashes and compares without Python (the baseline tier's
 /// `DEL_ITEM` template): `Some(true)` once removed, `Some(false)` when absent, `None` when a
 /// probed key needs the general equality (nothing changed).

@@ -3201,6 +3201,8 @@ impl Recorder {
             Op::LOAD_GLOBAL => access::load_global(self, insn),
             Op::LOAD_ATTR => access::load_attr(self, insn),
             Op::STORE_ATTR => access::store_attr(self, insn),
+            Op::WITH_ENTER => calls::with_enter(self, insn),
+            Op::WITH_EXIT => calls::with_exit(self, insn),
             Op::LOAD_METHOD => access::load_method(self, insn),
             Op::LOAD_SUPER_METHOD => access::load_super_method(self, insn),
             Op::GET_ITEM | Op::GET_ITEM_K => access::get_item(self, insn),

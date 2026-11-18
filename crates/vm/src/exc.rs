@@ -436,6 +436,11 @@ fn matches_leaf(_rt: &mut Rt, this: Value, candidate: Value) -> PyResult<Value> 
 
 /// Looks up both context methods on the type and invokes the bound enter method.
 pub(crate) fn enter_with(vm: &mut VmThread, manager: Value) -> PyResult<(Value, Value)> {
+    if let Some(enter) = vm.rt.type_of(manager).lock_enter.get()
+        && let Some(exit) = enter(&mut vm.rt, manager)
+    {
+        return exit.map(|exit| (exit, Value::TRUE));
+    }
     let exit = special_context(&mut vm.rt, manager, Slot::Exit)?;
     let enter = special_context(&mut vm.rt, manager, Slot::Enter)?;
     let entered = call::call(&mut vm.rt, enter, &[], Value::NONE)?;

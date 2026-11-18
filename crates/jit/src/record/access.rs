@@ -336,6 +336,17 @@ enum Load {
         /// The field index.
         field: u32,
     },
+    /// A bound member of a native family's trailing layout.
+    NativeField(u32),
+    /// An attribute in the receiver's ordinary dictionary, by name.
+    Namespace(Value),
+    /// A class attribute whose name is absent from the native receiver's dictionary.
+    NativeUnshadowed {
+        /// The name the instance namespace must not shadow.
+        name: Value,
+        /// The guarded class attribute.
+        value: Value,
+    },
     /// A class attribute read from the class itself, guarded by its version.
     ClassConstant {
         /// The class's own version.
@@ -424,8 +435,11 @@ fn load_plan(rt: &Rt, object: Value, plan: PlanWords) -> Option<Load> {
         return None;
     }
     if plan.form == Op::LOAD_ATTR_SLOT as u8 {
-        let capacity =
-            instance_fields(rt, object, plan.index).filter(|_| plan.aux == INSTANCE_FIELDS)?;
+        if plan.aux != INSTANCE_FIELDS {
+            return (!instance::field(rt, object, plan.index).is_unbound())
+                .then_some(Load::NativeField(plan.index));
+        }
+        let capacity = instance_fields(rt, object, plan.index)?;
         // SAFETY: an `Instance` whose layout has the field.
         let bound = !unsafe { instance::field_unchecked(object, plan.index) }.is_unbound();
         return bound.then_some(Load::Field {
@@ -486,6 +500,27 @@ fn emit_load(
             bound_load(rec, slot, objects::instance::inline_value(receiver, index))
         }
         Load::Constant(value) => rec.constant(value),
+        Load::NativeField(field) => {
+            let field = ki64(rec, i64::from(field))?;
+            let result = helpers::call(rec, helpers::ATTR_FIELD, &[object, field])?;
+            let unbound = kval(rec, Value::UNBOUND)?;
+            rec.guard(IrOp::NE, result, unbound)?;
+            Ok(result)
+        }
+        Load::Namespace(name) => {
+            let result = namespace_lookup(rec, object, name)?;
+            let missing = kval(rec, Value::MISSING)?;
+            let unbound = kval(rec, Value::UNBOUND)?;
+            rec.guard(IrOp::NE, result, missing)?;
+            rec.guard(IrOp::NE, result, unbound)?;
+            Ok(result)
+        }
+        Load::NativeUnshadowed { name, value } => {
+            let result = namespace_lookup(rec, object, name)?;
+            let missing = kval(rec, Value::MISSING)?;
+            rec.guard(IrOp::EQ, result, missing)?;
+            rec.constant(value)
+        }
         Load::Field { capacity, field } => {
             let at = field_ref(rec, object, capacity, field)?;
             let observed = objects::instance::field(runtime(rec), receiver, field);
@@ -532,6 +567,11 @@ fn emit_load(
             slot_value(rec, namespace, slot)
         }
     }
+}
+
+fn namespace_lookup(rec: &mut Recorder, object: IrRef, name: Value) -> RecResult<IrRef> {
+    let name = rec.kobj(name)?;
+    helpers::call(rec, helpers::ATTR_LOOKUP, &[object, name])
 }
 
 /// The load of a bound attribute value at `at` (an `IREF`): typed and guarded as a float or
@@ -714,6 +754,27 @@ fn probed_load(rec: &Recorder, insn: &Insn, object: Value, method: bool) -> Opti
             type_version,
             index,
         } if !method => plan_of(Op::LOAD_ATTR_DICT, type_version, index, 0, Value::NONE),
+        objects::attrs::LoadPlan::DictValue { type_version, .. }
+            if Gc::<Instance>::downcast(object).is_none() =>
+        {
+            return Some((type_version, Load::Namespace(name)));
+        }
+        objects::attrs::LoadPlan::Field { type_version, field }
+            if !method && instance_fields(rt, object, field).is_none() =>
+        {
+            let bound = !instance::field(rt, object, field).is_unbound();
+            return bound.then_some((type_version, Load::NativeField(field)));
+        }
+        objects::attrs::LoadPlan::ClassValue { type_version, value, shadow }
+            if !method && native_unshadowed(rt, object, name, shadow) =>
+        {
+            return Some((type_version, Load::NativeUnshadowed { name, value }));
+        }
+        objects::attrs::LoadPlan::Method { type_version, function, shadow }
+            if method && native_unshadowed(rt, object, name, shadow) =>
+        {
+            return Some((type_version, Load::NativeUnshadowed { name, value: function }));
+        }
         objects::attrs::LoadPlan::Field {
             type_version,
             field,
@@ -749,6 +810,13 @@ fn probed_load(rec: &Recorder, insn: &Insn, object: Value, method: bool) -> Opti
         _ => return None,
     };
     load_plan(rt, object, words).map(|plan| (words.version, plan))
+}
+
+fn native_unshadowed(rt: &Rt, object: Value, name: Value, shadow: objects::attrs::ShadowCheck) -> bool {
+    matches!(shadow, objects::attrs::ShadowCheck::NoDict { .. })
+        && Gc::<Instance>::downcast(object).is_none()
+        && objects::attrs::existing_dict(rt, object)
+            .is_none_or(|dict| matches!(dict::lookup_fast(rt, dict, name), Some(None)))
 }
 
 /// `LOAD_ATTR_PROPERTY`/`STORE_ATTR_PROPERTY` on the site's plan: the property's getter
@@ -814,7 +882,7 @@ pub(super) fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     };
     let callee = emit_load(rec, receiver, object, version, plan)?;
-    let second = if matches!(plan, Load::Module { .. }) {
+    let second = if matches!(plan, Load::Module { .. } | Load::Namespace(_)) {
         kval(rec, Value::NO_SELF)?
     } else {
         receiver
@@ -958,7 +1026,8 @@ pub(super) fn store_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             store_field(rec, insn, site.type_version, site.index)
         }
         Op::STORE_ATTR_DICT => store_inline(rec, insn, site.type_version, site.index),
-        Op::STORE_ATTR_SLOT | Op::STORE_ATTR_NAMESPACE => generic::callg(rec, insn),
+        Op::STORE_ATTR_SLOT => store_field(rec, insn, site.type_version, site.index),
+        Op::STORE_ATTR_NAMESPACE => store_namespace(rec, insn, site.type_version, site.name),
         _ => {
             // A site the interpreter keeps generic: the plan resolved at recording (which
             // may add the name to the class's shared keys, as the store that follows would).
@@ -972,6 +1041,9 @@ pub(super) fn store_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                     type_version,
                     field,
                 }) => store_field(rec, insn, type_version, field),
+                Ok(objects::attrs::StorePlan::DictValue { type_version, .. }) => {
+                    store_namespace(rec, insn, type_version, site.name)
+                }
                 Ok(_) => generic::callg(rec, insn),
                 Err(_) => {
                     rt.clear_exception();
@@ -980,6 +1052,25 @@ pub(super) fn store_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             }
         }
     }
+}
+
+fn store_namespace(rec: &mut Recorder, insn: &Insn, version: u32, name: Value) -> RecResult<()> {
+    let rt = runtime(rec);
+    if version == 0
+        || rt.type_of(rec.value(insn.b)).version.get() != version
+        || Gc::<Instance>::downcast(rec.value(insn.b)).is_some()
+    {
+        return generic::callg(rec, insn);
+    }
+    let Some(receiver) = heap_ref(rec, insn.b)? else {
+        return generic::callg(rec, insn);
+    };
+    guard_type_version(rec, receiver, version)?;
+    let name = rec.kobj(name)?;
+    let value = value_ref(rec, insn.a)?;
+    let replaced = helpers::call(rec, helpers::ATTR_REPLACE, &[receiver, name, value])?;
+    let success = kval(rec, Value::TRUE)?;
+    rec.guard(IrOp::EQ, replaced, success)
 }
 
 /// A store into inline value `index` of an `Instance` whose type version is `version`
@@ -1040,12 +1131,11 @@ fn store_inline(rec: &mut Recorder, insn: &Insn, version: u32, index: u32) -> Re
 fn store_field(rec: &mut Recorder, insn: &Insn, version: u32, field: u32) -> RecResult<()> {
     let object = rec.value(insn.b);
     let rt = runtime(rec);
-    let capacity = (version != 0 && rt.type_of(object).version.get() == version)
-        .then(|| instance_fields(rt, object, field))
-        .flatten();
-    let Some(capacity) = capacity else {
+    let ty = rt.type_of(object);
+    if version == 0 || ty.version.get() != version || field >= u32::from(ty.layout().fields) {
         return generic::callg(rec, insn);
-    };
+    }
+    let capacity = instance_fields(rt, object, field);
     let Some(receiver) = heap_ref(rec, insn.b)? else {
         return generic::callg(rec, insn);
     };
@@ -1054,6 +1144,11 @@ fn store_field(rec: &mut Recorder, insn: &Insn, version: u32, field: u32) -> Rec
     }
     let value = value_ref(rec, insn.a)?;
     guard_type_version(rec, receiver, version)?;
+    let Some(capacity) = capacity else {
+        let field = ki64(rec, i64::from(field))?;
+        helpers::call(rec, helpers::ATTR_FIELD_SET, &[receiver, field, value])?;
+        return Ok(());
+    };
     let at = field_ref(rec, receiver, capacity, field)?;
     rec.emit(IrOp::ISTORE, IrType::NIL, at.0, value.0)?;
     rec.emit(IrOp::OBAR, IrType::NIL, receiver.0, 0)?;

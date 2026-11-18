@@ -47,6 +47,8 @@ const TIMEOUT_MAX: f64 = 9_223_372_036.0;
 const COUNT: usize = 0;
 /// Lock field: the owner's ident while held.
 const OWNER: usize = 1;
+/// Bound exit retained by an exact lock for the internal `WITH_EXIT` register.
+const CONTEXT_EXIT: usize = 2;
 /// Handle field: the thread's ident, `None` before it starts.
 const IDENT: usize = 0;
 /// Handle field: whether the thread finished.
@@ -246,9 +248,12 @@ fn try_take(rt: &mut Rt, this: Value, recursive: bool) -> PyResult<bool> {
         .checked_add(1)
         .ok_or_else(|| rt.raise(Exc::OverflowError, "Internal lock count overflowed"))?;
     let next = int::from_i64(rt, next)?;
-    let owner = int::from_i64(rt, ident())?;
+    // Primitive locks may be released by any thread and never inspect their owner.
+    if recursive {
+        let owner = int::from_i64(rt, ident())?;
+        set(rt, this, OWNER, owner);
+    }
     set(rt, this, COUNT, next);
-    set(rt, this, OWNER, owner);
     Ok(true)
 }
 
@@ -361,6 +366,31 @@ fn locked(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn lock_exit(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
     release(rt, this)
+}
+
+fn lock_enter(rt: &mut Rt, this: Value) -> Option<PyResult<Value>> {
+    if count(rt, this) != 0 {
+        return None;
+    }
+    let mut exit = field(rt, this, CONTEXT_EXIT);
+    if exit.is_unbound() {
+        exit = match objects::slots::lookup_special(rt, this, Slot::Exit.name()) {
+            Ok(Some(exit)) => exit,
+            Ok(None) => return None,
+            Err(raised) => return Some(Err(raised)),
+        };
+        set(rt, this, CONTEXT_EXIT, exit);
+    }
+    let recursive = reentrant(rt, this);
+    match try_take(rt, this, recursive) {
+        Ok(true) => Some(Ok(exit)),
+        Ok(false) => None,
+        Err(raised) => Some(Err(raised)),
+    }
+}
+
+fn trace_lock_exit(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    (args.len() == 3 && names.is_none()).then(|| release(rt, this))
 }
 
 fn lock_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -1233,7 +1263,8 @@ static LOCK_METHODS: &[MethodDef] = &[
             max: 3,
             f: lock_exit,
         },
-    ),
+    )
+    .with_trace(trace_lock_exit),
     MethodDef::method("__repr__", NativeFn::NoArgs(lock_repr)),
     MethodDef::method("_at_fork_reinit", NativeFn::NoArgs(at_fork_reinit)),
 ];
@@ -1251,7 +1282,8 @@ static RLOCK_METHODS: &[MethodDef] = &[
             max: 3,
             f: lock_exit,
         },
-    ),
+    )
+    .with_trace(trace_lock_exit),
     MethodDef::method("__repr__", NativeFn::NoArgs(lock_repr)),
     MethodDef::method("_is_owned", NativeFn::NoArgs(is_owned)),
     MethodDef::method("_recursion_count", NativeFn::NoArgs(recursion_count)),
@@ -1371,11 +1403,11 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     )?;
     crate::module::add(vm, module, "__doc__", doc)?;
     for (key, name, fields, methods, flags) in [
-        (&LOCK_TYPE, "lock", 2, LOCK_METHODS, TypeFlags::SUPPORTS_WEAKREF),
+        (&LOCK_TYPE, "lock", 3, LOCK_METHODS, TypeFlags::SUPPORTS_WEAKREF),
         (
             &RLOCK_TYPE,
             "RLock",
-            2,
+            3,
             RLOCK_METHODS,
             TypeFlags::BASE_TYPE.union(TypeFlags::SUPPORTS_WEAKREF),
         ),
@@ -1410,6 +1442,9 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
             },
             &[],
         )?;
+        if name == "lock" || name == "RLock" {
+            ty.lock_enter.set(Some(lock_enter));
+        }
         vm.register_type(key, ty);
         let value = ty.value(&vm.rt);
         crate::module::add(vm, module, name, value)?;

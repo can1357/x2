@@ -513,6 +513,36 @@ pub(super) fn trace_native(
     Ok(result)
 }
 
+/// Enters an exact lock without a Python frame; contention takes the ordinary `with` path.
+pub(super) fn with_enter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let slot = insn.d as usize;
+    if runtime(rec).type_of(rec.value(slot)).lock_enter.get().is_none() {
+        return generic::callg(rec, insn);
+    }
+    let manager = value_ref(rec, slot)?;
+    let exit = helpers::call(rec, helpers::LOCK_ENTER, &[manager])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, exit, missing)?;
+    rec.set(insn.a, exit);
+    rec.set(insn.a + 1, crate::ir::IrBuf::kbool(true));
+    Ok(())
+}
+
+/// Runs an opted-in native exit on the normal (non-exceptional) `with` edge.
+pub(super) fn with_exit(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if !rec.value(insn.c).is_none() || !has_trace_body(rec.value(insn.b)) {
+        return generic::callg(rec, insn);
+    }
+    let exception = value_ref(rec, insn.c)?;
+    let exception = rec.boxed(exception)?;
+    let none = kval(rec, Value::NONE)?;
+    rec.guard(IrOp::EQ, exception, none)?;
+    let exit = value_ref(rec, insn.b)?;
+    let result = trace_native(rec, exit, IrRef::NONE, &[IrRef::NONE; 3])?;
+    rec.set(insn.a, result);
+    Ok(())
+}
+
 fn trace_call(
     rec: &mut Recorder,
     insn: &Insn,

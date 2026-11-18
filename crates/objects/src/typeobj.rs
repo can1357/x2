@@ -318,6 +318,9 @@ pub struct Type {
     pub slots: [ValueCell; Slot::COUNT],
     /// A checked native next step; unlike `iternext` it says nothing about `__iter__`.
     pub iternext_fast: Cell<Option<IterNextFastFn>>,
+    /// Uncontended `with` entry for an exact native lock. Returns the bound exit; the
+    /// entered value is `True`. `None` leaves the lock unacquired.
+    pub lock_enter: Cell<Option<IterNextFastFn>>,
 }
 
 // SAFETY: `#[repr(C)]` with the header first; all-zero is valid (zero cells, `None`
@@ -811,6 +814,7 @@ fn init_type(ty: Gc<Type>) {
     ty.iternext.set(None);
     ty.iternext_into.set(None);
     ty.iternext_fast.set(None);
+    ty.lock_enter.set(None);
     ty.c_sizes.set(None);
     ty.c_flags.set(None);
     ty.c_base.set(None);

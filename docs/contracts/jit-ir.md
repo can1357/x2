@@ -1124,7 +1124,17 @@ receiver adds its own `type.version`); `_MODULE` forms guard the module's identi
 namespace's keys version; `_POLY` uses the entry whose version is the receiver's; list/tuple
 items, `UNPACK`, cells, range and sequence iteration as in §3.5; dict items through
 `DICT_GET`/`DICT_SET` (subclasses must retain the corresponding dict slot). A subscription
-miss replays the lookup so `__missing__` can run. Exact bytes and bytearray subscripts and iterator steps guard the current length before loading a byte. Buffered iteration takes a checked native step when a complete line needs no raw callback. Opted-in native calls can either complete in a trace or decline before any observable effect.
+miss replays the lookup so `__missing__` can run. Exact bytes and bytearray subscripts and
+iterator steps guard the current length before loading a byte; bytearray reads also load
+the current window pointer. Buffered iteration uses a checked native step only when it
+can return a complete line without a raw callback. A native method may supply a non-reentrant
+trace body, which either completes the call or declines before any observable effect.
+`TRACE_NATIVE` handles up to three arguments, including keyword values and an unbound
+method's receiver. A refusal replays the call with the interpreter's original arguments.
+Native-backed subclasses use type-version guards and look up the current instance
+namespace by name; method traces guard that no instance value shadows the descriptor.
+An uncontended native lock returns its cached bound exit and `True` to the `WITH_ENTER`
+window; contention and exceptional exits use the ordinary context-manager protocol.
 The call whitelist (`len`, `abs`, `min`/`max` of two ints or two
 floats, `isinstance` true by the MRO for a class whose metaclass is `type`, `math.sqrt/sin/
 cos/floor`, `range(...)`, `list.append`) behind a callee identity guard. A Python callee aborts
