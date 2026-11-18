@@ -4,6 +4,7 @@ Examples::
 
     python3 corpus/tools/jitfuzz.py --count 10000 --seed 1
     python3 corpus/tools/jitfuzz.py --count 3000 --seed 2 --x64
+    python3 corpus/tools/jitfuzz.py --count 3000 --seed 3 --remote --x2 target/frozen/w25-linux/x2
     python3 corpus/tools/jitfuzz.py --gen 1234              # print the program of one seed
     python3 corpus/tools/jitfuzz.py --retest                # rerun saved findings on --x2
 
@@ -35,18 +36,23 @@ for the same binary count); the rest are counted.
 (``-x64`` builds for x64 findings) and over the JIT triage knobs (``X2_JIT_NOSINK`` …
 ``NOINLINE``, all eight set, ``=0`` as control) on the newest build that still fails.
 ``--retest`` reruns every saved finding on ``--x2`` and prints ``fixed``, ``still n/3`` or
-``changed``. ``--weight SHAPE=W`` focuses a campaign on some shapes.
+``changed``. ``--weight SHAPE=W`` focuses a campaign on some shapes. ``--remote`` runs x2 and the
+oracle on the Linux build box (``tools/remote.py --no-sync -q``, ``--batch`` programs per call sent
+on stdin with ``REMOTE_DRIVER``; at most ``REMOTE_PROCS`` processes there, each under ``timeout``).
 """
 
 import argparse
 import ast
+import base64
 import json
 import os
 import random
 import re
+import subprocess
 import sys
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,7 +86,7 @@ WEIGHTS = {
     "calls": 1.5, "closure": 1, "rec": 1.5, "builtins": 1, "walrus": 1, "match": 1,
     "bound": 3, "with": 1.5, "attrs": 1.5, "sink": 3, "calleeloop": 3,
     "genrec": 4, "async": 3, "widesum": 5, "threads": 2, "defer": 5, "warn": 2, "visitor": 3,
-    "astwalk": 4, "deeprec": 3,
+    "astwalk": 4, "deeprec": 3, "agen": 4, "genexpr": 4, "fpow": 3, "alias": 4, "initmut": 4, "reimport": 2, "excuse": 5,
 }
 
 PRELUDE = '''\
@@ -1350,6 +1356,338 @@ class Gen:
                  "            case _:", "                t -= 1", "    return t", f"_cp('{tag}', mt{u}({n}))"]
         return lines
 
+    def s_agen(self) -> list[str]:
+        """Async generators and awaits of completed (or failed, cancelled) futures in hot loops,
+        under a real event loop or a hand-written send loop."""
+        u = self.u()
+        n = self.count(8, 120)
+        tag = f"ag{u}"
+        k1, k2 = self.ri(1, n - 1), self.ri(1, n - 1)
+        lines = ["import asyncio", f"lp{u} = asyncio.new_event_loop()",
+                 f"def done{u}(v, how=0):", f"    f = lp{u}.create_future()", "    if how == 1:",
+                 "        f.set_exception(KeyError(v))", "    elif how == 2:", "        f.cancel()", "    else:",
+                 "        f.set_result(v)", "    return f",
+                 f"async def src{u}(n, f):", "    for j in range(n):", "        v = await f", "        if j % 3 == 2:",
+                 "            await asyncio.sleep(0)" if self.coin(0.5) else "            v += 1",
+                 "        try:", "            got = yield v + j", "        except ValueError as e:", "            yield -len(e.args)",
+                 "        if got is not None:", "            yield got * 2",
+                 f"async def body{u}(n):", "    t = 0", f"    shared = done{u}(5)", "    log = []",
+                 "    for i in range(n):"]
+        uses = [
+            [f"t += await done{u}(i)"],
+            ["t += await shared"],
+            ["try:", f"    t += await done{u}(i, i % 3)", "except KeyError as e:", "    t -= e.args[0]",
+             "except asyncio.CancelledError:", "    t += 1000"],
+            [f"async for v in src{u}(i % 5, shared):", "    t += v"],
+            [f"t += sum([v async for v in src{u}(i % 4, done{u}(i))])"],
+            [f"g = src{u}(3, shared)", "t += await g.__anext__()", "t += await g.asend(i)", "await g.aclose()"],
+            [f"g = src{u}(4, done{u}(i))", "t += await anext(g)", "t += await g.athrow(ValueError(i, i))", "await g.aclose()"],
+            [f"t += await anext(src{u}(i % 3, shared), -7)"],
+            [f"if i == {k1}:", f"    shared = done{u}(-i)"],
+            [f"if i % 7 == {k2 % 7}:", f"    t += await asyncio.ensure_future(src{u}(2, shared).__anext__())"],
+            [f"t += max([v async for v in src{u}(3, done{u}(i)) if v % 2], default=0)"],
+            ["log.append(t % 97)"],
+        ]
+        for use in self.r.sample(uses, self.ri(3, 6)):
+            lines += ind(use, 2)
+        lines += ["        t = t % 1000003", "    return t, log[-5:]"]
+        if self.coin(0.5):
+            lines += [f"_cp('{tag}', lp{u}.run_until_complete(body{u}({n})))"]
+        else:
+            # Without a running loop: only awaits that never suspend (completed futures).
+            lines += [f"async def plain{u}(n):", "    t = 0", f"    fs = [done{u}(j) for j in range(5)]",
+                      "    for i in range(n):", "        t += await fs[i % 5]", f"        f = done{u}(i, i % 2)",
+                      "        try:", "            t += await f", "        except KeyError:", "            t -= 3",
+                      f"        if i == {k1}:", f"            fs[0] = done{u}(100)",
+                      "    return t",
+                      f"def drive{u}(coro):", "    try:", "        coro.send(None)", "    except StopIteration as e:",
+                      "        return e.value", "    coro.close()", "    return 'suspended'",
+                      f"_cp('{tag}', drive{u}(plain{u}({n})))",
+                      f"_cp('{tag}b', lp{u}.run_until_complete(body{u}({self.count(3, 40)})))"]
+        lines.append(f"lp{u}.close()")
+        return lines
+
+    def s_genexpr(self) -> list[str]:
+        """`sorted`/`min`/`max`/`sum`/`any`/`all`/`set`/`dict`/`tuple` over generator expressions and
+        nested `join(<genexpr>)` in hot loops; short-circuits leave generators suspended."""
+        u = self.u()
+        n = self.count(6, 150)
+        tag = f"gx{u}"
+        k = self.ri(1, n - 1)
+        exprs = [
+            "sum(x * x for x in range(i % 13))",
+            "sum(x for x in (y * 2 for y in range(i % 9)) if x % 3)",
+            "max((x % 11 for x in data), default=-1)",
+            "min((x for x in data if x > i % 7), default=99)",
+            "min((x for x in data), key=lambda v: (v % 5, -v))",
+            "max(x - i for x in data)",
+            "len(sorted((x % 17 for x in data), reverse=True))",
+            "sorted(x * w for x in data)[len(data) // 2]",
+            "any(x > i for x in data)",
+            "all(x != i % 10 for x in data) * 2",
+            "any(x % 2 for x in (y for y in data if y > 3))",
+            "len(set(x % 6 for x in data))",
+            "sum(dict((x % 5, x) for x in data).values())",
+            "len({x: str(x) for x in data if x % 2})",
+            "len(','.join(str(x) for x in data))",
+            "len(''.join(''.join(c for c in s if c != 'a') for s in words))",
+            "len('-'.join(w[: i % 4] for w in words))",
+            "len(' '.join(f'{x}:{w}' for x, w in zip(data, words)))",
+            "sum(tuple(x for x in range(i % 6)))",
+            "sum(len(s) for s in (w * (i % 3) for w in words))",
+            "sum(x for row in grid for x in row if x % 3 == 0)",
+            "next((x for x in data if x > 7), -5)",
+            "sum(1 for c in str(i * 2**61) if c in '13579')",
+            "int(sum(x / 4 for x in data))",
+            "max((len(w), w) for w in words)[0]",
+        ]
+        body = []
+        for e in self.r.sample(exprs, self.ri(3, 7)):
+            body.append(f"t = (t + {e}) % 1000003")
+        if self.coin(0.4):
+            body = ["try:", f"    t += sum(10 // (x - {self.ri(0, 9)}) for x in data)", "except ZeroDivisionError:",
+                    "    t -= 1"] + body
+        muts = [["data.append(i % 23)"], ["w = -w"], ["words.append(words.pop(0) + 'a')"],
+                ["data[i % len(data)] = i"], ["grid[i % 3].append(i)"], [f"data = list(range(i % 12, -3, -1))"],
+                ["words.reverse()"], ["w = 2.5"]]
+        for mut in self.r.sample(muts, self.ri(1, 3)):
+            body += [f"if i % {self.pick((3, 5, 7))} == {self.ri(0, 2)} or i == {k}:"] + ind(mut)
+        lines = [f"def gx{u}(n):", "    t = 0", "    w = 3", f"    data = [{', '.join(str(self.ri(-5, 30)) for _ in range(self.ri(1, 7)))}]",
+                 f"    words = [{', '.join(self.r.sample(STRS, self.ri(1, 5)))}]",
+                 "    grid = [[1, 2], [3], [4, 5, 6]]", "    for i in range(n):"]
+        lines += ind(body, 2) + ind(self.checkpoint(tag, "t"), 2)
+        lines += ["    return t, len(data), len(words)", f"_cp('{tag}', gx{u}({n}))"]
+        return lines
+
+    def s_fpow(self) -> list[str]:
+        """Float `**` with constant exponents (negative bases, NaN, inf, overflow, 0 ** -1) and
+        `range` iteration with huge or negative steps."""
+        u = self.u()
+        n = self.count(6, 120)
+        tag = f"fp{u}"
+        exps = ("2", "3", "0.5", "-1", "-2", "0", "1", "2.0", "-0.5", "1.5", "3.0", "-3", "0.0", "10", "(1/3)", "-1.0", "4")
+        bases = ("x", "-x", "x - 3.5", "x * 1e150", "x / 1e160", "float(i)", "-float(i)", "x * 0.0",
+                 "nan", "inf", "-inf", "(i % 3 - 1) * 1e308", "i", "i - 4", "2**63 * x")
+        fns = ("{b} ** {e}", "pow({b}, {e})", "math.pow({b}, {e})", "({b}) ** {e} if i % 2 else ({b}) ** 2")
+        body = []
+        for _ in range(self.ri(2, 5)):
+            expr = self.pick(fns).format(b=f"({self.pick(bases)})", e=self.pick(exps))
+            body += ["try:", f"    v = {expr}", "    if type(v) is complex:", "        acc.append(('c', round(v.real, 6), round(v.imag, 6)))",
+                     "    elif v != v:", "        acc.append('nan')", "    else:", "        acc.append(v if type(v) is int else round(v, 9))",
+                     "except (ZeroDivisionError, OverflowError, ValueError) as e:",
+                     "    acc.append(type(e).__name__)"]
+        if self.coin(0.5):
+            body += [f"if i == {self.ri(1, n - 1)}:", f"    x = {self.pick(('nan', 'inf', '-0.0', '1e300', '-2.5', '3'))}"]
+        body += ["x = x * 1.25 + 0.5 if x == x and abs(x) < 1e6 else 1.5"]
+        rng = self.pick(("range(0, 2**70, 2**66)", "range(2**63 - 5, 2**63 + 5)", "range(-2**63, -2**63 + 7)",
+                         "range(10, -10, -3)", "range(2**62, -2**62, -2**61)", "range(0, -2**64, -2**62)",
+                         "range(-5, 2**64, 2**63 + 1)", "range(i, -1, -7)", "range(2**46 - 3, 2**46 + 3)",
+                         "range(1, i * 2**60, 2**61)", "range(i % 5, 40, -1)", "range(-i, i, i % 4 + 1)"))
+        rbody = [f"r = {rng}", "for j in r:", "    s = (s + j) % (2**89 - 1)", "    c += 1",
+                 "if len(r):", "    s ^= (r[-1] + r[0]) & 0xFFFFFFFFFFFFFFFF", "    c += (r[0] in r) + (r[-1] + 1 in r)",
+                 "for j in reversed(r):", "    s = (s * 3 + j) % (2**61 - 1)", "    break"]
+        if self.coin(0.4):
+            rbody += ["try:", "    c += len(range(-2**63, 2**63, i % 3 + 1))", "except OverflowError:", "    c -= 1"]
+        lines = ["import math", "nan = float('nan')", "inf = float('inf')",
+                 f"def fp{u}(n):", "    acc = []", "    s = c = 0", f"    x = {self.flt()}", "    for i in range(n):"]
+        lines += ind(body, 2) + ind(rbody, 2) + ind(self.checkpoint(tag, "acc[-3:]"), 2)
+        lines += ["    return acc[-12:], len(acc), s, c", f"_cp('{tag}', fp{u}({n}))"]
+        return lines
+
+    def s_alias(self) -> list[str]:
+        """Stores through two names that start as distinct objects and become the same object
+        after the loop is compiled (`a is b` true at run time), and row-aliased nested lists."""
+        u = self.u()
+        n = self.count(8, 150)
+        tag = f"al{u}"
+        k = self.ri(2, n - 1)
+        lines = [f"class AO{u}:", "    def __init__(self, v):", "        self.x = v", "        self.y = -v",
+                 f"class AS{u}:", "    __slots__ = ('x', 'y')", "    def __init__(self, v):", "        self.x = v",
+                 "        self.y = -v"]
+        kinds = [
+            (f"AO{u}(1)", f"AO{u}(2)", ["a.x = i", "b.x = -i", "t += a.x * 3 + b.x", "a.y += 1", "t += b.y"]),
+            (f"AS{u}(1)", f"AS{u}(2)", ["a.x = i", "b.x = i * 2", "t += a.x - b.x", "b.y = a.x", "t += a.y"]),
+            ("[0, 0, 0]", "[0, 0, 0]", ["a[0] = i", "b[0] = -i", "t += a[0] * 5 + b[0]", "a.append(i)", "t += len(b)",
+                                        "if len(b) > 3:\n    del b[-1]", "a[1] += b[0]", "t += a[1]"]),
+            ("{'k': 0}", "{'k': 0}", ["a['k'] = i", "b['k'] = i * 7", "t += a['k']", "b['z'] = i", "t += len(a)",
+                                      "a.pop('z', None)", "t += b.get('k', 0)"]),
+            ("bytearray(4)", "bytearray(4)", ["a[0] = i % 256", "b[0] = (i * 3) % 256", "t += a[0] + b[0]"]),
+        ]
+        mk_a, mk_b, ops = self.pick(kinds)
+        how = self.pick((f"b = a if i >= {k} else other", f"if i == {k}:\n    b = a",
+                         f"a, b = (b, b) if i == {k} else (a, b)", f"b = pair[i >= {k}]"))
+        body = [line for op in [how] + ops[: self.ri(2, len(ops))] for line in op.split("\n")]
+        body += ["t += (a is b) * 1000", "t %= 1000003"]
+        if self.coin(0.5):
+            body += [f"if i % {self.pick((5, 9))} == 0:", "    b = other"]
+        if self.coin(0.4):
+            body += ["h = helper(a, b, i)", "t += h"]
+        lines += [f"def al{u}(n):", "    t = 0", f"    a = {mk_a}", f"    other = {mk_b}", "    b = other",
+                  "    pair = (other, a)",
+                  "    def get(p):",
+                  "        return p.x if hasattr(p, 'x') else p['k'] if type(p) is dict else p[0]",
+                  "    def helper(p, q, i):",
+                  "        p0 = get(p)",
+                  "        if hasattr(q, 'x'):", "            q.x = p0 + 1", "        elif type(q) is dict:", "            q['k'] = p0 + 1",
+                  "        else:", "            q[0] = (p0 + 1) % 256",
+                  "        return get(p) - p0 if i % 2 else 0",
+                  "    for i in range(n):"]
+        lines += ind(body, 2) + ind(self.checkpoint(tag, "t"), 2)
+        lines += ["    return t, a, b, a is b", f"_cp('{tag}', al{u}({n}))"]
+        rows = self.ri(2, 4)
+        lines += [f"def ar{u}(n):", f"    m = [[0] * 3] * {rows}", f"    q = [[0] * 3 for _ in range({rows})]", "    t = 0",
+                  "    for i in range(n):", f"        m[i % {rows}][i % 3] += i", f"        q[i % {rows}][i % 3] += i",
+                  f"        t += m[(i + 1) % {rows}][i % 3] - q[(i + 1) % {rows}][i % 3]",
+                  f"        if i == {k}:", "            m[0] = q[1]", "    return t, m, q", f"_cp('{tag}r', ar{u}({n}))"]
+        return lines
+
+    def s_initmut(self) -> list[str]:
+        """Instantiation in a hot loop while `__init__`/`__new__` are replaced or deleted and
+        builtins are shadowed (module globals and the `builtins` module) mid-loop."""
+        u = self.u()
+        n = self.count(8, 150)
+        tag = f"im{u}"
+        pts = self.switch_points(n, 4)
+        lines = ["import builtins",
+                 f"class IB{u}:", "    def __init__(self, v, w=1):", "        self.v = v + w",
+                 f"class IC{u}(IB{u}):", "    def __init__(self, v, w=2):", "        super().__init__(v * 2, w)",
+                 "        self.k = 1",
+                 f"class ID{u}(IC{u}):", "    __slots__ = ()" if self.coin(0.3) else "    z = 3",
+                 f"def init2{u}(self, v, w=3):", "    self.v = -v", "    self.k = w",
+                 f"def init3{u}(self, v, w=4):", "    if v % 11 == 5:", "        raise KeyError(v)", "    self.v = v * w",
+                 f"def new2{u}(cls, *a, **kw):", "    o = object.__new__(cls)", "    o.n = len(a)", "    return o",
+                 f"def mylen{u}(x):", "    return 1000 + x.__len__()",
+                 f"def myabs{u}(x):", "    return -x if x > 0 else x"]
+        muts = [
+            [f"IC{u}.__init__ = init2{u}"],
+            [f"IC{u}.__init__ = init3{u}"],
+            [f"if '__init__' in IC{u}.__dict__:", f"    del IC{u}.__init__"],
+            [f"IB{u}.__init__ = init2{u}"],
+            [f"IC{u}.__new__ = new2{u}"],
+            [f"cls = ID{u}"],
+            [f"cls = IB{u}"],
+            [f"globals()['len'] = mylen{u}"],
+            ["globals().pop('len', None)"],
+            [f"builtins.abs = myabs{u}"],
+            ["builtins.abs = _abs0"],
+            [f"globals()['isinstance'] = lambda o, c: type(o).__name__ == 'IC{u}'"],
+            ["globals().pop('isinstance', None)"],
+        ]
+        body = ["try:", "    o = cls(i)", "except KeyError:", "    t -= 1", "    continue",
+                "t += getattr(o, 'v', 0) + getattr(o, 'k', 0) + getattr(o, 'n', 0)",
+                "t += len([i, i]) + abs(i - 50) + isinstance(o, IB" + str(u) + ")", "t %= 1000003"]
+        for p, mut in zip(pts, self.r.sample(muts, len(pts))):
+            body += [f"if i == {p}:"] + ind(mut)
+        lines += [f"def im{u}(n):", "    t = 0", f"    cls = IC{u}", "    for i in range(n):"]
+        lines += ind(body, 2) + ind(self.checkpoint(tag, "t"), 2)
+        lines += ["    return t, type(o).__name__",
+                  "_abs0 = builtins.abs",
+                  "try:", f"    _cp('{tag}', im{u}({n}))", "finally:", "    builtins.abs = _abs0",
+                  "    globals().pop('len', None)", "    globals().pop('isinstance', None)"]
+        if self.coin(0.5):
+            lines += [f"_cp('{tag}b', im{u}({self.count(3, 40)}))", "builtins.abs = _abs0",
+                      "globals().pop('len', None)", "globals().pop('isinstance', None)"]
+        return lines
+
+    def s_reimport(self) -> list[str]:
+        """Native (and Python) modules deleted from `sys.modules` and imported again, or reloaded,
+        in the middle of a hot loop that keeps calling through the old and the new module."""
+        u = self.u()
+        n = self.count(8, 120)
+        tag = f"ri{u}"
+        mods = [("math", "m.isqrt(i * 7 + 1) + int(m.floor(m.sqrt(i)))"),
+                ("_struct", "m.unpack('<q', m.pack('<q', i * 2**40))[0] % 1000003"),
+                ("_bisect", "m.bisect_left(L, i % 40)"),
+                ("_heapq", "(m.heappush(L, i) or m.heappop(L)) % 1000"),
+                ("zlib", "m.crc32(b'abc' * (i % 5)) % 1000003"),
+                ("binascii", "m.crc_hqx(b'xy' * (i % 4), i)"),
+                ("array", "sum(m.array('q', [i, i * 2, -i]).tolist())"),
+                ("_random", "int(m.Random(i).random() * 1000)"),
+                ("unicodedata", "len(m.category(chr(i % 500 + 32)))"),
+                ("_json", "len(m.encode_basestring_ascii('x\\u00e9%d' % i))"),
+                ("_decimal", "len(str(m.Decimal(i) / m.Decimal(7)))"),
+                ("itertools", "sum(m.islice(m.count(i), 4))"),
+                ("_operator", "m.add(i, 3) * m.index(2)"),
+                ("_collections", "len(m.deque(range(i % 9), 4))")]
+        picks = self.r.sample(mods, self.ri(1, 3))
+        k = self.ri(2, n - 1)
+        lines = ["import sys", "import importlib", "import bisect as _bis" + str(u)]
+        for j, (name, _) in enumerate(picks):
+            lines.append(f"rm{u}_{j} = importlib.import_module('{name}')")
+        lines += [f"def ri{u}(n):", "    t = 0", "    L = list(range(0, 40, 3))", f"    old = [{', '.join(f'rm{u}_{j}' for j in range(len(picks)))}]",
+                  "    cur = list(old)", "    for i in range(n):"]
+        body = []
+        for j, (name, expr) in enumerate(picks):
+            body += [f"m = cur[{j}]", f"t += {expr}", f"m = old[{j}]", f"t += {expr}"]
+            body += [f"if i == {self.pick((k, self.ri(2, n - 1)))}:", f"    sys.modules.pop('{name}', None)",
+                     f"    cur[{j}] = importlib.import_module('{name}')"]
+        if self.coin(0.4):
+            body += [f"t += _bis{u}.bisect_right(L, i % 50)", f"if i == {self.ri(2, n - 1)}:", f"    importlib.reload(_bis{u})"]
+        body += ["t %= 1000003"]
+        lines += ind(body, 2) + ind(self.checkpoint(tag, "t"), 2)
+        lines += ["    return t", f"_cp('{tag}', ri{u}({n}))"]
+        return lines
+
+    def s_excuse(self) -> list[str]:
+        """`raise E(args)` caught in a hot loop where the handler reads only `.args`, plus variants
+        that observe more (traceback, frames, context, cause, notes, `sys.exc_info`, `traceback`,
+        storing, re-raising, escaping): every observable use must keep what raise elision drops."""
+        u = self.u()
+        n = self.count(8, 150)
+        tag = f"eu{u}"
+        k = self.ri(2, n - 1)
+        exc = self.pick(("ValueError", "KeyError", f"EU{u}", f"EV{u}"))
+        raises = [f"raise {exc}(i, 'x')", f"th{u}(i)", f"th2{u}(i)",
+                  f"try:\n    raise IndexError(i)\nexcept IndexError:\n    raise {exc}(i, 'ctx')",
+                  f"try:\n    th{u}(i)\nexcept {exc} as inner:\n    raise {exc}(i + 1) from inner"]
+        uses = [
+            ["t += e.args[0] * 3 + len(e.args)"],
+            ["t += len(e.args)"],
+            ["saved.append(e)"],
+            ["tb = e.__traceback__", "while tb is not None:", "    t += tb.tb_lineno", "    tb = tb.tb_next"],
+            ["t += (e.__context__ is None) * 2 + (e.__cause__ is None) * 5 + e.__suppress_context__"],
+            ["c = e.__context__ or e.__cause__", "t += len(type(c).__name__) if c is not None else 0"],
+            ["ty, va, tb = sys.exc_info()", "t += len(ty.__name__) + (va is e) + (tb.tb_lineno if tb else -1)"],
+            ["t += sum(f.lineno + len(f.name) for f in traceback.extract_tb(e.__traceback__))"],
+            ["t += len(''.join(traceback.format_exception_only(e)))"],
+            ["t += len(str(e)) + len(repr(e))"],
+            ["names = []", "tb = e.__traceback__", "while tb is not None:", "    names.append(tb.tb_frame.f_code.co_name)",
+             "    tb = tb.tb_next", "t += len(names) * 10 + (len(names[-1]) if names else -1)"],
+            ["e.add_note(f'n{i}')", "saved.append(e)"],
+            [f"if i % {self.pick((3, 5, 7))} == 0:", "    raise"],
+            ["e2 = e.with_traceback(None)", "t += (e2.__traceback__ is None) + (e2 is e)"],
+            [f"if i == {k}:", "    escaped = e", "    break"],
+        ]
+        lines = ["import sys", "import traceback",
+                 f"class EU{u}(Exception):", "    pass",
+                 f"class EV{u}(ValueError):", "    def __init__(self, *a):", "        super().__init__(*a)",
+                 "        self.extra = len(a)",
+                 f"def th{u}(i):", f"    raise {exc}(i, 'th')",
+                 f"def th2{u}(i):", f"    return th{u}(i * 2)",
+                 f"def eu{u}(n):", "    t = 0", "    saved = []", "    escaped = None", "    for i in range(n):",
+                 "        try:", "            t += i"]
+        lines += ind([f"if i % {self.pick((2, 3, 4))} == {self.ri(0, 1)}:"] + ind(self.pick(raises).split("\n")), 3)
+        lines += [f"        except {exc} as e:"]
+        handler = []
+        for use in self.r.sample(uses, self.ri(1, 4)):
+            handler += use
+        lines += ind(handler, 3)
+        if self.coin(0.4):
+            lines += ["        try:", "            e", "        except NameError:", "            t += 1"]
+        lines += ["        t %= 1000003"]
+        lines += ind(self.checkpoint(tag, "t"), 2)
+        lines += ["    out = [t, len(saved)]", "    for s in saved[-3:]:",
+                  "        out.append((type(s).__name__, s.args, getattr(s, '__notes__', None),"
+                  " s.__traceback__.tb_lineno if s.__traceback__ else None))",
+                  "    if escaped is not None:", "        out.append(len(traceback.extract_tb(escaped.__traceback__)))",
+                  "    return out",
+                  "def run" + str(u) + "(n):", "    try:", f"        return eu{u}(n)", f"    except {exc} as e:",
+                  "        return ['escaped', e.args, [f.name for f in traceback.extract_tb(e.__traceback__)]]",
+                  f"_cp('{tag}', run{u}({n}))"]
+        if self.coin(0.4):
+            lines.append(f"_cp('{tag}b', run{u}({self.count(3, 40)}))")
+        return lines
+
     def program(self) -> str:
         kinds = list(WEIGHTS)
         weights = [WEIGHTS[k] for k in kinds]
@@ -1430,6 +1768,180 @@ def same(a: oracle.Outcome, b: oracle.Outcome) -> bool:
 
 PANIC = re.compile(r"panicked at ([^\s:]+:\d+)")
 JITLOG = Mode("determinism", ("--jit=on", "--jit-hotloop=3", "--jit-dump=trace"))
+ORACLE = Mode("oracle", ())  # a run of the oracle (in run lists of a Runner)
+OFF = Mode("off", ("--jit=off",))
+ORACLE_TIMEOUT = 5.0
+REMOTE_PROCS = 4  # processes at once on the build box (the shared-box rule)
+REMOTE_RSS = 2 << 30  # a box run above this resident size is killed (it reads as signal 9)
+REMOTE_PROGRAM = "p.py"  # a box program is <mktemp -d /tmp/jf.XXXXXXXX>/<index:04d>/p.py (replays use index 0)
+
+# Runs a batch on the build box: `python3 -` reads this source plus a `main(<blob>)` line on stdin.
+# The blob (base64 zlib JSON) holds the programs and the runs; the answer is one `JFREMOTE <blob>`
+# line. Every run is `timeout -s KILL`-wrapped in its own session, without core dumps, watched for
+# its wall time and resident size; at most `procs` run at once.
+REMOTE_DRIVER = r'''
+import base64, json, os, resource, shutil, signal, subprocess, sys, tempfile, time, zlib
+from concurrent.futures import ThreadPoolExecutor
+
+PAGE = os.sysconf("SC_PAGE_SIZE")
+
+
+def rss(pid):
+    total, todo = 0, [pid]
+    while todo:
+        p = todo.pop()
+        try:
+            with open(f"/proc/{p}/statm") as f:
+                total += int(f.read().split()[1]) * PAGE
+            with open(f"/proc/{p}/task/{p}/children") as f:
+                todo += [int(c) for c in f.read().split()]
+        except (OSError, ValueError, IndexError):
+            pass
+    return total
+
+
+def b64(data):
+    return base64.b64encode(data).decode()
+
+
+def main(blob):
+    req = json.loads(zlib.decompress(base64.b64decode(blob)))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    py = os.path.expanduser("~/.local/bin/python3.15")
+    if not os.path.exists(py):
+        py = shutil.which("python3.15") or sys.exit("jitfuzz driver: no python3.15 on this host")
+    tout = shutil.which("timeout") or sys.exit("jitfuzz driver: no timeout(1) on this host")
+    x2 = os.path.join(req["root"], req["x2"])
+    if not os.access(x2, os.X_OK):
+        sys.exit(f"jitfuzz driver: {x2} is not an executable")
+    work = tempfile.mkdtemp(prefix="jf.", dir="/tmp")
+    try:
+        paths = []
+        for k, src in enumerate(req["progs"]):
+            d = os.path.join(work, f"{k:04d}")
+            os.mkdir(d)
+            paths.append(os.path.join(d, req["name"]))
+            with open(paths[-1], "w", encoding="utf-8") as f:
+                f.write(src)
+
+        def one(job):
+            k, kind, flags, env_extra, hash_seed, limit = job
+            env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/"), "PYTHONHASHSEED": hash_seed,
+                   "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", **env_extra}
+            exe = [py] if kind == "oracle" else [req["x2"], *flags]
+            cmd = [tout, "-s", "KILL", str(int(limit) + 5), *exe, paths[k]]
+            with tempfile.TemporaryFile(dir=work) as out, tempfile.TemporaryFile(dir=work) as err:
+                start = time.perf_counter()
+                proc = subprocess.Popen(cmd, cwd=req["root"], env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                        stderr=err, start_new_session=True)
+                timed_out, note = False, b""
+                while True:
+                    try:
+                        proc.wait(timeout=0.05)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if time.perf_counter() - start > limit:
+                        timed_out = True
+                    elif rss(proc.pid) > req["rss"]:
+                        note = b"\n[jitfuzz: killed above %d MB resident]\n" % (req["rss"] >> 20)
+                    else:
+                        continue
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                    break
+                seconds = time.perf_counter() - start
+                out.seek(0)
+                err.seek(0)
+                stdout, stderr = out.read(), err.read()
+            if "--jit-dump=trace" in flags:
+                lines = stderr.splitlines()
+                stderr = b"\n".join([x for x in lines if x.startswith(b"[jit]")] + lines[-50:])
+            stderr = stderr[-(4 << 20):] + note
+            code = -9 if note else -1 if timed_out else proc.returncode
+            return [b64(stdout), b64(stderr), code, seconds, timed_out]
+
+        with ThreadPoolExecutor(max_workers=req["procs"]) as pool:
+            rows = list(pool.map(one, req["jobs"]))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("JFREMOTE " + b64(zlib.compress(json.dumps(rows).encode(), 6)), flush=True)
+'''
+
+
+def remote_replay(x2_rel: str, flags: str, hash_seed: str, env_extra: tuple, finding: str, oracle_run: bool = False) -> str:
+    """The command that replays a saved finding on the build box (the program goes on stdin)."""
+    env = " ".join(f"{k}={v}" for k, v in canonical_env(hash_seed, env_extra).items() if k != "HOME")
+    exe = "$HOME/.local/bin/python3.15" if oracle_run else f"{x2_rel} {flags}"
+    script = (f"ulimit -c 0; d=$(mktemp -d /tmp/jf.XXXXXXXX) && mkdir $d/0000 && cat > $d/0000/{REMOTE_PROGRAM} && "
+              f"cd {oracle.ROOT} && env -i {env} HOME=$HOME timeout -s KILL 300 {exe} $d/0000/{REMOTE_PROGRAM} </dev/null; "
+              f'echo "exit $?"; rm -rf $d')
+    return f"cd {oracle.ROOT} && python3 tools/remote.py --no-sync -q '{script}' < {finding}"
+
+
+class Runner:
+    """Runs programs under the oracle and x2 modes: locally (``arch -x86_64`` with ``--x64``) or,
+    with ``--remote``, on the build box, one ``tools/remote.py --no-sync -q`` call per batch with
+    the programs and runs on stdin (at most ``REMOTE_PROCS`` processes there, one batch at a time)."""
+
+    def __init__(self, args: argparse.Namespace):
+        self.args = args
+        self.x2 = [str(args.x2)] if not args.x64 else ["arch", "-x86_64", str(args.x2)]
+        self.work = SCRATCH / "work" / f"{os.getpid()}"
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
+        self.box = threading.Lock()
+        self.counter = 0
+
+    def tmp(self, label: str) -> Path:
+        with self.lock:
+            self.counter += 1
+            return self.work / f"{label}-{self.counter}.py"
+
+    def runs(self, items: list[tuple[str | Path, list[Mode]]], hash_seed: str,
+             inherit: bool = False) -> list[list[oracle.Outcome]]:
+        """For each (program source or file, run list), the outcome of every run, in order."""
+        if self.args.remote:
+            return self.remote(items, hash_seed)
+        result = []
+        for prog, specs in items:
+            path = prog if isinstance(prog, Path) else self.tmp("run")
+            if not isinstance(prog, Path):
+                path.write_text(prog, encoding="utf-8")
+            try:
+                result.append([run([sys.executable], path, (), hash_seed, ORACLE_TIMEOUT, inherit) if m is ORACLE
+                               else run(self.x2 + list(m.flags), path, m.env, hash_seed, self.args.timeout, inherit)
+                               for m in specs])
+            finally:
+                if not isinstance(prog, Path):
+                    path.unlink(missing_ok=True)
+        return result
+
+    def remote(self, items: list[tuple[str | Path, list[Mode]]], hash_seed: str) -> list[list[oracle.Outcome]]:
+        progs = [prog.read_text(encoding="utf-8") if isinstance(prog, Path) else prog for prog, _ in items]
+        jobs = [[k, "oracle" if m is ORACLE else "x2", list(m.flags), dict(m.env), hash_seed,
+                 ORACLE_TIMEOUT if m is ORACLE else self.args.timeout]
+                for k, (_, specs) in enumerate(items) for m in specs]
+        req = {"root": str(oracle.ROOT), "x2": oracle.rel(Path(self.args.x2)), "progs": progs, "jobs": jobs,
+               "name": REMOTE_PROGRAM, "procs": REMOTE_PROCS, "rss": REMOTE_RSS}
+        blob = base64.b64encode(zlib.compress(json.dumps(req).encode(), 6)).decode()
+        limit = 120 + sum(job[5] + 5 for job in jobs) / REMOTE_PROCS
+        with self.box:
+            done = subprocess.run([sys.executable, str(oracle.ROOT / "tools/remote.py"), "--no-sync", "-q", "python3 -"],
+                                  input=(REMOTE_DRIVER + f"main({blob!r})\n").encode(), capture_output=True,
+                                  timeout=limit, check=False)
+        line = next((x for x in done.stdout.splitlines() if x.startswith(b"JFREMOTE ")), None)
+        if line is None:
+            tail = done.stderr.decode("utf-8", "replace").strip()[-400:]
+            raise RuntimeError(f"remote batch failed (exit {done.returncode}): {tail}")
+        rows = json.loads(zlib.decompress(base64.b64decode(line[len(b"JFREMOTE "):])))
+        outs = [oracle.Outcome(base64.b64decode(o), base64.b64decode(e), code, seconds, timed_out=timed_out)
+                for o, e, code, seconds, timed_out in rows]
+        result, pos = [], 0
+        for _, specs in items:
+            result.append(outs[pos:pos + len(specs)])
+            pos += len(specs)
+        return result
 
 
 def jit_lines(out: oracle.Outcome) -> list[str]:
@@ -1478,7 +1990,9 @@ def classify(ref: oracle.Outcome, got: oracle.Outcome) -> tuple[str, str]:
         return "crash", f"exit{got.exit}@{where}"
     if got.exception != ref.exception:
         lines = err.strip().splitlines()
-        message = lines[-1].split(":", 1)[-1] if lines else ""
+        # The exception's own line: warnings printed at exit (unawaited coroutines) may follow it.
+        own = [line for line in lines if got.exception and line.startswith(got.exception + ":")]
+        message = (own or lines or [""])[-1].split(":", 1)[-1]
         message = re.sub(r"\d+", "N", message.strip())[:60]
         return "exc", f"exc:{got.exception}:{message}@{where}"
     return "stdout", "stdout@" + first_diff_tag(ref.stdout, got.stdout)
@@ -1499,14 +2013,11 @@ class Finding:
 class Fuzzer:
     def __init__(self, args: argparse.Namespace):
         self.args = args
-        self.x2 = [str(args.x2)] if not args.x64 else ["arch", "-x86_64", str(args.x2)]
+        self.runner = Runner(args)
         self.oracle_cmd = [sys.executable]
-        self.work = SCRATCH / "work" / f"{os.getpid()}"
-        self.work.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
         self.sigs: dict[str, int] = {}
         self.minimised: dict[str, int] = {}
-        self.counter = 0
         index = FINDINGS / "index.jsonl"
         if index.exists():  # signatures already minimised on this binary count against --per-signature
             for line in index.read_text(encoding="utf-8").splitlines():
@@ -1516,9 +2027,7 @@ class Fuzzer:
                     self.minimised[key] = self.minimised.get(key, 0) + 1
 
     def tmp(self, label: str) -> Path:
-        with self.lock:
-            self.counter += 1
-            return self.work / f"{label}-{self.counter}.py"
+        return self.runner.tmp(label)
 
     def oracle_ok(self, path: Path, budget: float | None = None) -> oracle.Outcome | None:
         out = run(self.oracle_cmd, path, (), self.args.hash_seed, timeout=2.0)
@@ -1542,39 +2051,57 @@ class Fuzzer:
         path.unlink()
         raise RuntimeError(f"no valid program from seed {seed}")
 
+    def specs(self, pseed: int, src: str) -> list[Mode]:
+        """The runs of one program: the modes, then two `--jit-dump=trace` runs whose `[jit]` lines
+        must be equal (the JIT's decisions must not depend on the clock or addresses; programs with
+        threads are exempt: the GIL hand-over order is the OS's). On the build box the box's oracle
+        runs first and is the reference."""
+        specs = modes_for(self.args, pseed)
+        if not self.args.no_determinism and "import threading" not in src:
+            specs += [JITLOG, JITLOG]
+        return [ORACLE] + specs if self.args.remote else specs
+
+    def judge(self, pseed: int, src: str, ref: oracle.Outcome, specs: list[Mode],
+              outs: list[oracle.Outcome]) -> list[Finding] | None:
+        """The findings of one program's runs; None when the box's oracle rejects the program."""
+        if specs[0] is ORACLE:
+            ref, specs, outs = outs[0], specs[1:], outs[1:]
+            if ref.timed_out or ref.exit != 0:
+                return None
+        found, logs, base = [], [], ref
+        for mode, got in zip(specs, outs):
+            if mode is JITLOG:
+                logs.append(got)
+            elif mode.name == "off":
+                if not same(ref, got):
+                    cls, sig = classify(ref, got)
+                    found.append(Finding("interp", mode, cls, sig, pseed, ref, got, src))
+                base = got
+            elif not same(base, got):
+                cls, sig = classify(base, got)
+                found.append(Finding("jit", mode, cls, sig, pseed, base, got, src))
+        if len(logs) == 2:
+            diff = jit_diff(*logs)
+            if diff is not None:
+                found.append(Finding("nondet", JITLOG, "jitlog", "nondet@" + diff, pseed, logs[0], logs[1], src))
+        return found
+
     def check(self, seed: int) -> tuple[int, list[Finding]]:
         pseed, src, ref, discarded = self.valid_program(seed)
-        path = self.tmp("run")
-        path.write_text(src, encoding="utf-8")
-        found = []
-        try:
-            outs = {}
-            for mode in modes_for(self.args, pseed):
-                outs[mode.name] = got = run(self.x2 + list(mode.flags), path, mode.env, self.args.hash_seed, self.args.timeout)
-                if mode.name == "off":
-                    if not same(ref, got):
-                        cls, sig = classify(ref, got)
-                        found.append(Finding("interp", mode, cls, sig, pseed, ref, got, src))
-                    base = got
-                elif not same(base, got):
-                    cls, sig = classify(base, got)
-                    found.append(Finding("jit", mode, cls, sig, pseed, base, got, src))
-            if not self.args.no_determinism and "import threading" not in src:
-                # The JIT's decisions must not depend on the clock or addresses: two runs, same log
-                # (programs with threads are exempt: the GIL hand-over order is the OS's).
-                first, second = (run(self.x2 + list(JITLOG.flags), path, (), self.args.hash_seed, self.args.timeout)
-                                 for _ in range(2))
-                diff = jit_diff(first, second)
-                if diff is not None:
-                    found.append(Finding("nondet", JITLOG, "jitlog", "nondet@" + diff, pseed, first, second, src))
-        finally:
-            path.unlink(missing_ok=True)
-        return discarded, found
+        specs = self.specs(pseed, src)
+        [outs] = self.runner.runs([(src, specs)], self.args.hash_seed)
+        found = self.judge(pseed, src, ref, specs, outs)
+        return (discarded + 1, []) if found is None else (discarded, found)
 
     # -- minimisation -------------------------------------------------------------------------
     def predicate(self, f: Finding):
-        off_mode = Mode("off", ("--jit=off",))
         cache: dict[str, bool] = {}
+        if f.kind == "nondet":
+            specs = [f.mode, f.mode]
+        else:
+            specs = [OFF] if f.kind == "interp" else [OFF, f.mode]
+        if self.args.remote:
+            specs = [ORACLE] + specs
 
         def test(src: str) -> bool:
             if src in cache:
@@ -1589,17 +2116,19 @@ class Fuzzer:
             try:
                 ref = self.oracle_ok(path)
                 result = False
-                if ref is not None and f.kind == "nondet":
-                    first, second = (run(self.x2 + list(f.mode.flags), path, (), self.args.hash_seed, self.args.timeout)
-                                     for _ in range(2))
-                    result = jit_diff(first, second) is not None
-                elif ref is not None:
-                    off = run(self.x2 + list(off_mode.flags), path, (), self.args.hash_seed, self.args.timeout)
-                    if f.kind == "interp":
-                        result = not same(ref, off) and classify(ref, off)[0] == f.cls
-                    elif same(ref, off):
-                        got = run(self.x2 + list(f.mode.flags), path, f.mode.env, self.args.hash_seed, self.args.timeout)
-                        result = not same(off, got) and classify(off, got)[0] == f.cls
+                if ref is not None:
+                    [outs] = self.runner.runs([(path, specs)], self.args.hash_seed)
+                    if self.args.remote:
+                        ref, outs = outs[0], outs[1:]
+                    if ref.timed_out or ref.exit != 0:
+                        result = False
+                    elif f.kind == "nondet":
+                        result = jit_diff(outs[0], outs[1]) is not None
+                    elif f.kind == "interp":
+                        result = not same(ref, outs[0]) and classify(ref, outs[0])[0] == f.cls
+                    else:
+                        off, got = outs
+                        result = same(ref, off) and not same(off, got) and classify(off, got)[0] == f.cls
             finally:
                 path.unlink(missing_ok=True)
             cache[src] = result
@@ -1625,7 +2154,7 @@ class Fuzzer:
             return entry
         small = self.minimise(f)
         FINDINGS.mkdir(parents=True, exist_ok=True)
-        binname = Path(self.args.x2).name
+        binname = Path(self.args.x2).parent.name if self.args.remote else Path(self.args.x2).name
         fid = f"{f.kind[0]}-{binname}-{f.seed}-{f.mode.name}"
         path = FINDINGS / f"{fid}.py"
         path.with_suffix(".orig.py").write_text(f.src, encoding="utf-8")
@@ -1633,17 +2162,21 @@ class Fuzzer:
         tmp = self.tmp("final")
         tmp.write_text(small, encoding="utf-8")
         ref = self.oracle_ok(tmp) or f.ref
-        off = run(self.x2 + ["--jit=off"], tmp, (), self.args.hash_seed, self.args.timeout)
+        specs = [OFF] + [f.mode] * (6 if f.kind == "nondet" else 3)
+        [outs] = self.runner.runs([(tmp, [ORACLE] + specs if self.args.remote else specs)], self.args.hash_seed)
+        if self.args.remote:
+            box_ref, outs = outs[0], outs[1:]
+            ref = box_ref if box_ref.exit == 0 and not box_ref.timed_out else f.ref
+        off, tries = outs[0], outs[1:]
         base = ref if f.kind == "interp" else off
         hits, got = 0, None
-        for _ in range(3):
-            g = run(self.x2 + list(f.mode.flags), tmp, f.mode.env, self.args.hash_seed, self.args.timeout)
+        for j in range(3):
             if f.kind == "nondet":
-                g2 = run(self.x2 + list(f.mode.flags), tmp, f.mode.env, self.args.hash_seed, self.args.timeout)
+                g, g2 = tries[2 * j], tries[2 * j + 1]
                 if jit_diff(g, g2) is not None:
                     hits += 1
                     base, got = g, g2
-            elif not same(base, g):
+            elif not same(base, g := tries[j]):
                 hits += 1
                 got = g
         tmp.unlink(missing_ok=True)
@@ -1653,9 +2186,13 @@ class Fuzzer:
         env = " ".join(f"{k}={v}" for k, v in f.mode.env)
         x2_rel = oracle.rel(Path(self.args.x2))
         arch = "arch -x86_64 " if self.args.x64 else ""
-        replay = (f"cd {oracle.ROOT} && {env_line(self.args.hash_seed, f.mode.env)} "
-                  f"{arch}{x2_rel} {' '.join(f.mode.flags)} {oracle.rel(path)} </dev/null >/tmp/jf.out 2>/tmp/jf.err")
-        oracle_replay = f"cd {oracle.ROOT} && {env_line(self.args.hash_seed)} {sys.executable} {oracle.rel(path)}"
+        if self.args.remote:
+            replay = remote_replay(x2_rel, " ".join(f.mode.flags), self.args.hash_seed, f.mode.env, oracle.rel(path))
+            oracle_replay = remote_replay(x2_rel, "", self.args.hash_seed, (), oracle.rel(path), oracle_run=True)
+        else:
+            replay = (f"cd {oracle.ROOT} && {env_line(self.args.hash_seed, f.mode.env)} "
+                      f"{arch}{x2_rel} {' '.join(f.mode.flags)} {oracle.rel(path)} </dev/null >/tmp/jf.out 2>/tmp/jf.err")
+            oracle_replay = f"cd {oracle.ROOT} && {env_line(self.args.hash_seed)} {sys.executable} {oracle.rel(path)}"
 
         def block(title: str, data: bytes, limit: int = 40) -> list[str]:
             text = data.decode("utf-8", "replace").splitlines()
@@ -1667,8 +2204,9 @@ class Fuzzer:
         if "--gc-stress" in f.mode.flags:
             # Attribute a --gc-stress divergence: does it also happen with the JIT off?
             plain = [flag for flag in f.mode.flags if not flag.startswith("--jit")] + ["--jit=off"]
-            fails = sum(not same(f.ref, run(self.x2 + plain, path.with_suffix(".orig.py"), (), self.args.hash_seed,
-                                           self.args.timeout)) for _ in range(5))
+            [outs] = self.runner.runs([(path.with_suffix(".orig.py"), [Mode("plain", tuple(plain))] * 5)],
+                                      self.args.hash_seed)
+            fails = sum(not same(f.ref, out) for out in outs)
             gc_note = f"; original under x2 {' '.join(plain)}: {fails}/5 differ"
         header = [f"# jitfuzz finding {fid}: {f.kind} {f.cls} [{f.sig}] under x2 {' '.join(f.mode.flags)} {env}".rstrip(),
                   f"# binary {x2_rel}; program seed {f.seed} (`jitfuzz.py --gen {f.seed}` prints the original);"
@@ -1688,13 +2226,13 @@ class Fuzzer:
         if hits and f.kind != "nondet":
             # Comments move allocation volume (the tokenizer) and so `--gc-stress` collection
             # points: keep the header only if the file still reproduces with it.
-            again = run(self.x2 + list(f.mode.flags), path, f.mode.env, self.args.hash_seed, self.args.timeout)
+            [[again]] = self.runner.runs([(path, [f.mode])], self.args.hash_seed)
             if same(base, again):
                 path.with_suffix(".txt").write_text("\n".join(header) + "\n", encoding="utf-8")
                 path.write_text(small, encoding="utf-8")
         meta = {"id": fid, "kind": f.kind, "cls": f.cls, "sig": f.sig, "seed": f.seed, "mode": f.mode.name,
                 "flags": list(f.mode.flags), "env": dict(f.mode.env), "hash_seed": self.args.hash_seed,
-                "binary": x2_rel, "x64": self.args.x64, "sig_min": now, "canonical_env": True, "replay": replay, "repro": f"{hits}/3",
+                "binary": x2_rel, "x64": self.args.x64, "remote": self.args.remote, "sig_min": now, "canonical_env": True, "replay": replay, "repro": f"{hits}/3",
                 "lines": len(small.splitlines()), "found": time.strftime("%Y-%m-%d %H:%M:%S")}
         path.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         with (FINDINGS / "index.jsonl").open("a", encoding="utf-8") as index:
@@ -1816,6 +2354,16 @@ def newest(x64: bool) -> Path:
     return path
 
 
+def newest_remote() -> str:
+    """The build box's newest frozen Linux build, ``target/frozen/wN-linux/x2``."""
+    done = subprocess.run([sys.executable, str(oracle.ROOT / "tools/remote.py"), "--no-sync", "-q", "ls target/frozen"],
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, check=False)
+    builds = [(int(m.group(1)), name) for name in done.stdout.split() if (m := re.fullmatch(r"w(\d+)-linux", name))]
+    if not builds:
+        oracle.die(f"no target/frozen/wN-linux on the build box; pass --x2 ({done.stderr.strip()[-200:]})")
+    return f"target/frozen/{max(builds)[1]}/x2"
+
+
 KNOBS = ("X2_JIT_NOSINK", "X2_JIT_NOELIDE", "X2_JIT_NODEPS", "X2_JIT_NOSIDE", "X2_JIT_NOFAST",
          "X2_JIT_NOSTITCH", "X2_JIT_NORECLINK", "X2_JIT_NOINLINE")
 
@@ -1894,31 +2442,29 @@ def triage(args: argparse.Namespace) -> int:
 
 
 def retest(args: argparse.Namespace) -> int:
-    x2 = [str(args.x2)] if not args.x64 else ["arch", "-x86_64", str(args.x2)]
+    runner = Runner(args)
     rows = []
     for meta_path in sorted(FINDINGS.glob("*.json")):
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if meta.get("x64", False) != args.x64:
+        if meta.get("x64", False) != args.x64 or meta.get("remote", False) != args.remote:
             continue
         path = meta_path.with_suffix(".py")
         inherit = not meta.get("canonical_env", False)
-        ref = run([sys.executable], path, (), meta["hash_seed"], 5.0, inherit)
-        off = run(x2 + ["--jit=off"], path, (), meta["hash_seed"], args.timeout, inherit)
+        mode = Mode(meta["mode"], tuple(meta["flags"]), tuple(meta["env"].items()))
+        tries = 1 if meta["kind"] == "interp" else 3
+        extra = {"interp": [], "nondet": [mode] * 6}.get(meta["kind"], [mode] * 3)
+        [[ref, off, *outs]] = runner.runs([(path, [ORACLE, OFF, *extra])], meta["hash_seed"], inherit)
         base = ref if meta["kind"] == "interp" else off
-        env = tuple(meta["env"].items())
         hits = 0
         cls = ""
-        tries = 1 if meta["kind"] == "interp" else 3
-        for _ in range(tries):
+        for j in range(tries):
             if meta["kind"] == "nondet":
-                a, b = (run(x2 + meta["flags"], path, env, meta["hash_seed"], args.timeout, inherit) for _ in range(2))
-                diff = jit_diff(a, b)
+                diff = jit_diff(outs[2 * j], outs[2 * j + 1])
                 if diff is not None:
                     hits += 1
                     cls = "nondet@" + diff
                 continue
-            got = off if meta["kind"] == "interp" else run(x2 + meta["flags"], path, env, meta["hash_seed"], args.timeout,
-                                                           inherit)
+            got = off if meta["kind"] == "interp" else outs[j]
             if not same(base, got):
                 hits += 1
                 cls = classify(base, got)[1]
@@ -1935,7 +2481,7 @@ def retest(args: argparse.Namespace) -> int:
         rows.append((meta["id"], meta["sig"], status))
         print(f"{status:24} {meta['id']}  [{meta['sig']}]", flush=True)
     fixed = sum(r[2] == "fixed" for r in rows)
-    print(f"retest {Path(args.x2).name}: {len(rows)} findings, {fixed} fixed, {len(rows) - fixed} not fixed")
+    print(f"retest {oracle.rel(Path(args.x2))}: {len(rows)} findings, {fixed} fixed, {len(rows) - fixed} not fixed")
     return 0
 
 
@@ -1947,6 +2493,10 @@ def main() -> int:
     p.add_argument("--x2", type=Path, help="x2 binary (default: newest target/x2-wN, -x64 with --x64)")
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--x64", action="store_true", help="run the binary under `arch -x86_64`")
+    p.add_argument("--remote", action="store_true",
+                   help="run x2 and the oracle on the build box through `tools/remote.py --no-sync -q`; --x2 is the "
+                        "box binary relative to the checkout (default: the newest target/frozen/wN-linux/x2 there)")
+    p.add_argument("--batch", type=int, default=16, help="programs per build-box call under --remote")
     p.add_argument("--keep", action="store_true", help="keep every failing original under findings/raw/")
     p.add_argument("--stress-seeds", type=int, default=3, help="--jit-stress runs per program")
     p.add_argument("--hash-seed", default="0", help="PYTHONHASHSEED for every run")
@@ -1976,9 +2526,14 @@ def main() -> int:
     if args.gen is not None:
         sys.stdout.write(generate(args.gen))
         return 0
-    args.x2 = (args.x2 if args.x2 else newest(args.x64)).resolve()
-    if not os.access(args.x2, os.X_OK):
-        oracle.die(f"{args.x2} is not an executable")
+    if args.remote:
+        if args.x64 or args.triage:
+            oracle.die("--remote takes neither --x64 nor --triage")
+        args.x2 = oracle.ROOT / (args.x2 or newest_remote())
+    else:
+        args.x2 = (args.x2 if args.x2 else newest(args.x64)).resolve()
+        if not os.access(args.x2, os.X_OK):
+            oracle.die(f"{args.x2} is not an executable")
     if args.retest:
         return retest(args)
     if args.triage:
@@ -1990,48 +2545,81 @@ def main() -> int:
     done = discarded = 0
     jit = interp = gc = nondet = errors = 0
     raw = FINDINGS / "raw"
-    print(f"jitfuzz seed={args.seed} count={args.count} x2={oracle.rel(args.x2)}{' (x64)' if args.x64 else ''}"
+    where = " (x64)" if args.x64 else " (build box)" if args.remote else ""
+    print(f"jitfuzz seed={args.seed} count={args.count} x2={oracle.rel(args.x2)}{where}"
           f" modes={[m.name for m in modes_for(args, 0)]}", flush=True)
 
-    def task(seed: int):
-        disc, found = fz.check(seed)
+    def record_all(found: list[Finding]) -> list[dict]:
         entries = []
         for f in found:
             if args.keep:
                 raw.mkdir(parents=True, exist_ok=True)
                 (raw / f"{f.seed}-{f.mode.name}.py").write_text(f.src, encoding="utf-8")
             entries.append(fz.record(f))
-        return disc, entries
+        return entries
 
-    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = [pool.submit(task, s) for s in seeds]
-        for fut in as_completed(futures):
-            try:
-                disc, entries = fut.result()
-            except Exception as error:  # noqa: BLE001 - one broken case must not stop the campaign
-                errors += 1
-                print(f"ERROR {error}", flush=True)
-                continue
-            done += 1
-            discarded += disc
-            for e in entries:
-                if e["kind"] == "nondet":
-                    nondet += 1
-                elif e["mode"] == "gcstress":
-                    gc += 1
-                elif e["kind"] == "jit":
-                    jit += 1
-                else:
-                    interp += 1
-                if e.get("dup"):
-                    print(f"FINDING {e['kind']} {e['mode']} [{e['sig']}] seed={e['seed']} (duplicate signature)", flush=True)
-                else:
-                    print(f"FINDING {e['kind']} {e['mode']} [{e['sig']}] seed={e['seed']} -> {e['path']} "
-                          f"({e['lines']} lines, repro {e['repro']})\n    replay: {e['replay']}", flush=True)
-            if done % 500 == 0:
-                el = time.perf_counter() - start
-                print(f"... {done}/{args.count} programs, {done / el:.1f}/s, jit {jit}, gc-stress {gc}, nondet {nondet}, "
-                      f"interp {interp}", flush=True)
+    def task(seed: int):
+        disc, found = fz.check(seed)
+        return disc, record_all(found)
+
+    def batch(chunk: list[int]) -> list[tuple[int, list[dict]]]:
+        """Validate a chunk of programs here, run all their runs in one build-box call, then
+        minimise and save the findings."""
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            preps = list(pool.map(fz.valid_program, chunk))
+        specs = [fz.specs(pseed, src) for pseed, src, _, _ in preps]
+        outs = fz.runner.runs([(src, sp) for (_, src, _, _), sp in zip(preps, specs)], args.hash_seed)
+        results = []
+        for (pseed, src, ref, disc), sp, out in zip(preps, specs, outs):
+            found = fz.judge(pseed, src, ref, sp, out)
+            results.append((disc + 1, []) if found is None else (disc, record_all(found)))
+        return results
+
+    def outcomes():
+        """(discarded, entries) per program, or the exception that lost a program (a batch remotely)."""
+        if args.remote:
+            for k in range(0, len(seeds), args.batch):
+                try:
+                    results = batch(seeds[k:k + args.batch])
+                except Exception as error:  # noqa: BLE001 - one broken batch must not stop the campaign
+                    yield error
+                    continue
+                yield from results
+            return
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            futures = [pool.submit(task, s) for s in seeds]
+            for fut in as_completed(futures):
+                try:
+                    yield fut.result()
+                except Exception as error:  # noqa: BLE001 - one broken case must not stop the campaign
+                    yield error
+
+    for result in outcomes():
+        if isinstance(result, Exception):
+            errors += 1
+            print(f"ERROR {result}", flush=True)
+            continue
+        disc, entries = result
+        done += 1
+        discarded += disc
+        for e in entries:
+            if e["kind"] == "nondet":
+                nondet += 1
+            elif e["mode"] == "gcstress":
+                gc += 1
+            elif e["kind"] == "jit":
+                jit += 1
+            else:
+                interp += 1
+            if e.get("dup"):
+                print(f"FINDING {e['kind']} {e['mode']} [{e['sig']}] seed={e['seed']} (duplicate signature)", flush=True)
+            else:
+                print(f"FINDING {e['kind']} {e['mode']} [{e['sig']}] seed={e['seed']} -> {e['path']} "
+                      f"({e['lines']} lines, repro {e['repro']})\n    replay: {e['replay']}", flush=True)
+        if done % 500 == 0:
+            el = time.perf_counter() - start
+            print(f"... {done}/{args.count} programs, {done / el:.1f}/s, jit {jit}, gc-stress {gc}, nondet {nondet}, "
+                  f"interp {interp}", flush=True)
     el = time.perf_counter() - start
     sigs = ", ".join(f"{k}x{v}" for k, v in sorted(fz.sigs.items(), key=lambda kv: -kv[1]))
     print(f"jitfuzz summary: {done} programs in {el:.0f}s ({done / el:.1f} programs/s), {discarded} discarded, "

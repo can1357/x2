@@ -8,6 +8,9 @@ status and uncaught exception type, prints no default object repr
 (``<… at 0x…>``), finishes within the timeout, and matches its ``# expect:``
 header. Admitted tests get ``name.out`` (format: testfile.py); rejected tests
 keep whatever expectation they had, which ``run.py`` then reports as stale.
+On a platform other than the primary one (macOS), ``name.out`` stays as it is:
+a test whose oracle outcome differs from it gets ``name.<sys.platform>.out``
+(``name.linux.out``), and one whose outcome equals it loses that file.
 Exit 1 when any test is rejected.
 """
 
@@ -21,7 +24,8 @@ from pathlib import Path
 
 import oracle
 from lint import lint_file
-from testfile import Expectation, discover, expectation_path, parse_header, source_hash
+from testfile import (PRIMARY_PLATFORM, Expectation, ExpectationError, discover, parse_header,
+                      platform_expectation_path, source_hash)
 
 HASH_SEEDS = ("0", "1", "random")
 DEFAULT_REPR = re.compile(rb"<[^<>\n]* at 0x[0-9A-Fa-f]+>")
@@ -70,8 +74,22 @@ def bless(test: Path, timeout: float) -> tuple[str, str]:
     if header.error is not None and first.exception != header.error:
         found = f"uncaught {first.exception}" if first.exception else f"no uncaught exception (exit {first.exit})"
         return "REJECT", f"`# expect: error: {header.error}` but the oracle produced {found}"
-    expectation = Expectation(source, first.exit, first.exception, first.stdout).encode()
-    out = expectation_path(test)
+    outcome = Expectation(source, first.exit, first.exception, first.stdout)
+    expectation = outcome.encode()
+    out = test.with_suffix(".out")
+    if sys.platform != PRIMARY_PLATFORM and out.exists():
+        try:
+            primary = Expectation.decode(out.read_bytes())
+        except ExpectationError:
+            primary = None
+        specific = platform_expectation_path(test)
+        if primary is not None and (primary.exit, primary.exception, primary.stdout) == (
+                outcome.exit, outcome.exception, outcome.stdout):
+            if not specific.exists():
+                return "unchanged", ""
+            specific.unlink()
+            return "updated", f"{oracle.rel(specific)} removed: the outcome equals {oracle.rel(out)}"
+        out = specific
     previous = out.read_bytes() if out.exists() else None
     if previous == expectation:
         return "unchanged", ""

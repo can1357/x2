@@ -22,7 +22,10 @@ The x2 flags are passed through unchanged. Every x2 run gets a pinned
 ``PYTHONHASHSEED`` (derived from the test's path, or ``--hash-seed N``) and,
 under ``--jit-stress``, a pinned ``X2_JIT_STRESS_SEED``; each FAIL/TIMEOUT
 prints them, with the command line and the rest of the child's ``PYTHON*``/``X2_*``
-environment (``env -u`` for inherited variables it drops), as a ``replay:`` line. Under ``--cache-stats`` the report
+environment (``env -u`` for inherited variables it drops), as a ``replay:`` line. A test tagged with a
+library feature (``LIBRARY_FEATURES``: output that is a property of a system library, such
+as the exact bytes zlib deflates to) runs only when x2 reports the same library value as
+the oracle; otherwise it is a ``skip`` with both values, never a failure. Under ``--cache-stats`` the report
 x2 prints to stderr is summed over all tests and printed per site kind; it never
 takes part in the comparison.
 """
@@ -51,6 +54,14 @@ SUMMARIES = oracle.ROOT / "corpus" / "summaries.jsonl"
 SLOW_FLAGS = ("--gc-stress", "--gc-verify", "--deopt-stress", "--jit-stress", "--thread-stress")
 DIFF_LINES = 12
 UNEXPECTED = ("FAIL", "XPASS", "ERROR", "TIMEOUT")
+# Features whose expected output belongs to a system library rather than to the interpreter:
+# each maps to a program printing the library's identity under both interpreters.
+LIBRARY_FEATURES = {
+    "zlib-oracle-version": "import zlib; print(zlib.ZLIB_RUNTIME_VERSION)",
+    "ndbm-oracle-library": "import _dbm; print(_dbm.library)",
+    "readline-oracle-library": ("import readline; print(readline.backend, readline._READLINE_LIBRARY_VERSION, "
+                                "hasattr(readline, 'append_history_file'))"),
+}
 
 
 @dataclass
@@ -224,9 +235,34 @@ def main() -> int:
             if tags & wanted:
                 selected.append(test)
         tests = selected
+    skipped = library_skips(tests, cmd) if args.impl == "x2" else {}
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        results = list(pool.map(lambda test: check(test, cmd, strict, args.timeout, args), tests))
+        results = list(pool.map(
+            lambda test: Result(test, tier_of(test) or 0, "skip", skipped[test], {}) if test in skipped
+            else check(test, cmd, strict, args.timeout, args), tests))
     return report(results, args, flags)
+
+
+def library_skips(tests: list[Path], cmd: list[str]) -> dict[Path, str]:
+    """The tests carrying a library feature whose library differs between x2 and the oracle, with why."""
+    tagged: dict[Path, set[str]] = {}
+    for test in tests:
+        try:
+            tags = set(parse_header(test.read_text(encoding="utf-8")).features) & LIBRARY_FEATURES.keys()
+        except HeaderError:
+            continue
+        if tags:
+            tagged[test] = tags
+    reasons = {}
+    for tag in set().union(*tagged.values()):
+        probe = LIBRARY_FEATURES[tag]
+        found = [oracle.run_program([*argv, "-c", probe], oracle.child_env(), 60.0) for argv in ([sys.executable], cmd)]
+        ours, theirs = (run.stdout.decode("utf-8", "replace").strip() if run.exit == 0 else "unavailable"
+                        for run in (found[1], found[0]))
+        if ours != theirs:
+            reasons[tag] = f"{tag}: x2's library reports {ours!r}, the oracle's {theirs!r}"
+    return {test: "; ".join(reasons[tag] for tag in sorted(tags) if tag in reasons)
+            for test, tags in tagged.items() if tags & reasons.keys()}
 
 
 def report(results: list[Result], args: argparse.Namespace, flags: list[str]) -> int:
@@ -236,17 +272,21 @@ def report(results: list[Result], args: argparse.Namespace, flags: list[str]) ->
         print(f"{result.status} {oracle.rel(result.test)}")
         if result.detail:
             print("    " + result.detail.replace("\n", "\n    "))
+    for result in results:
+        if result.status == "skip":
+            print(f"skip {oracle.rel(result.test)} ({result.detail})")
     tiers: dict[str, dict[str, int]] = {}
     for result in results:
-        counts = tiers.setdefault(f"t{result.tier}", {"passed": 0, "total": 0, "xfail": 0, "xpass": 0})
+        counts = tiers.setdefault(f"t{result.tier}", {"passed": 0, "total": 0, "xfail": 0, "xpass": 0, "skip": 0})
         counts["total"] += 1
         counts["passed"] += result.status == "pass"
         counts["xfail"] += result.status == "xfail"
         counts["xpass"] += result.status == "XPASS"
+        counts["skip"] += result.status == "skip"
     label = "oracle" if args.impl == "oracle" else " ".join(["x2", *flags])
     print(f"corpus [{label}]")
     for tier, counts in sorted(tiers.items()):
-        extra = "".join(f", {counts[key]} {key}" for key in ("xfail", "xpass") if counts[key])
+        extra = "".join(f", {counts[key]} {key}" for key in ("xfail", "xpass", "skip") if counts[key])
         print(f"  {tier.upper()}: {counts['passed']}/{counts['total']} passed{extra}")
     passed = sum(counts["passed"] for counts in tiers.values())
     print(f"  total: {passed}/{len(results)} passed, {len(unexpected)} unexpected")

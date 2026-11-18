@@ -13,7 +13,8 @@ Usage: bench.py [KERNEL ...] [--impls oracle,match,threaded] [--x2 PATH] [--runs
 KERNEL is a name in ``bench/`` (``fib`` for ``bench/fib.py``; default: all).
 Implementations: ``oracle`` (the pinned CPython), ``x2`` (default driver),
 ``match`` and ``threaded`` (``x2 --driver=…``), ``jit`` and ``nojit`` (``x2 --jit=on`` and
-``x2 --jit=off``), and ``x2-no-hot``: the binary at
+``x2 --jit=off``), ``baseline`` (``x2 --jit=off --baseline=on``: the baseline
+tier alone), and ``x2-no-hot``: the binary at
 ``--x2-no-hot`` (default ``target/no-hot/release/x2``), built without hot counters
 (``--cfg x2_no_hot`` in ``RUSTFLAGS``, ``CARGO_TARGET_DIR=target/no-hot``; see
 ``bench/README.md``). Every implementation must print
@@ -35,7 +36,10 @@ allocation-heavy kernels this way under ``--gc-verify``).
 ``--gc-stats`` adds one untimed run per kernel and x2 implementation with
 ``--gc-stats``; its heap report (pause histogram, peak committed bytes,
 collection counts) is printed and stored as ``gc`` in that kernel's history line.
-Every history line carries the process's peak RSS (``ru_maxrss``) as ``rss_bytes``.
+Every history line carries the process's peak RSS (``ru_maxrss``) as ``rss_bytes``. On
+Linux a child's ``ru_maxrss`` starts at the forking process's high-water mark (this
+script's), so runs go through GNU ``time`` (``/usr/bin/time -f %M``), whose own small
+footprint is what its child inherits, and its report is the peak.
 ``--require-rss-at-most-oracle`` asserts that x2's peak RSS on each named kernel
 (or ``all``) is at most the oracle's in the same run. ``--no-hot`` is passed to x2
 like ``--no-quicken`` (hot counters never trip). ``--variant FLAG`` measures, next to
@@ -54,9 +58,11 @@ least X times faster than IMPL on each listed kernel (or ``all``), and
 """
 
 import argparse
+import contextlib
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -72,9 +78,11 @@ import oracle
 from run import deopt_seed
 
 BENCH = oracle.ROOT / "bench"
+GNU_TIME = Path("/usr/bin/time")
 HISTORY = BENCH / "history.jsonl"
 IMPLS = {"oracle": [], "x2": [], "match": ["--driver=match"], "threaded": ["--driver=threaded"],
-         "x2-no-hot": [], "jit": ["--jit=on"], "nojit": ["--jit=off"]}
+         "x2-no-hot": [], "jit": ["--jit=on"], "nojit": ["--jit=off"],
+         "baseline": ["--jit=off", "--baseline=on"]}
 NO_HOT = "x2-no-hot"
 MAX_LINES = 3
 SIZE_RANGE = (0.4, 1.0)
@@ -171,11 +179,21 @@ def bench_env(impl: "Impl") -> dict[str, str]:
 
 def measure(cmd: list[str], timeout: float, env: dict[str, str] | None = None) -> Measurement:
     """Run ``cmd`` once, reporting wall time, the child's CPU time (user + system) and its peak resident set size in bytes."""
-    with tempfile.TemporaryFile() as stderr:
+    linux = sys.platform == "linux"
+    if linux and not os.access(GNU_TIME, os.X_OK):
+        oracle.die(f"{GNU_TIME} (GNU time) is needed to measure peak RSS on Linux; install the `time` package")
+    with tempfile.TemporaryFile() as stderr, tempfile.NamedTemporaryFile("r") as report:
+        launcher = [str(GNU_TIME), "--format=%M", f"--output={report.name}"] if linux else []
         start = time.perf_counter()
-        proc = subprocess.Popen(cmd, cwd=oracle.ROOT, env=env or oracle.child_env(), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=stderr)
-        killer = threading.Timer(timeout, proc.kill)
+        # On Linux the run is GNU time's child: a session of its own lets a timeout kill both.
+        proc = subprocess.Popen([*launcher, *cmd], cwd=oracle.ROOT, env=env or oracle.child_env(),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr,
+                                start_new_session=linux)
+        def kill_session() -> None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+
+        killer = threading.Timer(timeout, kill_session if linux else proc.kill)
         killer.start()
         assert proc.stdout is not None
         stdout = proc.stdout.read()
@@ -186,8 +204,15 @@ def measure(cmd: list[str], timeout: float, env: dict[str, str] | None = None) -
         proc.stdout.close()
         stderr.seek(0)
         errors = stderr.read()
-    # ru_maxrss is in bytes on macOS and in KiB on Linux.
-    rss = usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024
+        rss = usage.ru_maxrss
+        if linux:
+            # GNU time's report: the child's ru_maxrss in KiB on the last line, after a "Command
+            # exited with non-zero status N" or "Command terminated by signal N" line; nothing
+            # when a timeout killed GNU time too.
+            lines = report.read().splitlines()
+            rss = int(lines[-1]) * 1024 if lines and lines[-1].isdigit() else 0
+            if lines and lines[0].startswith("Command terminated by signal "):
+                proc.returncode = -int(lines[0].rsplit(" ", 1)[1])
     return Measurement(stdout, errors, proc.returncode, seconds, usage.ru_utime + usage.ru_stime, rss,
                        timed_out=seconds >= timeout)
 

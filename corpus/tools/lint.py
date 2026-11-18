@@ -18,7 +18,7 @@ from pathlib import Path
 
 import oracle
 from testfile import (HEADER_FORMS, MAX_LINES, TIERS, UNLIMITED_TIER, HeaderError, discover,
-                      is_test, parse_header, tier_dir, tier_of)
+                      is_test, parse_header, test_of_expectation, tier_dir, tier_of)
 
 BANNED_MODULES = {
     "gc": "gc calls depend on the collector (PLAN §3.2)",
@@ -354,7 +354,7 @@ def orphans(tests: list[Path], targets: list[str]) -> list[str]:
     for folder in dirs:
         if folder.is_dir():
             for out in folder.rglob("*.out"):
-                test = out.with_suffix(".py")
+                test = test_of_expectation(out)
                 if not (test.exists() and is_test(test)):
                     found.add(f"{oracle.rel(out)}: expectation without a test next to it; delete it")
     return sorted(found)

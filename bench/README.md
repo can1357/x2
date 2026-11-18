@@ -87,10 +87,28 @@ Both phases use process CPU time (user + system) by default, or elapsed time wit
 Clock readings still have finite resolution; very short snippets can need a larger loop to give a
 useful eval ratio. Status reports still cite `cargo x bench` lines from the history file.
 
+## On the x86-64 box
+
 Run performance comparisons through `tools/remote.py`, for example
 `tools/remote.py cargo x micro list_ops recursion --impls=oracle,nojit,jit --runs=15`.
 Build and time the baseline, candidate and pinned CPython on that host; do not use a
 local arm64 time as the baseline for an x86-64 speedup.
+
+`tools/remote.py` mirrors the checkout's source to `xeon.internal` (Linux, x86-64), at the same
+absolute path, and runs a command there in the directory matching the local one. Each call sends
+only content the box has not seen, cargo stays incremental there, and a new ovnfs checkout starts
+from a copy-on-write clone of the last synced tree, `target/` included. `--help` covers the rest.
+
+```sh
+tools/remote.py cargo x bench fib nbody --runs=10
+tools/remote.py 'cargo build --release -p cli && python3 corpus/tools/run.py t1 --x2 target/release/x2 --no-record'
+tools/remote.py --with target/hw.py python3 target/hw.py -n 3       # ignored files need --with
+tools/remote.py --pull perf.data perf record -o perf.data target/release/x2 --jit=on bench/nbody.py
+```
+
+A run there that records into a synced file such as `bench/history.jsonl` changes only the box's
+copy, and the next sync puts the local one back. Add `--pull bench/history.jsonl` to the same call to
+keep the lines; it replaces the local file. The box has no `.git`, so those lines record no `commit`.
 
 ## History
 

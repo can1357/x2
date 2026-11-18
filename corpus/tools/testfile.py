@@ -1,6 +1,10 @@
 """Program tests (corpus/t1 … t7): discovery, headers and the ``.out`` expectation format.
 
-Expectation file ``name.out`` next to ``name.py``, written only by ``bless.py``::
+Expectation file ``name.out`` next to ``name.py``, written only by ``bless.py``. Where the oracle
+itself behaves differently on another platform (signal numbers, ``strerror`` texts, the C
+library's or a bundled library's output), ``bless.py`` run there also writes
+``name.<sys.platform>.out`` (``name.linux.out``), which ``run.py`` on that platform compares
+with instead; ``name.out`` belongs to the primary platform, macOS, where tests are written::
 
     x2-expect 1
     source <sha256 of name.py, lowercase hex>
@@ -16,12 +20,15 @@ exactly; a reader rejects a file whose payload length differs from ``N``.
 
 import hashlib
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from oracle import CORPUS, ROOT, rel
 
 TIERS = tuple(range(1, 8))
+PRIMARY_PLATFORM = "darwin"
+PLATFORM_OUT_RE = re.compile(r"(?:\.(?:darwin|linux))?\.out$")
 MAX_LINES = 60
 UNLIMITED_TIER = 7
 MAGIC = "x2-expect 1"
@@ -122,8 +129,19 @@ def discover(targets: list[str]) -> list[Path]:
 
 
 def expectation_path(test: Path) -> Path:
-    """The expectation file belonging to a test."""
-    return test.with_suffix(".out")
+    """The expectation file a test is compared with on this platform: its platform file when one exists."""
+    specific = platform_expectation_path(test)
+    return specific if specific.exists() else test.with_suffix(".out")
+
+
+def platform_expectation_path(test: Path) -> Path:
+    """This platform's own expectation file of a test (``name.linux.out``), for platforms other than the primary."""
+    return test.with_suffix(f".{sys.platform}.out")
+
+
+def test_of_expectation(out: Path) -> Path:
+    """The test an expectation file (``name.out`` or ``name.<platform>.out``) belongs to."""
+    return out.with_name(PLATFORM_OUT_RE.sub(".py", out.name))
 
 
 def source_hash(test: Path) -> str:
