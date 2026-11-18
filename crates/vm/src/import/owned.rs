@@ -76,7 +76,10 @@ static DIRECTORY: LazyLock<Option<PathBuf>> = LazyLock::new(materialise);
 /// The path of `name`'s parent package below a library directory, and `name`'s last part.
 fn split(name: &str) -> (PathBuf, &str) {
     let (parent, leaf) = name.rsplit_once('.').unwrap_or(("", name));
-    (parent.split('.').filter(|part| !part.is_empty()).collect(), leaf)
+    (
+        parent.split('.').filter(|part| !part.is_empty()).collect(),
+        leaf,
+    )
 }
 
 /// The directory the file finder of `base` searches for the module `name` instead of `base`:
@@ -212,7 +215,10 @@ mod tests {
         for source in SOURCES {
             // `json/decoder.py` is `json.decoder`, found through the package `json`.
             let stem = source.path.strip_suffix(".py").expect("a Python file");
-            let name = stem.strip_suffix("/__init__").unwrap_or(stem).replace('/', ".");
+            let name = stem
+                .strip_suffix("/__init__")
+                .unwrap_or(stem)
+                .replace('/', ".");
             let listed = MODULES.iter().any(|module| {
                 name == *module
                     || name
@@ -226,9 +232,9 @@ mod tests {
             let (parent, leaf) = split(module);
             let file = parent.join(format!("{leaf}.py"));
             let package = parent.join(leaf).join("__init__.py");
-            let found = SOURCES.iter().any(|source| {
-                Path::new(source.path) == file || Path::new(source.path) == package
-            });
+            let found = SOURCES
+                .iter()
+                .any(|source| Path::new(source.path) == file || Path::new(source.path) == package);
             assert!(found, "{module}");
         }
     }
@@ -251,7 +257,10 @@ mod tests {
             let text = fs::read_to_string(directory.join(source.path)).expect("read back");
             assert_eq!(text, source.text, "{}", source.path);
         }
-        let mut expected: Vec<_> = SOURCES.iter().map(|source| source.path.to_owned()).collect();
+        let mut expected: Vec<_> = SOURCES
+            .iter()
+            .map(|source| source.path.to_owned())
+            .collect();
         expected.sort();
         assert_eq!(files(&directory), expected);
         fs::remove_dir_all(&directory).expect("remove the library");

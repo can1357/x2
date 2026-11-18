@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use abi::Value;
+use compiler::cache::Blob;
 use compiler::{CodeUnit, Options};
 use frontend::ast::Mode;
 use frontend::lex::{self, DecodeError, DecodeOptions, SourceKind};
@@ -1196,7 +1197,7 @@ pub fn compile_module(
     filename: &str,
     module: Option<&str>,
     options: &Options,
-) -> PyResult<CodeUnit> {
+) -> PyResult<Blob> {
     let entry = if *CACHE_ENABLED {
         CacheEntry::new(vm, path, filename, *options)
     } else {
@@ -1204,7 +1205,7 @@ pub fn compile_module(
     };
     let verbose = crate::program::flags(vm).verbose > 0;
     if let Some(entry) = &entry {
-        if let Some((unit, location, trusted)) = entry.read() {
+        if let Some((blob, location, trusted)) = entry.read() {
             bump(vm, &CACHE_HITS);
             if verbose {
                 eprintln!("# {} matches {}", location.display(), path.display());
@@ -1212,10 +1213,10 @@ pub fn compile_module(
             }
             // An importlib-written file was verified: rewrite it with x2's trailer so the
             // next start-up decodes it without verifying.
-            if !trusted && entry.may_write(vm) && entry.write(&unit).is_some() {
+            if !trusted && entry.may_write(vm) && entry.write(&blob).is_some() {
                 bump(vm, &CACHE_WRITES);
             }
-            return Ok(unit);
+            return Ok(blob);
         }
         bump(vm, &CACHE_MISSES);
     }
@@ -1229,16 +1230,22 @@ pub fn compile_module(
     if verbose {
         eprintln!("# code object from {}", path.display());
     }
+    // The blob's index is short-lived: it comes from scratch chunks, not from between the
+    // long-lived blocks in the malloc heap.
+    let blob = gc::scratch(|| Blob::new(compiler::cache::encode(&unit)))
+        .map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?;
+    // Only units that pass the verifier are written: a cached entry is loaded without it.
     if let Some(entry) = &entry
         && entry.may_write(vm)
-        && let Some(location) = entry.write(&unit)
+        && compiler::verify(&unit).is_ok()
+        && let Some(location) = entry.write(&blob)
     {
         bump(vm, &CACHE_WRITES);
         if verbose {
             eprintln!("# created '{}'", location.display());
         }
     }
-    Ok(unit)
+    Ok(blob)
 }
 
 /// `X2_CODE_CACHE` is not `0`.
@@ -1443,10 +1450,10 @@ impl CacheEntry {
     /// cached import's allocations, are not rebuilt on every start-up). A file without it
     /// (`py_compile`, `compileall`, pip's install-time compilation) is used when its timestamp
     /// header matches the source, as importlib would, and then decoded with the verifier.
-    fn read(&self) -> Option<(CodeUnit, &Path, bool)> {
+    fn read(&self) -> Option<(Blob, &Path, bool)> {
         let header = self.pyc_header();
         self.locations.iter().find_map(|location| {
-            let bytes = fs::read(location).ok()?;
+            let mut bytes = fs::read(location).ok()?;
             let (head, body) = bytes.split_first_chunk::<16>()?;
             if head[..4] != header[..4] {
                 return None;
@@ -1464,32 +1471,38 @@ impl CacheEntry {
             let ours = trailer
                 .strip_prefix(self.key.as_slice())
                 .is_some_and(|sum| sum == compiler::cache::checksum(blob).to_le_bytes());
-            if ours {
-                let unit = compiler::cache::decode_unverified(blob).ok()?;
-                return Some((unit, location.as_path(), true));
-            }
             // An entry of another bytecode format or source state (its own trailer) is stale;
-            // only a file without a trailer is importlib's.
-            if !trailer.is_empty() || *head != header {
+            // only a file without a trailer is importlib's, checked with the verifier (its
+            // decoded unit is short-lived: its small allocations come from scratch chunks).
+            let usable = ours
+                || (trailer.is_empty()
+                    && *head == header
+                    && gc::scratch(|| compiler::cache::decode(blob))
+                        .is_ok_and(|unit| unit.filename == self.filename));
+            if !usable {
                 return None;
             }
-            let unit = compiler::cache::decode(blob).ok()?;
-            (unit.filename == self.filename).then_some((unit, location.as_path(), false))
+            let start = bytes.len() - rest.len();
+            bytes.copy_within(start..start + length, 0);
+            bytes.truncate(length);
+            // The blob's index is short-lived (`code::load_blob` copies the tables into the
+            // code objects' blocks): it comes from scratch chunks.
+            let blob = gc::scratch(|| Blob::new(bytes)).ok()?;
+            Some((blob, location.as_path(), ours))
         })
     }
 
-    /// Verifies `unit`, then writes it to the first location that accepts it and returns
-    /// that file; nothing is written for a unit the verifier rejects.
-    fn write(&self, unit: &CodeUnit) -> Option<&Path> {
-        compiler::verify(unit).ok()?;
-        let blob = compiler::cache::encode(unit);
+    /// Writes `blob`, a unit that passed the verifier, to the first location that accepts it
+    /// and returns that file.
+    fn write(&self, blob: &Blob) -> Option<&Path> {
+        let blob = blob.bytes();
         let length = i32::try_from(blob.len()).ok()?;
         let mut bytes = self.pyc_header().to_vec();
         bytes.extend_from_slice(&[b'C', 0]);
         bytes.extend_from_slice(&length.to_le_bytes());
-        bytes.extend_from_slice(&blob);
+        bytes.extend_from_slice(blob);
         bytes.extend_from_slice(&self.key);
-        bytes.extend_from_slice(&compiler::cache::checksum(&blob).to_le_bytes());
+        bytes.extend_from_slice(&compiler::cache::checksum(blob).to_le_bytes());
         self.locations
             .iter()
             .find(|location| {

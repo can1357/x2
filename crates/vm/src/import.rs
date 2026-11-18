@@ -563,7 +563,10 @@ fn load_module_named(
                 None,
             );
             let error = vm.rt.take_exception();
-            for (field, value) in [(Name::Context, missing), (Name::SuppressContext, Value::TRUE)] {
+            for (field, value) in [
+                (Name::Context, missing),
+                (Name::SuppressContext, Value::TRUE),
+            ] {
                 if let Some(Err(raised)) =
                     objects::exceptions::set_chain_field(&mut vm.rt, error, field, value)
                 {
@@ -1073,7 +1076,7 @@ fn load_frozen(vm: &mut VmThread, name: &'static str, file: &str) -> PyResult<Va
         Some(name),
         &compiler::Options::default(),
     )?;
-    let code = vm.load_code(&unit)?;
+    let code = vm.load_blob(&unit)?;
     let name = intern::intern_static(&mut vm.rt, name)?;
     let module = module::new(&mut vm.rt, name)?.value(&vm.rt);
     execute_code(vm, module, code)?;
@@ -2659,8 +2662,8 @@ fn execute_source(vm: &mut VmThread, object: Value, path: &Path) -> PyResult<()>
     let name = attribute::getattr_opt(&mut vm.rt, object, name_key)?.and_then(text);
     let filename = module_code_filename(name.as_deref(), path);
     let options = source::compile_options(vm);
-    let unit = source::compile_module(vm, path, &filename, name.as_deref(), &options)?;
-    let code = vm.load_code(&unit)?;
+    let blob = source::compile_module(vm, path, &filename, name.as_deref(), &options)?;
+    let code = vm.load_blob(&blob)?;
     execute_code(vm, object, code)
 }
 
@@ -4455,7 +4458,7 @@ fn loader_code(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
         module_name.as_deref(),
         &options,
     )?;
-    Ok(vm.load_code(&unit)?.value(&vm.rt))
+    Ok(vm.load_blob(&unit)?.value(&vm.rt))
 }
 fn loader_is_package(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     if let Some(method) = inherited_loader_method(rt, this, &SOURCE_LOADER_TYPE, "is_package")? {
