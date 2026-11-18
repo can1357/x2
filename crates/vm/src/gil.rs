@@ -38,10 +38,19 @@ static MAIN_WAIT: AtomicPtr<AtomicU32> = AtomicPtr::new(null_mut());
 /// §9).
 static SIGNAL_DEFERRED: AtomicBool = AtomicBool::new(false);
 
-/// Records a signal that only the main thread may handle.
+/// Records a signal that only the main thread may handle, and wakes the main thread: it may
+/// have checked for signals after the deferring thread cleared `POLL_SIGNAL` and before this.
 pub(crate) fn defer_signal() {
     SIGNAL_DEFERRED.store(true, Ordering::Release);
+    wake_main();
 }
+
+/// What [`wake_main`] adds to the main thread's wait word; an unpark sets bit 0
+/// ([`UNPARKED`]), which the addition leaves alone.
+const SIGNAL_WAKE: u32 = 2;
+
+/// The bit an unpark sets in a parked thread's wait word.
+pub(crate) const UNPARKED: u32 = 1;
 
 /// Takes the deferred signal, if any.
 pub(crate) fn take_deferred_signal() -> bool {
@@ -123,14 +132,21 @@ pub(crate) fn clear_main_wait(word: &WaitWord) {
 }
 
 /// Wakes the main thread if it waits in one of the runtime's blocking calls: the signal
-/// handler calls it after tripping a signal. Async-signal-safe: one atomic load and one
+/// handler calls it after tripping a signal. Async-signal-safe: two atomic operations and one
 /// system call.
+///
+/// It changes the word before waking ([`SIGNAL_WAKE`]), so a main thread that read the word,
+/// found no signal and has not reached its wait yet does not sleep through this wake.
 pub fn wake_main() {
     let word = MAIN_WAIT.load(Ordering::Acquire);
     if !word.is_null() {
         // SAFETY: the word belongs to a thread state that stays allocated while registered
-        // here; a stale address only costs a spurious wake of whatever waits there.
-        unsafe { wake(&*word, true) };
+        // here, and its interpreter outlives every caller: the signal bridge's trip (its
+        // detach waits for running trips) and a thread that holds the GIL (`defer_signal`).
+        unsafe {
+            (*word).fetch_add(SIGNAL_WAKE, Ordering::Release);
+            wake(&*word, true);
+        }
     }
 }
 

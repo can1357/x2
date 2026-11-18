@@ -278,6 +278,7 @@ paths are unchanged until a second thread exists.
 | `POLL_SIGNAL` | main thread | C signal handler (any thread), `interrupt_main`, switch-in of main | main only; another holder clears it and hands over (§9) |
 | `POLL_ASYNC_EXC` | one thread | `request_async_exception`, `PyThreadState_SetAsyncExc` | that thread; saved/restored at a switch (§3.4) |
 | `POLL_GIL` (new, `1 << 5`) | holder | a GIL waiter after one interval; thread stress | the holder: `drop(forced)` then `take` |
+| `POLL_REMOTE` (`1 << 6`, ADR 0122) | main thread | `sys.remote_exec` (`remote::post_script`, any thread) | main only, at an eval-breaker check (`service_eval_breaker`), never in `service_poll`; another holder clears it and the main thread's switch-in raises it again; no wait is interrupted |
 
 `service_poll` (`state.rs:1373-1411`) gains, after the existing services: if `POLL_GIL` is set (and no
 recording runs): clear it, `drop(forced = true)`, `take`. This runs inside `slow!` with `pc`/`base`
@@ -683,6 +684,11 @@ updates or per-thread execution copies (TODO §1 "Code mutation", FT).
   also while another thread spins (`target/scratch/Threads/handover.md`).
 - A non-main holder whose poll sees `POLL_SIGNAL` clears it and, when the main thread waits for the
   GIL, drops it forced; the main thread's switch-in sets `POLL_SIGNAL` again while signals are pending.
+- No lost wake (SmallFix2, Nov 18): `VmThread::park` reads its wait word before the signal checks and
+  waits on the value it read; `gil::wake_main` adds 2 to the main thread's word before waking it (an
+  unpark sets bit 0, `gil::UNPARKED`), and deferring a signal (`gil::defer_signal`) wakes the main
+  thread too. A signal that arrives between the main thread's last check and its sleep therefore
+  changes the word and the sleep returns at once.
 - `signal.pthread_kill(ident, sig)` kills any thread (`get_ident()` is the `pthread_t`; CPython passes
   it through unchecked); the "only this one Python thread" refusal (`signal.rs:807-810`) goes.
 - `_thread.interrupt_main(signum)` from any thread trips `signum` through the bridge as if received

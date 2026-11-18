@@ -1,0 +1,13 @@
+x2-expect 1
+source 28614d94ef3ebe4c3dcbca3a480b899aaa241d2a847177e163841ae06d4545fe
+exit 0
+exception -
+stdout 86
+0 []
+False
+True []
+raised handled
+True [True]
+True [True]
+raised handled
+[True, True]

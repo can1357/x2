@@ -1,16 +1,21 @@
 # tier: 6
 # features: threading, _thread, signal
 # expect: stdout
-# Python signal handlers run on the main thread, and interrupt its waits.
+# Python signal handlers run on the main thread, and interrupt its waits. The SIGINT handler
+# is set explicitly (a shell's background job inherits SIGINT ignored, and then
+# `interrupt_main` does nothing), and the main thread waits in short slices: CPython runs the
+# handler between them, while a wait without a timeout would not wake for `interrupt_main`.
 import threading
 import _thread
 import signal
 
+signal.signal(signal.SIGINT, signal.default_int_handler)
 ev = threading.Event()
 t = threading.Thread(target=_thread.interrupt_main)
 try:
     t.start()
-    ev.wait()
+    while not ev.wait(0.01):
+        pass
 except KeyboardInterrupt:
     print("interrupted")
 t.join()
