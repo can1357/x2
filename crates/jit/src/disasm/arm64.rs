@@ -579,6 +579,19 @@ fn memory(w: u32, rt: u32, rn: u32, rm: u32) -> Option<String> {
 /// Scalar double FP: arithmetic, compares, `fcsel`, `fmov` (register, immediate, to/from a
 /// general register), `movi d`, and integer conversions.
 fn fp(w: u32, sf: bool, rd: u32, rn: u32, rm: u32) -> Option<String> {
+    // The two-lane forms of the paired IR operations.
+    if w & 0xffff_fc00 == 0x6ee1_f800 {
+        return Some(format!("fsqrt v{rd}.2d, v{rn}.2d"));
+    }
+    if w & 0xffe0_fc00 == 0x6e60_fc00 {
+        return Some(format!("fdiv v{rd}.2d, v{rn}.2d, v{rm}.2d"));
+    }
+    if w & 0xffff_fc00 == 0x6e18_0400 {
+        return Some(format!("mov v{rd}.d[1], v{rn}.d[0]"));
+    }
+    if w & 0xffff_fc00 == 0x5e18_0400 {
+        return Some(format!("mov {}, v{rn}.d[1]", D(rd)));
+    }
     if w & 0xffe0_8000 == 0x1f60_8000 {
         let ra = field(w, 10, 5);
         return Some(format!("fnmsub {}, {}, {}, {}", D(rd), D(rn), D(rm), D(ra)));

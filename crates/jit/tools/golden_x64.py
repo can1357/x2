@@ -306,6 +306,10 @@ def groups():
             out.append("%s %s, %s" % (op, XMM[i], XMM[(i + 3) % 16]))
         for m in COMPACT[::2]:
             out.append("%s %s, %s" % (op, XMM[len(m) % 16], mem("xmmword", m)))
+    for op in ["unpcklpd", "unpckhpd", "sqrtpd", "divpd"]:
+        for i in range(16):
+            for j in [0, 5, 11]:
+                out.append("%s %s, %s" % (op, XMM[i], XMM[(i + j) % 16]))
     for op in ["ucomisd", "comisd"]:
         for i in range(16):
             out.append("%s %s, %s" % (op, XMM[i], XMM[(i + 7) % 16]))

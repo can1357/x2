@@ -92,7 +92,7 @@ WEIGHTS = {
     "calls": 1.5, "closure": 1, "rec": 1.5, "builtins": 1, "walrus": 1, "match": 1,
     "bound": 3, "with": 1.5, "attrs": 1.5, "sink": 3, "calleeloop": 3,
     "genrec": 4, "async": 3, "widesum": 5, "widerot": 4, "threads": 2, "defer": 5, "warn": 2, "visitor": 3,
-    "astwalk": 4, "deeprec": 3, "agen": 4, "genexpr": 4, "fpow": 3, "alias": 4, "initmut": 4, "reimport": 2, "excuse": 5, "gencall": 8, "iteralias": 8, "stditer": 6, "ctxvar": 6, "ideq": 8, "cext": 6, "encoder": 6, "mapfilter": 6, "gcpress": 8, "nummeth": 5,
+    "astwalk": 4, "deeprec": 3, "agen": 4, "genexpr": 4, "fpow": 3, "fpair": 4, "alias": 4, "initmut": 4, "reimport": 2, "excuse": 5, "gencall": 8, "iteralias": 8, "stditer": 6, "ctxvar": 6, "ideq": 8, "cext": 6, "encoder": 6, "mapfilter": 6, "gcpress": 8, "nummeth": 5,
 }
 
 PRELUDE = '''\
@@ -1523,6 +1523,42 @@ class Gen:
                  f"def fp{u}(n):", "    acc = []", "    s = c = 0", f"    x = {self.flt()}", "    for i in range(n):"]
         lines += ind(body, 2) + ind(rbody, 2) + ind(self.checkpoint(tag, "acc[-3:]"), 2)
         lines += ["    return acc[-12:], len(acc), s, c", f"_cp('{tag}', fp{u}({n}))"]
+        return lines
+
+    def s_fpair(self) -> list[str]:
+        """Independent `math.sqrt` calls and float divisions in one loop body, their operands
+        computed first: a trace packs them two at a time (ADR 0171). The operands turn
+        negative, zero, NaN, infinite, subnormal or huge after the loop is compiled, so the
+        root's and the divisor's guards fail behind an operation that already ran. Square root
+        and division are correctly rounded everywhere: results are observed exactly."""
+        u = self.u()
+        n = self.count(8, 200)
+        tag = f"fq{u}"
+        vals = ("x", "y", "x + y", "x * y", "y - x", "float(i)", "x * 1e-300", "y * 1e300", "abs(x) + 0.5",
+                "i * 0.25 + 1.0", "x * x + y * y", "-y")
+        k = self.ri(2, 5)
+        body = [f"v{j} = {self.pick(vals)}" for j in range(k)]
+        results = []
+        for j in range(k):
+            other = self.ri(0, k - 1)
+            form = self.pick(("math.sqrt(v{j})", "v{o} / v{j}", "{c} / v{j}", "math.sqrt(v{j}) / v{o}",
+                              "{c} / (v{j} * math.sqrt(v{j}))", "math.sqrt(v{j} * v{j} + v{o} * v{o})"))
+            body.append(f"r{j} = " + form.format(j=j, o=other, c=self.pick(("1.0", "0.01", "-2.5", "x"))))
+            results.append(f"r{j}")
+        if self.coin(0.5):
+            body.append(f"t += {' + '.join(results)}")
+        loop = ["try:"] + ind(body) + [f"    acc.append(({', '.join(results)},))",
+                                      "except (ZeroDivisionError, ValueError, OverflowError) as e:",
+                                      "    acc.append(type(e).__name__)"]
+        specials = ("-1.0", "0.0", "-0.0", "nan", "inf", "-inf", "5e-324", "1e308", "-1e-310", "2.0")
+        for _ in range(self.ri(1, 3)):
+            loop += [f"if i == {self.ri(1, n - 1)}:", f"    {self.pick(('x', 'y'))} = {self.pick(specials)}"]
+        loop += ["x = x + 0.5 if x == x and abs(x) < 1e6 else 1.5", "y = y * 1.5 - 0.25 if y == y and abs(y) < 1e6 else 0.75"]
+        lines = ["import math", "nan = float('nan')", "inf = float('inf')",
+                 f"def fq{u}(n):", "    acc = []", "    t = 0.0", f"    x = {self.flt()}", f"    y = {self.flt()}",
+                 "    for i in range(n):"]
+        lines += ind(loop, 2) + ind(self.checkpoint(tag, "acc[-3:]"), 2)
+        lines += ["    return acc[-12:], len(acc), t", f"_cp('{tag}', fq{u}({n}))"]
         return lines
 
     def s_alias(self) -> list[str]:

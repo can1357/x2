@@ -46,6 +46,16 @@ fn is_fpr(text: &str) -> bool {
     text.starts_with('d')
 }
 
+/// The register of a vector operand (`v3.2d`, `v3.d[1]`).
+fn vreg(text: &str) -> R<Fpr> {
+    let n: u8 = text
+        .strip_prefix('v')
+        .and_then(|rest| rest.split('.').next())
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("not a v register: {text}"))?;
+    Fpr::d(n).ok_or_else(|| format!("bad v register {text}"))
+}
+
 fn imm(text: &str) -> R<i64> {
     let body = text.strip_prefix('#').unwrap_or(text);
     let (negative, digits) = match body.strip_prefix('-') {
@@ -405,6 +415,20 @@ fn encode(line: &str) -> R<u32> {
             _ => PairOp::LdpX,
         };
         return enc(ldst_pair(op, reg(ops[0])?, reg(ops[1])?, addr));
+    }
+    // (Register operands are lower case throughout the goldens.)
+    if ops.first().is_some_and(|op| op.contains(".2d")) {
+        return match mnemonic {
+            "fsqrt" => Ok(fsqrt_2d(vreg(ops[0])?, vreg(ops[1])?)),
+            "fdiv" => Ok(fdiv_2d(vreg(ops[0])?, vreg(ops[1])?, vreg(ops[2])?)),
+            _ => Err(format!("unknown vector instruction {mnemonic}")),
+        };
+    }
+    if mnemonic == "mov" && ops[0].ends_with(".d[1]") {
+        return Ok(ins_high(vreg(ops[0])?, vreg(ops[1])?));
+    }
+    if mnemonic == "mov" && ops[1].ends_with(".d[1]") {
+        return Ok(mov_high(fpr(ops[0])?, vreg(ops[1])?));
     }
     if mnemonic == "fnmsub" {
         return Ok(fnmsub(

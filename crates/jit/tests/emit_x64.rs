@@ -181,6 +181,10 @@ fn sse_op(name: &str) -> Option<SseOp> {
 
 fn pd_op(name: &str) -> Option<PdOp> {
     Some(match name {
+        "unpcklpd" => PdOp::Unpckl,
+        "unpckhpd" => PdOp::Unpckh,
+        "sqrtpd" => PdOp::Sqrt,
+        "divpd" => PdOp::Div,
         "andpd" => PdOp::And,
         "andnpd" => PdOp::Andn,
         "orpd" => PdOp::Or,

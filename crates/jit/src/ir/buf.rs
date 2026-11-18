@@ -425,6 +425,69 @@ impl IrBuf {
         }
     }
 
+    /// Replaces the instructions by `insts`, a reordering of them with instructions added or
+    /// replaced, where `map[i]` is the new ref of the value old instruction `REF_BIAS + i`
+    /// computed (the operands of `insts` are new refs already). Snapshot entries and range
+    /// bounds follow `map`; each snapshot starts right after the instructions that came
+    /// before it, so a guard keeps its snapshot as long as guards keep their order and no
+    /// instruction moves down past one. Chains are rebuilt.
+    ///
+    /// Only before sinking and assembly (chain mode), with the fixed slots `BASE` and `TH` in
+    /// place.
+    ///
+    /// # Errors
+    /// `TooManyInstructions` when `insts` does not fit; the buffer is unchanged then.
+    pub fn reorder(&mut self, insts: Vec<IrIns>, map: &[IrRef]) -> Result<(), IrError> {
+        debug_assert!(!self.regsp_mode() && map.len() == self.insts.len());
+        if insts.len() > 0x7fff {
+            return Err(IrError::TooManyInstructions);
+        }
+        let remap = |r: IrRef| {
+            if r.0 >= REF_BIAS {
+                map.get(usize::from(r.0 - REF_BIAS)).copied().unwrap_or(r)
+            } else {
+                r
+            }
+        };
+        // `after[i]`: the first ref after every instruction that came before old index `i`.
+        let mut after = Vec::with_capacity(map.len() + 1);
+        let mut top = REF_BIAS;
+        after.push(top);
+        for r in map {
+            top = top.max(r.0 + 1);
+            after.push(top);
+        }
+        for snap in &mut self.snaps {
+            let index = usize::from(snap.ins.0.saturating_sub(REF_BIAS)).min(map.len());
+            snap.ins = IrRef(after[index]);
+        }
+        let mut data = false;
+        for entry in &mut self.snapmap {
+            if data {
+                // The `FrameData` word of the marker before it.
+                data = false;
+                continue;
+            }
+            data = entry.is_frame();
+            let mut word = entry.with_value(remap(entry.value()));
+            if entry.is_store() {
+                word = SnapEntry((word.0 & !(0xffff << 48)) | (u64::from(remap(entry.store_object()).0) << 48));
+            }
+            *entry = word;
+        }
+        for bound in &mut self.range_bounds {
+            bound.iterator = remap(bound.iterator);
+            bound.len = remap(bound.len);
+            bound.current = remap(bound.current);
+            for member in &mut bound.members {
+                *member = remap(*member);
+            }
+        }
+        self.insts = insts;
+        self.rebuild_chains();
+        Ok(())
+    }
+
     /// Recomputes the chains of every instruction opcode from the instructions in order (after
     /// a pass replaced instructions in place); constant chains are kept. Does nothing in
     /// register mode.
@@ -806,6 +869,59 @@ mod tests {
         buf.rollback(c);
         assert_eq!(buf.chain(IrOp::ADDOV), a);
         assert_eq!(buf.nins(), c);
+    }
+
+    #[test]
+    fn reorder_remaps_operands_snapshots_and_chains() {
+        // a, b, [snap 0] x = a + b, [snap 1: x] guard x >= a, y = a * a, [snap 2: x, y].
+        let mut buf = IrBuf::new(1, 0, 0, 0);
+        let flt = IrType::FLT;
+        let a = buf.emit(IrOp::SLOAD, flt, 0, 0).expect("room");
+        let b = buf.emit(IrOp::SLOAD, flt, 1, 0).expect("room");
+        buf.snapshot(4, 2, 0, 0, &[]).expect("room");
+        let x = buf.emit(IrOp::ADD, flt, a.0, b.0).expect("room");
+        buf.snapshot(5, 2, 0, 0, &[SnapEntry::new(0, x, 0)])
+            .expect("room");
+        let guard = buf
+            .emit(IrOp::GE, IrType::NIL.guarded(), x.0, a.0)
+            .expect("room");
+        assert_eq!(buf.snapshot_at(guard), Some(1));
+        let y = buf.emit(IrOp::MUL, flt, a.0, a.0).expect("room");
+        let store = SnapEntry::store(x, crate::ir::StoreTarget::Inline(1), y);
+        buf.snapshot(6, 2, 0, 0, &[store, SnapEntry::new(0, x, 0), SnapEntry::new(1, y, 0)])
+            .expect("room");
+        // `y` moves in front of `x`.
+        let (new_y, new_x, new_guard) = (x, IrRef(x.0 + 1), IrRef(x.0 + 2));
+        let insts = vec![
+            buf.ins(IrRef::BASE),
+            buf.ins(IrRef::TH),
+            buf.ins(a),
+            buf.ins(b),
+            buf.ins(y),
+            buf.ins(x),
+            IrIns::new(IrOp::GE, IrType::NIL.guarded(), new_x.0, a.0),
+        ];
+        let map = [IrRef::BASE, IrRef::TH, a, b, new_x, new_guard, new_y];
+        buf.reorder(insts, &map).expect("fits");
+        assert_eq!(buf.op(new_y), IrOp::MUL);
+        assert_eq!(buf.op(new_x), IrOp::ADD);
+        assert_eq!(buf.ins(new_guard).ref1(), new_x);
+        // Each snapshot starts behind what came before it: the guard keeps snapshot 1.
+        let starts: Vec<IrRef> = buf.snaps().iter().map(|snap| snap.ins).collect();
+        assert_eq!(starts, [new_y, new_guard, buf.nins()]);
+        assert_eq!(buf.snapshot_at(new_guard), Some(1));
+        assert_eq!(buf.snap_entries(1), &[SnapEntry::new(0, new_x, 0)]);
+        assert_eq!(
+            buf.snap_entries(2),
+            &[
+                SnapEntry::store(new_x, crate::ir::StoreTarget::Inline(1), new_y),
+                SnapEntry::new(0, new_x, 0),
+                SnapEntry::new(1, new_y, 0)
+            ]
+        );
+        assert_eq!(buf.chain(IrOp::ADD), new_x);
+        assert_eq!(buf.chain(IrOp::MUL), new_y);
+        assert_eq!(buf.ins(b).prev, a.0);
     }
 
     #[test]

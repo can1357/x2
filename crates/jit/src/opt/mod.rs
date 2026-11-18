@@ -21,6 +21,7 @@ pub mod live;
 pub mod loop_;
 pub mod mem;
 pub mod narrow;
+pub mod pair;
 pub mod sink;
 
 use crate::ir::{IrBuf, IrError, IrIns, IrOp, IrRef, IrType};

@@ -74,7 +74,7 @@ use crate::ir::{
 use crate::opt::loop_::{self, LoopError};
 use crate::opt::mem::Mem;
 use crate::opt::{Folded, Opt};
-use crate::opt::{dce, narrow, sink};
+use crate::opt::{dce, narrow, pair, sink};
 
 pub use crate::trace::Abort;
 pub(crate) use divisor::refuse as refuse_divisor;
@@ -1485,6 +1485,15 @@ impl Recorder {
             self.identity_guards.push(guard);
         }
         Ok(())
+    }
+
+    /// Packs the finished trace's square roots and divisions two at a time (`opt::pair`, ADR
+    /// 0171) unless `X2_JIT_NOPAIR`: before sinking, while the buffer still has its chains,
+    /// so that sinking and store deferral see the instructions in their final order.
+    fn pair_operations(&mut self) {
+        if !self.knobs.nopair {
+            pair::pair(&mut self.ir);
+        }
     }
 
     /// Takes the instruction's snapshot (the state before it) unless already taken.
@@ -3490,6 +3499,7 @@ impl Recorder {
         self.needsnap = false;
         self.link = Link::Stop;
         dce::dce(&mut self.ir);
+        self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
         }
@@ -3548,6 +3558,7 @@ impl Recorder {
             Link::Stitch(call.next)
         };
         dce::dce(&mut self.ir);
+        self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
         }
@@ -4779,6 +4790,7 @@ impl Recorder {
         self.take_snapshot(pc, 0)?;
         self.needsnap = false;
         dce::dce(&mut self.ir);
+        self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
         }
@@ -4864,6 +4876,7 @@ impl Recorder {
             k: caller.k,
         };
         dce::dce(&mut self.ir);
+        self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
         }
@@ -4967,6 +4980,7 @@ impl Recorder {
         self.needsnap = false;
         self.link = self.link_call.map_or(Link::UpRec, Link::Call);
         dce::dce(&mut self.ir);
+        self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
         }
@@ -5093,6 +5107,7 @@ impl Recorder {
         self.take_snapshot(frame.ret_pc, 0)?;
         self.needsnap = false;
         dce::dce(&mut self.ir);
+        self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
         }
@@ -5155,6 +5170,7 @@ impl Recorder {
             }
         }
         narrow::narrow(&mut self.ir);
+        self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);
             if virtual_strings

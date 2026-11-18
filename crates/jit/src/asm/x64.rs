@@ -378,6 +378,9 @@ impl Backend for X64<'_> {
             IrOp::MIN | IrOp::MAX => min_max(cx, r, ins),
             IrOp::FPMATH => fpmath(cx, r, ins),
             IrOp::MULERR => mul_error(cx, r, ins),
+            IrOp::FSQRT2 => sqrt_pair(cx, r, ins),
+            IrOp::FDIV2 => div_pair(cx, r, ins),
+            IrOp::FHI => pair_high(cx, r, ins),
             IrOp::BAND | IrOp::BOR | IrOp::BXOR => bitop(cx, r, ins),
             IrOp::BNOT => bnot(cx, r, ins),
             IrOp::BSHL | IrOp::BSHR | IrOp::BSAR => raw_shift(cx, r, ins),
@@ -1485,6 +1488,69 @@ fn fp_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let right = fpr_src(cx, b, FPRS.without(dst))?;
     sse(cx, op, xmm(dst), right);
     cx.left(dst, a)
+}
+
+/// `FSQRT2 a b`: both values into the lanes of the destination, then `sqrtpd`. The low lane
+/// is the result; the high lane stays in the register for the `FHI` that follows.
+fn sqrt_pair(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let (a, b) = (ins.ref1(), ins.ref2());
+    let dst = cx.dest(r, FPRS)?;
+    let high = if b == a {
+        None
+    } else {
+        Some(cx.alloc1(b, FPRS.without(dst))?)
+    };
+    // (Emitted backwards: the low lane is moved in first.)
+    cx.be.e.pd_rr(PdOp::Sqrt, xmm(dst), xmm(dst));
+    cx.be
+        .e
+        .pd_rr(PdOp::Unpckl, xmm(dst), xmm(high.unwrap_or(dst)));
+    cx.left(dst, a)
+}
+
+/// `FDIV2 (CARG n1 n2) (CARG d1 d2)`: the dividends into the lanes of the destination, the
+/// divisors into those of the scratch register, then `divpd`. The low lane is the result; the
+/// high lane stays in the register for the `FHI` that follows.
+fn div_pair(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let (dividends, divisors) = (cx.ir.ins(ins.ref1()), cx.ir.ins(ins.ref2()));
+    let (n1, n2) = (dividends.ref1(), dividends.ref2());
+    let (d1, d2) = (divisors.ref1(), divisors.ref2());
+    let dst = cx.dest(r, FPRS)?;
+    // Each operand's register is kept from the allocations after it: one of those could
+    // evict it (a constant first of all), and its reload would come after this code.
+    let mut allow = FPRS.without(dst);
+    let n2 = if n2 == n1 {
+        None
+    } else {
+        let reg = cx.alloc1(n2, allow)?;
+        allow = allow.without(reg);
+        Some(reg)
+    };
+    let d1 = cx.alloc1(d1, allow)?;
+    let d2 = if d2 == divisors.ref1() {
+        d1
+    } else {
+        cx.alloc1(d2, allow.without(d1))?
+    };
+    // (Emitted backwards: the low dividend is moved in first.)
+    cx.be.e.pd_rr(PdOp::Div, xmm(dst), FTMP);
+    cx.be.e.pd_rr(PdOp::Unpckl, FTMP, xmm(d2));
+    cx.be.e.movaps_rr(FTMP, xmm(d1));
+    cx.be
+        .e
+        .pd_rr(PdOp::Unpckl, xmm(dst), xmm(n2.unwrap_or(dst)));
+    cx.left(dst, n1)
+}
+
+/// `FHI p`: the high lane of the paired operation right before it, whose register still
+/// holds both lanes. A full copy and `unpckhpd`, not `movhlps`: that one merges into the
+/// destination, whose last value (some other pair's result) the new one would then wait for.
+fn pair_high(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = cx.dest(r, FPRS)?;
+    let pair = cx.alloc1(ins.ref1(), FPRS.without(dst))?;
+    cx.be.e.pd_rr(PdOp::Unpckh, xmm(dst), xmm(dst));
+    cx.be.e.movaps_rr(xmm(dst), xmm(pair));
+    Ok(())
 }
 
 /// `MULERR a b`: the product into the destination, then `a * b` minus it in one rounding

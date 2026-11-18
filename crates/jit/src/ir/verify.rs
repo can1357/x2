@@ -695,7 +695,25 @@ impl Checker<'_> {
             }
             IrOp::ADD | IrOp::SUB => same(matches!(t.0, 5 | 6 | 16 | 17)),
             IrOp::MUL => same(t == IrType::FLT || t == IrType::I64),
-            IrOp::DIV | IrOp::MULERR => same(t == IrType::FLT),
+            IrOp::DIV | IrOp::MULERR | IrOp::FSQRT2 => same(t == IrType::FLT),
+            IrOp::FDIV2 => {
+                let pair = |arg: IrRef| {
+                    let pair = self.buf.ins(arg);
+                    !arg.is_const()
+                        && pair.op() == IrOp::CARG
+                        && self.ty(pair.op1) == IrType::FLT
+                        && self.ty(pair.op2) == IrType::FLT
+                };
+                ensure(t == IrType::FLT && pair(ins.ref1()) && pair(ins.ref2()), || {
+                    "FDIV2 is flt of two CARG pairs of flt".to_owned()
+                })
+            }
+            IrOp::FHI => ensure(
+                t == IrType::FLT
+                    && ins.op1 == r.0 - 1
+                    && matches!(self.buf.op(ins.ref1()), IrOp::FSQRT2 | IrOp::FDIV2),
+                || "FHI is flt of the paired operation right before it".to_owned(),
+            ),
             IrOp::NEG | IrOp::ABS => ensure(matches!(t.0, 5 | 6 | 16) && a == t, || {
                 format!("{name} on {}", a.name())
             }),

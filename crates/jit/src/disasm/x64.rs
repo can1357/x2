@@ -538,6 +538,15 @@ impl Decoder<'_> {
                 let mnem = ["andpd", "andnpd", "orpd", "xorpd"][usize::from(op - 0x54)];
                 self.reg_rm(mnem, xmm, xmm, Size::X, false)?
             }
+            (None, true, _) if matches!(op, 0x14 | 0x15 | 0x51 | 0x5e) => {
+                let mnem = match op {
+                    0x14 => "unpcklpd",
+                    0x15 => "unpckhpd",
+                    0x51 => "sqrtpd",
+                    _ => "divpd",
+                };
+                self.reg_rm(mnem, xmm, xmm, Size::X, false)?
+            }
             (None, true, 0x2e) => self.reg_rm("ucomisd", xmm, xmm, Size::Q, false)?,
             (None, true, 0x2f) => self.reg_rm("comisd", xmm, xmm, Size::Q, false)?,
             (None, true, 0x6e | 0x7e) => {

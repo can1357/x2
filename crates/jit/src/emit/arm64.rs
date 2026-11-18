@@ -1744,6 +1744,26 @@ pub const fn fnmsub(rd: Fpr, rn: Fpr, rm: Fpr, ra: Fpr) -> u32 {
     0x1f60_8000 | rm.code() << 16 | ra.code() << 10 | rn.code() << 5 | rd.code()
 }
 
+/// `fsqrt vd.2d, vn.2d`: both lanes.
+pub const fn fsqrt_2d(rd: Fpr, rn: Fpr) -> u32 {
+    0x6ee1_f800 | rn.code() << 5 | rd.code()
+}
+
+/// `fdiv vd.2d, vn.2d, vm.2d`: both lanes.
+pub const fn fdiv_2d(rd: Fpr, rn: Fpr, rm: Fpr) -> u32 {
+    0x6e60_fc00 | rm.code() << 16 | rn.code() << 5 | rd.code()
+}
+
+/// `mov vd.d[1], vn.d[0]`: the low lane of `vn` into the high lane of `vd`.
+pub const fn ins_high(rd: Fpr, rn: Fpr) -> u32 {
+    0x6e18_0400 | rn.code() << 5 | rd.code()
+}
+
+/// `mov dd, vn.d[1]`: the high lane of `vn` (the high lane of `vd` becomes zero).
+pub const fn mov_high(rd: Fpr, rn: Fpr) -> u32 {
+    0x5e18_0400 | rn.code() << 5 | rd.code()
+}
+
 /// The one-source FP operations.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Fp1 {

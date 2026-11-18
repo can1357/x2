@@ -519,9 +519,18 @@ pub enum SseOp {
     Max = 0x5f,
 }
 
-/// A packed-double bitwise SSE2 operation (`66 0F op`), used for sign masks.
+/// A packed-double SSE2 operation (`66 0F op`): the bitwise ones for sign masks, and the
+/// two-lane arithmetic of the paired IR operations.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PdOp {
+    /// `unpcklpd` (`dst = [dst.lo, src.lo]`).
+    Unpckl = 0x14,
+    /// `unpckhpd` (`dst = [dst.hi, src.hi]`).
+    Unpckh = 0x15,
+    /// `sqrtpd`.
+    Sqrt = 0x51,
+    /// `divpd`.
+    Div = 0x5e,
     /// `andpd`.
     And = 0x54,
     /// `andnpd` (`dst = !dst & src`).
@@ -1573,7 +1582,8 @@ impl<'a> Emitter<'a> {
         self.sse(0xf2, false, op as u8, dst.0, Rm::Mem(mem));
     }
 
-    /// `oppd dst, src` (`andpd`, `andnpd`, `orpd`, `xorpd`).
+    /// `oppd dst, src` (`andpd`, `andnpd`, `orpd`, `xorpd`, `unpcklpd`, `unpckhpd`, `sqrtpd`,
+    /// `divpd`).
     pub const fn pd_rr(&mut self, op: PdOp, dst: Xmm, src: Xmm) {
         self.sse(0x66, false, op as u8, dst.0, Rm::Reg(src.0));
     }

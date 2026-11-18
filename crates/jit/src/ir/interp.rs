@@ -814,6 +814,8 @@ impl Machine<'_> {
                 }
             }
             IrOp::CARG => 0,
+            IrOp::FSQRT2 | IrOp::FDIV2 => self.paired(r, ins, false)?,
+            IrOp::FHI => self.paired(ins.ref1(), self.buf.ins(ins.ref1()), true)?,
             IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => {
                 let args = self.args(ins.ref1())?;
                 normalize(ins.t, self.env.call(crate::ir::CallId(ins.op2), &args))
@@ -831,6 +833,24 @@ impl Machine<'_> {
         };
         self.set(r, value)?;
         Ok(Step::Next)
+    }
+
+    /// One result of the paired operation `ins` at `r` (`FSQRT2`, `FDIV2`): its first, or
+    /// with `high` its second (the one `FHI` reads).
+    fn paired(&self, r: IrRef, ins: IrIns, high: bool) -> Result<u64, InterpError> {
+        let lane = |pair: IrRef| {
+            let pair = self.buf.ins(pair);
+            self.val(if high { pair.ref2() } else { pair.ref1() })
+                .map(f64::from_bits)
+        };
+        match ins.op() {
+            IrOp::FSQRT2 => {
+                let x = self.val(if high { ins.ref2() } else { ins.ref1() })?;
+                Ok(fr(f64::from_bits(x).sqrt()))
+            }
+            IrOp::FDIV2 => Ok(fr(lane(ins.ref1())? / lane(ins.ref2())?)),
+            _ => Err(error(r, "FHI of no paired operation")),
+        }
     }
 
     /// Writes the fields of a fresh range iterator (`NEWITER` of kind `NEWITER_RANGE`) at

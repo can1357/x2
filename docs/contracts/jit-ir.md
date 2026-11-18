@@ -263,6 +263,9 @@ set), **M** guard bit mandatory.
 | 80 | `DPROBE` | ref | ref | L M | i64 | identity probe of dict entries op1; op2 chains indices, boxed key, hash, mask and layout; returns an entry index or bucket (§3.6) |
 | 81 | `NEWFUNC` | ref | — | A M | func | guard: a new function object, `make_function` with the five arguments of the `CARG` chain op1 (code `KOBJ`, spec `i64`, parent `func`/`val`, window `w0`, `w1`); sinkable (§5.6): only snapshots and the loads `opt::mem` forwards (`func.code` is the code's address, `func.globals`/`func.builtins` the parent's) may use it; its arguments stay real values, which an exit materialising it passes to `make_function` (`SunkKind::Function`). Unsunk: the `new_function` helper (`MISSING` with no exception pending on allocation failure) |
 | 82 | `MULERR` | ref | ref | N C | flt | the rounding error of the `flt` product `a * b`, exactly: `fma(a, b, -(a * b))` (finite whenever the product neither overflows nor is subnormal). Emitted only when `target::fused_multiply()` holds: x86-64 assembles `movaps d, a; mulsd d, b; vfmsub231sd d, a, b` and needs FMA3 (`AsmError::Unsupported` without), AArch64 `fmul d, a, b; fnmsub d, a, b, d`; both operands stay in registers other than the destination |
+| 83 | `FSQRT2` | ref | ref | N | flt | the square roots of the `flt` values a and b in one packed operation (§5.11): the result is `sqrt(a)`; `sqrt(b)` is the result of the `FHI` right after it. x86-64: `movaps d, a; unpcklpd d, b; sqrtpd d, d`; AArch64: `fmov d, a; mov vd.d[1], vb.d[0]; fsqrt vd.2d, vd.2d` |
+| 84 | `FDIV2` | ref | ref | N | flt | the quotients of two pairs of `flt` values in one packed operation (§5.11): op1 `CARG n1 n2` the dividends, op2 `CARG d1 d2` the divisors (the `CARG`s emit no code). The result is `n1 / d1`; `n2 / d2` is the result of the `FHI` right after it. x86-64: the dividends packed into the destination, the divisors into the scratch `xmm15`, `divpd`; AArch64: the divisors in a scratch register, `fdiv vd.2d, vd.2d, vt.2d` |
+| 85 | `FHI` | ref | — | N | flt | the second result of the paired operation op1 (`FSQRT2`, `FDIV2`), which must be the instruction right before it (its register still holds both lanes; nothing else ever does: a spill, a snapshot and every other instruction see only the scalar results). x86-64: `movaps d, p; unpckhpd d, d` (not `movhlps`, which would wait for the destination's old value); AArch64: `mov dd, vp.d[1]` |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads
@@ -1155,6 +1158,43 @@ Tests: `ir::inherit` (plans, refusals; differential through the reference interp
 a side trace whose head materialised the objects, including an exit through snapshot 0 when
 the second copy's allocation fails).
 
+### 5.12 Paired square roots and divisions (`opt::pair`, ADR 0171)
+
+A processor's divider runs one scalar `sqrtsd`/`divsd` at a time, but both lanes of a
+`sqrtpd`/`divpd` in about the time of one. `opt::pair::pair(buf)` (after narrowing, before
+sinking: the buffer still has its chains) replaces two `FPMATH sqrt` by one `FSQRT2` and two
+`flt` `DIV` by one `FDIV2`, each followed by the `FHI` that yields the second result
+(§3.1, ops 83 to 85). `X2_JIT_NOPAIR` turns the pass off.
+
+**Which.** Two operations `A` and `B` of one kind, `B` later, in the same part of the trace
+(the pre-roll up to `LOOP`, or the body up to its `PHI`s; all of a trace without a loop),
+neither with a guard flag. `B` must not depend on `A`. What `B` is computed from must be
+available at the pair's place: each operand is a constant, comes before the place, or is
+computed by a *chain* of at most `MAX_CHAIN` (24) instructions that can move there, which are
+`ADD`/`SUB`/`MUL`/`DIV`/`NEG`/`ABS`/`MIN`/`MAX`/`FPMATH`/`MULERR` of type `flt` without a guard
+flag whose own operands are available in the same way. The partner of `A` is the nearest
+later operation for which this holds, at most `MAX_SPAN` (640) instructions from the place.
+
+**Where.** The first pair of a kind in a part stands where its `A` stood, `B`'s chain moved
+in front of it. A later pair moves up behind the pair before it when `A`'s chain can move
+there too (*gathering*), else it stands at its own `A`. Gathered, the divider operations of a
+straight-line stretch reach the divider together, before the instructions that wait for their
+results fill the processor's scheduler (n-body: five `sqrtpd` in a row, then five `divpd`).
+
+**What stays.** Only the chains and the two operations move, and only upwards; every other
+instruction keeps its order. `IrBuf::reorder` renumbers: the operands, the snapshot entries
+and range bounds follow the map, and each snapshot starts right behind the instructions that
+came before it, so every guard keeps its place among the guards, its snapshot, and what that
+snapshot restores. The values are the same bits (IEEE square root and division are correctly
+rounded in each lane). A moved instruction or `B` may now run before a guard that used to
+come first (`GE x 0.0` before `sqrt(x)`, `NE y 0.0` before `x / y`): it cannot trap
+(floating-point exceptions are masked), its only effect is its value, and nothing reads that
+value before the guard has passed; a failing guard exits as before and the interpreter raises
+`ValueError` or `ZeroDivisionError`.
+
+**The verifier** requires `FSQRT2` on two `flt`, `FDIV2` on two `CARG`s of `flt`, and `FHI`
+to directly follow the paired operation it names.
+
 ## 6. Helper calls (`ir::CallInfo`)
 
 ```rust
@@ -1812,7 +1852,8 @@ Stores, allocations, `CALLA`/`CALLS`/`CALLG` and structural instructions are alw
 | DCE (`opt::dce`, LuaJIT `lj_opt_dce.c`) | `dce(&mut buf) -> usize` | first points plain snapshot entries holding `BOX x` of an `int`/`flt`/`bool` `x` (no `PHI` flag on either) at `x` (exits box typed entries; a box kept only for snapshots dies); marks snapshot values and operands of kept instructions; keeps guards, stores, calls with effects, `LOOP`/`PHI`; unused instructions become `NOP`, chains are rebuilt; run when the recorder closes a loop, before loop optimisation |
 | loop optimisation (VmDunder) | `opt::loop_` | after DCE |
 | narrowing (`opt::narrow`, after LuaJIT's induction-variable narrowing) | `narrow(&mut buf) -> usize` | after loop optimisation: an `ADDOV`/`SUBOV x, k` with a `KINT k` becomes `ADD`/`SUB` (guard flag cleared, chains rebuilt) when an int compare guard on `x` proves the result in range at that point: `x < n` for `k = 1` (`x > n` for subtracting 1), or `<`/`<=`/`>`/`>=` against a constant `n` with room for `k`. The guard must come earlier in the same part of the trace, or in the pre-roll on loop-invariant `x` and `n`; for a loop-carried `x` (`PHI x, y`) in the body, guards on `x` in the pre-roll and on `y` in the body against the same loop-invariant `n`. Off in register mode |
-| sinking (`opt::sink`, LuaJIT `lj_opt_sink.c`) | `sink(&mut buf) -> usize` | after narrowing, before assembly, when `opt::sink::ENABLED` (§5.6) |
+| pairing (`opt::pair`) | `pair(&mut buf) -> usize` | after narrowing, before sinking (chain mode): two `FPMATH sqrt` or two `flt` `DIV` become one packed operation; rebuilds the buffer through `IrBuf::reorder` (§5.11) |
+| sinking (`opt::sink`, LuaJIT `lj_opt_sink.c`) | `sink(&mut buf) -> usize` | after pairing, before assembly, when `opt::sink::ENABLED` (§5.6) |
 | store deferral (`opt::defer`) | `defer_stores(&mut buf) -> usize` | after sinking, before assembly (§5.10) |
 
 ### 11.1 Alias rules and their proof obligations (`opt::mem`)

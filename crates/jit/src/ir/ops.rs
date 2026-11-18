@@ -186,6 +186,16 @@ macro_rules! for_each_irop {
             81 NEWFUNC [Alloc, Ref, No, M],
             /// The rounding error of the `flt` product `a * b`, exactly: `fma(a, b, -(a * b))`.
             82 MULERR [Pure, Ref, Ref, C],
+            /// The square roots of the `flt` values a and b in one packed operation: the
+            /// result is `sqrt(a)`; `sqrt(b)` is the result of the `FHI` right after it.
+            83 FSQRT2 [Pure, Ref, Ref],
+            /// The quotients of two pairs of `flt` values in one packed operation: op1
+            /// `CARG n1 n2` holds the dividends, op2 `CARG d1 d2` the divisors. The result is
+            /// `n1 / d1`; `n2 / d2` is the result of the `FHI` right after it.
+            84 FDIV2 [Pure, Ref, Ref],
+            /// The second result of the paired operation op1 (`FSQRT2`, `FDIV2`), which is
+            /// the instruction right before it.
+            85 FHI [Pure, Ref, No],
         }
     };
 }
@@ -586,7 +596,7 @@ mod tests {
             assert_eq!(IrOp::from_u8(index as u8), Some(*op));
             assert_eq!(IrOp::from_name(op.name()), Some(*op));
         }
-        assert_eq!(IrOp::COUNT, 83);
+        assert_eq!(IrOp::COUNT, 86);
         assert_eq!(IrOp::from_u8(IrOp::COUNT as u8), None);
     }
 

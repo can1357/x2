@@ -606,6 +606,101 @@ fn product_errors_match_the_interpreter() {
     }
 }
 
+/// The paired operations (`FSQRT2`, `FDIV2`) and their `FHI`: of two values, of one value
+/// twice, with constant and repeated dividends and divisors, the operands live after them.
+const PAIRED: &str = "k K004 flt KFLT 0x3ff8000000000000
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 12 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > flt SLOAD #0 #0x1
+0003 > flt SLOAD #1 #0x1
+0004 flt FSQRT2 0002 0003
+0005 flt FHI 0004
+0006 flt FSQRT2 0003 0003
+0007 flt FHI 0006
+0008 nil CARG 0002 K004
+0009 nil CARG 0003 0002
+0010 flt FDIV2 0008 0009
+0011 flt FHI 0010
+0012 nil CARG K004 K004
+0013 nil CARG 0004 0004
+0014 flt FDIV2 0012 0013
+0015 flt FHI 0014
+0016 flt ADD 0002 0003
+snap 1 ins 0017 pc 1 top 12 depth 0 flags 0 count 0 mcofs 0 [ 2:0004 3:0005 4:0006 5:0007 6:0010 7:0011 8:0014 9:0015 10:0016 ]
+0017 > nil NE 0002 0003
+snap 2 ins 0018 pc 2 top 12 depth 0 flags 0 count 0 mcofs 0 [ 2:0004 3:0005 4:0006 5:0007 6:0010 7:0011 8:0014 9:0015 10:0016 ]
+";
+
+#[test]
+fn paired_roots_and_quotients_match_the_interpreter() {
+    let mut machine = Machine::new();
+    let text = format!("{PRELUDE}{PAIRED}");
+    let values = [
+        0.0,
+        -0.0,
+        1.0,
+        2.25,
+        -3.0,
+        5e-324,
+        1e-310,
+        2.225_073_858_507_201_4e-308,
+        1e-160,
+        1e155,
+        f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    for x in values {
+        for y in values {
+            check(&mut machine, &text, &[flt(x), flt(y)]);
+        }
+    }
+}
+
+#[test]
+fn paired_operations_keep_their_operands_under_register_pressure() {
+    // Eighteen sums stay live across the pairs (every exit restores them), so each operand
+    // of a pair is reloaded or evicts another value; the dividends are two constants.
+    let mut text = format!(
+        "{PRELUDE}k K004 flt KFLT 0xc004000000000000
+k K006 flt KFLT 0x3ff0000000000000
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 30 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > flt SLOAD #0 #0x1
+0003 > flt SLOAD #1 #0x1
+"
+    );
+    let mut entries = String::new();
+    for k in 0..18 {
+        let r = 4 + k;
+        let _ = writeln!(text, "{r:04} flt ADD {:04} 0003", r - 1);
+        let _ = write!(entries, "{}:{r:04} ", 2 + k);
+    }
+    // 0022, 0023: the dividends and divisors; 0024 the pair, 0025 its high result; then a
+    // pair of roots of two of the sums.
+    text += "0022 nil CARG K004 K006
+0023 nil CARG 0004 0021
+0024 flt FDIV2 0022 0023
+0025 flt FHI 0024
+0026 flt FSQRT2 0012 0005
+0027 flt FHI 0026
+";
+    let _ = write!(entries, "20:0024 21:0025 22:0026 23:0027 ");
+    let _ = writeln!(
+        text,
+        "snap 1 ins 0028 pc 1 top 30 depth 0 flags 0 count 0 mcofs 0 [ {entries}]
+0028 > nil NE 0002 0003
+snap 2 ins 0029 pc 2 top 30 depth 0 flags 0 count 0 mcofs 0 [ {entries}]"
+    );
+    let mut machine = Machine::new();
+    for (x, y) in [(1.5, 0.25), (3.0, 3.0), (-8.0, 0.5), (0.0, 0.0), (1e300, -1e299), (2.0, f64::NAN)] {
+        check(&mut machine, &text, &[flt(x), flt(y)]);
+    }
+}
+
 /// One compare guard of `op` on two `ty` slots: exit 1 when it fails, 2 when it holds.
 fn compare_trace(op: &str, ty: &str) -> String {
     format!(

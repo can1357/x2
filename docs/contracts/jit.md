@@ -645,7 +645,8 @@ now; a loop that runs past 4056 passes during an import is traced.
   traces), `X2_JIT_NOFAST` (no fast exit blocks), `X2_JIT_NOELIDE` (no elided raises), `X2_JIT_NOINLINE` (the recorder inlines no
   calls), `X2_JIT_NOSINK` (no allocation sinking); the recorder reads the last two from
   `Options::knobs`. `X2_JIT_NOSUNKSIDE` starts no side trace from an exit with sunk objects.
-  `X2_JIT_NONEST` hands no short loop's first trip to the loop around it.
+  `X2_JIT_NONEST` hands no short loop's first trip to the loop around it. `X2_JIT_NOPAIR`
+  packs no square roots or divisions in pairs (jit-ir.md §5.12).
   `X2_JIT_NOSTITCH` arms no stitch points; `X2_JIT_NODIRECT` makes fast entries call the
   trampoline instead of the direct entry; `X2_JIT_SHORT_NANOS=N` sets the
   short-run limit; `X2_JIT_TRACEMAX=N` / `X2_JIT_SIDEMAX=N` refuse installs after the first `N`
@@ -1698,7 +1699,9 @@ reaches).
   decide; `EQ`/`NE` also test parity; `MIN`/`MAX` are `minsd`/`maxsd b, a`, which is Python's
   `b < a ? b : a` exactly; `floor`/`ceil`/`trunc` use SSE4.1 `roundsd` (without it a trace
   using them aborts); `MULERR` is the one VEX instruction, `vfmsub231sd` (FMA3: the recorder
-  asks `target::fused_multiply()` before it emits the op); `CONV flt→int` truncates, converts back and compares (unordered exits).
+  asks `target::fused_multiply()` before it emits the op); the paired operations (`FSQRT2`,
+  `FDIV2`, `FHI`: jit-ir.md §5.12) are the only packed ones, `sqrtpd`/`divpd` with
+  `unpcklpd`/`unpckhpd` (SSE2), their second operand packed in `xmm15`; `CONV flt→int` truncates, converts back and compares (unordered exits).
 - **Not yet**: loop-start alignment (needs a second assembly pass), the allocation ops
   (`NEWTUPLE`/`NEWLIST`/`NEWOBJ`) and sunk allocations, side traces (linking uses
   `patch_exit`).
