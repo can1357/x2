@@ -459,6 +459,7 @@ impl Backend for Arm64<'_> {
             }
             IrOp::FREF | IrOp::IREF | IrOp::AREF => address(cx, r, ins),
             IrOp::SLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => load(cx, r, ins),
+            IrOp::DPROBE => dict_probe(cx, r, ins),
             IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => store(cx, ins),
             IrOp::OBAR | IrOp::ABAR => barrier(cx, ins),
             IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => {
@@ -1710,6 +1711,97 @@ fn address(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         0,
     ))?;
     cx.be.imm(TMP, offset)
+}
+
+/// The dict's perturb sequence. Empty buckets and equal hashes of non-identical keys
+/// exit before the instruction; dummy buckets and hash mismatches continue the probe.
+fn dict_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let args = crate::ir::ops::DictProbeArgs::decode(cx.ir, ins.ref2())
+        .ok_or(AsmError::BadIr("bad DPROBE arguments"))?;
+    let layout = args.layout;
+    let dst = cx.dest(r, GPRS)?;
+    let allow = GPRS.without(dst);
+    let entries = cx.alloc1(ins.ref1(), allow)?;
+    let allow = allow.without(entries);
+    let indices = cx.alloc1(args.indices, allow)?;
+    let allow = allow.without(indices);
+    let key = cx.alloc1(args.key, allow)?;
+    let allow = allow.without(key);
+    let hash = cx.alloc1(args.hash, allow)?;
+    let allow = allow.without(hash);
+    let mask = cx.alloc1(args.mask, allow)?;
+    let allow = allow.without(mask);
+    let slot = cx.scratch(allow)?;
+    let allow = allow.without(slot);
+    let perturb = cx.scratch(allow)?;
+    let (dst, key, hash, mask) = (gpr(dst), gpr(key), gpr(hash), gpr(mask));
+    let (slot, perturb, indices, entries) = (gpr(slot), gpr(perturb), gpr(indices), gpr(entries));
+
+    let exit = cx.be.stub_addr(cx.snapno);
+    if layout.bucket {
+        cx.be.emit(enc::mov(Width::X, dst, slot))?;
+    }
+    let found = cx.be.e.addr();
+
+    // Advance: perturb >>= 5; slot = (slot * 5 + perturb + 1) & mask.
+    cx.be.emit(enc::b(0))?;
+    let back = cx.be.e.pos();
+    cx.be.emit(enc::logical_reg(Logic::And, Width::X, slot, slot, mask, Shift::Lsl, 0))?;
+    cx.be.emit(enc::add_imm_any(AddSub::Add, Width::X, slot, slot, 1))?;
+    cx.be.emit(enc::add_shifted(
+        AddSub::Add, Width::X, slot, slot, perturb, Shift::Lsl, 0,
+    ))?;
+    cx.be.emit(enc::add_shifted(
+        AddSub::Add, Width::X, slot, slot, slot, Shift::Lsl, 2,
+    ))?;
+    cx.be.emit(enc::shift_imm(Shift::Lsr, Width::X, perturb, perturb, 5))?;
+    let advance = cx.be.e.addr();
+
+    cx.be.e.b_cond(Cond::Eq, exit).map_err(asm_error)?;
+    cx.be.emit(enc::cmp(Width::X, TMP, hash, Shift::Lsl, 0))?;
+    if layout.general {
+        cx.be.emit(enc::ldst(IntMem::LdrX, TMP, Addr::Scaled(TMP2, 0)))?;
+    } else {
+        let off = i64::from(Field::StrHash.offset());
+        cx.be.emit(enc::ldst(IntMem::LdrX, TMP, Addr::Scaled(TMP, off)))?;
+        cx.be.emit(enc::logical_imm(Logic::And, Width::X, TMP, TMP, PAYLOAD_MASK))?;
+    }
+    cx.be.e.b_cond(Cond::Eq, found).map_err(asm_error)?;
+    cx.be.emit(enc::cmp(Width::X, TMP, key, Shift::Lsl, 0))?;
+    let key_offset = if layout.general { 8 } else { 0 };
+    cx.be.emit(enc::ldst(IntMem::LdrX, TMP, Addr::Scaled(TMP2, key_offset)))?;
+    if layout.general {
+        // General entry = (index * 3) Value words.
+        cx.be.emit(enc::add_shifted(
+            AddSub::Add, Width::X, TMP2, entries, TMP2, Shift::Lsl, 3,
+        ))?;
+        cx.be.emit(enc::add_shifted(
+            AddSub::Add, Width::X, TMP2, dst, dst, Shift::Lsl, 1,
+        ))?;
+    } else {
+        cx.be.emit(enc::add_shifted(
+            AddSub::Add, Width::X, TMP2, entries, dst, Shift::Lsl, 4,
+        ))?;
+    }
+
+    cx.be.e.b_cond(Cond::Eq, advance).map_err(asm_error)?;
+    cx.be.e.b_cond(Cond::Hi, exit).map_err(asm_error)?;
+    if layout.width_log == 0 {
+        cx.be.emit(enc::cmp_imm(Width::W, dst, layout.dummy(), false))?;
+    } else {
+        cx.be.emit(enc::cmp(Width::W, dst, TMP, Shift::Lsl, 0))?;
+        cx.be.imm(TMP, u64::from(layout.dummy()))?;
+    }
+    cx.be.emit(enc::ldst(
+        load_op(layout.width()),
+        dst,
+        Addr::Index(indices, slot, enc::IndexExt::Lsl, layout.width_log != 0),
+    ))?;
+    let offset = cx.be.e.addr().wrapping_sub(cx.be.e.addr_of(back)) as i64;
+    cx.be.patch(back, enc::b(offset).map_err(asm_error)?);
+
+    cx.be.emit(enc::mov(Width::X, perturb, hash))?;
+    cx.be.emit(enc::logical_reg(Logic::And, Width::X, slot, hash, mask, Shift::Lsl, 0))
 }
 
 /// The integer load of `width` bytes.

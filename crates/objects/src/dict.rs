@@ -1388,15 +1388,43 @@ fn first_entry(dict: Gc<Dict>, key: Value) -> Option<usize> {
         .then_some(index)
 }
 
-/// The mode, bucket count and current value for a compiled first-probe access. Its key
-/// guard compares boxed bits (not Python equality), and its int hash is the immediate
-/// payload (`-1` would need remapping). No pointer into the table escapes.
+/// Returns the mode, slot count and value when the compiled probe can find `key` by identity.
+///
+/// Only immediate ints (except `-1`) and exact strings with a cached hash are supported.
+/// Dummies and different hashes cannot match; equal hashes on non-identical keys require
+/// Python equality, so the trace does not specialise in that case.
 pub fn identity_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, Value)> {
     if !(key.is_int() && key.as_int() != -1 || key.is_str()) {
         return None;
     }
-    let entry = dict.entry_unhashed(first_entry(dict, key)?);
-    (entry.key == key).then_some((dict.mode.get(), dict.slots.get(), entry.value))
+    let hash = first_probe_hash(key)?;
+    let slots = dict.slots.get();
+    if slots == 0 {
+        return None;
+    }
+
+    let mut probe = Probe::new(hash, slots);
+    loop {
+        let index = dict.bucket(probe.slot);
+        if index == EMPTY {
+            return None;
+        }
+        if index != DUMMY {
+            let entry = dict.entry_unhashed(index);
+            if entry.key == key {
+                return Some((dict.mode.get(), slots, entry.value));
+            }
+            let candidate_hash = if dict.general() {
+                entry.hash
+            } else {
+                string::cached_hash(Gc::<Str>::exact(entry.key)?)?
+            };
+            if candidate_hash == hash {
+                return None;
+            }
+        }
+        probe.advance();
+    }
 }
 
 /// `dict[key] = value` for a key already present in the first slot of its probe sequence

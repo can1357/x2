@@ -392,6 +392,7 @@ impl Backend for X64<'_> {
             }
             IrOp::FREF | IrOp::IREF | IrOp::AREF => address(cx, r, ins),
             IrOp::SLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => load(cx, r, ins),
+            IrOp::DPROBE => dict_probe(cx, r, ins),
             IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => store(cx, ins),
             IrOp::OBAR | IrOp::ABAR => barrier(cx, ins),
             IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => cx.asm_call(r, |cx| {
@@ -1954,6 +1955,86 @@ const fn load_raw(cx: &mut Cx<'_, '_>, dst: Gpr, mem: Mem, width: u32, t: IrType
         (4, _) => cx.be.e.mov_rm(Width::W32, dst, mem),
         _ => cx.be.e.mov_rm(Width::W64, dst, mem),
     }
+}
+
+/// The dict's perturb sequence. Empty buckets and equal hashes of non-identical keys
+/// exit before the instruction; dummy buckets and hash mismatches continue the probe.
+fn dict_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let args = crate::ir::ops::DictProbeArgs::decode(cx.ir, ins.ref2())
+        .ok_or(AsmError::BadIr("bad DPROBE arguments"))?;
+    let layout = args.layout;
+    let dst = cx.dest(r, GPRS)?;
+    let allow = GPRS.without(dst);
+    let entries = cx.alloc1(ins.ref1(), allow)?;
+    let allow = allow.without(entries);
+    let indices = cx.alloc1(args.indices, allow)?;
+    let allow = allow.without(indices);
+    let key = cx.alloc1(args.key, allow)?;
+    let allow = allow.without(key);
+    let hash = cx.alloc1(args.hash, allow)?;
+    let allow = allow.without(hash);
+    let mask = cx.alloc1(args.mask, allow)?;
+    let allow = allow.without(mask);
+    let slot = cx.scratch(allow)?;
+    let allow = allow.without(slot);
+    let perturb = cx.scratch(allow)?;
+    let (dst, key, hash, mask) = (gpr(dst), gpr(key), gpr(hash), gpr(mask));
+    let (slot, perturb, indices, entries) = (gpr(slot), gpr(perturb), gpr(indices), gpr(entries));
+    let indexed = |base, index, scale, disp| {
+        Mem::indexed(base, index, scale, disp).ok_or(AsmError::BadIr("rsp as an index"))
+    };
+    let width_scale = match layout.width_log {
+        0 => Scale::S1,
+        1 => Scale::S2,
+        _ => Scale::S4,
+    };
+    let exit = cx.be.stub_addr(cx.snapno);
+    let e = &mut cx.be.e;
+    if layout.bucket {
+        e.mov_rr(Width::W64, dst, slot);
+    }
+    let found = e.addr();
+
+    // Advance: perturb >>= 5; slot = (slot * 5 + perturb + 1) & mask.
+    let back = e.jmp32_fixup();
+    e.alu_rr(Alu::And, Width::W64, slot, mask);
+    e.lea(Width::W64, slot, indexed(slot, perturb, Scale::S1, 1)?);
+    e.lea(Width::W64, slot, indexed(slot, slot, Scale::S4, 0)?);
+    e.shift_ri(Shift::Shr, Width::W64, perturb, 5);
+    let advance = e.addr();
+
+    let first = indexed(entries, TMP, Scale::S8, 0)?;
+    e.jcc32(Cond::E, exit).map_err(asm_error)?;
+    if layout.general {
+        e.alu_rm(Alu::Cmp, Width::W64, hash, first);
+        e.jcc32(Cond::E, found).map_err(asm_error)?;
+        e.alu_rm(Alu::Cmp, Width::W64, key, indexed(entries, TMP, Scale::S8, 8)?);
+        e.lea(Width::W64, TMP, indexed(dst, dst, Scale::S2, 0)?);
+    } else {
+        e.alu_rm(Alu::Cmp, Width::W64, hash, Mem::base(TMP, Field::StrHash.offset() as i32));
+        e.shift_ri(Shift::Shr, Width::W64, TMP, 17);
+        e.shift_ri(Shift::Shl, Width::W64, TMP, 17);
+        e.jcc32(Cond::E, found).map_err(asm_error)?;
+        e.alu_rr(Alu::Cmp, Width::W64, TMP, key);
+        e.mov_rm(Width::W64, TMP, first);
+        e.lea(Width::W64, TMP, indexed(dst, dst, Scale::S1, 0)?);
+    }
+
+    e.jcc32(Cond::E, advance).map_err(asm_error)?;
+    e.jcc32(Cond::A, exit).map_err(asm_error)?;
+    e.alu_ri(Alu::Cmp, Width::W32, dst, layout.dummy() as i32);
+    let bucket = indexed(indices, slot, width_scale, 0)?;
+    match layout.width_log {
+        0 => e.movzx_rm(Width::W32, dst, Ext::Byte, bucket),
+        1 => e.movzx_rm(Width::W32, dst, Ext::Word, bucket),
+        _ => e.mov_rm(Width::W32, dst, bucket),
+    }
+    e.fix(back, e.addr()).map_err(asm_error)?;
+
+    e.mov_rr(Width::W64, perturb, hash);
+    e.alu_rr(Alu::And, Width::W64, slot, mask);
+    e.mov_rr(Width::W64, slot, hash);
+    Ok(())
 }
 
 /// `SLOAD`, `FLOAD`, `ALOAD`, `ILOAD`, `XLOAD`: a `Value` word typed and checked like

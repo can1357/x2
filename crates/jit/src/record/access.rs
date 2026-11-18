@@ -26,7 +26,7 @@ use super::{
     generic,
 };
 use crate::helpers::{self, ir_ok};
-use crate::ir::ops::{XLOAD_READONLY, XLOAD_VALUE, conv_mode};
+use crate::ir::ops::{DictProbeLayout, XLOAD_READONLY, XLOAD_VALUE, conv_mode};
 use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType, Operand};
 
 /// `AttrCache::index` of a plan without a `NoDict` shadow check.
@@ -1520,14 +1520,8 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
-/// The traced value address, physical entry index and recorded value of `key` in the table
-/// `dict` (guarded ref `receiver`, key from `slot` or constant when absent), when
-/// the first slot of its probe sequence holds it at recording and the key is an immediate
-/// int or an exact str with a cached hash (jit-ir.md §3.6): the key's hash (`NE -1`), the
-/// dict's mode (entry width, not watched), its index width (`dict.slots` bounds), the bucket
-/// (`XLOAD`, `ULT` the `DUMMY` sentinel: an empty or deleted bucket exits) and the stored
-/// key's identity guarded. For a store (`store`) the dict must not be watched (the mode
-/// guard keeps it so). `Ok(None)` otherwise (the caller takes the helpers).
+/// The traced value address, physical entry index and recorded value of a dict key,
+/// from the first matching bucket in its probe sequence. Stores cannot bypass watchers.
 pub(super) fn first_probe(
     rec: &mut Recorder,
     dict: Gc<Dict>,
@@ -1536,24 +1530,53 @@ pub(super) fn first_probe(
     slot: Option<usize>,
     store: bool,
 ) -> RecResult<Option<(IrRef, IrRef, Value)>> {
+    let forbidden = if store { dict::MODE_WATCHED } else { 0 };
+    let Some(DictHit {
+        index,
+        entries,
+        layout,
+        value,
+        ..
+    }) = dict_probe(rec, dict, receiver, key, slot, forbidden, false)?
+    else {
+        return Ok(None);
+    };
+    let first = dict_entry_word(rec, index, layout)?;
+    let last = ki64(rec, 1 + i64::from(layout.general))?;
+    let value_index = rec.emit(IrOp::ADD, IrType::I64, first.0, last.0)?;
+    Ok(Some((aref(rec, entries, value_index)?, index, value)))
+}
+
+struct DictHit {
+    index: IrRef,
+    entries: IrRef,
+    indices: IrRef,
+    layout: DictProbeLayout,
+    value: Value,
+}
+
+/// Guard the recorded table layout (including watcher bits) and find an exact int or
+/// string by identity anywhere in its probe sequence. A miss or ambiguous equality
+/// exits before the bytecode runs. `bucket` asks for the bucket number for deletion.
+fn dict_probe(
+    rec: &mut Recorder,
+    dict: Gc<Dict>,
+    receiver: IrRef,
+    key: Value,
+    slot: Option<usize>,
+    forbidden: u8,
+    bucket: bool,
+) -> RecResult<Option<DictHit>> {
     let Some((mode, slots, previous)) = dict::identity_probe_layout(dict, key) else {
         return Ok(None);
     };
-    if store && mode & dict::MODE_WATCHED != 0 {
+    if mode & forbidden != 0 {
         return Ok(None);
     }
-    let (width, width_code, lower, limit) = match slots {
-        1..=256 => (1_i64, 0_u16, 0_i64, 256_i64),
-        257..=65_536 => (2, 1, 256, 65_536),
-        65_537..=4_294_967_296 => (4, 2, 65_536, 4_294_967_296),
-        _ => return Ok(None),
+    let Some(layout) = DictProbeLayout::for_table(slots, mode & dict::MODE_GENERAL != 0, bucket)
+    else {
+        return Ok(None);
     };
-    let (bucket_type, maximum) = match width {
-        1 => (IrType::U8, u32::from(u8::MAX)),
-        2 => (IrType::U16, u32::from(u16::MAX)),
-        _ => (IrType::U32, u32::MAX),
-    };
-    let words: i64 = if mode & dict::MODE_GENERAL != 0 { 3 } else { 2 };
     let key_ref = if let Some(slot) = slot {
         rec.get(slot)?
     } else {
@@ -1570,65 +1593,54 @@ pub(super) fn first_probe(
     } else {
         rec.emit(IrOp::FLOAD, IrType::I64, key_ref.0, Field::StrHash as u16)?
     };
+    // An uncached string or int(-1), whose hash must be remapped, takes the slow path.
     rec.guard(IrOp::NE, hash, minus_one)?;
     let loaded_mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
     let expected_mode = ir_ok(rec.ir().k32(IrType::U8, u32::from(mode)))?;
     rec.guard(IrOp::EQ, loaded_mode, expected_mode)?;
-    let loaded_slots = rec.emit(
-        IrOp::FLOAD,
-        IrType::I64,
-        receiver.0,
-        Field::DictSlots as u16,
-    )?;
-    let bound = ki64(rec, limit)?;
-    rec.guard(IrOp::ULE, loaded_slots, bound)?;
-    // The same trace may see a smaller dict (or this dict after clear()). Reading its
-    // one-byte index buffer using two-byte indices would overrun it.
+    let slots = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::DictSlots as u16)?;
+    let (lower, upper) = layout.slot_bounds();
+    let upper = ki64(rec, upper)?;
+    rec.guard(IrOp::ULE, slots, upper)?;
+    // Smaller tables (including clear()) may have narrower indices or no buffer at all.
     let lower = ki64(rec, lower)?;
-    rec.guard(IrOp::UGT, loaded_slots, lower)?;
+    rec.guard(IrOp::UGT, slots, lower)?;
     let one = ki64(rec, 1)?;
-    let mask = rec.emit(IrOp::SUB, IrType::I64, loaded_slots.0, one.0)?;
-    let slot = rec.emit(IrOp::BAND, IrType::I64, hash.0, mask.0)?;
-    let indices = rec.emit(
-        IrOp::FLOAD,
-        IrType::PTR,
-        receiver.0,
-        Field::DictIndices as u16,
-    )?;
-    let scale = ki64(rec, width)?;
-    let offset = rec.emit(IrOp::MUL, IrType::I64, slot.0, scale.0)?;
-    let address = rec.emit(IrOp::ADD, IrType::PTR, indices.0, offset.0)?;
-    let bucket = rec.emit(
-        IrOp::XLOAD,
-        bucket_type,
-        address.0,
-        width_code | XLOAD_READONLY,
-    )?;
-    let dummy = ir_ok(rec.ir().k32(bucket_type, maximum - 1))?;
-    rec.guard(IrOp::ULT, bucket, dummy)?;
-    let entry = rec.emit(
-        IrOp::CONV,
-        IrType::I64,
-        bucket.0,
-        conv_mode(bucket_type, IrType::I64),
-    )?;
-    let entries = rec.emit(
-        IrOp::FLOAD,
-        IrType::PTR,
-        receiver.0,
-        Field::DictEntries as u16,
-    )?;
-    let stride = ki64(rec, words)?;
-    let first = rec.emit(IrOp::MUL, IrType::I64, entry.0, stride.0)?;
-    let key_offset = ki64(rec, words - 2)?;
-    let key_index = rec.emit(IrOp::ADD, IrType::I64, first.0, key_offset.0)?;
-    let key_at = aref(rec, entries, key_index)?;
-    let stored = rec.emit(IrOp::ALOAD, IrType::VAL, key_at.0, 0)?;
-    let boxed_key = rec.boxed(key_ref)?;
-    rec.guard(IrOp::EQ, stored, boxed_key)?;
-    let value_offset = ki64(rec, words - 1)?;
-    let value_index = rec.emit(IrOp::ADD, IrType::I64, first.0, value_offset.0)?;
-    Ok(Some((aref(rec, entries, value_index)?, entry, previous)))
+    let mask = rec.emit(IrOp::SUB, IrType::I64, slots.0, one.0)?;
+    let boxed = rec.boxed(key_ref)?;
+    let flags = ir_ok(rec.ir().k32(IrType::U32, layout.bits()))?;
+    let entries = rec.emit(IrOp::FLOAD, IrType::PTR, receiver.0, Field::DictEntries as u16)?;
+    let indices = rec.emit(IrOp::FLOAD, IrType::PTR, receiver.0, Field::DictIndices as u16)?;
+    let args = rec.emit(IrOp::CARG, IrType::NIL, indices.0, boxed.0)?;
+    let args = rec.emit(IrOp::CARG, IrType::NIL, args.0, hash.0)?;
+    let args = rec.emit(IrOp::CARG, IrType::NIL, args.0, mask.0)?;
+    let args = rec.emit(IrOp::CARG, IrType::NIL, args.0, flags.0)?;
+    let index = rec.emit(IrOp::DPROBE, IrType::I64.guarded(), entries.0, args.0)?;
+    Ok(Some(DictHit {
+        index,
+        entries,
+        indices,
+        layout,
+        value: previous,
+    }))
+}
+
+fn dict_entry_word(rec: &mut Recorder, entry: IrRef, layout: DictProbeLayout) -> RecResult<IrRef> {
+    let stride = ki64(rec, 2 + i64::from(layout.general))?;
+    rec.emit(IrOp::MUL, IrType::I64, entry.0, stride.0)
+}
+
+fn store_dict_field(rec: &mut Recorder, receiver: IrRef, field: Field, value: IrRef) -> RecResult<()> {
+    let address = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, field as u16)?;
+    rec.emit(IrOp::FSTORE, IrType::NIL, address.0, value.0)?;
+    Ok(())
+}
+
+fn adjust_dict_field(rec: &mut Recorder, receiver: IrRef, field: Field, delta: i64) -> RecResult<()> {
+    let count = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, field as u16)?;
+    let delta = ki64(rec, delta)?;
+    let count = rec.emit(IrOp::ADD, IrType::I64, count.0, delta.0)?;
+    store_dict_field(rec, receiver, field, count)
 }
 
 /// Emits the write barrier for one physical entry. The checked boxed form is needed only
@@ -1976,17 +1988,63 @@ pub(super) fn dict_store(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     rec.guard(IrOp::NE, result, missing)
 }
 
-/// `DEL_ITEM A, B`: `del` of a key an exact dict holds, located without Python (the
-/// `dict_del` helper); anything else (a miss raises) through `CALLG`.
+/// `DEL_ITEM A, B`: `del` of a key an exact dict holds. Watchers and unsupported
+/// comparisons go through the helper or interpreter; a miss raises there too.
 pub(super) fn del_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let (target, key) = (rec.value(insn.a), rec.value(insn.b));
     let rt = runtime(rec);
-    let present = Gc::<Dict>::exact(target)
-        .is_some_and(|mapping| matches!(dict::lookup_fast(rt, mapping, key), Some(Some(_))));
-    if !present {
+    let Some(dict) = Gc::<Dict>::exact(target)
+        .filter(|&mapping| matches!(dict::lookup_fast(rt, mapping, key), Some(Some(_))))
+    else {
         return generic::callg(rec, insn);
-    }
+    };
     let receiver = rec.get(insn.a)?;
+    if let Some(DictHit {
+        index: bucket,
+        entries,
+        indices,
+        layout,
+        ..
+    }) = dict_probe(
+        rec,
+        dict,
+        receiver,
+        key,
+        Some(insn.b),
+        dict::MODE_WATCHED | dict::MODE_JIT,
+        true,
+    )? {
+        let width = ki64(rec, i64::from(layout.width()))?;
+        let offset = rec.emit(IrOp::MUL, IrType::I64, bucket.0, width.0)?;
+        let bucket_at = rec.emit(IrOp::ADD, IrType::PTR, indices.0, offset.0)?;
+        let ty = layout.bucket_type();
+        let entry = rec.emit(IrOp::XLOAD, ty, bucket_at.0, u16::from(layout.width_log))?;
+        let entry = rec.emit(IrOp::CONV, IrType::I64, entry.0, conv_mode(ty, IrType::I64))?;
+        let first = dict_entry_word(rec, entry, layout)?;
+
+        // As in remove_at: publish a hole and a dummy without restoring append credits
+        // or moving the other entries. All guards precede the first store.
+        let mut key_index = first;
+        let one = ki64(rec, 1)?;
+        if layout.general {
+            let hash = aref(rec, entries, first)?;
+            let zero = ki64(rec, 0)?;
+            rec.emit(IrOp::XSTORE, IrType::NIL, hash.0, zero.0)?;
+            key_index = rec.emit(IrOp::ADD, IrType::I64, first.0, one.0)?;
+        }
+        let key_at = aref(rec, entries, key_index)?;
+        let value_index = rec.emit(IrOp::ADD, IrType::I64, key_index.0, one.0)?;
+        let value_at = aref(rec, entries, value_index)?;
+        let hole = kval(rec, Value::MISSING)?;
+        rec.emit(IrOp::ASTORE, IrType::NIL, key_at.0, hole.0)?;
+        rec.emit(IrOp::ASTORE, IrType::NIL, value_at.0, hole.0)?;
+        let dummy = ir_ok(rec.ir().k32(ty, layout.dummy()))?;
+        rec.emit(IrOp::XSTORE, IrType::NIL, bucket_at.0, dummy.0)?;
+        adjust_dict_field(rec, receiver, Field::DictUsed, -1)?;
+        let unversioned = k32(rec, 0)?;
+        store_dict_field(rec, receiver, Field::DictKeysVersion, unversioned)?;
+        return adjust_dict_field(rec, receiver, Field::DictMutations, 1);
+    }
     let key = value_ref(rec, insn.b)?;
     let result = helpers::call(rec, helpers::DICT_DEL, &[receiver, key])?;
     let missing = kval(rec, Value::MISSING)?;

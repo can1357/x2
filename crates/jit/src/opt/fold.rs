@@ -572,7 +572,7 @@ fn cse_floor(buf: &IrBuf, ins: IrIns) -> Option<u16> {
         IrOp::SLOAD => last_of(buf, &[IrOp::CALLG, IrOp::CALLS]),
         IrOp::FLOAD if readonly_field() => last_of(buf, &CALL_POINTS),
         IrOp::XLOAD if ins.op2 & XLOAD_READONLY != 0 => last_of(buf, &CALL_POINTS),
-        IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD | IrOp::CALLL => {
+        IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD | IrOp::DPROBE | IrOp::CALLL => {
             last_of(buf, &CLOBBERS)
         }
         IrOp::OBAR => last_of(buf, &GC_STEPS),

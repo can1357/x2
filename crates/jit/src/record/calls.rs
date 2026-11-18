@@ -1149,7 +1149,7 @@ fn is_dict_get(rt: &Rt, callee: Value, receiver: Value) -> bool {
 }
 
 /// `CALL_METHOD A, B, C` of `dict.get(key[, default])` on an exact dict, when the key is
-/// decided without Python. An identity hit uses the same first probe as subscription and
+/// decided without Python. An identity hit uses the same probe loop as subscription and
 /// update. Other hits and misses use `dict_lookup`; a callback runs through `CALLG`.
 fn dict_get(rec: &mut Recorder, insn: &Insn, callee_slot: usize) -> RecResult<()> {
     let rt = runtime(rec);

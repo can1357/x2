@@ -175,6 +175,9 @@ macro_rules! for_each_irop {
             /// Indexed write barrier on an exact list or dict. Op2 is the physical entry
             /// index, or `CARG(index, val)` when the stored boxed word needs a heap-tag test.
             79 ABAR [Store, Ref, Ref],
+            /// Guarded identity probe of dict entries op1; op2 chains indices, boxed key,
+            /// hash, mask and layout. Yields the entry index (or bucket for deletion) as `i64`.
+            80 DPROBE [Load, Ref, Ref, M],
         }
     };
 }
@@ -386,6 +389,115 @@ impl IrOp {
     }
 }
 
+/// Compile-time table layout of a `DPROBE`.
+#[derive(Clone, Copy)]
+pub(crate) struct DictProbeLayout {
+    /// Log2 of the number of bytes in an index-table slot.
+    pub width_log: u8,
+    /// Whether entries hold an explicit hash word before the key and value.
+    pub general: bool,
+    /// Whether the probe returns the bucket instead of the physical entry index.
+    pub bucket: bool,
+}
+
+impl DictProbeLayout {
+    pub const fn for_table(slots: usize, general: bool, bucket: bool) -> Option<Self> {
+        let width_log = match slots {
+            1..=256 => 0,
+            257..=65_536 => 1,
+            65_537..=4_294_967_296 => 2,
+            _ => return None,
+        };
+        Some(Self {
+            width_log,
+            general,
+            bucket,
+        })
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.width_log as u32 | ((self.general as u32) << 2) | ((self.bucket as u32) << 3)
+    }
+
+    pub const fn width(self) -> u32 {
+        1 << self.width_log
+    }
+
+    pub const fn dummy(self) -> u32 {
+        (u32::MAX >> (32 - 8 * self.width())) - 1
+    }
+
+    pub const fn bucket_type(self) -> crate::ir::IrType {
+        use crate::ir::IrType;
+        match self.width_log {
+            0 => IrType::U8,
+            1 => IrType::U16,
+            _ => IrType::U32,
+        }
+    }
+
+    pub const fn slot_bounds(self) -> (i64, i64) {
+        let upper = 1_i64 << (8 * self.width());
+        let lower = if self.width_log == 0 {
+            0
+        } else {
+            // The preceding encoding has half as many bits.
+            1_i64 << (4 * self.width())
+        };
+        (lower, upper)
+    }
+}
+
+/// The operands encoded by `DPROBE`'s `CARG` chain.
+pub(crate) struct DictProbeArgs {
+    pub indices: crate::ir::IrRef,
+    pub key: crate::ir::IrRef,
+    pub hash: crate::ir::IrRef,
+    pub mask: crate::ir::IrRef,
+    pub layout: DictProbeLayout,
+}
+
+impl DictProbeArgs {
+    pub fn decode(buf: &crate::ir::IrBuf, tail: crate::ir::IrRef) -> Option<Self> {
+        use crate::ir::IrType;
+
+        let tail = buf.ins(tail);
+        let mask = buf.ins(tail.ref1());
+        let hash = buf.ins(mask.ref1());
+        let key = buf.ins(hash.ref1());
+        let flags = tail.ref2();
+        if tail.op() != IrOp::CARG
+            || mask.op() != IrOp::CARG
+            || hash.op() != IrOp::CARG
+            || key.op() != IrOp::CARG
+            || buf.ty(key.ref1()).base() != IrType::PTR
+            || buf.ty(key.ref2()).base() != IrType::VAL
+            || buf.ty(hash.ref2()).base() != IrType::I64
+            || buf.ty(mask.ref2()).base() != IrType::I64
+            || buf.op(flags) != IrOp::K32
+            || buf.ty(flags) != IrType::U32
+        {
+            return None;
+        }
+        let bits = buf.const_raw(flags)?;
+        if bits > 15 || bits & 3 == 3 {
+            return None;
+        }
+        let layout = DictProbeLayout {
+            width_log: (bits & 3) as u8,
+            general: bits & 4 != 0,
+            bucket: bits & 8 != 0,
+        };
+        Some(Self {
+            indices: key.ref1(),
+            key: key.ref2(),
+            hash: hash.ref2(),
+            mask: mask.ref2(),
+            layout,
+        })
+    }
+}
+
 /// `SLOAD` flag: tag check and unbox (with the guard bit).
 pub const SLOAD_TYPECHECK: u16 = 0x01;
 /// `SLOAD` flag: the trace never writes the slot.
@@ -464,7 +576,7 @@ mod tests {
             assert_eq!(IrOp::from_u8(index as u8), Some(*op));
             assert_eq!(IrOp::from_name(op.name()), Some(*op));
         }
-        assert_eq!(IrOp::COUNT, 80);
+        assert_eq!(IrOp::COUNT, 81);
         assert_eq!(IrOp::from_u8(IrOp::COUNT as u8), None);
     }
 

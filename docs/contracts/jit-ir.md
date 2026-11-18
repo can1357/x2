@@ -250,6 +250,7 @@ set), **M** guard bit mandatory.
 | 75 | `CALLG` | ref | — | S | nil | run one interpreter instruction (op1 `K32` word offset of its pc, depth 0); writes back the current snapshot first (§5.5) |
 | 76 | `NEWITER` | ref | lit | A M | obj | guard: new exact iterator over list/tuple op1 at index 0 (op2: 0 list, 1 tuple; sinkable, §5.6; unsunk: the `new_iter` helper + `NE MISSING`, §6.2) |
 | 79 | `ABAR` | ref | ref | S | nil | indexed write barrier on exact list/dict op1; op2 is an `i64` physical entry index, or `CARG(index, boxed_value)` to skip immediates |
+| 80 | `DPROBE` | ref | ref | L M | i64 | identity probe of dict entries op1; op2 chains indices, boxed key, hash, mask and layout; returns an entry index or bucket (§3.6) |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads
@@ -357,44 +358,32 @@ Three interpreter fast paths written as IR instead of helper calls, so FOLD/CSE 
 `opt::mem` see through them. They need no new opcode. Their alias classes and lifetimes are
 `opt::mem`'s (§11).
 
-**Dict probe, first slot only** (mirrors `objects::dict::probe_first`/`store_first`). Keys are
-an immediate `int` or an exact `str`. The probe is recorded only when the first probe slot held
-the key at record time, otherwise use the helpers.
+**Dict identity probe.** A recorded identity hit for an immediate `int` or exact `str` can
+specialise to the dict's mode and index width, regardless of its position in the probe sequence.
+The recorder guards the mode and both bounds of the current slot count for that index width:
+`(0, 256]`, `(256, 65536]`, or `(65536, 2**32]`. This also rules out a cleared dict without
+a buffer. It guards `hash != -1`: an int key of `-1` requires remapping and a string key
+with hash `-1` has not been hashed yet.
 
-```
-h    = int key: CONV int.i64 k; NE h KI64 -1   (exit: hash(-1) is -2)
-       str key: FLOAD k str.hash (i64); NE h KI64 -1   (exit: hash not cached yet)
-m    = FLOAD d dict.mode (u8); EQ m K32 mode@record      (fixes entry width, not watched)
-s    = FLOAD d dict.slots (i64); ULE s KI64 W_MAX; NE s KI64 0
-                                                     (W_MAX = 256, 65536 or 2**32 picks the
-                                                      index width 1, 2 or 4 seen at record time)
-i    = BAND h (SUB s KI64 1)
-ix   = FLOAD d dict.indices
-b    = XLOAD (ADD ix (MUL i KI64 width)) width|XLOAD_READONLY     (u8/u16/u32)
-       ULT b K(max - 1)                              (exit: EMPTY/DUMMY, absent or deleted)
-e    = FLOAD d dict.entries
-o    = MUL (CONV b) KI64 words                       (words = 2, or 3 in general mode)
-key  = ALOAD (AREF e (ADD o KI64 words-2)) val; EQ key k_boxed   (identity, as first_probe_match;
-                                                      a bool key exits)
-val  = ALOAD (AREF e (ADD o KI64 words-1)) val
-```
+`DPROBE` starts at `hash & (slots - 1)`. It skips `DUMMY` indexes and checks the stored
+key's identity before loading the candidate's hash (from the entry in general mode,
+from the key in string-only mode). On `EMPTY` or a hash match without identity it exits
+before the bytecode, so the interpreter handles absence or checks equality. Otherwise it
+advances `perturb >>= 5; bucket = (bucket * 5 + perturb + 1) & (slots - 1)`, with
+unsigned `perturb` starting at the hash. Identical probes may CSE only across code that
+cannot change the table.
 
-- **Store of an existing key** (`store_first`): the same guards, then
-  `ASTORE (AREF e (ADD o KI64 words-1)) v`, then `FSTORE dict.mutations (ADD m' KI64 1)`
-  on a changed value, then `ABAR d (CONV b)` for a heap edge. This is the physical entry
-  index, not the hash bucket `i` or the word offset `o`.
-- **Lazy-import values:** a `val`-typed `v` that may be a lazy-import object must go through
-  `dict_set`, since `set_entry_value` then zeroes `keys_version`. Values of a known type are
-  never lazy imports.
-- **Insertion, deletion and resize** stay helpers (`CALLS`).
-- **Why it stays sound:**
-  - Every field above is mutable, killed by `CALLS`/`CALLG` and aliasing `FSTORE`s.
-  - The bucket `XLOAD` is `XLOAD_READONLY`: the trace never writes index tables, so it CSEs
-    across stores and dies at calls.
-  - `str.hash` has `Version` lifetime. A load is only used behind its `NE -1` guard, because a
-    hashing helper may cache the hash after the load.
-  - `dict.entries`/`dict.indices` are interior pointers into a buffer the dict owns. They die
-    at every call (the only place a resize can happen) and never appear in snapshots.
+- **Get** (`d[k]` or `d.get(k, ...)`) loads through the returned physical entry index.
+- **Store of an existing key** only specialises on unwatched dicts and non-lazy-import
+  values. A changed value gets an `ASTORE`, a mutation-count increment and `ABAR` for
+  a heap edge. The barrier uses the entry index, not the hash bucket or a word offset.
+- **Delete** asks `DPROBE` for the bucket instead of the entry index. It replaces the
+  entry with `HOLE`, replaces the bucket with `DUMMY`, decrements `dict.used`, resets
+  `dict.keys_version`, and increments `dict.mutations`. Append credits are unchanged.
+  C API-watched or JIT dependency-marked dicts stay on the helper path so their
+  notifications run as in `remove_at`.
+- **Insertion and resize** still go through the helper. Interior pointers into index
+  and entry buffers are never stored in snapshots.
 
 **Set probe.** An exact `set` or `frozenset` type guard proves the `[hash, key]`
 bucket layout and that `set.cap` is zero or a power of two. `in`/`not in` can
@@ -1232,7 +1221,7 @@ shadow check guarded, the wrapped callable to A and `NO_SELF` (staticmethod) or 
 `STORE_ATTR_SLOT` with an `Instance` plan) are `IREF obj, capacity + field` behind a capacity
 guard (`hdr.aux & 0xff`); a store into an allocation of the trace stays `CALLG` (the sink
 pass replays `IREF` stores as inline values). `BUILD_LIST` is a guarded `NEWLIST` with
-`ASTORE`s through `list.items`. On an exact dict, a first-slot hit for `dict.get(key[, default])`
+`ASTORE`s through `list.items`. On an exact dict, an identity hit for `dict.get(key[, default])`
 uses the same guarded entry address as a subsequent update (§3); otherwise `dict_lookup`
 (row 35) guards the recorded outcome. If a loop recorded on missing keys keeps exiting because
 those keys are now present, its anchor may retrain once on the filled table. Later changes

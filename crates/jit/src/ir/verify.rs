@@ -662,6 +662,12 @@ impl Checker<'_> {
             ),
             IrOp::SLOAD => Self::check_sload(ins),
             IrOp::FLOAD => self.check_fload(ins),
+            IrOp::DPROBE => ensure(
+                t == IrType::I64
+                    && a == IrType::PTR
+                    && crate::ir::ops::DictProbeArgs::decode(self.buf, ins.ref2()).is_some(),
+                || "DPROBE needs dict entries and a valid probe argument chain".to_owned(),
+            ),
             IrOp::ALOAD | IrOp::ILOAD => {
                 let want = if op == IrOp::ALOAD {
                     IrOp::AREF

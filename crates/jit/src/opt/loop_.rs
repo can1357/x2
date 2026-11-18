@@ -541,10 +541,10 @@ fn emit_phis(
             flag(buf, IrRef(ir.op2), 0, mark);
             flag(buf, IrRef(ir.op1), 0, mark);
             // A CARG reused from the pre-roll has no body instruction to mark its
-            // operands: helper arguments are in op1, an indexed barrier's pair in op2.
+            // operands: helper arguments are in op1, indexed barrier and probe args in op2.
             let chain = if ir.op().is_call() {
                 ir.op1
-            } else if ir.op() == IrOp::ABAR {
+            } else if matches!(ir.op(), IrOp::ABAR | IrOp::DPROBE) {
                 ir.op2
             } else {
                 continue;

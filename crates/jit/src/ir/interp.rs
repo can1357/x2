@@ -712,6 +712,10 @@ impl Machine<'_> {
                 Some(raw) => raw,
                 None => return Ok(Step::Fail),
             },
+            IrOp::DPROBE => match self.dict_probe(r, ins)? {
+                Some(index) => index,
+                None => return Ok(Step::Fail),
+            },
             IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => {
                 self.store(op, ins)?;
                 0
@@ -834,6 +838,46 @@ impl Machine<'_> {
             IrOp::EQ => a == b,
             _ => a != b,
         })
+    }
+
+    /// Probes for the exact key by identity, exiting when Python equality might be needed.
+    fn dict_probe(&mut self, r: IrRef, ins: IrIns) -> Result<Option<u64>, InterpError> {
+        let args = crate::ir::ops::DictProbeArgs::decode(self.buf, ins.ref2())
+            .ok_or_else(|| error(r, "bad DPROBE arguments"))?;
+        let entries = self.val(ins.ref1())?;
+        let indices = self.val(args.indices)?;
+        let key = self.val(args.key)?;
+        let hash = self.val(args.hash)?;
+        let mask = self.val(args.mask)?;
+        let layout = args.layout;
+        let stride = if layout.general { 24 } else { 16 };
+        let width = Width::of_bytes(layout.width());
+        let dummy = u64::from(layout.dummy());
+        let mut slot = hash & mask;
+        let mut perturb = hash;
+        loop {
+            let index = self.env.load(indices + slot * u64::from(layout.width()), width);
+            if index > dummy {
+                return Ok(None);
+            }
+            if index < dummy {
+                let at = entries + stride * index;
+                let stored = self.env.load(at + (stride - 16), Width::W64);
+                if stored == key {
+                    return Ok(Some(if layout.bucket { slot } else { index }));
+                }
+                let hash_at = if layout.general {
+                    at
+                } else {
+                    (stored & abi::Value::PAYLOAD_MASK) + u64::from(Field::StrHash.offset())
+                };
+                if self.env.load(hash_at, Width::W64) == hash {
+                    return Ok(None);
+                }
+            }
+            perturb >>= 5;
+            slot = (slot.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & mask;
+        }
     }
 
     /// Loads through `FLOAD`, `ALOAD`, `ILOAD`, `XLOAD`; `None` when a guarded check failed.

@@ -65,11 +65,21 @@ def mapping(n):
     return t
 
 def dict_update(n):
-    d = {0: 10, 1: 20}
+    d = {0: 10, 512: 20}
     for i in range(n):
-        key = i & 1
+        key = (i & 1) * 512
         d[key] = d.get(key, 7) + 1
-    return d[1]
+    return d[512]
+
+def dict_collision_churn(n):
+    d = {0: 0, 512: 0, 1024: 0, 1536: 0}
+    for i in range(n):
+        key = (i & 3) * 512
+        value = d[key] + 1
+        d[key] = value
+        del d[key]
+        d[key] = value
+    return sum(d.values())
 
 def dict_fill_then_update(n):
     d = {}
@@ -1414,11 +1424,9 @@ fn globals_attributes_items_and_cells_record_inline() {
         "an element overwrite must not dirty the whole list: {traces:?}"
     );
     let traces = fixture.traces("mapping", 100, int(4950));
-    // A key present in the first probe slot: the inline probe (jit-ir.md §3.6) for the load
-    // (`GET_ITEM_K`, pc 7) and the store or `dict_set` (`SET_ITEM_K`, pc 5); neither steps
-    // through `CALLG` (another instruction of the trace may).
+    // The subscription hit is inline. Neither it nor the store steps through CALLG.
     let probed = traces.iter().any(|text| {
-        text.contains("dict.indices") && callg_pcs(text).iter().all(|pc| ![5, 7].contains(pc))
+        text.contains("DPROBE") && callg_pcs(text).iter().all(|pc| ![5, 7].contains(pc))
     });
     assert!(probed, "mapping: no inline probe:\n{}", traces.join("\n"));
     let traces = fixture.traces("cells", 100, int(4950 + 99));
@@ -1435,15 +1443,13 @@ fn compiled_element_stores_remember_physical_entries() {
 
 #[test]
 fn dict_get_and_update_share_the_guarded_entry() {
-    use jit::ir::{IrOp, IrType};
+    use jit::ir::IrOp;
     let mut fixture = Fixture::new();
     assert_eq!(fixture.call("dict_update", 100), int(70));
     let finished = fixture.recorder().take_finished();
     let shared_probe = finished.iter().any(|trace| {
         let ir = &trace.plain;
-        let buckets = ir
-            .inst_refs()
-            .filter(|&r| ir.op(r) == IrOp::XLOAD && ir.ty(r).base() == IrType::U8);
+        let probes = ir.inst_refs().filter(|&r| ir.op(r) == IrOp::DPROBE);
         let shared = ir.inst_refs().any(|store| {
             ir.op(store) == IrOp::ASTORE
                 && ir.inst_refs().any(|load| {
@@ -1454,11 +1460,36 @@ fn dict_get_and_update_share_the_guarded_entry() {
             ir.op(r) == IrOp::CALLG
                 || (ir.op(r) == IrOp::CALLL && ir.ins(r).op2 == jit::helpers::DICT_LOOKUP.0)
         });
-        buckets.count() == 1 && shared && !generic
+        probes.count() == 1 && shared && !generic
+    });
+    assert!(shared_probe, "expected one probe and a shared value address");
+}
+
+#[test]
+fn dict_collision_churn_inlines_hits_but_not_reinsertion() {
+    use jit::helpers::{DICT_DEL, DICT_GET, DICT_SET};
+    use jit::ir::IrOp;
+
+    let mut fixture = Fixture::new();
+    assert_eq!(fixture.call("dict_collision_churn", 100), int(100));
+    let finished = fixture.recorder().take_finished();
+    let inline = finished.iter().any(|trace| {
+        let ir = &trace.plain;
+        let count = |op| ir.inst_refs().filter(|&r| ir.op(r) == op).count();
+        let calls = |op, id| {
+            ir.inst_refs()
+                .filter(|&r| ir.op(r) == op && ir.ins(r).op2 == id)
+                .count()
+        };
+        count(IrOp::DPROBE) == 2
+            && count(IrOp::ASTORE) == 3
+            && calls(IrOp::CALLL, DICT_GET.0) == 0
+            && calls(IrOp::CALLS, DICT_DEL.0) == 0
+            && calls(IrOp::CALLS, DICT_SET.0) == 1
     });
     assert!(
-        shared_probe,
-        "expected one bucket load and a shared value address"
+        inline,
+        "expected inline get, replacement and deletion with one insertion call"
     );
 }
 
@@ -1568,7 +1599,9 @@ fn inlined_calls_and_container_operations_record_without_fallback() {
     let traces = fixture.traces("adds", 100, int(8));
     assert_lowered("adds", &traces, &["call:19"]);
     let traces = fixture.traces("deletes", 100, int(0));
-    assert_lowered("deletes", &traces, &["call:8", "call:20"]);
+    // `del d[i]` of a key the trace can find by identity is an inline `DPROBE` and the
+    // entry/bucket stores (no `dict_del` call); the insertion stays `dict_set`.
+    assert_lowered("deletes", &traces, &["call:8", "DPROBE"]);
     let probe = format!("call:{}", jit::helpers::SET_CONTAINS.0);
     for (name, hits, hash_op) in [
         ("membership", 75, "CONV"),

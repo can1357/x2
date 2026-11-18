@@ -128,8 +128,8 @@ fields! {
     8 TupleItem0 "tuple.item0" 24 Val true,
     /// `Dict.used`.
     9 DictUsed "dict.used" 16 U64 false,
-    /// `Dict.keys_version`.
-    10 DictKeysVersion "dict.keys_version" 76 U32 true,
+    /// `Dict.keys_version`: deletion of a key invalidates it.
+    10 DictKeysVersion "dict.keys_version" 76 U32 false,
     /// `Function.kbase`.
     11 FuncKbase "func.kbase" 16 Ptr true,
     /// `Function.entry`.
