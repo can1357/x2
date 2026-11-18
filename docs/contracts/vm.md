@@ -88,6 +88,7 @@ handler and slow path receives is also a `*mut Rt` and a `*mut VmThread`. A slow
 | `vm.last_annotated()`, `vm.set_last_annotated(Value)` | The unwinder's chaining memory (§9). |
 | `vm.asyncgen_hooks() -> (Value, Value)`, `vm.set_asyncgen_hooks(&mut self, firstiter: Value, finalizer: Value)` | `sys.get_asyncgen_hooks()`/`set_asyncgen_hooks()` storage (both `None` initially; rooted). The caller validates (callable or `None`) and keeps the current value of an argument not given. |
 | `vm.register_type(&mut self, key: &'static TypeKey, ty: Gc<Type>)`, `vm.registered_type(&self, key: &'static TypeKey) -> Option<Gc<Type>>`, `vm.is_registered_exact(&self, value: Value, key: &'static TypeKey) -> bool` | The type registry (§2.1). |
+| `vm.init_native(&mut self, name: &str, init: NativeInit) -> PyResult<Value>` | Runs a native module initializer (`create_builtin`). A repeated run in the same interpreter (re-import after `del sys.modules[name]`) gives a fresh module whose `TypeKey` types are the ones registered first (`register_type` keeps them while it runs), so older objects keep their kind (ADR 0115). |
 | `vm.service_poll() -> PyResult<()>` | §5.4. |
 
 `VmConfig { driver: Driver, step_reenter: bool, gc_stress: bool, quicken: Quicken, hot: bool,
@@ -804,11 +805,15 @@ entry per code word; `co_code` is the opaque bytecode below).
 
 **Bytecode attributes.** CPython bytecode is unavailable for x2 code objects (ADR 0011): `co_code` and
 `_co_code_adaptive` are x2's opaque bytecode (CPython `NOP` units carrying the canonical words and a layout digest;
-equal exactly for code that executes the same way), `co_linetable`/`co_exceptiontable` are `b""`, `co_lnotab` is gone,
-and `_varname_from_oparg` raises `NotImplementedError('CPython bytecode is not available for x2 code objects')`, so the
-stdlib's `dis` fails clearly instead of decoding foreign bytes. `replace()` accepts the opaque bytes back, and
-`types.CodeType(...)` maps them back to the code object that recently handed them out. Metadata (`co_flags`, names,
-counts, `co_lines()`, `co_positions()`) and the runtime position tables remain available.
+equal exactly for code that executes the same way), `co_linetable`/`co_exceptiontable` are `b""` and `co_lnotab` is gone.
+`replace()` accepts the opaque bytes back, and `types.CodeType(...)` maps them back to the code object that recently
+handed them out. Metadata (`co_flags`, names, counts, `co_lines()`, `co_positions()`) and the runtime position tables
+remain available. One code word is one two-byte code unit: `co_lines()` ranges, `f_lasti`, `tb_lasti` and monitoring
+offsets are `2 * pc`, and `co_positions()` has one entry per word. `_varname_from_oparg(i)` is entry `i` of CPython's
+fast-locals-plus order (`callables::locals_plus`: `co_varnames`, the non-parameter cells, `co_freevars`); stand-ins raise
+`NotImplementedError('CPython bytecode is not available for x2 code objects')`. The stdlib `dis` presents x2 code in
+CPython's instruction vocabulary (ADR 0094, `_x2`'s `dis_view`); `callables::{visible_consts, name_indices,
+opaque_words}` give it the `co_consts`/`co_names` positions and the words inside opaque `co_code`.
 
 `replace(vm, code: Gc<Code>, changes: &CodeReplace) -> PyResult<Gc<Code>>` builds a runnable copy
 (`code.replace`, `code.__replace__`, ADR 0036): canonical words copied, a fresh execution copy,
@@ -911,7 +916,8 @@ the field. Before interpreter registration the objects-only runtime accepts only
 
 | Item | Contract |
 |---|---|
-| `VmThread.trace: TraceState` | Per-thread state, no `Value` inside (G1); `active()` is true while any tool has global or local events. Values (callbacks, tool names, `DISABLE`/`MISSING`, frame objects, a pending call's callable) live in one rooted list (`StateKey` `trace.roots`). |
+| `VmThread.trace: TraceState` | Per-thread state (swapped at a thread switch), no `Value` inside (G1); `active()` is true while a legacy adapter of this thread or any tool of the interpreter has events. Per-thread values (trace and profile functions, frame objects, a pending call's callable) live in the per-thread rooted list `trace.roots`; the interpreter's (tool names, callbacks, `DISABLE`/`MISSING`, kept code objects) in `trace.tools`. |
+| `VmThread.monitoring: MonitoringSets` | The interpreter's `sys.monitoring` global and local event sets and `DISABLE`d locations (not swapped); every change bumps a generation that `trace::after_switch_in` (end of `switch_thread`) compares. |
 | `VmThread::set_tracing(on)` (state.rs) | D6: on = every driver of the thread steps one instruction at a time from the next boundary; off restores the configured table. Only `trace::refresh` calls it. |
 | `unsafe fn before_instruction(th, pc, base) -> Step` | Called by `dispatch::execute` before each instruction while active, with `th.pc`/`th.base` published. `Step::Run(p)`: run the instruction at `p` (an `f_lineno` jump target or `pc`); `Step::Raise`: a callback raised, the exception is pending at `pc`; the driver unwinds. |
 | `fn on_raise(vm, base, pc, reraise)`, `fn on_handled(vm, base, pc) -> bool`, `fn on_unwind(vm, base, pc)` | Unwinder hooks (`RAISE`/`RERAISE`, `C_RAISE`, `PY_THROW`; `EXCEPTION_HANDLED`; `PY_UNWIND`). Each keeps the pending exception pending unless a callback raised, which replaces it; `on_handled` returns false then. |
@@ -1385,7 +1391,7 @@ Acceptance: T3 (exceptions, `finally`, `with`, chaining, groups, `except*`), T1 
 
 Opcodes: §16 column E. `YIELD` (`generator::suspend`; C = 1 values pass through), `SEND`
 (exact generator/coroutine → `resume_from_send`; a plain `async_generator_asend` step →
-`resume_from_asend`; else `__next__`/`send`, `StopIteration` value → jump), `RESUME` (`R[A] = None`), `GET_AWAITABLE`, `GET_AITER`, `AITER_NEXT`,
+`resume_from_asend`; a native iterator with a registered `coro::NativeSend` (asyncio's `FutureIter`, ADR 0114) → its `send` step, no `StopIteration`; else `__next__`/`send`, `StopIteration` value → jump), `RESUME` (`R[A] = None`), `GET_AWAITABLE`, `GET_AITER`, `AITER_NEXT`,
 `ASYNC_WITH_ENTER`, `ASYNC_WITH_EXIT` (codegen.md §1.5.10, §1.10).
 Provides:
 - `pub fn coro::install(vm: &mut VmThread) -> PyResult<()>`: methods and attributes of

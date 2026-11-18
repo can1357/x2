@@ -596,9 +596,10 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   TRANSITION_COST) < templates × TEMPLATE_GAIN (+ TRANSITION_COST)` (22, 10, 60, 6 machine
   instructions; kernel-level costs measured on x2-w17, where a generic instruction cost 31
   more than interpreted on dict_churn and about 45 on deltablue, against 12 per run on a
-  micro loop, less the 9 that `RUN_STOP` saves). A tie stays interpreted. Only instructions
-  the entry reaches without an exception count (exception handlers, such as the restore
-  code of inlined comprehensions, rarely run). A loop trip (OSR) counts only the loops
+  micro loop, less the 9 that `RUN_STOP` saves). A tie stays interpreted. A `RERAISE` counts
+  as no generic step (it runs only while an exception propagates; the restore code of every
+  inlined comprehension ends with one); other handler code counts (exceptions_hot runs its
+  handlers on every iteration). A loop trip (OSR) counts only the loops
   around the tripping header (all instructions when there are none; other loops may not
   have run yet, so their sites are canonical), and its refusal holds for that header only.
   An entry trip counts every instruction, because a frequently called function runs its
@@ -610,8 +611,17 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   compiled functions are compiled eagerly). A refusal that only the caller's tier caused is
   not remembered: the code's entry counter restarts at `RETRY_ENTRIES` (1024), and trips from
   interpreted callers refuse it again without compiling (`State::deferred`) until one comes
-  from a compiled caller. `--baseline=always` ignores the rule. `--jit-dump=trace` prints
+  from a compiled caller. A code object compiled by a loop trip anchors its entry for an
+  interpreted caller only when its whole-code verdict (`Record::entry_verdict`) also pays the
+  transition. A generator frame resumed from Rust (`INFO_NATIVE_RESUMER`: `next()`, `all`,
+  `sum`) counts as an interpreted caller (deltablue's `all(v.stay for v in inputs)` entered
+  1 M short generators through the anchor). `--baseline=always` ignores the rule. `--jit-dump=trace` prints
   `[baseline] compile|interpret NAME: …, cost C+T, saving S+T, generic […]`.
+- **Hot counters without tracing.** With `--jit=off` the engine parks (`u16::MAX`) the entry
+  counter of a code object whose entry is already the tier's anchor and the loop counter of a
+  header the tier anchored or refused: their trips would only cost compiled and interpreted
+  code a service call every few hundred passes (+0.1% on generators and dict_churn,
+  x2-w23).
 - **Re-entry after calls.** A compiled function that calls an interpreted one would continue
   interpreted after the return. After compiling or recompiling a code object the engine
   anchors the tier's entry slots (`osr_slot`, a stitch byte like the OSR anchors) at the
@@ -652,7 +662,8 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     precision, truediv by zero to the slow path.
   - Int `&`, `|`, `^`, `%`, `//`, `<<` (no lost bit), `>>` (counts 0..63); negative
     counts, zero divisors and overflows take the slow path.
-  - `GET_ITEM`/`GET_ITEM_K` on exact lists and tuples; `SET_ITEM` on exact unwatched,
+  - `GET_ITEM`/`GET_ITEM_K` on exact lists and tuples, and on exact inline one-byte-wide
+    strings (the shared one-character string, as `string::char_at`); `SET_ITEM` on exact unwatched,
     unsorted lists.
   - `ITER_NEXT_LIST`/`_RANGE`.
   - Attribute caches: `LOAD_ATTR_DICT`/`_CLASS`/`_POLY`, `LOAD_METHOD_FUNC`/`_POLY` (with
@@ -665,7 +676,11 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     guards (callee identity, window word, receiver type version), then
     `native_method_cached` called directly with the instruction published; `ERR` leaves
     with `EXIT_RAISE`, a call that switched the tier off continues in the interpreter.
-  - `RESUME`; `LOAD_CELL` (a frame slot's cell or a closure entry; an empty cell raises in the
+  - `RETURN` into a `CONT` frame of an `__init__` returning `None` (`CONT_INIT`: the kept
+    instance goes to the call's destination) or of a binary operator's special method
+    returning anything but `NotImplemented` (`CONT_OPERATOR` without the comparison bit: the
+    result goes to the instruction's destination), as `frame::return_cont`.
+  - `NOP`, `RESUME`; `LOAD_CELL` (a frame slot's cell or a closure entry; an empty cell raises in the
     generic step).
   - `==`/`!=` of two exact strings inside `BR_CMP`: identity, lengths, one code unit of width
     one each, or two computed hashes decide, as `quick_string_equality`.
@@ -675,8 +690,21 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   - Calls of C helpers with the instruction published as `slow!` publishes it (`ERR` leaves
     with `EXIT_RAISE`, a call that switched the tier off continues in the interpreter after
     the instruction): `GET_ITER` of an exact list, tuple, str, dict or a `range`
-    (`baseline::get_iter`, `container::iter`), and `LIST_APPEND`/`list.append` growth
+    (`baseline::get_iter`, `container::iter`; a generator is its own iterator, no call), and `LIST_APPEND`/`list.append` growth
     (`baseline::list_append`).
+  - `CALL_NATIVE` of a class with a `CLASS_PY_INIT` plan whose `__init__` takes exactly the
+    arguments: live class guards (identity, metatype and class versions, cached `__init__`),
+    room and recursion limit, `baseline::allocate_instance` with the pc published, then the
+    `CONT_INIT` frame built in the window as `call::class_from_frame` does and `__init__`'s
+    entry. Every native-call template also checks that the execution copy still holds the
+    opcode it was compiled from (a requickened site reuses its record's fields).
+  - Arithmetic with a constant operand that is no number (`"%s" % x`, `a + ":"`) is a
+    generic step: its template could never hit.
+  - `CALL_NATIVE` of a cached builtin function (the `NATIVE_FUNCTION`, `len` and `ord`
+    plans, live guards on callee, plan and poison): `len` of an exact str, list or tuple and
+    `ord` of a one-byte character inline, else `native_cached` with the pc published.
+  - `ITER_NEXT_STR` over an exact, inline, one-byte-wide string: the runtime's shared
+    one-character strings (`Singletons::latin1_chars`, reached from TH).
   - `CALL_METHOD_NATIVE` also for a `NoSelf` window (a module function such as `math.sqrt`:
     the empty receiver slot and an unpoisoned site, arguments after the slot) and for
     `list.append` on an exact list (the `LIST_APPEND` template).

@@ -564,7 +564,10 @@ words: &mut [u64; 2])` (written by Baseline once the batch-B signature is fixed)
 
 ### 7.3 Recording never spans a hand-off
 
-- A forced switch is deferred while a recording runs (§4.2).
+- A forced switch is deferred while a recording runs (§4.2), for at most `MAX_DEFERRED_SWITCHES`
+  (1024) polls in a row: a recording suspended in an outer activation around a callee that never
+  returns (a thread spinning until another thread acts) would otherwise starve every other
+  thread; the forced release then aborts it like a voluntary one.
 - A release point (`allow_threads`, `PyEval_SaveThread`) aborts an active recording when another
   thread state is registered (`JitEngine::abort_recording(&self, vm, "GIL released")`; the same for a
   `--record` recording). `JitEngine::is_recording(&self)` is `self.recording.get().is_some()`.
@@ -900,12 +903,11 @@ ThreadHead`/`PyThreadState_Next` walk the registry.
   thread 0x..." for the caller), the fatal and user handlers finding the current thread by
   `pthread_self`; the watchdog walks the registry (ADR 0024 updated).
 - `threading.settrace_all_threads`/`setprofile_all_threads` (`sys._settraceallthreads`,
-  `_setprofileallthreads`): set the trace adapter in every thread state's `TraceState` (active slot and
-  saved copies). `sys.monitoring` registrations are interpreter-wide: an additive
-  `TraceState::adopt_shared(&mut self, from: &mut TraceState)` in `trace.rs` moves the global event
-  sets, local sets, disabled locations, tool names and callbacks from the outgoing slot to the
-  incoming one at each switch, so they always sit in the active slot (ADR 0027 updated). Until
-  batch F lands, `sys.monitoring` registrations stay per thread, as ADR 0027 says today.
+  `_setprofileallthreads`): set the adapter on the calling thread and, for every parked state,
+  its function in that state's per-thread `trace.roots` list and its adapter events in
+  `saved_vm.trace`. `sys.monitoring` tool names, callbacks and event sets are per interpreter
+  (`trace.tools`, `VmThread::monitoring`); `switch_thread` ends with `trace::after_switch_in`,
+  which recomputes stepping when the sets' generation moved (ADR 0027). Done Nov 18.
 - `tracemalloc`: state moves from the thread-local into the interpreter (GIL holder's tracebacks).
 - Status (Nov 17): `_current_frames`/`_current_exceptions` walk the registry
   (`traceback::{current_frames, current_exceptions}`); a parked thread's frames are detached frame

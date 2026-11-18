@@ -463,8 +463,14 @@ bodies (`ExitSnapshot::generators`, `trace::GenRecord`s outermost first, jit-ir.
 writes each record's image slots into its generator object (barrier) and suspends it without a
 sent value at its `suspend` pc (`GenCore::suspend_at`): the innermost at the exit pc, each
 outer one at its `ITER_NEXT` over the next (the next record's `resume`). It publishes the
-first record's `resume`, the loop frame's `ITER_NEXT`, which re-executes it and so resumes the
-chain down to the exit pc; such exits are never fast exits and never start side traces. Then exit counters (an exit is
+first record's `resume`, the loop frame's `ITER_NEXT`, which re-executes it and so resumes the chain down to the exit pc; such exits are never fast exits and never start side traces. Raising
+an image top exposes slots nobody wrote since the allocation (a fresh image is uninitialised above
+the binder's prefix) or since a deeper suspension: the collector traces a running object's whole
+`[0, image_top)`, so every record lists each slot below its top that was dead when the body was
+entered (the recorder seeds them in its slot map: `UNBOUND` locals of a created object, `None`
+otherwise), and every writer (exit restore, fast blocks, seeded heads, an in-trace `YIELD`) writes
+the whole gap; debug builds assert it in `exit::restore_generator` (numpy `test_warnings`, corpus
+`t7/programs/jit_ast_walk_generators.py`). Then exit counters (an exit is
 hot at its 10th use, 1st under `--jit-stress`), pending poll bits are serviced (a raise turns
 the exit into `EXIT_RAISE`), and Raise exits return `EXIT_RAISE`.
 
@@ -609,8 +615,10 @@ comprehension of `os._get_exports_list` and a side trace: about 0.6 ms of a 10 m
   (the engine's exit count over the run) and, for a `for` loop over a range or a sequence, its
   iterations (the iterator's progress, read before and after). Its work is
   `Trace::work_before(resume pc)` plus the iterations over half the loop trace's work; it costs
-  `RUN_ENTRY_PICOS` (5 ns) + `SLOW_EXIT_PICOS` (100 ns) per slow exit + `TRACE_IR_PICOS`
-  (230 ps) per IR instruction of that work, the interpreter `IR_PICOS` per instruction; a loop
+  `RUN_ENTRY_PICOS` (5 ns; `ROUND_TRIP_PICOS`, 7 ns, for a run of a trace without `LOOP` that
+  ends back in the interpreter in its own frame: fitted on getter-sized entry traces) +
+  `SLOW_EXIT_PICOS` (100 ns) per slow exit + `TRACE_IR_PICOS` (230 ps) per IR instruction of
+  that work, the interpreter `IR_PICOS` per instruction (windows sum picoseconds); a loop
   whose iterations cannot be counted is a long run (`UNMEASURED_LOOP_NANOS`, 10 µs). Runs are
   judged on window averages of these modelled times.
   A looping trace is unprofitable when its average run is below `SHORT_RUN_NANOS` (10 ns,
@@ -666,7 +674,21 @@ comprehension of `os._get_exports_list` and a side trace: about 0.6 ms of a 10 m
   use the modelled run times above, recordings the count budgets. Two runs of a program
   (same seed, same options) print the same `--jit-dump=trace` sequence, but for machine-code
   sizes, which depend on the addresses constants load
-  (`crates/cli/tests/jit_determinism.rs`).
+  (`crates/cli/tests/jit_determinism.rs`). Nor does any decision read the collector's schedule:
+  an exit taken only because a poll is pending (a fast exit block diverted to the handler with
+  its hot count not run down, or a root loop's `POLL` at its header) restores, services the poll
+  and counts nowhere (no exit count, hot exit, retirement or modelled slow exit). After a `POLL`
+  exit the run goes on as the same run: no `decline_once`; a measured run's `enter` enters the
+  trace again itself, an unmeasured engine entry's next entry there is uncounted
+  (`Engine::poll_resume`), and a fast entry gets its slot count back before the interpreter
+  enters again through the slot. Finalizers, weak-reference callbacks, `gc.callbacks` and
+  signal handlers do not run from a poll while a recording is in progress (the recorder would
+  see their code): `VmThread::service_poll` holds them, like a forced GIL switch, until the
+  first poll after it (at most `MAX_DEFERRED_SWITCHES` polls). When a
+  collection is requested depends on what was allocated before, which a code-cache hit for an
+  imported module changes (fuzz finding `n-x2-w22-98557030092698`: on x2-w22 a run with
+  `X2_CODE_CACHE=0`, or with one ballast allocation at the start, decided differently). The
+  test runs the program again with a ballast allocation that moves every collection.
 
 ### 10.5.1 Several threads (docs/design/threads.md §7)
 
@@ -1149,6 +1171,18 @@ other registers and forward `JMP`s to a later `except` clause); anything else, a
 monitoring stop traces from being entered (the engine inhibits them), and the handler runs no
 call that could switch them on.
 
+**Bound clauses that read only `args`** (`Recorder::args_elidable`). A raise through inlined
+frames of an instance the instruction right before constructed natively (as above), caught by a
+loop-frame `except E as name:` clause that, besides the instructions above, only binds the name
+(`MOVE name, exc`), reads `name.args` (or `exc.args`, `LOAD_ATTR … args`), indexes those args
+(`GET_ITEM_K`) and ends with `EXC_LEAVE`, `LOAD_NONE name`, `DELETE_LOCAL name` and the closing
+`JMP` (`leaves_bound_handler`), keeps the construction and drops the rest of the raise
+(traceback, frames, `__context__`, the handled-exception swap): the object goes to the clause's
+`exc_dst`, nothing else holds it, and the name is deleted when the clause ends, so what was
+dropped is never read (exceptions_hot's `except Signal as error: total += error.args[0]`). The
+window rules are as above (`Elided::unobserving` admits exactly the instructions the scan
+admitted, `Bound::admitted`); at `EXC_LEAVE` the `exc_dst` register returns to `None`.
+
 **Generator steps.** `ITER_NEXT` over a generator whose body cannot be inlined (generator
 frames below) stops the recording (`call into Python`): resuming it would be a nested
 interpreter activation. Only coroutine instructions in the trace's own frame abort otherwise.
@@ -1232,8 +1266,8 @@ keeps live stored, `gen.pc`, `gen.yield_pc`, `gen.image_top` and `gen.state = 1`
 `OBAR g`. Exhaustion (`RETURN` in the generator, the `StopIteration` path) leaves the loop
 through a guard on the recorded outcome.
 
-**Inlined consumers** (`record/consume.rs`, ADR 0093). `all(…)`, `any(…)` and `sum(…)` of a generator
-expression in the loop frame (`GET_ITER` of an exact list, tuple, str, dict or range, the
+**Inlined consumers** (`record/consume.rs`, ADR 0093). `all(…)`, `any(…)`, `sum(…)`, `min(…)` and
+`max(…)` of a generator expression in the loop frame (`GET_ITER` of an exact list, tuple, str, dict or range, the
 `CALL` of the expression's function, the builtin's `CALL`) record no generator object: the
 `GET_ITER` is the mark; the generator's `CALL` is left unmade (its register holds nothing in
 the slot map) when the next instruction is the consumer's `CALL` on it; there the expression's
@@ -1243,21 +1277,35 @@ consumer's nested driver (`Recorder::enter_consumer`; `RecordSink::follows_neste
 one nested activation on the recording dispatch instead of suspending the recording). Each
 `YIELD` is the consumer's step on
 the item: `all`/`any` test a bool, `None` or int item (its kind guarded) and stop at the
-deciding one with the constant result, `sum` adds int items (`ADDOV`) or float items; the
-body's `RETURN` gives `True`/`False`/the sum. Until the call has its result every snapshot is
+deciding one with the constant result, `sum` adds int items (`ADDOV`) or float items, `min`/`max`
+chain `MIN`/`MAX` over int items or float items (the first of equal items stays); the
+body's `RETURN` gives `True`/`False`/the sum/the extreme (an empty one gives the call to `CALLG`). Until the call has its result every snapshot is
 the state before the mark: an exit runs the whole expression again in the interpreter, which
 is sound because the body only reads and its iterator is fresh (the trace's `NEWITER` is then
 dead after the call and sinks). The body's back edges are unrolled (`LOOP_UNROLL`), so the
 trace is specialised to the number of items seen; other lengths exit at the iterator's guard.
 Anything else in the body (a call, a store, an item whose truth needs Python, a slot not in the
 map) gives the call to `CALLG` with the generator made (`abandon_consumer`).
+The pattern is recognised in an inlined function's frame too (not in a generator body; the
+mark records its inline depth and the mark's snapshot holds the frames, which an exit
+rebuilds); there a body that cannot be recorded cannot become a `CALLG` step, so the consumer
+frame is dropped, the IR and slot map go back to the mark and the recording ends as for any
+unrecordable instruction of an inlined frame (a call link, or a stitch before the loop frame's
+call, §15: `abandon_inner_consumer`). A `CALL` of the exact `enumerate`,
+`zip` or `reversed` class over exact lists, tuples, strs or dicts right before the `GET_ITER` of
+its result (`calls::fresh_iterator_call`) is the mark instead: an exit makes the iterator again.
 `tuple(…)` and `list(…)` (the exact classes) and `separator.join(…)` (a `CALL_METHOD` of
 `str.join` on an exact str, the generator in B + 1, the separator typed `str` at the call)
 collect: each `YIELD` keeps the item (at most 32; `join`: an exact str, its kind guarded, at
 most `JOIN_MAX`), and after the body's frame is left, still under the mark's snapshot
 (`Recorder::collected`), the result is a `NEWTUPLE`/`NEWLIST` of the items (sunk unless it
 escapes) or the join (`str_join_items` for one to three items, else `str_join` of their
-tuple); a refused join exits to the mark like any other guard.
+tuple); a refused join exits to the mark like any other guard. `sorted(…)` and the exact
+`set`, `frozenset` and `dict` classes collect too, only items that build without Python
+(`sorted`: all numbers or all exact strs; `set`/`frozenset`: numbers, exact strs, `None`;
+`dict`: exact pairs with such keys; anything else gives the call to `CALLG`), and build the
+result with `consumer_build` (row 95) from the items' tuple, guarded `NE MISSING` under the
+mark's snapshot.
 
 **Native consumers over a generator argument** (`sum`, `any`, `all`, `''.join`, `list`,
 `tuple`, `min`, `max`, set and dict construction: `objects::container::GeneratorSink`). The
@@ -1512,6 +1560,30 @@ caller's resume pc (`RET_SLOT`). This needs a `Py` frame kind, and the caller's 
   `Cont` kind get no return link (the guard on the ret word excludes `Cont`; the recorder checks
   the rest).
 
+**Room.** A trace's entry check covers the value-stack room and frames of what it reaches
+without another check. Each trace has a *floor* (`Trace::floor`), what every way into it
+guarantees: a root's room when it was installed (its own snapshots, recorded frames and the
+trace its tail jumps into); a side trace's parent floor joined with its own need. Later
+widening (a root widens for each side trace, `widen_extent`) helps only later entries: an
+activation already running, and every link that baked the root's room earlier (a `Stop`
+tail, a call, return or generator-call link: `Trace::link_in`), checked less. So a side trace
+that needs more than its parent's floor checks its need in its own head before anything else
+(`Input::room_check`; x64/arm64 `head_room`, LuaJIT `asm_head_side`'s stack check); a failure
+takes the parent exit through the unsink handler (`exit::HEAD_ROOM` in the exit number). Such
+a head also checks the room of the side trace's call link for another pass (same BASE and
+depth: the new frame's base plus the callee's room, the frames pushed plus the callee's), and
+the link then checks nothing (`UpRecLink::check`). A return link checks the caller trace's
+room only beyond what every way into the returning trace guarantees (a root's own extent, a
+side trace's parent floor and head check). A step-B generator side trace (entered from a fast
+block's tail or a redirected entry after the full restore) has no head: it makes the same
+check at its start, and a failure leaves through its own exit 0 (`ParentExit { trace: itself,
+exit: 0 }` with `exit::HEAD_ROOM`; snapshot 0 is its start and the state is in memory). A
+loop-tail link (`link_fast_tail`) is made only when the linking root covers the loop trace's
+room (`Trace::covers`: widened while no link
+into the root relies on its room, else within its floor). A redirected side-trace entry
+checks the side trace's floor. Test `entry.rs` `side_traces_of_linked_targets_check_their_room`
+(a 64 KiB value stack filled by recursion).
+
 **Correctness rules.**
 - Every in-mcode frame push has the room and recursion-limit guards, and exits to the
   interpreter, which raises.
@@ -1594,9 +1666,9 @@ or not) no longer leave it at the header every time. When that loop already has 
 tail was recorded), the hot tail's fast exit block is patched to jump straight into it
 (`link_fast_tail`, as for generator side traces); until then the tail re-arms every
 `RETURN_REARM` (1024) exits. The jump skips the loop trace's entry checks, so the linking
-root's extent is widened first to the loop trace's room and frames (`Trace::widen_extent`):
-its own entry then refuses a frame the loop could overrun (test `entry.rs`
-`tail_links_into_loop_traces_check_the_loops_room`, near the value stack's end).
+root must cover the loop trace's room and frames (`Trace::covers`, §14 "Room"): widened while
+no link into it relies on its room, else the link is made only within its floor (test
+`entry.rs` `tail_links_into_loop_traces_check_the_loops_room`, near the value stack's end).
 
 **Anchor.** `JSTITCH` uses the anchor handlers of `JLOOP` in every table (entering, stress,
 saved, recording). `Engine::enter` at an armed anchor counts down. At zero it starts a root
@@ -1654,8 +1726,9 @@ would cost more instructions (a 64-bit address to materialise) than the version 
   redirect}` when a function's version changes. The hook takes `&Rt` and must not allocate on
   the GC heap, run Python or raise.
 - **Where.** `deps::depend` agrees only where an invalidation closes every way into the
-  code (`deps::Entry`): from the start of an entry or stitch root whose exit 0 resumes at
-  its start with nothing to restore (`Patched`) or of a side trace linked into its parent's
+  code (`deps::Entry`): from the start of an entry or stitch root whose exit 0 is its first
+  instruction's snapshot and restores nothing (`Patched`; an entry trace's exit 0 resumes at
+  pc 1, after `ENTER`) or of a side trace linked into its parent's
   exit stub (`Unlinked`), up to the first `CALLS` with store/Python effects or `CALLG` in
   the IR. Everywhere else (past that call, loop roots, side traces entered through a fast
   exit block's tail: `Checked`) the version guards stay.

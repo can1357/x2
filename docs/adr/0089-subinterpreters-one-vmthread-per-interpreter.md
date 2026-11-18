@@ -30,7 +30,8 @@ thread registry. The process-global state is the C API binding, the signal bridg
    (refused in isolated subinterpreters), `syslog.openlog`/`closelog`, the line editor and the
    modules CPython refuses (`_tracemalloc`, `_suggestions`, `readline`, `_curses`,
    `_curses_panel`, `_tkinter`). `socket.setdefaulttimeout` becomes per interpreter.
-5. **C API: main interpreter only for now.** `capi::init` never binds a subinterpreter;
+5. **C API: main interpreter only for now** (superseded by ADR 0113: every interpreter that
+   loads an extension gets its own binding). `capi::init` never binds a subinterpreter;
    `_imp.create_dynamic` in a subinterpreter raises CPython's
    `ImportError: module X does not support loading in subinterpreters` before opening the library.
    Per-interpreter C API is batch S5 of the design.

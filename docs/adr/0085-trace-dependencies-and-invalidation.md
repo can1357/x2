@@ -48,7 +48,8 @@ method_call,attr_rw}` 1 each at the loop entry (hoisted), `fib` 3, `richards` 11
    its parent was invalidated.
 4. **Where a trace may rely on a dependency: only where an invalidation closes every way
    in.** That is from the start of a **root trace without `LOOP`** (entry and stitch
-   traces, when exit 0 resumes at the start and restores nothing) or of a **side trace
+   traces, when exit 0 is the first instruction's snapshot and restores nothing) or of a
+   **side trace
    linked into its parent's exit stub**, up to the first call that may store or run Python
    (`CALLS` with those effects, `CALLG`). Past that call the recorder guards versions as
    before (the callee may have changed the object and only a guard sees that while the
@@ -60,8 +61,8 @@ method_call,attr_rw}` 1 each at the loop entry (hoisted), `fib` 3, `richards` 11
    the many `CALLS` of its side traces), so checks were dropped for guards.
 5. **Invalidation.** The engine takes the object's dependents and marks them invalid; for a
    root trace it unpatches its anchor and fast-entry slot (re-armed with a penalty, not
-   counted as a retirement) and writes a jump from its entry to its exit stub 0 (exit 0
-   resumes at its start with nothing restored; links from other traces and its own
+   counted as a retirement) and writes a jump from its entry to its exit stub 0 (taken
+   before anything ran, with nothing restored; links from other traces and its own
    recursion links now leave there). A side trace is unlinked from its parent exit (the
    saved stub bytes come back), whose counter starts over so it may grow a new side trace. A
    trace on the native stack that called the code making the change is past its first such

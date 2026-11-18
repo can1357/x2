@@ -21,8 +21,14 @@ placement, and PLAN.md D6 forbids per-instruction flag checks in the normal tabl
   frame and a shadow stack of frames (see `docs/contracts/vm.md` §12.1).
 - Frame objects keep one identity per live frame while tracing is on, or after `f_trace`
   was assigned (so `bdb.set_trace`, which assigns `f_trace` before `settrace`, works).
-- Registrations are per thread: x2 has one mutator thread, so the all-thread setters act
-  on it.
+- As in CPython, `sys.settrace`/`sys.setprofile` functions and the shadow stack are per
+  thread (the per-thread `StateKey` `trace.roots`, `TraceState` in the swapped thread fields),
+  while `sys.monitoring` tool names, callbacks and event sets are per interpreter
+  (`trace.tools`, `VmThread::monitoring`). A change of a tool's event sets bumps a generation;
+  `VmThread::switch_thread` ends with `trace::after_switch_in`, one compare unless the
+  generation moved or `_settraceallthreads`/`_setprofileallthreads` wrote the parked thread's
+  adapter, in which case stepping turns on or off there and the shadow stack is rebuilt before
+  the thread's first event (Threads3, Nov 18).
 
 ## Deviations from CPython
 

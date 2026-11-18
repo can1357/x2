@@ -1,7 +1,8 @@
 # Subinterpreters
 
-Status: batches S1–S4 implemented (`target/x2-w15`); S5–S7 open (S7 already works: threads
-landed with ADR 0088, `InterpreterPoolExecutor` passes CPython's tests). Record:
+Status: batches S1–S4 implemented (`target/x2-w15`), S5 (C API per interpreter, ADR 0113) on
+disk; S6 and S7 done (threads landed with ADR 0088, `InterpreterPoolExecutor` passes CPython's
+tests). Record:
 [ADR 0089](../adr/0089-subinterpreters-one-vmthread-per-interpreter.md). This document says what
 state an interpreter owns in x2, how CPython 3.15's `_interpreters`, `_interpqueues`,
 `_interpchannels` and `concurrent.interpreters` map onto it, which process-global state assumes one
@@ -40,7 +41,7 @@ interpreter-neutral Rust data (`XiData`, §6), exactly the role of CPython's `_P
 | Recursion limit, switch interval | per `VmThread` | per interpreter | oracle: both 1000 / 0.005 in a fresh sub |
 | Signals, signal handlers | main interpreter's main thread | same | §5 |
 | `atexit` | per interpreter (`atexit.callbacks` StateKey); runs at `destroy` | same | oracle: `atexit` callbacks of a sub run when it is destroyed |
-| C API binding | **main interpreter only** (S5 makes it per interpreter) | per interpreter | §7 |
+| C API binding | per interpreter that loads an extension; one C API lock (ADR 0113) | per interpreter | §7 |
 
 ## 3. `concurrent.interpreters` on x2
 
@@ -243,25 +244,53 @@ channel), `ChannelInfo` a struct sequence built in Rust; ids and registered end 
 registered classes (`_register_end_types`). Destroying an interpreter releases its ends and
 applies its items' unbound ops.
 
-## 7. C API per interpreter
+## 7. C API per interpreter (ADR 0113)
 
-Today the binding is process-global and bound to the first interpreter that loads an extension
-(`capi::init`, `lib.rs:165`). Until S5, the C API is bound only to the main interpreter:
-`capi::init` refuses a subinterpreter, and `_imp.create_dynamic` in a subinterpreter raises
-`ImportError: module X does not support loading in subinterpreters` *before* touching the library
-or the extension cache. This is CPython's result for every single-phase module and for modules that
-declare `Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED` (numpy's `_multiarray_umath`, which re-enables
-numpy's `TestSubinterpreterTeardown`), and a deviation for multi-phase modules that declare
-per-interpreter-GIL support (`_decimal`, `_elementtree` built from CPython C fall back to their
-pure-Python modules in a subinterpreter).
+Every interpreter that loads an extension gets a *binding* (`crates/capi/src/binding.rs`): its
+`CapiState`, the runtime area's `RuntimeState` and `PyInterpreterState`, its `GilShared` values
+and its copies of the *regions*. An interpreter that never loads one has no binding and pays
+nothing.
 
-S5 (per-interpreter C API): `CapiState`, `RT`, the TLS registries and `RuntimeState` move into a
-per-`VmThread` record (a `StateKey`-owned box) switched by attach/detach; static C objects
-(singletons, static types, exceptions) stay process-wide C memory, but their x2 counterpart is
-looked up per interpreter (`CapiState.bindings` already maps x2 → C; the reverse for statics
-becomes a per-interpreter table instead of the fields of the static struct); `Py_NewInterpreter*`,
-`Py_EndInterpreter`, `PyInterpreterState_New`/`Delete` go through `vm::interpreters`; module slots
-`Py_mod_multiple_interpreters` are honoured; multi-phase module state is per module object already.
+- **One C API lock**, made by the second binding of the process (a process binding one
+  interpreter never has it). The second binding joins the first binding's GIL
+  (`vm::gil::Gil::join_from`, waiting for that GIL with the new lock held) and its own
+  (`Gil::join`); later bindings join their own: every take of a joined GIL then also takes the C
+  API lock and runs the binding switch; every release releases it first. Interpreters with
+  extensions run one at a time; interpreters without keep their own GIL. Lock order: own GIL,
+  then the C API lock (the one exception is `join_from`, whose GIL's threads do not take the
+  lock yet). A waiter on the C API lock asks the holder to drop it through the holder's poll
+  word. After `fork()` the bound interpreters join a fresh lock, held by the forking thread when
+  its interpreter is bound.
+- **Switching** (`binding::on_take`, only when the lock passes to another binding): the
+  regions are saved into the binding that ran last and the new binding's contents (or the
+  pristine bytes) are copied in; `RT`/`STATE`/`BOUND_VM`, `runtime::RUNTIME` and the `GilShared`
+  key are published; the OS thread's `THIS`/`ATTACHED` records become those it has in the new
+  binding (`runtime::sync_thread`).
+- **Regions** are static C memory with per-interpreter contents, registered with their
+  pristine bytes before the first write: every static type object bound by `bind_static`
+  (builtins and adopted statics) or readied by `PyType_Ready`, each `PyExc_*` pointer, the
+  `datetime` C API table and kept `timezone` type, and each Argument Clinic `_PyArg_Parser`
+  (its cached keyword tuple). An extension's static type is readied once per interpreter that
+  uses it.
+- **Loading** (`dynload.rs`): in a subinterpreter, a module known to be single-phase is refused
+  at once; otherwise the library is opened, a PEP 793 export hook runs in the subinterpreter,
+  and a `PyInit_*` hook runs in the main interpreter (`vm::interpreters::enter_main`, binding
+  it if needed). A single-phase result is fixed up and cached there and refused in the
+  subinterpreter; a definition is turned into a module in the subinterpreter after the
+  `Py_mod_multiple_interpreters` check (`vm::interpreters::allows_extension`). An init function
+  that fails is reported as unraisable in the main interpreter and the subinterpreter gets
+  `ImportError: failed to import from subinterpreter due to exception`.
+- **Interpreter end**: a teardown hook registered last (so it runs first) calls `m_clear` and
+  `m_free` of every live module with state hooks (`module::finalize_all`); the runtime area's
+  teardown frees its records; the binding's teardown drops the static type records, puts the
+  pristine region contents back, leaves the C API lock and frees the `GilShared` values.
+- **States**: `PyInterpreterState` per binding (`id` = interpreter id, own dict);
+  `PyInterpreterState_Head`/`Next` list the bound interpreters newest first and the main one
+  last (CPython's order); `PyGILState_Ensure` from a thread without a thread state adopts it
+  into the main interpreter; pending calls and signal checks belong to the main interpreter.
+- **Not provided**: `Py_NewInterpreter*`/`Py_EndInterpreter` (embedding code switching its own
+  thread between interpreters) keep their error status; single-phase modules are refused also
+  in legacy subinterpreters (objects cannot be shared between heaps).
 
 ## 8. Running another interpreter
 

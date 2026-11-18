@@ -1457,6 +1457,11 @@ The common native buffer entry points are:
   contiguous span (or gathers strides) for a native callback that cannot run Python.
 - `buffer::with_bytes_rt(rt, value, body: impl FnOnce(&mut Rt, &[u8]) -> PyResult<R>)`:
   Python-capable variant; mutable backing storage is snapshotted to avoid aliased Rust slices.
+- `buffer::with_contiguous_export(rt, value, body)` acquires `PyBUF_SIMPLE`, pins the
+  C-contiguous span for `body(&mut Rt, *const [u8])`, and releases it on success or error.
+  The address is stable, not the contents. A consumer must finish any Rust borrow before
+  reentering Python. `ctypes.from_buffer_copy` uses this to pin before converting the
+  offset, audit the real export address/length/offset, then copy only the requested record.
 - `buffer::memoryview(rt, exporter) -> PyResult<Value>` implements `memoryview(exporter)`.
   `buffer::memoryview_with_flags(rt, exporter, flags)` creates a view from exactly one
   acquisition with the consumer's precise flags; it does not reacquire with `FULL_RO`.
@@ -1474,6 +1479,11 @@ allowed. `memoryview.release()` and context-manager exit drop their own lease im
 live slices, casts and other derived views keep their own shared lease. A view with outstanding
 native exports cannot be released (`BufferError: memoryview has N exported buffers`).
 Native guards and operation-local export descriptors always release before returning.
+
+Regex scanners retain one export for the scanner's lifetime. A match retains the original
+subject and byte offsets, not a private snapshot. Extracting a participating group from a
+buffer reacquires the source and copies the captured range. In-place writes are visible
+through a readonly alias; no Rust slice of mutable storage spans a callback or GIL handoff.
 
 Unlike CPython's reference-counted temporaries, an unreachable memoryview can keep its exporter
 locked until collection. This is an accepted tracing-GC deviation: use explicit `release()` or

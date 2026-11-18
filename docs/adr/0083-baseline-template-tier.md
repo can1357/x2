@@ -66,6 +66,74 @@ area per engine (§10.3).
   code is reached through a patchable hook in the baseline code. Traces whose side exits dominate
   can be retired in favour of the baseline floor (VmJit policy).
 
+## x86-64 port (2026-11-18, x2-w25)
+
+The bar for porting held on x2-w25 (arm64, `--jit=off` against `--jit=off --baseline=on`,
+instructions retired): richards −29.3 %, raytrace −23.3 %, nqueens −13.4 %, method_calls
+−11.1 %, deltablue −10.8 %; every other kernel faster or flat except fannkuch +0.3 %. fannkuch
+has 725 k template misses: `GET_ITEM_K` with a slice constant (`perm[:]`) compiled the int-index
+template, which can never hit. A constant key that is not an int now compiles as a generic step.
+
+Decision: **two hand-written backends over one shared, target-independent half**, not a shared
+template description.
+
+- `baseline/plan.rs` holds what does not depend on the ISA: the layout constants the templates
+  read, the generic-run analysis (`Runs`), the attribute plans (`plans`, `Hit`), the
+  arithmetic forms (`Arith`, `Form`) and the quickening rules. Both backends decide the same
+  instructions as templates from it, so the template set cannot drift.
+- `baseline/arm64.rs` and `baseline/x64.rs` each hand-write the templates and the runtime stubs
+  (entry, trampoline, exits, transfer, the helper stubs). A shared template description (an IR
+  lowered per ISA) would have meant rewriting the tuned arm64 tier that the corpus already
+  passes and that its counts are measured on, for templates that are mostly a dozen
+  instructions whose best shape differs per ISA (`ccmp`, `cbz`/`tbz`, load pairs on arm64;
+  memory operands, `cmov`, `idiv`'s fixed registers on x86-64). The cost of the choice is one
+  more template to write per new opcode; `plan.rs` keeps the decisions in one place.
+- x86-64 register plan (System V): the shared block `rbx`, BASE `r13`, KBASE `r14`, TH `r15`,
+  all callee-saved, so they survive the C helpers. The threaded handlers'
+  `rust-preserve-none` registers are pc `r12`, BASE `r13`, KBASE `r14`, table `r15`, th `rdi`,
+  ins `rsi`; a generic step and an exit move TH and the table into place. The dispatch table
+  (0 in a trampoline activation), the quick-step table and the generic step's saved BASE/KBASE
+  live in the activation frame at `[rsp]` (56 bytes, keeping `rsp` 16-byte aligned at every
+  `call`). Branches are `rel32`; the runtime stubs are linked by patching the field.
+
+## Default policy revisited (2026-11-18, w26-linux)
+
+Proposal: **`--baseline=on` becomes the default while the tracing JIT is off** (the default
+today); `--jit=on` keeps the tier off until function-entry traces link into baseline code
+(design §9.3, E2).
+
+- **Tier alone** (`--jit=off` → `--jit=off --baseline=on`, instructions, w26-linux x86-64):
+  count_loop −47 %, fib −42 %, richards −39 %, binary_trees −37 %, raytrace −29 %,
+  spectral_norm −23 %, float_ops −23 %, nqueens −22 %, method_calls −21 %, chaos −20 %,
+  json_encode −20 %, deltablue −18 %, attr_access −16 %, str_concat −11 %, nbody −11 %,
+  list_comprehension −7 %, fannkuch −6 %; generators, dict_churn, exceptions_hot within
+  ±0.1 %. arm64 (x2-w25) agrees except fannkuch +0.3 %, fixed after w25. The corpus passes
+  in every baseline mode on arm64, macOS-x64 and Linux with no failure beyond plain.
+- **Wall time** (w26-linux, best of 5, Xeon w9-3495X under load; speed-up over CPython 3.15
+  for `--jit=off` → `--jit=off --baseline=on`): geomean x1.55 → x1.90 (20 kernels); fib
+  x1.68 → x3.26, method_calls x1.51 → x2.06, richards x1.92 → x2.66, spectral_norm x1.47 →
+  x2.23, count_loop x3.31 → x5.69, binary_trees x2.22 → x3.20; deltablue x0.96 → x0.99 (its
+  −18 % instructions buy 4 % wall); no kernel slower. `--jit=on` is x5.12.
+- **Tier with the JIT** (`--jit=on` → `--jit=on --baseline=on`): fib +116 %, binary_trees
+  +68 %, fannkuch +16 %, richards +14 %, deltablue +9 %, nbody +7 %, json_encode +3 %; the rest
+  within ±0.3 %. Two causes:
+  - The entry trip compiles baseline code and the tier owns the function's entry anchor
+    (`Engine::baseline_trip`), so no function-entry trace is ever recorded: the recursive
+    kernels (fib, binary_trees) lose the trace that carries them.
+  - A loop trace inside a compiled function is entered from the back-edge's `enter_trace`
+    helper, and every call of that function from a trace or the interpreter pays a tier
+    activation: nbody's `advance` (134,900 calls, ~840 instructions each), richards'
+    `Handler.run` and `Worker.run` (366,583 activations).
+  Until §9.3's `link_trace` exists and the entry trip prefers an entry trace when the JIT is
+  on, the two tiers do not compose.
+- **Flat kernels** compile nothing: the cost model's verdict is "interpret" for every function
+  (`--jit-dump=trace`). Forced compilation (`--baseline=always`) shows why: generators run
+  ITER_NEXT_GEN 36.8 M, YIELD 28.1 M, SEND 9.7 M generic steps (+24 % instructions forced);
+  dict_churn SET_ITEM_DICT 19.8 M, GET_ITEM_DICT 14.4 M, ITER_NEXT_NATIVE 4.9 M, DEL_ITEM
+  4.8 M (+9 %); exceptions_hot EXC_ENTER/EXC_MATCH/EXC_LEAVE 1.8 M each, RAISE 1.2 M and 1.2 M
+  re-entries after each raise (−2 %). Templates for exact-dict get/set and generator resume
+  are what these need.
+
 ## Default policy (2026-11-18, x2-w20)
 
 Recommendation: keep `--baseline=off` as the default; `--baseline=on` stays opt-in.
@@ -84,7 +152,6 @@ Recommendation: keep `--baseline=off` as the default; `--baseline=on` stays opt-
     the interpreter's return has no way back into compiled code, and its later calls pay tier
     transitions. deltablue makes 2.9 M of them.
   The goal is not met: nqueens gains nothing (generator code is not compiled), and deltablue
-  and raytrace are far from 10 % better. x86-64 has no backend (`SUPPORTED = false`, so the
-  flag does nothing there), and the port waits for arm64 to win everywhere.
+  and raytrace are far from 10 % better. The x86-64 port is described in "x86-64 port" above.
 - **Flip the default** when a frozen build shows no kernel above the interpreter on arm64 with
   the tier on, and the x86-64 port passes the corpus in every baseline mode.

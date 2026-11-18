@@ -1,5 +1,7 @@
 # 0081 — The stdlib `dis` prints x2 listings
 
+> Superseded by ADR 0094: `dis.dis` prints the CPython-vocabulary view of x2 code; `_x2.dis` keeps the register listing.
+
 ## Context
 
 ADR 0011 keeps CPython bytecode off x2 code objects; ADR 0031 added `_x2.dis` and kept the

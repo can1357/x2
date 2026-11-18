@@ -267,7 +267,7 @@ Every plan has a `version` the hit compares, so `--deopt-stress` poisons `versio
   exact str, list, tuple or dict and `ord` of an exact one-character str inline, a leaf;
   any other argument runs the body.
 - `CALL_METHOD_NATIVE` with the `LIST_APPEND` flag (`list.append(x)`): an exact, unwatched
-  list with spare capacity appends inline (`list::append_within_capacity`, a leaf); a full or
+  list with spare capacity appends inline (`list::append_unwatched`, a leaf); a full or
   watched list grows through `list::append` in the generic variant, without the descriptor's
   entry decoding. Other descriptors bail at once (their hits call the body).
 

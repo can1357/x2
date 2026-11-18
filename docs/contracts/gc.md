@@ -145,6 +145,7 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
      - **Cycles.** The objects of one strongly connected set (a cycle) are queued together, in registration order.
      - **Ties.** Among sets free to go next, the one holding the earliest registration goes first, so unrelated objects keep registration order.
      - The order is deterministic: it depends only on registration order and on the order trace functions report references.
+     - **Cost.** One depth-first walk of the dead subgraph (iterative Tarjan): each object's children are traced once; the walk's state is one address→index map and flat arrays of 32-bit indices (low links, components, child lists), about 40–60 bytes per object, released when the order is computed.
   3. **Sweep.**
 - **Running finalizers.** Queued objects are roots until popped. The heap never runs them. `collection_finished` sees `HeapStats::finalizers_pending > 0`, and the embedder requests `Thread::POLL_WEAKREF`, the single "collector queues" poll bit (no separate finalizer bit).
   - At the next safe point the vm runs weak-reference callbacks first, then pops finalizers one by one with `Heap::pop_finalizer()`. Each popped object stays alive through the native local that holds it.

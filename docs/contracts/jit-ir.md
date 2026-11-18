@@ -806,6 +806,26 @@ marker. Image-slot values never sink (`opt::sink`), and a `CALLG` snapshot never
 generator marker (`CALLG` aborts a generator frame). The loop optimiser merges the loop snapshot's entries
 into body snapshots up to a generator marker, and copies the marker and its entries as they are.
 
+**Running snapshots (ADR 0117).** A snapshot taken inside a function frame the trace inlined
+above inlined generator bodies has the flag `SNAP_GEN_RUNNING` (0x04) and the layout
+`[stores] [loop-frame entries] G1 [image entries] … Gk [image entries] F1 [stack entries] … Fn
+[stack entries]`: generator markers first, then the function frame markers of the frames above
+the innermost body, whose value entries are value-stack slots relative to the loop BASE again
+(bounded by `topslot`). Every generator marker (both layouts) carries its consumer: word 1's
+`aux` is the consuming instruction's A (`SnapEntry::consumed_generator`), word 2's flags are
+the `FrameInfo` flags of the `GEN` frame that instruction's resume pushes (`SEND` 0,
+`ITER_NEXT` `INFO_ITER_RESUMER`, plus `INFO_ITER_WIDE` after a `WIDE` prefix); suspended
+snapshots ignore both, and the dump prints them as `G:ref/resume/top/A/flags` when not 0.
+`Gi`'s frame base is its consumer's base plus the consumer's frame size plus
+`FRAME_HEADER_SLOTS`; `F1`'s base is `Gk`'s plus the call window. `depth` counts both kinds of
+marker; `topslot` covers the innermost frame's live top and every generator frame's extent.
+Restore: images as step 1 above (each record's top is the body's live top at its call or
+consuming instruction), then, outermost first, each generator pushed as the running `GEN`
+frame its consumer's resume pushes (`vm::generator::push_traced`, `ret` = the word after the
+consuming instruction), then the stack entries, the `F` headers above `Gk`'s frame,
+`th.depth += n`, the resume point in the innermost `F`. Only the Rust restore handles them (no
+fast exit block); the engine records no side trace from them.
+
 **Native consumers** (`sum`, `any`/`all`, `min`/`max`, `list`, `tuple`, `set`, `dict`,
 `sorted`, `''.join` over a generator): `generator::consume` runs the generator's frame in a
 nested driver, and in that frame each `YIELD` hands the item to the sink and continues at the
@@ -1071,6 +1091,9 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 84 `LIST_BARRIER` | `list_barrier` | `(th, list, index: i64)` | nil | STORE | remember the appended or overwritten list slot |
 | 85 `DICT_BARRIER` | `dict_barrier` | `(th, dict, index: i64)` | nil | STORE | remember an overwritten ordered entry |
 | 86 `DICT_ITER_NEXT` | `dict_iter_next` | `(it, end_only: i64)` | ptr | STORE | one step of an exact forward dict key/value/item iterator (`objects::dict::next_entry_slot`): the address of the entry's key word (the value word follows), loaded by `ALOAD`s right after the call; 0 when exhausted (the dict released, sticky), 1 when the step raises (nothing moved). Guarded `UGT 1` for an entry; a recorded exhaustion passes `end_only` 1 (the step is taken only when it finds the end, else 1 and nothing moved) and guards `EQ 0`: every rejected outcome leaves the iterator as it was. The item row is a `NEWTUPLE` emitted before the call (sunk unless it escapes) |
+| 94 `RANGE_ITER` | `range_iter` | `(th, start, stop, step)` | val | ALLOC | `iter(range(start, stop, step))` of immediate ints without the range (`objects::range::iter_small`): the loop frame's `CALL` of `range` and the `GET_ITER` of its result right after (the range dead after it) fuse (`FreshKind::Range`, `Recorder::fuse_previous`): the call's IR is rolled back and this helper made instead, `MISSING` (zero step, other parts, `MemoryError`; nothing pending) guarded `NE MISSING` on the call's snapshot |
+| 95 `CONSUMER_BUILD` | `consumer_build` | `(th, op: i64, items)` | val | ALLOC | `sorted` (op 0), `set` (1), `frozenset` (2) or `dict` (3) of the tuple an inlined consumer collected (`record/consume.rs`), when that runs no Python: numbers or exact strs to sort, numbers, exact strs or `None` to hash, exact pairs with such keys for `dict`; `MISSING` otherwise or on `MemoryError` (nothing pending), guarded `NE MISSING` under the mark's snapshot |
+| 89 `POW` | `pow` | the C library's `(x: f64, y: f64)` | flt | pure | `x ** y` with a constant finite nonzero exponent (`record::arith::flt_pow`): `x > 0.0` guarded first and the result `< inf` after (an overflow exits; the interpreter raises `OverflowError`); there it is exactly `float.__pow__` |
 | 34 `GEN_NEXT` | `gen_next` | `(th, iterator)` | val | all | `next()` of a generator (or any iterator): item, `MISSING` (exhausted) or `ERR`; the outcome guard follows on a snapshot taken after the call (`Recorder::snap_after`), never the pre-call one |
 | 26 `ALLOC_OBJECT` | `alloc_object` | `(th, class: *mut GcHeader, slots: i64)` | val | ALLOC | unsunk `NEWOBJ`: `instance::new(class)` with its first `slots` inline values bound to `None` (as an exit's unsink binds them); `MISSING` (exception cleared) on failure or when `slots` exceeds the class's inline capacity |
 
@@ -1358,7 +1381,11 @@ arm64 defers the snapshot of `ADDOV`/`SUBOV` whose snapshot no later guard has a
 result may then take the register of an operand that dies there but the snapshot restores (a
 loop-carried value updated in place, so the `LOOP` shuffle needs no moves); the overflow branch
 goes to an *undo island* entry (two words reserved per such instruction between the loop branch
-and the stub block) that recomputes the operand and branches to the stub. A `SINK` entry
+and the stub block) that recomputes the operand and branches to the stub. x86-64 does the same
+(`int_arith_undoable`): twelve bytes per such instruction between the loop branch and the stub
+block, filled with `int3` and written when the instruction is assembled (`Emitter::emit_at`):
+`sub`/`add` of the other operand or immediate, then `jmp rel32` to the stub; only when the
+operand shares the result's register (otherwise `mov dst, a` keeps it). A `SINK` entry
 restores as `Loc::Sunk(i)` with `ExitSnapshot::sunk[i]` built from `ir::sunk::sunk_object`
 (stores of raw IR type keep `ty: None`); `CALLG` with a `SINK` entry and a side trace of an exit
 with one abort with `BadIr`.
@@ -1540,9 +1567,89 @@ Stores, allocations, `CALLA`/`CALLS`/`CALLG` and structural instructions are alw
 | Pass | Entry point | Order and contract |
 |---|---|---|
 | FOLD/CSE (VmTrace) | `opt::Opt::emit` | on every emitted instruction; calls the `MemOpt` hook for loads and stores |
-| memory (`opt::mem`, LuaJIT `lj_opt_mem.c`) | `Mem::new(calls)` installed with `Opt::set_mem`; `forward_load`, `eliminate_store`, `alias`, `obj_alias`, `barrier_needed` | store-to-load forwarding and redundant-load elimination (may append a `BOX`/`UNBOX` between boxed and typed views), dead-store elimination; stateless (each call scans the IR backwards), never rewrites a store below `LOOP`; off in register mode. Kill rules: aliasing stores; `CALLS`/`CALLG` kill mutable memory and version fields; `CALLN`/`CALLL`/`CALLA`/allocations kill only the thread's fields; immutable tuple fields and items, `rangeit.step`, `method.func`/`method.self` and `gen.func` live forever; tuple items, list items, generator image slots and dict entries never alias each other; `th.poll`, `hdr.gc`, volatile `XLOAD`s are never forwarded. Barrier elimination: FOLD drops an `OBAR obj` when `barrier_needed` is false, i.e. no store since the last collection point (allocation, `CALLA`/`CALLS`/`CALLG`, `LOOP`) or the last `OBAR obj` may write a heap reference into `obj` (stored values of type `none`/bool/`int`/`flt`/raw scalar, or an immediate `KVAL`, never need one); barriers follow their stores. Indexed `ABAR` writes cover only their physical entries; they do not subsume whole-owner barriers. Neither the generational nor the incremental collector needs the overwritten value: logging the destination of a new heap edge suffices (gc.md §(b)–(c)) |
-| DCE (`opt::dce`, LuaJIT `lj_opt_dce.c`) | `dce(&mut buf) -> usize` | marks snapshot values and operands of kept instructions; keeps guards, stores, calls with effects, `LOOP`/`PHI`; unused instructions become `NOP`, chains are rebuilt; run when the recorder closes a loop, before loop optimisation |
+| memory (`opt::mem`, LuaJIT `lj_opt_mem.c`) | `Mem::new(calls)` installed with `Opt::set_mem`; `forward_load`, `eliminate_store`, `alias`, `obj_alias`, `barrier_needed` | store-to-load forwarding and redundant-load elimination (a stored `BOX x` read through the typed view is `x`, a stored `UNBOX y` read boxed is `y`, unless the stored value carries the `PHI` flag; otherwise it appends a `BOX`/`UNBOX` between the views; in loop optimisation the pre-roll `x` then becomes a typed loop-carried `PHI`), dead-store elimination; stateless (each call scans the IR backwards), never rewrites a store below `LOOP`; off in register mode. Kill rules: aliasing stores (two objects a guard `NE a b` before the access proved different never alias, `alias_at`, §11.1; raw memory of a known region, a frame slot at `BASE` plus a constant or a summing sink's native state, never aliases a field, an inline value, an item of a known heap array or the other region, §11.1); `CALLS`/`CALLG` kill mutable memory and version fields; `CALLN`/`CALLL`/`CALLA`/allocations kill only the thread's fields; immutable tuple fields and items, `rangeit.step`, `method.func`/`method.self` and `gen.func` live forever; tuple items, list items, generator image slots and dict entries never alias each other; `th.poll`, `hdr.gc`, volatile `XLOAD`s are never forwarded. Barrier elimination: FOLD drops an `OBAR obj` when `barrier_needed` is false, i.e. no store since the last collection point (allocation, `CALLA`/`CALLS`/`CALLG`, `LOOP`) or the last `OBAR obj` may write a heap reference into `obj` (stored values of type `none`/bool/`int`/`flt`/raw scalar, or an immediate `KVAL`, never need one); barriers follow their stores. Indexed `ABAR` writes cover only their physical entries; they do not subsume whole-owner barriers. Neither the generational nor the incremental collector needs the overwritten value: logging the destination of a new heap edge suffices (gc.md §(b)–(c)) |
+| DCE (`opt::dce`, LuaJIT `lj_opt_dce.c`) | `dce(&mut buf) -> usize` | first points plain snapshot entries holding `BOX x` of an `int`/`flt`/`bool` `x` (no `PHI` flag on either) at `x` (exits box typed entries; a box kept only for snapshots dies); marks snapshot values and operands of kept instructions; keeps guards, stores, calls with effects, `LOOP`/`PHI`; unused instructions become `NOP`, chains are rebuilt; run when the recorder closes a loop, before loop optimisation |
 | loop optimisation (VmDunder) | `opt::loop_` | after DCE |
 | narrowing (`opt::narrow`, after LuaJIT's induction-variable narrowing) | `narrow(&mut buf) -> usize` | after loop optimisation: an `ADDOV`/`SUBOV x, k` with a `KINT k` becomes `ADD`/`SUB` (guard flag cleared, chains rebuilt) when an int compare guard on `x` proves the result in range at that point: `x < n` for `k = 1` (`x > n` for subtracting 1), or `<`/`<=`/`>`/`>=` against a constant `n` with room for `k`. The guard must come earlier in the same part of the trace, or in the pre-roll on loop-invariant `x` and `n`; for a loop-carried `x` (`PHI x, y`) in the body, guards on `x` in the pre-roll and on `y` in the body against the same loop-invariant `n`. Off in register mode |
 | sinking (`opt::sink`, LuaJIT `lj_opt_sink.c`) | `sink(&mut buf) -> usize` | after narrowing, before assembly, when `opt::sink::ENABLED` (§5.6) |
 | store deferral (`opt::defer`) | `defer_stores(&mut buf) -> usize` | after sinking, before assembly (§5.10) |
+
+### 11.1 Alias rules and their proof obligations (`opt::mem`)
+
+`opt::mem::alias_at(buf, a, b, at)` answers for the two locations as the instruction at `at`
+sees them; `alias` is the same without position facts (`at = None`). A `No` lets a load at
+`at` forward across the store, a store at `at` pass the store before it, and `opt::defer`
+treat the instruction at `at` as not observing a pending store. Every `No` must hold for the
+values the refs denote at `at` in every iteration in which `at` runs.
+
+**Raw regions.** A `Raw` address is split into a base and a constant offset (`ADD base k`
+with a `KI64` `k`; any other address is its own base at 0). Two addresses with one base are
+disjoint when their bytes do not overlap and the same word when offset and width agree. A base
+of known region never aliases a `Field`, an `Inline` value, an `Item` whose base has a known
+owner (`FREF tuple.item0`, `FLOAD list.items`, `FREF gen.image`, `FLOAD dict.entries`) or a
+base of the other region:
+
+- *Frame*: `BASE` (frame header words and slots of the loop frame and of the frames inlined on
+  top of it). The value stack is its own `mmap` (`vm::stack`), disjoint from the GC heap, from
+  `abi::Thread` (the `th.*` fields) and from list and dict buffers. A generator's frame image
+  is heap memory (a resume copies it onto the stack, `YIELD` copies it back), so a running
+  generator's slots are frame slots and its image is an `Item`.
+- *Sink*: the result of `FEED_FLOAT_SUM` or `FEED_INT_SUM`, the state of the `sum()` run
+  feeding the trace (`SumState`), a local of that native frame on the machine stack: neither
+  the heap nor the value stack.
+
+Any other raw base (`FLOAD th.base`, a loaded pointer, a pointer constant against a non-constant
+address) may alias everything; an `Item` of an unknown base may alias any raw address.
+
+**Identity guards.** For two references that are neither allocations nor different constants
+(`obj_alias` would say `May`), a guard `NE a b` (either operand order) with `a, b < g < at`
+proves them different at `at`; `barrier_needed` uses the same fact for an `OBAR` appended at
+`at` (a heap store into one generator's image needs no barrier on another). Obligations:
+
+- *Representation.* The verifier requires both operands of `EQ`/`NE` to have one type. For the
+  heap kinds the register holds the object's address; for `val` the boxed bits, and an
+  object's kind (its tag) is fixed at allocation (value.md V2), so `is` is bit equality (V6).
+  In both cases equal bits ⇔ the same object, so a passed `NE` proves two objects. `flt`
+  refs are never object operands (`NaN != NaN`). Only a guard counts: an `NE` without the
+  guard flag computes a value and proves nothing.
+- *Dominance.* A trace is straight-line code: an instruction at `at > g` of the same iteration
+  runs only after the guard passed. The refs are SSA, so the fact holds for the rest of that
+  iteration; the store it is compared against may come before or after `g`. Dead-store
+  elimination is the exception that does not need it: it never removes a store with a guard
+  between it and the later store (`unobserved`), so an exit always sees the memory.
+- *Back-edge.* The pre-roll runs once. In the body a pre-roll ref that is the first operand of
+  a `PHI p, q` denotes the loop-carried value, `q` of the previous iteration, so a pre-roll
+  guard `NE a b` does not by itself cover a body access. It does because `opt::loop_`
+  re-emits every pre-roll guard into the body with substituted operands (skipping only a guard
+  whose operands are both invariant, which then holds unchanged): the copy
+  `NE subst(a) subst(b)` passed in the previous iteration, and `subst(a)`, `subst(b)` are the
+  values `a` and `b` denote in this one. A pass may remove a body guard only by proving it
+  (FOLD, CSE with an identical guard); it must never remove one because the pre-roll checked
+  the same refs. A body guard never covers a pre-roll access (`g < at`).
+- *Allocations.* An allocation (sunk or not) is never decided by `NE`: `fresh_alias` decides
+  it (an object defined before it is a different one; one defined after it is the allocation
+  only if it escaped, and an identity compare is not an escape).
+- *Exits.* Position facts change which instructions the trace runs, never what an exit
+  writes: forwarding replaces a load by an earlier value and deferral writes the pending
+  store at every exit after it, so an `NE` that fails exits with memory exactly as the
+  interpreter would have it.
+
+**Class guards.** Two references that are neither allocations nor different constants are
+also different at `at` when guards before `at` proved their classes different: `EQ (FLOAD a
+hdr.type) Ka` and `EQ (FLOAD b hdr.type) Kb` with `Ka != Kb` (class addresses), or `EQ (FLOAD
+(FLOAD a hdr.type) type.version) Va` and the same for `b` with `Va != Vb`, and no instruction
+strictly between the earliest and the latest of those loads can change a class: no `CALLS`,
+no `CALLG`, no `FSTORE` to `hdr.type` or `type.version`, no raw store of unknown region.
+Obligations:
+
+- *Proof.* Were `a` and `b` one object, its `hdr.type` read twice with nothing between that can
+  assign `__class__` gives one class, whose `type.version` read twice with nothing between
+  that can modify a class gives one tag, so the two guards compared one value with two
+  different constants and one of them failed. Version tags need not be unique across classes.
+- *What changes a class.* `__class__` assignment and class modification (attribute stores on
+  a class, `__bases__`) run only in the interpreter (`CALLG`) or in a helper that may store or
+  run Python (`CALLS`); no recorder path stores `hdr.type` or `type.version`, and the rule
+  rejects such stores anyway. `CALLN`, `CALLL`, `CALLA` and allocations change no class (the
+  same assumption as the `Version` lifetime of `type.version`, which only `CALLS`/`CALLG` kill).
+- *Position and back-edge.* As for `NE`: the facts are about object identity, valid wherever
+  the guards ran before `at`; loop bodies get re-emitted copies of the class guards.
