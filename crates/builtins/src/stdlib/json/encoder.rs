@@ -1,5 +1,5 @@
 //! `_json.Encoder` (`make_encoder`): `CPython`'s one-shot JSON encoder, writing every
-//! fragment into one code-point buffer.
+//! fragment into one output buffer.
 
 use abi::Value;
 use objects::descr::{self, MemberAccess};
@@ -12,8 +12,7 @@ use objects::{
 use vm::VmThread;
 
 use super::{
-    Bound, FastEscape, add_note, escape_ascii_into, escape_into, fast_escape, missing,
-    qualified_type_name,
+    Bound, FastEscape, Output, add_note, fast_escape, missing, qualified_type_name, quote_into,
 };
 
 const MARKERS: usize = 0;
@@ -51,14 +50,6 @@ fn field(rt: &Rt, this: Value, index: usize) -> Value {
     rt.fields(this).expect("encoder instance").get(index)
 }
 
-fn push_ascii(out: &mut Vec<u32>, text: &str) {
-    out.extend(text.bytes().map(u32::from));
-}
-
-fn push_str(out: &mut Vec<u32>, text: Gc<string::Str>) {
-    out.extend(string::code_points(text));
-}
-
 /// One encoder call's configuration and output.
 struct Encode {
     markers: Option<Gc<dict::Dict>>,
@@ -66,14 +57,14 @@ struct Encode {
     encoder: Value,
     fast: Option<FastEscape>,
     indent: Value,
-    key_separator: Vec<u32>,
-    item_separator: Vec<u32>,
+    key_separator: Gc<string::Str>,
+    item_separator: Gc<string::Str>,
     sort_keys: bool,
     skipkeys: bool,
     allow_nan: bool,
     /// `'\n' + indent * (initial + k)` for each nesting depth `k` reached so far.
-    newline_indents: Vec<Vec<u32>>,
-    out: Vec<u32>,
+    newline_indents: Vec<Output>,
+    out: Output,
 }
 
 impl Encode {
@@ -90,7 +81,7 @@ impl Encode {
                 ));
             };
             let mut next = self.newline_indents.last().expect("level zero").clone();
-            push_str(&mut next, indent);
+            next.text(indent);
             self.newline_indents.push(next);
         }
         Ok(())
@@ -106,12 +97,12 @@ impl Encode {
             out,
             ..
         } = self;
-        out.extend_from_slice(&newline_indents[level]);
+        out.append(&newline_indents[level]);
     }
 
     /// Writes the separator between items at `level` (with its newline indent when indented).
     fn write_item_separator(&mut self, level: usize) {
-        self.out.extend_from_slice(&self.item_separator);
+        self.out.text(self.item_separator);
         if self.indented() {
             self.write_newline_indent(level);
         }
@@ -120,8 +111,7 @@ impl Encode {
     /// `encoder_encode_string`, appended directly.
     fn write_string(&mut self, rt: &mut Rt, text: Value) -> PyResult<()> {
         match (self.fast, Gc::<string::Str>::downcast(text)) {
-            (Some(FastEscape::Ascii), Some(text)) => escape_ascii_into(text, &mut self.out),
-            (Some(FastEscape::Unicode), Some(text)) => escape_into(text, &mut self.out),
+            (Some(mode), Some(text)) => quote_into(text, mode, &mut self.out),
             _ => {
                 let encoded = rt.call(self.encoder, &[text])?;
                 let Some(encoded) = Gc::<string::Str>::downcast(encoded) else {
@@ -133,18 +123,13 @@ impl Encode {
                         ),
                     ));
                 };
-                push_str(&mut self.out, encoded);
+                self.out.text(encoded);
             }
         }
         Ok(())
     }
 
-    /// `encoder_encode_float` as text.
-    fn float_text(&self, rt: &mut Rt, value: Value) -> PyResult<String> {
-        let number = float::value_of(rt, value);
-        if number.is_finite() {
-            return Ok(float::repr_text(number));
-        }
+    fn nonfinite(&self, rt: &mut Rt, value: Value, number: f64) -> PyResult<&'static str> {
         if !self.allow_nan {
             let shown = repr::repr(rt, value)?;
             let shown = Gc::<string::Str>::downcast(shown).expect("repr is a str");
@@ -162,23 +147,21 @@ impl Encode {
             "-Infinity"
         } else {
             "NaN"
-        }
-        .to_owned())
+        })
     }
 
     /// `int.__repr__` of any int instance.
     fn write_int(&mut self, rt: &mut Rt, value: Value) -> PyResult<()> {
         if value.is_int() {
             let mut buffer = [0_u8; 20];
-            push_ascii(&mut self.out, format_i64(value.as_int(), &mut buffer));
+            self.out
+                .ascii(format_i64(value.as_int(), &mut buffer).as_bytes());
             return Ok(());
         }
         let exact = int::to_exact(rt, value)?;
         let text = int::repr(rt, exact)?;
-        push_str(
-            &mut self.out,
-            Gc::<string::Str>::downcast(text).expect("int repr"),
-        );
+        self.out
+            .text(Gc::<string::Str>::downcast(text).expect("int repr"));
         Ok(())
     }
 
@@ -205,18 +188,22 @@ impl Encode {
     /// `encoder_listencode_obj`.
     fn object(&mut self, rt: &mut Rt, value: Value, level: usize) -> PyResult<()> {
         if value.is_none() {
-            push_ascii(&mut self.out, "null");
+            self.out.ascii(b"null");
         } else if value == Value::TRUE {
-            push_ascii(&mut self.out, "true");
+            self.out.ascii(b"true");
         } else if value == Value::FALSE {
-            push_ascii(&mut self.out, "false");
+            self.out.ascii(b"false");
         } else if Gc::<string::Str>::downcast(value).is_some() {
             self.write_string(rt, value)?;
         } else if is_int(rt, value) {
             self.write_int(rt, value)?;
-        } else if float::value(rt, value).is_some() {
-            let text = self.float_text(rt, value)?;
-            push_ascii(&mut self.out, &text);
+        } else if let Some(number) = float::value(rt, value) {
+            if number.is_finite() {
+                float::with_repr(number, |s| self.out.ascii(s.as_bytes()));
+            } else {
+                let text = self.nonfinite(rt, value, number)?;
+                self.out.ascii(text.as_bytes());
+            }
         } else if Gc::<list::List>::downcast(value).is_some()
             || Gc::<tuple::Tuple>::downcast(value).is_some()
         {
@@ -252,11 +239,11 @@ impl Encode {
             )
         };
         if length(value) == 0 {
-            push_ascii(&mut self.out, "[]");
+            self.out.ascii(b"[]");
             return Ok(());
         }
         let ident = self.enter(rt, value)?;
-        self.out.push(u32::from(b'['));
+        self.out.byte(b'[');
         if self.indented() {
             level += 1;
             self.ensure_indent(rt, level)?;
@@ -290,7 +277,7 @@ impl Encode {
             level -= 1;
             self.write_newline_indent(level);
         }
-        self.out.push(u32::from(b']'));
+        self.out.byte(b']');
         Ok(())
     }
 
@@ -303,11 +290,11 @@ impl Encode {
         mut level: usize,
     ) -> PyResult<()> {
         if dict::len(mapping) == 0 {
-            push_ascii(&mut self.out, "{}");
+            self.out.ascii(b"{}");
             return Ok(());
         }
         let ident = self.enter(rt, value)?;
-        self.out.push(u32::from(b'{'));
+        self.out.byte(b'{');
         if self.indented() {
             level += 1;
             self.ensure_indent(rt, level)?;
@@ -341,7 +328,7 @@ impl Encode {
             level -= 1;
             self.write_newline_indent(level);
         }
-        self.out.push(u32::from(b'}'));
+        self.out.byte(b'}');
         Ok(())
     }
 
@@ -357,9 +344,13 @@ impl Encode {
     ) -> PyResult<()> {
         let key_text = if Gc::<string::Str>::downcast(key).is_some() {
             key
-        } else if float::value(rt, key).is_some() {
-            let text = self.float_text(rt, key)?;
-            string::from_str(rt, &text)?
+        } else if let Some(number) = float::value(rt, key) {
+            if number.is_finite() {
+                float::with_repr(number, |s| string::from_str(rt, s))?
+            } else {
+                let text = self.nonfinite(rt, key, number)?;
+                string::from_str(rt, text)?
+            }
         } else if key == Value::TRUE {
             intern::intern_static(rt, "true")?
         } else if key == Value::FALSE {
@@ -389,10 +380,7 @@ impl Encode {
             self.write_item_separator(level);
         }
         self.write_string(rt, key_text)?;
-        let Self {
-            key_separator, out, ..
-        } = self;
-        out.extend_from_slice(key_separator);
+        self.out.text(self.key_separator);
         if self.object(rt, value, level).is_err() {
             return Err(add_note(rt, |rt| {
                 let shown = repr::repr(rt, key)?;
@@ -541,19 +529,23 @@ fn encoder_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
     let initial = number::index_isize(rt, level, Some(Exc::OverflowError))?;
     bound.finish(rt, NAME)?;
     let indent = field(rt, this, INDENT);
-    let mut newline = vec![u32::from(b'\n')];
-    if !indent.is_none() && initial != 0 {
-        // `PySequence_Repeat(indent, initial)` (empty for a negative count) after the newline.
-        let Some(text) = Gc::<string::Str>::downcast(indent) else {
-            return Err(repeat_error(rt, indent));
-        };
-        for _ in 0..initial {
-            push_str(&mut newline, text);
+    let mut newline_indents = Vec::new();
+    if !indent.is_none() {
+        let mut newline = Output::new(1);
+        newline.byte(b'\n');
+        if initial != 0 {
+            // `PySequence_Repeat(indent, initial)` (empty for a negative count).
+            let Some(text) = Gc::<string::Str>::downcast(indent) else {
+                return Err(repeat_error(rt, indent));
+            };
+            for _ in 0..initial {
+                newline.text(text);
+            }
         }
+        newline_indents.push(newline);
     }
     let separator = |rt: &Rt, index: usize| {
-        string::code_points(Gc::<string::Str>::downcast(field(rt, this, index)).expect("str"))
-            .collect::<Vec<u32>>()
+        Gc::<string::Str>::downcast(field(rt, this, index)).expect("str")
     };
     let mut encode = Encode {
         markers: Gc::<dict::Dict>::downcast(field(rt, this, MARKERS)),
@@ -566,11 +558,11 @@ fn encoder_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
         sort_keys: field(rt, this, SORT_KEYS) == Value::TRUE,
         skipkeys: field(rt, this, SKIPKEYS) == Value::TRUE,
         allow_nan: field(rt, this, ALLOW_NAN) == Value::TRUE,
-        newline_indents: vec![newline],
-        out: Vec::new(),
+        newline_indents,
+        out: Output::new(0),
     };
     encode.object(rt, object, 0)?;
-    let text = string::from_code_points(rt, &encode.out)?;
+    let text = encode.out.finish(rt)?;
     tuple::from_slice(rt, &[text])
 }
 

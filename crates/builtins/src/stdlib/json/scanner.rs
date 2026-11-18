@@ -1,6 +1,9 @@
 //! `_json.Scanner` (`make_scanner`) and `scanstring`: `CPython`'s recursive-descent JSON
 //! decoder over the code points of one string.
 
+use std::borrow::Cow;
+use std::ops::Range;
+
 use abi::Value;
 use objects::descr::{self, MemberAccess};
 use objects::native::{self, NativeObject};
@@ -50,20 +53,71 @@ const fn hex_value(c: u32) -> Option<u32> {
     }
 }
 
+/// Python string indices address code units (never UTF-8 offsets). Latin-1 input
+/// therefore also gives us contiguous, borrowable ASCII number tokens.
+#[derive(Clone, Copy)]
+pub(super) struct Input<'a> {
+    object: Gc<string::Str>,
+    bytes: Option<&'a [u8]>,
+}
+
+impl<'a> Input<'a> {
+    pub(super) fn new(object: &'a Gc<string::Str>) -> Self {
+        Self {
+            object: *object,
+            bytes: string::narrow_units(object),
+        }
+    }
+
+    fn len(self) -> usize {
+        string::len(self.object)
+    }
+
+    fn point(self, index: usize) -> u32 {
+        match self.bytes {
+            Some(bytes) => u32::from(bytes[index]),
+            None => string::code_point_at(self.object, index),
+        }
+    }
+
+    fn append(self, range: Range<usize>, out: &mut Vec<u32>) {
+        if let Some(bytes) = self.bytes {
+            out.extend(bytes[range].iter().copied().map(u32::from));
+        } else {
+            out.extend(range.map(|i| string::code_point_at(self.object, i)));
+        }
+    }
+
+    /// Called only on a span matched by the ASCII number grammar.
+    fn number_text(self, range: Range<usize>) -> Cow<'a, str> {
+        match self.bytes {
+            Some(bytes) => {
+                // SAFETY: every matched unit is an ASCII sign, digit, point, or E/e.
+                Cow::Borrowed(unsafe { core::str::from_utf8_unchecked(&bytes[range]) })
+            }
+            None => Cow::Owned(
+                range
+                    .map(|i| char::from(string::code_point_at(self.object, i) as u8))
+                    .collect(),
+            ),
+        }
+    }
+}
+
 /// `scanstring_unicode`: decodes the JSON string whose body starts at `end` (just after
 /// the opening quote) and returns it with the index after the closing quote.
 pub(super) fn scanstring(
     rt: &mut Rt,
-    points: &[u32],
+    points: Input<'_>,
     text: Value,
     end: isize,
     strict: bool,
 ) -> PyResult<(Value, usize)> {
     let len = points.len();
-    let begin = end - 1;
     if end < 0 || end as usize > len {
         return Err(rt.raise(Exc::ValueError, "end is out of bounds"));
     }
+    let begin = end - 1;
     let mut end = end as usize;
     let mut chunks: Vec<u32> = Vec::new();
     let mut written = false;
@@ -72,7 +126,7 @@ pub(super) fn scanstring(
         let mut c = 0;
         let mut next = end;
         while next < len {
-            c = points[next];
+            c = points.point(next);
             if c == u32::from(b'"') || c == u32::from(b'\\') {
                 break;
             }
@@ -88,7 +142,7 @@ pub(super) fn scanstring(
         }
         if c == u32::from(b'"') {
             if !written {
-                let value = string::from_code_points(rt, &points[end..next])?;
+                let value = string::substring(rt, points.object, end, next)?;
                 return Ok((value, next + 1));
             }
         } else if c != u32::from(b'\\') {
@@ -99,7 +153,7 @@ pub(super) fn scanstring(
                 begin,
             ));
         }
-        chunks.extend_from_slice(&points[end..next]);
+        points.append(end..next, &mut chunks);
         written = true;
         next += 1;
         if c == u32::from(b'"') {
@@ -114,7 +168,7 @@ pub(super) fn scanstring(
                 begin,
             ));
         }
-        c = points[next];
+        c = points.point(next);
         if c == u32::from(b'u') {
             next += 1;
             end = next + 4;
@@ -127,8 +181,8 @@ pub(super) fn scanstring(
                 ));
             }
             c = 0;
-            for &digit in &points[next..end] {
-                let Some(value) = hex_value(digit) else {
+            for i in next..end {
+                let Some(value) = hex_value(points.point(i)) else {
                     return Err(decode_error(
                         rt,
                         "Invalid \\uXXXX escape",
@@ -142,13 +196,13 @@ pub(super) fn scanstring(
             // A high surrogate followed by an escaped low surrogate is one code point.
             if (0xd800..=0xdbff).contains(&c)
                 && end + 6 < len
-                && points[next] == u32::from(b'\\')
-                && points[next + 1] == u32::from(b'u')
+                && points.point(next) == u32::from(b'\\')
+                && points.point(next + 1) == u32::from(b'u')
             {
                 end += 6;
                 let mut low = 0;
-                for &digit in &points[next + 2..end] {
-                    let Some(value) = hex_value(digit) else {
+                for i in next + 2..end {
+                    let Some(value) = hex_value(points.point(i)) else {
                         return Err(decode_error(
                             rt,
                             "Invalid \\uXXXX escape",
@@ -188,39 +242,43 @@ pub(super) fn scanstring(
 
 /// One `scan_once` call's input and configuration.
 struct Scan<'a> {
-    points: &'a [u32],
+    points: Input<'a>,
     text: Value,
     strict: bool,
     object_hook: Value,
     object_pairs_hook: Value,
     array_hook: Value,
-    parse_float: Value,
-    parse_int: Value,
+    parse_float: Option<Value>,
+    parse_int: Option<Value>,
     parse_constant: Value,
     memo: Gc<dict::Dict>,
 }
 
 impl Scan<'_> {
-    const fn skip_whitespace(&self, mut index: usize) -> usize {
-        while index < self.points.len() && is_whitespace(self.points[index]) {
+    fn skip_whitespace(&self, mut index: usize) -> usize {
+        if let Some(bytes) = self.points.bytes {
+            return bytes[index..]
+                .iter()
+                .position(|&c| !is_whitespace(u32::from(c)))
+                .map_or(bytes.len(), |offset| index + offset);
+        }
+        let len = self.points.len();
+        while index < len && is_whitespace(self.points.point(index)) {
             index += 1;
         }
         index
     }
 
     fn at(&self, index: usize, expected: u8) -> bool {
-        self.points.get(index) == Some(&u32::from(expected))
+        index < self.points.len() && self.points.point(index) == u32::from(expected)
     }
 
     fn matches(&self, index: usize, word: &str) -> bool {
-        self.points
-            .get(index..index + word.len())
-            .is_some_and(|slice| {
-                slice
-                    .iter()
-                    .zip(word.bytes())
-                    .all(|(&c, byte)| c == u32::from(byte))
-            })
+        if let Some(bytes) = self.points.bytes {
+            bytes[index..].starts_with(word.as_bytes())
+        } else {
+            word.bytes().enumerate().all(|(i, c)| self.at(index + i, c))
+        }
     }
 
     /// `scan_once_unicode`: one JSON term at `index`.
@@ -229,7 +287,7 @@ impl Scan<'_> {
         if index >= length {
             return Err(stop_iteration(rt, index as isize));
         }
-        match u8::try_from(self.points[index]) {
+        match u8::try_from(self.points.point(index)) {
             Ok(b'"') => {
                 return scanstring(rt, self.points, self.text, index as isize + 1, self.strict);
             }
@@ -275,37 +333,36 @@ impl Scan<'_> {
     fn number(&self, rt: &mut Rt, start: usize) -> PyResult<(Value, usize)> {
         let points = self.points;
         let end = points.len() - 1;
-        let digit = |index: usize| (0x30..=0x39).contains(&points[index]);
+        let digit = |index: usize| (0x30..=0x39).contains(&points.point(index));
         let mut index = start;
-        if points[index] == u32::from(b'-') {
+        if points.point(index) == u32::from(b'-') {
             index += 1;
             if index > end {
                 return Err(stop_iteration(rt, start as isize));
             }
         }
-        if (0x31..=0x39).contains(&points[index]) {
+        if (0x31..=0x39).contains(&points.point(index)) {
             index += 1;
             while index <= end && digit(index) {
                 index += 1;
             }
-        } else if points[index] == u32::from(b'0') {
+        } else if points.point(index) == u32::from(b'0') {
             index += 1;
         } else {
             return Err(stop_iteration(rt, start as isize));
         }
         let mut is_float = false;
-        if index < end && points[index] == u32::from(b'.') && digit(index + 1) {
+        if index < end && points.point(index) == u32::from(b'.') && digit(index + 1) {
             is_float = true;
             index += 2;
             while index <= end && digit(index) {
                 index += 1;
             }
         }
-        if index < end && (points[index] == u32::from(b'e') || points[index] == u32::from(b'E')) {
+        if index < end && matches!(points.point(index), 0x45 | 0x65) {
             let exponent_start = index;
             index += 1;
-            if index < end && (points[index] == u32::from(b'-') || points[index] == u32::from(b'+'))
-            {
+            if index < end && matches!(points.point(index), 0x2b | 0x2d) {
                 index += 1;
             }
             while index <= end && digit(index) {
@@ -317,25 +374,27 @@ impl Scan<'_> {
                 index = exponent_start;
             }
         }
-        let float_type = rt.ty(BuiltinType::Float).value(rt);
-        let int_type = rt.ty(BuiltinType::Int).value(rt);
-        let custom = if is_float && self.parse_float != float_type {
-            Some(self.parse_float)
-        } else if !is_float && self.parse_int != int_type {
-            Some(self.parse_int)
+        let custom = if is_float {
+            self.parse_float
         } else {
-            None
+            self.parse_int
         };
         if let Some(function) = custom {
-            let text = string::from_code_points(rt, &points[start..index])?;
+            // CPython constructs the callback argument, even when the token spans the
+            // entire input (in contrast to scanstring's PyUnicode_Substring).
+            let text = string::from_ascii_fn(rt, index - start, |dst| {
+                if let Some(bytes) = points.bytes {
+                    dst.copy_from_slice(&bytes[start..index]);
+                } else {
+                    for (unit, i) in dst.iter_mut().zip(start..index) {
+                        *unit = points.point(i) as u8;
+                    }
+                }
+            })?;
             let value = rt.call(function, &[text])?;
             return Ok((value, index));
         }
-        // Every character of the matched number is ASCII.
-        let text: String = points[start..index]
-            .iter()
-            .map(|&c| char::from(c as u8))
-            .collect();
+        let text = points.number_text(start..index);
         let value = if is_float {
             Value::from_f64(text.parse::<f64>().expect("JSON float grammar"))
         } else if let Ok(small) = text.parse::<i64>() {
@@ -493,16 +552,19 @@ fn scanner_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
         return Err(not_a_string(rt, text));
     };
     let memo = dict::new(rt)?;
-    let points: Vec<u32> = string::code_points(string_object).collect();
+    let custom_parser = |index, builtin| {
+        let parser = field(rt, this, index);
+        (parser != rt.ty(builtin).value(rt)).then_some(parser)
+    };
     let scan = Scan {
-        points: &points,
+        points: Input::new(&string_object),
         text,
         strict: field(rt, this, STRICT) == Value::TRUE,
         object_hook: field(rt, this, OBJECT_HOOK),
         object_pairs_hook: field(rt, this, OBJECT_PAIRS_HOOK),
         array_hook: field(rt, this, ARRAY_HOOK),
-        parse_float: field(rt, this, PARSE_FLOAT),
-        parse_int: field(rt, this, PARSE_INT),
+        parse_float: custom_parser(PARSE_FLOAT, BuiltinType::Float),
+        parse_int: custom_parser(PARSE_INT, BuiltinType::Int),
         parse_constant: field(rt, this, PARSE_CONSTANT),
         memo: Gc::<dict::Dict>::downcast(memo).expect("new dict"),
     };

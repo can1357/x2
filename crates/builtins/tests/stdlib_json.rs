@@ -163,6 +163,25 @@ check("json.loads('12345678901234567890123')", '12345678901234567890123')
 check("json.loads('1' * 5000)", 'ValueError: Exceeds the limit (4300 digits) for integer string conversion: value has 5000 digits; use sys.set_int_max_str_digits() to increase the limit')
 check("json.loads('3.25', parse_float=Decimal)", "Decimal('3.25')")
 check("json.loads('42', parse_int=str)", "'42'")
+token = ''.join(['12', '34'])
+assert json.loads(token, parse_int=lambda arg: arg is token) is False
+# Halfway between consecutive binary64 values; the final decimal digit breaks the tie.
+half = '1.00000000000000011102230246251565404236316680908203125'
+for marker in ('x', 'é', '雪', '\ud800', '😀'):
+    doc = '["' + marker + '",' + half + ',' + half + '1,-0E+000,-123]'
+    assert json.loads(doc) == [marker, 1.0, 1.0000000000000002, -0.0, -123]
+    assert json.loads(doc, parse_int=str, parse_float=str) == [marker, half, half+'1', '-0E+000', '-123']
+    try:
+        json.loads(doc[:-1] + ',]')
+    except json.JSONDecodeError as e:
+        assert e.pos == len(doc) - 1
+    else:
+        raise AssertionError('accepted trailing comma')
+assert json.dumps([1e-5, 1e-4, -0.0, 1e16, 5e-324, 1.7976931348623157e308]) == '[1e-05, 0.0001, -0.0, 1e+16, 5e-324, 1.7976931348623157e+308]'
+# ensure_ascii controls escaped strings, not separators, indents or callback results.
+assert json.dumps({'a': [1, 2]}, ensure_ascii=True, separators=('\ud800', 'é')) == '{"a"é[1\ud8002]}'
+encode = _json.make_encoder(None, None, lambda s: '\udfff'+s, None, ':', ',', False, False, True)
+assert encode({'a': 1.25}, 0) == ('{\udfffa:1.25}',)
 check('json.loads(\'{"b": 1, "a": 2}\', object_pairs_hook=OrderedDict)', "OrderedDict({'b': 1, 'a': 2})")
 check('json.loads(\'{"b": 1, "a": 2}\', object_hook=lambda d: sorted(d.items()))', "[('a', 2), ('b', 1)]")
 check('json.loads(\'{"b": 1}\', object_hook=lambda d: 1/0)', 'ZeroDivisionError: division by zero')

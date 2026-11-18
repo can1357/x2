@@ -324,6 +324,9 @@ tool is `corpus/tools/native_diff.py` (`dump` under any interpreter, `diff`, `co
 - **`_json`**: `make_scanner` reads `array_hook` (after `object_pairs_hook`); the encoder
   treats `frozendict` (and subclasses) as mappings; clinic-style `scanstring` and
   `encode_basestring*` messages; a `\uXXXX` escape may end the input.
+  The scanner borrows one-byte text for numeric tokens; hooks still receive Python strings
+  and errors report code-point positions. Compact encoding writes UTF-8 directly and
+  switches to code-point storage when an unescaped surrogate requires it.
 - **`_codecs`**: `_normalize_encoding`; the registry key keeps everything but lowers ASCII
   letters and turns spaces into hyphens (`normalizestring`).
 - **`_collections`**: native `OrderedDict` (`odict_keys`/`odict_values`/`odict_items`

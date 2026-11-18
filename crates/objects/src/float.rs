@@ -64,86 +64,85 @@ pub fn new_subclass(rt: &mut Rt, cls: Gc<Type>, number: f64) -> PyResult<Value> 
     Ok(object.value(rt))
 }
 
-/// CPython's shortest-round-trip spelling with its fixed/scientific cutoff rules.
-pub fn repr_text(number: f64) -> String {
-    if number.is_nan() {
-        return "nan".to_owned();
-    }
-    if number.is_infinite() {
-        return if number.is_sign_negative() {
+/// Passes CPython's shortest-round-trip spelling to `emit`, without allocating.
+pub fn with_repr<T>(number: f64, emit: impl FnOnce(&str) -> T) -> T {
+    if !number.is_finite() {
+        return emit(if number.is_nan() {
+            "nan"
+        } else if number.is_sign_negative() {
             "-inf"
         } else {
             "inf"
-        }
-        .to_owned();
-    }
-    if number == 0.0 {
-        return if number.is_sign_negative() {
-            "-0.0"
-        } else {
-            "0.0"
-        }
-        .to_owned();
+        });
     }
     let mut buffer = ryu::Buffer::new();
-    let raw = buffer.format_finite(number.abs());
-    let (mantissa, exponent) = raw.split_once('e').map_or((raw, 0), |(m, e)| {
+    let raw = buffer.format_finite(number);
+    // In the positional range, ryu's fixed form already has the required `.0` for
+    // whole numbers, including signed zero.
+    if number == 0.0 || ((1e-4..1e16).contains(&number.abs()) && !raw.contains('e')) {
+        return emit(raw);
+    }
+    let mut adjusted = [0_u8; 32];
+    emit(adjust_repr(raw, &mut adjusted))
+}
+
+/// Repositions the shortest digits and normalizes the exponent. Binary64 has at most
+/// 17 significant digits; the longer of the possible fixed/scientific results fits in 32.
+fn adjust_repr<'a>(raw: &str, out: &'a mut [u8; 32]) -> &'a str {
+    use std::io::Write;
+
+    let (sign, magnitude) = raw.strip_prefix('-').map_or(("", raw), |m| ("-", m));
+    let (mantissa, exponent) = magnitude.split_once('e').map_or((magnitude, 0), |(m, e)| {
         (m, e.parse::<i32>().expect("ryu exponent"))
     });
     let point = mantissa.find('.').unwrap_or(mantissa.len()) as i32;
-    let mut digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let leading = digits.bytes().take_while(|c| *c == b'0').count();
-    let scientific = exponent + point - leading as i32 - 1;
-    digits.drain(..leading);
-    while digits.len() > 1 && digits.ends_with('0') {
-        digits.pop();
-    }
-    let sign = if number.is_sign_negative() { "-" } else { "" };
-    if !(-4..16).contains(&scientific) {
-        let tail = if digits.len() > 1 {
-            format!(".{}", &digits[1..])
+    // ryu's entire formatted binary64 fits in 24 bytes, even with positional zeros.
+    let mut digits = [0_u8; 24];
+    let mut n = 0;
+    let mut leading = 0;
+    for c in mantissa.bytes().filter(|&c| c != b'.') {
+        if n == 0 && c == b'0' {
+            leading += 1;
         } else {
-            String::new()
-        };
-        return format!(
-            "{sign}{}{tail}e{}{:02}",
-            &digits[..1],
-            if scientific < 0 { '-' } else { '+' },
-            scientific.unsigned_abs()
-        );
+            digits[n] = c;
+            n += 1;
+        }
     }
-    let decimal_point = scientific + 1;
-    if decimal_point <= 0 {
-        format!(
-            "{sign}0.{}{}",
-            "0".repeat((-decimal_point) as usize),
-            digits
-        )
-    } else if decimal_point as usize >= digits.len() {
-        format!(
-            "{sign}{}{}.0",
-            digits,
-            "0".repeat(decimal_point as usize - digits.len())
-        )
+    while n > 1 && digits[n - 1] == b'0' {
+        n -= 1;
+    }
+    let scientific = exponent + point - leading - 1;
+    let digits = core::str::from_utf8(&digits[..n]).expect("ryu digits");
+    let mut dst = &mut out[..];
+    if !(-4..16).contains(&scientific) {
+        let (first, rest) = digits.split_at(1);
+        let dot = if rest.is_empty() { "" } else { "." };
+        write!(dst, "{sign}{first}{dot}{rest}e{scientific:+03}")
+    } else if scientific < 0 {
+        let zeros = (-scientific - 1) as usize;
+        write!(dst, "{sign}0.{:0>zeros$}{digits}", "")
     } else {
-        let index = decimal_point as usize;
-        format!("{sign}{}.{}", &digits[..index], &digits[index..])
+        let point = scientific as usize + 1;
+        if point >= digits.len() {
+            write!(dst, "{sign}{digits:0<point$}.0")
+        } else {
+            let (whole, frac) = digits.split_at(point);
+            write!(dst, "{sign}{whole}.{frac}")
+        }
     }
+    .expect("binary64 representation fits in 32 bytes");
+    let len = 32 - dst.len();
+    core::str::from_utf8(&out[..len]).expect("ASCII float representation")
+}
+
+/// CPython's shortest-round-trip spelling with its fixed/scientific cutoff rules.
+pub fn repr_text(number: f64) -> String {
+    with_repr(number, str::to_owned)
 }
 
 /// Constructs a Python string containing the float's representation.
 pub fn repr(rt: &mut Rt, number: f64) -> PyResult<Value> {
-    // In Python's positional range, ryu's shortest digits in plain decimal form are already
-    // the repr ("0.125", "1.0"); they go straight into the new string.
-    if (1e-4..1e16).contains(&number.abs()) {
-        let mut buffer = ryu::Buffer::new();
-        let raw = buffer.format_finite(number);
-        if !raw.contains('e') {
-            let raw = raw.as_bytes();
-            return string::from_ascii_fn(rt, raw.len(), |units| units.copy_from_slice(raw));
-        }
-    }
-    string::from_str(rt, &repr_text(number))
+    with_repr(number, |text| string::from_str(rt, text))
 }
 
 /// Delegates the float mini-language to the formatting package.
