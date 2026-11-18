@@ -622,6 +622,16 @@ impl Backend for Arm64<'_> {
 
     fn head(cx: &mut Asm<'_, Self>) -> Result<(), AsmError> {
         let Some((parent, ids)) = cx.input.parent else {
+            // A side trace entered after its parent exit's full restore (no head, jit.md §11
+            // step B) checks its room first as well; a failure leaves through its own exit 0
+            // (snapshot 0 is its start, the state is in memory).
+            if let Some((top, frames)) = cx.input.room_check {
+                let ids = crate::trace::ParentExit {
+                    trace: cx.be.trace_id,
+                    exit: 0,
+                };
+                head_room(cx, ids, top, frames)?;
+            }
             return Ok(());
         };
         // Restore step 1 only (jit-ir.md §5.9, jit.md §11 step C): inlined function frames and
@@ -646,6 +656,11 @@ impl Backend for Arm64<'_> {
         // (`unsinks`: sunk objects or wide ints, which `x2_jit_unsink` boxes.)
         if parent.unsinks() {
             head_unsink(cx, ids)?;
+        }
+        // First of all: the room this side trace needs beyond what every way into its tree
+        // guarantees (jit.md §14 "Room").
+        if let Some((top, frames)) = cx.input.room_check {
+            head_room(cx, ids, top, frames)?;
         }
         Ok(())
     }
@@ -1237,7 +1252,10 @@ fn floordiv_mod(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmErro
     }
     cx.be
         .emit(enc::data_reg(DataReg::Sdiv, Width::X, quotient, TMP, TMP2))?;
-    guard_cbz(cx, false, Width::X, TMP2)?;
+    // A constant divisor other than zero needs no zero check.
+    if konst(cx.ir, ins.ref2()).is_none_or(|k| k.cast_signed() >> 17 == 0) {
+        guard_cbz(cx, false, Width::X, TMP2)?;
+    }
     cx.be
         .emit(enc::shift_imm(Shift::Asr, Width::X, TMP2, y, 17))?;
     cx.be.emit(enc::shift_imm(Shift::Asr, Width::X, TMP, x, 17))
@@ -2293,6 +2311,14 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
     // Room for another pass from the new frame: the stack and the recursion depth.
     let limit = Addr::Scaled(TH, i64::from(Field::ThRecursionLimit.offset()));
     let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
+    if !link.check {
+        // The trace's head checked this room from the same BASE (`UpRecLink::check`): only
+        // the frames of this link are committed.
+        cx.be.emit(enc::ldst(IntMem::StrW, TMP, th_depth))?;
+        cx.be
+            .emit(enc::add_imm_any(AddSub::Add, Width::W, TMP, TMP, depth))?;
+        return cx.be.emit(enc::ldst(IntMem::LdrW, TMP, th_depth));
+    }
     // Commit depth only after both room checks. Reuse the guarded sum rather than
     // loading th.depth again: only the frames of this link have actually been pushed.
     cx.be.emit(enc::ldst(IntMem::StrW, TMP, th_depth))?;
@@ -2458,6 +2484,46 @@ fn parent_store(cx: &mut Cx<'_, '_>, entry: &crate::trace::RestoreEntry) -> Resu
         Loc::Fpr(index) => cx.be.emit(enc::fmov_to_gpr(TMP, fpr(index))),
         _ => Ok(()),
     }
+}
+
+/// The very start of a side trace's head that needs more room than every way into its parent
+/// guarantees (`Input::room_check`, jit.md §14 "Room"; emitted backwards): `BASE + 8 * top`
+/// must not pass `th.stack_end` and `th.depth + frames` must not pass `th.recursion_limit`
+/// (unsigned); otherwise `x2_jit_unsink_handler` is called with the parent exit marked
+/// `exit::HEAD_ROOM`, which leaves the trace through that exit (the call does not return).
+/// Uses `x16` and `x17` only.
+fn head_room(
+    cx: &mut Cx<'_, '_>,
+    ids: crate::trace::ParentExit,
+    top: u32,
+    frames: u32,
+) -> Result<(), AsmError> {
+    let handler = crate::entry::unsink_handler_address() as u64;
+    let fits = cx.be.e.addr();
+    cx.be.emit(enc::branch_reg(BranchReg::Blr, TMP))?;
+    cx.be.imm(TMP, handler)?;
+    let exit = ids.exit | crate::exit::HEAD_ROOM;
+    cx.be
+        .imm(TMP2, u64::from(ids.trace) << 32 | u64::from(exit))?;
+    let fail = cx.be.e.addr();
+    cx.be.e.b_cond(Cond::Ls, fits).map_err(asm_error)?;
+    cx.be.emit(enc::cmp(Width::W, TMP, TMP2, Shift::Lsl, 0))?;
+    let limit = Addr::Scaled(TH, i64::from(Field::ThRecursionLimit.offset()));
+    cx.be.emit(enc::ldst(IntMem::LdrW, TMP2, limit))?;
+    cx.be.emit(enc::add_imm_any(
+        AddSub::Add,
+        Width::W,
+        TMP,
+        TMP,
+        u64::from(frames),
+    ))?;
+    let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
+    cx.be.emit(enc::ldst(IntMem::LdrW, TMP, th_depth))?;
+    cx.be.e.b_cond(Cond::Hi, fail).map_err(asm_error)?;
+    cx.be.emit(enc::cmp(Width::X, TMP, TMP2, Shift::Lsl, 0))?;
+    let stack_end = Addr::Scaled(TH, i64::from(Field::ThStackEnd.offset()));
+    cx.be.emit(enc::ldst(IntMem::LdrX, TMP2, stack_end))?;
+    add_const(cx, TMP, BASE, 8 * u64::from(top))
 }
 
 /// The start of a side trace's head whose parent exit `ids` has sunk objects (emitted

@@ -1,9 +1,10 @@
 //! Recording of `for` iteration (jit-ir.md §3.5): `ITER_NEXT_RANGE` over a range iterator
 //! whose state stays immediate, `ITER_NEXT_LIST`/`ITER_NEXT_TUPLE` over exact sequence
 //! iterators, `ITER_NEXT_STR` over an exact str iterator walking a one-byte str (the unit
-//! indexes the shared one-character strs), and `ITER_NEXT_NATIVE` of an exact
-//! `enumerate`/`zip` over such leaf iterators, as field loads, guards and stores on the
-//! iterator objects.
+//! indexes the shared one-character strs), `ITER_NEXT_NATIVE` of an exact
+//! `enumerate`/`zip` over such leaf iterators and of an exact `list_reverseiterator` (its
+//! index counting down; its end left to the interpreter), as field loads, guards and stores
+//! on the iterator objects.
 //!
 //! Only the taken path is recorded (an item arrives and the loop body runs): a guard that
 //! fails on exhaustion exits to the interpreter, which re-executes the `ITER_NEXT` and leaves
@@ -30,7 +31,7 @@ use super::access::{
     aref, as_wide, gen_frame_guards, guard_type_is, heap_ref, k32, ki64, kptr, kval, runtime,
     value_ref,
 };
-use super::{Abort, Insn, Pending, RecResult, Recorder, generic};
+use super::{Abort, FreshKind, Insn, Pending, RecResult, Recorder, generic};
 use crate::helpers::{self, ir_ok};
 use crate::ir::ops::{XLOAD_READONLY, XLOAD_VALUE, XLOAD_WIDTH, conv_mode};
 use crate::ir::{Field, IrOp, IrRef, IrType};
@@ -47,6 +48,7 @@ pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // A builtin iterator is its own iterator (`__iter__` returns self): its exact type guarded.
     let iterator_itself = [
         BuiltinType::ListIterator,
+        BuiltinType::ListReverseIterator,
         BuiltinType::TupleIterator,
         BuiltinType::RangeIterator,
         BuiltinType::StrIterator,
@@ -69,6 +71,17 @@ pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     {
         guard_type_is(rec, object, rt.type_of(value))?;
         rec.set(insn.a, object);
+        return Ok(());
+    }
+    // The range the call right before made, dead after this: its iterator is made from the
+    // ints without it (`range_iter`); a refusal exits before the call, which runs again.
+    if rt.is_exact(value, BuiltinType::Range)
+        && let Some(range) = rec.peek(source)
+        && let Some(FreshKind::Range { first, count }) =
+            rec.take_fresh(range, insn.next, Some(insn.a))
+    {
+        let iterator = rec.fuse_previous(|rec| range_iter(rec, first, count))?;
+        rec.set(insn.a, iterator);
         return Ok(());
     }
     let typed_by_class = [
@@ -98,6 +111,26 @@ pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let iterator = new_iter(rec, object)?;
     rec.set(insn.a, iterator);
     Ok(())
+}
+
+/// `iter(range(…))` of the immediate ints in registers `first..first + count` (inside
+/// [`Recorder::fuse_previous`]): the `range_iter` helper, its refusal guarded.
+fn range_iter(rec: &mut Recorder, first: usize, count: u8) -> RecResult<IrRef> {
+    let mut parts = [IrRef::NONE_OPERAND; 3];
+    for (part, slot) in parts.iter_mut().zip(first..first + usize::from(count)) {
+        *part = rec.get(slot)?;
+    }
+    let zero = ir_ok(rec.ir().kint(0))?;
+    let one = ir_ok(rec.ir().kint(1))?;
+    let [start, stop, step] = match count {
+        1 => [zero, parts[0], one],
+        2 => [parts[0], parts[1], one],
+        _ => parts,
+    };
+    let iterator = helpers::call(rec, helpers::RANGE_ITER, &[start, stop, step])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, iterator, missing)?;
+    Ok(iterator)
 }
 
 /// A fresh exact iterator (`NEWITER`) over the exact list or tuple `sequence` (a typed ref)
@@ -166,6 +199,8 @@ pub(super) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             } else if helpers::is_leaf_row_iterator(rt, iterator) && fused_row(rec, insn).is_none()
             {
                 row_next(rec, insn, iterator)
+            } else if let Some(leaf) = rev_leaf_of(rt, iterator) {
+                single_next(rec, insn, leaf)
             } else if is_container_iterator(rt, iterator) {
                 container_next(rec, insn, iterator)
             } else {
@@ -180,7 +215,7 @@ pub(super) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         Op::ITER_NEXT => {
             if let Some(end) = exhausted_of(rt, iterator) {
                 exhausted(rec, insn, end)
-            } else if let Some(leaf) = leaf_of(rt, iterator) {
+            } else if let Some(leaf) = leaf_of(rt, iterator).or_else(|| rev_leaf_of(rt, iterator)) {
                 single_next(rec, insn, leaf)
             } else if is_container_iterator(rt, iterator) {
                 container_next(rec, insn, iterator)
@@ -642,6 +677,28 @@ fn leaf_of(rt: &Rt, iterator: Value) -> Option<Leaf> {
     Some(Leaf::Seq(ty, seq))
 }
 
+/// The [`Leaf`] of an exact `list_reverseiterator` over an exact list with an item left
+/// (`index < len`; it counts down and wraps past 0). Its exhaustion is not recorded: the
+/// interpreter's step releases the list only when the list shrank under it, not when the
+/// index wrapped, so the exit at the bound guard leaves the end to the interpreter.
+fn rev_leaf_of(rt: &Rt, iterator: Value) -> Option<Leaf> {
+    if !rt.is_exact(iterator, BuiltinType::ListReverseIterator) {
+        return None;
+    }
+    // SAFETY: an exact list reverse iterator is a `SeqIter` (jit-ir.md §4 fields).
+    let source = unsafe { read_field(iterator, Field::SeqItSequence) };
+    let list = Gc::<objects::list::List>::exact(source)?;
+    // SAFETY: as above; `seqit.index` is a `usize`.
+    let index = unsafe {
+        iterator
+            .as_ptr::<usize>()
+            .add((Field::SeqItIndex.offset() / 8) as usize)
+            .read()
+    };
+    (index < objects::list::len(list))
+        .then_some(Leaf::Seq(BuiltinType::ListReverseIterator, Seq::List))
+}
+
 /// How an exhausted leaf iterator shows it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum End {
@@ -872,7 +929,9 @@ fn leaf_step(
         }
         Leaf::Seq(ty, seq) => {
             // The source unboxes to the exact sequence (an exhausted iterator holds `None`);
-            // the index bound by its length is the exhaustion exit.
+            // the index bound by its length is the exhaustion exit (a reverse iterator's
+            // index wraps below 0 to `usize::MAX`, which the unsigned bound rejects too).
+            let reverse = ty == BuiltinType::ListReverseIterator;
             let ty = runtime(rec).ty(ty);
             guard_iterator_type(rec, it, ty)?;
             let (source_type, len_field) = match seq {
@@ -895,7 +954,8 @@ fn leaf_step(
             let at = aref(rec, first, index)?;
             let item = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
             let one = ki64(rec, 1)?;
-            let next = rec.emit(IrOp::ADD, IrType::I64, index.0, one.0)?;
+            let step = if reverse { IrOp::SUB } else { IrOp::ADD };
+            let next = rec.emit(step, IrType::I64, index.0, one.0)?;
             stores.push(Store::Field {
                 object: it,
                 field: Field::SeqItIndex,

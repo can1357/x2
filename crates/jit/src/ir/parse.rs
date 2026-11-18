@@ -299,12 +299,19 @@ fn entry(text: &str, out: &mut Vec<SnapEntry>) -> Res<()> {
     }
     if let Some(marker) = text.strip_prefix("G:") {
         let parts: Vec<&str> = marker.split('/').collect();
-        let [object, resume, image_top] = parts.as_slice() else {
-            return Err(format!("bad generator marker `{text}`"));
+        let (object, resume, image_top, ret_dst, flags) = match parts.as_slice() {
+            [object, resume, image_top] => (object, resume, image_top, 0, 0),
+            [object, resume, image_top, ret_dst, flags] => {
+                (object, resume, image_top, number(ret_dst)?, number(flags)?)
+            }
+            _ => return Err(format!("bad generator marker `{text}`")),
         };
-        out.push(SnapEntry::generator(IrRef(reference(object)?)));
+        out.push(SnapEntry::consumed_generator(
+            IrRef(reference(object)?),
+            ret_dst,
+        ));
         out.push(SnapEntry(
-            FrameData::new(number(resume)?, 0, number(image_top)?).0,
+            FrameData::new(number(resume)?, flags, number(image_top)?).0,
         ));
         return Ok(());
     }

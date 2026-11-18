@@ -27,7 +27,7 @@
 use core::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
-use abi::{Ins, JIT_OPCODES, Op, Operands, Role, Thread, Value};
+use abi::{Ins, JIT_OPCODES, Op, Thread, Value};
 use gc::Roots;
 use objects::{BuiltinType, Gc};
 use vm::VmThread;
@@ -37,6 +37,7 @@ use vm::jit_api::{EnterFn, EntrySlot, JitEngine, NOT_ENTERED, STEP_EXIT, x2_jit_
 
 use crate::mcode::McodeArea;
 
+mod plan;
 #[cfg(target_arch = "aarch64")]
 mod arm64;
 #[cfg(target_arch = "aarch64")]
@@ -92,7 +93,8 @@ pub const MAX_RECOMPILES: u8 = 3;
 /// One in this many generic steps leaves for the interpreter under `--baseline-stress`.
 const STRESS_ODDS: u64 = 8;
 
-/// The per-thread words the machine code reads through its tier register (`x19`/`r12`).
+/// The per-thread words the machine code reads through its tier register (`x19`; `rbx` on
+/// x86-64).
 #[repr(C)]
 #[derive(Debug)]
 pub struct Shared {
@@ -163,6 +165,10 @@ pub struct Record {
     /// The word offsets after call instructions whose instruction has a template in the
     /// current machine code: an interpreted callee's return re-enters there.
     reentry: RefCell<Box<[u32]>>,
+    /// The compile-or-interpret verdict of the whole code (as an entry trip counts it): an
+    /// entry trip from an interpreted caller anchors the function's entry only when the
+    /// templates also pay for that caller's transitions.
+    entry_verdict: Cell<(usize, usize)>,
 }
 
 /// Byte offsets of the [`Record`] fields the machine code reads.
@@ -327,6 +333,10 @@ pub struct Input<'a> {
     pub tuple_iterator: usize,
     /// The address of the `range` type.
     pub range: usize,
+    /// The address of the `generator` type.
+    pub generator: usize,
+    /// The addresses of the `str_ascii_iterator` and `str_iterator` types.
+    pub str_iterators: (usize, usize),
     /// `--baseline-stress`: generic steps go through [`step`], which flips the stress coin.
     pub stress: bool,
     /// The address of the code's inline-cache miss counter (a `Cell<u32>`, [`Record`]).
@@ -417,6 +427,10 @@ pub struct Tier {
     tuple_iterator: usize,
     /// [`Input::range`].
     range: usize,
+    /// [`Input::generator`].
+    generator: usize,
+    /// [`Input::str_iterators`].
+    str_iterators: (usize, usize),
     /// `--jit-dump=trace`: a line per compiled code object, step counts at the flush.
     dump: bool,
     /// The step counters of [`Input::step_counts`].
@@ -456,6 +470,11 @@ impl Tier {
             range_iterator: vm.rt.ty(BuiltinType::RangeIterator).as_ptr().addr(),
             tuple_iterator: vm.rt.ty(BuiltinType::TupleIterator).as_ptr().addr(),
             range: vm.rt.ty(BuiltinType::Range).as_ptr().addr(),
+            generator: vm.rt.ty(BuiltinType::Generator).as_ptr().addr(),
+            str_iterators: (
+                vm.rt.ty(BuiltinType::StrAsciiIterator).as_ptr().addr(),
+                vm.rt.ty(BuiltinType::StrIterator).as_ptr().addr(),
+            ),
             dump: config.jit_dump & vm::state::JIT_DUMP_TRACE != 0,
             step_counts: (0..512).map(|_| Cell::new(0)).collect(),
             retry: Cell::new(false),
@@ -486,13 +505,25 @@ impl Tier {
         code: Gc<Code>,
         base: *mut Value,
     ) -> Option<*const EntrySlot> {
+        // SAFETY: caller contract: the frame's header words exist.
+        let (ret, info) = unsafe {
+            (
+                abi::FrameRet::from_value(base.offset(abi::RET_SLOT).read()),
+                abi::FrameInfo::from_value(base.offset(abi::INFO_SLOT).read()),
+            )
+        };
+        // A generator frame resumed from Rust (`next()`, `all`, `sum`) is entered by the
+        // native resumer on every resume, whatever tier the frame below runs in.
+        let native =
+            ret.kind() == abi::FrameKind::Gen && info.flags() & vm::frame::INFO_NATIVE_RESUMER != 0;
         // SAFETY: caller contract; a caller frame's function keeps its code alive.
-        let interpreted_caller = unsafe { vm::frame::caller_of(base) }.is_none_or(|(caller, _)| {
-            // SAFETY: as above.
-            unsafe { vm::code::running_code_at(kbase_of(caller)) }
-                .baseline()
-                .is_null()
-        });
+        let interpreted_caller = native
+            || unsafe { vm::frame::caller_of(base) }.is_none_or(|(caller, _)| {
+                // SAFETY: as above.
+                unsafe { vm::code::running_code_at(kbase_of(caller)) }
+                    .baseline()
+                    .is_null()
+            });
         let caller = if interpreted_caller {
             Caller::Interpreted
         } else {
@@ -527,6 +558,14 @@ impl Tier {
         {
             let state = self.state.borrow();
             if let Some(record) = state.records.get(&key) {
+                // Compiled from a loop trip: an interpreted caller would pay a transition per
+                // call, which the templates must also save.
+                let (cost, saving) = record.entry_verdict.get();
+                if caller == Caller::Interpreted && !self.always && cost + TRANSITION_COST >= saving
+                {
+                    self.retry.set(cost < saving + TRANSITION_COST);
+                    return None;
+                }
                 return Some(&raw const *record.slot);
             }
             if state.failed || state.refused.contains(&key) {
@@ -580,6 +619,8 @@ impl Tier {
             range_iterator: self.range_iterator,
             tuple_iterator: self.tuple_iterator,
             range: self.range,
+            generator: self.generator,
+            str_iterators: self.str_iterators,
             stress: self.shared.stress,
             misses,
             step_counts: self.dump.then(|| self.step_counts.as_ptr().addr()),
@@ -606,6 +647,13 @@ impl Tier {
             Caller::Interpreted | Caller::Compiled => None,
         };
         let Verdict { cost, saving } = verdict(&input, &assembled, header);
+        let entry_verdict = match header {
+            Some(_) => {
+                let whole = verdict(&input, &assembled, None);
+                (whole.cost, whole.saving)
+            }
+            None => (cost, saving),
+        };
         let (debit, credit) = match caller {
             Caller::Loop(_) => (0, 0),
             Caller::Interpreted => (TRANSITION_COST, 0),
@@ -676,6 +724,7 @@ impl Tier {
             recompiles: Cell::new(0),
             compiled_from: RefCell::new(exec),
             reentry: RefCell::new(reentry_points(code.canon(), &assembled.generic)),
+            entry_verdict: Cell::new(entry_verdict),
         });
         code.set_baseline((&raw const *record).cast());
         let slot = &raw const *record.slot;
@@ -830,6 +879,7 @@ impl Tier {
         let Some(start) = self.place(&assembled, &runtime) else {
             return false;
         };
+        let whole = verdict(&input, &assembled, None);
         let mut state = self.state.borrow_mut();
         let Some(record) = state.records.get_mut(&key) else {
             return false;
@@ -846,6 +896,7 @@ impl Tier {
         }
         record.map_storage = map;
         *record.reentry.get_mut() = reentry_points(code.canon(), &assembled.generic);
+        record.entry_verdict.set((whole.cost, whole.saving));
         true
     }
 
@@ -1040,13 +1091,13 @@ struct Verdict {
     saving: usize,
 }
 
-/// The [`Verdict`] of `assembled`, compiled from `input`. Only instructions the entry reaches
-/// without an exception count (exception handlers run rarely), and for a loop trip at the
-/// word `header` only those inside the loops around it (all of them when none is found; other
-/// loops may not have run yet, so their sites are not quickened).
+/// The [`Verdict`] of `assembled`, compiled from `input`. For a loop trip at the word
+/// `header` only the instructions inside the loops around it count (all of them when none is
+/// found; other loops may not have run yet, so their sites are not quickened). A `RERAISE`
+/// counts as no generic step: it runs only while an exception propagates (the restore code
+/// of every inlined comprehension ends with one).
 fn verdict(input: &Input<'_>, assembled: &Assembled, header: Option<usize>) -> Verdict {
     let canon = input.canon;
-    let reached = reachable(canon);
     let loops: Vec<core::ops::RangeInclusive<usize>> = header.map_or_else(Vec::new, |header| {
         let all = loop_ranges(canon);
         let around: Vec<_> = all
@@ -1056,75 +1107,32 @@ fn verdict(input: &Input<'_>, assembled: &Assembled, header: Option<usize>) -> V
             .collect();
         if around.is_empty() { all } else { around }
     });
-    let counted = |pc: usize| {
-        reached.get(pc).copied().unwrap_or(false)
-            && (loops.is_empty() || loops.iter().any(|range| range.contains(&pc)))
-    };
-    let instructions = (0..assembled.map.len())
-        .filter(|&pc| assembled.map[pc] != 0 && counted(pc))
-        .count();
-    let generic = assembled
+    let counted = |pc: usize| loops.is_empty() || loops.iter().any(|range| range.contains(&pc));
+    let generic: Vec<usize> = assembled
         .generic
         .iter()
-        .filter(|&&(pc, _)| counted(pc))
-        .count();
+        .filter(|&&(pc, op)| counted(pc) && op != Op::RERAISE)
+        .map(|&(pc, _)| pc)
+        .collect();
+    let instructions = (0..assembled.map.len())
+        .filter(|&pc| assembled.map[pc] != 0 && counted(pc))
+        .count()
+        - (assembled
+            .generic
+            .iter()
+            .filter(|&&(pc, op)| counted(pc) && op == Op::RERAISE)
+            .count());
     // A run starts at a generic instruction no generic instruction falls through to.
     let ends: HashSet<usize> = assembled
         .generic
         .iter()
         .filter_map(|&(pc, _)| instruction_len(canon, pc).map(|len| pc + len))
         .collect();
-    let runs = assembled
-        .generic
-        .iter()
-        .filter(|&&(pc, _)| counted(pc) && !ends.contains(&pc))
-        .count();
+    let runs = generic.iter().filter(|pc| !ends.contains(pc)).count();
     Verdict {
-        cost: runs * RUN_COST + (generic - runs) * RUN_STEP_COST,
-        saving: (instructions - generic) * TEMPLATE_GAIN,
+        cost: runs * RUN_COST + (generic.len() - runs) * RUN_STEP_COST,
+        saving: (instructions - generic.len()) * TEMPLATE_GAIN,
     }
-}
-
-/// Per word of `canon`: whether an instruction there is reached from the entry through
-/// fall-throughs and jumps (no exception edges). Everything counts as reached when the stream
-/// has a `WIDE` prefix or a word this walk cannot decode.
-fn reachable(canon: &[Ins]) -> Vec<bool> {
-    let everything = || vec![true; canon.len()];
-    let mut reached = vec![false; canon.len()];
-    let mut work = vec![0_usize];
-    while let Some(pc) = work.pop() {
-        if pc >= canon.len() || reached[pc] {
-            continue;
-        }
-        reached[pc] = true;
-        let (Some(op), Some(len)) = (canon[pc].op(), instruction_len(canon, pc)) else {
-            return everything();
-        };
-        if op == Op::WIDE {
-            return everything();
-        }
-        let info = op.info();
-        let displacement = if info.x == Some(Role::Jump) {
-            canon.get(pc + 1).map(|word| word.x_displacement())
-        } else if matches!(info.operands, Operands::Ad { d: Role::Jump, .. }) {
-            Some(canon[pc].sd())
-        } else {
-            None
-        };
-        if let Some(displacement) = displacement {
-            let Some(target) = (pc + len).checked_add_signed(displacement) else {
-                return everything();
-            };
-            work.push(target);
-        }
-        if !matches!(
-            op,
-            Op::JMP | Op::RETURN | Op::RETURN_NONE | Op::RAISE | Op::RERAISE
-        ) {
-            work.push(pc + len);
-        }
-    }
-    reached
 }
 
 /// Per word of `canon`: whether an instruction starts there right after a call instruction
@@ -1364,11 +1372,91 @@ pub unsafe extern "C" fn step(
 pub unsafe extern "C" fn membership(th: *mut Thread, item: Value, container: Value) -> u64 {
     // SAFETY: caller contract; the probes neither allocate nor run Python.
     let rt = unsafe { &*th.cast::<objects::Rt>() };
+    // The first probe settles most lookups (the interpreter's fast variant), the full probe
+    // sequence the rest (its generic variant).
     let found = match Gc::<objects::dict::Dict>::exact(container) {
-        Some(map) => objects::dict::lookup_fast(rt, map, item).map(|found| found.is_some()),
-        None => objects::set::lookup_fast(rt, container, item),
+        Some(map) => objects::dict::probe_first(rt, map, item)
+            .or_else(|| objects::dict::lookup_fast(rt, map, item))
+            .map(|found| found.is_some()),
+        None => objects::set::probe_first(rt, container, item)
+            .or_else(|| objects::set::lookup_fast(rt, container, item)),
     };
     found.map_or(2, u64::from)
+}
+
+/// The opcode byte an anchor at `at` saved (the engine keeps it while the anchor's byte is
+/// in the execution copy), for the execution-byte guard of the call templates: a call site
+/// that is also a re-entry point carries an anchor byte, and its saved byte tells whether the
+/// site still runs the plan its template was compiled from. `u64::MAX` without one.
+///
+/// # Safety
+/// `th` is the running thread; `at` is a word of a live code's execution copy.
+pub unsafe extern "C" fn anchored_byte(th: *mut Thread, at: *const Ins) -> u64 {
+    // SAFETY: caller contract.
+    unsafe { vm::jit_api::engine(th) }
+        .and_then(|engine| engine.saved_byte(at))
+        .map_or(u64::MAX, u64::from)
+}
+
+/// `container[key]` for the dict item templates, without Python or allocation: the value
+/// when `container` is an exact dict and `key` hashes and compares without Python and is
+/// present (`dict::probe_first`, then `dict::lookup_fast`, as `GET_ITEM_DICT`), else
+/// `MISSING` (the generic step decides: another container, a Python key, `KeyError`).
+///
+/// # Safety
+/// `th` is the running thread.
+pub unsafe extern "C" fn dict_item(th: *mut Thread, container: Value, key: Value) -> u64 {
+    // SAFETY: caller contract; the probes neither allocate nor run Python.
+    let rt = unsafe { &*th.cast::<objects::Rt>() };
+    Gc::<objects::dict::Dict>::exact(container)
+        .and_then(|map| {
+            objects::dict::probe_first(rt, map, key)
+                .or_else(|| objects::dict::lookup_fast(rt, map, key))
+                .flatten()
+        })
+        .unwrap_or(Value::MISSING)
+        .to_bits()
+}
+
+/// `container[key] = value` for the `SET_ITEM_DICT` template (`dict::set_fast`, as the
+/// interpreter's handler): `None` once stored, `MISSING` when `container` is no exact dict or
+/// the key needs Python (nothing changed), `ERR` when the store raised.
+///
+/// # Safety
+/// `th` is the running thread with the instruction published; the values are rooted by the
+/// frame.
+pub unsafe extern "C" fn dict_store(
+    th: *mut Thread,
+    container: Value,
+    key: Value,
+    value: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { objects::Rt::from_thread(th) };
+    let Some(map) = Gc::<objects::dict::Dict>::exact(container) else {
+        return Value::MISSING.to_bits();
+    };
+    objects::dict::set_fast(rt, map, key, value)
+        .map_or(Value::MISSING.to_bits(), objects::unit_to_abi)
+}
+
+/// `del container[key]` for the `DEL_ITEM` template (`dict::remove_fast`, one probe):
+/// `None` once deleted, `MISSING` when `container` is no exact dict, the key needs Python or
+/// is absent (nothing changed: the generic step raises `KeyError`).
+///
+/// # Safety
+/// `th` is the running thread with the instruction published; the values are rooted by the
+/// frame.
+pub unsafe extern "C" fn dict_remove(th: *mut Thread, container: Value, key: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { objects::Rt::from_thread(th) };
+    let Some(map) = Gc::<objects::dict::Dict>::exact(container) else {
+        return Value::MISSING.to_bits();
+    };
+    match objects::dict::remove_fast(rt, map, key) {
+        Some(true) => Value::NONE.to_bits(),
+        _ => Value::MISSING.to_bits(),
+    }
 }
 
 /// `list.append(item)` on the exact list `list` that has to grow, for the `LIST_APPEND` and
@@ -1394,4 +1482,33 @@ pub unsafe extern "C" fn get_iter(th: *mut Thread, value: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { objects::Rt::from_thread(th) };
     objects::to_abi(objects::container::iter(rt, value))
+}
+
+/// A new instance of `class` for the class-call template (`object.__new__` of a class
+/// whose `__init__` runs as a `CONT_INIT` frame, `typeops::allocate_instance` as
+/// `call::class_from_frame`), its `nargs` arguments at `args`; `ERR` when it raised.
+///
+/// # Safety
+/// `th` is the running thread with the instruction published; `class` is a live class with
+/// such a plan; `args` points at `nargs` values rooted by the frame.
+pub unsafe extern "C" fn allocate_instance(
+    th: *mut Thread,
+    class: Value,
+    args: *const Value,
+    nargs: usize,
+) -> u64 {
+    // SAFETY: caller contract.
+    let (rt, args) = unsafe {
+        (
+            objects::Rt::from_thread(th),
+            core::slice::from_raw_parts(args, nargs),
+        )
+    };
+    let class = Gc::<objects::Type>::downcast(class).expect("the template checked a class plan");
+    objects::to_abi(objects::typeops::allocate_instance(
+        rt,
+        class,
+        args,
+        Value::NONE,
+    ))
 }

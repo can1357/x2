@@ -656,6 +656,9 @@ pub struct Recorder {
     /// The snapshot every guard takes instead of the current state (an inlined consumer's
     /// exits resume before its mark).
     snap_override: Option<SnapParts>,
+    /// The live sets of each code this recording entered ([`Self::live_of`]): every one is in
+    /// `roots`, so no entry can stand for another code at the same address.
+    live_cache: Vec<(Gc<Code>, LiveSets)>,
 }
 
 impl core::fmt::Debug for Recorder {
@@ -722,6 +725,7 @@ impl Recorder {
             return Err(Abort("code without OPTIMIZED"));
         }
         let live = live_sets(&LiveOf(code)).ok_or(Abort("no live sets"))?;
+        let live_cache = vec![(code, live.clone())];
         let side = start.parent.is_some();
         let stitch = start.kind == AnchorKind::Stitch;
         if stitch && code.loops().contains(&start.anchor) {
@@ -838,6 +842,7 @@ impl Recorder {
             deferred_gen: None,
             consumer: None,
             snap_override: None,
+            live_cache,
         };
         // Snapshot 0: the header with nothing changed, covering the first instruction (the
         // loop optimisation copies the iteration from snapshot 1 on).
@@ -914,7 +919,7 @@ impl Recorder {
             if !code.has_flags(CodeFlags::OPTIMIZED) || code.is_resumable() {
                 return Err(Abort("callee without OPTIMIZED"));
             }
-            let live = live_sets(&LiveOf(code)).ok_or(Abort("no live sets"))?;
+            let live = self.live_of(&vm.rt, code)?;
             let base_slot = frame.base_slot as usize;
             let function = self.kobj(frame.function)?;
             // A class call's `__init__` frame: the instance, the call's value, is the second
@@ -1074,7 +1079,7 @@ impl Recorder {
             if !code.has_flags(CodeFlags::OPTIMIZED) {
                 return Err(Abort("generator without OPTIMIZED"));
             }
-            let live = live_sets(&LiveOf(code)).ok_or(Abort("no live sets"))?;
+            let live = self.live_of(&vm.rt, code)?;
             let ret_dst = u16::try_from(consumer.a).map_err(|_| Abort("slot out of range"))?;
             let base_slot = self.baseslot + self.code.framesize() + FRAME_HEADER_SLOTS;
             // (The recording's handler state is not set yet at the start: the runtime comes
@@ -1104,6 +1109,14 @@ impl Recorder {
                 created: false,
                 asend: None,
             });
+            // The parent's exit raised the image top only to the extent at this body's
+            // suspension: every slot from there up is dead and gets `None` (as
+            // `push_gen_frame` seeds dead slots), so a later snapshot or `YIELD` of this
+            // recording whose top is higher writes the whole gap (§10.4).
+            let top = code.live_top(record.suspend).min(code.framesize());
+            for slot in top..code.framesize() {
+                self.put(base_slot + slot, IrRef::NONE);
+            }
             self.code = code;
             self.baseslot = base_slot;
             chain.push(record.resume);
@@ -1542,7 +1555,7 @@ impl Recorder {
         let loaded = self.emit(IrOp::FLOAD, IrType::U32, g.0, Field::GenSendSlot as u16)?;
         let expected = full(self.ir.k32(IrType::U32, send))?;
         self.guard(IrOp::EQ, loaded, expected)?;
-        let live = live_sets(&LiveOf(code)).ok_or(Abort("no live sets"))?;
+        let live = self.live_of(access::runtime(self), code)?;
         let ret_dst = u16::try_from(insn.a).map_err(|_| Abort("slot out of range"))?;
         // The body's slots get slot-map indices above the loop frame's; they stand for image
         // slots and never for value-stack slots.
@@ -1583,6 +1596,33 @@ impl Recorder {
         // adopts its base.
         self.cur_base = core::ptr::null_mut();
         self.slots.truncate(base_slot);
+        // Every slot dead at the body's start gets the value the interpreter's frame holds
+        // there (`ENTER`'s `UNBOUND` for a fresh body's locals, else `None`): each suspension
+        // and exit then stores it, so an image whose top they raise holds no stale slot (the
+        // collector traces every slot below the top).
+        let created = object.state() == GenState::Created;
+        let resume = self.live.index_of(object.pc());
+        let unbound = self.kval(Value::UNBOUND)?;
+        let first = if created {
+            code.clear_start()
+        } else {
+            code.nlocals()
+        };
+        for slot in first..code.framesize() {
+            let reg = u32::try_from(slot).map_err(|_| Abort("slot out of range"))?;
+            let dead = created
+                || resume.map_or(slot >= object.image_top(), |row| {
+                    !self.live.contains(row, reg)
+                });
+            if dead {
+                let value = if created && slot < code.nlocals() {
+                    unbound
+                } else {
+                    IrRef::NONE
+                };
+                self.put(base_slot + slot, value);
+            }
+        }
         // A generator this trace made (`calls::new_generator`): its image holds the object and
         // the arguments the trace stored, so the body reads them without loading.
         // (A rolled-back recording may have reused the ref: it must still be that object.)
@@ -1622,6 +1662,8 @@ impl Recorder {
         if asend.is_some() && insn.c as u32 == YIELD_DELEGATED {
             return Err(Abort("await in an async generator body"));
         }
+        let registered = AnyGen::downcast(self.value(0))
+            .is_some_and(|object| object.flags() & vm::generator::FINALIZER_REGISTERED != 0);
         // A delegated `YIELD` (in a `yield from` loop) resumes at its `SEND`, the two words
         // before it, or after a `WIDE` one at its next instruction (the `JMP` back).
         let resume = if insn.c as u32 == YIELD_DELEGATED && insn.next == insn.pc + 1 {
@@ -1679,9 +1721,14 @@ impl Recorder {
         self.cur_base = frame.caller_base;
         self.last = frame.caller_last;
         self.slots.truncate(frame.base_slot);
+        // Back in the consumer: what is emitted until its next instruction (the asend's
+        // registration and state) is at its resuming instruction, whose pc a helper publishes
+        // (a collection there frees the consumer's slots by liveness at that pc).
+        self.pc = frame.ret_pc;
+        self.needsnap = true;
         self.set(usize::from(frame.ret_dst), item);
         if let Some(asend) = asend {
-            coro::asend_yielded(self, asend)?;
+            coro::asend_yielded(self, asend, g, registered)?;
         }
         Ok(())
     }
@@ -1703,9 +1750,7 @@ impl Recorder {
             .generator
             .ok_or(Abort("return outside a generator body"))?;
         // An async generator's return raises `StopAsyncIteration` in its consumer.
-        if frame.asend.is_some() {
-            return Err(Abort("async generator returned"));
-        }
+        let asend = frame.asend;
         if self.code.handler_at(insn.pc).is_some()
             || !(frame.created || self.code.exceptions().is_empty())
         {
@@ -1749,6 +1794,13 @@ impl Recorder {
         self.cur_base = frame.caller_base;
         self.last = frame.caller_last;
         self.slots.truncate(frame.base_slot);
+        // Back in the consumer, at its resuming instruction (see `yield_frame`): the
+        // `StopAsyncIteration` helpers publish that pc.
+        self.pc = frame.ret_pc;
+        self.needsnap = true;
+        if let Some(asend) = asend {
+            return coro::asend_returned(self, asend, g, frame.ret_pc);
+        }
         if resumer.op == Op::SEND {
             self.set(usize::from(frame.ret_dst), value);
         }
@@ -1836,9 +1888,19 @@ impl Recorder {
         if self.knobs.noinline {
             return Err(Abort("inlining switched off"));
         }
-        if self.generator().is_some() {
+        // A call inside inlined generator bodies (ADR 0117): an exit inside the callee pushes
+        // the bodies as the running frames their consumers' resumes push, which an async
+        // generator stepped through an `asend` awaitable (its resume protocol) and a consumer's
+        // virtual frame (`IrRef::NONE`) do not have.
+        let in_body = self.generator().is_some();
+        if in_body
+            && !self.frames.iter().all(|frame| {
+                frame.generator.is_some_and(|g| g != IrRef::NONE) && frame.asend.is_none()
+            })
+        {
             return Err(Abort("call in a generator body"));
         }
+        let below_generators = self.frames.iter().any(|frame| frame.generator.is_some());
         let callee = Gc::<Function>::exact(function).ok_or(Abort("callee is not a function"))?;
         // Every parameter slot (`*args` and `**kwargs` included) is bound in the window: the
         // fast arity, or a binding made at recording (`calls::inline_bound`).
@@ -1869,6 +1931,10 @@ impl Recorder {
         // So does a callee with a loop of its own: inlining it would end at its loop (a
         // stitch), while its entry trace already leads into the loop's trace.
         let has_loops = !callee.code().loops().is_empty();
+        if below_generators && (refused || active > 0 || has_loops) {
+            // A link's tail writes function frames only, not the generator frames below.
+            return Err(Abort("call link in a generator body"));
+        }
         let link_call = if refused || active > 0 || has_loops {
             self.entry_trace(callee.code())
         } else {
@@ -1885,7 +1951,7 @@ impl Recorder {
         if !code.has_flags(CodeFlags::OPTIMIZED) {
             return Err(Abort("callee without OPTIMIZED"));
         }
-        let live = live_sets(&LiveOf(code)).ok_or(Abort("no live sets"))?;
+        let live = self.live_of(access::runtime(self), code)?;
         let ret_slot = match binding {
             Binding::Window(_) | Binding::Above(_, AboveResult::Discard) => insn.a,
             Binding::Above(
@@ -1921,6 +1987,11 @@ impl Recorder {
         };
         let discard = matches!(binding, Binding::Above(_, AboveResult::Discard));
         let base_slot = self.baseslot + window;
+        if in_body {
+            // An exit inside the callee pushes the body's frame too.
+            let body = self.baseslot + self.code.framesize() + FRAME_HEADER_SLOTS;
+            self.max_top = self.max_top.max(u32::try_from(body).unwrap_or(u32::MAX));
+        }
         let function_ref = self.kobj(function)?;
         self.frames.push(InlineFrame {
             base_slot,
@@ -1998,6 +2069,26 @@ impl Recorder {
         }
         drop(roots);
         full(self.ir.kobj(t, value.to_bits() & Value::PAYLOAD_MASK))
+    }
+
+    /// The live sets of `code` (a code this recording enters), computed once per recording:
+    /// the code is rooted with the recording's constants, which keeps its cache entry its own.
+    ///
+    /// # Errors
+    /// `no live sets` when the analysis refuses the code.
+    fn live_of(&mut self, rt: &objects::Rt, code: Gc<Code>) -> RecResult<LiveSets> {
+        if let Some((_, live)) = self.live_cache.iter().find(|(known, _)| *known == code) {
+            return Ok(live.clone());
+        }
+        let live = live_sets(&LiveOf(code)).ok_or(Abort("no live sets"))?;
+        let value = code.value(rt);
+        let mut roots = self.roots.borrow_mut();
+        if !roots.contains(&value) {
+            roots.push(value);
+        }
+        drop(roots);
+        self.live_cache.push((code, live.clone()));
+        Ok(live)
     }
 
     /// The constant of `value` with its precise type: `int`, `flt`, the fixed `None`/`False`/
@@ -2154,33 +2245,45 @@ impl Recorder {
         if let Some(snap) = &self.snap_override {
             // Inside an inlined consumer: the state before its mark, which its exits run the
             // whole generator expression again from.
-            return full(
-                self.ir
-                    .snapshot(snap.pc, snap.top, snap.depth, flags, &snap.entries),
-            );
+            return full(self.ir.snapshot(
+                snap.pc,
+                snap.top,
+                snap.depth,
+                flags | snap.layout,
+                &snap.entries,
+            ));
         }
         if let Some(elided) = &self.elided {
             // Inside an elided raise's handler: the state before the raise, at its instruction
             // in the frame it ran in.
             let snap = &elided.snap;
-            return full(
-                self.ir
-                    .snapshot(snap.pc, snap.top, snap.depth, flags, &snap.entries),
-            );
+            return full(self.ir.snapshot(
+                snap.pc,
+                snap.top,
+                snap.depth,
+                flags | snap.layout,
+                &snap.entries,
+            ));
         }
         if let Some(run) = &self.run {
             // Inside a pure run: the state at its start, which its exits run again from.
             let snap = &run.snap;
-            return full(
-                self.ir
-                    .snapshot(snap.pc, snap.top, snap.depth, flags, &snap.entries),
-            );
+            return full(self.ir.snapshot(
+                snap.pc,
+                snap.top,
+                snap.depth,
+                flags | snap.layout,
+                &snap.entries,
+            ));
         }
         let snap = self.snapshot_parts(pc)?;
-        full(
-            self.ir
-                .snapshot(snap.pc, snap.top, snap.depth, flags, &snap.entries),
-        )
+        full(self.ir.snapshot(
+            snap.pc,
+            snap.top,
+            snap.depth,
+            flags | snap.layout,
+            &snap.entries,
+        ))
     }
 
     /// The snapshot [`Self::take_snapshot`] takes at `pc` of the current frame with the slot
@@ -2224,15 +2327,22 @@ impl Recorder {
             // An inlined generator body (always the innermost frame): its entries are image
             // slots of the object (jit-ir.md §5.8).
             let image = outer.is_some_and(|frame| frame.generator.is_some());
+            let mut image_top = 0;
             if let Some(frame) = outer {
                 if let Some(g) = frame.generator {
                     // The image extent at this generator's own suspend pc (`at`: the resuming
-                    // `ITER_NEXT`/`SEND` of the next generator, or the snapshot pc).
+                    // `ITER_NEXT`/`SEND` of the next generator, or the snapshot pc); under a
+                    // function frame inlined above the body, at the call (its last word, as
+                    // the collector sees a caller), which a running exit pushes (ADR 0117).
                     let level_code = callee.map_or(self.code, |inner| inner.caller_code);
-                    let top = u16::try_from(level_code.live_top(at))
+                    let calling = callee.is_some_and(|inner| inner.generator.is_none());
+                    let suspend = if calling { at.saturating_sub(1) } else { at };
+                    let top = u16::try_from(level_code.live_top(suspend))
                         .map_err(|_| Abort("slot out of range"))?;
-                    entries.push(SnapEntry::generator(g));
-                    entries.push(SnapEntry(FrameData::new(frame.ret_pc, 0, top).0));
+                    image_top = u32::from(top);
+                    let flags = consumer_flags(frame.caller_code, frame.ret_pc);
+                    entries.push(SnapEntry::consumed_generator(g, frame.ret_dst));
+                    entries.push(SnapEntry(FrameData::new(frame.ret_pc, flags, top).0));
                 } else {
                     let slot =
                         u32::try_from(frame.base_slot).map_err(|_| Abort("slot out of range"))?;
@@ -2253,15 +2363,20 @@ impl Recorder {
                     continue;
                 }
                 let relative = (slot - base) as u32;
+                if image {
+                    // An image's entries cover every mapped slot below its top, live or not:
+                    // the exit raises `image_top`, and the collector traces each slot below
+                    // it (the dead values `push_gen_frame` seeds included).
+                    if relative < image_top {
+                        entries.push(SnapEntry::new(relative, r, 0));
+                    }
+                    continue;
+                }
                 if !row.is_none_or(|row| live.contains(row, relative)) {
                     continue;
                 }
-                if image {
-                    entries.push(SnapEntry::new(relative, r, 0));
-                } else {
-                    entries.push(SnapEntry::new(slot as u32, r, 0));
-                    highest = slot as u32 + 1;
-                }
+                entries.push(SnapEntry::new(slot as u32, r, 0));
+                highest = slot as u32 + 1;
             }
             for slot in end..end + saved {
                 let r = self.slots.get(slot).copied().unwrap_or(IrRef::NONE);
@@ -2285,11 +2400,32 @@ impl Recorder {
             }
             _ => (self.top(pc, highest)?, self.frames.len()),
         };
+        // A function frame above inlined generator bodies (ADR 0117): the exit pushes the
+        // generators as running frames, so the extent covers the innermost one's frame too.
+        let innermost_body = self
+            .frames
+            .iter()
+            .rposition(|frame| frame.generator.is_some_and(|g| g != IrRef::NONE));
+        let running = innermost_body.is_some_and(|index| index + 1 < self.frames.len());
+        let top = match innermost_body {
+            Some(index) if running => {
+                let body = &self.frames[index];
+                let code = self.frames[index + 1].caller_code;
+                let extent = body.base_slot + code.framesize() + FRAME_HEADER_SLOTS;
+                top.max(u16::try_from(extent).map_err(|_| Abort("slot out of range"))?)
+            }
+            _ => top,
+        };
         let depth = u8::try_from(depth).map_err(|_| Abort("call too deep"))?;
         Ok(SnapParts {
             pc,
             top,
             depth,
+            layout: if running {
+                crate::ir::snap::SNAP_GEN_RUNNING
+            } else {
+                0
+            },
             entries,
         })
     }
@@ -2580,6 +2716,11 @@ impl Recorder {
             self.fused = None;
             self.push_point = None;
             self.track_mark(&insn, st);
+        } else if self.consumer.is_none()
+            && self.frames.iter().all(|frame| frame.generator.is_none())
+        {
+            // A generator-expression consumer may start in an inlined function's frame too.
+            self.track_mark(&insn, st);
         }
         if !inlined && !self.fed && insn.op == Op::YIELD && self.generator().is_none() {
             if self.side || self.stitch {
@@ -2687,6 +2828,15 @@ impl Recorder {
             // (`--jit-dump=trace`: what ended a call's recording, before it stitches or links.)
             eprintln!("[jit] fall back at pc {}: {}", self.pc, abort.0);
         }
+        // An inlined function's consumer whose body cannot be recorded: its frame is dropped
+        // and the state is back at its mark, where the recording may end (below).
+        let mut mark_stop = None;
+        if self.consumer_nested() {
+            match self.abandon_inner_consumer() {
+                Ok(pc) => mark_stop = Some(pc),
+                Err(abort) => return Step::Stop(End::Abort(abort)),
+            }
+        }
         if self.consumer.is_some() {
             // An inlined consumer's body that cannot be recorded: the call goes to `CALLG`
             // and the rest of its run is not recorded.
@@ -2714,6 +2864,17 @@ impl Recorder {
             };
         }
         let Some(call) = self.call_insn.take() else {
+            // No loop-frame call to stitch before: an abandoned consumer's mark is a clean
+            // end (the interpreter makes the iterator, the generator and the call); anything
+            // else ends the recording.
+            if let Some(pc) = mark_stop
+                && self.inner_closable()
+            {
+                return match self.close_inner(pc) {
+                    Ok(()) => Step::Stop(End::Closed),
+                    Err(abort) => Step::Stop(End::Abort(abort)),
+                };
+            }
             return Step::Stop(End::Abort(abort));
         };
         if call.op == Op::ITER_NEXT {
@@ -2724,6 +2885,40 @@ impl Recorder {
             Ok(()) => Step::Stop(End::Closed),
             Err(abort) => Step::Stop(End::Abort(abort)),
         }
+    }
+
+    /// Whether the recording may end inside its inlined frames ([`Self::close_inner`]):
+    /// plain Python frames only (no generator body, whose image an exit writes only through
+    /// generator records), no consumer, elided raise, pure run or overridden snapshot
+    /// pending, and something recorded.
+    fn inner_closable(&self) -> bool {
+        !self.frames.is_empty()
+            && self.frames.iter().all(|frame| frame.generator.is_none())
+            && self.consumer.is_none()
+            && self.deferred_gen.is_none()
+            && self.elided.is_none()
+            && self.snap_override.is_none()
+            && self.run.is_none()
+            && self.count > 0
+    }
+
+    /// Ends the trace at word offset `pc` of the innermost inlined frame (an abandoned
+    /// consumer's mark, [`Self::abandon_inner_consumer`]): the final snapshot is the state
+    /// there with every inlined frame, which the tail's exit builds; the interpreter goes on
+    /// from it.
+    fn close_inner(&mut self, pc: u32) -> RecResult<()> {
+        // SAFETY: the loop frame is live and has `framesize` slots.
+        self.exit_slots = unsafe { frame_slots(self.frame_base, self.start.code.framesize()) };
+        self.pc = pc;
+        self.take_snapshot(pc, 0)?;
+        self.needsnap = false;
+        self.link = Link::Stop;
+        dce::dce(&mut self.ir);
+        if sink::ENABLED && !self.knobs.nosink {
+            sink::sink(&mut self.ir);
+        }
+        self.plain = Some(self.ir.clone());
+        Ok(())
     }
 
     /// Ends the trace before the loop-frame instruction `call` (`LJ_TRLINK_STITCH`): its IR,
@@ -2810,6 +3005,7 @@ impl Recorder {
                     snap: self.snapshot_with(insn.pc, self.insn_slots.clone())?,
                     exc_dst: entry.exc_dst as usize,
                     saved,
+                    bound: None,
                 });
                 self.set(entry.exc_dst as usize, IrRef::NONE);
                 self.caught = Some(entry.target);
@@ -2860,6 +3056,81 @@ impl Recorder {
                 _ if (0x70..=0xbc).contains(&(insn.op as u8))
                     && !reads(insn.b)
                     && !reads(insn.c) => {}
+                _ => return None,
+            }
+            offset = insn.next;
+        }
+        None
+    }
+
+    /// Whether the loop-frame handler `entry` of `code` is an `except E as name:` clause that
+    /// reads nothing of the exception but `name.args` (or items of it) up to its `EXC_LEAVE`,
+    /// then deletes `name` and leaves (jit.md §11 "Elided exceptions"): the register
+    /// `EXC_ENTER` saves the previous handled exception in, and the clause's [`Bound`]. The
+    /// traceback, context and frames the raise would build are then unobservable. `None`
+    /// under `X2_JIT_NOELIDE`.
+    fn args_elidable(&self, code: Gc<Code>, entry: &ExceptionEntry) -> Option<(usize, Bound)> {
+        if self.knobs.noelide {
+            return None;
+        }
+        let exc = entry.exc_dst as usize;
+        let mut saved = None;
+        let mut matched = None;
+        let mut local = None;
+        let mut args: Vec<usize> = Vec::new();
+        let mut admitted = Vec::new();
+        let mut offset = entry.target;
+        for _ in 0..32 {
+            let insn = decode(code, offset)?;
+            let (bound_to, saved_in, args_in) = (local, saved, args.clone());
+            let holds = |slot: usize| slot == exc || bound_to == Some(slot);
+            let reads =
+                |slot: usize| holds(slot) || saved_in == Some(slot) || args_in.contains(&slot);
+            // No instruction overwrites the exception's registers or the saved one.
+            let keeps = |slot: usize| !reads(slot);
+            match insn.op {
+                Op::EXC_ENTER if insn.d as usize == exc && saved.is_none() => saved = Some(insn.a),
+                Op::EXC_MATCH if insn.b == exc && !reads(insn.c) => matched = Some(insn.a),
+                Op::BR_FALSE if matched == Some(insn.a) => {}
+                Op::MOVE
+                    if insn.d as usize == exc
+                        && local.is_none()
+                        && matched.is_some()
+                        && insn.a < code.nlocals()
+                        && keeps(insn.a) =>
+                {
+                    local = Some(insn.a);
+                    admitted.push(insn.pc);
+                }
+                Op::LOAD_ATTR
+                    if holds(insn.b)
+                        && keeps(insn.a)
+                        && code
+                            .attr_sites()
+                            .get(insn.c)
+                            .and_then(|site| Gc::<objects::string::Str>::exact(site.name))
+                            .is_some_and(|name| calls::text_is(name, "args")) =>
+                {
+                    args.push(insn.a);
+                    admitted.push(insn.pc);
+                }
+                Op::GET_ITEM_K if args_in.contains(&insn.b) && !holds(insn.a) => {
+                    // The item replaces whatever the register held (the args included).
+                    args.retain(|&slot| slot != insn.a);
+                    admitted.push(insn.pc);
+                }
+                Op::EXC_LEAVE => {
+                    let local = local?;
+                    let done = saved == Some(insn.a) && leaves_bound_handler(code, insn.next, local);
+                    return done.then(|| (insn.a, Bound { local, admitted }));
+                }
+                Op::NOP | Op::LOAD_GLOBAL | Op::LOAD_CONST | Op::LOAD_SMALLINT | Op::LOAD_NONE
+                    if keeps(insn.a) => {}
+                Op::MOVE if !reads(insn.d as usize) && keeps(insn.a) => {}
+                _ if (0x70..=0xbc).contains(&(insn.op as u8))
+                    && !reads(insn.b)
+                    && !reads(insn.c)
+                    && keeps(insn.a) => {}
                 _ => return None,
             }
             offset = insn.next;
@@ -2970,6 +3241,7 @@ impl Recorder {
             }
             Op::CALL | Op::CALL_KW => calls::call(self, insn),
             Op::CALL_EX => calls::call_ex(self, insn),
+            Op::CALL_METHOD if coro::agen_method_call(self, insn) => coro::agen_method(self, insn),
             Op::CALL_METHOD => calls::call_method(self, insn),
             Op::YIELD if self.consuming() => self.consumer_yield(insn),
             Op::RETURN | Op::RETURN_NONE if self.consuming() => self.consumer_return(),
@@ -2979,6 +3251,8 @@ impl Recorder {
             }
             Op::RETURN | Op::RETURN_NONE if self.generator().is_some() => self.gen_return(insn),
             Op::SEND if coro::drives_fresh_asend(self, insn) => coro::asend_send(self, insn),
+            Op::SEND if coro::awaited_delegate(self, insn) => coro::awaited_send(self, insn),
+            Op::SEND if coro::native_delegate(self, insn) => coro::native_send(self, insn),
             Op::SEND => iter::send(self, insn),
             Op::RAISE if !self.frames.is_empty() => self.raise_through(insn),
             // A raise no handler of the trace's frame takes leaves the trace: an entry trace of
@@ -2998,10 +3272,24 @@ impl Recorder {
             }
             Op::EXC_LEAVE if self.elided.as_ref().is_some_and(|e| e.saved == insn.a) => {
                 // A `finally` (or a clause's cleanup) re-raises the exception after it.
-                if !leaves_handler(self.code, insn.next) {
+                let local = self
+                    .elided
+                    .as_ref()
+                    .and_then(|elided| elided.bound.as_ref())
+                    .map(|bound| bound.local);
+                let leaves = match local {
+                    Some(local) => leaves_bound_handler(self.code, insn.next, local),
+                    None => leaves_handler(self.code, insn.next),
+                };
+                if !leaves {
                     return Err(Abort("elided exception observed"));
                 }
-                self.elided = None;
+                if let Some(elided) = self.elided.take()
+                    && elided.bound.is_some()
+                {
+                    // The kept object is dead past the clause (its name is deleted next).
+                    self.set(elided.exc_dst, IrRef::NONE);
+                }
                 Ok(())
             }
             Op::EXC_MATCH => control::exc_match(self, insn),
@@ -3512,10 +3800,31 @@ impl Recorder {
                     snap,
                     exc_dst,
                     saved,
+                    bound: None,
                 });
                 self.caught = Some(entry.target);
                 return Ok(());
             }
+        }
+        if let Some((saved, bound)) = self.args_elidable(outer_code, &entry)
+            && let Some(new) = self.raised_new(insn)
+        {
+            // The handler reads only the exception's `args`: its construction stays (it ran
+            // no Python), the raise (traceback, context, unwinding) goes. An exit runs both
+            // again from before the construction; nothing else holds the object.
+            let exception = new.value;
+            let snap = self.snapshot_with(new.pc, new.slots)?;
+            self.leave_inlined()?;
+            let exc_dst = entry.exc_dst as usize;
+            self.set(exc_dst, exception);
+            self.elided = Some(Elided {
+                snap,
+                exc_dst,
+                saved,
+                bound: Some(bound),
+            });
+            self.caught = Some(entry.target);
+            return Ok(());
         }
         // `(function, pc, code, base slot)` per inlined frame, innermost first.
         let last = self.frames.len() - 1;
@@ -3638,6 +3947,7 @@ impl Recorder {
                     snap,
                     exc_dst,
                     saved,
+                    bound: None,
                 });
                 self.caught = Some(entry.target);
                 return Ok(());
@@ -4210,6 +4520,14 @@ pub enum FreshKind {
         /// How many parts there are.
         len: u8,
     },
+    /// `range(…)` of immediate ints in the call window's registers `first..first + count`
+    /// (read again at the group's start after a fusion).
+    Range {
+        /// The first argument register.
+        first: usize,
+        /// How many arguments (1 to 3).
+        count: u8,
+    },
     /// `seq[slice]` of a slice object (int or `None` start/stop, no step) in a register.
     SliceBy {
         /// The register and ref of the sequence.
@@ -4261,14 +4579,39 @@ struct Elided {
     exc_dst: usize,
     /// The register `EXC_ENTER` saves the previous handled exception in.
     saved: usize,
+    /// A clause `except E as name:` that only reads `name.args` ([`Recorder::args_elidable`]):
+    /// the exception object is kept (without traceback, context or unwinding), and `exc_dst`
+    /// holds it.
+    bound: Option<Bound>,
+}
+
+/// The handler of an elided raise whose exception is kept for its `args`
+/// ([`Recorder::args_elidable`]).
+#[derive(Clone, Debug)]
+struct Bound {
+    /// The local the clause binds the exception to.
+    local: usize,
+    /// The word offsets of the clause's instructions that read the exception or its `args`
+    /// (the binding `MOVE`, `LOAD_ATTR … args`, `GET_ITEM_K` of the args).
+    admitted: Vec<u32>,
 }
 
 impl Elided {
     /// Whether `insn`, run in the handler of the elided raise, leaves the exception and the
-    /// saved handled exception unobserved: what [`Recorder::elidable`] admits on the path it
-    /// checked, wherever control goes (a later `except` clause, a forward jump).
+    /// saved handled exception unobserved: what [`Recorder::elidable`] (or
+    /// [`Recorder::args_elidable`]) admits on the path it checked, wherever control goes (a
+    /// later `except` clause, a forward jump).
     fn unobserving(&self, insn: &Insn) -> bool {
-        let reads = |slot: usize| slot == self.exc_dst || slot == self.saved;
+        let local = self.bound.as_ref().map(|bound| bound.local);
+        if self
+            .bound
+            .as_ref()
+            .is_some_and(|bound| bound.admitted.contains(&insn.pc))
+        {
+            return true;
+        }
+        let reads =
+            |slot: usize| slot == self.exc_dst || slot == self.saved || Some(slot) == local;
         match insn.op {
             Op::EXC_ENTER => insn.d as usize == self.exc_dst,
             Op::EXC_MATCH => insn.b == self.exc_dst && !reads(insn.c),
@@ -4298,7 +4641,23 @@ fn leaves_handler(code: Gc<Code>, next: u32) -> bool {
     decode(code, next).is_some_and(|insn| insn.op == Op::JMP)
 }
 
-/// A snapshot without its flags ([`Recorder::snapshot_parts`]).
+/// Whether the instructions at word offset `next` of `code`, right after the `EXC_LEAVE` of
+/// an `except E as name:` clause, are the clause's cleanup of `name` (register `local`:
+/// `LOAD_NONE`, `DELETE_LOCAL`) and then leave the handler ([`leaves_handler`]).
+fn leaves_bound_handler(code: Gc<Code>, next: u32, local: usize) -> bool {
+    let Some(clear) = decode(code, next).filter(|insn| insn.op == Op::LOAD_NONE && insn.a == local)
+    else {
+        return false;
+    };
+    let Some(delete) =
+        decode(code, clear.next).filter(|insn| insn.op == Op::DELETE_LOCAL && insn.a == local)
+    else {
+        return false;
+    };
+    leaves_handler(code, delete.next)
+}
+
+/// A snapshot without the flags of the guard that takes it ([`Recorder::snapshot_parts`]).
 #[derive(Clone, Debug)]
 struct SnapParts {
     /// Its word offset in the innermost frame.
@@ -4307,6 +4666,8 @@ struct SnapParts {
     top: u16,
     /// Its inline depth.
     depth: u8,
+    /// The flags its layout needs (`SNAP_GEN_RUNNING`, ADR 0117), whatever guard takes it.
+    layout: u8,
     /// Its entries.
     entries: Vec<SnapEntry>,
 }
@@ -4364,6 +4725,30 @@ unsafe fn frame_slots(base: *mut Value, count: usize) -> Vec<u64> {
 }
 
 /// Decodes the instruction at word offset `offset` of `code` from its canonical words.
+/// The `FrameInfo` flags of the `GEN` frame that the consuming instruction at word offset
+/// `pc` of `code` (a `SEND` or an `ITER_NEXT`, after a `WIDE` prefix or not) pushes when it
+/// resumes a generator (`vm::generator::resume_from_send`, `resume_from_iter`).
+fn consumer_flags(code: Gc<Code>, pc: u32) -> u16 {
+    let canon = code.canon();
+    let first = canon.get(pc as usize).and_then(|word| word.op());
+    let wide = first == Some(Op::WIDE);
+    let op = if wide {
+        canon.get(pc as usize + 1).and_then(|word| word.op())
+    } else {
+        first
+    };
+    if op == Some(Op::SEND) {
+        0
+    } else {
+        vm::generator::INFO_ITER_RESUMER
+            | if wide {
+                vm::generator::INFO_ITER_WIDE
+            } else {
+                0
+            }
+    }
+}
+
 fn decode(code: Gc<Code>, offset: u32) -> Option<Insn> {
     let canon = code.canon();
     let at = offset as usize;

@@ -11,11 +11,17 @@
 //! item of a list buffer or a tuple's inline items (`ALOAD`/`ASTORE` through `AREF base i`), an
 //! instance inline value (`ILOAD`/`ISTORE` through `IREF obj i`) or raw memory (`XLOAD`,
 //! `XSTORE`). Two locations of different kinds never alias except raw memory, which may alias
-//! everything. Fields alias only with the same field id (objects never have two layouts),
-//! inline values only with the same index; then the objects decide ([`obj_alias`]): the same
+//! everything but heap memory when its region is known ([`Region`]: a frame slot at `BASE`
+//! plus a constant, or a summing sink's state on the native stack; neither overlaps a field,
+//! an inline value, an item of a known heap array or the other region). Two raw addresses
+//! that are one base plus different constants are disjoint when their bytes do not overlap.
+//! Fields alias only with the same field id (objects never have two layouts), inline values
+//! only with the same index; then the objects decide ([`obj_alias`]): the same
 //! ref must alias; different exact heap kinds, different object constants, two different
 //! allocations, an allocation and anything defined before it, or an allocation that has not
-//! escaped and anything defined after it cannot alias. Items disambiguate by their base (two
+//! escaped and anything defined after it cannot alias, nor two references a guard `NE a b`
+//! before the access proved different ([`alias_at`]; the recorder guards inlined generators
+//! distinct). Items disambiguate by their base (two
 //! bases loaded from objects that cannot alias, or a list buffer and a tuple's items) and
 //! their index (different constants, or `x + k1` and `x + k2` with `k1 != k2`).
 //!
@@ -42,8 +48,9 @@
 //! no collection point between (docs/contracts/gc.md (b)).
 
 use super::{MemOpt, StoreAction};
+use crate::helpers::{FEED_FLOAT_SUM, FEED_INT_SUM};
 use crate::ir::field::FieldKind;
-use crate::ir::ops::{XLOAD_READONLY, XLOAD_VALUE, XLOAD_VOLATILE, XLOAD_WIDTH};
+use crate::ir::ops::{UNBOX_INTS, XLOAD_READONLY, XLOAD_VALUE, XLOAD_VOLATILE, XLOAD_WIDTH};
 use crate::ir::sunk::is_alloc;
 use crate::ir::{CallInfo, Effects, Field, IrBuf, IrError, IrIns, IrOp, IrRef, IrType};
 
@@ -272,6 +279,12 @@ pub fn lifetime(buf: &IrBuf, ins: IrIns, loc: Loc) -> Life {
 
 /// Whether two object references address the same object.
 pub fn obj_alias(buf: &IrBuf, a: IrRef, b: IrRef) -> Alias {
+    obj_alias_at(buf, a, b, None)
+}
+
+/// [`obj_alias`] at instruction `at` (when given): a guard `NE a b` before `at` (the recorder
+/// guards inlined generators distinct) proves the references different there.
+fn obj_alias_at(buf: &IrBuf, a: IrRef, b: IrRef, at: Option<IrRef>) -> Alias {
     if a == b {
         return Alias::Must;
     }
@@ -291,8 +304,143 @@ pub fn obj_alias(buf: &IrBuf, a: IrRef, b: IrRef) -> Alias {
         (true, true) => Alias::No,
         (true, false) => fresh_alias(buf, a, b),
         (false, true) => fresh_alias(buf, b, a),
-        (false, false) => Alias::May,
+        (false, false) => {
+            if at.is_some_and(|at| guarded_distinct(buf, a, b, at) || class_distinct(buf, a, b, at))
+            {
+                Alias::No
+            } else {
+                Alias::May
+            }
+        }
     }
+}
+
+/// What guards before an instruction proved about the class of an object: the class itself
+/// (`EQ (FLOAD obj hdr.type) KPTR`) or its version (`EQ (FLOAD (FLOAD obj hdr.type)
+/// type.version) K32`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ClassFact {
+    /// The class's address.
+    Class(u64),
+    /// The class's version tag.
+    Version(u64),
+}
+
+/// The class facts of `obj` guarded before `at`, each with the loads it rests on (the
+/// `hdr.type` load and the load the guard compares).
+fn class_facts(buf: &IrBuf, obj: IrRef, at: IrRef) -> Vec<(ClassFact, IrRef, IrRef)> {
+    let mut facts = Vec::new();
+    // One walk down the `FLOAD` chain: a version load comes after the class load it reads.
+    let mut versions: Vec<(u16, IrRef)> = Vec::new();
+    let mut r = buf.chain(IrOp::FLOAD).0;
+    while r > obj.0 {
+        let ins = buf.ins(IrRef(r));
+        if r < at.0 && ins.op2 == Field::TypeVersion as u16 {
+            versions.push((ins.op1, IrRef(r)));
+        }
+        if r < at.0 && ins.op1 == obj.0 && ins.op2 == Field::HdrType as u16 {
+            let ty = IrRef(r);
+            if let Some(class) = guarded_constant(buf, ty, at) {
+                facts.push((ClassFact::Class(class), ty, ty));
+            }
+            for &(_, version) in versions.iter().filter(|(of, _)| *of == r) {
+                if let Some(tag) = guarded_constant(buf, version, at) {
+                    facts.push((ClassFact::Version(tag), ty, version));
+                }
+            }
+        }
+        r = ins.prev;
+    }
+    facts
+}
+
+/// The constant a guard `EQ x k` (either order) before `at` proved `x` equal to.
+fn guarded_constant(buf: &IrBuf, x: IrRef, at: IrRef) -> Option<u64> {
+    let mut r = buf.chain(IrOp::EQ).0;
+    while r > x.0 {
+        let ins = buf.ins(IrRef(r));
+        if r < at.0 && ins.t.is_guard() {
+            let other = if ins.op1 == x.0 {
+                Some(ins.ref2())
+            } else if ins.op2 == x.0 {
+                Some(ins.ref1())
+            } else {
+                None
+            };
+            if let Some(k) = other.and_then(|k| buf.const_raw(k)) {
+                return Some(k);
+            }
+        }
+        r = ins.prev;
+    }
+    None
+}
+
+/// Whether guards before `at` proved `a` and `b` of different classes (jit-ir.md §11.1): their
+/// classes, or the versions of their classes, were guarded equal to different constants, and
+/// nothing between the earliest and the latest of the loads involved can change an object's
+/// class or a class's version (a `CALLS`, a `CALLG`, a store to `hdr.type` or `type.version`,
+/// a raw store of unknown region).
+fn class_distinct(buf: &IrBuf, a: IrRef, b: IrRef, at: IrRef) -> bool {
+    let facts_a = class_facts(buf, a, at);
+    if facts_a.is_empty() {
+        return false;
+    }
+    let facts_b = class_facts(buf, b, at);
+    facts_a.iter().any(|&(fa, type_a, load_a)| {
+        facts_b.iter().any(|&(fb, type_b, load_b)| {
+            let differ = match (fa, fb) {
+                (ClassFact::Class(x), ClassFact::Class(y))
+                | (ClassFact::Version(x), ClassFact::Version(y)) => x != y,
+                _ => false,
+            };
+            let first = type_a.min(type_b);
+            let last = load_a.max(load_b);
+            differ && !class_may_change(buf, first, last)
+        })
+    })
+}
+
+/// Whether an instruction strictly between `first` and `last` may change the class of an object
+/// or the version of a class.
+fn class_may_change(buf: &IrBuf, first: IrRef, last: IrRef) -> bool {
+    let between = |op: IrOp, hit: &dyn Fn(IrIns) -> bool| {
+        let mut r = buf.chain(op).0;
+        while r > first.0 {
+            let ins = buf.ins(IrRef(r));
+            if r < last.0 && hit(ins) {
+                return true;
+            }
+            r = ins.prev;
+        }
+        false
+    };
+    between(IrOp::CALLS, &|_| true)
+        || between(IrOp::CALLG, &|_| true)
+        || between(IrOp::FSTORE, &|ins| {
+            let fref = buf.ins(ins.ref1());
+            fref.op2 == Field::HdrType as u16 || fref.op2 == Field::TypeVersion as u16
+        })
+        || between(IrOp::XSTORE, &|ins| {
+            region(buf, raw_parts(buf, ins.ref1()).0) == Region::Unknown
+        })
+}
+
+/// Whether a guard `NE a b` (either order) lies before `at`.
+fn guarded_distinct(buf: &IrBuf, a: IrRef, b: IrRef, at: IrRef) -> bool {
+    let floor = a.0.max(b.0);
+    let mut r = buf.chain(IrOp::NE).0;
+    while r > floor {
+        let ins = buf.ins(IrRef(r));
+        if r < at.0
+            && ins.t.is_guard()
+            && ((ins.op1 == a.0 && ins.op2 == b.0) || (ins.op1 == b.0 && ins.op2 == a.0))
+        {
+            return true;
+        }
+        r = ins.prev;
+    }
+    false
 }
 
 /// An allocation against another reference: an object that existed before the allocation is
@@ -332,13 +480,13 @@ fn escaped(buf: &IrBuf, alloc: IrRef, until: IrRef) -> bool {
 }
 
 /// Whether two item array bases address the same array.
-fn base_alias(buf: &IrBuf, a: IrRef, b: IrRef) -> Alias {
+fn base_alias(buf: &IrBuf, a: IrRef, b: IrRef, at: Option<IrRef>) -> Alias {
     if a == b {
         return Alias::Must;
     }
     match (items_owner(buf, a), items_owner(buf, b)) {
         (Some((ta, oa)), Some((tb, ob))) => {
-            if ta != tb || obj_alias(buf, oa, ob) == Alias::No {
+            if ta != tb || obj_alias_at(buf, oa, ob, at) == Alias::No {
                 Alias::No
             } else {
                 Alias::May
@@ -384,10 +532,16 @@ fn index_alias(buf: &IrBuf, a: IrRef, b: IrRef) -> Alias {
 
 /// Whether two locations overlap.
 pub fn alias(buf: &IrBuf, a: Loc, b: Loc) -> Alias {
+    alias_at(buf, a, b, None)
+}
+
+/// [`alias`] at instruction `at` (when given), using the identity guards before it
+/// ([`obj_alias_at`]).
+pub fn alias_at(buf: &IrBuf, a: Loc, b: Loc, at: Option<IrRef>) -> Alias {
     match (a, b) {
         (Loc::Field { obj: oa, field: fa }, Loc::Field { obj: ob, field: fb }) => {
             if fa == fb {
-                obj_alias(buf, oa, ob)
+                obj_alias_at(buf, oa, ob, at)
             } else {
                 Alias::No
             }
@@ -407,7 +561,7 @@ pub fn alias(buf: &IrBuf, a: Loc, b: Loc) -> Alias {
             if ra == rb {
                 return Alias::Must;
             }
-            match (base_alias(buf, ba, bb), index_alias(buf, ia, ib)) {
+            match (base_alias(buf, ba, bb, at), index_alias(buf, ia, ib)) {
                 (Alias::No, _) | (_, Alias::No) => Alias::No,
                 (Alias::Must, Alias::Must) => Alias::Must,
                 _ => Alias::May,
@@ -422,7 +576,7 @@ pub fn alias(buf: &IrBuf, a: Loc, b: Loc) -> Alias {
             },
         ) => {
             if ia == ib {
-                obj_alias(buf, oa, ob)
+                obj_alias_at(buf, oa, ob, at)
             } else {
                 Alias::No
             }
@@ -437,10 +591,87 @@ pub fn alias(buf: &IrBuf, a: Loc, b: Loc) -> Alias {
                     xa.wrapping_add(u64::from(wa)) <= xb || xb.wrapping_add(u64::from(wb)) <= xa;
                 return if disjoint { Alias::No } else { Alias::May };
             }
-            Alias::May
+            let ((ba, oa), (bb, ob)) = (raw_parts(buf, pa), raw_parts(buf, pb));
+            let (ra, rb) = (region(buf, ba), region(buf, bb));
+            if ra != Region::Unknown && rb != Region::Unknown && ra != rb {
+                return Alias::No;
+            }
+            match (oa, ob) {
+                (Some(oa), Some(ob)) if ba == bb => {
+                    let (oa, ob) = (i128::from(oa), i128::from(ob));
+                    if oa + i128::from(wa) <= ob || ob + i128::from(wb) <= oa {
+                        Alias::No
+                    } else if oa == ob && wa == wb {
+                        Alias::Must
+                    } else {
+                        Alias::May
+                    }
+                }
+                _ => Alias::May,
+            }
+        }
+        (Loc::Raw { ptr, .. }, other) | (other, Loc::Raw { ptr, .. })
+            if region(buf, raw_parts(buf, ptr).0) != Region::Unknown && heap_loc(buf, other) =>
+        {
+            Alias::No
         }
         (Loc::Raw { .. }, _) | (_, Loc::Raw { .. }) => Alias::May,
         _ => Alias::No,
+    }
+}
+
+/// The memory a raw base address points into, when known.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Region {
+    /// The value stack (`BASE`): slots and header words of the trace's frames, those of
+    /// inlined frames included (a running generator's frame is on the stack too, its image is
+    /// not). The value stack is its own mapping (`vm::stack`).
+    Frame,
+    /// A summing sink's state (`FEED_FLOAT_SUM`, `FEED_INT_SUM`): a local of the native
+    /// `sum()` frame on the machine stack.
+    Sink,
+    /// Anything else, including the heap.
+    Unknown,
+}
+
+/// The region of raw base address `base` ([`raw_parts`]).
+fn region(buf: &IrBuf, base: IrRef) -> Region {
+    if base == IrRef::BASE {
+        return Region::Frame;
+    }
+    let ins = buf.ins(base);
+    if ins.op() == IrOp::CALLN && (ins.op2 == FEED_FLOAT_SUM.0 || ins.op2 == FEED_INT_SUM.0) {
+        Region::Sink
+    } else {
+        Region::Unknown
+    }
+}
+
+/// Raw address `ptr` as a base and a constant byte offset: `ADD base k` gives `base` and the
+/// value of a `KI64` `k` (`None` for another constant); any other address is its own base at
+/// offset 0.
+fn raw_parts(buf: &IrBuf, ptr: IrRef) -> (IrRef, Option<i64>) {
+    if ptr.is_const() {
+        return (ptr, Some(0));
+    }
+    let ins = buf.ins(ptr);
+    if ins.op() == IrOp::ADD && ins.ref2().is_const() {
+        let k = ins.ref2();
+        let offset = (buf.op(k) == IrOp::KI64).then(|| buf.payload(k).cast_signed());
+        (ins.ref1(), offset)
+    } else {
+        (ptr, Some(0))
+    }
+}
+
+/// Whether `loc` is memory inside a heap object: a field, an inline value, or an item of a
+/// known heap array (tuple items, a list buffer, a generator image, dict entries), which never
+/// overlaps the value stack.
+fn heap_loc(buf: &IrBuf, loc: Loc) -> bool {
+    match loc {
+        Loc::Field { .. } | Loc::Inline { .. } => true,
+        Loc::Item { base, .. } => items_owner(buf, base).is_some(),
+        Loc::Raw { .. } => false,
     }
 }
 
@@ -534,8 +765,9 @@ fn reads_value(ins: IrIns, loc: Loc) -> bool {
 }
 
 /// The load `ins` given that its memory holds `value` (a stored value or an earlier load of
-/// the same location): `value` itself when the types agree, a `BOX` or a (guarded) `UNBOX` of
-/// it between `val` and a typed `Value` load, `None` when the types cannot agree.
+/// the same location): `value` itself when the types agree; between `val` and a typed `Value`
+/// load the operand of a stored `UNBOX`/`BOX` of the wanted view, else a `BOX` or a (guarded)
+/// `UNBOX` of it; `None` when the types cannot agree.
 fn adapt(
     buf: &mut IrBuf,
     ins: IrIns,
@@ -549,10 +781,25 @@ fn adapt(
     if !value_memory {
         return Ok(None);
     }
+    // As FOLD's `box_unbox`/`unbox_box`: a stored box of a value of the loaded type is that
+    // value (not through a `PHI`, which in the loop body is the previous iteration's value). In
+    // loop optimisation the pre-roll value then becomes the loop-carried one: a typed `PHI`.
+    let through = buf.ins(value);
+    let looks_through = !value.is_const() && !buf.ty(value).is_phi();
     if tl == IrType::VAL && tv.is_value() {
+        if looks_through
+            && through.op() == IrOp::UNBOX
+            && through.op2 != UNBOX_INTS
+            && buf.ty(through.ref1()).base() == IrType::VAL
+        {
+            return Ok(Some(through.ref1()));
+        }
         return buf.cse(IrOp::BOX, IrType::VAL, value.0, 0).map(Some);
     }
     if tv == IrType::VAL && tl.is_value() {
+        if looks_through && through.op() == IrOp::BOX && buf.ty(through.ref1()).base() == tl {
+            return Ok(Some(through.ref1()));
+        }
         return buf.cse(IrOp::UNBOX, ins.t, value.0, 0).map(Some);
     }
     Ok(None)
@@ -561,8 +808,8 @@ fn adapt(
 /// The value of the load `ins` known from an earlier access to the same location, or `None`.
 ///
 /// The earlier store or load must have nothing between it and `ins` that may write the location
-/// (LuaJIT `fwd_ahload`/`lj_opt_fwd_fload`). May append a `BOX`/`UNBOX` that converts between boxed and typed views of the value. Does
-/// nothing in register mode.
+/// (LuaJIT `fwd_ahload`/`lj_opt_fwd_fload`). Between boxed and typed views it looks through a
+/// stored `BOX`/`UNBOX` or appends one. Does nothing in register mode.
 pub fn forward_load(
     buf: &mut IrBuf,
     calls: &[CallInfo],
@@ -580,13 +827,14 @@ pub fn forward_load(
     }
     let value_memory = reads_value(ins, loc);
     let floor = loc.anchor().max(IrRef::TH);
-    let mut r = buf.nins();
+    let now = buf.nins();
+    let mut r = now;
     while r.0 > floor.0 + 1 {
         r = IrRef(r.0 - 1);
         let other = buf.ins(r);
         let op = other.op();
         if is_store(op) {
-            match store_loc(buf, other).map(|stored| alias(buf, loc, stored)) {
+            match store_loc(buf, other).map(|stored| alias_at(buf, loc, stored, Some(now))) {
                 Some(Alias::No) => {}
                 Some(Alias::Must) => {
                     if loc_same_width(buf, ins, other) {
@@ -696,13 +944,15 @@ fn store_owner(buf: &IrBuf, store: IrIns) -> Option<IrRef> {
 ///
 /// Scans back to the last collection point (allocation, `CALLA`/`CALLS`/`CALLG`, `LOOP`) or the
 /// last `OBAR obj`, whichever is later: the barrier is needed when a store in between may
-/// write a heap reference into `obj` (its owner is unknown or may alias `obj`). Barriers
-/// follow their stores (jit-ir.md §10). In register mode it answers true.
+/// write a heap reference into `obj` (its owner is unknown or may alias `obj`, identity guards
+/// before the barrier included, [`obj_alias_at`]). Barriers follow their stores (jit-ir.md
+/// §10). In register mode it answers true.
 pub fn barrier_needed(buf: &IrBuf, obj: IrRef) -> bool {
     if buf.regsp_mode() {
         return true;
     }
-    let mut r = buf.nins();
+    let now = buf.nins();
+    let mut r = now;
     while r.0 > IrRef::TH.0 + 1 {
         r = IrRef(r.0 - 1);
         let ins = buf.ins(r);
@@ -727,7 +977,8 @@ pub fn barrier_needed(buf: &IrBuf, obj: IrRef) -> bool {
         }
         if is_store(op)
             && !immediate_value(buf, ins.ref2())
-            && store_owner(buf, ins).is_none_or(|owner| obj_alias(buf, owner, obj) != Alias::No)
+            && store_owner(buf, ins)
+                .is_none_or(|owner| obj_alias_at(buf, owner, obj, Some(now)) != Alias::No)
         {
             return true;
         }
@@ -752,7 +1003,8 @@ pub fn eliminate_store(
     };
     let value = ins.op2;
     let floor = loc.anchor().max(IrRef::TH);
-    let mut r = buf.nins();
+    let now = buf.nins();
+    let mut r = now;
     while r.0 > floor.0 + 1 {
         r = IrRef(r.0 - 1);
         let other = buf.ins(r);
@@ -761,7 +1013,7 @@ pub fn eliminate_store(
             let Some(stored) = store_loc(buf, other) else {
                 return Ok(StoreAction::Emit);
             };
-            match alias(buf, loc, stored) {
+            match alias_at(buf, loc, stored, Some(now)) {
                 Alias::No => {}
                 Alias::May => {
                     if other.op2 != value {

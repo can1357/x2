@@ -529,6 +529,14 @@ mod os {
         if base == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
+        // Transparent huge pages would back the first trace's page with 2 MiB of zeroed
+        // memory (the area is 2 MiB-aligned when large): the JIT's peak RSS on small programs.
+        // Advice only: a kernel without THP refuses it, which changes nothing.
+        #[cfg(target_os = "linux")]
+        // SAFETY: `base`/`size` is the mapping just made.
+        unsafe {
+            libc::madvise(base, size, libc::MADV_NOHUGEPAGE);
+        }
         NonNull::new(base.cast::<u8>()).ok_or_else(|| io::Error::other("mmap returned null"))
     }
 

@@ -186,6 +186,7 @@ impl Machine {
                 uprec: None,
                 downrec: None,
                 alloc: None,
+                room_check: None,
             };
             let (assembled, exit_stubs) =
                 x64::assemble_into(&mut ir, reservation.buffer(), origin, trace_id, input)
@@ -457,6 +458,7 @@ fn register_pressure_spills_and_exits_read_the_slots() {
         uprec: None,
         downrec: None,
         alloc: None,
+        room_check: None,
     };
     x64::assemble_into(&mut ir, &mut buffer, 0x1000_0000, 1, input).expect("assembles");
     assert!(
@@ -729,6 +731,49 @@ snap 6 ins 0015 pc 6 top 16 depth 0 flags 0 count 0 mcofs 0 [ ]
 snap 7 ins 0022 pc 7 top 16 depth 0 flags 0 count 0 mcofs 0 [ 4:0015 5:0016 6:0017 7:0018 8:0019 9:0020 10:0021 ]
 ";
 
+/// Floor division and modulo by constant divisors: no zero check, and a positive divisor fixes
+/// the quotient and the remainder of a negative dividend without branches; ints and wide ints.
+const CONST_DIV: &str = "k K004 int KINT 97
+k K006 int KINT -7
+k K008 i64 KI64 3
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 16 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > int FLOORDIV 0002 K004
+0004 > int MOD 0002 K004
+0005 > int FLOORDIV 0002 K006
+0006 > int MOD 0002 K006
+0007 i64 CONV 0002 int.i64
+0008 > i64 FLOORDIV 0007 K008
+0009 > i64 MOD 0007 K008
+0010 > int CONV 0008 i64.int
+0011 > int CONV 0009 i64.int
+snap 1 ins 0012 pc 1 top 16 depth 0 flags 0 count 0 mcofs 0 [ 4:0003 5:0004 6:0005 7:0006 8:0010 9:0011 ]
+";
+
+#[test]
+fn constant_divisors_follow_python() {
+    let mut machine = Machine::new();
+    let text = format!("{PRELUDE}{CONST_DIV}");
+    for a in [
+        0,
+        1,
+        96,
+        97,
+        98,
+        -1,
+        -96,
+        -97,
+        -98,
+        -1000,
+        Value::INT_MAX,
+        Value::INT_MIN,
+    ] {
+        assert_eq!(check(&mut machine, &text, &[int(a)]), 1, "{a}");
+    }
+}
+
 /// `i64::MIN` (`-1 << 63`) divided by the int in slot 0: exits for `-1` before the division.
 const WIDE_MIN: &str = "k K004 i64 KI64 -1
 k K006 i64 KI64 63
@@ -866,6 +911,35 @@ snap 1 ins 0015 pc 1 top 8 depth 0 flags 0 count 0 mcofs 0 [ 1:0005 2:0012 3:001
             assert_eq!(*word, want, "word {i}");
         }
     }
+}
+
+/// Frame-slot loads and stores through `ADD BASE, k` (inlined frames' header words and heap
+/// frames' slots): the address fuses into the memory operand of the load, the store and a
+/// compare, and the values match the interpreter's.
+#[test]
+fn loads_through_base_offsets_fuse_the_offset() {
+    let mut machine = Machine::new();
+    let seven = int(7);
+    let seven_bits = seven.cast_signed();
+    let text = format!(
+        "{PRELUDE}k K004 i64 KI64 8
+k K006 i64 KI64 16
+k K008 i64 KI64 {seven_bits}
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 ptr ADD 0000 K004
+0003 i64 XLOAD 0002 #3
+0004 ptr ADD 0000 K006
+0005 nil XSTORE 0004 0003
+0006 i64 XLOAD 0002 #3
+0007 > nil EQ 0006 K008
+0008 val XLOAD 0004 #0x13
+snap 1 ins 0009 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 3:0008 ]
+"
+    );
+    assert_eq!(check(&mut machine, &text, &[int(5), seven, 0, 0]), 1);
+    assert_eq!(check(&mut machine, &text, &[int(5), int(8), 0, 0]), 0);
 }
 
 /// `a[i] += x` with fourteen other values live across it: the store's value register must

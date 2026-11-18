@@ -56,9 +56,9 @@ pub enum Entry {
     /// again after its calls; a side trace entered through a fast exit block's tail).
     #[default]
     Checked,
-    /// A root without a loop starting at this word: its entry is patched into a jump to exit
-    /// 0, which must resume there with nothing to restore.
-    Patched(u32),
+    /// A root without a loop: its entry is patched into a jump to exit 0, which must be its
+    /// first instruction's snapshot (nothing ran before it) and restore nothing.
+    Patched,
     /// A side trace linked into its parent's exit stub: it is unlinked.
     Unlinked,
 }
@@ -246,10 +246,10 @@ pub fn depend(rec: &mut Recorder, object: Value) -> RecResult<bool> {
     let closed = match deps.entry() {
         Entry::Checked => false,
         Entry::Unlinked => true,
-        Entry::Patched(start) => ir
+        Entry::Patched => ir
             .snaps()
             .first()
-            .is_some_and(|exit0| exit0.pc == start && exit0.depth == 0 && exit0.nent == 0),
+            .is_some_and(|exit0| exit0.ins == IrRef::FIRST && exit0.depth == 0 && exit0.nent == 0),
     };
     if called || !closed || !deps.usable(address) {
         return Ok(false);
@@ -327,7 +327,7 @@ mod tests {
     #[test]
     fn a_change_during_recording_refuses_the_install() {
         let deps = Deps::new(true);
-        deps.begin(Entry::Patched(3));
+        deps.begin(Entry::Patched);
         deps.add(0x1000);
         assert!(
             deps.take(0x1000).is_empty(),
@@ -389,8 +389,8 @@ mod tests {
         assert_eq!(deps.take(0x1000), vec![1], "flushed traces may still run");
         deps.release();
         assert!(deps.valid(1));
-        deps.begin(Entry::Patched(7));
-        assert_eq!(deps.entry(), Entry::Patched(7));
+        deps.begin(Entry::Patched);
+        assert_eq!(deps.entry(), Entry::Patched);
         assert!(deps.pending_valid());
         assert_eq!(deps.watched(), 0);
     }

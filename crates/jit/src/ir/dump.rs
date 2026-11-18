@@ -181,6 +181,10 @@ pub fn entries_text(entries: &[SnapEntry]) -> String {
                 data.resume(),
                 data.nargs()
             );
+            if entry.aux() != 0 || data.flags() != 0 {
+                // The consumer's A and the `GEN` frame's flags (ADR 0117).
+                let _ = write!(out, "/{}/{}", entry.aux(), data.flags());
+            }
             index += 2;
         } else if entry.is_frame() {
             let data = entries.get(index + 1).map_or(0, |word| word.0);

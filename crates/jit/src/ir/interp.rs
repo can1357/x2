@@ -420,6 +420,9 @@ impl Machine<'_> {
         }
         let entries: Vec<SnapEntry> = self.buf.snap_entries(snapno).to_vec();
         let mut sunk = Vec::new();
+        // Past a function frame marker after the generator markers (a running snapshot, ADR
+        // 0117): the entries restore value-stack slots again.
+        let mut above = false;
         let mut index = 0;
         while let Some(entry) = entries.get(index) {
             if entry.is_store() {
@@ -437,6 +440,7 @@ impl Machine<'_> {
                 });
                 index += 2;
             } else if entry.is_frame() {
+                above |= !exit.generators.is_empty();
                 let data = FrameData(entries.get(index + 1).map_or(0, |word| word.0));
                 exit.frames.push(FrameValue {
                     base_slot: entry.slot(),
@@ -460,8 +464,8 @@ impl Machine<'_> {
                     big,
                 };
                 match exit.generators.last_mut() {
-                    Some(generator) => generator.slots.push(value),
-                    None => exit.slots.push(value),
+                    Some(generator) if !above => generator.slots.push(value),
+                    _ => exit.slots.push(value),
                 }
                 index += 1;
             }
@@ -1156,6 +1160,61 @@ snap 5 ins 0011 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0009 2:0010 ]
             .find(|value| value.slot == n)
             .map(|value| value.bits)
             .expect("slot in the snapshot")
+    }
+
+    /// An exit through a running snapshot (ADR 0117): two generator markers with their image
+    /// entries, then a function frame above the inner body whose entries are stack slots.
+    #[test]
+    fn a_running_exit_reports_images_and_stack_slots_apart() {
+        let text = "trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT 1
+k K006 func KOBJ 0x1000
+k K008 obj KOBJ 0x2000
+k K010 obj KOBJ 0x3000
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > + int ADDOV 0002 K004
+snap 1 ins 0004 pc 7 top 40 depth 3 flags 4 count 0 mcofs 0 [ 1:0003 G:K008/9/20/3/0 5:0003 \
+G:K010/12/6/4/2 1:0002 F30:K006/0/9/0/1 31:0003 ]
+0004 > nil LT 0003 K004
+";
+        let buf = parse(text).expect("parses");
+        verify(&buf, None).expect("verifies");
+        let mut env = FakeEnv::default();
+        frame(&mut env, &[int(1)]);
+        let exit = exit_of(run(&buf, &mut env, &config(1)).expect("runs"));
+        assert_eq!(exit.snapno, 1);
+        assert_eq!(exit.pc, 7);
+        assert_eq!(exit.generators.len(), 2);
+        let images: Vec<Vec<(u32, u64)>> = exit
+            .generators
+            .iter()
+            .map(|generator| {
+                generator
+                    .slots
+                    .iter()
+                    .map(|value| (value.slot, value.bits))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(images, [vec![(5, int(2))], vec![(1, int(1))]]);
+        assert_eq!(
+            exit.generators
+                .iter()
+                .map(|generator| generator.resume)
+                .collect::<Vec<_>>(),
+            [9, 12]
+        );
+        assert_eq!(exit.frames.len(), 1);
+        assert_eq!(exit.frames[0].base_slot, 30);
+        assert_eq!(slot(&exit, 1), int(2));
+        assert_eq!(slot(&exit, 31), int(2));
+        assert_eq!(exit.slots.len(), 2);
     }
 
     #[test]

@@ -31,6 +31,24 @@ use crate::asm::x64::{assemble_into, fast_exits};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Compiler;
 
+/// The innermost frame's base slot and the number of frames in the last snapshot of `ir`
+/// (where an up-recursion link's new frame starts, and the frames it pushes); `None` without
+/// frames.
+fn link_frames(ir: &IrBuf) -> Option<(u32, u32)> {
+    let last = u32::try_from(ir.snaps().len().checked_sub(1)?).ok()?;
+    let mut entries = ir.snap_entries(last).iter();
+    let (mut innermost, mut depth) = (None, 0_u32);
+    while let Some(entry) = entries.next() {
+        if entry.is_frame() {
+            innermost = Some(entry.slot());
+            depth += 1;
+            // The marker's second word is its `FrameData`.
+            entries.next();
+        }
+    }
+    innermost.map(|base| (base, depth))
+}
+
 /// The trace abort for an assembler error.
 const fn abort_of(error: AsmError) -> Abort {
     match error {
@@ -108,14 +126,17 @@ impl record::Backend for Compiler {
         // A trace that stops at an instruction of its root frame (a side trace at an anchor,
         // an entry trace at a loop header) links to the trace anchored there, if any: it
         // writes its last snapshot back and jumps straight into it (docs/contracts/jit.md §14).
+        // (A last snapshot inside inlined frames, `Recorder::close_inner`, names a pc of
+        // another code: it leaves through its exit.)
         let target = (link == Link::Stop && !wide_tail)
             .then(|| ir.snaps().last())
             .flatten()
+            .filter(|snap| snap.depth == 0)
             .and_then(|snap| engine.trace_at(start.code, snap.pc))
             .and_then(|id| engine.trace(id));
-        let target_room = target
-            .as_ref()
-            .map(|target| (target.room(), target.max_frames.get()));
+        // The jump skips the target's entry check: this trace covers the target's room as it is
+        // now (jit.md §14 "Room").
+        let target_room = target.as_ref().map(|target| target.link_in());
         let target = target.map(|target| target.entry.addr() as u64);
         // A generator call link (`gen_push` pushed the generator's frame and checked its room
         // from the new BASE): the last snapshot is written relative to the old BASE, BASE
@@ -125,37 +146,84 @@ impl record::Backend for Compiler {
             Link::GenCall(_) if wide_tail => {
                 return Err(Abort("wide int in a generator call link"));
             }
-            Link::GenCall(id) => Some(
-                engine
+            Link::GenCall(id) => {
+                let target = engine
                     .trace(id)
-                    .ok_or(Abort("generator call target flushed"))?
-                    .entry
-                    .addr() as u64,
-            ),
+                    .ok_or(Abort("generator call target flushed"))?;
+                // `gen_push` checks the room the recorder read from it (nothing was
+                // installed since).
+                target.link_in();
+                Some(target.entry.addr() as u64)
+            }
             _ => None,
         };
         let target = target.or(gen_call);
+        // A side trace of an exit inside inlined generator bodies is entered after the full
+        // restore, with everything in memory: its head stores nothing. A seeded one (§11 step
+        // C) is linked to the exit: its head writes the generator images too.
+        let head_parent = parent_exit
+            .as_ref()
+            .filter(|snapshot| snapshot.generators.is_empty() || start.seed_generators)
+            .zip(start.parent);
+        // What the trace needs at its start: its snapshots and recorded frames, and the room
+        // of the trace its tail jumps into. A side trace that needs more than every way into
+        // its parent guarantees (its floor) checks it in its head: an activation entered
+        // before the root widened for it, or a link that baked the root's room earlier, may
+        // reach it (jit.md §14 "Room").
+        let linked = target_room.unwrap_or((0, 0));
+        let need = (max_top.max(linked.0), max_frames.max(linked.1));
+        let parent_trace = start.parent.and_then(|parent| engine.trace(parent.trace));
+        // (A side trace entered after its parent exit's full restore, without a head, checks
+        // it at its start too: a failure leaves through its own first exit.)
+        let mut room_check = parent_trace
+            .as_ref()
+            .map(|parent| parent.floor.get())
+            .filter(|floor| need.0 > floor.0 || need.1 > floor.1)
+            .map(|_| need);
         // Up-recursion re-enters a root trace's own start one frame up; a side trace leaves
         // through its last snapshot instead (the exit builds the frames, the interpreter
         // enters the function, whose entry trace takes over).
         // A call link enters the callee's entry trace with its frame pushed; a return link
         // pops the frame and continues in the caller's trace (docs/contracts/jit.md §14.1).
-        let uprec = match link {
+        let mut uprec = match link {
             _ if wide_tail => None,
             Link::UpRec if start.parent.is_none() => Some(UpRecLink {
                 extent: max_top,
                 frames: max_frames,
+                check: true,
                 target: None,
             }),
             // Without its target (flushed meanwhile) the trace leaves through the callee's
             // entry snapshot: the interpreter makes the call.
-            Link::Call(callee) => engine.trace(callee).map(|callee| UpRecLink {
-                extent: callee.room(),
-                frames: callee.max_frames.get(),
-                target: Some(callee.entry.addr() as u64),
+            Link::Call(callee) => engine.trace(callee).map(|callee| {
+                let (extent, frames) = callee.link_in();
+                UpRecLink {
+                    extent,
+                    frames,
+                    check: true,
+                    target: Some(callee.entry.addr() as u64),
+                }
             }),
             _ => None,
         };
+        // A side trace whose head checks its room checks the call link's room for another
+        // pass there too (the same BASE and depth: the new frame's base plus the target's
+        // room, the frames pushed plus the target's), once per run instead of twice.
+        if let (Some(check), Some(uprec)) = (&mut room_check, &mut uprec)
+            && let Some((base, depth)) = link_frames(&ir)
+        {
+            check.0 = check.0.max(base.saturating_add(uprec.extent));
+            check.1 = check.1.max(depth.saturating_add(uprec.frames));
+            uprec.check = false;
+        }
+        // The room from BASE every way into this trace guarantees at its start: a root's
+        // entry checks at least its own extent; a side trace has its parent's floor and its
+        // head check.
+        let entry_room = parent_trace.as_ref().map_or(entry_room, |parent| {
+            room_check
+                .map_or(0, |check| check.0)
+                .max(parent.floor.get().0)
+        });
         // `target: 0` is the trace's own start (self down-recursion, LuaJIT's
         // `LJ_TRLINK_DOWNREC` to itself): its room is its own, its code the same.
         let caller = match link {
@@ -169,7 +237,7 @@ impl record::Backend for Compiler {
         let downrec = match (link, &caller) {
             (Link::DownRec { k, .. }, Some(caller)) => Some(DownRecLink {
                 k,
-                extent: caller.room(),
+                extent: caller.link_in().0,
                 target: caller.entry.addr() as u64,
                 checked_top: entry_room,
             }),
@@ -184,18 +252,13 @@ impl record::Backend for Compiler {
         let input = Input {
             calls: helpers::table(),
             code_addr: start.code.at(0).addr() as u64,
-            // A side trace of an exit inside inlined generator bodies is entered after the
-            // full restore, with everything in memory: its head stores nothing. A seeded one
-            // (§11 step C) is linked to the exit: its head writes the generator images too.
-            parent: parent_exit
-                .as_ref()
-                .filter(|snapshot| snapshot.generators.is_empty() || start.seed_generators)
-                .zip(start.parent),
+            parent: head_parent,
             link: target,
             rebase: gen_call.is_some(),
             uprec,
             downrec,
             alloc: engine.alloc_fast(),
+            room_check,
         };
         let mut loops = false;
         let id = if let Some(parent) = start.parent {
@@ -242,11 +305,20 @@ impl record::Backend for Compiler {
         if let Some(trace) = engine.trace(id) {
             trace.widen_extent(max_top, max_frames);
             // A side trace runs after a jump from its parent's exit, and a linked trace after a
-            // jump from this one: only the root's entry checks room, so the root covers them
-            // (LuaJIT checks at the entry, not in each head).
-            let linked = target_room.unwrap_or((0, 0));
+            // jump from this one: the root's later entries check their room too (so a side
+            // trace's head check rarely fails). The floor is what every way in guarantees: a
+            // root's own room now, a side trace's parent floor and its own need (checked in
+            // its head when larger, above).
             let root = engine.root_of(&trace);
-            root.widen_extent(max_top.max(linked.0), max_frames.max(linked.1));
+            root.widen_extent(need.0, need.1);
+            let floor = parent_trace.as_ref().map_or_else(
+                || (trace.room(), trace.max_frames.get()),
+                |parent| {
+                    let floor = parent.floor.get();
+                    (need.0.max(floor.0), need.1.max(floor.1))
+                },
+            );
+            trace.floor.set(floor);
             // A trace without `LOOP` leaves through its last snapshot (or links): that exit
             // is its normal end, not a side exit.
             if !loops {

@@ -388,15 +388,18 @@ fn exit_kinds(ir: &IrBuf) -> Vec<ExitKind> {
 }
 
 /// The generator records of the snapshot entries `entries` that start at the first generator
-/// marker (jit-ir.md §5.8): per marker, the object's location, its consumer's resume pc, its
-/// image top and the image slots after it; each generator is suspended at the next one's
-/// resume pc, the innermost at the exit pc `pc`.
+/// marker (jit-ir.md §5.8): per marker, the object's location, its consumer's resume pc, A and
+/// `GEN` frame flags, its image top and the image slots after it; each generator is suspended
+/// at the next one's resume pc, the innermost at the exit pc `pc`. In a `running` snapshot (ADR
+/// 0117) the records end at the first function frame marker; returns the records and the
+/// entries they took.
 fn generator_records(
     ir: &IrBuf,
     snapno: u32,
     entries: &[SnapEntry],
     pc: u32,
-) -> Result<Vec<GenRecord>, AsmError> {
+    running: bool,
+) -> Result<(Vec<GenRecord>, usize), AsmError> {
     let mut out: Vec<GenRecord> = Vec::new();
     let mut index = 0;
     while let Some(entry) = entries.get(index) {
@@ -409,9 +412,15 @@ fn generator_records(
                 suspend: 0,
                 image_top: data.nargs().into(),
                 slots: Vec::new(),
+                ret_dst: entry.aux(),
+                flags: data.flags(),
+                running,
             });
             index += 2;
             continue;
+        }
+        if running && entry.is_frame() {
+            break;
         }
         index += 1;
         if entry.is_frame() || entry.is_sink() {
@@ -434,7 +443,7 @@ fn generator_records(
     for (record, suspend) in out.iter_mut().zip(resumes.into_iter().chain([pc])) {
         record.suspend = suspend;
     }
-    Ok(out)
+    Ok((out, index))
 }
 
 /// Which snapshots an exit can leave through: those covering an assembled guard, and the last
@@ -502,9 +511,17 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
             }
             if entry.is_gen() {
                 // Generator markers come last, outermost first; the value entries after each
-                // are its image slots, up to the next marker.
-                exit.generators = generator_records(ir, snapno, &entries[index..], snap.pc)?;
-                break;
+                // are its image slots, up to the next marker. A running snapshot's function
+                // frames above them follow (ADR 0117).
+                let running = snap.flags & crate::ir::snap::SNAP_GEN_RUNNING != 0;
+                let (records, used) =
+                    generator_records(ir, snapno, &entries[index..], snap.pc, running)?;
+                exit.generators = records;
+                if !running {
+                    break;
+                }
+                index += used;
+                continue;
             }
             if entry.is_frame() {
                 exit.frames
@@ -541,6 +558,12 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
                 ty,
                 loc,
             });
+        }
+        if exit.running()
+            && let (Some(innermost), Some(callee)) = (exit.generators.last_mut(), exit.frames.first())
+        {
+            // A running exit's innermost generator runs its call: it resumes after it.
+            innermost.suspend = callee.ret_pc;
         }
         out.push(exit);
     }

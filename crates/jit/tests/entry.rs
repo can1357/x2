@@ -1607,3 +1607,87 @@ fn tail_link_room() {
         );
     }
 }
+
+/// A loop trace linked into by `inner`'s entry trace (its tail stops at the loop header:
+/// `Link::Stop`), which bakes the loop trace's room, and only then grows a side trace (the
+/// `flag` branch) that inlines `callee`, needing more room than that. `probe` recurses until
+/// the value stack is full and calls `inner` from the deepest handlers: the side trace's head
+/// must check its own room (jit.md §14 "Room"), or it writes `callee`'s frame past the stack
+/// end.
+const LINKED_SIDE_ROOM: &str = "\
+def callee(a, b):
+    c = a + b
+    d = c * 2
+    e = d - a
+    f = e + b
+    g = f * 3
+    h = g - c
+    i = h + d
+    j = i - e
+    return j
+
+def inner(n, flag):
+    t = 0
+    for i in range(n):
+        if i % 2 == 0 or not flag:
+            t += i
+        else:
+            t += callee(i, n)
+    return t
+
+def probe(d, n):
+    try:
+        return probe(d + 1, n)
+    except RecursionError:
+        try:
+            return inner(n, True)
+        except RecursionError:
+            return -1
+
+def main(n):
+    for _ in range(40):
+        inner(n, False)
+    for _ in range(40):
+        inner(n, True)
+    return probe(0, n)
+";
+
+#[test]
+fn side_traces_of_linked_targets_check_their_room() {
+    deep(linked_side_room);
+}
+
+/// The body of [`side_traces_of_linked_targets_check_their_room`].
+fn linked_side_room() {
+    // `callee(i, n)`, and `inner(n, True)` with it on odd `i`.
+    let callee = |a: i64, b: i64| {
+        let (c, d) = (a + b, (a + b) * 2);
+        let (e, f) = (d - a, d - a + b);
+        let (g, h) = (f * 3, f * 3 - c);
+        let (i, j) = (h + d, h + d - e);
+        let _ = (g, i);
+        j
+    };
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::with_builtins(
+            VmConfig {
+                hot_func: 4,
+                gc_verify: true,
+                // A small value stack the recursion fills long before the depth limit.
+                stack_bytes: 64 << 10,
+                recursion_limit: 1 << 20,
+                ..recording_config(driver)
+            },
+            LINKED_SIDE_ROOM,
+        );
+        let n = 30;
+        let expected: i64 = (0..n)
+            .map(|i| if i % 2 == 0 { i } else { callee(i, n) })
+            .sum();
+        let result = fixture.call("main", n);
+        assert!(
+            result == expected || result == -1,
+            "main({n}) on {driver:?}: {result}, not {expected} or -1"
+        );
+    }
+}

@@ -243,7 +243,8 @@ fn uncached_global(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<()
 }
 
 /// Guards that the function `func`'s namespace `field` is the dict `dict` and that its keys
-/// version is `version`.
+/// version is `version`. A constant `func` (an inlined frame's, its identity guarded) needs
+/// no namespace guard: `__globals__` and `__builtins__` are fixed when a function is made.
 fn guard_namespace(
     rec: &mut Recorder,
     func: IrRef,
@@ -251,10 +252,12 @@ fn guard_namespace(
     dict: Value,
     version: u32,
 ) -> RecResult<()> {
-    let loaded = rec.emit(IrOp::FLOAD, IrType::VAL, func.0, field as u16)?;
+    if !func.is_const() {
+        let loaded = rec.emit(IrOp::FLOAD, IrType::VAL, func.0, field as u16)?;
+        let bits = kval(rec, dict)?;
+        rec.guard(IrOp::EQ, loaded, bits)?;
+    }
     let expected = rec.kobj(dict)?;
-    let bits = kval(rec, dict)?;
-    rec.guard(IrOp::EQ, loaded, bits)?;
     guard_keys_version(rec, expected, Gc::<Dict>::downcast(dict), version)
 }
 
@@ -617,6 +620,14 @@ pub(super) fn load_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 /// the descriptor and proves its receiver check), then the `getset_get` helper (`ERRCHK`);
 /// anything else through `CALLG`.
 fn native_getter(rec: &mut Recorder, insn: &Insn, object: Value) -> RecResult<()> {
+    if vm::generator::AnyGen::downcast(object).is_some()
+        && rec.frames.iter().any(|frame| frame.generator.is_some())
+    {
+        // A generator whose body the trace inlined runs in the interpreter's eyes, but its
+        // object says suspended until an exit pushes its frame (ADR 0117): `gi_running`,
+        // `gi_frame` and the like would read wrong in a callee of the body.
+        return Err(Abort("generator attribute inside an inlined generator body"));
+    }
     let code = rec.code();
     let Some(name) = code.attr_sites().get(insn.c).map(|site| site.name) else {
         return generic::callg(rec, insn);

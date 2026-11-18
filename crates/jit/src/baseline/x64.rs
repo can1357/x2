@@ -1,23 +1,2995 @@
-//! The x86-64 side of the baseline tier: no backend on this host yet, so [`SUPPORTED`] is
-//! false and [`super::Tier::new`] declines (the interpreter and the trace JIT run as without
-//! `--baseline`).
+//! The x86-64 templates and runtime stubs of the baseline tier (docs/design/baseline-tier.md
+//! §4, §5; docs/adr/0083-baseline-template-tier.md "x86-64"). The same template set as
+//! `arm64.rs`, hand-written for the System V ABI.
+//!
+//! Registers: the tier's [`Shared`] block `rbx`, BASE `r13`, KBASE `r14`, TH `r15` (all
+//! callee-saved in System V, so they survive the C helpers). The threaded handlers'
+//! `rust-preserve-none` registers are `pc` r12, BASE r13, KBASE r14, the dispatch table r15,
+//! `th` rdi and `ins` rsi: a generic step and an exit move TH and the table into place. The
+//! dispatch table (0 inside the trampoline) and the quick-step table live in the activation's
+//! native frame at `[rsp]`, which every template addresses (templates never move `rsp`;
+//! `call`s keep it 16-byte aligned). Every other register (`rax`, `rcx`, `rdx`, `rsi`, `rdi`,
+//! `r8`–`r12`) is a scratch register of one template; `r11` loads immediates.
+//!
+//! A function's code starts with five veneers (`jmp transfer`, `jmp exit_continue`,
+//! `jmp leave`, `jmp exit_word` and the exited check), so no instruction starts at offset 0
+//! (a zero map entry means "no instruction"). Then come the instructions in bytecode order,
+//! then their slow paths. Branches are `rel32` throughout.
 
-use super::{Assembled, Input, RuntimeOffsets, Shared};
+use compiler::CellSource;
 
-/// This host has no baseline backend.
-pub const SUPPORTED: bool = false;
+use abi::{
+    BranchSense, CmpFlags, CmpOp, Entry, FrameInfo, FrameKind, Ins, ObjKind, Op, Thread, Value,
+};
+use objects::descr::BoundMethod;
+use objects::string::Str;
+use vm::code::CallCache;
 
-/// Never reached: the tier does not exist on this host.
-pub const fn assemble(_input: &Input<'_>) -> Option<Assembled> {
-    None
+use super::plan::*;
+use super::{
+    Assembled, Far, Input, RECOMPILE_MISSES, RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, Shared,
+    allocate_instance, anchored_byte, dict_item, dict_remove, dict_store, enter_trace, get_iter,
+    instruction_len, list_append, membership, recompile, record_offsets, return_pcs, service,
+    step,
+};
+use crate::emit::x64::{Alu, Cond, Emitter, Ext, Gpr, Mem, Scale, Shift, SseOp, Width, Xmm};
+
+/// This host has a baseline backend.
+pub const SUPPORTED: bool = true;
+
+const RAX: Gpr = Gpr::RAX;
+const RCX: Gpr = Gpr::RCX;
+const RDX: Gpr = Gpr::RDX;
+const RSI: Gpr = Gpr::RSI;
+const RDI: Gpr = Gpr::RDI;
+const R8: Gpr = Gpr::R8;
+const R9: Gpr = Gpr::R9;
+const R10: Gpr = Gpr::R10;
+/// The immediate scratch register.
+const R11: Gpr = Gpr::R11;
+const R12: Gpr = Gpr::R12;
+const RSP: Gpr = Gpr::RSP;
+/// The tier's [`Shared`] block.
+const SHARED: Gpr = Gpr::RBX;
+/// `BASE`.
+const BASE: Gpr = Gpr::R13;
+/// `KBASE`.
+const KBASE: Gpr = Gpr::R14;
+/// The running thread.
+const TH: Gpr = Gpr::R15;
+/// The handler's `pc` register.
+const HPC: Gpr = Gpr::R12;
+/// The handler's dispatch-table register.
+const HTABLE: Gpr = Gpr::R15;
+/// The handler's `th` register.
+const HTH: Gpr = Gpr::RDI;
+/// The handler's `ins` register.
+const HINS: Gpr = Gpr::RSI;
+
+const XMM0: Xmm = Xmm::XMM0;
+const XMM1: Xmm = Xmm::XMM1;
+const XMM2: Xmm = Xmm::XMM2;
+
+const X: Width = Width::W64;
+const W: Width = Width::W32;
+
+/// The largest slot offset a template addresses (the arm64 backend's limit, so both
+/// backends compile the same instructions as templates).
+const MAX_SLOT_BYTES: usize = 4095 * 8;
+/// The immediate int tag in place (`INT_HI << 47`).
+const INT_TAG: u64 = INT_HI << 47;
+
+const _: () = assert!(size_of::<Entry>() == 8, "dispatch entries are one word");
+const _: () = assert!(
+    SHARED_RUNNING == 0,
+    "slots find the shared block through `running`"
+);
+
+/// Bytes of an activation's native frame at `rsp` (below the return address of the direct
+/// entry's driver or the trampoline's saved registers): the words a generic step reloads
+/// after the stepping handler (which preserves only `rsp`). 8 mod 16, so `rsp` is 16-byte
+/// aligned inside an activation.
+const ACTIVATION: i32 = 56;
+/// Activation-frame slot of the shared block.
+const F_SHARED: i64 = 0;
+/// Activation-frame slot of the thread's dispatch table (0 in trampoline activations).
+const F_TABLE: i64 = 8;
+/// Activation-frame slot of TH.
+const F_TH: i64 = 16;
+/// Activation-frame slot of the quick-step table.
+const F_QUICK: i64 = 24;
+/// Activation-frame slot of the address of `VmThread::baseline_allowed`.
+const F_ALLOWED: i64 = 32;
+/// Activation-frame slot where a generic step keeps BASE.
+const F_BASE: i64 = 40;
+/// Activation-frame slot where a generic step keeps KBASE.
+const F_KBASE: i64 = 48;
+
+/// The callee-saved registers the trampoline saves (an even count keeps the activation
+/// aligned as in a direct entry).
+const SAVED: [Gpr; 6] = [Gpr::RBP, Gpr::RBX, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
+
+/// A section of a function's code.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Section {
+    /// The instructions, in bytecode order.
+    Hot,
+    /// Slow paths and back edges.
+    Cold,
 }
 
-/// Never reached: the tier does not exist on this host.
-pub const fn runtime(_shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
-    None
+/// A position in the code, bound once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Label(usize);
+
+/// What a branch reaches.
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    /// A label of this code.
+    Label(Label),
+    /// A runtime stub (linked when the code is placed).
+    Far(Far),
 }
 
-/// Never reached: the tier does not exist on this host.
-pub const fn link(_code: &mut [u8], _offset: usize, _at: usize, _target: usize) -> bool {
-    false
+/// A forward assembler with two sections and labels; every instruction but the branches is
+/// encoded by [`Emitter`] into a scratch buffer and appended.
+#[derive(Debug)]
+struct Asm {
+    hot: Vec<u8>,
+    cold: Vec<u8>,
+    section: Section,
+    labels: Vec<Option<(Section, usize)>>,
+    /// `rel32` fields: their section and byte offset, and what they reach.
+    fixups: Vec<(Section, usize, Target)>,
+    ok: bool,
+}
+
+impl Asm {
+    fn new() -> Self {
+        Self {
+            hot: Vec::new(),
+            cold: Vec::new(),
+            section: Section::Hot,
+            labels: Vec::new(),
+            fixups: Vec::new(),
+            ok: true,
+        }
+    }
+
+    fn bytes(&mut self) -> &mut Vec<u8> {
+        match self.section {
+            Section::Hot => &mut self.hot,
+            Section::Cold => &mut self.cold,
+        }
+    }
+
+    fn label(&mut self) -> Label {
+        self.labels.push(None);
+        Label(self.labels.len() - 1)
+    }
+
+    fn bind(&mut self, label: Label) {
+        let at = (self.section, self.bytes().len());
+        self.labels[label.0] = Some(at);
+    }
+
+    /// Appends the instructions `emit` encodes; an encoding error fails the compilation.
+    fn e(&mut self, emit: impl FnOnce(&mut Emitter<'_>)) {
+        let mut buf = [0_u8; 64];
+        let mut emitter = Emitter::new(&mut buf, 0);
+        emit(&mut emitter);
+        match emitter.finish() {
+            Ok(pos) => self.bytes().extend_from_slice(&buf[pos..]),
+            Err(_) => self.ok = false,
+        }
+    }
+
+    /// `[base + offset]`.
+    fn m(&mut self, base: Gpr, offset: i64) -> Mem {
+        match i32::try_from(offset) {
+            Ok(disp) => Mem::base(base, disp),
+            Err(_) => {
+                self.ok = false;
+                Mem::base(base, 0)
+            }
+        }
+    }
+
+    /// `[base + index * scale + offset]`.
+    fn mi(&mut self, base: Gpr, index: Gpr, scale: Scale, offset: i64) -> Mem {
+        match i32::try_from(offset)
+            .ok()
+            .and_then(|disp| Mem::indexed(base, index, scale, disp))
+        {
+            Some(mem) => mem,
+            None => {
+                self.ok = false;
+                Mem::base(base, 0)
+            }
+        }
+    }
+
+    /// An opcode followed by a `rel32` to `target`.
+    fn branch(&mut self, opcode: &[u8], target: Target) {
+        self.bytes().extend_from_slice(opcode);
+        let at = (self.section, self.bytes().len());
+        self.bytes().extend_from_slice(&[0; 4]);
+        self.fixups.push((at.0, at.1, target));
+    }
+
+    fn jmp(&mut self, label: Label) {
+        self.branch(&[0xe9], Target::Label(label));
+    }
+
+    fn jcc(&mut self, cond: Cond, label: Label) {
+        self.branch(&[0x0f, 0x80 + cond.code()], Target::Label(label));
+    }
+
+    fn jmp_far(&mut self, far: Far) {
+        self.branch(&[0xe9], Target::Far(far));
+    }
+
+    fn call_far(&mut self, far: Far) {
+        self.branch(&[0xe8], Target::Far(far));
+    }
+
+    fn ld(&mut self, rd: Gpr, base: Gpr, offset: i64) {
+        let mem = self.m(base, offset);
+        self.e(|e| e.mov_rm(X, rd, mem));
+    }
+
+    fn st(&mut self, rs: Gpr, base: Gpr, offset: i64) {
+        let mem = self.m(base, offset);
+        self.e(|e| e.mov_mr(X, mem, rs));
+    }
+
+    /// A 32-bit load (zero-extended).
+    fn ld32(&mut self, rd: Gpr, base: Gpr, offset: i64) {
+        let mem = self.m(base, offset);
+        self.e(|e| e.mov_rm(W, rd, mem));
+    }
+
+    fn st32(&mut self, rs: Gpr, base: Gpr, offset: i64) {
+        let mem = self.m(base, offset);
+        self.e(|e| e.mov_mr(W, mem, rs));
+    }
+
+    /// A zero-extended byte load.
+    fn ldb(&mut self, rd: Gpr, base: Gpr, offset: i64) {
+        let mem = self.m(base, offset);
+        self.e(|e| e.movzx_rm(W, rd, Ext::Byte, mem));
+    }
+
+    /// A zero-extended 16-bit load.
+    fn ldh(&mut self, rd: Gpr, base: Gpr, offset: i64) {
+        let mem = self.m(base, offset);
+        self.e(|e| e.movzx_rm(W, rd, Ext::Word, mem));
+    }
+
+    fn sth(&mut self, rs: Gpr, base: Gpr, offset: i64) {
+        let mem = self.m(base, offset);
+        self.e(|e| e.mov_mr16(mem, rs));
+    }
+
+    fn mov(&mut self, rd: Gpr, rs: Gpr) {
+        if rd != rs {
+            self.e(|e| e.mov_rr(X, rd, rs));
+        }
+    }
+
+    /// `rd = value`, flags kept.
+    fn imm(&mut self, rd: Gpr, value: u64) {
+        self.e(|e| e.load_imm(rd, value, true));
+    }
+
+    fn lea(&mut self, rd: Gpr, base: Gpr, offset: i64) {
+        let mem = self.m(base, offset);
+        self.e(|e| e.lea(X, rd, mem));
+    }
+
+    /// `cmp reg, value` (through `r11` beyond a sign-extended 32-bit immediate; `reg` is not
+    /// `r11`).
+    fn cmpi(&mut self, reg: Gpr, value: u64) {
+        match i32::try_from(value as i64) {
+            Ok(imm) => self.e(|e| e.alu_ri(Alu::Cmp, X, reg, imm)),
+            Err(_) => {
+                self.imm(R11, value);
+                self.e(|e| e.alu_rr(Alu::Cmp, X, reg, R11));
+            }
+        }
+    }
+
+    /// `cmp reg32, value`.
+    fn cmpi32(&mut self, reg: Gpr, value: u32) {
+        self.e(|e| e.alu_ri(Alu::Cmp, W, reg, value as i32));
+    }
+
+    /// `cmp dword [base + offset], value`.
+    fn cmpm32(&mut self, base: Gpr, offset: i64, value: u32) {
+        let mem = self.m(base, offset);
+        self.e(|e| e.alu_mi(Alu::Cmp, W, mem, value as i32));
+    }
+
+    /// `cmp reg, [base + offset]`.
+    fn cmpm(&mut self, reg: Gpr, base: Gpr, offset: i64) {
+        let mem = self.m(base, offset);
+        self.e(|e| e.alu_rm(Alu::Cmp, X, reg, mem));
+    }
+
+    /// `cmp reg32, dword [base + offset]`.
+    fn cmpm_w(&mut self, reg: Gpr, base: Gpr, offset: i64) {
+        let mem = self.m(base, offset);
+        self.e(|e| e.alu_rm(Alu::Cmp, W, reg, mem));
+    }
+
+    fn alu(&mut self, op: Alu, rd: Gpr, rs: Gpr) {
+        self.e(|e| e.alu_rr(op, X, rd, rs));
+    }
+
+    fn alui(&mut self, op: Alu, rd: Gpr, value: i32) {
+        self.e(|e| e.alu_ri(op, X, rd, value));
+    }
+
+    fn test(&mut self, reg: Gpr) {
+        self.e(|e| e.test_rr(X, reg, reg));
+    }
+
+    fn shift(&mut self, op: Shift, reg: Gpr, count: u8) {
+        self.e(|e| e.shift_ri(op, X, reg, count));
+    }
+
+    /// `rd = rs >> 47`: the tag of a value.
+    fn tag(&mut self, rd: Gpr, rs: Gpr) {
+        self.mov(rd, rs);
+        self.shift(Shift::Shr, rd, 47);
+    }
+
+    /// `rd = rs & PAYLOAD_MASK`.
+    fn payload(&mut self, rd: Gpr, rs: Gpr) {
+        self.mov(rd, rs);
+        self.shift(Shift::Shl, rd, 17);
+        self.shift(Shift::Shr, rd, 17);
+    }
+
+    /// `rd` = the sign-extended payload of the immediate int in `rs`.
+    fn sext(&mut self, rd: Gpr, rs: Gpr) {
+        self.mov(rd, rs);
+        self.shift(Shift::Shl, rd, 17);
+        self.shift(Shift::Sar, rd, 17);
+    }
+
+    /// `rd |= INT_TAG` (through `r11`).
+    fn int_tag(&mut self, rd: Gpr) {
+        self.imm(R11, INT_TAG);
+        self.alu(Alu::Or, rd, R11);
+    }
+
+    /// 32-bit `add dword [base + offset], delta`.
+    fn bump(&mut self, base: Gpr, offset: i64, delta: i32) {
+        let mem = self.m(base, offset);
+        self.e(|e| e.alu_mi(Alu::Add, W, mem, delta));
+    }
+
+    /// 64-bit `add qword [base + offset], 1`.
+    fn count(&mut self, base: Gpr, offset: i64) {
+        let mem = self.m(base, offset);
+        self.e(|e| e.alu_mi(Alu::Add, X, mem, 1));
+    }
+
+    /// Branches to `to` unless the byte at `[r11 = [rsp + F_ALLOWED]]` is set (clobbers
+    /// `r11`).
+    fn unless_allowed(&mut self, to: Label) {
+        self.ld(R11, RSP, F_ALLOWED);
+        self.ldb(R11, R11, 0);
+        self.e(|e| e.test_rr(W, R11, R11));
+        self.jcc(Cond::E, to);
+    }
+
+    /// The code: both sections, labels resolved; with the label positions and the runtime
+    /// branches (`rel32` fields), in bytes.
+    fn finish(mut self) -> Option<(Vec<u8>, Vec<usize>, Vec<(usize, Far)>)> {
+        let hot_len = self.hot.len();
+        let position = |at: (Section, usize)| match at.0 {
+            Section::Hot => at.1,
+            Section::Cold => hot_len + at.1,
+        };
+        let mut bytes = core::mem::take(&mut self.hot);
+        bytes.append(&mut self.cold);
+        let mut far = Vec::new();
+        for &(section, index, target) in &self.fixups {
+            let at = position((section, index));
+            match target {
+                Target::Label(label) => {
+                    let to = position(self.labels[label.0]?);
+                    let disp = i32::try_from(to as i64 - (at as i64 + 4)).ok()?;
+                    bytes[at..at + 4].copy_from_slice(&disp.to_le_bytes());
+                }
+                Target::Far(target) => far.push((at, target)),
+            }
+        }
+        if !self.ok {
+            return None;
+        }
+        let labels = self
+            .labels
+            .iter()
+            .map(|label| label.map_or(0, position))
+            .collect();
+        Some((bytes, labels, far))
+    }
+}
+
+/// Points the `rel32` field at byte `offset` of `code` (which will run at `at`) to `target`.
+pub fn link(code: &mut [u8], offset: usize, at: usize, target: usize) -> bool {
+    let Some(field) = code.get_mut(offset..offset + 4) else {
+        return false;
+    };
+    let Ok(disp) = i32::try_from(target as i64 - (at as i64 + 4)) else {
+        return false;
+    };
+    field.copy_from_slice(&disp.to_le_bytes());
+    true
+}
+
+/// The signature of the Rust halves [`step`] and [`service`].
+type HelperFn =
+    unsafe extern "C" fn(*const Shared, *mut Thread, *const Ins, *mut Value, *const Ins) -> u64;
+
+/// Opens an activation's frame below the entry's return address (or the trampoline's saved
+/// registers) with the shared block, the dispatch table (`r12`), TH, the quick-step table
+/// and the `baseline_allowed` address in their slots (clobbers `r10`).
+fn activation_frame(asm: &mut Asm) {
+    asm.e(|e| e.alu_ri(Alu::Sub, X, RSP, ACTIVATION));
+    asm.st(SHARED, RSP, F_SHARED);
+    asm.st(R12, RSP, F_TABLE);
+    asm.st(TH, RSP, F_TH);
+    asm.ld(R10, SHARED, SHARED_QUICK);
+    asm.st(R10, RSP, F_QUICK);
+    asm.lea(R10, TH, ALLOWED);
+    asm.st(R10, RSP, F_ALLOWED);
+}
+
+/// The runtime stubs of an area (design §4.2, §4.3, §8.3), for the tier whose shared block is
+/// at `shared`.
+pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
+    // SAFETY: the tier passes its live shared block.
+    let counting = unsafe { (*shared).count_transitions };
+    let count = |asm: &mut Asm, offset: i64| {
+        if counting {
+            asm.count(SHARED, offset);
+        }
+    };
+    let mut asm = Asm::new();
+    let [
+        direct,
+        decline,
+        trampoline,
+        exit_continue,
+        tramp_continue,
+        tramp_return,
+        exit_word,
+        transfer,
+        leave,
+        leave_other,
+        leave_word,
+        step_stub,
+        service_stub,
+        trace_stub,
+        recompile_stub,
+    ] = core::array::from_fn(|_| asm.label());
+
+    // The direct entry, tail-called as a handler: r12 = the claimed slot, r13 BASE, r14
+    // KBASE, r15 the dispatch table, rdi th; `[rsp]` is the driver's return address.
+    asm.bind(direct);
+    asm.mov(RAX, R12);
+    asm.mov(R12, HTABLE);
+    asm.mov(TH, HTH);
+    asm.ld(SHARED, RAX, SLOT_RUNNING);
+    activation_frame(&mut asm);
+    asm.bump(SHARED, SHARED_RUNNING, 1);
+    count(&mut asm, SHARED_ENTRIES);
+    asm.ldb(R10, TH, ALLOWED);
+    asm.e(|e| e.test_rr(W, R10, R10));
+    asm.jcc(Cond::E, decline);
+    let mcode = asm.m(RAX, SLOT_MCODE);
+    asm.e(|e| e.jmp_m(mcode));
+    // Not now (a mode switched while the anchor was claimed): `claim` did `ENTER`'s work, so
+    // the interpreter continues after it.
+    asm.bind(decline);
+    asm.ld(RAX, RAX, SLOT_PC);
+    asm.alui(Alu::Add, RAX, 4);
+    asm.jmp(exit_continue);
+
+    // The trampoline: `EnterFn` (th rdi, base rsi, mcode rdx, kbase rcx), System V.
+    asm.bind(trampoline);
+    for reg in SAVED {
+        asm.e(|e| e.push_r(reg));
+    }
+    asm.imm(SHARED, shared.addr() as u64);
+    asm.mov(TH, RDI);
+    asm.mov(BASE, RSI);
+    asm.mov(KBASE, RCX);
+    asm.e(|e| e.alu_rr(Alu::Xor, W, R12, R12));
+    activation_frame(&mut asm);
+    asm.bump(SHARED, SHARED_RUNNING, 1);
+    count(&mut asm, SHARED_ENTRIES);
+    asm.e(|e| e.jmp_r(RDX));
+
+    // Continue in the interpreter at `rax` in the frame at BASE.
+    asm.bind(exit_continue);
+    asm.st(RAX, TH, TH_PC);
+    asm.st(BASE, TH, TH_BASE);
+    asm.bump(SHARED, SHARED_RUNNING, -1);
+    count(&mut asm, SHARED_EXITS);
+    asm.ld(R12, RSP, F_TABLE);
+    asm.test(R12);
+    asm.jcc(Cond::E, tramp_continue);
+    asm.ld(R11, BASE, FUNC);
+    asm.payload(R11, R11);
+    asm.ld(KBASE, R11, FUNC_KBASE);
+    asm.ld32(HINS, RAX, 0);
+    asm.lea(R8, RAX, 4);
+    asm.e(|e| e.movzx_rr(W, R11, Ext::Byte, HINS));
+    let entry = asm.mi(R12, R11, Scale::S8, 0);
+    asm.e(|e| e.mov_rm(X, R11, entry));
+    asm.mov(HTH, TH);
+    asm.mov(HTABLE, R12);
+    asm.mov(HPC, R8);
+    asm.e(|e| e.alu_ri(Alu::Add, X, RSP, ACTIVATION));
+    asm.e(|e| e.jmp_r(R11));
+    asm.bind(tramp_continue);
+    asm.imm(RAX, u64::MAX);
+    asm.bind(tramp_return);
+    asm.e(|e| e.alu_ri(Alu::Add, X, RSP, ACTIVATION));
+    for reg in SAVED.iter().rev() {
+        asm.e(|e| e.pop_r(*reg));
+    }
+    asm.e(|e| e.ret());
+
+    // Leave the driver with the word in `rax` (published boundary).
+    asm.bind(exit_word);
+    asm.bump(SHARED, SHARED_RUNNING, -1);
+    count(&mut asm, SHARED_EXITS);
+    asm.ld(R12, RSP, F_TABLE);
+    asm.test(R12);
+    asm.jcc(Cond::E, tramp_return);
+    asm.mov(HTH, TH);
+    asm.mov(HTABLE, R12);
+    asm.mov(HPC, RAX);
+    asm.e(|e| e.alu_ri(Alu::Add, X, RSP, ACTIVATION));
+    asm.imm(R11, (vm::jit_api::jit_resume as *const () as usize) as u64);
+    asm.e(|e| e.jmp_r(R11));
+
+    // Move to the code of `rax` in the frame at BASE.
+    asm.bind(transfer);
+    asm.ld(R11, BASE, FUNC);
+    asm.payload(R11, R11);
+    asm.ld(KBASE, R11, FUNC_KBASE);
+    asm.ldb(R10, TH, ALLOWED);
+    asm.e(|e| e.test_rr(W, R10, R10));
+    asm.jcc(Cond::E, exit_continue);
+    asm.ld(R11, KBASE, K_BASELINE);
+    asm.test(R11);
+    asm.jcc(Cond::E, exit_continue);
+    asm.mov(R10, RAX);
+    let words = asm.m(R11, record_offsets::WORDS as i64);
+    asm.e(|e| e.alu_rm(Alu::Sub, X, R10, words));
+    asm.cmpm(R10, R11, record_offsets::NBYTES as i64);
+    asm.jcc(Cond::Ae, exit_continue);
+    asm.ld(R8, R11, record_offsets::MAP as i64);
+    let map = asm.mi(R8, R10, Scale::S1, 0);
+    asm.e(|e| e.mov_rm(W, R8, map));
+    asm.e(|e| e.test_rr(W, R8, R8));
+    asm.jcc(Cond::E, exit_continue);
+    let start = asm.m(R11, record_offsets::START as i64);
+    asm.e(|e| e.alu_rm(Alu::Add, X, R8, start));
+    asm.e(|e| e.jmp_r(R8));
+
+    // After a generic step that did not fall through: `rax` is its status.
+    asm.bind(leave);
+    asm.cmpi(RAX, STEP_TRANSFER);
+    asm.jcc(Cond::Ne, leave_other);
+    asm.ld(RAX, TH, TH_PC);
+    asm.ld(BASE, TH, TH_BASE);
+    asm.jmp(transfer);
+    asm.bind(leave_other);
+    asm.cmpi(RAX, STEP_INTERPRET);
+    asm.jcc(Cond::Ne, leave_word);
+    asm.ld(RAX, TH, TH_PC);
+    asm.ld(BASE, TH, TH_BASE);
+    asm.jmp(exit_continue);
+    asm.bind(leave_word);
+    asm.ld(RAX, SHARED, SHARED_WORD);
+    asm.jmp(exit_word);
+
+    // The Rust halves, `call`ed from the functions (their `ret` returns into them).
+    let step_fn: HelperFn = step;
+    let service_fn: HelperFn = service;
+    let recompile_fn: HelperFn = recompile;
+    let trace_fn: HelperFn = enter_trace;
+    for (label, helper) in [
+        (step_stub, step_fn),
+        (service_stub, service_fn),
+        (recompile_stub, recompile_fn),
+        (trace_stub, trace_fn),
+    ] {
+        asm.bind(label);
+        asm.imm(R11, (helper as usize) as u64);
+        asm.e(|e| e.jmp_r(R11));
+    }
+
+    let labels = asm.labels.clone();
+    let (bytes, positions, far) = asm.finish()?;
+    if !far.is_empty() || labels.iter().any(Option::is_none) {
+        return None;
+    }
+    let at = |label: Label| positions[label.0];
+    Some((
+        bytes,
+        RuntimeOffsets {
+            direct: at(direct),
+            trampoline: at(trampoline),
+            exit_continue: at(exit_continue),
+            exit_word: at(exit_word),
+            transfer: at(transfer),
+            leave: at(leave),
+            step: at(step_stub),
+            service: at(service_stub),
+            enter_trace: at(trace_stub),
+            recompile: at(recompile_stub),
+        },
+    ))
+}
+
+/// One function being compiled.
+struct Compiler<'a, 'b> {
+    asm: Asm,
+    input: &'a Input<'b>,
+    /// A label per word (and one past the end).
+    pcs: Vec<Label>,
+    /// The slow path of each instruction (its generic step), once emitted.
+    slow: Vec<Option<Label>>,
+    /// The veneers.
+    to_transfer: Label,
+    to_continue: Label,
+    to_leave: Label,
+    /// After a generic step that left the driver: `rax` holds the word.
+    to_word: Label,
+    /// After a generic run that did not reach its stop: `rax` holds `STEP_EXIT` (the
+    /// boundary is published) or a driver word.
+    to_exited: Label,
+    /// The instructions compiled as generic steps, with their (quickened) opcodes.
+    generic: Vec<(usize, Op)>,
+    /// The generic runs found by the first pass.
+    runs: Runs,
+    /// Per word: an instruction starts there right after a call ([`return_pcs`]).
+    returns: Vec<bool>,
+}
+
+/// Compiles the code object `input` describes: a first pass finds the generic instructions,
+/// a second one hands each run of them to the interpreter in one generic step
+/// (`--baseline-stress` steps each instruction alone).
+pub fn assemble(input: &Input<'_>) -> Option<Assembled> {
+    let first = compile(input, Runs::default())?;
+    if input.stress || first.generic.is_empty() {
+        return Some(first);
+    }
+    let runs = Runs::of(input.canon, &first.generic)?;
+    compile(input, runs)
+}
+
+/// One pass of [`assemble`] with the generic runs `runs`.
+fn compile(input: &Input<'_>, runs: Runs) -> Option<Assembled> {
+    let words = input.canon.len();
+    let mut asm = Asm::new();
+    let pcs: Vec<Label> = (0..=words).map(|_| asm.label()).collect();
+    let [to_transfer, to_continue, to_leave, to_word, to_exited] =
+        core::array::from_fn(|_| asm.label());
+    let mut compiler = Compiler {
+        asm,
+        input,
+        pcs,
+        slow: vec![None; words],
+        to_transfer,
+        to_continue,
+        to_leave,
+        to_word,
+        to_exited,
+        generic: Vec::new(),
+        runs,
+        returns: return_pcs(input.canon),
+    };
+    let asm = &mut compiler.asm;
+    asm.bind(to_transfer);
+    asm.jmp_far(Far::Transfer);
+    asm.bind(to_continue);
+    asm.jmp_far(Far::ExitContinue);
+    asm.bind(to_leave);
+    asm.jmp_far(Far::Leave);
+    asm.bind(to_word);
+    asm.jmp_far(Far::ExitWord);
+    asm.bind(to_exited);
+    asm.cmpi(RAX, u64::MAX);
+    asm.jcc(Cond::Ne, to_word);
+    asm.ld(RAX, TH, TH_PC);
+    asm.ld(BASE, TH, TH_BASE);
+    asm.jmp_far(Far::Transfer);
+    let mut starts = Vec::new();
+    let mut pc = 0;
+    while pc < words {
+        let len = instruction_len(input.canon, pc)?;
+        if pc + len > words {
+            return None;
+        }
+        starts.push(pc);
+        let label = compiler.pcs[pc];
+        compiler.asm.bind(label);
+        compiler.instruction(pc, len);
+        pc += len;
+    }
+    let end = compiler.pcs[words];
+    compiler.asm.bind(end);
+    compiler.asm.e(|e| e.int3());
+    let pcs = compiler.pcs.clone();
+    let generic = core::mem::take(&mut compiler.generic);
+    let (bytes, positions, far) = compiler.asm.finish()?;
+    let mut map = vec![0_u32; words];
+    for start in starts {
+        map[start] = u32::try_from(positions[pcs[start].0]).ok()?;
+    }
+    Some(Assembled {
+        bytes,
+        map,
+        far,
+        generic,
+    })
+}
+
+impl Compiler<'_, '_> {
+    /// The template of the instruction at word `pc`, `len` words long.
+    fn instruction(&mut self, pc: usize, len: usize) {
+        let ins = self.input.canon[pc];
+        let Some(canonical) = ins.op() else {
+            self.emit_step(pc, len, false, pc + len);
+            return;
+        };
+        // The quickened form in the execution copy, when it belongs to the canonical's
+        // family (an anchor byte is no opcode: the canonical form is compiled).
+        let op = self
+            .input
+            .exec_op(pc)
+            .filter(|quick| quick.canonical() == canonical)
+            .unwrap_or(canonical);
+        let done = match op {
+            Op::MOVE => self.move_slot(ins.a(), ins.d(), BASE),
+            Op::LOAD_CONST => self.move_slot(ins.a(), ins.d(), KBASE),
+            Op::LOAD_SMALLINT => Value::int(ins.sd() as i64)
+                .is_some_and(|value| self.store_bits(ins.a(), value.to_bits())),
+            Op::LOAD_NONE => self.store_bits(ins.a(), NONE),
+            Op::LOAD_BOOL => self.store_bits(ins.a(), if ins.d() != 0 { TRUE } else { FALSE }),
+            Op::JMP => self.jump(pc, len, ins.sd()),
+            Op::BR_TRUE => self.branch_truth(pc, len, ins.a(), ins.sd(), true),
+            Op::BR_FALSE => self.branch_truth(pc, len, ins.a(), ins.sd(), false),
+            Op::BR_CMP_VV => self.branch_compare(pc, len, ins, false),
+            Op::BR_CMP_VK => self.branch_compare(pc, len, ins, true),
+            Op::LOAD_ATTR_DICT | Op::LOAD_ATTR_CLASS | Op::LOAD_ATTR_POLY => {
+                self.load_attr(pc, len, ins, op)
+            }
+            Op::LOAD_METHOD_FUNC | Op::LOAD_METHOD_POLY => self.load_method(pc, len, ins, op),
+            Op::STORE_ATTR_DICT => self.store_attr(pc, len, ins),
+            Op::ITER_NEXT_LIST => self.iter_list(pc, len, ins, false),
+            Op::ITER_NEXT_TUPLE => self.iter_list(pc, len, ins, true),
+            Op::ITER_NEXT_STR => self.iter_str(pc, len, ins),
+            Op::CLEAR => self.clear(ins),
+            Op::LIST_APPEND => self.list_append(pc, len, ins),
+            Op::GET_ITER => self.get_iter(pc, len, ins),
+            Op::NOT => self.not(pc, len, ins),
+            Op::NEG => self.neg(pc, len, ins),
+            Op::UNPACK => self.unpack(pc, len, ins),
+            Op::GET_ITEM | Op::GET_ITEM_LIST_INT | Op::GET_ITEM_TUPLE_INT => {
+                self.get_item(pc, len, ins, Operand::R(ins.c()))
+            }
+            Op::GET_ITEM_K => self.get_item(pc, len, ins, Operand::K(ins.c())),
+            Op::GET_ITEM_DICT => self.get_dict(pc, len, ins, Operand::R(ins.c())),
+            Op::SET_ITEM | Op::SET_ITEM_LIST_INT => self.set_item(pc, len, ins),
+            Op::SET_ITEM_DICT => self.set_dict(pc, len, ins),
+            Op::DEL_ITEM => self.del_item(pc, len, ins),
+            Op::ITER_NEXT_RANGE => self.iter_range(pc, len, ins),
+            Op::LOAD_GLOBAL_CACHED => self.load_global(pc, len, ins),
+            Op::CALL_PY_EXACT | Op::CALL_METHOD_PY_EXACT
+                if frameless_py_site(self.input, pc) =>
+            {
+                false
+            }
+            Op::CALL | Op::CALL_PY_EXACT if !self.input.deopt => self.call(pc, len, ins, false),
+            Op::CALL_METHOD_NATIVE if !self.input.deopt => self.call_native_method(pc, len, ins),
+            Op::CALL_NATIVE if !self.input.deopt => self.call_native(pc, len, ins),
+            Op::CALL_METHOD | Op::CALL_METHOD_PY_EXACT if !self.input.deopt => {
+                self.call(pc, len, ins, true)
+            }
+            Op::RETURN => self.ret(pc, len, Some(ins.a())),
+            Op::RETURN_NONE => self.ret(pc, len, None),
+            Op::ENTER => self.enter(pc, len),
+            Op::RESUME => self.store_bits(ins.a(), NONE),
+            Op::NOP => true,
+            Op::LOAD_CELL => self.load_cell(pc, len, ins),
+            _ => Arith::of(op).is_some_and(|(arith, form)| {
+                let operands = match form {
+                    Form::Vv => (Operand::R(ins.b()), Operand::R(ins.c())),
+                    Form::Vk => (Operand::R(ins.b()), Operand::K(ins.c())),
+                    Form::Kv => (Operand::K(ins.c()), Operand::R(ins.b())),
+                };
+                self.arith(pc, len, ins.a(), operands, arith)
+            }),
+        };
+        if !done {
+            self.generic.push((pc, op));
+            self.generic_run(pc, len, op);
+        }
+    }
+
+    /// The generic instruction at `pc` (quickened opcode `op`) and the rest of its run in one
+    /// step, then the run's stop (as the arm64 backend).
+    fn generic_run(&mut self, pc: usize, len: usize, op: Op) {
+        let (stop, quickening) = self
+            .runs
+            .at(pc)
+            .unwrap_or((pc + len, u32::from(quickens(op))));
+        if quickening > 0 {
+            self.count_misses(pc, quickening);
+        }
+        self.emit_step(pc, len, false, stop);
+        if stop != pc + len {
+            self.asm.jmp(self.pcs[stop]);
+        }
+    }
+
+    /// Adds `count` to the inline-cache misses; crossing [`RECOMPILE_MISSES`] compiles the code
+    /// again before the instruction at `pc` runs.
+    fn count_misses(&mut self, pc: usize, count: u32) {
+        let count = count.min(4095);
+        self.asm.imm(R11, self.input.misses as u64);
+        self.asm.ld32(RCX, R11, 0);
+        self.asm.e(|e| e.alu_ri(Alu::Add, W, RCX, count as i32));
+        self.asm.st32(RCX, R11, 0);
+        self.asm
+            .e(|e| e.alu_ri(Alu::Sub, W, RCX, RECOMPILE_MISSES as i32));
+        self.asm.cmpi32(RCX, count);
+        if self.asm.section == Section::Cold {
+            let counted = self.asm.label();
+            self.asm.jcc(Cond::Ae, counted);
+            self.recompile_call(pc);
+            self.asm.bind(counted);
+            return;
+        }
+        let recompile = self.asm.label();
+        self.asm.jcc(Cond::B, recompile);
+        self.asm.section = Section::Cold;
+        self.asm.bind(recompile);
+        self.recompile_call(pc);
+        self.asm.section = Section::Hot;
+    }
+
+    /// Calls [`super::recompile`] for the instruction at `pc` (nothing of it has run), then
+    /// the transfer to it.
+    fn recompile_call(&mut self, pc: usize) {
+        self.helper_args(pc, None);
+        self.asm.call_far(Far::Recompile);
+        self.asm.jmp(self.to_leave);
+    }
+
+    /// The [`HelperFn`] arguments: the shared block, TH, the execution-copy address of word
+    /// `pc`, BASE and the address of word `stop` (null without).
+    fn helper_args(&mut self, pc: usize, stop: Option<usize>) {
+        self.asm.mov(RDI, SHARED);
+        self.asm.mov(RSI, TH);
+        self.asm.lea(RDX, KBASE, self.delta(pc));
+        self.asm.mov(RCX, BASE);
+        match stop {
+            Some(stop) => self.asm.lea(R8, KBASE, self.delta(stop)),
+            None => self.asm.imm(R8, 0),
+        }
+    }
+
+    /// The execution-copy address of word `pc`, relative to KBASE.
+    const fn delta(&self, pc: usize) -> i64 {
+        self.input.pc_delta(pc)
+    }
+
+    /// The generic step of the instructions from `pc` (`len` words) up to the word `stop` in
+    /// the current section; control falls through when it reached `stop` in the same frame.
+    /// `miss`: the instruction at `pc` is a template's miss.
+    fn emit_step(&mut self, pc: usize, len: usize, miss: bool, stop: usize) {
+        if let Some(counters) = self.input.step_counts {
+            let mut at = pc;
+            while at < stop {
+                let op = self.input.exec_op(at).or(self.input.canon[at].op());
+                let bank = if miss && at == pc { 256 } else { 0 };
+                let index = op.map_or(0, |op| op as usize) + bank;
+                self.asm.imm(R11, (counters + index * 8) as u64);
+                self.asm.count(R11, 0);
+                at += instruction_len(self.input.canon, at).unwrap_or(stop - at);
+            }
+        }
+        if self.input.stress {
+            self.helper_args(pc, Some(pc + len));
+            self.asm.call_far(Far::Step);
+            self.asm.test(RAX);
+            self.asm.jcc(Cond::Ne, self.to_leave);
+        } else {
+            self.quick_step(pc, stop);
+        }
+    }
+
+    /// The generic run inline, as the arm64 backend's: the first instruction's quick-run
+    /// handler called with the interpreter's registers (`pc` past the core word in r12,
+    /// BASE, KBASE, the run's `stop` word as the table in r15, TH in rdi, `ins` in rsi); then
+    /// the tier's registers come back from the activation frame, and `RUN_STOP` continues;
+    /// anything else goes to the transfer or leaves the driver (`to_exited`).
+    fn quick_step(&mut self, pc: usize, stop: usize) {
+        self.asm.lea(HPC, KBASE, self.delta(pc) + 4);
+        self.asm.ld32(HINS, HPC, -4);
+        let loops = self.input.code.loops();
+        let header = pc == 0
+            || self.returns[pc]
+            || loops.contains(&(pc as u32))
+            || (pc > 0 && loops.contains(&(pc as u32 - 1)));
+        if header {
+            let plain = self.asm.label();
+            self.asm.e(|e| e.movzx_rr(W, RAX, Ext::Byte, HINS));
+            let jloop = i32::from(vm::jit_api::JLOOP);
+            self.asm.e(|e| e.alu_ri(Alu::Sub, W, RAX, jloop));
+            self.asm.cmpi32(RAX, 2);
+            self.asm.jcc(Cond::A, plain);
+            self.asm.imm(HINS, u64::from(self.input.canon[pc].bits()));
+            self.asm.bind(plain);
+        }
+        self.asm.e(|e| e.movzx_rr(W, RAX, Ext::Byte, HINS));
+        self.asm.ld(R11, RSP, F_QUICK);
+        let entry = self.asm.mi(R11, RAX, Scale::S8, 0);
+        self.asm.e(|e| e.mov_rm(X, R11, entry));
+        self.asm.st(BASE, RSP, F_BASE);
+        self.asm.st(KBASE, RSP, F_KBASE);
+        self.asm.mov(HTH, TH);
+        self.asm.lea(HTABLE, KBASE, self.delta(stop));
+        self.asm.e(|e| e.call_r(R11));
+        self.asm.ld(SHARED, RSP, F_SHARED);
+        self.asm.ld(TH, RSP, F_TH);
+        self.asm.ld(BASE, RSP, F_BASE);
+        self.asm.ld(KBASE, RSP, F_KBASE);
+        self.asm.cmpi(RAX, vm::jit_api::RUN_STOP);
+        self.asm.jcc(Cond::Ne, self.to_exited);
+    }
+
+    /// The instruction's slow path: its generic step in the cold section, together with the
+    /// generic run that follows it, then the instruction after them.
+    fn slow(&mut self, pc: usize, len: usize) -> Label {
+        if let Some(label) = self.slow[pc] {
+            return label;
+        }
+        let (stop, quickening) = self.runs.at(pc + len).unwrap_or((pc + len, 0));
+        let label = self.asm.label();
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(label);
+        if quickening > 0 {
+            self.count_misses(pc, quickening);
+        }
+        self.emit_step(pc, len, true, stop);
+        self.asm.jmp(self.pcs[stop]);
+        self.asm.section = section;
+        self.slow[pc] = Some(label);
+        label
+    }
+
+    /// The slow path of an inline-cache template: counts the miss (at [`RECOMPILE_MISSES`] the
+    /// code is compiled again from its quickened state), then the generic step.
+    fn ic_slow(&mut self, pc: usize, len: usize) -> Label {
+        let slow = self.slow(pc, len);
+        let label = self.asm.label();
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(label);
+        self.asm.imm(R11, self.input.misses as u64);
+        self.asm.ld32(RCX, R11, 0);
+        self.asm.e(|e| e.alu_ri(Alu::Add, W, RCX, 1));
+        self.asm.st32(RCX, R11, 0);
+        self.asm.cmpi32(RCX, RECOMPILE_MISSES);
+        self.asm.jcc(Cond::Ne, slow);
+        self.recompile_call(pc);
+        self.asm.section = section;
+        label
+    }
+
+    /// Where a taken jump from `pc` to `target` goes: the target, or for a backward jump a
+    /// cold back edge before it.
+    fn taken(&mut self, pc: usize, target: usize) -> Label {
+        if target > pc {
+            return self.pcs[target];
+        }
+        let label = self.asm.label();
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(label);
+        self.back_edge(pc, target);
+        self.asm.section = section;
+        label
+    }
+
+    /// The completed backward jump from `latch` to `target` in the current section: the
+    /// header's hot counter ticks, and when it trips or a poll is pending a cold call of
+    /// [`super::service`] runs the trip and the poll; a trace anchored at the header runs
+    /// from it; then the jump.
+    fn back_edge(&mut self, latch: usize, target: usize) {
+        let service = self.asm.label();
+        if self.input.counters {
+            let header = self.input.code.at(target as u32);
+            let slot = (self.input.code.hot_slot(header) * 2) as i64;
+            self.asm.ld(RCX, KBASE, K_HOT);
+            self.asm.ldh(RDX, RCX, slot);
+            self.asm.mov(R8, RDX);
+            self.asm.e(|e| e.alu_ri(Alu::Sub, W, R8, 1));
+            self.asm.sth(R8, RCX, slot);
+            self.asm.cmpi32(RDX, 1);
+            self.asm.jcc(Cond::E, service);
+        }
+        self.asm.cmpm32(TH, TH_POLL, 0);
+        self.asm.jcc(Cond::Ne, service);
+        let header = self.asm.label();
+        self.asm.bind(header);
+        let trace = self.asm.label();
+        self.asm.lea(RDX, KBASE, self.delta(target));
+        self.asm.ldb(RAX, RDX, 0);
+        self.asm.cmpi32(RAX, u32::from(vm::jit_api::JLOOP));
+        self.asm.jcc(Cond::E, trace);
+        self.asm.jmp(self.pcs[target]);
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(trace);
+        self.helper_args(target, None);
+        self.asm.call_far(Far::EnterTrace);
+        let leave = self.to_leave;
+        self.asm.test(RAX);
+        self.asm.jcc(Cond::Ne, leave);
+        self.asm.jmp(self.pcs[target]);
+        self.asm.bind(service);
+        self.helper_args(latch, Some(target));
+        self.asm.call_far(Far::Service);
+        self.asm.test(RAX);
+        self.asm.jcc(Cond::Ne, leave);
+        self.asm.jmp(header);
+        self.asm.section = section;
+    }
+
+    /// The jump target of an instruction at `pc` whose displacement counts from the word
+    /// after its `len` words; `None` outside the code.
+    fn target(&self, pc: usize, len: usize, displacement: isize) -> Option<usize> {
+        let target = (pc + len).checked_add_signed(displacement)?;
+        (target < self.input.canon.len()).then_some(target)
+    }
+
+    /// `R[a] = <base>[d]` (BASE for `MOVE`, KBASE for `LOAD_CONST`).
+    fn move_slot(&mut self, dest: usize, source: usize, base: Gpr) -> bool {
+        if dest * 8 > MAX_SLOT_BYTES || source * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        self.asm.ld(RAX, base, source as i64 * 8);
+        self.asm.st(RAX, BASE, dest as i64 * 8);
+        true
+    }
+
+    /// `R[dest] = bits`.
+    fn store_bits(&mut self, dest: usize, bits: u64) -> bool {
+        if dest * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        self.asm.imm(RAX, bits);
+        self.asm.st(RAX, BASE, dest as i64 * 8);
+        true
+    }
+
+    /// `JMP`.
+    fn jump(&mut self, pc: usize, len: usize, displacement: isize) -> bool {
+        let Some(target) = self.target(pc, len, displacement) else {
+            return false;
+        };
+        if target > pc {
+            self.asm.jmp(self.pcs[target]);
+        } else {
+            self.back_edge(pc, target);
+        }
+        true
+    }
+
+    /// `BR_TRUE`/`BR_FALSE` (`on_true`).
+    fn branch_truth(
+        &mut self,
+        pc: usize,
+        len: usize,
+        source: usize,
+        displacement: isize,
+        on_true: bool,
+    ) -> bool {
+        let Some(target) = self.target(pc, len, displacement) else {
+            return false;
+        };
+        if source * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        let taken = self.taken(pc, target);
+        let next = self.pcs[pc + len];
+        let (truthy, falsy) = if on_true {
+            (taken, next)
+        } else {
+            (next, taken)
+        };
+        self.asm.ld(RAX, BASE, source as i64 * 8);
+        self.truth(truthy, falsy, slow);
+        true
+    }
+
+    /// Branches on the truth of the value in `rax` for bools, `None`, immediate ints and exact
+    /// lists and tuples; `slow` for anything else.
+    fn truth(&mut self, truthy: Label, falsy: Label, slow: Label) {
+        self.asm.imm(R11, FALSE);
+        self.asm.mov(RCX, RAX);
+        self.asm.alu(Alu::Xor, RCX, R11);
+        self.asm.cmpi(RCX, 1);
+        self.asm.jcc(Cond::E, truthy);
+        self.asm.test(RCX);
+        self.asm.jcc(Cond::E, falsy);
+        self.asm.cmpi(RAX, NONE);
+        self.asm.jcc(Cond::E, falsy);
+        self.asm.tag(RDX, RAX);
+        self.asm.cmpi(RDX, INT_HI);
+        let not_int = self.asm.label();
+        self.asm.jcc(Cond::Ne, not_int);
+        self.asm.mov(RCX, RAX);
+        self.asm.shift(Shift::Shl, RCX, 17);
+        self.asm.test(RCX);
+        self.asm.jcc(Cond::E, falsy);
+        self.asm.jmp(truthy);
+        // Exact lists and tuples: true when non-empty (their length cannot be overridden).
+        self.asm.bind(not_int);
+        let tuple = self.asm.label();
+        self.asm.payload(RSI, RAX);
+        self.asm.cmpi(RDX, LIST_HI);
+        self.asm.jcc(Cond::Ne, tuple);
+        let length = self.asm.m(RSI, LIST_LEN);
+        self.asm.e(|e| e.alu_mi(Alu::Cmp, X, length, 0));
+        self.asm.jcc(Cond::E, falsy);
+        self.asm.jmp(truthy);
+        self.asm.bind(tuple);
+        self.asm.cmpi(RDX, TUPLE_HI);
+        self.asm.jcc(Cond::Ne, slow);
+        let length = self.asm.m(RSI, TUPLE_LEN);
+        self.asm.e(|e| e.alu_mi(Alu::Cmp, X, length, 0));
+        self.asm.jcc(Cond::E, falsy);
+        self.asm.jmp(truthy);
+    }
+
+    /// The value of a constant operand (`None` for a register).
+    fn constant(&self, operand: Operand) -> Option<Value> {
+        match operand {
+            Operand::R(_) => None,
+            // SAFETY: a verified `K` operand indexes the code's constants, which live in its
+            // K block at `KBASE` as long as the code.
+            Operand::K(index) => Some(unsafe { self.input.code.kbase().add(index).read() }),
+        }
+    }
+
+    /// Loads `operand` into `rd`.
+    fn load(&mut self, rd: Gpr, operand: Operand) -> bool {
+        let (base, index) = match operand {
+            Operand::R(index) => (BASE, index),
+            Operand::K(index) => (KBASE, index),
+        };
+        if index * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        self.asm.ld(rd, base, index as i64 * 8);
+        true
+    }
+
+    /// `BR_CMP_VV`/`BR_CMP_VK`: identity on any values, orderings on numbers (immediate ints
+    /// exactly, any mix with a float in double precision), equality of strings it decides.
+    fn branch_compare(&mut self, pc: usize, len: usize, ins: Ins, constant: bool) -> bool {
+        let Some(flags) = CmpFlags::from_u8(ins.c() as u8) else {
+            return false;
+        };
+        let displacement = self.input.canon[pc + 1].x_displacement();
+        let Some(target) = self.target(pc, len, displacement) else {
+            return false;
+        };
+        let cond = match flags.op() {
+            CmpOp::Eq | CmpOp::Is => Cond::E,
+            CmpOp::Ne | CmpOp::IsNot => Cond::Ne,
+            CmpOp::Lt => Cond::L,
+            CmpOp::Le => Cond::Le,
+            CmpOp::Gt => Cond::G,
+            CmpOp::Ge => Cond::Ge,
+            CmpOp::In | CmpOp::NotIn => {
+                return self.branch_membership(pc, len, ins, constant, flags.op(), target);
+            }
+        };
+        let sense = flags.sense() != BranchSense::IfFalse;
+        let cond = if sense { cond } else { cond.invert() };
+        let right = if constant {
+            Operand::K(ins.b())
+        } else {
+            Operand::R(ins.b())
+        };
+        let slow = self.slow(pc, len);
+        let taken = self.taken(pc, target);
+        if !self.load(RAX, Operand::R(ins.a())) || !self.load(RCX, right) {
+            return false;
+        }
+        if !flags.op().is_ordering() {
+            self.asm.alu(Alu::Cmp, RAX, RCX);
+            self.asm.jcc(cond, taken);
+            return true;
+        }
+        let mixed = self.asm.label();
+        let next = self.pcs[pc + len];
+        self.asm.tag(RDX, RAX);
+        self.asm.tag(RSI, RCX);
+        self.asm.cmpi(RDX, INT_HI);
+        self.asm.jcc(Cond::Ne, mixed);
+        self.asm.cmpi(RSI, INT_HI);
+        self.asm.jcc(Cond::Ne, mixed);
+        self.asm.mov(RDI, RAX);
+        self.asm.shift(Shift::Shl, RDI, 17);
+        self.asm.mov(R8, RCX);
+        self.asm.shift(Shift::Shl, R8, 17);
+        self.asm.alu(Alu::Cmp, RDI, R8);
+        self.asm.jcc(cond, taken);
+        self.asm.jmp(next);
+        self.asm.bind(mixed);
+        if matches!(flags.op(), CmpOp::Eq | CmpOp::Ne) {
+            let on_equal = (flags.op() == CmpOp::Eq) == sense;
+            let (equal, unequal) = if on_equal {
+                (taken, next)
+            } else {
+                (next, taken)
+            };
+            self.string_equality(equal, unequal, slow);
+        }
+        self.to_double(RAX, XMM0, slow);
+        self.to_double(RCX, XMM1, slow);
+        // `ucomisd` sets CF and ZF (and PF) on unordered operands: `<`/`<=` compare the
+        // swapped operands with `a`/`ae`, which are false on NaN, as are `>`/`>=`; their
+        // inversions (branch when false) are true on NaN.
+        match flags.op() {
+            CmpOp::Lt | CmpOp::Le => {
+                self.asm.e(|e| e.ucomisd_rr(XMM1, XMM0));
+                let holds = if flags.op() == CmpOp::Lt {
+                    Cond::A
+                } else {
+                    Cond::Ae
+                };
+                self.asm
+                    .jcc(if sense { holds } else { holds.invert() }, taken);
+            }
+            CmpOp::Gt | CmpOp::Ge => {
+                self.asm.e(|e| e.ucomisd_rr(XMM0, XMM1));
+                let holds = if flags.op() == CmpOp::Gt {
+                    Cond::A
+                } else {
+                    Cond::Ae
+                };
+                self.asm
+                    .jcc(if sense { holds } else { holds.invert() }, taken);
+            }
+            _ => {
+                // Equal: ZF set and PF clear. Branch on equality, or on inequality (true
+                // on NaN).
+                self.asm.e(|e| e.ucomisd_rr(XMM0, XMM1));
+                let on_equal = (flags.op() == CmpOp::Eq) == sense;
+                if on_equal {
+                    self.asm.jcc(Cond::P, next);
+                    self.asm.jcc(Cond::E, taken);
+                } else {
+                    self.asm.jcc(Cond::P, taken);
+                    self.asm.jcc(Cond::Ne, taken);
+                }
+            }
+        }
+        true
+    }
+
+    /// `BR_CMP` with `in`/`not in` (`op`) through [`membership`] (no allocation, no Python, so
+    /// nothing is published); anything it does not settle takes the generic step.
+    fn branch_membership(
+        &mut self,
+        pc: usize,
+        len: usize,
+        ins: Ins,
+        constant: bool,
+        op: CmpOp,
+        target: usize,
+    ) -> bool {
+        let Some(flags) = CmpFlags::from_u8(ins.c() as u8) else {
+            return false;
+        };
+        let right = if constant {
+            Operand::K(ins.b())
+        } else {
+            Operand::R(ins.b())
+        };
+        let slow = self.slow(pc, len);
+        let taken = self.taken(pc, target);
+        if !self.load(RSI, Operand::R(ins.a())) || !self.load(RDX, right) {
+            return false;
+        }
+        self.asm.mov(RDI, TH);
+        let probe: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 = membership;
+        self.asm.imm(R11, (probe as usize) as u64);
+        self.asm.e(|e| e.call_r(R11));
+        self.asm.cmpi(RAX, 2);
+        self.asm.jcc(Cond::E, slow);
+        let on_found = (op == CmpOp::In) == (flags.sense() != BranchSense::IfFalse);
+        self.asm.test(RAX);
+        self.asm
+            .jcc(if on_found { Cond::Ne } else { Cond::E }, taken);
+        true
+    }
+
+    /// `rax == rcx` for two exact strings (tags in `rdx`/`rsi`), as the interpreter's
+    /// `quick_string_equality`; other string pairs take `slow`. Falls through, with `rax`,
+    /// `rcx` kept, unless both are exact strings.
+    fn string_equality(&mut self, equal: Label, unequal: Label, slow: Label) {
+        let (strings, other) = (self.asm.label(), self.asm.label());
+        self.asm.cmpi(RDX, STR_HI);
+        self.asm.jcc(Cond::Ne, other);
+        self.asm.cmpi(RSI, STR_HI);
+        self.asm.jcc(Cond::E, strings);
+        self.asm.bind(other);
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(strings);
+        self.asm.alu(Alu::Cmp, RAX, RCX);
+        self.asm.jcc(Cond::E, equal);
+        self.asm.payload(RDI, RAX);
+        self.asm.payload(R8, RCX);
+        self.asm.ld(R9, RDI, STR_LENGTH);
+        self.asm.cmpm(R9, R8, STR_LENGTH);
+        self.asm.jcc(Cond::Ne, unequal);
+        let hashed = self.asm.label();
+        self.asm.cmpi(R9, 1);
+        self.asm.jcc(Cond::Ne, hashed);
+        // One code unit each: inline and one byte wide compare the byte.
+        for string in [RDI, R8] {
+            self.one_byte_wide(string, R10, slow);
+        }
+        self.asm.ldb(R10, RDI, STR_DATA);
+        self.asm.ldb(R11, R8, STR_DATA);
+        self.asm.e(|e| e.alu_rr(Alu::Cmp, W, R10, R11));
+        self.asm.jcc(Cond::E, equal);
+        self.asm.jmp(unequal);
+        // Longer strings: two computed hashes that differ make them unequal.
+        self.asm.bind(hashed);
+        self.asm.ld(R10, RDI, STR_HASH);
+        self.asm.ld(R11, R8, STR_HASH);
+        self.asm.alui(Alu::Cmp, R10, -1);
+        self.asm.jcc(Cond::E, slow);
+        self.asm.alui(Alu::Cmp, R11, -1);
+        self.asm.jcc(Cond::E, slow);
+        self.asm.alu(Alu::Cmp, R10, R11);
+        self.asm.jcc(Cond::Ne, unequal);
+        self.asm.jmp(slow);
+        self.asm.section = section;
+    }
+
+    /// Branches to `slow` unless the exact str at `string` is inline (no append-buffer
+    /// prefix) and one byte wide (width bits 0 or 1); clobbers `scratch`.
+    fn one_byte_wide(&mut self, string: Gpr, scratch: Gpr, slow: Label) {
+        self.asm.ld32(scratch, string, STR_STATE);
+        self.asm
+            .e(|e| e.test_ri(W, scratch, Str::PREFIX_FLAG as i32));
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.e(|e| e.alu_ri(Alu::And, W, scratch, 7));
+        self.asm.cmpi32(scratch, 1);
+        self.asm.jcc(Cond::A, slow);
+    }
+
+    /// `R[dest] = left <op> right` for two numbers: immediate ints exactly, any mix with a
+    /// float in double precision; everything else takes the generic step.
+    fn arith(
+        &mut self,
+        pc: usize,
+        len: usize,
+        dest: usize,
+        (left, right): (Operand, Operand),
+        op: Arith,
+    ) -> bool {
+        if dest * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        // A constant operand that is no number: the template could never hit.
+        let number = |constant: Option<Value>| {
+            constant.is_none_or(|value| {
+                let tag = value.to_bits() >> 47;
+                tag == INT_HI || tag < TAG_BASE
+            })
+        };
+        if !number(self.constant(left)) || !number(self.constant(right)) {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        if !self.load(RAX, left) || !self.load(RCX, right) {
+            return false;
+        }
+        let mixed = self.asm.label();
+        let store = self.asm.label();
+        if op != Arith::TrueDiv {
+            let int_only = op.int_only();
+            let other = if int_only { slow } else { mixed };
+            self.asm.tag(RDX, RAX);
+            self.asm.cmpi(RDX, INT_HI);
+            self.asm.jcc(Cond::Ne, other);
+            self.asm.tag(RDX, RCX);
+            self.asm.cmpi(RDX, INT_HI);
+            self.asm.jcc(Cond::Ne, other);
+            match op {
+                Arith::Mod | Arith::FloorDiv => {
+                    // Floored division of the sign-extended payloads (Python's sign rules).
+                    self.asm.sext(RDI, RAX);
+                    self.asm.sext(R8, RCX);
+                    self.asm.test(R8);
+                    self.asm.jcc(Cond::E, slow);
+                    self.asm.mov(RAX, RDI);
+                    self.asm.e(|e| e.cqo());
+                    self.asm.e(|e| e.idiv_r(X, R8));
+                    let exact = self.asm.label();
+                    self.asm.test(RDX);
+                    self.asm.jcc(Cond::E, exact);
+                    self.asm.mov(R9, RDX);
+                    self.asm.alu(Alu::Xor, R9, R8);
+                    self.asm.jcc(Cond::Ns, exact);
+                    self.asm.alui(Alu::Sub, RAX, 1);
+                    self.asm.alu(Alu::Add, RDX, R8);
+                    self.asm.bind(exact);
+                    if op == Arith::Mod {
+                        self.asm.mov(R9, RDX);
+                    } else {
+                        self.asm.sext(R10, RAX);
+                        self.asm.alu(Alu::Cmp, R10, RAX);
+                        self.asm.jcc(Cond::Ne, slow);
+                        self.asm.mov(R9, RAX);
+                    }
+                    self.asm.payload(R9, R9);
+                }
+                Arith::Lshift | Arith::Rshift => {
+                    // A negative count raises and counts past the payload are rare: both
+                    // take the generic step. `<<` must lose no bit (64, then 47).
+                    self.asm.sext(RDI, RAX);
+                    self.asm.sext(R8, RCX);
+                    self.asm.test(R8);
+                    self.asm.jcc(Cond::S, slow);
+                    let limit = if op == Arith::Rshift { 63 } else { 46 };
+                    self.asm.cmpi(R8, limit);
+                    self.asm.jcc(Cond::A, slow);
+                    self.asm.mov(RCX, R8);
+                    self.asm.mov(R9, RDI);
+                    if op == Arith::Rshift {
+                        self.asm.e(|e| e.shift_cl(Shift::Sar, X, R9));
+                    } else {
+                        self.asm.e(|e| e.shift_cl(Shift::Shl, X, R9));
+                        self.asm.mov(R10, R9);
+                        self.asm.e(|e| e.shift_cl(Shift::Sar, X, R10));
+                        self.asm.alu(Alu::Cmp, R10, RDI);
+                        self.asm.jcc(Cond::Ne, slow);
+                        self.asm.sext(R10, R9);
+                        self.asm.alu(Alu::Cmp, R10, R9);
+                        self.asm.jcc(Cond::Ne, slow);
+                    }
+                    self.asm.payload(R9, R9);
+                }
+                Arith::And | Arith::Or | Arith::Xor => {
+                    let alu = match op {
+                        Arith::And => Alu::And,
+                        Arith::Or => Alu::Or,
+                        _ => Alu::Xor,
+                    };
+                    self.asm.mov(R9, RAX);
+                    self.asm.alu(alu, R9, RCX);
+                    self.asm.payload(R9, R9);
+                }
+                Arith::Mul => {
+                    // The product must fit 64 bits, then 47.
+                    self.asm.sext(RDI, RAX);
+                    self.asm.sext(R8, RCX);
+                    self.asm.mov(R9, RDI);
+                    self.asm.e(|e| e.imul_rr(X, R9, R8));
+                    self.asm.jcc(Cond::O, slow);
+                    self.asm.sext(R10, R9);
+                    self.asm.alu(Alu::Cmp, R10, R9);
+                    self.asm.jcc(Cond::Ne, slow);
+                    self.asm.payload(R9, R9);
+                }
+                Arith::Add | Arith::Sub | Arith::TrueDiv => {
+                    let alu = if op == Arith::Add {
+                        Alu::Add
+                    } else {
+                        Alu::Sub
+                    };
+                    self.asm.mov(R9, RAX);
+                    self.asm.shift(Shift::Shl, R9, 17);
+                    self.asm.mov(R10, RCX);
+                    self.asm.shift(Shift::Shl, R10, 17);
+                    self.asm.alu(alu, R9, R10);
+                    self.asm.jcc(Cond::O, slow);
+                    self.asm.shift(Shift::Shr, R9, 17);
+                }
+            }
+            self.asm.int_tag(R9);
+            self.asm.jmp(store);
+        }
+        self.asm.bind(mixed);
+        if op.int_only() {
+            self.asm.bind(store);
+            self.asm.st(R9, BASE, dest as i64 * 8);
+            return true;
+        }
+        self.to_double(RAX, XMM0, slow);
+        self.to_double(RCX, XMM1, slow);
+        let sse = match op {
+            Arith::Add => SseOp::Add,
+            Arith::Sub => SseOp::Sub,
+            Arith::Mul => SseOp::Mul,
+            Arith::TrueDiv => {
+                // A zero divisor (or a NaN, which sets ZF too) takes the generic step.
+                self.asm.e(|e| e.xorps_rr(XMM2, XMM2));
+                self.asm.e(|e| e.ucomisd_rr(XMM1, XMM2));
+                self.asm.jcc(Cond::E, slow);
+                SseOp::Div
+            }
+            Arith::And
+            | Arith::Or
+            | Arith::Xor
+            | Arith::Mod
+            | Arith::FloorDiv
+            | Arith::Lshift
+            | Arith::Rshift => return false,
+        };
+        self.asm.e(|e| e.sse_rr(sse, XMM0, XMM1));
+        self.asm.e(|e| e.movq_rx(R9, XMM0));
+        self.asm.bind(store);
+        self.asm.st(R9, BASE, dest as i64 * 8);
+        true
+    }
+
+    /// `double = number` for the value in `value`: an immediate int converted exactly, a
+    /// float as is; else `slow` (clobbers `r10`).
+    fn to_double(&mut self, value: Gpr, double: Xmm, slow: Label) {
+        let (int, done) = (self.asm.label(), self.asm.label());
+        self.asm.tag(R10, value);
+        self.asm.cmpi(R10, INT_HI);
+        self.asm.jcc(Cond::E, int);
+        self.asm.jcc(Cond::A, slow);
+        self.asm.e(|e| e.movq_xr(double, value));
+        self.asm.jmp(done);
+        self.asm.bind(int);
+        self.asm.sext(R10, value);
+        self.asm.e(|e| e.cvtsi2sd_rr(X, double, R10));
+        self.asm.bind(done);
+    }
+
+    /// `RETURN`/`RETURN_NONE` from a `PY` frame without a frame object, and the
+    /// `CONT_INIT`/`CONT_OPERATOR` continuations the interpreter finishes inline; other frames
+    /// take the generic step.
+    fn ret(&mut self, pc: usize, len: usize, source: Option<usize>) -> bool {
+        let slow = self.slow(pc, len);
+        match source {
+            Some(source) => {
+                if !self.load(RAX, Operand::R(source)) {
+                    return false;
+                }
+            }
+            None => self.asm.imm(RAX, NONE),
+        }
+        let (cont, popped) = (self.asm.label(), self.asm.label());
+        self.asm.ld(RCX, BASE, RET);
+        self.asm.e(|e| e.test_ri(X, RCX, 3));
+        self.asm.jcc(Cond::Ne, cont);
+        self.asm.ld(RDX, BASE, INFO);
+        self.asm
+            .e(|e| e.bt_ri(X, RDX, INFO_FRAME_OBJECT_BIT as u8));
+        self.asm.jcc(Cond::B, slow);
+        self.asm.mov(R8, RCX);
+        self.asm.bind(popped);
+        // `rax` goes to the caller's destination (the info's low 16 bits), the caller's
+        // frame becomes BASE and the transfer continues at the return address in `r8`.
+        self.asm.ld(RSI, BASE, CALLER_BASE);
+        self.asm.e(|e| e.movzx_rr(W, RDI, Ext::Word, RDX));
+        let slot = self.asm.mi(RSI, RDI, Scale::S8, 0);
+        self.asm.e(|e| e.mov_mr(X, slot, RAX));
+        self.asm.bump(TH, TH_DEPTH, -1);
+        self.asm.mov(BASE, RSI);
+        self.asm.mov(RAX, R8);
+        self.asm.jmp(self.to_transfer);
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(cont);
+        self.asm.mov(RSI, RCX);
+        self.asm.alui(Alu::And, RSI, 3);
+        self.asm.cmpi(RSI, 3);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.ld(RDX, BASE, INFO);
+        self.asm
+            .e(|e| e.bt_ri(X, RDX, INFO_FRAME_OBJECT_BIT as u8));
+        self.asm.jcc(Cond::B, slow);
+        self.asm.mov(RSI, RDX);
+        self.asm.shift(Shift::Shr, RSI, 16);
+        self.asm
+            .alui(Alu::And, RSI, i32::from(vm::frame::CONT_ID_MASK));
+        let operator = self.asm.label();
+        self.asm.cmpi(RSI, u64::from(vm::frame::CONT_OPERATOR));
+        self.asm.jcc(Cond::E, operator);
+        self.asm.cmpi(RSI, u64::from(vm::frame::CONT_INIT));
+        self.asm.jcc(Cond::Ne, slow);
+        // A `CONT_INIT` frame returning `None`: the instance, kept in the caller's word below
+        // the frame's header, is the call's value.
+        self.asm.cmpi(RAX, NONE);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm
+            .ld(RAX, BASE, -((abi::FRAME_HEADER_SLOTS as i64 + 1) * 8));
+        self.asm.mov(R8, RCX);
+        self.asm.alui(Alu::And, R8, !3);
+        self.asm.jmp(popped);
+        // A binary operator's special method (not a comparison) whose result is not
+        // `NotImplemented`: the result is the instruction's value.
+        self.asm.bind(operator);
+        let compare = 16 + vm::dunder::COMPARE_BIT.trailing_zeros();
+        self.asm.e(|e| e.bt_ri(X, RDX, compare as u8));
+        self.asm.jcc(Cond::B, slow);
+        self.asm.cmpi(RAX, Value::NOT_IMPLEMENTED.to_bits());
+        self.asm.jcc(Cond::E, slow);
+        self.asm.mov(R8, RCX);
+        self.asm.alui(Alu::And, R8, !3);
+        self.asm.jmp(popped);
+        self.asm.section = section;
+        true
+    }
+
+    /// `ENTER`: the entry counter, the stack check, the high-water mark, and `UNBOUND` in the
+    /// non-parameter locals (design §6).
+    fn enter(&mut self, pc: usize, len: usize) -> bool {
+        let code = self.input.code;
+        let (framesize, first, locals) = (code.framesize(), code.clear_start(), code.nlocals());
+        if locals * 8 > MAX_SLOT_BYTES || (framesize + abi::FRAME_HEADER_SLOTS) * 8 >= 1 << 24 {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        if self.input.counters {
+            self.asm.ldh(RCX, KBASE, K_ENTRY_COUNTER);
+            self.asm.cmpi32(RCX, 1);
+            self.asm.jcc(Cond::E, slow);
+        }
+        self.asm.lea(
+            RDX,
+            BASE,
+            ((framesize + abi::FRAME_HEADER_SLOTS) * 8) as i64,
+        );
+        self.asm.cmpm(RDX, TH, TH_STACK_END);
+        self.asm.jcc(Cond::A, slow);
+        self.asm
+            .alui(Alu::Sub, RDX, (abi::FRAME_HEADER_SLOTS * 8) as i32);
+        self.asm.cmpm(RDX, TH, TH_HIGH_WATER);
+        let low = self.asm.label();
+        self.asm.jcc(Cond::Be, low);
+        self.asm.st(RDX, TH, TH_HIGH_WATER);
+        self.asm.bind(low);
+        if first < locals {
+            self.asm.imm(R8, UNBOUND);
+            for slot in first..locals {
+                self.asm.st(R8, BASE, slot as i64 * 8);
+            }
+        }
+        if self.input.counters {
+            self.asm.e(|e| e.alu_ri(Alu::Sub, W, RCX, 1));
+            self.asm.sth(RCX, KBASE, K_ENTRY_COUNTER);
+        }
+        true
+    }
+
+    /// Loads the object in `R[source]` into `rax`, branches to `slow` unless it is a heap
+    /// value, and leaves its address in `rdx` and its type's version in `edi`.
+    fn heap_version(&mut self, source: usize, slow: Label) -> bool {
+        if !self.load(RAX, Operand::R(source)) {
+            return false;
+        }
+        self.asm.tag(RCX, RAX);
+        self.asm.cmpi(RCX, HEAP_HI);
+        self.asm.jcc(Cond::B, slow);
+        self.asm.payload(RDX, RAX);
+        self.asm.ld(RSI, RDX, HDR_TY);
+        self.asm.ld32(RDI, RSI, TYPE_VERSION);
+        true
+    }
+
+    /// Branches to `to` when `edi` is `version`.
+    fn on_version(&mut self, version: u32, to: Label) {
+        self.asm.cmpi32(RDI, version);
+        self.asm.jcc(Cond::E, to);
+    }
+
+    /// `r9` = inline value `index` of the `Instance` at `rdx`, or `slow` when it is beyond
+    /// the instance's used slots or unset.
+    fn inline_value(&mut self, index: u32, slow: Label) -> bool {
+        if index > 4095 {
+            return false;
+        }
+        self.inline_index_check(index, slow);
+        self.asm.ld(R9, RDX, INLINE_VALUES + i64::from(index) * 8);
+        self.asm.cmpi(R9, UNBOUND);
+        self.asm.jcc(Cond::E, slow);
+        true
+    }
+
+    /// Branches to `slow` unless inline slot `index` is below the `Instance`'s used count.
+    fn inline_index_check(&mut self, index: u32, slow: Label) {
+        self.asm.ld32(R8, RDX, HDR_AUX);
+        self.asm.e(|e| e.shift_ri(Shift::Shr, W, R8, 8));
+        self.asm.e(|e| e.alu_ri(Alu::And, W, R8, 0xff));
+        self.asm.cmpi32(R8, index);
+        self.asm.jcc(Cond::Be, slow);
+    }
+
+    /// The guard chain of `plans` on the object in `R[source]`: each hit leaves its value in
+    /// `r9` and continues at `done`; no match takes `slow`.
+    fn attr_chain(
+        &mut self,
+        source: usize,
+        plans: &[(u32, Hit)],
+        slow: Label,
+        done: Label,
+    ) -> bool {
+        if !self.heap_version(source, slow) {
+            return false;
+        }
+        let arms: Vec<Label> = plans.iter().map(|_| self.asm.label()).collect();
+        for (&(version, _), &arm) in plans.iter().zip(&arms) {
+            self.on_version(version, arm);
+        }
+        self.asm.jmp(slow);
+        for (&(_, hit), &arm) in plans.iter().zip(&arms) {
+            self.asm.bind(arm);
+            match hit {
+                Hit::Inline(index) => {
+                    if !self.inline_value(index, slow) {
+                        return false;
+                    }
+                }
+                Hit::Constant(bits) => self.asm.imm(R9, bits),
+                Hit::OfClass(bits, class_version) => {
+                    self.asm.cmpm32(RDX, TYPE_VERSION, class_version);
+                    self.asm.jcc(Cond::Ne, slow);
+                    self.asm.imm(R9, bits);
+                }
+                Hit::Unshadowed(bits, field) => {
+                    if field > 4000 {
+                        return false;
+                    }
+                    self.asm.ldb(R8, RDX, HDR_KIND);
+                    self.asm.cmpi32(R8, ObjKind::Instance as u32);
+                    self.asm.jcc(Cond::Ne, slow);
+                    // The trailing fields follow the inline slots (`capacity` of them).
+                    self.asm.ld32(R8, RDX, HDR_AUX);
+                    self.asm.e(|e| e.alu_ri(Alu::And, W, R8, 0xff));
+                    let at = self.asm.mi(
+                        RDX,
+                        R8,
+                        Scale::S8,
+                        INLINE_VALUES + i64::from(field) * 8,
+                    );
+                    self.asm.e(|e| e.mov_rm(X, R10, at));
+                    self.asm.cmpi(R10, UNBOUND);
+                    self.asm.jcc(Cond::Ne, slow);
+                    self.asm.imm(R9, bits);
+                }
+            }
+            self.asm.jmp(done);
+        }
+        true
+    }
+
+    /// `LOAD_ATTR_DICT`, `LOAD_ATTR_CLASS` (instance receivers), `LOAD_ATTR_POLY`.
+    fn load_attr(&mut self, pc: usize, len: usize, ins: Ins, op: Op) -> bool {
+        let Some(plans) = plans(self.input, op, ins.c()) else {
+            return false;
+        };
+        if ins.a() * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let slow = self.ic_slow(pc, len);
+        let done = self.asm.label();
+        if !self.attr_chain(ins.b(), &plans, slow, done) {
+            return false;
+        }
+        self.asm.bind(done);
+        self.asm.st(R9, BASE, ins.a() as i64 * 8);
+        true
+    }
+
+    /// `LOAD_METHOD_FUNC`, `LOAD_METHOD_POLY`: the function to `R[A]`, the receiver to
+    /// `R[A+2]` (F6).
+    fn load_method(&mut self, pc: usize, len: usize, ins: Ins, op: Op) -> bool {
+        let Some(plans) = plans(self.input, op, ins.c()) else {
+            return false;
+        };
+        if (ins.a() + 2) * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let slow = self.ic_slow(pc, len);
+        let done = self.asm.label();
+        if !self.attr_chain(ins.b(), &plans, slow, done) {
+            return false;
+        }
+        self.asm.bind(done);
+        self.asm.st(R9, BASE, ins.a() as i64 * 8);
+        self.asm.st(RAX, BASE, (ins.a() as i64 + 2) * 8);
+        true
+    }
+
+    /// `STORE_ATTR_DICT` into an unwatched `Instance`: overwriting a set inline value, or
+    /// appending the next one; gaps and watched owners take the generic step.
+    fn store_attr(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let Some(record) = self.input.code.attr_sites().get(ins.c()) else {
+            return false;
+        };
+        let (version, index) = (record.type_version, record.index);
+        if !versioned(version) || index > 4095 || ins.a() * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let slow = self.ic_slow(pc, len);
+        let hit = self.asm.label();
+        if !self.heap_version(ins.b(), slow) {
+            return false;
+        }
+        self.on_version(version, hit);
+        self.asm.jmp(slow);
+        self.asm.bind(hit);
+        self.asm.ld(R10, BASE, ins.a() as i64 * 8);
+        self.guard_element_store(RDX, R10, slow);
+        let (overwrite, done) = (self.asm.label(), self.asm.label());
+        let slot = INLINE_VALUES + i64::from(index) * 8;
+        self.asm.ld32(R8, RDX, HDR_AUX);
+        self.asm.mov(R9, R8);
+        self.asm.e(|e| e.shift_ri(Shift::Shr, W, R9, 8));
+        self.asm.e(|e| e.alu_ri(Alu::And, W, R9, 0xff));
+        self.asm.cmpi32(R9, index);
+        self.asm.jcc(Cond::A, overwrite);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.mov(R9, R8);
+        self.asm.e(|e| e.shift_ri(Shift::Shr, W, R9, 16));
+        self.asm.e(|e| e.alu_ri(Alu::And, W, R9, 0xff));
+        self.asm.cmpi32(R9, index);
+        self.asm.jcc(Cond::Be, slow);
+        self.asm.st(R10, RDX, slot);
+        self.asm.e(|e| e.alu_ri(Alu::Add, W, R8, 1 << 8));
+        self.asm.st32(R8, RDX, HDR_AUX);
+        self.asm.jmp(done);
+        self.asm.bind(overwrite);
+        self.asm.ld(R9, RDX, slot);
+        self.asm.cmpi(R9, UNBOUND);
+        self.asm.jcc(Cond::E, slow);
+        self.asm.st(R10, RDX, slot);
+        self.asm.bind(done);
+        true
+    }
+
+    /// `LOAD_CELL`: `R[A]` = the contents of cell `D`; an empty cell takes the generic step.
+    fn load_cell(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let dest = ins.a();
+        let Some(desc) = self.input.code.cells().get(ins.d()).copied() else {
+            return false;
+        };
+        if dest * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        match desc.source {
+            CellSource::Slot(slot) => {
+                if !self.load(RAX, Operand::R(slot as usize)) {
+                    return false;
+                }
+            }
+            CellSource::Closure(entry) => {
+                self.asm.ld(RAX, BASE, FUNC);
+                self.asm.payload(RAX, RAX);
+                self.asm.ld(RAX, RAX, FUNC_CLOSURE);
+                self.asm.payload(RAX, RAX);
+                self.asm.ld(RAX, RAX, TUPLE_ITEMS + i64::from(entry) * 8);
+            }
+        }
+        self.asm.payload(RAX, RAX);
+        self.asm.ld(RCX, RAX, CELL_CONTENTS);
+        self.asm.cmpi(RCX, UNBOUND);
+        self.asm.jcc(Cond::E, slow);
+        self.asm.st(RCX, BASE, dest as i64 * 8);
+        true
+    }
+
+    /// `LOAD_GLOBAL_CACHED`: the globals' (and builtins') keys versions, then the entry.
+    fn load_global(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let Some(record) = self.input.code.global_sites().get(ins.d()) else {
+            return false;
+        };
+        let (globals, builtins, slot) =
+            (record.globals_version, record.builtins_version, record.slot);
+        if !versioned(globals) || (builtins != 0 && !versioned(builtins)) || slot.is_null() {
+            return false;
+        }
+        if ins.a() * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let slow = self.ic_slow(pc, len);
+        self.asm.ld(RCX, BASE, FUNC);
+        self.asm.payload(RCX, RCX);
+        self.dict_version(RCX, FUNC_GLOBALS, globals, slow);
+        if builtins != 0 {
+            self.dict_version(RCX, FUNC_BUILTINS, builtins, slow);
+        }
+        self.asm.imm(RSI, slot.addr() as u64);
+        self.asm.ld(RAX, RSI, 0);
+        self.asm.st(RAX, BASE, ins.a() as i64 * 8);
+        true
+    }
+
+    /// Branches to `slow` unless the value at `[function + field]` is an exact dict whose
+    /// keys version is `version` (clobbers `rdx`, `rdi`).
+    fn dict_version(&mut self, function: Gpr, field: i64, version: u32, slow: Label) {
+        self.asm.ld(RDX, function, field);
+        self.asm.tag(RDI, RDX);
+        self.asm.cmpi(RDI, DICT_HI);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.payload(RDX, RDX);
+        self.asm.cmpm32(RDX, DICT_KEYS_VERSION, version);
+        self.asm.jcc(Cond::Ne, slow);
+    }
+
+    /// `NEG`: `R[A] = -R[D]` for an immediate int (overflow takes the generic step) or a
+    /// float.
+    fn neg(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        if ins.a() * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        let (float, store) = (self.asm.label(), self.asm.label());
+        if !self.load(RAX, Operand::R(ins.d())) {
+            return false;
+        }
+        self.asm.tag(RDX, RAX);
+        self.asm.cmpi(RDX, INT_HI);
+        self.asm.jcc(Cond::B, float);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.mov(RSI, RAX);
+        self.asm.shift(Shift::Shl, RSI, 17);
+        self.asm.e(|e| e.neg_r(X, RSI));
+        self.asm.jcc(Cond::O, slow);
+        self.asm.shift(Shift::Shr, RSI, 17);
+        self.asm.int_tag(RSI);
+        self.asm.jmp(store);
+        // A float: the sign bit flips.
+        self.asm.bind(float);
+        self.asm.imm(R11, 1 << 63);
+        self.asm.mov(RSI, RAX);
+        self.asm.alu(Alu::Xor, RSI, R11);
+        self.asm.bind(store);
+        self.asm.st(RSI, BASE, ins.a() as i64 * 8);
+        true
+    }
+
+    /// `UNPACK`: `R[A..A+C] = R[B]` for an exact tuple or list of exactly C items.
+    fn unpack(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let (dest, count) = (ins.a(), ins.c());
+        if (dest + count) * 8 > MAX_SLOT_BYTES || count > 16 {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        let (list, copy) = (self.asm.label(), self.asm.label());
+        if !self.load(RAX, Operand::R(ins.b())) {
+            return false;
+        }
+        self.asm.tag(RDX, RAX);
+        self.asm.payload(RSI, RAX);
+        self.asm.cmpi(RDX, TUPLE_HI);
+        self.asm.jcc(Cond::Ne, list);
+        let length = self.asm.m(RSI, TUPLE_LEN);
+        self.asm
+            .e(|e| e.alu_mi(Alu::Cmp, X, length, count as i32));
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.lea(R8, RSI, TUPLE_ITEMS);
+        self.asm.jmp(copy);
+        self.asm.bind(list);
+        self.asm.cmpi(RDX, LIST_HI);
+        self.asm.jcc(Cond::Ne, slow);
+        let length = self.asm.m(RSI, LIST_LEN);
+        self.asm
+            .e(|e| e.alu_mi(Alu::Cmp, X, length, count as i32));
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.ld(R8, RSI, LIST_ITEMS);
+        self.asm.bind(copy);
+        for index in 0..count {
+            self.asm.ld(R9, R8, index as i64 * 8);
+            self.asm.st(R9, BASE, (dest + index) as i64 * 8);
+        }
+        true
+    }
+
+    /// `NOT`: `R[A] = not R[D]` for the values [`Self::truth`] decides.
+    fn not(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        if ins.a() * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        let (truthy, falsy, store) = (self.asm.label(), self.asm.label(), self.asm.label());
+        if !self.load(RAX, Operand::R(ins.d())) {
+            return false;
+        }
+        self.truth(truthy, falsy, slow);
+        self.asm.bind(truthy);
+        self.asm.imm(RDI, FALSE);
+        self.asm.jmp(store);
+        self.asm.bind(falsy);
+        self.asm.imm(RDI, TRUE);
+        self.asm.bind(store);
+        self.asm.st(RDI, BASE, ins.a() as i64 * 8);
+        true
+    }
+
+    /// Leaves in `r10` the items, in `r9` the length and in `r8` the address of the exact
+    /// list (or, with `tuples`, tuple) in `rax`, and in `rsi` the in-range position the
+    /// immediate int in `rcx` selects (a negative index counts from the end once); else
+    /// `slow`.
+    fn sequence_index(&mut self, tuples: bool, slow: Label) {
+        let (found, tuple) = (self.asm.label(), self.asm.label());
+        self.asm.tag(RDX, RCX);
+        self.asm.cmpi(RDX, INT_HI);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.sext(RSI, RCX);
+        self.asm.tag(RDI, RAX);
+        self.asm.payload(R8, RAX);
+        self.asm.cmpi(RDI, LIST_HI);
+        self.asm.jcc(Cond::Ne, if tuples { tuple } else { slow });
+        self.asm.ld(R9, R8, LIST_LEN);
+        self.asm.ld(R10, R8, LIST_ITEMS);
+        self.asm.jmp(found);
+        self.asm.bind(tuple);
+        if tuples {
+            self.asm.cmpi(RDI, TUPLE_HI);
+            self.asm.jcc(Cond::Ne, slow);
+            self.asm.ld(R9, R8, TUPLE_LEN);
+            self.asm.lea(R10, R8, TUPLE_ITEMS);
+        }
+        self.asm.bind(found);
+        self.in_range(RSI, R9, slow);
+    }
+
+    /// `index += length` when negative, then `slow` unless `index < length` unsigned
+    /// (clobbers `r12`).
+    fn in_range(&mut self, index: Gpr, length: Gpr, slow: Label) {
+        self.asm.mov(R12, index);
+        self.asm.alu(Alu::Add, R12, length);
+        self.asm.test(index);
+        self.asm.e(|e| e.cmov_rr(Cond::S, X, index, R12));
+        self.asm.alu(Alu::Cmp, index, length);
+        self.asm.jcc(Cond::Ae, slow);
+    }
+
+    /// `GET_ITEM` (and its list/tuple forms), `GET_ITEM_K`: an exact list or tuple indexed by
+    /// an immediate int, or an exact one-byte-wide str (its shared one-character string).
+    fn get_item(&mut self, pc: usize, len: usize, ins: Ins, key: Operand) -> bool {
+        if ins.a() * 8 > MAX_SLOT_BYTES || len != 2 {
+            return false;
+        }
+        // A constant str key indexes a dict; another constant that is no int (a slice)
+        // always misses: the generic step.
+        if let Some(value) = self.constant(key) {
+            let tag = value.to_bits() >> 47;
+            if tag == STR_HI {
+                return self.get_dict(pc, len, ins, key);
+            }
+            if tag != INT_HI {
+                return false;
+            }
+        }
+        let slow = self.slow(pc, len);
+        if !self.load(RAX, Operand::R(ins.b())) || !self.load(RCX, key) {
+            return false;
+        }
+        let string = self.asm.label();
+        self.asm.tag(RDX, RAX);
+        self.asm.cmpi(RDX, STR_HI);
+        self.asm.jcc(Cond::E, string);
+        self.sequence_index(true, slow);
+        let item = self.asm.mi(R10, RSI, Scale::S8, 0);
+        self.asm.e(|e| e.mov_rm(X, RDI, item));
+        self.asm.st(RDI, BASE, ins.a() as i64 * 8);
+        let next = self.pcs[pc + len];
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(string);
+        self.asm.tag(RDX, RCX);
+        self.asm.cmpi(RDX, INT_HI);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.sext(RSI, RCX);
+        self.asm.payload(R8, RAX);
+        self.one_byte_wide(R8, R9, slow);
+        self.asm.ld(R9, R8, STR_LENGTH);
+        self.in_range(RSI, R9, slow);
+        let byte = self.asm.mi(R8, RSI, Scale::S1, STR_DATA);
+        self.asm.e(|e| e.movzx_rm(W, R12, Ext::Byte, byte));
+        self.latin1(R12, RDI, slow);
+        self.asm.st(RDI, BASE, ins.a() as i64 * 8);
+        self.asm.jmp(next);
+        self.asm.section = section;
+        true
+    }
+
+    /// `GET_ITEM_DICT`, and `GET_ITEM_K` with a str constant: `R[A] = R[B][key]` for an exact
+    /// dict through [`dict_item`] (no Python, no allocation, so nothing is published); a miss
+    /// takes the generic step.
+    fn get_dict(&mut self, pc: usize, len: usize, ins: Ins, key: Operand) -> bool {
+        if ins.a() * 8 > MAX_SLOT_BYTES || len != 2 {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        if !self.load(RSI, Operand::R(ins.b())) || !self.load(RDX, key) {
+            return false;
+        }
+        self.asm.tag(RCX, RSI);
+        self.asm.cmpi(RCX, DICT_HI);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.mov(RDI, TH);
+        let probe: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 = dict_item;
+        self.asm.imm(R11, (probe as usize) as u64);
+        self.asm.e(|e| e.call_r(R11));
+        self.asm.cmpi(RAX, Value::MISSING.to_bits());
+        self.asm.jcc(Cond::E, slow);
+        self.asm.st(RAX, BASE, ins.a() as i64 * 8);
+        true
+    }
+
+    /// `SET_ITEM_DICT`: `R[B][R[C]] = R[A]` for an exact dict through [`dict_store`] with the
+    /// instruction published; a key that needs Python takes the generic step.
+    fn set_dict(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        if ins.a() * 8 > MAX_SLOT_BYTES || len != 2 {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        if !self.load(R9, Operand::R(ins.b()))
+            || !self.load(R10, Operand::R(ins.c()))
+            || !self.load(RAX, Operand::R(ins.a()))
+        {
+            return false;
+        }
+        self.asm.tag(RCX, R9);
+        self.asm.cmpi(RCX, DICT_HI);
+        self.asm.jcc(Cond::Ne, slow);
+        let helper: unsafe extern "C" fn(*mut Thread, Value, Value, Value) -> u64 = dict_store;
+        let args = [Arg::Reg(R9), Arg::Reg(R10), Arg::Reg(RAX)];
+        self.call_published(pc, len, helper as usize, &args, None, false);
+        self.asm.cmpi(RAX, Value::MISSING.to_bits());
+        self.asm.jcc(Cond::E, slow);
+        true
+    }
+
+    /// `DEL_ITEM`: `del R[A][R[B]]` for an exact dict holding the key, through
+    /// [`dict_remove`] with the instruction published; anything else takes the generic step.
+    fn del_item(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        if len != 2 {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        if !self.load(R9, Operand::R(ins.a())) || !self.load(R10, Operand::R(ins.b())) {
+            return false;
+        }
+        self.asm.tag(RCX, R9);
+        self.asm.cmpi(RCX, DICT_HI);
+        self.asm.jcc(Cond::Ne, slow);
+        let helper: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 = dict_remove;
+        let args = [Arg::Reg(R9), Arg::Reg(R10)];
+        self.call_published(pc, len, helper as usize, &args, None, false);
+        self.asm.cmpi(RAX, Value::MISSING.to_bits());
+        self.asm.jcc(Cond::E, slow);
+        true
+    }
+
+    /// `rd` = the runtime's shared one-character string of the byte in `byte`
+    /// (`string::char_at`); a character without one takes `slow`.
+    fn latin1(&mut self, byte: Gpr, rd: Gpr, slow: Label) {
+        self.asm.lea(R11, TH, TH_LATIN1);
+        let at = self.asm.mi(R11, byte, Scale::S8, 0);
+        self.asm.e(|e| e.mov_rm(X, rd, at));
+        self.asm.cmpi(rd, UNBOUND);
+        self.asm.jcc(Cond::E, slow);
+    }
+
+    /// Branches to the interpreter's precise writer only when this store needs its barrier
+    /// (clobbers `r11`).
+    fn guard_element_store(&mut self, owner: Gpr, value: Gpr, slow: Label) {
+        let store = self.asm.label();
+        self.asm.ldb(R11, owner, HDR_GC);
+        self.asm.e(|e| e.test_ri(W, R11, 1));
+        self.asm.jcc(Cond::E, store);
+        self.asm.cmpi(value, Value::HEAP_MIN);
+        self.asm.jcc(Cond::Ae, slow);
+        self.asm.bind(store);
+    }
+
+    /// `SET_ITEM` (and `SET_ITEM_LIST_INT`): `R[B][R[C]] = R[A]` into an exact, unsorted
+    /// list at an in-range immediate index, when the write is a leaf.
+    fn set_item(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        if ins.a() * 8 > MAX_SLOT_BYTES || len != 2 {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        if !self.load(RAX, Operand::R(ins.b())) || !self.load(RCX, Operand::R(ins.c())) {
+            return false;
+        }
+        self.sequence_index(false, slow);
+        self.asm.ldb(R11, R8, LIST_SORTING);
+        self.asm.e(|e| e.test_rr(W, R11, R11));
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.ld(RDX, BASE, ins.a() as i64 * 8);
+        self.guard_element_store(R8, RDX, slow);
+        let item = self.asm.mi(R10, RSI, Scale::S8, 0);
+        self.asm.e(|e| e.mov_mr(X, item, RDX));
+        true
+    }
+
+    /// Loads the iterator in `R[source]` into `rax` and its address into `rcx`, branching to
+    /// `slow` unless it is a heap object of the type at `ty`.
+    fn iterator_of(&mut self, source: usize, ty: usize, slow: Label) -> bool {
+        if !self.load(RAX, Operand::R(source)) {
+            return false;
+        }
+        self.asm.tag(RCX, RAX);
+        self.asm.cmpi(RCX, HEAP_HI);
+        self.asm.jcc(Cond::B, slow);
+        self.asm.payload(RCX, RAX);
+        self.asm.imm(R11, ty as u64);
+        self.asm.cmpm(R11, RCX, HDR_TY);
+        self.asm.jcc(Cond::Ne, slow);
+        true
+    }
+
+    /// The loop target of an `ITER_NEXT` form at `pc` and its destination's offset.
+    fn iter_target(&self, pc: usize, len: usize, ins: Ins) -> Option<(usize, i64)> {
+        if len != 2 || ins.a() * 8 > MAX_SLOT_BYTES {
+            return None;
+        }
+        let displacement = self.input.canon[pc + 1].x_displacement();
+        Some((self.target(pc, len, displacement)?, ins.a() as i64 * 8))
+    }
+
+    /// `CLEAR`: `D` slots from `R[A]` become `UNBOUND`.
+    fn clear(&mut self, ins: Ins) -> bool {
+        let (first, count) = (ins.a(), ins.d());
+        if (first + count) * 8 > MAX_SLOT_BYTES || count > 32 {
+            return false;
+        }
+        self.asm.imm(RAX, UNBOUND);
+        for slot in first..first + count {
+            self.asm.st(RAX, BASE, slot as i64 * 8);
+        }
+        true
+    }
+
+    /// `LIST_APPEND`: `R[A].append(R[D])` into an exact, unsorted list.
+    fn list_append(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        if ins.a() * 8 > MAX_SLOT_BYTES || ins.d() * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        self.asm.ld(RAX, BASE, ins.a() as i64 * 8);
+        self.asm.ld(R10, BASE, ins.d() as i64 * 8);
+        self.append(pc, len, slow, None);
+        true
+    }
+
+    /// `rax.append(r10)` for an exact list `rax` that is not being sorted: a leaf store within
+    /// the capacity (unless the store needs the barrier), else [`list_append`] with the
+    /// instruction at `pc` published (its `None` result to `R[dest]`, if given). Anything
+    /// else goes to `slow`.
+    fn append(&mut self, pc: usize, len: usize, slow: Label, dest: Option<usize>) {
+        self.asm.tag(RDX, RAX);
+        self.asm.cmpi(RDX, LIST_HI);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.payload(RSI, RAX);
+        self.asm.ldb(R11, RSI, LIST_SORTING);
+        self.asm.e(|e| e.test_rr(W, R11, R11));
+        self.asm.jcc(Cond::Ne, slow);
+        let (grow, done) = (self.asm.label(), self.asm.label());
+        self.asm.ld(RDI, RSI, LIST_LEN);
+        self.asm.cmpm(RDI, RSI, LIST_CAP);
+        self.asm.jcc(Cond::Ae, grow);
+        self.asm.ld(R9, RSI, LIST_ITEMS);
+        self.guard_element_store(RSI, R10, slow);
+        let item = self.asm.mi(R9, RDI, Scale::S8, 0);
+        self.asm.e(|e| e.mov_mr(X, item, R10));
+        self.asm.alui(Alu::Add, RDI, 1);
+        self.asm.st(RDI, RSI, LIST_LEN);
+        self.asm.bind(done);
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(grow);
+        let helper: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 = list_append;
+        self.call_published(
+            pc,
+            len,
+            helper as usize,
+            &[Arg::Reg(RAX), Arg::Reg(R10)],
+            dest,
+            true,
+        );
+        self.asm.jmp(done);
+        self.asm.section = section;
+    }
+
+    /// Calls the C helper at `helper` with TH and `args` (in `rsi`, `rdx`, `rcx`, `r8`;
+    /// register arguments are none of those) and the instruction at `pc` published as the
+    /// interpreter's `slow!` publishes it: `ERR` leaves with `EXIT_RAISE` at the instruction;
+    /// the result goes to `R[dest]`, if given; then, with `allowed`, a call that switched the
+    /// tier off continues in the interpreter after the instruction (without, the result stays
+    /// in `rax` and the caller finishes the instruction).
+    fn call_published(
+        &mut self,
+        pc: usize,
+        len: usize,
+        helper: usize,
+        args: &[Arg],
+        dest: Option<usize>,
+        allowed: bool,
+    ) {
+        self.publish(pc);
+        for (&target, &arg) in [RSI, RDX, RCX, R8].iter().zip(args) {
+            match arg {
+                Arg::Reg(source) => self.asm.mov(target, source),
+                Arg::Slot(slot) => self.asm.lea(target, BASE, slot as i64 * 8),
+                Arg::Imm(value) => self.asm.imm(target, value),
+            }
+        }
+        self.asm.mov(RDI, TH);
+        self.asm.imm(R11, helper as u64);
+        self.asm.e(|e| e.call_r(R11));
+        self.finish_call(pc, len, dest, allowed);
+    }
+
+    /// Publishes the instruction at `pc`: its address and BASE in the thread.
+    fn publish(&mut self, pc: usize) {
+        self.asm.lea(R11, KBASE, self.delta(pc));
+        self.asm.st(R11, TH, TH_PC);
+        self.asm.st(BASE, TH, TH_BASE);
+    }
+
+    /// After a published helper call (result in `rax`): `ERR` leaves with `EXIT_RAISE`, the
+    /// result goes to `R[dest]` if given, and with `allowed` a switched-off tier continues in
+    /// the interpreter after the instruction.
+    fn finish_call(&mut self, pc: usize, len: usize, dest: Option<usize>, allowed: bool) {
+        let (raise, off) = (self.asm.label(), self.asm.label());
+        self.asm.cmpi(RAX, Value::ERR.to_bits());
+        self.asm.jcc(Cond::E, raise);
+        if let Some(dest) = dest {
+            self.asm.st(RAX, BASE, dest as i64 * 8);
+        }
+        if allowed {
+            self.asm.unless_allowed(off);
+        }
+        // Already out of line (a slow path): the exits below follow in the same section, so
+        // the call's continuation jumps over them.
+        let cont = self.asm.label();
+        let cold = self.asm.section == Section::Cold;
+        if cold {
+            self.asm.jmp(cont);
+        }
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(raise);
+        self.asm.imm(RAX, vm::jit_api::EXIT_RAISE);
+        self.asm.jmp(self.to_word);
+        self.asm.bind(off);
+        self.asm.lea(RAX, KBASE, self.delta(pc + len));
+        self.asm.jmp(self.to_continue);
+        self.asm.section = section;
+        if cold {
+            self.asm.bind(cont);
+        }
+    }
+
+    /// `GET_ITER` of an exact list, tuple, str or dict or a `range`: [`get_iter`] with the
+    /// instruction published; a generator is its own iterator; anything else takes the
+    /// generic step.
+    fn get_iter(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let (dest, source) = (ins.a(), ins.d());
+        if len != 2 || dest * 8 > MAX_SLOT_BYTES || source * 8 > MAX_SLOT_BYTES {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        let (call, itself, done) = (self.asm.label(), self.asm.label(), self.asm.label());
+        self.asm.ld(RAX, BASE, source as i64 * 8);
+        self.asm.tag(RDX, RAX);
+        for tag in [LIST_HI, TUPLE_HI, STR_HI, DICT_HI] {
+            self.asm.cmpi(RDX, tag);
+            self.asm.jcc(Cond::E, call);
+        }
+        self.asm.cmpi(RDX, HEAP_HI);
+        self.asm.jcc(Cond::B, slow);
+        self.asm.payload(RSI, RAX);
+        self.asm.ld(RDI, RSI, HDR_TY);
+        self.asm.cmpi(RDI, self.input.generator as u64);
+        self.asm.jcc(Cond::E, itself);
+        self.asm.cmpi(RDI, self.input.range as u64);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.bind(call);
+        let helper: unsafe extern "C" fn(*mut Thread, Value) -> u64 = get_iter;
+        self.call_published(pc, len, helper as usize, &[Arg::Reg(RAX)], Some(dest), true);
+        self.asm.jmp(done);
+        self.asm.bind(itself);
+        self.asm.st(RAX, BASE, dest as i64 * 8);
+        self.asm.bind(done);
+        true
+    }
+
+    /// `ITER_NEXT_LIST` or, with `tuple`, `ITER_NEXT_TUPLE`: the next item of an exact list
+    /// or tuple iterator.
+    fn iter_list(&mut self, pc: usize, len: usize, ins: Ins, tuple: bool) -> bool {
+        let Some((target, dest)) = self.iter_target(pc, len, ins) else {
+            return false;
+        };
+        let slow = self.slow(pc, len);
+        let taken = self.taken(pc, target);
+        let next = self.pcs[pc + len];
+        let end = self.asm.label();
+        let ty = if tuple {
+            self.input.tuple_iterator
+        } else {
+            self.input.list_iterator
+        };
+        if !self.iterator_of(ins.b(), ty, slow) {
+            return false;
+        }
+        self.asm.ld(RSI, RCX, SEQ_SOURCE);
+        self.asm.cmpi(RSI, NONE);
+        self.asm.jcc(Cond::E, next);
+        self.asm.ld(RDI, RCX, SEQ_INDEX);
+        self.asm.alui(Alu::Cmp, RDI, -1);
+        self.asm.jcc(Cond::E, next);
+        self.asm.payload(R8, RSI);
+        self.asm
+            .cmpm(RDI, R8, if tuple { TUPLE_LEN } else { LIST_LEN });
+        self.asm.jcc(Cond::Ae, end);
+        if tuple {
+            self.asm.lea(R10, R8, TUPLE_ITEMS);
+        } else {
+            self.asm.ld(R10, R8, LIST_ITEMS);
+        }
+        let item = self.asm.mi(R10, RDI, Scale::S8, 0);
+        self.asm.e(|e| e.mov_rm(X, R9, item));
+        self.asm.alui(Alu::Add, RDI, 1);
+        self.asm.st(RDI, RCX, SEQ_INDEX);
+        self.asm.st(R9, BASE, dest);
+        self.asm.jmp(taken);
+        // Past the end: the iterator records its exhaustion (no barrier: `None` is no
+        // reference).
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(end);
+        self.asm.imm(R11, NONE);
+        self.asm.st(R11, RCX, SEQ_SOURCE);
+        self.asm.jmp(next);
+        self.asm.section = section;
+        true
+    }
+
+    /// `ITER_NEXT_STR`: the next character of a str iterator over an exact, inline,
+    /// one-byte-wide string, as the runtime's shared one-character string; anything else
+    /// takes the generic step.
+    fn iter_str(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let Some((target, dest)) = self.iter_target(pc, len, ins) else {
+            return false;
+        };
+        let slow = self.slow(pc, len);
+        let taken = self.taken(pc, target);
+        let next = self.pcs[pc + len];
+        let (end, typed) = (self.asm.label(), self.asm.label());
+        if !self.load(RAX, Operand::R(ins.b())) {
+            return false;
+        }
+        self.asm.tag(RCX, RAX);
+        self.asm.cmpi(RCX, HEAP_HI);
+        self.asm.jcc(Cond::B, slow);
+        self.asm.payload(RCX, RAX);
+        self.asm.ld(RDX, RCX, HDR_TY);
+        let (ascii, wide) = self.input.str_iterators;
+        self.asm.cmpi(RDX, ascii as u64);
+        self.asm.jcc(Cond::E, typed);
+        self.asm.cmpi(RDX, wide as u64);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.bind(typed);
+        self.asm.ld(RSI, RCX, SEQ_SOURCE);
+        self.asm.cmpi(RSI, NONE);
+        self.asm.jcc(Cond::E, next);
+        self.asm.ld(RDI, RCX, SEQ_INDEX);
+        self.asm.alui(Alu::Cmp, RDI, -1);
+        self.asm.jcc(Cond::E, next);
+        self.asm.tag(R8, RSI);
+        self.asm.cmpi(R8, STR_HI);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.payload(R8, RSI);
+        self.one_byte_wide(R8, R9, slow);
+        self.asm.cmpm(RDI, R8, STR_LENGTH);
+        self.asm.jcc(Cond::Ae, end);
+        let byte = self.asm.mi(R8, RDI, Scale::S1, STR_DATA);
+        self.asm.e(|e| e.movzx_rm(W, R12, Ext::Byte, byte));
+        self.latin1(R12, R10, slow);
+        self.asm.alui(Alu::Add, RDI, 1);
+        self.asm.st(RDI, RCX, SEQ_INDEX);
+        self.asm.st(R10, BASE, dest);
+        self.asm.jmp(taken);
+        // Past the end: the iterator drops its string (no barrier: `None` is no reference).
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(end);
+        self.asm.imm(R11, NONE);
+        self.asm.st(R11, RCX, SEQ_SOURCE);
+        self.asm.jmp(next);
+        self.asm.section = section;
+        true
+    }
+
+    /// `ITER_NEXT_RANGE`: the next value of a range iterator whose state and next step are
+    /// immediate ints (`range::try_next_small`).
+    fn iter_range(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let Some((target, dest)) = self.iter_target(pc, len, ins) else {
+            return false;
+        };
+        let slow = self.slow(pc, len);
+        let taken = self.taken(pc, target);
+        let next = self.pcs[pc + len];
+        if !self.iterator_of(ins.b(), self.input.range_iterator, slow) {
+            return false;
+        }
+        self.asm.ld(RSI, RCX, RANGE_CURRENT);
+        self.asm.ld(RDI, RCX, RANGE_STEP);
+        self.asm.ld(R8, RCX, RANGE_REMAINING);
+        for value in [RSI, RDI, R8] {
+            self.asm.tag(R9, value);
+            self.asm.cmpi(R9, INT_HI);
+            self.asm.jcc(Cond::Ne, slow);
+        }
+        // The remaining count, shifted to the top: negative takes the generic step, zero is
+        // exhaustion (nothing changes).
+        self.asm.mov(R9, R8);
+        self.asm.shift(Shift::Shl, R9, 17);
+        self.asm.test(R9);
+        self.asm.jcc(Cond::S, slow);
+        self.asm.jcc(Cond::E, next);
+        self.asm.mov(R10, RSI);
+        self.asm.shift(Shift::Shl, R10, 17);
+        self.asm.mov(R12, RDI);
+        self.asm.shift(Shift::Shl, R12, 17);
+        self.asm.alu(Alu::Add, R10, R12);
+        self.asm.jcc(Cond::O, slow);
+        self.asm.shift(Shift::Shr, R10, 17);
+        self.asm.int_tag(R10);
+        self.asm.st(R10, RCX, RANGE_CURRENT);
+        // A positive immediate count minus one never borrows into the tag.
+        self.asm.alui(Alu::Sub, R8, 1);
+        self.asm.st(R8, RCX, RANGE_REMAINING);
+        self.asm.st(RSI, BASE, dest);
+        self.asm.jmp(taken);
+        true
+    }
+
+    /// Branches to `slow` unless the execution copy still holds the opcode byte the code at
+    /// `pc` was compiled from (a site requickened to another plan may reuse its record's
+    /// fields with another meaning). A site that is also a re-entry point carries an anchor
+    /// byte: the byte the anchor saved decides ([`anchored_byte`], out of line).
+    fn exec_guard(&mut self, pc: usize, slow: Label) {
+        let Some(&byte) = self.input.exec.get(pc) else {
+            return;
+        };
+        let (ok, anchored) = (self.asm.label(), self.asm.label());
+        self.asm.lea(RSI, KBASE, self.delta(pc));
+        self.asm.ldb(RAX, RSI, 0);
+        self.asm.cmpi32(RAX, u32::from(byte));
+        self.asm.jcc(Cond::Ne, anchored);
+        self.asm.bind(ok);
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(anchored);
+        let jloop = i32::from(vm::jit_api::JLOOP);
+        self.asm.e(|e| e.alu_ri(Alu::Sub, W, RAX, jloop));
+        self.asm.cmpi32(RAX, u32::from(vm::jit_api::JSTITCH - vm::jit_api::JLOOP));
+        self.asm.jcc(Cond::A, slow);
+        self.asm.mov(RDI, TH);
+        let helper: unsafe extern "C" fn(*mut Thread, *const Ins) -> u64 = anchored_byte;
+        self.asm.imm(R11, (helper as usize) as u64);
+        self.asm.e(|e| e.call_r(R11));
+        self.asm.cmpi(RAX, u64::from(byte));
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.jmp(ok);
+        self.asm.section = section;
+    }
+
+    /// The common guards of a native call site at `site` (`r9`): the execution byte, the
+    /// callee in `R[window-2]` (left in `r10`) is the cached one, and the plan is `aux`.
+    fn native_site(&mut self, pc: usize, site: u64, window: usize, aux: u32, slow: Label) {
+        self.exec_guard(pc, slow);
+        self.asm.imm(R9, site);
+        self.asm.ld(R10, BASE, (window as i64 - 2) * 8);
+        self.asm.cmpm(R10, R9, SITE_CACHED);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.cmpm32(R9, SITE_AUX, aux);
+        self.asm.jcc(Cond::Ne, slow);
+    }
+
+    /// `CALL_METHOD_NATIVE`: under the site's live guards the cached native body is called
+    /// directly as the interpreter's fast path does, with the instruction published;
+    /// `list.append` on an exact list appends ([`Self::append`]).
+    fn call_native_method(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let (dest, window, count) = (ins.a(), ins.b(), ins.c());
+        if len != 2
+            || window < 2
+            || (window + count) * 8 > MAX_SLOT_BYTES
+            || dest * 8 > MAX_SLOT_BYTES
+        {
+            return false;
+        }
+        let index = self.input.canon[pc + 1].bits() as usize;
+        let Some(site) = self.input.code.call_sites().get(index) else {
+            return false;
+        };
+        let aux = site.aux;
+        let append = aux & vm::jit_api::AUX_LIST_APPEND != 0;
+        if append && count != 1 {
+            return false;
+        }
+        let site = core::ptr::from_ref(site).addr() as u64;
+        let slow = self.slow(pc, len);
+        self.native_site(pc, site, window, aux, slow);
+        if append {
+            self.asm.ld(RAX, BASE, window as i64 * 8);
+            self.asm.ld(R10, BASE, (window as i64 + 1) * 8);
+            self.append(pc, len, slow, Some(dest));
+            self.asm.imm(RAX, NONE);
+            self.asm.st(RAX, BASE, dest as i64 * 8);
+            return true;
+        }
+        let no_self = aux == vm::jit_api::AUX_NO_SELF;
+        if no_self {
+            self.asm.imm(R11, NO_SELF);
+            self.asm.cmpm(R11, BASE, window as i64 * 8);
+            self.asm.jcc(Cond::Ne, slow);
+            self.asm
+                .cmpm32(R9, SITE_VERSION, vm::quicken::POISON);
+            self.asm.jcc(Cond::E, slow);
+        } else {
+            if !self.heap_version(window, slow) {
+                return false;
+            }
+            self.asm.cmpm_w(RDI, R9, SITE_VERSION);
+            self.asm.jcc(Cond::Ne, slow);
+        }
+        self.publish(pc);
+        self.asm.mov(RDI, TH);
+        self.asm.mov(RSI, R10);
+        // A `NoSelf` window's arguments start after the empty receiver slot.
+        if no_self {
+            self.asm.lea(RDX, BASE, (window as i64 + 1) * 8);
+            self.asm.imm(RCX, count as u64);
+        } else {
+            self.asm.lea(RDX, BASE, window as i64 * 8);
+            self.asm.imm(RCX, (count + 1) as u64);
+        }
+        let native: unsafe extern "C" fn(*mut Thread, Value, *const Value, usize) -> u64 =
+            vm::jit_api::native_method_cached;
+        self.asm.imm(R11, (native as usize) as u64);
+        self.asm.e(|e| e.call_r(R11));
+        self.finish_call(pc, len, Some(dest), true);
+        true
+    }
+
+    /// `CALL_NATIVE` of a cached builtin function (the `NATIVE_FUNCTION`, `len` and `ord`
+    /// plans) under the site's live guards: `len` of an exact str, list or tuple and `ord` of
+    /// a one-character, one-byte-wide exact str inline, else `native_cached` with the
+    /// instruction published. `CLASS_PY_INIT` plans run [`Self::call_class`].
+    fn call_native(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let (dest, window, count) = (ins.a(), ins.b(), ins.c());
+        if len != 2
+            || window < 2
+            || (window + count) * 8 > MAX_SLOT_BYTES
+            || dest * 8 > MAX_SLOT_BYTES
+        {
+            return false;
+        }
+        let index = self.input.canon[pc + 1].bits() as usize;
+        let Some(site) = self.input.code.call_sites().get(index) else {
+            return false;
+        };
+        let aux = site.aux;
+        if aux == vm::jit_api::CLASS_PY_INIT {
+            return self.call_class(pc, len, ins, site);
+        }
+        let (length, ordinal) = (vm::jit_api::NATIVE_LEN, vm::jit_api::NATIVE_ORD);
+        if aux != vm::jit_api::NATIVE_FUNCTION && aux != length && aux != ordinal {
+            return false;
+        }
+        let site = core::ptr::from_ref(site).addr() as u64;
+        let slow = self.slow(pc, len);
+        self.native_site(pc, site, window, aux, slow);
+        self.asm
+            .cmpm32(R9, SITE_VERSION, vm::quicken::POISON);
+        self.asm.jcc(Cond::E, slow);
+        let (call, done) = (self.asm.label(), self.asm.label());
+        if (aux == length || aux == ordinal) && count == 1 {
+            let have = self.asm.label();
+            self.asm.ld(RAX, BASE, window as i64 * 8);
+            self.asm.tag(RDX, RAX);
+            self.asm.payload(RSI, RAX);
+            self.asm.cmpi(RDX, STR_HI);
+            if aux == length {
+                let (not_str, not_list) = (self.asm.label(), self.asm.label());
+                self.asm.jcc(Cond::Ne, not_str);
+                self.asm.ld(RDI, RSI, STR_LENGTH);
+                self.asm.jmp(have);
+                self.asm.bind(not_str);
+                self.asm.cmpi(RDX, LIST_HI);
+                self.asm.jcc(Cond::Ne, not_list);
+                self.asm.ld(RDI, RSI, LIST_LEN);
+                self.asm.jmp(have);
+                self.asm.bind(not_list);
+                self.asm.cmpi(RDX, TUPLE_HI);
+                self.asm.jcc(Cond::Ne, call);
+                self.asm.ld(RDI, RSI, TUPLE_LEN);
+            } else {
+                self.asm.jcc(Cond::Ne, call);
+                self.asm.ld(RDI, RSI, STR_LENGTH);
+                self.asm.cmpi(RDI, 1);
+                self.asm.jcc(Cond::Ne, call);
+                self.one_byte_wide(RSI, R8, call);
+                self.asm.ldb(RDI, RSI, STR_DATA);
+            }
+            self.asm.bind(have);
+            // A length or code point is far below 2**46: the immediate int's tag on top.
+            self.asm.int_tag(RDI);
+            self.asm.st(RDI, BASE, dest as i64 * 8);
+            self.asm.jmp(done);
+        }
+        self.asm.bind(call);
+        let native: unsafe extern "C" fn(*mut Thread, Value, *const Value, usize, u32) -> u64 =
+            vm::jit_api::native_cached;
+        let args = [
+            Arg::Reg(R10),
+            Arg::Slot(window),
+            Arg::Imm(count as u64),
+            Arg::Imm(u64::from(aux)),
+        ];
+        self.call_published(pc, len, native as usize, &args, Some(dest), true);
+        self.asm.bind(done);
+        true
+    }
+
+    /// `CALL_NATIVE` of a class whose plan allocates through `object.__new__` and runs a
+    /// Python `__init__` taking exactly the arguments (`CLASS_PY_INIT`), as the arm64
+    /// backend's: under the live guards (class identity, metatype and class versions, the
+    /// cached `__init__`), the stack room and the recursion limit, the instance from
+    /// [`allocate_instance`] is kept below a `CONT_INIT` frame for `__init__` built in the
+    /// window, then `__init__`'s entry runs.
+    fn call_class(&mut self, pc: usize, len: usize, ins: Ins, site: &CallCache) -> bool {
+        let (dest, window, count) = (ins.a(), ins.b(), ins.c());
+        let init = site.init;
+        if init.to_bits() >> 47 != FUNC_HI || window < abi::FRAME_HEADER_SLOTS {
+            return false;
+        }
+        // SAFETY: an exact function value (its tag checked), kept by the plan while the
+        // class's version guard holds.
+        let function = unsafe { vm::function::frame_function(init) };
+        let arity = function.fast_arity();
+        if arity == vm::function::NO_FAST_ARITY || usize::from(arity) != count + 1 {
+            return false;
+        }
+        let top = (window + 2 + function.code().framesize() + abi::FRAME_HEADER_SLOTS) * 8;
+        if (window + 3 + count) * 8 > MAX_SLOT_BYTES || top >= 1 << 24 {
+            return false;
+        }
+        let address = core::ptr::from_ref(site).addr() as u64;
+        let slow = self.slow(pc, len);
+        self.native_site(pc, address, window, vm::jit_api::CLASS_PY_INIT, slow);
+        // The class (`r10`) at `r8`, its metatype at `rax`.
+        self.asm.payload(R8, R10);
+        self.asm.ld(RAX, R8, HDR_TY);
+        self.asm.ld32(RCX, RAX, TYPE_VERSION);
+        self.asm.cmpm_w(RCX, R9, SITE_VERSION);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.ld32(RCX, R8, TYPE_VERSION);
+        self.asm.cmpm_w(RCX, R9, SITE_CLASS_VERSION);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.imm(R11, init.to_bits());
+        self.asm.cmpm(R11, R9, SITE_INIT);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.lea(RAX, BASE, top as i64);
+        self.asm.cmpm(RAX, TH, TH_STACK_END);
+        self.asm.jcc(Cond::A, slow);
+        self.asm.ld32(RCX, TH, TH_DEPTH);
+        self.asm.cmpm_w(RCX, TH, TH_LIMIT);
+        self.asm.jcc(Cond::Ae, slow);
+        let allocate: unsafe extern "C" fn(*mut Thread, Value, *const Value, usize) -> u64 =
+            allocate_instance;
+        let args = [Arg::Reg(R10), Arg::Slot(window), Arg::Imm(count as u64)];
+        self.call_published(pc, len, allocate as usize, &args, None, false);
+        // The instance in `rax`; nothing below can collect before `__init__` runs.
+        self.asm.bump(TH, TH_DEPTH, 1);
+        for index in (0..count).rev() {
+            self.asm.ld(RCX, BASE, (window + index) as i64 * 8);
+            self.asm.st(RCX, BASE, (window + 3 + index) as i64 * 8);
+        }
+        self.asm.st(RAX, BASE, (window as i64 + 2) * 8);
+        self.asm.st(RAX, BASE, (window as i64 - 3) * 8);
+        self.asm.imm(RCX, NONE);
+        self.asm.st(RCX, BASE, (window as i64 - 4) * 8);
+        self.asm.lea(R9, BASE, (window as i64 + 2) * 8);
+        self.asm.st(BASE, R9, CALLER_BASE);
+        self.asm.lea(RSI, KBASE, self.delta(pc + len));
+        self.asm.alui(Alu::Or, RSI, FrameKind::Cont as i32);
+        self.asm.st(RSI, R9, RET);
+        self.asm.imm(R11, init.to_bits());
+        self.asm.st(R11, R9, FUNC);
+        let info = FrameInfo::new(dest as u16, vm::frame::CONT_INIT, 0)
+            .to_value()
+            .to_bits();
+        self.asm.imm(R11, info);
+        self.asm.st(R11, R9, INFO);
+        self.asm.mov(BASE, R9);
+        self.asm.imm(RDX, init.to_bits() & Value::PAYLOAD_MASK);
+        self.enter_callee();
+        true
+    }
+
+    /// `CALL`/`CALL_METHOD` (and their `PY_EXACT` forms) of an exact Python function taking
+    /// exactly the window's values, or a bound `method` of one, as the arm64 backend's.
+    fn call(&mut self, pc: usize, len: usize, ins: Ins, method: bool) -> bool {
+        let (window, count) = (ins.b(), ins.c());
+        let fits = (window + count + 2) * 8 <= MAX_SLOT_BYTES && count + 2 <= 4095;
+        if window < 2 || !fits || len != 2 {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        let bound = self.asm.label();
+        if method {
+            let no_self = self.asm.label();
+            self.asm.imm(R11, NO_SELF);
+            self.asm.cmpm(R11, BASE, window as i64 * 8);
+            self.asm.jcc(Cond::E, no_self);
+            self.push_frame(pc, len, ins, window, count + 1, slow, slow);
+            self.asm.bind(no_self);
+            self.push_frame(pc, len, ins, window + 1, count, slow, bound);
+            self.asm.bind(bound);
+            self.push_bound(pc, len, ins, count, slow, false);
+        } else {
+            self.push_frame(pc, len, ins, window, count, slow, bound);
+            self.asm.bind(bound);
+            self.push_bound(pc, len, ins, count, slow, true);
+        }
+        true
+    }
+
+    /// The frame push of a call whose callee is in `R[B-2]` and whose `nargs` arguments start
+    /// at `R[window]`; `bound` when the callee is no exact Python function (`rax` = the
+    /// callee, `rcx` = its tag).
+    fn push_frame(
+        &mut self,
+        pc: usize,
+        len: usize,
+        ins: Ins,
+        window: usize,
+        nargs: usize,
+        slow: Label,
+        bound: Label,
+    ) {
+        self.asm.ld(RAX, BASE, (ins.b() as i64 - 2) * 8);
+        self.asm.tag(RCX, RAX);
+        self.asm.cmpi(RCX, FUNC_HI);
+        self.asm.jcc(Cond::Ne, bound);
+        self.enter_frame(pc, len, ins, window, nargs, slow, None);
+    }
+
+    /// The bound-`method` callee of [`Self::push_frame`] (`rax`, tag in `rcx`): its function
+    /// must be an exact Python function taking the receiver and `given` arguments; `shift`:
+    /// a plain window (arguments move up one slot), else a method window's `NoSelf` slot
+    /// takes the receiver.
+    fn push_bound(
+        &mut self,
+        pc: usize,
+        len: usize,
+        ins: Ins,
+        given: usize,
+        slow: Label,
+        shift: bool,
+    ) {
+        self.asm.cmpi(RCX, HEAP_HI);
+        self.asm.jcc(Cond::B, slow);
+        self.asm.payload(RDX, RAX);
+        self.asm.ldb(RSI, RDX, HDR_KIND);
+        self.asm.cmpi32(RSI, ObjKind::BoundMethod as u32);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm
+            .ld(R10, RDX, BoundMethod::RECEIVER_OFFSET as i64);
+        self.asm
+            .ld(RAX, RDX, BoundMethod::FUNCTION_OFFSET as i64);
+        self.asm.tag(RCX, RAX);
+        self.asm.cmpi(RCX, FUNC_HI);
+        self.asm.jcc(Cond::Ne, slow);
+        self.enter_frame(pc, len, ins, ins.b(), given + 1, slow, Some(shift));
+    }
+
+    /// The common frame push (`rax` = the exact function): the arity guard, the stack room a
+    /// receiver shift writes into, the depth; then the receiver in `r10` (`receiver`: shifted
+    /// in or into the slot), the header and the callee's entry.
+    fn enter_frame(
+        &mut self,
+        pc: usize,
+        len: usize,
+        ins: Ins,
+        window: usize,
+        nargs: usize,
+        slow: Label,
+        receiver: Option<bool>,
+    ) {
+        self.asm.payload(RDX, RAX);
+        self.asm.ldh(RSI, RDX, FUNC_ARITY);
+        self.asm.cmpi32(RSI, nargs as u32);
+        self.asm.jcc(Cond::Ne, slow);
+        if receiver == Some(true) {
+            self.asm.lea(R8, BASE, ((window + nargs) * 8) as i64);
+            self.asm.cmpm(R8, TH, TH_STACK_END);
+            self.asm.jcc(Cond::A, slow);
+        }
+        self.asm.ld32(RDI, TH, TH_DEPTH);
+        self.asm.cmpm_w(RDI, TH, TH_LIMIT);
+        self.asm.jcc(Cond::Ae, slow);
+        self.asm.e(|e| e.alu_ri(Alu::Add, W, RDI, 1));
+        self.asm.st32(RDI, TH, TH_DEPTH);
+        match receiver {
+            None => {}
+            Some(false) => self.asm.st(R10, BASE, window as i64 * 8),
+            Some(true) => {
+                for index in (1..nargs).rev() {
+                    self.asm.ld(R8, BASE, (window + index - 1) as i64 * 8);
+                    self.asm.st(R8, BASE, (window + index) as i64 * 8);
+                }
+                self.asm.st(R10, BASE, window as i64 * 8);
+            }
+        }
+        self.asm.lea(R9, BASE, window as i64 * 8);
+        self.asm.st(BASE, R9, CALLER_BASE);
+        self.asm.lea(R8, KBASE, self.delta(pc + len));
+        self.asm.st(R8, R9, RET);
+        self.asm.st(RAX, R9, FUNC);
+        let info = FrameInfo::new(ins.a() as u16, 0, nargs as u32)
+            .to_value()
+            .to_bits();
+        self.asm.imm(R8, info);
+        self.asm.st(R8, R9, INFO);
+        self.asm.mov(BASE, R9);
+        self.enter_callee();
+    }
+
+    /// Enters the callee whose frame BASE now is and whose function's address is in `rdx`:
+    /// its machine code from its `ENTER` when it has some and the tier is still allowed, else
+    /// the interpreter at its word 0.
+    fn enter_callee(&mut self) {
+        self.asm.ld(RAX, RDX, FUNC_ENTRY);
+        self.asm.ld(KBASE, RDX, FUNC_KBASE);
+        let interpret = self.to_continue;
+        self.asm.unless_allowed(interpret);
+        self.asm.ld(R11, KBASE, K_BASELINE);
+        self.asm.test(R11);
+        self.asm.jcc(Cond::E, interpret);
+        let entry = self.asm.m(R11, record_offsets::ENTRY as i64);
+        self.asm.e(|e| e.jmp_m(entry));
+    }
+}
+
+/// An argument of [`Compiler::call_published`].
+#[derive(Clone, Copy, Debug)]
+enum Arg {
+    /// A register's value.
+    Reg(Gpr),
+    /// The address of `R[index]`.
+    Slot(usize),
+    /// A constant.
+    Imm(u64),
 }

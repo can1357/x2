@@ -381,6 +381,42 @@ pub const DICT_BARRIER: CallId = CallId(85);
 pub const DICT_ITER_NEXT: CallId = CallId(86);
 /// [`DICT_ITER_NEXT`]'s result when the interpreter's step raises, or when it was not taken.
 pub const DICT_ITER_RAISES: usize = 1;
+/// `await x`'s iterator for an exact native awaitable (`vm::coro::is_native_awaitable`: its
+/// `__await__` runs no Python): the iterator or `ERR`.
+pub const AWAIT_ITER: CallId = CallId(87);
+/// One `SEND` of `None` into the native iterator `it` (`vm::coro::native_send`) when it now
+/// returns its result: the result, `MISSING` with nothing done when it would not (no native
+/// step, not ready), or `ERR`.
+pub const NATIVE_SEND_READY: CallId = CallId(88);
+/// `asend()`/`__anext__()`'s hook lookup on the async generator `g`
+/// (`vm::coro::init_agen_hooks`: `firstiter` may run Python): `None` or `ERR`.
+pub const AGEN_HOOKS: CallId = CallId(90);
+/// The async generator `g` returned in a recorded `asend` step (`vm::coro::agen_exhausted`):
+/// closed, and the `StopAsyncIteration` for its consumer's handler (not raised), or `ERR`.
+pub const AGEN_EXHAUSTED: CallId = CallId(91);
+/// Registers the generator `g`, which the trace suspends where the interpreter's `suspend`
+/// would register it, for finalization (`vm::generator::register_for_finalization`).
+pub const GEN_REGISTER: CallId = CallId(92);
+/// `await x` of an exact native awaitable (`vm::coro::native_awaitable`) whose result is
+/// ready: the result (with the effects `__await__` and the first send have), or `MISSING` with
+/// nothing done.
+pub const AWAIT_READY: CallId = CallId(93);
+/// `iter(range(start, stop, step))` of three immediate ints, made without the range
+/// (`objects::range::iter_small`): the `range_iterator`, or `MISSING` with nothing pending (a
+/// zero step, other parts, `MemoryError`): the trace exits and the interpreter re-executes the
+/// `range` call.
+pub const RANGE_ITER: CallId = CallId(94);
+/// `sorted(items)` ([`BUILD_SORTED`]), `set(items)` ([`BUILD_SET`]), `frozenset(items)`
+/// ([`BUILD_FROZENSET`]) or `dict(items)` ([`BUILD_DICT`]) of the exact tuple `items` an
+/// inlined consumer collected from a generator expression, when that runs no Python: every
+/// item an immediate int or bool or a float, or every item an exact str (`sorted`); every item
+/// such a number, an exact str or `None` (`set`, `frozenset`); every item an exact pair whose
+/// key is one (`dict`). The new object, or `MISSING` with nothing pending (other items,
+/// `MemoryError`): the trace exits and the interpreter runs the expression again.
+pub const CONSUMER_BUILD: CallId = CallId(95);
+/// The C library's `pow` (what `float.__pow__` computes for a positive finite base and a
+/// finite exponent; the trace guards both and that the result is finite).
+pub const POW: CallId = CallId(89);
 
 /// [`SEQ_FOLD`]'s operations.
 pub const SEQ_MIN: i64 = 0;
@@ -388,6 +424,15 @@ pub const SEQ_MIN: i64 = 0;
 pub const SEQ_MAX: i64 = 1;
 /// See [`SEQ_MIN`].
 pub const SEQ_SUM: i64 = 2;
+
+/// [`CONSUMER_BUILD`]'s results.
+pub const BUILD_SORTED: i64 = 0;
+/// See [`BUILD_SORTED`].
+pub const BUILD_SET: i64 = 1;
+/// See [`BUILD_SORTED`].
+pub const BUILD_FROZENSET: i64 = 2;
+/// See [`BUILD_SORTED`].
+pub const BUILD_DICT: i64 = 3;
 
 /// The most items a [`STR_PLAN`] plan holds.
 pub const STR_PLAN_ITEMS: usize = 16;
@@ -438,10 +483,12 @@ unsafe extern "C" {
     safe fn sin(x: f64) -> f64;
     /// The platform C math library's `cos` (the one `math.cos` calls).
     safe fn cos(x: f64) -> f64;
+    /// The platform C math library's `pow` (the one `float.__pow__` calls).
+    safe fn pow(x: f64, y: f64) -> f64;
 }
 
 /// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 87]> = LazyLock::new(|| {
+static TABLE: LazyLock<[CallInfo; 96]> = LazyLock::new(|| {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -1063,6 +1110,69 @@ static TABLE: LazyLock<[CallInfo; 87]> = LazyLock::new(|| {
             IrType::PTR,
             Effects::STORE,
         ),
+        entry(
+            "await_iter",
+            await_iter as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "native_send_ready",
+            native_send_ready as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            RAISE_STORE,
+        ),
+        entry(
+            "pow",
+            pow as *const () as usize,
+            &[FP, FP],
+            IrType::FLT,
+            Effects::PURE,
+        ),
+        entry(
+            "agen_hooks",
+            agen_hooks as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            ANYTHING,
+        ),
+        entry(
+            "agen_exhausted",
+            agen_exhausted as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            ALLOC_RAISE_STORE,
+        ),
+        entry(
+            "gen_register",
+            gen_register as *const () as usize,
+            &[TH, VL],
+            IrType::NIL,
+            Effects::STORE,
+        ),
+        entry(
+            "await_ready",
+            await_ready as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            Effects::STORE,
+        ),
+        entry(
+            "range_iter",
+            range_iter as *const () as usize,
+            &[TH, VL, VL, VL],
+            IrType::VAL,
+            Effects::ALLOC,
+        ),
+        entry(
+            "consumer_build",
+            consumer_build as *const () as usize,
+            &[TH, ArgKind::I64, VL],
+            IrType::VAL,
+            Effects::ALLOC,
+        ),
     ]
 });
 
@@ -1367,6 +1477,93 @@ extern "C" fn seq_fold(seq: Value, op: i64) -> u64 {
     best.to_bits()
 }
 
+/// [`AWAIT_ITER`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published.
+unsafe extern "C" fn await_iter(th: *mut Thread, value: Value) -> u64 {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    to_abi(vm::coro::await_iterator(vm, value))
+}
+
+/// [`NATIVE_SEND_READY`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published.
+unsafe extern "C" fn native_send_ready(th: *mut Thread, iterator: Value) -> u64 {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let Some(native) = vm::coro::native_send(vm, iterator) else {
+        return Value::MISSING.to_bits();
+    };
+    if !(native.ready)(&vm.rt, iterator) {
+        return Value::MISSING.to_bits();
+    }
+    match (native.send)(&mut vm.rt, iterator, Value::NONE) {
+        Ok(generator::Sent::Returned(result)) => result.to_bits(),
+        Ok(generator::Sent::Yielded(_)) => to_abi(Err(vm.rt.raise(
+            objects::Exc::SystemError,
+            "a ready native awaitable yielded",
+        ))),
+        Err(_) => Value::ERR.to_bits(),
+    }
+}
+
+/// [`AWAIT_READY`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published.
+unsafe extern "C" fn await_ready(th: *mut Thread, awaitable: Value) -> u64 {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    vm::coro::native_awaitable(vm, awaitable)
+        .and_then(|native| (native.awaited)(&mut vm.rt, awaitable))
+        .unwrap_or(Value::MISSING)
+        .to_bits()
+}
+
+/// [`AGEN_HOOKS`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published.
+unsafe extern "C" fn agen_hooks(th: *mut Thread, g: Value) -> u64 {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let Some(object) = AnyGen::downcast(g) else {
+        return Value::NONE.to_bits();
+    };
+    unit_to_abi(vm::coro::init_agen_hooks(vm, object))
+}
+
+/// [`AGEN_EXHAUSTED`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published.
+unsafe extern "C" fn agen_exhausted(th: *mut Thread, g: Value) -> u64 {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let Some(object) = AnyGen::downcast(g) else {
+        return to_abi(Err(vm.rt.raise(
+            objects::Exc::SystemError,
+            "agen_exhausted on a non-generator",
+        )));
+    };
+    to_abi(vm::coro::agen_exhausted(vm, object))
+}
+
+/// [`GEN_REGISTER`].
+///
+/// # Safety
+/// `th` is the running thread; `g` is a generator the trace suspends.
+unsafe extern "C" fn gen_register(th: *mut Thread, g: Value) {
+    // SAFETY: caller contract: the running thread of a live `VmThread`, borrowed only here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    if let Some(object) = AnyGen::downcast(g) {
+        generator::register_for_finalization(&mut vm.rt, object);
+    }
+}
+
 /// [`GEN_WITHDRAW`].
 ///
 /// # Safety
@@ -1410,7 +1607,14 @@ unsafe extern "C" fn str_next(th: *mut Thread, iterator: Value) -> u64 {
 unsafe extern "C" fn new_iter(th: *mut Thread, object: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    let result = container::iter(rt, object);
+    // An exact range's iterator directly (its `__iter__`), without the method call.
+    let exact_range = Some(object)
+        .filter(|&object| rt.is_exact(object, BuiltinType::Range))
+        .and_then(Gc::<range::Range>::downcast);
+    let result = match exact_range {
+        Some(range) => range::iter(rt, range),
+        None => container::iter(rt, object),
+    };
     allocated(rt, result)
 }
 
@@ -2101,11 +2305,21 @@ extern "C" fn dict_iter_next(iterator: Value, end_only: i64) -> usize {
 /// `th` is the running thread; `container` is a live exact set or frozenset.
 unsafe extern "C" fn set_contains(th: *mut Thread, container: Value, key: Value) -> u64 {
     if key.is_int_or_bool() {
-        // The common int probe needs no runtime and no stack frame.
-        return membership_bits(set::contains_known_int(container, key));
+        // The common int probe needs no runtime and no stack frame: the first slot decides
+        // most tests, the rest of the probe sequence is a tail call.
+        return match set::contains_int_first(container, key) {
+            Some(found) => membership_bits(Some(found)),
+            None => set_contains_int(container, key),
+        };
     }
     // SAFETY: caller contract.
     unsafe { set_contains_other(th, container, key) }
+}
+
+/// [`set_contains`] for an immediate int key whose first probe slot did not decide it.
+#[inline(never)]
+fn set_contains_int(container: Value, key: Value) -> u64 {
+    membership_bits(set::contains_known_int(container, key))
 }
 
 /// [`set_contains`] for a key that is not an immediate int (a float or exact str hashes
@@ -2261,6 +2475,88 @@ unsafe extern "C" fn range_new(th: *mut Thread, start: Value, stop: Value, step:
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     let made = range::new(rt, start, stop, step);
+    allocated(rt, made)
+}
+
+/// [`RANGE_ITER`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the parts are live.
+unsafe extern "C" fn range_iter(th: *mut Thread, start: Value, stop: Value, step: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    match range::iter_small(rt, start, stop, step) {
+        Some(made) => allocated(rt, made),
+        None => Value::MISSING.to_bits(),
+    }
+}
+
+/// True when `value` hashes and compares equal without Python: an immediate int or bool, a
+/// float, an exact str or `None` (a [`CONSUMER_BUILD`] set item or dict key).
+pub(crate) fn plain_key(value: Value) -> bool {
+    value.is_int_or_bool()
+        || value.is_float()
+        || value.is_none()
+        || Gc::<Str>::exact(value).is_some()
+}
+
+/// True when `sorted` orders `values` without Python: all immediate ints, bools and floats,
+/// or all exact strs.
+pub(crate) fn plain_sortable(values: &[Value]) -> bool {
+    values
+        .iter()
+        .all(|value| value.is_int_or_bool() || value.is_float())
+        || values.iter().all(|&value| Gc::<Str>::exact(value).is_some())
+}
+
+/// True when `item` is an exact pair whose key is a [`plain_key`] (a [`BUILD_DICT`] item).
+pub(crate) fn plain_pair(item: Value) -> bool {
+    Gc::<Tuple>::exact(item).is_some_and(|pair| {
+        tuple::len(pair) == 2
+            && tuple::as_slice(&pair)
+                .first()
+                .is_some_and(|&key| plain_key(key))
+    })
+}
+
+/// [`CONSUMER_BUILD`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; `items` is live.
+unsafe extern "C" fn consumer_build(th: *mut Thread, op: i64, items: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let missing = Value::MISSING.to_bits();
+    let Some(tuple) = Gc::<Tuple>::exact(items) else {
+        return missing;
+    };
+    let values = tuple::as_slice(&tuple);
+    let class = match op {
+        BUILD_SORTED if plain_sortable(values) => {
+            let made = match list::from_slice(rt, values) {
+                Ok(made) => made,
+                Err(raised) => return allocated(rt, Err(raised)),
+            };
+            let Some(sorted) = Gc::<List>::exact(made) else {
+                return missing;
+            };
+            // Numbers or strs only: the sort compares without Python and cannot raise.
+            let sorted = list::sort(rt, sorted, Value::NONE, false).map(|()| made);
+            return allocated(rt, sorted);
+        }
+        BUILD_SET if values.iter().all(|&value| plain_key(value)) => BuiltinType::Set,
+        BUILD_FROZENSET if values.iter().all(|&value| plain_key(value)) => BuiltinType::FrozenSet,
+        BUILD_DICT if values.iter().all(|&item| plain_pair(item)) => BuiltinType::Dict,
+        _ => return missing,
+    };
+    let class = rt.ty(class);
+    let made = match objects::typeops::direct_construct(rt, class) {
+        Some(construct) => construct(rt, class, &[items]),
+        None => {
+            let callee = class.value(rt);
+            objects::call::call(rt, callee, &[items], Value::NONE)
+        }
+    };
     allocated(rt, made)
 }
 
@@ -2953,6 +3249,15 @@ mod tests {
             (LIST_BARRIER, "list_barrier"),
             (DICT_BARRIER, "dict_barrier"),
             (DICT_ITER_NEXT, "dict_iter_next"),
+            (AWAIT_ITER, "await_iter"),
+            (NATIVE_SEND_READY, "native_send_ready"),
+            (POW, "pow"),
+            (AGEN_HOOKS, "agen_hooks"),
+            (AGEN_EXHAUSTED, "agen_exhausted"),
+            (GEN_REGISTER, "gen_register"),
+            (AWAIT_READY, "await_ready"),
+            (RANGE_ITER, "range_iter"),
+            (CONSUMER_BUILD, "consumer_build"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");
         for (id, name) in names {
@@ -2978,6 +3283,11 @@ mod tests {
         let sin_addr: extern "C" fn(f64) -> f64 = sin;
         assert_eq!(sin_addr(0.0).to_bits(), 0.0_f64.to_bits(), "sin(0.0)");
         assert!((cos(0.0) - 1.0).abs() < f64::EPSILON, "cos(0.0)");
+        assert_eq!(
+            pow(2.0, 1.5).to_bits(),
+            2.0_f64.powf(1.5).to_bits(),
+            "pow(2.0, 1.5)"
+        );
     }
 
     #[test]

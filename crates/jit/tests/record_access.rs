@@ -1148,6 +1148,47 @@ def global_churn(n):
         del g['_churn']
         i = i + 1
     return t
+
+def reducers(n):
+    xs = [3, 1, 2]
+    t = 0
+    for i in range(n):
+        t += min(x + i for x in xs) + max(x * 2 for x in xs)
+        t += len(sorted(x - 3 for x in xs))
+    return t
+
+class BoundSignal(Exception):
+    pass
+
+def bound_raise(v):
+    raise BoundSignal(v)
+
+def bound_args(n):
+    t = 0
+    for i in range(n):
+        try:
+            bound_raise(i % 7)
+        except BoundSignal as error:
+            t += error.args[0]
+    return t
+
+def backwards(n):
+    xs = [1, 2, 3, 4]
+    t = 0
+    for i in range(n):
+        for x in reversed(xs):
+            t += x * i
+    return t
+
+def all_marked(vs, m):
+    return all(v == m or v > 5 for v in vs)
+
+def nested_all(n):
+    vs = [1, 1, 7]
+    t = 0
+    for i in range(n):
+        t += all_marked(vs, 1)
+    return t
 "#;
 
 /// The configuration: JIT on, loops hot after a few iterations (every site has specialised
@@ -2020,6 +2061,49 @@ fn callable_instances_keyword_calls_and_super_inits_record_inline() {
         ("keyword_calls", 300, 135_750),
         ("super_inits", 300, 45_450),
         ("grid_items", 300, 43_365),
+    ];
+    for (name, n, expected) in cases {
+        assert_eq!(compiled.call(name, n), int(expected), "{name}({n})");
+    }
+}
+
+/// Generator-expression consumers `min`/`max` (a `MIN`/`MAX` chain) and `sorted`
+/// (`consumer_build`), one in an inlined function's frame (no generator made), a raise
+/// through an inlined frame caught by `except E as name:` that reads only `name.args` (the
+/// exception constructed, no `raise_through`), and a loop over `reversed(list)` (its index
+/// counting down) record without `CALLG`; compiled results as CPython 3.15's.
+#[test]
+fn consumers_bound_raises_and_reversed_loops_record_inline() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("reducers", 100, int(5950));
+    assert_lowered("reducers", &traces, &["MIN", "MAX", "call:95"]);
+    let traces = fixture.traces("bound_args", 100, int(295));
+    assert!(
+        traces
+            .iter()
+            .any(|text| text.contains("call:64")
+                && !text.contains("call:63")
+                && !text.contains("CALLG")),
+        "bound args: the raise kept its construction only:\n{}",
+        traces.join("\n")
+    );
+    let traces = fixture.traces("backwards", 100, int(49_500));
+    // (`index - 1` folds to `index + -1`.)
+    assert_lowered("reversed", &traces, &["seqit.index", "KI64 -1"]);
+    let traces = fixture.traces("nested_all", 100, int(100));
+    assert!(
+        traces
+            .iter()
+            .any(|text| !text.contains("call:71") && !text.contains("CALLG")),
+        "nested consumer: no generator made:\n{}",
+        traces.join("\n")
+    );
+    let mut compiled = Fixture::start(true);
+    let cases: [(&str, i64, i64); 4] = [
+        ("reducers", 300, 47_850),
+        ("bound_args", 300, 897),
+        ("backwards", 300, 448_500),
+        ("nested_all", 300, 300),
     ];
     for (name, n, expected) in cases {
         assert_eq!(compiled.call(name, n), int(expected), "{name}({n})");

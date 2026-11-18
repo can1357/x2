@@ -25,8 +25,8 @@
 use core::ptr::{NonNull, with_exposed_provenance_mut};
 
 use abi::{
-    CALLER_BASE_SLOT, CallerBase, FUNC_SLOT, FrameInfo, FrameKind, FrameRet, INFO_SLOT, RET_SLOT,
-    Thread, Value,
+    CALLER_BASE_SLOT, CallerBase, FRAME_HEADER_SLOTS, FUNC_SLOT, FrameInfo, FrameKind, FrameRet,
+    INFO_SLOT, Op, RET_SLOT, Thread, Value,
 };
 use abi::{GcHeader, RootRange};
 use objects::list::{self, List};
@@ -221,8 +221,13 @@ pub unsafe fn restore(
                 made = false;
             }
         }
-        for entry in &snapshot.entries {
-            base.add(entry.slot as usize).write(value_of(entry));
+        // A running exit (ADR 0117) writes its stack entries after it pushed the generators'
+        // frames, whose image copies cover the call windows of the frames above them.
+        let running = snapshot.running();
+        if !running {
+            for entry in &snapshot.entries {
+                base.add(entry.slot as usize).write(value_of(entry));
+            }
         }
         for generator in &snapshot.generators {
             if !restore_generator(th, generator, value_of) {
@@ -231,7 +236,33 @@ pub unsafe fn restore(
         }
         let mut caller_base = base;
         let mut caller_code = code;
+        let mut pushed = false;
+        if running {
+            // Nothing allocates from the pushes to the end: no collection sees a running
+            // generator before its frame and the frames above it are complete. (After a
+            // failed materialisation the frames are built all the same, and the exit raises in
+            // the innermost one, as for function frames.)
+            if let Some((innermost, innermost_code)) =
+                push_generators(th, code, base, snapshot, value_of)
+            {
+                caller_base = innermost;
+                caller_code = innermost_code;
+                pushed = true;
+            } else {
+                made = false;
+            }
+        }
+        if running {
+            for entry in &snapshot.entries {
+                base.add(entry.slot as usize).write(value_of(entry));
+            }
+        }
         for frame in &snapshot.frames {
+            if running && !pushed {
+                // (No frame above a generator that is not running: the exit raises at the
+                // consumer, published below.)
+                break;
+            }
             let callee = base.add(frame.base_slot as usize);
             callee
                 .offset(CALLER_BASE_SLOT)
@@ -255,14 +286,19 @@ pub unsafe fn restore(
             }
         }
         let thread = &mut *th;
-        thread.depth += snapshot.frames.len() as u32;
+        if !running || pushed {
+            thread.depth += snapshot.frames.len() as u32;
+        }
         note_top(thread, base.add(snapshot.top as usize));
         thread.pc = caller_code.at(snapshot.pc);
         thread.base = caller_base;
-        if let Some(generator) = snapshot.generators.first() {
+        if let Some(generator) = snapshot.generators.first()
+            && !pushed
+        {
             // The exit leaves inside inlined generator bodies: the interpreter re-executes the
             // loop frame's `ITER_NEXT`, which resumes the outermost generator at its suspend
-            // pc, and so on down the chain to the exit pc.
+            // pc, and so on down the chain to the exit pc. (A running exit whose push failed
+            // raises there.)
             thread.pc = code.at(generator.resume);
             thread.base = base;
         }
@@ -307,6 +343,21 @@ unsafe fn restore_generator(
         );
         return false;
     }
+    // Raising the initialised top exposes image slots nobody may have written since the
+    // allocation (or a deeper suspension's stale words): the record lists every slot below its
+    // top that was dead at the body's start (the recorder seeds them), so it covers the gap.
+    debug_assert!(
+        (core.image_top()..(generator.image_top as usize).min(core.nslots())).all(|slot| {
+            generator
+                .slots
+                .iter()
+                .any(|entry| entry.slot as usize == slot)
+        }),
+        "a generator exit raises the image top from {} to {} over slots its record does not \
+         write",
+        core.image_top(),
+        generator.image_top
+    );
     // SAFETY: the image of `nslots` values follows the core inline (`GenCore::IMAGE_OFFSET`)
     // and every slot is inside it (checked above); nothing allocates until the barrier.
     unsafe {
@@ -323,6 +374,81 @@ unsafe fn restore_generator(
     vm.rt.barrier_object(core.header_ptr());
     core.suspend_at(generator.suspend, generator.image_top as usize);
     true
+}
+
+/// Pushes the generators of a running exit (ADR 0117) above the loop frame at `base` (running
+/// `code`), outermost first, each as the `GEN` frame its consumer's `SEND`/`ITER_NEXT` resume
+/// pushes ([`vm::generator::push_traced`]: image copied, header, handled-exception entry,
+/// `Running`, depth); returns the innermost one's frame and code. The first push checks the
+/// room and the recursion depth of the whole chain and of the function frames above it, which
+/// the trace's entry check already guarantees: when they do not fit, nothing is pushed and
+/// `None` returns with `SystemError` pending.
+///
+/// # Safety
+/// `th` is the running thread; `base` is the loop frame of the exiting trace, a live frame
+/// running `code`; the generators' images are written ([`restore_generator`]).
+unsafe fn push_generators(
+    th: *mut Thread,
+    code: Gc<Code>,
+    base: *mut Value,
+    snapshot: &ExitSnapshot,
+    value_of: impl Fn(&RestoreEntry) -> Value,
+) -> Option<(*mut Value, Gc<Code>)> {
+    // SAFETY: caller contract; nothing else borrows the interpreter state here.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let first_base = code.framesize() + FRAME_HEADER_SLOTS;
+    let room = (snapshot.top as usize).saturating_sub(first_base);
+    let mut pending = (snapshot.generators.len() + snapshot.frames.len()) as u32;
+    let mut caller = base;
+    let mut caller_code = code;
+    for (index, generator) in snapshot.generators.iter().enumerate() {
+        pending -= 1;
+        let Some(object) = AnyGen::downcast(value_of(&generator.object)) else {
+            let _ = vm
+                .rt
+                .raise(Exc::SystemError, "x2: generator exit without a generator");
+            return None;
+        };
+        // The word after the consuming instruction: its core word and X word, after a `WIDE`
+        // prefix if it has one.
+        let wide = caller_code
+            .canon()
+            .get(generator.resume as usize)
+            .and_then(|word| word.op())
+            == Some(Op::WIDE);
+        let ret = caller_code.at(generator.resume + if wide { 3 } else { 2 });
+        let (room, frames) = if index == 0 {
+            (room, pending)
+        } else {
+            (object.nslots(), 0)
+        };
+        // SAFETY: caller contract: `caller` is the innermost frame (the loop frame, then the
+        // generator frame just pushed) with its header words; the object is suspended (its
+        // image written) and has no frame object (an inlined body's never does); `ret` is the
+        // word after the consuming instruction in the caller's execution copy.
+        let frame = unsafe {
+            vm::generator::push_traced(
+                vm,
+                object,
+                caller,
+                ret,
+                generator.ret_dst,
+                generator.flags,
+                room,
+                frames,
+            )
+        };
+        if frame.is_null() {
+            let _ = vm.rt.raise(
+                Exc::SystemError,
+                "x2: no room for the generator frames of a trace exit",
+            );
+            return None;
+        }
+        caller = frame;
+        caller_code = object.func().code();
+    }
+    Some((caller, caller_code))
 }
 
 /// Writes one store a trace delayed to its exits (jit-ir.md §5.10) into its live object, then
@@ -668,6 +794,11 @@ pub unsafe extern "C" fn x2_jit_exit(
     }
 }
 
+/// The flag a side trace's head sets in the exit number it passes `x2_jit_unsink_handler`
+/// when its value-stack room or frame check failed (`asm::Input::room_check`): the handler
+/// takes that parent exit at once ([`x2_jit_unsink`]).
+pub const HEAD_ROOM: u32 = 1 << 31;
+
 /// The Rust half of `x2_jit_unsink_handler` (docs/contracts/jit.md §10.4): a side trace's
 /// head materialises the sunk objects of its parent exit `exitno` of trace `trace` from the
 /// parent's registers in `state` (jit-ir.md §5.6 steps 1-3) and boxes its wide ints (an
@@ -688,6 +819,11 @@ pub unsafe extern "C" fn x2_jit_unsink(
     trace: u32,
     exitno: u32,
 ) -> u64 {
+    if exitno & HEAD_ROOM != 0 {
+        // The head's room check failed: the parent exit, before anything was written.
+        // SAFETY: caller contract.
+        return unsafe { x2_jit_exit(th, state, trace, exitno & !HEAD_ROOM) };
+    }
     // SAFETY: caller contract; the engine lives as long as the thread.
     let engine = unsafe { vm::jit_api::engine(th) }
         .and_then(|engine| engine.as_any().downcast_ref::<crate::Engine>());

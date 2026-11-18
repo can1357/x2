@@ -42,6 +42,8 @@
 //! Two instructions match with the same opcode, operands and base type (an earlier guarded
 //! instance covers an unguarded one and vice versa).
 
+use std::sync::LazyLock;
+
 use abi::Value;
 
 use super::{Folded, MemOpt, OptFlags, StoreAction};
@@ -141,6 +143,16 @@ macro_rules! fold_rules {
         ];
     };
 }
+
+/// [`RULES`] grouped by opcode, each group in table order: an instruction's rules are found
+/// without scanning every other opcode's.
+static RULES_BY_OP: LazyLock<Vec<Vec<&'static Rule>>> = LazyLock::new(|| {
+    let mut by_op: Vec<Vec<&'static Rule>> = vec![Vec::new(); IrOp::COUNT];
+    for rule in RULES {
+        by_op[rule.op as usize].push(rule);
+    }
+    by_op
+});
 
 fold_rules! {
     // ── constant folding ────────────────────────────────────────────────────────────
@@ -367,13 +379,16 @@ impl Fold<'_> {
 
     /// Runs the rules once, from the most to the least specific key.
     fn run_rules(&mut self) -> Fx {
-        let op = self.op();
+        let rules = &RULES_BY_OP[self.op() as usize];
+        if rules.is_empty() {
+            return Fx::Next;
+        }
         let (left, right) = self.key();
         for (any_left, any_right) in [(false, false), (true, false), (false, true), (true, true)] {
             let want_left = if any_left { Pat::Any } else { left };
             let want_right = if any_right { Pat::Any } else { right };
-            for rule in RULES {
-                if rule.op == op && rule.left == want_left && rule.right == want_right {
+            for rule in rules {
+                if rule.left == want_left && rule.right == want_right {
                     let fx = (rule.f)(self);
                     if fx != Fx::Next || self.error.is_some() {
                         return fx;

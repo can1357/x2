@@ -146,6 +146,13 @@ pub struct ExitSnapshot {
 }
 
 impl ExitSnapshot {
+    /// Whether the exit resumes inside running generator frames (ADR 0117): the generators are
+    /// pushed as the frames their consumers' resumes push, and `frames` are the function
+    /// frames above the innermost one.
+    pub fn running(&self) -> bool {
+        self.generators.first().is_some_and(|generator| generator.running)
+    }
+
     /// Whether a side trace's head of this exit calls `x2_jit_unsink_handler` first: it
     /// materialises the sunk objects and boxes the wide ints (which may allocate big ints)
     /// into their slots, and the head stores neither (docs/contracts/jit.md §10.4).
@@ -205,6 +212,15 @@ pub struct GenRecord {
     pub image_top: u32,
     /// The image slots to write, with `slot` = the image slot index.
     pub slots: Vec<RestoreEntry>,
+    /// The consuming instruction's A: where the generator's `GEN` frame delivers (a running
+    /// exit's push, ADR 0117).
+    pub ret_dst: u16,
+    /// The `FrameInfo` flags of the `GEN` frame the consumer's resume pushes (`SEND`: 0,
+    /// `ITER_NEXT`: `INFO_ITER_RESUMER`, with `INFO_ITER_WIDE` after a `WIDE` prefix).
+    pub flags: u16,
+    /// The exit pushes the generator as a running frame instead of suspending it (every record
+    /// of a [`ExitSnapshot::running`] snapshot; `suspend` is then unused).
+    pub running: bool,
 }
 
 /// An allocation the trace sank, materialised by an exit (jit-ir.md §5.6).
@@ -329,6 +345,15 @@ pub struct Trace {
     /// The most inlined frames of any snapshot or recording point: what an entry checks
     /// against the recursion limit.
     pub max_frames: Cell<u32>,
+    /// The value-stack room and frames every way into this trace guarantees when it starts
+    /// (docs/contracts/jit.md §14 "Room"): a root's room when it was installed (activations
+    /// entered then, and every link into it, checked at least that), for a side trace its
+    /// parent's floor and its own need. A side trace that needs more than its parent's floor
+    /// checks it in its head. Set by `jit::compile` at installation.
+    pub floor: Cell<(u32, u32)>,
+    /// Whether a link jumps straight to this root's entry (`link_in`): its later widening no
+    /// longer covers what those links checked.
+    pub linked_in: Cell<bool>,
     /// Entries so far.
     pub entries: Cell<u64>,
     /// The parent exit of a side trace (`None` for a root trace).
@@ -340,7 +365,7 @@ pub struct Trace {
     /// Entries counted by the engine's short-run rule (since the trace tree last grew).
     pub runs: Cell<u64>,
     /// Of those, the total modelled run time and the interpreter's estimated time for the
-    /// same work, in nanoseconds (`Engine::note_run`).
+    /// same work, in picoseconds (`Engine::note_run`).
     pub window: Cell<(u64, u64)>,
     /// Measured entries since installation, and their total modelled run time in nanoseconds
     /// (the average run length a root recording asks for to unroll a short inner loop).
@@ -424,10 +449,18 @@ impl Trace {
             })
             .max()
             .unwrap_or(0);
+        // A running exit pushes its generators as frames too (ADR 0117).
         let max_frames = placed
             .snapshots
             .iter()
-            .map(|snapshot| snapshot.frames.len() as u32)
+            .map(|snapshot| {
+                let generators = if snapshot.running() {
+                    snapshot.generators.len()
+                } else {
+                    0
+                };
+                (snapshot.frames.len() + generators) as u32
+            })
             .max()
             .unwrap_or(0);
         Self {
@@ -446,6 +479,8 @@ impl Trace {
             roots: placed.roots.into_boxed_slice(),
             max_top: Cell::new(max_top),
             max_frames: Cell::new(max_frames),
+            floor: Cell::new((0, 0)),
+            linked_in: Cell::new(false),
             entries: Cell::new(0),
             parent: None,
             runs: Cell::new(0),
@@ -472,6 +507,26 @@ impl Trace {
         self.max_top.set(self.max_top.get().max(top));
         self.max_frames.set(self.max_frames.get().max(frames));
         self.sync_slot();
+    }
+
+    /// The room and frames a link that jumps straight to this root's entry must check or
+    /// guarantee: its room now (at least its floor; a side trace that needs more than its
+    /// parent's floor checks it in its own head).
+    pub fn link_in(&self) -> (u32, u32) {
+        self.linked_in.set(true);
+        (self.room(), self.max_frames.get())
+    }
+
+    /// Whether this root guarantees `need` (room, frames) at its start: widened for its later
+    /// entries while no link into it relies on its room, else within its floor.
+    pub fn covers(&self, need: (u32, u32)) -> bool {
+        if self.linked_in.get() {
+            let (top, frames) = self.floor.get();
+            need.0 <= top && need.1 <= frames
+        } else {
+            self.widen_extent(need.0, need.1);
+            true
+        }
     }
 
     /// The value-stack slots from BASE an entry must have room for: the deepest snapshot or

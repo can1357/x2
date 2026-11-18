@@ -36,7 +36,7 @@ use super::access::{
     aref, guard_type_is, guard_type_version, heap_ref, ki64, kval, runtime, value_ref,
 };
 use super::consume::ConsumerKind;
-use super::{Abort, AboveResult, Insn, RecResult, Recorder, access, generic, iter};
+use super::{Abort, AboveResult, FreshKind, Insn, RecResult, Recorder, access, generic, iter};
 use crate::helpers::{self, ir_ok};
 use crate::ir::ops::{FPM_FLOOR, FPM_SQRT, FPM_TRUNC, conv_mode};
 use crate::ir::{Field, IrOp, IrRef, IrType};
@@ -1251,6 +1251,24 @@ fn container_constructor(rec: &Recorder, insn: &Insn, callee: Value) -> Option<R
     (shape && containers).then_some(args)
 }
 
+/// True when the `CALL` `insn` is a [`container_constructor`] call that makes a fresh
+/// iterator (`enumerate`, `zip` or `reversed` of exact lists, tuples, strs or dicts): running
+/// it again makes another one over the same sources, none of them advanced.
+pub(super) fn fresh_iterator_call(rec: &Recorder, insn: &Insn) -> bool {
+    let Some(callee_slot) = insn.b.checked_sub(2) else {
+        return false;
+    };
+    let callee = rec.value(callee_slot);
+    let iterator = Gc::<Type>::downcast(callee)
+        .and_then(|class| Gc::<Str>::exact(class.name.get()))
+        .is_some_and(|name| {
+            ["enumerate", "zip", "reversed"]
+                .iter()
+                .any(|&known| text_is(name, known))
+        });
+    insn.op == Op::CALL && iterator && container_constructor(rec, insn, callee).is_some()
+}
+
 /// A [`container_constructor`] call: the callee's identity and each argument's kind guarded
 /// (the kind tag of a typed read fixes an exact builtin container, whose iteration runs no
 /// Python), then the `new_builtin` helper (`ERRCHK`), its result to A.
@@ -1515,13 +1533,20 @@ fn call_leaf(
     };
     let callee_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, callee_ref, rec.value(callee_slot))?;
+    let first = args.start;
     let result = emit_leaf(rec, leaf, args, &values[..count.min(3)])?;
     rec.set(insn.a, result);
+    if leaf == Leaf::Range {
+        // A `GET_ITER` of it right after makes the iterator without the range
+        // (`iter::get_iter`).
+        let count = u8::try_from(count).map_err(|_| Abort("too many arguments"))?;
+        rec.set_fresh(result, insn.a, FreshKind::Range { first, count });
+    }
     Ok(())
 }
 
 /// Whether `text` is exactly the ASCII string `expected`.
-fn text_is(text: Gc<Str>, expected: &str) -> bool {
+pub(super) fn text_is(text: Gc<Str>, expected: &str) -> bool {
     string::len(text) == expected.len()
         && string::code_points(text)
             .zip(expected.bytes())
@@ -1838,7 +1863,13 @@ fn emit_leaf(
             } else {
                 rec.get(first)?
             };
-            iter::new_iter(rec, x)
+            // An exact list or tuple gets a fresh sequence iterator (`NEWITER`), which the
+            // sink pass removes when the loop over it stays in the trace.
+            match rec.ir().ty(x).base() {
+                IrType::LIST => iter::new_seq_iter(rec, x, false),
+                IrType::TUPLE => iter::new_seq_iter(rec, x, true),
+                _ => iter::new_iter(rec, x),
+            }
         }
         Leaf::Ord => {
             let x = rec.get(first)?;

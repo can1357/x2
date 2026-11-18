@@ -16,7 +16,7 @@
 //! it. An exit writes those entries into memory (with the write barrier) before the
 //! interpreter resumes, so memory is exactly as if the stores had run.
 
-use super::mem::{Alias, Loc, alias, load_loc, store_loc};
+use super::mem::{Alias, Loc, alias_at, load_loc, store_loc};
 use crate::ir::sunk::{exit_allocates, is_alloc};
 use crate::ir::{IrBuf, IrOp, IrRef, RID_NONE, RID_SINK, SnapEntry, StoreTarget};
 
@@ -56,12 +56,13 @@ fn observes(buf: &IrBuf, r: IrRef, loc: Loc, own: (IrRef, IrRef)) -> bool {
         // it traces, an instance's `hdr.aux` its bound slots): no store may be pending there.
         op if is_alloc(op) => true,
         IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => {
-            load_loc(buf, ins).is_none_or(|other| alias(buf, loc, other) != Alias::No)
+            load_loc(buf, ins).is_none_or(|other| alias_at(buf, loc, other, Some(r)) != Alias::No)
         }
         IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => {
             r != own.0
                 && r != own.1
-                && store_loc(buf, ins).is_none_or(|other| alias(buf, loc, other) != Alias::No)
+                && store_loc(buf, ins)
+                    .is_none_or(|other| alias_at(buf, loc, other, Some(r)) != Alias::No)
         }
         _ => false,
     }

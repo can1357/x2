@@ -225,6 +225,11 @@ pub struct Input<'a> {
     /// The runtime's allocation fast path (jit-ir.md §3.6); `None`: allocations always call
     /// their helper.
     pub alloc: Option<AllocFast>,
+    /// For a side trace with a head (`parent`): the value-stack room (slots from BASE) and
+    /// inlined frames to check first, when it needs more than every way into its parent
+    /// guarantees (jit.md §14 "Room"); a failure takes the parent exit through the unsink
+    /// handler (`exit::HEAD_ROOM`).
+    pub room_check: Option<(u32, u32)>,
 }
 
 /// What the inline allocation fast path of `NEWTUPLE`, `NEWLIST` and `NEWOBJ` needs from the
@@ -247,6 +252,10 @@ pub struct UpRecLink {
     pub extent: u32,
     /// The most frames the trace pushes, inlined frames included.
     pub frames: u32,
+    /// Whether the link checks that room and the recursion depth itself; `false` when the
+    /// trace's head already checked at least as much from the same BASE
+    /// ([`Input::room_check`]).
+    pub check: bool,
     /// The entry of the callee's trace, or `None` for the trace's own start.
     pub target: Option<u64>,
 }

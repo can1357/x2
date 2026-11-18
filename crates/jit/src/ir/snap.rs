@@ -10,6 +10,14 @@ pub const SNAP_SYNC: u8 = 0x01;
 /// replace a warm-up trace once; restoring the snapshot is unchanged.
 pub const SNAP_DICT_GET_MISS: u8 = 0x02;
 
+/// The exit resumes inside running generator frames (ADR 0117, jit-ir.md §5.8): the generator
+/// markers, which come first, are followed by the function frame markers of the frames
+/// inlined above the innermost generator body, whose value entries are value-stack slots. The
+/// exit pushes each generator's `GEN` frame as its consumer's resume would (the marker's `aux`
+/// is the consumer's A, its data word's flags the frame's `FrameInfo` flags), then the
+/// function frames above them.
+pub const SNAP_GEN_RUNNING: u8 = 0x04;
+
 /// The state an exit through one snapshot restores (jit-ir.md §5.1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(C)]
@@ -79,6 +87,13 @@ impl SnapEntry {
         Self::new(0, g, Self::FRAME | Self::GEN)
     }
 
+    /// [`Self::generator`] with the consuming instruction's A, `ret_dst`, in the `aux` field
+    /// (the register its resume's `GEN` frame delivers to; used by [`SNAP_GEN_RUNNING`]
+    /// snapshots).
+    pub const fn consumed_generator(g: IrRef, ret_dst: u16) -> Self {
+        Self(Self::generator(g).0 | ((ret_dst as u64) << 48))
+    }
+
     /// The IR ref of the value (the function for a frame marker).
     pub const fn value(self) -> IrRef {
         IrRef(self.0 as u16)
@@ -94,7 +109,8 @@ impl SnapEntry {
         ((self.0 >> 24) as u32) & Self::SLOT_MAX
     }
 
-    /// The `aux` field: `ret_dst` of a frame marker, else 0.
+    /// The `aux` field: `ret_dst` of a frame marker (of a generator marker, its consumer's A:
+    /// [`Self::consumed_generator`]), the object of a deferred store, else 0.
     pub const fn aux(self) -> u16 {
         (self.0 >> 48) as u16
     }

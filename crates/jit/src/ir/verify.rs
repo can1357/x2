@@ -178,20 +178,23 @@ const fn is_gc_point(op: IrOp) -> bool {
 }
 
 /// The lowest base slot of a function frame marker of snapshot `entries`, and its value entries
-/// that restore slots (those before any generator marker).
+/// that restore slots (not a generator marker's image entries; a running snapshot's function
+/// frames after its generator markers restore slots again, ADR 0117).
 fn frame_slots(entries: &[SnapEntry]) -> (Option<u32>, Vec<SnapEntry>) {
     let mut base: Option<u32> = None;
     let mut values = Vec::new();
+    let mut image = false;
     let mut index = 0;
     while let Some(entry) = entries.get(index) {
         if entry.is_gen() {
-            break;
-        }
-        if entry.is_frame() {
+            image = true;
+            index += 2;
+        } else if entry.is_frame() {
+            image = false;
             base = Some(base.map_or(entry.slot(), |b| b.min(entry.slot())));
             index += 2;
         } else {
-            if !entry.is_store() {
+            if !entry.is_store() && !image {
                 values.push(*entry);
             }
             index += 1;
@@ -1021,7 +1024,12 @@ impl Checker<'_> {
             "snapshot map truncated".to_owned()
         })?;
         let mut frames = 0_u32;
+        let mut generators = 0_u32;
         let mut in_gen = false;
+        // In a running snapshot (ADR 0117): past the first function frame marker after the
+        // generator markers, where entries are value-stack slots again.
+        let mut above = false;
+        let running = snap.flags & crate::ir::snap::SNAP_GEN_RUNNING != 0;
         let mut index = 0;
         let mut stores: Vec<(IrRef, u32)> = Vec::new();
         while let Some(entry) = entries.get(index) {
@@ -1048,14 +1056,21 @@ impl Checker<'_> {
                     "frame marker without data".to_owned()
                 })?;
                 // Function frames come first; generator markers (one per inlined generator
-                // frame, each consumed by the body before it) are innermost.
-                ensure(!in_gen || entry.is_gen(), || {
+                // frame, each consumed by the body before it) are innermost. A running
+                // snapshot has the generator markers first and the function frames inlined
+                // above the innermost generator body after them.
+                ensure(!in_gen || entry.is_gen() || running, || {
                     "a generator marker must be the innermost".to_owned()
                 })?;
                 if entry.is_gen() {
+                    ensure(!running || (frames == 0 && !above), || {
+                        "a running snapshot has its generator markers first".to_owned()
+                    })?;
                     in_gen = true;
+                    generators += 1;
                     self.check_gen_marker(value, snap.ins)?;
                 } else {
+                    above |= in_gen;
                     frames += 1;
                     ensure(
                         self.buf.op(value) == IrOp::KOBJ && self.ty(value.0) == IrType::FUNC,
@@ -1065,10 +1080,19 @@ impl Checker<'_> {
                 index += 2;
                 continue;
             }
-            // Entries after a generator marker are image slots, which `topslot` does not bound.
-            let topslot = (!in_gen).then_some(snap.topslot);
+            // Entries after a generator marker are image slots, which `topslot` does not bound
+            // (up to a running snapshot's first function frame marker).
+            let topslot = (!in_gen || above).then_some(snap.topslot);
             self.check_snap_value(*entry, snap.ins, topslot)?;
             index += 1;
+        }
+        if running {
+            ensure(above, || {
+                "a running snapshot needs generator markers and a function frame above them"
+                    .to_owned()
+            })?;
+            // Its generators are pushed as frames: the depth counts them.
+            frames += generators;
         }
         ensure(frames == u32::from(snap.depth), || {
             format!("depth {} but {frames} frame markers", snap.depth)
@@ -1306,6 +1330,52 @@ mod tests {
         assert_eq!(
             check(&snap("30:0003")),
             "snap 1: slot 30 at or above topslot 3"
+        );
+    }
+
+    #[test]
+    fn running_generator_markers() {
+        let head = format!(
+            "{PROLOGUE}k K006 func KOBJ 0x1000\n\
+snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
+0002 > obj SLOAD #1 #0x1\n\
+0003 > int SLOAD #2 #0x1\n"
+        );
+        let snap = |flags: u8, depth: u8, top: u16, entries: &str| {
+            format!(
+                "{head}snap 1 ins 0004 pc 7 top {top} depth {depth} flags {flags} count 0 \
+mcofs 0 [ {entries} ]\n"
+            )
+        };
+        // Generator markers, then a function frame above the innermost body: its entries are
+        // value-stack slots below `topslot`; the depth counts both kinds.
+        assert_eq!(
+            check(&snap(4, 2, 40, "1:0002 G:0002/9/20/3/0 3:0003 F30:K006/0/9/0/1 31:0003")),
+            "ok"
+        );
+        assert_eq!(
+            check(&snap(4, 3, 40, "G:0002/9/20/3/2 G:0002/12/5 F30:K006/0/9/0/1 31:0003")),
+            "ok"
+        );
+        assert_eq!(
+            check(&snap(0, 1, 40, "G:0002/9/20 F30:K006/0/9/0/1")),
+            "snap 1: a generator marker must be the innermost"
+        );
+        assert_eq!(
+            check(&snap(4, 2, 32, "G:0002/9/20 F30:K006/0/9/0/1 35:0003")),
+            "snap 1: slot 35 at or above topslot 32"
+        );
+        assert_eq!(
+            check(&snap(4, 2, 40, "F30:K006/0/9/0/1 G:0002/9/20")),
+            "snap 1: a running snapshot has its generator markers first"
+        );
+        assert_eq!(
+            check(&snap(4, 1, 40, "G:0002/9/20")),
+            "snap 1: a running snapshot needs generator markers and a function frame above them"
+        );
+        assert_eq!(
+            check(&snap(4, 1, 40, "G:0002/9/20 F30:K006/0/9/0/1")),
+            "snap 1: depth 1 but 2 frame markers"
         );
     }
 

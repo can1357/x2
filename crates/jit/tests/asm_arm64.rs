@@ -288,6 +288,7 @@ impl Fixture {
                         uprec,
                         downrec: None,
                         alloc: fast_alloc,
+                        room_check: None,
                     };
                     let (assembled, stubs) =
                         arm64::assemble_into(&mut ir, reservation.buffer(), origin, id, input)
@@ -893,6 +894,7 @@ fn the_assembled_ir_records_registers_and_spill_slots() {
         uprec: None,
         downrec: None,
         alloc: None,
+        room_check: None,
     };
     let origin = buffer.as_ptr() as u64;
     let (assembled, stubs) =
@@ -1039,6 +1041,7 @@ fn up_recursion_links_enter_the_trace_again_one_frame_up() {
         let link = UpRecLink {
             extent: 14,
             frames: 1,
+            check: true,
             target: None,
         };
         let (id, _) = fixture.install_with("r", &r_trace(function), &[], Some(link));

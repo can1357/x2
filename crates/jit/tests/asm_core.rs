@@ -493,6 +493,7 @@ fn check_with(
         uprec,
         downrec: None,
         alloc: None,
+        room_check: None,
     };
     let (result, mock) = assemble(&mut assembled_ir, Mock::default(), input)
         .unwrap_or_else(|error| panic!("assembly failed: {error}"));
@@ -711,6 +712,7 @@ fn uprec_ends_write_the_callee_frame_and_branch() {
     let link = UpRecLink {
         extent: 14,
         frames: 1,
+        check: true,
         target: None,
     };
     let (_, code) = check_with(&text, &[int(20)], None, Some(link));
@@ -858,6 +860,7 @@ fn errors_are_reported_not_panicked() {
         uprec: None,
         downrec: None,
         alloc: None,
+        room_check: None,
     };
     let error = assemble(&mut ir, Mock::default(), input)
         .map(|_| ())

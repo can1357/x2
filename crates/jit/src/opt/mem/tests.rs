@@ -194,6 +194,38 @@ fn boxed_and_typed_views_convert() {
 }
 
 #[test]
+fn stored_boxes_forward_the_boxed_value() {
+    // A typed load of a stored box is the boxed value, and a boxed load of a stored unbox the
+    // `Value` it came from (FOLD's `unbox_box`/`box_unbox`); a box carrying the `PHI` flag (in
+    // the loop body the previous iteration's value) is unboxed instead.
+    let mut t = T::new();
+    let a = t.kobj(IrType::OBJ, 0x1000);
+    let x = t.emit(
+        IrOp::SLOAD,
+        IrType::FLT.guarded(),
+        IrRef(1),
+        SLOAD_TYPECHECK,
+    );
+    let boxed = t.emit(IrOp::BOX, IrType::VAL, x, 0);
+    t.fstore(a, Field::CellContents, boxed);
+    assert_eq!(
+        t.fload(a, Field::CellContents, IrType::FLT.guarded()),
+        Some(x)
+    );
+    let y = t.emit(IrOp::SLOAD, IrType::VAL, IrRef(2), 0);
+    let unboxed = t.emit(IrOp::UNBOX, IrType::FLT.guarded(), y, 0);
+    t.fstore(a, Field::CellContents, unboxed);
+    assert_eq!(t.fload(a, Field::CellContents, IrType::VAL), Some(y));
+    let carried = t.emit(IrOp::BOX, IrType::VAL.with(IrType::PHI), x, 0);
+    t.fstore(a, Field::CellContents, carried);
+    let typed = t
+        .fload(a, Field::CellContents, IrType::FLT.guarded())
+        .expect("forwarded");
+    assert_eq!(t.buf.op(typed), IrOp::UNBOX);
+    assert_eq!(t.buf.ins(typed).ref1(), carried);
+}
+
+#[test]
 fn calls_kill_by_their_effects() {
     let mut t = T::new();
     let a = t.kobj(IrType::OBJ, 0x1000);
@@ -290,6 +322,25 @@ fn barriers_after_immediate_stores_are_not_needed() {
 }
 
 #[test]
+fn identity_guards_spare_barriers_of_other_objects() {
+    // Two inlined generators the recorder guarded distinct: a heap store into one needs no
+    // barrier on the other from the guard on.
+    let mut t = T::new();
+    let (g1, g2) = (t.slot_obj(0), t.slot_obj(1));
+    let heap = t.emit(
+        IrOp::SLOAD,
+        IrType::TUPLE.guarded(),
+        IrRef(2),
+        SLOAD_TYPECHECK,
+    );
+    t.fstore(g1, Field::CellContents, heap);
+    assert!(barrier_needed(&t.buf, g2));
+    t.emit(IrOp::NE, IrType::NIL.guarded(), g1, g2.0);
+    assert!(!barrier_needed(&t.buf, g2));
+    assert!(barrier_needed(&t.buf, g1));
+}
+
+#[test]
 fn dict_entries_are_their_own_alias_class() {
     // The inline probe's shape: key at `2b + 0`, value at `2b + 1` of `dict.entries`.
     let mut t = T::new();
@@ -355,6 +406,164 @@ fn generator_image_slots_are_their_own_alias_class() {
     // A call may resume the generator: its image is mutable memory.
     t.call(IrOp::CALLS, IrType::NIL, five, 0);
     assert_eq!(t.load(IrOp::ALOAD, IrType::INT, slot, 0), None);
+}
+
+#[test]
+fn identity_guards_separate_objects_after_them() {
+    // Two inlined generators the recorder guarded distinct (`NE g1 g2`): a store into one
+    // leaves the other's field and image slots alone from the guard on.
+    let mut t = T::new();
+    let (g1, g2) = (t.slot_obj(0), t.slot_obj(1));
+    let (five, six) = (t.kint(5), t.kint(6));
+    let field = Loc::Field {
+        obj: g1,
+        field: Field::GenPc,
+    };
+    let other = Loc::Field {
+        obj: g2,
+        field: Field::GenPc,
+    };
+    t.fstore(g1, Field::CellContents, five);
+    t.fstore(g2, Field::CellContents, six);
+    assert_eq!(t.fload(g1, Field::CellContents, IrType::INT), None);
+    let guard = t.emit(IrOp::NE, IrType::NIL.guarded(), g2, g1.0);
+    assert_eq!(alias_at(&t.buf, field, other, Some(guard)), Alias::May);
+    assert_eq!(
+        alias_at(&t.buf, field, other, Some(t.buf.nins())),
+        Alias::No
+    );
+    assert_eq!(alias(&t.buf, field, other), Alias::May);
+    t.fstore(g1, Field::CellContents, five);
+    t.fstore(g2, Field::CellContents, six);
+    assert_eq!(t.fload(g1, Field::CellContents, IrType::INT), Some(five));
+    let k0 = t.ki64(0);
+    let image1 = t.emit(IrOp::FREF, IrType::PTR, g1, Field::GenImage as u16);
+    let image2 = t.emit(IrOp::FREF, IrType::PTR, g2, Field::GenImage as u16);
+    let slot1 = t.emit(IrOp::AREF, IrType::PTR, image1, k0.0);
+    let slot2 = t.emit(IrOp::AREF, IrType::PTR, image2, k0.0);
+    t.store(IrOp::ASTORE, slot1, five);
+    t.store(IrOp::ASTORE, slot2, six);
+    assert_eq!(t.load(IrOp::ALOAD, IrType::INT, slot1, 0), Some(five));
+}
+
+#[test]
+fn objects_of_differently_guarded_classes_are_distinct() {
+    let mut t = T::new();
+    let guard_version = |t: &mut T, obj: IrRef, version: u32| {
+        let ty = t.emit(IrOp::FLOAD, IrType::PTR, obj, Field::HdrType as u16);
+        let tag = t.emit(IrOp::FLOAD, IrType::U32, ty, Field::TypeVersion as u16);
+        let k = t.buf.k32(IrType::U32, version).expect("room");
+        t.emit(IrOp::EQ, IrType::NIL.guarded(), tag, k.0);
+    };
+    let field = |obj: IrRef| Loc::Field {
+        obj,
+        field: Field::CellContents,
+    };
+    let (a, b) = (t.slot_obj(0), t.slot_obj(1));
+    guard_version(&mut t, a, 7);
+    guard_version(&mut t, b, 8);
+    let now = t.buf.nins();
+    assert_eq!(alias_at(&t.buf, field(a), field(b), Some(now)), Alias::No);
+    assert_eq!(alias(&t.buf, field(a), field(b)), Alias::May);
+    // Equal versions prove nothing (two classes may share a version tag, and one object
+    // certainly does).
+    let c = t.slot_obj(2);
+    guard_version(&mut t, c, 7);
+    let now = t.buf.nins();
+    assert_eq!(alias_at(&t.buf, field(a), field(c), Some(now)), Alias::May);
+    // A call between the class loads may have assigned `__class__` or changed a class.
+    let d = t.slot_obj(3);
+    let five = t.kint(5);
+    t.call(IrOp::CALLS, IrType::NIL, five, 0);
+    guard_version(&mut t, d, 9);
+    let now = t.buf.nins();
+    assert_eq!(alias_at(&t.buf, field(a), field(d), Some(now)), Alias::May);
+    // Classes guarded as themselves.
+    let (e, f) = (t.slot_obj(4), t.slot_obj(5));
+    for (obj, class) in [(e, 0x4000), (f, 0x4100)] {
+        let ty = t.emit(IrOp::FLOAD, IrType::PTR, obj, Field::HdrType as u16);
+        let k = t.buf.kptr(class).expect("room");
+        t.emit(IrOp::EQ, IrType::NIL.guarded(), ty, k.0);
+    }
+    let now = t.buf.nins();
+    assert_eq!(alias_at(&t.buf, field(e), field(f), Some(now)), Alias::No);
+    // A guard after the access proves nothing there.
+    assert_eq!(alias_at(&t.buf, field(a), field(b), Some(a)), Alias::May);
+}
+
+#[test]
+fn frame_slots_never_alias_heap_memory() {
+    // The frame's function word (`XLOAD [BASE - 16]`, as `LOAD_GLOBAL` reads it) survives
+    // stores into heap objects, but not a raw store of unknown address or to the same slot.
+    let mut t = T::new();
+    let minus16 = t.ki64(-16);
+    let at = t.emit(IrOp::ADD, IrType::PTR, IrRef::BASE, minus16.0);
+    let word = crate::ir::ops::XLOAD_VALUE | 3;
+    let function = t.emit(IrOp::XLOAD, IrType::FUNC, at, word);
+    let list = t.slot_obj(1);
+    let items = t.emit(IrOp::FLOAD, IrType::PTR, list, Field::ListItems as u16);
+    let k0 = t.ki64(0);
+    let item = t.emit(IrOp::AREF, IrType::PTR, items, k0.0);
+    let five = t.kint(5);
+    t.store(IrOp::ASTORE, item, five);
+    t.fstore(list, Field::CellContents, five);
+    let inline = t.emit(IrOp::IREF, IrType::PTR, list, 0);
+    t.store(IrOp::ISTORE, inline, five);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::FUNC, at, word), Some(function));
+    // An item of an array whose owner is unknown may be on the stack.
+    let raw = t.slot_obj(2);
+    let unknown = t.emit(IrOp::AREF, IrType::PTR, raw, k0.0);
+    t.store(IrOp::ASTORE, unknown, five);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::FUNC, at, word), None);
+    // So may raw memory at another address.
+    let again = t.emit(IrOp::XLOAD, IrType::FUNC, at, word);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::FUNC, at, word), Some(again));
+    let elsewhere = t.buf.kptr(0x9000).expect("room");
+    t.store(IrOp::XSTORE, elsewhere, five);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::FUNC, at, word), None);
+}
+
+#[test]
+fn sink_state_is_its_own_region() {
+    // A summing sink's state (`FEED_FLOAT_SUM`, a native-stack local) survives heap stores and
+    // frame-slot stores; its two words are one base plus different offsets.
+    let mut t = T::new();
+    let g = t.slot_obj(0);
+    let sum = t.call(
+        IrOp::CALLN,
+        IrType::PTR,
+        g,
+        crate::helpers::FEED_FLOAT_SUM.0,
+    );
+    let eight = t.ki64(8);
+    let low = t.emit(IrOp::ADD, IrType::PTR, sum, eight.0);
+    // The same base and offset through another `ADD` (made before the store, as forwarding
+    // scans only from a load's address on) is the same word.
+    let low_again = t.emit(IrOp::ADD, IrType::PTR, sum, eight.0);
+    let word = crate::ir::ops::XLOAD_VALUE | 3;
+    let total = t.emit(IrOp::XLOAD, IrType::FLT.guarded(), sum, word);
+    t.store(IrOp::XSTORE, low, total);
+    let list = t.slot_obj(1);
+    let five = t.kint(5);
+    t.fstore(list, Field::CellContents, five);
+    let minus8 = t.ki64(-8);
+    let frame_word = t.emit(IrOp::ADD, IrType::PTR, IrRef::BASE, minus8.0);
+    t.store(IrOp::XSTORE, frame_word, five);
+    assert_eq!(
+        t.load(IrOp::XLOAD, IrType::FLT.guarded(), sum, word),
+        Some(total)
+    );
+    assert!(
+        t.load(IrOp::XLOAD, IrType::FLT.guarded(), low_again, word)
+            .is_some()
+    );
+    // A raw address of unknown region may be anywhere.
+    let items = t.emit(IrOp::FLOAD, IrType::PTR, list, Field::ListItems as u16);
+    t.store(IrOp::XSTORE, items, five);
+    assert_eq!(
+        t.load(IrOp::XLOAD, IrType::FLT.guarded(), sum, word),
+        None
+    );
 }
 
 #[test]
@@ -549,11 +758,36 @@ fn register_mode_disables_the_optimiser() {
 
 // ── differential test ──────────────────────────────────────────────────────────────────
 
-/// Memory as aligned words, recorded allocations, the test helpers' semantics.
+/// Memory as aligned words, recorded allocations, the test helpers' semantics, and the write
+/// barrier rule: a heap reference stored into one of [`OBJECTS`] needs a later barrier on that
+/// object before the next collection point (an allocation or a call other than the pure
+/// helper); barriers follow their stores.
 #[derive(Default, Clone, PartialEq, Eq, Debug)]
 struct FakeEnv {
     words: HashMap<u64, u64>,
     next: u64,
+    /// Objects a heap reference was stored into since their last barrier.
+    stored: Vec<u64>,
+    /// Collection points so far.
+    epoch: u32,
+    /// Objects stored into without a barrier before a collection point, with its epoch.
+    misses: Vec<(u32, u64)>,
+}
+
+/// Where the summing sink's state lives in the raw differential test (`FEED_FLOAT_SUM`).
+const SINK: u64 = 0x5000;
+
+impl FakeEnv {
+    /// A collection point: records the objects stored into without a barrier since.
+    fn collect(&mut self) {
+        for owner in self.stored.drain(..) {
+            let miss = (self.epoch, owner);
+            if !self.misses.contains(&miss) {
+                self.misses.push(miss);
+            }
+        }
+        self.epoch += 1;
+    }
 }
 
 impl Env for FakeEnv {
@@ -580,9 +814,14 @@ impl Env for FakeEnv {
         let word = self.words.get(&key).copied().unwrap_or(0);
         self.words
             .insert(key, (word & !mask) | ((bits << shift) & mask));
+        let objects = OBJECTS[0]..OBJECTS[2] + 0x100;
+        if size == 64 && objects.contains(&addr) && Value::from_bits(bits).is_heap() {
+            self.stored.push(addr & !0xff);
+        }
     }
 
     fn alloc(&mut self, _op: IrOp, _type_addr: u64, count: u16) -> u64 {
+        self.collect();
         self.next += 0x100 + 8 * u64::from(count);
         0x10_0000 + self.next
     }
@@ -590,17 +829,28 @@ impl Env for FakeEnv {
     fn call(&mut self, id: CallId, args: &[u64]) -> u64 {
         match id.0 {
             0 => {
+                self.collect();
                 self.store(args[0], Width::W64, args[1]);
+                // The helper's own barrier covers its store.
+                self.stored.clear();
                 0
             }
             1 => args[0].wrapping_add(1),
-            _ => Value::int(42).expect("immediate").to_bits(),
+            id if id == crate::helpers::FEED_FLOAT_SUM.0 || id == crate::helpers::FEED_INT_SUM.0 => {
+                SINK
+            }
+            _ => {
+                self.collect();
+                Value::int(42).expect("immediate").to_bits()
+            }
         }
     }
 
     fn step(&mut self, _pc: u32) {}
 
-    fn barrier(&mut self, _owner: u64) {}
+    fn barrier(&mut self, owner: u64) {
+        self.stored.retain(|stored| *stored != owner);
+    }
 }
 
 /// A deterministic xorshift generator.
@@ -665,7 +915,49 @@ enum Step {
         value: usize,
         k: i64,
     },
+    /// A guard that two objects are different (`NE a b`), as the recorder guards inlined
+    /// generators.
+    Distinct {
+        a: usize,
+        b: usize,
+    },
+    /// A store of an object (a heap reference) into a field.
+    StoreObj {
+        obj: usize,
+        field: usize,
+        other: usize,
+    },
+    /// A write barrier, appended only when `barrier_needed` says so in the optimised build.
+    Barrier {
+        obj: usize,
+    },
+    /// A typed (guarded) load of a `Value` field: `int` or `obj`.
+    LoadTyped {
+        obj: usize,
+        field: usize,
+        kind: usize,
+    },
+    /// A store of an explicit `BOX` of a typed value (a typed load reads it back unboxed).
+    StoreBoxed {
+        obj: usize,
+        field: usize,
+        value: usize,
+    },
+    /// A guard on an object's class version (`EQ (FLOAD (FLOAD obj hdr.type) type.version)
+    /// K32`), as the recorder's attribute paths emit.
+    GuardClass {
+        obj: usize,
+        version: u32,
+    },
+    /// A storing helper changing an object's class (`__class__` assignment).
+    Retype {
+        obj: usize,
+        ty: usize,
+    },
 }
+
+/// Two classes; their versions are drawn per run (equal or not) in [`memory`].
+const TYPES: [u64; 2] = [0x4000, 0x4100];
 
 fn program(rng: &mut Rng, len: usize) -> Vec<Step> {
     (0..len)
@@ -674,7 +966,8 @@ fn program(rng: &mut Rng, len: usize) -> Vec<Step> {
             let field = rng.below(2) as usize;
             let value = rng.below(1000) as usize;
             let index = rng.below(6) as usize;
-            match rng.below(10) {
+            let other = rng.below(6) as usize;
+            match rng.below(17) {
                 0 | 1 => Step::LoadField { obj, field },
                 2 | 3 => Step::StoreField { obj, field, value },
                 4 => Step::LoadIndex { obj },
@@ -694,10 +987,24 @@ fn program(rng: &mut Rng, len: usize) -> Vec<Step> {
                         Step::Alloc { value }
                     }
                 }
-                _ => Step::Guard {
+                9 => Step::Guard {
                     value,
                     k: rng.below(4) as i64,
                 },
+                10 => Step::Distinct { a: obj, b: other },
+                11 => Step::StoreObj { obj, field, other },
+                12 => Step::Barrier { obj },
+                13 => Step::LoadTyped {
+                    obj,
+                    field,
+                    kind: other % 2,
+                },
+                14 => Step::StoreBoxed { obj, field, value },
+                15 => Step::GuardClass {
+                    obj,
+                    version: 7 + (other % 2) as u32,
+                },
+                _ => Step::Retype { obj, ty: other % 2 },
             }
         })
         .collect()
@@ -744,6 +1051,9 @@ fn build(steps: &[Step], optimise: bool) -> IrBuf {
     let mut vals: Vec<IrRef> = (0..3).map(|k| buf.kint(k).expect("room")).collect();
     let mut raws: Vec<IrRef> = (0..2).map(|k| buf.ki64(k + 10).expect("room")).collect();
     let mut pc = 1;
+    // Every allocation stays (the last snapshot restores it): DCE removing an unused one would
+    // remove a collection point the barrier check counts.
+    let mut allocs: Vec<IrRef> = Vec::new();
     let load = |buf: &mut IrBuf, op: IrOp, t: IrType, op1: IrRef, op2: u16| -> IrRef {
         if optimise
             && let Some(r) = forward_load(buf, &CALLS, IrIns::new(op, t, op1.0, op2)).expect("room")
@@ -847,6 +1157,7 @@ fn build(steps: &[Step], optimise: bool) -> IrBuf {
                     .emit(IrOp::CALLA, IrType::VAL, raws[value % raws.len()].0, 2)
                     .expect("room");
                 vals.push(r);
+                allocs.push(r);
             }
             Step::Guard { value, k } => {
                 let entries = snapshot_entries(&vals);
@@ -864,9 +1175,112 @@ fn build(steps: &[Step], optimise: bool) -> IrBuf {
                 buf.emit(IrOp::NE, IrType::NIL.guarded(), boxed.0, kv.0)
                     .expect("room");
             }
+            Step::Distinct { a, b } => {
+                let entries = snapshot_entries(&vals);
+                buf.snapshot(pc, 64, 0, 0, &entries).expect("room");
+                pc += 1;
+                buf.emit(IrOp::NE, IrType::NIL.guarded(), objs[a].0, objs[b].0)
+                    .expect("room");
+            }
+            Step::StoreObj { obj, field, other } => {
+                let boxed = buf
+                    .emit(IrOp::BOX, IrType::VAL, objs[other].0, 0)
+                    .expect("room");
+                let fref = buf
+                    .emit(
+                        IrOp::FREF,
+                        IrType::PTR,
+                        objs[obj].0,
+                        VAL_FIELDS[field] as u16,
+                    )
+                    .expect("room");
+                store(&mut buf, IrOp::FSTORE, fref, boxed);
+                vals.push(boxed);
+            }
+            Step::Barrier { obj } => {
+                if !optimise || barrier_needed(&buf, objs[obj]) {
+                    buf.emit(IrOp::OBAR, IrType::NIL, objs[obj].0, 0)
+                        .expect("room");
+                }
+            }
+            Step::LoadTyped { obj, field, kind } => {
+                let entries = snapshot_entries(&vals);
+                buf.snapshot(pc, 64, 0, 0, &entries).expect("room");
+                pc += 1;
+                let t = [IrType::INT, IrType::OBJ][kind];
+                let r = load(
+                    &mut buf,
+                    IrOp::FLOAD,
+                    t.guarded(),
+                    objs[obj],
+                    VAL_FIELDS[field] as u16,
+                );
+                vals.push(r);
+            }
+            Step::StoreBoxed { obj, field, value } => {
+                let v = vals[value % vals.len()];
+                let boxed = if buf.ty(v).base() == IrType::VAL {
+                    v
+                } else {
+                    buf.emit(IrOp::BOX, IrType::VAL, v.0, 0).expect("room")
+                };
+                let fref = buf
+                    .emit(
+                        IrOp::FREF,
+                        IrType::PTR,
+                        objs[obj].0,
+                        VAL_FIELDS[field] as u16,
+                    )
+                    .expect("room");
+                store(&mut buf, IrOp::FSTORE, fref, boxed);
+            }
+            Step::GuardClass { obj, version } => {
+                let entries = snapshot_entries(&vals);
+                buf.snapshot(pc, 64, 0, 0, &entries).expect("room");
+                pc += 1;
+                let ty = load(
+                    &mut buf,
+                    IrOp::FLOAD,
+                    IrType::PTR,
+                    objs[obj],
+                    Field::HdrType as u16,
+                );
+                let tag = load(
+                    &mut buf,
+                    IrOp::FLOAD,
+                    IrType::U32,
+                    ty,
+                    Field::TypeVersion as u16,
+                );
+                let k = buf.k32(IrType::U32, version).expect("room");
+                buf.emit(IrOp::EQ, IrType::NIL.guarded(), tag.0, k.0)
+                    .expect("room");
+            }
+            Step::Retype { obj, ty } => {
+                let ptr = buf.kptr(OBJECTS[obj % 3]).expect("room");
+                let class = buf.kptr(TYPES[ty]).expect("room");
+                let carg = buf
+                    .emit(IrOp::CARG, IrType::NIL, ptr.0, class.0)
+                    .expect("room");
+                buf.emit(IrOp::CALLS, IrType::NIL, carg.0, 0).expect("room");
+                items = load(
+                    &mut buf,
+                    IrOp::FLOAD,
+                    IrType::PTR,
+                    list,
+                    Field::ListItems as u16,
+                );
+            }
         }
     }
-    let entries = snapshot_entries(&vals);
+    let mut entries = snapshot_entries(&vals);
+    entries.extend(
+        allocs
+            .iter()
+            .take(24)
+            .enumerate()
+            .map(|(index, r)| SnapEntry::new(40 + index as u32, *r, 0)),
+    );
     buf.snapshot(pc, 64, 0, 0, &entries).expect("room");
     if optimise {
         crate::opt::dce::dce(&mut buf);
@@ -888,7 +1302,12 @@ fn snapshot_entries(vals: &[IrRef]) -> Vec<SnapEntry> {
 fn memory(rng: &mut Rng) -> FakeEnv {
     let mut env = FakeEnv::default();
     let int = |v: u64| Value::int(v as i64).expect("immediate").to_bits();
+    for (index, ty) in TYPES.into_iter().enumerate() {
+        let version = if index == 0 { 7 } else { 7 + rng.below(2) };
+        env.store(ty + u64::from(Field::TypeVersion.offset()), Width::W32, version);
+    }
     for addr in OBJECTS {
+        env.store(addr, Width::W64, TYPES[rng.below(2) as usize]);
         env.store(addr + 16, Width::W64, int(rng.below(4)));
         env.store(addr + 24, Width::W64, rng.below(4));
         env.store(addr + 32, Width::W64, int(rng.below(4)));
@@ -918,10 +1337,13 @@ fn optimised_programs_behave_like_unoptimised_ones() {
         th: 0xf000,
         max_iterations: 1,
     };
+    let count = |buf: &IrBuf, op: IrOp| buf.inst_refs().filter(|&r| buf.op(r) == op).count();
+    let mut dropped_barriers = 0;
     for _ in 0..400 {
         let steps = program(&mut rng, 40);
         let plain = build(&steps, false);
         let optimised = build(&steps, true);
+        dropped_barriers += count(&plain, IrOp::OBAR) - count(&optimised, IrOp::OBAR);
         verify(&plain, Some(&CALLS)).expect("plain verifies");
         verify(&optimised, Some(&CALLS)).expect("optimised verifies");
         let start = memory(&mut rng);
@@ -939,5 +1361,284 @@ fn optimised_programs_behave_like_unoptimised_ones() {
             (x, y) => panic!("different outcomes {x:?} {y:?}"),
         }
         assert_eq!(a.words, b.words, "{steps:?}");
+        // The exit or the trace end is a collection point; a barrier the optimiser dropped
+        // must not leave a store uncovered that the plain trace covered.
+        a.collect();
+        b.collect();
+        assert!(
+            b.misses.iter().all(|miss| a.misses.contains(miss)),
+            "{steps:?}"
+        );
     }
+    // The barrier rule fired (the comparison above checked something).
+    assert!(dropped_barriers > 100, "{dropped_barriers} barriers dropped");
+}
+
+// ── differential test of raw memory regions ────────────────────────────────────────────
+
+/// One abstract operation of a random raw-memory program: frame words (`BASE` plus a
+/// constant), the summing sink's words (`FEED_FLOAT_SUM` plus a constant), raw addresses of
+/// unknown region (constants into the frame, the sink and an object, a loaded pointer to the
+/// sink) and heap fields.
+#[derive(Clone, Copy, Debug)]
+enum RawStep {
+    /// An 8-byte `XLOAD` of address `at`.
+    Load { at: usize },
+    /// A 4-byte `XLOAD` of narrow address `at` (overlapping half of a word).
+    LoadNarrow { at: usize },
+    /// An `XSTORE` of an 8-byte value.
+    Store { at: usize, value: usize },
+    /// An `XSTORE` of a 4-byte value.
+    StoreNarrow { at: usize, value: usize },
+    /// `FLOAD obj seqit.index`.
+    LoadField { obj: usize },
+    /// `FSTORE obj seqit.index`.
+    StoreField { obj: usize, value: usize },
+    /// A storing helper writing a word at one of the constant addresses.
+    Write { at: usize, value: usize },
+    /// A guard on a loaded value.
+    Guard { value: usize, k: i64 },
+}
+
+/// The word holding the raw programs' pointer of unknown region (it points at [`SINK`]).
+const POINTER: u64 = 0x6000;
+
+/// Constant addresses the raw programs use: the sink's words, frame words and an object field.
+const RAW_CONSTANTS: [u64; 5] = [SINK, SINK + 8, 0x8000 - 16, 0x8000, OBJECTS[0] + 24];
+
+fn raw_program(rng: &mut Rng, len: usize) -> Vec<RawStep> {
+    (0..len)
+        .map(|_| {
+            let at = rng.below(16) as usize;
+            let value = rng.below(1000) as usize;
+            let obj = rng.below(6) as usize;
+            match rng.below(9) {
+                0 | 1 => RawStep::Load { at },
+                2 => RawStep::LoadNarrow { at },
+                3 | 4 => RawStep::Store { at, value },
+                5 => RawStep::StoreNarrow { at, value },
+                6 => {
+                    if rng.below(2) == 0 {
+                        RawStep::LoadField { obj }
+                    } else {
+                        RawStep::StoreField { obj, value }
+                    }
+                }
+                7 => RawStep::Write { at, value },
+                _ => RawStep::Guard {
+                    value,
+                    k: rng.below(4) as i64,
+                },
+            }
+        })
+        .collect()
+}
+
+/// Builds `steps` into IR, through the optimiser (and DCE) when `optimise`.
+fn build_raw(steps: &[RawStep], optimise: bool) -> IrBuf {
+    let mut buf = IrBuf::new(1, 0, 0, 0);
+    buf.snapshot(0, 64, 0, 0, &[]).expect("room");
+    let mut objs: Vec<IrRef> = OBJECTS
+        .iter()
+        .map(|addr| buf.kobj(IrType::OBJ, *addr).expect("room"))
+        .collect();
+    for slot in 0..3 {
+        objs.push(
+            buf.emit(IrOp::SLOAD, IrType::OBJ.guarded(), slot, SLOAD_TYPECHECK)
+                .expect("room"),
+        );
+    }
+    // A raw pointer of unknown region (loaded from memory; it points at the sink).
+    let cell = buf.kptr(POINTER).expect("room");
+    let unknown = buf
+        .emit(IrOp::XLOAD, IrType::PTR, cell.0, 3)
+        .expect("room");
+    let generator = buf
+        .emit(IrOp::SLOAD, IrType::VAL, 0, 0)
+        .expect("room");
+    let sum = buf
+        .emit(
+            IrOp::CALLN,
+            IrType::PTR,
+            generator.0,
+            crate::helpers::FEED_FLOAT_SUM.0,
+        )
+        .expect("room");
+    let add = |buf: &mut IrBuf, base: IrRef, k: i64| {
+        let k = buf.ki64(k).expect("room");
+        buf.emit(IrOp::ADD, IrType::PTR, base.0, k.0).expect("room")
+    };
+    // Eight-byte addresses: sink words (one of them twice, through two `ADD`s), frame words,
+    // and addresses of unknown region.
+    let mut wide = vec![
+        sum,
+        add(&mut buf, sum, 8),
+        add(&mut buf, sum, 8),
+        add(&mut buf, IrRef::BASE, -16),
+        add(&mut buf, IrRef::BASE, -8),
+        IrRef::BASE,
+        add(&mut buf, IrRef::BASE, 8),
+        unknown,
+        add(&mut buf, unknown, 8),
+    ];
+    for addr in RAW_CONSTANTS {
+        wide.push(buf.kptr(addr).expect("room"));
+    }
+    // Four-byte addresses overlapping half of a word of each region.
+    let narrow = [
+        add(&mut buf, sum, 4),
+        add(&mut buf, IrRef::BASE, -12),
+        add(&mut buf, unknown, 4),
+        buf.kptr(SINK + 12).expect("room"),
+    ];
+    let mut raws: Vec<IrRef> = (0..2).map(|k| buf.ki64(k + 10).expect("room")).collect();
+    let mut halves: Vec<IrRef> = (0..2)
+        .map(|k| buf.k32(IrType::U32, k + 20).expect("room"))
+        .collect();
+    let mut pc = 1;
+    let load = |buf: &mut IrBuf, op: IrOp, t: IrType, op1: IrRef, op2: u16| -> IrRef {
+        if optimise
+            && let Some(r) = forward_load(buf, &CALLS, IrIns::new(op, t, op1.0, op2)).expect("room")
+        {
+            return r;
+        }
+        buf.emit(op, t, op1.0, op2).expect("room")
+    };
+    let store = |buf: &mut IrBuf, op: IrOp, address: IrRef, value: IrRef| {
+        let ins = IrIns::new(op, IrType::NIL, address.0, value.0);
+        if !optimise || eliminate_store(buf, &CALLS, ins).expect("room") == StoreAction::Emit {
+            buf.emit(op, IrType::NIL, address.0, value.0).expect("room");
+        }
+    };
+    for step in steps {
+        match *step {
+            RawStep::Load { at } => {
+                let r = load(&mut buf, IrOp::XLOAD, IrType::I64, wide[at % wide.len()], 3);
+                raws.push(r);
+            }
+            RawStep::LoadNarrow { at } => {
+                let r = load(
+                    &mut buf,
+                    IrOp::XLOAD,
+                    IrType::U32,
+                    narrow[at % narrow.len()],
+                    2,
+                );
+                halves.push(r);
+            }
+            RawStep::Store { at, value } => {
+                store(
+                    &mut buf,
+                    IrOp::XSTORE,
+                    wide[at % wide.len()],
+                    raws[value % raws.len()],
+                );
+            }
+            RawStep::StoreNarrow { at, value } => {
+                store(
+                    &mut buf,
+                    IrOp::XSTORE,
+                    narrow[at % narrow.len()],
+                    halves[value % halves.len()],
+                );
+            }
+            RawStep::LoadField { obj } => {
+                let r = load(
+                    &mut buf,
+                    IrOp::FLOAD,
+                    IrType::I64,
+                    objs[obj],
+                    Field::SeqItIndex as u16,
+                );
+                raws.push(r);
+            }
+            RawStep::StoreField { obj, value } => {
+                let fref = buf
+                    .emit(
+                        IrOp::FREF,
+                        IrType::PTR,
+                        objs[obj].0,
+                        Field::SeqItIndex as u16,
+                    )
+                    .expect("room");
+                store(&mut buf, IrOp::FSTORE, fref, raws[value % raws.len()]);
+            }
+            RawStep::Write { at, value } => {
+                let ptr = buf
+                    .kptr(RAW_CONSTANTS[at % RAW_CONSTANTS.len()])
+                    .expect("room");
+                let carg = buf
+                    .emit(IrOp::CARG, IrType::NIL, ptr.0, raws[value % raws.len()].0)
+                    .expect("room");
+                buf.emit(IrOp::CALLS, IrType::NIL, carg.0, 0).expect("room");
+            }
+            RawStep::Guard { value, k } => {
+                let entries = snapshot_entries(&raws);
+                buf.snapshot(pc, 64, 0, 0, &entries).expect("room");
+                pc += 1;
+                let k = buf.ki64(k).expect("room");
+                buf.emit(
+                    IrOp::NE,
+                    IrType::NIL.guarded(),
+                    raws[value % raws.len()].0,
+                    k.0,
+                )
+                .expect("room");
+            }
+        }
+    }
+    let entries = snapshot_entries(&raws);
+    buf.snapshot(pc, 64, 0, 0, &entries).expect("room");
+    if optimise {
+        crate::opt::dce::dce(&mut buf);
+    }
+    buf
+}
+
+#[test]
+fn optimised_raw_programs_behave_like_unoptimised_ones() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let config = Config {
+        base: 0x8000,
+        th: 0xf000,
+        max_iterations: 1,
+    };
+    let loads = |buf: &IrBuf| {
+        buf.inst_refs()
+            .filter(|&r| matches!(buf.op(r), IrOp::XLOAD | IrOp::FLOAD))
+            .count()
+    };
+    let mut forwarded = 0;
+    for _ in 0..400 {
+        let steps = raw_program(&mut rng, 40);
+        let plain = build_raw(&steps, false);
+        let optimised = build_raw(&steps, true);
+        forwarded += loads(&plain) - loads(&optimised);
+        verify(&plain, None).expect("plain verifies");
+        verify(&optimised, None).expect("optimised verifies");
+        let mut start = memory(&mut rng);
+        start.store(POINTER, Width::W64, SINK);
+        for (index, addr) in [SINK, SINK + 8, 0x8000 - 16, 0x8000 - 8, 0x8000 + 8]
+            .into_iter()
+            .enumerate()
+        {
+            start.store(addr, Width::W64, rng.below(4) + 16 * index as u64);
+        }
+        let (mut a, mut b) = (start.clone(), start);
+        let ra = interp::run(&plain, &mut a, &config).expect("plain runs");
+        let rb = interp::run(&optimised, &mut b, &config).expect("optimised runs");
+        match (ra, rb) {
+            (Outcome::Exit(x), Outcome::Exit(y)) => {
+                assert_eq!(
+                    (x.kind, x.pc, &x.slots),
+                    (y.kind, y.pc, &y.slots),
+                    "{steps:?}"
+                );
+            }
+            (x, y) => panic!("different outcomes {x:?} {y:?}"),
+        }
+        assert_eq!(a.words, b.words, "{steps:?}");
+    }
+    // Loads were forwarded across the stores the regions separate.
+    assert!(forwarded > 1000, "{forwarded} loads forwarded");
 }

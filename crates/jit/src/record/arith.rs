@@ -654,10 +654,7 @@ fn binary(rec: &mut Recorder, insn: &Insn, x: IrRef, y: IrRef, result: Value) ->
                 nonzero(rec, y)?;
                 helpers::call(rec, helpers::FLT_MOD, &[x, y])?
             }
-            BinOp::Pow => {
-                let boxed = helpers::call(rec, helpers::FLT_POW, &[x, y])?;
-                rec.emit(IrOp::UNBOX, IrType::FLT.guarded(), boxed.0, 0)?
-            }
+            BinOp::Pow => flt_pow(rec, x, y)?,
             _ => return rec.generic_after(insn),
         }
     } else {
@@ -728,6 +725,28 @@ fn big_unary(rec: &mut Recorder, insn: &Insn, x: IrRef, result: Value) -> RecRes
     let value = access::int_unary(rec, insn, x)?;
     rec.set(insn.a, value);
     Ok(())
+}
+
+/// `x ** y` on `flt` operands. With a constant finite nonzero exponent, the C library's `pow`
+/// (`helpers::POW`, a pure call) on a base guarded positive, its result guarded finite: there
+/// `float.__pow__` computes exactly `pow(x, y)`, and every other base (zero, negative, NaN)
+/// or an overflow exits to the interpreter. Otherwise the `FLT_POW` helper.
+fn flt_pow(rec: &mut Recorder, x: IrRef, y: IrRef) -> RecResult<IrRef> {
+    let exponent = rec.ir().const_raw(y).map(f64::from_bits);
+    if rec.ty(y) == IrType::FLT
+        && let Some(exponent) = exponent
+        && exponent.is_finite()
+        && exponent != 0.0
+    {
+        let zero = rec.kflt(0.0)?;
+        rec.guard(IrOp::GT, x, zero)?;
+        let result = helpers::call(rec, helpers::POW, &[x, y])?;
+        let infinity = rec.kflt(f64::INFINITY)?;
+        rec.guard(IrOp::LT, result, infinity)?;
+        return Ok(result);
+    }
+    let boxed = helpers::call(rec, helpers::FLT_POW, &[x, y])?;
+    rec.emit(IrOp::UNBOX, IrType::FLT.guarded(), boxed.0, 0)
 }
 
 /// Guards that the `flt` divisor `y` is not zero (`ZeroDivisionError` exits to the

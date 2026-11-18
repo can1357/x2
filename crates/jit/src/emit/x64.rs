@@ -801,6 +801,28 @@ impl<'a> Emitter<'a> {
         self.pos = start;
     }
 
+    /// Runs `emit` on an emitter over the bytes `[start, end)` of this buffer, filled backwards
+    /// from `end` at their execution addresses (code placed out of line, in bytes reserved
+    /// earlier); returns what `emit` returned and the offset of the first byte it placed.
+    ///
+    /// # Errors
+    /// [`EmitError::Full`] when the code does not fit `[start, end)`.
+    ///
+    /// # Panics
+    /// When `[start, end)` is not inside the buffer.
+    pub fn emit_at<R>(
+        &mut self,
+        start: usize,
+        end: usize,
+        emit: impl FnOnce(&mut Emitter<'_>) -> R,
+    ) -> Result<(R, usize), EmitError> {
+        let origin = self.addr_of(start);
+        let mut inner = Emitter::new(&mut self.buf[start..end], origin);
+        let value = emit(&mut inner);
+        let first = inner.finish()?;
+        Ok((value, start + first))
+    }
+
     /// Places raw bytes (data such as an absolute address after `jmp [rip]`).
     pub const fn data(&mut self, bytes: &[u8]) {
         if self.full || bytes.len() > self.pos {

@@ -11,30 +11,21 @@
 //! starts at offset 0 (a zero map entry means "no instruction"). Then come the instructions in
 //! bytecode order, then their slow paths.
 
-use core::mem::offset_of;
-
 use compiler::CellSource;
 
 use abi::{
-    BranchSense, CmpFlags, CmpOp, Entry, FrameInfo, GcHeader, Ins, Kind, ObjKind, Op, Thread, Value,
+    BranchSense, CmpFlags, CmpOp, Entry, FrameInfo, FrameKind, Ins, ObjKind, Op, Thread, Value,
 };
-use objects::Type;
 use objects::descr::BoundMethod;
-use objects::dict::Dict;
-use objects::list::List;
-use objects::range::RangeIter;
-use objects::seqiter::SeqIter;
 use objects::string::Str;
-use objects::tuple::Tuple;
-use vm::VmThread;
-use vm::code::{CallCache, PolyEntry};
-use vm::function::Function;
-use vm::jit_api::EntrySlot;
+use vm::code::CallCache;
 
+use super::plan::*;
 use super::{
     Assembled, Far, Input, RECOMPILE_MISSES, RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, Shared,
-    enter_trace, get_iter, instruction_len, list_append, membership, recompile, record_offsets,
-    return_pcs, service, step,
+    allocate_instance, anchored_byte, dict_item, dict_remove, dict_store, enter_trace, get_iter,
+    instruction_len, list_append, membership, recompile, record_offsets, return_pcs, service,
+    step,
 };
 use crate::emit::arm64::{
     self as a, AddSub, Addr, BranchReg, CcmpOperand, Cond, EmitError, Fpr, Gpr, IndexExt, IntMem,
@@ -67,6 +58,7 @@ const X11: Gpr = reg(11);
 const X12: Gpr = reg(12);
 const X13: Gpr = reg(13);
 const X14: Gpr = reg(14);
+const X15: Gpr = reg(15);
 const X16: Gpr = Gpr::X16;
 const X17: Gpr = Gpr::X17;
 /// The tier's [`Shared`] block.
@@ -99,96 +91,6 @@ const D1: Fpr = freg(1);
 const D2: Fpr = freg(2);
 const W: Width = Width::W;
 
-/// `Value` bits the templates compare with or store.
-const NONE: u64 = Value::NONE.to_bits();
-const TRUE: u64 = Value::TRUE.to_bits();
-const FALSE: u64 = Value::FALSE.to_bits();
-const UNBOUND: u64 = Value::UNBOUND.to_bits();
-/// `bits >> 47` of every immediate int.
-const INT_HI: u64 = match Value::int(0) {
-    Some(zero) => zero.to_bits() >> 47,
-    None => 0,
-};
-/// `bits >> 47` of the tagged space's base (tag 0).
-const TAG_BASE: u64 = Value::NAN_BASE >> 47;
-/// `bits >> 47` at or above which a value is a heap pointer.
-const HEAP_HI: u64 = Value::HEAP_MIN >> 47;
-/// `bits >> 47` of an exact Python function.
-const FUNC_HI: u64 = TAG_BASE + Kind::Func as u64;
-/// `bits >> 47` of an exact dict.
-const DICT_HI: u64 = TAG_BASE + Kind::Dict as u64;
-/// `bits >> 47` of an exact list.
-const LIST_HI: u64 = TAG_BASE + Kind::List as u64;
-/// `bits >> 47` of an exact tuple.
-const TUPLE_HI: u64 = TAG_BASE + Kind::Tuple as u64;
-/// `bits >> 47` of an exact str.
-const STR_HI: u64 = TAG_BASE + Kind::Str as u64;
-/// `NoSelf`, the method window's empty receiver (F6).
-const NO_SELF: u64 = Value::NO_SELF.to_bits();
-/// `AttrCache::index` of a plan without a `NoDict` shadow check.
-const NO_DICT_FIELD: u32 = u32::MAX;
-
-/// Field offsets the code reads.
-const TH_PC: i64 = offset_of!(Thread, pc) as i64;
-const TH_BASE: i64 = offset_of!(Thread, base) as i64;
-const TH_POLL: i64 = offset_of!(Thread, poll) as i64;
-const TH_DEPTH: i64 = offset_of!(Thread, depth) as i64;
-const TH_STACK_END: i64 = offset_of!(Thread, stack_end) as i64;
-const TH_HIGH_WATER: i64 = offset_of!(Thread, high_water) as i64;
-const ALLOWED: i64 = offset_of!(VmThread, baseline_allowed) as i64;
-const SLOT_PC: i64 = offset_of!(EntrySlot, pc) as i64;
-const SLOT_MCODE: i64 = offset_of!(EntrySlot, mcode) as i64;
-const SLOT_RUNNING: i64 = offset_of!(EntrySlot, running) as i64;
-const SHARED_RUNNING: i64 = offset_of!(Shared, running) as i64;
-const SHARED_WORD: i64 = offset_of!(Shared, word) as i64;
-const SITE_CACHED: i64 = offset_of!(CallCache, cached) as i64;
-const SITE_VERSION: i64 = offset_of!(CallCache, version) as i64;
-const SITE_AUX: i64 = offset_of!(CallCache, aux) as i64;
-const SHARED_QUICK: i64 = offset_of!(Shared, quick) as i64;
-const SHARED_ENTRIES: i64 = offset_of!(Shared, entries) as i64;
-const SHARED_EXITS: i64 = offset_of!(Shared, exits) as i64;
-const FUNC_KBASE: i64 = Function::KBASE_OFFSET as i64;
-const FUNC_ENTRY: i64 = Function::ENTRY_OFFSET as i64;
-const FUNC_ARITY: i64 = Function::FAST_ARITY_OFFSET as i64;
-const FUNC_GLOBALS: i64 = Function::GLOBALS_OFFSET as i64;
-const FUNC_BUILTINS: i64 = Function::BUILTINS_OFFSET as i64;
-const FUNC_CLOSURE: i64 = crate::ir::Field::FuncClosure.offset() as i64;
-const CELL_CONTENTS: i64 = crate::ir::Field::CellContents.offset() as i64;
-const STR_HASH: i64 = Str::HASH_OFFSET as i64;
-const STR_LENGTH: i64 = Str::LENGTH_OFFSET as i64;
-const STR_STATE: i64 = Str::STATE_OFFSET as i64;
-const STR_DATA: i64 = Str::DATA_OFFSET as i64;
-const TH_LIMIT: i64 = offset_of!(Thread, recursion_limit) as i64;
-const HDR_TY: i64 = GcHeader::TY_OFFSET as i64;
-const HDR_GC: i64 = GcHeader::GC_OFFSET as i64;
-const HDR_AUX: i64 = GcHeader::AUX_OFFSET as i64;
-const HDR_KIND: i64 = GcHeader::KIND_OFFSET as i64;
-/// The first inline value of an `Instance` (right after its header).
-const INLINE_VALUES: i64 = GcHeader::SIZE as i64;
-const TYPE_VERSION: i64 = offset_of!(Type, version) as i64;
-const DICT_KEYS_VERSION: i64 = offset_of!(Dict, keys_version) as i64;
-const SEQ_SOURCE: i64 = SeqIter::SEQUENCE_OFFSET as i64;
-const SEQ_INDEX: i64 = SeqIter::INDEX_OFFSET as i64;
-const LIST_LEN: i64 = List::LEN_OFFSET as i64;
-const LIST_ITEMS: i64 = List::ITEMS_OFFSET as i64;
-const RANGE_CURRENT: i64 = RangeIter::CURRENT_OFFSET as i64;
-const LIST_SORTING: i64 = List::SORTING_OFFSET as i64;
-const LIST_CAP: i64 = List::CAP_OFFSET as i64;
-const TUPLE_LEN: i64 = Tuple::LEN_OFFSET as i64;
-const TUPLE_ITEMS: i64 = Tuple::ITEMS_OFFSET as i64;
-const RANGE_STEP: i64 = RangeIter::STEP_OFFSET as i64;
-const RANGE_REMAINING: i64 = RangeIter::REMAINING_OFFSET as i64;
-/// Header words relative to `BASE`.
-const CALLER_BASE: i64 = abi::CALLER_BASE_SLOT as i64 * 8;
-const RET: i64 = abi::RET_SLOT as i64 * 8;
-const FUNC: i64 = abi::FUNC_SLOT as i64 * 8;
-const INFO: i64 = abi::INFO_SLOT as i64 * 8;
-/// K-block header words relative to `KBASE`.
-const K_BASELINE: i64 = vm::code::KBASE_BASELINE_SLOT as i64 * 8;
-const K_HOT: i64 = -7 * 8;
-const K_ENTRY_COUNTER: i64 = -8 * 8 + 4;
-/// The `FrameInfo` bit of a frame with a frame object (flags bit 15, word bit 31).
-const INFO_FRAME_OBJECT_BIT: u32 = 16 + 15;
 /// `-RUN_STOP` as an unsigned immediate (`cmn x0, #RUN_STOP_NEG` tests for it).
 const RUN_STOP_NEG: u32 = (u64::MAX - vm::jit_api::RUN_STOP + 1) as u32;
 /// The largest slot offset a scaled `ldr`/`str` reaches.
@@ -750,46 +652,6 @@ struct Compiler<'a, 'b> {
     returns: Vec<bool>,
 }
 
-/// The runs of consecutive generic instructions (design §17 "Generic runs"), indexed by
-/// instruction word (one entry past the end).
-#[derive(Debug, Default)]
-struct Runs {
-    /// The word after the run a generic instruction belongs to (0: not generic).
-    stop: Vec<usize>,
-    /// The canonical quickenable instructions from each generic instruction to its run's
-    /// stop (their executions count as inline-cache misses).
-    quickening: Vec<u32>,
-}
-
-impl Runs {
-    /// The runs of the generic instructions `generic` (in word order) of `canon`.
-    fn of(canon: &[Ins], generic: &[(usize, Op)]) -> Option<Self> {
-        let mut stop = vec![0; canon.len() + 1];
-        let mut quickening = vec![0_u32; canon.len() + 1];
-        for &(pc, op) in generic.iter().rev() {
-            let end = pc + instruction_len(canon, pc)?;
-            let own = u32::from(quickens(op));
-            let next = *stop.get(end)?;
-            if next == 0 {
-                stop[pc] = end;
-                quickening[pc] = own;
-            } else {
-                stop[pc] = next;
-                quickening[pc] = quickening[end] + own;
-            }
-        }
-        Some(Self { stop, quickening })
-    }
-
-    /// The stop and quickenable count of the run containing word `pc`, if it is generic.
-    fn at(&self, pc: usize) -> Option<(usize, u32)> {
-        match self.stop.get(pc) {
-            Some(&stop) if stop != 0 => Some((stop, self.quickening[pc])),
-            _ => None,
-        }
-    }
-}
-
 /// Compiles the code object `input` describes: a first pass finds the generic instructions,
 /// a second one hands each run of them to the interpreter in one generic step
 /// (`--baseline-stress` steps each instruction alone).
@@ -907,6 +769,7 @@ impl Compiler<'_, '_> {
             Op::STORE_ATTR_DICT => self.store_attr(pc, len, ins),
             Op::ITER_NEXT_LIST => self.iter_list(pc, len, ins, false),
             Op::ITER_NEXT_TUPLE => self.iter_list(pc, len, ins, true),
+            Op::ITER_NEXT_STR => self.iter_str(pc, len, ins),
             Op::CLEAR => self.clear(ins),
             Op::LIST_APPEND => self.list_append(pc, len, ins),
             Op::GET_ITER => self.get_iter(pc, len, ins),
@@ -917,11 +780,20 @@ impl Compiler<'_, '_> {
                 self.get_item(pc, len, ins, Operand::R(ins.c()))
             }
             Op::GET_ITEM_K => self.get_item(pc, len, ins, Operand::K(ins.c())),
+            Op::GET_ITEM_DICT => self.get_dict(pc, len, ins, Operand::R(ins.c())),
             Op::SET_ITEM | Op::SET_ITEM_LIST_INT => self.set_item(pc, len, ins),
+            Op::SET_ITEM_DICT => self.set_dict(pc, len, ins),
+            Op::DEL_ITEM => self.del_item(pc, len, ins),
             Op::ITER_NEXT_RANGE => self.iter_range(pc, len, ins),
             Op::LOAD_GLOBAL_CACHED => self.load_global(pc, len, ins),
+            Op::CALL_PY_EXACT | Op::CALL_METHOD_PY_EXACT
+                if frameless_py_site(self.input, pc) =>
+            {
+                false
+            }
             Op::CALL | Op::CALL_PY_EXACT if !self.input.deopt => self.call(pc, len, ins, false),
             Op::CALL_METHOD_NATIVE if !self.input.deopt => self.call_native_method(pc, len, ins),
+            Op::CALL_NATIVE if !self.input.deopt => self.call_native(pc, len, ins),
             Op::CALL_METHOD | Op::CALL_METHOD_PY_EXACT if !self.input.deopt => {
                 self.call(pc, len, ins, true)
             }
@@ -929,6 +801,7 @@ impl Compiler<'_, '_> {
             Op::RETURN_NONE => self.ret(pc, len, None),
             Op::ENTER => self.enter(pc, len),
             Op::RESUME => self.store_bits(ins.a(), NONE),
+            Op::NOP => true,
             Op::LOAD_CELL => self.load_cell(pc, len, ins),
             _ => Arith::of(op).is_some_and(|(arith, form)| {
                 let operands = match form {
@@ -1322,6 +1195,16 @@ impl Compiler<'_, '_> {
         self.asm.b(Target::Label(truthy));
     }
 
+    /// The value of a constant operand (`None` for a register).
+    fn constant(&self, operand: Operand) -> Option<Value> {
+        match operand {
+            Operand::R(_) => None,
+            // SAFETY: a verified `K` operand indexes the code's constants, which live in its
+            // K block at `KBASE` as long as the code.
+            Operand::K(index) => Some(unsafe { self.input.code.kbase().add(index).read() }),
+        }
+    }
+
     /// Loads `operand` into `rd`.
     fn load(&mut self, rd: Gpr, operand: Operand) -> bool {
         let (base, index) = match operand {
@@ -1530,6 +1413,17 @@ impl Compiler<'_, '_> {
         if dest * 8 > MAX_SLOT_BYTES {
             return false;
         }
+        // A constant operand that is no number (`"%s" % x`, `a + ":"`): the template could
+        // never hit, so the instruction is a generic step.
+        let number = |constant: Option<Value>| {
+            constant.is_none_or(|value| {
+                let tag = value.to_bits() >> 47;
+                tag == INT_HI || tag < TAG_BASE
+            })
+        };
+        if !number(self.constant(left)) || !number(self.constant(right)) {
+            return false;
+        }
         let slow = self.slow(pc, len);
         if !self.load(X0, left) || !self.load(X1, right) {
             return false;
@@ -1701,9 +1595,10 @@ impl Compiler<'_, '_> {
             }
             None => self.asm.imm(X0, NONE),
         }
+        let cont = self.asm.label();
         self.asm.ldr(X9, BASE, RET);
         self.asm.put(a::tst_imm(X, X9, 3));
-        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.b_cond(Cond::Ne, cont);
         self.asm.ldr(X10, BASE, INFO);
         self.asm.tbz(true, X10, INFO_FRAME_OBJECT_BIT, slow);
         self.asm.ldr(X11, BASE, CALLER_BASE);
@@ -1720,6 +1615,68 @@ impl Compiler<'_, '_> {
         self.asm.mov(BASE, X11);
         self.asm.mov(X0, X9);
         self.asm.b(Target::Label(self.to_transfer));
+        // A `CONT_INIT` frame (an `__init__` a class call pushed) returning `None`: the
+        // instance, kept in the caller's word below the frame's header, goes to the call's
+        // destination (`frame::return_cont`); other continuations take the generic step.
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(cont);
+        self.asm.put(a::logical_imm(Logic::And, X, X12, X9, 3));
+        self.asm.put(a::cmp_imm(X, X12, 3, false));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.ldr(X10, BASE, INFO);
+        self.asm.tbz(true, X10, INFO_FRAME_OBJECT_BIT, slow);
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X12, X10, 16));
+        self.asm.put(a::logical_imm(
+            Logic::And,
+            X,
+            X12,
+            X12,
+            u64::from(vm::frame::CONT_ID_MASK),
+        ));
+        let operator = self.asm.label();
+        self.asm.put(a::cmp_imm(
+            X,
+            X12,
+            u32::from(vm::frame::CONT_OPERATOR),
+            false,
+        ));
+        self.asm.b_cond(Cond::Eq, operator);
+        self.asm
+            .put(a::cmp_imm(X, X12, u32::from(vm::frame::CONT_INIT), false));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.imm(X16, NONE);
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm
+            .ldr(X0, BASE, -((abi::FRAME_HEADER_SLOTS as i64 + 1) * 8));
+        let popped = self.asm.label();
+        self.asm.b(Target::Label(popped));
+        // A binary operator's special method (`CONT_OPERATOR`, not a comparison) whose result
+        // is not `NotImplemented`: the result is the instruction's value
+        // (`number::operand_resume`).
+        self.asm.bind(operator);
+        let compare = 16 + vm::dunder::COMPARE_BIT.trailing_zeros();
+        self.asm.tbz(true, X10, compare, slow);
+        self.asm.imm(X16, Value::NOT_IMPLEMENTED.to_bits());
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, slow);
+        // `x0` goes to the destination of the caller's instruction, which ends at `ret`.
+        self.asm.bind(popped);
+        self.asm.ldr(X11, BASE, CALLER_BASE);
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X12, X10, 0xffff));
+        self.asm.put(a::ldst(
+            IntMem::StrX,
+            X0,
+            Addr::Index(X11, X12, IndexExt::Lsl, true),
+        ));
+        self.asm.mem(IntMem::LdrW, X13, TH, TH_DEPTH);
+        self.asm.put(a::add_imm(AddSub::Sub, W, X13, X13, 1, false));
+        self.asm.mem(IntMem::StrW, X13, TH, TH_DEPTH);
+        self.asm.mov(BASE, X11);
+        self.asm.put(a::logical_imm(Logic::And, X, X0, X9, !3));
+        self.asm.b(Target::Label(self.to_transfer));
+        self.asm.section = section;
         true
     }
 
@@ -1816,41 +1773,6 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Ls, slow);
     }
 
-    /// The hits of a monomorphic or polymorphic attribute site: `(version, hit)` pairs.
-    fn plans(&self, op: Op, site: usize) -> Option<Vec<(u32, Hit)>> {
-        let record = self.input.code.attr_sites().get(site)?;
-        match op {
-            Op::LOAD_ATTR_DICT => versioned(record.type_version)
-                .then(|| vec![(record.type_version, Hit::Inline(record.index))]),
-            Op::LOAD_ATTR_CLASS if versioned(record.aux_version) => versioned(record.type_version)
-                .then(|| {
-                    let hit = Hit::OfClass(record.cached.to_bits(), record.aux_version);
-                    vec![(record.type_version, hit)]
-                }),
-            Op::LOAD_ATTR_CLASS | Op::LOAD_METHOD_FUNC => {
-                (versioned(record.type_version) && record.aux_version == 0).then(|| {
-                    let hit = Hit::constant(record.cached.to_bits(), record.index);
-                    vec![(record.type_version, hit)]
-                })
-            }
-            Op::LOAD_ATTR_POLY | Op::LOAD_METHOD_POLY => {
-                if record.poly.is_null() {
-                    return None;
-                }
-                // SAFETY: a polymorphic form's record owns its entries until the code dies.
-                let poly = unsafe { &*record.poly };
-                let plans: Vec<(u32, Hit)> = poly
-                    .entries
-                    .iter()
-                    .take(poly.len as usize)
-                    .filter_map(|entry| Some((entry.type_version, Hit::of_entry(entry)?)))
-                    .collect();
-                (!plans.is_empty()).then_some(plans)
-            }
-            _ => None,
-        }
-    }
-
     /// The guard chain of `plans` on the object in `R[source]`: each hit leaves its value in
     /// `x6` and continues at `done`; no match takes `slow`.
     fn attr_chain(
@@ -1911,7 +1833,7 @@ impl Compiler<'_, '_> {
 
     /// `LOAD_ATTR_DICT`, `LOAD_ATTR_CLASS` (instance receivers), `LOAD_ATTR_POLY`.
     fn load_attr(&mut self, pc: usize, len: usize, ins: Ins, op: Op) -> bool {
-        let Some(plans) = self.plans(op, ins.c()) else {
+        let Some(plans) = plans(self.input, op, ins.c()) else {
             return false;
         };
         if ins.a() * 8 > MAX_SLOT_BYTES {
@@ -1930,7 +1852,7 @@ impl Compiler<'_, '_> {
     /// `LOAD_METHOD_FUNC`, `LOAD_METHOD_POLY`: the function to `R[A]`, the receiver to
     /// `R[A+2]` (F6).
     fn load_method(&mut self, pc: usize, len: usize, ins: Ins, op: Op) -> bool {
-        let Some(plans) = self.plans(op, ins.c()) else {
+        let Some(plans) = plans(self.input, op, ins.c()) else {
             return false;
         };
         if (ins.a() + 2) * 8 > MAX_SLOT_BYTES {
@@ -2197,10 +2119,26 @@ impl Compiler<'_, '_> {
         if ins.a() * 8 > MAX_SLOT_BYTES || len != 2 {
             return false;
         }
+        // A constant str key indexes a dict; another constant that is no int (a slice)
+        // always misses: the generic step.
+        if let Some(value) = self.constant(key) {
+            let tag = value.to_bits() >> 47;
+            if tag == STR_HI {
+                return self.get_dict(pc, len, ins, key);
+            }
+            if tag != INT_HI {
+                return false;
+            }
+        }
         let slow = self.slow(pc, len);
         if !self.load(X0, Operand::R(ins.b())) || !self.load(X1, key) {
             return false;
         }
+        let string = self.asm.label();
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X4, X0, 47));
+        self.asm.imm(X17, STR_HI);
+        self.asm.put(a::cmp(X, X4, X17, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, string);
         self.sequence_index(true, slow);
         self.asm.put(a::ldst(
             IntMem::LdrX,
@@ -2208,7 +2146,132 @@ impl Compiler<'_, '_> {
             Addr::Index(X7, X3, IndexExt::Lsl, true),
         ));
         self.asm.str(X8, BASE, ins.a() as i64 * 8);
+        // An exact, inline, one-byte-wide str: the runtime's shared one-character string
+        // (`string::char_at`); a character without one takes the generic step.
+        let next = self.pcs[pc + len];
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(string);
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X1, 47));
+        self.asm.imm(X16, INT_HI);
+        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.put(a::shift_imm(Shift::Lsl, X, X3, X1, 17));
+        self.asm.put(a::shift_imm(Shift::Asr, X, X3, X3, 17));
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X5, X0, Value::PAYLOAD_MASK));
+        self.asm.mem(IntMem::LdrW, X9, X5, STR_STATE);
+        self.asm.put(a::tst_imm(W, X9, u64::from(Str::PREFIX_FLAG)));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.put(a::logical_imm(Logic::And, W, X9, X9, 7));
+        self.asm.put(a::cmp_imm(W, X9, 1, false));
+        self.asm.b_cond(Cond::Hi, slow);
+        self.asm.ldr(X6, X5, STR_LENGTH);
+        self.asm
+            .put(a::add_shifted(AddSub::Add, X, X8, X3, X6, Shift::Lsl, 0));
+        self.asm.put(a::cmp_imm(X, X3, 0, false));
+        self.asm
+            .put(a::cond_select(a::CondSel::Csel, X, X3, X8, X3, Cond::Lt));
+        self.asm.put(a::cmp(X, X3, X6, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Hs, slow);
+        self.asm.add_const(X8, X5, STR_DATA);
+        self.asm.put(a::ldst(
+            IntMem::Ldrb,
+            X8,
+            Addr::Index(X8, X3, IndexExt::Lsl, false),
+        ));
+        self.asm.add_const(X9, TH, TH_LATIN1);
+        self.asm.put(a::ldst(
+            IntMem::LdrX,
+            X10,
+            Addr::Index(X9, X8, IndexExt::Lsl, true),
+        ));
+        self.asm.imm(X17, UNBOUND);
+        self.asm.put(a::cmp(X, X10, X17, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, slow);
+        self.asm.str(X10, BASE, ins.a() as i64 * 8);
+        self.asm.b(Target::Label(next));
+        self.asm.section = section;
         true
+    }
+
+    /// `GET_ITEM_DICT`, and `GET_ITEM_K` with a str constant: `R[A] = R[B][key]` for an exact
+    /// dict through [`dict_item`] (no Python, no allocation, so nothing is published); a miss
+    /// takes the generic step.
+    fn get_dict(&mut self, pc: usize, len: usize, ins: Ins, key: Operand) -> bool {
+        if ins.a() * 8 > MAX_SLOT_BYTES || len != 2 {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        if !self.load(X1, Operand::R(ins.b())) || !self.load(X2, key) {
+            return false;
+        }
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X3, X1, 47));
+        self.asm.imm(X16, DICT_HI);
+        self.asm.put(a::cmp(X, X3, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.mov(X0, TH);
+        let probe: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 = dict_item;
+        self.asm.imm(X16, (probe as usize) as u64);
+        self.asm.put(a::branch_reg(BranchReg::Blr, X16));
+        self.asm.imm(X16, Value::MISSING.to_bits());
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, slow);
+        self.asm.str(X0, BASE, ins.a() as i64 * 8);
+        true
+    }
+
+    /// `SET_ITEM_DICT`: `R[B][R[C]] = R[A]` for an exact dict through [`dict_store`] with the
+    /// instruction published; a key that needs Python takes the generic step.
+    fn set_dict(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        if ins.a() * 8 > MAX_SLOT_BYTES || len != 2 {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        if !self.load(X9, Operand::R(ins.b()))
+            || !self.load(X10, Operand::R(ins.c()))
+            || !self.load(X11, Operand::R(ins.a()))
+        {
+            return false;
+        }
+        self.dict_guard(X9, slow);
+        let helper: unsafe extern "C" fn(*mut Thread, Value, Value, Value) -> u64 = dict_store;
+        let args = [Arg::Reg(X9), Arg::Reg(X10), Arg::Reg(X11)];
+        self.call_published(pc, len, helper as usize, &args, None, false);
+        self.missing_slow(slow);
+        true
+    }
+
+    /// `DEL_ITEM`: `del R[A][R[B]]` for an exact dict holding the key, through
+    /// [`dict_remove`] with the instruction published; anything else takes the generic step.
+    fn del_item(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        if len != 2 {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        if !self.load(X9, Operand::R(ins.a())) || !self.load(X10, Operand::R(ins.b())) {
+            return false;
+        }
+        self.dict_guard(X9, slow);
+        let helper: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 = dict_remove;
+        let args = [Arg::Reg(X9), Arg::Reg(X10)];
+        self.call_published(pc, len, helper as usize, &args, None, false);
+        self.missing_slow(slow);
+        true
+    }
+
+    /// Branches to `slow` unless `value` is an exact dict (clobbers `x3`, `x16`).
+    fn dict_guard(&mut self, value: Gpr, slow: Label) {
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X3, value, 47));
+        self.asm.imm(X16, DICT_HI);
+        self.asm.put(a::cmp(X, X3, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+    }
+
+    /// Branches to `slow` when a helper's result in `x0` is `MISSING`.
+    fn missing_slow(&mut self, slow: Label) {
+        self.asm.imm(X16, Value::MISSING.to_bits());
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, slow);
     }
 
     /// Branch to the interpreter's precise writer only when this store needs its barrier.
@@ -2330,22 +2393,32 @@ impl Compiler<'_, '_> {
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
         self.asm.bind(grow);
         let helper: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 = list_append;
-        self.call_published(pc, len, helper as usize, X7, dest);
+        self.call_published(
+            pc,
+            len,
+            helper as usize,
+            &[Arg::Reg(X0), Arg::Reg(X7)],
+            dest,
+            true,
+        );
         self.asm.b(Target::Label(done));
         self.asm.section = section;
     }
 
-    /// Calls the C helper at `helper` with (TH, `x0`, `second`) and the instruction at `pc`
-    /// published as the interpreter's `slow!` publishes it: `ERR` leaves with `EXIT_RAISE` at
-    /// the instruction; the result goes to `R[dest]`, if given; then a call that switched the
-    /// tier off continues in the interpreter after the instruction.
+    /// Calls the C helper at `helper` with TH and `args` (in `x1`.. ; register arguments are
+    /// none of `x1`..`x4`) and the instruction at `pc` published as the interpreter's `slow!`
+    /// publishes it: `ERR` leaves with `EXIT_RAISE` at the instruction; the result goes to
+    /// `R[dest]`, if given; then, with `allowed`, a call that switched the tier off continues
+    /// in the interpreter after the instruction (without, the result stays in `x0` and the
+    /// caller finishes the instruction).
     fn call_published(
         &mut self,
         pc: usize,
         len: usize,
         helper: usize,
-        second: Gpr,
+        args: &[Arg],
         dest: Option<usize>,
+        allowed: bool,
     ) {
         self.asm.add_const(X17, KBASE, self.delta(pc));
         self.asm.put(a::ldst_pair(
@@ -2354,8 +2427,13 @@ impl Compiler<'_, '_> {
             BASE,
             PairAddr::Offset(TH, TH_PC),
         ));
-        self.asm.mov(X2, second);
-        self.asm.mov(X1, X0);
+        for (&target, &arg) in [X1, X2, X3, X4].iter().zip(args).rev() {
+            match arg {
+                Arg::Reg(source) => self.asm.mov(target, source),
+                Arg::Slot(slot) => self.asm.add_const(target, BASE, slot as i64 * 8),
+                Arg::Imm(value) => self.asm.imm(target, value),
+            }
+        }
         self.asm.mov(X0, TH);
         self.asm.imm(X16, helper as u64);
         self.asm.put(a::branch_reg(BranchReg::Blr, X16));
@@ -2366,9 +2444,11 @@ impl Compiler<'_, '_> {
         if let Some(dest) = dest {
             self.asm.str(X0, BASE, dest as i64 * 8);
         }
-        self.asm.ldr(X17, Gpr::FP, F_ALLOWED);
-        self.asm.mem(IntMem::Ldrb, X17, X17, 0);
-        self.asm.cbz(false, W, X17, off);
+        if allowed {
+            self.asm.ldr(X17, Gpr::FP, F_ALLOWED);
+            self.asm.mem(IntMem::Ldrb, X17, X17, 0);
+            self.asm.cbz(false, W, X17, off);
+        }
         // Already out of line (a slow path): the exits below follow in the same section, so
         // the call's continuation jumps over them.
         let cont = self.asm.label();
@@ -2390,8 +2470,8 @@ impl Compiler<'_, '_> {
     }
 
     /// `GET_ITER` of an exact list, tuple, str or dict or a `range`: [`get_iter`] (the
-    /// interpreter's generic path for builtin iterables) with the instruction published;
-    /// anything else takes the generic step.
+    /// interpreter's generic path for builtin iterables) with the instruction published; a
+    /// generator is its own iterator; anything else takes the generic step.
     fn get_iter(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
         let (dest, source) = (ins.a(), ins.d());
         if len != 2 || dest * 8 > MAX_SLOT_BYTES || source * 8 > MAX_SLOT_BYTES {
@@ -2412,12 +2492,21 @@ impl Compiler<'_, '_> {
         self.asm
             .put(a::logical_imm(Logic::And, X, X3, X0, Value::PAYLOAD_MASK));
         self.asm.ldr(X4, X3, HDR_TY);
+        let itself = self.asm.label();
+        self.asm.imm(X16, self.input.generator as u64);
+        self.asm.put(a::cmp(X, X4, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, itself);
         self.asm.imm(X16, self.input.range as u64);
         self.asm.put(a::cmp(X, X4, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Ne, slow);
         self.asm.bind(call);
         let helper: unsafe extern "C" fn(*mut Thread, Value) -> u64 = get_iter;
-        self.call_published(pc, len, helper as usize, X0, Some(dest));
+        self.call_published(pc, len, helper as usize, &[Arg::Reg(X0)], Some(dest), true);
+        let done = self.asm.label();
+        self.asm.b(Target::Label(done));
+        self.asm.bind(itself);
+        self.asm.str(X0, BASE, dest as i64 * 8);
+        self.asm.bind(done);
         true
     }
 
@@ -2468,6 +2557,85 @@ impl Compiler<'_, '_> {
         self.asm.b(Target::Label(taken));
         // Past the end: the iterator records its exhaustion (no barrier: `None` is no
         // reference).
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(end);
+        self.asm.str(X16, X1, SEQ_SOURCE);
+        self.asm.b(Target::Label(next));
+        self.asm.section = section;
+        true
+    }
+
+    /// `ITER_NEXT_STR` (`seqiter::str_next`): the next character of a str iterator over an
+    /// exact, inline, one-byte-wide string, as the runtime's shared one-character string;
+    /// a character without one, another string or iterator take the generic step.
+    fn iter_str(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let Some((target, dest)) = self.iter_target(pc, len, ins) else {
+            return false;
+        };
+        let slow = self.slow(pc, len);
+        let taken = self.taken(pc, target);
+        let next = self.pcs[pc + len];
+        let (end, typed) = (self.asm.label(), self.asm.label());
+        if !self.load(X0, Operand::R(ins.b())) {
+            return false;
+        }
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X1, X0, 47));
+        self.asm.imm(X16, HEAP_HI);
+        self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Lo, slow);
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X1, X0, Value::PAYLOAD_MASK));
+        self.asm.ldr(X2, X1, HDR_TY);
+        let (ascii, wide) = self.input.str_iterators;
+        self.asm.imm(X16, ascii as u64);
+        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, typed);
+        self.asm.imm(X16, wide as u64);
+        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.bind(typed);
+        self.asm.ldr(X3, X1, SEQ_SOURCE);
+        self.asm.imm(X16, NONE);
+        self.asm.put(a::cmp(X, X3, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, next);
+        self.asm.ldr(X4, X1, SEQ_INDEX);
+        self.asm.put(a::cmn_imm(X, X4, 1, false));
+        self.asm.b_cond(Cond::Eq, next);
+        self.asm.put(a::shift_imm(Shift::Lsr, X, X5, X3, 47));
+        self.asm.imm(X17, STR_HI);
+        self.asm.put(a::cmp(X, X5, X17, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X5, X3, Value::PAYLOAD_MASK));
+        self.asm.mem(IntMem::LdrW, X6, X5, STR_STATE);
+        self.asm.put(a::tst_imm(W, X6, u64::from(Str::PREFIX_FLAG)));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.put(a::logical_imm(Logic::And, W, X6, X6, 7));
+        self.asm.put(a::cmp_imm(W, X6, 1, false));
+        self.asm.b_cond(Cond::Hi, slow);
+        self.asm.ldr(X7, X5, STR_LENGTH);
+        self.asm.put(a::cmp(X, X4, X7, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Hs, end);
+        self.asm.add_const(X8, X5, STR_DATA);
+        self.asm.put(a::ldst(
+            IntMem::Ldrb,
+            X8,
+            Addr::Index(X8, X4, IndexExt::Lsl, false),
+        ));
+        self.asm.add_const(X9, TH, TH_LATIN1);
+        self.asm.put(a::ldst(
+            IntMem::LdrX,
+            X10,
+            Addr::Index(X9, X8, IndexExt::Lsl, true),
+        ));
+        self.asm.imm(X17, UNBOUND);
+        self.asm.put(a::cmp(X, X10, X17, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, slow);
+        self.asm.put(a::add_imm(AddSub::Add, X, X4, X4, 1, false));
+        self.asm.str(X4, X1, SEQ_INDEX);
+        self.asm.str(X10, BASE, dest);
+        self.asm.b(Target::Label(taken));
+        // Past the end: the iterator drops its string (no barrier: `None` is no reference).
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
         self.asm.bind(end);
         self.asm.str(X16, X1, SEQ_SOURCE);
@@ -2565,6 +2733,7 @@ impl Compiler<'_, '_> {
         }
         let site = core::ptr::from_ref(site).addr() as u64;
         let slow = self.slow(pc, len);
+        self.exec_guard(pc, slow);
         self.asm.imm(X9, site);
         self.asm.ldr(X10, X9, SITE_CACHED);
         self.asm.ldr(X11, BASE, (window as i64 - 2) * 8);
@@ -2638,6 +2807,239 @@ impl Compiler<'_, '_> {
         self.asm.add_const(X0, KBASE, self.delta(pc + len));
         self.asm.b(Target::Label(self.to_continue));
         self.asm.section = section;
+        true
+    }
+
+    /// Branches to `slow` unless the execution copy still holds the opcode byte the code at
+    /// `pc` was compiled from: a site requickened to another plan may reuse its record's
+    /// fields with another meaning (a Python plan's `aux` 0 reads as `NATIVE_FUNCTION`). A
+    /// site that is also a re-entry point carries an anchor byte: the byte the anchor saved
+    /// decides ([`anchored_byte`], out of line).
+    fn exec_guard(&mut self, pc: usize, slow: Label) {
+        let Some(&byte) = self.input.exec.get(pc) else {
+            return;
+        };
+        let (ok, anchored) = (self.asm.label(), self.asm.label());
+        self.asm.add_const(X1, KBASE, self.delta(pc));
+        self.asm.mem(IntMem::Ldrb, X17, X1, 0);
+        self.asm.put(a::cmp_imm(W, X17, u32::from(byte), false));
+        self.asm.b_cond(Cond::Ne, anchored);
+        self.asm.bind(ok);
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(anchored);
+        let jloop = u32::from(vm::jit_api::JLOOP);
+        self.asm
+            .put(a::add_imm(AddSub::Sub, W, X17, X17, jloop, false));
+        let span = u32::from(vm::jit_api::JSTITCH - vm::jit_api::JLOOP);
+        self.asm.put(a::cmp_imm(W, X17, span, false));
+        self.asm.b_cond(Cond::Hi, slow);
+        self.asm.mov(X0, TH);
+        let helper: unsafe extern "C" fn(*mut Thread, *const Ins) -> u64 = anchored_byte;
+        self.asm.imm(X16, (helper as usize) as u64);
+        self.asm.put(a::branch_reg(BranchReg::Blr, X16));
+        self.asm.put(a::cmp_imm(X, X0, u32::from(byte), false));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.b(Target::Label(ok));
+        self.asm.section = section;
+    }
+
+    /// `CALL_NATIVE` of a cached builtin function (the `NATIVE_FUNCTION`, `len` and `ord`
+    /// plans) under the site's live guards (callee identity, plan, an unpoisoned site): `len`
+    /// of an exact str, list or tuple and `ord` of a one-character, one-byte-wide exact str
+    /// inline (the interpreter's leaf hits), else `native_cached` called directly with the
+    /// instruction published. Class plans take the generic step.
+    fn call_native(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let (dest, window, count) = (ins.a(), ins.b(), ins.c());
+        if len != 2
+            || window < 2
+            || (window + count) * 8 > MAX_SLOT_BYTES
+            || dest * 8 > MAX_SLOT_BYTES
+        {
+            return false;
+        }
+        let index = self.input.canon[pc + 1].bits() as usize;
+        let Some(site) = self.input.code.call_sites().get(index) else {
+            return false;
+        };
+        let aux = site.aux;
+        if aux == vm::jit_api::CLASS_PY_INIT {
+            return self.call_class(pc, len, ins, site);
+        }
+        let (length, ordinal) = (vm::jit_api::NATIVE_LEN, vm::jit_api::NATIVE_ORD);
+        if aux != vm::jit_api::NATIVE_FUNCTION && aux != length && aux != ordinal {
+            return false;
+        }
+        let site = core::ptr::from_ref(site).addr() as u64;
+        let slow = self.slow(pc, len);
+        self.exec_guard(pc, slow);
+        self.asm.imm(X9, site);
+        self.asm.ldr(X10, X9, SITE_CACHED);
+        self.asm.ldr(X11, BASE, (window as i64 - 2) * 8);
+        self.asm.put(a::cmp(X, X10, X11, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.mem(IntMem::LdrW, X12, X9, SITE_AUX);
+        self.asm.imm(X16, u64::from(aux));
+        self.asm.put(a::cmp(W, X12, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.mem(IntMem::LdrW, X12, X9, SITE_VERSION);
+        self.asm.imm(X16, u64::from(vm::quicken::POISON));
+        self.asm.put(a::cmp(W, X12, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, slow);
+        let (call, done) = (self.asm.label(), self.asm.label());
+        if (aux == length || aux == ordinal) && count == 1 {
+            let have = self.asm.label();
+            self.asm.ldr(X0, BASE, window as i64 * 8);
+            self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
+            self.asm
+                .put(a::logical_imm(Logic::And, X, X3, X0, Value::PAYLOAD_MASK));
+            self.asm.imm(X17, STR_HI);
+            self.asm.put(a::cmp(X, X2, X17, Shift::Lsl, 0));
+            if aux == length {
+                let (not_str, not_list) = (self.asm.label(), self.asm.label());
+                self.asm.b_cond(Cond::Ne, not_str);
+                self.asm.ldr(X4, X3, STR_LENGTH);
+                self.asm.b(Target::Label(have));
+                self.asm.bind(not_str);
+                self.asm.imm(X17, LIST_HI);
+                self.asm.put(a::cmp(X, X2, X17, Shift::Lsl, 0));
+                self.asm.b_cond(Cond::Ne, not_list);
+                self.asm.ldr(X4, X3, LIST_LEN);
+                self.asm.b(Target::Label(have));
+                self.asm.bind(not_list);
+                self.asm.imm(X17, TUPLE_HI);
+                self.asm.put(a::cmp(X, X2, X17, Shift::Lsl, 0));
+                self.asm.b_cond(Cond::Ne, call);
+                self.asm.ldr(X4, X3, TUPLE_LEN);
+            } else {
+                self.asm.b_cond(Cond::Ne, call);
+                self.asm.ldr(X4, X3, STR_LENGTH);
+                self.asm.put(a::cmp_imm(X, X4, 1, false));
+                self.asm.b_cond(Cond::Ne, call);
+                self.asm.mem(IntMem::LdrW, X5, X3, STR_STATE);
+                self.asm.put(a::tst_imm(W, X5, u64::from(Str::PREFIX_FLAG)));
+                self.asm.b_cond(Cond::Ne, call);
+                self.asm.put(a::logical_imm(Logic::And, W, X5, X5, 7));
+                self.asm.put(a::cmp_imm(W, X5, 1, false));
+                self.asm.b_cond(Cond::Hi, call);
+                self.asm.mem(IntMem::Ldrb, X4, X3, STR_DATA);
+            }
+            self.asm.bind(have);
+            // A length or code point is far below 2**46: the immediate int's tag on top.
+            self.asm.imm(X16, INT_HI << 47);
+            self.asm
+                .put(a::logical_reg(Logic::Orr, X, X4, X4, X16, Shift::Lsl, 0));
+            self.asm.str(X4, BASE, dest as i64 * 8);
+            self.asm.b(Target::Label(done));
+        }
+        self.asm.bind(call);
+        let native: unsafe extern "C" fn(*mut Thread, Value, *const Value, usize, u32) -> u64 =
+            vm::jit_api::native_cached;
+        let args = [
+            Arg::Reg(X11),
+            Arg::Slot(window),
+            Arg::Imm(count as u64),
+            Arg::Imm(u64::from(aux)),
+        ];
+        self.call_published(pc, len, native as usize, &args, Some(dest), true);
+        self.asm.bind(done);
+        true
+    }
+
+    /// `CALL_NATIVE` of a class whose plan allocates through `object.__new__` and runs a
+    /// Python `__init__` taking exactly the arguments (`CLASS_PY_INIT` without defaults to
+    /// fill), as `call::class_from_frame`: under the live guards (class identity, metatype and
+    /// class versions, the cached `__init__`), the stack room and the recursion limit, the
+    /// instance from [`allocate_instance`] (the instruction published) is kept below a
+    /// `CONT_INIT` frame for `__init__` built in the window, then `__init__`'s entry runs.
+    fn call_class(&mut self, pc: usize, len: usize, ins: Ins, site: &CallCache) -> bool {
+        let (dest, window, count) = (ins.a(), ins.b(), ins.c());
+        let init = site.init;
+        if init.to_bits() >> 47 != FUNC_HI || window < abi::FRAME_HEADER_SLOTS {
+            return false;
+        }
+        // SAFETY: an exact function value (its tag checked), kept by the plan while the
+        // class's version guard holds.
+        let function = unsafe { vm::function::frame_function(init) };
+        let arity = function.fast_arity();
+        if arity == vm::function::NO_FAST_ARITY || usize::from(arity) != count + 1 {
+            return false;
+        }
+        let top = (window + 2 + function.code().framesize() + abi::FRAME_HEADER_SLOTS) * 8;
+        if (window + 3 + count) * 8 > MAX_SLOT_BYTES || top >= 1 << 24 {
+            return false;
+        }
+        let address = core::ptr::from_ref(site).addr() as u64;
+        let slow = self.slow(pc, len);
+        self.exec_guard(pc, slow);
+        self.asm.imm(X9, address);
+        self.asm.ldr(X10, X9, SITE_CACHED);
+        self.asm.ldr(X11, BASE, (window as i64 - 2) * 8);
+        self.asm.put(a::cmp(X, X10, X11, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.mem(IntMem::LdrW, X12, X9, SITE_AUX);
+        self.asm.imm(X16, u64::from(vm::jit_api::CLASS_PY_INIT));
+        self.asm.put(a::cmp(W, X12, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm
+            .put(a::logical_imm(Logic::And, X, X12, X11, Value::PAYLOAD_MASK));
+        self.asm.ldr(X13, X12, HDR_TY);
+        self.asm.mem(IntMem::LdrW, X14, X13, TYPE_VERSION);
+        self.asm.mem(IntMem::LdrW, X15, X9, SITE_VERSION);
+        self.asm.put(a::cmp(W, X14, X15, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.mem(IntMem::LdrW, X14, X12, TYPE_VERSION);
+        self.asm.mem(IntMem::LdrW, X15, X9, SITE_CLASS_VERSION);
+        self.asm.put(a::cmp(W, X14, X15, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.ldr(X13, X9, SITE_INIT);
+        self.asm.imm(X16, init.to_bits());
+        self.asm.put(a::cmp(X, X13, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.add_const(X14, BASE, top as i64);
+        self.asm.ldr(X15, TH, TH_STACK_END);
+        self.asm.put(a::cmp(X, X14, X15, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Hi, slow);
+        self.asm.mem(IntMem::LdrW, X4, TH, TH_DEPTH);
+        self.asm.mem(IntMem::LdrW, X5, TH, TH_LIMIT);
+        self.asm.put(a::cmp(W, X4, X5, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Hs, slow);
+        let allocate: unsafe extern "C" fn(*mut Thread, Value, *const Value, usize) -> u64 =
+            allocate_instance;
+        let args = [Arg::Reg(X11), Arg::Slot(window), Arg::Imm(count as u64)];
+        self.call_published(pc, len, allocate as usize, &args, None, false);
+        // The instance in `x0`; nothing below can collect before `__init__` runs.
+        self.asm.mem(IntMem::LdrW, X4, TH, TH_DEPTH);
+        self.asm.put(a::add_imm(AddSub::Add, W, X4, X4, 1, false));
+        self.asm.mem(IntMem::StrW, X4, TH, TH_DEPTH);
+        for index in (0..count).rev() {
+            self.asm.ldr(X5, BASE, (window + index) as i64 * 8);
+            self.asm.str(X5, BASE, (window + 3 + index) as i64 * 8);
+        }
+        self.asm.str(X0, BASE, (window as i64 + 2) * 8);
+        self.asm.str(X0, BASE, (window as i64 - 3) * 8);
+        self.asm.imm(X5, NONE);
+        self.asm.str(X5, BASE, (window as i64 - 4) * 8);
+        self.asm.add_const(X6, BASE, (window as i64 + 2) * 8);
+        self.asm.str(BASE, X6, CALLER_BASE);
+        self.asm.add_const(X7, KBASE, self.delta(pc + len));
+        self.asm.put(a::logical_imm(
+            Logic::Orr,
+            X,
+            X7,
+            X7,
+            FrameKind::Cont as u64,
+        ));
+        self.asm.str(X7, X6, RET);
+        self.asm.imm(X8, init.to_bits());
+        self.asm.str(X8, X6, FUNC);
+        let info = FrameInfo::new(dest as u16, vm::frame::CONT_INIT, 0)
+            .to_value()
+            .to_bits();
+        self.asm.imm(X8, info);
+        self.asm.str(X8, X6, INFO);
+        self.asm.mov(BASE, X6);
+        self.asm.imm(X2, init.to_bits() & Value::PAYLOAD_MASK);
+        self.enter_callee();
         true
     }
 
@@ -2779,8 +3181,13 @@ impl Compiler<'_, '_> {
         self.asm.imm(X8, info);
         self.asm.str(X8, X6, INFO);
         self.asm.mov(BASE, X6);
-        // The callee's machine code from its `ENTER` when it has some and the tier is still
-        // allowed, else the interpreter at its word 0.
+        self.enter_callee();
+    }
+
+    /// Enters the callee whose frame BASE now is and whose function's address is in `x2`: its
+    /// machine code from its `ENTER` when it has some and the tier is still allowed, else the
+    /// interpreter at its word 0.
+    fn enter_callee(&mut self) {
         self.asm.ldr(X0, X2, FUNC_ENTRY);
         self.asm.ldr(KBASE, X2, FUNC_KBASE);
         let interpret = self.to_continue;
@@ -2794,151 +3201,13 @@ impl Compiler<'_, '_> {
     }
 }
 
-/// What an attribute plan does after its type-version guard matched.
+/// An argument of [`Compiler::call_published`].
 #[derive(Clone, Copy, Debug)]
-enum Hit {
-    /// An inline value of an `Instance`, at this index.
-    Inline(u32),
-    /// A constant (a class attribute or method the version guard proves current).
-    Constant(u64),
-    /// A constant, when the receiver is an `Instance` whose `__dict__` field (this index)
-    /// is unset, so no instance attribute can shadow it.
-    Unshadowed(u64, u32),
-    /// A constant of a class receiver (a type whose own version is this one).
-    OfClass(u64, u32),
-}
-
-impl Hit {
-    /// The hit of a polymorphic entry, or `None` for a plan this backend leaves to the
-    /// generic step (fields, materialised dicts, shadow checks).
-    fn of_entry(entry: &PolyEntry) -> Option<Self> {
-        if !versioned(entry.type_version) {
-            return None;
-        }
-        if entry.form == Op::LOAD_ATTR_DICT as u8 {
-            Some(Self::Inline(entry.index))
-        } else if entry.form == Op::LOAD_ATTR_CLASS as u8
-            || entry.form == Op::LOAD_METHOD_FUNC as u8
-        {
-            Some(Self::constant(entry.cached.to_bits(), entry.index))
-        } else {
-            None
-        }
-    }
-
-    /// The hit of a class-value plan whose shadow check is `index` ([`NO_DICT_FIELD`]: none).
-    const fn constant(bits: u64, index: u32) -> Self {
-        if index == NO_DICT_FIELD {
-            Self::Constant(bits)
-        } else {
-            Self::Unshadowed(bits, index)
-        }
-    }
-}
-
-/// Whether `op` is a canonical form that quickening specialises (its sites count toward
-/// recompilation while they run as generic steps).
-fn quickens(op: Op) -> bool {
-    op == op.canonical()
-        && matches!(
-            op,
-            Op::LOAD_ATTR
-                | Op::STORE_ATTR
-                | Op::LOAD_METHOD
-                | Op::LOAD_GLOBAL
-                | Op::CALL
-                | Op::CALL_METHOD
-                | Op::GET_ITEM
-                | Op::SET_ITEM
-                | Op::ITER_NEXT
-        )
-}
-
-/// Whether a recorded version can match a live one (0 and the `--deopt-stress` poison never
-/// do).
-const fn versioned(version: u32) -> bool {
-    version != 0 && version != vm::quicken::POISON
-}
-
-/// A binary operation with a template.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Arith {
-    Add,
-    Sub,
-    Mul,
-    TrueDiv,
-    And,
-    Or,
-    Xor,
-    Mod,
-    FloorDiv,
-    Lshift,
-    Rshift,
-}
-
-/// The operand shape of a binary opcode (in-place forms are `Vv`/`Vk`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Form {
-    /// `R[B] op R[C]`.
-    Vv,
-    /// `R[B] op K[C]`.
-    Vk,
-    /// `K[C] op R[B]`.
-    Kv,
-}
-
-impl Arith {
-    /// Whether the template handles ints only (others mix ints and floats).
-    const fn int_only(self) -> bool {
-        !matches!(self, Self::Add | Self::Sub | Self::Mul | Self::TrueDiv)
-    }
-
-    /// The operation and shape of `op`, when it has a template.
-    const fn of(op: Op) -> Option<(Self, Form)> {
-        Some(match op {
-            Op::ADDVV | Op::IADDVV => (Self::Add, Form::Vv),
-            Op::SUBVV | Op::ISUBVV => (Self::Sub, Form::Vv),
-            Op::MULVV | Op::IMULVV => (Self::Mul, Form::Vv),
-            Op::TRUEDIVVV | Op::ITRUEDIVVV => (Self::TrueDiv, Form::Vv),
-            Op::ADDVK | Op::IADDVK => (Self::Add, Form::Vk),
-            Op::SUBVK | Op::ISUBVK => (Self::Sub, Form::Vk),
-            Op::MULVK | Op::IMULVK => (Self::Mul, Form::Vk),
-            Op::TRUEDIVVK | Op::ITRUEDIVVK => (Self::TrueDiv, Form::Vk),
-            Op::ADDKV => (Self::Add, Form::Kv),
-            Op::SUBKV => (Self::Sub, Form::Kv),
-            Op::MULKV => (Self::Mul, Form::Kv),
-            Op::TRUEDIVKV => (Self::TrueDiv, Form::Kv),
-            Op::ANDVV | Op::IANDVV => (Self::And, Form::Vv),
-            Op::ORVV | Op::IORVV => (Self::Or, Form::Vv),
-            Op::XORVV | Op::IXORVV => (Self::Xor, Form::Vv),
-            Op::ANDVK | Op::IANDVK => (Self::And, Form::Vk),
-            Op::ORVK | Op::IORVK => (Self::Or, Form::Vk),
-            Op::XORVK | Op::IXORVK => (Self::Xor, Form::Vk),
-            Op::ANDKV => (Self::And, Form::Kv),
-            Op::ORKV => (Self::Or, Form::Kv),
-            Op::XORKV => (Self::Xor, Form::Kv),
-            Op::MODVV | Op::IMODVV => (Self::Mod, Form::Vv),
-            Op::MODVK | Op::IMODVK => (Self::Mod, Form::Vk),
-            Op::MODKV => (Self::Mod, Form::Kv),
-            Op::FLOORDIVVV | Op::IFLOORDIVVV => (Self::FloorDiv, Form::Vv),
-            Op::FLOORDIVVK | Op::IFLOORDIVVK => (Self::FloorDiv, Form::Vk),
-            Op::FLOORDIVKV => (Self::FloorDiv, Form::Kv),
-            Op::LSHIFTVV | Op::ILSHIFTVV => (Self::Lshift, Form::Vv),
-            Op::LSHIFTVK | Op::ILSHIFTVK => (Self::Lshift, Form::Vk),
-            Op::LSHIFTKV => (Self::Lshift, Form::Kv),
-            Op::RSHIFTVV | Op::IRSHIFTVV => (Self::Rshift, Form::Vv),
-            Op::RSHIFTVK | Op::IRSHIFTVK => (Self::Rshift, Form::Vk),
-            Op::RSHIFTKV => (Self::Rshift, Form::Kv),
-            _ => return None,
-        })
-    }
-}
-
-/// A register or constant operand.
-#[derive(Clone, Copy, Debug)]
-enum Operand {
-    /// `R[index]`.
-    R(usize),
-    /// `K[index]`.
-    K(usize),
+enum Arg {
+    /// A register's value.
+    Reg(Gpr),
+    /// The address of `R[index]`.
+    Slot(usize),
+    /// A constant.
+    Imm(u64),
 }

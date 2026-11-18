@@ -133,7 +133,16 @@ pub struct X64<'a> {
     self_link: Option<Fixup>,
     /// SSE4.1, when the CPU has it.
     sse41: Option<Sse41>,
+    /// Buffer offset of the next free undo island entry ([`ISLAND_ENTRY`] bytes each).
+    island: usize,
+    /// Buffer offset of the end of the undo island.
+    island_end: usize,
 }
+
+/// Bytes of one undo island entry: the `add`/`sub` that recovers the operand an
+/// overflow-checked add or subtract overwrote (at most 7 bytes: `REX.W 81 /n imm32`), then
+/// `jmp rel32` to the exit stub.
+const ISLAND_ENTRY: usize = 12;
 
 /// The assembler error for an encoder error.
 const fn asm_error(error: EmitError) -> AsmError {
@@ -182,6 +191,8 @@ impl<'a> X64<'a> {
             inverted: None,
             self_link: None,
             sse41: features.sse41(),
+            island: 0,
+            island_end: 0,
         }
     }
 
@@ -218,6 +229,11 @@ type Cx<'x, 'a> = Asm<'x, X64<'a>>;
 /// Exits through the current snapshot when `cc` holds (LuaJIT `asm_guardcc`).
 fn guard(cx: &mut Cx<'_, '_>, cc: Cond) -> Result<(), AsmError> {
     let exit = cx.be.stub_addr(cx.snapno);
+    guard_to(cx, cc, exit)
+}
+
+/// Branches to `exit` (a stub, or an undo island entry jumping to one) when `cc` holds.
+fn guard_to(cx: &mut Cx<'_, '_>, cc: Cond, exit: u64) -> Result<(), AsmError> {
     if cx.be.at_loop_end()
         && let Some((back, _)) = cx.be.loop_slot
     {
@@ -298,6 +314,21 @@ impl Backend for X64<'_> {
             cx.be.e.push_i32(k as i32);
         }
         cx.be.stubs = cx.be.e.pos();
+        // One entry per overflow-checked add or subtract that may undo itself on exit
+        // (`int_arith`), filled with `int3` until used.
+        let undoable = cx
+            .ir
+            .inst_refs()
+            .filter(|r| {
+                let ins = cx.ir.ins(*r);
+                matches!(ins.op(), IrOp::ADDOV | IrOp::SUBOV) && ins.t.is_guard()
+            })
+            .count();
+        cx.be.island_end = cx.be.e.pos();
+        for _ in 0..undoable {
+            cx.be.e.data(&[0xcc; ISLAND_ENTRY]);
+        }
+        cx.be.island = cx.be.e.pos();
         if cx.loopref.0 != 0 {
             let back = cx.be.e.jmp32_fixup();
             cx.be.loop_slot = Some((back, cx.be.e.pos()));
@@ -501,8 +532,29 @@ impl Backend for X64<'_> {
         downrec(cx, snapno, link)
     }
 
+    fn defers_snapshot(cx: &Asm<'_, Self>, r: IrRef) -> bool {
+        let ins = cx.ir.ins(r);
+        // `x + x` (and `x - x`): the undo would be `r - r = 0`; a constant left operand of a
+        // subtract is no register to undo into.
+        matches!(ins.op(), IrOp::ADDOV | IrOp::SUBOV)
+            && ins.ref1() != ins.ref2()
+            && !(ins.op() == IrOp::SUBOV && ins.ref1().is_const())
+            && cx.snapalloc
+            && cx.be.island + ISLAND_ENTRY <= cx.be.island_end
+    }
+
     fn head(cx: &mut Asm<'_, Self>) -> Result<(), AsmError> {
         let Some((parent, ids)) = cx.input.parent else {
+            // A side trace entered after its parent exit's full restore (no head, jit.md §11
+            // step B) checks its room first as well; a failure leaves through its own exit 0
+            // (snapshot 0 is its start, the state is in memory).
+            if let Some((top, frames)) = cx.input.room_check {
+                let ids = crate::trace::ParentExit {
+                    trace: cx.be.trace_id,
+                    exit: 0,
+                };
+                head_room(cx, ids, top, frames)?;
+            }
             return Ok(());
         };
         // An exit with sunk objects or wide ints first materialises and boxes them into their
@@ -534,8 +586,49 @@ impl Backend for X64<'_> {
         if parent.unsinks() {
             head_unsink(cx, ids)?;
         }
+        if let Some((top, frames)) = cx.input.room_check {
+            head_room(cx, ids, top, frames)?;
+        }
         Ok(())
     }
+}
+
+/// The very start of a side trace's head that needs more value-stack room or frames than
+/// every way into its parent guarantees (`Input::room_check`, jit.md §14 "Room"; emitted
+/// backwards): in program order `BASE + 8*top <= th.stack_end` and `th.depth + frames <=
+/// th.recursion_limit` through `r11`, else the parent exit `ids` through
+/// `x2_jit_unsink_handler` with [`crate::exit::HEAD_ROOM`] set in the exit number (it
+/// restores the parent's snapshot and leaves; nothing was written yet).
+fn head_room(
+    cx: &mut Cx<'_, '_>,
+    ids: crate::trace::ParentExit,
+    top: u32,
+    frames: u32,
+) -> Result<(), AsmError> {
+    let handler = crate::entry::unsink_handler_address() as u64;
+    let trace = i32::try_from(ids.trace).map_err(|_| AsmError::BadIr("trace id"))?;
+    let exit = (ids.exit | crate::exit::HEAD_ROOM).cast_signed();
+    let frames = i32::try_from(frames).map_err(|_| AsmError::BadIr("too many frames"))?;
+    let extent = slots_disp(top)?;
+    let stack_end = Mem::base(TH, Field::ThStackEnd.offset() as i32);
+    let limit = Mem::base(TH, Field::ThRecursionLimit.offset() as i32);
+    let th_depth = Mem::base(TH, Field::ThDepth.offset() as i32);
+    let e = &mut cx.be.e;
+    let fits = e.addr();
+    // The failure: the parent exit (the call does not return).
+    e.call_r(TMP);
+    e.load_imm(TMP, handler, true);
+    e.push_i32(trace);
+    e.push_i32(exit);
+    let fail = e.addr();
+    e.jcc(Cond::Be, fits).map_err(asm_error)?;
+    e.alu_rm(Alu::Cmp, Width::W32, TMP, limit);
+    e.alu_ri(Alu::Add, Width::W32, TMP, frames);
+    e.mov_rm(Width::W32, TMP, th_depth);
+    e.jcc(Cond::A, fail).map_err(asm_error)?;
+    e.alu_rm(Alu::Cmp, Width::W64, TMP, stack_end);
+    e.lea(Width::W64, TMP, Mem::base(BASE, extent));
+    Ok(())
 }
 
 /// The start of a side trace's head whose parent exit `ids` has sunk objects or wide ints
@@ -599,6 +692,10 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
     for (slot, value) in values {
         let slot = u16::try_from(slot).map_err(|_| AsmError::BadIr("slot out of range"))?;
         store_value(cx, slot_mem(slot), value)?;
+    }
+    if !link.check {
+        // The trace's head checked this room from the same BASE (`UpRecLink::check`).
+        return Ok(());
     }
     // Room for another pass from the new frame: the recursion depth and the stack (unsigned;
     // a failure leaves through the snapshot, and the interpreter makes the call and raises).
@@ -839,10 +936,7 @@ fn fusable_load(
             }
         }
         IrOp::ALOAD | IrOp::ILOAD => Some(mem_operand(cx, ins.ref1(), allow)?),
-        IrOp::XLOAD if ins.op2 & XLOAD_WIDTH == 3 => {
-            let at = cx.alloc1(ins.ref1(), allow)?;
-            Some(Mem::base(gpr(at), 0))
-        }
+        IrOp::XLOAD if ins.op2 & XLOAD_WIDTH == 3 => Some(mem_operand(cx, ins.ref1(), allow)?),
         _ => None,
     };
     Ok(mem)
@@ -1088,6 +1182,9 @@ fn int_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> 
         core::mem::swap(&mut a, &mut b);
     }
     let dst = cx.dest(r, GPRS)?;
+    if checked && X64::defers_snapshot(cx, r) {
+        return int_arith_undoable(cx, sub, dst, a, b);
+    }
     // `lea dst, [a + k]` keeps `a` without a move when no overflow check is needed.
     if !checked
         && let Some(k) = konst(cx.ir, b).and_then(|k| imm32(if sub { k.wrapping_neg() } else { k }))
@@ -1104,6 +1201,81 @@ fn int_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> 
     }
     alu(cx, if sub { Alu::Sub } else { Alu::Add }, gpr(dst), right);
     cx.left(dst, a)
+}
+
+/// An overflow-checked `dst = a ± b` whose snapshot is still unallocated
+/// ([`Backend::defers_snapshot`]): the operands get their registers first (`a` hinted to
+/// `dst`), then the snapshot, kept out of them. When `a` shares `dst` (a loop-carried value
+/// updated in place, `i += 1`), the overflow exit goes through an undo island entry that
+/// recovers `a` before the stub, instead of keeping a copy of `a` in another register.
+fn int_arith_undoable(
+    cx: &mut Cx<'_, '_>,
+    sub: bool,
+    dst: Reg,
+    a: IrRef,
+    b: IrRef,
+) -> Result<(), AsmError> {
+    let k = konst(cx.ir, b).and_then(imm32);
+    let right = match k {
+        Some(_) => None,
+        None => Some(cx.alloc1(b, GPRS.without(dst))?),
+    };
+    let allow = right.map_or(GPRS, |right| GPRS.without(right));
+    let left = hint_alloc(cx, a, dst, allow)?;
+    let keep = right.map_or(RegSet::EMPTY, RegSet::single);
+    cx.excluded = keep.with(dst).with(left);
+    let prepared = cx.snap_prep();
+    cx.excluded = RegSet::EMPTY;
+    prepared?;
+    let mut exit = cx.be.stub_addr(cx.snapno);
+    if left == dst {
+        exit = island_entry(cx, sub, dst, right, k.unwrap_or(0), exit)?;
+    }
+    guard_to(cx, Cond::O, exit)?;
+    let op = if sub { Alu::Sub } else { Alu::Add };
+    match right {
+        Some(right) => cx.be.e.alu_rr(op, Width::W64, gpr(dst), gpr(right)),
+        None => cx.be.e.alu_ri(op, Width::W64, gpr(dst), k.unwrap_or(0)),
+    }
+    cx.weak = cx.weak.without(left);
+    if left != dst {
+        cx.be.e.mov_rr(Width::W64, gpr(dst), gpr(left));
+    }
+    Ok(())
+}
+
+/// Fills the next undo island entry: in program order `dst ∓= right` (or `k`), recovering
+/// the operand an overflowed `dst ±= right` overwrote, then `jmp stub`; returns the entry's
+/// address, the overflow guard's target.
+fn island_entry(
+    cx: &mut Cx<'_, '_>,
+    sub: bool,
+    dst: Reg,
+    right: Option<Reg>,
+    k: i32,
+    stub: u64,
+) -> Result<u64, AsmError> {
+    let start = cx.be.island;
+    let end = start + ISLAND_ENTRY;
+    if end > cx.be.island_end {
+        return Err(AsmError::BadIr("undo island overflow"));
+    }
+    cx.be.island = end;
+    let undo = if sub { Alu::Add } else { Alu::Sub };
+    let (jumped, first) = cx
+        .be
+        .e
+        .emit_at(start, end, |e| {
+            let jumped = e.jmp32(stub);
+            match right {
+                Some(right) => e.alu_rr(undo, Width::W64, gpr(dst), gpr(right)),
+                None => e.alu_ri(undo, Width::W64, gpr(dst), k),
+            }
+            jumped
+        })
+        .map_err(asm_error)?;
+    jumped.map_err(asm_error)?;
+    Ok(cx.be.e.addr_of(first))
 }
 
 /// `imul` of raw i64.
@@ -1441,11 +1613,28 @@ fn floordiv_mod(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmErro
             guard(cx, Cond::O)?;
             cx.be.e.imul_rri(Width::W64, gpr(dst), rax, INT_SCALE);
         }
-        let done = cx.be.e.addr();
-        cx.be.e.alu_ri(Alu::Sub, Width::W64, rax, 1);
-        cx.be.e.jcc(Cond::Ns, done).map_err(asm_error)?;
-        cx.be.e.alu_rr(Alu::Xor, Width::W64, rdx, divisor);
-        cx.be.e.jcc(Cond::E, done).map_err(asm_error)?;
+        if konst(cx.ir, ins.ref2()).is_some_and(|k| k.cast_signed() > 0) {
+            // A positive constant divisor: a negative remainder takes one off the quotient
+            // (program order: `sar rdx, 63; add rax, rdx`).
+            cx.be.e.alu_rr(Alu::Add, Width::W64, rax, rdx);
+            cx.be.e.shift_ri(Shift::Sar, Width::W64, rdx, 63);
+        } else {
+            let done = cx.be.e.addr();
+            cx.be.e.alu_ri(Alu::Sub, Width::W64, rax, 1);
+            cx.be.e.jcc(Cond::Ns, done).map_err(asm_error)?;
+            cx.be.e.alu_rr(Alu::Xor, Width::W64, rdx, divisor);
+            cx.be.e.jcc(Cond::E, done).map_err(asm_error)?;
+        }
+    } else if konst(cx.ir, ins.ref2()).is_some_and(|k| k.cast_signed() > 0) {
+        // A positive constant divisor: a negative remainder takes it once (program order
+        // after the `test` below: `lea r11, [rdx + divisor]; cmovs rdx, r11`).
+        if dst != RDX {
+            cx.be.e.mov_rr(Width::W64, gpr(dst), rdx);
+        }
+        cx.be.e.cmov_rr(Cond::S, Width::W64, rdx, TMP);
+        let sum = Mem::indexed(rdx, divisor, Scale::S1, 0)
+            .ok_or(AsmError::BadIr("rsp as an index"))?;
+        cx.be.e.lea(Width::W64, TMP, sum);
     } else {
         if dst != RDX {
             cx.be.e.mov_rr(Width::W64, gpr(dst), rdx);
@@ -1457,10 +1646,15 @@ fn floordiv_mod(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmErro
         cx.be.e.mov_rr(Width::W64, TMP, rdx);
         cx.be.e.jcc(Cond::E, done).map_err(asm_error)?;
     }
-    cx.be.e.test_rr(Width::W64, rdx, rdx);
+    // (The flags of the remainder's sign: not needed by `sar`.)
+    if !(floordiv && konst(cx.ir, ins.ref2()).is_some_and(|k| k.cast_signed() > 0)) {
+        cx.be.e.test_rr(Width::W64, rdx, rdx);
+    }
     cx.be.e.idiv_r(Width::W64, divisor);
     cx.be.e.cqo();
-    if wide {
+    // A constant divisor is neither zero nor (for a wide one) -1 unless it is that constant.
+    let k = konst(cx.ir, ins.ref2());
+    if wide && k.is_none_or(|k| k == u64::MAX) {
         // Program order: `cmp divisor, -1; jne skip; cmp rax, 1; jo exit; skip:` (`rax - 1`
         // overflows exactly for `i64::MIN`).
         let skip = cx.be.e.addr();
@@ -1469,8 +1663,10 @@ fn floordiv_mod(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmErro
         cx.be.e.jcc(Cond::Ne, skip).map_err(asm_error)?;
         cx.be.e.alu_ri(Alu::Cmp, Width::W64, divisor, -1);
     }
-    guard_plain(cx, Cond::E)?;
-    cx.be.e.test_rr(Width::W64, divisor, divisor);
+    if k.is_none_or(|k| k == 0) {
+        guard_plain(cx, Cond::E)?;
+        cx.be.e.test_rr(Width::W64, divisor, divisor);
+    }
     cx.left(RAX, ins.ref1())
 }
 
@@ -1654,9 +1850,22 @@ fn slot_mem(slot: u16) -> Mem {
 
 /// The memory operand of address `at` (LuaJIT `asm_fuseahuref`): `FREF`/`IREF`/`AREF`
 /// without a register fuse into `[base + index*8 + disp]` (an `AREF` of an `FREF` fuses both
-/// levels); anything else is `[reg]`.
+/// levels), an `ADD ptr, k` without a register into `[base + k]` (frame and heap-frame slots;
+/// even across the loop, as on arm64: the base register replaces the address register);
+/// anything else is `[reg]`.
 fn mem_operand(cx: &mut Cx<'_, '_>, at: IrRef, allow: RegSet) -> Result<Mem, AsmError> {
     let ins = cx.ir.ins(at);
+    if !at.is_const()
+        && !has_reg(cx.reg(at))
+        && ins.op() == IrOp::ADD
+        && ins.t.base() == IrType::PTR
+        && !ins.ref1().is_const()
+        && let Some(disp) =
+            konst(cx.ir, ins.ref2()).and_then(|k| i32::try_from(k.cast_signed()).ok())
+    {
+        let base = cx.alloc1(ins.ref1(), allow)?;
+        return Ok(Mem::base(gpr(base), disp));
+    }
     if !at.is_const() && !has_reg(cx.reg(at)) && at > cx.fuseref {
         match ins.op() {
             IrOp::FREF => {
@@ -1782,10 +1991,6 @@ fn load(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
             let field = Field::from_u16(ins.op2).ok_or(AsmError::BadIr("unknown field"))?;
             let base = cx.alloc1(ins.ref1(), GPRS)?;
             Mem::base(gpr(base), field.offset() as i32)
-        }
-        IrOp::XLOAD => {
-            let base = cx.alloc1(ins.ref1(), GPRS)?;
-            Mem::base(gpr(base), 0)
         }
         _ => mem_operand(cx, ins.ref1(), GPRS)?,
     };
