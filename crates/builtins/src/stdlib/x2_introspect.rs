@@ -648,7 +648,7 @@ fn heap_census(rt: &mut Rt, _: Value) -> PyResult<Value> {
                 code_figures[0] += 1;
                 code_figures[1] += code.block_bytes();
                 code_figures[2] += code.sites_bytes();
-                code_figures[3] += 2 * code.canon().len() * size_of::<Ins>();
+                code_figures[3] += code.instruction_bytes();
                 code_figures[4] += size_of_val(code.consts());
                 code_figures[5] += code.position_bytes();
             }

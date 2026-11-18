@@ -35,25 +35,36 @@ placement, and PLAN.md D6 forbids per-instruction flag checks in the normal tabl
 - **Offsets and lines follow x2's code.** Offsets passed to callbacks are `2 * word offset`
   (`f_lasti` units), not CPython's byte offsets. `LINE`/`'line'` events fire for lines that
   have instructions in x2's code. The compiler emits CPython's line markers (`pass`, `try:`,
-  constant expression statements, `if`/`elif`/`while` on a literal, a docstring-only
-  function's `def` line, a `break`/`continue` jumping to the next instruction), so these
-  match. Still different: `if c: break` / `if c: continue` whose jump the optimiser folds
-  into the branch report no `break`/`continue` line, nor does an `if` body that is only
-  `pass` followed by `else:` report its `pass` line (the jump over the `else` that carries
-  it folds into the inverted branch; a lone `if x: pass` keeps it), a class body's implicit
-  return has no
-  line (`f_lineno` is `None` in its `'return'` event), and a multi-line expression may report
-  one line.
+  constant expression statements, a name expression statement, `if`/`elif`/`while` on a
+  literal, a docstring-only function's `def` line, a `break`/`continue` jumping to the next
+  instruction, a `break`/`continue`/`return` before the `finally` body or `__exit__` it
+  runs), so these match. Code the compiler generates follows CPython's `NO_LOCATION` model:
+  handler entries and cleanups have no position, and other generated instructions (the jump
+  or implicit return after a block, a class body's end) take the position of their single
+  predecessor (`propagate_line_numbers`). Jumps are threaded and branches inverted only over
+  `JMP`s on the same line or without one, so `if c: break` keeps its `break` line. An
+  exception leaving a frame through a generated cleanup shows the instruction that raised in
+  its `'return'` event (CPython's `RERAISE` restoring `lasti`). The frame's `MAKE_CELL`
+  prologue starts no line. Still different: a multi-line expression may report fewer lines
+  (CPython builds displays of 30 or more items with a `LIST_APPEND` per item on the
+  display's line, x2 fills a register window).
   `JUMP`/`BRANCH_*` events describe x2's branches (a `while` or `for` loop tests at the
-  bottom), so their count and offsets differ from CPython's. `RERAISE`/`EXCEPTION_HANDLED`
-  pairs from CPython's internal cleanup handlers (for example around `finally` or inside a
-  generator thrown into) follow x2's handler layout.
-- **`f_lineno` jumps** are allowed only where they are sound for registers and the
-  exception table: the target may not need more live temporaries than the current
-  position and must lie in the same exception-table region. Refused jumps raise
-  `ValueError` with CPython's message when one applies (`can't jump into the body of a for
-  loop`, `can't jump into an 'except' block as there's no exception`) and otherwise
-  `can't jump out of a 'try' or 'with' block`, which CPython would allow.
+  bottom), so their count and offsets differ from CPython's; a `JMP` CPython's layout does not
+  have (over handler code, out of a handler, into a loop's bottom test) has no position and
+  reports no `JUMP` (introspection shows it the position of the instruction before it), and
+  `code.co_branches()` lists exactly the branches `BRANCH_LEFT`/`BRANCH_RIGHT` report.
+  `RERAISE`/`EXCEPTION_HANDLED` pairs from CPython's internal cleanup handlers (for example
+  around `finally` or inside a generator thrown into) follow x2's handler layout.
+- **`f_lineno` jumps** follow CPython's stack model on registers: among the instructions
+  that start the target line (a `for` loop's test after its body excluded: CPython tests at
+  the loop's start), the jump takes the one with the most live temporaries of which every
+  temporary is live at the current position with the same origin (`compiler::origins`: the
+  opcode that wrote it on every path, or the handler's caught exception), as CPython
+  compares its stack entries' kinds. Leaving an `except` or `finally` handler restores the
+  handled exception it replaced. A refusal is explained by the target's innermost live
+  temporary: an iterator (`can't jump into the body of a for loop`), a caught exception
+  (`can't jump into an 'except' block as there's no exception`), anything else
+  (`incompatible stacks`). A jump from a yield's event abandons the yield, as CPython's.
 - **`f_locals`** of a traced function frame is a write-through `FrameLocalsProxy` (PEP 667,
   ADR 0044), as on CPython 3.13+; the earlier per-event snapshot is gone.
 - **`STOP_ITERATION`** is reported for a `for` loop over a Python generator that returned

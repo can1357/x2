@@ -48,6 +48,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use abi::{FUNC_SLOT, Ins, Op, Operands, Role, Thread, Value, Wide};
+use compiler::{LiveSets, Location, Origin, Origins};
 use objects::descr::{self, BoundMethod, NativeEntry};
 use objects::list::{self, List};
 use objects::tuple::{self, Tuple};
@@ -165,6 +166,10 @@ struct Shadow {
     prev_line: u32,
     /// A call of a callable that is not a Python function is in progress at `prev_pc`.
     pending: bool,
+    /// Word offset of the last instruction that raised in the frame, a re-raise without a
+    /// position aside, or [`NO_PC`]: CPython's cleanup handlers re-raise with the `lasti`
+    /// they saved, so an exception leaving through one shows that instruction.
+    raised: u32,
 }
 
 /// What the driver does after [`before_instruction`].
@@ -608,6 +613,7 @@ fn sync_shadow(vm: &mut VmThread) -> PyResult<()> {
             prev_pc: offset,
             prev_line: line_of(&code, offset),
             pending: false,
+            raised: NO_PC,
         };
         // A kept frame's position is stale: it ran unobserved since it was last seen.
         if index < common {
@@ -692,11 +698,58 @@ fn has_jump(op: Op) -> bool {
     operand || info.x == Some(Role::Jump)
 }
 
+/// The word offset the jump of the instruction at `offset` targets (its D field or X word),
+/// relative to the next instruction as encoded.
+fn jump_target(code: &Code, offset: u32, decoded: Decoded) -> Option<u32> {
+    let canon = code.canon();
+    let first = *canon.get(offset as usize)?;
+    let wide = first.op() == Some(Op::WIDE);
+    let core_at = offset as usize + usize::from(wide);
+    let core = *canon.get(core_at)?;
+    let info = decoded.op.info();
+    let displacement = if info.x == Some(Role::Jump) {
+        canon.get(core_at + 1)?.x_displacement()
+    } else if matches!(info.operands, Operands::Ad { d: Role::Jump, .. }) {
+        if wide {
+            Wide::new(first, core).sd()
+        } else {
+            core.sd()
+        }
+    } else {
+        return None;
+    };
+    u32::try_from(i64::from(offset + decoded.len) + displacement as i64).ok()
+}
+
+/// The branches `BRANCH_LEFT`/`BRANCH_RIGHT` report, as `code.co_branches()` lists them.
+///
+/// Each is `(source, left, right)` word offsets. Left is the fall-through, except for a `for`
+/// loop's `ITER_NEXT`, which continues the loop by jumping back.
+pub fn branches(code: &Code) -> Vec<(u32, u32, u32)> {
+    let mut found = Vec::new();
+    let mut offset = 0;
+    while let Some(decoded) = decode(code, offset) {
+        let next = offset + decoded.len;
+        let branch = has_jump(decoded.op)
+            && !matches!(decoded.op, Op::JMP | Op::SEND | Op::TRY_COUNT_RANGE_BIT);
+        if branch && let Some(target) = jump_target(code, offset, decoded) {
+            if decoded.op == Op::ITER_NEXT {
+                found.push((offset, target, next));
+            } else {
+                found.push((offset, next, target));
+            }
+        }
+        offset = next;
+    }
+    found
+}
+
 /// The source line of the instruction at `offset` for line events: 0 for the prologue
-/// (`ENTER`, `RESUME`) and instructions without a position.
+/// (`ENTER`, `MAKE_CELL`, `RESUME`: CPython's code before `_co_firsttraceable` and its
+/// `RESUME` start no line) and instructions without a position.
 fn line_of(code: &Code, offset: u32) -> u32 {
     match decode(code, offset).map(|decoded| decoded.op) {
-        Some(Op::ENTER | Op::RESUME) | None => 0,
+        Some(Op::ENTER | Op::MAKE_CELL | Op::RESUME) | None => 0,
         Some(_) => code.location(offset).line,
     }
 }
@@ -855,6 +908,17 @@ fn instruction_events(
                 }
                 Op::YIELD => {
                     emit(vm, Event::PyYield, index, offset, &[reg(base, decoded.a)])?;
+                    // A jump from the yield's event abandons the yield: CPython continues at
+                    // the new line instead of suspending.
+                    if let Some(target) = vm.trace.jump.take()
+                        && alive(vm, index)
+                    {
+                        offset = target;
+                        let frame = &mut vm.trace.frames[index];
+                        frame.prev_pc = NO_PC;
+                        frame.prev_line = line_of(&code, target);
+                        continue;
+                    }
                     if alive(vm, index) {
                         clear_shadow(vm, index);
                     }
@@ -885,6 +949,7 @@ fn enter_frame(vm: &mut VmThread, base: *mut Value, code: &Code, offset: u32) ->
         prev_pc: NO_PC,
         prev_line,
         pending: false,
+        raised: NO_PC,
     });
     let event = if offset == 0 {
         Event::PyStart
@@ -932,6 +997,8 @@ fn transfer_events_at(
     let base = vm.trace.frames[index].base;
     let destination = small_int(offset * 2);
     match decoded.op {
+        // A generated `JMP` without a position stands for no jump in CPython's layout.
+        Op::JMP if code.location(prev) == Location::NONE => Ok(()),
         Op::JMP => emit(vm, Event::Jump, index, prev, &[destination]),
         Op::SEND => {
             // CPython reports only a generator or coroutine delegate's return (other
@@ -1167,6 +1234,7 @@ pub fn on_raise(vm: &mut VmThread, base: *mut Value, pc: u32, reraise: bool) {
                 prev_pc: pc,
                 prev_line: line,
                 pending: false,
+                raised: NO_PC,
             });
             emit(vm, Event::PyThrow, index, pc, &[exception])?;
             index
@@ -1180,6 +1248,9 @@ pub fn on_raise(vm: &mut VmThread, base: *mut Value, pc: u32, reraise: bool) {
             if !alive(vm, index) {
                 return Ok(());
             }
+        }
+        if !reraise || line_of(&code_of(base), pc) != 0 {
+            vm.trace.frames[index].raised = pc;
         }
         let event = if reraise {
             Event::Reraise
@@ -1223,7 +1294,15 @@ pub fn on_unwind(vm: &mut VmThread, base: *mut Value, pc: u32) {
         let Some(index) = find(vm, base) else {
             return Ok(());
         };
-        let result = emit(vm, Event::PyUnwind, index, pc, &[exception]);
+        // Leaving through generated cleanup (no position), the frame shows the instruction
+        // that raised, as CPython's `RERAISE` restoring the saved `lasti`.
+        let raised = vm.trace.frames[index].raised;
+        let at = if raised != NO_PC && line_of(&code_of(base), pc) == 0 {
+            raised
+        } else {
+            pc
+        };
+        let result = emit(vm, Event::PyUnwind, index, at, &[exception]);
         if vm.trace.active {
             clear_shadow(vm, index.min(vm.trace.frames.len()));
         }
@@ -1281,10 +1360,12 @@ fn emit(
         return Ok(());
     }
     let outer = vm.trace.current.replace((event, index));
-    // A resumed generator's frame object reads its position from the published PC: while
+    // A running generator's frame object reads its position from the published PC: while
     // `PY_RESUME` is delivered it shows the suspending `YIELD`, as CPython's frame shows the
-    // yield's line at a resume ([`frame_offset`]).
-    let resumed = event == Event::PyResume && vm.trace.frames[index].base == vm.rt.th.base;
+    // yield's line at a resume ([`frame_offset`]), and while `PY_UNWIND` is the instruction
+    // that raised ([`on_unwind`]).
+    let resumed = matches!(event, Event::PyResume | Event::PyUnwind)
+        && vm.trace.frames[index].base == vm.rt.th.base;
     let published = vm.rt.th.pc;
     if resumed {
         vm.rt.th.pc = code.at(frame_offset(vm, index, event, offset));
@@ -1745,7 +1826,13 @@ pub fn set_f_lineno(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<
             format!("line {line} comes before the current code block"),
         ));
     }
-    let Some(target) = jump_target(&code, line) else {
+    let starts = line_starts(&code);
+    let Some(target_line) = starts
+        .iter()
+        .map(|&(_, at)| at)
+        .filter(|&at| i64::from(at) >= line)
+        .min()
+    else {
         return Err(vm.rt.raise(
             Exc::ValueError,
             format!("line {line} comes after the current code block"),
@@ -1757,41 +1844,99 @@ pub fn set_f_lineno(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<
             .rt
             .raise(Exc::ValueError, "can only jump from a 'line' trace event"));
     }
-    if code.live_top(target) > code.live_top(from) {
-        return Err(vm
-            .rt
-            .raise(Exc::ValueError, "can't jump into the body of a for loop"));
-    }
-    let region = |pc: u32| {
-        code.handler_at(pc)
-            .map(|entry| (entry.start, entry.end, entry.target))
+    let missing = "cannot find bytecode for specified line";
+    let (Some(live), Some(origins)) = (code.live_sets(), code.origins()) else {
+        return Err(vm.rt.raise(Exc::ValueError, missing));
     };
-    if region(target) != region(from) {
-        let message = if region(target).is_some() {
-            "can't jump into an 'except' block as there's no exception"
-        } else {
-            "can't jump out of a 'try' or 'with' block"
+    let Some(source) = live.index_of(from) else {
+        return Err(vm.rt.raise(Exc::ValueError, missing));
+    };
+    // CPython's stack check: of the instructions starting the line, the one whose stack
+    // entries the current position has, the deepest first. Here every temporary live at the
+    // target must be live here with the same origin (an iterator, a caught exception, a
+    // context manager's exit, ...). A `for` loop's test after its body (`ITER_NEXT`) is no
+    // target: CPython tests at the loop's start, so a jump to the `for` line starts it anew.
+    let mut best: Option<(u32, usize)> = None;
+    let mut refusal = None;
+    for &(offset, at) in &starts {
+        let op = decode(&code, offset).map(|decoded| decoded.op);
+        let Some(target) = live
+            .index_of(offset)
+            .filter(|_| at == target_line && op != Some(Op::ITER_NEXT))
+        else {
+            continue;
         };
-        return Err(vm.rt.raise(Exc::ValueError, message));
+        let kept = |reg: u32| {
+            let origin = origins.origin(target, reg);
+            origin != Origin::Unknown
+                && live.contains(source, reg)
+                && origins.origin(source, reg) == origin
+        };
+        if temporaries(live, target).all(kept) {
+            let depth = temporaries(live, target).count();
+            if best.is_none_or(|(_, deepest)| depth > deepest) {
+                best = Some((offset, depth));
+            }
+        } else if refusal.is_none() {
+            refusal = Some(incompatible(live, &origins, target));
+        }
     }
+    let Some((target, _)) = best else {
+        return Err(vm.rt.raise(Exc::ValueError, refusal.unwrap_or(missing)));
+    };
+    // What the jump leaves: a handler body's saved exception becomes the handled one again
+    // (CPython pops the exception it kept on the stack), from the outermost handler left.
+    let saved = |reg: &u32| origins.origin(source, *reg) == Origin::Op(Op::EXC_ENTER);
+    let left = live.index_of(target).and_then(|target| {
+        temporaries(live, source)
+            .filter(saved)
+            .find(|&reg| !live.contains(target, reg))
+    });
     bind_unbound_locals(vm, base, &code)?;
+    if let Some(saved) = left {
+        vm.set_top_handled(reg(base, saved as usize));
+    }
     vm.trace.jump = Some(target);
     crate::traceback::set_frame_offset(&vm.rt, this, target);
     Ok(())
 }
 
-/// The first instruction of the first line at or after `line` that has code.
-fn jump_target(code: &Code, line: i64) -> Option<u32> {
-    let mut best: Option<(u32, u32)> = None;
+/// The instructions that start a line, as CPython's `marklines`: `(offset, line)` wherever
+/// the line differs from the last line seen before it in code order; instructions without a
+/// line (the prologue, generated code) are skipped.
+fn line_starts(code: &Code) -> Vec<(u32, u32)> {
+    let mut starts = Vec::new();
+    let mut last = 0;
     let mut offset = 0;
     while let Some(decoded) = decode(code, offset) {
-        let at = line_of(code, offset);
-        if at != 0 && i64::from(at) >= line && best.is_none_or(|(best_line, _)| at < best_line) {
-            best = Some((at, offset));
+        let line = line_of(code, offset);
+        if line != 0 && line != last {
+            starts.push((offset, line));
+            last = line;
         }
         offset += decoded.len;
     }
-    best.map(|(_, offset)| offset)
+    starts
+}
+
+/// The temporaries live on entry to instruction `index`, innermost (highest) last.
+fn temporaries(live: &LiveSets, index: usize) -> impl Iterator<Item = u32> + '_ {
+    live.registers(index).filter(|&reg| reg >= live.nlocals())
+}
+
+/// Why a jump to instruction `target` is refused, after CPython's description of the top of
+/// the target's stack: the target's innermost live temporary.
+fn incompatible(live: &LiveSets, origins: &Origins, target: usize) -> &'static str {
+    match temporaries(live, target)
+        .last()
+        .map(|reg| origins.origin(target, reg))
+    {
+        Some(Origin::Op(Op::GET_ITER | Op::GET_AITER)) => "can't jump into the body of a for loop",
+        Some(Origin::Caught | Origin::Op(Op::EXC_ENTER)) => {
+            "can't jump into an 'except' block as there's no exception"
+        }
+        _ => "incompatible stacks",
+    }
 }
 
 /// CPython 3.14 binds every unbound local to `None` before a jump and warns

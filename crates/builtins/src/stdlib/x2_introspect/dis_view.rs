@@ -811,6 +811,7 @@ fn build(
     let opmap = get(rt, module, "_all_opmap")?;
     let result = list::from_slice(rt, &[])?;
     let list = Gc::<List>::exact(result).expect("a list");
+    let shown = code.shown_locations();
     for row in &rows {
         let opname = intern::intern_static(rt, row.opname)?;
         let opcode = container::getitem(rt, opmap, opname)?;
@@ -827,8 +828,8 @@ fn build(
             ));
         };
         let start_offset = int::from_i64(rt, row.start_offset as i64)?;
-        let location = code.location(row.word as u32);
-        let starts_line = row.word == 0 || code.location(row.word as u32 - 1).line != location.line;
+        let location = shown[row.word];
+        let starts_line = row.word == 0 || shown[row.word - 1].line != location.line;
         let line_number = if location.line == 0 {
             Value::NONE
         } else {
@@ -875,8 +876,8 @@ fn line_starts(rt: &mut Rt, code: Gc<Code>) -> PyResult<Value> {
     let result = dict::new(rt)?;
     let table = Gc::<Dict>::exact(result).expect("a dict");
     let mut previous = None;
-    for pc in 0..code.canon().len() {
-        let line = code.location(pc as u32).line;
+    for (pc, location) in code.shown_locations().iter().enumerate() {
+        let line = location.line;
         if previous == Some(line) {
             continue;
         }
