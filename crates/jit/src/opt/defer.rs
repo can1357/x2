@@ -5,34 +5,64 @@
 //! from the trace and written by the exits instead.
 //!
 //! A location (`FSTORE` through `FREF o f`, `ISTORE` through `IREF o i`) qualifies when the
-//! trace has a `LOOP` and exactly two stores to it, one in the pre-roll (`s0` of `v0`) and its
-//! copy in the body (`s1` of `v1`) with `PHI v0 v1` (or `v0 == v1`); `o` is a constant or a
-//! pre-roll value that is no `PHI` and no allocation; and nothing after `s0` may observe the
-//! location: no `CALLL`/`CALLA`/`CALLS`/`CALLG` (a helper or the interpreter could read it), no
+//! trace has a `LOOP` and stores to it on both sides of it, the last one of the pre-roll
+//! (of `v0`) and the last one of the body (of `v1`) with `PHI v0 v1` (or `v0 == v1`); `o` is a
+//! constant or a pre-roll value that is no `PHI` and no allocation; and nothing after the
+//! first deferred store `s0` may observe the location: no `CALLL`/`CALLA`/`CALLS`/`CALLG` (a helper or the interpreter could read it), no
 //! load and no other store that may alias it (`opt::mem::alias`), and no allocation (a
 //! collection there would read the object's stale memory, e.g. a list's `len`), and no later
 //! snapshot holds a sunk or wide (`i64`) entry (its exit allocates). Nothing can collect
-//! while a store is pending, so the collector never sees stale memory. Both stores
+//! while a store is pending, so the collector never sees stale memory. An inline value that
+//! is only stored floats is the exception to the last two: its memory keeps the valid older
+//! value, which the (non-moving) collector traces as it would have before the trace, and a
+//! float needs no barrier; so allocations and allocating exits may come while it is pending. All its stores
 //! then get `RID_SINK` (no code), and every snapshot after `s0` gets a deferred-store entry at
-//! the front of its map: `v0` up to `s1` (in the body the `PHI`'s current value), `v1` after
-//! it. An exit writes those entries into memory (with the write barrier) before the
+//! the front of its map: the value of the last store before it (in the body, up to the
+//! body's first store, `v0`: the `PHI`'s current value). When something in the pre-roll does
+//! observe the location (a load of another object's attribute before the guard that tells
+//! the two objects apart), only the body's stores are deferred: the pre-roll writes memory,
+//! `s0` is the body's first store, and the body's snapshots get the entries. At most
+//! [`MAX_DEFERRED`] locations are deferred (each adds an entry to every later snapshot). An exit writes those entries into memory (with the write barrier) before the
 //! interpreter resumes, so memory is exactly as if the stores had run.
 
 use super::mem::{Alias, Loc, alias_at, load_loc, store_loc};
 use crate::ir::sunk::{exit_allocates, is_alloc};
-use crate::ir::{Field, IrBuf, IrOp, IrRef, RID_NONE, RID_SINK, SnapEntry, StoreTarget};
+use crate::ir::{
+    Field, IrBuf, IrOp, IrRef, IrType, RID_NONE, RID_SINK, SnapEntry, StoreTarget,
+};
+
+/// Most locations of a trace whose stores are deferred.
+pub const MAX_DEFERRED: usize = 32;
 
 /// One deferred location.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Deferred {
     /// The object.
     object: IrRef,
     /// The field or inline slot.
     target: StoreTarget,
-    /// The pre-roll store and its value.
-    first: (IrRef, IrRef),
-    /// The body store and its value.
-    second: (IrRef, IrRef),
+    /// Its deferred stores in trace order, each with its value.
+    stores: Vec<(IrRef, IrRef)>,
+    /// When only the body's stores are deferred: `LOOP`, and the value the body starts with
+    /// (the pre-roll's last, the `PHI`'s current value).
+    body: Option<(IrRef, IrRef)>,
+}
+
+impl Deferred {
+    /// The value memory would hold at a snapshot whose first instruction is `ins`: that of
+    /// the last deferred store before it; `None` where no store is pending.
+    fn value_at(&self, ins: IrRef) -> Option<IrRef> {
+        let stored = self
+            .stores
+            .iter()
+            .rev()
+            .find_map(|&(store, value)| (store < ins).then_some(value));
+        match self.body {
+            // (The snapshot at `LOOP` covers the body's first guards.)
+            Some((loop_ref, carried)) => (ins >= loop_ref).then_some(stored.unwrap_or(carried)),
+            None => stored,
+        }
+    }
 }
 
 /// The object and target of a field or inline store, if it is one.
@@ -55,8 +85,60 @@ fn place(buf: &IrBuf, r: IrRef) -> Option<(IrRef, StoreTarget, Loc)> {
     }
 }
 
-/// Whether the instruction at `r` may observe memory at `loc` (other than the stores `own`).
-fn observes(buf: &IrBuf, r: IrRef, loc: Loc, own: (IrRef, IrRef)) -> bool {
+/// The identity guards of a trace: `(a, b, guard)` for every guard `NE a b` on two heap
+/// refs. (The pass runs in register mode, where `opt::mem` cannot walk the `NE` chain.)
+fn identity_guards(buf: &IrBuf, refs: &[IrRef]) -> Vec<(IrRef, IrRef, IrRef)> {
+    refs.iter()
+        .filter_map(|&r| {
+            let ins = buf.ins(r);
+            let (a, b) = (ins.ref1(), ins.ref2());
+            let heap = |x: IrRef| buf.ty(x).is_heap();
+            (ins.op() == IrOp::NE && ins.t.is_guard() && heap(a) && heap(b)).then_some((a, b, r))
+        })
+        .collect()
+}
+
+/// Whether the access `other` at `r` may touch `loc`: `opt::mem`'s answer, and for the same
+/// field or inline value of two objects, `No` after a guard that they are two (jit-ir.md
+/// §5.5 "Identity guards": the refs are SSA values, so the guard holds from there on, and a
+/// body copy of a guard on loop-carried refs stands before the body's accesses).
+fn may_touch(
+    buf: &IrBuf,
+    guards: &[(IrRef, IrRef, IrRef)],
+    loc: Loc,
+    other: Loc,
+    r: IrRef,
+) -> bool {
+    if alias_at(buf, loc, other, Some(r)) == Alias::No {
+        return false;
+    }
+    let (a, b) = match (loc, other) {
+        (
+            Loc::Inline {
+                obj: a, index: i, ..
+            },
+            Loc::Inline {
+                obj: b, index: j, ..
+            },
+        ) if i == j => (a, b),
+        (Loc::Field { obj: a, field: f }, Loc::Field { obj: b, field: g }) if f == g => (a, b),
+        _ => return true,
+    };
+    !guards
+        .iter()
+        .any(|&(x, y, guard)| guard < r && ((x, y) == (a, b) || (x, y) == (b, a)))
+}
+
+/// Whether the instruction at `r` may observe memory at `loc` (other than the stores `own`);
+/// `tolerant` when a collection may run while the location's stores are pending.
+fn observes(
+    buf: &IrBuf,
+    guards: &[(IrRef, IrRef, IrRef)],
+    r: IrRef,
+    loc: Loc,
+    own: &[IrRef],
+    tolerant: bool,
+) -> bool {
     let ins = buf.ins(r);
     match ins.op() {
         // A helper that reads only set and immutable memory sees a pending store only into a
@@ -71,15 +153,13 @@ fn observes(buf: &IrBuf, r: IrRef, loc: Loc, own: (IrRef, IrRef)) -> bool {
         IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG => true,
         // A collection reads the object as memory has it (a list's `len` decides which items
         // it traces, an instance's `hdr.aux` its bound slots): no store may be pending there.
-        op if is_alloc(op) => true,
+        op if is_alloc(op) => !tolerant,
         IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => {
-            load_loc(buf, ins).is_none_or(|other| alias_at(buf, loc, other, Some(r)) != Alias::No)
+            load_loc(buf, ins).is_none_or(|other| may_touch(buf, guards, loc, other, r))
         }
         IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => {
-            r != own.0
-                && r != own.1
-                && store_loc(buf, ins)
-                    .is_none_or(|other| alias_at(buf, loc, other, Some(r)) != Alias::No)
+            !own.contains(&r)
+                && store_loc(buf, ins).is_none_or(|other| may_touch(buf, guards, loc, other, r))
         }
         _ => false,
     }
@@ -117,39 +197,68 @@ pub fn defer_stores(buf: &mut IrBuf) -> usize {
             None => groups.push((object, target, loc, vec![r])),
         }
     }
+    let guards = identity_guards(buf, &refs);
     let mut deferred = Vec::new();
     for (object, target, loc, stores) in groups {
-        let &[s0, s1] = stores.as_slice() else {
+        if deferred.len() == MAX_DEFERRED {
+            break;
+        }
+        let (Some(&s0), Some(&last)) = (stores.first(), stores.last()) else {
+            continue;
+        };
+        // (The stores are in trace order: the last one before `LOOP` ends the pre-roll's.)
+        let Some(&before) = stores.iter().rev().find(|&&store| store < loop_ref) else {
             continue;
         };
         let invariant = object.is_const()
             || (object < loop_ref && !buf.ty(object).is_phi() && !is_alloc(buf.op(object)));
-        if !(s0 < loop_ref && loop_ref < s1 && invariant) {
+        if !(loop_ref < last && invariant) {
             continue;
         }
-        let (v0, v1) = (buf.ins(s0).ref2(), buf.ins(s1).ref2());
+        let (v0, v1) = (buf.ins(before).ref2(), buf.ins(last).ref2());
         if v0 != v1 && !phis.contains(&(v0, v1)) {
             continue;
         }
-        // An exit that allocates before writing its deferred stores (a sunk object, a wide
-        // int's box) would collect over the same stale memory: no such entry may share a
-        // snapshot with the deferred ones.
-        let allocating_exit = buf
-            .snaps()
-            .iter()
-            .enumerate()
-            .any(|(n, snap)| snap.ins > s0 && exit_allocates(buf, buf.snap_entries(n as u32)));
-        let blocked = allocating_exit
-            || refs
+        // An inline value only ever stored floats keeps a valid older value in memory.
+        let tolerant = matches!(loc, Loc::Inline { .. })
+            && stores
                 .iter()
-                .filter(|r| **r > s0)
-                .any(|&r| observes(buf, r, loc, (s0, s1)));
-        if !blocked {
+                .all(|&store| buf.ty(buf.ins(store).ref2()).base() == IrType::FLT);
+        // Whether the stores `own` can be pending from instruction `from` on: nothing after
+        // it observes the location, and no exit after it allocates before writing its
+        // deferred stores (a sunk object, a wide int's box: it would collect over the same
+        // stale memory).
+        let pending = |own: &[IrRef], from: IrRef| {
+            let allocating_exit = !tolerant
+                && buf.snaps().iter().enumerate().any(|(n, snap)| {
+                    snap.ins > from && exit_allocates(buf, buf.snap_entries(n as u32))
+                });
+            !allocating_exit
+                && !refs
+                    .iter()
+                    .filter(|r| **r > from)
+                    .any(|&r| observes(buf, &guards, r, loc, own, tolerant))
+        };
+        let valued = |own: &[IrRef]| -> Vec<(IrRef, IrRef)> {
+            own.iter()
+                .map(|&store| (store, buf.ins(store).ref2()))
+                .collect()
+        };
+        let inside: Vec<IrRef> = stores.iter().copied().filter(|&r| r > loop_ref).collect();
+        if pending(&stores, s0) {
             deferred.push(Deferred {
                 object,
                 target,
-                first: (s0, v0),
-                second: (s1, v1),
+                stores: valued(&stores),
+                body: None,
+            });
+        // (From `LOOP` itself: its snapshot covers the body's first guards.)
+        } else if pending(&inside, IrRef(loop_ref.0 - 1)) {
+            deferred.push(Deferred {
+                object,
+                target,
+                stores: valued(&inside),
+                body: Some((loop_ref, v0)),
             });
         }
     }
@@ -165,7 +274,7 @@ pub fn defer_stores(buf: &mut IrBuf) -> usize {
         buf.sink_tags = true;
     }
     for d in &deferred {
-        for store in [d.first.0, d.second.0] {
+        for &(store, _) in &d.stores {
             if let Some(ins) = buf.ins_mut(store) {
                 ins.set_regsp(RID_SINK, 0);
             }
@@ -176,21 +285,13 @@ pub fn defer_stores(buf: &mut IrBuf) -> usize {
         let ins = starts[n as usize];
         deferred
             .iter()
-            .filter(|d| d.first.0 < ins)
-            .map(|d| {
-                let value = if d.second.0 < ins {
-                    d.second.1
-                } else {
-                    d.first.1
-                };
-                SnapEntry::store(d.object, d.target, value)
-            })
+            .filter_map(|d| Some(SnapEntry::store(d.object, d.target, d.value_at(ins)?)))
             .collect()
     });
     if added.is_err() {
         // The maps did not change; keep the stores.
         for d in &deferred {
-            for store in [d.first.0, d.second.0] {
+            for &(store, _) in &d.stores {
                 if let Some(ins) = buf.ins_mut(store) {
                     ins.set_regsp(RID_NONE, 0);
                 }

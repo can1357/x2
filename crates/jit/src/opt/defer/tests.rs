@@ -2,6 +2,7 @@
 //! and differential runs of deferred against plain traces on the reference interpreter.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use abi::Value;
 
@@ -373,4 +374,207 @@ fn set_membership_tests_do_not_observe_deferred_stores() {
     let mut deferred = parse(&text).expect("parses");
     assert_eq!(defer_stores(&mut deferred), 2);
     assert!(verify(&deferred, None).is_err());
+}
+
+// ── several stores per iteration, floats in inline values ──────────────────────────────────
+
+/// An instance with two inline values.
+const CELL: u64 = 0x5000;
+
+/// `while cell.a < limit: cell.a += 1.0; (guard) cell.a += step` on a float inline value, the
+/// way the recorder leaves it: two stores to one location in every iteration, a guard between
+/// them. `extra` instructions (written `> tuple NEWTUPLE #1`, each under a snapshot of its
+/// own) come before the loop test, whose snapshot also holds the entries `tail`.
+fn twice_plain(extra: &[&str], tail: &str) -> String {
+    let mut text = format!(
+        "trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 obj KOBJ {CELL:#x}
+k K006 flt KFLT 0x3ff0000000000000
+k K008 flt KFLT 0x408f400000000000
+k K010 i64 KI64 7
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 ptr IREF K004 #0
+0003 > flt ILOAD 0002
+0004 flt ADD 0003 K006
+0005 nil ISTORE 0002 0004
+snap 1 ins 0006 pc 5 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0006 > flt SLOAD #0 #0x1
+0007 > nil GT 0006 0004
+0008 flt ADD 0004 0006
+0009 nil ISTORE 0002 0008
+"
+    );
+    let (mut snap, mut ins) = (2, 10);
+    let head = |snap: i32, ins: i32, pc: i32, entries: &str| {
+        format!("snap {snap} ins {ins:04} pc {pc} top 2 depth 0 flags 0 count 0 mcofs 0 [ {entries}]\n")
+    };
+    for instruction in extra {
+        text += &head(snap, ins, 6, "");
+        let _ = writeln!(text, "{ins:04} {instruction}");
+        snap += 1;
+        ins += 1;
+    }
+    text += &head(snap, ins, 6, tail);
+    let _ = writeln!(text, "{ins:04} > nil LT 0008 K008");
+    text += &head(snap + 1, ins + 1, 4, "");
+    text
+}
+
+/// `text` after the loop optimisation with the recorder's optimiser.
+fn looped(text: &str) -> IrBuf {
+    let mut buf = parse(text).unwrap_or_else(|error| panic!("{error}\n{text}"));
+    let mut opt = crate::opt::Opt::new();
+    opt.set_mem(Box::new(crate::opt::mem::Mem::new(crate::helpers::table())));
+    crate::opt::loop_::optimize(&mut buf, &mut opt).expect("loops");
+    verify(&buf, None).expect("verifies");
+    buf
+}
+
+/// Runs `buf` with the limit `step` in slot 0 and the cell's first value at `start`; the exit
+/// and the cell's value afterwards.
+fn run_cell(buf: &IrBuf, start: f64, step: f64) -> (String, u64) {
+    let mut memory = Memory::default();
+    memory.store(CONFIG.base, Width::W64, step.to_bits());
+    let cell = CELL + u64::from(crate::ir::field::inline_value_offset(0));
+    memory.store(cell, Width::W64, start.to_bits());
+    let outcome = interp::run(buf, &mut memory, &CONFIG).expect("runs");
+    let summary = match outcome {
+        Outcome::Exit(exit) => format!("{:?} pc {} {:?}", exit.kind, exit.pc, exit.slots),
+        Outcome::Limit { iterations } => format!("limit {iterations}"),
+    };
+    (summary, memory.load(cell, Width::W64))
+}
+
+#[test]
+fn every_store_of_an_iteration_moves_to_the_exits() {
+    let plain = looped(&twice_plain(&[], ""));
+    let mut deferred = plain.clone();
+    assert_eq!(defer_stores(&mut deferred), 1);
+    verify(&deferred, None).expect("deferred verifies");
+    let stores: Vec<IrRef> = deferred
+        .inst_refs()
+        .filter(|&r| deferred.op(r) == IrOp::ISTORE)
+        .collect();
+    assert_eq!(stores.len(), 4, "{}", crate::ir::dump::dump(&deferred));
+    for store in stores {
+        assert_eq!(deferred.ins(store).r(), RID_SINK);
+    }
+    // Leaving at the guard between the two stores of the pre-roll or of a later iteration,
+    // at the loop test, and never (the limit): memory is what the plain loop leaves.
+    for (start, step) in [(0.0, 0.5), (0.0, 3.0), (5.0, 7.25), (990.0, 4.0), (2.0, 2.5), (0.0, 1e9)] {
+        assert_eq!(
+            run_cell(&plain, start, step),
+            run_cell(&deferred, start, step),
+            "{start} {step}\n{}",
+            crate::ir::dump::dump(&deferred)
+        );
+    }
+}
+
+#[test]
+fn float_inline_stores_stay_pending_across_collections() {
+    // An allocation in the loop and a wide int in a snapshot (its exit boxes it): a float in
+    // an inline value defers all the same, since memory keeps a value the collector can
+    // trace; and the result verifies.
+    let mut deferred = looped(&twice_plain(&["> tuple NEWTUPLE #1"], "1:K010 "));
+    assert_eq!(defer_stores(&mut deferred), 1);
+    verify(&deferred, None).expect("deferred verifies");
+    // A call may read the value: nothing is deferred past one.
+    let mut kept = looped(&twice_plain(&["val CALLS K004 call:0"], ""));
+    assert_eq!(defer_stores(&mut kept), 0);
+}
+
+/// `while cell.a < limit: cell.a += 1.0; cell.a += other.a` with `other` in slot 1: the
+/// pre-roll loads `other.a` after the first store and only then guards the two objects
+/// apart.
+fn other_plain() -> String {
+    format!(
+        "trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 obj KOBJ {CELL:#x}
+k K006 flt KFLT 0x3ff0000000000000
+k K008 flt KFLT 0x408f400000000000
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 ptr IREF K004 #0
+0003 > flt ILOAD 0002
+0004 flt ADD 0003 K006
+0005 nil ISTORE 0002 0004
+snap 1 ins 0006 pc 5 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0006 > obj SLOAD #1 #0x1
+0007 ptr IREF 0006 #0
+0008 > flt ILOAD 0007
+0009 > nil NE 0006 K004
+0010 flt ADD 0004 0008
+0011 nil ISTORE 0002 0010
+snap 2 ins 0012 pc 6 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0012 > nil LT 0010 K008
+snap 3 ins 0013 pc 4 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+"
+    )
+}
+
+#[test]
+fn a_pre_roll_observer_leaves_the_body_stores_deferred() {
+    const OTHER: u64 = 0x6000;
+    let plain = looped(&other_plain());
+    let mut deferred = plain.clone();
+    assert_eq!(defer_stores(&mut deferred), 1);
+    verify(&deferred, None).expect("deferred verifies");
+    // The pre-roll's stores write memory (its load of `other.a` comes before the guard, and
+    // must see them if `other` is the cell); the body's are the exits'.
+    let loop_ref = deferred
+        .inst_refs()
+        .find(|&r| deferred.op(r) == IrOp::LOOP)
+        .expect("a loop");
+    let sunk = |r: IrRef| deferred.op(r) == IrOp::ISTORE && deferred.ins(r).r() == RID_SINK;
+    let stores: Vec<IrRef> = deferred
+        .inst_refs()
+        .filter(|&r| deferred.op(r) == IrOp::ISTORE)
+        .collect();
+    // (The body's first store is dead: no guard stands between it and the second.)
+    assert_eq!(stores.len(), 3, "{}", crate::ir::dump::dump(&deferred));
+    for store in stores {
+        assert_eq!(sunk(store), store > loop_ref, "{}", crate::ir::dump::dump(&deferred));
+    }
+    let offset = u64::from(crate::ir::field::inline_value_offset(0));
+    let run = |buf: &IrBuf, other: u64, start: f64, step: f64| {
+        let mut memory = Memory::default();
+        let boxed = crate::ir::types::box_bits(crate::ir::IrType::OBJ, other).expect("boxes");
+        memory.store(CONFIG.base + 8, Width::W64, boxed);
+        memory.store(CELL + offset, Width::W64, start.to_bits());
+        if other != CELL {
+            memory.store(other + offset, Width::W64, step.to_bits());
+        }
+        let outcome = interp::run(buf, &mut memory, &CONFIG).expect("runs");
+        let summary = match outcome {
+            Outcome::Exit(exit) => format!("{:?} pc {} {:?}", exit.kind, exit.pc, exit.slots),
+            Outcome::Limit { iterations } => format!("limit {iterations}"),
+        };
+        (summary, memory.load(CELL + offset, Width::W64))
+    };
+    // Two objects (leaving at the loop test after one and after many iterations), and the
+    // cell itself in slot 1 (the guard fails in the pre-roll).
+    for (other, start, step) in [
+        (OTHER, 0.0, 0.5),
+        (OTHER, 0.0, 2000.0),
+        (OTHER, 990.0, 3.25),
+        (CELL, 1.0, 0.0),
+        (CELL, 400.0, 0.0),
+    ] {
+        assert_eq!(
+            run(&plain, other, start, step),
+            run(&deferred, other, start, step),
+            "{other:#x} {start} {step}\n{}",
+            crate::ir::dump::dump(&deferred)
+        );
+    }
 }

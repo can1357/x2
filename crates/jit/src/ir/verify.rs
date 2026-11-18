@@ -292,13 +292,34 @@ impl Checker<'_> {
     /// (`CALLL`/`CALLA`/`CALLS`/`CALLG`, an allocation), since a collection would trace the
     /// object's stale fields (a list's `len`), and an exit carrying one allocates nothing (no
     /// `SINK` entry, no `i64` entry, no store of a sunk value). A generator image store
-    /// (§11.4) may stay pending across collections (its slot keeps a valid older reference),
-    /// but no call may follow the earliest one (a helper or the interpreter could read the
-    /// image).
+    /// (§11.4) and an inline value only stored floats may stay pending across collections
+    /// (the slot keeps a valid older value), but no call may follow the earliest one (a
+    /// helper or the interpreter could read the memory).
     fn check_deferred_stores(&self) -> Res {
         let buf = self.buf;
-        let image =
-            |entry: &SnapEntry| matches!(entry.store_target(), crate::ir::StoreTarget::Image(_));
+        // The sunk stores by location, found once: the earliest, and whether an inline value
+        // is only stored floats.
+        let mut locations: Vec<((IrRef, crate::ir::StoreTarget), IrRef, bool)> = Vec::new();
+        for r in buf.inst_refs() {
+            let Some(key) = self.sunk_store(r) else {
+                continue;
+            };
+            let float = matches!(key.1, crate::ir::StoreTarget::Inline(_))
+                && buf.ty(buf.ins(r).ref2()).base() == IrType::FLT;
+            match locations.iter_mut().find(|(known, ..)| *known == key) {
+                Some((_, _, floats)) => *floats &= float,
+                None => locations.push((key, r, float)),
+            }
+        }
+        let location = |entry: &SnapEntry| {
+            let key = (entry.store_object(), entry.store_target());
+            locations.iter().find(|(known, ..)| *known == key)
+        };
+        let image = |entry: &SnapEntry| {
+            matches!(entry.store_target(), crate::ir::StoreTarget::Image(_))
+                || (buf.ty(entry.value()).base() == IrType::FLT
+                    && location(entry).is_some_and(|&(_, _, floats)| floats))
+        };
         let (mut earliest, mut earliest_image): (Option<IrRef>, Option<IrRef>) = (None, None);
         // Whether some deferred store writes a set's field (a set reader would see it).
         let mut set_field = false;
@@ -318,7 +339,7 @@ impl Checker<'_> {
                 })?;
             }
             for entry in entries.iter().filter(|entry| entry.is_store()) {
-                let store = self.deferred_store_of(*entry).unwrap_or(snap.ins);
+                let store = location(entry).map_or(snap.ins, |&(_, earliest, _)| earliest);
                 let first = if image(entry) {
                     &mut earliest_image
                 } else {
@@ -356,29 +377,26 @@ impl Checker<'_> {
         }
     }
 
-    /// The earliest sunk store (`RID_SINK`) that a deferred-store entry stands for.
-    fn deferred_store_of(&self, entry: SnapEntry) -> Option<IrRef> {
+    /// The location the sunk store (`RID_SINK`) at `r` writes, as a deferred-store entry names
+    /// it; `None` for anything else.
+    fn sunk_store(&self, r: IrRef) -> Option<(IrRef, crate::ir::StoreTarget)> {
         let buf = self.buf;
-        let (object, target) = (entry.store_object(), entry.store_target());
-        buf.inst_refs().find(|&r| {
-            let ins = buf.ins(r);
-            if !buf.sink_tags || ins.r() != crate::ir::RID_SINK {
-                return false;
+        let ins = buf.ins(r);
+        if !buf.sink_tags || ins.r() != crate::ir::RID_SINK {
+            return None;
+        }
+        let address = buf.ins(ins.ref1());
+        match (ins.op(), address.op()) {
+            (IrOp::FSTORE, IrOp::FREF) => {
+                Some((address.ref1(), crate::ir::StoreTarget::Field(address.op2)))
             }
-            let address = buf.ins(ins.ref1());
-            match (ins.op(), target) {
-                (IrOp::FSTORE, crate::ir::StoreTarget::Field(id)) => {
-                    address.op() == IrOp::FREF && address.ref1() == object && address.op2 == id
-                }
-                (IrOp::ISTORE, crate::ir::StoreTarget::Inline(index)) => {
-                    address.op() == IrOp::IREF && address.ref1() == object && address.op2 == index
-                }
-                (IrOp::ASTORE, crate::ir::StoreTarget::Image(slot)) => {
-                    crate::ir::sunk::image_slot(buf, ins) == Some((object, slot))
-                }
-                _ => false,
+            (IrOp::ISTORE, IrOp::IREF) => {
+                Some((address.ref1(), crate::ir::StoreTarget::Inline(address.op2)))
             }
-        })
+            (IrOp::ASTORE, _) => crate::ir::sunk::image_slot(buf, ins)
+                .map(|(object, slot)| (object, crate::ir::StoreTarget::Image(slot))),
+            _ => None,
+        }
     }
 
     /// Debug check of pointers into a container's buffer (`FLOAD list.items`, `dict.entries`,

@@ -992,8 +992,10 @@ register and leaves the store to its exits. The cases are a range iterator's `cu
 **When.** `opt::defer::defer_stores(buf)` runs after loop optimisation, narrowing and sinking
 (`record::Recorder::close`). A location qualifies when all of these hold:
 - it is a field (`FSTORE` through `FREF o f`) or an inline value (`ISTORE` through `IREF o i`);
-- the trace has exactly two stores to it: one in the pre-roll (`s0` of `v0`) and its body copy
-  (`s1` of `v1`), with `PHI v0 v1` (or `v0 == v1`);
+- the trace stores to it on both sides of `LOOP`: the pre-roll's last store is of `v0` and the
+  body's last of `v1`, with `PHI v0 v1` (or `v0 == v1`); `s0` is the first store of all (a
+  location stored several times per iteration, `b.vx -= …` once per partner, defers all of
+  them); at most `MAX_DEFERRED` = 32 locations per trace;
 - `o` is a constant, or a pre-roll value that is neither a `PHI` nor an allocation;
 - nothing after `s0` may observe the location: no `CALLL`/`CALLA`/`CALLS`/`CALLG` (a `CALLL` of
   a helper that reads only set and immutable memory, `Effects::LOAD_SET`, observes only a set's
@@ -1003,12 +1005,35 @@ register and leaves the store to its exits. The cases are a range iterator's `cu
 - no snapshot after `s0` has a `SINK` or `i64` entry (`ir::sunk::exit_allocates`: such an exit
   allocates while it restores).
 
+An inline value that every one of these stores gives a `flt` is exempt from the last two
+conditions' allocations (calls still observe it): see the GC rule below.
+
+Two more rules of the pass:
+- *Identity guards.* The pass runs in register mode, where `opt::mem` cannot walk the `NE`
+  chain, so it collects the trace's guards `NE a b` on heap refs itself: an access to the same
+  field or inline value of another object does not observe the location from such a guard on
+  (the refs are SSA values; §5.5 "Identity guards").
+- *Body only.* When something between `s0` and `LOOP` does observe the location (typically a
+  load of another object's attribute that comes before the guard telling the two apart), the
+  pre-roll's stores stay and only the body's are deferred: the conditions above are then
+  asked from `LOOP` on, `s0` is the body's first store, and the entries go to the snapshots
+  from the one at `LOOP` on, with `v0` (the `PHI`'s current value) up to the body's first
+  store.
+
 **GC safety (the rule).** While a store is deferred, nothing in the trace can collect: every
 collection point (allocation, `CALLA`/`CALLS`/`CALLG`) is refused after `s0`, and `POLL` only
 exits. Every exit carrying deferred stores also allocates nothing before writing them. So the
 collector never traces an object whose memory lacks a pending store. That covers both kinds
 of field the collector consults, counts like `list.len`, `hdr.aux` or `gen.image_top`, and
-reference fields, so no per-field `collector_reads` classification is needed.
+reference fields, so no per-field `collector_reads` classification is needed. The one class
+of pending store a collection may meet is a float into an inline value (and a generator image
+store, §11.4): memory keeps the older value, a valid `Value` the non-moving collector traces
+as it would have before the trace ran (at worst an object stays alive one collection longer),
+no Python code runs inside a collection (finalizers are queued, gc.md (d)), no other thread
+runs Python while this one allocates (the GIL stays held through an allocation and its
+collection: free-threading must revisit this rule), and a float needs no barrier. So such a
+location defers past allocations and through exits that materialise sunk objects (the virtual
+range iterators of a flattened loop nest).
 - **Values stay rooted.** A deferred reference value is a snapshot entry, so it lives in a
   register or spill slot that the conservative native-stack scan covers until the exit.
 - **No barrier is missed.** The exit, or a side trace's head, writes the store and then runs
@@ -1022,16 +1047,16 @@ The verifier enforces all of this (`check_deferred_stores`): no `CALLL`/`CALLA`/
 (but a `LOAD_SET` reader when no deferred store writes a set's field, checked against the
 call table) and no allocation after the earliest deferred field or inline store, and no allocating entry
 (a `SINK` entry, an `i64` entry, a store of a sunk value) in a snapshot that carries one.
-Generator image stores (§11.4) are the one relaxation: they may stay pending across
-collections, so after the earliest only calls are refused. The x2-w17…w20 bug deferred `list.len` (`out.append((i, i + 1))`)
+Generator image stores (§11.4) and inline values stored only floats are the relaxation: they
+may stay pending across collections, so after the earliest only calls are refused. The x2-w17…w20 bug deferred `list.len` (`out.append((i, i + 1))`)
 past a `NEWTUPLE`; the entry.rs test `allocations_in_traces_survive_collections` caught it.
 
 **What changes.**
-- Both stores get `r = RID_SINK` and emit no code. The buffer enters register mode
+- All the location's stores get `r = RID_SINK` and emit no code. The buffer enters register mode
   (`sink_tags`) if sinking has not already put it there.
 - Every snapshot whose first instruction comes after `s0` gets a *deferred-store entry* at the
-  front of its map. Its value is `v0` up to `s1` (in the body, the `PHI`'s current value) and
-  `v1` after it.
+  front of its map. Its value is that of the last store before the snapshot (in the body up
+  to the body's first store that is `v0`: the `PHI`'s current value).
 - Barriers stay on the trace. Restoring a raw list length or dict mutation counter on exit
   must not upgrade a recorded item card to a whole-owner scan.
 
