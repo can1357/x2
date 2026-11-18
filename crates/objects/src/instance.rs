@@ -464,6 +464,18 @@ pub fn new(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
     Ok(instance.value(rt))
 }
 
+/// [`new`] without registering the instance for finalization when `ty` has `__del__`: for a
+/// native type whose own `__del__` the caller knows has nothing to do for this instance
+/// ([`Rt::alloc_uninit_unfinalized`]).
+pub fn new_unfinalized(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
+    let capacity = usize::from(ty.inline_capacity.get());
+    let size = size_of::<Instance>() + capacity * size_of::<Value>();
+    // SAFETY: as in `new`.
+    let instance = unsafe { rt.alloc_uninit_unfinalized::<Instance>(ty, size)? };
+    instance.set_counts(capacity, 0, capacity);
+    Ok(instance.value(rt))
+}
+
 /// Where [`new`] puts things in an instance of `ty`: what compiled code that inlines the
 /// allocation must write (docs/contracts/gc.md "Inline allocation in compiled code").
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

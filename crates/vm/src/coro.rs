@@ -39,6 +39,11 @@ const ACTIVE: i64 = 1;
 const CLOSED: i64 = 2;
 const THROW: i64 = 0;
 const CLOSE: i64 = 1;
+/// The operation field of an `asend` awaitable that `async for` made ([`async_for_asend`]):
+/// the `SEND` right after takes its step, so it is never registered for its `__del__`
+/// (`async_del`, which warns only about an awaitable never awaited) and nothing withdraws it.
+/// Every other `asend` has `THROW` there (registered at allocation).
+const ASYNC_FOR: i64 = 2;
 // CPython keeps ag_closed independently of frame completion: an ignored aclose can
 // leave the frame suspended, while later aclose/athrow awaitables already see it closed.
 const ASYNC_CLOSED: u32 = 1 << 3;
@@ -298,6 +303,27 @@ fn asend(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
 pub(crate) fn anext_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
     asend(rt, this, Value::NONE)
 }
+
+/// `__anext__()` of the exact async generator `object` for an `async for` step
+/// (`AITER_NEXT`): the hooks looked up once (`firstiter` may run Python), then a fresh
+/// `async_generator_asend` awaitable, as [`asend`] makes, except that it is not registered
+/// for finalization ([`ASYNC_FOR`]): the loop's `SEND` takes its first step at once, and
+/// `async_del` has nothing to do for an awaitable that left its initial state.
+pub(crate) fn async_for_asend(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
+    init_hooks(vm, object)?;
+    let ty = protocol_type(vm, ASEND);
+    let value = instance::new_unfinalized(&mut vm.rt, ty)?;
+    // SAFETY: an exact `async_generator_asend`: an `Instance` with the four adapter fields.
+    unsafe {
+        instance::set_field_unchecked(&vm.rt, value, TARGET as u32, object.value());
+        instance::set_field_unchecked(&vm.rt, value, PAYLOAD as u32, Value::NONE);
+        let state = Value::int(INITIAL).expect("small state");
+        instance::set_field_unchecked(&vm.rt, value, STATE as u32, state);
+        let op = Value::int(ASYNC_FOR).expect("small operation");
+        instance::set_field_unchecked(&vm.rt, value, OP as u32, op);
+    }
+    Ok(value)
+}
 fn athrow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let vm = vm_of(rt);
     // CPython 3.15 order: the signature warning, the first-iteration hook, then arity.
@@ -340,6 +366,9 @@ fn complete_step(rt: &Rt, this: Value, object: AnyGen, protocol: Protocol) {
 fn left_initial(rt: &mut Rt, this: Value) {
     let vm = vm_of(rt);
     let index = if vm.is_registered_exact(this, &ASEND_TYPE) {
+        if field(&vm.rt, this, OP).as_int() == ASYNC_FOR {
+            return;
+        }
         ASEND
     } else {
         ATHROW
@@ -463,6 +492,9 @@ pub(crate) struct AsendStep {
     pub sent: Value,
     /// The awaitable's first step: [`asend_acquire`] must run before the resume.
     pub initial: bool,
+    /// The awaitable is registered for finalization ([`ASYNC_FOR`] otherwise): its first
+    /// step withdraws it.
+    pub registered: bool,
 }
 
 /// The step [`asend_send`] would take for `delegate` and `sent` when it ends in a plain
@@ -490,19 +522,24 @@ pub(crate) fn asend_step(vm: &VmThread, delegate: Value, sent: Value) -> Option<
         GenState::Created => sent.is_none(),
         GenState::Running | GenState::Finished => false,
     };
+    let registered = initial && fields.get(OP).as_int() != ASYNC_FOR;
     resumable.then_some(AsendStep {
         object,
         sent,
         initial,
+        registered,
     })
 }
 
 /// The first step of the awaitable `asend` takes `object` (`acquire` succeeding): the async
-/// generator is marked running and the awaitable active.
-pub(crate) fn asend_acquire(rt: &mut Rt, asend: Value, object: AnyGen) {
+/// generator is marked running and the awaitable active; a `registered` awaitable is
+/// withdrawn from finalization.
+pub(crate) fn asend_acquire(rt: &mut Rt, asend: Value, object: AnyGen, registered: bool) {
     // `asend_step` checked the exact class; unlike the generic `acquire` path its
     // __del__ is known to be the native unawaited-method warning.
-    rt.unregister_finalizer(asend);
+    if registered {
+        rt.unregister_finalizer(asend);
+    }
     object.set_flags(object.flags() | ASYNC_RUNNING);
     set_asend_state(asend, ACTIVE);
 }

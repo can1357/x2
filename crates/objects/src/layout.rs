@@ -545,7 +545,7 @@ impl Rt {
     pub fn alloc<T: HeapObject>(&mut self, ty: Gc<Type>, size: usize) -> PyResult<Gc<T>> {
         let total = self.object_total::<T>(ty, size)?;
         let object = self.alloc_object(T::KIND, ty.as_ptr().cast(), total)?;
-        Ok(self.finish_object(ty, object, size))
+        Ok(self.finish_object(ty, object, size, true))
     }
 
     /// [`Rt::alloc`] without clearing the content: only the header and the trailing fields
@@ -568,7 +568,29 @@ impl Rt {
         let Ok(object) = object else {
             return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
         };
-        Ok(self.finish_object(ty, object, size))
+        Ok(self.finish_object(ty, object, size, true))
+    }
+
+    /// [`Rt::alloc_uninit`] that leaves the object unregistered for finalization even when
+    /// `ty` has `__del__`: for a native type whose own `__del__` the caller knows has nothing
+    /// to do for this instance (vm's `async for` step awaitable, awaited at once, whose
+    /// `__del__` only warns about one never awaited).
+    ///
+    /// # Safety
+    /// As [`Rt::alloc_uninit`].
+    #[inline(always)]
+    pub unsafe fn alloc_uninit_unfinalized<T: HeapObject>(
+        &mut self,
+        ty: Gc<Type>,
+        size: usize,
+    ) -> PyResult<Gc<T>> {
+        let total = self.object_total::<T>(ty, size)?;
+        // SAFETY: forwarded caller contract; the fields are initialised below.
+        let object = unsafe { self.heap.alloc_uninit(T::KIND, ty.as_ptr().cast(), total) };
+        let Ok(object) = object else {
+            return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
+        };
+        Ok(self.finish_object(ty, object, size, false))
     }
 
     /// The total allocation size of a `T` with `size` content bytes and `ty`'s fields.
@@ -590,13 +612,15 @@ impl Rt {
         }
     }
 
-    /// Writes `ty`'s trailing fields of a fresh object and registers it for finalization.
+    /// Writes `ty`'s trailing fields of a fresh object and, with `register`, registers it for
+    /// finalization.
     #[inline(always)]
     fn finish_object<T: HeapObject>(
         &mut self,
         ty: Gc<Type>,
         object: NonNull<GcHeader>,
         size: usize,
+        register: bool,
     ) -> Gc<T> {
         let fields = usize::from(ty.layout().fields);
         if fields != 0 {
@@ -609,7 +633,7 @@ impl Rt {
                 unsafe { start.add(index).write_volatile(Value::UNBOUND) };
             }
         }
-        if ty.has_flags(TypeFlags::HAS_FINALIZER) {
+        if register && ty.has_flags(TypeFlags::HAS_FINALIZER) {
             self.heap.register_finalizer(object);
         }
         // SAFETY: freshly allocated with family `T::KIND`.

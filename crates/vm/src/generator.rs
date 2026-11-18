@@ -1285,7 +1285,7 @@ pub unsafe fn resume_from_asend<O: Operands>(
     // SAFETY: as above; nothing else borrows its state during the steps.
     let vm = unsafe { VmThread::from_thread(st.th) };
     if step.initial {
-        crate::coro::asend_acquire(&mut vm.rt, delegate, object);
+        crate::coro::asend_acquire(&mut vm.rt, delegate, object, step.registered);
     }
     // SAFETY: a generator's function is an exact function (`alloc`), kept alive by it.
     let function = unsafe { frame_function(object.func.get()) };

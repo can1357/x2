@@ -264,11 +264,13 @@ fn async_for_next(vm: &mut VmThread, iterator: Value) -> PyResult<Option<Value>>
         ));
     };
     // For an exact async generator the native __anext__ constructs an exact asend; its
-    // __await__ returns itself. Keep the actual adapter, including its firstiter hook,
-    // pending-finalizer registration and identity while the consumer is suspended.
+    // __await__ returns itself. Keep the actual adapter, including its firstiter hook and
+    // identity while the consumer is suspended; the `SEND` right after steps it, so it is
+    // not registered for its never-awaited warning (`coro::async_for_asend`).
     let native = ty == vm.rt.ty(BuiltinType::AsyncGenerator);
     let next = if native {
-        coro::anext_method(&mut vm.rt, iterator)
+        let object = generator::AnyGen::downcast(iterator).expect("exact async generator");
+        coro::async_for_asend(vm, object)
     } else {
         call::call_method_value(&mut vm.rt, method, iterator, &[], Value::NONE)
     };
