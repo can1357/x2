@@ -73,6 +73,8 @@ mod literal;
 mod pattern;
 mod stmt;
 
+pub use literal::take_named_escape;
+
 use std::cell::Cell;
 use std::mem;
 
@@ -183,7 +185,9 @@ pub fn parse_with_options(
         error: lexical,
         type_ignores,
     } = lex::tokenize_prefix_with(src, type_comments);
-    let mut parser = Parser::new(src, tokens);
+    let lexical = lexical.map(|error| bare_continuation(src, mode, &tokens, error));
+    literal::reset_named_escape();
+    let mut parser = Parser::new(src, tokens, mode);
     let result = match (parser.start(mode), lexical) {
         (Ok(root), None) => {
             parser.ast.set_root(root);
@@ -191,11 +195,62 @@ pub fn parse_with_options(
             check_future_imports(&parser.ast)
         }
         (Ok(_), Some(lexical)) => Err(lexical),
-        (Err(error), None) => Err(parser.locate(error)),
-        (Err(error), Some(lexical)) => Err(parser.first_error(error, lexical)),
+        (Err(error), None) => Err(SyntaxError {
+            end_of_input: parser.end_of_input(),
+            ..parser.locate(error)
+        }),
+        (Err(error), Some(lexical)) => {
+            // A bracket left open is the only lexical error CPython's tokenizer reports at
+            // the end of the input; it stops at the others.
+            let end_of_input = if &*lexical.message == UNCLOSED_BRACKET {
+                parser.end_of_input()
+            } else {
+                None
+            };
+            Err(SyntaxError {
+                end_of_input,
+                ..parser.first_error(error, lexical)
+            })
+        }
     };
     let warnings = mem::take(&mut parser.warnings);
     (result.map(|()| parser.ast), warnings)
+}
+
+/// The lexer's error for a `\` continuing the last line of `src`, which it reads as `exec`
+/// input does, with a newline CPython adds after it (`unexpected EOF while parsing`, or the
+/// open bracket's error). Other input gets no newline: the `\` is followed by nothing,
+/// `unexpected character after line continuation character`.
+fn bare_continuation(src: &str, mode: Mode, tokens: &[Token], error: SyntaxError) -> SyntaxError {
+    if mode == Mode::Module
+        || !src.ends_with('\\')
+        || !matches!(&*error.message, "unexpected EOF while parsing" | UNCLOSED_BRACKET)
+    {
+        return error;
+    }
+    let at = src.len() - 1;
+    let last_token = tokens
+        .iter()
+        .filter(|token| !token.span.is_empty())
+        .map(|token| token.span.hi as usize)
+        .max()
+        .unwrap_or(0)
+        .min(at);
+    // A comment on the last line holds the `\`: no continuation.
+    let gap = &src[last_token..at];
+    if gap.rsplit('\n').next().is_some_and(|line| line.contains('#')) {
+        return error;
+    }
+    let line = u32::try_from(src[..at].matches('\n').count() + 1).unwrap_or(u32::MAX);
+    // CPython reports it one column further on a line that continues the one before it.
+    let line_start = src[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    let continued = src[..line_start].ends_with("\\\n");
+    SyntaxError::new(
+        SyntaxErrorKind::Syntax,
+        "unexpected character after line continuation character",
+        line,
+        Span::empty((at + usize::from(continued)) as u32),
+    )
 }
 
 /// The token cursor and the tree under construction.
@@ -206,6 +261,15 @@ struct Parser<'src> {
     ast: Ast,
     /// Index of the furthest token `peek`/`nth` returned: CPython's `p->fill - 1`.
     furthest: Cell<usize>,
+    /// Index of the furthest token a [`Parser::second_pass`] rule read: CPython's second
+    /// pass raises a tokenizer error as soon as it fetches the offending token.
+    second_furthest: usize,
+    /// Whether `from __future__ import barry_as_FLUFL` was parsed: `<>` is then `!=`, and
+    /// `!=` an error (CPython's `PyPARSE_BARRY_AS_BDFL`).
+    barry: bool,
+    /// Whether the source is `exec` input, which CPython tokenizes with a final newline
+    /// added: its last token never makes the tokenizer look past the end.
+    exec_input: bool,
     /// Reused buffer for joining dotted names.
     buffer: String,
     /// Warnings issued so far, in CPython's order (first pass only, one per location).
@@ -227,7 +291,7 @@ struct Snapshot {
 }
 
 impl<'src> Parser<'src> {
-    fn new(src: &'src str, tokens: Vec<Token>) -> Self {
+    fn new(src: &'src str, tokens: Vec<Token>, mode: Mode) -> Self {
         debug_assert!(
             tokens
                 .last()
@@ -239,6 +303,9 @@ impl<'src> Parser<'src> {
             pos: 0,
             ast: Ast::new(src),
             furthest: Cell::new(0),
+            second_furthest: 0,
+            barry: false,
+            exec_input: mode == Mode::Module,
             buffer: String::new(),
             warnings: Vec::new(),
             deferred: Vec::new(),
@@ -386,6 +453,7 @@ impl<'src> Parser<'src> {
         self.quiet += 1;
         let error = rule(self);
         self.quiet -= 1;
+        self.second_furthest = self.second_furthest.max(self.furthest.get());
         self.furthest.set(furthest);
         error
     }
@@ -484,13 +552,27 @@ impl<'src> Parser<'src> {
     /// error `lexical` failed with `error` (see "Lexical errors" above).
     fn first_error(&self, error: SyntaxError, lexical: SyntaxError) -> SyntaxError {
         let furthest = self.furthest.get();
-        if furthest + 1 == self.tokens.len() {
+        let first_pass = furthest + 1 == self.tokens.len() || self.touches_end(furthest);
+        if first_pass || self.second_furthest + 1 == self.tokens.len() {
             // CPython's tokenizer passes a character no token starts with to the parser as an
             // error token, so a rule naming the next token (`f-string: expecting '='…`) wins.
             if is_generic(&lexical) && !is_generic(&error) && error.span.lo == lexical.span.lo {
                 return error;
             }
-            return lexical;
+            // Only the first pass reaching the end of the input makes it incomplete.
+            return if first_pass {
+                lexical
+            } else {
+                self.settled(lexical)
+            };
+        }
+        // A second-pass rule that read the token ending the input left CPython's tokenizer
+        // at the end, so its full-source check never reports the open bracket.
+        if !is_generic(&error)
+            && LexicalPrecedence::of(&lexical) == LexicalPrecedence::Unclosed
+            && self.touches_end(self.second_furthest)
+        {
+            return error;
         }
         let error = self.locate(error);
         if error.kind == SyntaxErrorKind::Indentation
@@ -498,14 +580,84 @@ impl<'src> Parser<'src> {
         {
             return error;
         }
-        let replaces = match LexicalPrecedence::of(&lexical) {
+        // A non-printable character is a tokenizer error CPython raises once its full-source
+        // check reaches it (`invalid non-printable character U+0001`).
+        let non_printable = is_generic(&lexical)
+            && self
+                .src
+                .get(lexical.span.lo as usize..)
+                .and_then(|tail| tail.chars().next())
+                .is_some_and(|character| {
+                    character != '\n' && !unicode::isprintable(u32::from(character))
+                });
+        let precedence = if non_printable {
+            LexicalPrecedence::Raised
+        } else {
+            LexicalPrecedence::of(&lexical)
+        };
+        let replaces = match precedence {
             LexicalPrecedence::Raised => !self.ends_inside_string(),
             LexicalPrecedence::Unclosed => {
                 self.offset_line(self.tokens[furthest].span.lo) > lexical.line
             }
             LexicalPrecedence::Deferred => false,
         };
-        if replaces { lexical } else { error }
+        if replaces { self.settled(lexical) } else { error }
+    }
+
+    /// Whether CPython's tokenizer is at the end of the input once it returned token `index`.
+    ///
+    /// It is after the end marker and the dedents closing the last line. To find where a
+    /// name, number or operator ends it reads the next character, so a token ending the
+    /// input takes it there too, except in `exec` input (tokenized with a newline added);
+    /// a string's closing quote and a newline end their token without reading further.
+    fn touches_end(&self, index: usize) -> bool {
+        let Some(token) = self.tokens.get(index) else {
+            return false;
+        };
+        let end = self.src.len();
+        match token.kind {
+            TokenKind::EndMarker => index + 1 == self.tokens.len(),
+            TokenKind::Dedent => token.span.lo as usize >= end,
+            TokenKind::Newline => {
+                !self.exec_input && token.span.is_empty() && token.span.lo as usize >= end
+            }
+            TokenKind::String
+            | TokenKind::FstringEnd
+            | TokenKind::TstringEnd
+            | TokenKind::Indent => false,
+            _ => !self.exec_input && token.span.hi as usize == end,
+        }
+    }
+
+    /// The token the first pass stopped at, when the tokenizer was at the end of the input
+    /// there (see [`SyntaxError::end_of_input`]).
+    fn end_of_input(&self) -> Option<Span> {
+        let index = self.furthest.get();
+        if self.touches_end(index) {
+            Some(self.tokens[index].span)
+        } else {
+            None
+        }
+    }
+
+    /// `lexical` reported after the first pass failed before reaching it: a bracket still
+    /// open is then `'(' was never closed`, which is not incomplete input.
+    fn settled(&self, lexical: SyntaxError) -> SyntaxError {
+        if &*lexical.message != UNCLOSED_BRACKET {
+            return lexical;
+        }
+        let Some(bracket) = self
+            .src
+            .get(lexical.span.lo as usize..)
+            .and_then(|tail| tail.chars().next())
+        else {
+            return lexical;
+        };
+        SyntaxError {
+            message: format!("'{bracket}' was never closed").into(),
+            ..lexical
+        }
     }
 
     /// Whether the token prefix stops inside an f-string or t-string.

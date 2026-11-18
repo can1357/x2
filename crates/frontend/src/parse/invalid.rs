@@ -8,7 +8,7 @@
 
 use super::expr::ParamStyle;
 use super::stmt::expr_name;
-use super::{Parser, is_generic};
+use super::{Parser, Snapshot, is_generic};
 use crate::SyntaxError;
 use crate::ast::{Expr, ExprId, UnaryOp};
 use crate::token::{Keyword, Span, TokenKind};
@@ -34,7 +34,7 @@ type ParameterAlternative<'src> = fn(&mut Parser<'src>, ParamStyle) -> Matched<S
 
 impl<'src> Parser<'src> {
     /// The index of the first token starting at or after `offset`.
-    fn token_at(&self, offset: u32) -> usize {
+    pub(super) fn token_at(&self, offset: u32) -> usize {
         self.tokens.partition_point(|token| token.span.lo < offset)
     }
 
@@ -155,13 +155,22 @@ impl<'src> Parser<'src> {
     /// spanning `a` and the expression that follows it.
     pub(super) fn missing_comma(&mut self, element: ExprId) -> Option<SyntaxError> {
         // The innermost expression the following one touches: a conditional's `else`
-        // operand, a lambda's body or a starred value runs its own `invalid_expression`.
+        // operand, a lambda's body, a starred or assigned value or a slice's last bound
+        // runs its own `invalid_expression`.
         let mut a = element;
         while !self.is_grouped(a) {
             a = match self.ast[a] {
                 Expr::IfExp { orelse, .. } => orelse,
                 Expr::Lambda { body, .. } => body,
-                Expr::Starred { value, .. } => value,
+                Expr::Starred { value, .. } | Expr::NamedExpr { value, .. } => value,
+                Expr::Slice {
+                    step: Some(bound), ..
+                }
+                | Expr::Slice {
+                    upper: Some(bound),
+                    step: None,
+                    ..
+                } => bound,
                 _ => break,
             };
         }
@@ -176,6 +185,9 @@ impl<'src> Parser<'src> {
         }
         let start = self.tokens[index].span.lo;
         let first = self.tokens[index];
+        if let Some(error) = self.string_interruption(index) {
+            return Some(error);
+        }
         if first.kind == TokenKind::Name {
             let next = self.tokens.get(index + 1).map(|token| token.kind);
             if first.keyword.is_some_and(Keyword::is_soft)
@@ -197,18 +209,93 @@ impl<'src> Parser<'src> {
         {
             return None;
         }
+        // The range starts at `a` itself, inside its parentheses (a group has no node). A
+        // multi-line `a` (a string concatenation) is reported on its last line, from its
+        // column there to its end (`_PyPegen_raise_error_for_missing_comma`).
+        let end = span.hi;
+        let line_of = |offset: u32| self.src[..offset as usize].rfind('\n').map_or(0, |at| at + 1);
+        let last_line = line_of(end);
+        let multi_line = (line_of(span.lo) != last_line).then(|| {
+            let column = span.lo as usize - line_of(span.lo);
+            Span::new((last_line + column).min(end as usize) as u32, end)
+        });
         let at = self.snapshot();
         self.second_pass(at, |p| {
             let b = p.expression().ok()?;
             Some(p.error(
-                Span::new(start, p.ast.span(b).hi),
+                multi_line.unwrap_or_else(|| Span::new(span.lo, p.ast.span(b).hi)),
                 "invalid syntax. Perhaps you forgot a comma?",
             ))
         })
     }
 
+    /// `invalid_expression`'s `STRING a=(!STRING expression_without_invalid)+ STRING` from
+    /// the token at `index`: `invalid syntax. Is this intended to be part of the string?`
+    /// spanning the expressions between the two strings.
+    pub(super) fn string_interruption(&mut self, index: usize) -> Option<SyntaxError> {
+        if self.tokens[index].kind != TokenKind::String
+            || self
+                .tokens
+                .get(index + 1)
+                .is_none_or(|token| token.kind == TokenKind::String)
+        {
+            return None;
+        }
+        let back = self.snapshot();
+        let at = Snapshot {
+            pos: index + 1,
+            ast: back.ast,
+        };
+        let error = self.second_pass(at, |p| {
+            let mut items = None;
+            while !p.at(TokenKind::String) {
+                let before = p.snapshot();
+                let Ok(item) = p.expression() else {
+                    p.restore(before);
+                    break;
+                };
+                items = Some(items.map_or((item, item), |(first, _)| (first, item)));
+            }
+            let (first, last) = items?;
+            p.at(TokenKind::String).then(|| {
+                p.error(
+                    p.ast.span(first).to(p.ast.span(last)),
+                    "invalid syntax. Is this intended to be part of the string?",
+                )
+            })
+        });
+        if error.is_none() {
+            self.restore(back);
+        }
+        error
+    }
+
+    /// Whether the tokens of `span` are one parenthesized whole: a `(` and its matching
+    /// `)` (a parenthesized tuple or generator expression, whose node includes them).
+    pub(super) fn is_enclosed(&self, span: Span) -> bool {
+        let first = self.token_at(span.lo);
+        let end = self.token_at(span.hi);
+        if self.tokens.get(first).is_none_or(|token| token.kind != TokenKind::Lpar) {
+            return false;
+        }
+        let mut depth = 0_u32;
+        for (index, token) in self.tokens[first..end].iter().enumerate() {
+            match token.kind {
+                TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => depth += 1,
+                TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return first + index + 1 == end;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Whether `expr` is wrapped in parentheses of its own (a group).
-    fn is_grouped(&self, expr: ExprId) -> bool {
+    pub(super) fn is_grouped(&self, expr: ExprId) -> bool {
         let span = self.ast.span(expr);
         let index = self.token_at(span.lo);
         index > 0
@@ -637,6 +724,22 @@ impl<'src> Parser<'src> {
 
     // ── call arguments ──────────────────────────────────────────────────────
 
+    /// An argument's `expression`, whose `invalid_expression` reports a missing comma when
+    /// another expression follows it.
+    fn argument_expression(&mut self) -> Matched<ExprId> {
+        let Some(value) = optional(self.expression())? else {
+            return Ok(None);
+        };
+        if self.starts_expression() {
+            let at = self.snapshot();
+            if let Some(error) = self.missing_comma(value) {
+                return Err(error);
+            }
+            self.restore(at);
+        }
+        Ok(Some(value))
+    }
+
     /// `starred_expression`: `invalid_starred_expression_unpacking` (`'*' if_expression`,
     /// `'*' expression '=' expression`), `'*' expression`, then `invalid_starred_expression`
     /// (a lone `'*'`).
@@ -645,7 +748,7 @@ impl<'src> Parser<'src> {
             return Ok(None);
         }
         let star = self.bump();
-        let Some(value) = optional(self.expression())? else {
+        let Some(value) = self.argument_expression()? else {
             return Err(
                 self.furthest_error(crate::SyntaxErrorKind::Syntax, "Invalid star expression")
             );
@@ -684,10 +787,10 @@ impl<'src> Parser<'src> {
             {
                 p.bump();
                 p.bump();
-                if optional(p.expression())?.is_none() {
+                if p.argument_expression()?.is_none() {
                     return Ok(None);
                 }
-            } else if optional(p.expression())?.is_none() || p.at(TokenKind::ColonEqual) {
+            } else if p.argument_expression()?.is_none() || p.at(TokenKind::ColonEqual) {
                 return Ok(None);
             }
             Ok((!p.at(TokenKind::Equal)).then_some(()))
@@ -718,7 +821,7 @@ impl<'src> Parser<'src> {
         if self.at_keyword_argument() {
             self.bump();
             let equal = self.bump();
-            if optional(self.expression())?.is_some()
+            if self.argument_expression()?.is_some()
                 && self.starts_comprehension_clause()
                 && optional(self.comprehension_clauses())?.is_some()
             {
@@ -728,7 +831,7 @@ impl<'src> Parser<'src> {
                 )));
             }
             self.restore(start);
-        } else if let Some(value) = optional(self.expression())?
+        } else if let Some(value) = self.argument_expression()?
             && let Some(equal) = self.eat(TokenKind::Equal)
         {
             return Ok(Some(self.error(
@@ -738,7 +841,7 @@ impl<'src> Parser<'src> {
         }
         self.restore(start);
         if let Some(unpack) = self.eat(TokenKind::DoubleStar)
-            && optional(self.expression())?.is_some()
+            && self.argument_expression()?.is_some()
             && self.eat(TokenKind::Equal).is_some()
             && let Some(value) = optional(self.expression())?
         {
@@ -762,7 +865,7 @@ impl<'src> Parser<'src> {
             let matched = self.attempt(|p| {
                 p.bump();
                 p.bump();
-                optional(p.expression())
+                p.argument_expression()
             })?;
             if matched.is_some() {
                 return Ok(Some(false));
@@ -775,7 +878,7 @@ impl<'src> Parser<'src> {
             if p.eat(TokenKind::DoubleStar).is_none() {
                 return Ok(None);
             }
-            Ok(optional(p.expression())?.map(|_| true))
+            Ok(p.argument_expression()?.map(|_| true))
         })
     }
 

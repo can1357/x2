@@ -84,7 +84,6 @@ pub fn decode_with_options<'src>(
     };
     let mut encoding = Encoding::Utf8 { recoded: false };
     let mut declared = bom;
-    let mut encoding_name = "utf-8";
     // The cookie's line and the offset just past it (file-mode decode errors are relative).
     let mut cookie_at = (0, 0);
     let cookie_bytes = if matches!(options.source, SourceKind::File { .. }) {
@@ -114,7 +113,7 @@ pub fn decode_with_options<'src>(
                         .strip_prefix(*prefix)
                         .is_some_and(|suffix| suffix.starts_with('-'))
             });
-        encoding_name = if native_utf8 {
+        let encoding_name = if native_utf8 {
             "utf-8"
         } else if native_latin1 {
             "iso-8859-1"
@@ -341,7 +340,7 @@ fn codec_error(
                 }
             }
             // Past the cookie's line, CPython decodes from that line's newline on.
-            let relative = cookie_at.1.checked_sub(1).filter(|&from| start >= cookie_at.1);
+            let relative = cookie_at.1.checked_sub(1).filter(|_| start >= cookie_at.1);
             let message = relative
                 .and_then(|from| match decoder(name, &bytes[from..]) {
                     Err(DecodeError::Invalid { message, .. }) => Some(message),

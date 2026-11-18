@@ -120,7 +120,7 @@ impl Parser<'_> {
             }
             Mode::Expression => {
                 let body = self.expressions()?;
-                self.end_of_input()?;
+                self.expect_end_of_input()?;
                 Ok(Mod::Expression { body })
             }
             Mode::FunctionType => self.func_type(),
@@ -128,7 +128,7 @@ impl Parser<'_> {
     }
 
     /// `NEWLINE* ENDMARKER`
-    fn end_of_input(&mut self) -> PResult<()> {
+    fn expect_end_of_input(&mut self) -> PResult<()> {
         while self.eat(TokenKind::Newline).is_some() {}
         self.expect(TokenKind::EndMarker)?;
         Ok(())
@@ -164,7 +164,7 @@ impl Parser<'_> {
         self.expect(TokenKind::Rpar)?;
         self.expect(TokenKind::Rarrow)?;
         let returns = self.expression()?;
-        self.end_of_input()?;
+        self.expect_end_of_input()?;
         Ok(Mod::FunctionType {
             argtypes: self.ast.end(argtypes),
             returns,
@@ -221,7 +221,16 @@ impl Parser<'_> {
     fn interactive_statement(&mut self) -> PResult<()> {
         if let Some(statement) = self.compound_statement()? {
             self.ast.push(statement);
-            self.eat(TokenKind::Newline);
+            // CPython turns the end of the input into a NEWLINE once more after a newline or
+            // a dedent; a body on the header line of the last line already took that one
+            // (`if 1: pass` without a final newline is an error).
+            let last = self.tokens[self.pos - 1];
+            if self.eat(TokenKind::Newline).is_none()
+                && last.kind == TokenKind::Newline
+                && last.span.is_empty()
+            {
+                return Err(self.invalid_syntax());
+            }
             return Ok(());
         }
         self.simple_stmts()?;
@@ -334,14 +343,23 @@ impl Parser<'_> {
 
     /// `simple_stmts`: `';'.simple_stmt+ [';'] NEWLINE`, pushed onto the open statement list.
     fn simple_stmts(&mut self) -> PResult<()> {
-        loop {
+        let last = loop {
             let statement = self.simple_stmt()?;
             self.ast.push(statement);
             if self.eat(TokenKind::Semi).is_none() || self.at(TokenKind::Newline) {
-                break;
+                break statement;
             }
+        };
+        if !self.at(TokenKind::Newline) {
+            // `invalid_expression`'s string rule, for an expression that is a lone string.
+            let failure = self.invalid_syntax();
+            let (Stmt::Expr { value } | Stmt::Assign { value, .. }) = self.ast[last] else {
+                return Err(failure);
+            };
+            let index = self.token_at(self.ast.span(value).lo);
+            return Err(self.string_interruption(index).unwrap_or(failure));
         }
-        self.expect(TokenKind::Newline)?;
+        self.bump();
         Ok(())
     }
 
@@ -611,7 +629,10 @@ impl Parser<'_> {
     /// meets its last element before the `=` (unless that element is starred).
     fn invalid_first_target(&mut self, first: ExprId) -> Option<SyntaxError> {
         let element = match self.ast[first] {
-            Expr::Tuple { elts, .. } if self.group_start(first) == self.ast.span(first).lo => {
+            Expr::Tuple { elts, .. }
+                if self.group_start(first) == self.ast.span(first).lo
+                    && !self.parenthesized_whole(first) =>
+            {
                 *self.ast[elts].last()?
             }
             _ => first,
@@ -622,6 +643,31 @@ impl Parser<'_> {
         let start = self.group_start(element);
         let at = self.snapshot();
         self.second_pass(at, |p| p.named_assignment_error(start, element))
+    }
+
+    /// Whether `expr` is wrapped whole in parentheses: its first token is a `(` whose
+    /// matching `)` ends it (a parenthesized tuple, not `(a), b`).
+    fn parenthesized_whole(&self, expr: ExprId) -> bool {
+        let span = self.ast.span(expr);
+        let start = self.token_at(span.lo);
+        if self.tokens[start].kind != TokenKind::Lpar {
+            return false;
+        }
+        let mut depth = 0_usize;
+        for token in &self.tokens[start..] {
+            match token.kind {
+                TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => depth += 1,
+                TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return token.span.hi == span.hi;
+                    }
+                }
+                TokenKind::EndMarker => break,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Check an assignment target and give it `Store` context (`invalid_assignment`).
@@ -783,6 +829,14 @@ impl Parser<'_> {
         }
         self.expect_keyword(Keyword::Import)?;
         let names = self.import_from_targets()?;
+        if level == 0
+            && module.is_some_and(|module| &self.ast[module] == "__future__")
+            && self.ast[names]
+                .iter()
+                .any(|alias| &self.ast[alias.name] == "barry_as_FLUFL")
+        {
+            self.barry = true;
+        }
         if let Some(lazy) = lazy
             && level == 0
             && module.is_some_and(|module| &self.ast[module] == "__future__")
@@ -1425,9 +1479,15 @@ impl Parser<'_> {
                 HandlerKind::Plain
             };
             if kind.is_some_and(|kind| kind != clause) {
-                return Err(
-                    self.error_here("cannot have both 'except' and 'except*' on the same 'try'")
-                );
+                // The clause's `except` and, for `except*`, its `*`.
+                let mut span = self.peek().span;
+                if clause == HandlerKind::Star {
+                    span = span.to(self.nth(1).span);
+                }
+                return Err(self.error(
+                    span,
+                    "cannot have both 'except' and 'except*' on the same 'try'",
+                ));
             }
             kind = Some(clause);
             let handler = self.except_block(clause)?;

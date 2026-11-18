@@ -1,6 +1,7 @@
 //! Numeric constants, string escapes, and f/t-string replacement fields.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::mem;
 
 use unicode::lookup;
@@ -239,7 +240,7 @@ impl<'src> Parser<'src> {
                     pending.include(token.span, prefix.kind);
                     DecodeTarget::Text(&mut pending.text)
                 };
-                let escape = decode_literal(
+                let escapes = decode_literal(
                     body,
                     DecodeMode {
                         raw: prefix.raw,
@@ -248,7 +249,10 @@ impl<'src> Parser<'src> {
                     target,
                 )
                 .map_err(|message| self.error(token.span, &message))?;
-                if let Some(escape) = escape {
+                if escapes.named {
+                    self.note_named_escape(token.span);
+                }
+                if let Some(escape) = escapes.invalid {
                     let body_lo = token.span.lo + prefix.body_start as u32;
                     // CPython locates the error from the token start plus its leading quotes,
                     // so a prefix (`b'…'`, `u'…'`) shifts it left by the prefix and quote.
@@ -358,7 +362,7 @@ impl<'src> Parser<'src> {
         if !mode.raw {
             self.brace_escape_warning(token.span, text);
         }
-        let escape = decode_literal(
+        let escapes = decode_literal(
             text,
             DecodeMode {
                 raw: mode.raw,
@@ -368,10 +372,21 @@ impl<'src> Parser<'src> {
         )
         // CPython reports decoding errors over the middle token.
         .map_err(|message| self.error(token.span, &message))?;
-        if let Some(escape) = escape {
+        if escapes.named {
+            self.note_named_escape(token.span);
+        }
+        if let Some(escape) = escapes.invalid {
             self.escape_warning(token.span.lo, text, escape, 0, defer);
         }
         Ok(())
+    }
+
+    /// Records the literal at `span` as the parse's first with a `\N` escape (see
+    /// [`take_named_escape`]).
+    fn note_named_escape(&self, span: Span) {
+        if NAMED_ESCAPE.get().is_none() {
+            NAMED_ESCAPE.set(Some((self.offset_line(span.lo), span)));
+        }
     }
 
     /// The tokenizer's warning for a backslash right before a replacement field's brace
@@ -687,7 +702,20 @@ impl<'src> Parser<'src> {
         let pos = self.pos;
         let mut found = None;
         for index in start..=last.min(self.tokens.len() - 1) {
-            if self.tokens[index].keyword == Some(Keyword::Lambda) {
+            // Only where the grammar parses an `expression` (not an operand: `{-lambda:x}`).
+            let at_expression = index == start || {
+                let before = self.tokens[index - 1];
+                matches!(
+                    before.kind,
+                    TokenKind::Comma
+                        | TokenKind::Lpar
+                        | TokenKind::Lsqb
+                        | TokenKind::Lbrace
+                        | TokenKind::Equal
+                        | TokenKind::ColonEqual
+                ) || matches!(before.keyword, Some(Keyword::Else | Keyword::Yield))
+            };
+            if at_expression && self.tokens[index].keyword == Some(Keyword::Lambda) {
                 self.pos = index;
                 found = self.field_lambda(prefix);
                 if found.is_some() {
@@ -754,6 +782,7 @@ impl<'src> Parser<'src> {
     /// none of `=`, `!`, `:` or `}`: a missing comma, else CPython's
     /// `f-string: expecting '=', or '!', or ':', or '}'`.
     fn field_expression_end(&mut self, prefix: char, value: ExprId) -> SyntaxError {
+        let at = self.snapshot();
         if let Some(error) = self.missing_comma(value) {
             // CPython's rule looks at the token after the second expression; at the end of
             // the tokens before a lexical error, that raises the lexical error instead.
@@ -767,6 +796,8 @@ impl<'src> Parser<'src> {
             }
             return error;
         }
+        // The missing-comma probe may have consumed a unary operator (`f'{a + }'`).
+        self.restore(at);
         self.error_here(&format!(
             "{prefix}-string: expecting '=', or '!', or ':', or '}}'"
         ))
@@ -915,6 +946,42 @@ fn strip_comment_gap(src: &str, lo: u32, hi: u32, copied: &mut u32, output: &mut
     }
 }
 
+thread_local! {
+    /// The line and span of the first literal the current parse decoded a `\N` escape in.
+    static NAMED_ESCAPE: Cell<Option<(u32, Span)>> = const { Cell::new(None) };
+}
+
+/// Forgets the named escape of an earlier parse.
+pub(super) fn reset_named_escape() {
+    NAMED_ESCAPE.set(None);
+}
+
+/// The error CPython raises at the first literal of the last parse on this thread that
+/// decoded a `\N` escape, when `unicodedata` cannot be imported; `None` when no literal
+/// did.
+///
+/// CPython's escape decoder imports `unicodedata` at the first `\N` (it is then in
+/// `sys.modules`); the caller of the parse does so with this.
+pub fn take_named_escape() -> Option<SyntaxError> {
+    NAMED_ESCAPE.take().map(|(line, span)| {
+        SyntaxError::new(
+            crate::SyntaxErrorKind::Syntax,
+            "(unicode error) \\N escapes not supported (can't load unicodedata module)",
+            line,
+            span,
+        )
+    })
+}
+
+/// What decoding a literal body found besides its value.
+#[derive(Clone, Copy)]
+struct Escapes {
+    /// The first invalid escape sequence.
+    invalid: Option<InvalidEscape>,
+    /// Whether the body has a `\N` escape.
+    named: bool,
+}
+
 /// The first invalid escape sequence of a literal: its backslash's byte offset in the body,
 /// and whether it is an octal escape above `\377`.
 #[derive(Clone, Copy)]
@@ -923,13 +990,15 @@ struct InvalidEscape {
     octal: bool,
 }
 
-/// Decodes a literal body into `target`, returning its first invalid escape sequence.
+/// Decodes a literal body into `target`, returning its first invalid escape sequence and
+/// whether it has a `\N` escape.
 fn decode_literal(
     text: &str,
     mode: DecodeMode,
     mut target: DecodeTarget<'_>,
-) -> Result<Option<InvalidEscape>, String> {
+) -> Result<Escapes, String> {
     let mut invalid = None;
+    let mut named = false;
     let bytes_literal = matches!(&target, DecodeTarget::Bytes(_));
     if bytes_literal && !text.is_ascii() {
         return Err("bytes can only contain ASCII literal characters".to_owned());
@@ -1010,6 +1079,7 @@ fn decode_literal(
                         .ok_or_else(|| unicode_error(backslash, index - 1, reason))?
                 }
                 b'N' if !bytes_literal => {
+                    named = true;
                     let malformed = "malformed \\N character escape";
                     if bytes.get(index) != Some(&b'{') {
                         return Err(unicode_error(backslash, index - 1, malformed));
@@ -1046,7 +1116,7 @@ fn decode_literal(
             target.push(point);
         }
     }
-    Ok(invalid)
+    Ok(Escapes { invalid, named })
 }
 
 /// `length` hex digits at `index` (advanced past those read); `None` at the first non-digit.
@@ -1608,7 +1678,7 @@ mod tests {
             ("f'{x!\nr}'", "SyntaxError line=1\n"),
             ("f'{lambda x: x}'", "SyntaxError line=1\n"),
             ("f'{x:{y:{z:{w}}}}'", "SyntaxError line=1\n"),
-            ("f'''\\x0z\na\nb'''", "SyntaxError line=3\n"),
+            ("f'''\\x0z\na\nb'''", "SyntaxError line=1\n"),
             ("'''\\x0z\na\nb'''", "SyntaxError line=1\n"),
             ("(b'a'\n 'b'\n f'{x!R}')", "SyntaxError line=3\n"),
         ] {

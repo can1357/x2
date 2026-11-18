@@ -84,6 +84,11 @@ pub struct SyntaxError {
     /// Whether the error is one of CPython's tokenizer errors (`_PyTokenizer_syntaxerror`):
     /// those report `end_offset == offset` for an empty span and a `text` without its newline.
     pub tokenizer: bool,
+    /// The last token the parser's first pass read, when CPython's tokenizer had reached the
+    /// end of the input there (its `E_EOF` state): `PyCF_ALLOW_INCOMPLETE_INPUT` then
+    /// reports `incomplete input` at that token instead of this error. The span is empty for
+    /// the end marker and the tokens synthesized after the last line.
+    pub end_of_input: Option<Span>,
 }
 
 impl SyntaxError {
@@ -96,6 +101,7 @@ impl SyntaxError {
             span,
             source_text: true,
             tokenizer: false,
+            end_of_input: None,
         }
     }
 

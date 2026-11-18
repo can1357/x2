@@ -246,7 +246,7 @@ impl Parser<'_> {
         }
     }
 
-    fn starts_expression(&self) -> bool {
+    pub(super) fn starts_expression(&self) -> bool {
         Self::token_starts_expression(self.peek())
     }
 
@@ -354,8 +354,7 @@ impl Parser<'_> {
     fn comparison(&mut self) -> PResult<ExprId> {
         let lo = self.peek().span.lo;
         let left = self.bitwise_or()?;
-        self.reject_diamond()?;
-        let Some(op) = self.comparison_operator() else {
+        let Some(op) = self.comparison_operator()? else {
             return Ok(left);
         };
         let ops = self.ast.begin::<CmpOp>();
@@ -364,8 +363,7 @@ impl Parser<'_> {
         let right = self.bitwise_or()?;
         self.ast.push(right);
         loop {
-            self.reject_diamond()?;
-            let Some(op) = self.comparison_operator() else {
+            let Some(op) = self.comparison_operator()? else {
                 break;
             };
             self.ast.push(op);
@@ -384,23 +382,32 @@ impl Parser<'_> {
         ))
     }
 
-    /// `invalid_noteq`: adjacent `<` `>` (CPython 3.15 no longer tokenizes `<>` as one
-    /// operator outside `barry_as_FLUFL`).
-    fn reject_diamond(&self) -> PResult<()> {
-        let less = self.peek();
-        if less.kind == TokenKind::Less {
+    /// The comparison operator at the current token, consumed. Adjacent `<` `>` is `!=`
+    /// under `barry_as_FLUFL` and `invalid_noteq` otherwise (CPython 3.15 no longer
+    /// tokenizes `<>` as one operator); `!=` is an error under `barry_as_FLUFL`.
+    fn comparison_operator(&mut self) -> PResult<Option<CmpOp>> {
+        let token = self.peek();
+        if token.kind == TokenKind::Less {
             let greater = self.nth(1);
-            if greater.kind == TokenKind::Greater && greater.span.lo == less.span.hi {
-                return Err(self.error(
-                    less.span.to(greater.span),
-                    "invalid syntax.  Maybe you meant '!=' instead of '<>'?",
-                ));
+            if greater.kind == TokenKind::Greater && greater.span.lo == token.span.hi {
+                if !self.barry {
+                    return Err(self.error(
+                        token.span.to(greater.span),
+                        "invalid syntax.  Maybe you meant '!=' instead of '<>'?",
+                    ));
+                }
+                self.bump();
+                self.bump();
+                return Ok(Some(CmpOp::NotEq));
             }
         }
-        Ok(())
+        if token.kind == TokenKind::NotEqual && self.barry {
+            return Err(self.error(token.span, "with Barry as BDFL, use '<>' instead of '!='"));
+        }
+        Ok(self.plain_comparison_operator())
     }
 
-    fn comparison_operator(&mut self) -> Option<CmpOp> {
+    fn plain_comparison_operator(&mut self) -> Option<CmpOp> {
         let op = match self.peek().kind {
             TokenKind::EqEqual => CmpOp::Eq,
             TokenKind::NotEqual => CmpOp::NotEq,
@@ -550,7 +557,22 @@ impl Parser<'_> {
                 TokenKind::Lsqb => {
                     self.bump();
                     let slice = self.slices()?;
-                    self.expect(TokenKind::Rsqb)?;
+                    if !self.at(TokenKind::Rsqb) {
+                        // The last subscript element's `invalid_expression`: a missing comma.
+                        let failure = self.invalid_syntax();
+                        let last = match self.ast[slice] {
+                            Expr::Tuple { elts, .. }
+                                if !self.is_enclosed(self.ast.span(slice)) =>
+                            {
+                                self.ast[elts].last().copied()
+                            }
+                            _ => Some(slice),
+                        };
+                        return Err(last
+                            .and_then(|last| self.missing_comma(last))
+                            .unwrap_or(failure));
+                    }
+                    self.bump();
                     self.ast.new_expr(
                         Expr::Subscript {
                             value,

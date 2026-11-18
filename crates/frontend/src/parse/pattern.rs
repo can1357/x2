@@ -56,7 +56,11 @@ impl Parser<'_> {
         // The invalid-as production diagnoses an expression at its AST start,
         // which can be inside parentheses on a later line.
         let target = self.expression()?;
-        Err(self.error(self.ast.span(target), "invalid pattern target"))
+        let message = format!(
+            "cannot use {} as pattern target",
+            super::stmt::expr_name(&self.ast, target)
+        );
+        Err(self.error(self.ast.span(target), &message))
     }
 
     fn pattern_or(&mut self) -> PResult<PatternId> {
@@ -308,7 +312,7 @@ impl Parser<'_> {
         let keywords = self.ast.begin::<PatternId>();
         while !self.at(TokenKind::Rpar) {
             if !self.pattern_keyword_start() {
-                return Err(self.error_here("positional patterns follow keyword patterns"));
+                return Err(self.positional_after_keywords());
             }
             let (attr, _) = self.identifier()?;
             self.expect(TokenKind::Equal)?;
@@ -331,6 +335,37 @@ impl Parser<'_> {
             },
             self.span_from(lo),
         ))
+    }
+
+    /// `invalid_class_argument_pattern`: the positional patterns after the keyword patterns,
+    /// from the current token: `positional patterns follow keyword patterns` spanning them.
+    fn positional_after_keywords(&mut self) -> SyntaxError {
+        let at = self.snapshot();
+        let failure = self.invalid_syntax();
+        self.second_pass(at, |p| {
+            let first = match p.pattern() {
+                Ok(first) => first,
+                Err(error) => return (!super::is_generic(&error)).then_some(error),
+            };
+            let mut last = first;
+            loop {
+                let before = p.snapshot();
+                if p.eat(TokenKind::Comma).is_none() {
+                    break;
+                }
+                if let Ok(item) = p.pattern() {
+                    last = item;
+                } else {
+                    p.restore(before);
+                    break;
+                }
+            }
+            Some(p.error(
+                p.ast.span(first).to(p.ast.span(last)),
+                "positional patterns follow keyword patterns",
+            ))
+        })
+        .unwrap_or(failure)
     }
 
     fn pattern_keyword_start(&self) -> bool {
