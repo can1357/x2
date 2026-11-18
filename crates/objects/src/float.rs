@@ -275,9 +275,11 @@ pub fn binary(rt: &mut Rt, op: BinOp, a: f64, b: f64) -> PyResult<Value> {
 fn divmod(a: f64, b: f64) -> (f64, f64) {
     let mut remainder = a % b;
     let mut quotient = (a - remainder) / b;
+    // Ordered comparisons, as in CPython's `float_divmod`: a NaN remainder is never adjusted,
+    // so it keeps the NaN `fmod` produced instead of picking up `b`'s sign bit.
     if remainder == 0.0 {
         remainder = 0.0_f64.copysign(b);
-    } else if b.is_sign_negative() != remainder.is_sign_negative() {
+    } else if (b < 0.0) != (remainder < 0.0) {
         remainder += b;
         quotient -= 1.0;
     }
