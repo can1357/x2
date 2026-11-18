@@ -41,13 +41,13 @@ use crate::state::VmThread;
 
 pub use crate::dispatch::{RUN_STOP, STEP_EXIT, jit_resume, x2_jit_step};
 pub use crate::ops::{
-    AUX_LIST_APPEND, AUX_NO_SELF, CLASS_PY_INIT, NATIVE_FUNCTION, NATIVE_LEN, NATIVE_ORD,
-    native_cached,
-    native_method_cached,
+    AUX_LIST_APPEND, AUX_NO_SELF, CLASS_PY_INIT, NATIVE_FUNCTION, NATIVE_ISINSTANCE, NATIVE_LEN,
+    NATIVE_ORD, isinstance_cached, native_cached, native_method_cached,
 };
 
-/// The quick-run dispatch table (`dispatch::QUICK_RUN`, the baseline tier's generic runs):
-/// each handler runs its instruction (the fast variant first, the generic one on a bail) and
+/// The quick-run dispatch table (`dispatch::QUICK_RUN`, the baseline tier's generic runs).
+///
+/// Each handler runs its instruction (the fast variant first, the generic one on a bail) and
 /// continues with the next one while control stays in the same frame between the instruction
 /// and the end word the caller passes as `dispatch`; then it publishes the boundary and leaves
 /// with [`STEP_EXIT`] or a driver exit word.
@@ -79,7 +79,9 @@ pub const EXIT_RAISE: u64 = u64::MAX - 4;
 pub const RESTART: u64 = u64::MAX - 5;
 
 /// An engine's per-thread state while its thread is parked: opaque words kept in the thread's
-/// `ThreadState` ([`JitEngine::switch_thread_words`], docs/design/threads.md §7.2). All zero
+/// `ThreadState` ([`JitEngine::switch_thread_words`], docs/design/threads.md §7.2).
+///
+/// All zero
 /// for a thread that never ran.
 pub type JitThreadWords = [u64; 8];
 

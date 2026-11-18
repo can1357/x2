@@ -1110,8 +1110,7 @@ fn default_path_specs_and_source_loaders_expose_the_importlib_inspection_surface
         sources.0.join("surface.py").to_string_lossy()
     );
     assert!(
-        support::text(field(&mut vm, spec, "cached"))
-            .ends_with("__pycache__/surface.x2-315.pyc")
+        support::text(field(&mut vm, spec, "cached")).ends_with("__pycache__/surface.x2-315.pyc")
     );
     let loader = field(&mut vm, spec, "loader");
     let get_filename = field(&mut vm, loader, "get_filename");

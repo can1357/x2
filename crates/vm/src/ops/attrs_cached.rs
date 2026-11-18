@@ -21,7 +21,7 @@ use objects::attrs::{LoadPlan, MethodPlan, ShadowCheck, StorePlan};
 use objects::dict;
 use objects::instance::Instance;
 use objects::string::Str;
-use objects::{Gc, Rt, Type, attribute, attrs, instance};
+use objects::{Gc, Rt, Type, attribute, attrs, descr, instance};
 
 use super::access::{LOAD_ATTR, LOAD_METHOD, STORE_ATTR, method_lookup};
 use super::items_cached::watched;
@@ -34,6 +34,13 @@ use crate::quicken::{self, POISON};
 use crate::slow::{generic, slow};
 
 const NO_DICT_FIELD: u32 = u32::MAX;
+
+/// `aux_version` of a `LOAD_METHOD_FUNC` plan whose cached value is an exact `staticmethod`
+/// found on the receiver's type: its callable with `NO_SELF`.
+const WRAPPED_STATIC: u32 = 1;
+/// `aux_version` of a `LOAD_METHOD_FUNC` plan whose cached value is an exact `classmethod`:
+/// its callable with the receiver's type as the first argument.
+const WRAPPED_CLASS: u32 = 2;
 
 /// `aux_version` of a field plan (`LOAD_ATTR_SLOT`, `STORE_ATTR_SLOT`, their polymorphic
 /// entries) whose receivers have the `Instance` storage family: the type-version guard then
@@ -386,11 +393,36 @@ pub unsafe fn LOAD_METHOD_FUNC(st: &mut St, o: impl Operands) -> Ctl {
     };
     // `None`: only a call can decide; the generic variant decides (D8).
     if hit == Some(true) {
-        // SAFETY: the function is traced by the code, and A/A+2 are verified outputs.
+        // SAFETY: live record, read by value.
+        let wrapped = unsafe { (*site).aux_version };
+        if wrapped == 0 {
+            // SAFETY: the function is traced by the code, and A/A+2 are verified outputs.
+            unsafe {
+                let function = (*site).cached;
+                st.w(o.a(), function);
+                st.w(o.a() + 2, object);
+            }
+            return Ctl::Next;
+        }
+        // A `staticmethod`/`classmethod` plan reads the wrapper's callable: the generic
+        // variant (D8).
+        generic!(st, o);
+        quicken::plans::taken(Op::LOAD_METHOD_FUNC, "wrapped");
+        // SAFETY: the wrapper is traced by the code; the borrow ends before the writes.
+        let (callable, receiver) = unsafe {
+            let rt = &*st.th.cast::<Rt>();
+            let callable = descr::wrapped_callable(rt, (*site).cached).unwrap_or(Value::NONE);
+            let receiver = if wrapped == WRAPPED_CLASS {
+                rt.type_of(object).value(rt)
+            } else {
+                Value::NO_SELF
+            };
+            (callable, receiver)
+        };
+        // SAFETY: A and A+2 are verified outputs, written after every guard.
         unsafe {
-            let function = (*site).cached;
-            st.w(o.a(), function);
-            st.w(o.a() + 2, object);
+            st.w(o.a(), callable);
+            st.w(o.a() + 2, receiver);
         }
         return Ctl::Next;
     }
@@ -402,11 +434,16 @@ pub unsafe fn LOAD_METHOD_FUNC(st: &mut St, o: impl Operands) -> Ctl {
     }
 }
 
+/// `aux_version` of a `LOAD_ATTR_GETSET` plan whose cached value is a Python function found
+/// on the type (`obj.method` without a call): the hit binds it to the receiver.
+const BIND_METHOD: u32 = 1;
+
 /// `LOAD_ATTR` of a builtin `getset_descriptor` (`exc.args`, `obj.__class__`): the type
 /// version guard, then the descriptor's getter (`descr::getset_get`), without the generic
-/// attribute lookup.
+/// attribute lookup. With [`BIND_METHOD`], `obj.method` of a Python function on the type:
+/// the type version and instance-dict shadow guards, then a new bound `method`.
 ///
-/// The getter may allocate or raise: the generic variant only (D8).
+/// The getter and the binding may allocate or raise: the generic variant only (D8).
 /// # Safety
 /// Handler-body contract.
 #[inline(always)]
@@ -415,15 +452,26 @@ pub unsafe fn LOAD_ATTR_GETSET(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: verified source and site.
     let (object, site) = unsafe { (st.r(o.b()), attr_site(st, o.c())) };
     // SAFETY: live record, read by value; the short Rt borrow ends before the slow call.
-    let (version, descriptor) = unsafe { ((*site).type_version, (*site).cached) };
-    // SAFETY: this thread's Rt is its first field.
-    if unsafe { &*st.th.cast::<Rt>() }
-        .type_of(object)
-        .version
-        .get()
-        == version
-    {
-        let value = slow!(st, o, getset_load(st.th, descriptor, object));
+    let (version, cached, index, bind) = unsafe {
+        (
+            (*site).type_version,
+            (*site).cached,
+            (*site).index,
+            (*site).aux_version == BIND_METHOD,
+        )
+    };
+    // SAFETY: this thread's Rt is its first field; the borrow ends before the slow call.
+    let rt = unsafe { &*st.th.cast::<Rt>() };
+    if bind {
+        if attrs::method_hit(rt, object, version, shadow(index)) {
+            quicken::plans::taken(Op::LOAD_ATTR_GETSET, "bound_method");
+            let value = slow!(st, o, bind_load(st.th, cached, object));
+            // SAFETY: verified destination, written after the binding succeeded (H2).
+            unsafe { st.w(o.a(), value) };
+            return Ctl::Next;
+        }
+    } else if rt.type_of(object).version.get() == version {
+        let value = slow!(st, o, getset_load(st.th, cached, object));
         // SAFETY: verified destination, written after the getter succeeded (H2).
         unsafe { st.w(o.a(), value) };
         return Ctl::Next;
@@ -447,6 +495,19 @@ unsafe extern "C" fn getset_load(th: *mut Thread, descriptor: Value, object: Val
     // SAFETY: slow! published the running thread; no other runtime borrow is live.
     let rt = unsafe { Rt::from_thread(th) };
     objects::to_abi(objects::descr::getset_get(rt, descriptor, object))
+}
+
+/// A [`BIND_METHOD`] hit: the Python function `function` bound to `object`, whose type
+/// version and shadow check matched the plan's (so `object.name` is exactly that binding).
+///
+/// # Safety
+/// As [`getset_load`].
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn bind_load(th: *mut Thread, function: Value, object: Value) -> u64 {
+    // SAFETY: slow! published the running thread; no other runtime borrow is live.
+    let rt = unsafe { Rt::from_thread(th) };
+    objects::to_abi(objects::descr::new_bound_method(rt, function, object))
 }
 
 /// `LOAD_METHOD` over up to [`POLY_WAYS`] receiver types (ADR 0018): the entry whose type
@@ -638,6 +699,21 @@ fn load_plan(rt: &mut Rt, object: Value, name: Value) -> objects::PyResult<Optio
             auxiliary: 0,
             value: descriptor,
         }),
+        LoadPlan::Method {
+            type_version,
+            function,
+            shadow,
+        } if Gc::<Function>::exact(function).is_some()
+            && attrs::method_hit(rt, object, type_version, shadow) =>
+        {
+            Some(Plan {
+                form: Op::LOAD_ATTR_GETSET,
+                version: type_version,
+                index: shadow_index(shadow),
+                auxiliary: BIND_METHOD,
+                value: function,
+            })
+        }
         LoadPlan::ClassValue { .. }
         | LoadPlan::TypeAttribute { .. }
         | LoadPlan::Method { .. }
@@ -709,7 +785,23 @@ fn method_plan(rt: &mut Rt, object: Value, name: Value) -> objects::PyResult<Opt
             auxiliary: 0,
             value: function,
         }),
-        MethodPlan::Method { .. } | MethodPlan::Generic => None,
+        MethodPlan::Method { .. } | MethodPlan::Generic => {
+            attrs::probe_wrapped_method(rt, object, name)
+                .filter(|wrapped| {
+                    attrs::method_hit(rt, object, wrapped.type_version, wrapped.shadow)
+                })
+                .map(|wrapped| Plan {
+                    form: Op::LOAD_METHOD_FUNC,
+                    version: wrapped.type_version,
+                    index: shadow_index(wrapped.shadow),
+                    auxiliary: if wrapped.class {
+                        WRAPPED_CLASS
+                    } else {
+                        WRAPPED_STATIC
+                    },
+                    value: wrapped.wrapper,
+                })
+        }
     })
 }
 
@@ -745,7 +837,7 @@ fn poly_form(plan: &Plan) -> Option<Op> {
         || (plan.form == Op::LOAD_ATTR_CLASS && plan.auxiliary == 0)
     {
         Some(Op::LOAD_ATTR_POLY)
-    } else if plan.form == Op::LOAD_METHOD_FUNC {
+    } else if plan.form == Op::LOAD_METHOD_FUNC && plan.auxiliary == 0 {
         Some(Op::LOAD_METHOD_POLY)
     } else {
         None

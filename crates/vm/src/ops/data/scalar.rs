@@ -284,9 +284,10 @@ fn int_order(op: CmpOp, x: Value, y: Value) -> Option<bool> {
     int::exact_order(x, y).map(|order| op.accepts(CmpOrdering::from_ordering(order)))
 }
 
-/// `item in container` settled by the first probe slot of an exact `set`, `frozenset` or
-/// `dict` with an immediate-int or cached-hash `str` key, with no call (`set::probe_first`,
-/// `dict::probe_first`). `None`: a collision or another operand kind; [`membership`] decides.
+/// `item in container` settled by the leaf probes of an exact `set`, `frozenset` (first slot)
+/// or `dict` (first few slots) with an immediate-int or cached-hash `str` key, with no call
+/// (`set::probe_first`, `dict::probe_first`). `None`: a longer collision chain or another
+/// operand kind; [`membership`] decides.
 ///
 /// # Safety
 /// `st.th` is the running runtime.
@@ -301,7 +302,8 @@ unsafe fn quick_membership(st: &St, item: Value, container: Value) -> Option<boo
 }
 
 /// `item in container` without Python or allocation: an exact `set`, `frozenset` or `dict`
-/// probed with an immediate number or exact `str` (`set::lookup_fast`, `dict::lookup_fast`).
+/// probed with an immediate number or exact `str` (`set::lookup_fast`, `dict::lookup_fast`),
+/// or an exact `str` searched for an exact `str` (`string::contains_str`).
 /// `None` is a guard miss: the generic protocol decides.
 ///
 /// # Safety
@@ -312,6 +314,9 @@ unsafe fn membership(st: &St, item: Value, container: Value) -> Option<bool> {
     let rt = unsafe { &*st.th.cast::<Rt>() };
     if let Some(map) = Gc::<Dict>::exact(container) {
         return dict::lookup_fast(rt, map, item).map(|found| found.is_some());
+    }
+    if let Some(text) = Gc::<Str>::exact(container) {
+        return Gc::<Str>::exact(item).map(|needle| string::contains_str(text, needle));
     }
     set::lookup_fast(rt, container, item)
 }

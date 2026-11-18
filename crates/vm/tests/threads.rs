@@ -23,7 +23,7 @@ fn exception(vm: &mut VmThread, exc: Exc, message: &'static str) -> Value {
 }
 
 /// The thread state `VmThread::new` made for its own thread.
-fn main_state(vm: &VmThread) -> NonNull<ThreadState> {
+const fn main_state(vm: &VmThread) -> NonNull<ThreadState> {
     NonNull::new(vm.threads().active()).expect("the main thread state is active")
 }
 
@@ -94,7 +94,10 @@ fn posted_async_exceptions_reach_parked_and_running_threads() {
     unsafe { (*other.as_ptr()).bind_current_thread(1 << 20) };
     let instance = exception(&mut vm, Exc::TypeError, "not a class");
     assert!(vm.post_async_exception(ident, Some(instance)));
-    assert!(vm.service_poll().is_ok(), "the post belongs to the parked thread");
+    assert!(
+        vm.service_poll().is_ok(),
+        "the post belongs to the parked thread"
+    );
     vm.rt.collect();
     // SAFETY: both states are registered with `vm`, and this test is its only thread.
     unsafe { vm.switch_thread(other) };

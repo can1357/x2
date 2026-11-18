@@ -54,6 +54,7 @@ use abi::{Ctl, FRAME_HEADER_SLOTS, FUNC_SLOT, Kind, RootRange, St, Thread, Value
 use compiler::CodeFlags;
 use objects::descr::BoundMethod;
 use objects::dict::{self, Dict};
+use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::{
@@ -497,10 +498,99 @@ pub unsafe fn call_ex_from_frame(
         unsafe { st.w(ret_dst, value) };
         return Ctl::Next;
     }
+    // `Context.run(step)` of an asyncio task step resumes the coroutine in this driver
+    // (ADR 0121); the step's values stay rooted by the window's packs.
+    // SAFETY: handler contract; `window` is the verified `CALL_EX` window.
+    if let Some(step) = unsafe { generator::task_step_probe(st, window) } {
+        let previous = slow!(st, o, generator::task_step_enter(st.th, &raw const step));
+        // SAFETY: the probe found the frame to fit and the step is entered; the saved register
+        // is one of the window's spare header words, not the result.
+        return unsafe {
+            st.w(generator::task_saved_slot(window, ret_dst), previous);
+            generator::resume_for_task(st, o, step.object, ret_dst)
+        };
+    }
+    // `Context.run(f, *args)` of an exact Python function runs `f` as a `CONT_CONTEXT` frame
+    // of this driver (ADR 0121).
+    // SAFETY: handler contract; `window` is the verified `CALL_EX` window.
+    if let Some(ctl) = unsafe { context_run_from_frame(st, o, ret_dst, window) } {
+        return ctl;
+    }
     let base = st.base.wrapping_add(window);
     let outcome = slow_opt!(st, o, call_ex_slow(st.th, base));
     // SAFETY: as for `call_from_frame`.
     unsafe { finish_call(st, o, ret_dst, window, outcome) }
+}
+
+/// The most arguments after the callable a frameless `Context.run` passes.
+const CONTEXT_RUN_ARGS: usize = 8;
+
+/// `CALL_EX` of `Context.run(f, *args)` (window `window`, result to `ret_dst`) when the
+/// context is not entered, `f` is an exact Python function taking exactly the positional
+/// `args` (at most [`CONTEXT_RUN_ARGS`]) and there are no keywords: the context is entered and
+/// `f` runs as a `CONT_CONTEXT` frame whose return or escaping exception exits the context
+/// again (`frame::return_cont`, the unwinder). `None`, with nothing done, for any other call.
+///
+/// # Safety
+/// Handler-body contract; `window` is the verified `CALL_EX` window.
+unsafe fn context_run_from_frame(
+    st: &mut St,
+    o: impl Operands,
+    ret_dst: usize,
+    window: usize,
+) -> Option<Ctl> {
+    // SAFETY: `st.th` is the running thread; the borrow ends before the push.
+    let vm = unsafe { VmThread::from_thread(st.th) };
+    let hooks = vm.context_hooks()?;
+    // SAFETY: the callee and both packs are slots of the verified window.
+    let (callee, positional, keywords) =
+        unsafe { (st.r(window - 2), st.r(window), st.r(window + 1)) };
+    if !keywords.is_none() && Gc::<Dict>::exact(keywords).is_none_or(|kw| dict::len(kw) != 0) {
+        return None;
+    }
+    let mut args = [Value::NONE; CONTEXT_RUN_ARGS + 1];
+    let count = if let Some(items) = Gc::<List>::exact(positional) {
+        let count = list::len(items);
+        if count == 0 || count > args.len() {
+            return None;
+        }
+        for (index, arg) in args.iter_mut().enumerate().take(count) {
+            *arg = list::item_at(items, index)?;
+        }
+        count
+    } else {
+        let pack = Gc::<Tuple>::exact(positional)?;
+        let items = tuple::as_slice(&pack);
+        if items.is_empty() || items.len() > args.len() {
+            return None;
+        }
+        args[..items.len()].copy_from_slice(items);
+        items.len()
+    };
+    let function = Gc::<Function>::exact(args[0]).filter(|function| {
+        !function.code().is_resumable() && takes_exactly(*function, count - 1)
+    })?;
+    let context = (hooks.target)(vm, callee)?;
+    let previous = (hooks.enter)(vm, context);
+    // SAFETY: handler contract; `function` takes exactly the `count - 1` arguments.
+    let ctl = unsafe {
+        frame::enter_cont(
+            st,
+            o,
+            function,
+            &args[1..count],
+            &[previous],
+            frame::CONT_CONTEXT,
+            ret_dst,
+        )
+    };
+    if ctl == Ctl::Raise {
+        // No frame (`RecursionError`): nothing will exit the context.
+        // SAFETY: as above.
+        let vm = unsafe { VmThread::from_thread(st.th) };
+        (hooks.exit)(vm, previous);
+    }
+    Some(ctl)
 }
 
 /// Expands class-call packs exactly once, retaining inputs plus callee and keyword names.

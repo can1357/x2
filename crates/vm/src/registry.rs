@@ -151,7 +151,9 @@ impl TypeKey {
 }
 
 /// Names a per-interpreter value of a native module (`VmThread::state`/`set_state`); declare
-/// one `static` per value, next to the code that owns it. A few keys hold one value per
+/// one `static` per value, next to the code that owns it.
+///
+/// A few keys hold one value per
 /// thread instead ([`Self::is_per_thread`]).
 #[derive(Debug)]
 pub struct StateKey {

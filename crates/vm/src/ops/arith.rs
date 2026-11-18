@@ -25,7 +25,7 @@
 use abi::{Ctl, St, Thread, Value};
 use objects::number::{self, OperatorForm};
 use objects::string::Str;
-use objects::{BinOp, Gc, Rt, int, numeric, to_abi};
+use objects::{BinOp, Gc, Rt, float, int, numeric, to_abi};
 
 use crate::dunder::{self, Operator};
 use crate::operand::Operands;
@@ -286,16 +286,16 @@ fn int_power(base: i64, exponent: u32) -> Option<i64> {
     Some(result)
 }
 
-/// `a ** b` on floats where CPython's `float_pow` is exactly the C library's `pow(a, b)`: a
-/// positive finite base, a finite exponent and a normal or zero result (CPython's special
-/// cases are all for zero, negative, infinite or NaN operands, and a result flagged `ERANGE`
-/// raises). Every other case takes the object runtime.
+/// `a ** b` on floats where `float.__pow__` is exactly [`float::positive_power`]: a positive
+/// finite base, a finite exponent and a normal or zero result (CPython's special cases are
+/// all for zero, negative, infinite or NaN operands, and a result flagged `ERANGE` raises).
+/// Every other case takes the object runtime.
 #[inline(always)]
 fn float_power(a: f64, b: f64) -> Option<Value> {
     if !(a > 0.0 && a.is_finite() && b.is_finite()) {
         return None;
     }
-    let result = a.powf(b);
+    let result = float::positive_power(a, b);
     // A subnormal result may set `ERANGE` in some C libraries, which CPython reports.
     (result.is_normal() || result == 0.0).then(|| Value::from_f64(result))
 }
@@ -316,8 +316,7 @@ pub unsafe fn arith<F: Form>(st: &mut St, o: impl Operands, op: BinOp) -> Ctl {
         // Two exact ints (one outside the immediate range or an overflowing result): no
         // special method can run, so the integer arithmetic directly, in place or not (ints
         // are immutable). `@` keeps the protocol for its form-specific error message.
-        if (x.is_int() || x.is_bigint()) && (y.is_int() || y.is_bigint()) && op != BinOp::MatMul
-        {
+        if (x.is_int() || x.is_bigint()) && (y.is_int() || y.is_bigint()) && op != BinOp::MatMul {
             let value = slow!(st, o, int_binary(st.th, x, y, op as u32));
             // SAFETY: A is a register of the running frame.
             unsafe { st.w(o.a(), value) };

@@ -732,6 +732,17 @@ fn field(rt: &Rt, object: Value, index: usize) -> Value {
 }
 
 /// Stores a field of one of this module's objects.
+/// Points the frame object `frame` at word offset `pc`: a pending `f_lineno` jump, so that
+/// `f_lineno` and `f_lasti` read the target as soon as it is set, as in CPython.
+pub(crate) fn set_frame_offset(rt: &Rt, frame: Value, pc: u32) {
+    set_field(
+        rt,
+        frame,
+        F_PC,
+        Value::int(i64::from(pc)).expect("a code offset"),
+    );
+}
+
 fn set_field(rt: &Rt, object: Value, index: usize, value: Value) {
     if let Some(fields) = rt.fields(object) {
         fields.set(rt, index, value);
@@ -1040,8 +1051,9 @@ pub fn new_entry_detached(
     Ok((entry, fields))
 }
 
-/// [`new_entry_detached`] for a frame whose `nlocals` slot values start at index `start` of
-/// `locals`, an exact list the entries of one JIT raise share (as one unwinding's
+/// [`new_entry_detached`] for a frame whose `nlocals` slot values start at `locals[start]`.
+///
+/// `locals` is an exact list the entries of one JIT raise share (as one unwinding's
 /// [`SlotCopies`] list), or `None` for a frame without locals.
 pub fn new_entry_detached_at(
     vm: &mut VmThread,
@@ -1155,12 +1167,12 @@ fn line_at(code: &Code, pc: u32) -> u32 {
     code.location(pc).line
 }
 
-/// `Some(line)` as an int, `None` for line 0.
-fn line_value(line: u32) -> Value {
-    if line == 0 {
+/// The line of `location` as an int, `None` for no position (a module's prologue is line 0).
+fn line_value(location: Location) -> Value {
+    if location == Location::NONE {
         Value::NONE
     } else {
-        Value::int(i64::from(line)).unwrap_or(Value::NONE)
+        Value::int(i64::from(location.line)).unwrap_or(Value::NONE)
     }
 }
 
@@ -1344,7 +1356,7 @@ fn tb_lineno(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
     Ok(
         code_and_pc(rt, this, TB_FUNCTION, TB_PC).map_or(Value::NONE, |(function, pc)| {
-            line_value(line_at(&function.code(), pc))
+            line_value(function.code().location(pc))
         }),
     )
 }
@@ -1519,8 +1531,14 @@ fn f_builtins(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn f_locals(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let vm = vm_of(rt);
     let namespace_code = generator_of(&vm.rt, this).is_none()
-        && frame_function(&vm.rt, this)
-            .is_some_and(|function| function.code().locals_slot().is_some());
+        && frame_function(&vm.rt, this).is_some_and(|function| {
+            let code = function.code();
+            code.locals_slot().is_some()
+                && !live_base(field(&vm.rt, this, F_LIVE)).is_some_and(|base| {
+                    // SAFETY: a registered live frame runs this function.
+                    unsafe { locals_proxy::has_hidden_locals(base, code) }
+                })
+        });
     if namespace_code {
         return Ok(field(&vm.rt, this, F_LOCALS));
     }
@@ -1534,7 +1552,7 @@ fn f_locals(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn f_lineno(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(
         frame_position(vm_of(rt), this).map_or(Value::NONE, |(function, pc)| {
-            line_value(line_at(&function.code(), pc))
+            line_value(function.code().location(pc))
         }),
     )
 }
@@ -1716,7 +1734,11 @@ pub unsafe fn live_frame(vm: &mut VmThread, base: *mut Value, pc: *const Ins) ->
     let existing = match unsafe { registered_frame(vm, base, function) } {
         Some(frame) => Some(frame),
         // SAFETY: as above.
-        None => unsafe { crate::trace::cached_frame(vm, base, function) },
+        // The tracer's cache is indexed by stack position: an object cached for an earlier
+        // frame of another function at this address (kept while `f_trace` pins frames, as
+        // pdb leaves them) is not this frame's.
+        None => unsafe { crate::trace::cached_frame(vm, base, function) }
+            .filter(|&frame| field(&vm.rt, frame, F_FUNCTION) == function),
     };
     let frame = if let Some(frame) = existing {
         set_field(&vm.rt, frame, F_PC, offset);
@@ -1868,7 +1890,11 @@ pub unsafe fn frame_locals(vm: &mut VmThread, base: *mut Value) -> PyResult<Valu
     let function = unsafe { header(base, FUNC_SLOT) };
     let function_object = Gc::<Function>::exact(function).expect("frames hold functions");
     let code = function_object.code();
-    if let Some(slot) = code.locals_slot() {
+    if let Some(slot) = code.locals_slot()
+        // SAFETY: caller contract. While an inlined comprehension runs, `locals()` is
+        // `dict(frame.f_locals)` of its variables, as for a function frame.
+        && !unsafe { locals_proxy::has_hidden_locals(base, code) }
+    {
         // SAFETY: a fixed slot of the live frame: the locals mapping of a module or class body.
         return Ok(unsafe { base.add(slot).read() });
     }
@@ -2906,9 +2932,13 @@ fn traceback_printer(vm: &mut VmThread) -> Printer {
         && let Ok(key) = intern::intern_static(&mut vm.rt, "sys")
         && let Ok(Some(sys)) = dict::lookup(&mut vm.rt, modules, key)
         && let Some(limit) = member(&mut vm.rt, sys, "tracebacklimit")
-        && let Some(limit) = int::to_i64(limit)
     {
-        printer.limit = Some(limit.max(0) as usize);
+        printer.limit = match int::to_i64(limit) {
+            Some(limit) => Some(usize::try_from(limit).unwrap_or(0)),
+            // Beyond i64, as CPython's `PyLong_AsLongAndOverflow`: nothing below, no limit above.
+            None if limit.is_bigint() && int::is_negative(limit) => Some(0),
+            None => None,
+        };
     }
     vm.rt.clear_exception();
     printer

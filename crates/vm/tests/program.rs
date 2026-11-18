@@ -181,17 +181,18 @@ fn invocation(items: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Invocatio
 }
 
 /// The `sys.path` entries after `PYTHONPATH`: `python315.zip` beside the standard library,
-/// the standard library, its `lib-dynload` (CPython's `getpath` layout), x2's extension
-/// directory when there is one (ADR 0082).
+/// the standard library, x2's extension directory when there is one, then the standard
+/// library's `lib-dynload` (ADR 0082).
 fn library() -> Vec<String> {
     let stdlib = vm::import::default_stdlib_path();
     let zip = stdlib
         .parent()
         .expect("the standard library has a parent")
         .join("python315.zip");
-    [zip, stdlib.clone(), stdlib.join("lib-dynload")]
+    [zip, stdlib.clone()]
         .into_iter()
         .chain(vm::program::dynload_directory())
+        .chain([stdlib.join("lib-dynload")])
         .map(|path| path.to_string_lossy().into_owned())
         .collect()
 }
@@ -409,6 +410,76 @@ fn invalid_configuration_values_are_fatal_errors() {
     );
 }
 
+/// `-X gil` and `PYTHON_GIL` as in CPython 3.15.2's default (GIL) build: `1` is accepted, `0`
+/// and anything else are fatal; an empty `PYTHON_GIL` is unset and `-E` ignores it; the
+/// variable is checked before `-X gil`, after `PYTHONHASHSEED` and `-X utf8`, before
+/// `-X frozen_modules` and `-X int_max_str_digits`.
+#[test]
+fn gil_options_follow_the_default_build() {
+    const DISABLE: &str = concat!(
+        "Fatal Python error: config_read_gil: Disabling the GIL is not supported by this build\n",
+        "Python runtime state: preinitialized\n\n",
+    );
+    const INVALID: &str = concat!(
+        "Fatal Python error: config_read_gil: PYTHON_GIL / -X gil must be \"0\" or \"1\"\n",
+        "Python runtime state: preinitialized\n\n",
+    );
+    let enabled = ["-X", "gil=1", "-c", "pass"];
+    let accepted = invocation(&enabled, &|name| gil_variable(name, "1"));
+    assert_eq!(
+        accepted.xoptions,
+        [("gil".to_owned(), Some("1".to_owned()))]
+    );
+    invocation(&["-c", "pass"], &|name| gil_variable(name, ""));
+    invocation(&["-E", "-c", "pass"], &|name| gil_variable(name, "0"));
+    invocation(&["-I", "-c", "pass"], &|name| gil_variable(name, "2"));
+    assert_eq!(fatal_error(&["-X", "gil=0"], ""), DISABLE);
+    assert_eq!(fatal_error(&[], "0"), DISABLE);
+    for option in ["gil=2", "gil=01", "gil=", "gil=on", "gil"] {
+        assert_eq!(fatal_error(&["-X", option], ""), INVALID);
+    }
+    for value in ["2", "01", "on"] {
+        assert_eq!(fatal_error(&[], value), INVALID);
+    }
+    assert_eq!(fatal_error(&["-X", "gil=1"], "0"), DISABLE);
+    assert_eq!(fatal_error(&["-X", "gil=0"], "1"), DISABLE);
+    let utf8 = fatal_error(&["-X", "utf8=x"], "0");
+    assert!(utf8.contains("preconfig_init_utf8_mode"), "{utf8}");
+    let later = [
+        "frozen_modules=x",
+        "int_max_str_digits=x",
+        "tracemalloc=x",
+        "lazy_imports=x",
+    ];
+    for option in later {
+        assert_eq!(fatal_error(&["-X", "gil=0", "-X", option], ""), DISABLE);
+    }
+    let seed_and_gil = |name: &str| match name {
+        "PYTHONHASHSEED" => Some("x".to_owned()),
+        "PYTHON_GIL" => Some("0".to_owned()),
+        _ => None,
+    };
+    match parse_command_line(&args(&["-c", "pass"]), &seed_and_gil) {
+        Err(CliError::Fatal(text)) => assert!(text.contains("config_init_hash_seed"), "{text}"),
+        other => panic!("expected a fatal error, got {other:?}"),
+    }
+}
+
+/// `PYTHON_GIL` set to `value` (`""` is unset, as CPython reads an empty variable).
+fn gil_variable(name: &str, value: &str) -> Option<String> {
+    (name == "PYTHON_GIL").then(|| value.to_owned())
+}
+
+/// The fatal error text of `x2 OPTIONS -c pass` with `PYTHON_GIL=gil`.
+fn fatal_error(options: &[&str], gil: &str) -> String {
+    let mut items = options.to_vec();
+    items.extend(["-c", "pass"]);
+    match parse_command_line(&args(&items), &|name| gil_variable(name, gil)) {
+        Err(CliError::Fatal(text)) => text,
+        other => panic!("expected a fatal error for {items:?}, got {other:?}"),
+    }
+}
+
 #[test]
 fn x2_options_set_the_thread_configuration() {
     let run = invocation(
@@ -432,6 +503,24 @@ fn x2_options_set_the_thread_configuration() {
 }
 
 #[test]
+fn the_jit_and_the_baseline_tier_are_on_by_default() {
+    let tiers = vm::program::TIERS_BY_DEFAULT;
+    let defaults = invocation(&["s.py"], &no_environment).config;
+    assert_eq!(defaults.jit, tiers);
+    let on = if tiers {
+        vm::state::Baseline::On
+    } else {
+        vm::state::Baseline::Off
+    };
+    assert_eq!(defaults.baseline, on);
+    let off = invocation(&["--jit=off", "--baseline=off", "s.py"], &no_environment).config;
+    assert!(!off.jit);
+    assert_eq!(off.baseline, vm::state::Baseline::Off);
+    let recording = invocation(&["--jit=on", "--record", "s.py"], &no_environment).config;
+    assert!(!recording.jit && !recording.jit_stress);
+}
+
+#[test]
 fn baseline_options_set_the_thread_configuration() {
     let run = invocation(
         &[
@@ -448,12 +537,19 @@ fn baseline_options_set_the_thread_configuration() {
     assert_eq!(run.config.baseline_hotfunc, 7);
     assert_eq!(run.config.baseline_maxmcode, 2 << 20);
     assert_eq!(
-        invocation(&["--baseline=on", "--baseline=off", "s.py"], &no_environment)
-            .config
-            .baseline,
+        invocation(
+            &["--baseline=on", "--baseline=off", "s.py"],
+            &no_environment
+        )
+        .config
+        .baseline,
         vm::state::Baseline::Off
     );
-    for bad in ["--baseline=maybe", "--baseline-hotfunc=0", "--baseline-maxmcode=129"] {
+    for bad in [
+        "--baseline=maybe",
+        "--baseline-hotfunc=0",
+        "--baseline-maxmcode=129",
+    ] {
         assert!(matches!(
             parse_command_line(&args(&[bad, "s.py"]), &no_environment),
             Err(CliError::Usage(_))
@@ -615,7 +711,10 @@ fn installation_is_located_as_cpython_getpath_does() {
     std::fs::copy(&binary, &copy).expect("copy");
     std::fs::write(
         venv.join("pyvenv.cfg"),
-        format!("home = {}\nexecutable = {binary_text}\n", root.join("nowhere").display()),
+        format!(
+            "home = {}\nexecutable = {binary_text}\n",
+            root.join("nowhere").display()
+        ),
     )
     .expect("pyvenv.cfg");
     let copied = vm::program::locate(&copy.to_string_lossy(), &root, None, None);

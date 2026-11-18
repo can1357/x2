@@ -53,7 +53,9 @@ use compiler::CodeUnit;
 use frontend::lex::SourceKind;
 use objects::dict::{self, Dict};
 use objects::string::Str;
-use objects::{BuiltinType, Exc, Gc, Name, PyResult, Rt, attribute, intern, mro, number, repr, string};
+use objects::{
+    BuiltinType, Exc, Gc, Name, PyResult, Rt, attribute, intern, mro, number, repr, string,
+};
 
 use crate::state::{Baseline, Driver, Quicken, Record, VmConfig, VmThread};
 use crate::{StateKey, call, function, import, module, source, traceback};
@@ -268,11 +270,11 @@ x2 options:
 --hot-loop=N / --hot-func=N : loop back-edge / function-entry hot thresholds (default 1000)
 --no-hot : hot counters never trip
 --record[=FILE] : record one trace per hot loop to stderr or FILE (docs/contracts/jit.md)
---jit=on|off, --jit-stress : the tracing JIT (off by default; stress declines entries at random)
+--jit=on|off, --jit-stress : the tracing JIT (on by default; stress declines entries at random)
 --jit-hotloop=N, --jit-maxmcode=MiB : JIT tuning
 --jit-dump=ir,asm,bc,trace : listings to stdout (IR, annotated disassembly, bytecode), events to stderr
 --jit-perf[=jitdump|map] : describe JIT code to samply/perf (/tmp/jit-PID.dump or /tmp/perf-PID.map)
---baseline=off|on|always, --baseline-stress : the baseline template compiler (off by default)
+--baseline=off|on|always, --baseline-stress : the baseline template compiler (on by default)
 --baseline-hotfunc=N, --baseline-maxmcode=MiB : baseline compile threshold and code limit
 --dump=tokens|ast|ast-pos|sym|bc|live FILE : print a canonical dump of FILE
 --parse-throughput FILE... : time decoding and parsing
@@ -288,6 +290,7 @@ arg ...: arguments passed to program in sys.argv[1:]
 /// `--help-xoptions`: CPython 3.15's text for the `-X` options x2 implements.
 pub const HELP_XOPTIONS: &str = "The following implementation-specific options are available:
 -X dev : enable Python Development Mode; also PYTHONDEVMODE
+-X disable-remote-debug: disable remote debugging; also PYTHON_DISABLE_REMOTE_DEBUG
 -X faulthandler: dump the Python traceback on fatal errors;
          also PYTHONFAULTHANDLER
 -X frozen_modules=[on|off]: accepted for compatibility; x2 loads the modules CPython
@@ -360,6 +363,13 @@ fn fatal(function: &str, message: &str, state: &str) -> CliError {
     ))
 }
 
+/// Whether the command line turns the tracing JIT (`--jit=on`) and the baseline tier
+/// (`--baseline=on`) on when no option names them.
+///
+/// On the instruction sets the `jit` crate
+/// has backends for (arm64, x86-64), off elsewhere (ADR 0083, "Default policy revisited").
+pub const TIERS_BY_DEFAULT: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
+
 /// Parses an interpreter command line (without the program name) and the environment
 /// `env` reads (CPython 3.15.2 semantics, probed).
 ///
@@ -371,15 +381,28 @@ fn fatal(function: &str, message: &str, state: &str) -> CliError {
 /// (`PYTHONOPTIMIZE`, `PYTHONDEBUG`, `PYTHONUNBUFFERED`, `PYTHONNOUSERSITE`) read a
 /// non-negative integer and treat any other text as 1.
 ///
+/// The tracing JIT and the baseline tier start on ([`TIERS_BY_DEFAULT`]); `--jit=off` and
+/// `--baseline=off` turn them off, and `--record` turns the JIT off (its recorder takes the
+/// trips).
+///
 /// # Errors
 /// [`CliError::Usage`] for an unknown option or a missing option argument;
 /// [`CliError::Fatal`] for an invalid `PYTHONHASHSEED`, `PYTHONUTF8`, `-X utf8`,
-/// `int_max_str_digits`, `lazy_imports` or `pathconfig_warnings` value.
+/// `int_max_str_digits`, `lazy_imports` or `pathconfig_warnings` value, and for `-X gil` or
+/// `PYTHON_GIL` other than `1` (x2 has no free-threaded mode).
 pub fn parse_command_line(
     args: &[String],
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Command, CliError> {
-    let mut config = VmConfig::default();
+    let mut config = VmConfig {
+        jit: TIERS_BY_DEFAULT,
+        baseline: if TIERS_BY_DEFAULT {
+            Baseline::On
+        } else {
+            Baseline::Off
+        },
+        ..VmConfig::default()
+    };
     let mut flags = Flags::default();
     let mut xoptions: Vec<(String, Option<String>)> = Vec::new();
     let mut bytes_warning = 0_u8;
@@ -404,9 +427,10 @@ pub fn parse_command_line(
                 "help-env" => return Ok(Command::Print(HELP_ENV.to_owned())),
                 "help-xoptions" => return Ok(Command::Print(HELP_XOPTIONS.to_owned())),
                 "help-all" => {
-                    let program = env::args_os()
-                        .next()
-                        .map_or_else(|| "x2".to_owned(), |name| name.to_string_lossy().into_owned());
+                    let program = env::args_os().next().map_or_else(
+                        || "x2".to_owned(),
+                        |name| name.to_string_lossy().into_owned(),
+                    );
                     return Ok(Command::Print(format!(
                         "{}\n{HELP_XOPTIONS}\n{HELP_ENV}",
                         help_text(&program)
@@ -473,11 +497,17 @@ pub fn parse_command_line(
     if version > 0 {
         return Ok(Command::Version(version));
     }
+    // The text recorder takes every trip under `--record`: the tracing JIT's thresholds and
+    // engine would only change which loops it records.
+    if config.record != Record::Off {
+        config.jit = false;
+        config.jit_stress = false;
+    }
     let cwd = env::current_dir().ok();
     // A `._pth` file overrides `sys.path` and implies isolated mode without `site` (unless it
     // has an `import site` line).
-    let underpth = underpth_file(cwd.as_deref())
-        .map(|(directory, text)| underpth_path(&directory, &text));
+    let underpth =
+        underpth_file(cwd.as_deref()).map(|(directory, text)| underpth_path(&directory, &text));
     if let Some((_, site)) = &underpth {
         flags.isolated = true;
         flags.no_site = !site;
@@ -519,22 +549,6 @@ pub fn parse_command_line(
     if let Some(level) = int_flag("PYTHONVERBOSE") {
         flags.verbose = flags.verbose.max(level as u8);
     }
-    match xoption(&xoptions, "frozen_modules") {
-        None | Some(XValue::Bare | XValue::Text("on" | "off")) => {}
-        Some(XValue::Text(_)) => {
-            return Err(CliError::Fatal(
-                "Fatal Python error: bad value for option -X frozen_modules (expected \"on\" or \"off\")\nPython runtime state: preinitialized\n\n"
-                    .to_owned(),
-            ));
-        }
-    }
-    flags.import_time = match xoption(&xoptions, "importtime") {
-        Some(value) => import_time_level(value.text(), "-X importtime")?,
-        None => match environment("PYTHONPROFILEIMPORTTIME") {
-            Some(value) => import_time_level(Some(&value), "PYTHONPROFILEIMPORTTIME")?,
-            None => 0,
-        },
-    };
     flags.warn_default_encoding = xoption(&xoptions, "warn_default_encoding").is_some()
         || environment("PYTHONWARNDEFAULTENCODING").is_some();
     flags.utf8_mode = match xoption(&xoptions, "utf8") {
@@ -557,6 +571,43 @@ pub fn parse_command_line(
                     "preinitializing",
                 ));
             }
+        },
+    };
+    config.hash_seed = match environment("PYTHONHASHSEED").as_deref() {
+        None | Some("random") => None,
+        Some(text) => Some(
+            text.parse::<u64>()
+                .ok()
+                .filter(|seed| u32::try_from(*seed).is_ok())
+                .ok_or_else(|| {
+                    fatal(
+                        "config_init_hash_seed",
+                        "PYTHONHASHSEED must be \"random\" or an integer in range [0; 4294967295]",
+                        "preinitialized",
+                    )
+                })?,
+        ),
+    };
+    if let Some(value) = environment("PYTHON_GIL") {
+        gil_option(&value)?;
+    }
+    if let Some(value) = xoption(&xoptions, "gil") {
+        gil_option(value.text().unwrap_or(""))?;
+    }
+    match xoption(&xoptions, "frozen_modules") {
+        None | Some(XValue::Bare | XValue::Text("on" | "off")) => {}
+        Some(XValue::Text(_)) => {
+            return Err(CliError::Fatal(
+                "Fatal Python error: bad value for option -X frozen_modules (expected \"on\" or \"off\")\nPython runtime state: preinitialized\n\n"
+                    .to_owned(),
+            ));
+        }
+    }
+    flags.import_time = match xoption(&xoptions, "importtime") {
+        Some(value) => import_time_level(value.text(), "-X importtime")?,
+        None => match environment("PYTHONPROFILEIMPORTTIME") {
+            Some(value) => import_time_level(Some(&value), "PYTHONPROFILEIMPORTTIME")?,
+            None => 0,
         },
     };
     flags.lazy_imports = match xoption(&xoptions, "lazy_imports") {
@@ -594,21 +645,6 @@ pub fn parse_command_line(
             Some(text) => frame_count(&text, "PYTHONTRACEMALLOC")?,
             None => 0,
         },
-    };
-    config.hash_seed = match environment("PYTHONHASHSEED").as_deref() {
-        None | Some("random") => None,
-        Some(text) => Some(
-            text.parse::<u64>()
-                .ok()
-                .filter(|seed| u32::try_from(*seed).is_ok())
-                .ok_or_else(|| {
-                    fatal(
-                        "config_init_hash_seed",
-                        "PYTHONHASHSEED must be \"random\" or an integer in range [0; 4294967295]",
-                        "preinitialized",
-                    )
-                })?,
-        ),
     };
     let mut warnoptions = Vec::new();
     if flags.dev_mode {
@@ -656,7 +692,9 @@ pub fn parse_command_line(
     })))
 }
 
-/// How many of the command line's last arguments end `sys.argv` unchanged: those after
+/// How many of the command line's last arguments end `sys.argv` unchanged.
+///
+/// Those are the ones after
 /// the target ([`parse_command_line`] puts `-c`/`-m` in front of them), none when nothing
 /// follows the options (`sys.argv` is then `['']`).
 pub fn trailing_argv(invocation: &Invocation) -> usize {
@@ -672,7 +710,9 @@ pub fn trailing_argv(invocation: &Invocation) -> usize {
 }
 
 /// Puts the OS arguments `raw` that are not valid UTF-8 into the last `raw.len()` items of
-/// `sys.argv`, decoded as CPython decodes the command line (`Py_DecodeLocale`: UTF-8 with
+/// `sys.argv`.
+///
+/// They are decoded as CPython decodes the command line (`Py_DecodeLocale`: UTF-8 with
 /// `surrogateescape`, so `os.fsencode(sys.argv[i])` gives the bytes back).
 ///
 /// # Errors
@@ -699,7 +739,9 @@ pub fn decode_os_argv(vm: &mut VmThread, raw: &[std::ffi::OsString]) -> PyResult
     Ok(())
 }
 
-/// CPython's error for a `-c` command whose bytes are not valid UTF-8: the command decodes
+/// CPython's error for a `-c` command whose bytes are not valid UTF-8.
+///
+/// The command decodes
 /// with `surrogateescape` and `run_command` then fails to encode it back to UTF-8, at the
 /// first run of escaped bytes (positions count characters). `None` for valid UTF-8.
 pub fn undecodable_command(raw: &[u8]) -> Option<String> {
@@ -934,6 +976,25 @@ fn push_xoption(options: &mut Vec<(String, Option<String>)>, text: &str) {
     }
 }
 
+/// Checks a `PYTHON_GIL` or `-X gil` value as CPython's default (GIL) build does
+/// (`config_read_gil`): `1` keeps the GIL, `0` is refused because x2 has no free-threaded
+/// mode (`docs/design/free-threading.md`), anything else is invalid.
+fn gil_option(value: &str) -> Result<(), CliError> {
+    match value {
+        "1" => Ok(()),
+        "0" => Err(fatal(
+            "config_read_gil",
+            "Disabling the GIL is not supported by this build",
+            "preinitialized",
+        )),
+        _ => Err(fatal(
+            "config_read_gil",
+            "PYTHON_GIL / -X gil must be \"0\" or \"1\"",
+            "preinitialized",
+        )),
+    }
+}
+
 /// The value given with `-X name`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum XValue<'a> {
@@ -964,7 +1025,8 @@ fn xoption<'a>(options: &'a [(String, Option<String>)], name: &str) -> Option<XV
 /// `sys.path` for `target` as CPython's `getpath` builds it: the target's entry (unless
 /// `-P`), and the rest: `PYTHONPATH` entries made absolute against the current directory (an
 /// empty entry is the current directory), then `<prefix>/lib/python315.zip`, the standard
-/// library and its `lib-dynload`, then x2's own extension directory (ADR 0082).
+/// library, x2's own extension directory and the standard library's `lib-dynload` (ADR 0082:
+/// x2's `_tkinter` must be found before the CPython binary of that name, which is refused).
 ///
 /// The target's entry is the `realpath` of a script's directory, the current directory for
 /// `-m`, and `''` for `-c` and stdin; it is inserted after `site` has run (so
@@ -985,8 +1047,8 @@ fn search_path(
         entries.push(library.join("python315.zip").to_string_lossy().into_owned());
     }
     entries.push(stdlib.to_string_lossy().into_owned());
-    entries.push(stdlib.join("lib-dynload").to_string_lossy().into_owned());
     entries.extend(dynload_directory().map(|directory| directory.to_string_lossy().into_owned()));
+    entries.push(stdlib.join("lib-dynload").to_string_lossy().into_owned());
     let first = (!flags.safe_path).then(|| match target {
         Target::Script(script) => script_directory(script),
         Target::Module(_) => cwd.map_or_else(String::new, |cwd| cwd.display().to_string()),
@@ -1056,7 +1118,9 @@ pub fn unhandled_keyboard_interrupt() -> bool {
 }
 
 /// Ends the process through `SIGINT`'s default action, so that a calling shell sees the
-/// interrupt (CPython's `exit_sigint`, bpo-1054041); returns the status 130 to exit with
+/// interrupt.
+///
+/// CPython's `exit_sigint`, bpo-1054041. Returns the status 130 to exit with
 /// should the process survive. Call it after the interpreter is gone.
 pub fn exit_via_sigint() -> u8 {
     // SAFETY: restoring a default disposition and signalling this process touch no memory.
@@ -1199,8 +1263,9 @@ pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
     Ok(())
 }
 
-/// CPython's start-up of a subinterpreter after builtins are installed
-/// (docs/design/subinterpreters.md §8): the bytecode policy, `sys.executable` and friends, `site`
+/// CPython's start-up of a subinterpreter after builtins are installed.
+///
+/// See docs/design/subinterpreters.md §8: the bytecode policy, `sys.executable` and friends, `site`
 /// unless `-S`, `sys.path[0]`, then an empty `__main__` (loader `BuiltinImporter`). Unlike the
 /// main interpreter's [`startup`], `faulthandler` and `tracemalloc` are not started.
 ///
@@ -1595,8 +1660,8 @@ pub fn locate(
             }
             // A copied binary named otherwise than its base (`venv --copies` of `x2` makes
             // `bin/python`): the base executable `venv` recorded.
-            if let Some(recorded) = pyvenv_value(&config, "executable")
-                .filter(|recorded| Path::new(recorded).is_file())
+            if let Some(recorded) =
+                pyvenv_value(&config, "executable").filter(|recorded| Path::new(recorded).is_file())
             {
                 return recorded;
             }
@@ -1654,7 +1719,7 @@ fn underpth_file(cwd: Option<&Path>) -> Option<(PathBuf, String)> {
     let current = env::current_exe().ok();
     let executable = executable_path(
         &program,
-        cwd.unwrap_or(Path::new("/")),
+        cwd.unwrap_or_else(|| Path::new("/")),
         path_variable.as_deref(),
         current.as_deref(),
     );
@@ -1714,8 +1779,45 @@ fn pyvenv_value(config: &str, key: &str) -> Option<String> {
 pub struct BuildTree {
     /// The workspace root: `capi/include` and `target/wheels` for `sysconfig`.
     pub checkout: PathBuf,
-    /// `<profile dir>/lib-dynload`, where `vm`'s build script publishes the C modules.
-    pub dynload: PathBuf,
+    /// The Cargo profile directory the executable was built in (`target/release`).
+    pub profile: PathBuf,
+}
+
+impl BuildTree {
+    /// The C modules this build produced: `<profile>/lib-dynload`, where `vm`'s build script
+    /// publishes them, else the newest `lib-dynload` it built them into, in its `OUT_DIR`
+    /// (`<profile>/build/vm/<hash>/out`, or `build/vm-<hash>/out` in Cargo's older layout).
+    /// Publishing is a side effect: a build cache that replays the script's output (kache)
+    /// restores only `OUT_DIR`, and Cargo does not rerun the script to replace a deleted copy.
+    fn dynload(&self) -> Option<PathBuf> {
+        let published = self.profile.join("lib-dynload");
+        if published.is_dir() {
+            return Some(published);
+        }
+        let mut units = Vec::new();
+        for entry in fs::read_dir(self.profile.join("build")).ok()?.flatten() {
+            let name = entry.file_name();
+            if name == "vm" {
+                let hashes = fs::read_dir(entry.path()).into_iter().flatten().flatten();
+                units.extend(hashes.map(|unit| unit.path()));
+            } else if name.to_string_lossy().starts_with("vm-") {
+                units.push(entry.path());
+            }
+        }
+        units
+            .into_iter()
+            .map(|unit| unit.join("out").join("lib-dynload"))
+            .filter_map(|directory| {
+                let modified = fs::metadata(&directory)
+                    .ok()
+                    .filter(fs::Metadata::is_dir)?
+                    .modified()
+                    .ok()?;
+                Some((modified, directory))
+            })
+            .max()
+            .map(|(_, directory)| directory)
+    }
 }
 
 static BUILD_TREE: std::sync::OnceLock<BuildTree> = std::sync::OnceLock::new();
@@ -1730,22 +1832,23 @@ pub fn build_tree() -> Option<&'static BuildTree> {
     BUILD_TREE.get()
 }
 
-/// The directory of x2's C-built standard-library modules (`_ssl`, `readline`, `_decimal`,
-/// …), the last entry of `sys.path`: found relative to the running binary first, so an
+/// The directory of x2's C-built standard-library modules, the last entry of `sys.path`.
+///
+/// They are `_ssl`, `readline`, `_decimal` and the like. Found relative to the running binary first, so an
 /// installation copied away from the build tree keeps them.
 ///
 /// Candidates, in order, for the binary's resolved directory and then, in a virtual
 /// environment made with `--copies`, its `pyvenv.cfg` `home`: `<dir>/lib-dynload`,
-/// `<dir>/../lib/x2/lib-dynload`; else the [`build_tree`]'s; `None` without one.
+/// `<dir>/../lib/x2/lib-dynload`; else the [`build_tree`]'s ([`BuildTree::dynload`]).
 pub fn dynload_directory() -> Option<PathBuf> {
-    let build = build_tree().map(|tree| tree.dynload.clone());
-    let Ok(executable) = env::current_exe() else {
-        return build;
-    };
+    beside_executable().or_else(|| build_tree().and_then(BuildTree::dynload))
+}
+
+/// The first `lib-dynload` [`dynload_directory`] looks for relative to the running binary.
+fn beside_executable() -> Option<PathBuf> {
+    let executable = env::current_exe().ok()?;
     let real = fs::canonicalize(&executable).unwrap_or(executable);
-    let Some(directory) = real.parent() else {
-        return build;
-    };
+    let directory = real.parent()?;
     let mut bases = vec![directory.to_path_buf()];
     for venv in [Some(directory), directory.parent()].into_iter().flatten() {
         if let Ok(config) = fs::read_to_string(venv.join("pyvenv.cfg")) {
@@ -1762,7 +1865,6 @@ pub fn dynload_directory() -> Option<PathBuf> {
             ]
         })
         .find(|candidate| candidate.is_dir())
-        .or(build)
 }
 
 /// True for a regular file with an execute bit.
@@ -2107,7 +2209,9 @@ fn prompt_text(vm: &mut VmThread, name: &'static str) -> String {
 }
 
 /// A line editor for the basic interactive loop, as CPython's tokenizer reads a terminal
-/// through `PyOS_Readline`: `None` when no editor applies (the loop reads `sys.stdin`),
+/// through `PyOS_Readline`.
+///
+/// `None` when no editor applies (the loop reads `sys.stdin`),
 /// otherwise the line's bytes with their terminator (empty at end of input) or the exception
 /// that interrupted the read.
 pub type LineEditor = fn(&mut VmThread, &str) -> Option<PyResult<Vec<u8>>>;
@@ -2203,7 +2307,14 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
         Ok(false) => {}
         Err(_) => return fail(vm, inspect),
     }
-    let raw = match fs::read(path) {
+    let read = match script_os_path() {
+        Some(bytes) => {
+            use std::os::unix::ffi::OsStrExt;
+            fs::read(Path::new(std::ffi::OsStr::from_bytes(&bytes)))
+        }
+        None => fs::read(path),
+    };
+    let raw = match read {
         Ok(raw) => raw,
         Err(error) => {
             let errno = error.raw_os_error().unwrap_or(0);
@@ -2235,6 +2346,10 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
 
 /// CPython's `maybe_pyc_file`: a `.pyc` name, or a file that starts with the first two bytes
 /// of the magic number.
+#[expect(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "CPython's check is case-sensitive"
+)]
 fn is_pyc_file(path: &str, raw: &[u8]) -> bool {
     let magic = source::pyc_magic_number_token().to_le_bytes();
     path.ends_with(".pyc") || raw.get(..2) == Some(&magic[..2])
@@ -2247,7 +2362,9 @@ fn run_compiled_main(vm: &mut VmThread, path: &str, raw: &[u8]) -> PyResult<()> 
     let namespace = new_main(vm, MainSource::Compiled(path))?;
     let magic = source::pyc_magic_number_token().to_le_bytes();
     if raw.get(..4) != Some(&magic[..]) {
-        return Err(vm.rt.raise(Exc::RuntimeError, "Bad magic number in .pyc file"));
+        return Err(vm
+            .rt
+            .raise(Exc::RuntimeError, "Bad magic number in .pyc file"));
     }
     let loader_key = vm.rt.name(Name::Loader);
     let loader = dict::lookup(&mut vm.rt, namespace, loader_key)?
@@ -2257,7 +2374,9 @@ fn run_compiled_main(vm: &mut VmThread, path: &str, raw: &[u8]) -> PyResult<()> 
     let name = intern::intern_static(&mut vm.rt, "__main__")?;
     let code = call::call_value(vm, get_code, &[name], Value::NONE)?;
     let Some(code) = Gc::<crate::code::Code>::downcast(code) else {
-        return Err(vm.rt.raise(Exc::RuntimeError, "Bad code object in .pyc file"));
+        return Err(vm
+            .rt
+            .raise(Exc::RuntimeError, "Bad code object in .pyc file"));
     };
     exec_main(vm, code, namespace)
 }
@@ -2275,15 +2394,12 @@ fn run_importer_main(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
         let first = Value::int(0).expect("zero");
         let directory = script_directory(path);
         let current = objects::container::getitem(&mut vm.rt, search, first);
-        let replace = match current {
-            Ok(current) => {
-                !flags(vm).safe_path
-                    && Gc::<Str>::downcast(current).is_some_and(|text| text.to_string() == directory)
-            }
-            Err(_) => {
-                vm.rt.clear_exception();
-                false
-            }
+        let replace = if let Ok(current) = current {
+            !flags(vm).safe_path
+                && Gc::<Str>::downcast(current).is_some_and(|text| text.to_string() == directory)
+        } else {
+            vm.rt.clear_exception();
+            false
         };
         if replace {
             objects::container::setitem(&mut vm.rt, search, first, entry)
@@ -2533,6 +2649,45 @@ pub fn exit_process(vm: &mut VmThread, status: i32) -> ! {
     std::process::exit(status)
 }
 
+/// The script path's OS bytes when they are not UTF-8 ([`set_script_os_path`]): the
+/// command line holds their lossy text, so the file is opened, and `__file__` made, from
+/// these instead.
+static SCRIPT_OS_PATH: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// Records the OS bytes of the script argument when they are not UTF-8.
+///
+/// The CLI calls it before running a `Target::Script`; `__file__` is then their `surrogateescape` decoding,
+/// as CPython's `os.fsdecode` of the command line.
+pub fn set_script_os_path(bytes: Vec<u8>) {
+    let _ = SCRIPT_OS_PATH.set(bytes);
+}
+
+/// [`SCRIPT_OS_PATH`] made absolute as [`main_path`] makes a text path.
+fn script_os_path() -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = SCRIPT_OS_PATH.get()?;
+    if bytes.starts_with(b"/") {
+        return Some(bytes.clone());
+    }
+    let cwd = env::current_dir().ok()?;
+    let mut absolute = cwd.as_os_str().as_bytes().to_vec();
+    absolute.push(b'/');
+    absolute.extend_from_slice(bytes);
+    Some(absolute)
+}
+
+/// The Python `str` of the main script's absolute path `path`: the `surrogateescape`
+/// decoding of its OS bytes when they are not UTF-8.
+fn main_path_value(vm: &mut VmThread, path: &str) -> PyResult<Value> {
+    match script_os_path() {
+        Some(bytes) => {
+            let errors = intern::intern_static(&mut vm.rt, "surrogateescape")?;
+            objects::bytes::decode(&mut vm.rt, &bytes, Value::MISSING, errors)
+        }
+        None => string::from_str(&mut vm.rt, path),
+    }
+}
+
 /// The name a script given on the command line runs under.
 ///
 /// CPython 3.9+ (`_Py_abspath` on `sys.argv[0]`'s file): an absolute path stays exactly as
@@ -2560,7 +2715,7 @@ fn new_main(vm: &mut VmThread, main_source: MainSource<'_>) -> PyResult<Gc<Dict>
     let namespace = module::namespace(main);
     let loader = match main_source {
         MainSource::File(path) => {
-            let path = string::from_str(&mut vm.rt, path)?;
+            let path = main_path_value(vm, path)?;
             import::main_source_loader(vm, name, path)?
         }
         MainSource::Compiled(path) => {
@@ -2590,9 +2745,8 @@ fn new_main(vm: &mut VmThread, main_source: MainSource<'_>) -> PyResult<Gc<Dict>
     let builtins_key = vm.rt.name(Name::Builtins);
     dict::setitem(&mut vm.rt, namespace, builtins_key, builtins)?;
     let file = match main_source {
-        MainSource::File(path) | MainSource::Compiled(path) => {
-            Some(string::from_str(&mut vm.rt, path)?)
-        }
+        MainSource::File(path) => Some(main_path_value(vm, path)?),
+        MainSource::Compiled(path) => Some(string::from_str(&mut vm.rt, path)?),
         MainSource::Stdin => Some(intern::intern_static(&mut vm.rt, "<stdin>")?),
         MainSource::Command(_) | MainSource::Module | MainSource::Interactive => None,
     };
@@ -2619,11 +2773,7 @@ fn run_main(vm: &mut VmThread, unit: &CodeUnit, main_source: MainSource<'_>) -> 
 }
 
 /// Runs `code` with `__main__`'s `namespace` as globals and locals.
-fn exec_main(
-    vm: &mut VmThread,
-    code: Gc<crate::code::Code>,
-    namespace: Gc<Dict>,
-) -> PyResult<()> {
+fn exec_main(vm: &mut VmThread, code: Gc<crate::code::Code>, namespace: Gc<Dict>) -> PyResult<()> {
     let code_value = code.value(&vm.rt);
     let globals = namespace.value(&vm.rt);
     let builtins = if vm.builtins().is_dict() {
@@ -2821,29 +2971,28 @@ fn exit_code(vm: &mut VmThread, exception: Value) -> (Option<u8>, Value) {
     }
     // An instance of an int subclass (`enum.IntEnum`: pytest's `ExitCode.OK`) is an int code too,
     // as CPython's `PyLong_Check` accepts it; its value is what `int.__index__` gives.
-    let code = if !code.is_int_or_bool() && mro::is_subtype(rt.type_of(code), rt.ty(BuiltinType::Int)) {
-        match number::index(rt, code) {
-            Ok(value) => value,
-            Err(_) => {
+    let code =
+        if !code.is_int_or_bool() && mro::is_subtype(rt.type_of(code), rt.ty(BuiltinType::Int)) {
+            if let Ok(value) = number::index(rt, code) {
+                value
+            } else {
                 rt.clear_exception();
                 code
             }
-        }
-    } else {
-        code
-    };
+        } else {
+            code
+        };
     if code.is_int_or_bool() {
         return (Some(code.as_int() as u8), Value::NONE);
     }
     if code.is_bigint() {
         return (Some(u8::MAX), Value::NONE);
     }
-    match repr::to_str(rt, code) {
-        Ok(text) => (None, text),
-        Err(_) => {
-            rt.clear_exception();
-            (Some(1), Value::NONE)
-        }
+    if let Ok(text) = repr::to_str(rt, code) {
+        (None, text)
+    } else {
+        rt.clear_exception();
+        (Some(1), Value::NONE)
     }
 }
 
@@ -2854,7 +3003,10 @@ mod tests {
     #[test]
     fn command_text_loses_the_indentation_all_its_lines_share() {
         assert_eq!(dedent_command("print(1)\n  x"), "print(1)\n  x");
-        assert_eq!(dedent_command("\n    a\n      b\n  \n    c\n    "), "\na\n  b\n\nc\n");
+        assert_eq!(
+            dedent_command("\n    a\n      b\n  \n    c\n    "),
+            "\na\n  b\n\nc\n"
+        );
         assert_eq!(dedent_command("\t\ta\n\t\tb"), "a\nb");
         assert_eq!(dedent_command("  a\n\tb"), "  a\n\tb");
         assert_eq!(dedent_command("    a\n  "), "a\n");

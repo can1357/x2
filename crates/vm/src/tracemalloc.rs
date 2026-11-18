@@ -114,7 +114,7 @@ impl State {
         self.text.clear();
         match Gc::<Str>::downcast(filename) {
             Some(text) => {
-                let _ = write!(self.text, "{}", &*text);
+                let _ = write!(self.text, "{}", *text);
             }
             None => self.text.push_str("<unknown>"),
         }
@@ -262,7 +262,9 @@ pub fn is_tracing() -> bool {
 pub fn clear_traces() {
     with_state(|state| {
         state.traces.clear();
-        state.tracebacks.retain(|traceback| Rc::ptr_eq(traceback, &state.unknown));
+        state
+            .tracebacks
+            .retain(|traceback| Rc::ptr_eq(traceback, &state.unknown));
         state.current = 0;
         state.peak = 0;
     });
@@ -287,7 +289,8 @@ pub fn memory_usage() -> usize {
             .tracebacks
             .iter()
             .map(|traceback| {
-                size_of::<Traceback>() + 2 * size_of::<usize>()
+                size_of::<Traceback>()
+                    + 2 * size_of::<usize>()
                     + traceback.frames.len() * size_of::<Frame>()
             })
             .sum();

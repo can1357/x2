@@ -434,6 +434,35 @@ fn builtin_getset_loads_quicken_and_keep_their_values() {
     }
 }
 
+#[test]
+fn method_loads_without_a_call_bind_and_respect_shadowing() {
+    for (driver, reenter) in MODES {
+        for mode in QUICKEN {
+            let mut vm = interpreter(driver, reenter, mode);
+            let globals = namespace(&mut vm);
+            run(
+                &mut vm,
+                globals,
+                "class P:\n    def m(self):\n        return 1\ndef get(o):\n    return o.m\ntotal = 0\nfor i in range(64):\n    total += get(P())()\nq = P()\nsame = get(q).__self__ is q\np = P()\np.m = lambda: 7\nshadowed = get(p)()\nP.m = lambda self: 3\nchanged = get(P())()\n",
+            )
+            .expect("program");
+            assert_eq!(shown(&mut vm, globals, "total"), "64");
+            assert_eq!(shown(&mut vm, globals, "same"), "True");
+            assert_eq!(shown(&mut vm, globals, "shadowed"), "7");
+            assert_eq!(shown(&mut vm, globals, "changed"), "3");
+            if quickens(&vm) {
+                assert!(has_form(
+                    &mut vm,
+                    globals,
+                    "get",
+                    Op::LOAD_ATTR,
+                    Op::LOAD_ATTR_GETSET
+                ));
+            }
+        }
+    }
+}
+
 const APPENDS: &str = "\
 def appends(n):
     out = []

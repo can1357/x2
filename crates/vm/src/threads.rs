@@ -151,6 +151,9 @@ pub struct ThreadState {
     /// `_thread.get_ident()` of the OS thread running it (its `pthread_t`); 0 until one is
     /// bound.
     ident: u64,
+    /// The kernel's id of the OS thread running it (`threading.get_native_id()`); 0 until one
+    /// is bound.
+    native_id: u64,
     /// While parked: the interpreter's [`Thread`] fields of this thread.
     pub(crate) saved_th: Thread,
     /// While parked: the runtime's per-thread part.
@@ -186,6 +189,7 @@ impl ThreadState {
             stack,
             stack_base: 0,
             ident: 0,
+            native_id: 0,
             saved_th,
             saved_rt: RtLocal::new_for_current_thread(0),
             saved_vm: VmLocal::new(deopt_seed),
@@ -209,6 +213,7 @@ impl ThreadState {
     pub fn bind_current_thread(&mut self, native_stack_bytes: usize) {
         // SAFETY: pthread_self has no preconditions.
         self.ident = raw_ident(unsafe { libc::pthread_self() });
+        self.native_id = current_native_id();
         self.stack_base = gc::current_stack_base();
         self.saved_rt = RtLocal::new_for_current_thread(native_stack_bytes);
     }
@@ -216,6 +221,12 @@ impl ThreadState {
     /// `_thread.get_ident()` of the OS thread bound to this state; 0 before one is bound.
     pub const fn ident(&self) -> u64 {
         self.ident
+    }
+
+    /// `threading.get_native_id()` of the OS thread bound to this state; 0 before one is
+    /// bound.
+    pub const fn native_id(&self) -> u64 {
+        self.native_id
     }
 
     /// The next registered state (newest first), null at the end.
@@ -316,7 +327,9 @@ struct Start {
 unsafe impl Send for Start {}
 
 /// Starts an OS thread with `stack_size` bytes of native stack that runs `main` with `boot`
-/// once it holds the GIL, then ends ([`finish`]); returns its ident (its `pthread_t`). The new
+/// once it holds the GIL, then ends ([`finish`]); returns its ident (its `pthread_t`).
+///
+/// The new
 /// state is registered before this returns, so a collection scans its boot values.
 pub fn spawn(
     vm: &mut VmThread,
@@ -373,16 +386,15 @@ fn run(start: Start) {
 }
 
 /// Adopts the calling OS thread, which x2 did not start, as a [`ThreadKind::Foreign`] thread
-/// of `vm` (`PyGILState_Ensure`): makes its state, takes the GIL, binds and registers the
+/// of `vm` (`PyGILState_Ensure`).
+///
+/// Makes its state, takes the GIL, binds and registers the
 /// state and makes it active. Returns holding the GIL; [`finish`] ends the adoption.
 ///
 /// # Safety
 /// `vm` is live while the state stays registered and `gil` is its GIL; the calling thread
 /// holds no GIL of `vm` and has no state registered in it.
-pub unsafe fn adopt_foreign(
-    vm: *mut VmThread,
-    gil: &Arc<Gil>,
-) -> io::Result<NonNull<ThreadState>> {
+pub unsafe fn adopt_foreign(vm: *mut VmThread, gil: &Arc<Gil>) -> io::Result<NonNull<ThreadState>> {
     // SAFETY: caller contract; the settings never change after start-up.
     let config = unsafe { VmThread::config_unlocked(vm) };
     let mut state = ThreadState::new(config.thread_stack_bytes, config.deopt_seed)?;
@@ -429,6 +441,26 @@ const fn raw_ident(thread: libc::pthread_t) -> u64 {
 #[cfg(target_os = "linux")]
 const fn raw_ident(thread: libc::pthread_t) -> u64 {
     thread
+}
+
+/// `threading.get_native_id()` of the calling OS thread: its Mach thread id.
+#[cfg(target_os = "macos")]
+fn current_native_id() -> u64 {
+    unsafe extern "C" {
+        fn pthread_threadid_np(thread: *mut core::ffi::c_void, id: *mut u64) -> core::ffi::c_int;
+    }
+    let mut id = 0_u64;
+    // SAFETY: null means the calling thread; `id` is writable.
+    unsafe { pthread_threadid_np(null_mut(), &raw mut id) };
+    id
+}
+
+/// `threading.get_native_id()` of the calling OS thread: its kernel thread id.
+#[cfg(target_os = "linux")]
+fn current_native_id() -> u64 {
+    // SAFETY: `gettid` has no arguments and cannot fail.
+    let id = unsafe { libc::syscall(libc::SYS_gettid) };
+    id.unsigned_abs()
 }
 
 /// A thread for `stack` with no frame running. The bottom frame is a sentinel: four zero
@@ -498,9 +530,9 @@ impl Threads {
     /// Links `state` at the head: it is scanned by every collection from now on, and owned by
     /// the registry until [`Self::unregister`] or the interpreter's end.
     pub fn register(&mut self, state: Box<ThreadState>) -> NonNull<ThreadState> {
-        // SAFETY: `Box::into_raw` never returns null; the registry owns the allocation until
-        // `unregister` or `drop` turns it back into the box.
-        let state = unsafe { NonNull::new_unchecked(Box::into_raw(state)) };
+        // The registry owns the allocation until `unregister` or `drop` turns it back into the
+        // box.
+        let state = NonNull::from(Box::leak(state));
         // SAFETY: nothing else refers to the state yet; the old head, if any, is a registered
         // state.
         unsafe {
@@ -519,7 +551,10 @@ impl Threads {
     /// # Safety
     /// `state` is registered here and is not the active state.
     pub unsafe fn unregister(&mut self, state: NonNull<ThreadState>) -> Box<ThreadState> {
-        debug_assert!(state.as_ptr() != self.active, "unregistering the active thread");
+        debug_assert!(
+            state.as_ptr() != self.active,
+            "unregistering the active thread"
+        );
         // SAFETY: `state` and its neighbours are registered states (caller contract).
         unsafe {
             let (prev, next) = ((*state.as_ptr()).prev, (*state.as_ptr()).next);

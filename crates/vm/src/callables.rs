@@ -118,6 +118,9 @@ fn free_count(code: Gc<Code>) -> usize {
         .count()
 }
 
+/// `CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR`.
+const CODE_KIND_FLAGS: u32 = 0x20 | 0x80 | 0x200;
+
 fn set_code(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
     let Some(code) = value.and_then(Gc::<Code>::downcast) else {
         return Err(rt.raise(Exc::TypeError, "__code__ must be set to a code object"));
@@ -137,6 +140,16 @@ fn set_code(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
     }
     // SAFETY: native methods execute on the VM's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
+    // CPython's `func_set_code`: a generator, coroutine or async-generator flag that differs.
+    if function.code().flags() & CODE_KIND_FLAGS != code.flags() & CODE_KIND_FLAGS {
+        let category = vm.rt.ty(BuiltinType::DeprecationWarning).value(&vm.rt);
+        vm.warn(
+            category,
+            "Assigning a code object of non-matching type is deprecated (e.g., from a generator \
+             to a plain function)",
+            1,
+        )?;
+    }
     function::notify(vm, FunctionEvent::ModifyCode, function, code.value(&vm.rt));
     function::set_code(vm, function, code);
     Ok(())
@@ -846,8 +859,10 @@ pub fn opaque_words(bytes: &[u8]) -> Option<Vec<Ins>> {
         return None;
     }
     Some(
-        body.chunks_exact(4)
-            .map(|word| Ins::from_bits(u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+        body.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| Ins::from_bits(u32::from_le_bytes(*word)))
             .collect(),
     )
 }
@@ -933,7 +948,9 @@ pub enum LocalPlus {
 }
 
 /// CPython's fast-locals-plus order of `code`'s variables (ADR 0094): `co_varnames`, then the
-/// cell variables that are not parameters in `co_cellvars` order, then `co_freevars`. The
+/// cell variables that are not parameters in `co_cellvars` order, then `co_freevars`.
+///
+/// The
 /// index of a variable here is its `_varname_from_oparg` argument.
 pub fn locals_plus(code: Gc<Code>) -> Vec<LocalPlus> {
     let mut entries: Vec<LocalPlus> = local_slots(code).map(LocalPlus::Slot).collect();
@@ -966,7 +983,10 @@ pub fn local_plus_name(code: Gc<Code>, entry: LocalPlus) -> Value {
 fn varname_from_oparg(rt: &mut Rt, this: Value, oparg: Value) -> PyResult<Value> {
     let exact = number::index(rt, oparg)?;
     let Some(oparg) = int::to_i64(exact).filter(|&value| i32::try_from(value).is_ok()) else {
-        return Err(rt.raise(Exc::OverflowError, "Python int too large to convert to C int"));
+        return Err(rt.raise(
+            Exc::OverflowError,
+            "Python int too large to convert to C int",
+        ));
     };
     if code(this).stand_in().is_some() {
         return Err(bytecode_unavailable(rt));
@@ -991,7 +1011,7 @@ fn bytecode_unavailable(rt: &mut Rt) -> objects::Raised {
 }
 
 fn position_value(rt: &mut Rt, location: Location) -> PyResult<Value> {
-    if location.line == 0 {
+    if location == Location::NONE {
         return tuple::from_slice(rt, &[Value::NONE; 4]);
     }
     rooted(rt, 4, |rt, slots| {
@@ -1029,10 +1049,15 @@ fn co_lines(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let length = code.canon().len();
     let mut runs = Vec::new();
     let mut start = 0;
+    // `None` for a run without a position; a module's prologue is at line 0.
+    let line_of = |pc: usize| {
+        let location = code.location(pc as u32);
+        (location != Location::NONE).then_some(location.line)
+    };
     while start < length {
-        let line = code.location(start as u32).line;
+        let line = line_of(start);
         let mut end = start + 1;
-        while end < length && code.location(end as u32).line == line {
+        while end < length && line_of(end) == line {
             end += 1;
         }
         runs.push((start, end, line));
@@ -1043,10 +1068,9 @@ fn co_lines(rt: &mut Rt, this: Value) -> PyResult<Value> {
             // One code word is one two-byte code unit, as in `f_lasti` (ADR 0094).
             let start = int::from_i64(rt, (start * 2) as i64)?;
             let end = int::from_i64(rt, (end * 2) as i64)?;
-            let line = if line == 0 {
-                Value::NONE
-            } else {
-                int::from_i64(rt, i64::from(line))?
+            let line = match line {
+                Some(line) => int::from_i64(rt, i64::from(line))?,
+                None => Value::NONE,
             };
             *slot = tuple::from_slice(rt, &[start, end, line])?;
         }
@@ -1201,7 +1225,10 @@ fn constant_equal(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
     if let (Some(x), Some(y)) = (objects::float::value(rt, a), objects::float::value(rt, b)) {
         return Ok(x.to_bits() == y.to_bits());
     }
-    if let (Some(x), Some(y)) = (objects::complex::parts(rt, a), objects::complex::parts(rt, b)) {
+    if let (Some(x), Some(y)) = (
+        objects::complex::parts(rt, a),
+        objects::complex::parts(rt, b),
+    ) {
         return Ok(x.0.to_bits() == y.0.to_bits() && x.1.to_bits() == y.1.to_bits());
     }
     if Gc::<Tuple>::downcast(a).is_some() {
@@ -1225,7 +1252,13 @@ fn code_hash(rt: &mut Rt, this: Value) -> PyResult<Value> {
         objects::hashing::hash(rt, tuple::item(fields, 11))?.hash(&mut hasher);
     } else {
         objects::hashing::hash(rt, code.name())?.hash(&mut hasher);
-        (code.argcount(), code.posonly(), code.kwonly(), code.flags(), code.first_line())
+        (
+            code.argcount(),
+            code.posonly(),
+            code.kwonly(),
+            code.flags(),
+            code.first_line(),
+        )
             .hash(&mut hasher);
         opaque_co_code(code).hash(&mut hasher);
     }

@@ -159,6 +159,41 @@ pub fn compile_file(
     vm.audit("compile", &[Value::NONE, filename_value])?;
     let text = decode(vm, raw, filename, SourceKind::File { filename })?;
     compile_text(vm, &text, filename, options)
+        .inspect_err(|_| file_tokenizer_eof(&mut vm.rt, text.ends_with('\n')))
+}
+
+/// CPython's file tokenizer reports a `\` that continues the last line into the end of the
+/// file (`unexpected EOF while parsing`) with the line as the file holds it (no newline added
+/// when the file has none), and, with no token on that line, at column -1: offset 0
+/// (bpo-2180). `compile()` of the same text reports the column after the `\`.
+fn file_tokenizer_eof(rt: &mut Rt, ends_with_newline: bool) {
+    if !rt.pending_matches(Exc::SyntaxError) {
+        return;
+    }
+    let exception = rt.take_exception();
+    let text_of = |rt: &mut Rt, name: &'static str| -> Option<String> {
+        let key = intern::intern_static(rt, name).ok()?;
+        let value = attribute::getattr_opt(rt, exception, key).ok()??;
+        Gc::<Str>::downcast(value).map(|text| text.to_string())
+    };
+    if text_of(rt, "msg").as_deref() == Some("unexpected EOF while parsing")
+        && let Some(line) = text_of(rt, "text")
+        && let Some(before) = line.trim_end_matches('\n').strip_suffix('\\')
+    {
+        if before.trim().is_empty()
+            && let Ok(key) = intern::intern_static(rt, "offset")
+        {
+            let _ = attribute::setattr(rt, exception, key, Value::int(0).expect("zero"));
+        }
+        if !ends_with_newline
+            && let Ok(key) = intern::intern_static(rt, "text")
+            && let Ok(value) = string::from_str(rt, line.trim_end_matches('\n'))
+        {
+            let _ = attribute::setattr(rt, exception, key, value);
+        }
+    }
+    rt.clear_exception();
+    let _ = rt.raise_value(exception);
 }
 
 /// Compiles already-decoded, normalized module text; its caller owns compile auditing.
@@ -194,8 +229,11 @@ pub fn compile_text_in(
     mode: Mode,
     module: Value,
 ) -> PyResult<CodeUnit> {
+    let digits = vm.rt.int_max_str_digits;
     let (result, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
-        compiler::compile_source(text, mode, filename, *options)
+        frontend::with_int_max_str_digits(digits, || {
+            compiler::compile_source(text, mode, filename, *options)
+        })
     });
     let result = match (result, named_escape_check(vm)) {
         (Ok(_), Some(error)) => Err(error),
@@ -248,9 +286,15 @@ pub fn compile_interactive(
     options: &Options,
 ) -> PyResult<CodeUnit> {
     let generation = INTERACTIVE_SOURCES.load(Ordering::Relaxed);
-    let interactive = format!("{}-{generation}>", filename.strip_suffix('>').unwrap_or(filename));
+    let interactive = format!(
+        "{}-{generation}>",
+        filename.strip_suffix('>').unwrap_or(filename)
+    );
+    let digits = vm.rt.int_max_str_digits;
     let (result, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
-        compiler::compile_source(text, Mode::Interactive, &interactive, *options)
+        frontend::with_int_max_str_digits(digits, || {
+            compiler::compile_source(text, Mode::Interactive, &interactive, *options)
+        })
     });
     let result = match (result, named_escape_check(vm)) {
         (Ok(_), Some(error)) => Err(error),
@@ -417,7 +461,7 @@ fn classify(
 /// Whether a single-quoted literal starting at `literal` runs to the end of the input:
 /// only `\`-escaped newlines continue it. `padded` input ends with a newline CPython adds
 /// (`exec` input), which ends the literal unless a backslash escapes it.
-fn reaches_end(literal: &[u8], padded: bool) -> bool {
+const fn reaches_end(literal: &[u8], padded: bool) -> bool {
     let mut index = 0;
     while index < literal.len() {
         match literal[index] {
@@ -478,9 +522,11 @@ pub fn check_incomplete_input(
     if !dont_imply_dedent && !allow_incomplete {
         return Ok(());
     }
-    let (state, error, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
-        classify(text, mode, dont_imply_dedent)
-    });
+    let digits = vm.rt.int_max_str_digits;
+    let (state, error, warnings) =
+        frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
+            frontend::with_int_max_str_digits(digits, || classify(text, mode, dont_imply_dedent))
+        });
     // `exec` input is tokenized with a final newline added: the location counts it.
     let padded = (mode == Mode::Module && !text.ends_with('\n')).then(|| format!("{text}\n"));
     let shown = padded.as_deref().unwrap_or(text);
@@ -530,7 +576,12 @@ pub fn check_incomplete_input(
             }
             _ => {}
         }
-        (Exc::IncompleteInputError, "incomplete input", offset, end_offset)
+        (
+            Exc::IncompleteInputError,
+            "incomplete input",
+            offset,
+            end_offset,
+        )
     } else {
         (Exc::SyntaxError, "invalid syntax", 0, 0)
     };
@@ -555,7 +606,9 @@ pub fn check_incomplete_input(
     })
 }
 
-/// A lexical error with CPython's message, given the decoded source `text`: the lexer's
+/// A lexical error with CPython's message, given the decoded source `text`.
+///
+/// The lexer's
 /// `unclosed bracket` is `'(' was never closed` (reported with `end_offset` 0), and a
 /// character no token starts with is `invalid character '€' (U+20AC)` or, when not
 /// printable, `invalid non-printable character U+0001`. Other errors are returned unchanged.
@@ -656,6 +709,13 @@ pub fn syntax_error(vm: &mut VmThread, error: SyntaxError, text: &str, filename:
     } else if end_offset == offset {
         end_offset += 1;
     }
+    // CPython's parser reports a decimal literal over the digit limit with no column.
+    let offset = if error.is_digit_limit() {
+        end_offset = 0;
+        0
+    } else {
+        offset
+    };
     raise_syntax(
         &mut vm.rt,
         &error,
@@ -745,7 +805,9 @@ fn syntax_value(
 }
 
 /// Raises a compile error whose class is not `SyntaxError` (`MemoryError`,
-/// `RecursionError`): an instance carrying only the message. It is constructed eagerly,
+/// `RecursionError`): an instance carrying only the message.
+///
+/// It is constructed eagerly,
 /// since a lazily raised `MemoryError` becomes the message-less emergency instance.
 pub fn raise_unlocated(rt: &mut Rt, error: &SyntaxError) -> Raised {
     let result = (|| {
@@ -1003,17 +1065,16 @@ fn decoder_error(
         // `'X' is not a text encoding`.
         let message = repr::to_str(&mut vm.rt, exception)
             .and_then(|message| unicode_text(&mut vm.rt, message));
-        return match message {
-            Ok(message) => match message.strip_suffix(NON_TEXT_HINT) {
+        return if let Ok(message) = message {
+            match message.strip_suffix(NON_TEXT_HINT) {
                 Some(message) => DecodeError::Other {
                     message: message.into(),
                 },
                 None => DecodeError::UnknownEncoding,
-            },
-            Err(_) => {
-                vm.rt.clear_exception();
-                DecodeError::UnknownEncoding
             }
+        } else {
+            vm.rt.clear_exception();
+            DecodeError::UnknownEncoding
         };
     }
     if !file {
@@ -1195,7 +1256,7 @@ static USER_CACHE: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
 });
 
 /// `<user cache>/x2/code`.
-fn user_cache_root() -> Option<PathBuf> {
+pub(crate) fn user_cache_root() -> Option<PathBuf> {
     let non_empty = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     if let Some(base) = non_empty("XDG_CACHE_HOME").map(PathBuf::from)
         && base.is_absolute()
@@ -1213,7 +1274,7 @@ fn user_cache_root() -> Option<PathBuf> {
 
 /// How long a bytecode format's directory in the user cache, or a file of the former flat
 /// layout, may go unwritten before a build of another format removes it.
-const USER_CACHE_STALE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const USER_CACHE_STALE: Duration = Duration::from_hours(30 * 24);
 
 /// Removes from `<user cache>/x2/code` what no build wrote for [`USER_CACHE_STALE`]: the
 /// directories of other bytecode formats (every compiler change makes one) and files of the
@@ -1437,7 +1498,10 @@ impl CacheEntry {
                 let fresh =
                     user.is_some_and(|user| location.parent() == Some(user) && !user.is_dir());
                 let written = write_atomically(location, &bytes);
-                if written && fresh && let Some(user) = user {
+                if written
+                    && fresh
+                    && let Some(user) = user
+                {
                     prune_user_cache(user);
                 }
                 written

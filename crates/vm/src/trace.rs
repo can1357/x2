@@ -73,7 +73,7 @@ static TOOLS: StateKey = StateKey::new("trace.tools");
 const NO_PC: u32 = u32::MAX;
 
 /// Thread root-list index of the first shadow frame's slots.
-const SHADOW_BASE: usize = 2;
+const SHADOW_BASE: usize = 3;
 /// Length of the interpreter's root list.
 const TOOLS_LEN: usize = 2 + PUBLIC_TOOLS + PUBLIC_TOOLS * EVENT_COUNT + 1;
 /// Root-list slots per shadow frame: frame object, pending callable, pending first argument.
@@ -122,6 +122,9 @@ pub(crate) enum Slot {
     PendingCallable(usize),
     /// The first argument of a shadow frame's pending non-Python call (`MISSING` if none).
     PendingArg(usize),
+    /// What the generator frame that last returned under tracing returned: the value of the
+    /// `StopIteration` its exhausted `for` loop reports.
+    Returned,
 }
 
 impl Slot {
@@ -138,6 +141,7 @@ impl Slot {
         match self {
             Self::TraceFn => 0,
             Self::ProfileFn => 1,
+            Self::Returned => 2,
             Self::Disable => 0,
             Self::Missing => 1,
             Self::ToolName(tool) => 2 + tool,
@@ -199,7 +203,7 @@ pub struct TraceState {
     current: Option<(Event, usize)>,
     /// The word offset an `f_lineno` assignment asked to continue at.
     jump: Option<u32>,
-    /// The `STOP_ITERATION` being delivered comes from `SEND` (the legacy tracer reports it).
+    /// The `STOP_ITERATION` being delivered is one the legacy tracer reports.
     legacy_stop: bool,
     /// `sys.set_coroutine_origin_tracking_depth`: caller frames new coroutines record in
     /// `cr_origin` (0: off).
@@ -801,6 +805,17 @@ fn instruction_events(
             if !alive(vm, index) {
                 return Ok(offset);
             }
+        } else if shadow.prev_pc != NO_PC
+            && shadow.prev_line == 0
+            && decode(&code, offset)
+                .is_some_and(|decoded| matches!(decoded.op, Op::RETURN | Op::RETURN_NONE))
+        {
+            // The implicit return of an empty module sits on its prologue's line 0, a real
+            // line in CPython, so it gets that line's event (pdb stops there).
+            emit(vm, Event::Line, index, offset, &[small_int(0)])?;
+            if !alive(vm, index) {
+                return Ok(offset);
+            }
         }
         if let Some(target) = vm.trace.jump.take() {
             offset = target;
@@ -827,6 +842,12 @@ fn instruction_events(
                     } else {
                         Value::NONE
                     };
+                    if code.is_resumable()
+                        && AnyGen::downcast(reg(base, 0))
+                            .is_some_and(|object| object.kind() == GenKind::Generator)
+                    {
+                        set_root(vm, Slot::Returned, value);
+                    }
                     emit(vm, Event::PyReturn, index, offset, &[value])?;
                     if alive(vm, index) {
                         clear_shadow(vm, index);
@@ -875,8 +896,24 @@ fn enter_frame(vm: &mut VmThread, base: *mut Value, code: &Code, offset: u32) ->
 }
 
 /// `JUMP`, `BRANCH_*` and `STOP_ITERATION` for the frame's previous instruction at `prev`,
-/// which continued at `offset`.
+/// which continued at `offset`. While they are delivered the frame shows `prev` (CPython
+/// raises them inside that instruction), so `frame.f_lineno` is its line.
 fn transfer_events(
+    vm: &mut VmThread,
+    index: usize,
+    code: &Code,
+    prev: u32,
+    offset: u32,
+) -> PyResult<()> {
+    let resume = vm.rt.th.pc;
+    vm.rt.th.pc = code.at(prev);
+    let delivered = transfer_events_at(vm, index, code, prev, offset);
+    vm.rt.th.pc = resume;
+    delivered
+}
+
+/// The events of [`transfer_events`], with the frame published at `prev`.
+fn transfer_events_at(
     vm: &mut VmThread,
     index: usize,
     code: &Code,
@@ -913,8 +950,12 @@ fn transfer_events(
             emit(vm, Event::BranchRight, index, prev, &[destination])?;
             let generator = AnyGen::downcast(reg(base, decoded.b))
                 .is_some_and(|object| object.kind() == GenKind::Generator);
+            // `StopIteration(value)` with the generator's return value; the legacy tracer
+            // sees it as an `'exception'` only when that value is not `None` (CPython).
+            let returned = root(vm, Slot::Returned);
+            set_root(vm, Slot::Returned, Value::NONE);
             if generator && alive(vm, index) {
-                stop_iteration(vm, index, prev, Value::NONE, false)?;
+                stop_iteration(vm, index, prev, returned, !returned.is_none())?;
             }
             Ok(())
         }
@@ -929,14 +970,15 @@ fn transfer_events(
     }
 }
 
-/// `STOP_ITERATION` at `offset` for a generator that returned `value` into its consumer;
-/// `from_send` makes the legacy tracer report it as an `'exception'` event.
+/// `STOP_ITERATION` at `offset` for a generator that returned `value` into its consumer
+/// (`SEND`, or an exhausted `for` loop); with `legacy` the legacy tracer reports it as an
+/// `'exception'` event.
 fn stop_iteration(
     vm: &mut VmThread,
     index: usize,
     offset: u32,
     value: Value,
-    from_send: bool,
+    legacy: bool,
 ) -> PyResult<()> {
     let code = code_of(vm.trace.frames[index].base);
     if tools_for(vm, Event::StopIteration, code) == 0 {
@@ -948,7 +990,7 @@ fn stop_iteration(
     let exception = objects::call::call(&mut vm.rt, class, args, Value::NONE)?;
     rooted(vm, 1, |vm, slots| {
         slots[0] = exception;
-        vm.trace.legacy_stop = from_send;
+        vm.trace.legacy_stop = legacy;
         let result = emit(vm, Event::StopIteration, index, offset, &[exception]);
         vm.trace.legacy_stop = false;
         result
@@ -1734,6 +1776,7 @@ pub fn set_f_lineno(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<
     }
     bind_unbound_locals(vm, base, &code)?;
     vm.trace.jump = Some(target);
+    crate::traceback::set_frame_offset(&vm.rt, this, target);
     Ok(())
 }
 
@@ -1836,6 +1879,10 @@ fn set_adapter_all(
     set_adapter(vm, slot, tool, events, function)?;
     let roots_slot = ROOTS.assign_slot();
     for state in vm.parked_thread_states() {
+        #[expect(
+            clippy::needless_borrow,
+            reason = "an implicit autoref through the raw pointer is denied by rustc"
+        )]
         // SAFETY: the states are registered and parked, and only the GIL holder, this thread,
         // touches a parked state's per-thread values and saved fields; no Python runs here.
         let existing = unsafe { (&(*state.as_ptr()).states).get(roots_slot).copied() };
@@ -1866,11 +1913,13 @@ fn set_adapter_all(
 }
 
 fn settrace_all(rt: &mut Rt, _: Value, function: Value) -> PyResult<Value> {
+    vm_of(rt).audit("sys.settrace", &[])?;
     set_adapter_all(vm_of(rt), Slot::TraceFn, TRACE_TOOL, TRACE_EVENTS, function)?;
     Ok(Value::NONE)
 }
 
 fn setprofile_all(rt: &mut Rt, _: Value, function: Value) -> PyResult<Value> {
+    vm_of(rt).audit("sys.setprofile", &[])?;
     set_adapter_all(
         vm_of(rt),
         Slot::ProfileFn,
@@ -1882,6 +1931,8 @@ fn setprofile_all(rt: &mut Rt, _: Value, function: Value) -> PyResult<Value> {
 }
 
 fn settrace(rt: &mut Rt, _: Value, function: Value) -> PyResult<Value> {
+    // CPython's `_PyEval_SetTrace` raises the audit event before installing anything.
+    vm_of(rt).audit("sys.settrace", &[])?;
     set_adapter(vm_of(rt), Slot::TraceFn, TRACE_TOOL, TRACE_EVENTS, function)?;
     Ok(Value::NONE)
 }
@@ -1891,6 +1942,7 @@ fn gettrace(rt: &mut Rt, _: Value) -> PyResult<Value> {
 }
 
 fn setprofile(rt: &mut Rt, _: Value, function: Value) -> PyResult<Value> {
+    vm_of(rt).audit("sys.setprofile", &[])?;
     set_adapter(
         vm_of(rt),
         Slot::ProfileFn,

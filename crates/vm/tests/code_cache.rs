@@ -31,7 +31,11 @@ fn assert_round_trip(path: &Path) {
 
 #[test]
 fn every_benchmark_kernel_round_trips() {
-    let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench");
+    // Cargo's value when the test runs: it does not recompile the test for a target directory
+    // copied from another checkout, whose compiled-in path names that checkout.
+    let bench = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from)
+        .join("../../bench");
     let mut kernels: Vec<PathBuf> = Vec::new();
     for directory in [bench.clone(), bench.join("micro")] {
         for entry in std::fs::read_dir(&directory).expect("bench directory") {

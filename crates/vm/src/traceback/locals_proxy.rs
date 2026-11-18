@@ -192,6 +192,9 @@ enum Place {
 /// then the cell variables that are not parameters (`co_cellvars` order), then the free
 /// variables, with their names (owned by the code, which the frame object keeps alive).
 fn places(code: Gc<Code>) -> Vec<(Value, Place)> {
+    // A module or class body's slots are its inlined comprehensions' variables (PEP 709) and
+    // the class cells, which CPython does not count among them.
+    let namespace = code.locals_slot().is_some();
     let is_cell = |slot: usize| {
         code.cells()
             .iter()
@@ -200,7 +203,9 @@ fn places(code: Gc<Code>) -> Vec<(Value, Place)> {
     let mut result = Vec::with_capacity(code.nlocals() + code.cells().len());
     for index in callables::local_slots(code) {
         let name = code.slot_name(index);
-        if Gc::<Str>::downcast(name).is_none_or(|text| text.to_string().starts_with('.')) {
+        if Gc::<Str>::downcast(name).is_none_or(|text| text.to_string().starts_with('.'))
+            || (namespace && is_class_cell(name))
+        {
             continue;
         }
         result.push((
@@ -215,6 +220,7 @@ fn places(code: Gc<Code>) -> Vec<(Value, Place)> {
         let cell = code.cells()[index];
         if let CellSource::Slot(slot) = cell.source
             && slot as usize >= code.clear_start()
+            && !(namespace && is_class_cell(code.name_at(cell.name)))
         {
             let place = Place::Slot {
                 index: slot as usize,
@@ -230,6 +236,32 @@ fn places(code: Gc<Code>) -> Vec<(Value, Place)> {
         }
     }
     result
+}
+
+/// Whether `name` is one of a class body's implicit cells.
+fn is_class_cell(name: Value) -> bool {
+    Gc::<Str>::downcast(name).is_some_and(|text| {
+        matches!(
+            &*text.to_string(),
+            "__class__" | "__classdict__" | "__conditional_annotations__"
+        )
+    })
+}
+
+/// Whether the module or class body at `base` (its code has a locals slot) has a bound hidden
+/// local: a variable of an inlined comprehension that is running (CPython's
+/// `_PyFrame_HasHiddenLocals`). `frame.f_locals` is then a proxy over those variables and
+/// `locals()` a dict of them, not the namespace.
+///
+/// # Safety
+/// `base` is a live frame running `code`.
+pub(super) unsafe fn has_hidden_locals(base: *mut Value, code: Gc<Code>) -> bool {
+    code.locals_slot().is_some()
+        && places(code).iter().any(|&(_, place)| match place {
+            // SAFETY: caller contract: a fixed slot of the live frame.
+            Place::Slot { index, .. } => !unsafe { base.add(index).read() }.is_unbound(),
+            Place::Free(_) => false,
+        })
 }
 
 /// Where a frame object's slots are now.

@@ -7,7 +7,7 @@
 use core::slice as raw_slice;
 
 use abi::{Access, Ctl, Ins, Op, Operands as Layout, Role, St, Thread, Value};
-use compiler::opflags::{CONVERSION_NONE, FORMAT_HAS_SPEC};
+use compiler::opflags::{CONVERSION_NONE, FORMAT_HAS_SPEC, YIELD_DELEGATED};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::set::{self, Set};
@@ -204,16 +204,17 @@ pub unsafe fn temporary_dead_after(
     handled && (overwritten || written_before_read(code, register, after_pc))
 }
 
-/// Instructions [`written_before_read`] examines before it gives up (answers "live").
-const SCAN_BUDGET: usize = 128;
+/// Instructions [`written_before_read`] examines before it gives up (answers "live"): enough
+/// for a loop body's exhaustion path to come round an enclosing loop of a hundred-odd
+/// instructions (`for k, v in d.items()` inside a larger loop) to the next write.
+const SCAN_BUDGET: usize = 512;
 
 /// Opcodes whose operand roles do not tell every register they read or write, or whose
 /// control flow the scan does not model: [`written_before_read`] answers "live" on them.
-const UNMODELLED: [Op; 10] = [
+const UNMODELLED: [Op; 9] = [
     Op::WIDE,
     Op::ENTER,
     Op::DICT_MERGE,
-    Op::YIELD,
     Op::SEND,
     Op::AITER_NEXT,
     Op::IMPORT_FROM,
@@ -235,15 +236,18 @@ const UNMODELLED: [Op; 10] = [
 fn written_before_read(code: Gc<Code>, register: usize, start: u32) -> bool {
     let canon = code.canon();
     let mut pending = vec![start];
-    let mut seen: Vec<u32> = Vec::new();
+    let mut seen = vec![false; canon.len()];
+    let mut scanned = 0;
     while let Some(pc) = pending.pop() {
-        if seen.contains(&pc) {
-            continue;
+        match seen.get_mut(pc as usize) {
+            Some(true) => continue,
+            Some(visited) => *visited = true,
+            None => return false,
         }
-        if seen.len() == SCAN_BUDGET {
+        if scanned == SCAN_BUDGET {
             return false;
         }
-        seen.push(pc);
+        scanned += 1;
         if register >= code.live_top(pc) {
             continue;
         }
@@ -253,7 +257,11 @@ fn written_before_read(code: Gc<Code>, register: usize, start: u32) -> bool {
         let Some(op) = ins.op() else {
             return false;
         };
+        // A plain `YIELD` reads its value, writes the sent one and resumes at the next
+        // instruction (the frame's temporaries are invisible while it is suspended); a
+        // delegated one resumes at its `SEND`, which the scan does not model.
         if UNMODELLED.contains(&op)
+            || (op == Op::YIELD && ins.c() == YIELD_DELEGATED as usize)
             || code
                 .handler_at(pc)
                 .is_some_and(|entry| register < code.live_top(entry.target))

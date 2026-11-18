@@ -139,7 +139,8 @@ use compiler::CodeFlags;
 use compiler::opflags::YIELD_DELEGATED;
 use gc::{Heap, Tracer};
 use objects::container::{Consumed, GeneratorSink, SinkStep};
-use objects::string::Str;
+use objects::list::{self, List};
+use objects::string::{self, Str};
 use objects::tuple;
 use objects::{
     BuiltinType, ErrArg, Exc, Gc, HeapObject, InstanceLayout, Name, PyResult, Raised, Rt, Type,
@@ -268,6 +269,11 @@ impl GenCore {
     pub const FRAME_OFFSET: usize = core::mem::offset_of!(Self, frame);
     /// Byte offset of the slot image, which follows the core inline.
     pub const IMAGE_OFFSET: usize = size_of::<Self>();
+    /// Byte offset of the image's slot count (`u32`, the code's `framesize`), for compiled
+    /// code.
+    pub const NSLOTS_OFFSET: usize = core::mem::offset_of!(Self, nslots);
+    /// Byte offset of the object's handled-exception entry ([`ExcEntry`]), for compiled code.
+    pub const EXC_OFFSET: usize = core::mem::offset_of!(Self, exc);
 
     /// The life-cycle state.
     #[inline]
@@ -485,7 +491,10 @@ impl GenCore {
             set.get(index / 64)
                 .is_some_and(|word| word & (1 << (index % 64)) != 0)
         };
-        let image = ptr::from_ref(self).wrapping_add(1).cast::<Value>().cast_mut();
+        let image = ptr::from_ref(self)
+            .wrapping_add(1)
+            .cast::<Value>()
+            .cast_mut();
         for slot in 0..self.image_top.get() as usize {
             let live = slot < fixed
                 || (holds(temporaries, slot)
@@ -843,8 +852,9 @@ fn alloc_object(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<
     Ok(object)
 }
 
-/// Registers `object` for finalization as a suspension does when it must be (an async
-/// generator, or a suspension inside a handler): JIT traces that suspend an inlined body call
+/// Registers `object` for finalization as a suspension does when it must be.
+///
+/// That is an async generator, or a suspension inside a handler. JIT traces that suspend an inlined body call
 /// this where the interpreter's `suspend` would register it. Idempotent.
 pub fn register_for_finalization(rt: &mut Rt, object: AnyGen) {
     register_finalizer(rt, object);
@@ -984,6 +994,11 @@ fn resume_native_as(vm: &mut VmThread, object: AnyGen, resume: Resume, flags: u1
     // SAFETY: as above; the published PC is an instruction word (4-aligned, below 2**47)
     // or null.
     let ret = unsafe { FrameRet::new_unchecked((*th).pc, FrameKind::Gen) };
+    let flags = if matches!(resume, Resume::Throw(_)) && object.state() == GenState::Created {
+        flags | INFO_THROWN_UNSTARTED
+    } else {
+        flags
+    };
     let info = FrameInfo::new_unchecked(0, flags, 0);
     let start = match resume {
         Resume::Send(sent) => {
@@ -1014,10 +1029,19 @@ fn resume_native_as(vm: &mut VmThread, object: AnyGen, resume: Resume, flags: u1
     unsafe { frame::run_nested(vm, start, base) }
 }
 
-/// `FrameInfo` flag of a `GEN` frame run by [`consume`] (always together with
-/// [`frame::INFO_NATIVE_RESUMER`]): its `YIELD`s offer their item to the sink and continue
-/// instead of suspending while it takes them.
+/// `FrameInfo` flag of a `GEN` frame fed to a consumer: its `YIELD`s offer their item and
+/// continue instead of suspending.
+///
+/// Used with [`frame::INFO_NATIVE_RESUMER`] by [`consume`],
+/// or with [`INFO_JOIN_RESUMER`] by an exact join in the same driver.
 pub const INFO_FEED_RESUMER: u16 = 4;
+
+/// `info` flag of a `GEN` frame entered by an exception thrown into a never-started object:
+/// it leaves the frame without PEP 479's `RuntimeError` conversion, as CPython raises it
+/// before `RESUME`, outside the handler that converts (`g().throw(StopIteration())` raises
+/// the `StopIteration` itself). No handler of the body covers that position, so nothing else
+/// runs in the frame.
+pub const INFO_THROWN_UNSTARTED: u16 = 256;
 
 /// Why a [`consume`] run ended at a `YIELD`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1138,6 +1162,23 @@ fn feed_yield(vm: &mut VmThread, object: AnyGen, item: Value) -> PyResult<bool> 
 /// parked exception pending again and `ERR` for the resumer, or with the stopped or declined
 /// item, without a second offer.
 pub fn feed_traced(vm: &mut VmThread, object: AnyGen, item: Value) -> bool {
+    if object.feed.get().is_null() {
+        let base = vm.rt.th.base;
+        // SAFETY: the trace published its fed generator's frame. The flag identifies its
+        // saved slots; a plain generator never reaches this helper.
+        return unsafe {
+            let info = FrameInfo::from_value(frame::header(base, INFO_SLOT));
+            if info.flags() & INFO_JOIN_RESUMER == 0 {
+                return false;
+            }
+            if join_yield(vm, base, item).is_ok() {
+                return true;
+            }
+            let error = vm.rt.take_exception();
+            base.offset(JOIN_ERROR_SLOT).write(error);
+            false
+        };
+    }
     if let Ok(taken) = feed_item(vm, object, item) {
         return taken;
     }
@@ -1147,8 +1188,29 @@ pub fn feed_traced(vm: &mut VmThread, object: AnyGen, item: Value) -> bool {
     false
 }
 
-/// The float sum of the sink feeding `object`'s `YIELD`s, which a trace may add a float item
-/// into in place instead of offering it ([`GeneratorSink::float_sum`]); `None` outside a
+/// Offers an item to a join's private list (or settles a failed offer from a trace).
+///
+/// # Safety
+/// `base` is a live join-fed `GEN` frame whose saved slots were initialized by its resumer.
+unsafe fn join_yield(vm: &mut VmThread, base: *mut Value, item: Value) -> PyResult<()> {
+    // SAFETY: caller contract.
+    let (parts, error) = unsafe {
+        (
+            base.offset(JOIN_PARTS_SLOT).read(),
+            base.offset(JOIN_ERROR_SLOT).replace(Value::NONE),
+        )
+    };
+    if !error.is_none() {
+        return Err(vm.rt.raise_value(error));
+    }
+    let list = Gc::<List>::exact(parts).expect("join's private list");
+    list::append(&mut vm.rt, list, item)
+}
+
+/// The float sum of the sink feeding `object`'s `YIELD`s, if it has one now.
+///
+/// A trace may add a float item into it in place instead of offering it
+/// ([`GeneratorSink::float_sum`]). `None` outside a
 /// [`consume`] run, after an offer of this run stopped, was declined or raised (the
 /// interpreter settles it at the `YIELD` first), or when the sink has no float sum now.
 pub fn feed_float_sum(object: AnyGen) -> Option<NonNull<objects::FloatSum>> {
@@ -1256,19 +1318,68 @@ pub unsafe fn resume_from_call<O: Operands>(
 /// falls through after the call, a return raises `StopIteration` there.
 pub const INFO_CALL_RESUMER: u16 = 32;
 
-/// `FrameInfo` flag next to [`INFO_ITER_RESUMER`], [`INFO_ASEND_RESUMER`] and
-/// [`INFO_CALL_RESUMER`]: the resuming `ITER_NEXT_GEN`, `SEND` or `CALL_NATIVE` has a `WIDE`
+/// A `GEN` frame fed by an exact `str.join` call in the same driver.
+pub const INFO_JOIN_RESUMER: u16 = 64;
+
+/// The list of collected items and a parked feed error, below the frame's header.
+pub(crate) const JOIN_SAVED_SLOTS: usize = 2;
+
+const JOIN_PARTS_SLOT: isize = -(FRAME_HEADER_SLOTS as isize) - JOIN_SAVED_SLOTS as isize;
+const JOIN_ERROR_SLOT: isize = JOIN_PARTS_SLOT + 1;
+
+/// Starts the exact-string join's generator in the caller's driver. The parts list is
+/// private and rooted with the `GEN` frame; only generator exhaustion validates the parts.
+///
+/// # Safety
+/// `st` is a generic `CALL_METHOD` handler with X fetched; `object` is a created or
+/// suspended exact generator. The caller has published its call site.
+pub(crate) unsafe fn resume_join<O: Operands>(st: &mut St, o: O, object: AnyGen) -> Option<Ctl> {
+    // SAFETY: the caller has published the call site.
+    let vm = unsafe { VmThread::from_thread(st.th) };
+    // Eight is list.extend's default length hint for an exact generator.
+    let parts = match list::with_capacity(&mut vm.rt, 8) {
+        Ok(parts) => parts.value(&vm.rt),
+        Err(_) => return Some(Ctl::Raise),
+    };
+    // A collection during the allocation may have run callbacks.
+    if vm.tracing_active()
+        || vm.rt.heap().alloc_observed()
+        || !matches!(object.state(), GenState::Created | GenState::Suspended)
+    {
+        return None;
+    }
+    let flags = INFO_FEED_RESUMER | INFO_JOIN_RESUMER | if O::WIDE { INFO_ITER_WIDE } else { 0 };
+    // SAFETY: caller contract. There is no collection between the successful push and
+    // installing its saved slots, which now keep the parts alive.
+    let ctl = unsafe { resume_in_driver(st, o, object, Value::NONE, o.a(), flags) };
+    if ctl == Ctl::Next {
+        // SAFETY: a join frame reserves both slots below its header.
+        unsafe {
+            st.base.offset(JOIN_PARTS_SLOT).write(parts);
+            st.base.offset(JOIN_ERROR_SLOT).write(Value::NONE);
+        }
+    }
+    Some(ctl)
+}
+
+/// `FrameInfo` flag: the resumer has a `WIDE` prefix.
+///
+/// Next to [`INFO_ITER_RESUMER`], [`INFO_ASEND_RESUMER`] and [`INFO_CALL_RESUMER`], the
+/// resuming `ITER_NEXT_GEN`, `SEND` or `CALL_NATIVE` has a `WIDE`
 /// prefix, so its first word is three words before the return PC (two without).
 pub const INFO_ITER_WIDE: u16 = 8;
 
 /// `FrameInfo` flag of an async generator's `GEN` frame resumed by `SEND` for an
-/// `async_generator_asend` awaitable ([`resume_from_asend`]): its suspension, return and
+/// `async_generator_asend` awaitable.
+///
+/// Set by [`resume_from_asend`]: its suspension, return and
 /// exception apply the awaitable's protocol (`vm::coro`'s `async_result`) to the awaitable in
 /// the `SEND`'s B.
 pub const INFO_ASEND_RESUMER: u16 = 16;
 
-/// The `SEND` handler's step of an `async_generator_asend` awaitable (`async for`, `await
-/// ag.asend(v)`) without a nested driver: when [`crate::coro::asend_step`] finds a plain
+/// The `SEND` handler's step of an `async_generator_asend` awaitable without a nested driver.
+///
+/// That is `async for` or `await ag.asend(v)`. When [`crate::coro::asend_step`] finds a plain
 /// resume and the frame fits, the awaitable takes the async generator (on its first step),
 /// whose `GEN` frame is pushed above the running frame with [`INFO_ASEND_RESUMER`], and
 /// execution continues there; `None`, with nothing done, otherwise (the caller takes the
@@ -1345,7 +1456,7 @@ pub unsafe fn resume_from_asend<O: Operands>(
 /// # Safety
 /// `resume` is the return PC of such a frame with `info` its `FrameInfo`.
 #[inline(always)]
-unsafe fn asend_resumer(resume: *const Ins, info: FrameInfo) -> (*const Ins, usize) {
+const unsafe fn asend_resumer(resume: *const Ins, info: FrameInfo) -> (*const Ins, usize) {
     // SAFETY: caller contract: the `SEND` (core word, X word, after a `WIDE` prefix when the
     // flag says so) ends just before `resume`.
     unsafe {
@@ -1360,7 +1471,9 @@ unsafe fn asend_resumer(resume: *const Ins, info: FrameInfo) -> (*const Ins, usi
 }
 
 /// Completes the awaitable step of an [`INFO_ASEND_RESUMER`] frame at `base` that an
-/// exception is leaving (the unwinder calls this after finishing the object and applying
+/// exception is leaving.
+///
+/// The unwinder calls this after finishing the object and applying
 /// PEP 479); does nothing for any other `GEN` frame.
 ///
 /// # Safety
@@ -1401,11 +1514,16 @@ unsafe fn resume_in_driver(
     // SAFETY: the running frame's code is at `kbase[-6]`; its top is inside the stack.
     let (caller, base, fits) = unsafe {
         let caller = st.base;
-        let base = caller.add(running_code(st).framesize() + FRAME_HEADER_SLOTS);
+        let top = if flags & INFO_JOIN_RESUMER != 0 {
+            frame::frame_top(caller).wrapping_add(JOIN_SAVED_SLOTS)
+        } else {
+            caller.add(running_code(st).framesize())
+        };
+        let base = top.wrapping_add(FRAME_HEADER_SLOTS);
         (
             caller,
             base,
-            base.add(nslots + FRAME_HEADER_SLOTS) <= (*st.th).stack_end,
+            base.wrapping_add(nslots + FRAME_HEADER_SLOTS) <= (*st.th).stack_end,
         )
     };
     // SAFETY: `st.th` is the running thread.
@@ -1453,7 +1571,7 @@ pub unsafe fn running(base: *mut Value) -> AnyGen {
 
 /// The most image slots the fast variants of `YIELD`, `ITER_NEXT_GEN` and `SEND` move (with
 /// [`copy_words`]); a larger live image takes the generic variant and `copy_values`.
-const LEAF_SLOTS: usize = 16;
+pub const LEAF_SLOTS: usize = 16;
 
 /// Copies `count` values a word at a time.
 ///
@@ -1521,7 +1639,13 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
         generic!(st, o);
         // SAFETY: D2 before the sink, which can collect; `st.th` is the running thread.
         unsafe { crate::slow::publish(st, o) };
-        match feed_yield(vm, object, value) {
+        let taken = if info.flags() & INFO_JOIN_RESUMER != 0 {
+            // SAFETY: a join resumer installed its saved slots in this frame.
+            unsafe { join_yield(vm, st.base, value) }.map(|()| true)
+        } else {
+            feed_yield(vm, object, value)
+        };
+        match taken {
             Ok(true) => {
                 // Continue as a resume sending `None` would, without leaving the frame.
                 // SAFETY: B (`send_slot`) is a verified register; `resume_pc` is an
@@ -1681,8 +1805,10 @@ pub fn finish_object(vm: &mut VmThread, object: AnyGen) {
     vm.pop_handled(object.exc());
 }
 
-/// Pushes `object`, which a trace left suspended at a resume point (`GenCore::pc`, no send
-/// slot), as the `GEN` frame of a Python resumer above the frame at `caller`, as a `SEND`
+/// Pushes the suspended `object` as the `GEN` frame of a Python resumer above `caller`.
+///
+/// A trace left `object` suspended at a resume point (`GenCore::pc`, no send slot); the
+/// frame is pushed as a `SEND`
 /// (`flags` 0) or `ITER_NEXT_GEN` ([`INFO_ITER_RESUMER`]) resume would, without running it:
 /// the image copied, the header (`ret` = the resumer's next instruction, `ret_dst`), the
 /// handled-exception entry linked, the state `Running`, `th.depth` counted and `th.base` set
@@ -1753,8 +1879,9 @@ fn retire(rt: &mut Rt, object: AnyGen) {
     withdraw_finalizer(rt, object);
 }
 
-/// Withdraws a finished `object` from finalization when it is registered (it needs no
-/// `close()`, warning or finalizer hook any more): JIT traces that finish an inlined body call
+/// Withdraws a finished `object` from finalization when it is registered.
+///
+/// It needs no `close()`, warning or finalizer hook any more. JIT traces that finish an inlined body call
 /// this after storing its `Finished` state.
 pub fn withdraw_finalizer(rt: &mut Rt, object: AnyGen) {
     if object.flags() & FINALIZER_REGISTERED != 0 {
@@ -1785,6 +1912,10 @@ unsafe fn deliver(st: &mut St, object: AnyGen, value: Value, completion: Complet
         if info.flags() & frame::INFO_NATIVE_RESUMER != 0 {
             return Ctl::Exit(value.to_bits());
         }
+        // One test for the asyncio task step and join resumers, out of line.
+        if info.flags() & (INFO_TASK_RESUMER | INFO_JOIN_RESUMER) != 0 {
+            return deliver_special(st, value, completion, info);
+        }
         if matches!(completion, Completion::Returned) && info.flags() & INFO_CALL_RESUMER != 0 {
             return deliver_call_return(st, value, info);
         }
@@ -1811,7 +1942,8 @@ unsafe fn deliver(st: &mut St, object: AnyGen, value: Value, completion: Complet
                     (*st.th).pc = start;
                     (*st.th).base = caller;
                     let asend = caller.add(slot).read();
-                    let _ = crate::coro::asend_returned(VmThread::from_thread(st.th), asend, object);
+                    let _ =
+                        crate::coro::asend_returned(VmThread::from_thread(st.th), asend, object);
                     return Ctl::Raise;
                 }
             }
@@ -1831,6 +1963,69 @@ unsafe fn deliver(st: &mut St, object: AnyGen, value: Value, completion: Complet
     Ctl::Next
 }
 
+/// [`deliver`] for an asyncio task step ([`INFO_TASK_RESUMER`]) or a join
+/// ([`INFO_JOIN_RESUMER`]); the frame's depth is already uncounted.
+///
+/// # Safety
+/// As [`deliver`], whose header reads gave `info`.
+#[cold]
+#[inline(never)]
+unsafe fn deliver_special(
+    st: &mut St,
+    value: Value,
+    completion: Completion,
+    info: FrameInfo,
+) -> Ctl {
+    if info.flags() & INFO_TASK_RESUMER != 0 {
+        // SAFETY: caller contract.
+        return unsafe { deliver_task(st, value, completion, info) };
+    }
+    // SAFETY: caller contract.
+    unsafe { deliver_join(st, info, completion) }
+}
+
+/// Finishes the join at its original call site, after the generator has been popped.
+///
+/// # Safety
+/// `st.base` still points to the join-fed frame, its depth already uncounted. A yielded
+/// completion here means the sink raised, so a pending exception is already present.
+#[cold]
+#[inline(never)]
+unsafe fn deliver_join(st: &mut St, info: FrameInfo, completion: Completion) -> Ctl {
+    // SAFETY: caller contract; the saved return PC follows a verified CALL_METHOD.
+    unsafe {
+        let parts = st.base.offset(JOIN_PARTS_SLOT).read();
+        let resume = FrameRet::from_value(frame::header(st.base, RET_SLOT)).pc();
+        let caller = CallerBase::from_value(frame::header(st.base, CALLER_BASE_SLOT)).base();
+        let core = resume.sub(2).read();
+        let (start, b) = if info.flags() & INFO_ITER_WIDE != 0 {
+            let start = resume.sub(3);
+            (start, Wide::new(start.read(), core).b())
+        } else {
+            (resume.sub(2), core.b())
+        };
+        st.base = caller;
+        st.kbase = frame_function(caller.offset(FUNC_SLOT).read()).kbase();
+        (*st.th).base = caller;
+        (*st.th).pc = start;
+        if matches!(completion, Completion::Yielded { .. }) {
+            return Ctl::Raise;
+        }
+        let separator = Gc::<Str>::exact(caller.add(b).read()).expect("join's exact str");
+        let list = Gc::<List>::exact(parts).expect("join's private list");
+        // Neither the separator nor the parts list can run Python during the final join.
+        let rt = &mut VmThread::from_thread(st.th).rt;
+        match string::join_parts(rt, separator, list::items_slice(&list)) {
+            Ok(result) => {
+                caller.add(info.ret_dst()).write(result);
+                st.pc = resume;
+                Ctl::Next
+            }
+            Err(_) => Ctl::Raise,
+        }
+    }
+}
+
 /// [`deliver`] of a return to an [`INFO_CALL_RESUMER`] frame's `next(g)`: the call raises
 /// `StopIteration` (with `value` as its argument unless it is `None`), published at the call.
 /// The frame's depth is already uncounted. Only reached from the generic `RETURN` path.
@@ -1846,7 +2041,11 @@ unsafe fn deliver_call_return(st: &mut St, value: Value, info: FrameInfo) -> Ctl
     unsafe {
         let resume = FrameRet::from_value(frame::header(st.base, RET_SLOT)).pc();
         let caller = CallerBase::from_value(frame::header(st.base, CALLER_BASE_SLOT)).base();
-        let start = resume.sub(if info.flags() & INFO_ITER_WIDE != 0 { 3 } else { 2 });
+        let start = resume.sub(if info.flags() & INFO_ITER_WIDE != 0 {
+            3
+        } else {
+            2
+        });
         st.base = caller;
         st.kbase = frame_function(caller.offset(FUNC_SLOT).read()).kbase();
         (*st.th).pc = start;
@@ -2002,8 +2201,7 @@ fn delegate_throw(
     if let Some(inner) = AnyGen::downcast(delegate)
         && inner.kind() != GenKind::AsyncGenerator
     {
-        return with_linked_frame(vm, object, |vm| throw_raw(vm, inner, args, on_exit))
-            .map(Some);
+        return with_linked_frame(vm, object, |vm| throw_raw(vm, inner, args, on_exit)).map(Some);
     }
     let name = vm.rt.name(Name::Throw);
     let Some(method) = attribute::getattr_opt(&mut vm.rt, delegate, name)? else {
@@ -2238,4 +2436,271 @@ fn warn_unawaited(vm: &mut VmThread, object: AnyGen) {
 /// `isinstance(value, builtin)` without running Python code.
 fn is_instance(rt: &Rt, value: Value, builtin: BuiltinType) -> bool {
     mro::is_subtype(rt.type_of(value), rt.ty(builtin))
+}
+
+// ── asyncio task steps in the caller's driver (ADR 0121) ────────────────────────────────
+
+/// `FrameInfo` flag of a coroutine's `GEN` frame resumed for an asyncio task step.
+///
+/// The step is the `CALL_EX` of `Context.run(step)` ([`task_step_probe`], ADR 0121): its yield, return or
+/// escaping exception ends the step through [`TaskStepHooks::finish`], after which the
+/// `CALL_EX` gives `None` (or raises what the step's bookkeeping raised). With
+/// [`INFO_ITER_WIDE`] the `CALL_EX` has a `WIDE` prefix.
+pub const INFO_TASK_RESUMER: u16 = 128;
+
+/// A task step [`TaskStepHooks::probe`] recognised.
+#[derive(Clone, Copy, Debug)]
+pub struct TaskStep {
+    /// The task's coroutine, `Created` or `Suspended`.
+    pub object: AnyGen,
+    /// The task.
+    pub task: Value,
+    /// The context `Context.run` enters.
+    pub context: Value,
+    /// The finished future a wake-up step consumes; `None` for a plain step.
+    pub waking: Value,
+}
+
+/// How the coroutine frame of a task step ended.
+#[derive(Clone, Copy, Debug)]
+pub enum StepEnd {
+    /// It suspended with this value.
+    Yielded(Value),
+    /// It returned this value.
+    Returned(Value),
+    /// An exception left it; the exception is pending.
+    Raised,
+}
+
+/// The native asyncio's task-step protocol (`_asyncio` installs it with
+/// [`VmThread::set_task_step_hooks`]).
+#[derive(Clone, Copy, Debug)]
+pub struct TaskStepHooks {
+    /// `Some` when calling `callee` with the `CALL_EX` packs `positional` and `keywords` is
+    /// `Context.run` of a native task's step (or wake-up with a result) that resumes the
+    /// task's coroutine with `None`, its context not entered and no task running. Has no
+    /// effect and allocates nothing.
+    pub probe: fn(&mut VmThread, Value, Value, Value) -> Option<TaskStep>,
+    /// Enters the step: the context entered, the wake-up's future released, the task made
+    /// current, its waiter cleared; returns the context current before (any value, `UNBOUND`
+    /// included), which the step keeps for `finish`. An error leaves nothing entered.
+    pub enter: fn(&mut VmThread, &TaskStep) -> PyResult<Value>,
+    /// Ends the running task's step whose coroutine frame ended as `end`: the task's
+    /// bookkeeping (`task_step_impl` after the send), `leave_task`, the context's exit back to
+    /// the given previous context. `Err` when that raised, as the native step would have.
+    pub finish: fn(&mut VmThread, Value, StepEnd) -> PyResult<()>,
+    /// Undoes `enter` for a step whose coroutine is left suspended instead (a JIT exit inside
+    /// its body, which then runs the `CALL_EX` again): `leave_task`, the context's exit back to
+    /// the given previous context. No bookkeeping; never raises.
+    pub abandon: fn(&mut VmThread, Value),
+}
+
+/// The task step a `CALL_EX` whose call window starts at `window` makes, when the asyncio
+/// hooks recognise one and the coroutine's frame fits above the running frame within the
+/// recursion limit; `None` otherwise (the call takes the native path).
+///
+/// # Safety
+/// `st` is a running handler's state; `window` is the `CALL_EX`'s verified window.
+pub(crate) unsafe fn task_step_probe(st: &St, window: usize) -> Option<TaskStep> {
+    // SAFETY: `st.th` is the running thread; the borrow ends with this function.
+    let vm = unsafe { VmThread::from_thread(st.th) };
+    let hooks = vm.task_step_hooks()?;
+    // SAFETY: the callee and both packs are slots of the verified window.
+    let (callee, positional, keywords) =
+        unsafe { (st.r(window - 2), st.r(window), st.r(window + 1)) };
+    let step = (hooks.probe)(vm, callee, positional, keywords)?;
+    // SAFETY: the running frame's code is at `kbase[-6]`; the stack end bounds the push.
+    let fits = unsafe {
+        let base = st
+            .base
+            .add(running_code(st).framesize() + FRAME_HEADER_SLOTS);
+        base.wrapping_add(step.object.nslots() + FRAME_HEADER_SLOTS) <= (*st.th).stack_end
+            && (*st.th).depth < (*st.th).recursion_limit
+    };
+    fits.then_some(step)
+}
+
+/// The slow path entering a probed task step ([`TaskStepHooks::enter`]).
+///
+/// # Safety
+/// `th` is the running thread with `pc` and `base` published; `step` comes from
+/// [`task_step_probe`] for the instruction being run, its values rooted by the call window.
+pub(crate) unsafe extern "C" fn task_step_enter(
+    th: *mut abi::Thread,
+    step: *const TaskStep,
+) -> u64 {
+    // SAFETY: caller contract.
+    let (vm, step) = unsafe { (VmThread::from_thread(th), &*step) };
+    let Some(hooks) = vm.task_step_hooks() else {
+        return Value::ERR.to_bits();
+    };
+    to_abi((hooks.enter)(vm, step))
+}
+
+/// The register of a task step's `CALL_EX` that keeps the context current before the step.
+///
+/// The call has window `window` and result register `ret_dst`; the register is one of the call's spare header words
+/// (`window - 3`, else `window - 4` when that is the result), which the collector reports
+/// for a frame suspended in the call.
+pub const fn task_saved_slot(window: usize, ret_dst: usize) -> usize {
+    if ret_dst == window - 3 {
+        window - 4
+    } else {
+        window - 3
+    }
+}
+
+/// Pushes the entered step's coroutine `object` as the `GEN` frame of the running frame's
+/// `CALL_EX` (flags [`INFO_TASK_RESUMER`]) and continues there, resuming it with `None`.
+///
+/// # Safety
+/// `st` is a running handler's state at a `CALL_EX` that has fetched its X word;
+/// [`task_step_probe`] found the frame to fit and [`task_step_enter`] succeeded since.
+pub(crate) unsafe fn resume_for_task<O: Operands>(
+    st: &mut St,
+    _: O,
+    object: AnyGen,
+    ret_dst: usize,
+) -> Ctl {
+    // SAFETY: the probe checked the room and the depth; nothing ran Python since.
+    let (caller, base) = unsafe {
+        let counted = frame::push_depth(&mut *st.th);
+        debug_assert!(counted, "the task step's probe checked the recursion depth");
+        let caller = st.base;
+        (
+            caller,
+            caller.add(running_code(st).framesize() + FRAME_HEADER_SLOTS),
+        )
+    };
+    // SAFETY: as above; nothing else borrows the thread's state during the push.
+    let vm = unsafe { VmThread::from_thread(st.th) };
+    // SAFETY: a generator's function is an exact function (`alloc`), kept alive by it.
+    let function = unsafe { frame_function(object.func.get()) };
+    let flags = INFO_TASK_RESUMER | if O::WIDE { INFO_ITER_WIDE } else { 0 };
+    // SAFETY: the frame fits; the probe checked the state; `st.pc` is the word after the
+    // `CALL_EX` in the execution copy (4-aligned, below 2**47).
+    unsafe {
+        let info = FrameInfo::new_unchecked(ret_dst as u16, flags, 0);
+        push_frame(
+            vm,
+            object,
+            base,
+            caller,
+            FrameRet::new_unchecked(st.pc, FrameKind::Gen),
+            info,
+            Some(Value::NONE),
+            false,
+        );
+    }
+    st.base = base;
+    st.kbase = function.kbase();
+    // SAFETY: `pc` is a word offset inside the execution copy (the start or a resume point).
+    st.pc = unsafe { function.entry().add(object.pc() as usize) };
+    Ctl::Next
+}
+
+/// The first word of the `CALL_EX` that resumed an [`INFO_TASK_RESUMER`] frame returning to
+/// `resume`.
+///
+/// # Safety
+/// `resume` is the return PC of such a frame with `info` its `FrameInfo`.
+const unsafe fn task_resumer_call(resume: *const Ins, info: FrameInfo) -> (*const Ins, usize) {
+    // SAFETY: caller contract: the `CALL_EX` (core word, X word, after a `WIDE` prefix when
+    // the flag says so) ends just before `resume`.
+    unsafe {
+        if info.flags() & INFO_ITER_WIDE != 0 {
+            let start = resume.sub(3);
+            (start, Wide::new(*start, *start.add(1)).b())
+        } else {
+            let start = resume.sub(2);
+            (start, (*start).b())
+        }
+    }
+}
+
+/// Ends a task step whose coroutine frame (already popped and uncounted: `caller` is the
+/// frame of its `CALL_EX`, `resume` the word after it) ended as `end`: the caller is published
+/// at the call, [`TaskStepHooks::finish`] runs, and the call gives `None` and continues after
+/// itself, or raises there.
+///
+/// # Safety
+/// `st` is a running handler's state; `caller` is a live frame whose `CALL_EX` resumed the
+/// frame (`info` its `FrameInfo`).
+unsafe fn end_task_step(
+    st: &mut St,
+    caller: *mut Value,
+    resume: *const Ins,
+    info: FrameInfo,
+    end: StepEnd,
+) -> Ctl {
+    // SAFETY: caller contract: the caller is live and its `CALL_EX` window holds the saved
+    // context in the register `task_saved_slot` names.
+    let previous = unsafe {
+        let (start, window) = task_resumer_call(resume, info);
+        st.base = caller;
+        st.kbase = frame_function(caller.offset(FUNC_SLOT).read()).kbase();
+        (*st.th).pc = start;
+        (*st.th).base = caller;
+        caller.add(task_saved_slot(window, info.ret_dst())).read()
+    };
+    // SAFETY: `st.th` is the running thread, published at the call.
+    let vm = unsafe { VmThread::from_thread(st.th) };
+    let finished = match vm.task_step_hooks() {
+        Some(hooks) => (hooks.finish)(vm, previous, end),
+        None => Err(vm
+            .rt
+            .raise(Exc::SystemError, "x2: task step without asyncio hooks")),
+    };
+    if finished.is_err() {
+        return Ctl::Raise;
+    }
+    // SAFETY: `ret_dst` is the call's destination in the live caller.
+    unsafe { caller.add(info.ret_dst()).write(Value::NONE) };
+    st.pc = resume;
+    Ctl::Next
+}
+
+/// [`deliver`] for an [`INFO_TASK_RESUMER`] frame (depth already uncounted).
+///
+/// # Safety
+/// `st` is a running handler's state in such a frame, whose `FrameInfo` is `info`.
+#[cold]
+#[inline(never)]
+unsafe fn deliver_task(st: &mut St, value: Value, completion: Completion, info: FrameInfo) -> Ctl {
+    // SAFETY: caller contract: the header is intact and the caller is live.
+    let (resume, caller) = unsafe {
+        (
+            FrameRet::from_value(frame::header(st.base, RET_SLOT)).pc(),
+            CallerBase::from_value(frame::header(st.base, CALLER_BASE_SLOT)).base(),
+        )
+    };
+    let end = match completion {
+        Completion::Yielded { .. } => StepEnd::Yielded(value),
+        Completion::Returned => StepEnd::Returned(value),
+    };
+    // SAFETY: caller contract.
+    unsafe { end_task_step(st, caller, resume, info, end) }
+}
+
+/// Ends the task step of an [`INFO_TASK_RESUMER`] frame at `st.base` that the pending
+/// exception is leaving (the unwinder calls this after finishing the object): `Some` with the
+/// control flow when the step took the exception (the task failed or was cancelled) or its
+/// bookkeeping raised another one (`Ctl::Raise`, published at the call), `None` for any
+/// other `GEN` frame. The frame's depth is already uncounted.
+///
+/// # Safety
+/// `st.base` is a `GEN` frame, its header intact, whose `FrameInfo` is `info`.
+pub(crate) unsafe fn task_unwound(st: &mut St, info: FrameInfo) -> Option<Ctl> {
+    if info.flags() & INFO_TASK_RESUMER == 0 {
+        return None;
+    }
+    // SAFETY: caller contract: the header is intact and the caller is live.
+    let (resume, caller) = unsafe {
+        (
+            FrameRet::from_value(frame::header(st.base, RET_SLOT)).pc(),
+            CallerBase::from_value(frame::header(st.base, CALLER_BASE_SLOT)).base(),
+        )
+    };
+    // SAFETY: caller contract.
+    Some(unsafe { end_task_step(st, caller, resume, info, StepEnd::Raised) })
 }

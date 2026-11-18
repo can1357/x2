@@ -89,7 +89,9 @@ use crate::unwind::unwind;
 /// No `Value` has these bits (tag 15 is reserved).
 pub const STEP_EXIT: u64 = u64::MAX;
 
-/// Exit word of a quick-run handler ([`QUICK_RUN`]): the run reached its stop word in the same
+/// Exit word of a quick-run handler ([`QUICK_RUN`]) at its stop word.
+///
+/// The run reached its stop word in the same
 /// frame with the baseline tier still allowed; nothing is published (the tier's code goes on
 /// at the stop and publishes before anything that can collect). No `Value` has these bits.
 pub const RUN_STOP: u64 = u64::MAX - 6;
@@ -1039,13 +1041,12 @@ unsafe extern "rust-preserve-none" fn run_anchor(
                     th,
                     ins: at.read(),
                 };
-                match settle(&mut st, Ctl::Raise) {
-                    Ctl::Exit(word) => word,
-                    _ => {
-                        (*th).pc = st.pc;
-                        (*th).base = st.base;
-                        STEP_EXIT
-                    }
+                if let Ctl::Exit(word) = settle(&mut st, Ctl::Raise) {
+                    word
+                } else {
+                    (*th).pc = st.pc;
+                    (*th).base = st.base;
+                    STEP_EXIT
                 }
             }
             Anchor::Exit(word) => word,

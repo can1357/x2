@@ -461,10 +461,20 @@ pub fn asend_type(vm: &VmThread) -> Option<Gc<objects::Type>> {
     vm.registered_type(&ASEND_TYPE)
 }
 
-/// The trailing fields, in field order, of the `async_generator_asend` awaitable that
-/// `asend(payload)` (`__anext__()`: `None`) makes for the async generator `target`: the
-/// target, the payload, the initial state and the `throw` operation.
-pub fn fresh_asend_fields(target: Value, payload: Value) -> [Value; 4] {
+/// The async generator an exact `async_generator_asend` or `async_generator_athrow` awaitable
+/// steps; `None` for anything else. Reads only (the remote-debugging walk, ADR 0122).
+pub fn adapter_target(vm: &VmThread, value: Value) -> Option<Value> {
+    if !vm.is_registered_exact(value, &ASEND_TYPE) && !vm.is_registered_exact(value, &ATHROW_TYPE) {
+        return None;
+    }
+    vm.rt.fields(value).map(|fields| fields.get(TARGET))
+}
+
+/// The trailing fields, in field order, of an `async_generator_asend` awaitable.
+///
+/// The awaitable is what `asend(payload)` (`__anext__()`: `None`) makes for the async
+/// generator `target`; the fields are the target, the payload, the initial state and the `throw` operation.
+pub const fn fresh_asend_fields(target: Value, payload: Value) -> [Value; 4] {
     [
         target,
         payload,
@@ -490,8 +500,9 @@ pub fn init_agen_hooks(vm: &mut VmThread, object: AnyGen) -> PyResult<()> {
     init_hooks(vm, object)
 }
 
-/// The async generator `object`, resumed for a plain `asend` step, returned: it is closed
-/// (`ASYNC_CLOSED`, as `async_result` does) and the `StopAsyncIteration` the step raises in its
+/// The async generator `object`, resumed for a plain `asend` step, returned.
+///
+/// It is closed (`ASYNC_CLOSED`, as `async_result` does) and the `StopAsyncIteration` the step raises in its
 /// consumer is returned, not raised (a JIT trace raises it where the consumer's handler takes
 /// it).
 ///
@@ -504,7 +515,7 @@ pub fn agen_exhausted(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
 }
 
 /// The state of an `async_generator_asend` awaitable whose step completed.
-pub fn asend_closed_state() -> Value {
+pub const fn asend_closed_state() -> Value {
     Value::int(CLOSED).expect("small state")
 }
 
@@ -582,11 +593,8 @@ pub(crate) fn asend_yielded(asend: Value, object: AnyGen) {
 
 #[inline(always)]
 fn set_asend_state(asend: Value, state: i64) {
-    let updated = instance::set_immediate_field(
-        asend,
-        STATE as u32,
-        Value::int(state).expect("small state"),
-    );
+    let updated =
+        instance::set_immediate_field(asend, STATE as u32, Value::int(state).expect("small state"));
     debug_assert!(updated, "asend adapter has a lifecycle field");
 }
 
@@ -602,8 +610,7 @@ pub(crate) fn asend_returned(vm: &mut VmThread, asend: Value, object: AnyGen) ->
 /// (`async_result`'s error, after PEP 479): a `StopAsyncIteration` or `GeneratorExit` closes
 /// it, and the step completes.
 pub(crate) fn asend_raised(vm: &VmThread, asend: Value, object: AnyGen) {
-    if vm.rt.pending_matches(Exc::StopAsyncIteration) || vm.rt.pending_matches(Exc::GeneratorExit)
-    {
+    if vm.rt.pending_matches(Exc::StopAsyncIteration) || vm.rt.pending_matches(Exc::GeneratorExit) {
         object.set_flags(object.flags() | ASYNC_CLOSED);
     }
     complete_step(&vm.rt, asend, object, Protocol::Send);
@@ -897,7 +904,9 @@ fn anext_close(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 /// The step of a native awaitable iterator type that returns its result without a
-/// `StopIteration` (CPython's `am_send`), registered by the module that installs the type
+/// `StopIteration` (CPython's `am_send`).
+///
+/// Registered by the module that installs the type
 /// ([`register_native_send`]): `SEND` and the JIT step such iterators through it.
 #[derive(Clone, Copy)]
 pub struct NativeSend {
@@ -948,7 +957,10 @@ pub fn register_native_send(entry: NativeSend) {
         if slot.set(entry).is_ok() {
             return;
         }
-        if slot.get().is_some_and(|known| core::ptr::eq(known.ty, entry.ty)) {
+        if slot
+            .get()
+            .is_some_and(|known| core::ptr::eq(known.ty, entry.ty))
+        {
             return;
         }
     }

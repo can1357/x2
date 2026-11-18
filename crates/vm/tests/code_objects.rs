@@ -434,3 +434,50 @@ fn replacing_the_first_line_moves_positions() {
     assert_eq!(moved.location(1).line, 102);
     assert_eq!(code.location(1).line, 4);
 }
+
+/// Position runs are stored in eight bytes when every run fits (lines within 65,535 of
+/// `co_firstlineno`, spans of at most 255 lines, columns below 256) and as full entries
+/// otherwise; both forms give back exactly the runs the unit had.
+#[test]
+fn position_runs_round_trip_in_both_forms() {
+    let mut vm = start(config(Driver::Match, false, true));
+    let words = vec![
+        Ins::ad(Op::ENTER, 0, 0),
+        Ins::ad(Op::RETURN_NONE, 0, 0),
+        Ins::ad(Op::RETURN_NONE, 0, 0),
+    ];
+    let runs = |col: u32| {
+        vec![
+            PositionEntry {
+                pc: 0,
+                location: Location::line(7),
+            },
+            PositionEntry {
+                pc: 1,
+                location: Location::NONE,
+            },
+            PositionEntry {
+                pc: 2,
+                location: Location {
+                    line: 8,
+                    end_line: 263,
+                    col,
+                    end_col: 255,
+                },
+            },
+        ]
+    };
+    for (col, bytes) in [(255, 3 * 8), (256, 3 * 20)] {
+        let mut unit = function_unit("f", &[], words.clone());
+        unit.first_line = 7;
+        unit.positions = runs(col);
+        let code = vm.load_code(&unit).expect("load");
+        assert_eq!(code.position_bytes(), bytes, "column {col}");
+        assert_eq!(&*code.positions(), runs(col).as_slice(), "column {col}");
+        assert_eq!(code.location(0), Location::line(7));
+        assert_eq!(code.location(1), Location::NONE);
+        assert_eq!(code.location(2).col, col);
+        assert_eq!(code.location(2).end_line, 263);
+        assert_eq!(code.location(100), runs(col)[2].location);
+    }
+}

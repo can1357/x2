@@ -8,6 +8,7 @@
 use core::ptr::addr_of_mut;
 
 use abi::{Ctl, ObjKind, Op, RootRange, St, Thread, Value};
+use objects::dict::{self, DictIter};
 use objects::range::{self, RangeIter};
 use objects::seqiter::{self, SeqIter};
 use objects::{BuiltinType, Exc, Gc, Rt, container, family_of, lookup_to_abi};
@@ -260,8 +261,11 @@ const FUSED_ROW: usize = 8;
 /// with a narrow `UNPACK` of this item register into as many targets as the row has, and the
 /// item register is a dead temporary after that `UNPACK` ([`temporary_dead_after`]), the row
 /// goes straight into the `UNPACK`'s targets and the loop continues after it: no result
-/// tuple is allocated. Every native next body can allocate or run Python, so this form runs
-/// in the generic variant only (D8).
+/// tuple is allocated. A forward dict key or value iterator steps without a call
+/// (`dict::next_leaf`), an item iterator feeding such an `UNPACK` too
+/// (`dict::next_item_leaf`). Every other native next body can allocate or run Python, so
+/// this form runs in the generic variant only (D8): a fast variant that tested the dict
+/// iterator first would give every `enumerate`/`zip` step a stack frame and a second test.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -270,6 +274,20 @@ pub unsafe fn ITER_NEXT_NATIVE<O: Operands>(st: &mut St, o: O) -> Ctl {
     generic!(st, o);
     // SAFETY: B is a verified register.
     let iterator = unsafe { st.r(o.b()) };
+    let dict_iterator = Gc::<DictIter>::downcast(iterator);
+    if let Some(it) = dict_iterator
+        && let Some(step) = dict::next_leaf(it)
+    {
+        quicken::plans::taken(Op::ITER_NEXT_NATIVE, "dict_leaf");
+        // SAFETY: consume X exactly once, after the step succeeded.
+        let jump = unsafe { st.fetch().x_displacement() };
+        if let Some(value) = step {
+            // SAFETY: A is verified; written only when an item was produced (H2).
+            unsafe { st.w(o.a(), value) };
+            branch!(st, o, jump);
+        }
+        return Ctl::Next;
+    }
     // SAFETY: the driver exclusively owns the running thread; the shared borrow ends here,
     // before anything can mutate the runtime.
     let probe = native_next_of(unsafe { &*st.th.cast::<Rt>() }, iterator);
@@ -285,6 +303,25 @@ pub unsafe fn ITER_NEXT_NATIVE<O: Operands>(st: &mut St, o: O) -> Ctl {
         && let Some((first, count)) = unsafe { unpack_target(st, o.a(), jump, o.c()) }
     {
         let targets = st.base.wrapping_add(first);
+        if count == 2
+            && let Some(it) = dict_iterator
+            && let Some(step) = dict::next_item_leaf(it)
+        {
+            quicken::plans::taken(Op::ITER_NEXT_NATIVE, "dict_items_leaf");
+            let Some((key, value)) = step else {
+                return Ctl::Next;
+            };
+            // SAFETY: the `UNPACK`'s two verified target registers; stack slots need no
+            // barrier.
+            unsafe {
+                targets.write(key);
+                targets.add(1).write(value);
+            }
+            // Past the UNPACK (one word) at the jump target.
+            branch!(st, o, jump + 1);
+            return Ctl::Next;
+        }
+        quicken::plans::taken(Op::ITER_NEXT_NATIVE, "row_into");
         let outcome = slow!(st, o, next_into(st.th, iterator, targets, count));
         if outcome == Value::TRUE {
             // Past the UNPACK (one word) at the jump target.
@@ -296,6 +333,7 @@ pub unsafe fn ITER_NEXT_NATIVE<O: Operands>(st: &mut St, o: O) -> Ctl {
         }
         // `FALSE`: this instance's row has another width; nothing happened.
     }
+    quicken::plans::taken(Op::ITER_NEXT_NATIVE, "next");
     if let Some(value) = slow_opt!(st, o, native_next(st.th, iterator)) {
         // SAFETY: A is verified; written only when an item was produced (H2).
         unsafe { st.w(o.a(), value) };

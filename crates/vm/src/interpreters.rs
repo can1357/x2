@@ -156,7 +156,7 @@ pub fn check_native_module(vm: &mut VmThread, name: &str) -> PyResult<()> {
         return Ok(());
     }
     let config = config_of(vm);
-    let refused = config.check_multi_interp_extensions
+    let refused = checks_extensions(vm)
         && (NOT_SUPPORTED_IN_SUBINTERPRETERS.contains(&name)
             || (SHARED_GIL_ONLY.contains(&name) && config.gil == GilMode::Own));
     if refused {
@@ -165,21 +165,53 @@ pub fn check_native_module(vm: &mut VmThread, name: &str) -> PyResult<()> {
     Ok(())
 }
 
-/// Whether a C extension module declaring `multiple` in its `Py_mod_multiple_interpreters`
-/// slot (0 not supported, 1 supported, 2 per-interpreter GIL supported; 1 without the slot)
-/// may be created in `vm` (CPython's `PyModule_FromDefAndSpec2` check, ADR 0113).
+/// Whether a C extension module declaring `multiple` may be created in `vm`.
+///
+/// `multiple` is its `Py_mod_multiple_interpreters` slot (0 not supported, 1 supported, 2
+/// per-interpreter GIL supported; 1 without the slot). This is CPython's `PyModule_FromDefAndSpec2` check, ADR 0113).
 pub fn allows_extension(vm: &VmThread, multiple: usize) -> bool {
     if is_main(vm) {
         return true;
     }
-    let config = config_of(vm);
-    if !config.check_multi_interp_extensions {
+    if !checks_extensions(vm) {
         return true;
     }
     match multiple {
         0 => false,
         2 => true,
-        _ => config.gil != GilMode::Own,
+        _ => config_of(vm).gil != GilMode::Own,
+    }
+}
+
+/// `_imp._override_multi_interp_extensions_check`'s value in a subinterpreter (unbound: 0).
+static EXTENSIONS_OVERRIDE: StateKey = StateKey::new("interpreters.extensions_override");
+
+/// The extension check override of `vm`: -1 never check, 1 always check, 0 its configuration.
+fn extensions_override(vm: &VmThread) -> i64 {
+    let value = vm.state(&EXTENSIONS_OVERRIDE);
+    if value.is_int() { value.as_int() } else { 0 }
+}
+
+/// Sets `vm`'s extension check override (CPython's
+/// `_imp._override_multi_interp_extensions_check`) and returns the previous one.
+///
+/// # Panics
+/// When `value` is outside the immediate int range (callers pass a C `int`).
+pub fn override_extensions_check(vm: &mut VmThread, value: i64) -> i64 {
+    let previous = extensions_override(vm);
+    vm.set_state(
+        &EXTENSIONS_OVERRIDE,
+        Value::int(value).expect("C int override"),
+    );
+    previous
+}
+
+/// Whether `vm` refuses extensions incompatible with subinterpreters (CPython's
+/// `check_multi_interp_extensions`: the override if set, else the configuration).
+pub fn checks_extensions(vm: &VmThread) -> bool {
+    match extensions_override(vm) {
+        0 => config_of(vm).check_multi_interp_extensions,
+        value => value > 0,
     }
 }
 
@@ -206,6 +238,8 @@ struct Entry {
     requires_ref: bool,
     /// The start-up record it was made from, for interpreters it creates.
     startup: Option<Invocation>,
+    /// Its GIL (readable without touching the interpreter, which may be freed).
+    gil: Arc<gil::Gil>,
 }
 
 /// The process's interpreters.
@@ -313,6 +347,7 @@ fn root_of(registry: &Registry, vm: &VmThread) -> usize {
 
 /// Records the start-up of a main interpreter (`program::configure`), which interpreters it
 /// creates copy, and registers its exit-time destruction of the subinterpreters left.
+///
 /// Subinterpreters receive their record from [`create`].
 pub fn record_startup(vm: &mut VmThread, invocation: &Invocation) {
     if !is_main(vm) {
@@ -351,6 +386,22 @@ pub fn startup_of(vm: &VmThread) -> Option<Invocation> {
         .iter()
         .find(|entry| entry.id == id)
         .and_then(|entry| entry.startup.clone())
+}
+
+/// The subinterpreters of `main`'s family, newest first, with their addresses and GILs.
+///
+/// For the remote-debugging inspector (ADR 0122): an address may be read only while its GIL
+/// is held through [`gil::Gil::inspect`], which refuses once the interpreter is freed (its
+/// drop retires the GIL first).
+pub fn subinterpreters(main: &VmThread) -> Vec<(usize, Arc<gil::Gil>)> {
+    let root = core::ptr::from_ref(main).addr();
+    registry()
+        .entries
+        .iter()
+        .rev()
+        .filter(|entry| entry.root == root)
+        .map(|entry| (entry.vm, Arc::clone(&entry.gil)))
+        .collect()
 }
 
 /// `(id, whence)` of every interpreter of `vm`'s family, the main interpreter first.
@@ -416,6 +467,7 @@ pub fn incref(vm: &VmThread, id: i64, implies_link: bool) -> bool {
 
 /// `_interpreters.decref`: one reference less to `id`; destroys it when that was the last one
 /// of an interpreter that requires references (CPython's `_PyInterpreterState_IDDecref`).
+///
 /// `Ok(false)` when `id` is unknown.
 ///
 /// # Errors
@@ -507,11 +559,11 @@ where
         };
         child.rt.anchor_native_stack(budget);
         child.set_state(&ID, Value::int(id).expect("interpreter ids stay small"));
-        let outcome = init(&mut *child, record.as_ref());
+        let outcome = init(&mut child, record.as_ref());
         let gil = Arc::clone(child.gil());
         let main = child.threads().main();
         let result = match outcome {
-            Ok(()) => Ok(Box::into_raw(child).expose_provenance()),
+            Ok(()) => Ok((Box::into_raw(child).expose_provenance(), Arc::clone(&gil))),
             Err(message) => {
                 drop(child);
                 Err(message)
@@ -521,6 +573,7 @@ where
         gil::set_current_thread_state(previous);
         result
     })?;
+    let (made, made_gil) = made;
     registry().entries.push(Entry {
         id,
         vm: made,
@@ -531,6 +584,7 @@ where
         refs: 0,
         requires_ref,
         startup,
+        gil: made_gil,
     });
     Ok(id)
 }
@@ -659,23 +713,22 @@ unsafe fn attached<R>(
     } else {
         vm.thread_state_of(current_ident())
     };
-    let (state, created) = match existing {
-        Some(state) => (state, false),
-        None => {
-            let config = *vm.config();
-            match ThreadState::new(config.thread_stack_bytes, config.deopt_seed) {
-                Ok(mut fresh) => {
-                    fresh.kind = ThreadKind::Foreign;
-                    fresh.bind_current_thread(budget);
-                    (vm.register_thread(fresh), true)
-                }
-                Err(error) => {
-                    gil.release(main, false);
-                    gil::set_current_thread_state(previous);
-                    return Err(EnterError::Thread(format!(
-                        "cannot map a value stack for this thread: {error}"
-                    )));
-                }
+    let (state, created) = if let Some(state) = existing {
+        (state, false)
+    } else {
+        let config = *vm.config();
+        match ThreadState::new(config.thread_stack_bytes, config.deopt_seed) {
+            Ok(mut fresh) => {
+                fresh.kind = ThreadKind::Foreign;
+                fresh.bind_current_thread(budget);
+                (vm.register_thread(fresh), true)
+            }
+            Err(error) => {
+                gil.release(main, false);
+                gil::set_current_thread_state(previous);
+                return Err(EnterError::Thread(format!(
+                    "cannot map a value stack for this thread: {error}"
+                )));
             }
         }
     };
@@ -727,9 +780,25 @@ pub fn destroy(caller: &mut VmThread, id: i64) -> Result<(), EnterError> {
     }
 }
 
-/// Finalizes and frees a claimed subinterpreter on the thread attached to it.
+/// Whether other interpreters still view memory of interpreter `id` (`_interpreters`'
+/// shared memoryviews), registered by [`set_viewed_check`].
+static VIEWED: OnceLock<fn(i64) -> bool> = OnceLock::new();
+
+/// Registers the check [`end_interpreter`] asks whether an ending interpreter's memory is
+/// still viewed from other interpreters (once per process; later calls do nothing).
+pub fn set_viewed_check(check: fn(i64) -> bool) {
+    let _ = VIEWED.set(check);
+}
+
+/// Finalizes and frees a claimed subinterpreter on the thread attached to it. An interpreter
+/// whose memory other interpreters still view (a shared memoryview) is finalized but never
+/// freed: its heap stays mapped, as CPython leaks the objects other interpreters still
+/// reference.
 fn end_interpreter(vm: &mut VmThread, _state: NonNull<ThreadState>) {
     program::finalize_subinterpreter(vm);
+    if VIEWED.get().is_some_and(|viewed| viewed(id_of(vm))) {
+        return;
+    }
     let raw = core::ptr::from_mut(vm);
     // SAFETY: the registry made the box with `Box::into_raw` and the interpreter is claimed,
     // so nothing else uses it; nothing uses `vm` after this.

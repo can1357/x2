@@ -123,7 +123,13 @@ fn normalize(rt: &mut Rt, value: Value, part: RaisePart) -> PyResult<Value> {
         if !class.has_flags(TypeFlags::BASE_EXC_SUBCLASS) {
             return Err(invalid_raise(rt, part));
         }
-        let instance = call::call(rt, value, &[], Value::NONE)?;
+        // A class whose call is exactly its native constructor (every builtin exception and
+        // subclasses that keep its `__new__`/`__init__`) is constructed without the generic
+        // class call, as `CALL_BUILTIN_TYPE` does.
+        let instance = match objects::typeops::direct_construct(rt, class) {
+            Some(construct) => construct(rt, class, &[])?,
+            None => call::call(rt, value, &[], Value::NONE)?,
+        };
         check_constructed(rt, value, instance, ConstructedType::Repr)?;
         return Ok(instance);
     }

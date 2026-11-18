@@ -61,10 +61,12 @@
 //!
 //! Code objects compare and hash by identity.
 
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use core::fmt::Write;
+use core::marker::PhantomData;
 use core::ptr::{NonNull, null, null_mut};
 use core::slice;
+use std::borrow::Cow;
 
 use abi::{GcHeader, Ins, ObjKind, Op, St, Thread, Value};
 use compiler::{
@@ -362,12 +364,14 @@ pub struct IterCache {
     pub state: SiteState,
 }
 
-/// An out-of-line array owned by a code object; null and empty until filled.
+/// An array owned by a code object inside one of its blocks, kept as its byte offset there
+/// and its length (eight bytes, so the code object stays small); empty until placed.
 #[repr(C)]
 #[derive(Debug)]
 pub struct Table<T> {
-    ptr: Cell<*mut T>,
+    offset: Cell<u32>,
     len: Cell<u32>,
+    element: PhantomData<T>,
 }
 
 impl<T: Copy> Table<T> {
@@ -376,8 +380,8 @@ impl<T: Copy> Table<T> {
     ///
     /// # Safety
     /// `block + offset` is aligned for `T` and has room for `len` elements inside a live
-    /// block of the owning code; `items` yields at least `len` elements; `len` fits `u32`
-    /// (the planner checked).
+    /// block of the owning code; `items` yields at least `len` elements; `offset` and `len`
+    /// fit `u32` (the planner checked).
     unsafe fn place(
         &self,
         block: *mut u8,
@@ -391,26 +395,38 @@ impl<T: Copy> Table<T> {
             // SAFETY: caller contract: `index < len`.
             unsafe { first.add(index).write(item) };
         }
-        self.ptr.set(first);
+        self.offset.set(offset as u32);
         self.len.set(len as u32);
     }
 
-    /// The elements.
+    /// The elements, in the block starting at `base`.
+    ///
+    /// # Safety
+    /// Unless the table is empty, `base` is the block it was placed in.
     #[inline]
-    pub const fn as_slice(&self) -> &[T] {
-        let ptr = self.ptr.get();
-        if ptr.is_null() {
+    const unsafe fn as_slice(&self, base: *const Value) -> &[T] {
+        let len = self.len.get() as usize;
+        if len == 0 {
             return &[];
         }
-        // SAFETY: a published buffer holds `len` initialised elements and lives as long as
-        // its owner, which `self` borrows.
-        unsafe { slice::from_raw_parts(ptr, self.len.get() as usize) }
+        // SAFETY: caller contract: a placed table holds `len` initialised elements at
+        // `offset` of its block, which lives as long as the owning code, which `self` borrows.
+        unsafe { slice::from_raw_parts(base.byte_add(self.offset.get() as usize).cast::<T>(), len) }
     }
 
-    /// The first element, for in-place updates (caches, counters).
+    /// The first element, for in-place updates (caches, counters); null when empty.
+    ///
+    /// # Safety
+    /// As [`Self::as_slice`].
     #[inline(always)]
-    pub const fn as_ptr(&self) -> *mut T {
-        self.ptr.get()
+    const unsafe fn as_ptr(&self, base: *const Value) -> *mut T {
+        if self.len.get() == 0 {
+            return null_mut();
+        }
+        // SAFETY: caller contract: the offset lies inside the block at `base`.
+        unsafe { base.byte_add(self.offset.get() as usize) }
+            .cast::<T>()
+            .cast_mut()
     }
 
     /// Number of elements.
@@ -455,6 +471,8 @@ impl Planner {
 }
 
 /// A code object; see the module docs.
+///
+/// Fields are ordered by alignment, so the object takes 320 bytes (a size class of its own).
 #[repr(C)]
 pub struct Code {
     header: GcHeader,
@@ -469,30 +487,19 @@ pub struct Code {
     first_line: Cell<u32>,
     flags: Cell<u32>,
     docstring: Cell<u32>,
-    name: ValueCell,
-    qualname: ValueCell,
-    filename: ValueCell,
-    names: ValueCell,
-    /// For a stand-in ([`new_stand_in`]): the tuple of the 18 `types.CodeType` fields it was
-    /// built from, which its attributes report; `UNBOUND` for compiled code.
-    stand_in: ValueCell,
-    /// The block of immutable tables, the K block and the execution copy ([`build_block`]).
-    block: Cell<*mut Value>,
-    /// Its size in `Value` words.
+    /// The size of `block` in `Value` words.
     block_words: Cell<u32>,
-    /// The block of the five cache arrays, null until the code first runs ([`materialise`]).
-    sites: Cell<*mut Value>,
-    /// Its size in `Value` words.
+    /// The size of `sites` in `Value` words.
     sites_words: Cell<u32>,
+    /// Number of subscript sites.
+    item_count: Cell<u32>,
+    nconsts: Cell<u32>,
+    /// The index mask of `jit_loops` (its length minus one).
+    jit_loops_mask: Cell<u32>,
     /// `SiteState::counter` of a cold site of this code (0, or `DISABLED` under
     /// `--no-quicken`).
     cold_counter: Cell<u16>,
-    /// Number of subscript sites.
-    item_count: Cell<u32>,
     canon: Table<Ins>,
-    words: Table<Ins>,
-    kblock: Cell<*mut Value>,
-    nconsts: Cell<u32>,
     /// The name of each attribute site (immutable descriptors the cache arrays are built from).
     attr_names: Table<NameIdx>,
     /// The name of each global site.
@@ -509,22 +516,52 @@ pub struct Code {
     slot_names: Table<NameIdx>,
     cells: Table<CellDesc>,
     exceptions: Table<ExceptionEntry>,
+    /// The live tops: one byte per word when `framesize` fits a byte, else two
+    /// ([`Self::live_tops_wide`] views the same table).
     live_tops_narrow: Table<u8>,
-    live_tops_wide: Table<u16>,
+    /// The position runs when some run does not fit [`NarrowPosition`]; empty otherwise.
     positions: Table<PositionEntry>,
+    /// The position runs, eight bytes each, when every run fits; empty otherwise.
+    positions_narrow: Table<NarrowPosition>,
     loops: Table<u32>,
     hot: Table<u16>,
+    name: ValueCell,
+    qualname: ValueCell,
+    filename: ValueCell,
+    names: ValueCell,
+    /// For a stand-in ([`new_stand_in`]): the tuple of the 18 `types.CodeType` fields it was
+    /// built from, which its attributes report; `UNBOUND` for compiled code.
+    stand_in: ValueCell,
+    /// The block of immutable tables, the K block and the execution copy ([`build_block`]);
+    /// the K block starts it.
+    block: Cell<*mut Value>,
+    /// The block of the five cache arrays, null until the code first runs ([`materialise`]).
+    sites: Cell<*mut Value>,
+    /// The execution copy: as many words as `canon`, in the load block.
+    words: Cell<*mut Ins>,
     /// The JIT's fast-entry slot of the function-entry anchor (null: none).
     jit_entry: Cell<*const EntrySlot>,
     /// The JIT's fast-entry slots of loop and stitch anchors, indexed by
     /// [`Self::jit_slot_index`] (null: no table).
     jit_loops: Cell<*const Cell<*const EntrySlot>>,
-    /// The index mask of `jit_loops` (its length minus one).
-    jit_loops_mask: Cell<usize>,
-    /// The per-instruction collector sets ([`Code::collector_temporaries_at`]), computed the
-    /// first time the collector needs them; null until then, released with the code.
-    collector_sets: Cell<*mut Option<LiveSets>>,
+    /// The analyses computed the first time they are needed ([`Analyses`]); null until then,
+    /// released with the code.
+    analyses: Cell<*mut Analyses>,
 }
+
+/// Per-instruction analyses a code object keeps once computed.
+#[derive(Default)]
+struct Analyses {
+    /// The collector sets ([`Code::collector_temporaries_at`]), for the collector.
+    collector: OnceCell<Option<LiveSets>>,
+    /// The live-register sets ([`Code::live_sets`]), for the JIT's recorder.
+    live: OnceCell<Option<LiveSets>>,
+}
+
+const _: () = assert!(
+    size_of::<Code>() <= 320,
+    "a code object fits its 320-byte size class"
+);
 
 // SAFETY: `#[repr(C)]` with the header first; all-zero is valid (null tables, zero counts,
 // `0.0` values); `trace` reports every value the object and its buffers hold; fixed size.
@@ -541,7 +578,7 @@ unsafe impl HeapObject for Code {
             self.stand_in.get(),
         ]);
         tracer.values(self.consts());
-        for site in self.attr.as_slice() {
+        for site in self.sites_table(&self.attr) {
             tracer.value(site.name);
             // A plan guarded by a type version holds its value weakly: every use first checks
             // the live receiver's type version (versions are never reused), and while it
@@ -559,10 +596,10 @@ unsafe impl HeapObject for Code {
                 }
             }
         }
-        for site in self.global.as_slice() {
+        for site in self.sites_table(&self.global) {
             tracer.value(site.name);
         }
-        for site in self.call.as_slice() {
+        for site in self.sites_table(&self.call) {
             tracer.value(site.kwnames);
             // A weak plan (classes, Python functions) proves its objects live through guards
             // on the live callee before any use (`CallCache::weak`); a dead callee's entry never
@@ -575,17 +612,16 @@ unsafe impl HeapObject for Code {
 
     unsafe fn release(&self) -> usize {
         let poly: usize = self
-            .attr
-            .as_slice()
+            .sites_table(&self.attr)
             .iter()
             .filter_map(|site| NonNull::new(site.poly))
             // SAFETY: allocated by the attribute slice with one `PolyAttr`, released once here.
             .map(|poly| unsafe { release_buffer(poly, 1) })
             .sum();
-        let live = self.collector_sets.replace(null_mut());
-        if !live.is_null() {
-            // SAFETY: made by `Box::into_raw` in `collector_sets` and released once, here.
-            drop(unsafe { Box::from_raw(live) });
+        let analyses = self.analyses.replace(null_mut());
+        if !analyses.is_null() {
+            // SAFETY: made by `Box::into_raw` in `analyses` and released once, here.
+            drop(unsafe { Box::from_raw(analyses) });
         }
         // SAFETY: each block is released once, here; every table is a view into one of them.
         unsafe {
@@ -639,6 +675,9 @@ unsafe fn release_block(block: &Cell<*mut Value>, words: &Cell<u32>) -> usize {
 }
 
 impl Code {
+    /// Byte offset of the frame size (a `u32`), for machine code.
+    pub const FRAMESIZE_OFFSET: usize = core::mem::offset_of!(Self, framesize);
+
     /// The `types.CodeType` fields of a stand-in ([`new_stand_in`]), in constructor order
     /// (`co_argcount` … `co_cellvars`, 18 items), or `None` for compiled code.
     pub fn stand_in(&self) -> Option<Gc<Tuple>> {
@@ -770,16 +809,58 @@ impl Code {
         tuple::item(names, index.index())
     }
 
+    /// The elements of `table`, one of this code's tables in its load block.
+    #[inline]
+    const fn block_table<'a, T: Copy>(&'a self, table: &'a Table<T>) -> &'a [T] {
+        // SAFETY: every table passed here is placed in the load block by `build_block`.
+        unsafe { table.as_slice(self.block.get()) }
+    }
+
+    /// The first element of `table`, one of this code's tables in its load block.
+    #[inline(always)]
+    const fn block_table_ptr<T: Copy>(&self, table: &Table<T>) -> *mut T {
+        // SAFETY: as in `block_table`.
+        unsafe { table.as_ptr(self.block.get()) }
+    }
+
+    /// The elements of `table`, one of this code's cache arrays (empty until it first ran).
+    #[inline]
+    const fn sites_table<'a, T: Copy>(&'a self, table: &'a Table<T>) -> &'a [T] {
+        // SAFETY: every table passed here is placed in the cache block by `materialise`,
+        // which publishes `sites` once they are all placed; before that they are empty.
+        unsafe { table.as_slice(self.sites.get()) }
+    }
+
+    /// The first element of `table`, one of this code's cache arrays.
+    #[inline(always)]
+    const fn sites_table_ptr<T: Copy>(&self, table: &Table<T>) -> *mut T {
+        // SAFETY: as in `sites_table`.
+        unsafe { table.as_ptr(self.sites.get()) }
+    }
+
+    /// Whether the live tops take one byte per word (`framesize` fits a byte).
+    fn narrow_tops(&self) -> bool {
+        u8::try_from(self.framesize()).is_ok()
+    }
+
+    /// The live-tops table read as two bytes per word, for code whose `framesize` does not
+    /// fit a byte.
+    const fn live_tops_wide(&self) -> &Table<u16> {
+        // SAFETY: `Table` is `#[repr(C)]` with an offset, a length and a zero-sized marker,
+        // so its layout does not depend on the element type.
+        unsafe { &*(&raw const self.live_tops_narrow).cast::<Table<u16>>() }
+    }
+
     /// The canonical instruction words (never quickened).
     #[inline]
     pub const fn canon(&self) -> &[Ins] {
-        self.canon.as_slice()
+        self.block_table(&self.canon)
     }
 
     /// First word of the execution copy: where calls enter (`ENTER`).
     #[inline(always)]
     pub const fn words(&self) -> *mut Ins {
-        self.words.as_ptr()
+        self.words.get()
     }
 
     /// The word offset of `pc`, a pointer into the execution copy.
@@ -789,9 +870,9 @@ impl Code {
     #[inline]
     pub const unsafe fn pc_of(&self, pc: *const Ins) -> u32 {
         // SAFETY: the caller guarantees that `pc` belongs to this execution copy.
-        let offset = unsafe { pc.offset_from(self.words.as_ptr()) };
+        let offset = unsafe { pc.offset_from(self.words.get()) };
         debug_assert!(
-            offset >= 0 && offset as usize <= self.words.len(),
+            offset >= 0 && offset as usize <= self.canon.len(),
             "PC outside its code"
         );
         offset as u32
@@ -800,7 +881,7 @@ impl Code {
     /// The execution-copy pointer for word offset `pc`.
     #[inline]
     pub const fn at(&self, pc: u32) -> *const Ins {
-        self.words.as_ptr().wrapping_add(pc as usize)
+        self.words.get().wrapping_add(pc as usize)
     }
 
     /// The word offset of the execution-copy pointer `pc`, if it is an instruction word of
@@ -817,13 +898,13 @@ impl Code {
     /// `KBASE` for frames of this code: `K[0]`.
     #[inline(always)]
     pub const fn kbase(&self) -> *const Value {
-        self.kblock.get().wrapping_add(KBLOCK_HEADER_WORDS)
+        self.block.get().wrapping_add(KBLOCK_HEADER_WORDS)
     }
 
     /// The constants `K`, materialised.
     #[inline]
     pub const fn consts(&self) -> &[Value] {
-        let kblock = self.kblock.get();
+        let kblock = self.block.get();
         if kblock.is_null() {
             return &[];
         }
@@ -831,6 +912,16 @@ impl Code {
         unsafe {
             slice::from_raw_parts(kblock.add(KBLOCK_HEADER_WORDS), self.nconsts.get() as usize)
         }
+    }
+
+    /// Bytes of the block allocated at load (K block, instruction copies and tables).
+    pub const fn block_bytes(&self) -> usize {
+        self.block_words.get() as usize * size_of::<Value>()
+    }
+
+    /// Bytes of the cache arrays, zero until the code first runs.
+    pub const fn sites_bytes(&self) -> usize {
+        self.sites_words.get() as usize * size_of::<Value>()
     }
 
     /// The docstring's constant index, or [`NO_DOCSTRING`].
@@ -850,31 +941,31 @@ impl Code {
     /// Attribute sites.
     #[inline]
     pub const fn attr_sites(&self) -> &[AttrCache] {
-        self.attr.as_slice()
+        self.sites_table(&self.attr)
     }
 
     /// Global sites.
     #[inline]
     pub const fn global_sites(&self) -> &[GlobalCache] {
-        self.global.as_slice()
+        self.sites_table(&self.global)
     }
 
     /// Call sites.
     #[inline]
     pub const fn call_sites(&self) -> &[CallCache] {
-        self.call.as_slice()
+        self.sites_table(&self.call)
     }
 
     /// Item sites.
     #[inline]
     pub const fn item_sites(&self) -> &[ItemCache] {
-        self.item.as_slice()
+        self.sites_table(&self.item)
     }
 
     /// Iterator sites.
     #[inline]
     pub const fn iter_sites(&self) -> &[IterCache] {
-        self.iter.as_slice()
+        self.sites_table(&self.iter)
     }
 
     /// True once the code has run: its five cache arrays exist ([`materialise`]). Before,
@@ -916,17 +1007,17 @@ impl Code {
 
     /// The interned name of attribute site `site`.
     pub fn attr_name(&self, site: usize) -> Value {
-        self.name_at(self.attr_names.as_slice()[site])
+        self.name_at(self.block_table(&self.attr_names)[site])
     }
 
     /// The interned name of global site `site`.
     pub fn global_name(&self, site: usize) -> Value {
-        self.name_at(self.global_names.as_slice()[site])
+        self.name_at(self.block_table(&self.global_names)[site])
     }
 
     /// The `KwNames` tuple of call site `site` (`CALL_KW`), `None` for other calls.
     pub const fn call_kwnames(&self, site: usize) -> Value {
-        match self.call_kwnames.as_slice()[site] {
+        match self.block_table(&self.call_kwnames)[site] {
             NO_KWNAMES => Value::NONE,
             index => self.consts()[index as usize],
         }
@@ -934,7 +1025,7 @@ impl Code {
 
     /// What iterator site `site` iterates for.
     pub const fn iter_site_kind(&self, site: usize) -> IterSite {
-        self.iter_kinds.as_slice()[site]
+        self.block_table(&self.iter_kinds)[site]
     }
 
     /// The quickening state of site `index` of `kind`: the record's while the code has run,
@@ -970,8 +1061,12 @@ impl Code {
     /// The opcode in place in the execution copy at word `pc` (a quickened form, or the
     /// canonical opcode): `ENTER` for the entry of code that has not run yet, whose byte is
     /// [`LAZY_ENTRY`] until then; `None` for an X word or a `WIDE` prefix's operand word.
-    pub fn execution_op(&self, pc: u32) -> Option<Op> {
-        let word = *self.words.as_slice().get(pc as usize)?;
+    pub const fn execution_op(&self, pc: u32) -> Option<Op> {
+        if pc as usize >= self.canon.len() {
+            return None;
+        }
+        // SAFETY: the execution copy holds as many words as `canon`.
+        let word = unsafe { self.words.get().add(pc as usize).read() };
         if pc == 0 && word.op_byte() == LAZY_ENTRY {
             return Some(Op::ENTER);
         }
@@ -981,7 +1076,7 @@ impl Code {
     /// The name of every fixed slot `0 .. nlocals` (`.generator`, `.locals` for slot 0).
     #[inline]
     pub const fn slot_names(&self) -> &[NameIdx] {
-        self.slot_names.as_slice()
+        self.block_table(&self.slot_names)
     }
 
     /// The interned name of fixed slot `slot` (for `UnboundLocalError` messages).
@@ -992,13 +1087,13 @@ impl Code {
     /// Cell and free-variable descriptors: `Slot` cells first, then `Closure` cells.
     #[inline]
     pub const fn cells(&self) -> &[CellDesc] {
-        self.cells.as_slice()
+        self.block_table(&self.cells)
     }
 
     /// The exception table, sorted and disjoint.
     #[inline]
     pub const fn exceptions(&self) -> &[ExceptionEntry] {
-        self.exceptions.as_slice()
+        self.block_table(&self.exceptions)
     }
 
     /// The entry covering word offset `pc`, if any.
@@ -1019,13 +1114,11 @@ impl Code {
         let framesize = self.framesize();
         let index = pc as usize;
         let top = if u8::try_from(framesize).is_ok() {
-            self.live_tops_narrow
-                .as_slice()
+            self.block_table(&self.live_tops_narrow)
                 .get(index)
                 .map(|&top| usize::from(top))
         } else {
-            self.live_tops_wide
-                .as_slice()
+            self.block_table(self.live_tops_wide())
                 .get(index)
                 .map(|&top| usize::from(top))
         };
@@ -1037,9 +1130,9 @@ impl Code {
     /// [`Self::live_top`] for a code pointer, or `None` when `pc` is not inside this code's
     /// execution copy (a frame whose published PC belongs to another code).
     pub fn live_top_at(&self, pc: *const Ins) -> Option<usize> {
-        let start = self.words.as_ptr().addr();
+        let start = self.words.get().addr();
         let offset = pc.addr().checked_sub(start)? / size_of::<Ins>();
-        (offset < self.words.len()).then(|| self.live_top(offset as u32))
+        (offset < self.canon.len()).then(|| self.live_top(offset as u32))
     }
 
     /// The collector set's temporaries of the instruction starting at code pointer `pc` (bit
@@ -1048,9 +1141,9 @@ impl Code {
     /// code has no sets. The collector reports exactly these temporaries of a frame executing
     /// the instruction at `pc` and clears the others below the frame's live top.
     pub fn collector_temporaries_at(&self, pc: *const Ins) -> Option<&[u64]> {
-        let start = self.words.as_ptr().addr();
+        let start = self.words.get().addr();
         let offset = pc.addr().checked_sub(start)? / size_of::<Ins>();
-        if offset >= self.words.len() {
+        if offset >= self.canon.len() {
             return None;
         }
         let sets = self.collector_sets()?;
@@ -1063,9 +1156,9 @@ impl Code {
     /// already leaves out that call's result register (codegen.md §1.3.1). `None` as for
     /// [`Self::collector_temporaries_at`].
     pub fn collector_temporaries_within(&self, pc: *const Ins) -> Option<&[u64]> {
-        let start = self.words.as_ptr().addr();
+        let start = self.words.get().addr();
         let offset = pc.addr().checked_sub(start)? / size_of::<Ins>();
-        if offset >= self.words.len() {
+        if offset >= self.canon.len() {
             return None;
         }
         let sets = self.collector_sets()?;
@@ -1076,25 +1169,58 @@ impl Code {
     /// The collector sets, computed on first use (the live tops' analysis,
     /// `compiler::collector_sets`).
     fn collector_sets(&self) -> Option<&LiveSets> {
-        let mut table = self.collector_sets.get();
-        if table.is_null() {
-            let sets = compiler::collector_sets(&CodeLive(self));
-            table = Box::into_raw(Box::new(sets));
-            self.collector_sets.set(table);
-        }
-        // SAFETY: set once above from a box that lives until `release`.
-        unsafe { (*table).as_ref() }
+        self.analyses()
+            .collector
+            .get_or_init(|| compiler::collector_sets(&CodeLive(self)))
+            .as_ref()
     }
 
-    /// The position table runs.
-    #[inline]
-    pub const fn positions(&self) -> &[PositionEntry] {
-        self.positions.as_slice()
+    /// The per-instruction live-register sets (`compiler::live_sets`), computed on first use
+    /// and kept with the code; `None` when the analysis refuses the code.
+    pub fn live_sets(&self) -> Option<&LiveSets> {
+        self.analyses()
+            .live
+            .get_or_init(|| compiler::live_sets(&CodeLive(self)))
+            .as_ref()
+    }
+
+    /// The analyses kept with the code, allocated empty on first use.
+    fn analyses(&self) -> &Analyses {
+        let mut analyses = self.analyses.get();
+        if analyses.is_null() {
+            analyses = Box::into_raw(Box::default());
+            self.analyses.set(analyses);
+        }
+        // SAFETY: set once above from a box that lives until `release`.
+        unsafe { &*analyses }
+    }
+
+    /// The position table runs (decoded when stored narrow).
+    pub fn positions(&self) -> Cow<'_, [PositionEntry]> {
+        let narrow = self.block_table(&self.positions_narrow);
+        if narrow.is_empty() {
+            return Cow::Borrowed(self.block_table(&self.positions));
+        }
+        let first_line = self.first_line();
+        Cow::Owned(narrow.iter().map(|run| run.entry(first_line)).collect())
+    }
+
+    /// Bytes the position table occupies in the load block.
+    pub const fn position_bytes(&self) -> usize {
+        self.positions.len() * size_of::<PositionEntry>()
+            + self.positions_narrow.len() * size_of::<NarrowPosition>()
     }
 
     /// The source range of the instruction at word offset `pc` ([`Location::NONE`] if none).
     pub fn location(&self, pc: u32) -> Location {
-        let table = self.positions();
+        let narrow = self.block_table(&self.positions_narrow);
+        if !narrow.is_empty() {
+            let after = narrow.partition_point(|run| u32::from(run.pc) <= pc);
+            return after.checked_sub(1).map_or(Location::NONE, |index| {
+                narrow[index].entry(self.first_line()).location
+            });
+        }
+        let table = self.block_table(&self.positions);
         let after = table.partition_point(|entry| entry.pc <= pc);
         after
             .checked_sub(1)
@@ -1104,13 +1230,13 @@ impl Code {
     /// Loop-header PCs, ascending.
     #[inline]
     pub const fn loops(&self) -> &[u32] {
-        self.loops.as_slice()
+        self.block_table(&self.loops)
     }
 
     /// The hot counters' loop slots ([`Self::loop_counter`]).
     #[inline]
     pub const fn hot(&self) -> *mut u16 {
-        self.hot.as_ptr()
+        self.block_table_ptr(&self.hot)
     }
 
     /// The fast-entry slot of the anchor at `pc` (an instruction of the execution copy), as
@@ -1148,7 +1274,8 @@ impl Code {
             "slot table length"
         );
         self.jit_loops.set(table);
-        self.jit_loops_mask.set(len.saturating_sub(1));
+        self.jit_loops_mask
+            .set(u32::try_from(len.saturating_sub(1)).unwrap_or(u32::MAX));
     }
 
     /// The length of a fast-entry slot table ([`Self::set_jit_loops`]) in which every
@@ -1163,7 +1290,7 @@ impl Code {
     /// [`Self::jit_slots_len`] cells (the words are consecutive).
     #[inline(always)]
     pub fn jit_slot_index(&self, pc: *const Ins) -> usize {
-        (pc.addr() >> 2) & self.jit_loops_mask.get()
+        (pc.addr() >> 2) & self.jit_loops_mask.get() as usize
     }
 
     /// The number of loop hot-counter slots.
@@ -1183,7 +1310,7 @@ impl Code {
     pub fn loop_counter(&self, header: u32) -> *mut u16 {
         let mask = self.hot.len() - 1;
         let slot = (self.at(header).addr() >> 2) & mask;
-        self.hot.as_ptr().wrapping_add(slot)
+        self.block_table_ptr(&self.hot).wrapping_add(slot)
     }
 
     /// The function-entry hot counter, in the K block header ([`crate::hot`]).
@@ -1199,7 +1326,7 @@ impl Code {
         rt.barrier(code);
         // SAFETY: the K block holds `nconsts` slots after the header.
         unsafe {
-            code.kblock
+            code.block
                 .get()
                 .add(KBLOCK_HEADER_WORDS + index)
                 .write(value);
@@ -1208,7 +1335,7 @@ impl Code {
 
     /// The K block header.
     const fn kblock_header(&self) -> *mut KBlockHeader {
-        self.kblock.get().cast()
+        self.block.get().cast()
     }
 
     /// The baseline tier's record of this code's machine code (`kbase[-9]`), null when none.
@@ -1375,6 +1502,12 @@ pub fn init(rt: &mut Rt) {
 /// One block holds the K block, the canonical words, the execution copy and every other
 /// table ([`build_block`]); the cache arrays wait for the first execution ([`materialise`]).
 pub fn load(vm: &mut VmThread, unit: &CodeUnit) -> PyResult<Gc<Code>> {
+    load_unit(vm, unit, None)
+}
+
+/// [`load`] for `unit`, sharing the `co_filename` str of `parent` (a code object loaded from
+/// the same file) instead of making another copy, as CPython's marshal does.
+fn load_unit(vm: &mut VmThread, unit: &CodeUnit, parent: Option<Gc<Code>>) -> PyResult<Gc<Code>> {
     let ty = vm.rt.ty(BuiltinType::Code);
     let code = vm.rt.alloc::<Code>(ty, size_of::<Code>())?;
     set_scalars(code, unit);
@@ -1403,14 +1536,21 @@ pub fn load(vm: &mut VmThread, unit: &CodeUnit) -> PyResult<Gc<Code>> {
     };
     let rt = &mut vm.rt;
     build_block(rt, code, &parts, counters)?;
-    for (cell, text) in [
-        (&code.name, &unit.name),
-        (&code.qualname, &unit.qualname),
-        (&code.filename, &unit.filename),
-    ] {
-        let value = string::from_str(rt, text)?;
-        cell.set(rt, code, value);
-    }
+    // `co_name` is an identifier, interned as CPython does; a `co_qualname` equal to it is
+    // the same object.
+    let name = intern_name(rt, &unit.name)?;
+    code.name.set(rt, code, name);
+    let qualname = if unit.qualname == unit.name {
+        code.name.get()
+    } else {
+        string::from_str(rt, &unit.qualname)?
+    };
+    code.qualname.set(rt, code, qualname);
+    let filename = match parent {
+        Some(parent) => parent.filename(),
+        None => string::from_str(rt, &unit.filename)?,
+    };
+    code.filename.set(rt, code, filename);
     let names = rooted(rt, unit.names.len(), |rt, slots| {
         for (slot, name) in slots.iter_mut().zip(&unit.names) {
             *slot = intern_name(rt, name)?;
@@ -1462,6 +1602,79 @@ const _: () = assert!(
     Op::from_u8(LAZY_ENTRY).is_none(),
     "the lazy entry byte must not be an opcode"
 );
+
+/// A position-table run in eight bytes: a code object stores every run this way when all of
+/// them fit (nearly all code does), else [`PositionEntry`]s of twenty bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct NarrowPosition {
+    /// The run's first word.
+    pc: u16,
+    /// `line - first_line + 1`, or 0 for a run at line 0: without a position
+    /// ([`Location::NONE`]) when `end_lines` is 0, a module's prologue
+    /// ([`Location::MODULE_PROLOGUE`]) when it is 1.
+    line: u16,
+    /// `end_line - line`.
+    end_lines: u8,
+    /// First column.
+    col: u8,
+    /// End column.
+    end_col: u8,
+}
+
+impl NarrowPosition {
+    /// `entry` of code whose first line is `first_line` in eight bytes, if it fits.
+    fn of(entry: &PositionEntry, first_line: u32) -> Option<Self> {
+        let location = entry.location;
+        let pc = u16::try_from(entry.pc).ok()?;
+        if location.line == 0 {
+            let end_lines = if location == Location::NONE {
+                0
+            } else if location == Location::MODULE_PROLOGUE {
+                1
+            } else {
+                return None;
+            };
+            return Some(Self {
+                pc,
+                line: 0,
+                end_lines,
+                col: 0,
+                end_col: 0,
+            });
+        }
+        Some(Self {
+            pc,
+            line: u16::try_from(location.line.checked_sub(first_line)?.checked_add(1)?).ok()?,
+            end_lines: u8::try_from(location.end_line.checked_sub(location.line)?).ok()?,
+            col: u8::try_from(location.col).ok()?,
+            end_col: u8::try_from(location.end_col).ok()?,
+        })
+    }
+
+    /// The run this stands for in code whose first line is `first_line`.
+    fn entry(self, first_line: u32) -> PositionEntry {
+        let location = if self.line == 0 {
+            if self.end_lines == 0 {
+                Location::NONE
+            } else {
+                Location::MODULE_PROLOGUE
+            }
+        } else {
+            let line = first_line + u32::from(self.line) - 1;
+            Location {
+                line,
+                end_line: line + u32::from(self.end_lines),
+                col: u32::from(self.col),
+                end_col: u32::from(self.end_col),
+            }
+        };
+        PositionEntry {
+            pc: u32::from(self.pc),
+            location,
+        }
+    }
+}
 
 /// The live tops a block receives.
 enum Tops<'a> {
@@ -1596,9 +1809,21 @@ fn build_block(
     );
     let mut plan = Planner::new();
     let kblock = plan.reserve::<Value>(KBLOCK_HEADER_WORDS + parts.nconsts);
+    debug_assert_eq!(kblock, 0, "the K block starts the block (`Code::kbase`)");
     let canon = plan.reserve::<Ins>(parts.canon.len());
     let words = plan.reserve::<Ins>(parts.canon.len());
-    let positions = plan.reserve::<PositionEntry>(parts.positions.len());
+    // Positions go narrow when every run fits (relative to the first line `load` and
+    // `replace` set before building the block).
+    let first_line = code.first_line();
+    let narrow_positions = parts
+        .positions
+        .iter()
+        .all(|entry| NarrowPosition::of(entry, first_line).is_some());
+    let positions = if narrow_positions {
+        plan.reserve::<NarrowPosition>(parts.positions.len())
+    } else {
+        plan.reserve::<PositionEntry>(parts.positions.len())
+    };
     let exceptions = plan.reserve::<ExceptionEntry>(parts.exceptions.len());
     let cells = plan.reserve::<CellDesc>(parts.cells.len());
     let slot_names = plan.reserve::<NameIdx>(parts.slot_names.len());
@@ -1613,9 +1838,13 @@ fn build_block(
     };
     let iter_kinds = plan.reserve::<IterSite>(parts.iter_kinds.len());
     let total = plan.words();
+    // Table offsets are `u32` bytes: the whole block's size must fit.
     let Ok(total_words) = u32::try_from(total) else {
         return Err(rt.raise(Exc::SystemError, "code object table too large"));
     };
+    if u32::try_from(total * size_of::<Value>()).is_err() {
+        return Err(rt.raise(Exc::SystemError, "code object table too large"));
+    }
     let block = rt.buffer_alloc::<Value>(total)?.as_ptr();
     let base = block.cast::<u8>();
     // SAFETY: the planner gave every table an aligned, disjoint range inside the fresh
@@ -1642,19 +1871,32 @@ fn build_block(
         let len = parts.canon.len();
         code.canon
             .place(base, canon, len, parts.canon.iter().copied());
-        code.words
-            .place(base, words, len, parts.canon.iter().copied());
+        let execution = base.add(words).cast::<Ins>();
+        core::ptr::copy_nonoverlapping(parts.canon.as_ptr(), execution, len);
+        code.words.set(execution);
         if let Some(entry) = parts.canon.first() {
             let lazy = Ins::from_bits((entry.bits() & !0xff) | u32::from(LAZY_ENTRY));
-            code.words.as_ptr().write(lazy);
+            code.words.get().write(lazy);
         }
         let positions_len = parts.positions.len();
-        code.positions.place(
-            base,
-            positions,
-            positions_len,
-            parts.positions.iter().copied(),
-        );
+        if narrow_positions {
+            code.positions_narrow.place(
+                base,
+                positions,
+                positions_len,
+                parts
+                    .positions
+                    .iter()
+                    .filter_map(|entry| NarrowPosition::of(entry, first_line)),
+            );
+        } else {
+            code.positions.place(
+                base,
+                positions,
+                positions_len,
+                parts.positions.iter().copied(),
+            );
+        }
         let exceptions_len = parts.exceptions.len();
         code.exceptions.place(
             base,
@@ -1702,14 +1944,13 @@ fn build_block(
                 );
             }
             Tops::Wide(values) => {
-                code.live_tops_wide
+                code.live_tops_wide()
                     .place(base, tops, tops_len, values.iter().copied());
             }
         }
         let iter_len = parts.iter_kinds.len();
         code.iter_kinds
             .place(base, iter_kinds, iter_len, parts.iter_kinds.iter().copied());
-        code.kblock.set(kblock);
     }
     code.item_count.set(parts.item_count);
     code.nconsts.set(parts.nconsts as u32);
@@ -1753,9 +1994,12 @@ pub fn materialise(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
     let call = plan.reserve::<CallCache>(call_len);
     let item = plan.reserve::<ItemCache>(item_len);
     let iter = plan.reserve::<IterCache>(iter_len);
-    // Every length fits `u32`: the descriptors' tables did.
+    // Every length fits `u32`: the descriptors' tables did. Table offsets are `u32` bytes.
     let total = plan.words();
     let rt = &mut vm.rt;
+    if u32::try_from(total * size_of::<Value>()).is_err() {
+        return Err(rt.raise(Exc::SystemError, "code object table too large"));
+    }
     let block = rt.buffer_alloc::<Value>(total)?.as_ptr();
     let base = block.cast::<u8>();
     // SAFETY: the planner gave every array an aligned, disjoint range inside the fresh block
@@ -1804,12 +2048,12 @@ pub fn materialise(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
     // SAFETY: the K block was published by `build_block`; handlers read these pointers only
     // in code that has run, which it has not until the entry is restored below.
     unsafe {
-        (*header).attr = code.attr.as_ptr();
-        (*header).global = code.global.as_ptr();
-        (*header).call = code.call.as_ptr();
-        (*header).item = code.item.as_ptr();
-        (*header).iter = code.iter.as_ptr();
-        code.words.as_ptr().write(code.canon()[0]);
+        (*header).attr = code.sites_table_ptr(&code.attr);
+        (*header).global = code.sites_table_ptr(&code.global);
+        (*header).call = code.sites_table_ptr(&code.call);
+        (*header).item = code.sites_table_ptr(&code.item);
+        (*header).iter = code.sites_table_ptr(&code.iter);
+        code.words.get().write(code.canon()[0]);
     }
     Ok(())
 }
@@ -1865,7 +2109,9 @@ fn constant_value(
             slice_object::new(rt, start, stop, step)
         }
         Constant::Code(child) => {
-            let child = load(vm, &unit.children[*child as usize])?;
+            let child_unit = &unit.children[*child as usize];
+            let parent = (child_unit.filename == unit.filename).then_some(code);
+            let child = load_unit(vm, child_unit, parent)?;
             Ok(child.value(&vm.rt))
         }
         Constant::Function(spec) => function_spec_value(rt, *spec),
@@ -2082,6 +2328,7 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
         .set(SiteState::cold(vm.config().quicken).counter);
     let counters = Counters::of(vm);
     // CPython's line table is relative to `co_firstlineno`: replacing it moves every line.
+    let original_positions = code.positions();
     let shifted: Option<Vec<PositionEntry>> = changes.first_line.and_then(|first| {
         let delta = i64::from(first) - i64::from(code.first_line());
         (delta != 0).then(|| {
@@ -2092,7 +2339,7 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
                     u32::try_from((i64::from(line) + delta).max(1)).unwrap_or(u32::MAX)
                 }
             };
-            code.positions()
+            original_positions
                 .iter()
                 .map(|entry| PositionEntry {
                     pc: entry.pc,
@@ -2115,17 +2362,17 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
         cells: changes.cells.as_deref().unwrap_or_else(|| code.cells()),
         exceptions: code.exceptions(),
         // `build_block` fills exactly one of the two live-top tables.
-        tops: if code.live_tops_wide.is_empty() {
-            Tops::Narrow(code.live_tops_narrow.as_slice())
+        tops: if code.narrow_tops() {
+            Tops::Narrow(code.block_table(&code.live_tops_narrow))
         } else {
-            Tops::Wide(code.live_tops_wide.as_slice())
+            Tops::Wide(code.block_table(code.live_tops_wide()))
         },
-        positions: shifted.as_deref().unwrap_or_else(|| code.positions()),
+        positions: shifted.as_deref().unwrap_or(&original_positions),
         loops: code.loops(),
-        attr_names: code.attr_names.as_slice(),
-        global_names: code.global_names.as_slice(),
-        call_kwnames: CallNames::Copy(code.call_kwnames.as_slice()),
-        iter_kinds: code.iter_kinds.as_slice(),
+        attr_names: code.block_table(&code.attr_names),
+        global_names: code.block_table(&code.global_names),
+        call_kwnames: CallNames::Copy(code.block_table(&code.call_kwnames)),
+        iter_kinds: code.block_table(&code.iter_kinds),
         item_count: code.item_count.get(),
     };
     let rt = &mut vm.rt;
@@ -2233,8 +2480,9 @@ const VECTORCALL_SENTINEL: &str = "__x2_vectorcall__";
 const VECTORCALL_SOURCE: &str =
     "def _(*args, **kwargs):\n    callee = '__x2_vectorcall__'\n    return callee(args, kwargs)\n";
 
-/// The code a function runs once `PyFunction_SetVectorcall` gave it a C entry (ADR 0059):
-/// `def _(*args, **kwargs): return callee(args, kwargs)`, named, placed and numbered like
+/// The code a function runs once `PyFunction_SetVectorcall` gave it a C entry (ADR 0059).
+///
+/// It is `def _(*args, **kwargs): return callee(args, kwargs)`, named, placed and numbered like
 /// `shown` (every position is its first line), so frames made for it read like the function.
 ///
 /// # Errors
@@ -2251,9 +2499,10 @@ pub fn new_vectorcall_trampoline(
         &compiler::Options::default(),
     )?;
     let Some(mut unit) = module.children.pop() else {
-        return Err(vm
-            .rt
-            .raise(Exc::SystemError, "the vectorcall trampoline has no function"));
+        return Err(vm.rt.raise(
+            Exc::SystemError,
+            "the vectorcall trampoline has no function",
+        ));
     };
     let line = shown.first_line();
     for entry in &mut unit.positions {

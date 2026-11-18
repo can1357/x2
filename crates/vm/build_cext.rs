@@ -2,10 +2,10 @@
 //!
 //! Each module is compiled with the system C compiler against `capi/include`, linked as
 //! `<name><EXT_SUFFIX>` into `$OUT_DIR/lib-dynload` and copied to `<profile dir>/lib-dynload`,
-//! where `vm::program::dynload_directory` finds it. No path of the build tree reaches the `vm`
-//! crate (`vm::program::BuildTree`). A module whose external library is absent for the target is
-//! skipped with a warning, so importing it raises `ModuleNotFoundError` as on a CPython built
-//! without it.
+//! where `vm::program::dynload_directory` finds it (else in `$OUT_DIR`, `BuildTree::dynload`).
+//! No path of the build tree reaches the `vm` crate (`vm::program::BuildTree`). A module whose
+//! external library is absent for the target is skipped with a warning, so importing it raises
+//! `ModuleNotFoundError` as on a CPython built without it.
 
 use std::env;
 use std::fs;
@@ -30,6 +30,9 @@ enum Dep {
     Mpdec,
     /// The expat CPython bundles under `expat/` (2.9.0, the oracle's version).
     Expat,
+    /// Tcl/Tk 8.5.12 or later (`tcl.h`, `tk.h` and their libraries), found as CPython's
+    /// `configure` finds them.
+    TclTk,
 }
 
 /// One extension module: its import name, its translation units under `capi/modules/` and
@@ -87,6 +90,21 @@ const MODULES: &[CModule] = &[
         sources: &["_xxtestfuzz/_xxtestfuzz.c", "_xxtestfuzz/fuzzer.c"],
         deps: &[],
     },
+    CModule {
+        name: "_tkinter",
+        sources: &["_tkinter.c", "tkappinit.c"],
+        deps: &[Dep::TclTk],
+    },
+    CModule {
+        name: "_testmultiphase",
+        sources: &["_testmultiphase.c"],
+        deps: &[],
+    },
+    CModule {
+        name: "_testsinglephase",
+        sources: &["_testsinglephase.c"],
+        deps: &[],
+    },
 ];
 
 /// How the target is compiled and linked.
@@ -115,11 +133,21 @@ pub fn build(root: &Path) {
     let include = root.join("capi/include");
     println!("cargo:rerun-if-changed={}/capi/modules", crate::ROOT);
     println!("cargo:rerun-if-changed={}/capi/include", crate::ROOT);
-    for var in ["CC", "X2_OPENSSL_DIR", "OPENSSL_DIR"] {
+    for var in [
+        "CC",
+        "X2_OPENSSL_DIR",
+        "OPENSSL_DIR",
+        "TCLTK_CFLAGS",
+        "TCLTK_LIBS",
+        "PKG_CONFIG",
+        "PKG_CONFIG_PATH",
+    ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
     let Some(toolchain) = toolchain() else {
-        println!("cargo:warning=C stdlib modules not built: the host cannot compile for this target");
+        println!(
+            "cargo:warning=C stdlib modules not built: the host cannot compile for this target"
+        );
         return;
     };
     let work = out.join("cext");
@@ -130,6 +158,7 @@ pub fn build(root: &Path) {
     let mut panel: Option<Option<Flags>> = None;
     let mut mpdec: Option<Option<Flags>> = None;
     let mut expat: Option<Option<Flags>> = None;
+    let mut tcltk: Option<Option<Flags>> = None;
     let mut jobs = Vec::new();
     for module in MODULES {
         let stale = dynload.join(format!("{}{}", module.name, toolchain.suffix));
@@ -151,6 +180,9 @@ pub fn build(root: &Path) {
                     .clone(),
                 Dep::Expat => expat
                     .get_or_insert_with(|| bundled_expat(&toolchain, &work, &modules_dir, &include))
+                    .clone(),
+                Dep::TclTk => tcltk
+                    .get_or_insert_with(|| find_tcltk(&toolchain, &work))
                     .clone(),
                 Dep::Panel => {
                     let base = curses
@@ -180,6 +212,7 @@ pub fn build(root: &Path) {
                 Dep::Panel => "the curses panel library (panelw or panel) not found",
                 Dep::Mpdec => "no system libmpdec 2.5+ and the bundled libmpdec did not build",
                 Dep::Expat => "the bundled expat did not build",
+                Dep::TclTk => "Tcl/Tk 8.5.12+ not found (pkg-config, TCLTK_CFLAGS/TCLTK_LIBS)",
             };
             println!("cargo:warning={} not built: {what}", module.name);
             continue;
@@ -227,7 +260,9 @@ fn publish_beside_binaries(out: &Path, dynload: &Path) {
     };
     for entry in entries.flatten() {
         let source = entry.path();
-        if source.extension().is_some_and(|extension| extension == "so")
+        if source
+            .extension()
+            .is_some_and(|extension| extension == "so")
             && let Some(name) = source.file_name()
         {
             // Through a temporary name and a rename: a running x2 may have the old file mapped.
@@ -251,9 +286,16 @@ fn toolchain() -> Option<Toolchain> {
             cc,
             target: vec![
                 "-arch".to_owned(),
-                if target_arch == "aarch64" { "arm64" } else { "x86_64" }.to_owned(),
+                if target_arch == "aarch64" {
+                    "arm64"
+                } else {
+                    "x86_64"
+                }
+                .to_owned(),
             ],
-            link: ["-bundle", "-undefined", "dynamic_lookup"].map(str::to_owned).to_vec(),
+            link: ["-bundle", "-undefined", "dynamic_lookup"]
+                .map(str::to_owned)
+                .to_vec(),
             suffix: ".x2-315-darwin.so",
         }),
         ("linux", arch) if env::var("HOST") == env::var("TARGET") => Some(Toolchain {
@@ -298,16 +340,17 @@ fn find_openssl(toolchain: &Toolchain, work: &Path) -> Option<Flags> {
          int main(void) { return OPENSSL_init_ssl(0, NULL) ? 0 : 1; }\n",
     )
     .expect("write the OpenSSL probe");
-    let mut prefixes: Vec<Option<PathBuf>> = ["X2_OPENSSL_DIR", "OPENSSL_DIR"]
+    let homebrew: &[&str] = if cfg!(target_os = "macos") {
+        &["/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3"]
+    } else {
+        &[]
+    };
+    let mut prefixes = ["X2_OPENSSL_DIR", "OPENSSL_DIR"]
         .iter()
         .filter_map(|var| env::var_os(var).map(|dir| Some(PathBuf::from(dir))))
-        .collect();
-    if cfg!(target_os = "macos") {
-        prefixes.push(Some(PathBuf::from("/opt/homebrew/opt/openssl@3")));
-        prefixes.push(Some(PathBuf::from("/usr/local/opt/openssl@3")));
-    }
-    prefixes.push(None);
-    prefixes.into_iter().find_map(|prefix| {
+        .chain(homebrew.iter().map(|dir| Some(PathBuf::from(dir))))
+        .chain([None]);
+    prefixes.find_map(|prefix| {
         let flags = match &prefix {
             Some(dir) if dir.join("include/openssl/ssl.h").is_file() => Flags {
                 cflags: vec![format!("-I{}", dir.join("include").display())],
@@ -386,7 +429,15 @@ fn find_mpdec(
         ldflags: vec!["-lmpdec".to_owned()],
     });
     if let Some(found) = candidates.into_iter().find(|flags| {
-        probe(toolchain, work, "mpdec", flags, true, PROLOGUE, "(void)mpd_version()")
+        probe(
+            toolchain,
+            work,
+            "mpdec",
+            flags,
+            true,
+            PROLOGUE,
+            "(void)mpd_version()",
+        )
     }) {
         return Some(found);
     }
@@ -504,7 +555,10 @@ fn probe(
         return false;
     }
     let mut command = Command::new(&toolchain.cc);
-    command.args(&toolchain.target).args(&flags.cflags).arg(&source);
+    command
+        .args(&toolchain.target)
+        .args(&flags.cflags)
+        .arg(&source);
     if link {
         command
             .arg("-o")
@@ -543,12 +597,18 @@ fn find_readline(toolchain: &Toolchain, work: &Path) -> Option<Flags> {
             cflags: define.map(str::to_owned).into_iter().collect(),
             ldflags: vec![library.to_owned()],
         };
-        probe(toolchain, work, "readline", &flags, true, includes, "(void)readline(\"\")")
-            .then_some((includes, flags))
+        probe(
+            toolchain,
+            work,
+            "readline",
+            &flags,
+            true,
+            includes,
+            "(void)readline(\"\")",
+        )
+        .then_some((includes, flags))
     })?;
-    let declared = |symbol: &str| {
-        format!("#ifndef {symbol}\n(void) {symbol};\n#endif")
-    };
+    let declared = |symbol: &str| format!("#ifndef {symbol}\n(void) {symbol};\n#endif");
     let checks: [(&str, bool, String, &str); 10] = [
         (
             "HAVE_RL_COMPLETION_APPEND_CHARACTER",
@@ -562,22 +622,42 @@ fn find_readline(toolchain: &Toolchain, work: &Path) -> Option<Flags> {
             declared("rl_completion_suppress_append"),
             "",
         ),
-        ("HAVE_RL_PRE_INPUT_HOOK", true, "void *x = rl_pre_input_hook; (void)x".to_owned(), ""),
+        (
+            "HAVE_RL_PRE_INPUT_HOOK",
+            true,
+            "void *x = rl_pre_input_hook; (void)x".to_owned(),
+            "",
+        ),
         (
             "HAVE_RL_COMPLETION_DISPLAY_MATCHES_HOOK",
             true,
             "void *x = rl_completion_display_matches_hook; (void)x".to_owned(),
             "",
         ),
-        ("HAVE_RL_RESIZE_TERMINAL", true, "void *x = rl_resize_terminal; (void)x".to_owned(), ""),
+        (
+            "HAVE_RL_RESIZE_TERMINAL",
+            true,
+            "void *x = rl_resize_terminal; (void)x".to_owned(),
+            "",
+        ),
         (
             "HAVE_RL_COMPLETION_MATCHES",
             true,
             "void *x = rl_completion_matches; (void)x".to_owned(),
             "",
         ),
-        ("HAVE_RL_CATCH_SIGNAL", false, declared("rl_catch_signals"), ""),
-        ("HAVE_RL_APPEND_HISTORY", true, "void *x = append_history; (void)x".to_owned(), ""),
+        (
+            "HAVE_RL_CATCH_SIGNAL",
+            false,
+            declared("rl_catch_signals"),
+            "",
+        ),
+        (
+            "HAVE_RL_APPEND_HISTORY",
+            true,
+            "void *x = append_history; (void)x".to_owned(),
+            "",
+        ),
         (
             "HAVE_RL_COMPDISP_FUNC_T",
             false,
@@ -664,24 +744,26 @@ fn find_curses(toolchain: &Toolchain, work: &Path) -> Option<Flags> {
             flags.cflags.push(format!("-D{}=1", have_macro(header)));
         }
     }
-    let library = ["", "-lncursesw", "-lncurses"].into_iter().find(|library| {
-        let candidate = Flags {
-            cflags: Vec::new(),
-            ldflags: (!library.is_empty())
-                .then(|| (*library).to_owned())
-                .into_iter()
-                .collect(),
-        };
-        probe(
-            toolchain,
-            work,
-            "initscr",
-            &candidate,
-            true,
-            "char initscr(void);",
-            "return initscr()",
-        )
-    })?;
+    let library = ["", "-lncursesw", "-lncurses"]
+        .into_iter()
+        .find(|library| {
+            let candidate = Flags {
+                cflags: Vec::new(),
+                ldflags: (!library.is_empty())
+                    .then(|| (*library).to_owned())
+                    .into_iter()
+                    .collect(),
+            };
+            probe(
+                toolchain,
+                work,
+                "initscr",
+                &candidate,
+                true,
+                "char initscr(void);",
+                "return initscr()",
+            )
+        })?;
     if !library.is_empty() {
         flags.ldflags.push(library.to_owned());
     }
@@ -692,7 +774,8 @@ fn find_curses(toolchain: &Toolchain, work: &Path) -> Option<Flags> {
         (
             "HAVE_NCURSESW".to_owned(),
             true,
-            "cchar_t wcval;\nsetcchar(&wcval, L\"x\", A_NORMAL, 0, NULL);\nadd_wch(&wcval)".to_owned(),
+            "cchar_t wcval;\nsetcchar(&wcval, L\"x\", A_NORMAL, 0, NULL);\nadd_wch(&wcval)"
+                .to_owned(),
             String::new(),
         ),
         (
@@ -786,6 +869,88 @@ fn find_panel(toolchain: &Toolchain, work: &Path, curses: &Flags) -> Option<Flag
                 .collect(),
         })
     })
+}
+
+/// The `pkg-config` queries CPython's `configure` tries for Tcl/Tk, in its order.
+const TCLTK_QUERIES: [&str; 5] = [
+    "tcl >= 8.5.12 tk >= 8.5.12",
+    "tcl8.6 tk8.6",
+    "tcl86 tk86",
+    "tcl8.5 >= 8.5.12 tk8.5 >= 8.5.12",
+    "tcl85 >= 8.5.12 tk85 >= 8.5.12",
+];
+
+/// The version check and link test of CPython's `configure` for Tcl/Tk.
+const TCLTK_PROLOGUE: &str = "#include <tcl.h>
+#include <tk.h>
+#if defined(TK_HEX_VERSION)
+#  if TK_HEX_VERSION < 0x0805020c
+#    error \"Tk older than 8.5.12 not supported\"
+#  endif
+#endif
+#if (TCL_MAJOR_VERSION < 8) || \\
+    ((TCL_MAJOR_VERSION == 8) && (TCL_MINOR_VERSION < 5)) || \\
+    ((TCL_MAJOR_VERSION == 8) && (TCL_MINOR_VERSION == 5) && (TCL_RELEASE_SERIAL < 12))
+#  error \"Tcl older than 8.5.12 not supported\"
+#endif
+#if (TK_MAJOR_VERSION < 8) || \\
+    ((TK_MAJOR_VERSION == 8) && (TK_MINOR_VERSION < 5)) || \\
+    ((TK_MAJOR_VERSION == 8) && (TK_MINOR_VERSION == 5) && (TK_RELEASE_SERIAL < 12))
+#  error \"Tk older than 8.5.12 not supported\"
+#endif
+";
+
+/// Locates Tcl/Tk as CPython's `configure` does.
+///
+/// The flags are `TCLTK_CFLAGS` and `TCLTK_LIBS` when either is set, else those of the first of
+/// configure's `pkg-config` queries that answers (`$PKG_CONFIG`, else `pkg-config`). The
+/// candidate counts when a program with configure's version checks
+/// calling `Tcl_Init` and `Tk_Init` compiles and links for the target; configure's
+/// `-Wno-strict-prototypes -DWITH_APPINIT=1` are added.
+fn find_tcltk(toolchain: &Toolchain, work: &Path) -> Option<Flags> {
+    let cflags = env::var("TCLTK_CFLAGS");
+    let libs = env::var("TCLTK_LIBS");
+    let mut flags = if cflags.is_ok() || libs.is_ok() {
+        Flags {
+            cflags: words(&cflags.unwrap_or_default()),
+            ldflags: words(&libs.unwrap_or_default()),
+        }
+    } else {
+        let pkg_config = env::var("PKG_CONFIG").unwrap_or_else(|_| "pkg-config".to_owned());
+        let query = |option: &str, modules: &str| {
+            Command::new(&pkg_config)
+                .args([option, modules])
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .map(|output| words(&String::from_utf8_lossy(&output.stdout)))
+        };
+        TCLTK_QUERIES.into_iter().find_map(|modules| {
+            Some(Flags {
+                cflags: query("--cflags", modules)?,
+                ldflags: query("--libs", modules)?,
+            })
+        })?
+    };
+    if !probe(
+        toolchain,
+        work,
+        "tcltk",
+        &flags,
+        true,
+        TCLTK_PROLOGUE,
+        "Tcl_Init(NULL);\nTk_Init(NULL)",
+    ) {
+        return None;
+    }
+    let appinit = ["-Wno-strict-prototypes", "-DWITH_APPINIT=1"];
+    flags.cflags.extend(appinit.map(str::to_owned));
+    Some(flags)
+}
+
+/// The whitespace-separated words of a flags string (`pkg-config` output, `TCLTK_CFLAGS`).
+fn words(text: &str) -> Vec<String> {
+    text.split_whitespace().map(str::to_owned).collect()
 }
 
 /// Compiles `module`'s sources and links them into `target`. A failure is reported as cargo

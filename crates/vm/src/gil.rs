@@ -281,9 +281,7 @@ fn platform_wait(word: &AtomicU32, expected: u32, timeout: Option<Duration>) -> 
         tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
         tv_nsec: libc::c_long::from(timeout.subsec_nanos() as i32),
     });
-    let spec_ptr = spec
-        .as_ref()
-        .map_or(core::ptr::null(), |spec| core::ptr::from_ref(spec));
+    let spec_ptr = spec.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
     // SAFETY: the word is a live, aligned 32-bit atomic and `spec_ptr` is null or points at a
     // timespec that outlives the call.
     let result = unsafe {
@@ -388,7 +386,7 @@ impl Gil {
 
     /// A lock nobody holds, for joining interpreters' GILs to ([`Self::join`]); it never
     /// finalizes and its poll word is the holder's, set at each take through a join.
-    pub fn unlocked() -> Self {
+    pub const fn unlocked() -> Self {
         Self {
             state: Mutex::new(GilState {
                 locked: false,
@@ -411,7 +409,7 @@ impl Gil {
     /// `lock` first. Replaces an earlier join.
     ///
     /// The caller holds this GIL and has taken `lock` itself (with the same thread state).
-    pub fn join(&self, lock: Arc<Gil>, token: usize, on_take: unsafe fn(usize)) {
+    pub fn join(&self, lock: Arc<Self>, token: usize, on_take: unsafe fn(usize)) {
         lock.eval_breaker
             .store(self.eval_breaker.load(Ordering::Acquire), Ordering::Release);
         let joined = Box::into_raw(Box::new(Joined {
@@ -438,7 +436,7 @@ impl Gil {
     /// is one of those only after the join.
     pub fn join_from(
         &self,
-        lock: Arc<Gil>,
+        lock: Arc<Self>,
         token: usize,
         on_take: unsafe fn(usize),
         state: *const ThreadState,
@@ -457,7 +455,7 @@ impl Gil {
     /// releases itself; `None` when this GIL was not joined.
     ///
     /// The caller holds this GIL.
-    pub fn leave(&self) -> Option<Arc<Gil>> {
+    pub fn leave(&self) -> Option<Arc<Self>> {
         let joined = self.joined.swap(null_mut(), Ordering::AcqRel);
         if joined.is_null() {
             return None;
@@ -510,6 +508,58 @@ impl Gil {
     /// Whether some thread waits to take the GIL.
     pub fn has_waiters(&self) -> bool {
         self.lock().waiting > 0
+    }
+
+    /// Takes the GIL for a reader that runs no Python and installs no thread state (the
+    /// remote-debugging inspector, ADR 0122), runs `inspect` while holding it and releases it.
+    /// A holder is asked at once to drop the GIL at its next safe point. `inspect` receives
+    /// the address of the thread state that held the GIL when the call began, 0 when nobody
+    /// did. `None`, without running `inspect`, once the interpreter finalizes. The joined lock
+    /// (ADR 0113) is not taken: the inspector touches no C API state.
+    pub fn inspect<R>(&self, inspect: impl FnOnce(usize) -> R) -> Option<R> {
+        // Any address no thread state has while this frame lives.
+        let token = 0_u8;
+        let me = core::ptr::from_ref(&token).addr();
+        let mut guard = self.lock();
+        if guard.finalizing {
+            return None;
+        }
+        let holder = if guard.locked { guard.holder } else { 0 };
+        if guard.locked {
+            guard.waiting += 1;
+            loop {
+                self.request_drop();
+                let interval = Duration::from_micros(self.interval_us());
+                guard = self
+                    .released
+                    .wait_timeout(guard, interval)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+                if guard.finalizing {
+                    guard.waiting -= 1;
+                    // A forced release may be waiting for this thread to take over.
+                    self.switched.notify_all();
+                    return None;
+                }
+                if !guard.locked {
+                    break;
+                }
+            }
+            guard.waiting -= 1;
+        }
+        guard.locked = true;
+        guard.holder = me;
+        guard.switches += 1;
+        self.switched.notify_all();
+        drop(guard);
+        let result = inspect(holder);
+        let mut guard = self.lock();
+        guard.locked = false;
+        if guard.waiting > 0 {
+            self.released.notify_one();
+        }
+        drop(guard);
+        Some(result)
     }
 
     /// Takes the GIL for `state`, waiting while another thread holds it; after each switch

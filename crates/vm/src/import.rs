@@ -26,13 +26,14 @@ use std::path::{Path, PathBuf};
 
 mod lazy;
 mod locks;
+mod owned;
 
 pub use lazy::{
     LAZY_IMPORT_TYPE, init_lazy_imports, is_lazy, lazy_import_builtin, lazy_imports_all,
     lazy_imports_filter, reify, set_lazy_attributes, set_lazy_imports_all, set_lazy_imports_filter,
 };
+pub(crate) use lazy::{import_eager, is_resolving, load_lazy_submodule};
 pub use locks::ModuleLocks;
-pub(crate) use lazy::{is_resolving, load_lazy_submodule};
 
 /// `IMPORT_NAME` with its C operand: `level << 2 | mode` (PEP 810 mode: 0 plain, 1 `lazy`,
 /// 2 never lazy).
@@ -108,9 +109,11 @@ pub fn import_builtin(
             format_args!("__import__() takes at most 5 arguments ({npos} given)"),
         ));
     }
+    // An omitted `globals` stays `UNBOUND`: CPython passes NULL, which `resolve_name` reports
+    // as a missing `__name__` where an explicit `None` is a `TypeError`.
     let mut values = [
         Value::UNBOUND,
-        Value::NONE,
+        Value::UNBOUND,
         Value::NONE,
         Value::NONE,
         Value::int(0).expect("zero"),
@@ -150,6 +153,28 @@ pub fn import_builtin(
     // SAFETY: native builtins receive the runtime of the running interpreter.
     let vm = unsafe { VmThread::from_rt(rt) };
     import_name(vm, values[0], values[1], values[2], values[3], values[4])
+}
+
+/// CPython's `PyImport_Import`, behind `Rt::import_module` and pickle's global lookups:
+/// imports `name` (absolute, possibly dotted) through the innermost frame's
+/// `__builtins__.__import__` (the interpreter's builtins when no Python code runs) with that
+/// frame's globals, an empty fromlist and level 0, then returns `sys.modules[name]`.
+///
+/// A replaced `builtins.__import__` sees the import; the unreplaced native importer is called
+/// directly. `KeyError: name` when the import left no `sys.modules` entry.
+pub fn import_module(vm: &mut VmThread, name: Value) -> PyResult<Value> {
+    let (globals, builtins) = match vm.python_frames().next() {
+        Some(frame) => (frame.function.globals(), frame.function.builtins()),
+        None => (dict::new(&mut vm.rt)?, vm.builtins()),
+    };
+    let fromlist = list::from_slice(&mut vm.rt, &[])?;
+    let level = Value::int(0).expect("0 is an immediate int");
+    import_eager(vm, builtins, globals, globals, name, fromlist, level)?;
+    let found = match Gc::<dict::Dict>::downcast(vm.modules()) {
+        Some(modules) => dict::lookup(&mut vm.rt, modules, name)?,
+        None => None,
+    };
+    found.ok_or_else(|| vm.rt.raise(Exc::KeyError, name))
 }
 
 /// Recognizes the original native __import__ by its entry point, never by its name.
@@ -208,11 +233,15 @@ pub fn import_name(
         return Ok(result);
     }
     if level == 0 {
-        return if absolute.contains('.') {
-            find_and_load(vm, absolute.split('.').next().expect("nonempty name"))
-        } else {
-            Ok(result)
+        let Some((head, _)) = absolute.split_once('.') else {
+            return Ok(result);
         };
+        // CPython imports the head through `PyImport_ImportModuleLevelObject`, whose empty-name
+        // check makes `__import__('.os')` a `ValueError` after `.os` itself loaded.
+        if head.is_empty() {
+            return Err(vm.rt.raise(Exc::ValueError, "Empty module name"));
+        }
+        return find_and_load(vm, head);
     }
     if name.is_empty() || !name.contains('.') {
         return Ok(result);
@@ -259,6 +288,9 @@ fn absolute_name(vm: &mut VmThread, name: Value, globals: Value, level: i32) -> 
 }
 
 fn resolve_package(vm: &mut VmThread, globals: Value) -> PyResult<String> {
+    if globals == Value::UNBOUND {
+        return Err(vm.rt.raise(Exc::KeyError, "'__name__' not in globals"));
+    }
     let Some(globals) = dict::storage(globals) else {
         return Err(vm
             .rt
@@ -487,7 +519,11 @@ fn load_module_named(
         }
         return wait_initialized(vm, name, name_value, value, lazy_submodule);
     }
-    let (parent, path, leaf) = if let Some((parent_name, leaf)) = name.rsplit_once('.') {
+    // `_find_and_load_unlocked` imports a parent only when the text before the last dot is
+    // nonempty: `.os` is searched like a top-level module.
+    let (parent, path, leaf) = if let Some((parent_name, leaf)) = name.rsplit_once('.')
+        && !parent_name.is_empty()
+    {
         let parent = find_and_load(vm, parent_name)?;
         let active = module_table(vm)?;
         if let Some(value) = module_lookup(vm, active, name_value)?.filter(|value| !value.is_none())
@@ -495,17 +531,38 @@ fn load_module_named(
             return Ok(Some(value));
         }
         let key = vm.rt.name(Name::Path);
-        let Some(path) = attribute::getattr_opt(&mut vm.rt, parent, key)? else {
+        let path = if lazy_submodule {
+            attribute::getattr_opt(&mut vm.rt, parent, key)?
+        } else {
+            match attribute::getattr(&mut vm.rt, parent, key) {
+                Ok(path) => Some(path),
+                Err(_) if vm.rt.pending_matches(Exc::AttributeError) => None,
+                Err(raised) => return Err(raised),
+            }
+        };
+        let Some(path) = path else {
             if lazy_submodule {
                 return Ok(None);
             }
-            return Err(import_error(
+            // CPython raises this `from None` while handling the `AttributeError` for
+            // `__path__`, which stays its (suppressed) `__context__`.
+            let missing = vm.rt.take_exception();
+            let _ = import_error(
                 vm,
                 Exc::ModuleNotFoundError,
                 format!("No module named '{name}'; '{parent_name}' is not a package"),
                 name,
                 None,
-            ));
+            );
+            let error = vm.rt.take_exception();
+            for (field, value) in [(Name::Context, missing), (Name::SuppressContext, Value::TRUE)] {
+                if let Some(Err(raised)) =
+                    objects::exceptions::set_chain_field(&mut vm.rt, error, field, value)
+                {
+                    return Err(raised);
+                }
+            }
+            return Err(vm.rt.raise_value(error));
         };
         (Some(parent), path, leaf)
     } else {
@@ -1337,9 +1394,7 @@ fn path_find_spec(
     let path = if path.is_none() { sys_paths(vm)? } else { path };
     let portions = match search_path(vm, fullname, path, target)? {
         PathSearch::Spec(spec) => return Ok(spec),
-        PathSearch::Portions(Some(portions)) if list::len(portions) != 0 => {
-            portions.value(&vm.rt)
-        }
+        PathSearch::Portions(Some(portions)) if list::len(portions) != 0 => portions.value(&vm.rt),
         PathSearch::Portions(_) => return Ok(Value::NONE),
     };
     let spec = new_spec(vm, fullname, Value::NONE, Value::NONE, portions)?;
@@ -1827,9 +1882,7 @@ fn may_be_zip(path: &Path) -> bool {
         return false;
     }
     let mut record = [0_u8; 22];
-    if file.seek(SeekFrom::Start(size - RECORD)).is_err()
-        || file.read_exact(&mut record).is_err()
-    {
+    if file.seek(SeekFrom::Start(size - RECORD)).is_err() || file.read_exact(&mut record).is_err() {
         return true;
     }
     if record.starts_with(SIGNATURE) {
@@ -1842,7 +1895,8 @@ fn may_be_zip(path: &Path) -> bool {
     {
         return true;
     }
-    tail.windows(SIGNATURE.len()).any(|bytes| bytes == SIGNATURE)
+    tail.windows(SIGNATURE.len())
+        .any(|bytes| bytes == SIGNATURE)
 }
 fn file_finder_path_hook(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
     path_hook_with_details(rt, class, args)
@@ -1979,6 +2033,10 @@ fn file_find_spec(
         path,
         "stat: path should be string, bytes, os.PathLike or integer",
     )?;
+    // x2's own packages and modules stand in for the standard library's (ADR 0165).
+    if let Some(spec) = owned_spec(vm, finder, fullname, &candidate)? {
+        return Ok(spec);
+    }
     refresh_listing(vm, finder, &candidate)?;
     // `fullname.rpartition('.')[2]`, which keeps its casing for `__file__` and friends.
     let length = string::len(name);
@@ -2045,6 +2103,39 @@ fn file_find_spec(
     let spec = new_spec(vm, fullname, Value::NONE, Value::NONE, locations)?;
     clear_initializing(&mut vm.rt, spec)?;
     Ok(spec)
+}
+
+/// The spec of x2's own top-level package or module `fullname` (ADR 0165) when the finder's
+/// `directory` is the standard library's: `<library>/<name>/__init__<suffix>` as a package,
+/// else `<library>/<name><suffix>`, for the finder's loaders in order; `None` when x2 ships
+/// no such module or its library is unavailable.
+fn owned_spec(
+    vm: &mut VmThread,
+    finder: Value,
+    fullname: Value,
+    directory: &str,
+) -> PyResult<Option<Value>> {
+    let Some(name) = text(fullname) else {
+        return Ok(None);
+    };
+    let Some(library) = owned::overlay(Path::new(directory), &name) else {
+        return Ok(None);
+    };
+    let package = library.join(&name);
+    let mut loaders = Loaders::of(&mut vm.rt, finder)?;
+    while let Some((suffix, class)) = loaders.next(&mut vm.rt)? {
+        let init = format!("{}/__init__{}", package.display(), *suffix);
+        if Path::new(&init).is_file() {
+            let location = string::from_str(&mut vm.rt, &package.to_string_lossy())?;
+            let locations = list::from_slice(&mut vm.rt, &[location])?;
+            return file_spec(vm, fullname, class, &init, locations).map(Some);
+        }
+        let module = format!("{}{}", package.display(), *suffix);
+        if Path::new(&module).is_file() {
+            return file_spec(vm, fullname, class, &module, Value::NONE).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 /// The spec of module `fullname` found at `path`, loaded by `class(fullname, path)`
@@ -4021,7 +4112,10 @@ static SOURCE_METHODS: &[MethodDef] = &[
 /// `MAGIC_NUMBER`; a CPython `.pyc` fails its magic-number check with `ImportError`).
 static SOURCELESS_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(metadata_new)),
-    MethodDef::method("__init__", NativeFn::Keywords(sourceless_loader_constructor)),
+    MethodDef::method(
+        "__init__",
+        NativeFn::Keywords(sourceless_loader_constructor),
+    ),
     MethodDef::getset("__dict__", attrs::dict_get, attrs::dict_set),
 ];
 static NAMESPACE_METHODS: &[MethodDef] = &[
@@ -4373,8 +4467,7 @@ const fn loader_create_module(_rt: &mut Rt, _this: Value, _spec: Value) -> PyRes
     Ok(Value::NONE)
 }
 fn loader_exec_module(rt: &mut Rt, this: Value, module: Value) -> PyResult<Value> {
-    if let Some(method) = inherited_loader_method(rt, this, &SOURCE_LOADER_TYPE, "exec_module")?
-    {
+    if let Some(method) = inherited_loader_method(rt, this, &SOURCE_LOADER_TYPE, "exec_module")? {
         return object_call::call(rt, method, &[module], Value::NONE);
     }
     let key = rt.name(Name::DunderName);
@@ -4396,6 +4489,8 @@ fn loader_exec_module(rt: &mut Rt, this: Value, module: Value) -> PyResult<Value
 /// the template becomes `{INCLUDEPY}`, the configuration value x2's `_sysconfigdata`
 /// reports (`capi/include`). Build backends (meson-python, setuptools) put both
 /// `get_paths()['include']` and `INCLUDEPY` on the include path. User schemes keep theirs.
+/// `_expand_vars` is wrapped so a caller naming its own bases (a venv layout) gets the
+/// original templates expanded under them ([`sysconfig_expand_vars`]).
 fn point_sysconfig_at_x2_headers(vm: &mut VmThread, module: Value, path: &Path) -> PyResult<()> {
     let sysconfig = default_stdlib_path().join("sysconfig");
     if path.file_name().is_none_or(|name| name != "__init__.py")
@@ -4408,22 +4503,97 @@ fn point_sysconfig_at_x2_headers(vm: &mut VmThread, module: Value, path: &Path) 
         return Ok(());
     };
     let template = string::from_str(&mut vm.rt, "{INCLUDEPY}")?;
+    // The replaced templates, per scheme name, for callers that name their own bases.
+    let originals = dict::new(&mut vm.rt)?;
+    let originals_dict = Gc::<Dict>::exact(originals).expect("a new dict");
     let mut cursor = 0;
-    while let Some((_, scheme)) = dict::next_item(schemes, &mut cursor) {
+    while let Some((name, scheme)) = dict::next_item(schemes, &mut cursor) {
         let Some(scheme) = Gc::<Dict>::exact(scheme) else {
             continue;
         };
         for key in ["include", "platinclude"] {
             let key = intern::intern_static(&mut vm.rt, key)?;
-            let names_base = dict::lookup(&mut vm.rt, scheme, key)?
-                .and_then(text)
-                .is_some_and(|value| value.starts_with("{installed_"));
-            if names_base {
-                dict::setitem(&mut vm.rt, scheme, key, template)?;
+            let Some(original) = dict::lookup(&mut vm.rt, scheme, key)? else {
+                continue;
+            };
+            if !text(original).is_some_and(|value| value.starts_with("{installed_")) {
+                continue;
             }
+            let replaced = if let Some(replaced) = dict::lookup(&mut vm.rt, originals_dict, name)? {
+                replaced
+            } else {
+                let replaced = dict::new(&mut vm.rt)?;
+                dict::setitem(&mut vm.rt, originals_dict, name, replaced)?;
+                replaced
+            };
+            let replaced = Gc::<Dict>::exact(replaced).expect("a dict of templates");
+            dict::setitem(&mut vm.rt, replaced, key, original)?;
+            dict::setitem(&mut vm.rt, scheme, key, template)?;
         }
     }
-    Ok(())
+    let expand = get_attr(&mut vm.rt, module, "_expand_vars")?;
+    let state = tuple::from_slice(&mut vm.rt, &[module, expand, originals])?;
+    let wrapper = objects::descr::new_native_function(&mut vm.rt, &SYSCONFIG_EXPAND_VARS, state)?;
+    let key = intern::intern_static(&mut vm.rt, "_expand_vars")?;
+    attribute::setattr(&mut vm.rt, module, key, wrapper)
+}
+
+static SYSCONFIG_EXPAND_VARS: MethodDef = MethodDef::method(
+    "_expand_vars",
+    NativeFn::Positional {
+        min: 2,
+        max: 2,
+        f: sysconfig_expand_vars,
+    },
+);
+
+/// `sysconfig._expand_vars(scheme, vars)` around the stdlib's: a caller whose `vars` names
+/// the installation bases (`venv`'s schemes, `sysconfig.get_path(..., vars=...)`) gets
+/// CPython's `include`/`platinclude` under those bases instead of x2's headers. `state` is
+/// `(sysconfig, the stdlib's _expand_vars, {scheme: {key: original template}})`.
+fn sysconfig_expand_vars(rt: &mut Rt, state: Value, args: &[Value]) -> PyResult<Value> {
+    let state = Gc::<tuple::Tuple>::exact(state).expect("the wrapper's state");
+    let (module, expand, originals) = (
+        tuple::item(state, 0),
+        tuple::item(state, 1),
+        tuple::item(state, 2),
+    );
+    let (scheme, vars) = (args[0], args[1]);
+    let result = object_call::call(rt, expand, &[scheme, vars], Value::NONE)?;
+    let (Some(vars), Some(output), Some(originals)) = (
+        Gc::<Dict>::exact(vars),
+        Gc::<Dict>::exact(result),
+        Gc::<Dict>::exact(originals),
+    ) else {
+        return Ok(result);
+    };
+    let mut names_base = false;
+    for base in ["base", "platbase", "installed_base", "installed_platbase"] {
+        let key = intern::intern_static(rt, base)?;
+        names_base |= dict::lookup(rt, vars, key)?.is_some();
+    }
+    // The stdlib's `_expand_vars` added the configuration to `vars` already, but a caller's
+    // bases stay as given.
+    let Some(templates) = dict::lookup(rt, originals, scheme)?.and_then(Gc::<Dict>::exact) else {
+        return Ok(result);
+    };
+    if !names_base {
+        return Ok(result);
+    }
+    let substitute = get_attr(rt, module, "_subst_vars")?;
+    let os = get_attr(rt, module, "os")?;
+    let path = get_attr(rt, os, "path")?;
+    let expanduser = get_attr(rt, path, "expanduser")?;
+    let normpath = get_attr(rt, path, "normpath")?;
+    let mut cursor = 0;
+    while let Some((key, template)) = dict::next_item(templates, &mut cursor) {
+        let value = object_call::call(rt, expanduser, &[template], Value::NONE)?;
+        let vars_value = vars.value(rt);
+        let value = object_call::call(rt, substitute, &[value, vars_value], Value::NONE)?;
+        let value = object_call::call(rt, normpath, &[value], Value::NONE)?;
+        dict::setitem(rt, output, key, value)?;
+    }
+    Ok(result)
 }
 
 /// After the pinned stdlib's `dis.py` executes, lets `_x2` install its view of x2 code

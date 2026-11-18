@@ -38,7 +38,6 @@ use compiler::{CodeUnit, Intrinsic};
 use gc::{HeapConfig, HeapError, HeapStats, Liveness, NativeFloor, RootSource, Roots};
 use objects::dict::{self, Dict};
 use objects::slots::{self, Change};
-use objects::tuple;
 use objects::{
     BuiltinType, Exc, Gc, Hooks, MethodDef, PyResult, Raised, Rt, RtConfig, Type, call, descr,
     finalize, intern,
@@ -181,7 +180,8 @@ pub struct VmConfig {
     /// `--record[=FILE]`: record one trace per hot loop ([`crate::record`]).
     pub record: Record,
     /// `--jit=on|off`: whether the command line registers a JIT engine
-    /// ([`crate::jit_api`]); off by default.
+    /// ([`crate::jit_api`]); off in [`VmConfig::default`], on by default on the command line
+    /// ([`crate::program::TIERS_BY_DEFAULT`]).
     pub jit: bool,
     /// `--jit-stress`: hot thresholds of 2, and the engine refuses entries and takes guards
     /// at random (implies `jit`).
@@ -197,7 +197,8 @@ pub struct VmConfig {
     /// `--jit-maxmcode=N` (MiB on the command line): the machine-code limit in bytes.
     pub jit_maxmcode: usize,
     /// `--baseline=off|on|always`: the baseline tier ([`Baseline`]); forced off by
-    /// `--step-reenter`, `--record` and `--cache-stats`.
+    /// `--step-reenter`, `--record` and `--cache-stats`. Off in [`VmConfig::default`], on by
+    /// default on the command line ([`crate::program::TIERS_BY_DEFAULT`]).
     pub baseline: Baseline,
     /// `--baseline-hotfunc=N`: entries of a code object before the tier compiles it.
     pub baseline_hotfunc: u16,
@@ -306,6 +307,14 @@ pub struct ExcEntry {
 }
 
 impl ExcEntry {
+    /// Byte offset of the handled exception, for compiled code.
+    pub const VALUE_OFFSET: usize = core::mem::offset_of!(Self, value);
+    /// Byte offset of the link to the entry below, for compiled code.
+    pub const PREVIOUS_OFFSET: usize = core::mem::offset_of!(Self, previous);
+    /// Byte offset of the owning object's header (null for the thread's entry), for compiled
+    /// code.
+    pub const OWNER_OFFSET: usize = core::mem::offset_of!(Self, owner);
+
     /// The entry below, null at the bottom or while unlinked.
     pub const fn previous(&self) -> *const Self {
         self.previous.get()
@@ -454,6 +463,10 @@ pub struct VmThread {
     function_watch_hook: Option<function::FunctionWatchHook>,
     /// `gc.callbacks` delivery ([`Self::set_collection_hook`]).
     collection_hook: Option<CollectionHook>,
+    /// The native asyncio's task-step protocol ([`Self::set_task_step_hooks`]).
+    task_step_hooks: Option<crate::generator::TaskStepHooks>,
+    /// `contextvars`' `Context.run` entry points ([`Self::set_context_hooks`]).
+    context_hooks: Option<crate::frame::ContextHooks>,
     /// The statistics the last delivery (or the hook's installation) saw.
     collection_baseline: HeapStats,
     /// The latest recorded collection not delivered yet.
@@ -527,6 +540,10 @@ const _: () = assert!(
 );
 
 impl VmThread {
+    /// Byte offset of the handled-exception stack's top entry pointer
+    /// (`push_handled`/`pop_handled`), for compiled code.
+    pub const EXC_TOP_OFFSET: usize = core::mem::offset_of!(Self, exc_top);
+
     /// Creates an interpreter thread: maps the value stack, creates the runtime with the call
     /// hook, installs the root source, bootstraps the builtin types and registers the
     /// interpreter's own object families (objects-api §2.2).
@@ -537,8 +554,8 @@ impl VmThread {
         if !crate::hot::COUNTERS && config.record != Record::Off {
             return Err(StartError::NoHotCounters);
         }
-        let mut main = ThreadState::new(config.stack_bytes, config.deopt_seed)
-            .map_err(StartError::Stack)?;
+        let mut main =
+            ThreadState::new(config.stack_bytes, config.deopt_seed).map_err(StartError::Stack)?;
         main.bind_current_thread(config.native_stack_bytes);
         let mut th = main.fresh_thread();
         th.recursion_limit = config.recursion_limit;
@@ -584,6 +601,8 @@ impl VmThread {
             audit_hook: None,
             function_watch_hook: None,
             collection_hook: None,
+            task_step_hooks: None,
+            context_hooks: None,
             collection_baseline: HeapStats::default(),
             collection_pending: None,
             collections_suppressed: false,
@@ -630,7 +649,8 @@ impl VmThread {
         }
         // SAFETY: the main state is registered, so it stays at its address while the
         // interpreter lives.
-        vm.exc_top.set(unsafe { &raw const (*main.as_ptr()).exc_bottom });
+        vm.exc_top
+            .set(unsafe { &raw const (*main.as_ptr()).exc_bottom });
         let source: NonNull<dyn RootSource> = NonNull::from(&mut vm.roots);
         // SAFETY: `roots` lives inside the boxed state, which never moves; `Drop` removes the
         // source before anything it reaches is freed.
@@ -874,8 +894,12 @@ impl VmThread {
     /// The running thread's serial: unique in the process, never reused.
     pub fn thread_serial(&self) -> u64 {
         let active = self.threads.active();
-        // SAFETY: a non-null active state is registered while its thread runs Python.
-        if active.is_null() { 0 } else { unsafe { (*active).serial() } }
+        if active.is_null() {
+            0
+        } else {
+            // SAFETY: a non-null active state is registered while its thread runs Python.
+            unsafe { (*active).serial() }
+        }
     }
 
     /// Whether `ident` is the `_thread.get_ident()` of a thread running this interpreter.
@@ -932,8 +956,12 @@ impl VmThread {
     /// `_thread._get_main_thread_ident()`: the ident of the main thread.
     pub fn main_thread_ident(&self) -> u64 {
         let main = self.threads.main();
-        // SAFETY: the main state stays registered while the interpreter lives.
-        if main.is_null() { 0 } else { unsafe { (*main).ident() } }
+        if main.is_null() {
+            0
+        } else {
+            // SAFETY: the main state stays registered while the interpreter lives.
+            unsafe { (*main).ident() }
+        }
     }
 
     /// The running thread's dict (CPython's `PyThreadState_GetDict`), created on first use;
@@ -1032,6 +1060,10 @@ impl VmThread {
             self.parking.enqueue(key, state);
         }
         let main = self.is_main_thread();
+        #[expect(
+            clippy::deref_addrof,
+            reason = "the raw pointer unties the reference from the `self` borrow below"
+        )]
         // SAFETY: the poll word lives in the interpreter, which outlives this call; it is an
         // atomic, read without the GIL.
         let poll: &AtomicU32 = unsafe { &*(&raw const self.rt.th.poll) };
@@ -1153,7 +1185,10 @@ impl VmThread {
         core::mem::swap(&mut self.asyncgen_firstiter, &mut saved.asyncgen_firstiter);
         core::mem::swap(&mut self.asyncgen_finalizer, &mut saved.asyncgen_finalizer);
         core::mem::swap(&mut self.driver_native_sp, &mut saved.driver_native_sp);
-        core::mem::swap(&mut self.recording_suspended, &mut saved.recording_suspended);
+        core::mem::swap(
+            &mut self.recording_suspended,
+            &mut saved.recording_suspended,
+        );
         core::mem::swap(&mut self.jit_stepping, &mut saved.jit_stepping);
         core::mem::swap(&mut self.deopt_rng, &mut saved.deopt_rng);
         core::mem::swap(&mut self.trace, &mut saved.trace);
@@ -1470,7 +1505,7 @@ impl VmThread {
     ///
     /// A `BaseException` subclass is instantiated without arguments on the target thread;
     /// `None` withdraws a pending post; any other value makes the target raise CPython's
-    /// `SystemError` "_PyErr_SetObject: exception … is not a BaseException subclass" instead
+    /// `SystemError` `"_PyErr_SetObject: exception … is not a BaseException subclass"` instead
     /// (its text is formatted here). A thread blocked in a wait raises once the wait ends.
     /// The call may run Python (`repr`).
     pub fn post_async_exception(&mut self, ident: u64, exception: Option<Value>) -> bool {
@@ -1484,7 +1519,9 @@ impl VmThread {
                         .map_or_else(String::new, |text| text.to_string());
                     let _ = self.rt.raise(
                         Exc::SystemError,
-                        format!("_PyErr_SetObject: exception {text} is not a BaseException subclass"),
+                        format!(
+                            "_PyErr_SetObject: exception {text} is not a BaseException subclass"
+                        ),
                     );
                 }
                 self.rt.take_exception()
@@ -1732,6 +1769,30 @@ impl VmThread {
         }
     }
 
+    /// Installs `contextvars`' `Context.run` entry points (ADR 0121): a `CALL_EX` of
+    /// `Context.run` of a Python function then runs it as a `CONT_CONTEXT` frame of the
+    /// caller's driver.
+    pub const fn set_context_hooks(&mut self, hooks: crate::frame::ContextHooks) {
+        self.context_hooks = Some(hooks);
+    }
+
+    /// `contextvars`' `Context.run` entry points, once installed.
+    pub const fn context_hooks(&self) -> Option<crate::frame::ContextHooks> {
+        self.context_hooks
+    }
+
+    /// Installs the native asyncio's task-step protocol (`_asyncio`, ADR 0121): a
+    /// `CALL_EX` of `Context.run` of a task step then resumes the coroutine in the caller's
+    /// driver.
+    pub const fn set_task_step_hooks(&mut self, hooks: crate::generator::TaskStepHooks) {
+        self.task_step_hooks = Some(hooks);
+    }
+
+    /// The native asyncio's task-step protocol, once `_asyncio` installed it.
+    pub const fn task_step_hooks(&self) -> Option<crate::generator::TaskStepHooks> {
+        self.task_step_hooks
+    }
+
     /// Installs (or removes) the hook that hears about automatic collections (`gc.callbacks`).
     ///
     /// After each automatic collection the root source records the heap statistics and
@@ -1758,6 +1819,26 @@ impl VmThread {
     /// it. A collection that happens while suppressed is never reported.
     pub const fn suppress_collection_notifications(&mut self, suppressed: bool) {
         self.collections_suppressed = suppressed;
+    }
+
+    /// Collects the young generation and runs the finalizers it queued, as CPython's reference
+    /// counting finalizes at once what a thread state held when `PyThreadState_Clear` drops it.
+    /// The collection is not reported to the collection hook (CPython collects nothing there).
+    /// `floor` ([`gc::NativeFloor::address`] in the caller's frame) excludes the native frames
+    /// below it, whose stale words could keep what was dropped alive; the caller holds no
+    /// needed `Value` only below it.
+    ///
+    /// # Errors
+    /// What servicing the collector's queues raises.
+    pub fn finalize_dropped_young(&mut self, floor: *const u8) -> PyResult<()> {
+        let suppressed = self.collections_suppressed;
+        self.collections_suppressed = true;
+        self.rt.heap_mut().collect_young_with_native_floor(floor);
+        if self.collection_hook.is_some() {
+            self.collection_baseline = *self.rt.heap().stats();
+        }
+        self.collections_suppressed = suppressed;
+        self.service_collector_queues()
     }
 
     /// Calls the collection hook with the recorded snapshot, if any.
@@ -1868,7 +1949,7 @@ impl VmThread {
     /// module state, as CPython's multi-phase initialization does, but every type it
     /// registers under a [`TypeKey`] that is already registered keeps the earlier type, in
     /// the registry and in the new module's namespace: natives recognise their objects by
-    /// registered type (`_thread`'s RLock, itertools, `_io`, …), so objects made before the
+    /// registered type (`_thread`'s `RLock`, itertools, `_io`, …), so objects made before the
     /// re-import keep working with the new module and the old one (ADR 0115).
     ///
     /// # Errors
@@ -1885,7 +1966,8 @@ impl VmThread {
         self.native_reinit += 1;
         let result = init(self);
         self.native_reinit -= 1;
-        let adopted = result.and_then(|module| self.adopt_kept_types(module, mark).map(|()| module));
+        let adopted =
+            result.and_then(|module| self.adopt_kept_types(module, mark).map(|()| module));
         self.superseded_types.truncate(mark);
         adopted
     }
@@ -1900,7 +1982,9 @@ impl VmThread {
         let mut cursor = 0;
         while let Some((key, value)) = dict::next_item(namespace, &mut cursor) {
             let kept = self.superseded_types[mark..]
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .find(|pair| pair[0] == value)
                 .map(|pair| pair[1]);
             if let Some(kept) = kept {
@@ -2013,10 +2097,14 @@ impl VmThread {
     }
 
     /// Runs the finalizers due at interpreter exit (gc.md "Phase 7 design" (d), CPython's
-    /// `_PyGC_CollectNoFail` at shutdown): full collections and their queues until nothing more
-    /// is freed (at most 16), then every registered
-    /// object not finalized yet (suspended generators inside try/with, coroutines never
-    /// awaited, objects with `__del__`, …) in registration order, and the queues again.
+    /// `_PyGC_CollectNoFail` at shutdown): a full collection and its queues, then every
+    /// registered object not finalized yet (suspended generators inside try/with, coroutines
+    /// never awaited, objects with `__del__`, …) in registration order, and the queues again.
+    ///
+    /// With the C API bound, the collection repeats (at most 16 passes) while a pass released C
+    /// objects or ran finalizers, either of which may have dropped the last reference a C
+    /// object held. Without it nothing a finalizer drops needs a collection to be finalized:
+    /// the registered objects left are queued after the pass.
     pub fn finalize_at_exit(&mut self) {
         if self.rt.is_pending() {
             self.rt.clear_exception();
@@ -2028,9 +2116,9 @@ impl VmThread {
             let releases = self.rt.capi_releases();
             self.rt.collect();
             let _ = self.service_collector_queues();
-            if self.rt.heap().stats().finalizers_queued == queued
-                && self.rt.capi_releases() == releases
-            {
+            let freed_more = self.rt.heap().stats().finalizers_queued != queued
+                || self.rt.capi_releases() != releases;
+            if !(freed_more && self.rt.capi_hooks().is_some()) {
                 break;
             }
         }
@@ -2088,8 +2176,7 @@ impl VmThread {
         if held & Thread::POLL_SIGNAL != 0 {
             self.rt.th.request_poll(Thread::POLL_SIGNAL);
         }
-        if held & Thread::POLL_WEAKREF == 0
-            && self.rt.th.pending_poll() & Thread::POLL_WEAKREF != 0
+        if held & Thread::POLL_WEAKREF == 0 && self.rt.th.pending_poll() & Thread::POLL_WEAKREF != 0
         {
             // While `gc.disable()` is in effect no collector-driven Python code runs from a
             // poll, as in CPython where only collections run callbacks then:
@@ -2111,10 +2198,15 @@ impl VmThread {
         }
         if bits & Thread::POLL_SIGNAL != 0
             && held & Thread::POLL_SIGNAL == 0
-            && let Some(hook) = self.signal_hook
+            && (self.signal_hook.is_some() || crate::remote::script_pending())
         {
             if self.is_main_thread() {
-                hook(self)?;
+                if let Some(hook) = self.signal_hook {
+                    hook(self)?;
+                }
+                // A `sys.remote_exec` script runs on the main thread like a signal handler
+                // (ADR 0122).
+                crate::remote::run_pending_script(self);
             } else {
                 // Python signal handlers run on the main thread only: hand it the GIL.
                 gil::defer_signal();
@@ -2449,22 +2541,11 @@ pub fn gc_stats_line(stats: &HeapStats) -> String {
     )
 }
 
-/// The runtime's import hook (`Rt::import_module`, CPython's `PyImport_Import`): imports
-/// `name` (an absolute, possibly dotted module name) through the default importer
-/// ([`import::import_name`] with empty globals and fromlist, level 0) and returns
-/// `sys.modules[name]` (`KeyError: name` when the import left no entry there).
+/// The runtime's import hook (`Rt::import_module`): [`import::import_module`].
 fn import_hook(rt: &mut Rt, name: Value) -> PyResult<Value> {
     // SAFETY: the hook is installed only on runtimes that `VmThread::new` embeds.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let globals = dict::new(&mut vm.rt)?;
-    let fromlist = tuple::from_slice(&mut vm.rt, &[])?;
-    let level = Value::int(0).expect("0 is an immediate int");
-    import::import_name(vm, name, globals, Value::NONE, fromlist, level)?;
-    let found = match Gc::<Dict>::downcast(vm.modules()) {
-        Some(modules) => dict::lookup(&mut vm.rt, modules, name)?,
-        None => None,
-    };
-    found.ok_or_else(|| vm.rt.raise(Exc::KeyError, name))
+    import::import_module(vm, name)
 }
 
 /// The runtime's generator `next` hook (`container::next` on a generator, CPython's

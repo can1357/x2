@@ -159,6 +159,8 @@ impl Function {
     pub const ENTRY_OFFSET: usize = core::mem::offset_of!(Self, entry);
     /// Byte offset of the `u16` fast arity ([`NO_FAST_ARITY`]: none), for machine code.
     pub const FAST_ARITY_OFFSET: usize = core::mem::offset_of!(Self, fast_arity);
+    /// Byte offset of the code pointer (`Option<Gc<Code>>`, a plain pointer), for machine code.
+    pub const CODE_OFFSET: usize = core::mem::offset_of!(Self, code);
     /// Byte offset of the globals value, for machine code.
     pub const GLOBALS_OFFSET: usize = core::mem::offset_of!(Self, globals);
     /// Byte offset of the builtins value, for machine code.
@@ -342,23 +344,20 @@ pub fn new(
         (Some(globals), Some(key)) => dict::get_str(globals, key).unwrap_or(Value::NONE),
         _ => Value::NONE,
     };
-    let values = [
-        (FunctionField::Globals, globals),
-        (FunctionField::Builtins, builtins),
-        (FunctionField::Defaults, Value::NONE),
-        (FunctionField::KwDefaults, Value::NONE),
-        (FunctionField::Closure, Value::NONE),
-        (FunctionField::Name, code.name()),
-        (FunctionField::QualName, code.qualname()),
-        (FunctionField::Doc, code.docstring()),
-        (FunctionField::Module, module),
-        (FunctionField::Annotate, Value::NONE),
-        (FunctionField::Annotations, Value::UNBOUND),
-        (FunctionField::TypeParams, rt.consts.empty_tuple),
-    ];
-    for (field, value) in values {
-        function.cell(field).set(rt, function, value);
-    }
+    // Each member named directly (a loop over `(field, value)` pairs dispatched every store
+    // through `cell`'s match); the immediates need no barrier.
+    function.globals.set(rt, function, globals);
+    function.builtins.set(rt, function, builtins);
+    function.defaults.set_immediate(Value::NONE);
+    function.kwdefaults.set_immediate(Value::NONE);
+    function.closure.set_immediate(Value::NONE);
+    function.name.set(rt, function, code.name());
+    function.qualname.set(rt, function, code.qualname());
+    function.doc.set(rt, function, code.docstring());
+    function.module.set(rt, function, module);
+    function.annotate.set_immediate(Value::NONE);
+    function.annotations.set_immediate(Value::UNBOUND);
+    function.type_params.set(rt, function, rt.consts.empty_tuple);
     notify(vm, FunctionEvent::Create, function, Value::UNBOUND);
     Ok(function)
 }
@@ -376,7 +375,9 @@ pub fn set_field(vm: &mut VmThread, function: Gc<Function>, field: FunctionField
     function.cell(field).set(&vm.rt, function, value);
 }
 
-/// `__code__ = code`: relinks the call fields and gives the function a new version. The
+/// `__code__ = code`: relinks the call fields and gives the function a new version.
+///
+/// The
 /// caller has checked the free-variable count. A redirected function keeps running its
 /// trampoline and shows `code` (CPython keeps a function's vectorcall across the change).
 pub fn set_code(vm: &mut VmThread, function: Gc<Function>, code: Gc<Code>) {
@@ -395,15 +396,12 @@ pub fn set_code(vm: &mut VmThread, function: Gc<Function>, code: Gc<Code>) {
 pub fn redirect(vm: &mut VmThread, function: Gc<Function>, trampoline: Option<Gc<Code>>) {
     vm.rt.barrier(function);
     let shown = function.shown_code();
-    match trampoline {
-        Some(trampoline) => {
-            function.shown_code.set(Some(shown));
-            function.link_code(trampoline);
-        }
-        None => {
-            function.shown_code.set(None);
-            function.link_code(shown);
-        }
+    if let Some(trampoline) = trampoline {
+        function.shown_code.set(Some(shown));
+        function.link_code(trampoline);
+    } else {
+        function.shown_code.set(None);
+        function.link_code(shown);
     }
     function.version.set(vm.new_function_version());
     vm.rt.jit_dep_changed(function.header_ptr());

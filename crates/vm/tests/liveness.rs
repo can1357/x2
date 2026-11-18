@@ -260,6 +260,31 @@ fn a_native_call_sees_the_driver_floor_above_it() {
     );
 }
 
+/// Hides a referent's bits so that no word of the test's frames points at it.
+const HIDE: u64 = 0x5a5a_5a5a_5a5a_5a5a;
+
+/// The referent of `weak`, hidden ([`HIDE`]), or 0.
+#[inline(never)]
+fn hidden_target(weak: Gc<WeakRef>) -> u64 {
+    weak.target().map_or(0, |value| value.to_bits() ^ HIDE)
+}
+
+/// The conservative roots of the last collection that resolved to the hidden object: where
+/// each word was found, the word, and the object start it resolved to.
+fn retainers(vm: &VmThread, hidden: u64) -> Vec<String> {
+    let address = Value::from_bits(hidden ^ HIDE).addr();
+    vm.rt
+        .heap()
+        .conservative_hits()
+        .iter()
+        .filter(|hit| hit.object == address)
+        .map(|hit| {
+            let place = if hit.register { "register" } else { "stack" };
+            format!("{place} {:#x}: word {:#x}", hit.location, hit.word)
+        })
+        .collect()
+}
+
 /// Resumes `object` and returns only a weak reference to what it yielded, so once this call
 /// has returned the item is reachable through the generator's image alone.
 #[inline(never)]
@@ -285,42 +310,57 @@ fn yield_weakly(vm: &mut VmThread, ty: Gc<Type>, object: AnyGen) -> Gc<WeakRef> 
 #[test]
 fn a_suspended_generator_image_drops_the_item_it_yielded_from_a_temporary() {
     for (driver, step) in support::MODES {
-        let mut vm = start(config(driver, step, false));
-        let ty = ref_type(&mut vm);
-        let mut unit = function_unit(
-            "producer",
-            &[".generator", "sent", "kept"],
-            vec![
-                Ins::ad(Op::ENTER, 0, 0),
-                Ins::ad(Op::RESUME, 1, 0),
-                Ins::abc(Op::BUILD_SET, 3, 0, 0),
-                Ins::abc(Op::YIELD, 3, 1, 0),
-                Ins::abc(Op::BUILD_SET, 2, 0, 0),
-                Ins::abc(Op::YIELD, 2, 1, 0),
-                Ins::ad(Op::RETURN_NONE, 0, 0),
-            ],
-        );
-        unit.flags |= CodeFlags::GENERATOR;
-        unit.argcount = 0;
-        unit.live_tops = vec![3, 3, 4, 4, 3, 3, 3];
-        let function = make_function(&mut vm, &unit);
-        let object = invoke(&mut vm, function, &[], &[]).expect("a call creates the generator");
-        let suspended = AnyGen::downcast(object).expect("a generator");
-        let temporary = yield_weakly(&mut vm, ty, suspended);
+        yielded_temporary_case(driver, step);
+        // Each case's heap may be mapped where the previous case's was and allocate the same
+        // objects at the same addresses: stale words its frame left would then keep this
+        // case's temporary alive through the conservative scan.
         scrub_native_stack();
-        vm.rt.collect();
-        assert!(
-            temporary.target().is_none(),
-            "the image does not keep the yielded temporary"
-        );
-        let local = yield_weakly(&mut vm, ty, suspended);
-        scrub_native_stack();
-        vm.rt.collect();
-        assert!(local.target().is_some(), "the image keeps the yielded local");
-        assert_eq!(
-            generator::send(&mut vm, suspended, Value::NONE),
-            Ok(Sent::Returned(Value::NONE))
-        );
-        vm.rt.heap().verify().expect("heap verifies");
     }
+}
+
+/// One mode of [`a_suspended_generator_image_drops_the_item_it_yielded_from_a_temporary`].
+#[inline(never)]
+fn yielded_temporary_case(driver: Driver, step: bool) {
+    let mut vm = start(config(driver, step, false));
+    let ty = ref_type(&mut vm);
+    let mut unit = function_unit(
+        "producer",
+        &[".generator", "sent", "kept"],
+        vec![
+            Ins::ad(Op::ENTER, 0, 0),
+            Ins::ad(Op::RESUME, 1, 0),
+            Ins::abc(Op::BUILD_SET, 3, 0, 0),
+            Ins::abc(Op::YIELD, 3, 1, 0),
+            Ins::abc(Op::BUILD_SET, 2, 0, 0),
+            Ins::abc(Op::YIELD, 2, 1, 0),
+            Ins::ad(Op::RETURN_NONE, 0, 0),
+        ],
+    );
+    unit.flags |= CodeFlags::GENERATOR;
+    unit.argcount = 0;
+    unit.live_tops = vec![3, 3, 4, 4, 3, 3, 3];
+    let function = make_function(&mut vm, &unit);
+    let object = invoke(&mut vm, function, &[], &[]).expect("a call creates the generator");
+    let suspended = AnyGen::downcast(object).expect("a generator");
+    let temporary = yield_weakly(&mut vm, ty, suspended);
+    let hidden = hidden_target(temporary);
+    scrub_native_stack();
+    vm.rt.collect();
+    assert!(
+        temporary.target().is_none(),
+        "the image does not keep the yielded temporary; conservative roots: {:?}",
+        retainers(&vm, hidden)
+    );
+    let local = yield_weakly(&mut vm, ty, suspended);
+    scrub_native_stack();
+    vm.rt.collect();
+    assert!(
+        local.target().is_some(),
+        "the image keeps the yielded local"
+    );
+    assert_eq!(
+        generator::send(&mut vm, suspended, Value::NONE),
+        Ok(Sent::Returned(Value::NONE))
+    );
+    vm.rt.heap().verify().expect("heap verifies");
 }

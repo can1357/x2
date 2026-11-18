@@ -87,6 +87,7 @@ pub mod program;
 pub mod quicken;
 pub mod record;
 pub mod registry;
+pub mod remote;
 mod scratch;
 pub mod slow;
 pub mod source;

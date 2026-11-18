@@ -12,6 +12,8 @@
 //! (not through `slow!`). They take the running thread and raw record pointers: records live
 //! in their code's site arrays and are reached through `KBASE` (`code::*_site`).
 
+pub mod plans;
+
 use core::fmt::Write;
 
 use abi::{Ins, JIT_OPCODES, Op, Thread};
@@ -133,7 +135,8 @@ impl CacheStats {
 
     /// The report printed at exit (the harness parses it): one line per kind,
     /// `cache-stats kind=K specialised=N failed=N hits=N misses=N despecialised=N disabled=N
-    /// hit_rate=R` (`R` a percentage with one decimal, or `-` without quickened executions).
+    /// hit_rate=R` (`R` a percentage with one decimal, or `-` without quickened executions);
+    /// a debug build appends the [`plans::report`] lines.
     pub fn report(&self) -> String {
         let mut text = String::new();
         for kind in SiteKind::ALL {
@@ -157,6 +160,7 @@ impl CacheStats {
                 writeln!(text, "-")
             };
         }
+        text.push_str(&plans::report(&self.executions));
         text
     }
 }
@@ -268,6 +272,7 @@ pub unsafe fn install(th: *mut Thread, at: *const Ins, form: Op, state: *mut Sit
         (*state).misses = 0;
         (*state).respecs = (*state).respecs.saturating_add(1);
     }
+    plans::installed(form, "");
     // SAFETY: caller contract.
     unsafe { count(th, form, |stats| stats.specialised += 1) };
 }
@@ -295,6 +300,7 @@ pub unsafe fn failed(th: *mut Thread, state: *mut SiteState, canonical: Op) {
             false
         }
     };
+    plans::failed(canonical, disabled);
     // SAFETY: caller contract.
     unsafe {
         count(th, canonical, |stats| {
@@ -322,6 +328,7 @@ pub unsafe fn miss(th: *mut Thread, at: *const Ins, state: *mut SiteState) {
     let Some(op) = op else {
         return;
     };
+    plans::missed(op);
     let limit = if stress { 1 } else { MISS_LIMIT };
     // SAFETY: caller contract.
     let outcome = unsafe {

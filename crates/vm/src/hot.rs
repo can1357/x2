@@ -87,7 +87,11 @@ pub const fn rearm(config: &VmConfig, loop_counter: bool) -> u16 {
     } else {
         match config.baseline {
             Baseline::Off => config.hot_func,
-            Baseline::On if config.baseline_hotfunc < config.hot_func => config.baseline_hotfunc,
+            // With the tracing JIT on, entries trip at its threshold: the entry trace comes
+            // first and the tier takes the entries the JIT gives up (`Engine::entry_trip`).
+            Baseline::On if !config.jit && config.baseline_hotfunc < config.hot_func => {
+                config.baseline_hotfunc
+            }
             Baseline::On => config.hot_func,
             Baseline::Always => 1,
         }

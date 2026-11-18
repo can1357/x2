@@ -53,9 +53,12 @@ trait Form {
     /// The leaf hit: no call, no allocation, no Python (D8).
     fn get(rt: &Rt, object: Value, key: Value) -> Option<Value>;
 
-    /// The generic variant's second try after a leaf miss, before the site counts a miss.
+    /// The generic variant's second try after a leaf miss, before the site counts a miss:
+    /// `Some(Some(value))` a hit, `Some(None)` when the guard holds but the operation raises
+    /// (an exact dict without the key: `KeyError`, not a guard miss), `None` a guard miss.
     #[inline(always)]
-    fn fallback(_rt: &Rt, _object: Value, _key: Value) -> Option<Value> {
+    #[expect(clippy::option_option, reason = "hit, raising hit, guard miss")]
+    fn fallback(_rt: &Rt, _object: Value, _key: Value) -> Option<Option<Value>> {
         None
     }
 }
@@ -115,8 +118,8 @@ impl Form for DictKey {
     }
 
     #[inline(always)]
-    fn fallback(rt: &Rt, object: Value, key: Value) -> Option<Value> {
-        dict::lookup_fast(rt, Gc::<Dict>::exact(object)?, key).flatten()
+    fn fallback(rt: &Rt, object: Value, key: Value) -> Option<Option<Value>> {
+        dict::lookup_fast(rt, Gc::<Dict>::exact(object)?, key)
     }
 }
 
@@ -159,13 +162,21 @@ unsafe fn cached<F: Form>(st: &mut St, o: impl Operands) -> Ctl {
     } else {
         // A miss runs in the generic variant (D8).
         generic!(st, o);
-        if let Some(value) = F::fallback(rt, object, key) {
-            // SAFETY: consume the verified X word exactly once, then write only on success.
-            unsafe {
-                let _ = st.fetch();
-                st.w(o.a(), value);
+        match F::fallback(rt, object, key) {
+            Some(Some(value)) => {
+                // SAFETY: consume the verified X word exactly once, then write only on success.
+                unsafe {
+                    let _ = st.fetch();
+                    st.w(o.a(), value);
+                }
+                return Ctl::Next;
             }
-            return Ctl::Next;
+            // The plan still describes the operand (`d[k]` of a missing key in an exact dict,
+            // a `KeyError` loop's normal case): the canonical body raises without a miss, so
+            // the site stays quickened.
+            // SAFETY: nothing changed; the X word is not consumed.
+            Some(None) => return unsafe { super::access::GET_ITEM(st, o) },
+            None => {}
         }
         // SAFETY: no operand, iterator state or PC has changed on a failed probe.
         unsafe { miss(st, o) }
@@ -198,7 +209,7 @@ pub(super) fn constant_key_hit(rt: &Rt, object: Value, key: Value) -> Option<Val
 /// generic variant runs it, so the fast variant stays a leaf).
 #[inline(always)]
 pub(super) fn constant_dict_hit(rt: &Rt, object: Value, key: Value) -> Option<Value> {
-    DictKey::fallback(rt, object, key)
+    DictKey::fallback(rt, object, key).flatten()
 }
 
 /// `GET_ITEM` guarded by an exact list and an immediate (not bool/subclass) int key.
@@ -363,7 +374,10 @@ pub unsafe fn SET_ITEM_DICT(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: A, B and C are verified registers (H1: every input is read first).
     let (object, key, value) = unsafe { (st.r(o.b()), st.r(o.c()), st.r(o.a())) };
     let exact = Gc::<Dict>::exact(object);
-    if let Some(dict) = exact
+    // The generic variant goes straight to `dict::set_fast`, which decides everything the
+    // leaf store would, without probing twice.
+    if o.fast()
+        && let Some(dict) = exact
         && !watched_store(dict.header_ptr(), value)
         // SAFETY: either the RHS is immediate or the owner's barrier is unarmed; nothing ran
         // since the test.

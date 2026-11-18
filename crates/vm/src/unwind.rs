@@ -58,8 +58,8 @@ use objects::{Exc, Fields, Name, Rt, exceptions};
 use crate::code::running_code;
 use crate::dunder;
 use crate::frame::{
-    self, CONT_GETATTR, CONT_ID_MASK, CONT_METHOD_ATTR, CONT_NEXT, INFO_NATIVE_RESUMER, header,
-    kbase_of,
+    self, CONT_CONTEXT, CONT_GETATTR, CONT_ID_MASK, CONT_METHOD_ATTR, CONT_NEXT,
+    INFO_NATIVE_RESUMER, header, kbase_of,
 };
 use crate::generator::{self, AnyGen, GenKind};
 use crate::operand::Operands;
@@ -176,11 +176,12 @@ pub fn raise_through_frames(
     }
     let mut callee = None;
     for &(inlined, at, locals) in frames {
-        let recorded = exception_field(&mut vm.rt, exception, Name::Traceback).and_then(|previous| {
-            let (entry, fields) =
-                traceback::new_entry_detached(vm, previous, inlined, at, locals, callee)?;
-            set_exception_field(&mut vm.rt, exception, Name::Traceback, entry).map(|()| fields)
-        });
+        let recorded =
+            exception_field(&mut vm.rt, exception, Name::Traceback).and_then(|previous| {
+                let (entry, fields) =
+                    traceback::new_entry_detached(vm, previous, inlined, at, locals, callee)?;
+                set_exception_field(&mut vm.rt, exception, Name::Traceback, entry).map(|()| fields)
+            });
         callee = recorded
             .inspect_err(|_| {
                 vm.rt.clear_exception();
@@ -198,7 +199,9 @@ pub fn raise_through_frames(
 }
 
 /// [`raise_through_frames`] with the inlined frames' locals in one exact list shared by their
-/// entries: `frames` lists `(function, pc, locals, start)` innermost first, `locals` being that
+/// entries.
+///
+/// `frames` lists `(function, pc, locals, start)` innermost first, `locals` being that
 /// list (`None` for a frame without locals) and `start` where the frame's `nlocals` slots
 /// begin in it ([`traceback::new_entry_detached_at`]). The exception's traceback is read and
 /// written once for all of them. Returns as [`raise_through_frames`] does.
@@ -226,13 +229,11 @@ pub fn raise_through_shared(
         let Ok(&next) = recorded.as_ref() else {
             break;
         };
-        recorded =
-            traceback::new_entry_detached_at(vm, next, inlined, at, locals, start, callee).map(
-                |(entry, fields)| {
-                    callee = Some(fields);
-                    entry
-                },
-            );
+        recorded = traceback::new_entry_detached_at(vm, next, inlined, at, locals, start, callee)
+            .map(|(entry, fields)| {
+                callee = Some(fields);
+                entry
+            });
     }
     let stored = recorded
         .and_then(|entries| set_exception_field(&mut vm.rt, exception, Name::Traceback, entries));
@@ -329,6 +330,15 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
             // `__next__` ending with `StopIteration` ends the loop.
             FrameKind::Cont => {
                 let id = info.flags() & CONT_ID_MASK;
+                if id == CONT_CONTEXT
+                    && let Some(hooks) = vm.context_hooks()
+                {
+                    // `Context.run`'s exit on the exception path (ADR 0121): the previous
+                    // context is the frame's saved word.
+                    // SAFETY: a `CONT_CONTEXT` frame's saved word lies just below its header.
+                    let previous = unsafe { st.base.sub(FRAME_HEADER_SLOTS + 1).read() };
+                    (hooks.exit)(vm, previous);
+                }
                 if (id == CONT_GETATTR || id == CONT_METHOD_ATTR)
                     && vm.rt.pending_matches(Exc::AttributeError)
                 {
@@ -371,11 +381,26 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
                 let object = unsafe { generator::running(st.base) };
                 // SAFETY: `st.base` is the object's frame, still intact, at `th.pc`.
                 unsafe { crate::traceback::generator_finished(vm, object, st.base, (*th).pc) };
-                finish_generator(vm, object);
+                finish_generator(vm, object, info.flags() & generator::INFO_THROWN_UNSTARTED == 0);
                 // SAFETY: as above; an `asend` step's awaitable completes (`async_result`).
                 unsafe { generator::asend_unwound(vm, object, st.base, info) };
                 if info.flags() & INFO_NATIVE_RESUMER != 0 {
                     return Ctl::Exit(Value::ERR.to_bits());
+                }
+                // An asyncio task step's coroutine (ADR 0121): the task takes the exception
+                // and its `CALL_EX` goes on, or the step's bookkeeping raised at the call.
+                // SAFETY: `st.base` is the popped `GEN` frame, its header intact.
+                match unsafe { generator::task_unwound(st, info) } {
+                    Some(Ctl::Raise) => {
+                        record = Record::Here;
+                        callee = None;
+                        continue;
+                    }
+                    Some(ctl) => {
+                        vm.set_last_annotated(Value::NONE);
+                        return ctl;
+                    }
+                    None => {}
                 }
             }
         }
@@ -471,9 +496,13 @@ fn chain_context(rt: &mut Rt, handled: Value, exception: Value) {
     }
 }
 
-/// An exception is leaving `object`'s frame: finish the object and apply PEP 479.
-fn finish_generator(vm: &mut VmThread, object: AnyGen) {
+/// An exception is leaving `object`'s frame: finish the object and, with `convert`, apply
+/// PEP 479.
+fn finish_generator(vm: &mut VmThread, object: AnyGen, convert: bool) {
     generator::finish_object(vm, object);
+    if !convert {
+        return;
+    }
     let kind = object.kind();
     let raised = if vm.rt.pending_matches(Exc::StopIteration) {
         "StopIteration"

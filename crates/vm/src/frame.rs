@@ -153,7 +153,7 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>) {
             innermost_top.get_or_insert(base);
             break;
         };
-        // SAFETY: the header words exist; a `CONT` frame's saved words lie just below.
+        // SAFETY: the header words exist; any saved words lie just below.
         let saved = unsafe { saved_slots(base) };
         // SAFETY: as above.
         roots.values(unsafe {
@@ -188,6 +188,15 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>) {
         let (scan_end, resume) = gap.map_or((live_end, live_end), |(start, end)| {
             (start, end.min(live_end))
         });
+        // The window's `INFO` word (`B-1`) is written only by a pushed callee too: while a
+        // native callee runs it holds an earlier callee's local or argument, never a live
+        // value.
+        if let Some((start, _)) = gap {
+            let info = start.wrapping_add(FRAME_HEADER_SLOTS - 1);
+            // SAFETY: `info` is `B-1`, a slot of this frame inside the value stack holding no
+            // live value; nothing is cleared at or above `live_end`.
+            unsafe { clear_slots(info, info.wrapping_add(1).min(live_end)) };
+        }
         // The temporaries of this instruction's collector set: a dead one (a returned callee's
         // locals left in its window, a running call's old result register, a consumed
         // temporary) is cleared, not reported, as CPython keeps no reference to them. A frame
@@ -223,18 +232,20 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>) {
     }
 }
 
-/// How many words the frame at `base` keeps below its header ([`cont_saved_slots`] for a
-/// `CONT` frame, otherwise none).
+/// How many words the frame at `base` keeps below its header (`CONT` and join-fed `GEN`).
 ///
 /// # Safety
 /// `base` is a frame with complete header words.
-unsafe fn saved_slots(base: *mut Value) -> usize {
+const unsafe fn saved_slots(base: *mut Value) -> usize {
     // SAFETY: caller contract.
     let (ret, info) = unsafe { (header(base, RET_SLOT), header(base, INFO_SLOT)) };
-    if FrameRet::from_value(ret).kind() == FrameKind::Cont {
-        cont_saved_slots(FrameInfo::from_value(info).flags())
-    } else {
-        0
+    let flags = FrameInfo::from_value(info).flags();
+    match FrameRet::from_value(ret).kind() {
+        FrameKind::Cont => cont_saved_slots(flags),
+        FrameKind::Gen if flags & crate::generator::INFO_JOIN_RESUMER != 0 => {
+            crate::generator::JOIN_SAVED_SLOTS
+        }
+        _ => 0,
     }
 }
 
@@ -449,6 +460,26 @@ pub const CONT_METHOD_ATTR: u16 = 10;
 /// as [`CONT_METHOD_ATTR`] does.
 pub const CONT_GETATTR: u16 = 11;
 
+/// Continuation id: the Python callable `Context.run` called (ADR 0121).
+///
+/// Keeps the context
+/// current before the call in its saved word, which its return and an exception leaving it
+/// restore ([`ContextHooks::exit`]); the result goes to `R[ret_dst]`.
+pub const CONT_CONTEXT: u16 = 12;
+
+/// `contextvars`' entry points for `Context.run` frames ([`CONT_CONTEXT`]), installed by
+/// `_contextvars` ([`VmThread::set_context_hooks`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ContextHooks {
+    /// The context `callee` enters when it is `Context.run` bound to a context that is not
+    /// entered; no effect.
+    pub target: fn(&VmThread, Value) -> Option<Value>,
+    /// Enters the context (not entered); returns the context current before (any value).
+    pub enter: fn(&mut VmThread, Value) -> Value,
+    /// Exits the current context back to the given previous one.
+    pub exit: fn(&mut VmThread, Value),
+}
+
 /// The most words a `CONT` frame keeps below its header.
 pub const MAX_SAVED_SLOTS: usize = 2;
 
@@ -460,7 +491,7 @@ pub const MAX_SAVED_SLOTS: usize = 2;
 pub const fn cont_saved_slots(flags: u16) -> usize {
     match flags & CONT_ID_MASK {
         CONT_OPERATOR | CONT_COMPARE_BRANCH | CONT_GETATTR | CONT_METHOD_ATTR => 2,
-        CONT_WITH_ENTER | CONT_TRUTH | CONT_ITER => 1,
+        CONT_WITH_ENTER | CONT_TRUTH | CONT_ITER | CONT_CONTEXT => 1,
         _ => 0,
     }
 }
@@ -780,6 +811,17 @@ unsafe fn return_cont(st: &mut St, ret: FrameRet, value: Value) -> Ctl {
     }
     match id {
         CONT_DISCARD => {
+            st.pc = ret.pc();
+            Ctl::Next
+        }
+        CONT_CONTEXT => {
+            // SAFETY: `st.th` is the running thread, published at the call.
+            let vm = unsafe { VmThread::from_thread(st.th) };
+            if let Some(hooks) = vm.context_hooks() {
+                (hooks.exit)(vm, saved[0]);
+            }
+            // SAFETY: `ret_dst` is the call's destination in the live caller.
+            unsafe { st.w(info.ret_dst(), value) };
             st.pc = ret.pc();
             Ctl::Next
         }

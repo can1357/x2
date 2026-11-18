@@ -173,7 +173,12 @@ pub unsafe fn CALL_METHOD(st: &mut St, o: impl Operands) -> Ctl {
         )
     };
     // SAFETY: the method window was prepared by LOAD_METHOD.
-    let result = unsafe { call::call_method_from_frame(st, o, o.a(), o.b(), o.c()) };
+    let result = if let Some(result) = unsafe { join_generator(st, o, callee) } {
+        result
+    } else {
+        // SAFETY: the method window was prepared by LOAD_METHOD.
+        unsafe { call::call_method_from_frame(st, o, o.a(), o.b(), o.c()) }
+    };
     if result == Ctl::Next {
         let nargs = o.c() + usize::from(window == Window::SelfArg);
         // SAFETY: the saved owner roots its site; sampling cannot allocate or run Python.
@@ -202,8 +207,9 @@ enum Window {
     NoSelf = 2,
 }
 
-/// `CALL_METHOD_NATIVE` `aux` flag beside the window: the cached descriptor is `list.append`
-/// called with one argument, so a receiver that is an exact list with spare capacity gets
+/// `CALL_METHOD_NATIVE` `aux` flag beside the window: the descriptor is `list.append(x)`.
+///
+/// The cached descriptor is `list.append` called with one argument, so a receiver that is an exact list with spare capacity gets
 /// the append inline (`list::append_unwatched`), a leaf with no call.
 pub const AUX_LIST_APPEND: u32 = 1 << 10;
 
@@ -228,6 +234,28 @@ pub const NATIVE_ORD: u32 = 5;
 /// whose hit on an exact generator that is not running resumes it in this driver
 /// ([`generator::resume_from_call`]), as `ITER_NEXT_GEN` does.
 const NATIVE_NEXT: u32 = 6;
+/// A two-argument call of the builtin `isinstance` ([`Intrinsic::IsInstance`]): a
+/// `NATIVE_FUNCTION` plan whose generic variant answers `typeops::isinstance_quick`'s cases
+/// without the native call.
+pub const NATIVE_ISINSTANCE: u32 = 7;
+
+/// The inline answer of a `NATIVE_ISINSTANCE` hit for compiled tiers.
+///
+/// `TRUE`/`FALSE` bits from
+/// `typeops::isinstance_quick`, or `MISSING` when only the native body can decide (it then
+/// runs as for a `NATIVE_FUNCTION` plan). Allocates nothing and runs no Python.
+///
+/// # Safety
+/// `th` is the running thread.
+pub unsafe extern "C" fn isinstance_cached(th: *mut Thread, value: Value, class: Value) -> u64 {
+    // SAFETY: caller contract; the check reads types only.
+    let rt = unsafe { &*th.cast::<Rt>() };
+    match typeops::isinstance_quick(rt, value, class) {
+        Some(true) => Value::TRUE.to_bits(),
+        Some(false) => Value::FALSE.to_bits(),
+        None => Value::MISSING.to_bits(),
+    }
+}
 
 // The `aux` word of the Python forms (`CALL_PY_EXACT`, `CALL_METHOD_PY_EXACT`): the window in
 // the low byte, the callee's shape in two flags, the number of trailing defaults to fill
@@ -384,6 +412,50 @@ unsafe fn install_plan(
         Rt::from_thread(th).barrier(owner);
         quicken::install(th, at, plan.form, state);
     }
+    quicken::plans::installed(plan.form, variant(&plan));
+}
+
+/// The plan-statistics label of `plan`'s variant inside its form ([`quicken::plans`]).
+fn variant(plan: &Plan) -> &'static str {
+    match plan.form {
+        Op::CALL_PY_EXACT | Op::CALL_METHOD_PY_EXACT => {
+            if plan.aux & PY_GENERATOR != 0 {
+                "generator"
+            } else if plan.aux & PY_BOUND != 0 {
+                "bound"
+            } else if plan.aux & PY_CALLABLE != 0 {
+                "callable"
+            } else if plan.aux >> DEFAULTS_SHIFT != 0 {
+                "defaults"
+            } else {
+                "exact"
+            }
+        }
+        Op::CALL_NATIVE => match plan.aux {
+            NATIVE_FUNCTION => "function",
+            NATIVE_CLASS => "class",
+            CLASS_PY_INIT => "class_py_init",
+            CLASS_ALLOCATE_ONLY => "class_allocate_only",
+            NATIVE_LEN => "len",
+            NATIVE_ORD => "ord",
+            NATIVE_NEXT => "next",
+            NATIVE_ISINSTANCE => "isinstance",
+            _ => "?",
+        },
+        Op::CALL_METHOD_NATIVE => {
+            if plan.aux & AUX_LIST_APPEND != 0 {
+                "list_append"
+            } else if plan.aux == AUX_NO_SELF {
+                "no_self"
+            } else {
+                "method"
+            }
+        }
+        Op::CALL_BUILTIN_TYPE if plan.construct.is_some() => "construct",
+        Op::CALL_BUILTIN_TYPE => "type_of",
+        _ if plan.aux & PY_BOUND != 0 => "keywords_bound",
+        _ => "keywords",
+    }
 }
 
 /// The plan for `callee` called with `nargs` values in `window` (receiver included for
@@ -447,8 +519,9 @@ fn plan_call(
                 return None;
             };
             let version = receiver_type.version.get();
-            // `list.append(x)` gets the leaf append of `CALL_METHOD_NATIVE` (see there).
-            let append = if list::is_append(def) && nargs == 1 {
+            // `list.append(x)` gets the leaf append of `CALL_METHOD_NATIVE` (see there); a
+            // `SelfArg` window's `nargs` counts the receiver.
+            let append = if list::is_append(def, defining) && nargs == 2 {
                 AUX_LIST_APPEND
             } else {
                 0
@@ -483,11 +556,12 @@ fn plan_plain(rt: &Rt, callee: Value, nargs: usize) -> Option<Plan> {
         // `len(x)` / `ord(c)`: the fast variant may answer them inline.
         let kind = match descr::native_entry(callee) {
             Some(NativeEntry::Bound { bound, .. }) if !long_lived_receiver(bound) => return None,
-            Some(NativeEntry::Bound { def, .. }) if nargs == 1 => match def.intrinsic {
-                Some(Intrinsic::Len) => NATIVE_LEN,
-                Some(Intrinsic::Ord) => NATIVE_ORD,
-                Some(Intrinsic::Next) => NATIVE_NEXT,
-                None => NATIVE_FUNCTION,
+            Some(NativeEntry::Bound { def, .. }) => match (def.intrinsic, nargs) {
+                (Some(Intrinsic::Len), 1) => NATIVE_LEN,
+                (Some(Intrinsic::Ord), 1) => NATIVE_ORD,
+                (Some(Intrinsic::Next), 1) => NATIVE_NEXT,
+                (Some(Intrinsic::IsInstance), 2) => NATIVE_ISINSTANCE,
+                _ => NATIVE_FUNCTION,
             },
             _ => NATIVE_FUNCTION,
         };
@@ -541,6 +615,15 @@ fn plan_plain(rt: &Rt, callee: Value, nargs: usize) -> Option<Plan> {
     })
 }
 
+/// The plan-statistics label of a Python plan's receiver path (`PY_BOUND` or `PY_CALLABLE`).
+const fn receiver_variant(aux: u32) -> &'static str {
+    if aux & PY_BOUND != 0 {
+        "bound"
+    } else {
+        "callable"
+    }
+}
+
 /// The exact Python function a call of the non-function `callee` runs with a receiver
 /// prepended, with the plan flag and the `class_version` guard: an exact `method` bound to
 /// one (`f = obj.m; f(x)`), or an instance whose type's `__call__` is one (`obj(x)`).
@@ -583,7 +666,14 @@ fn python_aux(function: Gc<Function>, given: usize) -> Option<u32> {
 /// binder could raise or would collect anything (`*args`, `**kwargs`, keyword-only
 /// parameters, positional-only names, unknown names, too many keywords).
 fn plan_keywords(callee: Value, kwnames: Value, nargs: usize) -> Option<Plan> {
-    let function = Gc::<Function>::exact(callee)?;
+    // A bound `method` of such a function (`obj.m(k=v)`): its receiver is one more
+    // positional argument (`PY_BOUND`).
+    let (target, bound) = match Gc::<BoundMethod>::downcast(callee) {
+        Some(method) => (method.function(), true),
+        None => (callee, false),
+    };
+    let function = Gc::<Function>::exact(target)?;
+    let nargs = nargs + usize::from(bound);
     let names = Gc::<Tuple>::exact(kwnames)?;
     let arity = function.fast_arity();
     let count = tuple::len(names);
@@ -617,30 +707,51 @@ fn plan_keywords(callee: Value, kwnames: Value, nargs: usize) -> Option<Plan> {
     if (npos..first_default).any(|slot| covered & (1_u64 << slot) == 0) {
         return None;
     }
+    let aux = count as u32 | if bound { PY_BOUND } else { 0 };
     Some(Plan {
         perm,
-        ..Plan::new(
-            Op::CALL_KW_PY_EXACT,
-            function.version(),
-            count as u32,
-            callee,
-        )
+        ..Plan::new(Op::CALL_KW_PY_EXACT, function.version(), aux, target)
     })
 }
 
 // X was fetched to inspect the cache. Rewind only that payload before invoking the
 // canonical body; it must consume the same X once and retain the original fault PC.
 macro_rules! call_miss {
-    ($st:ident, $o:ident, $site:ident, $canonical:ident) => {{
+    ($st:ident, $o:ident, $site:ident, $tail:ident) => {{
         // A miss runs in the generic variant (D8); the X fetch above is local to `st`.
         generic!($st, $o);
         // SAFETY: the verified call has just fetched its X word; the site is live.
-        unsafe {
-            quicken::miss($st.th, $o.start(), &raw mut (*$site).state);
-            $st.pc = $st.pc.sub(1);
-            $canonical($st, $o)
-        }
+        unsafe { $tail($st, $o, $site) }
     }};
+}
+
+macro_rules! miss_tails {
+    ($(($tail:ident, $canonical:ident)),* $(,)?) => {$(
+        #[doc = concat!("A quickened call's miss: counts it, rewinds the X word and runs `", stringify!($canonical), "` once.")]
+        ///
+        /// Out of line: the canonical body is large and runs only on a miss, so the
+        /// quickened forms' generic variants (the hot path of the native call forms) stay
+        /// small.
+        ///
+        /// # Safety
+        /// Handler-body contract, in the generic variant; the call's X word was just fetched
+        /// and `site` is its live record.
+        #[cold]
+        #[inline(never)]
+        unsafe fn $tail(st: &mut St, o: impl Operands, site: *mut CallCache) -> Ctl {
+            // SAFETY: caller contract.
+            unsafe {
+                quicken::miss(st.th, o.start(), &raw mut (*site).state);
+                st.pc = st.pc.sub(1);
+                $canonical(st, o)
+            }
+        }
+    )*};
+}
+miss_tails! {
+    (miss_call, CALL),
+    (miss_call_method, CALL_METHOD),
+    (miss_call_kw, CALL_KW),
 }
 
 /// Where the receiver of a Python plan goes before the frame is pushed.
@@ -803,6 +914,7 @@ pub unsafe fn CALL_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
     if let Some(function) = Gc::<Function>::exact(callee) {
         let arity = function.fast_arity();
         if arity != NO_FAST_ARITY && usize::from(arity) == nargs && version != quicken::POISON {
+            quicken::plans::taken(Op::CALL_PY_EXACT, "exact");
             // SAFETY: an exact function taking exactly these positional arguments (F7).
             return unsafe { enter_exact(st, o, o.b(), nargs, callee, Receiver::Absent, 0) };
         }
@@ -812,12 +924,14 @@ pub unsafe fn CALL_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
             && callee == cached
             && function.version() == version
         {
+            quicken::plans::taken(Op::CALL_PY_EXACT, "defaults");
             // SAFETY: identity and version prove the planned arity and defaults.
             return unsafe { enter_exact(st, o, o.b(), nargs, callee, Receiver::Absent, fill) };
         }
         if aux & PY_GENERATOR != 0 && version != quicken::POISON {
             let code = function.code();
             if code.is_resumable() && call::takes_positionally(&code, nargs) {
+                quicken::plans::taken(Op::CALL_PY_EXACT, "generator");
                 let args = st.base.wrapping_add(o.b());
                 let value = slow!(
                     st,
@@ -838,6 +952,7 @@ pub unsafe fn CALL_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
             // the live type's `__call__` while its version holds): the record holds it weakly.
             && unsafe { frame_function(cached) }.version() == version
         {
+            quicken::plans::taken(Op::CALL_PY_EXACT, receiver_variant(aux));
             let fill = (aux >> DEFAULTS_SHIFT) as usize;
             // SAFETY: the guards prove the planned arity (receiver included) and defaults.
             return unsafe {
@@ -853,7 +968,7 @@ pub unsafe fn CALL_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
             };
         }
     }
-    call_miss!(st, o, site, CALL)
+    call_miss!(st, o, site, miss_call)
 }
 
 /// `CALL_METHOD_PY_EXACT`: the window layout recorded at specialisation (`NO_SELF` or a
@@ -882,6 +997,7 @@ pub unsafe fn CALL_METHOD_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
         if let Some(function) = Gc::<Function>::exact(callee) {
             let arity = function.fast_arity();
             if arity != NO_FAST_ARITY && usize::from(arity) == nargs && version != quicken::POISON {
+                quicken::plans::taken(Op::CALL_METHOD_PY_EXACT, "exact");
                 // SAFETY: an exact function taking exactly the window's values (F6, F7).
                 return unsafe { enter_exact(st, o, window, nargs, callee, Receiver::Absent, 0) };
             }
@@ -891,6 +1007,7 @@ pub unsafe fn CALL_METHOD_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
                 && callee == cached
                 && function.version() == version
             {
+                quicken::plans::taken(Op::CALL_METHOD_PY_EXACT, "defaults");
                 // SAFETY: identity and version prove the planned arity and defaults.
                 return unsafe {
                     enter_exact(st, o, window, nargs, callee, Receiver::Absent, fill)
@@ -904,6 +1021,7 @@ pub unsafe fn CALL_METHOD_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
                 // SAFETY: the shape guard proved `cached` live (see `CALL_PY_EXACT`).
                 && unsafe { frame_function(cached) }.version() == version
             {
+                quicken::plans::taken(Op::CALL_METHOD_PY_EXACT, receiver_variant(aux));
                 let fill = (aux >> DEFAULTS_SHIFT) as usize;
                 // SAFETY: the receiver takes the free NO_SELF slot at B; the guards prove
                 // the planned arity (receiver included) and defaults.
@@ -921,7 +1039,7 @@ pub unsafe fn CALL_METHOD_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
             }
         }
     }
-    call_miss!(st, o, site, CALL_METHOD)
+    call_miss!(st, o, site, miss_call_method)
 }
 
 /// `CALL_KW_PY_EXACT`: the cached Python function (identity and version guards; the
@@ -938,26 +1056,47 @@ pub unsafe fn CALL_KW_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
         (call_site(st, index), st.r(o.b() - 2))
     };
     // SAFETY: the live code owns the record; fields are read through the pointer.
-    let (version, count, cached) = unsafe { ((*site).version, (*site).aux, (*site).cached) };
-    if callee == cached {
-        // SAFETY: a keyword plan caches an exact function; identity proves the family.
-        let function = unsafe { frame_function(callee) };
+    let (version, aux, cached) = unsafe { ((*site).version, (*site).aux, (*site).cached) };
+    // `Some(receiver)`: the callee is the cached function (no receiver) or, for a `PY_BOUND`
+    // plan, a bound `method` of it.
+    let receiver = if aux & PY_BOUND == 0 {
+        (callee == cached).then_some(None)
+    } else {
+        Gc::<BoundMethod>::downcast(callee)
+            .filter(|bound| bound.function() == cached)
+            .map(|bound| Some(bound.receiver()))
+    };
+    if let Some(receiver) = receiver {
+        // SAFETY: a keyword plan caches an exact function, proven live by the identity
+        // guard (the callee itself, or the bound method's `__func__`).
+        let function = unsafe { frame_function(cached) };
         if function.version() == version {
             // SAFETY: the live record; the plan's permutation is immutable while installed.
             let perm = unsafe { (*site).perm };
+            quicken::plans::taken(
+                Op::CALL_KW_PY_EXACT,
+                if receiver.is_some() {
+                    "keywords_bound"
+                } else {
+                    "keywords"
+                },
+            );
+            let count = (aux & WINDOW_MASK) as usize;
             // SAFETY: identity and version prove the planned signature and permutation.
-            return unsafe { enter_keywords(st, o, callee, count as usize, perm) };
+            return unsafe { enter_keywords(st, o, cached, count, perm, receiver) };
         }
     }
-    call_miss!(st, o, site, CALL_KW)
+    call_miss!(st, o, site, miss_call_kw)
 }
 
-/// The frame push of [`CALL_KW_PY_EXACT`]: copies the `count` keyword values aside, writes
-/// the defaults of the parameters from the first keyword position on, then each keyword
-/// value into its parameter slot.
+/// The frame push of [`CALL_KW_PY_EXACT`]: copies the `count` keyword values aside, moves
+/// the positional values up one slot behind a `receiver`, writes the defaults of the
+/// parameters from the first keyword position on, then each keyword value into its
+/// parameter slot.
 ///
 /// # Safety
-/// As [`enter_exact`]; `func` passed [`plan_keywords`] for this site and is unchanged.
+/// As [`enter_exact`]; `func` passed [`plan_keywords`] for this site (with a receiver
+/// exactly when the plan is `PY_BOUND`) and is unchanged.
 #[inline(always)]
 unsafe fn enter_keywords(
     st: &mut St,
@@ -965,11 +1104,12 @@ unsafe fn enter_keywords(
     func: Value,
     count: usize,
     perm: [u8; MAX_KEYWORDS],
+    receiver: Option<Value>,
 ) -> Ctl {
     // SAFETY: caller contract: an exact function.
     let function = unsafe { frame_function(func) };
     let arity = usize::from(function.fast_arity());
-    let npos = o.c() - count;
+    let given = o.c() - count;
     let base = st.base.wrapping_add(o.b());
     // SAFETY: `st.th` is the running thread.
     let stack_end = unsafe { (*st.th).stack_end };
@@ -983,8 +1123,19 @@ unsafe fn enter_keywords(
     // SAFETY: the window holds `npos + count` values; every slot written lies below
     // `base + arity` (checked); nothing allocates before the header is complete.
     unsafe {
-        base.add(npos)
+        base.add(given)
             .copy_to_nonoverlapping(values.as_mut_ptr(), count);
+        let npos = if let Some(receiver) = receiver {
+            // Overlapping by all but one slot: moved from the top down, inline (no
+            // `memmove` call), as `enter_exact` does.
+            for index in (1..=given).rev() {
+                base.add(index).write_volatile(base.add(index - 1).read());
+            }
+            base.write(receiver);
+            given + 1
+        } else {
+            given
+        };
         if let Some(defaults) = Gc::<Tuple>::downcast(function.defaults()) {
             let defaults = tuple::as_slice(&defaults);
             let start = npos.max(arity.saturating_sub(defaults.len()));
@@ -1024,6 +1175,14 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         // SAFETY: B is the verified first argument of the one-argument window.
         && let Some(value) = intrinsic(cache.aux, unsafe { st.r(o.b()) })
     {
+        quicken::plans::taken(
+            Op::CALL_NATIVE,
+            if cache.aux == NATIVE_LEN {
+                "len"
+            } else {
+                "ord"
+            },
+        );
         // SAFETY: A is a verified register.
         unsafe { st.w(o.a(), value) };
         return Ctl::Next;
@@ -1042,16 +1201,37 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         && object.kind() == GenKind::Generator
         && matches!(object.state(), GenState::Created | GenState::Suspended)
     {
+        quicken::plans::taken(Op::CALL_NATIVE, "next");
         // SAFETY: the X word was fetched; the state allows a resume with `None`.
         return unsafe { generator::resume_from_call(st, o, object, o.a()) };
     }
     generic!(st, o);
+    // Under tracing or monitoring the native body runs, so `c_call`/`c_return` pair up.
+    if cache.aux == NATIVE_ISINSTANCE
+        && callee == cache.cached
+        && cache.version != quicken::POISON
+        // SAFETY: `st.th` is the running thread; only a plain field is read.
+        && !unsafe { VmThread::from_thread(st.th) }.tracing_active()
+    {
+        // SAFETY: B and B+1 are the verified arguments of the two-argument window; the
+        // check reads types only and the runtime borrow ends with it.
+        let found = unsafe {
+            typeops::isinstance_quick(&*st.th.cast::<Rt>(), st.r(o.b()), st.r(o.b() + 1))
+        };
+        if let Some(found) = found {
+            quicken::plans::taken(Op::CALL_NATIVE, "isinstance");
+            // SAFETY: A is a verified register.
+            unsafe { st.w(o.a(), if found { Value::TRUE } else { Value::FALSE }) };
+            return Ctl::Next;
+        }
+    }
     if callee == cache.cached {
         // A builtin function is checked first: its plan needs no class downcast.
         let (valid, class) = if cache.aux == NATIVE_FUNCTION
             || cache.aux == NATIVE_LEN
             || cache.aux == NATIVE_ORD
             || cache.aux == NATIVE_NEXT
+            || cache.aux == NATIVE_ISINSTANCE
         {
             (cache.version != quicken::POISON, None)
         } else {
@@ -1068,6 +1248,14 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
                 && (cache.aux == CLASS_PY_INIT || cache.aux == CLASS_ALLOCATE_ONLY)
             {
                 let init = (cache.aux == CLASS_PY_INIT).then_some(cache.init);
+                quicken::plans::taken(
+                    Op::CALL_NATIVE,
+                    if init.is_some() {
+                        "class_py_init"
+                    } else {
+                        "class_allocate_only"
+                    },
+                );
                 // SAFETY: both versions validate the cached object.__new__/init plan.
                 return unsafe {
                     call::class_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE, class, init)
@@ -1080,7 +1268,7 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             return Ctl::Next;
         }
     }
-    call_miss!(st, o, site, CALL)
+    call_miss!(st, o, site, miss_call)
 }
 
 /// The inline result of a `NATIVE_LEN` / `NATIVE_ORD` call on `argument`: `len` of an exact
@@ -1133,6 +1321,7 @@ pub unsafe fn CALL_BUILTIN_TYPE(st: &mut St, o: impl Operands) -> Ctl {
         && class.ty().version.get() == version
     {
         if let Some(construct) = construct {
+            quicken::plans::taken(Op::CALL_BUILTIN_TYPE, "construct");
             let args = st.base.wrapping_add(o.b());
             let value = slow!(
                 st,
@@ -1143,6 +1332,7 @@ pub unsafe fn CALL_BUILTIN_TYPE(st: &mut St, o: impl Operands) -> Ctl {
             unsafe { st.w(o.a(), value) };
             return Ctl::Next;
         }
+        quicken::plans::taken(Op::CALL_BUILTIN_TYPE, "type_of");
         // The plan without a constructor is `type(x)` (one argument, `type`'s own call).
         // SAFETY: the window holds the argument; reading a type's value never allocates.
         unsafe {
@@ -1152,7 +1342,7 @@ pub unsafe fn CALL_BUILTIN_TYPE(st: &mut St, o: impl Operands) -> Ctl {
         }
         return Ctl::Next;
     }
-    call_miss!(st, o, site, CALL)
+    call_miss!(st, o, site, miss_call)
 }
 
 /// Runs a cached class's direct constructor on the call window.
@@ -1217,6 +1407,7 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
                     // SAFETY: the store needs no barrier (tested just before).
                     && unsafe { list::append_unwatched(list, item) }
                 {
+                    quicken::plans::taken(Op::CALL_METHOD_NATIVE, "list_append");
                     // SAFETY: A is a verified register.
                     unsafe { st.w(o.a(), Value::NONE) };
                     return Ctl::Next;
@@ -1224,10 +1415,15 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
                 // Growth or a watched heap store runs in the generic variant (D8), straight through
                 // `list::append` rather than the descriptor's entry decoding.
                 generic!(st, o);
+                quicken::plans::taken(Op::CALL_METHOD_NATIVE, "list_append_grow");
                 let _ = slow!(st, o, list_append(st.th, list, item));
                 // SAFETY: A is a verified register; a failed append never reaches it.
                 unsafe { st.w(o.a(), Value::NONE) };
                 return Ctl::Next;
+            }
+            // SAFETY: the verified method window and X word are as in CALL_METHOD.
+            if let Some(result) = unsafe { join_generator(st, o, callee) } {
+                return result;
             }
             // A NO_SELF window's arguments start after the empty receiver slot.
             let (args, nargs) = if no_self {
@@ -1241,7 +1437,45 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             return Ctl::Next;
         }
     }
-    call_miss!(st, o, site, CALL_METHOD)
+    call_miss!(st, o, site, miss_call_method)
+}
+
+/// Uses the same driver for an exact generator fed to exact `str.join` with the JIT on.
+/// All other calls, including reentrant calls on a running generator, take the normal path.
+///
+/// # Safety
+/// A verified `CALL_METHOD` window, its payload fetched.
+#[inline(always)]
+unsafe fn join_generator(st: &mut St, o: impl Operands, callee: Value) -> Option<Ctl> {
+    if o.c() != 1 {
+        return None;
+    }
+    // SAFETY: caller contract.
+    let (object, vm) = unsafe {
+        Gc::<Str>::exact(st.r(o.b()))?;
+        (
+            AnyGen::downcast(st.r(o.b() + 1))?,
+            VmThread::from_thread(st.th),
+        )
+    };
+    if !vm.config().jit
+        || vm.tracing_active()
+        || vm.rt.heap().alloc_observed()
+        || object.kind() != GenKind::Generator
+        || !matches!(object.state(), GenState::Created | GenState::Suspended)
+        || !matches!(descr::native_entry(callee), Some(NativeEntry::Unbound { def, owner })
+            if def.name == "join" && owner == vm.rt.ty(BuiltinType::Str))
+    {
+        return None;
+    }
+    if o.fast() {
+        return Some(Ctl::Exit(crate::slow::BAIL));
+    }
+    // SAFETY: only the generic variant reaches here; the call and generator passed the checks.
+    unsafe {
+        crate::slow::publish(st, o);
+        generator::resume_join(st, o, object)
+    }
 }
 
 /// `list.append(item)` that may grow the list's storage (`list::append`).
@@ -1256,8 +1490,10 @@ unsafe extern "C" fn list_append(th: *mut Thread, list: Gc<List>, item: Value) -
     unit_to_abi(list::append(rt, list, item))
 }
 
-/// The body of a cached method descriptor on `args[0]` and the rest of `args`, or of a cached
-/// builtin function on `args` (a `NO_SELF` window): directly when the arguments fit its shape,
+/// Calls the body of a cached method descriptor or builtin function.
+///
+/// A descriptor gets `args[0]` and the rest of `args`, a builtin function `args` (a
+/// `NO_SELF` window): directly when the arguments fit its shape,
 /// else through the generic call (CPython's errors).
 ///
 /// # Safety
@@ -1280,6 +1516,14 @@ pub unsafe extern "C" fn native_method_cached(
         Some(NativeEntry::Bound { def, bound }) => descr::call_def(rt, def, bound, args),
         None => None,
     };
+    quicken::plans::taken(
+        Op::CALL_METHOD_NATIVE,
+        if direct.is_some() {
+            "native_direct"
+        } else {
+            "native_generic"
+        },
+    );
     to_abi(direct.unwrap_or_else(|| {
         descr::call_native(
             rt,
@@ -1330,6 +1574,14 @@ pub unsafe extern "C" fn native_cached(
             },
             None => None,
         };
+        quicken::plans::taken(
+            Op::CALL_NATIVE,
+            if direct.is_some() {
+                "native_direct"
+            } else {
+                "native_generic"
+            },
+        );
         direct.unwrap_or_else(|| {
             descr::call_native(
                 rt,

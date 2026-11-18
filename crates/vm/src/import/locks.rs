@@ -24,7 +24,7 @@ struct ModuleLock {
 
 /// What [`ModuleLocks::try_take`] did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Take {
+pub enum Take {
     /// The calling thread holds the lock now.
     Taken,
     /// Waiting would deadlock: the lock's owner waits, directly or not, for the caller.

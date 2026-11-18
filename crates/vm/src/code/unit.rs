@@ -88,32 +88,30 @@ pub fn to_unit(vm: &VmThread, code: Gc<Code>) -> Option<CodeUnit> {
         slot_names: code.slot_names().to_vec(),
         cells: code.cells().to_vec(),
         sites: Sites {
-            attr: code.attr_names.as_slice().to_vec(),
-            global: code.global_names.as_slice().to_vec(),
+            attr: code.block_table(&code.attr_names).to_vec(),
+            global: code.block_table(&code.global_names).to_vec(),
             call: code
-                .call_kwnames
-                .as_slice()
+                .block_table(&code.call_kwnames)
                 .iter()
                 .map(|&index| CallSite {
                     kwnames: (index != NO_KWNAMES).then(|| ConstIdx::new(index)),
                 })
                 .collect(),
             item: code.item_count.get(),
-            iter: code.iter_kinds.as_slice().to_vec(),
+            iter: code.block_table(&code.iter_kinds).to_vec(),
         },
         exceptions: code.exceptions().to_vec(),
-        positions: code.positions().to_vec(),
+        positions: code.positions().into_owned(),
         loops: code.loops().to_vec(),
         docstring: (code.docstring_index() != NO_DOCSTRING)
             .then(|| ConstIdx::new(code.docstring_index())),
-        live_tops: if code.live_tops_wide.is_empty() {
-            code.live_tops_narrow
-                .as_slice()
+        live_tops: if code.narrow_tops() {
+            code.block_table(&code.live_tops_narrow)
                 .iter()
                 .map(|&top| u16::from(top))
                 .collect()
         } else {
-            code.live_tops_wide.as_slice().to_vec()
+            code.block_table(code.live_tops_wide()).to_vec()
         },
     })
 }
@@ -121,7 +119,7 @@ pub fn to_unit(vm: &VmThread, code: Gc<Code>) -> Option<CodeUnit> {
 /// The [`Role`] of every constant of `code`; `None` when an operand is out of range.
 fn roles(code: Gc<Code>) -> Option<Vec<Role>> {
     let mut roles = vec![Role::Value; code.consts().len()];
-    for &index in code.call_kwnames.as_slice() {
+    for &index in code.block_table(&code.call_kwnames) {
         if index != NO_KWNAMES {
             *roles.get_mut(index as usize)? = Role::KwNames;
         }

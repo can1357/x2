@@ -19,9 +19,9 @@
 )]
 
 use abi::{Ctl, FUNC_SLOT, Ins, Op, St, Thread, Value};
-use objects::{Gc, Rt};
 use objects::dict::{self, Dict};
 use objects::string::Str;
+use objects::{Gc, Rt};
 
 use super::access::LOAD_GLOBAL;
 use crate::code::{GlobalCache, global_site};
