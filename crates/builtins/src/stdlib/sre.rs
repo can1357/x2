@@ -10,6 +10,7 @@ use objects::{
 use vm::{TypeKey, VmThread};
 
 mod engine;
+mod prefix;
 mod validate;
 use engine::{Hit, Mode};
 
@@ -47,13 +48,14 @@ const S_BUSY: usize = 7;
 struct PatternData {
     code: Vec<u32>,
     code_hash: i64,
+    prefix: Option<prefix::Prefix>,
 }
 
-// SAFETY: the payload owns only scalar code words, with no GC edges. Dropping its
-// vector releases Rust storage and never accesses a Python object.
+// SAFETY: the bytecode and search prefix own only scalar Rust storage, with no GC edges.
 unsafe impl native::NativeObject for PatternData {
     fn external_bytes(&self) -> usize {
         self.code.capacity() * size_of::<u32>()
+            + self.prefix.as_ref().map_or(0, prefix::Prefix::external_bytes)
     }
 }
 
@@ -66,6 +68,15 @@ impl Code<'_> {
 
     fn get(self, index: usize) -> Option<u32> {
         self.0.get(index).copied()
+    }
+
+    // Validation bounds the leading INFO block; its contents are only hints.
+    fn entry(self) -> usize {
+        if self.get(0) == Some(14) {
+            1 + self.0[1] as usize
+        } else {
+            0
+        }
     }
 }
 
@@ -121,6 +132,14 @@ impl Subject {
             Self::Array(value) => u32::from(value[index]),
         }
     }
+    fn narrow(&self) -> Option<&[u8]> {
+        match self {
+            Self::Text(value) => string::narrow_units(value),
+            Self::Bytes(value) => Some(bytes::as_bytes(value)),
+            Self::Array(value) => Some(value),
+        }
+    }
+
     const fn is_bytes(&self) -> bool {
         !matches!(self, Self::Text(_))
     }
@@ -331,11 +350,11 @@ fn execute(
     mode: Mode,
     advance: bool,
 ) -> PyResult<Option<Hit>> {
-    let code = Code(&compiled(&pattern).code);
+    let data = compiled(&pattern);
     let groups = integer(field(rt, pattern, P_GROUPS));
     // SAFETY: the native caller's runtime is the prefix of its VM thread.
     let vm = unsafe { VmThread::from_rt(rt) };
-    engine::run(vm, code, input, pos, end, groups, mode, advance)
+    engine::run(vm, data, input, pos, end, groups, mode, advance)
 }
 
 fn make_match(
@@ -551,6 +570,12 @@ impl Cursor {
             self.advance,
         )?;
         if let Some(hit) = &hit {
+            // Short, frequent matches may never reach a poll within an individual
+            // search. Bulk findall/split/sub still checkpoint as their cursor moves.
+            if self.position / 4096 != hit.end / 4096 {
+                // SAFETY: these methods execute on the VM owning this runtime.
+                unsafe { VmThread::from_rt(rt) }.service_poll()?;
+            }
             self.position = hit.end;
             self.advance = hit.start == hit.end;
         }
@@ -757,6 +782,94 @@ fn replacement(rt: &mut Rt, pattern: Value, value: Value) -> PyResult<Replacemen
     }
 }
 
+// For immutable, compatible one-byte literals, retain spans instead of allocating
+// a Python substring and two Python list entries per replacement. The final copy
+// fills a single unpublished result. Mutable replacements and callables stay on the
+// general path: Python code can change them between matches.
+fn literal_sub(
+    rt: &mut Rt,
+    pattern: Value,
+    input: &Subject,
+    replacement: Value,
+    count: isize,
+) -> PyResult<Option<(Value, usize)>> {
+    let text = Gc::<string::Str>::exact(replacement);
+    let bytes = Gc::<bytes::Bytes>::downcast(replacement)
+        .filter(|_| rt.is_exact(replacement, BuiltinType::Bytes));
+    let literal = match (input, &text, &bytes) {
+        (Subject::Text(source), Some(repl), _)
+            if string::is_ascii(*source) && string::is_ascii(*repl) =>
+        {
+            string::narrow_units(repl).expect("ASCII string")
+        }
+        (Subject::Bytes(_) | Subject::Array(_), _, Some(repl)) => bytes::as_bytes(repl),
+        _ => return Ok(None),
+    };
+    let source = input.narrow().expect("one-byte subject");
+    let mut cursor = Cursor::new(0, source.len());
+    let mut spans = Vec::new();
+    let mut removed = 0;
+    while count == 0 || (spans.len() as isize) < count {
+        let Some(hit) = cursor.next(rt, pattern, input)? else {
+            break;
+        };
+        spans
+            .try_reserve(1)
+            .map_err(|_| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
+        removed += hit.end - hit.start;
+        spans.push(hit.start..hit.end);
+    }
+    let n = spans.len();
+    if n == 0 {
+        return Ok(Some((input.slice(rt, 0, source.len())?, 0)));
+    }
+    if n == 1 && removed == source.len() {
+        return Ok(Some((replacement, 1)));
+    }
+    let Some(length) = n
+        .checked_mul(literal.len())
+        .and_then(|size| size.checked_add(source.len() - removed))
+        .filter(|&size| isize::try_from(size).is_ok())
+    else {
+        return Err(rt.raise(
+            Exc::OverflowError,
+            if text.is_some() {
+                "join() result is too long for a Python string"
+            } else {
+                "join() result is too long"
+            },
+        ));
+    };
+    let fill = |out: &mut [u8]| {
+        let mut previous = 0;
+        let mut dest = 0;
+        for span in spans {
+            let chunk = &source[previous..span.start];
+            out[dest..dest + chunk.len()].copy_from_slice(chunk);
+            dest += chunk.len();
+            out[dest..dest + literal.len()].copy_from_slice(literal);
+            dest += literal.len();
+            previous = span.end;
+        }
+        out[dest..].copy_from_slice(&source[previous..]);
+    };
+    let result = if text.is_some() {
+        string::from_ascii_fn(rt, length, fill)?
+    } else {
+        bytes::from_fn(rt, length, fill)?
+    };
+    Ok(Some((result, n)))
+}
+
+fn sub_result(rt: &mut Rt, result: Value, replaced: usize, with_count: bool) -> PyResult<Value> {
+    if with_count {
+        let count = int::from_i64(rt, replaced as i64)?;
+        tuple::from_slice(rt, &[result, count])
+    } else {
+        Ok(result)
+    }
+}
+
 fn substitute(
     rt: &mut Rt,
     this: Value,
@@ -773,6 +886,11 @@ fn substitute(
     };
     let replacement = self::replacement(rt, this, replacement)?;
     let input = checked_subject(rt, this, source)?;
+    if let Replacement::Literal(value) = replacement
+        && let Some((result, n)) = literal_sub(rt, this, &input, value, count)?
+    {
+        return sub_result(rt, result, n, with_count);
+    }
     let mut cursor = Cursor::new(0, input.len());
     let pieces = list::from_slice(rt, &[])?;
     let target = Gc::<list::List>::exact(pieces).expect("list");
@@ -806,12 +924,7 @@ fn substitute(
     let empty = input.slice(rt, 0, 0)?;
     let method = get_attr(rt, empty, "join")?;
     let result = call::call(rt, method, &[pieces], Value::NONE)?;
-    if with_count {
-        let count = int::from_i64(rt, replaced as i64)?;
-        tuple::from_slice(rt, &[result, count])
-    } else {
-        Ok(result)
-    }
+    sub_result(rt, result, replaced as usize, with_count)
 }
 fn pattern_sub(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     substitute(rt, this, args, names, false)
@@ -1294,6 +1407,7 @@ fn compile(rt: &mut Rt, _this: Value, args: &[Value], names: Value) -> PyResult<
         &mut vm.rt,
         ty,
         PatternData {
+            prefix: prefix::Prefix::compile(Code(&words), groups as usize),
             code: words,
             code_hash,
         },

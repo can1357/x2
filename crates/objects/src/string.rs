@@ -809,7 +809,7 @@ const fn sipround(v: &mut [u64; 4]) {
 /// The code units of a width-1 (Latin-1) string; `None` for a wider one. The string is
 /// immutable and its storage never moves, so the view stays valid while `text` is held.
 #[inline]
-pub(crate) fn narrow_units(text: &Gc<Str>) -> Option<&[u8]> {
+pub fn narrow_units(text: &Gc<Str>) -> Option<&[u8]> {
     text.narrow()
 }
 

@@ -156,6 +156,39 @@ for operation, expected in [
 }
 
 #[test]
+fn executable_prefixes_preserve_order_bounds_and_captures() {
+    let mut vm = interpreter(vm::Driver::Match, gc::Stress::On);
+    run(
+        &mut vm,
+        r#"
+import re, _sre
+# Structurally valid INFO claiming the wrong literal and minimum width.
+p = _sre.compile(None, 0, [14, 8, 3, 90, 90, 1, 1, 113, 0, 16, 120, 1], 0, {}, ())
+assert p.search('ax').span() == (1, 2)
+p = re.compile(b'ab[\xffz]|b[xy]c')
+s = b'q' * 4095 + b'ab\xffbxcabyc'
+assert p.findall(s) == [b'ab\xff', b'bxc', b'byc']
+assert p.search(s, 4096, 4100) is None
+assert p.search(s, 4095, 4098).span() == (4095, 4098)
+assert re.findall('éq|r[éø]', 'xéqrø') == ['éq', 'rø']
+assert re.findall('éq|r[éø]', '🍎éqrø') == ['éq', 'rø']
+assert re.findall('a[^b]|Ωb', 'aΩabΩb') == ['aΩ', 'Ωb']
+assert re.findall('ab|abcd', 'abcdab') == ['ab', 'ab']
+assert re.findall('abcd|ab', 'abxabcd') == ['ab', 'abcd']
+assert re.findall('(?:ab|bc)d', 'ababdxbcd') == ['abd', 'bcd']
+assert re.findall('(ab|bc)(d)?', 'abxbcd') == [('ab', ''), ('bc', 'd')]
+assert re.findall('ab|', 'ab') == ['ab', '']
+assert re.findall('[a-c]{2,4}c', 'aaccbcbcc') == ['aacc', 'bcbcc']
+assert re.subn('<[^>]{0,3}>', 'X', 'q<ab><long><>z') == ('qX<long>Xz', 2)
+assert re.findall('<[^>]+?>', '<><ok><x>') == ['<ok>', '<x>']
+assert re.subn(br'\|[^|]+\|', b'', b'|ab||c|z|') == (b'z|', 2)
+assert re.subn('(?=x)|x', 'yy', 'xyx', count=3) == ('yyyyyyyx', 3)
+assert re.subn('a', 'b', 'aaaa', count=-1) == ('aaaa', 0)
+"#,
+    );
+}
+
+#[test]
 fn explicit_stack_handles_long_subjects_and_interrupts() {
     let mut vm = interpreter(vm::Driver::Threaded, gc::Stress::On);
     run(
@@ -176,18 +209,23 @@ assert re.fullmatch(r'(?:a|ab)++c', 'abc') is None, "SRE case: re.fullmatch(r'(?
     }));
     let globals = run(
         &mut vm,
-        "import re\npattern = re.compile('(a+)+$')\nsubject = 'a' * 30 + '!'\n",
+        "import re\npattern = re.compile('(a+)+$')\nsubject = 'a' * 30 + '!'\nprobe = re.compile('ab[cd]|d[bc]a')\nhaystack = 'x' * 10000\n",
     );
     let namespace = Gc::<dict::Dict>::exact(globals).expect("dict");
-    let pattern_key = intern::intern_static(&mut vm.rt, "pattern").expect("key");
-    let subject_key = intern::intern_static(&mut vm.rt, "subject").expect("key");
-    let pattern = dict::getitem(&mut vm.rt, namespace, pattern_key).expect("pattern");
-    let subject = dict::getitem(&mut vm.rt, namespace, subject_key).expect("subject");
-    let name = intern::intern_static(&mut vm.rt, "fullmatch").expect("name");
-    let method = objects::attribute::getattr(&mut vm.rt, pattern, name).expect("method");
-    vm.rt.th.request_poll(abi::Thread::POLL_SIGNAL);
-    assert!(objects::call::call(&mut vm.rt, method, &[subject], abi::Value::NONE).is_err());
-    assert!(vm.rt.catch(objects::Exc::KeyboardInterrupt));
+    for (pattern, subject, method) in [
+        ("pattern", "subject", "fullmatch"),
+        ("probe", "haystack", "search"),
+    ] {
+        let pattern_key = intern::intern_static(&mut vm.rt, pattern).expect("key");
+        let subject_key = intern::intern_static(&mut vm.rt, subject).expect("key");
+        let pattern = dict::getitem(&mut vm.rt, namespace, pattern_key).expect("pattern");
+        let subject = dict::getitem(&mut vm.rt, namespace, subject_key).expect("subject");
+        let name = intern::intern_static(&mut vm.rt, method).expect("name");
+        let method = objects::attribute::getattr(&mut vm.rt, pattern, name).expect("method");
+        vm.rt.th.request_poll(abi::Thread::POLL_SIGNAL);
+        assert!(objects::call::call(&mut vm.rt, method, &[subject], abi::Value::NONE).is_err());
+        assert!(vm.rt.catch(objects::Exc::KeyboardInterrupt));
+    }
 }
 
 #[test]

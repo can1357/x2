@@ -3,7 +3,7 @@
 use objects::{Exc, PyResult};
 use vm::VmThread;
 
-use super::{Code, Subject};
+use super::{Code, PatternData, Subject};
 
 // SAFETY: these declarations use the standard C ctype signatures. The wrappers
 // below pass only unsigned-byte values, as required by that API.
@@ -284,7 +284,7 @@ fn charset_loc_ignore(
     Some(!ok)
 }
 
-fn unit(code: Code<'_>, pc: usize, ch: u32) -> Option<bool> {
+pub(super) fn unit(code: Code<'_>, pc: usize, ch: u32) -> Option<bool> {
     let op = code.get(pc)?;
     let arg = code.get(pc + 1).unwrap_or(0);
     Some(match op {
@@ -327,6 +327,32 @@ fn unit(code: Code<'_>, pc: usize, ch: u32) -> Option<bool> {
     })
 }
 
+// A complemented literal (including dot's implicit newline exclusion) repeats up to
+// its delimiter. Work in poll-sized chunks, just as the scalar repeat loop does.
+fn until_byte(
+    vm: &mut VmThread,
+    bytes: &[u8],
+    mut pos: usize,
+    end: usize,
+    excluded: u32,
+    steps: &mut usize,
+) -> PyResult<usize> {
+    let needle = u8::try_from(excluded).ok().map(|b| [b]);
+    while pos < end {
+        let limit = (pos + (4096 - (*steps & 4095))).min(end);
+        let found = needle.and_then(|b| xutf::find::<xutf::Utf8>(&bytes[pos..limit], &b));
+        *steps += found.map_or(limit - pos, |offset| offset + 1);
+        if *steps & 4095 == 0 {
+            vm.service_poll()?;
+        }
+        if let Some(offset) = found {
+            return Ok(pos + offset);
+        }
+        pos = limit;
+    }
+    Ok(pos)
+}
+
 /// Runs a match without using the native call stack for pattern nesting or repeats.
 #[expect(
     clippy::too_many_arguments,
@@ -334,7 +360,7 @@ fn unit(code: Code<'_>, pc: usize, ch: u32) -> Option<bool> {
 )]
 pub(super) fn run(
     vm: &mut VmThread,
-    code: Code<'_>,
+    pattern: &PatternData,
     subject: &Subject,
     start: usize,
     end: usize,
@@ -346,13 +372,12 @@ pub(super) fn run(
         return Ok(None);
     }
     let mut steps = 0usize;
-    let entry = if code.get(0) == Some(14) {
-        1usize.checked_add(code.get(1).unwrap_or(0) as usize)
+    let code = Code(&pattern.code);
+    let entry = code.entry();
+    let filter = if matches!(mode, Mode::Search) {
+        pattern.prefix.as_ref()
     } else {
-        Some(0)
-    };
-    let Some(entry) = entry.filter(|entry| *entry < code.len()) else {
-        return Err(vm.rt.raise(Exc::RuntimeError, "invalid SRE code"));
+        None
     };
     let last_start = if matches!(mode, Mode::Search) {
         end
@@ -361,14 +386,32 @@ pub(super) fn run(
     };
     let mut state = State {
         pos: start,
-        marks: vec![None; groups * 2],
+        marks: Vec::new(),
         lastindex: None,
         tasks: Vec::new(),
     };
     let mut alternatives = Vec::<State>::new();
-    for beginning in start..=last_start {
+    let mut beginning = start;
+    while beginning <= last_start {
+        if let Some(prefix) = filter {
+            let Some((found, complete_width)) = prefix.find(vm, subject, beginning, end, &mut steps)?
+            else {
+                break;
+            };
+            beginning = found;
+            if let Some(width) = complete_width {
+                // Exact plans consume at least one unit and do not have captures.
+                return Ok(Some(Hit {
+                    start: found,
+                    end: found + width,
+                    marks: state.marks,
+                    lastindex: None,
+                }));
+            }
+        }
         state.pos = beginning;
-        state.marks.fill(None);
+        state.marks.clear();
+        state.marks.resize(groups * 2, None);
         state.lastindex = None;
         state.tasks.clear();
         state.tasks.push(Task::Code {
@@ -542,22 +585,34 @@ pub(super) fn run(
                             next += 1;
                         }
                         7 => {
-                            let mut branches = Vec::new();
+                            let depth = alternatives.len();
+                            let mut first = None;
                             pc += 1;
-                            while code.get(pc).unwrap_or(0) != 0 {
-                                let skip = code.get(pc).unwrap_or(0) as usize;
-                                if skip == 0 || pc + skip >= code.len() {
-                                    return Err(vm.rt.raise(Exc::RuntimeError, "invalid SRE code"));
+                            while code.0[pc] != 0 {
+                                steps += 1;
+                                if steps & 4095 == 0 {
+                                    vm.service_poll()?;
                                 }
-                                branches.push(pc + 1);
-                                pc += skip;
-                            }
-                            if let Some((&first, rest)) = branches.split_first() {
-                                for &branch in rest.iter().rev() {
+                                let branch = pc + 1;
+                                pc += code.0[pc] as usize;
+                                // Only prune on plain literal leading units. Other
+                                // branches, including nullable ones, keep VM ordering.
+                                if code.get(branch) == Some(16)
+                                    && (state.pos == end
+                                        || subject.at(state.pos) != code.0[branch + 1])
+                                {
+                                    continue;
+                                }
+                                if first.is_none() {
+                                    first = Some(branch);
+                                } else {
                                     let mut alternative = state.clone();
                                     alternative.tasks.push(Task::Code { pc: branch, stop });
                                     alternatives.push(alternative);
                                 }
+                            }
+                            alternatives[depth..].reverse();
+                            if let Some(first) = first {
                                 next = first;
                             } else {
                                 failed = true;
@@ -655,20 +710,37 @@ pub(super) fn run(
                             let limit = beginning.saturating_add(max).min(end);
                             let minimum = beginning.saturating_add(min);
                             let target = if op == 26 { minimum.min(limit) } else { limit };
-                            while state.pos < target {
-                                steps += 1;
-                                if steps & 4095 == 0 {
-                                    vm.service_poll()?;
+                            let excluded = match code.get(pc + 4) {
+                                Some(2) => Some(10),
+                                Some(20) => code.get(pc + 5),
+                                _ => None,
+                            };
+                            if let (Some(delimiter), Some(bytes)) = (excluded, subject.narrow()) {
+                                state.pos =
+                                    until_byte(vm, bytes, state.pos, target, delimiter, &mut steps)?;
+                            } else {
+                                while state.pos < target {
+                                    steps += 1;
+                                    if steps & 4095 == 0 {
+                                        vm.service_poll()?;
+                                    }
+                                    if !unit(code, pc + 4, subject.at(state.pos)).unwrap_or(false) {
+                                        break;
+                                    }
+                                    state.pos += 1;
                                 }
-                                if !unit(code, pc + 4, subject.at(state.pos)).unwrap_or(false) {
-                                    break;
-                                }
-                                state.pos += 1;
                             }
                             if state.pos < minimum {
                                 failed = true;
                             } else {
-                                if op == 24 && state.pos > minimum {
+                                // No shorter greedy run can expose its own excluded
+                                // delimiter, or improve a terminal success/fullmatch.
+                                let terminal = state.tasks.is_empty() && code.get(after) == Some(1);
+                                let delimiter_tail = after < stop
+                                    && excluded.is_some()
+                                    && code.get(after) == Some(16)
+                                    && code.get(after + 1) == excluded;
+                                if op == 24 && state.pos > minimum && !terminal && !delimiter_tail {
                                     let mut alternative = state.clone();
                                     alternative.pos -= 1;
                                     alternative.tasks.push(Task::OneLess {
@@ -738,6 +810,7 @@ pub(super) fn run(
                 }
             }
         }
+        beginning += 1;
     }
     Ok(None)
 }

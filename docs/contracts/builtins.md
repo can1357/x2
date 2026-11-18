@@ -282,6 +282,9 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
 - **`_pickle`**: global names are mangled (`A.__B` → `A._A__B`) before lookup and output.
 - **`_sre`**: `Pattern.prefixmatch`/`Scanner.prefixmatch` (`match` is an alias whose
   argument errors name `prefixmatch`); locale-ignoring sets test both cases per member.
+  Searches skip only starts ruled out by the executable pattern, not by caller-supplied
+  `INFO` hints. Fixed-width, capture-free literal/class alternatives can finish in the
+  one-byte scanner; other candidates resume the backtracking engine.
 - **`_struct`**: `Zf`/`Zd`, non-ASCII formats raise `ValueError`, `__new__` compiles the
   format (subclass `__init__` arguments only warn), explicit re-`__init__` warns
   `FutureWarning`, `format`/`size` are members, clinic-style `pack`/`pack_into` errors.
