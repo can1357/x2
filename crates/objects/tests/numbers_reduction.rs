@@ -155,7 +155,7 @@ fn integer_size_counts_its_actual_tag_or_heap_and_external_storage() {
         int::to_i64(size).expect("small allocation") as usize,
         typeops::allocation_size(&runtime, value)
     );
-    // 2**200 is boxed: the heap object plus the number's external storage.
+    // 2**200's limbs are part of the object, not an external allocation.
     let result = int::from_str_radix(
         &mut runtime,
         "1606938044258990275541962092341162602522202993782792835301376",
@@ -164,8 +164,17 @@ fn integer_size_counts_its_actual_tag_or_heap_and_external_storage() {
     let value = runtime.ok(result);
     let result = method(&mut runtime, value, "__sizeof__");
     let size = runtime.ok(result);
+    assert_eq!(
+        int::to_i64(size).expect("inline allocation") as usize,
+        typeops::allocation_size(&runtime, value)
+    );
+
+    let digits = format!("1{}", "0".repeat(128));
+    let result = int::from_str_radix(&mut runtime, &digits, 16);
+    let value = runtime.ok(result);
+    let result = method(&mut runtime, value, "__sizeof__");
     assert!(
-        int::to_i64(size).expect("small allocation") as usize
+        int::to_i64(runtime.ok(result)).expect("external allocation") as usize
             > typeops::allocation_size(&runtime, value)
     );
 }

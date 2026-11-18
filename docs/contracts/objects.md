@@ -12,7 +12,7 @@ Each starts with `GcHeader`. Details and pitfalls are in the reports named.
 |---|---|---|
 | `Str` | `hash: i64` (-1 = unknown), `len` in code points, `state` (unit width and flags). Ordinary strings keep their canonical units and zero terminator inline. Concatenation may share append storage across immutable prefixes; C exports retain a stable, zero-terminated view of the individual prefix. | 02 §4.1 |
 | `Bytes` | `hash`, `len`, inline payload | 02 §4.1 |
-| `BigInt` | header `aux` 0: the value inline as an `i128` (every value that fits; no memory outside the heap); `aux` 1: a boxed `num-bigint` number plus its external byte count | 01 §4.6 |
+| `BigInt` | `aux` 0: inline `i128`; `aux` 1: `num-bigint` with external digits; otherwise a signed limb count with up to eight inline `u64` limbs | 01 §4.6 |
 | `List` | `len`, `cap`, `items: *mut Value` | 03 §4.3 |
 | `Tuple` | `len`, inline `Value`s | 03 §4.3 |
 | `Dict` | compact ordered: index table (1/2/4/8-byte indices) + insertion-ordered entries `{hash, key, value}`; string-only variant omits per-entry hash; `keys_version: u32` bumped on any key insert/delete | 03 §4.1 |

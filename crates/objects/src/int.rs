@@ -31,10 +31,12 @@ pub(crate) fn numeric_space(cp: u32) -> bool {
 
 /// Header `aux` for the arbitrary-precision representation.
 const WIDE: u32 = 1;
+/// Sign bit of an inline magnitude's `aux`; the other bits hold its limb count.
+const NEGATIVE: u32 = 1 << 31;
 
 /// Heap integer storage; exact immediate integers never use this family. The header is
-/// followed by two words (low, high) for `i128`, or by the owned [`Integer`] itself for
-/// wider numbers. Only the latter's digits need a separate allocation.
+/// followed by two words for `i128`, an inline magnitude of up to eight limbs, or an owned
+/// [`Integer`] with a separate digit allocation.
 #[repr(C)]
 pub struct BigInt {
     header: GcHeader,
@@ -55,10 +57,10 @@ unsafe impl HeapObject for BigInt {
     const OWNS_EXTERNAL: bool = true;
 
     fn size(&self) -> usize {
-        if self.header.aux() == WIDE {
-            WIDE_SIZE
-        } else {
-            INLINE_SIZE
+        match self.header.aux() {
+            0 => INLINE_SIZE,
+            WIDE => WIDE_SIZE,
+            aux => size_of::<Self>() + (aux & !NEGATIVE) as usize * size_of::<u64>(),
         }
     }
 
@@ -82,11 +84,22 @@ impl BigInt {
     /// The value, when it fits `i128` (then it is always stored inline).
     #[inline(always)]
     pub fn inline(&self) -> Option<i128> {
-        (self.header.aux() != WIDE).then(|| {
+        (self.header.aux() == 0).then(|| {
             // SAFETY: `allocate_inline` wrote two aligned words immediately after the header.
             let [low, high] = unsafe { self.payload().cast::<[u64; 2]>().read() };
             (u128::from(high) << 64 | u128::from(low)) as i128
         })
+    }
+
+    fn magnitude(&self) -> Option<(bool, &[u64])> {
+        let aux = self.header.aux();
+        let len = (aux & !NEGATIVE) as usize;
+        if len < 2 {
+            return None;
+        }
+        // SAFETY: `allocate_limbs` initialized all `len` words before publishing this tag.
+        let words = unsafe { core::slice::from_raw_parts(self.payload().cast::<u64>(), len) };
+        Some((aux & NEGATIVE != 0, words))
     }
 
     /// The arbitrary-precision payload of a value outside `i128`.
@@ -168,8 +181,17 @@ fn allocate_inline(rt: &mut Rt, ty: Gc<Type>, value: i128) -> PyResult<Value> {
     Ok(object.value(rt))
 }
 
-/// A `ty` instance owning `value`, which does not fit `i128`.
+/// A `ty` instance holding `value`, which does not fit `i128`.
 fn allocate_wide(rt: &mut Rt, ty: Gc<Type>, value: Integer) -> PyResult<Value> {
+    let digits = value.iter_u64_digits();
+    let len = digits.len();
+    if len <= MEDIUM_LIMBS {
+        let mut words = [0; MEDIUM_LIMBS];
+        for (slot, word) in words.iter_mut().zip(digits) {
+            *slot = word;
+        }
+        return allocate_limbs(rt, ty, value.sign() == Sign::Minus, &words[..len]);
+    }
     debug_assert!(
         i128::try_from(&value).is_err(),
         "inline-range value stored wide"
@@ -197,61 +219,51 @@ pub fn small(value: Value) -> Option<i128> {
     Gc::<BigInt>::downcast(value)?.inline()
 }
 
-/// Most 64-bit limbs of an operand that [`crate::numeric`] multiplies on stack limbs.
+/// Most 64-bit limbs stored in an inline magnitude.
 pub(crate) const MEDIUM_LIMBS: usize = 8;
 
-/// An int's sign and magnitude in 64-bit limbs, least significant first: `digits[..len]`,
-/// with no high zero limb. One spare limb lets the same buffer hold a carry.
-pub(crate) struct Limbs {
-    pub negative: bool,
-    pub len: usize,
-    pub digits: [u64; MEDIUM_LIMBS + 1],
+/// A small magnitude expanded from `i128`, or a borrow of the heap object's inline limbs.
+pub(crate) enum Digits<'a> {
+    Small([u64; 2], usize),
+    Inline(&'a [u64]),
 }
 
-impl Limbs {
-    pub const ZERO: Self = Self {
-        negative: false,
-        len: 0,
-        digits: [0; MEDIUM_LIMBS + 1],
-    };
-
-    #[inline(always)]
-    pub fn magnitude(&self) -> &[u64] {
-        &self.digits[..self.len]
+impl Digits<'_> {
+    /// Normalized little-endian limbs.
+    pub fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Small(digits, len) => &digits[..*len],
+            Self::Inline(digits) => digits,
+        }
     }
 }
 
-/// Writes into `out` (which starts as [`Limbs::ZERO`]) the limbs of an int or bool (int
-/// subclass instances included) of at most [`MEDIUM_LIMBS`] limbs; `None` for larger
-/// values and non-integers.
-#[inline(always)]
-pub(crate) fn limbs(value: Value, out: &mut Limbs) -> Option<()> {
-    if let Some(small) = small(value) {
+/// The sign and normalized limbs of an integer that does not need an external digit buffer.
+pub(crate) fn limbs(value: &Value) -> Option<(bool, Digits<'_>)> {
+    if let Some(small) = small(*value) {
         let magnitude = small.unsigned_abs();
-        out.negative = small < 0;
-        out.digits[0] = magnitude as u64;
-        out.digits[1] = (magnitude >> 64) as u64;
-        out.len = if out.digits[1] != 0 {
-            2
-        } else {
-            usize::from(out.digits[0] != 0)
-        };
-        return Some(());
+        let words = [magnitude as u64, (magnitude >> 64) as u64];
+        return Some((small < 0, Digits::Small(words, magnitude.bit_width().div_ceil(64) as usize)));
     }
-    let object = Gc::<BigInt>::downcast(value)?;
-    let number = object.wide()?;
-    let digits = number.iter_u64_digits();
-    if digits.len() > MEDIUM_LIMBS {
-        return None;
+    let object = Gc::<BigInt>::downcast(*value)?;
+    // SAFETY: the borrowed Value roots the immutable inline payload for the entire borrow.
+    let object = unsafe { &*object.as_ptr() };
+    let (negative, digits) = object.magnitude()?;
+    Some((negative, Digits::Inline(digits)))
+}
+
+fn allocate_limbs(rt: &mut Rt, ty: Gc<Type>, negative: bool, words: &[u64]) -> PyResult<Value> {
+    let size = size_of::<BigInt>() + size_of_val(words);
+    // SAFETY: all content words are written before the object can be observed by the GC.
+    let object = unsafe { rt.alloc_uninit::<BigInt>(ty, size) }?;
+    let aux = words.len() as u32 | if negative { NEGATIVE } else { 0 };
+    // SAFETY: the fresh tail is disjoint from the rooted input and holds exactly `words`.
+    unsafe {
+        ptr::copy_nonoverlapping(words.as_ptr(), object.as_ptr().add(1).cast(), words.len());
+        (*object.header_ptr().as_ptr()).set_aux(aux);
+        rt.heap_mut().clear_release(object.header_ptr());
     }
-    out.len = digits.len();
-    for (slot, digit) in out.digits.iter_mut().zip(digits) {
-        *slot = digit;
-    }
-    out.negative = number.sign() == Sign::Minus;
-    // The digits were copied out of the payload; keep its owner live until then.
-    black_box(object);
-    Some(())
+    Ok(object.value(rt))
 }
 
 /// The exact int `±digits` (least significant limb first, high zero limbs allowed).
@@ -268,15 +280,22 @@ pub(crate) fn from_limbs(rt: &mut Rt, negative: bool, digits: &[u64]) -> PyResul
             return from_i128(rt, i128::MIN);
         }
     }
-    let mut halves = [0_u32; 2 * (MEDIUM_LIMBS + 1)];
-    let halves = &mut halves[..2 * len];
+    let ty = rt.ty(BuiltinType::Int);
+    if len <= MEDIUM_LIMBS {
+        return allocate_limbs(rt, ty, negative, digits);
+    }
+    allocate_wide(rt, ty, integer_from_limbs(negative, digits))
+}
+
+fn integer_from_limbs(negative: bool, digits: &[u64]) -> Integer {
+    let mut halves = [0_u32; 4 * MEDIUM_LIMBS];
+    let halves = &mut halves[..2 * digits.len()];
     for (pair, &digit) in halves.chunks_exact_mut(2).zip(digits) {
         pair[0] = digit as u32;
         pair[1] = (digit >> 32) as u32;
     }
     let sign = if negative { Sign::Minus } else { Sign::Plus };
-    let ty = rt.ty(BuiltinType::Int);
-    allocate_wide(rt, ty, Integer::from_slice(sign, halves))
+    Integer::from_slice(sign, halves)
 }
 
 /// The order of two exact ints (immediate or `BigInt`-tagged) when it needs no allocation:
@@ -294,13 +313,17 @@ pub fn to_big(value: Value) -> Integer {
     with_big(value, Integer::clone)
 }
 
-/// Borrows bigint storage, constructing only a temporary for an `i128`-range integer.
+/// Borrows the arbitrary-precision payload or converts an inline integer for a backend operation.
 pub fn with_big<T>(value: Value, f: impl FnOnce(&Integer) -> T) -> T {
     if let Some(small) = small(value) {
         return f(&Integer::from(small));
     }
     let object = Gc::<BigInt>::downcast(value).expect("integer storage");
-    let result = f(object.wide().expect("wide integer"));
+    let result = if let Some((negative, words)) = object.magnitude() {
+        f(&integer_from_limbs(negative, words))
+    } else {
+        f(object.wide().expect("wide integer"))
+    };
     // A pointer to the payload is not a root; keep the owning header live across `f`.
     black_box(object);
     result
@@ -337,7 +360,10 @@ pub fn is_negative(value: Value) -> bool {
     } else {
         Gc::<BigInt>::downcast(value).is_some_and(|object| match object.inline() {
             Some(small) => small < 0,
-            None => object.wide().is_some_and(|v| v.sign() == Sign::Minus),
+            None => object.magnitude().map_or_else(
+                || object.wide().is_some_and(|v| v.sign() == Sign::Minus),
+                |(negative, _)| negative,
+            ),
         })
     }
 }
@@ -498,13 +524,20 @@ pub fn hash(value: Value) -> i64 {
     if let Some(small) = integer.inline() {
         return small_hash(small);
     }
+    if let Some((negative, words)) = integer.magnitude() {
+        return hash_limbs(negative, words.iter().rev().copied());
+    }
     let number = integer.wide().expect("wide integer");
+    hash_limbs(number.sign() == Sign::Minus, number.iter_u64_digits().rev())
+}
+
+fn hash_limbs(negative: bool, digits: impl Iterator<Item = u64>) -> i64 {
     let mut hash = 0_u64;
     let modulus = (1_u64 << 61) - 1;
-    for digit in number.iter_u64_digits().rev() {
+    for digit in digits {
         hash = ((u128::from(hash) << 64 | u128::from(digit)) % u128::from(modulus)) as u64;
     }
-    let result = if number.sign() == Sign::Minus {
+    let result = if negative {
         -(hash as i64)
     } else {
         hash as i64

@@ -1,15 +1,146 @@
-//! Magnitude operations for cases where general long division does unnecessary work.
+//! Word arithmetic on inline magnitudes and fast cases of large-integer division.
+
+use core::cmp::Ordering;
 
 use num_bigint::BigUint;
+
+use super::MEDIUM_LIMBS;
+
+/// Compares normalized, little-endian magnitudes.
+pub(crate) fn order(a: &[u64], b: &[u64]) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.iter().rev().cmp(b.iter().rev()))
+}
+
+/// Adds two magnitudes into caller-provided scratch.
+pub(crate) fn add(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    let mut carry = false;
+    for ((digit, &x), y) in out.iter_mut().zip(a).zip(b.iter().copied().chain(core::iter::repeat(0))) {
+        (*digit, carry) = x.carrying_add(y, carry);
+    }
+    if carry {
+        out[a.len()] = 1;
+    }
+    a.len() + usize::from(carry)
+}
+
+/// Subtracts normalized or zero-padded `b` from `a` (which must be at least as large).
+pub(crate) fn sub(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    let mut borrow = false;
+    for ((digit, &x), y) in out.iter_mut().zip(a).zip(b.iter().copied().chain(core::iter::repeat(0))) {
+        (*digit, borrow) = x.borrowing_sub(y, borrow);
+    }
+    debug_assert!(!borrow);
+    a.len()
+}
+
+/// Multiplies normalized magnitudes into zeroed caller-provided scratch.
+pub(crate) fn mul(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    for (offset, &factor) in b.iter().enumerate() {
+        let span = &mut out[offset..=offset + a.len()];
+        let mut carry = 0;
+        for (digit, &word) in span.iter_mut().zip(a) {
+            let sum = u128::from(factor) * u128::from(word) + u128::from(*digit) + carry;
+            *digit = sum as u64;
+            carry = sum >> 64;
+        }
+        span[a.len()] = carry as u64;
+    }
+    a.len() + b.len()
+}
+
+/// Unsigned remainder of two inline magnitudes, writing only the divisor-width result.
+pub(crate) fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    if order(a, b).is_lt() {
+        out[..a.len()].copy_from_slice(a);
+        return a.len();
+    }
+    if let &[word] = b {
+        let word = u128::from(word);
+        out[0] = a.iter().rev().fold(0, |r, &digit| (r << 64 | u128::from(digit)) % word) as u64;
+        return 1;
+    }
+    if let Some(len) = reduce_near_radix(|| a.iter().copied(), b.iter().copied(), out) {
+        return len;
+    }
+
+    // Knuth D without quotient storage. Normalize so the divisor's high bit is set;
+    // its leading two words then bound each digit estimate to at most one too high.
+    let n = b.len();
+    let shift = b[n - 1].leading_zeros();
+    let normalize = |source: &[u64], out: &mut [u64]| {
+        let mut carry = 0;
+        for (dest, &word) in out.iter_mut().zip(source) {
+            *dest = (word << shift) | carry;
+            carry = word.unbounded_shr(64 - shift);
+        }
+        carry
+    };
+    let mut divisor = [0; MEDIUM_LIMBS];
+    let v = &mut divisor[..n];
+    normalize(b, v);
+    let mut u = [0; MEDIUM_LIMBS + 1];
+    u[a.len()] = normalize(a, &mut u);
+    let top = u128::from(v[n - 1]);
+    let next = u128::from(v[n - 2]);
+    for j in (0..=a.len() - n).rev() {
+        let window = &mut u[j..=j + n];
+        let high = u128::from(window[n]);
+        let low = u128::from(window[n - 1]);
+        let (mut q, mut r) = if high >= top {
+            (u128::from(u64::MAX), low + top)
+        } else {
+            let pair = high << 64 | low;
+            let q = pair / top;
+            (q, pair - q * top)
+        };
+        while r <= u128::from(u64::MAX) && q * next > (r << 64 | u128::from(window[n - 2])) {
+            q -= 1;
+            r += top;
+        }
+        let mut carry = 0;
+        for (digit, &word) in window.iter_mut().zip(v.iter()) {
+            let product = q * u128::from(word) + carry;
+            let borrow;
+            (*digit, borrow) = digit.overflowing_sub(product as u64);
+            carry = (product >> 64) + u128::from(borrow);
+        }
+        if u128::from(window[n]) < carry {
+            let mut carry = false;
+            for (digit, &word) in window.iter_mut().zip(v.iter()) {
+                (*digit, carry) = digit.carrying_add(word, carry);
+            }
+        }
+    }
+    u[n] = 0;
+    for (digit, &[low, high]) in out.iter_mut().zip(u[..=n].array_windows()) {
+        *digit = (low >> shift) | high.unbounded_shl(64 - shift);
+    }
+    n
+}
 
 /// Modulo `2^(64k) - c` for a word-sized `c`. Substitute `c` for each power of the
 /// radix: each block costs one scalar multiply-add, with no temporary digit allocations.
 /// Limit the stack workspace and use ordinary division outside the small-product case.
 pub(crate) fn near_radix_mod(a: &BigUint, m: &BigUint) -> Option<BigUint> {
     const WORDS: usize = 16;
-    let mut modulus = m.iter_u64_digits();
+    let mut words = [0_u64; WORDS];
+    let k = reduce_near_radix(|| a.iter_u64_digits(), m.iter_u64_digits(), &mut words)?;
+    let mut digits = [0_u32; 2 * WORDS];
+    for (pair, &word) in digits.as_chunks_mut::<2>().0.iter_mut().zip(&words[..k]) {
+        *pair = [word as u32, (word >> 32) as u32];
+    }
+    Some(BigUint::from_slice(&digits[..2 * k]))
+}
+
+fn reduce_near_radix<I: ExactSizeIterator<Item = u64>>(
+    a: impl Fn() -> I,
+    mut modulus: impl ExactSizeIterator<Item = u64>,
+    out: &mut [u64],
+) -> Option<usize> {
     let k = modulus.len();
-    if !(2..=WORDS).contains(&k) {
+    if !(2..=out.len()).contains(&k) {
         return None;
     }
     let low = modulus.next()?;
@@ -17,20 +148,19 @@ pub(crate) fn near_radix_mod(a: &BigUint, m: &BigUint) -> Option<BigUint> {
     if c == 0 || !modulus.all(|word| word == u64::MAX) {
         return None;
     }
-    let len = a.iter_u64_digits().len();
+    let len = a().len();
     if len <= k || len > 3 * k {
         return None;
     }
-    let mut buffer = [0_u64; WORDS];
-    let words = &mut buffer[..k];
+    let words = &mut out[..k];
     let mut start = (len - 1) / k * k;
-    for (word, digit) in words.iter_mut().zip(a.iter_u64_digits().skip(start)) {
+    for (word, digit) in words.iter_mut().zip(a().skip(start)) {
         *word = digit;
     }
     while start != 0 {
         start -= k;
         let mut carry = 0_u64;
-        for (word, digit) in words.iter_mut().zip(a.iter_u64_digits().skip(start)) {
+        for (word, digit) in words.iter_mut().zip(a().skip(start)) {
             let sum = u128::from(*word) * u128::from(c) + u128::from(digit) + u128::from(carry);
             *word = sum as u64;
             carry = (sum >> 64) as u64;
@@ -53,14 +183,10 @@ pub(crate) fn near_radix_mod(a: &BigUint, m: &BigUint) -> Option<BigUint> {
     // The accumulator is below the radix. If >= m, subtracting m is just adding c
     // to the low word and discarding the carry through all higher all-ones words.
     if words[0] >= low && words[1..].iter().all(|&word| word == u64::MAX) {
-        return Some(BigUint::from(words[0] - low));
+        words[0] -= low;
+        return Some(1);
     }
-    let mut digits = [0_u32; 2 * WORDS];
-    for (pair, &word) in digits.chunks_exact_mut(2).zip(words.iter()) {
-        pair[0] = word as u32;
-        pair[1] = (word >> 32) as u32;
-    }
-    Some(BigUint::from_slice(&digits[..2 * k]))
+    Some(k)
 }
 
 /// Divisor bits above which num-bigint divides with Burnikel–Ziegler (more than 64 64-bit

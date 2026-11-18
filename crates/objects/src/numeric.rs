@@ -1,6 +1,7 @@
 //! Exact-number dispatch, arbitrary-precision arithmetic and mixed comparisons.
 
 use core::cmp::Ordering;
+use core::hint::black_box;
 
 use abi::Value;
 use num_bigint::{BigInt as Integer, BigUint, Sign};
@@ -119,6 +120,9 @@ pub fn binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
     if op == BinOp::MatMul {
         return Err(unsupported(rt, op, a, b));
     }
+    if let Some(result) = medium_binary(rt, op, a, b) {
+        return result;
+    }
     if op == BinOp::Mul {
         let pair = if a.is_int_or_bool() {
             Some((a.as_int(), b))
@@ -131,31 +135,58 @@ pub fn binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
             return match scalar {
                 0 => int::from_i64(rt, 0),
                 1 => int::to_exact(rt, other),
-                _ => medium_scalar_mul(rt, other, scalar)
-                    .unwrap_or_else(|| int::with_big(other, |x| int::from_big(rt, x * scalar))),
+                _ => int::with_big(other, |x| int::from_big(rt, x * scalar)),
             };
         }
     }
     int::with_big(a, |x| int::with_big(b, |y| integer_binary(rt, op, a, x, y)))
 }
 
-/// `value * scalar` for an int of at most [`int::MEDIUM_LIMBS`] limbs, computed on stack
-/// limbs: the result is allocated once, at its final size, where num-bigint clones the
-/// operand and grows it again on a carry. `None` for larger values.
-#[inline]
-fn medium_scalar_mul(rt: &mut Rt, value: Value, scalar: i64) -> Option<PyResult<Value>> {
-    let mut x = int::Limbs::ZERO;
-    int::limbs(value, &mut x)?;
-    let factor = scalar.unsigned_abs();
-    let mut out = int::Limbs::ZERO;
-    let mut carry = 0_u64;
-    for (slot, &digit) in out.digits.iter_mut().zip(x.magnitude()) {
-        let product = u128::from(digit) * u128::from(factor) + u128::from(carry);
-        *slot = product as u64;
-        carry = (product >> 64) as u64;
-    }
-    out.digits[x.len] = carry;
-    Some(int::from_limbs(rt, x.negative != (scalar < 0), &out.digits[..=x.len]))
+/// Operations on inline magnitudes allocate only the final Python integer.
+fn medium_binary(rt: &mut Rt, op: BinOp, left: Value, right: Value) -> Option<PyResult<Value>> {
+    use int::magnitude::{add, mul, order, remainder, sub};
+
+    let (op, square) = match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => (op, false),
+        BinOp::Pow if right == Value::int(2)? => (BinOp::Mul, true),
+        _ => return None,
+    };
+    let (neg_a, a) = int::limbs(&left)?;
+    let (neg_b, b) = int::limbs(if square { &left } else { &right })?;
+    let (a, b) = (a.as_slice(), b.as_slice());
+    let mut words = [0; 2 * int::MEDIUM_LIMBS];
+    let (negative, len) = match op {
+        BinOp::Add | BinOp::Sub => {
+            let neg_b = neg_b ^ (op == BinOp::Sub);
+            if neg_a == neg_b {
+                (neg_a, add(a, b, &mut words))
+            } else if order(a, b).is_lt() {
+                (neg_b, sub(b, a, &mut words))
+            } else {
+                (neg_a, sub(a, b, &mut words))
+            }
+        }
+        BinOp::Mul => (neg_a != neg_b, mul(a, b, &mut words)),
+        BinOp::Mod => {
+            if b.is_empty() {
+                return Some(Err(rt.raise(Exc::ZeroDivisionError, "division by zero")));
+            }
+            if neg_a == neg_b && order(a, b).is_lt() {
+                return Some(int::to_exact(rt, left));
+            }
+            let len = remainder(a, b, &mut words);
+            if neg_a != neg_b && words[..len].iter().any(|&digit| digit != 0) {
+                let mut corrected = [0; int::MEDIUM_LIMBS];
+                let len = sub(b, &words[..len], &mut corrected);
+                return Some(int::from_limbs(rt, neg_b, &corrected[..len]));
+            }
+            (neg_b, len)
+        }
+        _ => unreachable!("operation selected above"),
+    };
+    let result = int::from_limbs(rt, negative, &words[..len]);
+    black_box((left, right));
+    Some(result)
 }
 
 /// `x op y` for `i128` operands when machine words compute it exactly; `None` sends
