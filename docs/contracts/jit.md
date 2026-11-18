@@ -1244,11 +1244,12 @@ can observe them before the handler's `EXC_LEAVE`. Elided raises:
   exhausted iterator);
 - a `RAISE` in the loop frame or through inlined frames (as above: no handler, `finally` or
   `with` in them) of a class whose call only allocates (`objects::exceptions::allocates_only`:
-  a builtin exception's `__new__` and `BaseException.__init__`);
+  a builtin exception's `__new__` and `BaseException.__init__`) and which has no `__del__`
+  (`record::calls::droppable_exception`: the instance's finalizer must run, so it is built);
 - a `RAISE` of an instance the instruction right before constructed that way (`NEW_DIRECT`,
-  `Recorder::constructed_exception`) into the raised register, which nothing else holds (in
-  the loop frame that register must be dead at the handler). The construction is rolled back
-  with the raise.
+  `Recorder::constructed_exception`, the same class condition) into the raised register, which
+  nothing else holds (in the loop frame that register must be dead at the handler). The
+  construction is rolled back with the raise.
 
 `Recorder::elidable` checks the handler on its bytecode
 from its target to its `EXC_LEAVE`, which must restore the register its `EXC_ENTER` saved and

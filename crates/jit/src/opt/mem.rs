@@ -454,8 +454,8 @@ fn fresh_alias(buf: &IrBuf, alloc: IrRef, other: IrRef) -> Alias {
 }
 
 /// Whether allocation `alloc` may have become reachable from memory or the frame before
-/// `until`: any use except address computations, loads through them, identity compares and
-/// write barriers, and any `CALLG` (it writes the snapshot back into the frame).
+/// `until`: any use except address computations, loads through them, identity compares,
+/// write barriers and `USE`, and any `CALLG` (it writes the snapshot back into the frame).
 fn escaped(buf: &IrBuf, alloc: IrRef, until: IrRef) -> bool {
     let mut r = IrRef(alloc.0 + 1);
     while r < until && r < buf.nins() {
@@ -469,7 +469,14 @@ fn escaped(buf: &IrBuf, alloc: IrRef, until: IrRef) -> bool {
             || (info.op2 == crate::ir::Operand::Ref && ins.op2 == alloc.0);
         let harmless = matches!(
             op,
-            IrOp::FREF | IrOp::IREF | IrOp::FLOAD | IrOp::OBAR | IrOp::ABAR | IrOp::EQ | IrOp::NE
+            IrOp::FREF
+                | IrOp::IREF
+                | IrOp::FLOAD
+                | IrOp::OBAR
+                | IrOp::ABAR
+                | IrOp::EQ
+                | IrOp::NE
+                | IrOp::USE
         );
         if uses && !harmless {
             return true;

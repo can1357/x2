@@ -190,7 +190,7 @@ set), **M** guard bit mandatory.
 | 15 | `TH` | — | — | X | ptr | the running `*mut Thread` (pinned) |
 | 16 | `LOOP` | — | — | X M | nil | separates the pre-roll from the loop body (it carries the loop snapshot) |
 | 17 | `PHI` | ref | ref | X | op1's type | at the back edge the value of op1 (defined before `LOOP`) becomes op2's (defined after) |
-| 18 | `USE` | ref | — | S | nil | keeps op1 alive |
+| 18 | `USE` | ref | — | S | nil | keeps op1 alive (an allocation: neither DCE nor sinking removes it, §5.6) |
 | 19 | `RENAME` | ref | lit | X | nil | assembler only: op1 lives in register `r` up to snapshot op2 |
 | 20 | `KPRI` | — | — | K | none/false/true | the three fixed constants |
 | 21 | `K32` | cst | cst | K | i32/u32/u16/u8 | 32-bit raw constant |
@@ -657,6 +657,21 @@ appends), then its field stores in order (the last `hdr.aux` store wins). An `IS
 (`instance::set_field`): an exact `enumerate` over a list or tuple
 (`record::calls::new_enumerate`) is a `NEWOBJ` of the `enumerate` class with its source in
 field 0 and its count in field 1, so it sinks when the loop over it is unrolled.
+
+**Allocations whose death is observable never sink.** An instance of a class with a finalizer
+(`TypeFlags::HAS_FINALIZER`: its own or an inherited `__del__`) is registered for finalization
+by its allocation (`alloc_object`, never inline), and its `__del__` must run once when it dies,
+whether or not it escapes the trace. `class_call` therefore follows such a `NEWOBJ` with
+`USE` of it: DCE keeps every `USE` (a store-class instruction) and the sink pass marks its
+operand, so the allocation stays even when nothing else uses it. A class that gains `__del__`
+later changes its version (and its subclasses'), which the recorder guards or depends on before
+every `NEWOBJ`, so the trace is left and recorded again. `__class__` assignment needs the
+object itself (a helper or step takes it), so the object has escaped and is real. The
+`async_generator_asend` awaitable of `aiter_next` (`record::coro::new_asend`) gets no `USE`:
+its `__del__` only warns about an awaitable never awaited, and the trace steps it (the step
+withdraws it from finalization) when it sinks. Exception instances: jit.md §11 "Elided
+exceptions". Generators and coroutines come from the `gen_new` helper (`CALLA`, kept by its
+guard; never sunk) and register as the interpreter does.
 
 An exit through snapshot `n` materialises every `SINK` entry's object, and every sunk
 allocation reachable from them through stored values or a `NEWITER`'s sequence, once each
@@ -1732,7 +1747,7 @@ proves them different at `at`; `barrier_needed` uses the same fact for an `OBAR`
   the same refs. A body guard never covers a pre-roll access (`g < at`).
 - *Allocations.* An allocation (sunk or not) is never decided by `NE`: `fresh_alias` decides
   it (an object defined before it is a different one; one defined after it is the allocation
-  only if it escaped, and an identity compare is not an escape).
+  only if it escaped, and neither an identity compare nor a `USE` is an escape).
 - *Exits.* Position facts change which instructions the trace runs, never what an exit
   writes: forwarding replaces a load by an earlier value and deferral writes the pending
   store at every exit after it, so an `NE` that fails exits with memory exactly as the

@@ -1287,7 +1287,9 @@ fn class_plan(rec: &Recorder, insn: &Insn, callee: Value) -> Option<(Gc<Type>, V
 
 /// `Cls(args)` by [`class_plan`]: the callee identity, the class's own version and its
 /// metatype guarded; the instance a guarded `NEWOBJ` of the class (no inline value bound:
-/// `__init__`'s stores append them); the inlined `__init__` frame at B + 2 (the interpreter's
+/// `__init__`'s stores append them), followed by `USE` of it when the class has a finalizer
+/// (its `__del__` must run when the instance dies, so neither DCE nor sinking may remove the
+/// allocation, which registers it); the inlined `__init__` frame at B + 2 (the interpreter's
 /// `enter_cont_init` placement) with the instance first, the C values after it and the
 /// trailing defaults as constants under a `func.version` guard
 /// ([`Recorder::push_init_frame`]: A receives the instance).
@@ -1327,6 +1329,9 @@ fn class_call(
     // Every guard before the allocation (the defaults' version guard included).
     bind_defaults(rec, init, window, given, fill)?;
     let instance = rec.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class_ref.0, 0)?;
+    if class.has_flags(TypeFlags::HAS_FINALIZER) {
+        rec.emit(IrOp::USE, IrType::NIL, instance.0, 0)?;
+    }
     // The counts `alloc_object` writes, stored again so that `opt::mem` forwards them to the
     // `__init__` appends' guards (the allocation then sinks when it does not escape).
     let aux = access::k32(rec, objects::instance::fresh_aux(class, 0))?;
@@ -1686,9 +1691,17 @@ fn native_construction(rec: &Recorder, insn: &Insn, callee: Value) -> Option<Gc<
     plain.then_some(class)
 }
 
+/// Whether an elided raise of `class` (jit.md §11) may drop its instance, or never build it:
+/// calling the class only allocates (`objects::exceptions::allocates_only`) and the class has
+/// no `__del__`, which must run when the instance dies.
+pub(super) fn droppable_exception(rt: &Rt, class: Gc<Type>) -> bool {
+    objects::exceptions::allocates_only(rt, class) && !class.has_flags(TypeFlags::HAS_FINALIZER)
+}
+
 /// A [`native_construction`] call: the callee's identity and the class's own version guarded
 /// (which fixes its `__new__` and `__init__`), then the `new_builtin` helper (`ERRCHK`) on
-/// the arguments as they are, the instance to A.
+/// the arguments as they are, the instance to A. A [`droppable_exception`] instance is noted
+/// for an elided raise right after ([`Recorder::constructed_exception`]).
 fn construct_natively(rec: &mut Recorder, insn: &Insn, class: Gc<Type>) -> RecResult<()> {
     let rt = runtime(rec);
     let class_value = class.value(rt);
@@ -1733,7 +1746,7 @@ fn construct_natively(rec: &mut Recorder, insn: &Insn, class: Gc<Type>) -> RecRe
         )?;
         let unbound = kval(rec, Value::UNBOUND)?;
         rec.guard(IrOp::NE, result, unbound)?;
-        if allocates {
+        if droppable_exception(runtime(rec), class) {
             rec.constructed_exception(insn, mark, result);
         }
         rec.set(insn.a, result);

@@ -10,7 +10,8 @@
 //! marks its address and its value; address computations (`FREF`, `AREF`, `IREF`, `FLOAD
 //! list.items`) mark their operands only when they are themselves marked (used by a load or
 //! another escaping use); write barriers mark nothing; a `PHI` of two allocations of the same
-//! shape is remembered; every other instruction marks its operands. Without a `LOOP`, the last
+//! shape is remembered; every other instruction marks its operands (so a `USE` keeps an
+//! allocation whose death is observable, jit-ir.md §5.6). Without a `LOOP`, the last
 //! snapshot's values are marked too (the trace's end links through it).
 //!
 //! **PHIs**: two allocations joined by a `PHI` are sunk only together, only when neither is

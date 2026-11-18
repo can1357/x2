@@ -269,6 +269,8 @@ fn escaping_tuples_stay() {
         // Stored into an object.
         "0007 ptr FREF K008 cell.contents\n0008 nil FSTORE 0007 0003\n\
 snap 1 ins 0009 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]\n",
+        // Kept by `USE` (the instance of a class with a finalizer, `record::calls::class_call`).
+        "0007 nil USE 0003\nsnap 1 ins 0008 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]\n",
         // Passed to a call.
         "k K010 ptr KPTR 0x2000\n0007 val BOX 0003\n0008 nil CARG K010 0007\n0009 nil CALLS 0008 call:0\n\
 snap 1 ins 0010 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]\n",

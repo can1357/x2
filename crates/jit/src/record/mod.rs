@@ -4062,7 +4062,7 @@ impl Recorder {
                 self.ir.rollback(new.mark);
                 Some(self.snapshot_with(new.pc, new.slots)?)
             } else if let Some(class) =
-                class.filter(|&class| objects::exceptions::allocates_only(rt, class))
+                class.filter(|&class| calls::droppable_exception(rt, class))
             {
                 self.guard_raised_class(insn.a, class)?;
                 Some(self.snapshot_with(insn.pc, self.slots.clone())?)
@@ -4211,7 +4211,7 @@ impl Recorder {
                 self.insn_slots.clone_from(&self.slots);
                 Some(self.snapshot_with(new.pc, new.slots)?)
             } else if let Some(class) =
-                class.filter(|&class| objects::exceptions::allocates_only(rt, class))
+                class.filter(|&class| calls::droppable_exception(rt, class))
             {
                 self.guard_raised_class(insn.a, class)?;
                 Some(self.snapshot_with(insn.pc, self.insn_slots.clone())?)

@@ -228,6 +228,28 @@ snap 1 ins 0004 pc 1 top 1 depth 0 flags 0 count 0 mcofs 0 [ 0:0003 ]
     }
 
     #[test]
+    fn an_allocation_a_use_keeps_stays() {
+        // The instance of a class with a finalizer (`record::calls::class_call`).
+        let before = format!(
+            "{HEAD}k K006 obj KOBJ 0x1000
+snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > obj NEWOBJ K006 #0
+0003 nil USE 0002
+0004 > tuple NEWTUPLE #1
+"
+        );
+        let after = format!(
+            "{HEAD}k K006 obj KOBJ 0x1000
+snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > obj NEWOBJ K006 #0
+0003 nil USE 0002
+0004 nil NOP
+"
+        );
+        check(&before, &after, 1);
+    }
+
+    #[test]
     fn chains_are_rebuilt() {
         let text = format!(
             "{HEAD}snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
