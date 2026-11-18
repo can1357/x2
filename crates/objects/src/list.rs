@@ -123,10 +123,24 @@ pub(crate) fn empty(rt: &mut Rt) -> PyResult<Gc<List>> {
 
 /// Allocates a new exact empty list with room for `count` items: inline storage when
 /// `count <= INLINE_MAX` (one heap object instead of two), a heap buffer otherwise.
+///
+/// Out-of-line storage is allocated before its owner. A buffer larger than the nursery
+/// collects before it is allocated; were the owner allocated first, that collection would
+/// promote the still-empty owner, and the barrier for the new buffer would then remember it,
+/// so every later minor would keep the buffer (and trace its items) through that old owner
+/// even after the list is dropped. Allocated first, the buffer is pinned by this native
+/// frame (the conservative stack scan) while the owner is allocated, and both stay young.
 pub(crate) fn with_capacity(rt: &mut Rt, count: usize) -> PyResult<Gc<List>> {
-    if count == 0 || count > INLINE_MAX {
+    if count == 0 {
+        return empty(rt);
+    }
+    if count > INLINE_MAX {
+        let cap = grown_capacity(rt, count)?;
+        let buffer = rt.heap_buffer::<Value>(cap)?;
         let list = empty(rt)?;
-        reserve(rt, list, count)?;
+        list.items.set(buffer.as_ptr());
+        list.cap.set(cap);
+        rt.barrier(list);
         return Ok(list);
     }
     let ty = rt.ty(BuiltinType::List);
@@ -330,6 +344,20 @@ fn changed(list: Gc<List>) {
     }
 }
 
+/// The capacity storage for `required` items gets: CPython's over-allocation, or exactly
+/// `required` where that would overflow; MemoryError past the largest possible list.
+fn grown_capacity(rt: &mut Rt, required: usize) -> PyResult<usize> {
+    if required > isize::MAX as usize / size_of::<Value>() {
+        return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
+    }
+    Ok(required
+        .checked_add(required / 8)
+        .and_then(|n| n.checked_add(6))
+        .map(|n| n & !3)
+        .filter(|&n| n <= isize::MAX as usize / size_of::<Value>())
+        .unwrap_or(required))
+}
+
 fn reserve(rt: &mut Rt, list: Gc<List>, required: usize) -> PyResult<()> {
     if required <= list.cap.get() {
         return Ok(());
@@ -341,15 +369,7 @@ fn reserve(rt: &mut Rt, list: Gc<List>, required: usize) -> PyResult<()> {
         changed(list);
         return Ok(());
     }
-    if required > isize::MAX as usize / size_of::<Value>() {
-        return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
-    }
-    let cap = required
-        .checked_add(required / 8)
-        .and_then(|n| n.checked_add(6))
-        .map(|n| n & !3)
-        .filter(|&n| n <= isize::MAX as usize / size_of::<Value>())
-        .unwrap_or(required);
+    let cap = grown_capacity(rt, required)?;
     let buffer = match NonNull::new(list.items.get()) {
         Some(_) if list.uses_inline() => {
             let buffer = rt.heap_buffer::<Value>(cap)?;
@@ -953,11 +973,23 @@ fn repeat_count(rt: &mut Rt, list: Gc<List>, count: isize) -> PyResult<()> {
         .checked_mul(count as usize)
         .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
     reserve(rt, list, total)?;
-    for index in old..total {
-        // SAFETY: old > 0 whenever this loop runs; reserve covers the output.
+    let items = list.items.get();
+    if old == 1 {
+        // SAFETY: reserve covers `total` slots; the single source item is initialised.
         unsafe {
-            let value = list.items.get().add(index % old).read();
-            list.items.get().add(index).write(value);
+            let value = items.read();
+            core::slice::from_raw_parts_mut(items.add(1), total - 1).fill(value);
+        }
+    } else {
+        // Doubling copies, as CPython's `_Py_memory_repeat`: each pass copies everything
+        // filled so far, so there are O(log count) memcpys and no per-item division.
+        let mut filled = old;
+        while filled < total {
+            let chunk = filled.min(total - filled);
+            // SAFETY: `0..filled` is initialised, `filled..filled + chunk` lies within the
+            // reserved storage, and the two ranges are disjoint.
+            unsafe { ptr::copy_nonoverlapping(items, items.add(filled), chunk) };
+            filled += chunk;
         }
     }
     list.len.set(total);

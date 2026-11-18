@@ -249,6 +249,9 @@ pub struct Heap {
     objects_at_slice: u64,
     /// External bytes noted since the last collection; they count against the nursery.
     external_since_collection: usize,
+    /// `external_since_collection` when the last marking slice (or the cycle start) finished:
+    /// external bytes noted since then count against the slice allowance.
+    external_at_slice: usize,
     /// Old bytes (heap plus external) left by the last major collection; the next major
     /// cycle starts once the old generation outgrows it by `major_growth_percent`.
     size_after_major: usize,
@@ -297,6 +300,7 @@ impl Heap {
             bytes_at_slice: 0,
             objects_at_slice: 0,
             external_since_collection: 0,
+            external_at_slice: 0,
             size_after_major: 0,
             stress_minors: 0,
             frozen_objects: 0,
@@ -428,7 +432,8 @@ impl Heap {
             self.bytes_limit = 0;
             self.objects_limit = 0;
         } else if self.marking {
-            self.bytes_limit = self.bytes_at_slice + budget.div_ceil(4);
+            self.bytes_limit = (self.bytes_at_slice + budget.div_ceil(4))
+                .saturating_sub(self.external_since_slice());
             self.objects_limit = u64::MAX;
         } else {
             self.bytes_limit = (self.bytes_at_collection + budget)
@@ -437,6 +442,26 @@ impl Heap {
                 .objects_at_collection
                 .saturating_add(self.allocation_threshold as u64);
         }
+    }
+
+    /// External bytes noted since the last marking slice (or the cycle start).
+    const fn external_since_slice(&self) -> u64 {
+        self.external_since_collection
+            .saturating_sub(self.external_at_slice) as u64
+    }
+
+    /// Counts the `bytes` whose allocation just ran a collection step as allocated before
+    /// it: the step already paid for them, so they open the next nursery (or slice interval)
+    /// instead of overfilling it. Otherwise an allocation of a nursery or more would make the
+    /// very next slow-path allocation collect again, promoting what was just allocated (the
+    /// buffer itself, or the owner that is about to store it) on a near-empty nursery.
+    const fn charge_to_last_step(&mut self, bytes: usize) {
+        if self.marking {
+            self.bytes_at_slice += bytes as u64;
+        } else {
+            self.bytes_at_collection += bytes as u64;
+        }
+        self.refresh_limits();
     }
 
     /// Whether allocating `bytes` more is due to run a collection step first.
@@ -602,6 +627,7 @@ impl Heap {
         };
         if self.collection_due(bytes) {
             self.collection_step(bytes);
+            self.charge_to_last_step(bytes);
         }
         let release = if self.observer.is_some() {
             Release::Needed
@@ -1504,7 +1530,25 @@ mod tests {
             "96 bytes would pass the budget"
         );
         assert_eq!(heap.allocations_since_collection(), 1);
-        assert_eq!(heap.bytes_since_collection(), 48);
+        assert_eq!(
+            heap.bytes_since_collection(),
+            0,
+            "the collection ran for the allocation, so its bytes closed the old nursery"
+        );
+    }
+
+    #[test]
+    fn an_allocation_past_the_nursery_collects_once_not_again_at_the_next() {
+        let mut heap = heap_with_budget(4096);
+        alloc(&mut heap, 16);
+        alloc(&mut heap, 64 << 10);
+        assert_eq!(heap.stats().collections, 1, "the large object collects first");
+        alloc(&mut heap, 16);
+        assert_eq!(
+            heap.stats().collections,
+            1,
+            "the large object does not overfill the next nursery"
+        );
     }
 
     #[test]

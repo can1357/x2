@@ -345,6 +345,7 @@ impl Heap {
             } else {
                 self.bytes_at_slice = self.stats.bytes_allocated;
                 self.objects_at_slice = self.stats.objects_allocated;
+                self.external_at_slice = self.external_since_collection;
                 self.verify_point("after a marking slice");
             }
         } else {
@@ -368,8 +369,9 @@ impl Heap {
     /// allocation, and a single allocation of a budget or more finishes it at once.
     fn slice_budget(&self, pending: usize) -> usize {
         let objects = (self.stats.objects_allocated - self.objects_at_slice) as usize;
-        let bytes =
-            (self.stats.bytes_allocated - self.bytes_at_slice).saturating_add(pending as u64);
+        let bytes = (self.stats.bytes_allocated - self.bytes_at_slice)
+            .saturating_add(self.external_since_slice())
+            .saturating_add(pending as u64);
         let budget = self.config.budget_bytes.max(1) as u128;
         let by_bytes = (self.stats.live_objects as u128 * u128::from(bytes)).div_ceil(budget);
         let by_bytes = usize::try_from(by_bytes).unwrap_or(usize::MAX);
@@ -471,6 +473,7 @@ impl Heap {
         self.tracer = tracer;
         self.bytes_at_slice = self.stats.bytes_allocated;
         self.objects_at_slice = self.stats.objects_allocated;
+        self.external_at_slice = self.external_since_collection;
     }
 
     /// One marking slice of at most `budget` objects; true once the mark stack is empty.
@@ -1835,6 +1838,30 @@ mod tests {
             200_000,
             "small objects keep the object rate"
         );
+    }
+
+    #[test]
+    fn external_memory_noted_during_marking_paces_the_slices() {
+        let mut fixture = Fixture::small();
+        let heap = &mut fixture.heap;
+        let budget = heap.config.budget_bytes;
+        heap.stats.live_objects = 100_000;
+        heap.marking = true;
+        heap.objects_at_slice = heap.stats.objects_allocated;
+        heap.bytes_at_slice = heap.stats.bytes_allocated;
+        heap.external_at_slice = heap.external_since_collection;
+        heap.refresh_limits();
+        assert!(!heap.collection_due(16), "nothing noted since the slice");
+        heap.note_external_alloc(budget);
+        assert!(
+            heap.collection_due(16),
+            "a budget of external memory is due for a slice"
+        );
+        assert!(
+            heap.slice_budget(0) >= 100_000,
+            "a budget of external memory finishes the marking"
+        );
+        heap.marking = false;
     }
 
     #[test]
