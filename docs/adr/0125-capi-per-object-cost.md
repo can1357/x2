@@ -148,3 +148,7 @@ list after their release, tuple items read back, bound methods made by a C `tp_g
 kept or dropped) matches CPython in plain, `--gc-stress` and `--gc-verify`, with the rest of the
 C suite, Cython and abi3 tests, corpus `t6/{interpreters,decimal_mod,zoneinfo_c,py315_ctypes}`
 with `--jit off`, `--jit on` and `--gc-verify`, and the numpy gate.
+
+The Nov 18 batch (§12–§17) on the box build `target/opt-s/P/x2`: numpy's gate 137/137
+modules, 50,673 tests, no failure in interpreter, JIT and default modes;
+`lib/tests/test_io.py` 11.9 s on CPython against 24.9–26.7 s on x2 in the same run.
