@@ -19,7 +19,7 @@ code f name=f file=while.py line=1
   sites: attr ; global ; call ; item 0; iter 
   code:
       0     1  ENTER
-      1     2  JMP -> 3
+      1     -  JMP -> 3
       2     3  ISUBVK r0, r0, K0
       3     2  BR_TRUE r0, -> 2
       4     2  RETURN_NONE

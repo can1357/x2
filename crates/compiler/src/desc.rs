@@ -28,7 +28,7 @@
 use abi::{BranchSense, CmpFlags, CmpOp as Comparison, Op};
 use frontend::ast::{CmpOp, ConstId, Constant as Literal, Operator, PyString, UnaryOp};
 
-use crate::code::{ConstIdx, Constant, Int};
+use crate::code::{ConstIdx, Constant, Int, Location};
 use crate::driver::Compiler;
 use crate::emit::InsId;
 use crate::folding;
@@ -689,7 +689,10 @@ impl Compiler<'_> {
     /// Places operand `e` and leaves with it unconditionally (the first arm of `x if c else y`).
     pub fn join_exit(&mut self, join: &JoinBuilder, e: ExprDesc) {
         self.materialize_reg(e, join.reg);
+        // CPython's jump over the `else` arm has no position (`NO_LOCATION`).
+        let location = self.emit().set_location(Location::NONE);
         self.jump(join.exit);
+        self.emit().set_location(location);
     }
 
     /// Places the last operand; the result is a `Join` the consumer discharges.

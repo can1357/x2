@@ -1,0 +1,9 @@
+x2-expect 1
+source 3198472ad40b1445a460959571467a0ba1c2d239f7329f029011916a7bd688a4
+exit 0
+exception -
+stdout 98
+out_of_try ['J', 5]
+out_of_with [1, 'J', 3]
+loop_line ['J', 0, 1, 2, 3]
+out_of_except ['J', True]

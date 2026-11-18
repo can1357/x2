@@ -1,0 +1,8 @@
+x2-expect 1
+source 8d57521fc0080253c6aecbbba73097df71a0a002cb9372d59cda1372a1d49446
+exit 0
+exception -
+stdout 355
+through_finally [('call', 0), ('line', 1), ('line', 2), ('line', 3), ('line', 5), ('line', 7), ('line', 1), ('line', 2), ('line', 3), ('line', 4), ('line', 7), ('return', 7)]
+returns [('call', 0), ('line', 1), ('line', 2), ('line', 4), ('return', 4)]
+with_exit [('call', 0), ('line', 1), ('line', 2), ('line', 3), ('line', 2), ('line', 4), ('return', 4)]

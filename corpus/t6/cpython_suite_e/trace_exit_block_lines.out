@@ -1,0 +1,17 @@
+x2-expect 1
+source 5364243d20fb8dfd20c2f9b9713c149fd4f9ae274a9fa8e87946ad8ba3f92d33
+exit 0
+exception -
+stdout 212
+in_with [('call', 0), ('line', 1), ('line', 2), ('line', 1), ('return', 1)]
+in_try [('call', 0), ('line', 1), ('line', 2), ('return', 2)]
+call 1
+line 1
+line 2
+line 3
+return 3
+call 1
+line 1
+line 2
+line 5
+return 5

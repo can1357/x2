@@ -204,7 +204,8 @@ impl Compiler<'_> {
     pub fn begin_for(&mut self, iter: Iter, item: Reg) -> ForLoop {
         let body = self.loop_label();
         let next = self.label();
-        self.jump(next);
+        // CPython tests at the loop's top: the jump into x2's test has no counterpart.
+        self.emit().jump_hidden(next);
         self.bind(body);
         self.emit().mark_bound(item);
         ForLoop {

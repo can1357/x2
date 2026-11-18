@@ -23,9 +23,9 @@ code f name=f file=exception_group.py line=1
       2     3  LOAD_GLOBAL r4, @g
       3     3  CALL r2, r6, #0 +C0
       5     3  RETURN_NONE
-      6     3  EXC_ENTER r2, r1
-      7     3  BUILD_LIST r4, r4, #0
-      8     3  MOVE r6, r1
+      6     -  EXC_ENTER r2, r1
+      7     4  BUILD_LIST r4, r4, #0
+      8     4  MOVE r6, r1
       9     4  LOAD_GLOBAL r7, @A
      10     4  EXC_GROUP_SPLIT r5, r6, r7
      11     4  BR_CMP_VK r5, K0, IS|IfTrue, -> 24
@@ -36,18 +36,18 @@ code f name=f file=exception_group.py line=1
      18     5  LOAD_NONE r0
      19     5  DELETE_LOCAL r0
      20     5  JMP -> 24
-     21     5  LOAD_NONE r0
-     22     5  DELETE_LOCAL r0
-     23     5  LIST_APPEND r4, r7
-     24     3  LIST_APPEND r4, r6
-     25     3  EXC_GROUP_MERGE r7, r1, r4
-     26     3  BR_CMP_VK r7, K0, IS|IfTrue, -> 30
-     28     3  EXC_LEAVE r2
-     29     3  RERAISE r7, 0
-     30     3  EXC_LEAVE r2
-     31     3  RETURN_NONE
-     32     3  EXC_LEAVE r2
-     33     3  RERAISE r3, 0
+     21     -  LOAD_NONE r0
+     22     -  DELETE_LOCAL r0
+     23     -  LIST_APPEND r4, r7
+     24     -  LIST_APPEND r4, r6
+     25     -  EXC_GROUP_MERGE r7, r1, r4
+     26     -  BR_CMP_VK r7, K0, IS|IfTrue, -> 30
+     28     -  EXC_LEAVE r2
+     29     -  RERAISE r7, 0
+     30     -  EXC_LEAVE r2
+     31     -  RETURN_NONE
+     32     -  EXC_LEAVE r2
+     33     -  RERAISE r3, 0
   exceptions:
     [2, 5) -> 6 exc r1
     [7, 14) -> 32 exc r3

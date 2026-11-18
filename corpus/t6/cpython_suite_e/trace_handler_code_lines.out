@@ -1,0 +1,8 @@
+x2-expect 1
+source ae877807add089b19c5449acd699063cbbaea816c2ea52713570348527bc5581
+exit 0
+exception -
+stdout 483
+named [('call', 0), ('line', 1), ('line', 2), ('line', 3), ('exception', 3), ('line', 4), ('line', 5), ('line', 7), ('line', 8), ('return', 8)]
+tight [('call', 0), ('line', 1), ('line', 2), ('line', 3), ('line', 4), ('line', 5), ('line', 4), ('line', 5), ('line', 4), ('line', 5), ('line', 4), ('line', 5), ('exception', 5), ('line', 6), ('line', 7), ('return', 7)]
+star [('call', 0), ('line', 1), ('line', 2), ('exception', 2), ('line', 3), ('line', 4), ('line', 5), ('return', 5)]

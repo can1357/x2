@@ -23,7 +23,7 @@ code f name=f file=inlined_comprehension.py line=1
       2     1  GET_ITER r3, r0 +T0
       4     1  MOVE r4, r1
       5     1  CLEAR r1, #1
-      6     1  JMP -> 10
+      6     -  JMP -> 10
       7     1  BR_FALSE r1, -> 10
       8     1  MULVK r6, r1, K0
       9     1  LIST_APPEND r2, r6

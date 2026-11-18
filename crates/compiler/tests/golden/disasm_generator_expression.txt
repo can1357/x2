@@ -32,7 +32,7 @@ code f.<locals>.<genexpr> name=<genexpr> file=generator_expression.py line=1
   code:
       0     1  ENTER
       1     1  RESUME r3, START
-      2     1  JMP -> 4
+      2     -  JMP -> 4
       3     1  YIELD r2, r3, VALUE
       4     1  ITER_NEXT r2, r1, T0, -> 3
       6     1  RETURN_NONE

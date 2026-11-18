@@ -270,10 +270,21 @@ impl<'a> Compiler<'a> {
         mapping
     }
 
-    /// Binds `name` to `value`. A local is written by the value's final instruction only.
+    /// Binds `name` to `value`. A local is written by the value's final instruction only, or
+    /// by a `MOVE` when that instruction is on another line than the store: the `MOVE` reports
+    /// the store's line, as CPython's `STORE_FAST` (a decorated definition binds on its `def`
+    /// or `class` line).
     pub fn store_name(&mut self, name: Name, value: ExprDesc) {
         let resolved = self.resolve(name);
         match resolved.access {
+            Access::Fast(reg)
+                if matches!(value, ExprDesc::Temp(_) | ExprDesc::Reloc(_))
+                    && self.emit().on_other_line() =>
+            {
+                let value = self.materialize_any_reg(value);
+                self.release(value);
+                self.emit().ad(Op::MOVE, reg, value.reg());
+            }
             Access::Fast(reg) => self.materialize_reg(value, reg),
             Access::Cell(cell) => {
                 let value = self.materialize_any_reg(value);

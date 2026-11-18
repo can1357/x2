@@ -18,7 +18,7 @@ code f name=f file=for_else.py line=1
   code:
       0     1  ENTER
       1     2  GET_ITER r2, r0 +T0
-      3     2  JMP -> 9
+      3     -  JMP -> 9
       4     3  BR_TRUE r1, -> 15
       5     4  LOAD_GLOBAL r5, @g
       6     4  MOVE r7, r1

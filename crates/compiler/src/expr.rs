@@ -9,7 +9,7 @@ mod super_attr;
 use abi::{BranchSense, Op};
 use frontend::ast::{BoolOp, CmpOp, Expr, ExprId, Keyword, List, Name, UnaryOp};
 
-use crate::code::{Constant, IterSite};
+use crate::code::{Constant, IterSite, Location};
 use crate::desc::ExprDesc;
 use crate::driver::{Compiler, UnitKind};
 use crate::names::Access;
@@ -302,7 +302,10 @@ pub fn branch(cx: &mut Compiler<'_>, id: ExprId, sense: BranchSense, target: Lab
             let done = cx.label();
             branch(cx, test, BranchSense::IfFalse, otherwise);
             branch(cx, body, sense, target);
+            // CPython's jump over the `else` arm has no position (`NO_LOCATION`).
+            let location = cx.emit().set_location(Location::NONE);
             cx.jump(done);
+            cx.emit().set_location(location);
             cx.bind(otherwise);
             branch(cx, orelse, sense, target);
             cx.bind(done);

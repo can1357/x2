@@ -1,0 +1,7 @@
+x2-expect 1
+source 34f2d5b513cc618faa7fbb9be5b9c02e33b69c51fe0da8cb543b8a3c4ed9399a
+exit 0
+exception -
+stdout 260
+decorated [('call', 0), ('line', 1), ('line', 2), ('line', 3), ('line', 2), ('line', 5), ('line', 2), ('line', 1), ('line', 5), ('line', 7), ('line', 8), ('line', 7), ('line', 8), ('return', 8)]
+bare_name [('call', 0), ('line', 1), ('line', 2), ('return', 2)]

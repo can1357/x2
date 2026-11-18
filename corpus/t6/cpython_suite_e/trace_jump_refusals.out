@@ -1,0 +1,10 @@
+x2-expect 1
+source 1679db72c0b3b3bc750fe27d1898ddbe7874a36b70745a221893e5bd4f66afaa
+exit 0
+exception -
+stdout 267
+into_for ["can't jump into the body of a for loop", 1, 3]
+into_except ["can't jump into an 'except' block as there's no exception", 2]
+into_with ['incompatible stacks', 1, 3]
+from_yield [2, 2, 5]
+from_call ["can't jump from the 'call' trace event of a new frame", 2]

@@ -23,15 +23,15 @@ code f name=f file=with.py line=1
       4     3  CALL r5, r9, #0 +C0
       6     2  LOAD_NONE r5
       7     2  WITH_EXIT r2, r2, r5
-      8     3  RETURN_NONE
+      8     2  RETURN_NONE
       9     2  EXC_ENTER r5, r4
      10     2  WITH_EXIT r2, r2, r4
      11     2  BR_TRUE r2, -> 13
      12     2  RERAISE r4, 0
      13     2  EXC_LEAVE r5
      14     2  RETURN_NONE
-     15     2  EXC_LEAVE r5
-     16     2  RERAISE r6, 0
+     15     -  EXC_LEAVE r5
+     16     -  RERAISE r6, 0
   exceptions:
     [2, 6) -> 9 exc r4
     [10, 13) -> 15 exc r6

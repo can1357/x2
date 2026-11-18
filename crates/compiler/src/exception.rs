@@ -3,6 +3,7 @@
 use abi::{BranchSense, Op};
 use frontend::ast::{CmpOp, ExceptHandler, List, Name, Stmt, StmtId, WithItem};
 
+use crate::code::Location;
 use crate::desc::ExprDesc;
 use crate::driver::{BlockKind, Compiler};
 use crate::operand::{Count, Flags, Label, Reg};
@@ -77,11 +78,20 @@ pub fn try_stmt(cx: &mut Compiler<'_>, id: StmtId) {
     cx.pop_handler(region);
     cx.pop_block();
     stmt::body(cx, finalbody);
-    cx.jump(end);
+    let location = no_location(cx);
+    cx.emit().jump_hidden(end);
     cx.bind(exceptional);
     finally_handler(cx, exception, finalbody);
+    cx.restore_location(location);
     cx.regs().free(exception);
     cx.bind(end);
+}
+
+/// Drops the position of the instructions that follow: generated code gets CPython's
+/// `NO_LOCATION`, which the emitter then fills in from a single predecessor (a handler's
+/// entry and cleanup keep none). Returns the previous location.
+fn no_location(cx: &mut Compiler<'_>) -> Location {
+    cx.emit().set_location(Location::NONE)
 }
 
 fn try_except(
@@ -105,7 +115,8 @@ fn try_except(
     cx.unit_mut().try_depth -= 1;
     cx.pop_handler(region);
     stmt::body(cx, orelse);
-    cx.jump(after);
+    let location = no_location(cx);
+    cx.emit().jump_hidden(after);
     cx.bind(exceptional);
 
     let saved = cx.regs().alloc();
@@ -137,11 +148,12 @@ fn try_except(
         reraise(cx, merged);
         cx.bind(done);
         leave_exception(cx, saved);
-        cx.jump(after);
+        cx.emit().jump_hidden(after);
     }
     cx.bind(cleanup);
     leave_exception(cx, saved);
     reraise(cx, cleanup_exception);
+    cx.restore_location(location);
     cx.regs().release_to(saved);
     cx.regs().free(exception);
     cx.bind(after);
@@ -158,6 +170,10 @@ fn ordinary_clauses(
     for handler in &ast[handlers] {
         let location = cx.set_location(handler.span);
         let next = cx.label();
+        if handler.type_.is_none() {
+            // CPython's bare `except:` pops the exception on its own line.
+            cx.emit().line_nop();
+        }
         if let Some(class) = handler.type_ {
             let value = expr::expr(cx, class);
             let value = cx.materialize_any_reg(value);
@@ -173,8 +189,9 @@ fn ordinary_clauses(
             named_clause(cx, *handler, saved, after);
         } else {
             stmt::body(cx, handler.body);
+            no_location(cx);
             leave_exception(cx, saved);
-            cx.jump(after);
+            cx.emit().jump_hidden(after);
         }
         set_handler_name(cx, None);
         cx.bind(next);
@@ -189,9 +206,10 @@ fn named_clause(cx: &mut Compiler<'_>, handler: ExceptHandler, saved: Reg, after
     let region = cx.push_handler(cleanup, exception);
     stmt::body(cx, handler.body);
     cx.pop_handler(region);
+    no_location(cx);
     leave_exception(cx, saved);
     clear_name(cx, handler.name);
-    cx.jump(after);
+    cx.emit().jump_hidden(after);
     cx.bind(cleanup);
     clear_name(cx, handler.name);
     reraise(cx, exception);
@@ -200,11 +218,18 @@ fn named_clause(cx: &mut Compiler<'_>, handler: ExceptHandler, saved: Reg, after
 
 fn group_clauses(cx: &mut Compiler<'_>, handlers: List<ExceptHandler>, exception: Reg) -> Reg {
     let ast = cx.ast;
+    // CPython starts collecting at the first clause's `except*` line.
+    let first = ast[handlers]
+        .first()
+        .map(|handler| cx.set_location(handler.span));
     let raised = cx.regs().alloc();
     cx.emit().abc(Op::BUILD_LIST, raised, raised, Count(0));
     let matched = cx.regs().reserve(2);
     let rest = matched.offset(1);
     cx.emit().ad(Op::MOVE, rest, exception);
+    if let Some(location) = first {
+        cx.restore_location(location);
+    }
     for handler in &ast[handlers] {
         let location = cx.set_location(handler.span);
         let next = cx.label();
@@ -223,6 +248,7 @@ fn group_clauses(cx: &mut Compiler<'_>, handlers: List<ExceptHandler>, exception
         let region = cx.push_handler(failed, clause_exception);
         stmt::body(cx, handler.body);
         cx.pop_handler(region);
+        no_location(cx);
         clear_name(cx, handler.name);
         cx.jump(next);
         cx.bind(failed);
@@ -255,6 +281,7 @@ fn finally_handler(cx: &mut Compiler<'_>, exception: Reg, body: List<StmtId>) {
     cx.unit_mut().try_depth -= 1;
     cx.pop_handler(region);
     cx.pop_block();
+    no_location(cx);
     leave_exception(cx, saved);
     reraise(cx, exception);
     cx.bind(cleanup);
@@ -306,9 +333,10 @@ fn with_items(cx: &mut Compiler<'_>, items: &[WithItem], body: List<StmtId>, kin
     cx.pop_handler(region);
     cx.pop_block();
     exit_block(cx, block);
-    cx.jump(end);
+    let location = no_location(cx);
+    cx.emit().jump_hidden(end);
     cx.bind(exceptional);
-    let location = cx.emit().set_location(context_location);
+    cx.emit().set_location(context_location);
     with_handler(cx, kind, exit, exception, end);
     cx.restore_location(location);
     cx.regs().release_to(exit);
@@ -342,10 +370,12 @@ fn with_handler(cx: &mut Compiler<'_>, kind: WithKind, exit: Reg, exception: Reg
     cx.pop_block();
     cx.bind(suppressed);
     leave_exception(cx, saved);
-    cx.jump(end);
+    cx.emit().jump_hidden(end);
     cx.bind(cleanup);
+    let location = no_location(cx);
     leave_exception(cx, saved);
     reraise(cx, cleanup_exception);
+    cx.restore_location(location);
     cx.regs().release_to(saved);
 }
 

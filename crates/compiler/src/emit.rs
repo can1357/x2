@@ -94,6 +94,8 @@ struct Inst {
     line_marker: bool,
     /// The `return None` that falls off the end of a body ([`Emitter::implicit_return`]).
     implicit_return: bool,
+    /// A `JMP` CPython's layout does not have ([`Emitter::jump_hidden`]).
+    hidden: bool,
 }
 
 impl Inst {
@@ -241,6 +243,21 @@ const fn field_roles(operands: Operands) -> [Option<Role>; 3] {
         Operands::Abc { a, b, c } => [Some(a), Some(b), Some(c)],
         Operands::Ad { a, d } => [Some(a), Some(d), None],
     }
+}
+
+/// Whether `inst` names an inline cache site, which a copy would share.
+fn has_site(inst: &Inst) -> bool {
+    inst.roles()
+        .into_iter()
+        .chain([inst.op.info().x])
+        .any(|role| matches!(role, Some(Role::Site(_))))
+}
+
+/// Whether a jump from `from` may skip the `JMP` `jump` without losing a line: `jump` has no
+/// position or is on `from`'s line (CPython threads only such jumps, so a `break` or
+/// `continue` keeps its line event).
+fn same_line(jump: &Inst, from: &Inst) -> bool {
+    jump.location == Location::NONE || jump.location.line == from.location.line
 }
 
 #[derive(Clone, Debug)]
@@ -438,6 +455,20 @@ impl Emitter {
         self.ad(Op::JMP, (), target)
     }
 
+    /// A `JMP` CPython's layout does not have: over handler code (CPython places handlers at
+    /// the end of the unit), out of a handler, or into a loop's test at its bottom (CPython
+    /// tests at the top). It keeps no position, so it starts no line and reports no `JUMP`
+    /// event ([`Emitter::finish`]).
+    pub fn jump_hidden(&mut self, target: Label) -> InsId {
+        let location = self.set_location(Location::NONE);
+        let id = self.jump(target);
+        self.set_location(location);
+        if id != InsId::DEAD {
+            self.insts[id.0 as usize].hidden = true;
+        }
+        id
+    }
+
     fn push(&mut self, op: Op, fields: [Operand; 3], x: Option<Operand>) -> InsId {
         assert!(
             !op.is_quickened() && op != Op::WIDE,
@@ -483,6 +514,7 @@ impl Emitter {
             handler: self.active.last().copied(),
             line_marker: false,
             implicit_return: false,
+            hidden: false,
         };
         self.insts.push(inst);
         self.note_extent(&inst);
@@ -832,6 +864,8 @@ impl Emitter {
         self.remove_redundant_nops(false);
         self.optimise_jumps();
         self.remove_redundant_nops(true);
+        self.duplicate_exits();
+        self.propagate_locations();
         let layout = self.layout();
         let code = self.encode(&layout);
         let exceptions = self.exception_table(&layout);
@@ -895,9 +929,26 @@ impl Emitter {
             .map_or(Location::NONE, |inst| inst.location)
     }
 
+    /// Whether the last instruction emitted is on another line than the instructions that
+    /// follow.
+    pub fn on_other_line(&self) -> bool {
+        self.insts
+            .last()
+            .is_some_and(|inst| inst.location.line != self.location.line)
+    }
+
     /// The opcode of the last instruction emitted (`None` before any).
     pub fn last_op(&self) -> Option<Op> {
         self.insts.last().map(|inst| inst.op)
+    }
+
+    /// Whether a jump emitted so far targets the next instruction (a label bound here).
+    pub fn jumped_to_here(&self) -> bool {
+        let here = u32::try_from(self.insts.len()).ok();
+        self.insts.iter().any(|inst| {
+            inst.jump_label()
+                .is_some_and(|label| self.labels[label.index()].at == here)
+        })
     }
 
     /// Emits the `return None` that falls off the end of a body, CPython's exit block without
@@ -978,6 +1029,153 @@ impl Emitter {
         self.remove_insts(&removed);
     }
 
+    /// CPython's `duplicate_exits_without_lineno`: a forward `JMP` to a straight run of
+    /// instructions without a position that ends in a return (a class body's trailer after an
+    /// `if`/`else`), which more than one path enters, becomes a copy of that run with the
+    /// jump's position, so returning reports the line it came from. Runs that touch an inline
+    /// cache site are not copied; copies keep the original's handlers.
+    fn duplicate_exits(&mut self) {
+        let count = self.insts.len();
+        let entered = self.entered();
+        let target_of = |inst: &Inst| {
+            inst.jump_label()
+                .and_then(|label| self.labels[label.index()].at)
+                .map(|at| at as usize)
+        };
+        let mut paths = vec![0_u32; count];
+        for (index, inst) in self.insts.iter().enumerate() {
+            if let Some(at) = target_of(inst).filter(|&at| at < count) {
+                paths[at] += 1;
+            }
+            if inst.falls_through() && index + 1 < count {
+                paths[index + 1] += 1;
+            }
+        }
+        let run_end = |start: usize| {
+            let mut index = start;
+            loop {
+                let inst = self.insts.get(index)?;
+                if inst.location != Location::NONE
+                    || inst.jump_label().is_some()
+                    || has_site(inst)
+                    || (index > start && entered[index])
+                {
+                    return None;
+                }
+                if matches!(inst.op, Op::RETURN | Op::RETURN_NONE) {
+                    return Some(index);
+                }
+                if !inst.falls_through() {
+                    return None;
+                }
+                index += 1;
+            }
+        };
+        let mut copies = Vec::new();
+        for (index, inst) in self.insts.iter().enumerate() {
+            if inst.op != Op::JMP {
+                continue;
+            }
+            let Some(start) = target_of(inst).filter(|&at| at > index && paths[at] > 1) else {
+                continue;
+            };
+            if let Some(end) = run_end(start) {
+                paths[start] -= 1;
+                copies.push((index, start, end));
+            }
+        }
+        if copies.is_empty() {
+            return;
+        }
+        let mut insts = Vec::with_capacity(count + copies.len() * 4);
+        let mut moved = vec![0_u32; count + 1];
+        let mut pending = copies.into_iter().peekable();
+        for index in 0..count {
+            moved[index] = u32::try_from(insts.len()).expect("fewer than 2**32 instructions");
+            let Some((_, start, end)) = pending.next_if(|&(jump, _, _)| jump == index) else {
+                insts.push(self.insts[index]);
+                continue;
+            };
+            let location = self.insts[index].location;
+            for (offset, source) in self.insts[start..=end].iter().enumerate() {
+                insts.push(Inst {
+                    location: if offset == 0 {
+                        location
+                    } else {
+                        source.location
+                    },
+                    line_marker: false,
+                    ..*source
+                });
+            }
+        }
+        moved[count] = u32::try_from(insts.len()).expect("fewer than 2**32 instructions");
+        for label in &mut self.labels {
+            if let Some(at) = label.at.as_mut() {
+                *at = moved[*at as usize];
+            }
+        }
+        self.insts = insts;
+    }
+
+    /// Gives an instruction without a position ([`Location::NONE`]: generated cleanup, a jump
+    /// leaving a block) the position of its only predecessor, as CPython's
+    /// `propagate_line_numbers`: the instruction before it when that one falls through and no
+    /// jump enters it, else the one jump entering it when nothing falls through. Exceptions
+    /// are no predecessors: a handler's generated entry keeps no position, so it starts no
+    /// line, and neither does an instruction several paths reach. A hidden `JMP`
+    /// ([`Emitter::jump_hidden`]) passes the position on but keeps none itself.
+    fn propagate_locations(&mut self) {
+        let count = self.insts.len();
+        let artificial: Vec<bool> = self
+            .insts
+            .iter()
+            .map(|inst| inst.op == Op::JMP && inst.hidden)
+            .collect();
+        // Per instruction: the jumps entering it (how many, the last one), and whether a
+        // handler starts there.
+        let mut jumps = vec![(0_u32, 0_usize); count];
+        let mut handlers = vec![false; count];
+        for (index, inst) in self.insts.iter().enumerate() {
+            let target = inst
+                .jump_label()
+                .and_then(|label| self.labels[label.index()].at);
+            if let Some(entry) = target.and_then(|at| jumps.get_mut(at as usize)) {
+                *entry = (entry.0 + 1, index);
+            }
+            let handler = inst
+                .handler
+                .map(|handler| self.handlers[handler as usize].target);
+            if let Some(entry) = handler
+                .and_then(|label| self.labels[label.index()].at)
+                .and_then(|at| handlers.get_mut(at as usize))
+            {
+                *entry = true;
+            }
+        }
+        for index in 0..count {
+            if self.insts[index].location != Location::NONE || handlers[index] {
+                continue;
+            }
+            let before = index
+                .checked_sub(1)
+                .filter(|&before| self.insts[before].falls_through());
+            let from = match (before, jumps[index]) {
+                (Some(before), (0, _)) => Some(before),
+                (None, (1, jump)) => Some(jump),
+                _ => None,
+            };
+            if let Some(from) = from {
+                self.insts[index].location = self.insts[from].location;
+            }
+        }
+        for (inst, artificial) in self.insts.iter_mut().zip(artificial) {
+            if artificial {
+                inst.location = Location::NONE;
+            }
+        }
+    }
+
     /// Per instruction (plus one past the end), whether a jump or an exception handler
     /// enters it (labels nothing targets do not count).
     fn entered(&self) -> Vec<bool> {
@@ -1030,13 +1228,14 @@ impl Emitter {
     ///
     /// - a conditional branch over an unconditional `JMP` (the branch targets the instruction
     ///   after the `JMP`, which no other jump or handler enters) becomes the inverted branch to
-    ///   the `JMP`'s target, and the `JMP` goes;
+    ///   the `JMP`'s target, and the `JMP` goes, when the `JMP` has no position or is on the
+    ///   branch's line ([`same_line`]: an `if c: break` keeps the `break` line);
     /// - a `JMP` to the next instruction becomes a line marker `NOP` with its position, which
     ///   the next [`Emitter::remove_redundant_nops`] drops unless it is the only instruction of
     ///   its line (CPython keeps the line of `break`, `continue` and a constant `if`/`while`
     ///   test this way);
     /// - a jump or conditional branch whose target is an unconditional `JMP` goes straight to
-    ///   that jump's final target;
+    ///   that jump's final target, hopping only over `JMP`s [`same_line`] allows;
     /// - a `JMP` that then reaches the implicit `return None` ([`Emitter::implicit_return`])
     ///   becomes a copy of it with the jump's position, and a conditional branch to it goes
     ///   to a copy appended after the last instruction, with the branch's position.
@@ -1068,6 +1267,7 @@ impl Emitter {
                 && let Some(next) = self.insts.get(index + 1)
                 && next.op == Op::JMP
                 && !entered[index + 1]
+                && same_line(next, &inst)
                 && target(inst.jump_label().expect("branches carry a label")) == Some(index + 2)
             {
                 let over = next.jump_label().expect("JMP has a label");
@@ -1093,11 +1293,14 @@ impl Emitter {
             // CPython inlines a small exit block into the jump reaching it: a forward jump to
             // an explicit `return` returns in place. The copy keeps the return's position and
             // handler, so it behaves as the original; only the jump is saved.
+            // A jump on another line (a `break` before the `return`) keeps its line: CPython
+            // keeps a `NOP` there, x2 the jump.
             if inst.op == Op::JMP
                 && let Some(exit) = exit
                 && !exit.implicit_return
                 && matches!(exit.op, Op::RETURN | Op::RETURN_NONE)
                 && to.is_some_and(|at| at > index + 1)
+                && same_line(&inst, &exit)
             {
                 self.insts[index] = Inst {
                     line_marker: false,
@@ -1175,11 +1378,10 @@ impl Emitter {
             let Some(at) = self.labels[label.index()].at.map(|at| at as usize) else {
                 break;
             };
-            let Some(next) = self
-                .insts
-                .get(at)
-                .filter(|inst| inst.op == Op::JMP && at != from)
-            else {
+            let jump = |inst: &&Inst| {
+                inst.op == Op::JMP && at != from && same_line(inst, &self.insts[from])
+            };
+            let Some(next) = self.insts.get(at).filter(jump) else {
                 break;
             };
             let hop = next.jump_label().expect("JMP has a label");
@@ -1446,6 +1648,67 @@ mod tests {
     }
 
     #[test]
+    fn exits_without_a_position_are_copied_and_positions_propagate() {
+        let mut e = emitter(1);
+        let otherwise = e.label();
+        let end = e.label();
+        e.set_location(Location::line(2));
+        e.ad(Op::BR_FALSE, Reg::new(0), otherwise);
+        e.set_location(Location::line(3));
+        e.ad(Op::LOAD_NONE, Reg::new(0), ());
+        e.set_location(Location::NONE);
+        e.jump(end);
+        e.bind(otherwise);
+        e.set_location(Location::line(5));
+        e.ad(Op::LOAD_NONE, Reg::new(0), ());
+        // A trailer without a position that two paths reach: each gets its own copy, on the
+        // line it came from.
+        e.bind(end);
+        e.set_location(Location::NONE);
+        e.ad(Op::LOAD_NONE, Reg::new(0), ());
+        e.ad(Op::RETURN_NONE, (), ());
+        let code = finish(e);
+        let ops: Vec<Op> = decode(&code.code)
+            .iter()
+            .map(|decoded| decoded.op)
+            .collect();
+        assert_eq!(
+            ops,
+            [
+                Op::ENTER,
+                Op::BR_FALSE,
+                Op::LOAD_NONE,
+                Op::LOAD_NONE,
+                Op::RETURN_NONE,
+                Op::LOAD_NONE,
+                Op::LOAD_NONE,
+                Op::RETURN_NONE,
+            ]
+        );
+        assert_eq!(
+            code.positions,
+            [
+                PositionEntry {
+                    pc: 0,
+                    location: Location::NONE,
+                },
+                PositionEntry {
+                    pc: 1,
+                    location: Location::line(2),
+                },
+                PositionEntry {
+                    pc: 2,
+                    location: Location::line(3),
+                },
+                PositionEntry {
+                    pc: 5,
+                    location: Location::line(5),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn labels_resolve_forward_and_backward_beyond_16_bits() {
         let mut e = emitter(2);
         let top = e.loop_label();
@@ -1466,7 +1729,9 @@ mod tests {
         }
         e.jump(top);
         e.bind(far);
-        // Not a return at `far`: a jump to a return would become a copy of it.
+        // Not a return at `far`, and a position: a jump to a return, or to a run without a
+        // position ending in one, would become a copy of it.
+        e.set_location(Location::line(2));
         e.ad(Op::LOAD_NONE, Reg::new(0), ());
         e.ad(Op::RETURN_NONE, (), ());
         let code = finish(e);

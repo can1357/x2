@@ -22,8 +22,8 @@ code f name=f file=try_else_finally.py line=1
       3     3  CALL r3, r7, #0 +C0
       5     7  LOAD_GLOBAL r5, @k
       6     7  CALL r3, r7, #0 +C1
-      8     7  JMP -> 28
-      9     7  EXC_ENTER r3, r2
+      8     -  JMP -> 28
+      9     -  EXC_ENTER r3, r2
      10     4  LOAD_GLOBAL r5, @E
      11     4  EXC_MATCH r5, r2, r5
      12     4  BR_FALSE r5, -> 25
@@ -34,23 +34,23 @@ code f name=f file=try_else_finally.py line=1
      18     5  EXC_LEAVE r3
      19     5  LOAD_NONE r0
      20     5  DELETE_LOCAL r0
-     21     5  JMP -> 28
-     22     5  LOAD_NONE r0
-     23     5  DELETE_LOCAL r0
-     24     5  RERAISE r5, 0
-     25     7  RERAISE r2, 0
-     26     7  EXC_LEAVE r3
-     27     7  RERAISE r4, 0
+     21     -  JMP -> 28
+     22     -  LOAD_NONE r0
+     23     -  DELETE_LOCAL r0
+     24     -  RERAISE r5, 0
+     25     4  RERAISE r2, 0
+     26     -  EXC_LEAVE r3
+     27     -  RERAISE r4, 0
      28     9  LOAD_GLOBAL r4, @z
      29     9  CALL r2, r6, #0 +C3
      31     9  RETURN_NONE
-     32     9  EXC_ENTER r2, r1
+     32     -  EXC_ENTER r2, r1
      33     9  LOAD_GLOBAL r6, @z
      34     9  CALL r4, r8, #0 +C4
      36     9  EXC_LEAVE r2
      37     9  RERAISE r1, 0
-     38     9  EXC_LEAVE r2
-     39     9  RERAISE r3, 0
+     38     -  EXC_LEAVE r2
+     39     -  RERAISE r3, 0
   exceptions:
     [2, 5) -> 9 exc r2
     [5, 10) -> 32 exc r1

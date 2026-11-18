@@ -140,14 +140,16 @@ fn statement(cx: &mut Compiler<'_>, stmt: StmtId) {
 
 /// Whether `stmt` starts with a line marker (`NOP`): the statements that can leave their line
 /// without an instruction, exactly where CPython keeps a `NOP` (`pass`, a constant expression
-/// statement, `try:`, an `if` or `while` whose test is a constant). The emitter drops a marker
-/// whose neighbour is on the same line.
+/// statement, `try:`, an `if` or `while` whose test is a constant), or a `LOAD_FAST`/`POP_TOP`
+/// x2 does not need (a name expression statement). The emitter drops a marker whose
+/// neighbour is on the same line.
 fn marks_line(cx: &Compiler<'_>, stmt: StmtId) -> bool {
     let ast = cx.ast;
     match ast[stmt] {
         Stmt::Pass | Stmt::Try { .. } | Stmt::TryStar { .. } => true,
+        // A name may load nothing (a bound local is already in its register).
         Stmt::Expr { value } => {
-            matches!(ast[value], Expr::Constant { .. })
+            matches!(ast[value], Expr::Constant { .. } | Expr::Name { .. })
                 && !(cx.interactive() && cx.unit().kind == UnitKind::Module)
         }
         // Every literal has a known truth value: the test folds away.
@@ -168,7 +170,7 @@ fn expression_statement(cx: &mut Compiler<'_>, value: ExprId) {
         let result = cx.finish_call(call, &[]);
         cx.discard(result);
     } else if !matches!(cx.ast[value], Expr::Constant { .. }) {
-        let joins = matches!(cx.ast[value], Expr::BoolOp { .. } | Expr::IfExp { .. });
+        let joins = ends_at_join(cx, value);
         let value = expr::expr(cx, value);
         cx.discard(value);
         if joins
@@ -176,6 +178,7 @@ fn expression_statement(cx: &mut Compiler<'_>, value: ExprId) {
                 cx.emit().last_op(),
                 Some(Op::CALL | Op::CALL_KW | Op::CALL_METHOD | Op::CALL_EX)
             )
+            && cx.emit().jumped_to_here()
         {
             // CPython discards the value of an `and`/`or`/conditional expression at their
             // join, where its `POP_TOP` has no line: the instruction after a call that ends
@@ -185,6 +188,21 @@ fn expression_statement(cx: &mut Compiler<'_>, value: ExprId) {
             cx.emit().ad(Op::NOP, (), ());
             cx.restore_location(location);
         }
+    }
+}
+
+/// Whether CPython's code for the expression `value` ends at a join a jump enters: an
+/// `and`/`or` with a value before the last that is not a constant, or a conditional
+/// expression whose test is not one (CPython folds branches on constants away).
+fn ends_at_join(cx: &Compiler<'_>, value: ExprId) -> bool {
+    let ast = cx.ast;
+    let constant = |id: ExprId| matches!(ast[id], Expr::Constant { .. });
+    match ast[value] {
+        Expr::BoolOp { values, .. } => ast[values]
+            .split_last()
+            .is_some_and(|(_, rest)| !rest.iter().all(|&id| constant(id))),
+        Expr::IfExp { test, .. } => !constant(test),
+        _ => false,
     }
 }
 
@@ -202,7 +220,10 @@ fn assign(cx: &mut Compiler<'_>, targets: List<ExprId>, value: ExprId) {
         let end = cx.label();
         expr::branch(cx, test, BranchSense::IfFalse, otherwise);
         expr::expr_to(cx, body, slot);
+        // CPython's jump over the `else` arm has no position (`NO_LOCATION`).
+        let arm = cx.emit().set_location(Location::NONE);
         cx.jump(end);
+        cx.emit().set_location(arm);
         cx.bind(otherwise);
         expr::expr_to(cx, orelse, slot);
         cx.bind(end);
@@ -619,9 +640,43 @@ fn return_statement(cx: &mut Compiler<'_>, stmt: StmtId, value: Option<ExprId>) 
         cx.fail(cx.ast.span(stmt), EXCEPT_STAR_EXIT);
         return;
     }
+    let artificial = unwind_mark(cx, stmt, 0);
     cx.leave_blocks(0);
-    cx.set_location(cx.ast.span(stmt));
+    after_unwind(cx, stmt, artificial);
     cx.return_value(value);
+}
+
+/// Before a `return`, `break` or `continue` leaves the blocks from index `keep` up: CPython
+/// marks the statement's line first (a line marker the emitter drops when an instruction of
+/// the line is next to it), so the line is reported before the cleanups run. Returns whether
+/// a `finally` body or a context manager's exit runs, after which the exit instruction has
+/// no position of its own (the emitter gives it the cleanup's last line).
+fn unwind_mark(cx: &mut Compiler<'_>, stmt: StmtId, keep: usize) -> bool {
+    let blocks = cx.blocks().get(keep..).unwrap_or_default();
+    let cleans = blocks
+        .iter()
+        .any(|block| !matches!(block.kind, BlockKind::Loop { .. }));
+    let artificial = blocks.iter().any(|block| {
+        matches!(
+            block.kind,
+            BlockKind::Finally { .. } | BlockKind::With { .. }
+        )
+    });
+    if cleans {
+        cx.set_location(cx.ast.span(stmt));
+        cx.emit().line_nop();
+    }
+    artificial
+}
+
+/// The position of the jump or return that ends a `return`, `break` or `continue` once its
+/// cleanups ran ([`unwind_mark`]).
+fn after_unwind(cx: &mut Compiler<'_>, stmt: StmtId, artificial: bool) {
+    if artificial {
+        cx.emit().set_location(Location::NONE);
+    } else {
+        cx.set_location(cx.ast.span(stmt));
+    }
 }
 
 const fn return_allowed(kind: UnitKind) -> bool {
@@ -746,8 +801,7 @@ fn if_statement(cx: &mut Compiler<'_>, test: ExprId, suite: List<StmtId>, orelse
         let end = cx.label();
         // CPython's jump over the `else` has no line of its own: it continues the line of
         // the instruction before it (not of a dead statement compiled last).
-        let previous = cx.emit().last_location();
-        let location = cx.emit().set_location(previous);
+        let location = cx.emit().set_location(Location::NONE);
         cx.jump(end);
         cx.emit().set_location(location);
         Some(end)
@@ -772,13 +826,16 @@ fn while_statement(cx: &mut Compiler<'_>, test: ExprId, suite: List<StmtId>, ore
     let location = cx.set_location(cx.ast.span(test));
     let end = cx.label();
     let condition = (truth != Some(true)).then(|| cx.label());
+    // The jump into the test at the bottom has no counterpart in CPython, which tests at the
+    // top: the test reports the line.
     if truth == Some(false) {
-        cx.jump(condition.expect("a nonconstant-true loop has a condition label"));
+        let condition = condition.expect("a nonconstant-true loop has a condition label");
+        cx.emit().jump_hidden(condition);
     }
     let top = cx.loop_label();
     let next = condition.unwrap_or(top);
     if truth.is_none() {
-        cx.jump(next);
+        cx.emit().jump_hidden(next);
     }
     cx.bind(top);
     cx.push_block(BlockKind::Loop {
@@ -873,6 +930,8 @@ fn async_for(
     });
     body(cx, suite);
     cx.pop_block();
+    // The back edge has no line of its own (CPython's `JUMP_BACKWARD_NO_INTERRUPT`).
+    cx.emit().set_location(Location::NONE);
     cx.jump(top);
     cx.bind(handler);
     cx.restore_location(location);
@@ -912,8 +971,9 @@ fn loop_exit(cx: &mut Compiler<'_>, stmt: StmtId) {
     if cx.leaves_except_star(keep) {
         cx.fail(cx.ast.span(stmt), EXCEPT_STAR_EXIT);
     } else if let Some((index, target)) = found {
+        let artificial = unwind_mark(cx, stmt, index + 1);
         cx.leave_blocks(index + 1);
-        cx.set_location(cx.ast.span(stmt));
+        after_unwind(cx, stmt, artificial);
         cx.jump(target);
     } else {
         cx.fail(

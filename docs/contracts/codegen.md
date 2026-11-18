@@ -699,24 +699,31 @@ it has no position, when the instruction before it falls through into it (no jum
 enters the marker) and is on its line, or when the instruction after it is on its line.
 `while True:` emits its marker before the loop (once per entry) and gives the back-edge
 `JMP` the `while` line, so each iteration reports the line without an extra instruction.
-Known difference: when the branch inversion below folds a `JMP` into the branch before it
-(`if c:` + a `break`/`continue` on the next line, or an `if` body that is only `pass` before
-an `else:`), that statement's line has no instruction left; CPython keeps the jump.
+A name expression statement (`self`) begins with a marker too: a bound local loads nothing.
+A `break`, `continue` or `return` that leaves a non-loop block emits its marker before the
+cleanups (CPython's `NOP` before `compiler_unwind_fblock_stack`), so its line is reported
+before a `finally` body or `__exit__` runs; after a `finally` or `with` cleanup its `JMP` or
+return has no position (CPython's `*ploc = NO_LOCATION`).
 
 **Constant folding** (2.2.1) and **jump optimisation**, which the emitter applies to every
 unit in `finish` before layout, in this order:
 - a conditional branch (`BR_TRUE`, `BR_FALSE`, `BR_CMP_VV/VK`) whose target is the
   instruction right after an unconditional `JMP` that follows it, where no jump or exception
   handler enters that `JMP`, becomes the inverted branch to the `JMP`'s target and the `JMP`
-  goes (`if x: break` → one `BR_TRUE x -> end`; `if c: continue` → one branch to the loop's
-  bottom);
+  goes, when the `JMP` has no position or is on the branch's line (`if x: break` on one line
+  → one `BR_TRUE x -> end`; a `break` on its own line keeps its `JMP` and line, as CPython);
 - a `JMP` to the next instruction becomes a line marker with its position (`while False:`'s
   entry jump, a `case` body's jump to the end when the end is next, a trailing `break` or
   `continue`, the jump of `if 0:`), which the marker rule above then drops unless it is the
   only instruction of its line (CPython keeps such a jump's line the same way);
 - a `JMP` or conditional branch to an unconditional `JMP` goes to that jump's final target
   (chains followed; a hop that would make the jump backwards is taken only into a loop
-  header).
+  header; only over `JMP`s without a position or on the jumping instruction's line, as
+  CPython's `jump_thread`). The price, measured on the 20 kernels (Nov 18, interpreter):
+  18 keep byte-identical bytecode; `fannkuch` runs one more `JMP` per `break` of
+  `if c:\n break` (the non-breaking path is unchanged); `exceptions_hot` runs one more `JMP`
+  per iteration of a `while True:` whose `try` body ends the iteration, because the back
+  edge carries the `while` line CPython reports each iteration (1.2 M `JMP`s, under 0.1%).
 Only `JMP`s and markers are removed (or `JMP`s turned into markers) and none can raise, so
 the positions and exception-table entries of every instruction that can raise are unchanged;
 loop headers are recomputed from the remaining backward jumps.
@@ -726,6 +733,16 @@ expression that can raise sets it to its own span before its raising instruction
 restores the enclosing one afterwards (CPython attributes a failing `a.b` to the `a.b`
 span). Prologue instructions carry the unit's first line; implicit `return None` carries the
 last statement's location (the first line when the body is only a docstring).
+Generated code has no position (`Location::NONE`, CPython's `NO_LOCATION`): a handler's
+`EXC_ENTER` and its cleanups (`EXC_LEAVE`/`RERAISE`, the `as` name's unbinding, the `except*`
+merge), the no-match `RERAISE`, the `JMP` after a `try` or `with` block, an `async for`
+back edge, a class body's trailer. After jump optimisation `finish` gives such an
+instruction its single predecessor's position (CPython's `propagate_line_numbers`): the
+instruction before it when that one falls through and no jump enters it, else the one jump
+entering it when nothing falls through; a handler target (exceptions are no predecessors)
+and an instruction several paths reach keep none. A local's store from a value whose last
+instruction is on another line is a `MOVE` on the store's line (a decorated definition binds
+on its `def`/`class` line, as CPython's `STORE_FAST`).
 
 ### 2.1 Units and scope entry
 

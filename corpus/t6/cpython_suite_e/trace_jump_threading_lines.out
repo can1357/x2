@@ -1,0 +1,11 @@
+x2-expect 1
+source bc70319ec01dae8389cd77927f6ff2e707df2ea3cf6d265b3786fcc377dea57d
+exit 0
+exception -
+stdout 165
+if_break [('call', 0), ('line', 1), ('line', 2), ('line', 3), ('line', 4), ('line', 2), ('line', 3), ('line', 4), ('line', 5), ('line', 8), ('return', 8)]
+1
+2
+1
+2
+1

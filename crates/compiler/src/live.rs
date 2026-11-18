@@ -768,11 +768,124 @@ pub fn collector_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
     })
 }
 
+/// What wrote a temporary on every path to an instruction ([`origins`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Origin {
+    /// Paths disagree, some path writes nothing, or a call's frame header overwrote it.
+    Unknown,
+    /// The exception a handler receives: the `exc_dst` of the exception-table entry.
+    Caught,
+    /// An instruction with this opcode.
+    Op(Op),
+}
+
+/// Per-instruction [`Origin`]s of every temporary of one code object, from [`origins`].
+#[derive(Clone, Debug)]
+pub struct Origins {
+    nlocals: u32,
+    temps: usize,
+    pcs: Vec<u32>,
+    rows: Vec<Origin>,
+}
+
+impl Origins {
+    /// The row of the instruction starting at `pc`, `None` when no instruction starts there.
+    pub fn index_of(&self, pc: u32) -> Option<usize> {
+        self.pcs.binary_search(&pc).ok()
+    }
+
+    /// What wrote register `reg` on every path to instruction `index`; [`Origin::Unknown`]
+    /// for fixed slots, registers outside the frame and unreachable instructions.
+    pub fn origin(&self, index: usize, reg: u32) -> Origin {
+        reg.checked_sub(self.nlocals)
+            .map(|temp| temp as usize)
+            .filter(|&temp| temp < self.temps)
+            .map_or(Origin::Unknown, |temp| self.rows[index * self.temps + temp])
+    }
+}
+
+/// The forward must-analysis behind `frame.f_lineno` jumps.
+///
+/// For each instruction and temporary, it finds the opcode that wrote the temporary on every path reaching the instruction
+/// (normal, exceptional and delegation edges of [`Graph`]).
+///
+/// A jump between two instructions keeps a temporary's meaning when both see the same
+/// origin, the way CPython compares the kinds of its stack entries (an iterator, a caught
+/// exception, a context manager's exit). `None` when the code does not decode or an edge
+/// does not fit.
+pub fn origins<C: LiveCode + ?Sized>(code: &C) -> Option<Origins> {
+    let instructions = decode(code.words()).ok()?;
+    let graph = Graph::new(code, &instructions)?;
+    let nlocals = code.nlocals();
+    let temps = code.framesize().saturating_sub(nlocals) as usize;
+    let mut rows = vec![Origin::Unknown; instructions.len() * temps];
+    let mut reached = vec![false; instructions.len()];
+    let mut work = Vec::new();
+    if !instructions.is_empty() {
+        reached[0] = true;
+        work.push(0);
+    }
+    let mut out = vec![Origin::Unknown; temps];
+    let set = |out: &mut [Origin], start: u32, end: u32, origin: Origin| {
+        for reg in start.max(nlocals)..end {
+            if let Some(slot) = out.get_mut((reg - nlocals) as usize) {
+                *slot = origin;
+            }
+        }
+    };
+    while let Some(index) = work.pop() {
+        let ins = &instructions[index];
+        for &edge in graph.edges(index) {
+            out.copy_from_slice(&rows[index * temps..][..temps]);
+            if let Some((start, end)) = graph.effects[index].header {
+                set(&mut out, start, end, Origin::Unknown);
+            }
+            let handler = |reg: u32| {
+                code.exceptions().iter().any(|entry| {
+                    entry.exc_dst == reg
+                        && (entry.start..entry.end).contains(&ins.pc)
+                        && entry.target == instructions[edge.to].pc
+                })
+            };
+            let origin = match edge.kill {
+                Kill::Register(reg) if handler(reg) => Origin::Caught,
+                _ => Origin::Op(ins.op),
+            };
+            for (start, end) in graph.written(index, edge).iter() {
+                set(&mut out, start, end, origin);
+            }
+            let target = &mut rows[edge.to * temps..][..temps];
+            if reached[edge.to] {
+                let mut changed = false;
+                for (slot, &new) in target.iter_mut().zip(&out) {
+                    if *slot != new && *slot != Origin::Unknown {
+                        *slot = Origin::Unknown;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    work.push(edge.to);
+                }
+            } else {
+                target.copy_from_slice(&out);
+                reached[edge.to] = true;
+                work.push(edge.to);
+            }
+        }
+    }
+    Some(Origins {
+        nlocals,
+        temps,
+        pcs: instructions.iter().map(|ins| ins.pc).collect(),
+        rows,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use abi::{Ins, Op};
 
-    use super::{collector_sets, live_sets, live_tops};
+    use super::{Origin, collector_sets, live_sets, live_tops, origins};
     use crate::code::{CodeFlags, CodeUnit, ExceptionEntry, Location, PositionEntry, Sites};
 
     fn unit(nlocals: u32, framesize: u32, code: Vec<Ins>) -> CodeUnit {
@@ -853,6 +966,44 @@ mod tests {
         );
         assert_eq!(tops[4], 4, "EXC_ENTER touches r3 and reads r2");
         assert_eq!(tops[6], 3, "RERAISE reads r2 only");
+    }
+
+    #[test]
+    fn origins_follow_every_path_and_mark_caught_exceptions() {
+        let mut code = unit(
+            1,
+            4,
+            vec![
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::ad(Op::LOAD_NONE, 1, 0),
+                Ins::ad(Op::LOAD_NONE, 2, 0),
+                Ins::ad(Op::RETURN_NONE, 0, 0),
+                Ins::ad(Op::EXC_ENTER, 3, 2),
+                Ins::ad(Op::MOVE, 0, 1),
+                Ins::ad(Op::RERAISE, 2, 0),
+            ],
+        );
+        code.exceptions.push(ExceptionEntry {
+            start: 2,
+            end: 3,
+            target: 4,
+            exc_dst: 2,
+        });
+        let found = origins(&code).expect("valid code");
+        let at = |pc| found.index_of(pc).expect("an instruction start");
+        assert_eq!(found.origin(at(1), 1), Origin::Unknown, "not written yet");
+        assert_eq!(found.origin(at(3), 1), Origin::Op(Op::LOAD_NONE));
+        assert_eq!(found.origin(at(3), 2), Origin::Op(Op::LOAD_NONE));
+        // The exceptional edge from pc 2 delivers the exception into r2 before LOAD_NONE
+        // completes.
+        assert_eq!(found.origin(at(4), 2), Origin::Caught);
+        assert_eq!(found.origin(at(4), 1), Origin::Op(Op::LOAD_NONE));
+        assert_eq!(found.origin(at(5), 3), Origin::Op(Op::EXC_ENTER));
+        assert_eq!(
+            found.origin(at(5), 0),
+            Origin::Unknown,
+            "fixed slots are not tracked"
+        );
     }
 
     #[test]

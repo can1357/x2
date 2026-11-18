@@ -51,13 +51,13 @@ code C name=C file=class.py line=1
      16     1  CELL_REF r3, U1 __classdict__
      17     1  MAKE_FUNCTION r3, K3, K2
      18     1  STORE_NAME r3, N'__annotate_func__'
-     19     -  LOAD_CONST r3, K4
-     20     -  STORE_NAME r3, N'__static_attributes__'
-     21     -  CELL_REF r3, U1 __classdict__
-     22     -  STORE_NAME r3, N'__classdictcell__'
-     23     -  CELL_REF r3, U0 __class__
-     24     -  STORE_NAME r3, N'__classcell__'
-     25     -  RETURN r3
+     19     1  LOAD_CONST r3, K4
+     20     1  STORE_NAME r3, N'__static_attributes__'
+     21     1  CELL_REF r3, U1 __classdict__
+     22     1  STORE_NAME r3, N'__classdictcell__'
+     23     1  CELL_REF r3, U0 __class__
+     24     1  STORE_NAME r3, N'__classcell__'
+     25     1  RETURN r3
 
 code C.m name=m file=class.py line=4
   flags=OPTIMIZED|NEWLOCALS|METHOD argcount=1 posonly=0 kwonly=0 nlocals=1 framesize=2

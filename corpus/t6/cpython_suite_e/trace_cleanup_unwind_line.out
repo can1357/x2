@@ -1,0 +1,15 @@
+x2-expect 1
+source 9cb4da79cc02f5512be9827b2409e58466f6792f995181a85c4ce85994d9ba04
+exit 0
+exception -
+stdout 310
+leaves [('call', 0), ('line', 1), ('line', 2), ('exception', 2), ('line', 3), ('line', 4), ('exception', 4), ('return', 4), 'ValueError']
+bare [('call', 0), ('line', 1), ('line', 2), ('exception', 2), ('line', 3), ('line', 4), ('return', 4)]
+call 0
+line 1
+line 2
+exception 2
+line 3
+line 4
+exception 4
+return 4

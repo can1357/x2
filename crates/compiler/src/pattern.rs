@@ -8,7 +8,7 @@ use frontend::ast::{
     CmpOp, ExprId, List, Name, Operator, Pattern, PatternId, Singleton, Stmt, StmtId,
 };
 
-use crate::code::{ClassPattern, Constant, Int};
+use crate::code::{ClassPattern, Constant, Int, Location};
 use crate::desc::ExprDesc;
 use crate::driver::Compiler;
 use crate::names::Access;
@@ -83,8 +83,7 @@ pub fn match_stmt(cx: &mut Compiler<'_>, id: StmtId) {
         stmt::body(cx, case.body);
         if index + 1 != ast[cases].len() {
             // CPython's jump out of a case has no line of its own.
-            let previous = cx.emit().last_location();
-            let location = cx.emit().set_location(previous);
+            let location = cx.emit().set_location(Location::NONE);
             cx.jump(end);
             cx.emit().set_location(location);
         }
