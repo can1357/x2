@@ -69,8 +69,13 @@ for args in [(99,), (99, 'C'), (_locale.LC_CTYPE, 'xx_YY'), ('a',), (2**40,), (2
              (1.5,), (1, 'C', 3)]:
     record('setlocale %r' % (args,), lambda: _locale.setlocale(*args))
 record('setlocale kw', lambda: _locale.setlocale(category=1))
+# Only the sign of strcoll is defined: glibc's vectorised wcscmp (wcscoll in the C locale)
+# returns other magnitudes, such as -4 for ('a', 'b'), when a buffer lies near the end of a
+# page, in CPython as in x2, so these rows record the sign.
+def sign(order):
+    return (order > 0) - (order < 0)
 for args in [('a', 'b'), ('b', 'a'), ('a', 'a'), ('a', 1), (1, 'a'), ('a\0', 'b'), ('a',)]:
-    record('strcoll %r' % (args,), lambda: _locale.strcoll(*args))
+    record('strcoll %r' % (args,), lambda: sign(_locale.strcoll(*args)))
 for arg in ['abc', 'a\0', 1, '', 'Zz']:
     record('strxfrm %r' % (arg,), lambda: _locale.strxfrm(arg))
 for key in [1000, 'x', -1, 2**40]:

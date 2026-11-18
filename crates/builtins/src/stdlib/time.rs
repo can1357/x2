@@ -150,7 +150,11 @@ fn time_ns(rt: &mut Rt, _: Value) -> PyResult<Value> {
 
 #[cfg_attr(
     target_os = "macos",
-    expect(unused_variables, reason = "the Mach clock needs no interpreter")
+    expect(
+        unused_variables,
+        clippy::needless_pass_by_ref_mut,
+        reason = "the Mach clock needs no interpreter"
+    )
 )]
 fn monotonic_ticks(rt: &mut Rt) -> PyResult<(u64, u32, u32)> {
     #[cfg(target_os = "macos")]

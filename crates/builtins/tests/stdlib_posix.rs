@@ -8,10 +8,15 @@ mod support;
 
 use abi::Value;
 use objects::{Gc, dict, intern, string};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use vm::{VmThread, call, function};
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+/// Held by every test that forks: `os.wait()` in one test would otherwise reap a child another
+/// test is about to `waitpid` for (the tests share one process).
+static CHILDREN: Mutex<()> = Mutex::new(());
 
 struct Directory(std::path::PathBuf);
 
@@ -248,6 +253,9 @@ assert not p.access(denied, p.F_OK), 'denied mkdir changed the filesystem: actua
 
 #[test]
 fn protocols_records_constants_and_errors() {
+    let _children = CHILDREN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut vm = interpreter(Collection::Normal);
     run(
         &mut vm,
@@ -498,6 +506,9 @@ assert p.listdir(root) == []
 /// behaviour, errors and arity messages of the functions added by the audit (oracle-derived).
 #[test]
 fn audited_process_io_metadata_terminal_and_path_services_match_cpython() {
+    let _children = CHILDREN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let directory = Directory::new();
     let mut vm = interpreter(Collection::Normal);
     run(

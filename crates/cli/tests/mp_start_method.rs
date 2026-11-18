@@ -28,7 +28,10 @@ print(sorted(mp.get_all_start_methods()))
 /// Runs `x2` with `args` and, when given, the variable set to `variable`.
 fn x2(args: &[&str], variable: Option<&str>) -> Output {
     let mut command = Command::new(support::x2());
-    command.args(args).env_remove(VARIABLE).env_remove("X2_OWN_LIB");
+    command
+        .args(args)
+        .env_remove(VARIABLE)
+        .env_remove("X2_OWN_LIB");
     if let Some(value) = variable {
         command.env(VARIABLE, value);
     }
@@ -78,7 +81,10 @@ fn the_option_wins_and_isolation_ignores_the_variable() {
             report(PLATFORM_DEFAULT)
         );
         assert_eq!(
-            stdout(&[isolated, "-X", "mp_start_method=fork", "-c", REPORT], Some("spawn")),
+            stdout(
+                &[isolated, "-X", "mp_start_method=fork", "-c", REPORT],
+                Some("spawn")
+            ),
             report("fork")
         );
     }
@@ -113,15 +119,31 @@ fn an_unusable_value_stops_the_start_up() {
     };
     let cases: [(&[&str], Option<&str>, &str); 4] = [
         (&["-c", "print('ran')"], Some("threads"), VARIABLE),
-        (&["-X", "mp_start_method=threads", "-c", "print('ran')"], None, "-X mp_start_method"),
-        (&["-X", "mp_start_method", "-c", "print('ran')"], None, "-X mp_start_method"),
-        (&["-X", "mp_start_method=", "-c", "print('ran')"], Some("fork"), "-X mp_start_method"),
+        (
+            &["-X", "mp_start_method=threads", "-c", "print('ran')"],
+            None,
+            "-X mp_start_method",
+        ),
+        (
+            &["-X", "mp_start_method", "-c", "print('ran')"],
+            None,
+            "-X mp_start_method",
+        ),
+        (
+            &["-X", "mp_start_method=", "-c", "print('ran')"],
+            Some("fork"),
+            "-X mp_start_method",
+        ),
     ];
     for (args, variable, origin) in cases {
         let output = x2(args, variable);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{args:?}");
-        assert_eq!(String::from_utf8_lossy(&output.stderr), fatal(origin), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            fatal(origin),
+            "{args:?}"
+        );
     }
 }
 
@@ -167,7 +189,10 @@ fn the_setting_is_refused_when_x2_modules_are_off() {
         .env("X2_OWN_LIB", "0")
         .output()
         .expect("run x2");
-    assert_eq!(String::from_utf8_lossy(&plain.stdout), report(PLATFORM_DEFAULT));
+    assert_eq!(
+        String::from_utf8_lossy(&plain.stdout),
+        report(PLATFORM_DEFAULT)
+    );
 }
 
 /// A script whose spawned and fork-server children report the default they see, the method
@@ -222,6 +247,10 @@ fn spawned_and_fork_server_children_see_the_same_default() {
         stdout(&["-E", "-X", "mp_start_method=fork", script], Some("spawn")),
         "parent fork\nspawn ('fork', 'spawn', 'fork')\nforkserver ('fork', 'forkserver', 'fork')\n"
     );
-    std::fs::remove_dir_all(PathBuf::from(script).parent().expect("the script directory"))
-        .expect("remove the script directory");
+    std::fs::remove_dir_all(
+        PathBuf::from(script)
+            .parent()
+            .expect("the script directory"),
+    )
+    .expect("remove the script directory");
 }
