@@ -88,6 +88,35 @@ pub fn verify(buf: &IrBuf, calls: Option<&[CallInfo]>) -> Result<(), VerifyError
     Ok(())
 }
 
+/// Checks that no `SLOAD` of an inherit slot follows a call or allocation.
+///
+/// Inherit slots are those at or above `inherit_top` (the parent exit's top, where an
+/// inheriting side trace's head writes them, jit-ir.md §5.11): the head leaves them above the
+/// high-water mark, and a collection clears them (gc.md "G1 and the high-water mark"). Debug
+/// builds check every inheriting side trace before it is assembled.
+///
+/// # Errors
+/// The first such `SLOAD`.
+pub fn verify_inherit_loads(buf: &IrBuf, inherit_top: u32) -> Result<(), VerifyError> {
+    let Some(first_gc) = buf.inst_refs().find(|r| is_gc_point(buf.op(*r))) else {
+        return Ok(());
+    };
+    let late = buf.inst_refs().find(|&r| {
+        r > first_gc && buf.op(r) == IrOp::SLOAD && u32::from(buf.ins(r).op1) >= inherit_top
+    });
+    match late {
+        None => Ok(()),
+        Some(r) => Err(VerifyError {
+            location: Location::Ins(r),
+            message: format!(
+                "SLOAD of inherit slot {} after the GC point {:04}",
+                buf.ins(r).op1,
+                first_gc.ins_number()
+            ),
+        }),
+    }
+}
+
 /// Checks that no loop-frame `SLOAD` reads a slot the collector may have cleared (opt-in
 /// debug check, `X2_JIT_VERIFY_SLOTS=1`; jit-ir.md §6.2).
 ///
@@ -704,9 +733,10 @@ impl Checker<'_> {
                         && self.ty(pair.op1) == IrType::FLT
                         && self.ty(pair.op2) == IrType::FLT
                 };
-                ensure(t == IrType::FLT && pair(ins.ref1()) && pair(ins.ref2()), || {
-                    "FDIV2 is flt of two CARG pairs of flt".to_owned()
-                })
+                ensure(
+                    t == IrType::FLT && pair(ins.ref1()) && pair(ins.ref2()),
+                    || "FDIV2 is flt of two CARG pairs of flt".to_owned(),
+                )
             }
             IrOp::FHI => ensure(
                 t == IrType::FLT

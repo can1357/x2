@@ -294,6 +294,26 @@ impl Compiler {
             }),
             _ => None,
         };
+        // The inherit slots are read before the first collection point (debug builds).
+        if cfg!(debug_assertions)
+            && ir.inherits
+            && let Some((snapshot, _)) = head_parent
+            && let Some(top) = crate::ir::inherit::inherit_entries(snapshot)
+                .iter()
+                .map(|entry| entry.slot)
+                .min()
+            && let Err(error) = crate::ir::verify::verify_inherit_loads(ir, top)
+        {
+            panic!("{error:?}\n{}", crate::ir::dump::dump(ir));
+        }
+        // The slots this head writes above its loop frame lie within the margin every
+        // collection clears above the mark (before the code can run).
+        if let Some((snapshot, _)) = head_parent {
+            let written = snapshot.head_extent(ir.inherits);
+            if !crate::trace::ExitSnapshot::head_raises(written) {
+                engine.note_head_extent(written);
+            }
+        }
         let input = Input {
             calls: helpers::table(),
             code_addr: start.code.at(0).addr() as u64,

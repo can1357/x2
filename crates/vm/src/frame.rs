@@ -61,8 +61,10 @@
 //!
 //! **The high-water mark.** The invariant holds because nothing is written above the mark:
 //! whatever writes a slot raises the mark over it first, and whatever makes a frame current
-//! raises it to the frame's top (frame pushes, function-entry traces, the JIT's exits, links
-//! and side-trace heads, docs/contracts/gc.md "G1 and the high-water mark"). A collection
+//! raises it to the frame's top (frame pushes, function-entry traces, the JIT's exits and
+//! links, docs/contracts/gc.md "G1 and the high-water mark"). Side-trace heads are the one
+//! exception: they write up to `JitEngine::stack_margin` slots above a loop frame without
+//! raising it, and every collection clears that many slots above the mark it finds. A collection
 //! lowers it only to the highest top of any frame on the stack, as a return never raises it.
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -136,16 +138,19 @@ pub fn note_top(th: &mut Thread, top: *mut Value) {
 /// See the module docs ("The collector"). Afterwards the high-water mark is the highest top
 /// of any frame on the stack (the innermost frame's, or a caller's above it: the most code
 /// running in any of them, after the returns down to it, can write without pushing a frame,
-/// which raises the mark again): everything above it is `None`.
+/// which raises the mark again): everything above it is `None`. The `margin` slots above the
+/// old mark are cleared too (`JitEngine::stack_margin`: side-trace heads write that far above
+/// the mark without raising it).
 ///
 /// # Safety
 /// `th` is the collecting thread, or the saved copy of a parked thread's fields
 /// (docs/design/threads.md §6.2): its published `base` is its innermost frame, every frame
 /// below it is linked through complete headers, and nothing else accesses the value stack
 /// during the call.
-pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>) {
-    // SAFETY: caller contract; only the frame-pointer fields are read.
-    let (mut base, mut pc, high_water) = unsafe { ((*th).base, (*th).pc, (*th).high_water) };
+pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>, margin: usize) {
+    // SAFETY: caller contract; only the frame-pointer and stack-bound fields are read.
+    let (mut base, mut pc, high_water, stack_end) =
+        unsafe { ((*th).base, (*th).pc, (*th).high_water, (*th).stack_end) };
     // The published PC is the start of the instruction the innermost frame executes.
     let mut at_instruction = true;
     let mut limit = high_water;
@@ -255,10 +260,12 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>) {
         // caller's above its call window) that code may have written above the old mark
         // since: cleared, so every slot below the new mark holds a reported value or `None`.
         let top = top.max(frames_top);
-        // SAFETY: `[max(high_water, dead_from), top)` lies inside the value stack, below a
-        // frame's top, and holds no live value.
+        // What heads wrote above the old mark lies below `high_water + margin`.
+        let end = top.max(high_water.wrapping_add(margin).min(stack_end));
+        // SAFETY: `[max(high_water, dead_from), end)` lies inside the value stack, at or above
+        // the old mark or below a frame's top, and holds no live value.
         unsafe {
-            clear_slots(high_water.max(dead_from), top);
+            clear_slots(high_water.max(dead_from), end);
             (*th).high_water = top;
         }
     }

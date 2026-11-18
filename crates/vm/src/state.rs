@@ -2528,8 +2528,11 @@ impl RootSource for VmRoots {
                  strings, constants, weak callbacks, method cache, C API)"
                     .to_owned()
             });
-            frame::report_stack(&raw mut (*vm).rt.th, roots);
-            report_parked_threads(vm, roots);
+            // SAFETY (engine): a registered engine lives as long as this interpreter; its
+            // methods take `&self` (`jit_api` module docs).
+            let margin = (*vm).jit.map_or(0, |engine| engine.as_ref().stack_margin());
+            frame::report_stack(&raw mut (*vm).rt.th, roots, margin);
+            report_parked_threads(vm, roots, margin);
             roots.value((*vm).builtins);
             roots.value((*vm).modules);
             roots.value((*vm).sys_module);
@@ -2721,7 +2724,7 @@ fn wake_parked(waiter: NonNull<ThreadState>) {
 /// # Safety
 /// `vm` is live and collecting; its registered states are live, and no parked thread touches
 /// its state until it takes the GIL back.
-unsafe fn report_parked_threads(vm: *mut VmThread, roots: &mut Roots<'_>) {
+unsafe fn report_parked_threads(vm: *mut VmThread, roots: &mut Roots<'_>, margin: usize) {
     // SAFETY: caller contract.
     let threads = unsafe { &(*vm).threads };
     let active = threads.active();
@@ -2739,7 +2742,7 @@ unsafe fn report_parked_threads(vm: *mut VmThread, roots: &mut Roots<'_>) {
                     roots,
                 );
                 roots.label(|_| format!("parked thread {state:p}'s runtime part"));
-                frame::report_stack(&raw mut (*state).saved_th, roots);
+                frame::report_stack(&raw mut (*state).saved_th, roots, margin);
                 (*state).saved_vm.report(roots);
                 roots.label(|_| format!("parked thread {state:p}'s saved interpreter fields"));
                 let low = (*state).park_low;

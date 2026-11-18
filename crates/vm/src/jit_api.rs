@@ -162,6 +162,13 @@ pub trait JitEngine {
     /// In an `explicit` collection (`gc.collect()`) the constants may be held weakly
     /// ([`Self::sweep_weak`]).
     fn report_roots(&self, roots: &mut Roots<'_>, explicit: bool);
+    /// How many value-stack slots above the high-water mark machine code may have written
+    /// since the last collection without raising it (side-trace heads, docs/contracts/gc.md
+    /// "G1 and the high-water mark"): each collection clears that many slots above the mark it
+    /// finds ([`frame::report_stack`](crate::frame::report_stack)).
+    fn stack_margin(&self) -> usize {
+        0
+    }
 
     /// Drops the traces whose weakly held constants died in the collection that `liveness`
     /// describes, before anything is freed; must not allocate or run Python.

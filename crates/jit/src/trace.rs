@@ -171,7 +171,20 @@ pub struct ExitSnapshot {
     pub spill_top: u16,
 }
 
+/// The largest margin collections clear above the high-water mark (2 KB;
+/// `JitEngine::stack_margin`, gc.md "G1 and the high-water mark"): a side trace's head leaves
+/// the slots it writes above its loop frame to that margin unless they reach further, then it
+/// raises the mark itself ([`ExitSnapshot::head_raises`]).
+pub(crate) const HEAD_MARGIN_MAX: u32 = 256;
+
 impl ExitSnapshot {
+    /// Whether a side trace's head raises the high-water mark over the `written` slots
+    /// ([`Self::head_extent`]) itself instead of leaving them to the collectors' margin
+    /// ([`HEAD_MARGIN_MAX`]).
+    pub const fn head_raises(written: u32) -> bool {
+        written > HEAD_MARGIN_MAX
+    }
+
     /// One past the highest value-stack slot (relative to the loop BASE) a side trace's head
     /// writes for this exit when the slots lie above the loop frame (its inlined frames' slots,
     /// and the inherit slots when the side trace `inherits`): the high-water mark covers them

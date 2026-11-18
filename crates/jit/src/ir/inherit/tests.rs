@@ -286,6 +286,16 @@ fn inheriting(exit: &ExitSnapshot) -> IrBuf {
     buf
 }
 
+/// The inherit loads come before the first allocation; an `SLOAD` of an inherit slot after it
+/// would read what a collection cleared (heads leave the slots above the high-water mark).
+#[test]
+fn inherit_slots_are_loaded_before_any_collection_point() {
+    let mut buf = inheriting(&yield_from_exit());
+    crate::ir::verify::verify_inherit_loads(&buf, TOP).expect("loads first");
+    put(&mut buf, IrOp::SLOAD, IrType::VAL, TOP as u16, SLOAD_PARENT);
+    assert!(crate::ir::verify::verify_inherit_loads(&buf, TOP).is_err());
+}
+
 const CONFIG: Config = Config {
     base: 0x8000,
     th: 0xf000,
