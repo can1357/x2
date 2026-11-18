@@ -15,7 +15,8 @@ use std::rc::Rc;
 
 use abi::Value;
 use objects::buffer::{self, BufferAccess, BufferExport, BufferFlags, BufferLease, BufferProcs};
-use objects::{CObject, Exc, Gc, PyResult, Rt, mro, string};
+use objects::bytes::{self, ByteArray, Bytes};
+use objects::{BuiltinType, CObject, Exc, Gc, PyResult, Rt, mro, string};
 
 use crate::CallScope;
 use crate::ffi::buffer::{
@@ -258,6 +259,10 @@ pub(crate) unsafe fn drain_releases(rt: &mut Rt) {
     }
 }
 
+/// The low bit of a view's `internal` when it holds a `bytearray`'s export counter
+/// (`objects::buffer::ExportCounter`, at least word-aligned) instead of a [`Hold`].
+const EXPORT_TAG: usize = 1;
+
 /// Bytes of a format string kept inside its [`Hold`] (NUL included).
 const FORMAT_INLINE: usize = 16;
 
@@ -280,27 +285,33 @@ pub(crate) struct Hold {
 }
 
 impl Hold {
-    /// A hold of `export` with its format as a C string (`B` for a format holding a NUL).
-    fn new(export: buffer::HeldExport) -> Self {
-        let text = export.parts().format.as_bytes();
-        let mut format = [0; FORMAT_INLINE];
-        let long_format = if text.len() < FORMAT_INLINE && !text.contains(&0) {
-            format[..text.len()].copy_from_slice(text);
-            None
-        } else {
-            Some(CString::new(text).unwrap_or_else(|_| CString::from(c"B")))
-        };
-        let bytes = size_of::<Self>()
-            + export.external_bytes()
-            + long_format
-                .as_ref()
-                .map_or(0, |text| text.as_bytes_with_nul().len());
-        Self {
-            export,
-            format,
-            long_format,
-            index: 0,
-            bytes,
+    /// Builds the hold of `export` in `slot`, with its format as a C string (`B` for a format
+    /// holding a NUL). Field by field: the export is large, and a hold built elsewhere would
+    /// be copied in once more.
+    fn init(slot: &mut MaybeUninit<Self>, export: buffer::HeldExport) -> &mut Self {
+        let hold = slot.as_mut_ptr();
+        // SAFETY: every field is written before the reference is made; `export` is read only
+        // after it is in place.
+        unsafe {
+            (&raw mut (*hold).export).write(export);
+            let text = (*hold).export.parts().format.as_bytes();
+            let mut format = [0; FORMAT_INLINE];
+            let long_format = if text.len() < FORMAT_INLINE && !text.contains(&0) {
+                format[..text.len()].copy_from_slice(text);
+                None
+            } else {
+                Some(CString::new(text).unwrap_or_else(|_| CString::from(c"B")))
+            };
+            let bytes = size_of::<Self>()
+                + (*hold).export.external_bytes()
+                + long_format
+                    .as_ref()
+                    .map_or(0, |text| text.as_bytes_with_nul().len());
+            (&raw mut (*hold).format).write(format);
+            (&raw mut (*hold).long_format).write(long_format);
+            (&raw mut (*hold).index).write(0);
+            (&raw mut (*hold).bytes).write(bytes);
+            &mut *hold
         }
     }
 
@@ -408,7 +419,7 @@ pub(crate) unsafe fn fill_from_value(
                 return Err(raised);
             }
         };
-        let bytes = slot.write(Hold::new(export)).bytes;
+        let bytes = Hold::init(&mut slot, export).bytes;
         // Leaked here (built in place: the export is large); `end_hold` takes it back.
         let hold = ptr::NonNull::from(Box::leak(slot)).cast::<Hold>();
         // SAFETY: as above.
@@ -491,10 +502,15 @@ pub(crate) unsafe fn release_view(rt: &mut Rt, view: *mut Py_buffer) {
     // SAFETY: caller contract.
     unsafe {
         let obj = (*view).obj;
-        let hold = (*view).internal.cast::<Hold>();
+        let internal = (*view).internal;
         (*view).obj = null_mut();
         (*view).internal = null_mut();
-        if let Some(hold) = ptr::NonNull::new(hold) {
+        if internal.addr() & EXPORT_TAG != 0 {
+            // A `bytearray`'s counted export (`PyObject_GetBuffer`): its array is alive
+            // until `obj`'s reference goes below.
+            let counter = internal.map_addr(|a| a & !EXPORT_TAG);
+            (*counter.cast::<buffer::ExportCounter>()).leave();
+        } else if let Some(hold) = ptr::NonNull::new(internal.cast::<Hold>()) {
             end_hold(rt, hold);
         }
         if !obj.is_null() {
@@ -545,6 +561,47 @@ pub unsafe extern "C" fn PyObject_GetBuffer(
         let _scope = CallScope::enter(rt);
         // SAFETY: the exporter's C slot with its object and the caller's view.
         return unsafe { get(obj, view, flags) };
+    }
+    if rt.is_exact(value, BuiltinType::Bytes)
+        && let Some(data) = Gc::<Bytes>::downcast(value)
+    {
+        // CPython's `bytes_getbuffer`: an immutable object exports its data with no export
+        // count and no hold (`internal` stays null); the view's reference to `obj` keeps the
+        // value, and so its data, alive (a counted C reference is a root).
+        let len = bytes::as_bytes(&data).len() as Py_ssize_t;
+        // SAFETY: valid view and object (C contract); the data lives as long as `value`.
+        return unsafe {
+            PyBuffer_FillInfo(view, obj, bytes::data_ptr(data).cast(), len, 1, flags)
+        };
+    }
+    if rt.is_exact(value, BuiltinType::ByteArray)
+        && let Some(array) = Gc::<ByteArray>::downcast(value)
+    {
+        // CPython's `bytearray_getbuffer`: the data with the export counted in the array (no
+        // hold), so it refuses to resize until `PyBuffer_Release`.
+        let len = bytes::len(value).unwrap_or(0) as Py_ssize_t;
+        let data = bytes::array_data_ptr(array);
+        let data = if data.is_null() {
+            c"".as_ptr().cast_mut().cast::<c_void>()
+        } else {
+            data.cast::<c_void>()
+        };
+        // SAFETY: valid view and object (C contract); the data stays in place while the
+        // export is counted.
+        if unsafe { PyBuffer_FillInfo(view, obj, data, len, 0, flags) } != 0 {
+            return -1;
+        }
+        let counter = bytes::bytearray_exports(array);
+        // SAFETY: the array owns its counter while it lives, and the view's reference to
+        // `obj` keeps it alive until `PyBuffer_Release` reads the tagged pointer back.
+        unsafe {
+            (*counter).enter();
+            (*view).internal = counter
+                .cast_mut()
+                .cast::<c_void>()
+                .map_addr(|a| a | EXPORT_TAG);
+        }
+        return 0;
     }
     // SAFETY: valid view (C contract).
     unsafe { fill_from_value(rt, value, view, flags) }

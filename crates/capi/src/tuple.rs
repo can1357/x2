@@ -246,6 +246,26 @@ unsafe fn fill_one(rt: &mut Rt, op: *mut PyObject) -> PyResult<()> {
 /// of a C subtype (`tp_alloc` of a type based on `tuple`) becomes an x2 instance of that
 /// type, built directly as `PyType_GenericAlloc` does (no `__new__` runs).
 unsafe fn kind_bind(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
+    // SAFETY: forwarded caller contract.
+    unsafe { bind_with(rt, op, false) }
+}
+
+/// The x2 copy of a C-primary exact tuple that is handed over with its only reference and
+/// freed right after (`mirror::steal_result`): items that are themselves such objects, held
+/// by this tuple alone (a nested tuple `Py_BuildValue` made, a number), are copied too
+/// instead of bound, so they go with the tuple's block and keep nothing they hold alive
+/// (a bound nested tuple's items would stay counted, and so rooted, until the next
+/// collection swept it).
+///
+/// # Safety
+/// As the kind's `bind`; `op` is freed by the caller's release of its only reference.
+pub(crate) unsafe fn bind_unshared(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
+    // SAFETY: forwarded caller contract.
+    unsafe { bind_with(rt, op, true) }
+}
+
+/// [`kind_bind`], or [`bind_unshared`] with `unshared`.
+unsafe fn bind_with(rt: &mut Rt, op: *mut PyObject, unshared: bool) -> PyResult<Value> {
     // SAFETY: a C-primary tuple object (KindOps contract).
     let (length, ob_type) = unsafe { (size_of_tuple(op), (*op).ob_type) };
     let subtype = if ob_type == types::builtin::static_type(BuiltinType::Tuple) {
@@ -267,7 +287,7 @@ unsafe fn kind_bind(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
         Ok(rt.consts.empty_tuple)
     } else {
         // SAFETY: forwarded caller contract.
-        unsafe { plain_items(rt, op, length) }
+        unsafe { plain_items(rt, op, length, unshared) }
     }?;
     let Some(subtype) = subtype else {
         return Ok(plain);
@@ -281,8 +301,14 @@ unsafe fn kind_bind(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
     Ok(instance.value(rt))
 }
 
-/// An exact x2 tuple of the `length` (> 0) items of the C-primary tuple `op`.
-unsafe fn plain_items(rt: &mut Rt, op: *mut PyObject, length: usize) -> PyResult<Value> {
+/// An exact x2 tuple of the `length` (> 0) items of the C-primary tuple `op`; with
+/// `unshared` ([`bind_unshared`]), items only `op` holds are copied.
+unsafe fn plain_items(
+    rt: &mut Rt,
+    op: *mut PyObject,
+    length: usize,
+    unshared: bool,
+) -> PyResult<Value> {
     let mut values = vec![Value::NONE; length];
     let mut roots = RootRange::new(values.as_ptr(), length);
     // SAFETY: `roots` and `values` stay put until unlinked below on every path.
@@ -297,8 +323,17 @@ unsafe fn plain_items(rt: &mut Rt, op: *mut PyObject, length: usize) -> PyResult
                     "a tuple with NULL items crossed into Python",
                 ));
             }
-            // SAFETY: a valid item object owned by the tuple.
-            *slot = unsafe { mirror::value(rt, item) }?;
+            // SAFETY: a valid item object owned by the tuple, which is freed with it when
+            // `unshared` and the item is only the tuple's.
+            *slot = match unshared
+                .then(|| unsafe { mirror::unshared_copy(item) })
+                .flatten()
+            {
+                // SAFETY: an unbound C-primary item of this kind (the KindOps contract).
+                Some(copy) => unsafe { copy(rt, item) }?,
+                // SAFETY: as above.
+                None => unsafe { mirror::value(rt, item) }?,
+            };
         }
         tuple::from_slice(rt, &values)
     })();

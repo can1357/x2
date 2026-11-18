@@ -92,6 +92,9 @@ struct Registry {
     by_def: AddrMap<&'static CMethod>,
     /// `MethodDef` address of an x2 builtin → the `PyMethodDef` its mirrors point to.
     synthesized: AddrMap<usize>,
+    /// (definition address, [`DirectSelf`] tag, pinned mirror address, positional count) →
+    /// the leaked [`DirectSite`] of that key.
+    direct: HashMap<(usize, usize, usize, usize), usize>,
 }
 
 static REGISTRY: crate::GilShared<RefCell<Registry>> =
@@ -752,6 +755,181 @@ fn invoke(
         owned.release_temporaries(rt);
     }
     finish(rt, scope, raw, def, cmethod, self_)
+}
+
+/// How a [`DirectSite`] finds the `self` it passes to the C function.
+#[derive(Clone, Copy)]
+enum DirectSelf {
+    /// Null: a static method, or a function bound to nothing.
+    Null,
+    /// The mirror of the callee's bound module, which existed when the site was made: a
+    /// module's mirror stays bound while the module lives (it is never freed early, contract
+    /// §5.3), and the trace that calls the site guards the callee, which holds the module.
+    Pinned(*mut PyObject),
+    /// A handle of the callee's bound receiver, made per call.
+    Bound,
+    /// A handle of the first argument (a method descriptor's receiver), made per call.
+    Receiver,
+}
+
+/// A call of one C method definition with a fixed number of positional arguments and no
+/// keywords from a compiled trace (`docs/design/jit-c-calls.md` §2): its calling convention,
+/// arity and `self` were settled when the site was made, so a call skips the callee's
+/// re-dispatch, the keyword and arity checks and, for a module function, the binding
+/// lookup of its module. Leaked: its content is a function of its registry key, so a trace
+/// may keep its address for any time.
+struct DirectSite {
+    def: &'static MethodDef,
+    cmethod: &'static CMethod,
+    convention: c_int,
+    this: DirectSelf,
+}
+
+/// The C API's [`descr::ForeignDirect`] (registered by `crate::init`).
+pub(crate) static DIRECT: descr::ForeignDirect = descr::ForeignDirect {
+    site: direct_site,
+    call: direct_call,
+};
+
+/// [`descr::ForeignDirect::site`]: a site when `callee` is a builtin function or method
+/// descriptor made by [`method_def`] and `nargs` fits its calling convention.
+fn direct_site(_rt: &mut Rt, callee: Value, nargs: usize) -> Option<usize> {
+    let (def, bound, receiver) = match descr::native_entry(callee)? {
+        descr::NativeEntry::Bound { def, bound } => (def, bound, false),
+        descr::NativeEntry::Unbound { def, .. } => (def, Value::UNBOUND, true),
+    };
+    let (MethodKind::Method(NativeFn::Foreign(body))
+    | MethodKind::ClassMethod(NativeFn::Foreign(body))
+    | MethodKind::StaticMethod(NativeFn::Foreign(body))) = def.kind
+    else {
+        return None;
+    };
+    if !ptr::fn_addr_eq(body, call_c_method as objects::ForeignFn) {
+        return None;
+    }
+    // SAFETY: `method_def` gives every definition with this body its leaked CMethod as data.
+    let cmethod = unsafe { &*(def.data as *const CMethod) };
+    // SAFETY: the definition outlives its functions (CPython's requirement).
+    let (flags, meth) = unsafe { ((*cmethod.ml).ml_flags, (*cmethod.ml).ml_meth) };
+    meth?;
+    let convention = flags & CONVENTION;
+    let positional = if receiver {
+        nargs.checked_sub(1)?
+    } else {
+        nargs
+    };
+    let fits = match convention {
+        METH_NOARGS => positional == 0,
+        METH_O => positional == 1,
+        METH_VARARGS
+        | VARARGS_KEYWORDS
+        | METH_FASTCALL
+        | FASTCALL_KEYWORDS
+        | METHOD_FASTCALL_KEYWORDS => true,
+        _ => false,
+    };
+    if !fits {
+        return None;
+    }
+    let this = if flags & METH_STATIC != 0 || matches!(def.kind, MethodKind::StaticMethod(_)) {
+        DirectSelf::Null
+    } else if receiver {
+        DirectSelf::Receiver
+    } else if bound.is_unbound() {
+        DirectSelf::Null
+    } else if is_module(bound)
+        // SAFETY: after init; a lookup creates nothing.
+        && let Some(op) = unsafe { mirror::lookup(bound) }
+    {
+        DirectSelf::Pinned(op)
+    } else {
+        DirectSelf::Bound
+    };
+    let (tag, pinned) = match this {
+        DirectSelf::Null => (0, 0),
+        DirectSelf::Pinned(op) => (1, op.addr()),
+        DirectSelf::Bound => (2, 0),
+        DirectSelf::Receiver => (3, 0),
+    };
+    let key = (ptr::from_ref(def).addr(), tag, pinned, positional);
+    Some(with_registry(|registry| {
+        *registry.direct.entry(key).or_insert_with(|| {
+            let site: &'static DirectSite = Box::leak(Box::new(DirectSite {
+                def,
+                cmethod,
+                convention,
+                this,
+            }));
+            ptr::from_ref(site).addr()
+        })
+    }))
+}
+
+/// [`descr::ForeignDirect::call`]: `call_c_method` without the parts its site settled.
+///
+/// # Safety
+/// As [`descr::ForeignDirect::call`] documents.
+unsafe fn direct_call(rt: &mut Rt, site: usize, callee: Value, args: &[Value]) -> PyResult<Value> {
+    // SAFETY: a leaked site (caller contract).
+    let site = unsafe { &*(site as *const DirectSite) };
+    let (self_, args) = if matches!(site.this, DirectSelf::Receiver) {
+        (args[0], &args[1..])
+    } else {
+        let function = Gc::<NativeFunction>::downcast(callee);
+        (
+            function.map_or(Value::UNBOUND, |function| function.bound()),
+            args,
+        )
+    };
+    // SAFETY: the definition outlives its functions; `ml_meth` is read at every call, as
+    // CPython does.
+    let Some(meth) = (unsafe { (*site.cmethod.ml).ml_meth }) else {
+        return Err(call::bad_internal_call(rt, ""));
+    };
+    rt.check_native_stack(" while calling a Python object")?;
+    let self_op = match site.this {
+        DirectSelf::Null => null_mut(),
+        // SAFETY: the pinned mirror of the callee's module, alive while the module is
+        // (`DirectSelf::Pinned`); a module whose class changed takes the generic handle.
+        DirectSelf::Pinned(op) if unsafe { pinned_current(rt, op, self_) } => {
+            // SAFETY: as above.
+            unsafe { refcnt::incref(op) };
+            op
+        }
+        // SAFETY: after init.
+        _ => unsafe { mirror::try_new_ref(rt, self_) }?,
+    };
+    let result = invoke(
+        rt,
+        site.def,
+        site.cmethod,
+        meth,
+        site.convention,
+        self_op,
+        self_,
+        args,
+        args.len(),
+        Value::NONE,
+    );
+    // SAFETY: the reference taken above (or null).
+    unsafe { refcnt::xdecref(self_op) };
+    result
+}
+
+/// Whether the pinned mirror `op` of `module` can be passed as it is: its type is still the
+/// module's and a static type (a module whose `__class__` changed, or of a heap subtype,
+/// takes [`mirror::try_new_ref`], which refreshes the mirror's type).
+///
+/// # Safety
+/// `op` is the live mirror of `module`.
+unsafe fn pinned_current(rt: &Rt, op: *mut PyObject, module: Value) -> bool {
+    // SAFETY: caller contract; a type object is valid while an instance's mirror refers to it.
+    unsafe {
+        let tp = (*op).ob_type;
+        !tp.is_null()
+            && !mirror::has_head(tp.cast())
+            && mirror::type_of_c(tp) == Some(rt.type_of(module))
+    }
 }
 
 /// Converts the result of a C method call before its scope ends.

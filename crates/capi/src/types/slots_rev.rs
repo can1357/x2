@@ -886,6 +886,18 @@ fn builtin_new(
     })
 }
 
+/// True when `new` is `object.__new__`'s C slot ([`object_new_c`] or the reverse slot that
+/// forwards to it).
+pub fn is_object_new(
+    new: unsafe extern "C" fn(*mut PyTypeObject, *mut PyObject, *mut PyObject) -> *mut PyObject,
+) -> bool {
+    core::ptr::fn_addr_eq(new, object_new_c as unsafe extern "C" fn(_, _, _) -> _)
+        || core::ptr::fn_addr_eq(
+            new,
+            tp_new::<{ BuiltinType::Object as u8 }> as unsafe extern "C" fn(_, _, _) -> _,
+        )
+}
+
 /// CPython's `object_new` for C: `PyBaseObject_Type.tp_new`, and the `tp_new` of C types
 /// that inherit `object`'s. Types whose instances are C blocks (`CObject` layout: extension
 /// types and their Python subclasses) get CPython's argument checks, then `tp_alloc(type, 0)`

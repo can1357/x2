@@ -112,6 +112,13 @@ pub struct CapiState {
     pub(crate) free_blocks: [Vec<ptr::NonNull<u8>>; mirror::BLOCK_CLASSES],
     /// Bytes held by `free_blocks` (at most `mirror::BLOCK_CACHE_BYTES`).
     pub(crate) free_bytes: usize,
+    /// Unreferenced immediate mirrors kept for the next crossing of the same value
+    /// (`mirror::retire_immediate`): (value bits, mirror), `(0, null)` when empty.
+    pub(crate) immediates: [(u64, *mut ffi::PyObject); mirror::IMMEDIATE_CACHE],
+    /// Unreferenced immediate int (0) and float (1) mirrors whose `immediates` entry was
+    /// taken, kept for the next crossing of any value of their kind
+    /// (`mirror::retire_immediate`); freed at teardown.
+    pub(crate) spare_immediates: [Vec<ptr::NonNull<ffi::PyObject>>; 2],
     /// Freed blocks kept poisoned and out of reuse while poisoning is on
     /// (`mirror::enable_poison`), oldest first; freed at teardown.
     pub(crate) quarantine: std::collections::VecDeque<ptr::NonNull<mirror::MirrorHead>>,
@@ -189,6 +196,8 @@ impl CapiState {
             natives: Vec::new(),
             free_blocks: [const { Vec::new() }; mirror::BLOCK_CLASSES],
             free_bytes: 0,
+            immediates: [(0, ptr::null_mut()); mirror::IMMEDIATE_CACHE],
+            spare_immediates: [Vec::new(), Vec::new()],
             quarantine: std::collections::VecDeque::new(),
             cycles: cycles::CycleState::default(),
             release: Vec::new(),
@@ -235,6 +244,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<()> {
     let first = binding::create(vm, state);
     vm.rt.set_capi_hooks(&gc_hooks::HOOKS, state.cast());
     cobject::set_trace_hook(Some(cycles::trace_block));
+    objects::descr::set_foreign_direct(&cfunction::DIRECT);
     vm.at_teardown(teardown);
     vm.add_thread_exit_hook(thread_exit);
     let rt = &mut vm.rt;
@@ -300,6 +310,16 @@ fn teardown(vm: &mut VmThread) {
         for block in state.free_blocks.iter().flatten() {
             // SAFETY: recycled blocks came from the system allocator and are unused.
             unsafe { libc::free(block.as_ptr().cast()) };
+        }
+        for &(_, op) in &state.immediates {
+            if !op.is_null() {
+                // SAFETY: a cached immediate mirror, unused; its block starts at its head.
+                unsafe { libc::free(mirror::head(op).cast()) };
+            }
+        }
+        for op in state.spare_immediates.iter().flatten() {
+            // SAFETY: a spare immediate mirror, unused; its block starts at its head.
+            unsafe { libc::free(mirror::head(op.as_ptr()).cast()) };
         }
         for head in &state.quarantine {
             // SAFETY: quarantined blocks came from the system allocator and are unused.
@@ -664,8 +684,14 @@ impl Drop for CallScope {
             // SAFETY: the published pointer is this scope's reborrow, and its holder does not
             // use its own reference until the scope ends.
             let rt = unsafe { rt() };
-            gc_hooks::drain(rt);
-            gc_hooks::service(rt);
+            // SAFETY: as above.
+            if !unsafe { state() }.drain.is_empty() {
+                gc_hooks::drain(rt);
+            }
+            // SAFETY: as above.
+            if gc_hooks::service_due(unsafe { state() }) {
+                gc_hooks::service(rt);
+            }
         }
         // SAFETY: as above.
         let state = unsafe { state() };

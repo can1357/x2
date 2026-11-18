@@ -1,6 +1,32 @@
 # Calling C functions from traces (`CALLC`): design note
 
-Status: design only (Nov 18). Measurements: `capi/tools/capibench.py` on the Linux box.
+Status (Nov 18): built as a first step without a new IR op (ADR 0125). A call site whose
+callee is a C API definition (`NativeFn::Foreign`: a C function of any calling convention or
+a C slot's wrapper) with at most three arguments records as a call of the helper
+`TRACE_FOREIGN` (`CALLS` + `guard NE MISSING` + `ERRCHK`, every effect: `ALLOC | RAISE |
+PYTHON | STORE | LOAD`, so every heap and version load is re-read after it; `th.pc`/`th.base`
+published; record/calls.rs `trace_call`, helpers.rs `trace_foreign`/`foreign_body`), which
+re-dispatches from the callee at run time (declining with `MISSING` before any effect when it
+is not such a definition or the receiver does not fit) and runs the definition's shared body:
+the interpreter's dispatch is gone, the argument handles, `CallScope` and result check stay.
+Once the C function ran, the helper returns its result or `Value::ERR` (never `MISSING`).
+Profiling: `TRACE_FOREIGN` and `TRACE_NATIVE` decline while a profile or trace function or a
+`sys.monitoring` tool is active (`VmThread::tracing_active`), and after each `TRACE_FOREIGN`
+the recorder emits `snap_after(next)` + the `TRACING_OFF` helper + a guard, so a Python
+callback inside the C call that turns one on makes the trace leave right after the call (its
+result stored) and the interpreter reports every later event, as CPython does.
+Direct sites (Nov 18, ADR 0125 §6): a call without keywords of a C method definition whose
+arity fits its convention records as `TRACE_CDIRECT(site, callee, args…)` instead, with a guard
+on the callee's identity and, for a method descriptor, on the receiver's type version; the
+site (`objects::descr::ForeignDirect`, made by `capi::cfunction`) fixes the convention and how
+`self` is found (a module function's module mirror pinned in it), so the call skips the
+re-dispatch, the keyword and arity checks and the module's binding lookup (METH_NOARGS from a
+trace 639 → 528 instructions on w60-linux, CPython 351).
+Test: `capi/tests/t_trace_foreign.c` under `capi/tools/test.py --mode jit` (method descriptors
+of every convention with receivers of two types, a wrong receiver, a module whose class
+changes mid-loop). Not done: the frame write-back of `CALLG` (a C function that calls back
+into Python reading its caller's locals sees the values the trace last wrote back) and
+`KPTR` statics (§2). Measurements: `capi/tools/capibench.py` on the Linux box.
 
 ## 1. What a C call costs today
 

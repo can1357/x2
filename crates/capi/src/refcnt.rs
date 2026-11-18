@@ -137,7 +137,7 @@ pub unsafe extern "C" fn _Py_Dealloc(op: *mut PyObject) {
         if flags & MirrorFlags::IMMEDIATE != 0 {
             if flags & MirrorFlags::FRESH != 0 {
                 // Only the C caller ever held it (CPython frees it here too).
-                mirror::free_mirror(crate::rt(), op);
+                mirror::retire_immediate(crate::rt(), op);
             } else {
                 crate::gc_hooks::defer_drain(op);
             }

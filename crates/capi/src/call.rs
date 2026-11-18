@@ -87,14 +87,15 @@ impl CArgs {
     /// Releases every reference (idempotent).
     pub(crate) fn release(&mut self) {
         let len = core::mem::take(&mut self.len);
-        let spilled = core::mem::take(&mut self.spilled);
-        let ops = if spilled.is_empty() {
-            &self.inline[..len]
-        } else {
-            &spilled[..]
-        };
-        for &op in ops {
-            // SAFETY: the references `push` took.
+        if self.spilled.is_empty() {
+            for &op in &self.inline[..len] {
+                // SAFETY: the references `push` took.
+                unsafe { refcnt::decref(op) };
+            }
+            return;
+        }
+        for op in core::mem::take(&mut self.spilled) {
+            // SAFETY: as above.
             unsafe { refcnt::decref(op) };
         }
     }
@@ -106,14 +107,15 @@ impl CArgs {
     /// (`mirror::release_temporary`).
     pub(crate) fn release_temporaries(&mut self, rt: &mut Rt) {
         let len = core::mem::take(&mut self.len);
-        let spilled = core::mem::take(&mut self.spilled);
-        let ops = if spilled.is_empty() {
-            &self.inline[..len]
-        } else {
-            &spilled[..]
-        };
-        for &op in ops {
-            // SAFETY: the references `push` took, to mirrors of the call's temporaries.
+        if self.spilled.is_empty() {
+            for &op in &self.inline[..len] {
+                // SAFETY: the references `push` took, to mirrors of the call's temporaries.
+                unsafe { mirror::release_temporary(rt, op) };
+            }
+            return;
+        }
+        for op in core::mem::take(&mut self.spilled) {
+            // SAFETY: as above.
             unsafe { mirror::release_temporary(rt, op) };
         }
     }

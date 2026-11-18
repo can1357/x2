@@ -288,8 +288,8 @@ impl BindingMap {
 
     /// Binds `key` to `op` (replacing an earlier binding).
     pub(crate) fn insert(&mut self, key: usize, op: NonNull<PyObject>) {
-        // At most half full: most probes are misses (a value crossing for the first time).
-        if (self.len + 1) * 2 > self.slots.len() {
+        // At most three quarters full: 16 bytes a slot, about hashbrown's footprint.
+        if (self.len + 1) * 4 > self.slots.len() * 3 {
             self.grow();
         }
         let mask = self.slots.len() - 1;
@@ -872,6 +872,14 @@ pub unsafe fn try_new_ref(rt: &mut Rt, value: Value) -> PyResult<*mut PyObject> 
     if !value.is_heap() {
         if value.is_float() || value.is_int() {
             // SAFETY: forwarded caller contract.
+            if let Some(op) = unsafe { reuse_immediate(value) } {
+                return Ok(op);
+            }
+            // SAFETY: forwarded caller contract.
+            if let Some(op) = unsafe { reuse_spare(rt, value) }? {
+                return Ok(op);
+            }
+            // SAFETY: forwarded caller contract.
             return unsafe { create(rt, value) };
         }
         return Err(rt.raise(
@@ -972,6 +980,132 @@ unsafe fn create(rt: &mut Rt, value: Value) -> PyResult<*mut PyObject> {
         return Err(raised);
     }
     Ok(op)
+}
+
+/// Entries of `CapiState::immediates`.
+pub const IMMEDIATE_CACHE: usize = 64;
+
+/// The `CapiState::immediates` entry of an immediate's bits.
+const fn immediate_slot(bits: u64) -> usize {
+    (bits.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize % IMMEDIATE_CACHE
+}
+
+/// A cached unreferenced mirror of the immediate `value`, now with count 1
+/// ([`retire_immediate`]).
+///
+/// # Safety
+/// After [`crate::init`], on the interpreter thread.
+unsafe fn reuse_immediate(value: Value) -> Option<*mut PyObject> {
+    let bits = value.to_bits();
+    // SAFETY: caller contract.
+    let slot = &mut unsafe { crate::state() }.immediates[immediate_slot(bits)];
+    if slot.0 != bits || slot.1.is_null() {
+        return None;
+    }
+    let op = core::mem::replace(slot, (0, null_mut())).1;
+    // SAFETY: cached mirrors stay allocated while cached.
+    unsafe {
+        if refcnt::count(op) != 0 {
+            // A stale C pointer revived it: it is no longer free to hand out.
+            return None;
+        }
+        refcnt::set_count(op, 1);
+    }
+    Some(op)
+}
+
+/// Most spare immediate mirrors kept per kind (`CapiState::spare_immediates`).
+const SPARE_IMMEDIATES: usize = 32;
+
+/// The `CapiState::spare_immediates` list of an immediate mirror of `kind`.
+const fn spare_list(kind: MirrorKind) -> Option<usize> {
+    match kind {
+        MirrorKind::Long => Some(0),
+        MirrorKind::Float => Some(1),
+        _ => None,
+    }
+}
+
+/// A spare unreferenced immediate mirror of `value`'s kind ([`retire_immediate`]) made the
+/// mirror of `value`, now with count 1: an exact int or float mirror has the same size, type
+/// and flags whatever its value, so only the value and the kind fields change.
+///
+/// # Safety
+/// After [`crate::init`]; `value` is an immediate int or float.
+unsafe fn reuse_spare(rt: &mut Rt, value: Value) -> PyResult<Option<*mut PyObject>> {
+    let (list, kind) = if value.is_float() {
+        (1, MirrorKind::Float)
+    } else {
+        (0, MirrorKind::Long)
+    };
+    // SAFETY: caller contract.
+    let Some(op) = unsafe { crate::state() }.spare_immediates[list].pop() else {
+        return Ok(None);
+    };
+    let op = op.as_ptr();
+    // SAFETY: spare mirrors stay allocated while listed.
+    unsafe {
+        if refcnt::count(op) != 0 {
+            // A stale C pointer revived it: it is no longer free to hand out.
+            return Ok(None);
+        }
+        (*head(op)).value = value;
+        refcnt::set_count(op, 1);
+        match kind_ops(kind) {
+            Some(ops) => {
+                if let Err(raised) = (ops.init)(rt, op, value) {
+                    refcnt::set_count(op, 0);
+                    free_mirror(rt, op);
+                    return Err(raised);
+                }
+            }
+            None => fill_default(op, value),
+        }
+    }
+    Ok(Some(op))
+}
+
+/// Ends an immediate mirror whose count is 0: kept for the next crossing of its value when
+/// its cache entry is free, else as a spare for any value of its kind while there is room,
+/// else freed (always when poisoning is on, so a dangling pointer is still caught).
+///
+/// # Safety
+/// After [`crate::init`]; `op` is a headed IMMEDIATE mirror with count 0 that nothing lists.
+pub(crate) unsafe fn retire_immediate(rt: &mut Rt, op: *mut PyObject) {
+    // SAFETY: caller contract.
+    let head = unsafe { head(op) };
+    // SAFETY: the head is valid.
+    let pinned = unsafe { !(*head).pins.is_null() };
+    if POISON.load(core::sync::atomic::Ordering::Relaxed) || pinned {
+        // SAFETY: caller contract.
+        unsafe { free_mirror(rt, op) };
+        return;
+    }
+    // SAFETY: as above.
+    let bits = unsafe {
+        (*head).flags &= !(MirrorFlags::FRESH | MirrorFlags::QUEUED);
+        (*head).value.to_bits()
+    };
+    // SAFETY: after init (caller contract).
+    let slot = &mut unsafe { crate::state() }.immediates[immediate_slot(bits)];
+    // The entry keeps the value it holds (a loop over many values passes through).
+    if slot.1.is_null() {
+        *slot = (bits, op);
+        return;
+    }
+    // SAFETY: as above.
+    let kind = unsafe { (*head).kind };
+    // SAFETY: after init (caller contract).
+    let state = unsafe { crate::state() };
+    if let Some(list) = spare_list(kind)
+        && state.spare_immediates[list].len() < SPARE_IMMEDIATES
+        && let Some(op) = NonNull::new(op)
+    {
+        state.spare_immediates[list].push(op);
+    } else {
+        // SAFETY: caller contract.
+        unsafe { free_mirror(rt, op) };
+    }
 }
 
 /// Fills the fields Core knows for kinds whose area registered nothing (immediate floats).
@@ -1310,7 +1444,7 @@ pub unsafe fn steal_result(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
 ///
 /// # Safety
 /// After [`crate::init`]; `op` is a valid object.
-unsafe fn unshared_copy(op: *mut PyObject) -> Option<KindBindFn> {
+pub(crate) unsafe fn unshared_copy(op: *mut PyObject) -> Option<KindBindFn> {
     // SAFETY: valid object (caller contract); the head exists when `has_head` says so.
     unsafe {
         if !has_head(op) || refcnt::count(op) != 1 || crate::state().depth == 0 {
@@ -1339,6 +1473,10 @@ unsafe fn unshared_copy(op: *mut PyObject) -> Option<KindBindFn> {
             || adds_c_fields(op)
         {
             return None;
+        }
+        if kind == MirrorKind::Tuple {
+            // Its items only it holds are copied too (they go with its block).
+            return Some(crate::tuple::bind_unshared);
         }
         kind_ops(kind).and_then(|ops| ops.bind)
     }

@@ -32,7 +32,10 @@ Most of the gap was bookkeeping around objects whose life CPython ends at once:
    int, float or complex whose only reference is the handed-over one is not bound at all.
 2. **Fresh numbers**: an immediate mirror made by `PyLong_From*` or `PyFloat_FromDouble` for
    its C caller is flagged `FRESH`; `mirror::value` clears the flag (x2 may keep the value
-   from then on); `_Py_Dealloc` frees a `FRESH` mirror at count 0 instead of draining it.
+   from then on); `_Py_Dealloc` ends a `FRESH` mirror at count 0 instead of draining it. An
+   immediate mirror that ends (drained or fresh) is kept in a 64-entry cache by value and
+   handed out again at the next crossing of the same value (CPython keeps its constants'
+   objects; x2's are immediates); with poisoning on it is freed as before.
 3. **Extension blocks** bound to their companions are not in `bindings`: they are listed on
    `young` until their first weak sweep, then on `CapiState::natives`; `lookup` of a companion
    reads its block; every walk over all bound objects covers both lists.
@@ -42,7 +45,44 @@ Most of the gap was bookkeeping around objects whose life CPython ends at once:
    cached in the type's record, guarded by the x2 type's version; the block cache is bounded
    by bytes (2 MiB) instead of 512 blocks per class; a buffer view's hold is recycled and points
    into its export's layout instead of copying it; `type.__call__`'s direct constructor calls a
-   C `tp_new` body without the generic call path.
+   C `tp_new` body without the generic call path, and `object.__new__` of an extension type
+   called without arguments goes straight to `tp_alloc` (what `object_new` does then).
+
+5. **C calls from traces** (`docs/design/jit-c-calls.md`): a traced call of a C API
+   definition with at most three arguments runs its shared body through the helper
+   `TRACE_FOREIGN` instead of stepping the interpreter (`CALLG`); the helper never declines
+   once it called the body (an error is a raise exit) and has every effect (C code may run
+   Python and write anything). A first version reused `TRACE_NATIVE` with dict-only store
+   effects, which let a trace keep a list item or attribute across a C call that changed it;
+   `capi/tests/t_trace_foreign.c` catches that. Both helpers decline while a profile or
+   trace function or monitoring tool is active, and a `TRACE_FOREIGN` call is followed by an
+   exit after it when its C code turned one on (helper `TRACING_OFF`), so `c_call`/`c_return`
+   and Python events match CPython's from the call on.
+6. **Direct C call sites** (Nov 18, CapiSub4): a traced call of a C method definition
+   (`call_c_method` body) without keywords whose arity fits its convention records as
+   `TRACE_CDIRECT(site, callee, args…)`: the C API makes a site (`objects::descr::ForeignDirect`,
+   `cfunction::DirectSite`) from the callee alone — definition, convention, how `self` is found
+   — interned and never freed, so a trace may embed its address; the trace guards the callee's
+   identity and, for a method descriptor, its receiver's type version (the receiver check is
+   then the recorder's). A module function's `self` is the module's mirror pinned in the site
+   (a module's mirror is never freed early and the guarded callee holds the module; a module
+   whose class changed takes the generic handle). Effects stay every effect; the decline while
+   a tool is active and the `TRACING_OFF` exit after the call stay.
+7. **Buffers of `bytes` and `bytearray`** (Nov 18): `PyObject_GetBuffer` fills the view
+   directly (`PyBuffer_FillInfo`) and counts a `bytearray`'s export in the array's own counter
+   (contract §4.8), without a `HeldExport`/hold.
+8. **Pickler memo** (`_pickle`): the memo's objects are kept in insertion order and written
+   under a card barrier, so a collection during a long dump traces the objects stored since
+   the last one instead of the whole memo (numpy's `test_large_zip` pickles 800,000 arrays).
+9. **Nested C tuples handed over** (`tuple::bind_unshared`): a C-primary exact tuple returned
+   with its only reference copies the items only it holds (nested tuples, numbers) instead of
+   binding them, so they go with its block; a bound nested tuple kept its items counted, hence
+   rooted, until the next minor collection, which promoted them (numpy's `__reduce__` results:
+   majors 30 → 7 in a 100,000-call loop).
+10. **Spare immediate mirrors**: up to 32 unreferenced int and float mirrors per kind are
+    reused for any value (contract §4.5); `PyLong_FromLong` in a C loop no longer allocates.
+11. **Call-scope exit**: the outermost `CallScope` calls the service only when it has work
+    (`gc_hooks::service_due`).
 
 ## Consequences
 

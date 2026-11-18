@@ -1088,6 +1088,32 @@ fn tp_new_body(
     };
     // SAFETY: a valid type object.
     let current = unsafe { (*owner_c).tp_new };
+    let describe = move |rt: &mut Rt| {
+        let owner = new_owner(rt, subtype, def);
+        // SAFETY: after init.
+        let address = unsafe { super::type_to_c(rt, owner) }.map_or(0, |tp| tp.addr());
+        rt.clear_exception();
+        format!("<built-in method __new__ of type object at {address:#x}>")
+    };
+    if args.is_empty()
+        && current.is_some_and(super::slots_rev::is_object_new)
+        && subtype.layout().kind == Some(abi::ObjKind::CObject)
+        && !subtype.has_flags(TypeFlags::ABSTRACT)
+    {
+        // `object.__new__` of an extension type, without arguments: what `object_new_c` does
+        // then (`tp_alloc(subtype, 0)`), without the argument tuple it would only check.
+        let raw = {
+            let _scope = CallScope::enter(rt);
+            // SAFETY: a valid type object; the allocator returns a new reference or NULL.
+            unsafe {
+                let alloc = (*subtype_c)
+                    .tp_alloc
+                    .unwrap_or(crate::alloc::PyType_GenericAlloc);
+                raw_object(rt, alloc(subtype_c, 0))
+            }
+        };
+        return check_result(rt, raw, &describe);
+    }
     let (positional, kwargs) = pack_call(rt, args, kwnames)?;
     let raw = {
         let _scope = CallScope::enter(rt);
@@ -1107,13 +1133,6 @@ fn tp_new_body(
             k.release_temporary(rt);
             raw
         }
-    };
-    let describe = move |rt: &mut Rt| {
-        let owner = new_owner(rt, subtype, def);
-        // SAFETY: after init.
-        let address = unsafe { super::type_to_c(rt, owner) }.map_or(0, |tp| tp.addr());
-        rt.clear_exception();
-        format!("<built-in method __new__ of type object at {address:#x}>")
     };
     check_result(rt, raw, &describe)
 }

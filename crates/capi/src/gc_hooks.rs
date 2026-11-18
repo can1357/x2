@@ -112,9 +112,7 @@ unsafe fn sweep_weak(state: *mut (), liveness: &Liveness<'_>, th: &Thread) {
                 if liveness.is_object_live(object) {
                     // SAFETY: a live object is allocated; its header is initialised. Marking
                     // made every survivor old except those the finalizer rescue reached only.
-                    let stays_young = !unsafe { object.as_ref() }
-                        .flags()
-                        .contains(GcFlags::OLD);
+                    let stays_young = !unsafe { object.as_ref() }.flags().contains(GcFlags::OLD);
                     if stays_young {
                         // SAFETY: as above.
                         unsafe { (*head).link = u32::try_from(kept).unwrap_or(u32::MAX) };
@@ -282,11 +280,21 @@ pub fn drain(rt: &mut Rt) -> bool {
             let head = mirror::head(op);
             (*head).flags &= !MirrorFlags::QUEUED;
             if refcnt::count(op) == 0 {
-                mirror::free_mirror(rt, op);
+                mirror::retire_immediate(rt, op);
                 freed = true;
             }
         }
     }
+}
+
+/// Whether [`service`] inside a call scope (depth > 0, so the drain list is not its work)
+/// has anything to do: the C exit of every C call checks this before calling it.
+#[inline]
+pub(crate) fn service_due(state: &crate::CapiState) -> bool {
+    !state.release.is_empty()
+        || !state.buffer_releases.is_empty()
+        || crate::cycles::has_work(state)
+        || crate::runtime::has_pending_calls()
 }
 
 /// Releases the C objects queued by the weak sweep, then (when no C call is in progress) the

@@ -82,6 +82,11 @@ interpreters.
    in every subinterpreter that checks extensions, and a module without
    `Py_MOD_PER_INTERPRETER_GIL_SUPPORTED` in such a subinterpreter with `own_gil`, both with
    the same message (x2 would run them under the C API lock, but the result follows CPython).
+   Whether a subinterpreter checks extensions is its `check_multi_interp_extensions` unless
+   `_imp._override_multi_interp_extensions_check` set an override in it (-1 never, 1 always,
+   0 back to the configuration; it returns the previous value and raises `RuntimeError` in the
+   main interpreter), as in CPython; x2's own native modules that CPython marks as not
+   supporting subinterpreters (or as needing the shared GIL) follow the same check.
    PEP 793 `PyModExport_*` hooks run in the importing interpreter, as in CPython.
 6. **Module state and heap types** are per module object, hence per interpreter:
    `PyModule_GetState`, `PyType_FromModuleAndSpec`, `PyType_GetModuleState` need nothing

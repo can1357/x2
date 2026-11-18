@@ -25,6 +25,10 @@ use crate::mirror::{self, KindOps, MirrorKind};
 // The Float mirror kind.
 
 fn float_size(rt: &Rt, value: Value) -> usize {
+    if value.is_float() {
+        // An exact float: `PyFloat_Type`'s struct.
+        return size_of::<PyFloatObject>();
+    }
     kind_size(rt, value, size_of::<PyFloatObject>())
 }
 

@@ -72,5 +72,18 @@ hits = [p.hit for _ in range(100)]
 gc.collect()
 show("probe kept", lambda: ([h() for h in hits][-1], all(h.__self__ is p for h in hits)))
 
+# C calls in hot loops (traced under the JIT): METH_O and METH_NOARGS through a C
+# tp_getattro, keywords, and an error raised every thousandth call.
+same = 0
+errors = 0
+for i in range(3000):
+    same += m.held_is(b"held") is False
+    same += p.hit() > 0
+    try:
+        m.keyword(low=i if i % 1000 else "x", high=1)
+    except TypeError:
+        errors += 1
+show("traced calls", lambda: (same, errors, p.hit()))
+
 # Borrowed keyword values used after the parse (_decimal's Context(Emin=-9)).
 show("keyword", lambda: [m.keyword(low=-9 - i, high=5000 + i) for i in range(3)])

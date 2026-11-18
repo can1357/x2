@@ -524,6 +524,40 @@ pub fn native_def(value: Value) -> Option<&'static MethodDef> {
     Gc::<NativeFunction>::downcast(value).and_then(|function| function.def.get())
 }
 
+/// Direct calls of C API method definitions from compiled traces, which the C API registers
+/// once ([`set_foreign_direct`]; `docs/design/jit-c-calls.md` §2).
+pub struct ForeignDirect {
+    /// The site of a call of `callee` (a builtin function or method descriptor whose
+    /// definition has a [`NativeFn::Foreign`] body) with `nargs` positional arguments (the
+    /// receiver first for a descriptor) and no keywords: the address of a record that stays
+    /// valid for the process's life, which [`ForeignDirect::call`] runs, or `None` when this
+    /// call has no direct form. Its facts derive from the callee alone (its definition,
+    /// calling convention and bound receiver), never from the arguments. Does not run Python.
+    pub site: fn(&mut Rt, Value, usize) -> Option<usize>,
+    /// Calls the definition of `site` for `callee` with `args`; the result, or the raised
+    /// exception.
+    ///
+    /// # Safety
+    /// `site` came from [`ForeignDirect::site`] for this `callee` and `args.len()`; a receiver
+    /// passed to a method descriptor fits its owner ([`receiver_fits`]).
+    pub call: unsafe fn(&mut Rt, usize, Value, &[Value]) -> PyResult<Value>,
+}
+
+/// The registered [`ForeignDirect`].
+static FOREIGN_DIRECT: std::sync::OnceLock<&'static ForeignDirect> = std::sync::OnceLock::new();
+
+/// Registers the C API's direct calls (the first registration stays).
+pub fn set_foreign_direct(direct: &'static ForeignDirect) {
+    // A second registration (a re-initialised C API) registers the same functions.
+    let _ = FOREIGN_DIRECT.set(direct);
+}
+
+/// The registered [`ForeignDirect`], once the C API is initialised.
+#[inline]
+pub fn foreign_direct() -> Option<&'static ForeignDirect> {
+    FOREIGN_DIRECT.get().copied()
+}
+
 /// How arity errors are worded: method-style (`list.append() takes exactly one argument`)
 /// or slot-wrapper style (`expected 1 argument, got 0`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -838,57 +872,81 @@ fn invoke(
     if let NativeFn::Foreign(f) = nf {
         return f(rt, callee.def, self_, args, kwnames);
     }
-    if keyword_count(kwnames) != 0 {
-        let message = match style {
-            Style::Method => format!("{}() takes no keyword arguments", callee.function_str(rt)?),
-            Style::Wrapper => format!("wrapper {}() takes no keyword arguments", callee.def.name),
-        };
-        return Err(rt.raise(Exc::TypeError, message));
-    }
     let given = args.len();
+    if keyword_count(kwnames) != 0 {
+        return invoke_error(rt, callee, style, given, InvokeError::Keywords);
+    }
     match nf {
         NativeFn::NoArgs(f) if given == 0 => f(rt, self_),
         NativeFn::OneArg(f) if given == 1 => f(rt, self_, args[0]),
-        NativeFn::NoArgs(_) => {
-            let message = match style {
-                Style::Method => format!(
-                    "{}() takes no arguments ({given} given)",
-                    callee.function_str(rt)?
-                ),
-                Style::Wrapper => format!("expected 0 arguments, got {given}"),
-            };
-            Err(rt.raise(Exc::TypeError, message))
-        }
-        NativeFn::OneArg(_) => {
-            let message = match style {
-                Style::Method => {
-                    format!(
-                        "{}() takes exactly one argument ({given} given)",
-                        callee.function_str(rt)?
-                    )
-                }
-                Style::Wrapper => format!("expected 1 argument, got {given}"),
-            };
-            Err(rt.raise(Exc::TypeError, message))
-        }
+        NativeFn::NoArgs(_) => invoke_error(rt, callee, style, given, InvokeError::NoArgs),
+        NativeFn::OneArg(_) => invoke_error(rt, callee, style, given, InvokeError::OneArg),
         NativeFn::Positional { min, max, f } => {
             let (min, max) = (usize::from(min), usize::from(max));
             if given < min || (max != usize::from(NativeFn::VARARGS) && given > max) {
-                if matches!(style, Style::Wrapper)
-                    && matches!(callee.def.name, "__pow__" | "__rpow__" | "__ipow__")
-                {
-                    // `wrap_ternaryfunc` (`__pow__`, `__rpow__`): no name, both counts.
-                    return Err(rt.raise(
-                        Exc::TypeError,
-                        format_args!("expected {min} or {max} arguments, got {given}"),
-                    ));
-                }
-                return Err(arity_error(rt, callee.def.name, min, max, given));
+                return invoke_error(
+                    rt,
+                    callee,
+                    style,
+                    given,
+                    InvokeError::Positional { min, max },
+                );
             }
             f(rt, self_, args)
         }
         NativeFn::Keywords(_) | NativeFn::Foreign(_) => unreachable!("handled above"),
     }
+}
+
+enum InvokeError {
+    Keywords,
+    NoArgs,
+    OneArg,
+    Positional { min: usize, max: usize },
+}
+
+/// Builds errors outside the dispatch frame: the successful call must not suspend a
+/// frame with unwritten formatting slots that can hold stale conservative roots.
+#[cold]
+#[inline(never)]
+fn invoke_error(
+    rt: &mut Rt,
+    callee: &Callee,
+    style: Style,
+    given: usize,
+    error: InvokeError,
+) -> PyResult<Value> {
+    let message = match (error, style) {
+        (InvokeError::Keywords, Style::Method) => {
+            format!("{}() takes no keyword arguments", callee.function_str(rt)?)
+        }
+        (InvokeError::Keywords, Style::Wrapper) => {
+            format!("wrapper {}() takes no keyword arguments", callee.def.name)
+        }
+        (InvokeError::NoArgs, Style::Method) => format!(
+            "{}() takes no arguments ({given} given)",
+            callee.function_str(rt)?
+        ),
+        (InvokeError::NoArgs, Style::Wrapper) => format!("expected 0 arguments, got {given}"),
+        (InvokeError::OneArg, Style::Method) => format!(
+            "{}() takes exactly one argument ({given} given)",
+            callee.function_str(rt)?
+        ),
+        (InvokeError::OneArg, Style::Wrapper) => format!("expected 1 argument, got {given}"),
+        (InvokeError::Positional { min, max }, Style::Wrapper)
+            if matches!(callee.def.name, "__pow__" | "__rpow__" | "__ipow__") =>
+        {
+            // `wrap_ternaryfunc` (`__pow__`, `__rpow__`): no name, both counts.
+            return Err(rt.raise(
+                Exc::TypeError,
+                format_args!("expected {min} or {max} arguments, got {given}"),
+            ));
+        }
+        (InvokeError::Positional { min, max }, _) => {
+            return Err(arity_error(rt, callee.def.name, min, max, given));
+        }
+    };
+    Err(rt.raise(Exc::TypeError, message))
 }
 
 /// `name expected [at least |at most ]N argument[s], got M` (`_PyArg_CheckPositional`).
