@@ -367,10 +367,10 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             let vy = cy.unwrap_or_else(|| rec.value(sy));
             let exact_str = |v: Value| Gc::<Str>::exact(v).is_some();
             if binary == BinOp::Add && exact_str(vx) && exact_str(vy) {
-                // Both typed `str` (guarded), then the concatenation helper.
+                // Both typed `str` (guarded; the right one inside `str_concat_at`), then the
+                // concatenation.
                 let x = operand(rec, cx, sx)?;
-                let y = operand(rec, cy, sy)?;
-                let joined = access::str_concat_at(rec, insn, x, y, (cx, sx), (cy, sy))?;
+                let joined = access::str_concat_at(rec, insn, x, (cx, sx), (cy, sy))?;
                 rec.set(insn.a, joined);
                 return Ok(());
             }

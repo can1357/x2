@@ -78,6 +78,25 @@ def dict_fill_then_update(n):
         d[key] = d.get(key, 7) + 1
     return d[5]
 
+def remembered_items(n):
+    import gc
+    xs = [None] * n
+    # The first probe bucket and the physical entry index are deliberately different.
+    d = {i: None for i in range(n - 1, -1, -1)}
+    gc.collect()
+    for i in range(64):
+        j = n - 1 - i * 13
+        # The same boxed store sees both immediate and heap values.
+        xs[j - n] = (i, (i,))[i & 1]
+        d[j] = (i + 1,)
+    gc.collect(0)
+    total = 0
+    for i in range(64):
+        j = n - 1 - i * 13
+        x = xs[j]
+        total += (x[0] if i & 1 else x) + d[j][0]
+    return total
+
 def dict_reinsert(n):
     d = {1: 0}
     for i in range(n):
@@ -1307,7 +1326,14 @@ fn globals_attributes_items_and_cells_record_inline() {
     assert_lowered(
         "items",
         &traces,
-        &["list.items", "tuple.item0", "ABC", "ASTORE", "OBAR"],
+        &["list.items", "tuple.item0", "ABC", "ASTORE"],
+    );
+    assert!(
+        traces
+            .iter()
+            .filter(|text| text.contains("list.items"))
+            .all(|text| !text.contains("OBAR")),
+        "an element overwrite must not dirty the whole list: {traces:?}"
     );
     let traces = fixture.traces("mapping", 100, int(4950));
     // A key present in the first probe slot: the inline probe (jit-ir.md §3.6) for the load
@@ -1319,6 +1345,14 @@ fn globals_attributes_items_and_cells_record_inline() {
     assert!(probed, "mapping: no inline probe:\n{}", traces.join("\n"));
     let traces = fixture.traces("cells", 100, int(4950 + 99));
     assert_lowered("cells", &traces, &["cell.contents", "FSTORE", "OBAR"]);
+}
+
+/// Young tuples survive a minor collection solely through the cards dirtied by compiled
+/// list and dict stores, including negative list indices and reversed dict insertion order.
+#[test]
+fn compiled_element_stores_remember_physical_entries() {
+    let mut fixture = Fixture::start(true);
+    assert_eq!(fixture.call("remembered_items", 2048), int(4096));
 }
 
 #[test]
@@ -1441,7 +1475,8 @@ fn inlined_calls_and_container_operations_record_without_fallback() {
     let traces = fixture.traces("deletes", 100, int(0));
     assert_lowered("deletes", &traces, &["call:8", "call:20"]);
     let traces = fixture.traces("membership", 100, int(75));
-    assert_lowered("membership", &traces, &["call:21"]);
+    let probe = format!("call:{}", jit::helpers::SET_CONTAINS.0);
+    assert_lowered("membership", &traces, &["hdr.type", &probe]);
     let traces = fixture.traces("formatted", 100, int(390));
     assert_lowered("formatted", &traces, &["call:78", "VSTR"]);
     let traces = fixture.traces("enumerated", 100, int(4950));

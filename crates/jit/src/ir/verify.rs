@@ -676,6 +676,24 @@ impl Checker<'_> {
                 nil()?;
                 ensure(a.is_heap(), || "OBAR needs a heap object".to_owned())
             }
+            IrOp::ABAR => {
+                nil()?;
+                ensure(matches!(a, IrType::LIST | IrType::DICT), || {
+                    "ABAR needs an exact list or dict".to_owned()
+                })?;
+                let index = if self.buf.op(ins.ref2()) == IrOp::CARG {
+                    let pair = self.buf.ins(ins.ref2());
+                    ensure(self.ty(pair.op2) == IrType::VAL, || {
+                        "conditional ABAR needs a boxed value".to_owned()
+                    })?;
+                    pair.op1
+                } else {
+                    ins.op2
+                };
+                ensure(self.ty(index) == IrType::I64, || {
+                    "ABAR needs an i64 entry index".to_owned()
+                })
+            }
             IrOp::NEWTUPLE => {
                 ensure(t == IrType::TUPLE, || "NEWTUPLE is tuple".to_owned())?;
                 self.check_alloc_snapshot(r)

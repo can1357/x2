@@ -172,6 +172,9 @@ macro_rules! for_each_irop {
             77 NEWSTR [Alloc, Ref, No, M],
             /// Snapshot-only exact str described by a compact plan's five-argument CARG chain.
             78 VSTR [Alloc, Ref, No],
+            /// Indexed write barrier on an exact list or dict. Op2 is the physical entry
+            /// index, or `CARG(index, val)` when the stored boxed word needs a heap-tag test.
+            79 ABAR [Store, Ref, Ref],
         }
     };
 }
@@ -461,7 +464,7 @@ mod tests {
             assert_eq!(IrOp::from_u8(index as u8), Some(*op));
             assert_eq!(IrOp::from_name(op.name()), Some(*op));
         }
-        assert_eq!(IrOp::COUNT, 79);
+        assert_eq!(IrOp::COUNT, 80);
         assert_eq!(IrOp::from_u8(IrOp::COUNT as u8), None);
     }
 

@@ -27,13 +27,13 @@
 use core::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
-use abi::{Ins, Thread, Value};
+use abi::{Ins, JIT_OPCODES, Op, Operands, Role, Thread, Value};
 use gc::Roots;
 use objects::{BuiltinType, Gc};
 use vm::VmThread;
 use vm::code::Code;
 use vm::frame::kbase_of;
-use vm::jit_api::{EnterFn, EntrySlot, NOT_ENTERED, STEP_EXIT, x2_jit_step};
+use vm::jit_api::{EnterFn, EntrySlot, JitEngine, NOT_ENTERED, STEP_EXIT, x2_jit_step};
 
 use crate::mcode::McodeArea;
 
@@ -62,8 +62,9 @@ pub const MAX_WORDS: usize = 16 * 1024;
 /// instructions, at kernel level (the call and the register reload, measured 12 on a micro
 /// loop, plus what the run handlers lose against the threaded ones in branch prediction and
 /// code layout: x2-w17 runs 31 more per generic instruction on dict_churn, about 45 on
-/// deltablue, where most runs are one instruction long).
-pub const RUN_COST: usize = 30;
+/// deltablue, where most runs are one instruction long), less the 9 the handlers' `RUN_STOP`
+/// saves at the stop (x2-w22).
+pub const RUN_COST: usize = 22;
 
 /// Machine instructions each further instruction of a generic run costs more than in the
 /// interpreter, at kernel level (as [`RUN_COST`]; 0 on a micro loop of ten-instruction runs).
@@ -76,6 +77,10 @@ pub const TRANSITION_COST: usize = 60;
 
 /// Machine instructions a template saves over the interpreter's handler, about.
 pub const TEMPLATE_GAIN: usize = 6;
+
+/// Entries after which a code object refused only because its caller ran interpreted is
+/// considered again (its entry counter is set to this).
+pub const RETRY_ENTRIES: u16 = 1024;
 
 /// Inline-cache misses after which a code object is compiled again from its current
 /// quickened state (design §7.4).
@@ -155,6 +160,9 @@ pub struct Record {
     recompiles: Cell<u8>,
     /// The execution copy's opcode bytes the current machine code was compiled from.
     compiled_from: RefCell<Box<[u8]>>,
+    /// The word offsets after call instructions whose instruction has a template in the
+    /// current machine code: an interpreted callee's return re-enters there.
+    reentry: RefCell<Box<[u32]>>,
 }
 
 /// Byte offsets of the [`Record`] fields the machine code reads.
@@ -303,6 +311,9 @@ pub struct Input<'a> {
     pub kbase: usize,
     /// Word 0 of its execution copy.
     pub words: usize,
+    /// The opcode byte of each execution-copy word, with the saved byte in place of an
+    /// anchor byte ([`exec_bytes`]).
+    pub exec: &'a [u8],
     /// Whether the build has hot counters ([`vm::hot::COUNTERS`]).
     pub counters: bool,
     /// `--deopt-stress`: call sites take the generic step, whose quickened forms the
@@ -314,6 +325,8 @@ pub struct Input<'a> {
     pub range_iterator: usize,
     /// The address of the `tuple_iterator` type.
     pub tuple_iterator: usize,
+    /// The address of the `range` type.
+    pub range: usize,
     /// `--baseline-stress`: generic steps go through [`step`], which flips the stress coin.
     pub stress: bool,
     /// The address of the code's inline-cache miss counter (a `Cell<u32>`, [`Record`]).
@@ -324,12 +337,10 @@ pub struct Input<'a> {
 }
 
 impl Input<'_> {
-    /// The opcode of the execution copy's word `pc` (quickened, or `None` for an anchor
-    /// byte).
+    /// The opcode of the execution copy's word `pc` as it runs: quickened, the anchored
+    /// instruction's under an anchor byte, `None` for an anchor without a saved byte.
     pub fn exec_op(&self, pc: usize) -> Option<abi::Op> {
-        // SAFETY: `pc` is inside the execution copy, which lives as long as the code; the
-        // word is read by value (quickening rewrites it in place between instructions).
-        unsafe { self.code.at(pc as u32).read() }.op()
+        self.exec.get(pc).copied().and_then(Op::from_u8)
     }
 
     /// The execution-copy address of word `pc`, relative to `KBASE`.
@@ -362,8 +373,27 @@ struct State {
     retired: Vec<Box<Record>>,
     /// Code objects (addresses) that failed to compile: not tried again before a flush.
     refused: HashSet<usize>,
+    /// Code objects (addresses) refused only because their caller ran interpreted: entry
+    /// trips from interpreted callers refuse them again without compiling.
+    deferred: HashSet<usize>,
+    /// Loop headers (code object address, word) whose loops ran faster interpreted: their
+    /// trips do not compile the code.
+    refused_loops: HashSet<(usize, u32)>,
     /// Set when the area could not be mapped: nothing is compiled any more.
     failed: bool,
+}
+
+/// Who asks for a compilation, for the compile-or-interpret rule.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Caller {
+    /// A loop trip of a running frame (OSR) at this header word: only the loops around it
+    /// count.
+    Loop(u32),
+    /// An entry trip whose caller runs interpreted: every call pays [`TRANSITION_COST`].
+    Interpreted,
+    /// An entry trip whose caller runs compiled code: staying interpreted would cost that
+    /// caller [`TRANSITION_COST`] per call.
+    Compiled,
 }
 
 /// The baseline tier of one thread; see the module docs.
@@ -385,12 +415,17 @@ pub struct Tier {
     range_iterator: usize,
     /// [`Input::tuple_iterator`].
     tuple_iterator: usize,
+    /// [`Input::range`].
+    range: usize,
     /// `--jit-dump=trace`: a line per compiled code object, step counts at the flush.
     dump: bool,
     /// The step counters of [`Input::step_counts`].
     step_counts: Box<[Cell<u64>]>,
     /// Set by the last refusal that only the caller's tier caused (not remembered).
     retry: Cell<bool>,
+    /// Set when the last compilation was refused by the compile-or-interpret rule (not for
+    /// a size limit or a lack of memory).
+    verdict: Cell<bool>,
 }
 
 impl Tier {
@@ -420,9 +455,11 @@ impl Tier {
             list_iterator: vm.rt.ty(BuiltinType::ListIterator).as_ptr().addr(),
             range_iterator: vm.rt.ty(BuiltinType::RangeIterator).as_ptr().addr(),
             tuple_iterator: vm.rt.ty(BuiltinType::TupleIterator).as_ptr().addr(),
+            range: vm.rt.ty(BuiltinType::Range).as_ptr().addr(),
             dump: config.jit_dump & vm::state::JIT_DUMP_TRACE != 0,
             step_counts: (0..512).map(|_| Cell::new(0)).collect(),
             retry: Cell::new(false),
+            verdict: Cell::new(false),
         })
     }
 
@@ -436,13 +473,16 @@ impl Tier {
 
     /// Compiles `code`, whose entry counter tripped in the frame at `base`, and returns its
     /// function-entry slot, or `None` when it cannot be compiled (too large, not run yet, no
-    /// machine-code memory, a flush pending) or runs faster interpreted. When the caller runs
-    /// interpreted, every call pays [`TRANSITION_COST`], which the templates must save too.
+    /// machine-code memory, a flush pending) or runs faster interpreted. A caller running
+    /// interpreted pays [`TRANSITION_COST`] per call, which the templates must save too; a
+    /// compiled caller pays it when `code` stays interpreted. `engine` answers the saved
+    /// bytes of anchored instructions.
     ///
     /// # Safety
     /// `base` is the running thread's live frame of `code`.
     pub unsafe fn compile_entry(
         &self,
+        engine: &dyn JitEngine,
         code: Gc<Code>,
         base: *mut Value,
     ) -> Option<*const EntrySlot> {
@@ -453,20 +493,34 @@ impl Tier {
                 .baseline()
                 .is_null()
         });
-        self.compile_for(code, false, interpreted_caller)
+        let caller = if interpreted_caller {
+            Caller::Interpreted
+        } else {
+            Caller::Compiled
+        };
+        self.compile_for(engine, code, caller)
     }
 
-    /// [`Self::compile_entry`] and the OSR compile; `looping`: a loop trip asks (the code was entered rarely), so only
-    /// its loops count for the refusal rule, else every instruction does (a frequently
-    /// called function runs its set-up code on every call).
-    /// `interpreted_caller`: add [`TRANSITION_COST`] to the generic runs' cost.
+    /// The entry counter value after a refused [`Self::compile_entry`]: [`RETRY_ENTRIES`] when
+    /// only the caller's tier refused it, else the largest (the code rarely trips again).
+    pub fn refused_entries(&self) -> u16 {
+        if self.retry.get() {
+            RETRY_ENTRIES
+        } else {
+            u16::MAX
+        }
+    }
+
+    /// [`Self::compile_entry`] and the OSR compile, for `caller`.
     fn compile_for(
         &self,
+        engine: &dyn JitEngine,
         code: Gc<Code>,
-        looping: bool,
-        interpreted_caller: bool,
+        caller: Caller,
     ) -> Option<*const EntrySlot> {
         let key = code.as_ptr().addr();
+        self.retry.set(false);
+        self.verdict.set(false);
         if self.shared.flush_pending.get() {
             return None;
         }
@@ -478,95 +532,101 @@ impl Tier {
             if state.failed || state.refused.contains(&key) {
                 return None;
             }
+            if let Caller::Loop(header) = caller
+                && state.refused_loops.contains(&(key, header))
+            {
+                return None;
+            }
+            if caller == Caller::Interpreted && !self.always && state.deferred.contains(&key) {
+                self.retry.set(true);
+                return None;
+            }
         }
-        self.retry.set(false);
-        let compiled = self.compile_new(code, looping, interpreted_caller);
-        if compiled.is_none() && !self.retry.get() {
-            self.state.borrow_mut().refused.insert(key);
+        let compiled = self.compile_new(engine, code, caller);
+        if self.retry.get() {
+            self.state.borrow_mut().deferred.insert(key);
+        } else if compiled.is_none() {
+            let mut state = self.state.borrow_mut();
+            match caller {
+                Caller::Loop(header) if self.verdict.get() => {
+                    state.refused_loops.insert((key, header));
+                }
+                _ => {
+                    state.refused.insert(key);
+                }
+            }
         }
         compiled
+    }
+
+    /// The template compiler's input for `code` (its canonical words `canon`) with the
+    /// execution bytes `exec` and the miss counter at `misses`.
+    fn input<'a>(
+        &self,
+        code: Gc<Code>,
+        canon: &'a [Ins],
+        exec: &'a [u8],
+        misses: usize,
+    ) -> Input<'a> {
+        Input {
+            code,
+            canon,
+            kbase: code.kbase().addr(),
+            words: code.at(0).addr(),
+            exec,
+            counters: vm::hot::COUNTERS,
+            deopt: self.deopt,
+            list_iterator: self.list_iterator,
+            range_iterator: self.range_iterator,
+            tuple_iterator: self.tuple_iterator,
+            range: self.range,
+            stress: self.shared.stress,
+            misses,
+            step_counts: self.dump.then(|| self.step_counts.as_ptr().addr()),
+        }
     }
 
     /// [`Self::compile_for`] for a code object without a record.
     fn compile_new(
         &self,
+        engine: &dyn JitEngine,
         code: Gc<Code>,
-        looping: bool,
-        interpreted_caller: bool,
+        caller: Caller,
     ) -> Option<*const EntrySlot> {
         if !code.is_materialised() || code.canon().len() > MAX_WORDS || code.canon().is_empty() {
             return None;
         }
         let runtime = self.runtime()?;
         let misses = Box::new(Cell::new(0));
-        let input = Input {
-            code,
-            canon: code.canon(),
-            kbase: code.kbase().addr(),
-            words: code.at(0).addr(),
-            counters: vm::hot::COUNTERS,
-            deopt: self.deopt,
-            list_iterator: self.list_iterator,
-            range_iterator: self.range_iterator,
-            tuple_iterator: self.tuple_iterator,
-            stress: self.shared.stress,
-            misses: (&raw const *misses).addr(),
-            step_counts: self.dump.then(|| self.step_counts.as_ptr().addr()),
-        };
-        if switches_generators(&input) {
-            return None;
-        }
+        let exec = exec_bytes(engine, code);
+        let input = self.input(code, code.canon(), &exec, (&raw const *misses).addr());
         let assembled = isa::assemble(&input)?;
-        // A loop trip counts the instructions inside loops when the code has loops (its set-up
-        // code runs once), an entry trip all of them; `--baseline=always` compiles everything
-        // (the test mode).
-        let loops = if looping {
-            loop_ranges(code.canon())
-        } else {
-            Vec::new()
+        let header = match caller {
+            Caller::Loop(header) => Some(header as usize),
+            Caller::Interpreted | Caller::Compiled => None,
         };
-        let counted = |pc: usize| loops.is_empty() || loops.iter().any(|range| range.contains(&pc));
-        let instructions = (0..assembled.map.len())
-            .filter(|&pc| assembled.map[pc] != 0 && counted(pc))
-            .count();
-        let generic = assembled
-            .generic
-            .iter()
-            .filter(|&&(pc, _)| counted(pc))
-            .count();
-        // A run starts at a generic instruction no generic instruction falls through to.
-        let ends: HashSet<usize> = assembled
-            .generic
-            .iter()
-            .filter_map(|&(pc, _)| instruction_len(code.canon(), pc).map(|len| pc + len))
-            .collect();
-        let runs = assembled
-            .generic
-            .iter()
-            .filter(|&&(pc, _)| counted(pc) && !ends.contains(&pc))
-            .count();
-        let cost = runs * RUN_COST + (generic - runs) * RUN_STEP_COST;
-        let transition = if interpreted_caller {
-            TRANSITION_COST
-        } else {
-            0
+        let Verdict { cost, saving } = verdict(&input, &assembled, header);
+        let (debit, credit) = match caller {
+            Caller::Loop(_) => (0, 0),
+            Caller::Interpreted => (TRANSITION_COST, 0),
+            Caller::Compiled => (0, TRANSITION_COST),
         };
-        let saving = (instructions - generic) * TEMPLATE_GAIN;
-        let interpreted = !self.always && cost + transition > saving;
-        // Refused only for its caller's tier: tried again at a later entry trip, when the
-        // caller may be compiled.
-        self.retry.set(interpreted && cost <= saving);
+        // Machine code has to save something: a tie stays interpreted.
+        let interpreted = !self.always && cost + debit >= saving + credit;
+        self.verdict.set(interpreted);
+        // Refused only for its caller's tier: a compiled caller's entry trip compiles it.
+        self.retry
+            .set(interpreted && caller == Caller::Interpreted && cost < saving + TRANSITION_COST);
         if self.dump {
-            let name = Gc::<objects::string::Str>::downcast(code.qualname())
-                .map_or_else(|| "?".to_owned(), |name| name.to_string());
             let generic: Vec<String> = assembled
                 .generic
                 .iter()
                 .map(|(pc, op)| format!("{pc}:{op:?}"))
                 .collect();
             eprintln!(
-                "[baseline] {} {name}: {} words, {} bytes, generic [{}]",
+                "[baseline] {} {}: {} words, {} bytes, cost {cost}+{debit}, saving {saving}+{credit}, generic [{}]",
                 if interpreted { "interpret" } else { "compile" },
+                qualname(code),
                 code.canon().len(),
                 assembled.bytes.len(),
                 generic.join(" ")
@@ -614,7 +674,8 @@ impl Tier {
             osr: RefCell::new(Vec::new()),
             misses,
             recompiles: Cell::new(0),
-            compiled_from: RefCell::new(exec_bytes(code)),
+            compiled_from: RefCell::new(exec),
+            reentry: RefCell::new(reentry_points(code.canon(), &assembled.generic)),
         });
         code.set_baseline((&raw const *record).cast());
         let slot = &raw const *record.slot;
@@ -727,10 +788,11 @@ impl Tier {
     /// Compiles `code`, which has a record, again from its current quickened state (its
     /// inline caches kept missing): the record, its slots and `kbase[-9]` stay where they
     /// are and point at the new machine code; running frames move to it at their next
-    /// transfer. False when the limit is reached or the new code cannot be built.
-    pub fn recompile(&self, code: Gc<Code>) -> bool {
+    /// transfer. False when the limit is reached or the new code cannot be built. `engine`
+    /// answers the saved bytes of anchored instructions.
+    pub fn recompile(&self, engine: &dyn JitEngine, code: Gc<Code>) -> bool {
         let key = code.as_ptr().addr();
-        let misses = {
+        let (misses, exec) = {
             let state = self.state.borrow();
             let Some(record) = state.records.get(&key) else {
                 return false;
@@ -741,7 +803,7 @@ impl Tier {
             record.misses.set(0);
             // Only a site that quickened to another form since compilation gains from a new
             // compilation; despecialised sites (back to canonical) would lose their templates.
-            let now = exec_bytes(code);
+            let now = exec_bytes(engine, code);
             let gains =
                 record
                     .compiled_from
@@ -755,26 +817,13 @@ impl Tier {
                 return false;
             }
             record.recompiles.set(record.recompiles.get() + 1);
-            *record.compiled_from.borrow_mut() = now;
-            (&raw const *record.misses).addr()
+            *record.compiled_from.borrow_mut() = now.clone();
+            ((&raw const *record.misses).addr(), now)
         };
         let Some(runtime) = self.runtime() else {
             return false;
         };
-        let input = Input {
-            code,
-            canon: code.canon(),
-            kbase: code.kbase().addr(),
-            words: code.at(0).addr(),
-            counters: vm::hot::COUNTERS,
-            deopt: self.deopt,
-            list_iterator: self.list_iterator,
-            range_iterator: self.range_iterator,
-            tuple_iterator: self.tuple_iterator,
-            stress: self.shared.stress,
-            misses,
-            step_counts: self.dump.then(|| self.step_counts.as_ptr().addr()),
-        };
+        let input = self.input(code, code.canon(), &exec, misses);
         let Some(assembled) = isa::assemble(&input) else {
             return false;
         };
@@ -796,13 +845,30 @@ impl Tier {
             slot.mcode = start.wrapping_add(map.get(offset).copied().unwrap_or(0) as usize);
         }
         record.map_storage = map;
+        *record.reentry.get_mut() = reentry_points(code.canon(), &assembled.generic);
         true
     }
 
-    /// The OSR slot of the loop header at word `offset` of `code`, compiling the code first;
+    /// The re-entry points of `code`'s machine code ([`Record::reentry`]): word offsets after
+    /// call instructions, where the engine anchors the tier's slots ([`Self::osr_slot`]).
+    pub fn reentry_points(&self, code: Gc<Code>) -> Vec<u32> {
+        self.state
+            .borrow()
+            .records
+            .get(&code.as_ptr().addr())
+            .map_or_else(Vec::new, |record| record.reentry.borrow().to_vec())
+    }
+
+    /// The entry slot at word `offset` of `code` (a loop header, or a re-entry point after a
+    /// call), compiling the code first as a loop trip asks (`engine` answers saved bytes);
     /// `None` when it cannot be compiled or no instruction starts there.
-    pub fn osr_slot(&self, code: Gc<Code>, offset: u32) -> Option<*const EntrySlot> {
-        let entry = self.compile_for(code, true, false)?;
+    pub fn osr_slot(
+        &self,
+        engine: &dyn JitEngine,
+        code: Gc<Code>,
+        offset: u32,
+    ) -> Option<*const EntrySlot> {
+        let entry = self.compile_for(engine, code, Caller::Loop(offset))?;
         let state = self.state.borrow();
         let record = state.records.get(&code.as_ptr().addr())?;
         let pc = code.at(offset);
@@ -857,6 +923,8 @@ impl Tier {
                 state.retired.push(record);
             }
             state.refused.clear();
+            state.deferred.clear();
+            state.refused_loops.clear();
         }
         if self.shared.running.get() == 0 {
             self.free_code();
@@ -884,6 +952,29 @@ impl Tier {
             self.shared.entries.get(),
             self.shared.exits.get()
         );
+        let mut entered: Vec<(u64, u64, String)> = self
+            .state
+            .borrow()
+            .records
+            .values()
+            .map(|record| {
+                let calls = record.slot.entries.get();
+                let resumed: u64 = record
+                    .osr
+                    .borrow()
+                    .iter()
+                    .map(|slot| slot.entries.get())
+                    .sum();
+                (calls, resumed, qualname(record.code))
+            })
+            .filter(|&(calls, resumed, _)| calls + resumed > 0)
+            .collect();
+        entered.sort_unstable_by_key(|&(calls, resumed, _)| core::cmp::Reverse(calls + resumed));
+        for (calls, resumed, name) in entered.into_iter().take(20) {
+            eprintln!(
+                "[baseline] entered {name}: {calls} calls, {resumed} at loop headers or after calls"
+            );
+        }
         rows.sort_unstable_by_key(|&(generic, miss, _)| core::cmp::Reverse(generic + miss));
         for (generic, miss, byte) in rows.into_iter().take(40) {
             let name =
@@ -934,29 +1025,145 @@ impl Tier {
     }
 }
 
-/// Whether the code is a generator or coroutine body, or switches generator frames
-/// (`ITER_NEXT_GEN`, `SEND`, `YIELD`): every such switch would be a generic step and a transfer
-/// in baseline code, slower than the interpreter's own handlers, so such code stays
-/// interpreted.
-fn switches_generators(input: &Input<'_>) -> bool {
-    if input.code.is_resumable() {
-        return true;
+/// The qualified name of `code`, for the dumps.
+fn qualname(code: Gc<Code>) -> String {
+    Gc::<objects::string::Str>::downcast(code.qualname())
+        .map_or_else(|| "?".to_owned(), |name| name.to_string())
+}
+
+/// What machine code would cost and save against the interpreter, in machine instructions
+/// per pass over the counted instructions (design §17 "Refusal rule").
+struct Verdict {
+    /// The generic runs' extra cost.
+    cost: usize,
+    /// The templates' saving.
+    saving: usize,
+}
+
+/// The [`Verdict`] of `assembled`, compiled from `input`. Only instructions the entry reaches
+/// without an exception count (exception handlers run rarely), and for a loop trip at the
+/// word `header` only those inside the loops around it (all of them when none is found; other
+/// loops may not have run yet, so their sites are not quickened).
+fn verdict(input: &Input<'_>, assembled: &Assembled, header: Option<usize>) -> Verdict {
+    let canon = input.canon;
+    let reached = reachable(canon);
+    let loops: Vec<core::ops::RangeInclusive<usize>> = header.map_or_else(Vec::new, |header| {
+        let all = loop_ranges(canon);
+        let around: Vec<_> = all
+            .iter()
+            .filter(|range| range.contains(&header))
+            .cloned()
+            .collect();
+        if around.is_empty() { all } else { around }
+    });
+    let counted = |pc: usize| {
+        reached.get(pc).copied().unwrap_or(false)
+            && (loops.is_empty() || loops.iter().any(|range| range.contains(&pc)))
+    };
+    let instructions = (0..assembled.map.len())
+        .filter(|&pc| assembled.map[pc] != 0 && counted(pc))
+        .count();
+    let generic = assembled
+        .generic
+        .iter()
+        .filter(|&&(pc, _)| counted(pc))
+        .count();
+    // A run starts at a generic instruction no generic instruction falls through to.
+    let ends: HashSet<usize> = assembled
+        .generic
+        .iter()
+        .filter_map(|&(pc, _)| instruction_len(canon, pc).map(|len| pc + len))
+        .collect();
+    let runs = assembled
+        .generic
+        .iter()
+        .filter(|&&(pc, _)| counted(pc) && !ends.contains(&pc))
+        .count();
+    Verdict {
+        cost: runs * RUN_COST + (generic - runs) * RUN_STEP_COST,
+        saving: (instructions - generic) * TEMPLATE_GAIN,
     }
+}
+
+/// Per word of `canon`: whether an instruction there is reached from the entry through
+/// fall-throughs and jumps (no exception edges). Everything counts as reached when the stream
+/// has a `WIDE` prefix or a word this walk cannot decode.
+fn reachable(canon: &[Ins]) -> Vec<bool> {
+    let everything = || vec![true; canon.len()];
+    let mut reached = vec![false; canon.len()];
+    let mut work = vec![0_usize];
+    while let Some(pc) = work.pop() {
+        if pc >= canon.len() || reached[pc] {
+            continue;
+        }
+        reached[pc] = true;
+        let (Some(op), Some(len)) = (canon[pc].op(), instruction_len(canon, pc)) else {
+            return everything();
+        };
+        if op == Op::WIDE {
+            return everything();
+        }
+        let info = op.info();
+        let displacement = if info.x == Some(Role::Jump) {
+            canon.get(pc + 1).map(|word| word.x_displacement())
+        } else if matches!(info.operands, Operands::Ad { d: Role::Jump, .. }) {
+            Some(canon[pc].sd())
+        } else {
+            None
+        };
+        if let Some(displacement) = displacement {
+            let Some(target) = (pc + len).checked_add_signed(displacement) else {
+                return everything();
+            };
+            work.push(target);
+        }
+        if !matches!(
+            op,
+            Op::JMP | Op::RETURN | Op::RETURN_NONE | Op::RAISE | Op::RERAISE
+        ) {
+            work.push(pc + len);
+        }
+    }
+    reached
+}
+
+/// Per word of `canon`: whether an instruction starts there right after a call instruction
+/// (`CALL`, `CALL_KW`, `CALL_METHOD`, `CALL_EX` and their quickened forms), where a callee's
+/// return continues.
+pub fn return_pcs(canon: &[Ins]) -> Vec<bool> {
+    let mut returns = vec![false; canon.len()];
     let mut pc = 0;
-    while pc < input.canon.len() {
-        let canonical = input.canon[pc].op();
-        let quick = input.exec_op(pc);
-        if matches!(canonical, Some(abi::Op::SEND | abi::Op::YIELD))
-            || quick == Some(abi::Op::ITER_NEXT_GEN)
+    while pc < canon.len() {
+        let Some(len) = instruction_len(canon, pc) else {
+            break;
+        };
+        let core = match canon[pc].op() {
+            Some(Op::WIDE) => canon.get(pc + 1).and_then(|word| word.op()),
+            op => op,
+        };
+        if matches!(
+            core,
+            Some(Op::CALL | Op::CALL_KW | Op::CALL_METHOD | Op::CALL_EX)
+        ) && pc + len < canon.len()
         {
-            return true;
+            returns[pc + len] = true;
         }
-        match instruction_len(input.canon, pc) {
-            Some(len) => pc += len,
-            None => return true,
-        }
+        pc += len;
     }
-    false
+    returns
+}
+
+/// The re-entry points of code compiled with the generic instructions `generic`: the return
+/// addresses of its calls ([`return_pcs`]) whose instruction has a template, so an anchor
+/// there costs compiled code nothing.
+fn reentry_points(canon: &[Ins], generic: &[(usize, Op)]) -> Box<[u32]> {
+    let generic: HashSet<usize> = generic.iter().map(|&(pc, _)| pc).collect();
+    return_pcs(canon)
+        .into_iter()
+        .enumerate()
+        .filter(|&(pc, follows)| follows && !generic.contains(&pc))
+        .filter_map(|(pc, _)| u32::try_from(pc).ok())
+        .collect()
 }
 
 /// The word ranges of `canon`'s loops: from each backward jump's target to the jump.
@@ -985,13 +1192,20 @@ fn loop_ranges(canon: &[Ins]) -> Vec<core::ops::RangeInclusive<usize>> {
     ranges
 }
 
-/// The opcode bytes of `code`'s execution copy, word by word.
-fn exec_bytes(code: Gc<Code>) -> Box<[u8]> {
+/// The opcode bytes of `code`'s execution copy, word by word, with the saved byte `engine`
+/// keeps in place of each anchor byte (the instruction the anchor runs).
+fn exec_bytes(engine: &dyn JitEngine, code: Gc<Code>) -> Box<[u8]> {
     (0..code.canon().len())
         .map(|pc| {
+            let at = code.at(pc as u32);
             // SAFETY: `pc` is inside the execution copy, which lives as long as the code;
             // each word is read by value.
-            unsafe { code.at(pc as u32).read() }.op_byte()
+            let byte = unsafe { at.read() }.op_byte();
+            if JIT_OPCODES.contains(&byte) {
+                engine.saved_byte(at).unwrap_or(byte)
+            } else {
+                byte
+            }
         })
         .collect()
 }
@@ -1024,8 +1238,9 @@ pub unsafe extern "C" fn recompile(
         let code = vm::code::running_code_at(kbase_of(base));
         if let Some(engine) = crate::Engine::of(vm)
             && let Some(tier) = engine.baseline()
+            && tier.recompile(engine, code)
         {
-            tier.recompile(code);
+            engine.baseline_reentry(tier, code);
         }
         (*th).pc = pc;
         (*th).base = base;
@@ -1137,4 +1352,46 @@ pub unsafe extern "C" fn step(
             STEP_TRANSFER
         }
     }
+}
+
+/// `item in container` for the membership templates, without Python or allocation: 1 or 0
+/// when `container` is an exact `dict`, `set` or `frozenset` and `item` a key those settle
+/// (`dict::lookup_fast`, `set::lookup_fast`, as the interpreter's `BR_CMP` handlers), else 2
+/// (the generic step decides).
+///
+/// # Safety
+/// `th` is the running thread.
+pub unsafe extern "C" fn membership(th: *mut Thread, item: Value, container: Value) -> u64 {
+    // SAFETY: caller contract; the probes neither allocate nor run Python.
+    let rt = unsafe { &*th.cast::<objects::Rt>() };
+    let found = match Gc::<objects::dict::Dict>::exact(container) {
+        Some(map) => objects::dict::lookup_fast(rt, map, item).map(|found| found.is_some()),
+        None => objects::set::lookup_fast(rt, container, item),
+    };
+    found.map_or(2, u64::from)
+}
+
+/// `list.append(item)` on the exact list `list` that has to grow, for the `LIST_APPEND` and
+/// `list.append` templates (`list::append`); `ERR` when it raised.
+///
+/// # Safety
+/// `th` is the running thread with the instruction published; `list` is an exact list; both
+/// values are rooted by the frame.
+pub unsafe extern "C" fn list_append(th: *mut Thread, list: Value, item: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { objects::Rt::from_thread(th) };
+    let list = Gc::<objects::list::List>::exact(list).expect("the template checked an exact list");
+    objects::unit_to_abi(objects::list::append(rt, list, item))
+}
+
+/// `iter(value)` for the `GET_ITER` template on an exact list, tuple, str or dict or a
+/// `range` (`container::iter`, as the interpreter's generic path for builtin iterables);
+/// `ERR` when it raised.
+///
+/// # Safety
+/// `th` is the running thread with the instruction published; `value` is rooted by the frame.
+pub unsafe extern "C" fn get_iter(th: *mut Thread, value: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { objects::Rt::from_thread(th) };
+    objects::to_abi(objects::container::iter(rt, value))
 }

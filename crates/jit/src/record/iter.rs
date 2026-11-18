@@ -20,6 +20,7 @@
 //! through `CALLG`; generators abort, other native iterators go through `CALLG`.
 
 use abi::{Kind, Op, Value};
+use objects::dict::{self, DictIter};
 use objects::range::{self, RangeIter};
 use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, Rt, Type, TypeFlags};
@@ -283,14 +284,15 @@ fn is_container_iterator(rt: &Rt, iterator: Value) -> bool {
     .any(|ty| rt.is_exact(iterator, ty))
 }
 
-/// `ITER_NEXT_NATIVE` over a builtin dict or set iterator: its exact type guarded, the
-/// `container_next` helper (`ERRCHK`: a container that changed size raises), then an item
-/// guarded (`NE MISSING`; exhaustion is sticky, so the exit's re-executed step finds it
-/// again) to A. For an iterator with a row writer (the dict item iterator) whose step the
-/// interpreter may fuse with the loop body's two-target `UNPACK` (the row goes straight into
-/// the targets, A not written), the row's items are written to the targets too, a state
-/// valid for both outcomes ([`fused_row`]); with the item register among the targets and the
-/// verdict undecided, through `CALLG`.
+/// `ITER_NEXT_NATIVE` over a builtin dict or set iterator: its exact type guarded; a dict
+/// iterator steps in [`dict_next`] (or [`dict_end`] when it is exhausted; a step that raises
+/// goes through `CALLG`), a set iterator through the `container_next` helper
+/// (`ERRCHK`: a set that changed size raises), then an item guarded (`NE MISSING`;
+/// exhaustion is sticky, so the exit's re-executed step finds it again) to A. For the dict
+/// item iterator, whose step the interpreter may fuse with the loop body's two-target
+/// `UNPACK` (the row goes straight into the targets, A not written), the row's items are
+/// written to the targets too, a state valid for both outcomes ([`fused_row`]); with the
+/// item register among the targets and the verdict undecided, through `CALLG`.
 fn container_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult<()> {
     // The interpreter writes a `(key, value)` row straight into the `UNPACK` (and not A) on
     // the conditions of [`fused_row`], with a two-target `UNPACK`.
@@ -304,30 +306,116 @@ fn container_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult
         // The item register among the targets: no single state serves both outcomes.
         return generic::callg(rec, insn);
     }
+    // A dict iterator's step: an entry, exhaustion, or (`None`) a raise the interpreter makes.
+    let dict_step = dict_view(runtime(rec), iterator).map(|view| {
+        let ahead = Gc::<DictIter>::downcast(iterator).and_then(dict::entry_ahead);
+        (view, ahead)
+    });
+    if matches!(dict_step, Some((_, None))) {
+        return generic::callg(rec, insn);
+    }
     let Some(it) = heap_ref(rec, insn.b)? else {
         return generic::callg(rec, insn);
     };
     let ty = runtime(rec).type_of(iterator);
     guard_type_is(rec, it, ty)?;
+    if let Some((view, Some(ended))) = dict_step {
+        if ended {
+            return dict_end(rec, it);
+        }
+        return dict_next(rec, insn, it, view, fused.map(|(first, _)| first));
+    }
     let item = helpers::call(rec, helpers::CONTAINER_NEXT, &[it])?;
     let missing = ir_ok(rec.ir().kval(Value::MISSING.to_bits()))?;
     rec.guard(IrOp::NE, item, missing)?;
     rec.set(insn.a, item);
-    if let Some((first, _)) = fused {
-        // Fused or not, the targets end up holding the row's items: written here, or by the
-        // `UNPACK` at the jump target, which then runs and writes the same items.
-        let row = rec.emit(IrOp::UNBOX, IrType::TUPLE.guarded(), item.0, 0)?;
-        let len = rec.emit(IrOp::FLOAD, IrType::I64, row.0, Field::TupleLen as u16)?;
-        let two = ki64(rec, 2)?;
-        rec.guard(IrOp::EQ, len, two)?;
-        let items = rec.emit(IrOp::FREF, IrType::PTR, row.0, Field::TupleItem0 as u16)?;
-        for (index, target) in (0_i64..2).zip(first..) {
-            let offset = ki64(rec, index)?;
-            let at = aref(rec, items, offset)?;
-            let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
-            rec.set(target, value);
+    Ok(())
+}
+
+/// What a forward dict iterator yields.
+#[derive(Clone, Copy)]
+enum DictView {
+    /// Keys.
+    Keys,
+    /// Values.
+    Values,
+    /// `(key, value)` rows.
+    Items,
+}
+
+/// The [`DictView`] of an exact forward dict key, value or item iterator.
+fn dict_view(rt: &Rt, iterator: Value) -> Option<DictView> {
+    [
+        (BuiltinType::DictKeyIterator, DictView::Keys),
+        (BuiltinType::DictValueIterator, DictView::Values),
+        (BuiltinType::DictItemIterator, DictView::Items),
+    ]
+    .into_iter()
+    .find(|&(ty, _)| rt.is_exact(iterator, ty))
+    .map(|(_, view)| view)
+}
+
+/// The step of the exact dict iterator `it` (type guarded) that finds it exhausted: the
+/// `dict_iter_next` helper in its end-only mode (it releases the dict, as the interpreter's
+/// step does, and moves nothing when an entry is ahead) guarded to 0; control goes on after
+/// the instruction.
+fn dict_end(rec: &mut Recorder, it: IrRef) -> RecResult<()> {
+    let end_only = ki64(rec, 1)?;
+    let slot = helpers::call(rec, helpers::DICT_ITER_NEXT, &[it, end_only])?;
+    let end = kptr(rec, 0)?;
+    rec.guard(IrOp::EQ, slot, end)?;
+    rec.pending = Pending::IterEnd;
+    Ok(())
+}
+
+/// Word `index` (0 the key, 1 the value) of the dict entry whose key word is at `slot`.
+fn entry_word(rec: &mut Recorder, slot: IrRef, index: i64) -> RecResult<IrRef> {
+    let offset = ki64(rec, index)?;
+    let at = aref(rec, slot, offset)?;
+    rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)
+}
+
+/// One step of the exact dict iterator `it` (type guarded, view `view`) without a fresh row:
+/// for items the `NEWTUPLE` row first (the allocation precedes the step's store, jit-ir.md
+/// §6.2; sunk unless it escapes), then the `dict_iter_next` helper, its address guarded to an
+/// entry (exhaustion, sticky, and a step that raises, which moved nothing, exit to the
+/// re-executed instruction), the entry's words loaded right after it (nothing runs in
+/// between), the item to A: the key, the value or the row, whose items also go to the
+/// targets of an `UNPACK` the interpreter may fuse (`fused`, its first target).
+fn dict_next(
+    rec: &mut Recorder,
+    insn: &Insn,
+    it: IrRef,
+    view: DictView,
+    fused: Option<usize>,
+) -> RecResult<()> {
+    let row = match view {
+        DictView::Items => Some(rec.emit(IrOp::NEWTUPLE, IrType::TUPLE.guarded(), 2, 0)?),
+        DictView::Keys | DictView::Values => None,
+    };
+    let any = ki64(rec, 0)?;
+    let slot = helpers::call(rec, helpers::DICT_ITER_NEXT, &[it, any])?;
+    let raises = kptr(rec, helpers::DICT_ITER_RAISES)?;
+    rec.guard(IrOp::UGT, slot, raises)?;
+    let item = match row {
+        None => entry_word(rec, slot, i64::from(matches!(view, DictView::Values)))?,
+        Some(row) => {
+            let key = entry_word(rec, slot, 0)?;
+            let value = entry_word(rec, slot, 1)?;
+            let first = rec.emit(IrOp::FREF, IrType::PTR, row.0, Field::TupleItem0 as u16)?;
+            for (index, word) in [(0, key), (1, value)] {
+                let offset = ki64(rec, index)?;
+                let at = aref(rec, first, offset)?;
+                rec.emit(IrOp::ASTORE, IrType::NIL, at.0, word.0)?;
+            }
+            if let Some(targets) = fused {
+                rec.set(targets, key);
+                rec.set(targets + 1, value);
+            }
+            row
         }
-    }
+    };
+    rec.set(insn.a, item);
     Ok(())
 }
 

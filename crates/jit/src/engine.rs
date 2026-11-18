@@ -1012,9 +1012,9 @@ impl Engine {
             return anchor.trace == BASELINE_ANCHOR;
         }
         // SAFETY: the entry trip passes the running frame of `code`.
-        let Some(slot) = (unsafe { tier.compile_entry(code, base) }) else {
+        let Some(slot) = (unsafe { tier.compile_entry(self, code, base) }) else {
             // SAFETY: the counter lives in the code's K block, which lives as long as it.
-            unsafe { *code.entry_counter() = u16::MAX };
+            unsafe { *code.entry_counter() = tier.refused_entries() };
             return false;
         };
         let Ok(saved) = patch_anchor(code, 0, AnchorKind::Entry) else {
@@ -1031,6 +1031,7 @@ impl Engine {
         );
         self.forget_anchor(pc);
         code.set_jit_entry(slot);
+        self.baseline_reentry(tier, code);
         true
     }
 
@@ -1042,9 +1043,17 @@ impl Engine {
         if self.flush_pending.get() || self.state.borrow().anchors.contains_key(&pc) {
             return;
         }
-        let Some(slot) = tier.osr_slot(code, offset) else {
+        let Some(slot) = tier.osr_slot(self, code, offset) else {
             return;
         };
+        self.baseline_anchor(code, offset, slot);
+        self.baseline_reentry(tier, code);
+    }
+
+    /// Anchors the tier's entry slot `slot` at word `offset` of `code` (a loop header or a
+    /// re-entry point), unless the word cannot carry an anchor.
+    fn baseline_anchor(&self, code: Gc<Code>, offset: u32, slot: *const EntrySlot) {
+        let pc = code.at(offset).addr();
         // A stitch byte, not `JLOOP`: baseline code enters traces at headers whose byte is
         // `JLOOP` (design §9.3), never its own anchor; the dispatch treats both alike.
         let Ok(saved) = patch_anchor(code, offset, AnchorKind::Stitch) else {
@@ -1069,6 +1078,28 @@ impl Engine {
             (code, table)
         });
         table[code.jit_slot_index(code.at(offset))].set(slot);
+    }
+
+    /// Anchors the re-entry points of `code`'s baseline code (the return addresses of its
+    /// calls, `Tier::reentry_points`) that carry no anchor yet: an interpreted callee's
+    /// return continues in the caller's machine code, as a loop trip does at a header.
+    pub(crate) fn baseline_reentry(&self, tier: &crate::baseline::Tier, code: Gc<Code>) {
+        if self.flush_pending.get() {
+            return;
+        }
+        for offset in tier.reentry_points(code) {
+            if self
+                .state
+                .borrow()
+                .anchors
+                .contains_key(&code.at(offset).addr())
+            {
+                continue;
+            }
+            if let Some(slot) = tier.osr_slot(self, code, offset) {
+                self.baseline_anchor(code, offset, slot);
+            }
+        }
     }
 
     /// Unpatches the baseline tier's anchors and flushes its code.
@@ -2662,6 +2693,10 @@ impl Engine {
                 && target.kind == AnchorKind::Loop
                 && target.id != trace.id
             {
+                // The jump skips the loop trace's own entry checks: this root's entry checks
+                // the loop's value-stack room and frames from now on (same frame, same BASE),
+                // as `jit::compile` widens a root for the links it knows when it installs.
+                trace.widen_extent(target.room(), target.max_frames.get());
                 linked = self
                     .link_fast_tail(&trace, exitno, target.entry)
                     .unwrap_or(false);

@@ -44,6 +44,14 @@ impl FieldKind {
     }
 }
 
+impl Field {
+    /// These scalar updates accompany a list or dict entry write whose own barrier already
+    /// ran on trace. Restoring them on exit must not upgrade its card to a full-owner scan.
+    pub(crate) const fn is_item_metadata(self) -> bool {
+        matches!(self, Self::ListLen | Self::DictMutations)
+    }
+}
+
 /// Generates [`Field`] from the field table.
 macro_rules! fields {
     ($( $(#[$attr:meta])* $num:literal $name:ident $text:literal $offset:literal $kind:ident $ro:literal ),* $(,)?) => {

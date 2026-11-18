@@ -9,7 +9,7 @@ use objects::tuple::{self, Tuple};
 
 use super::RecResult;
 use crate::helpers;
-use crate::ir::{CallId, Effects, IrBuf, IrIns, IrOp, IrRef, IrType, Operand};
+use crate::ir::{CallId, Effects, Field, IrBuf, IrIns, IrOp, IrRef, IrType, Operand};
 
 /// The plan tuple is a recorder-rooted constant. Reject unsupported words now, rather
 /// than compiling a loop that exits on every float, conversion, or integer-as-float.
@@ -37,6 +37,11 @@ fn supported(ir: &IrBuf, chain: IrRef) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// Whether `ins` is `len()` of a str (`FLOAD str.length` of its operand).
+fn is_length(ins: IrIns) -> bool {
+    ins.op() == IrOp::FLOAD && ins.op2 == Field::StrLength as u16
 }
 
 fn uses(ins: IrIns, r: IrRef) -> bool {
@@ -86,7 +91,7 @@ fn candidate(ir: &IrBuf, text: IrRef) -> Option<Candidate> {
             }
         }
         if uses(ins, text) {
-            if ins.op() != IrOp::CALLN || ins.op2 != helpers::STR_LEN.0 {
+            if !is_length(ins) {
                 return None;
             }
             lengths.push(r);
@@ -197,8 +202,7 @@ pub(super) fn specialize(ir: &mut IrBuf) -> RecResult<bool> {
     let mut changed = false;
     for r in ir.inst_refs() {
         let ins = ir.ins(r);
-        if ins.op() == IrOp::CALLN
-            && ins.op2 == helpers::STR_LEN.0
+        if is_length(ins)
             && let Some(plan) = candidate(ir, ins.ref1())
         {
             plan.lower(ir)?;

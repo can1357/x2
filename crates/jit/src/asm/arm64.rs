@@ -460,7 +460,7 @@ impl Backend for Arm64<'_> {
             IrOp::FREF | IrOp::IREF | IrOp::AREF => address(cx, r, ins),
             IrOp::SLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => load(cx, r, ins),
             IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => store(cx, ins),
-            IrOp::OBAR => barrier(cx, ins),
+            IrOp::OBAR | IrOp::ABAR => barrier(cx, ins),
             IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => {
                 cx.asm_call(r, |cx| publish(cx, r))
             }
@@ -1774,17 +1774,11 @@ fn store(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     box_into(cx, TMP, value)
 }
 
-/// `OBAR owner`: calls the barrier helper when the owner's `WATCH` bit is set. The call is
-/// the cold path: it saves and restores the call-clobbered registers in use around itself
+/// A watched owner needs a barrier, unless the boxed RHS of an indexed store is immediate.
+/// The cold call saves and restores the call-clobbered registers in use around itself
 /// instead of evicting them, so the hot path is a byte load and a `tbz`.
 fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
-    let info = *cx
-        .input
-        .calls
-        .get(BARRIER_CALL)
-        .filter(|info| info.name == "barrier")
-        .ok_or(AsmError::BadIr("no barrier helper in the call table"))?;
-    let owner = cx.alloc1(ins.ref1(), GPRS)?;
+    let call = cx.barrier_call(ins)?;
     let live: Vec<Reg> = SCRATCH.minus(cx.free_set()).iter().collect();
     let bytes = (8 * live.len()).next_multiple_of(16) as u32;
     let end = cx.be.e.addr();
@@ -1799,13 +1793,8 @@ fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
         ))?;
     }
     save_restore(cx, &live, false)?;
-    Arm64::call(cx, info.addr)?;
-    cx.be
-        .emit(enc::mov(Width::X, gpr(target::ARG_GPRS[0]), TH))?;
-    let owner_arg = target::ARG_GPRS[1];
-    if owner != owner_arg {
-        cx.be.emit(enc::mov(Width::X, gpr(owner_arg), gpr(owner)))?;
-    }
+    Arm64::call(cx, call.addr)?;
+    cx.barrier_arguments(&call, TMP.code() as Reg);
     save_restore(cx, &live, true)?;
     if bytes != 0 {
         cx.be.emit(enc::add_imm(
@@ -1817,12 +1806,18 @@ fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
             false,
         ))?;
     }
+    if let Some(value) = call.value {
+        cx.be.e.b_cond(Cond::Lo, end).map_err(asm_error)?;
+        cx.be
+            .emit(enc::cmp(Width::X, gpr(value), TMP, Shift::Lsl, 0))?;
+        cx.be.imm(TMP, abi::Value::HEAP_MIN)?;
+    }
     cx.be.e.tbz(false, TMP, 0, end).map_err(asm_error)?;
     let offset = i64::from(Field::HdrGc.offset());
     cx.be.emit(enc::ldst(
         IntMem::Ldrb,
         TMP,
-        Addr::Scaled(gpr(owner), offset),
+        Addr::Scaled(gpr(call.owner), offset),
     ))
 }
 
@@ -2689,6 +2684,7 @@ fn fast_block(
             snapshot
                 .stores
                 .iter()
+                .filter(|store| store.needs_barrier())
                 .map(|store| store_object(store.object)),
         );
     for object in watched {
@@ -2819,7 +2815,13 @@ fn head_barriers(cx: &mut Cx<'_, '_>, parent: &crate::trace::ExitSnapshot) -> Re
         .generators
         .iter()
         .map(|generator| generator.object)
-        .chain(parent.stores.iter().map(|store| store_object(store.object)))
+        .chain(
+            parent
+                .stores
+                .iter()
+                .filter(|store| store.needs_barrier())
+                .map(|store| store_object(store.object)),
+        )
         .collect();
     if objects.is_empty() {
         return Ok(());

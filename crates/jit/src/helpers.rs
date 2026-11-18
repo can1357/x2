@@ -120,8 +120,10 @@ pub const CALL_PYTHON_ARGS: CallId = CallId(28);
 pub const STR_ITEM: CallId = CallId(29);
 /// `ord(text)` of an exact one-character str: the int, or `MISSING`.
 pub const ORD: CallId = CallId(30);
-/// `len(text)` of an exact str (an `i64`).
-pub const STR_LEN: CallId = CallId(31);
+/// `key in s` for a set or frozenset `s` whose exact type the recorder guarded and an
+/// immediate number or exact str key ([`set::contains_known`]): `True`, `False`, or `MISSING`
+/// when a candidate with an equal hash needs Python. Reads only.
+pub const SET_CONTAINS: CallId = CallId(31);
 /// `separator.join(items)` of an exact str and an exact tuple or list of at most
 /// [`JOIN_MAX`] exact strs: the str, `MISSING` (another shape: the interpreter decides) or
 /// `ERR`.
@@ -201,8 +203,9 @@ pub const GLOBAL_LOOKUP: CallId = CallId(49);
 /// `set.remove(key)` or `set.discard(key)` on an exact set.
 ///
 /// `missing_ok` (an `I64`) is 0 for `remove`, 1 for `discard`; the probe for `key` must run
-/// no Python (`set::lookup_fast`): `None`, or `UNBOUND` when the probe needs Python or
-/// `remove`'s key is absent (the interpreter raises); nothing changed then.
+/// no Python (`set::remove_fast`): `None`, or `UNBOUND` when the probe needs Python or
+/// `remove`'s key is absent (the interpreter raises); nothing changed then. Never allocates
+/// or raises.
 pub const SET_REMOVE: CallId = CallId(50);
 /// `seq[start:stop][::-1]` built at once (a fused slice copy and its reversal).
 ///
@@ -364,6 +367,20 @@ pub const GEN_WITHDRAW: CallId = CallId(82);
 /// the builtins do, the first of equal items winning), and an int sum within the immediate
 /// range. The result, or `MISSING` for anything else (nothing happened).
 pub const SEQ_FOLD: CallId = CallId(83);
+/// `ABAR` slow path for lists: `(th, owner, physical_index)`.
+pub const LIST_BARRIER: CallId = CallId(84);
+/// `ABAR` slow path for dicts: `(th, owner, physical_index)`.
+pub const DICT_BARRIER: CallId = CallId(85);
+/// One step of a builtin dict iterator (its exact type guarded) whose entry the trace loads:
+/// the address of the entry's key word, its value word next ([`dict::next_entry_slot`]); 0
+/// once exhausted, [`DICT_ITER_RAISES`] when the step raises (nothing moved). With `end_only`
+/// (an `I64`) nonzero the step is taken only when it finds the iterator exhausted (0), else
+/// nothing moves ([`DICT_ITER_RAISES`]): every outcome the trace's guard rejects leaves the
+/// iterator as it was. Never allocates or raises; the address is read before anything can
+/// allocate.
+pub const DICT_ITER_NEXT: CallId = CallId(86);
+/// [`DICT_ITER_NEXT`]'s result when the interpreter's step raises, or when it was not taken.
+pub const DICT_ITER_RAISES: usize = 1;
 
 /// [`SEQ_FOLD`]'s operations.
 pub const SEQ_MIN: i64 = 0;
@@ -424,7 +441,7 @@ unsafe extern "C" {
 }
 
 /// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 84]> = LazyLock::new(|| {
+static TABLE: LazyLock<[CallInfo; 87]> = LazyLock::new(|| {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -655,11 +672,11 @@ static TABLE: LazyLock<[CallInfo; 84]> = LazyLock::new(|| {
             Effects::PURE,
         ),
         entry(
-            "str_len",
-            str_len as *const () as usize,
-            &[VL],
-            IrType::I64,
-            Effects::PURE,
+            "set_contains",
+            set_contains as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            Effects::LOAD,
         ),
         entry(
             "str_join",
@@ -792,7 +809,7 @@ static TABLE: LazyLock<[CallInfo; 84]> = LazyLock::new(|| {
             set_remove as *const () as usize,
             &[TH, VL, VL, ArgKind::I64],
             IrType::VAL,
-            ALLOC_RAISE_STORE,
+            Effects::STORE,
         ),
         entry(
             "slice_rev",
@@ -1025,6 +1042,27 @@ static TABLE: LazyLock<[CallInfo; 84]> = LazyLock::new(|| {
             IrType::VAL,
             Effects::LOAD,
         ),
+        entry(
+            "list_barrier",
+            list_barrier as *const () as usize,
+            &[TH, ArgKind::Ptr, ArgKind::I64],
+            IrType::NIL,
+            Effects::STORE,
+        ),
+        entry(
+            "dict_barrier",
+            dict_barrier as *const () as usize,
+            &[TH, ArgKind::Ptr, ArgKind::I64],
+            IrType::NIL,
+            Effects::STORE,
+        ),
+        entry(
+            "dict_iter_next",
+            dict_iter_next as *const () as usize,
+            &[VL, ArgKind::I64],
+            IrType::PTR,
+            Effects::STORE,
+        ),
     ]
 });
 
@@ -1094,6 +1132,21 @@ unsafe extern "C" fn barrier(th: *mut Thread, owner: *mut GcHeader) {
     let rt = unsafe { runtime(th) };
     // SAFETY: caller contract: a live object's start is not null.
     rt.barrier_object(unsafe { NonNull::new_unchecked(owner) });
+}
+
+/// # Safety
+/// `th` is the running thread; the trace just stored into `index` of this exact list.
+unsafe extern "C" fn list_barrier(th: *mut Thread, owner: Gc<List>, index: usize) {
+    // Use capacity: the optimiser may have deferred publishing the appended length.
+    // SAFETY: caller contract.
+    unsafe { runtime(th) }.barrier_range(owner, list::capacity(owner), index..index + 1);
+}
+
+/// # Safety
+/// `th` is the running thread; the trace just overwrote this exact dict's `index`th entry.
+unsafe extern "C" fn dict_barrier(th: *mut Thread, owner: Gc<Dict>, index: usize) {
+    // SAFETY: caller contract.
+    unsafe { runtime(th) }.barrier_range(owner, dict::entries_end(owner), index..index + 1);
 }
 
 /// [`FLT_FLOORDIV`].
@@ -2009,7 +2062,7 @@ fn unit_range(start: Value, stop: Value, len: usize) -> (usize, usize) {
 /// [`SET_REMOVE`].
 ///
 /// # Safety
-/// `th` is the running thread with the trace's state published; the values are live.
+/// `th` is the running thread; the values are live.
 unsafe extern "C" fn set_remove(
     th: *mut Thread,
     target: Value,
@@ -2022,13 +2075,57 @@ unsafe extern "C" fn set_remove(
     let Some(items) = items else {
         return Value::UNBOUND.to_bits();
     };
-    match set::lookup_fast(rt, target, key) {
-        Some(true) => match set::discard(rt, items, key) {
-            Ok(_) => Value::NONE.to_bits(),
-            Err(_) => Value::ERR.to_bits(),
-        },
+    // One probe locates and removes; an absent key for `remove` changes nothing either.
+    match set::remove_fast(rt, items, key) {
+        Some(true) => Value::NONE.to_bits(),
         Some(false) if missing_ok != 0 => Value::NONE.to_bits(),
         _ => Value::UNBOUND.to_bits(),
+    }
+}
+
+/// [`DICT_ITER_NEXT`].
+extern "C" fn dict_iter_next(iterator: Value, end_only: i64) -> usize {
+    let Some(it) = Gc::<dict::DictIter>::downcast(iterator) else {
+        return DICT_ITER_RAISES;
+    };
+    if end_only != 0 && dict::entry_ahead(it) != Some(true) {
+        // An entry (or a raise) ahead: nothing moved, the guard on 0 exits.
+        return DICT_ITER_RAISES;
+    }
+    dict::next_entry_slot(it).map_or(DICT_ITER_RAISES, <*const Value>::addr)
+}
+
+/// [`SET_CONTAINS`].
+///
+/// # Safety
+/// `th` is the running thread; `container` is a live exact set or frozenset.
+unsafe extern "C" fn set_contains(th: *mut Thread, container: Value, key: Value) -> u64 {
+    if key.is_int_or_bool() {
+        // The common int probe needs no runtime and no stack frame.
+        return membership_bits(set::contains_known_int(container, key));
+    }
+    // SAFETY: caller contract.
+    unsafe { set_contains_other(th, container, key) }
+}
+
+/// [`set_contains`] for a key that is not an immediate int (a float or exact str hashes
+/// through the runtime), kept out of line.
+///
+/// # Safety
+/// As [`set_contains`].
+#[inline(never)]
+unsafe fn set_contains_other(th: *mut Thread, container: Value, key: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    membership_bits(set::contains_known(rt, container, key))
+}
+
+/// A membership outcome as `True`, `False` or `MISSING` (Python must decide).
+const fn membership_bits(found: Option<bool>) -> u64 {
+    match found {
+        Some(true) => Value::TRUE.to_bits(),
+        Some(false) => Value::FALSE.to_bits(),
+        None => Value::MISSING.to_bits(),
     }
 }
 
@@ -2351,12 +2448,10 @@ unsafe extern "C" fn call_value(
 unsafe extern "C" fn set_add(th: *mut Thread, target: Value, item: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    // A probe that needs no Python finds the slot `add` uses with the same comparisons.
-    let leaf =
-        rt.is_exact(target, BuiltinType::Set) && set::lookup_fast(rt, target, item).is_some();
-    match Gc::<set::Set>::downcast(target) {
-        Some(target) if leaf => unit_to_abi(set::add(rt, target, item)),
-        _ => Value::MISSING.to_bits(),
+    let target = Gc::<set::Set>::downcast(target).filter(|_| rt.is_exact(target, BuiltinType::Set));
+    match target.and_then(|target| set::add_fast(rt, target, item)) {
+        Some(added) => unit_to_abi(added),
+        None => Value::MISSING.to_bits(),
     }
 }
 
@@ -2388,11 +2483,7 @@ unsafe extern "C" fn contains(th: *mut Thread, item: Value, container: Value) ->
     // with one hash and one slot read; the full probe only on a collision or deleted slot.
     let found =
         set::probe_first(rt, container, item).or_else(|| contains_leaf(rt, item, container));
-    match found {
-        Some(true) => Value::TRUE.to_bits(),
-        Some(false) => Value::FALSE.to_bits(),
-        None => Value::MISSING.to_bits(),
-    }
+    membership_bits(found)
 }
 
 /// `item in container` when no Python can run to decide it, else `None`.
@@ -2645,11 +2736,6 @@ extern "C" fn ord(text: Value) -> u64 {
         .to_bits()
 }
 
-/// [`STR_LEN`]: the length of an exact str (the trace guards the kind), 0 for anything else.
-extern "C" fn str_len(text: Value) -> i64 {
-    Gc::<Str>::exact(text).map_or(0, |text| i64::try_from(string::len(text)).unwrap_or(0))
-}
-
 /// [`STR_SPLIT_COUNT`]. `LOAD` rather than pure: a call may switch tracemalloc on.
 extern "C" fn str_split_count(text: Value, upper: i64) -> i64 {
     let Some(text) = Gc::<Str>::exact(text) else {
@@ -2811,7 +2897,7 @@ mod tests {
             (CALL_PYTHON_ARGS, "call_python_args"),
             (STR_ITEM, "str_item"),
             (ORD, "ord"),
-            (STR_LEN, "str_len"),
+            (SET_CONTAINS, "set_contains"),
             (STR_JOIN, "str_join"),
             (STR_MOD, "str_mod"),
             (GEN_NEXT, "gen_next"),
@@ -2864,6 +2950,9 @@ mod tests {
             (ALLOCS_OBSERVED, "allocs_observed"),
             (GEN_WITHDRAW, "gen_withdraw"),
             (SEQ_FOLD, "seq_fold"),
+            (LIST_BARRIER, "list_barrier"),
+            (DICT_BARRIER, "dict_barrier"),
+            (DICT_ITER_NEXT, "dict_iter_next"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");
         for (id, name) in names {

@@ -76,6 +76,11 @@ pub trait Env {
     fn step(&mut self, pc: u32);
     /// The write barrier on `owner`.
     fn barrier(&mut self, owner: u64);
+    /// Remembers the physical entry `index` of a list or dict. Environments not modelling
+    /// partial tracing may conservatively remember the whole object.
+    fn item_barrier(&mut self, owner: u64, _index: u64) {
+        self.barrier(owner);
+    }
 }
 
 /// Where the trace runs.
@@ -551,7 +556,12 @@ impl Machine<'_> {
             ),
         };
         self.store_value(addr, entry.value(), field)?;
-        self.env.barrier(object);
+        let metadata = matches!(entry.store_target(), crate::ir::StoreTarget::Field(id)
+            if Field::from_u16(id).is_some_and(Field::is_item_metadata));
+        let boxed = field.is_none() || field == Some(FieldKind::Val);
+        if !metadata && (!boxed || abi::Value::from_bits(self.boxed(entry.value())?).is_heap()) {
+            self.env.barrier(object);
+        }
         Ok(())
     }
 
@@ -705,6 +715,24 @@ impl Machine<'_> {
             IrOp::OBAR => {
                 let owner = self.val(ins.ref1())?;
                 self.env.barrier(owner);
+                0
+            }
+            IrOp::ABAR => {
+                let slot = ins.ref2();
+                let (index, heap) = if self.buf.op(slot) == IrOp::CARG {
+                    let pair = self.buf.ins(slot);
+                    (
+                        pair.ref1(),
+                        abi::Value::from_bits(self.val(pair.ref2())?).is_heap(),
+                    )
+                } else {
+                    (slot, true)
+                };
+                if heap {
+                    let owner = self.val(ins.ref1())?;
+                    let index = self.val(index)?;
+                    self.env.item_barrier(owner, index);
+                }
                 0
             }
             IrOp::NEWTUPLE | IrOp::NEWLIST | IrOp::NEWOBJ | IrOp::NEWSTR => {

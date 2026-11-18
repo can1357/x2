@@ -321,7 +321,7 @@ fn escaped(buf: &IrBuf, alloc: IrRef, until: IrRef) -> bool {
             || (info.op2 == crate::ir::Operand::Ref && ins.op2 == alloc.0);
         let harmless = matches!(
             op,
-            IrOp::FREF | IrOp::IREF | IrOp::FLOAD | IrOp::OBAR | IrOp::EQ | IrOp::NE
+            IrOp::FREF | IrOp::IREF | IrOp::FLOAD | IrOp::OBAR | IrOp::ABAR | IrOp::EQ | IrOp::NE
         );
         if uses && !harmless {
             return true;
@@ -671,9 +671,13 @@ const fn immediate_type(t: IrType) -> bool {
     (t.0 >= IrType::NONE.0 && t.0 <= IrType::FLT.0) || (t.is_raw() && t.0 != IrType::PTR.0)
 }
 
-/// True when the store value `r` is never a heap reference: an immediate type, or a `KVAL`
-/// constant whose `Value` is not a heap pointer.
-fn immediate_value(buf: &IrBuf, r: IrRef) -> bool {
+/// True when the store value `r` is never a heap reference, even after boxing.
+pub(crate) fn immediate_value(buf: &IrBuf, r: IrRef) -> bool {
+    let r = if buf.op(r) == IrOp::BOX && !buf.ty(r).is_phi() {
+        buf.ins(r).ref1()
+    } else {
+        r
+    };
     immediate_type(buf.ty(r))
         || (buf.op(r) == IrOp::KVAL && !abi::Value::from_bits(buf.payload(r)).is_heap())
 }

@@ -362,7 +362,7 @@ impl Backend for X64<'_> {
             IrOp::FREF | IrOp::IREF | IrOp::AREF => address(cx, r, ins),
             IrOp::SLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => load(cx, r, ins),
             IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => store(cx, ins),
-            IrOp::OBAR => barrier(cx, ins),
+            IrOp::OBAR | IrOp::ABAR => barrier(cx, ins),
             IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => cx.asm_call(r, |cx| {
                 publish(cx, r);
                 Ok(())
@@ -1882,21 +1882,20 @@ fn store(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     store_raw(cx, mem, value, width)
 }
 
-/// `OBAR owner`: calls the barrier helper when the owner's `WATCH` bit is set.
+/// A watched owner needs a barrier, unless the boxed RHS of an indexed store is immediate.
 fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
-    let info = *cx
-        .input
-        .calls
-        .get(BARRIER_CALL)
-        .filter(|info| info.name == "barrier")
-        .ok_or(AsmError::BadIr("no barrier helper in the call table"))?;
     cx.evict_set(X64::SCRATCH)?;
+    let call = cx.barrier_call(ins)?;
     let end = cx.be.e.addr();
-    X64::call(cx, info.addr)?;
-    cx.call_arguments(&[ins.ref1()], info.args)?;
-    let owner = cx.alloc1(ins.ref1(), GPRS)?;
+    X64::call(cx, call.addr)?;
+    cx.barrier_arguments(&call, TMP.code());
+    if let Some(value) = call.value {
+        cx.be.e.jcc(Cond::B, end).map_err(asm_error)?;
+        cx.be.e.alu_rr(Alu::Cmp, Width::W64, gpr(value), TMP);
+        cx.be.tmp_imm(abi::Value::HEAP_MIN);
+    }
     cx.be.e.jcc(Cond::E, end).map_err(asm_error)?;
-    let gc = Mem::base(gpr(owner), Field::HdrGc.offset() as i32);
+    let gc = Mem::base(gpr(call.owner), Field::HdrGc.offset() as i32);
     cx.be.e.test_mi8(gc, 1);
     Ok(())
 }
@@ -2235,10 +2234,14 @@ fn store_barriers(
         .filter(|info| info.name == "barrier")
         .ok_or(AsmError::BadIr("no barrier helper in the call table"))?
         .addr;
-    let reserve = i32::try_from(8 * stores.len().next_multiple_of(2))
+    let count = stores.iter().filter(|store| store.needs_barrier()).count();
+    if count == 0 {
+        return Ok(());
+    }
+    let reserve = i32::try_from(8 * count.next_multiple_of(2))
         .map_err(|_| AsmError::BadIr("too many delayed stores"))?;
     cx.be.e.alu_ri(Alu::Add, Width::W64, SP, reserve);
-    for index in (0..stores.len()).rev() {
+    for index in (0..count).rev() {
         let saved = Mem::base(SP, 8 * index as i32);
         let next = cx.be.e.addr();
         X64::call(cx, barrier)?;
@@ -2251,7 +2254,11 @@ fn store_barriers(
             .test_mi8(Mem::base(Gpr::RBP, Field::HdrGc.offset() as i32), 1);
         cx.be.e.mov_rm(Width::W64, Gpr::RBP, saved);
     }
-    for (index, store) in stores.iter().enumerate().rev() {
+    for (index, store) in stores
+        .iter()
+        .filter(|store| store.needs_barrier())
+        .enumerate()
+    {
         cx.be
             .e
             .mov_mr(Width::W64, Mem::base(SP, 8 * index as i32), TMP);
@@ -2524,7 +2531,7 @@ pub fn fast_exits(
             e.test_mi8(Mem::base(TMP, Field::HdrGc.offset() as i32), 1);
             object_to_reg(&mut e, TMP, &generator.object)?;
         }
-        for store in &snapshot.stores {
+        for store in snapshot.stores.iter().filter(|store| store.needs_barrier()) {
             e.jcc32(Cond::Ne, slow).map_err(asm_error)?;
             e.test_mi8(Mem::base(TMP, Field::HdrGc.offset() as i32), 1);
             object_to_reg(&mut e, TMP, &store_object(store))?;

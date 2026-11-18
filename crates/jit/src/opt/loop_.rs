@@ -540,8 +540,17 @@ fn emit_phis(
             let ir = buf.ins(IrRef(r));
             flag(buf, IrRef(ir.op2), 0, mark);
             flag(buf, IrRef(ir.op1), 0, mark);
-            if ir.op().is_call() && ir.op1 < invar.0 && ir.op1 >= REF_BIAS {
-                let mut arg = buf.ins(IrRef(ir.op1));
+            // A CARG reused from the pre-roll has no body instruction to mark its
+            // operands: helper arguments are in op1, an indexed barrier's pair in op2.
+            let chain = if ir.op().is_call() {
+                ir.op1
+            } else if ir.op() == IrOp::ABAR {
+                ir.op2
+            } else {
+                continue;
+            };
+            if chain < invar.0 && chain >= REF_BIAS {
+                let mut arg = buf.ins(IrRef(chain));
                 while arg.op() == IrOp::CARG {
                     flag(buf, IrRef(arg.op2), 0, mark);
                     if arg.op1 < REF_BIAS {

@@ -178,7 +178,7 @@ pub fn sink(buf: &mut IrBuf) -> usize {
         let ins = buf.ins(r);
         let marked_here = is_marked(&marked, r);
         match ins.op() {
-            IrOp::NOP | IrOp::OBAR => {}
+            IrOp::NOP | IrOp::OBAR | IrOp::ABAR => {}
             IrOp::NEWITER => nested.push((r, ins.ref1())),
             op if is_alloc(op) => {}
             IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => {
@@ -252,7 +252,7 @@ pub fn sink(buf: &mut IrBuf) -> usize {
                 IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE => {
                     store_target(buf, ins).is_some_and(|(owner, _)| sunk_alloc(buf, owner))
                 }
-                IrOp::OBAR => sunk_alloc(buf, ins.ref1()),
+                IrOp::OBAR | IrOp::ABAR => sunk_alloc(buf, ins.ref1()),
                 // A PHI of a sunk pair gets no register either (LuaJIT `sink_sweep_ins`):
                 // the assembler would otherwise assign registers to the sunk operands.
                 IrOp::PHI => sunk_alloc(buf, ins.ref2()),

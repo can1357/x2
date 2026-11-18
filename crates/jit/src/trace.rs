@@ -154,8 +154,8 @@ impl ExitSnapshot {
     }
 }
 
-/// A store a trace delayed to its exits (jit-ir.md §5.10): the exit writes `value` into
-/// `target` of the live `object`, then runs the write barrier on it.
+/// A store delayed to a trace exit (jit-ir.md §5.10). Restoring a heap edge requires a
+/// barrier; restoring a list length or dict mutation counter does not.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct StoreRecord {
     /// The object stored into ([`Loc::Sunk`]: one this exit materialises).
@@ -166,6 +166,23 @@ pub struct StoreRecord {
     pub value: Loc,
     /// How to box the value for `Value` memory; `None` stores the raw word (raw fields).
     pub ty: Option<BoxType>,
+}
+
+impl StoreRecord {
+    /// Whether this delayed write may add edges, apart from list/dict entries already
+    /// covered by their on-trace indexed barrier. Unknown/raw pointer fields stay conservative.
+    pub(crate) fn needs_barrier(&self) -> bool {
+        if let crate::ir::sunk::SunkTarget::Field(field) = self.target
+            && field.is_item_metadata()
+        {
+            return false;
+        }
+        match (self.ty, self.value) {
+            (Some(BoxType::Int | BoxType::Float | BoxType::Bool), _) => false,
+            (Some(BoxType::Value), Loc::Const(bits)) => Value::from_bits(bits).is_heap(),
+            _ => true,
+        }
+    }
 }
 
 /// An inlined generator frame an exit writes back (jit-ir.md §5.8).

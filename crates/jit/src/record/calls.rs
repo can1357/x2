@@ -85,7 +85,7 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     // The consumer of a generator expression the previous instruction left unmade: its body
     // inlined (`consume.rs`), or the generator made after all.
-    if let Some(kind) = ConsumerKind::of(runtime(rec), callee)
+    if let Some(kind) = ConsumerKind::of(runtime(rec), insn, callee, rec.value(insn.b))
         && rec.begin_consumer(insn, kind)?
     {
         return Ok(());
@@ -153,6 +153,14 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     };
     let callee = slot_value(rec, callee_slot)?;
     let receiver = slot_value(rec, insn.b)?;
+    // `separator.join(<genexpr>)` with the generator left unmade: its body inlined
+    // (`consume.rs`), or the generator made after all.
+    if let Some(kind) = ConsumerKind::of(runtime(rec), insn, callee, receiver)
+        && rec.begin_consumer(insn, kind)?
+    {
+        return Ok(());
+    }
+    rec.materialize_deferred()?;
     // The typed read guards the window's shape: `NO_SELF` (a constant after
     // `LOAD_METHOD_MODULE`) or a receiver of its kind.
     rec.get(insn.b)?;
@@ -1063,7 +1071,7 @@ fn dict_get(rec: &mut Recorder, insn: &Insn, callee_slot: usize) -> RecResult<()
     guard_identity(rec, callee_ref, callee)?;
     let receiver = rec.get(insn.b)?;
     if found.is_some()
-        && let Some((at, _)) =
+        && let Some((at, _, _)) =
             access::first_probe(rec, mapping, receiver, key, Some(insn.b + 1), false)?
     {
         let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
@@ -1783,15 +1791,20 @@ fn emit_leaf(
     match leaf {
         Leaf::Len => {
             let x = rec.get(first)?;
-            let int_mode = conv_mode(IrType::I64, IrType::INT);
-            if rec.ir().ty(x).base() == IrType::STR {
-                let len = helpers::call(rec, helpers::STR_LEN, &[x])?;
-                return rec.emit(IrOp::CONV, IrType::INT.guarded(), len.0, int_mode);
+            let base = rec.ir().ty(x).base();
+            if base == IrType::STR
+                && let Some(text) = super::join::known_text(rec, x)
+            {
+                // Immutable contents: the length is a constant.
+                let len = i64::try_from(string::len(text)).map_err(|_| Abort("str too long"))?;
+                return ir_ok(rec.ir().kint(len));
             }
-            let field = match rec.ir().ty(x).base() {
-                IrType::LIST => Field::ListLen,
-                IrType::TUPLE => Field::TupleLen,
-                _ => Field::DictUsed,
+            // A str's code-point count is a field; a `NEWSTR` reads it from its template.
+            let (x, field) = match base {
+                IrType::STR => (super::join::contents(rec, x), Field::StrLength),
+                IrType::LIST => (x, Field::ListLen),
+                IrType::TUPLE => (x, Field::TupleLen),
+                _ => (x, Field::DictUsed),
             };
             let len = rec.emit(IrOp::FLOAD, IrType::I64, x.0, field as u16)?;
             rec.emit(

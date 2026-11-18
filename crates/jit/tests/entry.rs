@@ -1525,3 +1525,85 @@ fn keys_version_guards() {
         }
     }
 }
+
+/// An entry trace whose tail stops at its loop's header, linked straight into that loop's
+/// trace (`link_fast_tail`), whose inlined callee needs more value-stack room than the entry
+/// trace itself. `probe` recurses until the value stack is full and calls `inner` from the
+/// deepest handlers: an entry there must check the loop trace's room too (the root's extent
+/// is widened when the tail is linked), or the loop writes the callee's frame past the stack
+/// end.
+const TAIL_LINK_ROOM: &str = "\
+def callee(a, b):
+    c = a + b
+    d = c * 2
+    e = d - a
+    f = e + b
+    g = f * 3
+    h = g - c
+    i = h + d
+    j = i - e
+    return j
+
+def inner(n):
+    t = 0
+    for i in range(n):
+        t += callee(i, n)
+    return t
+
+def probe(d, n):
+    try:
+        return probe(d + 1, n)
+    except RecursionError:
+        try:
+            return inner(n)
+        except RecursionError:
+            return -1
+
+def main(n):
+    for _ in range(40):
+        inner(n)
+    return probe(0, n)
+";
+
+#[test]
+fn tail_links_into_loop_traces_check_the_loops_room() {
+    deep(tail_link_room);
+}
+
+/// The body of [`tail_links_into_loop_traces_check_the_loops_room`].
+fn tail_link_room() {
+    // `callee(i, n)`, and `inner(n)` summing it.
+    let callee = |a: i64, b: i64| {
+        let (c, d) = (a + b, (a + b) * 2);
+        let (e, f) = (d - a, d - a + b);
+        let (g, h) = (f * 3, f * 3 - c);
+        let (i, j) = (h + d, h + d - e);
+        let _ = (g, i);
+        j
+    };
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::with_builtins(
+            VmConfig {
+                hot_func: 4,
+                gc_verify: true,
+                // A small value stack the recursion fills long before the depth limit.
+                stack_bytes: 64 << 10,
+                recursion_limit: 1 << 20,
+                ..recording_config(driver)
+            },
+            TAIL_LINK_ROOM,
+        );
+        let n = 30;
+        let expected: i64 = (0..n).map(|i| callee(i, n)).sum();
+        let result = fixture.call("main", n);
+        assert!(
+            result == expected || result == -1,
+            "main({n}) on {driver:?}: {result}, not {expected} or -1"
+        );
+        assert_eq!(
+            fixture.call("inner", n),
+            expected,
+            "inner({n}) on {driver:?}"
+        );
+    }
+}

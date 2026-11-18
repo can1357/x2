@@ -310,7 +310,10 @@ fn a_raw_i64_field_deferred_store_is_no_allocating_exit() {
     // `seqit.index` is a raw u64 field: its deferred store writes the i64 as is (no box), so a
     // snapshot carrying it is not an allocating exit (x2-w20: `invalid IR: snap 4`). A wide
     // int in a slot entry still is.
-    let text = range_loop("").replace("k K010 int KINT -1\n", "k K010 int KINT -1\nk K012 i64 KI64 7\n");
+    let text = range_loop("").replace(
+        "k K010 int KINT -1\n",
+        "k K010 int KINT -1\nk K012 i64 KI64 7\n",
+    );
     let buf = parse(&text).expect("parses");
     let wide = IrRef(REF_BIAS - 12);
     assert_eq!(buf.ty(wide), crate::ir::IrType::I64);
@@ -321,5 +324,8 @@ fn a_raw_i64_field_deferred_store_is_no_allocating_exit() {
     );
     let slot = SnapEntry::new(2, IrRef(REF_BIAS + 2), 0);
     assert!(!crate::ir::sunk::exit_allocates(&buf, &[store, slot]));
-    assert!(crate::ir::sunk::exit_allocates(&buf, &[store, SnapEntry::new(2, wide, 0)]));
+    assert!(crate::ir::sunk::exit_allocates(
+        &buf,
+        &[store, SnapEntry::new(2, wide, 0)]
+    ));
 }

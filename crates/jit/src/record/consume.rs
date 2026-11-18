@@ -15,7 +15,9 @@
 //! Python) gives the call back to `CALLG` with the generator made (`abandon_consumer`).
 
 use abi::{Kind, Op, St, Value};
-use objects::{BuiltinType, Gc};
+use objects::descr::{self, NativeEntry};
+use objects::string::Str;
+use objects::{BuiltinType, Gc, Rt, Type};
 use vm::VmThread;
 use vm::function::Function;
 use vm::generator::{GenKind, INFO_FEED_RESUMER};
@@ -37,18 +39,61 @@ pub(super) enum ConsumerKind {
     Any,
     /// `sum(…)`: the sum of int items, or of float items.
     Sum,
+    /// `tuple(…)`: a new tuple of the items.
+    Tuple,
+    /// `list(…)`: a new list of the items.
+    List,
+    /// `separator.join(…)` (a `CALL_METHOD` on an exact str): the items, exact strs, joined.
+    Join,
 }
 
+/// The most items a collecting consumer (`tuple`, `list`) records; more go to `CALLG`.
+const COLLECT_MAX: usize = 32;
+
 impl ConsumerKind {
-    /// The consumer `callee` is (a `builtins` function), if any.
-    pub(super) fn of(rt: &objects::Rt, callee: Value) -> Option<Self> {
-        let name = super::calls::builtin_name(rt, callee)?;
-        match name {
+    /// The consumer the call `insn` (`CALL` or `CALL_METHOD`, callee `callee`, `receiver` in
+    /// its B) makes, if any: `all`, `any` or `sum` of `builtins`, the exact `tuple` or `list`
+    /// class, or `str.join` on an exact str.
+    pub(super) fn of(rt: &Rt, insn: &Insn, callee: Value, receiver: Value) -> Option<Self> {
+        if insn.op == Op::CALL_METHOD {
+            let join = matches!(
+                descr::native_entry(callee),
+                Some(NativeEntry::Unbound { def, owner })
+                    if def.name == "join" && owner == rt.ty(BuiltinType::Str)
+            );
+            return (join && Gc::<Str>::exact(receiver).is_some()).then_some(Self::Join);
+        }
+        if insn.op != Op::CALL {
+            return None;
+        }
+        let class = Gc::<Type>::downcast(callee);
+        if class == Some(rt.ty(BuiltinType::Tuple)) {
+            return Some(Self::Tuple);
+        }
+        if class == Some(rt.ty(BuiltinType::List)) {
+            return Some(Self::List);
+        }
+        match super::calls::builtin_name(rt, callee)? {
             "all" => Some(Self::All),
             "any" => Some(Self::Any),
             "sum" => Some(Self::Sum),
             _ => None,
         }
+    }
+
+    /// True for a consumer that keeps every item and builds its result after the body.
+    const fn collects(self) -> bool {
+        matches!(self, Self::Tuple | Self::List | Self::Join)
+    }
+}
+
+/// The register a consumer call `insn` takes the generator from: B for `CALL`, B + 1 (after
+/// the receiver) for `CALL_METHOD`.
+const fn generator_slot(insn: &Insn) -> usize {
+    if matches!(insn.op, Op::CALL_METHOD) {
+        insn.b + 1
+    } else {
+        insn.b
     }
 }
 
@@ -104,6 +149,10 @@ pub(super) struct Consumer {
     entered: bool,
     /// The running sum.
     acc: Option<IrRef>,
+    /// A collecting consumer's items so far (`val` refs; typed `str` for `join`).
+    items: Vec<IrRef>,
+    /// `join`'s separator (a typed `str` ref).
+    separator: Option<IrRef>,
     /// The call's result, once the body returned or an item stopped it.
     result: Option<IrRef>,
 }
@@ -147,7 +196,7 @@ impl Recorder {
                 });
                 return;
             }
-            Op::CALL if self.deferred_gen.is_some() => true,
+            Op::CALL | Op::CALL_METHOD if self.deferred_gen.is_some() => true,
             Op::CALL => {
                 if let Some(mark) = &mut self.mark
                     && self.last == Some(mark.pc)
@@ -201,13 +250,12 @@ impl Recorder {
         let Some(next) = decode(self.code, insn.next).filter(|_| ready) else {
             return Ok(false);
         };
-        let consumes = next.op == Op::CALL
-            && next.c == 1
-            && next.b == insn.a
-            && next
-                .b
-                .checked_sub(2)
-                .is_some_and(|slot| ConsumerKind::of(runtime(self), self.value(slot)).is_some());
+        let consumes = next.c == 1
+            && generator_slot(&next) == insn.a
+            && next.b.checked_sub(2).is_some_and(|slot| {
+                ConsumerKind::of(runtime(self), &next, self.value(slot), self.value(next.b))
+                    .is_some()
+            });
         if !consumes {
             return Ok(false);
         }
@@ -275,7 +323,9 @@ impl Recorder {
         let pending = self
             .deferred_gen
             .as_ref()
-            .is_some_and(|deferred| deferred.consumer_pc == insn.pc && deferred.slot == insn.b);
+            .is_some_and(|deferred| {
+                deferred.consumer_pc == insn.pc && deferred.slot == generator_slot(insn)
+            });
         let Some(mark) = self.mark.clone().filter(|_| pending && insn.c == 1) else {
             return Ok(false);
         };
@@ -298,6 +348,11 @@ impl Recorder {
         let callee = self.value(callee_slot);
         let callee_ref = access::value_ref(self, callee_slot)?;
         super::calls::guard_identity(self, callee_ref, callee)?;
+        // `join`'s separator, typed `str` (its kind guarded) in the loop frame.
+        let separator = match kind {
+            ConsumerKind::Join => Some(self.get(insn.b)?),
+            _ => None,
+        };
         let deferred = self
             .deferred_gen
             .take()
@@ -339,6 +394,8 @@ impl Recorder {
             deferred,
             entered: false,
             acc: None,
+            items: Vec::new(),
+            separator,
             result: None,
         });
         Ok(true)
@@ -402,6 +459,9 @@ impl Recorder {
     pub(super) fn consumer_yield(&mut self, insn: &Insn) -> RecResult<()> {
         let kind = self.consumer.as_ref().ok_or(Abort("no consumer"))?.kind;
         let value = self.value(insn.a);
+        if kind.collects() {
+            return self.collect_item(insn, kind, value);
+        }
         let item = self.get(insn.a)?;
         match kind {
             ConsumerKind::All | ConsumerKind::Any => {
@@ -442,7 +502,31 @@ impl Recorder {
                     consumer.acc = Some(sum);
                 }
             }
+            ConsumerKind::Tuple | ConsumerKind::List | ConsumerKind::Join => {
+                return Err(Abort("collecting consumer"));
+            }
         }
+        self.set(insn.b, IrRef::NONE);
+        Ok(())
+    }
+
+    /// The `YIELD` of a collecting consumer's body: the item kept (`join`: an exact str, its
+    /// kind guarded, at most [`helpers::JOIN_MAX`] of them; else at most [`COLLECT_MAX`]
+    /// values), `None` to B.
+    fn collect_item(&mut self, insn: &Insn, kind: ConsumerKind, value: Value) -> RecResult<()> {
+        let (item, limit) = if kind == ConsumerKind::Join {
+            if Gc::<Str>::exact(value).is_none() {
+                return Err(Abort("join item is not a str"));
+            }
+            (self.get(insn.a)?, helpers::JOIN_MAX)
+        } else {
+            (access::value_ref(self, insn.a)?, COLLECT_MAX)
+        };
+        let consumer = self.consumer.as_mut().ok_or(Abort("no consumer"))?;
+        if consumer.items.len() == limit {
+            return Err(Abort("consumer collects too many items"));
+        }
+        consumer.items.push(item);
         self.set(insn.b, IrRef::NONE);
         Ok(())
     }
@@ -459,6 +543,8 @@ impl Recorder {
                 Some(acc) => acc,
                 None => self.kint(0)?,
             },
+            // Built after the body's frame is left ([`Self::finish_consumer`]).
+            ConsumerKind::Tuple | ConsumerKind::List | ConsumerKind::Join => IrRef::NONE,
         };
         if let Some(consumer) = &mut self.consumer {
             consumer.result = Some(result);
@@ -485,11 +571,56 @@ impl Recorder {
         self.cur_base = frame.caller_base;
         self.last = frame.caller_last;
         self.slots.truncate(frame.base_slot);
+        // A collecting consumer's result is built in the loop frame, still under the mark's
+        // snapshot: an exit (the allocation's, a refused join) runs the expression again.
+        let result = if consumer.kind.collects() {
+            self.collected(&consumer)?
+        } else {
+            result
+        };
         self.snap_override = None;
         self.restore_call(&consumer);
         self.set(consumer.call.a, result);
         self.mark = None;
         Ok(())
+    }
+
+    /// The result of the collecting consumer `consumer` from its items: a `NEWTUPLE` or
+    /// `NEWLIST` (sunk unless it escapes), or for `join` the `str_join_items` helper on one to
+    /// three items (`UNBOUND` guarded) or `str_join` on their tuple (`MISSING` guarded).
+    fn collected(&mut self, consumer: &Consumer) -> RecResult<IrRef> {
+        // The allocation's snapshot starts at it (nothing between them changes state).
+        self.needsnap = true;
+        let items = &consumer.items;
+        match consumer.kind {
+            ConsumerKind::Tuple => access::new_tuple(self, items),
+            ConsumerKind::List => access::new_list(self, items),
+            _ => {
+                let separator = consumer.separator.ok_or(Abort("join without its separator"))?;
+                if (1..=3).contains(&items.len()) {
+                    let none = self.kval(Value::NONE)?;
+                    let mut refs = [none; 3];
+                    for (target, &item) in refs.iter_mut().zip(items) {
+                        *target = item;
+                    }
+                    let count = self.ki64(i64::try_from(items.len()).unwrap_or(0))?;
+                    let [i0, i1, i2] = refs;
+                    let joined = helpers::call(
+                        self,
+                        helpers::STR_JOIN_ITEMS,
+                        &[separator, count, i0, i1, i2],
+                    )?;
+                    let unbound = self.kval(Value::UNBOUND)?;
+                    self.guard(IrOp::NE, joined, unbound)?;
+                    return Ok(joined);
+                }
+                let tuple = access::new_tuple(self, items)?;
+                let joined = helpers::call(self, helpers::STR_JOIN, &[separator, tuple])?;
+                let missing = self.kval(Value::MISSING)?;
+                self.guard(IrOp::NE, joined, missing)?;
+                Ok(joined)
+            }
+        }
     }
 
     /// The consumer's `CALL` as the instruction being recorded again.

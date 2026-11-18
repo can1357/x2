@@ -368,10 +368,8 @@ fn compare_branch(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             // Decided before the instruction runs: the helper's result is guarded to the
             // outcome, which fixes the branch direction (nothing left for `after`).
             let item = rec.get_val(insn.a)?;
-            let container = second(rec, false)?;
-            let item = rec.boxed(item)?;
-            let container = rec.boxed(container)?;
-            return access::membership(rec, item, container, found);
+            let container = second(rec, vy.is_heap())?;
+            return access::membership(rec, item, (container, vy), found);
         }
         CmpOp::Eq | CmpOp::Ne | CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge
             if {

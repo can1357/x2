@@ -384,7 +384,10 @@ unsafe fn delayed_store(
                 return false;
             }
         }
-        if let Some(header) = NonNull::new(at.cast::<GcHeader>()) {
+        if store.needs_barrier()
+            && (store.ty.is_none() || Value::from_bits(bits).is_heap())
+            && let Some(header) = NonNull::new(at.cast::<GcHeader>())
+        {
             Rt::from_thread(th).barrier_object(header);
         }
     }

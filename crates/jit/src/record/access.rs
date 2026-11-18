@@ -1114,9 +1114,9 @@ fn seq_items(rec: &mut Recorder, seq: Seq, object: IrRef) -> RecResult<IrRef> {
     }
 }
 
-/// The address of item `key` of the sequence `object`, behind the sign and bounds guards
+/// The address and physical index of item `key` of the sequence `object`, behind the guards
 /// (`CONV int→i64`, the negative-index fix-up, `ABC`).
-fn item_ref(rec: &mut Recorder, seq: Seq, object: IrRef, key: Key) -> RecResult<IrRef> {
+fn item_ref(rec: &mut Recorder, seq: Seq, object: IrRef, key: Key) -> RecResult<(IrRef, IrRef)> {
     let len = seq_len(rec, seq, object)?;
     let index = match key {
         Key::Slot { key, negative } => {
@@ -1139,7 +1139,7 @@ fn item_ref(rec: &mut Recorder, seq: Seq, object: IrRef, key: Key) -> RecResult<
     };
     rec.guard(IrOp::ABC, len, index)?;
     let items = seq_items(rec, seq, object)?;
-    aref(rec, items, index)
+    Ok((aref(rec, items, index)?, index))
 }
 
 /// The exact Python function a type slot of `object`'s type holds when it takes `arity`
@@ -1198,7 +1198,7 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if let Some(seq) = sequence_hit {
         let receiver = rec.get(insn.b)?;
         let key = int_key(rec, insn, key, constant)?;
-        let at = item_ref(rec, seq, receiver, key)?;
+        let (at, _) = item_ref(rec, seq, receiver, key)?;
         let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
         rec.set(insn.a, value);
         return Ok(());
@@ -1252,7 +1252,7 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     let receiver = rec.get(insn.b)?;
     if let Some(dict) = Gc::<Dict>::exact(object)
-        && let Some((at, _)) = first_probe(
+        && let Some((at, _, _)) = first_probe(
             rec,
             dict,
             receiver,
@@ -1273,8 +1273,8 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
-/// The traced address and recorded value of `key` in the exact dict `dict` (typed ref
-/// `receiver`, key from `slot` or constant when absent), when
+/// The traced value address, physical entry index and recorded value of `key` in the exact
+/// dict `dict` (typed ref `receiver`, key from `slot` or constant when absent), when
 /// the first slot of its probe sequence holds it at recording and the key is an immediate
 /// int or an exact str with a cached hash (jit-ir.md §3.6): the key's hash (`NE -1`), the
 /// dict's mode (entry width, not watched), its index width (`dict.slots` bounds), the bucket
@@ -1288,7 +1288,7 @@ pub(super) fn first_probe(
     key: Value,
     slot: Option<usize>,
     store: bool,
-) -> RecResult<Option<(IrRef, Value)>> {
+) -> RecResult<Option<(IrRef, IrRef, Value)>> {
     let Some((mode, slots, previous)) = dict::identity_probe_layout(dict, key) else {
         return Ok(None);
     };
@@ -1381,10 +1381,29 @@ pub(super) fn first_probe(
     rec.guard(IrOp::EQ, stored, boxed_key)?;
     let value_offset = ki64(rec, words - 1)?;
     let value_index = rec.emit(IrOp::ADD, IrType::I64, first.0, value_offset.0)?;
-    Ok(Some((aref(rec, entries, value_index)?, previous)))
+    Ok(Some((aref(rec, entries, value_index)?, entry, previous)))
 }
 
-/// `SET_ITEM`/`SET_ITEM_K`: an exact list at an immediate int in range (`ASTORE` + `OBAR`),
+/// Emits the write barrier for one physical entry. The checked boxed form is needed only
+/// when the runtime tag is unknown: `BOX` of a typed immediate cannot introduce an edge.
+fn item_barrier(rec: &mut Recorder, owner: IrRef, index: IrRef, value: IrRef) -> RecResult<()> {
+    let ir = rec.ir();
+    if crate::opt::mem::immediate_value(ir, value) {
+        return Ok(());
+    }
+    let dynamic = ir.ty(value).base() == IrType::VAL
+        && !value.is_const()
+        && (ir.op(value) != IrOp::BOX || ir.ty(value).is_phi());
+    let slot = if dynamic {
+        rec.emit(IrOp::CARG, IrType::NIL, index.0, value.0)?
+    } else {
+        index
+    };
+    rec.emit(IrOp::ABAR, IrType::NIL, owner.0, slot.0)?;
+    Ok(())
+}
+
+/// `SET_ITEM`/`SET_ITEM_K`: an exact list at an immediate int in range (`ASTORE` + `ABAR`),
 /// or an exact dict whose key needs no Python (`dict_set` + `ERRCHK` + `MISSING` guard); the
 /// rest through `CALLG`.
 pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
@@ -1398,10 +1417,9 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let receiver = rec.get(insn.b)?;
         let index = int_key(rec, insn, key, constant)?;
         let value = value_ref(rec, insn.a)?;
-        let at = item_ref(rec, Seq::List, receiver, index)?;
+        let (at, index) = item_ref(rec, Seq::List, receiver, index)?;
         rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
-        rec.emit(IrOp::OBAR, IrType::NIL, receiver.0, 0)?;
-        return Ok(());
+        return item_barrier(rec, receiver, index, value);
     }
     // A key `lookup_fast` can probe is one `set_fast` stores without Python.
     if let Some(setter) = python_dunder(runtime(rec), object, Slot::SetItem, 3) {
@@ -1422,7 +1440,7 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let plain = !matches!(rec.ir().ty(value).base(), IrType::VAL | IrType::OBJ);
     if plain
         && let Some(dict) = Gc::<Dict>::exact(object)
-        && let Some((at, previous)) = first_probe(
+        && let Some((at, entry, previous)) = first_probe(
             rec,
             dict,
             receiver,
@@ -1456,8 +1474,7 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             Field::DictMutations as u16,
         )?;
         rec.emit(IrOp::FSTORE, IrType::NIL, field.0, bumped.0)?;
-        rec.emit(IrOp::OBAR, IrType::NIL, receiver.0, 0)?;
-        return Ok(());
+        return item_barrier(rec, receiver, entry, value);
     }
     let key = key_operand(rec, insn, key, constant)?;
     let result = helpers::call(rec, helpers::DICT_SET, &[receiver, key, value])?;
@@ -1629,7 +1646,7 @@ pub(super) fn list_append(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 
 /// `list.append(item)` of the exact list `list` (typed ref `items`): within its capacity at
 /// recording, inline (jit-ir.md §3.6: `ULT list.len list.cap`, the item stored at the
-/// length, the length bumped, `OBAR`; a full list exits, and the side trace grown there
+/// length, the length bumped, `ABAR`; a full list exits, and the side trace grown there
 /// appends through the helper); else the `list_append` helper.
 pub(super) fn append(rec: &mut Recorder, list: Value, items: IrRef, item: IrRef) -> RecResult<()> {
     let room = Gc::<List>::exact(list).is_some_and(|target| {
@@ -1659,8 +1676,7 @@ pub(super) fn append(rec: &mut Recorder, list: Value, items: IrRef, item: IrRef)
     let longer = rec.emit(IrOp::ADD, IrType::I64, length.0, one.0)?;
     let field = rec.emit(IrOp::FREF, IrType::PTR, items.0, Field::ListLen as u16)?;
     rec.emit(IrOp::FSTORE, IrType::NIL, field.0, longer.0)?;
-    rec.emit(IrOp::OBAR, IrType::NIL, items.0, 0)?;
-    Ok(())
+    item_barrier(rec, items, length, item)
 }
 
 /// `SET_ADD A, D`: the `set_add` helper on the exact set in A when the item needs no Python
@@ -1677,6 +1693,24 @@ pub(super) fn set_add(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     guard_type_is(rec, receiver, rt.ty(BuiltinType::Set))?;
     let item = value_ref(rec, insn.d as usize)?;
     let result = helpers::call(rec, helpers::SET_ADD, &[receiver, item])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, result, missing)
+}
+
+/// `DICT_SET A, B, C` (a dict display or comprehension): R[C] stored under R[B] in the exact
+/// dict R[A] by the `dict_set` helper when the key needs no Python to hash and compare
+/// (`MISSING` guarded: nothing stored otherwise); else `CALLG`.
+pub(super) fn dict_store(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let (target, key) = (rec.value(insn.a), rec.value(insn.b));
+    let leaf = Gc::<Dict>::exact(target)
+        .is_some_and(|mapping| dict::lookup_fast(runtime(rec), mapping, key).is_some());
+    if !leaf {
+        return generic::callg(rec, insn);
+    }
+    let receiver = rec.get(insn.a)?;
+    let key = value_ref(rec, insn.b)?;
+    let value = value_ref(rec, insn.c)?;
+    let result = helpers::call(rec, helpers::DICT_SET, &[receiver, key, value])?;
     let missing = kval(rec, Value::MISSING)?;
     rec.guard(IrOp::NE, result, missing)
 }
@@ -1704,15 +1738,35 @@ pub(super) fn membership_outcome(rec: &Recorder, item: Value, container: Value) 
     helpers::contains_leaf(runtime(rec), item, container)
 }
 
-/// Emits `item in container` (the `contains` helper) guarded to the recorded outcome
-/// `found` (a `MISSING` result, decided by Python, fails the guard too).
+/// Emits `item in container` guarded to the recorded outcome `found` (a `MISSING` result,
+/// decided by Python, fails the guard too): `container` (its ref and recorded value) an exact
+/// set or frozenset held as a heap ref goes to the `set_contains` probe behind its type
+/// guard, anything else to the `contains` helper.
 pub(super) fn membership(
     rec: &mut Recorder,
     item: IrRef,
-    container: IrRef,
+    (container, value): (IrRef, Value),
     found: bool,
 ) -> RecResult<()> {
-    let result = helpers::call(rec, helpers::CONTAINS, &[item, container])?;
+    let rt = runtime(rec);
+    let set_type = [BuiltinType::Set, BuiltinType::FrozenSet]
+        .into_iter()
+        .find(|&ty| rt.is_exact(value, ty))
+        .map(|ty| rt.ty(ty));
+    let item = rec.boxed(item)?;
+    let result = match set_type {
+        Some(ty) if rec.ir().ty(container).is_heap() => {
+            if !container.is_const() {
+                guard_type_is(rec, container, ty)?;
+            }
+            let container = rec.boxed(container)?;
+            helpers::call(rec, helpers::SET_CONTAINS, &[container, item])?
+        }
+        _ => {
+            let container = rec.boxed(container)?;
+            helpers::call(rec, helpers::CONTAINS, &[item, container])?
+        }
+    };
     let expected = kval(rec, if found { Value::TRUE } else { Value::FALSE })?;
     rec.guard(IrOp::EQ, result, expected)
 }
@@ -1725,8 +1779,11 @@ pub(super) fn contains(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     };
     let item = value_ref(rec, insn.b)?;
-    let container = value_ref(rec, insn.c)?;
-    membership(rec, item, container, found)?;
+    let container_ref = match heap_ref(rec, insn.c)? {
+        Some(typed) => typed,
+        None => value_ref(rec, insn.c)?,
+    };
+    membership(rec, item, (container_ref, container), found)?;
     let negate = insn.op == Op::CMP_NOT_IN;
     rec.set(insn.a, IrBuf::kbool(found != negate));
     Ok(())
@@ -2077,32 +2134,48 @@ pub(super) fn str_equal(
     Ok([outcome, rec.kval(Value::TRUE)?, rec.kval(Value::FALSE)?])
 }
 
-/// `A = x + y` of exact strs (`insn` an `ADD` form; `x`, `y` their typed refs, `a`, `b` the
-/// operands as (constant, register) pairs): the result typed `str`. A left operand that is a
-/// dying fresh concatenation of fewer than four parts (`a + ":"` just before) is fused with
-/// it ([`Recorder::fuse_previous`]): one `str_build` of every part, one allocation; the result
-/// is itself a fresh concatenation, so `a + ":" + b + "!"` is one string built once.
+/// `A = x + y` of exact strs (`insn` an `ADD` form; `x` the left operand's typed ref, `a`,
+/// `b` the operands as (constant, register) pairs): the result typed `str`. A left operand
+/// that is a dying fresh concatenation of fewer than four parts (`a + ":"` just before) is
+/// fused with it ([`Recorder::fuse_previous`]): one `str_build` of every part, one
+/// allocation; the result is itself a fresh concatenation, so `a + ":" + b + "!"` is one
+/// string built once. The right operand is read only after the fusion check: its load or
+/// unbox guard would be IR emitted since the producer. Fused, it is the ref its register
+/// holds now when that predates the producer (an unboxed `val`: `str_build` checks the
+/// kind), or the register read again at the group's start when the trace never touched it.
 pub(super) fn str_concat_at(
     rec: &mut Recorder,
     insn: &Insn,
     x: IrRef,
-    y: IrRef,
     a: (Option<Value>, usize),
     b: (Option<Value>, usize),
 ) -> RecResult<IrRef> {
     let start = rec.fresh_start();
-    let stable = y.is_const() || start.is_some_and(|start| y < start);
-    if let Some(FreshKind::Concat { parts, len }) = rec.take_fresh(x, insn.next, Some(insn.a))
+    let part = match b.0 {
+        Some(value) => Some(ConcatPart::Ref(rec.constant(value)?)),
+        None => match rec.peek(b.1) {
+            None => Some(ConcatPart::Reg(b.1)),
+            Some(r) if r.is_const() || start.is_some_and(|start| r < start) => {
+                Some(ConcatPart::Ref(r))
+            }
+            Some(_) => None,
+        },
+    };
+    if let Some(part) = part
+        && let Some(FreshKind::Concat { parts, len }) = rec.take_fresh(x, insn.next, Some(insn.a))
         && usize::from(len) < parts.len()
-        && stable
     {
         let mut parts = parts;
-        parts[usize::from(len)] = ConcatPart::Ref(y);
+        parts[usize::from(len)] = part;
         let len = len + 1;
         let value = rec.fuse_previous(|rec| build_concat(rec, &parts[..usize::from(len)]))?;
         rec.set_fresh(value, insn.a, FreshKind::Concat { parts, len });
         return Ok(value);
     }
+    let y = match b.0 {
+        Some(value) => rec.constant(value)?,
+        None => rec.get(b.1)?,
+    };
     let joined = helpers::call(rec, helpers::STR_CONCAT, &[x, y])?;
     let value = rec.emit(IrOp::UNBOX, IrType::STR.guarded(), joined.0, 0)?;
     let part = |(constant, slot): (Option<Value>, usize), r: IrRef| {
@@ -2339,18 +2412,25 @@ pub(super) fn build_list(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     for slot in insn.b..insn.b + insn.c {
         values.push(value_ref(rec, slot)?);
     }
-    let width = u16::try_from(insn.c).map_err(|_| Abort("list too long"))?;
+    let list = new_list(rec, &values)?;
+    rec.set(insn.a, list);
+    Ok(())
+}
+
+/// A list of `values` (refs of a `val` kind, never a wide int): a guarded `NEWLIST`
+/// initialised by `ASTORE`s through `list.items` (sunk when the list does not escape).
+pub(super) fn new_list(rec: &mut Recorder, values: &[IrRef]) -> RecResult<IrRef> {
+    let width = u16::try_from(values.len()).map_err(|_| Abort("list too long"))?;
     let list = rec.emit(IrOp::NEWLIST, IrType::LIST.guarded(), width, 0)?;
     if !values.is_empty() {
         let items = rec.emit(IrOp::FLOAD, IrType::PTR, list.0, Field::ListItems as u16)?;
-        for (index, value) in (0_i64..).zip(values) {
+        for (index, &value) in (0_i64..).zip(values) {
             let offset = ki64(rec, index)?;
             let at = aref(rec, items, offset)?;
             rec.emit(IrOp::ASTORE, IrType::NIL, at.0, value.0)?;
         }
     }
-    rec.set(insn.a, list);
-    Ok(())
+    Ok(list)
 }
 
 /// The subscript a narrow `BUILD_SLICE` fuses with in the interpreter (`BUILD_SLICE` in

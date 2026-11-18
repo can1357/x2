@@ -129,7 +129,12 @@ fn run_program(args: &[String]) -> ExitCode {
     vm::interpreters::set_new_interpreter_hook(|vm| {
         jit::install(vm);
     });
-    ExitCode::from(program::run(&mut vm, &invocation.target))
+    let status = program::run(&mut vm, &invocation.target);
+    drop(vm);
+    if program::unhandled_keyboard_interrupt() {
+        return ExitCode::from(program::exit_via_sigint());
+    }
+    ExitCode::from(status)
 }
 
 fn run(args: &[String]) -> Result<(), String> {

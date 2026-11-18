@@ -1419,6 +1419,17 @@ impl Recorder {
         Ok(loaded)
     }
 
+    /// The ref slot `slot` of the current frame holds in the slot map, without loading or
+    /// unboxing it: `None` when the trace has neither read nor written it.
+    pub fn peek(&self, slot: usize) -> Option<IrRef> {
+        let r = self
+            .slots
+            .get(self.baseslot + slot)
+            .copied()
+            .unwrap_or_default();
+        (r != IrRef::NONE_OPERAND).then_some(r)
+    }
+
     /// The `val` in image slot `slot` of the generator `g` whose body is being recorded.
     fn image_load(&mut self, g: IrRef, slot: usize) -> RecResult<IrRef> {
         if self.is_virtual_body() {
@@ -2934,6 +2945,7 @@ impl Recorder {
             Op::LIST_EXTEND => access::list_extend(self, insn),
             Op::DICT_MERGE => access::dict_merge(self, insn),
             Op::SET_ADD => access::set_add(self, insn),
+            Op::DICT_SET => access::dict_store(self, insn),
             Op::DEL_ITEM => access::del_item(self, insn),
             Op::CMP_IN | Op::CMP_NOT_IN => access::contains(self, insn),
             Op::FORMAT_VALUE => access::format_value(self, insn),

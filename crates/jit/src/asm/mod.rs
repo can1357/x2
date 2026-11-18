@@ -34,10 +34,21 @@ use core::fmt;
 
 use abi::Value;
 
-use crate::ir::{CallInfo, Effects, IrBuf, IrOp, IrRef, IrType, RID_NONE, RID_SINK, RID_SUNK};
+use crate::ir::{
+    CallInfo, Effects, IrBuf, IrIns, IrOp, IrRef, IrType, RID_NONE, RID_SINK, RID_SUNK,
+};
 use crate::trace::ExitSnapshot;
 
 pub use ra::{MAX_SPILL, Reg, RegSet, has_reg};
+
+/// Registers used by a conditional, noncollecting write barrier call.
+struct BarrierCall {
+    addr: usize,
+    owner: Reg,
+    index: Option<Reg>,
+    /// The boxed RHS, only when the barrier depends on its runtime tag.
+    value: Option<Reg>,
+}
 
 /// Why a trace could not be assembled (LuaJIT `LJ_TRERR_*` of the assembler).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -636,6 +647,7 @@ impl<B: Backend> Asm<'_, B> {
                 }
                 IrOp::CALLG
                 | IrOp::OBAR
+                | IrOp::ABAR
                 | IrOp::NEWTUPLE
                 | IrOp::NEWLIST
                 | IrOp::NEWOBJ
@@ -663,6 +675,66 @@ impl<B: Backend> Asm<'_, B> {
     }
 
     // ── calls ───────────────────────────────────────────────────────────────────────
+
+    /// Allocate all inputs before branching around the call: spill reloads emitted here
+    /// must run even on the no-barrier path.
+    fn barrier_call(&mut self, ins: IrIns) -> Result<BarrierCall, AsmError> {
+        let owner = self.alloc1(ins.ref1(), B::GPR)?;
+        let mut index = None;
+        let mut value = None;
+        let (id, name) = if ins.op() == IrOp::ABAR {
+            let slot = ins.ref2();
+            let mut allow = B::GPR.without(owner);
+            let entry = if self.ir.op(slot) == IrOp::CARG {
+                let pair = self.ir.ins(slot);
+                let reg = self.alloc1(pair.ref2(), allow)?;
+                value = Some(reg);
+                allow = allow.without(reg);
+                pair.ref1()
+            } else {
+                slot
+            };
+            index = Some(self.alloc1(entry, allow)?);
+            match self.ir.ty(ins.ref1()).base() {
+                IrType::LIST => (crate::helpers::LIST_BARRIER, "list_barrier"),
+                IrType::DICT => (crate::helpers::DICT_BARRIER, "dict_barrier"),
+                _ => return Err(AsmError::BadIr("ABAR owner is not a list or dict")),
+            }
+        } else {
+            (crate::helpers::BARRIER, "barrier")
+        };
+        let addr = self
+            .input
+            .calls
+            .get(usize::from(id.0))
+            .filter(|info| info.name == name)
+            .ok_or(AsmError::BadIr("no barrier helper in the call table"))?
+            .addr;
+        Ok(BarrierCall {
+            addr,
+            owner,
+            index,
+            value,
+        })
+    }
+
+    /// Set up `(thread, owner[, entry])` in parallel, without allocating registers in the
+    /// conditional block. Only the entry can have to survive the move to the owner's slot.
+    fn barrier_arguments(&mut self, call: &BarrierCall, tmp: Reg) {
+        let (owner, index) = (B::ARG_GPR[1], B::ARG_GPR[2]);
+        B::mov(self, B::ARG_GPR[0], B::TH);
+        if let Some(src) = call.index
+            && src != index
+        {
+            B::mov(self, index, if src == owner { tmp } else { src });
+        }
+        if call.owner != owner {
+            B::mov(self, owner, call.owner);
+        }
+        if call.index == Some(owner) {
+            B::mov(self, tmp, owner);
+        }
+    }
 
     /// The IR arguments of the call at `r` in order: op1 is no argument (`0`), one ref, or a
     /// chain of `CARG (previous, next)` cells (LuaJIT `asm_collectargs`).

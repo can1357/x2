@@ -171,9 +171,7 @@ pub fn exit_allocates(buf: &IrBuf, entries: &[SnapEntry]) -> bool {
             continue;
         }
         // A deferred store writes its value raw or as stored (never boxed wide: §5.10).
-        if !entry.is_store()
-            && (entry.is_sink() || buf.ty(entry.value()).base() == IrType::I64)
-        {
+        if !entry.is_store() && (entry.is_sink() || buf.ty(entry.value()).base() == IrType::I64) {
             return true;
         }
         index += 1;

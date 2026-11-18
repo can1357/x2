@@ -1007,11 +1007,13 @@ fn wide_side_traces() {
 def wsum(n, big):
     start = 2**50 if big else 2**46 - 10**6
     s = start
-    for i in range(n):
+    i = 0
+    while i < n:
         if i % 3 == 0:
             s += i * 5
         else:
             s += 1
+        i += 1
     return s - start
 ",
     );
