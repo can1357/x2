@@ -123,8 +123,9 @@ const STAGES: [OperandStage; 5] = [
     OperandStage::Reflected,
 ];
 
-/// Flags bit 7: the operator is a comparison.
-const COMPARE_BIT: u16 = 1 << 7;
+/// Flags bit 7 of a `CONT_OPERATOR` frame: the operator is a comparison (else a binary
+/// operator, whose step's result other than `NotImplemented` is the instruction's value).
+pub const COMPARE_BIT: u16 = 1 << 7;
 /// Flags bit 8: the binary operator is in place.
 const INPLACE_BIT: u16 = 1 << 8;
 /// Flags bit 4 of `CONT_TRUTH`: the method is `__len__`, not `__bool__`.

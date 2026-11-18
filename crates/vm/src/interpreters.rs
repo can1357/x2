@@ -165,6 +165,24 @@ pub fn check_native_module(vm: &mut VmThread, name: &str) -> PyResult<()> {
     Ok(())
 }
 
+/// Whether a C extension module declaring `multiple` in its `Py_mod_multiple_interpreters`
+/// slot (0 not supported, 1 supported, 2 per-interpreter GIL supported; 1 without the slot)
+/// may be created in `vm` (CPython's `PyModule_FromDefAndSpec2` check, ADR 0113).
+pub fn allows_extension(vm: &VmThread, multiple: usize) -> bool {
+    if is_main(vm) {
+        return true;
+    }
+    let config = config_of(vm);
+    if !config.check_multi_interp_extensions {
+        return true;
+    }
+    match multiple {
+        0 => false,
+        2 => true,
+        _ => config.gil != GilMode::Own,
+    }
+}
+
 /// The interpreter id of a subinterpreter's `VmThread` (unbound in a main interpreter).
 static ID: StateKey = StateKey::new("interpreters.id");
 
@@ -283,7 +301,8 @@ pub fn config_of(vm: &VmThread) -> Config {
 fn root_of(registry: &Registry, vm: &VmThread) -> usize {
     let id = id_of(vm);
     if id == 0 {
-        return core::ptr::from_ref(vm).addr();
+        // Exposed: `enter_main` attaches to a main interpreter by this address.
+        return core::ptr::from_ref(vm).expose_provenance();
     }
     registry
         .entries
@@ -522,7 +541,9 @@ where
 /// The caller must not hold references into its own heap across the call that it does not
 /// root: the call is a release point for the caller (another of its threads may run and
 /// collect). `body` runs with the target's GIL held and must leave nothing in the target that
-/// refers to the caller.
+/// refers to the caller. It runs on a thread state made for the call and ended after it, as
+/// CPython's `_PyXI_Enter` makes one: context variables, thread-local data and the exception
+/// state do not carry over from one call to the next.
 ///
 /// # Errors
 /// [`EnterError::NotFound`] for an unknown id, [`EnterError::Running`] when a thread runs it
@@ -537,10 +558,42 @@ where
     let budget = caller.rt.native_stack_budget();
     let result = caller.allow_threads(move || {
         // SAFETY: the registry owns the target and does not free it while it is claimed.
-        unsafe { attached(target, budget, |vm, _| body(vm), false) }
+        unsafe { attached(target, budget, |vm, _| body(vm), Attach::Fresh) }
     });
     unclaim(id);
     result
+}
+
+/// Runs `body` in the main interpreter of `caller`'s family on the calling OS thread, as
+/// CPython's `switch_to_main_interpreter` does for an extension's init function (ADR 0113).
+///
+/// The main interpreter is not claimed: its own threads keep running and the body waits for
+/// its GIL like any of them. An OS thread that already runs the main interpreter further out
+/// (the main thread inside `_interpreters.exec`) re-enters it with its own thread state. The
+/// rules of [`enter`] apply.
+///
+/// # Errors
+/// [`EnterError::Current`] when `caller` is the main interpreter (the caller runs `body`
+/// itself), [`EnterError::NotFound`] when its main interpreter is unknown,
+/// [`EnterError::Thread`] when no thread state could be made for the calling OS thread.
+pub fn enter_main<R, F>(caller: &mut VmThread, body: F) -> Result<R, EnterError>
+where
+    R: Send,
+    F: FnOnce(&mut VmThread) -> R + Send,
+{
+    if is_main(caller) {
+        return Err(EnterError::Current);
+    }
+    let target = root_of(&registry(), caller);
+    if target == 0 {
+        return Err(EnterError::NotFound);
+    }
+    let budget = caller.rt.native_stack_budget();
+    caller.allow_threads(move || {
+        // SAFETY: a main interpreter outlives its subinterpreters (it destroys them before it
+        // ends), so it is live while `caller` runs; its address was exposed by `root_of`.
+        unsafe { attached(target, budget, |vm, _| body(vm), Attach::Reuse) }
+    })
 }
 
 /// Marks interpreter `id` as running and returns its address.
@@ -569,10 +622,20 @@ fn unclaim(id: i64) {
     }
 }
 
+/// The thread state [`attached`] runs its body on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Attach {
+    /// A new one, ended afterwards.
+    Fresh,
+    /// The calling OS thread's existing one in the interpreter, else a new one ended afterwards.
+    Reuse,
+    /// As [`Self::Reuse`], for a body that consumes the interpreter: it returns with the
+    /// interpreter freed (its thread states with it), so only the GIL and the TLS are restored.
+    Ending,
+}
+
 /// Attaches the calling OS thread to the interpreter at `target`, runs `body` with the GIL held
-/// and the thread state it runs, and detaches. With `ending` the body consumes the interpreter:
-/// it must return with the interpreter freed (its thread states with it), so only the GIL and
-/// the TLS are restored afterwards.
+/// and the thread state it runs (chosen by `mode`), and detaches.
 ///
 /// # Safety
 /// `target` is the address of a live boxed `VmThread` no other OS thread enters through this
@@ -581,7 +644,7 @@ unsafe fn attached<R>(
     target: usize,
     budget: usize,
     body: impl FnOnce(&mut VmThread, NonNull<ThreadState>) -> R,
-    ending: bool,
+    mode: Attach,
 ) -> Result<R, EnterError> {
     let raw = core::ptr::with_exposed_provenance_mut::<VmThread>(target);
     // SAFETY: caller contract: the interpreter is live; its GIL and main state never change
@@ -591,7 +654,12 @@ unsafe fn attached<R>(
     gil.take(main);
     // SAFETY: the GIL is held, so this thread alone touches the interpreter.
     let vm = unsafe { &mut *raw };
-    let (state, created) = match vm.thread_state_of(current_ident()) {
+    let existing = if mode == Attach::Fresh {
+        None
+    } else {
+        vm.thread_state_of(current_ident())
+    };
+    let (state, created) = match existing {
         Some(state) => (state, false),
         None => {
             let config = *vm.config();
@@ -616,7 +684,7 @@ unsafe fn attached<R>(
     unsafe { vm.switch_thread(state) };
     vm.rt.anchor_native_stack(budget);
     let result = body(vm, state);
-    if !ending && created {
+    if mode != Attach::Ending && created {
         vm.run_thread_exit_hooks();
         let retired = vm.retire_thread(state);
         gil.release(state.as_ptr(), false);
@@ -645,7 +713,7 @@ pub fn destroy(caller: &mut VmThread, id: i64) -> Result<(), EnterError> {
     let ended = caller.allow_threads(move || {
         // SAFETY: the registry owns the target and does not free it while it is claimed;
         // `end_interpreter` frees it.
-        unsafe { attached(target, budget, end_interpreter, true) }
+        unsafe { attached(target, budget, end_interpreter, Attach::Ending) }
     });
     match ended {
         Ok(()) => {

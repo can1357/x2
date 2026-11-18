@@ -653,7 +653,7 @@ fn code_tables_are_derived_without_private_specs_or_lost_parameter_cells() {
     let lines = attr(&mut vm, value, "co_lines");
     let lines = call::call_value(&mut vm, lines, &[], Value::NONE).expect("line iterator");
     let lines = collected(&mut vm, lines);
-    assert_eq!(repr_of(&mut vm, lines), "((0, 16, 1),)");
+    assert_eq!(repr_of(&mut vm, lines), "((0, 8, 1),)");
 }
 
 #[test]
@@ -684,14 +684,15 @@ fn opaque_bytecode_attributes_keep_code_identity() {
             let same = Gc::<objects::bytes::Bytes>::downcast(same).expect("bytes");
             assert_eq!(objects::bytes::as_bytes(&same), raw.as_slice());
         }
-        // Only `dis` decodes CPython bytecode, through `_varname_from_oparg`: it fails clearly.
-        let key = intern::intern_static(&mut vm.rt, "_varname_from_oparg").expect("name");
-        // getattr_opt is the operation used by hasattr: only AttributeError is a miss, so
-        // the unsupported-bytecode error must propagate unchanged.
-        assert!(attribute::getattr_opt(&mut vm.rt, value, key).is_err());
+        // `_varname_from_oparg` numbers the variables in CPython's fast-locals-plus order
+        // (ADR 0094); past the last one it raises as CPython's tuple lookup does.
+        let method = attr(&mut vm, value, "_varname_from_oparg");
+        let name = call::call_value(&mut vm, method, &[int(0)], Value::NONE).expect("x");
+        assert_eq!(text(name), "x");
+        assert!(call::call_value(&mut vm, method, &[int(1)], Value::NONE).is_err());
         assert_eq!(
             describe_pending(&mut vm),
-            "NotImplementedError: CPython bytecode is not available for x2 code objects"
+            "IndexError: tuple index out of range"
         );
         // CPython 3.15 removed `co_lnotab`.
         let key = intern::intern_static(&mut vm.rt, "co_lnotab").expect("legacy table name");

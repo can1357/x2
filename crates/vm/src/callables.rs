@@ -695,7 +695,7 @@ fn instructions(code: Gc<Code>, mut visit: impl FnMut(Op, [usize; 4], Option<Ins
 
 /// The `K` indices `co_consts` shows, in order: every constant except the runtime-private
 /// ones (`MAKE_FUNCTION` specs, `MATCH_CLASS` patterns).
-fn visible_consts(code: Gc<Code>) -> Vec<usize> {
+pub fn visible_consts(code: Gc<Code>) -> Vec<usize> {
     let mut private = vec![false; code.consts().len()];
     instructions(code, |op, operands, x| {
         if op == Op::MAKE_FUNCTION {
@@ -726,7 +726,7 @@ fn co_consts(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 /// The indices into the code's names tuple that `co_names` shows, in first-use order: the
 /// names of name operands and of attribute and global sites.
-fn name_indices(code: Gc<Code>) -> Vec<usize> {
+pub fn name_indices(code: Gc<Code>) -> Vec<usize> {
     let names = Gc::<Tuple>::exact(code.names()).expect("code names");
     let mut indices = Vec::new();
     instructions(code, |op, values, x| {
@@ -833,6 +833,25 @@ fn opaque_co_code(code: Gc<Code>) -> Vec<u8> {
         .collect()
 }
 
+/// The canonical code words x2's opaque `co_code` `bytes` carries (ADR 0011);
+/// `None` when `bytes` is not opaque bytecode.
+pub fn opaque_words(bytes: &[u8]) -> Option<Vec<Ins>> {
+    if !bytes.len().is_multiple_of(2) || bytes.iter().step_by(2).any(|&op| op != CPYTHON_NOP) {
+        return None;
+    }
+    let payload: Vec<u8> = bytes.iter().skip(1).step_by(2).copied().collect();
+    let body = payload.strip_prefix(OPAQUE_TAG.as_slice())?;
+    let body = body.get(..body.len().checked_sub(8)?)?;
+    if !body.len().is_multiple_of(4) {
+        return None;
+    }
+    Some(
+        body.chunks_exact(4)
+            .map(|word| Ins::from_bits(u32::from_le_bytes([word[0], word[1], word[2], word[3]])))
+            .collect(),
+    )
+}
+
 /// FNV-1a: a hash that is the same in every process, so `co_code` is too.
 struct Fnv(u64);
 
@@ -904,11 +923,63 @@ fn handed_out(rt: &mut Rt, bytes: Value) -> PyResult<Option<Gc<Code>>> {
     Ok(dict::lookup(&mut vm.rt, registry, bytes)?.and_then(Gc::<Code>::downcast))
 }
 
-/// `_varname_from_oparg`, which only `dis` uses to decode CPython bytecode: x2's opaque
-/// `co_code` has none, so disassembly stops here with ADR 0011's error instead of listing
-/// `NOP`s.
-fn varname_from_oparg(rt: &mut Rt, _this: Value) -> PyResult<Value> {
-    Err(bytecode_unavailable(rt))
+/// A variable of a code object in CPython's fast-locals-plus order ([`locals_plus`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LocalPlus {
+    /// A frame slot of `co_varnames`: a parameter (possibly also a cell) or a plain local.
+    Slot(usize),
+    /// An entry of `code.cells()`: a cell variable that is not a parameter, or a free variable.
+    Cell(usize),
+}
+
+/// CPython's fast-locals-plus order of `code`'s variables (ADR 0094): `co_varnames`, then the
+/// cell variables that are not parameters in `co_cellvars` order, then `co_freevars`. The
+/// index of a variable here is its `_varname_from_oparg` argument.
+pub fn locals_plus(code: Gc<Code>) -> Vec<LocalPlus> {
+    let mut entries: Vec<LocalPlus> = local_slots(code).map(LocalPlus::Slot).collect();
+    entries.extend(
+        cellvar_indices(code)
+            .into_iter()
+            .filter(|&index| {
+                !matches!(
+                    code.cells()[index].source,
+                    CellSource::Slot(slot) if (slot as usize) < code.clear_start()
+                )
+            })
+            .map(LocalPlus::Cell),
+    );
+    entries.extend(freevar_indices(code).into_iter().map(LocalPlus::Cell));
+    entries
+}
+
+/// The name of the [`locals_plus`] entry `entry` of `code`.
+pub fn local_plus_name(code: Gc<Code>, entry: LocalPlus) -> Value {
+    match entry {
+        LocalPlus::Slot(slot) => code.slot_name(slot),
+        LocalPlus::Cell(index) => code.name_at(code.cells()[index].name),
+    }
+}
+
+/// `_varname_from_oparg(oparg)`: entry `oparg` of [`locals_plus`] (ADR 0094), the numbering
+/// `dis` gives local and cell operands; a stand-in has no x2 variables to number and keeps
+/// ADR 0011's refusal.
+fn varname_from_oparg(rt: &mut Rt, this: Value, oparg: Value) -> PyResult<Value> {
+    let exact = number::index(rt, oparg)?;
+    let Some(oparg) = int::to_i64(exact).filter(|&value| i32::try_from(value).is_ok()) else {
+        return Err(rt.raise(Exc::OverflowError, "Python int too large to convert to C int"));
+    };
+    if code(this).stand_in().is_some() {
+        return Err(bytecode_unavailable(rt));
+    }
+    let code = code(this);
+    let entries = locals_plus(code);
+    usize::try_from(oparg)
+        .ok()
+        .and_then(|index| entries.get(index).copied())
+        .map_or_else(
+            || Err(rt.raise(Exc::IndexError, "tuple index out of range")),
+            |entry| Ok(local_plus_name(code, entry)),
+        )
 }
 
 /// ADR 0011's refusal of CPython bytecode.
@@ -969,9 +1040,9 @@ fn co_lines(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
     rooted(rt, runs.len(), |rt, slots| {
         for (slot, &(start, end, line)) in slots.iter_mut().zip(&runs) {
-            // VM instructions are four bytes, not CPython's two-byte code units.
-            let start = int::from_i64(rt, (start * size_of::<Ins>()) as i64)?;
-            let end = int::from_i64(rt, (end * size_of::<Ins>()) as i64)?;
+            // One code word is one two-byte code unit, as in `f_lasti` (ADR 0094).
+            let start = int::from_i64(rt, (start * 2) as i64)?;
+            let end = int::from_i64(rt, (end * 2) as i64)?;
             let line = if line == 0 {
                 Value::NONE
             } else {
@@ -1884,7 +1955,7 @@ static CODE_METHODS: &[MethodDef] = &[
     MethodDef::getset("co_stacksize", co_stacksize, readonly),
     MethodDef::getter("co_code", co_code),
     MethodDef::getter("_co_code_adaptive", co_code),
-    MethodDef::getter("_varname_from_oparg", varname_from_oparg),
+    MethodDef::method("_varname_from_oparg", NativeFn::OneArg(varname_from_oparg)),
     MethodDef::getter("co_linetable", co_table::<14>),
     MethodDef::getter("co_exceptiontable", co_table::<15>),
     MethodDef::method("co_positions", NativeFn::NoArgs(co_positions)),

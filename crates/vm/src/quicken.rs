@@ -198,6 +198,7 @@ pub unsafe fn poisoned(th: *mut Thread) -> bool {
 ///
 /// # Safety
 /// `at` is an instruction start in a code object's execution copy.
+#[inline]
 pub unsafe fn core_word(at: *const Ins) -> *mut Ins {
     // SAFETY: caller contract; a prefix is always followed by its core word.
     unsafe {

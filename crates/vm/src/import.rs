@@ -1,7 +1,10 @@
 //! Native imports: module caching, meta/path finder protocols, source packages and PEP 263.
 //!
-//! The default `FileFinder` loads source files; custom meta/path finders can supply any
-//! loader, including zip loaders. Path hooks and importer-cache entries are authoritative.
+//! The default `FileFinder` loads source files, extension modules and sourceless `.pyc`
+//! files (x2's format; a CPython `.pyc` fails the magic-number check); its loaders become
+//! `importlib.machinery`'s classes once `_frozen_importlib_external` loads (ADR 0116).
+//! Custom meta/path finders can supply any loader, including zip loaders. Path hooks and
+//! importer-cache entries are authoritative.
 //! Directory candidates are statted directly, so `FileFinder` has no stale directory cache;
 //! `PathFinder` invalidation visits custom entry finders and refreshes namespace paths.
 use crate::gil::Wait;
@@ -924,9 +927,10 @@ static NAMESPACE_EPOCH: StateKey = StateKey::new("import.namespace_epoch");
 /// Installs the native meta/path finders after sys and the native init table exist.
 ///
 /// `PathFinder` honors `path_hooks` and `path_importer_cache`, including custom path-entry
-/// finders (for example zipimport). Its default `FileFinder` recognizes Python source, not
-/// host CPython extension binaries or pyc files. Source loader methods support inspect,
-/// linecache and `pkgutil.get_data` without delegating execution to host Python.
+/// finders (for example zipimport). Its default `FileFinder` recognizes Python source, x2
+/// extension modules (CPython's binaries are refused) and sourceless `.pyc` files. Source
+/// loader methods support inspect, linecache and `pkgutil.get_data` without delegating
+/// execution to host Python.
 pub fn install_sys_import_hooks(vm: &mut VmThread) -> PyResult<()> {
     if vm.state(&IMPORT_HOOKS_INSTALLED) == Value::TRUE {
         return Ok(());
@@ -956,7 +960,7 @@ pub fn install_sys_import_hooks(vm: &mut VmThread) -> PyResult<()> {
         FILE_FINDER_METHODS,
     )?
     .value(&vm.rt);
-    let mut details = [Value::NONE; 3];
+    let mut details = [Value::NONE; 4];
     let mut count = 0;
     for detail in default_loader_details(vm)?
         .into_iter()
@@ -1065,6 +1069,16 @@ fn init_frozen_bootstrap_external(vm: &mut VmThread) -> PyResult<Value> {
     .value(&vm.rt);
     set_attr(&mut vm.rt, module, "NamespaceLoader", loader)?;
     set_attr(&mut vm.rt, module, "_NamespaceLoader", loader)?;
+    // Likewise one class per file loader: `importlib.machinery.SourceFileLoader` is the class
+    // of every source module's loader, with CPython's MRO.
+    for (key, name) in [
+        (&SOURCE_LOADER_TYPE, "SourceFileLoader"),
+        (&SOURCELESS_LOADER_TYPE, "SourcelessFileLoader"),
+        (&EXTENSION_LOADER_TYPE, "ExtensionFileLoader"),
+    ] {
+        graft_loader(vm, module, key, name)?;
+    }
+    vm.set_state(&LOADERS_GRAFTED, Value::TRUE);
     let path = default_stdlib_path()
         .join("importlib")
         .join("_bootstrap_external.py");
@@ -1074,6 +1088,72 @@ fn init_frozen_bootstrap_external(vm: &mut VmThread) -> PyResult<Value> {
     call::call_value(vm, install, &[bootstrap], Value::NONE)?;
     set_attr(&mut vm.rt, bootstrap, "_bootstrap_external", module)?;
     Ok(module)
+}
+
+/// Makes the native file loader `key` the class `name` of `_bootstrap_external` (`module`):
+/// it takes the Python class's bases (so its MRO and `isinstance` checks are CPython's) and
+/// the methods the Python class itself defines that the native one lacks
+/// (`SourceFileLoader.path_stats`/`set_data`, `SourcelessFileLoader.get_code`), then
+/// replaces the Python class in the module, which `importlib.machinery` re-exports. A loader
+/// type this interpreter never registered keeps the Python class.
+fn graft_loader(
+    vm: &mut VmThread,
+    module: Value,
+    key: &'static TypeKey,
+    name: &'static str,
+) -> PyResult<()> {
+    let Some(native) = vm.registered_type(key) else {
+        return Ok(());
+    };
+    let python = get_attr(&mut vm.rt, module, name)?;
+    let Some(python) = Gc::<Type>::downcast(python) else {
+        return Ok(());
+    };
+    let Some(bases) = Gc::<tuple::Tuple>::downcast(python.bases.get()) else {
+        return Ok(());
+    };
+    let own = Gc::<Dict>::downcast(native.dict.get()).expect("type namespace");
+    let defined = Gc::<Dict>::downcast(python.dict.get()).expect("type namespace");
+    let mut cursor = 0;
+    while let Some((attribute, value)) = dict::next_item(defined, &mut cursor) {
+        let dunder =
+            text(attribute).is_some_and(|key| key.starts_with("__") && key.ends_with("__"));
+        if !dunder && dict::lookup(&mut vm.rt, own, attribute)?.is_none() {
+            dict::setitem(&mut vm.rt, own, attribute, value)?;
+        }
+    }
+    typeops::graft_bases(&mut vm.rt, native, bases)?;
+    let native = native.value(&vm.rt);
+    set_attr(&mut vm.rt, module, name, native)
+}
+
+/// CPython's implementation of the loader method `name` when `this` is an instance of a
+/// subclass of the native loader `key`: `super(native, this).name`, which calls the
+/// subclass's overrides (`get_data`, `path_stats`, `source_to_code`, `get_code`) as
+/// CPython's `SourceLoader` does. `None` for an exact instance, whose native method behaves
+/// as CPython's, or before [`graft_loader`] gave the native class CPython's bases.
+fn inherited_loader_method(
+    rt: &mut Rt,
+    this: Value,
+    key: &'static TypeKey,
+    name: &'static str,
+) -> PyResult<Option<Value>> {
+    // SAFETY: native methods receive the current interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    let Some(native) = vm.registered_type(key) else {
+        return Ok(None);
+    };
+    let ty = vm.rt.type_of(this);
+    if ty == native
+        || !objects::mro::is_subtype(ty, native)
+        || vm.state(&LOADERS_GRAFTED) != Value::TRUE
+    {
+        return Ok(None);
+    }
+    let name = intern::intern_static(&mut vm.rt, name)?;
+    let name = Gc::<Str>::downcast(name).expect("interned name");
+    let (method, _) = objects::descr::super_lookup(&mut vm.rt, native, this, name, false)?;
+    Ok(Some(method))
 }
 
 fn find_spec(vm: &mut VmThread, name: Value, path: Value, target: Value) -> PyResult<Value> {
@@ -1793,7 +1873,7 @@ fn new_file_finder(vm: &mut VmThread, path: Value) -> PyResult<Value> {
         .registered_type(&FILE_FINDER_TYPE)
         .expect("installed file finder");
     let object = instance::new(&mut vm.rt, ty)?;
-    let mut args = [path, Value::NONE, Value::NONE, Value::NONE];
+    let mut args = [path, Value::NONE, Value::NONE, Value::NONE, Value::NONE];
     let mut count = 1;
     for detail in default_loader_details(vm)?
         .into_iter()
@@ -2430,6 +2510,10 @@ static NAMESPACE_LOADER_TYPE: TypeKey = TypeKey::new("NamespaceLoader");
 static NAMESPACE_PATH_TYPE: TypeKey = TypeKey::new("NamespacePath");
 static BUILTIN_IMPORTER_TYPE: TypeKey = TypeKey::new("BuiltinImporter");
 static EXTENSION_LOADER_TYPE: TypeKey = TypeKey::new("ExtensionFileLoader");
+static SOURCELESS_LOADER_TYPE: TypeKey = TypeKey::new("SourcelessFileLoader");
+/// `True` once `_frozen_importlib_external` made the native file loaders CPython's classes
+/// ([`graft_loader`]).
+static LOADERS_GRAFTED: StateKey = StateKey::new("import.loaders_grafted");
 
 /// The extension-module suffixes of the C API: those `_imp.create_dynamic` loads, and CPython's
 /// own, which the default file finder matches after source files so that importing such a
@@ -2451,8 +2535,9 @@ pub fn set_extension_suffixes(loadable: &'static [&'static str], foreign: &'stat
 }
 
 /// The default file finder's `(loader, suffixes)` details in CPython's order: extension
-/// modules, source files, then the refused CPython binaries (`None` for an empty group).
-fn default_loader_details(vm: &mut VmThread) -> PyResult<[Value; 3]> {
+/// modules, source files, the refused CPython binaries (`None` for an empty group), then
+/// sourceless bytecode (`.pyc`).
+fn default_loader_details(vm: &mut VmThread) -> PyResult<[Value; 4]> {
     let source = register_metadata_type(
         vm,
         &SOURCE_LOADER_TYPE,
@@ -2464,8 +2549,19 @@ fn default_loader_details(vm: &mut VmThread) -> PyResult<[Value; 3]> {
     let suffix = intern::intern_static(&mut vm.rt, ".py")?;
     let suffixes = tuple::from_slice(&mut vm.rt, &[suffix])?;
     let source = tuple::from_slice(&mut vm.rt, &[source, suffixes])?;
+    let sourceless = register_metadata_type(
+        vm,
+        &SOURCELESS_LOADER_TYPE,
+        "SourcelessFileLoader",
+        "_frozen_importlib_external",
+        SOURCELESS_METHODS,
+    )?
+    .value(&vm.rt);
+    let suffix = intern::intern_static(&mut vm.rt, ".pyc")?;
+    let suffixes = tuple::from_slice(&mut vm.rt, &[suffix])?;
+    let sourceless = tuple::from_slice(&mut vm.rt, &[sourceless, suffixes])?;
     let Some(groups) = EXTENSION_SUFFIXES.get().copied() else {
-        return Ok([Value::NONE, source, Value::NONE]);
+        return Ok([Value::NONE, source, Value::NONE, sourceless]);
     };
     let extension = register_metadata_type(
         vm,
@@ -2475,7 +2571,7 @@ fn default_loader_details(vm: &mut VmThread) -> PyResult<[Value; 3]> {
         EXTENSION_METHODS,
     )?
     .value(&vm.rt);
-    let mut details = [Value::NONE, source, Value::NONE];
+    let mut details = [Value::NONE, source, Value::NONE, sourceless];
     for (slot, group) in [(0, groups.loadable), (2, groups.foreign)] {
         if group.is_empty() {
             continue;
@@ -2943,7 +3039,7 @@ fn create_native(vm: &mut VmThread, name: &str) -> PyResult<Value> {
         {
             return reload_builtin(vm, name, original);
         }
-        let value = (entry.init)(vm)?;
+        let value = vm.init_native(name, entry.init)?;
         if Gc::<module::Module>::downcast(value).is_none() {
             return Err(vm.rt.raise(
                 Exc::SystemError,
@@ -3179,6 +3275,24 @@ fn builtin_is_package(rt: &mut Rt, _this: Value, name: Value) -> PyResult<Value>
 /// script).
 pub(crate) fn main_source_loader(vm: &mut VmThread, name: Value, path: Value) -> PyResult<Value> {
     new_loader(vm, name, path, LoaderKind::Source)
+}
+
+/// A `SourcelessFileLoader(name, path)` (`__main__.__loader__` of a `.pyc` run as a script,
+/// CPython's `set_main_loader`); its constructor imports `_frozen_importlib_external`.
+pub(crate) fn main_sourceless_loader(
+    vm: &mut VmThread,
+    name: Value,
+    path: Value,
+) -> PyResult<Value> {
+    let class = register_metadata_type(
+        vm,
+        &SOURCELESS_LOADER_TYPE,
+        "SourcelessFileLoader",
+        "_frozen_importlib_external",
+        SOURCELESS_METHODS,
+    )?
+    .value(&vm.rt);
+    object_call::call(&mut vm.rt, class, &[name, path], Value::NONE)
 }
 
 /// The native `BuiltinImporter` class (`__main__.__loader__` of `-c`, `-m` and stdin).
@@ -3593,6 +3707,14 @@ static SOURCE_METHODS: &[MethodDef] = &[
         NativeFn::OneArg(loader_resource_reader),
     ),
 ];
+/// The native `SourcelessFileLoader`: a constructor only; everything else is CPython's
+/// (`SourcelessFileLoader.get_code` reads x2's own `.pyc` format, `marshal` with
+/// `MAGIC_NUMBER`; a CPython `.pyc` fails its magic-number check with `ImportError`).
+static SOURCELESS_METHODS: &[MethodDef] = &[
+    MethodDef::new(NativeFn::Keywords(metadata_new)),
+    MethodDef::method("__init__", NativeFn::Keywords(sourceless_loader_constructor)),
+    MethodDef::getset("__dict__", attrs::dict_get, attrs::dict_set),
+];
 static NAMESPACE_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(metadata_new)),
     MethodDef::method("__init__", NativeFn::Keywords(namespace_loader_constructor)),
@@ -3642,6 +3764,20 @@ fn source_loader_constructor(
         "FileLoader.__init__",
     )?;
     source_loader_init(rt, this, &values)
+}
+
+/// `SourcelessFileLoader(fullname, path)`: imports `_frozen_importlib_external` first, which
+/// gives the class CPython's methods ([`graft_loader`]).
+fn sourceless_loader_constructor(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    kw: Value,
+) -> PyResult<Value> {
+    // SAFETY: native methods receive the current interpreter's runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    find_and_load(vm, FROZEN_BOOTSTRAP[1])?;
+    source_loader_constructor(&mut vm.rt, this, args, kw)
 }
 
 fn file_finder_constructor(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResult<Value> {
@@ -3874,6 +4010,9 @@ fn loader_filename(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     get_attr(rt, this, "path")
 }
 fn loader_source(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
+    if let Some(method) = inherited_loader_method(rt, this, &SOURCE_LOADER_TYPE, "get_source")? {
+        return object_call::call(rt, method, &[name], Value::NONE);
+    }
     let path = loader_filename(rt, this, name)?;
     let path = text(path).unwrap_or_default();
     let raw = std::fs::read(&path).map_err(|error| os_error(rt, error, Path::new(&path)))?;
@@ -3883,6 +4022,9 @@ fn loader_source(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     string::from_str(&mut vm.rt, &text)
 }
 fn loader_code(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
+    if let Some(method) = inherited_loader_method(rt, this, &SOURCE_LOADER_TYPE, "get_code")? {
+        return object_call::call(rt, method, &[name], Value::NONE);
+    }
     let path = loader_filename(rt, this, name)?;
     let path = text(path).unwrap_or_default();
     let module_name = get_attr(rt, this, "name").ok().and_then(text);
@@ -3901,6 +4043,9 @@ fn loader_code(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     Ok(vm.load_code(&unit)?.value(&vm.rt))
 }
 fn loader_is_package(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
+    if let Some(method) = inherited_loader_method(rt, this, &SOURCE_LOADER_TYPE, "is_package")? {
+        return object_call::call(rt, method, &[name], Value::NONE);
+    }
     let path = loader_filename(rt, this, name)?;
     let path = text(path).unwrap_or_default();
     if name.is_none() {
@@ -3919,6 +4064,10 @@ const fn loader_create_module(_rt: &mut Rt, _this: Value, _spec: Value) -> PyRes
     Ok(Value::NONE)
 }
 fn loader_exec_module(rt: &mut Rt, this: Value, module: Value) -> PyResult<Value> {
+    if let Some(method) = inherited_loader_method(rt, this, &SOURCE_LOADER_TYPE, "exec_module")?
+    {
+        return object_call::call(rt, method, &[module], Value::NONE);
+    }
     let key = rt.name(Name::DunderName);
     let name = attribute::getattr(rt, module, key)?;
     loader_check(rt, this, name)?;
@@ -3968,7 +4117,8 @@ fn point_sysconfig_at_x2_headers(vm: &mut VmThread, module: Value, path: &Path) 
     Ok(())
 }
 
-/// After the pinned stdlib's `dis.py` executes, lets `_x2` install x2 listings (ADR 0081).
+/// After the pinned stdlib's `dis.py` executes, lets `_x2` install its view of x2 code
+/// (ADR 0094).
 fn install_stdlib_listing(vm: &mut VmThread, module: Value, path: &Path) -> PyResult<()> {
     if path.file_name().is_none_or(|name| name != "dis.py")
         || path.parent() != Some(default_stdlib_path().as_path())
@@ -3980,16 +4130,11 @@ fn install_stdlib_listing(vm: &mut VmThread, module: Value, path: &Path) -> PyRe
     call::call_value(vm, install, &[module], Value::NONE)?;
     Ok(())
 }
+/// `FileLoader.get_data(path)` of the source and extension loaders: CPython opens
+/// `str(path)` (`_io.open_code`), so a `pathlib.Path` works.
 fn loader_get_data(rt: &mut Rt, _this: Value, path: Value) -> PyResult<Value> {
-    let Some(path) = text(path) else {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format_args!(
-                "expected str, bytes or os.PathLike object, not {}",
-                rt.type_name(path)
-            ),
-        ));
-    };
+    let path = repr::to_str(rt, path)?;
+    let path = text(path).unwrap_or_default();
     let raw = std::fs::read(&path).map_err(|error| os_error(rt, error, Path::new(&path)))?;
     objects::bytes::from_bytes(rt, &raw)
 }

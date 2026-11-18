@@ -177,7 +177,11 @@ fn each_thread_state_runs_frames_on_its_own_value_stack() {
     for (driver, step) in MODES {
         let mut vm = start(config(driver, step, true));
         let main = main_state(&vm);
-        let other = vm.register_thread(ThreadState::new(1 << 20, 7).expect("thread state"));
+        let mut state = ThreadState::new(1 << 20, 7).expect("thread state");
+        // As `threads::run` does before a state runs Python: without it the state's native
+        // recursion budget is 0 bytes below where it was made.
+        state.bind_current_thread(1 << 20);
+        let other = vm.register_thread(state);
         let identity = make_function(
             &mut vm,
             &function_unit(

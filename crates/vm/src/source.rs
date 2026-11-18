@@ -197,6 +197,10 @@ pub fn compile_text_in(
     let (result, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
         compiler::compile_source(text, mode, filename, *options)
     });
+    let result = match (result, named_escape_check(vm)) {
+        (Ok(_), Some(error)) => Err(error),
+        (result, _) => result,
+    };
     let failure = match warn_compile(vm, &warnings, filename, module, false)? {
         Some(error) => Err(error),
         None => result,
@@ -204,6 +208,70 @@ pub fn compile_text_in(
     failure.map_err(|error| {
         let raised = syntax_error(vm, error, text, filename);
         set_syntax_metadata(vm, text, mode);
+        raised
+    })
+}
+
+/// Imports `unicodedata` after a parse that decoded a `\N` escape, as CPython's escape
+/// decoder does at the first one (the module is then in `sys.modules`).
+///
+/// Returns the `SyntaxError` CPython raises at that literal when the import fails
+/// (`sys.modules['unicodedata'] = None`); a parse without `\N` escapes imports nothing.
+pub fn named_escape_check(vm: &mut VmThread) -> Option<SyntaxError> {
+    let error = parse::take_named_escape()?;
+    let imported = (|| -> PyResult<()> {
+        let name = intern::intern_static(&mut vm.rt, "unicodedata")?;
+        let level = Value::int(0).expect("level 0");
+        import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, level).map(drop)
+    })();
+    if imported.is_ok() {
+        return None;
+    }
+    vm.rt.clear_exception();
+    Some(error)
+}
+
+/// Statements the interactive loop has compiled past parsing (CPython's
+/// `interp->_interactive_src_count`).
+static INTERACTIVE_SOURCES: AtomicU64 = AtomicU64::new(0);
+
+/// Compiles one statement of the interactive loop in `single` mode, as CPython's `run_mod`
+/// does with interactive source.
+///
+/// A statement that parses becomes code named `<filename-N>` (`<stdin-0>`, `<stdin-1>`, …,
+/// which tracebacks show as `filename`); its symbol-table and compiler errors carry that
+/// name and take their line from `text`. Parser errors keep `filename`.
+pub fn compile_interactive(
+    vm: &mut VmThread,
+    text: &str,
+    filename: &str,
+    options: &Options,
+) -> PyResult<CodeUnit> {
+    let generation = INTERACTIVE_SOURCES.load(Ordering::Relaxed);
+    let interactive = format!("{}-{generation}>", filename.strip_suffix('>').unwrap_or(filename));
+    let (result, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
+        compiler::compile_source(text, Mode::Interactive, &interactive, *options)
+    });
+    let result = match (result, named_escape_check(vm)) {
+        (Ok(_), Some(error)) => Err(error),
+        (result, _) => result,
+    };
+    if !result.as_ref().is_err_and(|error| error.source_text) {
+        INTERACTIVE_SOURCES.fetch_add(1, Ordering::Relaxed);
+    }
+    let failure = match warn_compile(vm, &warnings, filename, Value::NONE, false)? {
+        Some(error) => Err(error),
+        None => result,
+    };
+    failure.map_err(|mut error| {
+        let name = if error.source_text {
+            filename
+        } else {
+            error.source_text = true;
+            interactive.as_str()
+        };
+        let raised = syntax_error(vm, error, text, name);
+        set_syntax_metadata(vm, text, Mode::Interactive);
         raised
     })
 }
@@ -312,6 +380,15 @@ pub enum InputState {
 /// Classifies `text` parsed in `mode` (see [`InputState`]); `dont_imply_dedent` is
 /// `PyCF_DONT_IMPLY_DEDENT`.
 pub fn input_state(text: &str, mode: Mode, dont_imply_dedent: bool) -> InputState {
+    classify(text, mode, dont_imply_dedent).0
+}
+
+/// [`input_state`], with the parse error and the warnings the parser issued before it.
+fn classify(
+    text: &str,
+    mode: Mode,
+    dont_imply_dedent: bool,
+) -> (InputState, Option<SyntaxError>, Vec<CompileWarning>) {
     if mode == Mode::Interactive && dont_imply_dedent && !text.ends_with('\n') {
         let lexed = lex::tokenize_prefix(text);
         let end = u32::try_from(text.len()).unwrap_or(u32::MAX);
@@ -320,18 +397,40 @@ pub fn input_state(text: &str, mode: Mode, dont_imply_dedent: bool) -> InputStat
                 token.kind == frontend::token::TokenKind::Dedent && token.span.lo >= end
             })
         {
-            return InputState::OpenBlock;
+            return (InputState::OpenBlock, None, Vec::new());
         }
     }
-    match parse::parse(text, mode) {
-        Ok(_) => InputState::Parses,
-        Err(error) if needs_more_input(&error, text) => InputState::NeedsMore,
-        Err(_) => InputState::Invalid,
+    let (result, warnings) = parse::parse_with_warnings(text, mode);
+    match result {
+        Ok(_) => (InputState::Parses, None, warnings),
+        Err(error) => {
+            let state = if needs_more_input(&error, text, mode) {
+                InputState::NeedsMore
+            } else {
+                InputState::Invalid
+            };
+            (state, Some(error), warnings)
+        }
     }
 }
 
-/// True when `error` (from parsing `text`) is CPython's "end of source" case.
-fn needs_more_input(error: &SyntaxError, text: &str) -> bool {
+/// Whether a single-quoted literal starting at `literal` runs to the end of the input:
+/// only `\`-escaped newlines continue it. `padded` input ends with a newline CPython adds
+/// (`exec` input), which ends the literal unless a backslash escapes it.
+fn reaches_end(literal: &[u8], padded: bool) -> bool {
+    let mut index = 0;
+    while index < literal.len() {
+        match literal[index] {
+            b'\\' => index += 2,
+            b'\n' => return false,
+            _ => index += 1,
+        }
+    }
+    !padded || index > literal.len()
+}
+
+/// True when `error` (from parsing `text` in `mode`) is CPython's "end of source" case.
+fn needs_more_input(error: &SyntaxError, text: &str, mode: Mode) -> bool {
     let message = error.message.as_ref();
     if matches!(
         message,
@@ -344,13 +443,17 @@ fn needs_more_input(error: &SyntaxError, text: &str) -> bool {
     let at = (error.span.lo as usize).min(text.len());
     if message.starts_with("unterminated ") {
         let literal = text[at..].trim_start_matches(|ch: char| ch.is_ascii_alphabetic());
-        return literal.starts_with("'''")
-            || literal.starts_with("\"\"\"")
-            || !text[at..].contains('\n');
+        if literal.starts_with("'''") || literal.starts_with("\"\"\"") {
+            return true;
+        }
+        // CPython's f/t-string tokenizer reports a single-quoted literal cut by the end of
+        // the input as an error, not as incomplete input.
+        let padded = mode == Mode::Module && !text.ends_with('\n');
+        return !message.starts_with("unterminated f-string")
+            && !message.starts_with("unterminated t-string")
+            && reaches_end(literal.as_bytes(), padded);
     }
-    at >= text.len()
-        && (error.kind == SyntaxErrorKind::Syntax
-            || message.starts_with("expected an indented block"))
+    error.end_of_input.is_some()
 }
 
 /// Applies `compile()`'s `PyCF_DONT_IMPLY_DEDENT` and `PyCF_ALLOW_INCOMPLETE_INPUT` to
@@ -375,10 +478,13 @@ pub fn check_incomplete_input(
     if !dont_imply_dedent && !allow_incomplete {
         return Ok(());
     }
-    let state = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
-        input_state(text, mode, dont_imply_dedent)
+    let (state, error, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
+        classify(text, mode, dont_imply_dedent)
     });
-    let (line_number, last_line) = text
+    // `exec` input is tokenized with a final newline added: the location counts it.
+    let padded = (mode == Mode::Module && !text.ends_with('\n')).then(|| format!("{text}\n"));
+    let shown = padded.as_deref().unwrap_or(text);
+    let (mut line_number, mut last_line) = shown
         .split_inclusive('\n')
         .enumerate()
         .last()
@@ -389,13 +495,42 @@ pub fn check_incomplete_input(
         InputState::OpenBlock if !allow_incomplete => false,
         InputState::OpenBlock | InputState::NeedsMore => true,
     };
+    // The parser issued its warnings before it met the end of the input.
+    if let Some(failure) = warn_compile(vm, &warnings, filename, Value::NONE, false)? {
+        return Err(syntax_error(vm, failure, text, filename));
+    }
     let (class, message, offset, end_offset) = if incomplete {
-        (
-            Exc::IncompleteInputError,
-            "incomplete input",
-            last_line.chars().count() as i64,
-            -1,
-        )
+        let mut offset = last_line.chars().count() as i64;
+        let mut end_offset = -1;
+        match &error {
+            // A literal cut by the end of the input sits at its start; its text runs to the
+            // end.
+            Some(error) if error.message.starts_with("unterminated ") => {
+                let start = line_start(shown, error.line);
+                let lo = (error.span.lo as usize).clamp(start, shown.len());
+                line_number = i64::from(error.line);
+                last_line = &shown[start..];
+                offset = shown[start..lo].chars().count() as i64 + 1;
+            }
+            // The first pass stopped at a token ending the last line (`x = 1 2` in `single`
+            // mode): CPython reports its range.
+            Some(SyntaxError {
+                end_of_input: Some(token),
+                ..
+            }) if !token.is_empty() => {
+                let start = shown.len() - last_line.len();
+                let column = |at: u32| {
+                    shown
+                        .get(start..at as usize)
+                        .map_or(0, |prefix| prefix.chars().count()) as i64
+                        + 1
+                };
+                offset = column(token.lo);
+                end_offset = column(token.hi);
+            }
+            _ => {}
+        }
+        (Exc::IncompleteInputError, "incomplete input", offset, end_offset)
     } else {
         (Exc::SyntaxError, "invalid syntax", 0, 0)
     };
@@ -485,10 +620,14 @@ pub fn syntax_error(vm: &mut VmThread, error: SyntaxError, text: &str, filename:
     let line = text.get(start..end).unwrap_or("");
     let lo = (error.span.lo as usize).clamp(start, end);
     let hi = (error.span.hi as usize).clamp(lo, end);
+    // CPython reports a stray character after `\` at that character, with no end.
+    let after_backslash =
+        error.message.as_ref() == "unexpected character after line continuation character";
     let offset = text
         .get(start..lo)
         .map_or(0, |prefix| prefix.chars().count()) as i64
-        + 1;
+        + 1
+        + i64::from(after_backslash && lo + 1 < text.len());
     let mut end_offset = text
         .get(start..hi)
         .map_or(offset - 1, |prefix| prefix.chars().count() as i64)
@@ -505,7 +644,7 @@ pub fn syntax_error(vm: &mut VmThread, error: SyntaxError, text: &str, filename:
     } else {
         Some(format!("{line}\n"))
     };
-    if error.message.ends_with("was never closed") {
+    if error.message.ends_with("was never closed") || after_backslash {
         end_offset = 0;
     } else if error.message.as_ref() == "unexpected EOF while parsing" {
         // The EOF token's column is -1.
@@ -786,7 +925,10 @@ fn registry_decode(vm: &mut VmThread, encoding: &str, data: &[u8]) -> PyResult<S
         if let Some(flag) = attribute::getattr_opt(&mut vm.rt, info, text_flag)?
             && !number::truthy(&mut vm.rt, flag)?
         {
-            return Err(vm.rt.raise(Exc::LookupError, format_args!("'{encoding}' is not a text encoding; use codecs.decode() to handle arbitrary codecs")));
+            return Err(vm.rt.raise(
+                Exc::LookupError,
+                format_args!("'{encoding}' is not a text encoding{NON_TEXT_HINT}"),
+            ));
         }
         let Some(info) = Gc::<tuple::Tuple>::downcast(info).filter(|info| tuple::len(*info) == 4)
         else {
@@ -833,6 +975,10 @@ fn unicode_text(rt: &mut Rt, mut value: Value) -> PyResult<String> {
     }
 }
 
+/// The advice `registry_decode` appends to its non-text codec error, which a script file's
+/// tokenizer (CPython's `fp_setreadl`) does not give.
+const NON_TEXT_HINT: &str = "; use codecs.decode() to handle arbitrary codecs";
+
 fn decoder_error(
     vm: &mut VmThread,
     kind: SourceKind<'_>,
@@ -843,13 +989,32 @@ fn decoder_error(
     let invalid = vm.rt.pending_matches(Exc::UnicodeDecodeError);
     let wrapped =
         file || vm.rt.pending_matches(Exc::ValueError) || vm.rt.pending_matches(Exc::LookupError);
+    let lookup = vm.rt.pending_matches(Exc::LookupError);
     let exception = vm.rt.take_exception();
     if !wrapped {
         *propagated = Some(exception);
         return DecodeError::Other { message: "".into() };
     }
     if file && !invalid {
-        return DecodeError::Other { message: "".into() };
+        if !lookup {
+            return DecodeError::Other { message: "".into() };
+        }
+        // A script file names an unknown codec `unknown encoding: X`, a non-text one
+        // `'X' is not a text encoding`.
+        let message = repr::to_str(&mut vm.rt, exception)
+            .and_then(|message| unicode_text(&mut vm.rt, message));
+        return match message {
+            Ok(message) => match message.strip_suffix(NON_TEXT_HINT) {
+                Some(message) => DecodeError::Other {
+                    message: message.into(),
+                },
+                None => DecodeError::UnknownEncoding,
+            },
+            Err(_) => {
+                vm.rt.clear_exception();
+                DecodeError::UnknownEncoding
+            }
+        };
     }
     if !file {
         let wrapped = repr::to_str(&mut vm.rt, exception).and_then(|message| {

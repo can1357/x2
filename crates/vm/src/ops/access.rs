@@ -475,12 +475,20 @@ pub unsafe fn SET_ITEM_K(st: &mut St, o: impl Operands) -> Ctl {
     if let Some(list) = Gc::<List>::exact(object) {
         if let Some(index) = list::index_for(list, key) {
             // An owner the barrier must remember stores in the generic variant (D8).
-            if watched_store(list.header_ptr(), value) {
+            let watched = watched_store(list.header_ptr(), value);
+            if watched {
                 generic!(st, o);
             }
             // SAFETY: `index` is in range and nothing ran since it was computed; the driver
-            // exclusively owns the thread's runtime.
-            unsafe { list::set_item_unchecked(&*st.th.cast::<Rt>(), list, index, value) };
+            // exclusively owns the thread's runtime, and an unwatched store needs no barrier
+            // (tested just above).
+            unsafe {
+                if watched {
+                    list::set_item_unchecked(&*st.th.cast::<Rt>(), list, index, value);
+                } else {
+                    list::set_item_unwatched(list, index, value);
+                }
+            }
             return Ctl::Next;
         }
         if Gc::<Slice>::downcast(key).is_some() {

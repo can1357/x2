@@ -36,9 +36,10 @@ static NEXT_THREAD_SLOT: AtomicU32 = AtomicU32::new(1);
 /// The state keys whose values belong to each thread rather than to the interpreter
 /// (docs/design/threads.md §3.3): the current `contextvars` context and the C API's saved
 /// ones, the frame objects of the thread's live frames, the lazy-import placeholders the
-/// thread is resolving, and `_asyncio`'s running loop and running task. Named here so the
+/// thread is resolving, `_asyncio`'s running loop and running task, and the trace layer's
+/// list of the thread's trace and profile functions and shadow frames. Named here so the
 /// declaring files stay as they are.
-const PER_THREAD: [&str; 7] = [
+const PER_THREAD: [&str; 8] = [
     "contextvars.context",
     "contextvars.capi_previous",
     "traceback.live_frames",
@@ -46,6 +47,7 @@ const PER_THREAD: [&str; 7] = [
     "import.lazy_resolving",
     "asyncio.running_loop",
     "asyncio.running_task",
+    "trace.roots",
 ];
 
 /// Whether `a` and `b` are the same text (usable in `const` declarations).

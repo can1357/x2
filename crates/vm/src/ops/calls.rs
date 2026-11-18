@@ -204,19 +204,23 @@ enum Window {
 
 /// `CALL_METHOD_NATIVE` `aux` flag beside the window: the cached descriptor is `list.append`
 /// called with one argument, so a receiver that is an exact list with spare capacity gets
-/// the append inline (`list::append_within_capacity`), a leaf with no call.
+/// the append inline (`list::append_unwatched`), a leaf with no call.
 pub const AUX_LIST_APPEND: u32 = 1 << 10;
 
 /// The `aux` window word of a `NO_SELF` method call site (`Window::NoSelf`).
 pub const AUX_NO_SELF: u32 = Window::NoSelf as u32;
 
-const NATIVE_FUNCTION: u32 = 0;
+/// The `aux` word of a `CALL_NATIVE` site that calls a cached builtin function
+/// ([`native_cached`] with this kind).
+pub const NATIVE_FUNCTION: u32 = 0;
 const NATIVE_CLASS: u32 = 1;
-const CLASS_PY_INIT: u32 = 2;
+/// The `aux` word of a `CALL_NATIVE` site that constructs a class through `object.__new__`
+/// and a Python `__init__` run as a `CONT_INIT` frame (`call::class_from_frame`).
+pub const CLASS_PY_INIT: u32 = 2;
 const CLASS_ALLOCATE_ONLY: u32 = 3;
 /// A one-argument call of the builtin `len` ([`Intrinsic::Len`]): a `NATIVE_FUNCTION` plan
 /// whose fast variant answers an exact str, list, tuple or dict inline (see [`intrinsic`]).
-const NATIVE_LEN: u32 = 4;
+pub const NATIVE_LEN: u32 = 4;
 /// A one-argument call of the builtin `ord` ([`Intrinsic::Ord`]): a `NATIVE_FUNCTION` plan
 /// whose fast variant answers an exact one-character str inline.
 pub const NATIVE_ORD: u32 = 5;
@@ -1208,11 +1212,10 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             {
                 // SAFETY: B+1 is the verified first argument of the method window.
                 let item = unsafe { st.r(o.b() + 1) };
-                // SAFETY: `st.th` is the running runtime, borrowed only for this check.
-                let rt = unsafe { &*st.th.cast::<Rt>() };
                 // The append allocates nothing.
                 if !watched_store(list.header_ptr(), item)
-                    && list::append_within_capacity(rt, list, item)
+                    // SAFETY: the store needs no barrier (tested just before).
+                    && unsafe { list::append_unwatched(list, item) }
                 {
                     // SAFETY: A is a verified register.
                     unsafe { st.w(o.a(), Value::NONE) };

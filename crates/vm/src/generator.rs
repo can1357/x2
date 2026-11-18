@@ -824,12 +824,6 @@ fn alloc_object(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<
     // Nothing below allocates: the object is complete before anything can trace it again.
     object.nslots.set(count);
     object.image_top.set(0);
-    // Every image slot holds a value from the start (`UNBOUND`, a dead slot before the first
-    // run), so raising the initialised top never exposes uninitialised memory: a JIT exit
-    // suspends a generator its trace created and ran inline at a live top above the slots it
-    // writes (`exit::restore_generator`, fast exit blocks, seeded side-trace heads; numpy's
-    // `test_warnings` collected a stale word of a fresh `ast.iter_fields` image as a dict).
-    object.fill_image(0, nslots);
     rt.barrier_object(object.header_ptr());
     object.func.set(Value::heap(Kind::Func, function.as_ptr()));
     object.name.set(function.field(FunctionField::Name));
@@ -847,6 +841,13 @@ fn alloc_object(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<
         register_finalizer(rt, object);
     }
     Ok(object)
+}
+
+/// Registers `object` for finalization as a suspension does when it must be (an async
+/// generator, or a suspension inside a handler): JIT traces that suspend an inlined body call
+/// this where the interpreter's `suspend` would register it. Idempotent.
+pub fn register_for_finalization(rt: &mut Rt, object: AnyGen) {
+    register_finalizer(rt, object);
 }
 
 /// Registers `object` with the heap's finalizer list, once.

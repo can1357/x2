@@ -1,9 +1,11 @@
 //! Builds the CPython C modules vendored under `capi/modules/` into extension files (ADR 0082).
 //!
-//! Each module is compiled with the system C compiler against `capi/include` and linked as
-//! `<name><EXT_SUFFIX>` into `$OUT_DIR/lib-dynload`, whose path reaches `program.rs` as
-//! `X2_DYNLOAD_DIR`. A module whose external library is absent for the target is skipped with
-//! a warning, so importing it raises `ModuleNotFoundError` as on a CPython built without it.
+//! Each module is compiled with the system C compiler against `capi/include`, linked as
+//! `<name><EXT_SUFFIX>` into `$OUT_DIR/lib-dynload` and copied to `<profile dir>/lib-dynload`,
+//! where `vm::program::dynload_directory` finds it. No path of the build tree reaches the `vm`
+//! crate (`vm::program::BuildTree`). A module whose external library is absent for the target is
+//! skipped with a warning, so importing it raises `ModuleNotFoundError` as on a CPython built
+//! without it.
 
 use std::env;
 use std::fs;
@@ -104,16 +106,15 @@ struct Flags {
     ldflags: Vec<String>,
 }
 
-/// Compiles every module whose dependencies resolve and exports `X2_DYNLOAD_DIR`.
+/// Compiles every module whose dependencies resolve and publishes them beside the binaries.
 pub fn build(root: &Path) {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo supplies OUT_DIR"));
     let dynload = out.join("lib-dynload");
     fs::create_dir_all(&dynload).expect("create $OUT_DIR/lib-dynload");
-    println!("cargo:rustc-env=X2_DYNLOAD_DIR={}", dynload.display());
     let modules_dir = root.join("capi/modules");
     let include = root.join("capi/include");
-    println!("cargo:rerun-if-changed={}", modules_dir.display());
-    println!("cargo:rerun-if-changed={}", include.display());
+    println!("cargo:rerun-if-changed={}/capi/modules", crate::ROOT);
+    println!("cargo:rerun-if-changed={}/capi/include", crate::ROOT);
     for var in ["CC", "X2_OPENSSL_DIR", "OPENSSL_DIR"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
@@ -198,16 +199,24 @@ pub fn build(root: &Path) {
 }
 
 /// Copies the built modules to `<profile dir>/lib-dynload` (`target/release/lib-dynload`
-/// beside `target/release/x2`), the first place a binary looks for them
-/// (`program::dynload_directory`), so a copied installation needs no build tree. `OUT_DIR` is
-/// `<profile dir>/build/vm-<hash>/out`; nothing is copied when the layout differs.
+/// beside `target/release/x2`), where binaries look for them (`program::dynload_directory`;
+/// `x2` computes the same directory from its own `OUT_DIR`). `OUT_DIR` is
+/// `<profile dir>/build/vm-<hash>/out`, or `<profile dir>/build/vm/<hash>/out` in Cargo's newer
+/// build-directory layout; another layout is reported and nothing is copied.
 fn publish_beside_binaries(out: &Path, dynload: &Path) {
-    let Some(profile) = out.ancestors().nth(3) else {
+    let Some(profile) = out
+        .ancestors()
+        .skip(2)
+        .take(2)
+        .find(|directory| directory.file_name() == Some("build".as_ref()))
+        .and_then(Path::parent)
+    else {
+        println!(
+            "cargo:warning=C stdlib modules not published: no profile directory above {}",
+            out.display()
+        );
         return;
     };
-    if out.parent().and_then(Path::parent).and_then(Path::file_name) != Some("build".as_ref()) {
-        return;
-    }
     let published = profile.join("lib-dynload");
     if fs::create_dir_all(&published).is_err() {
         println!("cargo:warning=cannot create {}", published.display());
@@ -510,19 +519,33 @@ fn probe(
     run(&mut command).is_ok()
 }
 
-/// Locates readline as CPython's `configure` does by default (`readline/readline.h` and
-/// `-lreadline`; on macOS the system libedit answers to both) and runs its readline checks,
-/// whose `HAVE_RL_*` and `Py_RL_STARTUP_HOOK_TAKES_ARGS` results become `-D` flags.
+/// Locates readline as CPython's `configure` does with `--with-readline=readline`
+/// (`readline/readline.h` and `-lreadline`; on macOS the system libedit answers to both), else
+/// as with `--with-readline=editline` (`editline/readline.h`, `-ledit`, `WITH_EDITLINE`; the
+/// only readline headers on hosts with just libedit's development files, such as the Fedora
+/// build box, whose CPython is built that way), and runs its readline checks, whose `HAVE_RL_*`
+/// and `Py_RL_STARTUP_HOOK_TAKES_ARGS` results become `-D` flags.
 fn find_readline(toolchain: &Toolchain, work: &Path) -> Option<Flags> {
-    const INCLUDES: &str =
-        "#include <stdio.h>\n#include <readline/readline.h>\n#include <readline/history.h>\n";
-    let mut flags = Flags {
-        cflags: Vec::new(),
-        ldflags: vec!["-lreadline".to_owned()],
-    };
-    if !probe(toolchain, work, "readline", &flags, true, INCLUDES, "(void)readline(\"\")") {
-        return None;
-    }
+    const CANDIDATES: [(&str, &str, Option<&str>); 2] = [
+        (
+            "#include <stdio.h>\n#include <readline/readline.h>\n#include <readline/history.h>\n",
+            "-lreadline",
+            None,
+        ),
+        (
+            "#include <stdio.h>\n#include <editline/readline.h>\n",
+            "-ledit",
+            Some("-DWITH_EDITLINE=1"),
+        ),
+    ];
+    let (includes, mut flags) = CANDIDATES.iter().find_map(|&(includes, library, define)| {
+        let flags = Flags {
+            cflags: define.map(str::to_owned).into_iter().collect(),
+            ldflags: vec![library.to_owned()],
+        };
+        probe(toolchain, work, "readline", &flags, true, includes, "(void)readline(\"\")")
+            .then_some((includes, flags))
+    })?;
     let declared = |symbol: &str| {
         format!("#ifndef {symbol}\n(void) {symbol};\n#endif")
     };
@@ -570,12 +593,12 @@ fn find_readline(toolchain: &Toolchain, work: &Path) -> Option<Flags> {
     ];
     let mut defines = Vec::new();
     for (define, link, body, extra) in &checks {
-        let prologue = format!("{INCLUDES}{extra}");
+        let prologue = format!("{includes}{extra}");
         if probe(toolchain, work, define, &flags, *link, &prologue, body) {
             defines.push(format!("-D{define}=1"));
         }
     }
-    flags.cflags = defines;
+    flags.cflags.extend(defines);
     Some(flags)
 }
 

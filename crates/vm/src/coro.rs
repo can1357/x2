@@ -462,12 +462,12 @@ pub fn asend_type(vm: &VmThread) -> Option<Gc<objects::Type>> {
 }
 
 /// The trailing fields, in field order, of the `async_generator_asend` awaitable that
-/// `__anext__()` (or `asend(None)`) makes for the async generator `target`: the target, the
-/// payload `None`, the initial state and the `throw` operation.
-pub fn fresh_asend_fields(target: Value) -> [Value; 4] {
+/// `asend(payload)` (`__anext__()`: `None`) makes for the async generator `target`: the
+/// target, the payload, the initial state and the `throw` operation.
+pub fn fresh_asend_fields(target: Value, payload: Value) -> [Value; 4] {
     [
         target,
-        Value::NONE,
+        payload,
         Value::int(INITIAL).expect("small state"),
         Value::int(THROW).expect("small operation"),
     ]
@@ -475,6 +475,33 @@ pub fn fresh_asend_fields(target: Value) -> [Value; 4] {
 
 /// The trailing field of an `async_generator_asend` awaitable holding its state.
 pub const ASEND_STATE_FIELD: usize = STATE;
+
+/// The trailing field of an `async_generator_asend` awaitable holding its payload (the value
+/// its first step sends when `None` is sent).
+pub const ASEND_PAYLOAD_FIELD: usize = PAYLOAD;
+
+/// What `asend()`/`__anext__()` do to an async generator before making the awaitable:
+/// `sys.set_asyncgen_hooks`' hooks looked up once (the finalizer stored, `firstiter` called,
+/// which may run Python).
+///
+/// # Errors
+/// What `firstiter` raised.
+pub fn init_agen_hooks(vm: &mut VmThread, object: AnyGen) -> PyResult<()> {
+    init_hooks(vm, object)
+}
+
+/// The async generator `object`, resumed for a plain `asend` step, returned: it is closed
+/// (`ASYNC_CLOSED`, as `async_result` does) and the `StopAsyncIteration` the step raises in its
+/// consumer is returned, not raised (a JIT trace raises it where the consumer's handler takes
+/// it).
+///
+/// # Errors
+/// The exception's construction failed.
+pub fn agen_exhausted(vm: &mut VmThread, object: AnyGen) -> PyResult<Value> {
+    object.set_flags((object.flags() | ASYNC_CLOSED) & !ASYNC_RUNNING);
+    let _ = vm.rt.raise(Exc::StopAsyncIteration, ErrArg::Empty);
+    Ok(vm.rt.take_exception())
+}
 
 /// The state of an `async_generator_asend` awaitable whose step completed.
 pub fn asend_closed_state() -> Value {
@@ -869,12 +896,106 @@ fn anext_close(rt: &mut Rt, this: Value) -> PyResult<Value> {
     call::call(&mut vm.rt, method, &[], Value::NONE)
 }
 
+/// The step of a native awaitable iterator type that returns its result without a
+/// `StopIteration` (CPython's `am_send`), registered by the module that installs the type
+/// ([`register_native_send`]): `SEND` and the JIT step such iterators through it.
+#[derive(Clone, Copy)]
+pub struct NativeSend {
+    /// The iterator type.
+    pub ty: &'static TypeKey,
+    /// Sends a value into the iterator: what it yields, what it returns, or the error.
+    pub send: fn(&mut Rt, Value, Value) -> PyResult<Sent>,
+    /// True when sending `None` now returns (the awaited result is ready) without running
+    /// Python or raising. Reads only.
+    pub ready: fn(&Rt, Value) -> bool,
+    /// The types whose exact instances' `__await__` is native, runs no Python and returns an
+    /// iterator of type [`Self::ty`] (asyncio's `Future` and `Task`).
+    pub awaitables: &'static [&'static TypeKey],
+    /// What `await x` gives now for an exact instance of one of [`Self::awaitables`] whose
+    /// result is ready: the result, with the effects `__await__` and the first send would
+    /// have; `None`, with nothing done, when awaiting it would yield or raise.
+    pub awaited: fn(&mut Rt, Value) -> Option<Value>,
+    /// True when [`Self::awaited`] now gives the result. Reads only.
+    pub await_ready: fn(&Rt, Value) -> bool,
+}
+
+/// Most [`NativeSend`] registrations.
+const NATIVE_SEND_SLOTS: usize = 8;
+
+/// The registered [`NativeSend`] steps, one per type key, in registration order
+/// (process-wide: every interpreter registers the same functions for its own instance of the
+/// type). Written once per slot, read without a lock.
+static NATIVE_SENDS: [std::sync::OnceLock<NativeSend>; NATIVE_SEND_SLOTS] =
+    [const { std::sync::OnceLock::new() }; NATIVE_SEND_SLOTS];
+
+/// The registrations so far.
+fn native_sends() -> impl Iterator<Item = &'static NativeSend> {
+    NATIVE_SENDS.iter().map_while(std::sync::OnceLock::get)
+}
+
+/// Registers the native send step of the iterator type `entry.ty` (once per key).
+///
+/// # Panics
+/// When more than [`NATIVE_SEND_SLOTS`] types register (a fixed set of native modules does).
+pub fn register_native_send(entry: NativeSend) {
+    for slot in &NATIVE_SENDS {
+        if let Some(known) = slot.get() {
+            if core::ptr::eq(known.ty, entry.ty) {
+                return;
+            }
+            continue;
+        }
+        if slot.set(entry).is_ok() {
+            return;
+        }
+        if slot.get().is_some_and(|known| core::ptr::eq(known.ty, entry.ty)) {
+            return;
+        }
+    }
+    panic!("more than {NATIVE_SEND_SLOTS} native send registrations");
+}
+
+/// The native send step of `iterator`, when its exact type registered one.
+pub fn native_send(vm: &VmThread, iterator: Value) -> Option<NativeSend> {
+    if !iterator.is_heap() {
+        return None;
+    }
+    native_sends()
+        .find(|entry| vm.is_registered_exact(iterator, entry.ty))
+        .copied()
+}
+
+/// The registration listing `value`'s exact type among its `awaitables`: [`await_iterator`]
+/// runs no Python for it.
+pub fn native_awaitable(vm: &VmThread, value: Value) -> Option<NativeSend> {
+    if !value.is_heap() {
+        return None;
+    }
+    native_sends()
+        .find(|entry| {
+            entry
+                .awaitables
+                .iter()
+                .any(|&key| vm.is_registered_exact(value, key))
+        })
+        .copied()
+}
+
+/// True when `value` is an exact instance of a type a registered [`NativeSend`] lists in its
+/// `awaitables` ([`native_awaitable`]).
+pub fn is_native_awaitable(vm: &VmThread, value: Value) -> bool {
+    native_awaitable(vm, value).is_some()
+}
+
 /// Drives an arbitrary delegation iterator without discarding `StopIteration.value`.
 pub(crate) fn send_iterator(vm: &mut VmThread, iterator: Value, value: Value) -> PyResult<Sent> {
     if let Some(object) = AnyGen::downcast(iterator)
         && object.kind() != GenKind::AsyncGenerator
     {
         return generator::send(vm, object, value);
+    }
+    if let Some(native) = native_send(vm, iterator) {
+        return (native.send)(&mut vm.rt, iterator, value);
     }
     // A builtin iterator advanced by `next` (sent `None`) never returns a value: its
     // exhaustion is `Returned(None)` without creating and matching a `StopIteration`.

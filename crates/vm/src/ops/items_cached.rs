@@ -327,14 +327,20 @@ pub unsafe fn SET_ITEM_LIST_INT(st: &mut St, o: impl Operands) -> Ctl {
         && let Some(index) = list::index_for(list, key)
     {
         // An owner the barrier must remember stores in the generic variant (D8).
-        if watched_store(list.header_ptr(), value) {
+        let watched = watched_store(list.header_ptr(), value);
+        if watched {
             generic!(st, o);
         }
         // SAFETY: the verified X word is consumed once; `index` is in range and nothing ran
-        // since it was computed; the driver exclusively owns the thread's runtime.
+        // since it was computed; the driver exclusively owns the thread's runtime, and an
+        // unwatched store needs no barrier (tested just above).
         unsafe {
             let _ = st.fetch();
-            list::set_item_unchecked(&*st.th.cast::<Rt>(), list, index, value);
+            if watched {
+                list::set_item_unchecked(&*st.th.cast::<Rt>(), list, index, value);
+            } else {
+                list::set_item_unwatched(list, index, value);
+            }
         }
         return Ctl::Next;
     }

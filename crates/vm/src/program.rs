@@ -402,7 +402,9 @@ pub fn parse_command_line(
                 "help-env" => return Ok(Command::Print(HELP_ENV.to_owned())),
                 "help-xoptions" => return Ok(Command::Print(HELP_XOPTIONS.to_owned())),
                 "help-all" => {
-                    let program = env::args().next().unwrap_or_else(|| "x2".to_owned());
+                    let program = env::args_os()
+                        .next()
+                        .map_or_else(|| "x2".to_owned(), |name| name.to_string_lossy().into_owned());
                     return Ok(Command::Print(format!(
                         "{}\n{HELP_XOPTIONS}\n{HELP_ENV}",
                         help_text(&program)
@@ -650,6 +652,80 @@ pub fn parse_command_line(
         record_file,
         tracemalloc,
     })))
+}
+
+/// How many of the command line's last arguments end `sys.argv` unchanged: those after
+/// the target ([`parse_command_line`] puts `-c`/`-m` in front of them), none when nothing
+/// follows the options (`sys.argv` is then `['']`).
+pub fn trailing_argv(invocation: &Invocation) -> usize {
+    let marker = usize::from(matches!(
+        invocation.target,
+        Target::Command(_) | Target::Module(_)
+    ));
+    if invocation.target == Target::Stdin && invocation.argv == [String::new()] {
+        0
+    } else {
+        invocation.argv.len() - marker
+    }
+}
+
+/// Puts the OS arguments `raw` that are not valid UTF-8 into the last `raw.len()` items of
+/// `sys.argv`, decoded as CPython decodes the command line (`Py_DecodeLocale`: UTF-8 with
+/// `surrogateescape`, so `os.fsencode(sys.argv[i])` gives the bytes back).
+///
+/// # Errors
+/// Whatever reading or storing `sys.argv` raises.
+pub fn decode_os_argv(vm: &mut VmThread, raw: &[std::ffi::OsString]) -> PyResult<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let sys = vm.sys_module();
+    let Some(argv) = sys_attribute(vm, sys, "argv") else {
+        return Ok(());
+    };
+    let length = objects::container::len(&mut vm.rt, argv)?;
+    let Some(first) = length.checked_sub(raw.len()) else {
+        return Ok(());
+    };
+    let errors = intern::intern_static(&mut vm.rt, "surrogateescape")?;
+    for (offset, arg) in raw.iter().enumerate() {
+        if arg.to_str().is_some() {
+            continue;
+        }
+        let text = objects::bytes::decode(&mut vm.rt, arg.as_bytes(), Value::MISSING, errors)?;
+        let index = Value::int((first + offset) as i64).expect("argv index");
+        objects::container::setitem(&mut vm.rt, argv, index, text)?;
+    }
+    Ok(())
+}
+
+/// CPython's error for a `-c` command whose bytes are not valid UTF-8: the command decodes
+/// with `surrogateescape` and `run_command` then fails to encode it back to UTF-8, at the
+/// first run of escaped bytes (positions count characters). `None` for valid UTF-8.
+pub fn undecodable_command(raw: &[u8]) -> Option<String> {
+    let mut characters = 0;
+    // (first escaped character's position, run length, its byte)
+    let mut run: Option<(usize, usize, u8)> = None;
+    for chunk in raw.utf8_chunks() {
+        if let Some((_, length, _)) = &mut run {
+            if !chunk.valid().is_empty() {
+                break;
+            }
+            *length += chunk.invalid().len();
+            continue;
+        }
+        characters += chunk.valid().chars().count();
+        if let Some(&byte) = chunk.invalid().first() {
+            run = Some((characters, chunk.invalid().len(), byte));
+        }
+    }
+    let (start, length, byte) = run?;
+    let what = if length == 1 {
+        format!("character '\\udc{byte:02x}' in position {start}")
+    } else {
+        format!("characters in position {start}-{}", start + length - 1)
+    };
+    Some(format!(
+        "Unable to decode the command from the command line:\nUnicodeEncodeError: 'utf-8' codec can't encode {what}: surrogates not allowed\n"
+    ))
 }
 
 /// Applies one of x2's own long options (`arg` is the option as typed); `--record=FILE`
@@ -900,7 +976,7 @@ fn search_path(
     }
     entries.push(stdlib.to_string_lossy().into_owned());
     entries.push(stdlib.join("lib-dynload").to_string_lossy().into_owned());
-    entries.push(dynload_directory().to_string_lossy().into_owned());
+    entries.extend(dynload_directory().map(|directory| directory.to_string_lossy().into_owned()));
     let first = (!flags.safe_path).then(|| match target {
         Target::Script(script) => script_directory(script),
         Target::Module(_) => cwd.map_or_else(String::new, |cwd| cwd.display().to_string()),
@@ -1092,6 +1168,9 @@ pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
         &FLAGS,
         Value::int(encode_flags(invocation.flags)).expect("flags fit an immediate int"),
     );
+    if invocation.flags.dev_mode {
+        vm.rt.set_codec_dev_mode();
+    }
     let options = dict::new(&mut vm.rt)?;
     vm.set_state(&XOPTIONS, options);
     let table = Gc::<Dict>::downcast(options).expect("dict::new returns a dict");
@@ -1613,15 +1692,43 @@ fn pyvenv_value(config: &str, key: &str) -> Option<String> {
     })
 }
 
+/// Where the tree that built the running executable keeps what x2 reads from it at run time.
+///
+/// The executable records it from its compile-time environment ([`set_build_tree`]) before
+/// starting an interpreter; test binaries record none. Cargo rebuilds nothing when a target
+/// directory moves to another checkout, so a compiled-in path names the tree that last compiled
+/// its crate: kept in the executable's crate, which every change recompiles, it is current after
+/// the first build of a change there. A library crate or a build script's output would keep the
+/// old tree's path far longer.
+#[derive(Debug)]
+pub struct BuildTree {
+    /// The workspace root: `capi/include` and `target/wheels` for `sysconfig`.
+    pub checkout: PathBuf,
+    /// `<profile dir>/lib-dynload`, where `vm`'s build script publishes the C modules.
+    pub dynload: PathBuf,
+}
+
+static BUILD_TREE: std::sync::OnceLock<BuildTree> = std::sync::OnceLock::new();
+
+/// Records the running executable's build tree; calls after the first are ignored.
+pub fn set_build_tree(tree: BuildTree) {
+    let _ = BUILD_TREE.set(tree);
+}
+
+/// The build tree the executable recorded, if any.
+pub fn build_tree() -> Option<&'static BuildTree> {
+    BUILD_TREE.get()
+}
+
 /// The directory of x2's C-built standard-library modules (`_ssl`, `readline`, `_decimal`,
 /// …), the last entry of `sys.path`: found relative to the running binary first, so an
 /// installation copied away from the build tree keeps them.
 ///
 /// Candidates, in order, for the binary's resolved directory and then, in a virtual
 /// environment made with `--copies`, its `pyvenv.cfg` `home`: `<dir>/lib-dynload`,
-/// `<dir>/../lib/x2/lib-dynload`; else the build's output directory.
-pub fn dynload_directory() -> PathBuf {
-    let build = PathBuf::from(env!("X2_DYNLOAD_DIR"));
+/// `<dir>/../lib/x2/lib-dynload`; else the [`build_tree`]'s; `None` without one.
+pub fn dynload_directory() -> Option<PathBuf> {
+    let build = build_tree().map(|tree| tree.dynload.clone());
     let Ok(executable) = env::current_exe() else {
         return build;
     };
@@ -1645,7 +1752,7 @@ pub fn dynload_directory() -> PathBuf {
             ]
         })
         .find(|candidate| candidate.is_dir())
-        .unwrap_or(build)
+        .or(build)
 }
 
 /// True for a regular file with an execute bit.
@@ -1882,7 +1989,8 @@ pub fn base_repl(vm: &mut VmThread) -> PyResult<()> {
                 let Some(source) = pending.take() else {
                     return Ok(());
                 };
-                execute_statement(vm, &format!("{source}\n"))?;
+                let source = format!("{source}\n");
+                execute_statement(vm, &source, &source)?;
                 continue;
             }
         };
@@ -1893,7 +2001,7 @@ pub fn base_repl(vm: &mut VmThread) -> PyResult<()> {
         if statement_needs_more(&source) {
             pending = Some(source);
         } else {
-            execute_statement(vm, &source)?;
+            execute_statement(vm, &source, &format!("{source}\n"))?;
         }
     }
 }
@@ -1920,23 +2028,18 @@ fn is_blank(source: &str) -> bool {
 }
 
 /// Compiles and runs one interactive statement in `__main__`; errors other than
-/// `SystemExit` are printed.
-fn execute_statement(vm: &mut VmThread, source: &str) -> PyResult<()> {
+/// `SystemExit` are printed. `read` is the text the loop read for it, every line with its
+/// newline, which `linecache` keeps for the statement's code.
+fn execute_statement(vm: &mut VmThread, source: &str, read: &str) -> PyResult<()> {
     if is_blank(source) {
         return Ok(());
     }
     let outcome = (|| {
         let options = source::compile_options(vm);
-        let unit = source::compile_text_mode(
-            vm,
-            source,
-            "<stdin>",
-            &options,
-            frontend::ast::Mode::Interactive,
-        )?;
+        let unit = source::compile_interactive(vm, source, "<stdin>", &options)?;
         let code = vm.load_code(&unit)?;
         let code_value = code.value(&vm.rt);
-        register_source(vm, code_value, source, "<stdin>")?;
+        register_source(vm, code_value, read, "<stdin>")?;
         let namespace = main_namespace(vm)?;
         let globals = namespace.value(&vm.rt);
         let builtins = vm.builtins();
@@ -2068,6 +2171,8 @@ fn line_of(text: &str) -> Line {
 enum MainSource<'a> {
     /// A script file at this absolute path.
     File(&'a str),
+    /// A compiled (`.pyc`) script file at this absolute path.
+    Compiled(&'a str),
     /// The program text of `-c`.
     Command(&'a str),
     /// The program read from stdin.
@@ -2098,6 +2203,9 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
             return 2;
         }
     };
+    if is_pyc_file(path, &raw) {
+        return finish(vm, inspect, |vm| run_compiled_main(vm, path, &raw));
+    }
     let raw = if flags(vm).skip_first_line {
         // CPython pushes the first newline back, so line numbers stay the same.
         raw.iter()
@@ -2113,6 +2221,35 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
     finish(vm, inspect, |vm| {
         run_main(vm, &unit, MainSource::File(path))
     })
+}
+
+/// CPython's `maybe_pyc_file`: a `.pyc` name, or a file that starts with the first two bytes
+/// of the magic number.
+fn is_pyc_file(path: &str, raw: &[u8]) -> bool {
+    let magic = source::pyc_magic_number_token().to_le_bytes();
+    path.ends_with(".pyc") || raw.get(..2) == Some(&magic[..2])
+}
+
+/// CPython's `run_pyc_file`: `__main__` gets a `SourcelessFileLoader`, the header must carry
+/// x2's magic number, and the loader's `get_code` (CPython's code: `marshal` after the
+/// 16-byte header) gives the code that runs.
+fn run_compiled_main(vm: &mut VmThread, path: &str, raw: &[u8]) -> PyResult<()> {
+    let namespace = new_main(vm, MainSource::Compiled(path))?;
+    let magic = source::pyc_magic_number_token().to_le_bytes();
+    if raw.get(..4) != Some(&magic[..]) {
+        return Err(vm.rt.raise(Exc::RuntimeError, "Bad magic number in .pyc file"));
+    }
+    let loader_key = vm.rt.name(Name::Loader);
+    let loader = dict::lookup(&mut vm.rt, namespace, loader_key)?
+        .ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "lost __main__.__loader__"))?;
+    let key = intern::intern_static(&mut vm.rt, "get_code")?;
+    let get_code = attribute::getattr(&mut vm.rt, loader, key)?;
+    let name = intern::intern_static(&mut vm.rt, "__main__")?;
+    let code = call::call_value(vm, get_code, &[name], Value::NONE)?;
+    let Some(code) = Gc::<crate::code::Code>::downcast(code) else {
+        return Err(vm.rt.raise(Exc::RuntimeError, "Bad code object in .pyc file"));
+    };
+    exec_main(vm, code, namespace)
 }
 
 /// [`run_script`] for a directory or zip file: the path replaces the script directory as
@@ -2416,6 +2553,10 @@ fn new_main(vm: &mut VmThread, main_source: MainSource<'_>) -> PyResult<Gc<Dict>
             let path = string::from_str(&mut vm.rt, path)?;
             import::main_source_loader(vm, name, path)?
         }
+        MainSource::Compiled(path) => {
+            let path = string::from_str(&mut vm.rt, path)?;
+            import::main_sourceless_loader(vm, name, path)?
+        }
         MainSource::Command(_)
         | MainSource::Stdin
         | MainSource::Module
@@ -2439,7 +2580,9 @@ fn new_main(vm: &mut VmThread, main_source: MainSource<'_>) -> PyResult<Gc<Dict>
     let builtins_key = vm.rt.name(Name::Builtins);
     dict::setitem(&mut vm.rt, namespace, builtins_key, builtins)?;
     let file = match main_source {
-        MainSource::File(path) => Some(string::from_str(&mut vm.rt, path)?),
+        MainSource::File(path) | MainSource::Compiled(path) => {
+            Some(string::from_str(&mut vm.rt, path)?)
+        }
         MainSource::Stdin => Some(intern::intern_static(&mut vm.rt, "<stdin>")?),
         MainSource::Command(_) | MainSource::Module | MainSource::Interactive => None,
     };
@@ -2458,10 +2601,20 @@ fn new_main(vm: &mut VmThread, main_source: MainSource<'_>) -> PyResult<Gc<Dict>
 fn run_main(vm: &mut VmThread, unit: &CodeUnit, main_source: MainSource<'_>) -> PyResult<()> {
     let code = vm.load_code(unit)?;
     let namespace = new_main(vm, main_source)?;
-    let code_value = code.value(&vm.rt);
     if let MainSource::Command(text) = main_source {
+        let code_value = code.value(&vm.rt);
         register_source(vm, code_value, text, "<string>")?;
     }
+    exec_main(vm, code, namespace)
+}
+
+/// Runs `code` with `__main__`'s `namespace` as globals and locals.
+fn exec_main(
+    vm: &mut VmThread,
+    code: Gc<crate::code::Code>,
+    namespace: Gc<Dict>,
+) -> PyResult<()> {
+    let code_value = code.value(&vm.rt);
     let globals = namespace.value(&vm.rt);
     let builtins = if vm.builtins().is_dict() {
         vm.builtins()

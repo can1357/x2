@@ -16,7 +16,7 @@
 use core::cell::Cell;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,7 @@ thread_local! {
 }
 
 /// The thread state the calling OS thread runs, or null.
+#[inline]
 pub fn current_thread_state() -> *mut ThreadState {
     CURRENT.with(Cell::get)
 }
@@ -74,6 +75,7 @@ pub fn set_current_thread_state(state: *mut ThreadState) {
 }
 
 /// Whether the calling OS thread holds a GIL.
+#[inline]
 pub fn holds_gil() -> bool {
     HOLDS.with(Cell::get)
 }
@@ -335,6 +337,17 @@ struct GilState {
     main: usize,
 }
 
+/// The lock an interpreter's GIL is joined to ([`Gil::join`]): the C API lock of ADR 0113.
+#[derive(Debug)]
+struct Joined {
+    /// The lock taken after the GIL and released before it.
+    lock: Arc<Gil>,
+    /// What [`Self::on_take`] receives: the joining interpreter's identity.
+    token: usize,
+    /// Runs on the taking thread each time it took `lock`, before the take returns.
+    on_take: unsafe fn(usize),
+}
+
 /// One interpreter's GIL; see the module docs.
 #[derive(Debug)]
 pub struct Gil {
@@ -348,6 +361,8 @@ pub struct Gil {
     interval_us: AtomicU64,
     /// The interpreter's poll word, where a waiting thread asks the holder to drop the GIL.
     eval_breaker: AtomicPtr<AtomicU32>,
+    /// The lock this GIL is joined to ([`Self::join`]), or null.
+    joined: AtomicPtr<Joined>,
 }
 
 impl Gil {
@@ -367,7 +382,108 @@ impl Gil {
             switched: Condvar::new(),
             interval_us: AtomicU64::new(DEFAULT_INTERVAL_US),
             eval_breaker: AtomicPtr::new(null_mut()),
+            joined: AtomicPtr::new(null_mut()),
         }
+    }
+
+    /// A lock nobody holds, for joining interpreters' GILs to ([`Self::join`]); it never
+    /// finalizes and its poll word is the holder's, set at each take through a join.
+    pub fn unlocked() -> Self {
+        Self {
+            state: Mutex::new(GilState {
+                locked: false,
+                holder: 0,
+                switches: 0,
+                waiting: 0,
+                finalizing: false,
+                main: 0,
+            }),
+            released: Condvar::new(),
+            switched: Condvar::new(),
+            interval_us: AtomicU64::new(DEFAULT_INTERVAL_US),
+            eval_breaker: AtomicPtr::new(null_mut()),
+            joined: AtomicPtr::new(null_mut()),
+        }
+    }
+
+    /// Joins this GIL to `lock` (ADR 0113): from now on every take of this GIL also takes
+    /// `lock` and then runs `on_take(token)` on the taking thread, and every release releases
+    /// `lock` first. Replaces an earlier join.
+    ///
+    /// The caller holds this GIL and has taken `lock` itself (with the same thread state).
+    pub fn join(&self, lock: Arc<Gil>, token: usize, on_take: unsafe fn(usize)) {
+        lock.eval_breaker
+            .store(self.eval_breaker.load(Ordering::Acquire), Ordering::Release);
+        let joined = Box::into_raw(Box::new(Joined {
+            lock,
+            token,
+            on_take,
+        }));
+        let previous = self.joined.swap(joined, Ordering::AcqRel);
+        if !previous.is_null() {
+            // SAFETY: made by `Box::into_raw` above in an earlier join; only the holder of this
+            // GIL reads it, and that is the caller.
+            drop(unsafe { Box::from_raw(previous) });
+        }
+    }
+
+    /// Joins this GIL, which the calling thread does not hold, to `lock`, which it holds
+    /// (ADR 0113: the interpreter bound first joins when a second one binds). Waits for this
+    /// GIL as `state` (any address no thread of this interpreter takes it with), joins it
+    /// ([`Self::join`]) and releases it, which releases `lock` too; returns true. Returns
+    /// false, with nothing changed and `lock` still held, when the interpreter finalizes
+    /// (where [`Self::take`] would hang). A GIL the calling thread holds besides stays held.
+    ///
+    /// No thread holding this GIL may wait for anything the caller holds; the joined lock
+    /// is one of those only after the join.
+    pub fn join_from(
+        &self,
+        lock: Arc<Gil>,
+        token: usize,
+        on_take: unsafe fn(usize),
+        state: *const ThreadState,
+    ) -> bool {
+        if !self.acquire(state) {
+            return false;
+        }
+        let holds = HOLDS.with(Cell::get);
+        self.join(lock, token, on_take);
+        self.release(state, false);
+        HOLDS.with(|cell| cell.set(holds));
+        true
+    }
+
+    /// Ends the join ([`Self::join`]) and returns the lock, which the caller still holds and
+    /// releases itself; `None` when this GIL was not joined.
+    ///
+    /// The caller holds this GIL.
+    pub fn leave(&self) -> Option<Arc<Gil>> {
+        let joined = self.joined.swap(null_mut(), Ordering::AcqRel);
+        if joined.is_null() {
+            return None;
+        }
+        // SAFETY: made by `Box::into_raw` in `join`; only the holder of this GIL (the caller)
+        // reads it, and it is no longer reachable.
+        let joined = unsafe { Box::from_raw(joined) };
+        Some(joined.lock)
+    }
+
+    /// The joined lock's take ([`Self::join`]) after this GIL was taken for `state`.
+    fn take_joined(&self, state: *const ThreadState) {
+        let joined = self.joined.load(Ordering::Acquire);
+        if joined.is_null() {
+            return;
+        }
+        // SAFETY: a join lives until `leave` or the next `join`, which only the holder of this
+        // GIL runs: this thread, which holds it now.
+        let joined = unsafe { &*joined };
+        joined.lock.take(state);
+        joined
+            .lock
+            .eval_breaker
+            .store(self.eval_breaker.load(Ordering::Acquire), Ordering::Release);
+        // SAFETY: the joiner's hook, run by the thread that now holds both locks.
+        unsafe { (joined.on_take)(joined.token) };
     }
 
     /// Records the interpreter's poll word (its address never changes).
@@ -402,11 +518,22 @@ impl Gil {
     /// CPython's daemon threads do, gh-87135). The caller then installs `state` in the active
     /// slot (`VmThread::switch_thread`).
     pub fn take(&self, state: *const ThreadState) {
+        if !self.acquire(state) {
+            hang();
+        }
+        synchronize_instructions();
+        HOLDS.with(|holds| holds.set(true));
+        self.take_joined(state);
+    }
+
+    /// The lock half of [`Self::take`]: waits for the GIL and marks it taken by `state`;
+    /// false, without taking it, once the interpreter finalizes and `state` is not its main
+    /// thread's.
+    fn acquire(&self, state: *const ThreadState) -> bool {
         let me = state.addr();
         let mut guard = self.lock();
         if guard.finalizing && me != guard.main {
-            drop(guard);
-            hang();
+            return false;
         }
         if guard.locked {
             guard.waiting += 1;
@@ -422,8 +549,7 @@ impl Gil {
                     guard.waiting -= 1;
                     // A forced release may be waiting for this thread to take over.
                     self.switched.notify_all();
-                    drop(guard);
-                    hang();
+                    return false;
                 }
                 if !guard.locked {
                     break;
@@ -440,14 +566,17 @@ impl Gil {
             guard.switches += 1;
         }
         self.switched.notify_all();
-        drop(guard);
-        synchronize_instructions();
-        HOLDS.with(|holds| holds.set(true));
+        true
     }
 
     /// Releases the GIL that `state` holds. With `forced` and a thread waiting, returns only
     /// once another thread took it (CPython's forced switching).
     pub fn release(&self, state: *const ThreadState, forced: bool) {
+        let joined = self.joined.load(Ordering::Acquire);
+        if !joined.is_null() {
+            // SAFETY: as in `take_joined`: the caller holds this GIL.
+            unsafe { (*joined).lock.release(state, forced) };
+        }
         HOLDS.with(|holds| holds.set(false));
         let me = state.addr();
         let mut guard = self.lock();
@@ -496,6 +625,16 @@ impl Gil {
     }
 }
 
+impl Drop for Gil {
+    fn drop(&mut self) {
+        let joined = *self.joined.get_mut();
+        if !joined.is_null() {
+            // SAFETY: made by `Box::into_raw` in `join` and owned by this GIL.
+            drop(unsafe { Box::from_raw(joined) });
+        }
+    }
+}
+
 /// Never returns: a thread that may no longer run Python waits forever, touching nothing of
 /// the interpreter.
 fn hang() -> ! {
@@ -523,5 +662,79 @@ fn synchronize_instructions() {
             let _ = core::arch::x86_64::__cpuid(0);
             SEEN_EPOCH.with(|seen| seen.set(epoch));
         }
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::{Gil, ThreadState};
+
+    /// The token the last [`record`] call received.
+    static TAKEN: AtomicUsize = AtomicUsize::new(0);
+
+    /// A joined-lock hook that records its token.
+    unsafe fn record(token: usize) {
+        TAKEN.store(token, Ordering::SeqCst);
+    }
+
+    /// A joined-lock hook that does nothing.
+    unsafe fn ignore(_token: usize) {}
+
+    /// A thread-state identity (the GIL only compares addresses).
+    fn state(addr: usize) -> *const ThreadState {
+        core::ptr::without_provenance(addr)
+    }
+
+    #[test]
+    fn join_from_joins_a_free_gil_and_frees_both() {
+        let (first, maker, other) = (state(0x10), state(0x20), state(0x30));
+        let gil = Gil::new(first);
+        gil.release(first, false);
+        let lock = Arc::new(Gil::new(maker));
+        assert!(gil.join_from(Arc::clone(&lock), 7, record, maker));
+        assert!(!gil.lock().locked);
+        assert!(!lock.lock().locked);
+        gil.take(other);
+        assert_eq!(TAKEN.load(Ordering::SeqCst), 7);
+        assert!(lock.lock().locked);
+        assert_eq!(lock.lock().holder, other.addr());
+        gil.release(other, false);
+        assert!(!lock.lock().locked);
+        let left = gil.leave().expect("joined");
+        assert!(Arc::ptr_eq(&left, &lock));
+    }
+
+    #[test]
+    fn join_from_gives_up_on_a_retired_gil() {
+        let (first, maker) = (state(0x10), state(0x20));
+        let gil = Gil::new(first);
+        gil.release(first, false);
+        gil.retire();
+        let lock = Arc::new(Gil::new(maker));
+        assert!(!gil.join_from(Arc::clone(&lock), 1, ignore, maker));
+        assert!(lock.lock().locked);
+        assert!(gil.leave().is_none());
+    }
+
+    #[test]
+    fn join_from_waits_for_the_holder() {
+        let (first, maker) = (state(0x10), state(0x20));
+        let gil = Arc::new(Gil::new(first));
+        let lock = Arc::new(Gil::new(maker));
+        let joiner = {
+            let (gil, lock) = (Arc::clone(&gil), Arc::clone(&lock));
+            thread::spawn(move || gil.join_from(lock, 2, ignore, state(0x20)))
+        };
+        thread::sleep(Duration::from_millis(30));
+        assert!(gil.lock().locked);
+        gil.release(first, false);
+        assert!(joiner.join().expect("no panic"));
+        assert!(!lock.lock().locked);
+        assert!(gil.leave().is_some());
     }
 }

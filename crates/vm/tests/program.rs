@@ -182,20 +182,16 @@ fn invocation(items: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Invocatio
 
 /// The `sys.path` entries after `PYTHONPATH`: `python315.zip` beside the standard library,
 /// the standard library, its `lib-dynload` (CPython's `getpath` layout), x2's extension
-/// directory (ADR 0082).
+/// directory when there is one (ADR 0082).
 fn library() -> Vec<String> {
     let stdlib = vm::import::default_stdlib_path();
     let zip = stdlib
         .parent()
         .expect("the standard library has a parent")
         .join("python315.zip");
-    [
-        zip,
-        stdlib.clone(),
-        stdlib.join("lib-dynload"),
-        vm::program::dynload_directory(),
-    ]
-        .iter()
+    [zip, stdlib.clone(), stdlib.join("lib-dynload")]
+        .into_iter()
+        .chain(vm::program::dynload_directory())
         .map(|path| path.to_string_lossy().into_owned())
         .collect()
 }

@@ -144,8 +144,14 @@ unsafe fn comparison(st: &mut St, o: impl Operands, op: CmpOp) -> Ctl {
     let quick = if op == CmpOp::Is || op == CmpOp::IsNot {
         Some(Value::from_bool((x == y) ^ (op == CmpOp::IsNot)))
     } else if op.is_ordering() {
-        // SAFETY: the running thread owns the runtime for this leaf probe.
-        unsafe { quick_ordering(st, op, x, y) }.map(Value::from_bool)
+        // The numeric outcome first, in its own branch: merged with the equality probes into
+        // one `Option<bool>` it costs every int comparison a join and a re-test.
+        if let Some(outcome) = ordering(x, y) {
+            Some(Value::from_bool(op.accepts(outcome)))
+        } else {
+            // SAFETY: the running thread owns the runtime for this leaf probe.
+            unsafe { quick_equality(st, op, x, y) }.map(Value::from_bool)
+        }
     } else {
         // SAFETY: handler-body contract.
         unsafe { quick_membership(st, x, y) }
@@ -228,37 +234,36 @@ macro_rules! special_handlers {
 }
 special_handlers! { (CMP_IS, Is), (CMP_IS_NOT, IsNot), (CMP_IN, In), (CMP_NOT_IN, NotIn) }
 
-/// Leaf numeric comparison, equality settled by identity, or equality of exact strings.
+/// Leaf equality settled by identity, or equality of exact strings (after [`ordering`]
+/// declined the pair).
 ///
 /// # Safety
 /// `st.th` is the running runtime.
 #[inline(always)]
-unsafe fn quick_ordering(st: &St, op: CmpOp, x: Value, y: Value) -> Option<bool> {
-    if let Some(outcome) = ordering(x, y) {
-        return Some(op.accepts(outcome));
-    }
+unsafe fn quick_equality(st: &St, op: CmpOp, x: Value, y: Value) -> Option<bool> {
     let op = match op {
         CmpOp::Eq => RichOp::Eq,
         CmpOp::Ne => RichOp::Ne,
         _ => return None,
     };
-    // SAFETY: caller contract; the probe reads the effective slots without calling Python.
-    if let Some(holds) = compare::identity_equality(unsafe { &*st.th.cast::<Rt>() }, x, y, op) {
-        return Some(holds);
+    // Two exact strings first (json's `char == '"'`): `identity_equality` declines that pair
+    // anyway, after classifying both operands.
+    if let (Some(left), Some(right)) = (Gc::<Str>::exact(x), Gc::<Str>::exact(y)) {
+        let equal = if left == right {
+            true
+        } else if string::len(left) != string::len(right) {
+            false
+        } else {
+            match (string::cached_hash(left), string::cached_hash(right)) {
+                (Some(a), Some(b)) if a != b => false,
+                // Short contents compare inline, without a call.
+                _ => string::eq_short(left, right)?,
+            }
+        };
+        return Some(equal ^ (op == RichOp::Ne));
     }
-    let (left, right) = (Gc::<Str>::exact(x)?, Gc::<Str>::exact(y)?);
-    let equal = if left == right {
-        true
-    } else if string::len(left) != string::len(right) {
-        false
-    } else {
-        match (string::cached_hash(left), string::cached_hash(right)) {
-            (Some(a), Some(b)) if a != b => false,
-            // Short contents compare inline, without a call.
-            _ => string::eq_short(left, right)?,
-        }
-    };
-    Some(equal ^ (op == RichOp::Ne))
+    // SAFETY: caller contract; the probe reads the effective slots without calling Python.
+    compare::identity_equality(unsafe { &*st.th.cast::<Rt>() }, x, y, op)
 }
 
 /// `x == y` / `x != y` on two exact strings, by content (`string::eq`); `None` for any other
@@ -327,8 +332,12 @@ unsafe fn branch_compare<const CONSTANT: bool>(st: &mut St, o: impl Operands) ->
     let taken = if op == CmpOp::Is || op == CmpOp::IsNot {
         flags.branches_on((x == y) ^ (op == CmpOp::IsNot))
     } else if op.is_ordering()
+        && let Some(outcome) = ordering(x, y)
+    {
+        flags.taken(outcome)
+    } else if op.is_ordering()
         // SAFETY: handler-body contract.
-        && let Some(holds) = unsafe { quick_ordering(st, op, x, y) }
+        && let Some(holds) = unsafe { quick_equality(st, op, x, y) }
     {
         flags.branches_on(holds)
     } else if !op.is_ordering()

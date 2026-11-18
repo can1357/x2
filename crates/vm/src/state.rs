@@ -26,7 +26,7 @@ use core::hint::black_box;
 use core::mem::{offset_of, replace};
 use core::ptr::{self, NonNull, null, null_mut};
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -54,7 +54,7 @@ use crate::frame;
 use crate::gil::{self, Gil, Wait, WaitWord};
 use crate::hot::{DEFAULT_HOT_FUNC, DEFAULT_HOT_LOOP, HotState};
 use crate::jit_api::JitEngine;
-use crate::native::NativeModule;
+use crate::native::{NativeInit, NativeModule};
 use crate::quicken::CacheStats;
 use crate::registry::{StateKey, TypeKey};
 use crate::stack::STACK_BYTES;
@@ -379,8 +379,11 @@ pub struct VmThread {
     match_key: u8,
     /// Start-up settings.
     config: VmConfig,
-    /// `sys.settrace`/`sys.setprofile`/`sys.monitoring` state ([`crate::trace`]).
+    /// The running thread's `sys.settrace`/`sys.setprofile`/shadow-stack state
+    /// ([`crate::trace`]).
     pub(crate) trace: crate::trace::TraceState,
+    /// The interpreter's `sys.monitoring` event sets, shared by its threads (never swapped).
+    pub(crate) monitoring: crate::trace::MonitoringSets,
     /// Hot-counter trips and the `--record` recorder ([`crate::hot`]).
     pub(crate) hot: HotState,
     /// Makes the next code materialisation fail with `MemoryError`
@@ -467,6 +470,15 @@ pub struct VmThread {
     deferred_switches: u32,
     /// Native-module initialisers by module name (Rust only; holds no GC values).
     native_modules: BTreeMap<&'static str, NativeModule>,
+    /// The native modules whose initializer has run in this interpreter
+    /// ([`Self::init_native`]).
+    natives_initialized: BTreeSet<&'static str>,
+    /// Nonzero while a native initializer runs again ([`Self::init_native`]): a type
+    /// registration then keeps the earlier type.
+    native_reinit: u32,
+    /// Pairs `[new, kept]` of the types a repeated initialization registered and the earlier
+    /// ones kept in their place, flattened; a root until the initialization ends.
+    superseded_types: Vec<Value>,
     /// `--deopt-stress`'s xorshift state (never 0).
     deopt_rng: u64,
     /// `--cache-stats` counters.
@@ -526,6 +538,7 @@ impl VmThread {
             table: THREADED,
             match_key: match_key(false, PLAIN),
             trace: crate::trace::TraceState::new(),
+            monitoring: crate::trace::MonitoringSets::new(),
             hot: HotState::new(&config),
             fail_materialise: false,
             jit: None,
@@ -566,6 +579,9 @@ impl VmThread {
             finalizing: false,
             deferred_switches: 0,
             native_modules: BTreeMap::new(),
+            natives_initialized: BTreeSet::new(),
+            native_reinit: 0,
+            superseded_types: Vec::new(),
             roots: VmRoots { vm: null_mut() },
             gil: Arc::new(Gil::new(null())),
             parking: ParkingLot::default(),
@@ -1084,6 +1100,23 @@ impl VmThread {
             unsafe { engine.as_ref() }.switch_thread_words(out_words, &mut state.jit_words);
         }
         self.refresh_dispatch();
+        crate::trace::after_switch_in(self);
+    }
+
+    /// The registered thread states other than the running one (each parked: only the GIL
+    /// holder touches their saved fields).
+    pub(crate) fn parked_thread_states(&self) -> Vec<NonNull<ThreadState>> {
+        let active = self.threads.active();
+        let mut parked = Vec::new();
+        let mut state = self.threads.head();
+        while !state.is_null() {
+            if state != active {
+                parked.extend(NonNull::new(state));
+            }
+            // SAFETY: registered states are live while registered.
+            state = unsafe { (*state).next };
+        }
+        parked
     }
 
     /// Exchanges the active slot's per-thread fields with `state`'s saved copies
@@ -1787,13 +1820,73 @@ impl VmThread {
     }
 
     /// Registers `ty` under `key` for this thread, replacing an earlier registration
-    /// ([`crate::registry`]). Install functions call it once per type.
+    /// ([`crate::registry`]), except while a native module is initialized again
+    /// ([`Self::init_native`]), which keeps the earlier type. Install functions call it once
+    /// per type.
     pub fn register_type(&mut self, key: &'static TypeKey, ty: Gc<Type>) {
         let slot = key.assign_slot();
         if self.types.len() <= slot {
             self.types.resize(slot + 1, Value::NONE);
         }
-        self.types[slot] = ty.value(&self.rt);
+        let earlier = self.types[slot];
+        let value = ty.value(&self.rt);
+        if self.native_reinit > 0 && !earlier.is_none() && earlier != value {
+            // A module initialized again keeps the types its natives recognise older objects
+            // by; `init_native` puts the kept type where the module exposes the new one.
+            self.superseded_types.extend([value, earlier]);
+            return;
+        }
+        self.types[slot] = value;
+    }
+
+    /// Runs the initializer of the native module `name` (a multi-phase `create_builtin`).
+    ///
+    /// The first run in this interpreter registers its types. A later run (the module was
+    /// deleted from `sys.modules` and imported again) makes a fresh module object with fresh
+    /// module state, as CPython's multi-phase initialization does, but every type it
+    /// registers under a [`TypeKey`] that is already registered keeps the earlier type, in
+    /// the registry and in the new module's namespace: natives recognise their objects by
+    /// registered type (`_thread`'s RLock, itertools, `_io`, …), so objects made before the
+    /// re-import keep working with the new module and the old one (ADR 0115).
+    ///
+    /// # Errors
+    /// What the initializer raises.
+    pub fn init_native(&mut self, name: &str, init: NativeInit) -> PyResult<Value> {
+        if !self.natives_initialized.contains(name) {
+            let module = init(self)?;
+            if let Some((&key, _)) = self.native_modules.get_key_value(name) {
+                self.natives_initialized.insert(key);
+            }
+            return Ok(module);
+        }
+        let mark = self.superseded_types.len();
+        self.native_reinit += 1;
+        let result = init(self);
+        self.native_reinit -= 1;
+        let adopted = result.and_then(|module| self.adopt_kept_types(module, mark).map(|()| module));
+        self.superseded_types.truncate(mark);
+        adopted
+    }
+
+    /// Replaces, in the namespace of `module`, every type superseded since `mark` (see
+    /// [`Self::init_native`]) with the registered type kept in its place.
+    fn adopt_kept_types(&mut self, module: Value, mark: usize) -> PyResult<()> {
+        let Some(module) = Gc::<module::Module>::downcast(module) else {
+            return Ok(());
+        };
+        let namespace = module::namespace(module);
+        let mut cursor = 0;
+        while let Some((key, value)) = dict::next_item(namespace, &mut cursor) {
+            let kept = self.superseded_types[mark..]
+                .chunks_exact(2)
+                .find(|pair| pair[0] == value)
+                .map(|pair| pair[1]);
+            if let Some(kept) = kept {
+                // Overwriting an existing key leaves the entry order and the cursor intact.
+                dict::setitem(&mut self.rt, namespace, key, kept)?;
+            }
+        }
+        Ok(())
     }
 
     /// The type registered under `key` on this thread, or `None` before its install ran:
@@ -1951,7 +2044,31 @@ impl VmThread {
         if bits & Thread::POLL_GC != 0 {
             self.rt.collect();
         }
-        if self.rt.th.pending_poll() & Thread::POLL_WEAKREF != 0 {
+        // No collector-driven Python (finalizers, weak-reference callbacks, `gc.callbacks`)
+        // and no signal handler runs in the middle of a JIT recording: when it would run
+        // depends on the allocator's schedule or the OS, and the recorder would see its code,
+        // so the JIT's decisions would too (docs/contracts/jit.md §10.5 "Determinism"). It
+        // runs at the first poll after the recording, put off at most as long as a forced
+        // switch ([`MAX_DEFERRED_SWITCHES`]).
+        let recording = self.recording_now();
+        if !recording {
+            self.deferred_switches = 0;
+        }
+        let held = if recording && self.deferred_switches < MAX_DEFERRED_SWITCHES {
+            (self.rt.th.pending_poll() & (Thread::POLL_WEAKREF | Thread::POLL_COLLECTED))
+                | (bits & Thread::POLL_SIGNAL)
+        } else {
+            0
+        };
+        if held != 0 {
+            self.deferred_switches += 1;
+        }
+        if held & Thread::POLL_SIGNAL != 0 {
+            self.rt.th.request_poll(Thread::POLL_SIGNAL);
+        }
+        if held & Thread::POLL_WEAKREF == 0
+            && self.rt.th.pending_poll() & Thread::POLL_WEAKREF != 0
+        {
             // While `gc.disable()` is in effect no collector-driven Python code runs from a
             // poll, as in CPython where only collections run callbacks then:
             // `weakref.finalize._exitfunc` disables gc so callbacks cannot change its registry
@@ -1964,11 +2081,14 @@ impl VmThread {
                 self.rt.th.clear_poll(Thread::POLL_WEAKREF);
             }
         }
-        if self.rt.th.pending_poll() & Thread::POLL_COLLECTED != 0 {
+        if held & Thread::POLL_COLLECTED == 0
+            && self.rt.th.pending_poll() & Thread::POLL_COLLECTED != 0
+        {
             self.rt.th.clear_poll(Thread::POLL_COLLECTED);
             self.deliver_collections();
         }
         if bits & Thread::POLL_SIGNAL != 0
+            && held & Thread::POLL_SIGNAL == 0
             && let Some(hook) = self.signal_hook
         {
             if self.is_main_thread() {
@@ -2094,6 +2214,7 @@ impl RootSource for VmRoots {
             roots.value((*vm).asyncgen_firstiter);
             roots.value((*vm).asyncgen_finalizer);
             roots.values(&(*vm).types);
+            roots.values(&(*vm).superseded_types);
             roots.values(&(*vm).states);
             roots.values(&(*vm).intrinsics);
             roots.values(&(*vm).common);

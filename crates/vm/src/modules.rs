@@ -5,7 +5,7 @@ use objects::dict;
 use objects::string::Str;
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Type, attribute, attrs, call,
-    intern, list, repr, string,
+    intern, list, number, repr, string,
 };
 
 /// Installs module allocation, initialization, attributes and PEP 562 hooks.
@@ -121,6 +121,19 @@ fn annotations_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
     if let Some(value) = dict::lookup(rt, namespace, key)? {
         return Ok(value);
     }
+    // A module still executing (`__spec__._initializing`) gets fresh annotations each time:
+    // the ones defined later must show once it finishes.
+    let spec_key = rt.name(Name::Spec);
+    let initializing = match dict::lookup(rt, namespace, spec_key)? {
+        Some(spec) if !spec.is_none() => {
+            let flag = intern::intern_static(rt, "_initializing")?;
+            match attribute::getattr_opt(rt, spec, flag)? {
+                Some(flag) => number::truthy(rt, flag)?,
+                None => false,
+            }
+        }
+        _ => false,
+    };
     let annotate_key = rt.name(Name::Annotate);
     let producer = dict::lookup(rt, namespace, annotate_key)?;
     let value = if let Some(producer) =
@@ -145,7 +158,9 @@ fn annotations_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
     } else {
         dict::new(rt)?
     };
-    dict::setitem(rt, namespace, key, value)?;
+    if !initializing {
+        dict::setitem(rt, namespace, key, value)?;
+    }
     Ok(value)
 }
 

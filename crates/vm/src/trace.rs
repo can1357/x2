@@ -31,9 +31,19 @@
 //!
 //! # Roots
 //!
-//! [`TraceState`] holds no `Value` (G1): callbacks, tool names, sentinels, frame objects and
-//! a pending call's callable live in one Python list stored as thread state ([`Slot`]).
-//! Code objects keyed in the local-event and `DISABLE` maps are kept alive by that list too.
+//! [`TraceState`] and [`MonitoringSets`] hold no `Value` (G1). Values live in two Python
+//! lists ([`Slot`]): the thread's (`sys.settrace`/`sys.setprofile` functions, shadow frame
+//! objects, a pending call's callable), a per-thread state key; and the interpreter's
+//! (`sys.monitoring` tool names and callbacks, `DISABLE`, `MISSING`, and the code objects
+//! keyed in the local-event and `DISABLE` maps).
+//!
+//! # Threads
+//!
+//! As in CPython, the legacy trace and profile functions are per thread and `sys.monitoring`
+//! is per interpreter: tool event sets live in [`MonitoringSets`] (`VmThread::monitoring`,
+//! not swapped at a thread switch), whose generation a parked thread compares at its
+//! switch-in ([`after_switch_in`]); `sys._settraceallthreads`/`_setprofileallthreads` write
+//! every parked thread's function and adapter events directly.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,14 +64,18 @@ use crate::scratch::rooted;
 use crate::state::VmThread;
 use crate::{StateKey, traceback};
 
-/// The thread's root list ([`Slot`]).
+/// The thread's root list ([`Slot::is_shared`] false); a per-thread key.
 static ROOTS: StateKey = StateKey::new("trace.roots");
+/// The interpreter's root list ([`Slot::is_shared`] true).
+static TOOLS: StateKey = StateKey::new("trace.tools");
 
 /// No previous instruction in the frame (just entered, or after an exception or a jump).
 const NO_PC: u32 = u32::MAX;
 
-/// Root-list index of the first shadow frame's slots.
-const SHADOW_BASE: usize = 10 + PUBLIC_TOOLS * EVENT_COUNT + 1;
+/// Thread root-list index of the first shadow frame's slots.
+const SHADOW_BASE: usize = 2;
+/// Length of the interpreter's root list.
+const TOOLS_LEN: usize = 2 + PUBLIC_TOOLS + PUBLIC_TOOLS * EVENT_COUNT + 1;
 /// Root-list slots per shadow frame: frame object, pending callable, pending first argument.
 const SHADOW_SLOTS: usize = 3;
 
@@ -85,7 +99,7 @@ const PROFILE_EVENTS: u32 = Event::PyStart.bit()
     | Event::PyUnwind.bit()
     | Event::Call.bit();
 
-/// A value in the thread's root list.
+/// A value in the thread's or the interpreter's root list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Slot {
     /// The `sys.settrace` function, or `None`.
@@ -111,16 +125,24 @@ pub(crate) enum Slot {
 }
 
 impl Slot {
-    /// The slot's index in the root list.
+    /// True for the interpreter's slots (`sys.monitoring`), false for the thread's.
+    const fn is_shared(self) -> bool {
+        matches!(
+            self,
+            Self::Disable | Self::Missing | Self::ToolName(_) | Self::Callback(..) | Self::Codes
+        )
+    }
+
+    /// The slot's index in its root list.
     const fn index(self) -> usize {
         match self {
             Self::TraceFn => 0,
             Self::ProfileFn => 1,
-            Self::Disable => 2,
-            Self::Missing => 3,
-            Self::ToolName(tool) => 4 + tool,
-            Self::Callback(tool, event) => 10 + tool * EVENT_COUNT + event,
-            Self::Codes => SHADOW_BASE - 1,
+            Self::Disable => 0,
+            Self::Missing => 1,
+            Self::ToolName(tool) => 2 + tool,
+            Self::Callback(tool, event) => 2 + PUBLIC_TOOLS + tool * EVENT_COUNT + event,
+            Self::Codes => TOOLS_LEN - 1,
             Self::Frame(index) => SHADOW_BASE + index * SHADOW_SLOTS,
             Self::PendingCallable(index) => SHADOW_BASE + index * SHADOW_SLOTS + 1,
             Self::PendingArg(index) => SHADOW_BASE + index * SHADOW_SLOTS + 2,
@@ -160,12 +182,17 @@ pub struct TraceState {
     in_hook: bool,
     /// `f_trace` was assigned: frame objects of live frames are cached even when inactive.
     pin_frames: bool,
-    /// Global event sets per tool.
-    global: [u32; TOOL_COUNT],
-    /// Local event sets per code object (keyed by the code's value bits) and tool.
-    local: BTreeMap<u64, [u32; TOOL_COUNT]>,
-    /// Locations a callback returned `DISABLE` for: (code bits, word offset, tool, event).
-    disabled: BTreeSet<(u64, u32, u8, u8)>,
+    /// Event sets of the legacy adapters, by `tool - PUBLIC_TOOLS` (the profile adapter, then
+    /// the trace adapter); the public tools' sets are the interpreter's ([`MonitoringSets`]).
+    adapters: [u32; TOOL_COUNT - PUBLIC_TOOLS],
+    /// The [`MonitoringSets::generation`] `active` was last computed against.
+    seen_generation: u64,
+    /// `_settraceallthreads`/`_setprofileallthreads` changed `adapters` while the thread was
+    /// parked: [`after_switch_in`] recomputes `active`.
+    stale: bool,
+    /// Stepping was turned on at a switch-in: the shadow stack is rebuilt before the first
+    /// event ([`ensure_synced`]).
+    unsynced: bool,
     /// The shadow frame stack, outermost first.
     frames: Vec<Shadow>,
     /// The event being delivered and its shadow frame (for the `f_lineno` setter).
@@ -186,9 +213,10 @@ impl TraceState {
             active: false,
             in_hook: false,
             pin_frames: false,
-            global: [0; TOOL_COUNT],
-            local: BTreeMap::new(),
-            disabled: BTreeSet::new(),
+            adapters: [0; TOOL_COUNT - PUBLIC_TOOLS],
+            seen_generation: 0,
+            stale: false,
+            unsynced: false,
             frames: Vec::new(),
             current: None,
             jump: None,
@@ -206,6 +234,53 @@ impl TraceState {
 }
 
 impl Default for TraceState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The interpreter's `sys.monitoring` event sets, a field of [`VmThread`] shared by its
+/// threads (not swapped at a switch); holds no `Value`.
+#[derive(Debug)]
+pub struct MonitoringSets {
+    /// Global event sets per public tool.
+    global: [u32; PUBLIC_TOOLS],
+    /// Local event sets per code object (keyed by the code's value bits) and public tool.
+    local: BTreeMap<u64, [u32; PUBLIC_TOOLS]>,
+    /// Locations a callback returned `DISABLE` for: (code bits, word offset, tool, event).
+    disabled: BTreeSet<(u64, u32, u8, u8)>,
+    /// Bumped by every change of `global` or `local`, so a parked thread knows at its
+    /// switch-in whether to recompute whether it steps.
+    generation: u64,
+}
+
+impl MonitoringSets {
+    /// No tool has events.
+    pub const fn new() -> Self {
+        Self {
+            global: [0; PUBLIC_TOOLS],
+            local: BTreeMap::new(),
+            disabled: BTreeSet::new(),
+            generation: 0,
+        }
+    }
+
+    /// True while some public tool has global or local events.
+    fn any(&self) -> bool {
+        self.global.iter().any(|&events| events != 0)
+            || self
+                .local
+                .values()
+                .any(|sets| sets.iter().any(|&events| events != 0))
+    }
+
+    /// The global and local events of `tool` for the code keyed `key`.
+    fn events(&self, tool: usize, key: u64) -> u32 {
+        self.global[tool] | self.local.get(&key).map_or(0, |sets| sets[tool])
+    }
+}
+
+impl Default for MonitoringSets {
     fn default() -> Self {
         Self::new()
     }
@@ -231,16 +306,26 @@ impl VmThread {
     pub const fn set_coroutine_origin_depth(&mut self, depth: u32) {
         self.trace.coroutine_origin_depth = depth;
     }
+
+    /// Turns event delivery to trace functions, profilers and `sys.monitoring` tools off
+    /// (`suspended`) or back on, as while a trace callback runs; returns the previous state
+    /// for the caller to restore. CPython's `PyThreadState_EnterTracing`/`LeaveTracing`, which
+    /// `sys.audit` wraps around audit hooks.
+    pub const fn suspend_events(&mut self, suspended: bool) -> bool {
+        let previous = self.trace.in_hook;
+        self.trace.in_hook = suspended;
+        previous
+    }
 }
 
-/// Creates the thread's root list (idempotent): `sys` calls it when it installs
-/// `sys.monitoring`.
+/// Creates the interpreter's root list (idempotent): `sys` calls it when it installs
+/// `sys.monitoring`. Each thread's root list is made on first use ([`thread_roots`]).
 pub fn install(vm: &mut VmThread) -> PyResult<()> {
-    if !vm.state(&ROOTS).is_unbound() {
+    if !vm.state(&TOOLS).is_unbound() {
         return Ok(());
     }
-    let roots = list::from_slice(&mut vm.rt, &[Value::NONE; SHADOW_BASE])?;
-    vm.set_state(&ROOTS, roots);
+    let tools = list::from_slice(&mut vm.rt, &[Value::NONE; TOOLS_LEN])?;
+    vm.set_state(&TOOLS, tools);
     let object = vm.rt.ty(BuiltinType::Object).value(&vm.rt);
     let disable = objects::call::call(&mut vm.rt, object, &[], Value::NONE)?;
     set_root(vm, Slot::Disable, disable);
@@ -251,21 +336,33 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
     Ok(())
 }
 
-/// The root list, if [`install`] ran.
-fn roots(vm: &VmThread) -> Option<Gc<List>> {
-    Gc::<List>::exact(vm.state(&ROOTS))
+/// The root list holding `slot`, if it exists yet.
+fn roots(vm: &VmThread, slot: Slot) -> Option<Gc<List>> {
+    let key = if slot.is_shared() { &TOOLS } else { &ROOTS };
+    Gc::<List>::exact(vm.state(key))
+}
+
+/// The running thread's root list, made on first use.
+fn thread_roots(vm: &mut VmThread) -> PyResult<Gc<List>> {
+    if let Some(roots) = Gc::<List>::exact(vm.state(&ROOTS)) {
+        return Ok(roots);
+    }
+    let roots = list::from_slice(&mut vm.rt, &[Value::NONE; SHADOW_BASE])?;
+    vm.set_state(&ROOTS, roots);
+    Ok(Gc::<List>::exact(roots).expect("a new list"))
 }
 
 /// The value in `slot` (`None` when unset).
 pub(crate) fn root(vm: &VmThread, slot: Slot) -> Value {
-    roots(vm)
+    roots(vm, slot)
         .and_then(|roots| list::item_at(roots, slot.index()))
         .unwrap_or(Value::NONE)
 }
 
-/// Stores `value` in `slot`; shadow slots must have been reserved ([`reserve`]).
+/// Stores `value` in `slot`; the thread's list must exist for a value other than `None`
+/// ([`thread_roots`]) and shadow slots must have been reserved ([`reserve`]).
 pub(crate) fn set_root(vm: &mut VmThread, slot: Slot, value: Value) {
-    let Some(roots) = roots(vm) else {
+    let Some(roots) = roots(vm, slot) else {
         return;
     };
     let index = slot.index();
@@ -275,18 +372,16 @@ pub(crate) fn set_root(vm: &mut VmThread, slot: Slot, value: Value) {
     }
 }
 
-/// Grows the root list so `frames` shadow frames have slots.
+/// Grows the thread's root list so `frames` shadow frames have slots.
 fn reserve(vm: &mut VmThread, frames: usize) -> PyResult<()> {
-    let Some(roots) = roots(vm) else {
-        return Ok(());
-    };
+    let roots = thread_roots(vm)?;
     while list::len(roots) < SHADOW_BASE + frames * SHADOW_SLOTS {
         list::append(&mut vm.rt, roots, Value::NONE)?;
     }
     Ok(())
 }
 
-/// Keeps `code` alive for as long as the thread's maps may name it.
+/// Keeps `code` alive for as long as the interpreter's maps may name it.
 fn keep_code(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
     let codes = Gc::<List>::exact(root(vm, Slot::Codes)).expect("installed code list");
     let value = code.value(&vm.rt);
@@ -319,20 +414,31 @@ const fn reg(base: *mut Value, index: usize) -> Value {
 // Tool registrations (used by `sys.monitoring` and the legacy setters)
 // ---------------------------------------------------------------------------------------
 
-/// The global event set of `tool`.
+/// The global event set of `tool`: the interpreter's for a public tool, the running thread's
+/// for a legacy adapter.
 pub(crate) const fn global_events(vm: &VmThread, tool: usize) -> u32 {
-    vm.trace.global[tool]
+    if tool < PUBLIC_TOOLS {
+        vm.monitoring.global[tool]
+    } else {
+        vm.trace.adapters[tool - PUBLIC_TOOLS]
+    }
 }
 
-/// Replaces the global event set of `tool` and switches stepping on or off.
+/// Replaces the global event set of `tool` and switches stepping on or off (other threads
+/// follow at their next switch-in when `tool` is public).
 pub(crate) fn set_global_events(vm: &mut VmThread, tool: usize, events: u32) {
-    vm.trace.global[tool] = events;
+    if tool < PUBLIC_TOOLS {
+        vm.monitoring.global[tool] = events;
+        vm.monitoring.generation += 1;
+    } else {
+        vm.trace.adapters[tool - PUBLIC_TOOLS] = events;
+    }
     refresh(vm);
 }
 
-/// The local event set of `tool` for `code`.
+/// The local event set of public tool `tool` for `code`.
 pub(crate) fn local_events(vm: &VmThread, code: Gc<Code>, tool: usize) -> u32 {
-    vm.trace
+    vm.monitoring
         .local
         .get(&code_key(vm, code))
         .map_or(0, |events| events[tool])
@@ -346,31 +452,33 @@ pub(crate) fn set_local_events(
     events: u32,
 ) -> PyResult<()> {
     let key = code_key(vm, code);
-    if !vm.trace.local.contains_key(&key) {
+    if !vm.monitoring.local.contains_key(&key) {
         if events == 0 {
             return Ok(());
         }
         keep_code(vm, code)?;
-        vm.trace.local.insert(key, [0; TOOL_COUNT]);
+        vm.monitoring.local.insert(key, [0; PUBLIC_TOOLS]);
     }
-    if let Some(sets) = vm.trace.local.get_mut(&key) {
+    if let Some(sets) = vm.monitoring.local.get_mut(&key) {
         sets[tool] = events;
     }
+    vm.monitoring.generation += 1;
     refresh(vm);
     Ok(())
 }
 
-/// Drops every local event of `tool`.
+/// Drops every local event of public tool `tool`.
 pub(crate) fn clear_local_events(vm: &mut VmThread, tool: usize) {
-    for sets in vm.trace.local.values_mut() {
+    for sets in vm.monitoring.local.values_mut() {
         sets[tool] = 0;
     }
+    vm.monitoring.generation += 1;
     refresh(vm);
 }
 
 /// `sys.monitoring.restart_events()`: re-enables every `DISABLE`d location.
 pub(crate) fn restart_events(vm: &mut VmThread) {
-    vm.trace.disabled.clear();
+    vm.monitoring.disabled.clear();
 }
 
 /// Switches `event` off at word `offset` of `code` for `tool`.
@@ -387,23 +495,61 @@ pub(crate) fn disable_location(
         return;
     }
     let key = code_key(vm, code);
-    vm.trace
+    vm.monitoring
         .disabled
         .insert((key, offset, tool as u8, event as u8));
 }
 
-/// Recomputes whether any tool has events and turns stepping on or off accordingly.
-fn refresh(vm: &mut VmThread) {
-    let wanted = vm.trace.global.iter().any(|&events| events != 0)
-        || vm
-            .trace
-            .local
-            .values()
-            .any(|sets| sets.iter().any(|&events| events != 0));
+/// True when this thread has a legacy adapter or the interpreter a tool with events.
+fn wants_events(vm: &VmThread) -> bool {
+    vm.trace.adapters.iter().any(|&events| events != 0) || vm.monitoring.any()
+}
+
+/// Brings the thread switched in up to date (`VmThread::switch_thread` calls it last):
+/// `sys.monitoring` events another thread changed while it was parked, or a function
+/// `_settraceallthreads`/`_setprofileallthreads` gave it, turn its stepping on or off.
+/// Allocates nothing and runs no Python: the shadow stack is rebuilt before the first event
+/// ([`ensure_synced`]).
+pub(crate) fn after_switch_in(vm: &mut VmThread) {
+    if vm.trace.seen_generation == vm.monitoring.generation && !vm.trace.stale {
+        return;
+    }
+    vm.trace.seen_generation = vm.monitoring.generation;
+    vm.trace.stale = false;
+    let wanted = wants_events(vm);
     if wanted == vm.trace.active {
         return;
     }
     vm.trace.active = wanted;
+    if wanted {
+        vm.trace.unsynced = true;
+    } else {
+        vm.trace.unsynced = false;
+        clear_shadow(vm, 0);
+        vm.trace.pin_frames = false;
+    }
+    vm.set_tracing(wanted);
+}
+
+/// Rebuilds the shadow stack of a thread whose stepping [`after_switch_in`] turned on, before
+/// its first event.
+fn ensure_synced(vm: &mut VmThread) -> PyResult<()> {
+    if !vm.trace.unsynced {
+        return Ok(());
+    }
+    vm.trace.unsynced = false;
+    sync_shadow(vm)
+}
+
+/// Recomputes whether any tool has events and turns stepping on or off accordingly.
+fn refresh(vm: &mut VmThread) {
+    vm.trace.seen_generation = vm.monitoring.generation;
+    let wanted = wants_events(vm);
+    if wanted == vm.trace.active {
+        return;
+    }
+    vm.trace.active = wanted;
+    vm.trace.unsynced = false;
     if wanted {
         if sync_shadow(vm).is_err() {
             vm.rt.clear_exception();
@@ -574,6 +720,9 @@ pub unsafe fn before_instruction(th: *mut Thread, pc: *const Ins, base: *mut Val
     let vm = unsafe { VmThread::from_thread(th) };
     if vm.trace.in_hook || !vm.trace.active {
         return Step::Run(pc);
+    }
+    if ensure_synced(vm).is_err() {
+        return Step::Raise;
     }
     let code = code_of(base);
     // SAFETY: `pc` is an instruction start of this frame's code (caller contract).
@@ -963,6 +1112,7 @@ pub fn on_raise(vm: &mut VmThread, base: *mut Value, pc: u32, reraise: bool) {
     }
     let _ = vm.rt.exception_value();
     with_pending(vm, |vm, exception| {
+        ensure_synced(vm)?;
         let index = if let Some(index) = find(vm, base) {
             clear_shadow(vm, index + 1);
             index
@@ -1008,6 +1158,7 @@ pub fn on_handled(vm: &mut VmThread, base: *mut Value, pc: u32) -> bool {
     }
     let _ = vm.rt.exception_value();
     with_pending(vm, |vm, exception| {
+        ensure_synced(vm)?;
         let Some(index) = find(vm, base) else {
             return Ok(());
         };
@@ -1026,6 +1177,7 @@ pub fn on_unwind(vm: &mut VmThread, base: *mut Value, pc: u32) {
     }
     let _ = vm.rt.exception_value();
     with_pending(vm, |vm, exception| {
+        ensure_synced(vm)?;
         let Some(index) = find(vm, base) else {
             return Ok(());
         };
@@ -1047,10 +1199,14 @@ fn tools_for(vm: &VmThread, event: Event, code: Gc<Code>) -> u8 {
         Event::CReturn | Event::CRaise => Event::Call.bit(),
         _ => event.bit(),
     };
-    let local = vm.trace.local.get(&code_key(vm, code));
+    let key = code_key(vm, code);
     let mut tools = 0;
     for tool in 0..TOOL_COUNT {
-        let events = vm.trace.global[tool] | local.map_or(0, |sets| sets[tool]);
+        let events = if tool < PUBLIC_TOOLS {
+            vm.monitoring.events(tool, key)
+        } else {
+            vm.trace.adapters[tool - PUBLIC_TOOLS]
+        };
         if events & bit != 0 {
             tools |= 1 << tool;
         }
@@ -1115,7 +1271,7 @@ fn deliver(
             continue;
         }
         if vm
-            .trace
+            .monitoring
             .disabled
             .contains(&(key, offset, tool as u8, event as u8))
         {
@@ -1185,7 +1341,7 @@ fn store_f_trace(vm: &mut VmThread, frame: Value, value: Value) -> PyResult<()> 
 /// frame's `f_trace`); the exception stays pending.
 fn drop_trace_function(vm: &mut VmThread, frame: Value) {
     set_root(vm, Slot::TraceFn, Value::NONE);
-    vm.trace.global[TRACE_TOOL] = 0;
+    vm.trace.adapters[TRACE_TOOL - PUBLIC_TOOLS] = 0;
     refresh(vm);
     with_pending(vm, |vm, _| store_f_trace(vm, frame, Value::NONE));
 }
@@ -1257,13 +1413,13 @@ fn local_trace(
 
 /// The legacy `'line'` event alone (a backward jump to the same line).
 fn legacy_line(vm: &mut VmThread, index: usize, offset: u32) -> PyResult<()> {
-    if vm.trace.global[TRACE_TOOL] == 0 {
+    if vm.trace.adapters[TRACE_TOOL - PUBLIC_TOOLS] == 0 {
         return Ok(());
     }
     let code = code_of(vm.trace.frames[index].base);
     let key = code_key(vm, code);
     if vm
-        .trace
+        .monitoring
         .disabled
         .contains(&(key, offset, TRACE_TOOL as u8, Event::Line as u8))
     {
@@ -1390,7 +1546,7 @@ fn legacy_profile(
     };
     if let Err(raised) = call_hook(vm, function, &[frame, name, arg]) {
         set_root(vm, Slot::ProfileFn, Value::NONE);
-        vm.trace.global[PROFILE_TOOL] = 0;
+        vm.trace.adapters[PROFILE_TOOL - PUBLIC_TOOLS] = 0;
         refresh(vm);
         return Err(raised);
     }
@@ -1634,8 +1790,8 @@ pub static SYS_METHODS: &[MethodDef] = &[
     MethodDef::method("gettrace", NativeFn::NoArgs(gettrace)),
     MethodDef::method("setprofile", NativeFn::OneArg(setprofile)),
     MethodDef::method("getprofile", NativeFn::NoArgs(getprofile)),
-    MethodDef::method("_settraceallthreads", NativeFn::OneArg(settrace)),
-    MethodDef::method("_setprofileallthreads", NativeFn::OneArg(setprofile)),
+    MethodDef::method("_settraceallthreads", NativeFn::OneArg(settrace_all)),
+    MethodDef::method("_setprofileallthreads", NativeFn::OneArg(setprofile_all)),
     MethodDef::method(
         "call_tracing",
         NativeFn::Positional {
@@ -1661,10 +1817,68 @@ fn set_adapter(
     function: Value,
 ) -> PyResult<()> {
     install(vm)?;
+    thread_roots(vm)?;
     set_root(vm, slot, function);
-    vm.trace.global[tool] = if function.is_none() { 0 } else { events };
+    vm.trace.adapters[tool - PUBLIC_TOOLS] = if function.is_none() { 0 } else { events };
     refresh(vm);
     Ok(())
+}
+
+/// [`set_adapter`] on every thread of the interpreter (`threading.settrace_all_threads`):
+/// the running one now, each parked one at its next switch-in ([`after_switch_in`]).
+fn set_adapter_all(
+    vm: &mut VmThread,
+    slot: Slot,
+    tool: usize,
+    events: u32,
+    function: Value,
+) -> PyResult<()> {
+    set_adapter(vm, slot, tool, events, function)?;
+    let roots_slot = ROOTS.assign_slot();
+    for state in vm.parked_thread_states() {
+        // SAFETY: the states are registered and parked, and only the GIL holder, this thread,
+        // touches a parked state's per-thread values and saved fields; no Python runs here.
+        let existing = unsafe { (&(*state.as_ptr()).states).get(roots_slot).copied() };
+        let roots = match existing.and_then(Gc::<List>::exact) {
+            Some(roots) => roots,
+            None if function.is_none() => continue,
+            None => {
+                // The new list is reachable from the parked state's table before the next
+                // allocation; `function` is rooted by the caller's argument window.
+                let roots = list::from_slice(&mut vm.rt, &[Value::NONE; SHADOW_BASE])?;
+                // SAFETY: as above.
+                let states = unsafe { &mut (*state.as_ptr()).states };
+                if states.len() <= roots_slot {
+                    states.resize(roots_slot + 1, Value::UNBOUND);
+                }
+                states[roots_slot] = roots;
+                Gc::<List>::exact(roots).expect("a new list")
+            }
+        };
+        // SAFETY: `slot` is a thread slot below `SHADOW_BASE`, inside the list.
+        unsafe { list::set_item_unchecked(&vm.rt, roots, slot.index(), function) };
+        // SAFETY: as above.
+        let trace = unsafe { &mut (*state.as_ptr()).saved_vm.trace };
+        trace.adapters[tool - PUBLIC_TOOLS] = if function.is_none() { 0 } else { events };
+        trace.stale = true;
+    }
+    Ok(())
+}
+
+fn settrace_all(rt: &mut Rt, _: Value, function: Value) -> PyResult<Value> {
+    set_adapter_all(vm_of(rt), Slot::TraceFn, TRACE_TOOL, TRACE_EVENTS, function)?;
+    Ok(Value::NONE)
+}
+
+fn setprofile_all(rt: &mut Rt, _: Value, function: Value) -> PyResult<Value> {
+    set_adapter_all(
+        vm_of(rt),
+        Slot::ProfileFn,
+        PROFILE_TOOL,
+        PROFILE_EVENTS,
+        function,
+    )?;
+    Ok(Value::NONE)
 }
 
 fn settrace(rt: &mut Rt, _: Value, function: Value) -> PyResult<Value> {

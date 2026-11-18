@@ -429,7 +429,7 @@ mutations! {
 
 /// `LIST_APPEND A, D`: appends R[D] to the compiler-built list in R[A].
 ///
-/// With spare capacity the append is a leaf (`list::append_within_capacity`, after the
+/// With spare capacity the append is a leaf (`list::append_unwatched`, after the
 /// barrier test); a full list grows through the slow path.
 ///
 /// # Safety
@@ -440,8 +440,8 @@ pub unsafe fn LIST_APPEND(st: &mut St, o: impl Operands) -> Ctl {
     let (target, source) = unsafe { (st.r(o.a()), st.r(o.d())) };
     if let Some(list) = Gc::<List>::exact(target)
         && !watched_store(list.header_ptr(), source)
-        // SAFETY: `st.th` is the running runtime; the append allocates nothing.
-        && list::append_within_capacity(unsafe { &*st.th.cast::<Rt>() }, list, source)
+        // SAFETY: the store needs no barrier (tested just above); the append allocates nothing.
+        && unsafe { list::append_unwatched(list, source) }
     {
         return Ctl::Next;
     }
