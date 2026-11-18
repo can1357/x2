@@ -69,6 +69,11 @@ enum Task {
     Commit(usize),
     Restore(usize),
     Reject(usize),
+    /// Resume a BRANCH at the viable alternative whose skip word is `at`.
+    Branch {
+        at: usize,
+        stop: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -78,6 +83,69 @@ struct State {
     lastindex: Option<usize>,
     tasks: Vec<Task>,
 }
+/// CPython's BRANCH filter: the skip word of the first alternative at or after `at` whose
+/// leading LITERAL or IN can accept the unit at `pos`. Only those two leading ops are
+/// pruned; other alternatives, including nullable ones, keep VM ordering.
+fn viable_branch(
+    vm: &mut VmThread,
+    code: Code<'_>,
+    subject: &Subject,
+    mut at: usize,
+    pos: usize,
+    end: usize,
+    steps: &mut usize,
+) -> PyResult<Option<usize>> {
+    while code.0[at] != 0 {
+        *steps += 1;
+        if *steps & 4095 == 0 {
+            vm.service_poll()?;
+        }
+        let branch = at + 1;
+        let viable = match code.0[branch] {
+            16 => pos < end && subject.at(pos) == code.0[branch + 1],
+            13 => {
+                pos < end && {
+                    let stop = branch + 1 + code.0[branch + 1] as usize;
+                    // An unknown set member is left for IN itself to reject as invalid.
+                    charset(code, branch + 2, stop, subject.at(pos)).unwrap_or(true)
+                }
+            }
+            _ => true,
+        };
+        if viable {
+            return Ok(Some(at));
+        }
+        at += code.0[at] as usize;
+    }
+    Ok(None)
+}
+
+/// Saves a state resuming at the next viable alternative after the one at skip word `at`,
+/// if any, and returns `at`'s body. A BRANCH thus holds at most one backtracking state.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SRE match state is explicit and has no heap values"
+)]
+fn enter_branch(
+    vm: &mut VmThread,
+    code: Code<'_>,
+    subject: &Subject,
+    state: &State,
+    alternatives: &mut Vec<State>,
+    at: usize,
+    stop: usize,
+    end: usize,
+    steps: &mut usize,
+) -> PyResult<usize> {
+    let next = at + code.0[at] as usize;
+    if let Some(rest) = viable_branch(vm, code, subject, next, state.pos, end, steps)? {
+        let mut alternative = state.clone();
+        alternative.tasks.push(Task::Branch { at: rest, stop });
+        alternatives.push(alternative);
+    }
+    Ok(at + 1)
+}
+
 
 /// CPython's simple lowercase mapping, accepting the complete unsigned C range.
 pub(super) fn lower(ch: u32) -> u32 {
@@ -485,6 +553,20 @@ pub(super) fn run(
                     alternatives.truncate(depth);
                     failed = true;
                 }
+                Some(Task::Branch { at, stop }) => {
+                    let pc = enter_branch(
+                        vm,
+                        code,
+                        subject,
+                        &state,
+                        &mut alternatives,
+                        at,
+                        stop,
+                        end,
+                        &mut steps,
+                    )?;
+                    state.tasks.push(Task::Code { pc, stop });
+                }
                 Some(Task::Repeat {
                     body,
                     stop,
@@ -534,7 +616,7 @@ pub(super) fn run(
                         failed = true;
                     }
                 }
-                Some(Task::Code { mut pc, stop }) => {
+                Some(Task::Code { pc, stop }) => {
                     if pc == stop {
                         continue;
                     }
@@ -585,37 +667,23 @@ pub(super) fn run(
                             next += 1;
                         }
                         7 => {
-                            let depth = alternatives.len();
-                            let mut first = None;
-                            pc += 1;
-                            while code.0[pc] != 0 {
-                                steps += 1;
-                                if steps & 4095 == 0 {
-                                    vm.service_poll()?;
+                            match viable_branch(
+                                vm, code, subject, pc + 1, state.pos, end, &mut steps,
+                            )? {
+                                Some(at) => {
+                                    next = enter_branch(
+                                        vm,
+                                        code,
+                                        subject,
+                                        &state,
+                                        &mut alternatives,
+                                        at,
+                                        stop,
+                                        end,
+                                        &mut steps,
+                                    )?;
                                 }
-                                let branch = pc + 1;
-                                pc += code.0[pc] as usize;
-                                // Only prune on plain literal leading units. Other
-                                // branches, including nullable ones, keep VM ordering.
-                                if code.get(branch) == Some(16)
-                                    && (state.pos == end
-                                        || subject.at(state.pos) != code.0[branch + 1])
-                                {
-                                    continue;
-                                }
-                                if first.is_none() {
-                                    first = Some(branch);
-                                } else {
-                                    let mut alternative = state.clone();
-                                    alternative.tasks.push(Task::Code { pc: branch, stop });
-                                    alternatives.push(alternative);
-                                }
-                            }
-                            alternatives[depth..].reverse();
-                            if let Some(first) = first {
-                                next = first;
-                            } else {
-                                failed = true;
+                                None => failed = true,
                             }
                         }
                         8 => {
