@@ -91,6 +91,23 @@ Both phases use process CPU time (user + system) by default, or elapsed time wit
 Clock readings still have finite resolution; very short snippets can need a larger loop to give a
 useful eval ratio. Status reports still cite `cargo x bench` lines from the history file.
 
+## Seeing what the JIT made
+
+```sh
+x2 --jit=on --jit-dump=asm,bc bench/str_concat.py > listing.txt   # V8 --print-code style
+samply record target/release/x2 --jit=on --jit-perf bench/str_concat.py
+```
+
+`--jit-dump=asm` prints every trace and baseline function to stdout as it is installed: the
+machine code disassembled, interleaved with the IR instruction each run of code came from, each
+exit's resume pc with its bytecode and source line, and named branch targets (`; exit 12`,
+`; -> loop`). `bc` adds each code object's bytecode, `ir` the recorder's IR; `trace` keeps the
+event lines on stderr. `--jit-perf` makes samply attribute samples in JIT code: trace and
+baseline frames are named by their title (category "JIT", or "Baseline"), the assembly view
+shows per-instruction counts, the source view shows counts per line of the trace's IR listing
+(this needs a samply built from git; 0.13.1 serves no lines for jitdump code), and the
+timeline shows each recording and flush as a marker.
+
 ## On the x86-64 box
 
 Run performance comparisons through `tools/remote.py`, for example
@@ -109,6 +126,11 @@ tools/remote.py 'cargo build --release -p cli && python3 corpus/tools/run.py t1 
 tools/remote.py --with target/hw.py python3 target/hw.py -n 3       # ignored files need --with
 tools/remote.py --pull perf.data perf record -o perf.data target/release/x2 --jit=on bench/nbody.py
 ```
+
+With `--jit-perf` the JIT describes its code to the profiler (docs/contracts/jit.md §10.5
+"Profiler hooks"): on Linux, `perf record -k mono` then `perf inject -j -i perf.data -o jit.data`
+names trace frames in `perf report`; `--jit-perf=map` writes `/tmp/perf-<pid>.map`, which
+`perf report` reads without inject.
 
 A run there that records into a synced file such as `bench/history.jsonl` changes only the box's
 copy, and the next sync puts the local one back. Add `--pull bench/history.jsonl` to the same call to

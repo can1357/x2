@@ -289,6 +289,7 @@ impl Fixture {
                         downrec: None,
                         alloc: fast_alloc,
                         room_check: None,
+                        marks: false,
                     };
                     let (assembled, stubs) =
                         arm64::assemble_into(&mut ir, reservation.buffer(), origin, id, input)
@@ -895,6 +896,7 @@ fn the_assembled_ir_records_registers_and_spill_slots() {
         downrec: None,
         alloc: None,
         room_check: None,
+        marks: false,
     };
     let origin = buffer.as_ptr() as u64;
     let (assembled, stubs) =

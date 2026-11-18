@@ -110,13 +110,31 @@ pub enum Baseline {
     Always,
 }
 
-/// [`VmConfig::jit_dump`] bit: print each trace's IR (`--jit-dump=ir`).
+/// [`VmConfig::jit_dump`] bit: print each recorded trace's IR to stdout (`--jit-dump=ir`).
 pub const JIT_DUMP_IR: u8 = 1;
-/// [`VmConfig::jit_dump`] bit: print each trace's machine code (`--jit-dump=mcode`).
-pub const JIT_DUMP_MCODE: u8 = 2;
+/// [`VmConfig::jit_dump`] bit: print each trace's and baseline function's machine code to
+/// stdout, disassembled and annotated with its IR, exits and bytecode (`--jit-dump=asm`).
+pub const JIT_DUMP_ASM: u8 = 2;
 /// [`VmConfig::jit_dump`] bit: print trace events (start, abort, install, exit, flush;
-/// `--jit-dump=trace`).
+/// `--jit-dump=trace`) to stderr.
 pub const JIT_DUMP_TRACE: u8 = 4;
+/// [`VmConfig::jit_dump`] bit: print the bytecode of each code object the JIT first compiles
+/// machine code for to stdout (`--jit-dump=bc`).
+pub const JIT_DUMP_BC: u8 = 8;
+
+/// What the JIT tells external profilers about its machine code (`--jit-perf`,
+/// docs/contracts/jit.md §10.5 "Profiler hooks").
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum JitPerf {
+    /// Nothing.
+    #[default]
+    Off,
+    /// `--jit-perf` / `--jit-perf=jitdump`: a jitdump file with code bytes and IR line tables
+    /// (samply, `perf inject -j`), a samply marker file and per-trace IR listings.
+    Jitdump,
+    /// `--jit-perf=map`: `/tmp/perf-<pid>.map` symbol lines (`perf report` without inject).
+    Map,
+}
 
 /// Where `--record` writes the recorder's text (docs/contracts/jit.md §5).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -168,8 +186,11 @@ pub struct VmConfig {
     /// `--jit-stress`: hot thresholds of 2, and the engine refuses entries and takes guards
     /// at random (implies `jit`).
     pub jit_stress: bool,
-    /// `--jit-dump=ir,mcode,trace`: [`JIT_DUMP_IR`] | [`JIT_DUMP_MCODE`] | [`JIT_DUMP_TRACE`].
+    /// `--jit-dump=ir,asm,bc,trace`: [`JIT_DUMP_IR`] | [`JIT_DUMP_ASM`] | [`JIT_DUMP_BC`] |
+    /// [`JIT_DUMP_TRACE`].
     pub jit_dump: u8,
+    /// `--jit-perf[=jitdump|map]`: profiler hooks ([`JitPerf`]).
+    pub jit_perf: JitPerf,
     /// `--jit-hotloop=N`: taken back edges of one loop header before the JIT records it
     /// (with `jit`; replaces `hot_loop`).
     pub jit_hotloop: u16,
@@ -221,6 +242,7 @@ impl Default for VmConfig {
             jit: false,
             jit_stress: false,
             jit_dump: 0,
+            jit_perf: JitPerf::Off,
             jit_hotloop: DEFAULT_JIT_HOTLOOP,
             jit_maxmcode: DEFAULT_JIT_MAXMCODE,
             baseline: Baseline::Off,

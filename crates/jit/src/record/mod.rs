@@ -4961,7 +4961,7 @@ impl TraceRecorder {
             return Err(Abort(invalid_ir(&error)));
         }
         if self.dump & JIT_DUMP_IR != 0 {
-            eprint!("[jit] ir\n{}", dump::dump(&ir));
+            crate::listing::write_stdout(&format!("[jit] ir\n{}", dump::dump(&ir)));
         }
         let plain = plain.ok_or(Abort("loop not closed"))?;
         let roots = roots.borrow().clone();

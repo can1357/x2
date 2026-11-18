@@ -69,7 +69,7 @@ use vm::jit_api::{
     AnchorKind, EXIT_CONTINUE, EXIT_RAISE, EntrySlot, JitEngine, JitThreadWords, NOT_ENTERED,
     PatchError, RESTART, RecordSink, patch_anchor, unpatch_anchor,
 };
-use vm::state::{JIT_DUMP_MCODE, JIT_DUMP_TRACE};
+use vm::state::{JIT_DUMP_ASM, JIT_DUMP_BC, JIT_DUMP_TRACE};
 use vm::{VmConfig, VmThread};
 
 use crate::entry::x2_jit_enter;
@@ -739,6 +739,9 @@ pub struct Engine {
     loop_slots: RefCell<WordMap<usize, LoopSlots>>,
     /// The recording in progress: its code object's address and its start pc.
     recording: Cell<Option<(usize, usize)>>,
+    /// When the recording in progress began ([`crate::perf::now`]), for its marker span; 0
+    /// without marker spans.
+    recording_began: Cell<u64>,
     /// Flushes because an object a trace held died ([`WEAK_FLUSH_MAX`]).
     weak_flushes: Cell<u32>,
     /// The objects each trace depends on and the traces' validity cells (`crate::deps`).
@@ -799,6 +802,7 @@ pub fn install_without_backend(vm: &mut VmThread) -> bool {
 /// Registers an engine whose recorder hands finished traces to `backend`.
 fn install_with(vm: &mut VmThread, backend: Option<Box<dyn crate::record::Backend>>) -> bool {
     let config = vm.config();
+    crate::perf::init(config.jit_perf);
     let tracing = config.jit || config.jit_stress;
     let baseline = crate::baseline::Tier::new(vm);
     if !tracing && baseline.is_none() {
@@ -878,6 +882,7 @@ impl Engine {
             alloc_fast: Cell::new(None),
             loop_slots: RefCell::new(WordMap::default()),
             recording: Cell::new(None),
+            recording_began: Cell::new(0),
             weak_flushes: Cell::new(0),
             deps: crate::deps::Deps::new(!options.knobs.nodeps),
             baseline: None,
@@ -915,6 +920,31 @@ impl Engine {
     /// The options.
     pub const fn options(&self) -> &Options {
         &self.options
+    }
+
+    /// Whether installed code gets a listing ([`Self::publish_listing`]): `--jit-dump=asm`
+    /// or `bc`, or the profiler hooks.
+    pub fn wants_listings(&self) -> bool {
+        self.options.dump & (JIT_DUMP_ASM | JIT_DUMP_BC) != 0 || crate::perf::enabled()
+    }
+
+    /// Publishes the listing of the installed trace `id` ([`crate::listing::publish`]).
+    pub fn publish_listing(&self, id: u32, listing: &crate::listing::Listing) {
+        let Some(trace) = self.trace(id) else {
+            return;
+        };
+        // SAFETY: the trace's code was committed at `[start, start + len)` and stays mapped
+        // until the area is flushed, which cannot happen during this call.
+        let bytes = unsafe { core::slice::from_raw_parts(trace.start, trace.len) };
+        crate::listing::publish(listing, bytes, self.options.dump);
+    }
+
+    /// Ends the marker span of the recording in progress, named `name()`.
+    fn mark_recording(&self, name: impl FnOnce() -> String) {
+        let began = self.recording_began.replace(0);
+        if began != 0 {
+            crate::perf::span(began, &name());
+        }
     }
 
     /// The event counters so far.
@@ -1970,6 +2000,9 @@ impl Engine {
 
     /// Notes that a recording of `start` begins (its time is accounted when it ends).
     fn began_recording(&self, start: &TraceStart) {
+        if crate::perf::wants_markers() {
+            self.recording_began.set(crate::perf::now());
+        }
         // A side trace linked into its parent's exit stub is unlinked by an invalidation;
         // one entered through the fast exit block's tail (an exit inside inlined generator
         // bodies, see `install_side_trace`) checks its dependencies.
@@ -2077,6 +2110,7 @@ impl Engine {
         if penalty == Penalty::Blacklist && start.kind == AnchorKind::Stitch {
             self.disarm(start.pc.addr());
         }
+        self.mark_recording(|| format!("abort at pc {}: {}", start.anchor, reason.0));
         self.dump_trace(format_args!(
             "abort at pc {}: {} ({})",
             start.anchor,
@@ -2111,6 +2145,12 @@ impl Engine {
                 state.stats.blacklisted += 1;
             }
         }
+        self.mark_recording(|| {
+            format!(
+                "abort side trace of {}/{}: {}",
+                parent.trace, parent.exit, reason.0
+            )
+        });
         self.dump_trace(format_args!(
             "abort side trace of trace {} exit {}: {} ({})",
             parent.trace,
@@ -2245,9 +2285,7 @@ impl Engine {
             kind_name(kind),
             trace.snapshots.len()
         ));
-        if self.options.dump & JIT_DUMP_MCODE != 0 {
-            dump_mcode(&trace);
-        }
+        self.mark_recording(|| format!("record trace {id}: {} at pc {anchor}", kind_name(kind)));
         Ok(id)
     }
 
@@ -2331,9 +2369,12 @@ impl Engine {
             parent.exit,
             trace.snapshots.len()
         ));
-        if self.options.dump & JIT_DUMP_MCODE != 0 {
-            dump_mcode(&trace);
-        }
+        self.mark_recording(|| {
+            format!(
+                "record side trace {id} of {}/{} at pc {start_pc}",
+                parent.trace, parent.exit
+            )
+        });
         Ok(id)
     }
 
@@ -2515,6 +2556,9 @@ impl Engine {
     /// Unpatches every anchor and forgets every trace and penalty (machine code is freed
     /// when no trace runs; see the module docs).
     fn release_all(&self) {
+        if crate::perf::wants_markers() {
+            crate::perf::span(crate::perf::now(), "flush");
+        }
         let anchors = {
             let mut state = self.state.borrow_mut();
             let mut anchors = core::mem::take(&mut state.anchors);
@@ -3525,7 +3569,7 @@ fn direct_entry() -> Handler {
 }
 
 /// The name of an anchor kind in dumps.
-const fn kind_name(kind: AnchorKind) -> &'static str {
+pub(crate) const fn kind_name(kind: AnchorKind) -> &'static str {
     match kind {
         AnchorKind::Loop => "loop",
         AnchorKind::Entry => "entry",
@@ -3575,23 +3619,6 @@ unsafe fn return_continuation(base: *mut Value) -> Option<(Gc<Code>, u32)> {
         resume
     };
     Some((code, code.offset_of(resume)?))
-}
-
-/// Prints a trace's machine code as hex, 16 bytes a line (`--jit-dump=mcode`).
-fn dump_mcode(trace: &Trace) {
-    // SAFETY: the trace's code was committed at `[start, start + len)` and stays mapped
-    // until the area is flushed, which cannot happen during this call.
-    let bytes = unsafe { core::slice::from_raw_parts(trace.start, trace.len) };
-    eprintln!(
-        "[jit] mcode of trace {} ({} bytes, entry +{:#x})",
-        trace.id,
-        trace.len,
-        trace.entry.addr() - trace.start.addr()
-    );
-    for (row, line) in bytes.chunks(16).enumerate() {
-        let hex: Vec<String> = line.iter().map(|byte| format!("{byte:02x}")).collect();
-        eprintln!("[jit]   {:06x}: {}", row * 16, hex.join(" "));
-    }
 }
 
 impl JitEngine for Engine {

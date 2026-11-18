@@ -118,8 +118,9 @@ pub fn lit_text(op: IrOp, second: bool, value: u16) -> String {
     }
 }
 
-/// One instruction line.
-fn dump_ins(out: &mut String, buf: &IrBuf, r: IrRef) {
+/// Appends the dump line of instruction `r` (with its newline); the trace listings
+/// ([`crate::listing`]) annotate machine code with it.
+pub fn dump_ins(out: &mut String, buf: &IrBuf, r: IrRef) {
     let ins = buf.ins(r);
     let op = ins.op();
     let info = op.info();

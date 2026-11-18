@@ -230,6 +230,9 @@ pub struct Input<'a> {
     /// guarantees (jit.md §14 "Room"); a failure takes the parent exit through the unsink
     /// handler (`exit::HEAD_ROOM`).
     pub room_check: Option<(u32, u32)>,
+    /// Record where each instruction's code starts ([`Assembled::marks`]) for listings
+    /// (`--jit-dump=asm`, `--jit-perf`).
+    pub marks: bool,
 }
 
 /// What the inline allocation fast path of `NEWTUPLE`, `NEWLIST` and `NEWOBJ` needs from the
@@ -292,6 +295,21 @@ pub struct Assembled {
     pub snapshots: Vec<ExitSnapshot>,
     /// Every heap object the code or the snapshots embed (the trace roots them).
     pub roots: Vec<Value>,
+    /// Where the code of each part starts, with [`Input::marks`].
+    pub marks: Option<Marks>,
+}
+
+/// Where the parts of a trace's code start (buffer offsets), for listings that annotate the
+/// machine code with the IR it came from ([`Input::marks`]).
+#[derive(Clone, Debug, Default)]
+pub struct Marks {
+    /// The code after the last instruction: the loop's back branch or the tail exit or link,
+    /// then the exit handler call (up to the exit stubs).
+    pub tail: usize,
+    /// The first byte of the code of each instruction that has some, in assembly order (the
+    /// last instruction first). An instruction's code runs up to the next start above it; the
+    /// code below the first instruction's is the trace head.
+    pub ins: Vec<(IrRef, usize)>,
 }
 
 /// The state of one assembly.
@@ -346,6 +364,8 @@ pub struct Asm<'a, B: Backend> {
     pub(crate) mcloop: Option<usize>,
     /// Position where each snapshot's code starts (by snapshot number).
     pub(crate) snappos: Vec<usize>,
+    /// What [`Assembled::marks`] reports, with [`Input::marks`].
+    pub(crate) marks: Option<Marks>,
 }
 
 /// True when `ins` must be assembled even if nothing uses its result.
@@ -546,6 +566,7 @@ pub fn assemble<B: Backend>(
         loopsnapno: 0,
         mcloop: None,
         snappos: vec![0; nsnap],
+        marks: input.marks.then(Marks::default),
     };
     cx.run(nsnap as u32)?;
     let start = cx.be.pos();
@@ -563,12 +584,14 @@ pub fn assemble<B: Backend>(
         snapshot.spill_top = spill_top;
     }
     let roots = snap::roots(cx.ir);
+    let marks = cx.marks.take();
     Ok((
         Assembled {
             start,
             loop_start,
             snapshots,
             roots,
+            marks,
         },
         cx.be,
     ))
@@ -595,6 +618,9 @@ impl<B: Backend> Asm<'_, B> {
                 B::tail_exit(self, last)?;
             }
             self.snapno = nsnap;
+        }
+        if let Some(marks) = &mut self.marks {
+            marks.tail = self.be.pos();
         }
         let mut r = self.orignins;
         while r.0 > IrRef::TH.0 + 1 {
@@ -624,6 +650,12 @@ impl<B: Backend> Asm<'_, B> {
                 }
                 IrOp::NOP | IrOp::CARG | IrOp::RENAME => {}
                 _ => B::ins(self, r)?,
+            }
+            if let Some(marks) = &mut self.marks {
+                let pos = self.be.pos();
+                if marks.ins.last().map_or(marks.tail, |&(_, last)| last) != pos {
+                    marks.ins.push((r, pos));
+                }
             }
         }
         self.snap_finish();

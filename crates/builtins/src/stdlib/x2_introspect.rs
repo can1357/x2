@@ -11,19 +11,19 @@ mod dis_view;
 
 use std::fmt::{self, Write};
 
-use abi::{Ins, Op, Operands, Role, RootRange, SiteKind, Value, Wide};
+use abi::{Ins, Op, Operands, RootRange, Value, Wide};
 use compiler::{
-    CellSource, CodeFlags, ExceptionEntry, FunctionSpec, IterSite, Listing, LiveCode,
-    PositionEntry, Text, live_sets as compute_live_sets, write_listing,
+    CellSource, CodeFlags, ExceptionEntry, FunctionSpec, IterSite, LiveCode, Text,
+    live_sets as compute_live_sets, write_listing,
 };
-use objects::string::Str;
 use objects::{
     Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, attribute, container, dict, int, intern,
     list, string, tuple,
 };
 use vm::VmThread;
-use vm::code::{Code, SiteState, function_spec};
-use vm::quicken::{DISABLED, SPECIALISED, SiteKind as StatKind};
+use vm::code::listing::{CodeListing, text_of};
+use vm::code::{Code, function_spec};
+use vm::quicken::SiteKind as StatKind;
 
 /// Runs `body` with `len` scratch slots (initially `None`) the collector treats as roots.
 fn rooted<R>(
@@ -43,9 +43,6 @@ fn rooted<R>(
 }
 
 /// The text of a `str` value (`""` for anything else).
-fn text_of(value: Value) -> String {
-    Gc::<Str>::downcast(value).map_or_else(String::new, |text| text.to_string())
-}
 
 /// Follows `__func__`, then `__code__` or a generator's `gi_code`/`cr_code`/`ag_code`, to a
 /// code object; `None` when `obj` leads to none.
@@ -82,104 +79,6 @@ fn require_code(rt: &mut Rt, function: &str, obj: Value) -> PyResult<Gc<Code>> {
     })
 }
 
-/// A loaded code object prepared for [`write_listing`]: its symbolic names as text.
-struct Loaded {
-    code: Gc<Code>,
-    names: Vec<String>,
-    attr: Vec<String>,
-    global: Vec<String>,
-    cells: Vec<String>,
-    adaptive: bool,
-}
-
-impl Loaded {
-    fn new(code: Gc<Code>, adaptive: bool) -> Self {
-        let names = Gc::<tuple::Tuple>::downcast(code.names()).map_or_else(Vec::new, |names| {
-            (0..tuple::len(names))
-                .map(|i| text_of(tuple::item(names, i)))
-                .collect()
-        });
-        Self {
-            names,
-            attr: (0..code.attr_site_count())
-                .map(|site| text_of(code.attr_name(site)))
-                .collect(),
-            global: (0..code.global_site_count())
-                .map(|site| text_of(code.global_name(site)))
-                .collect(),
-            cells: code
-                .cells()
-                .iter()
-                .map(|cell| text_of(code.name_at(cell.name)))
-                .collect(),
-            code,
-            adaptive,
-        }
-    }
-
-    /// The quickening state of site `index` of `kind` (cold for code that has not run).
-    fn state(&self, kind: SiteKind, index: usize) -> Option<SiteState> {
-        self.code.site_state(kind, index)
-    }
-}
-
-impl Listing for Loaded {
-    fn words(&self) -> &[Ins] {
-        self.code.canon()
-    }
-
-    fn positions(&self) -> &[PositionEntry] {
-        self.code.positions()
-    }
-
-    fn write_symbol(&self, f: &mut fmt::Formatter<'_>, role: Role, index: usize) -> fmt::Result {
-        let missing = String::new();
-        match role {
-            Role::Name => write!(f, "N'{}'", Text(self.names.get(index).unwrap_or(&missing))),
-            Role::Cell => write!(
-                f,
-                "U{index} {}",
-                Text(self.cells.get(index).unwrap_or(&missing))
-            ),
-            Role::Site(SiteKind::Attr) => {
-                write!(f, "@{}", Text(self.attr.get(index).unwrap_or(&missing)))
-            }
-            Role::Site(SiteKind::Global) => {
-                write!(f, "@{}", Text(self.global.get(index).unwrap_or(&missing)))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// With `adaptive`, `  | EXEC_OPNAME state` after every site-bearing instruction: the
-    /// execution copy's opcode (the quickened form, or the canonical one) and the site's
-    /// state (`specialised`, `disabled`, or `warming N` executions before the next attempt),
-    /// with its miss and respecialisation counts.
-    fn annotate(
-        &self,
-        out: &mut String,
-        pc: usize,
-        site: Option<(SiteKind, usize)>,
-    ) -> fmt::Result {
-        let (true, Some((kind, index))) = (self.adaptive, site) else {
-            return Ok(());
-        };
-        let canon = self.code.canon();
-        let core = pc + usize::from(canon[pc].op() == Some(Op::WIDE));
-        let name = self.code.execution_op(core as u32).map_or("?", Op::name);
-        write!(out, "  | {name}")?;
-        if let Some(state) = self.state(kind, index) {
-            match state.counter {
-                SPECIALISED => out.push_str(" specialised"),
-                DISABLED => out.push_str(" disabled"),
-                counter => write!(out, " warming {counter}")?,
-            }
-            write!(out, " misses={} respecs={}", state.misses, state.respecs)?;
-        }
-        Ok(())
-    }
-}
-
 /// The constant indices `MAKE_FUNCTION` reads as specs, by walking the canonical words.
 fn spec_constants(canon: &[Ins]) -> Vec<usize> {
     let mut specs = Vec::new();
@@ -212,12 +111,7 @@ fn write_code(rt: &mut Rt, out: &mut String, code: Gc<Code>, adaptive: bool) -> 
 }
 
 /// Appends the listing of `code` without the code objects among its constants.
-fn write_code_alone(
-    rt: &mut Rt,
-    out: &mut String,
-    code: Gc<Code>,
-    adaptive: bool,
-) -> PyResult<()> {
+fn write_code_alone(rt: &mut Rt, out: &mut String, code: Gc<Code>, adaptive: bool) -> PyResult<()> {
     let specs = spec_constants(code.canon());
     let mut consts = Vec::with_capacity(code.consts().len());
     for (index, &value) in code.consts().iter().enumerate() {
@@ -230,13 +124,13 @@ fn write_code_alone(
             text_of(repr)
         });
     }
-    let listing = Loaded::new(code, adaptive);
+    let listing = CodeListing::new(code, adaptive);
     write_header(out, &listing, &consts).expect("writing to a String cannot fail");
     Ok(())
 }
 
-fn write_header(out: &mut String, listing: &Loaded, consts: &[String]) -> fmt::Result {
-    let code = &*listing.code;
+fn write_header(out: &mut String, listing: &CodeListing, consts: &[String]) -> fmt::Result {
+    let code = &*listing.code();
     writeln!(
         out,
         "code {} name={} file={} line={}",
@@ -267,7 +161,7 @@ fn write_header(out: &mut String, listing: &Loaded, consts: &[String]) -> fmt::R
         out.push_str("  cells: ");
         for (i, cell) in code.cells().iter().enumerate() {
             separator(out, i);
-            write!(out, "U{i} {} ", Text(&listing.cells[i]))?;
+            write!(out, "U{i} {} ", Text(&listing.cells()[i]))?;
             match cell.source {
                 CellSource::Slot(slot) => write!(out, "slot r{slot}")?,
                 CellSource::Closure(index) => write!(out, "closure {index}")?,
@@ -282,12 +176,12 @@ fn write_header(out: &mut String, listing: &Loaded, consts: &[String]) -> fmt::R
         }
     }
     out.push_str("  sites: attr ");
-    for (i, name) in listing.attr.iter().enumerate() {
+    for (i, name) in listing.attr_sites().iter().enumerate() {
         separator(out, i);
         write!(out, "{}", Text(name))?;
     }
     out.push_str("; global ");
-    for (i, name) in listing.global.iter().enumerate() {
+    for (i, name) in listing.global_sites().iter().enumerate() {
         separator(out, i);
         write!(out, "{}", Text(name))?;
     }
@@ -511,7 +405,7 @@ fn code_info(rt: &mut Rt, _: Value, obj: Value) -> PyResult<Value> {
             text_of(repr)
         });
     }
-    let names: Vec<String> = Loaded::new(code, false).names;
+    let names: Vec<String> = CodeListing::new(code, false).names().to_vec();
     let slots: Vec<String> = code
         .slot_names()
         .iter()

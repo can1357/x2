@@ -37,9 +37,9 @@ use vm::jit_api::{EnterFn, EntrySlot, JitEngine, NOT_ENTERED, STEP_EXIT, x2_jit_
 
 use crate::mcode::McodeArea;
 
-mod plan;
 #[cfg(target_arch = "aarch64")]
 mod arm64;
+mod plan;
 #[cfg(target_arch = "aarch64")]
 use arm64 as isa;
 #[cfg(target_arch = "x86_64")]
@@ -261,6 +261,23 @@ impl Runtime {
             Far::ExitWord => self.exit_word,
         }
     }
+
+    /// Each stub's address and name, for listings to name the branches that reach them.
+    pub fn symbols(&self) -> Vec<(u64, &'static str)> {
+        [
+            (Far::Transfer, "runtime transfer"),
+            (Far::ExitContinue, "runtime exit_continue"),
+            (Far::Leave, "runtime leave"),
+            (Far::Step, "runtime step"),
+            (Far::Service, "runtime service"),
+            (Far::EnterTrace, "runtime enter_trace"),
+            (Far::Recompile, "runtime recompile"),
+            (Far::ExitWord, "runtime exit_word"),
+        ]
+        .into_iter()
+        .map(|(far, name)| (self.target(far).addr() as u64, name))
+        .collect()
+    }
 }
 
 /// Byte offsets of the runtime stubs in the block [`isa::runtime`] emits.
@@ -433,6 +450,8 @@ pub struct Tier {
     str_iterators: (usize, usize),
     /// `--jit-dump=trace`: a line per compiled code object, step counts at the flush.
     dump: bool,
+    /// The `--jit-dump` bits of listings (`asm`, `bc`) for [`crate::listing::publish`].
+    listings: u8,
     /// The step counters of [`Input::step_counts`].
     step_counts: Box<[Cell<u64>]>,
     /// Set by the last refusal that only the caller's tier caused (not remembered).
@@ -476,6 +495,7 @@ impl Tier {
                 vm.rt.ty(BuiltinType::StrIterator).as_ptr().addr(),
             ),
             dump: config.jit_dump & vm::state::JIT_DUMP_TRACE != 0,
+            listings: config.jit_dump & (vm::state::JIT_DUMP_ASM | vm::state::JIT_DUMP_BC),
             step_counts: (0..512).map(|_| Cell::new(0)).collect(),
             retry: Cell::new(false),
             verdict: Cell::new(false),
@@ -683,7 +703,7 @@ impl Tier {
         if interpreted {
             return None;
         }
-        let start = self.place(&assembled, &runtime)?;
+        let start = self.place(code, &assembled, &runtime)?;
         // The anchor's entry: instruction 1, after `ENTER` (`claim` does `ENTER`'s work).
         let entry = *assembled.map.get(1).filter(|&&offset| offset != 0)?;
         let mcode = start.wrapping_add(entry as usize);
@@ -753,28 +773,43 @@ impl Tier {
         let (code, offsets) = isa::runtime(&raw const *self.shared)?;
         let area = state.area.as_mut()?;
         let base = write_code(area, &code)?;
+        // SAFETY: the stubs were just committed at `[base, base + len)`.
+        let bytes = unsafe { core::slice::from_raw_parts(base, code.len()) };
+        crate::perf::code_loaded_bare("Trampoline: x2 baseline runtime", bytes);
         let runtime = offsets.at(base);
         state.runtime = Some(runtime);
         Some(runtime)
     }
 
-    /// Places `assembled` in the area, links its runtime branches and returns its start.
-    fn place(&self, assembled: &Assembled, runtime: &Runtime) -> Option<*const u8> {
-        let mut state = self.state.borrow_mut();
-        let area = state.area.as_mut()?;
+    /// Places `assembled` (compiled from `code`) in the area, links its runtime branches,
+    /// publishes its listing ([`crate::listing::publish`]) and returns its start.
+    fn place(&self, code: Gc<Code>, assembled: &Assembled, runtime: &Runtime) -> Option<*const u8> {
         let len = assembled.bytes.len();
-        let mut reservation = area.reserve_for(len).ok()?;
-        let start = reservation.hi().addr().checked_sub(len)?;
-        let buffer = reservation.buffer();
-        let at = buffer.len().checked_sub(len)?;
-        let code = &mut buffer[at..];
-        code.copy_from_slice(&assembled.bytes);
-        for &(offset, far) in &assembled.far {
-            if !isa::link(code, offset, start + offset, runtime.target(far).addr()) {
-                return None;
+        let start = {
+            let mut state = self.state.borrow_mut();
+            let area = state.area.as_mut()?;
+            let mut reservation = area.reserve_for(len).ok()?;
+            let start = reservation.hi().addr().checked_sub(len)?;
+            let buffer = reservation.buffer();
+            let at = buffer.len().checked_sub(len)?;
+            let bytes = &mut buffer[at..];
+            bytes.copy_from_slice(&assembled.bytes);
+            for &(offset, far) in &assembled.far {
+                if !isa::link(bytes, offset, start + offset, runtime.target(far).addr()) {
+                    return None;
+                }
             }
+            reservation.commit(at).ok()?
+        };
+        if self.listings != 0 || crate::perf::enabled() {
+            let listing =
+                crate::listing::Listing::baseline(code, &assembled.map, runtime.symbols());
+            // SAFETY: the code was just committed at `[start, start + len)`; the area is not
+            // flushed during this call.
+            let bytes = unsafe { core::slice::from_raw_parts(start, len) };
+            crate::listing::publish(&listing, bytes, self.listings);
         }
-        reservation.commit(at).ok()
+        Some(start)
     }
 
     /// Runs the function-entry anchor at `pc` (word 0 of a compiled code object) in the
@@ -876,7 +911,7 @@ impl Tier {
         let Some(assembled) = isa::assemble(&input) else {
             return false;
         };
-        let Some(start) = self.place(&assembled, &runtime) else {
+        let Some(start) = self.place(code, &assembled, &runtime) else {
             return false;
         };
         let whole = verdict(&input, &assembled, None);

@@ -18,6 +18,7 @@ use crate::asm::{AsmError, DownRecLink, Input, UpRecLink};
 use crate::engine::{Engine, MCODE_FULL};
 use crate::helpers;
 use crate::ir::{IrBuf, IrOp, IrType};
+use crate::listing::{Listing, TraceLayout};
 use crate::mcode::Reservation;
 use crate::record::{self, Finished, Link};
 use crate::trace::{Abort, BoxType, ExitKind, Placed, TraceSpec};
@@ -259,8 +260,24 @@ impl record::Backend for Compiler {
             downrec,
             alloc: engine.alloc_fast(),
             room_check,
+            marks: engine.wants_listings(),
         };
         let mut loops = false;
+        let mut listing = None;
+        let title = |id: u32| {
+            let at = crate::listing::code_title(start.code);
+            match start.parent {
+                Some(parent) => format!(
+                    "trace {id} side of {}/{} at {at} pc {}",
+                    parent.trace, parent.exit, start.anchor
+                ),
+                None => format!(
+                    "trace {id} {} at {at} pc {}",
+                    crate::engine::kind_name(start.kind),
+                    start.anchor
+                ),
+            }
+        };
         let id = if let Some(parent) = start.parent {
             // An exit back at the tree's root anchor takes the slow path (progress, as for
             // the root's own exits there).
@@ -275,16 +292,17 @@ impl record::Backend for Compiler {
                 start.anchor,
                 start.seed_generators,
                 &mut |reservation, trace_id| {
-                    let (placed, looped) = assemble(
+                    let (placed, looped, listed) = assemble(
                         engine,
                         &ir,
                         &roots,
                         input,
                         root_anchor,
                         reservation,
-                        trace_id,
+                        (trace_id, start.code, &title),
                     )?;
                     loops = looped;
+                    listing = listed;
                     Ok(placed)
                 },
             )?
@@ -296,12 +314,23 @@ impl record::Backend for Compiler {
             };
             let anchor = Some((start.anchor, start.kind));
             engine.install_trace(spec, &mut |reservation, trace_id| {
-                let (placed, looped) =
-                    assemble(engine, &ir, &roots, input, anchor, reservation, trace_id)?;
+                let (placed, looped, listed) = assemble(
+                    engine,
+                    &ir,
+                    &roots,
+                    input,
+                    anchor,
+                    reservation,
+                    (trace_id, start.code, &title),
+                )?;
                 loops = looped;
+                listing = listed;
                 Ok(placed)
             })?
         };
+        if let Some(listing) = listing {
+            engine.publish_listing(id, &listing);
+        }
         if let Some(trace) = engine.trace(id) {
             trace.widen_extent(max_top, max_frames);
             // A side trace runs after a jump from its parent's exit, and a linked trace after a
@@ -476,7 +505,8 @@ fn fast_store(store: &crate::trace::StoreRecord) -> bool {
 /// entered there again, and not an entry trace's entry-guard exit, which the engine counts;
 /// a side trace passes its root's anchor as `AnchorKind::Loop`: its exit 0 is no entry guard);
 /// the placement with the runtime snapshots and every root (`roots` from the recording, plus
-/// the code's), and whether the trace loops.
+/// the code's), whether the trace loops, and with [`Input::marks`] its listing (titled by
+/// `title` of the trace's id; `code` is its root frame's code).
 fn assemble(
     engine: &Engine,
     ir: &IrBuf,
@@ -484,8 +514,8 @@ fn assemble(
     input: Input<'_>,
     anchor: Option<(u32, AnchorKind)>,
     reservation: &mut Reservation<'_>,
-    trace_id: u32,
-) -> Result<(Placed, bool), Abort> {
+    (trace_id, code, title): (u32, Gc<Code>, &dyn Fn(u32) -> String),
+) -> Result<(Placed, bool, Option<Listing>), Abort> {
     let origin = reservation.lo().addr() as u64;
     // Assembly writes registers and RENAMEs into the IR: every attempt starts from the
     // recorded IR.
@@ -560,6 +590,22 @@ fn assemble(
         engine.note_fast_tails(trace_id, tails);
         start
     };
+    let listing = assembled.marks.as_ref().map(|marks| {
+        let layout = TraceLayout {
+            start,
+            entry: assembled.start,
+            stubs,
+            loop_start: assembled.loop_start,
+        };
+        Listing::trace(
+            title(trace_id),
+            code,
+            &ir,
+            marks,
+            layout,
+            &assembled.snapshots,
+        )
+    });
     let mut all_roots = roots.to_vec();
     all_roots.extend(assembled.roots);
     let placed = Placed {
@@ -569,5 +615,5 @@ fn assemble(
         snapshots: assembled.snapshots,
         roots: all_roots,
     };
-    Ok((placed, assembled.loop_start.is_some()))
+    Ok((placed, assembled.loop_start.is_some(), listing))
 }

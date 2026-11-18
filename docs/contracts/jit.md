@@ -664,9 +664,9 @@ comprehension of `os._get_exports_list` and a side trace: about 0.6 ms of a 10 m
 - `flush` unpatches every anchor and clears penalties; machine code and traces are freed at
   once, or when the outermost running entry returns (a flush from Python called by a trace).
 - Roots: each trace's code object and its `roots` (embedded constants).
-- Options from `VmConfig`: `jit`, `jit_stress`, `jit_dump` (`ir`, `mcode`, `trace` bits:
-  stderr lines prefixed `[jit]`), `jit_hotloop`, `jit_maxmcode`; `deopt_seed` seeds the
-  engine's random numbers. `jit::install(vm)` registers an engine when `jit` or
+- Options from `VmConfig`: `jit`, `jit_stress`, `jit_dump` (`trace`: stderr lines prefixed
+  `[jit]`; `ir`, `asm`, `bc`: listings to stdout, below), `jit_perf` (profiler hooks, below),
+  `jit_hotloop`, `jit_maxmcode`; `deopt_seed` seeds the engine's random numbers. `jit::install(vm)` registers an engine when `jit` or
   `jit_stress` is set (the `x2` command calls it after start-up). `Engine::stats()` counts
   trips, starts, aborts, blacklisted anchors, installs, entries, declined entries, exits, hot
   exits and flushes.
@@ -689,6 +689,38 @@ comprehension of `os._get_exports_list` and a side trace: about 0.6 ms of a 10 m
   imported module changes (fuzz finding `n-x2-w22-98557030092698`: on x2-w22 a run with
   `X2_CODE_CACHE=0`, or with one ballast allocation at the start, decided differently). The
   test runs the program again with a ballast allocation that moves every collection.
+
+- **Listings** (`jit::listing`). With `--jit-dump=asm` or `bc`, or the profiler hooks on,
+  the assembler records where each IR instruction's code starts (`asm::Input::marks`,
+  `asm::Assembled::marks`), and every installed trace and baseline function gets a
+  `Listing`: notes keyed by code offset (regions: fast exit blocks, body, head, tail and exit
+  handler call, exit stubs; for each snapshot its source line when it changes, its bytecode
+  instruction (`compiler::write_instruction` over `vm::code::listing::CodeListing`) and
+  `exit N: pc P`; each IR instruction as `ir::dump` prints it, with helper names for call ids
+  and host register names for the allocation). An instruction without code is noted where the
+  next one with code starts. `--jit-dump=asm` prints each listing to stdout once the code is
+  committed: `=== <title>: <bytes> bytes at <address>`, then the code disassembled by
+  `jit::disasm` (an in-tree decoder of exactly the forms the trace and baseline emitters
+  produce, checked against the emitters' clang goldens; other words, such as the exit block's
+  data words, print as `.word`/`.byte`) with the notes interleaved and branch targets named
+  (`exit N`, `-> loop`, a runtime stub, an offset). `--jit-dump=bc` prints a code object's
+  bytecode (the `--dump=bc` lines) before its first listing. Titles: `trace N loop|entry|stitch
+  at <qualname> (<file>:<line>) pc P`, `trace N side of T/E at ...`, `baseline <qualname>
+  (<file>:<line>)`.
+- **Profiler hooks** (`jit::perf`, `--jit-perf[=jitdump|map]`, never read by any decision).
+  `jitdump` (the default) writes `/tmp/jit-<pid>.dump` (Linux jitdump format, native byte
+  order, timestamps from `CLOCK_UPTIME_RAW` on macOS and `CLOCK_MONOTONIC` elsewhere, the
+  clocks samply and `perf record -k mono` use; on Linux the file's first page stays mapped
+  executable so `perf inject -j` finds it): one `JIT_CODE_LOAD` per trace body (named by its
+  title), its fast exit blocks (`<title> fast exits`), each baseline function, and the
+  baseline runtime stubs (`Trampoline: x2 baseline runtime`), each but the last preceded by a
+  `JIT_CODE_DEBUG_INFO` mapping its addresses to lines of its listing file
+  `/tmp/x2-jit-<pid>/<n>-<title>.txt` (the notes alone, one per line; code maps to the last
+  note at its offset: its IR instruction, else its bytecode, else its region). Samply marker
+  spans go to `/tmp/marker-<pid>.txt` (`start end name`): each recording from its start to its
+  install (`record trace N: ...`) or abort (`abort at pc P: reason`), and each flush. `map`
+  appends `start size name` lines to `/tmp/perf-<pid>.map` instead. A forked child reopens the
+  files under its own pid.
 
 ### 10.5.1 Several threads (docs/design/threads.md §7)
 
@@ -1338,7 +1370,8 @@ function object (globals and builtins through `func.globals`/`func.builtins`, fr
 through `func.closure`) come from the frame's function word (`XLOAD [BASE - 16]` at depth 0),
 so one entry trace serves every closure of the same code.
 
-A closed trace is verified, dumped under `--jit-dump=ir` (`[jit] ir` then `ir::dump`), and
+A closed trace is verified, dumped under `--jit-dump=ir` (to stdout: `[jit] ir` then
+`ir::dump`), and
 handed to the registered `record::Backend` (`TraceRecorder::set_backend`). Without a backend it
 is kept (`TraceRecorder::take_finished`) and the start is given up with `no backend`.
 `record::Finished` carries the IR, the `TraceStart`, the roots, the loop frame's slots at

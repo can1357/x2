@@ -269,7 +269,9 @@ x2 options:
 --no-hot : hot counters never trip
 --record[=FILE] : record one trace per hot loop to stderr or FILE (docs/contracts/jit.md)
 --jit=on|off, --jit-stress : the tracing JIT (off by default; stress declines entries at random)
---jit-hotloop=N, --jit-maxmcode=MiB, --jit-dump=ir,mcode,trace : JIT tuning and dumps
+--jit-hotloop=N, --jit-maxmcode=MiB : JIT tuning
+--jit-dump=ir,asm,bc,trace : listings to stdout (IR, annotated disassembly, bytecode), events to stderr
+--jit-perf[=jitdump|map] : describe JIT code to samply/perf (/tmp/jit-PID.dump or /tmp/perf-PID.map)
 --baseline=off|on|always, --baseline-stress : the baseline template compiler (off by default)
 --baseline-hotfunc=N, --baseline-maxmcode=MiB : baseline compile threshold and code limit
 --dump=tokens|ast|ast-pos|sym|bc|live FILE : print a canonical dump of FILE
@@ -765,6 +767,7 @@ fn x2_option(
             config.jit = true;
             config.jit_stress = true;
         }
+        "jit-perf" => config.jit_perf = crate::state::JitPerf::Jitdump,
         "thread-stress" => config.thread_stress = Some(0),
         _ => {
             if let Some(seed) = long.strip_prefix("deopt-seed=") {
@@ -793,6 +796,12 @@ fn x2_option(
                 config.jit_maxmcode = mib.ok_or_else(invalid)? << 20;
             } else if let Some(kinds) = long.strip_prefix("jit-dump=") {
                 config.jit_dump = parse_jit_dump(kinds).ok_or_else(invalid)?;
+            } else if let Some(kind) = long.strip_prefix("jit-perf=") {
+                config.jit_perf = match kind {
+                    "jitdump" => crate::state::JitPerf::Jitdump,
+                    "map" => crate::state::JitPerf::Map,
+                    _ => return Err(invalid()),
+                };
             } else if let Some(file) = long.strip_prefix("record=")
                 && !file.is_empty()
             {
@@ -814,11 +823,12 @@ fn parse_seed(text: &str) -> Option<u64> {
     }
 }
 
-/// `--jit-dump=ir,mcode,trace`: a comma list of dump kinds.
+/// `--jit-dump=ir,asm,bc,trace`: a comma list of dump kinds.
 fn parse_jit_dump(text: &str) -> Option<u8> {
     text.split(',').try_fold(0, |bits, kind| match kind {
         "ir" => Some(bits | crate::state::JIT_DUMP_IR),
-        "mcode" => Some(bits | crate::state::JIT_DUMP_MCODE),
+        "asm" => Some(bits | crate::state::JIT_DUMP_ASM),
+        "bc" => Some(bits | crate::state::JIT_DUMP_BC),
         "trace" => Some(bits | crate::state::JIT_DUMP_TRACE),
         _ => None,
     })

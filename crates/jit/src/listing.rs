@@ -1,0 +1,535 @@
+//! Annotated machine-code listings of traces and baseline functions (`--jit-dump=asm`,
+//! `--jit-dump=bc`, `--jit-perf`).
+//!
+//! A [`Listing`] holds notes keyed by code offset: where a region starts (fast exit blocks,
+//! the trace body, the tail, the exit stubs), the Python source line and bytecode instruction
+//! the code resumes at (each snapshot of a trace; each instruction of baseline code), and the
+//! IR instruction whose code starts there. It is built where the code is assembled, before the
+//! code has its final address, and published once the code is committed ([`publish`]):
+//! disassembled with the notes interleaved to stdout (V8's `--print-code` shape), and to the
+//! profiler hooks ([`crate::perf`]), which get the notes alone as a listing file whose line
+//! numbers the code's addresses map to.
+//!
+//! ```text
+//! === trace 1 loop at main pc 11 (bench/str_concat.py:1): 5072 bytes at 0x10a4c0000
+//! -- body
+//! ;; bench/str_concat.py:6  a = words[i % 4]
+//! ;;    14     6  BINARY_OP_SUBSCR r4, r1, r5 +2
+//! ;; exit 52: pc 14
+//! ;; 0183 > int MOD 0182 K004 @x12
+//!   00000a2c  asr x16, x12, #17
+//!   00000a5c  b.ls #2228                         ; exit 52
+//! ```
+
+use core::fmt::Write as _;
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
+
+use objects::Gc;
+use objects::string::Str;
+use vm::code::Code;
+use vm::code::listing::CodeListing;
+use vm::function::Function;
+use vm::state::{JIT_DUMP_ASM, JIT_DUMP_BC};
+
+use crate::asm::Marks;
+use crate::disasm;
+use crate::ir::{IrBuf, IrOp, RID_SINK, RID_SUNK, dump};
+use crate::trace::ExitSnapshot;
+
+/// Bytes of one exit stub of the host's traces.
+const EXIT_STUB_BYTES: usize = cfg_select! {
+    target_arch = "aarch64" => crate::target::arm64::EXIT_STUB_BYTES,
+    _ => crate::target::x64::EXIT_STUB_BYTES,
+};
+
+/// What a note says, which decides how a listing file attributes code to it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoteKind {
+    /// A region of the code starts (`-- body`, `-- exit stubs`).
+    Region,
+    /// The Python source line the following code belongs to.
+    Source,
+    /// A bytecode instruction, or a trace's exit (snapshot) and the pc it resumes at.
+    Bytecode,
+    /// The IR instruction whose code follows.
+    Ir,
+}
+
+/// One annotation of a listing.
+#[derive(Clone, Debug)]
+pub struct Note {
+    /// Offset of the code it annotates, from the code's first byte.
+    pub offset: usize,
+    /// Its kind.
+    pub kind: NoteKind,
+    /// One line of text.
+    pub text: String,
+}
+
+/// The exit stubs of a trace, which name the branches that reach them.
+#[derive(Clone, Copy, Debug)]
+struct Stubs {
+    /// Offset of stub 0.
+    offset: usize,
+    /// Stubs (the exits plus the step exit).
+    count: usize,
+}
+
+/// An annotated listing of one piece of machine code (see the module docs).
+#[derive(Debug)]
+pub struct Listing {
+    /// What the code is (`trace 3 loop at main pc 11 (file.py:5)`): the dump's title and the
+    /// profiler's symbol name.
+    pub title: String,
+    /// The code object the code starts in.
+    pub code: Gc<Code>,
+    /// Offset of the entry; the bytes before it are a trace's fast exit blocks.
+    pub entry: usize,
+    /// Notes in offset order (stable: several may share an offset).
+    notes: Vec<Note>,
+    /// A trace's exit stubs.
+    stubs: Option<Stubs>,
+    /// Offset of a trace's loop start.
+    loop_start: Option<usize>,
+    /// Absolute addresses named in branch annotations (the baseline runtime stubs).
+    symbols: Vec<(u64, &'static str)>,
+}
+
+/// Where the parts of an assembled trace lie in its assembly buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct TraceLayout {
+    /// Buffer offset of the trace's first byte (its fast exit blocks, or its entry).
+    pub start: usize,
+    /// Buffer offset of the entry.
+    pub entry: usize,
+    /// Buffer offset of exit stub 0.
+    pub stubs: usize,
+    /// Buffer offset of the loop's first instruction.
+    pub loop_start: Option<usize>,
+}
+
+impl Listing {
+    /// The listing of an assembled trace: `ir` after assembly (registers in its `prev`
+    /// fields), its `marks` and `layout`, its runtime `snapshots`, and the code object `code`
+    /// its root frame runs.
+    pub fn trace(
+        title: String,
+        code: Gc<Code>,
+        ir: &IrBuf,
+        marks: &Marks,
+        layout: TraceLayout,
+        snapshots: &[ExitSnapshot],
+    ) -> Self {
+        let at = |pos: usize| pos.saturating_sub(layout.start);
+        let region = |offset, text: &str| Note {
+            offset,
+            kind: NoteKind::Region,
+            text: format!("-- {text}"),
+        };
+        let mut notes = Vec::new();
+        if layout.entry > layout.start {
+            notes.push(region(0, "fast exit blocks"));
+        }
+        notes.push(region(at(layout.entry), "body"));
+        // An instruction's code starts at its mark; one without code sits right before the
+        // next instruction that has some (the marks run from the last instruction down).
+        let refs: Vec<_> = ir
+            .inst_refs()
+            .filter(|&r| ir.op(r) != IrOp::RENAME)
+            .collect();
+        let marked: HashMap<_, _> = marks.ins.iter().map(|&(r, pos)| (r, at(pos))).collect();
+        let mut offsets = vec![at(marks.tail); refs.len()];
+        let mut next = at(marks.tail);
+        for (index, r) in refs.iter().enumerate().rev() {
+            next = marked.get(r).copied().unwrap_or(next);
+            offsets[index] = next;
+        }
+        // Code before the first instruction's is the head: constants loaded up front and a
+        // side trace's parent exit state.
+        if offsets
+            .iter()
+            .min()
+            .is_some_and(|&first| first > at(layout.entry))
+        {
+            notes.push(Note {
+                offset: at(layout.entry),
+                kind: NoteKind::Ir,
+                text: "head".to_owned(),
+            });
+        }
+        let mut sources = Sources::default();
+        let mut snaps = ir.snaps().iter().enumerate().peekable();
+        for (&r, &offset) in refs.iter().zip(&offsets) {
+            while let Some(&(exit, snap)) = snaps.peek()
+                && snap.ins <= r
+            {
+                // The innermost frame's code; a resume inside generator bodies has none here.
+                let resume = snapshots.get(exit).and_then(|snapshot| {
+                    if !snapshot.generators.is_empty() {
+                        return None;
+                    }
+                    snapshot.frames.last().map_or(Some(code), |frame| {
+                        Gc::<Function>::exact(frame.function).map(|function| function.code())
+                    })
+                });
+                match resume {
+                    Some(resume) => sources.annotate(&mut notes, offset, resume, snap.pc),
+                    None => sources.forget(),
+                }
+                notes.push(Note {
+                    offset,
+                    kind: NoteKind::Bytecode,
+                    text: format!("exit {exit}: pc {}", snap.pc),
+                });
+                snaps.next();
+            }
+            let mut text = String::new();
+            dump::dump_ins(&mut text, ir, r);
+            notes.push(Note {
+                offset,
+                kind: NoteKind::Ir,
+                text: ir_text(text.trim_end()),
+            });
+        }
+        notes.push(region(at(marks.tail), "tail and exit handler call"));
+        notes.push(region(at(layout.stubs), "exit stubs"));
+        notes.sort_by_key(|note| note.offset);
+        Self {
+            title,
+            code,
+            entry: at(layout.entry),
+            notes,
+            stubs: Some(Stubs {
+                offset: at(layout.stubs),
+                count: snapshots.len() + 1,
+            }),
+            loop_start: layout.loop_start.map(at),
+            symbols: Vec::new(),
+        }
+    }
+
+    /// The listing of a baseline function: `map` gives the code offset of each execution-copy
+    /// word (0: none); `symbols` names the runtime stubs its branches reach.
+    pub fn baseline(code: Gc<Code>, map: &[u32], symbols: Vec<(u64, &'static str)>) -> Self {
+        let mut notes = vec![Note {
+            offset: 0,
+            kind: NoteKind::Region,
+            text: "-- prologue".to_owned(),
+        }];
+        let mut sources = Sources::default();
+        let canon = code.canon();
+        let mut pc = 0;
+        while let Some(op) = canon.get(pc).and_then(|word| word.op()) {
+            if let Some(&offset) = map.get(pc)
+                && offset != 0
+            {
+                sources.annotate(&mut notes, offset as usize, code, pc as u32);
+            }
+            pc += op.words();
+            if op == abi::Op::WIDE {
+                let Some(core) = canon.get(pc).and_then(|word| word.op()) else {
+                    break;
+                };
+                pc += core.words();
+            }
+        }
+        notes.sort_by_key(|note| note.offset);
+        Self {
+            title: format!("baseline {}", code_title(code)),
+            code,
+            entry: 0,
+            notes,
+            stubs: None,
+            loop_start: None,
+            symbols,
+        }
+    }
+
+    /// The disassembly of `code` (the listed bytes, executing at `origin`) with the notes
+    /// interleaved.
+    pub fn render_asm(&self, code: &[u8], origin: u64) -> String {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "=== {}: {} bytes at {origin:#x}",
+            self.title,
+            code.len()
+        );
+        let blocks = self.fast_blocks(code, origin);
+        let mut notes = self.notes.iter().peekable();
+        let mut at = 0;
+        while at < code.len() {
+            while let Some(note) = notes.next_if(|note| note.offset <= at) {
+                let _ = writeln!(out, "{}{}", prefix(note.kind), note.text);
+            }
+            if let Some(&(_, exit)) = blocks.iter().find(|&&(offset, _)| offset == at) {
+                let _ = writeln!(out, ";; fast exit block of exit {exit}");
+            }
+            let insn = disasm::decode(&code[at..], origin.wrapping_add(at as u64));
+            let mut line = format!("  {at:08x}  {}", insn.text);
+            let name = self
+                .name_of(insn.target, origin, code.len())
+                .or_else(|| self.stub_at(at).map(|exit| format!("stub of exit {exit}")));
+            if let Some(name) = name {
+                let pad = 50_usize.saturating_sub(line.len()).max(1);
+                let _ = write!(line, "{:pad$}; {name}", "");
+            }
+            out.push_str(&line);
+            out.push('\n');
+            at += insn.len.max(1);
+        }
+        out
+    }
+
+    /// The notes alone as a listing file (the title, then one note per line), and the line
+    /// (1-based) the code from each noted offset on belongs to: the last note at that offset,
+    /// the one closest to the code (its IR instruction, else its bytecode, else its region).
+    pub fn render_notes(&self) -> (String, Vec<(usize, u32)>) {
+        let mut text = format!("{}\n", self.title);
+        let mut lines: Vec<(usize, u32)> = Vec::new();
+        for (index, note) in self.notes.iter().enumerate() {
+            let _ = writeln!(text, "{}{}", prefix(note.kind), note.text);
+            let line = u32::try_from(index + 2).unwrap_or(u32::MAX);
+            match lines.last_mut() {
+                Some(last) if last.0 == note.offset => last.1 = line,
+                _ => lines.push((note.offset, line)),
+            }
+        }
+        (text, lines)
+    }
+
+    /// A trace's fast exit blocks: the offset each exit stub branches to below the entry, with
+    /// its exit.
+    fn fast_blocks(&self, code: &[u8], origin: u64) -> Vec<(usize, usize)> {
+        let Some(stubs) = self.stubs else {
+            return Vec::new();
+        };
+        (0..stubs.count)
+            .filter_map(|exit| {
+                let at = stubs.offset + exit * EXIT_STUB_BYTES;
+                let target = disasm::decode(code.get(at..)?, origin + at as u64).target?;
+                let offset = usize::try_from(target.checked_sub(origin)?).ok()?;
+                (offset < self.entry).then_some((offset, exit))
+            })
+            .collect()
+    }
+
+    /// The name of a branch target: a runtime stub, the loop, an exit stub, another offset of
+    /// the code, or an address outside it.
+    fn name_of(&self, target: Option<u64>, origin: u64, len: usize) -> Option<String> {
+        let target = target?;
+        if let Some(&(_, name)) = self.symbols.iter().find(|&&(addr, _)| addr == target) {
+            return Some(name.to_owned());
+        }
+        let Some(offset) = target
+            .checked_sub(origin)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .filter(|&offset| offset < len)
+        else {
+            return Some(format!("-> {target:#x}"));
+        };
+        if self.loop_start == Some(offset) {
+            return Some("-> loop".to_owned());
+        }
+        Some(
+            self.stub_at(offset)
+                .map_or_else(|| format!("-> {offset:08x}"), |exit| format!("exit {exit}")),
+        )
+    }
+
+    /// The exit whose stub starts at `offset`.
+    fn stub_at(&self, offset: usize) -> Option<usize> {
+        let stubs = self.stubs?;
+        let index = offset.checked_sub(stubs.offset)?;
+        (index.is_multiple_of(EXIT_STUB_BYTES) && index / EXIT_STUB_BYTES < stubs.count)
+            .then_some(index / EXIT_STUB_BYTES)
+    }
+}
+
+/// The line prefix of a note of `kind`.
+const fn prefix(kind: NoteKind) -> &'static str {
+    match kind {
+        NoteKind::Region => "",
+        NoteKind::Source | NoteKind::Bytecode | NoteKind::Ir => ";; ",
+    }
+}
+
+/// The IR line `text` with helper names for call ids (`call:61` → `call:str_build`) and host
+/// register names for the `@reg/slot` allocation (`@12/5` → `@x12 [sp+40]`).
+fn ir_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for (index, word) in text.split(' ').enumerate() {
+        if index != 0 {
+            out.push(' ');
+        }
+        if let Some(info) = word
+            .strip_prefix("call:")
+            .and_then(|id| id.parse::<usize>().ok())
+            .and_then(|id| crate::helpers::table().get(id))
+        {
+            let _ = write!(out, "call:{}", info.name);
+        } else if let Some((reg, slot)) = word.strip_prefix('@').and_then(|rs| rs.split_once('/'))
+            && let (Ok(reg), Ok(slot)) = (reg.parse::<u8>(), slot.parse::<u8>())
+        {
+            out.push('@');
+            match reg {
+                0..64 => out.push_str(&reg_name(reg)),
+                RID_SINK => out.push_str("sink"),
+                RID_SUNK => out.push_str("sunk"),
+                _ => out.push('-'),
+            }
+            if slot != 0 {
+                let _ = write!(out, " [sp+{}]", 8 * usize::from(slot));
+            }
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+/// The host name of register `reg` in the contract numbering (0-31 GPRs, 32-63 FPRs).
+fn reg_name(reg: u8) -> String {
+    cfg_select! {
+        target_arch = "aarch64" => {
+            if reg < 32 {
+                format!("x{reg}")
+            } else {
+                format!("d{}", reg - 32)
+            }
+        }
+        _ => {
+            const GPR: [&str; 16] = [
+                "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11",
+                "r12", "r13", "r14", "r15",
+            ];
+            GPR.get(usize::from(reg)).map_or_else(
+                || format!("xmm{}", reg.saturating_sub(32)),
+                |&name| name.to_owned(),
+            )
+        }
+    }
+}
+
+/// `qualname (file:line)` of `code`, for titles and profiler symbols.
+pub fn code_title(code: Gc<Code>) -> String {
+    format!(
+        "{} ({}:{})",
+        text(code.qualname()),
+        text(code.filename()),
+        code.first_line()
+    )
+}
+
+/// A str value's text, `?` for anything else.
+fn text(value: abi::Value) -> String {
+    Gc::<Str>::downcast(value).map_or_else(|| "?".to_owned(), |text| text.to_string())
+}
+
+/// Bytecode and source text for notes: the listings of the code objects seen, their source
+/// files' lines, and the last line annotated (a source note is added when it changes).
+#[derive(Default)]
+struct Sources {
+    /// Bytecode listings by code object address.
+    listings: HashMap<usize, CodeListing>,
+    /// Source lines by file name (`None`: unreadable).
+    files: HashMap<String, Option<Vec<String>>>,
+    /// The code object and line of the last source note.
+    last: Option<(usize, u32)>,
+}
+
+impl Sources {
+    /// Adds the notes for resuming at word `pc` of `code` at `offset`: its source line when it
+    /// differs from the last one annotated, then its bytecode instruction.
+    fn annotate(&mut self, notes: &mut Vec<Note>, offset: usize, code: Gc<Code>, pc: u32) {
+        let line = code.location(pc).line;
+        let key = code.as_ptr().addr();
+        if line != 0 && self.last != Some((key, line)) {
+            self.last = Some((key, line));
+            let file = text(code.filename());
+            let source = self
+                .files
+                .entry(file.clone())
+                .or_insert_with(|| {
+                    std::fs::read_to_string(&file)
+                        .ok()
+                        .map(|text| text.lines().map(str::to_owned).collect())
+                })
+                .as_ref()
+                .and_then(|lines| lines.get(line as usize - 1))
+                .map_or("", |text| text.trim());
+            let text = if source.is_empty() {
+                format!("{file}:{line}")
+            } else {
+                format!("{file}:{line}  {source}")
+            };
+            notes.push(Note {
+                offset,
+                kind: NoteKind::Source,
+                text,
+            });
+        }
+        let listing = self
+            .listings
+            .entry(key)
+            .or_insert_with(|| CodeListing::new(code, false));
+        let start = pc as usize;
+        let mut text = String::new();
+        // A resume pc is an instruction's first word; anything else (no opcode) is skipped.
+        if code.canon().get(start).and_then(|word| word.op()).is_some()
+            && compiler::write_instruction(&mut text, listing, start, line).is_ok()
+        {
+            notes.push(Note {
+                offset,
+                kind: NoteKind::Bytecode,
+                text: text.trim().to_owned(),
+            });
+        }
+    }
+
+    /// Forgets the last source line: the next resume point gets its source note again.
+    const fn forget(&mut self) {
+        self.last = None;
+    }
+}
+
+/// Publishes the listing of machine code `code` (its bytes, at their final address): to stdout
+/// under `--jit-dump=asm`, after the code object's bytecode under `--jit-dump=bc` the first
+/// time any code of it is published, and to the profiler hooks.
+pub fn publish(listing: &Listing, code: &[u8], dump: u8) {
+    let mut text = String::new();
+    if dump & JIT_DUMP_BC != 0 && first_publish(listing.code) {
+        let mut bytecode = String::new();
+        let bytecode_listing = CodeListing::new(listing.code, false);
+        if compiler::write_listing(&mut bytecode, &bytecode_listing).is_ok() {
+            let _ = write!(
+                text,
+                "=== bytecode of {}\n{bytecode}",
+                code_title(listing.code)
+            );
+        }
+    }
+    if dump & JIT_DUMP_ASM != 0 {
+        text.push_str(&listing.render_asm(code, code.as_ptr().addr() as u64));
+    }
+    if !text.is_empty() {
+        write_stdout(&text);
+    }
+    crate::perf::code_loaded(listing, code);
+}
+
+/// Writes `--jit-dump` text to stdout; a write error (a closed pipe) is ignored, so dumping
+/// never changes what the program does.
+pub fn write_stdout(text: &str) {
+    let _ = std::io::stdout().lock().write_all(text.as_bytes());
+}
+
+/// True the first time `code`'s bytecode is published (`--jit-dump=bc`). Keyed by address: a
+/// code object allocated where a dead one was is not printed again.
+fn first_publish(code: Gc<Code>) -> bool {
+    thread_local! {
+        static SEEN: core::cell::RefCell<HashSet<usize>> = core::cell::RefCell::default();
+    }
+    SEEN.with_borrow_mut(|seen| seen.insert(code.as_ptr().addr()))
+}

@@ -312,81 +312,55 @@ pub fn write_listing<L: Listing + ?Sized>(out: &mut String, code: &L) -> fmt::Re
     let mut positions = code.positions().iter().peekable();
     let mut line = 0;
     while pc < words.len() {
-        let start = pc;
         while let Some(position) = positions.peek()
-            && position.pc as usize <= start
+            && position.pc as usize <= pc
         {
             line = position.location.line;
             positions.next();
         }
-        let prefix = (words[pc].op() == Some(Op::WIDE)).then(|| words[pc]);
-        pc += usize::from(prefix.is_some());
-        let core = words[pc];
-        let op = core.op().expect("disassembly requires valid bytecode");
-        let wide = prefix.map(|prefix| Wide::new(prefix, core));
-        pc += op.words();
-        write!(out, "  {start:5} ")?;
-        if line == 0 {
-            write!(out, "{:>5}", "-")?;
-        } else {
-            write!(out, "{line:5}")?;
+        pc = write_instruction(out, code, pc, line)?;
+    }
+    Ok(())
+}
+
+/// Appends the [`write_listing`] line of the instruction starting at word `start` (source
+/// line `line`, 0 for none) and returns the word after it.
+///
+/// The JIT's listings print the bytecode a trace or baseline code covers this way.
+///
+/// # Panics
+/// When `start` is not the first word of a valid instruction.
+pub fn write_instruction<L: Listing + ?Sized>(
+    out: &mut String,
+    code: &L,
+    start: usize,
+    line: u32,
+) -> Result<usize, fmt::Error> {
+    let words = code.words();
+    let mut pc = start;
+    let prefix = (words[pc].op() == Some(Op::WIDE)).then(|| words[pc]);
+    pc += usize::from(prefix.is_some());
+    let core = words[pc];
+    let op = core.op().expect("disassembly requires valid bytecode");
+    let wide = prefix.map(|prefix| Wide::new(prefix, core));
+    pc += op.words();
+    write!(out, "  {start:5} ")?;
+    if line == 0 {
+        write!(out, "{:>5}", "-")?;
+    } else {
+        write!(out, "{line:5}")?;
+    }
+    write!(out, "  {}", op.name())?;
+    let a = wide.map_or_else(|| core.a(), Wide::a);
+    let mut first = true;
+    let mut site = None;
+    let mut field = |role, value| -> fmt::Result {
+        if let Role::Site(kind) = role {
+            site = Some((kind, value as usize));
         }
-        write!(out, "  {}", op.name())?;
-        let a = wide.map_or_else(|| core.a(), Wide::a);
-        let mut first = true;
-        let mut site = None;
-        let mut field = |role, value| -> fmt::Result {
-            if let Role::Site(kind) = role {
-                site = Some((kind, value as usize));
-            }
-            if role != Role::Unused {
-                out.push_str(if first { " " } else { ", " });
-                first = false;
-                write!(
-                    out,
-                    "{}",
-                    OperandRepr {
-                        code,
-                        op,
-                        role,
-                        value,
-                        next: pc
-                    }
-                )?;
-            }
-            Ok(())
-        };
-        match op.info().operands {
-            Operands::Abc { a: ar, b, c } => {
-                field(ar, a as i64)?;
-                field(b, wide.map_or_else(|| core.b(), Wide::b) as i64)?;
-                field(c, wide.map_or_else(|| core.c(), Wide::c) as i64)?;
-            }
-            Operands::Ad { a: ar, d } => {
-                field(ar, a as i64)?;
-                let value = if d.is_signed() {
-                    wide.map_or_else(|| core.sd(), Wide::sd) as i64
-                } else {
-                    wide.map_or_else(|| core.d(), Wide::d) as i64
-                };
-                field(d, value)?;
-            }
-        }
-        if let Some(role) = op.info().x {
-            let x = words[pc - 1];
-            if let Role::Site(kind) = role {
-                site = Some((kind, x.bits() as usize));
-            }
-            let value = if role.is_signed() {
-                x.x_displacement() as i64
-            } else {
-                i64::from(x.bits())
-            };
-            out.push_str(match role {
-                Role::Jump => ", ",
-                Role::Site(SiteKind::Call | SiteKind::Item | SiteKind::Iter) => " +",
-                _ => " +X ",
-            });
+        if role != Role::Unused {
+            out.push_str(if first { " " } else { ", " });
+            first = false;
             write!(
                 out,
                 "{}",
@@ -399,13 +373,57 @@ pub fn write_listing<L: Listing + ?Sized>(out: &mut String, code: &L) -> fmt::Re
                 }
             )?;
         }
-        if wide.is_some() {
-            out.push_str(" [wide]");
+        Ok(())
+    };
+    match op.info().operands {
+        Operands::Abc { a: ar, b, c } => {
+            field(ar, a as i64)?;
+            field(b, wide.map_or_else(|| core.b(), Wide::b) as i64)?;
+            field(c, wide.map_or_else(|| core.c(), Wide::c) as i64)?;
         }
-        code.annotate(out, start, site)?;
-        out.push('\n');
+        Operands::Ad { a: ar, d } => {
+            field(ar, a as i64)?;
+            let value = if d.is_signed() {
+                wide.map_or_else(|| core.sd(), Wide::sd) as i64
+            } else {
+                wide.map_or_else(|| core.d(), Wide::d) as i64
+            };
+            field(d, value)?;
+        }
     }
-    Ok(())
+    if let Some(role) = op.info().x {
+        let x = words[pc - 1];
+        if let Role::Site(kind) = role {
+            site = Some((kind, x.bits() as usize));
+        }
+        let value = if role.is_signed() {
+            x.x_displacement() as i64
+        } else {
+            i64::from(x.bits())
+        };
+        out.push_str(match role {
+            Role::Jump => ", ",
+            Role::Site(SiteKind::Call | SiteKind::Item | SiteKind::Iter) => " +",
+            _ => " +X ",
+        });
+        write!(
+            out,
+            "{}",
+            OperandRepr {
+                code,
+                op,
+                role,
+                value,
+                next: pc
+            }
+        )?;
+    }
+    if wide.is_some() {
+        out.push_str(" [wide]");
+    }
+    code.annotate(out, start, site)?;
+    out.push('\n');
+    Ok(pc)
 }
 
 struct OperandRepr<'a, L: ?Sized> {
