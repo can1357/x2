@@ -4,8 +4,8 @@ use crate::{module, sys};
 use abi::Value;
 use objects::string::Str;
 use objects::{
-    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, bytes, call, int, intern,
-    number, repr, string, tuple,
+    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, attrs, bytes, call, int,
+    intern, number, repr, string, tuple,
 };
 use vm::VmThread;
 
@@ -40,7 +40,9 @@ pub fn encode_error(rt: &mut Rt, object: Value, index: usize) -> objects::Raised
     })();
     result.unwrap_or_else(|error| error)
 }
-/// Calls an ordinary Python method by its static name.
+/// Calls an ordinary Python method by its static name. A method found on the type and not
+/// shadowed by the instance is called with `object` prepended, without binding it (CPython's
+/// `PyObject_VectorcallMethod`).
 pub fn call_method(
     rt: &mut Rt,
     object: Value,
@@ -48,6 +50,15 @@ pub fn call_method(
     args: &[Value],
 ) -> PyResult<Value> {
     let key = intern::intern_static(rt, name)?;
+    if let attrs::MethodPlan::Method {
+        type_version,
+        function,
+        shadow,
+    } = attrs::probe_method(rt, object, key)?
+        && attrs::method_hit(rt, object, type_version, shadow)
+    {
+        return call::call_method_value(rt, function, object, args, Value::NONE);
+    }
     let method = attribute::getattr(rt, object, key)?;
     call::call(rt, method, args, Value::NONE)
 }

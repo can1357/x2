@@ -723,7 +723,7 @@ messages.
 | `bytes::from_bytes(rt, &[u8]) -> PyResult<Value>` | New exact `bytes`. |
 | `bytes::item_at(rt, seq: Value, index: usize) -> PyResult<Option<Value>>` | Byte `index` of a bytes/bytearray as an int, `None` past the end. |
 | `intern::Interned` | The weak table: `Interned::new() -> Interned` (no heap allocation), `sweep(&mut self, &gc::Liveness)`. |
-| `intern::intern_static(rt, &'static str) -> PyResult<Value>`, `intern::intern(rt, Gc<Str>) -> PyResult<Value>` | Canonical exact `str` (sets the interned bit). |
+| `intern::intern_static(rt, &'static str) -> PyResult<Value>`, `intern::intern(rt, Gc<Str>) -> PyResult<Value>` | Canonical exact `str` (sets the interned bit). `intern_static` caches its result by spelling address and length; those cached strings are strong roots, like CPython's static `_Py_ID`s. |
 
 ### WP2 numbers (`int`, `float`, `complex`, `numeric`)
 

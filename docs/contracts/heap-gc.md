@@ -15,7 +15,7 @@ pub struct GcHeader { ty: *mut Type, gc: u8, kind: u8, layout: u16, aux: u32 }
 
 - `kind` is the scanner family (which trace function). `ty` is the Python type. `gc` holds mark/old/remembered/WATCH/finalized bits.
 - Size-class arenas with side mark bitmaps; large objects in a side table. Objects never move.
-- **Roots, precise:** the value stack (§2.5), globals of the interpreter state, code constants and caches (traced via their owning `Code`), interned-string table (weak), and Values held by live heap objects.
+- **Roots, precise:** the value stack (§2.5), globals of the interpreter state, code constants and caches (traced via their owning `Code`), interned-string table (weak; `intern_static`'s cached spellings are strong), and Values held by live heap objects.
 - **Roots, conservative:** the native stack and spilled registers. A word is a candidate if, read as a raw address or as a NaN-boxed pointer, it falls inside an allocated arena slot; the slot's object is then marked. This replaces report 04's handle scopes. Reason: dozens of subagents will write Rust helpers that hold `Value`s in locals across allocations; conservative native scanning removes that whole bug class and costs nothing in a non-moving collector (JavaScriptCore uses the same split).
 - **G1** No `Value` or object pointer may live in Rust heap memory (`Vec`, `Box`, `HashMap`) unless a GC object owns that memory and traces it, or it is registered in `Thread.extra_roots`.
 - **G2** No pointer into a resizable backing buffer (list items, dict entries) is held across a call that can allocate or run Python code. Re-derive it from the owner.

@@ -17,7 +17,11 @@ pub(crate) fn set(rt: &mut Rt, module: Value, name: &'static str, value: Value) 
 
 pub(crate) fn name_is(value: Value, expected: &str) -> bool {
     let name = Gc::<objects::string::Str>::downcast(value).expect("keyword name");
-    string::code_points(name).eq(expected.chars().map(u32::from))
+    // Latin-1 units equal the expected spelling's bytes exactly when it is ASCII.
+    match string::narrow_units(&name) {
+        Some(units) if expected.is_ascii() => units == expected.as_bytes(),
+        _ => string::code_points(name).eq(expected.chars().map(u32::from)),
+    }
 }
 pub(crate) fn get(rt: &mut Rt, module: Value, name: &'static str) -> PyResult<Option<Value>> {
     let namespace = pymodule::namespace(Gc::<pymodule::Module>::downcast(module).expect("module"));

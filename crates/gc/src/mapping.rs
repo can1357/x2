@@ -196,11 +196,15 @@ impl Drop for Mapping {
     }
 }
 
-/// The system page size.
+/// The system page size, queried once: on macOS `sysconf` asks the kernel each time, and
+/// every large allocation rounds to pages.
 pub fn page_size() -> usize {
-    // SAFETY: sysconf has no preconditions.
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    usize::try_from(size).expect("sysconf(_SC_PAGESIZE) failed")
+    static PAGE_SIZE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        // SAFETY: sysconf has no preconditions.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(size).expect("sysconf(_SC_PAGESIZE) failed")
+    });
+    *PAGE_SIZE
 }
 
 /// One anonymous private mapping of `len` bytes near `hint` (zero for none).

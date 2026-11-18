@@ -1,10 +1,12 @@
-//! Runtime-owned weak string interning; entries never keep their strings alive.
+//! Runtime-owned weak string interning; entries never keep their strings alive, except the
+//! cached results of [`intern_static`].
 
+use core::hash::{BuildHasherDefault, Hasher};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use abi::Value;
-use gc::{CollectionKind, Liveness};
+use gc::{CollectionKind, Liveness, Roots};
 
 use crate::string::{self, Str};
 use crate::{ErrArg, Exc, Gc, PyResult, Rt};
@@ -25,6 +27,31 @@ pub struct Interned {
     /// Entries added since the last collection, with their hashes. Every older entry
     /// survived a collection, so it is old and a minor collection cannot free it.
     young: Vec<(i64, Value)>,
+    /// [`intern_static`]'s results by spelling address, with the spelling's length: CPython's
+    /// statically allocated identifiers. Strong roots, so the canonical string stays in the
+    /// weak table; a program has a fixed, small set of static spellings.
+    statics: HashMap<usize, (usize, Value), BuildHasherDefault<AddressHasher>>,
+}
+
+/// Hashes a spelling address: no seed is needed, the keys are not attacker controlled.
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn write_usize(&mut self, address: usize) {
+        let mixed = (address as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ (mixed >> 29);
+    }
 }
 
 impl Interned {
@@ -34,6 +61,14 @@ impl Interned {
             buckets: HashMap::new(),
             collisions: HashMap::new(),
             young: Vec::new(),
+            statics: HashMap::default(),
+        }
+    }
+
+    /// Reports the cached static spellings, which are strong.
+    pub(crate) fn report(&self, roots: &mut Roots<'_>) {
+        for &(_, value) in self.statics.values() {
+            roots.value(value);
         }
     }
 
@@ -119,6 +154,22 @@ impl Interned {
 
 /// Intern a static UTF-8 spelling, returning the canonical exact string.
 pub fn intern_static(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
+    let address = spelling.as_ptr() as usize;
+    if let Some(&(length, value)) = rt.interned.statics.get(&address)
+        && length == spelling.len()
+    {
+        return Ok(value);
+    }
+    let value = intern_spelling(rt, spelling)?;
+    if rt.interned.statics.try_reserve(1).is_ok() {
+        rt.interned
+            .statics
+            .insert(address, (spelling.len(), value));
+    }
+    Ok(value)
+}
+
+fn intern_spelling(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
     if spelling.is_ascii() {
         let hash = crate::hashing::hash_bytes(rt, spelling.as_bytes());
         let found = rt.interned.find(hash, |value| {

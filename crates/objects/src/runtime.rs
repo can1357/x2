@@ -516,10 +516,11 @@ impl Rt {
         // SAFETY: the caller guarantees a live runtime; its thread part is only read.
         unsafe { Self::report_thread_roots(&raw const (*rt).local, &raw const (*rt).th, roots) };
         // SAFETY: the caller guarantees a live runtime; only these fields are borrowed.
-        let (types, names, consts, weak, method_cache) = unsafe {
+        let (types, names, interned, consts, weak, method_cache) = unsafe {
             (
                 &(*rt).types,
                 &(*rt).names,
+                &(*rt).interned,
                 &(*rt).consts,
                 &(*rt).weak,
                 &(*rt).method_cache,
@@ -532,6 +533,7 @@ impl Rt {
             roots.object(ty.as_ptr());
         }
         roots.values(names);
+        interned.report(roots);
         consts.report(roots);
         weak.report(roots);
         method_cache.report(roots);
