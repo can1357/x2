@@ -1035,9 +1035,11 @@ fn sort_uniform(values: Gc<List>, key: Value, reverse: bool) -> bool {
     // permuted buffer back behind a full barrier before the next safepoint.
     let items = unsafe { from_raw_parts_mut(values.items.get(), count) };
     if items.iter().all(|item| item.is_int()) {
-        items.sort_unstable_by_key(|item| item.as_int());
-        if reverse {
-            items.reverse();
+        if !sort_dense_ints(items, reverse) {
+            items.sort_unstable_by_key(|item| item.as_int());
+            if reverse {
+                items.reverse();
+            }
         }
         return true;
     }
@@ -1051,6 +1053,66 @@ fn sort_uniform(values: Gc<List>, key: Value, reverse: bool) -> bool {
         return true;
     }
     false
+}
+
+/// Counting sort for large, dense ranges of immediate ints. Its scratch space is at
+/// most the size of the item array; a sparse range or failed reservation stays in place
+/// for the comparison sort. Equal immediate ints have identical Python identities.
+fn sort_dense_ints(items: &mut [Value], reverse: bool) -> bool {
+    if items.len() < 256 || u32::try_from(items.len()).is_err() {
+        return false;
+    }
+    let first = items[0].as_int();
+    let last = items[items.len() - 1].as_int();
+    let limit = items.len().saturating_mul(2);
+    if first.abs_diff(last) >= limit as u64 {
+        return false;
+    }
+    let descending = first > last;
+    if items.is_sorted_by(|a, b| {
+        if descending {
+            b.int_le(*a)
+        } else {
+            a.int_le(*b)
+        }
+    }) {
+        if reverse != descending && first != last {
+            items.reverse();
+        }
+        return true;
+    }
+    let (lo, hi) = items.iter().fold((first, first), |(lo, hi), v| {
+        let n = v.as_int();
+        (lo.min(n), hi.max(n))
+    });
+    if hi.abs_diff(lo) >= limit as u64 {
+        return false;
+    }
+    let span = (hi - lo + 1) as usize;
+    let mut counts = Vec::new();
+    if counts.try_reserve_exact(span).is_err() {
+        return false;
+    }
+    counts.resize(span, 0_u32);
+    for item in &*items {
+        counts[(item.as_int() - lo) as usize] += 1;
+    }
+    let mut rest = items;
+    for (offset, count) in counts
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, count)| count != 0)
+    {
+        let count = count as usize;
+        let run = if reverse {
+            rest.split_off_mut(rest.len() - count..)
+        } else {
+            rest.split_off_mut(..count)
+        };
+        run.expect("counts cover the input")
+            .fill(Value::int(lo + offset as i64).expect("key between observed immediate ints"));
+    }
+    true
 }
 
 fn sort_saved(rt: &mut Rt, values: Gc<List>, key: Value, reverse: bool) -> PyResult<()> {

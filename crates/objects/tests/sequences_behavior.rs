@@ -401,6 +401,25 @@ fn sorting_detects_callback_mutation_and_preserves_a_valid_permutation_on_error(
     runtime.verify_heap();
 }
 
+#[test]
+fn dense_integer_sort_keeps_multiplicities_at_both_immediate_limits() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    for start in [Value::INT_MIN, -31, Value::INT_MAX - 63] {
+        let input: Vec<_> = (0..512).map(|i| integer(start + (i * 37 % 64))).collect();
+        for reverse in [false, true] {
+            let value = list::from_slice(rt, &input).expect("dense integers");
+            let list = Gc::<List>::downcast(value).expect("list");
+            list::sort(rt, list, Value::NONE, reverse).expect("integer sort");
+            for index in 0..input.len() {
+                let bucket = (index / 8) as i64;
+                let expected = start + if reverse { 63 - bucket } else { bucket };
+                assert_eq!(list::item_at(list, index), Some(integer(expected)));
+            }
+        }
+    }
+}
+
 fn first_key(rt: &mut Rt, _target: Value, item: Value) -> PyResult<Value> {
     container::getitem(rt, item, integer(0))
 }

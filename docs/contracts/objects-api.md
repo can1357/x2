@@ -1002,6 +1002,11 @@ package's §9 entry points exist with the stated semantics. Everyone also respec
 
 ### WP3 sequences
 
+For an unkeyed sort of dense immediate integers, equal values are indistinguishable:
+counting occurrences preserves Python's stable-sort result in either direction. The
+histogram is bounded by the input's storage; sparse inputs and failed reservations use
+the in-place comparison sort.
+
 - **Owns:** `src/list.rs`, `src/tuple.rs`, `src/range.rs`, `src/slice.rs`, `src/seqiter.rs` (+
   dirs), `tests/vectors/areas/sequences.rs`, `tests/sequences_*.rs`.
 - **Implements:** `list` (with stable `sort(key=, reverse=)`), `tuple`, `range`, `slice`
