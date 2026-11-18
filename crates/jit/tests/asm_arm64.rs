@@ -299,6 +299,10 @@ impl Fixture {
                         assembled.start
                     } else {
                         counters = engine.exit_counters(id, assembled.snapshots.len());
+                        let barrier = jit::helpers::table()
+                            .get(usize::from(jit::helpers::BARRIER.0))
+                            .expect("barrier helper in the call table")
+                            .addr as u64;
                         arm64::fast_exits(
                             reservation.buffer(),
                             origin,
@@ -306,6 +310,7 @@ impl Fixture {
                             stubs,
                             &assembled.snapshots,
                             fast,
+                            (id, barrier),
                             counters,
                             code_addr,
                             &mut Vec::new(),

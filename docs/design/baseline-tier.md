@@ -604,9 +604,21 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   handlers on every iteration). A loop trip (OSR) counts only the loops
   around the tripping header (all instructions when there are none; other loops may not
   have run yet, so their sites are canonical), and its refusal holds for that header only.
+  A loop trip of code already compiled (for another loop or its entry) is judged the same
+  way before its header gets an anchor, from the record's generic instructions
+  (`Record::generic`): a module body compiled for its first comprehension no longer runs
+  every later loop's `LOAD_NAME`/`STORE_NAME` as generic steps (ints_struct with the JIT
+  on: +10% on w60-linux).
   An entry trip counts every instruction, because a frequently called function runs its
   set-up code on every call (x2-w15/16 compiled deltablue's small comprehension functions
-  by their loops: +11.3%). When the caller of the tripping entry runs interpreted, every
+  by their loops: +11.3%). Neither counts the instructions of a loop whose header carries a
+  trace's anchor (`JLOOP`): they run in the trace whatever tier the function runs in. Code
+  with such a loop is not compiled for an interpreted caller at all: the interpreter enters
+  the trace at the loop header's anchor directly, while compiled code would add a tier
+  transition and a trace entry from its back edge per call (json_encode's `quote` with the
+  JIT on: 389 k transitions per run, +4.7% cycles at equal instructions on w54-linux); a
+  compiled caller's entry trip still compiles it. When the caller of
+  the tripping entry runs interpreted, every
   call pays `TRANSITION_COST` (the anchor's claim and activation frame, the return's transfer
   and `exit_continue`) on the cost side; when the caller is compiled, staying interpreted
   would cost the caller that much per call, so it counts on the saving side (the callees of
@@ -661,9 +673,11 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   - `BR_CMP_VV`/`_VK`: identity on any values; orderings on int×int exactly, and on any
     int/float mix with `fcmp`, using the ordered-false NaN condition codes.
   - Add/sub/mul/truediv in every form: ints with overflow checks, int/float mixes in double
-    precision, truediv by zero to the slow path.
+    precision, truediv by zero to the slow path. Arm64 keeps add/sub/mul results shifted by 17
+    so a signed 64-bit overflow is exactly a payload overflow; `extr` reboxes the result.
   - Int `&`, `|`, `^`, `%`, `//`, `<<` (no lost bit), `>>` (counts 0..63); negative
-    counts, zero divisors and overflows take the slow path.
+    counts, zero divisors and overflows take the slow path. Arm64 operates on the boxed bits
+    for `&`, `|`, `^`: the first two preserve the common int tag, and XOR restores it afterward.
   - `GET_ITEM`/`GET_ITEM_K` on exact lists and tuples, and on exact inline one-byte-wide
     strings (the shared one-character string, as `string::char_at`); `SET_ITEM` on exact unwatched,
     unsorted lists.
@@ -726,7 +740,13 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     `VmThread::set_top_handled` (an entry owned by a watched object takes the generic step
     for the barrier); `EXC_MATCH` calls `baseline::exc_match` (`exc::exception_matches`) with
     the instruction published; `BUILD_LIST`/`BUILD_TUPLE` call `baseline::build_list`/
-    `build_tuple` with the instruction published.
+    `build_tuple`, and `MAKE_FUNCTION` calls `baseline::make_function` (the handler's
+    `make_function`: the frame's globals and builtins, the window's optional inputs and
+    closure cells), each with the instruction published.
+  - Attribute, method and native-method templates take immediate `int` and float receivers
+    too: the receiver's type is the `int` or `float` type (constants), whose version the
+    site's guard compares as for a heap receiver (`i.to_bytes()` missed on every call
+    before: 897 against the interpreter's 676 instructions per call, w58-linux).
   - Layout: a call template's hot code is the exact-function push (with the receiver in the
     window for `CALL_METHOD`); the `NoSelf` window and the bound-method pushes are in the
     cold section. A single attribute plan guards with one compare-and-branch to the slow

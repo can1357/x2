@@ -107,8 +107,7 @@ pub unsafe extern "C" fn x2_jit_enter_direct() {
 #[unsafe(naked)]
 pub unsafe extern "C" fn x2_jit_exit_handler() {
     naked_asm!(
-        "sub sp, sp, #512",
-        "stp x0, x1, [sp, #0]",
+        "stp x0, x1, [sp, #-512]!",
         "stp x2, x3, [sp, #16]",
         "stp x4, x5, [sp, #32]",
         "stp x6, x7, [sp, #48]",
@@ -180,8 +179,7 @@ pub unsafe extern "C" fn x2_jit_exit_handler() {
 #[unsafe(naked)]
 pub unsafe extern "C" fn x2_jit_unsink_handler() {
     naked_asm!(
-        "sub sp, sp, #512",
-        "stp x0, x1, [sp, #0]",
+        "stp x0, x1, [sp, #-512]!",
         "stp x2, x3, [sp, #16]",
         "stp x4, x5, [sp, #32]",
         "stp x6, x7, [sp, #48]",

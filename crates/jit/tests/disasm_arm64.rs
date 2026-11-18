@@ -74,7 +74,8 @@ fn goldens_decode() {
 
 #[test]
 fn unknown_words_are_data() {
-    for word in [0x0000_0000, 0xd503_3fdf, 0x4e20_8400, 0x1e22_4000] {
+    // 0x1e42_7c00 would be `scvtf d0, w0, #33`: a W source has at most 32 fractional bits.
+    for word in [0x0000_0000, 0xd503_3fdf, 0x4e20_8400, 0x1e22_4000, 0x1e42_7c00] {
         let decoded = decode(word, 0);
         assert_eq!(decoded.text, format!(".word 0x{word:08x}"));
         assert_eq!((decoded.len, decoded.target), (4, None));

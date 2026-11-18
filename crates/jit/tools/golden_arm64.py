@@ -382,6 +382,8 @@ def fp():
         for rn in ["x1", "w1", "x30", "wzr", "xzr"]:
             for d in [0, 31]:
                 out.append("%s d%d, %s" % (op, d, rn))
+        for (d, rn, fbits) in [(0, "w1", 1), (31, "wzr", 32), (15, "x28", 17), (0, "x1", 64)]:
+            out.append("%s d%d, %s, #%d" % (op, d, rn, fbits))
     for op in ["fcvtzs", "fcvtzu", "fcvtms", "fcvtmu", "fcvtps", "fcvtpu", "fcvtns", "fcvtnu", "fcvtas", "fcvtau"]:
         for rd in ["x1", "w1", "x30", "wzr"]:
             for d in [0, 31]:

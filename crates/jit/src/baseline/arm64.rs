@@ -25,12 +25,12 @@ use super::{
     Assembled, Far, ITER_EXHAUSTED, ITER_ITEM, ITER_MISS, ITER_ROW, Input, RECOMPILE_MISSES,
     RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, Shared, allocate_instance, anchored_byte,
     build_list, build_tuple, dict_item, dict_leaf, dict_remove, dict_store, enter_trace, exc_match,
-    get_iter, instruction_len, iter_native, list_append, membership, recompile, record_offsets,
-    return_pcs, service, step,
+    get_iter, instruction_len, iter_native, list_append, make_function, membership, recompile,
+    record_offsets, return_pcs, service, step,
 };
 use crate::emit::arm64::{
-    self as a, AddSub, Addr, BranchReg, CcmpOperand, Cond, EmitError, Fpr, Gpr, IndexExt, IntMem,
-    Logic, MoveWide, PairAddr, PairOp, Shift, Width,
+    self as a, AddSub, Addr, BitfieldAlias, BranchReg, CcmpOperand, Cond, EmitError, Fpr, Gpr,
+    IndexExt, IntMem, Logic, MoveWide, PairAddr, PairOp, Shift, Width,
 };
 
 /// This host has a baseline backend.
@@ -148,8 +148,12 @@ struct Asm {
     ok: bool,
 }
 
+/// What [`Asm::finish`] returns: the code bytes, the label positions (in words), the runtime
+/// branches (in bytes) and the length before the constant pool.
+type Finished = (Vec<u8>, Vec<usize>, Vec<(usize, Far)>, usize);
+
 impl Asm {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             hot: Vec::new(),
             cold: Vec::new(),
@@ -161,7 +165,7 @@ impl Asm {
         }
     }
 
-    fn words(&mut self) -> &mut Vec<u32> {
+    const fn words(&mut self) -> &mut Vec<u32> {
         match self.section {
             Section::Hot => &mut self.hot,
             Section::Cold => &mut self.cold,
@@ -180,12 +184,11 @@ impl Asm {
 
     /// Appends one instruction; an encoding error fails the whole compilation.
     fn put(&mut self, word: Result<u32, EmitError>) {
-        match word {
-            Ok(word) => self.words().push(word),
-            Err(_) => {
-                self.ok = false;
-                self.words().push(a::brk(0));
-            }
+        if let Ok(word) = word {
+            self.words().push(word);
+        } else {
+            self.ok = false;
+            self.words().push(a::brk(0));
         }
     }
 
@@ -241,6 +244,11 @@ impl Asm {
         self.put(a::mov(X, rd, rn));
     }
 
+    /// Sign-extends the low 47 payload bits, ignoring the tag.
+    fn sext(&mut self, rd: Gpr, rn: Gpr) {
+        self.put(a::bitfield_alias(BitfieldAlias::Sbfx, X, rd, rn, 0, 47));
+    }
+
     /// `rd = value`: a `movz`/`movn`/`movk` sequence of at most two instructions, else one
     /// literal load from the constant pool after the code.
     fn imm(&mut self, rd: Gpr, value: u64) {
@@ -251,12 +259,12 @@ impl Asm {
                 }
             }
             Ok(_) => {
-                let index = match self.pool.iter().position(|&entry| entry == value) {
-                    Some(index) => index,
-                    None => {
-                        self.pool.push(value);
-                        self.pool.len() - 1
-                    }
+                let index = if let Some(index) = self.pool.iter().position(|&entry| entry == value)
+                {
+                    index
+                } else {
+                    self.pool.push(value);
+                    self.pool.len() - 1
                 };
                 let at = (self.section, self.words().len());
                 self.put(a::ldr_literal(a::Literal::X, rd, 0));
@@ -298,7 +306,7 @@ impl Asm {
 
     /// The code: both sections, labels resolved; with the label positions (in words) and the
     /// runtime branches (in bytes), and the bytes before the constant pool.
-    fn finish(mut self) -> Option<(Vec<u8>, Vec<usize>, Vec<(usize, Far)>, usize)> {
+    fn finish(mut self) -> Option<Finished> {
         let hot_len = self.hot.len();
         let position = |at: (Section, usize)| match at.0 {
             Section::Hot => at.1,
@@ -394,6 +402,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
         traced_not,
         run,
         run_header,
+        run_canonical,
         run_common,
     ] = core::array::from_fn(|_| asm.label());
 
@@ -568,6 +577,25 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     // handler (a handler trusts its site record to be of its own form), and none saved runs
     // the canonical word.
     let canonical = asm.label();
+    asm.bind(run_canonical);
+    asm.mem(IntMem::LdrW, INS, HPC, -4);
+    asm.put(a::logical_imm(Logic::And, W, X16, INS, 0xff));
+    asm.put(a::add_imm(
+        AddSub::Sub,
+        W,
+        X16,
+        X16,
+        u32::from(vm::jit_api::JLOOP),
+        false,
+    ));
+    asm.put(a::cmp_imm(
+        W,
+        X16,
+        u32::from(vm::jit_api::JSTITCH - vm::jit_api::JLOOP),
+        false,
+    ));
+    asm.put(a::cond_select(a::CondSel::Csel, W, INS, X9, INS, Cond::Ls));
+    asm.b(Target::Label(run_common));
     asm.bind(run_header);
     asm.mem(IntMem::LdrW, INS, HPC, -4);
     asm.put(a::logical_imm(Logic::And, W, X16, INS, 0xff));
@@ -695,6 +723,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
             recompile: at(recompile_stub),
             run: at(run),
             run_header: at(run_header),
+            run_canonical: at(run_canonical),
         },
     ))
 }
@@ -957,6 +986,7 @@ impl Compiler<'_, '_> {
             Op::EXC_MATCH => self.exception_match(pc, len, ins),
             Op::BUILD_LIST => self.build(pc, len, ins, false),
             Op::BUILD_TUPLE => self.build(pc, len, ins, true),
+            Op::MAKE_FUNCTION => self.make_function(pc, len, ins),
             Op::LOAD_GLOBAL_CACHED => self.load_global(pc, len, ins),
             Op::CALL | Op::CALL_PY_EXACT if !self.input.deopt => self.call(pc, len, ins, false),
             Op::CALL_METHOD_NATIVE if !self.input.deopt => self.call_native_method(pc, len, ins),
@@ -993,7 +1023,7 @@ impl Compiler<'_, '_> {
         let (stop, quickening) = self
             .runs
             .at(pc)
-            .unwrap_or((pc + len, u32::from(quickens(op))));
+            .unwrap_or_else(|| (pc + len, u32::from(quickens(op))));
         if quickening > 0 {
             self.count_misses(pc, quickening);
         }
@@ -1064,7 +1094,7 @@ impl Compiler<'_, '_> {
             // steps in the first 256 counters, template misses in the second.
             let mut at = pc;
             while at < stop {
-                let op = self.input.exec_op(at).or(self.input.canon[at].op());
+                let op = self.input.exec_op(at).or_else(|| self.input.canon[at].op());
                 let bank = if miss && at == pc { 256 } else { 0 };
                 let index = op.map_or(0, |op| op as usize) + bank;
                 self.asm.imm(X16, (counters + index * 8) as u64);
@@ -1107,7 +1137,13 @@ impl Compiler<'_, '_> {
             || (pc > 0 && loops.contains(&(pc as u32 - 1)));
         if header {
             self.asm.imm(X9, u64::from(self.input.canon[pc].bits()));
-            self.asm.branch(a::bl(0), Target::Far(Far::RunHeader));
+            let canonical = self.input.canon[pc].op();
+            let stub = if canonical.is_some_and(quickened_family) {
+                Far::RunHeader
+            } else {
+                Far::RunCanonical
+            };
+            self.asm.branch(a::bl(0), Target::Far(stub));
         } else {
             self.asm.branch(a::bl(0), Target::Far(Far::Run));
         }
@@ -1432,9 +1468,8 @@ impl Compiler<'_, '_> {
             self.asm.put(Ok(a::fcmp(false, D0, Some(D1))));
             self.asm.b_cond(float_cond, taken);
             return true;
-        } else {
-            self.asm.put(a::cmp(X, X0, X1, Shift::Lsl, 0));
         }
+        self.asm.put(a::cmp(X, X0, X1, Shift::Lsl, 0));
         self.asm.b_cond(cond, taken);
         true
     }
@@ -1573,62 +1608,8 @@ impl Compiler<'_, '_> {
             let int_only = op.int_only();
             self.asm
                 .b_cond(Cond::Ne, if int_only { slow } else { mixed });
-            self.asm.put(a::shift_imm(Shift::Lsl, X, X4, X0, 17));
-            self.asm.put(a::shift_imm(Shift::Lsl, X, X5, X1, 17));
-            if matches!(op, Arith::Mod | Arith::FloorDiv) {
-                // Floored division of the sign-extended payloads (Python's sign rules): the
-                // truncated quotient and remainder, corrected by one when the remainder is
-                // nonzero and its sign differs from the divisor's. A zero divisor and the one
-                // quotient beyond the range (-2**46 // -1) take the generic step.
-                self.asm.put(a::shift_imm(Shift::Asr, X, X4, X4, 17));
-                self.asm.put(a::shift_imm(Shift::Asr, X, X5, X5, 17));
-                self.asm.cbz(false, X, X5, slow);
-                self.asm.put(a::data_reg(a::DataReg::Sdiv, X, X6, X4, X5));
-                self.asm.put(a::mul3(a::MulOp::Msub, X, X7, X6, X5, X4));
-                let exact = self.asm.label();
-                self.asm.cbz(false, X, X7, exact);
-                self.asm
-                    .put(a::logical_reg(Logic::Eor, X, X8, X7, X5, Shift::Lsl, 0));
-                self.asm.tbz(false, X8, 63, exact);
-                self.asm.put(a::add_imm(AddSub::Sub, X, X6, X6, 1, false));
-                self.asm
-                    .put(a::add_shifted(AddSub::Add, X, X7, X7, X5, Shift::Lsl, 0));
-                self.asm.bind(exact);
-                if op == Arith::Mod {
-                    self.asm.mov(X6, X7);
-                } else {
-                    self.asm.put(a::shift_imm(Shift::Lsl, X, X8, X6, 17));
-                    self.asm.put(a::shift_imm(Shift::Asr, X, X8, X8, 17));
-                    self.asm.put(a::cmp(X, X8, X6, Shift::Lsl, 0));
-                    self.asm.b_cond(Cond::Ne, slow);
-                }
-                self.asm
-                    .put(a::logical_imm(Logic::And, X, X6, X6, Value::PAYLOAD_MASK));
-            } else if matches!(op, Arith::Lshift | Arith::Rshift) {
-                // Sign-extended payloads; a negative count raises and counts past the payload
-                // are rare: both take the generic step. `<<` must lose no bit (64, then 47).
-                self.asm.put(a::shift_imm(Shift::Asr, X, X4, X4, 17));
-                self.asm.put(a::shift_imm(Shift::Asr, X, X5, X5, 17));
-                self.asm.tbz(true, X5, 63, slow);
-                let limit = if op == Arith::Rshift { 63 } else { 46 };
-                self.asm.put(a::cmp_imm(X, X5, limit, false));
-                self.asm.b_cond(Cond::Hi, slow);
-                if op == Arith::Rshift {
-                    self.asm.put(a::data_reg(a::DataReg::Asr, X, X6, X4, X5));
-                } else {
-                    self.asm.put(a::data_reg(a::DataReg::Lsl, X, X6, X4, X5));
-                    self.asm.put(a::data_reg(a::DataReg::Asr, X, X7, X6, X5));
-                    self.asm.put(a::cmp(X, X7, X4, Shift::Lsl, 0));
-                    self.asm.b_cond(Cond::Ne, slow);
-                    self.asm.put(a::shift_imm(Shift::Lsl, X, X8, X6, 17));
-                    self.asm.put(a::shift_imm(Shift::Asr, X, X8, X8, 17));
-                    self.asm.put(a::cmp(X, X8, X6, Shift::Lsl, 0));
-                    self.asm.b_cond(Cond::Ne, slow);
-                }
-                self.asm
-                    .put(a::logical_imm(Logic::And, X, X6, X6, Value::PAYLOAD_MASK));
-            } else if int_only {
-                // Same tags: `&` and `|` keep them, `^` clears them (restored below).
+            if matches!(op, Arith::And | Arith::Or | Arith::Xor) {
+                // AND and OR preserve the common tag; only XOR must restore it.
                 let logic = match op {
                     Arith::And => Logic::And,
                     Arith::Or => Logic::Orr,
@@ -1636,36 +1617,74 @@ impl Compiler<'_, '_> {
                 };
                 self.asm
                     .put(a::logical_reg(logic, X, X6, X0, X1, Shift::Lsl, 0));
-                self.asm
-                    .put(a::logical_imm(Logic::And, X, X6, X6, Value::PAYLOAD_MASK));
-            } else if op == Arith::Mul {
-                // Sign-extended payloads; the product must fit 64 bits, then 47.
-                self.asm.put(a::shift_imm(Shift::Asr, X, X4, X4, 17));
-                self.asm.put(a::shift_imm(Shift::Asr, X, X5, X5, 17));
-                self.asm.put(a::mul(X, X6, X4, X5));
-                self.asm.put(a::mulh(true, X7, X4, X5));
-                self.asm.put(a::cmp(X, X7, X6, Shift::Asr, 63));
-                self.asm.b_cond(Cond::Ne, slow);
-                self.asm.put(a::shift_imm(Shift::Lsl, X, X7, X6, 17));
-                self.asm.put(a::shift_imm(Shift::Asr, X, X7, X7, 17));
-                self.asm.put(a::cmp(X, X7, X6, Shift::Lsl, 0));
-                self.asm.b_cond(Cond::Ne, slow);
-                self.asm
-                    .put(a::logical_imm(Logic::And, X, X6, X6, Value::PAYLOAD_MASK));
-            } else {
-                let alu = if op == Arith::Add {
-                    AddSub::Adds
+                if op == Arith::Xor {
+                    self.asm
+                        .put(a::logical_reg(Logic::Orr, X, X6, X6, X16, Shift::Lsl, 47));
+                }
+            } else if int_only {
+                self.asm.sext(X4, X0);
+                self.asm.sext(X5, X1);
+                if matches!(op, Arith::Mod | Arith::FloorDiv) {
+                    // Correct a nonzero truncated remainder whose sign differs from the divisor.
+                    self.asm.cbz(false, X, X5, slow);
+                    self.asm.put(a::data_reg(a::DataReg::Sdiv, X, X6, X4, X5));
+                    self.asm.put(a::mul3(a::MulOp::Msub, X, X7, X6, X5, X4));
+                    let exact = self.asm.label();
+                    self.asm.cbz(false, X, X7, exact);
+                    self.asm
+                        .put(a::logical_reg(Logic::Eor, X, X8, X7, X5, Shift::Lsl, 0));
+                    self.asm.tbz(false, X8, 63, exact);
+                    self.asm.put(a::add_imm(AddSub::Sub, X, X6, X6, 1, false));
+                    self.asm
+                        .put(a::add_shifted(AddSub::Add, X, X7, X7, X5, Shift::Lsl, 0));
+                    self.asm.bind(exact);
+                    if op == Arith::Mod {
+                        self.asm.mov(X6, X7);
+                    }
                 } else {
-                    AddSub::Subs
-                };
+                    // Unsigned comparison also rejects negative counts.
+                    let limit = if op == Arith::Rshift { 63 } else { 46 };
+                    self.asm.put(a::cmp_imm(X, X5, limit, false));
+                    self.asm.b_cond(Cond::Hi, slow);
+                    if op == Arith::Rshift {
+                        self.asm.put(a::data_reg(a::DataReg::Asr, X, X6, X4, X5));
+                    } else {
+                        self.asm.put(a::data_reg(a::DataReg::Lsl, X, X6, X4, X5));
+                        self.asm.put(a::data_reg(a::DataReg::Asr, X, X7, X6, X5));
+                        self.asm.put(a::cmp(X, X7, X4, Shift::Lsl, 0));
+                        self.asm.b_cond(Cond::Ne, slow);
+                    }
+                }
+                if matches!(op, Arith::FloorDiv | Arith::Lshift) {
+                    // The quotient or shift result may fit 64 bits but not the signed payload.
+                    self.asm.sext(X8, X6);
+                    self.asm.put(a::cmp(X, X8, X6, Shift::Lsl, 0));
+                    self.asm.b_cond(Cond::Ne, slow);
+                }
                 self.asm
-                    .put(a::add_shifted(alu, X, X6, X4, X5, Shift::Lsl, 0));
-                self.asm.b_cond(Cond::Vs, slow);
-                self.asm.put(a::shift_imm(Shift::Lsr, X, X6, X6, 17));
+                    .put(a::bitfield_alias(BitfieldAlias::Bfi, X, X6, X16, 47, 17));
+            } else {
+                // A signed payload fits 47 bits iff its shifted result fits 64.
+                self.asm.put(a::shift_imm(Shift::Lsl, X, X4, X0, 17));
+                if op == Arith::Mul {
+                    self.asm.sext(X5, X1);
+                    self.asm.put(a::mul(X, X6, X4, X5));
+                    self.asm.put(a::mulh(true, X7, X4, X5));
+                    self.asm.put(a::cmp(X, X7, X6, Shift::Asr, 63));
+                    self.asm.b_cond(Cond::Ne, slow);
+                } else {
+                    let alu = if op == Arith::Add {
+                        AddSub::Adds
+                    } else {
+                        AddSub::Subs
+                    };
+                    self.asm
+                        .put(a::add_shifted(alu, X, X6, X4, X1, Shift::Lsl, 17));
+                    self.asm.b_cond(Cond::Vs, slow);
+                }
+                self.asm.put(a::extr(X, X6, X16, X6, 17));
+                self.asm.b(Target::Label(store));
             }
-            self.asm
-                .put(a::logical_reg(Logic::Orr, X, X6, X6, X16, Shift::Lsl, 47));
-            self.asm.b(Target::Label(store));
         }
         self.asm.bind(mixed);
         if op.int_only() {
@@ -1710,9 +1729,8 @@ impl Compiler<'_, '_> {
         self.asm.put(a::fmov_from_gpr(double, value));
         self.asm.b(Target::Label(done));
         self.asm.bind(int);
-        self.asm.put(a::shift_imm(Shift::Lsl, X, X17, value, 17));
-        self.asm.put(a::shift_imm(Shift::Asr, X, X17, X17, 17));
-        self.asm.put(a::int_to_fp(true, X, double, X17));
+        self.asm.sext(X17, value);
+        self.asm.put(a::int_to_fp(true, X, double, X17, 0));
         self.asm.bind(done);
     }
 
@@ -1860,19 +1878,43 @@ impl Compiler<'_, '_> {
 
 impl Compiler<'_, '_> {
     /// Loads the object in `R[source]` into `x0`, branches to `slow` unless it is a heap
-    /// value, and leaves its address in `x2` and its type's version in `w4`.
-    fn heap_version(&mut self, source: usize, slow: Label) -> bool {
+    /// value (with `numbers`, also an immediate int or a float), and leaves its address (an
+    /// immediate's payload) in `x2` and its type's version in `w4`. A version guard matches
+    /// an immediate only for a plan recorded on an `int` or `float` receiver, whose hit
+    /// reads nothing of the receiver (`x2` is no address then).
+    fn heap_version(&mut self, source: usize, slow: Label, numbers: bool) -> bool {
         if !self.load(X0, Operand::R(source)) {
             return false;
         }
+        let (immediate, typed) = (self.asm.label(), self.asm.label());
         self.asm.put(a::shift_imm(Shift::Lsr, X, X1, X0, 47));
         self.asm.imm(X16, HEAP_HI);
         self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
-        self.asm.b_cond(Cond::Lo, slow);
+        let below = if numbers { immediate } else { slow };
+        self.asm.b_cond(Cond::Lo, below);
         self.asm
             .put(a::logical_imm(Logic::And, X, X2, X0, Value::PAYLOAD_MASK));
         self.asm.ldr(X3, X2, HDR_TY);
+        self.asm.bind(typed);
         self.asm.mem(IntMem::LdrW, X4, X3, TYPE_VERSION);
+        if numbers {
+            let (int, float) = self.input.numbers;
+            let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+            self.asm.bind(immediate);
+            self.asm
+                .put(a::logical_imm(Logic::And, X, X2, X0, Value::PAYLOAD_MASK));
+            self.asm.imm(X3, int as u64);
+            self.asm.imm(X16, INT_HI);
+            self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Eq, typed);
+            // Below the tagged space every value is a float.
+            self.asm.imm(X16, TAG_BASE);
+            self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Hs, slow);
+            self.asm.imm(X3, float as u64);
+            self.asm.b(Target::Label(typed));
+            self.asm.section = section;
+        }
         true
     }
 
@@ -1922,7 +1964,7 @@ impl Compiler<'_, '_> {
         slow: Label,
         done: Label,
     ) -> bool {
-        if !self.heap_version(source, slow) {
+        if !self.heap_version(source, slow, true) {
             return false;
         }
         let Some(last) = plans.len().checked_sub(1) else {
@@ -2031,7 +2073,7 @@ impl Compiler<'_, '_> {
             return false;
         }
         let slow = self.ic_slow(pc, len);
-        if !self.heap_version(ins.b(), slow) {
+        if !self.heap_version(ins.b(), slow, false) {
             return false;
         }
         self.off_version(version, slow);
@@ -3327,6 +3369,21 @@ impl Compiler<'_, '_> {
         true
     }
 
+    /// `MAKE_FUNCTION`: [`make_function`] of `K[B]` and the spec `K[C]` with the
+    /// instruction published, as the handler.
+    fn make_function(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let slots = [ins.a(), ins.b(), ins.c()];
+        if slots.iter().any(|&slot| slot * 8 > MAX_SLOT_BYTES) {
+            return false;
+        }
+        let helper: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 = make_function;
+        self.asm.ldr(X5, KBASE, ins.b() as i64 * 8);
+        self.asm.ldr(X6, KBASE, ins.c() as i64 * 8);
+        let args = [Arg::Reg(X5), Arg::Reg(X6)];
+        self.call_published(pc, len, helper as usize, &args, Some(ins.a()), true);
+        true
+    }
+
     /// `EXC_MATCH`: [`exc_match`] with the instruction published, as the handler's
     /// `match_slow`.
     fn exception_match(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
@@ -3519,7 +3576,7 @@ impl Compiler<'_, '_> {
             self.asm.put(a::cmp(W, X12, X16, Shift::Lsl, 0));
             self.asm.b_cond(Cond::Eq, slow);
         } else {
-            if !self.heap_version(window, slow) {
+            if !self.heap_version(window, slow, true) {
                 return false;
             }
             self.asm.mem(IntMem::LdrW, X12, X9, SITE_VERSION);

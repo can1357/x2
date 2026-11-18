@@ -641,6 +641,16 @@ fn fp(w: u32, sf: bool, rd: u32, rn: u32, rm: u32) -> Option<String> {
         // LLVM's `#%#016llx`: the width counts the `0x`.
         return Some(format!("movi {}, #{value:#016x}", D(rd)));
     }
+    if w & 0x7ffe_0000 == 0x1e42_0000 {
+        let fbits = 64 - field(w, 10, 6);
+        let name = if field(w, 16, 1) == 0 {
+            "scvtf"
+        } else {
+            "ucvtf"
+        };
+        return (sf || fbits <= 32)
+            .then(|| format!("{name} {}, {}, #{fbits}", D(rd), G(rn, sf, false)));
+    }
     if w & 0x7fe0_fc00 == 0x1e60_0000 {
         let gpr = |n| G(n, sf, false);
         let name = match field(w, 16, 5) {

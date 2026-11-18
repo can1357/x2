@@ -795,7 +795,10 @@ fn spill_slots_are_recycled_once_their_values_are_dead() {
     let (ir, code) = check(&text, &pass);
     let spilled = ir.inst_refs().filter(|r| ir.ins(*r).s() != 0).count();
     let slots = ir.inst_refs().map(|r| ir.ins(r).s()).max().unwrap_or(0);
-    assert!(spilled > 255, "{spilled} spilled values would not fit without recycling");
+    assert!(
+        spilled > 255,
+        "{spilled} spilled values would not fit without recycling"
+    );
     assert!(slots < 40, "{slots} slots for {spilled} spilled values");
     assert_eq!(count(&code, |ins| matches!(ins, M::Call(ADD_ADDR))), rounds);
     // A guard fails in the first round, in a middle one and in the last: each exit reads

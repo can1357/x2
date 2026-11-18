@@ -1885,11 +1885,25 @@ pub const fn fp_to_int(op: FpInt, w: Width, rd: Gpr, rn: Fpr) -> Result<u32, Emi
     Ok(0x1e60_0000 | w.sf() | bits | rn.code() << 5 | rd)
 }
 
-/// `scvtf dd, rn` (signed), or `ucvtf` when `!signed`.
-pub const fn int_to_fp(signed: bool, w: Width, rd: Fpr, rn: Gpr) -> Result<u32, EmitError> {
+/// `scvtf`/`ucvtf dd, rn` for integers, or `dd, rn, #fbits` for fixed-point inputs.
+/// The number of fractional bits may not exceed the width of `rn`.
+pub const fn int_to_fp(
+    signed: bool,
+    w: Width,
+    rd: Fpr,
+    rn: Gpr,
+    fbits: u32,
+) -> Result<u32, EmitError> {
     let rn = tri!(rz(rn));
+    let base = if fbits == 0 {
+        0x1e60_0000
+    } else if fbits <= w.bits() {
+        0x1e40_0000 | (64 - fbits) << 10
+    } else {
+        return Err(EmitError::Immediate);
+    };
     let opcode = if signed { 0x02_0000 } else { 0x03_0000 };
-    Ok(0x1e60_0000 | w.sf() | opcode | rn << 5 | rd.code())
+    Ok(base | w.sf() | opcode | rn << 5 | rd.code())
 }
 
 /// `fmov dd, xn` (bit copy).

@@ -700,7 +700,8 @@ fn encode(line: &str) -> R<u32> {
         )),
         "scvtf" | "ucvtf" => {
             let (w, rn) = gpr(ops[1])?;
-            enc(int_to_fp(mnemonic == "scvtf", w, fpr(ops[0])?, rn))
+            let fbits = ops.get(2).map(|text| uimm(text)).transpose()?.unwrap_or(0);
+            enc(int_to_fp(mnemonic == "scvtf", w, fpr(ops[0])?, rn, fbits))
         }
         "movi" => enc(movi(fpr(ops[0])?, imm(ops[1])? as u64)),
         _ if mnemonic.starts_with("b.") => enc(b_cond(cond(&mnemonic[2..])?, imm(ops[0])?)),
@@ -788,6 +789,12 @@ fn operand_errors_are_reported_not_misencoded() {
         move_wide(MoveWide::Movz, Width::W, x0, 1, 32),
         Err(EmitError::Immediate)
     );
+    for w in [Width::W, Width::X] {
+        assert_eq!(
+            int_to_fp(true, w, Fpr::d(0).unwrap(), x0, w.bits() + 1),
+            Err(EmitError::Immediate)
+        );
+    }
     assert_eq!(
         ldst(IntMem::LdrX, x0, Addr::Scaled(x1, 4)),
         Err(EmitError::Misaligned)

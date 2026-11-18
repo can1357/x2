@@ -653,7 +653,17 @@ impl Backend for Arm64<'_> {
         for entry in &parent.entries {
             parent_store(cx, entry)?;
         }
-        // (A store naming a sunk object is made by `x2_jit_unsink`, with its barrier.)
+        // A side trace that inherits the exit's sunk objects (jit-ir.md §5.11) loads the
+        // values they are made of from the inherit slots above the exit's top and makes them
+        // itself (and the stores naming them): no unsink call.
+        let inherits = cx.ir.inherits;
+        if inherits {
+            for entry in &crate::ir::inherit::inherit_entries(parent) {
+                parent_store(cx, entry)?;
+            }
+        }
+        // (A store naming a sunk object is made by `x2_jit_unsink`, with its barrier, or by
+        // an inheriting side trace.)
         for store in parent
             .stores
             .iter()
@@ -662,8 +672,14 @@ impl Backend for Arm64<'_> {
         {
             fast_store(&mut cx.be.e, store)?;
         }
+        // The slots it writes above the loop frame lie below the high-water mark first (after
+        // the unsink call, which may collect).
+        let written = parent.head_extent(inherits);
+        if written > 0 {
+            link_note_top(cx, u64::from(written))?;
+        }
         // (`unsinks`: sunk objects or wide ints, which `x2_jit_unsink` boxes.)
-        if parent.unsinks() {
+        if parent.unsinks() && !inherits {
             head_unsink(cx, ids)?;
         }
         // First of all: the room this side trace needs beyond what every way into its tree
@@ -945,12 +961,8 @@ fn mul_error(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> 
         cx.alloc1(b, FPRS.without(dst).without(left))?
     };
     // (Emitted backwards: the product runs first.)
-    cx.be.emit(Ok(enc::fnmsub(
-        fpr(dst),
-        fpr(left),
-        fpr(right),
-        fpr(dst),
-    )))?;
+    cx.be
+        .emit(Ok(enc::fnmsub(fpr(dst), fpr(left), fpr(right), fpr(dst))))?;
     cx.be
         .emit(Ok(enc::fp2(Fp2::Fmul, fpr(dst), fpr(left), fpr(right))))
 }
@@ -1486,15 +1498,14 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         (IrType::INT, IrType::FLT) => {
             let dst = cx.dest(r, FPRS)?;
             let src = cx.alloc1(a, GPRS)?;
-            cx.be.emit(enc::int_to_fp(true, Width::X, fpr(dst), TMP))?;
             cx.be
-                .emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(src), 17))
+                .emit(enc::int_to_fp(true, Width::X, fpr(dst), gpr(src), 17))
         }
         (IrType::I64, IrType::FLT) => {
             let dst = cx.dest(r, FPRS)?;
             let src = cx.alloc1(a, GPRS)?;
             cx.be
-                .emit(enc::int_to_fp(true, Width::X, fpr(dst), gpr(src)))
+                .emit(enc::int_to_fp(true, Width::X, fpr(dst), gpr(src), 0))
         }
         (IrType::BOOL, IrType::INT) => {
             let dst = cx.dest(r, GPRS)?;
@@ -1532,7 +1543,8 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
             guard(cx, Cond::Ne)?;
             cx.be
                 .emit(Ok(enc::fcmp(false, fpr(back), Some(fpr(src)))))?;
-            cx.be.emit(enc::int_to_fp(true, Width::X, fpr(back), TMP))?;
+            cx.be
+                .emit(enc::int_to_fp(true, Width::X, fpr(back), TMP, 0))?;
             cx.be
                 .emit(enc::fp_to_int(FpInt::Fcvtzs, Width::X, TMP, fpr(src)))
         }
@@ -2507,6 +2519,9 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
         .get(snapno as usize)
         .map(|snap| u64::from(snap.topslot))
         .ok_or(AsmError::BadIr("link without its snapshot"))?;
+    // The mark covers every frame the link writes up to its top, as a frame push does: the
+    // linked trace writes any slot of its frame without raising it.
+    let top = top.max(u64::from(crate::trace::frames_top(&frames)));
     let shift = 8 * u64::from(innermost.base_slot);
     let depth = frames.len() as u64;
     // BASE moves to the new frame; then the branch to the callee's trace, or to this trace's
@@ -2923,8 +2938,8 @@ fn put(e: &mut Emitter<'_>, word: Result<u32, EmitError>) -> Result<(), AsmError
 /// [`crate::exit::box_value`], raises `th.high_water` to the snapshot's top, publishes
 /// `th.pc`/`th.base` and returns `EXIT_CONTINUE` from the `x2_jit_enter` frame. Inlined
 /// frames get their header words; inlined generator frames are written back into their
-/// objects as `exit::restore` does (a generator with an armed write barrier takes the slow
-/// path). A snapshot with sunk objects calls `x2_jit_unsink_handler` (with `trace_id` and
+/// objects as `exit::restore` does (a generator or delayed-store object with an armed write
+/// barrier gets the `barrier` helper's call first, at `barrier`). A snapshot with sunk objects calls `x2_jit_unsink_handler` (with `trace_id` and
 /// `k`, as a side trace's head does) after the slow-path checks: it materialises them into
 /// their slots and makes the delayed stores naming them; the barrier checks follow it (it
 /// may collect). Snapshots in `fast` have no sunk objects inside inlined frames, and
@@ -2936,7 +2951,7 @@ pub fn fast_exits(
     stubs: usize,
     snapshots: &[crate::trace::ExitSnapshot],
     fast: &[u32],
-    trace_id: u32,
+    (trace_id, barrier): (u32, u64),
     counters: u64,
     code_addr: u64,
     tails: &mut Vec<(u32, u64)>,
@@ -2980,7 +2995,7 @@ pub fn fast_exits(
             (stub_addr(k), common),
             counter,
             code_addr,
-            unsink,
+            (unsink, barrier),
         )?;
         tails.push((k, tail));
         blocks.push((k, e.addr_of(e.pos())));
@@ -2999,14 +3014,15 @@ pub fn fast_exits(
 
 /// One fast exit block (emitted backwards): see [`fast_exits`]. `stub` is the exit's stub,
 /// `common` the stub block's common entry, `counter` the address of the exit's count,
-/// `unsink` the unsink handler's `trace << 32 | exit` word for a snapshot with sunk objects.
+/// `unsink` the unsink handler's `trace << 32 | exit` word for a snapshot with sunk objects,
+/// `barrier` the address of the `barrier` helper.
 fn fast_block(
     e: &mut Emitter<'_>,
     snapshot: &crate::trace::ExitSnapshot,
     (stub, common): (u64, u64),
     counter: u64,
     code_addr: u64,
-    unsink: Option<u64>,
+    (unsink, barrier): (Option<u64>, u64),
 ) -> Result<u64, AsmError> {
     // Slow path: exactly what `bl common` at the stub did.
     e.b(common).map_err(asm_error)?;
@@ -3115,9 +3131,10 @@ fn fast_block(
     {
         fast_store(e, store)?;
     }
-    // A generator or deferred-store object whose write barrier is armed (`WATCH`) takes the
-    // slow path, before anything is written (after the unsink call, which may collect);
-    // otherwise no barrier is needed.
+    // A generator or deferred-store object whose write barrier is armed (`WATCH`) gets the
+    // barrier call, before anything is written (after the unsink call, which may collect):
+    // whether a collection armed it is the allocator's schedule, so diverting to the handler
+    // would make the exit counts depend on it (§10.5 "Determinism").
     let watched = snapshot
         .generators
         .iter()
@@ -3129,11 +3146,9 @@ fn fast_block(
                 .filter(|store| store.needs_barrier() && !store.names_sunk())
                 .map(|store| store_object(store.object)),
         );
+    let live: Vec<Reg> = exit_live_scratch(snapshot).iter().collect();
     for object in watched {
-        e.tbz(true, TMP, 0, slow).map_err(asm_error)?;
-        let watch = Addr::Scaled(Gpr::LR, i64::from(Field::HdrGc.offset()));
-        put(e, enc::ldst(IntMem::Ldrb, TMP, watch))?;
-        object_to(e, &object, Gpr::LR, 0)?;
+        fast_barrier(e, &object, &live, barrier)?;
     }
     // The sunk objects: materialised by the unsink handler, which restores every register
     // and returns (or leaves through the exit when an allocation fails).
@@ -3178,6 +3193,77 @@ fn fast_block(
     put(e, enc::ldst(IntMem::LdrW, TMP2, Addr::Scaled(TMP, 0)))?;
     e.load_imm(TMP, counter).map_err(asm_error)?;
     Ok(tail)
+}
+
+/// The call-clobbered registers some location of `snapshot` names (saved around a fast exit
+/// block's barrier calls).
+fn exit_live_scratch(snapshot: &crate::trace::ExitSnapshot) -> RegSet {
+    use crate::trace::Loc;
+    let mut live = RegSet::EMPTY;
+    let mut note = |loc: Loc| match loc {
+        Loc::Gpr(reg) => live = live.with(reg),
+        Loc::Fpr(index) => live = live.with(32 + index),
+        Loc::Spill(_) | Loc::Const(_) | Loc::Sunk(_) => {}
+    };
+    for entry in &snapshot.entries {
+        note(entry.loc);
+    }
+    for store in &snapshot.stores {
+        note(store.object);
+        note(store.value);
+    }
+    for generator in &snapshot.generators {
+        note(generator.object.loc);
+        for slot in &generator.slots {
+            note(slot.loc);
+        }
+    }
+    live.intersect(RegSet(target::CALLER_SAVED.0))
+}
+
+/// The write barrier of `object` in a fast exit block (emitted backwards): in program order
+/// its address into `x30` and its `WATCH` bit tested; when set, the registers `live` saved
+/// below `sp` (16-byte aligned), `barrier(th, object)` called through `x16` and the registers
+/// restored.
+fn fast_barrier(
+    e: &mut Emitter<'_>,
+    object: &crate::trace::RestoreEntry,
+    live: &[Reg],
+    barrier: u64,
+) -> Result<(), AsmError> {
+    let bytes = (8 * live.len()).next_multiple_of(16) as u64;
+    let sp = Gpr::SP;
+    let next = e.addr_of(e.pos());
+    let save = |e: &mut Emitter<'_>, store: bool| -> Result<(), AsmError> {
+        for (index, &reg) in live.iter().enumerate() {
+            let at = Addr::Scaled(sp, 8 * index as i64);
+            let word = match (reg >= 32, store) {
+                (true, true) => enc::ldst_fp(FpMem::Str, fpr(reg), at),
+                (true, false) => enc::ldst_fp(FpMem::Ldr, fpr(reg), at),
+                (false, true) => enc::ldst(IntMem::StrX, gpr(reg), at),
+                (false, false) => enc::ldst(IntMem::LdrX, gpr(reg), at),
+            };
+            put(e, word)?;
+        }
+        Ok(())
+    };
+    if bytes != 0 {
+        put(e, enc::add_imm_any(AddSub::Add, Width::X, sp, sp, bytes))?;
+    }
+    save(e, false)?;
+    put(e, enc::branch_reg(BranchReg::Blr, TMP))?;
+    e.load_imm(TMP, barrier).map_err(asm_error)?;
+    // `barrier(th, owner)`: the object first (it may live in `x0`), then the thread.
+    put(e, enc::mov(Width::X, gpr(0), TH))?;
+    object_to(e, object, gpr(1), bytes as i64)?;
+    save(e, true)?;
+    if bytes != 0 {
+        put(e, enc::add_imm_any(AddSub::Sub, Width::X, sp, sp, bytes))?;
+    }
+    e.tbz(false, TMP, 0, next).map_err(asm_error)?;
+    let watch = Addr::Scaled(Gpr::LR, i64::from(Field::HdrGc.offset()));
+    put(e, enc::ldst(IntMem::Ldrb, TMP, watch))?;
+    object_to(e, object, Gpr::LR, 0)
 }
 
 /// The word that sends a fast exit block's tail (`fast_exits`' `tails`, the return's first

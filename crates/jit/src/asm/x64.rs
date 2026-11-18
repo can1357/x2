@@ -599,10 +599,32 @@ impl Backend for X64<'_> {
         for entry in &parent.entries {
             parent_store(cx, entry)?;
         }
+        // A side trace that inherits the exit's sunk objects (jit-ir.md §5.11) loads the
+        // values they are made of from the inherit slots above the exit's top and makes them
+        // itself (and the stores naming them): no unsink call.
+        let inherits = cx.ir.inherits;
+        if inherits {
+            for entry in &crate::ir::inherit::inherit_entries(parent) {
+                parent_store(cx, entry)?;
+            }
+        }
         for store in stores.iter().rev() {
             delayed_store(cx, store, scratch)?;
         }
-        if parent.unsinks() {
+        // The slots it writes above the loop frame lie below the high-water mark first (after
+        // the unsink call, which may collect).
+        let written = parent.head_extent(inherits);
+        if written > 0 {
+            let high_water = Mem::base(TH, Field::ThHighWater.offset() as i32);
+            let raised = cx.be.e.addr();
+            cx.be.e.mov_mr(Width::W64, high_water, TMP);
+            cx.be.e.jcc(Cond::Be, raised).map_err(asm_error)?;
+            cx.be.e.alu_rm(Alu::Cmp, Width::W64, TMP, high_water);
+            cx.be
+                .e
+                .lea(Width::W64, TMP, Mem::base(BASE, slots_disp(written)?));
+        }
+        if parent.unsinks() && !inherits {
             head_unsink(cx, ids)?;
         }
         if let Some((top, frames)) = cx.input.room_check {
@@ -685,6 +707,9 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
         .get(snapno as usize)
         .map(|snap| u64::from(snap.topslot))
         .ok_or(AsmError::BadIr("link without its snapshot"))?;
+    // The mark covers every frame the link writes up to its top, as a frame push does: the
+    // linked trace writes any slot of its frame without raising it.
+    let top = top.max(u64::from(crate::trace::frames_top(&frames)));
     let disp =
         |slots: u64| i32::try_from(8 * slots).map_err(|_| AsmError::BadIr("frame out of range"));
     let shift = disp(u64::from(innermost.base_slot))?;
@@ -2992,7 +3017,7 @@ pub fn fast_exits(
     stubs: usize,
     snapshots: &[crate::trace::ExitSnapshot],
     fast: &[u32],
-    trace_id: u32,
+    (trace_id, barrier): (u32, u64),
     counters: u64,
     code_addr: u64,
     tails: &mut Vec<(u32, u64)>,
@@ -3108,20 +3133,19 @@ pub fn fast_exits(
             object_to_reg(&mut e, scratch, &store_object(store))?;
         }
         // A generator or a delayed store's object whose write barrier is armed (`WATCH`)
-        // takes the slow path, before anything is written.
+        // gets the barrier call, before anything is written (whether a collection armed it
+        // is the allocator's schedule: diverting to the handler would make the exit counts
+        // depend on it, §10.5 "Determinism").
+        let live = exit_live_scratch(snapshot);
         for generator in &snapshot.generators {
-            e.jcc32(Cond::Ne, slow).map_err(asm_error)?;
-            e.test_mi8(Mem::base(TMP, Field::HdrGc.offset() as i32), 1);
-            object_to_reg(&mut e, TMP, &generator.object)?;
+            fast_barrier(&mut e, &generator.object, live, barrier)?;
         }
         for store in snapshot
             .stores
             .iter()
             .filter(|store| store.needs_barrier() && !store.names_sunk())
         {
-            e.jcc32(Cond::Ne, slow).map_err(asm_error)?;
-            e.test_mi8(Mem::base(TMP, Field::HdrGc.offset() as i32), 1);
-            object_to_reg(&mut e, TMP, &store_object(store))?;
+            fast_barrier(&mut e, &store_object(store), live, barrier)?;
         }
         // The sunk objects: materialised by the unsink handler, which restores every register
         // and returns (or leaves through the exit when an allocation fails).
@@ -3176,6 +3200,78 @@ fn fast_restore(e: &mut Emitter<'_>, entry: &crate::trace::RestoreEntry) -> Resu
     let slot = i32::try_from(8 * u64::from(entry.slot))
         .map_err(|_| AsmError::BadIr("slot out of range"))?;
     fast_restore_at(e, entry, Mem::base(BASE, slot))
+}
+
+/// The call-clobbered registers some location of `snapshot` names (saved around a fast exit
+/// block's barrier calls).
+fn exit_live_scratch(snapshot: &crate::trace::ExitSnapshot) -> RegSet {
+    use crate::trace::Loc;
+    let mut live = RegSet::EMPTY;
+    let mut note = |loc: Loc| match loc {
+        Loc::Gpr(reg) => live = live.with(reg),
+        Loc::Fpr(index) => live = live.with(32 + index),
+        Loc::Spill(_) | Loc::Const(_) | Loc::Sunk(_) => {}
+    };
+    for entry in &snapshot.entries {
+        note(entry.loc);
+    }
+    for store in &snapshot.stores {
+        note(store.object);
+        note(store.value);
+    }
+    for generator in &snapshot.generators {
+        note(generator.object.loc);
+        for slot in &generator.slots {
+            note(slot.loc);
+        }
+    }
+    live.intersect(RegSet(target::CALLER_SAVED.0))
+}
+
+/// The write barrier of `object` in a fast exit block (emitted backwards): in program order
+/// its address into `r11`; unless its `WATCH` bit is set, nothing more; else the registers
+/// `live` saved below the stack pointer (16-byte aligned), `barrier(th, object)` called at
+/// `barrier`, and the registers restored.
+fn fast_barrier(
+    e: &mut Emitter<'_>,
+    object: &crate::trace::RestoreEntry,
+    live: RegSet,
+    barrier: u64,
+) -> Result<(), AsmError> {
+    let regs: Vec<Reg> = live.iter().collect();
+    let bytes = i32::try_from((8 * regs.len()).next_multiple_of(16))
+        .map_err(|_| AsmError::BadIr("barrier save area"))?;
+    let next = e.addr();
+    if bytes != 0 {
+        e.alu_ri(Alu::Add, Width::W64, SP, bytes);
+    }
+    for (index, &reg) in regs.iter().enumerate() {
+        let at = Mem::base(SP, 8 * index as i32);
+        if reg >= 32 {
+            e.movsd_rm(xmm(reg), at);
+        } else {
+            e.mov_rm(Width::W64, gpr(reg), at);
+        }
+    }
+    e.call_r(TMP);
+    e.load_imm(TMP, barrier, true);
+    // `barrier(th, owner)`: the object first (it may live in `rdi`), then the thread.
+    e.mov_rr(Width::W64, Gpr::RDI, TH);
+    object_to_reg_shifted(e, Gpr::RSI, object, bytes)?;
+    for (index, &reg) in regs.iter().enumerate() {
+        let at = Mem::base(SP, 8 * index as i32);
+        if reg >= 32 {
+            e.movsd_mr(at, xmm(reg));
+        } else {
+            e.mov_mr(Width::W64, at, gpr(reg));
+        }
+    }
+    if bytes != 0 {
+        e.alu_ri(Alu::Sub, Width::W64, SP, bytes);
+    }
+    e.jcc(Cond::E, next).map_err(asm_error)?;
+    e.test_mi8(Mem::base(TMP, Field::HdrGc.offset() as i32), 1);
+    object_to_reg(e, TMP, object)
 }
 
 /// Loads the raw address of the generator `object` (its exit location and boxing) into `reg`.

@@ -155,7 +155,8 @@ Tools and gates name their tiers: `run.py --mode=interp|baseline|jit|tiers|defau
 `interp`), `bench.py` implementations `nojit`, `baseline`, `jit` and `default`/`x2`; Gates 3–9
 and 11 run the interpreter alone, Gate 12's numpy smoke test and subsets run the interpreter, the
 JIT alone (subsets) and the defaults. Start-up records nothing: `-c pass` retires 58.69 M
-instructions with both tiers on against 58.89 M with both off (w37-linux, best of 3).
+instructions with both tiers on against 58.89 M with both off (w37-linux, best of 3). Verified on
+the pair w82-linux (twin w88-linux) + x2-w48 (ADR 0166, "Evidence").
 
 The proposal and measurements that led there:
 
@@ -248,3 +249,66 @@ and in the quick-run handler copies a generic run executes (a second copy of eve
 beside the threaded one), and 1.4% of the cycles in `Engine::saved_byte`, the anchored-word
 lookup of generic runs at call return addresses. Closing that gap needs the generic runs to
 share the threaded handlers' code, not smaller templates.
+
+**`MAKE_FUNCTION` (w52-linux).** deltablue's remaining generic steps were 1.03 M
+`MAKE_FUNCTION`s (the `all(genexpr)` generator functions, right after calls, so each also
+paid the anchored-word lookup of a generic run at a return address). The template calls
+`baseline::make_function` with the instruction published.
+
+**Final table (w54-linux; instructions min of 3, cycles and L1-icache misses min of 9
+interleaved runs on a box at load ~110; tier alone against the interpreter):**
+
+| kernel | instructions | cycles | icache misses (on/off) |
+|---|---|---|---|
+| attr_access | −17.6% | −22.3% | 1.04× |
+| binary_trees | −41.9% | −40.9% | 0.79× |
+| chaos | −20.9% | −24.2% | 0.37× |
+| count_loop | −49.1% | −44.4% | 0.99× |
+| deltablue | −28.9% | −20.0% | 1.73× |
+| dict_churn | −17.6% | −15.6% | 0.97× |
+| exceptions_hot | −7.6% | −5.5% | 1.34× |
+| fannkuch | −7.9% | −5.9% | 1.07× |
+| fib | −43.9% | −46.6% | 1.00× |
+| float_ops | −28.2% | −26.3% | 0.72× |
+| generators | −34.1% | −31.4% | 1.50× |
+| json_encode | −26.5% | −19.1% | 1.27× |
+| list_comprehension | −14.4% | −7.1% | 1.19× |
+| method_calls | −30.9% | −31.9% | 1.03× |
+| nbody | −22.0% | −13.2% | 1.83× |
+| nqueens | −23.9% | −18.5% | 0.82× |
+| raytrace | −35.7% | −31.6% | 1.63× |
+| richards | −47.9% | −41.2% | 3.14× |
+| spectral_norm | −23.1% | −32.6% | 1.34× |
+| str_concat | −13.0% | −0.6% | 8.30× |
+
+No kernel is slower in instructions or cycles; the defaults (`--jit=on --baseline=on`)
+equal the JIT alone within 0.2% (json_encode 1.1% below it). The floor is the
+L1-icache: a generic run executes the quick-run copy of each handler beside the threaded
+copy the interpreter uses, so code mixing templates with generic runs (str_concat's
+`FORMAT_VALUE`/`BUILD_STR`/string `+`, raytrace's dunder arithmetic, richards) misses up to
+4× more and gains in cycles less than in instructions. Removing it means generic runs that
+share the threaded handlers (one handler body, the stop check folded into the dispatch),
+or templates for those opcodes; neither is part of this ADR. str_concat is the extreme:
+its loop is mostly `FORMAT_VALUE`, `BUILD_STR`, `%` and string `+` generic runs, so it gains
+13% in instructions and nothing in cycles (8.3× the misses).
+
+**With the JIT (w59–w60-linux).** json_encode lost 4.7% cycles to the JIT alone with both
+tiers on (pinned A/B, equal instructions): the tier compiled `quote`, whose loop already ran
+as a trace, and every interpreted call (389 k) then went through a tier transition and the
+trace entry from a back edge. The compile-or-interpret rule now ignores the instructions of
+traced loops (a `JLOOP` at the header) and gives code with a traced loop no entry anchor
+(compiled callers still call it through its record): the defaults went to 4.4% below the
+JIT alone (2508 against 2622 M cycles, transitions 522 k → 134 k). Method templates now
+also take immediate `int`/float receivers (`i.to_bytes()`: 897 → 556 instructions per call
+with the tier alone, interpreter 679).
+
+**Final state (w62-linux, arm64 x2-w45).** Instructions with the tier alone against the
+interpreter: −8% (exceptions_hot, fannkuch) to −49% (count_loop), generators −33%,
+dict_churn −15%, deltablue −29%; cycles lower on every kernel (pinned A/B for the kernels a
+loaded box left within noise: fannkuch −6.8%, str_concat −2.2%, nbody −9.4%, chaos −16.9%);
+defaults equal the JIT alone within 0.1%. A loop trip of code already compiled is judged by
+that loop's own instructions before its header is anchored (a module compiled for its first
+comprehension ran every later loop's `LOAD_NAME`/`STORE_NAME` as generic steps: ints_struct
++10% with the defaults, +1.4% now; the rest is the module frame running the remainder of its
+body in compiled code). The L1-icache floor above stays open (TODO "Baseline tier:
+L1-icache floor").

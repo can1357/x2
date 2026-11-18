@@ -176,6 +176,9 @@ pub struct Record {
     /// The word offsets after call instructions whose instruction has a template in the
     /// current machine code: an interpreted callee's return re-enters there.
     reentry: RefCell<Box<[u32]>>,
+    /// The instructions the current machine code runs as generic steps (word, opcode): a
+    /// loop trip of compiled code is judged by them before its header is anchored.
+    generic: RefCell<Box<[(usize, Op)]>>,
     /// The compile-or-interpret verdict of the whole code (as an entry trip counts it): an
     /// entry trip from an interpreted caller anchors the function's entry only when the
     /// templates also pay for that caller's transitions.
@@ -226,6 +229,9 @@ pub struct Runtime {
     pub run: *const u8,
     /// [`Self::run`] for a word that may carry an anchor byte (its canonical word given).
     pub run_header: *const u8,
+    /// [`Self::run_header`] for a word whose opcode has no quickened forms: under an anchor
+    /// byte the canonical word runs, without asking the anchor's saved byte.
+    pub run_canonical: *const u8,
 }
 
 /// A function's code before it is placed: words, the map (offsets in bytes) and the branches
@@ -270,6 +276,8 @@ pub enum Far {
     Run,
     /// [`Runtime::run_header`].
     RunHeader,
+    /// [`Runtime::run_canonical`].
+    RunCanonical,
 }
 
 impl Runtime {
@@ -286,6 +294,7 @@ impl Runtime {
             Far::ExitWord => self.exit_word,
             Far::Run => self.run,
             Far::RunHeader => self.run_header,
+            Far::RunCanonical => self.run_canonical,
         }
     }
 
@@ -302,6 +311,7 @@ impl Runtime {
             (Far::ExitWord, "runtime exit_word"),
             (Far::Run, "runtime run"),
             (Far::RunHeader, "runtime run_header"),
+            (Far::RunCanonical, "runtime run_canonical"),
         ]
         .into_iter()
         .map(|(far, name)| (self.target(far).addr() as u64, name))
@@ -336,6 +346,8 @@ pub struct RuntimeOffsets {
     pub run: usize,
     /// [`Runtime::run_header`].
     pub run_header: usize,
+    /// [`Runtime::run_canonical`].
+    pub run_canonical: usize,
 }
 
 impl RuntimeOffsets {
@@ -354,6 +366,7 @@ impl RuntimeOffsets {
             recompile: base.wrapping_add(self.recompile),
             run: base.wrapping_add(self.run),
             run_header: base.wrapping_add(self.run_header),
+            run_canonical: base.wrapping_add(self.run_canonical),
         }
     }
 }
@@ -379,6 +392,9 @@ pub struct Input<'a> {
     pub deopt: bool,
     /// The address of the `list_iterator` type.
     pub list_iterator: usize,
+    /// The addresses of the `int` and `float` types (the types of immediate ints and
+    /// floats, whose method sites guard their version like a heap receiver's).
+    pub numbers: (usize, usize),
     /// The address of the `range_iterator` type.
     pub range_iterator: usize,
     /// The address of the `tuple_iterator` type.
@@ -478,6 +494,8 @@ pub struct Tier {
     always: bool,
     /// [`Input::list_iterator`].
     list_iterator: usize,
+    /// [`Input::numbers`].
+    numbers: (usize, usize),
     /// [`Input::range_iterator`].
     range_iterator: usize,
     /// [`Input::tuple_iterator`].
@@ -526,6 +544,10 @@ impl Tier {
             deopt: config.quicken == vm::state::Quicken::DeoptStress,
             always: config.baseline == vm::state::Baseline::Always,
             list_iterator: vm.rt.ty(BuiltinType::ListIterator).as_ptr().addr(),
+            numbers: (
+                vm.rt.ty(BuiltinType::Int).as_ptr().addr(),
+                vm.rt.ty(BuiltinType::Float).as_ptr().addr(),
+            ),
             range_iterator: vm.rt.ty(BuiltinType::RangeIterator).as_ptr().addr(),
             tuple_iterator: vm.rt.ty(BuiltinType::TupleIterator).as_ptr().addr(),
             range: vm.rt.ty(BuiltinType::Range).as_ptr().addr(),
@@ -589,7 +611,15 @@ impl Tier {
         } else {
             Caller::Compiled
         };
-        self.compile_for(engine, code, caller)
+        let slot = self.compile_for(engine, code, caller)?;
+        // Code with a traced loop is entered by compiled callers through its record only:
+        // the entry anchor would send its interpreted callers through the tier too (see
+        // `compile_new`). The counter restarts, so the anchor follows once no trace is left.
+        if !self.always && !traced_loops(code).is_empty() {
+            self.retry.set(true);
+            return None;
+        }
+        Some(slot)
     }
 
     /// The entry counter value after a refused [`Self::compile_entry`]: [`RETRY_ENTRIES`] when
@@ -616,12 +646,39 @@ impl Tier {
             return None;
         }
         {
-            let state = self.state.borrow();
+            let mut state = self.state.borrow_mut();
+            if let Caller::Loop(header) = caller
+                && state.refused_loops.contains(&(key, header))
+            {
+                return None;
+            }
+            // Code compiled for one loop (or its entry) runs another loop only when that
+            // loop's own instructions pay too (a module body compiled for its first
+            // comprehension ran every later loop's `LOAD_NAME`/`STORE_NAME` as generic steps:
+            // +10% on ints_struct with the JIT on, w60-linux).
+            if let Caller::Loop(header) = caller
+                && !self.always
+                && let Some(record) = state.records.get(&key)
+            {
+                let Verdict { cost, saving } = verdict_of(
+                    code,
+                    &record.map_storage,
+                    &record.generic.borrow(),
+                    Some(header as usize),
+                );
+                if cost >= saving {
+                    state.refused_loops.insert((key, header));
+                    self.verdict.set(true);
+                    return None;
+                }
+            }
             if let Some(record) = state.records.get(&key) {
                 // Compiled from a loop trip: an interpreted caller would pay a transition per
                 // call, which the templates must also save.
                 let (cost, saving) = record.entry_verdict.get();
-                if caller == Caller::Interpreted && !self.always && cost + TRANSITION_COST >= saving
+                if caller == Caller::Interpreted
+                    && !self.always
+                    && (cost + TRANSITION_COST >= saving || !traced_loops(code).is_empty())
                 {
                     self.retry.set(cost < saving + TRANSITION_COST);
                     return None;
@@ -629,11 +686,6 @@ impl Tier {
                 return Some(&raw const *record.slot);
             }
             if state.failed || state.refused.contains(&key) {
-                return None;
-            }
-            if let Caller::Loop(header) = caller
-                && state.refused_loops.contains(&(key, header))
-            {
                 return None;
             }
         }
@@ -680,6 +732,7 @@ impl Tier {
             counters: vm::hot::COUNTERS,
             deopt: self.deopt,
             list_iterator: self.list_iterator,
+            numbers: self.numbers,
             range_iterator: self.range_iterator,
             tuple_iterator: self.tuple_iterator,
             range: self.range,
@@ -723,8 +776,13 @@ impl Tier {
             Caller::Interpreted => (TRANSITION_COST, 0),
             Caller::Compiled => (0, TRANSITION_COST),
         };
-        // Machine code has to save something: a tie stays interpreted.
-        let interpreted = !self.always && cost + debit >= saving + credit;
+        // Machine code has to save something: a tie stays interpreted. An interpreted caller
+        // of code with a traced loop enters that trace through the interpreter's anchor at
+        // the loop header directly; through compiled code it would pay a tier transition and
+        // the trace entry from a back edge per call (json_encode's `quote`: +4.7% cycles on
+        // w54-linux at equal instructions).
+        let traced = caller == Caller::Interpreted && !traced_loops(code).is_empty();
+        let interpreted = !self.always && (traced || cost + debit >= saving + credit);
         self.verdict.set(interpreted);
         // Refused only for its caller's tier: a compiled caller's entry trip compiles it.
         self.retry
@@ -789,6 +847,7 @@ impl Tier {
             recompiles: Cell::new(0),
             compiled_from: RefCell::new(exec),
             reentry: RefCell::new(reentry_points(code.canon(), &assembled.generic)),
+            generic: RefCell::new(assembled.generic.into_boxed_slice()),
             entry_verdict: Cell::new(entry_verdict),
         });
         code.set_baseline((&raw const *record).cast());
@@ -976,6 +1035,7 @@ impl Tier {
         }
         record.map_storage = map;
         *record.reentry.get_mut() = reentry_points(code.canon(), &assembled.generic);
+        *record.generic.get_mut() = assembled.generic.into_boxed_slice();
         record.entry_verdict.set((whole.cost, whole.saving));
         true
     }
@@ -1177,7 +1237,18 @@ struct Verdict {
 /// counts as no generic step: it runs only while an exception propagates (the restore code
 /// of every inlined comprehension ends with one).
 fn verdict(input: &Input<'_>, assembled: &Assembled, header: Option<usize>) -> Verdict {
-    let canon = input.canon;
+    verdict_of(input.code, &assembled.map, &assembled.generic, header)
+}
+
+/// [`verdict`] of `code` compiled to the code offsets `map` with the generic instructions
+/// `steps`.
+fn verdict_of(
+    code: Gc<Code>,
+    map: &[u32],
+    steps: &[(usize, Op)],
+    header: Option<usize>,
+) -> Verdict {
+    let canon = code.canon();
     let loops: Vec<core::ops::RangeInclusive<usize>> = header.map_or_else(Vec::new, |header| {
         let all = loop_ranges(canon);
         let around: Vec<_> = all
@@ -1187,24 +1258,27 @@ fn verdict(input: &Input<'_>, assembled: &Assembled, header: Option<usize>) -> V
             .collect();
         if around.is_empty() { all } else { around }
     });
-    let counted = |pc: usize| loops.is_empty() || loops.iter().any(|range| range.contains(&pc));
-    let generic: Vec<usize> = assembled
-        .generic
+    // A loop whose header carries a trace's anchor runs in the trace whatever tier its
+    // function runs in: its instructions neither cost nor save anything.
+    let traced = traced_loops(code);
+    let counted = |pc: usize| {
+        (loops.is_empty() || loops.iter().any(|range| range.contains(&pc)))
+            && !traced.iter().any(|range| range.contains(&pc))
+    };
+    let generic: Vec<usize> = steps
         .iter()
         .filter(|&&(pc, op)| counted(pc) && op != Op::RERAISE)
         .map(|&(pc, _)| pc)
         .collect();
-    let instructions = (0..assembled.map.len())
-        .filter(|&pc| assembled.map[pc] != 0 && counted(pc))
+    let instructions = (0..map.len())
+        .filter(|&pc| map[pc] != 0 && counted(pc))
         .count()
-        - (assembled
-            .generic
+        - (steps
             .iter()
             .filter(|&&(pc, op)| counted(pc) && op == Op::RERAISE)
             .count());
     // A run starts at a generic instruction no generic instruction falls through to.
-    let ends: HashSet<usize> = assembled
-        .generic
+    let ends: HashSet<usize> = steps
         .iter()
         .filter_map(|&(pc, _)| instruction_len(canon, pc).map(|len| pc + len))
         .collect();
@@ -1278,6 +1352,20 @@ fn loop_ranges(canon: &[Ins]) -> Vec<core::ops::RangeInclusive<usize>> {
         pc += len;
     }
     ranges
+}
+
+/// The loops of `code` whose header carries a trace's anchor (`JLOOP` in the execution copy).
+fn traced_loops(code: Gc<Code>) -> Vec<core::ops::RangeInclusive<usize>> {
+    loop_ranges(code.canon())
+        .into_iter()
+        .filter(|range| {
+            u32::try_from(*range.start()).is_ok_and(|header| {
+                // SAFETY: the header is a word of the live code's execution copy, read by
+                // value.
+                unsafe { code.at(header).read() }.op_byte() == vm::jit_api::JLOOP
+            })
+        })
+        .collect()
 }
 
 /// The opcode bytes of `code`'s execution copy, word by word, with the saved byte `engine`
@@ -1611,6 +1699,65 @@ pub unsafe extern "C" fn build_tuple(th: *mut Thread, items: *const Value, count
         )
     };
     objects::to_abi(objects::tuple::from_slice(rt, items))
+}
+
+/// `MAKE_FUNCTION` for its template, as the handler's `make_function` (`ops::calls`).
+///
+/// It makes a function of `code` with the running frame's globals and builtins, its defaults,
+/// keyword defaults, annotations and type parameters, then its closure cells, from the
+/// published frame's window that `spec` describes; `ERR` when an allocation raised.
+///
+/// # Safety
+/// `th` is the running thread with the instruction published; `code` and `spec` are the
+/// instruction's verified constants.
+pub unsafe extern "C" fn make_function(th: *mut Thread, code: Value, spec: Value) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let code = Gc::<Code>::downcast(code).expect("MAKE_FUNCTION code constant");
+    let spec = vm::code::function_spec(spec);
+    // SAFETY: the published frame has a function and the window is inside its slots.
+    let parent =
+        unsafe { vm::function::frame_function(vm::frame::header(vm.rt.th.base, abi::FUNC_SLOT)) };
+    let Ok(function) = vm::function::new(vm, code, parent.globals(), parent.builtins()) else {
+        return Value::ERR.to_bits();
+    };
+    let mut offset = spec.base as usize;
+    for (flag, field) in [
+        (
+            compiler::FunctionInputs::DEFAULTS,
+            vm::function::FunctionField::Defaults,
+        ),
+        (
+            compiler::FunctionInputs::KWDEFAULTS,
+            vm::function::FunctionField::KwDefaults,
+        ),
+        (
+            compiler::FunctionInputs::ANNOTATE,
+            vm::function::FunctionField::Annotate,
+        ),
+        (
+            compiler::FunctionInputs::TYPE_PARAMS,
+            vm::function::FunctionField::TypeParams,
+        ),
+    ] {
+        if spec.inputs.contains(flag) {
+            // SAFETY: each present flag consumes one verified input slot of the frame.
+            let value = unsafe { vm.rt.th.base.add(offset).read() };
+            vm::function::set_field(vm, function, field, value);
+            offset += 1;
+        }
+    }
+    if spec.cells != 0 {
+        // SAFETY: the rest of the window holds the closure cells; the published frame roots
+        // them and the tuple copies them before returning.
+        let cells =
+            unsafe { core::slice::from_raw_parts(vm.rt.th.base.add(offset), spec.cells as usize) };
+        let Ok(closure) = objects::tuple::from_slice(&mut vm.rt, cells) else {
+            return Value::ERR.to_bits();
+        };
+        vm::function::set_field(vm, function, vm::function::FunctionField::Closure, closure);
+    }
+    function.value(&vm.rt).to_bits()
 }
 
 /// `EXC_MATCH` for its template: whether `exception` matches the class or flat tuple

@@ -31,8 +31,8 @@ use super::{
     Assembled, Far, ITER_EXHAUSTED, ITER_ITEM, ITER_MISS, ITER_ROW, Input, RECOMPILE_MISSES,
     RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, Shared, allocate_instance, anchored_byte,
     build_list, build_tuple, dict_item, dict_leaf, dict_remove, dict_store, enter_trace, exc_match,
-    get_iter, instruction_len, iter_native, list_append, membership, recompile, record_offsets,
-    return_pcs, service, step,
+    get_iter, instruction_len, iter_native, list_append, make_function, membership, recompile,
+    record_offsets, return_pcs, service, step,
 };
 use crate::emit::x64::{Alu, Cond, Emitter, Ext, Gpr, Mem, Scale, Shift, SseOp, Width, Xmm};
 
@@ -560,6 +560,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
         traced_not,
         run,
         run_header,
+        run_canonical,
         run_common,
     ] = core::array::from_fn(|_| asm.label());
 
@@ -711,6 +712,14 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     // ([`anchored_byte`]): a site requickened since compilation runs its current plan's
     // handler (a handler trusts its site record to be of its own form), and none saved runs
     // the canonical word.
+    asm.bind(run_canonical);
+    asm.mov(R10, HINS);
+    asm.ld32(HINS, HPC, -4);
+    asm.e(|e| e.movzx_rr(W, R11, Ext::Byte, HINS));
+    asm.e(|e| e.alu_ri(Alu::Sub, W, R11, i32::from(vm::jit_api::JLOOP)));
+    asm.cmpi32(R11, u32::from(vm::jit_api::JSTITCH - vm::jit_api::JLOOP));
+    asm.e(|e| e.cmov_rr(Cond::Be, W, HINS, R10));
+    asm.jmp(run_common);
     asm.bind(run_header);
     asm.mov(R10, HINS);
     asm.ld32(HINS, HPC, -4);
@@ -815,6 +824,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
             recompile: at(recompile_stub),
             run: at(run),
             run_header: at(run_header),
+            run_canonical: at(run_canonical),
         },
     ))
 }
@@ -1002,6 +1012,7 @@ impl Compiler<'_, '_> {
             Op::EXC_MATCH => self.exception_match(pc, len, ins),
             Op::BUILD_LIST => self.build(pc, len, ins, false),
             Op::BUILD_TUPLE => self.build(pc, len, ins, true),
+            Op::MAKE_FUNCTION => self.make_function(pc, len, ins),
             Op::LOAD_GLOBAL_CACHED => self.load_global(pc, len, ins),
             Op::CALL | Op::CALL_PY_EXACT if !self.input.deopt => self.call(pc, len, ins, false),
             Op::CALL_METHOD_NATIVE if !self.input.deopt => self.call_native_method(pc, len, ins),
@@ -1138,7 +1149,13 @@ impl Compiler<'_, '_> {
             || (pc > 0 && loops.contains(&(pc as u32 - 1)));
         if header {
             self.asm.imm(HINS, u64::from(self.input.canon[pc].bits()));
-            self.asm.call_far(Far::RunHeader);
+            let canonical = self.input.canon[pc].op();
+            self.asm
+                .call_far(if canonical.is_some_and(quickened_family) {
+                    Far::RunHeader
+                } else {
+                    Far::RunCanonical
+                });
         } else {
             self.asm.call_far(Far::Run);
         }
@@ -1868,16 +1885,38 @@ impl Compiler<'_, '_> {
     }
 
     /// Loads the object in `R[source]` into `rax`, branches to `slow` unless it is a heap
-    /// value, and leaves its address in `rdx` and its type's version in `edi`.
-    fn heap_version(&mut self, source: usize, slow: Label) -> bool {
+    /// value (with `numbers`, also an immediate int or a float), and leaves its address (an
+    /// immediate's payload) in `rdx` and its type's version in `edi`. A version guard
+    /// matches an immediate only for a plan recorded on an `int` or `float` receiver, whose
+    /// hit reads nothing of the receiver (`rdx` is no address then).
+    fn heap_version(&mut self, source: usize, slow: Label, numbers: bool) -> bool {
         if !self.load(RAX, Operand::R(source)) {
             return false;
         }
+        let (immediate, typed) = (self.asm.label(), self.asm.label());
+        let below = if numbers { immediate } else { slow };
         self.asm.cmpi(RAX, Value::HEAP_MIN);
-        self.asm.jcc(Cond::B, slow);
+        self.asm.jcc(Cond::B, below);
         self.asm.payload(RDX, RAX);
         self.asm.ld(RSI, RDX, HDR_TY);
+        self.asm.bind(typed);
         self.asm.ld32(RDI, RSI, TYPE_VERSION);
+        if numbers {
+            let (int, float) = self.input.numbers;
+            let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+            self.asm.bind(immediate);
+            self.asm.payload(RDX, RAX);
+            self.asm.imm(RSI, int as u64);
+            self.asm.tag(RCX, RAX);
+            self.asm.cmpi(RCX, INT_HI);
+            self.asm.jcc(Cond::E, typed);
+            // Below the tagged space every value is a float.
+            self.asm.cmpi(RCX, TAG_BASE);
+            self.asm.jcc(Cond::Ae, slow);
+            self.asm.imm(RSI, float as u64);
+            self.asm.jmp(typed);
+            self.asm.section = section;
+        }
         true
     }
 
@@ -1924,7 +1963,7 @@ impl Compiler<'_, '_> {
         slow: Label,
         done: Label,
     ) -> bool {
-        if !self.heap_version(source, slow) {
+        if !self.heap_version(source, slow, true) {
             return false;
         }
         let Some(last) = plans.len().checked_sub(1) else {
@@ -2029,7 +2068,7 @@ impl Compiler<'_, '_> {
             return false;
         }
         let slow = self.ic_slow(pc, len);
-        if !self.heap_version(ins.b(), slow) {
+        if !self.heap_version(ins.b(), slow, false) {
             return false;
         }
         self.off_version(version, slow);
@@ -3222,6 +3261,21 @@ impl Compiler<'_, '_> {
         true
     }
 
+    /// `MAKE_FUNCTION`: [`make_function`] of `K[B]` and the spec `K[C]` with the
+    /// instruction published, as the handler.
+    fn make_function(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let slots = [ins.a(), ins.b(), ins.c()];
+        if slots.iter().any(|&slot| slot * 8 > MAX_SLOT_BYTES) {
+            return false;
+        }
+        let helper: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 = make_function;
+        self.asm.ld(RAX, KBASE, ins.b() as i64 * 8);
+        self.asm.ld(R10, KBASE, ins.c() as i64 * 8);
+        let args = [Arg::Reg(RAX), Arg::Reg(R10)];
+        self.call_published(pc, len, helper as usize, &args, Some(ins.a()), true);
+        true
+    }
+
     /// `EXC_MATCH`: [`exc_match`] with the instruction published, as the handler's
     /// `match_slow`.
     fn exception_match(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
@@ -3413,7 +3467,7 @@ impl Compiler<'_, '_> {
             self.asm.cmpm32(R9, SITE_VERSION, vm::quicken::POISON);
             self.asm.jcc(Cond::E, slow);
         } else {
-            if !self.heap_version(window, slow) {
+            if !self.heap_version(window, slow, true) {
                 return false;
             }
             self.asm.cmpm_w(RDI, R9, SITE_VERSION);
