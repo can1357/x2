@@ -4,7 +4,8 @@ Usage: micro.py [NAME|PATH ...] [--plb] [--impls oracle,match,threaded] [--x2 PA
                 [--runs N] [--metric cpu|wall] [--timeout S]
 
 NAME is a snippet in ``bench/micro/`` (``call`` for ``bench/micro/call.py``) or a kernel in
-``bench/``; PATH is any program. Default: every snippet in ``bench/micro/``. With ``--plb``,
+``bench/``; PATH is any program. Default: every snippet in ``bench/micro/`` except those in
+``NOT_DEFAULT`` (still runnable by name). With ``--plb``,
 run the pinned Programming Language Benchmarks Python suite instead. Positional names then
 select upstream problems or variants (``nbody`` or ``nbody/2``); no names selects the full suite.
 
@@ -45,6 +46,12 @@ import oracle
 from micro_worker import Program, Sample, Worker, WorkerError
 
 MICRO = bench.BENCH / "micro"
+# Snippets bound by the OS or memory system rather than the interpreter, so their ratio says
+# little about x2: left out of the default run, still runnable by name.
+NOT_DEFAULT = frozenset({
+    "fork_exit",  # the cost of fork(2) itself
+    "big_list_slice_store",  # page faults on fresh 40 MB buffers
+})
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 FPS = 12
 TIME_WIDTH = 9
@@ -421,9 +428,10 @@ def clock(seconds: float) -> str:
 
 
 def local_programs(names: list[str]) -> list[Program]:
-    """Programs named as snippets, kernels or paths; every snippet in ``bench/micro/`` when none are."""
+    """Programs named as snippets, kernels or paths; when none are, every snippet in
+    ``bench/micro/`` except ``NOT_DEFAULT``."""
     if not names:
-        found = sorted(MICRO.glob("*.py"))
+        found = sorted(path for path in MICRO.glob("*.py") if path.stem not in NOT_DEFAULT)
         if not found:
             oracle.die(f"{oracle.rel(MICRO)} has no snippets")
         return [Program(path.stem, path) for path in found]

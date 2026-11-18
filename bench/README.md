@@ -45,13 +45,17 @@ CPython, live outside T7, and never feed gates or `bench/history.jsonl`. `N` at 
 sets the size.
 
 ```sh
-cargo x micro                          # every snippet: oracle, x2 --driver=match, x2 --driver=threaded
+cargo x micro                          # every default snippet: oracle, x2 --driver=match, x2 --driver=threaded
 cargo x micro call attr_rw --runs=15   # chosen snippets
 cargo x micro fib nbody                # names not found in bench/micro/ fall back to bench/ kernels
 cargo x micro --metric=wall            # wall time instead of CPU time
 cargo x micro --plb --metric=wall --runs=1  # upstream Python suite
 cargo x micro --plb nbody/2 json-serde      # selected upstream variant and problem
 ```
+
+`fork_exit` (the cost of `fork(2)`) and `big_list_slice_store` (page faults on fresh buffers) are
+OS- and memory-bound, so the default run skips them (`NOT_DEFAULT` in `corpus/tools/micro.py`);
+name them to run them.
 
 `cargo x micro` builds release `x2` and runs `corpus/tools/micro.py`. On a terminal it draws one table
 that fills in while it runs: a spinner on the cell being measured, a progress bar per row, and per x2
