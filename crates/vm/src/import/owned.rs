@@ -1,0 +1,218 @@
+//! x2's own standard-library packages (ADR 0165): Python sources compiled into the binary
+//! that stand in for the pinned standard library's.
+//!
+//! The importer loads modules from files (source loader, code cache, `__file__`, `linecache`,
+//! `runpy`), so the sources are written once per user to
+//! `<user cache>/x2/lib/<digest of the sources>` and the standard library's file finder looks
+//! there for the packages x2 owns ([`overlay`]). Each file is written under a temporary name
+//! and renamed into place, and the first import of a process writes the files that are missing
+//! (all of them the first time, later what a cache cleaner removed); a binary with other
+//! sources uses another directory. Without a writable user cache, or with `X2_OWN_LIB=0`, the
+//! pinned standard library's package is imported instead (same behaviour, slower).
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+/// One embedded source file: its path below the library directory and its text.
+struct Source {
+    path: &'static str,
+    text: &'static str,
+}
+
+/// The [`Source`]s at the given paths below the repository's `lib/`.
+macro_rules! sources {
+    ($($path:literal),* $(,)?) => {
+        &[$(Source { path: $path, text: include_str!(concat!("../../../../lib/", $path)) }),*]
+    };
+}
+
+/// Every file of x2's library.
+const SOURCES: &[Source] = sources![
+    "json/__init__.py",
+    "json/__main__.py",
+    "json/decoder.py",
+    "json/encoder.py",
+    "json/scanner.py",
+    "json/tool.py",
+];
+
+/// The top-level modules [`SOURCES`] provides.
+const TOP_LEVEL: &[&str] = &["json"];
+
+/// FNV-1a over every path and text of [`SOURCES`], each followed by a zero byte.
+const DIGEST: u64 = {
+    const fn absorb(mut hash: u64, bytes: &[u8]) -> u64 {
+        let mut index = 0;
+        while index < bytes.len() {
+            hash = (hash ^ bytes[index] as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            index += 1;
+        }
+        hash.wrapping_mul(0x0000_0100_0000_01b3)
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    let mut index = 0;
+    while index < SOURCES.len() {
+        hash = absorb(hash, SOURCES[index].path.as_bytes());
+        hash = absorb(hash, SOURCES[index].text.as_bytes());
+        index += 1;
+    }
+    hash
+};
+
+/// How long another build's library directory may go unmodified before it is removed.
+const STALE: Duration = Duration::from_hours(30 * 24);
+
+/// The directory holding [`SOURCES`], if this user has or could be given one.
+static DIRECTORY: LazyLock<Option<PathBuf>> = LazyLock::new(materialise);
+
+/// The directory the file finder of `base` searches for the top-level module `leaf` instead of
+/// `base`: x2's library when `base` is the standard library and x2 ships `leaf`.
+pub(super) fn overlay(base: &Path, leaf: &str) -> Option<PathBuf> {
+    if !TOP_LEVEL.contains(&leaf) || base != super::default_stdlib_path() {
+        return None;
+    }
+    DIRECTORY.clone()
+}
+
+/// The directory holding [`SOURCES`], after writing whichever of them it lacks.
+fn materialise() -> Option<PathBuf> {
+    if std::env::var_os("X2_OWN_LIB").is_some_and(|value| value == "0") {
+        return None;
+    }
+    let code = crate::source::user_cache_root()?;
+    let root = code.parent()?.join("lib");
+    let directory = root.join(format!("{DIGEST:016x}"));
+    let created = !directory.is_dir();
+    ensure(&directory).ok()?;
+    if created {
+        prune(&root, &directory);
+    }
+    Some(directory)
+}
+
+/// Writes every source that is not a file below `directory`: all of them the first time, and
+/// later the ones a cache cleaner removed.
+///
+/// Each file is written under a temporary name and renamed into place, so a file that exists
+/// is complete and concurrent writers race harmlessly.
+fn ensure(directory: &Path) -> io::Result<()> {
+    for source in SOURCES {
+        let file = directory.join(source.path);
+        if file.is_file() {
+            continue;
+        }
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let temporary = file.with_extension(format!("{}.tmp", std::process::id()));
+        let installed =
+            fs::write(&temporary, source.text).and_then(|()| fs::rename(&temporary, &file));
+        if installed.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        installed?;
+    }
+    Ok(())
+}
+
+/// Removes the entries of `root` other than `current` that nothing modified for [`STALE`]:
+/// the libraries of builds no longer run.
+fn prune(root: &Path, current: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let stale = path != current
+            && entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= STALE);
+        if stale {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::{DIGEST, SOURCES, TOP_LEVEL, ensure};
+
+    /// A directory of this process's own for the test `name`.
+    fn scratch(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "x2-owned-{name}-{DIGEST:016x}-{}",
+            std::process::id()
+        ))
+    }
+
+    /// Every file below `directory`, relative to it, sorted.
+    fn files(directory: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut pending = vec![directory.to_path_buf()];
+        while let Some(current) = pending.pop() {
+            for entry in fs::read_dir(&current).expect("list").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let relative = path.strip_prefix(directory).expect("below the directory");
+                    found.push(relative.to_string_lossy().into_owned());
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn every_source_belongs_to_a_listed_top_level_module() {
+        for source in SOURCES {
+            let top = source.path.split('/').next().expect("a path component");
+            assert!(TOP_LEVEL.contains(&top), "{}", source.path);
+            assert!(!source.text.is_empty(), "{}", source.path);
+        }
+    }
+
+    #[test]
+    fn written_directory_holds_exactly_the_embedded_text() {
+        let directory = scratch("fresh");
+        ensure(&directory).expect("write the library");
+        for source in SOURCES {
+            let text = fs::read_to_string(directory.join(source.path)).expect("read back");
+            assert_eq!(text, source.text, "{}", source.path);
+        }
+        let mut expected: Vec<_> = SOURCES.iter().map(|source| source.path.to_owned()).collect();
+        expected.sort();
+        assert_eq!(files(&directory), expected);
+        fs::remove_dir_all(&directory).expect("remove the library");
+    }
+
+    #[test]
+    fn missing_files_are_written_again_and_present_ones_left_alone() {
+        let directory = scratch("repair");
+        ensure(&directory).expect("write the library");
+        let (removed, kept) = (&SOURCES[2], &SOURCES[0]);
+        fs::remove_file(directory.join(removed.path)).expect("remove one file");
+        fs::write(directory.join(kept.path), "# edited\n").expect("edit another");
+        ensure(&directory).expect("repair the library");
+        let read = |path: &str| fs::read_to_string(directory.join(path)).expect("read back");
+        assert_eq!(read(removed.path), removed.text);
+        assert_eq!(read(kept.path), "# edited\n");
+        assert_eq!(files(&directory).len(), SOURCES.len());
+        // A package directory removed whole comes back too.
+        fs::remove_dir_all(directory.join(TOP_LEVEL[0])).expect("remove the package");
+        ensure(&directory).expect("rewrite the library");
+        assert_eq!(read(kept.path), kept.text);
+        assert_eq!(files(&directory).len(), SOURCES.len());
+        fs::remove_dir_all(&directory).expect("remove the library");
+    }
+}

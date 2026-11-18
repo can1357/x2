@@ -16,7 +16,7 @@ mod scanner;
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// JSON text is normally valid UTF-8. Promote only if ensure_ascii=False, custom
+/// JSON text is normally valid UTF-8. Promote only if `ensure_ascii=False`, custom
 /// separators, or a callback actually writes a surrogate that Rust's `str` cannot hold.
 #[derive(Clone)]
 enum Output {
@@ -206,23 +206,25 @@ fn encode_basestring(rt: &mut Rt, _: Value, text: Value) -> PyResult<Value> {
 
 /// `raise_errmsg`: raises `json.decoder.JSONDecodeError(message, text, position)`.
 pub(crate) fn decode_error(rt: &mut Rt, message: &str, text: Value, position: isize) -> Raised {
-    match decode_error_instance(rt, message, text, position) {
+    let instance = int::from_i64(rt, position as i64)
+        .and_then(|position| decode_error_instance(rt, message, text, position));
+    match instance {
         Ok(exception) => rt.raise_value(exception),
         Err(raised) => raised,
     }
 }
 
+/// `json.decoder.JSONDecodeError(message, text, position)`.
 fn decode_error_instance(
     rt: &mut Rt,
     message: &str,
     text: Value,
-    position: isize,
+    position: Value,
 ) -> PyResult<Value> {
     let module = rt.import_module("json.decoder")?;
     let name = intern::intern_static(rt, "JSONDecodeError")?;
     let class = attribute::getattr(rt, module, name)?;
     let message = string::from_str(rt, message)?;
-    let position = int::from_i64(rt, position as i64)?;
     rt.call(class, &[message, text, position])
 }
 
@@ -386,6 +388,14 @@ static ENCODE_BASESTRING: objects::MethodDef = objects::MethodDef::method(
 );
 static SCANSTRING: objects::MethodDef =
     objects::MethodDef::method("scanstring", objects::NativeFn::Keywords(scanstring));
+static DECODE: objects::MethodDef = objects::MethodDef::method(
+    "decode",
+    objects::NativeFn::Positional {
+        min: 3,
+        max: 3,
+        f: scanner::decode,
+    },
+);
 
 /// Which native escaper a callable is, if it is one of this module's two functions.
 #[derive(Clone, Copy)]
@@ -413,7 +423,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     let module = crate::module::new(vm, "_json")?;
     let doc = string::from_str(&mut vm.rt, "json speedups\n")?;
     crate::module::add(vm, module, "__doc__", doc)?;
-    for definition in [&ENCODE_BASESTRING_ASCII, &ENCODE_BASESTRING, &SCANSTRING] {
+    for definition in [&ENCODE_BASESTRING_ASCII, &ENCODE_BASESTRING, &SCANSTRING, &DECODE] {
         crate::module::native(&mut vm.rt, module, definition)?;
     }
     let scanner = scanner::install(vm)?;

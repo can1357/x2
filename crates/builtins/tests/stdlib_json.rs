@@ -1,10 +1,12 @@
 //! `_json` against `CPython` 3.14.6: encoder option matrix, decoder errors and hooks.
 //!
-//! By-design budget: three Match-driver interpreters. The matrix encodes 37 objects
+//! By-design budget: four Match-driver interpreters. The matrix encodes 37 objects
 //! (subclasses, special floats, big ints, surrogates, mixed keys) under 60 option sets
 //! and decodes every result, comparing one digest; the edge-case program checks
 //! error messages, `JSONDecodeError` positions, notes, hooks and argument binding;
-//! one small native-only program (no stdlib imports) runs under GC stress.
+//! one small native-only program (no stdlib imports) runs under GC stress; the last program
+//! checks what x2's own `json` package changed (ADR 0165): `decode` through `_json.decode`
+//! with its fallbacks, and the patterns made on first use.
 
 mod support;
 
@@ -47,6 +49,11 @@ fn errors_positions_hooks_and_binding_match_cpython() {
 #[test]
 fn native_scanner_and_encoder_survive_gc_stress() {
     execute(true, STRESS);
+}
+
+#[test]
+fn owned_package_decodes_and_makes_patterns_like_cpython() {
+    execute(false, OWNED);
 }
 
 const MATRIX: &str = r#"
@@ -292,7 +299,8 @@ check('json.encoder.c_make_encoder is _json.make_encoder', 'True')
 check('json.scanner.make_scanner is _json.make_scanner', 'True')
 check('json.decoder.scanstring is _json.scanstring', 'True')
 check('json.encoder.encode_basestring_ascii is _json.encode_basestring_ascii', 'True')
-check('sorted(dir(_json))', "['__doc__', '__loader__', '__name__', '__package__', '__spec__', 'encode_basestring', 'encode_basestring_ascii', 'make_encoder', 'make_scanner', 'scanstring']")
+# CPython's names and `decode`, which x2's own `json.decoder` calls (ADR 0165).
+check('sorted(dir(_json))', "['__doc__', '__loader__', '__name__', '__package__', '__spec__', 'decode', 'encode_basestring', 'encode_basestring_ascii', 'make_encoder', 'make_scanner', 'scanstring']")
 "#;
 
 const STRESS: &str = r#"
@@ -316,4 +324,165 @@ encode = _json.make_encoder({}, default, _json.encode_basestring_ascii, '  ', ':
 assert text == '{\n  "a": {\n    "k": [\n      "object",\n      2\n    ]\n  },\n  "m": "caf\\u00e9",\n  "z": [\n    1,\n    [\n      2,\n      3.5\n    ]\n  ]\n}', text
 assert _json.encode_basestring('a\nb') == '"a\\nb"'
 assert _json.scanstring('"ab\\ncd"', 1) == ('ab\ncd', 8)
+"#;
+
+const OWNED: &str = r#"
+import sys
+import json
+import json.decoder, json.encoder, json.scanner
+OWNED = getattr(json.decoder, 'c_decode', None) is not None
+if OWNED:
+    import _json
+    assert 're' not in sys.modules, 'import json imported re'
+    assert json.decoder.c_decode is _json.decode
+    for module, names in ((json.decoder, ('FLAGS', 'HEXDIGITS', 'STRINGCHUNK', 'WHITESPACE')),
+                          (json.scanner, ('NUMBER_RE',)),
+                          (json.encoder, ('ESCAPE', 'ESCAPE_ASCII', 'HAS_UTF8'))):
+        for name in names:
+            assert name not in vars(module), name
+
+def error(function, *args, **kwargs):
+    try:
+        function(*args, **kwargs)
+    except Exception as e:
+        return e
+    raise AssertionError('no error')
+
+# decode: whitespace, the two errors, their chaining.
+assert json.loads(' \t\n\r[1, 2.5, {"a": null}] \n\r\t ') == [1, 2.5, {'a': None}]
+assert json.loads('"x"') == 'x' and json.loads(' 7 ') == 7
+for doc, message, pos, lineno, colno in (
+    ('', 'Expecting value', 0, 1, 1),
+    (' \n ', 'Expecting value', 3, 2, 2),
+    ('[1] x', 'Extra data', 4, 1, 5),
+    ('[1]\n\n  ]', 'Extra data', 7, 3, 3),
+    ('nul', 'Expecting value', 0, 1, 1),
+    ('\n\n  -', 'Expecting value', 4, 3, 3),
+    ('[1,]', 'Illegal trailing comma before end of array', 2, 1, 3),
+    ('{"a" 1}', "Expecting ':' delimiter", 5, 1, 6),
+    ('["a', 'Unterminated string starting at', 1, 1, 2),
+):
+    for decode in (json.loads, json.JSONDecoder().decode, json.JSONDecoder(strict=False).decode):
+        e = error(decode, doc)
+        assert type(e) is json.JSONDecodeError, (doc, e)
+        assert (e.msg, e.pos, e.lineno, e.colno, e.doc) == (message, pos, lineno, colno, doc), (doc, e)
+        assert str(e) == f'{message}: line {lineno} column {colno} (char {pos})'
+        if message == 'Expecting value':
+            assert type(e.__context__) is StopIteration and e.__context__.value == pos, doc
+            assert e.__suppress_context__ is True and e.__cause__ is None
+        else:
+            assert e.__context__ is None and e.__suppress_context__ is False, (doc, e.__context__)
+e = error(json.loads, '\ufeff[]')
+assert (e.msg, e.pos) == ('Unexpected UTF-8 BOM (decode using utf-8-sig)', 0)
+
+# decode: what is not a str goes through the regular expression, as in CPython.
+decoder = json.JSONDecoder()
+for value, message in ((b'1', 'cannot use a string pattern on a bytes-like object'),
+                       (bytearray(b'[]'), 'cannot use a string pattern on a bytes-like object'),
+                       (1, "expected string or bytes-like object, got 'int'"),
+                       (None, "expected string or bytes-like object, got 'NoneType'")):
+    e = error(decoder.decode, value)
+    assert type(e) is TypeError and str(e) == message, (value, e)
+class Text(str):
+    pass
+assert decoder.decode(Text(' {"k": [true]} ')) == {'k': [True]}
+assert json.loads(b' [1] ') == [1] and json.loads(bytearray(b'"\xc3\xa9"')) == '\xe9'
+assert json.loads('[1]'.encode('utf-16')) == [1]
+
+# decode: overriding raw_decode or scan_once is honoured, per class and per instance.
+calls = []
+class Raw(json.JSONDecoder):
+    def raw_decode(self, s, idx=0):
+        calls.append(('raw', idx))
+        return super().raw_decode(s, idx)
+assert Raw().decode('  [1]  ') == [1] and calls == [('raw', 2)]
+assert json.loads(' 2', cls=Raw) == 2 and calls[-1] == ('raw', 1)
+plain = json.JSONDecoder()
+plain.raw_decode = lambda s, idx=0: ('instance', len(s))
+assert plain.decode('[1, 2]') == 'instance'
+del plain.raw_decode
+assert plain.decode('[1, 2]') == [1, 2]
+plain.scan_once = lambda s, idx: ('scan', idx + 3)
+assert plain.decode(' [] ') == 'scan'
+plain.scan_once = json.scanner.py_make_scanner(plain)
+assert plain.decode(' [1, {"a": "b"}] ') == [1, {'a': 'b'}]
+e = error(plain.decode, '[1] 2')
+assert (e.msg, e.pos) == ('Extra data', 4)
+class Watch(json.JSONDecoder):
+    seen = []
+    def __getattribute__(self, name):
+        Watch.seen.append(name)
+        return super().__getattribute__(name)
+assert Watch().decode('[]') == [] and Watch.seen[-2:] == ['raw_decode', 'scan_once'], Watch.seen
+class Short(json.JSONDecoder):
+    def raw_decode(self, s, idx=0):
+        return 'value', 1
+e = error(Short().decode, 'abc')
+assert (e.msg, e.pos) == ('Extra data', 1)
+class Bad(json.JSONDecoder):
+    def raw_decode(self, s, idx=0):
+        return 'only'
+e = error(Bad().decode, 'abc')
+assert type(e) is ValueError and str(e) == 'too many values to unpack (expected 2)', e
+original = json.JSONDecoder.raw_decode
+json.JSONDecoder.raw_decode = lambda self, s, idx=0: ('patched', len(s))
+try:
+    assert json.loads('[1]') == 'patched' and json.JSONDecoder().decode('{}') == 'patched'
+finally:
+    json.JSONDecoder.raw_decode = original
+assert json.loads('[1]') == [1]
+assert decoder.decode(' [1] ', _w=json.decoder.WHITESPACE.match) == [1]
+
+# decode: hooks and the scanner's own errors pass through.
+assert json.loads(' {"a": [1.5, 2]} ', object_hook=lambda d: sorted(d.items()), parse_float=str,
+                  parse_int=lambda t: -int(t)) == [('a', ['1.5', -2])]
+assert json.loads(' [[], [1]] ', array_hook=tuple) == ((), (1,))
+assert json.loads('[NaN]', parse_constant=lambda name: name * 2) == ['NaNNaN']
+def stop(pairs):
+    raise StopIteration(1)
+e = error(json.loads, ' {}', object_pairs_hook=stop)
+assert (type(e), e.msg, e.pos) == (json.JSONDecodeError, 'Expecting value', 1)
+def boom(d):
+    raise KeyError('hook')
+e = error(json.loads, '{}', object_hook=boom)
+assert type(e) is KeyError and e.args == ('hook',)
+e = error(json.JSONDecoder().scan_once, '', 0)
+assert type(e) is StopIteration and e.value == 0
+
+# The patterns exist once asked for, and missing names fail as on any module.
+import re
+assert 're' in sys.modules
+flags = re.VERBOSE | re.MULTILINE | re.DOTALL
+assert json.decoder.FLAGS == flags and type(json.decoder.FLAGS) is re.RegexFlag
+assert (json.decoder.WHITESPACE.pattern, json.decoder.WHITESPACE.flags & flags) == ('[ \\t\\n\\r]*', flags)
+assert json.decoder.STRINGCHUNK.pattern == '(.*?)(["\\\\\\x00-\\x1f])'
+assert json.decoder.HEXDIGITS.pattern == '[0-9A-Fa-f]{4}'
+assert json.scanner.NUMBER_RE.pattern == '(-?(?:0|[1-9][0-9]*))(\\.[0-9]+)?([eE][-+]?[0-9]+)?'
+assert json.scanner.NUMBER_RE.flags & flags == flags
+assert json.encoder.ESCAPE.pattern == '[\\x00-\\x1f\\\\"\\b\\f\\n\\r\\t]'
+assert json.encoder.ESCAPE_ASCII.pattern == '([\\\\"]|[^\\ -~])'
+assert json.encoder.HAS_UTF8.pattern == b'[\x80-\xff]'
+from json.decoder import WHITESPACE, STRINGCHUNK
+assert WHITESPACE is json.decoder.WHITESPACE and 'WHITESPACE' in vars(json.decoder)
+for module in (json.decoder, json.encoder, json.scanner):
+    e = error(getattr, module, 'nope')
+    assert type(e) is AttributeError and str(e) == f"module '{module.__name__}' has no attribute 'nope'", e
+e = error(getattr, json, 'nope')
+assert type(e) is AttributeError and str(e) == "module 'json' has no attribute 'nope'", e
+
+# The pure-Python implementations, which make their patterns themselves.
+assert json.decoder.py_scanstring('"a\\u00e9\\ud83d\\ude00\\n" tail', 1) == ('a\xe9\U0001f600\n', 23)
+e = error(json.decoder.py_scanstring, '"a\\x"', 1)
+assert (e.msg, e.pos) == ("Invalid \\escape: 'x'", 3)
+e = error(json.decoder.py_scanstring, '"\\u12"', 1)
+assert (e.msg, e.pos) == ('Invalid \\uXXXX escape', 2)
+scan = json.scanner.py_make_scanner(json.JSONDecoder())
+assert scan(' [1, -2.5e3, {"a": null, "b": [true, false]}, "s"]', 1) == ([1, -2500.0, {'a': None, 'b': [True, False]}, 's'], 50)
+assert json.decoder.JSONObject(('{ "a" : 1 , "b":[ ] }', 1), True, scan, None, None) == ({'a': 1, 'b': []}, 21)
+assert json.decoder.JSONArray(('[ 1 , [ ] ]', 1), scan, None) == ([1, []], 11)
+assert json.encoder.py_encode_basestring('a"\\\n\x00\xe9') == '"a\\"\\\\\\n\\u0000\xe9"'
+assert json.encoder.py_encode_basestring_ascii('a"\n\xe9\u20ac\U0001f600') == '"a\\"\\n\\u00e9\\u20ac\\ud83d\\ude00"'
+assert json.dumps({'k': [1, 2.5, None, 'x']}) == '{"k": [1, 2.5, null, "x"]}'
+assert ''.join(json.JSONEncoder(indent=1).iterencode({'k': [1, 'x']})) == '{\n "k": [\n  1,\n  "x"\n ]\n}'
+assert OWNED, 'the pinned standard library json was imported, not x2\'s'
 "#;

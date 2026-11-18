@@ -10,12 +10,12 @@ use objects::descr::{self, MemberAccess};
 use objects::native::{self, NativeObject};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, attribute, dict, int,
-    intern, list, number, slots, string, tuple,
+    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, attribute, attrs,
+    dict, int, intern, list, mro, number, slots, string, tuple,
 };
 use vm::VmThread;
 
-use super::{Bound, decode_error, missing, not_a_string, stop_iteration};
+use super::{Bound, decode_error, decode_error_instance, missing, not_a_string, stop_iteration};
 
 const STRICT: usize = 0;
 const OBJECT_HOOK: usize = 1;
@@ -97,6 +97,10 @@ const fn hex_value(c: u32) -> Option<u32> {
 /// (`start < len`): the end of the number and whether it is a float, or `None` when no
 /// number starts there.
 #[inline(always)]
+#[expect(
+    clippy::suspicious_operation_groupings,
+    reason = "`index < end` bounds the `digit(index + 1)` look-ahead"
+)]
 fn match_number(len: usize, point: impl Fn(usize) -> u32, start: usize) -> Option<(usize, bool)> {
     let end = len - 1;
     let digit = |index: usize| (0x30..=0x39).contains(&point(index));
@@ -161,6 +165,18 @@ impl<'a> Input<'a> {
 
     fn len(self) -> usize {
         string::len(self.object)
+    }
+
+    /// The index of the first code point at or after `index` that is not JSON whitespace.
+    fn skip_whitespace(self, mut index: usize) -> usize {
+        if let Some(bytes) = self.bytes {
+            return skip_byte_whitespace(bytes, index);
+        }
+        let len = self.len();
+        while index < len && is_whitespace(self.point(index)) {
+            index += 1;
+        }
+        index
     }
 
     fn point(self, index: usize) -> u32 {
@@ -379,21 +395,14 @@ fn key_slot(body: &[u8]) -> usize {
     };
     let head = word(&body[..body.len().min(8)]);
     let tail = word(&body[body.len().saturating_sub(8)..]);
-    let mixed = (head ^ tail.rotate_left(29) ^ body.len() as u64)
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mixed =
+        (head ^ tail.rotate_left(29) ^ body.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     (mixed >> (64 - KEY_SLOTS.trailing_zeros())) as usize
 }
 
 impl Scan<'_> {
-    fn skip_whitespace(&self, mut index: usize) -> usize {
-        if let Some(bytes) = self.points.bytes {
-            return skip_byte_whitespace(bytes, index);
-        }
-        let len = self.points.len();
-        while index < len && is_whitespace(self.points.point(index)) {
-            index += 1;
-        }
-        index
+    fn skip_whitespace(&self, index: usize) -> usize {
+        self.points.skip_whitespace(index)
     }
 
     fn at(&self, index: usize, expected: u8) -> bool {
@@ -644,7 +653,8 @@ impl Scan<'_> {
         let body = &bytes[start..end];
         let slot = &self.keys[key_slot(body)];
         let cached = slot.get();
-        if cached.len == body.len() && bytes.get(cached.start..cached.start + cached.len) == Some(body)
+        if cached.len == body.len()
+            && bytes.get(cached.start..cached.start + cached.len) == Some(body)
         {
             return Ok((cached.key, end + 1));
         }
@@ -700,6 +710,23 @@ fn scanner_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
     let Some(string_object) = Gc::<string::Str>::downcast(text) else {
         return Err(not_a_string(rt, text));
     };
+    if index < 0 {
+        return Err(rt.raise(Exc::ValueError, "idx cannot be negative"));
+    }
+    let (value, next) = scan_at(rt, this, text, string_object, index as usize)?;
+    let next = int::from_i64(rt, next as i64)?;
+    tuple::from_slice(rt, &[value, next])
+}
+
+/// One `scan_once(text, index)` of the scanner `this`: the term at `index` of `string_object`
+/// (the string `text`) and the index after it.
+fn scan_at(
+    rt: &mut Rt,
+    this: Value,
+    text: Value,
+    string_object: Gc<string::Str>,
+    index: usize,
+) -> PyResult<(Value, usize)> {
     let memo = dict::new(rt)?;
     let stack = list::from_slice(rt, &[])?;
     let custom_parser = |index, builtin| {
@@ -720,12 +747,76 @@ fn scanner_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
         stack: Gc::<list::List>::downcast(stack).expect("new list"),
         keys: [const { Cell::new(CachedKey::EMPTY) }; KEY_SLOTS],
     };
-    if index < 0 {
-        return Err(rt.raise(Exc::ValueError, "idx cannot be negative"));
+    scan.scan_once(rt, index)
+}
+
+/// The native scanner of `decoder` when its `decode` needs no call back into Python: its
+/// `raw_decode` is `raw_decode` (found on the class and not shadowed by an instance
+/// attribute), and its `scan_once` is an instance attribute holding a [`ScannerObject`].
+fn plain_scanner(rt: &mut Rt, decoder: Value, raw_decode: Value) -> PyResult<Option<Value>> {
+    let ty = rt.type_of(decoder);
+    if ty.has_flags(TypeFlags::CUSTOM_GETATTRIBUTE) {
+        return Ok(None);
     }
-    let (value, next) = scan.scan_once(rt, index as usize)?;
-    let next = int::from_i64(rt, next as i64)?;
-    tuple::from_slice(rt, &[value, next])
+    let method = intern::intern_static(rt, "raw_decode")?;
+    let scan_once = intern::intern_static(rt, "scan_once")?;
+    let on_class =
+        |name: Value| mro::lookup_cached(rt, ty, Gc::<string::Str>::downcast(name).expect("name"));
+    if on_class(method) != Some(raw_decode) || on_class(scan_once).is_some() {
+        return Ok(None);
+    }
+    if attrs::instance_attribute(rt, decoder, method)?.is_some() {
+        return Ok(None);
+    }
+    Ok(attrs::instance_attribute(rt, decoder, scan_once)?
+        .filter(|scanner| native::get::<ScannerObject>(scanner).is_some()))
+}
+
+/// `JSONDecodeError("Expecting value", text, stop.value)` raised `from None` while handling
+/// the `StopIteration` `stop`, as `JSONDecoder.raw_decode` raises it.
+fn expecting_value(rt: &mut Rt, text: Value, stop: Value) -> PyResult<Value> {
+    let name = intern::intern_static(rt, "value")?;
+    let position = attribute::getattr(rt, stop, name)?;
+    let error = decode_error_instance(rt, "Expecting value", text, position)?;
+    for (name, value) in [("__context__", stop), ("__suppress_context__", Value::TRUE)] {
+        let name = intern::intern_static(rt, name)?;
+        attribute::setattr(rt, error, name, value)?;
+    }
+    Ok(error)
+}
+
+/// `_json.decode(decoder, s, raw_decode)`, the body of x2's `JSONDecoder.decode(s)` (ADR
+/// 0165): the document `s` holds between optional whitespace, decoded by the decoder's native
+/// scanner with the errors `decode` and `raw_decode` raise.
+///
+/// Returns `raw_decode` itself, having done nothing, when `s` is not a `str` or the decoder
+/// is not [`plain_scanner`]'s kind; the caller then runs the Python implementation.
+pub(super) fn decode(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (decoder, text, raw_decode) = (args[0], args[1], args[2]);
+    let Some(string_object) = Gc::<string::Str>::downcast(text) else {
+        return Ok(raw_decode);
+    };
+    let Some(scanner) = plain_scanner(rt, decoder, raw_decode)? else {
+        return Ok(raw_decode);
+    };
+    let points = Input::new(&string_object);
+    let start = points.skip_whitespace(0);
+    let (value, next) = match scan_at(rt, scanner, text, string_object, start) {
+        Ok(found) => found,
+        Err(_) if rt.pending_matches(Exc::StopIteration) => {
+            let stop = rt.take_exception();
+            return Err(match expecting_value(rt, text, stop) {
+                Ok(error) => rt.raise_value(error),
+                Err(raised) => raised,
+            });
+        }
+        Err(raised) => return Err(raised),
+    };
+    let end = points.skip_whitespace(next);
+    if end != points.len() {
+        return Err(decode_error(rt, "Extra data", text, end as isize));
+    }
+    Ok(value)
 }
 
 fn scanner_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {

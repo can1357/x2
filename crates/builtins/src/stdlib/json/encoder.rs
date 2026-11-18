@@ -162,22 +162,21 @@ impl Encode {
 
     /// `encoder_encode_string`, appended directly.
     fn write_string(&mut self, rt: &mut Rt, text: Value) -> PyResult<()> {
-        match (self.fast, Gc::<string::Str>::downcast(text)) {
-            (Some(mode), Some(text)) => quote_into(text, mode, &mut self.out),
-            _ => {
-                self.expose(rt)?;
-                let encoded = rt.call(self.encoder, &[text])?;
-                let Some(encoded) = Gc::<string::Str>::downcast(encoded) else {
-                    return Err(rt.raise(
-                        Exc::TypeError,
-                        format!(
-                            "encoder() must return a string, not {}",
-                            rt.type_name(encoded)
-                        ),
-                    ));
-                };
-                self.out.text(encoded);
-            }
+        if let (Some(mode), Some(text)) = (self.fast, Gc::<string::Str>::downcast(text)) {
+            quote_into(text, mode, &mut self.out);
+        } else {
+            self.expose(rt)?;
+            let encoded = rt.call(self.encoder, &[text])?;
+            let Some(encoded) = Gc::<string::Str>::downcast(encoded) else {
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!(
+                        "encoder() must return a string, not {}",
+                        rt.type_name(encoded)
+                    ),
+                ));
+            };
+            self.out.text(encoded);
         }
         Ok(())
     }
@@ -647,9 +646,8 @@ fn encoder_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
         }
         newline_indents.push(newline);
     }
-    let separator = |rt: &Rt, index: usize| {
-        Gc::<string::Str>::downcast(field(rt, this, index)).expect("str")
-    };
+    let separator =
+        |rt: &Rt, index: usize| Gc::<string::Str>::downcast(field(rt, this, index)).expect("str");
     let markers = Gc::<dict::Dict>::downcast(field(rt, this, MARKERS));
     let mut encode = Encode {
         markers,
