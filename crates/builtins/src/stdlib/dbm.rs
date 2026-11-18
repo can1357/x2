@@ -69,6 +69,13 @@ struct Datum {
 
 impl Datum {
     /// A datum over `data` for the duration of one call.
+    #[cfg_attr(
+        not(x2_ndbm_bdb),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "Berkeley DB's length conversion is not const"
+        )
+    )]
     fn of(data: &[u8]) -> Self {
         Self {
             dptr: data.as_ptr().cast_mut().cast(),
@@ -77,6 +84,13 @@ impl Datum {
     }
 
     /// The bytes a datum returned by `ndbm` points at, valid until the next call.
+    #[cfg_attr(
+        not(x2_ndbm_bdb),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "Berkeley DB's length conversion is not const"
+        )
+    )]
     fn bytes(&self) -> &[u8] {
         if self.dptr.is_null() || self.dsize == 0 {
             &[]
