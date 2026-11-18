@@ -221,7 +221,24 @@ fields! {
     /// First payload byte (zero for the empty str). Indexed `FREF` loads beyond this
     /// first byte require the inline-storage guard; a prefix descriptor keeps only byte 0.
     54 StrData "str.data" 40 U8 true,
+    /// Immutable byte count and first payload byte.
+    55 BytesLen "bytes.len" 24 U64 true,
+    /// First immutable payload byte.
+    56 BytesData "bytes.data" 32 U8 true,
+    /// Live bytearray length and window (both may change on a mutation).
+    57 ByteArrayLen "bytearray.len" 16 U64 false,
+    /// Base of the current live window.
+    58 ByteArrayData "bytearray.data" 40 Ptr false,
 }
+
+const _: () = {
+    use objects::bytes::{ByteArray, Bytes};
+
+    assert!(Field::BytesLen.offset() as usize == Bytes::LEN_OFFSET);
+    assert!(Field::BytesData.offset() as usize == Bytes::DATA_OFFSET);
+    assert!(Field::ByteArrayLen.offset() as usize == ByteArray::LEN_OFFSET);
+    assert!(Field::ByteArrayData.offset() as usize == ByteArray::DATA_OFFSET);
+};
 
 impl Field {
     /// The field named `name` in dumps.

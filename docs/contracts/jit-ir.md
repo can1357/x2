@@ -1124,7 +1124,7 @@ receiver adds its own `type.version`); `_MODULE` forms guard the module's identi
 namespace's keys version; `_POLY` uses the entry whose version is the receiver's; list/tuple
 items, `UNPACK`, cells, range and sequence iteration as in §3.5; dict items through
 `DICT_GET`/`DICT_SET` (subclasses must retain the corresponding dict slot). A subscription
-miss replays the lookup so `__missing__` can run.
+miss replays the lookup so `__missing__` can run. Exact bytes and bytearray subscripts and iterator steps guard the current length before loading a byte. Buffered iteration takes a checked native step when a complete line needs no raw callback.
 The call whitelist (`len`, `abs`, `min`/`max` of two ints or two
 floats, `isinstance` true by the MRO for a class whose metaclass is `type`, `math.sqrt/sin/
 cos/floor`, `range(...)`, `list.append`) behind a callee identity guard. A Python callee aborts

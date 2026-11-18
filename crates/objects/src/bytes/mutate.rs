@@ -68,7 +68,11 @@ pub(super) fn getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
             }
         });
     }
-    let index = index_arg(rt, this, key)?;
+    let index = if key.is_int_or_bool() {
+        key.as_int() as isize
+    } else {
+        index_arg(rt, this, key)?
+    };
     let view = receiver(this);
     let Some(index) = normalized(index, view.len()) else {
         let msg = if matches!(view, View::Array(_)) {
@@ -385,6 +389,18 @@ pub(super) fn append(rt: &mut Rt, this: Value, item: Value) -> PyResult<Value> {
     obj.set_len(needed);
     Ok(Value::NONE)
 }
+pub(super) fn trace_append(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    let &[item] = args else {
+        return None;
+    };
+    (names.is_none() && item.is_int_or_bool()).then(|| append(rt, this, item))
+}
+
 pub(super) fn extend(rt: &mut Rt, this: Value, items: Value) -> PyResult<Value> {
     let obj = array(this);
     if items == this {
@@ -424,6 +440,11 @@ pub(super) fn iadd(rt: &mut Rt, this: Value, items: Value) -> PyResult<Value> {
     Ok(this)
 }
 
+pub(super) fn append_data(rt: &mut Rt, obj: Gc<ByteArray>, data: &[u8]) -> PyResult<()> {
+    let pos = obj.len.get();
+    splice(rt, obj, pos, pos, data)
+}
+
 /// Keep an export (including a Python-provided alias of obj) pinned through the splice.
 fn extend_buffer(
     rt: &mut Rt,
@@ -434,8 +455,7 @@ fn extend_buffer(
     if rt.is_exact(items, BuiltinType::Bytes)
         || (rt.is_exact(items, BuiltinType::ByteArray) && items != obj.value(rt))
     {
-        let pos = obj.len.get();
-        let result = splice(rt, obj, pos, pos, receiver(items).data());
+        let result = append_data(rt, obj, receiver(items).data());
         black_box(items);
         return result;
     }

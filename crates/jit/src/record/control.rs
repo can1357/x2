@@ -438,6 +438,18 @@ fn compare_branch(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 mode: Mode::Numeric { flt },
             }
         }
+        CmpOp::Eq | CmpOp::Ne
+            if objects::bytes::exact_type(access::runtime(rec), vx).is_some()
+                && objects::bytes::exact_type(access::runtime(rec), vy).is_some() =>
+        {
+            let a = access::value_ref(rec, insn.a)?;
+            let b = second(rec, false)?;
+            Scratch {
+                x: access::bytes_equal(rec, a, b)?,
+                y: rec.kval(Value::from_bool(op == CmpOp::Eq))?,
+                mode: Mode::Identity,
+            }
+        }
         CmpOp::Eq | CmpOp::Ne if vx.is_str() && vy.is_str() => {
             // `str_eq` (identity first, as interned constants compare) as a `val` bool,
             // guarded like an identity against the bool that means "the comparison holds".

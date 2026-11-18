@@ -28,6 +28,7 @@
 
 use abi::{Kind, Value};
 
+use crate::bytes;
 use crate::call::call_method_value;
 use crate::container::length_result;
 use crate::descr::NativeFunction;
@@ -308,6 +309,11 @@ pub fn inplace_op(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value>
     {
         list::extend(rt, target, b)?;
         return Ok(a);
+    }
+    if op == BinOp::Add
+        && let Some(result) = bytes::inplace_concat_exact(rt, a, b)
+    {
+        return result;
     }
     let result = inplace_number(rt, op, a, b)?;
     if !result.is_not_implemented() {
@@ -819,7 +825,7 @@ fn concat_exact(rt: &mut Rt, a: Value, b: Value) -> Option<PyResult<Value>> {
     if let (Some(x), Some(y)) = (Gc::<Tuple>::exact(a), Gc::<Tuple>::exact(b)) {
         return Some(tuple::concat(rt, x, y));
     }
-    None
+    bytes::concat_exact(rt, a, b)
 }
 
 /// The number stage of a binary operation; `NotImplemented` when every candidate declined.

@@ -417,6 +417,12 @@ pub const RANGE_ITER: CallId = CallId(94);
 pub const CONSUMER_BUILD: CallId = CallId(95);
 /// A native definition's non-reentrant implementation, or `MISSING` before any effect.
 pub const TRACE_NATIVE: CallId = CallId(96);
+/// Equality of two exact byte sequences, or `MISSING` for other operands.
+pub const BYTES_EQ: CallId = CallId(97);
+/// Exact byte sequence addition (in-place when flagged), or `MISSING` before an effect.
+pub const BYTES_ADD: CallId = CallId(98);
+/// A checked native iterator step, or `MISSING` when the ordinary step is required.
+pub const NEXT_FAST: CallId = CallId(99);
 /// The C library's `pow` (what `float.__pow__` computes for a positive finite base and a
 /// finite exponent; the trace guards both and that the result is finite).
 pub const POW: CallId = CallId(89);
@@ -491,7 +497,7 @@ unsafe extern "C" {
 }
 
 /// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 97]> = LazyLock::new(|| {
+static TABLE: LazyLock<[CallInfo; 100]> = LazyLock::new(|| {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -1183,6 +1189,27 @@ static TABLE: LazyLock<[CallInfo; 97]> = LazyLock::new(|| {
             IrType::VAL,
             ALLOC_RAISE_STORE,
         ),
+        entry(
+            "bytes_eq",
+            bytes_eq as *const () as usize,
+            &[TH, VL, VL],
+            IrType::VAL,
+            Effects::LOAD,
+        ),
+        entry(
+            "bytes_add",
+            bytes_add as *const () as usize,
+            &[TH, VL, VL, ArgKind::I64],
+            IrType::VAL,
+            ALLOC_RAISE_STORE,
+        ),
+        entry(
+            "next_fast",
+            next_fast as *const () as usize,
+            &[TH, VL],
+            IrType::VAL,
+            ALLOC_RAISE_STORE,
+        ),
     ]
 });
 
@@ -1609,6 +1636,36 @@ unsafe extern "C" fn str_next(th: *mut Thread, iterator: Value) -> u64 {
     }
 }
 
+/// [`BYTES_EQ`]; `th` and both operands are live.
+unsafe extern "C" fn bytes_eq(th: *mut Thread, a: Value, b: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    membership_bits(objects::bytes::compare_exact(rt, a, b, RichOp::Eq))
+}
+
+/// [`BYTES_ADD`]; `th` is published and both operands are live.
+unsafe extern "C" fn bytes_add(th: *mut Thread, a: Value, b: Value, inplace: i64) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let result = if inplace == 0 {
+        objects::bytes::concat_exact(rt, a, b)
+    } else {
+        objects::bytes::inplace_concat_exact(rt, a, b)
+    };
+    result.map_or(Value::MISSING.to_bits(), to_abi)
+}
+
+/// [`NEXT_FAST`]; `th` is published and the iterator is live.
+unsafe extern "C" fn next_fast(th: *mut Thread, iterator: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    rt.type_of(iterator)
+        .iternext_fast
+        .get()
+        .and_then(|step| step(rt, iterator))
+        .map_or(Value::MISSING.to_bits(), to_abi)
+}
+
 /// [`NEW_ITER`].
 ///
 /// # Safety
@@ -1653,10 +1710,10 @@ const fn plain_part(part: Value) -> bool {
     part.is_int() || part.is_none()
 }
 
-/// True for a container whose slicing runs no Python: an exact list, tuple, str or bytes.
+/// True for a container whose slicing runs no Python on ordinary slice bounds.
 fn sliceable(rt: &Rt, sequence: Value) -> bool {
     matches!(sequence.kind(), Kind::List | Kind::Tuple | Kind::Str)
-        || rt.is_exact(sequence, BuiltinType::Bytes)
+        || objects::bytes::exact_type(rt, sequence).is_some()
 }
 
 /// [`SLICE_GET`].
@@ -3305,6 +3362,9 @@ mod tests {
             (RANGE_ITER, "range_iter"),
             (CONSUMER_BUILD, "consumer_build"),
             (TRACE_NATIVE, "trace_native"),
+            (BYTES_EQ, "bytes_eq"),
+            (BYTES_ADD, "bytes_add"),
+            (NEXT_FAST, "next_fast"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");
         for (id, name) in names {

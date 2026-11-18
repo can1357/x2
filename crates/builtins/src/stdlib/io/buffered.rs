@@ -1,6 +1,7 @@
 //! Buffered binary streams: one shared read/write window, with raw calls outside borrows.
 
 use core::cell::{Cell, RefCell};
+use core::hint::black_box;
 use core::mem;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -971,6 +972,38 @@ fn readline(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     })
 }
 
+// A complete line already in the window needs neither a raw callback nor a refill.
+fn next_in_window(rt: &mut Rt, this: Value) -> Option<PyResult<Value>> {
+    let stream = state(&this);
+    if !stream.initialized.get() {
+        return None;
+    }
+    let _lock = stream.lock.try_lock(rt)?;
+    let start = stream.pos.get();
+    let end = stream.read_end.get()?;
+    if start >= end {
+        return None;
+    }
+    let raw = stream.raw.get();
+    // SAFETY: installed I/O methods receive the running VmThread's runtime.
+    if !unsafe { VmThread::from_rt(rt) }.is_registered_exact(raw, &super::BYTES_IO) {
+        return None;
+    }
+    // `locked` permits buffered bytes to be returned even after the raw stream closed.
+    if let Err(raised) = super::memory::bytes_closed(rt, raw) {
+        return Some(Err(raised));
+    }
+    let window = stream.buffer.borrow();
+    let available = window.get(start..end)?;
+    let length = memchr::memchr(b'\n', available)? + 1;
+    let line = bytes::from_bytes(rt, &available[..length]);
+    if line.is_ok() {
+        stream.pos.set(start + length);
+    }
+    black_box(this);
+    Some(line)
+}
+
 /// CPython's `buffered_iternext`: exact readers scan natively, subclasses honour `readline`.
 fn next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     // SAFETY: installed methods receive the runtime embedded in a live VmThread.
@@ -1843,6 +1876,9 @@ pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
             },
             &[base],
         )?;
+        if core::ptr::eq(key, &BUFFERED_READER) || core::ptr::eq(key, &BUFFERED_RANDOM) {
+            class.iternext_fast.set(Some(next_in_window));
+        }
         vm.register_type(key, class);
     }
     Ok(())

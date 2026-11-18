@@ -214,6 +214,10 @@ pub type BufferOps = dyn Any + Sync;
 /// `Err` an exception raised by the iterator.
 pub type IterNextFn = fn(&mut Rt, Value) -> PyResult<Option<Value>>;
 
+/// A non-reentrant step of an exact native iterator. `None` leaves it unadvanced, and
+/// the caller runs the ordinary next protocol (including exhaustion).
+pub type IterNextFastFn = fn(&mut Rt, Value) -> Option<PyResult<Value>>;
+
 /// The native `__next__` of an iterator whose items are fresh tuples, writing the row into
 /// `out` instead ([`Type::iternext_into`]).
 ///
@@ -312,6 +316,8 @@ pub struct Type {
     /// The special-method slot table, indexed by [`Slot`]: what an MRO lookup of the dunder
     /// finds, or `Value::MISSING`. Refreshed whenever the version changes.
     pub slots: [ValueCell; Slot::COUNT],
+    /// A checked native next step; unlike `iternext` it says nothing about `__iter__`.
+    pub iternext_fast: Cell<Option<IterNextFastFn>>,
 }
 
 // SAFETY: `#[repr(C)]` with the header first; all-zero is valid (zero cells, `None`
@@ -804,6 +810,7 @@ fn init_type(ty: Gc<Type>) {
     ty.shared_key_bloom.set(0);
     ty.iternext.set(None);
     ty.iternext_into.set(None);
+    ty.iternext_fast.set(None);
     ty.c_sizes.set(None);
     ty.c_flags.set(None);
     ty.c_base.set(None);

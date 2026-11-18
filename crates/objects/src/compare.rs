@@ -24,6 +24,7 @@ use core::cmp::Ordering;
 
 use abi::{CmpOp, Kind, Value};
 
+use crate::bytes;
 use crate::call::call_method_value;
 use crate::dict::{self, Dict};
 use crate::error::{Exc, PyResult};
@@ -233,6 +234,9 @@ pub fn rich_compare(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<Val
         rt.check_native_stack(" in comparison")?;
         let equal = dict::eq(rt, x, y)?;
         return Ok(Value::from_bool(equal == (op == RichOp::Eq)));
+    }
+    if let Some(holds) = bytes::compare_exact(rt, a, b, op) {
+        return Ok(Value::from_bool(holds));
     }
     generic_compare(rt, a, b, op)
 }

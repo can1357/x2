@@ -20,6 +20,7 @@ use core::ptr::NonNull;
 use abi::{ObjKind, Value};
 
 use crate::attribute::getattr_opt;
+use crate::bytes;
 use crate::call::{call, call_method_value};
 use crate::compare::eq;
 use crate::dict::{self, Dict, DictIter};
@@ -210,6 +211,9 @@ pub fn iter(rt: &mut Rt, obj: Value) -> PyResult<Value> {
     if let Some(map) = Gc::<Dict>::exact(obj) {
         return dict::iter(rt, map);
     }
+    if bytes::exact_type(rt, obj).is_some() {
+        return bytes::iter(rt, obj);
+    }
     // Builtin iterators and generators (none can be subclassed) are their own iterators:
     // `__iter__` returns self, as CPython's `tp_iter` does without a call.
     if Gc::<SeqIter>::downcast(obj).is_some()
@@ -289,8 +293,14 @@ pub fn next_builtin(rt: &mut Rt, iterator: Value) -> Option<PyResult<Option<Valu
     {
         return Some(hook(rt, iterator));
     }
-    if let Some(native) = rt.type_of(iterator).iternext.get() {
+    let ty = rt.type_of(iterator);
+    if let Some(native) = ty.iternext.get() {
         return Some(native(rt, iterator));
+    }
+    if let Some(fast) = ty.iternext_fast.get()
+        && let Some(item) = fast(rt, iterator)
+    {
+        return Some(item.map(Some));
     }
     None
 }
@@ -405,6 +415,9 @@ pub fn getitem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
     }
     if let Some(text) = Gc::<Str>::exact(obj) {
         return string::getitem(rt, text, key);
+    }
+    if bytes::exact_type(rt, obj).is_some() {
+        return bytes::getitem(rt, obj, key);
     }
     if let Some(map) = dict::base_slot(rt, obj, Slot::GetItem) {
         return dict::getitem(rt, map, key);

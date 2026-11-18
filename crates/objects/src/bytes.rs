@@ -72,12 +72,38 @@ enum View {
     Bytes(Gc<Bytes>),
     Array(Gc<ByteArray>),
 }
+impl Bytes {
+    /// Offset of the byte count for guarded native loads.
+    pub const LEN_OFFSET: usize = core::mem::offset_of!(Self, len);
+    /// Offset of the first inline byte for guarded native loads.
+    pub const DATA_OFFSET: usize = size_of::<Self>();
+}
+
+impl ByteArray {
+    /// Offset of the byte count for guarded native loads.
+    pub const LEN_OFFSET: usize = core::mem::offset_of!(Self, len);
+    /// Offset of the live window pointer for guarded native loads.
+    pub const DATA_OFFSET: usize = core::mem::offset_of!(Self, data);
+}
+
 impl View {
     fn of(value: Value) -> Option<Self> {
         Gc::<Bytes>::downcast(value)
             .map(Self::Bytes)
             .or_else(|| Gc::<ByteArray>::downcast(value).map(Self::Array))
     }
+    fn builtin(self) -> BuiltinType {
+        match self {
+            Self::Bytes(_) => BuiltinType::Bytes,
+            Self::Array(_) => BuiltinType::ByteArray,
+        }
+    }
+
+    fn exact(rt: &Rt, value: Value) -> Option<Self> {
+        let view = Self::of(value)?;
+        rt.is_exact(value, view.builtin()).then_some(view)
+    }
+
     fn len(self) -> usize {
         match self {
             Self::Bytes(v) => v.len.get(),
@@ -129,6 +155,28 @@ fn buffer(rt: &mut Rt, value: Value) -> PyResult<ArgumentBuffer> {
 /// Returns the native bytes length, ignoring Python overrides on subclasses.
 pub fn len(seq: Value) -> Option<usize> {
     View::of(seq).map(View::len)
+}
+
+/// Identifies the two byte types whose sequence slots can be called directly.
+#[inline]
+pub fn exact_type(rt: &Rt, seq: Value) -> Option<BuiltinType> {
+    View::exact(rt, seq).map(View::builtin)
+}
+
+/// Indexes or slices a native byte sequence; the caller has selected its builtin slot.
+pub fn getitem(rt: &mut Rt, seq: Value, key: Value) -> PyResult<Value> {
+    mutate::getitem(rt, seq, key)
+}
+
+/// Compares exact byte sequences without slot dispatch, declining all other operands.
+pub fn compare_exact(rt: &Rt, a: Value, b: Value, op: RichOp) -> Option<bool> {
+    let a = View::exact(rt, a)?;
+    let b = View::exact(rt, b)?;
+    Some(match op {
+        RichOp::Eq => a.data() == b.data(),
+        RichOp::Ne => a.data() != b.data(),
+        _ => op.holds(a.data().cmp(b.data())),
+    })
 }
 
 /// Address of the first payload byte of `value` (followed by a NUL byte).
@@ -447,11 +495,12 @@ fn result_like(rt: &mut Rt, this: Value, data: &[u8]) -> PyResult<Value> {
 }
 
 /// Returns an integer byte, or `None` when an iterator has reached the current end.
-pub fn item_at(_rt: &mut Rt, seq: Value, index: usize) -> PyResult<Option<Value>> {
-    Ok(receiver(seq)
+#[inline]
+pub fn item_at(seq: Value, index: usize) -> Option<Value> {
+    receiver(seq)
         .data()
         .get(index)
-        .map(|&b| Value::int(i64::from(b)).expect("byte fits")))
+        .map(|&b| Value::int(i64::from(b)).expect("byte fits"))
 }
 
 /// Registers both byte families, methods, and canonical immutable objects.
@@ -484,7 +533,8 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
 fn length(rt: &mut Rt, this: Value) -> PyResult<Value> {
     int::from_i64(rt, receiver(this).len() as i64)
 }
-fn iter(rt: &mut Rt, this: Value) -> PyResult<Value> {
+/// Creates the builtin iterator for the receiver's byte storage.
+pub(crate) fn iter(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let ty = if Gc::<ByteArray>::downcast(this).is_some() {
         BuiltinType::ByteArrayIterator
     } else {
@@ -689,9 +739,6 @@ fn iterable_bytes(rt: &mut Rt, value: Value, collect: Collect) -> PyResult<Vec<u
     Ok(data)
 }
 
-fn getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
-    mutate::getitem(rt, this, key)
-}
 fn contains(rt: &mut Rt, this: Value, item: Value) -> PyResult<Value> {
     if let Ok(index) = number::index(rt, item) {
         let b = int::to_i64(index)
@@ -726,15 +773,45 @@ fn concat(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
             format_args!("can't concat {} to {family}", rt.type_name(other)),
         ));
     };
-    let lhs = receiver(this);
+    let result = concat_data(rt, this, receiver(this), rhs.data());
+    black_box(other);
+    result
+}
+
+fn concat_data(rt: &mut Rt, this: Value, lhs: View, rhs: &[u8]) -> PyResult<Value> {
     let n = lhs
         .len()
         .checked_add(rhs.len())
         .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
-    build(rt, this, n, |out| {
-        out[..lhs.len()].copy_from_slice(lhs.data());
-        out[lhs.len()..].copy_from_slice(rhs.data());
-    })
+    let result = build(rt, this, n, |out| {
+        let (head, tail) = out.split_at_mut(lhs.len());
+        head.copy_from_slice(lhs.data());
+        tail.copy_from_slice(rhs);
+    });
+    black_box(this);
+    result
+}
+
+/// Concatenates exact byte sequences without dispatch, or returns `None` for other operands.
+pub fn concat_exact(rt: &mut Rt, a: Value, b: Value) -> Option<PyResult<Value>> {
+    let lhs = View::exact(rt, a)?;
+    let rhs = View::exact(rt, b)?;
+    let result = concat_data(rt, a, lhs, rhs.data());
+    black_box(b);
+    Some(result)
+}
+
+/// Handles `+=` of exact byte sequences that do not alias a mutable destination.
+pub fn inplace_concat_exact(rt: &mut Rt, a: Value, b: Value) -> Option<PyResult<Value>> {
+    let lhs = View::exact(rt, a)?;
+    let rhs = View::exact(rt, b)?;
+    let result = match lhs {
+        View::Bytes(_) => concat_data(rt, a, lhs, rhs.data()),
+        View::Array(array) if a != b => mutate::append_data(rt, array, rhs.data()).map(|()| a),
+        View::Array(_) => return None,
+    };
+    black_box(b);
+    Some(result)
 }
 fn repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     let count = number::index_isize(rt, count, Some(Exc::OverflowError))?.max(0) as usize;
@@ -1231,7 +1308,7 @@ static ARRAY_METHODS: &[MethodDef] = common_methods![
     MethodDef::method("__iadd__", NativeFn::OneArg(mutate::iadd)).as_sequence_slot(),
     MethodDef::method("__imul__", NativeFn::OneArg(mutate::imul)).as_sequence_slot(),
     MethodDef::method("__alloc__", NativeFn::NoArgs(mutate::alloc)),
-    MethodDef::method("append", NativeFn::OneArg(mutate::append)),
+    MethodDef::method("append", NativeFn::OneArg(mutate::append)).with_trace(mutate::trace_append),
     MethodDef::method("extend", NativeFn::OneArg(mutate::extend)),
     MethodDef::method(
         "insert",

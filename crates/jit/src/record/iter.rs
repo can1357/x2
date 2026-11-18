@@ -28,8 +28,8 @@ use objects::{BuiltinType, Gc, Rt, Type, TypeFlags};
 use vm::generator::{AnyGen, GenKind, GenState};
 
 use super::access::{
-    aref, as_wide, gen_frame_guards, guard_type_is, heap_ref, k32, ki64, kptr, kval, runtime,
-    value_ref,
+    aref, as_wide, byte_at, bytes_len, gen_frame_guards, guard_type_is, heap_ref, k32, ki64,
+    kptr, kval, runtime, value_ref,
 };
 use super::{Abort, FreshKind, Insn, Pending, RecResult, Recorder, generic};
 use crate::helpers::{self, ir_ok};
@@ -53,6 +53,8 @@ pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         BuiltinType::RangeIterator,
         BuiltinType::StrIterator,
         BuiltinType::StrAsciiIterator,
+        BuiltinType::BytesIterator,
+        BuiltinType::ByteArrayIterator,
         BuiltinType::DictKeyIterator,
         BuiltinType::DictValueIterator,
         BuiltinType::DictItemIterator,
@@ -92,7 +94,7 @@ pub(super) fn get_iter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     ]
     .into_iter()
     .any(|ty| rt.is_exact(value, ty));
-    let object = if typed_by_class {
+    let object = if typed_by_class || objects::bytes::exact_type(rt, value).is_some() {
         let Some(object) = heap_ref(rec, source)? else {
             return generic::callg(rec, insn);
         };
@@ -176,6 +178,25 @@ pub(super) fn new_iter(rec: &mut Recorder, object: IrRef) -> RecResult<IrRef> {
 pub(super) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let iterator = rec.value(insn.b);
     let rt = runtime(rec);
+    if matches!(insn.form, Op::ITER_NEXT | Op::ITER_NEXT_NATIVE) {
+        let ty = rt.type_of(iterator);
+        let source = match ty.builtin.get() {
+            Some(BuiltinType::BytesIterator) => Some(BuiltinType::Bytes),
+            Some(BuiltinType::ByteArrayIterator) => Some(BuiltinType::ByteArray),
+            _ => None,
+        };
+        if let Some(source) = source {
+            return bytes_next(rec, insn, ty, source);
+        }
+        if ty.iternext_fast.get().is_some() {
+            let it = value_ref(rec, insn.b)?;
+            let item = helpers::call(rec, helpers::NEXT_FAST, &[it])?;
+            let missing = kval(rec, Value::MISSING)?;
+            rec.guard(IrOp::NE, item, missing)?;
+            rec.set(insn.a, item);
+            return Ok(());
+        }
+    }
     match insn.form {
         Op::ITER_NEXT_RANGE | Op::ITER_NEXT_LIST | Op::ITER_NEXT_TUPLE => {
             if let Some(end) = exhausted_of(rt, iterator) {
@@ -227,6 +248,30 @@ pub(super) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         _ => generic::callg(rec, insn),
     }
+}
+
+fn bytes_next(
+    rec: &mut Recorder,
+    insn: &Insn,
+    ty: Gc<Type>,
+    source_type: BuiltinType,
+) -> RecResult<()> {
+    let Some(it) = heap_ref(rec, insn.b)? else {
+        return generic::callg(rec, insn);
+    };
+    guard_type_is(rec, it, ty)?;
+    // An exact byte iterator stores its native byte source (any subtype) until exhaustion.
+    let sequence =
+        rec.emit(IrOp::FLOAD, IrType::OBJ.guarded(), it.0, Field::SeqItSequence as u16)?;
+    let index = rec.emit(IrOp::FLOAD, IrType::I64, it.0, Field::SeqItIndex as u16)?;
+    let len = bytes_len(rec, sequence, source_type)?;
+    rec.guard(IrOp::ABC, len, index)?;
+    let item = byte_at(rec, sequence, source_type, index)?;
+    let one = ki64(rec, 1)?;
+    let next = rec.emit(IrOp::ADD, IrType::I64, index.0, one.0)?;
+    store(rec, it, Field::SeqItIndex, next)?;
+    rec.set(insn.a, item);
+    Ok(())
 }
 
 /// The generator `value` when the instruction being recorded may inline its body: an exact

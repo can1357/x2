@@ -242,7 +242,8 @@ fn native_next_of(rt: &Rt, iterator: Value) -> Option<Option<objects::IterNextIn
         ObjKind::SeqIter | ObjKind::RangeIter | ObjKind::SetIter => Some(None),
         _ => {
             let ty = rt.type_of(iterator);
-            ty.iternext.get().map(|_| ty.iternext_into.get())
+            (ty.iternext.get().is_some() || ty.iternext_fast.get().is_some())
+                .then(|| ty.iternext_into.get())
         }
     }
 }
@@ -348,9 +349,8 @@ unsafe fn unpack_target(st: &St, item: usize, jump: isize, site: usize) -> Optio
     dead.then_some((first, count))
 }
 
-/// `ITER_NEXT_NATIVE`'s advancement: `container::next` (whose `next_builtin` the guard
-/// proved hits, so the `__next__` slot is never called); the item, `MISSING` when exhausted,
-/// or `ERR`.
+/// `ITER_NEXT_NATIVE`'s advancement: `container::next` tries the exact type's native body or
+/// probe before using the slot. The item, `MISSING` when exhausted, or `ERR`.
 ///
 /// # Safety
 /// As [`iter_next`].

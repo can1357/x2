@@ -360,6 +360,21 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 }
                 return Ok(());
             }
+            let rt = access::runtime(rec);
+            if matches!(insn.op, Op::CMP_EQ | Op::CMP_NE)
+                && objects::bytes::exact_type(rt, vx).is_some()
+                && objects::bytes::exact_type(rt, vy).is_some()
+            {
+                let a = access::value_ref(rec, insn.b)?;
+                let b = access::value_ref(rec, insn.c)?;
+                rec.scratch = Scratch {
+                    x: access::bytes_equal(rec, a, b)?,
+                    y: rec.kval(Value::from_bool(insn.op == Op::CMP_EQ))?,
+                    mode: Mode::Identity,
+                };
+                rec.pending = Pending::Arith;
+                return Ok(());
+            }
             if (rec.holds_wide(insn.b) || rec.holds_wide(insn.c))
                 && (vx.is_int() || rec.holds_wide(insn.b))
                 && (vy.is_int() || rec.holds_wide(insn.c))
@@ -439,6 +454,20 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 // concatenation.
                 let x = operand(rec, cx, sx)?;
                 let joined = access::str_concat_at(rec, insn, x, (cx, sx), (cy, sy))?;
+                rec.set(insn.a, joined);
+                return Ok(());
+            }
+            let rt = access::runtime(rec);
+            if binary == BinOp::Add
+                && objects::bytes::exact_type(rt, vx).is_some()
+                && objects::bytes::exact_type(rt, vy).is_some()
+            {
+                let x = operand(rec, cx, sx)?;
+                let y = operand(rec, cy, sy)?;
+                let inplace = access::ki64(rec, i64::from(form(op) == OperatorForm::InPlace))?;
+                let joined = helpers::call(rec, helpers::BYTES_ADD, &[x, y, inplace])?;
+                let missing = access::kval(rec, Value::MISSING)?;
+                rec.guard(IrOp::NE, joined, missing)?;
                 rec.set(insn.a, joined);
                 return Ok(());
             }

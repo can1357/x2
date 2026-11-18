@@ -1148,6 +1148,12 @@ fn seq_items(rec: &mut Recorder, seq: Seq, object: IrRef) -> RecResult<IrRef> {
 /// (`CONV int→i64`, the negative-index fix-up, `ABC`).
 fn item_ref(rec: &mut Recorder, seq: Seq, object: IrRef, key: Key) -> RecResult<(IrRef, IrRef)> {
     let len = seq_len(rec, seq, object)?;
+    let index = checked_index(rec, len, key)?;
+    let items = seq_items(rec, seq, object)?;
+    Ok((aref(rec, items, index)?, index))
+}
+
+fn checked_index(rec: &mut Recorder, len: IrRef, key: Key) -> RecResult<IrRef> {
     let index = match key {
         Key::Slot { key, negative } => {
             let mode = conv_mode(IrType::INT, IrType::I64);
@@ -1168,8 +1174,39 @@ fn item_ref(rec: &mut Recorder, seq: Seq, object: IrRef, key: Key) -> RecResult<
         Key::Const(key) => ki64(rec, key)?,
     };
     rec.guard(IrOp::ABC, len, index)?;
-    let items = seq_items(rec, seq, object)?;
-    Ok((aref(rec, items, index)?, index))
+    Ok(index)
+}
+
+/// The length of a guarded bytes or bytearray source.
+pub(super) fn bytes_len(rec: &mut Recorder, source: IrRef, ty: BuiltinType) -> RecResult<IrRef> {
+    let field = if ty == BuiltinType::Bytes { Field::BytesLen } else { Field::ByteArrayLen };
+    rec.emit(IrOp::FLOAD, IrType::I64, source.0, field as u16)
+}
+
+/// Loads one byte of `source` after the caller has guarded its type and index bounds.
+pub(super) fn byte_at(
+    rec: &mut Recorder,
+    source: IrRef,
+    ty: BuiltinType,
+    index: IrRef,
+) -> RecResult<IrRef> {
+    let (data, flags) = if ty == BuiltinType::Bytes {
+        (rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::BytesData as u16)?, XLOAD_READONLY)
+    } else {
+        (rec.emit(IrOp::FLOAD, IrType::PTR, source.0, Field::ByteArrayData as u16)?, 0)
+    };
+    let at = rec.emit(IrOp::ADD, IrType::PTR, data.0, index.0)?;
+    let b = rec.emit(IrOp::XLOAD, IrType::U8, at.0, flags)?;
+    let raw = rec.emit(IrOp::CONV, IrType::I64, b.0, conv_mode(IrType::U8, IrType::I64))?;
+    narrow(rec, raw)
+}
+
+/// A boxed equality result for exact byte sequences; other operands replay the comparison.
+pub(super) fn bytes_equal(rec: &mut Recorder, a: IrRef, b: IrRef) -> RecResult<IrRef> {
+    let result = helpers::call(rec, helpers::BYTES_EQ, &[a, b])?;
+    let missing = kval(rec, Value::MISSING)?;
+    rec.guard(IrOp::NE, result, missing)?;
+    Ok(result)
 }
 
 /// The exact Python function a type slot of `object`'s type holds when it takes `arity`
@@ -1230,6 +1267,18 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let key = int_key(rec, insn, key, constant)?;
         let (at, _) = item_ref(rec, seq, receiver, key)?;
         let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+        rec.set(insn.a, value);
+        return Ok(());
+    }
+    if key.is_int()
+        && let Some(ty) = objects::bytes::exact_type(runtime(rec), object)
+        && let Some(receiver) = heap_ref(rec, insn.b)?
+    {
+        guard_type_is(rec, receiver, runtime(rec).ty(ty))?;
+        let key = int_key(rec, insn, key, constant)?;
+        let len = bytes_len(rec, receiver, ty)?;
+        let index = checked_index(rec, len, key)?;
+        let value = byte_at(rec, receiver, ty, index)?;
         rec.set(insn.a, value);
         return Ok(());
     }

@@ -231,7 +231,7 @@ pub fn iter_next(rt: &mut Rt, iterator: Gc<SeqIter>) -> PyResult<Option<Value>> 
             index,
         )?,
         Some(BuiltinType::BytesIterator | BuiltinType::ByteArrayIterator) => {
-            bytes::item_at(rt, seq, index)?
+            bytes::item_at(seq, index)
         }
         _ => {
             if index > isize::MAX as usize {
