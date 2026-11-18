@@ -145,7 +145,9 @@ pub(super) static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("partition", NativeFn::OneArg(split::partition)),
     MethodDef::method("rpartition", NativeFn::OneArg(split::rpartition)),
-    MethodDef::method("join", NativeFn::OneArg(split::join)),
+    MethodDef::method("join", NativeFn::OneArg(split::join))
+        .with_trace(split::trace_join)
+        .with_probe(split::probe_join),
     MethodDef::method(
         "center",
         NativeFn::Positional {

@@ -348,6 +348,79 @@ def above(n):
     for i in range(n):
         s += i
     return s
+
+def lcg(seed):
+    while True:
+        seed = (seed * 3877 + 29573) % 139968
+        yield seed
+
+def stepped(n):
+    step = lcg(42).__next__
+    t = 0
+    for _ in range(n):
+        t += step() % 7
+    return t
+
+def branchy(limit):
+    i = 0
+    while True:
+        i += 1
+        if i % 3 == 0:
+            yield -i
+        elif i % 7 == 0:
+            yield i * 2
+        elif i > limit:
+            return i
+        else:
+            yield i
+
+def stepped_until(n):
+    step = branchy(n).__next__
+    t = 0
+    try:
+        while True:
+            t += step()
+    except StopIteration as stop:
+        t += stop.value * 1000
+    return t
+
+def stepped_many(n):
+    steps = (squares(n).__next__, evens(2 * n).__next__, iter(range(n)).__next__)
+    t = 0
+    for _ in range(n):
+        for step in steps:
+            t += step()
+    return t
+
+import bisect
+
+def searched(n, probs):
+    find = bisect.bisect
+    left = bisect.bisect_left
+    seed = 42
+    t = 0
+    for _ in range(n):
+        seed = (seed * 3877 + 29573) % 139968
+        x = seed / 139968.0
+        t += find(probs, x) * 5 + left(probs, x)
+    return t
+
+def searched_table(kind):
+    table = [0.25, 0.5, 0.5, 1.0]
+    if kind == 1:
+        return tuple(table)
+    if kind == 2:
+        table[3] = 1
+    return table
+
+def joined(n):
+    jn = \"-\".join
+    parts = [\"a\"] * 12
+    t = 0
+    for j in range(n):
+        parts[j % 12] = \"bc\"[j & 1]
+        t += len(jn(parts))
+    return t
 ";
 
 /// The plain dump of `count`'s trace (before the loop optimisation): header at word 4
@@ -1278,6 +1351,133 @@ fn a_polymorphic_call_links_to_each_callee_entry_trace() {
             "a call link into each run: {linked:?} {:?}",
             fixture.recorder().aborts()
         );
+    }
+}
+
+/// A call of a generator's bound `__next__` (`step = g.__next__; step()`) records the
+/// generator's body into the consumer's trace as `next(g)` does: the receiver is read from
+/// the method-wrapper behind its guards, and no `CALLG` steps the call.
+#[test]
+fn a_bound_generator_next_is_recorded_into_its_consumer() {
+    let mut fixture = Fixture::new(Driver::Threaded);
+    assert_eq!(fixture.call("stepped", &[int(100)]), int(304));
+    let traces = fixture.recorder().take_finished();
+    let inlined = traces.iter().find(|trace| {
+        let ir = &trace.ir;
+        (0..ir.snaps().len()).any(|n| {
+            ir.snap_entries(n as u32)
+                .iter()
+                .copied()
+                .any(jit::ir::SnapEntry::is_gen)
+        })
+    });
+    let inlined = inlined.unwrap_or_else(|| {
+        panic!(
+            "a trace through the generator: {:?}",
+            fixture.recorder().aborts()
+        )
+    });
+    check_ir(&inlined.ir);
+    assert!(
+        !inlined
+            .ir
+            .inst_refs()
+            .any(|r| inlined.ir.op(r) == IrOp::CALLG)
+    );
+    assert_eq!(fixture.call("stepped", &[int(7)]), int(18));
+}
+
+/// Compiled loops over bound `__next__` calls give CPython's results (3.15): a plain stream,
+/// a branchy body whose exits grow side traces seeded inside it and whose return raises
+/// `StopIteration` at the call, and one site stepping two generators and a range iterator.
+#[test]
+fn compiled_bound_generator_next_calls_match_the_interpreter() {
+    const EXPECTED: [(i64, i64, i64, i64); 3] = [
+        (100, 304, 103_209, 343_200),
+        (7, 18, 8017, 154),
+        (300, 901, 321_568, 9_089_600),
+    ];
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::compiled(driver);
+        for _ in 0..8 {
+            for (n, stream, until, many) in EXPECTED {
+                assert_eq!(
+                    fixture.call("stepped", &[int(n)]),
+                    int(stream),
+                    "stepped({n}) {driver:?}"
+                );
+                assert_eq!(
+                    fixture.call("stepped_until", &[int(n)]),
+                    int(until),
+                    "stepped_until({n}) {driver:?}"
+                );
+                assert_eq!(
+                    fixture.call("stepped_many", &[int(n)]),
+                    int(many),
+                    "stepped_many({n}) {driver:?}"
+                );
+            }
+        }
+    }
+}
+
+/// `bisect.bisect` / `bisect_left` of a float in a list of floats is the load-only
+/// `bisect_float` helper behind its index guard (no generic native call); a tuple takes the
+/// same helper, and a table holding an int leaves the traces for the generic search. Results
+/// are CPython's (3.15).
+#[test]
+fn float_bisect_is_a_typed_leaf_call() {
+    let mut fixture = Fixture::new(Driver::Threaded);
+    let table = fixture.call("searched_table", &[int(0)]);
+    assert_eq!(fixture.call("searched", &[int(100), table]), int(1188));
+    let traces = fixture.recorder().take_finished();
+    let calls = |ir: &jit::ir::IrBuf, id: CallId| {
+        ir.inst_refs()
+            .filter(|&r| ir.op(r).is_call() && ir.ins(r).op2 == id.0)
+            .count()
+    };
+    let leaf = traces
+        .iter()
+        .find(|trace| calls(&trace.ir, jit::helpers::BISECT_FLOAT) != 0)
+        .unwrap_or_else(|| panic!("a bisect leaf: {:?}", fixture.recorder().aborts()));
+    check_ir(&leaf.ir);
+    assert_eq!(calls(&leaf.ir, jit::helpers::TRACE_NATIVE), 0);
+    assert!(!leaf.ir.inst_refs().any(|r| leaf.ir.op(r) == IrOp::CALLG));
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut compiled = Fixture::compiled(driver);
+        for _ in 0..4 {
+            for (kind, expected) in [(0, 3498), (1, 3498), (2, 3498), (0, 3498)] {
+                let table = compiled.call("searched_table", &[int(kind)]);
+                assert_eq!(
+                    compiled.call("searched", &[int(300), table]),
+                    int(expected),
+                    "searched(300, kind {kind}) {driver:?}"
+                );
+            }
+        }
+    }
+}
+
+/// `jn(parts)` with `jn = sep.join` and a list longer than the inline join takes runs the
+/// join's trace body (`trace_native`), not a `CALLG` step; compiled results are CPython's.
+#[test]
+fn a_bound_join_of_a_long_list_stays_in_the_trace() {
+    let mut fixture = Fixture::new(Driver::Threaded);
+    assert_eq!(fixture.call("joined", &[int(100)]), int(2300));
+    let traces = fixture.recorder().take_finished();
+    let native = |ir: &jit::ir::IrBuf| {
+        ir.inst_refs()
+            .any(|r| ir.op(r).is_call() && ir.ins(r).op2 == jit::helpers::TRACE_NATIVE.0)
+    };
+    let joined = traces
+        .iter()
+        .find(|trace| native(&trace.ir))
+        .unwrap_or_else(|| panic!("a join in a trace: {:?}", fixture.recorder().aborts()));
+    check_ir(&joined.ir);
+    assert!(!joined.ir.inst_refs().any(|r| joined.ir.op(r) == IrOp::CALLG));
+    let mut compiled = Fixture::compiled(Driver::Threaded);
+    for _ in 0..8 {
+        assert_eq!(compiled.call("joined", &[int(300)]), int(6900));
     }
 }
 

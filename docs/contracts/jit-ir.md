@@ -1221,6 +1221,14 @@ iterator steps guard the current length before loading a byte; bytearray reads a
 the current window pointer. Buffered iteration uses a checked native step only when it
 can return a complete line without a raw callback. A native method may supply a non-reentrant
 trace body, which either completes the call or declines before any observable effect.
+A definition may also carry a probe (`objects::ProbeFn`, `MethodDef::with_probe`): whether
+its trace body would take the receiver, arguments and keyword names as they are now, read
+only. The recorder asks it once (`calls::trace_declines`) and keeps a call the body would
+decline on `CALLG`; a body that declines later exits the trace, and the side trace recorded
+there asks again. `str.join` has a body for an exact str, list or tuple (read in place; a
+non-str item raises its `TypeError`) and `print` for one exact ASCII str written to
+`sys.stdout` or to a `file=` argument, each with its probe (`print`'s includes the room left
+in the text layer's pending buffer, so the write that must flush is recorded as `CALLG`).
 `TRACE_NATIVE` handles up to three arguments, including keyword values and an unbound
 method's receiver. A refusal replays the call with the interpreter's original arguments.
 Native-backed subclasses use type-version guards and look up the current instance

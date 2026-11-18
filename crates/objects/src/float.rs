@@ -48,6 +48,65 @@ pub fn value(rt: &Rt, number: Value) -> Option<f64> {
         .then(|| value_of(rt, number))
 }
 
+/// Where `bisect_left` (or, with `right`, `bisect_right`) inserts the float `item` into the
+/// sorted `items`, when every item the search probes is an exact float.
+///
+/// `None` when a probe meets anything else: the caller's generic search decides (and runs
+/// whatever comparison Python defines). The probes are the textbook ones (`(lo + hi) // 2`),
+/// so unsorted input lands where CPython's search puts it.
+#[inline]
+pub fn bisect(items: &[Value], item: f64, right: bool) -> Option<usize> {
+    if right {
+        bisect_side::<true>(items, item)
+    } else {
+        bisect_side::<false>(items, item)
+    }
+}
+
+/// [`bisect`] for one side, without a branch on the comparisons' outcomes.
+///
+/// An interval of `s` items has `s + 1` insertion points, and a probe keeps at least half of
+/// them (rounded down) and at most half (rounded up). So over `n` items the first
+/// `floor(log2(n + 1))` probes always find `lo < hi`, and at most one more follows, on some
+/// paths only (none when `n + 1` is a power of two). The sure probes run unconditionally and
+/// the last one selects nothing once the bounds have met: the trip count does not depend on
+/// the item (a table of four takes two or three probes, which an exit on `lo < hi`
+/// mispredicts), and the selections are conditional moves on every target.
+#[inline(always)]
+fn bisect_side<const RIGHT: bool>(items: &[Value], item: f64) -> Option<usize> {
+    // Equal and unordered items keep CPython's tests: the strict `<` of `bisect_left`, and
+    // the negated `<` (not `>=`) of `bisect_right`, which is true for a NaN.
+    #[expect(
+        clippy::neg_cmp_op_on_partial_ord,
+        reason = "`bisect_right` tests `not item < element`, which is true for a NaN"
+    )]
+    let advances = |element: f64| {
+        if RIGHT {
+            !(item < element)
+        } else {
+            element < item
+        }
+    };
+    let float_at = |index: usize| items.get(index).filter(|element| element.is_float());
+    let points = items.len() + 1;
+    let (mut lo, mut hi) = (0, items.len());
+    for _ in 0..points.ilog2() {
+        let mid = lo + (hi - lo) / 2;
+        let advance = advances(float_at(mid)?.as_f64());
+        lo = core::hint::select_unpredictable(advance, mid + 1, lo);
+        hi = core::hint::select_unpredictable(advance, hi, mid);
+    }
+    if !points.is_power_of_two() {
+        // The probe some paths still need; where the bounds have met it reads an item an
+        // earlier probe accepted (the one at `hi`, or the last) and changes nothing.
+        let mid = lo + (hi - lo) / 2;
+        let live = lo < hi;
+        let advance = advances(float_at(mid.min(items.len() - 1))?.as_f64());
+        lo = core::hint::select_unpredictable(live & advance, mid + 1, lo);
+    }
+    Some(lo)
+}
+
 fn construct(rt: &mut Rt, cls: Value, number: f64) -> PyResult<Value> {
     let cls = Gc::<Type>::downcast(cls).expect("class receiver");
     new_subclass(rt, cls, number)

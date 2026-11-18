@@ -16,6 +16,8 @@
 //! - `ord(c)` of a one-character str of width 1: its unit (`str.data`) behind the length and
 //!   width guards; of a wider character, the `ord` helper;
 //! - `range(...)` of one to three ints: the `range_new` helper;
+//! - `bisect.bisect_left(a, x)` / `bisect_right(a, x)` of an exact list or tuple of floats and
+//!   a float: the `bisect_float` helper (a load-only call; another item kind exits to the call);
 //! - `list.append(x)` on an exact list: the `list_append` helper;
 //! - `set.add(x)` on an exact set, `x` hashed without Python: the `set_add` helper.
 
@@ -27,13 +29,13 @@ use objects::descr::{self, BoundMethod, NativeEntry, NativeFunction};
 use objects::dict::{self, Dict};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
-use objects::{BuiltinType, Gc, Name, Rt, Slot, Type, TypeFlags, list, mro, set};
+use objects::{BuiltinType, Gc, Name, Rt, Slot, Type, TypeFlags, float, list, mro, set};
 use vm::function::{Function, NO_FAST_ARITY};
 use vm::generator::{AnyGen, GenKind};
 use vm::module::{self, Module};
 
 use super::access::{
-    aref, guard_type_is, guard_type_version, heap_ref, ki64, kval, runtime, value_ref,
+    aref, guard_type_is, guard_type_version, heap_ref, ki64, kval, runtime, runtime_mut, value_ref,
 };
 use super::consume::ConsumerKind;
 use super::{Abort, AboveResult, FreshKind, Insn, RecResult, Recorder, access, generic, iter};
@@ -72,6 +74,10 @@ enum Leaf {
     Ord,
     /// `builtins.iter` of one builtin container.
     Iter,
+    /// `_bisect.bisect_left` of a float in a list or tuple of floats.
+    BisectLeft,
+    /// `_bisect.bisect_right` (`bisect.bisect`) of a float in a list or tuple of floats.
+    BisectRight,
 }
 
 /// `CALL`/`CALL_KW A, B, C`: callee `R[B-2]`, arguments `R[B..B+C]`. An exact Python
@@ -119,6 +125,21 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             access::gen_frame_guards(rec, g, code, pc, object.state())?;
             return rec.push_gen_frame(g, iterator);
         }
+    }
+    // `step()` with `step = g.__next__` of a suspended exact generator: the interpreter's
+    // `CALL_NATIVE` resumes it in the driver as it does for `next(g)`, so its body is
+    // inlined the same way, the generator read from the bound method.
+    if insn.op == Op::CALL
+        && insn.c == 0
+        && insn.form == Op::CALL_NATIVE
+        && let Some((wrapper, receiver)) = generator_step(runtime(rec), callee)
+        && let Some(object) = iter::inlinable_generator(rec, receiver)
+        && object.kind() == GenKind::Generator
+    {
+        let g = step_receiver(rec, callee_slot, wrapper)?;
+        let (code, pc) = (object.func().code(), object.pc());
+        access::gen_frame_guards(rec, g, code, pc, object.state())?;
+        return rec.push_gen_frame(g, receiver);
     }
     if Gc::<Function>::exact(callee).is_some() {
         if insn.op == Op::CALL_KW {
@@ -628,7 +649,10 @@ fn trace_call(
     slots: Range<usize>,
     names: Value,
 ) -> RecResult<bool> {
-    if slots.len() > 3 || !may_trace_native(rec, callee) {
+    if slots.len() > 3
+        || !may_trace_native(rec, callee)
+        || trace_declines(rec, callee, &slots, names)
+    {
         return Ok(false);
     }
     let callee = value_ref(rec, callee_slot)?;
@@ -641,6 +665,33 @@ fn trace_call(
     let result = trace_native(rec, callee, names, &args[..count])?;
     rec.set(insn.a, result);
     Ok(true)
+}
+
+/// Whether the trace body of `callee` would decline the arguments in `slots` and the keyword
+/// names `names` as they are now, by the definition's probe (`objects::ProbeFn`; none: no).
+/// The receiver is found as the `trace_native` helper finds it. Such a call stays on `CALLG`
+/// instead of leaving the trace at every execution.
+fn trace_declines(
+    rec: &Recorder,
+    callee: Value,
+    slots: &Range<usize>,
+    names: Value,
+) -> bool {
+    let Some(probe) = descr::native_def(callee).and_then(|def| def.probe) else {
+        return false;
+    };
+    let values: Vec<Value> = slots.clone().map(|slot| rec.value(slot)).collect();
+    let rt = runtime_mut(rec);
+    match descr::native_entry(callee) {
+        Some(NativeEntry::Bound { bound, .. }) => !probe(rt, bound, &values, names),
+        Some(NativeEntry::Unbound { owner, .. }) => match values.split_first() {
+            Some((&receiver, rest)) if descr::receiver_fits(rt.type_of(receiver), owner) => {
+                !probe(rt, receiver, rest, names)
+            }
+            _ => true,
+        },
+        None => false,
+    }
 }
 
 /// The fast arity of `function` and the number of trailing defaults a positional call with
@@ -974,6 +1025,44 @@ fn window_refs(rec: &mut Recorder, slots: Range<usize>) -> RecResult<Vec<IrRef>>
         refs.push(value_ref(rec, slot)?);
     }
     Ok(refs)
+}
+
+/// The slot wrapper and the receiver of `callee` when it is a `method-wrapper` of
+/// `generator.__next__` (what `g.__next__` evaluates to): calling it without arguments steps
+/// the receiver.
+pub(super) fn generator_step(rt: &Rt, callee: Value) -> Option<(Value, Value)> {
+    let bound = Gc::<BoundMethod>::downcast(callee)?;
+    if !rt.is_exact(callee, BuiltinType::MethodWrapper) {
+        return None;
+    }
+    let wrapper = bound.function();
+    matches!(
+        descr::native_entry(wrapper),
+        Some(NativeEntry::Unbound { def, .. })
+            if def.intrinsic == Some(objects::Intrinsic::GeneratorNext)
+    )
+    .then_some((wrapper, bound.receiver()))
+}
+
+/// The generator the `method-wrapper` in slot `callee_slot` steps ([`generator_step`]), as
+/// a heap ref behind the wrapper's guards: its exact type and its `__func__` `wrapper` (a
+/// bound method never changes either).
+fn step_receiver(rec: &mut Recorder, callee_slot: usize, wrapper: Value) -> RecResult<IrRef> {
+    let Some(bound) = heap_ref(rec, callee_slot)? else {
+        return Err(Abort("call into Python: bound method object"));
+    };
+    guard_type_is(rec, bound, runtime(rec).ty(BuiltinType::MethodWrapper))?;
+    let func = rec.emit(IrOp::FLOAD, IrType::VAL, bound.0, Field::MethodFunc as u16)?;
+    // Rooted by the trace: the guard compares its bits.
+    rec.kobj(wrapper)?;
+    let bits = kval(rec, wrapper)?;
+    rec.guard(IrOp::EQ, func, bits)?;
+    rec.emit(
+        IrOp::FLOAD,
+        IrType::OBJ.guarded(),
+        bound.0,
+        Field::MethodSelf as u16,
+    )
 }
 
 /// The guards of the bound `method` in slot `callee_slot` (a method of an exact Python
@@ -1923,6 +2012,12 @@ fn leaf_of(rt: &Rt, callee: Value) -> Option<Leaf> {
             "floor" => Some(Leaf::Floor),
             _ => None,
         }
+    } else if text_is(name, "_bisect") {
+        match def_name {
+            "bisect_left" => Some(Leaf::BisectLeft),
+            "bisect_right" => Some(Leaf::BisectRight),
+            _ => None,
+        }
     } else {
         None
     }
@@ -1979,8 +2074,27 @@ fn accepts(rt: &Rt, leaf: Leaf, args: &[Value], count: usize) -> bool {
         (Leaf::Range, _) => {
             (1..=3).contains(&count) && args.iter().all(|arg| arg.is_kind(Kind::Int))
         }
+        // The search the helper runs finds only floats now (another item kind would exit
+        // the trace at every call).
+        (Leaf::BisectLeft | Leaf::BisectRight, [sequence, item]) if count == 2 => {
+            item.is_kind(Kind::Float)
+                && float_items(*sequence).is_some_and(|items| {
+                    float::bisect(&items, item.as_f64(), leaf == Leaf::BisectRight).is_some()
+                })
+        }
         _ => false,
     }
+}
+
+/// The items of the exact list or tuple `sequence` a float search probes, copied (recording
+/// only).
+fn float_items(sequence: Value) -> Option<Vec<Value>> {
+    if let Some(items) = Gc::<list::List>::exact(sequence) {
+        // SAFETY: recording is synchronous with the interpreter stopped: nothing changes
+        // the list before the copy is made.
+        return Some(unsafe { list::items_slice(&items) }.to_vec());
+    }
+    Gc::<Tuple>::exact(sequence).map(|items| tuple::as_slice(&items).to_vec())
 }
 
 /// The most items of a list or tuple `min(xs)` / `max(xs)` compares in the IR.
@@ -2324,6 +2438,25 @@ fn emit_leaf(
             let ty = rt.type_of(values[0]);
             let holds = classes.iter().any(|&class| mro::is_subtype(ty, class));
             Ok(if holds { IrRef::TRUE } else { IrRef::FALSE })
+        }
+        Leaf::BisectLeft | Leaf::BisectRight => {
+            // The typed reads guard the sequence's kind and the float.
+            let sequence = rec.get(first)?;
+            let item = rec.get(first + 1)?;
+            let exact = matches!(rec.ir().ty(sequence).base(), IrType::LIST | IrType::TUPLE);
+            if !exact || rec.ir().ty(item).base() != IrType::FLT {
+                return Err(Abort("bisect operands of another kind"));
+            }
+            let right = ki64(rec, i64::from(leaf == Leaf::BisectRight))?;
+            let index = helpers::call(rec, helpers::BISECT_FLOAT, &[sequence, item, right])?;
+            let zero = ki64(rec, 0)?;
+            rec.guard(IrOp::GE, index, zero)?;
+            rec.emit(
+                IrOp::CONV,
+                IrType::INT.guarded(),
+                index.0,
+                conv_mode(IrType::I64, IrType::INT),
+            )
         }
         Leaf::Sqrt => {
             let x = rec.get(first)?;

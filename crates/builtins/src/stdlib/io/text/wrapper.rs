@@ -862,8 +862,63 @@ pub fn exact_write(rt: &mut Rt, this: Value, input: Value) -> Option<PyResult<Va
 
 fn exact_sink(rt: &mut Rt, this: Value) -> bool {
     // SAFETY: built-in I/O functions run on the Rt embedded in a VmThread.
-    unsafe { VmThread::from_rt(rt) }.is_registered_exact(this, &TEXT_IO_WRAPPER)
-        && objects::attrs::existing_dict(rt, this).is_none()
+    if !unsafe { VmThread::from_rt(rt) }.is_registered_exact(this, &TEXT_IO_WRAPPER) {
+        return false;
+    }
+    // Only an instance attribute named `write` shadows the method: `sys.stdout` and every
+    // text file from `open()` carry `mode` in their dict.
+    match objects::attrs::existing_dict(rt, this) {
+        None => true,
+        Some(dict) => {
+            let Ok(key) = intern::intern_static(rt, "write") else {
+                return false;
+            };
+            Gc::<string::Str>::downcast(key)
+                .is_some_and(|key| objects::dict::get_str(dict, key).is_none())
+        }
+    }
+}
+
+/// Whether `stream` appends `growth` more bytes to its pending buffer as they are: a plain
+/// UTF-8 text layer (no newline translation, line buffering, write-through or decoder state
+/// to reset) with room below its chunk size, so that nothing flushes.
+fn pair_room(stream: &Text, growth: usize) -> bool {
+    stream.initialized.get()
+        && !stream.detached.get()
+        && stream.writable.get()
+        && stream.native_utf8.get()
+        && stream.write_newline.get() == b"\n"
+        && !stream.line_buffering.get()
+        && !stream.write_through.get()
+        && stream.decoder.get().is_none()
+        && stream
+            .pending
+            .borrow()
+            .len()
+            .checked_add(growth)
+            .is_some_and(|len| len < stream.chunk_size.get())
+}
+
+/// Whether [`exact_write_pair`] would append `text` and `end` to `this` now (its tests,
+/// with nothing written and no lock taken; a closed buffer declines).
+pub fn exact_pair_fits(
+    rt: &mut Rt,
+    this: Value,
+    text: Gc<string::Str>,
+    end: Gc<string::Str>,
+) -> bool {
+    if !string::is_ascii(text) || !string::is_ascii(end) || !exact_sink(rt, this) {
+        return false;
+    }
+    let Some(stream) = native::get::<Text>(&this) else {
+        return false;
+    };
+    let growth = string::len(text).saturating_add(string::len(end));
+    pair_room(stream, growth)
+        && matches!(
+            super::super::buffered::plain_writer_closed(rt, stream.buffer.get()),
+            Some(Ok(false))
+        )
 }
 
 /// Writes two ASCII strings to a native buffered UTF-8 sink without a callback or flush.
@@ -880,20 +935,8 @@ pub fn exact_write_pair(
     let (text, end) = (string::narrow_units(&text)?, string::narrow_units(&end)?);
     let stream = native::get::<Text>(&this)?;
     let _held = stream.lock.try_lock(rt)?;
-    if !stream.initialized.get()
-        || stream.detached.get()
-        || !stream.writable.get()
-        || !stream.native_utf8.get()
-        || stream.write_newline.get() != b"\n"
-        || stream.line_buffering.get()
-        || stream.write_through.get()
-        || !stream.decoder.get().is_none()
-    {
-        return None;
-    }
     let growth = text.len().checked_add(end.len())?;
-    let len = stream.pending.borrow().len().checked_add(growth)?;
-    if len >= stream.chunk_size.get() {
+    if !pair_room(stream, growth) {
         return None;
     }
     match super::super::buffered::plain_writer_closed(rt, stream.buffer.get())? {

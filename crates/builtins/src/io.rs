@@ -9,8 +9,9 @@ use objects::{
 };
 use vm::VmThread;
 
-static PRINT: MethodDef =
-    MethodDef::method("print", NativeFn::Keywords(print)).with_trace(trace_print);
+static PRINT: MethodDef = MethodDef::method("print", NativeFn::Keywords(print))
+    .with_trace(trace_print)
+    .with_probe(probe_print);
 static INPUT: MethodDef = MethodDef::method("input", NativeFn::Keywords(input));
 
 /// Installs the dedicated flush hook, which runs after shutdown finalizers.
@@ -144,20 +145,47 @@ fn print(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult<Valu
     }
     Ok(Value::NONE)
 }
+/// The text and the sink of a `print` call its trace body takes: one exact str, written to
+/// `sys.stdout` or to the value of a lone `file=` keyword. Nothing is pending afterwards.
+fn traced_print(rt: &mut Rt, args: &[Value], names: Value) -> Option<(Gc<Str>, Value)> {
+    let (text, file) = match *args {
+        [text] if names.is_none() => {
+            let Ok(file) = sys::get(rt, "stdout") else {
+                rt.clear_exception();
+                return None;
+            };
+            (text, file?)
+        }
+        [text, file] => {
+            let keys = Gc::<tuple::Tuple>::exact(names)?;
+            let &[key] = tuple::as_slice(&keys) else {
+                return None;
+            };
+            if !module::name_is(key, "file") {
+                return None;
+            }
+            (text, file)
+        }
+        _ => return None,
+    };
+    Some((Gc::<Str>::exact(text)?, file))
+}
+
+/// `print(text)` and `print(text, file=f)` for a trace: the two appends of the direct sink
+/// path ([`crate::stdlib::io::exact_write_pair`]), or nothing.
 fn trace_print(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
-    let &[text, file] = args else {
-        return None;
-    };
-    let keys = Gc::<tuple::Tuple>::exact(names)?;
-    let &[key] = tuple::as_slice(&keys) else {
-        return None;
-    };
-    if !module::name_is(key, "file") {
-        return None;
-    }
-    let text = Gc::<Str>::exact(text)?;
+    let (text, file) = traced_print(rt, args, names)?;
     let end = Gc::<Str>::exact(rt.consts.latin1_chars[10])?;
     crate::stdlib::io::exact_write_pair(rt, file, text, end)
+}
+
+/// The probe of [`trace_print`]: the same shape, and a sink that would take the text now.
+fn probe_print(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> bool {
+    let Some((text, file)) = traced_print(rt, args, names) else {
+        return false;
+    };
+    Gc::<Str>::exact(rt.consts.latin1_chars[10])
+        .is_some_and(|end| crate::stdlib::io::exact_pair_fits(rt, file, text, end))
 }
 
 fn stream_fileno(rt: &mut Rt, stream: Value) -> PyResult<Option<i64>> {

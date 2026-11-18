@@ -3,7 +3,7 @@
 use abi::Value;
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, RichOp, Rt, Slot, TypeFlags, attribute,
-    call, compare, container, int, intern, list, number, string, tuple,
+    call, compare, container, float, int, intern, list, number, string, tuple,
 };
 use vm::VmThread;
 
@@ -292,36 +292,6 @@ fn bisect(rt: &mut Rt, name: &str, args: &[Value], names: Value, side: Side) -> 
     int::from_i64(rt, index as i64)
 }
 
-// Update both bounds as selections. Float equality and unordered compares retain the
-// strict `<` of bisect_left, and the negated `<` (not `>=`) of bisect_right.
-fn float_position(
-    mut hi: usize,
-    mut item_at: impl FnMut(usize) -> Option<Value>,
-    item: f64,
-    side: Side,
-) -> Option<usize> {
-    let mut lo = 0;
-    while lo < hi {
-        let mid = lo.midpoint(hi);
-        let element = item_at(mid)?;
-        if !element.is_float() {
-            return None;
-        }
-        let element = element.as_f64();
-        #[expect(
-            clippy::neg_cmp_op_on_partial_ord,
-            reason = "`bisect_right` tests `not item < element`, which is true for a NaN"
-        )]
-        let advance = match side {
-            Side::Left => element < item,
-            Side::Right => !(item < element),
-        };
-        lo = if advance { mid + 1 } else { lo };
-        hi = if advance { hi } else { mid };
-    }
-    Some(lo)
-}
-
 fn trace_bisect(rt: &mut Rt, args: &[Value], names: Value, side: Side) -> Option<PyResult<Value>> {
     let &[sequence, item] = args else {
         return None;
@@ -329,13 +299,13 @@ fn trace_bisect(rt: &mut Rt, args: &[Value], names: Value, side: Side) -> Option
     if !names.is_none() || !item.is_float() {
         return None;
     }
-    let item = item.as_f64();
+    let right = matches!(side, Side::Right);
     let index = if let Some(items) = Gc::<list::List>::exact(sequence) {
-        float_position(list::len(items), |i| list::item_at(items, i), item, side)?
+        // SAFETY: the search runs no Python and does not touch the list.
+        float::bisect(unsafe { list::items_slice(&items) }, item.as_f64(), right)?
     } else {
         let items = Gc::<tuple::Tuple>::exact(sequence)?;
-        let items = tuple::as_slice(&items);
-        float_position(items.len(), |i| items.get(i).copied(), item, side)?
+        float::bisect(tuple::as_slice(&items), item.as_f64(), right)?
     };
     Some(int::from_i64(rt, index as i64))
 }

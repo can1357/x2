@@ -1,8 +1,8 @@
 //! Native bisect protocol, comparison-order and parser regressions from CPython 3.14.6.
 //!
-//! By-design budget: three Match-driver interpreters: two non-stress programs for all
-//! stdlib imports/oracle cases, and one native-only stress program with five bisections
-//! or insertions. No driver matrix or stdlib imports under GC stress.
+//! By-design budget: four Match-driver interpreters: three non-stress programs for all
+//! stdlib imports/oracle cases and the float search, and one native-only stress program
+//! with five bisections or insertions. No driver matrix or stdlib imports under GC stress.
 
 mod support;
 
@@ -254,5 +254,74 @@ for function in [bisect.bisect_left, bisect.bisect_right, bisect.insort_left, bi
         else:
             raise AssertionError((name, arguments, keywords))
 "#,
+    );
+}
+
+/// The float search (`objects::float::bisect`, a fixed number of probes) against the textbook
+/// loops, in lists and tuples of every length up to 39: keys below, between, equal to and
+/// above the items, signed zeros, infinities and NaN; duplicates, NaN items and unsorted
+/// input; and items of another kind, where the generic search decides or raises as CPython
+/// 3.15.2 does (the program passes there unchanged).
+#[test]
+fn float_search_matches_the_textbook_loops() {
+    let mut vm = interpreter(GcMode::Normal);
+    run(
+        &mut vm,
+        r"
+import _bisect as q
+def left(a, x):
+    lo, hi = 0, len(a)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if a[mid] < x:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+def right(a, x):
+    lo, hi = 0, len(a)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if x < a[mid]:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+def outcome(search, a, x):
+    try:
+        return search(a, x)
+    except TypeError as error:
+        return type(error).__name__
+nan, inf = float('nan'), float('inf')
+keys = [-inf, -1.0, -0.0, 0.0, 0.25, 0.5, 1.0, 3.75, 9.0, 9.5, 100.0, inf, nan]
+checked = 0
+for n in range(0, 40):
+    items = [i * 0.5 for i in range(n)]
+    for a in (items, tuple(items)):
+        for x in keys:
+            assert q.bisect_left(a, x) == left(a, x), (n, x)
+            assert q.bisect_right(a, x) == right(a, x), (n, x)
+            checked += 1
+for a in (
+    [1.0, 1.0, 1.0, 1.0],
+    [0.0, nan, 1.0, nan, 2.0],
+    [nan],
+    [nan, nan, nan],
+    [3.0, 1.0, 2.0, 0.0, 5.0],
+    [1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 4.0],
+    [0.5, 1.5, 2.5, 'x'],
+    ['x', 0.5, 1.5, 2.5],
+    [0.5, 1, 2.5, 3],
+    [0.5, True, 2.5],
+    [1, 2, 3],
+    [0.5, None],
+):
+    for a in (a, tuple(a)):
+        for x in keys:
+            assert outcome(q.bisect_left, a, x) == outcome(left, a, x), (a, x)
+            assert outcome(q.bisect_right, a, x) == outcome(right, a, x), (a, x)
+            checked += 1
+assert checked == 1352, checked
+",
     );
 }

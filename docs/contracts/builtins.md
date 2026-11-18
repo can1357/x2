@@ -347,9 +347,18 @@ tool is `corpus/tools/native_diff.py` (`dump` under any interpreter, `diff`, `co
   standard streams use `surrogateescape` in UTF-8 mode.
   Exact unshadowed `TextIOWrapper.write` with its private UTF-8 encoder appends to the
   pending buffer directly. `print` still resolves every write separately: a callback can
-  replace `write` between the argument and the newline.
+  replace `write` between the argument and the newline. "Unshadowed" means the instance
+  dict has no `write` key: other instance attributes (the `mode` that `sys.stdout` and every
+  file from `open()` carry) do not disable the direct path.
 - **`_locale`**: `getencoding()` ignores UTF-8 mode; `setlocale(category, locale=None, /)`.
 - **`_bisect`**, **`itertools`**: `lo`/`n`/`r cannot be negative`, checked while binding.
+  `bisect_left`/`bisect_right` of a float in an exact list or tuple (no `lo`, `hi`, `key`)
+  run `objects::float::bisect`: the textbook probes with CPython's comparisons (`a[mid] < x`
+  on the left, `not x < a[mid]` on the right, so NaN keys and items land where CPython puts
+  them), executed a fixed number of times (the length's bit count; an iteration after the
+  bounds meet selects nothing). A probed item that is not an exact float hands the whole
+  search to the generic one. Traces call the same search as the `bisect_float` leaf
+  (jit.md §11).
 - **`_abc`**: an instance without `__class__` checks its type. **`_csv`**: dialect
   attribute errors other than `AttributeError` propagate. **`fcntl`**: buffer arguments
   over 1024 bytes are passed through a heap copy (no length error).

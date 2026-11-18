@@ -511,6 +511,12 @@ pub type ForeignFn = fn(&mut Rt, &'static MethodDef, Value, &[Value], Value) -> 
 /// before any observable effect if the arguments require the interpreter.
 pub type TraceFn = fn(&mut Rt, Value, &[Value], Value) -> Option<PyResult<Value>>;
 
+/// Whether a [`TraceFn`] would take this receiver, these arguments and keyword names now.
+///
+/// It only reads. A recorder asks it once, so that a call its trace body would decline at
+/// every execution stays on the generic path instead.
+pub type ProbeFn = fn(&mut Rt, Value, &[Value], Value) -> bool;
+
 /// A shared attribute reader ([`MethodKind::ForeignGetSet`]): `getter(definition, self)`.
 pub type ForeignGetterFn = fn(&mut Rt, &'static MethodDef, Value) -> PyResult<Value>;
 
@@ -569,6 +575,8 @@ pub struct MethodDef {
     pub intrinsic: Option<Intrinsic>,
     /// A non-reentrant implementation for calls from compiled traces.
     pub trace: Option<TraceFn>,
+    /// The probe of [`MethodDef::trace`] ([`ProbeFn`]); without one the body is always tried.
+    pub probe: Option<ProbeFn>,
     /// Data for shared bodies ([`NativeFn::Foreign`], [`MethodKind::ForeignGetSet`]): the
     /// address of the C definition they run; 0 for every other definition.
     pub data: usize,
@@ -586,6 +594,9 @@ pub enum Intrinsic {
     Next,
     /// `isinstance(x, cls)`: answered by `typeops::isinstance_quick` when it can.
     IsInstance,
+    /// `generator.__next__`: a call of its bound form (`step = g.__next__; step()`) resumes
+    /// the generator in the caller's driver, as `next(g)` does.
+    GeneratorNext,
 }
 
 impl MethodDef {
@@ -599,6 +610,7 @@ impl MethodDef {
             member: false,
             intrinsic: None,
             trace: None,
+            probe: None,
             data: 0,
         }
     }
@@ -667,6 +679,12 @@ impl MethodDef {
     /// Supplies the implementation to use when calling this native from a trace.
     pub const fn with_trace(mut self, trace: TraceFn) -> Self {
         self.trace = Some(trace);
+        self
+    }
+
+    /// Supplies the probe of the trace body ([`ProbeFn`]).
+    pub const fn with_probe(mut self, probe: ProbeFn) -> Self {
+        self.probe = Some(probe);
         self
     }
 

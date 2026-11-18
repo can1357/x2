@@ -1164,7 +1164,8 @@ macro_rules! gen_methods {
 }
 const GENERATOR_METHODS: &[MethodDef] = gen_methods![
     MethodDef::method("__iter__", NativeFn::NoArgs(identity)),
-    MethodDef::method("__next__", NativeFn::NoArgs(next)),
+    MethodDef::method("__next__", NativeFn::NoArgs(next))
+        .as_intrinsic(objects::Intrinsic::GeneratorNext),
     MethodDef::method("send", NativeFn::OneArg(send)),
     MethodDef::method(
         "throw",

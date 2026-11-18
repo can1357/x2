@@ -256,6 +256,12 @@ pub unsafe extern "C" fn isinstance_cached(th: *mut Thread, value: Value, class:
         None => Value::MISSING.to_bits(),
     }
 }
+/// A call without arguments of a `method-wrapper` of `generator.__next__`
+/// ([`Intrinsic::GeneratorNext`]; `step = g.__next__; step()`): the plan caches the slot
+/// wrapper, not the per-generator callee, and its hit on a generator that is not running
+/// resumes it in this driver as [`NATIVE_NEXT`] does. Anything else the wrapper is bound to,
+/// and a generator that cannot be resumed, takes the generic call without a miss.
+const NATIVE_GENERATOR_NEXT: u32 = 8;
 
 // The `aux` word of the Python forms (`CALL_PY_EXACT`, `CALL_METHOD_PY_EXACT`): the window in
 // the low byte, the callee's shape in two flags, the number of trailing defaults to fill
@@ -440,6 +446,7 @@ fn variant(plan: &Plan) -> &'static str {
             NATIVE_ORD => "ord",
             NATIVE_NEXT => "next",
             NATIVE_ISINSTANCE => "isinstance",
+            NATIVE_GENERATOR_NEXT => "generator_next",
             _ => "?",
         },
         Op::CALL_METHOD_NATIVE => {
@@ -540,6 +547,18 @@ fn plan_call(
     }
 }
 
+/// The slot wrapper `generator.__next__` when `callee` is a bound method of it (what
+/// `g.__next__` evaluates to): the long-lived half of such a callee, which a
+/// [`NATIVE_GENERATOR_NEXT`] plan caches.
+fn generator_next_wrapper(callee: Value) -> Option<Value> {
+    let wrapper = Gc::<BoundMethod>::downcast(callee)?.function();
+    matches!(
+        descr::native_entry(wrapper),
+        Some(NativeEntry::Unbound { def, .. }) if def.intrinsic == Some(Intrinsic::GeneratorNext)
+    )
+    .then_some(wrapper)
+}
+
 /// Whether a plan may hold a native callable bound to `bound` strongly: its receiver is
 /// `None`, a module or a class, which live as long as such callables usually do. A method
 /// bound to an instance (`getattr(obj, "m")()`, `m = obj.m; m()`) is made per lookup, so its
@@ -568,6 +587,17 @@ fn plan_plain(rt: &Rt, callee: Value, nargs: usize) -> Option<Plan> {
         // Native metadata are immutable. A nonzero validity word lets stress mode
         // poison this guard in the same way it poisons function versions.
         return Some(Plan::new(Op::CALL_NATIVE, 1, kind, callee));
+    }
+    if nargs == 0
+        && rt.is_exact(callee, BuiltinType::MethodWrapper)
+        && let Some(wrapper) = generator_next_wrapper(callee)
+    {
+        return Some(Plan::new(
+            Op::CALL_NATIVE,
+            1,
+            NATIVE_GENERATOR_NEXT,
+            wrapper,
+        ));
     }
     let class = Gc::<Type>::downcast(callee)?;
     let (aux, metatype_version, class_version, init) = match typeops::class_call_plan(rt, class) {
@@ -1205,7 +1235,34 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         // SAFETY: the X word was fetched; the state allows a resume with `None`.
         return unsafe { generator::resume_from_call(st, o, object, o.a()) };
     }
+    // `step()` with `step = g.__next__`: the same resume, the generator read from the
+    // bound method (immutable, so the cached slot wrapper proves what the call runs).
+    let stepped = cache.aux == NATIVE_GENERATOR_NEXT
+        && cache.version != quicken::POISON
+        && Gc::<BoundMethod>::downcast(callee).is_some_and(|bound| bound.function() == cache.cached);
+    if stepped
+        // SAFETY: `st.th` is the running thread; only a plain field is read.
+        && !unsafe { VmThread::from_thread(st.th) }.tracing_active()
+        && let Some(object) = Gc::<BoundMethod>::downcast(callee)
+            .and_then(|bound| AnyGen::downcast(bound.receiver()))
+        && object.kind() == GenKind::Generator
+        && matches!(object.state(), GenState::Created | GenState::Suspended)
+    {
+        quicken::plans::taken(Op::CALL_NATIVE, "generator_next");
+        // SAFETY: the X word was fetched; the state allows a resume with `None`.
+        return unsafe { generator::resume_from_call(st, o, object, o.a()) };
+    }
     generic!(st, o);
+    if stepped {
+        // A running or finished generator, another receiver, or tracing: the generic call
+        // raises and reports as the native body does. The plan still fits the callee.
+        // SAFETY: as `call_miss!`: the X word is rewound for the canonical body, which
+        // fetches it once; no miss is counted.
+        return unsafe {
+            st.pc = st.pc.sub(1);
+            CALL(st, o)
+        };
+    }
     // Under tracing or monitoring the native body runs, so `c_call`/`c_return` pair up.
     if cache.aux == NATIVE_ISINSTANCE
         && callee == cache.cached

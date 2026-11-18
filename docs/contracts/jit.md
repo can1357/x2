@@ -1036,7 +1036,13 @@ read again at the producer's start when the trace never touched it.
 
 **Generator bodies** (jit-ir.md §5.8). `iter::iter_next` on an exact generator checks
 `Recorder::can_push_gen()` and emits `access::gen_frame_guards`, then calls
-`Recorder::push_gen_frame(g, value)`.
+`Recorder::push_gen_frame(g, value)`. A quickened `CALL_NATIVE` that the interpreter resumes
+in its driver is recorded the same way (`calls::call`): `next(g)`, with `g` in the call's B,
+and `step()` for a `method-wrapper` of `generator.__next__` (`step = g.__next__`), whose
+generator is read from the wrapper behind its exact-type and `__func__` guards
+(`calls::step_receiver`: `method.self`, typed `obj`). A seeded side trace finds that
+generator the same way (`seed_generators`: the callee slot B-2 of a call without
+arguments).
 - The body is recorded as an innermost frame whose slots are the object's image: reads are
   `access::gen_slot` + `ALOAD` + `UNBOX`, and the send slot reads `None`. Its `ITER_NEXT`
   checkpoint is kept.
@@ -1321,7 +1327,7 @@ frame's plus the inline depth.
 | `super().m(...)` (`LOAD_SUPER_METHOD`) | as `LOAD_METHOD_FUNC` | `super` and the class by identity, the instance's type version; (function, instance) |
 | Python `__getitem__`/`__setitem__` (`GET_ITEM`/`SET_ITEM` on an instance whose type slot holds an exact function) | above the current frame (`push_above_frame`) | the instance's type version; result to A / dropped |
 | an operator whose first protocol step is a Python special method (`vm::dunder::operator_step`: binary, in-place, value-producing comparison) | the interpreter's `CONT_OPERATOR` frame above the current one | instance operands' type versions; `push_above_frame(.., AboveResult::Operator)`, whose `RETURN` guards a result other than `NotImplemented` |
-| leaf builtins (whitelist) | — | IR or a pure/raising helper behind an identity guard; `min(xs)`/`max(xs)` of an exact list or tuple of 1–8 ints or floats: its length guarded, each item loaded and unboxed, a `MIN`/`MAX` chain; longer ones and `sum(xs)` of ints: the `seq_fold` helper (row 83, `MISSING` for another item kind or an int sum past the immediate range, guarded); `set.add(x)`, `set.remove(x)` and `set.discard(x)` on an exact set: guarded first-slot mutation or helper ([jit-ir.md §3.6](jit-ir.md#36-inline-fast-paths-gate-14-round-2)) |
+| leaf builtins (whitelist) | — | IR or a pure/raising helper behind an identity guard; `min(xs)`/`max(xs)` of an exact list or tuple of 1–8 ints or floats: its length guarded, each item loaded and unboxed, a `MIN`/`MAX` chain; longer ones and `sum(xs)` of ints: the `seq_fold` helper (row 83, `MISSING` for another item kind or an int sum past the immediate range, guarded); `set.add(x)`, `set.remove(x)` and `set.discard(x)` on an exact set: guarded first-slot mutation or helper ([jit-ir.md §3.6](jit-ir.md#36-inline-fast-paths-gate-14-round-2)); `bisect.bisect_left(a, x)` / `bisect_right(a, x)` of a float in an exact list or tuple whose probed items are floats at recording: the load-only `bisect_float` helper (row 112: sequence boxed, the float in an FP register, the side as an `i64`; `objects::float::bisect`), its `i64` result guarded `>= 0` (`-1`: another sequence or item kind, the interpreter decides) and narrowed to an int; as a `CALLL` it forwards nothing and kills nothing |
 | builtin container constructors (`enumerate`, `zip`, `reversed`, `list`, `tuple` over 1–2 exact list/tuple/str/dict; `str`, `int`, `float` of one exact int/float/str) | — | callee identity and argument kinds guarded; `new_builtin` helper, `ERRCHK` |
 | `isinstance(x, C)` / `isinstance(x, (C1, …))` with plain classes (metaclass `type`) | — | the class identity (or the tuple's length and items), x's kind or type version; the constant outcome, `True` or `False` |
 | an exception class (metaclass `type`, native `__new__`/`__init__`; ≤ 2 arguments) | — | callee identity and class version guarded; `new_builtin` helper, `ERRCHK` (works in inlined frames) |

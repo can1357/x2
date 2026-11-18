@@ -476,6 +476,12 @@ pub const TASK_STEP_ENTER: CallId = CallId(110);
 /// An asyncio task step's end (`TaskStepHooks::finish`) when its coroutine yielded (`kind`
 /// 0) or returned (1) `value`, with the context current before it: `None`, or an error.
 pub const TASK_STEP_FINISH: CallId = CallId(111);
+/// The float search of `bisect_left` and `bisect_right` ([`float::bisect`]).
+///
+/// `(sequence, item, right)`: an exact list or tuple whose probed items are exact floats, the
+/// float, and an `I64` flag (nonzero: `bisect_right`). The index, or `-1` (another sequence
+/// or item kind: the interpreter decides). Reads only.
+pub const BISECT_FLOAT: CallId = CallId(112);
 /// `float::positive_power`: what `float.__pow__` computes for a positive finite base and a
 /// finite exponent, before its range check.
 ///
@@ -556,7 +562,7 @@ extern "C" fn pow(x: f64, y: f64) -> f64 {
 }
 
 /// The call table, indexed by [`CallId`].
-static TABLE: LazyLock<[CallInfo; 112]> = LazyLock::new(|| {
+static TABLE: LazyLock<[CallInfo; 113]> = LazyLock::new(|| {
     let entry = |name: &'static str,
                  addr: usize,
                  args: &'static [ArgKind],
@@ -1353,6 +1359,13 @@ static TABLE: LazyLock<[CallInfo; 112]> = LazyLock::new(|| {
             &[TH, VL, VL, ArgKind::I64],
             IrType::VAL,
             ANYTHING,
+        ),
+        entry(
+            "bisect_float",
+            bisect_float as *const () as usize,
+            &[VL, FP, ArgKind::I64],
+            IrType::I64,
+            Effects::LOAD,
         ),
     ]
 });
@@ -3502,6 +3515,20 @@ extern "C" fn list_items_match(items: Value, expected: Value) -> i64 {
     i64::from(unsafe { list::items_slice(&items) } == tuple::as_slice(&expected))
 }
 
+/// [`BISECT_FLOAT`].
+extern "C" fn bisect_float(sequence: Value, item: f64, right: i64) -> i64 {
+    let position = if let Some(items) = Gc::<List>::exact(sequence) {
+        // SAFETY: the search runs no Python and does not touch the list.
+        float::bisect(unsafe { list::items_slice(&items) }, item, right != 0)
+    } else {
+        Gc::<Tuple>::exact(sequence)
+            .and_then(|items| float::bisect(tuple::as_slice(&items), item, right != 0))
+    };
+    position
+        .and_then(|index| i64::try_from(index).ok())
+        .unwrap_or(-1)
+}
+
 /// [`STR_COPY`].
 ///
 /// # Safety
@@ -3721,6 +3748,7 @@ mod tests {
             (TASK_STEP_PROBE, "task_step_probe"),
             (TASK_STEP_ENTER, "task_step_enter"),
             (TASK_STEP_FINISH, "task_step_finish"),
+            (BISECT_FLOAT, "bisect_float"),
         ];
         assert_eq!(names.len(), table().len(), "every row has an id");
         for (id, name) in names {

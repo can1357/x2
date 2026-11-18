@@ -563,6 +563,32 @@ pub(super) fn join(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<Value>
     join_parts(rt, separator, parts)
 }
 
+/// `str.join` for a trace: an exact str, list or tuple is read in place, so [`join`] runs no
+/// Python (a non-str item raises its `TypeError`); any other iterable declines.
+pub(super) fn trace_join(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    let &[iterable] = args else {
+        return None;
+    };
+    probe_join(rt, this, args, names).then(|| join(rt, this, iterable))
+}
+
+/// The probe of [`trace_join`]: one iterable that [`join`] reads in place (an exact str,
+/// list or tuple), no keywords.
+pub(super) fn probe_join(_rt: &mut Rt, _this: Value, args: &[Value], names: Value) -> bool {
+    let &[iterable] = args else {
+        return false;
+    };
+    names.is_none()
+        && (Gc::<Str>::exact(iterable).is_some()
+            || Gc::<list::List>::exact(iterable).is_some()
+            || Gc::<tuple::Tuple>::exact(iterable).is_some())
+}
+
 /// Join a rooted sequence of items without iteration or Python callbacks.
 ///
 /// The first
@@ -578,6 +604,11 @@ pub fn join_parts(rt: &mut Rt, separator: Gc<Str>, parts: &[Value]) -> PyResult<
     }
     if parts.is_empty() {
         return Ok(rt.consts.empty_str);
+    }
+    if len(separator) == 0
+        && let Some(joined) = join_units(rt, parts)
+    {
+        return joined;
     }
     let separators = len(separator).checked_mul(parts.len() - 1);
     let mut length = 0_usize;
@@ -603,17 +634,53 @@ pub fn join_parts(rt: &mut Rt, separator: Gc<Str>, parts: &[Value]) -> PyResult<
         return Ok(rt.consts.empty_str);
     }
     let output = super::unfilled_allocation(rt, length, maximum)?;
+    let separated = len(separator) != 0;
     let mut position = 0;
     for (index, &value) in parts.iter().enumerate() {
-        if index > 0 {
+        if separated && index > 0 {
             super::copy_into(output, position, separator);
             position += len(separator);
         }
         let text = receiver(value);
-        super::copy_into(output, position, text);
-        position += len(text);
+        if let Some(point) = super::single_code_point(text) {
+            // One character (a join of characters): a unit store, not a copy call.
+            super::write_point(output, position, point);
+            position += 1;
+        } else {
+            super::copy_into(output, position, text);
+            position += len(text);
+        }
     }
     Ok(output.value(rt))
+}
+
+/// The unit of an exact one-character str of width 1 (a character below U+0100).
+#[inline(always)]
+fn narrow_unit(value: Value) -> Option<u8> {
+    let text = Gc::<Str>::exact(value)?;
+    // SAFETY: a one-character string of width 1 holds one initialised byte.
+    (text.length.get() == 1 && text.width() == 1).then(|| unsafe { text.payload().read() })
+}
+
+/// `"".join(parts)` of exact one-character strs below U+0100 (a join of characters): one
+/// pass finds the widest unit, one stores the units. `None`, with nothing done, when any
+/// part is something else.
+fn join_units(rt: &mut Rt, parts: &[Value]) -> Option<PyResult<Value>> {
+    let mut maximum = 0;
+    for &value in parts {
+        maximum = maximum.max(narrow_unit(value)?);
+    }
+    Some(
+        super::unfilled_allocation(rt, parts.len(), u32::from(maximum)).map(|output| {
+            let data = output.payload().cast_mut();
+            for (position, &value) in parts.iter().enumerate() {
+                // SAFETY: the fresh output holds `parts.len()` units of width 1 (`maximum`
+                // is below U+0100); every part passed the first pass and nothing ran since.
+                unsafe { data.add(position).write(narrow_unit(value).unwrap_or(0)) };
+            }
+            output.value(rt)
+        }),
+    )
 }
 
 /// `TypeError: sequence item N: expected str instance, X found`.

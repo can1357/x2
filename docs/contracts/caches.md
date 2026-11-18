@@ -265,7 +265,18 @@ Every plan has a `version` the hit compares, so `--deopt-stress` poisons `versio
   except a one-argument call of a def tagged `Intrinsic::Len` / `Intrinsic::Ord` (`aux`
   `NATIVE_LEN` / `NATIVE_ORD`, CPython's `CALL_LEN`): its fast variant answers `len` of an
   exact str, list, tuple or dict and `ord` of an exact one-character str inline, a leaf;
-  any other argument runs the body.
+  any other argument runs the body. Two kinds resume an exact generator that is `Created` or
+  `Suspended` in the caller's driver (`generator::resume_from_call`, a `GEN` frame with
+  `INFO_CALL_RESUMER`: a yield writes A and falls through, a return raises `StopIteration` at
+  the call) unless tracing or monitoring is active: `NATIVE_NEXT`, a one-argument call of the
+  def tagged `Intrinsic::Next` (`next(g)`), and `NATIVE_GENERATOR_NEXT`, a call without
+  arguments of a `method-wrapper` whose `__func__` is the slot wrapper tagged
+  `Intrinsic::GeneratorNext` (`step = g.__next__; step()`). The second caches the slot wrapper
+  (long-lived, in `generator`'s namespace), never the per-generator callee: the hit compares the
+  bound method's `__func__` with it and reads the generator from `__self__` (a bound method
+  never changes either). A callee that fits but cannot be resumed here (running, finished,
+  another receiver, tracing) takes the generic call, which raises as the native body does,
+  without counting a miss.
 - `CALL_METHOD_NATIVE` with the `LIST_APPEND` flag (`list.append(x)`): an exact, unwatched
   list with spare capacity appends inline (`list::append_unwatched`, a leaf); a full or
   watched list grows through `list::append` in the generic variant, without the descriptor's

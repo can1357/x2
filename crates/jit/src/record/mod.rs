@@ -1056,14 +1056,29 @@ impl Recorder {
             // slots and every image, so the runtime values are the ones the head stores.
             let (value, g) = match previous {
                 None => {
-                    if consumer.b >= self.code.framesize() {
+                    // A call without arguments steps the receiver of the bound
+                    // `generator.__next__` in its callee slot (`calls::generator_step`).
+                    let stepped = consumer.op == Op::CALL && consumer.c == 0;
+                    let slot = if stepped {
+                        consumer.b.checked_sub(2).ok_or(moved)?
+                    } else {
+                        consumer.b
+                    };
+                    if slot >= self.code.framesize() {
                         return Err(moved);
                     }
-                    // SAFETY: the loop frame is live and B is below its frame size.
-                    let value = unsafe { *self.frame_base.add(consumer.b) };
-                    let literal = slot_literal(self.baseslot + consumer.b)?;
-                    let g = self.emit(IrOp::SLOAD, IrType::OBJ, literal, SLOAD_PARENT)?;
-                    (value, g)
+                    // SAFETY: the loop frame is live and the slot is below its frame size.
+                    let held = unsafe { *self.frame_base.add(slot) };
+                    let literal = slot_literal(self.baseslot + slot)?;
+                    let loaded = self.emit(IrOp::SLOAD, IrType::OBJ, literal, SLOAD_PARENT)?;
+                    if stepped {
+                        let (_, receiver) = calls::generator_step(&vm.rt, held).ok_or(moved)?;
+                        let field = Field::MethodSelf as u16;
+                        let g = self.emit(IrOp::FLOAD, IrType::OBJ, loaded.0, field)?;
+                        (receiver, g)
+                    } else {
+                        (held, loaded)
+                    }
                 }
                 Some(outer) => {
                     // Only the image below its live top is traced (and so valid).
