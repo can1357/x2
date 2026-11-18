@@ -15,8 +15,8 @@ use vm::VmThread;
 use super::{
     CODECS_ENCODE, DISPATCH_TABLE, EXTENSION_REGISTRY, GETATTR, HIGHEST_PROTOCOL,
     IMPORT_MAPPING_3TO2, NAME_MAPPING_3TO2, PARTIAL, PICKLE_BUFFER_TYPE, PICKLER_MEMO_PROXY_TYPE,
-    PICKLER_TYPE, PICKLING_ERROR, bind, bool_argument, pickling_error,
-    raise_with_context, registered, repr_text, state, state_dict, str_text, vm,
+    PICKLER_TYPE, PICKLING_ERROR, bind, bool_argument, pickling_error, raise_with_context,
+    registered, repr_text, state, state_dict, str_text, vm,
 };
 use crate::stdlib::json::{add_note, qualified_type_name};
 
@@ -112,24 +112,36 @@ const fn memo_key(object: Value) -> u64 {
 /// past 50000 entries) its entries, in CPython's sizes (`__sizeof__`). The memo is probed
 /// for every container a pickle saves and grows with each, so it avoids a general hash
 /// map's hashing and growth costs; keys are addresses, not caller-chosen data.
+///
+/// The objects live apart from the slots, in insertion order: a collection after a few
+/// [`Save::memo_put`]s traces the one card of them they wrote (a hash slot per insert would
+/// dirty a card each), and a rehash moves no object.
 #[derive(Clone, Default)]
 struct MemoMap {
     /// A power of two of slots, or none before the first insert.
     slots: Vec<MemoSlot>,
     /// The occupied slots.
     len: usize,
+    /// The memoised objects, in insertion order (a slot's `position`).
+    objects: Vec<Value>,
 }
 
-/// One slot of a [`MemoMap`]; empty while its object is `MISSING`.
+/// One slot of a [`MemoMap`]: a key, its memo index and the position of its object in
+/// [`MemoMap::objects`]; empty while the position is [`EMPTY`].
 #[derive(Clone, Copy)]
 struct MemoSlot {
     key: u64,
-    entry: (usize, Value),
+    index: usize,
+    position: usize,
 }
+
+/// The position of an empty [`MemoSlot`].
+const EMPTY: usize = usize::MAX;
 
 const EMPTY_SLOT: MemoSlot = MemoSlot {
     key: 0,
-    entry: (0, Value::MISSING),
+    index: 0,
+    position: EMPTY,
 };
 
 impl MemoMap {
@@ -143,34 +155,45 @@ impl MemoMap {
         let mut index = (mixed ^ (mixed >> 32)) as usize & mask;
         loop {
             let slot = &self.slots[index];
-            if slot.key == key || slot.entry.1.is_missing() {
+            if slot.key == key || slot.position == EMPTY {
                 return index;
             }
             index = (index + 1) & mask;
         }
     }
 
+    /// The memo index and object stored under `key`.
     #[inline]
-    fn get(&self, key: u64) -> Option<&(usize, Value)> {
+    fn get(&self, key: u64) -> Option<(usize, Value)> {
         if self.len == 0 {
             return None;
         }
         let slot = &self.slots[self.find(key)];
-        (!slot.entry.1.is_missing()).then_some(&slot.entry)
+        (slot.position != EMPTY).then(|| (slot.index, self.objects[slot.position]))
     }
 
-    fn insert(&mut self, key: u64, entry: (usize, Value)) {
+    /// Stores (memo index, object) `entry` under `key`: the position in
+    /// [`MemoMap::objects`] written.
+    fn insert(&mut self, key: u64, entry: (usize, Value)) -> usize {
         if self.slots.is_empty() {
             self.slots = vec![EMPTY_SLOT; MEMO_INITIAL];
         }
         let index = self.find(key);
-        if self.slots[index].entry.1.is_missing() {
-            self.len += 1;
+        let slot = &mut self.slots[index];
+        slot.key = key;
+        slot.index = entry.0;
+        if slot.position != EMPTY {
+            self.objects[slot.position] = entry.1;
+            return slot.position;
         }
-        self.slots[index] = MemoSlot { key, entry };
+        let position = self.objects.len();
+        slot.position = position;
+        self.objects.push(entry.1);
+        self.len += 1;
         if self.len * 3 >= self.slots.len() * 2 {
             self.grow();
         }
+        position
     }
 
     /// `_PyMemoTable_ResizeTable`: rehashes into the smallest power of two of at least
@@ -182,7 +205,7 @@ impl MemoMap {
         let size = wanted.next_power_of_two().max(MEMO_INITIAL);
         let old = core::mem::replace(&mut self.slots, vec![EMPTY_SLOT; size]);
         for slot in old {
-            if !slot.entry.1.is_missing() {
+            if slot.position != EMPTY {
                 let index = self.find(slot.key);
                 self.slots[index] = slot;
             }
@@ -201,13 +224,26 @@ impl MemoMap {
     fn clear(&mut self) {
         self.slots.fill(EMPTY_SLOT);
         self.len = 0;
+        self.objects.clear();
     }
 
-    fn values(&self) -> impl Iterator<Item = &(usize, Value)> {
+    /// The (memo index, object) entries in slot order.
+    fn values(&self) -> impl Iterator<Item = (usize, Value)> {
         self.slots
             .iter()
-            .filter(|slot| !slot.entry.1.is_missing())
-            .map(|slot| &slot.entry)
+            .filter(|slot| slot.position != EMPTY)
+            .map(|slot| (slot.index, self.objects[slot.position]))
+    }
+
+    /// The objects a trace visits: all of them, or a remembered card of them
+    /// ([`gc::Tracer::item_range`]; positions are the barrier's in [`Save::memo_put`]).
+    fn traced(&self, tracer: &gc::Tracer) -> &[Value] {
+        &self.objects[tracer.item_range(self.objects.len())]
+    }
+
+    /// The Rust memory the table owns.
+    const fn heap_bytes(&self) -> usize {
+        self.slots.capacity() * size_of::<MemoSlot>() + self.objects.capacity() * size_of::<Value>()
     }
 }
 
@@ -223,17 +259,19 @@ struct PicklerObject {
     running: Cell<bool>,
 }
 
-// SAFETY: every memo value is reported to the tracer (keys are plain integers); stores run
-// the owner's write barrier, and dropping the payload frees only Rust memory.
+// SAFETY: every memo object in the visited positions is reported to the tracer (keys and
+// indices are plain integers); a store of one object runs the owner's card barrier for its
+// position, every other memo change the owner's full barrier, and dropping the payload frees
+// only Rust memory.
 unsafe impl NativeObject for PicklerObject {
     fn trace(&self, tracer: &mut gc::Tracer) {
-        for &(_, value) in self.memo.borrow().entries.values() {
-            tracer.value(value);
-        }
+        let memo = self.memo.borrow();
+        let objects = memo.entries.traced(tracer);
+        tracer.values(objects);
     }
 
     fn external_bytes(&self) -> usize {
-        self.memo.borrow().entries.slots.capacity() * size_of::<MemoSlot>()
+        self.memo.borrow().entries.heap_bytes()
     }
 }
 
@@ -329,7 +367,7 @@ impl Save<'_> {
             .borrow()
             .entries
             .get(memo_key(object))
-            .map(|&(index, _)| index)
+            .map(|(index, _)| index)
     }
 
     /// `_Pickler_Write`. Inlined so opcode writes of constant length compile to a capacity
@@ -474,14 +512,23 @@ impl Save<'_> {
         if self.fast {
             return Ok(());
         }
-        let index = {
+        let (index, position, extent) = {
             let mut memo = self.state.memo.borrow_mut();
             let index = memo.entries.len();
-            memo.entries.insert(memo_key(object), (index, object));
-            index
+            let position = memo.entries.insert(memo_key(object), (index, object));
+            (index, position, memo.entries.objects.len())
         };
         bump_epoch(self.state);
-        barrier(rt, self.pickler);
+        if let Some(owner) = objects::object_of(self.pickler) {
+            // One object stored: a minor collection traces only its card, not the whole
+            // memo (which grows with every container a long dump saves).
+            // SAFETY: the pickler is a live heap object whose trace numbers the memo's
+            // objects as written here; nothing ran since the store.
+            unsafe {
+                rt.heap()
+                    .barrier_range(owner, extent, position..position + 1);
+            }
+        }
         if self.proto >= 4 {
             self.write(&[MEMOIZE]);
         } else if !self.bin {
@@ -2607,13 +2654,7 @@ fn proxy_clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn proxy_copy(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let pickler = proxy_pickler(rt, this);
-    let snapshot: Vec<(usize, Value)> = payload(&pickler)
-        .memo
-        .borrow()
-        .entries
-        .values()
-        .copied()
-        .collect();
+    let snapshot: Vec<(usize, Value)> = payload(&pickler).memo.borrow().entries.values().collect();
     let result = dict::new(rt)?;
     let mapping = Gc::<dict::Dict>::downcast(result).expect("dict");
     // The snapshot's objects stay alive through the pickler's traced memo.

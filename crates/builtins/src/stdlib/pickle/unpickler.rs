@@ -17,8 +17,8 @@ use vm::VmThread;
 use super::{
     EXTENSION_CACHE, HIGHEST_PROTOCOL, IMPORT_MAPPING_2TO3, INVERTED_REGISTRY, LoadOptions,
     NAME_MAPPING_2TO3, UNPICKLER_MEMO_PROXY_TYPE, UNPICKLER_TYPE, UNPICKLING_ERROR, bind,
-    call_method_named, load_options, raise_with_context, registered, repr_text,
-    state, state_dict, unpickling_error, vm,
+    call_method_named, load_options, raise_with_context, registered, repr_text, state, state_dict,
+    unpickling_error, vm,
 };
 
 /// `PREFETCH`: bytes requested from `peek()` when it is available.
