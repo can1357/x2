@@ -36,10 +36,6 @@ struct LargeObject {
     frozen: bool,
     /// Registered for finalization.
     registered: bool,
-    /// Kept young by the current minor collection ([`LargeObjects::keep_young`]).
-    kept: bool,
-    /// Kept young by an earlier minor collection: the next one that finds it promotes it.
-    aged: bool,
 }
 
 impl LargeObject {
@@ -147,8 +143,6 @@ impl LargeObjects {
             old: false,
             frozen: false,
             registered: false,
-            kept: false,
-            aged: false,
         };
         self.objects.insert(start, object);
         Ok((base, dirty))
@@ -271,11 +265,6 @@ impl LargeObjects {
         if object.old && skip_old {
             return Some((true, false));
         }
-        if mem::take(&mut object.kept) {
-            // Kept young as a root's alone, and now reached from a heap object too: marked
-            // anew, so that it is promoted with what refers to it.
-            return Some((false, true));
-        }
         Some((object.old, !mem::replace(&mut object.marked, true)))
     }
 
@@ -352,10 +341,6 @@ impl LargeObjects {
             };
             debug_assert!(survives || !object.frozen, "a frozen object was not kept");
             let size = object.used;
-            if survives && mem::take(&mut object.kept) {
-                // Kept young by this minor: it survives unpromoted.
-                continue;
-            }
             if survives {
                 census.objects += 1;
                 census.bytes += size;
@@ -443,42 +428,6 @@ impl LargeObjects {
         for object in self.objects.values_mut() {
             object.frozen = false;
         }
-    }
-
-    /// Whether the large object starting at `addr` may stay young through the current minor
-    /// collection: young, never kept young before, unmarked so far, neither frozen nor
-    /// registered for finalization.
-    pub fn may_stay_young(&self, addr: usize) -> bool {
-        addr >= self.low
-            && addr < self.high
-            && self.objects.get(&addr).is_some_and(|object| {
-                !object.old
-                    && !object.aged
-                    && !object.marked
-                    && !object.frozen
-                    && !object.registered
-            })
-    }
-
-    /// Marks the young large object starting at `addr` so that the current minor collection
-    /// keeps it without promoting it; true when it was not marked yet.
-    pub fn keep_young(&mut self, addr: usize) -> bool {
-        let Some(object) = self.objects.get_mut(&addr) else {
-            return false;
-        };
-        if object.old || mem::replace(&mut object.marked, true) {
-            return false;
-        }
-        object.kept = true;
-        object.aged = true;
-        true
-    }
-
-    /// Whether the current minor collection keeps the large object starting at `addr` young.
-    pub fn is_kept(&self, addr: usize) -> bool {
-        addr >= self.low
-            && addr < self.high
-            && self.objects.get(&addr).is_some_and(|object| object.kept)
     }
 
     /// Unmarks every large object (an abandoned marking cycle).

@@ -23,7 +23,7 @@ use core::slice;
 use core::time::Duration;
 use std::time::Instant;
 
-use abi::{GcFlags, GcHeader, ObjKind, Value};
+use abi::{GcFlags, GcHeader, Value};
 
 use super::{Heap, HeapStats, PAUSE_BUCKETS, update_flags};
 use crate::arena::{Census, Scope};
@@ -266,14 +266,6 @@ impl Liveness<'_> {
     #[inline]
     pub fn is_object_live(&self, object: NonNull<GcHeader>) -> bool {
         self.heap.survives(object.addr().get(), self.scope)
-    }
-
-    /// Whether `object` survives this minor collection young: a large buffer or byte string
-    /// only roots reached, which the next minor collection may free. A table that forgets
-    /// its entries for objects that survive a minor (as old ones can no longer die in a
-    /// minor) keeps the entry of such an object. Always false in a major collection.
-    pub fn stays_young(&self, object: NonNull<GcHeader>) -> bool {
-        self.scope == Scope::Young && self.heap.large.is_kept(object.addr().get())
     }
 }
 
@@ -525,54 +517,24 @@ impl Heap {
         for &object in &self.saved {
             tracer.object(object.as_ptr());
         }
-        let deferred = self.defer_young_large_roots(&mut tracer);
         let mut remembered = mem::take(self.remembered.get_mut());
-        // The young large children of remembered owners that may stay young, with their
-        // owner's index.
-        let mut held = Vec::new();
-        for (index, &owner) in remembered.iter().enumerate() {
-            let start = tracer.len();
+        for &owner in &remembered {
             self.trace_children(owner, &mut tracer);
-            tracer.retain_from(start, |child| {
-                let defer = self.may_stay_young_large(child);
-                if defer {
-                    held.push((child, index));
-                }
-                !defer
-            });
         }
         self.trace_dirty_cards(Scope::Young, &mut tracer);
-        self.mark(&mut tracer, Scope::Young, usize::MAX);
-        let deferred: Vec<NonNull<GcHeader>> = deferred
-            .into_iter()
-            .chain(held.iter().map(|&(child, _)| child))
-            .collect();
-        self.keep_young_large_roots(&deferred, &mut tracer);
         self.mark(&mut tracer, Scope::Young, usize::MAX);
         self.sweep_weak(Scope::Young);
         self.queue_dead_finalizers(Scope::Young, &mut tracer);
         self.mark(&mut tracer, Scope::Young, usize::MAX);
         self.sweep_after_finalizers(Scope::Young);
         self.tracer = tracer;
-        // An owner of an object kept young stays remembered through the next minor, which
-        // then finds the object through it (and promotes it), or frees it once the owner
-        // dropped it.
-        let mut carried = vec![false; remembered.len()];
-        for &(child, index) in &held {
-            carried[index] |= self.large.is_kept(child.addr().get());
-        }
-        let mut index = 0;
-        remembered.retain(|&owner| {
-            let carry = carried[index];
-            index += 1;
-            if !carry {
-                // SAFETY: remembered owners are old, so a minor never frees them.
-                unsafe {
-                    update_flags(owner, rewatch);
-                }
+        for &owner in &remembered {
+            // SAFETY: remembered owners are old, so a minor never frees them.
+            unsafe {
+                update_flags(owner, rewatch);
             }
-            carry
-        });
+        }
+        remembered.clear();
         *self.remembered.get_mut() = remembered;
         let census = self.sweep(Scope::Young);
         self.stats.minor_collections += 1;
@@ -584,60 +546,6 @@ impl Heap {
         self.stats.live_bytes += census.promoted_bytes;
         self.finish_collection(census);
         self.verify_point("after a minor collection");
-    }
-
-    /// Takes off the mark stack, before a minor marks anything, the roots that are young
-    /// large buffers or byte strings no minor kept young before: a large temporary alive at
-    /// one minor (a file chunk, a string being rebuilt) then dies at the next one instead of
-    /// waiting, promoted, for a major ([`Self::keep_young_large_roots`]).
-    fn defer_young_large_roots(&self, tracer: &mut Tracer) -> Vec<NonNull<GcHeader>> {
-        let mut deferred = Vec::new();
-        tracer.retain_from(0, |object| {
-            let defer = self.may_stay_young_large(object);
-            if defer {
-                deferred.push(object);
-            }
-            !defer
-        });
-        deferred
-    }
-
-    /// Whether `object` is a young large buffer or byte string that this minor may keep
-    /// young ([`crate::large::LargeObjects::may_stay_young`]).
-    fn may_stay_young_large(&self, object: NonNull<GcHeader>) -> bool {
-        self.large.may_stay_young(object.addr().get())
-            && matches!(
-                // SAFETY: a large object starts there, so its header is initialised.
-                unsafe { object.as_ref() }.kind(),
-                ObjKind::Buffer | ObjKind::Bytes
-            )
-    }
-
-    /// Keeps young, through this minor, the `deferred` objects that marking from everything
-    /// else did not reach: only roots and remembered owners refer to them, roots are
-    /// reported again by the next minor and those owners stay remembered for it, so no
-    /// promoted object refers to them unrecorded (a later store into an old object passes
-    /// the write barrier). Their children are traced as usual. A buffer
-    /// or byte string is in no weak table, and the C API keeps its bindings of objects that
-    /// stay young ([`Liveness::stays_young`]); one that marking reaches from a heap object
-    /// after all (a resurrected finalizable object) is promoted after all.
-    ///
-    /// At most one nursery budget of them stays young: the rest (an 8 MB argument tuple's
-    /// storage) is marked and promoted as before, so keeping never raises the peak by more
-    /// than one nursery.
-    fn keep_young_large_roots(&mut self, deferred: &[NonNull<GcHeader>], tracer: &mut Tracer) {
-        let mut kept = 0;
-        for &object in deferred {
-            let addr = object.addr().get();
-            let size = self.large.capacity(addr).unwrap_or(usize::MAX);
-            let fits = size <= self.config.budget_bytes.saturating_sub(kept);
-            if fits && self.large.keep_young(addr) {
-                kept += size;
-                self.trace_children(object, tracer);
-            } else {
-                tracer.object(object.as_ptr());
-            }
-        }
     }
 
     /// Starts a major cycle: pushes every root onto the mark stack. Marking proceeds in
@@ -1813,29 +1721,74 @@ mod tests {
         hide(header.addr().get())
     }
 
-    /// A large buffer that only roots reach survives its first minor young (no `OLD` flag),
-    /// dies at the next minor once the roots drop it, and is promoted by the next minor
-    /// that finds it again; one a heap object reaches is promoted at once.
+    /// A large buffer alive at a minor is promoted by it, whether only roots or a heap
+    /// object reach it; one nothing reaches is freed.
     #[test]
-    fn large_buffers_only_roots_reach_stay_young_for_one_minor() {
+    fn large_buffers_alive_at_a_minor_are_promoted() {
         let mut fixture = Fixture::small();
         let dropped = root_large_buffer(&mut fixture, 0);
-        let kept = root_large_buffer(&mut fixture, 1);
+        let rooted = root_large_buffer(&mut fixture, 1);
         let held = root_large_buffer(&mut fixture, 2);
         let buffer = fixture.roots().stack[2];
         let holder = fixture.pair(buffer, Value::NONE);
         fixture.roots().stack[2] = value(holder);
-        collect_young(&mut fixture);
-        assert!(!is_old(&fixture, dropped) && !is_old(&fixture, kept));
-        assert_eq!(flags_of(&fixture, kept), GcFlags::EMPTY);
-        assert!(is_old(&fixture, held), "a heap object reaches it");
-        assert_eq!(fixture.heap.verify(), Ok(()));
         fixture.roots().stack[0] = Value::NONE;
         collect_young(&mut fixture);
         assert_reclaimed(&fixture, dropped);
-        assert!(is_old(&fixture, kept), "promoted at its second minor");
-        assert_eq!(flags_of(&fixture, kept), GcFlags::OLD.with(GcFlags::WATCH));
+        assert!(is_old(&fixture, rooted), "only a root reaches it");
+        assert_eq!(
+            flags_of(&fixture, rooted),
+            GcFlags::OLD.with(GcFlags::WATCH)
+        );
+        assert!(is_old(&fixture, held), "a heap object reaches it");
         assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    /// "After a minor nothing is young", which barrier elision relies on: a caller that
+    /// allocated an owner before a minor stores an object it also held across that minor
+    /// into the owner without a barrier (it believes the owner young). The minor promoted
+    /// both, so the next minor, with the owner unremembered, keeps the stored object. A
+    /// collector that kept the root-only large buffer young through the first minor (the
+    /// Nov 18 05:00–06:53 keep-young rule) frees it at the second and leaves the owner
+    /// pointing at freed memory.
+    #[test]
+    fn a_store_elided_across_a_minor_keeps_its_value_alive() {
+        let mut fixture = Fixture::small();
+        let owner = root_pair(&mut fixture, int(1));
+        let buffer = root_large_buffer(&mut fixture, 1);
+        collect_young(&mut fixture);
+        assert!(is_old(&fixture, owner));
+        assert!(
+            is_old(&fixture, buffer),
+            "only a root reached it, and it is old"
+        );
+        store_without_barrier(&fixture, owner, buffer);
+        fixture.roots().stack[1] = Value::NONE;
+        scrub_stack();
+        collect_young(&mut fixture);
+        assert!(
+            fixture.heap.object_containing(unhide(buffer)).is_some(),
+            "the owner still refers to it"
+        );
+        assert_eq!(fixture.heap.verify(), Ok(()));
+    }
+
+    /// Stores the object hidden as `stored` into the second field of the pair hidden as
+    /// `owner` without a write barrier, as code that believes the owner young does.
+    #[inline(never)]
+    fn store_without_barrier(fixture: &Fixture, owner: usize, stored: usize) {
+        let owner = fixture
+            .heap
+            .object_containing(unhide(owner))
+            .expect("allocated");
+        let stored = fixture
+            .heap
+            .object_containing(unhide(stored))
+            .expect("allocated");
+        // SAFETY: the owner is an allocated pair and nothing else refers to its fields.
+        unsafe {
+            (*owner.cast::<Pair>().as_ptr()).second = value(stored);
+        }
     }
 
     /// Stores a fresh large buffer, or `None`, into the second field of the old pair hidden
@@ -1861,28 +1814,34 @@ mod tests {
         stored.map_or(0, |header| hide(header.addr().get()))
     }
 
-    /// A large buffer that only a remembered old owner holds stays young through a minor and
-    /// the owner stays remembered, so the next minor promotes the buffer if the owner still
-    /// holds it, and frees it once the owner dropped it.
+    /// A large buffer stored into an old owner (through the write barrier) while a root
+    /// also holds it is promoted by the next minor, so the owner need not stay remembered:
+    /// a later minor, after the root dropped it, still finds the buffer alive and old.
     #[test]
-    fn large_buffers_of_remembered_owners_stay_young_for_one_minor() {
+    fn large_buffers_of_remembered_owners_are_promoted_with_them() {
         let mut fixture = Fixture::small();
         let owner = root_pair(&mut fixture, int(1));
         collect_young(&mut fixture);
         assert!(is_old(&fixture, owner));
-        let dropped = store_large_buffer(&mut fixture, owner, true);
+        let stored = store_large_buffer(&mut fixture, owner, true);
+        let header = fixture
+            .heap
+            .object_containing(unhide(stored))
+            .expect("allocated");
+        fixture.roots().stack[1] = value(header);
+        fixture.roots().top = 2;
+        fixture.roots().high_water = 2;
         collect_young(&mut fixture);
-        assert!(!is_old(&fixture, dropped), "kept young");
-        assert!(flags_of(&fixture, owner).contains(GcFlags::REMEMBERED));
-        assert_eq!(fixture.heap.verify(), Ok(()));
-        store_large_buffer(&mut fixture, owner, false);
-        collect_young(&mut fixture);
-        assert_reclaimed(&fixture, dropped);
-        let kept = store_large_buffer(&mut fixture, owner, true);
-        collect_young(&mut fixture);
-        collect_young(&mut fixture);
-        assert!(is_old(&fixture, kept), "promoted through its owner");
+        assert!(is_old(&fixture, stored), "promoted with its owner");
         assert_eq!(flags_of(&fixture, owner), GcFlags::OLD.with(GcFlags::WATCH));
+        fixture.roots().stack[1] = Value::NONE;
+        fixture.roots().top = 1;
+        scrub_stack();
+        collect_young(&mut fixture);
+        assert!(
+            is_old(&fixture, stored),
+            "alive through its unremembered old owner"
+        );
         assert_eq!(fixture.heap.verify(), Ok(()));
     }
 

@@ -103,12 +103,7 @@ unsafe fn sweep_weak(state: *mut (), liveness: &Liveness<'_>, th: &Thread) {
                 // SAFETY: as above.
                 let native = unsafe { is_native_binding(op) };
                 if liveness.is_object_live(object) {
-                    if liveness.stays_young(object) {
-                        // A large object the minor kept young can still die in a minor: its
-                        // binding stays listed.
-                        // SAFETY: a bound headed object, unlisted above.
-                        unsafe { mirror::list_push(&mut state.young, op) };
-                    } else if native {
+                    if native {
                         // SAFETY: as above.
                         unsafe { mirror::list_push(&mut state.natives, op) };
                     }

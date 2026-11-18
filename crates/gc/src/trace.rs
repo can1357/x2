@@ -165,29 +165,6 @@ impl Tracer {
         &self.pending
     }
 
-    /// Number of reported references not taken yet.
-    pub(crate) const fn len(&self) -> usize {
-        self.pending.len()
-    }
-
-    /// Keeps only those of the reported references not taken yet from position `start` on
-    /// that `keep` accepts.
-    pub(crate) fn retain_from(
-        &mut self,
-        start: usize,
-        mut keep: impl FnMut(NonNull<GcHeader>) -> bool,
-    ) {
-        let mut write = start;
-        for read in start..self.pending.len() {
-            let object = self.pending[read];
-            if keep(object) {
-                self.pending[write] = object;
-                write += 1;
-            }
-        }
-        self.pending.truncate(write);
-    }
-
     /// Takes every reported reference not taken yet, in the order they were reported.
     pub(crate) fn drain(&mut self) -> impl Iterator<Item = NonNull<GcHeader>> + '_ {
         self.pending.drain(..)
