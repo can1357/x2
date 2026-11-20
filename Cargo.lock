@@ -51,6 +51,7 @@ dependencies = [
  "capi",
  "compiler",
  "frontend",
+ "gc",
  "jit",
  "libc",
  "vm",
