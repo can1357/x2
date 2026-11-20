@@ -80,7 +80,7 @@ fn import_hook(rt: &mut Rt, name: Value) -> PyResult<Value> {
         dict::setitem(rt, mapping, name, callable)?;
     }
     let name = string::from_str(rt, "BuiltinNamespace")?;
-    let bases = rt.consts.empty_tuple;
+    let bases = rt.shared_mut().consts.empty_tuple;
     let metatype = rt.ty(BuiltinType::Type);
     let class = typeops::call_type(rt, metatype, &[name, bases, namespace], Value::NONE)?;
     call::call(rt, class, &[], Value::NONE)
@@ -205,10 +205,13 @@ fn list_and_reverse_iterator_states_match_cpython_exhaustion_and_revival() {
 fn tuple_string_and_byte_iterator_state_clamping_and_exhausted_reductions() {
     let mut runtime = runtime();
     let rt = &mut *runtime;
-    support::with_roots(rt, 3, |rt, roots| {
-        roots[0] = tuple::from_slice(rt, &[integer(1), integer(2)]).expect("tuple");
-        roots[1] = string::from_str(rt, "ab").expect("string");
-        roots[2] = objects::bytes::from_bytes(rt, b"ab").expect("bytes");
+    abi::rooted(rt, 3, |rt, roots| {
+        roots.set(
+            0,
+            tuple::from_slice(rt, &[integer(1), integer(2)]).expect("tuple"),
+        );
+        roots.set(1, string::from_str(rt, "ab").expect("string"));
+        roots.set(2, objects::bytes::from_bytes(rt, b"ab").expect("bytes"));
         for value in roots.iter().copied() {
             let iterator = container::iter(rt, value).expect("iterator");
             method(rt, iterator, "__setstate__", &[integer(-5)]).expect("negative clamps to zero");
@@ -220,9 +223,9 @@ fn tuple_string_and_byte_iterator_state_clamping_and_exhausted_reductions() {
             let arguments = Gc::<Tuple>::downcast(tuple::item(reduction, 1)).expect("arguments");
             let empty = tuple::item(arguments, 0);
             if value.is_str() {
-                assert_eq!(empty, rt.consts.empty_str);
+                assert_eq!(empty, rt.shared().consts.empty_str);
             } else {
-                assert_eq!(empty, rt.consts.empty_tuple);
+                assert_eq!(empty, rt.shared().consts.empty_tuple);
             }
         }
     });
@@ -287,7 +290,7 @@ fn callable_iterators_reduce_the_callable_and_sentinel_but_have_no_setstate() {
     let reduction = reduced(rt, iterator);
     let args = Gc::<Tuple>::downcast(tuple::item(reduction, 1)).expect("args");
     assert_eq!(tuple::len(args), 1);
-    assert_eq!(tuple::item(args, 0), rt.consts.empty_tuple);
+    assert_eq!(tuple::item(args, 0), rt.shared().consts.empty_tuple);
     let name = string::from_str(rt, "__setstate__").expect("name");
     assert_eq!(
         attribute::getattr_opt(rt, iterator, name).expect("lookup"),

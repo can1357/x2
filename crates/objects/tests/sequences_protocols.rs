@@ -176,10 +176,13 @@ fn slice_and_integer_index_callbacks_read_the_mutated_length() {
 fn string_bytes_and_tuple_iterators_return_items_and_remaining_lengths() {
     let mut runtime = support::Runtime::new();
     let rt = &mut *runtime;
-    support::with_roots(rt, 3, |rt, roots| {
-        roots[0] = string::from_str(rt, "a😀").expect("str");
-        roots[1] = objects::bytes::from_bytes(rt, &[0, 255]).expect("bytes");
-        roots[2] = tuple::from_slice(rt, &[integer(5), integer(6)]).expect("tuple");
+    abi::rooted(rt, 3, |rt, roots| {
+        roots.set(0, string::from_str(rt, "a😀").expect("str"));
+        roots.set(1, objects::bytes::from_bytes(rt, &[0, 255]).expect("bytes"));
+        roots.set(
+            2,
+            tuple::from_slice(rt, &[integer(5), integer(6)]).expect("tuple"),
+        );
         for value in roots.iter().copied() {
             let iterator = container::iter(rt, value).expect("iter");
             assert_eq!(

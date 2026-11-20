@@ -33,10 +33,37 @@ const INLINE_ARGS: usize = 8;
 /// `callable(*args, **kwargs)`; `kwnames` is a `tuple` naming the trailing `args` passed by
 /// keyword, or `Value::NONE` (vectorcall layout, see [`crate::runtime::CallHook`]).
 pub fn call(rt: &mut Rt, callable: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
+    call_impl::<false>(rt, callable, args, kwnames)
+}
+
+/// As [`call`], certifying the call window only for the immediate native callee.
+///
+/// # Safety
+/// This must be a direct dispatch from a published bytecode call site that precisely
+/// roots the callee, arguments and keyword names. Native-to-native calls use [`call`].
+pub unsafe fn call_from_frame(
+    rt: &mut Rt,
+    callable: Value,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
+    call_impl::<true>(rt, callable, args, kwnames)
+}
+
+fn call_impl<const FROM_FRAME: bool>(
+    rt: &mut Rt,
+    callable: Value,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
     if callable.is_func() {
         return rt.call_kw(callable, args, kwnames);
     }
     if let Some(native) = Gc::<NativeFunction>::downcast(callable) {
+        if FROM_FRAME {
+            // SAFETY: only call_from_frame sets FROM_FRAME; the immediate call is rooted.
+            return unsafe { descr::call_native_from_frame(rt, native, args, kwnames) };
+        }
         return descr::call_native(rt, native, args, kwnames);
     }
     if let Some(bound) = Gc::<BoundMethod>::downcast(callable) {
@@ -98,17 +125,17 @@ pub fn call_method_value(
     args: &[Value],
     kwnames: Value,
 ) -> PyResult<Value> {
+    // A resolved native wrapper or method descriptor already tells us how to bind.
+    // Receiver and arity mismatches still take the generic path, which raises.
+    if kwnames.is_none()
+        && let Some(NativeEntry::Unbound { def, owner }) = descr::native_entry(method)
+        && descr::receiver_fits(rt.type_of(self_), owner)
+        && let Some(result) = descr::call_def(rt, def, self_, args)
+    {
+        return result;
+    }
     let method_type = rt.type_of(method);
     if method_type.has_flags(TypeFlags::METHOD_DESCRIPTOR) {
-        // A native slot method of the receiver's own family runs its body directly; arity
-        // mismatches and foreign receivers take the generic path, which raises.
-        if kwnames.is_none()
-            && let Some(NativeEntry::Unbound { def, owner }) = descr::native_entry(method)
-            && descr::receiver_fits(rt.type_of(self_), owner)
-            && let Some(result) = descr::call_def(rt, def, self_, args)
-        {
-            return result;
-        }
         return call_with_self(rt, method, self_, args, kwnames);
     }
     if let Some(get) = method_type.slot(Slot::Get) {

@@ -59,19 +59,25 @@ fn percent_text_conversions_truncate_code_points_not_utf8() {
 #[test]
 fn bytes_and_bytearray_percent_preserve_binary_results() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 4, |rt, roots| {
-        roots[0] = bytes::from_bytes(rt, b"%b:%04x:%a").expect("template");
-        roots[1] = bytes::from_bytes(rt, &[0, 255]).expect("binary arg");
-        roots[2] = string::from_str(rt, "é").expect("repr arg");
-        roots[3] = tuple::from_slice(rt, &[roots[1], Value::int(15).expect("int"), roots[2]])
-            .expect("args");
+    abi::rooted(&mut *runtime, 4, |rt, roots| {
+        roots.set(0, bytes::from_bytes(rt, b"%b:%04x:%a").expect("template"));
+        roots.set(1, bytes::from_bytes(rt, &[0, 255]).expect("binary arg"));
+        roots.set(2, string::from_str(rt, "é").expect("repr arg"));
+        roots.set(
+            3,
+            tuple::from_slice(rt, &[roots[1], Value::int(15).expect("int"), roots[2]])
+                .expect("args"),
+        );
         let result = format::percent_bytes(rt, roots[0], roots[3]).expect("bytes interpolation");
         assert_eq!(
             bytes::as_vec(result).expect("bytes"),
             b"\0\xff:000f:'\\xe9'"
         );
         let class = rt.ty(BuiltinType::ByteArray);
-        roots[0] = typeops::call_type(rt, class, &[roots[0]], Value::NONE).expect("bytearray");
+        roots.set(
+            0,
+            typeops::call_type(rt, class, &[roots[0]], Value::NONE).expect("bytearray"),
+        );
         let result =
             format::percent_bytes(rt, roots[0], roots[3]).expect("bytearray interpolation");
         assert!(rt.is_exact(result, BuiltinType::ByteArray));
@@ -103,12 +109,12 @@ fn percent_argument_count_and_unsupported_character_errors() {
         ),
         (
             "%d",
-            runtime.consts.empty_tuple,
+            runtime.shared().consts.empty_tuple,
             "TypeError: not enough arguments for format string (got 0)",
         ),
         (
             "%(a)s",
-            runtime.consts.empty_tuple,
+            runtime.shared().consts.empty_tuple,
             "TypeError: format requires a mapping, not tuple",
         ),
         (
@@ -138,23 +144,26 @@ fn percent_argument_count_and_unsupported_character_errors() {
 #[test]
 fn fields_resolve_indices_keywords_conversions_and_nested_specs() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 5, |rt, roots| {
-        roots[0] = list::from_slice(
-            rt,
-            &[Value::int(10).expect("int"), Value::int(20).expect("int")],
-        )
-        .expect("list");
-        roots[1] = dict::new(rt).expect("kwargs");
+    abi::rooted(&mut *runtime, 5, |rt, roots| {
+        roots.set(
+            0,
+            list::from_slice(
+                rt,
+                &[Value::int(10).expect("int"), Value::int(20).expect("int")],
+            )
+            .expect("list"),
+        );
+        roots.set(1, dict::new(rt).expect("kwargs"));
         let map = Gc::<Dict>::downcast(roots[1]).expect("dict");
-        roots[2] = string::from_str(rt, "name").expect("key");
-        roots[3] = string::from_str(rt, "é").expect("value");
+        roots.set(2, string::from_str(rt, "name").expect("key"));
+        roots.set(3, string::from_str(rt, "é").expect("value"));
         dict::setitem(rt, map, roots[2], roots[3]).expect("keyword");
         let fmt = template(rt, "{0[1]}:{name!a}");
         let result = format::str_format(rt, fmt, &roots[..1], roots[1]).expect("field traversal");
         assert_eq!(support::text(result), "20:'\\xe9'");
-        roots[0] = Value::from_f64(1.25);
-        roots[1] = Value::int(8).expect("width");
-        roots[2] = Value::int(3).expect("precision");
+        roots.set(0, Value::from_f64(1.25));
+        roots.set(1, Value::int(8).expect("width"));
+        roots.set(2, Value::int(3).expect("precision"));
         let fmt = template(rt, "{0:0{1}.{2}f}");
         let result =
             format::str_format(rt, fmt, &roots[..3], Value::MISSING).expect("nested specs");
@@ -163,7 +172,7 @@ fn fields_resolve_indices_keywords_conversions_and_nested_specs() {
         let result =
             format::str_format(rt, fmt, &roots[3..4], Value::MISSING).expect("escaped braces");
         assert_eq!(support::text(result), "{'é'}");
-        roots[0] = complex::new(rt, 1.0, 2.0).expect("complex");
+        roots.set(0, complex::new(rt, 1.0, 2.0).expect("complex"));
         let fmt = template(rt, "{0.real:+.1f}");
         let result =
             format::str_format(rt, fmt, &roots[..1], Value::MISSING).expect("attribute field");
@@ -220,21 +229,33 @@ fn mutate_mapping(rt: &mut Rt, map: Value, _spec: Value) -> PyResult<Value> {
 #[test]
 fn format_map_reacquires_values_after_format_callback_mutates_mapping() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 8, |rt, roots| {
-        roots[0] = dict::new(rt).expect("mapping");
-        roots[1] = dict::new(rt).expect("class namespace");
-        roots[2] = descr::new_native_function(rt, &MUTATING_FORMAT, roots[0]).expect("callback");
+    abi::rooted(&mut *runtime, 8, |rt, roots| {
+        roots.set(0, dict::new(rt).expect("mapping"));
+        roots.set(1, dict::new(rt).expect("class namespace"));
+        roots.set(
+            2,
+            descr::new_native_function(rt, &MUTATING_FORMAT, roots[0]).expect("callback"),
+        );
         let key = string::from_str(rt, "__format__").expect("slot name");
         let namespace = Gc::<Dict>::downcast(roots[1]).expect("dict");
         dict::setitem(rt, namespace, key, roots[2]).expect("slot");
-        roots[3] = string::from_str(rt, "MutatingFormatter").expect("class name");
+        roots.set(
+            3,
+            string::from_str(rt, "MutatingFormatter").expect("class name"),
+        );
         let object = rt.ty(BuiltinType::Object).value(rt);
-        roots[4] = tuple::from_slice(rt, &[object]).expect("bases");
+        roots.set(4, tuple::from_slice(rt, &[object]).expect("bases"));
         let class = rt.ty(BuiltinType::Type);
-        roots[5] = typeops::call_type(rt, class, &[roots[3], roots[4], roots[1]], Value::NONE)
-            .expect("class");
+        roots.set(
+            5,
+            typeops::call_type(rt, class, &[roots[3], roots[4], roots[1]], Value::NONE)
+                .expect("class"),
+        );
         let class = Gc::downcast(roots[5]).expect("type");
-        roots[6] = typeops::call_type(rt, class, &[], Value::NONE).expect("instance");
+        roots.set(
+            6,
+            typeops::call_type(rt, class, &[], Value::NONE).expect("instance"),
+        );
         let map = Gc::<Dict>::downcast(roots[0]).expect("dict");
         let key = string::from_str(rt, "first").expect("key");
         dict::setitem(rt, map, key, roots[6]).expect("first");

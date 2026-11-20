@@ -45,6 +45,15 @@ unsafe impl HeapObject for Slice {
     }
 }
 
+impl Slice {
+    /// Byte offset of the start value, for the JIT.
+    pub const START_OFFSET: usize = core::mem::offset_of!(Self, start);
+    /// Byte offset of the stop value, for the JIT.
+    pub const STOP_OFFSET: usize = core::mem::offset_of!(Self, stop);
+    /// Byte offset of the step value, for the JIT.
+    pub const STEP_OFFSET: usize = core::mem::offset_of!(Self, step);
+}
+
 /// Registers slice storage and methods.
 pub fn init(rt: &mut Rt) -> PyResult<()> {
     rt.register_kind::<Slice>();

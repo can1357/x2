@@ -531,7 +531,7 @@ fn translate_init(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResu
 fn unicode_str(rt: &mut Rt, this: Value, kind: UnicodeKind) -> PyResult<Value> {
     let instance = receiver(this);
     if instance.detail(1).get().is_unbound() {
-        return Ok(rt.consts.empty_str);
+        return Ok(rt.shared.get_mut().consts.empty_str);
     }
     // As CPython, `str()` of the reason and the encoding come first; they may run Python
     // code that changes `object`, which is read only afterwards.

@@ -10,13 +10,13 @@ fn builds_zeroed_bytes_and_reuses_singletons() {
     let mut runtime = support::Runtime::new();
     let rt = &mut *runtime;
     let empty = bytes::from_fn(rt, 0, |data| assert!(data.is_empty())).expect("empty");
-    assert_eq!(empty, rt.consts.empty_bytes);
+    assert_eq!(empty, rt.shared().consts.empty_bytes);
     let one = bytes::from_fn(rt, 1, |data| {
         assert_eq!(data, &[0]);
         data[0] = 255;
     })
     .expect("one byte");
-    assert_eq!(one, rt.consts.single_bytes[255]);
+    assert_eq!(one, rt.shared().consts.single_bytes[255]);
     let value = bytes::from_fn(rt, 4, |data| {
         assert_eq!(data, &[0, 0, 0, 0]);
         data[1] = 65;

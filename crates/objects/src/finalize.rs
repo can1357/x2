@@ -42,7 +42,7 @@ impl Rt {
     /// If `value` is not a heap object.
     pub fn register_finalizer(&mut self, value: Value) {
         let object = object_of(value).expect("only heap objects are finalized");
-        self.heap.register_finalizer(object);
+        self.shared.get_mut().heap.register_finalizer(object);
     }
 
     /// Withdraws `value` (a heap object) from finalization because its state needs no
@@ -56,7 +56,7 @@ impl Rt {
     /// If `value` is not a heap object.
     pub fn unregister_finalizer(&mut self, value: Value) {
         let object = object_of(value).expect("only heap objects are finalized");
-        self.heap.unregister_finalizer(object);
+        self.shared.get_mut().heap.unregister_finalizer(object);
     }
 }
 

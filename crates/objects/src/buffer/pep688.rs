@@ -92,7 +92,11 @@ fn special(rt: &mut Rt, value: Value, name: &'static str) -> PyResult<Option<Val
     Ok(mro::lookup(rt.type_of(value), key))
 }
 
-fn native_wrapper(ty: Gc<Type>, method: Value) -> bool {
+fn native_wrapper(
+    ty: Gc<Type>,
+    method: Value,
+    slot: fn(&mut Rt, Value, Value) -> PyResult<Value>,
+) -> bool {
     let Some(function) = Gc::<NativeFunction>::downcast(method) else {
         return false;
     };
@@ -103,10 +107,7 @@ fn native_wrapper(ty: Gc<Type>, method: Value) -> bool {
         return false;
     }
     match function.def().kind {
-        MethodKind::Method(NativeFn::OneArg(f)) => ptr::fn_addr_eq(
-            f,
-            dunder_buffer as fn(&mut Rt, Value, Value) -> PyResult<Value>,
-        ),
+        MethodKind::Method(NativeFn::OneArg(f)) => ptr::fn_addr_eq(f, slot),
         _ => false,
     }
 }
@@ -123,7 +124,7 @@ pub(super) fn python_method(
         return Ok(None);
     }
     let method = special(rt, value, "__buffer__")?;
-    Ok(method.filter(|method| native.is_none() || !native_wrapper(ty, *method)))
+    Ok(method.filter(|method| native.is_none() || !native_wrapper(ty, *method, dunder_buffer)))
 }
 
 pub(super) fn supports(rt: &mut Rt, value: Value) -> PyResult<bool> {
@@ -223,17 +224,21 @@ fn release_records(rt: &mut Rt, records: &[PythonExport]) {
                 let owner = wrapper.owner.get();
                 let view = wrapper.view.get();
                 let result = special(rt, owner, "__release_buffer__").and_then(|method| {
+                    // An inherited slot descriptor is not a Python release callback. The
+                    // returned view still owns its own acquisition and releases it itself.
+                    let method = method.filter(|method| {
+                        !native_wrapper(rt.type_of(owner), *method, dunder_release_buffer)
+                    });
                     method.map_or(Ok(Value::NONE), |method| {
                         call::call_method_value(rt, method, owner, &[view], Value::NONE)
                     })
                 });
                 if result.is_err() {
-                    let exception = rt.take_exception();
                     let message = format!(
                         "Exception ignored in __release_buffer__ of {}",
                         rt.type_name(owner)
                     );
-                    rt.report_unraisable(exception, owner, &message);
+                    rt.report_pending_unraisable(Value::NONE, &message);
                 }
                 wrapper.owner.set_immediate(Value::NONE);
                 wrapper.view.set_immediate(Value::NONE);

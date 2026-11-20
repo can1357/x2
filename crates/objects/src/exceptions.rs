@@ -8,7 +8,7 @@ mod special;
 
 use core::{ptr, slice};
 
-use abi::{GcHeader, ObjKind, RootRange, Value};
+use abi::{GcHeader, ObjKind, Value, rooted};
 use gc::Tracer;
 
 use crate::attribute;
@@ -151,16 +151,16 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
         rt.set_builtin_methods(id, methods);
     }
     let class = rt.ty(BuiltinType::MemoryError);
-    let empty = rt.consts.empty_tuple;
+    let empty = rt.shared.get_mut().consts.empty_tuple;
     let emergency = allocate(rt, class, empty)?;
-    rt.consts.memory_error = emergency.value(rt);
+    rt.shared.get_mut().consts.memory_error = emergency.value(rt);
     Ok(())
 }
 
 /// Constructs a lazy error without using builtin slot tables; emergency memory errors never allocate.
 pub fn materialize(rt: &mut Rt, class: Gc<Type>, arg: ErrArg) -> PyResult<Value> {
     if class == rt.ty(BuiltinType::MemoryError) {
-        return Ok(rt.consts.memory_error);
+        return Ok(rt.shared.get_mut().consts.memory_error);
     }
     match arg {
         ErrArg::Empty => construct(rt, class, &[]),
@@ -177,9 +177,9 @@ pub fn materialize(rt: &mut Rt, class: Gc<Type>, arg: ErrArg) -> PyResult<Value>
             let Some(args_tuple) = Gc::<Tuple>::downcast(args) else {
                 return Err(rt.raise(Exc::TypeError, "exception arguments must be a tuple"));
             };
-            with_values(rt, tuple::len(args_tuple), |rt, values| {
-                for (index, slot) in values.iter_mut().enumerate() {
-                    *slot = item(rt, args, index)?;
+            rooted(rt, tuple::len(args_tuple), |rt, values| {
+                for (index, slot) in values.cells().iter().enumerate() {
+                    slot.set(item(rt, args, index)?);
                 }
                 construct(rt, class, values)
             })
@@ -210,7 +210,7 @@ fn construct(rt: &mut Rt, class: Gc<Type>, args: &[Value]) -> PyResult<Value> {
         }
         return Ok(instance.value(rt));
     }
-    let empty = rt.consts.empty_tuple;
+    let empty = rt.shared.get_mut().consts.empty_tuple;
     let instance = allocate(rt, class, empty)?;
     special::initialize(rt, instance, args, Value::NONE)?;
     Ok(instance.value(rt))
@@ -249,6 +249,23 @@ fn allocate(rt: &mut Rt, class: Gc<Type>, args: Value) -> PyResult<Gc<Exception>
         instance.detail(3).set_immediate(small_int(0));
     }
     Ok(instance)
+}
+
+/// Reads and validates a `UnicodeDecodeError`'s native input after an error callback.
+pub fn decode_error_object(rt: &mut Rt, error: Value) -> PyResult<Gc<crate::bytes::Bytes>> {
+    if !is_subtype(rt, rt.type_of(error), BuiltinType::UnicodeDecodeError) {
+        return Err(rt.raise(Exc::TypeError, "expected UnicodeDecodeError"));
+    }
+    let object = receiver(error).detail(1).get();
+    if object.is_unbound() {
+        return Err(rt.raise(Exc::TypeError, "UnicodeError 'object' attribute is not set"));
+    }
+    Gc::downcast(object).ok_or_else(|| {
+        rt.raise(
+            Exc::TypeError,
+            "UnicodeError 'object' attribute must be a bytes",
+        )
+    })
 }
 
 fn receiver(value: Value) -> Gc<Exception> {
@@ -424,7 +441,7 @@ fn base_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let args = receiver(this).args.get();
     let count = tuple::len(Gc::<Tuple>::downcast(args).expect("args is always a tuple"));
     match count {
-        0 => Ok(rt.consts.empty_str),
+        0 => Ok(rt.shared.get_mut().consts.empty_str),
         1 => {
             let arg = item(rt, args, 0)?;
             repr::to_str(rt, arg)
@@ -597,6 +614,7 @@ fn set_traceback(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()>
     let value = required(rt, value, "__traceback__")?;
     if !value.is_none()
         && !rt
+            .shared()
             .traceback_type
             .is_some_and(|ty| mro::is_subtype(rt.type_of(value), ty))
     {
@@ -691,17 +709,6 @@ fn item(rt: &mut Rt, sequence: Value, index: usize) -> PyResult<Value> {
     container::getitem(rt, sequence, index)
 }
 
-fn with_values<R>(rt: &mut Rt, count: usize, body: impl FnOnce(&mut Rt, &mut [Value]) -> R) -> R {
-    let mut values = vec![Value::NONE; count];
-    let mut roots = RootRange::new(values.as_ptr(), values.len());
-    // SAFETY: values never resizes and roots stays at this address until unlinked below.
-    unsafe { rt.th.link_roots(&raw mut roots) };
-    let result = body(rt, &mut values);
-    // SAFETY: linked above; no path returns before this unlink.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
-    result
-}
-
 fn iterable_tuple(rt: &mut Rt, iterable: Value) -> PyResult<Value> {
     if iterable.is_tuple() {
         return Ok(iterable);
@@ -709,9 +716,9 @@ fn iterable_tuple(rt: &mut Rt, iterable: Value) -> PyResult<Value> {
     let collected = list::from_slice(rt, &[])?;
     let collected_list = Gc::<List>::downcast(collected).expect("new list");
     list::extend(rt, collected_list, iterable)?;
-    with_values(rt, list::len(collected_list), |rt, values| {
-        for (index, slot) in values.iter_mut().enumerate() {
-            *slot = item(rt, collected, index)?;
+    rooted(rt, list::len(collected_list), |rt, values| {
+        for (index, slot) in values.cells().iter().enumerate() {
+            slot.set(item(rt, collected, index)?);
         }
         tuple::from_slice(rt, values)
     })

@@ -80,7 +80,7 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
 
 /// Constructs a sequence iterator of the requested builtin iterator type.
 pub fn new(rt: &mut Rt, ty: Gc<Type>, seq: Value) -> PyResult<Value> {
-    let index = if ty == rt.ty(BuiltinType::ListReverseIterator) {
+    let index = if ty.builtin.get() == Some(BuiltinType::ListReverseIterator) {
         let list = Gc::<List>::downcast(seq).expect("reverse list iterator source");
         list::len(list).wrapping_sub(1)
     } else {
@@ -95,7 +95,7 @@ pub fn new(rt: &mut Rt, ty: Gc<Type>, seq: Value) -> PyResult<Value> {
         (&raw mut (*fields).sequence).write(ValueCell::new(seq));
         (&raw mut (*fields).index).write(Cell::new(index));
     }
-    rt.barrier(iterator);
+    // No safepoint between allocation and initialization: the iterator is still young.
     Ok(iterator.value(rt))
 }
 
@@ -190,7 +190,7 @@ pub fn str_next(rt: &Rt, iterator: Gc<SeqIter>) -> Option<Option<Value>> {
         iterator.sequence.set_immediate(Value::NONE);
         return Some(None);
     };
-    let item = rt.consts.latin1_chars[usize::from(unit)];
+    let item = rt.shared.get().consts.latin1_chars[usize::from(unit)];
     if item.is_unbound() {
         return None;
     }
@@ -360,8 +360,10 @@ fn reduce_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
         Some(BuiltinType::ListIterator | BuiltinType::ListReverseIterator) => {
             list::from_slice(rt, &[])?
         }
-        Some(BuiltinType::StrAsciiIterator | BuiltinType::StrIterator) => rt.consts.empty_str,
-        _ => rt.consts.empty_tuple,
+        Some(BuiltinType::StrAsciiIterator | BuiltinType::StrIterator) => {
+            rt.shared.get_mut().consts.empty_str
+        }
+        _ => rt.shared.get_mut().consts.empty_tuple,
     };
     let args = tuple::from_slice(rt, &[empty])?;
     tuple::from_slice(rt, &[constructor, args])
@@ -408,7 +410,7 @@ fn callable_reduce_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let fields = rt.fields(this).expect("callable iterator fields");
     let callable = fields.get(0);
     let args = if callable.is_none() {
-        let empty = rt.consts.empty_tuple;
+        let empty = rt.shared.get_mut().consts.empty_tuple;
         tuple::from_slice(rt, &[empty])?
     } else {
         tuple::from_slice(rt, &[callable, fields.get(1)])?

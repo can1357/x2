@@ -105,8 +105,8 @@ const fn header(ty: Gc<Type>) -> NonNull<GcHeader> {
 /// `type.__subclasses__()`: a new list of the live direct subclasses of `ty`.
 pub fn list_of(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
     let mut subclasses = Vec::new();
-    for index in 0..rt.subclasses.row_len(ty) {
-        if let Some(subclass) = rt.subclasses.get(ty, index) {
+    for index in 0..rt.shared.get_mut().subclasses.row_len(ty) {
+        if let Some(subclass) = rt.shared.get_mut().subclasses.get(ty, index) {
             subclasses.push(subclass.value(rt));
         }
     }

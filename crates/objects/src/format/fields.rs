@@ -62,7 +62,7 @@ fn take(text: Gc<Str>, cursor: &mut usize, end: usize) -> Option<u32> {
 
 fn text_value(rt: &mut Rt, text: Gc<Str>, range: Range<usize>) -> PyResult<Value> {
     if range.is_empty() {
-        return Ok(rt.consts.empty_str);
+        return Ok(rt.shared.get_mut().consts.empty_str);
     }
     let points: Vec<u32> = range
         .map(|index| string::code_point_at(text, index))

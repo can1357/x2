@@ -64,7 +64,8 @@ fn nonempty_noop_specs_preserve_the_subclass_but_empty_and_changing_specs_do_not
         let spec = string::from_str(&mut runtime, source).expect("spec");
         let result = repr::format(&mut runtime, empty, spec).expect("empty subclass");
         assert_eq!(
-            result, runtime.consts.empty_str,
+            result,
+            runtime.shared().consts.empty_str,
             "empty subclass, spec {source:?}"
         );
         assert!(
@@ -112,7 +113,7 @@ fn single_field_replacement_and_fstrings_retain_the_format_result_until_another_
     let mut runtime = support::Runtime::new();
     let class = subclass(&mut runtime, None).expect("class");
     let value = instance(&mut runtime, class, "abc");
-    let empty = runtime.consts.empty_str;
+    let empty = runtime.shared().consts.empty_str;
     for (source, same) in [
         ("{0:s}", true),
         ("{1}{0:s}", true),
@@ -186,7 +187,8 @@ fn empty_specs_canonicalize_empty_subclasses_returned_by_str_overrides() {
     let result =
         format::format_value(&mut runtime, empty, Value::UNBOUND, 0).expect("empty self result");
     assert_eq!(
-        result, runtime.consts.empty_str,
+        result,
+        runtime.shared().consts.empty_str,
         "__str__ returning the empty receiver"
     );
 
@@ -196,10 +198,11 @@ fn empty_specs_canonicalize_empty_subclasses_returned_by_str_overrides() {
         .expect("captured empty result");
     let class = subclass(&mut runtime, Some(method)).expect("empty-returning class");
     let nonempty = instance(&mut runtime, class, "abc");
-    let spec = runtime.consts.empty_str;
+    let spec = runtime.shared().consts.empty_str;
     let result = repr::format(&mut runtime, nonempty, spec).expect("empty captured result");
     assert_eq!(
-        result, runtime.consts.empty_str,
+        result,
+        runtime.shared().consts.empty_str,
         "__str__ returning a different empty subclass"
     );
 }
@@ -225,8 +228,8 @@ fn percent_writer_preserves_an_unchanged_str_subclass_conversion_and_literal_tem
         assert_eq!(support::text(result), expected);
     }
     for (values, same) in [
-        ([value, runtime.consts.empty_str], false),
-        ([runtime.consts.empty_str, value], true),
+        ([value, runtime.shared().consts.empty_str], false),
+        ([runtime.shared().consts.empty_str, value], true),
     ] {
         let args = tuple::from_slice(&mut runtime, &values).expect("args");
         let fmt = template(&mut runtime, "%s%s");
@@ -234,12 +237,12 @@ fn percent_writer_preserves_an_unchanged_str_subclass_conversion_and_literal_tem
         assert_eq!(result == value, same);
         assert_eq!(support::text(result), "abc");
     }
-    let args = runtime.consts.empty_tuple;
+    let args = runtime.shared().consts.empty_tuple;
     let fmt = Gc::<Str>::downcast(value).expect("template");
     let result = format::percent_str(&mut runtime, fmt, args).expect("literal percent template");
     assert_eq!(result, value);
     let empty = instance(&mut runtime, class, "");
     let fmt = Gc::<Str>::downcast(empty).expect("template");
     let result = format::percent_str(&mut runtime, fmt, args).expect("empty percent template");
-    assert_eq!(result, runtime.consts.empty_str);
+    assert_eq!(result, runtime.shared().consts.empty_str);
 }

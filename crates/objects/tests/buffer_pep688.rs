@@ -2,6 +2,8 @@
 
 mod support;
 
+use core::cell::Cell;
+
 use abi::Value;
 use objects::buffer::{self, BufferFlags};
 use objects::list::{self, List};
@@ -54,6 +56,21 @@ const fn bad_buffer(_rt: &mut Rt, _this: Value, _flags: Value) -> PyResult<Value
 fn bad_release(rt: &mut Rt, _this: Value, _view: Value) -> PyResult<Value> {
     Err(rt.raise(Exc::ValueError, "release failed"))
 }
+
+thread_local! {
+    static RELEASE_ERRORS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn record_release_error(rt: &mut Rt, exception: Value, object: Value, message: &str) {
+    assert!(object.is_none());
+    assert_eq!(rt.type_name(exception).to_string(), "ValueError");
+    assert_eq!(
+        message,
+        "Exception ignored in __release_buffer__ of Exporter"
+    );
+    RELEASE_ERRORS.with(|count| count.update(|n| n + 1));
+}
+
 static GET: MethodDef = MethodDef::method("__buffer__", NativeFn::OneArg(get_buffer));
 static RELEASE: MethodDef =
     MethodDef::method("__release_buffer__", NativeFn::OneArg(release_buffer));
@@ -176,6 +193,49 @@ fn derived_views_share_one_python_release_and_native_guards_release_synchronousl
 }
 
 #[test]
+fn python_get_does_not_call_an_inherited_native_release_descriptor() {
+    let mut runtime = support::Runtime::new();
+    runtime.set_unraisable_hook(|_, _, _, message| panic!("unexpected unraisable: {message}"));
+    let result = class(&mut runtime, BuiltinType::ByteArray, &[&GET]);
+    let ty = runtime.ok(result);
+    let result = bytes::from_bytes(&mut runtime, b"abc");
+    let data = runtime.ok(result);
+    for foreign in [false, true] {
+        let result = exporter(&mut runtime, ty, &[data], Value::NONE);
+        let source = runtime.ok(result);
+        let result = if foreign {
+            buffer::memoryview(&mut runtime, data)
+        } else {
+            buffer::dunder_buffer(&mut runtime, source, Value::int(0).expect("small int"))
+        };
+        let inner = runtime.ok(result);
+        let result = set(&mut runtime, source, "view", inner);
+        runtime.ok(result);
+        let result = buffer::memoryview(&mut runtime, source);
+        let outer = runtime.ok(result);
+        let result = buffer::to_vec(&mut runtime, outer);
+        assert_eq!(runtime.ok(result), b"abc");
+        let result = method(&mut runtime, outer, "release", &[]);
+        runtime.ok(result);
+
+        // The original view remains live. Only an explicit call to the inherited
+        // descriptor attempts to close it, and only when it belongs to this bytearray.
+        let result = buffer::to_vec(&mut runtime, inner);
+        assert_eq!(runtime.ok(result), b"abc");
+        let result = method(&mut runtime, source, "__release_buffer__", &[inner]);
+        if foreign {
+            runtime.expect_err(result, Exc::ValueError);
+            let result = method(&mut runtime, inner, "release", &[]);
+            runtime.ok(result);
+        } else {
+            runtime.ok(result);
+            let result = buffer::to_vec(&mut runtime, inner);
+            runtime.expect_err(result, Exc::ValueError);
+        }
+    }
+}
+
+#[test]
 fn invalid_get_results_and_release_exceptions_have_python_semantics() {
     let mut runtime = support::Runtime::new();
     let result = class(&mut runtime, BuiltinType::Object, &[&BAD_GET]);
@@ -190,7 +250,8 @@ fn invalid_get_results_and_release_exceptions_have_python_semantics() {
         "TypeError: Exporter.__buffer__() must return a memoryview, not int"
     );
     runtime.clear_exception();
-    let result = class(&mut runtime, BuiltinType::Object, &[&GET, &BAD_RELEASE]);
+    runtime.set_unraisable_hook(record_release_error);
+    let result = class(&mut runtime, BuiltinType::ByteArray, &[&GET, &BAD_RELEASE]);
     let ty = runtime.ok(result);
     let result = writable(&mut runtime);
     let (_array, inner) = runtime.ok(result);
@@ -201,6 +262,7 @@ fn invalid_get_results_and_release_exceptions_have_python_semantics() {
     let result = method(&mut runtime, view, "release", &[]);
     assert_eq!(runtime.ok(result), Value::NONE);
     assert!(!runtime.is_pending());
+    assert_eq!(RELEASE_ERRORS.with(|count| count.replace(0)), 1);
 }
 
 #[test]

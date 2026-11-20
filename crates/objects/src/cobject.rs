@@ -77,7 +77,7 @@ impl CObject {
 
 /// Registers the `CObject` family with the collector unless it is registered already.
 pub fn register(rt: &mut Rt) {
-    if rt.content_sizes[ObjKind::CObject as usize].is_none() {
+    if rt.shared.get().content_sizes[ObjKind::CObject as usize].is_none() {
         rt.register_kind::<CObject>();
     }
 }

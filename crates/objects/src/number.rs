@@ -943,7 +943,11 @@ fn number_slot(ty: Gc<Type>, slot: Slot) -> Option<Value> {
         return None;
     }
     let method = ty.slot(slot)?;
-    if sequence_method(ty, slot).is_none() {
+    if !matches!(
+        slot,
+        Slot::Add | Slot::Mul | Slot::RMul | Slot::IAdd | Slot::IMul
+    ) || !native_sequence_descriptor(ty, method)
+    {
         return Some(method);
     }
     let paired = match slot {
@@ -979,7 +983,7 @@ fn abstract_sequence(
     // A C type's own `sq_concat`/`sq_repeat` (and in-place forms) come first, as in
     // CPython, even when its `__add__`/`__mul__` is a number slot (numpy's arrays).
     if ty.has_flags(TypeFlags::C_SEQUENCE)
-        && let Some(hook) = rt.c_sequence_hook
+        && let Some(hook) = rt.shared.get().c_sequence_hook
     {
         let operation = match (op == BinOp::Add, stage == OperatorForm::InPlace) {
             (true, false) => SequenceOp::Concat,

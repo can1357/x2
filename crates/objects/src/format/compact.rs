@@ -251,7 +251,7 @@ pub(super) fn decimal(rt: &mut Rt, value: Value) -> PyResult<Value> {
     let number = value.as_int();
     let mut buffer = [0_u8; 20];
     let length = magnitude_ascii(number.unsigned_abs(), &mut buffer).len();
-    let limit = rt.int_max_str_digits;
+    let limit = rt.shared.get_mut().int_max_str_digits;
     if limit != 0 && length > limit {
         return int::repr(rt, value);
     }
@@ -279,7 +279,7 @@ fn ascii_string(rt: &mut Rt, units: &[u8]) -> PyResult<Value> {
 /// The shared one-character string of `cp`, when it exists.
 #[inline]
 fn shared_char(rt: &Rt, cp: u32) -> Option<Value> {
-    let shared = *rt.consts.latin1_chars.get(cp as usize)?;
+    let shared = *rt.shared.get().consts.latin1_chars.get(cp as usize)?;
     (!shared.is_unbound()).then_some(shared)
 }
 
@@ -343,7 +343,7 @@ const fn is_float_kind(kind: u32) -> bool {
 /// True when the runtime's integer digit limit is below the longest immediate int, so the
 /// general path checks it.
 const fn digits_limited(rt: &Rt) -> bool {
-    rt.int_max_str_digits != 0 && rt.int_max_str_digits < 20
+    rt.shared.get().int_max_str_digits != 0 && rt.shared.get().int_max_str_digits < 20
 }
 
 /// The base prefix `#` asks for with an integer presentation type.
@@ -714,7 +714,7 @@ fn join_pieces(rt: &mut Rt, pieces: &[Piece], arena: &[u8]) -> PyResult<Value> {
         maximum = maximum.max(bound);
     }
     if length == 0 {
-        return Ok(rt.consts.empty_str);
+        return Ok(rt.shared.get_mut().consts.empty_str);
     }
     let result = string::unfilled_allocation(rt, length, maximum)?;
     let mut at = 0;
@@ -994,14 +994,14 @@ fn text_field(rt: &mut Rt, value: Gc<Str>, spec: &Spec) -> PyResult<Value> {
     let pad = spec.width.saturating_sub(count);
     if pad == 0 && count == length {
         return Ok(if length == 0 {
-            rt.consts.empty_str
+            rt.shared.get_mut().consts.empty_str
         } else {
             value.value(rt)
         });
     }
     let total = count + pad;
     if total == 0 {
-        return Ok(rt.consts.empty_str);
+        return Ok(rt.shared.get_mut().consts.empty_str);
     }
     if total == 1 {
         let cp = if count == 1 {

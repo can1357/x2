@@ -176,14 +176,15 @@ impl Interned {
 /// Intern a static UTF-8 spelling, returning the canonical exact string.
 pub fn intern_static(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
     let address = spelling.as_ptr() as usize;
-    if let Some(&(length, value)) = rt.interned.statics.get(&address)
+    if let Some(&(length, value)) = rt.shared().interned.statics.get(&address)
         && length == spelling.len()
     {
         return Ok(value);
     }
     let value = intern_spelling(rt, spelling)?;
-    if rt.interned.statics.try_reserve(1).is_ok() {
-        rt.interned.statics.insert(address, (spelling.len(), value));
+    let statics = &mut rt.shared_mut().interned.statics;
+    if statics.try_reserve(1).is_ok() {
+        statics.insert(address, (spelling.len(), value));
     }
     Ok(value)
 }
@@ -191,7 +192,7 @@ pub fn intern_static(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
 fn intern_spelling(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
     if spelling.is_ascii() {
         let hash = crate::hashing::hash_bytes(rt, spelling.as_bytes());
-        let found = rt.interned.find(hash, |value| {
+        let found = rt.shared().interned.find(hash, |value| {
             let text = Gc::<Str>::downcast(value).expect("interned string");
             string::code_points(text).eq(spelling.bytes().map(u32::from))
         });
@@ -210,7 +211,7 @@ pub fn intern(rt: &mut Rt, text: Gc<Str>) -> PyResult<Value> {
     let value = string::exact(rt, text)?;
     let text = Gc::<Str>::downcast(value).expect("exact string copy");
     let hash = string::hash(rt, text);
-    let found = rt.interned.find(hash, |candidate| {
+    let found = rt.shared().interned.find(hash, |candidate| {
         let other = Gc::<Str>::downcast(candidate).expect("interned string");
         string::eq(text, other)
     });
@@ -222,17 +223,14 @@ pub fn intern(rt: &mut Rt, text: Gc<Str>) -> PyResult<Value> {
 
 fn insert(rt: &mut Rt, text: Gc<Str>, hash: i64) -> PyResult<Value> {
     let value = text.value(rt);
-    rt.interned
-        .buckets
-        .try_reserve(1)
-        .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-    if rt.interned.young.try_reserve(1).is_err() {
+    let table = &mut rt.shared_mut().interned;
+    if table.buckets.try_reserve(1).is_err() || table.young.try_reserve(1).is_err() {
         return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
     }
-    if let Entry::Vacant(slot) = rt.interned.buckets.entry(hash) {
+    if let Entry::Vacant(slot) = table.buckets.entry(hash) {
         slot.insert(value);
     } else {
-        let collisions = &mut rt.interned.collisions;
+        let collisions = &mut table.collisions;
         if collisions.try_reserve(1).is_err() {
             return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
         }
@@ -245,7 +243,7 @@ fn insert(rt: &mut Rt, text: Gc<Str>, hash: i64) -> PyResult<Value> {
         }
         values.push(value);
     }
-    rt.interned.young.push((hash, value));
+    table.young.push((hash, value));
     string::mark_interned(text, hash);
     Ok(value)
 }

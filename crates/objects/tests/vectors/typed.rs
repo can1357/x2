@@ -12,7 +12,7 @@ use objects::string::{self, Str};
 use objects::{BuiltinType, PyResult, Rt, bytes, complex, int, list, tuple};
 
 use crate::json::Json;
-use crate::support::{text, with_roots};
+use crate::support::text;
 
 /// Sign bit of a binary64.
 const SIGN: u64 = 1 << 63;
@@ -230,9 +230,9 @@ fn build_items(
     items: &[Typed],
     make: fn(&mut Rt, &[Value]) -> PyResult<Value>,
 ) -> PyResult<Value> {
-    with_roots(rt, items.len(), |rt, slots| {
-        for (slot, item) in slots.iter_mut().zip(items) {
-            *slot = item.build(rt)?;
+    abi::rooted(rt, items.len(), |rt, slots| {
+        for (slot, item) in slots.cells().iter().zip(items) {
+            slot.set(item.build(rt)?);
         }
         make(rt, slots)
     })

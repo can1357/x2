@@ -2,6 +2,7 @@
 
 use core::any::Any;
 use core::cell::{Cell, OnceCell, RefCell};
+use core::ffi::CStr;
 use core::ops::{BitOr, BitOrAssign, Deref, DerefMut};
 use core::ptr::{self, NonNull};
 use core::slice;
@@ -120,12 +121,28 @@ impl ExportCounter {
     /// native stack is scanned conservatively, as by an allocation-triggered collection.
     #[inline]
     pub fn held(&self, rt: &mut Rt) -> usize {
-        if self.active.get() != 0 {
-            rt.heap_mut().collect_young();
-            if self.active.get() != 0 {
-                rt.collect();
-            }
+        self.held_with_major(rt, Rt::collect)
+    }
+
+    /// As [`Self::held`], with a caller-supplied full collection when the minor leaves exports.
+    ///
+    /// `collect` must run a full collection without running Python. The caller must uphold
+    /// any additional rooting requirements of the collector it supplies.
+    #[inline]
+    pub fn held_with_major(&self, rt: &mut Rt, collect: impl FnOnce(&mut Rt)) -> usize {
+        if self.active.get() == 0 {
+            return 0;
         }
+        self.collect_held(rt, collect)
+    }
+
+    #[cold]
+    fn collect_held(&self, rt: &mut Rt, collect: impl FnOnce(&mut Rt)) -> usize {
+        rt.heap_mut().collect_young();
+        if self.active.get() == 0 {
+            return 0;
+        }
+        collect(rt);
         self.active.get()
     }
     /// Counts one acquisition without a lease (a C consumer's `Py_buffer`, released by
@@ -296,6 +313,31 @@ impl BufferExport {
             1,
             Dims::one(len),
             Dims::one(1),
+            access,
+            lease,
+        )
+    }
+
+    /// Constructs a pinned one-dimensional, contiguous export with a static format.
+    ///
+    /// # Safety
+    /// The span follows [`Self::bytes`]'s storage contract. `itemsize` is nonzero and
+    /// divides `len`, and `format` describes elements of `itemsize` bytes.
+    pub unsafe fn contiguous_1d(
+        data: *mut u8,
+        len: usize,
+        format: &'static str,
+        itemsize: usize,
+        access: BufferAccess,
+        lease: Option<Rc<dyn BufferLease>>,
+    ) -> Self {
+        Self::with_layout(
+            data,
+            len,
+            Cow::Borrowed(format),
+            itemsize,
+            Dims::one(len / itemsize),
+            Dims::one(itemsize as isize),
             access,
             lease,
         )
@@ -503,10 +545,75 @@ enum Order {
     F,
 }
 
+/// Layout of a writable one-dimensional export pinned by its owner's counter.
+pub struct CountedContiguousParts {
+    /// Address of the first byte; remains nonnull for an empty export.
+    pub buf: *mut u8,
+    /// Byte length of the span.
+    pub len: usize,
+    /// Bytes per element and the stride between elements.
+    pub itemsize: usize,
+    /// Static NUL-terminated element format, when requested.
+    pub format: Option<&'static CStr>,
+    /// Address of the element count, or null when dimensional metadata was not requested.
+    pub shape: *mut isize,
+    /// The owner's counter, whose address and contents outlive every pin.
+    pub counter: *const ExportCounter,
+}
+
 /// A native type's static buffer operations, installed in Type.buffer.
 pub struct BufferProcs {
     /// Produces a pinned export. `BufferExport`'s safety contract must hold for this value.
     pub get: unsafe fn(&mut Rt, Value, BufferFlags) -> PyResult<BufferExport>,
+    counted_contiguous: Option<fn(Value, BufferFlags) -> Option<CountedContiguousParts>>,
+}
+
+impl BufferProcs {
+    /// Installs a native pinned-export provider.
+    pub const fn new(
+        get: unsafe fn(&mut Rt, Value, BufferFlags) -> PyResult<BufferExport>,
+    ) -> Self {
+        Self {
+            get,
+            counted_contiguous: None,
+        }
+    }
+
+    /// Adds a direct C buffer provider for exact instances of a static native type.
+    ///
+    /// # Safety
+    /// `get` does not run Python or collect and, on success, describes the same writable,
+    /// one-dimensional contiguous buffer as the pinned-export provider. While the owner
+    /// stays alive and the owner-owned counter is raised, the backing span and its shape
+    /// pointer stay valid and the shape value does not change. `get` itself does not pin.
+    #[must_use]
+    pub const unsafe fn with_counted_contiguous(
+        mut self,
+        get: fn(Value, BufferFlags) -> Option<CountedContiguousParts>,
+    ) -> Self {
+        self.counted_contiguous = Some(get);
+        self
+    }
+}
+
+/// Gets a direct C buffer description only for an exact static native provider.
+///
+/// # Safety
+/// Keep `value` rooted and raise the returned counter before any action that may invalidate
+/// the buffer. A successful consumer must lower the counter exactly once before unrooting.
+#[inline]
+pub unsafe fn counted_contiguous(
+    rt: &Rt,
+    value: Value,
+    flags: BufferFlags,
+) -> Option<CountedContiguousParts> {
+    let ty = rt.type_of(value);
+    let procs = (ty.buffer.get()? as &dyn Any).downcast_ref::<BufferProcs>()?;
+    let get = procs.counted_contiguous?;
+    if ty.has_flags(crate::typeobj::TypeFlags::HEAP_TYPE) {
+        return None;
+    }
+    get(value, flags)
 }
 
 /// The roots an export guard links into its thread: the exporter in place, or a boxed list
@@ -1160,10 +1267,8 @@ unsafe fn export_view(rt: &mut Rt, value: Value, flags: BufferFlags) -> PyResult
     Ok(export)
 }
 
-static BYTES_PROCS: BufferProcs = BufferProcs {
-    get: bytes::buffer_export,
-};
-static VIEW_PROCS: BufferProcs = BufferProcs { get: export_view };
+static BYTES_PROCS: BufferProcs = BufferProcs::new(bytes::buffer_export);
+static VIEW_PROCS: BufferProcs = BufferProcs::new(export_view);
 
 /// Installs memoryview and the three builtin native buffer providers after family setup.
 pub fn init(rt: &mut Rt) -> PyResult<()> {

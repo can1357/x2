@@ -272,7 +272,7 @@ impl Rt {
     /// Before [`Rt::bootstrap`] has allocated it.
     #[inline(always)]
     pub fn ty(&self, builtin: BuiltinType) -> Gc<Type> {
-        self.types.0[builtin as usize].unwrap_or_else(|| unallocated(builtin))
+        self.shared.get().types.0[builtin as usize].unwrap_or_else(|| unallocated(builtin))
     }
 
     /// [`Rt::ty`] without the bootstrap check, for interpreter fast paths whose only other
@@ -282,19 +282,14 @@ impl Rt {
     /// [`Rt::bootstrap`] has completed on this runtime (it allocates every builtin type).
     #[inline(always)]
     pub unsafe fn ty_unchecked(&self, builtin: BuiltinType) -> Gc<Type> {
-        let ty = self.types.0[builtin as usize];
-        debug_assert!(
-            ty.is_some(),
-            "builtin type {builtin:?} used before bootstrap"
-        );
-        // SAFETY: the caller guarantees bootstrap ran, which fills every entry.
-        unsafe { ty.unwrap_unchecked() }
+        // SAFETY: the caller guarantees bootstrap populated the shared type table.
+        unsafe { self.shared().ty_unchecked(builtin) }
     }
 
     /// The method table a module recorded for `builtin` during bootstrap (empty if none).
     #[inline]
     pub const fn builtin_methods(&self, builtin: BuiltinType) -> &'static [MethodDef] {
-        self.builtin_methods[builtin as usize]
+        self.shared.get().builtin_methods[builtin as usize]
     }
 
     /// Records the method table of `builtin`; each module calls this from its `init` for the
@@ -304,7 +299,7 @@ impl Rt {
         builtin: BuiltinType,
         methods: &'static [MethodDef],
     ) {
-        self.builtin_methods[builtin as usize] = methods;
+        self.shared.get_mut().builtin_methods[builtin as usize] = methods;
     }
 
     /// Sets the instance layout of `builtin`: modules call this from `init` for the types
@@ -320,7 +315,7 @@ impl Rt {
     /// The interned `str` for `name`.
     #[inline(always)]
     pub const fn name(&self, name: Name) -> Value {
-        self.names[name as usize]
+        self.shared().name(name)
     }
 
     /// Creates every builtin type, then lets each module fill its own; see the module docs.
@@ -356,13 +351,13 @@ impl Rt {
     /// Phase 1: allocates `type`, then every other builtin type object, empty.
     fn allocate_builtin_types(&mut self) -> PyResult<()> {
         let metatype = self.alloc_metatype()?;
-        self.types.0[BuiltinType::Type as usize] = Some(metatype);
+        self.shared.get_mut().types.0[BuiltinType::Type as usize] = Some(metatype);
         for &builtin in BuiltinType::ALL {
-            let ty = if let Some(ty) = self.types.0[builtin as usize] {
+            let ty = if let Some(ty) = self.shared.get_mut().types.0[builtin as usize] {
                 ty
             } else {
                 let ty = self.alloc_type(metatype)?;
-                self.types.0[builtin as usize] = Some(ty);
+                self.shared.get_mut().types.0[builtin as usize] = Some(ty);
                 ty
             };
             let spec = builtin.spec();
@@ -382,7 +377,8 @@ impl Rt {
     /// Fills the interned-name table; runs as soon as `str` works.
     fn intern_names(&mut self) -> PyResult<()> {
         for &name in Name::ALL {
-            self.names[name as usize] = intern::intern_static(self, name.as_str())?;
+            self.shared.get_mut().names[name as usize] =
+                intern::intern_static(self, name.as_str())?;
         }
         Ok(())
     }
@@ -393,4 +389,28 @@ impl Rt {
 #[inline(never)]
 fn unallocated(builtin: BuiltinType) -> ! {
     panic!("builtin type {builtin:?} used before bootstrap")
+}
+
+impl crate::runtime::RtShared {
+    /// The interned `str` for `name`.
+    #[inline(always)]
+    pub const fn name(&self, name: Name) -> Value {
+        self.names[name as usize]
+    }
+
+    /// [`Rt::ty`] without the bootstrap check, for interpreter fast paths whose only other
+    /// work is a few compares (no outlined panic, so no stack frame).
+    ///
+    /// # Safety
+    /// [`Rt::bootstrap`] has completed on this runtime (it allocates every builtin type).
+    #[inline(always)]
+    pub unsafe fn ty_unchecked(&self, builtin: BuiltinType) -> Gc<Type> {
+        let ty = self.types.0[builtin as usize];
+        debug_assert!(
+            ty.is_some(),
+            "builtin type {builtin:?} used before bootstrap"
+        );
+        // SAFETY: the caller guarantees bootstrap ran, which fills every entry.
+        unsafe { ty.unwrap_unchecked() }
+    }
 }

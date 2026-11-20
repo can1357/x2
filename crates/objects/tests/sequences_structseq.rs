@@ -128,11 +128,11 @@ fn call_kw(
     keywords: &[(&str, Value)],
 ) -> PyResult<Value> {
     let total = args.len() + keywords.len();
-    support::with_roots(rt, total + keywords.len(), |rt, slots| {
-        slots[..args.len()].copy_from_slice(args);
+    abi::rooted(rt, total + keywords.len(), |rt, slots| {
+        slots.copy_from_slice(0, args);
         for (index, &(name, value)) in keywords.iter().enumerate() {
-            slots[args.len() + index] = value;
-            slots[total + index] = string::from_str(rt, name)?;
+            slots.set(args.len() + index, value);
+            slots.set(total + index, string::from_str(rt, name)?);
         }
         let names = tuple::from_slice(rt, &slots[total..])?;
         call::call(rt, callable, &slots[..total], names)

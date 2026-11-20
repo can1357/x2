@@ -1,6 +1,6 @@
 //! Builtin text decoders, incremental boundaries, and the Python codec-registry bridge.
 
-use core::hint::black_box;
+use core::{hint::black_box, ops::Deref};
 use std::borrow::Cow;
 
 use abi::Value;
@@ -8,11 +8,10 @@ use abi::Value;
 use crate::codec_registry::{CodecFamily, Direction, ErrorHandler, ErrorRoute};
 use crate::string::Str;
 use crate::{
-    BuiltinType, ErrArg, Exc, Gc, PyResult, Rt, attribute, buffer, exceptions, int, intern, string,
-    tuple, warnings,
+    BuiltinType, ErrArg, Exc, Gc, PyResult, Rt, buffer, exceptions, int, string, tuple, warnings,
 };
 
-use super::{DecodeMode, bind, from_bytes, text_arg};
+use super::{Bytes, DecodeMode, as_bytes, bind, from_bytes, text_arg};
 
 #[derive(Clone, Copy)]
 enum Codec {
@@ -84,16 +83,35 @@ fn codec(name: &str) -> Option<Codec> {
     })
 }
 
+enum DecodeInput<'a> {
+    Original(&'a [u8]),
+    Replacement(Gc<Bytes>),
+}
+
+impl Deref for DecodeInput<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Original(data) => data,
+            Self::Replacement(data) => as_bytes(data),
+        }
+    }
+}
+
 fn exception(
     rt: &mut Rt,
-    data: &[u8],
+    data: &DecodeInput<'_>,
     encoding: &str,
     start: usize,
     end: usize,
     reason: &str,
 ) -> PyResult<Value> {
     let encoding = string::from_str(rt, encoding)?;
-    let input = from_bytes(rt, data)?;
+    let input = match data {
+        DecodeInput::Original(data) => from_bytes(rt, data)?,
+        DecodeInput::Replacement(data) => data.value(rt),
+    };
     let start = int::from_i128(rt, start as i128)?;
     let end = int::from_i128(rt, end as i128)?;
     let reason = string::from_str(rt, reason)?;
@@ -106,7 +124,7 @@ fn exception(
 }
 
 struct Decoder<'a> {
-    data: Cow<'a, [u8]>,
+    data: DecodeInput<'a>,
     encoding: &'static str,
     family: CodecFamily,
     errors: &'a str,
@@ -126,8 +144,6 @@ impl Decoder<'_> {
     fn error(&mut self, rt: &mut Rt, start: usize, end: usize, reason: &str) -> PyResult<usize> {
         match rt.error_route(self.family, Direction::Decode, self.errors) {
             ErrorRoute::Registry => {
-                // A callback can mutate the original bytearray or replace exception.object.
-                self.data.to_mut();
                 let error = exception(rt, &self.data, self.encoding, start, end, reason)?;
                 let (replacement, position) = rt.call_error_handler(self.errors, error)?;
                 let Some(replacement) = Gc::<Str>::downcast(replacement) else {
@@ -136,13 +152,17 @@ impl Decoder<'_> {
                         "decoding error handler must return (str, int) tuple",
                     ));
                 };
+                // The handler can replace the source; take the new owner after it returns.
+                let source = exceptions::decode_error_object(rt, error)?;
+                let remaining = as_bytes(&source).len().saturating_sub(position);
+                let additional = string::len(replacement)
+                    .checked_add(remaining)
+                    .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
                 self.out
-                    .try_reserve(string::len(replacement))
+                    .try_reserve(additional)
                     .map_err(|_| rt.raise(Exc::MemoryError, ""))?;
                 self.out.extend(string::code_points(replacement));
-                let key = intern::intern_static(rt, "object")?;
-                let data = attribute::getattr(rt, error, key)?;
-                self.data = Cow::Owned(buffer::to_vec(rt, data)?);
+                self.data = DecodeInput::Replacement(source);
                 Ok(position)
             }
             ErrorRoute::Unknown => Err(rt.raise(
@@ -299,7 +319,7 @@ pub(super) fn decode_impl(
         Cow::Owned(text_arg(rt, errors_value, "decode() argument 'errors'")?)
     };
     if data.is_empty() {
-        return Ok((rt.consts.empty_str, 0));
+        return Ok((rt.shared.get_mut().consts.empty_str, 0));
     }
     let Some(kind) = codec(&encoding) else {
         if matches!(registry, Registry::Enabled) {
@@ -339,7 +359,7 @@ pub(super) fn decode_impl(
     out.try_reserve_exact(data.len() - offset)
         .map_err(|_| rt.raise(Exc::MemoryError, ""))?;
     let mut d = Decoder {
-        data: Cow::Borrowed(&data[offset..]),
+        data: DecodeInput::Original(&data[offset..]),
         encoding: kind.name(),
         family: kind.family(),
         errors: &errors,
@@ -567,6 +587,8 @@ fn invalid_escape(data: &[u8]) -> [u8; 4] {
 }
 
 fn escapes(rt: &mut Rt, d: &mut Decoder<'_>, kind: Codec) -> PyResult<usize> {
+    // The wrappers report the original length unless an incremental escape is incomplete.
+    let mut consumed = d.data.len();
     let mut i = 0;
     let mut first_invalid = None;
     while i < d.data.len() {
@@ -579,7 +601,8 @@ fn escapes(rt: &mut Rt, d: &mut Decoder<'_>, kind: Codec) -> PyResult<usize> {
         }
         if i == d.data.len() {
             if d.incremental() {
-                return Ok(start);
+                consumed = start;
+                break;
             }
             if matches!(kind, Codec::RawEscape) {
                 d.out.push(92);
@@ -620,7 +643,8 @@ fn escapes(rt: &mut Rt, d: &mut Decoder<'_>, kind: Codec) -> PyResult<usize> {
                 }
                 if read != digits {
                     if i == d.data.len() && d.incremental() {
-                        return Ok(start);
+                        consumed = start;
+                        break;
                     }
                     let reason = match b {
                         b'u' => "truncated \\uXXXX escape",
@@ -643,7 +667,8 @@ fn escapes(rt: &mut Rt, d: &mut Decoder<'_>, kind: Codec) -> PyResult<usize> {
                     ));
                 }
                 if i == d.data.len() && d.incremental() {
-                    return Ok(start);
+                    consumed = start;
+                    break;
                 }
                 if d.data.get(i) != Some(&b'{') {
                     i = d.error(rt, start, i, "malformed \\N character escape")?;
@@ -655,7 +680,8 @@ fn escapes(rt: &mut Rt, d: &mut Decoder<'_>, kind: Codec) -> PyResult<usize> {
                     i += 1;
                 }
                 if i == d.data.len() && d.incremental() {
-                    return Ok(start);
+                    consumed = start;
+                    break;
                 }
                 if i == d.data.len() || i == name_start {
                     i = d.error(rt, start, i, "malformed \\N character escape")?;
@@ -707,5 +733,5 @@ fn escapes(rt: &mut Rt, d: &mut Decoder<'_>, kind: Codec) -> PyResult<usize> {
     if let Some(escape) = first_invalid {
         warnings::invalid_escape(rt, &escape)?;
     }
-    Ok(i)
+    Ok(consumed)
 }

@@ -21,7 +21,7 @@ use objects::{
     BinOp, BufferOps, BuiltinType, Exc, Name, PyResult, RichOp, Rt, TypeFlags, bytes, instance,
     int, intern, list, lookup_to_abi, mro, string, to_abi,
 };
-use support::{Runtime, collect, describe_pending, text, with_roots};
+use support::{Runtime, collect, describe_pending, text};
 
 /// An immediate int.
 const fn int(value: i64) -> Value {
@@ -146,15 +146,17 @@ fn abi_boundary_words() {
 fn rooted_values_survive_collections() {
     let mut runtime = Runtime::new();
     let rt = &mut *runtime;
-    with_roots(rt, 200, |rt, slots| {
-        for (index, slot) in slots.iter_mut().enumerate() {
-            *slot = string::from_str(rt, &format!("value {index}")).expect("allocate");
-        }
-        rt.collect();
-        for (index, &slot) in slots.iter().enumerate() {
-            assert_eq!(text(slot), format!("value {index}"));
-        }
-    });
+    for len in [16, 200] {
+        abi::rooted(rt, len, |rt, slots| {
+            for (index, slot) in slots.cells().iter().enumerate() {
+                slot.set(string::from_str(rt, &format!("value {index}")).expect("allocate"));
+            }
+            rt.collect();
+            for (index, &slot) in slots.iter().enumerate() {
+                assert_eq!(text(slot), format!("value {index}"));
+            }
+        });
+    }
     rt.collect();
     runtime.verify_heap();
 }

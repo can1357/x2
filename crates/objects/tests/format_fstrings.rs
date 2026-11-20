@@ -41,7 +41,7 @@ fn field_conversions_precede_format_dispatch() {
 fn omitted_and_empty_specs_use_exact_builtin_fast_paths() {
     let mut runtime = support::Runtime::new();
     let value = string::from_str(&mut runtime, "unchanged").expect("field");
-    for spec in [Value::UNBOUND, runtime.consts.empty_str] {
+    for spec in [Value::UNBOUND, runtime.shared().consts.empty_str] {
         let result =
             format::format_value(&mut runtime, value, spec, 0).expect("identity fast path");
         assert_eq!(result, value);
@@ -101,16 +101,28 @@ fn class_with_method(
 #[test]
 fn field_preserves_format_result_subclass_but_build_string_copies_it() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 4, |rt, roots| {
+    abi::rooted(&mut *runtime, 4, |rt, roots| {
         let subclass = class_with_method(rt, BuiltinType::Str, &REJECT_STR, Value::NONE)
             .expect("str subclass");
-        roots[0] = string::from_code_points(rt, &[0xe9, 0xd800, 0x1f980]).expect("payload");
-        roots[1] = typeops::call_type(rt, subclass, &roots[..1], Value::NONE)
-            .expect("str subclass instance");
+        roots.set(
+            0,
+            string::from_code_points(rt, &[0xe9, 0xd800, 0x1f980]).expect("payload"),
+        );
+        roots.set(
+            1,
+            typeops::call_type(rt, subclass, &roots[..1], Value::NONE)
+                .expect("str subclass instance"),
+        );
         let class = class_with_method(rt, BuiltinType::Object, &RETURN_CAPTURED, roots[1])
             .expect("formatter class");
-        roots[2] = typeops::call_type(rt, class, &[], Value::NONE).expect("formatter");
-        roots[3] = format::format_value(rt, roots[2], Value::UNBOUND, 0).expect("subclass result");
+        roots.set(
+            2,
+            typeops::call_type(rt, class, &[], Value::NONE).expect("formatter"),
+        );
+        roots.set(
+            3,
+            format::format_value(rt, roots[2], Value::UNBOUND, 0).expect("subclass result"),
+        );
         assert_eq!(roots[3], roots[1]);
         assert!(!rt.is_exact(roots[3], BuiltinType::Str));
         let result = format::build_str(rt, &roots[3..4]).expect("single-part assembly");
@@ -155,10 +167,14 @@ fn field_rejects_non_string_format_results() {
 fn build_string_handles_empty_identity_and_all_unicode_widths() {
     let mut runtime = support::Runtime::new();
     let empty = format::build_str(&mut runtime, &[]).expect("empty assembly");
-    assert_eq!(empty, runtime.consts.empty_str);
-    support::with_roots(&mut runtime, 5, |rt, roots| {
-        for (slot, cp) in roots.iter_mut().zip([65, 0xe9, 0x20ac, 0xd800, 0x1f980]) {
-            *slot = string::from_code_points(rt, &[cp]).expect("part");
+    assert_eq!(empty, runtime.shared().consts.empty_str);
+    abi::rooted(&mut *runtime, 5, |rt, roots| {
+        for (slot, cp) in roots
+            .cells()
+            .iter()
+            .zip([65, 0xe9, 0x20ac, 0xd800, 0x1f980])
+        {
+            slot.set(string::from_code_points(rt, &[cp]).expect("part"));
         }
         let single = format::build_str(rt, &roots[..1]).expect("exact single part");
         assert_eq!(single, roots[0]);

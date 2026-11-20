@@ -563,7 +563,7 @@ pub(super) fn replace(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) 
         return Err(rt.raise(Exc::OverflowError, "replace string is too long"));
     };
     if length == 0 {
-        return Ok(rt.consts.empty_str);
+        return Ok(rt.shared.get_mut().consts.empty_str);
     }
     let (text_maximum, new_maximum) = (maximum_for(text), maximum_for(new));
     let maximum = if text_maximum <= new_maximum || maximum_for(old) < text_maximum {

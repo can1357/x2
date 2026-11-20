@@ -26,33 +26,70 @@ macro_rules! units {
 
 units!(u8, u16, u32, u64);
 
+/// Size of the probe-dependency bytes followed by the bucket array.
+pub(super) const fn storage_bytes(slots: usize, width: usize) -> usize {
+    slots * (width + 1)
+}
+
+/// Sets a bucket's sticky probe-dependency flag to the low byte of DUMMY.
+///
+/// # Safety
+/// `flags` covers `slot`.
+#[inline]
+pub(super) const unsafe fn mark_probed(flags: *mut u8, slot: usize) {
+    // SAFETY: `slot` belongs to the table covered by the flags.
+    unsafe { flags.add(slot).write(DUMMY as u8) };
+}
+
+/// Reads the low byte of the sentinel to write on deletion.
+///
+/// # Safety
+/// `flags` covers `slot` and has been initialized to EMPTY, except where marked DUMMY.
+#[inline]
+pub(super) const unsafe fn removal_byte(flags: *const u8, slot: usize) -> u8 {
+    // SAFETY: `slot` belongs to the table covered by the flags.
+    unsafe { flags.add(slot).read() }
+}
+
 /// Indexes the live range of `table` into the fresh, all-EMPTY index `indices` of
 /// `slots` buckets of `U`, by their stored (or cached string) hashes: [`super::rebuild`]'s
 /// last step, monomorphised per width so the probe loop has no width dispatch.
 ///
 /// # Safety
-/// `indices` holds `slots` buckets of `U`, all EMPTY; `live.end < slots`; `table` views the
-/// new entry storage, whose entries in `live` are live.
+/// `indices` holds `slots` buckets of `U`, all EMPTY, preceded by `slots` bytes of flag
+/// storage; `live.end < slots`; `table` views the new entry storage, whose entries are live.
 pub(super) unsafe fn fill<U: Unit>(
     rt: &Rt,
     table: TableView,
     indices: *mut u8,
     slots: usize,
     live: core::ops::Range<usize>,
-) {
+) -> bool {
     let buckets = indices.cast::<U>();
+    let flags = indices.wrapping_sub(slots);
+    let mut collisions = false;
     for entry in live {
         let hash = table.stored_hash(rt, entry, table.key(entry));
         let mut probe = Probe::new(hash, slots);
-        // SAFETY: probe slots are below `slots`; buckets are read and written unaligned
-        // because the index table follows the entries with alignment 1.
+        // SAFETY: probe slots are below `slots`; all buckets are initialized.
         unsafe {
-            while buckets.add(probe.slot).read_unaligned() != U::EMPTY {
-                probe.advance();
+            if buckets.add(probe.slot).read_unaligned() != U::EMPTY {
+                if !collisions {
+                    flags.write_bytes(EMPTY as u8, slots);
+                    collisions = true;
+                }
+                loop {
+                    mark_probed(flags, probe.slot);
+                    probe.advance();
+                    if buckets.add(probe.slot).read_unaligned() == U::EMPTY {
+                        break;
+                    }
+                }
             }
             buckets.add(probe.slot).write_unaligned(U::of(entry));
         }
     }
+    collisions
 }
 
 /// Selects the smallest bucket-index width for a power-of-two slot count.
@@ -93,13 +130,11 @@ pub(super) unsafe fn load(indices: *const u8, slot: usize, width: usize) -> usiz
         }
     };
     let maximum = maximum(width);
-    if raw == maximum {
-        EMPTY
-    } else if raw == maximum - 1 {
-        DUMMY
+    (if raw >= maximum - 1 {
+        raw | !maximum
     } else {
-        raw as usize
-    }
+        raw
+    }) as usize
 }
 
 /// Encodes one bucket index without disturbing adjacent compact slots.
@@ -107,26 +142,47 @@ pub(super) unsafe fn load(indices: *const u8, slot: usize, width: usize) -> usiz
 /// # Safety
 /// `indices` exclusively owns `slot` at the supplied `width`.
 pub(super) const unsafe fn store(indices: *mut u8, slot: usize, width: usize, index: usize) {
-    let raw = match index {
-        EMPTY => maximum(width),
-        DUMMY => maximum(width) - 1,
-        _ => index as u64,
-    };
+    // Truncation encodes the two reserved top values at every width.
     // SAFETY: forwarded buffer bounds; writes touch exactly the requested slot.
     unsafe {
         let p = indices.add(slot * width);
         match width {
-            1 => p.write(raw as u8),
-            2 => p.cast::<u16>().write_unaligned(raw as u16),
-            4 => p.cast::<u32>().write_unaligned(raw as u32),
-            _ => p.cast::<u64>().write_unaligned(raw),
+            1 => p.write(index as u8),
+            2 => p.cast::<u16>().write_unaligned(index as u16),
+            4 => p.cast::<u32>().write_unaligned(index as u32),
+            _ => p.cast::<u64>().write_unaligned(index as u64),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DUMMY, EMPTY, load, maximum, store, width};
+    use super::{
+        DUMMY, EMPTY, load, mark_probed, maximum, removal_byte, storage_bytes, store, width,
+    };
+
+    #[test]
+    fn probe_flags_cover_the_table_without_touching_adjacent_buckets() {
+        for slots in [8, 256, 512] {
+            let width = width(slots);
+            let mut bytes = vec![EMPTY as u8; storage_bytes(slots, width)];
+            let flags = bytes.as_mut_ptr();
+            // SAFETY: the initialized flags cover exactly `slots` buckets.
+            unsafe {
+                mark_probed(flags, 0);
+                mark_probed(flags, slots - 1);
+                for slot in 0..slots {
+                    let expected = if slot == 0 || slot == slots - 1 {
+                        DUMMY
+                    } else {
+                        EMPTY
+                    };
+                    assert_eq!(removal_byte(flags, slot), expected as u8);
+                }
+            }
+            assert!(bytes[slots..].iter().all(|&byte| byte == EMPTY as u8));
+        }
+    }
 
     #[test]
     fn compact_index_width_boundaries_and_reserved_values() {

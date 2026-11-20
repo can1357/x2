@@ -1,6 +1,6 @@
 //! Immutable exception trees and their structure-preserving partitions.
 
-use abi::Value;
+use abi::{Value, rooted};
 
 use crate::attribute;
 use crate::call;
@@ -19,7 +19,7 @@ use crate::typeobj::{MethodDef, NativeFn, Type, TypeFlags};
 
 use super::{
     Exception, allocate, base_init, constructors, is_subtype, item, iterable_tuple,
-    positional_count, push_text, push_value, receiver, with_values,
+    positional_count, push_text, push_value, receiver,
 };
 
 pub(super) fn new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
@@ -246,18 +246,18 @@ fn partition(
     let instance = receiver(exception);
     let children = instance.detail(1).get();
     let count = tuple::len(Gc::<Tuple>::downcast(children).expect("immutable group exceptions"));
-    with_values(rt, count * 2, |rt, values| {
+    rooted(rt, count * 2, |rt, values| {
         let mut matched_count = 0;
         let mut rest_count = 0;
         for index in 0..count {
             let child = item(rt, children, index)?;
             let (matched, rest) = partition(rt, child, matcher, mode)?;
             if !matched.is_none() {
-                values[matched_count] = matched;
+                values.set(matched_count, matched);
                 matched_count += 1;
             }
             if mode == Partition::Both && !rest.is_none() {
-                values[count + rest_count] = rest;
+                values.set(count + rest_count, rest);
                 rest_count += 1;
             }
         }

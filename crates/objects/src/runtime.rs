@@ -1,10 +1,8 @@
 //! [`Rt`]: the runtime context every operation receives.
 //!
 //! **How it is passed.** Explicitly, as `rt: &mut Rt`, to every function that can allocate,
-//! raise or run Python code; there is no hidden global. `Rt` is `#[repr(C)]` with the
-//! [`abi::Thread`] as its first field, and `vm` keeps `Rt` as the first field of its own
-//! thread state, so the `*mut Thread` an `extern "C"` slow path receives *is* the runtime:
-//! [`Rt::from_thread`] is a pointer cast.
+//! raise or run Python code; there is no hidden global. [`Rt::from_thread`] follows the
+//! runtime context link in the [`abi::Thread`] handed to an `extern "C"` slow path.
 //!
 //! **What it holds.** The heap; the builtin type objects; the interned identifiers
 //! ([`Rt::name`]); canonical singletons and small caches ([`Singletons`]); the interned-string
@@ -190,12 +188,20 @@ impl Singletons {
 /// No methods: the table entry of builtin types whose module records none.
 const NO_METHODS: &[MethodDef] = &[];
 
-/// The runtime context. See the module docs.
+/// Object-runtime metadata and heap shared by all threads of an interpreter.
 #[repr(C)]
-pub struct Rt {
-    /// The thread state handlers and slow paths see; the first field, so a `*mut Thread`
-    /// handed out by `vm` points at the runtime.
-    pub th: Thread,
+pub struct RtShared {
+    /// Canonical singletons and caches.
+    pub consts: Singletons,
+    /// The weak interned-string table (owned by `crate::intern`).
+    pub interned: Interned,
+    /// The `SipHash-1-3` key for `str` and `bytes` hashes; fixed for the runtime's lifetime.
+    pub hash_key: [u64; 2],
+    /// `sys.get_int_max_str_digits()`: the int↔decimal-string conversion limit.
+    pub int_max_str_digits: usize,
+    /// The configured CPU count, or `-1` to use the operating system’s counts.
+    pub cpu_count: i32,
+
     /// The garbage-collected heap.
     pub(crate) heap: Heap,
     /// Interpreter entry points.
@@ -208,10 +214,6 @@ pub struct Rt {
     pub(crate) lazy_import_type: Option<Gc<Type>>,
     /// Interned identifiers, indexed by [`Name`].
     pub(crate) names: [Value; Name::COUNT],
-    /// Canonical singletons and caches.
-    pub consts: Singletons,
-    /// The weak interned-string table (owned by `crate::intern`).
-    pub interned: Interned,
     /// The weak-reference table and callback queue ([`crate::weakref`]).
     pub(crate) weak: WeakTable,
     /// Every type's direct subclasses, held weakly ([`crate::subclasses`]).
@@ -243,12 +245,6 @@ pub struct Rt {
     pub(crate) warning_hook: Option<WarningHook>,
     /// The `-b` level, `sys.flags.bytes_warning` ([`Rt::set_bytes_warning`]).
     pub(crate) bytes_warning: u8,
-    /// The `SipHash-1-3` key for `str` and `bytes` hashes; fixed for the runtime's lifetime.
-    pub hash_key: [u64; 2],
-    /// `sys.get_int_max_str_digits()`: the int↔decimal-string conversion limit.
-    pub int_max_str_digits: usize,
-    /// The part that belongs to the thread running Python ([`RtLocal`]).
-    pub(crate) local: RtLocal,
     /// Method tables recorded by the type modules for typeops to install.
     pub(crate) builtin_methods: [&'static [MethodDef]; BuiltinType::COUNT],
     /// Content-size function per storage family, to locate trailing fields of any object.
@@ -266,14 +262,33 @@ pub struct Rt {
     jit_dep_hook: Option<JitDepHook>,
 }
 
-const _: () = assert!(
-    offset_of!(Rt, th) == 0,
-    "Thread must be the first field of Rt"
-);
+/// The runtime context. See the module docs.
+#[repr(C)]
+pub struct Rt {
+    /// The thread state handlers and slow paths see; the first field, so a `*mut Thread`
+    /// handed out by `vm` points at the runtime.
+    pub th: Thread,
+    pub(crate) shared: SharedRt,
+    /// The part that belongs to the thread running Python ([`RtLocal`]).
+    pub(crate) local: RtLocal,
+}
 
-/// The runtime's per-thread part: what belongs to the thread that runs Python, exchanged with
-/// a parked thread's copy when another thread takes the GIL ([`Rt::swap_local`],
-/// docs/design/threads.md §3.2).
+/// The GIL-protected shared object runtime of an executing thread.
+pub(crate) struct SharedRt(NonNull<RtShared>);
+
+impl SharedRt {
+    pub(crate) const fn get(&self) -> &RtShared {
+        // SAFETY: the embedding holds the interpreter GIL and keeps the shared state live.
+        unsafe { self.0.as_ref() }
+    }
+
+    pub(crate) const fn get_mut(&mut self) -> &mut RtShared {
+        // SAFETY: as above; the shared borrow may not cross a GIL release.
+        unsafe { self.0.as_mut() }
+    }
+}
+
+/// Object-runtime fields that belong to an individual thread.
 pub struct RtLocal {
     /// Constructor argument of a lazily raised pending exception ([`crate::error`]).
     pub(crate) pending_arg: ErrArg,
@@ -304,25 +319,31 @@ impl RtLocal {
     }
 }
 
-impl Rt {
-    /// CPython's default `sys.get_int_max_str_digits()`.
-    pub const DEFAULT_INT_MAX_STR_DIGITS: usize = 4300;
+impl RtShared {
+    /// The interpreter's garbage-collected heap.
+    #[inline]
+    pub const fn heap(&self) -> &Heap {
+        &self.heap
+    }
 
-    /// A runtime around the thread state `th`, with an empty heap and no types yet.
-    ///
-    /// Next, the embedder moves the runtime to its final address, points the heap's root
-    /// source at it, and calls [`Rt::bootstrap`].
-    pub fn new(th: Thread, config: RtConfig, hooks: Hooks) -> Result<Self, HeapError> {
+    /// Offset of the Latin-1 singleton array for compiled code.
+    pub const LATIN1_OFFSET: usize =
+        offset_of!(Self, consts) + offset_of!(Singletons, latin1_chars);
+
+    /// Initializes the shared state with an empty heap and no registered types yet.
+    pub fn new(config: RtConfig, hooks: Hooks) -> Result<Self, HeapError> {
         Ok(Self {
-            th,
+            consts: Singletons::EMPTY,
+            interned: Interned::new(),
+            hash_key: hash_key(config.hash_seed),
+            int_max_str_digits: Rt::DEFAULT_INT_MAX_STR_DIGITS,
+            cpu_count: -1,
             heap: Heap::new(config.heap)?,
             hooks,
             types: BuiltinTypes::EMPTY,
             traceback_type: None,
             lazy_import_type: None,
             names: [Value::UNBOUND; Name::COUNT],
-            consts: Singletons::EMPTY,
-            interned: Interned::new(),
             weak: WeakTable::new(),
             subclasses: Subclasses::default(),
             weak_lists: crate::weaklist::WeakLists::default(),
@@ -341,9 +362,6 @@ impl Rt {
             unraisable_hook: None,
             warning_hook: None,
             bytes_warning: 0,
-            hash_key: hash_key(config.hash_seed),
-            int_max_str_digits: Self::DEFAULT_INT_MAX_STR_DIGITS,
-            local: RtLocal::new_for_current_thread(config.native_stack_bytes),
             builtin_methods: [NO_METHODS; BuiltinType::COUNT],
             content_sizes: [None; 256],
             next_type_version: 1,
@@ -353,12 +371,130 @@ impl Rt {
             jit_dep_hook: None,
         })
     }
+    /// Reports the interpreter-wide object-runtime roots, without any thread-local roots.
+    ///
+    /// # Safety
+    /// `shared` is live; no root field is mutated while it is read.
+    pub unsafe fn report_roots(shared: *const Self, roots: &mut Roots<'_>) {
+        // SAFETY: the caller guarantees a live runtime; only these fields are read.
+        let interpreter_types = unsafe { [(*shared).traceback_type, (*shared).lazy_import_type] };
+        // SAFETY: the caller guarantees a live runtime; only these fields are borrowed.
+        let (types, names, interned, consts, weak, method_cache) = unsafe {
+            (
+                &(*shared).types,
+                &(*shared).names,
+                &(*shared).interned,
+                &(*shared).consts,
+                &(*shared).weak,
+                &(*shared).method_cache,
+            )
+        };
+        for ty in types.iter() {
+            roots.object(ty.as_ptr());
+        }
+        for ty in interpreter_types.into_iter().flatten() {
+            roots.object(ty.as_ptr());
+        }
+        roots.values(names);
+        interned.report(roots);
+        consts.report(roots);
+        weak.report(roots);
+        method_cache.report(roots);
+        // SAFETY: as above; the C API state outlives its registration.
+        if let Some((hooks, state)) = unsafe { (*shared).capi } {
+            // SAFETY: `state` is the pointer the C API registered with these hooks.
+            unsafe { (hooks.report_roots)(state, roots) };
+        }
+    }
+}
 
-    /// Exchanges the runtime's per-thread part with `saved`: a GIL hand-off stores the
-    /// outgoing thread's part there and installs the incoming thread's
-    /// (docs/design/threads.md §3.4).
-    pub const fn swap_local(&mut self, saved: &mut RtLocal) {
-        core::mem::swap(&mut self.local, saved);
+// SAFETY: Rt contains its running, address-stable Thread as its first field.
+unsafe impl abi::RootContext for Rt {
+    #[inline]
+    fn root_thread(&mut self) -> &mut Thread {
+        self.thread_mut()
+    }
+}
+
+/// Runs a rooted scratch scope, raising `MemoryError` if its heap fallback cannot be reserved.
+#[inline]
+pub fn try_rooted<R>(
+    rt: &mut Rt,
+    len: usize,
+    body: impl FnOnce(&mut Rt, &mut abi::RootSlots<'_>) -> PyResult<R>,
+) -> PyResult<R> {
+    abi::try_rooted(rt, len, body)
+        .unwrap_or_else(|_| Err(rt.raise(Exc::MemoryError, ErrArg::Empty)))
+}
+
+impl Rt {
+    /// CPython's default `sys.get_int_max_str_digits()`.
+    pub const DEFAULT_INT_MAX_STR_DIGITS: usize = 4300;
+
+    /// Makes a thread-local runtime for a live interpreter.
+    ///
+    /// # Safety
+    /// `shared` has its final address and outlives this runtime. The embedder serializes
+    /// shared access under its GIL, and installs the thread links after placement.
+    pub unsafe fn new(th: Thread, shared: NonNull<RtShared>, native_stack_bytes: usize) -> Self {
+        Self {
+            th,
+            shared: SharedRt(shared),
+            local: RtLocal::new_for_current_thread(native_stack_bytes),
+        }
+    }
+
+    /// The interpreter's object runtime, for access under its GIL.
+    #[inline(always)]
+    pub const fn shared(&self) -> &RtShared {
+        self.shared.get()
+    }
+
+    /// The interpreter's object runtime, exclusively borrowed until the next Python call.
+    #[inline(always)]
+    pub const fn shared_mut(&mut self) -> &mut RtShared {
+        self.shared.get_mut()
+    }
+
+    /// Opaque address of the interpreter owning the shared runtime.
+    #[inline(always)]
+    pub const fn interpreter_ptr(&self) -> *mut () {
+        self.shared.0.as_ptr().cast()
+    }
+
+    /// Anchors this runtime's recursion budget on the calling OS thread.
+    pub fn bind_current_thread(&mut self, native_stack_bytes: usize) {
+        self.local = RtLocal::new_for_current_thread(native_stack_bytes);
+    }
+
+    /// Links the ABI thread in a runtime that has reached its final address.
+    ///
+    /// # Safety
+    /// `rt` must be live, exclusively accessible and never move again. `vm` is null for
+    /// object-only embedders, or points to the live VM context owning `rt`.
+    pub const unsafe fn link_thread(rt: *mut Self, vm: *mut ()) {
+        // SAFETY: the runtime is placed; its thread and shared state stay at these addresses.
+        unsafe {
+            Thread::link(&raw mut (*rt).th, rt.cast(), vm, (*rt).interpreter_ptr());
+        }
+    }
+
+    /// The ABI thread this runtime uses for frame state and extra roots.
+    #[inline(always)]
+    pub const fn thread(&self) -> &Thread {
+        &self.th
+    }
+
+    /// The ABI thread, mutably, for updating local frame state or the root list.
+    #[inline(always)]
+    pub const fn thread_mut(&mut self) -> &mut Thread {
+        &mut self.th
+    }
+
+    /// The thread pointer passed to handlers and slow paths.
+    #[inline(always)]
+    pub const fn thread_ptr(&mut self) -> *mut Thread {
+        &raw mut self.th
     }
 
     /// Bytes of native stack the caller may still use before deep Rust recursion raises
@@ -380,11 +516,11 @@ impl Rt {
     /// Registers and roots the interpreter's lazy-import type (`types.LazyImportType`) once.
     pub fn set_lazy_import_type(&mut self, ty: Gc<Type>) {
         assert!(
-            self.lazy_import_type.is_none(),
+            self.shared.get_mut().lazy_import_type.is_none(),
             "lazy import type already registered"
         );
         ty.flags.set(ty.flags().union(TypeFlags::LAZY_IMPORT));
-        self.lazy_import_type = Some(ty);
+        self.shared.get_mut().lazy_import_type = Some(ty);
     }
 
     /// True when `value` is a lazy-import object (its type is the registered lazy-import
@@ -397,50 +533,61 @@ impl Rt {
     /// Registers and roots the interpreter's traceback type once, after its type is ready.
     pub fn set_traceback_type(&mut self, ty: Gc<Type>) {
         assert!(
-            self.traceback_type.is_none(),
+            self.shared.get_mut().traceback_type.is_none(),
             "traceback type already registered"
         );
-        self.traceback_type = Some(ty);
+        self.shared.get_mut().traceback_type = Some(ty);
     }
 
     /// The runtime a `*mut Thread` from `vm` belongs to.
     ///
     /// # Safety
-    /// `th` points at the `th` field of a live `Rt` (true of every thread pointer `vm` hands
-    /// out), and no other reference to that runtime is used while the result is.
+    /// `th` is live and linked to a runtime by [`Self::link_thread`], and no other
+    /// reference to that runtime is used while the result is.
     #[inline(always)]
     pub const unsafe fn from_thread<'a>(th: *mut Thread) -> &'a mut Self {
-        // SAFETY: `th` is the first field of a `#[repr(C)]` `Rt` (caller contract).
-        unsafe { &mut *th.cast::<Self>() }
+        // SAFETY: the caller guarantees a live thread with an exclusively accessible runtime.
+        unsafe { &mut *(*th).runtime().cast::<Self>() }
+    }
+
+    /// The runtime linked to a thread, for slow paths that only read it.
+    ///
+    /// # Safety
+    /// `th` is live and linked to a runtime by [`Self::link_thread`]; the runtime must not
+    /// be mutated while the returned reference is in use, except through interior mutability.
+    #[inline(always)]
+    pub const unsafe fn from_thread_ref<'a>(th: *const Thread) -> &'a Self {
+        // SAFETY: the caller guarantees a live thread with a readable runtime.
+        unsafe { &*(*th).runtime().cast::<Self>() }
     }
 
     /// The heap.
     #[inline]
     pub const fn heap(&self) -> &Heap {
-        &self.heap
+        &self.shared.get().heap
     }
 
     /// The heap, mutably: root-source installation, stress toggles, verification.
     #[inline]
     pub const fn heap_mut(&mut self) -> &mut Heap {
-        &mut self.heap
+        &mut self.shared.get_mut().heap
     }
 
     /// Runs a full collection now.
     pub fn collect(&mut self) {
-        self.heap.collect();
+        self.shared.get_mut().heap.collect();
     }
 
     /// Calls `callable(*args)` through the interpreter's call hook.
     #[inline]
     pub fn call(&mut self, callable: Value, args: &[Value]) -> PyResult<Value> {
-        (self.hooks.call)(self, callable, args, Value::NONE)
+        (self.shared.get_mut().hooks.call)(self, callable, args, Value::NONE)
     }
 
     /// Calls `callable` with keyword arguments; see [`CallHook`] for the argument layout.
     #[inline]
     pub fn call_kw(&mut self, callable: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
-        (self.hooks.call)(self, callable, args, kwnames)
+        (self.shared.get_mut().hooks.call)(self, callable, args, kwnames)
     }
 
     /// Raises `RecursionError` when deep Rust recursion is about to exhaust the native stack.
@@ -515,37 +662,20 @@ impl Rt {
     /// `rt` points at a live runtime. It may be called while a `&mut Rt` is suspended inside
     /// an allocation; it only reads fields that allocation does not touch.
     pub unsafe fn report_roots(rt: *const Self, roots: &mut Roots<'_>) {
-        // SAFETY: the caller guarantees a live runtime; only these fields are read.
-        let interpreter_types = unsafe { [(*rt).traceback_type, (*rt).lazy_import_type] };
-        // SAFETY: the caller guarantees a live runtime; its thread part is only read.
+        // SAFETY: the caller guarantees a live runtime; neither root walker touches the heap.
+        unsafe {
+            Self::report_local_roots(rt, roots);
+            RtShared::report_roots((*rt).shared.0.as_ptr(), roots);
+        }
+    }
+
+    /// Reports the roots of the ABI thread and its object-runtime locals.
+    ///
+    /// # Safety
+    /// `rt` and its linked root ranges are live and cannot mutate during the scan.
+    pub unsafe fn report_local_roots(rt: *const Self, roots: &mut Roots<'_>) {
+        // SAFETY: the caller guarantees both fields and all linked root ranges are live.
         unsafe { Self::report_thread_roots(&raw const (*rt).local, &raw const (*rt).th, roots) };
-        // SAFETY: the caller guarantees a live runtime; only these fields are borrowed.
-        let (types, names, interned, consts, weak, method_cache) = unsafe {
-            (
-                &(*rt).types,
-                &(*rt).names,
-                &(*rt).interned,
-                &(*rt).consts,
-                &(*rt).weak,
-                &(*rt).method_cache,
-            )
-        };
-        for ty in types.iter() {
-            roots.object(ty.as_ptr());
-        }
-        for ty in interpreter_types.into_iter().flatten() {
-            roots.object(ty.as_ptr());
-        }
-        roots.values(names);
-        interned.report(roots);
-        consts.report(roots);
-        weak.report(roots);
-        method_cache.report(roots);
-        // SAFETY: as above; the C API state outlives its registration.
-        if let Some((hooks, state)) = unsafe { (*rt).capi } {
-            // SAFETY: `state` is the pointer the C API registered with these hooks.
-            unsafe { (hooks.report_roots)(state, roots) };
-        }
     }
 
     /// Reports the values one thread's part of the runtime holds: the pending exception and
@@ -564,6 +694,8 @@ impl Rt {
         // SAFETY: caller contract.
         let (local, th) = unsafe { (&*local, &*th) };
         roots.value(th.exc);
+        // SAFETY: caller contract; reporting only reads the scratch slots.
+        unsafe { th.report_scratch_roots(|scratch| roots.values(scratch)) };
         let mut node = th.extra_roots();
         while !node.is_null() {
             // SAFETY: linked root ranges stay valid until unlinked, and cover `len` values.
@@ -591,11 +723,12 @@ impl Rt {
     pub unsafe fn sweep_weak(rt: *mut Self, liveness: &Liveness<'_>) {
         // SAFETY: the caller guarantees a live runtime; only these fields are borrowed.
         let (interned, weak, subclasses, weak_lists, th) = unsafe {
+            let shared = (*rt).shared.0.as_ptr();
             (
-                &mut (*rt).interned,
-                &mut (*rt).weak,
-                &mut (*rt).subclasses,
-                &mut (*rt).weak_lists,
+                &mut (*shared).interned,
+                &mut (*shared).weak,
+                &mut (*shared).subclasses,
+                &mut (*shared).weak_lists,
                 &(*rt).th,
             )
         };
@@ -614,7 +747,7 @@ impl Rt {
     pub unsafe fn sweep_after_finalizers(rt: *mut Self, liveness: &Liveness<'_>) {
         // SAFETY: the caller guarantees a live runtime; the C API state outlives its
         // registration.
-        if let Some((hooks, state)) = unsafe { (*rt).capi } {
+        if let Some((hooks, state)) = unsafe { (*(*rt).shared.0.as_ptr()).capi } {
             // SAFETY: as above; `state` is the pointer the C API registered with these hooks.
             unsafe { (hooks.sweep_weak)(state, liveness, &(*rt).th) };
         }
@@ -622,62 +755,65 @@ impl Rt {
 
     /// Installs the generator-advance hook (`vm`, at startup).
     pub const fn set_generator_next_hook(&mut self, hook: GeneratorNextHook) {
-        self.generator_next_hook = Some(hook);
+        self.shared.get_mut().generator_next_hook = Some(hook);
     }
 
     /// Installs the generator-consume hook (`vm`, at startup).
     pub const fn set_generator_consume_hook(&mut self, hook: GeneratorConsumeHook) {
-        self.generator_consume_hook = Some(hook);
+        self.shared.get_mut().generator_consume_hook = Some(hook);
     }
 
     /// Installs (`Some`) or removes (`None`) the C API's docstring reader for C definitions
     /// (see [`crate::typeobj::ForeignDocFn`]).
     pub const fn set_foreign_doc_hook(&mut self, hook: Option<crate::typeobj::ForeignDocFn>) {
-        self.foreign_doc_hook = hook;
+        self.shared.get_mut().foreign_doc_hook = hook;
     }
 
     /// Installs (`Some`) or removes (`None`) the C API's sequence-slot runner (see
     /// [`crate::number::CSequenceHook`]).
     pub const fn set_c_sequence_hook(&mut self, hook: Option<crate::number::CSequenceHook>) {
-        self.c_sequence_hook = hook;
+        self.shared.get_mut().c_sequence_hook = hook;
     }
 
     /// Installs the reader of the calling code's globals (the builtins, at startup).
     pub const fn set_caller_globals_hook(&mut self, hook: CallerGlobalsHook) {
-        self.caller_globals_hook = Some(hook);
+        self.shared.get_mut().caller_globals_hook = Some(hook);
     }
 
     /// The globals of the innermost running Python code (`PyEval_GetGlobals`); `None`
     /// before the hook is installed or when no Python frame runs.
     pub fn caller_globals(&self) -> Option<Gc<crate::dict::Dict>> {
-        self.caller_globals_hook.and_then(|hook| hook(self))
+        self.shared
+            .get()
+            .caller_globals_hook
+            .and_then(|hook| hook(self))
     }
 
     /// Installs the generic-alias constructor (the builtins' generics, at startup).
     pub const fn set_generic_alias_hook(&mut self, hook: GenericAliasHook) {
-        self.generic_alias_hook = Some(hook);
+        self.shared.get_mut().generic_alias_hook = Some(hook);
     }
 
     /// Installs the optional module attribute lookup (`vm`, at startup).
     pub const fn set_module_getattr_opt(&mut self, hook: ModuleGetattrOpt) {
-        self.module_getattr_opt = Some(hook);
+        self.shared.get_mut().module_getattr_opt = Some(hook);
     }
 
     /// Installs the import hook (`vm`, after bootstrap).
     pub const fn set_import_hook(&mut self, hook: ImportHook) {
-        self.import_hook = Some(hook);
+        self.shared.get_mut().import_hook = Some(hook);
     }
 
     /// Whether the import hook is installed (the vm does so after bootstrap).
     pub const fn has_import_hook(&self) -> bool {
-        self.import_hook.is_some()
+        self.shared.get().import_hook.is_some()
     }
 
     /// Imports the module `name` (absolute, dotted) through the import hook, for runtime code
     /// that needs a Python module (`object.__reduce_ex__` imports `copyreg`). Without a hook,
     /// raises `ModuleNotFoundError: No module named '<name>'`.
     pub fn import_module(&mut self, name: &'static str) -> PyResult<Value> {
-        let Some(hook) = self.import_hook else {
+        let Some(hook) = self.shared.get_mut().import_hook else {
             return Err(self.raise(
                 Exc::ModuleNotFoundError,
                 format_args!("No module named '{name}'"),
@@ -690,7 +826,7 @@ impl Rt {
     /// Installs the unraisable-exception hook (the vm, which forwards to
     /// `sys.unraisablehook`).
     pub const fn set_unraisable_hook(&mut self, hook: UnraisableHook) {
-        self.unraisable_hook = Some(hook);
+        self.shared.get_mut().unraisable_hook = Some(hook);
     }
 
     /// Reports `exception` (an exception instance) that cannot be raised, CPython's
@@ -703,7 +839,7 @@ impl Rt {
             !self.is_pending(),
             "report_unraisable with an exception pending"
         );
-        if let Some(hook) = self.unraisable_hook {
+        if let Some(hook) = self.shared.get_mut().unraisable_hook {
             hook(self, exception, object, message);
         }
         self.clear_exception();
@@ -783,23 +919,25 @@ pub struct CapiHooks {
     /// Replaces (`Some`) or empties (`None`) the C dict slot: `Ok(false)` when the type has
     /// none.
     pub set_c_dict: fn(&mut Rt, Gc<crate::cobject::CObject>, Option<Value>) -> PyResult<bool>,
+    /// Constructs an int subtype with its extension-defined allocator.
+    pub new_c_long: fn(&mut Rt, Gc<Type>, Value) -> PyResult<Value>,
 }
 
 impl Rt {
     /// Binds the C API to this runtime: `hooks` with its `state` pointer, which must stay valid
     /// until [`Rt::clear_capi_hooks`] or the runtime's end.
     pub const fn set_capi_hooks(&mut self, hooks: &'static CapiHooks, state: *mut ()) {
-        self.capi = Some((hooks, state));
+        self.shared.get_mut().capi = Some((hooks, state));
     }
 
     /// Unbinds the C API (its teardown).
     pub const fn clear_capi_hooks(&mut self) {
-        self.capi = None;
+        self.shared.get_mut().capi = None;
     }
 
     /// The state pointer registered with the C API hooks, or null when none are bound.
     pub const fn capi_state(&self) -> *mut () {
-        match self.capi {
+        match self.shared.get().capi {
             Some((_, state)) => state,
             None => core::ptr::null_mut(),
         }
@@ -807,7 +945,7 @@ impl Rt {
 
     /// The registered C API hooks, if any.
     pub const fn capi_hooks(&self) -> Option<&'static CapiHooks> {
-        match self.capi {
+        match self.shared.get().capi {
             Some((hooks, _)) => Some(hooks),
             None => None,
         }
@@ -816,11 +954,11 @@ impl Rt {
     /// Runs the C API's safe-point service when it is bound and no exception is pending; the
     /// collector-queue service calls this after the finalizers.
     pub fn service_capi(&mut self) {
-        if let Some((hooks, _)) = self.capi
+        if let Some((hooks, _)) = self.shared.get_mut().capi
             && !self.is_pending()
             && (hooks.service)(self)
         {
-            self.capi_releases += 1;
+            self.shared.get_mut().capi_releases += 1;
         }
     }
 
@@ -851,13 +989,13 @@ impl Rt {
 
     /// Installs the JIT's dependency hook (the JIT engine, when it starts).
     pub const fn set_jit_dep_hook(&mut self, hook: JitDepHook) {
-        self.jit_dep_hook = Some(hook);
+        self.shared.get_mut().jit_dep_hook = Some(hook);
     }
 
     /// Reports to the JIT that `object` changed (see [`JitDepHook`]); nothing without a hook.
     #[inline]
     pub fn jit_dep_changed(&self, object: NonNull<GcHeader>) {
-        if let Some(hook) = self.jit_dep_hook {
+        if let Some(hook) = self.shared.get().jit_dep_hook {
             report_jit_dep(self, hook, object);
         }
     }
@@ -866,18 +1004,18 @@ impl Rt {
     /// `gc.collect()` collects again while this grows, because each released C object may
     /// have held the last reference to x2 objects.
     pub const fn capi_releases(&self) -> u64 {
-        self.capi_releases
+        self.shared.get().capi_releases
     }
 
     /// Counts `found` C objects of cycles that only C references held (no x2 object to
     /// count), found by the C API after a major collection, for `gc.collect()`'s result.
     pub const fn note_capi_cyclic(&mut self, found: usize) {
-        self.capi_cyclic += found;
+        self.shared.get_mut().capi_cyclic += found;
     }
 
     /// The C-only cyclic garbage counted since the previous call ([`Rt::note_capi_cyclic`]).
     pub fn take_capi_cyclic(&mut self) -> usize {
-        core::mem::take(&mut self.capi_cyclic)
+        core::mem::take(&mut self.shared.get_mut().capi_cyclic)
     }
 }
 

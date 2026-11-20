@@ -63,7 +63,7 @@ pub fn hash_bytes(rt: &Rt, data: &[u8]) -> i64 {
     if data.is_empty() {
         0
     } else {
-        reserve(string::siphash13(data, rt.hash_key) as i64)
+        reserve(string::siphash13(data, rt.shared.get().hash_key) as i64)
     }
 }
 

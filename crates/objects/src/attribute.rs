@@ -56,7 +56,7 @@ fn attribute_error_context(rt: &mut Rt, obj: Value, name: Value, raised: Raised)
 /// `getattr(obj, name, <miss>)`: `Ok(None)` instead of `AttributeError`.
 pub fn getattr_opt(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
     check_name(rt, name)?;
-    if let Some(hook) = rt.module_getattr_opt
+    if let Some(hook) = rt.shared.get().module_getattr_opt
         && rt.type_of(obj).slot(Slot::GetAttribute)
             == rt.ty(BuiltinType::Module).slot(Slot::GetAttribute)
     {
@@ -103,6 +103,23 @@ pub fn getattribute_opt(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option
         Err(_) if rt.catch(Exc::AttributeError) => Ok(None),
         Err(raised) => Err(raised),
     }
+}
+
+/// Whether a method load can skip `__getattribute__` for the generic descriptor rules.
+///
+/// The resolved slot, not the storage family or the C type's base, decides this: an
+/// override or a wrapper copied from an unrelated type must run.
+#[inline]
+pub fn uses_generic_getattribute(rt: &Rt, ty: Gc<Type>) -> bool {
+    let method = ty.slot(Slot::GetAttribute);
+    method == rt.ty(BuiltinType::Object).slot(Slot::GetAttribute)
+        || method.is_some_and(|method| {
+            matches!(
+                crate::descr::native_entry(method),
+                Some(crate::descr::NativeEntry::Unbound { def, owner })
+                    if def.generic_getattro && crate::descr::receiver_fits(ty, owner)
+            )
+        })
 }
 
 /// `type(obj).__getattribute__(obj, name)`, with the generic algorithms run directly;

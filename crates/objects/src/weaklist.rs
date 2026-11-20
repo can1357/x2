@@ -145,19 +145,19 @@ impl Rt {
     /// A new empty weak intrusive list whose members keep their links in their trailing
     /// fields `next` and `prev` (see [`crate::weaklist`]).
     pub fn weak_list_new(&mut self, next: usize, prev: usize) -> WeakListId {
-        self.weak_lists.lists.push(List {
+        self.shared.get_mut().weak_lists.lists.push(List {
             head: Value::NONE,
             young: 0,
             next,
             prev,
         });
-        WeakListId(self.weak_lists.lists.len() - 1)
+        WeakListId(self.shared.get_mut().weak_lists.lists.len() - 1)
     }
 
     /// Links `node` at the head of `list`. False, with nothing done, when `node` is not an
     /// instance with both link fields or is linked already.
     pub fn weak_list_link(&mut self, list: WeakListId, node: Value) -> bool {
-        let Some(list) = self.weak_lists.lists.get_mut(list.0) else {
+        let Some(list) = self.shared.get_mut().weak_lists.lists.get_mut(list.0) else {
             return false;
         };
         if node.kind() != Kind::Obj
@@ -180,7 +180,7 @@ impl Rt {
 
     /// Unlinks `node` from `list`; nothing when it is not linked.
     pub fn weak_list_unlink(&mut self, list: WeakListId, node: Value) {
-        if let Some(list) = self.weak_lists.lists.get_mut(list.0)
+        if let Some(list) = self.shared.get_mut().weak_lists.lists.get_mut(list.0)
             && !read(node, list.next).is_unbound()
         {
             list.unlink(node);
@@ -189,12 +189,26 @@ impl Rt {
 
     /// Whether `node` is linked in `list`.
     pub fn weak_list_contains(&self, list: WeakListId, node: Value) -> bool {
-        self.weak_lists
+        self.shared
+            .get()
+            .weak_lists
             .lists
             .get(list.0)
             .is_some_and(|list| !read(node, list.next).is_unbound())
     }
 
+    /// The first member of `list`.
+    pub fn weak_list_first(&self, list: WeakListId) -> Option<Value> {
+        self.shared().weak_list_first(list)
+    }
+
+    /// The member after `node` in `list` (`node` linked in it).
+    pub fn weak_list_next(&self, list: WeakListId, node: Value) -> Option<Value> {
+        self.shared().weak_list_next(list, node)
+    }
+}
+
+impl crate::runtime::RtShared {
     /// The first member of `list`.
     pub fn weak_list_first(&self, list: WeakListId) -> Option<Value> {
         member(self.weak_lists.lists.get(list.0)?.head)

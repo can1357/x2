@@ -5,7 +5,7 @@
 
 mod support;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use abi::Value;
 use objects::attribute::{delattr, setattr};
@@ -19,7 +19,7 @@ use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, buffer, bytes, descr,
     instance, set, string, tuple,
 };
-use support::{Runtime, collect, describe_pending, scrub_stack, stress_mode, with_roots};
+use support::{Runtime, collect, describe_pending, scrub_stack, stress_mode};
 
 thread_local! {
     /// Hidden bits of every object whose recording `__del__` ran, in order.
@@ -124,12 +124,12 @@ fn static_type(rt: &mut Rt, methods: &'static [MethodDef], fields: u16) -> Gc<Ty
 
 /// `type(name, (base,), {key: value, …})`: a heap class.
 fn heap_class(rt: &mut Rt, name: &str, base: BuiltinType, attributes: &[(&str, Value)]) -> Value {
-    with_roots(rt, 4, |rt, slots| {
+    abi::rooted(rt, 4, |rt, slots| {
         let built = (|| {
-            slots[0] = string::from_str(rt, name)?;
+            slots.set(0, string::from_str(rt, name)?);
             let base = rt.ty(base).value(rt);
-            slots[1] = tuple::from_slice(rt, &[base])?;
-            slots[2] = dict::new(rt)?;
+            slots.set(1, tuple::from_slice(rt, &[base])?);
+            slots.set(2, dict::new(rt)?);
             let namespace = Gc::<Dict>::downcast(slots[2]).expect("a dict");
             for &(key, value) in attributes {
                 let key = string::from_str(rt, key)?;
@@ -274,9 +274,9 @@ fn del_added_to_a_class_later_is_honoured_for_live_instances_only() {
     let mut runtime = runtime();
     let rt = &mut *runtime;
     let class = heap_class(rt, "C", BuiltinType::Object, &[]);
-    with_roots(rt, 1, |rt, slots| {
+    abi::rooted(rt, 1, |rt, slots| {
         let live = call(rt, class, &[], Value::NONE);
-        slots[0] = ok(rt, live);
+        slots.set(0, ok(rt, live));
         garbage(rt, class);
         // The collection `register_instances` runs scans the native stack conservatively:
         // clear the dead frame's words so no stale copy keeps the dropped instance alive.
@@ -293,7 +293,7 @@ fn del_added_to_a_class_later_is_honoured_for_live_instances_only() {
             0,
             "the instance that died earlier is not finalized"
         );
-        slots[0] = Value::NONE;
+        slots.set(0, Value::NONE);
     });
     collect(rt);
     service(rt);
@@ -395,12 +395,12 @@ fn a_dead_weakref_resurrected_by_a_finalizer_has_no_target() {
 
 /// A young referent with a weak reference stored in `slot`; the referent is unreachable.
 #[inline(never)]
-fn young_weakref(rt: &mut Rt, reference: Gc<Type>, slot: &mut Value) {
+fn young_weakref(rt: &mut Rt, reference: Gc<Type>, slot: &Cell<Value>) {
     let built = (|| {
         let target = set::new(rt)?;
         weakref::allocate(rt, reference, target, Value::NONE, WeakKind::BasicRef)
     })();
-    *slot = ok(rt, built).value(rt);
+    slot.set(ok(rt, built).value(rt));
 }
 
 #[test]
@@ -408,8 +408,8 @@ fn minor_collections_sweep_the_weak_table() {
     let mut runtime = runtime();
     let rt = &mut *runtime;
     let reference = ref_type(rt);
-    with_roots(rt, 1, |rt, slots| {
-        young_weakref(rt, reference, &mut slots[0]);
+    abi::rooted(rt, 1, |rt, slots| {
+        young_weakref(rt, reference, &slots.cells()[0]);
         if stress_mode() {
             // Every allocation collected, so the referent is old: only a major frees it.
             collect(rt);

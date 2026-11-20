@@ -30,7 +30,7 @@ static CUSTOM_STR: MethodDef =
 #[test]
 fn raw_buffer_hash_matches_bytes_and_cpython() {
     let mut runtime = support::Runtime::new();
-    runtime.hash_key = [0, 0];
+    runtime.shared_mut().hash_key = [0, 0];
     for (data, expected) in [
         (&b""[..], 0),
         (&b"abc"[..], -4_594_863_902_769_663_758),
@@ -50,19 +50,22 @@ fn raw_buffer_hash_matches_bytes_and_cpython() {
 #[test]
 fn repeated_concat_allocates_linearly_and_preserves_published_prefixes() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 8, |rt, slots| {
+    abi::rooted(&mut *runtime, 8, |rt, slots| {
         let string = |value| Gc::<Str>::exact(value).expect("exact str");
-        slots[0] = text(rt, "abc");
-        slots[1] = text(rt, "\0XYZ");
-        slots[2] = rt.consts.empty_str;
+        slots.set(0, text(rt, "abc"));
+        slots.set(1, text(rt, "\0XYZ"));
+        slots.set(2, rt.shared().consts.empty_str);
         let before = rt.heap().stats().bytes_allocated;
         for i in 0..640 {
-            slots[2] = string::concat(rt, string(slots[2]), string(slots[i & 1])).expect("append");
+            slots.set(
+                2,
+                string::concat(rt, string(slots[2]), string(slots[i & 1])).expect("append"),
+            );
             if i == 31 {
-                slots[3] = slots[2];
+                slots.set(3, slots[2]);
                 string::hash(rt, string(slots[3]));
             } else if i == 32 {
-                slots[6] = slots[2];
+                slots.set(6, slots[2]);
             }
         }
         // Fixed-size snapshots plus geometrically larger buffers, not a copy of every
@@ -73,14 +76,26 @@ fn repeated_concat_allocates_linearly_and_preserves_published_prefixes() {
         assert!(!original.has_inline_units());
         let hash = string::cached_hash(original).expect("snapshot was hashed before extension");
         // Fork at the old length without overwriting the next snapshot's "abc".
-        slots[7] = string::concat(rt, original, string(slots[1])).expect("same-width branch");
+        slots.set(
+            7,
+            string::concat(rt, original, string(slots[1])).expect("same-width branch"),
+        );
         // Widen two other branches to UCS-2, then just one to UCS-4.
-        slots[0] = text(rt, "Ω");
-        slots[1] = text(rt, "語");
-        slots[4] = string::concat(rt, original, string(slots[0])).expect("first branch");
-        slots[5] = string::concat(rt, original, string(slots[1])).expect("second branch");
-        slots[0] = text(rt, "😀");
-        slots[4] = string::concat(rt, string(slots[4]), string(slots[0])).expect("widen");
+        slots.set(0, text(rt, "Ω"));
+        slots.set(1, text(rt, "語"));
+        slots.set(
+            4,
+            string::concat(rt, original, string(slots[0])).expect("first branch"),
+        );
+        slots.set(
+            5,
+            string::concat(rt, original, string(slots[1])).expect("second branch"),
+        );
+        slots.set(0, text(rt, "😀"));
+        slots.set(
+            4,
+            string::concat(rt, string(slots[4]), string(slots[0])).expect("widen"),
+        );
         support::collect(rt);
         assert_eq!(support::text(slots[2]), "abc\0XYZ".repeat(320));
         assert_eq!(support::text(slots[3]), snapshot);
@@ -121,7 +136,7 @@ fn substring_reuses_full_ranges_and_copies_once_with_canonical_width() {
     );
     assert_eq!(
         string::substring(rt, owner, 6, 6).expect("empty range"),
-        rt.consts.empty_str
+        rt.shared().consts.empty_str
     );
     assert_eq!(rt.heap().stats().objects_allocated, before);
 
@@ -142,7 +157,7 @@ fn substring_reuses_full_ranges_and_copies_once_with_canonical_width() {
     }
     assert_eq!(
         string::substring(rt, owner, 1, 2).expect("cached character"),
-        rt.consts.latin1_chars[65]
+        rt.shared().consts.latin1_chars[65]
     );
     runtime.verify_heap();
 }
@@ -285,13 +300,13 @@ fn ascii_writer_fills_once_validates_and_preserves_singletons() {
         assert!(units.is_empty());
     })
     .expect("empty ASCII");
-    assert_eq!(empty, rt.consts.empty_str);
+    assert_eq!(empty, rt.shared().consts.empty_str);
     let single = string::from_ascii_fn(rt, 1, |units| {
         assert_eq!(units, &[0]);
         units[0] = b'A';
     })
     .expect("single ASCII");
-    assert_eq!(single, rt.consts.latin1_chars[65]);
+    assert_eq!(single, rt.shared().consts.latin1_chars[65]);
     assert_eq!(calls.get(), 2);
 
     for length in [1, 17] {
@@ -317,7 +332,7 @@ fn ascii_writer_fills_once_validates_and_preserves_singletons() {
 #[test]
 fn canonical_storage_surrogates_and_oracle_hashes() {
     let mut runtime = support::Runtime::new();
-    runtime.hash_key = [0, 0];
+    runtime.shared_mut().hash_key = [0, 0];
     let rt = &mut *runtime;
     // CPython 3.14.6 with PYTHONHASHSEED=0, whose SipHash-1-3 key is all zero.
     for (points, expected_hash, width) in [
@@ -426,7 +441,7 @@ fn weak_interning_hashes_and_canonical_sequence_results() {
     )
     .expect("slice");
     let narrow = container::getitem(rt, source, narrow).expect("narrow slice");
-    assert_eq!(narrow, rt.consts.latin1_chars[97]);
+    assert_eq!(narrow, rt.shared().consts.latin1_chars[97]);
     runtime.verify_heap();
 }
 

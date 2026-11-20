@@ -295,8 +295,8 @@ pub fn set_collection_flag(rt: &mut Rt, ty: Gc<Type>, flag: TypeFlags) -> PyResu
     ty.flags
         .set(ty.flags().without(COLLECTION_FLAGS).union(flag));
     let mut index = 0;
-    while index < rt.subclasses.row_len(ty) {
-        if let Some(subclass) = rt.subclasses.get(ty, index) {
+    while index < rt.shared.get_mut().subclasses.row_len(ty) {
+        if let Some(subclass) = rt.shared.get_mut().subclasses.get(ty, index) {
             set_collection_flag(rt, subclass, flag)?;
         }
         index += 1;
@@ -306,12 +306,12 @@ pub fn set_collection_flag(rt: &mut Rt, ty: Gc<Type>, flag: TypeFlags) -> PyResu
 
 /// Appends `subclass` to `base`'s direct subclasses.
 fn add_subclass(rt: &mut Rt, base: Gc<Type>, subclass: Gc<Type>) {
-    rt.subclasses.add(base, subclass);
+    rt.shared.get_mut().subclasses.add(base, subclass);
 }
 
 /// Removes `subclass` from `base`'s direct subclasses, if it is there.
 fn remove_subclass(rt: &mut Rt, base: Gc<Type>, subclass: Gc<Type>) {
-    rt.subclasses.remove(base, subclass);
+    rt.shared.get_mut().subclasses.remove(base, subclass);
 }
 
 /// A type's namespace dict.

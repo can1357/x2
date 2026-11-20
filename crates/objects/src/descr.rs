@@ -470,6 +470,31 @@ pub fn call_def(
     self_: Value,
     args: &[Value],
 ) -> Option<PyResult<Value>> {
+    call_def_impl::<false>(rt, def, self_, args)
+}
+
+/// As [`call_def`] for an immediate native call from a published bytecode call window.
+///
+/// # Safety
+/// This must be direct bytecode dispatch with the published call window precisely rooting
+/// the callee, receiver and arguments. The caller guarantees the receiver check.
+#[inline]
+pub unsafe fn call_def_from_frame(
+    rt: &mut Rt,
+    def: &'static MethodDef,
+    self_: Value,
+    args: &[Value],
+) -> Option<PyResult<Value>> {
+    call_def_impl::<true>(rt, def, self_, args)
+}
+
+#[inline]
+fn call_def_impl<const FROM_FRAME: bool>(
+    rt: &mut Rt,
+    def: &'static MethodDef,
+    self_: Value,
+    args: &[Value],
+) -> Option<PyResult<Value>> {
     let (MethodKind::Method(function)
     | MethodKind::ClassMethod(function)
     | MethodKind::StaticMethod(function)) = def.kind
@@ -479,6 +504,7 @@ pub fn call_def(
     Some(match function {
         NativeFn::NoArgs(f) if args.is_empty() => f(rt, self_),
         NativeFn::OneArg(f) if args.len() == 1 => f(rt, self_, args[0]),
+        NativeFn::OneArgWithFrameOrigin(f) if args.len() == 1 => f(rt, self_, args[0], FROM_FRAME),
         NativeFn::Positional { min, max, f }
             if args.len() >= usize::from(min)
                 && (max == NativeFn::VARARGS || args.len() <= usize::from(max)) =>
@@ -659,6 +685,29 @@ pub fn call_native(
     args: &[Value],
     kwnames: Value,
 ) -> PyResult<Value> {
+    call_native_impl::<false>(rt, function, args, kwnames)
+}
+
+/// As [`call_native`] for an immediate native call from a published bytecode call window.
+///
+/// # Safety
+/// This must be direct bytecode dispatch with the published call site precisely rooting
+/// the callee, arguments and keyword names.
+pub unsafe fn call_native_from_frame(
+    rt: &mut Rt,
+    function: Gc<NativeFunction>,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
+    call_native_impl::<true>(rt, function, args, kwnames)
+}
+
+fn call_native_impl<const FROM_FRAME: bool>(
+    rt: &mut Rt,
+    function: Gc<NativeFunction>,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
     let callee = Callee::of(function);
     let Some(nf) = body(callee.def.kind) else {
         return Err(not_callable(rt, function));
@@ -669,7 +718,7 @@ pub fn call_native(
             if matches!(callee.def.kind, MethodKind::New(_)) {
                 return call_new(rt, &callee, nf, args, kwnames);
             }
-            invoke(rt, &callee, Style::Method, nf, callee.bound, args, kwnames)
+            invoke::<FROM_FRAME>(rt, &callee, Style::Method, nf, callee.bound, args, kwnames)
         }
         Some(BuiltinType::MethodDescriptor) => {
             if positional == 0 {
@@ -680,7 +729,7 @@ pub fn call_native(
                 ));
             }
             check_receiver(rt, &callee, args[0])?;
-            invoke(rt, &callee, Style::Method, nf, args[0], &args[1..], kwnames)
+            invoke::<FROM_FRAME>(rt, &callee, Style::Method, nf, args[0], &args[1..], kwnames)
         }
         Some(BuiltinType::WrapperDescriptor) => {
             let owner = callee.owner.expect("descriptors have an owner");
@@ -705,7 +754,7 @@ pub fn call_native(
                     ),
                 ));
             }
-            invoke(
+            invoke::<FROM_FRAME>(
                 rt,
                 &callee,
                 Style::Wrapper,
@@ -728,7 +777,7 @@ pub fn call_native(
                 ));
             }
             check_class_receiver(rt, &callee, args[0])?;
-            invoke(rt, &callee, Style::Method, nf, args[0], &args[1..], kwnames)
+            invoke::<FROM_FRAME>(rt, &callee, Style::Method, nf, args[0], &args[1..], kwnames)
         }
         _ => Err(not_callable(rt, function)),
     }
@@ -845,7 +894,7 @@ fn call_new(
             ));
         }
     }
-    invoke(rt, callee, Style::Method, nf, args[0], &args[1..], kwnames)
+    invoke::<false>(rt, callee, Style::Method, nf, args[0], &args[1..], kwnames)
 }
 
 /// The native `__new__` definition `ty`'s `__new__` slot holds, if it is one (rather than a
@@ -857,7 +906,7 @@ fn native_new(ty: Gc<Type>) -> Option<&'static MethodDef> {
 }
 
 /// Checks keywords and arity for `nf` (contract §5.4), then runs it with `self_`.
-fn invoke(
+fn invoke<const FROM_FRAME: bool>(
     rt: &mut Rt,
     callee: &Callee,
     style: Style,
@@ -879,8 +928,11 @@ fn invoke(
     match nf {
         NativeFn::NoArgs(f) if given == 0 => f(rt, self_),
         NativeFn::OneArg(f) if given == 1 => f(rt, self_, args[0]),
+        NativeFn::OneArgWithFrameOrigin(f) if given == 1 => f(rt, self_, args[0], FROM_FRAME),
         NativeFn::NoArgs(_) => invoke_error(rt, callee, style, given, InvokeError::NoArgs),
-        NativeFn::OneArg(_) => invoke_error(rt, callee, style, given, InvokeError::OneArg),
+        NativeFn::OneArg(_) | NativeFn::OneArgWithFrameOrigin(_) => {
+            invoke_error(rt, callee, style, given, InvokeError::OneArg)
+        }
         NativeFn::Positional { min, max, f } => {
             let (min, max) = (usize::from(min), usize::from(max));
             if given < min || (max != usize::from(NativeFn::VARARGS) && given > max) {
@@ -1043,7 +1095,7 @@ fn foreign_doc(rt: &Rt, def: &'static MethodDef) -> Option<String> {
     if def.data == 0 {
         return None;
     }
-    rt.foreign_doc_hook.and_then(|hook| hook(def))
+    rt.shared.get().foreign_doc_hook.and_then(|hook| hook(def))
 }
 
 /// `__text_signature__` of a definition (`owner` and `bound` as for [`def_doc`]): the

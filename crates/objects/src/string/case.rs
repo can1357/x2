@@ -116,7 +116,7 @@ fn convert_latin1(rt: &mut Rt, units: &[u8], conversion: Conversion) -> Option<P
 fn convert(rt: &mut Rt, this: Value, conversion: Conversion) -> PyResult<Value> {
     let text = receiver(this);
     if len(text) == 0 {
-        return Ok(rt.consts.empty_str);
+        return Ok(rt.shared.get_mut().consts.empty_str);
     }
     if let Some(units) = text.narrow() {
         if super::is_ascii(text) {

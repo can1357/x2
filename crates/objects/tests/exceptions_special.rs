@@ -35,10 +35,10 @@ fn set(rt: &mut Rt, object: Value, name: &str, value: Value) {
 #[test]
 fn errno_mapping_and_oserror_filenames() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 5, |rt, roots| {
-        roots[0] = text(rt, "message");
-        roots[1] = text(rt, "old");
-        roots[2] = text(rt, "new");
+    abi::rooted(&mut *runtime, 5, |rt, roots| {
+        roots.set(0, text(rt, "message"));
+        roots.set(1, text(rt, "old"));
+        roots.set(2, text(rt, "new"));
         let cases = [
             (2, BuiltinType::FileNotFoundError),
             (1, BuiltinType::PermissionError),
@@ -54,39 +54,51 @@ fn errno_mapping_and_oserror_filenames() {
         ];
         for (errno, expected) in cases {
             let errno = int::from_i64(rt, errno).expect("errno");
-            roots[3] = construct(
-                rt,
-                BuiltinType::OSError,
-                &[errno, roots[0], roots[1], Value::NONE, roots[2]],
+            roots.set(
+                3,
+                construct(
+                    rt,
+                    BuiltinType::OSError,
+                    &[errno, roots[0], roots[1], Value::NONE, roots[2]],
+                ),
             );
             assert_eq!(rt.type_of(roots[3]), rt.ty(expected));
             assert_eq!(get(rt, roots[3], "errno"), errno);
             assert_eq!(get(rt, roots[3], "strerror"), roots[0]);
             assert_eq!(get(rt, roots[3], "filename"), roots[1]);
             assert_eq!(get(rt, roots[3], "filename2"), roots[2]);
-            roots[4] = get(rt, roots[3], "args");
+            roots.set(4, get(rt, roots[3], "args"));
             assert_eq!(container::len(rt, roots[4]).expect("args length"), 2);
         }
         let two = int::from_i64(rt, 2).expect("errno");
-        roots[3] = construct(
-            rt,
-            BuiltinType::OSError,
-            &[two, roots[0], roots[1], Value::NONE, roots[2]],
+        roots.set(
+            3,
+            construct(
+                rt,
+                BuiltinType::OSError,
+                &[two, roots[0], roots[1], Value::NONE, roots[2]],
+            ),
         );
         assert_eq!(
             support::text(repr::to_str(rt, roots[3]).expect("str")),
             "[Errno 2] message: 'old' -> 'new'"
         );
         let three = int::from_i64(rt, 3).expect("written");
-        roots[3] = construct(rt, BuiltinType::BlockingIOError, &[two, roots[0], three]);
+        roots.set(
+            3,
+            construct(rt, BuiltinType::BlockingIOError, &[two, roots[0], three]),
+        );
         assert_eq!(get(rt, roots[3], "characters_written"), three);
         assert_eq!(get(rt, roots[3], "filename"), Value::NONE);
         assert_eq!(
             support::text(repr::to_str(rt, roots[3]).expect("str")),
             "[Errno 2] message"
         );
-        roots[3] = construct(rt, BuiltinType::OSError, &[two, roots[0], Value::NONE]);
-        roots[4] = get(rt, roots[3], "args");
+        roots.set(
+            3,
+            construct(rt, BuiltinType::OSError, &[two, roots[0], Value::NONE]),
+        );
+        roots.set(4, get(rt, roots[3], "args"));
         assert_eq!(container::len(rt, roots[4]).expect("args length"), 3);
         let written = text(rt, "characters_written");
         assert!(attribute::getattr(rt, roots[3], written).is_err());
@@ -147,20 +159,26 @@ fn every_errno_mapping_preserves_explicit_subclass_constructors() {
 #[test]
 fn syntax_locations_and_argument_forms() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 7, |rt, roots| {
-        roots[0] = text(rt, "invalid syntax");
-        roots[1] = text(rt, "/tmp/source.py");
-        roots[2] = text(rt, "bad text");
+    abi::rooted(&mut *runtime, 7, |rt, roots| {
+        roots.set(0, text(rt, "invalid syntax"));
+        roots.set(1, text(rt, "/tmp/source.py"));
+        roots.set(2, text(rt, "bad text"));
         let line = int::from_i64(rt, 12).expect("line");
         let column = int::from_i64(rt, 4).expect("column");
         let end_line = int::from_i64(rt, 13).expect("end line");
         let end_column = int::from_i64(rt, 8).expect("end column");
-        roots[3] = tuple::from_slice(
-            rt,
-            &[roots[1], line, column, roots[2], end_line, end_column],
-        )
-        .expect("location tuple");
-        roots[4] = construct(rt, BuiltinType::SyntaxError, &[roots[0], roots[3]]);
+        roots.set(
+            3,
+            tuple::from_slice(
+                rt,
+                &[roots[1], line, column, roots[2], end_line, end_column],
+            )
+            .expect("location tuple"),
+        );
+        roots.set(
+            4,
+            construct(rt, BuiltinType::SyntaxError, &[roots[0], roots[3]]),
+        );
         for (name, expected) in [
             ("msg", roots[0]),
             ("filename", roots[1]),
@@ -183,17 +201,23 @@ fn syntax_locations_and_argument_forms() {
             support::text(repr::to_str(rt, roots[4]).expect("str")),
             "invalid syntax (line 12)"
         );
-        roots[5] = construct(rt, BuiltinType::SyntaxError, &[]);
+        roots.set(5, construct(rt, BuiltinType::SyntaxError, &[]));
         assert_eq!(
             support::text(repr::to_str(rt, roots[5]).expect("str")),
             "None"
         );
-        roots[6] = tuple::from_slice(rt, &[roots[1], line, column, roots[2], end_line])
-            .expect("incomplete location");
+        roots.set(
+            6,
+            tuple::from_slice(rt, &[roots[1], line, column, roots[2], end_line])
+                .expect("incomplete location"),
+        );
         let class = rt.ty(BuiltinType::SyntaxError).value(rt);
         assert!(call::call(rt, class, &[roots[0], roots[6]], Value::NONE).is_err());
         assert!(rt.catch(Exc::TypeError));
-        roots[6] = tuple::from_slice(rt, &[roots[1]]).expect("short location");
+        roots.set(
+            6,
+            tuple::from_slice(rt, &[roots[1]]).expect("short location"),
+        );
         assert!(call::call(rt, class, &[roots[0], roots[6]], Value::NONE).is_err());
         assert!(rt.catch(Exc::TypeError));
     });
@@ -202,18 +226,24 @@ fn syntax_locations_and_argument_forms() {
 #[test]
 fn unicode_constructor_fields_messages_and_invalid_attributes() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 7, |rt, roots| {
-        roots[0] = text(rt, "ascii");
-        roots[1] = string::from_code_points(rt, &[0x61, 0x20ac, 0x1f600]).expect("unicode text");
-        roots[2] = text(rt, "ordinal not in range(128)");
+    abi::rooted(&mut *runtime, 7, |rt, roots| {
+        roots.set(0, text(rt, "ascii"));
+        roots.set(
+            1,
+            string::from_code_points(rt, &[0x61, 0x20ac, 0x1f600]).expect("unicode text"),
+        );
+        roots.set(2, text(rt, "ordinal not in range(128)"));
         let zero = int::from_i64(rt, 0).expect("zero");
         let one = int::from_i64(rt, 1).expect("one");
         let two = int::from_i64(rt, 2).expect("two");
         let three = int::from_i64(rt, 3).expect("three");
-        roots[3] = construct(
-            rt,
-            BuiltinType::UnicodeEncodeError,
-            &[roots[0], roots[1], one, two, roots[2]],
+        roots.set(
+            3,
+            construct(
+                rt,
+                BuiltinType::UnicodeEncodeError,
+                &[roots[0], roots[1], one, two, roots[2]],
+            ),
         );
         assert_eq!(
             support::text(repr::to_str(rt, roots[3]).expect("str")),
@@ -234,12 +264,15 @@ fn unicode_constructor_fields_messages_and_invalid_attributes() {
             support::text(repr::to_str(rt, roots[3]).expect("str")),
             "'ascii' codec can't encode character '\\U0001f600' in position 2: ordinal not in range(128)"
         );
-        roots[4] = bytes::from_bytes(rt, &[0xff, 0xfe]).expect("bytes");
-        roots[5] = text(rt, "invalid start byte");
-        roots[6] = construct(
-            rt,
-            BuiltinType::UnicodeDecodeError,
-            &[roots[0], roots[4], zero, one, roots[5]],
+        roots.set(4, bytes::from_bytes(rt, &[0xff, 0xfe]).expect("bytes"));
+        roots.set(5, text(rt, "invalid start byte"));
+        roots.set(
+            6,
+            construct(
+                rt,
+                BuiltinType::UnicodeDecodeError,
+                &[roots[0], roots[4], zero, one, roots[5]],
+            ),
         );
         assert_eq!(
             support::text(repr::to_str(rt, roots[6]).expect("str")),
@@ -250,10 +283,13 @@ fn unicode_constructor_fields_messages_and_invalid_attributes() {
             support::text(repr::to_str(rt, roots[6]).expect("str")),
             "'ascii' codec can't decode bytes in position 0-1: invalid start byte"
         );
-        roots[6] = construct(
-            rt,
-            BuiltinType::UnicodeTranslateError,
-            &[roots[1], one, two, roots[5]],
+        roots.set(
+            6,
+            construct(
+                rt,
+                BuiltinType::UnicodeTranslateError,
+                &[roots[1], one, two, roots[5]],
+            ),
         );
         assert_eq!(get(rt, roots[6], "encoding"), Value::NONE);
         assert_eq!(

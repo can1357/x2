@@ -18,7 +18,7 @@ use objects::repr::repr;
 
 use crate::json::Json;
 use crate::registry::{Op, Registry};
-use crate::support::{Runtime, describe_pending, text, with_roots};
+use crate::support::{Runtime, describe_pending, text};
 use crate::typed::Typed;
 
 /// Native stack of a worker thread; the runtime may use most of it before raising
@@ -265,10 +265,10 @@ fn run_record(rt: &mut Rt, op: &Op, record: &Json) -> Result<(), String> {
         ));
     }
     let expected = parse_expected(record.get("out").ok_or("record without \"out\"")?)?;
-    let actual = with_roots(rt, args.len(), |rt, slots| {
-        for (slot, arg) in slots.iter_mut().zip(&args) {
+    let actual = abi::rooted(rt, args.len(), |rt, slots| {
+        for (slot, arg) in slots.cells().iter().zip(&args) {
             match arg.build(rt) {
-                Ok(value) => *slot = value,
+                Ok(value) => slot.set(value),
                 Err(_) => {
                     return Actual::Broken(format!("building {arg} raised {}", take_pending(rt)));
                 }

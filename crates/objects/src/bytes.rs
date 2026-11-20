@@ -363,8 +363,8 @@ fn alloc_bytes(rt: &mut Rt, ty: Gc<Type>, data: &[u8]) -> PyResult<Value> {
 /// Creates an exact bytes object, reusing the empty and single-byte caches.
 pub fn from_bytes(rt: &mut Rt, data: &[u8]) -> PyResult<Value> {
     let cached = match data {
-        [] => rt.consts.empty_bytes,
-        [b] => rt.consts.single_bytes[usize::from(*b)],
+        [] => rt.shared.get_mut().consts.empty_bytes,
+        [b] => rt.shared.get_mut().consts.single_bytes[usize::from(*b)],
         _ => Value::UNBOUND,
     };
     if !cached.is_unbound() {
@@ -761,9 +761,10 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
     );
     rt.set_builtin_methods(BuiltinType::Bytes, BYTES_METHODS);
     rt.set_builtin_methods(BuiltinType::ByteArray, ARRAY_METHODS);
-    rt.consts.empty_bytes = alloc_bytes(rt, rt.ty(BuiltinType::Bytes), &[])?;
+    rt.shared.get_mut().consts.empty_bytes = alloc_bytes(rt, rt.ty(BuiltinType::Bytes), &[])?;
     for b in 0..=255_u8 {
-        rt.consts.single_bytes[usize::from(b)] = alloc_bytes(rt, rt.ty(BuiltinType::Bytes), &[b])?;
+        rt.shared.get_mut().consts.single_bytes[usize::from(b)] =
+            alloc_bytes(rt, rt.ty(BuiltinType::Bytes), &[b])?;
     }
     Ok(())
 }
@@ -1139,7 +1140,7 @@ fn common_reduce(rt: &mut Rt, this: Value, proto: i32) -> PyResult<Value> {
     let class = rt.type_of(this).value(rt);
     let data = receiver(this).data().to_vec();
     let arguments = if data.is_empty() {
-        rt.consts.empty_tuple
+        rt.shared.get_mut().consts.empty_tuple
     } else if proto < 3 {
         let points: Vec<u32> = data.iter().map(|&byte| u32::from(byte)).collect();
         let text = string::from_code_points(rt, &points)?;

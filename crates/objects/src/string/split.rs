@@ -2,10 +2,10 @@ use core::convert::Infallible;
 
 use abi::Value;
 
-use crate::{ErrArg, Exc, Gc, PyResult, Raised, Rt, Slot, list, number, tuple};
-
 use super::search::{Direction, Units, count_range, find_range, leftmost, occurrences, units};
-use super::{Str, code_points, len, receiver, rooted_values, substring};
+use super::{Str, code_points, len, receiver, substring};
+use crate::runtime::try_rooted;
+use crate::{ErrArg, Exc, Gc, PyResult, Raised, Rt, Slot, list, number, tuple};
 
 // Python's whitespace set restricted to Latin-1, not ASCII's isspace set.
 const LATIN1_WHITESPACE: xutf::UnitSet =
@@ -376,18 +376,18 @@ fn partition_method(
     let sep = separator(rt, value, Separator::Required)?.expect("required separator");
     let text = receiver(this);
     let found = find_range(text, sep, 0, len(text), direction);
-    rooted_values(rt, 3, |rt, slots| {
+    try_rooted(rt, 3, |rt, slots| {
         if let Some(found) = found {
-            slots[0] = substring(rt, text, 0, found)?;
-            slots[1] = value;
-            slots[2] = substring(rt, text, found + len(sep), len(text))?;
+            slots.set(0, substring(rt, text, 0, found)?);
+            slots.set(1, value);
+            slots.set(2, substring(rt, text, found + len(sep), len(text))?);
         } else {
-            slots.fill(rt.consts.empty_str);
+            slots.fill(rt.shared.get_mut().consts.empty_str);
             let index = match direction {
                 Direction::Forward => 0,
                 Direction::Reverse => 2,
             };
-            slots[index] = this;
+            slots.set(index, this);
         }
         tuple::from_slice(rt, slots)
     })
@@ -603,7 +603,7 @@ pub fn join_parts(rt: &mut Rt, separator: Gc<Str>, parts: &[Value]) -> PyResult<
         return super::exact(rt, text);
     }
     if parts.is_empty() {
-        return Ok(rt.consts.empty_str);
+        return Ok(rt.shared.get_mut().consts.empty_str);
     }
     if len(separator) == 0
         && let Some(joined) = join_units(rt, parts)
@@ -631,7 +631,7 @@ pub fn join_parts(rt: &mut Rt, separator: Gc<Str>, parts: &[Value]) -> PyResult<
         ));
     };
     if length == 0 {
-        return Ok(rt.consts.empty_str);
+        return Ok(rt.shared.get_mut().consts.empty_str);
     }
     let output = super::unfilled_allocation(rt, length, maximum)?;
     let separated = len(separator) != 0;

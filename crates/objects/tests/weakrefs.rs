@@ -12,7 +12,7 @@ use objects::layout::Gc;
 use objects::typeops::{self, StaticTypeSpec};
 use objects::weakref::{self, WeakKind, WeakRef};
 use objects::{BuiltinType, PyResult, Rt, Type, TypeFlags, instance, list, set};
-use support::{Runtime, collect, describe_pending, scrub_stack, stress_mode, with_roots};
+use support::{Runtime, collect, describe_pending, scrub_stack, stress_mode};
 
 thread_local! {
     /// `(reference bits, callback int)` per callback the recording hook ran, in order.
@@ -233,13 +233,13 @@ fn unreachable_references_never_call_back() {
     rt.set_weakref_callback(record);
     take_called();
     let ty = ref_type(rt);
-    with_roots(rt, 1, |rt, slots| {
-        slots[0] = referent(rt);
+    abi::rooted(rt, 1, |rt, slots| {
+        slots.set(0, referent(rt));
         doomed_reference(rt, ty, slots[0]);
         collect(rt);
         let stats = weakref::stats(rt);
         assert_eq!((stats.referents, stats.references, stats.queued), (0, 0, 0));
-        slots[0] = Value::NONE;
+        slots.set(0, Value::NONE);
         collect(rt);
     });
     rt.service_weakref_callbacks();
@@ -252,12 +252,12 @@ fn lookups_do_not_scale_with_the_number_of_references() {
     let rt = &mut *runtime;
     let count = if stress_mode() { 300 } else { 100_000 };
     let ty = ref_type(rt);
-    with_roots(rt, 2 * count, |rt, slots| {
-        let (targets, references) = slots.split_at_mut(count);
-        register_many(rt, ty, targets, references);
+    abi::rooted(rt, 2 * count, |rt, slots| {
+        let (mut targets, mut references) = slots.split_at_mut(count);
+        register_many(rt, ty, &mut targets, &mut references);
         assert_eq!(weakref::stats(rt).references, count);
         let before = weakref::stats(rt).probes;
-        check_many(rt, targets, references);
+        check_many(rt, &targets, &references);
         let probes = weakref::stats(rt).probes - before;
         assert!(
             probes <= 2 * count as u64,
@@ -268,16 +268,22 @@ fn lookups_do_not_scale_with_the_number_of_references() {
         collect(rt);
         let stats = weakref::stats(rt);
         assert_eq!((stats.referents, stats.references), (0, 0));
-        assert!(all_cleared(references));
+        assert!(all_cleared(&references));
     });
 }
 
 /// Fills `targets` with new referents and `references` with a basic ref to each.
 #[inline(never)]
-fn register_many(rt: &mut Rt, ty: Gc<Type>, targets: &mut [Value], references: &mut [Value]) {
-    for (target, slot) in targets.iter_mut().zip(references.iter_mut()) {
-        *target = referent(rt);
-        *slot = reference(rt, ty, *target, Value::NONE, WeakKind::BasicRef).value(rt);
+fn register_many(
+    rt: &mut Rt,
+    ty: Gc<Type>,
+    targets: &mut abi::RootSlots<'_>,
+    references: &mut abi::RootSlots<'_>,
+) {
+    for (target, slot) in targets.cells().iter().zip(references.cells()) {
+        let value = referent(rt);
+        target.set(value);
+        slot.set(reference(rt, ty, value, Value::NONE, WeakKind::BasicRef).value(rt));
     }
 }
 
@@ -345,16 +351,19 @@ fn minor_sweeps_visit_only_entries_touched_since_the_last_collection() {
     let rt = &mut *runtime;
     let ty = ref_type(rt);
     let count = 200;
-    with_roots(rt, 2 * count + 2, |rt, slots| {
-        let (old, young) = slots.split_at_mut(2 * count);
-        let (targets, references) = old.split_at_mut(count);
-        register_many(rt, ty, targets, references);
+    abi::rooted(rt, 2 * count + 2, |rt, slots| {
+        let (mut old, mut young) = slots.split_at_mut(2 * count);
+        let (mut targets, mut references) = old.split_at_mut(count);
+        register_many(rt, ty, &mut targets, &mut references);
         collect(rt);
         assert_eq!(weakref::stats(rt).referents, count);
 
         // One referent registered after the major: a minor visits its entry only.
-        young[0] = referent(rt);
-        young[1] = reference(rt, ty, young[0], Value::NONE, WeakKind::BasicRef).value(rt);
+        young.set(0, referent(rt));
+        young.set(
+            1,
+            reference(rt, ty, young[0], Value::NONE, WeakKind::BasicRef).value(rt),
+        );
         let before = weakref::stats(rt).swept;
         collect_young(rt);
         assert_eq!(weakref::stats(rt).swept - before, 1);
@@ -379,7 +388,7 @@ fn an_old_dead_referent_is_cleared_by_the_next_major_not_by_a_minor() {
     let mut runtime = Runtime::new();
     let rt = &mut *runtime;
     let ty = ref_type(rt);
-    with_roots(rt, 2, |rt, slots| {
+    abi::rooted(rt, 2, |rt, slots| {
         // The referent is only ever handled in returned helper frames, which `scrub_stack`
         // clears: a copy in this live frame would be a conservative root.
         old_doomed_target(rt, ty, slots);
@@ -398,11 +407,14 @@ fn an_old_dead_referent_is_cleared_by_the_next_major_not_by_a_minor() {
 /// Makes `slots[1]` a weak reference to a referent that is old and, on return, unreachable:
 /// the referent stays rooted in `slots[0]` across a full collection, then is dropped.
 #[inline(never)]
-fn old_doomed_target(rt: &mut Rt, ty: Gc<Type>, slots: &mut [Value]) {
-    slots[0] = referent(rt);
-    slots[1] = reference(rt, ty, slots[0], Value::NONE, WeakKind::BasicRef).value(rt);
+fn old_doomed_target(rt: &mut Rt, ty: Gc<Type>, slots: &mut abi::RootSlots<'_>) {
+    slots.set(0, referent(rt));
+    slots.set(
+        1,
+        reference(rt, ty, slots[0], Value::NONE, WeakKind::BasicRef).value(rt),
+    );
     collect(rt);
-    slots[0] = Value::NONE;
+    slots.set(0, Value::NONE);
 }
 
 /// Whether the weak reference `weak` still has a target. Reads it in its own frame, so the
@@ -424,8 +436,8 @@ fn a_young_dead_referent_is_cleared_by_a_minor() {
     let rt = &mut *runtime;
     let ty = ref_type(rt);
     collect(rt);
-    with_roots(rt, 1, |rt, slots| {
-        doomed_target(rt, ty, &mut slots[0]);
+    abi::rooted(rt, 1, |rt, slots| {
+        doomed_target(rt, ty, &slots.cells()[0]);
         scrub_stack();
         collect_young(rt);
         let weak = Gc::<WeakRef>::downcast(slots[0]).expect("the weak reference");
@@ -436,7 +448,7 @@ fn a_young_dead_referent_is_cleared_by_a_minor() {
 
 /// Stores into `slot` a weak reference to a young referent nothing else holds.
 #[inline(never)]
-fn doomed_target(rt: &mut Rt, ty: Gc<Type>, slot: &mut Value) {
+fn doomed_target(rt: &mut Rt, ty: Gc<Type>, slot: &core::cell::Cell<Value>) {
     let target = referent(rt);
-    *slot = reference(rt, ty, target, Value::NONE, WeakKind::BasicRef).value(rt);
+    slot.set(reference(rt, ty, target, Value::NONE, WeakKind::BasicRef).value(rt));
 }

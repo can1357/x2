@@ -744,9 +744,9 @@ fn frozenset_hashes_cache_and_mutable_set_membership_conversion() {
         (vec![1, 2, 3], -272_375_401_224_217_160),
         (vec![0, -1, 10], 8_421_616_028_764_397_702),
     ] {
-        support::with_roots(rt, values.len(), |rt, slots| {
-            for (slot, value) in slots.iter_mut().zip(values) {
-                *slot = i(value);
+        abi::rooted(rt, values.len(), |rt, slots| {
+            for (slot, value) in slots.cells().iter().zip(values) {
+                slot.set(i(value));
             }
             let seq = tuple::from_slice(rt, slots).expect("elements");
             let frozen = construct(rt, BuiltinType::FrozenSet, &[seq]);
@@ -1341,10 +1341,10 @@ fn collision_chains_and_copy_do_not_rehash_or_compare_unique_keys() {
     }
     .expect("target");
     let cls = key_class(rt, state, BuiltinType::Object);
-    support::with_roots(rt, 80, |rt, keys| {
-        for (index, slot) in keys.iter_mut().enumerate() {
-            *slot = instance(rt, cls);
-            dict::setitem(rt, target, *slot, i(index as i64)).expect("colliding insert");
+    abi::rooted(rt, 80, |rt, keys| {
+        for (index, slot) in keys.cells().iter().enumerate() {
+            slot.set(instance(rt, cls));
+            dict::setitem(rt, target, slot.get(), i(index as i64)).expect("colliding insert");
         }
         for (index, key) in keys.iter().enumerate() {
             assert_eq!(

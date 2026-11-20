@@ -343,7 +343,7 @@ pub fn allocation_size(rt: &Rt, value: Value) -> usize {
     };
     // SAFETY: a heap value points at a live object with an initialised header.
     let family = unsafe { object.as_ref() }.kind();
-    let Some(size) = rt.content_sizes[family as usize] else {
+    let Some(size) = rt.shared.get().content_sizes[family as usize] else {
         return size_of::<Value>();
     };
     // SAFETY: `size` is the registered content-size function of the object's family.

@@ -35,7 +35,7 @@ use core::slice;
 use std::alloc;
 
 use abi::{GcHeader, Kind, ObjKind, OpaqueType, Value};
-use gc::{KindOps, TraceMode, Tracer};
+use gc::{Heap, KindOps, TraceMode, Tracer};
 
 use crate::error::{ErrArg, Exc, PyResult};
 use crate::registry::BuiltinType;
@@ -558,8 +558,8 @@ impl Rt {
                 None
             },
         };
-        self.heap.register_kind(T::KIND, ops);
-        self.content_sizes[T::KIND as usize] = Some(content_size::<T>);
+        self.shared.get_mut().heap.register_kind(T::KIND, ops);
+        self.shared.get_mut().content_sizes[T::KIND as usize] = Some(content_size::<T>);
     }
 
     /// Allocates an object of family `T` and Python type `ty`: `size` bytes of zeroed content
@@ -611,7 +611,12 @@ impl Rt {
         // constant, so the size class folds.
         if ty.layout().fields == 0 && !ty.has_flags(TypeFlags::HAS_FINALIZER) {
             // SAFETY: forwarded caller contract; there are no fields to initialise.
-            let object = unsafe { self.heap.alloc_uninit(T::KIND, ty.as_ptr().cast(), size) };
+            let object = unsafe {
+                self.shared
+                    .get_mut()
+                    .heap
+                    .alloc_uninit(T::KIND, ty.as_ptr().cast(), size)
+            };
             let Ok(object) = object else {
                 return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
             };
@@ -634,7 +639,12 @@ impl Rt {
     ) -> PyResult<Gc<T>> {
         let total = self.object_total::<T>(ty, size)?;
         // SAFETY: forwarded caller contract; the fields are initialised below.
-        let object = unsafe { self.heap.alloc_uninit(T::KIND, ty.as_ptr().cast(), total) };
+        let object = unsafe {
+            self.shared
+                .get_mut()
+                .heap
+                .alloc_uninit(T::KIND, ty.as_ptr().cast(), total)
+        };
         let Ok(object) = object else {
             return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
         };
@@ -655,7 +665,9 @@ impl Rt {
         let total = self.object_total::<T>(ty, size)?;
         // SAFETY: forwarded caller contract.
         let object = unsafe {
-            self.heap
+            self.shared
+                .get_mut()
+                .heap
                 .alloc_unreleased(T::KIND, ty.as_ptr().cast(), total)
         };
         let Ok(object) = object else {
@@ -679,7 +691,12 @@ impl Rt {
     ) -> PyResult<Gc<T>> {
         let total = self.object_total::<T>(ty, size)?;
         // SAFETY: forwarded caller contract; the fields are initialised below.
-        let object = unsafe { self.heap.alloc_uninit(T::KIND, ty.as_ptr().cast(), total) };
+        let object = unsafe {
+            self.shared
+                .get_mut()
+                .heap
+                .alloc_uninit(T::KIND, ty.as_ptr().cast(), total)
+        };
         let Ok(object) = object else {
             return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
         };
@@ -727,7 +744,7 @@ impl Rt {
             }
         }
         if register && ty.has_flags(TypeFlags::HAS_FINALIZER) {
-            self.heap.register_finalizer(object);
+            self.shared.get_mut().heap.register_finalizer(object);
         }
         // SAFETY: freshly allocated with family `T::KIND`.
         unsafe { Gc::from_header(object) }
@@ -742,7 +759,7 @@ impl Rt {
         ty: *mut OpaqueType,
         size: usize,
     ) -> PyResult<NonNull<GcHeader>> {
-        if let Ok(object) = self.heap.alloc(family, ty, size) {
+        if let Ok(object) = self.shared.get_mut().heap.alloc(family, ty, size) {
             return Ok(object);
         }
         Err(self.raise(Exc::MemoryError, ErrArg::Empty))
@@ -761,18 +778,13 @@ impl Rt {
     /// The trailing fields of the object behind `value`; `None` for immediates.
     #[inline]
     pub fn fields(&self, value: Value) -> Option<Fields> {
-        let object = object_of(value)?;
-        // SAFETY: a heap value points at a live object.
-        let family = unsafe { object.as_ref() }.kind();
-        let size = self.content_sizes[family as usize]?;
-        // SAFETY: `size` is the registered content-size function of the object's family.
-        Some(unsafe { Fields::at(object, size(object)) })
+        self.shared().fields(value)
     }
 
     /// Write barrier for a store into `owner` (G3); see [`ValueCell::set`].
     #[inline(always)]
     pub fn barrier<T>(&self, owner: Gc<T>) {
-        self.heap.barrier(owner.0.cast());
+        self.barrier_object(owner.0.cast());
     }
 
     /// Records new heap edges in the specified logical slots of a list or hash table.
@@ -780,13 +792,19 @@ impl Rt {
     #[inline]
     pub fn barrier_range<T>(&self, owner: Gc<T>, extent: usize, slots: Range<usize>) {
         // SAFETY: Gc points at the live owner. Callers use the visitor's logical slot numbers.
-        unsafe { self.heap.barrier_range(owner.0.cast(), extent, slots) };
+        unsafe {
+            self.shared
+                .get()
+                .heap
+                .barrier_range(owner.0.cast(), extent, slots);
+        }
     }
 
     /// Write barrier for a store into an untyped owner.
     #[inline(always)]
     pub fn barrier_object(&self, owner: NonNull<GcHeader>) {
-        self.heap.barrier(owner);
+        // SAFETY: `owner` is a live object of this runtime. The heap lookup cannot allocate.
+        unsafe { Heap::barrier_for(owner, || self.heap()) };
     }
 
     /// Allocates a garbage-collected buffer of `cap` uninitialised elements (a heap object of
@@ -800,7 +818,7 @@ impl Rt {
         else {
             return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
         };
-        match self.heap.alloc_buffer(bytes) {
+        match self.shared.get_mut().heap.alloc_buffer(bytes) {
             Ok(buffer) => Ok(buffer.cast()),
             Err(_) => Err(self.raise(Exc::MemoryError, ErrArg::Empty)),
         }
@@ -827,7 +845,12 @@ impl Rt {
         };
         let used_bytes = used.min(new_cap) * size_of::<E>();
         // SAFETY: forwarded caller contract.
-        match unsafe { self.heap.resize_buffer(buffer.cast(), used_bytes, bytes) } {
+        match unsafe {
+            self.shared
+                .get_mut()
+                .heap
+                .resize_buffer(buffer.cast(), used_bytes, bytes)
+        } {
             Ok(buffer) => Ok(buffer.cast()),
             Err(_) => Err(self.raise(Exc::MemoryError, ErrArg::Empty)),
         }
@@ -846,7 +869,10 @@ impl Rt {
         let Some(buffer) = NonNull::new(unsafe { alloc::alloc(layout) }) else {
             return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
         };
-        self.heap.note_external_alloc(layout.size());
+        self.shared
+            .get_mut()
+            .heap
+            .note_external_alloc(layout.size());
         Ok(buffer.cast())
     }
 
@@ -883,8 +909,11 @@ impl Rt {
         let Some(grown) = NonNull::new(grown) else {
             return Err(self.raise(Exc::MemoryError, ErrArg::Empty));
         };
-        self.heap.note_external_free(old_bytes);
-        self.heap.note_external_alloc(new_layout.size());
+        self.shared.get_mut().heap.note_external_free(old_bytes);
+        self.shared
+            .get_mut()
+            .heap
+            .note_external_alloc(new_layout.size());
         Ok(grown.cast())
     }
 
@@ -896,7 +925,7 @@ impl Rt {
     pub unsafe fn buffer_free<E: Copy>(&mut self, buffer: NonNull<E>, cap: usize) {
         // SAFETY: forwarded caller contract.
         let bytes = unsafe { release_buffer(buffer, cap) };
-        self.heap.note_external_free(bytes);
+        self.shared.get_mut().heap.note_external_free(bytes);
     }
 }
 
@@ -918,4 +947,17 @@ pub unsafe fn release_buffer<E: Copy>(buffer: NonNull<E>, cap: usize) -> usize {
         }
     }
     bytes
+}
+
+impl crate::runtime::RtShared {
+    /// The trailing fields of the object behind `value`; `None` for immediates.
+    #[inline]
+    pub fn fields(&self, value: Value) -> Option<Fields> {
+        let object = object_of(value)?;
+        // SAFETY: a heap value points at a live object.
+        let family = unsafe { object.as_ref() }.kind();
+        let size = self.content_sizes[family as usize]?;
+        // SAFETY: `size` is the registered content-size function of the object's family.
+        Some(unsafe { Fields::at(object, size(object)) })
+    }
 }

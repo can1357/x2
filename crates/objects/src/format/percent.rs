@@ -149,7 +149,7 @@ pub fn percent_str(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> PyResult<Value> {
     if !has_directive {
         Arguments::new(rt, args, Domain::Text).finish(rt, Domain::Text)?;
         return Ok(if string::len(fmt) == 0 {
-            rt.consts.empty_str
+            rt.shared.get_mut().consts.empty_str
         } else {
             fmt.value(rt)
         });
@@ -392,7 +392,7 @@ fn percent_narrow(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> Option<PyResult<Val
     if tuple.is_none() && !(args.is_int() || args.is_str()) {
         return None;
     }
-    if rt.int_max_str_digits != 0 && rt.int_max_str_digits < 20 {
+    if rt.shared.get_mut().int_max_str_digits != 0 && rt.shared.get_mut().int_max_str_digits < 20 {
         return None;
     }
     let count = tuple.map_or(1, tuple::len);

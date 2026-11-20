@@ -39,15 +39,17 @@ const SCRATCH_CAPACITY: usize = 1 << 16;
 
 /// An empty code-point buffer, reusing one a previous format returned.
 fn take_scratch(rt: &mut Rt) -> Vec<u32> {
-    rt.text_scratch.pop().unwrap_or_default()
+    rt.shared.get_mut().text_scratch.pop().unwrap_or_default()
 }
 
 /// Hands a code-point buffer back for reuse by the next format (nested formats each take
 /// their own).
 fn return_scratch(rt: &mut Rt, mut points: Vec<u32>) {
-    if rt.text_scratch.len() < SCRATCH_BUFFERS && points.capacity() <= SCRATCH_CAPACITY {
+    if rt.shared.get_mut().text_scratch.len() < SCRATCH_BUFFERS
+        && points.capacity() <= SCRATCH_CAPACITY
+    {
         points.clear();
-        rt.text_scratch.push(points);
+        rt.shared.get_mut().text_scratch.push(points);
     }
 }
 
@@ -94,7 +96,7 @@ impl TextOutput {
 
     fn finish(self, rt: &mut Rt) -> PyResult<Value> {
         match self {
-            Self::Empty => Ok(rt.consts.empty_str),
+            Self::Empty => Ok(rt.shared.get_mut().consts.empty_str),
             Self::Single(value) => Ok(value),
             Self::Buffer(points) => {
                 let result = string::from_code_points(rt, &points);
@@ -125,7 +127,7 @@ pub fn format_value(rt: &mut Rt, value: Value, spec: Value, conversion: u32) -> 
         return compact::decimal(rt, value);
     }
     let spec = if spec.is_unbound() {
-        rt.consts.empty_str
+        rt.shared.get_mut().consts.empty_str
     } else {
         spec
     };
@@ -181,7 +183,7 @@ pub fn build_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
         maximum = maximum.max(string::maximum_for(text));
     }
     if length == 0 {
-        return Ok(rt.consts.empty_str);
+        return Ok(rt.shared.get_mut().consts.empty_str);
     }
     let mut roots = RootRange::new(values.as_ptr(), values.len());
     // SAFETY: the immutable input slice and root node remain fixed across this allocation.
@@ -301,7 +303,7 @@ fn decimal_digits(rt: &mut Rt, value: Value) -> PyResult<String> {
     if int::is_negative(value) {
         digits.remove(0);
     }
-    let limit = rt.int_max_str_digits;
+    let limit = rt.shared.get_mut().int_max_str_digits;
     if limit != 0 && digits.len() > limit {
         return Err(rt.raise(Exc::ValueError, format_args!("Exceeds the limit ({limit} digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit")));
     }
@@ -534,7 +536,7 @@ pub fn format_str(rt: &mut Rt, value: Gc<Str>, spec: Gc<Str>) -> PyResult<Value>
         let text = Gc::<Str>::downcast(result).expect("str conversion returns str");
         // The format writer drops empty results, including a subclass from __str__.
         return Ok(if string::len(text) == 0 {
-            rt.consts.empty_str
+            rt.shared.get_mut().consts.empty_str
         } else {
             result
         });
@@ -575,7 +577,7 @@ pub fn format_str(rt: &mut Rt, value: Gc<Str>, spec: Gc<Str>) -> PyResult<Value>
         && parsed.precision.is_none_or(|p| p >= string::len(value))
     {
         return Ok(if string::len(value) == 0 {
-            rt.consts.empty_str
+            rt.shared.get_mut().consts.empty_str
         } else {
             value.value(rt)
         });

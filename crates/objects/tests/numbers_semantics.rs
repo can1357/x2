@@ -132,8 +132,8 @@ fn wide_int_subclass_fields_follow_the_digit_owner_across_gc() {
     let key = rt.ok(result);
     let result = attribute::setattr(&mut rt, instance, key, value);
     rt.ok(result);
-    support::with_roots(&mut rt, 2, |rt, roots| {
-        roots.copy_from_slice(&[instance, key]);
+    abi::rooted(&mut *rt, 2, |rt, roots| {
+        roots.copy_from_slice(0, &[instance, key]);
         support::collect(rt);
     });
     rt.verify_heap();
@@ -431,7 +431,7 @@ fn unicode_integer_parser_and_prefix_underscore_rules() {
 #[test]
 fn digit_limits_exempt_power_of_two_bases() {
     let mut runtime = support::Runtime::new();
-    runtime.int_max_str_digits = 3;
+    runtime.shared_mut().int_max_str_digits = 3;
     let result = int::from_str_radix(&mut runtime, "1234", 10);
     runtime.expect_err(result, Exc::ValueError);
     let result = int::from_str_radix(&mut runtime, "ffff", 16);

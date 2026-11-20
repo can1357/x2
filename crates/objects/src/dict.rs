@@ -97,7 +97,7 @@ unsafe impl HeapObject for Dict {
     const KIND: ObjKind = ObjKind::Dict;
 
     fn trace(&self, tracer: &mut Tracer) {
-        // One heap buffer holds the entries followed by the index table (`rebuild`).
+        // One heap buffer holds the entries, dependency bytes and buckets (`rebuild`).
         tracer.buffer(self.entries.get());
         for index in tracer.item_range(self.entries_len.get()) {
             let entry = self.entry_unhashed(index);
@@ -179,6 +179,8 @@ pub const MODE_WATCHED: u8 = 2;
 /// [`Dict::mode`] bit: compiled code depends on this dict's keys version
 /// ([`watch_keys_for_jit`]); the next change of the version reports to the JIT.
 pub const MODE_JIT: u8 = 4;
+/// [`Dict::mode`] bit: an insertion probed past another bucket; flags are initialized.
+pub const MODE_COLLISIONS: u8 = 8;
 
 /// Marks `dict` so that the next change of its keys version reports to the JIT once.
 ///
@@ -207,10 +209,10 @@ impl Dict {
         self.mode.get() & MODE_GENERAL != 0
     }
 
-    /// Switches the table kind, keeping the watched bit.
+    /// Publishes the key layout of a fresh table with no tracked collisions.
     #[inline(always)]
-    fn set_general(&self, general: bool) {
-        let mode = self.mode.get() & !MODE_GENERAL;
+    fn reset_layout(&self, general: bool) {
+        let mode = self.mode.get() & !(MODE_GENERAL | MODE_COLLISIONS);
         self.mode.set(mode | u8::from(general));
     }
 
@@ -275,6 +277,52 @@ impl Dict {
     fn bucket(&self, slot: usize) -> usize {
         // SAFETY: probes supply slots within this initialized index allocation.
         unsafe { index::load(self.indices.get(), slot, index_width(self.slots.get())) }
+    }
+
+    #[inline]
+    const fn probe_flags(&self) -> *mut u8 {
+        self.indices.get().wrapping_sub(self.slots.get())
+    }
+
+    /// Initializes the flag area lazily, at the first displacement since rebuild.
+    fn ensure_probe_flags(&self) -> *mut u8 {
+        let flags = self.probe_flags();
+        let mode = self.mode.get();
+        if mode & MODE_COLLISIONS == 0 {
+            // SAFETY: the installed table reserves one flag byte per slot.
+            unsafe { flags.write_bytes(EMPTY as u8, self.slots.get()) };
+            self.mode.set(mode | MODE_COLLISIONS);
+        }
+        flags
+    }
+
+    /// Records the prefix to a displaced vacancy, not the remainder of the lookup.
+    #[cold]
+    #[inline(never)]
+    fn mark_insert_path(&self, mut probe: Probe, slot: usize) {
+        let flags = self.ensure_probe_flags();
+        while probe.slot != slot {
+            // SAFETY: `probe.slot` belongs to the initialized flag area.
+            unsafe { index::mark_probed(flags, probe.slot) };
+            probe.advance();
+        }
+    }
+
+    /// Finds and marks a vacancy when absence is known and the table has no dummies.
+    fn free_bucket(&self, hash: i64) -> usize {
+        let mut probe = Probe::new(hash, self.slots.get());
+        if self.bucket(probe.slot) == EMPTY {
+            return probe.slot;
+        }
+        let flags = self.ensure_probe_flags();
+        loop {
+            // SAFETY: `probe.slot` belongs to the initialized flag area.
+            unsafe { index::mark_probed(flags, probe.slot) };
+            probe.advance();
+            if self.bucket(probe.slot) == EMPTY {
+                return probe.slot;
+            }
+        }
     }
 
     const fn set_bucket(&self, slot: usize, entry: usize) {
@@ -378,7 +426,7 @@ fn rebuild_ordered(
         && !dict.entries.get().is_null();
     let (entries, indices) = if in_place {
         // SAFETY: the published buffer is non-null and has room for `cap` entries of
-        // `words` words followed by the `slots * width` index bytes.
+        // `words` words followed by the dependency flags and the index.
         unsafe {
             (
                 core::ptr::NonNull::new_unchecked(dict.entries.get()),
@@ -386,10 +434,12 @@ fn rebuild_ordered(
             )
         }
     } else {
-        // One heap buffer: `cap * words` entry words, then the index table (alignment 1).
-        let storage = rt.heap_buffer::<u8>(entry_bytes + slots * width)?;
-        // SAFETY: the index table starts right after the entries, inside the buffer.
-        (storage.cast::<Value>(), unsafe { storage.add(entry_bytes) })
+        // One heap buffer: entries, probe-dependency bytes, then the compact bucket indices.
+        let storage = rt.heap_buffer::<u8>(entry_bytes + index::storage_bytes(slots, width))?;
+        // SAFETY: the index table follows the entries and the flags, inside the buffer.
+        (storage.cast::<Value>(), unsafe {
+            storage.add(entry_bytes + slots)
+        })
     };
     let old_len = dict.entries_len.get();
     let live = if in_place {
@@ -422,7 +472,7 @@ fn rebuild_ordered(
     // Buffer allocation cannot invoke Python, and nothing allocated since. The entries are
     // copied (an in-place copy reads every entry before overwriting it), so the index table
     // can be cleared now: every byte becomes the EMPTY representation.
-    // SAFETY: `indices` holds `slots * width` bytes.
+    // SAFETY: `indices` holds `slots * width` bucket bytes.
     unsafe { indices.as_ptr().write_bytes(0xff, slots * width) };
     dict.indices.set(indices.as_ptr());
     dict.entries.set(entries.as_ptr());
@@ -430,19 +480,22 @@ fn rebuild_ordered(
     dict.first.set(first);
     dict.entries_len.set(first + live);
     dict.usable.set(cap - first - live);
-    dict.set_general(general);
+    dict.reset_layout(general);
     rt.barrier(dict);
     let table = TableView::of(&dict);
     let indices = indices.as_ptr();
-    // SAFETY: `indices` is the fresh table of `slots` buckets of `width` bytes, all EMPTY,
-    // and `first..first + live` holds the live entries (`first + live <= cap < slots`).
-    unsafe {
+    // SAFETY: the buckets are all EMPTY, preceded by the flag bytes, and the supplied
+    // range holds the live entries (`first + live <= cap < slots`).
+    let collisions = unsafe {
         match width {
             1 => index::fill::<u8>(rt, table, indices, slots, first..first + live),
             2 => index::fill::<u16>(rt, table, indices, slots, first..first + live),
             4 => index::fill::<u32>(rt, table, indices, slots, first..first + live),
             _ => index::fill::<u64>(rt, table, indices, slots, first..first + live),
         }
+    };
+    if collisions {
+        dict.mode.set(dict.mode.get() | MODE_COLLISIONS);
     }
     // A replaced buffer is no longer reported, so the collector reclaims it.
     dict.changed(rt);
@@ -936,6 +989,11 @@ fn remove_ordered_entry(
     removed
 }
 
+/// Whether the dictionary uses the exact-string key layout.
+pub(crate) const fn has_only_exact_str_keys(dict: &Dict) -> bool {
+    !dict.general()
+}
+
 /// Returns the next live entry at `cursor`, without hashing, callbacks, or allocation.
 pub fn next_item(dict: Gc<Dict>, cursor: &mut usize) -> Option<(Value, Value)> {
     next_entry(dict, cursor).map(|entry| (entry.key, entry.value))
@@ -1017,7 +1075,7 @@ pub type DictWatchHook = fn(&mut Rt, DictEvent, Gc<Dict>, Value, Value);
 impl Rt {
     /// Installs the dict-watcher dispatcher.
     pub const fn set_dict_watch_hook(&mut self, hook: DictWatchHook) {
-        self.dict_watch_hook = Some(hook);
+        self.shared.get_mut().dict_watch_hook = Some(hook);
     }
 }
 
@@ -1056,7 +1114,7 @@ pub(crate) fn notify(rt: &mut Rt, dict: Gc<Dict>, event: DictEvent, key: Value, 
 #[cold]
 #[inline(never)]
 fn notify_watchers(rt: &mut Rt, dict: Gc<Dict>, event: DictEvent, key: Value, value: Value) {
-    if let Some(hook) = rt.dict_watch_hook {
+    if let Some(hook) = rt.shared.get().dict_watch_hook {
         hook(rt, event, dict, key, value);
     }
 }
@@ -1677,9 +1735,13 @@ fn insert_absent(
     // One compare covers a full table, a table kind change and a watched or JIT-marked
     // dict (whose `MODE_WATCHED`/`MODE_JIT` bit makes `mode` differ from the wanted kind).
     if dict.usable.get() != 0
-        && mode == u8::from(general)
+        && mode & !MODE_COLLISIONS == u8::from(general)
         && let Location::Vacant(slot) = vacant
     {
+        let probe = Probe::new(hash, dict.slots.get());
+        if probe.slot != slot {
+            dict.mark_insert_path(probe, slot);
+        }
         append_entry(rt, dict, slot, Entry { hash, key, value });
         return Ok(());
     }
@@ -1731,15 +1793,15 @@ fn insert_slot(
             EntryKind::Strings
         };
         rebuild(rt, dict, slots, kind)?;
-        let mut probe = Probe::new(hash, slots);
-        while dict.bucket(probe.slot) != EMPTY {
-            probe.advance();
-        }
-        probe.slot
+        dict.free_bucket(hash)
     } else {
         let Location::Vacant(slot) = vacant else {
             unreachable!("allocated table")
         };
+        let probe = Probe::new(hash, dict.slots.get());
+        if probe.slot != slot {
+            dict.mark_insert_path(probe, slot);
+        }
         slot
     })
 }
@@ -1748,7 +1810,14 @@ fn remove_at(rt: &mut Rt, dict: Gc<Dict>, slot: usize, index: usize) -> Entry {
     let old = dict.entry_unhashed(index);
     notify(rt, dict, DictEvent::Deleted, old.key, Value::UNBOUND);
     dict.write_entry(index, HOLE);
-    dict.set_bucket(slot, DUMMY);
+    let replacement = if dict.mode.get() & MODE_COLLISIONS == 0 {
+        EMPTY
+    } else {
+        // SAFETY: collision mode means the whole flag area was initialized.
+        let low = unsafe { index::removal_byte(dict.probe_flags(), slot) };
+        (EMPTY & !0xff) | usize::from(low)
+    };
+    dict.set_bucket(slot, replacement);
     dict.used.set(dict.used.get() - 1);
     dict.changed(rt);
     old
@@ -1831,7 +1900,7 @@ pub fn clear(rt: &mut Rt, dict: Gc<Dict>) {
     dict.entries_len.set(0);
     dict.used.set(0);
     dict.usable.set(0);
-    dict.set_general(false);
+    dict.reset_layout(false);
     if slots != 0 {
         dict.changed(rt);
     }
@@ -1986,6 +2055,14 @@ unsafe impl HeapObject for DictIter {
     }
 }
 
+impl DictIter {
+    /// Whether the iterator still owns an exact mutable dict.
+    #[inline]
+    pub const fn has_exact_source(&self) -> bool {
+        self.dict.get().is_kind(abi::Kind::Dict)
+    }
+}
+
 fn new_iter(rt: &mut Rt, dict: Gc<Dict>, ty: BuiltinType) -> PyResult<Value> {
     let it = rt.alloc::<DictIter>(rt.ty(ty), size_of::<DictIter>())?;
     it.dict.set(rt, it, dict.value(rt));
@@ -2013,16 +2090,23 @@ pub fn iter(rt: &mut Rt, dict: Gc<Dict>) -> PyResult<Value> {
 
 /// The row writer of the item iterators ([`crate::typeobj::Type::iternext_into`]): the next
 /// `(key, value)` written into `out` instead of a fresh tuple, with [`iter_next`]'s
-/// errors. `None` when `out` is not two values wide or `iterator` is not a dict iterator.
-fn items_next_into(rt: &mut Rt, iterator: Value, out: &mut [Value]) -> Option<PyResult<bool>> {
-    let [key, value] = out else {
+/// errors. `None` for another width or an iterator of a non-exact dict.
+fn items_next_into(
+    rt: &mut Rt,
+    iterator: Value,
+    out: &mut abi::RootSlots<'_>,
+) -> Option<PyResult<bool>> {
+    let [key, value] = out.cells() else {
         return None;
     };
     let it = Gc::<DictIter>::downcast(iterator)?;
+    if !it.has_exact_source() && !it.dict.get().is_none() {
+        return None;
+    }
     Some(next_entry_checked(rt, it).map(|entry| {
         entry.is_some_and(|entry| {
-            *key = entry.key;
-            *value = entry.value;
+            key.set(entry.key);
+            value.set(entry.value);
             true
         })
     }))
@@ -2071,21 +2155,17 @@ pub fn iter_next(rt: &mut Rt, it: Gc<DictIter>) -> PyResult<Option<Value>> {
     iter_value(rt, ty, entry).map(Some)
 }
 
-/// One forward step of the dict iterator `it` when it iterates `kind`, for leaf paths.
+/// One forward step of the dict iterator `it`, whose `dict` and `kind` are already guarded.
 ///
-/// No call, no allocation, no panic branch: `Some(Some(entry))` for the next entry,
-/// `Some(None)` once exhausted (as [`iter_next`] leaves it), `None` when the step would raise
-/// or `it` is another kind of iterator (nothing changed: the general step decides).
+/// No call, no allocation: `Some(Some(entry))` for the next entry, `Some(None)` when
+/// exhausted, `None` when the step would raise (nothing changed: the general step decides).
 #[inline(always)]
 #[expect(
     clippy::option_option,
     reason = "three outcomes: an entry, exhausted, undecided"
 )]
-fn step_leaf(it: Gc<DictIter>, kind: BuiltinType) -> Option<Option<Entry>> {
-    let Some(dict) = storage(it.dict.get()) else {
-        return Some(None);
-    };
-    if it.failed.get() || len(dict) != it.size.get() || it.ty().builtin.get() != Some(kind) {
+fn step_leaf(it: Gc<DictIter>, kind: BuiltinType, dict: Gc<Dict>) -> Option<Option<Entry>> {
+    if it.failed.get() || len(dict) != it.size.get() {
         return None;
     }
     let mut cursor = it.cursor.get();
@@ -2109,17 +2189,41 @@ fn step_leaf(it: Gc<DictIter>, kind: BuiltinType) -> Option<Option<Entry>> {
 /// step must decide (another iterator kind, or the step raises; nothing changed then).
 #[inline(always)]
 pub fn next_leaf(it: Gc<DictIter>) -> Option<Option<Value>> {
-    if let Some(entry) = step_leaf(it, BuiltinType::DictKeyIterator) {
-        return Some(entry.map(|entry| entry.key));
+    let kind = it.ty().builtin.get()?;
+    if !matches!(
+        kind,
+        BuiltinType::DictKeyIterator | BuiltinType::DictValueIterator
+    ) {
+        return None;
     }
-    Some(step_leaf(it, BuiltinType::DictValueIterator)?.map(|entry| entry.value))
+    let Some(dict) = storage(it.dict.get()) else {
+        return Some(None);
+    };
+    Some(step_leaf(it, kind, dict)?.map(|entry| {
+        if kind == BuiltinType::DictValueIterator {
+            entry.value
+        } else {
+            entry.key
+        }
+    }))
 }
 
-/// The next `(key, value)` of a forward item iterator for interpreter leaf paths, as
-/// [`next_leaf`] answers (the row the `UNPACK` of a `for k, v in d.items()` loop takes).
+/// The next `(key, value)` of an exact forward item iterator over an exact dict.
+///
+/// As [`next_leaf`], a miss leaves the iterator unchanged; the generic step checks errors
+/// and handles iterators whose backing dict is not exact.
 #[inline(always)]
 pub fn next_item_leaf(it: Gc<DictIter>) -> Option<Option<(Value, Value)>> {
-    Some(step_leaf(it, BuiltinType::DictItemIterator)?.map(|entry| (entry.key, entry.value)))
+    let kind = BuiltinType::DictItemIterator;
+    if it.ty().builtin.get() != Some(kind) {
+        return None;
+    }
+    let source = it.dict.get();
+    if source.is_none() {
+        return Some(None);
+    }
+    let dict = Gc::<Dict>::exact(source)?;
+    Some(step_leaf(it, kind, dict)?.map(|entry| (entry.key, entry.value)))
 }
 
 /// What the next step of the dict iterator `it` finds, without taking it: `Some(true)` when

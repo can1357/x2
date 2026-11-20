@@ -35,7 +35,7 @@ fn external_growth_and_shrinkage_are_reported_without_allocating_or_collecting()
     let result = native::alloc(&mut runtime, ty, GrowingBuffer(RefCell::new(Vec::new())));
     let owner = runtime.ok(result);
     let payload = native::get::<GrowingBuffer>(&owner).expect("native buffer");
-    let baseline = *runtime.heap().stats();
+    let baseline = runtime.heap().stats();
 
     payload.0.borrow_mut().resize(128 * 1024, 0);
     let capacity = payload.0.borrow().capacity();

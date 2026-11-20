@@ -260,7 +260,7 @@ fn casts_create_multidimensional_and_zero_dimensional_views() {
     let one = runtime.ok(result);
     let result = buffer::memoryview(&mut runtime, one);
     let one = runtime.ok(result);
-    let empty_shape = runtime.consts.empty_tuple;
+    let empty_shape = runtime.shared().consts.empty_tuple;
     let result = cast(&mut runtime, one, "B", Some(empty_shape));
     let scalar = runtime.ok(result);
     let result = container::getitem(&mut runtime, scalar, empty_shape);

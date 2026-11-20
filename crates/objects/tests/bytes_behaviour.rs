@@ -290,14 +290,14 @@ fn empty_decode_validates_arguments_without_looking_up_codecs() {
             &[unknown_encoding, unknown_handler][..],
         ] {
             let result = method(rt, source, "decode", args);
-            assert_eq!(ok(rt, result), rt.consts.empty_str);
+            assert_eq!(ok(rt, result), rt.shared().consts.empty_str);
         }
         let result = construct(
             rt,
             BuiltinType::Str,
             &[source, unknown_encoding, unknown_handler],
         );
-        assert_eq!(ok(rt, result), rt.consts.empty_str);
+        assert_eq!(ok(rt, result), rt.shared().consts.empty_str);
         for (encoding, errors, expected) in [
             (integer(1), unknown_handler, Exc::TypeError),
             (utf8, integer(1), Exc::TypeError),

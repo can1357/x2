@@ -26,6 +26,7 @@ impl RootSource for RuntimeRoots {
 
 struct TestRuntime {
     rt: Box<Rt>,
+    _shared: Box<crate::runtime::RtShared>,
     roots: Box<RuntimeRoots>,
 }
 
@@ -41,14 +42,30 @@ impl TestRuntime {
             hash_seed: Some(0),
         };
         let thread = Thread::new(null_mut(), null_mut());
-        let rt = Rt::new(thread, config, Hooks { call: call_hook }).expect("heap");
+        let mut shared = Box::new(
+            crate::runtime::RtShared::new(config, Hooks { call: call_hook }).expect("heap"),
+        );
+        // SAFETY: the fixture owns the shared runtime and keeps it boxed until Rt drops.
+        let rt = unsafe {
+            Rt::new(
+                thread,
+                NonNull::from(&mut *shared),
+                config.native_stack_bytes,
+            )
+        };
         let mut rt = Box::new(rt);
+        // SAFETY: the fixture keeps the boxed runtime in place and has no VM context.
+        unsafe { Rt::link_thread(&raw mut *rt, null_mut()) };
         let mut roots = Box::new(RuntimeRoots { rt: &raw mut *rt });
         let source: NonNull<dyn RootSource> = NonNull::from(&mut *roots);
         // SAFETY: both boxes stay alive and stable until Drop removes this source.
         unsafe { rt.heap_mut().set_root_source(Some(source)) };
         rt.bootstrap().expect("bootstrap");
-        Self { rt, roots }
+        Self {
+            rt,
+            _shared: shared,
+            roots,
+        }
     }
 }
 
@@ -111,14 +128,15 @@ fn key_versions_come_from_the_counter_only_when_a_cache_asks() {
     let rt = &mut *runtime.rt;
     let key = intern::intern_static(rt, "lazy_key").expect("interned key");
     let churn = Gc::<Dict>::downcast(new(rt).expect("dict")).expect("dict");
-    let before = rt.next_type_version;
+    let before = rt.shared.get().next_type_version;
     for round in 0..1000 {
         setitem(rt, churn, i(round), i(round)).expect("insert");
         delitem(rt, churn, i(round)).expect("delete");
     }
     setitem(rt, churn, key, i(1)).expect("insert");
     assert_eq!(
-        rt.next_type_version, before,
+        rt.shared.get().next_type_version,
+        before,
         "uncached key changes use no versions"
     );
     assert_eq!(churn.keys_version.get(), 0);
@@ -129,7 +147,7 @@ fn key_versions_come_from_the_counter_only_when_a_cache_asks() {
         version,
         "an unchanged dict keeps its version"
     );
-    assert_eq!(rt.next_type_version, before + 1);
+    assert_eq!(rt.shared.get().next_type_version, before + 1);
 }
 
 #[test]
@@ -144,10 +162,10 @@ fn exhausted_key_version_counter_never_reuses_tags_or_issues_cache_poison() {
     let stable_version = keys_version(rt, stable);
     assert_ne!(stable_version, 0);
     let index = str_entry_index(stable, text).expect("index");
-    rt.next_type_version = u32::MAX - 1;
+    rt.shared.get_mut().next_type_version = u32::MAX - 1;
     setitem(rt, stable, key, i(2)).expect("value-only update");
     assert_eq!(stable.keys_version.get(), stable_version);
-    assert_eq!(rt.next_type_version, u32::MAX - 1);
+    assert_eq!(rt.shared.get().next_type_version, u32::MAX - 1);
     // SAFETY: only the value changed; the original nonzero key version still matches.
     assert_eq!(unsafe { value_at(stable, index) }, i(2));
 
@@ -155,7 +173,7 @@ fn exhausted_key_version_counter_never_reuses_tags_or_issues_cache_poison() {
     let last = Gc::<Dict>::downcast(new(rt).expect("last cacheable dict")).expect("dict");
     let exhausted = Gc::<Dict>::downcast(new(rt).expect("uncacheable dict")).expect("dict");
     setitem(rt, last, key, i(3)).expect("structural change before asking");
-    assert_eq!(rt.next_type_version, u32::MAX - 1);
+    assert_eq!(rt.shared.get().next_type_version, u32::MAX - 1);
     assert_eq!(keys_version(rt, last), u32::MAX - 1);
     assert_ne!(keys_version(rt, last), stable_version);
     assert_eq!(keys_version(rt, exhausted), 0, "the counter is exhausted");

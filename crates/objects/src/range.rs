@@ -171,11 +171,18 @@ pub fn new(rt: &mut Rt, start: Value, stop: Value, step: Value) -> PyResult<Valu
         Some(length) => length,
         None => range_length(rt, start, stop, step)?,
     };
-    let range: Gc<Range> = rt.alloc(rt.ty(BuiltinType::Range), size_of::<Range>())?;
-    range.start.set(rt, range, start);
-    range.stop.set(rt, range, stop);
-    range.step.set(rt, range, step);
-    range.length.set(rt, range, length);
+    let ty = rt.ty(BuiltinType::Range);
+    // SAFETY: the four fields are all the traced content and are initialized before any
+    // safepoint. The new range is still young while writing them.
+    let range: Gc<Range> = unsafe { rt.alloc_uninit(ty, size_of::<Range>())? };
+    let fields = range.as_ptr();
+    // SAFETY: the allocation is fresh and each field is written before it can be read.
+    unsafe {
+        (&raw mut (*fields).start).write(ValueCell::new(start));
+        (&raw mut (*fields).stop).write(ValueCell::new(stop));
+        (&raw mut (*fields).step).write(ValueCell::new(step));
+        (&raw mut (*fields).length).write(ValueCell::new(length));
+    }
     Ok(range.value(rt))
 }
 
@@ -349,8 +356,7 @@ fn make_iter(
         (&raw mut (*fields).step).write(ValueCell::new(step));
         (&raw mut (*fields).remaining).write(ValueCell::new(length));
     }
-    // One barrier for the three stores (a long range's parts are big ints).
-    rt.barrier(iterator);
+    // No safepoint between allocation and initialization: the iterator is still young.
     Ok(iterator.value(rt))
 }
 
@@ -398,17 +404,75 @@ pub fn is_small_iterator(iterator: Gc<RangeIter>) -> bool {
 /// Exhausted immediate iterators do not require current + step to fit, since no advance runs.
 #[inline]
 pub fn try_next_small(iterator: Gc<RangeIter>) -> Option<Option<Value>> {
-    let (current, remaining, next) = small_state(iterator)?;
-    if remaining == ZERO {
-        return Some(None);
+    Some(prepare_small_step(iterator)?.advance())
+}
+
+/// An allocation-free range step prepared without advancing its iterator.
+pub struct SmallStep {
+    iterator: Gc<RangeIter>,
+    current: Value,
+    remaining: Value,
+    next: Value,
+}
+
+impl SmallStep {
+    /// Prepares the following step of the same iterator without changing its state.
+    ///
+    /// The steps must be committed in order; `None` means the following step would miss.
+    #[inline]
+    pub fn following(&self) -> Option<Self> {
+        let remaining = if self.remaining == ZERO {
+            ZERO
+        } else {
+            self.remaining
+                .int_sub(ONE)
+                .expect("positive immediate remaining count")
+        };
+        let current = self.next;
+        let next = if remaining == ZERO {
+            current
+        } else {
+            current.int_add(self.iterator.step.get())?
+        };
+        Some(Self {
+            iterator: self.iterator,
+            current,
+            remaining,
+            next,
+        })
     }
-    iterator.current.set_immediate(next);
-    iterator.remaining.set_immediate(
-        remaining
-            .int_sub(ONE)
-            .expect("positive immediate remaining count"),
-    );
-    Some(Some(current))
+
+    /// Commits the step and returns its item, or `None` on exhaustion.
+    ///
+    /// The iterator must be in the state assumed when this step was prepared.
+    #[inline]
+    pub fn advance(self) -> Option<Value> {
+        if self.remaining == ZERO {
+            return None;
+        }
+        self.iterator.current.set_immediate(self.next);
+        self.iterator.remaining.set_immediate(
+            self.remaining
+                .int_sub(ONE)
+                .expect("positive immediate remaining count"),
+        );
+        Some(self.current)
+    }
+}
+
+/// Prepares the next immediate range step, or misses without changing the iterator.
+///
+/// A caller stepping several range iterators together can guard all of them before committing
+/// any step. The caller must keep each iterator alive until its step is committed or discarded.
+#[inline]
+pub fn prepare_small_step(iterator: Gc<RangeIter>) -> Option<SmallStep> {
+    let (current, remaining, next) = small_state(iterator)?;
+    Some(SmallStep {
+        iterator,
+        current,
+        remaining,
+        next,
+    })
 }
 
 #[inline]

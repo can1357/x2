@@ -5,7 +5,7 @@ use core::ops::Range;
 use core::ptr::{self, NonNull};
 use core::slice::from_raw_parts_mut;
 
-use abi::{GcHeader, ObjKind, Value};
+use abi::{GcHeader, Kind, ObjKind, Value};
 use gc::{Heap, Tracer};
 
 use crate::call;
@@ -141,7 +141,7 @@ pub fn with_capacity(rt: &mut Rt, count: usize) -> PyResult<Gc<List>> {
         let list = empty(rt)?;
         list.items.set(buffer.as_ptr());
         list.cap.set(cap);
-        rt.barrier(list);
+        // The list was allocated last, so no collection can have promoted it.
         return Ok(list);
     }
     let ty = rt.ty(BuiltinType::List);
@@ -229,9 +229,9 @@ pub fn from_slice(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
         // SAFETY: fresh buffer has capacity for all source values; they do not overlap.
         unsafe { copy_values(values.as_ptr(), list.items.get(), values.len()) };
         list.len.set(values.len());
-        barrier_items(rt, list, 0..values.len());
     }
-    Ok(list.value(rt))
+    // with_capacity always constructs an exact list, with no safepoint before the copy.
+    Ok(Value::heap(Kind::List, list.as_ptr()))
 }
 
 /// Returns the current list length without invoking Python.
@@ -777,8 +777,9 @@ fn copy_slice(
         return copy_range(rt, list, start as usize, count);
     }
     let result = with_capacity(rt, count)?;
+    let value = Value::heap(Kind::List, result.as_ptr());
     if count == 0 {
-        return Ok(result.value(rt));
+        return Ok(value);
     }
     // The slice bounds were normalised against the current length, and nothing below
     // runs Python, so the source storage is read directly after the allocation (G2).
@@ -793,8 +794,8 @@ fn copy_slice(
         index = index.wrapping_add(step);
     }
     result.len.set(count);
-    barrier_items(rt, result, 0..count);
-    Ok(result.value(rt))
+    // The copy cannot collect, so the result is still young.
+    Ok(value)
 }
 
 /// A new exact list of the `count` items of `list` from `lo` (`list[lo:lo + count]`), the
@@ -810,12 +811,9 @@ pub fn copy_range(rt: &mut Rt, list: Gc<List>, lo: usize, count: usize) -> PyRes
         // room for `count`; the two storages belong to different objects.
         unsafe { copy_values(list.items.get().add(lo), result.items.get(), count) };
         result.len.set(count);
-        // SAFETY: `result` is a live list object.
-        if unsafe { Heap::needs_barrier(result.header_ptr()) } {
-            barrier_items(rt, result, 0..count);
-        }
     }
-    Ok(result.value(rt))
+    // This is an exact list, still young because nothing collected after reserving it.
+    Ok(Value::heap(Kind::List, result.as_ptr()))
 }
 
 fn assign_slice(

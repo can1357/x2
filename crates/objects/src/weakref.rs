@@ -187,21 +187,24 @@ pub fn allocate(
         "a basic reference has no callback and is unique"
     );
     let has_callback = !callback.is_none();
-    if has_callback && rt.weak.reserve_callback().is_err() {
+    if has_callback && rt.shared.get_mut().weak.reserve_callback().is_err() {
         return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
     }
     let reference = rt.alloc::<WeakRef>(class, size_of::<WeakRef>())?;
     reference.target.set(target);
     reference.callback.set(rt, reference, callback);
     reference.hash.set(-1);
-    rt.weak.insert(referent, reference, kind, has_callback);
+    rt.shared
+        .get_mut()
+        .weak
+        .insert(referent, reference, kind, has_callback);
     Ok(reference)
 }
 
 /// The basic reference of `kind` (`BasicRef` or `BasicProxy`) to `target`, if one is alive.
 pub fn basic(rt: &Rt, target: Value, kind: WeakKind) -> Option<Gc<WeakRef>> {
-    let entry = rt.weak.entry(target)?;
-    rt.weak.probe(1);
+    let entry = rt.shared.get().weak.entry(target)?;
+    rt.shared.get().weak.probe(1);
     match kind {
         WeakKind::BasicRef => entry.basic_ref,
         WeakKind::BasicProxy => entry.basic_proxy,
@@ -211,24 +214,24 @@ pub fn basic(rt: &Rt, target: Value, kind: WeakKind) -> Option<Gc<WeakRef>> {
 
 /// `weakref.getweakrefcount(target)`: live references to `target`.
 pub fn count(rt: &Rt, target: Value) -> usize {
-    rt.weak.entry(target).map_or(0, Referent::len)
+    rt.shared.get().weak.entry(target).map_or(0, Referent::len)
 }
 
 /// `target.__weakref__`: the first reference in CPython's order (the basic `ref`, else the
 /// basic proxy, else the newest other reference), or `None`.
 pub fn head(rt: &Rt, target: Value) -> Option<Gc<WeakRef>> {
-    let entry = rt.weak.entry(target)?;
-    rt.weak.probe(1);
+    let entry = rt.shared.get().weak.entry(target)?;
+    rt.shared.get().weak.probe(1);
     entry.iter().next()
 }
 
 /// `weakref.getweakrefs(target)`: a new list of the live references in CPython's order.
 pub fn list(rt: &mut Rt, target: Value) -> PyResult<Value> {
-    let references: Vec<Value> = match rt.weak.entry(target) {
+    let references: Vec<Value> = match rt.shared().weak.entry(target) {
         Some(entry) => entry.iter().map(|reference| reference.value(rt)).collect(),
         None => Vec::new(),
     };
-    rt.weak.probe(references.len());
+    rt.shared().weak.probe(references.len());
     // The references are only weakly held by the table: root the copies while the list is
     // allocated (G1).
     let mut roots = RootRange::new(references.as_ptr(), references.len());
@@ -243,11 +246,11 @@ pub fn list(rt: &mut Rt, target: Value) -> PyResult<Value> {
 /// The weak table's counters.
 pub fn stats(rt: &Rt) -> WeakStats {
     WeakStats {
-        referents: rt.weak.referents.len(),
-        references: rt.weak.references,
-        queued: rt.weak.queue.len(),
-        probes: rt.weak.probes.get(),
-        swept: rt.weak.swept,
+        referents: rt.shared.get().weak.referents.len(),
+        references: rt.shared.get().weak.references,
+        queued: rt.shared.get().weak.queue.len(),
+        probes: rt.shared.get().weak.probes.get(),
+        swept: rt.shared.get().weak.swept,
     }
 }
 
@@ -256,7 +259,7 @@ impl Rt {
     /// through [`call`] and an exception they raise is reported with
     /// [`Rt::report_unraisable`].
     pub const fn set_weakref_callback(&mut self, hook: WeakrefCallbackHook) {
-        self.weak.hook = Some(hook);
+        self.shared.get_mut().weak.hook = Some(hook);
     }
 
     /// Runs every queued weak-reference callback, oldest queued first, including callbacks
@@ -267,7 +270,7 @@ impl Rt {
     /// returns at once; the outer call drains the queue. Must be called with no exception
     /// pending.
     pub fn service_weakref_callbacks(&mut self) {
-        if self.weak.servicing {
+        if self.shared.get_mut().weak.servicing {
             return;
         }
         debug_assert!(
@@ -275,12 +278,12 @@ impl Rt {
             "weak callbacks run with an exception pending"
         );
         self.th.clear_poll(Thread::POLL_WEAKREF);
-        self.weak.servicing = true;
+        self.shared.get_mut().weak.servicing = true;
         // The callbacks run on behalf of collected referents, interrupting whatever code runs.
         let previous = self.enter_finalizer();
-        while let Some((reference, callback)) = self.weak.queue.pop_front() {
+        while let Some((reference, callback)) = self.shared.get_mut().weak.queue.pop_front() {
             let reference = reference.value(self);
-            match self.weak.hook {
+            match self.shared.get_mut().weak.hook {
                 Some(hook) => hook(self, reference, callback),
                 None => {
                     if call(self, callback, &[reference], Value::NONE).is_err() {
@@ -290,7 +293,7 @@ impl Rt {
             }
         }
         self.leave_finalizer(previous);
-        self.weak.servicing = false;
+        self.shared.get_mut().weak.servicing = false;
     }
 }
 

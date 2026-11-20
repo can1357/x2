@@ -353,6 +353,22 @@ pub unsafe fn set_field_unchecked(rt: &Rt, obj: Value, field: u32, value: Value)
     unsafe { instance.fields_ptr().add(field as usize).write(value) };
 }
 
+/// Stores an immediate in a trailing field without a barrier.
+///
+/// # Safety
+/// As for [`field_unchecked`], and `value` must not be a heap value.
+#[inline(always)]
+pub unsafe fn set_immediate_field_unchecked(obj: Value, field: u32, value: Value) {
+    debug_assert!(!value.is_heap());
+    // SAFETY: caller contract proves the slot exists and cannot acquire a heap edge.
+    unsafe {
+        instance_unchecked(obj)
+            .fields_ptr()
+            .add(field as usize)
+            .write(value);
+    }
+}
+
 /// Stores an immediate in a trailing field of an `Instance`, without a write barrier:
 /// no heap edge can be created.
 ///

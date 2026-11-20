@@ -10,8 +10,6 @@ use objects::attribute::getattr;
 use objects::call::call;
 use objects::{BuiltinType, PyResult, Rt, string, tuple};
 
-use crate::support::with_roots;
-
 /// `receiver.name(*args)`.
 pub fn call_method(rt: &mut Rt, receiver: Value, name: &str, args: &[Value]) -> PyResult<Value> {
     let name = string::from_str(rt, name)?;
@@ -47,11 +45,11 @@ pub fn call_kw(
 ) -> PyResult<Value> {
     let total = args.len() + keywords.len();
     // Slots: positional args, keyword values, then the keyword-name strings.
-    with_roots(rt, total + keywords.len(), |rt, slots| {
-        slots[..args.len()].copy_from_slice(args);
+    abi::rooted(rt, total + keywords.len(), |rt, slots| {
+        slots.copy_from_slice(0, args);
         for (index, &(name, value)) in keywords.iter().enumerate() {
-            slots[args.len() + index] = value;
-            slots[total + index] = string::from_str(rt, name)?;
+            slots.set(args.len() + index, value);
+            slots.set(total + index, string::from_str(rt, name)?);
         }
         let kwnames = if keywords.is_empty() {
             Value::NONE

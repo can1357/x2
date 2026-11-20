@@ -219,7 +219,8 @@ pub fn lookup_cached(rt: &Rt, ty: Gc<Type>, name: Gc<Str>) -> Option<Value> {
         return lookup(ty, name);
     }
     let hash = version.wrapping_mul(0x9E37_79B1) ^ ((name.as_ptr().addr() >> 4) as u32);
-    let entry = &rt.method_cache.entries[hash as usize & (METHOD_CACHE_ENTRIES - 1)];
+    let cache = &rt.shared().method_cache;
+    let entry = &cache.entries[hash as usize & (METHOD_CACHE_ENTRIES - 1)];
     if entry.version.get() == version && object_of(entry.name.get()) == Some(name.header_ptr()) {
         let result = entry.result.get();
         return (!result.is_missing()).then_some(result);
@@ -227,7 +228,7 @@ pub fn lookup_cached(rt: &Rt, ty: Gc<Type>, name: Gc<Str>) -> Option<Value> {
     let found = lookup(ty, name);
     let stored = name.value(rt);
     let previous = entry.name.replace(stored);
-    rt.method_cache.note_stored(stored, previous);
+    cache.note_stored(stored, previous);
     entry.version.set(version);
     entry.result.set(found.unwrap_or(Value::MISSING));
     found
@@ -256,26 +257,25 @@ pub fn linearize(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
         let only = ty.value(rt);
         return tuple::from_slice(rt, &[only]);
     };
-    for base in bases_types(bases) {
-        if Gc::<Tuple>::downcast(base.mro.get()).is_none() {
-            return Err(rt.raise(
-                Exc::TypeError,
-                format_args!("Cannot extend an incomplete type '{}'", base.display_name()),
-            ));
-        }
+    let class = ty.value(rt);
+    let n = tuple::len(bases);
+    if n == 0 {
+        return tuple::from_slice(rt, &[class]);
+    }
+    if n == 1 {
+        return match Gc::<Type>::downcast(tuple::item(bases, 0)) {
+            Some(base) => {
+                let base_mro = complete_mro(rt, base)?;
+                tuple::prepend(rt, class, base_mro)
+            }
+            None => tuple::from_slice(rt, &[class]),
+        };
     }
     // Every value collected below is reachable from `ty` (on this frame) or from the MROs
-    // of its bases, and nothing allocates until the final copy into a tuple, so the vector
-    // holds no value only it keeps alive (G1).
-    let mut result = vec![ty.value(rt)];
-    let n = tuple::len(bases);
-    if n == 1 {
-        if let Some(base) = Gc::<Type>::downcast(tuple::item(bases, 0))
-            && let Some(base_mro) = Gc::<Tuple>::downcast(base.mro.get())
-        {
-            result.extend((0..tuple::len(base_mro)).map(|index| tuple::item(base_mro, index)));
-        }
-        return tuple::from_slice(rt, &result);
+    // of its bases, so the vectors hold no value only they keep alive (G1).
+    let mut sequences = Vec::with_capacity(n + 1);
+    for base in bases_types(bases) {
+        sequences.push(complete_mro(rt, base)?);
     }
     for (index, base) in bases_types(bases).enumerate() {
         if bases_types(bases)
@@ -288,12 +288,20 @@ pub fn linearize(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
             ));
         }
     }
-    let mut sequences: Vec<Gc<Tuple>> = bases_types(bases)
-        .filter_map(|base| Gc::<Tuple>::downcast(base.mro.get()))
-        .collect();
     sequences.push(bases);
+    let mut result = vec![class];
     merge(rt, &sequences, &mut result)?;
     tuple::from_slice(rt, &result)
+}
+
+/// Returns a base's completed MRO or the error for an incomplete base.
+fn complete_mro(rt: &mut Rt, base: Gc<Type>) -> PyResult<Gc<Tuple>> {
+    Gc::<Tuple>::downcast(base.mro.get()).ok_or_else(|| {
+        rt.raise(
+            Exc::TypeError,
+            format_args!("Cannot extend an incomplete type '{}'", base.display_name()),
+        )
+    })
 }
 
 /// C3 merge of `sequences` into `result` (CPython's `pmerge`).
@@ -503,8 +511,9 @@ pub fn ready_best_base(rt: &mut Rt, bases: Gc<Tuple>) -> PyResult<Gc<Type>> {
 }
 
 fn choose_base(rt: &mut Rt, bases: Gc<Tuple>, check_base_type: bool) -> PyResult<Gc<Type>> {
+    let count = tuple::len(bases);
     let mut chosen: Option<(Gc<Type>, Gc<Type>)> = None;
-    for index in 0..tuple::len(bases) {
+    for index in 0..count {
         let Some(base) = Gc::<Type>::downcast(tuple::item(bases, index)) else {
             return Err(rt.raise(Exc::TypeError, "bases must be types"));
         };
@@ -516,6 +525,9 @@ fn choose_base(rt: &mut Rt, bases: Gc<Tuple>, check_base_type: bool) -> PyResult
                     base.display_name()
                 ),
             ));
+        }
+        if count == 1 {
+            return Ok(base);
         }
         let candidate = solid_base(base);
         match chosen {

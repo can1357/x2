@@ -88,34 +88,40 @@ fn reconstruct(rt: &mut Rt, reduction: Value) -> Value {
 #[test]
 fn every_exception_reduces_without_copyreg_and_round_trips_its_arguments() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 8, |rt, roots| {
-        roots[0] = text(rt, "message");
-        roots[1] = text(rt, "ascii");
-        roots[2] = bytes::from_bytes(rt, &[0xff]).expect("bytes");
-        roots[3] = construct(rt, BuiltinType::ValueError, &[roots[0]]);
-        roots[3] = list::from_slice(rt, &[roots[3]]).expect("group children");
+    abi::rooted(&mut *runtime, 8, |rt, roots| {
+        roots.set(0, text(rt, "message"));
+        roots.set(1, text(rt, "ascii"));
+        roots.set(2, bytes::from_bytes(rt, &[0xff]).expect("bytes"));
+        roots.set(3, construct(rt, BuiltinType::ValueError, &[roots[0]]));
+        roots.set(
+            3,
+            list::from_slice(rt, &[roots[3]]).expect("group children"),
+        );
         for &exception in Exc::ALL {
             let builtin = exception.builtin();
-            roots[4] = match builtin {
-                BuiltinType::BaseExceptionGroup | BuiltinType::ExceptionGroup => {
-                    construct(rt, builtin, &[roots[0], roots[3]])
-                }
-                BuiltinType::UnicodeDecodeError => construct(
-                    rt,
-                    builtin,
-                    &[roots[1], roots[2], small(0), small(1), roots[0]],
-                ),
-                BuiltinType::UnicodeEncodeError => construct(
-                    rt,
-                    builtin,
-                    &[roots[1], roots[0], small(0), small(1), roots[0]],
-                ),
-                BuiltinType::UnicodeTranslateError => {
-                    construct(rt, builtin, &[roots[0], small(0), small(1), roots[0]])
-                }
-                _ => construct(rt, builtin, &[roots[0]]),
-            };
-            roots[5] = invoke(rt, roots[4], "__reduce__", &[]);
+            roots.set(
+                4,
+                match builtin {
+                    BuiltinType::BaseExceptionGroup | BuiltinType::ExceptionGroup => {
+                        construct(rt, builtin, &[roots[0], roots[3]])
+                    }
+                    BuiltinType::UnicodeDecodeError => construct(
+                        rt,
+                        builtin,
+                        &[roots[1], roots[2], small(0), small(1), roots[0]],
+                    ),
+                    BuiltinType::UnicodeEncodeError => construct(
+                        rt,
+                        builtin,
+                        &[roots[1], roots[0], small(0), small(1), roots[0]],
+                    ),
+                    BuiltinType::UnicodeTranslateError => {
+                        construct(rt, builtin, &[roots[0], small(0), small(1), roots[0]])
+                    }
+                    _ => construct(rt, builtin, &[roots[0]]),
+                },
+            );
+            roots.set(5, invoke(rt, roots[4], "__reduce__", &[]));
             assert_eq!(item(roots[5], 0), rt.type_of(roots[4]).value(rt));
             assert_eq!(item(roots[5], 1), get(rt, roots[4], "args"));
             assert_eq!(
@@ -127,10 +133,10 @@ fn every_exception_reduces_without_copyreg_and_round_trips_its_arguments() {
                 }
             );
             for protocol in [0, 1, 2, 4, 5] {
-                roots[6] = invoke(rt, roots[4], "__reduce_ex__", &[small(protocol)]);
+                roots.set(6, invoke(rt, roots[4], "__reduce_ex__", &[small(protocol)]));
                 assert!(compare::eq(rt, roots[5], roots[6]).expect("reduction equality"));
             }
-            roots[7] = reconstruct(rt, roots[5]);
+            roots.set(7, reconstruct(rt, roots[5]));
             let copied_args = get(rt, roots[7], "args");
             assert!(compare::eq(rt, item(roots[5], 1), copied_args).expect("argument equality"));
             let name = intern::intern_static(rt, "__getnewargs__").expect("name");
@@ -149,23 +155,26 @@ const fn small(value: i64) -> Value {
 #[test]
 fn base_reduction_distinguishes_an_absent_dict_from_an_allocated_empty_dict() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 6, |rt, roots| {
-        roots[0] = text(rt, "message");
-        roots[1] = construct(rt, BuiltinType::Exception, &[roots[0]]);
-        roots[2] = invoke(rt, roots[1], "__reduce__", &[]);
+    abi::rooted(&mut *runtime, 6, |rt, roots| {
+        roots.set(0, text(rt, "message"));
+        roots.set(1, construct(rt, BuiltinType::Exception, &[roots[0]]));
+        roots.set(2, invoke(rt, roots[1], "__reduce__", &[]));
         assert_eq!(count(roots[2]), 2);
-        roots[3] = get(rt, roots[1], "__dict__");
-        roots[2] = invoke(rt, roots[1], "__reduce__", &[]);
+        roots.set(3, get(rt, roots[1], "__dict__"));
+        roots.set(2, invoke(rt, roots[1], "__reduce__", &[]));
         assert_eq!(count(roots[2]), 3);
         assert_eq!(item(roots[2], 2), roots[3]);
-        roots[4] = list::from_slice(rt, &[small(1)]).expect("mutable payload");
+        roots.set(
+            4,
+            list::from_slice(rt, &[small(1)]).expect("mutable payload"),
+        );
         set(rt, roots[1], "payload", roots[4]);
-        roots[2] = invoke(rt, roots[1], "__reduce__", &[]);
-        roots[5] = reconstruct(rt, roots[2]);
+        roots.set(2, invoke(rt, roots[1], "__reduce__", &[]));
+        roots.set(5, reconstruct(rt, roots[2]));
         assert_eq!(get(rt, roots[5], "payload"), roots[4]);
-        roots[0] = construct(rt, BuiltinType::ValueError, &[]);
+        roots.set(0, construct(rt, BuiltinType::ValueError, &[]));
         set(rt, roots[1], "__cause__", roots[0]);
-        roots[5] = reconstruct(rt, roots[2]);
+        roots.set(5, reconstruct(rt, roots[2]));
         assert_eq!(get(rt, roots[5], "__cause__"), Value::NONE);
     });
 }
@@ -174,16 +183,16 @@ fn base_reduction_distinguishes_an_absent_dict_from_an_allocated_empty_dict() {
 fn import_metadata_is_copied_without_mutating_or_losing_the_instance_state() {
     // Inherited object.__getstate__ asks copyreg for slot names, even for builtins.
     let mut runtime = support::Runtime::with_pickle_imports();
-    support::with_roots(&mut runtime, 7, |rt, roots| {
-        roots[0] = text(rt, "message");
-        roots[1] = construct(rt, BuiltinType::ImportError, &[roots[0]]);
-        roots[2] = get(rt, roots[1], "__dict__");
+    abi::rooted(&mut *runtime, 7, |rt, roots| {
+        roots.set(0, text(rt, "message"));
+        roots.set(1, construct(rt, BuiltinType::ImportError, &[roots[0]]));
+        roots.set(2, get(rt, roots[1], "__dict__"));
         set(rt, roots[1], "extra", small(1));
-        roots[3] = invoke(rt, roots[1], "__reduce__", &[]);
+        roots.set(3, invoke(rt, roots[1], "__reduce__", &[]));
         assert_eq!(item(roots[3], 2), roots[2]);
-        roots[4] = text(rt, "module");
-        roots[5] = text(rt, "path.py");
-        roots[6] = text(rt, "symbol");
+        roots.set(4, text(rt, "module"));
+        roots.set(5, text(rt, "path.py"));
+        roots.set(6, text(rt, "symbol"));
         for (name, value) in [
             ("name", roots[4]),
             ("path", roots[5]),
@@ -191,7 +200,7 @@ fn import_metadata_is_copied_without_mutating_or_losing_the_instance_state() {
         ] {
             set(rt, roots[1], name, value);
         }
-        roots[3] = invoke(rt, roots[1], "__reduce_ex__", &[small(2)]);
+        roots.set(3, invoke(rt, roots[1], "__reduce_ex__", &[small(2)]));
         let state = item(roots[3], 2);
         assert_ne!(state, roots[2]);
         assert_eq!(
@@ -199,7 +208,7 @@ fn import_metadata_is_copied_without_mutating_or_losing_the_instance_state() {
             "{'extra': 1, 'name': 'module', 'path': 'path.py', 'name_from': 'symbol'}"
         );
         assert_eq!(dict::len(Gc::<Dict>::downcast(roots[2]).expect("dict")), 1);
-        roots[3] = reconstruct(rt, roots[3]);
+        roots.set(3, reconstruct(rt, roots[3]));
         for (name, value) in [
             ("name", roots[4]),
             ("path", roots[5]),
@@ -208,9 +217,9 @@ fn import_metadata_is_copied_without_mutating_or_losing_the_instance_state() {
             assert_eq!(get(rt, roots[3], name), value);
         }
         for name in ["name", "path", "name_from"] {
-            roots[1] = construct(rt, BuiltinType::ImportError, &[roots[0]]);
+            roots.set(1, construct(rt, BuiltinType::ImportError, &[roots[0]]));
             set(rt, roots[1], name, Value::NONE);
-            roots[3] = invoke(rt, roots[1], "__reduce__", &[]);
+            roots.set(3, invoke(rt, roots[1], "__reduce__", &[]));
             let state = Gc::<Dict>::downcast(item(roots[3], 2)).expect("state");
             let key = intern::intern_static(rt, name).expect("name");
             assert_eq!(
@@ -219,11 +228,11 @@ fn import_metadata_is_copied_without_mutating_or_losing_the_instance_state() {
             );
             assert_eq!(invoke(rt, roots[1], "__getstate__", &[]), Value::NONE);
             attribute::delattr(rt, roots[1], key).expect("delete member");
-            roots[3] = invoke(rt, roots[1], "__reduce__", &[]);
+            roots.set(3, invoke(rt, roots[1], "__reduce__", &[]));
             assert_eq!(count(roots[3]), 2);
         }
         set(rt, roots[1], "name", Value::NONE);
-        roots[3] = invoke(rt, roots[1], "__reduce__", &[]);
+        roots.set(3, invoke(rt, roots[1], "__reduce__", &[]));
         let state = Gc::<Dict>::downcast(item(roots[3], 2)).expect("state dict");
         let key = intern::intern_static(rt, "name").expect("name");
         assert_eq!(
@@ -236,28 +245,28 @@ fn import_metadata_is_copied_without_mutating_or_losing_the_instance_state() {
 #[test]
 fn attribute_error_preserves_name_and_args_but_not_the_native_obj_reference() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 6, |rt, roots| {
-        roots[0] = text(rt, "message");
-        roots[1] = construct(rt, BuiltinType::AttributeError, &[roots[0]]);
-        roots[2] = invoke(rt, roots[1], "__getstate__", &[]);
+    abi::rooted(&mut *runtime, 6, |rt, roots| {
+        roots.set(0, text(rt, "message"));
+        roots.set(1, construct(rt, BuiltinType::AttributeError, &[roots[0]]));
+        roots.set(2, invoke(rt, roots[1], "__getstate__", &[]));
         assert_eq!(
             support::text(repr::repr(rt, roots[2]).expect("repr")),
             "{'args': ('message',)}"
         );
         set(rt, roots[1], "name", Value::NONE);
-        roots[2] = invoke(rt, roots[1], "__getstate__", &[]);
+        roots.set(2, invoke(rt, roots[1], "__getstate__", &[]));
         assert_eq!(
             support::text(repr::repr(rt, roots[2]).expect("repr")),
             "{'name': None, 'args': ('message',)}"
         );
-        roots[3] = text(rt, "member");
+        roots.set(3, text(rt, "member"));
         set(rt, roots[1], "name", roots[3]);
         set(rt, roots[1], "obj", roots[0]);
-        roots[4] = get(rt, roots[1], "__dict__");
+        roots.set(4, get(rt, roots[1], "__dict__"));
         let state = Gc::<Dict>::downcast(roots[4]).expect("dict");
         let args_key = intern::intern_static(rt, "args").expect("name");
         dict::setitem(rt, state, args_key, small(1)).expect("collision");
-        roots[2] = invoke(rt, roots[1], "__reduce__", &[]);
+        roots.set(2, invoke(rt, roots[1], "__reduce__", &[]));
         assert_ne!(item(roots[2], 2), roots[4]);
         assert_eq!(
             support::text(repr::repr(rt, item(roots[2], 2)).expect("repr")),
@@ -267,23 +276,23 @@ fn attribute_error_preserves_name_and_args_but_not_the_native_obj_reference() {
             dict::lookup(rt, state, args_key).expect("lookup"),
             Some(small(1))
         );
-        roots[5] = reconstruct(rt, roots[2]);
+        roots.set(5, reconstruct(rt, roots[2]));
         assert_eq!(get(rt, roots[5], "name"), roots[3]);
         assert_eq!(get(rt, roots[5], "obj"), Value::NONE);
-        roots[1] = construct(rt, BuiltinType::NameError, &[roots[0]]);
+        roots.set(1, construct(rt, BuiltinType::NameError, &[roots[0]]));
         set(rt, roots[1], "name", roots[3]);
-        roots[2] = invoke(rt, roots[1], "__reduce__", &[]);
+        roots.set(2, invoke(rt, roots[1], "__reduce__", &[]));
         assert_eq!(count(roots[2]), 2);
-        roots[5] = reconstruct(rt, roots[2]);
+        roots.set(5, reconstruct(rt, roots[2]));
         assert_eq!(get(rt, roots[5], "name"), Value::NONE);
         for (builtin, member) in [
             (BuiltinType::StopIteration, "value"),
             (BuiltinType::SystemExit, "code"),
         ] {
-            roots[1] = construct(rt, builtin, &[roots[0]]);
+            roots.set(1, construct(rt, builtin, &[roots[0]]));
             set(rt, roots[1], member, small(99));
-            roots[2] = invoke(rt, roots[1], "__reduce__", &[]);
-            roots[5] = reconstruct(rt, roots[2]);
+            roots.set(2, invoke(rt, roots[1], "__reduce__", &[]));
+            roots.set(5, reconstruct(rt, roots[2]));
             assert_eq!(get(rt, roots[5], member), roots[0]);
         }
     });
@@ -292,39 +301,45 @@ fn attribute_error_preserves_name_and_args_but_not_the_native_obj_reference() {
 #[test]
 fn os_reductions_rebuild_filenames_only_when_args_has_two_items() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 6, |rt, roots| {
-        roots[0] = text(rt, "message");
-        roots[1] = text(rt, "first");
-        roots[2] = text(rt, "second");
-        roots[3] = construct(
-            rt,
-            BuiltinType::OSError,
-            &[small(2), roots[0], roots[1], Value::NONE, roots[2]],
+    abi::rooted(&mut *runtime, 6, |rt, roots| {
+        roots.set(0, text(rt, "message"));
+        roots.set(1, text(rt, "first"));
+        roots.set(2, text(rt, "second"));
+        roots.set(
+            3,
+            construct(
+                rt,
+                BuiltinType::OSError,
+                &[small(2), roots[0], roots[1], Value::NONE, roots[2]],
+            ),
         );
-        roots[4] = invoke(rt, roots[3], "__reduce__", &[]);
+        roots.set(4, invoke(rt, roots[3], "__reduce__", &[]));
         assert_eq!(
             support::text(repr::repr(rt, item(roots[4], 1)).expect("repr")),
             "(2, 'message', 'first', None, 'second')"
         );
-        roots[5] = reconstruct(rt, roots[4]);
+        roots.set(5, reconstruct(rt, roots[4]));
         assert_eq!(get(rt, roots[5], "filename"), roots[1]);
         assert_eq!(get(rt, roots[5], "filename2"), roots[2]);
         set(rt, roots[3], "filename", Value::NONE);
-        roots[4] = invoke(rt, roots[3], "__reduce__", &[]);
+        roots.set(4, invoke(rt, roots[3], "__reduce__", &[]));
         assert_eq!(
             support::text(repr::repr(rt, item(roots[4], 1)).expect("repr")),
             "(2, 'message', None, None, 'second')"
         );
-        roots[3] = construct(rt, BuiltinType::OSError, &[small(2), roots[0]]);
+        roots.set(
+            3,
+            construct(rt, BuiltinType::OSError, &[small(2), roots[0]]),
+        );
         set(rt, roots[3], "filename2", roots[2]);
-        roots[4] = invoke(rt, roots[3], "__reduce__", &[]);
+        roots.set(4, invoke(rt, roots[3], "__reduce__", &[]));
         assert_eq!(count(item(roots[4], 1)), 2);
         set(rt, roots[3], "filename", roots[1]);
-        roots[4] = invoke(rt, roots[3], "__reduce__", &[]);
+        roots.set(4, invoke(rt, roots[3], "__reduce__", &[]));
         assert_eq!(count(item(roots[4], 1)), 5);
         let args = tuple::from_slice(rt, &[roots[0]]).expect("args");
         set(rt, roots[3], "args", args);
-        roots[4] = invoke(rt, roots[3], "__reduce__", &[]);
+        roots.set(4, invoke(rt, roots[3], "__reduce__", &[]));
         assert_eq!(item(roots[4], 1), args);
     });
 }
@@ -332,15 +347,18 @@ fn os_reductions_rebuild_filenames_only_when_args_has_two_items() {
 #[test]
 fn setstate_accepts_none_uses_descriptors_and_reports_invalid_state() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 5, |rt, roots| {
-        roots[0] = construct(rt, BuiltinType::AttributeError, &[]);
+    abi::rooted(&mut *runtime, 5, |rt, roots| {
+        roots.set(0, construct(rt, BuiltinType::AttributeError, &[]));
         assert_eq!(
             invoke(rt, roots[0], "__setstate__", &[Value::NONE]),
             Value::NONE
         );
-        roots[1] = dict::new(rt).expect("state");
-        roots[2] = list::from_slice(rt, &[small(1), small(2)]).expect("args");
-        roots[3] = text(rt, "member");
+        roots.set(1, dict::new(rt).expect("state"));
+        roots.set(
+            2,
+            list::from_slice(rt, &[small(1), small(2)]).expect("args"),
+        );
+        roots.set(3, text(rt, "member"));
         let state = Gc::<Dict>::downcast(roots[1]).expect("dict");
         for (name, value) in [("args", roots[2]), ("name", roots[3]), ("obj", small(3))] {
             let key = intern::intern_static(rt, name).expect("name");
@@ -360,7 +378,7 @@ fn setstate_accepts_none_uses_descriptors_and_reports_invalid_state() {
                 "state is not a dictionary"
             );
         }
-        roots[4] = dict::new(rt).expect("bad state");
+        roots.set(4, dict::new(rt).expect("bad state"));
         dict::setitem(
             rt,
             Gc::<Dict>::downcast(roots[4]).expect("dict"),
@@ -425,13 +443,19 @@ static REJECTED_GETSTATE: MethodDef =
 #[test]
 fn native_reduction_bypasses_subclass_storage_and_getstate_overrides() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 5, |rt, roots| {
-        roots[0] = exception_class(rt, "StoredError", &[&HIDDEN_STORAGE, &REJECTED_GETSTATE]);
-        roots[1] = text(rt, "message");
-        roots[2] = call::call(rt, roots[0], &[roots[1]], Value::NONE).expect("exception");
-        roots[3] = list::from_slice(rt, &[small(1)]).expect("payload");
+    abi::rooted(&mut *runtime, 5, |rt, roots| {
+        roots.set(
+            0,
+            exception_class(rt, "StoredError", &[&HIDDEN_STORAGE, &REJECTED_GETSTATE]),
+        );
+        roots.set(1, text(rt, "message"));
+        roots.set(
+            2,
+            call::call(rt, roots[0], &[roots[1]], Value::NONE).expect("exception"),
+        );
+        roots.set(3, list::from_slice(rt, &[small(1)]).expect("payload"));
         set(rt, roots[2], "payload", roots[3]);
-        roots[4] = invoke(rt, roots[2], "__reduce_ex__", &[small(2)]);
+        roots.set(4, invoke(rt, roots[2], "__reduce_ex__", &[small(2)]));
         assert_eq!(item(roots[4], 0), roots[0]);
         assert_eq!(
             support::text(repr::repr(rt, item(roots[4], 1)).expect("repr")),
@@ -454,10 +478,16 @@ static MUTATING_SETATTR: MethodDef = MethodDef::method(
 #[test]
 fn setstate_honors_setattr_and_reloads_a_mutated_dictionary() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 4, |rt, roots| {
-        roots[0] = exception_class(rt, "RestoredError", &[&MUTATING_SETATTR]);
-        roots[1] = call::call(rt, roots[0], &[], Value::NONE).expect("exception");
-        roots[2] = dict::new(rt).expect("state");
+    abi::rooted(&mut *runtime, 4, |rt, roots| {
+        roots.set(
+            0,
+            exception_class(rt, "RestoredError", &[&MUTATING_SETATTR]),
+        );
+        roots.set(
+            1,
+            call::call(rt, roots[0], &[], Value::NONE).expect("exception"),
+        );
+        roots.set(2, dict::new(rt).expect("state"));
         let source = intern::intern_static(rt, "source").expect("name");
         attrs::generic_setattr(rt, roots[1], source, Some(roots[2])).expect("source");
         let state = Gc::<Dict>::downcast(roots[2]).expect("dict");

@@ -76,7 +76,7 @@ fn argument_error(rt: &mut Rt, position: usize, expected: &str, got: Value) -> R
 /// What `__slots__` asks for: the member names (a sorted list of interned, mangled names)
 /// and whether the class adds a `__dict__` and weak-reference support.
 struct SlotPlan {
-    members: Gc<List>,
+    members: Option<Gc<List>>,
     add_dict: bool,
     add_weak: bool,
 }
@@ -133,7 +133,7 @@ pub fn new_class(
     let plan = plan_slots(rt, name, bases, base, ns)?;
     let ty = rt.alloc_type(metatype)?;
     let base_layout = base.layout();
-    let member_count = list::len(plan.members);
+    let member_count = plan.members.map_or(0, list::len);
     let fields = usize::from(base_layout.fields) + member_count + usize::from(plan.add_dict);
     let Ok(fields) = u16::try_from(fields) else {
         return Err(rt.raise(Exc::OverflowError, "too many __slots__"));
@@ -167,7 +167,7 @@ pub fn new_class(
 
     set_attributes(rt, ty, name, &plan, usize::from(base_layout.fields))?;
     finish_ready(rt, ty)?;
-    let capacity = inline_capacity(rt, ty)?;
+    let capacity = inline_capacity(rt, ty);
     ty.inline_capacity.set(capacity);
     set_names(rt, ty)?;
     init_subclass(rt, ty, kwargs, kwnames)?;
@@ -175,7 +175,11 @@ pub fn new_class(
 }
 
 /// A new exact dict with the entries of `source` (CPython's `PyDict_Copy`).
-pub(super) fn copy_dict(rt: &mut Rt, source: Gc<Dict>) -> PyResult<Gc<Dict>> {
+fn copy_dict(rt: &mut Rt, source: Gc<Dict>) -> PyResult<Gc<Dict>> {
+    if dict::has_only_exact_str_keys(&source) {
+        let copy = dict::copy(rt, source)?;
+        return Ok(Gc::<Dict>::downcast(copy).expect("dict::copy returns a dict"));
+    }
     let copy = dict::new(rt)?;
     let copy = Gc::<Dict>::downcast(copy).expect("dict::new returns a dict");
     let iterator = dict::iter(rt, source)?;
@@ -196,17 +200,17 @@ fn plan_slots(
     base: Gc<Type>,
     ns: Gc<Dict>,
 ) -> PyResult<SlotPlan> {
-    let members = list::from_slice(rt, &[])?;
-    let members = Gc::<List>::downcast(members).expect("a list");
     let may_add_dict = !mro::has_instance_dict(base);
     let slots_key = rt.name(Name::Slots);
     let Some(declared) = dict::lookup(rt, ns, slots_key)? else {
         return Ok(SlotPlan {
-            members,
+            members: None,
             add_dict: may_add_dict,
             add_weak: !mro::has_weakref(rt, base) && mro::item_size(base) == 0,
         });
     };
+    let members = list::from_slice(rt, &[])?;
+    let members = Gc::<List>::downcast(members).expect("a list");
     let names = if Gc::<Str>::downcast(declared).is_some() {
         tuple::from_slice(rt, &[declared])?
     } else {
@@ -298,7 +302,7 @@ fn plan_slots(
         }
     }
     Ok(SlotPlan {
-        members,
+        members: Some(members),
         add_dict,
         add_weak,
     })
@@ -449,11 +453,13 @@ fn set_attributes(
     wrap_function(rt, ns, Name::New, BuiltinType::StaticMethod)?;
     wrap_function(rt, ns, Name::InitSubclass, BuiltinType::ClassMethod)?;
     wrap_function(rt, ns, Name::ClassGetItem, BuiltinType::ClassMethod)?;
-    for index in 0..list::len(plan.members) {
-        let member = list::getitem(rt, plan.members, slots::index_value(index))?;
-        let field = u16::try_from(first_member + index).expect("field count checked");
-        let descriptor = descr::new_member(rt, ty, member, field)?;
-        set_default(rt, ns, member, descriptor)?;
+    if let Some(members) = plan.members {
+        for index in 0..list::len(members) {
+            let member = list::getitem(rt, members, slots::index_value(index))?;
+            let field = u16::try_from(first_member + index).expect("field count checked");
+            let descriptor = descr::new_member(rt, ty, member, field)?;
+            set_default(rt, ns, member, descriptor)?;
+        }
     }
     if plan.add_dict {
         // CPython 3.15: one generic descriptor whose `__objclass__` is `object`.
@@ -480,28 +486,50 @@ fn set_attributes(
 /// a snapshot of the namespace (CPython's `type_new_set_names`). A failure gets the note
 /// `Error calling __set_name__ on 'T' instance 'name' in 'Class'`.
 fn set_names(rt: &mut Rt, ty: Gc<Type>) -> PyResult<()> {
-    let snapshot = copy_dict(rt, namespace(ty))?;
-    let iterator = dict::iter(rt, snapshot)?;
-    while let Some(key) = container::next(rt, iterator)? {
-        let Some(value) = dict::lookup(rt, snapshot, key)? else {
-            continue;
-        };
-        let Some(set_name) = slots::lookup_special(rt, value, Name::SetName)? else {
-            continue;
-        };
-        let class = ty.value(rt);
-        if call(rt, set_name, &[class, key], Value::NONE).is_err() {
-            return Err(add_note(rt, |rt| {
+    let namespace = namespace(ty);
+    if dict::has_only_exact_str_keys(&namespace) {
+        let mut cursor = 0;
+        // Looking for an unbound hook cannot run Python. Copy the namespace only if a
+        // hook exists, but before binding it: even its __get__ could edit the class.
+        if !core::iter::from_fn(|| dict::next_item(namespace, &mut cursor))
+            .any(|(_, value)| mro::lookup_name(rt, rt.type_of(value), Name::SetName).is_some())
+        {
+            return Ok(());
+        }
+        let snapshot = copy_dict(rt, namespace)?;
+        let mut cursor = 0;
+        while let Some((key, value)) = dict::next_item(snapshot, &mut cursor) {
+            set_name(rt, ty, key, value)?;
+        }
+    } else {
+        let snapshot = copy_dict(rt, namespace)?;
+        let iterator = dict::iter(rt, snapshot)?;
+        while let Some(key) = container::next(rt, iterator)? {
+            if let Some(value) = dict::lookup(rt, snapshot, key)? {
+                set_name(rt, ty, key, value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn set_name(rt: &mut Rt, ty: Gc<Type>, key: Value, value: Value) -> PyResult<()> {
+    let Some(set_name) = slots::lookup_special(rt, value, Name::SetName)? else {
+        return Ok(());
+    };
+    let class = ty.value(rt);
+    call(rt, set_name, &[class, key], Value::NONE)
+        .map(drop)
+        .map_err(|_| {
+            add_note(rt, |rt| {
                 let shown = repr_text(rt, key)?;
                 Ok(format!(
                     "Error calling __set_name__ on '{}' instance {shown} in '{}'",
                     rt.type_name(value),
                     ty.display_name()
                 ))
-            }));
-        }
-    }
-    Ok(())
+            })
+        })
 }
 
 /// `super(ty, ty).__init_subclass__(**kwargs)` (CPython's `type_new_init_subclass`).
@@ -533,17 +561,16 @@ const DEFAULT_INLINE_VALUES: usize = 4;
 /// `Instance`-family class with a `__dict__` whose nearest static base is `object`, the number
 /// of distinct names in the `__static_attributes__` of `ty` and its heap bases (or
 /// `DEFAULT_INLINE_VALUES` when there are none), at most `MAX_INLINE_VALUES`; else 0.
-fn inline_capacity(rt: &mut Rt, ty: Gc<Type>) -> PyResult<u16> {
+fn inline_capacity(rt: &Rt, ty: Gc<Type>) -> u16 {
     let layout = ty.layout();
     let static_base = mro::base_chain(ty).find(|class| !class.has_flags(TypeFlags::HEAP_TYPE));
     if layout.kind != Some(ObjKind::Instance)
         || !layout.has_dict()
         || static_base != Some(rt.ty(BuiltinType::Object))
     {
-        return Ok(0);
+        return 0;
     }
-    let key = intern::intern_static(rt, "__static_attributes__")?;
-    let key = Gc::<Str>::downcast(key).expect("intern returns a str");
+    let key = Gc::<Str>::downcast(rt.name(Name::StaticAttributes)).expect("interned name");
     // The names are held by the classes' `__static_attributes__` tuples, and nothing below
     // allocates (G1).
     let mut names: Vec<Gc<Str>> = Vec::new();
@@ -565,5 +592,5 @@ fn inline_capacity(rt: &mut Rt, ty: Gc<Type>) -> PyResult<u16> {
     } else {
         names.len()
     };
-    Ok(count.min(MAX_INLINE_VALUES) as u16)
+    count.min(MAX_INLINE_VALUES) as u16
 }

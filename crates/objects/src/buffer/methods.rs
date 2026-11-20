@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use abi::{RootRange, Value};
+use abi::{Value, rooted};
 
 use crate::list::{self, List};
 use crate::string::Str;
@@ -102,19 +102,12 @@ fn contiguous(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn numbers(rt: &mut Rt, values: impl ExactSizeIterator<Item = i128>) -> PyResult<Value> {
     let count = values.len();
-    let mut slots = [Value::NONE; 64];
-    let mut roots = RootRange::new(slots.as_ptr(), count);
-    // SAFETY: fixed stack slots/node never move or resize until the explicit unlink.
-    unsafe { rt.th.link_roots(&raw mut roots) };
-    let result = (|| {
-        for (slot, value) in slots[..count].iter_mut().zip(values) {
-            *slot = int::from_i128(rt, value)?;
+    rooted(rt, count, |rt, slots| {
+        for (slot, value) in slots.cells().iter().zip(values) {
+            slot.set(int::from_i128(rt, value)?);
         }
-        tuple::from_slice(rt, &slots[..count])
-    })();
-    // SAFETY: linked above, including on an early error from the closure.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
-    result
+        tuple::from_slice(rt, slots)
+    })
 }
 
 fn shape(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -129,7 +122,7 @@ fn strides(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 fn suboffsets(rt: &mut Rt, this: Value) -> PyResult<Value> {
     receiver(&this).live(rt)?;
-    Ok(rt.consts.empty_tuple)
+    Ok(rt.shared.get_mut().consts.empty_tuple)
 }
 
 fn release_view(rt: &mut Rt, this: Value) -> PyResult<()> {

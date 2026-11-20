@@ -9,7 +9,7 @@
 
 use core::{cell::Cell, cmp::Ordering, fmt, mem::MaybeUninit, ptr, slice};
 
-use abi::{GcHeader, ObjKind, RootRange, Value};
+use abi::{GcHeader, ObjKind, Value};
 
 use crate::layout::{copy_bytes, equal_bytes};
 use crate::{BuiltinType, ErrArg, Exc, Gc, HeapObject, InstanceLayout, PyResult, Rt, Type};
@@ -112,7 +112,8 @@ impl Str {
         }
     }
 
-    fn narrow(&self) -> Option<&[u8]> {
+    /// Borrows the payload when it consists of one-byte code units.
+    pub(crate) fn narrow(&self) -> Option<&[u8]> {
         if self.width() != 1 {
             return None;
         }
@@ -196,7 +197,7 @@ pub fn char_at(rt: &Rt, text: Gc<Str>, index: usize) -> Option<Value> {
         return None;
     }
     let cp = text.point(index);
-    let item = *rt.consts.latin1_chars.get(cp as usize)?;
+    let item = *rt.shared.get().consts.latin1_chars.get(cp as usize)?;
     (!item.is_unbound()).then_some(item)
 }
 
@@ -250,7 +251,7 @@ pub fn is_interned(text: Gc<Str>) -> bool {
 
 /// Return the number of entries currently held by the runtime's weak intern table.
 pub fn interned_count(rt: &Rt) -> usize {
-    rt.interned.count()
+    rt.shared.get().interned.count()
 }
 
 /// Allocate unpublished zero-filled string storage sized for `length` and `maximum`.
@@ -375,11 +376,11 @@ fn widen_into(target: Gc<Str>, start: usize, source: Gc<Str>) {
 }
 
 fn from_known(rt: &mut Rt, points: &[u32], maximum: u32) -> PyResult<Value> {
-    if points.is_empty() && !rt.consts.empty_str.is_unbound() {
-        return Ok(rt.consts.empty_str);
+    if points.is_empty() && !rt.shared.get_mut().consts.empty_str.is_unbound() {
+        return Ok(rt.shared.get_mut().consts.empty_str);
     }
     if points.len() == 1 && maximum < 256 {
-        let cached = rt.consts.latin1_chars[maximum as usize];
+        let cached = rt.shared.get_mut().consts.latin1_chars[maximum as usize];
         if !cached.is_unbound() {
             return Ok(cached);
         }
@@ -773,7 +774,7 @@ pub fn substring(rt: &mut Rt, text: Gc<Str>, start: usize, end: usize) -> PyResu
         "substring range out of bounds"
     );
     if start == end {
-        return Ok(rt.consts.empty_str);
+        return Ok(rt.shared.get_mut().consts.empty_str);
     }
     if let Some(units) = text.narrow() {
         return narrow_substring(rt, text, units, start, end);
@@ -820,10 +821,10 @@ fn narrow_substring(
 ) -> PyResult<Value> {
     let part = &units[start..end];
     match part.len() {
-        0 => return Ok(rt.consts.empty_str),
+        0 => return Ok(rt.shared.get_mut().consts.empty_str),
         length if length == units.len() => return exact(rt, text),
         1 => {
-            let cached = rt.consts.latin1_chars[usize::from(part[0])];
+            let cached = rt.shared.get_mut().consts.latin1_chars[usize::from(part[0])];
             if !cached.is_unbound() {
                 return Ok(cached);
             }
@@ -936,25 +937,6 @@ impl Builder {
     fn finish(self, rt: &mut Rt) -> PyResult<Value> {
         from_known(rt, &self.points, self.maximum)
     }
-}
-
-fn rooted_values<T>(
-    rt: &mut Rt,
-    length: usize,
-    body: impl FnOnce(&mut Rt, &mut [Value]) -> PyResult<T>,
-) -> PyResult<T> {
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(length)
-        .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-    values.resize(length, Value::NONE);
-    let mut roots = RootRange::new(values.as_ptr(), length);
-    // SAFETY: root node and fixed-size backing array stay live until unlinked below.
-    unsafe { rt.th.link_roots(&raw mut roots) };
-    let result = body(rt, &mut values);
-    // SAFETY: linked on this frame, including when body returns an exception.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
-    result
 }
 
 /// Return the cached hash, if hashing has already occurred.
@@ -1507,9 +1489,9 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
         },
     );
     rt.set_builtin_methods(BuiltinType::Str, methods::METHODS);
-    rt.consts.empty_str = from_known(rt, &[], 0)?;
+    rt.shared.get_mut().consts.empty_str = from_known(rt, &[], 0)?;
     for cp in 0..256 {
-        rt.consts.latin1_chars[cp as usize] = from_known(rt, &[cp], cp)?;
+        rt.shared.get_mut().consts.latin1_chars[cp as usize] = from_known(rt, &[cp], cp)?;
     }
     Ok(())
 }

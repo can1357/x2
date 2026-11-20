@@ -2,12 +2,12 @@ use std::borrow::Cow;
 
 use abi::Value;
 
+use super::{Str, code_points, from_str, len, receiver};
 use crate::codec_registry::{CodecFamily, Direction, ErrorHandler as Policy, ErrorRoute};
+use crate::runtime::try_rooted;
 use crate::{
     BuiltinType, ErrArg, Exc, Gc, PyResult, Raised, Rt, TypeFlags, bytes, exceptions, int, tuple,
 };
-
-use super::{Str, code_points, from_str, len, receiver, rooted_values};
 
 #[derive(Clone, Copy)]
 enum Endian {
@@ -338,12 +338,12 @@ fn encode_error_args(
             unreachable!("escape encodings accept every code point")
         }
     };
-    rooted_values(rt, 5, |rt, slots| {
-        slots[0] = from_str(rt, label)?;
-        slots[1] = text.value(rt);
-        slots[2] = int::from_i64(rt, start as i64)?;
-        slots[3] = int::from_i64(rt, end as i64)?;
-        slots[4] = from_str(rt, reason)?;
+    try_rooted(rt, 5, |rt, slots| {
+        slots.set(0, from_str(rt, label)?);
+        slots.set(1, text.value(rt));
+        slots.set(2, int::from_i64(rt, start as i64)?);
+        slots.set(3, int::from_i64(rt, end as i64)?);
+        slots.set(4, from_str(rt, reason)?);
         tuple::from_slice(rt, slots)
     })
 }

@@ -259,24 +259,24 @@ pub const fn handled_natively(
 impl Rt {
     /// Installs the codec hooks (`builtins`, once, after its `codecs` registry exists).
     pub const fn set_codec_hooks(&mut self, hooks: CodecHooks) {
-        self.codecs.hooks = Some(hooks);
+        self.shared.get_mut().codecs.hooks = Some(hooks);
     }
 
     /// Records that Python re-registered the built-in handler name of `handler`
     /// (`codecs.register_error('replace', f)`); from now on [`Rt::error_route`] may send it
     /// to the registry. Never reset: registrations cannot be removed.
     pub const fn override_error_handler(&mut self, handler: ErrorHandler) {
-        self.codecs.overridden |= handler.bit();
+        self.shared.get_mut().codecs.overridden |= handler.bit();
     }
 
     /// How a `family` codec running in `direction` handles an error under the handler named
     /// `name`. Call it only when an error occurs.
     pub fn error_route(&self, family: CodecFamily, direction: Direction, name: &str) -> ErrorRoute {
-        let registry = self.codecs.hooks.is_some();
+        let registry = self.shared.get().codecs.hooks.is_some();
         match ErrorHandler::from_name(name) {
             Some(handler)
                 if !registry
-                    || self.codecs.overridden & handler.bit() == 0
+                    || self.shared.get().codecs.overridden & handler.bit() == 0
                     || handled_natively(family, direction, handler) =>
             {
                 ErrorRoute::Native(handler)
@@ -290,7 +290,7 @@ impl Rt {
     /// Calls the error handler `name` through the error hook with the `UnicodeError`
     /// instance `exc`; see [`CodecErrorHook`]. Without hooks, raises `LookupError`.
     pub fn call_error_handler(&mut self, name: &str, exc: Value) -> PyResult<(Value, usize)> {
-        match self.codecs.hooks {
+        match self.shared.get_mut().codecs.hooks {
             Some(hooks) => (hooks.error)(self, name, exc),
             None => Err(self.raise(
                 Exc::LookupError,
@@ -307,7 +307,7 @@ impl Rt {
         encoding: Value,
         errors: Value,
     ) -> Option<PyResult<Value>> {
-        let hooks = self.codecs.hooks?;
+        let hooks = self.shared.get_mut().codecs.hooks?;
         Some((hooks.encode)(self, text, encoding, errors))
     }
 
@@ -319,13 +319,13 @@ impl Rt {
         encoding: Value,
         errors: Value,
     ) -> Option<PyResult<Value>> {
-        let hooks = self.codecs.hooks?;
+        let hooks = self.shared.get_mut().codecs.hooks?;
         Some((hooks.decode)(self, data, encoding, errors))
     }
 
     /// Turns on development mode's codec argument checks ([`Rt::check_codec_arguments`]).
     pub const fn set_codec_dev_mode(&mut self) {
-        self.codecs.dev_mode = true;
+        self.shared.get_mut().codecs.dev_mode = true;
     }
 
     /// CPython's `unicode_check_encoding_errors`: in development mode, `str(bytes, …)`,
@@ -337,7 +337,7 @@ impl Rt {
     /// # Errors
     /// `LookupError` for an unknown name, or what the registry raises.
     pub fn check_codec_arguments(&mut self, encoding: Value, errors: Value) -> PyResult<()> {
-        if !self.codecs.dev_mode || self.codecs.lookup.is_none() {
+        if !self.shared.get_mut().codecs.dev_mode || self.shared.get_mut().codecs.lookup.is_none() {
             return Ok(());
         }
         if let Some(name) = Gc::<Str>::downcast(encoding)
@@ -361,14 +361,14 @@ impl Rt {
 
     /// Installs the codec lookup hook (`builtins`, next to [`Rt::set_codec_hooks`]).
     pub const fn set_codec_lookup_hook(&mut self, hook: CodecLookupHook) {
-        self.codecs.lookup = Some(hook);
+        self.shared.get_mut().codecs.lookup = Some(hook);
     }
 
     /// `codecs.lookup(encoding)` (`encoding` a `str`): the `CodecInfo` object. Raises
     /// `LookupError: unknown encoding: <encoding>` for a name no codec knows, also when no
     /// hook is installed; exceptions a search function raises propagate unchanged.
     pub fn lookup_codec(&mut self, encoding: Value) -> PyResult<Value> {
-        if let Some(hook) = self.codecs.lookup {
+        if let Some(hook) = self.shared.get_mut().codecs.lookup {
             return hook(self, encoding);
         }
         let name = Gc::<Str>::downcast(encoding).map_or_else(String::new, |name| name.to_string());

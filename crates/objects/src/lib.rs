@@ -147,7 +147,7 @@ pub use registry::{BuiltinSpec, BuiltinType, BuiltinTypes};
 pub use runtime::{
     CallHook, CallerGlobalsHook, CapiHooks, GeneratorConsumeHook, GeneratorNextHook,
     GenericAliasHook, Hooks, ImportHook, JitDepHook, ModuleGetattrOpt, Rt, RtConfig, RtLocal,
-    Singletons, UnraisableHook,
+    RtShared, Singletons, UnraisableHook,
 };
 pub use typeobj::{
     ArgTypeName, BufferOps, ForeignDocFn, ForeignFn, ForeignGetterFn, ForeignSetterFn, GetterFn,

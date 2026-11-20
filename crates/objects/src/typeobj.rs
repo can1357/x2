@@ -227,7 +227,7 @@ pub type IterNextFastFn = fn(&mut Rt, Value) -> Option<PyResult<Value>>;
 /// `None` (no effect) when `out.len()` is not this instance's row width; `Some(Ok(true))`
 /// when the row was written, `Some(Ok(false))` on exhaustion with no exception pending,
 /// `Some(Err)` when the iterator raised. The caller roots `out`.
-pub type IterNextIntoFn = fn(&mut Rt, Value, &mut [Value]) -> Option<PyResult<bool>>;
+pub type IterNextIntoFn = fn(&mut Rt, Value, &mut abi::RootSlots<'_>) -> Option<PyResult<bool>>;
 
 /// A type object. Its own type (the header's `ty`) is the metaclass.
 ///
@@ -471,6 +471,11 @@ pub enum NativeFn {
     NoArgs(fn(&mut Rt, Value) -> PyResult<Value>),
     /// `f(self, x)` (`METH_O`).
     OneArg(fn(&mut Rt, Value, Value) -> PyResult<Value>),
+    /// `f(self, x, from_frame)` (`METH_O`), with the immediate call's provenance.
+    ///
+    /// `from_frame` certifies a published bytecode call window, not the absence of a
+    /// suspended trace. Native dispatch that did not prove the call window passes `false`.
+    OneArgWithFrameOrigin(fn(&mut Rt, Value, Value, bool) -> PyResult<Value>),
     /// `f(self, *args)` with `min..=max` positional arguments; `max == VARARGS` means
     /// unbounded. No keywords.
     Positional {
@@ -501,6 +506,7 @@ impl fmt::Debug for NativeFn {
         match *self {
             Self::NoArgs(_) => f.write_str("NoArgs"),
             Self::OneArg(_) => f.write_str("OneArg"),
+            Self::OneArgWithFrameOrigin(_) => f.write_str("OneArgWithFrameOrigin"),
             Self::Positional { min, max, .. } => write!(f, "Positional({min}..={max})"),
             Self::Keywords(_) => f.write_str("Keywords"),
             Self::Foreign(_) => f.write_str("Foreign"),
@@ -574,6 +580,8 @@ pub struct MethodDef {
     pub doc: Option<&'static str>,
     /// True for a native `sq_concat/sq_repeat/sq_inplace`_* wrapper, not a number slot.
     pub sequence_slot: bool,
+    /// A C wrapper for `PyObject_GenericGetAttr`, not a custom attribute hook.
+    pub generic_getattro: bool,
     /// True for a dunder the type defines as an ordinary method (CPython's
     /// `METH_COEXIST`: `list.__getitem__`, `dict.__contains__`), installed as a
     /// `method_descriptor` rather than a `wrapper_descriptor`.
@@ -617,6 +625,7 @@ impl MethodDef {
             kind,
             doc: None,
             sequence_slot: false,
+            generic_getattro: false,
             method_descriptor: false,
             member: false,
             intrinsic: None,
@@ -730,38 +739,22 @@ impl Rt {
         if let Some(object) = object_of(value) {
             return header_type(object);
         }
-        // Off the heap-receiver path that cached attribute and call hits inline: placed out of
-        // their hot code (a compare chain with 64-bit constants in every handler).
-        core::hint::cold_path();
-        // Plain tests rather than a `kind()` decode and the checked `ty`: cached attribute
-        // hits inline this, and no panic path means no stack frame for them.
-        let builtin = if value.is_float() {
-            BuiltinType::Float
-        } else if value.is_int() {
-            BuiltinType::Int
-        } else if value.is_bool() {
-            BuiltinType::Bool
-        } else if value.is_none() {
-            BuiltinType::NoneType
-        } else if value.is_ellipsis() {
-            BuiltinType::Ellipsis
-        } else {
-            // `--gc-verify` poisons the dead temporaries the collector clears: a read of one
-            // is a liveness bug (a collection with a stale published `pc`), trapped here in
-            // debug builds (release keeps this function free of panic paths).
-            debug_assert!(
-                !value.is_cleared(),
-                "a register the collector cleared as dead was read"
-            );
-            debug_assert!(
-                value.is_not_implemented(),
-                "internal marker {value:?} reached type_of"
-            );
-            BuiltinType::NotImplementedType
-        };
-        // SAFETY: a value exists only once the runtime is bootstrapped (bootstrap allocates
-        // every builtin type before it creates any object or asks for a type).
-        unsafe { self.ty_unchecked(builtin) }
+        self.shared().immediate_type(value)
+    }
+
+    /// The type of a value in a running ABI thread, without a runtime load for heap values.
+    ///
+    /// # Safety
+    /// `th` is live, linked to a bootstrapped runtime and running under its interpreter's GIL.
+    #[inline(always)]
+    pub unsafe fn type_of_thread(th: *const abi::Thread, value: Value) -> Gc<Type> {
+        if let Some(object) = object_of(value) {
+            return header_type(object);
+        }
+        // SAFETY: the ABI link points to the stable shared object runtime at the interpreter's
+        // start (or directly at the shared runtime for a standalone object embedder).
+        let shared = unsafe { &*(*th).interpreter().cast::<crate::runtime::RtShared>() };
+        shared.immediate_type(value)
     }
 
     /// `type(value).__name__`, for error messages.
@@ -782,7 +775,7 @@ impl Rt {
     /// True when `type(value)` is exactly the builtin `builtin`.
     #[inline]
     pub fn is_exact(&self, value: Value, builtin: BuiltinType) -> bool {
-        self.type_of(value) == self.ty(builtin)
+        self.type_of(value).builtin.get() == Some(builtin)
     }
 
     /// True when `type(value)` has every bit of `flags`: with a `*_SUBCLASS` flag, a cheap
@@ -795,12 +788,13 @@ impl Rt {
     /// A fresh type version tag; 0 once the space is exhausted, which leaves the type
     /// uncacheable. Never returns `u32::MAX`, which inline caches use as a poison value.
     pub const fn new_type_version(&mut self) -> u32 {
-        let version = self.next_type_version;
+        let next = &mut self.shared.get_mut().next_type_version;
+        let version = *next;
         if version == 0 || version == u32::MAX {
-            self.next_type_version = 0;
+            *next = 0;
             return 0;
         }
-        self.next_type_version = version + 1;
+        *next = version + 1;
         version
     }
 
@@ -854,4 +848,48 @@ fn init_type(ty: Gc<Type>) {
     ty.c_base.set(None);
     ty.c_number_absent.set(0);
     ty.native_heap.set(false);
+}
+
+impl crate::runtime::RtShared {
+    /// The Python type of a value of this interpreter.
+    #[inline]
+    pub fn type_of(&self, value: Value) -> Gc<Type> {
+        object_of(value).map_or_else(|| self.immediate_type(value), header_type)
+    }
+
+    #[inline]
+    fn immediate_type(&self, value: Value) -> Gc<Type> {
+        // Off the heap-receiver path that cached attribute and call hits inline: placed out of
+        // their hot code (a compare chain with 64-bit constants in every handler).
+        core::hint::cold_path();
+        // Plain tests rather than a `kind()` decode and the checked `ty`: cached attribute
+        // hits inline this, and no panic path means no stack frame for them.
+        let builtin = if value.is_float() {
+            BuiltinType::Float
+        } else if value.is_int() {
+            BuiltinType::Int
+        } else if value.is_bool() {
+            BuiltinType::Bool
+        } else if value.is_none() {
+            BuiltinType::NoneType
+        } else if value.is_ellipsis() {
+            BuiltinType::Ellipsis
+        } else {
+            // `--gc-verify` poisons the dead temporaries the collector clears: a read of one
+            // is a liveness bug (a collection with a stale published `pc`), trapped here in
+            // debug builds (release keeps this function free of panic paths).
+            debug_assert!(
+                !value.is_cleared(),
+                "a register the collector cleared as dead was read"
+            );
+            debug_assert!(
+                value.is_not_implemented(),
+                "internal marker {value:?} reached type_of"
+            );
+            BuiltinType::NotImplementedType
+        };
+        // SAFETY: a value exists only once the runtime is bootstrapped (bootstrap allocates
+        // every builtin type before it creates any object or asks for a type).
+        unsafe { self.ty_unchecked(builtin) }
+    }
 }

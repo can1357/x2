@@ -58,7 +58,10 @@ macro_rules! define_names {
 
             /// The slot a dunder name fills, if it is one of the cached special methods.
             pub fn from_dunder(text: &str) -> Option<Self> {
-                Self::ALL.iter().copied().find(|slot| slot.dunder() == text)
+                match text {
+                    $($slot_text => Some(Self::$slot),)*
+                    _ => None,
+                }
             }
         }
 
@@ -248,5 +251,7 @@ define_names! {
         NotImplementedText = "NotImplemented",
         Lambda = "<lambda>",
         ModuleCode = "<module>",
+        Buffer = "__buffer__",
+        ReleaseBuffer = "__release_buffer__",
     }
 }

@@ -56,31 +56,40 @@ static PREDICATE: MethodDef = MethodDef::method("is_value_error", NativeFn::OneA
 #[test]
 fn construction_rules_and_read_only_members() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 6, |rt, roots| {
-        roots[0] = text(rt, "group");
-        roots[1] = construct(rt, BuiltinType::ValueError, &[]);
-        roots[2] = list::from_slice(rt, &[roots[1]]).expect("children");
-        roots[3] = construct(rt, BuiltinType::BaseExceptionGroup, &[roots[0], roots[2]]);
+    abi::rooted(&mut *runtime, 6, |rt, roots| {
+        roots.set(0, text(rt, "group"));
+        roots.set(1, construct(rt, BuiltinType::ValueError, &[]));
+        roots.set(2, list::from_slice(rt, &[roots[1]]).expect("children"));
+        roots.set(
+            3,
+            construct(rt, BuiltinType::BaseExceptionGroup, &[roots[0], roots[2]]),
+        );
         assert!(rt.is_exact(roots[3], BuiltinType::ExceptionGroup));
         assert_eq!(get(rt, roots[3], "message"), roots[0]);
-        roots[4] = get(rt, roots[3], "exceptions");
+        roots.set(4, get(rt, roots[3], "exceptions"));
         assert!(roots[4].is_tuple());
         assert_eq!(index(rt, roots[4], 0), roots[1]);
         assert_eq!(
             support::text(repr::to_str(rt, roots[3]).expect("str")),
             "group (1 sub-exception)"
         );
-        roots[1] = construct(rt, BuiltinType::KeyboardInterrupt, &[]);
-        roots[2] = tuple::from_slice(rt, &[roots[1]]).expect("children");
-        roots[5] = construct(rt, BuiltinType::BaseExceptionGroup, &[roots[0], roots[2]]);
+        roots.set(1, construct(rt, BuiltinType::KeyboardInterrupt, &[]));
+        roots.set(2, tuple::from_slice(rt, &[roots[1]]).expect("children"));
+        roots.set(
+            5,
+            construct(rt, BuiltinType::BaseExceptionGroup, &[roots[0], roots[2]]),
+        );
         assert!(rt.is_exact(roots[5], BuiltinType::BaseExceptionGroup));
         let exception_group = rt.ty(BuiltinType::ExceptionGroup).value(rt);
         assert!(call::call(rt, exception_group, &[roots[0], roots[2]], Value::NONE).is_err());
         assert!(rt.catch(Exc::TypeError));
-        let empty = rt.consts.empty_tuple;
+        let empty = rt.shared().consts.empty_tuple;
         assert!(call::call(rt, exception_group, &[roots[0], empty], Value::NONE).is_err());
         assert!(rt.catch(Exc::ValueError));
-        roots[2] = tuple::from_slice(rt, &[Value::TRUE]).expect("invalid child");
+        roots.set(
+            2,
+            tuple::from_slice(rt, &[Value::TRUE]).expect("invalid child"),
+        );
         assert!(call::call(rt, exception_group, &[roots[0], roots[2]], Value::NONE).is_err());
         assert!(rt.catch(Exc::ValueError));
         for name in ["message", "exceptions"] {
@@ -94,21 +103,30 @@ fn construction_rules_and_read_only_members() {
 #[test]
 fn nested_split_subgroup_type_tuple_and_predicate_matchers() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 12, |rt, roots| {
-        roots[0] = text(rt, "a");
-        roots[1] = construct(rt, BuiltinType::ValueError, &[roots[0]]);
-        roots[0] = text(rt, "b");
-        roots[2] = construct(rt, BuiltinType::TypeError, &[roots[0]]);
-        roots[0] = text(rt, "nested");
-        roots[3] = list::from_slice(rt, &[roots[2]]).expect("children");
-        roots[4] = construct(rt, BuiltinType::ExceptionGroup, &[roots[0], roots[3]]);
-        roots[3] = list::from_slice(rt, &[roots[1], roots[4]]).expect("children");
-        roots[0] = text(rt, "outer");
-        roots[5] = construct(rt, BuiltinType::ExceptionGroup, &[roots[0], roots[3]]);
+    abi::rooted(&mut *runtime, 12, |rt, roots| {
+        roots.set(0, text(rt, "a"));
+        roots.set(1, construct(rt, BuiltinType::ValueError, &[roots[0]]));
+        roots.set(0, text(rt, "b"));
+        roots.set(2, construct(rt, BuiltinType::TypeError, &[roots[0]]));
+        roots.set(0, text(rt, "nested"));
+        roots.set(3, list::from_slice(rt, &[roots[2]]).expect("children"));
+        roots.set(
+            4,
+            construct(rt, BuiltinType::ExceptionGroup, &[roots[0], roots[3]]),
+        );
+        roots.set(
+            3,
+            list::from_slice(rt, &[roots[1], roots[4]]).expect("children"),
+        );
+        roots.set(0, text(rt, "outer"));
+        roots.set(
+            5,
+            construct(rt, BuiltinType::ExceptionGroup, &[roots[0], roots[3]]),
+        );
         let value_error = rt.ty(BuiltinType::ValueError).value(rt);
-        roots[6] = method(rt, roots[5], "split", &[value_error]);
-        roots[7] = index(rt, roots[6], 0);
-        roots[8] = index(rt, roots[6], 1);
+        roots.set(6, method(rt, roots[5], "split", &[value_error]));
+        roots.set(7, index(rt, roots[6], 0));
+        roots.set(8, index(rt, roots[6], 1));
         assert_eq!(
             support::text(repr::repr(rt, roots[7]).expect("repr")),
             "ExceptionGroup('outer', [ValueError('a')])"
@@ -117,34 +135,43 @@ fn nested_split_subgroup_type_tuple_and_predicate_matchers() {
             support::text(repr::repr(rt, roots[8]).expect("repr")),
             "ExceptionGroup('outer', [ExceptionGroup('nested', [TypeError('b')])])"
         );
-        roots[9] = method(rt, roots[5], "subgroup", &[value_error]);
+        roots.set(9, method(rt, roots[5], "subgroup", &[value_error]));
         assert_eq!(
             support::text(repr::repr(rt, roots[9]).expect("repr")),
             support::text(repr::repr(rt, roots[7]).expect("repr"))
         );
-        roots[10] = descr::new_native_function(rt, &PREDICATE, Value::NONE).expect("predicate");
-        roots[9] = method(rt, roots[5], "subgroup", &[roots[10]]);
+        roots.set(
+            10,
+            descr::new_native_function(rt, &PREDICATE, Value::NONE).expect("predicate"),
+        );
+        roots.set(9, method(rt, roots[5], "subgroup", &[roots[10]]));
         assert_eq!(
             support::text(repr::repr(rt, roots[9]).expect("repr")),
             "ExceptionGroup('outer', [ValueError('a')])"
         );
         let type_error = rt.ty(BuiltinType::TypeError).value(rt);
-        roots[11] = tuple::from_slice(rt, &[value_error, type_error]).expect("matcher");
-        roots[9] = method(rt, roots[5], "subgroup", &[roots[11]]);
+        roots.set(
+            11,
+            tuple::from_slice(rt, &[value_error, type_error]).expect("matcher"),
+        );
+        roots.set(9, method(rt, roots[5], "subgroup", &[roots[11]]));
         assert_eq!(
             support::text(repr::repr(rt, roots[9]).expect("repr")),
             support::text(repr::repr(rt, roots[5]).expect("repr"))
         );
         let exception = rt.ty(BuiltinType::Exception).value(rt);
         assert_eq!(method(rt, roots[5], "subgroup", &[exception]), roots[5]);
-        let empty = rt.consts.empty_tuple;
+        let empty = rt.shared().consts.empty_tuple;
         assert_eq!(method(rt, roots[5], "subgroup", &[empty]), Value::NONE);
         let split = get(rt, roots[5], "split");
         for invalid in [Value::NONE, Value::TRUE, rt.ty(BuiltinType::Int).value(rt)] {
             assert!(call::call(rt, split, &[invalid], Value::NONE).is_err());
             assert!(rt.catch(Exc::TypeError));
         }
-        roots[11] = tuple::from_slice(rt, &[value_error, Value::TRUE]).expect("invalid matcher");
+        roots.set(
+            11,
+            tuple::from_slice(rt, &[value_error, Value::TRUE]).expect("invalid matcher"),
+        );
         assert!(call::call(rt, split, &[roots[11]], Value::NONE).is_err());
         assert!(rt.catch(Exc::TypeError));
     });
@@ -153,13 +180,19 @@ fn nested_split_subgroup_type_tuple_and_predicate_matchers() {
 #[test]
 fn split_preserves_chain_and_copies_notes_but_not_arbitrary_attributes() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 10, |rt, roots| {
-        roots[0] = construct(rt, BuiltinType::ValueError, &[]);
-        roots[1] = construct(rt, BuiltinType::TypeError, &[]);
-        roots[2] = tuple::from_slice(rt, &[roots[0], roots[1]]).expect("children");
-        roots[3] = text(rt, "group");
-        roots[4] = construct(rt, BuiltinType::ExceptionGroup, &[roots[3], roots[2]]);
-        roots[5] = text(rt, "note");
+    abi::rooted(&mut *runtime, 10, |rt, roots| {
+        roots.set(0, construct(rt, BuiltinType::ValueError, &[]));
+        roots.set(1, construct(rt, BuiltinType::TypeError, &[]));
+        roots.set(
+            2,
+            tuple::from_slice(rt, &[roots[0], roots[1]]).expect("children"),
+        );
+        roots.set(3, text(rt, "group"));
+        roots.set(
+            4,
+            construct(rt, BuiltinType::ExceptionGroup, &[roots[3], roots[2]]),
+        );
+        roots.set(5, text(rt, "note"));
         method(rt, roots[4], "add_note", &[roots[5]]);
         for (name, value) in [
             ("__cause__", roots[0]),
@@ -170,13 +203,13 @@ fn split_preserves_chain_and_copies_notes_but_not_arbitrary_attributes() {
             attribute::setattr(rt, roots[4], name, value).expect("set metadata");
         }
         let matcher = rt.ty(BuiltinType::ValueError).value(rt);
-        roots[6] = method(rt, roots[4], "split", &[matcher]);
-        roots[7] = index(rt, roots[6], 0);
+        roots.set(6, method(rt, roots[4], "split", &[matcher]));
+        roots.set(7, index(rt, roots[6], 0));
         assert_eq!(get(rt, roots[7], "__cause__"), roots[0]);
         assert_eq!(get(rt, roots[7], "__context__"), roots[1]);
         assert_eq!(get(rt, roots[7], "__suppress_context__"), Value::TRUE);
-        roots[8] = get(rt, roots[4], "__notes__");
-        roots[9] = get(rt, roots[7], "__notes__");
+        roots.set(8, get(rt, roots[4], "__notes__"));
+        roots.set(9, get(rt, roots[7], "__notes__"));
         assert_ne!(roots[8], roots[9]);
         assert_eq!(index(rt, roots[9], 0), roots[5]);
         let extra = text(rt, "extra");
@@ -184,7 +217,7 @@ fn split_preserves_chain_and_copies_notes_but_not_arbitrary_attributes() {
             attribute::getattr_opt(rt, roots[7], extra).expect("lookup"),
             None
         );
-        roots[7] = method(rt, roots[4], "derive", &[roots[2]]);
+        roots.set(7, method(rt, roots[4], "derive", &[roots[2]]));
         assert!(rt.is_exact(roots[7], BuiltinType::ExceptionGroup));
     });
 }
@@ -203,11 +236,14 @@ static MUTATING_REPR: MethodDef =
 #[test]
 fn repr_snapshots_args_when_a_callback_mutates_the_exception() {
     let mut runtime = support::Runtime::new();
-    support::with_roots(&mut runtime, 8, |rt, roots| {
-        roots[7] = construct(rt, BuiltinType::Exception, &[]);
-        roots[0] = dict::new(rt).expect("namespace");
-        roots[1] = descr::new_native_function(rt, &MUTATING_REPR, roots[7]).expect("native repr");
-        roots[2] = text(rt, "__repr__");
+    abi::rooted(&mut *runtime, 8, |rt, roots| {
+        roots.set(7, construct(rt, BuiltinType::Exception, &[]));
+        roots.set(0, dict::new(rt).expect("namespace"));
+        roots.set(
+            1,
+            descr::new_native_function(rt, &MUTATING_REPR, roots[7]).expect("native repr"),
+        );
+        roots.set(2, text(rt, "__repr__"));
         dict::setitem(
             rt,
             Gc::<Dict>::downcast(roots[0]).expect("dict"),
@@ -215,15 +251,24 @@ fn repr_snapshots_args_when_a_callback_mutates_the_exception() {
             roots[1],
         )
         .expect("namespace item");
-        roots[2] = text(rt, "Payload");
+        roots.set(2, text(rt, "Payload"));
         let object = rt.ty(BuiltinType::Object).value(rt);
-        roots[3] = tuple::from_slice(rt, &[object]).expect("bases");
+        roots.set(3, tuple::from_slice(rt, &[object]).expect("bases"));
         let type_type = rt.ty(BuiltinType::Type);
-        roots[4] = typeops::call_type(rt, type_type, &[roots[2], roots[3], roots[0]], Value::NONE)
-            .expect("class");
-        roots[5] = call::call(rt, roots[4], &[], Value::NONE).expect("payload");
-        roots[6] = text(rt, "tail");
-        roots[3] = tuple::from_slice(rt, &[roots[5], roots[6]]).expect("exception args");
+        roots.set(
+            4,
+            typeops::call_type(rt, type_type, &[roots[2], roots[3], roots[0]], Value::NONE)
+                .expect("class"),
+        );
+        roots.set(
+            5,
+            call::call(rt, roots[4], &[], Value::NONE).expect("payload"),
+        );
+        roots.set(6, text(rt, "tail"));
+        roots.set(
+            3,
+            tuple::from_slice(rt, &[roots[5], roots[6]]).expect("exception args"),
+        );
         let args_name = text(rt, "args");
         attribute::setattr(rt, roots[7], args_name, roots[3]).expect("set args");
         assert_eq!(

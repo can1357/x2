@@ -205,11 +205,11 @@ pub fn iter(rt: &mut Rt, obj: Value) -> PyResult<Value> {
     if let Some(text) = Gc::<Str>::exact(obj) {
         return string::iter(rt, text);
     }
-    if let Some(items) = Gc::<List>::exact(obj) {
-        return list::iter(rt, items);
+    if obj.is_list() {
+        return seqiter::new(rt, rt.ty(BuiltinType::ListIterator), obj);
     }
-    if let Some(items) = Gc::<Tuple>::exact(obj) {
-        return tuple::iter(rt, items);
+    if obj.is_tuple() {
+        return seqiter::new(rt, rt.ty(BuiltinType::TupleIterator), obj);
     }
     if let Some(map) = Gc::<Dict>::exact(obj) {
         return dict::iter(rt, map);
@@ -292,7 +292,7 @@ pub fn next_builtin(rt: &mut Rt, iterator: Value) -> Option<PyResult<Option<Valu
         return Some(set::iter_next(rt, it));
     }
     if family_of(iterator) == Some(ObjKind::Generator)
-        && let Some(hook) = rt.generator_next_hook
+        && let Some(hook) = rt.shared.get().generator_next_hook
     {
         return Some(hook(rt, iterator));
     }
@@ -389,7 +389,7 @@ pub fn consume(
     sink: &mut dyn GeneratorSink,
 ) -> Option<PyResult<Consumed>> {
     if family_of(iterator) == Some(ObjKind::Generator)
-        && let Some(hook) = rt.generator_consume_hook
+        && let Some(hook) = rt.shared.get().generator_consume_hook
     {
         return hook(rt, iterator, sink);
     }
@@ -432,7 +432,7 @@ pub fn getitem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
         // `type[int]`: CPython special-cases `type` itself (it has no `__class_getitem__`;
         // a metaclass stays unsubscriptable).
         if class == rt.ty(BuiltinType::Type)
-            && let Some(hook) = rt.generic_alias_hook
+            && let Some(hook) = rt.shared.get().generic_alias_hook
         {
             return hook(rt, obj, key);
         }

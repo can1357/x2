@@ -58,16 +58,20 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
     rt.set_builtin_layout(BuiltinType::Tuple, InstanceLayout::family(ObjKind::Tuple));
     rt.set_builtin_methods(BuiltinType::Tuple, METHODS);
     let empty = allocate_exact(rt, 0)?;
-    rt.consts.empty_tuple = empty.value(rt);
+    rt.shared.get_mut().consts.empty_tuple = empty.value(rt);
     Ok(())
 }
 
-fn allocate(rt: &mut Rt, ty: Gc<Type>, count: usize) -> PyResult<Gc<Tuple>> {
-    let size = count
+fn content_size(rt: &mut Rt, count: usize) -> PyResult<usize> {
+    count
         .checked_mul(size_of::<Value>())
         .and_then(|n| n.checked_add(size_of::<Tuple>()))
         .filter(|&n| isize::try_from(n).is_ok())
-        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))
+}
+
+fn allocate(rt: &mut Rt, ty: Gc<Type>, count: usize) -> PyResult<Gc<Tuple>> {
+    let size = content_size(rt, count)?;
     let result: Gc<Tuple> = rt.alloc(ty, size)?;
     result.len.set(count);
     Ok(result)
@@ -94,14 +98,10 @@ fn store(rt: &Rt, tuple: Gc<Tuple>, index: usize, value: Value) {
 /// Copies already rooted values into a new exact tuple, canonicalising the empty case.
 pub fn from_slice(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
     if values.is_empty() {
-        return Ok(rt.consts.empty_tuple);
+        return Ok(rt.shared.get_mut().consts.empty_tuple);
     }
     let count = values.len();
-    let size = count
-        .checked_mul(size_of::<Value>())
-        .and_then(|n| n.checked_add(size_of::<Tuple>()))
-        .filter(|&n| isize::try_from(n).is_ok())
-        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    let size = content_size(rt, count)?;
     let ty = rt.ty(BuiltinType::Tuple);
     // SAFETY: the length and every item, all the content the trace and size functions read,
     // are written below before anything can allocate.
@@ -117,13 +117,51 @@ pub fn from_slice(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
     Ok(result.value(rt))
 }
 
+/// Returns a new exact tuple with one item before the elements of `tail`.
+pub(crate) fn prepend(rt: &mut Rt, head: Value, tail: Gc<Tuple>) -> PyResult<Value> {
+    let count = len(tail) + 1;
+    let size = content_size(rt, count)?;
+    let ty = rt.ty(BuiltinType::Tuple);
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, head);
+        roots.set(1, tail.value(rt));
+        // SAFETY: the size and trace fields are all written before the next safepoint.
+        let result: Gc<Tuple> = unsafe { rt.alloc_uninit(ty, size)? };
+        let items = result.as_ptr().wrapping_add(1).cast::<Value>();
+        // SAFETY: `items` has room for `count` values and does not overlap the rooted tail.
+        unsafe {
+            (&raw mut (*result.as_ptr()).len).write(Cell::new(count));
+            items.write(head);
+            copy_values(as_slice(&tail).as_ptr(), items.add(1), count - 1);
+        }
+        rt.barrier(result);
+        Ok(result.value(rt))
+    })
+}
+
 /// Allocates a construction-private tuple with every element initially None.
 pub fn new_uninitialized(rt: &mut Rt, length: usize) -> PyResult<Gc<Tuple>> {
     if length == 0 {
-        return Ok(Gc::<Tuple>::downcast(rt.consts.empty_tuple).expect("empty tuple singleton"));
+        return Ok(
+            Gc::<Tuple>::downcast(rt.shared.get_mut().consts.empty_tuple)
+                .expect("empty tuple singleton"),
+        );
     }
     let ty = rt.ty(BuiltinType::Tuple);
     new_with_type(rt, ty, length)
+}
+
+/// Allocates a private, traced table whose initially zeroed entries are `0.0`.
+pub fn new_private_table(rt: &mut Rt, length: usize) -> PyResult<Gc<Tuple>> {
+    let table = allocate_exact(rt, length)?;
+    // SAFETY: a fresh exact tuple; its auxiliary word belongs to this family.
+    unsafe { (*table.header_ptr().as_ptr()).set_aux(1) };
+    Ok(table)
+}
+
+/// Whether this tuple is an interpreter-private table, excluded from Python GC inspection.
+pub const fn is_private_table(tuple: Gc<Tuple>) -> bool {
+    tuple.header().aux() == 1
 }
 
 /// Allocates tuple-family construction storage with None elements and the type's fields.
@@ -189,7 +227,7 @@ pub fn getitem(rt: &mut Rt, tuple: Gc<Tuple>, key: Value) -> PyResult<Value> {
     if let Some(key) = Gc::<Slice>::downcast(key) {
         let (start, _, step, count) = slice::resolve(rt, key, len(tuple))?;
         if count == 0 {
-            return Ok(rt.consts.empty_tuple);
+            return Ok(rt.shared.get_mut().consts.empty_tuple);
         }
         if count == len(tuple) && step == 1 && tuple.ty() == rt.ty(BuiltinType::Tuple) {
             return Ok(tuple.value(rt));
@@ -370,7 +408,7 @@ fn mul_method(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     let count = number::index_isize(rt, count, Some(Exc::OverflowError))?;
     let tuple = receiver(this);
     if count <= 0 || len(tuple) == 0 {
-        return Ok(rt.consts.empty_tuple);
+        return Ok(rt.shared.get_mut().consts.empty_tuple);
     }
     if count == 1 && tuple.ty() == rt.ty(BuiltinType::Tuple) {
         return Ok(this);
@@ -448,7 +486,7 @@ fn new_method(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResu
     }
     if class == rt.ty(BuiltinType::Tuple) {
         if args.is_empty() {
-            return Ok(rt.consts.empty_tuple);
+            return Ok(rt.shared.get_mut().consts.empty_tuple);
         }
         if let Some(tuple) = Gc::<Tuple>::exact(args[0]) {
             return Ok(tuple.value(rt));
@@ -459,7 +497,7 @@ fn new_method(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResu
         list::extend(rt, values, iterable)?;
     }
     if list::len(values) == 0 && class == rt.ty(BuiltinType::Tuple) {
-        return Ok(rt.consts.empty_tuple);
+        return Ok(rt.shared.get_mut().consts.empty_tuple);
     }
     let out = allocate(rt, class, list::len(values))?;
     for index in 0..list::len(values) {

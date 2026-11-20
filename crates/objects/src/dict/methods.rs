@@ -11,11 +11,11 @@ use crate::{
 
 use super::frozen;
 use super::{
-    Dict, DictEvent, DictIter, EMPTY, Entry, EntryKind, Exc, IterEntry, Probe, append_entry, clear,
-    contains, delitem, direct_source, eq, getitem, index_width, iter, iter_entry, iter_next,
-    iter_value, iterator_reduction, len, lookup, new, new_iter, new_with_type, next_entry,
-    next_key_hash, notify, pop_key, rebuild, remove_at, repr, setitem, setitem_known_hash, storage,
-    views,
+    Dict, DictEvent, DictIter, Entry, EntryKind, Exc, IterEntry, MODE_COLLISIONS, Probe,
+    append_entry, clear, contains, delitem, direct_source, eq, getitem, index_width, iter,
+    iter_entry, iter_next, iter_value, iterator_reduction, len, lookup, new, new_iter,
+    new_with_type, next_entry, next_key_hash, notify, pop_key, rebuild, remove_at, repr, setitem,
+    setitem_known_hash, storage, views,
 };
 
 /// Dictionary methods installed at bootstrap.
@@ -161,6 +161,7 @@ fn dict_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult
 
 fn sizeof_method(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let dict = receiver(this);
+    // Keep the reported dict size independent of private probe metadata.
     let size = typeops::allocation_size(rt, this)
         + dict.slots.get() * index_width(dict.slots.get())
         + super::entry_capacity(dict.slots.get()) * dict.entry_words() * size_of::<Value>();
@@ -292,9 +293,10 @@ fn copy_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, mode: CopyMode)
         // holes; merging into an empty dict only clones appropriately sized dense tables.
         rebuild(rt, target, source.slots.get(), kind)?;
         let slots = source.slots.get();
+        let collisions = source.mode.get() & MODE_COLLISIONS;
         // SAFETY: both tables have `slots` buckets, the same entry layout (`kind`) and room
         // for `entries_len` entries (the same capacity); the buffers are distinct. Holes copy
-        // as holes, keeping the source's append credits.
+        // as holes, keeping the source's append credits. Copy the flags only if initialized.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 source.entries.get(),
@@ -306,7 +308,11 @@ fn copy_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, mode: CopyMode)
                 target.indices.get(),
                 slots * index_width(slots),
             );
+            if collisions != 0 {
+                core::ptr::copy_nonoverlapping(source.probe_flags(), target.probe_flags(), slots);
+            }
         }
+        target.mode.set(target.mode.get() | collisions);
         target.entries_len.set(source.entries_len.get());
         target.used.set(len(source));
         target.usable.set(source.usable.get());
@@ -329,11 +335,8 @@ fn copy_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, mode: CopyMode)
 
 fn append_unique(rt: &mut Rt, target: Gc<Dict>, entry: Entry) {
     notify(rt, target, DictEvent::Added, entry.key, entry.value);
-    let mut probe = Probe::new(entry.hash, target.slots.get());
-    while target.bucket(probe.slot) != EMPTY {
-        probe.advance();
-    }
-    append_entry(rt, target, probe.slot, entry);
+    let slot = target.free_bucket(entry.hash);
+    append_entry(rt, target, slot, entry);
 }
 
 fn copy(rt: &mut Rt, this: Value) -> PyResult<Value> {

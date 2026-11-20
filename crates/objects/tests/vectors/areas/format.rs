@@ -7,7 +7,6 @@ use objects::container::{getitem, len};
 use objects::{PyResult, Rt, int, string, tuple};
 
 use crate::registry::Registry;
-use crate::support::with_roots;
 
 /// Registers the replacement-field operation without duplicating core registrations.
 pub fn register(registry: &mut Registry) {
@@ -17,18 +16,18 @@ pub fn register(registry: &mut Registry) {
 fn str_format(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     let positional = len(rt, args[1])?;
     let keywords = len(rt, args[2])?;
-    with_roots(rt, positional + 2 * keywords, |rt, slots| {
-        for (index, slot) in slots[..positional].iter_mut().enumerate() {
+    abi::rooted(rt, positional + 2 * keywords, |rt, slots| {
+        for (index, slot) in slots.cells()[..positional].iter().enumerate() {
             let key = int::from_i64(rt, index as i64)?;
-            *slot = getitem(rt, args[1], key)?;
+            slot.set(getitem(rt, args[1], key)?);
         }
         for index in 0..keywords {
             let key = int::from_i64(rt, index as i64)?;
             let pair = getitem(rt, args[2], key)?;
             let zero = int::from_i64(rt, 0)?;
-            slots[positional + keywords + index] = getitem(rt, pair, zero)?;
+            slots.set(positional + keywords + index, getitem(rt, pair, zero)?);
             let one = int::from_i64(rt, 1)?;
-            slots[positional + index] = getitem(rt, pair, one)?;
+            slots.set(positional + index, getitem(rt, pair, one)?);
         }
         let names = tuple::from_slice(rt, &slots[positional + keywords..])?;
         let name = string::from_str(rt, "format")?;

@@ -347,7 +347,7 @@ fn new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyResult<Va
         }
     }
     let value = if args[0].is_missing() {
-        rt.consts.empty_str
+        rt.shared.get_mut().consts.empty_str
     } else if args[1].is_missing() && args[2].is_missing() {
         repr::to_str(rt, args[0])?
     } else {
@@ -402,7 +402,7 @@ fn getnewargs(rt: &mut Rt, this: Value) -> PyResult<Value> {
     // string is the empty singleton.
     let source = receiver(this);
     let text = if len(source) == 0 {
-        rt.consts.empty_str
+        rt.shared.get_mut().consts.empty_str
     } else {
         super::fresh_copy(rt, source)?
     };
@@ -453,7 +453,7 @@ fn repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     let count = number::index_isize(rt, count, Some(Exc::OverflowError))?;
     let text = receiver(this);
     if count <= 0 || len(text) == 0 {
-        return Ok(rt.consts.empty_str);
+        return Ok(rt.shared.get_mut().consts.empty_str);
     }
     if count == 1 {
         return exact(rt, text);
@@ -616,7 +616,7 @@ fn zfill(rt: &mut Rt, this: Value, width: Value) -> PyResult<Value> {
     }
     let padding = width as usize - len(text);
     if width == 1 && len(text) == 0 {
-        return Ok(rt.consts.latin1_chars[48]);
+        return Ok(rt.shared.get_mut().consts.latin1_chars[48]);
     }
     let result = allocation(
         rt,

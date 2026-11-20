@@ -24,7 +24,7 @@ use core::ops::{Deref, DerefMut};
 use core::ptr::{NonNull, null_mut};
 use std::{env, thread};
 
-use abi::{RootRange, Thread, Value};
+use abi::{Thread, Value};
 use gc::{HeapConfig, Liveness, RootSource, Roots};
 use objects::call::call;
 use objects::dict::{self, Dict};
@@ -84,6 +84,7 @@ fn call_hook(rt: &mut Rt, callable: Value, args: &[Value], kwnames: Value) -> Py
 /// A bootstrapped runtime for one test; see the module docs.
 pub struct Runtime {
     rt: Box<Rt>,
+    _shared: Box<objects::runtime::RtShared>,
     /// Owned here so the heap's root-source pointer stays valid; never read directly.
     roots: Box<FixtureRoots>,
     verify: bool,
@@ -110,8 +111,14 @@ impl Runtime {
             hash_seed: Some(0),
         };
         let thread = Thread::new(null_mut(), null_mut());
-        let rt = Rt::new(thread, config, Hooks { call: call_hook }).expect("test heap");
+        let mut shared = Box::new(
+            objects::runtime::RtShared::new(config, Hooks { call: call_hook }).expect("test heap"),
+        );
+        // SAFETY: the fixture owns the shared runtime and keeps it boxed until Rt drops.
+        let rt = unsafe { Rt::new(thread, NonNull::from(&mut *shared), native_stack_bytes) };
         let mut rt = Box::new(rt);
+        // SAFETY: the fixture keeps the boxed runtime in place and has no VM context.
+        unsafe { Rt::link_thread(&raw mut *rt, null_mut()) };
         let mut roots = Box::new(FixtureRoots { rt: &raw mut *rt });
         let source: NonNull<dyn RootSource> = NonNull::from(&mut *roots);
         // SAFETY: `roots` and the runtime it points at are boxed (stable addresses) and live
@@ -119,6 +126,7 @@ impl Runtime {
         unsafe { rt.heap_mut().set_root_source(Some(source)) };
         let mut runtime = Self {
             rt,
+            _shared: shared,
             roots,
             verify: stress || flag("X2_GC_VERIFY"),
         };
@@ -223,20 +231,6 @@ pub fn describe_pending(rt: &Rt) -> String {
         ErrArg::Text(text) => format!("{}: {text}", class.display_name()),
         ErrArg::Empty | ErrArg::Value(_) | ErrArg::Args(_) => class.display_name().to_string(),
     }
-}
-
-/// Runs `body` with `len` value slots registered as GC roots (rule G1): values a test keeps
-/// in Rust memory across allocations go there. The slots start as `None`.
-pub fn with_roots<R>(rt: &mut Rt, len: usize, body: impl FnOnce(&mut Rt, &mut [Value]) -> R) -> R {
-    let mut slots = vec![Value::NONE; len];
-    let mut range = RootRange::new(slots.as_ptr(), len);
-    // SAFETY: `range` stays on this frame until unlinked, and `slots` is never resized, so
-    // the covered memory stays put.
-    unsafe { rt.th.link_roots(&raw mut range) };
-    let result = body(rt, &mut slots);
-    // SAFETY: linked above.
-    unsafe { rt.th.unlink_roots(&raw mut range) };
-    result
 }
 
 /// Overwrites the dead native stack below the caller, so stale words left by returned

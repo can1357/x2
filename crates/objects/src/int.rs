@@ -18,6 +18,7 @@ use crate::typeobj::{InstanceLayout, Type};
 pub(crate) mod magnitude;
 mod methods;
 
+pub use methods::parse_new;
 pub(crate) use methods::{bind, keyword_len};
 
 /// Numeric parsers accept ASCII space and Unicode whitespace, but not ASCII separators.
@@ -246,6 +247,55 @@ pub(crate) fn limbs<'a>(value: &'a Value, scratch: &'a mut [u64; 2]) -> Option<(
     Some((small < 0, &scratch[..len]))
 }
 
+/// The magnitude's length in bits, without building a `num_bigint` temporary.
+pub fn magnitude_bits(value: Value) -> u64 {
+    let mut scratch = [0; 2];
+    if let Some((_, words)) = limbs(&value, &mut scratch) {
+        return words.last().map_or(0, |word| {
+            (words.len() as u64 - 1) * 64 + u64::from(word.bit_width())
+        });
+    }
+    Gc::<BigInt>::downcast(value)
+        .expect("integer storage")
+        .wide()
+        .expect("wide integer")
+        .bits()
+}
+
+/// Writes a normalized magnitude into `out` in little-endian base-2³⁰ digits.
+pub fn write_30bit_digits(value: Value, out: &mut [core::mem::MaybeUninit<u32>]) {
+    let mut scratch = [0; 2];
+    if let Some((_, words)) = limbs(&value, &mut scratch) {
+        pack_30bit_digits::<64>(words.iter().copied(), out);
+    } else {
+        let number = Gc::<BigInt>::downcast(value).expect("integer storage");
+        let wide = number.wide().expect("wide integer");
+        pack_30bit_digits::<32>(wide.magnitude().iter_u32_digits().map(u64::from), out);
+    }
+}
+
+fn pack_30bit_digits<const WIDTH: u32>(
+    words: impl Iterator<Item = u64>,
+    out: &mut [core::mem::MaybeUninit<u32>],
+) {
+    let mut out = out.iter_mut();
+    let mut pending = 0_u128;
+    let mut bits = 0;
+    for word in words {
+        pending |= u128::from(word) << bits;
+        bits += WIDTH;
+        while bits >= 30 {
+            let Some(digit) = out.next() else { return };
+            digit.write(pending as u32 & ((1 << 30) - 1));
+            pending >>= 30;
+            bits -= 30;
+        }
+    }
+    if let Some(digit) = out.next() {
+        digit.write(pending as u32);
+    }
+}
+
 /// An exact int of `capacity` zeroed limbs that owns nothing outside the heap, still in the
 /// inline `i128` form (`aux` 0) until the caller tags it.
 fn allocate_magnitude(rt: &mut Rt, ty: Gc<Type>, capacity: usize) -> PyResult<Gc<BigInt>> {
@@ -370,6 +420,80 @@ fn integer_from_limbs(negative: bool, digits: &[u64]) -> Integer {
     Integer::from_slice(sign, halves)
 }
 
+/// Constructs an int or subtype from validated, normalized, least-significant-first 30-bit digits.
+pub fn from_30bit_digits(
+    rt: &mut Rt,
+    ty: Gc<Type>,
+    negative: bool,
+    digits: &[u32],
+) -> PyResult<Value> {
+    if digits.len() <= 5 {
+        let magnitude = digits.iter().rev().try_fold(0_u128, |value, &digit| {
+            (value <= u128::MAX >> 30).then(|| (value << 30) | u128::from(digit))
+        });
+        if let Some(magnitude) = magnitude
+            && (magnitude <= i128::MAX as u128 || (negative && magnitude == 1 << 127))
+        {
+            let signed = if negative {
+                (magnitude as i128).wrapping_neg()
+            } else {
+                magnitude as i128
+            };
+            return if ty == rt.ty(BuiltinType::Int) {
+                from_i128(rt, signed)
+            } else {
+                allocate_inline(rt, ty, signed)
+            };
+        }
+    }
+
+    let capacity = (digits.len() * 30).div_ceil(64);
+    if capacity <= MEDIUM_LIMBS {
+        let object = allocate_magnitude(rt, ty, capacity)?;
+        // SAFETY: this fresh allocation has room for `capacity` words and isn't published.
+        let out = unsafe { tail(object, capacity) };
+        let mut count = 0;
+        unpack_30bit_digits::<64>(digits, |word| {
+            out[count] = word;
+            count += 1;
+        });
+        let len = if out[count - 1] == 0 {
+            count - 1
+        } else {
+            count
+        };
+        set_magnitude(object, negative, len);
+        return Ok(object.value(rt));
+    }
+
+    let mut words = Vec::with_capacity((digits.len() * 30).div_ceil(32));
+    unpack_30bit_digits::<32>(digits, |word| words.push(word as u32));
+    let sign = if negative { Sign::Minus } else { Sign::Plus };
+    allocate_wide(rt, ty, Integer::new(sign, words))
+}
+
+fn unpack_30bit_digits<const WIDTH: u32>(digits: &[u32], mut write: impl FnMut(u64)) {
+    let mut pending = 0_u128;
+    let mut bits = 0;
+    for &digit in digits {
+        pending |= u128::from(digit) << bits;
+        bits += 30;
+        if bits >= WIDTH {
+            let word = pending as u64;
+            write(if WIDTH == 64 {
+                word
+            } else {
+                u64::from(word as u32)
+            });
+            pending >>= WIDTH;
+            bits -= WIDTH;
+        }
+    }
+    if bits != 0 {
+        write(pending as u64);
+    }
+}
+
 /// The order of two exact ints (immediate or `BigInt`-tagged) when it needs no allocation:
 /// both fit `i128`. `None` for other operands or a value outside `i128`.
 #[inline]
@@ -482,11 +606,12 @@ pub fn repr(rt: &mut Rt, value: Value) -> PyResult<Value> {
     if let Some(small) = small(value) {
         return small_repr(rt, small);
     }
-    if rt.int_max_str_digits != 0
+    let limit = rt.shared().int_max_str_digits;
+    if limit != 0
         && u128::from(with_big(value, Integer::bits).saturating_sub(1)) * 1233 / 4096
-            > rt.int_max_str_digits as u128
+            > limit as u128
     {
-        check_digit_limit(rt, rt.int_max_str_digits + 1, DigitDirection::Output)?;
+        check_digit_limit(rt, limit + 1, DigitDirection::Output)?;
     }
     let text = decimal_text(value);
     check_digit_limit(
@@ -664,7 +789,7 @@ enum DigitDirection {
 }
 
 fn check_digit_limit(rt: &mut Rt, digits: usize, direction: DigitDirection) -> PyResult<()> {
-    let limit = rt.int_max_str_digits;
+    let limit = rt.shared.get_mut().int_max_str_digits;
     if limit != 0 && digits > limit {
         let message = match direction {
             DigitDirection::Input => format!(

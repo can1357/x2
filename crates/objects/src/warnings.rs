@@ -33,7 +33,7 @@ const CALLER: usize = 1;
 impl Rt {
     /// Installs the warning hook (`builtins`, at startup).
     pub const fn set_warning_hook(&mut self, hook: WarningHook) {
-        self.warning_hook = Some(hook);
+        self.shared.get_mut().warning_hook = Some(hook);
     }
 
     /// Issues a warning of the builtin category `category`; see [`WarningHook`]. Without a
@@ -50,7 +50,7 @@ impl Rt {
         message: &str,
         stacklevel: usize,
     ) -> PyResult<()> {
-        let Some(hook) = self.warning_hook else {
+        let Some(hook) = self.shared.get_mut().warning_hook else {
             return Ok(());
         };
         let category = category.value(self);
@@ -61,12 +61,12 @@ impl Rt {
     /// runtime issues `BytesWarning`s when it is nonzero; whether they become errors is the
     /// filters' business (`builtins` adds `error::BytesWarning` for `-bb`).
     pub const fn set_bytes_warning(&mut self, level: u8) {
-        self.bytes_warning = level;
+        self.shared.get_mut().bytes_warning = level;
     }
 
     /// The `-b` level; see [`Rt::set_bytes_warning`].
     pub const fn bytes_warning(&self) -> u8 {
-        self.bytes_warning
+        self.shared.get().bytes_warning
     }
 }
 

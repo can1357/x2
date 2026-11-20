@@ -44,14 +44,62 @@ pub enum Change {
 
 /// Recomputes every slot of `ty` from its MRO and the flags derived from them.
 pub fn refresh(rt: &Rt, ty: Gc<Type>) {
-    for &slot in Slot::ALL {
-        refresh_slot(rt, ty, slot);
+    let mut table = [Value::MISSING; Slot::COUNT];
+    for class in mro::mro_types(ty) {
+        let Some(namespace) = Gc::<Dict>::downcast(class.dict.get()) else {
+            continue;
+        };
+        if dict::has_only_exact_str_keys(&namespace) {
+            // Walk the keys that exist instead of probing every dunder at every MRO level.
+            let mut cursor = 0;
+            while let Some((key, value)) = dict::next_item(namespace, &mut cursor) {
+                if let Some(key) = Gc::<Str>::exact(key)
+                    && let Some(bytes) = key.narrow()
+                    && bytes.starts_with(b"__")
+                    && let Ok(text) = core::str::from_utf8(bytes)
+                    && let Some(slot) = Slot::from_dunder(text)
+                    && table[slot as usize].is_missing()
+                {
+                    table[slot as usize] = value;
+                }
+            }
+        } else {
+            // String subclasses can have unconventional hashes or multiple keys with
+            // identical text. Let the normal namespace probe decide which key wins.
+            for &slot in Slot::ALL {
+                if table[slot as usize].is_missing()
+                    && let Some(name) = Gc::<Str>::downcast(rt.name(slot.name()))
+                    && let Some(value) = dict::get_str(namespace, name)
+                {
+                    table[slot as usize] = value;
+                }
+            }
+        }
+    }
+    table[Slot::New as usize] = resolve_new(rt, ty, table[Slot::New as usize]);
+    for (&slot, value) in Slot::ALL.iter().zip(table) {
+        let cell = &ty.slots[slot as usize];
+        if cell.get() != value {
+            if value.is_heap() {
+                ty.set_slot(rt, slot, value);
+            } else {
+                cell.set_immediate(value);
+            }
+        }
     }
     derive_flags(rt, ty);
 }
 
-/// Recomputes one slot of `ty` from its MRO.
-///
+fn refresh_slot(rt: &Rt, ty: Gc<Type>, slot: Slot) {
+    let found = mro::lookup_name(rt, ty, slot.name()).unwrap_or(Value::MISSING);
+    let value = if slot == Slot::New {
+        resolve_new(rt, ty, found)
+    } else {
+        found
+    };
+    ty.set_slot(rt, slot, value);
+}
+
 /// A heap class whose `__new__` lookup finds a builtin `__new__` inherited from a base
 /// keeps its `__base__`'s slot instead, as CPython's `update_one_slot` keeps the inherited
 /// `tp_new` for a `tp_new_wrapper`: the builtin found may belong to a base other than the
@@ -62,22 +110,17 @@ pub fn refresh(rt: &Rt, ty: Gc<Type>) {
 /// The result reads `__base__`'s slot, so it holds once that slot is current: a new class is
 /// refreshed after its existing bases, and [`type_modified`] refreshes a class before its
 /// subclasses, revisiting each subclass after every refreshed base it lists under.
-fn refresh_slot(rt: &Rt, ty: Gc<Type>, slot: Slot) {
-    let name = Gc::<Str>::downcast(rt.name(slot.name()));
-    let mut found = name.and_then(|name| mro::lookup(ty, name));
-    if slot == Slot::New
-        && ty.has_flags(TypeFlags::HEAP_TYPE)
-        && let Some(name) = name
+fn resolve_new(rt: &Rt, ty: Gc<Type>, found: Value) -> Value {
+    if ty.has_flags(TypeFlags::HEAP_TYPE)
         && let Some(base) = ty.base.get()
         && let Some(inherited) = base.slot(Slot::New)
-        && found
-            .and_then(descr::native_def)
-            .is_some_and(|def| matches!(def.kind, MethodKind::New(_)))
-        && Gc::<Dict>::downcast(ty.dict.get()).is_none_or(|own| dict::get_str(own, name).is_none())
+        && descr::native_def(found).is_some_and(|def| matches!(def.kind, MethodKind::New(_)))
+        && let Some(name) = Gc::<Str>::downcast(rt.name(Name::New))
+        && mro::own_attribute(ty, name).is_none()
     {
-        found = Some(inherited);
+        return inherited;
     }
-    ty.set_slot(rt, slot, found.unwrap_or(Value::MISSING));
+    found
 }
 
 /// Sets the slot-derived flags of `ty` (contract §5.1) from its current slot table.
@@ -143,8 +186,8 @@ pub fn type_modified(rt: &mut Rt, ty: Gc<Type>, change: Change) -> PyResult<()> 
     let mut index = 0;
     // Nothing here runs Python code or adds a subclass, so positions in the row are stable
     // (a collection only clears entries).
-    while index < rt.subclasses.row_len(ty) {
-        if let Some(subclass) = rt.subclasses.get(ty, index) {
+    while index < rt.shared.get_mut().subclasses.row_len(ty) {
+        if let Some(subclass) = rt.shared.get_mut().subclasses.get(ty, index) {
             type_modified(rt, subclass, change)?;
         }
         index += 1;

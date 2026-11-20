@@ -21,6 +21,22 @@ use crate::{bytes, numeric, typeops};
 
 fn int_new(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
     let cls_type = Gc::<Type>::downcast(cls).expect("class receiver");
+    let value = parse_new(rt, cls_type, args, kwnames)?;
+    if cls_type.c_sizes.get().is_some()
+        && let Some(hooks) = rt.capi_hooks()
+    {
+        return (hooks.new_c_long)(rt, cls_type, value);
+    }
+    subclass(rt, cls_type, value)
+}
+
+/// Parses the arguments to `int.__new__` into an exact integer before allocating a subtype.
+pub fn parse_new(
+    rt: &mut Rt,
+    cls_type: Gc<Type>,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
     if cls_type == rt.ty(BuiltinType::Bool) {
         return Err(rt.raise(
             Exc::TypeError,
@@ -91,7 +107,7 @@ fn int_new(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyResult<
     } else {
         number::to_int(rt, value)?
     };
-    subclass(rt, cls_type, result)
+    to_exact(rt, result)
 }
 
 fn parse_base(rt: &mut Rt, base: Value) -> PyResult<u32> {

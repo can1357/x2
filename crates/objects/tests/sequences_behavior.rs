@@ -80,7 +80,7 @@ fn extended_slices_assignment_deletion_and_aliasing() {
     let replacement = tuple::from_slice(rt, &[integer(8), integer(9), integer(10)]).expect("tuple");
     list::setitem(rt, list, key, replacement).expect("extended assignment");
     assert_eq!(repr_text(rt, value), "[10, 1, 9, 3, 8]");
-    let empty = rt.consts.empty_tuple;
+    let empty = rt.shared().consts.empty_tuple;
     let _ = list::setitem(rt, list, key, empty).expect_err("mismatch");
     assert_eq!(
         support::describe_pending(rt),
@@ -190,7 +190,7 @@ fn tuple_slice_preserves_elements_across_allocations_and_collection() {
     assert_eq!(support::text(unrelated), "unrelated allocation");
     assert_eq!(items, &[child, Value::TRUE, integer(7)]);
     assert_eq!(support::text(items[0]), "tuple-view-😀");
-    let empty = Gc::<Tuple>::downcast(rt.consts.empty_tuple).expect("empty tuple");
+    let empty = Gc::<Tuple>::downcast(rt.shared().consts.empty_tuple).expect("empty tuple");
     assert!(tuple::as_slice(&empty).is_empty());
     runtime.verify_heap();
 }
@@ -200,7 +200,7 @@ fn construction_private_tuples_start_with_none_and_support_cyclic_loading() {
     let mut runtime = support::Runtime::new();
     let rt = &mut *runtime;
     let empty = tuple::new_uninitialized(rt, 0).expect("empty tuple");
-    assert_eq!(empty.value(rt), rt.consts.empty_tuple);
+    assert_eq!(empty.value(rt), rt.shared().consts.empty_tuple);
     let tuple = tuple::new_uninitialized(rt, 2).expect("construction storage");
     assert_eq!(tuple::item(tuple, 0), Value::NONE);
     assert_eq!(tuple::item(tuple, 1), Value::NONE);
@@ -232,7 +232,7 @@ fn tuple_hash_numeric_equivalence_and_singleton_reuse() {
     );
     assert_eq!(
         tuple::from_slice(rt, &[]).expect("empty"),
-        rt.consts.empty_tuple
+        rt.shared().consts.empty_tuple
     );
     let slice = slice::new(rt, integer(1), integer(2), integer(3)).expect("slice");
     assert_eq!(
@@ -435,12 +435,24 @@ static FIRST_KEY: MethodDef = MethodDef::method("first", NativeFn::OneArg(first_
 fn reverse_sort_is_stable_without_comparing_payloads() {
     let mut runtime = support::Runtime::new();
     let rt = &mut *runtime;
-    support::with_roots(rt, 5, |rt, roots| {
-        roots[0] = tuple::from_slice(rt, &[integer(1), Value::NONE]).expect("pair");
-        roots[1] = tuple::from_slice(rt, &[integer(0), Value::NONE]).expect("pair");
-        roots[2] = tuple::from_slice(rt, &[integer(1), Value::TRUE]).expect("pair");
-        roots[3] = tuple::from_slice(rt, &[integer(1), integer(9)]).expect("pair");
-        roots[4] = list::from_slice(rt, &roots[..4]).expect("list");
+    abi::rooted(rt, 5, |rt, roots| {
+        roots.set(
+            0,
+            tuple::from_slice(rt, &[integer(1), Value::NONE]).expect("pair"),
+        );
+        roots.set(
+            1,
+            tuple::from_slice(rt, &[integer(0), Value::NONE]).expect("pair"),
+        );
+        roots.set(
+            2,
+            tuple::from_slice(rt, &[integer(1), Value::TRUE]).expect("pair"),
+        );
+        roots.set(
+            3,
+            tuple::from_slice(rt, &[integer(1), integer(9)]).expect("pair"),
+        );
+        roots.set(4, list::from_slice(rt, &roots[..4]).expect("list"));
         let key = descr::new_native_function(rt, &FIRST_KEY, Value::NONE).expect("key");
         let list = Gc::<List>::downcast(roots[4]).expect("list");
         list::sort(rt, list, key, true).expect("stable sort");
