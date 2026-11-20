@@ -7,10 +7,10 @@
 //!   and prints one `parse-throughput` line; Gate 1 reads it.
 //! - Everything else is a CPython-style command line (`x2 [options] FILE.py|-m MOD|-c CMD|-
 //!   [args...]`) parsed by `vm::program::parse_command_line`, which also takes the
-//!   interpreter flags (`--driver=match|threaded`, `--gc-stress`, `--gc-verify`, `--gc-stats`,
-//!   `--no-quicken`, `--deopt-stress`, `--deopt-seed=N`, `--cache-stats`, `--step-reenter`,
-//!   `--hot-loop=N`, `--hot-func=N`, `--no-hot`, `--record[=FILE]`); the exit status is the
-//!   program's.
+//!   interpreter flags (`--driver=match|threaded`, `--gc-stress`, `--gc-at=N`, `--gc-verify`,
+//!   `--gc-stats`, `--no-quicken`, `--deopt-stress`, `--deopt-seed=N`, `--cache-stats`,
+//!   `--step-reenter`, `--hot-loop=N`, `--hot-func=N`, `--no-hot`, `--record[=FILE]`);
+//!   the exit status is the program's.
 
 use std::env;
 use std::ffi::OsString;
@@ -27,7 +27,7 @@ use compiler::{compile, disassemble, dump_live};
 use frontend::ast::Mode;
 use frontend::dump::{DumpKind, dump};
 use frontend::{SyntaxError, lex, parse, symtable};
-use vm::{VmThread, program};
+use vm::{Interpreter, program};
 
 const USAGE: &str = "usage: x2 --dump=tokens|ast|ast-pos|sym|bc|live FILE.py\n       x2 --parse-throughput FILE.py...";
 
@@ -216,39 +216,40 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let mut vm = match VmThread::new(invocation.config) {
-        Ok(vm) => vm,
+    let mut interp = match Interpreter::new(invocation.config) {
+        Ok(interp) => interp,
         Err(error) => {
             eprintln!("x2: {error}");
             return ExitCode::FAILURE;
         }
     };
+    let vm = interp.main_context_mut();
     let options = builtins::InstallOptions {
         argv: invocation.argv.clone(),
         path: Some(invocation.path.clone()),
         bytes_warning: invocation.bytes_warning,
         warnoptions: invocation.warnoptions.clone(),
     };
-    if program::configure(&mut vm, &invocation).is_err()
-        || builtins::install_with_options(&mut vm, &options).is_err()
+    if program::configure(vm, &invocation).is_err()
+        || builtins::install_with_options(vm, &options).is_err()
         || (os_tail.iter().any(|arg| arg.to_str().is_none())
-            && program::decode_os_argv(&mut vm, os_tail).is_err())
+            && program::decode_os_argv(vm, os_tail).is_err())
     {
         let exception = vm.rt.take_exception();
-        eprint!("{}", vm::traceback::format_exception(&mut vm, exception));
+        eprint!("{}", vm::traceback::format_exception(vm, exception));
         return ExitCode::FAILURE;
     }
     capi::context::set_context_hooks(&CAPI_CONTEXT_HOOKS);
     capi::pyos::set_os_hooks(&CAPI_OS_HOOKS);
-    jit::install(&mut vm);
+    jit::install(vm);
     vm::interpreters::set_new_interpreter_hook(|vm| {
         jit::install(vm);
     });
     // The remote-debugging channel (ADR 0122): `sys.remote_exec` and `_remote_debugging`.
-    builtins::stdlib::remote_debugging::start_listener(&mut vm);
-    let status = program::run(&mut vm, &invocation.target);
+    builtins::stdlib::remote_debugging::start_listener(vm);
+    let status = program::run(vm, &invocation.target);
     builtins::stdlib::remote_debugging::stop_listener();
-    drop(vm);
+    drop(interp);
     if program::unhandled_keyboard_interrupt() {
         return ExitCode::from(program::exit_via_sigint());
     }

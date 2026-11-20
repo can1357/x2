@@ -19,6 +19,7 @@ vm.workspace = true
 
 [dev-dependencies]
 libc.workspace = true
+gc.workspace = true
 
 [lints]
 workspace = true

@@ -9,6 +9,8 @@ mod support;
 use std::path::PathBuf;
 use std::process::Command;
 
+use vm::{Interpreter, VmConfig, program};
+
 /// `s[::-1]` under recording: the recorder's `BUILD_SLICE` hook allocates its constant slice
 /// before the instruction runs.
 const SLICES: &str = r#"
@@ -39,16 +41,17 @@ print(siter1())
 "#;
 
 /// A module-level `enumerate` loop whose rows go straight into the `UNPACK` targets (the
-/// fused `ITER_NEXT_NATIVE`), under collections at every allocation.
+/// fused `ITER_NEXT_NATIVE`), under collections at every allocation. The first row
+/// specializes the site; subsequent rows cover the fused back edge and read both targets.
 const ROWS: &str = r"
 total = 0
 out = ''
-s = 'abcdefghij' * 30
+s = 'abcdefghijkl'
 for k, ch in enumerate(reversed(s)):
     if k % 3 == 0:
         out += ch
     total += k
-print(total, len(out))
+assert (total, out) == (66, 'lifc'), (total, out)
 ";
 
 fn run(flags: &[&str], source: &str, name: &str) -> String {
@@ -109,23 +112,34 @@ fn the_fuzz_replay_keeps_the_rows_targets() {
 
 #[test]
 fn a_poll_after_a_fused_row_keeps_the_rows_targets() {
-    for flags in [
-        &["--gc-stress", "--gc-verify", "--jit=off", "--baseline=off"][..],
-        &[
-            "--gc-stress",
-            "--gc-verify",
-            "--jit=off",
-            "--baseline=off",
-            "--hot-loop=1",
-        ][..],
-        &[
-            "--gc-stress",
-            "--gc-verify",
-            "--jit=on",
-            "--jit-hotloop=3",
-            "--baseline=off",
-        ][..],
+    let path = std::env::temp_dir().join(format!("x2_stale_pc_rows_{}.py", std::process::id()));
+    std::fs::write(&path, ROWS).expect("write the program");
+    let config = VmConfig {
+        gc_verify: true,
+        hash_seed: Some(0),
+        ..VmConfig::default()
+    };
+    for config in [
+        config,
+        VmConfig {
+            hot_loop: 1,
+            ..config
+        },
+        VmConfig {
+            jit: true,
+            jit_hotloop: 3,
+            ..config
+        },
     ] {
-        assert_eq!(run(flags, ROWS, "rows"), "44850 100\n");
+        let mut interp = Interpreter::new(config).expect("start the interpreter");
+        let vm = interp.main_context_mut();
+        builtins::install(vm).expect("install builtins");
+        // Record at the hot poll, but never run compiled code in place of the fused opcode.
+        assert_eq!(jit::install_without_backend(vm), config.jit);
+        // Bootstrapping is not part of the regression; stress the module that exercises it.
+        vm.rt.heap_mut().set_stress(gc::Stress::On);
+        let status = program::run_file(vm, path.to_str().expect("UTF-8 test path"));
+        assert_eq!(status, 0, "{config:?}");
     }
+    let _ = std::fs::remove_file(&path);
 }
