@@ -34,7 +34,8 @@ exception propagates), `errno`/`check`/`check_size` (read errno inside the closu
 `HeldBytes` (a `y*` argument pinned or copied for the closure), `Detached` (non-`Send` interior
 state for the closure) and `NativeMutex`/`NativeGuard` (per-object lock taken under the GIL whose
 contended wait releases it; `try_lock`, `lock`, `lock_until`, `held_here`, `unlocked`). Closures
-touch no `Value`, heap object, `Rt` or payload cell; callers re-read object state afterwards and
+touch no `Value`, heap object, `Rt` or payload cell. The calling thread resumes its own stable
+block (ADR 0173); callers re-read shared object state afterwards and
 release every `PinnedView`/`HeldBytes` on every path. Which calls release is catalogued in
 docs/design/threads.md §5.5; codec, hash and buffered/text stream objects hold a `NativeMutex`
 (§5.4): a second thread waits, the same thread re-entering a buffered stream raises
@@ -181,6 +182,10 @@ Files: `crates/builtins/src/stdlib/{unicodedata,json,csv,cmath,statistics,queue}
 `set(dir(posix))` on macOS equals the oracle's. `time`, `_signal`, `errno` and `_stat` also
 match by name. The audit's additions are in `stdlib/posix/{process,vectored,metadata,terminal,
 paths,linux}.rs`, plus `statvfs_result`/`waitid_result` in `records.rs`.
+
+`posix.cpu_count()` uses the interpreter's configured CPU count before consulting the OS.
+`sys._get_cpu_count_config()` exposes that value (or `-1`), so the standard library's
+`os.process_cpu_count()` aliases `os.cpu_count()` when overridden rather than using affinity.
 
 - Signatures follow the clinic definitions. Positional-only functions bind through
   `stdlib/clinic.rs` (`pread expected 3 arguments, got 2`). Keyword-capable ones use `posix`'s
@@ -398,11 +403,13 @@ context that loaded them.
 
 ## `_interpreters`, `_interpqueues` and `_interpchannels` (ADR 0089)
 
-`stdlib/interpreters.rs` and `stdlib/interpqueues.rs`, CPython 3.15.2's
-`Modules/_interpretersmodule.c`, `_interpqueuesmodule.c` and `Python/crossinterp.c`. Each module is
-a Rust core plus a Python layer compiled from a string at module creation (`<frozen _interpreters>`,
-`<frozen _interpqueues>`) holding the argument checks, the exception classes (`__module__`
-`concurrent.interpreters`), config namespaces and the object encoding.
+`stdlib/{interpreters,interpqueues,interpchannels}.rs` port CPython's subinterpreter modules.
+The bundled Python sources in `stdlib/interp_glue/` hold argument checks, exception classes,
+config namespaces and object encoding. At build time x2 compiles and verifies their bytecode
+with the `<frozen NAME>` filenames. Each interpreter loads fresh code objects and executes the
+glue through `builtins.exec`. If audit hooks are active, either builtin is replaced, the
+caller's normal `compile()` options differ, or native stack space is low, initialization
+uses `builtins.compile` on the same bundled source.
 
 - **Wire values.** Only `None`, `bool`, `int`, `float`, `str` (lone surrogates kept), `bytes` and
   tuples of them cross heaps, copied into `interpreters::XiData` in the source interpreter and

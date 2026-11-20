@@ -7,7 +7,7 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
-use abi::{GcHeader, Value};
+use abi::{GcHeader, Value, rooted};
 use objects::layout::object_of;
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
@@ -22,7 +22,7 @@ use super::stginfo::{self, Param};
 use super::{
     ARGUMENT_ERROR, ARRAY, ARRAY_TYPE, CARG, FUNCFLAG_CDECL, FUNCFLAG_PYTHONAPI,
     FUNCFLAG_USE_ERRNO, FUNCPTR, FUNCPTR_TYPE, MAX_ARGCOUNT, POINTER, POINTER_TYPE, cdata,
-    registered, rooted,
+    registered,
 };
 
 /// Bytes of a converted argument value (CPython's `union result`).
@@ -544,15 +544,15 @@ pub fn callproc(
     }
     let converters = Gc::<tuple::Tuple>::downcast(converters);
     let argtype_count = converters.map_or(0, tuple::len);
-    super::rooted_slots(rt, count, |rt, keeps| {
+    rooted(rt, count, |rt, keeps| {
         let mut converted: Vec<Argument> = Vec::with_capacity(count);
-        for (index, slot) in keeps.iter_mut().enumerate() {
+        for (index, slot) in keeps.cells().iter().enumerate() {
             let argument = tuple::item(arguments, index);
             let result = match converters.filter(|_| index < argtype_count) {
                 Some(converters) => {
                     let converter = tuple::item(converters, index);
                     pycall::call(rt, converter, &[argument], Value::NONE).and_then(|value| {
-                        *slot = value;
+                        slot.set(value);
                         conv_param(rt, value, index + 1)
                     })
                 }
@@ -567,7 +567,7 @@ pub fn callproc(
                 ));
             };
             if !keep.is_unbound() {
-                *slot = keep;
+                slot.set(keep);
             }
             converted.push(converted_argument);
         }
@@ -889,9 +889,9 @@ fn from_dll(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
     }
     let name = function_name(rt, tuple::item(spec, 0))?;
     let dll = tuple::item(spec, 1);
-    rooted::<3, _>(rt, |rt, values| {
-        values[0] = spec.value(rt);
-        values[1] = string::from_str(rt, &name)?;
+    rooted(rt, 3, |rt, values| {
+        values.set(0, spec.value(rt));
+        values.set(1, string::from_str(rt, &name)?);
         super::audit(rt, "ctypes.dlsym", &[dll, values[1]])?;
         let handle = super::getattr(rt, dll, "_handle")?;
         if !fields::is_int(rt, handle) {
@@ -927,7 +927,7 @@ fn from_dll(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<Value> {
             return Err(rt.raise(Exc::AttributeError, format!("function '{name}' not found")));
         }
         validate_paramflags(rt, class, paramflags, Value::UNBOUND)?;
-        values[2] = cdata::generic_new(rt, class)?;
+        values.set(2, cdata::generic_new(rt, class)?);
         let function = values[2];
         let data = cdata::get(&function).expect("CData");
         data.store(rt, &data.func.paramflags, paramflags);
@@ -977,12 +977,12 @@ fn funcptr_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyR
         ));
     };
     let argtypes = stginfo::sequence_fast(rt, info.argtypes.get(), "argtypes must be a sequence")?;
-    rooted::<2, _>(rt, |rt, values| {
+    rooted(rt, 2, |rt, values| {
         let argtypes = argtypes.value(rt);
-        values[0] =
+        let thunk =
             super::callback::alloc(rt, callable, argtypes, info.restype.get(), info.flags.get())?;
-        let thunk = values[0];
-        values[1] = cdata::generic_new(rt, class)?;
+        values.set(0, thunk);
+        values.set(1, cdata::generic_new(rt, class)?);
         let function = values[1];
         let data = cdata::get(&function).expect("CData");
         data.store(rt, &data.func.callable, callable);
@@ -1073,10 +1073,10 @@ fn build_callargs(
     let mut inoutmask = 0;
     let mut results = 0;
     let mut consumed = 0;
-    let arguments = super::rooted_slots(rt, count + 1, |rt, values| {
-        let (slots, rest) = values.split_at_mut(count);
-        rest[0] = types.value(rt);
-        for (index, slot) in slots.iter_mut().enumerate() {
+    let arguments = rooted(rt, count + 1, |rt, values| {
+        let (mut slots, mut rest) = values.split_at_mut(count);
+        rest.set(0, types.value(rt));
+        for (index, slot) in slots.cells().iter().enumerate() {
             let item = Gc::<tuple::Tuple>::downcast(tuple::item(flags, index))
                 .expect("validated paramflags");
             let size = tuple::len(item);
@@ -1094,22 +1094,29 @@ fn build_callargs(
             let bit = 1_u64 << index;
             match flag & (PARAMFLAG_FIN | PARAMFLAG_FOUT | PARAMFLAG_FLCID) {
                 0x5 => {
-                    *slot = if default.is_unbound() {
+                    slot.set(if default.is_unbound() {
                         Value::int(0).expect("small")
                     } else {
                         default
-                    };
+                    });
                 }
                 0x3 | 0 | PARAMFLAG_FIN => {
                     if flag & 0x3 == 0x3 {
                         inoutmask |= bit;
                         results += 1;
                     }
-                    *slot = get_arg(rt, &mut consumed, name, default, positional, keywords)?;
+                    slot.set(get_arg(
+                        rt,
+                        &mut consumed,
+                        name,
+                        default,
+                        positional,
+                        keywords,
+                    )?);
                 }
                 PARAMFLAG_FOUT => {
                     if !default.is_unbound() {
-                        *slot = default;
+                        slot.set(default);
                         outmask |= bit;
                         results += 1;
                         continue;
@@ -1133,7 +1140,7 @@ fn build_callargs(
                     } else {
                         info.proto.get()
                     };
-                    *slot = pycall::call(rt, constructor, &[], Value::NONE)?;
+                    slot.set(pycall::call(rt, constructor, &[], Value::NONE)?);
                     outmask |= bit;
                     results += 1;
                 }
@@ -1152,7 +1159,7 @@ fn build_callargs(
                 format!("call takes exactly {consumed} arguments ({actual} given)"),
             ));
         }
-        tuple::from_slice(rt, slots)
+        tuple::from_slice(rt, &slots)
     })?;
     Ok(CallArgs {
         arguments,
@@ -1168,7 +1175,7 @@ fn build_result(rt: &mut Rt, result: Value, call: &CallArgs) -> PyResult<Value> 
         return Ok(result);
     }
     let arguments = Gc::<tuple::Tuple>::downcast(call.arguments).expect("callargs tuple");
-    super::rooted_slots(rt, call.results, |rt, values| {
+    rooted(rt, call.results, |rt, values| {
         let mut index = 0;
         for position in 0..tuple::len(arguments).min(64) {
             let bit = 1_u64 << position;
@@ -1184,7 +1191,7 @@ fn build_result(rt: &mut Rt, result: Value, call: &CallArgs) -> PyResult<Value> 
             if call.results == 1 {
                 return Ok(value);
             }
-            values[index] = value;
+            values.set(index, value);
             index += 1;
             if index == call.results {
                 break;
@@ -1214,8 +1221,8 @@ fn funcptr_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
     let positional = &args[..args.len() - keyword_count];
     let keywords = names.map(|names| (names, &args[args.len() - keyword_count..]));
     let call = build_callargs(rt, this, argtypes, positional, keywords)?;
-    rooted::<2, _>(rt, |rt, values| {
-        values[0] = call.arguments;
+    rooted(rt, 2, |rt, values| {
+        values.set(0, call.arguments);
         let arguments = Gc::<tuple::Tuple>::downcast(call.arguments).expect("tuple");
         if let Some(converters) = Gc::<tuple::Tuple>::downcast(converters) {
             let required = tuple::len(converters);
@@ -1240,7 +1247,7 @@ fn funcptr_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
                 ));
             }
         }
-        values[1] = callproc(
+        let result = callproc(
             rt,
             function.cast(),
             call.arguments,
@@ -1249,6 +1256,7 @@ fn funcptr_call(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
             restype,
             checker,
         )?;
+        values.set(1, result);
         if !errcheck.is_unbound() {
             let checked = pycall::call(
                 rt,

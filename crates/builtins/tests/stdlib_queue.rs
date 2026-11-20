@@ -13,10 +13,11 @@ use objects::{Gc, dict, intern};
 use vm::{VmThread, call, function};
 
 fn execute(gc_stress: bool, source: &str) {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, gc_stress));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm::import::register_native(&mut vm, "_queue", builtins::stdlib::queue::init);
-    run(&mut vm, source);
+    let mut interp = support::start(support::config(vm::Driver::Match, false, gc_stress));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    vm::import::register_native(vm, "_queue", builtins::stdlib::queue::init);
+    run(vm, source);
 }
 
 fn run(vm: &mut VmThread, source: &str) {

@@ -327,7 +327,7 @@ fn reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let items = attribute::getattr(rt, this, name)?;
     let items = call::call(rt, items, &[], Value::NONE)?;
     let iterator = container::iter(rt, items)?;
-    let empty = rt.consts.empty_tuple;
+    let empty = rt.shared().consts.empty_tuple;
     tuple::from_slice(rt, &[class, empty, state, Value::NONE, iterator])
 }
 

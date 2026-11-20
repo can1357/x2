@@ -2,27 +2,26 @@
 //!
 //! POSIX dispositions are process-global. This atomic-only bridge is the explicit
 //! exception to per-interpreter state: Python values and saved dispositions live in
-//! the owning VM. Readers guard the poll pointer until exit has detached it.
+//! the owning interpreter. Readers guard the interpreter and its current main thread.
 
 use std::ptr;
-use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
-};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 
 use abi::Thread;
+use vm::Interpreter;
+use vm::threads::ThreadReaders;
 
-static OWNER: AtomicUsize = AtomicUsize::new(0);
-static POLL: AtomicPtr<AtomicU32> = AtomicPtr::new(ptr::null_mut());
-static READERS: AtomicUsize = AtomicUsize::new(0);
+static OWNER: AtomicPtr<Interpreter> = AtomicPtr::new(ptr::null_mut());
+static TARGET: AtomicPtr<Interpreter> = AtomicPtr::new(ptr::null_mut());
 static PENDING: AtomicU64 = AtomicU64::new(0);
 static WAKEUP_FD: AtomicI32 = AtomicI32::new(-1);
 static WAKEUP_WARN: AtomicBool = AtomicBool::new(true);
 static WAKEUP_ERROR: AtomicI32 = AtomicI32::new(0);
 
-/// Claims process-wide delivery for a boxed VM's stable poll word.
-pub(super) fn claim(poll: *mut AtomicU32) -> bool {
+/// Claims process-wide delivery for an interpreter.
+pub(super) fn claim(interp: *mut Interpreter) -> bool {
     if OWNER
-        .compare_exchange(0, poll as usize, Ordering::SeqCst, Ordering::SeqCst)
+        .compare_exchange(ptr::null_mut(), interp, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         return false;
@@ -30,26 +29,22 @@ pub(super) fn claim(poll: *mut AtomicU32) -> bool {
     PENDING.store(0, Ordering::Relaxed);
     WAKEUP_FD.store(-1, Ordering::Relaxed);
     WAKEUP_ERROR.store(0, Ordering::Relaxed);
-    POLL.store(poll, Ordering::SeqCst);
+    TARGET.store(interp, Ordering::SeqCst);
     true
 }
 
-/// Tests process-signal ownership without following the poll pointer.
-pub(super) fn owns(poll: *const AtomicU32) -> bool {
-    OWNER.load(Ordering::SeqCst) == poll as usize
+/// Tests process-signal ownership without dereferencing the interpreter.
+pub(super) fn owns(interp: *mut Interpreter) -> bool {
+    OWNER.load(Ordering::SeqCst) == interp
 }
 
-/// Detaches the owner's poll pointer and waits for in-flight C handlers.
-pub(super) fn detach(poll: *const AtomicU32) -> bool {
-    if !owns(poll) {
+/// Unpublishes the owner and waits for in-flight C handlers.
+pub(super) fn detach(interp: *mut Interpreter) -> bool {
+    if !owns(interp) {
         return false;
     }
-    POLL.store(ptr::null_mut(), Ordering::SeqCst);
-    // The SeqCst reader increment precedes its pointer load. Once it observes a
-    // non-null pointer, detach cannot reclaim the VM until that reader leaves.
-    while READERS.load(Ordering::SeqCst) != 0 {
-        std::hint::spin_loop();
-    }
+    TARGET.store(ptr::null_mut(), Ordering::SeqCst);
+    ThreadReaders::synchronize();
     true
 }
 
@@ -58,7 +53,7 @@ pub(super) fn release() {
     PENDING.store(0, Ordering::Relaxed);
     WAKEUP_FD.store(-1, Ordering::Relaxed);
     WAKEUP_ERROR.store(0, Ordering::Relaxed);
-    OWNER.store(0, Ordering::SeqCst);
+    OWNER.store(ptr::null_mut(), Ordering::SeqCst);
 }
 
 /// Forgets every signal tripped before a `fork`, in the child: CPython's
@@ -126,15 +121,20 @@ pub(super) fn errno() -> i32 {
 
 /// Trips a validated signal (1..NSIG), requests a safe point and wakes its FD.
 pub(super) fn trip(signum: i32) {
-    READERS.fetch_add(1, Ordering::SeqCst);
-    let poll = POLL.load(Ordering::SeqCst);
-    if !poll.is_null() {
+    let _reader = ThreadReaders::enter();
+    let interp = TARGET.load(Ordering::SeqCst);
+    if !interp.is_null() {
         PENDING.fetch_or(signal_bit(signum), Ordering::Relaxed);
-        // SAFETY: detach waits for READERS before allowing the VM to be destroyed.
-        unsafe { (*poll).fetch_or(Thread::POLL_SIGNAL, Ordering::Relaxed) };
-        // A main thread parked in a lock, join, queue or sleep wait returns and runs the
-        // handler (one atomic load and one system call: async-signal-safe).
-        vm::gil::wake_main();
+        // SAFETY: the read guard keeps the published interpreter and its main state alive.
+        unsafe {
+            let main = (*interp).threads().main();
+            if !main.is_null() {
+                let th = (*main).thread();
+                (*th).poll.fetch_or(Thread::POLL_SIGNAL, Ordering::Relaxed);
+                // Wake this same main thread if it is parked in a native wait.
+                (*main).wake_signal();
+            }
+        }
         let fd = WAKEUP_FD.load(Ordering::Relaxed);
         if fd != -1 {
             let byte = signum as u8;
@@ -157,7 +157,6 @@ pub(super) fn trip(signum: i32) {
             }
         }
     }
-    READERS.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// Async-signal-safe entry point: only atomics, errno access and write(2).

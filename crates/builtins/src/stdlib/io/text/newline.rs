@@ -191,7 +191,7 @@ pub(super) fn getstate(rt: &mut Rt, this: Value) -> PyResult<Value> {
     ready(rt, this)?;
     let delegate = state(&this).delegate.get();
     let (buffer, flags) = if delegate.is_none() {
-        (rt.consts.empty_bytes, Value::int(0).expect("zero"))
+        (rt.shared().consts.empty_bytes, Value::int(0).expect("zero"))
     } else {
         let result = call_method(rt, delegate, "getstate", &[])?;
         let Some(result) = Gc::<tuple::Tuple>::downcast(result) else {

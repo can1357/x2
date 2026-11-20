@@ -15,14 +15,15 @@ enum GcMode {
     Stress,
 }
 
-fn interpreter(mode: GcMode) -> Box<VmThread> {
-    let mut vm = support::start(support::config(
+fn interpreter(mode: GcMode) -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(
         Driver::Match,
         false,
         matches!(mode, GcMode::Stress),
     ));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) -> Value {
@@ -43,9 +44,10 @@ fn run(vm: &mut VmThread, source: &str) -> Value {
 
 #[test]
 fn native_bisection_roots_keys_and_sequence_items_under_gc_stress() {
-    let mut vm = interpreter(GcMode::Stress);
+    let mut interp = interpreter(GcMode::Stress);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _bisect as q
 values = [(1, 'a'), (3, 'c')]
@@ -70,9 +72,10 @@ assert q.bisect_right(Sequence(), 3) == 2
 
 #[test]
 fn stdlib_wrappers_import_with_the_native_primitives() {
-    let mut vm = interpreter(GcMode::Normal);
+    let mut interp = interpreter(GcMode::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import bisect
 import heapq
@@ -91,9 +94,10 @@ assert bisect.bisect([1, 2, 2, 4], 2) == 3
 
 #[test]
 fn native_bisection_preserves_oracle_protocol_order() {
-    let mut vm = interpreter(GcMode::Normal);
+    let mut interp = interpreter(GcMode::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"import _bisect
 import bisect
 import sys
@@ -264,9 +268,10 @@ for function in [bisect.bisect_left, bisect.bisect_right, bisect.insort_left, bi
 /// 3.15.2 does (the program passes there unchanged).
 #[test]
 fn float_search_matches_the_textbook_loops() {
-    let mut vm = interpreter(GcMode::Normal);
+    let mut interp = interpreter(GcMode::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _bisect as q
 def left(a, x):

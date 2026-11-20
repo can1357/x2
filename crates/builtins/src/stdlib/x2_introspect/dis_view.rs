@@ -121,8 +121,12 @@ fn call_method(rt: &mut Rt, obj: Value, name: &'static str, args: &[Value]) -> P
 
 /// `obj` as code x2 compiled: `None` for anything else, stand-ins built from foreign
 /// bytecode included.
-fn compiled(obj: Value) -> Option<Gc<Code>> {
-    Gc::<Code>::downcast(obj).filter(|code| code.stand_in().is_none())
+fn compiled(rt: &mut Rt, obj: Value) -> PyResult<Option<Gc<Code>>> {
+    let code = Gc::<Code>::downcast(obj).filter(|code| code.stand_in().is_none());
+    if let Some(code) = code {
+        vm::code::prepare_rt(rt, code)?;
+    }
+    Ok(code)
 }
 
 /// Raises CPython's error when more than `most` arguments are positional.
@@ -734,6 +738,13 @@ fn project(t: &Tables, ins: &Decoded, rows: &mut Vec<Row>) {
             first("MATCH_CLASS", positional)
         }
         Op::GET_LEN => first("GET_LEN", None),
+        Op::CALL_METHOD
+            if ins
+                .x_payload()
+                .is_some_and(|site| !t.code.call_kwnames(site).is_none()) =>
+        {
+            first("CALL_KW", Some(ins.c as i64))
+        }
         Op::CALL | Op::CALL_METHOD => first("CALL", Some(ins.c as i64)),
         Op::CALL_KW => first("CALL_KW", Some(ins.c as i64)),
         Op::CALL_EX => first("CALL_FUNCTION_EX", None),
@@ -1009,7 +1020,7 @@ pub(super) fn get_instructions(
     )?;
     let module = state_item(rt, "module")?;
     let co = call_method(rt, module, "_get_code_object", &[x])?;
-    let Some(code) = compiled(co) else {
+    let Some(code) = compiled(rt, co)? else {
         let original = state_item(rt, "get_instructions")?;
         return rt.call_kw(original, args, names);
     };
@@ -1047,7 +1058,7 @@ pub(super) fn disassemble(rt: &mut Rt, _: Value, args: &[Value], names: Value) -
         ],
         1,
     )?;
-    let Some(code) = compiled(co) else {
+    let Some(code) = compiled(rt, co)? else {
         let original = state_item(rt, "disassemble")?;
         return rt.call_kw(original, args, names);
     };
@@ -1077,7 +1088,7 @@ pub(super) fn disassemble(rt: &mut Rt, _: Value, args: &[Value], names: Value) -
 /// `dis.Bytecode.__iter__(self)`.
 pub(super) fn bytecode_iter(rt: &mut Rt, _: Value, this: Value) -> PyResult<Value> {
     let co = get(rt, this, "codeobj")?;
-    let Some(code) = compiled(co) else {
+    let Some(code) = compiled(rt, co)? else {
         let original = state_item(rt, "Bytecode.__iter__")?;
         return rt.call(original, &[this]);
     };
@@ -1092,7 +1103,7 @@ pub(super) fn bytecode_iter(rt: &mut Rt, _: Value, this: Value) -> PyResult<Valu
 /// `dis.Bytecode.dis(self)`: the formatted view as a string.
 pub(super) fn bytecode_dis(rt: &mut Rt, _: Value, this: Value) -> PyResult<Value> {
     let co = get(rt, this, "codeobj")?;
-    let Some(code) = compiled(co) else {
+    let Some(code) = compiled(rt, co)? else {
         let original = state_item(rt, "Bytecode.dis")?;
         return rt.call(original, &[this]);
     };
@@ -1144,7 +1155,7 @@ pub(super) fn findlabels(rt: &mut Rt, _: Value, code: Value) -> PyResult<Value> 
 
 /// `dis._parse_exception_table(code)`: x2's handler table ([`exception_entries`]).
 pub(super) fn parse_exception_table(rt: &mut Rt, _: Value, co: Value) -> PyResult<Value> {
-    let Some(code) = compiled(co) else {
+    let Some(code) = compiled(rt, co)? else {
         let original = state_item(rt, "_parse_exception_table")?;
         return rt.call(original, &[co]);
     };
@@ -1156,7 +1167,7 @@ pub(super) fn parse_exception_table(rt: &mut Rt, _: Value, co: Value) -> PyResul
 /// register the previous instruction loaded with a constant (CPython also requires constant
 /// operands), as `modulefinder` scans code.
 pub(super) fn find_imports(rt: &mut Rt, _: Value, co: Value) -> PyResult<Value> {
-    let Some(code) = compiled(co) else {
+    let Some(code) = compiled(rt, co)? else {
         let original = state_item(rt, "_find_imports")?;
         return rt.call(original, &[co]);
     };
@@ -1202,7 +1213,7 @@ pub(super) fn find_imports(rt: &mut Rt, _: Value, co: Value) -> PyResult<Value> 
 
 /// `dis._find_store_names(co)`: the name every `STORE_NAME` and `STORE_GLOBAL` stores to.
 pub(super) fn find_store_names(rt: &mut Rt, _: Value, co: Value) -> PyResult<Value> {
-    let Some(code) = compiled(co) else {
+    let Some(code) = compiled(rt, co)? else {
         let original = state_item(rt, "_find_store_names")?;
         return rt.call(original, &[co]);
     };

@@ -21,14 +21,15 @@ const NATIVE: &[(&str, Init)] = &[
 #[cfg(not(target_os = "macos"))]
 const NATIVE: &[(&str, Init)] = &[("syslog", builtins::stdlib::syslog::init)];
 
-fn interpreter() -> Box<VmThread> {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install_with_options(&mut vm, &builtins::InstallOptions::default())
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+fn interpreter() -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install_with_options(vm, &builtins::InstallOptions::default())
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     for (name, init) in NATIVE {
-        vm::import::register_native(&mut vm, name, *init);
+        vm::import::register_native(vm, name, *init);
     }
-    vm
+    interp
 }
 
 /// Runs `source` as `__main__`, compiled with `filename`; `stress` collects at every
@@ -119,13 +120,15 @@ assert uuid.uuid1() != uuid.uuid1()
 
 #[test]
 fn masks_audit_events_identity_and_argument_rules_match_cpython() {
-    let mut vm = interpreter();
-    run(&mut vm, SYSLOG, "/syslog-tests.py", gc::Stress::Off);
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
+    run(vm, SYSLOG, "/syslog-tests.py", gc::Stress::Off);
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn time_based_uuids_come_from_the_system() {
-    let mut vm = interpreter();
-    run(&mut vm, UUID, "/uuid-tests.py", gc::Stress::Off);
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
+    run(vm, UUID, "/uuid-tests.py", gc::Stress::Off);
 }

@@ -120,10 +120,10 @@ fn print(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult<Valu
         }
     }
     if sep.is_none() {
-        sep = rt.consts.latin1_chars[32];
+        sep = rt.shared().consts.latin1_chars[32];
     }
     if end.is_none() {
-        end = rt.consts.latin1_chars[10];
+        end = rt.shared().consts.latin1_chars[10];
     }
     if !flush
         && let [text] = args[..positional]
@@ -175,7 +175,7 @@ fn traced_print(rt: &mut Rt, args: &[Value], names: Value) -> Option<(Gc<Str>, V
 /// path ([`crate::stdlib::io::exact_write_pair`]), or nothing.
 fn trace_print(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
     let (text, file) = traced_print(rt, args, names)?;
-    let end = Gc::<Str>::exact(rt.consts.latin1_chars[10])?;
+    let end = Gc::<Str>::exact(rt.shared().consts.latin1_chars[10])?;
     crate::stdlib::io::exact_write_pair(rt, file, text, end)
 }
 
@@ -184,7 +184,7 @@ fn probe_print(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> bool {
     let Some((text, file)) = traced_print(rt, args, names) else {
         return false;
     };
-    Gc::<Str>::exact(rt.consts.latin1_chars[10])
+    Gc::<Str>::exact(rt.shared().consts.latin1_chars[10])
         .is_some_and(|end| crate::stdlib::io::exact_pair_fits(rt, file, text, end))
 }
 

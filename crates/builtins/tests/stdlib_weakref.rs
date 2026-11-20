@@ -24,16 +24,18 @@ fn run(vm: &mut VmThread, source: &str) {
         .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
 }
 
-fn interpreter() -> Box<VmThread> {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+fn interpreter() -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 fn check(source: &str) {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     vm.rt.heap_mut().set_stress(gc::Stress::On);
-    run(&mut vm, source);
+    run(vm, source);
 }
 
 const REFERENCES: &str = r#"
@@ -424,6 +426,7 @@ fn dictionary_removal_is_atomic_and_callback_failures_are_unraisable() {
 
 #[test]
 fn unchanged_weakref_and_dependent_stdlib_modules_work() {
-    let mut vm = interpreter();
-    run(&mut vm, STDLIB);
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
+    run(vm, STDLIB);
 }

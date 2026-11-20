@@ -376,7 +376,7 @@ fn set(rt: &Rt, this: Value, index: usize, value: Value) {
 }
 fn caller_module(rt: &mut Rt) -> PyResult<Value> {
     // SAFETY: runtime has a complete published frame or sentinel.
-    let function = unsafe { frame::header(rt.th.base, FUNC_SLOT) };
+    let function = unsafe { frame::header(rt.thread().base, FUNC_SLOT) };
     if function.to_bits() == 0 {
         return string::from_str(rt, "__main__");
     }
@@ -419,7 +419,7 @@ fn new_param(
         ModuleOrigin::Type => Value::UNBOUND,
     };
     let no_default = typing_get(rt, "NoDefault")?;
-    let empty = rt.consts.empty_tuple;
+    let empty = rt.shared().consts.empty_tuple;
     for (index, value) in [
         (NAME, name),
         (MODULE, module),
@@ -633,7 +633,7 @@ fn evaluate_bound(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 fn evaluate_constraints(rt: &mut Rt, this: Value) -> PyResult<Value> {
     if get(rt, this, EVAL_CONSTRAINTS).is_none()
-        && get(rt, this, CONSTRAINTS) == rt.consts.empty_tuple
+        && get(rt, this, CONSTRAINTS) == rt.shared().consts.empty_tuple
     {
         Ok(Value::NONE)
     } else {
@@ -891,7 +891,7 @@ fn typealias(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let ty = type_named(rt, "TypeAliasType")?;
     let result = new_param(rt, ty, args[0], Value::FALSE, ModuleOrigin::Caller)?;
     let params = if args[1].is_none() {
-        rt.consts.empty_tuple
+        rt.shared().consts.empty_tuple
     } else {
         args[1]
     };
@@ -917,7 +917,7 @@ fn typealias_new(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyRe
         2,
     )?;
     let params = if params.is_unbound() {
-        rt.consts.empty_tuple
+        rt.shared().consts.empty_tuple
     } else {
         params
     };
@@ -1086,7 +1086,7 @@ fn unpack_marker(rt: &mut Rt, this: Value) -> PyResult<Value> {
         args
     } else {
         let key = intern::intern_static(rt, "__parameters__")?;
-        attribute::getattr_opt(rt, this, key)?.unwrap_or(rt.consts.empty_tuple)
+        attribute::getattr_opt(rt, this, key)?.unwrap_or_else(|| rt.shared().consts.empty_tuple)
     };
     set(rt, unpack, ORIGIN, this);
     set(rt, unpack, ARGS, args);

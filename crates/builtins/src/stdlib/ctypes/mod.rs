@@ -23,7 +23,7 @@ use core::cell::Cell;
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::ptr;
 
-use abi::{RootRange, Value};
+use abi::{Value, rooted};
 use objects::{
     BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Type, bytes,
     call as pycall, dict, int, intern, number, repr, string, tuple,
@@ -92,15 +92,12 @@ static ARRAY_CACHE: StateKey = StateKey::new("_ctypes.array_cache");
 /// `_ctypes._unpickle`, which `__reduce__` names.
 static UNPICKLE: StateKey = StateKey::new("_ctypes._unpickle");
 
-/// The `VmThread` around a native function's runtime.
-pub(crate) const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: native functions run on the runtime embedded in a `VmThread`.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 /// A registered `_ctypes` type.
 pub(crate) fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
-    vm(rt).registered_type(key).expect("_ctypes initialized")
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(key)
+        .expect("_ctypes initialized")
 }
 
 /// True when `value` is an instance of the registered type `key` (or a subclass).
@@ -114,41 +111,10 @@ pub(crate) fn type_instance_of(rt: &mut Rt, value: Value, key: &'static TypeKey)
     Gc::<Type>::downcast(value).is_some() && instance_of(rt, value, key)
 }
 
-/// Runs `body` with `N` scratch slots registered as GC roots.
-pub(crate) fn rooted<const N: usize, R>(
-    rt: &mut Rt,
-    body: impl FnOnce(&mut Rt, &mut [Value; N]) -> PyResult<R>,
-) -> PyResult<R> {
-    let mut slots = [Value::NONE; N];
-    let mut range = RootRange::new(slots.as_ptr(), N);
-    // SAFETY: `slots` stays in place until the range is unlinked below, on every path.
-    unsafe { rt.th.link_roots(&raw mut range) };
-    let result = body(rt, &mut slots);
-    // SAFETY: linked above.
-    unsafe { rt.th.unlink_roots(&raw mut range) };
-    result
-}
-
-/// Runs `body` with `len` scratch slots (initially `None`) registered as GC roots.
-pub(crate) fn rooted_slots<R>(
-    rt: &mut Rt,
-    len: usize,
-    body: impl FnOnce(&mut Rt, &mut [Value]) -> PyResult<R>,
-) -> PyResult<R> {
-    let mut slots = vec![Value::NONE; len];
-    let mut range = RootRange::new(slots.as_ptr(), len);
-    // SAFETY: the buffer is never resized and outlives the registration, which is unlinked
-    // below on every path.
-    unsafe { rt.th.link_roots(&raw mut range) };
-    let result = body(rt, &mut slots);
-    // SAFETY: linked above.
-    unsafe { rt.th.unlink_roots(&raw mut range) };
-    result
-}
-
 /// `sys.audit(event, *args)`.
 pub(crate) fn audit(rt: &mut Rt, event: &str, args: &[Value]) -> PyResult<()> {
-    crate::sys::audit(vm(rt), event, args)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    crate::sys::audit(unsafe { VmThread::from_rt(rt) }, event, args)
 }
 
 /// The text of a `str` value (lossy for lone surrogates).
@@ -307,7 +273,8 @@ pub(crate) fn ensure_capi(rt: &mut Rt) -> PyResult<()> {
     if capi::is_bound(rt) {
         return Ok(());
     }
-    capi::init(vm(rt))
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    capi::init(unsafe { VmThread::from_rt(rt) })
 }
 
 /// The `PyObject *` stored for `value` in `py_object` memory: a borrowed reference kept valid
@@ -537,13 +504,13 @@ fn buffer_info(rt: &mut Rt, _: Value, arg: Value) -> PyResult<Value> {
     let format = info.format.borrow().clone();
     let shape = info.shape.borrow().clone().unwrap_or_default();
     let ndim = small(shape.len() as i64);
-    rooted_slots(rt, shape.len() + 1, |rt, values| {
-        let (dims, rest) = values.split_at_mut(shape.len());
-        for (slot, &dim) in dims.iter_mut().zip(&shape) {
-            *slot = int::from_i64(rt, dim as i64)?;
+    rooted(rt, shape.len() + 1, |rt, values| {
+        let (mut dims, mut rest) = values.split_at_mut(shape.len());
+        for (slot, &dim) in dims.cells().iter().zip(&shape) {
+            slot.set(int::from_i64(rt, dim as i64)?);
         }
-        let dims = tuple::from_slice(rt, dims)?;
-        rest[0] = dims;
+        let dims = tuple::from_slice(rt, &dims)?;
+        rest.set(0, dims);
         let format = match format {
             Some(format) => string::from_str(rt, &format)?,
             None => Value::NONE,
@@ -889,9 +856,10 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     // "Py_OptimizeFlag")`) without binding the C API, so they are written now.
     capi::sync_flags(&mut vm.rt);
     let module = crate::module::new(vm, "_ctypes")?;
-    rooted::<2, _>(&mut vm.rt, |rt, values| {
-        values[0] = module;
-        let vm = self::vm(rt);
+    rooted(&mut vm.rt, 2, |rt, values| {
+        values.set(0, module);
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        let vm = unsafe { VmThread::from_rt(rt) };
         let doc = string::from_str(
             &mut vm.rt,
             "Create and manipulate C compatible data types in Python.",
@@ -903,7 +871,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
                 vm.set_state(&UNPICKLE, function);
             }
         }
-        values[1] = dict::new(&mut vm.rt)?;
+        values.set(1, dict::new(&mut vm.rt)?);
         vm.set_state(&ARRAY_CACHE, values[1]);
         for (key, exported) in [
             (&STRUCTURE, "Structure"),
@@ -948,10 +916,12 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
 
 /// The array-type cache dict.
 pub(crate) fn array_cache(rt: &mut Rt) -> Value {
-    vm(rt).state(&ARRAY_CACHE)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.state(&ARRAY_CACHE)
 }
 
 /// `_ctypes._unpickle`.
 pub(crate) fn unpickle_function(rt: &mut Rt) -> Value {
-    vm(rt).state(&UNPICKLE)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.state(&UNPICKLE)
 }

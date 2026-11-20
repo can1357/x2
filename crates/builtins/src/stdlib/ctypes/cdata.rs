@@ -10,7 +10,7 @@ use core::cell::Cell;
 use core::ptr::{self, NonNull};
 use std::rc::Rc;
 
-use abi::{GcHeader, Value};
+use abi::{GcHeader, Value, rooted};
 use objects::buffer::{
     BufferAccess, BufferExport, BufferFlags, BufferLease, BufferProcs, ExportCounter,
 };
@@ -28,7 +28,6 @@ use super::stginfo;
 use super::{
     ARRAY, ARRAY_TYPE, CDATA, FUNCPTR_TYPE, POINTER, POINTER_TYPE, SIMPLE, SIMPLE_TYPE,
     STRUCT_TYPE, STRUCTURE, TYPEFLAG_HASPOINTER, TYPEFLAG_ISPOINTER, UNION, UNION_TYPE, registered,
-    rooted,
 };
 
 /// The extra state of `CFuncPtr` instances (`PyCFuncPtrObject`); `UNBOUND` means NULL.
@@ -299,8 +298,8 @@ pub fn keep_ref(rt: &mut Rt, target: Value, index: isize, keep: Value) -> PyResu
         data.store(rt, &data.objects, keep);
         return Ok(());
     };
-    rooted::<1, _>(rt, |rt, values| {
-        values[0] = unique_key(rt, target, index)?;
+    rooted(rt, 1, |rt, values| {
+        values.set(0, unique_key(rt, target, index)?);
         dict::setitem(rt, objects, values[0], keep)
     })
 }
@@ -476,15 +475,15 @@ pub fn resize(rt: &mut Rt, object: Value, size: isize) -> PyResult<()> {
 pub fn cast(rt: &mut Rt, address: *mut u8, source: Value, ctype: Value) -> PyResult<Value> {
     check_pointer_type(rt, ctype)?;
     let result = pycall::call(rt, ctype, &[], Value::NONE)?;
-    rooted::<2, _>(rt, |rt, values| {
-        values[0] = result;
+    rooted(rt, 2, |rt, values| {
+        values.set(0, result);
         let Some(target) = get(&result) else {
             return Err(rt.raise(Exc::TypeError, "cast() argument 2 must be a pointer type"));
         };
         if let Some(data) = get(&source) {
             container_of(rt, source)?;
             if data.objects.get().is_none() {
-                values[1] = dict::new(rt)?;
+                values.set(1, dict::new(rt)?);
                 data.store(rt, &data.objects, values[1]);
             }
             let objects = data.objects.get();
@@ -604,7 +603,7 @@ unsafe fn export(rt: &mut Rt, this: Value, _flags: BufferFlags) -> PyResult<Buff
     })
 }
 
-static BUFFER_PROCS: BufferProcs = BufferProcs { get: export };
+static BUFFER_PROCS: BufferProcs = BufferProcs::new(export);
 
 // ---------------------------------------------------------------------------------------
 // _CData
@@ -626,15 +625,15 @@ fn cdata_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
         ));
     }
     let data = get(&this).expect("CData");
-    rooted::<3, _>(rt, |rt, values| {
-        values[0] = super::getattr(rt, this, "__dict__")?;
+    rooted(rt, 3, |rt, values| {
+        values.set(0, super::getattr(rt, this, "__dict__")?);
         let (pointer, length) = (data.ptr.get(), data.size.get().max(0) as usize);
         // SAFETY: the object's memory spans `size` bytes.
         let memory = unsafe { core::slice::from_raw_parts(pointer, length) };
-        values[1] = bytes::from_bytes(rt, memory)?;
-        values[2] = tuple::from_slice(rt, &[values[0], values[1]])?;
+        values.set(1, bytes::from_bytes(rt, memory)?);
+        values.set(2, tuple::from_slice(rt, &[values[0], values[1]])?);
         let class = rt.type_of(this).value(rt);
-        values[2] = tuple::from_slice(rt, &[class, values[2]])?;
+        values.set(2, tuple::from_slice(rt, &[class, values[2]])?);
         let unpickle = super::unpickle_function(rt);
         tuple::from_slice(rt, &[unpickle, values[2]])
     })
@@ -869,8 +868,8 @@ fn array_getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     }
     let list = objects::list::from_slice(rt, &[])?;
     let items = Gc::<objects::list::List>::downcast(list).expect("list");
-    rooted::<1, _>(rt, |rt, values| {
-        values[0] = list;
+    rooted(rt, 1, |rt, values| {
+        values.set(0, list);
         for position in 0..count {
             let item = array_item(rt, this, start + position as isize * step)?;
             objects::list::append(rt, items, item)?;
@@ -1324,8 +1323,8 @@ fn pointer_getitem(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {
     }
     let list = objects::list::from_slice(rt, &[])?;
     let items = Gc::<objects::list::List>::downcast(list).expect("list");
-    rooted::<1, _>(rt, |rt, values| {
-        values[0] = list;
+    rooted(rt, 1, |rt, values| {
+        values.set(0, list);
         for position in 0..count.max(0) {
             let item = pointer_item(rt, this, start + position * step)?;
             objects::list::append(rt, items, item)?;
@@ -1400,11 +1399,11 @@ pub fn new_class(
 ) -> PyResult<Gc<Type>> {
     let base = vm.registered_type(&CDATA).expect("_CData");
     let metatype = vm.registered_type(meta).expect("metaclass");
-    rooted::<4, _>(&mut vm.rt, |rt, values| {
-        values[0] = string::from_str(rt, &format!("_ctypes.{name}"))?;
-        values[1] = super::name(rt, name)?;
-        values[2] = string::from_str(rt, doc)?;
-        values[3] = dict::new(rt)?;
+    rooted(&mut vm.rt, 4, |rt, values| {
+        values.set(0, string::from_str(rt, &format!("_ctypes.{name}"))?);
+        values.set(1, super::name(rt, name)?);
+        values.set(2, string::from_str(rt, doc)?);
+        values.set(3, dict::new(rt)?);
         let namespace = Gc::<dict::Dict>::downcast(values[3]).expect("dict");
         let spec = ForeignTypeSpec {
             name: values[0],

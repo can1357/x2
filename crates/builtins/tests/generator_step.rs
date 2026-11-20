@@ -195,13 +195,14 @@ const EXPECTED: [&str; 12] = [
     "r9 (70210, [])",
 ];
 
-fn interpreter(driver: Driver, quicken: Quicken) -> Box<VmThread> {
-    let mut vm = support::start(VmConfig {
+fn interpreter(driver: Driver, quicken: Quicken) -> Box<vm::Interpreter> {
+    let mut interp = support::start(VmConfig {
         quicken,
         ..support::config(driver, false, false)
     });
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 fn result(vm: &mut VmThread) -> String {
@@ -236,11 +237,8 @@ fn bound_generator_next_calls_match_cpython() {
         (Driver::Match, Quicken::DeoptStress),
         (Driver::Threaded, Quicken::On),
     ] {
-        let mut vm = interpreter(driver, quicken);
-        assert_eq!(
-            result(&mut vm),
-            EXPECTED.join("\n"),
-            "{driver:?} {quicken:?}"
-        );
+        let mut interp = interpreter(driver, quicken);
+        let vm = interp.main_context_mut();
+        assert_eq!(result(vm), EXPECTED.join("\n"), "{driver:?} {quicken:?}");
     }
 }

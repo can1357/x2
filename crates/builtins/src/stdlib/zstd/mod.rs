@@ -41,13 +41,9 @@ pub static D_PARAMETER_TYPE: TypeKey = TypeKey::new("_zstd.DParameter_type");
 /// The `__module__` and name prefix of the module's types.
 const PUBLIC_MODULE: &str = "compression.zstd";
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: native functions run on the runtime embedded in a `VmThread`.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn registered(rt: &mut Rt, key: &'static TypeKey) -> Option<Gc<Type>> {
-    vm(rt).registered_type(key)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.registered_type(key)
 }
 
 /// Raises `ZstdError` with `message`.
@@ -585,7 +581,8 @@ fn set_parameter_types(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> P
         };
         types[slot] = Some(ty);
     }
-    let thread = vm(rt);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let thread = unsafe { VmThread::from_rt(rt) };
     if let [Some(c_type), Some(d_type)] = types {
         thread.register_type(&C_PARAMETER_TYPE, c_type);
         thread.register_type(&D_PARAMETER_TYPE, d_type);

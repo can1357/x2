@@ -220,7 +220,7 @@ pub(crate) fn install(vm: &mut VmThread, options: &InstallOptions) -> PyResult<(
     let argv = list::from_slice(&mut vm.rt, &[])?;
     let argv_list = Gc::<list::List>::exact(argv).expect("list");
     if options.argv.is_empty() {
-        let empty = vm.rt.consts.empty_str;
+        let empty = vm.rt.shared().consts.empty_str;
         list::append(&mut vm.rt, argv_list, empty)?;
     } else {
         for arg in &options.argv {
@@ -440,7 +440,7 @@ fn getsizeof(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Va
 }
 
 fn get_int_max_str_digits(rt: &mut Rt, _: Value) -> PyResult<Value> {
-    let limit = rt.int_max_str_digits;
+    let limit = rt.shared().int_max_str_digits;
     int::from_i128(rt, limit as i128)
 }
 
@@ -465,7 +465,7 @@ fn set_int_max_str_digits(rt: &mut Rt, _: Value, args: &[Value], names: Value) -
             "maxdigits must be >= 640 or 0 for unlimited",
         ));
     }
-    rt.int_max_str_digits = value as usize;
+    rt.shared_mut().int_max_str_digits = value as usize;
     Ok(Value::NONE)
 }
 
@@ -869,8 +869,8 @@ fn get_lazy_imports_filter(rt: &mut Rt, _: Value) -> PyResult<Value> {
     }))
 }
 
-const fn get_cpu_count_config(_: &mut Rt, _: Value) -> PyResult<Value> {
-    Ok(Value::int(-1).expect("no override"))
+fn get_cpu_count_config(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    Ok(Value::int(i64::from(rt.shared().cpu_count)).expect("a C int fits an immediate int"))
 }
 
 fn getunicodeinternedsize(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -1009,6 +1009,7 @@ fn addaudithook(rt: &mut Rt, _: Value, hook: Value) -> PyResult<Value> {
     }
     let hooks = Gc::<list::List>::exact(vm.state(&AUDIT_HOOKS)).expect("audit hook list");
     list::append(&mut vm.rt, hooks, hook)?;
+    vm.mark_audit_callbacks();
     Ok(Value::NONE)
 }
 
@@ -1077,7 +1078,7 @@ fn exit(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Err(rt.raise(Exc::SystemExit, status))
 }
 fn getrecursionlimit(rt: &mut Rt, _: Value) -> PyResult<Value> {
-    let limit = rt.th.recursion_limit as i64;
+    let limit = i64::from(rt.thread().recursion_limit());
     int::from_i64(rt, limit)
 }
 fn setrecursionlimit(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
@@ -1088,10 +1089,12 @@ fn setrecursionlimit(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
             "recursion limit must be greater or equal than 1",
         ));
     }
-    if rt.th.depth >= limit as u32 {
-        return Err(rt.raise(Exc::RecursionError, format!("cannot set the recursion limit to {limit} at the recursion depth {}: the limit is too low", rt.th.depth)));
+    let depth = rt.thread().depth;
+    if depth >= limit as u32 {
+        return Err(rt.raise(Exc::RecursionError, format!("cannot set the recursion limit to {limit} at the recursion depth {depth}: the limit is too low")));
     }
-    rt.th.recursion_limit = limit as u32;
+    // SAFETY: native sys functions receive the linked runtime of the executing thread.
+    unsafe { VmThread::from_rt(rt) }.set_recursion_limit(limit as u32);
     Ok(Value::NONE)
 }
 const fn exception(rt: &mut Rt, _: Value) -> PyResult<Value> {
@@ -1229,7 +1232,7 @@ pub(crate) fn displayhook(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value
         }
         Err(error) => return Err(error),
     }
-    let newline = vm.rt.consts.latin1_chars[10];
+    let newline = vm.rt.shared().consts.latin1_chars[10];
     io::call_method(&mut vm.rt, file, "write", &[newline])?;
     dict::setitem(&mut vm.rt, builtins, key, value)?;
     Ok(Value::NONE)
@@ -1588,7 +1591,7 @@ fn install_environment(vm: &mut VmThread, sys: Value) -> PyResult<()> {
     }
     modules::add(vm, sys, "orig_argv", arguments)?;
     let implementation = intern::intern_static(&mut vm.rt, "x2")?;
-    let empty = vm.rt.consts.empty_str;
+    let empty = vm.rt.shared().consts.empty_str;
     let git = tuple::from_slice(&mut vm.rt, &[implementation, empty, empty])?;
     modules::add(vm, sys, "_git", git)?;
     let names = list::from_slice(&mut vm.rt, &[])?;
@@ -1709,7 +1712,7 @@ namespace_comparisons!(
 fn namespace_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let class = rt.type_of(this).value(rt);
     let namespace = namespace_dict(rt, this)?;
-    let empty = rt.consts.empty_tuple;
+    let empty = rt.shared().consts.empty_tuple;
     tuple::from_slice(rt, &[class, empty, namespace])
 }
 
@@ -1774,7 +1777,7 @@ fn namespace_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
         let prefix = string::from_str(rt, &format!("{label}("))?;
         list::append(rt, output, prefix)?;
         let separator = intern::intern_static(rt, ", ")?;
-        let equal = rt.consts.latin1_chars[61];
+        let equal = rt.shared().consts.latin1_chars[61];
         let mut first = true;
         for index in 0..list::len(key_list) {
             let key = list::item_at(key_list, index).expect("snapshot key");
@@ -1793,9 +1796,9 @@ fn namespace_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
             list::append(rt, output, equal)?;
             list::append(rt, output, value)?;
         }
-        let closing = rt.consts.latin1_chars[41];
+        let closing = rt.shared().consts.latin1_chars[41];
         list::append(rt, output, closing)?;
-        let empty = rt.consts.empty_str;
+        let empty = rt.shared().consts.empty_str;
         io::call_method(rt, empty, "join", &[parts])
     })?;
     match result {
@@ -1861,7 +1864,7 @@ fn install_info(vm: &mut VmThread, sys: Value) -> PyResult<()> {
     let hash_randomization = n(i64::from(vm.config().hash_seed != Some(0)));
     let bytes_warning = n(i64::from(vm.rt.bytes_warning()));
     let flags = vm::program::flags(vm);
-    let max_str_digits = n(vm.rt.int_max_str_digits as i64);
+    let max_str_digits = n(vm.rt.shared().int_max_str_digits as i64);
     let flag = |on: bool| n(i64::from(on));
     info(
         vm,

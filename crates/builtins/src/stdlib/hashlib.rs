@@ -95,13 +95,9 @@ pub(crate) struct Mac {
 // SAFETY: plain Rust hashing state; no Python values, no borrow held across Python code.
 unsafe impl native::NativeObject for Mac {}
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: `_hashlib` entry points run only inside a VmThread, whose Rt is its first field.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
-    vm(rt)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
         .registered_type(key)
         .expect("hash module initialized")
 }

@@ -26,17 +26,19 @@ fn execute_deep(source: &'static str) {
 
 fn execute_configured(source: &str, config: vm::VmConfig) {
     let _process = PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut vm = start_socket_vm(config);
+    let mut interp = start_socket_vm(config);
+    let vm = interp.main_context_mut();
     let namespace = dict::new(&mut vm.rt).expect("globals");
-    exec_in(&mut vm, namespace, source);
+    exec_in(vm, namespace, source);
 }
 
-fn start_socket_vm(config: vm::VmConfig) -> Box<vm::VmThread> {
-    let mut vm = support::start(config);
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm::import::register_native(&mut vm, "_socket", builtins::stdlib::socket::init);
-    vm::import::register_native(&mut vm, "select", builtins::stdlib::select::init);
-    vm
+fn start_socket_vm(config: vm::VmConfig) -> Box<vm::Interpreter> {
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    vm::import::register_native(vm, "_socket", builtins::stdlib::socket::init);
+    vm::import::register_native(vm, "select", builtins::stdlib::select::init);
+    interp
 }
 
 /// Runs `source` with `exec` in the globals `namespace`.
@@ -56,10 +58,11 @@ fn exec_in(vm: &mut vm::VmThread, namespace: Value, source: &str) {
 #[test]
 fn descriptorless_sockets_skip_finalization_until_reopened_or_given_a_del() {
     let _process = PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut vm = start_socket_vm(support::config(vm::Driver::Match, false, false));
+    let mut interp = start_socket_vm(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
     let namespace = dict::new(&mut vm.rt).expect("globals");
     exec_in(
-        &mut vm,
+        vm,
         namespace,
         r"
 import socket, _socket, gc, os, warnings
@@ -73,14 +76,14 @@ del a, b, raw
 ",
     );
     let queued = vm.rt.heap().stats().finalizers_queued;
-    exec_in(&mut vm, namespace, "gc.collect()\n");
+    exec_in(vm, namespace, "gc.collect()\n");
     assert_eq!(
         vm.rt.heap().stats().finalizers_queued,
         queued,
         "an entirely descriptorless batch was queued for finalization"
     );
     exec_in(
-        &mut vm,
+        vm,
         namespace,
         r"
 log = []

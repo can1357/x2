@@ -13,14 +13,15 @@ use objects::dict::Dict;
 use objects::{Gc, dict, intern};
 use vm::{VmThread, call, function};
 
-fn interpreter() -> Box<VmThread> {
+fn interpreter() -> Box<vm::Interpreter> {
     configured(support::config(vm::Driver::Match, false, false))
 }
 
-fn configured(config: vm::VmConfig) -> Box<VmThread> {
-    let mut vm = support::start(config);
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+fn configured(config: vm::VmConfig) -> Box<vm::Interpreter> {
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 /// Runs `source` as `__main__` under `filename`; returns its globals.
@@ -147,6 +148,29 @@ def f(a, b=2, *, c=3):
         return x
     return g
 co = f.__code__
+table = co.co_linetable
+assert table
+same = co.replace(co_linetable=table)
+assert same.co_linetable == table
+assert list(same.co_positions()) == list(co.co_positions())
+fields = (
+    "co_argcount", "co_posonlyargcount", "co_kwonlyargcount", "co_nlocals",
+    "co_stacksize", "co_flags", "co_code", "co_consts", "co_names",
+    "co_varnames", "co_filename", "co_name", "co_qualname", "co_firstlineno",
+    "co_linetable", "co_exceptiontable", "co_freevars", "co_cellvars",
+)
+args = [getattr(co, field) for field in fields]
+built = types.CodeType(*args)
+assert built.co_linetable == table
+assert list(built.co_positions()) == list(co.co_positions())
+args[fields.index("co_firstlineno")] += 10
+moved = types.CodeType(*args)
+assert moved.co_linetable == table
+assert list(moved.co_positions()) == [
+    (None if line is None else line + 10,
+     None if end_line is None else end_line + 10, col, end_col)
+    for line, end_line, col, end_col in co.co_positions()
+]
 def describe(r):
     return (r is co, r.co_name, r.co_qualname, r.co_filename, r.co_firstlineno, r.co_flags,
             r.co_argcount, r.co_kwonlyargcount, r.co_nlocals, r.co_varnames, r.co_freevars,
@@ -251,20 +275,22 @@ const CODE_REPLACE_TEXT: &str = r#"('same', False, 'f', 'f', '<code_replace>', 3
 #[test]
 fn doctest_pdb_and_unittest_with_mock_match_cpython() {
     support::deep(|| {
-        let mut vm = configured(support::deep_config());
-        let globals = execute(&mut vm, DEVTOOLS, "<devtools>");
-        assert_eq!(global_text(&mut vm, globals, "text"), DEVTOOLS_TEXT);
+        let mut interp = configured(support::deep_config());
+        let vm = interp.main_context_mut();
+        let globals = execute(vm, DEVTOOLS, "<devtools>");
+        assert_eq!(global_text(vm, globals, "text"), DEVTOOLS_TEXT);
     });
 }
 
 #[test]
 fn code_replace_runs_and_reports_like_cpython() {
-    let mut vm = interpreter();
-    let globals = execute(&mut vm, CODE_REPLACE, "<code_replace>");
-    assert_eq!(global_text(&mut vm, globals, "text"), CODE_REPLACE_TEXT);
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
+    let globals = execute(vm, CODE_REPLACE, "<code_replace>");
+    assert_eq!(global_text(vm, globals, "text"), CODE_REPLACE_TEXT);
     // What x2 cannot replace fails with the errors ADR 0036 names (CPython accepts these).
     assert_eq!(
-        global_repr(&mut vm, globals, "deviations"),
+        global_repr(vm, globals, "deviations"),
         "[True, True, True, True, True]"
     );
 }

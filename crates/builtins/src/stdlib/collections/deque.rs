@@ -791,7 +791,7 @@ fn reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let iterator = container::iter(rt, this)?;
     let class = rt.type_of(this).value(rt);
     let limit = field(rt, this, MAXLEN);
-    let empty = rt.consts.empty_tuple;
+    let empty = rt.shared().consts.empty_tuple;
     let args = if limit.is_none() {
         empty
     } else {

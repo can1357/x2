@@ -7,7 +7,7 @@ use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::ptr::{self, NonNull};
 
-use abi::{GcHeader, Value};
+use abi::{GcHeader, Value, rooted};
 use objects::layout::object_of;
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{Exc, Gc, PyResult, Rt, TypeFlags, call as pycall, native, tuple};
@@ -243,8 +243,8 @@ unsafe fn call_python_object(rt: &mut Rt, thunk: &Thunk, result: *mut u8, args: 
     let converters = Gc::<tuple::Tuple>::downcast(thunk.converters.get()).expect("tuple");
     let callable = thunk.callable.get();
     let count = tuple::len(converters);
-    let outcome = super::rooted_slots(rt, count, |rt, values| {
-        for (index, slot) in values.iter_mut().enumerate() {
+    let outcome: PyResult<()> = rooted(rt, count, |rt, values| {
+        for (index, slot) in values.cells().iter().enumerate() {
             let converter = tuple::item(converters, index);
             // SAFETY: caller contract.
             let argument = unsafe { *args.add(index) }.cast::<u8>();
@@ -298,7 +298,7 @@ unsafe fn call_python_object(rt: &mut Rt, thunk: &Thunk, result: *mut u8, args: 
                 );
                 return Ok(());
             };
-            *slot = value;
+            slot.set(value);
         }
         let use_errno = thunk.flags & FUNCFLAG_USE_ERRNO != 0;
         if use_errno {

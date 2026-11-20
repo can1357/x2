@@ -71,13 +71,11 @@ pub(super) fn install(vm: &mut VmThread) -> PyResult<Gc<Type>> {
     Ok(ty)
 }
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: `pyexpat` entry points run only inside a VmThread, whose Rt is its first field.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
-    vm(rt).registered_type(key).expect("pyexpat initialized")
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(key)
+        .expect("pyexpat initialized")
 }
 
 fn state<'a>(rt: &mut Rt, this: &'a Value) -> PyResult<&'a Parser> {

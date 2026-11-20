@@ -38,13 +38,11 @@ unsafe impl native::NativeObject for format::Compiled {
     }
 }
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: all installed native entry points run on a VmThread runtime.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
-    vm(rt).registered_type(key).expect("_struct initialized")
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(key)
+        .expect("_struct initialized")
 }
 
 fn error(rt: &mut Rt, message: impl Into<ErrArg>) -> Raised {
@@ -266,19 +264,23 @@ fn struct_init(rt: &mut Rt, this: Value, args: &[Value], keywords: Value) -> PyR
 }
 
 fn cache(rt: &mut Rt) -> PyResult<Gc<Dict>> {
-    let value = vm(rt).state(&CACHE);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let value = unsafe { VmThread::from_rt(rt) }.state(&CACHE);
     if let Some(cache) = Gc::<Dict>::downcast(value) {
         return Ok(cache);
     }
     let value = dict::new(rt)?;
-    vm(rt).set_state(&CACHE, value);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(&CACHE, value);
     Ok(Gc::<Dict>::downcast(value).expect("dict cache"))
 }
 
 fn cached(rt: &mut Rt, format: Value) -> PyResult<Value> {
     // The same format object as last time (a constant in a loop) needs no dict probe.
-    if vm(rt).state(&LAST_FORMAT) == format {
-        return Ok(vm(rt).state(&LAST_STRUCT));
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    if unsafe { VmThread::from_rt(rt) }.state(&LAST_FORMAT) == format {
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        return Ok(unsafe { VmThread::from_rt(rt) }.state(&LAST_STRUCT));
     }
     let original = format;
     // CPython keys the cache by `str`: an equal `bytes` and `str` format would collide and be
@@ -313,8 +315,10 @@ fn cached(rt: &mut Rt, format: Value) -> PyResult<Value> {
 }
 
 fn remember(rt: &mut Rt, format: Value, structure: Value) {
-    vm(rt).set_state(&LAST_FORMAT, format);
-    vm(rt).set_state(&LAST_STRUCT, structure);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(&LAST_FORMAT, format);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(&LAST_STRUCT, structure);
 }
 
 fn clearcache(rt: &mut Rt, _: Value) -> PyResult<Value> {

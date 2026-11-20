@@ -444,7 +444,7 @@ impl Gathered {
 
     fn finish(self, rt: &mut Rt) -> PyResult<Value> {
         match self {
-            Self::Empty => Ok(rt.consts.empty_str),
+            Self::Empty => Ok(rt.shared().consts.empty_str),
             Self::One(text) | Self::Two(text) => Ok(text),
             Self::Many(points) => string::from_code_points(rt, &points),
         }
@@ -574,7 +574,7 @@ fn decoder_state(rt: &mut Rt, decoder: Value) -> PyResult<(Vec<u8>, Value)> {
 }
 
 fn set_decoder_state(rt: &mut Rt, decoder: Value, flags: Value) -> PyResult<()> {
-    let value = tuple::from_slice(rt, &[rt.consts.empty_bytes, flags])?;
+    let value = tuple::from_slice(rt, &[rt.shared().consts.empty_bytes, flags])?;
     call_method(rt, decoder, "setstate", &[value])?;
     Ok(())
 }
@@ -692,13 +692,13 @@ fn read_impl(rt: &mut Rt, this: Value, limit: isize) -> PyResult<Value> {
     check_readable(rt, this)?;
     state(&this).eof.set(false);
     if limit == 0 {
-        return Ok(rt.consts.empty_str);
+        return Ok(rt.shared().consts.empty_str);
     }
     if limit < 0 {
         let used = state(&this).used.get();
         let rest = match decoded(this) {
             Some(text) => string::substring(rt, text, used, string::len(text))?,
-            None => rt.consts.empty_str,
+            None => rt.shared().consts.empty_str,
         };
         let buffer = state(&this).buffer.get();
         let decoder = state(&this).decoder.get();
@@ -1023,10 +1023,10 @@ pub fn exact_write(rt: &mut Rt, this: Value, input: Value) -> Option<PyResult<Va
     let mut roots = abi::RootRange::new(args.as_ptr(), args.len());
     // SAFETY: the receiver and potentially freshly converted str stay rooted
     // across closed/encoder/buffer callbacks, as for an ordinary method call.
-    unsafe { rt.th.link_roots(&raw mut roots) };
+    unsafe { rt.thread_mut().link_roots(&raw mut roots) };
     let result = write(rt, this, input);
     // SAFETY: args and roots stayed at fixed addresses throughout write.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
+    unsafe { rt.thread_mut().unlink_roots(&raw mut roots) };
     Some(result)
 }
 

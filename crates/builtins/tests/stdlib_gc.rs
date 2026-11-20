@@ -25,11 +25,12 @@ fn run(vm: &mut VmThread, source: &str) {
 }
 
 fn check(source: &str) {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     vm.rt.heap_mut().set_verify(true);
     vm.rt.heap_mut().set_stress(gc::Stress::On);
-    run(&mut vm, source);
+    run(vm, source);
 }
 
 const CONTROLS: &str = r#"
@@ -267,10 +268,11 @@ fn collector_controls_and_errors_match_cpython() {
 
 #[test]
 fn importing_gc_and_restoring_its_defaults_leave_byte_pacing_in_charge() {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     run(
-        &mut vm,
+        vm,
         "import gc\ngc.saved_threshold = gc.get_threshold()\ngc.disable()\n",
     );
     assert_eq!(vm.rt.heap().allocation_threshold(), usize::MAX);
@@ -281,7 +283,7 @@ fn importing_gc_and_restoring_its_defaults_leave_byte_pacing_in_charge() {
         ("gc.set_threshold(*gc.saved_threshold)", usize::MAX),
         ("gc.set_threshold(2001)", usize::MAX),
     ] {
-        run(&mut vm, &format!("import gc\n{call}\n"));
+        run(vm, &format!("import gc\n{call}\n"));
         assert_eq!(vm.rt.heap().allocation_threshold(), limit, "{call}");
     }
 }
@@ -298,10 +300,11 @@ fn automatic_collection_callbacks_are_deferred_and_non_reentrant() {
 
 #[test]
 fn coalesced_completed_collections_report_separate_exact_generation_totals() {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     run(
-        &mut vm,
+        vm,
         r"
 import gc
 gc.disable()
@@ -312,21 +315,21 @@ def record(phase, info):
 gc.callbacks.append(record)
 ",
     );
-    let before = *vm.rt.heap().stats();
+    let before = vm.rt.heap().stats();
     // No Python poll between these completed collections: the pending snapshot
     // coalesces two minors and one major into exactly two per-kind batches.
     vm.rt.heap_mut().collect_young();
     vm.rt.heap_mut().collect_young();
     vm.rt.heap_mut().collect();
-    let after = *vm.rt.heap().stats();
+    let after = vm.rt.heap().stats();
     vm.service_poll()
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     let source = format!(
         "import gc\nassert gc._batch_events == [('start', 0, 0), ('stop', 0, {}), ('start', 2, 0), ('stop', 2, {})], ('coalesced per-generation callback totals', gc._batch_events)\ngc.callbacks.clear()\ndel gc._batch_events\n",
         after.minor_objects_collected - before.minor_objects_collected,
         after.major_objects_collected - before.major_objects_collected,
     );
-    run(&mut vm, &source);
+    run(vm, &source);
 }
 
 #[test]
@@ -472,9 +475,10 @@ assert n == 1 and gc.garbage == [], (n, gc.garbage)
 
 #[test]
 fn dropped_classes_are_collected_and_collect_counts_cyclic_garbage() {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    run(&mut vm, CLASS_LIFETIMES);
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    run(vm, CLASS_LIFETIMES);
 }
 
 const FINALIZER_WARNINGS: &str = r"
@@ -523,9 +527,10 @@ assert '__warningregistry__' not in globals()
 
 #[test]
 fn finalizer_warnings_do_not_write_the_interrupted_frames_globals() {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    run(&mut vm, FINALIZER_WARNINGS);
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    run(vm, FINALIZER_WARNINGS);
 }
 
 /// Abandoned and cyclic generators, coroutines and async generators: CPython's counts.
@@ -622,9 +627,10 @@ with warnings.catch_warnings():
 
 #[test]
 fn abandoned_generators_are_not_cyclic_garbage() {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    run(&mut vm, GENERATOR_CYCLES);
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    run(vm, GENERATOR_CYCLES);
 }
 
 const DEAD_CALL_RESULTS: &str = r#"
@@ -677,9 +683,10 @@ assert plain(), "plain call"
 
 #[test]
 fn a_running_method_calls_old_result_register_keeps_nothing_alive() {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    run(&mut vm, DEAD_CALL_RESULTS);
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    run(vm, DEAD_CALL_RESULTS);
 }
 
 const DEAD_CALL_HEADERS: &str = r#"
@@ -716,7 +723,8 @@ for _ in range(4):
 
 #[test]
 fn a_native_calls_unwritten_header_word_keeps_nothing_alive() {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    run(&mut vm, DEAD_CALL_HEADERS);
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    run(vm, DEAD_CALL_HEADERS);
 }

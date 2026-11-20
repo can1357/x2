@@ -18,7 +18,7 @@ use super::{
     EXTENSION_CACHE, HIGHEST_PROTOCOL, IMPORT_MAPPING_2TO3, INVERTED_REGISTRY, LoadOptions,
     NAME_MAPPING_2TO3, UNPICKLER_MEMO_PROXY_TYPE, UNPICKLER_TYPE, UNPICKLING_ERROR, bind,
     call_method_named, load_options, raise_with_context, registered, repr_text, state, state_dict,
-    unpickling_error, vm,
+    unpickling_error,
 };
 
 /// `PREFETCH`: bytes requested from `peek()` when it is available.
@@ -1671,7 +1671,9 @@ fn unpickler_load(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn unpickler_find_class(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let (mut module_name, mut global_name) = (args[0], args[1]);
-    crate::sys::audit(vm(rt), "pickle.find_class", &[module_name, global_name])?;
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    crate::sys::audit(vm, "pickle.find_class", &[module_name, global_name])?;
     let data = payload(&this);
     if data.proto.get() < 3 && data.fix_imports.get() {
         let key = tuple::from_slice(rt, &[module_name, global_name])?;
@@ -1718,7 +1720,8 @@ fn unpickler_find_class(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Va
             }
         }
     }
-    let module = vm::import::import_module(vm(rt), module_name)?;
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let module = vm::import::import_module(unsafe { VmThread::from_rt(rt) }, module_name)?;
     if payload(&this).proto.get() >= 4 {
         let Some(text) = Gc::<string::Str>::downcast(global_name) else {
             return attribute::getattr(rt, module, global_name);

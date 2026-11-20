@@ -7,10 +7,9 @@
 //! fixed stack buffers: no heap allocation, no lock, no Python, so it may run in a signal
 //! handler and in the watchdog thread. Strings are written as CPython's `_Py_DumpASCII` does
 //! (printable ASCII as is, other code points as `\xNN`, `\uNNNN`, `\UNNNNNNNN`, cut at 500
-//! characters with `...`); at most 100 frames are written. x2 runs one mutator per
-//! interpreter, so "all threads" is the current thread; its header names the OS thread
-//! (`pthread_getname_np`) as CPython 3.15 does, and a `max_threads` below 1 (0 means 100)
-//! writes only `...`.
+//! characters with `...`); at most 100 frames per thread are written. An all-thread dump
+//! walks the interpreter's registered thread blocks, naming each OS thread as CPython 3.15
+//! does. A `max_threads` below 1 (0 means 100) writes only `...`.
 //!
 //! **Fatal signals** (`enable`): `SIGSEGV`, `SIGFPE`, `SIGABRT`, `SIGBUS`, `SIGILL` get a
 //! handler (on an alternate stack, so a stack overflow can be reported) that writes `Fatal
@@ -28,7 +27,7 @@
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::{mem, ptr};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -42,8 +41,8 @@ use objects::{
 };
 use vm::function::Function;
 use vm::module as pymodule;
-use vm::threads::Threads;
-use vm::{StateKey, TypeKey, VmThread, frame};
+use vm::threads::{ThreadReaders, Threads};
+use vm::{Interpreter, StateKey, TypeKey, VmThread, frame};
 
 use super::clinic::{self, Signature};
 
@@ -79,14 +78,8 @@ const FATAL_SIGNALS: [(c_int, &str); 5] = [
     (libc::SIGSEGV, "Segmentation fault"),
 ];
 
-/// The interpreter thread whose frames the handlers walk (null: none).
-static OWNER: AtomicPtr<Thread> = AtomicPtr::new(ptr::null_mut());
-/// That thread's `pthread_self()`, printed as its identifier.
-static OWNER_ID: AtomicU64 = AtomicU64::new(0);
-/// The owner interpreter's thread registry, walked for `all_threads` dumps (null: none).
-static OWNER_THREADS: AtomicPtr<Threads> = AtomicPtr::new(ptr::null_mut());
-/// The owner interpreter, whose `sys.modules` the fatal handler lists (null: none).
-static OWNER_VM: AtomicPtr<VmThread> = AtomicPtr::new(ptr::null_mut());
+/// The interpreter whose thread registry and extension modules the signal handlers read.
+static OWNER: AtomicPtr<Interpreter> = AtomicPtr::new(ptr::null_mut());
 
 static FATAL_ENABLED: AtomicBool = AtomicBool::new(false);
 static FATAL_FD: AtomicI32 = AtomicI32::new(2);
@@ -130,16 +123,11 @@ static WATCHDOG: Mutex<Option<(Arc<Cancel>, JoinHandle<()>)>> = Mutex::new(None)
 
 /// The watchdog's cancellation flag and wake-up.
 struct Cancel {
+    owner: AtomicPtr<Interpreter>,
+    pid: libc::pid_t,
     cancelled: Mutex<bool>,
     wake: Condvar,
 }
-
-/// The interpreter thread a watchdog walks, and its `pthread_self()`.
-struct OwnerThread(*const Thread, u64);
-
-// SAFETY: the pointer is only read (racily, as CPython's watchdog reads the frames of the
-// thread it watches); teardown cancels and joins the watchdog before the thread is freed.
-unsafe impl Send for OwnerThread {}
 
 // ---------------------------------------------------------------------------------------
 // Writing without allocation.
@@ -298,30 +286,37 @@ unsafe fn dump_frames(fd: c_int, th: *const Thread) {
     }
 }
 
-/// CPython's `faulthandler_dump_traceback`: with `all_threads`, every thread of the owner
-/// interpreter (newest first), each under a header naming it `Current thread` when its
-/// `pthread_self()` is `current`; otherwise `Stack` and the frames of the `current` thread
-/// (the owner's running thread when `current` runs no Python). `owner` holds the frames of
-/// the thread running Python, `owner_id` its `pthread_self()`.
+/// CPython's `faulthandler_dump_traceback`: walks the interpreter's actual thread blocks.
 ///
 /// # Safety
-/// As [`dump_frames`] for `owner`; the registry published in `OWNER_THREADS`, if any, belongs
-/// to the same interpreter (read racily, as CPython reads its thread list).
+/// A thread-reader guard or the interpreter's GIL keeps the registry and its states alive.
 unsafe fn dump_traceback(
     fd: c_int,
-    owner: *const Thread,
-    owner_id: u64,
+    threads: &Threads,
     all_threads: bool,
     current: Option<u64>,
     max_threads: i64,
 ) {
-    let threads = OWNER_THREADS.load(Ordering::Acquire);
     if !all_threads {
         put(fd, b"Stack (most recent call first):\n");
         // SAFETY: caller contract.
-        let th = current.map_or(owner, |id| unsafe { thread_of(threads, owner, id) });
-        // SAFETY: caller contract.
-        unsafe { dump_frames(fd, th) };
+        unsafe {
+            let mut state = threads.head();
+            while !state.is_null() {
+                if current == Some((*state).ident()) {
+                    dump_frames(fd, (*state).thread());
+                    return;
+                }
+                state = (*state).next();
+            }
+            let mut fallback = threads.active();
+            if fallback.is_null() {
+                fallback = threads.main();
+            }
+            if !fallback.is_null() {
+                dump_frames(fd, (*fallback).thread());
+            }
+        }
         return;
     }
     // `PyUnstable_DumpTracebackThreads`: the cap applies before the first thread.
@@ -355,56 +350,17 @@ unsafe fn dump_traceback(
         dumped += 1;
         true
     };
-    if threads.is_null() {
-        dump_one(owner, owner_id);
-        return;
-    }
-    // SAFETY: caller contract: the registry and its states are live (racy snapshot).
+    // SAFETY: caller contract: the registry and its states remain live throughout the walk.
     unsafe {
-        let active = (*threads).active();
-        let mut state = (*threads).head();
+        let mut state = threads.head();
         while !state.is_null() {
             let id = (*state).ident();
-            if id != 0 {
-                let th = if state == active {
-                    owner
-                } else {
-                    (*state).parked_thread()
-                };
-                if !dump_one(th, id) {
-                    return;
-                }
+            if id != 0 && !dump_one((*state).thread(), id) {
+                return;
             }
             state = (*state).next();
         }
     }
-}
-
-/// The frames of the thread whose `pthread_self()` is `id`: `owner` for the thread running
-/// Python, a parked thread's saved fields, `owner` when `id` runs no Python.
-///
-/// # Safety
-/// `threads` is null or the owner interpreter's live registry.
-unsafe fn thread_of(threads: *const Threads, owner: *const Thread, id: u64) -> *const Thread {
-    if threads.is_null() {
-        return owner;
-    }
-    // SAFETY: caller contract.
-    unsafe {
-        let active = (*threads).active();
-        let mut state = (*threads).head();
-        while !state.is_null() {
-            if (*state).ident() == id {
-                return if state == active {
-                    owner
-                } else {
-                    (*state).parked_thread()
-                };
-            }
-            state = (*state).next();
-        }
-    }
-    owner
 }
 
 /// CPython's `write_thread_name`: ` [name]` when the OS thread has a name.
@@ -479,7 +435,7 @@ fn text_is(value: Value, expected: &str) -> bool {
 /// CPython's `_PyModule_IsExtension` for x2: a module with a spec whose loader is
 /// `BuiltinImporter` (the native modules) or an `ExtensionFileLoader` (C API extensions).
 /// `__main__` run from `-c` also has `BuiltinImporter` as its loader, but no spec.
-fn is_extension(rt: &Rt, value: Value) -> bool {
+fn is_extension(rt: &objects::RtShared, value: Value) -> bool {
     let Some(module) = Gc::<pymodule::Module>::downcast(value) else {
         return false;
     };
@@ -546,22 +502,22 @@ fn is_stdlib_name(names: Value, key: Gc<Str>) -> bool {
 /// `sys.stdlib_module_names`; nothing when there are none.
 ///
 /// # Safety
-/// `vm` is the live owner interpreter (read racily, as CPython reads `sys.modules` from its
-/// fatal handler).
-unsafe fn dump_extension_modules(fd: c_int, vm: *const VmThread) {
-    // SAFETY: caller contract.
-    let vm = unsafe { &*vm };
-    let Some(modules) = Gc::<dict::Dict>::downcast(vm.modules()) else {
+/// A thread-reader guard keeps `interp` alive (as in CPython, the fatal handler reads
+/// `sys.modules` racily).
+unsafe fn dump_extension_modules(fd: c_int, interp: &Interpreter) {
+    let Some(modules) = Gc::<dict::Dict>::downcast(interp.modules()) else {
         return;
     };
-    let stdlib = stdlib_module_names(vm.sys_module());
+    let stdlib = stdlib_module_names(interp.sys_module());
     let mut count = 0;
     let mut cursor = 0;
     while let Some((key, value)) = dict::next_item(modules, &mut cursor) {
         let Some(name) = Gc::<Str>::downcast(key) else {
             continue;
         };
-        if !is_extension(&vm.rt, value) || stdlib.is_some_and(|names| is_stdlib_name(names, name)) {
+        if !is_extension(interp.shared(), value)
+            || stdlib.is_some_and(|names| is_stdlib_name(names, name))
+        {
             continue;
         }
         put(
@@ -605,14 +561,15 @@ extern "C" fn fatal_handler(signum: c_int) {
         put(fd, b"Fatal Python error: ");
         put(fd, name.as_bytes());
         put(fd, b"\n\n");
-        let owner = OWNER.load(Ordering::Acquire);
-        if !owner.is_null() {
-            // SAFETY: the owner is live while registered (teardown clears it first).
+        let _reader = ThreadReaders::enter();
+        // SAFETY: teardown unpublishes the interpreter and synchronizes with this guard.
+        let interp = unsafe { OWNER.load(Ordering::SeqCst).as_ref() };
+        if let Some(interp) = interp {
+            // SAFETY: the guard also protects states reached through the registry.
             unsafe {
                 dump_traceback(
                     fd,
-                    owner,
-                    OWNER_ID.load(Ordering::Relaxed),
+                    interp.threads(),
                     FATAL_ALL_THREADS.load(Ordering::Relaxed),
                     Some(libc::pthread_self() as u64),
                     FATAL_MAX_THREADS.load(Ordering::Relaxed),
@@ -623,10 +580,9 @@ extern "C" fn fatal_handler(signum: c_int) {
             put(fd, b"\n");
             dump_c_stack(fd);
         }
-        let vm = OWNER_VM.load(Ordering::Acquire);
-        if !vm.is_null() {
-            // SAFETY: the owner is live while registered (teardown clears it first).
-            unsafe { dump_extension_modules(fd, vm) };
+        if let Some(interp) = interp {
+            // SAFETY: the guard protects the interpreter until the dump finishes.
+            unsafe { dump_extension_modules(fd, interp) };
         }
     }
     // SAFETY: restores this thread's errno; `raise` is async-signal-safe.
@@ -649,19 +605,20 @@ extern "C" fn user_handler(signum: c_int) {
     }
     // SAFETY: errno of this thread.
     let saved_errno = unsafe { *errno_location() };
-    let owner = OWNER.load(Ordering::Acquire);
-    if !owner.is_null() {
-        let fd = user.fd.load(Ordering::Relaxed);
-        // SAFETY: the owner is live while registered (teardown clears it first).
-        unsafe {
-            dump_traceback(
-                fd,
-                owner,
-                OWNER_ID.load(Ordering::Relaxed),
-                user.all_threads.load(Ordering::Relaxed),
-                Some(libc::pthread_self() as u64),
-                user.max_threads.load(Ordering::Relaxed),
-            );
+    {
+        let _reader = ThreadReaders::enter();
+        // SAFETY: teardown clears the publication and synchronizes with this guard.
+        if let Some(interp) = unsafe { OWNER.load(Ordering::SeqCst).as_ref() } {
+            // SAFETY: the guard also protects states reached through the registry.
+            unsafe {
+                dump_traceback(
+                    user.fd.load(Ordering::Relaxed),
+                    interp.threads(),
+                    user.all_threads.load(Ordering::Relaxed),
+                    Some(libc::pthread_self() as u64),
+                    user.max_threads.load(Ordering::Relaxed),
+                );
+            }
         }
     }
     if user.chain.load(Ordering::Relaxed) {
@@ -734,13 +691,9 @@ fn os_error(rt: &mut Rt) -> objects::Raised {
 // ---------------------------------------------------------------------------------------
 // Interpreter state.
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: native module entry points receive their VmThread's runtime.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn state(rt: &mut Rt) -> Value {
-    let state = vm(rt).state(&FAULTHANDLER_STATE);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let state = unsafe { VmThread::from_rt(rt) }.state(&FAULTHANDLER_STATE);
     assert!(!state.is_unbound(), "faulthandler initialized");
     state
 }
@@ -755,21 +708,6 @@ fn store(rt: &mut Rt, index: usize, value: Value) {
 fn field(rt: &mut Rt, index: usize) -> Value {
     let state = state(rt);
     rt.fields(state).expect("faulthandler state").get(index)
-}
-
-/// Makes the calling interpreter the one the handlers walk.
-fn claim(rt: &mut Rt) {
-    OWNER.store(&raw mut rt.th, Ordering::Release);
-    // SAFETY: `pthread_self` has no preconditions.
-    OWNER_ID.store(unsafe { libc::pthread_self() } as u64, Ordering::Relaxed);
-    claim_threads(rt);
-    OWNER_VM.store(ptr::from_mut(vm(rt)), Ordering::Release);
-}
-
-/// Publishes the calling interpreter's thread registry for `all_threads` dumps.
-fn claim_threads(rt: &mut Rt) {
-    let threads = ptr::from_ref(vm(rt).threads()).cast_mut();
-    OWNER_THREADS.store(threads, Ordering::Release);
 }
 
 /// CPython's `faulthandler_get_fileno`: the descriptor of `file` (`sys.stderr` when absent or
@@ -847,11 +785,10 @@ fn py_dump_traceback(rt: &mut Rt, _module: Value, args: &[Value], names: Value) 
     let (fd, _file) = file_descriptor(rt, file)?;
     // SAFETY: `pthread_self` has no preconditions.
     let id = unsafe { libc::pthread_self() } as u64;
-    // SAFETY: the calling interpreter's own frames, published by the native call.
-    claim_threads(rt);
-    // SAFETY: the calling interpreter's own frames, published by the native call, and its
-    // registry (the GIL is held, so no state changes meanwhile).
-    unsafe { dump_traceback(fd, &raw const rt.th, id, all_threads, Some(id), limit) };
+    // SAFETY: native module calls receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    // SAFETY: the GIL keeps the registry and every state in it live.
+    unsafe { dump_traceback(fd, vm.threads(), all_threads, Some(id), limit) };
     Ok(Value::NONE)
 }
 
@@ -887,7 +824,7 @@ fn enable(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyResult
     let limit = max_threads(rt, limit)?;
     let (fd, file) = file_descriptor(rt, file)?;
     store(rt, FATAL_FILE, file);
-    claim(rt);
+    OWNER.store(rt.interpreter_ptr().cast(), Ordering::SeqCst);
     FATAL_FD.store(fd, Ordering::Relaxed);
     FATAL_ALL_THREADS.store(all_threads, Ordering::Relaxed);
     FATAL_C_STACK.store(c_stack, Ordering::Relaxed);
@@ -968,13 +905,17 @@ fn timeout_header(micros: u64) -> Vec<u8> {
     text.into_bytes()
 }
 
-/// Stops the watchdog, if any, and waits for its thread.
-fn cancel_watchdog() {
-    let running = WATCHDOG
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
-    if let Some((cancel, handle)) = running {
+/// Unpublishes and joins the watchdog while its configuration lock is held.
+fn stop_watchdog(running: &mut Option<(Arc<Cancel>, JoinHandle<()>)>) {
+    if let Some((cancel, handle)) = running.take() {
+        cancel.owner.store(ptr::null_mut(), Ordering::SeqCst);
+        // SAFETY: `getpid` has no preconditions.
+        if cancel.pid != unsafe { libc::getpid() } {
+            // The forked child has no watchdog thread and cannot touch its copied join handle
+            // or lock, which the vanished thread may have held.
+            mem::forget((cancel, handle));
+            return;
+        }
         *cancel
             .cancelled
             .lock()
@@ -991,7 +932,6 @@ struct Watch {
     exit: bool,
     fd: c_int,
     header: Vec<u8>,
-    owner: OwnerThread,
     max_threads: i64,
 }
 
@@ -1011,17 +951,14 @@ fn watchdog(cancel: &Cancel, watch: &Watch) {
             return;
         }
         put(watch.fd, &watch.header);
-        // SAFETY: the watched thread outlives the watchdog (teardown joins it first); the
-        // walk is a racy snapshot of a running thread, as CPython's.
-        unsafe {
-            dump_traceback(
-                watch.fd,
-                watch.owner.0,
-                watch.owner.1,
-                true,
-                None,
-                watch.max_threads,
-            );
+        {
+            let _reader = ThreadReaders::enter();
+            // SAFETY: the owner unpublishes and joins this watchdog before teardown.
+            let Some(interp) = (unsafe { cancel.owner.load(Ordering::SeqCst).as_ref() }) else {
+                return;
+            };
+            // SAFETY: the guard keeps the registry's thread blocks alive during the walk.
+            unsafe { dump_traceback(watch.fd, interp.threads(), true, None, watch.max_threads) };
         }
         if watch.exit {
             // SAFETY: `_exit` ends the process without running anything else.
@@ -1063,23 +1000,23 @@ fn dump_traceback_later(
         return Err(rt.raise(Exc::OverflowError, "timeout value is too large"));
     }
     let (fd, file) = file_descriptor(rt, file)?;
-    cancel_watchdog();
+    let mut running = WATCHDOG.lock().unwrap_or_else(PoisonError::into_inner);
+    stop_watchdog(&mut running);
     store(rt, LATER_FILE, file);
-    claim(rt);
     let header = timeout_header(micros as u64);
     let cancel = Arc::new(Cancel {
+        owner: AtomicPtr::new(rt.interpreter_ptr().cast()),
+        // SAFETY: `getpid` has no preconditions.
+        pid: unsafe { libc::getpid() },
         cancelled: Mutex::new(false),
         wake: Condvar::new(),
     });
-    // SAFETY: `pthread_self` has no preconditions.
-    let owner = OwnerThread(&raw const rt.th, unsafe { libc::pthread_self() } as u64);
     let watch = Watch {
         timeout: Duration::from_micros(micros as u64),
         repeat,
         exit,
         fd,
         header,
-        owner,
         max_threads: limit,
     };
     let shared = Arc::clone(&cancel);
@@ -1087,7 +1024,7 @@ fn dump_traceback_later(
         .name("faulthandler watchdog".to_owned())
         .spawn(move || watchdog(&shared, &watch));
     if let Ok(handle) = spawned {
-        *WATCHDOG.lock().unwrap_or_else(PoisonError::into_inner) = Some((cancel, handle));
+        *running = Some((cancel, handle));
         Ok(Value::NONE)
     } else {
         store(rt, LATER_FILE, Value::NONE);
@@ -1096,7 +1033,7 @@ fn dump_traceback_later(
 }
 
 fn cancel_dump_traceback_later(rt: &mut Rt, _module: Value) -> PyResult<Value> {
-    cancel_watchdog();
+    stop_watchdog(&mut WATCHDOG.lock().unwrap_or_else(PoisonError::into_inner));
     store(rt, LATER_FILE, Value::NONE);
     Ok(Value::NONE)
 }
@@ -1164,7 +1101,7 @@ fn register(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> PyResu
     user.all_threads.store(all_threads, Ordering::Relaxed);
     user.max_threads.store(limit, Ordering::Relaxed);
     user.chain.store(chain, Ordering::Relaxed);
-    claim(rt);
+    OWNER.store(rt.interpreter_ptr().cast(), Ordering::SeqCst);
     let files = user_files(rt)?;
     let key = Value::int(number as i64).expect("signal number");
     dict::setitem(rt, files, key, file)?;
@@ -1278,17 +1215,27 @@ static METHODS: &[MethodDef] = &[
 
 /// Releases everything this interpreter holds: the handlers stop walking its frames.
 fn teardown(vm: &mut VmThread) {
-    if OWNER.load(Ordering::Acquire) != &raw mut vm.rt.th {
-        return;
+    let interp = vm.interpreter_ptr();
+    {
+        let mut running = WATCHDOG.lock().unwrap_or_else(PoisonError::into_inner);
+        if running
+            .as_ref()
+            .is_some_and(|(cancel, _)| cancel.owner.load(Ordering::SeqCst) == interp)
+        {
+            stop_watchdog(&mut running);
+        }
     }
-    cancel_watchdog();
-    disable_fatal();
-    for number in 1..NSIG {
-        unregister_signal(number);
+    if OWNER
+        .compare_exchange(interp, ptr::null_mut(), Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        disable_fatal();
+        for number in 1..NSIG {
+            unregister_signal(number);
+        }
     }
-    OWNER.store(ptr::null_mut(), Ordering::Release);
-    OWNER_THREADS.store(ptr::null_mut(), Ordering::Release);
-    OWNER_VM.store(ptr::null_mut(), Ordering::Release);
+    // A reader may have seen this interpreter even if another has since claimed ownership.
+    ThreadReaders::synchronize();
 }
 
 fn install_state(vm: &mut VmThread) -> PyResult<()> {

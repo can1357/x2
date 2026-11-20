@@ -2,7 +2,7 @@
 
 use core::ffi::{CStr, c_int, c_long};
 
-use abi::{RootRange, Value};
+use abi::Value;
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Slot, Type, TypeFlags, bytes,
     call, container, dict, int, intern, list, number, string, tuple,
@@ -57,13 +57,10 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
 /// `PyErr_NewException("termios.error", NULL, NULL)`: a heap subclass of `Exception`.
 fn new_error(vm: &mut VmThread) -> PyResult<Gc<Type>> {
     let base = vm.rt.ty(BuiltinType::Exception).value(&vm.rt);
-    let mut roots = [base, Value::NONE, Value::NONE];
-    let mut range = RootRange::new(roots.as_ptr(), roots.len());
-    // SAFETY: `roots` stays in place until the range is unlinked below.
-    unsafe { vm.rt.th.link_roots(&raw mut range) };
-    let result = (|| {
-        roots[1] = tuple::from_slice(&mut vm.rt, &[roots[0]])?;
-        roots[2] = dict::new(&mut vm.rt)?;
+    let result = abi::rooted(vm, 3, |vm, roots| {
+        roots.set(0, base);
+        roots.set(1, tuple::from_slice(&mut vm.rt, &[roots[0]])?);
+        roots.set(2, dict::new(&mut vm.rt)?);
         let namespace =
             Gc::<dict::Dict>::exact(roots[2]).ok_or_else(|| internal(&mut vm.rt, "namespace"))?;
         let key = intern::intern_static(&mut vm.rt, "__module__")?;
@@ -77,9 +74,7 @@ fn new_error(vm: &mut VmThread) -> PyResult<Gc<Type>> {
             &[name, roots[1], roots[2]],
             Value::NONE,
         )
-    })();
-    // SAFETY: linked above.
-    unsafe { vm.rt.th.unlink_roots(&raw mut range) };
+    });
     let class = result?;
     Gc::<Type>::downcast(class).ok_or_else(|| internal(&mut vm.rt, "termios.error"))
 }
@@ -165,12 +160,8 @@ fn tcgetattr(rt: &mut Rt, _: Value, fd: Value) -> PyResult<Value> {
         )
     };
     let characters = list::from_slice(rt, &[])?;
-    let mut values = [Value::NONE; 7];
-    values[6] = characters;
-    let mut range = RootRange::new(values.as_ptr(), values.len());
-    // SAFETY: `values` stays in place until the range is unlinked below.
-    unsafe { rt.th.link_roots(&raw mut range) };
-    let result = (|| {
+    abi::rooted(rt, 7, |rt, values| {
+        values.set(6, characters);
         let items = Gc::<list::List>::exact(values[6]).ok_or_else(|| internal(rt, "cc list"))?;
         let canonical = mode.c_lflag & libc::ICANON != 0;
         for (index, &character) in mode.c_cc.iter().enumerate() {
@@ -181,7 +172,7 @@ fn tcgetattr(rt: &mut Rt, _: Value, fd: Value) -> PyResult<Value> {
             };
             list::append(rt, items, item)?;
         }
-        for (slot, field) in values.iter_mut().zip([
+        for (slot, field) in values.cells().iter().zip([
             mode.c_iflag as i64,
             mode.c_oflag as i64,
             mode.c_cflag as i64,
@@ -189,13 +180,10 @@ fn tcgetattr(rt: &mut Rt, _: Value, fd: Value) -> PyResult<Value> {
             ispeed as i64,
             ospeed as i64,
         ]) {
-            *slot = int::from_i64(rt, field)?;
+            slot.set(int::from_i64(rt, field)?);
         }
-        list::from_slice(rt, &values)
-    })();
-    // SAFETY: linked above.
-    unsafe { rt.th.unlink_roots(&raw mut range) };
-    result
+        list::from_slice(rt, values)
+    })
 }
 
 fn tcsetattr(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {

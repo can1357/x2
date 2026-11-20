@@ -11,14 +11,15 @@ use objects::dict::{self, Dict};
 use objects::{Gc, intern};
 use vm::{VmThread, call, function};
 
-fn interpreter() -> Box<VmThread> {
+fn interpreter() -> Box<vm::Interpreter> {
     interpreter_with_config(support::config(vm::Driver::Match, false, false))
 }
 
-fn interpreter_with_config(config: vm::VmConfig) -> Box<VmThread> {
-    let mut vm = support::start(config);
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+fn interpreter_with_config(config: vm::VmConfig) -> Box<vm::Interpreter> {
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) {
@@ -38,9 +39,10 @@ fn run(vm: &mut VmThread, source: &str) {
 
 #[test]
 fn native_description_results_survive_gc_stress() {
-    let mut vm = interpreter_with_config(support::config(vm::Driver::Match, false, true));
+    let mut interp = interpreter_with_config(support::config(vm::Driver::Match, false, true));
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _opcode as opcode
 class Index:
@@ -63,9 +65,10 @@ assert names == ['__enter__', '__exit__', '__aenter__', '__aexit__']
 
 #[test]
 fn dis_views_x2_code_in_cpython_opnames() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import dis, io
 assert dis.COMPILER_FLAG_NAMES[1] == 'OPTIMIZED'
@@ -125,9 +128,10 @@ assert 'IMPORT_NAME' in out.getvalue() and '(foo + lazy)' in out.getvalue(), out
 
 #[test]
 fn executor_facility_is_explicitly_unavailable() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _opcode
 code = (lambda: None).__code__
@@ -144,9 +148,10 @@ for offset in [-1, 0, 1, 1000000]:
 
 #[test]
 fn index_protocol_conversion_order_and_description_mutability() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import _opcode as o
 class Index:
@@ -201,9 +206,10 @@ for name, expected in [('x' * 120, 'x' * 100), ('é' * 70, 'é' * 50), ('a' * 99
 
 #[test]
 fn real_opcode_and_dis_imports_and_oracle_surface() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _opcode as o
 import opcode
@@ -235,9 +241,10 @@ assert [(i.opname, i.opcode, i.arg, i.argval) for i in dis._get_instructions_byt
 
 #[test]
 fn all_real_pseudo_specialized_and_invalid_opcode_flags() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import _opcode as o
 expected = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266]
@@ -274,9 +281,10 @@ for opcode in [-2147483648, 2147483647]:
 
 #[test]
 fn oracle_stack_effect_matrix_including_c_int_wraparound_and_jumps() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import _opcode as o
 arguments = [None, -2147483648, -4, -3, -2, -1, 0, 1, 2, 3, 255, 256, 511, 65535, 2147483646, 2147483647, 2147483648, 4294967295, 4294967296, 1099511627776, 9223372036854775807]
@@ -328,9 +336,10 @@ for opcodes, effects in groups:
 
 #[test]
 fn oracle_argument_errors_and_precedence() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import _opcode as o
 cases = [

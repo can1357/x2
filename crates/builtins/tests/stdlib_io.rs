@@ -1,13 +1,14 @@
 //! CPython 3.14.6 I/O protocols, file factories and shutdown flushing.
 //!
-//! Budget by design: six interpreters on Match: one broad stdlib/import case,
-//! one native allocation-contract case and three exit programs without stress,
+//! Budget by design: seven interpreters on Match: one broad stdlib/import case,
+//! two native rooting cases and three exit programs without stress,
 //! plus one native-only stress case containing
 //! fewer than 40 explicit stream/view operations. No driver/step-reenter matrix.
 
 mod support;
 
-use objects::{Gc, dict, intern, string};
+use abi::Value;
+use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, attribute, descr, dict, intern, string};
 use std::sync::atomic::{AtomicU64, Ordering};
 use vm::{VmThread, call, function, program};
 
@@ -34,12 +35,13 @@ enum Collection {
     Stress,
 }
 
-fn interpreter(collection: Collection) -> Box<VmThread> {
+fn interpreter(collection: Collection) -> Box<vm::Interpreter> {
     let mut config = support::config(vm::Driver::Match, false, false);
     config.gc_stress = matches!(collection, Collection::Stress);
-    let mut vm = support::start(config);
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 fn run(vm: &mut VmThread, source: &str, directory: &Directory) {
     let unit = support::compile(vm, source, "<io test>");
@@ -64,9 +66,10 @@ fn run(vm: &mut VmThread, source: &str, directory: &Directory) {
 #[test]
 fn io_protocols_factories_memory_buffers_and_text_cookies() {
     let directory = Directory::new();
-    let mut vm = interpreter(Collection::Normal);
+    let mut interp = interpreter(Collection::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"def _describe(value):
     try:
         return repr(value)
@@ -507,11 +510,12 @@ _expect('readinto bounds', _message(lambda: Overread().read(3)), 'ValueError: re
 #[test]
 fn buffered_and_text_classes_inherit_object_new() {
     let directory = Directory::new();
-    let mut vm = interpreter(Collection::Normal);
+    let mut interp = interpreter(Collection::Normal);
+    let vm = interp.main_context_mut();
     // CPython 3.15: these classes have no `__new__` of their own; `object.__new__` (also
     // reached as `_io._IOBase.__new__`) allocates an uninitialized instance.
     run(
-        &mut vm,
+        vm,
         r"
 import _io
 for class_ in [_io.BufferedReader, _io.BufferedWriter, _io.BufferedRandom,
@@ -535,9 +539,10 @@ for class_ in [_io.BufferedReader, _io.TextIOWrapper]:
 #[test]
 fn native_streams_keep_buffers_codecs_and_paths_rooted() {
     let directory = Directory::new();
-    let mut vm = interpreter(Collection::Stress);
+    let mut interp = interpreter(Collection::Stress);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _io
 binary = _io.BytesIO(b'alpha')
@@ -577,11 +582,68 @@ with _io.FileIO(Path(), 'w+') as raw:
 }
 
 #[test]
+fn a_native_caller_keeps_its_bytesio_view_during_write() {
+    #[inline(never)]
+    fn write_with_view(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+        let (stream, source) = (args[0], args[1]);
+        let getbuffer_name = intern::intern_static(rt, "getbuffer")?;
+        let write_name = intern::intern_static(rt, "write")?;
+        let getbuffer = attribute::getattr(rt, stream, getbuffer_name)?;
+        let local = [objects::call::call(rt, getbuffer, &[], Value::NONE)?];
+        let held = std::hint::black_box(&local);
+        let write = attribute::getattr(rt, stream, write_name)?;
+        // Both descriptors enter directly from Rust, without starting a nested driver.
+        // The view lives only in this native stack slot until the native returns it.
+        let result = objects::call::call(rt, write, &[source], Value::NONE);
+        let view = std::hint::black_box(held)[0];
+        let Err(error) = result else {
+            panic!("BytesIO.write accepted a live, native-only view");
+        };
+        if rt.catch(Exc::BufferError) {
+            Ok(view)
+        } else {
+            Err(error)
+        }
+    }
+
+    static WRITE_WITH_VIEW: MethodDef = MethodDef::method(
+        "_test_write_with_view",
+        NativeFn::Positional {
+            min: 2,
+            max: 2,
+            f: write_with_view,
+        },
+    );
+
+    let directory = Directory::new();
+    let mut interpreter = interpreter(Collection::Normal);
+    let vm = interpreter.main_context_mut();
+    let builtins = Gc::<dict::Dict>::exact(vm.builtins()).expect("builtins");
+    let key = intern::intern_static(&mut vm.rt, WRITE_WITH_VIEW.name).expect("name");
+    let helper =
+        descr::new_native_function(&mut vm.rt, &WRITE_WITH_VIEW, Value::NONE).expect("native");
+    dict::setitem(&mut vm.rt, builtins, key, helper).expect("install native");
+    run(
+        vm,
+        r"
+import _io
+stream = _io.BytesIO(b'abc')
+view = _test_write_with_view(stream, b'!')
+assert view.tobytes() == b'abc'
+view.release()
+assert stream.write(b'x') == 1
+",
+        &directory,
+    );
+}
+
+#[test]
 fn text_writes_preserve_callbacks_translation_and_errors() {
     let directory = Directory::new();
-    let mut vm = interpreter(Collection::Normal);
+    let mut interp = interpreter(Collection::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _io
 
@@ -661,9 +723,10 @@ fn process_exit_flushes_replaced_stdout_on_every_path() {
             output.to_str().expect("UTF-8 output path")
         );
         std::fs::write(&script, source).expect("script");
-        let mut vm = interpreter(Collection::Normal);
+        let mut interp = interpreter(Collection::Normal);
+        let vm = interp.main_context_mut();
         assert_eq!(
-            program::run_file(&mut vm, script.to_str().expect("UTF-8 script path")),
+            program::run_file(vm, script.to_str().expect("UTF-8 script path")),
             expected
         );
         assert_eq!(std::fs::read(&output).expect("flushed output"), b"kept\n");

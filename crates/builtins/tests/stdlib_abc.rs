@@ -202,9 +202,10 @@ else:
 // fewer than 20 ABC helper calls and no Python stdlib imports.
 #[test]
 fn abc_methods_caches_and_collection_registration() {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    execute(&mut vm, SOURCE);
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    execute(vm, SOURCE);
     assert!(
         vm.registered_type(&builtins::stdlib::abc::ABC_DATA_TYPE)
             .is_some()
@@ -213,10 +214,11 @@ fn abc_methods_caches_and_collection_registration() {
 
 #[test]
 fn native_abc_roots_under_gc_stress() {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, true));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    let mut interp = support::start(support::config(vm::Driver::Match, false, true));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     execute(
-        &mut vm,
+        vm,
         r"
 import _abc
 class Meta(type):

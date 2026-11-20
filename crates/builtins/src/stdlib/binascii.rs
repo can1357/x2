@@ -1398,12 +1398,9 @@ pub fn new_exception(
     base: Value,
 ) -> PyResult<Gc<Type>> {
     let bases = tuple::from_slice(&mut vm.rt, &[base])?;
-    let mut roots = [bases, Value::NONE];
-    let mut range = abi::RootRange::new(roots.as_ptr(), roots.len());
-    // SAFETY: `roots` stays in place until the range is unlinked below.
-    unsafe { vm.rt.th.link_roots(&raw mut range) };
-    let result = (|| {
-        roots[1] = dict::new(&mut vm.rt)?;
+    let result = abi::rooted(vm, 2, |vm, roots| {
+        roots.set(0, bases);
+        roots.set(1, dict::new(&mut vm.rt)?);
         let namespace = Gc::<dict::Dict>::exact(roots[1]).expect("namespace dict");
         let key = intern::intern_static(&mut vm.rt, "__module__")?;
         let module = intern::intern_static(&mut vm.rt, module)?;
@@ -1416,9 +1413,7 @@ pub fn new_exception(
             &[name, roots[0], roots[1]],
             Value::NONE,
         )
-    })();
-    // SAFETY: linked above.
-    unsafe { vm.rt.th.unlink_roots(&raw mut range) };
+    });
     Ok(Gc::<Type>::downcast(result?).expect("exception class"))
 }
 

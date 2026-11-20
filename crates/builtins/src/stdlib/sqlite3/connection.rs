@@ -7,7 +7,7 @@ use core::ptr;
 use std::ffi::CString;
 use std::rc::{Rc, Weak};
 
-use abi::Value;
+use abi::{Value, rooted};
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, attribute, buffer,
     bytes, call, dict, float, int, list, native, number, repr, string, tuple,
@@ -21,7 +21,7 @@ use super::{
     BLOB_TYPE, CONNECTION_TYPE, CURSOR_TYPE, DbError, LEGACY_TRANSACTION_CONTROL, LRU_CACHE,
     bad_argument, blob, c_string, callback_rt, callback_tracebacks, chain, cursor, docs,
     instance_of, name, raise, registered, registered_error, state, statement, store, str_from_utf8,
-    str_or_none, utf8, vm, with_rt, with_simple_buffer,
+    str_or_none, utf8, with_rt, with_simple_buffer,
 };
 
 /// `__doc__` of the type.
@@ -458,7 +458,9 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     } else {
         autocommit_converter(rt, autocommit)?
     };
-    crate::sys::audit(vm(rt), "sqlite3.connect", &[database])?;
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { vm::VmThread::from_rt(rt) };
+    crate::sys::audit(vm, "sqlite3.connect", &[database])?;
     let path = crate::stdlib::posixsubprocess::fs_path(rt, database)?;
     let conn = connection(&this);
     if conn.initialized.get() {
@@ -514,7 +516,9 @@ fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     drop(conn.trace_ctx.take());
     drop(conn.progress_ctx.take());
     drop(conn.authorizer_ctx.take());
-    crate::sys::audit(vm(rt), "sqlite3.connect/handle", &[this])?;
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { vm::VmThread::from_rt(rt) };
+    crate::sys::audit(vm, "sqlite3.connect/handle", &[this])?;
     conn.initialized.set(true);
     if autocommit == Autocommit::Disabled {
         exec_stmt(rt, conn, c"BEGIN")?;
@@ -584,7 +588,8 @@ fn repr_text(rt: &mut Rt, value: Value) -> String {
 /// connection.
 fn finalize(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let earlier = rt.take_exception();
-    let teardown = vm(rt).is_finalizing();
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let teardown = unsafe { vm::VmThread::from_rt(rt) }.is_finalizing();
     let db = connection(&this).db();
     if teardown && !db.is_null() {
         remove_callbacks(db);
@@ -593,7 +598,9 @@ fn finalize(rt: &mut Rt, this: Value) -> PyResult<Value> {
         let shown = repr_text(rt, this);
         let message = format!("unclosed database in {shown}");
         let category = rt.ty(BuiltinType::ResourceWarning).value(rt);
-        if crate::stdlib::warnings::warn_with_source(vm(rt), category, &message, 1, this).is_err()
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        let vm = unsafe { vm::VmThread::from_rt(rt) };
+        if crate::stdlib::warnings::warn_with_source(vm, category, &message, 1, this).is_err()
             && rt.pending_matches(Exc::Warning)
         {
             rt.report_pending_unraisable(
@@ -854,12 +861,12 @@ unsafe fn with_params<R>(
     body: impl FnOnce(&mut Rt, &[Value]) -> PyResult<R>,
 ) -> PyResult<R> {
     let count = usize::try_from(argc).unwrap_or(0);
-    crate::stdlib::ctypes::rooted_slots(rt, count, |rt, slots| {
-        for (index, slot) in slots.iter_mut().enumerate() {
+    rooted(rt, count, |rt, slots| {
+        for (index, slot) in slots.cells().iter().enumerate() {
             // SAFETY: caller contract.
             let value = unsafe { *argv.add(index) };
             // SAFETY: a protected value of the running function.
-            *slot = match unsafe { ffi::sqlite3_value_type(value) } {
+            slot.set(match unsafe { ffi::sqlite3_value_type(value) } {
                 ffi::SQLITE_INTEGER => {
                     // SAFETY: as above.
                     int::from_i64(rt, unsafe { ffi::sqlite3_value_int64(value) })?
@@ -895,7 +902,7 @@ unsafe fn with_params<R>(
                     bytes::from_bytes(rt, data)?
                 }
                 _ => Value::NONE,
-            };
+            });
         }
         body(rt, slots)
     })
@@ -1528,13 +1535,13 @@ unsafe extern "C" fn authorizer_callback(
     // SAFETY: the authorizer context of the connection.
     let callback = unsafe { callback_of(data) };
     let callable = callback.callable;
-    let result = crate::stdlib::ctypes::rooted::<4, _>(rt, |rt, slots| {
+    let result = rooted(rt, 4, |rt, slots| {
         // SAFETY: SQLite passes NUL-terminated strings or null.
         unsafe {
-            slots[0] = str_or_none(rt, arg1)?;
-            slots[1] = str_or_none(rt, arg2)?;
-            slots[2] = str_or_none(rt, database)?;
-            slots[3] = str_or_none(rt, source)?;
+            slots.set(0, str_or_none(rt, arg1)?);
+            slots.set(1, str_or_none(rt, arg2)?);
+            slots.set(2, str_or_none(rt, database)?);
+            slots.set(3, str_or_none(rt, source)?);
         }
         let action = int::from_i64(rt, i64::from(action))?;
         call::call(
@@ -1928,11 +1935,17 @@ unsafe extern "C" fn collation_callback(
     // SAFETY: the collation's context.
     let callback = unsafe { callback_of(data) };
     let callable = callback.callable;
-    let result = crate::stdlib::ctypes::rooted::<2, _>(rt, |rt, slots| {
+    let result = rooted(rt, 2, |rt, slots| {
         // SAFETY: SQLite passes both texts with their byte lengths.
-        slots[0] = str_from_utf8(rt, unsafe { raw_bytes(text1.cast(), length1) })?;
+        slots.set(
+            0,
+            str_from_utf8(rt, unsafe { raw_bytes(text1.cast(), length1) })?,
+        );
         // SAFETY: as above.
-        slots[1] = str_from_utf8(rt, unsafe { raw_bytes(text2.cast(), length2) })?;
+        slots.set(
+            1,
+            str_from_utf8(rt, unsafe { raw_bytes(text2.cast(), length2) })?,
+        );
         call::call(rt, callable, &[slots[0], slots[1]], Value::NONE)
     });
     // A failure stays pending: execution reports it once the statement returns.
@@ -2308,8 +2321,7 @@ fn setconfig(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     }
     let mut actual: c_int = 0;
     // SAFETY: an open connection; a boolean verb takes `int, int*`.
-    let code =
-        unsafe { ffi::sqlite3_db_config(conn.db(), op, c_int::from(enable), &raw mut actual) };
+    let code = unsafe { ffi::db_config_flag(conn.db(), op, c_int::from(enable), &raw mut actual) };
     if code != ffi::SQLITE_OK {
         util::set_error_from_db(rt, conn.db());
         return Err(pending(rt));
@@ -2329,7 +2341,7 @@ fn getconfig(rt: &mut Rt, this: Value, op: Value) -> PyResult<Value> {
     }
     let mut current: c_int = 0;
     // SAFETY: an open connection; a boolean verb takes `int, int*` (-1 only queries).
-    let code = unsafe { ffi::sqlite3_db_config(conn.db(), op, -1_i32, &raw mut current) };
+    let code = unsafe { ffi::db_config_flag(conn.db(), op, -1, &raw mut current) };
     if code != ffi::SQLITE_OK {
         util::set_error_from_db(rt, conn.db());
         return Err(pending(rt));

@@ -181,7 +181,9 @@ fn counters(rt: &mut Rt, entries: &[(&'static str, u64)]) -> PyResult<Gc<dict::D
 fn open_file(rt: &mut Rt, path: Value, write: bool) -> PyResult<File> {
     let mode = string::from_str(rt, if write { "wb" } else { "rb" })?;
     let flags = int::from_i64(rt, 0)?;
-    crate::sys::audit(super::vm(rt), "open", &[path, mode, flags])?;
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    crate::sys::audit(vm, "open", &[path, mode, flags])?;
     let encoded = super::fs_encode(rt, path)?;
     let name = OsStr::from_bytes(&encoded);
     let opened = if write {

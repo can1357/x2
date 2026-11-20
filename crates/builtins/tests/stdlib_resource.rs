@@ -13,11 +13,12 @@ use vm::{Driver, VmThread, call, function};
 /// Serialises this target's interpreters: they change and restore process-wide resource limits.
 static PROCESS: Mutex<()> = Mutex::new(());
 
-fn interpreter(stress: bool) -> Box<VmThread> {
-    let mut vm = support::start(support::config(Driver::Match, false, stress));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm::import::register_native(&mut vm, "resource", builtins::stdlib::resource::init);
-    vm
+fn interpreter(stress: bool) -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(Driver::Match, false, stress));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    vm::import::register_native(vm, "resource", builtins::stdlib::resource::init);
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) {
@@ -42,9 +43,10 @@ fn limits_round_trip_and_usage_matches_cpython() {
     let _guard = PROCESS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import resource
 assert resource.error is OSError, 'resource.error is OSError'
@@ -95,9 +97,10 @@ fn usage_records_survive_gc_stress() {
     let _guard = PROCESS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter(true);
+    let mut interp = interpreter(true);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import resource
 for _ in range(3):

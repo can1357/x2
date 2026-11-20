@@ -110,7 +110,7 @@ pub(super) const fn enabled(rt: &Rt) -> bool {
     rt.heap().automatic_collection()
 }
 
-pub(super) const fn set_enabled(rt: &mut Rt, enabled: bool) {
+pub(super) fn set_enabled(rt: &mut Rt, enabled: bool) {
     rt.heap_mut().set_automatic_collection(enabled);
 }
 
@@ -136,10 +136,10 @@ pub(super) fn collect(
     garbage: Option<Gc<List>>,
     report: bool,
 ) -> PyResult<Counters> {
-    let before = both(rt.heap().stats());
+    let before = both(&rt.heap().stats());
     if generation == 0 {
         rt.heap_mut().collect_young();
-        let done = both(rt.heap().stats()).since(before);
+        let done = both(&rt.heap().stats()).since(before);
         service(rt)?;
         return Ok(done);
     }
@@ -155,7 +155,7 @@ pub(super) fn collect(
     let saved = save(rt, garbage, report);
     passes?;
     saved?;
-    let mut done = both(rt.heap().stats()).since(before);
+    let mut done = both(&rt.heap().stats()).since(before);
     done.collected = cyclic as u64;
     Ok(done)
 }
@@ -200,7 +200,7 @@ fn save(rt: &mut Rt, garbage: Option<Gc<List>>, report: bool) -> PyResult<()> {
     // The heap no longer roots them: root the copies while the list grows (G1).
     let mut roots = RootRange::new(saved.as_ptr(), saved.len());
     // SAFETY: `roots` stays on this frame until unlinked, and `saved` is not resized.
-    unsafe { rt.th.link_roots(&raw mut roots) };
+    unsafe { rt.thread_mut().link_roots(&raw mut roots) };
     let result = saved.iter().try_for_each(|&value| {
         if report {
             eprintln!(
@@ -212,7 +212,7 @@ fn save(rt: &mut Rt, garbage: Option<Gc<List>>, report: bool) -> PyResult<()> {
         list::append(rt, garbage, value)
     });
     // SAFETY: linked above.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
+    unsafe { rt.thread_mut().unlink_roots(&raw mut roots) };
     result
 }
 
@@ -229,7 +229,7 @@ const fn both(stats: &gc::HeapStats) -> Counters {
 }
 
 /// Applies explicitly requested Python thresholds without tightening the default byte budget.
-pub(super) const fn set_thresholds(rt: &mut Rt, nursery: i32, old_scan: u32) {
+pub(super) fn set_thresholds(rt: &mut Rt, nursery: i32, old_scan: u32) {
     let object_limit = match nursery {
         ..0 => 1,
         super::DEFAULT_THRESHOLD0.. => usize::MAX,
@@ -240,20 +240,20 @@ pub(super) const fn set_thresholds(rt: &mut Rt, nursery: i32, old_scan: u32) {
     heap.set_major_growth_percent(old_scan.saturating_mul(5));
 }
 
-pub(super) const fn count(rt: &Rt) -> (usize, u64) {
+pub(super) fn count(rt: &Rt) -> (usize, u64) {
     (
         rt.heap().allocations_since_collection(),
-        rt.heap().stats().minor_collections_since_major,
+        rt.heap().minor_collections_since_major(),
     )
 }
 
 /// `gc.get_stats()`: minors at index zero, majors at index two, the middle entry empty.
-pub(super) const fn stats(rt: &Rt) -> [Counters; 3] {
+pub(super) fn stats(rt: &Rt) -> [Counters; 3] {
     let stats = rt.heap().stats();
     [
-        Counters::minor(stats),
+        Counters::minor(&stats),
         Counters::EMPTY,
-        Counters::major(stats),
+        Counters::major(&stats),
     ]
 }
 

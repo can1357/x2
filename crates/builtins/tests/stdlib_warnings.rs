@@ -13,16 +13,17 @@ use objects::dict::{self, Dict};
 use objects::{BuiltinType, Exc, Gc, intern};
 use vm::{VmThread, call, function};
 
-fn interpreter() -> Box<VmThread> {
+fn interpreter() -> Box<vm::Interpreter> {
     interpreter_with_options(&builtins::InstallOptions::default())
 }
 
-fn interpreter_with_options(options: &builtins::InstallOptions) -> Box<VmThread> {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
+fn interpreter_with_options(options: &builtins::InstallOptions) -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
     vm.rt.heap_mut().set_stress(gc::Stress::Off);
-    builtins::install_with_options(&mut vm, options)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+    builtins::install_with_options(vm, options)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) {
@@ -55,11 +56,12 @@ fn run_with_stress(vm: &mut VmThread, source: &str, stress: gc::Stress) {
 
 #[test]
 fn native_warning_rooting_without_python_stdlib_imports() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     // _warnings needs this native dependency; do not stress unrelated initialization.
-    run(&mut vm, "import _contextvars\n");
+    run(vm, "import _contextvars\n");
     run_with_stress(
-        &mut vm,
+        vm,
         r"
 import _warnings as native
 native.filters[:] = [('error', None, Warning, None, 0)]
@@ -100,12 +102,13 @@ cases = [
 
 #[test]
 fn objects_warnings_have_the_triggering_python_location() {
-    let mut vm = interpreter_with_options(&builtins::InstallOptions {
+    let mut interp = interpreter_with_options(&builtins::InstallOptions {
         bytes_warning: 1,
         ..builtins::InstallOptions::default()
     });
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         &format!(
             "{OBJECT_WARNING_CASES}\n{}",
             r"
@@ -132,12 +135,13 @@ with warnings.catch_warnings(record=True) as records:
 
 #[test]
 fn startup_warning_error_filters_and_bytes_precedence_match_cpython() {
-    let mut vm = interpreter_with_options(&builtins::InstallOptions {
+    let mut interp = interpreter_with_options(&builtins::InstallOptions {
         warnoptions: vec!["error".into()],
         ..builtins::InstallOptions::default()
     });
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         &format!(
             "{OBJECT_WARNING_CASES}\n{}",
             r"
@@ -159,12 +163,13 @@ for index, (source, category, message, line) in enumerate(cases[:2]):
 "
         ),
     );
+    drop(interp);
     let mut bytes_error = interpreter_with_options(&builtins::InstallOptions {
         bytes_warning: 2,
         ..builtins::InstallOptions::default()
     });
     run(
-        &mut bytes_error,
+        bytes_error.main_context_mut(),
         r#"
 import sys
 assert sys.flags.bytes_warning == 2
@@ -182,13 +187,14 @@ else:
     raise AssertionError('-bb must raise BytesWarning')
 "#,
     );
+    drop(bytes_error);
     let mut bytes_default = interpreter_with_options(&builtins::InstallOptions {
         bytes_warning: 1,
         warnoptions: vec!["error".into()],
         ..builtins::InstallOptions::default()
     });
     run(
-        &mut bytes_default,
+        bytes_default.main_context_mut(),
         r#"
 import sys
 import warnings
@@ -206,9 +212,10 @@ with warnings.catch_warnings(record=True) as records:
 
 #[test]
 fn compile_exec_and_stream_input_audit_payloads_and_rejections() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import sys
 import ast
@@ -320,9 +327,10 @@ finally:
 fn input_result_audit_is_terminal_only() {
     const CHILD: &str = "X2_TEST_INPUT_AUDIT_TTY_CHILD";
     if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new("1")) {
-        let mut vm = interpreter();
+        let mut interp = interpreter();
+        let vm = interp.main_context_mut();
         run(
-            &mut vm,
+            vm,
             r"
 import sys
 events = []
@@ -388,9 +396,10 @@ print('TTY_AUDIT_OK')
 
 #[test]
 fn native_surface_defaults_and_recursive_lock() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _warnings as native
 assert sorted(vars(native)) == ['__doc__', '__loader__', '__name__', '__package__', '__spec__', '_acquire_lock', '_defaultaction', '_filters_mutated_lock_held', '_onceregistry', '_release_lock', '_warnings_context', 'filters', 'warn', 'warn_explicit']
@@ -416,9 +425,10 @@ native._release_lock()
 
 #[test]
 fn native_module_reimport_preserves_interpreter_warning_state() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _warnings as first
 import sys
@@ -437,9 +447,10 @@ assert first._warnings_context is second._warnings_context
 
 #[test]
 fn registry_actions_follow_native_once_and_module_semantics() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import warnings
 import _warnings as native
@@ -474,9 +485,10 @@ with warnings.catch_warnings(record=True) as log:
 
 #[test]
 fn warning_instances_categories_and_validation_errors() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import warnings
 import _warnings as native
@@ -520,9 +532,10 @@ with warnings.catch_warnings():
 
 #[test]
 fn stacklevel_and_skip_prefixes_select_the_external_frame() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import warnings
 import _warnings as native
@@ -548,9 +561,10 @@ assert '__warningregistry__' in namespace
 
 #[test]
 fn filter_callbacks_are_reentrant_and_regex_filters_work() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import warnings
 import _warnings as native
@@ -581,9 +595,10 @@ with warnings.catch_warnings(record=True) as log:
 
 #[test]
 fn malformed_filters_and_registry_subclasses_use_native_validation() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import warnings
 import _warnings as native
@@ -626,9 +641,10 @@ with warnings.catch_warnings(record=True):
 
 #[test]
 fn context_filters_and_recording_share_the_native_contextvar() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import warnings
 import _warnings as native
@@ -663,9 +679,10 @@ finally:
 
 #[test]
 fn default_stderr_format_and_showwarning_replacement() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import warnings
 import _warnings as native
@@ -700,9 +717,10 @@ with warnings.catch_warnings():
 
 #[test]
 fn sys_records_use_structseq_and_native_names_follow_the_table() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import sys
 assert len(sys.flags) == 18
@@ -735,9 +753,10 @@ assert tuple(sorted(set(sys.builtin_module_names))) == sys.builtin_module_names
 
 #[test]
 fn sys_configuration_and_size_validation_use_real_runtime_state() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import sys
 assert sys.getfilesystemencoding() == 'utf-8'
@@ -804,9 +823,10 @@ sys.deactivate_stack_trampoline()
 
 #[test]
 fn sys_asyncgen_hooks_and_audit_callbacks_are_live_objects() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import sys
 saved = sys.get_asyncgen_hooks()
@@ -857,9 +877,10 @@ assert not any(event[0] == 'unwanted' for event in events)
 
 #[test]
 fn sys_installation_paths_and_approved_runtime_differences() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import sys
 assert sys.implementation.name == 'x2', sys.implementation.name
@@ -967,9 +988,10 @@ assert sys.getsizeof(Size()) == 23
 
 #[test]
 fn slotted_keyword_only_dataclasses_do_not_keep_instance_descriptors() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 from dataclasses import dataclass
 @dataclass(slots=True, kw_only=True)
@@ -997,9 +1019,10 @@ else:
 
 #[test]
 fn simple_namespace_construction_comparison_replacement_and_pickle_state() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 from types import SimpleNamespace as Namespace
 x = Namespace(a=1, b=2)
@@ -1064,9 +1087,10 @@ else:
 
 #[test]
 fn compile_ast_bridge_preserves_modes_type_comments_and_validation() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import ast
 tree = ast.parse('x = 1', type_comments=True)
@@ -1123,9 +1147,10 @@ for execute, argument, message in [
 
 #[test]
 fn exec_top_level_await_warns_without_running_the_coroutine() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import warnings
 with warnings.catch_warnings(record=True) as log:
@@ -1144,22 +1169,23 @@ with warnings.catch_warnings(record=True) as log:
 
 #[test]
 fn rust_runtime_entry_obeys_python_error_filters() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         "import warnings\nwarnings.simplefilter('error', RuntimeWarning)\n",
     );
     let category = vm.rt.ty(BuiltinType::RuntimeWarning).value(&vm.rt);
-    let result = builtins::stdlib::warnings::warn(&mut vm, category, "runtime warning", 1);
+    let result = builtins::stdlib::warnings::warn(vm, category, "runtime warning", 1);
     assert!(result.is_err());
     assert!(vm.rt.pending_matches(Exc::RuntimeWarning));
     assert_eq!(
-        support::describe_pending(&mut vm),
+        support::describe_pending(vm),
         "RuntimeWarning: runtime warning"
     );
 
     run(
-        &mut vm,
+        vm,
         r"
 import sys
 import warnings
@@ -1176,21 +1202,21 @@ warnings.simplefilter('always', ResourceWarning)
     };
     let source = dict::new(&mut vm.rt).expect("warning source");
     let category = vm.rt.ty(BuiltinType::ResourceWarning).value(&vm.rt);
-    builtins::stdlib::warnings::warn_with_source(&mut vm, category, "unclosed file", 1, source)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    builtins::stdlib::warnings::warn_with_source(vm, category, "unclosed file", 1, source)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     assert!(!vm.rt.is_pending());
     let sys = vm.sys_module();
-    let records = member(&mut vm, sys, "_source_warning_records");
+    let records = member(vm, sys, "_source_warning_records");
     let records = Gc::<objects::list::List>::exact(records).expect("captured warnings");
     assert_eq!(objects::list::len(records), 1);
     let record = objects::list::item_at(records, 0).expect("captured warning");
-    assert_eq!(member(&mut vm, record, "source"), source);
-    assert_eq!(member(&mut vm, record, "category"), category);
-    assert_eq!(support::text(member(&mut vm, record, "filename")), "<sys>");
-    assert_eq!(member(&mut vm, record, "lineno").as_int(), 0);
+    assert_eq!(member(vm, record, "source"), source);
+    assert_eq!(member(vm, record, "category"), category);
+    assert_eq!(support::text(member(vm, record, "filename")), "<sys>");
+    assert_eq!(member(vm, record, "lineno").as_int(), 0);
 
     run(
-        &mut vm,
+        vm,
         r"
 import sys
 import warnings
@@ -1205,11 +1231,11 @@ sys._source_warning_output = Output()
 sys.stderr = sys._source_warning_output
 ",
     );
-    builtins::stdlib::warnings::warn_with_source(&mut vm, category, "unclosed file", 1, source)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    builtins::stdlib::warnings::warn_with_source(vm, category, "unclosed file", 1, source)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     assert!(!vm.rt.is_pending());
-    let output = member(&mut vm, sys, "_source_warning_output");
-    let parts = member(&mut vm, output, "parts");
+    let output = member(vm, sys, "_source_warning_output");
+    let parts = member(vm, output, "parts");
     let parts = Gc::<objects::list::List>::exact(parts).expect("warning text parts");
     assert_eq!(objects::list::len(parts), 1);
     assert_eq!(
@@ -1219,15 +1245,15 @@ sys.stderr = sys._source_warning_output
     );
 
     run(
-        &mut vm,
+        vm,
         "import sys\nimport warnings\nsys.stderr = sys._source_warning_stderr\nwarnings.simplefilter('error', ResourceWarning)\n",
     );
     let result =
-        builtins::stdlib::warnings::warn_with_source(&mut vm, category, "unclosed file", 1, source);
+        builtins::stdlib::warnings::warn_with_source(vm, category, "unclosed file", 1, source);
     assert!(result.is_err());
     assert!(vm.rt.pending_matches(Exc::ResourceWarning));
     assert_eq!(
-        support::describe_pending(&mut vm),
+        support::describe_pending(vm),
         "ResourceWarning: unclosed file",
     );
 }

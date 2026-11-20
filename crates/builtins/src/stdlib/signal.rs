@@ -16,7 +16,6 @@ pub use linux::SIGINFO_TYPE;
 
 use std::ffi::CStr;
 use std::mem;
-use std::sync::atomic::AtomicU32;
 
 use abi::{Thread, Value};
 use objects::typeops::{self, StaticTypeSpec};
@@ -42,24 +41,15 @@ const SAVED_MASK: usize = SAVED * 2;
 const SAVED_TIMERS: usize = SAVED_MASK + 1;
 const STATE_FIELDS: usize = SAVED_TIMERS + 3;
 
-const fn vm_of(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: this module's native methods are called only on VmThread runtimes.
-    unsafe { VmThread::from_rt(rt) }
-}
-
-const fn poll_word(vm: &VmThread) -> *const AtomicU32 {
-    &raw const vm.rt.th.poll
-}
-
 /// The `_signal` part of `PyOS_AfterFork_Child`: forgets the signals tripped in the parent.
 ///
 /// Called by `os.fork`/`os.forkpty` and by `_posixsubprocess` (with `preexec_fn`) in the
 /// child before its `after_in_child` hooks; the signals' safe-point request is cleared. The
 /// dispositions, handlers and wakeup descriptor are inherited unchanged, as in CPython.
 pub fn after_fork_child(vm: &mut VmThread) {
-    if bridge::owns(poll_word(vm)) {
+    if bridge::owns(vm.interpreter_ptr()) {
         bridge::forget_pending();
-        vm.rt.th.clear_poll(abi::Thread::POLL_SIGNAL);
+        vm.rt.thread().clear_poll(abi::Thread::POLL_SIGNAL);
     }
 }
 
@@ -67,7 +57,7 @@ pub fn after_fork_child(vm: &mut VmThread) {
 /// then does not run), when SIGINT arrived since the last check on the thread that handles
 /// signals.
 pub fn capi_interrupt_occurred(vm: &VmThread) -> bool {
-    bridge::owns(poll_word(vm)) && bridge::take(libc::SIGINT)
+    vm.is_main_thread() && bridge::owns(vm.interpreter_ptr()) && bridge::take(libc::SIGINT)
 }
 
 /// `PySignal_SetWakeupFd`: replaces the signal wakeup descriptor (negative: none, with
@@ -152,9 +142,8 @@ fn validate_signum(rt: &mut Rt, number: i32) -> PyResult<()> {
 }
 
 fn require_owner(vm: &mut VmThread, operation: &str) -> PyResult<()> {
-    // The interpreter's main thread owns the bridge: every thread sees the same poll word,
-    // so the running thread must also be the main one (ADR 0088).
-    if bridge::owns(poll_word(vm)) && vm.is_main_thread() {
+    // Only the main thread of the interpreter that owns the bridge may change dispositions.
+    if bridge::owns(vm.interpreter_ptr()) && vm.is_main_thread() {
         Ok(())
     } else {
         Err(vm.rt.raise(
@@ -237,14 +226,13 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         return Ok(());
     }
     make_state(vm)?;
-    // The C handler's poll pointer must be detached even during panic unwinding;
+    // The handler's interpreter must be unpublished even during panic unwinding;
     // this cleanup uses only saved native state and never runs Python or raises.
     vm.at_teardown(cleanup);
     vm.set_signal_hook(Some(deliver));
     vm.set_interrupt_hook(Some(interrupt_main));
-    let poll = poll_word(vm).cast_mut();
     // Signals belong to the main interpreter's main thread (CPython; ADR 0089).
-    if !vm::interpreters::is_main(vm) || !bridge::claim(poll) {
+    if !vm::interpreters::is_main(vm) || !bridge::claim(vm.interpreter_ptr()) {
         return Ok(());
     }
     vm.at_exit(finalize);
@@ -286,7 +274,7 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
 /// `_thread.interrupt_main()` from a later `__del__` then reports "Signal 2 ignored due to
 /// race condition". Registered first among the exit hooks, so it runs last.
 fn finalize(vm: &mut VmThread) {
-    if !bridge::owns(poll_word(vm)) {
+    if !bridge::owns(vm.interpreter_ptr()) {
         return;
     }
     for number in 1..NSIG {
@@ -309,7 +297,7 @@ const fn is_default_or_ignore(handler: Value) -> bool {
 }
 
 fn cleanup(vm: &mut VmThread) {
-    if !bridge::detach(poll_word(vm)) {
+    if !bridge::detach(vm.interpreter_ptr()) {
         return;
     }
     // Stop/restore timers before restoring dispositions, so a timer installed by
@@ -363,7 +351,7 @@ pub fn interrupt_main(vm: &mut VmThread, number: i32) -> PyResult<()> {
     validate_signum(&mut vm.rt, number)?;
     install(vm)?;
     let handler = field(vm, number as usize);
-    if !is_default_or_ignore(handler) && bridge::owns(poll_word(vm)) {
+    if !is_default_or_ignore(handler) && bridge::owns(vm.interpreter_ptr()) {
         bridge::trip(number);
     }
     Ok(())
@@ -374,7 +362,7 @@ fn callable(rt: &Rt, value: Value) -> bool {
 }
 
 fn deliver(vm: &mut VmThread) -> PyResult<()> {
-    if !bridge::owns(poll_word(vm)) || !vm.is_main_thread() {
+    if !bridge::owns(vm.interpreter_ptr()) || !vm.is_main_thread() {
         return Ok(());
     }
     let wakeup_error = bridge::wakeup_error();
@@ -394,16 +382,16 @@ fn deliver(vm: &mut VmThread) -> PyResult<()> {
         let result = if handler == Value::MISSING {
             Err(vm.rt.raise(Exc::KeyboardInterrupt, ErrArg::Empty))
         } else if callable(&vm.rt, handler) {
-            let frame = if vm.rt.th.depth == 0 || vm.rt.th.pc.is_null() {
+            let frame = if vm.rt.thread().depth == 0 || vm.rt.thread().pc.is_null() {
                 Value::NONE
             } else {
-                let base = vm.rt.th.base;
-                let pc = vm.rt.th.pc;
+                let base = vm.rt.thread().base;
+                let pc = vm.rt.thread().pc;
                 // SAFETY: the published base/PC identify the interrupted live Python frame.
                 match unsafe { traceback::live_frame(vm, base, pc) } {
                     Ok(frame) => frame,
                     Err(raised) => {
-                        vm.rt.th.request_poll(Thread::POLL_SIGNAL);
+                        vm.rt.thread().request_poll(Thread::POLL_SIGNAL);
                         return Err(raised);
                     }
                 }
@@ -429,19 +417,20 @@ fn deliver(vm: &mut VmThread) -> PyResult<()> {
             Ok(())
         };
         if let Err(raised) = result {
-            vm.rt.th.request_poll(Thread::POLL_SIGNAL);
+            vm.rt.thread().request_poll(Thread::POLL_SIGNAL);
             return Err(raised);
         }
     }
     if bridge::pending() {
-        vm.rt.th.request_poll(Thread::POLL_SIGNAL);
+        vm.rt.thread().request_poll(Thread::POLL_SIGNAL);
     }
     Ok(())
 }
 
 fn signal(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
     let number = c_int(rt, args[0])?;
-    let vm = vm_of(rt);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
     require_owner(vm, "signal")?;
     validate_signum(&mut vm.rt, number)?;
     let handler = args[1];
@@ -466,7 +455,8 @@ fn signal(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
 
 fn getsignal(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
     let number = signum(rt, value)?;
-    Ok(field(vm_of(rt), number as usize))
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    Ok(field(unsafe { VmThread::from_rt(rt) }, number as usize))
 }
 
 fn default_int_handler(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
@@ -480,7 +470,8 @@ fn raise_signal(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
     if unsafe { libc::raise(number) } != 0 {
         return Err(error(rt, errno(), None));
     }
-    vm_of(rt).service_poll()?;
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.service_poll()?;
     Ok(Value::NONE)
 }
 
@@ -590,7 +581,8 @@ fn set_wakeup_fd(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> P
         }
     }
     let fd = c_int(rt, args[0])?;
-    let vm = vm_of(rt);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
     require_owner(vm, "set_wakeup_fd")?;
     if fd != -1 {
         // SAFETY: fcntl validates any integer fd without accessing user memory.
@@ -611,14 +603,16 @@ fn set_wakeup_fd(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> P
 
 fn alarm(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
     let seconds = c_int(rt, value)?;
-    prepare_timer(vm_of(rt), libc::ITIMER_REAL)?;
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    prepare_timer(unsafe { VmThread::from_rt(rt) }, libc::ITIMER_REAL)?;
     // SAFETY: alarm takes an unsigned number of seconds (negative C ints wrap in CPython).
     let old = unsafe { libc::alarm(seconds as libc::c_uint) };
     int::from_i64(rt, i64::from(old))
 }
 
 fn pause(rt: &mut Rt, _module: Value) -> PyResult<Value> {
-    let vm = vm_of(rt);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
     // SAFETY: pause has no arguments and returns after a handled POSIX signal; it touches no
     // interpreter state, so it runs with the GIL released.
     vm.allow_threads(|| unsafe { libc::pause() });
@@ -661,7 +655,7 @@ fn timer_error(vm: &mut VmThread, code: i32) -> Raised {
 
 fn prepare_timer(vm: &mut VmThread, which: i32) -> PyResult<()> {
     if !(0..3).contains(&which)
-        || !bridge::owns(poll_word(vm))
+        || !bridge::owns(vm.interpreter_ptr())
         || !field(vm, SAVED_TIMERS + which as usize).is_none()
     {
         return Ok(());
@@ -718,7 +712,8 @@ fn setitimer(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
         it_value: delay,
         it_interval: interval,
     };
-    let vm = vm_of(rt);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
     prepare_timer(vm, which)?;
     // SAFETY: itimerval consists only of integer C fields initialised by setitimer.
     let mut old: libc::itimerval = unsafe { mem::zeroed() };
@@ -735,7 +730,8 @@ fn getitimer(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
     let mut old: libc::itimerval = unsafe { mem::zeroed() };
     // SAFETY: old is writable; the OS validates which.
     if unsafe { libc::getitimer(which, &raw mut old) } < 0 {
-        return Err(timer_error(vm_of(rt), errno()));
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        return Err(timer_error(unsafe { VmThread::from_rt(rt) }, errno()));
     }
     timer_result(rt, &old)
 }
@@ -744,7 +740,8 @@ fn siginterrupt(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> 
     let number = c_int(rt, args[0])?;
     let flag = c_int(rt, args[1])?;
     validate_signum(rt, number)?;
-    let vm = vm_of(rt);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
     let mut current = action(number).map_err(|code| error(&mut vm.rt, code, None))?;
     save_action(vm, number, &current)?;
     if flag == 0 {
@@ -781,7 +778,8 @@ pub(crate) fn convert_mask(rt: &mut Rt, value: Value) -> PyResult<libc::sigset_t
             }
             // glibc reserves two in-range real-time signals for its threading
             // implementation. CPython accepts them with a warning, not an error.
-            let vm = vm_of(rt);
+            // SAFETY: native entry points receive the executing thread's linked runtime.
+            let vm = unsafe { VmThread::from_rt(rt) };
             let category = vm.rt.ty(BuiltinType::RuntimeWarning).value(&vm.rt);
             vm.warn(
                 category,
@@ -796,8 +794,9 @@ pub(crate) fn convert_mask(rt: &mut Rt, value: Value) -> PyResult<libc::sigset_t
 fn pthread_sigmask(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
     let how = c_int(rt, args[0])?;
     let mask = convert_mask(rt, args[1])?;
-    let vm = vm_of(rt);
-    if bridge::owns(poll_word(vm)) && field(vm, SAVED_MASK).is_none() {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if bridge::owns(vm.interpreter_ptr()) && field(vm, SAVED_MASK).is_none() {
         let mut original = empty_mask();
         // SAFETY: a null mask queries the calling thread's signal mask.
         let result =
@@ -829,7 +828,8 @@ fn sigpending(rt: &mut Rt, _module: Value) -> PyResult<Value> {
 
 fn sigwait(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
     let mask = convert_mask(rt, value)?;
-    let (result, number) = vm_of(rt).allow_threads(move || {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let (result, number) = unsafe { VmThread::from_rt(rt) }.allow_threads(move || {
         let mut number = 0;
         // SAFETY: mask is initialised and number is writable; sigwait touches no interpreter
         // state, so other threads run (and may send the awaited signal) meanwhile.
@@ -864,7 +864,8 @@ fn pthread_kill(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> 
     let current = unsafe { libc::pthread_self() };
     // Do not dereference an arbitrary integer as Darwin pthread_t: only the idents of
     // threads running this interpreter name a live thread.
-    if id != current as usize as u64 && !vm_of(rt).is_thread_ident(id) {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    if id != current as usize as u64 && !unsafe { VmThread::from_rt(rt) }.is_thread_ident(id) {
         return Err(error(rt, libc::ESRCH, None));
     }
     let target = id as libc::pthread_t;
@@ -873,7 +874,8 @@ fn pthread_kill(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> 
     if result != 0 {
         return Err(error(rt, result, None));
     }
-    vm_of(rt).service_poll()?;
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.service_poll()?;
     Ok(Value::NONE)
 }
 

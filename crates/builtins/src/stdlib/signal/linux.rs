@@ -8,7 +8,7 @@ use objects::structseq::{self, StructSeqField, StructSeqSpec};
 use objects::{Exc, MethodDef, NativeFn, PyResult, Rt, int};
 use vm::{TypeKey, VmThread};
 
-use super::{c_int, convert_mask, errno, error, seconds_nanos, vm_of};
+use super::{c_int, convert_mask, errno, error, seconds_nanos};
 use crate::stdlib::release::{self, Detached};
 
 /// Registry identity of Linux's `signal.struct_siginfo` result type.
@@ -83,7 +83,8 @@ fn siginfo(rt: &mut Rt, info: &libc::siginfo_t) -> PyResult<Value> {
     values[4] = int::from_i64(rt, i64::from(uid))?;
     values[5] = int::from_i64(rt, i64::from(status))?;
     values[6] = int::from_i64(rt, band)?;
-    let vm = vm_of(rt);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
     let ty = vm
         .registered_type(&SIGINFO_TYPE)
         .expect("signal record installed");
@@ -145,7 +146,8 @@ fn sigtimedwait(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> 
             Err(libc::EINTR) => {}
             Err(code) => return Err(error(rt, code, None)),
         }
-        vm_of(rt).service_poll()?;
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        unsafe { VmThread::from_rt(rt) }.service_poll()?;
         let Some(rest) = timeout
             .checked_sub(started.elapsed())
             .filter(|rest| !rest.is_zero())
@@ -184,7 +186,8 @@ fn pidfd_send_signal(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Va
     }
     // A signal sent to this process runs its handler before the next statement, as with
     // `raise_signal` and `pthread_kill` (CPython's eval breaker trips at the call's return).
-    vm_of(rt).service_poll()?;
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.service_poll()?;
     Ok(Value::NONE)
 }
 

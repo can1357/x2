@@ -448,7 +448,8 @@ fn finalize(rt: &mut Rt, this: Value) -> PyResult<Value> {
         let rendered = repr::repr(rt, this)?;
         let rendered = Gc::<string::Str>::downcast(rendered).expect("repr string");
         let message = format!("unclosed {}", *rendered);
-        let vm = super::vm_of(rt);
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        let vm = unsafe { VmThread::from_rt(rt) };
         let category = vm.rt.ty(BuiltinType::ResourceWarning).value(&vm.rt);
         crate::stdlib::warnings::warn_with_source(vm, category, &message, 1, this)
     })();

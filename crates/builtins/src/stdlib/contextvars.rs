@@ -72,19 +72,16 @@ const MAX_DEPTH: usize = 8;
 const ITER_INDICES: usize = ITER_NODES + MAX_DEPTH;
 const ITER_FIELDS: u16 = (ITER_INDICES + MAX_DEPTH) as u16;
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: every native entry point is installed in a VmThread runtime.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
-    vm(rt)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
         .registered_type(key)
         .expect("_contextvars types initialized")
 }
 
 fn exact(rt: &mut Rt, value: Value, key: &'static TypeKey) -> bool {
-    vm(rt).is_registered_exact(value, key)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.is_registered_exact(value, key)
 }
 
 fn field(rt: &Rt, this: Value, index: usize) -> Value {
@@ -117,7 +114,8 @@ fn new_context(rt: &mut Rt, root: Value, size: Value) -> PyResult<Value> {
 }
 
 fn context_state(rt: &mut Rt) -> Value {
-    vm(rt).state(&CURRENT_CONTEXT)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.state(&CURRENT_CONTEXT)
 }
 
 fn current_context(rt: &mut Rt) -> PyResult<Value> {
@@ -126,7 +124,8 @@ fn current_context(rt: &mut Rt) -> PyResult<Value> {
         return Ok(current);
     }
     let current = new_context(rt, Value::NONE, small(0))?;
-    vm(rt).set_state(&CURRENT_CONTEXT, current);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(&CURRENT_CONTEXT, current);
     Ok(current)
 }
 
@@ -142,7 +141,8 @@ pub fn clear_thread_context(vm: &mut VmThread) -> bool {
 }
 
 fn missing(rt: &mut Rt) -> Value {
-    vm(rt).state(&TOKEN_MISSING)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.state(&TOKEN_MISSING)
 }
 
 fn tuple_value(value: Value) -> Gc<Tuple> {
@@ -581,7 +581,8 @@ fn trace_var_set(
 /// True when the trace bodies may run: `this` is an exact `ContextVar` and the current
 /// context is none yet or an exact `Context` (anything else refuses before any effect).
 fn traced_state(rt: &mut Rt, this: Value) -> bool {
-    let vm = vm(rt);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
     let current = vm.state(&CURRENT_CONTEXT);
     vm.is_registered_exact(this, &CONTEXT_VAR_TYPE)
         && (current.is_unbound() || vm.is_registered_exact(current, &CONTEXT_TYPE))
@@ -754,9 +755,11 @@ fn context_run(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
     }
     let previous = context_state(rt);
     store(rt, this, ENTERED, Value::TRUE);
-    vm(rt).set_state(&CURRENT_CONTEXT, this);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(&CURRENT_CONTEXT, this);
     let result = call::call(rt, args[0], &args[1..], names);
-    vm(rt).set_state(&CURRENT_CONTEXT, previous);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(&CURRENT_CONTEXT, previous);
     store(rt, this, ENTERED, Value::FALSE);
     result
 }

@@ -5,10 +5,11 @@ mod support;
 use objects::dict;
 use vm::{VmThread, call, function};
 
-fn interpreter(stress: bool) -> Box<VmThread> {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, stress));
-    builtins::install(&mut vm).expect("builtins");
-    vm
+fn interpreter(stress: bool) -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(vm::Driver::Match, false, stress));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).expect("builtins");
+    interp
 }
 fn run(vm: &mut VmThread, source: &str) {
     let code = support::compile(vm, source, "<cjk>");
@@ -22,9 +23,10 @@ fn run(vm: &mut VmThread, source: &str) {
 
 #[test]
 fn all_stateless_families_roundtrip_and_split_at_every_boundary() {
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import codecs
 samples = {
@@ -76,9 +78,10 @@ assert 'か\u309a'.encode('euc_jis_2004').decode('euc_jis_2004') == 'か\u309a'
 /// Expected bytes and packed states come from CPython 3.14.6.
 #[test]
 fn stateful_iso2022_and_hz_roundtrip_split_state_and_errors() {
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import codecs, _codecs_cn, _codecs_iso2022
 expected = {
@@ -228,9 +231,10 @@ else:
 
 #[test]
 fn native_errors_and_small_gc_stress() {
-    let mut vm = interpreter(true);
+    let mut interp = interpreter(true);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _codecs_jp
 codec = _codecs_jp.getcodec('shift_jis')
@@ -255,13 +259,14 @@ except LookupError as error:
 
 #[test]
 fn source_file_shift_jis_uses_registry() {
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let output = vm::source::decode(
-        &mut vm,
+        vm,
         b"# coding: shift_jis\nvalue = '\x93\xfa\x96{'\n",
         "encoded.py",
         frontend::lex::SourceKind::Bytes,
     )
-    .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     assert_eq!(output, "# coding: shift_jis\nvalue = '日本'\n");
 }

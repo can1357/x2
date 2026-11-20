@@ -81,14 +81,11 @@ unsafe extern "C" {
     fn pthread_setname_np(thread: usize, name: *const c_char) -> c_int;
 }
 
-/// The interpreter state around a native function's runtime.
-const fn vm_of(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: all native functions in this crate run in a VmThread.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
-    vm_of(rt).registered_type(key).expect("_thread initialized")
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(key)
+        .expect("_thread initialized")
 }
 
 fn field(rt: &Rt, this: Value, index: usize) -> Value {
@@ -262,7 +259,8 @@ fn try_take(rt: &mut Rt, this: Value, recursive: bool) -> PyResult<bool> {
 /// consumed goes to the next waiter.
 fn pass_on(rt: &mut Rt, this: Value) {
     if count(rt, this) == 0 {
-        vm_of(rt).unpark_one(key(this));
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        unsafe { VmThread::from_rt(rt) }.unpark_one(key(this));
     }
 }
 
@@ -270,8 +268,9 @@ fn pass_on(rt: &mut Rt, this: Value) {
 /// main thread: signal handlers that became due meanwhile run now, as CPython runs them right after the call returns (its
 /// eval-breaker check after C calls), so their exception leaves the call that waited.
 pub(crate) fn after_wait(rt: &mut Rt) -> PyResult<()> {
-    let vm = vm_of(rt);
-    if vm.is_main_thread() && vm.rt.th.pending_poll() & abi::Thread::POLL_SIGNAL != 0 {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if vm.is_main_thread() && vm.rt.thread().pending_poll() & abi::Thread::POLL_SIGNAL != 0 {
         vm.service_poll()?;
     }
     Ok(())
@@ -280,7 +279,8 @@ pub(crate) fn after_wait(rt: &mut Rt) -> PyResult<()> {
 /// Waits for `this` to become free until `deadline`, with the GIL released; on the main
 /// thread a signal runs the Python handlers (their exception propagates).
 fn wait_free(rt: &mut Rt, this: Value, deadline: Option<Instant>) -> PyResult<()> {
-    let vm = vm_of(rt);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
     if vm.gil().finalizing() {
         // Only the finalizing thread runs Python now, so nobody can release the lock.
         return Err(rt.raise(
@@ -356,7 +356,8 @@ fn release(rt: &mut Rt, this: Value) -> PyResult<Value> {
     set(rt, this, COUNT, next_value);
     if next == 0 {
         set(rt, this, OWNER, Value::int(0).expect("zero"));
-        vm_of(rt).unpark_one(key(this));
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        unsafe { VmThread::from_rt(rt) }.unpark_one(key(this));
     }
     Ok(Value::NONE)
 }
@@ -442,7 +443,8 @@ fn release_save(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
     let state = tuple::from_slice(rt, &[field(rt, this, COUNT), field(rt, this, OWNER)])?;
     at_fork_reinit(rt, this)?;
-    vm_of(rt).unpark_one(key(this));
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.unpark_one(key(this));
     Ok(state)
 }
 
@@ -481,18 +483,22 @@ fn acquire_restore(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
 
 /// The weak-reference class `_local`s are tracked with (importing `_weakref` the first time).
 fn reference_type(rt: &mut Rt) -> PyResult<Gc<Type>> {
-    if let Some(ty) = vm_of(rt).registered_type(&super::weakref::REFERENCE_TYPE) {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if let Some(ty) = vm.registered_type(&super::weakref::REFERENCE_TYPE) {
         return Ok(ty);
     }
     rt.import_module("_weakref")?;
-    vm_of(rt)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
         .registered_type(&super::weakref::REFERENCE_TYPE)
         .ok_or_else(|| rt.raise(Exc::SystemError, "_weakref did not register its types"))
 }
 
 /// The running thread's serial as an int: the key of its dicts in `_local`s.
 fn serial(rt: &mut Rt) -> PyResult<Value> {
-    let serial = vm_of(rt).thread_serial();
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let serial = unsafe { VmThread::from_rt(rt) }.thread_serial();
     int::from_i64(rt, i64::try_from(serial).unwrap_or(i64::MAX))
 }
 
@@ -503,7 +509,8 @@ fn create_local_dict(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let dicts = Gc::<dict::Dict>::downcast(field(rt, this, LOCAL_DICTS)).expect("local dicts");
     let owner = serial(rt)?;
     dict::setitem(rt, dicts, owner, local_dict)?;
-    let thread_dict = vm_of(rt).thread_dict()?;
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let thread_dict = unsafe { VmThread::from_rt(rt) }.thread_dict()?;
     let name = intern::intern_static(rt, LOCALS_KEY)?;
     let locals = if let Some(found) = dict::lookup(rt, thread_dict, name)? {
         found
@@ -679,7 +686,8 @@ fn get_ident(rt: &mut Rt, _: Value) -> PyResult<Value> {
 }
 
 fn get_main_thread_ident(rt: &mut Rt, _: Value) -> PyResult<Value> {
-    let main = vm_of(rt).main_thread_ident();
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let main = unsafe { VmThread::from_rt(rt) }.main_thread_ident();
     int::from_i64(rt, main as i64)
 }
 
@@ -698,7 +706,8 @@ fn get_native_id(rt: &mut Rt, _: Value) -> PyResult<Value> {
 }
 
 fn thread_count(rt: &mut Rt, _: Value) -> PyResult<Value> {
-    Ok(vm_of(rt).state(&RUNNING))
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    Ok(unsafe { VmThread::from_rt(rt) }.state(&RUNNING))
 }
 
 /// Adds `delta` to the count of running `_thread` threads.
@@ -715,21 +724,27 @@ fn add_running(vm: &mut VmThread, delta: i64) {
 
 /// `_thread.daemon_threads_allowed()`: the running interpreter's `allow_daemon_threads`.
 fn daemon_threads_allowed(rt: &mut Rt, _: Value) -> PyResult<Value> {
-    let allowed = vm::interpreters::config_of(vm_of(rt)).allow_daemon_threads;
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let allowed =
+        vm::interpreters::config_of(unsafe { VmThread::from_rt(rt) }).allow_daemon_threads;
     Ok(if allowed { Value::TRUE } else { Value::FALSE })
 }
 
 /// `_thread._is_main_interpreter()`.
 fn is_main_interpreter(rt: &mut Rt, _: Value) -> PyResult<Value> {
-    Ok(if vm::interpreters::is_main(vm_of(rt)) {
-        Value::TRUE
-    } else {
-        Value::FALSE
-    })
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    Ok(
+        if vm::interpreters::is_main(unsafe { VmThread::from_rt(rt) }) {
+            Value::TRUE
+        } else {
+            Value::FALSE
+        },
+    )
 }
 
 fn state(rt: &mut Rt) -> Value {
-    let state = vm_of(rt).state(&THREAD_STATE);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let state = unsafe { VmThread::from_rt(rt) }.state(&THREAD_STATE);
     assert!(!state.is_unbound(), "_thread initialized");
     state
 }
@@ -762,7 +777,8 @@ fn stack_size(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if cfg!(target_os = "macos") && size % 4096 != 0 {
         return Err(rt.raise(Exc::ValueError, format!("size not valid: {size} bytes")));
     }
-    vm_of(rt).set_state(&THREAD_STATE, value);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(&THREAD_STATE, value);
     Ok(old)
 }
 
@@ -832,7 +848,8 @@ fn interrupt_main(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             "Python int too large to convert to C int",
         )
     })?;
-    super::signal::interrupt_main(vm_of(rt), signal)?;
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    super::signal::interrupt_main(unsafe { VmThread::from_rt(rt) }, signal)?;
     // CPython checks its eval breaker right after the call: on the main thread the handler's
     // exception (KeyboardInterrupt) leaves this call.
     after_wait(rt)?;
@@ -850,7 +867,8 @@ fn callable(rt: &Rt, value: Value) -> bool {
 /// Starts an OS thread that calls `function(*args, **kwargs)` (`kwargs` a dict or `None`)
 /// and, at its end, completes `handle` (a `_ThreadHandle` or `None`); returns its ident.
 fn spawn(rt: &mut Rt, function: Value, args: Value, kwargs: Value, handle: Value) -> PyResult<i64> {
-    let vm = vm_of(rt);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
     if vm.gil().finalizing() {
         return Err(vm.rt.raise(
             Exc::PythonFinalizationError,
@@ -1063,7 +1081,8 @@ fn start_joinable_thread(rt: &mut Rt, _: Value, args: &[Value], names: Value) ->
     let ident = spawn(rt, function, empty, Value::NONE, handle)?;
     let ident = int::from_i64(rt, ident)?;
     set(rt, handle, IDENT, ident);
-    let vm = vm_of(rt);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
     let handles = handle_list(vm, &ALL_HANDLES)?;
     list::append(&mut vm.rt, handles, handle)?;
     if !daemon {
@@ -1120,7 +1139,8 @@ fn handle_set_done(rt: &mut Rt, this: Value) -> PyResult<Value> {
         return Err(rt.raise(Exc::RuntimeError, "thread not started"));
     }
     set(rt, this, DONE, Value::TRUE);
-    vm_of(rt).unpark_all(key(this));
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.unpark_all(key(this));
     Ok(Value::NONE)
 }
 
@@ -1131,7 +1151,8 @@ fn join_until(rt: &mut Rt, this: Value, deadline: Option<Instant>) -> PyResult<(
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Ok(());
         }
-        let vm = vm_of(rt);
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        let vm = unsafe { VmThread::from_rt(rt) };
         if vm.park(Some(key(this)), deadline) == Wait::Interrupted {
             vm.service_poll()?;
         }
@@ -1159,7 +1180,8 @@ fn handle_join(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
     if int::to_i64(field(rt, this, IDENT)) == Some(ident()) {
         return Err(rt.raise(Exc::RuntimeError, "Cannot join current thread"));
     }
-    if vm_of(rt).gil().finalizing() {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    if unsafe { VmThread::from_rt(rt) }.gil().finalizing() {
         return Err(rt.raise(
             Exc::PythonFinalizationError,
             "cannot join thread at interpreter shutdown",
@@ -1174,7 +1196,8 @@ fn handle_join(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
 fn shutdown(rt: &mut Rt, _: Value) -> PyResult<Value> {
     let me = ident();
     loop {
-        let vm = vm_of(rt);
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        let vm = unsafe { VmThread::from_rt(rt) };
         let Some(handles) = Gc::<list::List>::downcast(vm.state(&SHUTDOWN_HANDLES)) else {
             return Ok(Value::NONE);
         };
@@ -1193,7 +1216,8 @@ fn shutdown(rt: &mut Rt, _: Value) -> PyResult<Value> {
             return Ok(Value::NONE);
         };
         join_until(rt, handle, None)?;
-        forget_handle(vm_of(rt), &SHUTDOWN_HANDLES, handle);
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        forget_handle(unsafe { VmThread::from_rt(rt) }, &SHUTDOWN_HANDLES, handle);
     }
 }
 
@@ -1238,7 +1262,8 @@ fn excepthook(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     call::call(rt, write, &[text], Value::NONE)?;
     let name = intern::intern_static(rt, "traceback")?;
     let module = vm::import::import_name(
-        vm_of(rt),
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        unsafe { VmThread::from_rt(rt) },
         name,
         Value::NONE,
         Value::NONE,

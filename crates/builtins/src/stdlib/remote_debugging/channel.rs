@@ -55,8 +55,7 @@ pub(super) fn own_uid() -> u32 {
 
 /// The abstract socket name of process `pid`, `x2-debug-<pid>`.
 ///
-/// Built without allocating: the listener thread's first allocation would make glibc map a
-/// malloc arena for it, a cost every process would pay at start-up.
+/// Built without allocating on the command-line startup path.
 #[cfg(target_os = "linux")]
 fn abstract_name(pid: u32) -> io::Result<SocketAddr> {
     const PREFIX: &[u8] = b"x2-debug-";

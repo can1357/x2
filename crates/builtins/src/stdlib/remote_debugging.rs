@@ -65,7 +65,7 @@ static STRUCTS: &[(&TypeKey, &str, &str, &[StructSeqField])] = &[
             StructSeqField::named("filename", Some("Source code filename")),
             StructSeqField::named(
                 "location",
-                Some("LocationInfo structseq or None for synthetic frames"),
+                Some("LocationInfo structseq or None when unavailable"),
             ),
             StructSeqField::named("funcname", Some("Function name")),
             StructSeqField::named(
@@ -173,11 +173,6 @@ static CONSTANTS: &[(&str, u32)] = &[
     ("THREAD_STATUS_UNKNOWN", remote::STATUS_UNKNOWN),
 ];
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: this module's natives run on their VmThread's runtime.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 // ---------------------------------------------------------------------------------------
 // Connections
 // ---------------------------------------------------------------------------------------
@@ -233,7 +228,8 @@ fn attach(rt: &mut Rt, pid: i32) -> PyResult<(UnixStream, bool)> {
     let opened = if let Ok(target) = u32::try_from(pid)
         && target > 0
     {
-        vm(rt).allow_threads(move || open(target))
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        unsafe { VmThread::from_rt(rt) }.allow_threads(move || open(target))
     } else {
         Err(io::Error::from(io::ErrorKind::NotFound))
     };
@@ -246,7 +242,8 @@ fn exchange(
     stream: UnixStream,
     request: Vec<u8>,
 ) -> (UnixStream, io::Result<Vec<u8>>) {
-    vm(rt).allow_threads(move || {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.allow_threads(move || {
         let mut stream = stream;
         let reply =
             channel::send(&mut stream, &request).and_then(|()| channel::receive(&mut stream));
@@ -284,7 +281,8 @@ static REMOTE_EXEC: Signature = Signature {
 
 /// `os.fsencode(value)` with `PyUnicode_FSConverter`'s embedded-NUL check.
 fn fs_encode(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
-    let vm = vm(rt);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
     let name = intern::intern_static(&mut vm.rt, "os")?;
     let level = Value::int(0).expect("zero");
     let os = vm::import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, level)?;
@@ -314,7 +312,9 @@ pub fn sys_remote_exec(
     let pid_number = clinic::c_int(rt, pid, 0)?;
     let path = fs_encode(rt, script)?;
     let pid = int::from_i64(rt, i64::from(pid_number))?;
-    crate::sys::audit(vm(rt), "sys.remote_exec", &[pid, script])?;
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    crate::sys::audit(vm, "sys.remote_exec", &[pid, script])?;
     let c_path = CString::new(path.clone()).expect("checked for NUL");
     // SAFETY: `c_path` is NUL-terminated.
     if unsafe { libc::access(c_path.as_ptr(), libc::F_OK | libc::R_OK) } != 0 {
@@ -653,13 +653,18 @@ impl<'a> Decoder<'a> {
         self.key_string(&mut key, func_index);
         let filename = self.string(rt, file_index)?;
         let funcname = self.string(rt, func_index)?;
-        let mut location = [Value::NONE; 4];
-        for slot in &mut location {
-            let value = self.i32(rt)?;
-            key.extend_from_slice(&value.to_le_bytes());
-            *slot = Value::int(i64::from(value)).expect("a small int");
+        let mut coordinates = [0; 4];
+        for coordinate in &mut coordinates {
+            *coordinate = self.i32(rt)?;
+            key.extend_from_slice(&coordinate.to_le_bytes());
         }
-        let location = new_struct(rt, &LOCATION_INFO, &location)?;
+        let location = if coordinates[0] == remote::NO_FRAME_LOCATION {
+            Value::NONE
+        } else {
+            let coordinates =
+                coordinates.map(|value| Value::int(i64::from(value)).expect("a small int"));
+            new_struct(rt, &LOCATION_INFO, &coordinates)?
+        };
         let op_index = self.u32(rt)?;
         self.key_string(&mut key, op_index);
         self.keys.push(key);
@@ -769,7 +774,8 @@ fn malformed(rt: &mut Rt) -> Raised {
 
 /// `opcode.opmap.get` (`opmap` is a `frozendict`).
 fn opmap(rt: &mut Rt) -> PyResult<Value> {
-    let vm = vm(rt);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
     let name = intern::intern_static(&mut vm.rt, "opcode")?;
     let level = Value::int(0).expect("zero");
     let module = vm::import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, level)?;
@@ -780,7 +786,8 @@ fn opmap(rt: &mut Rt) -> PyResult<Value> {
 }
 
 fn new_struct(rt: &mut Rt, key: &'static TypeKey, values: &[Value]) -> PyResult<Value> {
-    let ty = vm(rt)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let ty = unsafe { VmThread::from_rt(rt) }
         .registered_type(key)
         .expect("_remote_debugging registers its types");
     structseq::new(rt, ty, values)
@@ -1085,7 +1092,8 @@ fn is_python_process(rt: &mut Rt, _module: Value, args: &[Value], names: Value) 
     let found = if let Ok(target) = u32::try_from(pid)
         && target > 0
     {
-        vm(rt).allow_threads(move || open(target).is_ok())
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        unsafe { VmThread::from_rt(rt) }.allow_threads(move || open(target).is_ok())
     } else {
         false
     };
@@ -1167,10 +1175,13 @@ fn get_child_pids(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> 
     let [pid, recursive] = clinic::bind(rt, &GET_CHILD_PIDS, args, names)?;
     let pid = clinic::c_int(rt, pid, 0)?;
     let recursive = clinic::flag(rt, recursive, true)?;
-    let pairs = vm(rt).allow_threads(parents).map_err(|error| {
-        let errno = error.raw_os_error().unwrap_or(libc::EIO);
-        super::posix::fd::raise_errno(rt, errno, Value::NONE)
-    })?;
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let pairs = unsafe { VmThread::from_rt(rt) }
+        .allow_threads(parents)
+        .map_err(|error| {
+            let errno = error.raw_os_error().unwrap_or(libc::EIO);
+            super::posix::fd::raise_errno(rt, errno, Value::NONE)
+        })?;
     let mut pairs = pairs;
     pairs.sort_unstable();
     let mut found: Vec<u32> = Vec::new();

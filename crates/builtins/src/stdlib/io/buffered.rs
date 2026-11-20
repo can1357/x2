@@ -632,7 +632,7 @@ unsafe fn export_lent(rt: &mut Rt, this: Value, _: BufferFlags) -> PyResult<Buff
     Ok(unsafe { BufferExport::bytes(pointer, lent.length, BufferAccess::Writable, Some(lease)) })
 }
 
-static LENT_PROCS: BufferProcs = BufferProcs { get: export_lent };
+static LENT_PROCS: BufferProcs = BufferProcs::new(export_lent);
 
 fn lent_new(rt: &mut Rt, _: Value, _: &[Value], _: Value) -> PyResult<Value> {
     Err(rt.raise(

@@ -2,7 +2,7 @@
 //! entry, stale and corrupt entries are replaced, `sys.dont_write_bytecode` stops writes,
 //! and `sys.pycache_prefix` relocates them.
 //!
-//! Budget: one Match interpreter, normal GC, no standard-library imports beyond `sys`.
+//! Each test uses one Match interpreter and a private source/cache directory.
 
 mod support;
 
@@ -55,86 +55,87 @@ fn modules_are_cached_invalidated_and_written_only_when_allowed() {
     std::fs::create_dir_all(&root).expect("test directory");
     let root = root.canonicalize().expect("canonical root");
     std::fs::write(root.join("cached_one.py"), "VALUE = 1\n").expect("module");
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    let before = code_cache_stats(&vm);
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    let before = code_cache_stats(vm);
     let entry = root.join("__pycache__").join("cached_one.x2-315.pyc");
 
     // First import: a miss, written next to the source.
     run(
-        &mut vm,
+        vm,
         "import sys\nsys.dont_write_bytecode = False\nsys.path.insert(0, root)\nimport cached_one\nassert cached_one.VALUE == 1\n",
         &root,
     );
-    let after = code_cache_stats(&vm);
+    let after = code_cache_stats(vm);
     assert_eq!(after.misses - before.misses, 1);
     assert_eq!(after.writes - before.writes, 1);
     assert!(entry.is_file(), "no entry at {}", entry.display());
 
     // Second import: read from the cache.
     run(
-        &mut vm,
+        vm,
         "import sys\ndel sys.modules['cached_one']\nimport cached_one\nassert cached_one.VALUE == 1\n",
         &root,
     );
-    let hit = code_cache_stats(&vm);
+    let hit = code_cache_stats(vm);
     assert_eq!(hit.hits - after.hits, 1);
     assert_eq!(hit.misses, after.misses);
 
     // A changed source (other size) makes the entry stale: recompiled and rewritten.
     std::fs::write(root.join("cached_one.py"), "VALUE = 22\n").expect("module");
     run(
-        &mut vm,
+        vm,
         "import sys\ndel sys.modules['cached_one']\nimport cached_one\nassert cached_one.VALUE == 22, cached_one.VALUE\n",
         &root,
     );
-    let stale = code_cache_stats(&vm);
+    let stale = code_cache_stats(vm);
     assert_eq!(stale, stats(hit.hits, hit.misses + 1, hit.writes + 1));
 
     // A corrupt entry is ignored and replaced.
     std::fs::write(&entry, b"X2KY not a cache entry").expect("corrupt entry");
     run(
-        &mut vm,
+        vm,
         "import sys\ndel sys.modules['cached_one']\nimport cached_one\nassert cached_one.VALUE == 22\n",
         &root,
     );
-    let corrupt = code_cache_stats(&vm);
+    let corrupt = code_cache_stats(vm);
     assert_eq!(
         corrupt,
         stats(stale.hits, stale.misses + 1, stale.writes + 1)
     );
     run(
-        &mut vm,
+        vm,
         "import sys\ndel sys.modules['cached_one']\nimport cached_one\nassert cached_one.VALUE == 22\n",
         &root,
     );
-    assert_eq!(code_cache_stats(&vm).hits, corrupt.hits + 1);
+    assert_eq!(code_cache_stats(vm).hits, corrupt.hits + 1);
 
     // The entry is the file importlib names, and importlib reads it (x2's trailer is past the
     // marshalled code); a `py_compile` file without the trailer is read by the native importer.
     run(
-        &mut vm,
+        vm,
         "import importlib.util, marshal, sys\nimport cached_one\nassert importlib.util.cache_from_source(cached_one.__file__) == cached_one.__spec__.cached\ndata = open(cached_one.__spec__.cached, 'rb').read()\nassert data[:4] == importlib.util.MAGIC_NUMBER\nns = {}\nexec(marshal.loads(data[16:]), ns)\nassert ns['VALUE'] == 22\nimport py_compile\nsys.dont_write_bytecode = False\npy_compile.compile(cached_one.__file__)\nsys.dont_write_bytecode = True\n",
         &root,
     );
-    let compiled = code_cache_stats(&vm);
+    let compiled = code_cache_stats(vm);
     run(
-        &mut vm,
+        vm,
         "import sys\ndel sys.modules['cached_one']\nimport cached_one\nassert cached_one.VALUE == 22\n",
         &root,
     );
-    assert_eq!(code_cache_stats(&vm).hits, compiled.hits + 1);
+    assert_eq!(code_cache_stats(vm).hits, compiled.hits + 1);
 
     // sys.dont_write_bytecode: compiled, nothing written.
     std::fs::write(root.join("cached_two.py"), "VALUE = 2\n").expect("module");
-    let quiet = code_cache_stats(&vm);
+    let quiet = code_cache_stats(vm);
     run(
-        &mut vm,
+        vm,
         "import sys\nsys.dont_write_bytecode = True\nimport cached_two\nassert cached_two.VALUE == 2\n",
         &root,
     );
     assert_eq!(
-        code_cache_stats(&vm),
+        code_cache_stats(vm),
         stats(quiet.hits, quiet.misses + 1, quiet.writes)
     );
     assert!(
@@ -148,7 +149,7 @@ fn modules_are_cached_invalidated_and_written_only_when_allowed() {
     std::fs::write(root.join("cached_three.py"), "VALUE = 3\n").expect("module");
     let prefix = root.join("prefix");
     run(
-        &mut vm,
+        vm,
         "import sys\nsys.dont_write_bytecode = False\nsys.pycache_prefix = root + '/prefix'\nimport cached_three\nassert cached_three.VALUE == 3\nsys.pycache_prefix = None\nsys.dont_write_bytecode = True\n",
         &root,
     );
@@ -164,6 +165,95 @@ fn modules_are_cached_invalidated_and_written_only_when_allowed() {
             .join("__pycache__")
             .join("cached_three.x2-315.pyc")
             .exists()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn warm_cached_nested_code_is_complete_for_introspection_and_execution() {
+    let root = std::env::temp_dir().join(format!(
+        "x2-lazy-cache-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&root).expect("test directory");
+    let root = root.canonicalize().expect("canonical root");
+    std::fs::write(
+        root.join("cached_lazy.py"),
+        "\
+def outer(x):
+    'a cached docstring'
+    def child(y):
+        return x + y
+    return child
+
+def monitored(x):
+    return x * 2
+",
+    )
+    .expect("module");
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    run(
+        vm,
+        "\
+import sys
+sys.dont_write_bytecode = False
+sys.path.insert(0, root)
+import cached_lazy
+del sys.modules['cached_lazy']
+",
+        &root,
+    );
+    let before = code_cache_stats(vm);
+    run(vm, "import cached_lazy\n", &root);
+    assert_eq!(code_cache_stats(vm).hits, before.hits + 1);
+    run(
+        vm,
+        r"
+import cached_lazy, dis, gc, inspect, marshal, pickle, sys, types
+
+outer = cached_lazy.outer
+code = outer.__code__
+assert outer.__doc__ == 'a cached docstring'
+assert code in gc.get_referents(outer)
+assert gc.get_referents(code) == []
+round_trip = marshal.loads(marshal.dumps(code))
+assert round_trip == code and hash(round_trip) == hash(code)
+assert code.replace() == code
+assert 'def outer(x):' in inspect.getsource(outer)
+child = next(value for value in code.co_consts if isinstance(value, types.CodeType))
+assert child.co_freevars == ('x',) and child.co_code
+assert any(ins.opname == 'LOAD_DEREF' for ins in dis.get_instructions(child))
+assert types.FunctionType(round_trip, {})(10)(2) == 12
+assert pickle.loads(pickle.dumps(outer)) is outer
+
+seen = []
+def trace(frame, event, arg):
+    if event == 'call' and frame.f_code is cached_lazy.monitored.__code__:
+        seen.append(frame.f_code.co_varnames)
+    return trace
+sys.settrace(trace)
+try:
+    assert cached_lazy.monitored(7) == 14
+finally:
+    sys.settrace(None)
+assert seen == [('x',)]
+
+m = sys.monitoring
+m.use_tool_id(3, 'lazy code test')
+seen.clear()
+m.register_callback(3, m.events.PY_START, lambda code, offset: seen.append((code.co_name, offset)))
+m.set_local_events(3, outer.__code__, m.events.PY_START)
+try:
+    assert outer(6)(3) == 9
+finally:
+    m.set_local_events(3, outer.__code__, 0)
+    m.free_tool_id(3)
+assert len(seen) == 1 and seen[0][0] == 'outer'
+",
+        &root,
     );
     let _ = std::fs::remove_dir_all(&root);
 }

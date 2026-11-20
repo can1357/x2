@@ -13,9 +13,10 @@ fn run(source: &str) {
 }
 
 fn run_with_config(source: &str, config: vm::VmConfig) {
-    let mut vm = support::start(config);
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    execute(&mut vm, source);
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    execute(vm, source);
 }
 
 #[test]

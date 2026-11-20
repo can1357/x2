@@ -9,7 +9,6 @@
 mod support;
 
 use std::mem;
-use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -189,52 +188,48 @@ impl Drop for SignalEnvironment {
     }
 }
 
-struct Interpreter {
-    vm: Option<Box<VmThread>>,
+struct SignalInterpreter {
+    vm: Option<Box<vm::Interpreter>>,
     environment: SignalEnvironment,
 }
 
-impl Deref for Interpreter {
-    type Target = VmThread;
-
-    fn deref(&self) -> &Self::Target {
-        self.vm.as_deref().expect("live interpreter")
+impl SignalInterpreter {
+    fn main_context_mut(&mut self) -> &mut VmThread {
+        self.vm
+            .as_deref_mut()
+            .expect("live interpreter")
+            .main_context_mut()
     }
 }
 
-impl DerefMut for Interpreter {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.vm.as_deref_mut().expect("live interpreter")
-    }
-}
-
-impl Drop for Interpreter {
+impl Drop for SignalInterpreter {
     fn drop(&mut self) {
         // Discard pending test signals BEFORE VM cleanup restores/unblocks masks.
         self.environment.disarm();
-        if let Some(mut vm) = self.vm.take() {
-            vm.run_exit_hooks();
-            drop(vm);
+        if let Some(mut interp) = self.vm.take() {
+            interp.main_context_mut().run_exit_hooks();
+            drop(interp);
         }
         // The environment field then restores all original dispositions and the mask.
     }
 }
 
-fn bare_interpreter(config: vm::VmConfig) -> Box<VmThread> {
-    let mut vm = support::start(config);
-    if builtins::install(&mut vm).is_err() {
+fn bare_interpreter(config: vm::VmConfig) -> Box<vm::Interpreter> {
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    if builtins::install(vm).is_err() {
         let exception = vm.rt.take_exception();
         vm.run_exit_hooks();
         let _ = vm.rt.raise_value(exception);
-        python_failure(&mut vm);
+        python_failure(vm);
     }
-    vm
+    interp
 }
 
-fn interpreter(config: vm::VmConfig) -> Interpreter {
+fn interpreter(config: vm::VmConfig) -> SignalInterpreter {
     let environment = SignalEnvironment::new();
     let vm = bare_interpreter(config);
-    Interpreter {
+    SignalInterpreter {
         vm: Some(vm),
         environment,
     }
@@ -319,10 +314,11 @@ fn nonblocking(fd: &OwnedFd) {
 #[test]
 fn small_signal_smoke_is_the_only_driver_matrix() {
     for (driver, reenter) in support::MODES {
-        let mut vm = interpreter(support::config(driver, reenter, false));
-        builtins::stdlib::signal::interrupt_main(&mut vm, libc::SIGINT).expect("startup interrupt");
+        let mut interp = interpreter(support::config(driver, reenter, false));
+        let vm = interp.main_context_mut();
+        builtins::stdlib::signal::interrupt_main(vm, libc::SIGINT).expect("startup interrupt");
         assert_ne!(
-            vm.rt.th.pending_poll() & Thread::POLL_SIGNAL,
+            vm.rt.thread().pending_poll() & Thread::POLL_SIGNAL,
             0,
             "startup interrupt did not target this interpreter's poll word"
         );
@@ -332,7 +328,7 @@ fn small_signal_smoke_is_the_only_driver_matrix() {
         );
         assert!(vm.rt.catch(Exc::KeyboardInterrupt));
         run(
-            &mut vm,
+            vm,
             "\
 import _signal as s
 seen = []
@@ -346,8 +342,9 @@ assert seen == [s.SIGUSR1]
 
 #[test]
 fn stdlib_wrapper_and_exact_platform_surface_without_gc_stress() {
-    let mut vm = interpreter(normal_config());
-    run(&mut vm, "\
+    let mut interp = interpreter(normal_config());
+    let vm = interp.main_context_mut();
+    run(vm, "\
 import _signal as s
 import sys
 darwin = sys.platform == 'darwin'
@@ -374,8 +371,9 @@ assert signal.valid_signals() == s.valid_signals(), ('wrapped valid signals', si
 
 #[test]
 fn native_protocols_errors_timers_wakeup_and_owner_isolation_share_one_vm() {
-    let mut vm = interpreter(normal_config());
-    let globals = run(&mut vm, "\
+    let mut interp = interpreter(normal_config());
+    let vm = interp.main_context_mut();
+    let globals = run(vm, "\
 import _signal as s
 import sys
 for handler in (False, True, 0.0, 1.0, None, 2):
@@ -462,12 +460,12 @@ errors = []
 sys.unraisablehook = lambda e: errors.append((e.exc_value.errno, e.err_msg, e.object))
 s.signal(s.SIGUSR1, lambda *args: None)
 ");
-    let module = value(&mut vm, globals, "s");
+    let module = value(vm, globals, "s");
     let (reader, writer) = pipe();
     let fd = support::int(i64::from(writer.as_raw_fd()));
-    assert!(method(&mut vm, module, "set_wakeup_fd", &[fd]).is_err());
+    assert!(method(vm, module, "set_wakeup_fd", &[fd]).is_err());
     assert_eq!(
-        support::describe_pending(&mut vm),
+        support::describe_pending(vm),
         format!(
             "ValueError: the fd {} must be in non-blocking mode",
             writer.as_raw_fd()
@@ -476,14 +474,14 @@ s.signal(s.SIGUSR1, lambda *args: None)
     nonblocking(&writer);
     nonblocking(&reader);
     assert_eq!(
-        method(&mut vm, module, "set_wakeup_fd", &[fd]),
+        method(vm, module, "set_wakeup_fd", &[fd]),
         Ok(support::int(-1))
     );
     let thread_id =
         objects::int::from_i128(&mut vm.rt, current_thread() as i128).expect("thread id");
     assert_eq!(
         method(
-            &mut vm,
+            vm,
             module,
             "pthread_kill",
             &[thread_id, support::int(i64::from(libc::SIGUSR1))]
@@ -501,7 +499,7 @@ s.signal(s.SIGUSR1, lambda *args: None)
     drop(writer);
     assert_eq!(
         method(
-            &mut vm,
+            vm,
             module,
             "raise_signal",
             &[support::int(i64::from(libc::SIGUSR1))]
@@ -509,47 +507,42 @@ s.signal(s.SIGUSR1, lambda *args: None)
         Ok(Value::NONE)
     );
     assert_eq!(
-        method(&mut vm, module, "set_wakeup_fd", &[support::int(-1)]),
+        method(vm, module, "set_wakeup_fd", &[support::int(-1)]),
         Ok(fd)
     );
-    let errors = value(&mut vm, globals, "errors");
+    let errors = value(vm, globals, "errors");
     assert_eq!(
-        support::repr_of(&mut vm, errors),
+        support::repr_of(vm, errors),
         "[(9, 'Exception ignored while trying to write to the signal wakeup fd', None)]"
     );
 
     // Two live interpreters are intentional here: this is the ownership boundary,
     // not a fresh interpreter for each assertion. The owner holds the only OS guard.
-    let mut other = bare_interpreter(normal_config());
-    let other_globals = run(&mut other, "import _signal as s\n");
-    let other_module = value(&mut other, other_globals, "s");
-    assert!(
-        method(
-            &mut other,
-            other_module,
-            "signal",
-            &[support::int(i64::from(libc::SIGUSR1)), support::int(1)]
-        )
-        .is_err()
-    );
-    assert_eq!(
-        support::describe_pending(&mut other),
-        "ValueError: signal only works in main thread of the main interpreter"
-    );
-    assert!(
-        method(
-            &mut other,
-            other_module,
-            "set_wakeup_fd",
-            &[support::int(-1)]
-        )
-        .is_err()
-    );
-    assert_eq!(
-        support::describe_pending(&mut other),
-        "ValueError: set_wakeup_fd only works in main thread of the main interpreter"
-    );
-    other.run_exit_hooks();
+    support::deep(|| {
+        let mut interp = bare_interpreter(normal_config());
+        let other = interp.main_context_mut();
+        let other_globals = run(other, "import _signal as s\n");
+        let other_module = value(other, other_globals, "s");
+        assert!(
+            method(
+                other,
+                other_module,
+                "signal",
+                &[support::int(i64::from(libc::SIGUSR1)), support::int(1)]
+            )
+            .is_err()
+        );
+        assert_eq!(
+            support::describe_pending(other),
+            "ValueError: signal only works in main thread of the main interpreter"
+        );
+        assert!(method(other, other_module, "set_wakeup_fd", &[support::int(-1)]).is_err());
+        assert_eq!(
+            support::describe_pending(other),
+            "ValueError: set_wakeup_fd only works in main thread of the main interpreter"
+        );
+        other.run_exit_hooks();
+    });
 }
 
 static ROOTING_HANDLER: MethodDef = MethodDef::method(
@@ -583,16 +576,17 @@ fn failing_handler(rt: &mut Rt, _this: Value, _args: &[Value]) -> PyResult<Value
 #[test]
 fn small_native_only_rooting_case_is_the_only_gc_stress_vm() {
     let environment = SignalEnvironment::new();
-    let mut vm = support::start(support::config(vm::Driver::Match, false, true));
+    let mut interp = support::start(support::config(vm::Driver::Match, false, true));
+    let vm = interp.main_context_mut();
     let modules = dict::new(&mut vm.rt).expect("modules");
     vm.set_modules(modules);
-    vm::modules::install(&mut vm).expect("module attributes");
-    let mut vm = Interpreter {
-        vm: Some(vm),
+    vm::modules::install(vm).expect("module attributes");
+    let mut owner = SignalInterpreter {
+        vm: Some(interp),
         environment,
     };
-    let module =
-        builtins::stdlib::signal::init(&mut vm).unwrap_or_else(|_| python_failure(&mut vm));
+    let vm = owner.main_context_mut();
+    let module = builtins::stdlib::signal::init(vm).unwrap_or_else(|_| python_failure(vm));
     let events = list::from_slice(&mut vm.rt, &[]).expect("events");
     let handler =
         descr::new_native_function(&mut vm.rt, &ROOTING_HANDLER, events).expect("handler");
@@ -600,38 +594,31 @@ fn small_native_only_rooting_case_is_the_only_gc_stress_vm() {
         descr::new_native_function(&mut vm.rt, &FAILING_HANDLER, Value::NONE).expect("bad handler");
     let first = support::int(i64::from(libc::SIGUSR1));
     let second = support::int(i64::from(libc::SIGUSR2));
-    assert!(method(&mut vm, module, "signal", &[first, bad]).is_ok());
-    assert!(method(&mut vm, module, "signal", &[second, handler]).is_ok());
+    assert!(method(vm, module, "signal", &[first, bad]).is_ok());
+    assert!(method(vm, module, "signal", &[second, handler]).is_ok());
     vm.rt.collect();
-    assert_eq!(method(&mut vm, module, "getsignal", &[second]), Ok(handler));
-    builtins::stdlib::signal::interrupt_main(&mut vm, libc::SIGUSR1).expect("bad pending");
-    builtins::stdlib::signal::interrupt_main(&mut vm, libc::SIGUSR2).expect("good pending");
-    builtins::stdlib::signal::interrupt_main(&mut vm, libc::SIGUSR2).expect("coalesced pending");
+    assert_eq!(method(vm, module, "getsignal", &[second]), Ok(handler));
+    builtins::stdlib::signal::interrupt_main(vm, libc::SIGUSR1).expect("bad pending");
+    builtins::stdlib::signal::interrupt_main(vm, libc::SIGUSR2).expect("good pending");
+    builtins::stdlib::signal::interrupt_main(vm, libc::SIGUSR2).expect("coalesced pending");
     assert!(vm.service_poll().is_err());
-    assert_eq!(
-        support::describe_pending(&mut vm),
-        "ValueError: handler failed"
-    );
-    assert_ne!(vm.rt.th.pending_poll() & Thread::POLL_SIGNAL, 0);
+    assert_eq!(support::describe_pending(vm), "ValueError: handler failed");
+    assert_ne!(vm.rt.thread().pending_poll() & Thread::POLL_SIGNAL, 0);
     vm.service_poll().expect("remaining handler");
-    assert_eq!(
-        support::repr_of(&mut vm, events),
-        format!("[{}]", libc::SIGUSR2)
-    );
+    assert_eq!(support::repr_of(vm, events), format!("[{}]", libc::SIGUSR2));
     let mask = tuple::from_slice(&mut vm.rt, &[first]).expect("signal mask");
     let block = support::int(i64::from(libc::SIG_BLOCK));
     let replace = support::int(i64::from(libc::SIG_SETMASK));
-    let old = method(&mut vm, module, "pthread_sigmask", &[block, mask]).expect("block mask");
+    let old = method(vm, module, "pthread_sigmask", &[block, mask]).expect("block mask");
     vm.rt.collect();
-    assert!(method(&mut vm, module, "pthread_sigmask", &[replace, old]).is_ok());
+    assert!(method(vm, module, "pthread_sigmask", &[replace, old]).is_ok());
     assert_eq!(
-        method(&mut vm, module, "getitimer", &[support::int(0)])
-            .map(|v| support::repr_of(&mut vm, v)),
+        method(vm, module, "getitimer", &[support::int(0)]).map(|v| support::repr_of(vm, v)),
         Ok("(0.0, 0.0)".to_owned())
     );
-    assert!(builtins::stdlib::signal::interrupt_main(&mut vm, 0).is_err());
+    assert!(builtins::stdlib::signal::interrupt_main(vm, 0).is_err());
     assert_eq!(
-        support::describe_pending(&mut vm),
+        support::describe_pending(vm),
         "ValueError: signal number out of range"
     );
 }
@@ -767,9 +754,10 @@ fn blocking_waits_are_thread_directed_and_have_a_hard_deadline() {
 #[test]
 fn a_sent_sigsegv_ends_the_process_with_the_default_action() {
     if std::env::var_os(SENT_SEGV_MARKER).is_some() {
-        let mut vm = interpreter(normal_config());
+        let mut interp = interpreter(normal_config());
+        let vm = interp.main_context_mut();
         run(
-            &mut vm,
+            vm,
             "import _signal as s\nassert s.getsignal(s.SIGSEGV) == s.SIG_DFL\n",
         );
         // SAFETY: signalling this process; the default action ends it.
@@ -828,7 +816,8 @@ fn native_thread_kill_code(number: i32) -> i32 {
 }
 
 fn blocking_child() {
-    let mut vm = interpreter(normal_config());
+    let mut interp = interpreter(normal_config());
+    let vm = interp.main_context_mut();
     // The explicit pending signal is directed at this worker. A delayed second
     // pulse bounds a broken sigwait; the parent process is the final hard timeout.
     let sender = SignalSender::start(
@@ -838,7 +827,7 @@ fn blocking_child() {
         Delivery::Once,
     );
     run(
-        &mut vm,
+        vm,
         "\
 import _signal as s
 events = []
@@ -858,20 +847,20 @@ assert events == []
     sender.finish();
 
     let globals = run(
-        &mut vm,
+        vm,
         "import _signal as s\nevents = []\ns.signal(s.SIGALRM, lambda n, f: events.append(n))\n",
     );
-    let module = value(&mut vm, globals, "s");
+    let module = value(vm, globals, "s");
     let sender = SignalSender::start(
         current_thread(),
         libc::SIGALRM,
         Duration::from_millis(5),
         Delivery::UntilStopped,
     );
-    assert_eq!(method(&mut vm, module, "pause", &[]), Ok(Value::NONE));
+    assert_eq!(method(vm, module, "pause", &[]), Ok(Value::NONE));
     sender.finish();
     vm.service_poll().expect("flush any final directed pulse");
-    let events = value(&mut vm, globals, "events");
+    let events = value(vm, globals, "events");
     let events = Gc::<list::List>::exact(events).expect("events");
     assert!(
         list::len(events) > 0,
@@ -879,7 +868,7 @@ assert events == []
     );
 
     run(
-        &mut vm,
+        vm,
         "import _signal as s\ns.signal(s.SIGALRM, s.default_int_handler)\n",
     );
     let sender = SignalSender::start(
@@ -889,7 +878,7 @@ assert events == []
         Delivery::Once,
     );
     run(
-        &mut vm,
+        vm,
         "try:\n    while True: pass\nexcept KeyboardInterrupt: pass\nelse: raise AssertionError('backward jumps did not poll')\n",
     );
     sender.finish();
@@ -933,7 +922,7 @@ except OSError as e: assert e.errno in (9, 38)
 else: raise AssertionError('invalid pidfd accepted')
 "
         .replace("NATIVE_SI_CODE", &native_code.to_string());
-        run(&mut vm, &source);
+        run(vm, &source);
         sender.finish();
     }
 }
@@ -942,16 +931,17 @@ else: raise AssertionError('invalid pidfd accepted')
 fn siginterrupt_and_vm_teardown_restore_dispositions() {
     let environment = SignalEnvironment::new();
     let original = query_action(libc::SIGUSR1);
-    let mut vm = bare_interpreter(normal_config());
+    let mut interp = bare_interpreter(normal_config());
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         "import _signal as s\ns.signal(s.SIGUSR1, lambda *args: None)\ns.siginterrupt(s.SIGUSR1, 0)\n",
     );
     assert_ne!(query_action(libc::SIGUSR1).sa_flags & libc::SA_RESTART, 0);
     // Keep the test baseline ignored while VM cleanup restores its snapshots.
     environment.disarm();
     vm.run_exit_hooks();
-    drop(vm);
+    drop(interp);
     let restored = query_action(libc::SIGUSR1);
     assert_eq!(restored.sa_sigaction, original.sa_sigaction);
     assert_eq!(

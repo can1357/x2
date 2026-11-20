@@ -19,26 +19,27 @@ fn run(source: &str) {
 }
 
 fn run_with_gc(source: &str, mode: GcMode) {
-    let mut vm = support::start(support::config(
+    let mut interp = support::start(support::config(
         Driver::Match,
         false,
         matches!(mode, GcMode::Stress),
     ));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm::import::register_native(&mut vm, "_heapq", builtins::stdlib::heapq::init);
-    let unit = support::compile(&mut vm, source, "<heapq test>");
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    vm::import::register_native(vm, "_heapq", builtins::stdlib::heapq::init);
+    let unit = support::compile(vm, source, "<heapq test>");
     let code = vm
         .load_code(&unit)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     let globals = dict::new(&mut vm.rt).expect("globals");
     let namespace = Gc::<dict::Dict>::exact(globals).expect("namespace");
     let name = intern::intern_static(&mut vm.rt, "__name__").expect("name");
     let main = intern::intern_static(&mut vm.rt, "__main__").expect("main");
     dict::setitem(&mut vm.rt, namespace, name, main).expect("module name");
     let builtins = vm.builtins();
-    let function = function::new(&mut vm, code, globals, builtins).expect("function");
-    call::run_with_locals(&mut vm, function, globals)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    let function = function::new(vm, code, globals, builtins).expect("function");
+    call::run_with_locals(vm, function, globals)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
 }
 
 #[test]

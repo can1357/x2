@@ -14,16 +14,17 @@ use vm::{Driver, VmThread, call, function};
 /// Serialises this target's interpreters: they fork, and the child of a `preexec_fn` runs Python.
 static PROCESS: Mutex<()> = Mutex::new(());
 
-fn interpreter(stress: bool) -> Box<VmThread> {
-    let mut vm = support::start(support::config(Driver::Match, false, stress));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+fn interpreter(stress: bool) -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(Driver::Match, false, stress));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     vm::import::register_native(
-        &mut vm,
+        vm,
         "_posixsubprocess",
         builtins::stdlib::posixsubprocess::init,
     );
-    vm::import::register_native(&mut vm, "fcntl", builtins::stdlib::fcntl::init);
-    vm
+    vm::import::register_native(vm, "fcntl", builtins::stdlib::fcntl::init);
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) {
@@ -48,9 +49,10 @@ fn subprocess_runs_pipes_errors_timeouts_and_child_setup() {
     let _guard = PROCESS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import errno
 import os
@@ -125,9 +127,10 @@ fn fork_exec_arguments_and_the_error_pipe_protocol_under_gc_stress() {
     let _guard = PROCESS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter(true);
+    let mut interp = interpreter(true);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import _posixsubprocess
 import os

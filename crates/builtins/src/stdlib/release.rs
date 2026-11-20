@@ -21,11 +21,6 @@ use objects::{PyResult, Rt};
 use vm::VmThread;
 use vm::gil::{Wait, WaitWord};
 
-const fn vm_of(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: native functions run only inside a VmThread, whose Rt is its first field.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 /// Runs `blocking` once with the GIL released (CPython's `Py_BEGIN_ALLOW_THREADS` ...
 /// `Py_END_ALLOW_THREADS`).
 ///
@@ -33,7 +28,8 @@ const fn vm_of(rt: &mut Rt) -> &mut VmThread {
 /// Python and collect (rule R0). `blocking` touches no heap object,
 /// `Value`, interpreter field or reference count, and raises nothing (rule R1).
 pub fn released<R: Send>(rt: &mut Rt, blocking: impl FnOnce() -> R + Send) -> R {
-    vm_of(rt).allow_threads(blocking)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.allow_threads(blocking)
 }
 
 /// Runs the system call wrapper `call` with the GIL released until it ends with anything but
@@ -49,7 +45,8 @@ pub fn syscall<T: Send>(
 ) -> PyResult<Result<T, c_int>> {
     loop {
         match released(rt, &mut call) {
-            Err(libc::EINTR) => vm_of(rt).service_poll()?,
+            // SAFETY: native entry points receive the executing thread's linked runtime.
+            Err(libc::EINTR) => unsafe { VmThread::from_rt(rt) }.service_poll()?,
             done => return Ok(done),
         }
     }
@@ -188,7 +185,8 @@ impl NativeMutex {
     /// Whether the running thread holds the lock (a holder calling back into itself).
     pub fn held_here(&self, rt: &mut Rt) -> bool {
         let owner = self.owner.get();
-        owner != 0 && owner == vm_of(rt).thread_serial()
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        owner != 0 && owner == unsafe { VmThread::from_rt(rt) }.thread_serial()
     }
 
     /// Takes the lock if it is free.
@@ -197,7 +195,9 @@ impl NativeMutex {
             return None;
         }
         self.word.set(HELD);
-        self.owner.set(vm_of(rt).thread_serial());
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        self.owner
+            .set(unsafe { VmThread::from_rt(rt) }.thread_serial());
         Some(NativeGuard { mutex: self })
     }
 
@@ -254,7 +254,9 @@ impl NativeMutex {
         }
         // Waiters woken with this one find the word held and mark it contended again.
         word.set(HELD);
-        self.owner.set(vm_of(rt).thread_serial());
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        self.owner
+            .set(unsafe { VmThread::from_rt(rt) }.thread_serial());
         true
     }
 }

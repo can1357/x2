@@ -302,10 +302,10 @@ fn iterator_exit(rt: &mut Rt, this: Value, _args: &[Value]) -> PyResult<Value> {
 fn iterator_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let mut roots = abi::RootRange::new(&raw const this, 1);
     // SAFETY: this and roots stay at fixed addresses until the matching unlink.
-    unsafe { rt.th.link_roots(&raw mut roots) };
+    unsafe { rt.thread_mut().link_roots(&raw mut roots) };
     let result = iterator_next_rooted(rt, &this);
     // SAFETY: every success and failure path returns here after the linked range's use.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
+    unsafe { rt.thread_mut().unlink_roots(&raw mut roots) };
     result
 }
 

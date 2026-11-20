@@ -35,7 +35,7 @@ fn new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Valu
     set(rt, value, 0, field(rt, codec, 0));
     let errors = policy(rt, &args[..1], 0)?;
     set(rt, value, 1, errors);
-    set(rt, value, 2, rt.consts.empty_bytes);
+    set(rt, value, 2, rt.shared().consts.empty_bytes);
     let state = initial_state(rt, id(rt, value), direction)?;
     set(rt, value, 3, state);
     Ok(value)
@@ -56,7 +56,7 @@ fn encoder_reset(rt: &mut Rt, value: Value) -> PyResult<Value> {
         let state = state_value(rt, state)?;
         set(rt, value, 3, state);
     }
-    set(rt, value, 2, rt.consts.empty_bytes);
+    set(rt, value, 2, rt.shared().consts.empty_bytes);
     Ok(Value::NONE)
 }
 /// The decoder's (and stream reader's) `reset`: drops pending bytes and, for a stateful
@@ -69,7 +69,7 @@ pub(super) fn decoder_reset(rt: &mut Rt, value: Value) -> PyResult<Value> {
         let state = state_value(rt, state)?;
         set(rt, value, 3, state);
     }
-    set(rt, value, 2, rt.consts.empty_bytes);
+    set(rt, value, 2, rt.shared().consts.empty_bytes);
     Ok(Value::NONE)
 }
 pub(super) fn geterrors(rt: &mut Rt, value: Value) -> PyResult<Value> {

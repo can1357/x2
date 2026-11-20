@@ -15,14 +15,15 @@ enum GcMode {
     Stress,
 }
 
-fn interpreter(mode: GcMode) -> Box<VmThread> {
-    let mut vm = support::start(support::config(
+fn interpreter(mode: GcMode) -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(
         Driver::Match,
         false,
         matches!(mode, GcMode::Stress),
     ));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) -> Value {
@@ -43,9 +44,10 @@ fn run(vm: &mut VmThread, source: &str) -> Value {
 
 #[test]
 fn complete_surface_arithmetic_protocols_and_oracle_errors() {
-    let mut vm = interpreter(GcMode::Normal);
+    let mut interp = interpreter(GcMode::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"import math
 assert sorted(n for n in vars(math) if not n.startswith('__')) == ['acos', 'acosh', 'asin', 'asinh', 'atan', 'atan2', 'atanh', 'cbrt', 'ceil', 'comb', 'copysign', 'cos', 'cosh', 'degrees', 'dist', 'e', 'erf', 'erfc', 'exp', 'exp2', 'expm1', 'fabs', 'factorial', 'floor', 'fma', 'fmax', 'fmin', 'fmod', 'frexp', 'fsum', 'gamma', 'gcd', 'hypot', 'inf', 'integer', 'isclose', 'isfinite', 'isinf', 'isnan', 'isnormal', 'isqrt', 'issubnormal', 'lcm', 'ldexp', 'lgamma', 'log', 'log10', 'log1p', 'log2', 'modf', 'nan', 'nextafter', 'perm', 'pi', 'pow', 'prod', 'radians', 'remainder', 'signbit', 'sin', 'sinh', 'sqrt', 'sumprod', 'tan', 'tanh', 'tau', 'trunc', 'ulp']
 assert math.fsum([1e16, 1.0, -1e16]) == 1.0
@@ -192,9 +194,10 @@ for function, arguments, keywords, kind, message in [
 
 #[test]
 fn native_numeric_conversions_and_accumulators_survive_gc_stress() {
-    let mut vm = interpreter(GcMode::Stress);
+    let mut interp = interpreter(GcMode::Stress);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import math
 class Real:
@@ -224,9 +227,10 @@ assert math.comb(Index(), 2) == 15
 
 #[test]
 fn huge_integer_logarithm_rounding_and_nan_sign() {
-    let mut vm = interpreter(GcMode::Normal);
+    let mut interp = interpreter(GcMode::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import math
 n = 2**2500 + 2**2447 + 1
@@ -243,9 +247,10 @@ assert math.copysign(1., math.modf(-math.nan)[0]) == -1.
 
 #[test]
 fn integer_submodule_and_float_predicates_match_315() {
-    let mut vm = interpreter(GcMode::Normal);
+    let mut interp = interpreter(GcMode::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"import math, sys
 import math.integer as mi
 from math import integer
@@ -4295,8 +4300,9 @@ fn platform_expected(name: &str, inputs: &[u64], expected: u64) -> u64 {
 
 #[test]
 fn platform_libm_and_compensated_norms_match_oracle_bits() {
-    let mut vm = interpreter(GcMode::Normal);
-    let globals = run(&mut vm, "import math\n");
+    let mut interp = interpreter(GcMode::Normal);
+    let vm = interp.main_context_mut();
+    let globals = run(vm, "import math\n");
     let key = intern::intern_static(&mut vm.rt, "math").expect("key");
     let namespace = Gc::<dict::Dict>::exact(globals).expect("globals");
     let module = dict::getitem(&mut vm.rt, namespace, key).expect("math");
@@ -4307,7 +4313,7 @@ fn platform_libm_and_compensated_norms_match_oracle_bits() {
         let actual = vm
             .rt
             .call(f, &[input])
-            .unwrap_or_else(|_| panic!("{name}: {}", support::describe_pending(&mut vm)));
+            .unwrap_or_else(|_| panic!("{name}: {}", support::describe_pending(vm)));
         assert!(actual.is_float(), "{name}: expected float");
         assert_eq!(
             actual.as_f64().to_bits(),
@@ -4327,7 +4333,7 @@ fn platform_libm_and_compensated_norms_match_oracle_bits() {
         let actual = vm
             .rt
             .call(f, &inputs)
-            .unwrap_or_else(|_| panic!("{name}: {}", support::describe_pending(&mut vm)));
+            .unwrap_or_else(|_| panic!("{name}: {}", support::describe_pending(vm)));
         assert!(actual.is_float(), "{name}: expected float");
         assert_eq!(
             actual.as_f64().to_bits(),

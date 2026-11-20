@@ -214,7 +214,7 @@ fn ensure_encodings(rt: &mut Rt) -> PyResult<()> {
     // SAFETY: the runtime belongs to the invoking interpreter.
     let vm = unsafe { VmThread::from_rt(rt) };
     let name = intern::intern_static(&mut vm.rt, "encodings")?;
-    let fromlist = vm.rt.consts.empty_tuple;
+    let fromlist = vm.rt.shared().consts.empty_tuple;
     let level = Value::int(0).expect("zero");
     match vm::import::import_name(vm, name, Value::NONE, Value::NONE, fromlist, level) {
         Ok(_) => Ok(()),

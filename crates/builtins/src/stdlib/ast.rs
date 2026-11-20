@@ -545,8 +545,8 @@ fn call_with_mapping(rt: &mut Rt, class: Value, mapping: Gc<dict::Dict>) -> PyRe
     let mut key_roots = RootRange::new(keys.as_ptr(), count);
     // SAFETY: fixed-size vectors and root records stay alive until unlinked below.
     unsafe {
-        rt.th.link_roots(&raw mut arg_roots);
-        rt.th.link_roots(&raw mut key_roots);
+        rt.thread_mut().link_roots(&raw mut arg_roots);
+        rt.thread_mut().link_roots(&raw mut key_roots);
     }
     let result = (|| {
         let names = tuple::from_slice(rt, &keys)?;
@@ -554,8 +554,8 @@ fn call_with_mapping(rt: &mut Rt, class: Value, mapping: Gc<dict::Dict>) -> PyRe
     })();
     // SAFETY: both records were linked above and no early return bypasses unlinking.
     unsafe {
-        rt.th.unlink_roots(&raw mut key_roots);
-        rt.th.unlink_roots(&raw mut arg_roots);
+        rt.thread_mut().unlink_roots(&raw mut key_roots);
+        rt.thread_mut().unlink_roots(&raw mut arg_roots);
     }
     result
 }
@@ -608,7 +608,7 @@ pub fn from_text(
     ensure(vm)?;
     // `ast.parse` issues the tokenizer's and parser's warnings too; escape sequences are
     // `DeprecationWarning`s for a `feature_version` below 3.12.
-    let digits = vm.rt.int_max_str_digits;
+    let digits = vm.rt.shared().int_max_str_digits;
     let (parsed, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
         frontend::with_int_max_str_digits(digits, || {
             frontend::parse::parse_with_options(source, options.mode, options.type_comments)

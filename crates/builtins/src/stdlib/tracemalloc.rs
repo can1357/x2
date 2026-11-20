@@ -26,13 +26,9 @@ const FIELDS: u16 = 1;
 /// CPython's `MAX_NFRAME`.
 const MAX_NFRAME: i64 = 65535;
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: native module entry points receive their VmThread's runtime.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn state(rt: &mut Rt) -> Value {
-    let state = vm(rt).state(&TRACEMALLOC_STATE);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let state = unsafe { VmThread::from_rt(rt) }.state(&TRACEMALLOC_STATE);
     assert!(!state.is_unbound(), "_tracemalloc initialized");
     state
 }
@@ -119,7 +115,7 @@ fn get_tracemalloc_memory(rt: &mut Rt, _module: Value) -> PyResult<Value> {
 
 /// A traceback as `_tracemalloc` reports it: `((filename, lineno), ...)`, innermost first.
 fn traceback_tuple(rt: &mut Rt, traceback: &Traceback) -> PyResult<Value> {
-    let empty = rt.consts.empty_tuple;
+    let empty = rt.shared().consts.empty_tuple;
     let frames = list::from_slice(rt, &[])?;
     let frames_list = objects::Gc::<list::List>::exact(frames).expect("a fresh list");
     for frame in &traceback.frames {

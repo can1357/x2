@@ -6,7 +6,7 @@ use core::ptr;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use abi::Value;
+use abi::{Value, rooted};
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Type, TypeFlags, attribute,
     buffer, bytes, call, container, dict, float, int, list, native, number, tuple,
@@ -23,7 +23,7 @@ use super::{
     BASE_TYPE_ADAPTED, CONNECTION_TYPE, DbError, PARSE_COLNAMES, PARSE_DECLTYPES,
     PREPARE_PROTOCOL_TYPE, bad_argument, callback_tracebacks, chain, converters, docs,
     format_from_cause, instance_of, microprotocols, name, raise, registered, state, store,
-    str_from_utf8, utf8, vm, with_rt,
+    str_from_utf8, utf8, with_rt,
 };
 
 /// `__doc__` of the type.
@@ -420,8 +420,8 @@ fn fetch_one_row(rt: &mut Rt, this: Value, columns: &Columns<'_>) -> PyResult<Va
     let bytes_type = rt.ty(BuiltinType::Bytes).value(rt);
     let bytearray_type = rt.ty(BuiltinType::ByteArray).value(rt);
     let map = Gc::<list::List>::downcast(cursor(&this).row_cast_map.get());
-    let row = crate::stdlib::ctypes::rooted_slots(rt, count.max(0) as usize, |rt, slots| {
-        for (index, slot) in slots.iter_mut().enumerate() {
+    let row = rooted(rt, count.max(0) as usize, |rt, slots| {
+        for (index, slot) in slots.cells().iter().enumerate() {
             let column = index as c_int;
             let converter = match map {
                 Some(map) if conn.detect_types() != 0 && index < list::len(map) => {
@@ -429,7 +429,7 @@ fn fetch_one_row(rt: &mut Rt, this: Value, columns: &Columns<'_>) -> PyResult<Va
                 }
                 _ => Value::NONE,
             };
-            *slot = if converter.is_none() {
+            slot.set(if converter.is_none() {
                 match columns.kind(column) {
                     ffi::SQLITE_NULL => Value::NONE,
                     ffi::SQLITE_INTEGER => int::from_i64(rt, columns.int64(column))?,
@@ -492,7 +492,7 @@ fn fetch_one_row(rt: &mut Rt, this: Value, columns: &Columns<'_>) -> PyResult<Va
                     let item = bytes::from_bytes(rt, data)?;
                     call::call(rt, converter, &[item], Value::NONE)?
                 }
-            };
+            });
         }
         tuple::from_slice(rt, slots)
     })?;
@@ -771,7 +771,7 @@ fn is_iterator(rt: &mut Rt, value: Value) -> PyResult<bool> {
 /// parameter iterator and the current parameters reachable while Python runs.
 fn execute_locked(
     rt: &mut Rt,
-    roots: &mut [Value; 2],
+    roots: &mut abi::RootSlots<'_>,
     this: Value,
     multiple: bool,
     operation: Value,
@@ -790,7 +790,7 @@ fn execute_locked(
     } else {
         Value::NONE
     };
-    roots[0] = iterator;
+    roots.set(0, iterator);
     let mut single = if multiple {
         None
     } else {
@@ -857,7 +857,7 @@ fn execute_locked(
                 None => break,
             }
         };
-        roots[1] = parameters;
+        roots.set(1, parameters);
         bind_parameters(rt, st, parameters)?;
         // SAFETY: a prepared statement with its parameters bound.
         let code = with_rt(rt, || unsafe { ffi::sqlite3_step(st) });
@@ -879,24 +879,23 @@ fn execute_locked(
         // SAFETY: a prepared statement.
         let columns = unsafe { ffi::sqlite3_column_count(st) };
         if cur.description.get().is_none() && columns > 0 {
-            let description =
-                crate::stdlib::ctypes::rooted_slots(rt, columns as usize, |rt, slots| {
-                    for (index, slot) in slots.iter_mut().enumerate() {
-                        // SAFETY: a valid column; the name stays valid until the statement changes.
-                        let Some(column_name) =
-                            (unsafe { c_bytes(ffi::sqlite3_column_name(st, index as c_int)) })
-                        else {
-                            return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty));
-                        };
-                        let column_name = build_column_name(rt, conn, column_name)?;
-                        let none = Value::NONE;
-                        *slot = tuple::from_slice(
-                            rt,
-                            &[column_name, none, none, none, none, none, none],
-                        )?;
-                    }
-                    tuple::from_slice(rt, slots)
-                })?;
+            let description = rooted(rt, columns as usize, |rt, slots| {
+                for (index, slot) in slots.cells().iter().enumerate() {
+                    // SAFETY: a valid column; the name stays valid until the statement changes.
+                    let Some(column_name) =
+                        (unsafe { c_bytes(ffi::sqlite3_column_name(st, index as c_int)) })
+                    else {
+                        return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty));
+                    };
+                    let column_name = build_column_name(rt, conn, column_name)?;
+                    let none = Value::NONE;
+                    slot.set(tuple::from_slice(
+                        rt,
+                        &[column_name, none, none, none, none, none, none],
+                    )?);
+                }
+                tuple::from_slice(rt, slots)
+            })?;
             store(rt, this, &cur.description, description);
         }
         if code == ffi::SQLITE_DONE {
@@ -928,7 +927,8 @@ fn step_failed(rt: &mut Rt, conn: &Connection) -> Result<(), Failure> {
     if rt.is_pending() {
         // An exception raised in a user-defined callback.
         if callback_tracebacks(rt) {
-            vm::program::print_pending_error(vm(rt));
+            // SAFETY: native entry points receive the executing thread's linked runtime.
+            vm::program::print_pending_error(unsafe { vm::VmThread::from_rt(rt) });
         } else {
             rt.clear_exception();
         }
@@ -1017,12 +1017,9 @@ pub(super) fn query_execute(
     check_cursor(rt, this)?;
     let cur = cursor(&this);
     cur.locked.set(true);
-    let result = crate::stdlib::ctypes::rooted::<2, _>(rt, |rt, roots| {
-        Ok(execute_locked(
-            rt, roots, this, multiple, operation, parameters,
-        ))
-    })
-    .unwrap_or(Err(Failure::Raised));
+    let result = rooted(rt, 2, |rt, roots| {
+        execute_locked(rt, roots, this, multiple, operation, parameters)
+    });
     cur.locked.set(false);
     match result {
         Ok(()) if !rt.is_pending() => {
@@ -1104,7 +1101,7 @@ fn executescript(rt: &mut Rt, this: Value, script: Value) -> PyResult<Value> {
             ffi::sqlite3_exec(
                 db,
                 c"COMMIT".as_ptr(),
-                ptr::null_mut(),
+                None,
                 ptr::null_mut(),
                 ptr::null_mut(),
             )
@@ -1166,8 +1163,6 @@ fn iternext(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
         return Ok(None);
     }
     let st = handle_of(&stmt);
-    let owner = owner_of(this);
-    let conn = connection::connection(&owner);
     let saved = cur.saved.borrow_mut().as_mut().map(|saved| {
         let row = saved.rows.pop_front().expect("saved rows are never empty");
         (row, saved.rows.is_empty(), saved.changes)
@@ -1179,7 +1174,26 @@ fn iternext(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
         None => fetch_one_row(rt, this, &Columns::Live(st)),
     };
     cur.locked.set(false);
-    let mut row = row?;
+    let row = row?;
+    // The result has not yet been published in the bytecode call's destination. Stepping
+    // the next row releases the GIL; callbacks or another thread may collect meanwhile.
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, row);
+        finish_row(rt, this, stmt, st, saved, row)
+    })
+}
+
+fn finish_row(
+    rt: &mut Rt,
+    this: Value,
+    stmt: Value,
+    st: *mut Stmt,
+    saved: Option<(SavedRow, bool, i64)>,
+    row: Value,
+) -> PyResult<Option<Value>> {
+    let cur = cursor(&this);
+    let owner = owner_of(this);
+    let conn = connection::connection(&owner);
     let (code, changes) = match saved {
         Some((_, last, changes)) => {
             let code = if last {
@@ -1221,10 +1235,11 @@ fn iternext(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
         return Err(rt.raised());
     }
     let factory = cur.row_factory.get();
-    if !factory.is_none() {
-        row = call::call(rt, factory, &[this, row], Value::NONE)?;
+    if factory.is_none() {
+        Ok(Some(row))
+    } else {
+        call::call(rt, factory, &[this, row], Value::NONE).map(Some)
     }
-    Ok(Some(row))
 }
 
 /// `Cursor.__next__`.

@@ -3,7 +3,8 @@
 //! Iterator state is stored in traced, barriered instance fields. In particular,
 //! tee buffers are linked chunks, so fast consumers do not retain old chunks.
 
-use abi::{RootRange, Value};
+use abi::Value;
+use objects::runtime::try_rooted;
 use objects::tuple::{self, Tuple};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
@@ -138,6 +139,10 @@ fn stop(rt: &mut Rt) -> Raised {
 }
 
 fn next_raw(rt: &mut Rt, source: Value) -> PyResult<Value> {
+    // Unlike `container::next`, retain a raised StopIteration and its arguments.
+    if let Some(result) = container::next_builtin(rt, source) {
+        return result?.ok_or_else(|| stop(rt));
+    }
     let method = rt
         .type_of(source)
         .slot(Slot::Next)
@@ -169,30 +174,6 @@ fn as_list(value: Value) -> Gc<list::List> {
 
 fn as_tuple(value: Value) -> Gc<Tuple> {
     Gc::downcast(value).expect("iterator's private tuple")
-}
-
-fn with_values<R>(
-    rt: &mut Rt,
-    count: usize,
-    body: impl FnOnce(&mut Rt, &mut [Value]) -> PyResult<R>,
-) -> PyResult<R> {
-    let mut local = [Value::NONE; 8];
-    let mut heap = Vec::new();
-    let values = if count <= local.len() {
-        &mut local[..count]
-    } else {
-        heap.try_reserve_exact(count)
-            .map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-        heap.resize(count, Value::NONE);
-        &mut heap[..]
-    };
-    let mut roots = RootRange::new(values.as_ptr(), values.len());
-    // SAFETY: fixed-size storage and the root record live through unlink, including errors.
-    unsafe { rt.th.link_roots(&raw mut roots) };
-    let result = body(rt, values);
-    // SAFETY: this record was linked above and has not moved.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
-    result
 }
 
 macro_rules! iterator_methods {

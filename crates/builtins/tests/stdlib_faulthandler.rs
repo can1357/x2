@@ -16,14 +16,15 @@ type Init = fn(&mut VmThread) -> objects::PyResult<abi::Value>;
 
 const NATIVE: &[(&str, Init)] = &[("faulthandler", builtins::stdlib::faulthandler::init)];
 
-fn interpreter() -> Box<VmThread> {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install_with_options(&mut vm, &builtins::InstallOptions::default())
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+fn interpreter() -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install_with_options(vm, &builtins::InstallOptions::default())
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     for (name, init) in NATIVE {
-        vm::import::register_native(&mut vm, name, *init);
+        vm::import::register_native(vm, name, *init);
     }
-    vm
+    interp
 }
 
 /// Runs `source` as `__main__`, compiled with `filename`; `stress` collects at every
@@ -178,8 +179,51 @@ finally:
     sys.stderr = saved
 "#;
 
+/// The registering thread can retire; a later signal walks the receiving and parked threads.
+const WORKER_DUMP: &str = r"
+import faulthandler, signal, threading
+from tempfile import TemporaryFile
+
+ready = threading.Event()
+done = threading.Event()
+
+def parked():
+    ready.set()
+    done.wait()
+
+def receive():
+    signal.pthread_kill(threading.get_ident(), signal.SIGUSR1)
+
+with TemporaryFile() as output:
+    def register():
+        faulthandler.register(signal.SIGUSR1, file=output, all_threads=True)
+
+    registrar = threading.Thread(target=register)
+    registrar.start()
+    registrar.join()
+    waiter = threading.Thread(target=parked)
+    waiter.start()
+    try:
+        assert ready.wait(5)
+        receiver = threading.Thread(target=receive)
+        receiver.start()
+        receiver.join()
+    finally:
+        done.set()
+        waiter.join()
+        faulthandler.unregister(signal.SIGUSR1)
+
+    output.seek(0)
+    dumped = output.read()
+    assert b' in receive\n' in dumped, dumped
+    assert b' in parked\n' in dumped, dumped
+    assert b' in register\n' not in dumped, dumped
+";
+
 #[test]
 fn dumps_signals_watchdog_and_errors_match_cpython() {
-    let mut vm = interpreter();
-    run(&mut vm, PROGRAM, "/faulthandler-tests.py", gc::Stress::Off);
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
+    run(vm, PROGRAM, "/faulthandler-tests.py", gc::Stress::Off);
+    run(vm, WORKER_DUMP, "/faulthandler-threads.py", gc::Stress::Off);
 }

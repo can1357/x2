@@ -21,17 +21,18 @@ fn execute(source: &str) {
 
 fn execute_configured(source: &str, config: vm::VmConfig) {
     let _process = PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut vm = support::start(config);
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm::import::register_native(&mut vm, "_socket", builtins::stdlib::socket::init);
-    vm::import::register_native(&mut vm, "select", builtins::stdlib::select::init);
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    vm::import::register_native(vm, "_socket", builtins::stdlib::socket::init);
+    vm::import::register_native(vm, "select", builtins::stdlib::select::init);
     let key = intern::intern_static(&mut vm.rt, "exec").expect("exec name");
     let builtins = Gc::<dict::Dict>::exact(vm.builtins()).expect("builtins namespace");
     let exec = dict::getitem(&mut vm.rt, builtins, key).expect("exec builtin");
     let source = string::from_str(&mut vm.rt, source).expect("Python source");
     let namespace = dict::new(&mut vm.rt).expect("globals");
     call::call(&mut vm.rt, exec, &[source, namespace], Value::NONE)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
 }
 
 #[test]

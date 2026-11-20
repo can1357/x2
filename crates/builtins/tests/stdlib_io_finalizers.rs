@@ -30,13 +30,14 @@ impl Drop for Directory {
     }
 }
 
-fn interpreter() -> Box<VmThread> {
+fn interpreter() -> Box<vm::Interpreter> {
     let mut config = support::config(vm::Driver::Match, false, false);
     config.gc_verify = true;
     config.gc_stress = false;
-    let mut vm = support::start(config);
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str, directory: &Directory) {
@@ -62,9 +63,10 @@ fn run(vm: &mut VmThread, source: &str, directory: &Directory) {
 #[test]
 fn resource_finalizers_warn_flush_close_and_ignore_detached_streams() {
     let directory = Directory::new();
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _io
 import gc
@@ -386,9 +388,10 @@ fn shutdown_resource_warning_filters_and_no_frame_attribution() {
             path.to_str().expect("UTF-8 path")
         );
         std::fs::write(&script, source).expect("shutdown script");
-        let mut vm = interpreter();
+        let mut interp = interpreter();
+        let vm = interp.main_context_mut();
         assert_eq!(
-            program::run_file(&mut vm, script.to_str().expect("UTF-8 script")),
+            program::run_file(vm, script.to_str().expect("UTF-8 script")),
             0
         );
         let name = intern::intern_static(&mut vm.rt, "__main__").expect("main key");
@@ -435,9 +438,10 @@ fn shutdown_finalizer_can_print_before_the_last_stream_flush() {
         late_input.to_str().expect("UTF-8 late stdin path"),
     );
     std::fs::write(&script, source).expect("shutdown script");
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     assert_eq!(
-        program::run_file(&mut vm, script.to_str().expect("UTF-8 script path")),
+        program::run_file(vm, script.to_str().expect("UTF-8 script path")),
         0
     );
     assert_eq!(std::fs::read(output).expect("shutdown output"), b"body\n");

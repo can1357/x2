@@ -51,14 +51,10 @@ static PARTIAL: StateKey = StateKey::new("_pickle.partial");
 /// `HIGHEST_PROTOCOL` and `DEFAULT_PROTOCOL`.
 const HIGHEST_PROTOCOL: i64 = 5;
 
-pub(super) const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: builtins native functions run on their enclosing VmThread runtime.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 /// A module-state value captured at module creation.
 pub(super) fn state(rt: &mut Rt, key: &'static StateKey) -> Value {
-    vm(rt).state(key)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.state(key)
 }
 
 /// The dict held by a state key (`copyreg`/`_compat_pickle` tables, checked exact).
@@ -67,7 +63,10 @@ pub(super) fn state_dict(rt: &mut Rt, key: &'static StateKey) -> Gc<dict::Dict> 
 }
 
 pub(super) fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
-    vm(rt).registered_type(key).expect("_pickle initialized")
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(key)
+        .expect("_pickle initialized")
 }
 
 /// Raises an instance of `class` built from `message`.
@@ -378,9 +377,7 @@ unsafe fn pickle_buffer_export(
     unsafe { (procs.get)(rt, view, flags) }
 }
 
-static PICKLE_BUFFER_PROCS: buffer::BufferProcs = buffer::BufferProcs {
-    get: pickle_buffer_export,
-};
+static PICKLE_BUFFER_PROCS: buffer::BufferProcs = buffer::BufferProcs::new(pickle_buffer_export);
 
 static PICKLE_BUFFER_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(pickle_buffer_new)),

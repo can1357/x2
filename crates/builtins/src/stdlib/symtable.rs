@@ -378,7 +378,7 @@ fn symtable(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
         frontend::lex::SourceKind::Bytes
     };
     let text = vm::source::decode(vm, &raw, &filename, kind)?;
-    let digits = vm.rt.int_max_str_digits;
+    let digits = vm.rt.shared().int_max_str_digits;
     let (parsed, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
         frontend::with_int_max_str_digits(digits, || {
             frontend::parse::parse_with_warnings(&text, mode)

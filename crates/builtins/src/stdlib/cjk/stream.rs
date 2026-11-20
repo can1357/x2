@@ -34,7 +34,7 @@ fn new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Valu
     set(rt, value, 0, field(rt, codec, 0));
     let errors = policy(rt, &args, 1)?;
     set(rt, value, 1, errors);
-    set(rt, value, 2, rt.consts.empty_bytes);
+    set(rt, value, 2, rt.shared().consts.empty_bytes);
     let state = initial_state(rt, id(rt, value), direction)?;
     set(rt, value, 3, state);
     set(rt, value, 4, args[0]);
@@ -62,7 +62,7 @@ fn size_argument(rt: &mut Rt, args: &[Value]) -> PyResult<isize> {
 fn read_method(rt: &mut Rt, value: Value, args: &[Value], method: &'static str) -> PyResult<Value> {
     let mut size = size_argument(rt, args)?;
     if size == 0 {
-        return Ok(rt.consts.empty_str);
+        return Ok(rt.shared().consts.empty_str);
     }
     let stream = field(rt, value, 4);
     let function = attr(rt, stream, method)?;
@@ -133,7 +133,7 @@ fn reset_writer(rt: &mut Rt, value: Value) -> PyResult<Value> {
     if bytes::len(field(rt, value, 2)).expect("pending") == 0 {
         return Ok(Value::NONE);
     }
-    let empty = rt.consts.empty_str;
+    let empty = rt.shared().consts.empty_str;
     let result = state::incencode(rt, value, &[empty, Value::TRUE])?;
     if bytes::len(result).expect("encoder bytes") != 0 {
         let stream = field(rt, value, 4);

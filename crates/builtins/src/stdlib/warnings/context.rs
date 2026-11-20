@@ -159,7 +159,7 @@ pub(super) fn warn_python(rt: &mut Rt, _: Value, args: &[Value], names: Value) -
         ssize(rt, stacklevel)?
     };
     let prefixes = if prefixes == Value::MISSING {
-        rt.consts.empty_tuple
+        rt.shared().consts.empty_tuple
     } else {
         if Gc::<Tuple>::downcast(prefixes).is_none() {
             return Err(rt.raise(

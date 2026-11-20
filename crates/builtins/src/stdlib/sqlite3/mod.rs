@@ -140,16 +140,12 @@ impl DbError {
     }
 }
 
-/// The `VmThread` around a native function's runtime.
-pub(super) const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: native functions and SQLite callbacks run on the runtime embedded in a
-    // `VmThread`.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 /// A registered `_sqlite3` type.
 pub(super) fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
-    vm(rt).registered_type(key).expect("_sqlite3 initialized")
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(key)
+        .expect("_sqlite3 initialized")
 }
 
 /// A DB-API exception class.
@@ -176,7 +172,8 @@ pub(super) fn name(rt: &mut Rt, text: &'static str) -> PyResult<Value> {
 
 /// Module state `key`.
 fn state(rt: &mut Rt, key: &'static StateKey) -> Value {
-    vm(rt).state(key)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.state(key)
 }
 
 /// The write barrier for a new edge out of the native object `owner`.
@@ -308,11 +305,14 @@ pub(super) fn format_from_cause(rt: &mut Rt, error: DbError, message: &'static s
     let _ = rt.raise_value(exception);
 }
 
+/// The live block, release token and suspended native floor of a SQLite call.
+type SqlitePark = (*mut VmThread, Detached, usize);
+
 thread_local! {
     /// The GIL the innermost [`with_rt`] on this thread released for its SQLite call, with
     /// the native floor of its parked range; a callback takes it back ([`callback_rt`]) and
     /// releases it again when it returns.
-    static RELEASED: Cell<Option<(Detached, usize)>> = const { Cell::new(None) };
+    static RELEASED: Cell<Option<SqlitePark>> = const { Cell::new(None) };
 }
 
 /// Runs `body`, a SQLite call that may block or call back into Python, with the GIL released
@@ -320,19 +320,20 @@ thread_local! {
 /// take the GIL back through [`callback_rt`]. `body` touches only SQLite handles and
 /// Rust-owned buffers, never a `Value` (rule R1 of `docs/design/threads.md`); for the caller
 /// the call may run any Python and collect, as the callbacks always could.
+#[inline(never)]
 pub(super) fn with_rt<R>(rt: &mut Rt, body: impl FnOnce() -> R) -> R {
     super::ctypes::with_current(rt, |raw| {
         let floor = NativeFloor::capture();
         let address = floor.address().addr();
         // SAFETY: `with_current` lends back the runtime it was given; only its address is
         // used, nothing else uses the runtime until this closure returns.
-        let thread: *mut VmThread = vm(unsafe { &mut *raw });
+        let thread: *mut VmThread = unsafe { VmThread::from_rt(&mut *raw) };
         // SAFETY: this thread runs `thread` and holds its GIL; `floor` stays in this frame,
         // suspended, until the attach below; nothing here touches the interpreter meanwhile.
         let detached = unsafe { VmThread::detach(thread, address) };
-        let outer = RELEASED.replace(Some((detached, address)));
+        let outer = RELEASED.replace(Some((thread, detached, address)));
         let result = body();
-        let (detached, _) = RELEASED
+        let (thread, detached, _) = RELEASED
             .replace(outer)
             .expect("callbacks hand the released GIL back");
         // SAFETY: released above on this thread, for the same interpreter.
@@ -344,17 +345,15 @@ pub(super) fn with_rt<R>(rt: &mut Rt, body: impl FnOnce() -> R) -> R {
 
 /// The GIL a SQLite callback took back from the released call below it, with that call's
 /// native floor; dropping it releases the GIL again, after which only SQLite runs.
-pub(super) struct CallbackGil(Option<usize>);
+pub(super) struct CallbackGil(Option<(*mut VmThread, usize)>);
 
 impl Drop for CallbackGil {
     fn drop(&mut self) {
-        if let Some(address) = self.0 {
-            // SAFETY: the callback's runtime, published by the suspended `with_rt` below.
-            let thread: *mut VmThread = vm(unsafe { super::ctypes::current_rt() });
+        if let Some((thread, address)) = self.0 {
             // SAFETY: this thread holds the GIL `callback_rt` took back; the floor belongs to
-            // the `with_rt` frame, still suspended below us.
+            // the `with_rt` frame, still suspended below us. The callback's borrow has ended.
             let detached = unsafe { VmThread::detach(thread, address) };
-            RELEASED.set(Some((detached, address)));
+            RELEASED.set(Some((thread, detached, address)));
         }
     }
 }
@@ -366,15 +365,16 @@ impl Drop for CallbackGil {
 /// Called from a callback of a SQLite call made through [`with_rt`] (or one made holding the
 /// GIL); the reference does not outlive the guard.
 pub(super) unsafe fn callback_rt<'a>() -> (CallbackGil, &'a mut Rt) {
-    // SAFETY: the call that published the runtime is suspended below us (forwarded caller
-    // contract); the runtime is used only once the GIL is held.
-    let rt = unsafe { super::ctypes::current_rt() };
-    let Some((detached, address)) = RELEASED.take() else {
-        return (CallbackGil(None), rt);
+    let gil = if let Some((thread, detached, address)) = RELEASED.take() {
+        // SAFETY: `with_rt` published the raw context with its token; the block is still
+        // registered. Do not borrow the runtime until this GIL has been reacquired.
+        unsafe { VmThread::attach(thread, detached) };
+        CallbackGil(Some((thread, address)))
+    } else {
+        CallbackGil(None)
     };
-    // SAFETY: `with_rt` released this GIL on this thread for this interpreter.
-    unsafe { VmThread::attach(vm(rt), detached) };
-    (CallbackGil(Some(address)), rt)
+    // SAFETY: this callback now holds the GIL; the original runtime borrow is suspended.
+    (gil, unsafe { super::ctypes::current_rt() })
 }
 
 /// Creates a native type of `_sqlite3`.
@@ -532,7 +532,8 @@ fn register_adapter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     .into_iter()
     .any(|builtin| rt.ty(builtin).value(rt) == ty);
     if adapted {
-        vm(rt).set_state(&BASE_TYPE_ADAPTED, Value::TRUE);
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        unsafe { VmThread::from_rt(rt) }.set_state(&BASE_TYPE_ADAPTED, Value::TRUE);
     }
     let protocol = registered(rt, &PREPARE_PROTOCOL_TYPE).value(rt);
     microprotocols::add(rt, ty, protocol, caster)?;
@@ -562,7 +563,8 @@ fn register_converter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 /// `enable_callback_tracebacks(enable, /)`.
 fn enable_callback_tracebacks(rt: &mut Rt, _: Value, enable: Value) -> PyResult<Value> {
     let enable = clinic::c_int(rt, enable, 0)?;
-    vm(rt).set_state(&CALLBACK_TRACEBACKS, Value::from_bool(enable != 0));
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(&CALLBACK_TRACEBACKS, Value::from_bool(enable != 0));
     Ok(Value::NONE)
 }
 
@@ -658,6 +660,8 @@ fn add_int(vm: &mut VmThread, module: Value, name: &'static str, value: i64) -> 
 
 /// Creates `_sqlite3` (`module_exec`).
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
+    #[cfg(x2_dlopen_sqlite3)]
+    ffi::load_system_library().map_err(|message| vm.rt.raise(Exc::ImportError, message))?;
     // SAFETY: no preconditions.
     if unsafe { ffi::sqlite3_libversion_number() } < 3_015_002 {
         return Err(vm.rt.raise(

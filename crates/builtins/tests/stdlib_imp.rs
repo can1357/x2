@@ -7,10 +7,11 @@ use objects::dict::{self, Dict};
 use objects::{Gc, intern};
 use vm::{VmThread, call, function};
 
-fn interpreter() -> Box<VmThread> {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, true));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+fn interpreter() -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(vm::Driver::Match, false, true));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) -> Value {
@@ -29,9 +30,10 @@ fn run(vm: &mut VmThread, source: &str) -> Value {
 
 #[test]
 fn recursive_import_lock_and_native_table_are_interpreter_local() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _imp
 import sys
@@ -62,19 +64,42 @@ assert _imp.exec_builtin(42) == 0
 assert _imp.exec_builtin(sys) == 0
 ",
     );
-    let mut other = interpreter();
-    run(
-        &mut other,
-        "import _imp\nassert not _imp.lock_held()\n_imp.acquire_lock()\n",
-    );
-    run(&mut vm, "import _imp\nassert not _imp.lock_held()\n");
+    let ready = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+    let finished = std::sync::Mutex::new(());
+    std::thread::scope(|scope| {
+        // Keep the other interpreter alive until the assertion, even if this thread panics.
+        let finish = finished.lock().expect("finish lock");
+        scope.spawn(|| {
+            let mut other = interpreter();
+            run(
+                other.main_context_mut(),
+                "import _imp\nassert not _imp.lock_held()\n_imp.acquire_lock()\n",
+            );
+            *ready.0.lock().expect("ready lock") = true;
+            ready.1.notify_one();
+            drop(finished.lock());
+        });
+        let (is_ready, _) = ready
+            .1
+            .wait_timeout_while(
+                ready.0.lock().expect("ready lock"),
+                std::time::Duration::from_secs(30),
+                |ready| !*ready,
+            )
+            .expect("wait for other interpreter");
+        assert!(*is_ready, "other interpreter did not acquire its lock");
+        drop(is_ready);
+        run(vm, "import _imp\nassert not _imp.lock_held()\n");
+        drop(finish);
+    });
 }
 
 #[test]
 fn source_hash_is_byte_compatible_and_accepts_keyword_and_index_arguments() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import _imp
 assert _imp.source_hash(0, b'') == bytes.fromhex('2c530c1562a7fbd1')
@@ -114,11 +139,12 @@ else:
 
 #[test]
 fn absent_frozen_table_preserves_cpython_missing_object_and_data_errors() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     // Frozen/source packaging is intentionally build-dependent, as in CPython.
     // Supplied-data tests also require the native marshal module.
     run(
-        &mut vm,
+        vm,
         r#"
 import _imp
 assert _imp._frozen_module_names() == []
@@ -181,9 +207,10 @@ for value in [-5, -1, 0, 1, 5]:
 
 #[test]
 fn filename_fixup_changes_only_nested_code_with_the_original_filename() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _imp
 code = compile('def f():\n def g():return 1\n return g\n', 'old.py', 'exec')
@@ -214,10 +241,11 @@ for args, message in [
 
 #[test]
 fn importlib_source_bootstrap_uses_native_initializers() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     // Requires the assigned _thread, _weakref, _warnings, marshal, _io and posix modules.
     run(
-        &mut vm,
+        vm,
         r"
 import importlib
 import importlib.machinery

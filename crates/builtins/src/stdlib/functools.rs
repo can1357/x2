@@ -4,7 +4,7 @@
 //! partials, descriptor binding, cache wrappers and Placeholder are backed here.
 //! Mutable Python state belongs to traced instances or the interpreter registry.
 
-use abi::{RootRange, Value};
+use abi::{Value, rooted};
 use objects::{
     BuiltinType, Exc, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, RichOp, Rt, Slot, Type,
     TypeFlags, attribute, attrs, compare, descr, dict, hashing, instance, int, intern, mro, number,
@@ -166,27 +166,6 @@ fn text(value: Value) -> String {
     Gc::<string::Str>::downcast(value)
         .expect("Python string")
         .to_string()
-}
-fn with_values<T>(
-    rt: &mut Rt,
-    count: usize,
-    body: impl FnOnce(&mut Rt, &mut [Value]) -> PyResult<T>,
-) -> PyResult<T> {
-    let mut local = [Value::NONE; 16];
-    let mut heap;
-    let values = if count <= local.len() {
-        &mut local[..count]
-    } else {
-        heap = vec![Value::NONE; count];
-        &mut heap[..]
-    };
-    let mut roots = RootRange::new(values.as_ptr(), values.len());
-    // SAFETY: fixed-length storage and the root record live until unlinked below.
-    unsafe { rt.th.link_roots(&raw mut roots) };
-    let result = body(rt, values);
-    // SAFETY: linked above, with every fallible path returning through here.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
-    result
 }
 fn parse<const N: usize>(
     rt: &mut Rt,

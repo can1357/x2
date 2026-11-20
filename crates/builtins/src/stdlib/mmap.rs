@@ -1078,7 +1078,7 @@ unsafe fn export(rt: &mut Rt, this: Value, _flags: BufferFlags) -> PyResult<Buff
     Ok(unsafe { BufferExport::bytes(data, size, access, Some(lease)) })
 }
 
-static BUFFER_PROCS: BufferProcs = BufferProcs { get: export };
+static BUFFER_PROCS: BufferProcs = BufferProcs::new(export);
 
 static METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(mmap_new)),

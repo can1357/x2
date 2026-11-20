@@ -10,8 +10,9 @@ use vm::{Driver, call, function};
 
 #[test]
 fn x2_module_disassembles_and_reports_code_tables_live_sets_and_counters() {
-    let mut vm = support::start(support::config(Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    let mut interp = support::start(support::config(Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     let source = r#"import _x2
 def f(n):
     t = 0
@@ -135,17 +136,17 @@ assert stats['minor'] >= 0 and stats['bytes_allocated'] > 0
 assert isinstance(stats['pause_histogram'], list) and stats['pause_histogram']
 assert _x2.cache_stats() == {'enabled': False}
 "#;
-    let unit = support::compile(&mut vm, source, "<x2 test>");
+    let unit = support::compile(vm, source, "<x2 test>");
     let code = vm
         .load_code(&unit)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     let globals = dict::new(&mut vm.rt).expect("globals");
     let namespace = Gc::<dict::Dict>::exact(globals).expect("dict");
     let key = intern::intern_static(&mut vm.rt, "__name__").expect("key");
     let name = intern::intern_static(&mut vm.rt, "__main__").expect("name");
     dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
     let builtins = vm.builtins();
-    let function = function::new(&mut vm, code, globals, builtins).expect("function");
-    call::run_with_locals(&mut vm, function, globals)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    let function = function::new(vm, code, globals, builtins).expect("function");
+    call::run_with_locals(vm, function, globals)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
 }

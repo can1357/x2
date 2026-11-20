@@ -15,16 +15,17 @@ mod support;
 
 use objects::dict::{self, Dict};
 use objects::{Gc, intern};
-use vm::{VmThread, call, function};
+use vm::{call, function};
 
-fn interpreter(config: vm::VmConfig, stress: bool) -> Box<VmThread> {
-    let mut vm = support::start(config);
+fn interpreter(config: vm::VmConfig, stress: bool) -> Box<vm::Interpreter> {
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
     vm.rt.heap_mut().set_stress(gc::Stress::Off);
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     if stress {
         vm.rt.heap_mut().set_stress(gc::Stress::On);
     }
-    vm
+    interp
 }
 
 fn run(driver: vm::Driver, stress: bool, source: &str) {
@@ -53,8 +54,8 @@ fn run_deep(source: &'static str) {
 }
 
 fn run_configured(config: vm::VmConfig, stress: bool, source: &str) {
-    let mut vm = interpreter(config, stress);
-    let vm = &mut *vm;
+    let mut interp = interpreter(config, stress);
+    let vm = interp.main_context_mut();
     let unit = vm::source::compile(
         vm,
         source.as_bytes(),

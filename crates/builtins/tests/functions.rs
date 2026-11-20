@@ -20,10 +20,11 @@ fn invoke(
         .expect("builtin");
     call::call(&mut vm.rt, function, args, names).map_err(|_| support::describe_pending(vm))
 }
-fn start() -> Box<VmThread> {
-    let mut vm = support::start(support::config(Driver::Match, false, true));
-    builtins::install(&mut vm).expect("install");
-    vm
+fn start() -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(Driver::Match, false, true));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).expect("install");
+    interp
 }
 fn audit_program(vm: &mut VmThread, source: &str) {
     let unit = support::compile(vm, source, "<builtin audit test>");
@@ -38,10 +39,11 @@ fn audit_program(vm: &mut VmThread, source: &str) {
 
 #[test]
 fn id_and_breakpoint_audit_payloads_and_error_order() {
-    let mut vm = support::start(support::config(Driver::Match, false, false));
-    builtins::install(&mut vm).expect("install");
+    let mut interp = support::start(support::config(Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).expect("install");
     audit_program(
-        &mut vm,
+        vm,
         r#"
 import sys
 events = []
@@ -105,7 +107,8 @@ assert events == []
 }
 #[test]
 fn compensated_sum_and_integer_overflow() {
-    let mut vm = start();
+    let mut interp = start();
+    let vm = interp.main_context_mut();
     let values = list::from_slice(
         &mut vm.rt,
         &[
@@ -115,15 +118,12 @@ fn compensated_sum_and_integer_overflow() {
         ],
     )
     .expect("list");
-    assert_eq!(
-        invoke(&mut vm, "sum", &[values], &[]).unwrap().as_f64(),
-        1.0
-    );
+    assert_eq!(invoke(vm, "sum", &[values], &[]).unwrap().as_f64(), 1.0);
     let a = objects::complex::new(&mut vm.rt, 1e16, 1e16).expect("complex");
     let b = objects::complex::new(&mut vm.rt, 1.0, 1.0).expect("complex");
     let c = objects::complex::new(&mut vm.rt, -1e16, -1e16).expect("complex");
     let values = list::from_slice(&mut vm.rt, &[a, b, c]).expect("list");
-    let result = invoke(&mut vm, "sum", &[values], &[]).unwrap();
+    let result = invoke(vm, "sum", &[values], &[]).unwrap();
     assert_eq!(objects::complex::parts(&vm.rt, result), Some((1.0, 1.0)));
     let values = list::from_slice(
         &mut vm.rt,
@@ -135,45 +135,47 @@ fn compensated_sum_and_integer_overflow() {
     )
     .expect("list");
     assert_eq!(
-        invoke(&mut vm, "sum", &[values], &[]).unwrap(),
+        invoke(vm, "sum", &[values], &[]).unwrap(),
         support::int((1 << 46) - 1)
     );
 }
 #[test]
 fn signatures_and_protocol_errors() {
-    let mut vm = start();
+    let mut interp = start();
+    let vm = interp.main_context_mut();
     assert_eq!(
-        invoke(&mut vm, "len", &[support::int(3)], &[]).unwrap_err(),
+        invoke(vm, "len", &[support::int(3)], &[]).unwrap_err(),
         "TypeError: object of type 'int' has no len()"
     );
     assert_eq!(
-        invoke(&mut vm, "round", &[], &[]).unwrap_err(),
+        invoke(vm, "round", &[], &[]).unwrap_err(),
         "TypeError: round() missing required argument 'number' (pos 1)"
     );
     assert_eq!(
-        invoke(&mut vm, "pow", &[support::int(2)], &[]).unwrap_err(),
+        invoke(vm, "pow", &[support::int(2)], &[]).unwrap_err(),
         "TypeError: pow() missing required argument 'exp' (pos 2)"
     );
     let empty = list::from_slice(&mut vm.rt, &[]).expect("list");
     assert_eq!(
-        invoke(&mut vm, "max", &[empty], &[]).unwrap_err(),
+        invoke(vm, "max", &[empty], &[]).unwrap_err(),
         "ValueError: max() iterable argument is empty"
     );
     assert_eq!(
-        invoke(&mut vm, "min", &[empty, Value::NONE], &["default"]).unwrap(),
+        invoke(vm, "min", &[empty, Value::NONE], &["default"]).unwrap(),
         Value::NONE
     );
     assert_eq!(
-        invoke(&mut vm, "iter", &[support::int(1), Value::NONE], &[]).unwrap_err(),
+        invoke(vm, "iter", &[support::int(1), Value::NONE], &[]).unwrap_err(),
         "TypeError: iter(v, w): v must be callable"
     );
 }
 #[test]
 fn keywords_next_default_and_unicode() {
-    let mut vm = start();
+    let mut interp = start();
+    let vm = interp.main_context_mut();
     assert_eq!(
         invoke(
-            &mut vm,
+            vm,
             "pow",
             &[support::int(3), support::int(-1), support::int(11)],
             &["base", "exp", "mod"]
@@ -182,34 +184,32 @@ fn keywords_next_default_and_unicode() {
         support::int(4)
     );
     let empty = tuple::from_slice(&mut vm.rt, &[]).expect("tuple");
-    let iterator = invoke(&mut vm, "iter", &[empty], &[]).unwrap();
+    let iterator = invoke(vm, "iter", &[empty], &[]).unwrap();
     assert_eq!(
-        invoke(&mut vm, "next", &[iterator, support::int(9)], &[]).unwrap(),
+        invoke(vm, "next", &[iterator, support::int(9)], &[]).unwrap(),
         support::int(9)
     );
-    let character = invoke(&mut vm, "chr", &[support::int(0xd800)], &[]).unwrap();
+    let character = invoke(vm, "chr", &[support::int(0xd800)], &[]).unwrap();
     assert_eq!(
-        invoke(&mut vm, "ord", &[character], &[]).unwrap(),
+        invoke(vm, "ord", &[character], &[]).unwrap(),
         support::int(0xd800)
     );
     let text = string::from_str(&mut vm.rt, "é😀").expect("string");
-    assert_eq!(
-        invoke(&mut vm, "len", &[text], &[]).unwrap(),
-        support::int(2)
-    );
+    assert_eq!(invoke(vm, "len", &[text], &[]).unwrap(), support::int(2));
 }
 #[test]
 fn isinstance_tuple_short_circuits_and_sorted_copies() {
-    let mut vm = start();
+    let mut interp = start();
+    let vm = interp.main_context_mut();
     let int_type = vm.rt.ty(objects::BuiltinType::Int).value(&vm.rt);
     let classes = tuple::from_slice(&mut vm.rt, &[int_type, support::int(42)]).expect("tuple");
     assert_eq!(
-        invoke(&mut vm, "isinstance", &[support::int(1), classes], &[]).unwrap(),
+        invoke(vm, "isinstance", &[support::int(1), classes], &[]).unwrap(),
         Value::TRUE
     );
     let values = list::from_slice(&mut vm.rt, &[support::int(2), support::int(1)]).expect("list");
-    let result = invoke(&mut vm, "sorted", &[values, Value::TRUE], &["reverse"]).unwrap();
-    assert_eq!(support::repr_of(&mut vm, result), "[2, 1]");
+    let result = invoke(vm, "sorted", &[values, Value::TRUE], &["reverse"]).unwrap();
+    assert_eq!(support::repr_of(vm, result), "[2, 1]");
     assert_ne!(result, values);
 }
 
@@ -218,10 +218,11 @@ fn isinstance_tuple_short_circuits_and_sorted_copies() {
 /// in CPython's order, including items a generator sink declines.
 #[test]
 fn generator_consumers_match_per_item_iteration() {
-    let mut vm = support::start(support::config(Driver::Match, false, false));
-    builtins::install(&mut vm).expect("install");
+    let mut interp = support::start(support::config(Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).expect("install");
     audit_program(
-        &mut vm,
+        vm,
         r#"
 log = []
 def gen(items):

@@ -67,13 +67,9 @@ fn errno() -> c_int {
     unsafe { *errno_location() }
 }
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: builtins native functions run on their enclosing VmThread runtime.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn locale_error(rt: &mut Rt, message: &str) -> Raised {
-    let class = vm(rt).state(&ERROR);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let class = unsafe { VmThread::from_rt(rt) }.state(&ERROR);
     match string::from_str(rt, message).and_then(|text| rt.call(class, &[text])) {
         Ok(instance) => rt.raise_value(instance),
         Err(raised) => raised,

@@ -122,21 +122,21 @@ fn make_key(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<
         + if keywords == 0 { 0 } else { keywords * 2 + 1 }
         + if typed { args.len() } else { 0 };
     let marker = state(rt, &KEYWORD_MARK);
-    with_values(rt, length, |rt, values| {
-        values[..positional].copy_from_slice(&args[..positional]);
+    rooted(rt, length, |rt, values| {
+        values.copy_from_slice(0, &args[..positional]);
         let mut cursor = positional;
         if keywords != 0 {
-            values[cursor] = marker;
+            values.set(cursor, marker);
             cursor += 1;
             for index in 0..keywords {
-                values[cursor] = keyword(names, index);
-                values[cursor + 1] = args[positional + index];
+                values.set(cursor, keyword(names, index));
+                values.set(cursor + 1, args[positional + index]);
                 cursor += 2;
             }
         }
         if typed {
             for &value in args {
-                values[cursor] = rt.type_of(value).value(rt);
+                values.set(cursor, rt.type_of(value).value(rt));
                 cursor += 1;
             }
         }
@@ -254,9 +254,9 @@ fn invoke(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Va
     // Keep evicted objects rooted until every link and dictionary invariant has
     // been restored. Finalizers must never observe a half-reused cache link.
     let oldresult = field(rt, link, RESULT);
-    with_values(rt, 2, |rt, roots| {
-        roots[0] = oldkey;
-        roots[1] = oldresult;
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, oldkey);
+        roots.set(1, oldresult);
         set(rt, link, KEY, key);
         set(rt, link, RESULT, result);
         set_hash(rt, link, hash);

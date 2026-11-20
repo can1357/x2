@@ -7,10 +7,11 @@ use objects::dict::{self, Dict};
 use objects::{Gc, intern};
 use vm::{VmThread, call, function};
 
-fn interpreter() -> Box<VmThread> {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, true));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+fn interpreter() -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(vm::Driver::Match, false, true));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) -> Value {
@@ -39,9 +40,10 @@ fn value(vm: &mut VmThread, namespace: Value, name: &'static str) -> Value {
 
 #[test]
 fn registration_returns_the_callable_and_callbacks_run_lifo_with_keywords() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import atexit
 atexit._clear()
@@ -63,9 +65,10 @@ assert sorted(vars(atexit)) == ['__doc__', '__loader__', '__name__', '__package_
 
 #[test]
 fn execution_uses_a_snapshot_and_clears_new_registrations() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import atexit
 atexit._clear()
@@ -88,9 +91,10 @@ assert atexit._ncallbacks() == 0
 
 #[test]
 fn unregister_compares_the_requested_object_on_the_left_oldest_first() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import atexit
 atexit._clear()
@@ -119,9 +123,10 @@ assert events[-1] == ('call', 2)
 
 #[test]
 fn recursive_unregister_and_clear_during_equality_keep_the_live_indices_valid() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import atexit
 atexit._clear()
@@ -158,10 +163,11 @@ atexit._clear()
 
 #[test]
 fn callback_failures_go_to_unraisablehook_and_do_not_stop_remaining_callbacks() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     // Requires the foundation's sys.unraisablehook-aware traceback helper.
     run(
-        &mut vm,
+        vm,
         r"
 import atexit
 import sys
@@ -200,9 +206,10 @@ assert records == [(ValueError, 'call', None, None)]
 
 #[test]
 fn callable_validation_and_argument_errors_match_the_oracle() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import atexit
 atexit._clear()
@@ -224,20 +231,24 @@ for args, keywords, message in [
 #[test]
 fn exit_entry_is_safe_before_import_and_does_not_share_state_between_interpreters() {
     let mut unused = support::start(support::config(vm::Driver::Match, false, true));
-    builtins::stdlib::atexit::run_exitfuncs(&mut unused);
-    let mut first = interpreter();
+    builtins::stdlib::atexit::run_exitfuncs(unused.main_context_mut());
+    drop(unused);
+    let mut interp = interpreter();
+    let first = interp.main_context_mut();
     let globals = run(
-        &mut first,
+        first,
         "import atexit\nevents = []\natexit.register(events.append, 'exit')\n",
     );
-    let mut second = interpreter();
-    run(
-        &mut second,
-        "import atexit\nassert atexit._ncallbacks() == 0\n",
-    );
+    support::deep(|| {
+        let mut interp = interpreter();
+        run(
+            interp.main_context_mut(),
+            "import atexit\nassert atexit._ncallbacks() == 0\n",
+        );
+    });
     first.run_exit_hooks();
-    let events = value(&mut first, globals, "events");
-    assert_eq!(support::repr_of(&mut first, events), "['exit']");
+    let events = value(first, globals, "events");
+    assert_eq!(support::repr_of(first, events), "['exit']");
     first.run_exit_hooks();
-    assert_eq!(support::repr_of(&mut first, events), "['exit']");
+    assert_eq!(support::repr_of(first, events), "['exit']");
 }

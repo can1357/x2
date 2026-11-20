@@ -13,12 +13,13 @@ use vm::{Driver, VmThread, call, function};
 /// Serialises this target's interpreters: they iterate the process-wide password and group databases.
 static PROCESS: Mutex<()> = Mutex::new(());
 
-fn interpreter(stress: bool) -> Box<VmThread> {
-    let mut vm = support::start(support::config(Driver::Match, false, stress));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm::import::register_native(&mut vm, "pwd", builtins::stdlib::pwd::init);
-    vm::import::register_native(&mut vm, "grp", builtins::stdlib::grp::init);
-    vm
+fn interpreter(stress: bool) -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(Driver::Match, false, stress));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    vm::import::register_native(vm, "pwd", builtins::stdlib::pwd::init);
+    vm::import::register_native(vm, "grp", builtins::stdlib::grp::init);
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) {
@@ -43,9 +44,10 @@ fn password_and_group_databases_match_cpython() {
     let _guard = PROCESS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import grp
 import os
@@ -110,9 +112,10 @@ fn native_lookups_keep_entries_rooted_under_gc_stress() {
     let _guard = PROCESS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter(true);
+    let mut interp = interpreter(true);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import grp
 import os

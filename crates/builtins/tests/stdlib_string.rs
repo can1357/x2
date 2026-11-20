@@ -116,9 +116,10 @@ assert string.Template('$missing ${who}').safe_substitute(who='Ada') == '$missin
 // consumes five parser tuples and three field components, without Python stdlib imports.
 #[test]
 fn replacement_iterators_and_string_callers() {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    execute(&mut vm, SOURCE);
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    execute(vm, SOURCE);
     assert!(
         vm.registered_type(&builtins::stdlib::string::FORMATTER_ITERATOR)
             .is_some()
@@ -131,10 +132,11 @@ fn replacement_iterators_and_string_callers() {
 
 #[test]
 fn native_parser_roots_under_gc_stress() {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, true));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    let mut interp = support::start(support::config(vm::Driver::Match, false, true));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     execute(
-        &mut vm,
+        vm,
         r#"
 import _string
 parser = _string.formatter_parser('a{x!r:>{w}}b')

@@ -168,7 +168,7 @@ fn reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let class = rt.type_of(this).value(rt);
     let factory = factory_value(rt, this);
     let args = if factory.is_none() {
-        rt.consts.empty_tuple
+        rt.shared().consts.empty_tuple
     } else {
         tuple::from_slice(rt, &[factory])?
     };

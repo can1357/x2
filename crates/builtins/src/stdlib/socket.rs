@@ -103,23 +103,23 @@ fn os_error_subclass(vm: &mut VmThread, name: &'static str) -> PyResult<Gc<Type>
     Ok(Gc::<Type>::downcast(class).expect("exception class"))
 }
 
-pub(super) const fn vm_of(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: `_socket` entry points run only inside a VmThread, whose Rt is its first field.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
-    vm_of(rt).registered_type(key).expect("_socket initialized")
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(key)
+        .expect("_socket initialized")
 }
 
 /// Raises `sys.audit(event, *args)` for the socket audit events.
 fn audit(rt: &mut Rt, event: &str, args: &[Value]) -> PyResult<()> {
-    crate::sys::audit(vm_of(rt), event, args)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    crate::sys::audit(unsafe { VmThread::from_rt(rt) }, event, args)
 }
 
 /// Runs pending signal handlers and other poll services, like `PyErr_CheckSignals`.
 pub(super) fn check_signals(rt: &mut Rt) -> PyResult<()> {
-    vm_of(rt).service_poll()
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.service_poll()
 }
 
 /// The calling thread's `errno`.

@@ -11,9 +11,10 @@ use vm::{VmThread, call, function, module};
 
 /// Runs `source` as `__main__` (registered in `sys.modules`).
 fn run(source: &str, gc_stress: bool) {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, gc_stress));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    execute(&mut vm, source);
+    let mut interp = support::start(support::config(vm::Driver::Match, false, gc_stress));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    execute(vm, source);
 }
 
 fn execute(vm: &mut VmThread, source: &str) {

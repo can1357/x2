@@ -75,6 +75,17 @@ cx.row_factory = None
 # functions, aggregates, window functions, collations
 cx.create_function('twice', 1, lambda x: x * 2, deterministic=True)
 assert cx.execute("select twice(21), twice('ab'), twice(?)", (b'x',)).fetchone() == (42, 'abab', b'xx')
+import gc
+visited = []
+def collecting(x):
+    gc.collect()
+    visited.append(x)
+    return str(x)
+cx.create_function('collecting', 1, collecting)
+rows = cx.execute('select collecting(1) union all select collecting(2)')
+assert visited == [1]
+assert rows.fetchone() == ('1',) and visited == [1, 2]
+assert rows.fetchone() == ('2',) and rows.fetchone() is None
 cx.create_function('boom', 0, lambda: 1 / 0)
 raises(lambda: cx.execute('select boom()'), sqlite3.OperationalError, 'user-defined function raised exception')
 raises(lambda: cx.create_function('f', 1000, len), sqlite3.ProgrammingError, "'narg' must be between -1 and 127, not 1000") if sqlite3.connect(':memory:').getlimit(sqlite3.SQLITE_LIMIT_FUNCTION_ARG) == 127 else None
@@ -184,19 +195,20 @@ raises(lambda: cx.cursor(), sqlite3.ProgrammingError, 'Cannot operate on a close
 
 #[test]
 fn sqlite3_matches_the_oracle() {
-    let mut vm = support::start(support::config(Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    let unit = support::compile(&mut vm, PROGRAM, "<sqlite3 test>");
+    let mut interp = support::start(support::config(Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    let unit = support::compile(vm, PROGRAM, "<sqlite3 test>");
     let code = vm
         .load_code(&unit)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     let globals = dict::new(&mut vm.rt).expect("globals");
     let namespace = Gc::<dict::Dict>::exact(globals).expect("dict");
     let key = intern::intern_static(&mut vm.rt, "__name__").expect("key");
     let name = intern::intern_static(&mut vm.rt, "__main__").expect("name");
     dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
     let builtins = vm.builtins();
-    let function = function::new(&mut vm, code, globals, builtins).expect("function");
-    call::run_with_locals(&mut vm, function, globals)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    let function = function::new(vm, code, globals, builtins).expect("function");
+    call::run_with_locals(vm, function, globals)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
 }

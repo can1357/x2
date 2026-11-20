@@ -23,17 +23,18 @@ fn execute_configured(source: &str, config: vm::VmConfig) {
     let _process_signals = PROCESS_SIGNALS
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut vm = support::start(config);
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm::import::register_native(&mut vm, "_thread", builtins::stdlib::thread::init);
-    vm::import::register_native(&mut vm, "time", builtins::stdlib::time::init);
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    vm::import::register_native(vm, "_thread", builtins::stdlib::thread::init);
+    vm::import::register_native(vm, "time", builtins::stdlib::time::init);
     let key = intern::intern_static(&mut vm.rt, "exec").expect("exec name");
     let builtins = Gc::<dict::Dict>::exact(vm.builtins()).expect("builtins namespace");
     let exec = dict::getitem(&mut vm.rt, builtins, key).expect("exec builtin");
     let source = string::from_str(&mut vm.rt, source).expect("Python source");
     let namespace = dict::new(&mut vm.rt).expect("globals");
     call::call(&mut vm.rt, exec, &[source, namespace], Value::NONE)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
 }
 
 #[test]
@@ -208,6 +209,29 @@ handle.join()
 assert handle.is_done() is True
 assert results == [3, 'joined'], results
 check(_thread.start_joinable_thread, (lambda: None, handle), RuntimeError, 'thread already started')
+initial_limit = sys.getrecursionlimit()
+observed = []
+ready = _thread.allocate_lock()
+resume = _thread.allocate_lock()
+ready.acquire()
+resume.acquire()
+def check_limit():
+    observed.append(sys.getrecursionlimit())
+    ready.release()
+    if resume.acquire(True, 5):
+        observed.append(sys.getrecursionlimit())
+        sys.setrecursionlimit(initial_limit + 20)
+updater = _thread.start_joinable_thread(check_limit)
+try:
+    assert ready.acquire(True, 5)
+    sys.setrecursionlimit(initial_limit + 10)
+finally:
+    resume.release()
+    updater.join(5)
+assert updater.is_done()
+assert observed == [initial_limit, initial_limit + 10], observed
+assert sys.getrecursionlimit() == initial_limit + 20
+sys.setrecursionlimit(initial_limit)
 assert _thread._shutdown() is None
 "#,
     );

@@ -1,9 +1,9 @@
 use super::*;
 
 fn indices(rt: &mut Rt, count: usize, value: impl Fn(usize) -> i64) -> PyResult<Value> {
-    with_values(rt, count, |rt, values| {
-        for (index, slot) in values.iter_mut().enumerate() {
-            *slot = integer(rt, value(index))?;
+    try_rooted(rt, count, |rt, values| {
+        for (index, slot) in values.cells().iter().enumerate() {
+            slot.set(integer(rt, value(index))?);
         }
         list::from_slice(rt, values)
     })
@@ -104,9 +104,9 @@ fn combination_next(rt: &mut Rt, this: Value, kind: CombinationKind) -> PyResult
         }
     }
     set(rt, this, C, Value::TRUE);
-    with_values(rt, length, |rt, values| {
-        for (index, value) in values.iter_mut().enumerate() {
-            *value = tuple::item(pool, get_index(positions, index));
+    try_rooted(rt, length, |rt, values| {
+        for (index, value) in values.cells().iter().enumerate() {
+            value.set(tuple::item(pool, get_index(positions, index)));
         }
         tuple::from_slice(rt, values)
     })
@@ -185,9 +185,9 @@ fn permutations_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
         }
     }
     set(rt, this, D, Value::TRUE);
-    with_values(rt, length, |rt, values| {
-        for (index, value) in values.iter_mut().enumerate() {
-            *value = tuple::item(pool, get_index(positions, index));
+    try_rooted(rt, length, |rt, values| {
+        for (index, value) in values.cells().iter().enumerate() {
+            value.set(tuple::item(pool, get_index(positions, index)));
         }
         tuple::from_slice(rt, values)
     })
@@ -211,13 +211,13 @@ fn product_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyRes
         return Err(rt.raise(Exc::OverflowError, "repeat argument too large"));
     }
     let length = count * repeat;
-    let pools = with_values(rt, length, |rt, values| {
+    let pools = try_rooted(rt, length, |rt, values| {
         if repeat != 0 {
-            for index in 0..count {
-                values[index] = typeops::sequence_tuple(rt, args[index])?;
+            for (slot, &arg) in values.cells().iter().zip(&args[..count]) {
+                slot.set(typeops::sequence_tuple(rt, arg)?);
             }
             for index in count..length {
-                values[index] = values[index - count];
+                values.set(index, values[index - count]);
             }
         }
         tuple::from_slice(rt, values)
@@ -255,10 +255,10 @@ fn product_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
         return Err(stop(rt));
     }
     set(rt, this, B, Value::TRUE);
-    with_values(rt, length, |rt, values| {
-        for (index, value) in values.iter_mut().enumerate() {
+    try_rooted(rt, length, |rt, values| {
+        for (index, value) in values.cells().iter().enumerate() {
             let pool = as_tuple(tuple::item(pools, index));
-            *value = tuple::item(pool, get_index(positions, index));
+            value.set(tuple::item(pool, get_index(positions, index)));
         }
         tuple::from_slice(rt, values)
     })

@@ -43,15 +43,16 @@ enum Collection {
     Stress,
 }
 
-fn interpreter(collection: Collection) -> Box<VmThread> {
+fn interpreter(collection: Collection) -> Box<vm::Interpreter> {
     let mut config = support::config(vm::Driver::Match, false, false);
     config.gc_stress = matches!(collection, Collection::Stress);
-    let mut vm = support::start(config);
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm::import::register_native(&mut vm, "posix", builtins::stdlib::posix::init);
-    vm::import::register_native(&mut vm, "errno", builtins::stdlib::errno::init);
-    vm::import::register_native(&mut vm, "_stat", builtins::stdlib::stat::init);
-    vm
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    vm::import::register_native(vm, "posix", builtins::stdlib::posix::init);
+    vm::import::register_native(vm, "errno", builtins::stdlib::errno::init);
+    vm::import::register_native(vm, "_stat", builtins::stdlib::stat::init);
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str, directory: Option<&Directory>) {
@@ -78,9 +79,10 @@ fn run(vm: &mut VmThread, source: &str, directory: Option<&Directory>) {
 #[test]
 fn filesystem_descriptors_and_directory_entries() {
     let directory = Directory::new();
-    let mut vm = interpreter(Collection::Normal);
+    let mut interp = interpreter(Collection::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import posix as p
 import errno
@@ -204,7 +206,7 @@ finally:
         Some(&directory),
     );
     run(
-        &mut vm,
+        vm,
         r"
 import sys
 import posix as p
@@ -256,9 +258,10 @@ fn protocols_records_constants_and_errors() {
     let _children = CHILDREN
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut vm = interpreter(Collection::Normal);
+    let mut interp = interpreter(Collection::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import posix as p
 import errno
@@ -417,9 +420,10 @@ else:
 #[test]
 fn unchanged_os_posixpath_genericpath_and_stat_import_and_roundtrip_bytes() {
     let directory = Directory::new();
-    let mut vm = interpreter(Collection::Normal);
+    let mut interp = interpreter(Collection::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import os
 import posixpath
@@ -452,7 +456,7 @@ assert isinstance(os.getcwd(), str) and isinstance(os.getcwdb(), bytes)
     );
     #[cfg(target_os = "linux")]
     run(
-        &mut vm,
+        vm,
         r"
 import os
 name = os.fsencode(root) + b'/\xff'
@@ -469,9 +473,10 @@ os.unlink(name)
 #[test]
 fn native_paths_stat_and_scandir_keep_values_rooted() {
     let directory = Directory::new();
-    let mut vm = interpreter(Collection::Stress);
+    let mut interp = interpreter(Collection::Stress);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import posix as p
 class Path:
@@ -510,9 +515,10 @@ fn audited_process_io_metadata_terminal_and_path_services_match_cpython() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let directory = Directory::new();
-    let mut vm = interpreter(Collection::Normal);
+    let mut interp = interpreter(Collection::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import errno
 import os

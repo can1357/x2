@@ -16,7 +16,7 @@ use super::{
     CODECS_ENCODE, DISPATCH_TABLE, EXTENSION_REGISTRY, GETATTR, HIGHEST_PROTOCOL,
     IMPORT_MAPPING_3TO2, NAME_MAPPING_3TO2, PARTIAL, PICKLE_BUFFER_TYPE, PICKLER_MEMO_PROXY_TYPE,
     PICKLER_TYPE, PICKLING_ERROR, bind, bool_argument, pickling_error, raise_with_context,
-    registered, repr_text, state, state_dict, str_text, vm,
+    registered, repr_text, state, state_dict, str_text,
 };
 use crate::stdlib::json::{add_note, qualified_type_name};
 
@@ -2175,7 +2175,8 @@ fn whichmodule(rt: &mut Rt, global: Value, global_name: Value, path: Value) -> P
     let module_key = intern::intern_static(rt, "__module__")?;
     let mut module_name = attribute::getattr_opt(rt, global, module_key)?.unwrap_or(Value::NONE);
     if module_name.is_none() {
-        let modules = vm(rt).modules();
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        let modules = unsafe { VmThread::from_rt(rt) }.modules();
         let mut found = None;
         if let Some(modules) = Gc::<dict::Dict>::exact(modules) {
             let mut cursor = 0;
@@ -2200,7 +2201,8 @@ fn whichmodule(rt: &mut Rt, global: Value, global_name: Value, path: Value) -> P
             None => intern::intern_static(rt, "__main__")?,
         };
     }
-    let module = match vm::import::import_module(vm(rt), module_name) {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let module = match vm::import::import_module(unsafe { VmThread::from_rt(rt) }, module_name) {
         Ok(module) => module,
         Err(raised) => {
             if rt.pending_matches(Exc::ImportError) || rt.pending_matches(Exc::ValueError) {

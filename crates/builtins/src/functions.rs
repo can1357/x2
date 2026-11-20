@@ -408,7 +408,10 @@ pub fn dir_object(rt: &mut Rt, value: Value) -> PyResult<Value> {
     Ok(result)
 }
 fn format(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let spec = args.get(1).copied().unwrap_or(rt.consts.empty_str);
+    let spec = args
+        .get(1)
+        .copied()
+        .unwrap_or_else(|| rt.shared().consts.empty_str);
     repr::format(rt, args[0], spec)
 }
 fn pow(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -1319,7 +1322,7 @@ fn sentinel_new(rt: &mut Rt, cls: Value, args: &[Value], kwnames: Value) -> PyRe
 /// `__name__` of the calling Python code's globals, `None` when they have none.
 fn caller_module_name(rt: &mut Rt) -> PyResult<Value> {
     // SAFETY: the runtime has a complete published frame or the sentinel frame.
-    let function = unsafe { frame::header(rt.th.base, FUNC_SLOT) };
+    let function = unsafe { frame::header(rt.thread().base, FUNC_SLOT) };
     if function.to_bits() == 0 {
         return string::from_str(rt, "__main__");
     }
@@ -1335,7 +1338,7 @@ fn caller_module_name(rt: &mut Rt) -> PyResult<Value> {
 /// runtime's [`objects::CallerGlobalsHook`].
 fn caller_globals(rt: &Rt) -> Option<Gc<Dict>> {
     // SAFETY: the runtime has a complete published frame or the sentinel frame.
-    let function = unsafe { frame::header(rt.th.base, FUNC_SLOT) };
+    let function = unsafe { frame::header(rt.thread().base, FUNC_SLOT) };
     if function.to_bits() == 0 {
         return None;
     }

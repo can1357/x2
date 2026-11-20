@@ -417,6 +417,10 @@ fn strerror(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
 }
 
 fn cpu_count(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let configured = rt.shared().cpu_count;
+    if configured > 0 {
+        return Ok(Value::int(i64::from(configured)).expect("a C int fits an immediate int"));
+    }
     // SAFETY: _SC_NPROCESSORS_ONLN is a defined sysconf selector.
     let count = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
     if count < 1 {
@@ -625,6 +629,7 @@ fn run_callbacks(rt: &mut Rt, phase: usize) -> PyResult<()> {
 pub fn after_fork_child(rt: &mut Rt) {
     // SAFETY: native calls run on their VmThread's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
+    capi::before_fork_threads_reset(vm);
     crate::stdlib::thread::after_fork_child(vm);
     capi::after_fork_child(vm);
     crate::stdlib::signal::after_fork_child(vm);

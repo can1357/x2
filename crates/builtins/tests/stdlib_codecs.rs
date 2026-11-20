@@ -6,12 +6,13 @@ use objects::dict::Dict;
 use objects::{Gc, dict, intern};
 use vm::{VmThread, call, function};
 
-fn interpreter() -> Box<VmThread> {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, true));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm::import::register_native(&mut vm, "_codecs", builtins::stdlib::codecs::init);
-    builtins::stdlib::codecs::install_hooks(&mut vm);
-    vm
+fn interpreter() -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(vm::Driver::Match, false, true));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    vm::import::register_native(vm, "_codecs", builtins::stdlib::codecs::init);
+    builtins::stdlib::codecs::install_hooks(vm);
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) {
@@ -31,9 +32,10 @@ fn run(vm: &mut VmThread, source: &str) {
 
 #[test]
 fn memoryview_pins_resizing_and_decodes_its_bytes() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _codecs
 a = bytearray(b'abc')
@@ -67,9 +69,10 @@ assert a == b'ZbcA'
 
 #[test]
 fn bytes_operations_accept_contiguous_buffers() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 for cls in (bytes, bytearray):
     def view(data): return memoryview(data)
@@ -105,9 +108,10 @@ assert bytearray(b'a-b').partition(separator)[1] == b'-'
 
 #[test]
 fn real_codecs_and_encodings_import_and_support_everyday_encodings() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import codecs
 import encodings
@@ -128,9 +132,10 @@ assert list(codecs.iterdecode([b'\xe2', b'\x82\xac'], 'utf-8')) == ['€']
 
 #[test]
 fn custom_registry_normalization_caching_and_unregister() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import codecs, _codecs, encodings
 seen = []
@@ -199,9 +204,10 @@ finally:
 
 #[test]
 fn low_level_consumed_counts_and_endianness() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import _codecs as c
 assert c.utf_8_decode(b'a\xe2\x82') == ('a', 1)
@@ -223,9 +229,10 @@ assert c.escape_encode(b"'\xff\n") == (b"\\'\\xff\\n", 3)
 
 #[test]
 fn incremental_utf16_utf32_and_escape_codecs() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import codecs
 for encoding, parts in [('utf-16', [b'\xff', b'\xfe=', b'\xd8\x00', b'\xde']), ('utf-32', [b'\xff\xfe', b'\x00\x00\x00', b'\xf6\x01\x00'])]:
@@ -249,9 +256,10 @@ assert encoder.encode('b', final=True) == b'b\x00'
 
 #[test]
 fn utf7_direct_shift_surrogates_and_incremental_rollback() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _codecs as c
 import codecs
@@ -269,9 +277,10 @@ assert decoder.decode(b'w-', final=True) == '€'
 
 #[test]
 fn charmap_build_arbitrary_mappings_and_unicode_expansions() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _codecs as c
 mapping = c.charmap_build(''.join(map(chr, range(256))))
@@ -298,9 +307,10 @@ else:
 
 #[test]
 fn builtin_error_handlers_and_custom_resume_positions() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import codecs
 import _codecs
@@ -332,9 +342,10 @@ except ValueError as error:
 
 #[test]
 fn decoding_callbacks_cannot_resize_exporter() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import codecs
 for mutation in ('clear', 'extend'):
@@ -360,9 +371,10 @@ for mutation in ('clear', 'extend'):
 
 #[test]
 fn decoding_callbacks_observe_full_incremental_input_and_can_replace_it() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _codecs
 import codecs

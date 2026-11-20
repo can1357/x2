@@ -173,11 +173,6 @@ unsafe impl native::NativeObject for Profiler {
     }
 }
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: builtins native functions run on their enclosing VmThread runtime.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn profiler(value: &Value) -> &Profiler {
     native::get::<Profiler>(value).expect("method descriptor validates the receiver")
 }
@@ -231,7 +226,8 @@ fn call_timer(rt: &mut Rt, this: Value) -> i64 {
             |shown| text(shown).unwrap_or_default(),
         );
         vm::traceback::write_unraisable_message(
-            vm(rt),
+            // SAFETY: native entry points receive the executing thread's linked runtime.
+            unsafe { VmThread::from_rt(rt) },
             Value::NONE,
             &format!("Exception ignored while calling _lsprof timer {shown}"),
         );
@@ -521,7 +517,10 @@ fn clear(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
-    vm(rt).registered_type(key).expect("_lsprof types")
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(key)
+        .expect("_lsprof types")
 }
 
 /// `Profiler.getstats()`.

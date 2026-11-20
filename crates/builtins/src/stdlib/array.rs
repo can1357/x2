@@ -8,12 +8,15 @@
 
 use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
+use core::ffi::CStr;
+use core::ptr;
 use std::rc::Rc;
 
-use abi::{RootRange, Value};
+use abi::{Value, rooted};
 use gc::Tracer;
 use objects::buffer::{
-    BufferAccess, BufferExport, BufferFlags, BufferLease, BufferProcs, ExportCounter,
+    BufferAccess, BufferExport, BufferFlags, BufferLease, BufferProcs, CountedContiguousParts,
+    ExportCounter,
 };
 use objects::slice::Slice;
 use objects::string::Str;
@@ -44,7 +47,7 @@ enum Kind {
 /// One typecode: its name, item size and element kind.
 #[derive(Clone, Copy, Debug)]
 struct Code {
-    name: &'static str,
+    name: &'static CStr,
     size: usize,
     kind: Kind,
 }
@@ -52,87 +55,87 @@ struct Code {
 /// Every typecode, in the order of `array.typecodes`.
 const CODES: [Code; 17] = [
     Code {
-        name: "b",
+        name: c"b",
         size: 1,
         kind: Kind::Signed,
     },
     Code {
-        name: "B",
+        name: c"B",
         size: 1,
         kind: Kind::Unsigned,
     },
     Code {
-        name: "u",
+        name: c"u",
         size: 4,
         kind: Kind::Char,
     },
     Code {
-        name: "w",
+        name: c"w",
         size: 4,
         kind: Kind::Char,
     },
     Code {
-        name: "h",
+        name: c"h",
         size: 2,
         kind: Kind::Signed,
     },
     Code {
-        name: "H",
+        name: c"H",
         size: 2,
         kind: Kind::Unsigned,
     },
     Code {
-        name: "i",
+        name: c"i",
         size: 4,
         kind: Kind::Signed,
     },
     Code {
-        name: "I",
+        name: c"I",
         size: 4,
         kind: Kind::Unsigned,
     },
     Code {
-        name: "l",
+        name: c"l",
         size: 8,
         kind: Kind::Signed,
     },
     Code {
-        name: "L",
+        name: c"L",
         size: 8,
         kind: Kind::Unsigned,
     },
     Code {
-        name: "q",
+        name: c"q",
         size: 8,
         kind: Kind::Signed,
     },
     Code {
-        name: "Q",
+        name: c"Q",
         size: 8,
         kind: Kind::Unsigned,
     },
     Code {
-        name: "e",
+        name: c"e",
         size: 2,
         kind: Kind::Float,
     },
     Code {
-        name: "f",
+        name: c"f",
         size: 4,
         kind: Kind::Float,
     },
     Code {
-        name: "d",
+        name: c"d",
         size: 8,
         kind: Kind::Float,
     },
     Code {
-        name: "Zf",
+        name: c"Zf",
         size: 8,
         kind: Kind::Complex,
     },
     Code {
-        name: "Zd",
+        name: c"Zd",
         size: 16,
         kind: Kind::Complex,
     },
@@ -142,7 +145,7 @@ const CODES: [Code; 17] = [
 type Word = [u8; 16];
 
 fn code_of(name: &str) -> Option<Code> {
-    CODES.iter().copied().find(|code| code.name == name)
+    CODES.iter().copied().find(|code| code.name() == name)
 }
 
 impl Code {
@@ -154,9 +157,14 @@ impl Code {
         self.name == other.name
     }
 
+    const fn name(self) -> &'static str {
+        // SAFETY: every typecode in CODES is ASCII.
+        unsafe { core::str::from_utf8_unchecked(self.name.to_bytes()) }
+    }
+
     /// The `struct`/memoryview format of exported items (`u` exports as `w`).
-    const fn format(self) -> &'static str {
-        if self.is_char() { "w" } else { self.name }
+    const fn format(self) -> &'static CStr {
+        if self.is_char() { c"w" } else { self.name }
     }
 
     /// CPython's machine format code of this typecode on a little-endian host.
@@ -411,7 +419,7 @@ fn check_range(rt: &mut Rt, value: i128, low: i128, high: i128, name: &str) -> P
 /// Converts a Python value to the element of `code`, with CPython's messages.
 fn to_elem(rt: &mut Rt, code: Code, value: Value) -> PyResult<Elem> {
     let int = |value: i128| Ok(Elem::Int(value));
-    match code.name.as_bytes()[0] {
+    match code.name.to_bytes()[0] {
         b'b' => {
             let long = i128::from(as_long(rt, value)?);
             check_range(rt, long, -32768, 32767, "signed short integer")?;
@@ -451,7 +459,7 @@ fn to_elem(rt: &mut Rt, code: Code, value: Value) -> PyResult<Elem> {
                     "Python int too large to convert to C unsigned long",
                 ));
             };
-            if code.name == "I" && value > i128::from(u32::MAX) {
+            if code.name == c"I" && value > i128::from(u32::MAX) {
                 return Err(overflow(rt, "unsigned int is greater than maximum"));
             }
             int(value)
@@ -510,7 +518,15 @@ fn encode(rt: &mut Rt, code: Code, value: Value) -> PyResult<Word> {
 
 struct Storage {
     data: RefCell<Vec<u8>>,
-    exports: Rc<ExportCounter>,
+    exports: ExportCounter,
+    export_shape: Cell<isize>,
+}
+
+impl Storage {
+    fn buffer_span(&self) -> (*mut u8, usize) {
+        let mut data = self.data.borrow_mut();
+        (data.as_mut_ptr(), data.len())
+    }
 }
 
 struct ArrayObject {
@@ -525,13 +541,16 @@ unsafe impl native::NativeObject for ArrayObject {
     }
 }
 
-struct ArrayLease {
-    _storage: Rc<Storage>,
-    _counter: Rc<dyn BufferLease>,
-}
+struct ArrayLease(Rc<Storage>);
 
-// SAFETY: the lease holds only Rust reference counts; dropping it touches no GC object.
+// SAFETY: the lease owns only Rust storage; dropping it touches no GC object.
 unsafe impl BufferLease for ArrayLease {}
+
+impl Drop for ArrayLease {
+    fn drop(&mut self) {
+        self.0.exports.leave();
+    }
+}
 
 fn payload(value: &Value) -> Option<&ArrayObject> {
     native::get::<ArrayObject>(value)
@@ -545,35 +564,18 @@ fn len_of(array: &ArrayObject) -> usize {
     array.storage.data.borrow().len() / array.code.size
 }
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: native functions run on the runtime embedded in a `VmThread`.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
-    vm(rt).registered_type(key).expect("array initialized")
-}
-
-/// Runs `body` with `len` rooted scratch slots.
-fn rooted<R>(
-    rt: &mut Rt,
-    len: usize,
-    body: impl FnOnce(&mut Rt, &mut [Value]) -> PyResult<R>,
-) -> PyResult<R> {
-    let mut slots = vec![Value::NONE; len];
-    let mut range = RootRange::new(slots.as_ptr(), len);
-    // SAFETY: `slots` is neither moved nor resized while `range` is linked.
-    unsafe { rt.th.link_roots(&raw mut range) };
-    let result = body(rt, &mut slots);
-    // SAFETY: linked above.
-    unsafe { rt.th.unlink_roots(&raw mut range) };
-    result
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(key)
+        .expect("array initialized")
 }
 
 fn new_array(rt: &mut Rt, ty: Gc<Type>, code: Code, data: Vec<u8>) -> PyResult<Value> {
     let storage = Rc::new(Storage {
         data: RefCell::new(data),
-        exports: Rc::new(ExportCounter::new()),
+        exports: ExportCounter::new(),
+        export_shape: Cell::new(0),
     });
     let value = native::alloc(rt, ty, ArrayObject { code, storage })?;
     Ok(value)
@@ -631,7 +633,8 @@ fn typecode_argument(rt: &mut Rt, value: Value) -> PyResult<Code> {
 fn deprecated_u(rt: &mut Rt) -> PyResult<()> {
     let category = rt.ty(BuiltinType::DeprecationWarning).value(rt);
     super::warnings::warn(
-        vm(rt),
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        unsafe { VmThread::from_rt(rt) },
         category,
         "The 'u' type code is deprecated and will be removed in Python 3.16",
         1,
@@ -668,7 +671,7 @@ fn array_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResul
                 Exc::TypeError,
                 format!(
                     "cannot use a str to initialize an array with typecode '{}'",
-                    code.name
+                    code.name()
                 ),
             ));
         }
@@ -680,16 +683,16 @@ fn array_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResul
                 Exc::TypeError,
                 format!(
                     "cannot use a unicode array to initialize an array with typecode '{}'",
-                    code.name
+                    code.name()
                 ),
             ));
         }
     }
-    if code.name == "u" {
+    if code.name == c"u" {
         deprecated_u(rt)?;
     }
     rooted(rt, 1, |rt, slots| {
-        slots[0] = new_array(rt, ty, code, Vec::new())?;
+        slots.set(0, new_array(rt, ty, code, Vec::new())?);
         let this = slots[0];
         if let Some(init) = initializer {
             if let Some(text) = Gc::<Str>::downcast(init) {
@@ -730,9 +733,9 @@ fn append_points(array: &ArrayObject, points: &[u32]) {
 /// the failing item (CPython appends item by item, so earlier items stay).
 fn extend_iterable(rt: &mut Rt, this: Value, iterable: Value) -> PyResult<()> {
     rooted(rt, 2, |rt, slots| {
-        slots[0] = container::iter(rt, iterable)?;
+        slots.set(0, container::iter(rt, iterable)?);
         while let Some(item) = container::next(rt, slots[0])? {
-            slots[1] = item;
+            slots.set(1, item);
             insert_value(rt, this, isize::MAX, slots[1])?;
         }
         Ok(())
@@ -983,7 +986,7 @@ fn find(
         let mut index = start;
         while index < stop.min(len_of(this_array(&this))) {
             let elem = elem_at(this_array(&this), index);
-            slots[0] = elem_value(rt, elem)?;
+            slots.set(0, elem_value(rt, elem)?);
             if compare::eq(rt, slots[0], value)? {
                 return Ok(Some(index));
             }
@@ -1093,7 +1096,7 @@ fn pop(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     resize_check(rt, array)?;
     let value = elem_value(rt, elem)?;
     rooted(rt, 1, |rt, slots| {
-        slots[0] = value;
+        slots.set(0, value);
         delete_positions(rt, this, position, 1, 1)?;
         Ok(slots[0])
     })
@@ -1264,8 +1267,8 @@ fn richcompare(rt: &mut Rt, this: Value, other: Value, op: RichOp) -> PyResult<V
         let (a, b) = (elem_at(left, index), elem_at(right, index));
         if mixed {
             return rooted(rt, 2, |rt, slots| {
-                slots[0] = elem_value(rt, a)?;
-                slots[1] = elem_value(rt, b)?;
+                slots.set(0, elem_value(rt, a)?);
+                slots.set(1, elem_value(rt, b)?);
                 if matches!(op, RichOp::Eq | RichOp::Ne) {
                     return Ok(Value::from_bool(op == RichOp::Ne));
                 }
@@ -1299,8 +1302,8 @@ fn compare_objects(rt: &mut Rt, this: Value, other: Value, op: RichOp) -> PyResu
                 return Ok(Value::from_bool(op_holds(op, Some(ordering))));
             }
             let (a, b) = (elem_at(left, index), elem_at(right, index));
-            slots[0] = elem_value(rt, a)?;
-            slots[1] = elem_value(rt, b)?;
+            slots.set(0, elem_value(rt, a)?);
+            slots.set(1, elem_value(rt, b)?);
             if !compare::eq(rt, slots[0], slots[1])? {
                 return match op {
                     RichOp::Eq => Ok(Value::FALSE),
@@ -1336,12 +1339,12 @@ fn ge(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
 
 fn tolist(rt: &mut Rt, this: Value) -> PyResult<Value> {
     rooted(rt, 2, |rt, slots| {
-        slots[0] = list::from_slice(rt, &[])?;
+        slots.set(0, list::from_slice(rt, &[])?);
         let target = Gc::<list::List>::exact(slots[0]).expect("new list");
         let mut index = 0;
         while index < len_of(this_array(&this)) {
             let elem = elem_at(this_array(&this), index);
-            slots[1] = elem_value(rt, elem)?;
+            slots.set(1, elem_value(rt, elem)?);
             list::append(rt, target, slots[1])?;
             index += 1;
         }
@@ -1435,7 +1438,7 @@ fn fromfile(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     };
     let data = rooted(rt, 1, |rt, slots| {
         let read = intern::intern_static(rt, "read")?;
-        slots[0] = attribute::getattr(rt, file, read)?;
+        slots.set(0, attribute::getattr(rt, file, read)?);
         let wanted_value = int::from_i64(rt, wanted as i64)?;
         let result = call::call(rt, slots[0], &[wanted_value], Value::NONE)?;
         match bytes::as_vec(result) {
@@ -1455,9 +1458,9 @@ fn tofile(rt: &mut Rt, this: Value, file: Value) -> PyResult<Value> {
     let data = this_array(&this).storage.data.borrow().clone();
     rooted(rt, 2, |rt, slots| {
         let write = intern::intern_static(rt, "write")?;
-        slots[0] = attribute::getattr(rt, file, write)?;
+        slots.set(0, attribute::getattr(rt, file, write)?);
         for chunk in data.chunks(BLOCK) {
-            slots[1] = bytes::from_bytes(rt, chunk)?;
+            slots.set(1, bytes::from_bytes(rt, chunk)?);
             call::call(rt, slots[0], &[slots[1]], Value::NONE)?;
         }
         Ok(())
@@ -1515,8 +1518,8 @@ fn buffer_info(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let address = array.storage.data.borrow().as_ptr().addr();
     let length = len_of(array);
     rooted(rt, 2, |rt, slots| {
-        slots[0] = int::from_i128(rt, address as i128)?;
-        slots[1] = int::from_i64(rt, length as i64)?;
+        slots.set(0, int::from_i128(rt, address as i128)?);
+        slots.set(1, int::from_i64(rt, length as i64)?);
         tuple::from_slice(rt, slots)
     })
 }
@@ -1539,7 +1542,7 @@ fn sizeof(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn typecode(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    string::from_str(rt, this_array(&this).code.name)
+    string::from_str(rt, this_array(&this).code.name())
 }
 
 fn itemsize(_: &mut Rt, this: Value) -> PyResult<Value> {
@@ -1553,7 +1556,7 @@ fn represent(rt: &mut Rt, this: Value) -> PyResult<Value> {
         Gc::<Str>::downcast(ty.name.get()).map_or_else(String::new, |name| name.to_string());
     let name = qualified.rsplit('.').next().unwrap_or_default().to_owned();
     let array = this_array(&this);
-    let letter = array.code.name;
+    let letter = array.code.name();
     if len_of(array) == 0 {
         return string::from_str(rt, &format!("{name}('{letter}')"));
     }
@@ -1563,7 +1566,7 @@ fn represent(rt: &mut Rt, this: Value) -> PyResult<Value> {
         tolist(rt, this)?
     };
     let text = rooted(rt, 1, |rt, slots| {
-        slots[0] = contents;
+        slots.set(0, contents);
         repr::repr(rt, slots[0])
     })?;
     let text = Gc::<Str>::downcast(text).map_or_else(String::new, |text| text.to_string());
@@ -1574,21 +1577,27 @@ fn reduce_ex(rt: &mut Rt, this: Value, protocol: Value) -> PyResult<Value> {
     let protocol = number::index_isize(rt, protocol, None)?;
     rooted(rt, 4, |rt, slots| {
         let key = intern::intern_static(rt, "__dict__")?;
-        slots[0] = attribute::getattr_opt(rt, this, key)?.unwrap_or(Value::NONE);
+        slots.set(
+            0,
+            attribute::getattr_opt(rt, this, key)?.unwrap_or(Value::NONE),
+        );
         let class = rt.type_of(this).value(rt);
         let array = this_array(&this);
         let code = array.code;
         if protocol < 3 {
-            slots[1] = typecode(rt, this)?;
-            slots[2] = tolist(rt, this)?;
-            slots[3] = tuple::from_slice(rt, &[slots[1], slots[2]])?;
+            slots.set(1, typecode(rt, this)?);
+            slots.set(2, tolist(rt, this)?);
+            slots.set(3, tuple::from_slice(rt, &[slots[1], slots[2]])?);
             return tuple::from_slice(rt, &[class, slots[3], slots[0]]);
         }
-        slots[1] = typecode(rt, this)?;
+        slots.set(1, typecode(rt, this)?);
         let data = array.storage.data.borrow().clone();
-        slots[2] = bytes::from_bytes(rt, &data)?;
+        slots.set(2, bytes::from_bytes(rt, &data)?);
         let mformat = Value::int(code.mformat()).expect("small");
-        slots[3] = tuple::from_slice(rt, &[class, slots[1], mformat, slots[2]])?;
+        slots.set(
+            3,
+            tuple::from_slice(rt, &[class, slots[1], mformat, slots[2]])?,
+        );
         let reconstructor = reconstructor_function(rt)?;
         tuple::from_slice(rt, &[reconstructor, slots[3], slots[0]])
     })
@@ -1657,18 +1666,19 @@ fn iterator_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let state = iterator(&this);
     let builtin_iter = {
         let name = intern::intern_static(rt, "iter")?;
-        let builtins = vm(rt).builtins();
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        let builtins = unsafe { VmThread::from_rt(rt) }.builtins();
         let namespace = Gc::<objects::dict::Dict>::exact(builtins).expect("builtins dict");
         objects::dict::lookup(rt, namespace, name)?.expect("builtins.iter")
     };
     rooted(rt, 2, |rt, slots| {
         if state.done.get() {
-            slots[0] = tuple::from_slice(rt, &[])?;
-            slots[1] = tuple::from_slice(rt, &[slots[0]])?;
+            slots.set(0, tuple::from_slice(rt, &[])?);
+            slots.set(1, tuple::from_slice(rt, &[slots[0]])?);
             return tuple::from_slice(rt, &[builtin_iter, slots[1]]);
         }
-        slots[0] = tuple::from_slice(rt, &[state.array])?;
-        slots[1] = int::from_i64(rt, state.index.get() as i64)?;
+        slots.set(0, tuple::from_slice(rt, &[state.array])?);
+        slots.set(1, int::from_i64(rt, state.index.get() as i64)?);
         tuple::from_slice(rt, &[builtin_iter, slots[0], slots[1]])
     })
 }
@@ -1880,36 +1890,57 @@ unsafe fn export(rt: &mut Rt, this: Value, _: BufferFlags) -> PyResult<BufferExp
             "a bytes-like object is required, not 'array.array'",
         ));
     };
-    let storage = Rc::clone(&array.storage);
+    let storage = &array.storage;
+    let (pointer, length) = storage.buffer_span();
     let code = array.code;
-    let (pointer, length) = {
-        let mut data = storage.data.borrow_mut();
-        (data.as_mut_ptr(), data.len())
-    };
-    let counter = ExportCounter::acquire(&storage.exports);
-    let lease: Rc<dyn BufferLease> = Rc::new(ArrayLease {
-        _storage: storage,
-        _counter: counter,
-    });
-    let count = length / code.size;
-    // SAFETY: the lease owns the backing vector and pins it: every resizing operation
-    // checks the export counter first, so the pointer and length stay valid; element writes
-    // through the view are plain byte stores into that same vector.
+    storage.exports.enter();
+    let lease: Rc<dyn BufferLease> = Rc::new(ArrayLease(Rc::clone(storage)));
+    // SAFETY: the lease owns and pins the backing vector, every resize checks the
+    // counter, and the vector contains whole items of the given ASCII format.
     Ok(unsafe {
-        BufferExport::new(
+        BufferExport::contiguous_1d(
             pointer,
             length,
-            code.format(),
+            core::str::from_utf8_unchecked(code.format().to_bytes()),
             code.size,
-            vec![count],
-            vec![code.size as isize],
             BufferAccess::Writable,
             Some(lease),
         )
     })
 }
 
-static BUFFER_PROCS: BufferProcs = BufferProcs { get: export };
+fn counted_contiguous(this: Value, flags: BufferFlags) -> Option<CountedContiguousParts> {
+    let array = payload(&this)?;
+    let storage = &array.storage;
+    let (buf, len) = storage.buffer_span();
+    let itemsize = array.code.size;
+    let shape = if flags.contains(BufferFlags::ND) {
+        let count = (len / itemsize) as isize;
+        // A resize cannot change `count` while any consumer can still read this field.
+        // In particular, do not write it on nested acquisitions of the same extent.
+        if storage.export_shape.get() != count {
+            storage.export_shape.set(count);
+        }
+        storage.export_shape.as_ptr()
+    } else {
+        ptr::null_mut()
+    };
+    Some(CountedContiguousParts {
+        buf,
+        len,
+        itemsize,
+        format: flags
+            .contains(BufferFlags::FORMAT)
+            .then(|| array.code.format()),
+        shape,
+        counter: &raw const storage.exports,
+    })
+}
+
+// SAFETY: the callback cannot collect or call Python; a rooted array owns the data and shape,
+// and its storage cannot resize while the returned counter is raised.
+static BUFFER_PROCS: BufferProcs =
+    unsafe { BufferProcs::new(export).with_counted_contiguous(counted_contiguous) };
 
 // ---- tables ----
 
@@ -2104,7 +2135,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     crate::module::add(vm, module, "ArrayType", array)?;
     let mut names = [Value::NONE; CODES.len()];
     for (slot, code) in names.iter_mut().zip(CODES) {
-        *slot = intern::intern_static(&mut vm.rt, code.name)?;
+        *slot = intern::intern_static(&mut vm.rt, code.name())?;
     }
     let typecodes = tuple::from_slice(&mut vm.rt, &names)?;
     crate::module::add(vm, module, "typecodes", typecodes)?;

@@ -19,20 +19,21 @@ enum Collection {
     Stress,
 }
 
-fn start(collection: Collection) -> Box<VmThread> {
+fn start(collection: Collection) -> Box<vm::Interpreter> {
     let config = support::config(
         Driver::Match,
         false,
         matches!(collection, Collection::Stress),
     );
-    let mut vm = support::start(config);
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
     let name = intern::intern_static(&mut vm.rt, "builtins").expect("module name");
     let module = vm::module::new(&mut vm.rt, name).expect("module");
     let namespace = vm::module::namespace(module).value(&vm.rt);
     vm.set_builtins(namespace);
     let module = module.value(&vm.rt);
-    builtins::iterators::install(&mut vm, module).expect("iterator types");
-    vm
+    builtins::iterators::install(vm, module).expect("iterator types");
+    interp
 }
 
 fn builtin(vm: &mut VmThread, name: &'static str) -> Value {
@@ -99,7 +100,8 @@ fn method(vm: &mut VmThread, receiver: Value, name: &'static str) -> PyResult<Va
 #[test]
 fn enumerate_counts_cross_immediate_and_machine_integer_boundaries() {
     for collection in [Collection::Normal, Collection::Stress] {
-        let mut vm = start(collection);
+        let mut interp = start(collection);
+        let vm = interp.main_context_mut();
         for text in [
             "140737488355326",
             "9223372036854775807",
@@ -107,8 +109,8 @@ fn enumerate_counts_cross_immediate_and_machine_integer_boundaries() {
             "-9223372036854775809",
         ] {
             let count = int::from_str_radix(&mut vm.rt, text, 10).expect("start");
-            let source = sequence(&mut vm, &[4, 5, 6]);
-            let iterator = make(&mut vm, "enumerate", &[source, count], &["start"]);
+            let source = sequence(vm, &[4, 5, 6]);
+            let iterator = make(vm, "enumerate", &[source, count], &["start"]);
             // Assert CPython oracle output, not just an internally incremented value.
             let expected = match text {
                 "140737488355326" => {
@@ -124,15 +126,16 @@ fn enumerate_counts_cross_immediate_and_machine_integer_boundaries() {
                     "[(-9223372036854775809, 4), (-9223372036854775808, 5), (-9223372036854775807, 6)]"
                 }
             };
-            assert_eq!(drain(&mut vm, iterator), expected);
+            assert_eq!(drain(vm, iterator), expected);
         }
     }
 }
 
 #[test]
 fn constructor_signatures_match_cpython() {
-    let mut vm = start(Collection::Stress);
-    let empty = sequence(&mut vm, &[]);
+    let mut interp = start(Collection::Stress);
+    let vm = interp.main_context_mut();
+    let empty = sequence(vm, &[]);
     for (name, args, names, expected) in [
         (
             "enumerate",
@@ -208,55 +211,48 @@ fn constructor_signatures_match_cpython() {
         ),
     ] {
         // `empty` is also a native-stack root while argument vectors are in use.
-        let result = invoke(&mut vm, name, &args, &names);
-        error(&mut vm, result, expected);
+        let result = invoke(vm, name, &args, &names);
+        error(vm, result, expected);
     }
     let iterator = make(
-        &mut vm,
+        vm,
         "enumerate",
         &[support::int(7), empty],
         &["start", "iterable"],
     );
-    assert_eq!(drain(&mut vm, iterator), "[]");
+    assert_eq!(drain(vm, iterator), "[]");
 }
 
 #[test]
 fn map_multiple_inputs_filter_none_and_large_zip_rows() {
-    let mut vm = start(Collection::Stress);
-    let a = sequence(&mut vm, &[0, 1, 2]);
-    let b = sequence(&mut vm, &[10, 20]);
+    let mut interp = start(Collection::Stress);
+    let vm = interp.main_context_mut();
+    let a = sequence(vm, &[0, 1, 2]);
+    let b = sequence(vm, &[10, 20]);
     let add = objects::descr::new_native_function(&mut vm.rt, &ADD, Value::NONE).expect("add");
-    let mapped = make(&mut vm, "map", &[add, a, b], &[]);
-    assert_eq!(drain(&mut vm, mapped), "[10, 21]");
-    let filtered = make(&mut vm, "filter", &[Value::NONE, a], &[]);
-    assert_eq!(drain(&mut vm, filtered), "[1, 2]");
+    let mapped = make(vm, "map", &[add, a, b], &[]);
+    assert_eq!(drain(vm, mapped), "[10, 21]");
+    let filtered = make(vm, "filter", &[Value::NONE, a], &[]);
+    assert_eq!(drain(vm, filtered), "[1, 2]");
     let bool_type = vm.rt.ty(BuiltinType::Bool).value(&vm.rt);
-    let filtered = make(&mut vm, "filter", &[bool_type, a], &[]);
-    assert_eq!(drain(&mut vm, filtered), "[1, 2]");
+    let filtered = make(vm, "filter", &[bool_type, a], &[]);
+    assert_eq!(drain(vm, filtered), "[1, 2]");
     let arguments = [a; 12];
-    let zipped = make(&mut vm, "zip", &arguments, &[]);
+    let zipped = make(vm, "zip", &arguments, &[]);
     assert_eq!(
-        next_repr(&mut vm, zipped),
+        next_repr(vm, zipped),
         "(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)"
     );
     assert_eq!(
-        next_repr(&mut vm, zipped),
+        next_repr(vm, zipped),
         "(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)"
     );
-    let mapped = make(&mut vm, "map", &[Value::NONE, a], &[]);
-    let result = raw_next(&mut vm, mapped);
-    error(
-        &mut vm,
-        result,
-        "TypeError: 'NoneType' object is not callable",
-    );
+    let mapped = make(vm, "map", &[Value::NONE, a], &[]);
+    let result = raw_next(vm, mapped);
+    error(vm, result, "TypeError: 'NoneType' object is not callable");
     // Calling a noncallable is lazy, and the failed call has consumed its input.
-    let result = raw_next(&mut vm, mapped);
-    error(
-        &mut vm,
-        result,
-        "TypeError: 'NoneType' object is not callable",
-    );
+    let result = raw_next(vm, mapped);
+    error(vm, result, "TypeError: 'NoneType' object is not callable");
 }
 
 fn add(rt: &mut Rt, _this: Value, args: &[Value]) -> PyResult<Value> {
@@ -274,7 +270,8 @@ static ADD: MethodDef = MethodDef::method(
 #[test]
 fn strict_zip_and_map_report_each_mismatch_and_keep_consuming() {
     for collection in [Collection::Normal, Collection::Stress] {
-        let mut vm = start(collection);
+        let mut interp = start(collection);
+        let vm = interp.main_context_mut();
         for name in ["zip", "map"] {
             for (left, middle, right, relation, argument, previous) in [
                 (&[][..], &[1][..], &[][..], "longer", 2, "argument 1"),
@@ -282,31 +279,26 @@ fn strict_zip_and_map_report_each_mismatch_and_keep_consuming() {
                 (&[1][..], &[1][..], &[][..], "shorter", 3, "arguments 1-2"),
                 (&[][..], &[][..], &[1][..], "longer", 3, "arguments 1-2"),
             ] {
-                let a = sequence(&mut vm, left);
-                let b = sequence(&mut vm, middle);
-                let c = sequence(&mut vm, right);
+                let a = sequence(vm, left);
+                let b = sequence(vm, middle);
+                let c = sequence(vm, right);
                 let iterator = if name == "zip" {
-                    make(&mut vm, name, &[a, b, c, Value::TRUE], &["strict"])
+                    make(vm, name, &[a, b, c, Value::TRUE], &["strict"])
                 } else {
-                    make(
-                        &mut vm,
-                        name,
-                        &[Value::NONE, a, b, c, Value::TRUE],
-                        &["strict"],
-                    )
+                    make(vm, name, &[Value::NONE, a, b, c, Value::TRUE], &["strict"])
                 };
-                let result = raw_next(&mut vm, iterator);
+                let result = raw_next(vm, iterator);
                 error(
-                    &mut vm,
+                    vm,
                     result,
                     &format!(
                         "ValueError: {name}() argument {argument} is {relation} than {previous}"
                     ),
                 );
                 if !left.is_empty() && middle.is_empty() && !right.is_empty() {
-                    let result = raw_next(&mut vm, iterator);
+                    let result = raw_next(vm, iterator);
                     error(
-                        &mut vm,
+                        vm,
                         result,
                         &format!("ValueError: {name}() argument 3 is longer than arguments 1-2"),
                     );
@@ -393,32 +385,34 @@ static SCRIPT_METHODS: &[MethodDef] = &[
 
 #[test]
 fn constructor_protocols_run_once_in_cpython_order() {
-    let mut vm = start(Collection::Stress);
+    let mut interp = start(Collection::Stress);
+    let vm = interp.main_context_mut();
     let events = list::from_slice(&mut vm.rt, &[]).expect("events");
-    let items = sequence(&mut vm, &[5]);
+    let items = sequence(vm, &[5]);
     let input = script(&mut vm.rt, items, events, 1);
-    let enumerated = make(&mut vm, "enumerate", &[input, input], &[]);
-    assert_eq!(support::repr_of(&mut vm, events), "[201, 11]");
-    assert_eq!(next_repr(&mut vm, enumerated), "(7, 5)");
+    let enumerated = make(vm, "enumerate", &[input, input], &[]);
+    assert_eq!(support::repr_of(vm, events), "[201, 11]");
+    assert_eq!(next_repr(vm, enumerated), "(7, 5)");
 
     for name in ["zip", "map"] {
         let events = list::from_slice(&mut vm.rt, &[]).expect("events");
         let input = script(&mut vm.rt, items, events, 1);
         let iterator = if name == "zip" {
-            make(&mut vm, name, &[input, input], &["strict"])
+            make(vm, name, &[input, input], &["strict"])
         } else {
             let int_type = vm.rt.ty(BuiltinType::Int).value(&vm.rt);
-            make(&mut vm, name, &[int_type, input, input], &["strict"])
+            make(vm, name, &[int_type, input, input], &["strict"])
         };
-        assert_eq!(support::repr_of(&mut vm, events), "[301, 11]");
-        let _ = raw_next(&mut vm, iterator).expect("first");
-        assert_eq!(support::repr_of(&mut vm, events), "[301, 11, 101]");
+        assert_eq!(support::repr_of(vm, events), "[301, 11]");
+        let _ = raw_next(vm, iterator).expect("first");
+        assert_eq!(support::repr_of(vm, events), "[301, 11, 101]");
     }
 }
 
 #[test]
 fn wrappers_preserve_stopiteration_payloads_and_nonsticky_exhaustion() {
-    let mut vm = start(Collection::Stress);
+    let mut interp = start(Collection::Stress);
+    let vm = interp.main_context_mut();
     for name in ["enumerate", "zip", "map", "filter"] {
         let events = list::from_slice(&mut vm.rt, &[]).expect("log");
         let items = tuple::from_slice(&mut vm.rt, &[support::int(1), Value::NONE, support::int(3)])
@@ -427,46 +421,47 @@ fn wrappers_preserve_stopiteration_payloads_and_nonsticky_exhaustion() {
         let iterator = match name {
             "map" => {
                 let int_type = vm.rt.ty(BuiltinType::Int).value(&vm.rt);
-                make(&mut vm, name, &[int_type, input], &[])
+                make(vm, name, &[int_type, input], &[])
             }
-            "filter" => make(&mut vm, name, &[Value::NONE, input], &[]),
-            _ => make(&mut vm, name, &[input], &[]),
+            "filter" => make(vm, name, &[Value::NONE, input], &[]),
+            _ => make(vm, name, &[input], &[]),
         };
-        assert_eq!(support::repr_of(&mut vm, events), "[11]");
-        let _ = raw_next(&mut vm, iterator).expect("first");
-        let result = raw_next(&mut vm, iterator);
-        error(&mut vm, result, "StopIteration: payload");
-        let result = raw_next(&mut vm, iterator).expect("resumes");
+        assert_eq!(support::repr_of(vm, events), "[11]");
+        let _ = raw_next(vm, iterator).expect("first");
+        let result = raw_next(vm, iterator);
+        error(vm, result, "StopIteration: payload");
+        let result = raw_next(vm, iterator).expect("resumes");
         let expected = match name {
             "enumerate" => "(1, 3)",
             "zip" => "(3,)",
             _ => "3",
         };
-        assert_eq!(support::repr_of(&mut vm, result), expected);
+        assert_eq!(support::repr_of(vm, result), expected);
     }
 }
 
 #[test]
 fn zip_and_map_are_lazy_and_advance_inputs_left_to_right() {
-    let mut vm = start(Collection::Stress);
+    let mut interp = start(Collection::Stress);
+    let vm = interp.main_context_mut();
     for name in ["zip", "map"] {
         let events = list::from_slice(&mut vm.rt, &[]).expect("log");
-        let items = sequence(&mut vm, &[1]);
+        let items = sequence(vm, &[1]);
         let a = script(&mut vm.rt, items, events, 1);
         let b = script(&mut vm.rt, items, events, 2);
         let iterator = if name == "zip" {
-            make(&mut vm, name, &[a, b], &[])
+            make(vm, name, &[a, b], &[])
         } else {
             let add =
                 objects::descr::new_native_function(&mut vm.rt, &ADD, Value::NONE).expect("add");
-            make(&mut vm, name, &[add, a, b], &[])
+            make(vm, name, &[add, a, b], &[])
         };
-        assert_eq!(support::repr_of(&mut vm, events), "[11, 12]");
-        let _ = raw_next(&mut vm, iterator).expect("row");
-        assert_eq!(support::repr_of(&mut vm, events), "[11, 12, 101, 102]");
-        let result = raw_next(&mut vm, iterator);
-        error(&mut vm, result, "StopIteration: payload");
-        assert_eq!(support::repr_of(&mut vm, events), "[11, 12, 101, 102, 101]");
+        assert_eq!(support::repr_of(vm, events), "[11, 12]");
+        let _ = raw_next(vm, iterator).expect("row");
+        assert_eq!(support::repr_of(vm, events), "[11, 12, 101, 102]");
+        let result = raw_next(vm, iterator);
+        error(vm, result, "StopIteration: payload");
+        assert_eq!(support::repr_of(vm, events), "[11, 12, 101, 102, 101]");
     }
 }
 
@@ -546,36 +541,37 @@ fn reverse_source(rt: &mut Rt, methods: &'static [MethodDef]) -> Value {
 
 #[test]
 fn reversed_protocol_and_fallback_hints_shrinking_and_errors() {
-    let mut vm = start(Collection::Stress);
+    let mut interp = start(Collection::Stress);
+    let vm = interp.main_context_mut();
     let source = reverse_source(&mut vm.rt, REVERSE_PROTOCOL_METHODS);
-    assert_eq!(make(&mut vm, "reversed", &[source], &[]), support::int(42));
+    assert_eq!(make(vm, "reversed", &[source], &[]), support::int(42));
     for methods in [NONE_REVERSE_METHODS, NONE_REVERSE_DESCRIPTOR_METHODS] {
         let source = reverse_source(&mut vm.rt, methods);
-        let result = invoke(&mut vm, "reversed", &[source], &[]);
+        let result = invoke(vm, "reversed", &[source], &[]);
         error(
-            &mut vm,
+            vm,
             result,
             "TypeError: 'test.Sequence' object is not reversible",
         );
     }
     let source = reverse_source(&mut vm.rt, SEQUENCE_METHODS);
-    let reversed = make(&mut vm, "reversed", &[source], &[]);
+    let reversed = make(vm, "reversed", &[source], &[]);
     assert_eq!(
         container::iter(&mut vm.rt, reversed).expect("self iterator"),
         reversed
     );
     assert_eq!(
-        method(&mut vm, reversed, "__length_hint__").expect("hint"),
+        method(vm, reversed, "__length_hint__").expect("hint"),
         support::int(4)
     );
-    assert_eq!(next_repr(&mut vm, reversed), "3");
+    assert_eq!(next_repr(vm, reversed), "3");
     fields(&vm.rt, source).set(&vm.rt, 0, support::int(1));
     assert_eq!(
-        method(&mut vm, reversed, "__length_hint__").expect("shrunken hint"),
+        method(vm, reversed, "__length_hint__").expect("shrunken hint"),
         support::int(0)
     );
     // A short len alone does not prevent a successful __getitem__ at the old index.
-    assert_eq!(next_repr(&mut vm, reversed), "2");
+    assert_eq!(next_repr(vm, reversed), "2");
     fields(&vm.rt, source).set(&vm.rt, 1, support::int(1));
     assert!(
         container::next(&mut vm.rt, reversed)
@@ -590,13 +586,13 @@ fn reversed_protocol_and_fallback_hints_shrinking_and_errors() {
             .is_none()
     );
     assert_eq!(
-        method(&mut vm, reversed, "__length_hint__").expect("done hint"),
+        method(vm, reversed, "__length_hint__").expect("done hint"),
         support::int(0)
     );
     let source = reverse_source(&mut vm.rt, FAIL_SEQUENCE_METHODS);
-    let reversed = make(&mut vm, "reversed", &[source], &[]);
-    let result = raw_next(&mut vm, reversed);
-    error(&mut vm, result, "ValueError: getitem failed");
+    let reversed = make(vm, "reversed", &[source], &[]);
+    let result = raw_next(vm, reversed);
+    error(vm, result, "ValueError: getitem failed");
     assert!(
         container::next(&mut vm.rt, reversed)
             .expect("error also exhausts")
@@ -626,11 +622,12 @@ static ROW: MethodDef = MethodDef::method(
 
 #[test]
 fn wide_rows_root_fresh_heap_values_during_every_next_call() {
-    let mut vm = start(Collection::Stress);
+    let mut interp = start(Collection::Stress);
+    let vm = interp.main_context_mut();
     let log = list::from_slice(&mut vm.rt, &[]).expect("events");
     let owners = list::from_slice(&mut vm.rt, &[]).expect("input roots");
     let owners_list = Gc::<list::List>::downcast(owners).expect("list");
-    let items = sequence(&mut vm, &[1, 2]);
+    let items = sequence(vm, &[1, 2]);
     let ty = typeops::new_static_type(
         &mut vm.rt,
         &StaticTypeSpec {
@@ -657,17 +654,17 @@ fn wide_rows_root_fresh_heap_values_during_every_next_call() {
     }
     // `owners` keeps the input vector's references alive. Each yielded list is new,
     // and ONLY the implementation's row scratch roots it across subsequent calls.
-    let zipped = make(&mut vm, "zip", &arguments, &[]);
+    let zipped = make(vm, "zip", &arguments, &[]);
     assert_eq!(
-        next_repr(&mut vm, zipped),
+        next_repr(vm, zipped),
         "([1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1], [1])"
     );
     let callable =
         objects::descr::new_native_function(&mut vm.rt, &ROW, Value::NONE).expect("row function");
     arguments.insert(0, callable);
-    let mapped = make(&mut vm, "map", &arguments, &[]);
+    let mapped = make(vm, "map", &arguments, &[]);
     assert_eq!(
-        next_repr(&mut vm, mapped),
+        next_repr(vm, mapped),
         "([2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2], [2])"
     );
     assert_eq!(list::len(owners_list), 12);
@@ -675,33 +672,35 @@ fn wide_rows_root_fresh_heap_values_during_every_next_call() {
 
 #[test]
 fn reversed_length_hint_errors_leave_iteration_position_intact() {
-    let mut vm = start(Collection::Stress);
+    let mut interp = start(Collection::Stress);
+    let vm = interp.main_context_mut();
     let source = reverse_source(&mut vm.rt, SEQUENCE_METHODS);
-    let reversed = make(&mut vm, "reversed", &[source], &[]);
+    let reversed = make(vm, "reversed", &[source], &[]);
     fields(&vm.rt, source).set(&vm.rt, 0, support::int(-1));
-    let result = method(&mut vm, reversed, "__length_hint__");
-    error(&mut vm, result, "ValueError: __len__() should return >= 0");
-    assert_eq!(next_repr(&mut vm, reversed), "3");
+    let result = method(vm, reversed, "__length_hint__");
+    error(vm, result, "ValueError: __len__() should return >= 0");
+    assert_eq!(next_repr(vm, reversed), "3");
     fields(&vm.rt, source).set(&vm.rt, 0, Value::from_f64(1.5));
-    let result = method(&mut vm, reversed, "__length_hint__");
+    let result = method(vm, reversed, "__length_hint__");
     error(
-        &mut vm,
+        vm,
         result,
         "TypeError: 'float' object cannot be interpreted as an integer",
     );
-    assert_eq!(next_repr(&mut vm, reversed), "2");
+    assert_eq!(next_repr(vm, reversed), "2");
     fields(&vm.rt, source).set(&vm.rt, 0, support::int(4));
     assert_eq!(
-        method(&mut vm, reversed, "__length_hint__").expect("hint"),
+        method(vm, reversed, "__length_hint__").expect("hint"),
         support::int(2)
     );
 }
 
 #[test]
 fn builtin_iterators_are_real_subclassable_immutable_types() {
-    let mut vm = start(Collection::Stress);
+    let mut interp = start(Collection::Stress);
+    let vm = interp.main_context_mut();
     for name in ["enumerate", "zip", "map", "filter", "reversed"] {
-        let base = builtin(&mut vm, name);
+        let base = builtin(vm, name);
         let base = Gc::<Type>::downcast(base).expect("real type");
         assert!(base.has_flags(TypeFlags::BASE_TYPE));
         assert!(base.has_flags(TypeFlags::IMMUTABLE));
@@ -718,7 +717,7 @@ fn builtin_iterators_are_real_subclassable_immutable_types() {
         )
         .expect("subclass");
         let source = reverse_source(&mut vm.rt, SEQUENCE_METHODS);
-        let source_tuple = sequence(&mut vm, &[1, 2]);
+        let source_tuple = sequence(vm, &[1, 2]);
         let int_type = vm.rt.ty(BuiltinType::Int).value(&vm.rt);
         let args: &[Value] = match name {
             "map" => &[int_type, source_tuple],
@@ -733,6 +732,6 @@ fn builtin_iterators_are_real_subclassable_immutable_types() {
             container::iter(&mut vm.rt, iterator).expect("iter is self"),
             iterator
         );
-        let _ = raw_next(&mut vm, iterator).expect("inherited next");
+        let _ = raw_next(vm, iterator).expect("inherited next");
     }
 }

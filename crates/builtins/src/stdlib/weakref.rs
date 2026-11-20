@@ -18,13 +18,9 @@ pub static PROXY_TYPE: TypeKey = TypeKey::new("weakref.ProxyType");
 /// Registry identity of callable weak proxies.
 pub static CALLABLE_PROXY_TYPE: TypeKey = TypeKey::new("weakref.CallableProxyType");
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: native builtins are entered only through a VmThread runtime.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
-    vm(rt)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
         .registered_type(key)
         .expect("_weakref has been initialized")
 }
@@ -35,7 +31,8 @@ fn is_reference(rt: &mut Rt, value: Value) -> bool {
 }
 
 fn is_proxy(rt: &mut Rt, value: Value) -> bool {
-    let vm = vm(rt);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
     vm.is_registered_exact(value, &PROXY_TYPE)
         || vm.is_registered_exact(value, &CALLABLE_PROXY_TYPE)
 }

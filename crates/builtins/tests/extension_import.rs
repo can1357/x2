@@ -127,12 +127,13 @@ fn run(program: &str, gc_stress: bool) {
     ] {
         std::fs::write(root.join(name), text).expect("fixture file");
     }
-    let mut vm = support::start(support::config(vm::Driver::Match, false, gc_stress));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    let unit = support::compile(&mut vm, program, "<extension import>");
+    let mut interp = support::start(support::config(vm::Driver::Match, false, gc_stress));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    let unit = support::compile(vm, program, "<extension import>");
     let code = vm
         .load_code(&unit)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     let globals = dict::new(&mut vm.rt).expect("globals");
     let dictionary = Gc::<Dict>::exact(globals).expect("dict");
     for (name, value) in [
@@ -144,8 +145,8 @@ fn run(program: &str, gc_stress: bool) {
         dict::setitem(&mut vm.rt, dictionary, name, value).expect("global");
     }
     let builtins = vm.builtins();
-    let func = function::new(&mut vm, code, globals, builtins).expect("function");
-    call::run_with_locals(&mut vm, func, globals)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    let func = function::new(vm, code, globals, builtins).expect("function");
+    call::run_with_locals(vm, func, globals)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     let _ = std::fs::remove_dir_all(root);
 }

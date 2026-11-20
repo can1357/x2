@@ -5,11 +5,12 @@ mod support;
 use objects::dict;
 use vm::{Driver, VmThread, call, function};
 
-fn interpreter(driver: Driver) -> Box<VmThread> {
-    let mut vm = support::start(support::config(driver, false, true));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm::import::register_native(&mut vm, "marshal", builtins::stdlib::marshal::init);
-    vm
+fn interpreter(driver: Driver) -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(driver, false, true));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    vm::import::register_native(vm, "marshal", builtins::stdlib::marshal::init);
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) {
@@ -25,9 +26,10 @@ fn run(vm: &mut VmThread, source: &str) {
 
 #[test]
 fn versions_zero_through_two_match_cpython_bytes_exactly() {
-    let mut vm = interpreter(Driver::Match);
+    let mut interp = interpreter(Driver::Match);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import marshal
 assert marshal.version == 6
@@ -101,9 +103,10 @@ assert marshal.dumps(slice(1, 4, 2), 6) == marshal.dumps(slice(1, 4, 2), 5)
 
 #[test]
 fn legacy_float_formatting_keeps_all_seventeen_significant_digits() {
-    let mut vm = interpreter(Driver::Match);
+    let mut interp = interpreter(Driver::Match);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import marshal
 cases = [
@@ -132,9 +135,10 @@ for version in range(6):
 #[test]
 fn references_recursive_containers_and_cpython_reference_records() {
     for driver in [Driver::Match, Driver::Threaded] {
-        let mut vm = interpreter(driver);
+        let mut interp = interpreter(driver);
+        let vm = interp.main_context_mut();
         run(
-            &mut vm,
+            vm,
             r"
 import marshal
 for version in [3, 4, 5]:
@@ -173,9 +177,10 @@ assert marshal.loads(bytes.fromhex('490000000001000000')) == 4294967296
 
 #[test]
 fn ascii_interned_strings_unicode_bytes_and_version_five_slices() {
-    let mut vm = interpreter(Driver::Match);
+    let mut interp = interpreter(Driver::Match);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import marshal
 import sys
@@ -208,9 +213,10 @@ for value in [slice(None), slice(1, 4, 2), slice('a b', [3], None)]:
 
 #[test]
 fn buffer_exports_are_retained_across_argument_conversion_and_released() {
-    let mut vm = interpreter(Driver::Match);
+    let mut interp = interpreter(Driver::Match);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import marshal
 data = bytearray(b'N')
@@ -248,9 +254,10 @@ assert type(marshal.loads(marshal.dumps(bytearray(b'ab')))) is bytes
 
 #[test]
 fn malformed_data_reports_cpython_exception_classes_and_messages() {
-    let mut vm = interpreter(Driver::Match);
+    let mut interp = interpreter(Driver::Match);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import marshal
 cases = [
@@ -294,9 +301,10 @@ assert marshal.loads(bytes.fromhex('7b4e30')) == {}
 
 #[test]
 fn binary_file_protocol_is_lazy_exact_and_returns_write_result() {
-    let mut vm = interpreter(Driver::Match);
+    let mut interp = interpreter(Driver::Match);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import marshal
 events = []
@@ -363,9 +371,10 @@ except ValueError as error:
 
 #[test]
 fn argument_errors_code_objects_and_conversion_order() {
-    let mut vm = interpreter(Driver::Match);
+    let mut interp = interpreter(Driver::Match);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import marshal
 cases = [
@@ -428,9 +437,10 @@ except ValueError as error:
 
 #[test]
 fn marshal_depth_limit_uses_python_depth_not_the_rust_stack() {
-    let mut vm = interpreter(Driver::Match);
+    let mut interp = interpreter(Driver::Match);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import marshal
 value = None

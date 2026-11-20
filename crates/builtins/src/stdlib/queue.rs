@@ -35,11 +35,6 @@ const BASIC_SIZE: usize = 72;
 /// The consumed prefix is dropped once it is this long and at least half the list.
 const COMPACT_AFTER: usize = 64;
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: builtins native functions run on their enclosing VmThread runtime.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn field(rt: &Rt, this: Value, index: usize) -> Value {
     rt.fields(this).expect("SimpleQueue instance").get(index)
 }
@@ -82,7 +77,8 @@ fn set_head(rt: &Rt, this: Value, head: usize) {
 
 /// Raises `_queue.Empty()`.
 fn empty_error(rt: &mut Rt) -> objects::Raised {
-    let class = vm(rt)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let class = unsafe { VmThread::from_rt(rt) }
         .registered_type(&EMPTY_TYPE)
         .expect("_queue initialized")
         .value(rt);

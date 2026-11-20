@@ -370,7 +370,7 @@ fn bytes_init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
         if shared {
             initial
         } else {
-            rt.consts.empty_bytes
+            rt.shared().consts.empty_bytes
         },
     );
     binary(&this).allocated.set(0);
@@ -487,14 +487,14 @@ fn bytes_read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let stream = receiver(rt, &this)?;
     let limit = count(rt, optional(args))?;
     let data = bytes_take(rt, this, stream, limit, false)?;
-    Ok(data.unwrap_or(rt.consts.empty_bytes))
+    Ok(data.unwrap_or_else(|| rt.shared().consts.empty_bytes))
 }
 /// `BytesIO.readline(size)`.
 fn bytes_readline(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let stream = receiver(rt, &this)?;
     let limit = count(rt, optional(args))?;
     let data = bytes_take(rt, this, stream, limit, true)?;
-    Ok(data.unwrap_or(rt.consts.empty_bytes))
+    Ok(data.unwrap_or_else(|| rt.shared().consts.empty_bytes))
 }
 /// `BytesIO.readlines(size)`, CPython's `_io_BytesIO_readlines_impl`: lines read directly (a
 /// subclass's `readline` and `__next__` are not consulted) until their total length reaches
@@ -596,7 +596,7 @@ fn bytes_readinto(rt: &mut Rt, this: Value, target: Value) -> PyResult<Value> {
 /// `BytesIO.write(b)`: exact bytes and bytearrays are copied straight from their payload; any
 /// other source (or a stream with live views, which may be unreachable ones to collect first)
 /// is pinned through the buffer protocol for the copy.
-fn bytes_write(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
+fn bytes_write(rt: &mut Rt, this: Value, source: Value, from_frame: bool) -> PyResult<Value> {
     let stream = receiver(rt, &this)?;
     let shared =
         Gc::<bytes::Bytes>::downcast(source).filter(|_| rt.is_exact(source, BuiltinType::Bytes));
@@ -612,7 +612,7 @@ fn bytes_write(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
             bytes::len(source).unwrap_or(0),
         ),
         _ => {
-            let result = bytes_write_export(rt, this, source);
+            let result = bytes_write_export(rt, this, source, from_frame);
             super::sync_payload::<BytesIo>(rt, this)?;
             return result;
         }
@@ -647,7 +647,7 @@ fn bytes_write(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
     // Nothing below allocates or runs Python, so the payload stays put; the owned-memory
     // charge changes only with the vector's capacity.
     let capacity = stream.storage.data.borrow().capacity();
-    let result = bytes_write_span(stream, input);
+    let result = bytes_write_span::<false>(stream, input);
     if stream.storage.data.borrow().capacity() != capacity {
         super::sync_payload::<BytesIo>(rt, this)?;
     }
@@ -663,15 +663,23 @@ fn write_error(rt: &mut Rt, (exception, message): (Exc, &'static str)) -> object
         rt.raise(exception, message)
     }
 }
-fn bytes_write_export(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
-    // Unreachable views of this stream give their exports back first (ADR 0120); the
-    // source's own export, taken next, still counts in `bytes_write_span`.
-    binary(&this).storage.exports.held(rt);
+fn bytes_write_export(
+    rt: &mut Rt,
+    this: Value,
+    source: Value,
+    from_frame: bool,
+) -> PyResult<Value> {
+    // Reclaim unreachable views before acquiring the source, which can run Python and
+    // may itself pin this stream (ADR 0120). No data pointer is live yet.
+    binary(&this)
+        .storage
+        .exports
+        .held_with_major(rt, |rt| collect_write_exports(rt, from_frame));
     buffer::with_contiguous_export(rt, source, |rt, span| {
         // SAFETY: `span` is pinned for this call; no Python runs while copying its bytes.
         let input = unsafe { &*span };
         let length = input.len();
-        let result = bytes_write_span(binary(&this), input);
+        let result = bytes_write_span::<true>(binary(&this), input);
         // Charge growth before exporting code's release callback can run.
         super::sync_payload::<BytesIo>(rt, this)?;
         if let Err(error) = result {
@@ -681,13 +689,31 @@ fn bytes_write_export(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value
     })
 }
 
-fn bytes_write_span(stream: &BytesIo, input: &[u8]) -> Result<(), (Exc, &'static str)> {
+#[cold]
+fn collect_write_exports(rt: &mut Rt, from_frame: bool) {
+    if from_frame {
+        // SAFETY: only direct bytecode dispatch passes `true`, so Rt belongs to a VmThread.
+        let floor = unsafe { VmThread::from_rt(rt) }.untraced_driver_native_sp();
+        if !floor.is_null() {
+            // SAFETY: the published call window roots receiver and source. The direct call
+            // has neither acquired a buffer nor invoked callbacks, and no trace is running.
+            unsafe { rt.heap_mut().collect_at_native_floor(floor) };
+            return;
+        }
+    }
+    rt.collect();
+}
+
+fn bytes_write_span<const CHECK_EXPORTS: bool>(
+    stream: &BytesIo,
+    input: &[u8],
+) -> Result<(), (Exc, &'static str)> {
     let length = input.len();
     // Keep the export alive until the copy is complete. In particular, a source
     // exporting this very stream must prohibit a write even when it is empty.
     if stream.closed.get() {
         Err((Exc::ValueError, "I/O operation on closed file."))
-    } else if stream.storage.exports.active() != 0 {
+    } else if CHECK_EXPORTS && stream.storage.exports.active() != 0 {
         Err((
             Exc::BufferError,
             "Existing exports of data: object cannot be re-sized",
@@ -856,7 +882,7 @@ unsafe fn export_bytes(rt: &mut Rt, this: Value, _: BufferFlags) -> PyResult<Buf
     // writes through BytesIO; memoryview alone mutates these bytes while exported.
     Ok(unsafe { BufferExport::bytes(pointer, length, BufferAccess::Writable, Some(lease)) })
 }
-static BUFFER_PROCS: BufferProcs = BufferProcs { get: export_bytes };
+static BUFFER_PROCS: BufferProcs = BufferProcs::new(export_bytes);
 fn buffer_new(rt: &mut Rt, _: Value, _: &[Value], _: Value) -> PyResult<Value> {
     Err(rt.raise(
         Exc::TypeError,
@@ -1490,7 +1516,7 @@ static BYTES_METHODS: &[MethodDef] = &[
     MethodDef::method("__next__", NativeFn::NoArgs(bytes_next)),
     MethodDef::method("readinto", io_onearg!(BytesIo, bytes_readinto)),
     MethodDef::method("readinto1", io_onearg!(BytesIo, bytes_readinto)),
-    MethodDef::method("write", NativeFn::OneArg(bytes_write)),
+    MethodDef::method("write", NativeFn::OneArgWithFrameOrigin(bytes_write)),
     MethodDef::method(
         "seek",
         NativeFn::Positional {

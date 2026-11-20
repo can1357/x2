@@ -1,6 +1,6 @@
 //! Lazy builtin iterator types; their private state uses GC-traced `Instance` fields.
 
-use abi::{RootRange, Value};
+use abi::{Value, rooted};
 use objects::tuple::{self, Tuple};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
@@ -9,10 +9,8 @@ use objects::{
 };
 use vm::{TypeKey, VmThread};
 
-/// Registry identity of the builtin `enumerate` type.
-pub static ENUMERATE_TYPE: TypeKey = TypeKey::new("enumerate");
-/// Registry identity of the builtin `zip` type.
-pub static ZIP_TYPE: TypeKey = TypeKey::new("zip");
+use vm::dunder::iter_rows::{AUX_FIELD, SOURCE_FIELD};
+pub use vm::dunder::iter_rows::{ENUMERATE_TYPE, ZIP_TYPE};
 // `map` and `filter` loops call their Python function as a frame of the interpreter
 // (`vm::dunder::iter_call`), which knows the two types and their fields: `SOURCE` and `AUX`
 // below are `MAP_SOURCES_FIELD`/`FILTER_SOURCE_FIELD` and `MAP_FUNCTION_FIELD`/
@@ -23,8 +21,8 @@ pub static REVERSED_TYPE: TypeKey = TypeKey::new("reversed");
 
 // Field zero is the iterator (or iterator tuple, or reversed sequence). Field one is
 // the count, callable, or reverse index; zip uses it for strict, map uses field two.
-const SOURCE: usize = 0;
-const AUX: usize = 1;
+const SOURCE: usize = SOURCE_FIELD as usize;
+const AUX: usize = AUX_FIELD as usize;
 const STRICT: usize = 2;
 
 /// Adds the five subclassable iterator types to the builtins module.
@@ -176,30 +174,6 @@ const fn iterator_self(_rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(this)
 }
 
-// Keep common small zip/map calls entirely on the stack. Large arities need a rooted
-// buffer, but neither its allocation nor its rooting is repeated for each input item.
-fn with_values<R>(
-    rt: &mut Rt,
-    count: usize,
-    body: impl FnOnce(&mut Rt, &mut [Value]) -> PyResult<R>,
-) -> PyResult<R> {
-    let mut local = [Value::NONE; 8];
-    let mut heap;
-    let values = if count <= local.len() {
-        &mut local[..count]
-    } else {
-        heap = vec![Value::NONE; count];
-        &mut heap[..]
-    };
-    let mut roots = RootRange::new(values.as_ptr(), values.len());
-    // SAFETY: the range and its fixed-length storage live until unlinked below.
-    unsafe { rt.th.link_roots(&raw mut roots) };
-    let result = body(rt, values);
-    // SAFETY: linked above; every error path also reaches this unlink.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
-    result
-}
-
 fn enumerate_arity(rt: &mut Rt, count: usize) -> Raised {
     rt.raise(
         Exc::TypeError,
@@ -327,43 +301,48 @@ fn enumerate_subclass_args(rt: &mut Rt, args: &[Value], names: Value) -> PyResul
 
 /// Advances an `enumerate` into `out` (`[count, item]`, rooted by the caller, so both stay
 /// alive while the next count is allocated); false once the source is exhausted.
-fn enumerate_step(rt: &mut Rt, this: Value, out: &mut [Value]) -> PyResult<bool> {
+fn enumerate_step(rt: &mut Rt, this: Value, out: &[core::cell::Cell<Value>; 2]) -> PyResult<bool> {
     let source = field(rt, this, SOURCE);
     let Some(item) = source_next(rt, source)? else {
         return Ok(false);
     };
-    out[1] = item;
+    out[1].set(item);
     // Read after next(): the source may have re-entered this enumerate.
     let count = field(rt, this, AUX);
-    out[0] = count;
+    out[0].set(count);
     let one = Value::int(1).expect("one");
     let immediate = if count.is_int() {
         count.int_add(one)
     } else {
         None
     };
-    let next = match immediate {
-        Some(value) => value,
-        None => number::binary_op(rt, BinOp::Add, count, one)?,
-    };
-    set(rt, this, AUX, next);
+    if let Some(next) = immediate {
+        if !instance::set_immediate_field(this, AUX as u32, next) {
+            set(rt, this, AUX, next);
+        }
+    } else {
+        let next = number::binary_op(rt, BinOp::Add, count, one)?;
+        set(rt, this, AUX, next);
+    }
     Ok(true)
 }
 
 fn enumerate_next(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
-    with_values(rt, 2, |rt, values| {
-        if !enumerate_step(rt, this, values)? {
+    rooted(rt, 2, |rt, values| {
+        let row = values.cells().try_into().expect("two scratch slots");
+        if !enumerate_step(rt, this, row)? {
             return Ok(None);
         }
         tuple::from_slice(rt, values).map(Some)
     })
 }
 
-fn enumerate_into(rt: &mut Rt, this: Value, out: &mut [Value]) -> Option<PyResult<bool>> {
-    if out.len() != 2 {
-        return None;
-    }
-    Some(enumerate_step(rt, this, out))
+fn enumerate_into(
+    rt: &mut Rt,
+    this: Value,
+    out: &mut abi::RootSlots<'_>,
+) -> Option<PyResult<bool>> {
+    Some(enumerate_step(rt, this, out.cells().try_into().ok()?))
 }
 
 fn enumerate_dunder_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -401,9 +380,9 @@ fn strict_args(rt: &mut Rt, name: &str, args: &[Value], names: Value) -> PyResul
 }
 
 fn iterators(rt: &mut Rt, inputs: &[Value]) -> PyResult<Value> {
-    with_values(rt, inputs.len(), |rt, values| {
-        for (slot, &input) in values.iter_mut().zip(inputs) {
-            *slot = container::iter(rt, input)?;
+    rooted(rt, inputs.len(), |rt, values| {
+        for (slot, &input) in values.cells().iter().zip(inputs) {
+            slot.set(container::iter(rt, input)?);
         }
         tuple::from_slice(rt, values)
     })
@@ -451,14 +430,14 @@ fn row(
     sources: Gc<Tuple>,
     strict: Value,
     name: &str,
-    values: &mut [Value],
+    values: &mut abi::RootSlots<'_>,
 ) -> PyResult<bool> {
     if values.is_empty() {
         return Ok(false);
     }
     for i in 0..values.len() {
         match source_next(rt, tuple::item(sources, i)) {
-            Ok(Some(value)) => values[i] = value,
+            Ok(Some(value)) => values.set(i, value),
             Ok(None) if strict == Value::FALSE => return Ok(false),
             Err(raised) if strict == Value::FALSE => return Err(raised),
             Err(raised) if !rt.catch(Exc::StopIteration) => return Err(raised),
@@ -481,7 +460,7 @@ fn row(
 fn zip_next(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
     let sources = Gc::<Tuple>::downcast(field(rt, this, SOURCE)).expect("zip iterators tuple");
     let strict = field(rt, this, AUX);
-    with_values(rt, tuple::len(sources), |rt, values| {
+    rooted(rt, tuple::len(sources), |rt, values| {
         if !row(rt, sources, strict, "zip", values)? {
             return Ok(None);
         }
@@ -490,7 +469,7 @@ fn zip_next(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
 }
 
 // The caller roots `out`, so the row is gathered there directly.
-fn zip_into(rt: &mut Rt, this: Value, out: &mut [Value]) -> Option<PyResult<bool>> {
+fn zip_into(rt: &mut Rt, this: Value, out: &mut abi::RootSlots<'_>) -> Option<PyResult<bool>> {
     let sources = Gc::<Tuple>::downcast(field(rt, this, SOURCE)).expect("zip iterators tuple");
     if out.len() != tuple::len(sources) {
         return None;
@@ -507,7 +486,7 @@ fn zip_dunder_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn map_next(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
     let sources = Gc::<Tuple>::downcast(field(rt, this, SOURCE)).expect("map iterators tuple");
     let strict = field(rt, this, STRICT);
-    with_values(rt, tuple::len(sources), |rt, values| {
+    rooted(rt, tuple::len(sources), |rt, values| {
         if !row(rt, sources, strict, "map", values)? {
             return Ok(None);
         }
@@ -566,12 +545,12 @@ fn filter_next(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
     let source = field(rt, this, SOURCE);
     let predicate = field(rt, this, AUX);
     // The item stays rooted while the predicate and `__bool__` run.
-    with_values(rt, 1, |rt, slot| {
+    rooted(rt, 1, |rt, slot| {
         loop {
             let Some(item) = source_next(rt, source)? else {
                 return Ok(None);
             };
-            slot[0] = item;
+            slot.set(0, item);
             let truth = if predicate.is_none()
                 || predicate == rt.ty(objects::BuiltinType::Bool).value(rt)
             {
@@ -678,12 +657,12 @@ fn reduce_value(
     items: &[Value],
     state: Option<Value>,
 ) -> PyResult<Value> {
-    with_values(rt, 3, |rt, values| {
-        values[0] = rt.type_of(this).value(rt);
-        values[1] = tuple::from_slice(rt, items)?;
+    rooted(rt, 3, |rt, values| {
+        values.set(0, rt.type_of(this).value(rt));
+        values.set(1, tuple::from_slice(rt, items)?);
         match state {
             Some(state) => {
-                values[2] = state;
+                values.set(2, state);
                 tuple::from_slice(rt, values)
             }
             None => tuple::from_slice(rt, &values[..2]),
@@ -708,8 +687,8 @@ fn enumerate_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn zip_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let items = sources_with(rt, this, None);
     let state = (field(rt, this, AUX) == Value::TRUE).then_some(Value::TRUE);
-    with_values(rt, items.len(), |rt, values| {
-        values.copy_from_slice(&items);
+    rooted(rt, items.len(), |rt, values| {
+        values.copy_from_slice(0, &items);
         reduce_value(rt, this, values, state)
     })
 }
@@ -723,8 +702,8 @@ fn zip_setstate(rt: &mut Rt, this: Value, state: Value) -> PyResult<Value> {
 fn map_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let items = sources_with(rt, this, Some(field(rt, this, AUX)));
     let state = (field(rt, this, STRICT) == Value::TRUE).then_some(Value::TRUE);
-    with_values(rt, items.len(), |rt, values| {
-        values.copy_from_slice(&items);
+    rooted(rt, items.len(), |rt, values| {
+        values.copy_from_slice(0, &items);
         reduce_value(rt, this, values, state)
     })
 }
@@ -745,8 +724,8 @@ fn reversed_reduce(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let index = field(rt, this, AUX);
     if source.is_none() || int::is_negative(index) {
         // CPython's `reversed_reduce`: an exhausted iterator rebuilds as `reversed(())`.
-        return with_values(rt, 1, |rt, values| {
-            values[0] = objects::tuple::from_slice(rt, &[])?;
+        return rooted(rt, 1, |rt, values| {
+            values.set(0, objects::tuple::from_slice(rt, &[])?);
             reduce_value(rt, this, values, None)
         });
     }

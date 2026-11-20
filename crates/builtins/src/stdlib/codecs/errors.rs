@@ -1,12 +1,12 @@
 //! Unicode error policy objects and the per-interpreter error-handler registry.
 
-use abi::Value;
+use abi::{RootRange, Value};
 use objects::codec_registry::{CodecFamily, Direction, ErrorHandler, ErrorRoute};
 use objects::string::Str;
 use objects::tuple::Tuple;
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, bytes, call, container,
-    descr, dict, mro, number, string, tuple,
+    descr, dict, exceptions, int, mro, number, string, tuple,
 };
 use std::fmt::Write;
 use vm::VmThread;
@@ -164,18 +164,40 @@ fn parse_result(rt: &mut Rt, result: Value, exception: Value) -> PyResult<(Value
     let position = tuple::item(result, 1);
     let valid_replacement = Gc::<Str>::downcast(replacement).is_some()
         || (!is_decode && Gc::<bytes::Bytes>::downcast(replacement).is_some());
-    if !valid_replacement || !rt.has_type_flags(position, TypeFlags::INT_SUBCLASS) {
+    if !valid_replacement || (!is_decode && !rt.has_type_flags(position, TypeFlags::INT_SUBCLASS)) {
         return Err(rt.raise(Exc::TypeError, message));
     }
-    let position = number::index_isize(rt, position, Some(Exc::OverflowError))?;
-    let object = get_attr(rt, exception, "object")?;
-    // The data's own length, as CPython's: a `str` subclass's `__len__` is not consulted.
-    let length = match Gc::<Str>::downcast(object) {
-        Some(text) => string::len(text),
-        None => match bytes::len(object) {
-            Some(length) => length,
-            None => container::len(rt, object)?,
-        },
+    let (position, length) = if is_decode {
+        // __index__ can execute Python and change the exception's input again.
+        let roots = [exception, replacement];
+        let mut range = RootRange::new(roots.as_ptr(), roots.len());
+        // SAFETY: the roots and range stay in place until the unlink below.
+        unsafe { rt.thread_mut().link_roots(&raw mut range) };
+        let position = number::index(rt, position);
+        // SAFETY: linked above, even if the conversion failed.
+        unsafe { rt.thread_mut().unlink_roots(&raw mut range) };
+        let position = int::to_i64(position?)
+            .and_then(|n| isize::try_from(n).ok())
+            .ok_or_else(|| {
+                rt.raise(
+                    Exc::OverflowError,
+                    "Python int too large to convert to C ssize_t",
+                )
+            })?;
+        let source = exceptions::decode_error_object(rt, exception)?;
+        (position, bytes::as_bytes(&source).len())
+    } else {
+        let position = number::index_isize(rt, position, Some(Exc::OverflowError))?;
+        let object = get_attr(rt, exception, "object")?;
+        // Use the data's own length, without calling __len__ on a str subclass.
+        let length = match Gc::<Str>::downcast(object) {
+            Some(text) => string::len(text),
+            None => match bytes::len(object) {
+                Some(length) => length,
+                None => container::len(rt, object)?,
+            },
+        };
+        (position, length)
     };
     let adjusted = if position < 0 {
         length as i128 + position as i128

@@ -19,14 +19,15 @@ const NATIVE: &[(&str, Init)] = &[
     ("_posixshmem", builtins::stdlib::posixshmem::init),
 ];
 
-fn interpreter() -> Box<VmThread> {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install_with_options(&mut vm, &builtins::InstallOptions::default())
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+fn interpreter() -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install_with_options(vm, &builtins::InstallOptions::default())
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     for (name, init) in NATIVE {
-        vm::import::register_native(&mut vm, name, *init);
+        vm::import::register_native(vm, name, *init);
     }
-    vm
+    interp
 }
 
 /// Runs `source` as `__main__`, compiled with `filename`; `stress` collects at every
@@ -217,13 +218,15 @@ view.release()
 
 #[test]
 fn file_and_anonymous_maps_and_shared_memory_match_cpython() {
-    let mut vm = interpreter();
-    run(&mut vm, PROGRAM, "/mmap-tests.py", gc::Stress::Off);
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
+    run(vm, PROGRAM, "/mmap-tests.py", gc::Stress::Off);
 }
 
 #[test]
 fn exports_outlive_the_map_under_collection_stress() {
-    let mut vm = interpreter();
-    run(&mut vm, "import mmap\n", "/mmap-import.py", gc::Stress::Off);
-    run(&mut vm, STRESS, "/mmap-stress.py", gc::Stress::On);
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
+    run(vm, "import mmap\n", "/mmap-import.py", gc::Stress::Off);
+    run(vm, STRESS, "/mmap-stress.py", gc::Stress::On);
 }

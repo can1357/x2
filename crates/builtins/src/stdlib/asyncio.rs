@@ -381,17 +381,13 @@ fn module_attr(rt: &mut Rt, module: Value, name: &'static str) -> PyResult<Value
 
 // ---- small helpers ------------------------------------------------------------------------
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: every native entry point is installed in a VmThread runtime.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 const fn small(value: i64) -> Value {
     Value::int(value).expect("small counters are immediate ints")
 }
 
 fn helper(rt: &mut Rt, index: usize) -> Value {
-    let helpers = vm(rt).state(&HELPERS);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let helpers = unsafe { VmThread::from_rt(rt) }.state(&HELPERS);
     tuple::item(
         Gc::<tuple::Tuple>::exact(helpers).expect("_asyncio helpers installed"),
         index,
@@ -404,7 +400,10 @@ fn helper_class(rt: &mut Rt, index: usize) -> Gc<Type> {
 }
 
 fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
-    vm(rt).registered_type(key).expect("_asyncio initialized")
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(key)
+        .expect("_asyncio initialized")
 }
 
 fn get(rt: &Rt, this: Value, index: usize) -> Value {
@@ -543,7 +542,8 @@ fn is_subclass_instance(rt: &mut Rt, value: Value, key: &'static TypeKey) -> boo
 }
 
 fn is_exact(rt: &mut Rt, value: Value, key: &'static TypeKey) -> bool {
-    vm(rt).is_registered_exact(value, key)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.is_registered_exact(value, key)
 }
 
 /// `Future_CheckExact || Task_CheckExact`.
@@ -610,7 +610,8 @@ fn iter_send(rt: &mut Rt, coro: Value) -> PyResult<Sent> {
     if let Some(object) = AnyGen::downcast(coro)
         && object.kind() != GenKind::AsyncGenerator
     {
-        return generator::send(vm(rt), object, Value::NONE);
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        return generator::send(unsafe { VmThread::from_rt(rt) }, object, Value::NONE);
     }
     let result = match rt.type_of(coro).slot(Slot::Next) {
         Some(next) => call::call_method_value(rt, next, coro, &[], Value::NONE),
@@ -627,7 +628,8 @@ fn coro_throw(rt: &mut Rt, coro: Value, exc: Value) -> PyResult<Sent> {
     if let Some(object) = AnyGen::downcast(coro)
         && object.kind() != GenKind::AsyncGenerator
     {
-        return generator::throw_args(vm(rt), object, &[exc]);
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        return generator::throw_args(unsafe { VmThread::from_rt(rt) }, object, &[exc]);
     }
     match call_attr(rt, coro, N_THROW, &[exc], Value::NONE) {
         Ok(value) => Ok(Sent::Yielded(value)),
@@ -636,7 +638,8 @@ fn coro_throw(rt: &mut Rt, coro: Value, exc: Value) -> PyResult<Sent> {
 }
 
 fn running_loop(rt: &mut Rt) -> Option<Value> {
-    let running = vm(rt).state(&RUNNING_LOOP);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let running = unsafe { VmThread::from_rt(rt) }.state(&RUNNING_LOOP);
     (!running.is_unbound() && !running.is_none()).then_some(running)
 }
 
@@ -787,7 +790,8 @@ fn soon_parts(rt: &mut Rt, event_loop: Value) -> PyResult<Option<Gc<tuple::Tuple
         return Ok(None);
     }
     let type_value = ty.value(rt);
-    let cached = Gc::<tuple::Tuple>::exact(vm(rt).state(&SOON));
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let cached = Gc::<tuple::Tuple>::exact(unsafe { VmThread::from_rt(rt) }.state(&SOON));
     if let Some(parts) = cached
         && tuple::item(parts, SOON_LOOP_TYPE) == type_value
         && tuple::item(parts, SOON_LOOP_VERSION) == small(i64::from(version))
@@ -841,7 +845,8 @@ fn soon_parts(rt: &mut Rt, event_loop: Value) -> PyResult<Option<Gc<tuple::Tuple
     parts[SOON_LOOP_SHADOW] = small(shadow);
     parts[SOON_KEYS..SOON_COUNT].fill(small(0));
     let value = tuple::from_slice(rt, &parts)?;
-    vm(rt).set_state(&SOON, value);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(&SOON, value);
     Ok(Gc::<tuple::Tuple>::exact(value))
 }
 
@@ -927,7 +932,8 @@ fn cache_loop_state(rt: &mut Rt, event_loop: Value, parts: Gc<tuple::Tuple>) -> 
         values[SOON_STATE_AT + which] = small(code);
     }
     let value = tuple::from_slice(rt, &values)?;
-    vm(rt).set_state(&SOON, value);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(&SOON, value);
     Ok(())
 }
 
@@ -949,7 +955,8 @@ fn call_soon_stock(
     let Some(context) = ctx.filter(|context| !context.is_none()) else {
         return Ok(false);
     };
-    if vm(rt).tracing_active() {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    if unsafe { VmThread::from_rt(rt) }.tracing_active() {
         return Ok(false);
     }
     let Some(parts) = soon_parts(rt, event_loop)? else {
@@ -990,7 +997,8 @@ fn call_soon_stock(
     if !(cached && hit) && tuple::item(parts, SOON_KEYS).as_int() >= 0 {
         cache_loop_state(rt, event_loop, parts)?;
     }
-    if !vm(rt).is_registered_exact(ready, &super::collections::DEQUE) {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    if !unsafe { VmThread::from_rt(rt) }.is_registered_exact(ready, &super::collections::DEQUE) {
         return Ok(false);
     }
     let args = match arg {
@@ -1789,7 +1797,8 @@ fn throw_exception(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     let value = args.get(1).copied().filter(|value| !value.is_none());
     let traceback = args.get(2).copied().filter(|tb| !tb.is_none());
     if let Some(tb) = traceback
-        && !vm(rt).is_registered_exact(tb, &vm::traceback::TRACEBACK_TYPE)
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        && !unsafe { VmThread::from_rt(rt) }.is_registered_exact(tb, &vm::traceback::TRACEBACK_TYPE)
     {
         return Err(rt.raise(Exc::TypeError, "throw() third argument must be a traceback"));
     }
@@ -1854,11 +1863,13 @@ fn not_running_loop(rt: &mut Rt, event_loop: Value) -> Raised {
 
 /// True when `event_loop` is this thread's running loop (`NULL` matching nothing).
 fn is_running_loop(rt: &mut Rt, event_loop: Value) -> bool {
-    vm(rt).state(&RUNNING_LOOP) == event_loop
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.state(&RUNNING_LOOP) == event_loop
 }
 
 fn running_task(rt: &mut Rt) -> Option<Value> {
-    let task = vm(rt).state(&RUNNING_TASK);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let task = unsafe { VmThread::from_rt(rt) }.state(&RUNNING_TASK);
     (!task.is_unbound()).then_some(task)
 }
 
@@ -1877,7 +1888,8 @@ fn enter_task(rt: &mut Rt, event_loop: Value, task: Value) -> PyResult<()> {
             ),
         ));
     }
-    vm(rt).set_state(&RUNNING_TASK, task);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(&RUNNING_TASK, task);
     Ok(())
 }
 
@@ -1897,7 +1909,8 @@ fn leave_task(rt: &mut Rt, event_loop: Value, task: Value) -> PyResult<()> {
             ),
         ));
     }
-    vm(rt).set_state(&RUNNING_TASK, Value::UNBOUND);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(&RUNNING_TASK, Value::UNBOUND);
     Ok(())
 }
 
@@ -1908,25 +1921,29 @@ fn swap_current_task(rt: &mut Rt, event_loop: Value, task: Value) -> PyResult<Va
     }
     let previous = running_task(rt).unwrap_or(Value::NONE);
     let stored = if task.is_none() { Value::UNBOUND } else { task };
-    vm(rt).set_state(&RUNNING_TASK, stored);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(&RUNNING_TASK, stored);
     Ok(previous)
 }
 
 // ---- the task registry --------------------------------------------------------------------
 
 fn registry(rt: &mut Rt) -> WeakListId {
-    let tasks = vm(rt).state(&TASKS);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let tasks = unsafe { VmThread::from_rt(rt) }.state(&TASKS);
     WeakListId::from_index(usize::try_from(tasks.as_int()).expect("_asyncio task registry"))
 }
 
 fn next_counter(rt: &mut Rt, key: &'static StateKey) -> i64 {
-    let current = vm(rt).state(key);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let current = unsafe { VmThread::from_rt(rt) }.state(key);
     let next = if current.is_int() {
         current.as_int() + 1
     } else {
         1
     };
-    vm(rt).set_state(key, small(next));
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(key, small(next));
     next
 }
 
@@ -2209,7 +2226,8 @@ fn eager_start(rt: &mut Rt, task: Value) -> PyResult<()> {
     let previous = swap_current_task(rt, event_loop, task)?;
     register_task(rt, task);
     let context = get(rt, task, T_CONTEXT);
-    if contextvars::capi_context_enter(vm(rt), context).is_err() {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    if contextvars::capi_context_enter(unsafe { VmThread::from_rt(rt) }, context).is_err() {
         let saved = rt.take_exception();
         set_flag(rt, task, LOG_DESTROY_PENDING, false);
         refresh_finalizer(rt, task);
@@ -2224,7 +2242,8 @@ fn eager_start(rt: &mut Rt, task: Value) -> PyResult<()> {
     let swapped = swap_current_task(rt, event_loop, previous)
         .is_err()
         .then(|| rt.take_exception());
-    let exited = contextvars::capi_context_exit(vm(rt), context)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let exited = contextvars::capi_context_exit(unsafe { VmThread::from_rt(rt) }, context)
         .is_err()
         .then(|| rt.take_exception());
     if fut_state(rt, task) != PENDING {
@@ -2597,7 +2616,8 @@ fn set_running_loop(rt: &mut Rt, _module: Value, event_loop: Value) -> PyResult<
     } else {
         event_loop
     };
-    vm(rt).set_state(&RUNNING_LOOP, stored);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.set_state(&RUNNING_LOOP, stored);
     Ok(Value::NONE)
 }
 
@@ -2763,7 +2783,12 @@ fn current_task(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> Py
     if is_running_loop(rt, event_loop) {
         return Ok(running_task(rt).unwrap_or(Value::NONE));
     }
-    let task = vm(rt).thread_state_where(&RUNNING_LOOP, event_loop, &RUNNING_TASK);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let task = unsafe { VmThread::from_rt(rt) }.thread_state_where(
+        &RUNNING_LOOP,
+        event_loop,
+        &RUNNING_TASK,
+    );
     Ok(task
         .filter(|task| !task.is_unbound())
         .unwrap_or(Value::NONE))
@@ -3049,8 +3074,8 @@ const DOC_FUTURE_ADD_TO_AWAITED_BY: &str = "future_add_to_awaited_by($module, fu
 const DOC_FUTURE_DISCARD_FROM_AWAITED_BY: &str =
     "future_discard_from_awaited_by($module, fut, waiter, /)\n--\n\n";
 
-// Read-only access for `_remote_debugging`'s inspector (ADR 0122): nothing below allocates,
-// runs Python or writes, so it may run on a thread holding the GIL without a thread state.
+// `_remote_debugging`'s inspector holds the GIL but has no Python thread state (ADR 0122).
+// Inspect only shared runtime data; never allocate in the Python heap or run Python.
 
 /// The per-thread key of the running event loop.
 pub(crate) const fn remote_running_loop_key() -> &'static StateKey {
@@ -3063,8 +3088,8 @@ pub(crate) const fn remote_running_task_key() -> &'static StateKey {
 }
 
 /// The registered native tasks, newest first.
-pub(crate) fn remote_tasks(vm: &VmThread) -> Vec<Value> {
-    let id = vm.state(&TASKS);
+pub(crate) fn remote_tasks(interp: &vm::Interpreter) -> Vec<Value> {
+    let id = interp.state(&TASKS);
     let Some(index) = id
         .is_int()
         .then(|| usize::try_from(id.as_int()).ok())
@@ -3073,42 +3098,50 @@ pub(crate) fn remote_tasks(vm: &VmThread) -> Vec<Value> {
         return Vec::new();
     };
     let list = WeakListId::from_index(index);
+    let rt = interp.shared();
     let mut tasks = Vec::new();
-    let mut node = vm.rt.weak_list_first(list);
+    let mut node = rt.weak_list_first(list);
     while let Some(task) = node {
         tasks.push(task);
-        node = vm.rt.weak_list_next(list, task);
+        node = rt.weak_list_next(list, task);
     }
     tasks
 }
 
 /// Whether the native future `future` is a task (CPython's `task_is_task`).
-pub(crate) fn remote_is_task(rt: &Rt, future: Value) -> bool {
-    rt.fields(future).is_some() && flag(rt, future, IS_TASK)
+pub(crate) fn remote_is_task(rt: &objects::RtShared, future: Value) -> bool {
+    rt.fields(future)
+        .is_some_and(|fields| remote_flag(fields, IS_TASK))
 }
 
 /// The task's coroutine (`UNBOUND` for none).
-pub(crate) fn remote_task_coro(rt: &Rt, task: Value) -> Value {
-    get(rt, task, T_CORO)
+pub(crate) fn remote_task_coro(rt: &objects::RtShared, task: Value) -> Value {
+    rt.fields(task).expect("_asyncio task").get(T_CORO)
 }
 
 /// The task's name field: a `str`, or the int of a `Task-N` name not formatted yet.
-pub(crate) fn remote_task_name(rt: &Rt, task: Value) -> Value {
-    get(rt, task, T_NAME)
+pub(crate) fn remote_task_name(rt: &objects::RtShared, task: Value) -> Value {
+    rt.fields(task).expect("_asyncio task").get(T_NAME)
 }
 
 /// The future's event loop.
-pub(crate) fn remote_task_loop(rt: &Rt, future: Value) -> Value {
-    get(rt, future, F_LOOP)
+pub(crate) fn remote_task_loop(rt: &objects::RtShared, future: Value) -> Value {
+    rt.fields(future).expect("_asyncio future").get(F_LOOP)
 }
 
 /// What awaits the native future `future`: one waiter, or a set of them (`true`).
-pub(crate) fn remote_awaited_by(rt: &Rt, future: Value) -> (Option<Value>, bool) {
-    if rt.fields(future).is_none() {
+pub(crate) fn remote_awaited_by(rt: &objects::RtShared, future: Value) -> (Option<Value>, bool) {
+    let Some(fields) = rt.fields(future) else {
         return (None, false);
-    }
+    };
+    let awaited = fields.get(F_AWAITED_BY);
     (
-        opt(rt, future, F_AWAITED_BY),
-        flag(rt, future, AWAITED_BY_IS_SET),
+        (!awaited.is_unbound()).then_some(awaited),
+        remote_flag(fields, AWAITED_BY_IS_SET),
     )
+}
+
+fn remote_flag(fields: objects::layout::Fields, bit: i64) -> bool {
+    let flags = fields.get(F_FLAGS);
+    flags.is_int() && flags.as_int() & bit != 0
 }

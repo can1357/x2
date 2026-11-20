@@ -12,8 +12,8 @@ use frontend::{SyntaxError, ast::Mode};
 use objects::dict::Dict;
 use objects::string::Str;
 use objects::{
-    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, attribute, bytes, call, container, dict,
-    intern, list, number, string, tuple,
+    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, attribute, bytes, call, container, descr,
+    dict, intern, list, number, string, tuple,
 };
 use vm::{
     VmThread, call as vmcall,
@@ -22,6 +22,9 @@ use vm::{
     function::{self, FunctionField},
     traceback,
 };
+
+static COMPILE: MethodDef = MethodDef::method("compile", NativeFn::Keywords(compile));
+static EXEC: MethodDef = MethodDef::method("exec", NativeFn::Keywords(exec));
 
 static METHODS: &[MethodDef] = &[
     MethodDef::method("globals", NativeFn::NoArgs(globals)),
@@ -48,13 +51,12 @@ static METHODS: &[MethodDef] = &[
         "__lazy_import__",
         NativeFn::Keywords(vm::import::lazy_import_builtin),
     ),
-    MethodDef::method("compile", NativeFn::Keywords(compile)),
-    MethodDef::method("exec", NativeFn::Keywords(exec)),
-    MethodDef::method("eval", NativeFn::Keywords(eval)),
 ];
 
+static EVAL: MethodDef = MethodDef::method("eval", NativeFn::Keywords(eval));
+
 pub fn install(vm: &mut VmThread, builtins: Value) -> PyResult<()> {
-    for def in METHODS {
+    for def in METHODS.iter().chain([&COMPILE, &EXEC, &EVAL]) {
         module::native(&mut vm.rt, builtins, def)?;
     }
     Ok(())
@@ -80,7 +82,7 @@ fn frameless_namespace(rt: &mut Rt) -> PyResult<Value> {
 
 fn globals(rt: &mut Rt, _: Value) -> PyResult<Value> {
     // SAFETY: the published frame is complete; sentinel has a zero function word.
-    let value = unsafe { frame::header(rt.th.base, FUNC_SLOT) };
+    let value = unsafe { frame::header(rt.thread().base, FUNC_SLOT) };
     if value.to_bits() == 0 {
         return frameless_namespace(rt);
     }
@@ -88,7 +90,7 @@ fn globals(rt: &mut Rt, _: Value) -> PyResult<Value> {
     Ok(unsafe { function::frame_function(value) }.globals())
 }
 fn locals(rt: &mut Rt, _: Value) -> PyResult<Value> {
-    let base = rt.th.base;
+    let base = rt.thread().base;
     // SAFETY: base identifies a complete frame or the bottom sentinel.
     if unsafe { frame::header(base, FUNC_SLOT) }.to_bits() == 0 {
         return frameless_namespace(rt);
@@ -251,7 +253,7 @@ fn compile_unit(
     options: compiler::Options,
     module: Value,
 ) -> PyResult<Result<compiler::CodeUnit, SyntaxError>> {
-    let digits = vm.rt.int_max_str_digits;
+    let digits = vm.rt.shared().int_max_str_digits;
     let (result, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
         frontend::with_int_max_str_digits(digits, || {
             compiler::compile_source(source, mode, filename, options)
@@ -304,19 +306,36 @@ fn compiler_options(
     optimize: isize,
 ) -> compiler::Options {
     // SAFETY: native builtins see a complete published frame or the bottom sentinel.
-    let function = unsafe { frame::header(rt.th.base, FUNC_SLOT) };
+    let function = unsafe { frame::header(rt.thread().base, FUNC_SLOT) };
     let inherited = if matches!(inheritance, Inheritance::Fresh) || function.to_bits() == 0 {
         0
     } else {
         // SAFETY: a non-sentinel frame's function word is an exact Function.
         unsafe { function::frame_function(function) }.code().flags()
     };
+    let optimize = if optimize == -1 {
+        // SAFETY: these compile, eval and exec paths run on a VM-owned runtime.
+        let vm = unsafe { VmThread::from_rt_ref(rt) };
+        vm::source::compile_options(vm).optimize
+    } else {
+        optimize as u8
+    };
     compiler::Options {
-        optimize: optimize.max(0) as u8,
+        optimize,
         future_annotations: (flags as u32 | inherited) & 0x1000000 != 0,
         top_level_await: flags & 0x2000 != 0,
     }
 }
+/// Whether the original `compile(source, filename, "exec")` call can use bundled bytecode.
+pub fn can_use_frozen_glue(vm: &VmThread, compile: Value, exec: Value) -> bool {
+    !crate::sys::has_audit_hooks(vm)
+        && descr::native_def(compile).is_some_and(|def| core::ptr::eq(def, &COMPILE))
+        && descr::native_def(exec).is_some_and(|def| core::ptr::eq(def, &EXEC))
+        && compiler_options(&vm.rt, 0, Inheritance::Caller, -1) == compiler::Options::default()
+        // Under native stack pressure, retain the original compile-time stack checks.
+        && vm.rt.native_stack_budget() >= 256 * 1024
+}
+
 /// Materializes compiler/parser diagnostics against already-decoded, normalized source text.
 pub fn syntax_error_text(
     rt: &mut Rt,
@@ -770,11 +789,7 @@ fn execute(rt: &mut Rt, args: &[Value], names: Value, execution: Execution) -> P
         // SAFETY: builtins run with their enclosing interpreter's runtime.
         crate::sys::audit(unsafe { VmThread::from_rt(rt) }, "exec", &[value])?;
     }
-    let freevars = code
-        .cells()
-        .iter()
-        .filter(|cell| matches!(cell.source, compiler::CellSource::Closure(_)))
-        .count();
+    let freevars = code.free_count();
     if freevars != 0
         && (matches!(execution, Execution::Eval) || closure.is_none() || closure.is_unbound())
     {

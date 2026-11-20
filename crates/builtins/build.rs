@@ -15,12 +15,57 @@
 //! its `_dbm` extension module, so start-up does not pay for it); without it `_dbm` is left
 //! out. Likewise `_uuid` opens util-linux's `libuuid` there (`cfg(x2_uuid)`,
 //! `X2_UUID_LIBRARY`); macOS has both libraries in libSystem.
+//! `_sqlite3` also opens the discovered system library on Linux; macOS keeps linking
+//! the system SQLite in its dyld shared cache.
 
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Generates verified bytecode for the Python layer of the three subinterpreter modules.
+fn build_interp_glue() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo supplies OUT_DIR"));
+    for name in ["_interpreters", "_interpchannels", "_interpqueues"] {
+        let path = Path::new("src/stdlib/interp_glue").join(format!("{name}.py"));
+        println!("cargo:rerun-if-changed={}", path.display());
+        let source = std::fs::read(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let filename = format!("<frozen {name}>");
+        let text = frontend::lex::decode_with_options(
+            &source,
+            frontend::lex::DecodeOptions {
+                source: frontend::lex::SourceKind::Unicode,
+                ..frontend::lex::DecodeOptions::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("{filename}: {error}"));
+        // These literals must compile at every legal int_max_str_digits setting.
+        let (unit, warnings) = frontend::with_int_max_str_digits(640, || {
+            compiler::compile_source(
+                &text,
+                frontend::ast::Mode::Module,
+                &filename,
+                compiler::Options::default(),
+            )
+        });
+        let unit = unit.unwrap_or_else(|error| panic!("{filename}: {error}"));
+        assert!(warnings.is_empty(), "{filename}: {warnings:?}");
+        assert!(
+            frontend::parse::take_named_escape().is_none(),
+            "{filename}: named Unicode escapes require a run-time import"
+        );
+        let bytes = compiler::cache::encode(&unit);
+        // Verify the exact bytes that the runtime will load directly from the executable.
+        compiler::cache::decode(&bytes).unwrap_or_else(|error| panic!("{filename}: {error}"));
+        std::fs::write(out.join(format!("{name}.x2c")), bytes)
+            .unwrap_or_else(|error| panic!("{filename}: {error}"));
+    }
+}
+
 fn main() {
+    // SQLite's ABI soname is independent of the release number in the real filename.
+    const SQLITE_SONAME: &str = "libsqlite3.so.0";
+
+    build_interp_glue();
     println!("cargo:rustc-check-cfg=cfg(x2_zstd)");
     println!("cargo:rustc-check-cfg=cfg(x2_ndbm_bdb)");
     println!("cargo:rustc-check-cfg=cfg(x2_uuid)");
@@ -28,11 +73,12 @@ fn main() {
         "x2_dlopen_z",
         "x2_dlopen_bz2",
         "x2_dlopen_lzma",
+        "x2_dlopen_sqlite3",
         "x2_dlopen_zstd",
     ] {
         println!("cargo:rustc-check-cfg=cfg({cfg})");
     }
-    // The compression libraries are opened by their modules on first use on Linux
+    // The compression libraries and SQLite open on first use on Linux
     // (`stdlib/system_library.rs`); `#[link]` links them where this finds none.
     for (stem, cfg, variable) in [
         ("db", "x2_ndbm_bdb", "X2_NDBM_LIBRARY"),
@@ -45,6 +91,14 @@ fn main() {
             println!("cargo:rustc-env={variable}={name}");
             println!("cargo:rustc-cfg={cfg}");
         }
+    }
+    if linux_library_directories().is_some_and(|directories| {
+        directories
+            .iter()
+            .any(|directory| directory.join(SQLITE_SONAME).is_file())
+    }) {
+        println!("cargo:rustc-env=X2_LIBSQLITE3_LIBRARY={SQLITE_SONAME}");
+        println!("cargo:rustc-cfg=x2_dlopen_sqlite3");
     }
     println!("cargo:rerun-if-env-changed=X2_ZSTD_LIB_DIR");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
@@ -102,9 +156,8 @@ fn runtime_name(path: &Path) -> Option<String> {
     })
 }
 
-/// The shared library `lib<stem>.so`, else the newest `lib<stem>-<version>.so`, of the system
-/// library directories, when building for a Linux host.
-fn find_linux_library(stem: &str) -> Option<PathBuf> {
+/// System library search directories when building for a Linux host.
+fn linux_library_directories() -> Option<[PathBuf; 3]> {
     if env::var("CARGO_CFG_TARGET_OS").ok()? != "linux"
         || env::var("HOST").ok()? != env::var("TARGET").ok()?
     {
@@ -114,13 +167,18 @@ fn find_linux_library(stem: &str) -> Option<PathBuf> {
         "/usr/lib/{}-linux-gnu",
         env::var("CARGO_CFG_TARGET_ARCH").ok()?
     );
-    for directory in ["/usr/lib64", multiarch.as_str(), "/usr/lib"] {
-        let directory = Path::new(directory);
+    Some(["/usr/lib64".into(), multiarch.into(), "/usr/lib".into()])
+}
+
+/// The shared library `lib<stem>.so`, else the newest `lib<stem>-<version>.so`, of the system
+/// library directories, when building for a Linux host.
+fn find_linux_library(stem: &str) -> Option<PathBuf> {
+    for directory in linux_library_directories()? {
         let plain = directory.join(format!("lib{stem}.so"));
         if plain.is_file() {
             return Some(plain);
         }
-        let Ok(entries) = std::fs::read_dir(directory) else {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
             continue;
         };
         let prefix = format!("lib{stem}-");

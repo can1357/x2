@@ -52,13 +52,9 @@ const DEBUG_COLLECTABLE: i64 = 2;
 /// `gc.DEBUG_SAVEALL`: explicit collections append their cyclic garbage to `gc.garbage`.
 const DEBUG_SAVEALL: i64 = 32;
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: native module entry points receive their VmThread's runtime.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn state(rt: &mut Rt) -> PyResult<Value> {
-    let state = vm(rt).state(&GC_STATE);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let state = unsafe { VmThread::from_rt(rt) }.state(&GC_STATE);
     assert!(!state.is_unbound(), "gc initialized");
     Ok(state)
 }
@@ -78,21 +74,22 @@ const fn boolean(value: bool) -> Value {
 fn rooted_list(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
     let mut roots = RootRange::new(values.as_ptr(), values.len());
     // SAFETY: values does not move or resize until the range is unlinked.
-    unsafe { rt.th.link_roots(&raw mut roots) };
+    unsafe { rt.thread_mut().link_roots(&raw mut roots) };
     let result = list::from_slice(rt, values);
     // SAFETY: linked above, including on an allocation error.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
+    unsafe { rt.thread_mut().unlink_roots(&raw mut roots) };
     result
 }
 
 fn enable(rt: &mut Rt, _: Value) -> PyResult<Value> {
     runtime::set_enabled(rt, true);
-    // Callbacks queued while collection was disabled run at the next poll.
-    rt.th.request_poll(abi::Thread::POLL_WEAKREF);
+    // Callbacks queued while collection was disabled run at the next poll of any holder.
+    // SAFETY: native module calls receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.request_collector_queues();
     Ok(Value::NONE)
 }
 
-const fn disable(rt: &mut Rt, _: Value) -> PyResult<Value> {
+fn disable(rt: &mut Rt, _: Value) -> PyResult<Value> {
     runtime::set_enabled(rt, false);
     Ok(Value::NONE)
 }
@@ -238,22 +235,15 @@ fn automatic_collection(vm: &mut VmThread, stats: &gc::HeapStats) {
 }
 
 fn collect(rt: &mut Rt, module: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    let mut values = [module, names, Value::NONE, Value::NONE, Value::NONE];
     let mut arguments = RootRange::new(args.as_ptr(), args.len());
-    let mut temporaries = RootRange::new(values.as_ptr(), values.len());
-    // SAFETY: both fixed storage ranges and their headers remain live and
-    // unchanged in length until unlinked on every success/error path below.
-    unsafe {
-        rt.th.link_roots(&raw mut arguments);
-        rt.th.link_roots(&raw mut temporaries);
-    }
-    let result = collect_rooted(rt, args, names, &mut values);
-    // SAFETY: unlink in reverse order, with no allocation between the returned
-    // result and its transfer back to the native caller.
-    unsafe {
-        rt.th.unlink_roots(&raw mut temporaries);
-        rt.th.unlink_roots(&raw mut arguments);
-    }
+    // SAFETY: the shared argument slice and root record stay live through the unlink below.
+    unsafe { rt.thread_mut().link_roots(&raw mut arguments) };
+    let result = abi::rooted(rt, 5, |rt, roots| {
+        roots.copy_from_slice(0, &[module, names]);
+        collect_rooted(rt, args, names, roots)
+    });
+    // SAFETY: linked above.
+    unsafe { rt.thread_mut().unlink_roots(&raw mut arguments) };
     result
 }
 
@@ -261,7 +251,7 @@ fn collect_rooted(
     rt: &mut Rt,
     args: &[Value],
     names: Value,
-    roots: &mut [Value; 5],
+    roots: &mut abi::RootSlots<'_>,
 ) -> PyResult<Value> {
     let argument = generation_argument(rt, "collect", args, names, Value::int(2).expect("two"))?;
     let generation = signed_c_int(rt, argument)?;
@@ -269,14 +259,14 @@ fn collect_rooted(
         return Err(rt.raise(Exc::ValueError, "invalid generation"));
     }
     let state = state(rt)?;
-    roots[2] = state;
+    roots.set(2, state);
     if field(rt, state, COLLECTING) == Value::TRUE {
         return Ok(Value::int(0).expect("zero"));
     }
     runtime::suppress_notifications(rt, true);
     set(rt, state, COLLECTING, Value::TRUE);
     let result = (|| {
-        roots[3] = info(rt, generation, Counters::EMPTY)?;
+        roots.set(3, info(rt, generation, Counters::EMPTY)?);
         notify(rt, state, "start", roots[3])?;
         // The heap may exclude every native frame below the interpreter driver:
         // no needed Value is held only in our Rust locals or returned helpers.
@@ -288,7 +278,7 @@ fn collect_rooted(
             .filter(|_| debug & DEBUG_SAVEALL != 0);
         // The garbage list is rooted through the module state (`roots[2]`).
         let done = runtime::collect(rt, generation, garbage, debug & DEBUG_COLLECTABLE != 0)?;
-        roots[4] = info(rt, generation, done)?;
+        roots.set(4, info(rt, generation, done)?);
         notify(rt, state, "stop", roots[4])?;
         debug_stats(rt, state, generation, done.collected);
         int::from_i128(rt, i128::from(done.collected))
@@ -390,7 +380,9 @@ const PY_TPFLAGS_HEAPTYPE: u64 = 1 << 9;
 /// CPython's `_PyObject_IS_GC`: whether `value`'s type takes part in cycle collection at all
 /// (atomic builtins such as int, float, complex, str and bytes do not).
 fn gc_type(rt: &Rt, value: Value) -> bool {
-    if objects::object_of(value).is_none() {
+    if objects::object_of(value).is_none()
+        || Gc::<tuple::Tuple>::exact(value).is_some_and(tuple::is_private_table)
+    {
         return false;
     }
     let ty = rt.type_of(value);

@@ -12,17 +12,18 @@ use abi::Value;
 use objects::{Gc, dict, intern, string};
 use vm::{VmThread, call, function};
 
-fn interpreter() -> Box<VmThread> {
+fn interpreter() -> Box<vm::Interpreter> {
     interpreter_with_config(support::config(vm::Driver::Match, false, false))
 }
 
-fn interpreter_with_config(config: vm::VmConfig) -> Box<VmThread> {
-    let mut vm = support::start(config);
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm::import::register_native(&mut vm, "_ast", builtins::stdlib::ast::init);
-    vm::import::register_native(&mut vm, "_opcode", builtins::stdlib::opcode::init);
-    vm::import::register_native(&mut vm, "_tokenize", builtins::stdlib::tokenize::init);
-    vm
+fn interpreter_with_config(config: vm::VmConfig) -> Box<vm::Interpreter> {
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    vm::import::register_native(vm, "_ast", builtins::stdlib::ast::init);
+    vm::import::register_native(vm, "_opcode", builtins::stdlib::opcode::init);
+    vm::import::register_native(vm, "_tokenize", builtins::stdlib::tokenize::init);
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str, inputs: &[(&'static str, Value)]) {
@@ -46,9 +47,10 @@ fn run(vm: &mut VmThread, source: &str, inputs: &[(&'static str, Value)]) {
 
 #[test]
 fn native_ast_fields_and_replacement_survive_gc_stress() {
-    let mut vm = interpreter_with_config(support::config(vm::Driver::Match, false, true));
+    let mut interp = interpreter_with_config(support::config(vm::Driver::Match, false, true));
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import _ast as ast
 name = ast.Name('held', ast.Load())
@@ -71,18 +73,19 @@ assert repr(copied) == "Name(id='copied', ctx=Load())"
 
 #[test]
 fn entire_generated_class_schema_matches_cpython() {
-    run(&mut interpreter(), oracle::SCHEMA, &[]);
+    run(interpreter().main_context_mut(), oracle::SCHEMA, &[]);
 }
 
 #[test]
 fn source_dump_unparse_walk_and_byte_positions() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     for &(name, source, expected) in oracle::VECTORS {
         let source = string::from_str(&mut vm.rt, source).expect("source");
         let expected = string::from_str(&mut vm.rt, expected).expect("expected");
         let name = string::from_str(&mut vm.rt, name).expect("fixture name");
         run(
-            &mut vm,
+            vm,
             r"
 import ast
 tree = ast.parse(source)
@@ -99,7 +102,7 @@ assert ast.dump(ast.parse(ast.unparse(tree))) == expected
             ],
         );
     }
-    run(&mut vm, POSITION_AND_LITERAL, &[]);
+    run(vm, POSITION_AND_LITERAL, &[]);
 }
 
 const POSITION_AND_LITERAL: &str = r#"
@@ -139,7 +142,7 @@ for source in [
 
 #[test]
 fn constructors_defaults_warnings_replace_and_reduce() {
-    run(&mut interpreter(), CONSTRUCTORS, &[]);
+    run(interpreter().main_context_mut(), CONSTRUCTORS, &[]);
 }
 
 const CONSTRUCTORS: &str = r#"
@@ -184,7 +187,7 @@ assert repr(n).startswith('Name(id=Name(...)')
 
 #[test]
 fn compile_objects_context_validation_copy_and_optimization() {
-    run(&mut interpreter(), COMPILE_OBJECTS, &[]);
+    run(interpreter().main_context_mut(), COMPILE_OBJECTS, &[]);
 }
 
 const COMPILE_OBJECTS: &str = r#"
@@ -230,8 +233,9 @@ assert isinstance(a.body[0].body[0], ast.Pass)
 
 #[test]
 fn real_inspect_and_all_dataclasses_corpus_programs() {
-    let mut vm = interpreter();
-    run(&mut vm, INSPECT, &[]);
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
+    run(vm, INSPECT, &[]);
     for source in [
         include_str!("../../../corpus/t6/dataclasses/factory_isolation.py"),
         include_str!("../../../corpus/t6/dataclasses/frozen_errors.py"),
@@ -243,7 +247,7 @@ fn real_inspect_and_all_dataclasses_corpus_programs() {
         include_str!("../../../corpus/t6/dataclasses/replace_init_false.py"),
         include_str!("../../../corpus/t6/dataclasses/slots_kwonly.py"),
     ] {
-        run(&mut vm, source, &[]);
+        run(vm, source, &[]);
     }
 }
 

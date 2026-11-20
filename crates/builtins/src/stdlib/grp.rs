@@ -93,11 +93,8 @@ fn one_argument(
 /// `grp.struct_group` for one database entry.
 fn entry(rt: &mut Rt, entry: &libc::group) -> PyResult<Value> {
     let members = list::from_slice(rt, &[])?;
-    let mut values = [Value::NONE, Value::NONE, Value::NONE, members];
-    let mut range = abi::RootRange::new(values.as_ptr(), values.len());
-    // SAFETY: `values` stays in place until the range is unlinked below.
-    unsafe { rt.th.link_roots(&raw mut range) };
-    let result = (|| {
+    abi::rooted(rt, 4, |rt, values| {
+        values.set(3, members);
         let items =
             Gc::<list::List>::exact(values[3]).ok_or_else(|| internal(rt, "member list"))?;
         // `gr_mem` entries may be misaligned (macOS libinfo packs them), so they are read
@@ -114,19 +111,16 @@ fn entry(rt: &mut Rt, entry: &libc::group) -> PyResult<Value> {
             // SAFETY: the array continues until its NULL terminator.
             member = unsafe { member.add(1) };
         }
-        values[0] = fs_string(rt, entry.gr_name)?;
-        values[1] = fs_string(rt, entry.gr_passwd)?;
-        values[2] = id_value(rt, entry.gr_gid)?;
+        values.set(0, fs_string(rt, entry.gr_name)?);
+        values.set(1, fs_string(rt, entry.gr_passwd)?);
+        values.set(2, id_value(rt, entry.gr_gid)?);
         // SAFETY: native module calls receive their VmThread's runtime.
         let vm = unsafe { VmThread::from_rt(rt) };
         let ty = vm
             .registered_type(&STRUCT_GROUP)
             .ok_or_else(|| internal(&mut vm.rt, "grp.struct_group"))?;
-        structseq::new(&mut vm.rt, ty, &values)
-    })();
-    // SAFETY: linked above.
-    unsafe { rt.th.unlink_roots(&raw mut range) };
-    result
+        structseq::new(&mut vm.rt, ty, values)
+    })
 }
 
 fn getgrgid(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {

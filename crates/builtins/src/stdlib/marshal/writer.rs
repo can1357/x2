@@ -441,6 +441,7 @@ impl Writer {
         }
         // SAFETY: native module functions run on the Rt prefix of their VmThread.
         let vm = unsafe { VmThread::from_rt(rt) };
+        vm::code::prepare_tree(vm, code)?;
         // Slice constants need format 5, as in CPython.
         let Some(unit) = vm::code::to_unit(vm, code)
             .filter(|unit| self.options.version >= 5 || !has_slice(unit))

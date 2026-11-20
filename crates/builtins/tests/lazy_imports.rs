@@ -70,9 +70,10 @@ fn fixture() -> std::path::PathBuf {
 /// Runs `source` as `__main__` (registered in `sys.modules`) with `root` bound.
 fn run(source: &str, gc_stress: bool) {
     let root = fixture();
-    let mut vm = support::start(support::config(vm::Driver::Match, false, gc_stress));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    execute(&mut vm, source, root.to_str().expect("UTF-8 path"));
+    let mut interp = support::start(support::config(vm::Driver::Match, false, gc_stress));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    execute(vm, source, root.to_str().expect("UTF-8 path"));
     let _ = std::fs::remove_dir_all(root);
 }
 

@@ -78,13 +78,11 @@ const FIELDS: usize = 3;
 const WRITE: usize = 0;
 const WRITER_DIALECT: usize = 1;
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: builtins native functions run on their enclosing VmThread runtime.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
-    vm(rt).registered_type(key).expect("_csv initialized")
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(key)
+        .expect("_csv initialized")
 }
 
 fn field(rt: &Rt, this: Value, index: usize) -> Value {
@@ -109,7 +107,9 @@ fn csv_error(rt: &mut Rt, message: impl Into<String>) -> Raised {
 }
 
 fn dialects(rt: &mut Rt) -> Gc<dict::Dict> {
-    Gc::<dict::Dict>::downcast(vm(rt).state(&DIALECTS)).expect("_csv dialect registry")
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    Gc::<dict::Dict>::downcast(unsafe { VmThread::from_rt(rt) }.state(&DIALECTS))
+        .expect("_csv dialect registry")
 }
 
 /// `get_dialect_from_registry`.
@@ -558,7 +558,8 @@ fn field_size_limit(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> Py
     let bound = Bound::new(rt, NAME, ["new_limit"], args, kwnames)?;
     let [limit] = bound.values;
     bound.finish(rt, NAME)?;
-    let old = vm(rt).state(&FIELD_LIMIT);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let old = unsafe { VmThread::from_rt(rt) }.state(&FIELD_LIMIT);
     if !limit.is_missing() {
         if !limit.is_int() && !rt.is_exact(limit, BuiltinType::Int) {
             return Err(rt.raise(Exc::TypeError, "limit must be an integer"));
@@ -569,7 +570,8 @@ fn field_size_limit(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> Py
                 "Python int too large to convert to C ssize_t",
             ));
         }
-        vm(rt).set_state(&FIELD_LIMIT, limit);
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        unsafe { VmThread::from_rt(rt) }.set_state(&FIELD_LIMIT, limit);
     }
     Ok(old)
 }
@@ -783,7 +785,8 @@ fn reader_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let dialect = field(rt, this, READER_DIALECT);
     let fields = list::from_slice(rt, &[])?;
     set_field(rt, this, FIELDS, fields);
-    let limit = vm(rt).state(&FIELD_LIMIT);
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let limit = unsafe { VmThread::from_rt(rt) }.state(&FIELD_LIMIT);
     let mut parser = Parser {
         reader: this,
         settings: Settings::of(rt, dialect),

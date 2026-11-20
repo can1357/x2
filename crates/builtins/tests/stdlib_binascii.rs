@@ -352,19 +352,20 @@ check("b.b2a_hex(b'abcd', b'\\xff', -2)", b'6162\xff6364')
 
 #[test]
 fn binascii_matches_the_oracle_and_carries_base64_and_quopri() {
-    let mut vm = support::start(support::config(Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    let unit = support::compile(&mut vm, PROGRAM, "<binascii test>");
+    let mut interp = support::start(support::config(Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    let unit = support::compile(vm, PROGRAM, "<binascii test>");
     let code = vm
         .load_code(&unit)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     let globals = dict::new(&mut vm.rt).expect("globals");
     let namespace = Gc::<dict::Dict>::exact(globals).expect("dict");
     let key = intern::intern_static(&mut vm.rt, "__name__").expect("key");
     let name = intern::intern_static(&mut vm.rt, "__main__").expect("name");
     dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
     let builtins = vm.builtins();
-    let function = function::new(&mut vm, code, globals, builtins).expect("function");
-    call::run_with_locals(&mut vm, function, globals)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    let function = function::new(vm, code, globals, builtins).expect("function");
+    call::run_with_locals(vm, function, globals)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
 }

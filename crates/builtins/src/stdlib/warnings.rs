@@ -185,7 +185,7 @@ pub fn warn_with_source(
     }
     let message = string::from_str(&mut vm.rt, message)?;
     let category = context::category(&mut vm.rt, message, category)?;
-    let prefixes = vm.rt.consts.empty_tuple;
+    let prefixes = vm.rt.shared().consts.empty_tuple;
     context::warn_at(
         vm,
         message,

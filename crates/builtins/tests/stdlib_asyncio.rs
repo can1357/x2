@@ -15,10 +15,11 @@ use objects::dict::Dict;
 use objects::{Gc, dict, intern};
 use vm::{VmThread, call, function};
 
-fn configured(config: vm::VmConfig) -> Box<VmThread> {
-    let mut vm = support::start(config);
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+fn configured(config: vm::VmConfig) -> Box<vm::Interpreter> {
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 /// Runs `source` as `__main__` under `filename`; returns its globals.
@@ -181,8 +182,9 @@ True
 #[test]
 fn asyncio_programs_match_cpython() {
     support::deep(|| {
-        let mut vm = configured(support::deep_config());
-        let globals = execute(&mut vm, PROGRAM, "<asyncio>");
-        assert_eq!(global_text(&mut vm, globals, "text"), TEXT);
+        let mut interp = configured(support::deep_config());
+        let vm = interp.main_context_mut();
+        let globals = execute(vm, PROGRAM, "<asyncio>");
+        assert_eq!(global_text(vm, globals, "text"), TEXT);
     });
 }

@@ -142,7 +142,12 @@ fn reconstruct(rt: &mut Rt, this: Value) -> PyResult<Value> {
         }
     }
     if produced < remaining {
-        let output = call_method(rt, decoder, "decode", &[rt.consts.empty_bytes, Value::TRUE])?;
+        let output = call_method(
+            rt,
+            decoder,
+            "decode",
+            &[rt.shared().consts.empty_bytes, Value::TRUE],
+        )?;
         let Some(output) = Gc::<string::Str>::downcast(output) else {
             return Err(rt.raise(Exc::TypeError, "decoder should return a string result"));
         };

@@ -120,23 +120,23 @@ fn new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Valu
     let count = bound.map_or(0, |bound| placeholder_count(bound, placeholder));
     let length = bound_len + incoming.len().saturating_sub(count);
     let merged = if incoming.is_empty() {
-        bound.map_or(rt.consts.empty_tuple, |bound| bound.value(rt))
+        bound.map_or_else(|| rt.shared().consts.empty_tuple, |bound| bound.value(rt))
     } else if bound.is_none() {
         tuple::from_slice(rt, incoming)?
     } else {
-        with_values(rt, length, |rt, values| {
+        rooted(rt, length, |rt, values| {
             let mut consumed = 0;
-            for (index, output) in values[..bound_len].iter_mut().enumerate() {
+            for (index, output) in values.cells()[..bound_len].iter().enumerate() {
                 let value = tuple::item(bound.expect("bound partial"), index);
-                *output = if value == placeholder && consumed < incoming.len() {
+                output.set(if value == placeholder && consumed < incoming.len() {
                     let value = incoming[consumed];
                     consumed += 1;
                     value
                 } else {
                     value
-                };
+                });
             }
-            values[bound_len..].copy_from_slice(&incoming[consumed..]);
+            values.copy_from_slice(bound_len, &incoming[consumed..]);
             tuple::from_slice(rt, values)
         })?
     };
@@ -182,16 +182,16 @@ fn invoke(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Va
         )?;
     }
     let kwcount = dict::len(merged_dict);
-    with_values(rt, positional + kwcount * 2, |rt, values| {
-        values[..positional].copy_from_slice(&args[..positional]);
+    rooted(rt, positional + kwcount * 2, |rt, values| {
+        values.copy_from_slice(0, &args[..positional]);
         let mut cursor = 0;
         let mut index = 0;
         while let Some((key, value)) = dict::next_item(merged_dict, &mut cursor) {
             if Gc::<string::Str>::downcast(key).is_none() {
                 return Err(rt.raise(Exc::TypeError, "keywords must be strings"));
             }
-            values[positional + index] = value;
-            values[positional + kwcount + index] = key;
+            values.set(positional + index, value);
+            values.set(positional + kwcount + index, key);
             index += 1;
         }
         let names = tuple::from_slice(rt, &values[positional + kwcount..])?;
@@ -212,19 +212,19 @@ fn call_merged(
     }
     let placeholder = state(rt, &PLACEHOLDER);
     let bound_len = tuple::len(stored);
-    with_values(rt, bound_len + args.len() - count, |rt, values| {
+    rooted(rt, bound_len + args.len() - count, |rt, values| {
         let mut consumed = 0;
-        for (index, output) in values[..bound_len].iter_mut().enumerate() {
+        for (index, output) in values.cells()[..bound_len].iter().enumerate() {
             let value = tuple::item(stored, index);
-            *output = if count != 0 && value == placeholder {
+            output.set(if count != 0 && value == placeholder {
                 let value = args[consumed];
                 consumed += 1;
                 value
             } else {
                 value
-            };
+            });
         }
-        values[bound_len..].copy_from_slice(&args[consumed..]);
+        values.copy_from_slice(bound_len, &args[consumed..]);
         rt.call_kw(function, values, names)
     })
 }

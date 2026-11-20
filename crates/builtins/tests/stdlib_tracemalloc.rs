@@ -15,14 +15,15 @@ type Init = fn(&mut VmThread) -> objects::PyResult<abi::Value>;
 
 const NATIVE: &[(&str, Init)] = &[("_tracemalloc", builtins::stdlib::tracemalloc::init)];
 
-fn interpreter() -> Box<VmThread> {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install_with_options(&mut vm, &builtins::InstallOptions::default())
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+fn interpreter() -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install_with_options(vm, &builtins::InstallOptions::default())
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     for (name, init) in NATIVE {
-        vm::import::register_native(&mut vm, name, *init);
+        vm::import::register_native(vm, name, *init);
     }
-    vm
+    interp
 }
 
 /// Runs `source` as `__main__`, compiled with `filename`; `stress` collects at every
@@ -94,6 +95,7 @@ assert _tracemalloc._get_traces() == []
 
 #[test]
 fn tracing_state_memory_and_messages_match_cpython() {
-    let mut vm = interpreter();
-    run(&mut vm, PROGRAM, "/tracemalloc-tests.py", gc::Stress::Off);
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
+    run(vm, PROGRAM, "/tracemalloc-tests.py", gc::Stress::Off);
 }

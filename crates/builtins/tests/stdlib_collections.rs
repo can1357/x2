@@ -11,15 +11,16 @@ mod support;
 use objects::{Gc, dict, intern};
 use vm::{VmThread, call, function};
 
-fn interpreter() -> Box<VmThread> {
+fn interpreter() -> Box<vm::Interpreter> {
     interpreter_with_config(support::config(vm::Driver::Match, false, false))
 }
 
-fn interpreter_with_config(config: vm::VmConfig) -> Box<VmThread> {
-    let mut vm = support::start(config);
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm::import::register_native(&mut vm, "_collections", builtins::stdlib::collections::init);
-    vm
+fn interpreter_with_config(config: vm::VmConfig) -> Box<vm::Interpreter> {
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    vm::import::register_native(vm, "_collections", builtins::stdlib::collections::init);
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) {
@@ -39,9 +40,10 @@ fn run(vm: &mut VmThread, source: &str) {
 
 #[test]
 fn native_container_iterator_factory_and_descriptor_roots_survive_gc_stress() {
-    let mut vm = interpreter_with_config(support::config(vm::Driver::Match, false, true));
+    let mut interp = interpreter_with_config(support::config(vm::Driver::Match, false, true));
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 from _collections import deque, defaultdict, _tuplegetter, _count_elements
 class Item:
@@ -77,7 +79,8 @@ assert repr(cycle) == 'deque([[...]])'
 
 #[test]
 fn real_collections_clients_and_corpus() {
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     for source in [
         include_str!("../../../corpus/t6/collections/chainmap_layers.py"),
         include_str!("../../../corpus/t6/collections/counter_arithmetic.py"),
@@ -89,9 +92,9 @@ fn real_collections_clients_and_corpus() {
         include_str!("../../../corpus/t6/collections/ordered_equality.py"),
         include_str!("../../../corpus/t6/collections/ordered_movement.py"),
     ] {
-        run(&mut vm, source);
+        run(vm, source);
     }
-    run(&mut vm, CLIENTS);
+    run(vm, CLIENTS);
 }
 
 const CLIENTS: &str = r"
@@ -153,7 +156,7 @@ assert P.x.__doc__ == 'Alias for field number 0'
 
 #[test]
 fn deque_ring_endpoints_indexing_mutation_and_arithmetic() {
-    run(&mut interpreter(), DEQUE);
+    run(interpreter().main_context_mut(), DEQUE);
 }
 
 const DEQUE: &str = r"
@@ -278,7 +281,7 @@ for reverse in [False, True]:
 
 #[test]
 fn reentrant_comparisons_and_error_messages() {
-    run(&mut interpreter(), ERRORS);
+    run(interpreter().main_context_mut(), ERRORS);
 }
 
 const ERRORS: &str = r#"
@@ -342,7 +345,90 @@ assert (deque([Item()]) < deque([Item()])) is True
 
 #[test]
 fn native_ordered_dict_matches_the_c_type() {
-    run(&mut interpreter(), ORDERED_DICT);
+    run(interpreter().main_context_mut(), ORDERED_DICT);
+}
+
+#[test]
+fn compact_dict_churn_and_keyword_method_errors() {
+    run(
+        interpreter().main_context_mut(),
+        r#"
+from _collections import OrderedDict as O
+
+d = {i * 512: i for i in range(10)}
+for i in range(10, 500):
+    del d[(i - 10) * 512]
+    d[i * 512] = i
+assert list(d.values()) == list(range(490, 500))
+copied = d.copy()
+for i in range(490, 500):
+    assert copied.pop(i * 512) == i
+assert not copied
+for i in range(500, 800):
+    d[i * 512] = i
+assert list(d.values()) == list(range(490, 800))
+assert d.popitem() == (799 * 512, 799)
+it = iter(d)
+next(it)
+d.pop(490 * 512)
+try:
+    next(it)
+except RuntimeError as e:
+    assert str(e) == 'dictionary changed size during iteration'
+else:
+    assert False
+
+class Mutating:
+    def __hash__(self):
+        return 0
+    def __eq__(self, other):
+        d.clear()
+        d[other] = 'replaced'
+        return False
+
+d = {Mutating(): 'old', 512: 'collision'}
+assert d[0] == 'replaced' and list(d.items()) == [(0, 'replaced')]
+d[True] = 1
+d[1.0] = 2
+d['s'] = 3
+assert list(d.items()) == [(0, 'replaced'), (True, 2), ('s', 3)]
+
+class C:
+    def f(self, x, /, *, y):
+        return x + y
+
+c = C()
+assert c.f(1, y=2) == 3
+assert 'abc'.split(sep='b', maxsplit=1) == ['a', 'c']
+od = O(a=1, b=2)
+od.move_to_end(key='b', last=[])
+assert od.popitem(last=[1]) == ('a', 1)
+cases = [
+    (lambda: O(a=1).move_to_end('a', key='a'), "argument for move_to_end() given by name ('key') and position (1)"),
+    (lambda: O(a=1).move_to_end('a', first=True), "move_to_end() got an unexpected keyword argument 'first'"),
+    (lambda: [].sort(reverse=0, bad=0), "sort() got an unexpected keyword argument 'bad'"),
+    (lambda: {}.get(key='x'), "dict.get() takes no keyword arguments"),
+    (lambda: c.f(x=1, y=2), "C.f() got some positional-only arguments passed as keyword arguments: 'x'"),
+    (lambda: c.f(1, z=2), "C.f() got an unexpected keyword argument 'z'"),
+]
+for f, expected in cases:
+    try:
+        f()
+    except TypeError as e:
+        assert str(e) == expected, (str(e), expected)
+    else:
+        assert False
+try:
+    O().popitem(last=[])
+except KeyError as e:
+    assert str(e) == "'dictionary is empty'"
+else:
+    assert False
+
+c.f = lambda *, y: y
+assert c.f(y=4) == 4
+"#,
+    );
 }
 
 /// CPython 3.15's C `OrderedDict`: views, iterator, messages, pickling and subclassing.
@@ -489,7 +575,7 @@ for f, expected in [(lambda: O(a=1).move_to_end([]), "TypeError: unhashable type
 
 #[test]
 fn defaultdict_and_namedtuple_descriptor_reduction() {
-    run(&mut interpreter(), DEFAULTDICT);
+    run(interpreter().main_context_mut(), DEFAULTDICT);
 }
 
 const DEFAULTDICT: &str = r#"

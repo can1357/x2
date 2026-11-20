@@ -11,7 +11,7 @@
 //! `` ` ``) and, in extra-tokens mode, non-identifier characters inside names are rewritten
 //! in place before relexing. Its fixed nesting/digit limits also remain in force.
 
-use abi::{RootRange, Value};
+use abi::{Value, rooted};
 use core::cell::{Cell, RefCell};
 use frontend::token::{Token, TokenKind};
 use frontend::{SyntaxError, SyntaxErrorKind, lex};
@@ -106,10 +106,10 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
         &[],
     )?;
     vm.register_type(&TOKENIZER_ITER, ty);
-    rooted(&mut vm.rt, |rt, values| {
+    rooted(&mut vm.rt, 6, |rt, values| {
         // SAFETY: init receives this same interpreter's runtime.
         let vm = unsafe { VmThread::from_rt(rt) };
-        values[0] = crate::module::new(vm, "_tokenize")?;
+        values.set(0, crate::module::new(vm, "_tokenize")?);
         let value = ty.value(&vm.rt);
         crate::module::add(vm, values[0], "TokenizerIter", value)?;
         Ok(values[0])
@@ -119,20 +119,6 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
 /// Whether `message` is the lexer's `unterminated [triple-quoted ][f-|t-]string literal …`.
 fn unterminated_literal(message: &str) -> bool {
     message.starts_with("unterminated ") && message.contains("string literal (detected at line ")
-}
-
-fn rooted<T>(
-    rt: &mut Rt,
-    body: impl FnOnce(&mut Rt, &mut [Value; 6]) -> PyResult<T>,
-) -> PyResult<T> {
-    let mut values = [Value::NONE; 6];
-    let mut roots = RootRange::new(values.as_ptr(), values.len());
-    // SAFETY: the stack array and root node stay at fixed addresses through unlink.
-    unsafe { rt.th.link_roots(&raw mut roots) };
-    let result = body(rt, &mut values);
-    // SAFETY: this node was linked above; every return passes through this unlink.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
-    result
 }
 
 fn new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -267,13 +253,13 @@ fn advance(rt: &mut Rt, tokenizer: &Tokenizer) -> PyResult<Value> {
                 if data.is_empty() {
                     None
                 } else {
-                    Some(rooted(rt, |rt, values| {
-                        values[0] = string::from_str(rt, "replace")?;
+                    Some(rooted(rt, 6, |rt, values| {
+                        values.set(0, string::from_str(rt, "replace")?);
                         // TokenizerIter's explicit encoding overrides coding cookies.
                         // This decoder uses the runtime codec registry. Whole-file
                         // source decoding would reapply cookies and lose the raw
                         // CRLF text required in the returned token records.
-                        values[1] = bytes::decode(rt, &data, tokenizer.encoding, values[0])?;
+                        values.set(1, bytes::decode(rt, &data, tokenizer.encoding, values[0])?);
                         rust_text(
                             rt,
                             Gc::<string::Str>::downcast(values[1]).expect("text decoder"),
@@ -862,11 +848,11 @@ impl State {
         } else {
             ""
         };
-        rooted(rt, |rt, values| {
-            values[0] = string::from_str(rt, text)?;
-            values[1] = tuple::from_slice(rt, &[small(start.0), small(start.1)])?;
-            values[2] = tuple::from_slice(rt, &[small(end.0), small(end.1)])?;
-            values[3] = string::from_str(rt, physical)?;
+        rooted(rt, 6, |rt, values| {
+            values.set(0, string::from_str(rt, text)?);
+            values.set(1, tuple::from_slice(rt, &[small(start.0), small(start.1)])?);
+            values.set(2, tuple::from_slice(rt, &[small(end.0), small(end.1)])?);
+            values.set(3, string::from_str(rt, physical)?);
             tuple::from_slice(
                 rt,
                 &[
@@ -974,12 +960,15 @@ impl State {
                 &message[detected + close + 1..]
             );
         }
-        let result = rooted(rt, |rt, values| {
-            values[0] = string::from_str(rt, &message)?;
+        let result = rooted(rt, 6, |rt, values| {
+            values.set(0, string::from_str(rt, &message)?);
             let (row, col) = self.coordinate(offset, false);
             let col = if nul { -1 } else { col };
             if eof {
-                values[1] = rt.call(rt.ty(BuiltinType::SyntaxError).value(rt), &[values[0]])?;
+                values.set(
+                    1,
+                    rt.call(rt.ty(BuiltinType::SyntaxError).value(rt), &[values[0]])?,
+                );
                 // A bracket left open sits at column 0 unless a `\` continues the last line.
                 let continued = self.lines.last().is_some_and(|line| {
                     self.raw[line.raw_start..line.raw_end]
@@ -996,12 +985,12 @@ impl State {
                     ("offset", small(column)),
                     ("end_lineno", small(self.rows as i64)),
                 ] {
-                    values[2] = string::from_str(rt, name)?;
+                    values.set(2, string::from_str(rt, name)?);
                     attribute::setattr(rt, values[1], values[2], value)?;
                 }
                 return Ok(rt.raise_value(values[1]));
             }
-            values[1] = string::from_str(rt, "<string>")?;
+            values.set(1, string::from_str(rt, "<string>")?);
             let physical = self
                 .line_at(offset)
                 .map_or("", |line| &self.raw[line.raw_start..line.raw_end]);
@@ -1010,7 +999,7 @@ impl State {
             } else {
                 physical.trim_end_matches(['\n', '\r'])
             };
-            values[2] = string::from_str(rt, physical)?;
+            values.set(2, string::from_str(rt, physical)?);
             let generic = class != Exc::SyntaxError
                 || message == "unexpected character after line continuation character";
             let column = if generic {
@@ -1018,7 +1007,7 @@ impl State {
             } else {
                 col + 1
             };
-            values[3] = tuple::from_slice(
+            let location = tuple::from_slice(
                 rt,
                 &[
                     values[1],
@@ -1029,7 +1018,8 @@ impl State {
                     if generic { Value::NONE } else { small(column) },
                 ],
             )?;
-            values[4] = tuple::from_slice(rt, &[values[0], values[3]])?;
+            values.set(3, location);
+            values.set(4, tuple::from_slice(rt, &[values[0], values[3]])?);
             Ok(rt.raise(class, ErrArg::Args(values[4])))
         });
         result.unwrap_or_else(|error| error)

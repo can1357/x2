@@ -70,10 +70,10 @@ fn batched_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
         return Err(stop(rt));
     }
     let size = index_field(rt, this, A) as usize;
-    with_values(rt, size, |rt, values| {
+    try_rooted(rt, size, |rt, values| {
         for index in 0..size {
             match container::next(rt, source) {
-                Ok(Some(value)) => values[index] = value,
+                Ok(Some(value)) => values.set(index, value),
                 Err(error) => {
                     set(rt, this, S, Value::NONE);
                     return Err(error);
@@ -402,28 +402,59 @@ fn islice_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResu
 }
 
 fn islice_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let source = field(rt, this, S);
+    let fields = rt.fields(this).expect("itertools instance");
+    let source = fields.get(S);
     if source.is_none() {
         return Err(stop(rt));
     }
-    let end = index_field(rt, this, B);
+    let index = |value| int::to_i64(value).expect("machine-sized iterator index");
+    let end = index(fields.get(B));
+    let step = index(fields.get(C));
+    let mut count_value = fields.get(D);
+    let mut next_value = fields.get(A);
     let result = (|| {
-        while index_field(rt, this, D) < index_field(rt, this, A) {
-            next_raw(rt, source)?;
-            set_index(rt, this, D, index_field(rt, this, D) + 1)?;
+        let mut count = index(count_value);
+        let mut next = index(next_value);
+        loop {
+            let skip = count < next;
+            if !skip && end != -1 && count >= end {
+                return Err(stop(rt));
+            }
+
+            let item = next_raw(rt, source)?;
+            // Source callbacks can re-enter this islice. Publish each consumed item
+            // before advancing again, and only decode a counter again if it changed.
+            let fields = rt.fields(this).expect("itertools instance");
+            let current_count = fields.get(D);
+            let current_next = fields.get(A);
+            if current_count != count_value {
+                count = index(current_count);
+            }
+            count += 1;
+            if let Some(value) = Value::int(count) {
+                count_value = value;
+                fields.set(rt, D, value);
+            } else {
+                count_value = integer(rt, count)?;
+                set(rt, this, D, count_value);
+            }
+
+            if current_next != next_value {
+                next_value = current_next;
+                next = index(current_next);
+            }
+            if skip {
+                continue;
+            }
+            let new_next = next
+                .checked_add(step)
+                .filter(|next| end == -1 || *next <= end)
+                .unwrap_or(end);
+            if new_next != next {
+                set_index(rt, this, A, new_next)?;
+            }
+            return Ok(item);
         }
-        if end != -1 && index_field(rt, this, D) >= end {
-            return Err(stop(rt));
-        }
-        let item = next_raw(rt, source)?;
-        set_index(rt, this, D, index_field(rt, this, D) + 1)?;
-        let old = index_field(rt, this, A);
-        let next = old
-            .checked_add(index_field(rt, this, C))
-            .filter(|next| end == -1 || *next <= end)
-            .unwrap_or(end);
-        set_index(rt, this, A, next)?;
-        Ok(item)
     })();
     if result.is_err() {
         set(rt, this, S, Value::NONE);
@@ -541,15 +572,15 @@ fn zip_longest_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
         return Err(stop(rt));
     }
     let sources = as_list(field(rt, this, S));
-    with_values(rt, list::len(sources), |rt, values| {
-        for (index, value) in values.iter_mut().enumerate() {
+    try_rooted(rt, list::len(sources), |rt, values| {
+        for (index, value) in values.cells().iter().enumerate() {
             let source = list::item_at(sources, index).expect("source index");
             if source.is_none() {
-                *value = field(rt, this, A);
+                value.set(field(rt, this, A));
                 continue;
             }
             match container::next(rt, source) {
-                Ok(Some(item)) => *value = item,
+                Ok(Some(item)) => value.set(item),
                 Err(error) => {
                     set_index(rt, this, B, 0)?;
                     return Err(error);
@@ -562,7 +593,7 @@ fn zip_longest_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
                     }
                     let index = integer(rt, index as i64)?;
                     list::setitem(rt, sources, index, Value::NONE)?;
-                    *value = field(rt, this, A);
+                    value.set(field(rt, this, A));
                 }
             }
         }

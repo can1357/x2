@@ -7,7 +7,7 @@
 //! is a frame list and the id of its task.
 
 use abi::Value;
-use vm::VmThread;
+use vm::Interpreter;
 use vm::remote::{self, OpnameAt, RunningFrames, ThreadView, Writer};
 
 use crate::stdlib::asyncio;
@@ -22,7 +22,7 @@ const TASK_NAME_LIMIT: usize = 255;
 /// What one inspection reads: the interpreter and where its running coroutines are.
 struct Walk<'a> {
     /// The inspected interpreter.
-    vm: &'a VmThread,
+    interp: &'a Interpreter,
     /// Where each running generator executes.
     running: RunningFrames,
     /// The opcode-name lookup when opcodes are reported.
@@ -33,7 +33,7 @@ impl Walk<'_> {
     /// The task's name as `get_name()` would give it: its `str`, or `Task-N` for a name not
     /// formatted yet.
     fn write_name(&self, out: &mut Writer, task: Value) {
-        let name = asyncio::remote_task_name(&self.vm.rt, task);
+        let name = asyncio::remote_task_name(self.interp.shared(), task);
         if name.is_int() {
             out.string(&format!("Task-{}", name.as_int()));
         } else {
@@ -43,7 +43,7 @@ impl Walk<'_> {
 
     /// The tasks or futures awaiting `future`.
     fn waiters(&self, future: Value) -> Vec<Value> {
-        let (awaited_by, is_set) = asyncio::remote_awaited_by(&self.vm.rt, future);
+        let (awaited_by, is_set) = asyncio::remote_awaited_by(self.interp.shared(), future);
         let Some(awaited_by) = awaited_by else {
             return Vec::new();
         };
@@ -64,10 +64,12 @@ impl Walk<'_> {
     /// # Safety
     /// The caller holds the GIL as an inspector.
     unsafe fn write_coroutine(&self, out: &mut Writer, task: Value) -> Result<(), &'static str> {
-        if asyncio::remote_is_task(&self.vm.rt, task) {
-            let coro = asyncio::remote_task_coro(&self.vm.rt, task);
+        if asyncio::remote_is_task(self.interp.shared(), task) {
+            let coro = asyncio::remote_task_coro(self.interp.shared(), task);
             // SAFETY: caller contract.
-            unsafe { remote::write_await_chain(self.vm, out, coro, &self.running, self.opname)? };
+            unsafe {
+                remote::write_await_chain(self.interp, out, coro, &self.running, self.opname)?;
+            }
         } else {
             out.u32(0);
         }
@@ -87,7 +89,7 @@ impl Walk<'_> {
         stack: Option<&ThreadView>,
     ) -> Result<(), &'static str> {
         out.u64(task.id() as u64);
-        if asyncio::remote_is_task(&self.vm.rt, task) {
+        if asyncio::remote_is_task(self.interp.shared(), task) {
             self.write_name(out, task);
         } else {
             out.u32(remote::NO_STRING);
@@ -95,8 +97,8 @@ impl Walk<'_> {
         out.u32(1);
         match stack {
             Some(view) => {
-                let coro = asyncio::remote_task_coro(&self.vm.rt, task);
-                remote::write_frames_until(self.vm, out, view, coro, self.opname)?;
+                let coro = asyncio::remote_task_coro(self.interp.shared(), task);
+                remote::write_frames_until(self.interp, out, view, coro, self.opname)?;
                 out.u64(task.id() as u64);
             }
             // SAFETY: caller contract.
@@ -125,24 +127,24 @@ fn owner(views: &[ThreadView], event_loop: Value) -> u64 {
 /// tasks whose loop that thread runs (thread 0: loops nobody runs), in creation order.
 ///
 /// # Safety
-/// The caller holds `vm`'s GIL as an inspector.
+/// The caller holds `interp`'s GIL as an inspector.
 pub(super) unsafe fn write_awaited_by(
-    vm: &VmThread,
+    interp: &Interpreter,
     opcodes: bool,
     out: &mut Writer,
 ) -> Result<(), &'static str> {
     // SAFETY: caller contract.
-    let views = unsafe { remote::threads(vm) };
+    let views = unsafe { remote::threads(interp) };
     let walk = Walk {
-        vm,
+        interp,
         running: remote::running_frames(&views),
         opname: opcodes.then_some(dis_view::opname_at as OpnameAt),
     };
-    let mut tasks = asyncio::remote_tasks(vm);
+    let mut tasks = asyncio::remote_tasks(interp);
     tasks.reverse();
     let owners: Vec<u64> = tasks
         .iter()
-        .map(|&task| owner(&views, asyncio::remote_task_loop(&vm.rt, task)))
+        .map(|&task| owner(&views, asyncio::remote_task_loop(interp.shared(), task)))
         .collect();
     let groups = views
         .iter()
@@ -170,16 +172,16 @@ pub(super) unsafe fn write_awaited_by(
 /// awaiting it.
 ///
 /// # Safety
-/// The caller holds `vm`'s GIL as an inspector.
+/// The caller holds `interp`'s GIL as an inspector.
 pub(super) unsafe fn write_async_stacks(
-    vm: &VmThread,
+    interp: &Interpreter,
     opcodes: bool,
     out: &mut Writer,
 ) -> Result<(), &'static str> {
     // SAFETY: caller contract.
-    let views = unsafe { remote::threads(vm) };
+    let views = unsafe { remote::threads(interp) };
     let walk = Walk {
-        vm,
+        interp,
         running: remote::running_frames(&views),
         opname: opcodes.then_some(dis_view::opname_at as OpnameAt),
     };

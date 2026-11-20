@@ -181,7 +181,7 @@ fn open(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> 
         fd::path_value(rt, file)?
     };
     let mode = if mode.is_missing() {
-        rt.consts.latin1_chars[usize::from(b'r')]
+        rt.shared().consts.latin1_chars[usize::from(b'r')]
     } else {
         mode
     };

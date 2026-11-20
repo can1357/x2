@@ -5,13 +5,14 @@ mod support;
 use objects::{Gc, dict, intern};
 use vm::{VmThread, call, function};
 
-fn interpreter(driver: vm::Driver, stress: gc::Stress) -> Box<VmThread> {
-    let mut vm = support::start(support::config(driver, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+fn interpreter(driver: vm::Driver, stress: gc::Stress) -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(driver, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     // Import setup is shared infrastructure, not the regex behavior being stressed.
-    run(&mut vm, "import re\n");
+    run(vm, "import re\n");
     vm.rt.heap_mut().set_stress(stress);
-    vm
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) -> abi::Value {
@@ -37,9 +38,10 @@ fn run(vm: &mut VmThread, source: &str) -> abi::Value {
 
 #[test]
 fn object_api_empty_progression_replacement_and_errors() {
-    let mut vm = interpreter(vm::Driver::Match, gc::Stress::On);
+    let mut interp = interpreter(vm::Driver::Match, gc::Stress::On);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import re
 import _sre
@@ -157,9 +159,10 @@ for operation, expected in [
 
 #[test]
 fn contiguous_views_use_byte_offsets_and_keep_the_original_subject() {
-    let mut vm = interpreter(vm::Driver::Match, gc::Stress::On);
+    let mut interp = interpreter(vm::Driver::Match, gc::Stress::On);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import re, gc
 base = memoryview(b'--\xffa\0b\xffa\0b++')
@@ -191,9 +194,10 @@ assert [m.span() for m in re.finditer(b'', memoryview(b'abc')[2:2])] == [(0, 0)]
 
 #[test]
 fn mutable_views_keep_scanner_pins_but_matches_read_live_captures() {
-    let mut vm = interpreter(vm::Driver::Match, gc::Stress::On);
+    let mut interp = interpreter(vm::Driver::Match, gc::Stress::On);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import re, gc
 rx = re.compile(b'(a)')
@@ -243,9 +247,10 @@ assert rx.sub(replace, backing) == b'!!'
 
 #[test]
 fn python_buffer_callbacks_pin_once_per_scanner_and_reacquire_each_group() {
-    let mut vm = interpreter(vm::Driver::Match, gc::Stress::On);
+    let mut interp = interpreter(vm::Driver::Match, gc::Stress::On);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import re, gc
 class Source:
@@ -290,9 +295,10 @@ assert re.fullmatch(b'actual', Alternate(b'original')).group() == b'actual'
 
 #[test]
 fn executable_prefixes_preserve_order_bounds_and_captures() {
-    let mut vm = interpreter(vm::Driver::Match, gc::Stress::On);
+    let mut interp = interpreter(vm::Driver::Match, gc::Stress::On);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import re, _sre
 # Structurally valid INFO claiming the wrong literal and minimum width.
@@ -323,9 +329,10 @@ assert re.subn('a', 'b', 'aaaa', count=-1) == ('aaaa', 0)
 
 #[test]
 fn prefix_blocks_agree_with_literal_search_in_dense_and_sparse_subjects() {
-    let mut vm = interpreter(vm::Driver::Match, gc::Stress::Off);
+    let mut interp = interpreter(vm::Driver::Match, gc::Stress::Off);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import re
 
@@ -383,9 +390,10 @@ assert re.subn(r'\|[^|][^|]*\|', '-', '|ab|' * 3000 + '||x|') == ('-' * 3000 + '
 
 #[test]
 fn explicit_stack_handles_long_subjects_and_interrupts() {
-    let mut vm = interpreter(vm::Driver::Threaded, gc::Stress::On);
+    let mut interp = interpreter(vm::Driver::Threaded, gc::Stress::On);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import re
 assert re.fullmatch(r'(?:ab)*', 'ab' * 20000).span() == (0, 40000), "SRE case: re.fullmatch(r'(?:ab)*', 'ab' * 20000).span() == (0, 40000)"
@@ -401,7 +409,7 @@ assert re.fullmatch(r'(?:a|ab)++c', 'abc') is None, "SRE case: re.fullmatch(r'(?
             .raise(objects::Exc::KeyboardInterrupt, objects::ErrArg::Empty))
     }));
     let globals = run(
-        &mut vm,
+        vm,
         "import re\npattern = re.compile('(a+)+$')\nsubject = 'a' * 30 + '!'\nprobe = re.compile('ab[cd]|d[bc]a')\nhaystack = 'x' * 10000\n",
     );
     let namespace = Gc::<dict::Dict>::exact(globals).expect("dict");
@@ -415,7 +423,7 @@ assert re.fullmatch(r'(?:a|ab)++c', 'abc') is None, "SRE case: re.fullmatch(r'(?
         let subject = dict::getitem(&mut vm.rt, namespace, subject_key).expect("subject");
         let name = intern::intern_static(&mut vm.rt, method).expect("name");
         let method = objects::attribute::getattr(&mut vm.rt, pattern, name).expect("method");
-        vm.rt.th.request_poll(abi::Thread::POLL_SIGNAL);
+        vm.rt.thread().request_poll(abi::Thread::POLL_SIGNAL);
         assert!(objects::call::call(&mut vm.rt, method, &[subject], abi::Value::NONE).is_err());
         assert!(vm.rt.catch(objects::Exc::KeyboardInterrupt));
     }
@@ -424,9 +432,10 @@ assert re.fullmatch(r'(?:a|ab)++c', 'abc') is None, "SRE case: re.fullmatch(r'(?
 #[test]
 fn generated_cpython_differential_vectors() {
     // All 4,678 matching rows run once, on one driver, without per-allocation GC.
-    let mut vm = interpreter(vm::Driver::Match, gc::Stress::Off);
+    let mut interp = interpreter(vm::Driver::Match, gc::Stress::Off);
+    let vm = interp.main_context_mut();
     for chunk in ORACLE_CHUNKS {
-        run(&mut vm, chunk);
+        run(vm, chunk);
     }
 }
 
@@ -5634,9 +5643,10 @@ for pattern, flags, subject, expected in rows:
 #[test]
 fn repeated_operations_follow_cpython_empty_match_progression() {
     // All 616 repeated-operation rows likewise run once without GC stress.
-    let mut vm = interpreter(vm::Driver::Match, gc::Stress::Off);
+    let mut interp = interpreter(vm::Driver::Match, gc::Stress::Off);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import re
 rows = [
@@ -5750,7 +5760,7 @@ for pattern, subject, count, found, iteration, split, sub in rows:
 "#,
     );
     run(
-        &mut vm,
+        vm,
         r#"
 import re
 rows = [
@@ -5864,7 +5874,7 @@ for pattern, subject, count, found, iteration, split, sub in rows:
 "#,
     );
     run(
-        &mut vm,
+        vm,
         r#"
 import re
 rows = [
@@ -5978,7 +5988,7 @@ for pattern, subject, count, found, iteration, split, sub in rows:
 "#,
     );
     run(
-        &mut vm,
+        vm,
         r#"
 import re
 rows = [
@@ -6092,7 +6102,7 @@ for pattern, subject, count, found, iteration, split, sub in rows:
 "#,
     );
     run(
-        &mut vm,
+        vm,
         r#"
 import re
 rows = [
@@ -6206,7 +6216,7 @@ for pattern, subject, count, found, iteration, split, sub in rows:
 "#,
     );
     run(
-        &mut vm,
+        vm,
         r#"
 import re
 rows = [
@@ -6320,7 +6330,7 @@ for pattern, subject, count, found, iteration, split, sub in rows:
 "#,
     );
     run(
-        &mut vm,
+        vm,
         r#"
 import re
 rows = [
@@ -6356,9 +6366,10 @@ fn repeat_zero_width_guard_starts_after_minimum() {
     // CPython 3.15.2 rows: MAX_UNTIL/MIN_UNTIL arm `last_ptr` only for optional iterations,
     // so an empty mandatory iteration does not stop the first optional one; empty REPEAT
     // bodies compile.
-    let mut vm = interpreter(vm::Driver::Match, gc::Stress::Off);
+    let mut interp = interpreter(vm::Driver::Match, gc::Stress::Off);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import re
 rows = [
@@ -6388,9 +6399,10 @@ fn fixed_opcode_family_sample_under_gc_stress() {
     // Exactly 44 fixed rows cover the opcode families and repeated-match APIs under GC stress.
     // The 4,678 matching and 616 repeated-operation rows above run only without stress;
     // the dedicated object-API, long-subject and interrupt cases retain GC stress.
-    let mut vm = interpreter(vm::Driver::Match, gc::Stress::On);
+    let mut interp = interpreter(vm::Driver::Match, gc::Stress::On);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import re
 rows = [

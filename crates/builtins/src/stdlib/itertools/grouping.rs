@@ -126,9 +126,9 @@ fn tee_data_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyRe
     if length > LINK_CELLS || !next_valid {
         return Err(rt.raise(Exc::ValueError, "Invalid arguments"));
     }
-    let saved = with_values(rt, length, |rt, slots| {
-        for (index, slot) in slots.iter_mut().enumerate() {
-            *slot = list::item_at(values, index).expect("saved value");
+    let saved = try_rooted(rt, length, |rt, slots| {
+        for (index, slot) in slots.cells().iter().enumerate() {
+            slot.set(list::item_at(values, index).expect("saved value"));
         }
         list::from_slice(rt, slots)
     })?;
@@ -208,12 +208,12 @@ fn tee_function(rt: &mut Rt, _module: Value, args: &[Value], names: Value) -> Py
     if copies < 0 {
         return Err(rt.raise(Exc::ValueError, "n cannot be negative"));
     }
-    with_values(rt, copies as usize, |rt, values| {
+    try_rooted(rt, copies as usize, |rt, values| {
         if !values.is_empty() {
             let source = container::iter(rt, args[0])?;
-            values[0] = tee_from_iterable(rt, source)?;
+            values.set(0, tee_from_iterable(rt, source)?);
             for index in 1..values.len() {
-                values[index] = tee_copy(rt, values[index - 1])?;
+                values.set(index, tee_copy(rt, values[index - 1])?);
             }
         }
         tuple::from_slice(rt, values)

@@ -200,10 +200,11 @@ pub(crate) fn install_standard_streams(vm: &mut VmThread) -> PyResult<()> {
     register_stdio_flush(vm);
     install_stream_types(vm)?;
     let sys = crate::sys::module(vm)?;
-    let unbuffered = std::env::var("PYTHONUNBUFFERED")
-        .ok()
-        .and_then(|value| value.parse::<i64>().ok())
-        .is_some_and(|value| value != 0);
+    let vm::program::Flags {
+        unbuffered,
+        utf8_mode,
+        ..
+    } = vm::program::flags(vm);
     let configuration = std::env::var("PYTHONIOENCODING").ok();
     let (encoding, configured_errors): (&str, Option<&str>) = match configuration.as_deref() {
         None => ("utf-8", None),
@@ -228,7 +229,6 @@ pub(crate) fn install_standard_streams(vm: &mut VmThread) -> PyResult<()> {
         }
     };
     let encoding = stdio_encoding(&mut vm.rt, encoding)?;
-    let utf8_mode = vm::program::flags(vm).utf8_mode;
     let errors = string::from_str(
         &mut vm.rt,
         configured_errors.unwrap_or_else(|| default_stdio_errors(utf8_mode)),

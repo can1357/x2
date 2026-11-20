@@ -11,17 +11,18 @@ fn python_315_builtins_behave_as_cpython() {
 }
 
 fn run(program: &str) {
-    let mut vm = support::start(support::config(Driver::Match, false, false));
-    builtins::install(&mut vm).expect("install");
-    let unit = support::compile(&mut vm, program, "<py315 builtins>");
+    let mut interp = support::start(support::config(Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).expect("install");
+    let unit = support::compile(vm, program, "<py315 builtins>");
     let code = vm
         .load_code(&unit)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     let globals = dict::new(&mut vm.rt).expect("globals");
     let builtins = vm.builtins();
-    let function = vm::function::new(&mut vm, code, globals, builtins).expect("function");
-    vm::call::run_with_locals(&mut vm, function, globals)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    let function = vm::function::new(vm, code, globals, builtins).expect("function");
+    vm::call::run_with_locals(vm, function, globals)
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
 }
 
 #[test]

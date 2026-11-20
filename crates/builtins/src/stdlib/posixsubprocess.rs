@@ -12,7 +12,7 @@ use core::ffi::{c_char, c_int};
 use core::ptr;
 use std::ffi::CString;
 
-use abi::{RootRange, Value};
+use abi::{Value, rooted};
 use objects::{
     Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, TypeFlags, bytes, call, container, int,
     intern, list, number, string, tuple, typeops,
@@ -117,21 +117,6 @@ pub(crate) fn fs_path(rt: &mut Rt, value: Value) -> PyResult<CString> {
     CString::new(data).map_err(|_| rt.raise(Exc::ValueError, "embedded null byte"))
 }
 
-/// Runs `body` with `values` registered as GC roots.
-fn rooted<R>(
-    rt: &mut Rt,
-    values: &mut [Value],
-    body: impl FnOnce(&mut Rt, &mut [Value]) -> PyResult<R>,
-) -> PyResult<R> {
-    let mut range = RootRange::new(values.as_ptr(), values.len());
-    // SAFETY: `values` outlives the registration, which is unlinked below on every path.
-    unsafe { rt.th.link_roots(&raw mut range) };
-    let result = body(rt, values);
-    // SAFETY: linked above.
-    unsafe { rt.th.unlink_roots(&raw mut range) };
-    result
-}
-
 /// CPython's `_PySequence_BytesToCharpArray`: a sized sequence of `bytes`.
 fn byte_strings(rt: &mut Rt, sequence: Value) -> PyResult<Vec<CString>> {
     let count = container::len(rt, sequence)?;
@@ -163,7 +148,8 @@ fn arguments(rt: &mut Rt, value: Value) -> PyResult<Vec<CString>> {
         return Err(rt.raise(Exc::TypeError, "argv must be a tuple"));
     }
     let snapshot = typeops::sequence_tuple(rt, value)?;
-    rooted(rt, &mut [snapshot], |rt, roots| {
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, snapshot);
         let items =
             Gc::<tuple::Tuple>::downcast(roots[0]).ok_or_else(|| internal(rt, "argument tuple"))?;
         let mut result = Vec::with_capacity(tuple::len(items));
@@ -242,7 +228,8 @@ fn run_at_fork(rt: &mut Rt, phase: usize) -> PyResult<()> {
         return Ok(());
     };
     let snapshot = typeops::sequence_tuple(&mut vm.rt, tuple::item(lists, phase))?;
-    rooted(&mut vm.rt, &mut [snapshot], |rt, roots| {
+    rooted(&mut vm.rt, 1, |rt, roots| {
+        roots.set(0, snapshot);
         let callbacks = Gc::<tuple::Tuple>::downcast(roots[0])
             .ok_or_else(|| internal(rt, "callback snapshot"))?;
         let count = tuple::len(callbacks);

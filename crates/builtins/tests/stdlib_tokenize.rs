@@ -11,10 +11,11 @@ use objects::dict::Dict;
 use objects::{Gc, dict, intern};
 use vm::{VmThread, call, function};
 
-fn interpreter(config: vm::VmConfig) -> Box<VmThread> {
-    let mut vm = support::start(config);
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+fn interpreter(config: vm::VmConfig) -> Box<vm::Interpreter> {
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 fn execute(vm: &mut VmThread, source: &str) {
@@ -201,8 +202,9 @@ else:
 
 #[test]
 fn native_tokenizer_and_python_callers() {
-    let mut vm = interpreter(support::config(vm::Driver::Match, false, false));
-    execute(&mut vm, SOURCE);
+    let mut interp = interpreter(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    execute(vm, SOURCE);
     assert!(
         vm.registered_type(&builtins::stdlib::tokenize::TOKENIZER_ITER)
             .is_some()
@@ -211,9 +213,10 @@ fn native_tokenizer_and_python_callers() {
 
 #[test]
 fn explicit_shift_jis_encoding_overrides_source_cookie() {
-    let mut vm = interpreter(support::config(vm::Driver::Match, false, false));
+    let mut interp = interpreter(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
     execute(
-        &mut vm,
+        vm,
         r#"
 from _tokenize import TokenizerIter
 source = b'# coding: latin-1\n"\x82\xa0"\n'
@@ -228,9 +231,10 @@ assert result[-2] == (4, '\n', (2, 3), (2, 4), '"あ"\n')
 
 #[test]
 fn native_callback_and_encoding_roots_survive_gc_stress() {
-    let mut vm = interpreter(support::config(vm::Driver::Match, false, true));
+    let mut interp = interpreter(support::config(vm::Driver::Match, false, true));
+    let vm = interp.main_context_mut();
     execute(
-        &mut vm,
+        vm,
         r"
 from _tokenize import TokenizerIter
 class Reader:

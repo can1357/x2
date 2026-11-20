@@ -9,12 +9,13 @@ use objects::{
     hashing, instance, intern, string, tuple, typeops,
 };
 use vm::{Driver, VmThread};
-fn start_with(config: vm::VmConfig) -> Box<VmThread> {
-    let mut vm = support::start(config);
-    builtins::install(&mut vm).expect("install");
-    vm
+fn start_with(config: vm::VmConfig) -> Box<vm::Interpreter> {
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).expect("install");
+    interp
 }
-fn start() -> Box<VmThread> {
+fn start() -> Box<vm::Interpreter> {
     start_with(support::config(Driver::Match, false, false))
 }
 fn attr(vm: &mut VmThread, value: Value, name: &'static str) -> Value {
@@ -40,9 +41,10 @@ fn run_source(vm: &mut VmThread, source: &str) {
 
 #[test]
 fn native_types_exports_do_not_shadow_python_stdlib() {
-    let mut vm = start();
+    let mut interp = start();
+    let vm = interp.main_context_mut();
     run_source(
-        &mut vm,
+        vm,
         r#"
 import sys
 assert 'types' not in sys.modules
@@ -96,36 +98,38 @@ assert repr(int | str) == 'int | str'
 }
 #[test]
 fn alias_normalization_rendering_and_unpacking() {
-    let mut vm = start();
-    let list = ty(&vm, BuiltinType::List);
-    let int = ty(&vm, BuiltinType::Int);
+    let mut interp = start();
+    let vm = interp.main_context_mut();
+    let list = ty(vm, BuiltinType::List);
+    let int = ty(vm, BuiltinType::Int);
     let alias = builtins::generics::alias(&mut vm.rt, list, int).unwrap();
-    assert_eq!(repr(&mut vm, alias), "list[int]");
-    assert_eq!(attr(&mut vm, alias, "__origin__"), list);
-    let args = attr(&mut vm, alias, "__args__");
-    assert_eq!(repr(&mut vm, args), "(<class 'int'>,)");
+    assert_eq!(repr(vm, alias), "list[int]");
+    assert_eq!(attr(vm, alias, "__origin__"), list);
+    let args = attr(vm, alias, "__args__");
+    assert_eq!(repr(vm, args), "(<class 'int'>,)");
     let iterator = container::iter(&mut vm.rt, alias).unwrap();
     let unpacked = container::next(&mut vm.rt, iterator).unwrap().unwrap();
-    assert_eq!(repr(&mut vm, unpacked), "*list[int]");
-    assert_eq!(attr(&mut vm, unpacked, "__unpacked__"), Value::TRUE);
+    assert_eq!(repr(vm, unpacked), "*list[int]");
+    assert_eq!(attr(vm, unpacked, "__unpacked__"), Value::TRUE);
     assert!(!compare::eq(&mut vm.rt, alias, unpacked).unwrap());
     assert_eq!(
         hashing::hash(&mut vm.rt, alias).unwrap(),
         hashing::hash(&mut vm.rt, unpacked).unwrap()
     );
     assert!(container::next(&mut vm.rt, iterator).unwrap().is_none());
-    let tuple_type = ty(&vm, BuiltinType::Tuple);
+    let tuple_type = ty(vm, BuiltinType::Tuple);
     let args = tuple::from_slice(&mut vm.rt, &[int, Value::ELLIPSIS]).unwrap();
     let alias = builtins::generics::alias(&mut vm.rt, tuple_type, args).unwrap();
-    assert_eq!(repr(&mut vm, alias), "tuple[int, ...]");
+    assert_eq!(repr(vm, alias), "tuple[int, ...]");
 }
 #[test]
 fn unions_flatten_deduplicate_and_check_instances() {
-    let mut vm = start();
-    let int = ty(&vm, BuiltinType::Int);
-    let str_type = ty(&vm, BuiltinType::Str);
+    let mut interp = start();
+    let vm = interp.main_context_mut();
+    let int = ty(vm, BuiltinType::Int);
+    let str_type = ty(vm, BuiltinType::Str);
     let union = builtins::generics::union(&mut vm.rt, int, str_type).unwrap();
-    assert_eq!(repr(&mut vm, union), "int | str");
+    assert_eq!(repr(vm, union), "int | str");
     let reversed = builtins::generics::union(&mut vm.rt, str_type, int).unwrap();
     assert!(compare::eq(&mut vm.rt, union, reversed).unwrap());
     assert_eq!(
@@ -147,17 +151,17 @@ fn unions_flatten_deduplicate_and_check_instances() {
         );
     }
     let nested = builtins::generics::union(&mut vm.rt, union, int).unwrap();
-    assert_eq!(repr(&mut vm, nested), "int | str");
+    assert_eq!(repr(vm, nested), "int | str");
     let optional = builtins::generics::union(&mut vm.rt, int, Value::NONE).unwrap();
-    assert_eq!(repr(&mut vm, optional), "int | None");
-    let list = ty(&vm, BuiltinType::List);
+    assert_eq!(repr(vm, optional), "int | None");
+    let list = ty(vm, BuiltinType::List);
     let parameterized = builtins::generics::alias(&mut vm.rt, list, int).unwrap();
     let union = builtins::generics::union(&mut vm.rt, int, parameterized).unwrap();
     assert!(typeops::isinstance(&mut vm.rt, support::int(1), union).unwrap());
     let empty = objects::list::from_slice(&mut vm.rt, &[]).unwrap();
     assert!(typeops::isinstance(&mut vm.rt, empty, union).is_err());
     assert_eq!(
-        support::describe_pending(&mut vm),
+        support::describe_pending(vm),
         "TypeError: isinstance() argument 2 cannot be a parameterized generic"
     );
     let string = string::from_str(&mut vm.rt, "str").unwrap();
@@ -182,7 +186,8 @@ static PARAMETER_METHODS: &[MethodDef] = &[
 ];
 #[test]
 fn substitution_uses_protocol_not_concrete_parameter_type() {
-    let mut vm = start_with(support::config(Driver::Match, false, true));
+    let mut interp = start_with(support::config(Driver::Match, false, true));
+    let vm = interp.main_context_mut();
     let custom = typeops::new_static_type(
         &mut vm.rt,
         &typeops::StaticTypeSpec {
@@ -197,34 +202,35 @@ fn substitution_uses_protocol_not_concrete_parameter_type() {
     )
     .unwrap();
     let parameter = instance::new(&mut vm.rt, custom).unwrap();
-    let list = ty(&vm, BuiltinType::List);
-    let int = ty(&vm, BuiltinType::Int);
+    let list = ty(vm, BuiltinType::List);
+    let int = ty(vm, BuiltinType::Int);
     let alias = builtins::generics::alias(&mut vm.rt, list, parameter).unwrap();
-    assert_eq!(repr(&mut vm, alias), "list[~T]");
+    assert_eq!(repr(vm, alias), "list[~T]");
     let substituted = container::getitem(&mut vm.rt, alias, int).unwrap();
-    assert_eq!(repr(&mut vm, substituted), "list[int]");
+    assert_eq!(repr(vm, substituted), "list[int]");
     let none = tuple::from_slice(&mut vm.rt, &[]).unwrap();
     assert!(container::getitem(&mut vm.rt, alias, none).is_err());
     assert_eq!(
-        support::describe_pending(&mut vm),
+        support::describe_pending(vm),
         // CPython 3.15 (`_Py_subs_parameters`): "at least" only comes from a TypeVar's
         // `__typing_prepare_subst__`, which this parameter type does not define.
         "TypeError: Too few arguments for list[~T]; actual 0, expected 1"
     );
     assert!(container::getitem(&mut vm.rt, substituted, int).is_err());
     assert_eq!(
-        support::describe_pending(&mut vm),
+        support::describe_pending(vm),
         "TypeError: list[int] is not a generic class"
     );
 }
 #[test]
 fn alias_calls_origin_and_class_getitem_is_exactly_installed() {
-    let mut vm = start();
-    let list = ty(&vm, BuiltinType::List);
-    let int = ty(&vm, BuiltinType::Int);
+    let mut interp = start();
+    let vm = interp.main_context_mut();
+    let list = ty(vm, BuiltinType::List);
+    let int = ty(vm, BuiltinType::Int);
     let alias = container::getitem(&mut vm.rt, list, int).unwrap();
     let value = call::call(&mut vm.rt, alias, &[], Value::NONE).unwrap();
-    assert_eq!(repr(&mut vm, value), "[]");
+    assert_eq!(repr(vm, value), "[]");
     for id in [
         BuiltinType::List,
         BuiltinType::Tuple,
@@ -239,7 +245,7 @@ fn alias_calls_origin_and_class_getitem_is_exactly_installed() {
         BuiltinType::Coroutine,
         BuiltinType::AsyncGenerator,
     ] {
-        let value = ty(&vm, id);
+        let value = ty(vm, id);
         let key = intern::intern_static(&mut vm.rt, "__class_getitem__").unwrap();
         assert!(
             attribute::getattr_opt(&mut vm.rt, value, key)
@@ -256,9 +262,9 @@ fn alias_calls_origin_and_class_getitem_is_exactly_installed() {
             .expect("template type")
             .value(&vm.rt);
         let alias = container::getitem(&mut vm.rt, value, int).unwrap();
-        assert_eq!(attr(&mut vm, alias, "__origin__"), value);
+        assert_eq!(attr(vm, alias, "__origin__"), value);
     }
-    let type_type = ty(&vm, BuiltinType::Type);
+    let type_type = ty(vm, BuiltinType::Type);
     let key = intern::intern_static(&mut vm.rt, "__class_getitem__").unwrap();
     assert!(
         attribute::getattr_opt(&mut vm.rt, type_type, key)

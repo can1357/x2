@@ -291,10 +291,10 @@ impl Drop for InitialDescriptor {
 fn init(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let mut roots = abi::RootRange::new(&raw const this, 1);
     // SAFETY: this and roots stay at fixed addresses until every return rejoins below.
-    unsafe { rt.th.link_roots(&raw mut roots) };
+    unsafe { rt.thread_mut().link_roots(&raw mut roots) };
     let result = initialize(rt, this, args, names);
     // SAFETY: the range was linked above and initialize cannot bypass this unlink.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
+    unsafe { rt.thread_mut().unlink_roots(&raw mut roots) };
     result
 }
 
@@ -329,7 +329,7 @@ fn initialize(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResul
         4,
     )?;
     let mode_value = if mode_value.is_missing() {
-        rt.consts.latin1_chars[usize::from(b'r')]
+        rt.shared().consts.latin1_chars[usize::from(b'r')]
     } else {
         mode_value
     };

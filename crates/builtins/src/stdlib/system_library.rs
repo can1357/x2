@@ -73,17 +73,22 @@ impl Library {
 /// `cfg($dlopen)`, wrappers of the same names and signatures that open the library named by
 /// the build-time variable `$variable` on first use; otherwise an `extern` block carrying the
 /// leading attributes (`#[link(name = "z")]`, or none when `build.rs` links the library).
+/// A leading `@variadic fn ... => accessor` declaration exposes the resolved C-variadic pointer
+/// through `accessor()` under `cfg($dlopen)` because a Rust wrapper cannot forward `...`.
 /// Also defines `load_system_library()`, which a module's `init` calls under `cfg($dlopen)` to
 /// fail its import when the library cannot be opened; `$library` names it in messages.
 macro_rules! system_functions {
     (
         $(#[$block:meta])*
         library = $library:literal, dlopen = $dlopen:meta, variable = $variable:literal;
+        $(@variadic $raw_vis:vis fn $raw:ident($($raw_arg:ident: $raw_ty:ty),+, ...) -> $raw_ret:ty
+            => $accessor:ident;)?
         $( $(#[$meta:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?; )*
     ) => {
         #[cfg(not($dlopen))]
         $(#[$block])*
         unsafe extern "C" {
+            $($raw_vis fn $raw($($raw_arg: $raw_ty),+, ...) -> $raw_ret;)?
             $( $(#[$meta])* $vis fn $name($($arg: $ty),*) $(-> $ret)?; )*
         }
 
@@ -94,6 +99,7 @@ macro_rules! system_functions {
             reason = "fields carry the C names; `expect` would fail for all-snake-case libraries"
         )]
         struct SystemFunctions {
+            $($raw: unsafe extern "C" fn($($raw_ty),+, ...) -> $raw_ret,)?
             $( $name: unsafe extern "C" fn($($ty),*) $(-> $ret)?, )*
         }
 
@@ -108,12 +114,12 @@ macro_rules! system_functions {
                 // SAFETY: each field's type is the C declaration of the function of its name.
                 unsafe {
                     Ok(SystemFunctions {
-                        $( $name: library.function(
-                            ::core::ffi::CStr::from_bytes_with_nul(
-                                concat!(stringify!($name), "\0").as_bytes(),
-                            )
-                            .expect("a NUL-terminated symbol name"),
-                        )?, )*
+                        $($raw: $crate::stdlib::system_library::system_functions!(
+                            @resolve library, $raw
+                        )?,)?
+                        $($name: $crate::stdlib::system_library::system_functions!(
+                            @resolve library, $name
+                        )?,)*
                     })
                 }
             });
@@ -123,6 +129,17 @@ macro_rules! system_functions {
         pub(super) fn load_system_library() -> Result<(), &'static str> {
             SYSTEM_FUNCTIONS.as_ref().map(|_| ()).map_err(String::as_str)
         }
+
+        $(
+            #[cfg($dlopen)]
+            #[inline]
+            fn $accessor() -> unsafe extern "C" fn($($raw_ty),+, ...) -> $raw_ret {
+                SYSTEM_FUNCTIONS
+                    .as_ref()
+                    .expect(concat!($library, " opens when its module is imported"))
+                    .$raw
+            }
+        )?
 
         $(
             $(#[$meta])*
@@ -140,6 +157,14 @@ macro_rules! system_functions {
                 unsafe { (functions.$name)($($arg),*) }
             }
         )*
+    };
+    (@resolve $library:ident, $name:ident) => {
+        $library.function(
+            ::core::ffi::CStr::from_bytes_with_nul(
+                concat!(stringify!($name), "\0").as_bytes(),
+            )
+            .expect("a NUL-terminated symbol name"),
+        )
     };
 }
 

@@ -27,17 +27,19 @@ fn execute(vm: &mut VmThread, source: &str) {
 // The native-only stress fixture creates five hashes and two copies, with no stdlib imports.
 #[test]
 fn vectors_native_apis_and_stdlib_integration() {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     let source = [VECTORS, INTEGRATION].concat();
-    execute(&mut vm, &source);
+    execute(vm, &source);
 }
 
 #[test]
 fn native_hash_roots_under_gc_stress() {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, true));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    execute(&mut vm, STRESS);
+    let mut interp = support::start(support::config(vm::Driver::Match, false, true));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    execute(vm, STRESS);
 }
 
 const INTEGRATION: &str = r#"

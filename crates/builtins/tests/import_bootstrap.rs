@@ -71,12 +71,13 @@ fn frozen_bootstrap_modules_are_the_stdlib_bootstrap_and_bytecode_uses_the_x2_ta
     ));
     std::fs::create_dir(&root).expect("test directory");
     std::fs::write(root.join("probe.py"), "VALUE = 42\n").expect("probe module");
-    let mut vm = support::start(support::config(vm::Driver::Match, false, false));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    let unit = support::compile(&mut vm, PROGRAM, "<import bootstrap>");
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    let unit = support::compile(vm, PROGRAM, "<import bootstrap>");
     let code = vm
         .load_code(&unit)
-        .unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+        .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     let globals = dict::new(&mut vm.rt).expect("globals");
     let dictionary = Gc::<dict::Dict>::exact(globals).expect("dict");
     for (name, value) in [
@@ -88,8 +89,8 @@ fn frozen_bootstrap_modules_are_the_stdlib_bootstrap_and_bytecode_uses_the_x2_ta
         dict::setitem(&mut vm.rt, dictionary, name, value).expect("global");
     }
     let builtins = vm.builtins();
-    let function = function::new(&mut vm, code, globals, builtins).expect("function");
-    let outcome = call::run_with_locals(&mut vm, function, globals);
+    let function = function::new(vm, code, globals, builtins).expect("function");
+    let outcome = call::run_with_locals(vm, function, globals);
     let _ = std::fs::remove_dir_all(&root);
-    outcome.unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
+    outcome.unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
 }

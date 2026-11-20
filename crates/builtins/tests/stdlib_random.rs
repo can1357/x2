@@ -16,14 +16,15 @@ enum GcMode {
     Stress,
 }
 
-fn interpreter(mode: GcMode) -> Box<VmThread> {
-    let mut vm = support::start(support::config(
+fn interpreter(mode: GcMode) -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(
         Driver::Match,
         false,
         matches!(mode, GcMode::Stress),
     ));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) -> Value {
@@ -44,9 +45,10 @@ fn run(vm: &mut VmThread, source: &str) -> Value {
 
 #[test]
 fn native_generator_owners_and_reentrant_conversions_survive_gc_stress() {
-    let mut vm = interpreter(GcMode::Stress);
+    let mut interp = interpreter(GcMode::Stress);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import _random
 R = _random.Random
@@ -82,10 +84,11 @@ assert method() == 0.6394267984578837
 
 #[test]
 fn mt19937_complete_state_and_float_oracle_vectors() {
-    let mut vm = interpreter(GcMode::Normal);
+    let mut interp = interpreter(GcMode::Normal);
+    let vm = interp.main_context_mut();
     assert!(vm.native_initializer("_random").is_some());
     run(
-        &mut vm,
+        vm,
         r"import _random
 R = _random.Random
 expected = (
@@ -200,9 +203,10 @@ assert r.random() == 0.0 and r.getstate()[-1] == 2
 
 #[test]
 fn exact_getrandbits_word_order_truncation_and_twist_boundaries() {
-    let mut vm = interpreter(GcMode::Normal);
+    let mut interp = interpreter(GcMode::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"from _random import Random as R
 r = R(42)
 for bits, expected in [
@@ -240,9 +244,10 @@ assert r.random() == 0.6394267984578837
 
 #[test]
 fn native_hash_seeds_integer_subclasses_and_reentrant_gc_callbacks() {
-    let mut vm = interpreter(GcMode::Normal);
+    let mut interp = interpreter(GcMode::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"import _random, gc
 R = _random.Random
 class Integer(int):
@@ -346,9 +351,10 @@ assert f() == 0.6394267984578837
 
 #[test]
 fn native_exact_errors_and_constructor_subclass_rules() {
-    let mut vm = interpreter(GcMode::Normal);
+    let mut interp = interpreter(GcMode::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"import _random
 R = _random.Random
 r = R(42)
@@ -454,9 +460,10 @@ else:
 
 #[test]
 fn unchanged_python_random_facade_uses_the_native_core() {
-    let mut vm = interpreter(GcMode::Normal);
+    let mut interp = interpreter(GcMode::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"import random, _random
 assert random.Random.__base__ is _random.Random
 r = random.Random(42)
@@ -515,9 +522,10 @@ assert OnlyBits(42).randrange(100) == 0
 
 #[test]
 fn reimport_keeps_existing_generators_and_defining_base_rules_alive() {
-    let mut vm = interpreter(GcMode::Normal);
+    let mut interp = interpreter(GcMode::Normal);
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"import _random, sys, gc
 old = _random.Random
 r = old(42)
@@ -544,9 +552,10 @@ assert _random.Random(42).random() == 0.6394267984578837
 
 #[test]
 fn module_and_type_state_are_interpreter_local() {
-    let mut first = interpreter(GcMode::Normal);
+    let mut interp = interpreter(GcMode::Normal);
+    let first = interp.main_context_mut();
     run(
-        &mut first,
+        first,
         r"import _random
 _random.probe = _random.Random(42)
 try:
@@ -557,18 +566,19 @@ else:
     raise AssertionError('_random.Random is immutable')
 ",
     );
-    let mut second = interpreter(GcMode::Normal);
-    run(
-        &mut second,
-        r"import _random
+    support::deep(|| {
+        let mut interp = interpreter(GcMode::Normal);
+        run(
+            interp.main_context_mut(),
+            r"import _random
 assert not hasattr(_random, 'probe')
-assert not hasattr(_random.Random, 'probe')
 _random.probe = _random.Random(7)
 _random.probe.random()
 ",
-    );
+        );
+    });
     run(
-        &mut first,
+        first,
         r"import _random
 assert _random.probe.random() == 0.6394267984578837
 assert not hasattr(_random.Random, 'probe')

@@ -12,10 +12,11 @@ use objects::dict::{self, Dict};
 use objects::{Gc, intern};
 use vm::{VmThread, call, function};
 
-fn interpreter(config: vm::VmConfig) -> Box<VmThread> {
-    let mut vm = support::start(config);
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+fn interpreter(config: vm::VmConfig) -> Box<vm::Interpreter> {
+    let mut interp = support::start(config);
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) -> Value {
@@ -37,9 +38,10 @@ fn run(vm: &mut VmThread, source: &str) -> Value {
 #[test]
 fn small_context_switch_smoke_across_driver_modes() {
     for (driver, reenter) in support::MODES {
-        let mut vm = interpreter(support::config(driver, reenter, false));
+        let mut interp = interpreter(support::config(driver, reenter, false));
+        let vm = interp.main_context_mut();
         run(
-            &mut vm,
+            vm,
             r"
 from _contextvars import ContextVar, Token, copy_context
 v = ContextVar('smoke', default=0)
@@ -59,9 +61,10 @@ assert snapshot[v] == 1
 
 #[test]
 fn focused_gc_stress_preserves_shared_nodes_tokens_and_iterator_snapshots() {
-    let mut vm = interpreter(support::config(vm::Driver::Match, false, true));
+    let mut interp = interpreter(support::config(vm::Driver::Match, false, true));
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 from _contextvars import ContextVar, copy_context
 variables = [ContextVar(str(i)) for i in range(8)]
@@ -85,9 +88,10 @@ assert [saved[var][0] for var in variables] == list(range(8, 16))
 
 #[test]
 fn variables_defaults_hashes_tokens_and_context_managers() {
-    let mut vm = interpreter(support::config(vm::Driver::Match, false, false));
+    let mut interp = interpreter(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 from _contextvars import Context, ContextVar, Token, copy_context
 v = ContextVar('value')
@@ -157,9 +161,10 @@ assert Token[str].__origin__ is Token
 
 #[test]
 fn context_switches_restore_on_errors_and_reentrancy() {
-    let mut vm = interpreter(support::config(vm::Driver::Match, false, false));
+    let mut interp = interpreter(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 from _contextvars import Context, ContextVar, copy_context
 v = ContextVar('x', default=0)
@@ -210,9 +215,10 @@ assert empty.run(empty.copy).run(v.get) == 0
 
 #[test]
 fn persistent_updates_snapshot_iterators_and_mapping_equality() {
-    let mut vm = interpreter(support::config(vm::Driver::Match, false, false));
+    let mut interp = interpreter(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 from _contextvars import Context, ContextVar, copy_context
 variables = [ContextVar('v' + str(i)) for i in range(128)]
@@ -285,9 +291,10 @@ assert right[key] == 'changed-right'
 
 #[test]
 fn token_validation_order_and_non_lifo_missing_reset() {
-    let mut vm = interpreter(support::config(vm::Driver::Match, false, false));
+    let mut interp = interpreter(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 from _contextvars import Context, ContextVar, Token
 v = ContextVar('x')
@@ -332,9 +339,10 @@ assert v.get() == 2
 
 #[test]
 fn argument_errors_immutability_and_module_reimport() {
-    let mut vm = interpreter(support::config(vm::Driver::Match, false, false));
+    let mut interp = interpreter(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 import _contextvars as module
 from _contextvars import Context, ContextVar, Token, copy_context
@@ -393,9 +401,10 @@ v.reset(token)
 
 #[test]
 fn contextvar_str_subclasses_hash_once_and_preserve_name_identity() {
-    let mut vm = interpreter(support::config(vm::Driver::Match, false, false));
+    let mut interp = interpreter(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r#"
 from _contextvars import ContextVar
 calls = []
@@ -426,9 +435,10 @@ else:
 #[test]
 fn pure_python_contextvars_facade_uses_native_types() {
     // Requires the native _abc dependency of _collections_abc, not decimal/asyncio.
-    let mut vm = interpreter(support::config(vm::Driver::Match, false, false));
+    let mut interp = interpreter(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
     run(
-        &mut vm,
+        vm,
         r"
 import contextvars
 import _contextvars

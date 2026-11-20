@@ -321,13 +321,9 @@ fn object(value: &Value) -> &DbmObject {
     native::get::<DbmObject>(value).expect("method descriptor validates the receiver")
 }
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: native functions run on the runtime embedded in a `VmThread`.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn error(rt: &mut Rt, message: &'static str) -> Raised {
-    let class = vm(rt)
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let class = unsafe { VmThread::from_rt(rt) }
         .registered_type(&ERROR_TYPE)
         .expect("_dbm initialized");
     rt.raise_class(class, message)
@@ -822,7 +818,10 @@ fn open(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> 
         flags,
         size: None,
     };
-    let ty = vm(rt).registered_type(&DBM_TYPE).expect("_dbm initialized");
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let ty = unsafe { VmThread::from_rt(rt) }
+        .registered_type(&DBM_TYPE)
+        .expect("_dbm initialized");
     native::alloc(
         rt,
         ty,
@@ -841,7 +840,8 @@ fn open_error(rt: &mut Rt, errno: c_int, path: &CStr) -> Raised {
         let text = string::from_str(rt, &message)?;
         let errors = objects::intern::intern_static(rt, "surrogateescape")?;
         let filename = bytes::decode(rt, path.to_bytes(), Value::MISSING, errors)?;
-        let class = vm(rt)
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        let class = unsafe { VmThread::from_rt(rt) }
             .registered_type(&ERROR_TYPE)
             .expect("_dbm initialized")
             .value(rt);

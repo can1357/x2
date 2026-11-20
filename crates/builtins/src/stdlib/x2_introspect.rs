@@ -11,7 +11,7 @@ pub(crate) mod dis_view;
 
 use std::fmt::{self, Write};
 
-use abi::{Ins, Op, Operands, RootRange, Value, Wide};
+use abi::{Ins, Op, Operands, Value, Wide, rooted};
 use compiler::{
     CellSource, CodeFlags, ExceptionEntry, FunctionSpec, IterSite, LiveCode, Text,
     live_sets as compute_live_sets, write_listing,
@@ -25,31 +25,14 @@ use vm::code::listing::{CodeListing, text_of};
 use vm::code::{Code, function_spec};
 use vm::quicken::SiteKind as StatKind;
 
-/// Runs `body` with `len` scratch slots (initially `None`) the collector treats as roots.
-fn rooted<R>(
-    rt: &mut Rt,
-    len: usize,
-    body: impl FnOnce(&mut Rt, &mut [Value]) -> PyResult<R>,
-) -> PyResult<R> {
-    let mut slots = vec![Value::NONE; len];
-    let mut range = RootRange::new(slots.as_ptr(), len);
-    // SAFETY: `slots` is neither moved nor resized while `range` is linked; `range` stays on
-    // this frame and is unlinked below on every path.
-    unsafe { rt.th.link_roots(&raw mut range) };
-    let result = body(rt, &mut slots);
-    // SAFETY: linked above.
-    unsafe { rt.th.unlink_roots(&raw mut range) };
-    result
-}
-
 /// Follows `__func__`, then `__code__` or a generator's `gi_code`/`cr_code`/`ag_code`, to a
 /// code object; `None` when `obj` leads to none.
 fn resolve_code(rt: &mut Rt, obj: Value) -> PyResult<Option<Gc<Code>>> {
     rooted(rt, 1, |rt, slots| {
-        slots[0] = obj;
+        slots.set(0, obj);
         let func = intern::intern_static(rt, "__func__")?;
         if let Some(inner) = attribute::getattr_opt(rt, slots[0], func)? {
-            slots[0] = inner;
+            slots.set(0, inner);
         }
         if let Some(code) = Gc::<Code>::downcast(slots[0]) {
             return Ok(Some(code));
@@ -68,13 +51,15 @@ fn resolve_code(rt: &mut Rt, obj: Value) -> PyResult<Option<Gc<Code>>> {
 
 /// A code object or something carrying one, else `TypeError`.
 fn require_code(rt: &mut Rt, function: &str, obj: Value) -> PyResult<Gc<Code>> {
-    resolve_code(rt, obj)?.ok_or_else(|| {
+    let code = resolve_code(rt, obj)?.ok_or_else(|| {
         let name = rt.type_name(obj);
         rt.raise(
             Exc::TypeError,
             format!("{function}() expected a code object or a function, not '{name}'"),
         )
-    })
+    })?;
+    vm::code::prepare_rt(rt, code)?;
+    Ok(code)
 }
 
 /// The constant indices `MAKE_FUNCTION` reads as specs, by walking the canonical words.
@@ -110,6 +95,7 @@ fn write_code(rt: &mut Rt, out: &mut String, code: Gc<Code>, adaptive: bool) -> 
 
 /// Appends the listing of `code` without the code objects among its constants.
 fn write_code_alone(rt: &mut Rt, out: &mut String, code: Gc<Code>, adaptive: bool) -> PyResult<()> {
+    vm::code::prepare_rt(rt, code)?;
     let specs = spec_constants(code.canon());
     let mut consts = Vec::with_capacity(code.consts().len());
     for (index, &value) in code.consts().iter().enumerate() {
@@ -246,12 +232,12 @@ fn disassemble_object(rt: &mut Rt, out: &mut String, obj: Value, adaptive: bool)
     }
     rooted(rt, 3, |rt, slots| {
         let key = intern::intern_static(rt, "__dict__")?;
-        slots[0] = attribute::getattr(rt, obj, key)?;
+        slots.set(0, attribute::getattr(rt, obj, key)?);
         let items = intern::intern_static(rt, "items")?;
         let method = attribute::getattr(rt, slots[0], items)?;
-        slots[1] = rt.call(method, &[])?;
-        slots[1] = container::iter(rt, slots[1])?;
-        slots[2] = list::from_slice(rt, &[])?;
+        slots.set(1, rt.call(method, &[])?);
+        slots.set(1, container::iter(rt, slots[1])?);
+        slots.set(2, list::from_slice(rt, &[])?);
         let members = Gc::<list::List>::exact(slots[2]).expect("a list");
         while let Some(item) = container::next(rt, slots[1])? {
             list::append(rt, members, item)?;
@@ -285,13 +271,14 @@ fn disassemble_object(rt: &mut Rt, out: &mut String, obj: Value, adaptive: bool)
 /// Writes `text` to `file` (`sys.stdout` when `None`) with its `write` method.
 fn emit(rt: &mut Rt, file: Value, text: &str) -> PyResult<()> {
     rooted(rt, 2, |rt, slots| {
-        slots[0] = if file.is_none() || file.is_unbound() {
+        let file = if file.is_none() || file.is_unbound() {
             crate::sys::get(rt, "stdout")?
                 .ok_or_else(|| rt.raise(Exc::RuntimeError, "lost sys.stdout"))?
         } else {
             file
         };
-        slots[1] = string::from_str(rt, text)?;
+        slots.set(0, file);
+        slots.set(1, string::from_str(rt, text)?);
         let write = intern::intern_static(rt, "write")?;
         let method = attribute::getattr(rt, slots[0], write)?;
         rt.call(method, &[slots[1]])?;
@@ -328,11 +315,11 @@ fn install_dis(rt: &mut Rt, this: Value, module: Value) -> PyResult<Value> {
 /// Builds a dict in `slots[0]`, `slots[1]` holding each value until it is inserted.
 fn put(
     rt: &mut Rt,
-    slots: &mut [Value],
+    slots: &mut abi::RootSlots<'_>,
     key: &'static str,
     value: impl FnOnce(&mut Rt) -> PyResult<Value>,
 ) -> PyResult<()> {
-    slots[1] = value(rt)?;
+    slots.set(1, value(rt)?);
     let key = intern::intern_static(rt, key)?;
     let target = Gc::<dict::Dict>::exact(slots[0]).expect("a dict");
     dict::setitem(rt, target, key, slots[1])
@@ -340,10 +327,10 @@ fn put(
 
 fn new_dict(
     rt: &mut Rt,
-    fill: impl FnOnce(&mut Rt, &mut [Value]) -> PyResult<()>,
+    fill: impl FnOnce(&mut Rt, &mut abi::RootSlots<'_>) -> PyResult<()>,
 ) -> PyResult<Value> {
     rooted(rt, 2, |rt, slots| {
-        slots[0] = dict::new(rt)?;
+        slots.set(0, dict::new(rt)?);
         fill(rt, slots)?;
         Ok(slots[0])
     })
@@ -357,8 +344,8 @@ fn int_value(rt: &mut Rt, value: impl TryInto<i64>) -> PyResult<Value> {
 /// A tuple (or list) of ints.
 fn int_sequence(rt: &mut Rt, values: &[i64], as_list: bool) -> PyResult<Value> {
     rooted(rt, values.len(), |rt, slots| {
-        for (slot, &value) in slots.iter_mut().zip(values) {
-            *slot = int::from_i64(rt, value)?;
+        for (slot, &value) in slots.cells().iter().zip(values) {
+            slot.set(int::from_i64(rt, value)?);
         }
         if as_list {
             list::from_slice(rt, slots)
@@ -371,8 +358,8 @@ fn int_sequence(rt: &mut Rt, values: &[i64], as_list: bool) -> PyResult<Value> {
 /// A tuple of strings.
 fn str_tuple(rt: &mut Rt, values: &[String]) -> PyResult<Value> {
     rooted(rt, values.len(), |rt, slots| {
-        for (slot, value) in slots.iter_mut().zip(values) {
-            *slot = string::from_str(rt, value)?;
+        for (slot, value) in slots.cells().iter().zip(values) {
+            slot.set(string::from_str(rt, value)?);
         }
         tuple::from_slice(rt, slots)
     })
@@ -381,8 +368,8 @@ fn str_tuple(rt: &mut Rt, values: &[String]) -> PyResult<Value> {
 /// A list of tuples of ints.
 fn rows_list(rt: &mut Rt, rows: &[Vec<i64>]) -> PyResult<Value> {
     rooted(rt, rows.len(), |rt, slots| {
-        for (slot, row) in slots.iter_mut().zip(rows) {
-            *slot = int_sequence(rt, row, false)?;
+        for (slot, row) in slots.cells().iter().zip(rows) {
+            slot.set(int_sequence(rt, row, false)?);
         }
         list::from_slice(rt, slots)
     })
@@ -513,11 +500,11 @@ fn live_sets(rt: &mut Rt, _: Value, obj: Value) -> PyResult<Value> {
 /// `{pc: (reg, ...)}`.
 fn pc_dict(rt: &mut Rt, rows: &[(i64, Vec<i64>)]) -> PyResult<Value> {
     rooted(rt, 3, |rt, slots| {
-        slots[0] = dict::new(rt)?;
+        slots.set(0, dict::new(rt)?);
         let target = Gc::<dict::Dict>::exact(slots[0]).expect("a dict");
         for (pc, registers) in rows {
-            slots[1] = int::from_i64(rt, *pc)?;
-            slots[2] = int_sequence(rt, registers, false)?;
+            slots.set(1, int::from_i64(rt, *pc)?);
+            slots.set(2, int_sequence(rt, registers, false)?);
             dict::setitem(rt, target, slots[1], slots[2])?;
         }
         Ok(slots[0])
@@ -568,7 +555,7 @@ fn cache_stats(rt: &mut Rt, _: Value) -> PyResult<Value> {
 
 /// `_x2.gc_stats()`: the collector's counters (the `--gc-stats` line's fields and more).
 fn gc_stats(rt: &mut Rt, _: Value) -> PyResult<Value> {
-    let stats = *rt.heap().stats();
+    let stats = rt.heap().stats();
     let fields: [(&'static str, u64); 16] = [
         ("collections", stats.collections),
         ("minor", stats.minor_collections),
@@ -656,49 +643,58 @@ fn heap_census(rt: &mut Rt, _: Value) -> PyResult<Value> {
     }
     let usage = rt.heap().usage();
     rooted(rt, 4, |rt, slots| {
-        slots[0] = dict::new(rt)?;
+        slots.set(0, dict::new(rt)?);
         for (name, row) in &rows {
-            slots[2] = string::from_str(rt, name)?;
-            slots[3] = int_sequence(rt, &[row.count, row.bytes, row.buffers], false)?;
+            slots.set(2, string::from_str(rt, name)?);
+            slots.set(
+                3,
+                int_sequence(rt, &[row.count, row.bytes, row.buffers], false)?,
+            );
             let target = Gc::<dict::Dict>::exact(slots[0]).expect("a dict");
             dict::setitem(rt, target, slots[2], slots[3])?;
         }
-        slots[1] = new_dict(rt, |rt, inner| {
-            let names = [
-                "objects",
-                "block_bytes",
-                "sites_bytes",
-                "instruction_bytes",
-                "constant_bytes",
-                "position_bytes",
-            ];
-            for (name, figure) in names.into_iter().zip(code_figures) {
-                put(rt, inner, name, |rt| int_value(rt, figure))?;
-            }
-            Ok(())
-        })?;
-        slots[2] = new_dict(rt, |rt, inner| {
-            let classes: Vec<Vec<i64>> = (0..usage.class_arenas.len())
-                .map(|index| {
-                    vec![
-                        gc::SizeClass::from_index(index).bytes() as i64,
-                        usage.class_arenas[index] as i64,
-                        usage.class_used_bytes[index] as i64,
-                    ]
-                })
-                .collect();
-            put(rt, inner, "classes", |rt| rows_list(rt, &classes))?;
-            for (name, figure) in [
-                ("large_objects", usage.large_objects),
-                ("large_bytes", usage.large_bytes),
-                ("large_cached_bytes", usage.large_cached_bytes),
-                ("side_bytes", usage.side_bytes),
-                ("collector_bytes", usage.collector_bytes),
-            ] {
-                put(rt, inner, name, |rt| int_value(rt, figure))?;
-            }
-            Ok(())
-        })?;
+        slots.set(
+            1,
+            new_dict(rt, |rt, inner| {
+                let names = [
+                    "objects",
+                    "block_bytes",
+                    "sites_bytes",
+                    "instruction_bytes",
+                    "constant_bytes",
+                    "position_bytes",
+                ];
+                for (name, figure) in names.into_iter().zip(code_figures) {
+                    put(rt, inner, name, |rt| int_value(rt, figure))?;
+                }
+                Ok(())
+            })?,
+        );
+        slots.set(
+            2,
+            new_dict(rt, |rt, inner| {
+                let classes: Vec<Vec<i64>> = (0..usage.class_arenas.len())
+                    .map(|index| {
+                        vec![
+                            gc::SizeClass::from_index(index).bytes() as i64,
+                            usage.class_arenas[index] as i64,
+                            usage.class_used_bytes[index] as i64,
+                        ]
+                    })
+                    .collect();
+                put(rt, inner, "classes", |rt| rows_list(rt, &classes))?;
+                for (name, figure) in [
+                    ("large_objects", usage.large_objects),
+                    ("large_bytes", usage.large_bytes),
+                    ("large_cached_bytes", usage.large_cached_bytes),
+                    ("side_bytes", usage.side_bytes),
+                    ("collector_bytes", usage.collector_bytes),
+                ] {
+                    put(rt, inner, name, |rt| int_value(rt, figure))?;
+                }
+                Ok(())
+            })?,
+        );
         tuple::from_slice(rt, &slots[..3])
     })
 }

@@ -147,6 +147,101 @@ def fused():
     return d, pairs
 for _ in range(40):
     r19 = repr(fused())
+def enum_edge(xs, start):
+    it = enumerate(xs, start=start)
+    rows = []
+    for i, x in it:
+        rows.append((i, x))
+        if len(rows) == 1:
+            xs.extend([['c'], ['d']])
+        if len(rows) == 2:
+            del xs[0]
+    xs.append(['e'])
+    return rows, next(it, 'done')
+def zip_edge(a, b, c, strict=False):
+    a, b, c = iter(a), iter(b), iter(c)
+    rows = []
+    try:
+        for x, y, z in zip(a, b, c, strict=strict):
+            rows.append((x, y, z))
+    except ValueError as e:
+        rows.append(str(e))
+    return rows, list(a), list(b), list(c)
+def pairs(a, b):
+    rows = []
+    for x, y in zip(a, b):
+        rows.append((x, y))
+    return rows
+for _ in range(40):
+    enum_edge([['a'], ['b']], -3)
+    zip_edge([0, 1, 2], (3, 4), range(10, 14))
+    pairs([0, 1], (2, 3))
+    p([['a'], ['b']])
+    r2 = g()
+r20 = repr(enum_edge([['a'], ['b']], 2**46 - 2))
+r21 = repr((zip_edge([0, 1, 2], (3, 4), range(10, 14)),
+            zip_edge([0], (3, 4), range(10, 14), strict=True)))
+shared = iter([0, 1, 2, 3, 4])
+shared_range = iter(range(2**46 - 4, 2**46 + 2))
+r22 = repr((pairs(shared, shared), next(shared, 'done'), pairs(shared_range, shared_range),
+            pairs(range(2**46 - 2, 2**46 + 1), ['a', 'b', 'c'])))
+r23 = repr(p([['a'], ['b']]))
+def dict_rows(d, mode):
+    view = d.items()
+    it = iter(view)
+    rows = []
+    try:
+        for k, v in it:
+            rows.append((k, v))
+            if k == 1:
+                if mode == 'size':
+                    d[10] = 'x'
+                elif mode == 'keys':
+                    del d[k]
+                    d[10] = 'x'
+                elif mode == 'value':
+                    d[3] = ['new']
+    except RuntimeError as e:
+        rows.append(str(e))
+    if mode == 'size':
+        del d[10]
+    try:
+        tail = next(it, 'done')
+    except RuntimeError as e:
+        tail = str(e)
+    return rows, tail
+def half_deleted(cls):
+    d = cls({0: 'zero', 1: ['one'], 2: 'two', 3: ['three'], 4: 'four', 5: ['five']})
+    for k in (0, 2, 4):
+        del d[k]
+    return d
+class DictSubclass(dict):
+    pass
+r24 = repr((dict_rows(half_deleted(dict), 'value'),
+            dict_rows(half_deleted(DictSubclass), 'value')))
+r25 = repr(dict_rows(half_deleted(dict), 'size'))
+r26 = repr(dict_rows(half_deleted(dict), 'keys'))
+
+import sys
+def view_total(d):
+    total = 0
+    for k, v in d.items():
+        total += k + v
+    return total
+for _ in range(30):
+    view_total({1: 2, 3: 4})
+monitor = sys.monitoring
+tool = 3
+seen = []
+monitor.use_tool_id(tool, 'dict rows')
+monitor.register_callback(tool, monitor.events.BRANCH_LEFT, lambda code, src, dst: seen.append((src, dst)))
+monitor.set_local_events(tool, view_total.__code__, monitor.events.BRANCH_LEFT)
+answer = view_total({1: 2, 3: 4})
+monitor.set_local_events(tool, view_total.__code__, 0)
+monitor.register_callback(tool, monitor.events.BRANCH_LEFT, None)
+monitor.free_tool_id(tool)
+branches = dict((src, left) for src, left, _ in view_total.__code__.co_branches())
+r27 = repr((answer, len(seen), all(branches.get(src) == dst for src, dst in seen)))
 result = "\n".join(
     f"{name} {value}"
     for name, value in sorted(globals().items())
@@ -154,8 +249,8 @@ result = "\n".join(
 )
 "#;
 
-/// CPython 3.14.6's `result` for [`PROGRAM`], one line per `rN`.
-const EXPECTED: [&str; 19] = [
+/// CPython's `result` for [`PROGRAM`], one line per `rN` (3.15.2 for the leaf row edges).
+const EXPECTED: [&str; 27] = [
     "r1 [(0, 1), (1, 2), (2, 3), -3, -3, -3, 14, 21, 30, (0, 1), (1, 2), (2, 3), 6, 9, 12]",
     "r10 ([0, 2, 4, 6], (0, 2, 100, 101), [4, 2, 0], '0,2,4')",
     "r11 ([0, 1, 2], ('boom',))",
@@ -168,6 +263,14 @@ const EXPECTED: [&str; 19] = [
     "r18 [0, 1, 2]",
     "r19 ({1: 'b', 3: 'd', 5: 'f'}, [(0, 'x'), (1, 'y'), (2, 'z')])",
     "r2 not enough values to unpack (expected 3, got 2)",
+    "r20 ([(70368744177662, ['a']), (70368744177663, ['b']), (70368744177664, ['d'])], 'done')",
+    "r21 (([(0, 3, 10), (1, 4, 11)], [], [], [12, 13]), ([(0, 3, 10), 'zip() argument 2 is longer than argument 1'], [], [], [11, 12, 13]))",
+    "r22 ([(0, 1), (2, 3)], 'done', [(70368744177660, 70368744177661), (70368744177662, 70368744177663), (70368744177664, 70368744177665)], [(70368744177662, 'a'), (70368744177663, 'b'), (70368744177664, 'c')])",
+    "r23 [(['a'], ['a']), (['b'], ['b'])]",
+    "r24 (([(1, ['one']), (3, ['new']), (5, ['five'])], 'done'), ([(1, ['one']), (3, ['new']), (5, ['five'])], 'done'))",
+    "r25 ([(1, ['one']), 'dictionary changed size during iteration'], 'dictionary changed size during iteration')",
+    "r26 ([(1, ['one']), (3, ['three']), (5, ['five']), 'dictionary keys changed during iteration'], 'done')",
+    "r27 (10, 2, True)",
     "r3 (1, 3, 'zip() argument 2 is shorter than argument 1')",
     "r4 0",
     "r5 13835058055282163715",
@@ -177,13 +280,14 @@ const EXPECTED: [&str; 19] = [
     "r9 dictionary changed size during iteration",
 ];
 
-fn interpreter(driver: Driver, quicken: Quicken) -> Box<VmThread> {
-    let mut vm = support::start(VmConfig {
+fn interpreter(driver: Driver, quicken: Quicken) -> Box<vm::Interpreter> {
+    let mut interp = support::start(VmConfig {
         quicken,
         ..support::config(driver, false, false)
     });
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 fn result(vm: &mut VmThread) -> String {
@@ -218,11 +322,8 @@ fn native_iteration_and_generator_draining_match_cpython() {
         (Driver::Match, Quicken::DeoptStress),
         (Driver::Threaded, Quicken::On),
     ] {
-        let mut vm = interpreter(driver, quicken);
-        assert_eq!(
-            result(&mut vm),
-            EXPECTED.join("\n"),
-            "{driver:?} {quicken:?}"
-        );
+        let mut interp = interpreter(driver, quicken);
+        let vm = interp.main_context_mut();
+        assert_eq!(result(vm), EXPECTED.join("\n"), "{driver:?} {quicken:?}");
     }
 }

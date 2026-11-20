@@ -47,6 +47,9 @@ pub(super) type FunctionFn = unsafe extern "C" fn(*mut FunctionContext, c_int, *
 pub(super) type FinalFn = unsafe extern "C" fn(*mut FunctionContext);
 /// `xDestroy` of user data.
 pub(super) type DestroyFn = unsafe extern "C" fn(*mut c_void);
+/// The `sqlite3_exec` row callback.
+pub(super) type ExecFn =
+    unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int;
 /// The authorizer callback.
 pub(super) type AuthorizerFn = unsafe extern "C" fn(
     *mut c_void,
@@ -120,8 +123,10 @@ pub(super) const SQLITE_SERIALIZE_NOCOPY: c_uint = 0x001;
 pub(super) const SQLITE_DESERIALIZE_FREEONCLOSE: c_uint = 1;
 pub(super) const SQLITE_DESERIALIZE_RESIZEABLE: c_uint = 2;
 
-#[link(name = "sqlite3")]
-unsafe extern "C" {
+crate::stdlib::system_library::system_functions! {
+    #[link(name = "sqlite3")]
+    library = "libsqlite3", dlopen = x2_dlopen_sqlite3, variable = "X2_LIBSQLITE3_LIBRARY";
+    @variadic fn sqlite3_db_config(db: *mut Db, op: c_int, ...) -> c_int => db_config_function;
     pub(super) fn sqlite3_initialize() -> c_int;
     pub(super) fn sqlite3_libversion() -> *const c_char;
     pub(super) fn sqlite3_libversion_number() -> c_int;
@@ -155,12 +160,11 @@ unsafe extern "C" {
     pub(super) fn sqlite3_total_changes(db: *mut Db) -> c_int;
     pub(super) fn sqlite3_last_insert_rowid(db: *mut Db) -> i64;
     pub(super) fn sqlite3_limit(db: *mut Db, category: c_int, limit: c_int) -> c_int;
-    pub(super) fn sqlite3_db_config(db: *mut Db, op: c_int, ...) -> c_int;
     pub(super) fn sqlite3_interrupt(db: *mut Db);
     pub(super) fn sqlite3_exec(
         db: *mut Db,
         sql: *const c_char,
-        callback: *mut c_void,
+        callback: Option<ExecFn>,
         argument: *mut c_void,
         message: *mut *mut c_char,
     ) -> c_int;
@@ -346,4 +350,23 @@ unsafe extern "C" {
         length: c_int,
         offset: c_int,
     ) -> c_int;
+}
+
+/// Queries or sets a boolean `SQLITE_DBCONFIG_*` option.
+///
+/// # Safety
+/// `db` is open, `op` takes `int, int*` arguments, and `result` is writable.
+#[inline]
+pub(super) unsafe fn db_config_flag(
+    db: *mut Db,
+    op: c_int,
+    flag: c_int,
+    result: *mut c_int,
+) -> c_int {
+    #[cfg(x2_dlopen_sqlite3)]
+    let configure = db_config_function();
+    #[cfg(not(x2_dlopen_sqlite3))]
+    let configure = sqlite3_db_config;
+    // SAFETY: the caller supplies an open connection, a boolean opcode and a writable `int*`.
+    unsafe { configure(db, op, flag, result) }
 }

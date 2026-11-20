@@ -5,10 +5,11 @@ mod support;
 use objects::{Gc, dict, intern};
 use vm::{Driver, VmThread, call, function};
 
-fn interpreter(driver: Driver) -> Box<VmThread> {
-    let mut vm = support::start(support::config(driver, false, true));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(&mut vm)));
-    vm
+fn interpreter(driver: Driver) -> Box<vm::Interpreter> {
+    let mut interp = support::start(support::config(driver, false, true));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
+    interp
 }
 
 fn run(vm: &mut VmThread, source: &str) {
@@ -42,9 +43,10 @@ def fails(kind, message, function, *args, **kwargs):
 #[test]
 fn scalar_formats_byte_orders_alignment_and_ieee_values() {
     for driver in [Driver::Match, Driver::Threaded] {
-        let mut vm = interpreter(driver);
+        let mut interp = interpreter(driver);
+        let vm = interp.main_context_mut();
         run(
-            &mut vm,
+            vm,
             r"
 assert struct.Struct is _struct.Struct
 assert struct.error is _struct.error
@@ -115,9 +117,10 @@ assert struct.pack('>d', negative_nan).hex() == 'fff8000000000000'
 #[test]
 fn format_grammar_strings_pascal_and_compiled_objects() {
     for driver in [Driver::Match, Driver::Threaded] {
-        let mut vm = interpreter(driver);
+        let mut interp = interpreter(driver);
+        let vm = interp.main_context_mut();
         run(
-            &mut vm,
+            vm,
             r#"
 assert struct.calcsize('') == 0
 assert struct.pack('') == b'' and struct.unpack('', b'') == ()
@@ -192,9 +195,10 @@ assert struct.calcsize('i') == 4
 #[test]
 fn index_float_complex_truth_conversions_and_exact_range_errors() {
     for driver in [Driver::Match, Driver::Threaded] {
-        let mut vm = interpreter(driver);
+        let mut interp = interpreter(driver);
+        let vm = interp.main_context_mut();
         run(
-            &mut vm,
+            vm,
             r#"
 class Index:
     def __index__(self): return 7
@@ -265,9 +269,10 @@ fails(OverflowError, 'float too large to pack with f format', struct.pack, '>F',
 #[test]
 fn writable_buffers_offsets_partial_writes_and_callback_pins() {
     for driver in [Driver::Match, Driver::Threaded] {
-        let mut vm = interpreter(driver);
+        let mut interp = interpreter(driver);
+        let vm = interp.main_context_mut();
         run(
-            &mut vm,
+            vm,
             r#"
 s = struct.Struct('>I')
 b = bytearray(b'abcdefghij')
@@ -442,9 +447,10 @@ b.append(1)
 #[test]
 fn iter_unpack_live_views_pins_lifetimes_and_stdlib_record_shapes() {
     for driver in [Driver::Match, Driver::Threaded] {
-        let mut vm = interpreter(driver);
+        let mut interp = interpreter(driver);
+        let vm = interp.main_context_mut();
         run(
-            &mut vm,
+            vm,
             r#"
 import gc
 from operator import length_hint
@@ -496,9 +502,10 @@ assert struct.unpack('!3I', struct.pack('!3I', 1, 2**31, 2**32 - 1)) == (1, 2**3
 #[test]
 fn python_buffer_protocol_uses_one_correctly_flagged_export() {
     for driver in [Driver::Match, Driver::Threaded] {
-        let mut vm = interpreter(driver);
+        let mut interp = interpreter(driver);
+        let vm = interp.main_context_mut();
         run(
-            &mut vm,
+            vm,
             r"
 class Exporter:
     def __init__(self, data):

@@ -126,9 +126,9 @@ fn fallback(
             return Ok(());
         };
         let line = string::from_str(&mut vm.rt, &format!(":{lineno}: "))?;
-        let separator = vm.rt.consts.latin1_chars[58];
-        let space = vm.rt.consts.latin1_chars[32];
-        let newline = vm.rt.consts.latin1_chars[10];
+        let separator = vm.rt.shared().consts.latin1_chars[58];
+        let space = vm.rt.shared().consts.latin1_chars[32];
+        let newline = vm.rt.shared().consts.latin1_chars[10];
         for value in [filename, line, name, separator, space, text, newline] {
             let value = repr::to_str(&mut vm.rt, value)?;
             method(&mut vm.rt, stderr, "write", &[value])?;

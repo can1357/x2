@@ -281,13 +281,11 @@ fn zlib_message(stream: &ZStream, err: c_int, action: &str) -> String {
     }
 }
 
-const fn vm(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: native functions run on the runtime embedded in a `VmThread`.
-    unsafe { VmThread::from_rt(rt) }
-}
-
 fn registered(rt: &mut Rt, key: &'static TypeKey) -> Gc<Type> {
-    vm(rt).registered_type(key).expect("zlib initialized")
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }
+        .registered_type(key)
+        .expect("zlib initialized")
 }
 
 fn error(rt: &mut Rt, message: String) -> Raised {

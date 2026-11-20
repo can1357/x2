@@ -11,7 +11,7 @@
 use core::cell::{Cell, RefCell, UnsafeCell};
 use core::ptr::{self, NonNull};
 
-use abi::{GcHeader, Value};
+use abi::{GcHeader, Value, rooted};
 use objects::layout::object_of;
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
@@ -24,7 +24,7 @@ use super::ffi::{self, FfiType};
 use super::fields::{self, Accessor, FieldDesc};
 use super::{
     ARRAY, ARRAY_TYPE, CTYPE_TYPE, FUNCPTR_TYPE, POINTER_TYPE, SIMPLE, SIMPLE_TYPE, STRUCT_TYPE,
-    TYPEFLAG_HASPOINTER, TYPEFLAG_ISPOINTER, UNION_TYPE, cdata, cfield, registered, rooted,
+    TYPEFLAG_HASPOINTER, TYPEFLAG_ISPOINTER, UNION_TYPE, cdata, cfield, registered,
 };
 
 /// How instances of a class become call arguments (CPython's `paramfunc`).
@@ -398,9 +398,9 @@ fn ctype_repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
 /// `itemtype * length`, cached (`PyCArrayType_from_ctype`).
 pub fn array_type_from_ctype(rt: &mut Rt, item: Value, length: isize) -> PyResult<Value> {
     let cache = Gc::<dict::Dict>::downcast(super::array_cache(rt)).expect("array cache");
-    rooted::<4, _>(rt, |rt, values| {
-        values[0] = int::from_i64(rt, length as i64)?;
-        values[1] = tuple::from_slice(rt, &[item, values[0]])?;
+    rooted(rt, 4, |rt, values| {
+        values.set(0, int::from_i64(rt, length as i64)?);
+        values.set(1, tuple::from_slice(rt, &[item, values[0]])?);
         if let Some(found) = dict::lookup(rt, cache, values[1])? {
             return Ok(found);
         }
@@ -409,13 +409,13 @@ pub fn array_type_from_ctype(rt: &mut Rt, item: Value, length: isize) -> PyResul
         };
         let shown = item_type.display_name().to_string();
         let shown: String = shown.chars().take(200).collect();
-        values[2] = string::from_str(rt, &format!("{shown}_Array_{length}"))?;
+        values.set(2, string::from_str(rt, &format!("{shown}_Array_{length}"))?);
         let array = registered(rt, &ARRAY).value(rt);
         let bases = tuple::from_slice(rt, &[array])?;
-        values[3] = bases;
+        values.set(3, bases);
         let namespace = dict::new(rt)?;
         let ns = Gc::<dict::Dict>::downcast(namespace).expect("dict");
-        values[3] = namespace;
+        values.set(3, namespace);
         let key = super::name(rt, "_length_")?;
         dict::setitem(rt, ns, key, values[0])?;
         let key = super::name(rt, "_type_")?;
@@ -486,8 +486,8 @@ fn from_buffer(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     };
     let offset = offset_arg(rt, args)?;
     let view = buffer::memoryview(rt, args[0])?;
-    rooted::<2, _>(rt, |rt, values| {
-        values[0] = view;
+    rooted(rt, 2, |rt, values| {
+        values.set(0, view);
         let (data, length, readonly, contiguous) = {
             let parts = buffer::raw_parts(&view).expect("fresh memoryview");
             let mut stride = parts.itemsize as isize;
@@ -513,7 +513,10 @@ fn from_buffer(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         }
         check_buffer_size(rt, length, offset, info.size.get())?;
         audit_buffer(rt, data, length, offset)?;
-        values[1] = cdata::at_address(rt, this, data.wrapping_offset(offset))?;
+        values.set(
+            1,
+            cdata::at_address(rt, this, data.wrapping_offset(offset))?,
+        );
         cdata::keep_ref(rt, values[1], -1, view)?;
         Ok(values[1])
     })
@@ -762,24 +765,24 @@ fn update_stginfo(
     if info.dict_final.get() {
         return Err(rt.raise(Exc::AttributeError, "_fields_ is final"));
     }
-    rooted::<4, _>(rt, |rt, values| {
+    rooted(rt, 4, |rt, values| {
         let module = rt.import_module("ctypes._layout")?;
         let function = super::getattr(rt, module, "get_layout")?;
         let is_struct_name = super::name(rt, "is_struct")?;
         let base_name = super::name(rt, "base")?;
-        values[0] = tuple::from_slice(rt, &[is_struct_name, base_name])?;
+        values.set(0, tuple::from_slice(rt, &[is_struct_name, base_name])?);
         let base_argument = if base_info.is_some() {
             base
         } else {
             Value::NONE
         };
-        values[1] = pycall::call(
+        let layout = pycall::call(
             rt,
             function,
             &[class, fields, Value::from_bool(is_struct), base_argument],
             values[0],
         )?;
-        let layout = values[1];
+        values.set(1, layout);
         let align = super::getattr(rt, layout, "align")?;
         let total_align = number::index_isize(rt, align, Some(Exc::OverflowError))?;
         if total_align < 0 {
@@ -803,7 +806,7 @@ fn update_stginfo(
         *info.format.borrow_mut() = Some(super::text(format));
         let layout_fields = super::getattr(rt, layout, "fields")?;
         let layout_fields = sequence_fast(rt, layout_fields, "fields must be a sequence")?;
-        values[2] = layout_fields.value(rt);
+        values.set(2, layout_fields.value(rt));
         let count = tuple::len(layout_fields);
         let offset = base_info.map_or(0, |base| base.length.get().max(0) as usize);
         let mut elements = vec![ptr::null_mut::<FfiType>(); offset + count + 1].into_boxed_slice();
@@ -848,7 +851,7 @@ fn update_stginfo(
             field_types.push(proto);
             objects::attribute::setattr(rt, class, field.name.get(), property)?;
         }
-        values[3] = tuple::from_slice(rt, &field_types)?;
+        values.set(3, tuple::from_slice(rt, &field_types)?);
         info.store(rt, &info.field_types, values[3]);
         *info.elements.borrow_mut() = elements;
         let pointer = info.elements.borrow_mut().as_mut_ptr();
@@ -1281,8 +1284,8 @@ fn simple_init(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyRe
             kwnames_slice(args, positional),
             kwnames,
         )?;
-        rooted::<1, _>(rt, |rt, values| {
-            values[0] = swapped;
+        rooted(rt, 1, |rt, values| {
+            values.set(0, swapped);
             let swapped_info = init_info(rt, swapped)?;
             set_simple_ffi(swapped_info, desc);
             swapped_info.accessor.set(Some(swapped_accessor));
@@ -1315,12 +1318,12 @@ fn create_swapped_type(
     kwnames: Value,
 ) -> PyResult<Value> {
     let meta = Gc::<Type>::downcast(class).expect("class").ty().value(rt);
-    rooted::<2, _>(rt, |rt, values| {
+    rooted(rt, 2, |rt, values| {
         let name = positional.first().copied().unwrap_or(Value::NONE);
         let shown = super::text(name);
-        values[0] = string::from_str(rt, &format!("{shown}_be"))?;
+        values.set(0, string::from_str(rt, &format!("{shown}_be"))?);
         let type_class = rt.ty(BuiltinType::Type).value(rt);
-        values[1] = super::getattr(rt, type_class, "__new__")?;
+        values.set(1, super::getattr(rt, type_class, "__new__")?);
         let mut arguments = vec![meta, values[0]];
         arguments.extend_from_slice(positional.get(1..).unwrap_or(&[]));
         arguments.extend_from_slice(keywords);
@@ -1375,10 +1378,10 @@ pub fn converters_from_argtypes(rt: &mut Rt, argtypes: Value) -> PyResult<Value>
             ),
         ));
     }
-    super::rooted_slots(rt, count + 1, |rt, values| {
-        let (slots, rest) = values.split_at_mut(count);
-        rest[0] = items.value(rt);
-        for (index, slot) in slots.iter_mut().enumerate() {
+    rooted(rt, count + 1, |rt, values| {
+        let (mut slots, mut rest) = values.split_at_mut(count);
+        rest.set(0, items.value(rt));
+        for (index, slot) in slots.cells().iter().enumerate() {
             let item = tuple::item(items, index);
             let Some(converter) = super::getattr_opt(rt, item, "from_param")? else {
                 return Err(rt.raise(
@@ -1386,9 +1389,9 @@ pub fn converters_from_argtypes(rt: &mut Rt, argtypes: Value) -> PyResult<Value>
                     format!("item {} in _argtypes_ has no from_param method", index + 1),
                 ));
             };
-            *slot = converter;
+            slot.set(converter);
         }
-        tuple::from_slice(rt, slots)
+        tuple::from_slice(rt, &slots)
     })
 }
 
