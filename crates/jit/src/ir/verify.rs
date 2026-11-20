@@ -812,6 +812,12 @@ impl Checker<'_> {
             }
             IrOp::XLOAD => self.check_xload(ins),
             IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => self.check_store(op, ins),
+            IrOp::LREV => {
+                nil()?;
+                ensure(a == IrType::PTR && b == IrType::PTR, || {
+                    "LREV needs two item addresses".to_owned()
+                })
+            }
             IrOp::OBAR => {
                 nil()?;
                 ensure(a.is_heap(), || "OBAR needs a heap object".to_owned())
@@ -976,7 +982,7 @@ impl Checker<'_> {
                 .is_some_and(|(owner, _)| owner >= start);
             let changes = match ins.op() {
                 IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => !fresh,
-                IrOp::CALLS | IrOp::CALLG => true,
+                IrOp::LREV | IrOp::CALLS | IrOp::CALLG => true,
                 _ => false,
             };
             ensure(!changes, || {

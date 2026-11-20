@@ -136,6 +136,8 @@ pub unsafe extern "C" fn x2_jit_exit_handler() {
         "mov edx, dword ptr [rsp + 512]",
         "mov ecx, dword ptr [rsp + 520]",
         "call {exit}",
+        "test rdx, rdx",
+        "jnz 2f",
         "add rsp, 2584",
         "pop r15",
         "pop r14",
@@ -144,6 +146,10 @@ pub unsafe extern "C" fn x2_jit_exit_handler() {
         "pop rbx",
         "pop rbp",
         "ret",
+        "2:",
+        // Discard ExitState and the two stub words, not the trace's entry frame.
+        "add rsp, 528",
+        "jmp rdx",
         exit = sym crate::exit::x2_jit_exit,
     )
 }

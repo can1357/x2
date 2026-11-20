@@ -108,7 +108,7 @@ pub(super) fn record(
         calls::guard_identity(rec, seq, items)?;
     }
     if length == 0 {
-        let empty = rec.kobj(runtime(rec).consts.empty_str)?;
+        let empty = rec.kobj(runtime(rec).shared().consts.empty_str)?;
         rec.set(insn.a, empty);
         return Ok(true);
     }

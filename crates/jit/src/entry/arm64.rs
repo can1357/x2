@@ -148,6 +148,7 @@ pub unsafe extern "C" fn x2_jit_exit_handler() {
         "sub x3, x3, #12",
         "lsr x3, x3, #2",
         "bl {exit}",
+        "cbnz x1, 2f",
         "add sp, sp, #2560",
         "ldp d10, d11, [sp, #16]",
         "ldp d12, d13, [sp, #32]",
@@ -160,6 +161,10 @@ pub unsafe extern "C" fn x2_jit_exit_handler() {
         "ldp x27, x28, [sp, #80]",
         "ldp x29, x30, [sp], #96",
         "ret",
+        "2:",
+        // Discard ExitState, not the trace's entry frame.
+        "add sp, sp, #512",
+        "br x1",
         exit = sym crate::exit::x2_jit_exit,
     )
 }

@@ -241,6 +241,9 @@ pub fn lifetime(buf: &IrBuf, ins: IrIns, loc: Loc) -> Life {
             | Field::RangeItStep
             | Field::MethodFunc
             | Field::MethodSelf
+            | Field::SliceStart
+            | Field::SliceStop
+            | Field::SliceStep
             | Field::GenFunc
             | Field::StrLength
             | Field::StrData => Life::Immutable,
@@ -814,8 +817,7 @@ fn effects(calls: &[CallInfo], id: u16) -> Effects {
 
 /// Whether the call or allocation `ins` ends the validity of a load with lifetime `life`;
 /// `spared` names the confined store classes that cannot write the load's memory
-/// ([`spared_by`]): a helper whose stores stay inside dicts (`Effects::STORE_DICT`) or an
-/// iterator's private state (`Effects::STORE_ITER`), without `PYTHON`, leaves that memory
+/// ([`spared_by`]): a helper with confined stores and without `PYTHON` leaves that memory
 /// alone.
 fn kills(calls: &[CallInfo], life: Life, ins: IrIns, spared: Effects) -> bool {
     let op = ins.op();
@@ -835,8 +837,7 @@ fn kills(calls: &[CallInfo], life: Life, ins: IrIns, spared: Effects) -> bool {
     }
 }
 
-/// The confined store classes (`Effects::STORE_DICT`, `Effects::STORE_ITER`) whose helpers
-/// cannot write `loc`.
+/// The confined store classes whose helpers cannot write `loc`.
 fn spared_by(buf: &IrBuf, loc: Loc) -> Effects {
     let mut spared = Effects::PURE;
     if !dict_memory(buf, loc) {
@@ -845,7 +846,33 @@ fn spared_by(buf: &IrBuf, loc: Loc) -> Effects {
     if !iterator_memory(buf, loc) {
         spared = spared.with(Effects::STORE_ITER);
     }
+    if !list_memory(buf, loc) {
+        spared = spared.with(Effects::STORE_LIST);
+    }
     spared
+}
+
+/// Whether `loc` may be list memory: fields, items (including an unknown item buffer),
+/// or raw memory of unknown region. List item pointers have no dedicated raw region.
+fn list_memory(buf: &IrBuf, loc: Loc) -> bool {
+    matches!(
+        loc,
+        Loc::Field {
+            field: Field::ListLen | Field::ListCap | Field::ListItems,
+            ..
+        }
+    ) || list_item_memory(buf, loc)
+}
+
+/// Whether `loc` may alias list items, ignoring the list object's own fields.
+fn list_item_memory(buf: &IrBuf, loc: Loc) -> bool {
+    match loc {
+        Loc::Field { .. } | Loc::Inline { .. } => false,
+        Loc::Item { base, .. } => {
+            items_owner(buf, base).is_none_or(|(kind, _)| kind == Items::List)
+        }
+        Loc::Raw { ptr, .. } => region(buf, raw_parts(buf, ptr).0) == Region::Unknown,
+    }
 }
 
 /// Whether `loc` may be an iterator's private state (`Effects::STORE_ITER`): memory no field
@@ -997,6 +1024,9 @@ pub fn alias_blockers(buf: &IrBuf, calls: &[CallInfo], ins: IrIns) -> Vec<(IrRef
         r = IrRef(r.0 - 1);
         let other = buf.ins(r);
         let op = other.op();
+        if op == IrOp::LREV && list_item_memory(buf, loc) {
+            return Vec::new();
+        }
         if is_store(op) {
             let Some(stored) = store_loc(buf, other) else {
                 return Vec::new();
@@ -1079,6 +1109,9 @@ pub fn forward_load(
         r = IrRef(r.0 - 1);
         let other = buf.ins(r);
         let op = other.op();
+        if op == IrOp::LREV && list_item_memory(buf, loc) {
+            return Ok(None);
+        }
         if is_store(op) {
             let stored = store_loc(buf, other);
             match stored.map(|stored| alias_at(buf, loc, stored, Some(now))) {
@@ -1297,6 +1330,9 @@ pub fn barrier_needed(buf: &IrBuf, obj: IrRef) -> bool {
         if op == IrOp::OBAR && ins.ref1() == obj {
             return false;
         }
+        if op == IrOp::LREV {
+            return true;
+        }
         if is_store(op)
             && !immediate_value(buf, ins.ref2())
             && store_owner(buf, ins)
@@ -1324,8 +1360,8 @@ pub fn eliminate_store(
         return Ok(StoreAction::Emit);
     };
     let value = ins.op2;
-    // A helper whose stores stay inside dicts or an iterator leaves the memory of a store
-    // elsewhere as the earlier store wrote it (a generator's resume state across a `dict_set`).
+    // A helper with confined stores leaves memory outside that region as the earlier
+    // store wrote it (a generator's resume state across a `dict_set`).
     let spared = spared_by(buf, loc);
     let floor = loc.anchor().max(IrRef::TH);
     let now = buf.nins();
@@ -1334,6 +1370,9 @@ pub fn eliminate_store(
         r = IrRef(r.0 - 1);
         let other = buf.ins(r);
         let op = other.op();
+        if op == IrOp::LREV && list_item_memory(buf, loc) {
+            return Ok(StoreAction::Emit);
+        }
         if is_store(op) {
             let Some(stored) = store_loc(buf, other) else {
                 return Ok(StoreAction::Emit);
@@ -1372,7 +1411,10 @@ fn unobserved(buf: &IrBuf, loc: Loc, store: IrRef) -> bool {
     while r < buf.nins() {
         let ins = buf.ins(r);
         let op = ins.op();
-        if ins.t.is_guard() || op == IrOp::LOOP || op == IrOp::CALLG {
+        if ins.t.is_guard()
+            || matches!(op, IrOp::LOOP | IrOp::CALLG)
+            || (op == IrOp::LREV && list_item_memory(buf, loc))
+        {
             return false;
         }
         if matches!(op, IrOp::CALLL | IrOp::CALLA | IrOp::CALLS) {

@@ -179,6 +179,7 @@ impl Compiler {
         // The jump skips the target's entry check: this trace covers the target's room as it is
         // now (jit.md §14 "Room").
         let target_room = target.as_ref().map(|target| target.link_in());
+        let link_poll_target = target.as_ref().map(|target| target.id);
         let target = target.map(|target| target.entry.addr() as u64);
         // A generator call link (`gen_push` pushed the generator's frame and checked its room
         // from the new BASE): the last snapshot is written relative to the old BASE, BASE
@@ -285,14 +286,27 @@ impl Compiler {
                 extent: caller.link_in().0,
                 target: caller.entry.addr() as u64,
                 checked_top: entry_room,
+                exit: false,
             }),
             (Link::DownRec { k, .. }, None) => Some(DownRecLink {
                 k,
                 extent: max_top,
                 target: 0,
                 checked_top: max_top,
+                exit: false,
+            }),
+            (Link::DownExit { k, .. }, _) => Some(DownRecLink {
+                k,
+                extent: 0,
+                target: 0,
+                checked_top: max_top,
+                exit: true,
             }),
             _ => None,
+        };
+        let tail_code = match link {
+            Link::DownExit { code, .. } => Some(code),
+            _ => caller.as_ref().map(|caller| caller.code),
         };
         // The inherit slots are read before the first collection point (debug builds).
         if cfg!(debug_assertions)
@@ -365,7 +379,12 @@ impl Compiler {
                         input,
                         root_anchor,
                         reservation,
-                        (trace_id, start.code, &title),
+                        Identity {
+                            trace_id,
+                            code: start.code,
+                            tail_code,
+                            title: &title,
+                        },
                     )?;
                     loops = looped.is_some();
                     loop_at = looped;
@@ -388,7 +407,12 @@ impl Compiler {
                     input,
                     anchor,
                     reservation,
-                    (trace_id, start.code, &title),
+                    Identity {
+                        trace_id,
+                        code: start.code,
+                        tail_code,
+                        title: &title,
+                    },
                 )?;
                 loops = looped.is_some();
                 loop_at = looped;
@@ -416,6 +440,7 @@ impl Compiler {
                 },
             );
             trace.floor.set(floor);
+            trace.link_poll_target.set(link_poll_target);
             // A trace without `LOOP` leaves through its last snapshot (or links): that exit
             // is its normal end, not a side exit.
             if !loops {
@@ -435,16 +460,14 @@ impl Compiler {
                 recursive
                     || input.link.is_some()
                     || input.uprec.is_some()
-                    || input.downrec.is_some(),
+                    || input.downrec.is_some_and(|link| !link.exit),
             );
             let _ = trace.work.set(recorded_work(ir));
             if start.parent.is_none() && start.kind == AnchorKind::Loop {
                 let _ = trace.int_slots.set(int_slots(ir, start.code.framesize()));
             }
-            // A return link's tail snapshot (its room guard's exit) lies in the caller's code.
-            trace
-                .tail_code
-                .set(caller.as_ref().map(|caller| caller.code));
+            // A return link's tail snapshot lies in the caller's code.
+            trace.tail_code.set(tail_code);
             // A root whose entry can be overwritten (no back edge lands in the patch) lets
             // the engine move or cut the links into it once it is retired. They guarantee its
             // floor; its own recursion link checked only what the recording reached.
@@ -579,6 +602,15 @@ fn fast_store(store: &crate::trace::StoreRecord) -> bool {
         }
 }
 
+/// What [`assemble`] names and links the trace by: its id, its root frame's code, the
+/// caller's code for a non-self return link, and the listing title of an id.
+struct Identity<'a> {
+    trace_id: u32,
+    code: Gc<Code>,
+    tail_code: Option<Gc<Code>>,
+    title: &'a dyn Fn(u32) -> String,
+}
+
 /// Assembles `ir` as trace `trace_id` into `reservation`, ending at its end, with fast exit
 /// blocks for every exit that can restore in machine code (a guard snapshot without sunk
 /// objects or a generator frame that does not resume at the tree root's `anchor` at depth 0,
@@ -589,8 +621,7 @@ fn fast_store(store: &crate::trace::StoreRecord) -> bool {
 /// anchor: it ran the whole trace, and [`Engine::link_own_tail`] enters the trace from it);
 /// the placement with the runtime snapshots and every root (`roots` from the recording, plus
 /// the code's), the offset of the loop's first instruction from the entry when the trace
-/// loops, and with [`Input::marks`] its listing (titled by
-/// `title` of the trace's id; `code` is its root frame's code).
+/// loops, and with [`Input::marks`] its listing (titled per [`Identity::title`]).
 fn assemble(
     engine: &Engine,
     ir: &IrBuf,
@@ -598,7 +629,12 @@ fn assemble(
     input: Input<'_>,
     anchor: Option<(u32, AnchorKind, bool)>,
     reservation: &mut Reservation<'_>,
-    (trace_id, code, title): (u32, Gc<Code>, &dyn Fn(u32) -> String),
+    Identity {
+        trace_id,
+        code,
+        tail_code,
+        title,
+    }: Identity<'_>,
 ) -> Result<(Placed, Option<usize>, Option<Listing>), Abort> {
     let origin = reservation.lo().addr() as u64;
     // Assembly writes registers and RENAMEs into the IR: every attempt starts from the
@@ -607,6 +643,9 @@ fn assemble(
     let (assembled, exit_stubs) =
         assemble_into(&mut ir, reservation.buffer(), origin, trace_id, input).map_err(abort_of)?;
     let knobs = engine.options().knobs;
+    let tail_addr = tail_code
+        .filter(|&tail| tail != code)
+        .map(|tail| tail.at(0).addr() as u64);
     // A trace with many exits gets no fast blocks: most of its exits stay cold or get side
     // traces, and the blocks only grow the code (nbody's 483-exit outer loop: 7% slower).
     let fast: Vec<u32> = if knobs.nofast
@@ -661,8 +700,10 @@ fn assemble(
                             .generators
                             .first()
                             .map_or(snapshot.pc, |generator| generator.resume);
-                        // (A tail that ran the whole trace made progress: `own_tail`.)
-                        let tail = own_tail && exitno + 1 == assembled.snapshots.len();
+                        // A tail that returns to different code cannot be at this anchor.
+                        // An `own_tail` has made progress by running the entire trace.
+                        let tail = (own_tail || tail_addr.is_some())
+                            && exitno + 1 == assembled.snapshots.len();
                         tail || !(snapshot.frames.is_empty() && resume == anchor
                             || kind == AnchorKind::Entry && exitno == 0)
                     })
@@ -694,7 +735,7 @@ fn assemble(
             &fast,
             (trace_id, barrier),
             counters,
-            input.code_addr,
+            (input.code_addr, tail_addr),
             &mut tails,
         )
         .map_err(abort_of)?;

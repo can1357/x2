@@ -13,10 +13,11 @@
 //! **Exit.** A trace leaves only through its exit stubs, which arrive in the exit handler with
 //! the trace's sp (rsp) unchanged apart from the stub's own pushes. The handler stores every
 //! GPR and FPR into an [`crate::exit::ExitState`] on the native stack, calls
-//! [`crate::exit::x2_jit_exit`] with TH, the state, the trace id and the exit number, then
-//! finds the entry frame by sp arithmetic (it starts [`SPILL_BYTES`] above the spill base, so
-//! nested entries need no saved-sp stack), restores the callee-saved registers and returns
-//! `x2_jit_exit`'s word from `x2_jit_enter`.
+//! [`crate::exit::x2_jit_exit`] with TH, the state, the trace id and the exit number. For a
+//! loop or link poll that can resume in machine code, it drops the saved exit state and
+//! jumps to the guarded entry with the same native frame. Otherwise it finds the entry
+//! frame by sp arithmetic (it starts [`SPILL_BYTES`] above the spill base, so nested entries
+//! need no saved-sp stack), restores the callee-saved registers and returns the exit word.
 
 #[cfg(target_arch = "aarch64")]
 mod arm64;

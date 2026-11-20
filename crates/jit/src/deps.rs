@@ -296,11 +296,10 @@ pub fn guard_version(
 /// The runtime's dependency hook (`Rt::set_jit_dep_hook`): `object` changed, so the traces
 /// that depend on it are invalidated.
 pub fn on_change(rt: &Rt, object: NonNull<GcHeader>) {
-    // SAFETY: the hook is installed only on runtimes that are the `rt` field (the first
-    // field of the `#[repr(C)]` struct) of a live `VmThread` (`jit::install`); the shared
-    // reference is used only to reach the engine, which keeps its state in cells.
-    let vm = unsafe { &*core::ptr::from_ref(rt).cast::<VmThread>() };
-    // SAFETY: a registered engine is a live box owned by the thread.
+    // SAFETY: the hook is installed on VM-backed runtimes, holds the interpreter's GIL,
+    // and uses the context only to reach the shared engine.
+    let vm = unsafe { VmThread::from_rt_ref(rt) };
+    // SAFETY: a registered engine is a live box owned by the interpreter.
     if let Some(engine) = unsafe { Engine::of(vm) } {
         engine.invalidate(object.as_ptr().addr());
     }

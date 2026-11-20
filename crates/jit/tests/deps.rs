@@ -8,7 +8,7 @@ use abi::Value;
 use jit::Engine;
 use objects::dict::{self, Dict};
 use objects::{Gc, Name, intern};
-use vm::{Driver, VmConfig, VmThread, call, coro, function};
+use vm::{Driver, Interpreter, VmConfig, VmThread, call, coro, function};
 
 /// Stack of the thread the tests run on: debug builds of the recorder, the optimiser and
 /// the assembler nest deeper than a test thread's default stack.
@@ -46,7 +46,7 @@ fn pending(vm: &mut VmThread) -> String {
 /// An interpreter with builtins and an engine, after running a module.
 struct Fixture {
     /// The interpreter.
-    vm: Box<VmThread>,
+    interpreter: Box<Interpreter>,
     /// The module's globals.
     globals: Value,
 }
@@ -54,23 +54,22 @@ struct Fixture {
 impl Fixture {
     /// Starts an interpreter for `config`, registers its engine and runs `source`.
     fn run(config: VmConfig, source: &str) -> Self {
-        let mut vm = VmThread::new(config).unwrap_or_else(|error| panic!("start-up: {error}"));
-        vm::callables::install(&mut vm).expect("callable attributes");
-        coro::install(&mut vm).expect("resumable protocols");
-        vm::modules::install(&mut vm).expect("module attributes");
-        vm::class::install(&mut vm).expect("class protocols");
-        builtins::install(&mut vm).unwrap_or_else(|_| panic!("builtins: {}", pending(&mut vm)));
-        assert!(
-            jit::install(&mut vm),
-            "the configuration asks for an engine"
-        );
+        let mut interpreter =
+            Interpreter::new(config).unwrap_or_else(|error| panic!("start-up: {error}"));
+        let vm = interpreter.main_context_mut();
+        vm::callables::install(vm).expect("callable attributes");
+        coro::install(vm).expect("resumable protocols");
+        vm::modules::install(vm).expect("module attributes");
+        vm::class::install(vm).expect("class protocols");
+        builtins::install(vm).unwrap_or_else(|_| panic!("builtins: {}", pending(vm)));
+        assert!(jit::install(vm), "the configuration asks for an engine");
         let unit = vm::source::compile(
-            &mut vm,
+            vm,
             source.as_bytes(),
             "<deps>",
             &compiler::Options::default(),
         )
-        .unwrap_or_else(|_| panic!("compile: {}", pending(&mut vm)));
+        .unwrap_or_else(|_| panic!("compile: {}", pending(vm)));
         let code = vm.load_code(&unit).expect("load");
         let globals = dict::new(&mut vm.rt).expect("globals");
         let namespace = Gc::<Dict>::downcast(globals).expect("dict");
@@ -78,17 +77,21 @@ impl Fixture {
         let name = intern::intern_static(&mut vm.rt, "__deps_test__").expect("name");
         dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
         let builtins = vm.builtins();
-        let module = function::new(&mut vm, code, globals, builtins).expect("module function");
-        call::run_with_locals(&mut vm, module, globals)
-            .unwrap_or_else(|_| panic!("run: {}", pending(&mut vm)));
-        Self { vm, globals }
+        let module = function::new(vm, code, globals, builtins).expect("module function");
+        call::run_with_locals(vm, module, globals)
+            .unwrap_or_else(|_| panic!("run: {}", pending(vm)));
+        Self {
+            interpreter,
+            globals,
+        }
     }
 
     /// The module global `name`, an int.
     fn int(&mut self, name: &'static str) -> i64 {
         let namespace = Gc::<Dict>::downcast(self.globals).expect("dict");
-        let key = intern::intern_static(&mut self.vm.rt, name).expect("key");
-        let value = dict::lookup(&mut self.vm.rt, namespace, key)
+        let key =
+            intern::intern_static(&mut self.interpreter.main_context_mut().rt, name).expect("key");
+        let value = dict::lookup(&mut self.interpreter.main_context_mut().rt, namespace, key)
             .expect("lookup")
             .expect("defined");
         assert!(value.is_int(), "{name} is an int");
@@ -96,9 +99,9 @@ impl Fixture {
     }
 
     /// The engine's event counters.
-    fn stats(&self) -> jit::engine::Stats {
+    fn stats(&mut self) -> jit::engine::Stats {
         // SAFETY: the fixture keeps the interpreter (and its engine) alive.
-        unsafe { Engine::of(&self.vm) }
+        unsafe { Engine::of(self.interpreter.main_context_mut()) }
             .expect("an engine is registered")
             .stats()
     }

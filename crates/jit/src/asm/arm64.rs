@@ -51,6 +51,12 @@ const TMP2: Gpr = Gpr::X17;
 const BASE: Gpr = Gpr::X19;
 /// The thread.
 const TH: Gpr = Gpr::X20;
+/// The attached thread's low poll byte, excluding weak-reference work.
+const TH_POLL: i64 = Field::ThPoll.offset() as i64;
+/// The attached thread's cached recursion limit.
+const TH_LIMIT: i64 = Field::ThRecursionLimit.offset() as i64;
+
+const _: () = assert!(abi::Thread::TRACE_POLL_BITS == 0xff);
 /// The payload bits of a boxed heap reference.
 const PAYLOAD_MASK: u64 = 0x7fff_ffff_ffff;
 /// Clears the 17 low bits of a shifted int.
@@ -430,10 +436,8 @@ impl Backend for Arm64<'_> {
             }
             IrOp::POLL => {
                 guard_cbz(cx, true, Width::W, TMP)?;
-                // The poll word's low byte: `Thread::TRACE_POLL_BITS`.
-                let offset = i64::from(Field::ThPoll.offset());
                 cx.be
-                    .emit(enc::ldst(IntMem::Ldrb, TMP, Addr::Scaled(TH, offset)))
+                    .emit(enc::ldst(IntMem::Ldrb, TMP, Addr::Scaled(TH, TH_POLL)))
             }
             IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::DIV if ins.t.is_fp() => fp_arith(cx, r, ins),
             IrOp::ADD | IrOp::ADDOV => int_arith(cx, r, ins, false),
@@ -474,6 +478,7 @@ impl Backend for Arm64<'_> {
             IrOp::FREF | IrOp::IREF | IrOp::AREF => address(cx, r, ins),
             IrOp::SLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => load(cx, r, ins),
             IrOp::DPROBE => dict_probe(cx, r, ins),
+            IrOp::LREV => reverse_list(cx, ins),
             IrOp::FSTORE | IrOp::ASTORE | IrOp::ISTORE | IrOp::XSTORE => store(cx, ins),
             IrOp::OBAR | IrOp::ABAR => barrier(cx, ins),
             IrOp::CALLN | IrOp::CALLL | IrOp::CALLA | IrOp::CALLS => {
@@ -1651,6 +1656,18 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
             let src = hint_alloc(cx, a, dst, GPRS)?;
             cx.be.emit(enc::mov(Width::W, gpr(dst), gpr(src)))
         }
+        (IrType::I64, IrType::U8 | IrType::U16) => {
+            let dst = cx.dest(r, GPRS)?;
+            let src = cx.alloc1(a, GPRS)?;
+            let mask = if dst_t == IrType::U8 { 0xff } else { 0xffff };
+            cx.be.emit(enc::logical_imm(
+                Logic::And,
+                Width::W,
+                gpr(dst),
+                gpr(src),
+                mask,
+            ))
+        }
         _ => Err(AsmError::Unsupported(IrOp::CONV)),
     }
 }
@@ -2146,6 +2163,39 @@ fn store(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     box_into(cx, TMP, value)
 }
 
+/// Swaps the boxed words in a half-open range, without a call or safepoint.
+fn reverse_list(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
+    let first = cx.alloc1(ins.ref1(), GPRS)?;
+    let last = cx.alloc1(ins.ref2(), GPRS.without(first))?;
+    let allow = GPRS.without(first).without(last);
+    let lo = cx.scratch(allow)?;
+    let hi = cx.scratch(allow.without(lo))?;
+    let (lo, hi) = (gpr(lo), gpr(hi));
+    let done = cx.be.e.addr();
+    cx.be.emit(enc::b_cond(Cond::Lo, 0))?;
+    let back = cx.be.e.pos();
+    cx.be.emit(enc::cmp(Width::X, lo, hi, Shift::Lsl, 0))?;
+    let check = cx.be.e.addr();
+    cx.be
+        .emit(enc::ldst(IntMem::StrX, TMP, Addr::Post(hi, -8)))?;
+    cx.be
+        .emit(enc::ldst(IntMem::StrX, TMP2, Addr::Post(lo, 8)))?;
+    cx.be
+        .emit(enc::ldst(IntMem::LdrX, TMP2, Addr::Scaled(hi, 0)))?;
+    cx.be
+        .emit(enc::ldst(IntMem::LdrX, TMP, Addr::Scaled(lo, 0)))?;
+    let offset = cx.be.e.addr().wrapping_sub(cx.be.e.addr_of(back)) as i64;
+    cx.be
+        .patch(back, enc::b_cond(Cond::Lo, offset).map_err(asm_error)?);
+    cx.be.e.b(check).map_err(asm_error)?;
+    cx.be
+        .emit(enc::add_imm(AddSub::Sub, Width::X, hi, hi, 8, false))?;
+    cx.be.e.b_cond(Cond::Hs, done).map_err(asm_error)?;
+    cx.be.emit(enc::cmp(Width::X, lo, hi, Shift::Lsl, 0))?;
+    cx.be.emit(enc::mov(Width::X, hi, gpr(last)))?;
+    cx.be.emit(enc::mov(Width::X, lo, gpr(first)))
+}
+
 /// A watched owner needs a barrier, unless the boxed RHS of an indexed store is immediate.
 /// The cold call saves and restores the call-clobbered registers in use around itself
 /// instead of evicting them, so the hot path is a byte load and a `tbz`.
@@ -2303,17 +2353,14 @@ fn alloc_slow_call(
     Ok(cx.be.e.addr())
 }
 
-/// The inline size-class pop of a tuple or instance (emitted backwards; jit-ir.md §3.6): an
-/// empty cursor branches to `slow`, otherwise `object` gets the new object's address with its
-/// header and payload words written and the heap statistics counted. Uses `x16`, `x17`,
-/// `x30`.
+/// Bumps the size-class cursor or branches to `slow` when the grant is exhausted.
 fn inline_alloc(
     cx: &mut Cx<'_, '_>,
     plan: &InlineAlloc,
     object: Gpr,
     slow: u64,
 ) -> Result<(), AsmError> {
-    let (cursor, bit) = (TMP, Gpr::LR);
+    let cursor = Gpr::LR;
     let at = |base: Gpr, offset: usize| Addr::Scaled(base, offset as i64);
     // The payload (a tuple's length and `None` items; an instance's `None` slots and
     // `UNBOUND` fields).
@@ -2334,28 +2381,20 @@ fn inline_alloc(
     cx.be.imm(TMP, plan.header[1])?;
     cx.be.emit(enc::ldst(IntMem::StrX, TMP, at(object, 0)))?;
     cx.be.imm(TMP, plan.header[0])?;
-    // The statistics.
-    for (address, amount) in [(plan.stats.1, 1), (plan.stats.0, plan.bytes)] {
-        cx.be.emit(enc::ldst(IntMem::StrX, TMP2, at(TMP, 0)))?;
-        cx.be.emit(enc::add_shifted(
-            AddSub::Add,
-            Width::X,
-            TMP2,
-            TMP2,
-            bit,
-            Shift::Lsl,
-            0,
-        ))?;
-        cx.be.imm(bit, amount)?;
-        cx.be.emit(enc::ldst(IntMem::LdrX, TMP2, at(TMP, 0)))?;
-        cx.be.imm(TMP, address)?;
-    }
-    // The slot: word_base + bit * bytes.
+    let init = cx.be.e.addr();
+    let top = at(cursor, gc::Cursor::TOP_OFFSET);
+    cx.be.emit(enc::ldst(IntMem::StrX, TMP2, top))?;
+    add_const(cx, TMP2, TMP, plan.bytes)?;
+    cx.be.emit(enc::mov(Width::X, object, TMP))?;
+    let bump = cx.be.e.addr();
+
+    // Sparse pop: x30 becomes the selected bit after the updated free word is stored.
+    cx.be.e.b(init).map_err(asm_error)?;
     cx.be.emit(enc::mul3(
         enc::MulOp::Madd,
         Width::X,
         object,
-        bit,
+        Gpr::LR,
         TMP,
         TMP2,
     ))?;
@@ -2366,58 +2405,64 @@ fn inline_alloc(
         at(TMP2, gc::Cursor::WORD_BASE_OFFSET),
     ))?;
     cx.be.imm(TMP2, plan.cursor)?;
-    // The allocation (and release) bitmap bits: `mask` = 1 << bit, kept in x16.
-    let mut words = vec![gc::Cursor::ALLOC_WORD_OFFSET];
-    if plan.release {
-        words.push(gc::Cursor::RELEASE_WORD_OFFSET);
-    }
-    for &word in words.iter().rev() {
-        cx.be.emit(enc::ldst(IntMem::StrX, object, at(TMP2, 0)))?;
-        cx.be.emit(enc::logical_reg(
-            Logic::Orr,
-            Width::X,
-            object,
-            object,
-            TMP,
-            Shift::Lsl,
-            0,
-        ))?;
-        cx.be.emit(enc::ldst(IntMem::LdrX, object, at(TMP2, 0)))?;
-        cx.be.emit(enc::ldst(IntMem::LdrX, TMP2, at(TMP2, word)))?;
-        cx.be.imm(TMP2, plan.cursor)?;
+    for offset in [
+        gc::Cursor::RELEASE_WORD_OFFSET,
+        gc::Cursor::ALLOC_WORD_OFFSET,
+    ] {
+        if offset == gc::Cursor::ALLOC_WORD_OFFSET || plan.release {
+            cx.be.emit(enc::ldst(IntMem::StrX, object, at(TMP2, 0)))?;
+            cx.be.emit(enc::logical_reg(
+                Logic::Orr,
+                Width::X,
+                object,
+                object,
+                TMP,
+                Shift::Lsl,
+                0,
+            ))?;
+            cx.be.emit(enc::ldst(IntMem::LdrX, object, at(TMP2, 0)))?;
+            cx.be
+                .emit(enc::ldst(IntMem::LdrX, TMP2, at(TMP2, offset)))?;
+            cx.be.imm(TMP2, plan.cursor)?;
+        }
     }
     cx.be
-        .emit(enc::data_reg(DataReg::Lsl, Width::X, TMP, TMP, bit))?;
+        .emit(enc::data_reg(DataReg::Lsl, Width::X, TMP, TMP, Gpr::LR))?;
     cx.be.imm(TMP, 1)?;
-    // free &= free - 1, the lowest set bit's index in x30.
-    cx.be.emit(enc::ldst(
-        IntMem::StrX,
-        TMP2,
-        at(cursor, gc::Cursor::FREE_OFFSET),
+    cx.be.emit(enc::data_reg1(
+        enc::DataReg1::Clz,
+        Width::X,
+        Gpr::LR,
+        Gpr::LR,
     ))?;
+    cx.be
+        .emit(enc::data_reg1(enc::DataReg1::Rbit, Width::X, Gpr::LR, TMP2))?;
+    let free = at(cursor, gc::Cursor::FREE_OFFSET);
+    cx.be.emit(enc::ldst(IntMem::StrX, TMP, free))?;
     cx.be.emit(enc::logical_reg(
         Logic::And,
         Width::X,
+        TMP,
+        TMP,
         TMP2,
-        TMP2,
-        object,
         Shift::Lsl,
         0,
     ))?;
     cx.be
-        .emit(enc::add_imm(AddSub::Sub, Width::X, object, TMP2, 1, false))?;
-    cx.be
-        .emit(enc::data_reg1(enc::DataReg1::Clz, Width::X, bit, bit))?;
-    cx.be
-        .emit(enc::data_reg1(enc::DataReg1::Rbit, Width::X, bit, TMP2))?;
+        .emit(enc::add_imm(AddSub::Sub, Width::X, TMP, TMP2, 1, false))?;
     cx.be
         .e
         .cbz(false, Width::X, TMP2, slow)
         .map_err(asm_error)?;
-    cx.be.emit(enc::ldst(
-        IntMem::LdrX,
+    cx.be.emit(enc::ldst(IntMem::LdrX, TMP2, free))?;
+
+    cx.be.e.b_cond(Cond::Lo, bump).map_err(asm_error)?;
+    cx.be.emit(enc::cmp(Width::X, TMP, TMP2, Shift::Lsl, 0))?;
+    cx.be.emit(enc::ldst_pair(
+        PairOp::LdpX,
+        TMP,
         TMP2,
-        at(cursor, gc::Cursor::FREE_OFFSET),
+        PairAddr::Offset(cursor, gc::Cursor::TOP_OFFSET as i64),
     ))?;
     cx.be.imm(cursor, plan.cursor)
 }
@@ -2521,13 +2566,40 @@ fn link_note_top(cx: &mut Cx<'_, '_>, top: u64) -> Result<(), AsmError> {
     add_const(cx, TMP2, BASE, 8 * top)
 }
 
-/// The return link (jit.md §14.1, LuaJIT `LJ_TRLINK_DOWNREC`) of a trace whose last snapshot
-/// `snapno` is the caller's continuation (slots relative to the caller's base `BASE - 8*k`).
-///
-/// BASE moves down and `th.depth` drops first, so the room guard's exit restores the snapshot
-/// relative to the caller's base; then the values are written and the branch goes to the
-/// caller's trace.
+/// Pops the returning frame, then exits through the caller-relative snapshot or writes it
+/// and jumps to the caller's trace (docs/contracts/jit.md §14.1).
 fn downrec(cx: &mut Cx<'_, '_>, snapno: u32, link: DownRecLink) -> Result<(), AsmError> {
+    if link.exit {
+        let exit = cx.be.stub_addr(snapno);
+        cx.be.e.b(exit).map_err(asm_error)?;
+    } else {
+        downrec_jump(cx, snapno, link)?;
+    }
+    // Pop the returning frame: th.depth -= 1, BASE = the caller's base.
+    let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
+    cx.be.emit(enc::ldst(IntMem::StrW, TMP, th_depth))?;
+    cx.be
+        .emit(enc::add_imm(AddSub::Sub, Width::W, TMP, TMP, 1, false))?;
+    cx.be.emit(enc::ldst(IntMem::LdrW, TMP, th_depth))?;
+    let shift = 8 * u64::from(link.k);
+    if let Some(word) = addsub_imm(true, false, BASE, BASE, shift) {
+        cx.be.emit(Ok(word))
+    } else {
+        cx.be.emit(enc::add_shifted(
+            AddSub::Sub,
+            Width::X,
+            BASE,
+            BASE,
+            TMP2,
+            Shift::Lsl,
+            0,
+        ))?;
+        cx.be.imm(TMP2, shift)
+    }
+}
+
+/// Checks room from the caller's base, writes its snapshot, and jumps to its trace.
+fn downrec_jump(cx: &mut Cx<'_, '_>, snapno: u32, link: DownRecLink) -> Result<(), AsmError> {
     let top = cx
         .ir
         .snaps()
@@ -2559,27 +2631,7 @@ fn downrec(cx: &mut Cx<'_, '_>, snapno: u32, link: DownRecLink) -> Result<(), As
         cx.be.emit(enc::ldst(IntMem::LdrX, TMP2, stack_end))?;
         add_const(cx, TMP, BASE, 8 * u64::from(extent))?;
     }
-    // Pop the returning frame: th.depth -= 1, BASE = the caller's base.
-    let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
-    cx.be.emit(enc::ldst(IntMem::StrW, TMP, th_depth))?;
-    cx.be
-        .emit(enc::add_imm(AddSub::Sub, Width::W, TMP, TMP, 1, false))?;
-    cx.be.emit(enc::ldst(IntMem::LdrW, TMP, th_depth))?;
-    let shift = 8 * u64::from(link.k);
-    if let Some(word) = addsub_imm(true, false, BASE, BASE, shift) {
-        cx.be.emit(Ok(word))
-    } else {
-        cx.be.emit(enc::add_shifted(
-            AddSub::Sub,
-            Width::X,
-            BASE,
-            BASE,
-            TMP2,
-            Shift::Lsl,
-            0,
-        ))?;
-        cx.be.imm(TMP2, shift)
-    }
+    Ok(())
 }
 
 /// The up-recursion link (jit-ir.md §7.7, LuaJIT `LJ_TRLINK_UPREC`) of a trace whose last
@@ -2616,7 +2668,7 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
     link_note_top(cx, top)?;
     // The frames' header words (constants but the caller's base).
     frame_headers(&mut cx.be.e, &frames, cx.input.code_addr)?;
-    let limit = Addr::Scaled(TH, i64::from(Field::ThRecursionLimit.offset()));
+    let limit = Addr::Scaled(TH, TH_LIMIT);
     let th_depth = Addr::Scaled(TH, i64::from(Field::ThDepth.offset()));
     // A wide int beyond the immediates leaves through the snapshot (`store_link_slots`), so
     // with one among the values the frames' depth is committed after the stores (reloaded),
@@ -2899,7 +2951,7 @@ fn head_room(
     let fail = cx.be.e.addr();
     cx.be.e.b_cond(Cond::Ls, fits).map_err(asm_error)?;
     cx.be.emit(enc::cmp(Width::W, TMP, TMP2, Shift::Lsl, 0))?;
-    let limit = Addr::Scaled(TH, i64::from(Field::ThRecursionLimit.offset()));
+    let limit = Addr::Scaled(TH, TH_LIMIT);
     cx.be.emit(enc::ldst(IntMem::LdrW, TMP2, limit))?;
     cx.be.emit(enc::add_imm_any(
         AddSub::Add,
@@ -3035,7 +3087,7 @@ pub fn fast_exits(
     fast: &[u32],
     (trace_id, barrier): (u32, u64),
     counters: u64,
-    code_addr: u64,
+    (root_addr, tail_addr): (u64, Option<u64>),
     tails: &mut Vec<(u32, u64)>,
 ) -> Result<usize, AsmError> {
     let stub0 = buffer
@@ -3055,6 +3107,11 @@ pub fn fast_exits(
         let snapshot = snapshots
             .get(k as usize)
             .ok_or(AsmError::BadIr("fast exit without a snapshot"))?;
+        let code_addr = if k as usize + 1 == snapshots.len() {
+            tail_addr.unwrap_or(root_addr)
+        } else {
+            root_addr
+        };
         if !snapshot.sunk.is_empty() && !snapshot.frames.is_empty() {
             return Err(AsmError::BadIr(
                 "fast exit with sunk objects in inlined frames",
@@ -3248,14 +3305,7 @@ fn fast_block(
     // A pending poll takes the slow path: the poll word's low byte (`Thread::TRACE_POLL_BITS`,
     // collector work waits for the interpreter).
     e.cbz(true, Width::W, TMP2, slow).map_err(asm_error)?;
-    put(
-        e,
-        enc::ldst(
-            IntMem::Ldrb,
-            TMP2,
-            Addr::Scaled(TH, i64::from(Field::ThPoll.offset())),
-        ),
-    )?;
+    put(e, enc::ldst(IntMem::Ldrb, TMP2, Addr::Scaled(TH, TH_POLL)))?;
     // counters[k] -= 1; zero takes the slow path.
     e.b_cond(Cond::Eq, slow).map_err(asm_error)?;
     put(e, enc::ldst(IntMem::StrW, TMP2, Addr::Scaled(TMP, 0)))?;

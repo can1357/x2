@@ -165,7 +165,7 @@ pub(super) fn native_delegate(rec: &Recorder, insn: &Insn) -> bool {
 pub(super) fn athrow_delegate(rec: &Recorder, insn: &Insn) -> bool {
     let vm = recording_vm(rec);
     let delegate = rec.value(insn.b);
-    vm::coro::adapter_target(vm, delegate).is_some()
+    vm::coro::adapter_target(vm.interpreter(), delegate).is_some()
         && vm::coro::asend_type(vm).is_none_or(|asend| runtime(rec).type_of(delegate) != asend)
 }
 
@@ -345,7 +345,9 @@ pub(super) fn agen_method_call(rec: &Recorder, insn: &Insn) -> bool {
         1 => "asend",
         _ => return false,
     };
-    steppable(rec, rec.value(insn.b)).is_some() && agen_method_value(rec, name) == Some(callee)
+    steppable(rec, rec.value(insn.b)).is_some()
+        && agen_method_value(rec, name) == Some(callee)
+        && rec.code().call_kwnames(insn.x as usize).is_none()
 }
 
 /// `CALL_METHOD A, B, C` of an async generator's `asend(v)` or `__anext__()`

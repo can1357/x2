@@ -148,7 +148,7 @@ fn observes(
         {
             matches!(loc, Loc::Field { field, .. } if field.name().starts_with("set."))
         }
-        IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG => true,
+        IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG | IrOp::LREV => true,
         // A collection reads the object as memory has it (a list's `len` decides which items
         // it traces, an instance's `hdr.aux` its bound slots): no store may be pending there.
         op if is_alloc(op) => !tolerant,

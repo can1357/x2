@@ -21,7 +21,7 @@ pub enum ArgKind {
 
 /// What a helper may do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
-pub struct Effects(pub u8);
+pub struct Effects(pub u16);
 
 impl Effects {
     /// No allocation, no raise, no memory access visible to the trace.
@@ -48,6 +48,8 @@ impl Effects {
     /// memory of unknown region and items of arrays of unknown owner survive the call, and no
     /// dict, set or class changes.
     pub const STORE_ITER: Self = Self(0x80);
+    /// With [`Self::STORE`]: writes only list fields and item storage, without running Python.
+    pub const STORE_LIST: Self = Self(0x100);
 
     /// True when every bit of `other` is set.
     pub const fn contains(self, other: Self) -> bool {

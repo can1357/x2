@@ -425,8 +425,13 @@ fn container_next(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult
     // The interpreter writes a `(key, value)` row straight into the `UNPACK` (and not A) on
     // the conditions of [`fused_row`], with a two-target `UNPACK`.
     let row_writer = runtime(rec).type_of(iterator).iternext_into.get().is_some();
-    let fused = target_unpack(rec, insn)
-        .filter(|&(_, count)| row_writer && count == 2 && fused_row(rec, insn).is_some());
+    let fused = target_unpack(rec, insn).filter(|&(_, count)| {
+        insn.form == Op::ITER_NEXT_NATIVE
+            && row_writer
+            && count == 2
+            && fused_row(rec, insn).is_some()
+            && Gc::<DictIter>::downcast(iterator).is_some_and(|it| it.has_exact_source())
+    });
     if let Some((first, count)) = fused
         && (first..first + count).contains(&insn.a)
         && fusion_of(rec, insn) == FUSION_UNKNOWN
@@ -488,7 +493,7 @@ fn dict_view(rt: &Rt, iterator: Value) -> Option<DictView> {
 /// step does, and moves nothing when an entry is ahead) guarded to 0; control goes on after
 /// the instruction.
 fn dict_end(rec: &mut Recorder, it: IrRef) -> RecResult<()> {
-    let end_only = ki64(rec, 1)?;
+    let end_only = ki64(rec, helpers::DICT_ITER_END_ONLY)?;
     let slot = helpers::call(rec, helpers::DICT_ITER_NEXT, &[it, end_only])?;
     let end = kptr(rec, 0)?;
     rec.guard(IrOp::EQ, slot, end)?;
@@ -521,29 +526,34 @@ fn dict_next(
         DictView::Items => Some(rec.emit(IrOp::NEWTUPLE, IrType::TUPLE.guarded(), 2, 0)?),
         DictView::Keys | DictView::Values => None,
     };
-    let any = ki64(rec, 0)?;
-    let slot = helpers::call(rec, helpers::DICT_ITER_NEXT, &[it, any])?;
+    let mode = if fused.is_some() {
+        helpers::DICT_ITER_EXACT_SOURCE
+    } else {
+        0
+    };
+    let mode = ki64(rec, mode)?;
+    let slot = helpers::call(rec, helpers::DICT_ITER_NEXT, &[it, mode])?;
     let raises = kptr(rec, helpers::DICT_ITER_RAISES)?;
     rec.guard(IrOp::UGT, slot, raises)?;
-    let item = match row {
-        None => entry_word(rec, slot, i64::from(matches!(view, DictView::Values)))?,
-        Some(row) => {
-            let key = entry_word(rec, slot, 0)?;
-            let value = entry_word(rec, slot, 1)?;
-            let first = rec.emit(IrOp::FREF, IrType::PTR, row.0, Field::TupleItem0 as u16)?;
-            for (index, word) in [(0, key), (1, value)] {
-                let offset = ki64(rec, index)?;
-                let at = aref(rec, first, offset)?;
-                rec.emit(IrOp::ASTORE, IrType::NIL, at.0, word.0)?;
-            }
-            if let Some(targets) = fused {
-                rec.set(targets, key);
-                rec.set(targets + 1, value);
-            }
-            row
+    if let Some(row) = row {
+        let key = entry_word(rec, slot, 0)?;
+        let value = entry_word(rec, slot, 1)?;
+        let first = rec.emit(IrOp::FREF, IrType::PTR, row.0, Field::TupleItem0 as u16)?;
+        for (index, word) in [(0, key), (1, value)] {
+            let offset = ki64(rec, index)?;
+            let at = aref(rec, first, offset)?;
+            rec.emit(IrOp::ASTORE, IrType::NIL, at.0, word.0)?;
         }
-    };
-    rec.set(insn.a, item);
+        rec.set(insn.a, row);
+        if let Some(targets) = fused {
+            // A target can overwrite A when the site is known to fuse.
+            rec.set(targets, key);
+            rec.set(targets + 1, value);
+        }
+    } else {
+        let item = entry_word(rec, slot, i64::from(matches!(view, DictView::Values)))?;
+        rec.set(insn.a, item);
+    }
     Ok(())
 }
 
@@ -588,7 +598,7 @@ fn narrow_source(iterator: Value) -> bool {
 /// precedes the store, so an exit leaves the iterator for the interpreter's step. The item
 /// typed `str`.
 fn str_step(rec: &mut Recorder, it: IrRef) -> RecResult<IrRef> {
-    let table = runtime(rec).consts.latin1_chars.as_ptr() as usize;
+    let table = runtime(rec).shared().consts.latin1_chars.as_ptr() as usize;
     // The optimiser folds the length, width and unit of a str loaded from it (`opt::mem`).
     rec.ir().note_char_table(table as u64);
     let field = Field::SeqItSequence as u16;

@@ -32,6 +32,7 @@ use gc::Roots;
 use objects::{BuiltinType, Gc};
 use vm::VmThread;
 use vm::code::Code;
+use vm::dunder::iter_rows;
 use vm::frame::kbase_of;
 use vm::jit_api::{EnterFn, EntrySlot, JitEngine, NOT_ENTERED, STEP_EXIT, x2_jit_step};
 
@@ -101,21 +102,15 @@ pub const MAX_RECOMPILES: u8 = 3;
 /// One in this many generic steps leaves for the interpreter under `--baseline-stress`.
 const STRESS_ODDS: u64 = 8;
 
-/// The per-thread words the machine code reads through its tier register (`x19`; `rbx` on
+/// The shared state the machine code reads through its tier register (`x19`; `rbx` on
 /// x86-64).
 #[repr(C)]
 #[derive(Debug)]
 pub struct Shared {
     /// Activations running; first, so a slot's `running` pointer is the block's address.
     pub running: Cell<u32>,
-    /// The driver exit word a [`STEP_LEAVE`] carries.
-    pub word: Cell<u64>,
-    /// The `decline` cell every slot points at (never set: entries always run).
-    pub decline: Cell<usize>,
     /// Set while a flush waits for the running activations.
     pub flush_pending: Cell<bool>,
-    /// The `--baseline-stress` generator (xorshift64).
-    pub rng: Cell<u64>,
     /// `--baseline-stress`.
     pub stress: bool,
     /// The quick-run table ([`vm::jit_api::quick_run_table`]), loaded into each activation.
@@ -128,16 +123,18 @@ pub struct Shared {
     pub exits: Cell<u64>,
 }
 
-impl Shared {
-    /// Whether `--baseline-stress` sends this step to the interpreter.
-    fn stress_coin(&self) -> bool {
-        let mut x = self.rng.get();
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.rng.set(x);
-        x.is_multiple_of(STRESS_ODDS)
+/// Whether `--baseline-stress` sends this step to the interpreter.
+fn stress_coin(vm: &VmThread) -> bool {
+    let rng = &vm.jit_local.baseline_rng;
+    let mut x = rng.get();
+    if x == 0 {
+        x = vm.config().deopt_seed | 1;
     }
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    rng.set(x);
+    x.is_multiple_of(STRESS_ODDS)
 }
 
 /// The machine code of one compiled code object; `kbase[-9]` points here.
@@ -482,6 +479,8 @@ enum Caller {
 /// The baseline tier of one thread; see the module docs.
 #[derive(Debug)]
 pub struct Tier {
+    /// The activations on parked native stacks, included in `Shared::running`.
+    parked: Cell<u32>,
     /// The words the machine code reads.
     shared: Box<Shared>,
     /// Records, area, runtime.
@@ -527,12 +526,10 @@ impl Tier {
         }
         let config = vm.config();
         Some(Self {
+            parked: Cell::new(0),
             shared: Box::new(Shared {
                 running: Cell::new(0),
-                word: Cell::new(0),
-                decline: Cell::new(0),
                 flush_pending: Cell::new(false),
-                rng: Cell::new(config.deopt_seed | 1),
                 stress: config.baseline_stress,
                 quick: vm::jit_api::quick_run_table(),
                 count_transitions: config.jit_dump & vm::state::JIT_DUMP_TRACE != 0,
@@ -826,10 +823,10 @@ impl Tier {
             frames: Cell::new(0),
             untimed: Cell::new(u32::MAX),
             entry: true,
+            trace: false,
             entries: Cell::new(0),
             // `running` is `Shared`'s first field: the stubs find the block through it.
             running: shared.cast::<Cell<u32>>(),
-            decline: &raw const self.shared.decline,
             flush_pending: &raw const self.shared.flush_pending,
             direct: Some(direct),
         });
@@ -925,7 +922,7 @@ impl Tier {
     /// As [`vm::jit_api::JitEngine::enter`].
     pub unsafe fn enter(&self, th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
         // SAFETY: caller contract: `th` is the running thread.
-        let vm = unsafe { VmThread::from_thread(th) };
+        let vm = unsafe { VmThread::from_thread_ref(th) };
         let slot = {
             let state = self.state.borrow();
             // SAFETY: an anchor's pc belongs to its code's execution copy, whose code the
@@ -1084,9 +1081,9 @@ impl Tier {
             frames: Cell::new(0),
             untimed: Cell::new(u32::MAX),
             entry: false,
+            trace: false,
             entries: Cell::new(0),
             running: entry.running,
-            decline: entry.decline,
             flush_pending: entry.flush_pending,
             direct: entry.direct,
         });
@@ -1192,17 +1189,31 @@ impl Tier {
         self.shared.flush_pending.set(false);
     }
 
-    /// Thread switch (docs/design/threads.md): stores the outgoing thread's per-thread words
-    /// (the pending exit word, the stress generator) into `out` and loads the incoming
-    /// thread's from `incoming` (zeros for a thread that never ran).
-    pub fn switch_thread_words(&self, out: &mut [u64], incoming: &[u64]) {
-        if let ([word, rng], [next_word, next_rng]) = (out, incoming) {
-            *word = self.shared.word.get();
-            *rng = self.shared.rng.get();
-            self.shared.word.set(*next_word);
-            // xorshift never leaves 0: a fresh thread starts from a nonzero state.
-            self.shared.rng.set(*next_rng | 1);
+    /// Adds this attachment's baseline activations to the parked total.
+    pub fn park_thread(&self, local: &vm::jit_api::JitLocal) {
+        debug_assert_eq!(local.parked_baseline.get(), 0);
+        let running = self.shared.running.get();
+        let mine = running - self.parked.get();
+        if mine != 0 {
+            local.parked_baseline.set(mine);
+            self.parked.set(running);
         }
+    }
+
+    /// Makes this attachment's baseline activations active again.
+    pub fn resume_thread(&self, local: &vm::jit_api::JitLocal) {
+        let count = local.parked_baseline.take();
+        if count != 0 {
+            self.parked.set(self.parked.get() - count);
+        }
+    }
+
+    /// Drops only the baseline activations that belonged to vanished threads.
+    pub fn after_fork_child(&self, local: &vm::jit_api::JitLocal) {
+        debug_assert_eq!(local.parked_baseline.get(), 0);
+        self.shared
+            .running
+            .set(self.shared.running.get() - self.parked.take());
     }
 
     /// Reports the compiled code objects as collector roots (their records point into them).
@@ -1412,7 +1423,7 @@ pub unsafe extern "C" fn recompile(
 ) -> u64 {
     // SAFETY: caller contract.
     unsafe {
-        let vm = VmThread::from_thread(th);
+        let vm = VmThread::from_thread_ref(th);
         let code = vm::code::running_code_at(kbase_of(base));
         if let Some(engine) = crate::Engine::of(vm)
             && let Some(tier) = engine.baseline()
@@ -1436,7 +1447,7 @@ pub unsafe extern "C" fn recompile(
 /// # Safety
 /// As [`step`]; the jump to `target` has completed.
 pub unsafe extern "C" fn service(
-    shared: *const Shared,
+    _shared: *const Shared,
     th: *mut Thread,
     latch: *const Ins,
     base: *mut Value,
@@ -1447,12 +1458,15 @@ pub unsafe extern "C" fn service(
         (*th).pc = latch;
         (*th).base = base;
         if Value::from_bits(vm::hot::service(th, target)).is_err() {
-            (*shared).word.set(vm::jit_api::EXIT_RAISE);
+            VmThread::from_thread_ref(th)
+                .jit_local
+                .baseline_word
+                .set(vm::jit_api::EXIT_RAISE);
             return STEP_LEAVE;
         }
         (*th).pc = target;
         (*th).base = base;
-        if VmThread::from_thread(th).baseline_allowed {
+        if VmThread::from_thread_ref(th).baseline_allowed {
             STEP_NEXT
         } else {
             STEP_TRANSFER
@@ -1469,7 +1483,7 @@ pub unsafe extern "C" fn service(
 /// # Safety
 /// As [`step`]; the frame's slots hold the state at the boundary `header`.
 pub unsafe extern "C" fn enter_trace(
-    shared: *const Shared,
+    _shared: *const Shared,
     th: *mut Thread,
     header: *const Ins,
     base: *mut Value,
@@ -1495,7 +1509,10 @@ pub unsafe extern "C" fn enter_trace(
                 STEP_INTERPRET
             }
             word => {
-                (*shared).word.set(word);
+                VmThread::from_thread_ref(th)
+                    .jit_local
+                    .baseline_word
+                    .set(word);
                 STEP_LEAVE
             }
         }
@@ -1520,12 +1537,12 @@ pub unsafe extern "C" fn step(
     // SAFETY: caller contract.
     unsafe {
         let word = x2_jit_step(th, pc, base);
+        let vm = VmThread::from_thread_ref(th);
         if word != STEP_EXIT {
-            (*shared).word.set(word);
+            vm.jit_local.baseline_word.set(word);
             return STEP_LEAVE;
         }
-        let vm = VmThread::from_thread(th);
-        if (*shared).stress && (*shared).stress_coin() {
+        if (*shared).stress && stress_coin(vm) {
             return STEP_INTERPRET;
         }
         if (*th).pc == next && (*th).base == base && vm.baseline_allowed {
@@ -1547,7 +1564,7 @@ pub unsafe extern "C" fn step(
 /// `th` is the running thread.
 pub unsafe extern "C" fn membership(th: *mut Thread, item: Value, container: Value) -> u64 {
     // SAFETY: caller contract; the probes neither allocate nor run Python.
-    let rt = unsafe { &*th.cast::<objects::Rt>() };
+    let rt = unsafe { objects::Rt::from_thread_ref(th) };
     // The first probe settles most lookups (the interpreter's fast variant), the full probe
     // sequence the rest (its generic variant).
     let found = match Gc::<objects::dict::Dict>::exact(container) {
@@ -1586,7 +1603,7 @@ pub unsafe extern "C" fn anchored_byte(th: *mut Thread, at: *const Ins) -> u64 {
 /// `th` is the running thread.
 pub unsafe extern "C" fn dict_item(th: *mut Thread, container: Value, key: Value) -> u64 {
     // SAFETY: caller contract; the probes neither allocate nor run Python.
-    let rt = unsafe { &*th.cast::<objects::Rt>() };
+    let rt = unsafe { objects::Rt::from_thread_ref(th) };
     Gc::<objects::dict::Dict>::exact(container)
         .or_else(|| objects::dict::base_slot(rt, container, objects::Slot::GetItem))
         .and_then(|map| {
@@ -1716,8 +1733,9 @@ pub unsafe extern "C" fn make_function(th: *mut Thread, code: Value, spec: Value
     let code = Gc::<Code>::downcast(code).expect("MAKE_FUNCTION code constant");
     let spec = vm::code::function_spec(spec);
     // SAFETY: the published frame has a function and the window is inside its slots.
-    let parent =
-        unsafe { vm::function::frame_function(vm::frame::header(vm.rt.th.base, abi::FUNC_SLOT)) };
+    let parent = unsafe {
+        vm::function::frame_function(vm::frame::header(vm.rt.thread().base, abi::FUNC_SLOT))
+    };
     let Ok(function) = vm::function::new(vm, code, parent.globals(), parent.builtins()) else {
         return Value::ERR.to_bits();
     };
@@ -1742,7 +1760,7 @@ pub unsafe extern "C" fn make_function(th: *mut Thread, code: Value, spec: Value
     ] {
         if spec.inputs.contains(flag) {
             // SAFETY: each present flag consumes one verified input slot of the frame.
-            let value = unsafe { vm.rt.th.base.add(offset).read() };
+            let value = unsafe { vm.rt.thread().base.add(offset).read() };
             vm::function::set_field(vm, function, field, value);
             offset += 1;
         }
@@ -1750,8 +1768,9 @@ pub unsafe extern "C" fn make_function(th: *mut Thread, code: Value, spec: Value
     if spec.cells != 0 {
         // SAFETY: the rest of the window holds the closure cells; the published frame roots
         // them and the tuple copies them before returning.
-        let cells =
-            unsafe { core::slice::from_raw_parts(vm.rt.th.base.add(offset), spec.cells as usize) };
+        let cells = unsafe {
+            core::slice::from_raw_parts(vm.rt.thread().base.add(offset), spec.cells as usize)
+        };
         let Ok(closure) = objects::tuple::from_slice(&mut vm.rt, cells) else {
             return Value::ERR.to_bits();
         };
@@ -1794,15 +1813,15 @@ pub const FUSED_ROW: usize = 8;
 ///
 /// A forward key or value iterator's next item to `*item`
 /// (`dict::next_leaf`), or with `row` (two `UNPACK` targets, the item register dead after
-/// them) a forward item iterator's next row there (`dict::next_item_leaf`, when its type has a
-/// row writer). [`ITER_ITEM`], [`ITER_ROW`], [`ITER_EXHAUSTED`], or [`ITER_MISS`] when
+/// them) a forward item iterator's next row there when it owns an exact dict.
+/// [`ITER_ITEM`], [`ITER_ROW`], [`ITER_EXHAUSTED`], or [`ITER_MISS`] when
 /// [`iter_native`] must decide (nothing changed). No allocation, no Python, nothing published.
 ///
 /// # Safety
-/// `th` is the running thread; `iterator` is a dict iterator rooted by the frame; `item` is
-/// a register of the running frame and `row` null or two registers of it.
+/// `iterator` is a dict iterator rooted by the frame; `item` is a register of the running
+/// frame and `row` null or two registers of it.
 pub unsafe extern "C" fn dict_leaf(
-    th: *mut Thread,
+    _th: *mut Thread,
     iterator: Value,
     item: *mut Value,
     row: *mut Value,
@@ -1818,23 +1837,15 @@ pub unsafe extern "C" fn dict_leaf(
         unsafe { item.write(value) };
         return ITER_ITEM;
     }
-    // SAFETY: caller contract; only the type is read.
-    let rt = unsafe { &*th.cast::<objects::Rt>() };
-    if row.is_null() || rt.type_of(iterator).iternext_into.get().is_none() {
+    if row.is_null() {
         return ITER_MISS;
     }
-    let Some(step) = objects::dict::next_item_leaf(it) else {
-        return ITER_MISS;
-    };
-    let Some((key, value)) = step else {
-        return ITER_EXHAUSTED;
-    };
-    // SAFETY: caller contract: two registers; stack slots need no barrier.
-    unsafe {
-        row.write(key);
-        row.add(1).write(value);
+    // SAFETY: the caller supplied two verified UNPACK registers.
+    match unsafe { iter_rows::next_dict_items_into(it, row) } {
+        Some(true) => ITER_ROW,
+        Some(false) => ITER_EXHAUSTED,
+        None => ITER_MISS,
     }
-    ITER_ROW
 }
 
 /// `ITER_NEXT_NATIVE` for its template, as the interpreter's handler runs it.
@@ -1842,9 +1853,8 @@ pub unsafe extern "C" fn dict_leaf(
 /// A forward dict key or value iterator steps without a call (`dict::next_leaf`); any other
 /// iterator without a native next body is an [`ITER_MISS`]. With `row` (the `UNPACK` the
 /// loop body starts with, `count` targets, the item register dead after it), a type with a
-/// row writer writes the row there ([`ITER_ROW`]): a dict item iterator of two targets
-/// through `dict::next_item_leaf`, any other through the writer itself (a row of another
-/// width falls back to the item). Otherwise the item goes to `*item` ([`ITER_ITEM`]).
+/// row writer writes the row there ([`ITER_ROW`]): short `enumerate`/`zip` rows through the leaf
+/// step and others through the row writer. Otherwise the item goes to `*item` ([`ITER_ITEM`]).
 /// Exhaustion (a `StopIteration` a source raised included) is [`ITER_EXHAUSTED`]; `ERR` when
 /// the step raised (no register written).
 ///
@@ -1871,7 +1881,8 @@ pub unsafe extern "C" fn iter_native(
         return ITER_ITEM;
     }
     // SAFETY: caller contract.
-    let rt = unsafe { objects::Rt::from_thread(th) };
+    let vm = unsafe { VmThread::from_thread(th) };
+    let rt = &vm.rt;
     let into = match objects::family_of(iterator) {
         None => return ITER_MISS,
         Some(abi::ObjKind::DictIter) => rt.type_of(iterator).iternext_into.get(),
@@ -1884,43 +1895,43 @@ pub unsafe extern "C" fn iter_native(
             ty.iternext_into.get()
         }
     };
+    if into.is_some()
+        && dict_iterator.is_none()
+        && let Some(step) = iter_rows::next(vm, iterator)
+    {
+        let Some(values) = step else {
+            return ITER_EXHAUSTED;
+        };
+        // SAFETY: caller contract; an accepted width requires only `count` registers.
+        if !row.is_null() && unsafe { values.write_to(row, count) } {
+            return ITER_ROW;
+        }
+        return match values.into_tuple(&mut vm.rt) {
+            Ok(value) => {
+                // SAFETY: caller contract; stack slots need no barrier.
+                unsafe { item.write(value) };
+                ITER_ITEM
+            }
+            Err(_) => Value::ERR.to_bits(),
+        };
+    }
+    let rt = &mut vm.rt;
     if !row.is_null()
         && count <= FUSED_ROW
         && let Some(into) = into
-    {
-        if count == 2
-            && let Some(it) = dict_iterator
-            && let Some(step) = objects::dict::next_item_leaf(it)
-        {
-            let Some((key, value)) = step else {
-                return ITER_EXHAUSTED;
-            };
-            // SAFETY: caller contract: two registers; stack slots need no barrier.
-            unsafe {
-                row.write(key);
-                row.add(1).write(value);
-            }
-            return ITER_ROW;
-        }
-        let mut buffer = [Value::NONE; FUSED_ROW];
-        let cells = &mut buffer[..count];
-        let mut roots = abi::RootRange::new(cells.as_ptr(), count);
-        // SAFETY: the range and its storage live until unlinked below, on every path.
-        unsafe { rt.th.link_roots(&raw mut roots) };
-        let result = into(rt, iterator, cells);
-        // SAFETY: linked above.
-        unsafe { rt.th.unlink_roots(&raw mut roots) };
-        match result {
-            None => {}
+        && let Some(result) = abi::rooted(rt, count, |rt, cells| match into(rt, iterator, cells) {
+            None => None,
             Some(Ok(true)) => {
                 // SAFETY: caller contract: `count` registers; stack slots need no barrier.
                 unsafe { core::ptr::copy_nonoverlapping(cells.as_ptr(), row, count) };
-                return ITER_ROW;
+                Some(ITER_ROW)
             }
-            Some(Ok(false)) => return ITER_EXHAUSTED,
-            Some(Err(_)) if rt.catch(objects::Exc::StopIteration) => return ITER_EXHAUSTED,
-            Some(Err(_)) => return Value::ERR.to_bits(),
-        }
+            Some(Ok(false)) => Some(ITER_EXHAUSTED),
+            Some(Err(_)) if rt.catch(objects::Exc::StopIteration) => Some(ITER_EXHAUSTED),
+            Some(Err(_)) => Some(Value::ERR.to_bits()),
+        })
+    {
+        return result;
     }
     match objects::container::next(rt, iterator) {
         Ok(Some(value)) => {
@@ -1935,8 +1946,9 @@ pub unsafe extern "C" fn iter_native(
 
 /// A new instance of `class` for the class-call template; `ERR` when it raised.
 ///
-/// It is `object.__new__` of a class whose `__init__` runs as a `CONT_INIT` frame, `typeops::allocate_instance` as
-/// `call::class_from_frame`), its `nargs` arguments at `args`; `ERR` when it raised.
+/// `typeops::allocate_instance` runs `object.__new__` and uses the runtime's size-class
+/// bump allocator, just as `call::class_from_frame` does. The template runs `__init__`
+/// in a `CONT_INIT` frame with the `nargs` arguments at `args`.
 ///
 /// # Safety
 /// `th` is the running thread with the instruction published; `class` is a live class with

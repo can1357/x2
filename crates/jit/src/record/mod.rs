@@ -269,6 +269,14 @@ pub enum Link {
         /// The caller's base is `k` slots below this frame's (the call window).
         k: u32,
     },
+    /// A return to an instruction that cannot carry a trace anchor (jit.md §14.1): the tail
+    /// pops the frame and exits through the final snapshot in the caller's frame.
+    DownExit {
+        /// The caller's base is `k` slots below this frame's (the call window).
+        k: u32,
+        /// The caller's code.
+        code: Gc<Code>,
+    },
     /// A generator call link (jit.md §11 "Generator recursion"): the trace's last IR is the
     /// `gen_push` helper, which pushed a generator's `GEN` frame above the loop frame and set
     /// `th.base` to it; the last snapshot holds loop-frame slots only. The tail writes it
@@ -421,8 +429,8 @@ enum Binding<'a> {
 
 /// The caller a return link goes to ([`Recorder::return_target`]).
 struct ReturnTarget {
-    /// The trace at the caller's resume pc.
-    trace: u32,
+    /// The return link for the caller's resume pc.
+    link: Link,
     /// The caller's base is `k` slots below the returning frame's.
     k: u32,
     /// The returning frame's return word.
@@ -436,9 +444,20 @@ struct ReturnTarget {
     /// The returning frame is a class call's `__init__` (`CONT_INIT`): its result must be
     /// `None`, and the call's value is the instance kept below its header.
     init: bool,
+    /// The `PY` frame must hand any frame object off through the interpreter.
+    guard_frame_object: bool,
     /// The returning frame is a generator's `GEN` frame resumed by a `SEND`: its info word,
     /// guarded, and its object is finished before the frame goes.
     gen_info: Option<u64>,
+}
+
+/// A caller's continuation links to its live trace, or exits at an anchorless instruction.
+fn return_link(code: Gc<Code>, resume: u32, k: u32, target: Option<u32>) -> Option<Link> {
+    match target {
+        Some(target) => Some(Link::DownRec { target, k }),
+        None if crate::engine::anchorless(code, resume) => Some(Link::DownExit { k, code }),
+        None => None,
+    }
 }
 
 /// An inlined frame while recording (LuaJIT's frame link in the slot map): the callee's
@@ -852,7 +871,7 @@ impl Recorder {
             live,
             frame_base: start.base,
             cur_base: start.base,
-            depth: vm.rt.th.depth,
+            depth: vm.rt.thread().depth,
             native_sp: vm.driver_native_sp(),
             header: first,
             latch,
@@ -1278,7 +1297,7 @@ impl Recorder {
         let level = self.chain_at;
         let expected = *self.chain.get(level)?;
         // SAFETY: caller contract; only plain fields are read.
-        let vm = unsafe { VmThread::from_thread(st.th) };
+        let vm = unsafe { VmThread::from_thread_ref(st.th) };
         if vm.driver_native_sp() != self.native_sp {
             return moved("generator chain moved: another driver");
         }
@@ -2298,6 +2317,9 @@ impl Recorder {
         }
         let below_generators = self.frames.iter().any(|frame| frame.generator.is_some());
         let callee = Gc::<Function>::exact(function).ok_or(Abort("callee is not a function"))?;
+        if callee.entry().is_null() {
+            return Err(Abort("callee code is deferred"));
+        }
         // Every parameter slot (`*args` and `**kwargs` included) is bound in the window: the
         // fast arity, or a binding made at recording (`calls::inline_bound`).
         let params = callee.code();
@@ -2991,7 +3013,7 @@ impl Recorder {
             }
         }
         // SAFETY: caller contract; only plain fields are read.
-        let vm = unsafe { VmThread::from_thread(st.th) };
+        let vm = unsafe { VmThread::from_thread_ref(st.th) };
         if vm.driver_native_sp() != self.native_sp {
             return self.fall_back(Abort("nested driver"));
         }
@@ -3228,9 +3250,10 @@ impl Recorder {
             // The return target asks the thread's engine (the recording's first instruction
             // may be this `RETURN`).
             self.st = *st;
-            // A trace of the return alone is worth it only as a link into its caller's trace;
-            // that trace may appear later.
-            if self.count == 0 && self.return_target().is_none() {
+            // A trace of the return alone must pop the frame and continue in its caller.
+            // An anchorable continuation may not have a trace yet.
+            let caller = self.return_target();
+            if self.count == 0 && caller.is_none() {
                 // An entry trace of a function that only returns never pays.
                 let reason = if self.entry {
                     "empty trace"
@@ -3239,7 +3262,7 @@ impl Recorder {
                 };
                 return Step::Stop(End::Abort(Abort(reason)));
             }
-            return match self.close_return(&insn, offset) {
+            return match self.close_return(&insn, offset, caller) {
                 Ok(()) => Step::Stop(End::Closed),
                 Err(abort) => Step::Stop(End::Abort(abort)),
             };
@@ -3933,14 +3956,14 @@ impl Recorder {
             return Step::Stop(End::Abort(abort));
         }
         // SAFETY: caller contract; only plain fields are read.
-        if unsafe { VmThread::from_thread(st.th) }.driver_native_sp() != self.native_sp {
+        if unsafe { VmThread::from_thread_ref(st.th) }.driver_native_sp() != self.native_sp {
             // The end of an instruction of another driver activation: a recording started in
             // a nested run (a `CALLG` whose recording stopped, `NESTED_MAX`) sees the outer
             // instruction finish, whose `before` it never saw.
             return Step::Stop(End::Abort(Abort("nested driver")));
         }
         // SAFETY: caller contract; only plain fields are read.
-        let depth = unsafe { VmThread::from_thread(st.th) }.rt.th.depth;
+        let depth = unsafe { (*st.th).depth };
         let expected = self.depth + self.depth();
         if self.cur_base.is_null() && self.generator().is_some() {
             // The `ITER_NEXT` that entered a generator body: the interpreter's frame of the
@@ -4742,7 +4765,7 @@ impl Recorder {
     /// frames' locals a raise hands to the traceback (it escapes there).
     fn locals_tuple(&mut self, values: &[IrRef]) -> RecResult<IrRef> {
         if values.is_empty() {
-            let empty = access::runtime(self).consts.empty_tuple;
+            let empty = access::runtime(self).shared().consts.empty_tuple;
             return self.kobj(empty);
         }
         let mut boxed = Vec::with_capacity(values.len());
@@ -4799,11 +4822,16 @@ impl Recorder {
     }
 
     /// Closes a side, entry or stitch trace at the `RETURN` `insn` (word offset `offset`) of
-    /// its root frame: a return link into the caller's trace when it has one (jit.md §14.1:
-    /// guards on the frame's return word, its caller's base and function, then the final
-    /// snapshot in the caller's frame with the result), else the plain `Return` tail.
-    fn close_return(&mut self, insn: &Insn, offset: u32) -> RecResult<()> {
-        let Some(caller) = self.return_target() else {
+    /// its root frame: guards on the return word and caller's base, then a return link
+    /// whose snapshot restores the result in the caller (jit.md §14.1), or a plain `Return`
+    /// tail if the return path cannot be linked.
+    fn close_return(
+        &mut self,
+        insn: &Insn,
+        offset: u32,
+        caller: Option<ReturnTarget>,
+    ) -> RecResult<()> {
+        let Some(caller) = caller else {
             return self.close_side(offset, Link::Return);
         };
         // The guards exit to the `RETURN` itself (its own snapshot, not the previous
@@ -4849,6 +4877,15 @@ impl Recorder {
         // at its anchor. A generator expression is a new closure at every evaluation
         // (json_encode's `quote(key)` returning into one: an identity guard failed at every
         // call and grew a side trace per closure).
+        if caller.guard_frame_object {
+            // A Python frame with a frame object hands its locals over in the interpreter.
+            let info = word(self, IrRef::BASE, INFO_SLOT, IrType::I64)?;
+            let mask = FrameInfo::new(0, vm::frame::INFO_FRAME_OBJECT, 0).to_value();
+            let mask = self.ki64(mask.to_bits().cast_signed())?;
+            let object = self.emit(IrOp::BAND, IrType::I64, info.0, mask.0)?;
+            let zero = self.ki64(0)?;
+            self.guard(IrOp::EQ, object, zero)?;
+        }
         if let Some(info_bits) = caller.gen_info {
             // A `SEND`'s generator (the info word fixes the resumer kind and `ret_dst`): its
             // object, without a frame object (whose locals `finish` would keep), is finished
@@ -4871,10 +4908,7 @@ impl Recorder {
         let entries = [SnapEntry::new(slot, result, 0)];
         full(self.ir.snapshot(caller.resume, top, 0, 0, &entries))?;
         self.needsnap = false;
-        self.link = Link::DownRec {
-            target: caller.trace,
-            k: caller.k,
-        };
+        self.link = caller.link;
         dce::dce(&mut self.ir);
         self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
@@ -4884,11 +4918,9 @@ impl Recorder {
         Ok(())
     }
 
-    /// The caller the root frame returns into, when a return link to its trace is possible
-    /// (jit.md §14.1): a `PY` caller frame of `OPTIMIZED` code without cells whose resume pc
-    /// has a live trace; `None` under `X2_JIT_NORECLINK`. The caller may be a running
-    /// generator's frame (`json_encode`'s `quote(key)` in a generator expression): it is on the
-    /// value stack like any frame, and its trace there is entered as at its anchor.
+    /// The caller the root frame can return to in machine code (jit.md §14.1): optimized
+    /// Python code whose resume pc is traced or cannot carry an anchor. The caller may be
+    /// a running generator. Returns `None` under `X2_JIT_NORECLINK`.
     fn return_target(&self) -> Option<ReturnTarget> {
         if self.knobs.noreclink || self.fed {
             return None;
@@ -4921,7 +4953,9 @@ impl Recorder {
         // SAFETY: a `PY` frame's caller is a live frame with a complete header, below it.
         let function = unsafe { vm::frame::header(caller_base, FUNC_SLOT) };
         let code = Gc::<Function>::exact(function)?.code();
-        if !code.has_flags(CodeFlags::OPTIMIZED) || !code.cells().is_empty() {
+        // This is an existing caller frame, not an inlined frame that must be rebuilt.
+        // Its cells remain in place; the return snapshot writes only the call's result.
+        if !code.has_flags(CodeFlags::OPTIMIZED) {
             return None;
         }
         // A return from a `SEND`'s generator continues at the `SEND`'s jump target, encoded in
@@ -4946,22 +4980,35 @@ impl Recorder {
         // the parent's guards.
         let own = code == self.start.code && resume == self.header && self.stitch;
         let trace = if own {
-            0
+            Some(0)
         } else {
             // SAFETY: the recording's thread has its engine registered for its life.
             let engine = unsafe { Engine::of(VmThread::from_thread(self.st.th)) }?;
-            let trace = engine.trace_at(code, resume)?;
-            engine.trace(trace)?;
-            trace
+            engine
+                .trace_at(code, resume)
+                .filter(|&id| engine.trace(id).is_some())
         };
+        let link = return_link(code, resume, k, trace)?;
+        let down_exit = matches!(link, Link::DownExit { .. });
+        let has_cells = !code.cells().is_empty();
+        if init && (down_exit || has_cells) {
+            // CONT frames use the interpreter's frame-object registry rather than an info
+            // flag. Don't extend the CONT_INIT fast return to these paths without that check.
+            return None;
+        }
+        let guard_frame_object = ret_word.kind() == FrameKind::Py && (down_exit || has_cells);
+        if guard_frame_object && info.flags() & vm::frame::INFO_FRAME_OBJECT != 0 {
+            return None;
+        }
         Some(ReturnTarget {
-            trace,
+            link,
             k,
             ret_bits: ret.to_bits(),
             code,
             resume,
             ret_dst: info.ret_dst(),
             init,
+            guard_frame_object,
             gen_info: in_gen.then_some(info_bits.to_bits()),
         })
     }
@@ -5269,10 +5316,10 @@ pub enum ConcatPart {
 pub struct SliceSource {
     /// The register and ref of the sequence.
     pub seq: (usize, IrRef),
-    /// The register and ref of the start part (an int or `None`).
-    pub start: (usize, IrRef),
-    /// The register and ref of the stop part (an int or `None`).
-    pub stop: (usize, IrRef),
+    /// The start part (an int or `None`): its register, if not a literal, and its ref.
+    pub start: (Option<usize>, IrRef),
+    /// The stop part (an int or `None`): its register, if not a literal, and its ref.
+    pub stop: (Option<usize>, IrRef),
 }
 
 /// The start of a run of loop-frame instructions recorded as one: its first IR ref, the slot
@@ -5820,5 +5867,55 @@ impl TraceCompiler for TraceRecorder {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::fmt::Write as _;
+
+    use super::{Link, Op, return_link};
+
+    #[test]
+    fn return_link_uses_anchorless_caller_words() {
+        let mut interpreter = vm::Interpreter::new(vm::VmConfig::default())
+            .unwrap_or_else(|err| panic!("start-up: {err}"));
+        let vm = interpreter.main_context_mut();
+        let mut source = String::from("def caller():\n    yield from ()\n");
+        for slot in 0..=256 {
+            writeln!(source, "    s{slot} = {slot}").expect("write to String");
+        }
+        source.push_str("    yield s256\n");
+        let unit = vm::source::compile(
+            vm,
+            source.as_bytes(),
+            "<return-link>",
+            &compiler::Options::default(),
+        )
+        .expect("compile caller");
+        let code = vm.load_code(&unit.children[0]).expect("load caller");
+        let pc = |op| {
+            let offset = code
+                .canon()
+                .iter()
+                .position(|ins| ins.op() == Some(op))
+                .unwrap_or_else(|| panic!("caller has no {op:?}"));
+            u32::try_from(offset).expect("caller word offset")
+        };
+        let k = 12;
+        for op in [Op::YIELD, Op::SEND, Op::WIDE] {
+            assert_eq!(
+                return_link(code, pc(op), k, None),
+                Some(Link::DownExit { k, code })
+            );
+        }
+        let resume = pc(Op::RETURN_NONE);
+        assert_eq!(return_link(code, resume, k, None), None);
+        for target in [0, 42] {
+            assert_eq!(
+                return_link(code, resume, k, Some(target)),
+                Some(Link::DownRec { k, target })
+            );
+        }
     }
 }

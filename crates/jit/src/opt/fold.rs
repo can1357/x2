@@ -520,7 +520,8 @@ fn finish(
 }
 
 /// Stores and calls that may write memory a load reads.
-const CLOBBERS: [IrOp; 13] = [
+const CLOBBERS: [IrOp; 14] = [
+    IrOp::LREV,
     IrOp::FSTORE,
     IrOp::ASTORE,
     IrOp::ISTORE,
@@ -778,6 +779,8 @@ fn eval_conv(mode: u16, a: u64) -> Eval {
         (17..=20, 16) => Eval::Val(a),
         (16, 17) => Eval::Val(a as i32 as i64 as u64),
         (16, 18) => Eval::Val(a & 0xffff_ffff),
+        (16, 19) => Eval::Val(a & 0xffff),
+        (16, 20) => Eval::Val(a & 0xff),
         _ => Eval::Unknown,
     }
 }

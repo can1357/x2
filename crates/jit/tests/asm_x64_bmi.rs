@@ -51,7 +51,7 @@ fn listing(buf: &[u8], marks: &Marks, n: u16) -> Vec<String> {
 }
 
 #[test]
-fn allocation_and_raw_shifts_select_bmi_independently() {
+fn raw_shifts_select_bmi2_and_sparse_alloc_does_not_require_bmi1() {
     let heap = Heap::new(HeapConfig {
         reserve_bytes: 1 << 24,
         ..HeapConfig::default()
@@ -102,6 +102,9 @@ fn allocation_and_raw_shifts_select_bmi_independently() {
         assert!(has(11, "shl ", ", cl") && has(11, "sar ", ", cl")); // Python overflow check.
         assert!(has(12, "sar ", ", cl")); // Python clamped count.
 
-        assert_eq!(has(13, "blsr ", ""), bmi1);
+        assert!(has(13, "cmp ", ""));
+        assert!(has(13, "jb ", ""));
+        assert!(!has(13, "blsr ", ""));
+        assert!(has(13, "bsf ", ""));
     }
 }

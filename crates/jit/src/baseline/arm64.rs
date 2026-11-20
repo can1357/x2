@@ -111,6 +111,10 @@ const _: () = assert!(
     SHARED_RUNNING == 0,
     "slots find the shared block through `running`"
 );
+const _: () = assert!(ALLOWED >= 0 && ALLOWED <= 4095, "TH-relative byte load");
+const _: () = assert!(TH_INTERP >= 0 && TH_INTERP <= 4095 * 8 && TH_INTERP % 8 == 0);
+const _: () = assert!(TH_WORD >= 0 && TH_WORD <= 4095 * 8 && TH_WORD % 8 == 0);
+const _: () = assert!(TH_EXC_TOP >= 0 && TH_EXC_TOP <= 4095 * 8 && TH_EXC_TOP % 8 == 0);
 
 /// A section of a function's code.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -669,6 +673,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
         KBASE,
         PairAddr::Offset(Gpr::FP, F_BASE),
     ));
+    asm.ldr(INTERP, Gpr::FP, F_INTERP);
     asm.ldr(Gpr::LR, Gpr::FP, F_LR);
     asm.put(a::branch_reg(BranchReg::Ret, Gpr::LR));
 
@@ -686,7 +691,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.ldr(BASE, TH, TH_BASE);
     asm.b(Target::Label(exit_continue));
     asm.bind(leave_word);
-    asm.ldr(X0, SHARED, SHARED_WORD);
+    asm.ldr(X0, TH, TH_WORD);
     asm.b(Target::Label(exit_word));
 
     // The generic step's Rust half (called with `bl`, so lr returns into the function).
@@ -753,8 +758,8 @@ const ACTIVATION: i64 = 96;
 const F_SHARED: i64 = 16;
 /// Activation-frame slot of TH (`x24`; the quick-step table follows).
 const F_TH: i64 = 32;
-/// Activation-frame slot of the address of `VmThread::baseline_allowed`.
-const F_ALLOWED: i64 = 48;
+/// Activation-frame slot of the interpreter link.
+const F_INTERP: i64 = 48;
 /// Activation-frame slot where a generic step keeps BASE (KBASE follows).
 const F_BASE: i64 = 56;
 /// Activation-frame slot where the transfer keeps the pc of a function-entry trace it enters.
@@ -766,9 +771,11 @@ const F_LR: i64 = 80;
 const F_CANON: i64 = 88;
 /// The quick-step table register.
 const QUICK: Gpr = reg(26);
+/// The thread's shared interpreter.
+const INTERP: Gpr = reg(27);
 
 /// Pushes an activation's frame (`fp` points at it) with the shared block, the dispatch
-/// table, TH, the quick-step table and the `baseline_allowed` address in their slots.
+/// table, TH, the quick-step table and the interpreter link in their slots.
 fn activation_frame(asm: &mut Asm) {
     asm.put(a::add_imm(
         AddSub::Sub,
@@ -786,7 +793,7 @@ fn activation_frame(asm: &mut Asm) {
     ));
     asm.mov(Gpr::FP, Gpr::SP);
     asm.ldr(QUICK, SHARED, SHARED_QUICK);
-    asm.add_const(X17, TH, ALLOWED);
+    asm.ldr(INTERP, TH, TH_INTERP);
     asm.put(a::ldst_pair(
         PairOp::StpX,
         SHARED,
@@ -799,7 +806,7 @@ fn activation_frame(asm: &mut Asm) {
         QUICK,
         PairAddr::Offset(Gpr::SP, F_TH),
     ));
-    asm.str(X17, Gpr::SP, F_ALLOWED);
+    asm.str(INTERP, Gpr::SP, F_INTERP);
 }
 
 /// Pops an activation's frame (direct activations, before leaving to the interpreter).
@@ -2368,7 +2375,7 @@ impl Compiler<'_, '_> {
             X8,
             Addr::Index(X8, X3, IndexExt::Lsl, false),
         ));
-        self.asm.add_const(X9, TH, TH_LATIN1);
+        self.asm.add_const(X9, INTERP, INTERP_LATIN1);
         self.asm.put(a::ldst(
             IntMem::LdrX,
             X10,
@@ -2697,8 +2704,7 @@ impl Compiler<'_, '_> {
             self.asm.str(X0, BASE, dest as i64 * 8);
         }
         if allowed {
-            self.asm.ldr(X17, Gpr::FP, F_ALLOWED);
-            self.asm.mem(IntMem::Ldrb, X17, X17, 0);
+            self.asm.mem(IntMem::Ldrb, X17, TH, ALLOWED);
             self.asm.cbz(false, W, X17, off);
         }
         // Already out of line (a slow path): the exits below follow in the same section, so
@@ -2874,7 +2880,7 @@ impl Compiler<'_, '_> {
             X8,
             Addr::Index(X8, X4, IndexExt::Lsl, false),
         ));
-        self.asm.add_const(X9, TH, TH_LATIN1);
+        self.asm.add_const(X9, INTERP, INTERP_LATIN1);
         self.asm.put(a::ldst(
             IntMem::LdrX,
             X10,
@@ -3474,8 +3480,7 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Eq, raise);
         self.asm.put(a::cmp_imm(X, X0, ITER_MISS as u32, false));
         self.asm.b_cond(Cond::Eq, slow);
-        self.asm.ldr(X17, Gpr::FP, F_ALLOWED);
-        self.asm.mem(IntMem::Ldrb, X17, X17, 0);
+        self.asm.mem(IntMem::Ldrb, X17, TH, ALLOWED);
         self.asm.cbz(false, W, X17, off);
         self.asm.put(a::cmp_imm(X, X0, ITER_ITEM as u32, false));
         self.asm.b_cond(Cond::Eq, taken);
@@ -3609,8 +3614,7 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Eq, raise);
         self.asm.str(X0, BASE, dest as i64 * 8);
         let off = self.asm.label();
-        self.asm.ldr(X17, Gpr::FP, F_ALLOWED);
-        self.asm.mem(IntMem::Ldrb, X17, X17, 0);
+        self.asm.mem(IntMem::Ldrb, X17, TH, ALLOWED);
         self.asm.cbz(false, W, X17, off);
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
         self.asm.bind(raise);
@@ -3921,6 +3925,10 @@ impl Compiler<'_, '_> {
         if window < 2 || !fits || len != 2 {
             return false;
         }
+        let site = self.input.canon[pc + 1].bits() as usize;
+        if method && !self.input.code.call_kwnames(site).is_none() {
+            return false;
+        }
         let slow = self.slow(pc, len);
         let bound = self.asm.label();
         if method {
@@ -4063,8 +4071,7 @@ impl Compiler<'_, '_> {
         self.asm.ldr(X0, X2, FUNC_ENTRY);
         self.asm.ldr(KBASE, X2, FUNC_KBASE);
         let interpret = self.to_continue;
-        self.asm.ldr(X17, Gpr::FP, F_ALLOWED);
-        self.asm.mem(IntMem::Ldrb, X17, X17, 0);
+        self.asm.mem(IntMem::Ldrb, X17, TH, ALLOWED);
         self.asm.cbz(false, W, X17, interpret);
         // No machine code of this tier: the transfer enters a function-entry trace anchored
         // at word 0, else the interpreter runs the callee.

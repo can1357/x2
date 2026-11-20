@@ -372,6 +372,43 @@ fn raw_stores_into_a_dict_buffer_spare_other_heap_memory() {
 }
 
 #[test]
+fn list_append_preserves_sequence_iterator_fields_but_kills_list_storage() {
+    let mut t = T::new();
+    let source = t.kobj(IrType::LIST, 0x7000);
+    let dest = t.kobj(IrType::LIST, 0x8000);
+    let iter = t.emit(IrOp::NEWITER, IrType::OBJ.guarded(), source, 0);
+    let index = t.ki64(1);
+    t.fstore(iter, Field::SeqItIndex, index);
+    let items = t.emit(IrOp::FLOAD, IrType::PTR, dest, Field::ListItems as u16);
+    let item_at = t.emit(IrOp::AREF, IrType::PTR, items, index.0);
+    t.emit(IrOp::ALOAD, IrType::VAL, item_at, 0);
+    t.emit(IrOp::XLOAD, IrType::I64, item_at, XLOAD_WIDTH);
+    let calls = crate::helpers::table();
+    let append = crate::helpers::LIST_APPEND.0;
+    let value = t.kint(11);
+    let carg = t.emit(IrOp::CARG, IrType::NIL, dest, value.0);
+    t.call(IrOp::CALLS, IrType::VAL, carg, append);
+
+    let mut load = |op, ty, object: IrRef, arg| {
+        forward_load(&mut t.buf, calls, IrIns::new(op, ty, object.0, arg)).expect("room")
+    };
+    assert_eq!(
+        load(IrOp::FLOAD, IrType::LIST, iter, Field::SeqItSequence as u16),
+        Some(source)
+    );
+    assert_eq!(
+        load(IrOp::FLOAD, IrType::I64, iter, Field::SeqItIndex as u16),
+        Some(index)
+    );
+    assert_eq!(
+        load(IrOp::FLOAD, IrType::PTR, dest, Field::ListItems as u16),
+        None
+    );
+    assert_eq!(load(IrOp::ALOAD, IrType::VAL, item_at, 0), None);
+    assert_eq!(load(IrOp::XLOAD, IrType::I64, item_at, XLOAD_WIDTH), None);
+}
+
+#[test]
 fn a_repeated_store_outside_dicts_is_dropped_across_a_dict_store() {
     let mut t = T::new();
     let obj = t.slot_obj(0);

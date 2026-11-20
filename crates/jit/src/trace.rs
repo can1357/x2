@@ -34,6 +34,9 @@ pub enum ExitKind {
     /// A guard failed: restore the snapshot, resume at its pc (the interpreter re-executes the
     /// guarded instruction).
     Guard,
+    /// A same-frame link's poll guard, or its wide-value store that could not box inline.
+    /// Restore the link's destination state; never patch this exit to bypass the poll.
+    LinkPoll,
     /// After a generic interpreter step (`CALLG`): the state is already in memory; resume at
     /// the published `(th.pc, th.base)` without restoring.
     Sync,
@@ -135,6 +138,8 @@ pub fn frames_top(frames: &[FrameRecord]) -> u32 {
 pub struct Generation {
     /// Entries of the generation's traces on the native stacks of all threads.
     pub running: Cell<u32>,
+    /// Entries of this generation's traces on parked native stacks.
+    pub parked: Cell<u32>,
     /// Set when a flush retired the generation while some of its entries were running.
     pub retired: Cell<bool>,
 }
@@ -485,6 +490,8 @@ pub struct Trace {
     /// The tail exit of a trace without `LOOP` (its last snapshot: the trace's normal way
     /// out, never a side-trace start), set once after installation.
     pub tail: Cell<Option<u32>>,
+    /// The root a same-frame tail links to, set once after installation.
+    pub link_poll_target: Cell<Option<u32>>,
     /// Side traces installed in the tree of this root trace.
     pub sides: Cell<u32>,
     /// The stitch point a stitch-ended trace's tail leads to: the word after the call the
@@ -499,9 +506,8 @@ pub struct Trace {
     pub self_link: Cell<bool>,
     /// True when that link is to the trace's own start (up- or down-recursion).
     pub recursive: Cell<bool>,
-    /// The code of the tail snapshot's frame when it is not the trace's own (a return link
-    /// into another function's continuation, docs/contracts/jit.md §14.1); the target trace
-    /// roots it. Set once after installation.
+    /// The code of the caller's frame for a non-self return link (docs/contracts/jit.md
+    /// §14.1), rooted by the engine even if no trace starts there. Set once after installation.
     pub tail_code: Cell<Option<Gc<Code>>>,
     /// For each resume pc of the root frame, the recorded work (IR instructions) before the
     /// last exit that resumes there, and the work of the whole trace: what an exit at that pc
@@ -591,6 +597,7 @@ impl Trace {
             int_slots: core::cell::OnceCell::new(),
             slot: None,
             tail: Cell::new(None),
+            link_poll_target: Cell::new(None),
             sides: Cell::new(0),
             stitch: Cell::new(None),
             returns: Cell::new(false),

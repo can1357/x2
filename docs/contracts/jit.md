@@ -341,7 +341,7 @@ Design record: [ADR 0060](../adr/0060-jit-runtime-engine-anchors-exits.md).
 
 ### 10.1 The engine interface
 
-`vm` cannot depend on `jit`, so a thread owns its engine as a `Box<dyn JitEngine>` held as a
+`vm` cannot depend on `jit`, so an interpreter owns its engine as a `Box<dyn JitEngine>` held as a
 raw pointer (`VmThread::set_jit_engine`, `jit_engine_ptr`; freed and flushed in `Drop`).
 Methods take `&self` because an engine is re-entered: a trace can run Python (`CALLG`) that
 reaches another anchor or trip while the outer `enter` is on the native stack; engines keep
@@ -436,11 +436,12 @@ registers with a frame-pointer chain, reserves 2048 bytes of spill (256 slots, s
 the arm64 stubs), pins BASE (x19 / rbx) and TH (x20 / r12) and branches to the trace.
 `x2_jit_exit_handler` stores all registers into an `ExitState` (512 bytes, jit-ir.md §7.3)
 below the spill area, decodes `(trace_id, exit)` from the stub (§7.4), calls
-`exit::x2_jit_exit(th, &state, id, exit)`, then finds the entry frame by sp arithmetic
-(spill base + 2048: nested entries need no saved-sp stack) and returns the word from
+`exit::x2_jit_exit(th, &state, id, exit)`, and either resumes a poll at the guarded trace
+entry in the same native frame or finds the entry frame by sp arithmetic
+(spill base + 2048: nested entries need no saved-sp stack) and returns the exit word from
 `x2_jit_enter`.
 
-`x2_jit_exit` restores exit `k`'s `ExitSnapshot` (Guard, Raise) or nothing (Sync): each
+`x2_jit_exit` restores exit `k`'s `ExitSnapshot` (Guard, LinkPoll, Raise) or nothing (Sync): each
 `RestoreEntry` boxes the raw word of its register, spill slot or constant (`BoxType`: Value,
 Int `payload << 17`, Float with NaN canonicalisation, Bool, Ptr(kind)) into its slot relative
 to the loop BASE (the pinned BASE register at the exit); each inlined `FrameRecord`
@@ -554,8 +555,11 @@ now; a loop that runs past 4056 passes during an import is traced.
   engine starts a side recording there (`TraceStart::parent = ParentExit { trace, exit }`,
   slots handed over in memory). The recorder ends it at the first anchor it reaches (or back at
   its start) with a final snapshot there. When that anchor has a trace, the side trace links
-  to it (`Input::link`: the tail writes the snapshot back into the frame and jumps to the
-  trace's entry); otherwise its tail exit resumes the interpreter there (root traces still abort on inner loops, as in
+  to it (`Input::link`: the tail polls before writing the snapshot back into the frame and
+  jumping to the trace's entry). A root guard and a side trace can otherwise cycle without
+  reaching the root loop's poll. A pending poll restores the tail snapshot and services the
+  breaker at the link destination. Without a link the tail exit resumes the interpreter
+  there (root traces still abort on inner loops, as in
   LuaJIT: the inner loop's side trace runs the outer body). `install_side_trace` assembles it
   with `Input::parent` (the head stores the parent exit's values into the frame) and patches the
   parent's exit to jump into it (`asm::{x64,arm64}::patch_exit` through `McodeArea::patch`). A
@@ -785,6 +789,8 @@ now; a loop that runs past 4056 passes during an import is traced.
   entries boxed into their slots, raises the high-water mark, publishes `th.pc`/`th.base` and
   returns `EXIT_CONTINUE` from the `x2_jit_enter` frame. A slow exit with a zero counter is
   hot (side-trace start) and re-arms the counter (`u32::MAX` when nothing can grow there).
+  Both fast and slow exits use the caller's code for a cross-code return link's final
+  snapshot (§14.1); equal word offsets in different code do not make it a root-anchor exit.
 - Exit number `snapshots.len()` of every trace is its *step exit*: after a `CALLG` whose
   `x2_jit_step` left its driver, the trace leaves with the step's word in `x0`/`rax`, which
   `x2_jit_exit` returns unchanged (nothing restored, published or serviced). It counts as
@@ -807,8 +813,9 @@ now; a loop that runs past 4056 passes during an import is traced.
   sizes, which depend on the addresses constants load
   (`crates/cli/tests/jit_determinism.rs`). Nor does any decision read the collector's schedule.
   Trace code does not leave for the work a collection queues (`Thread::POLL_WEAKREF`:
-  weak-reference callbacks, finalizers, C-API releases): a loop's `POLL` and the fast exit
-  blocks load only the poll word's low byte (`Thread::TRACE_POLL_BITS`), and the work runs at
+  weak-reference callbacks, finalizers, C-API releases): loop and same-frame link `POLL`s
+  and the fast exit blocks load only the poll word's low byte (`Thread::TRACE_POLL_BITS`).
+  The work runs at
   the interpreter's next poll or at the next slow exit (`x2_jit_exit` services every pending
   bit). Leaving for it changed the path: the run re-entered the trace at its start, whose
   peeled first iteration has other exits, hot counters and side traces than the loop body it
@@ -821,20 +828,22 @@ now; a loop that runs past 4056 passes during an import is traced.
   code across that many collections without an interpreter poll or a slow exit is the case
   left where the schedule reaches decisions. An exit taken only because a trace poll bit is
   pending (a fast exit block diverted to the handler with its hot count not run down to zero,
-  or a root loop's `POLL` at its header) restores, services the poll and counts nowhere (no
-  exit count, hot exit, retirement or modelled slow exit). A fast exit
-  block never diverts for a write barrier a collection armed: it calls the `barrier` helper
-  itself (saving the call-clobbered registers its snapshot names) before writing. Neither do
+  a root loop's `POLL` at its header, or a linked tail's `LinkPoll` at the destination)
+  restores, services the poll and counts nowhere (no entry, exit count, hot exit, retirement
+  or modelled slow exit). A fast exit block never diverts for a write barrier a collection
+  armed: it calls the `barrier` helper itself (saving the call-clobbered registers its
+  snapshot names) before writing. Neither do
   the slow exits of the Python the poll runs there (finalizers, callbacks, signal handlers,
   other threads) count in the measured run around it (`Engine::service_poll`,
-  `serviced_exits`). After a `POLL`
-  exit the run goes on as the same run: no `decline_once`; a measured run's `enter` enters the
-  trace again itself, an unmeasured engine entry's next entry there is uncounted
-  (`Engine::poll_resume`), and a fast entry gets its slot count back before the interpreter
-  enters again through the slot. Finalizers, weak-reference callbacks, `gc.callbacks` and
-  signal handlers do not run from a poll while a recording is in progress (the recorder would
-  see their code): `VmThread::service_poll` holds them, like a forced GIL switch, until the
-  first poll after it (at most `MAX_DEFERRED_SWITCHES` polls). When a
+  `serviced_exits`). After a loop or link `POLL` the exit handler jumps to the original
+  destination's guarded entry in the same native frame: no interpreter anchor dispatch,
+  `decline_once`, fast-slot debit or new measured run. If servicing the poll raises, the
+  interpreter unwinds from the restored snapshot; if the source or destination is no longer
+  active or the frame no longer qualifies, it resumes there instead. Finalizers,
+  weak-reference callbacks, `gc.callbacks` and signal handlers do not run from a poll while a
+  recording is in progress (the recorder would see their code): `VmThread::service_poll`
+  holds them, like a forced GIL switch, until the first poll after it (at most
+  `MAX_DEFERRED_SWITCHES` polls). When a
   collection is requested depends on what was allocated before, which a code-cache hit for an
   imported module changes (fuzz finding `n-x2-w22-98557030092698`: on x2-w22 a run with
   `X2_CODE_CACHE=0`, or with one ballast allocation at the start, decided differently). The
@@ -875,12 +884,12 @@ now; a loop that runs past 4056 passes during an import is traced.
 
 ### 10.5.1 Several threads (docs/design/threads.md §7)
 
-One engine serves every thread, touched only under the GIL. Per thread: `decline_once`,
-`redirect`, `inhibited` and the thread's own activations (`mine` = `running - parked`), swapped
-at every hand-off (`JitEngine::switch_thread_words`). A recording never spans a hand-off: a
-forced switch waits for it, a release point aborts it (`abort_recording`). `running` counts the
-activations of every thread, parked ones included (a thread parked inside a trace's helper
-call returns into that trace's code); the trip rule and the nested-recording check use `mine`.
+One engine serves every thread, touched only under the GIL. Each thread's `JitLocal` owns
+its decline, redirect, inhibition and baseline execution words. The park/resume hooks account
+for activations by generation without exchanging those words. Recording never spans a
+handoff. Both tiers use TH for polling and recursion checks. Baseline hoists the shared
+interpreter pointer for singleton loads; runtime helpers resolve the given block's context.
+
 
 **Generations.** Machine code is counted per generation (the traces installed between two
 flushes, `trace::Generation`): every entry counts in its trace's generation (`EntrySlot`'s
@@ -925,7 +934,7 @@ instructions. Two phases:
   `frames`;
 - `untimed`, the entries left before the engine sees one again;
 - whether it is an entry anchor, and an `entries` count;
-- pointers to the engine's `running`, `decline_once` and `flush_pending` cells.
+- pointers to the generation’s `running` and `flush_pending` cells; the claim checks the actual thread’s decline state.
 
 The code object points at it. `Code::jit_slot(pc)` finds a function-entry slot in
 `Code::jit_entry`, and a loop slot in a per-code table (`Code::jit_loops`, one cell per
@@ -1425,9 +1434,10 @@ frame's plus the inline depth.
 | `CALL` of an exact function | B, the C values | identity guard; defaults as constants under `func.version`; `push_frame` |
 | `CALL_METHOD` with a receiver (`LOAD_METHOD_FUNC`/`_POLY`) | B, the receiver and the C values | as above |
 | `CALL_METHOD` with `NO_SELF` (`LOAD_METHOD_MODULE`, staticmethods) | B + 1, the C values | `NO_SELF` guard on R[B]; as above |
+| `CALL_METHOD` of a native with a trace body | receiver if present, then the C values | `TRACE_NATIVE` with the site's constant keyword names or `None` |
 | `CALL` of a `method` of an exact function (hoisted or fresh) | B (`CALL`) or B + 1 (`NO_SELF`); `__self__` first, the values shifted up one | `hdr.type == method`; `FLOAD method.func` == the function; `FLOAD method.self` bound first; `push_frame` |
 | `CALL` of a class on its Python-`__init__` plan | B + 2, the instance then the values | class identity, `type.version`, metatype; guarded `NEWOBJ`; `push_init_frame` |
-| a call of an exact function or a `method` of one whose signature needs the binder (`CALL`/`CALL_METHOD` with keyword-only parameters, `*args`, `**kwargs`; every `CALL_KW`) | B (B + 1 for `NO_SELF`), the binder's parameter slots (`__self__` first) | callee identity (a method: as above), `func.version`; positional defaults as constants, keyword-only defaults loaded from `__kwdefaults__` behind its keys version, `*args` a `NEWTUPLE`, `**kwargs` `new_dict` + `dict_set`; `push_frame` with every parameter slot |
+| a call of an exact function or a `method` of one whose signature needs the binder (`CALL`/`CALL_METHOD` with keyword-only parameters, `*args`, `**kwargs`; every keyword-bearing call) | B (B + 1 for `NO_SELF`), the binder's parameter slots (`__self__` first) | callee identity (a method: as above), `func.version`; positional defaults as constants, keyword-only defaults loaded from `__kwdefaults__` behind its keys version, `*args` a `NEWTUPLE`, `**kwargs` `new_dict` + `dict_set`; `push_frame` with every parameter slot |
 | `CALL_EX` (`f(*a, **k)`) of an exact function or a `method` of one, `*` pack an exact tuple or list, `**` pack `None` or an exact dict of str keys | B, as above | as above; a tuple the trace built passes its values, another list or tuple its length guarded and items loaded; the dict's size guarded and each recorded key looked up (`dict_lookup`, guarded present); more than one key collected into `**kwargs` from a `**` pack is refused (its order is not guarded) |
 | an instance whose type's `__call__` is an exact function | B: the instance then the values (shifted up one for `CALL`) | the instance's type version; `push_frame` |
 | `super().m(...)` (`LOAD_SUPER_METHOD`) | as `LOAD_METHOD_FUNC` | `super` and the class by identity, the instance's type version; (function, instance) |
@@ -1763,7 +1773,8 @@ exit grows a side trace for the other shape, as loop exits do.
 | `Trace(id)` (`LJ_TRLINK_ROOT`) | the recording reaches a loop header (depth 0) | the loop's trace exists: write back, jump to its entry (`Input::link`); else tail exit at the header (the loop gets its own root trace later) |
 | `UpRec` (`LJ_TRLINK_UPREC`) | a self-recursive call reaches the recorded function's entry at depth `UPREC_DEPTH` (3; LuaJIT's `recunroll` is 2) | write back the final snapshot *with its frames* (headers as `exit::restore` writes them), `th.depth += frames`, high-water, then `BASE := innermost frame's BASE`, `ENTER`'s work for that frame (stack check and recursion limit as guards on the final snapshot), jump to the trace's own entry |
 | `TailRec` (`LJ_TRLINK_TAILREC`) | a self tail call (frame replaced) | as `UpRec` without a new frame |
-| `DownRec` (`LJ_TRLINK_DOWNREC`) | a `RETURN` below the root frame into the same function's continuation | phase 2 (needs the caller frame's shape as a guard) |
+| `DownRec` (`LJ_TRLINK_DOWNREC`) | a root-frame `RETURN` into a traced continuation | pop the frame, write the caller's snapshot and jump to its trace (§14.1) |
+| `DownExit` | a root-frame `RETURN` into `YIELD`, `SEND` or `WIDE` | pop the frame and exit at the caller's instruction (§14.1) |
 
 The backend tails (`tail_link` for `Trace`, a new `tail_uprec(snapno, target)` for
 `UpRec`/`TailRec`) are VmCore's (core, arm64) and VmJit's (x64). Exits taken after an up-recursion
@@ -1840,22 +1851,29 @@ engine reads the returning frame's header at the exit and arms a stitch point (�
 caller's resume pc (`RET_SLOT`). This needs a `Py` frame kind, and the caller's function from
 `CALLER_BASE`/`FUNC_SLOT`. So the code after a call is traced like any continuation.
 
-**3. Return links** (`record::Link::DownRec(id)`, LuaJIT `LJ_TRLINK_DOWNREC` across traces).
-- **When.** The recording reaches `RETURN` at depth 0. The caller frame (read at record time)
-  must be a `Py` frame, at resume pc `R` of code `C`, with a live trace `id`
-  (`engine.trace_at(C, R)`).
+**3. Return links** (`record::Link::DownRec` and `DownExit`).
+- **When.** The recording reaches `RETURN` at depth 0. The caller (read at record time) must
+  run optimized Python code at resume pc `R` of code `C`. Cells in that caller already exist
+  and are neither rebuilt nor overwritten by the return. If there is a live trace at
+  `engine.trace_at(C, R)` (or the return links to the trace being recorded), use
+  `DownRec`. Otherwise use `DownExit` only at a canonical `YIELD`, `SEND` or `WIDE` word:
+  those words cannot carry an anchor.
 - **Guards** (recorder):
   - the returning frame's `RET_SLOT` word equals the recorded one (pc and kind);
   - (no guard on the caller's function: the return word's pc lies in its code, and a
     generator expression is a new closure at each evaluation);
-  - `CALLER_BASE == BASE - 8k`, where `k` is the call window.
-- **Snapshot.** The final snapshot's slots are relative to the caller's base, and include the
-  result in the caller's `ret_dst`.
-- **Mapping.** `compile.rs` sets `Input::downrec = DownRecLink { k, extent, target }`, with
-  the target's room as `extent`.
-- **Tail.** A room guard from the caller base (`BASE - 8k + 8*extent <= th.stack_end`; depth
-  shrinks, so no limit guard), then the values written relative to `BASE - 8k`,
-  `th.depth -= 1`, `BASE -= 8k`, and a jump to `target`.
+  - `CALLER_BASE == BASE - 8k`, where `k` is the call window;
+  - for a `Py` frame returning by `DownExit` or to a caller with cells, no frame object:
+    otherwise the interpreter performs the return and hands off the frame's locals.
+- **Snapshot.** The final snapshot's pc and slots are relative to the caller's code and
+  base, and include the result in `ret_dst`. The engine roots the caller's code even when
+  no trace starts there and while the returning trace is in a running retired generation.
+- **Tail.** Both forms first set `BASE -= 8k` and `th.depth -= 1`. A `DownRec` then checks
+  room for the target trace from the caller's base, writes the snapshot and jumps to the
+  target. A failed room check or wide-value store exits in the caller. A `DownExit` has no
+  target trace or additional room check: it jumps directly to the final snapshot's stub.
+  The exit writes back the result, raises the high-water mark, and resumes at the caller's
+  instruction without re-executing the return.
 - **Generator frames.** A `GEN` frame resumed by a Python `SEND` (info flags 0, not fed)
   returns into the `SEND`'s jump target (decoded from the X word before the return word's pc);
   the recorder also guards the info word and `gen.frame == None` and calls `gen_retire` before
@@ -1864,13 +1882,16 @@ caller's resume pc (`RET_SLOT`). This needs a `Py` frame kind, and the caller's 
   is on the value stack like any frame, its `FUNC_SLOT` holds the function, and its trace at the
   resume pc is entered as at its anchor (a fed trace guards its feed there).
 - **Waiting for the target.** A continuation (stitch) at a `RETURN`, or the caller-guard exit
-  of a side trace that is a bare return link, can only become a return link. While the
+  of a trace that is a bare return link, can only become a return link. While an anchorable
   caller's continuation has no trace, the engine arms it and the anchor waits disarmed (the
   callee's `Return` tail arms it again) or the exit waits `RETURN_REARM` more exits, instead of
-  recording an abort (`no return target yet`) that would blacklist it.
-- **Exclusions.** Frames with cells, a locals mapping, a generator frame resumed otherwise or a
-  `Cont` kind get no return link (the guard on the ret word excludes `Cont`; the recorder checks
-  the rest).
+  recording an abort (`no return target yet`) that would blacklist it. An anchorless resume
+  point does not wait. A hot caller-guard failure at the returning trace's own anchor can
+  record a side trace through the saved `RETURN` to specialize on a different caller.
+- **Exclusions.** Return links do not pop a native-resumed generator or a general `Cont`
+  frame. A class call's `CONT_INIT` can use `DownRec` into a traced continuation without
+  cells. Other class returns go through the interpreter, which consults the frame-object
+  registry for `Cont` frames.
 
 **Room.** A trace's entry check covers the value-stack room and frames of what it reaches
 without another check. Each trace has a *floor* (`Trace::floor`), what every way into it

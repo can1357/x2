@@ -57,12 +57,14 @@ pub(super) const TH_POLL: i64 = offset_of!(Thread, poll) as i64;
 pub(super) const TH_DEPTH: i64 = offset_of!(Thread, depth) as i64;
 pub(super) const TH_STACK_END: i64 = offset_of!(Thread, stack_end) as i64;
 pub(super) const TH_HIGH_WATER: i64 = offset_of!(Thread, high_water) as i64;
-pub(super) const ALLOWED: i64 = offset_of!(VmThread, baseline_allowed) as i64;
+pub(super) const ALLOWED: i64 = VmThread::BASELINE_ALLOWED_OFFSET as i64;
+pub(super) const TH_INTERP: i64 = Thread::INTERP_OFFSET as i64;
 pub(super) const SLOT_PC: i64 = offset_of!(EntrySlot, pc) as i64;
 pub(super) const SLOT_MCODE: i64 = offset_of!(EntrySlot, mcode) as i64;
 pub(super) const SLOT_RUNNING: i64 = offset_of!(EntrySlot, running) as i64;
 pub(super) const SHARED_RUNNING: i64 = offset_of!(Shared, running) as i64;
-pub(super) const SHARED_WORD: i64 = offset_of!(Shared, word) as i64;
+pub(super) const TH_WORD: i64 =
+    (VmThread::JIT_LOCAL_OFFSET + vm::jit_api::JitLocal::BASELINE_WORD_OFFSET) as i64;
 pub(super) const SITE_CACHED: i64 = offset_of!(CallCache, cached) as i64;
 pub(super) const SITE_VERSION: i64 = offset_of!(CallCache, version) as i64;
 pub(super) const SITE_AUX: i64 = offset_of!(CallCache, aux) as i64;
@@ -84,11 +86,8 @@ pub(super) const STR_HASH: i64 = Str::HASH_OFFSET as i64;
 pub(super) const STR_LENGTH: i64 = Str::LENGTH_OFFSET as i64;
 pub(super) const STR_STATE: i64 = Str::STATE_OFFSET as i64;
 pub(super) const STR_DATA: i64 = Str::DATA_OFFSET as i64;
-/// The runtime's shared one-character strings (`Singletons::latin1_chars`), relative to TH
-/// (the runtime's first field is its thread).
-pub(super) const TH_LATIN1: i64 = (offset_of!(objects::Rt, consts)
-    + offset_of!(objects::runtime::Singletons, latin1_chars))
-    as i64;
+/// The runtime's shared one-character strings, relative to the interpreter.
+pub(super) const INTERP_LATIN1: i64 = objects::runtime::RtShared::LATIN1_OFFSET as i64;
 pub(super) const TH_LIMIT: i64 = offset_of!(Thread, recursion_limit) as i64;
 pub(super) const HDR_TY: i64 = GcHeader::TY_OFFSET as i64;
 pub(super) const HDR_GC: i64 = GcHeader::GC_OFFSET as i64;
@@ -146,7 +145,7 @@ pub(super) const EXC_PREVIOUS: i64 = vm::state::ExcEntry::PREVIOUS_OFFSET as i64
 pub(super) const EXC_VALUE: i64 = vm::state::ExcEntry::VALUE_OFFSET as i64;
 /// `ExcEntry::owner`.
 pub(super) const EXC_OWNER: i64 = vm::state::ExcEntry::OWNER_OFFSET as i64;
-/// The handled-exception stack's top, relative to TH (the thread is the `VmThread`'s start).
+/// The handled-exception stack's top, relative to TH.
 pub(super) const TH_EXC_TOP: i64 = VmThread::EXC_TOP_OFFSET as i64;
 /// `GenState` bytes.
 pub(super) const GEN_SUSPENDED: u8 = GenState::Suspended as u8;
@@ -459,4 +458,52 @@ pub(super) fn quickened_family(canonical: Op) -> bool {
     Op::ALL
         .iter()
         .any(|&op| op != canonical && op.canonical() == canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_offsets_address_the_placed_thread() {
+        let mut interpreter = vm::Interpreter::new(vm::VmConfig::default()).expect("interpreter");
+        let vm = interpreter.main_context_mut();
+        let th = vm.thread_ptr();
+        let at = |offset: i64| th.cast::<u8>().wrapping_add(offset as usize).addr();
+        assert_eq!(at(TH_PC), (&raw const vm.rt.th.pc).addr());
+        assert_eq!(at(TH_BASE), (&raw const vm.rt.th.base).addr());
+        assert_eq!(at(TH_POLL), (&raw const vm.rt.th.poll).addr());
+        assert_eq!(at(TH_DEPTH), (&raw const vm.rt.th.depth).addr());
+        assert_eq!(at(TH_STACK_END), (&raw const vm.rt.th.stack_end).addr());
+        assert_eq!(at(TH_HIGH_WATER), (&raw const vm.rt.th.high_water).addr());
+        assert_eq!(at(TH_LIMIT), (&raw const vm.rt.th.recursion_limit).addr());
+        assert_eq!(at(ALLOWED), (&raw const vm.baseline_allowed).addr());
+        assert_eq!(at(TH_WORD), vm.jit_local.baseline_word.as_ptr().addr());
+
+        let entry = vm::ExcEntry::unlinked();
+        // SAFETY: the placed block is live and the entry stays at this address until popped.
+        unsafe { vm.push_handled(&entry) };
+        // SAFETY: these offsets are backed by the block layouts checked above.
+        let top = unsafe {
+            th.cast::<u8>()
+                .add(TH_EXC_TOP as usize)
+                .cast::<*const vm::ExcEntry>()
+                .read()
+        };
+        vm.pop_handled(&entry);
+        assert_eq!(top, &raw const entry);
+        // SAFETY: the interpreter link is initialized when the block is placed.
+        let shared = unsafe {
+            th.cast::<u8>()
+                .add(TH_INTERP as usize)
+                .cast::<*mut ()>()
+                .read()
+        };
+        assert_eq!(shared, vm.interpreter_ptr().cast());
+        let latin1 = shared.cast::<u8>().wrapping_add(INTERP_LATIN1 as usize);
+        assert_eq!(
+            latin1.addr(),
+            vm.rt.shared().consts.latin1_chars.as_ptr().addr()
+        );
+    }
 }

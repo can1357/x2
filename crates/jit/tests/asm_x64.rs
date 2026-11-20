@@ -26,7 +26,7 @@ use objects::{Gc, Name, intern};
 use vm::code::Code;
 use vm::function::Function;
 use vm::jit_api::{AnchorKind, EXIT_CONTINUE, JitEngine};
-use vm::{VmConfig, VmThread, call, coro, function};
+use vm::{Interpreter, VmConfig, VmThread, call, coro, function};
 
 /// A function with one loop (header at word 4); its code object anchors every test trace.
 const SOURCE: &str = "\
@@ -133,7 +133,7 @@ impl Env for Memory {
 
 /// An interpreter thread with a JIT engine and the code object of `f`.
 struct Machine {
-    vm: Box<VmThread>,
+    interpreter: Box<Interpreter>,
     code: Gc<Code>,
 }
 
@@ -148,26 +148,27 @@ impl Machine {
             stack_bytes: 1 << 20,
             ..VmConfig::default()
         };
-        let mut vm = start(config);
-        assert!(jit::install(&mut vm));
-        let globals = run_module(&mut vm);
-        let f = lookup(&mut vm, globals, "f");
+        let mut interpreter = start(config);
+        let vm = interpreter.main_context_mut();
+        assert!(jit::install(vm));
+        let globals = run_module(vm);
+        let f = lookup(vm, globals, "f");
         let argument = Value::int(3).expect("int");
-        call::call_python(&mut vm, f, &[argument], Value::NONE).expect("f(3)");
+        call::call_python(vm, f, &[argument], Value::NONE).expect("f(3)");
         let code = Gc::<Function>::exact(f).expect("a function").code();
-        Self { vm, code }
+        Self { interpreter, code }
     }
 
     /// The thread's engine.
-    fn engine(&self) -> &'static Engine {
+    fn engine(&mut self) -> &'static Engine {
         // SAFETY: the machine keeps its interpreter (and engine) for the whole test.
-        unsafe { Engine::of(&self.vm) }.expect("an engine")
+        unsafe { Engine::of(self.interpreter.main_context_mut()) }.expect("an engine")
     }
 
     /// Assembles `ir` and installs it at `f`'s loop header (after flushing the last one).
     fn install(&mut self, ir: &IrBuf) -> Result<u32, Abort> {
         let engine = self.engine();
-        engine.flush(&mut self.vm);
+        engine.flush(self.interpreter.main_context_mut());
         let spec = TraceSpec {
             code: self.code,
             anchor: HEADER,
@@ -209,7 +210,7 @@ impl Machine {
             .install(ir)
             .unwrap_or_else(|abort| panic!("assembly failed: {}", abort.0));
         let trace = self.engine().trace(id).expect("installed");
-        let th = &raw mut self.vm.rt.th;
+        let th = self.interpreter.main_context_mut().thread_ptr();
         // SAFETY: the value stack is unused while no Python runs; the frame lies inside it,
         // the trace reads and writes only its slots, and holds only immediates.
         let words = unsafe {
@@ -233,13 +234,15 @@ impl Machine {
 }
 
 /// A started thread with the protocols source programs use.
-fn start(config: VmConfig) -> Box<VmThread> {
-    let mut vm = VmThread::new(config).unwrap_or_else(|error| panic!("start-up: {error}"));
-    vm::callables::install(&mut vm).expect("callable attributes");
-    coro::install(&mut vm).expect("resumable protocols");
-    vm::modules::install(&mut vm).expect("module attributes");
-    vm::class::install(&mut vm).expect("class protocols");
-    vm
+fn start(config: VmConfig) -> Box<Interpreter> {
+    let mut interpreter =
+        Interpreter::new(config).unwrap_or_else(|error| panic!("start-up: {error}"));
+    let vm = interpreter.main_context_mut();
+    vm::callables::install(vm).expect("callable attributes");
+    coro::install(vm).expect("resumable protocols");
+    vm::modules::install(vm).expect("module attributes");
+    vm::class::install(vm).expect("class protocols");
+    interpreter
 }
 
 /// Runs [`SOURCE`] as a module; its globals.
@@ -1208,10 +1211,11 @@ fn real_loop_end_to_end() {
         stack_bytes: 1 << 20,
         ..VmConfig::default()
     };
-    let mut vm = start(config);
-    assert!(jit::install(&mut vm));
+    let mut interpreter = start(config);
+    let vm = interpreter.main_context_mut();
+    assert!(jit::install(vm));
     let globals = run_source(
-        &mut vm,
+        vm,
         "\
 def total(n):
     s = 0
@@ -1222,15 +1226,15 @@ def total(n):
     return s
 ",
     );
-    let total = lookup(&mut vm, globals, "total");
+    let total = lookup(vm, globals, "total");
     for n in [10, 100, 10_000, 0, 5] {
         let argument = Value::int(n).expect("int");
-        let result = call::call_python(&mut vm, total, &[argument], Value::NONE)
+        let result = call::call_python(vm, total, &[argument], Value::NONE)
             .unwrap_or_else(|_| panic!("total({n}): {:?}", vm.rt.take_exception()));
         assert_eq!(result.as_int(), 3 * n * (n - 1) / 2, "total({n})");
     }
     // SAFETY: the interpreter outlives this use.
-    let stats = unsafe { Engine::of(&vm) }.expect("an engine").stats();
+    let stats = unsafe { Engine::of(vm) }.expect("an engine").stats();
     assert!(stats.installed >= 1, "{stats:?}");
     assert!(stats.entries >= 1, "{stats:?}");
 }
@@ -1259,10 +1263,11 @@ fn wide_side_traces() {
         stack_bytes: 1 << 20,
         ..VmConfig::default()
     };
-    let mut vm = start(config);
-    assert!(jit::install(&mut vm));
+    let mut interpreter = start(config);
+    let vm = interpreter.main_context_mut();
+    assert!(jit::install(vm));
     let globals = run_source(
-        &mut vm,
+        vm,
         "\
 def wsum(n, big):
     start = 2**50 if big else 2**46 - 10**6
@@ -1277,7 +1282,7 @@ def wsum(n, big):
     return s - start
 ",
     );
-    let wsum = lookup(&mut vm, globals, "wsum");
+    let wsum = lookup(vm, globals, "wsum");
     for (n, big) in [
         (10, true),
         (3000, true),
@@ -1286,13 +1291,13 @@ def wsum(n, big):
         (200_000, false),
     ] {
         let arguments = [Value::int(n).expect("int"), Value::from_bool(big)];
-        let result = call::call_python(&mut vm, wsum, &arguments, Value::NONE)
+        let result = call::call_python(vm, wsum, &arguments, Value::NONE)
             .unwrap_or_else(|_| panic!("wsum({n}): {:?}", vm.rt.take_exception()));
         let expected: i64 = (0..n).map(|i| if i % 3 == 0 { i * 5 } else { 1 }).sum();
         assert_eq!(result.as_int(), expected, "wsum({n}, {big})");
     }
     // SAFETY: the interpreter outlives this use.
-    let stats = unsafe { Engine::of(&vm) }.expect("an engine").stats();
+    let stats = unsafe { Engine::of(vm) }.expect("an engine").stats();
     assert!(
         stats.installed >= 2,
         "a side trace of a wide exit: {stats:?}"

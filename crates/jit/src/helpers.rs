@@ -391,12 +391,15 @@ pub const DICT_BARRIER: CallId = CallId(85);
 /// One step of a builtin dict iterator (its exact type guarded) whose entry the trace loads.
 ///
 /// Returns the address of the entry's key word, its value word next ([`dict::next_entry_slot`]); 0
-/// once exhausted, [`DICT_ITER_RAISES`] when the step raises (nothing moved). With `end_only`
-/// (an `I64`) nonzero the step is taken only when it finds the iterator exhausted (0), else
-/// nothing moves ([`DICT_ITER_RAISES`]): every outcome the trace's guard rejects leaves the
-/// iterator as it was. Never allocates or raises; the address is read before anything can
-/// allocate.
+/// once exhausted, [`DICT_ITER_RAISES`] when the step raises (nothing moved). The `I64` mode
+/// can guard exhaustion or the owner of a fused items row. Every outcome the trace's guard
+/// rejects leaves the iterator as it was, except for sticky exhaustion. Never allocates or
+/// raises; the address is read before anything can allocate.
 pub const DICT_ITER_NEXT: CallId = CallId(86);
+/// [`DICT_ITER_NEXT`] mode: only take the step if the iterator is exhausted.
+pub const DICT_ITER_END_ONLY: i64 = 1;
+/// [`DICT_ITER_NEXT`] mode: only take the step if the iterator owns an exact dict.
+pub const DICT_ITER_EXACT_SOURCE: i64 = 2;
 /// [`DICT_ITER_NEXT`]'s result when the interpreter's step raises, or when it was not taken.
 pub const DICT_ITER_RAISES: usize = 1;
 /// `await x`'s iterator for an exact native awaitable (`vm::coro::is_native_awaitable`: its
@@ -695,7 +698,7 @@ static TABLE: LazyLock<[CallInfo; 117]> = LazyLock::new(|| {
             list_append as *const () as usize,
             &[TH, VL, VL],
             IrType::VAL,
-            ALLOC_RAISE_STORE,
+            ALLOC_RAISE_STORE.with(Effects::STORE_LIST),
         ),
         entry(
             "getattr",
@@ -1605,7 +1608,9 @@ extern "C" fn feed_int_sum(g: Value) -> usize {
 unsafe extern "C" fn gen_new(th: *mut Thread, func: Value, nargs: i64) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    let Some(function) = Gc::<vm::function::Function>::exact(func) else {
+    let Some(function) =
+        Gc::<vm::function::Function>::exact(func).filter(|function| !function.entry().is_null())
+    else {
         return Value::MISSING.to_bits();
     };
     let code = function.code();
@@ -2360,7 +2365,7 @@ unsafe extern "C" fn str_build(
         .iter()
         .filter(|&&part| Gc::<Str>::exact(part).is_some_and(|text| string::len(text) != 0));
     match (filled.next(), filled.next()) {
-        (None, _) => rt.consts.empty_str.to_bits(),
+        (None, _) => rt.shared().consts.empty_str.to_bits(),
         (Some(&only), None) => only.to_bits(),
         _ => to_abi(format::build_str(rt, parts)),
     }
@@ -2780,13 +2785,14 @@ unsafe extern "C" fn set_remove(
 }
 
 /// [`DICT_ITER_NEXT`].
-extern "C" fn dict_iter_next(iterator: Value, end_only: i64) -> usize {
+extern "C" fn dict_iter_next(iterator: Value, mode: i64) -> usize {
     let Some(it) = Gc::<dict::DictIter>::downcast(iterator) else {
         return DICT_ITER_RAISES;
     };
-    if end_only != 0 && dict::entry_ahead(it) != Some(true) {
-        // An entry (or a raise) ahead: nothing moved, the guard on 0 exits.
-        return DICT_ITER_RAISES;
+    match mode {
+        DICT_ITER_END_ONLY if dict::entry_ahead(it) != Some(true) => return DICT_ITER_RAISES,
+        DICT_ITER_EXACT_SOURCE if !it.has_exact_source() => return DICT_ITER_RAISES,
+        _ => {}
     }
     dict::next_entry_slot(it).map_or(DICT_ITER_RAISES, <*const Value>::addr)
 }
@@ -3764,7 +3770,7 @@ unsafe extern "C" fn str_join(th: *mut Thread, separator: Value, items: Value) -
         return missing;
     }
     if count == 0 {
-        return rt.consts.empty_str.to_bits();
+        return rt.shared().consts.empty_str.to_bits();
     }
     // `build_str` of one part copies it to an exact str: the same as `join` of one item.
     to_abi(format::build_str(rt, &parts[..count]))

@@ -143,7 +143,7 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     if Gc::<Function>::exact(callee).is_some() {
         if insn.op == Op::CALL_KW {
-            return inline_keywords(rec, insn, callee_slot, callee);
+            return inline_keywords(rec, insn, callee_slot, callee, insn.b..insn.b + insn.c);
         }
         if insn.op != Op::CALL {
             return refused("call into Python: call form");
@@ -154,7 +154,7 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         && Gc::<Function>::exact(method.function()).is_some()
     {
         if insn.op == Op::CALL_KW {
-            return inline_keywords(rec, insn, callee_slot, callee);
+            return inline_keywords(rec, insn, callee_slot, callee, insn.b..insn.b + insn.c);
         }
         if insn.op != Op::CALL {
             return refused("call into Python: call form");
@@ -202,6 +202,19 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     };
     let callee = slot_value(rec, callee_slot)?;
     let receiver = slot_value(rec, insn.b)?;
+    let names = rec.code().call_kwnames(insn.x as usize);
+    if !names.is_none() {
+        rec.materialize_deferred()?;
+        rec.get(insn.b)?;
+        let args = insn.b + usize::from(receiver.is_no_self())..insn.b + 1 + insn.c;
+        if python_target(callee).is_some() {
+            return inline_keywords(rec, insn, callee_slot, callee, args);
+        }
+        if trace_call(rec, insn, callee_slot, callee, args, names)? {
+            return Ok(());
+        }
+        return other_call(rec, insn, callee);
+    }
     // Keep the replayable, object-free lowering for simple generator expressions. A
     // non-virtual join feeds an actual generator frame, whose own traces collect its parts.
     let consumer = ConsumerKind::of(runtime(rec), insn, callee, receiver);
@@ -872,7 +885,8 @@ fn new_generator(
         return generic::callg(rec, insn);
     };
     let code = function.code();
-    let plain = code.argcount() == given
+    let plain = !function.entry().is_null()
+        && code.argcount() == given
         && code.kwonly() == 0
         && !code.has_flags(CodeFlags::VARARGS)
         && !code.has_flags(CodeFlags::VARKEYWORDS);
@@ -960,7 +974,8 @@ fn bind_plan(
     ordered: bool,
 ) -> Option<BindPlan> {
     let code = function.code();
-    if code.is_resumable()
+    if function.entry().is_null()
+        || code.is_resumable()
         || code.param_base() != 0
         || function.version() == 0
         || names.len() > MAX_KEYWORDS
@@ -1205,16 +1220,15 @@ fn target_inputs(
     Ok(inputs)
 }
 
-/// `CALL_KW A, B, C` of an exact Python function or a bound method of one, the keyword
-/// names a constant tuple of the call site: the C values at B bound by name at recording
-/// ([`inline_bound`]: positional and keyword-only defaults, `*args`, `**kwargs`) in the
-/// interpreter's layout (a method's `__self__` first, at B). A generator function's call
-/// (which only creates the generator) runs through `CALLG`.
+/// Binds the trailing keyword values of a Python call from the call site's constant names.
+/// `args` starts at the interpreter's frame base and includes a staged receiver, if any.
+/// A generator function's call (which only creates the generator) runs through `CALLG`.
 fn inline_keywords(
     rec: &mut Recorder,
     insn: &Insn,
     callee_slot: usize,
     callee: Value,
+    args: Range<usize>,
 ) -> RecResult<()> {
     let Some((function, method)) = python_target(callee) else {
         return refused("call into Python: not a function");
@@ -1231,13 +1245,14 @@ fn inline_keywords(
         return refused("call into Python: keyword names");
     };
     let names = tuple::as_slice(&kwnames).to_vec();
-    let Some(given) = insn.c.checked_sub(names.len()) else {
+    let Some(given) = args.len().checked_sub(names.len()) else {
         return refused("call into Python: keyword count");
     };
     let mut inputs = target_inputs(rec, callee_slot, callee, method)?;
     let npos = inputs.len() + given;
-    inputs.extend(window_refs(rec, insn.b..insn.b + insn.c)?);
-    inline_bound(rec, function, insn.b, &inputs, npos, &names, true)
+    let window = args.start;
+    inputs.extend(window_refs(rec, args)?);
+    inline_bound(rec, function, window, &inputs, npos, &names, true)
 }
 
 /// `CALL_EX A, B, C` (`f(*args, **kwargs)`) of an exact Python function or a bound method of
@@ -1682,7 +1697,12 @@ fn container_constructor(rec: &Recorder, insn: &Insn, callee: Value) -> Option<R
     }
     let first = match insn.op {
         Op::CALL => insn.b,
-        Op::CALL_METHOD if rec.value(insn.b).is_no_self() => insn.b + 1,
+        Op::CALL_METHOD
+            if rec.value(insn.b).is_no_self()
+                && rec.code().call_kwnames(insn.x as usize).is_none() =>
+        {
+            insn.b + 1
+        }
         _ => return None,
     };
     let args = first..first + insn.c;

@@ -17,7 +17,7 @@ use jit::record::{Finished, Link, TraceRecorder};
 use objects::dict::{self, Dict};
 use objects::{Gc, Name, intern};
 use vm::jit_api::AnchorKind;
-use vm::{Driver, VmConfig, VmThread, call, function};
+use vm::{Driver, Interpreter, VmConfig, VmThread, call, function};
 
 const SOURCE: &str = "\
 def count(n):
@@ -72,6 +72,10 @@ def flip(n):
 
 def helper(x):
     return x + 1
+
+def returns_to_cell(n):
+    gen = (helper(i + n) for i in range(6))
+    return next(gen) + next(gen) + next(gen) + next(gen) + next(gen) + next(gen)
 
 def inner(k):
     t = 0
@@ -497,7 +501,7 @@ fn config(driver: Driver) -> VmConfig {
 /// An interpreter with an engine, after running [`SOURCE`] as a module.
 struct Fixture {
     /// The interpreter.
-    vm: Box<VmThread>,
+    interpreter: Box<Interpreter>,
     /// The module's globals.
     globals: Value,
 }
@@ -527,25 +531,27 @@ impl Fixture {
 
     /// Starts an interpreter with `config` and an engine, compiling traces when `compiled`.
     fn start(config: VmConfig, compiled: bool) -> Self {
-        let mut vm = VmThread::new(config).unwrap_or_else(|error| panic!("start-up: {error}"));
+        let mut interpreter =
+            Interpreter::new(config).unwrap_or_else(|error| panic!("start-up: {error}"));
+        let vm = interpreter.main_context_mut();
         // The tests' functions call builtins (`range`, `enumerate`, `KeyError`, ...).
-        builtins::install(&mut vm).unwrap_or_else(|_| panic!("builtins: {}", pending(&mut vm)));
+        builtins::install(vm).unwrap_or_else(|_| panic!("builtins: {}", pending(vm)));
         // Without a backend finished traces are kept for the tests, never run.
         assert!(
             if compiled {
-                jit::install(&mut vm)
+                jit::install(vm)
             } else {
-                jit::engine::install_without_backend(&mut vm)
+                jit::engine::install_without_backend(vm)
             },
             "the configuration asks for an engine"
         );
         let unit = vm::source::compile(
-            &mut vm,
+            vm,
             SOURCE.as_bytes(),
             "<record>",
             &compiler::Options::default(),
         )
-        .unwrap_or_else(|_| panic!("compile: {}", pending(&mut vm)));
+        .unwrap_or_else(|_| panic!("compile: {}", pending(vm)));
         let code = vm.load_code(&unit).expect("load");
         let globals = dict::new(&mut vm.rt).expect("globals");
         let namespace = Gc::<Dict>::downcast(globals).expect("dict");
@@ -553,11 +559,14 @@ impl Fixture {
         let name = intern::intern_static(&mut vm.rt, "__record_test__").expect("name");
         dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
         let builtins = vm.builtins();
-        let module = function::new(&mut vm, code, globals, builtins).expect("module function");
-        call::run_with_locals(&mut vm, module, globals)
-            .unwrap_or_else(|_| panic!("run: {}", pending(&mut vm)));
+        let module = function::new(vm, code, globals, builtins).expect("module function");
+        call::run_with_locals(vm, module, globals)
+            .unwrap_or_else(|_| panic!("run: {}", pending(vm)));
         // Start-up code recorded meanwhile is not the tests'.
-        let fixture = Self { vm, globals };
+        let mut fixture = Self {
+            interpreter,
+            globals,
+        };
         if !compiled {
             fixture.recorder().take_finished();
         }
@@ -567,18 +576,25 @@ impl Fixture {
     /// Calls the module function `name` with `args`.
     fn call(&mut self, name: &'static str, args: &[Value]) -> Value {
         let namespace = Gc::<Dict>::downcast(self.globals).expect("dict");
-        let key = intern::intern_static(&mut self.vm.rt, name).expect("key");
-        let function = dict::lookup(&mut self.vm.rt, namespace, key)
+        let key =
+            intern::intern_static(&mut self.interpreter.main_context_mut().rt, name).expect("key");
+        let function = dict::lookup(&mut self.interpreter.main_context_mut().rt, namespace, key)
             .expect("lookup")
             .expect("defined");
-        call::call_python(&mut self.vm, function, args, Value::NONE)
-            .unwrap_or_else(|_| panic!("{name}: {}", pending(&mut self.vm)))
+        call::call_python(
+            self.interpreter.main_context_mut(),
+            function,
+            args,
+            Value::NONE,
+        )
+        .unwrap_or_else(|_| panic!("{name}: {}", pending(self.interpreter.main_context_mut())))
     }
 
     /// The engine's recorder.
-    fn recorder(&self) -> &TraceRecorder {
+    fn recorder(&mut self) -> &TraceRecorder {
         // SAFETY: the interpreter, and so its engine, lives as long as the fixture.
-        let engine = unsafe { Engine::of(&self.vm) }.expect("an engine is registered");
+        let engine = unsafe { Engine::of(self.interpreter.main_context_mut()) }
+            .expect("an engine is registered");
         engine
             .compiler()
             .expect("the recorder is registered")
@@ -1029,6 +1045,37 @@ fn a_recursive_function_records_an_up_recursion_link() {
     assert_eq!(fixture.call("fib", &[int(10)]), int(55));
 }
 
+#[test]
+fn return_link_keeps_a_callers_closure_cells() {
+    let mut fixture = Fixture::with(entry_config());
+    for n in [5, 10, 50] {
+        assert_eq!(fixture.call("returns_to_cell", &[int(n)]), int(6 * n + 21));
+    }
+    let traces = fixture.recorder().take_finished();
+    let (trace, caller) = traces
+        .iter()
+        .find_map(|trace| match trace.link {
+            Link::DownExit { code, .. } if !code.cells().is_empty() => Some((trace, code)),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "no linked return to a caller with cells: {:?}",
+                fixture.recorder().aborts()
+            )
+        });
+    let resume = trace.ir.snaps().last().expect("return snapshot").pc;
+    assert_eq!(caller.canon()[resume as usize].op(), Some(abi::Op::YIELD));
+}
+
+#[test]
+fn compiled_return_preserves_closure_cells_for_each_activation() {
+    let mut compiled = Fixture::start(entry_config(), true);
+    for n in 0..32 {
+        assert_eq!(compiled.call("returns_to_cell", &[int(n)]), int(6 * n + 21));
+    }
+}
+
 /// An entry trace stops at the first loop header of its frame (`Link::Stop`), and none of its
 /// snapshots is at word 0.
 #[test]
@@ -1300,7 +1347,8 @@ fn a_stitched_call_gets_a_continuation_trace() {
         assert_eq!(fixture.call("stitched", &[int(1000)]), int(1_518_500));
     }
     // SAFETY: the interpreter, and so its engine, lives as long as the fixture.
-    let engine = unsafe { Engine::of(&fixture.vm) }.expect("an engine is registered");
+    let engine = unsafe { Engine::of(fixture.interpreter.main_context_mut()) }
+        .expect("an engine is registered");
     let installed = u32::try_from(engine.stats().installed).expect("trace count");
     // Trace ids count installs from 1 (aborted installs may skip a few).
     let stitch = (1..=installed + 64)
@@ -1335,7 +1383,8 @@ fn a_polymorphic_call_links_to_each_callee_entry_trace() {
         .code();
     let methods = [fixture.call("ping_run", &[]), fixture.call("pong_run", &[])];
     // SAFETY: the interpreter, and so its engine, lives as long as the fixture.
-    let engine = unsafe { Engine::of(&fixture.vm) }.expect("an engine is registered");
+    let engine = unsafe { Engine::of(fixture.interpreter.main_context_mut()) }
+        .expect("an engine is registered");
     let installed = u32::try_from(engine.stats().installed).expect("trace count");
     // Trace ids count installs from 1 (aborted installs may skip a few).
     let linked: Vec<Value> = (1..=installed + 64)

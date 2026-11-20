@@ -6,8 +6,8 @@
 //! callee-saved in System V, so they survive the C helpers). The threaded handlers'
 //! `rust-preserve-none` registers are `pc` r12, BASE r13, KBASE r14, the dispatch table r15,
 //! `th` rdi and `ins` rsi: a generic step and an exit move TH and the table into place. The
-//! dispatch table (0 inside the trampoline) and the quick-step table live in the activation's
-//! native frame at `[rsp]`, which every template addresses (templates never move `rsp`;
+//! dispatch table (0 inside the trampoline), quick-step table and shared interpreter pointer
+//! live in the activation frame at `[rsp]`, which every template addresses (templates never move `rsp`;
 //! `call`s keep it 16-byte aligned). Every other register (`rax`, `rcx`, `rdx`, `rsi`, `rdi`,
 //! `r8`–`r12`) is a scratch register of one template; `r11` loads immediates.
 //!
@@ -100,8 +100,8 @@ const F_TABLE: i64 = 8;
 const F_TH: i64 = 16;
 /// Activation-frame slot of the quick-step table.
 const F_QUICK: i64 = 24;
-/// Activation-frame slot of the address of `VmThread::baseline_allowed`.
-const F_ALLOWED: i64 = 32;
+/// Activation-frame slot of the interpreter link.
+const F_INTERP: i64 = 32;
 /// Activation-frame slot where a generic step keeps BASE.
 const F_BASE: i64 = 40;
 /// Activation-frame slot where a generic step keeps KBASE.
@@ -517,7 +517,7 @@ type HelperFn =
 
 /// Opens an activation's frame below the entry's return address (or the trampoline's saved
 /// registers) with the shared block, the dispatch table (`r12`), TH, the quick-step table
-/// and the `baseline_allowed` address in their slots (clobbers `r10`).
+/// and the interpreter link in their slots (clobbers `r10`).
 fn activation_frame(asm: &mut Asm) {
     asm.e(|e| e.alu_ri(Alu::Sub, X, RSP, ACTIVATION));
     asm.st(SHARED, RSP, F_SHARED);
@@ -525,8 +525,10 @@ fn activation_frame(asm: &mut Asm) {
     asm.st(TH, RSP, F_TH);
     asm.ld(R10, SHARED, SHARED_QUICK);
     asm.st(R10, RSP, F_QUICK);
-    asm.lea(R10, TH, ALLOWED);
-    asm.st(R10, RSP, F_ALLOWED);
+    // The direct tail entry does not have the C trampoline's saved rbp. Keep the
+    // hoisted pointer in the activation instead of borrowing the caller's frame pointer.
+    asm.ld(R10, TH, TH_INTERP);
+    asm.st(R10, RSP, F_INTERP);
 }
 
 /// The runtime stubs of an area (design §4.2, §4.3, §8.3), for the tier whose shared block is
@@ -779,7 +781,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.ld(BASE, TH, TH_BASE);
     asm.jmp(exit_continue);
     asm.bind(leave_word);
-    asm.ld(RAX, SHARED, SHARED_WORD);
+    asm.ld(RAX, TH, TH_WORD);
     asm.jmp(exit_word);
 
     // The Rust halves, `call`ed from the functions (their `ret` returns into them).
@@ -2493,8 +2495,8 @@ impl Compiler<'_, '_> {
     /// `rd` = the runtime's shared one-character string of the byte in `byte`
     /// (`string::char_at`); a character without one takes `slow`.
     fn latin1(&mut self, byte: Gpr, rd: Gpr, slow: Label) {
-        self.asm.lea(R11, TH, TH_LATIN1);
-        let at = self.asm.mi(R11, byte, Scale::S8, 0);
+        self.asm.ld(R11, RSP, F_INTERP);
+        let at = self.asm.mi(R11, byte, Scale::S8, INTERP_LATIN1);
         self.asm.e(|e| e.mov_rm(X, rd, at));
         self.asm.cmpi(rd, UNBOUND);
         self.asm.jcc(Cond::E, slow);
@@ -3715,6 +3717,10 @@ impl Compiler<'_, '_> {
         let (window, count) = (ins.b(), ins.c());
         let fits = (window + count + 2) * 8 <= MAX_SLOT_BYTES && count + 2 <= 4095;
         if window < 2 || !fits || len != 2 {
+            return false;
+        }
+        let site = self.input.canon[pc + 1].bits() as usize;
+        if method && !self.input.code.call_kwnames(site).is_none() {
             return false;
         }
         let slow = self.slow(pc, len);

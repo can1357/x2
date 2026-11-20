@@ -14,7 +14,7 @@ use jit::ir::{dump, parse, verify};
 use jit::record::{Finished, TraceRecorder};
 use objects::dict::{self, Dict};
 use objects::{Gc, Name, intern};
-use vm::{Driver, VmConfig, VmThread, call, function};
+use vm::{Driver, Interpreter, VmConfig, VmThread, call, function};
 
 const SOURCE: &str = r#"
 import math
@@ -63,6 +63,16 @@ def mapping(n):
         t = t + d['k']
         i = i + 1
     return t
+
+def move_keyword(d, key):
+    d.move_to_end(key, last=True)
+
+def ordered_keyword_calls(n):
+    from _collections import OrderedDict
+    d = OrderedDict([(0, 0), (1, 0), (2, 0)])
+    for i in range(n):
+        move_keyword(d, i & 1)
+    return d.popitem(last=False)[0]
 
 def dict_update(n):
     d = {0: 10, 512: 20}
@@ -115,6 +125,23 @@ def dict_reinsert(n):
         d[1] = -1
         d[1] = old + 1
     return d[1]
+
+def dict_delete_collision_mode(n):
+    clean = {0: 0, 1: 1}
+    collided = {0: 0, 512: 2}
+    for d in [clean] * n + [collided]:
+        d[0] = 0
+        del d[0]
+    # The collision-free deletion trace must exit on the final dict.
+    return collided[512]
+
+def dict_delete_wide_bucket(n):
+    d = {i: i for i in range(300)}
+    d[65536] = 3
+    for i in range(n):
+        del d[0]
+        d[0] = i
+    return d[65536]
 
 class ProbeKey:
     def __init__(self):
@@ -857,6 +884,21 @@ def rev_flip(n):
         total = total % 1000003
     return total
 
+def rev_constant(n):
+    l = [0, 1, 2, 3, 4, 5, 6, 7]
+    for i in range(n):
+        l[:5] = l[:5][::-1]
+    return l[0] * 10 + l[4]
+
+def small_copies(n):
+    l, t = [1, 2, 3, 4, 5, 6], (1, 2, 3, 4, 5, 6)
+    total = 0
+    for i in range(n):
+        a = l[1:4]
+        b = t[1:4]
+        total = total + a[0] + b[1]
+    return total
+
 def rev_tail(n):
     l = [5, 6, 7, 8, 9]
     total = 0
@@ -1351,7 +1393,7 @@ fn pending(vm: &mut VmThread) -> String {
 /// An interpreter with builtins and an engine, after running [`SOURCE`] as `__main__`.
 struct Fixture {
     /// The interpreter.
-    vm: Box<VmThread>,
+    interpreter: Box<Interpreter>,
     /// The module's globals.
     globals: Value,
 }
@@ -1365,26 +1407,29 @@ impl Fixture {
 
     /// As [`Self::new`], with the real backend when `backend` (traces are compiled and run).
     fn start(backend: bool) -> Self {
-        let mut vm = VmThread::new(config()).unwrap_or_else(|error| panic!("start-up: {error}"));
-        builtins::install(&mut vm).unwrap_or_else(|_| panic!("builtins: {}", pending(&mut vm)));
+        let mut interpreter =
+            Interpreter::new(config()).unwrap_or_else(|error| panic!("start-up: {error}"));
+        let vm = interpreter.main_context_mut();
+        builtins::install(vm).unwrap_or_else(|_| panic!("builtins: {}", pending(vm)));
         let installed = if backend {
-            jit::install(&mut vm)
+            jit::install(vm)
         } else {
-            jit::engine::install_without_backend(&mut vm)
+            jit::engine::install_without_backend(vm)
         };
         assert!(installed, "the configuration asks for an engine");
-        Self::load(vm)
+        Self::load(interpreter)
     }
 
     /// Runs [`SOURCE`] as `__main__` in `vm` (builtins and an engine installed).
-    fn load(mut vm: Box<VmThread>) -> Self {
+    fn load(mut interpreter: Box<Interpreter>) -> Self {
+        let vm = interpreter.main_context_mut();
         let unit = vm::source::compile(
-            &mut vm,
+            vm,
             SOURCE.as_bytes(),
             "<record_access>",
             &compiler::Options::default(),
         )
-        .unwrap_or_else(|_| panic!("compile: {}", pending(&mut vm)));
+        .unwrap_or_else(|_| panic!("compile: {}", pending(vm)));
         let code = vm.load_code(&unit).expect("load");
         let globals = dict::new(&mut vm.rt).expect("globals");
         let namespace = Gc::<Dict>::downcast(globals).expect("dict");
@@ -1392,11 +1437,14 @@ impl Fixture {
         let name = intern::intern_static(&mut vm.rt, "__main__").expect("name");
         dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
         let builtins = vm.builtins();
-        let module = function::new(&mut vm, code, globals, builtins).expect("module function");
-        call::run_with_locals(&mut vm, module, globals)
-            .unwrap_or_else(|_| panic!("run: {}", pending(&mut vm)));
+        let module = function::new(vm, code, globals, builtins).expect("module function");
+        call::run_with_locals(vm, module, globals)
+            .unwrap_or_else(|_| panic!("run: {}", pending(vm)));
         // The module body's own loops (none) and class body leave nothing recorded.
-        let fixture = Self { vm, globals };
+        let mut fixture = Self {
+            interpreter,
+            globals,
+        };
         fixture.recorder().take_finished();
         fixture
     }
@@ -1404,19 +1452,26 @@ impl Fixture {
     /// Calls the module function `name` with the int `n`.
     fn call(&mut self, name: &'static str, n: i64) -> Value {
         let namespace = Gc::<Dict>::downcast(self.globals).expect("dict");
-        let key = intern::intern_static(&mut self.vm.rt, name).expect("key");
-        let function = dict::lookup(&mut self.vm.rt, namespace, key)
+        let key =
+            intern::intern_static(&mut self.interpreter.main_context_mut().rt, name).expect("key");
+        let function = dict::lookup(&mut self.interpreter.main_context_mut().rt, namespace, key)
             .expect("lookup")
             .expect("defined");
         let n = Value::int(n).expect("immediate");
-        call::call_python(&mut self.vm, function, &[n], Value::NONE)
-            .unwrap_or_else(|_| panic!("{name}: {}", pending(&mut self.vm)))
+        call::call_python(
+            self.interpreter.main_context_mut(),
+            function,
+            &[n],
+            Value::NONE,
+        )
+        .unwrap_or_else(|_| panic!("{name}: {}", pending(self.interpreter.main_context_mut())))
     }
 
     /// The engine's recorder.
-    fn recorder(&self) -> &TraceRecorder {
+    fn recorder(&mut self) -> &TraceRecorder {
         // SAFETY: the interpreter, and so its engine, lives as long as the fixture.
-        let engine = unsafe { Engine::of(&self.vm) }.expect("an engine is registered");
+        let engine = unsafe { Engine::of(self.interpreter.main_context_mut()) }
+            .expect("an engine is registered");
         engine
             .compiler()
             .expect("the recorder is registered")
@@ -1584,13 +1639,29 @@ fn dict_collision_churn_inlines_hits_but_not_reinsertion() {
 }
 
 #[test]
+fn keyword_method_calls_trace_the_native_without_binding() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("ordered_keyword_calls", 100, int(2));
+    let native = format!("call:{}", jit::helpers::TRACE_NATIVE.0);
+    assert_lowered("keyword method", &traces, &[&native]);
+}
+
+#[test]
+fn dict_inline_deletion_handles_clean_and_collided_tables() {
+    let mut fixture = Fixture::start(true);
+    assert_eq!(fixture.call("dict_delete_collision_mode", 100), int(2));
+    assert_eq!(fixture.call("dict_delete_wide_bucket", 100), int(3));
+}
+
+#[test]
 fn dict_probe_retrains_and_takes_mutation_and_equality_exits() {
     let mut fixture = Fixture::start(true);
     assert_eq!(fixture.call("dict_fill_then_update", 2048), int(39));
     // The initial loop assumed `get` missed. Its replacement must be anchored at the same
     // loop, not a side trace that keeps paying the miss-root lookup on the path to each hit.
     // SAFETY: the interpreter and its engine live as long as `fixture`.
-    let engine = unsafe { Engine::of(&fixture.vm) }.expect("installed engine");
+    let engine =
+        unsafe { Engine::of(fixture.interpreter.main_context_mut()) }.expect("installed engine");
     let installed = u32::try_from(engine.stats().installed).expect("trace count");
     let replaced = (1..=installed)
         .filter_map(|id| engine.trace(id))
@@ -1755,7 +1826,12 @@ fn stable_join_reductions_sink_without_reusing_a_python_string() {
     drop(fixture);
 
     let mut compiled = Fixture::start(true);
-    compiled.vm.rt.heap_mut().set_stress(gc::Stress::On);
+    compiled
+        .interpreter
+        .main_context_mut()
+        .rt
+        .heap_mut()
+        .set_stress(gc::Stress::On);
     assert_eq!(compiled.call("joined_mutation", 65), int(32 * (24 + 26)));
     assert_eq!(compiled.call("joined_identity", 64), int(1));
 }
@@ -1766,7 +1842,12 @@ fn stable_join_reductions_sink_without_reusing_a_python_string() {
 #[test]
 fn unsunk_allocations_survive_collections_in_compiled_traces() {
     let mut fixture = Fixture::start(true);
-    fixture.vm.rt.heap_mut().set_stress(gc::Stress::On);
+    fixture
+        .interpreter
+        .main_context_mut()
+        .rt
+        .heap_mut()
+        .set_stress(gc::Stress::On);
     // CPython 3.15: escaping(200) == 39800.
     assert_eq!(fixture.call("escaping", 200), int(39_800));
     // Rows fused into the body's UNPACK, rows kept whole, a zip whose second source runs dry
@@ -1776,7 +1857,12 @@ fn unsunk_allocations_survive_collections_in_compiled_traces() {
     assert_eq!(fixture.call("unfused_rows", 100), int(9900));
     assert_eq!(fixture.call("zipped", 100), int(50_051));
     assert_eq!(fixture.call("big_count", 100), int(56_100));
-    fixture.vm.rt.heap_mut().set_stress(gc::Stress::Off);
+    fixture
+        .interpreter
+        .main_context_mut()
+        .rt
+        .heap_mut()
+        .set_stress(gc::Stress::Off);
 }
 
 #[test]
@@ -1967,7 +2053,9 @@ fn formatted_constant_diamonds_stay_in_the_trace() {
     let mut fixture = Fixture::start(true);
     assert_eq!(fixture.call("formatted_choices", 601), int(5909));
     // SAFETY: the fixture retains the running interpreter and its engine.
-    let stats = unsafe { Engine::of(&fixture.vm) }.expect("JIT").stats();
+    let stats = unsafe { Engine::of(fixture.interpreter.main_context_mut()) }
+        .expect("JIT")
+        .stats();
     assert!(stats.installed > 0 && stats.retired == 0, "{stats:?}");
     assert_eq!(fixture.call("formatted_choice_exit", 100), int(12));
 }
@@ -2082,15 +2170,16 @@ fn big_ints_stay_in_the_trace() {
     }
 }
 
-/// A slice copy reversed and stored back (`l[:k] = l[:k][::-1]`) records as one in-place
-/// reversal, a reversed copy of a slice copy (`l[a:][::-1]`) as one copy, and both, with the
-/// non-fusable shapes (other bounds, a kept copy, tuples and strs, a float bound raising
-/// `TypeError`), give CPython's results compiled (CPython 3.15).
+/// Slice copies reversed and stored back use one native in-place reversal; independent
+/// reversed copies still use the reversed-copy helper. Aliases and non-unit slices keep
+/// the interpreter's results (CPython 3.15).
 #[test]
-fn slice_reversals_fuse_into_one_helper() {
+fn slice_reversals_fuse_into_native_swaps() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("rev_flip", 100, int(234_779));
-    assert_lowered("reverse in place", &traces, &["call:52"]);
+    assert_lowered("reverse in place", &traces, &["LREV", "OBAR"]);
+    let traces = fixture.traces("rev_constant", 99, int(40));
+    assert_lowered("reverse constant prefix", &traces, &["LREV", "OBAR"]);
     let traces = fixture.traces("rev_tail", 100, int(3590));
     assert_lowered("reversed copy", &traces, &["call:51"]);
     let mut fixture = Fixture::start(true);
@@ -2114,6 +2203,25 @@ fn slice_reversals_fuse_into_one_helper() {
     }
     assert_eq!(fixture.call("rev_flip", 300), int(310_580), "rev_flip(300)");
     assert_eq!(fixture.call("rev_tail", 300), int(10_700), "rev_tail(300)");
+    assert_eq!(fixture.call("rev_constant", 99), int(40));
+    assert_eq!(fixture.call("rev_constant", 100), int(4));
+}
+
+#[test]
+fn short_exact_slice_copies_lower_to_allocations_and_item_stores() {
+    let mut fixture = Fixture::new();
+    let traces = fixture.traces("small_copies", 100, int(500));
+    assert_lowered(
+        "short unit copies",
+        &traces,
+        &["NEWLIST #3", "NEWTUPLE #3", "ASTORE"],
+    );
+}
+
+#[test]
+fn compiled_short_slice_copies_preserve_list_and_tuple_values() {
+    let mut fixture = Fixture::start(true);
+    assert_eq!(fixture.call("small_copies", 300), int(1500));
 }
 
 /// Property getters and setters inline as frames above the loop frame, and a method load
@@ -2131,17 +2239,15 @@ fn property_accessors_inline_as_frames() {
 /// every iteration whichever way it decided (CPython 3.15 result).
 #[test]
 fn fused_rows_recorded_before_the_fusion_verdict_advance() {
-    let mut vm = VmThread::new(VmConfig {
+    let mut interpreter = Interpreter::new(VmConfig {
         jit_hotloop: 1,
         ..config()
     })
     .unwrap_or_else(|error| panic!("start-up: {error}"));
-    builtins::install(&mut vm).unwrap_or_else(|_| panic!("builtins: {}", pending(&mut vm)));
-    assert!(
-        jit::install(&mut vm),
-        "the configuration asks for an engine"
-    );
-    let mut fixture = Fixture::load(vm);
+    let vm = interpreter.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("builtins: {}", pending(vm)));
+    assert!(jit::install(vm), "the configuration asks for an engine");
+    let mut fixture = Fixture::load(interpreter);
     // sum(range(80)) + 80 distinct names.
     assert_eq!(fixture.call("named_rows", 80), int(3240));
 }

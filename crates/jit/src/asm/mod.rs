@@ -37,7 +37,7 @@ use abi::Value;
 use crate::ir::{
     CallInfo, Effects, IrBuf, IrIns, IrOp, IrRef, IrType, RID_NONE, RID_SINK, RID_SUNK,
 };
-use crate::trace::ExitSnapshot;
+use crate::trace::{ExitKind, ExitSnapshot};
 
 pub use ra::{MAX_SPILL, Reg, RegSet, has_reg};
 
@@ -181,10 +181,9 @@ pub trait Backend: Sized {
     /// (failure exits through it), writes its values and frame headers into memory, moves
     /// BASE to that frame and branches to the trace's own start.
     fn tail_uprec(cx: &mut Asm<'_, Self>, snapno: u32, link: UpRecLink) -> Result<(), AsmError>;
-    /// The end of a trace without `LOOP` that returns into a caller frame with a trace
-    /// ([`Input::downrec`], jit.md §14.1): pops the returning frame, guards the target's room
-    /// (failure exits through snapshot `snapno`), writes its values relative to the caller's
-    /// base and branches to the target.
+    /// The end of a trace without `LOOP` that returns to its caller ([`Input::downrec`],
+    /// jit.md §14.1): pops the returning frame and exits through snapshot `snapno`, or
+    /// guards the target trace's room, writes the snapshot and branches to the target.
     fn tail_downrec(cx: &mut Asm<'_, Self>, snapno: u32, link: DownRecLink)
     -> Result<(), AsmError>;
     /// Sets the registers `regs` and the spill slots `slots` to zero (dead roots before a
@@ -222,8 +221,8 @@ pub struct Input<'a> {
     /// The up-recursion link of a trace without `LOOP` whose last snapshot is a self-call's
     /// entry (jit-ir.md §7.7): its end enters the trace's own start again one frame up.
     pub uprec: Option<UpRecLink>,
-    /// The return link of a trace without `LOOP` that returns into a caller frame with a
-    /// trace (jit.md §14.1): its end continues in that trace one frame down.
+    /// The return link of a trace without `LOOP` (jit.md §14.1): its end continues one
+    /// frame down, in a trace or at an instruction without an anchor.
     pub downrec: Option<DownRecLink>,
     /// The runtime's allocation fast path (jit-ir.md §3.6); `None`: allocations always call
     /// their helper.
@@ -266,8 +265,7 @@ pub struct UpRecLink {
     pub target: Option<u64>,
 }
 
-/// A return link (jit.md §14.1, LuaJIT `LJ_TRLINK_DOWNREC`): the end continues in the
-/// caller's trace after popping the returning frame.
+/// A return link (jit.md §14.1) continues in the caller after popping the returning frame.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DownRecLink {
     /// The caller's call window: the caller's base is `BASE - 8*k`.
@@ -278,6 +276,8 @@ pub struct DownRecLink {
     pub checked_top: u32,
     /// The entry of the caller's trace; 0: the trace's own start (self down-recursion).
     pub target: u64,
+    /// Leave through the final snapshot after the pop; there is no target trace.
+    pub exit: bool,
 }
 
 impl DownRecLink {
@@ -433,13 +433,11 @@ const PAYLOAD_RUNS: usize = objects::list::LIST_WORDS + 1;
 pub(crate) struct InlineAlloc {
     /// The size class's cursor.
     pub(crate) cursor: u64,
-    /// The heap's `stats.bytes_allocated` and `stats.objects_allocated`.
-    pub(crate) stats: (u64, u64),
     /// The slot size.
     pub(crate) bytes: u64,
     /// The two header words (`aux` included).
     pub(crate) header: [u64; 2],
-    /// Whether the release bit is set too.
+    /// Whether a sparse allocation also sets the release bit.
     pub(crate) release: bool,
     /// The payload words after the header, every word the constructor writes (runs with
     /// `count` 0 are unused).
@@ -520,7 +518,6 @@ pub(crate) fn inline_alloc_plan(
     // SAFETY: the runtime's heap, which lives as long as the runtime and never moves
     // (`AllocFast`); only its cursor address and kind table are read.
     let heap = unsafe { &*alloc.heap };
-    let base = alloc.heap.addr() as u64;
     let mut header = gc::Heap::header_words(
         core::ptr::with_exposed_provenance_mut::<abi::OpaqueType>(ty as usize),
         kind,
@@ -528,11 +525,7 @@ pub(crate) fn inline_alloc_plan(
     );
     header[1] |= u64::from(aux) << (8 * (abi::GcHeader::AUX_OFFSET - 8));
     Some(InlineAlloc {
-        cursor: heap.cursor_addr(class).addr() as u64,
-        stats: (
-            base + gc::Heap::STATS_BYTES_ALLOCATED_OFFSET as u64,
-            base + gc::Heap::STATS_OBJECTS_ALLOCATED_OFFSET as u64,
-        ),
+        cursor: heap.cursor_addr(class, kind).addr() as u64,
         bytes: class.bytes() as u64,
         header,
         release: heap.needs_release(kind),
@@ -547,12 +540,24 @@ pub fn assemble<B: Backend>(
     be: B,
     input: Input<'_>,
 ) -> Result<(Assembled, B), AsmError> {
-    let orignins = ir.nins();
-    ir.assembled = true;
     let loopref = ir
         .inst_refs()
         .find(|r| ir.op(*r) == IrOp::LOOP)
         .unwrap_or(IrRef(0));
+    // A root guard can jump straight into a side trace whose tail links back to the root's
+    // entry. That cycle skips the root's rolled loop and its poll. Guard direct same-frame
+    // links with the tail snapshot so pending work can resume at the destination bytecode.
+    let link_poll = loopref == IrRef(0)
+        && input.uprec.is_none()
+        && input.downrec.is_none()
+        && input.link.is_some()
+        && !input.rebase;
+    if link_poll {
+        ir.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0)
+            .map_err(|_| AsmError::BadIr("trace too long"))?;
+    }
+    let orignins = ir.nins();
+    ir.assembled = true;
     let nsnap = ir.snaps().len();
     let mut cx = Asm {
         ir,
@@ -594,6 +599,9 @@ pub fn assemble<B: Backend>(
         }
     }
     let mut snapshots = snap::exit_snapshots(cx.ir)?;
+    if link_poll && let Some(tail) = snapshots.last_mut() {
+        tail.kind = ExitKind::LinkPoll;
+    }
     // The spill slots this trace's tree may have written, for its side traces' heads.
     let parent_top = cx.input.parent.map_or(0, |(parent, _)| parent.spill_top);
     let spill_top = cx.next_spill.max(parent_top);
@@ -625,6 +633,9 @@ impl<B: Backend> Asm<'_, B> {
             };
             self.snapno = last;
             if let Some(link) = self.input.downrec {
+                if link.exit {
+                    self.snap_alloc(last)?;
+                }
                 B::tail_downrec(self, last, link)?;
             } else if let Some(link) = self.input.uprec {
                 B::tail_uprec(self, last, link)?;

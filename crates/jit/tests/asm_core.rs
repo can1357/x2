@@ -10,13 +10,15 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use abi::Value;
-use jit::asm::{Asm, AsmError, Backend, DownRecLink, Input, Reg, RegSet, UpRecLink, assemble};
+use abi::{Thread, Value};
+use jit::asm::{
+    Asm, AsmError, Assembled, Backend, DownRecLink, Input, Reg, RegSet, UpRecLink, assemble,
+};
 use jit::exit::box_value;
 use jit::ir::interp::{self, Config, Env, ExitKind, Outcome, Width};
 use jit::ir::types::{canonical_f64, unbox_bits};
 use jit::ir::{ArgKind, CallId, CallInfo, Effects, IrBuf, IrOp, IrRef, IrType, Operand};
-use jit::trace::Loc;
+use jit::trace::{ExitKind as TraceExitKind, Loc};
 
 const START: usize = 1 << 20;
 
@@ -201,7 +203,10 @@ impl Backend for Mock {
         snapno: u32,
         link: DownRecLink,
     ) -> Result<(), AsmError> {
-        // The mock models the write-back and the branch (the frame pop is the backends').
+        // The mock models the exit or the write-back and branch (the frame pop is the backends').
+        if link.exit {
+            return Self::tail_exit(cx, snapno);
+        }
         cx.be.code.push(M::Link(link.target));
         let stores = cx.snapshot_stores(snapno)?;
         write_back(cx, &stores)
@@ -322,7 +327,7 @@ struct SimExit {
 type Writes = Vec<(u32, IrRef, u64)>;
 
 /// Evaluates IR instruction `r` on source register contents; `None` when its guard fails.
-fn eval(ir: &IrBuf, r: IrRef, srcs: &[u64], frame: &[u64]) -> Option<u64> {
+fn eval(ir: &IrBuf, r: IrRef, srcs: &[u64], frame: &mut [u64], poll: u32) -> Option<u64> {
     let ins = ir.ins(r);
     let t = ins.t;
     let op = ins.op();
@@ -348,6 +353,15 @@ fn eval(ir: &IrBuf, r: IrRef, srcs: &[u64], frame: &[u64]) -> Option<u64> {
         IrOp::MUL if t.is_fp() => Some(canonical_f64((fa * fb).to_bits())),
         IrOp::ADD => Some(a.wrapping_add(b)),
         IrOp::SUB => Some(a.wrapping_sub(b)),
+        IrOp::LREV => {
+            let lo = frame_slot(a);
+            let hi = frame_slot(b);
+            if hi > lo {
+                frame[lo..hi].reverse();
+            }
+            Some(0)
+        }
+        IrOp::XLOAD if ins.op2 == 0x13 => Some(frame[frame_slot(a)]),
         IrOp::ADDOV => (a as i64).checked_add(b as i64).map(|v| v as u64),
         IrOp::SUBOV => (a as i64).checked_sub(b as i64).map(|v| v as u64),
         IrOp::MULOV => (a as i64).checked_mul((b as i64) >> 17).map(|v| v as u64),
@@ -359,12 +373,19 @@ fn eval(ir: &IrBuf, r: IrRef, srcs: &[u64], frame: &[u64]) -> Option<u64> {
         IrOp::GT => compare((a as i64) > (b as i64)),
         IrOp::EQ => compare(a == b),
         IrOp::NE => compare(a != b),
+        IrOp::POLL => compare(poll & Thread::TRACE_POLL_BITS == 0),
         _ => panic!("the simulator does not model {}", op.name()),
     }
 }
 
+/// The frame slot addressed by the mock's byte-aligned word access.
+fn frame_slot(address: u64) -> usize {
+    assert!(address.is_multiple_of(8));
+    usize::try_from((address - BASE_ADDR) / 8).expect("frame slot")
+}
+
 /// Runs the mock's code (reversed into execution order) until an exit.
-fn simulate(ir: &IrBuf, code: &[M], frame: &[u64], limit: u64) -> Option<SimExit> {
+fn simulate(ir: &IrBuf, code: &[M], frame: &[u64], poll: u32, limit: u64) -> Option<SimExit> {
     let program: Vec<M> = code.iter().rev().cloned().collect();
     let n = program.len();
     let index_of = |pos: usize| n - (START - pos);
@@ -373,6 +394,7 @@ fn simulate(ir: &IrBuf, code: &[M], frame: &[u64], limit: u64) -> Option<SimExit
     regs[usize::from(Mock::TH)] = TH_ADDR;
     let mut spill = [0_u64; 256];
     let mut stores = Vec::new();
+    let mut frame = frame.to_vec();
     let mut pc = 0;
     let mut iterations = 0;
     while pc < n {
@@ -402,7 +424,7 @@ fn simulate(ir: &IrBuf, code: &[M], frame: &[u64], limit: u64) -> Option<SimExit
             }
             M::Op { r, dst, srcs, exit } => {
                 let values: Vec<u64> = srcs.iter().map(|src| read(&regs, *src)).collect();
-                let Some(value) = eval(ir, *r, &values, frame) else {
+                let Some(value) = eval(ir, *r, &values, &mut frame, poll) else {
                     let exitno = exit.expect("a failing instruction is a guard");
                     return Some(SimExit {
                         exitno,
@@ -455,7 +477,8 @@ fn simulate(ir: &IrBuf, code: &[M], frame: &[u64], limit: u64) -> Option<SimExit
 
 /// Assembles `text` with the mock and checks it against the interpreter on `frame`.
 fn check(text: &str, frame: &[u64]) -> (IrBuf, Vec<M>) {
-    check_with(text, frame, None, None)
+    let (ir, code, _) = check_with(text, frame, None, None, None);
+    (ir, code)
 }
 
 /// [`check`] for a trace assembled with [`Input::link`] `link`: a run to the end must write
@@ -465,7 +488,8 @@ fn check_with(
     frame: &[u64],
     link: Option<u64>,
     uprec: Option<UpRecLink>,
-) -> (IrBuf, Vec<M>) {
+    downrec: Option<DownRecLink>,
+) -> (IrBuf, Vec<M>, Assembled) {
     let ir = jit::ir::parse::parse(text).unwrap_or_else(|error| panic!("{error}"));
     let mut env = Frame {
         mem: frame
@@ -491,7 +515,7 @@ fn check_with(
         link,
         rebase: false,
         uprec,
-        downrec: None,
+        downrec,
         alloc: None,
         room_check: None,
         marks: false,
@@ -500,7 +524,7 @@ fn check_with(
         .unwrap_or_else(|error| panic!("assembly failed: {error}"));
     let listing = format!("{:#?}", mock.code.iter().rev().collect::<Vec<_>>());
     let dump = jit::ir::dump::dump(&assembled_ir);
-    let exit = simulate(&assembled_ir, &mock.code, frame, 10_000)
+    let exit = simulate(&assembled_ir, &mock.code, frame, 0, 10_000)
         .unwrap_or_else(|| panic!("no exit\n{dump}\n{listing}"));
     if let Some((target, stores)) = &exit.link {
         // The trace ran to its end and wrote the last snapshot's values into the frame.
@@ -518,7 +542,7 @@ fn check_with(
             let bits = jit::ir::types::box_bits(assembled_ir.ty(*r), *raw).expect("boxable");
             assert_eq!(bits, slot.bits, "slot {}\n{dump}\n{listing}", slot.slot);
         }
-        return (assembled_ir, mock.code);
+        return (assembled_ir, mock.code, result);
     }
     assert_eq!(exit.exitno, expected.snapno, "exit\n{dump}\n{listing}");
     assert_eq!(
@@ -549,7 +573,7 @@ fn check_with(
         );
     }
     assert_ne!(expected.kind, ExitKind::Raise);
-    (assembled_ir, mock.code)
+    (assembled_ir, mock.code, result)
 }
 
 fn count(code: &[M], pred: impl Fn(&M) -> bool) -> usize {
@@ -680,17 +704,28 @@ snap 2 ins 0009 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 0:0003 1:0007 2:000
 fn linked_ends_write_the_last_snapshot_back() {
     let text = pressure_trace();
     let frame: Vec<u64> = (1..=12).map(int).collect();
-    let (_, code) = check_with(&text, &frame, Some(0x7000), None);
+    let (ir, code, result) = check_with(&text, &frame, Some(0x7000), None, None);
     assert_eq!(count(&code, |ins| matches!(ins, M::Link(0x7000))), 1);
     assert_eq!(
         count(&code, |ins| matches!(ins, M::Exit(..))),
         0,
         "no tail exit"
     );
+    let exit = simulate(&ir, &code, &frame, Thread::POLL_SIGNAL, 10_000).expect("poll exits");
+    assert!(
+        exit.link.is_none(),
+        "a pending poll must not branch to the root"
+    );
+    assert_eq!(exit.exitno as usize, result.snapshots.len() - 1);
+    assert_eq!(
+        result.snapshots[exit.exitno as usize].kind,
+        TraceExitKind::LinkPoll
+    );
+
     // A failing guard still leaves through its exit.
     let mut frame = frame;
     frame[1] = int(-1000);
-    check_with(&text, &frame, Some(0x7000), None);
+    check_with(&text, &frame, Some(0x7000), None, None);
 }
 
 /// A trace that ends inside an inlined self-call at its callee's first word: `n + 1` and
@@ -716,11 +751,60 @@ fn uprec_ends_write_the_callee_frame_and_branch() {
         check: true,
         target: None,
     };
-    let (_, code) = check_with(&text, &[int(20)], None, Some(link));
+    let (_, code, _) = check_with(&text, &[int(20)], None, Some(link), None);
     assert_eq!(count(&code, |ins| matches!(ins, M::Link(UPREC_TARGET))), 1);
     assert_eq!(count(&code, |ins| matches!(ins, M::Store { .. })), 2);
     // The first guard still exits through its snapshot.
-    check_with(&text, &[flt(1.5)], None, Some(link));
+    check_with(&text, &[flt(1.5)], None, Some(link), None);
+}
+
+#[test]
+fn downexit_restores_the_return_value_through_its_tail_snapshot() {
+    let text = format!(
+        "{PRELUDE}\
+         0000 ptr BASE #0 #0\n\
+         0001 ptr TH\n\
+         snap 0 ins 0002 pc 4 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
+         0002 > int SLOAD #0 #0x1\n\
+         0003 int ADD 0002 0002\n\
+         snap 1 ins 0004 pc 7 top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0003 ]\n"
+    );
+    let link = DownRecLink {
+        k: 8,
+        extent: 0,
+        checked_top: 2,
+        target: 0,
+        exit: true,
+    };
+    let (_, code, result) = check_with(&text, &[int(21)], None, None, Some(link));
+    assert_eq!(count(&code, |ins| matches!(ins, M::Exit(1))), 1);
+    assert_eq!(count(&code, |ins| matches!(ins, M::Link(_))), 0);
+    assert_eq!(result.snapshots[1].pc, 7);
+    // The callee's own guard still resumes before the frame pop.
+    check_with(&text, &[flt(1.5)], None, None, Some(link));
+}
+
+#[test]
+fn reversing_raw_words_swaps_only_the_requested_interval() {
+    let text = format!(
+        "{PRELUDE}\
+         k K004 i64 KI64 8\n\
+         k K006 i64 KI64 32\n\
+         k K008 i64 KI64 40\n\
+         0000 ptr BASE #0 #0\n\
+         0001 ptr TH\n\
+         snap 0 ins 0002 pc 1 top 6 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
+         0002 ptr ADD 0000 K004\n\
+         0003 ptr ADD 0000 K006\n\
+         0004 ptr ADD 0000 K008\n\
+         0005 nil LREV 0003 0002\n\
+         0006 nil LREV 0002 0004\n\
+         0007 val XLOAD 0002 #0x13\n\
+         0008 val XLOAD 0003 #0x13\n\
+         0009 val XLOAD 0004 #0x13\n\
+         snap 1 ins 0010 pc 2 top 6 depth 0 flags 0 count 0 mcofs 0 [ 1:0007 4:0008 5:0009 ]\n"
+    );
+    check(&text, &[int(0), int(1), int(2), int(3), int(4), int(5)]);
 }
 
 #[test]

@@ -268,7 +268,7 @@ impl Recorder {
                 let source = self.value(insn.d as usize);
                 // SAFETY: the running handler's thread is the recording's, its runtime live and
                 // only read here, between two instructions.
-                let rt = unsafe { &*st.th.cast::<objects::Rt>() };
+                let rt = unsafe { objects::Rt::from_thread_ref(st.th) };
                 let fresh = matches!(
                     source.kind(),
                     Kind::List | Kind::Tuple | Kind::Str | Kind::Dict

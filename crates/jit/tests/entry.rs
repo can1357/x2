@@ -19,7 +19,8 @@ use objects::{Gc, Name, descr, intern};
 use vm::code::Code;
 use vm::function::Function;
 use vm::jit_api::{AnchorKind, JLOOP, JitEngine, patch_anchor, unpatch_anchor};
-use vm::{Driver, Quicken, VmConfig, VmThread, call, coro, function};
+use vm::state::Baseline;
+use vm::{Driver, Interpreter, Quicken, VmConfig, VmThread, call, coro, function};
 
 /// `f`'s loop header is word 4 (`IADDVV r1, r1, r2`), entered by the back edge
 /// `BR_CMP_VV r2, r0, LT -> 4` at word 6; `RETURN r1` is word 8. Slots: r0 `n`, r1 `s`,
@@ -66,7 +67,7 @@ fn config(driver: Driver) -> VmConfig {
 /// An interpreter with an engine, after running [`SOURCE`] as a module.
 struct Fixture {
     /// The interpreter.
-    vm: Box<VmThread>,
+    interpreter: Box<Interpreter>,
     /// The module's globals.
     globals: Value,
 }
@@ -89,25 +90,24 @@ impl Fixture {
 
     /// Starts an interpreter, optionally with builtins, registers its engine, runs `source`.
     fn build(config: VmConfig, source: &str, with_builtins: bool) -> Self {
-        let mut vm = VmThread::new(config).unwrap_or_else(|error| panic!("start-up: {error}"));
-        vm::callables::install(&mut vm).expect("callable attributes");
-        coro::install(&mut vm).expect("resumable protocols");
-        vm::modules::install(&mut vm).expect("module attributes");
-        vm::class::install(&mut vm).expect("class protocols");
+        let mut interpreter =
+            Interpreter::new(config).unwrap_or_else(|error| panic!("start-up: {error}"));
+        let vm = interpreter.main_context_mut();
+        vm::callables::install(vm).expect("callable attributes");
+        coro::install(vm).expect("resumable protocols");
+        vm::modules::install(vm).expect("module attributes");
+        vm::class::install(vm).expect("class protocols");
         if with_builtins {
-            builtins::install(&mut vm).unwrap_or_else(|_| panic!("builtins: {}", pending(&mut vm)));
+            builtins::install(vm).unwrap_or_else(|_| panic!("builtins: {}", pending(vm)));
         }
-        assert!(
-            jit::install(&mut vm),
-            "the configuration asks for an engine"
-        );
+        assert!(jit::install(vm), "the configuration asks for an engine");
         let unit = vm::source::compile(
-            &mut vm,
+            vm,
             source.as_bytes(),
             "<jit>",
             &compiler::Options::default(),
         )
-        .unwrap_or_else(|_| panic!("compile: {}", pending(&mut vm)));
+        .unwrap_or_else(|_| panic!("compile: {}", pending(vm)));
         let code = vm.load_code(&unit).expect("load");
         let globals = dict::new(&mut vm.rt).expect("globals");
         let namespace = Gc::<Dict>::downcast(globals).expect("dict");
@@ -119,17 +119,21 @@ impl Fixture {
         } else {
             globals
         };
-        let module = function::new(&mut vm, code, globals, builtins).expect("module function");
-        call::run_with_locals(&mut vm, module, globals)
-            .unwrap_or_else(|_| panic!("run: {}", pending(&mut vm)));
-        Self { vm, globals }
+        let module = function::new(vm, code, globals, builtins).expect("module function");
+        call::run_with_locals(vm, module, globals)
+            .unwrap_or_else(|_| panic!("run: {}", pending(vm)));
+        Self {
+            interpreter,
+            globals,
+        }
     }
 
     /// The module global `name`.
     fn global(&mut self, name: &'static str) -> Value {
         let namespace = Gc::<Dict>::downcast(self.globals).expect("dict");
-        let key = intern::intern_static(&mut self.vm.rt, name).expect("key");
-        dict::lookup(&mut self.vm.rt, namespace, key)
+        let key =
+            intern::intern_static(&mut self.interpreter.main_context_mut().rt, name).expect("key");
+        dict::lookup(&mut self.interpreter.main_context_mut().rt, namespace, key)
             .expect("lookup")
             .expect("defined")
     }
@@ -150,8 +154,18 @@ impl Fixture {
     fn call_value(&mut self, name: &'static str, n: i64) -> Value {
         let function = self.global(name);
         let argument = Value::int(n).expect("immediate");
-        call::call_python(&mut self.vm, function, &[argument], Value::NONE)
-            .unwrap_or_else(|_| panic!("{name}({n}): {}", pending(&mut self.vm)))
+        call::call_python(
+            self.interpreter.main_context_mut(),
+            function,
+            &[argument],
+            Value::NONE,
+        )
+        .unwrap_or_else(|_| {
+            panic!(
+                "{name}({n}): {}",
+                pending(self.interpreter.main_context_mut())
+            )
+        })
     }
 
     /// `f`'s code object.
@@ -162,10 +176,10 @@ impl Fixture {
     }
 
     /// The thread's engine.
-    fn engine(&self) -> &'static Engine {
+    fn engine(&mut self) -> &'static Engine {
         // SAFETY: every test keeps the interpreter (and so its engine) alive while it uses the
         // engine, and never registers another one.
-        unsafe { Engine::of(&self.vm) }.expect("an engine is registered")
+        unsafe { Engine::of(self.interpreter.main_context_mut()) }.expect("an engine is registered")
     }
 
     /// The opcode byte at `f`'s loop header in the execution copy.
@@ -254,6 +268,11 @@ impl Fixture {
             anchor: HEADER,
             kind: AnchorKind::Loop,
         };
+        self.install_exiting_trace_at(spec, snapshot)
+    }
+
+    /// Installs a trace at `spec` whose entry exits at once through `snapshot`.
+    fn install_exiting_trace_at(&mut self, spec: TraceSpec, snapshot: ExitSnapshot) -> u32 {
         let snapshots = vec![snapshot];
         let handler = jit::entry::exit_handler_address() as u64;
         self.engine()
@@ -400,9 +419,45 @@ const fn expected(n: i64) -> i64 {
 
 #[test]
 fn jit_is_off_by_default() {
-    let mut vm = VmThread::new(VmConfig::default()).expect("start-up");
-    assert!(!jit::install(&mut vm));
+    let mut interpreter = Interpreter::new(VmConfig::default()).expect("start-up");
+    let vm = interpreter.main_context_mut();
+    assert!(!jit::install(vm));
     assert!(vm.jit_engine_ptr().is_none());
+}
+
+/// A baseline activation still has the interpreter link after returning from a generic run.
+#[test]
+fn baseline_reads_latin1_after_a_generic_run() {
+    for driver in [Driver::Threaded, Driver::Match] {
+        let mut fixture = Fixture::with_source(
+            VmConfig {
+                jit: false,
+                hot: true,
+                baseline: Baseline::Always,
+                ..config(driver)
+            },
+            "\
+def f(text):
+    global marker
+    marker = 7
+    return text[1]
+",
+        );
+        let f = fixture.global("f");
+        let code = Gc::<Function>::exact(f).expect("function").code();
+        {
+            let vm = fixture.interpreter.main_context_mut();
+            let argument = intern::intern_static(&mut vm.rt, "abc").expect("string");
+            for _ in 0..2 {
+                let result = call::call_python(vm, f, &[argument], Value::NONE)
+                    .unwrap_or_else(|_| panic!("f('abc'): {}", pending(vm)));
+                let text = Gc::<objects::string::Str>::exact(result).expect("character");
+                assert_eq!(text.to_string(), "b");
+            }
+        }
+        let tier = fixture.engine().baseline().expect("baseline engine");
+        assert!(tier.is_compiled(code));
+    }
 }
 
 #[test]
@@ -425,7 +480,7 @@ fn a_loop_trace_runs_and_exits_on_both_drivers() {
         drop(trace);
 
         let engine = fixture.engine();
-        engine.flush(&mut fixture.vm);
+        engine.flush(fixture.interpreter.main_context_mut());
         assert_ne!(
             fixture.header_byte(),
             JLOOP,
@@ -521,12 +576,33 @@ fn tracing_inhibits_entries_until_it_stops() {
         .iter()
         .find(|def| def.name == "settrace")
         .expect("sys.settrace");
-    let settrace = descr::new_native_function(&mut fixture.vm.rt, def, Value::NONE)
-        .expect("settrace function");
+    let settrace = descr::new_native_function(
+        &mut fixture.interpreter.main_context_mut().rt,
+        def,
+        Value::NONE,
+    )
+    .expect("settrace function");
     let tracer = fixture.global("tracer");
-    call::call_value(&mut fixture.vm, settrace, &[tracer], Value::NONE)
-        .unwrap_or_else(|_| panic!("settrace: {}", pending(&mut fixture.vm)));
-    assert!(fixture.engine().is_inhibited());
+    call::call_value(
+        fixture.interpreter.main_context_mut(),
+        settrace,
+        &[tracer],
+        Value::NONE,
+    )
+    .unwrap_or_else(|_| {
+        panic!(
+            "settrace: {}",
+            pending(fixture.interpreter.main_context_mut())
+        )
+    });
+    assert!(
+        fixture
+            .interpreter
+            .main_context_mut()
+            .jit_local
+            .inhibited
+            .get()
+    );
     assert_eq!(fixture.f(20), expected(20));
     assert_eq!(
         fixture.engine().stats().entries,
@@ -534,11 +610,32 @@ fn tracing_inhibits_entries_until_it_stops() {
         "no entry while tracing"
     );
 
-    let settrace = descr::new_native_function(&mut fixture.vm.rt, def, Value::NONE)
-        .expect("settrace function");
-    call::call_value(&mut fixture.vm, settrace, &[Value::NONE], Value::NONE)
-        .unwrap_or_else(|_| panic!("settrace(None): {}", pending(&mut fixture.vm)));
-    assert!(!fixture.engine().is_inhibited());
+    let settrace = descr::new_native_function(
+        &mut fixture.interpreter.main_context_mut().rt,
+        def,
+        Value::NONE,
+    )
+    .expect("settrace function");
+    call::call_value(
+        fixture.interpreter.main_context_mut(),
+        settrace,
+        &[Value::NONE],
+        Value::NONE,
+    )
+    .unwrap_or_else(|_| {
+        panic!(
+            "settrace(None): {}",
+            pending(fixture.interpreter.main_context_mut())
+        )
+    });
+    assert!(
+        !fixture
+            .interpreter
+            .main_context_mut()
+            .jit_local
+            .inhibited
+            .get()
+    );
     assert_eq!(fixture.f(20), expected(20));
     assert_eq!(fixture.engine().stats().entries, 2);
 }
@@ -559,7 +656,9 @@ fn a_second_install_at_the_same_anchor_is_refused() {
         .install_trace(spec, &mut |_, _| panic!("never assembled"));
     assert!(refused.is_err());
     // A start whose assembler gives up leaves the anchor unpatched.
-    fixture.engine().flush(&mut fixture.vm);
+    fixture
+        .engine()
+        .flush(fixture.interpreter.main_context_mut());
     let spec = TraceSpec {
         code,
         anchor: HEADER,
@@ -600,6 +699,90 @@ fn an_exit_back_to_the_anchor_makes_progress_and_retires_the_trace() {
         assert_eq!(engine.trace_at(fixture.code(), HEADER), None);
         assert_eq!(fixture.f(100), expected(100));
         assert_eq!(engine.stats().entries, u64::from(limit));
+    }
+}
+
+#[test]
+fn a_same_frame_link_poll_resumes_a_different_trace_without_entering_its_anchor() {
+    for source_untimed in [0, 1] {
+        let mut fixture = Fixture::new(config(Driver::Threaded));
+        assert_eq!(fixture.f(3), 3);
+        let code = fixture.code();
+        let target_snapshot = ExitSnapshot {
+            pc: AFTER_LOOP,
+            kind: ExitKind::Sync,
+            dict_get_miss: false,
+            speculated: false,
+            top: 3,
+            frames: Vec::new(),
+            entries: Vec::new(),
+            sunk: Vec::new(),
+            generators: Vec::new(),
+            stores: Vec::new(),
+            spill_top: 0,
+        };
+        let target_id = fixture.install_exiting_trace_at(
+            TraceSpec {
+                code,
+                anchor: AFTER_LOOP,
+                kind: AnchorKind::Stitch,
+            },
+            target_snapshot.clone(),
+        );
+        let source_id = fixture.install_exiting_trace(ExitSnapshot {
+            kind: ExitKind::LinkPoll,
+            entries: vec![RestoreEntry {
+                slot: 1,
+                ty: BoxType::Value,
+                loc: Loc::Const(Value::int(41).expect("immediate").to_bits()),
+            }],
+            ..target_snapshot
+        });
+        let engine = fixture.engine();
+        let source = engine.trace(source_id).expect("source trace");
+        let target = engine.trace(target_id).expect("destination trace");
+        source.tail.set(Some(0));
+        source.link_poll_target.set(Some(target_id));
+        let source_slot = source.slot.as_ref().expect("source slot");
+        let target_slot = target.slot.as_ref().expect("destination slot");
+        source_slot.untimed.set(source_untimed);
+        target_slot.untimed.set(1);
+        let function = Gc::<Function>::exact(fixture.global("f")).expect("function");
+        let vm = fixture.interpreter.main_context_mut();
+        vm.set_signal_hook(Some(|vm| {
+            // SAFETY: the signal runs at the restored destination in `f`'s live frame.
+            unsafe {
+                assert_eq!(vm.rt.th.pc.read().op_byte(), vm::jit_api::JSTITCH);
+                let sum = vm.rt.th.base.add(1);
+                assert_eq!(
+                    sum.read(),
+                    Value::int(41).expect("restored before the poll")
+                );
+                sum.write(Value::int(42).expect("immediate"));
+            }
+            Ok(())
+        }));
+        let base = vm::frame::push_entry(vm, function, &[Value::int(3).expect("immediate")])
+            .expect("frame");
+        vm.rt.th.request_poll(abi::Thread::POLL_SIGNAL);
+        // SAFETY: ENTER's two local slots are initialized, and the frame's header and
+        // argument were set by push_entry. The starting pc is the loop header of `f`.
+        let word = unsafe {
+            base.add(1).write(Value::UNBOUND);
+            base.add(2).write(Value::UNBOUND);
+            vm::frame::run_nested(vm, vm::frame::Start::At(code.at(HEADER)), base)
+        };
+        assert_eq!(Value::from_bits(word), Value::int(42).expect("poll ran"));
+        assert_eq!(source.all_entries(), 1);
+        assert_eq!(source_slot.untimed.get(), 0);
+        assert_eq!(source.exits(0), 0);
+        assert_eq!(target.exits(0), 1, "native continuation ran");
+        assert_eq!(target.all_entries(), 0, "the link is not a new entry");
+        assert_eq!(
+            target_slot.untimed.get(),
+            1,
+            "the link did not claim a slot"
+        );
     }
 }
 
@@ -1361,7 +1544,7 @@ fn entry_traces_recursion_limit() {
             ENTRY_FUNCTIONS,
         );
         // SAFETY: the fixture's thread is alive and nothing runs on it.
-        let before = unsafe { (*fixture.vm.thread_ptr()).depth };
+        let before = unsafe { (*fixture.interpreter.main_context_mut().thread_ptr()).depth };
         for k in 1..=3 {
             assert_eq!(
                 fixture.call("overflow", k),
@@ -1370,7 +1553,7 @@ fn entry_traces_recursion_limit() {
             );
         }
         // SAFETY: as above.
-        let after = unsafe { (*fixture.vm.thread_ptr()).depth };
+        let after = unsafe { (*fixture.interpreter.main_context_mut().thread_ptr()).depth };
         assert_eq!(after, before, "every frame popped on {driver:?}");
         assert_eq!(
             fixture.call("fib", 10),
@@ -1431,7 +1614,9 @@ fn linked_calls() {
             assert_eq!(fixture.call("mutual", 2000), 1000, "mutual on {at}");
             assert_eq!(fixture.call("deep", 300), 120_897, "deep on {at}");
             assert_eq!(fixture.call("tree", 18), 8361, "tree(18) on {at}");
-            fixture.engine().flush(&mut fixture.vm);
+            fixture
+                .engine()
+                .flush(fixture.interpreter.main_context_mut());
             assert_eq!(fixture.call("tree", 5), 15, "tree(5) after a flush on {at}");
             assert_eq!(
                 fixture.call("tree", 18),
@@ -1824,7 +2009,9 @@ fn retired_links() {
             "a retired root's links moved on {driver:?}: {stats:?}"
         );
         assert_eq!(fixture.call("run", 10), 65_536, "run(10) on {driver:?}");
-        fixture.engine().flush(&mut fixture.vm);
+        fixture
+            .engine()
+            .flush(fixture.interpreter.main_context_mut());
         assert_eq!(
             fixture.call("run", 8),
             12_288,
@@ -1894,7 +2081,9 @@ fn retired_loop_links() {
             "a retired loop root's links were moved or cut on {driver:?}: {stats:?}"
         );
         assert_eq!(fixture.call("run", 100), 24_133, "run(100) on {driver:?}");
-        fixture.engine().flush(&mut fixture.vm);
+        fixture
+            .engine()
+            .flush(fixture.interpreter.main_context_mut());
         assert_eq!(
             fixture.call("run", 200),
             111_587,

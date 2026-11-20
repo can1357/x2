@@ -1,7 +1,7 @@
 //! Leaving a trace (docs/contracts/jit-ir.md §5.3, §5.4, §7.3).
 //!
 //! This is the register state the exit handler saves, and [`x2_jit_exit`], which restores
-//! the exit's snapshot into x2 frames and tells the `J*` handler how to continue.
+//! the snapshot into x2 frames and selects a native continuation or driver exit word.
 //!
 //! **Sunk allocations** (jit-ir.md §5.6) are materialised first: every
 //! [`crate::trace::SunkRecord`] of the snapshot is allocated (rooted), its stores are replayed
@@ -17,10 +17,9 @@
 //! nothing: the step already published the boundary. Restoring never allocates and never runs
 //! Python.
 //!
-//! **Afterwards** the exit counts, a hot exit (the engine's `hotexit` count reached) is noted
-//! for a side trace, pending poll bits are serviced (otherwise the `J*` handler would re-enter
-//! the trace at once; a raise from the service makes the exit a raise), and the exit word is
-//! returned: `jit_api::EXIT_CONTINUE`, or `jit_api::EXIT_RAISE` for a raise exit.
+//! **Afterwards** an ordinary exit counts and a hot exit can start a side trace. Pending poll
+//! bits are serviced before resuming (`EXIT_RAISE` if the poll raised). A loop or link poll
+//! does not count and can resume at a guarded entry without leaving the native frame.
 
 use core::ptr::{NonNull, with_exposed_provenance_mut};
 
@@ -904,8 +903,17 @@ unsafe fn replay(
     }
 }
 
+/// The slow exit's result in `x0`/`x1` or `rax`/`rdx`.
+#[repr(C)]
+pub struct ExitResult {
+    /// The driver word, used only when there is no native continuation.
+    word: u64,
+    /// The guarded entry to jump to with the existing native frame, or null to leave it.
+    resume: *const u8,
+}
+
 /// The exit handler's Rust half (docs/contracts/jit-ir.md §7.4): restores exit `exitno` of
-/// trace `trace` from `state` and returns the exit word for the `J*` handler.
+/// trace `trace` from `state` and returns the continuation or driver word.
 ///
 /// An exit of a trace the thread's engine does not know (only corrupt state gets there)
 /// raises `SystemError` at the anchor the trace was entered from.
@@ -918,15 +926,16 @@ pub unsafe extern "C" fn x2_jit_exit(
     state: *const ExitState,
     trace: u32,
     exitno: u32,
-) -> u64 {
+) -> ExitResult {
+    let mut resume = core::ptr::null();
     // SAFETY: caller contract; the engine lives as long as the thread.
     let engine = unsafe { vm::jit_api::engine(th) }
         .and_then(|engine| engine.as_any().downcast_ref::<crate::Engine>());
     // SAFETY: caller contract.
     let state = unsafe { &*state };
-    if let Some(engine) = engine {
+    let word = if let Some(engine) = engine {
         // SAFETY: caller contract.
-        unsafe { engine.exit(th, state, trace, exitno) }
+        unsafe { engine.exit(th, state, trace, exitno, &mut resume) }
     } else {
         // SAFETY: caller contract; nothing else borrows the thread's state here.
         let vm = unsafe { VmThread::from_thread(th) };
@@ -934,7 +943,8 @@ pub unsafe extern "C" fn x2_jit_exit(
             .rt
             .raise(Exc::SystemError, "x2: JIT exit without a JIT engine");
         vm::jit_api::EXIT_RAISE
-    }
+    };
+    ExitResult { word, resume }
 }
 
 /// The flag a side trace's head sets in the exit number it passes `x2_jit_unsink_handler`
@@ -968,7 +978,7 @@ pub unsafe extern "C" fn x2_jit_unsink(
     if exitno & HEAD_ROOM != 0 {
         // The head's room check failed: the parent exit, before anything was written.
         // SAFETY: caller contract.
-        return unsafe { x2_jit_exit(th, state, trace, exitno & !HEAD_ROOM) };
+        return unsafe { x2_jit_exit(th, state, trace, exitno & !HEAD_ROOM) }.word;
     }
     // SAFETY: caller contract; the engine lives as long as the thread.
     let engine = unsafe { vm::jit_api::engine(th) }
@@ -978,7 +988,7 @@ pub unsafe extern "C" fn x2_jit_unsink(
         .filter(|parent| (exitno as usize) < parent.snapshots.len());
     let Some(parent) = parent else {
         // SAFETY: caller contract.
-        return unsafe { x2_jit_exit(th, state, trace, exitno) };
+        return unsafe { x2_jit_exit(th, state, trace, exitno) }.word;
     };
     // SAFETY: caller contract.
     let saved = unsafe { &*state };
@@ -1128,7 +1138,9 @@ pub unsafe extern "C" fn x2_jit_unsink(
             // SAFETY: caller contract.
             unsafe { barrier_written(th, saved, snapshot) };
             if let Some(engine) = engine {
-                engine.note_unsink(&parent, exitno);
+                // SAFETY: caller contract; the running attachment's counters are read locally.
+                let vm = unsafe { VmThread::from_thread_ref(th) };
+                engine.note_unsink(vm, &parent, exitno);
             }
             return 0;
         }
@@ -1137,7 +1149,7 @@ pub unsafe extern "C" fn x2_jit_unsink(
     // SAFETY: caller contract; nothing else borrows the interpreter state here.
     unsafe { VmThread::from_thread(th) }.rt.clear_exception();
     // SAFETY: caller contract.
-    unsafe { x2_jit_exit(th, state, trace, exitno) }
+    unsafe { x2_jit_exit(th, state, trace, exitno) }.word
 }
 
 #[cfg(test)]

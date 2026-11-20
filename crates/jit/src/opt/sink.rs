@@ -328,7 +328,7 @@ fn carrier_qualifies(buf: &IrBuf, refs: &[IrRef], loop_ref: IrRef, c: Carrier) -
             return true;
         }
         match op {
-            IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG => false,
+            IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG | IrOp::LREV => false,
             IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => {
                 load_loc(buf, ins).is_some_and(|loc| alias_at(buf, slot, loc, Some(r)) == Alias::No)
             }

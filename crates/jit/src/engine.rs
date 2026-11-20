@@ -66,8 +66,8 @@ use vm::code::Code;
 use vm::frame::kbase_of;
 use vm::function::Function;
 use vm::jit_api::{
-    AnchorKind, EXIT_CONTINUE, EXIT_RAISE, EntrySlot, JitEngine, JitThreadWords, NOT_ENTERED,
-    PatchError, RESTART, RecordSink, patch_anchor, unpatch_anchor,
+    AnchorKind, EXIT_CONTINUE, EXIT_RAISE, EntrySlot, JitEngine, NOT_ENTERED, PatchError, RESTART,
+    RecordSink, patch_anchor, unpatch_anchor,
 };
 use vm::state::{JIT_DUMP_ASM, JIT_DUMP_BC, JIT_DUMP_TRACE};
 use vm::{VmConfig, VmThread};
@@ -259,6 +259,18 @@ pub struct Stats {
     pub links_moved: u64,
     /// Retired roots whose entry was cut: links into them leave there (`cut_entry`).
     pub links_cut: u64,
+}
+
+impl Stats {
+    /// Events that can change a root's availability or the code at its native entry.
+    const fn link_changes(&self) -> [u64; 4] {
+        [
+            self.retired,
+            self.invalidated,
+            self.links_moved,
+            self.links_cut,
+        ]
+    }
 }
 
 /// A machine-code generation a flush retired while entries of it ran (docs/design/threads.md
@@ -769,7 +781,7 @@ struct State {
     stats: Stats,
 }
 
-/// The JIT engine of one thread; see the module docs.
+/// The JIT engine of one interpreter; see the module docs.
 pub struct Engine {
     /// The options.
     options: Options,
@@ -778,8 +790,6 @@ pub struct Engine {
     /// The largest [`crate::trace::ExitSnapshot::head_extent`] of every side trace assembled
     /// so far within `trace::HEAD_MARGIN_MAX`, never lowered (`JitEngine::stack_margin`).
     head_margin: Cell<u32>,
-    /// Set while tracing or monitoring is on.
-    inhibited: Cell<bool>,
     /// Cleared while the interpreter starts up (`JitEngine::set_recording_allowed`): trips
     /// start no recordings then.
     recording_allowed: Cell<bool>,
@@ -791,31 +801,10 @@ pub struct Engine {
     /// exit counters stay until those entries return ([`Engine::reap`]).
     retired: RefCell<Vec<RetiredGeneration>>,
     /// The part of `running` that belongs to parked threads: `running - parked` are the
-    /// running thread's own entries ([`JitEngine::switch_thread_words`]).
+    /// running thread's own entries ([`JitEngine::park_thread`]).
     parked: Cell<u32>,
     /// A flush is waiting for the running entries to return.
     flush_pending: Cell<bool>,
-    /// The anchor address the last exit resumed at (0: none): the next entry attempt there
-    /// runs the anchored instruction instead (LuaJIT's exit to `startins`), so an exit back to
-    /// the anchor always makes progress.
-    decline_once: Cell<usize>,
-    /// The anchor address and side trace that the next entry attempt there enters instead of
-    /// the anchor's trace: set by an exit inside inlined generator bodies whose side trace
-    /// starts after the restore (docs/contracts/jit.md §10.5).
-    redirect: Cell<Option<(usize, u32)>>,
-    /// A root loop trace (id, loop BASE) that left at its `POLL` only to service a poll: its
-    /// next entry there continues the same run (no entry, measurement or decline counted;
-    /// §10.5 "Determinism").
-    poll_resume: Cell<Option<(u32, usize)>>,
-    /// The root trace (id, BASE) whose run [`JitEngine::enter`] is measuring now.
-    measured: Cell<Option<(u32, usize)>>,
-    /// Slow exits taken while an exit serviced a poll ([`Engine::service_poll`]): the Python
-    /// it runs (finalizers, weak-reference callbacks, signal handlers, other threads) is not
-    /// part of the measured run around it.
-    serviced_exits: Cell<u64>,
-    /// Unsink calls counted against measured runs so far ([`Engine::note_unsink`]): a run
-    /// charges those it made ([`UNSINK_PICOS`]).
-    unsinks: Cell<u64>,
     /// Slow entries of entry traces from interpreted callers, by the caller's resume address
     /// ([`Engine::note_interpreted_call`]).
     caller_hits: RefCell<WordMap<usize, u32>>,
@@ -896,7 +885,6 @@ impl core::fmt::Debug for Engine {
         f.debug_struct("Engine")
             .field("options", &self.options)
             .field("stats", &self.stats())
-            .field("inhibited", &self.inhibited.get())
             .field("running", &self.running())
             .finish_non_exhaustive()
     }
@@ -991,18 +979,11 @@ impl Engine {
                 stats: Stats::default(),
             }),
             head_margin: Cell::new(0),
-            inhibited: Cell::new(false),
             recording_allowed: Cell::new(true),
             generation: RefCell::new(Rc::default()),
             retired: RefCell::new(Vec::new()),
             parked: Cell::new(0),
             flush_pending: Cell::new(false),
-            decline_once: Cell::new(0),
-            redirect: Cell::new(None),
-            poll_resume: Cell::new(None),
-            serviced_exits: Cell::new(0),
-            measured: Cell::new(None),
-            unsinks: Cell::new(0),
             caller_hits: RefCell::new(WordMap::default()),
             unoptimized_trips: RefCell::new(WordMap::default()),
             rng: Cell::new(options.seed | 1),
@@ -1028,10 +1009,10 @@ impl Engine {
     /// The engine registered for `vm`, if it is an [`Engine`].
     ///
     /// # Safety
-    /// The caller does not drop `vm` or replace its engine while it uses the result.
+    /// The caller does not drop `vm`'s interpreter or replace its engine while using the result.
     pub unsafe fn of<'a>(vm: &VmThread) -> Option<&'a Self> {
         let engine = vm.jit_engine_ptr()?;
-        // SAFETY: a registered engine is a live box owned by the thread (caller contract).
+        // SAFETY: a registered engine is a live box owned by the interpreter (caller contract).
         unsafe { &*engine.as_ptr() }.as_any().downcast_ref()
     }
 
@@ -1417,11 +1398,6 @@ impl Engine {
             .map_or(0, McodeArea::used)
     }
 
-    /// Whether tracing currently keeps traces from being entered or started.
-    pub const fn is_inhibited(&self) -> bool {
-        self.inhibited.get()
-    }
-
     /// The address of trace `trace_id`'s exit hot counters (`exits` of them, each armed with
     /// the `hotexit` count), for its fast exit blocks: the memory stays until the next flush.
     /// May be called while the trace is being assembled.
@@ -1462,21 +1438,57 @@ impl Engine {
             .map(Cell::get)
     }
 
-    /// Makes the next entry of root loop `trace` at its loop BASE `base` continue the run its
-    /// `POLL` exit just ended (§10.5 "Determinism"): a measured run's `JitEngine::enter`
-    /// enters it again itself; after a fast entry the interpreter enters it again through the
-    /// slot at once, so that entry's count is given back now; an engine entry is uncounted.
-    fn continue_after_poll(&self, trace: &Trace, base: *mut Value) {
-        let key = (trace.id, base.addr());
-        if self.measured.get() != Some(key)
-            && let Some(slot) = &trace.slot
-            && slot.untimed.get() > 0
+    /// Finds the guarded native entry a loop or link poll can resume in the same native
+    /// frame. Servicing the poll can run Python, change stack limits, or allow another thread
+    /// to retire a root, unlink a side trace or flush the generation.
+    fn poll_destination(
+        &self,
+        source: &Trace,
+        (id, offset): (u32, u32),
+        vm: &VmThread,
+        base: *mut Value,
+        link_changes: [u64; 4],
+    ) -> Option<*const u8> {
+        let th = vm.rt.thread();
+        let pc = source.code.at(offset);
+        if th.pc != pc
+            || th.base != base
+            || vm.jit_local.inhibited.get()
+            || self.flush_pending.get()
+            || source.generation.retired.get()
         {
-            slot.untimed.set(slot.untimed.get() + 1);
-            slot.entries.set(slot.entries.get().saturating_sub(1));
-            return;
+            return None;
         }
-        self.poll_resume.set(Some(key));
+        let state = self.state.borrow();
+        let dest = state.traces.get(&id)?;
+        if dest.code != source.code || dest.anchor != offset {
+            return None;
+        }
+        let mut child = source;
+        while let Some(parent) = child.parent {
+            let up = state.traces.get(&parent.trace)?;
+            if up.linked.get(parent.exit as usize)?.get() != child.id {
+                return None;
+            }
+            child = up;
+        }
+        // A baked link can still reach an already-retired root. Follow it as-is unless
+        // servicing the poll could have changed one of these roots or patched its entry.
+        if state.stats.link_changes() != link_changes
+            && (state.anchors.get(&pc.addr())?.trace != id
+                || (child.id != id
+                    && state
+                        .anchors
+                        .get(&child.code.at(child.anchor).addr())?
+                        .trace
+                        != child.id))
+        {
+            return None;
+        }
+        let (top, frames) = dest.floor.get();
+        (base.wrapping_add(top as usize) <= th.stack_end
+            && th.depth.saturating_add(frames) <= th.recursion_limit())
+        .then_some(dest.entry)
     }
 
     /// Whether exit `exitno` of trace `trace_id` has a fast exit block.
@@ -1982,10 +1994,7 @@ impl Engine {
         {
             return false;
         }
-        !code
-            .canon()
-            .get(offset as usize)
-            .is_some_and(|ins| matches!(ins.op(), Some(Op::YIELD | Op::SEND | Op::WIDE)))
+        !anchorless(code, offset)
     }
 
     /// Arms a stitch point at the resume pc of the caller of the frame at `base`, which a
@@ -2195,7 +2204,7 @@ impl Engine {
         }
         // A trace on the native stack (a `CALLG` step, or Python a helper runs) would resume
         // in machine code and leave the recording elsewhere than its start: no trips then.
-        if self.inhibited.get()
+        if vm.jit_local.inhibited.get()
             || self.flush_pending.get()
             || self.running() > self.parked.get()
             || !self.recording_allowed.get()
@@ -2579,9 +2588,9 @@ impl Engine {
             frames: Cell::new(0),
             untimed: Cell::new(0),
             entry: kind == AnchorKind::Entry,
+            trace: true,
             entries: Cell::new(0),
             running: core::ptr::from_ref(&generation.running),
-            decline: &raw const self.decline_once,
             flush_pending: core::ptr::from_ref(&generation.retired),
             direct: (!self.options.knobs.nodirect).then(direct_entry),
         }));
@@ -3168,6 +3177,7 @@ impl Engine {
         state: &ExitState,
         id: u32,
         exitno: u32,
+        resume: &mut *const u8,
     ) -> u64 {
         let current = self.state.borrow().traces.get(&id).cloned();
         let retired = current.is_none();
@@ -3214,7 +3224,7 @@ impl Engine {
         }
         // An exit taken only because a poll is pending: a fast exit block that diverted to
         // this handler with its hot count not run down to zero (it tests the poll word's
-        // trace bits), or a root loop's `POLL` at the loop header. When a signal, a GIL
+        // trace bits), or a `POLL` at a loop header or a same-frame link. When a signal, a GIL
         // hand-off or overdue collector work arrives depends on the OS or the allocator's
         // schedule (which the code cache's hits change), not on the program: such an exit
         // feeds no counter, no hot exit, no retirement and no run model (§10.5
@@ -3227,13 +3237,23 @@ impl Engine {
         let diverted = polled
             && self.has_fast_block(id, exitno)
             && self.exit_counter(id, exitno).is_some_and(|left| left != 0);
-        let at_poll = polled
+        // The link's wide stores share its poll stub. If one needs to box a big int, the
+        // link would have left even without a poll, so the tail exit still counts.
+        let link_poll = polled
+            && snapshot.kind == ExitKind::LinkPoll
+            && snapshot
+                .entries
+                .iter()
+                .filter(|entry| entry.ty == crate::trace::BoxType::Wide)
+                // SAFETY: these are the exiting trace's saved registers and spills.
+                .all(|entry| Value::int(unsafe { state.raw(entry.loc) }.cast_signed()).is_some());
+        let loop_poll = polled
             && trace.parent.is_none()
             && trace.kind == AnchorKind::Loop
             && snapshot.frames.is_empty()
             && snapshot.generators.is_empty()
             && snapshot.pc == trace.anchor;
-        if diverted || at_poll {
+        if diverted || loop_poll || link_poll {
             if snapshot.kind != ExitKind::Sync {
                 let code = if trace.tail.get() == Some(exitno) {
                     trace.tail_code.get().unwrap_or(trace.code)
@@ -3248,15 +3268,31 @@ impl Engine {
             if snapshot.kind == ExitKind::Raise {
                 return EXIT_RAISE;
             }
-            // (A fast block never resumes at the root's anchor, and a `POLL` exit there ran a
-            // whole iteration: progress without `decline_once`.)
+            let dest = if link_poll {
+                trace.link_poll_target.get()
+            } else {
+                loop_poll.then_some(trace.id)
+            };
+            let continuation = dest.map(|id| {
+                (
+                    id,
+                    vm::gil::current_thread_state(),
+                    self.state.borrow().stats.link_changes(),
+                )
+            });
             // SAFETY: caller contract; nothing else borrows the interpreter state here.
             let vm = unsafe { VmThread::from_thread(th) };
-            if vm.rt.th.pending_poll() != 0 && !self.service_poll(vm) {
+            if vm.rt.thread().pending_poll() != 0 && !Self::service_poll(vm) {
                 return EXIT_RAISE;
             }
-            if at_poll {
-                self.continue_after_poll(&trace, state.base());
+            // A loop or link poll restarts at the destination's guards without making
+            // another interpreter entry (including through a fast slot) or ending this run.
+            if let Some((id, thread, changes)) = continuation
+                && thread == vm::gil::current_thread_state()
+                && let Some(entry) =
+                    self.poll_destination(&trace, (id, snapshot.pc), vm, state.base(), changes)
+            {
+                *resume = entry;
             }
             return EXIT_CONTINUE;
         }
@@ -3364,6 +3400,9 @@ impl Engine {
         {
             let mut stats = self.state.borrow_mut();
             stats.stats.exits += 1;
+            // SAFETY: caller contract; this only updates the running attachment's counter.
+            let local = unsafe { &VmThread::from_thread_ref(th).jit_local };
+            local.trace_exits.set(local.trace_exits.get() + 1);
             if hot {
                 stats.stats.hot_exits += 1;
             }
@@ -3469,7 +3508,7 @@ impl Engine {
         // at a `YIELD` re-entered itself for good).
         let root = self.root_of(&trace);
         if snapshot.frames.is_empty() && resume == root.code.at(root.anchor) {
-            self.decline_once.set(resume.addr());
+            vm.jit_local.decline_once.set(resume.addr());
         }
         // A side trace's guard at its own start that fails on a value its recording did not
         // see (another receiver class at a polymorphic header) grows a side trace there in
@@ -3539,7 +3578,7 @@ impl Engine {
                 && let Some(side) = trace.linked.get(exitno as usize).map(Cell::get)
                 && side != 0
             {
-                self.redirect.set(Some((anchor.addr(), side)));
+                vm.jit_local.redirect.set(Some((anchor.addr(), side)));
             }
             let side = (recordable || restore_side)
                 && trace.kind == AnchorKind::Loop
@@ -3591,9 +3630,9 @@ impl Engine {
             // the exit waits `RETURN_REARM` more exits instead of recording an abort
             // (json_encode's `quote` returns into a generator expression and into `encode`,
             // whose `return quote(value)` returns into two generator expressions). A
-            // continuation that can never be armed (a `YIELD`, a blacklisted word, a native
-            // caller) does not wait (`waits_for_continuation`): the side trace is tried, and
-            // its aborts give the exit up as anywhere else.
+            // continuation that can never be armed does not wait (`waits_for_continuation`):
+            // the side trace can pop the frame and exit at an anchorless caller word, or
+            // give up if no return link is possible.
             let waits = returns
                 && resume == anchor
                 // SAFETY: the exit restored and published the returning frame at its BASE.
@@ -3608,7 +3647,14 @@ impl Engine {
                     // SAFETY: the exit restored and published the returning frame at its BASE.
                     unsafe { self.arm_return_continuation(state.base(), Some(trace.code)) };
                 }
-                self.start_side(vm, &trace, exitno, snapshot, resume, false);
+                self.start_side(
+                    vm,
+                    &trace,
+                    exitno,
+                    snapshot,
+                    resume,
+                    returns && resume == anchor,
+                );
             }
         } else if counter.get() >= self.options.hotexit && restore_side {
             // An exit inside inlined generator bodies resuming at the consumer's `ITER_NEXT`
@@ -3662,7 +3708,7 @@ impl Engine {
                 }
             }
         }
-        if vm.rt.th.pending_poll() != 0 && !self.service_poll(vm) {
+        if vm.rt.thread().pending_poll() != 0 && !Self::service_poll(vm) {
             return EXIT_RAISE;
         }
         EXIT_CONTINUE
@@ -3672,12 +3718,10 @@ impl Engine {
     /// When a poll arrives depends on the allocator's schedule or the OS, so the slow exits
     /// of the Python it runs are kept out of the measured run around the exit, as the poll's
     /// own exit is (§10.5 "Determinism").
-    fn service_poll(&self, vm: &mut VmThread) -> bool {
-        let exits = || self.state.borrow().stats.exits;
-        let before = exits();
+    fn service_poll(vm: &mut VmThread) -> bool {
+        let before = vm.jit_local.trace_exits.get();
         let serviced = vm.service_eval_breaker().is_ok();
-        self.serviced_exits
-            .set(self.serviced_exits.get() + exits().saturating_sub(before));
+        vm.jit_local.trace_exits.set(before);
         serviced
     }
 
@@ -3754,9 +3798,15 @@ impl Engine {
         let room = unsafe {
             let th = &*th;
             base.wrapping_add(side.room().max(top) as usize) <= th.stack_end
-                && th.depth.saturating_add(side.max_frames.get().max(frames)) <= th.recursion_limit
+                && th.depth.saturating_add(side.max_frames.get().max(frames))
+                    <= th.recursion_limit()
         };
-        if self.inhibited.get() || self.flush_pending.get() || !room {
+        // SAFETY: caller contract: `th` is the running thread.
+        let inhibited = unsafe { VmThread::from_thread_ref(th) }
+            .jit_local
+            .inhibited
+            .get();
+        if inhibited || self.flush_pending.get() || !room {
             self.count(|stats| &mut stats.declined);
             return NOT_ENTERED;
         }
@@ -3779,8 +3829,9 @@ impl Engine {
     /// the tail of a trace that links into other machine code, and not an exit of another
     /// tree the run linked into: a linked run's model covers its own pass only, so what the
     /// code it links to costs or saves is that tree's account.
-    pub(crate) fn note_unsink(&self, trace: &Rc<Trace>, exitno: u32) {
-        let Some((measured, _)) = self.measured.get() else {
+    pub(crate) fn note_unsink(&self, vm: &VmThread, trace: &Rc<Trace>, exitno: u32) {
+        let local = &vm.jit_local;
+        let Some(measured) = local.measured.get() else {
             return;
         };
         let linked = trace
@@ -3789,7 +3840,7 @@ impl Engine {
             .is_none_or(|side| side.get() != 0);
         let links_on = trace.tail.get() == Some(exitno) && trace.self_link.get();
         if !linked && !links_on && self.root_of(trace).id == measured {
-            self.unsinks.set(self.unsinks.get() + 1);
+            local.unsinks.set(local.unsinks.get() + 1);
         }
     }
 
@@ -4188,7 +4239,7 @@ impl Engine {
             || linked
             || at_anchor
             || self.options.knobs.noside
-            || self.inhibited.get()
+            || vm.jit_local.inhibited.get()
             || self.flush_pending.get()
         {
             return;
@@ -4249,7 +4300,7 @@ impl Engine {
             latch: core::ptr::null(),
             // The loop frame's BASE: the slow restore published the innermost inlined frame,
             // which the side trace keeps virtual.
-            base: vm.rt.th.base.wrapping_sub(
+            base: vm.rt.thread().base.wrapping_sub(
                 snapshot
                     .frames
                     .last()
@@ -4402,6 +4453,13 @@ pub(crate) const fn kind_name(kind: AnchorKind) -> &'static str {
         AnchorKind::Entry => "entry",
         AnchorKind::Stitch => "stitch",
     }
+}
+
+/// Whether this canonical instruction cannot carry a trace anchor (`vm::jit_api::patch_anchor`).
+pub(crate) fn anchorless(code: Gc<Code>, offset: u32) -> bool {
+    code.canon()
+        .get(offset as usize)
+        .is_some_and(|ins| matches!(ins.op(), Some(Op::YIELD | Op::SEND | Op::WIDE)))
 }
 
 /// The code and word offset the frame at `base` returns to: its caller's resume point, when
@@ -4571,20 +4629,22 @@ impl JitEngine for Engine {
             // SAFETY: caller contract.
             return unsafe { self.enter_armed(th, pc, base) };
         };
-        if let Some((at, side)) = self.redirect.get()
+        // SAFETY: caller contract. The local borrow ends before entering native code.
+        let local = unsafe { &VmThread::from_thread_ref(th).jit_local };
+        if let Some((at, side)) = local.redirect.get()
             && at == pc.addr()
         {
-            self.redirect.set(None);
-            if self.decline_once.get() == pc.addr() {
-                self.decline_once.set(0);
+            local.redirect.set(None);
+            if local.decline_once.get() == pc.addr() {
+                local.decline_once.set(0);
             }
             if let Some(side) = self.trace(side) {
                 // SAFETY: caller contract.
                 return unsafe { self.enter_redirected(th, &side, base) };
             }
         }
-        if self.decline_once.get() == pc.addr() {
-            self.decline_once.set(0);
+        if local.decline_once.get() == pc.addr() {
+            local.decline_once.set(0);
             self.count(|stats| &mut stats.declined);
             return NOT_ENTERED;
         }
@@ -4594,10 +4654,10 @@ impl JitEngine for Engine {
         let room = unsafe {
             let th = &*th;
             base.wrapping_add(trace.room() as usize) <= th.stack_end
-                && th.depth.saturating_add(trace.max_frames.get()) <= th.recursion_limit
+                && th.depth.saturating_add(trace.max_frames.get()) <= th.recursion_limit()
         };
         let stressed = self.options.stress && self.random() & 1 == 0;
-        if self.inhibited.get() || self.flush_pending.get() || !room || stressed {
+        if local.inhibited.get() || self.flush_pending.get() || !room || stressed {
             self.count(|stats| &mut stats.declined);
             return NOT_ENTERED;
         }
@@ -4608,29 +4668,22 @@ impl JitEngine for Engine {
             // SAFETY: the frame at `base` was just entered, its header complete.
             unsafe { self.note_interpreted_call(base) };
         }
-        // The entry right after a `POLL` exit of an unmeasured run continues that run
-        // (`continue_after_poll`): not an entry of its own, and not measured.
-        let key = (trace.id, base.addr());
-        let continued = self.poll_resume.take() == Some(key);
-        if !continued {
-            trace.entries.set(trace.entries.get() + 1);
-            self.count(|stats| &mut stats.entries);
-        }
+        trace.entries.set(trace.entries.get() + 1);
+        self.count(|stats| &mut stats.entries);
         let running = &trace.generation.running;
         running.set(running.get() + 1);
         // A trace that proved itself is not measured for a while (`note_run`): those entries
         // normally go through its fast-entry slot without reaching the engine. A measured run
         // counts its slow exits and, for a `for` loop, its iterations.
         let untimed = trace.slot.as_ref().map_or(0, |slot| slot.untimed.get());
-        let began = (untimed == 0 && !continued).then(|| {
+        let began = (untimed == 0).then(|| {
             (
-                self.state.borrow().stats.exits,
-                self.serviced_exits.get(),
+                local.trace_exits.get(),
                 // SAFETY: `base` is the anchor's live frame (caller contract).
                 unsafe { loop_progress(&trace, base) },
             )
         });
-        let unsunk = self.unsinks.get();
+        let unsunk = local.unsinks.get();
         // Read now: the run may suspend or leave the frame.
         let item_run = began.is_some()
             && trace.kind == AnchorKind::Loop
@@ -4639,39 +4692,18 @@ impl JitEngine for Engine {
             && FrameInfo::from_value(unsafe { base.offset(INFO_SLOT).read() }).flags()
                 & vm::generator::INFO_FEED_RESUMER
                 == 0;
-        let outer = self.measured.replace(began.is_some().then_some(key));
+        let outer = local.measured.replace(began.is_some().then_some(trace.id));
         // SAFETY: the trace's code is committed and stays mapped while `running` is
         // non-zero; `th`/`base` are the anchor's frame (caller contract), `kbase` its K base.
-        let mut word = unsafe { x2_jit_enter(th, base, trace.entry, kbase_of(base)) };
-        // A measured run that left at its `POLL` only to service a poll goes on as the same
-        // run (§10.5 "Determinism").
-        loop {
-            // SAFETY: caller contract: `th` is the running thread.
-            let here = unsafe { (*th).pc == pc && (*th).base == base };
-            if word != EXIT_CONTINUE
-                || self.poll_resume.get() != Some(key)
-                || !here
-                || self.inhibited.get()
-                || self.flush_pending.get()
-            {
-                break;
-            }
-            self.poll_resume.set(None);
-            // SAFETY: as above.
-            word = unsafe { x2_jit_enter(th, base, trace.entry, kbase_of(base)) };
-        }
-        self.measured.set(outer);
+        let word = unsafe { x2_jit_enter(th, base, trace.entry, kbase_of(base)) };
+        // SAFETY: the native activation returned; the caller owns this thread block.
+        let local = unsafe { &VmThread::from_thread_ref(th).jit_local };
+        local.measured.set(outer);
         running.set(running.get() - 1);
         match began {
-            Some((exits, serviced, progress)) => {
+            Some((exits, progress)) => {
                 // (Not the exits of Python run by the polls serviced meanwhile.)
-                let slow = self
-                    .state
-                    .borrow()
-                    .stats
-                    .exits
-                    .saturating_sub(exits)
-                    .saturating_sub(self.serviced_exits.get() - serviced);
+                let slow = local.trace_exits.get().saturating_sub(exits);
                 // The iterations of a `for` loop whose iterator stayed the same object.
                 // SAFETY: as above; the frame is still live (a run returns to its anchor's
                 // frame or leaves it through an exit that published it).
@@ -4692,10 +4724,9 @@ impl JitEngine for Engine {
                 let resume = (word == EXIT_CONTINUE && left_base == base && left.addr() >= first)
                     .then(|| u32::try_from((left.addr() - first) / size_of::<Ins>()).ok())
                     .flatten();
-                let unsunk = self.unsinks.get().saturating_sub(unsunk);
+                let unsunk = local.unsinks.get().saturating_sub(unsunk);
                 self.note_run(&trace, resume, slow, unsunk, iterations);
             }
-            None if continued => {}
             None => {
                 if let Some(slot) = &trace.slot {
                     slot.untimed.set(untimed.saturating_sub(1));
@@ -4733,18 +4764,22 @@ impl JitEngine for Engine {
     }
 
     fn inhibit(&self, vm: &mut VmThread) {
-        self.inhibited.set(true);
+        vm.jit_local.inhibited.set(true);
         if let Some(compiler) = self.compiler.get() {
             compiler.abort(self, vm, Abort("tracing started"));
         }
     }
 
-    fn resume(&self, _vm: &mut VmThread) {
-        self.inhibited.set(false);
+    fn resume(&self, vm: &mut VmThread) {
+        vm.jit_local.inhibited.set(false);
     }
 
     fn stack_margin(&self) -> usize {
         self.head_margin.get() as usize
+    }
+
+    fn has_running_trace(&self) -> bool {
+        self.running() > self.parked.get()
     }
 
     fn report_roots(&self, roots: &mut Roots<'_>, explicit: bool) {
@@ -4768,6 +4803,9 @@ impl JitEngine for Engine {
         // Each part names itself to the verifier's search for a bad root.
         for trace in state.traces.values() {
             roots.object(trace.code.as_ptr());
+            if let Some(code) = trace.tail_code.get() {
+                roots.object(code.as_ptr());
+            }
             if !weak {
                 roots.values(&trace.roots);
             }
@@ -4791,6 +4829,9 @@ impl JitEngine for Engine {
             .flat_map(|old| old.traces.iter())
         {
             roots.object(trace.code.as_ptr());
+            if let Some(code) = trace.tail_code.get() {
+                roots.object(code.as_ptr());
+            }
             roots.values(&trace.roots);
             roots.label(|_| format!("retired JIT trace {}'s code object or constants", trace.id));
         }
@@ -4844,30 +4885,78 @@ impl JitEngine for Engine {
         }
     }
 
-    fn switch_thread_words(&self, out: &mut JitThreadWords, incoming: &mut JitThreadWords) {
-        // Words: the decline anchor, the redirect (anchor, side trace, set flag), tracing
-        // inhibition, the thread's own trace entries; 6 and 7 belong to the baseline tier.
-        let mine = self.running() - self.parked.get();
-        let (anchor, side, set) = match self.redirect.get() {
-            Some((anchor, side)) => (anchor as u64, u64::from(side), 1),
-            None => (0, 0, 0),
+    fn park_thread(&self, vm: &VmThread) {
+        let local = &vm.jit_local;
+        debug_assert!(local.parked_trace.get().is_none());
+        debug_assert!(local.parked_trace_overflow.borrow().is_empty());
+        let park = |generation: &Generation| {
+            let running = generation.running.get();
+            let mine = running - generation.parked.get();
+            if mine == 0 {
+                return;
+            }
+            generation.parked.set(running);
+            let entries = (core::ptr::from_ref(generation).addr(), mine);
+            if local.parked_trace.get().is_none() {
+                local.parked_trace.set(Some(entries));
+            } else {
+                local.parked_trace_overflow.borrow_mut().push(entries);
+            }
+            self.parked.set(self.parked.get() + mine);
         };
-        out[0] = self.decline_once.get() as u64;
-        out[1] = anchor;
-        out[2] = side;
-        out[3] = set;
-        out[4] = u64::from(self.inhibited.get());
-        out[5] = u64::from(mine);
-        let returning = incoming[5] as u32;
-        self.parked.set(self.parked.get() + mine - returning);
-        self.decline_once.set(incoming[0] as usize);
-        self.redirect
-            .set((incoming[3] != 0).then_some((incoming[1] as usize, incoming[2] as u32)));
-        self.inhibited.set(incoming[4] != 0);
-        if let Some(tier) = &self.baseline {
-            let (mine, theirs) = (&mut out[6..8], &incoming[6..8]);
-            tier.switch_thread_words(mine, theirs);
+        park(&self.generation.borrow());
+        for old in self.retired.borrow().iter() {
+            park(&old.generation);
         }
+        if let Some(tier) = &self.baseline {
+            tier.park_thread(local);
+        }
+    }
+
+    fn resume_thread(&self, vm: &VmThread) {
+        let local = &vm.jit_local;
+        if let Some(first) = local.parked_trace.take() {
+            let current = self.generation.borrow();
+            let retired = self.retired.borrow();
+            let resume = |(identity, count)| {
+                let generation: &Generation = if Rc::as_ptr(&current).addr() == identity {
+                    &current
+                } else {
+                    &retired
+                        .iter()
+                        .find(|old| Rc::as_ptr(&old.generation).addr() == identity)
+                        .expect("parked activations keep their generation alive")
+                        .generation
+                };
+                generation.parked.set(generation.parked.get() - count);
+                self.parked.set(self.parked.get() - count);
+            };
+            resume(first);
+            for entries in local.parked_trace_overflow.borrow_mut().drain(..) {
+                resume(entries);
+            }
+        }
+        if let Some(tier) = &self.baseline {
+            tier.resume_thread(local);
+        }
+    }
+
+    fn after_fork_child(&self, vm: &VmThread) {
+        debug_assert!(vm.jit_local.parked_trace.get().is_none());
+        let discard = |generation: &Generation| {
+            generation
+                .running
+                .set(generation.running.get() - generation.parked.take());
+        };
+        discard(&self.generation.borrow());
+        for old in self.retired.borrow().iter() {
+            discard(&old.generation);
+        }
+        self.parked.set(0);
+        if let Some(tier) = &self.baseline {
+            tier.after_fork_child(&vm.jit_local);
+        }
+        self.release_pending();
     }
 
     fn is_recording(&self) -> bool {

@@ -242,11 +242,23 @@ fields! {
     /// The handled exception of a generator's own entry (`GenCore.exc.value`): `None` unless
     /// the object was suspended inside an `except` clause.
     64 GenExc "gen.exc" 104 Val false,
+    /// The list sort's mutation sentinel: stores must not bypass it while set.
+    65 ListSorting "list.sorting" 40 U8 true,
+    /// The start value of an exact slice.
+    66 SliceStart "slice.start" 16 Val true,
+    /// The stop value of an exact slice.
+    67 SliceStop "slice.stop" 24 Val true,
+    /// The step value of an exact slice.
+    68 SliceStep "slice.step" 32 Val true,
 }
 
 const _: () = {
     use objects::bytes::{ByteArray, Bytes};
 
+    assert!(Field::ListSorting.offset() as usize == objects::list::List::SORTING_OFFSET);
+    assert!(Field::SliceStart.offset() as usize == objects::slice::Slice::START_OFFSET);
+    assert!(Field::SliceStop.offset() as usize == objects::slice::Slice::STOP_OFFSET);
+    assert!(Field::SliceStep.offset() as usize == objects::slice::Slice::STEP_OFFSET);
     assert!(Field::BytesLen.offset() as usize == Bytes::LEN_OFFSET);
     assert!(Field::BytesData.offset() as usize == Bytes::DATA_OFFSET);
     assert!(Field::ByteArrayLen.offset() as usize == ByteArray::LEN_OFFSET);

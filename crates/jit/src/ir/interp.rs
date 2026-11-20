@@ -742,6 +742,18 @@ impl Machine<'_> {
                 self.store(op, ins)?;
                 0
             }
+            IrOp::LREV => {
+                let (mut lo, mut hi) = (self.val(ins.ref1())?, self.val(ins.ref2())?);
+                while hi.saturating_sub(lo) > 8 {
+                    hi -= 8;
+                    let first = self.env.load(lo, Width::W64);
+                    let last = self.env.load(hi, Width::W64);
+                    self.env.store(lo, Width::W64, last);
+                    self.env.store(hi, Width::W64, first);
+                    lo += 8;
+                }
+                0
+            }
             IrOp::OBAR => {
                 let owner = self.val(ins.ref1())?;
                 self.env.barrier(owner);
@@ -1114,6 +1126,8 @@ impl Machine<'_> {
             (17..=20, 16) => Some(a),
             (16, 17) => Some(a as i32 as i64 as u64),
             (16, 18) => Some(a & 0xffff_ffff),
+            (16, 19) => Some(a & 0xffff),
+            (16, 20) => Some(a & 0xff),
             _ => return Err(error(r, format!("bad CONV mode {mode:#x}"))),
         })
     }

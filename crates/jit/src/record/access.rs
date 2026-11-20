@@ -44,11 +44,11 @@ const FUNC_OFFSET: i64 = FUNC_SLOT as i64 * 8;
 // ── shared building blocks (also used by `calls` and `iter`) ────────────────────────────
 
 /// The runtime of the thread being recorded.
-pub(super) fn runtime<'a>(rec: &Recorder) -> &'a Rt {
+pub(super) const fn runtime<'a>(rec: &Recorder) -> &'a Rt {
     // SAFETY: `before` stored the running handler's state, whose thread is the recording's
     // and outlives the recording; the recorder only reads the runtime while the interpreter
     // is stopped between two instructions.
-    unsafe { &*rec.st().th.cast::<Rt>() }
+    unsafe { Rt::from_thread_ref(rec.st().th) }
 }
 
 /// A `u32` constant.
@@ -1606,7 +1606,7 @@ fn latin1_str_item(rec: &mut Recorder, receiver: IrRef, key: Key) -> RecResult<I
         conv_mode(IrType::U8, IrType::I64),
     )?;
     // The rooted cache is filled with exact one-character strs at startup.
-    let address = runtime(rec).consts.latin1_chars.as_ptr() as usize;
+    let address = runtime(rec).shared().consts.latin1_chars.as_ptr() as usize;
     // The optimiser folds the length, width and unit of a str loaded from it (`opt::mem`).
     rec.ir().note_char_table(address as u64);
     let table = kptr(rec, address)?;
@@ -1618,7 +1618,7 @@ fn latin1_str_item(rec: &mut Recorder, receiver: IrRef, key: Key) -> RecResult<I
 /// Keep the original str ref in its slot so other users and side exits still see the
 /// actual cached object.
 pub(super) fn cached_latin1_unit(rec: &mut Recorder, item: IrRef) -> Option<IrRef> {
-    let table = runtime(rec).consts.latin1_chars.as_ptr() as u64;
+    let table = runtime(rec).shared().consts.latin1_chars.as_ptr() as u64;
     let ir = rec.ir();
     let load = ir.get(item)?;
     if load.op() != IrOp::ALOAD || load.t.base() != IrType::STR {
@@ -1694,18 +1694,56 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return Ok(());
     }
     if let Some(slice) = Gc::<objects::slice::Slice>::downcast(key) {
-        // A slice object key (a constant `[:]` too): `item_slice` checks the container and
-        // parts itself.
+        // Exact short unit slices copy inline; the helper handles the remaining shapes.
         let receiver = value_ref(rec, insn.b)?;
         let key_ref = key_operand(rec, insn, key, constant)?;
         if reversed_fresh_copy(rec, insn, receiver, key_ref)? {
             return Ok(());
         }
-        let value = helpers::call(rec, helpers::ITEM_SLICE, &[receiver, key_ref])?;
-        let unbound = kval(rec, Value::UNBOUND)?;
-        rec.guard(IrOp::NE, value, unbound)?;
+        let (start, stop, step) = objects::slice::parts(slice);
+        if constant
+            && is_unit_step(step)
+            && list::unit_part(start)
+            && list::unit_part(stop)
+            && let Some((seq, len)) = sequence(object)
+        {
+            let a = rec.constant(start)?;
+            let b = rec.constant(stop)?;
+            let value = if let Some(count) = small_slice_count(start, stop, len) {
+                copy_unit_slice(rec, seq, receiver, len, count, [(a, start), (b, stop)])?
+            } else {
+                item_slice(rec, receiver, key_ref)?
+            };
+            rec.set(insn.a, value);
+            if step.is_none() {
+                let source = SliceSource {
+                    seq: (insn.b, receiver),
+                    start: (None, a),
+                    stop: (None, b),
+                };
+                rec.set_fresh(value, insn.a, FreshKind::Slice(source));
+            }
+            return Ok(());
+        }
+        let value = if !constant
+            && is_unit_step(step)
+            && list::unit_part(start)
+            && list::unit_part(stop)
+            && let Some((seq, len)) = sequence(object)
+            && let Some(count) = small_slice_count(start, stop, len)
+        {
+            let key = slice_typed(rec, key_ref, IrType::OBJ)?;
+            guard_type_is(rec, key, runtime(rec).ty(BuiltinType::Slice))?;
+            let actual = rec.emit(IrOp::FLOAD, IrType::VAL, key.0, Field::SliceStep as u16)?;
+            let expected = kval(rec, step)?;
+            rec.guard(IrOp::EQ, actual, expected)?;
+            let a = rec.emit(IrOp::FLOAD, IrType::VAL, key.0, Field::SliceStart as u16)?;
+            let b = rec.emit(IrOp::FLOAD, IrType::VAL, key.0, Field::SliceStop as u16)?;
+            copy_unit_slice(rec, seq, receiver, len, count, [(a, start), (b, stop)])?
+        } else {
+            item_slice(rec, receiver, key_ref)?
+        };
         rec.set(insn.a, value);
-        let (_, _, step) = objects::slice::parts(slice);
         if !constant && step.is_none() {
             let kind = FreshKind::SliceBy {
                 seq: (insn.b, receiver),
@@ -1843,11 +1881,13 @@ struct DictHit {
     index: IrRef,
     entries: IrRef,
     indices: IrRef,
+    slots: IrRef,
+    mode: u8,
     layout: DictProbeLayout,
     value: Value,
 }
 
-/// Guard the recorded table layout (including watcher bits) and find an exact int or
+/// Guard the recorded table layout (including watcher and collision bits) and find an exact int or
 /// string by identity anywhere in its probe sequence. A miss or ambiguous equality
 /// exits before the bytecode runs. `bucket` asks for the bucket number for deletion.
 fn dict_probe(
@@ -1927,6 +1967,8 @@ fn dict_probe(
         index,
         entries,
         indices,
+        slots,
+        mode,
         layout,
         value: previous,
     }))
@@ -1986,6 +2028,28 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some((key, constant)) = item_key(rec, insn) else {
         return generic::callg(rec, insn);
     };
+    if constant
+        && let Some(list) = Gc::<List>::exact(object)
+        && let Some(slice) = Gc::<objects::slice::Slice>::downcast(key)
+    {
+        let (start, stop, step) = objects::slice::parts(slice);
+        if step.is_none() && list::unit_part(start) && list::unit_part(stop) {
+            let target = value_ref(rec, insn.b)?;
+            let value = value_ref(rec, insn.a)?;
+            let a = rec.constant(start)?;
+            let b = rec.constant(stop)?;
+            if fuse_reverse_store(
+                rec,
+                target,
+                value,
+                insn.next,
+                [(a, start), (b, stop)],
+                list::len(list),
+            )? {
+                return Ok(());
+            }
+        }
+    }
     let list_hit = Gc::<List>::exact(object)
         .map(list::len)
         .filter(|&len| key.is_int() && position(key.as_int(), len).is_some());
@@ -2338,6 +2402,8 @@ pub(super) fn del_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         index: bucket,
         entries,
         indices,
+        slots,
+        mode,
         layout,
         ..
     }) = dict_probe(
@@ -2356,25 +2422,47 @@ pub(super) fn del_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let entry = rec.emit(IrOp::XLOAD, ty, bucket_at.0, u16::from(layout.width_log))?;
         let entry = rec.emit(IrOp::CONV, IrType::I64, entry.0, conv_mode(ty, IrType::I64))?;
         let first = dict_entry_word(rec, entry, layout)?;
-
-        // As in remove_at: publish a hole and a dummy without restoring append credits
-        // or moving the other entries. All guards precede the first store.
-        let mut key_index = first;
+        let empty = layout.dummy() + 1;
+        let replacement = if mode & dict::MODE_COLLISIONS == 0 {
+            // The existing mode guard proves that no bucket needs a dummy.
+            ir_ok(rec.ir().k32(ty, empty))?
+        } else {
+            let displacement = rec.emit(IrOp::SUB, IrType::I64, bucket.0, slots.0)?;
+            let flag_at = rec.emit(IrOp::ADD, IrType::PTR, indices.0, displacement.0)?;
+            let low = rec.emit(IrOp::XLOAD, IrType::U8, flag_at.0, 0)?;
+            if layout.width_log == 0 {
+                low
+            } else {
+                let low = rec.emit(
+                    IrOp::CONV,
+                    IrType::I64,
+                    low.0,
+                    conv_mode(IrType::U8, IrType::I64),
+                )?;
+                let high = ki64(rec, i64::from(empty & !0xff))?;
+                let bits = rec.emit(IrOp::BOR, IrType::I64, high.0, low.0)?;
+                rec.emit(IrOp::CONV, ty, bits.0, conv_mode(IrType::I64, ty))?
+            }
+        };
         let one = ki64(rec, 1)?;
-        if layout.general {
+
+        // As in remove_at: use a dummy only if another probe may need to pass this bucket.
+        // In either case publish a hole without restoring append credits or moving entries.
+        let key_index = if layout.general {
             let hash = aref(rec, entries, first)?;
             let zero = ki64(rec, 0)?;
             rec.emit(IrOp::XSTORE, IrType::NIL, hash.0, zero.0)?;
-            key_index = rec.emit(IrOp::ADD, IrType::I64, first.0, one.0)?;
-        }
+            rec.emit(IrOp::ADD, IrType::I64, first.0, one.0)?
+        } else {
+            first
+        };
         let key_at = aref(rec, entries, key_index)?;
         let value_index = rec.emit(IrOp::ADD, IrType::I64, key_index.0, one.0)?;
         let value_at = aref(rec, entries, value_index)?;
         let hole = kval(rec, Value::MISSING)?;
         rec.emit(IrOp::ASTORE, IrType::NIL, key_at.0, hole.0)?;
         rec.emit(IrOp::ASTORE, IrType::NIL, value_at.0, hole.0)?;
-        let dummy = ir_ok(rec.ir().k32(ty, layout.dummy()))?;
-        rec.emit(IrOp::XSTORE, IrType::NIL, bucket_at.0, dummy.0)?;
+        rec.emit(IrOp::XSTORE, IrType::NIL, bucket_at.0, replacement.0)?;
         adjust_dict_field(rec, receiver, Field::DictUsed, -1)?;
         let unversioned = k32(rec, 0)?;
         store_dict_field(rec, receiver, Field::DictKeysVersion, unversioned)?;
@@ -2502,7 +2590,7 @@ fn compact_spec(rec: &mut Recorder, insn: &Insn, value: Value) -> RecResult<Opti
         return Ok(None);
     }
     let spec = if insn.x & FORMAT_HAS_SPEC == 0 {
-        runtime(rec).consts.empty_str
+        runtime(rec).shared().consts.empty_str
     } else {
         let spec = rec.value(insn.c);
         if !spec.is_str() || !rec.get(insn.c)?.is_const() {
@@ -2530,7 +2618,7 @@ pub(super) fn build_str(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 /// [`build_str`] but for ending the pure run.
 fn build_str_parts(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if insn.c == 0 {
-        let empty = rec.kobj(runtime(rec).consts.empty_str)?;
+        let empty = rec.kobj(runtime(rec).shared().consts.empty_str)?;
         rec.set(insn.a, empty);
         return Ok(());
     }
@@ -2887,7 +2975,7 @@ pub(super) fn build_tuple(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 /// tuple does not escape; [`tuple_items`] reads the values back).
 pub(super) fn new_tuple(rec: &mut Recorder, values: &[IrRef]) -> RecResult<IrRef> {
     if values.is_empty() {
-        return rec.kobj(runtime(rec).consts.empty_tuple);
+        return rec.kobj(runtime(rec).shared().consts.empty_tuple);
     }
     let width = u16::try_from(values.len()).map_err(|_| Abort("tuple too wide"))?;
     let tuple = rec.emit(IrOp::NEWTUPLE, IrType::TUPLE.guarded(), width, 0)?;
@@ -3097,6 +3185,201 @@ pub(super) fn new_list(rec: &mut Recorder, values: &[IrRef]) -> RecResult<IrRef>
     Ok(list)
 }
 
+/// A slice step that selects a contiguous forward range.
+const fn is_unit_step(step: Value) -> bool {
+    step.is_none() || (step.is_int() && step.as_int() == 1)
+}
+
+/// The general slice-object subscript: any refusal resumes the interpreter before it acts.
+fn item_slice(rec: &mut Recorder, sequence: IrRef, key: IrRef) -> RecResult<IrRef> {
+    let value = helpers::call(rec, helpers::ITEM_SLICE, &[sequence, key])?;
+    let unbound = kval(rec, Value::UNBOUND)?;
+    rec.guard(IrOp::NE, value, unbound)?;
+    Ok(value)
+}
+
+/// Enforces the recorded exact kind of an operand that may only have been loaded as a `val`.
+fn slice_typed(rec: &mut Recorder, r: IrRef, ty: IrType) -> RecResult<IrRef> {
+    if rec.ir().ty(r).base() == ty {
+        return Ok(r);
+    }
+    let boxed = rec.boxed(r)?;
+    rec.emit(IrOp::UNBOX, ty.guarded(), boxed.0, 0)
+}
+
+/// A normalized, clamped unit-slice bound, specialized on the observed sign and range.
+fn unit_bound(
+    rec: &mut Recorder,
+    (part, observed): (IrRef, Value),
+    len: IrRef,
+    len_now: usize,
+    default: IrRef,
+) -> RecResult<IrRef> {
+    if observed.is_none() {
+        if rec.ir().ty(part).base() != IrType::NONE {
+            let boxed = rec.boxed(part)?;
+            let none = kval(rec, Value::NONE)?;
+            rec.guard(IrOp::EQ, boxed, none)?;
+        }
+        return Ok(default);
+    }
+    let int = slice_typed(rec, part, IrType::INT)?;
+    let index = widen(rec, int)?;
+    let zero = ki64(rec, 0)?;
+    let observed = observed.as_int();
+    if observed < 0 {
+        rec.guard(IrOp::LT, index, zero)?;
+        let adjusted = rec.emit(IrOp::ADD, IrType::I64, len.0, index.0)?;
+        rec.emit(IrOp::MAX, IrType::I64, adjusted.0, zero.0)
+    } else if observed as u64 <= len_now as u64 {
+        // One unsigned check guards the sign as well as the unclamped bound.
+        rec.guard(IrOp::ULE, index, len)?;
+        Ok(index)
+    } else {
+        rec.guard(IrOp::GE, index, zero)?;
+        rec.emit(IrOp::MIN, IrType::I64, index.0, len.0)
+    }
+}
+
+/// The word indices of the two bounds; an inverted interval selects no items.
+fn unit_slice_bounds(
+    rec: &mut Recorder,
+    [(start, a), (stop, b)]: [(IrRef, Value); 2],
+    len: IrRef,
+    len_now: usize,
+) -> RecResult<[IrRef; 2]> {
+    let zero = ki64(rec, 0)?;
+    Ok([
+        unit_bound(rec, (start, a), len, len_now, zero)?,
+        unit_bound(rec, (stop, b), len, len_now, len)?,
+    ])
+}
+
+/// The observed count of a unit slice small enough to unroll.
+fn small_slice_count(start: Value, stop: Value, len: usize) -> Option<u16> {
+    let (_, count) = list::unit_bounds(start, stop, len);
+    (count <= 12).then_some(count as u16)
+}
+
+/// Copies a short unit slice with a guarded count into a fresh, sinkable list or tuple.
+fn copy_unit_slice(
+    rec: &mut Recorder,
+    seq: Seq,
+    source: IrRef,
+    len_now: usize,
+    count: u16,
+    bounds: [(IrRef, Value); 2],
+) -> RecResult<IrRef> {
+    let (ty, op) = match seq {
+        Seq::List => (IrType::LIST, IrOp::NEWLIST),
+        Seq::Tuple => (IrType::TUPLE, IrOp::NEWTUPLE),
+    };
+    let source = slice_typed(rec, source, ty)?;
+    let len = seq_len(rec, seq, source)?;
+    let [lo, hi] = unit_slice_bounds(rec, bounds, len, len_now)?;
+    if count == 0 {
+        rec.guard(IrOp::LE, hi, lo)?;
+        return match seq {
+            Seq::List => new_list(rec, &[]),
+            Seq::Tuple => new_tuple(rec, &[]),
+        };
+    }
+    let width = ki64(rec, i64::from(count))?;
+    let from_zero = lo == ki64(rec, 0)?;
+    if from_zero {
+        rec.guard(IrOp::EQ, hi, width)?;
+    } else {
+        let n = rec.emit(IrOp::SUB, IrType::I64, hi.0, lo.0)?;
+        rec.guard(IrOp::EQ, n, width)?;
+    }
+    if seq == Seq::Tuple {
+        // A nonempty full slice of an exact tuple returns the original; partial slices
+        // remain distinct even if a different tuple length hits the same count guard.
+        if usize::from(count) == len_now {
+            rec.guard(IrOp::EQ, len, width)?;
+            return Ok(source);
+        }
+        rec.guard(IrOp::NE, len, width)?;
+    }
+    let dest = rec.emit(op, ty.guarded(), count, 0)?;
+    // No store below can collect or run Python, so the result is young.
+    let source_items = seq_items(rec, seq, source)?;
+    let first = if from_zero {
+        source_items
+    } else {
+        aref(rec, source_items, lo)?
+    };
+    let dest_items = seq_items(rec, seq, dest)?;
+    for i in 0..i64::from(count) {
+        let offset = ki64(rec, i)?;
+        let src = aref(rec, first, offset)?;
+        let value = rec.emit(IrOp::ALOAD, IrType::VAL, src.0, 0)?;
+        let dst = aref(rec, dest_items, offset)?;
+        rec.emit(IrOp::ASTORE, IrType::NIL, dst.0, value.0)?;
+    }
+    // The optimizer can reuse an earlier interior pointer. The owner, not the buffer
+    // alone, roots its contents across the allocation.
+    rec.emit(IrOp::USE, IrType::NIL, source.0, 0)?;
+    Ok(dest)
+}
+
+/// Reverses a unit slice in place after rolling back its two unobservable copies.
+fn fuse_reverse_store(
+    rec: &mut Recorder,
+    target: IrRef,
+    value: IrRef,
+    after: u32,
+    [(start, a), (stop, b)]: [(IrRef, Value); 2],
+    len_now: usize,
+) -> RecResult<bool> {
+    let Some(FreshKind::Reversed(source)) = rec.take_fresh(value, after, None) else {
+        return Ok(false);
+    };
+    let same = |rec: &mut Recorder, a, b| {
+        a == b
+            || rec
+                .ir()
+                .const_bits(a)
+                .is_some_and(|bits| rec.ir().const_bits(b) == Some(bits))
+    };
+    if source.seq.1 != target
+        || !same(rec, source.start.1, start)
+        || !same(rec, source.stop.1, stop)
+    {
+        return Ok(false);
+    }
+    rec.fuse_previous(|rec| {
+        let [seq, start, stop] = source_refs(rec, &source)?;
+        let seq = slice_typed(rec, seq, IrType::LIST)?;
+        let sorting = rec.emit(IrOp::FLOAD, IrType::U8, seq.0, Field::ListSorting as u16)?;
+        let zero = ir_ok(rec.ir().k32(IrType::U8, 0))?;
+        rec.guard(IrOp::EQ, sorting, zero)?;
+        // Larger lists retain the runtime's range-based remembered-card barrier.
+        const INLINE_REVERSE_MAX: usize = 32;
+        if len_now > INLINE_REVERSE_MAX {
+            let done = helpers::call(rec, helpers::LIST_REVERSE_RANGE, &[seq, start, stop])?;
+            let unbound = kval(rec, Value::UNBOUND)?;
+            return rec.guard(IrOp::NE, done, unbound);
+        }
+        let len = seq_len(rec, Seq::List, seq)?;
+        let limit = ki64(rec, INLINE_REVERSE_MAX as i64)?;
+        rec.guard(IrOp::ULE, len, limit)?;
+        let [lo, hi] = unit_slice_bounds(rec, [(start, a), (stop, b)], len, len_now)?;
+        let items = seq_items(rec, Seq::List, seq)?;
+        let first = if lo == ki64(rec, 0)? {
+            items
+        } else {
+            aref(rec, items, lo)?
+        };
+        let end = aref(rec, items, hi)?;
+        rec.emit(IrOp::LREV, IrType::NIL, first.0, end.0)?;
+        // Swapping can move young edges to clean cards even though it does not add edges.
+        rec.emit(IrOp::OBAR, IrType::NIL, seq.0, 0)?;
+        Ok(())
+    })?;
+    Ok(true)
+}
+
 /// The subscript a narrow `BUILD_SLICE` fuses with in the interpreter (`BUILD_SLICE` in
 /// `vm::ops::data::containers`): the next instruction's (`GET_ITEM` or `SET_ITEM`) A, B and
 /// whether it stores, and the word offset after it. `None` when it does not fuse, `Err`
@@ -3176,21 +3459,18 @@ pub(super) fn build_slice(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             let target = value_ref(rec, list_slot)?;
             let value = value_ref(rec, value_slot)?;
             // `l[a:b] = l[a:b][::-1]` with the reversed copy dying here: one in-place reversal.
-            let reversal = match rec.take_fresh(value, after, None) {
-                Some(FreshKind::Reversed(source)) if count == 2 => Some(source),
-                _ => None,
-            };
-            if let Some(source) = reversal
-                && source.seq.1 == target
-                && source.start.1 == start
-                && source.stop.1 == stop
+            if count == 2
+                && let Some(list) = Gc::<List>::exact(rec.value(list_slot))
+                && fuse_reverse_store(
+                    rec,
+                    target,
+                    value,
+                    after,
+                    [(start, rec.value(insn.b)), (stop, rec.value(insn.b + 1))],
+                    list::len(list),
+                )?
             {
-                return rec.fuse_previous(|rec| {
-                    let [seq, a, b] = source_refs(rec, &source)?;
-                    let done = helpers::call(rec, helpers::LIST_REVERSE_RANGE, &[seq, a, b])?;
-                    let unbound = kval(rec, Value::UNBOUND)?;
-                    rec.guard(IrOp::NE, done, unbound)
-                });
+                return Ok(());
             }
             let done = helpers::call(
                 rec,
@@ -3220,14 +3500,34 @@ pub(super) fn build_slice(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 rec.set_fresh(value, result_slot, FreshKind::Reversed(source));
                 return Ok(());
             }
-            let value = helpers::call(rec, helpers::SLICE_GET, &[sequence, start, stop, step])?;
-            rec.guard(IrOp::NE, value, unbound)?;
+            let (a, b) = (rec.value(insn.b), rec.value(insn.b + 1));
+            let value = if (count == 2
+                || rec
+                    .ir()
+                    .const_bits(step)
+                    .is_some_and(|bits| is_unit_step(Value::from_bits(bits))))
+                && let Some(list) = Gc::<List>::exact(rec.value(list_slot))
+                && let Some(width) = small_slice_count(a, b, list::len(list))
+            {
+                copy_unit_slice(
+                    rec,
+                    Seq::List,
+                    sequence,
+                    list::len(list),
+                    width,
+                    [(start, a), (stop, b)],
+                )?
+            } else {
+                let value = helpers::call(rec, helpers::SLICE_GET, &[sequence, start, stop, step])?;
+                rec.guard(IrOp::NE, value, unbound)?;
+                value
+            };
             rec.set(result_slot, value);
             if count == 2 {
                 let source = SliceSource {
                     seq: (list_slot, sequence),
-                    start: (insn.b, start),
-                    stop: (insn.b + 1, stop),
+                    start: (Some(insn.b), start),
+                    stop: (Some(insn.b + 1), stop),
                 };
                 rec.set_fresh(value, result_slot, FreshKind::Slice(source));
             }
@@ -3349,10 +3649,13 @@ fn reversed_fresh_copy(
 /// The refs of a slice copy's operands read again from their registers (inside
 /// [`Recorder::fuse_previous`]: the slot map at the start of the fused run).
 fn source_refs(rec: &mut Recorder, source: &SliceSource) -> RecResult<[IrRef; 3]> {
+    let part = |rec: &mut Recorder, (slot, reference): (Option<usize>, IrRef)| {
+        slot.map_or(Ok(reference), |slot| value_ref(rec, slot))
+    };
     Ok([
         value_ref(rec, source.seq.0)?,
-        value_ref(rec, source.start.0)?,
-        value_ref(rec, source.stop.0)?,
+        part(rec, source.start)?,
+        part(rec, source.stop)?,
     ])
 }
 
@@ -3725,7 +4028,7 @@ fn percent_planned(
         .as_ref()
         .map_or_else(|| core::slice::from_ref(&values), tuple::as_slice);
     let Some(parts) =
-        objects::format::percent_plan(template, values, runtime(rec).int_max_str_digits)
+        objects::format::percent_plan(template, values, runtime(rec).shared().int_max_str_digits)
     else {
         return Ok(None);
     };

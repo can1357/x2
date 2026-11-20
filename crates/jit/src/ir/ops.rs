@@ -196,6 +196,9 @@ macro_rules! for_each_irop {
             /// The second result of the paired operation op1 (`FSQRT2`, `FDIV2`), which is
             /// the instruction right before it.
             85 FHI [Pure, Ref, No],
+            /// Reverse the boxed list items between pointers op1 (inclusive) and op2
+            /// (exclusive). The recorder supplies in-bounds addresses and a write barrier.
+            86 LREV [Store, Ref, Ref],
         }
     };
 }
@@ -579,7 +582,7 @@ pub const fn conv_guard(mode: u16) -> Option<bool> {
     }
     let (src, dst) = (conv_src(mode).0, conv_dst(mode).0);
     match (src, dst) {
-        (5 | 16, 6) | (4, 5) | (5 | 20 | 19 | 18 | 17, 16) | (16, 17 | 18) => Some(false),
+        (5 | 16, 6) | (4, 5) | (5 | 17..=20, 16) | (16, 17..=20) => Some(false),
         (6 | 16, 5) => Some(true),
         _ => None,
     }
@@ -596,7 +599,7 @@ mod tests {
             assert_eq!(IrOp::from_u8(index as u8), Some(*op));
             assert_eq!(IrOp::from_name(op.name()), Some(*op));
         }
-        assert_eq!(IrOp::COUNT, 86);
+        assert_eq!(IrOp::COUNT, 87);
         assert_eq!(IrOp::from_u8(IrOp::COUNT as u8), None);
     }
 
@@ -647,6 +650,8 @@ mod tests {
         assert_eq!(conv_guard(conv_mode(T::FLT, T::INT)), Some(true));
         assert_eq!(conv_guard(conv_mode(T::I64, T::INT)), Some(true));
         assert_eq!(conv_guard(conv_mode(T::U32, T::I64)), Some(false));
+        assert_eq!(conv_guard(conv_mode(T::I64, T::U16)), Some(false));
+        assert_eq!(conv_guard(conv_mode(T::I64, T::U8)), Some(false));
         assert_eq!(conv_guard(conv_mode(T::STR, T::INT)), None);
     }
 }

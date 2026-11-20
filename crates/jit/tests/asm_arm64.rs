@@ -19,7 +19,7 @@ use objects::{BuiltinType, Gc, Name, intern, repr};
 use vm::code::Code;
 use vm::function::Function;
 use vm::jit_api::{AnchorKind, JENTER, JLOOP};
-use vm::{Driver, VmConfig, VmThread, call, function};
+use vm::{Driver, Interpreter, VmConfig, VmThread, call, function};
 
 const MODULUS: i128 = 1_000_003;
 
@@ -159,7 +159,7 @@ fn config(driver: Driver) -> VmConfig {
 }
 
 struct Fixture {
-    vm: Box<VmThread>,
+    interpreter: Box<Interpreter>,
     globals: Value,
     /// The runtime's allocation fast path for assembled traces (`None`: helpers only).
     alloc: Option<AllocFast>,
@@ -178,18 +178,17 @@ fn pending(vm: &mut VmThread) -> String {
 
 impl Fixture {
     fn new(config: VmConfig) -> Self {
-        let mut vm = VmThread::new(config).unwrap_or_else(|error| panic!("start-up: {error}"));
+        let mut interpreter =
+            Interpreter::new(config).unwrap_or_else(|error| panic!("start-up: {error}"));
+        let vm = interpreter.main_context_mut();
         // The programs use builtins (`class` statements, `len`, `type`): the builtins
         // module, which also installs the callable, class, module and coroutine protocols.
-        builtins::install(&mut vm).unwrap_or_else(|_| panic!("builtins: {}", pending(&mut vm)));
-        assert!(
-            jit::install(&mut vm),
-            "the configuration asks for an engine"
-        );
+        builtins::install(vm).unwrap_or_else(|_| panic!("builtins: {}", pending(vm)));
+        assert!(jit::install(vm), "the configuration asks for an engine");
         let text = source();
         let options = compiler::Options::default();
-        let unit = vm::source::compile(&mut vm, text.as_bytes(), "<asm>", &options)
-            .unwrap_or_else(|_| panic!("compile: {}", pending(&mut vm)));
+        let unit = vm::source::compile(vm, text.as_bytes(), "<asm>", &options)
+            .unwrap_or_else(|_| panic!("compile: {}", pending(vm)));
         let code = vm.load_code(&unit).expect("load");
         let globals = dict::new(&mut vm.rt).expect("globals");
         let namespace = Gc::<Dict>::downcast(globals).expect("dict");
@@ -197,11 +196,11 @@ impl Fixture {
         let name = intern::intern_static(&mut vm.rt, "__asm_test__").expect("name");
         dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
         let builtins = vm.builtins();
-        let module = function::new(&mut vm, code, globals, builtins).expect("module function");
-        call::run_with_locals(&mut vm, module, globals)
-            .unwrap_or_else(|_| panic!("run: {}", pending(&mut vm)));
+        let module = function::new(vm, code, globals, builtins).expect("module function");
+        call::run_with_locals(vm, module, globals)
+            .unwrap_or_else(|_| panic!("run: {}", pending(vm)));
         Self {
-            vm,
+            interpreter,
             globals,
             alloc: None,
         }
@@ -209,16 +208,27 @@ impl Fixture {
 
     fn global(&mut self, name: &'static str) -> Value {
         let namespace = Gc::<Dict>::downcast(self.globals).expect("dict");
-        let key = intern::intern_static(&mut self.vm.rt, name).expect("key");
-        dict::lookup(&mut self.vm.rt, namespace, key)
+        let key =
+            intern::intern_static(&mut self.interpreter.main_context_mut().rt, name).expect("key");
+        dict::lookup(&mut self.interpreter.main_context_mut().rt, namespace, key)
             .expect("lookup")
             .expect("defined")
     }
 
     fn call(&mut self, name: &'static str, args: &[Value]) -> Value {
         let function = self.global(name);
-        call::call_python(&mut self.vm, function, args, Value::NONE)
-            .unwrap_or_else(|_| panic!("{name}{args:?}: {}", pending(&mut self.vm)))
+        call::call_python(
+            self.interpreter.main_context_mut(),
+            function,
+            args,
+            Value::NONE,
+        )
+        .unwrap_or_else(|_| {
+            panic!(
+                "{name}{args:?}: {}",
+                pending(self.interpreter.main_context_mut())
+            )
+        })
     }
 
     fn int(&mut self, name: &'static str, args: &[i64]) -> i64 {
@@ -237,9 +247,9 @@ impl Fixture {
             .code()
     }
 
-    fn engine(&self) -> &'static Engine {
+    fn engine(&mut self) -> &'static Engine {
         // SAFETY: the interpreter (and so its engine) outlives every use in a test.
-        unsafe { Engine::of(&self.vm) }.expect("an engine is registered")
+        unsafe { Engine::of(self.interpreter.main_context_mut()) }.expect("an engine is registered")
     }
 
     /// Assembles the loop trace `text` of function `name` and installs it at its header.
@@ -312,7 +322,7 @@ impl Fixture {
                             fast,
                             (id, barrier),
                             counters,
-                            code_addr,
+                            (code_addr, None),
                             &mut Vec::new(),
                         )
                         .map_err(|error| Abort(error.reason()))?
@@ -333,15 +343,27 @@ impl Fixture {
     }
 
     /// The runtime's allocation fast-path constants.
-    fn alloc_fast(&self) -> AllocFast {
+    fn alloc_fast(&mut self) -> AllocFast {
         AllocFast {
-            heap: core::ptr::from_ref(self.vm.rt.heap()),
-            tuple_type: self.vm.rt.ty(BuiltinType::Tuple).as_ptr().addr() as u64,
-            list_type: self.vm.rt.ty(BuiltinType::List).as_ptr().addr() as u64,
+            heap: core::ptr::from_ref(self.interpreter.main_context_mut().rt.heap()),
+            tuple_type: self
+                .interpreter
+                .main_context_mut()
+                .rt
+                .ty(BuiltinType::Tuple)
+                .as_ptr()
+                .addr() as u64,
+            list_type: self
+                .interpreter
+                .main_context_mut()
+                .rt
+                .ty(BuiltinType::List)
+                .as_ptr()
+                .addr() as u64,
         }
     }
 
-    fn entries(&self, id: u32) -> u64 {
+    fn entries(&mut self, id: u32) -> u64 {
         self.engine().trace(id).expect("installed").entries.get()
     }
 }
@@ -926,7 +948,7 @@ fn the_assembled_ir_records_registers_and_spill_slots() {
 
 #[test]
 fn escaping_tuples_are_allocated_by_the_trace_under_gc_stress() {
-    // Helper calls only, then the inline size-class pop (jit-ir.md §3.6), which under
+    // Helper calls only, then the inline size-class bump (jit-ir.md §3.6), which under
     // `--gc-stress` falls to the helper whenever the one-slot cursor is used up.
     for (driver, inline) in [
         (Driver::Threaded, false),
@@ -1061,9 +1083,15 @@ fn up_recursion_links_enter_the_trace_again_one_frame_up() {
         // Past the recursion limit the depth guard exits and the interpreter raises.
         let function = fixture.global("rw");
         let deep = Value::int(100_000).expect("immediate");
-        let raised = call::call_python(&mut fixture.vm, function, &[deep], Value::NONE).is_err();
+        let raised = call::call_python(
+            fixture.interpreter.main_context_mut(),
+            function,
+            &[deep],
+            Value::NONE,
+        )
+        .is_err();
         assert!(raised, "RecursionError");
-        let _ = fixture.vm.rt.take_exception();
+        let _ = fixture.interpreter.main_context_mut().rt.take_exception();
     }
 }
 
@@ -1095,7 +1123,8 @@ fn fast_exits_box_immediate_wide_ints_and_leave_big_ones_to_the_handler() {
         // the pre-roll's exit 0 (the handler): only exit 1's handler count tells the paths
         // apart.
         let (id, _) = fixture.install_with("wl", &wl_trace(header), &[1], None);
-        let handled = |fixture: &Fixture| fixture.engine().trace(id).expect("installed").exits(1);
+        let handled =
+            |fixture: &mut Fixture| fixture.engine().trace(id).expect("installed").exits(1);
         // `x` stays an immediate int: the fast block boxes it.
         for (x, n) in [(5, 2), (7, 10), (3, 20)] {
             assert_eq!(
@@ -1105,7 +1134,7 @@ fn fast_exits_box_immediate_wide_ints_and_leave_big_ones_to_the_handler() {
             );
         }
         assert_eq!(
-            handled(&fixture),
+            handled(&mut fixture),
             0,
             "immediate wide ints leave through the fast block"
         );
@@ -1117,7 +1146,7 @@ fn fast_exits_box_immediate_wide_ints_and_leave_big_ones_to_the_handler() {
                 "wl({x}, {n})"
             );
         }
-        assert!(handled(&fixture) > 0, "big ints take the handler");
+        assert!(handled(&mut fixture) > 0, "big ints take the handler");
         assert!(fixture.entries(id) >= 4, "the trace ran");
     }
 }
@@ -1165,6 +1194,13 @@ fn inline_tuple_allocation_runs_without_the_helper() {
             assert_eq!(fixture.int("tw", &[n]), 2 * (n - 1), "t({n})");
         }
         assert!(fixture.entries(id) >= 5, "the trace ran");
+        fixture
+            .interpreter
+            .main_context_mut()
+            .rt
+            .heap()
+            .verify()
+            .expect("the last unflushed allocation run is visible to the verifier");
     }
 }
 
