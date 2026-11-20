@@ -15,13 +15,20 @@ Each starts with `GcHeader`. Details and pitfalls are in the reports named.
 | `BigInt` | `aux` 0: inline `i128`; `aux` 1: `num-bigint` with external digits; otherwise a signed limb count with up to eight inline `u64` limbs (the slot may hold more limbs than the count) | 01 §4.6 |
 | `List` | `len`, `cap`, `items: *mut Value` | 03 §4.3 |
 | `Tuple` | `len`, inline `Value`s | 03 §4.3 |
-| `Dict` | compact ordered: index table (1/2/4/8-byte indices) + insertion-ordered entries `{hash, key, value}`; string-only variant omits per-entry hash; `keys_version: u32` bumped on any key insert/delete | 03 §4.1 |
+| `Dict` | compact ordered: index table (1/2/4/8-byte indices) + insertion-ordered entries `{hash, key, value}`; string-only variant omits per-entry hash; `keys_version: u32` invalidated on any key insert/delete | 03 §4.1 |
 | `Set` | open addressing, `{hash, key}` | 03 §4.3 |
 | `Type` | `version: u32` (globally unique, 0 = invalid, re-assigned on any change to the type or its bases), MRO tuple, namespace dict, flags, slot table for dunders | 03 §4.5, synthesis §3.4 |
 | `Instance` | Phase 3: pointer to a per-instance `Dict`. Phase 8: shared-key inline values. Keep all access behind `objects::attrs`. | 03 §4.4 |
 | `Function` | `kbase`, `entry_pc`, `code`, `globals`, `defaults`, `kwdefaults`, `closure`, `version: u32`, `fast_arity: u16` (0xffff when a call needs the full binder) | 06 §4.2 |
 | `Cell` | one `Value` (may be Unbound). Closures never point into frames. | 04 §4.5 |
 | `Code` | §2.6 | 08 §4.6 |
+
+One byte per bucket, immediately before the dict's index table, records the low byte
+of the sentinel to write on deletion. These bytes are left untouched until the first
+displaced insertion; until then, the mode byte proves deletion can always leave an
+empty bucket. Marked buckets retain their dummy flag until rebuild. A raw table clone
+copies initialized flags with the indices. Append credits and insertion-order cursors
+are independent of the flags.
 
 Strings: intern identifiers, attribute/global names and `sys.intern` only (weak table). Hash is SipHash-1-3 with a per-process key, computed lazily, cached. Dict lookups with an interned key try pointer equality first.
 

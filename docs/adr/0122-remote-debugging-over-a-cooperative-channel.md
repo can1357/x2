@@ -35,18 +35,22 @@ answers requests itself at a safe point.
 1. **Channel.** Every x2 process started from the command line (the `x2` binary; embedded
    interpreters do not) listens on a Unix-domain stream socket: on Linux the abstract socket
    `@x2-debug-<pid>` (no file; it disappears with the process), on macOS the file
-   `/tmp/x2-<uid>/<pid>` (`<uid>` is the target's real user id) in a directory the listener
+   `/tmp/x2-<uid>/<pid>` (`<uid>` is the target's real user id) in a directory the process
    creates with mode 0700 and refuses when it is a symbolic link, not owned by the user or open
-   to group or others. A listener thread (no Python thread state, 64 KiB stack) binds and
-   listens off the main thread, then answers each connection on a thread of its own; these
-   threads start with every signal blocked, so a signal sent to the process reaches a Python
-   thread or stays pending (`signal.sigpending`), as in CPython, which has no such thread. A
-   connection whose peer (`SO_PEERCRED`/`getpeereid`) is neither the same user nor root is
-   closed unanswered. The socket is close-on-exec and (macOS) unlinked at interpreter exit; a
-   forked child (`os.fork`, `os.forkpty`, `PyOS_AfterFork_Child`) closes the inherited socket and
-   starts its own listener under its own pid. A stale macOS socket file (a process killed by a
-   signal) refuses connections; each new listener removes the files of pids that no longer
-   exist.
+   to group or others. The main thread completes socket setup before returning to Python
+   code, so setup does not race the program for descriptors. A listener thread (no Python
+   thread state, 64 KiB stack) waits for readiness with `poll` on the socket, then accepts
+   without blocking. An idle blocking `accept` on Linux reserves a descriptor that `fstat`
+   reports as free but `dup2` cannot claim (`EBUSY`). Each accepted connection is handled
+   in blocking mode on its own thread. These threads start with every signal blocked, so a
+   signal sent to the process reaches a Python thread or stays pending (`signal.sigpending`),
+   as in CPython, which has no such thread. A connection whose peer (`SO_PEERCRED`/`getpeereid`)
+   is neither the same user nor root is closed unanswered. The socket is close-on-exec and
+   (macOS) unlinked at interpreter exit; a forked child (`os.fork`, `os.forkpty`,
+   `PyOS_AfterFork_Child`) closes the inherited socket and binds a new one under its own pid
+   before the child hooks run. If socket setup or thread creation fails, the process continues
+   without a listener. A stale macOS socket file (a process killed by a signal) refuses
+   connections; the socket setup removes the files of pids that no longer exist.
    Requests and replies are length-prefixed binary messages (see
    `crates/builtins/src/stdlib/remote_debugging/channel.rs` and `crates/vm/src/remote.rs`): a
    hello carrying the target's pid,
@@ -158,14 +162,28 @@ answers requests itself at a safe point.
   interpreter).
 - Targets in another mount namespace (a private `/tmp`) are unreachable.
 
+## Post-native-call poll experiment (Nov 18)
+
+Decision: keep the eval-breaker schedule in §3. An isolated interpreter prototype polled
+after committing a native call's result and publishing its continuation. For a script posted
+during `os.read`, the baseline ran the following Python statement first. The prototype ran
+the remote script first, preserved the read result across `gc.collect()`, and with profiling
+called `c_return` before the script. Neither interrupted the blocked read.
+
+On matched Linux release builds, three `perf stat -e instructions:u` runs of 2,000,000 calls
+measured an extra **1.0 instruction/call** for a positional call, **2.0** for a method,
+**9.0** with a keyword and **15.0** for `*args`; the no-native-call control changed by less
+than 0.01 instruction/iteration. These are interpreter measurements, not JIT costs. The
+prototype did not cover all slots, recording or machine-code calls. It was not applied.
+
 ## Consequences
 
 - `python -m profiling.sampling run|attach`, `python -m asyncio ps|pstree PID`, the asyncio REPL
   and `pdb -p PID` work between x2 processes of the same user on macOS and Linux.
 - Every command-line process runs one extra OS thread, invisible to Python (`threading`,
   `sys._current_frames`, the fork warning count Python thread states), and owns one socket
-  file. Start-up pays one `pthread_create` on the main thread; the directory, socket and
-  `listen` calls run on the listener thread.
+  file. Start-up pays for socket setup (including the macOS directory scan) and one
+  `pthread_create` on the main thread.
 - The interpreter's hot paths are unchanged: the eval-breaker slow paths call
   `service_eval_breaker` (`service_poll` plus one bit test), and a main-thread switch-in tests
   one flag.

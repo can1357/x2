@@ -137,21 +137,20 @@ BaselineCode (Rust heap, owned by the tier, one per compiled code object)
 |---|---|---|
 | BASE | x21 | r13 |
 | KBASE | x22 | r14 |
-| dispatch table (direct mode) or 0 (trampoline mode) | x23 | r15 |
-| TH | x24 | rbx |
-| tier state (`&TierThread`: allowed flag, stress coin, running count) | x19 | r12 (moved to `r12`-free paths before dispatch) |
-| scratch | x0–x17, x20, x25–x28 | rax, rcx, rdx, rsi, rdi, r8–r11 |
+| Dispatch table, 0 in trampoline mode | x23 | activation frame |
+| TH | x24 | r15 (rdi at handler boundaries) |
+| Shared tier block | x19 | rbx |
+| Interpreter pointer | x27 | activation frame |
 
-On arm64, BASE, KBASE, the table and TH are the threaded handler registers (`pc` x20, `base` x21,
-`kbase` x22, `dispatch` x23, `th` x24, `ins` x25), so entering from a handler and leaving to one
-needs no moves. All of them are callee-saved in AAPCS64, so they survive helper calls. On x86-64
-the handler registers are `pc` r12, `base` r13, `kbase` r14, `dispatch` r15, `th` rdi, `ins` rsi.
-`rdi` is caller-saved, so TH moves to rbx at entry and back to rdi at an exit.
+Both entry modes load the interpreter pointer once from TH. On arm64 generic runs restore it
+from the activation frame after a handler returns. On x86-64 it stays in that frame so direct
+entry does not clobber the caller's `rbp`. Poll, cached recursion limit, eligibility,
+and handled exception fields remain thread-relative; the Latin-1 singleton array is
+interpreter-relative. Ordinary C helper calls preserve the pinned registers.
 
 ### 4.2 Activations
 
-An *activation* is one native entry into baseline code. It has a 32-byte native frame
-(`fp`, `lr`/return address, the saved tier-state register, padding) and lasts until the code
+An *activation* is one native entry into baseline code. It has a native frame (96 bytes on arm64, 72 on x86-64) saving the tier and handler state and lasts until the code
 leaves to the interpreter. Calls, returns, unwinding and generator switches between compiled
 functions stay inside one activation (B7).
 

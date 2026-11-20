@@ -109,7 +109,7 @@ Legend: **P** process-wide by nature, no change; **M** main interpreter only (CP
 | Where | What | Fix |
 |---|---|---|
 | `gil.rs:31` `CODE_EPOCH` | machine-code write epoch | P |
-| `gil.rs:34` `MAIN_WAIT` | the wake word signals poke | M: first interpreter keeps it (`set_main_wait` compare-exchanges, Threads, Nov 17) |
+| Main block’s wait word | the wake word signals poke | M: the signal bridge targets its interpreter’s registered main block |
 | `gil.rs:39` `SIGNAL_DEFERRED` | signal for the main thread | M |
 | `gil.rs:58,60` TLS `CURRENT`, `HOLDS` | the thread state this OS thread runs; holds a GIL | X: attach sets the target's state, detach restores the caller's; `HOLDS` follows the release/take pairs |
 | `gil.rs:63` TLS `SEEN_EPOCH` | | P |
@@ -302,7 +302,7 @@ nothing.
    caller's values on this OS stack above the published floor stay scanned).
 3. Attach: save the TLS current state; take the target's GIL with this OS thread's state in the
    target (`thread_state_of(ident)`, else a new `Foreign` state, registered and bound after the take
-   as `threads.rs::run` does); `switch_thread`; set TLS; re-anchor the target's native stack budget
+   as `threads.rs::run` does); select that stable block and set TLS; re-anchor the target's native stack budget
    at the caller's remaining budget.
 4. Build inputs in the target, run `body`, convert outputs to `XiData`.
 5. Detach: run the thread exit hooks and retire a state attach created; release the target's GIL;

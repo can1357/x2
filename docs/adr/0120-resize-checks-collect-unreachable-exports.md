@@ -39,12 +39,14 @@ per-instruction liveness tables (dead temporaries and returned frames' slots are
   `check_exports`), `array.array`, `io.BytesIO` (resizing methods and `write`), `mmap.mmap`
   (`resize`, `close`) and `ctypes.resize`. `memoryview.release()` already collected before
   refusing (gh-142664 follow-up).
-- The collections are ordinary ones (`Heap::collect_young`, then `Rt::collect`): every
-  frame, the native stack and the registers are scanned as by an allocation-triggered
-  collection, so they are sound wherever the check runs. A variant that scanned only above
-  a floor captured just before collecting (skipping the collector's own frames) released
-  fewer views on w36-linux (test_io/test_file_eintr: 30 `BufferError`s against 2 for the
-  plain scan on w34-linux) and was dropped.
+- The collections ordinarily scan the whole native stack and registers (`Heap::collect_young`,
+  then `Rt::collect`). `BytesIO.write` uses the innermost driver floor for its full collection
+  only when its immediate native invocation has a published call window and no JIT trace is
+  running on the mutator. Before checking the export count again it still acquires the source
+  normally. The limited scan runs before that acquisition: the excluded frames need only the
+  rooted callee, receiver, source and arguments. Suspended native callers above a nested
+  driver and independent native buffer leases remain live. The collection otherwise behaves
+  like `Rt::collect`, not Python's explicit `gc.collect()`.
 - Safety at the call sites. A collection frees only unreachable objects and moves nothing.
   What the frames above the check hold when it runs: the exporter and the arguments (rooted
   by the caller's frame or conservatively), Rust-owned byte vectors, and slices into the
@@ -57,23 +59,24 @@ per-instruction liveness tables (dead temporaries and returned frames' slots are
 
 ## Consequences
 
-- Programs see CPython's answer whenever the blocking views are unreachable and acyclic
-  (temporaries, locals of returned frames, `del`eted names).
+- Reclaiming unreachable acyclic views lets resizes agree with CPython for discarded
+  temporaries, locals of returned frames and `del`eted names, subject to the conservative
+  roots below.
 - Deviation: a view kept only by cyclic garbage no longer blocks the resize (CPython raises
   until its cycle collector runs).
-- Residual difference (not fixed): the native-stack scan is conservative, and the frames
-  between the interpreter and the check (handlers, call dispatch, the resizing method) or
-  a callee-saved register can still hold a stale word naming a dead view, so x2 may still
-  raise where CPython does not. Measured on w34-linux: `_pyio.FileIO.readall` and
-  `BufferedReader._readinto` in test_io/test_file_eintr pass (28 → 2 `BufferError`s), but a
-  module-level loop `while n := f(fd, memoryview(b)[i:]): …` followed by `b.resize(i)` still
-  raises in a fresh process (w36-linux), and `gc.collect()` before the resize (driver
-  floor) fixes it.
-  Using the driver floor here is not sound in general: JIT traces and natives that resize a
-  bytearray directly (`+=` fast path, `inplace_concat_exact`) may hold values only in frames
-  below the driver. Because the outcome depends on stack contents, no corpus test asserts
-  the success case of a GC-released view; `rawiobase_read_keeps_export.py` covers the
-  refusal (gh-60107) and a release through a returned Python frame.
+- Residual difference: a stale conservative root can still block a resize that CPython
+  allows. The direct `BytesIO.write` path excludes the eleven obsolete stack words seen
+  on dbg-1110 in `bytes_write`, `descr::call_native` and `CALL_METHOD`; it does not exclude
+  callee-saved registers or native frames above the driver. A write executed from a live
+  JIT trace or called by another native function still scans the whole stack and may see a
+  stale view. Neither path is generally safe to restrict: a trace may have spill-only
+  roots, and the native caller may use or publish a view held only in its locals. Other
+  resize checks keep the whole-stack scan, including `bytearray`'s `+=` fast path
+  (`inplace_concat_exact`). For example, a module-level loop
+  `while n := f(fd, memoryview(b)[i:]): …` followed by `b.resize(i)` could still raise on
+  w36-linux unless preceded by `gc.collect()`. `bytesio_views_closed.py` covers the direct
+  discarded view, and `bytesio_native_owners.py` covers the suspended dictionary update
+  and the slice's independent native lease.
 - Cost: nothing while no export is active (one load and compare, inlined). An operation
   refused because a live view exists pays a minor and a full collection each time it is
   tried: bounded by the live heap per refused call, not by how often the program retried;

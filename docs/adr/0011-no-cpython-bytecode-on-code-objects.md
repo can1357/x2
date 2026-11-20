@@ -20,18 +20,19 @@ on bytecode work as on CPython (hypothesis's `is_identity_function` and lambda k
 `co_code`; its peephole normaliser sees only `NOP`s and leaves the bytes alone). A CPython
 decoder reads only `NOP`s from it: no jumps, imports or stores.
 
-`dis` is the one consumer that decodes `co_code`; it fails before printing anything, because
-`code._varname_from_oparg` raises `NotImplementedError: CPython bytecode is not available for
-x2 code objects`. `co_linetable` and `co_exceptiontable` of compiled code are `b""` (positions
-and handlers are not CPython tables). `co_lines()` and `co_positions()` are real: one entry
-per x2 code word, so `tb_lasti // 2` and `f_lasti // 2` index them. `co_lnotab` is gone
-(CPython 3.15). The native `_opcode` module describes CPython 3.15.2's opcode tables
-truthfully, so the unmodified `opcode` and `dis` modules import.
+Compiled code's `co_linetable` uses CPython's location format with full-location and
+no-location entries. It describes the positions shown by `co_positions()`, including
+inherited positions for positionless jumps, with one unit per x2 code word rather than
+per opaque `NOP`. `tb_lasti // 2` and `f_lasti // 2` index these positions, and `co_lines()`
+reports the same starting lines in two-byte ranges. `co_exceptiontable` is `b""` because
+x2's exception handlers follow its own execution model; `co_lnotab` is gone in CPython
+3.15. The native `_opcode` module describes CPython 3.15.2's opcode tables truthfully.
+The stdlib `dis` presents x2's actual instructions in CPython's vocabulary (ADR 0094).
 
 Bytecode round trips:
-- `code.replace(co_code=c.co_code)` (the bytes this code object hands out),
-  `co_linetable=b""` and `co_exceptiontable=b""` change nothing; other bytecode or tables raise
-  `NotImplementedError` (other bytecode with the message above).
+- `code.replace(co_code=c.co_code, co_linetable=c.co_linetable)` accepts the bytes this code
+  object hands out. Empty line and exception tables still change nothing for compiled code.
+  Other bytecode or tables raise `NotImplementedError`.
 - `types.CodeType(...)` whose `co_code` is opaque bytecode one of the 64 code objects whose
   `co_code` was read most recently handed out builds that code object with the given fields,
   exactly as `replace` would (the `types.CodeType(*[getattr(c, name) for name in ...])` idiom).
@@ -51,7 +52,8 @@ keep equality exact and decode to nothing; `dis` names the missing facility.
   checks, then a compiled `def` with the requested parameters whose body raises
   `SystemError`; its attributes report the given fields, `co_lines()`/`co_positions()` are
   empty as for CPython's empty code, and frames and tracebacks made for it show
-  `co_firstlineno`. Cython creates every function's code object this way. Other foreign
+  `co_firstlineno`. The stand-in exposes its original location and exception bytes without
+  re-encoding them. Cython creates every function's code object this way. Other foreign
   bytecode keeps the `NotImplementedError`. `code.replace(co_firstlineno=N)` moves every
   position by the change, as CPython's relative line table does (Cython's traceback frames
   rely on it).

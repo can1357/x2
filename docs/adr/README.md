@@ -132,3 +132,6 @@ The oracle observations, measurements or other evidence supporting it.
 | 0168 | zmij replaces ryu for the shortest float repr | [0168](0168-zmij-for-float-repr.md) |
 | 0169 | The default multiprocessing start method can be chosen from outside the program (`-X mp_start_method`, `X2_MP_START_METHOD`); without it x2 keeps CPython 3.15's | [0169](0169-default-multiprocessing-start-method-setting.md) |
 | 0171 | A trace computes independent square roots and divisions two at a time (paired IR operations with scalar results; no vector types) | [0171](0171-paired-square-roots-and-divisions.md) |
+| 0172 | Qualify CPython-layout objects and installer input tags before admitting stock `cp315` wheels; no loader or tag change yet | [0172](0172-cp315-wheel-qualification.md) |
+| 0173 | FT1: stable per-thread runtime blocks, targeted eval breakers, and shared interpreter state under the existing GIL (amends 0088, 0089, 0113 and 0123) | [0173](0173-stable-thread-blocks-under-the-gil.md) |
+| 0174 | Cache empty committed arena chunks and use contiguous pointer-bump grants in the runtime and both JIT backends | [0174](0174-arena-reuse-and-refill-runs.md) |

@@ -19,10 +19,13 @@ API. The options were:
 
 ## Decision
 
-- `_sqlite3` (`stdlib/sqlite3/`) calls SQLite through hand-written `extern "C"` declarations
-  (`ffi.rs`, `#[link(name = "sqlite3")]`) that follow `sqlite3.h`. Every function used exists
-  in SQLite 3.25 and later. CPython requires 3.15.2 at minimum, and the module checks that
-  version at import time as CPython does.
+- `_sqlite3` (`stdlib/sqlite3/`) calls SQLite through hand-written C declarations (`ffi.rs`)
+  that follow `sqlite3.h`. On native Linux builds where `build.rs` discovers the shared library,
+  the first `_sqlite3` import opens it by its run-time name and resolves its symbols once;
+  a missing library or symbol raises `ImportError`. Builds without discovery support still
+  link SQLite directly, including macOS, where system SQLite lives in the dyld shared cache.
+  Every function used exists in SQLite 3.25 and later. CPython requires 3.15.2 at minimum, and
+  the module checks that version at import time as CPython does.
 - The module is a file-by-file port of CPython 3.15.2's `Modules/_sqlite`. `module.c`,
   `connection.c`, `cursor.c`, `statement.c`, `row.c`, `blob.c`, `microprotocols.c`,
   `prepare_protocol.c` and `util.c` each become one Rust file. They make the same SQLite calls

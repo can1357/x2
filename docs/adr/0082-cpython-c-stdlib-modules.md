@@ -37,6 +37,10 @@ accelerators and others (`TODO.md` §5). PLAN-2 Phase 15 names the route: CPytho
   snapshot (`sock`, `sock_fd`, `sock_timeout`) that `_ssl.c` fills at the start of each
   operation through the base type's `fileno()` and `gettimeout()` (so subclass overrides are
   not consulted, as CPython reads the fields).
+- **SSL errors.** `_ssl` builds its private OpenSSL reason and library dictionaries on the
+  first error with an OpenSSL code, not at import. The dictionaries are published together
+  per module so errors reuse the same strings and the vendored tables keep their lookup
+  precedence.
 - **Packaging.** Each module becomes an extension file `<name>.x2-315-<multiarch>.so` (ADR
   0056), not part of the executable. `crates/vm/build.rs` runs `crates/vm/build_cext.rs`, which
   compiles the table `MODULES` with the system C compiler (`$CC`, else `cc`) against

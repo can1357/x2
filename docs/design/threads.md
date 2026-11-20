@@ -11,25 +11,13 @@ Citations are `path:line` as of Nov 17 20:20 (inventory runs `Threads.Scout{Gc,V
 
 ## 1. Decision in one paragraph
 
-A **GIL** (PLAN-2 T1, TODO §1, and the JIT side's recommendation). The interpreter stays one
-`VmThread` value: `Thread` at offset 0, then `Rt`, then the rest, so the one-pointer cast
-`*mut Thread == *mut Rt == *mut VmThread` (590+ call sites, machine-code offsets such as
-`offset_of!(VmThread, baseline_allowed)`) keeps working. Every OS thread that runs Python owns a
-boxed `ThreadState`. The interpreter's per-thread fields form an **active slot** holding the state of
-the thread that holds the GIL; taking the GIL swaps the previous holder's slot contents into its
-`ThreadState` and the new holder's in (lazily: nothing moves when the same thread re-takes it).
-The GIL is released at every blocking call and handed over at the existing safepoint poll on
-`sys.getswitchinterval()` (a new poll bit, CPython's forced-switching algorithm). A thread that
-releases the GIL first publishes a native-stack range whose registers it has spilled; the collector,
-which only ever runs on the GIL holder, scans every parked thread's value stack precisely and that
-range conservatively. Allocation, the write barrier, inline caches, quickening, type/dict/function
-versions and the method cache need no change because a GIL release point is, from the interpreter's
-point of view, exactly a call that may run arbitrary Python (rule R0 below), which the single-thread
-code already tolerates. The JIT keeps one engine and one machine-code area per interpreter;
-recordings never span a GIL hand-off; patching is unchanged; code is freed only when no thread, parked
-ones included, has an activation in it.
+Every interpreter has its own GIL, heap and machine-code engine (ADRs 0088, 0089). Each OS
+thread that executes Python in it owns a stable boxed `ThreadState`. The GIL serializes access
+to shared interpreter state; a take selects the incoming state without copying any fields.
+Native calls that wait can release the GIL after publishing their roots. See ADR 0173 for the
+FT1 amendment to the original active-slot layout.
 
-## 2. Inventory: what assumes one mutator
+## 2. Historical inventory before GIL threads and FT1
 
 Legend for "fix": **S** shared under the GIL, no change; **T** becomes per-thread (§3); **G** needs GIL
 code; **R** becomes a release point (§5); **W** per-thread wake-up / wait primitive.
@@ -148,46 +136,34 @@ code; **R** becomes a release point (§5); **W** per-thread wake-up / wait primi
 
 ### 3.1 Interpreter and thread states
 
-- **Interpreter.** The existing `VmThread` (name kept). It owns the heap, types, modules, the JIT
-  engine, the C API binding, the GIL and the registry of thread states, and it contains the
-  **active slot**: the per-thread fields of the thread that holds the GIL. Handlers, slow paths,
-  natives and machine code keep reaching everything through the one pointer they already get.
-- **`ThreadState`** (`crates/vm/src/threads.rs`, boxed, never moves). One per OS thread that ran or
-  runs Python: the main thread, threads started by `_thread`, foreign threads attached by
-  `PyGILState_Ensure`. It owns the thread's value stack, its bottom `ExcEntry`, its identity,
-  saved copies of the active-slot fields while it is not the holder, its parked native-stack range,
-  its JIT and C API per-thread records, and its boot roots.
-- **Registry.** An intrusive doubly linked list of `ThreadState`s headed in the interpreter, changed
-  only under the GIL, read lock-free by the faulthandler's signal handlers (entries are unlinked under
-  the GIL and freed after an epoch counter shows no handler reads them, the bridge's `READERS`
-  pattern, `signal/bridge.rs:14-20`).
+- `Interpreter` owns the shared object runtime (as a prefix), the VM-wide tables, shared GIL
+  and code engine, and the thread registry. It is boxed and never moves. One load from an ABI
+  `Thread` reaches it; explicit links reach the executing object's `Rt` and `VmThread`.
+- `ThreadState` is one boxed block per attached OS thread in an interpreter. It contains the
+  actual handler `Thread`, runtime and VM locals, value stack, bottom exception entry, identity,
+  park range, boot roots, and local JIT and C API data. Attaching to another interpreter on the
+  same OS thread selects a different block.
+- The registry publishes atomic links, main and active pointers. A reader outside the GIL
+  enters `ThreadReaders` before loading a published pointer. Unlinking waits for readers before
+  releasing the allocation and before the pthread may exit. Read-only signal frame dumps are
+  best-effort snapshots; they do not execute Python or take the GIL.
 
 ### 3.2 Field classes
 
-- **Hot per-thread (H): swapped.** Read by handlers or machine code at fixed offsets from `th`, so
-  they stay where they are and their contents move.
-- **Cold per-thread (C): in the `ThreadState`.** Reached through `vm.current()` (the active
-  `ThreadState`). Fields that need a stable address per thread live here.
-- **Shared (S).** Unchanged.
-- **Recomputed (R).** Derived from H fields and shared configuration by `refresh_dispatch` after a
-  switch.
+| Field | Owner |
+|---|---|
+| `Thread.{pc,base,depth,exc,stack_start,stack_end,high_water,extra_roots}` and context links | Stable thread block |
+| `Thread.poll` and cached `recursion_limit` | Stable thread block, directly readable by handlers and generated code; authoritative recursion limit in the interpreter |
+| `RtLocal.{pending_arg,native_stack_anchor,native_stack_limit,repr_active,finalizer_base}` | Stable thread block |
+| Object heap, hooks, names, types, singletons, intern table, weak tables, caches, codecs, formatting scratch pool, hash key, int conversion settings, C binding | `RtShared` in `Interpreter` |
+| `VmLocal.{exc_top,async_exc,last_annotated,asyncgen_firstiter,asyncgen_finalizer,driver_native_sp,recording_suspended,jit_stepping,deopt_rng,trace,collections_suppressed}` | Stable thread block |
+| Dispatch table, match specialization key, baseline eligibility and switch deferral count | Stable thread block; recomputed when modes change |
+| Bottom exception, value stack, pthread/native identities, serial, flags, thread dictionary, per-thread keys, park floor, wake word, boot roots, native JIT/C data | Stable thread block |
+| Config, fixtures and shared versions, builtins/modules/sys, intrinsics/common, monitoring, all shared hooks/services, `gc_frame`, types/shared keys, finalization, native module and cache metadata, root source, GIL, parking and registry | `Interpreter` |
 
-| Field | Class | Notes |
-|---|---|---|
-| `Thread.pc`, `base`, `depth`, `exc`, `stack_start`, `stack_end`, `high_water`, `extra_roots` | H | `extra_roots` nodes live on the owning thread's native stack; only the head moves |
-| `Thread.poll` | S word | the interpreter's eval breaker; per-thread bits moved (§4.3) |
-| `Thread.recursion_limit` | S | `sys.setrecursionlimit` is interpreter-wide |
-| `Rt.local: RtLocal { pending_arg, native_stack_anchor, native_stack_limit, repr_active, finalizer_base }` | H | new grouping in `objects` (ObjCore) |
-| `Rt.text_scratch` | S | pop/push pool, owned while popped |
-| every other `Rt` field | S | |
-| `VmThread.exc_top`, `async_exc`, `last_annotated`, `asyncgen_firstiter`, `asyncgen_finalizer`, `driver_native_sp`, `recording_suspended`, `jit_stepping`, `deopt_rng`, `trace` | H | swapped field by field in `threads::switch` |
-| `VmThread.table`, `match_key`, `baseline_allowed` | R | `refresh_dispatch` after every real switch |
-| `exc_bottom`, value stack region (`StackRegion`), ident (`pthread_t`), native id, serial, flags (main, daemon, foreign, exiting), `_ThreadHandle` state, parked range, saved H copies, per-thread poll bits, per-thread StateKey slots, JIT words, C API record, boot roots (function, args, kwargs), `_local` membership list | C | |
-| `VmThread.config`, builtins/modules/sys, intrinsics, common, hooks, collection fields, `servicing_queues`, `flush_hook`, `next_function_version`, `types`, `states` (shared keys), exit/teardown hooks, `finalizing`, `native_modules`, `cache_stats`, `jit`, `hot` trip counts | S | |
-
-Every new field added to `abi::Thread`, `Rt` or `VmThread` must be classified in this table. A unit
-test (`crates/vm/tests/threads.rs`) gives two thread states distinct values for every H field and
-checks they survive alternating switches; it lists the fields, so adding one means adding it there.
+`gc_frame` describes a shared collector service even while its issuing thread is parked.
+`collections_suppressed` and trace adapter state describe the calling thread; monitoring
+registrations and the heap's notification and callback queues are interpreter-wide.
 
 ### 3.3 Per-thread StateKeys
 
@@ -198,22 +174,12 @@ declaring files (`traceback.rs`, owned by another session) unchanged. `import.ti
 
 ### 3.4 The switch
 
-`threads::switch(vm, incoming)` runs with the GIL held, inside `gil::take` (§4.1):
-
-1. If `vm.active == incoming`: nothing (the same thread re-took the GIL).
-2. If `vm.active` is a thread state (not null after a final release): copy its H fields out of the
-   slot into its saved copies, and move its per-thread poll bits (`POLL_ASYNC_EXC`) into its record
-   with `fetch_and`.
-3. Copy `incoming`'s saved H fields into the slot; OR its per-thread bits into the poll word; if
-   `incoming` is the main thread and the signal bridge has pending signals, set `POLL_SIGNAL`.
-4. `vm.active = incoming`; `heap.set_stack_base(incoming.stack_base)`; the JIT engine swaps its
-   per-thread cells (§7.2); `TraceState` shared registrations follow (§14); `refresh_dispatch()`;
-   when the incoming thread's `trace.active()` disagrees with the engine's restored `inhibited`
-   word (monitoring switched on or off while it was parked), the engine is told as `set_tracing`
-   tells it (`state.rs:715-731`).
-
-The saved H copy of the `Thread` part is a full `abi::Thread` value, so `frame::report_stack` and
-the root enumeration read a parked thread exactly as they read the active one.
+A release publishes the running block's native floor and accounts for any parked machine-code
+activations. A take selects the incoming block, publishes its poll-word address to GIL waiters,
+and updates the heap's current native stack base when the block changes. Trace adapter state is
+refreshed if the interpreter's monitoring generation changed. Resuming restores the prior native
+floor for a nested release. No live or parked fields move; a stable raw pointer used by compiled
+code or a C scope still addresses the same block after any number of hand-offs.
 
 ## 4. The GIL
 
@@ -269,20 +235,18 @@ paths are unchanged until a second thread exists.
 
 ### 4.3 The poll word
 
-`Thread.poll` of the active slot is the interpreter's eval breaker: one fixed address
-(`Gil.eval_breaker`, the signal bridge's `POLL`, the C API's `POLL`).
+Every `Thread` has its own directly readable `AtomicU32`. Taking the GIL publishes the holder's
+word; releasing it withdraws that pointer before the block can be freed.
 
-| Bit | Scope | Set by | Serviced by |
-|---|---|---|---|
-| `POLL_GC`, `POLL_WEAKREF`, `POLL_COLLECTED` | interpreter | the collector (GIL holder) | whichever thread holds the GIL |
-| `POLL_SIGNAL` | main thread | C signal handler (any thread), `interrupt_main`, switch-in of main | main only; another holder clears it and hands over (§9) |
-| `POLL_ASYNC_EXC` | one thread | `request_async_exception`, `PyThreadState_SetAsyncExc` | that thread; saved/restored at a switch (§3.4) |
-| `POLL_GIL` (new, `1 << 5`) | holder | a GIL waiter after one interval; thread stress | the holder: `drop(forced)` then `take` |
-| `POLL_REMOTE` (`1 << 6`, ADR 0122) | main thread | `sys.remote_exec` (`remote::post_script`, any thread) | main only, at an eval-breaker check (`service_eval_breaker`), never in `service_poll`; another holder clears it and the main thread's switch-in raises it again; no wait is interrupted |
+| Bit | Destination |
+|---|---|
+| `POLL_GC`, `POLL_WEAKREF`, `POLL_COLLECTED`, `POLL_QUEUES_DUE` | All attached blocks while shared work is pending. The interpreter records the bits for new attachments and clears consumed work under the GIL. |
+| `POLL_GIL` | The current holder; requested by a waiter after the switch interval. |
+| `POLL_ASYNC_EXC` | The block to which the exception was posted. |
+| `POLL_SIGNAL`, `POLL_PENDING_CALL`, `POLL_REMOTE` | Main block; the signal bridge also wakes its wait word, while remote work runs only at an eval-breaker site. |
 
-`service_poll` (`state.rs:1373-1411`) gains, after the existing services: if `POLL_GIL` is set (and no
-recording runs): clear it, `drop(forced = true)`, `take`. This runs inside `slow!` with `pc`/`base`
-published and no exception pending (`vm.md:545-553`), so it is a GC point with a consistent stack.
+`POLL_WEAKREF` is outside the trace's low-byte mask. Pending C calls have their own bit so a
+worker consuming shared collector work cannot clear main's notification.
 
 ### 4.4 Where polls happen
 
@@ -367,7 +331,7 @@ single system call, so the C signal handler may call it. Measured on this machin
 different thread wakes it; a word on a never-touched zero page gives `-EFAULT` at once, so `wait`
 treats `EFAULT` (and any other error) as a spurious wake-up and the caller's loop re-checks the word. Every blocking wait of x2's own primitives (locks, joins,
 queues, the import lock) is a `WaitWord` wait inside `allow_threads`. The main thread publishes the
-word it waits on in `gil::MAIN_WAIT` so a signal delivered to another thread can wake it (§9).
+wait word in its registered block so a signal delivered to another thread can wake it (§9).
 
 Native modules go through `crates/builtins/src/stdlib/release.rs` rather than calling
 `allow_threads` directly:
@@ -458,48 +422,25 @@ Never released: non-reentrant libc lookups (`getservby*`, `getprotobyname`, `get
 
 ### 6.1 What a parked thread publishes
 
-Before a release (R7), in its `ThreadState`, with release ordering through the GIL mutex:
-
-- `park_low`: the address of a `gc::NativeFloor` captured by a frame that stays suspended for the
-  whole park (`allow_threads`'s frame; `service_poll`'s forced switch; the innermost `CallScope`
-  floor for C code, §12.3). The floor's spilled callee-saved registers sit at that address, so the
-  range below covers what the thread kept in registers.
-- `stack_base`: the high end of its native stack, queried once when the thread is bound.
-- its value-stack state in the saved `Thread` copy (`pc`, `base`, `high_water`) and the rest of the
-  saved H fields (written at the lazy switch, §3.4, before any collection can run).
-
-Frames below `park_low` (the blocking call, C code running without the GIL, the GIL wait itself) are
-not scanned: by R1 they hold no reference that is not also held above.
+Before releasing the GIL a running block publishes `park_low`, the address of a suspended
+`NativeFloor` containing its callee-saved registers. The native range extends up to the block's
+`stack_base`, queried when it binds. Its actual ABI thread already holds the published `pc`,
+`base` and `high_water`; no copying is needed. Frames below `park_low` can keep running without
+the GIL and may not be scanned. For C this is the driver/`CallScope` floor; a foreign thread
+with no suspended Python frames can publish an empty range.
 
 ### 6.2 Root enumeration
 
-`VmRoots::report` (`state.rs:1466-1532`) reports the shared roots once (builtins, modules, types,
-intrinsics, the JIT engine's roots, `Rt`'s shared roots through `Rt::report_shared_roots`) and then, for
-every registered `ThreadState`:
+`VmRoots` reports shared roots once (object-runtime, builtins/modules, types, shared state keys,
+intrinsics, common constants and the JIT engine). It visits every registered block's value stack,
+local exception/argument/repr/extra-root state, VM locals, handled-exception bottom, thread dict,
+per-thread keys and boot roots. The scanner clears dead slots and updates each block's high
+water. The collecting block is scanned natively by the heap with its own recorded stack base;
+each other block with a published floor also contributes `[park_low, stack_base)`.
 
-- the active one: `report_stack(&vm.rt.th)` and `Rt::report_thread_roots(&vm.rt.local, &vm.rt.th)`
-  (`th.exc`, the extra-roots list, `pending_arg`, `repr_active`), the VM H fields (`async_exc`,
-  `last_annotated`, asyncgen hooks, trace callables), `exc_bottom`, per-thread StateKeys, boot roots;
-  its native stack is scanned by the heap as today (`spill_and_scan` from the collecting frame to
-  `set_stack_base`'s value);
-- a parked one: the same from its saved copies (`report_stack(&ts.saved_thread)`, which also clears
-  its dead slots and lowers its `high_water`: safe, the owner re-takes the GIL before touching its
-  stack), plus `roots.conservative(ts.park_low .. ts.stack_base)`.
-
-**gc hook (agreed with ObjCore, written by Threads):** `unsafe fn Roots::conservative(&mut self, range:
-Range<usize>)` visits every aligned word in the range through `Heap::candidates(word)` (raw address
-and NaN-boxed value, interior pointers included, exactly the native scan's test; a minor marks only
-young objects, as for the collecting thread's stack), and `fn Heap::set_stack_base(&mut self, base:
-usize)` replaces the `pthread_self` cache for the collecting thread; `native_floor` keeps applying to
-the collecting thread only, and `spill_and_scan`'s `skip` range for the `Heap` itself stays.
-**objects hook (agreed with ObjCore, written by Threads):** `RtLocal` (§3.2) with
-`RtLocal::new_for_current_thread(budget)` anchoring
-the native-stack limit on the calling OS thread, and `report_roots` split into
-`report_shared_roots(&self, roots)` and `report_thread_roots(local: &RtLocal, th: &Thread, roots)`.
-
-Minor collections, a major's start and its final remark all call `report`, so every parked thread is
-rescanned at the remark: stack-slot writes have no barrier (G3) and the remark must see every stack.
-The verifier calls `report` too and does no native scan, as now.
+Minor collection, major start/final remark and verification keep their existing root-reporting
+rules. In particular, remark rescans the actual value stacks rather than relying on a barrier
+on stack stores. The verifier diagnoses precise roots, not arbitrary conservative stack words.
 
 ### 6.3 Thread start and exit versus the registry
 
@@ -528,7 +469,7 @@ for no gain under a GIL (free-threading would need them, §15).
   drains everything left when it resumes.
 - `gc.collect()`: `collect_with_native_floor` floors only the collecting thread's own scan; parked
   ranges are reported whole.
-- `collections_suppressed` is per thread (swapped with the other `VmLocal` fields): set while
+- `collections_suppressed` is per thread (in `VmLocal`): set while
   that thread's `gc.collect()` runs, so another thread's automatic collections stay reported to
   `gc.callbacks` when the collecting thread releases the GIL in a callback or finalizer. Readers
   see the active (collecting) thread's flag. The JIT's weak-constant mode also requires no
@@ -538,30 +479,19 @@ for no gain under a GIL (free-threading would need them, §15).
 
 ### 7.1 One engine, one code area per tier
 
-The engine stays a field of the interpreter; every thread uses it under the GIL. Anchors in shared
-`Code` words, `EntrySlot`s, `kbase[-9]`, exit counters and validity cells keep their single owner.
-`Engine::of(vm)` and the casts of `jit_api.rs`, `exit.rs:335`, `helpers.rs:924`,
-`record/access.rs:50,674`, `deps.rs:335` stay valid because `VmThread` remains the interpreter. The
-engine's `Cell`/`RefCell`/`Rc` state needs no atomics: it is only touched under the GIL.
+The interpreter owns one engine and code area per tier, used under its GIL. Engine access from
+Rust uses the linked context. Generated code still keeps the thread register. Trace polls,
+recursion checks and publication are thread-relative; baseline also hoists the interpreter
+pointer for shared metadata such as the Latin-1 singleton array. Heap cursor and generation
+addresses remain owned by the interpreter.
 
 ### 7.2 Per-thread engine state (VmJit)
 
-`decline_once`, `redirect`, `inhibited` (tracing is per thread; `sys.monitoring` is interpreter-wide
-and keeps inhibiting everyone), the baseline tier's `Shared.word` and `Shared.rng` (its
-`--baseline-stress` generator; `decline` is never written), and a per-thread
-activation count `mine` (the "a trace of mine is on my native stack" rule of `trip` and of the nested
-recording check, `engine.rs:1536,1587`) are per thread. They stay engine-owned cells at their current
-addresses (mcode and `EntrySlot.decline` point at them) and are swapped by
-`JitEngine::swap_thread_words(&self, words: &mut JitThreadWords)`, called by `threads::switch`
-(`JitThreadWords = [u64; 8]` in the `ThreadState`, opaque to the VM; `redirect: Option<(usize, u32)>`
-encoded as two words and a flag). The trip rule (`self.running.get() > 0`, "no trips while a trace is
-on this thread's native stack") and the nested-recording check use `mine`; the flush deferral keeps
-using `running`. `recording` is not swapped (it never spans a hand-off, §7.3; asserted in debug
-builds). Agreed with VmJit: Threads writes the trait method (`vm/src/jit_api.rs`, with a default body
-so other `JitEngine` implementations compile) and the engine implementation (`jit/src/engine.rs`) as
-additive edits. Word layout: `decline_once` (1), `redirect` (3), `inhibited` (1), `mine` (1), then
-the tier's two words, which the engine's implementation passes to `Tier::swap_thread_words(&self,
-words: &mut [u64; 2])` (written by Baseline once the batch-B signature is fixed).
+`JitLocal` owns `decline_once`, redirect, inhibition, baseline exit word/stress RNG and the
+block's parked activation accounting. Taking or releasing the GIL adjusts shared parked
+activation counts, not these words. Generation totals include live activations on every thread;
+retirement closes entry points before reaping code and waits for all active/parked entries to
+leave. Fork-child cleanup removes only counts belonging to the vanished blocks.
 
 ### 7.3 Recording never spans a hand-off
 
@@ -676,7 +606,7 @@ updates or per-thread execution copies (TODO §1 "Code mutation", FT).
   (oracle). The bridge's owner test (`signal.rs:150-162`, poll-word identity) becomes "the current
   thread state is the main one", since every thread now sees the same poll word.
 - The C handler (`bridge.rs:120-170`, any thread, async-signal-safe) keeps setting the pending bitset,
-  `POLL_SIGNAL` on the eval breaker and the wakeup fd, and adds `WaitWord::wake_all(MAIN_WAIT)`, so a
+  `POLL_SIGNAL` on the main block and the wakeup fd, and wakes that block’s wait word, so a
   main thread blocked in a lock, join, queue or import-lock wait returns `Interrupted`; a signal
   delivered to the main thread itself interrupts the wait with `EINTR`. The main thread then re-takes
   the GIL (asking for it after one interval), runs the handlers, and raises or retries (R4). Oracle:
@@ -846,7 +776,7 @@ ThreadHead`/`PyThreadState_Next` walk the registry.
 - `PyThread_start_new_thread(func, arg)` spawns an OS thread running the C function with no Python
   state (it calls `PyGILState_Ensure` itself), returning its ident; `PyThread_exit_thread`,
   stack-size functions as CPython.
-- `PyThreadState_SetAsyncExc(id, exc)`: find the state by ident, set its (saved or active)
+- `PyThreadState_SetAsyncExc(id, exc)`: find the state by ident, set its own
   `async_exc` and `POLL_ASYNC_EXC`, return the count.
 - `PyMutex_Lock` parks with the GIL released when contended (CPython detaches); `PyThread_acquire_
   lock_timed` waits on a `WaitWord` (no detach, as CPython); `intr_flag` returns `PY_LOCK_INTR` on the
@@ -855,19 +785,17 @@ ThreadHead`/`PyThreadState_Next` walk the registry.
 
 ### 12.3 Call scopes and the parked range of C code
 
-- `RT` stays the interpreter's `Rt` (one address); `CallScope` keeps re-publishing it for the aliasing
-  rule. `BOUND_VM` is the interpreter; teardown runs at interpreter drop, never at a thread's exit.
-- Scope depth and the drain list are per thread (C record): a thread's outermost scope exit drains
-  only its own immediate mirrors, which only C code on that thread can borrow. Today's shared depth
-  would starve the drain while any thread blocks in C.
-- `CallScope::enter` captures a `gc::NativeFloor` in its caller's frame (the x2 frame that calls C,
-  suspended until C returns) and keeps the innermost floor in the C record. `PyEval_SaveThread`
-  publishes that floor as `park_low`: the scan covers only suspended x2 frames, never the C frames
-  that keep running without the GIL (no racy reads), while the floor's registers hold what the x2
-  caller kept in callee-saved registers. A state with no scope (a foreign thread) publishes an empty
-  range. C code keeps objects it uses after `Py_END_ALLOW_THREADS` alive through references it owns
-  (reference counts are roots, E5), which CPython requires anyway because another thread may release
-  the last reference meanwhile.
+- The active C binding publishes interpreter identity and shared C state, not an execution
+  runtime pointer. `rt()`/`vm()` use the calling thread's block, or its binding-matched
+  scoped reborrow while C code executes. The joined C API lock still switches static regions
+  between bound interpreters, not between threads of one interpreter.
+- Scope nesting, immediate-mirror drain, trashcan and scope marks belong to the actual block;
+  another holder invalidates young-mirror marks by the hand-off epoch. The outermost scope
+  drains only its own block's list.
+- `PyEval_SaveThread` publishes the floor of its suspended Python frames. The collector never
+  scans C frames that keep running without the GIL. `PyEval_RestoreThread` or a borrowed C
+  callback reacquires the same block. A callback nested under a release preserves the outer
+  published native range.
 
 ### 12.4 Shared registries and callbacks
 
@@ -890,12 +818,12 @@ ThreadHead`/`PyThreadState_Next` walk the registry.
   a fresh `Gil` held by the forking thread (the old one is leaked: another thread may have held its
   mutex); every other `ThreadState` unregistered and freed without running anything (their OS threads
   do not exist) and removed from `_local`s; their handles marked done; the forking thread becomes the
-  main thread (`_get_main_thread_ident`, signal bridge, `MAIN_WAIT`, faulthandler); the import lock
+  main thread (`_get_main_thread_ident`, signal bridge, its wait word, faulthandler); the import lock
   reinitialised (owned by the forking thread if it held it); the faulthandler watchdog forgotten; the
   JIT generation counts reset (§7.5); then the existing signal and kqueue resets and the after-fork
   callbacks. `builtins.md` "Fork" is rewritten accordingly.
 - Status (Nov 17): implemented as above (`VmThread::after_fork_child` + `thread::after_fork_child`,
-  first step of `posix::after_fork_child`; the warning comes after the `after_in_parent` hooks and
+  `posix::after_fork_child` after disposing of vanished C thread records; the warning comes after the `after_in_parent` hooks and
   counts registered thread states, not OS threads). Corpus `t4/threading/threading_fork.py` (fork from
   main and from a non-main thread, joins in the child, `register_at_fork` order, warning as error,
   `multiprocessing` fork context).
@@ -903,7 +831,7 @@ ThreadHead`/`PyThreadState_Next` walk the registry.
 ## 14. All-threads introspection
 
 - `sys._current_frames()` / `sys._current_exceptions()`: one entry per registered thread, from the
-  saved `pc`/`base` and `exc_top` chain of parked threads (ADR 0047 updated). Frame objects for a
+  `pc`/`base` and `exc_top` chain in each stable block (ADR 0047 updated). Frame objects for a
   parked thread's frames need an additive helper in `traceback.rs` that takes the thread state.
 - `faulthandler`: dump every registered thread ("Thread 0x... (most recent call first):", "Current
   thread 0x..." for the caller), the fatal and user handlers finding the current thread by
@@ -911,8 +839,8 @@ ThreadHead`/`PyThreadState_Next` walk the registry.
 - `threading.settrace_all_threads`/`setprofile_all_threads` (`sys._settraceallthreads`,
   `_setprofileallthreads`): set the adapter on the calling thread and, for every parked state,
   its function in that state's per-thread `trace.roots` list and its adapter events in
-  `saved_vm.trace`. `sys.monitoring` tool names, callbacks and event sets are per interpreter
-  (`trace.tools`, `VmThread::monitoring`); `switch_thread` ends with `trace::after_switch_in`,
+  its VM-local `trace`. `sys.monitoring` tool names, callbacks and event sets are per interpreter
+  (`trace.tools`, `Interpreter::monitoring`); activation ends with `trace::after_switch_in`,
   which recomputes stepping when the sets' generation moved (ADR 0027). Done Nov 18.
 - `tracemalloc`: state moves from the thread-local into the interpreter (GIL holder's tracebacks).
 - Status (Nov 17): `_current_frames`/`_current_exceptions` walk the registry
@@ -927,21 +855,12 @@ ThreadHead`/`PyThreadState_Next` walk the registry.
   `corpus/pending/threads/threading_trace_all.py`.
 
 ## 15. Free-threading: what stays open
-The staged plan (a build variant, stages 1–8, and stage 0 in the default build) is
-[free-threading.md](free-threading.md), ADR 0123.
 
-
-- The per-thread/shared classification (§3.2) is the free-threaded thread struct: `abi::Thread` plus
-  `RtLocal` plus the VM H fields plus the cold `ThreadState`. Free-threading would give each thread
-  its own copy of those at its own address (`th` pointing at it) and replace the one-pointer casts
-  (`Rt::from_thread`, `VmThread::from_thread`, `from_rt`, mcode `offset_of!(VmThread, …)` loads) by a
-  load of the interpreter pointer; the swap (§3.4) is the only GIL-specific mechanism and lives in
-  one function.
-- `allow_threads` closures are already free-threading-safe regions (R1–R3).
-- Not done here, and not made harder: per-thread allocation buffers and atomic heap metadata
-  (§6.4), barrier ordering and concurrent marking, atomic or copied code mutation (§8), per-object
-  locks for containers, stop-the-world for patching and flush (today the GIL), `PyCriticalSection*`
-  and `Py_GIL_DISABLED` headers (ADR 0055).
+FT1 and ADR 0173 remove the slot swap and separate OS-thread attachments from the shared
+interpreter in the default build. There is still one mutator per interpreter. The variant in
+[free-threading.md](free-threading.md) later adds per-thread allocator cursors, stop-the-world
+handshakes, concurrent barriers and container locking, independent bytecode copies, concurrent
+JIT validity rules and the `Py_GIL_DISABLED` C ABI. The R1–R3 blocking-closure rules still apply.
 
 ## 16. Testing
 

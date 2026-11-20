@@ -7,7 +7,7 @@ VmJit). Background: [jit.md](jit.md) (hot counters, recorder, exits, `J*` bytes)
 Wave 0: INT is the 47-bit payload shifted left by 17; snapshot entries are 64 bits; traces are
 rooted by a per-trace root range and freed only by a full flush (v1); entry is the C-ABI
 trampoline `x2_jit_enter(th, base, mcode, kbase) -> u64`, every exit goes through one handler
-that calls `x2_jit_exit(th, exit_state, trace, exitno) -> u64`; pinned registers in traces
+that calls `x2_jit_exit(th, exit_state, trace, exitno) -> ExitResult`; pinned registers in traces
 arm64 BASE=x19 TH=x20, x86-64 BASE=rbx TH=r12; `CALLG` only at inline depth 0 in Phase 13;
 entry bytes `JLOOP = 0xe0`, `JENTER = 0xe1`.
 
@@ -268,6 +268,7 @@ set), **M** guard bit mandatory.
 | 83 | `FSQRT2` | ref | ref | N | flt | the square roots of the `flt` values a and b in one packed operation (§5.11): the result is `sqrt(a)`; `sqrt(b)` is the result of the `FHI` right after it. x86-64: `movaps d, a; unpcklpd d, b; sqrtpd d, d`; AArch64: `fmov d, a; mov vd.d[1], vb.d[0]; fsqrt vd.2d, vd.2d` |
 | 84 | `FDIV2` | ref | ref | N | flt | the quotients of two pairs of `flt` values in one packed operation (§5.11): op1 `CARG n1 n2` the dividends, op2 `CARG d1 d2` the divisors (the `CARG`s emit no code). The result is `n1 / d1`; `n2 / d2` is the result of the `FHI` right after it. x86-64: the dividends packed into the destination, the divisors into the scratch `xmm15`, `divpd`; AArch64: the divisors in a scratch register, `fdiv vd.2d, vd.2d, vt.2d` |
 | 85 | `FHI` | ref | — | N | flt | the second result of the paired operation op1 (`FSQRT2`, `FDIV2`), which must be the instruction right before it (its register still holds both lanes; nothing else ever does: a spill, a snapshot and every other instruction see only the scalar results). x86-64: `pshufd d, p, 0xee` (SSE2; copies the high double without reading the old destination); AArch64: `mov dd, vp.d[1]` |
+| 86 | `LREV` | ref | ref | S | nil | reverse the boxed list items in `[ptr a, ptr b)` with an integer swap loop; an empty or inverted range is a no-op. The recorder guards both bounds and emits the owner's write barrier. |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads
@@ -280,7 +281,7 @@ ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UG
 `flt→int` (GUARD mandatory: fails unless the value is integral and in the int range; the
 recorder truncates first with `FPMATH trunc` when Python truncates), `int→i64` (payload,
 `x >> 17`), `i64→int` (GUARD mandatory: fails outside the int range), `i64→flt`, `u8/u16/u32→i64`
-(zero-extend), `i32→i64` (sign-extend), `i64→i32/u32` (truncate).
+(zero-extend), `i32→i64` (sign-extend), `i64→i32/u32/u16/u8` (truncate).
 
 ### 3.3 Semantics the reference interpreter fixes
 
@@ -357,6 +358,22 @@ return any object, raise, or run reflected comparison. Unversioned classes use r
 modulus, both native backends try one conditional subtraction. An unsigned range check
 accepts the candidate only in `[0, modulus)`; all other sums take signed remainder. This
 does not assume loop-entry values are already reduced.
+
+**Unit slices.** Exact lists and tuples with `None` or immediate-int bounds and a step of
+`None` or `1` can copy up to twelve items with `NEWLIST`/`NEWTUPLE` and item loads and
+stores. Clamp the bounds against the current length and guard the recorded count before
+allocating; keep the source owner live across the allocation even if its storage pointer
+forwards from an earlier load. Exact tuples preserve full-slice identity and reuse the
+empty tuple for an empty slice. A dynamic slice-object key guards its exact type and step
+before loading its immutable start and stop. Other shapes use the existing helpers or
+interpreter.
+
+When both slice copies die in `l[a:b] = l[a:b][::-1]`, the recorder rolls them back if the
+list ref and both bounds agree (including equal constants in `GET_ITEM_K`/`SET_ITEM_K`).
+The exact-list, sorting-state and bounds guards all resume at the first slice. Lists of up
+to 32 items use `LREV` and `OBAR`; larger lists use the range helper and its indexed
+remembered-card barrier. Nothing calls Python or collects during the swaps. `LREV` invalidates
+forwarding of list item or unknown-memory accesses, not the list's length or storage pointer.
 
 **Fused loops.** A loop whose header is an `UNPACK` fused by its `ITER_NEXT`/`ITER_NEXT_NATIVE`
 (the interpreter writes the row into the `UNPACK` targets and continues at header+1) is
@@ -452,20 +469,17 @@ barrier. The empty-list guard exits before the call so the interpreter raises `I
 indexed pop and subclass methods do not use this path.
 
 **Allocation fast path:** not an IR form. `NEWTUPLE`/`NEWLIST`/`NEWOBJ` stay single guarded
-instructions (§6.2), and the backend may inline the GC's size-class cursor pop in their
+instructions (§6.2), and the backend may inline the GC's size-class cursor bump in their
 lowering. The recipe is documented on `gc::Heap::cursor_addr`, with all offsets exported by
 `gc`:
 
-- **Where:** `c = heap.cursor_addr(SizeClass::for_size(size))`, a constant for the runtime's
+- **Where:** `c = heap.cursor_addr(SizeClass::for_size(size), kind)`, a constant for the runtime's
   lifetime. Its fields are reloaded on every allocation: any slow-path allocation or
   collection refills or empties it.
-- **Pop:** if `free == 0`, call the helper. Otherwise:
-  - `bit = ctz(free)`, `slot = word_base + bit * class.bytes()`, `free &= free - 1`
-    (one `blsr` on x86-64 with BMI1);
-  - set `bit` in `*alloc_word`, and in `*release_word` when `heap.needs_release(kind)`;
-  - add `class.bytes()` to the bytes statistic and 1 to the objects statistic
-    (`Heap::STATS_*_OFFSET`);
-  - write `heap.header_words(ty, kind, class.layout())`.
+- **Bump:** load `slot = top`, compare it unsigned with the cursor's `limit`. If `slot >= limit`, pop from the sparse word and set the relevant side bits, or call the helper if there are no granted slots. Otherwise
+  store `slot + class.bytes()` as the new `top` and write
+  `heap.header_words(ty, kind, class.layout())` at `slot`. The pointer bump does not write bitmaps. Allocation totals are maintained by the heap,
+  not by the inline sequence.
 - **Initialise:** set every traced payload word before the next GC point, since slots are not
   zeroed. For a tuple, `len` plus `None` items. For a list of at most `INLINE_MAX` items, the
   struct words `objects::list::fresh_layout` gives (the items pointer is the object's address
@@ -544,7 +558,7 @@ private; offsets are derived from the `#[repr(C)]` definitions cited and re-chec
 | 44 | `dict.slots` | 48 | u64 | `Dict.slots` (crates/objects/src/dict.rs:52-69): index table size, power of two or 0 |
 | 45 | `dict.indices` | 56 | ptr | `Dict.indices`: entry numbers, `index_width(slots)` bytes each, `max` = EMPTY, `max-1` = DUMMY |
 | 46 | `dict.entries` | 64 | ptr | `Dict.entries`: `[key, value]` words, `[hash, key, value]` when `mode & 1`; base of `AREF` (own alias class) |
-| 47 | `dict.mode` | 72 | u8 | `Dict.mode`: bit 0 general (hashed entries), bit 1 watched |
+| 47 | `dict.mode` | 72 | u8 | `Dict.mode`: bit 0 general (hashed entries), bit 1 watched, bit 2 keys-version JIT dependency, bit 3 displaced insertions (initialized probe-dependency flags) |
 | 48 | `dict.mutations` | 80 | u64 | `Dict.mutations`: bumped by every change |
 | 49 | `str.hash` | 16 | u64 ro | `Str.hash` (crates/objects/src/string.rs:30-35): cached hash, `-1` until computed; `Version` lifetime |
 | 50 | `gen.send_slot` | 32 | u32 | `GenCore.send_slot`: the image slot the next resume writes the sent value into, `NO_SEND_SLOT` for none |
@@ -1216,8 +1230,8 @@ pub struct CallInfo {
     pub effects: Effects,
 }
 pub enum ArgKind { Thread, Val, I64, Ptr, F64, I32 }
-pub struct Effects(u8); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE 0x08, LOAD 0x10,
-                        // STORE_DICT 0x20, LOAD_SET 0x40, STORE_ITER 0x80
+pub struct Effects(u16); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE 0x08, LOAD 0x10,
+                         // STORE_DICT 0x20, LOAD_SET 0x40, STORE_ITER 0x80, STORE_LIST 0x100
 ```
 
 - `LOAD_SET` (with `LOAD` alone): the helper reads only set memory (`set.*` fields, the
@@ -1235,6 +1249,11 @@ pub struct Effects(u8); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE 
   iterator the helper steps, which no IR field names. A load survives unless it reads an item
   of an array of unknown owner or raw memory of unknown region. *Obligation:* `dict_iter_next`
   (`dict::next_entry_slot`) writes only the iterator's cursor, remaining count and dict word.
+- `STORE_LIST` (with `STORE`, without `PYTHON`): the helper writes only list fields or item
+  storage. Loads of list fields, list items, and item arrays or raw memory of unknown origin
+  do not survive. Other loads, including the source and index of a fresh sequence iterator,
+  can forward across the call. This lets sinking remove an iterator used only to build a list
+  with `list_append`; link snapshots and escaping iterators still require real objects.
 - A helper with `STORE_ITER` and no `PYTHON` changes no dict's keys, class or
   function, so the recorder does not re-check its version dependencies at the loop header after
   it (`Effects::keeps_versions`, `Recorder::recheck_dependencies`).
@@ -1272,7 +1291,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 9 `RANGE_NEW` | `range_new` | `(th, start, stop, step)` | val | ALLOC | three ints (guarded); `MISSING` with nothing pending on failure, guarded `NE MISSING` on the snapshot before the instruction (its exit re-executes it and the interpreter raises), so it is allowed in generator bodies |
 | 10 `NUM_BINARY` | `num_binary` | `(th, a, b, op: u32 = BinOp as u8)` | val | ALLOC RAISE | exact numbers (guarded): never Python |
 | 11 `ALLOC_TUPLE` | `alloc_tuple` | `(th, n: i64)` | val | ALLOC | unsunk `NEWTUPLE`: `n` items `None`, filled by the trace; `MISSING` (exception cleared) on failure |
-| 12 `LIST_APPEND` | `list_append` | `(th, list, item)` | val | ALLOC RAISE STORE | exact list (guarded) |
+| 12 `LIST_APPEND` | `list_append` | `(th, list, item)` | val | ALLOC RAISE STORE STORE_LIST | exact list (guarded) |
 | 13–17 | `getattr` `setattr` `getitem` `setitem` `iter_next` | generic protocols | val | all | Phase 14 (`PYTHON`); `iter_next`: `MISSING` = exhausted |
 | 18 `CALL` | `call` | `(th, callee, args: *const Value, nargs: i64, kwnames)` | val | all | Phase 14 |
 | 19 `SET_ADD` | `set_add` | `(th, set, item)` | val | ALLOC RAISE STORE | one probe (`objects::set::add_fast`): `None`, `MISSING` (needs Python, nothing added) or `ERR` (a table growth's `MemoryError`) |
@@ -1306,7 +1325,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 49 `GLOBAL_LOOKUP` | `global_lookup` | `(globals, builtins, name)` | val | LOAD | an uncached `LOAD_GLOBAL`: the value in the exact globals dict, else builtins; `UNBOUND` when missing, lazy or not a dict (the interpreter decides) |
 | 50 `SET_REMOVE` | `set_remove` | `(th, set, key, missing_ok i64)` | val | STORE | `set.remove`/`set.discard` with one probe (`objects::set::remove_fast`) when it runs no Python; `UNBOUND` (nothing changed) when it would, or `remove`'s key is absent; never allocates or raises |
 | 51 `SLICE_REV` | `slice_rev` | `(th, seq, start, stop)` | val | ALLOC RAISE | `seq[start:stop][::-1]` at once (a dying slice copy fused with its reversal, `Recorder::fuse_previous`); `UNBOUND` for other kinds |
-| 52 `LIST_REVERSE_RANGE` | `list_reverse_range` | `(th, list, start, stop)` | val | LOAD STORE | `l[a:b] = l[a:b][::-1]` (the reversed copy dying at the store): the normalised range reversed in place; `None` or `UNBOUND` |
+| 52 `LIST_REVERSE_RANGE` | `list_reverse_range` | `(th, list, start, stop)` | val | LOAD STORE | the large-list path of `l[a:b] = l[a:b][::-1]`: the normalised range reversed in place with an indexed barrier; `None` or `UNBOUND` |
 | 53 `SLICE_REV_BY` | `slice_rev_by` | `(th, seq, slice)` | val | ALLOC RAISE | `seq[slice][::-1]` at once for a step-less slice object (an unfused copy `FreshKind::SliceBy` fused with its reversal); `UNBOUND` otherwise |
 | 54 `NUM_ARITH` | `num_arith` | `(th, a, b, op i32)` | val | ALLOC RAISE | `a op b` (`objects::BinOp` index) of exact numbers where an operand or the result is a big int (`access::int_binary`/`int_unary`); the boxed result, `ERR`, or `UNBOUND` when an operand is not an exact number |
 | 55 `NUM_COMPARE` | `num_compare` | `(a, b, op i32)` | val | pure | `a op b` (`helpers::RICH_OPS` index) of exact numbers, big ints included: `True`/`False`, `UNBOUND` for other operands. After a guarded `NUM_ARITH` remainder by a constant exact int, the recorder folds `r < 0` for a positive divisor or `r > 0` for a negative one to `False`, including reversed comparisons. This does not assume a float remainder is ordered. |
@@ -1540,6 +1559,9 @@ may use its own typed register names, e.g. `emit::x64::{Gpr, Xmm}`).
 | helper call | `movz/movk x17` ×4 + `blr x17` | `mov r11, imm64` + `call r11` |
 | interpreter handler ABI (`J*` handler side) | pc x20, base x21, kbase x22, dispatch x23, th x24, ins w25 | pc r12, base r13, kbase r14, dispatch r15, th rdi, ins esi |
 
+TH is the stable ABI thread of this activation, not a shared interpreter. Its poll word and
+cached limit remain TH-relative on both targets.
+
 ### 7.2 Code emission
 
 Assembly runs backwards (LuaJIT): each encoder writes into a byte buffer whose position
@@ -1590,7 +1612,10 @@ The IR's spill byte `s` (1..=255) names slot `s`; slot 0 belongs to the exit stu
   8-byte literal). On entry to the handler: `[rsp] = trace_id`, `[rsp+8] = k`, `rsp + 16` = trace
   rsp at the guard; every register holds the trace's value.
 - The handler (VmJit, `entry/*`) fills `ExitState`, calls `x2_jit_exit(th, &state, trace_id, k)`
-  with th from the pinned TH register, and returns the result from the `x2_jit_enter` frame (found at spill base + 2048, §7.5).
+  with th from the pinned TH register. `ExitResult` holds the exit word and an optional
+  guarded machine-code entry. The handler returns the word from the `x2_jit_enter` frame
+  (found at spill base + 2048, §7.5) when the entry pointer is null. Otherwise it removes
+  only the saved exit state and stub words and jumps to the entry in the existing native frame.
   Side-trace patching retargets the guard branch (arm64 `b.cond`/`cbz`/`tbz` if in range, else
   the stub's `bl`; x86-64 `jcc rel32`).
 
@@ -1711,9 +1736,12 @@ trace's own anchor, which covers the `RETURN` of an entry trace. The backends em
 order):
 
 - **`Input::link: Some(entry)`** (`LJ_TRLINK_ROOT`, `Backend::tail_link`): the snapshot is at
-  depth 0; its value entries are written into their slots (boxed), then a branch to `entry`
-  (far: `ldr x17, lit; br x17` / `mov r11, imm64; jmp r11`). Side traces ending at an anchor
-  with a trace, entry traces stopping at a loop header that has a trace.
+  depth 0. A same-frame link first checks for a pending poll (`POLL`), then writes the
+  snapshot's value entries into their slots (boxed) and branches to `entry`
+  (far: `ldr x17, lit; br x17` / `mov r11, imm64; jmp r11`). The `LinkPoll` exit restores
+  the destination snapshot and services the poll before resuming at that guarded entry
+  (jit.md §10.5). Side traces ending at an anchor with a trace, entry traces stopping at a
+  loop header that has a trace.
 - **`Input::uprec: Some(UpRecLink { extent, frames })`** (`LJ_TRLINK_UPREC`,
   `Backend::tail_uprec`; Python has no tail calls: `return f(x)` is up-recursion too): the
   snapshot is at word 1 of the root function inside an inlined self-call (recorder: every

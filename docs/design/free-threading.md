@@ -83,14 +83,16 @@ the rest exist only in the variant.
 
 ### 4.1 Thread state (stage 1, D)
 
-Today the active slot is swapped into the interpreter at every GIL hand-off (threads.md §3.4):
-`*mut Thread == *mut Rt == *mut VmThread`, 590+ casts and machine-code offsets depend on it.
-Parallel threads need one `Thread`/`RtLocal`/VM-local block per OS thread at its own address,
-with the interpreter reached by one load (`th.interp`). The classification of threads.md §3.2
-already lists every field. Machine code keeps its thread register; the loads of interpreter
-fields gain one indirection (an `ldr` from the thread block, hoisted per trace).
-Independently useful: the swap at every hand-off disappears (a threaded program's switch cost
-drops from copying the active slot to storing one pointer).
+ADR 0173 splits the interpreter from its stable thread blocks in the default build.
+Each OS-thread attachment owns its ABI `Thread`, `RtLocal` and VM locals. A GIL hand-off
+selects a block without exchanging its fields. The `Thread` links reach the runtime and VM
+context directly, and the shared interpreter by one load.
+
+Handlers and both native tiers keep the thread register. The poll word and cached recursion
+limit stay thread-relative; the interpreter routes each request to the right block(s) and
+refreshes the cached limit on changes. Baseline code hoists the interpreter link for shared
+fields. The collector reports the real per-thread roots and the C API selects its calling
+thread's block and reborrow. No free-threading feature is involved in this stage.
 
 ### 4.2 Allocation (stage 2)
 
@@ -219,7 +221,7 @@ for one owner working the stage end to end, tests included. Each stage is a `TOD
 | Stage | Content | Build | Size (agent-days) | Single-threaded cost | Useful on its own |
 |---|---|---|---|---|---|
 | 0 | API surface (§6.1), `abi3t` loading (§6.2), GIL hold time of blocking natives (§6.3), interpreter pools as the documented parallel path | default | done | 0 (no hot path touched, §7) | yes: landed |
-| 1 | Per-thread thread blocks, interpreter by one load (§4.1) | default | 4–6 | ≤ 1% (one load per interpreter-field access in machine code, hoisted) | yes: no slot swap at GIL hand-offs |
+| 1 | Stable per-thread blocks, targeted poll words, shared interpreter by one load (ADR 0173, §4.1) | default | implemented | ≤ 1% target for retired instructions | no slot swap at GIL hand-offs; measure against previous build |
 | 2 | Variant build (feature, ABI tag); per-thread allocation cursors, atomic barrier slow path, per-thread remembered sets (§4.2, §4.3) | variant | 5–7 | ≈ 0–1% | no |
 | 3 | Stop-the-world handshakes; collections at handshakes (§4.4, §4.5) | variant | 4–5 | ≈ 0% (polls exist) | no |
 | 4 | Container locks and publication order (§4.6) | variant | 10–15 | 3–8% (dict/list-mutation-heavy kernels: deltablue, richards, json) | no |
@@ -335,7 +337,7 @@ warmed, so interpreter start-up is excluded; x2-w38-linux, box load average ≈ 
 - Stage 1 (§4.1) is the first stage useful in the default build; it rewrites the one-pointer
   casts across `abi`, `objects`, `vm`, `jit` and `capi` and is not started (§9).
 
-## 9. Why stage 1 is not landed yet
+## 9. Original staging rationale (before FT1)
 
 Stage 1 is safe only as a whole: every `Rt::from_thread`/`VmThread::from_thread` cast and every
 machine-code `offset_of!(VmThread, …)` load must switch to the thread block's interpreter

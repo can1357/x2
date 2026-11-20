@@ -42,29 +42,25 @@ edit shared modules: ask the orchestrator.
 
 ## 2. The runtime context
 
-```rust
-#[repr(C)]
-pub struct Rt {
-    pub th: abi::Thread,          // first field: *mut Thread from vm IS a *mut Rt
-    pub consts: Singletons,       // canonical objects and caches
-    pub interned: intern::Interned,
-    pub hash_key: [u64; 2],       // SipHash-1-3 key for str/bytes hashes
-    pub int_max_str_digits: usize,
-    /* private: heap, hooks, builtin types, names, pending error, … */
-}
-```
+`Rt` is the thread-local context: its `th` is the real ABI thread, its `RtLocal` owns
+error and recursion/`repr` state, and its shared link addresses the interpreter's `RtShared`.
+`RtShared` owns the heap, builtins, registries, singletons, intern table, hash key and int
+conversion limit. `rt.shared()` reads those fields; `rt.shared_mut()` borrows them under the
+GIL. Never keep either borrow across Python or a GIL release.
 
 Every function that can allocate, raise or run Python code takes `rt: &mut Rt` as its first
 argument. There is no global state. In `vm`, an `extern "C"` slow path gets the runtime from its
-thread pointer: `let rt = unsafe { Rt::from_thread(th) };`. `vm` keeps `Rt` as the first field of
-its own thread state, so this is a cast.
+thread pointer: `let rt = unsafe { Rt::from_thread(th) };`. This follows the runtime
+link set at startup. `Rt::from_thread_ref` follows the same link for a read-only operation.
 
 | Item | Meaning |
 |---|---|
-| `Rt::new(th: Thread, config: RtConfig, hooks: Hooks) -> Result<Rt, HeapError>` | Empty heap, no types. Allocates nothing on the heap. |
+| `RtShared::new(config: RtConfig, hooks: Hooks) -> Result<RtShared, HeapError>` | Makes the interpreter-wide object state, with an empty heap and no types. |
+| `unsafe Rt::new(th: Thread, shared: NonNull<RtShared>, native_stack_bytes: usize) -> Rt` | Makes a local context linked to the placed shared state. |
 | `Rt::bootstrap(&mut self) -> PyResult<()>` | Creates and fills every builtin type (§5.3). Call once, after the heap's root source can reach the runtime; the runtime never moves afterwards. |
 | `Rt::set_traceback_type(&mut self, ty: Gc<Type>)` | The interpreter registers its ready traceback type once after bootstrap; the runtime roots it. `with_traceback` and the `__traceback__` setter accept only `None` or instances of this type (including subclasses), otherwise raise `TypeError: __traceback__ must be a traceback or None`. Before registration only `None` is accepted. Deletion raises `TypeError: __traceback__ may not be deleted`. Re-registering is a host setup error (panics). |
-| `unsafe Rt::from_thread<'a>(th: *mut Thread) -> &'a mut Rt` | Cast from `vm`'s thread pointer. |
+| `unsafe Rt::from_thread<'a>(th: *mut Thread) -> &'a mut Rt` | The linked runtime; do not use another reference to it while this one is live. |
+| `rt.thread()` / `rt.thread_mut()` / `rt.thread_ptr()` | The ABI thread used by the runtime. |
 | `heap(&self) -> &Heap`, `heap_mut(&mut self) -> &mut Heap`, `collect(&mut self)` | Heap access; a full collection. |
 | `call(&mut self, callable, args: &[Value]) -> PyResult<Value>` | Calls through the hook. |
 | `call_kw(&mut self, callable, args, kwnames: Value)` | Same, vectorcall layout: `args` = positionals then one value per keyword, `kwnames` a `tuple` of names or `Value::NONE`. |
@@ -105,19 +101,12 @@ installs a hook that raises for Python functions (§10.1).
 
 ### 2.2 Embedding sequence (`vm`)
 
-```rust
-let rt = Rt::new(Thread::new(stack_start, stack_end), config, Hooks { call: vm_call_hook })?;
-let mut state = Box::new(VmThread { rt, /* … */ });          // Rt first; never moves again
-let roots: NonNull<dyn gc::RootSource> = /* VmThread's RootSource impl */;
-unsafe { state.rt.heap_mut().set_root_source(Some(roots)) };
-state.rt.bootstrap()?;
-```
-
-`vm`'s `RootSource::report` must call `Rt::report_roots`. That covers `th.exc`, the thread's
-registered extra roots, the builtin types, interned names, singletons, the pending error argument,
-the interpreter-registered traceback type and in-progress reprs. `report` then reports the
-value stack itself with `roots.value_stack(…)`.
-`sweep_weak` calls `Rt::sweep_weak`.
+The interpreter places `RtShared` and the main `ThreadState` at their permanent addresses,
+links the local `Rt` to both, installs the heap's root source and calls `Rt::bootstrap()`.
+It reports shared roots with `RtShared::report_roots`, local roots with
+`Rt::report_local_roots` once per block and all value stacks in its own root source. Standalone
+object fixtures own the same two parts without a VM, with `Rt::report_roots` for their single
+block. The heap calls `Rt::sweep_weak` and `Rt::sweep_after_finalizers` through its root source.
 
 ## 3. Error model
 
@@ -426,7 +415,10 @@ ANext InstanceCheck SubclassCheck`. `slot.dunder()` gives the spelling and
 
 A slot holds **what an MRO lookup of the dunder finds**: the class attribute itself (function,
 method descriptor, staticmethod, `None`, any object), or `MISSING`. WP5 refreshes the table
-whenever a type or one of its bases changes. Shared code calls slots through
+whenever a type or one of its bases changes. A full refresh walks the MRO once and collects
+present dunders from exact-string namespaces in MRO order; general dictionaries use the
+regular string-key probe. A per-slot update still looks up that slot's name, and both paths
+apply the solid-base rule for an inherited builtin `__new__`. Shared code calls slots through
 `call::call_method_value`, which binds like attribute access (§8).
 
 `Name` = every `Slot` dunder (same order, `slot.name()`), plus common identifiers (`DunderName`
@@ -563,12 +555,13 @@ locals are safe roots. Nothing else is.
 let mut items = Vec::new();
 for x in xs { items.push(string::from_str(rt, x)?); }
 
-// DO: build inside a GC object, or root the Vec while it holds values.
-let mut tmp = vec![Value::NONE; n];                          // never resized while linked
-let mut roots = abi::RootRange::new(tmp.as_ptr(), n);
-unsafe { rt.th.link_roots(&raw mut roots) };                 // SAFETY: unlinked below
-let result = fill(rt, &mut tmp);                             // no early return before unlink
-unsafe { rt.th.unlink_roots(&raw mut roots) };
+// DO: build inside a GC object, or use scoped root slots.
+let result = abi::rooted(rt, n, |rt, slots| {
+    for (index, x) in xs.enumerate() {
+        slots.set(index, string::from_str(rt, x)?);
+    }
+    tuple::from_slice(rt, slots)
+});
 ```
 
 Rust-side caches or tables of objects (like the interned-string table) must live in `Rt` and
@@ -882,7 +875,7 @@ let rt = &mut *runtime;
 let s = runtime.ok(string::from_str(rt, "x"));    // unwrap a PyResult, panic with the exception
 runtime.expect_err(result, Exc::TypeError);       // assert the raised class, then clear it
 runtime.verify_heap();                            // heap verifier now
-support::with_roots(rt, n, |rt, slots| { … });    // n rooted value slots (G1)
+abi::rooted(rt, n, |rt, slots| { … });            // n rooted value slots (G1)
 support::text(value) -> String;                   // a str's text
 support::describe_pending(rt) -> String;          // "TypeError: message"
 support::Runtime::with_native_stack(bytes);       // for threads spawned with a big stack
@@ -1355,9 +1348,10 @@ registry, as in CPython.
    arm for `h`. On `Unknown`, the existing LookupError arm. On `Registry`, build the
    `UnicodeDecodeError` instance (encoding, a `bytes` copy of `data`, start, end, reason; via
    `exceptions::materialize`), call `rt.call_error_handler(self.errors, exc)?`, push the
-   replacement's code points (a `str`, checked by the hook), and return `Ok(next)`. Decoding
-   continues on the original input; CPython re-reads a reassigned `exc.object`, which is not
-   supported.
+   replacement's code points (a `str`, checked by the hook), and return `Ok(next)`. The
+   escape decoders resume on the bytes in `exc.object` after the callback; a negative
+   position is relative to the new source. A complete escape decode reports the original
+   input length consumed. An incomplete escape in an incremental decode stops at its start.
 
 ### 14.3 Imports from runtime code
 
@@ -1417,6 +1411,14 @@ results issue no deprecation; `'%d' % 1.5` is silent.
 | `Type::buffer: Cell<Option<&'static BufferOps>>`, `pub type BufferOps = dyn Any + Sync` | Buffer-protocol operations of instances, set by `objects::buffer` on the types it implements. The table type `buffer::BufferProcs` lives in that module; it stores `Some(&PROCS)` and reads with `(ops as &dyn Any).downcast_ref::<BufferProcs>()`. |
 | `Type::buffer_ops(&self) -> Option<&'static BufferOps>` | The type's own table, else the nearest solid base's. A subclass of `bytes` therefore exports the `bytes` buffer without copying the pointer at class creation. |
 
+`BufferProcs::new(get)` registers the ordinary pinned-export provider. The optional
+`with_counted_contiguous` hook serves exact static native types with a writable, contiguous
+one-dimensional buffer, currently `array.array`. It describes the layout without allocating,
+pinning, collecting, or running Python. The consumer roots the owner, raises its counter before
+any operation that could invalidate the description, and lowers it once before unrooting.
+Backing storage and the read-only shape metadata remain stable while the counter is raised.
+Subclasses use the ordinary dispatch, which respects Python `__buffer__` overrides.
+
 `pub mod structseq;` and `pub mod buffer;` are declared in `lib.rs` when those files land. They
 use only the fields above.
 
@@ -1475,6 +1477,10 @@ The common native buffer entry points are:
   The address is stable, not the contents. A consumer must finish any Rust borrow before
   reentering Python. `ctypes.from_buffer_copy` uses this to pin before converting the
   offset, audit the real export address/length/offset, then copy only the requested record.
+- `buffer::ExportCounter::held(rt)` checks activity, collecting the young generation and
+  then doing a full collection only while acquisitions remain. `held_with_major(rt, collect)`
+  uses the same check and minor collection but lets the caller supply the full collection;
+  it must not run Python, and the caller must meet its rooting requirements.
 - `buffer::memoryview(rt, exporter) -> PyResult<Value>` implements `memoryview(exporter)`.
   `buffer::memoryview_with_flags(rt, exporter, flags)` creates a view from exactly one
   acquisition with the consumer's precise flags; it does not reacquire with `FULL_RO`.
@@ -1486,8 +1492,9 @@ The common native buffer entry points are:
   native memoryview-format element, raising `SystemError` for an unsupported code or wrong
   byte count. `_struct` retains its own packing error messages.
 
-**Lock lifetime in a tracing runtime.** An exported bytearray cannot change size:
-`BufferError: Existing exports of data: object cannot be re-sized`. Equal-size writes remain
+**Lock lifetime in a tracing runtime.** An exported bytearray or array cannot change size:
+`BufferError: Existing exports of data: object cannot be re-sized` for bytearray,
+`BufferError: cannot resize an array that is exporting buffers` for array. Equal-size writes remain
 allowed. `memoryview.release()` and context-manager exit drop their own lease immediately;
 live slices, casts and other derived views keep their own shared lease. A view with outstanding
 native exports cannot be released (`BufferError: memoryview has N exported buffers`).
@@ -1547,9 +1554,12 @@ override on a native exporter subclass wins; explicitly calling the native type'
 `memoryview(python_exporter).obj` is a private native `_buffer_wrapper`, as in CPython, not the
 exporter or the returned view. It keeps both alive. Slices, casts and cloned views share one
 Python release group. On the last explicit release, context-manager exit, or native guard
-drop, native buffer pins end first, then `__release_buffer__(exporter, returned_view)` is
-called once if present. The callback receives the original returned view. Callback exceptions
-are unraisable (`Rt::report_unraisable`) and never replace an already pending exception.
+drop, the wrapper ends its acquisition of the returned view before calling a Python
+`__release_buffer__(exporter, returned_view)` override. It does not call an inherited native
+`__release_buffer__` descriptor; the returned view retains its own acquisition. An explicit
+call to the native descriptor still validates that the view belongs to that exporter before
+releasing it. Callback exceptions are unraisable (with `object=None`) and never replace an
+already pending exception.
 
 **Phase 7 finalizer limitation:** there is currently no GC finalizer queue for Python calls.
 A memoryview that is merely collected drops its native lease but does **not** call the
@@ -1987,7 +1997,7 @@ arity mismatch of the `__new__` body falls back to `call_type`, which raises CPy
 ```rust
 // crates/objects/src/typeobj.rs
 pub type IterNextFn = fn(&mut Rt, Value) -> PyResult<Option<Value>>;
-pub type IterNextIntoFn = fn(&mut Rt, Value, &mut [Value]) -> Option<PyResult<bool>>;
+pub type IterNextIntoFn = fn(&mut Rt, Value, &mut abi::RootSlots<'_>) -> Option<PyResult<bool>>;
 // Type fields
 pub iternext: Cell<Option<IterNextFn>>,
 pub iternext_into: Cell<Option<IterNextIntoFn>>,

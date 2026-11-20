@@ -63,6 +63,13 @@ and on marshalled code:
   data, which `marshal.loads` ignores. importlib, `py_compile` and `compileall` read x2's
   files; the native importer trusts its own files by their trailer and verifies files without
   one before using them (their header must match the source, as importlib requires).
+- **Standalone `.pyc`.** The CLI verifies the embedded x2 code blob directly without importing
+  importlib or marshal for an ordinary compiled script. Like CPython's `run_pyc_file` it
+  checks magic and header length but ignores cache flags and source metadata. It uses the
+  stored code regardless of the current `-O` level. `__main__` has a `SourcelessFileLoader`,
+  absolute `__file__`, `__spec__ = None` and no `__cached__`; `sys.argv[0]` keeps the path as
+  typed. Calling an inherited method on the loader loads its Python bases through the usual
+  importlib bootstrap, if not already present.
 
 ## Evidence
 

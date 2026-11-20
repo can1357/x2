@@ -43,15 +43,14 @@ Handler packages add private modules under `src/ops/` and public modules under `
 #[repr(C)] pub struct VmThread { pub rt: Rt, /* private */ }
 ```
 
-`Rt` is the first field and `abi::Thread` is the first field of `Rt`, so the `*mut Thread` every
-handler and slow path receives is also a `*mut Rt` and a `*mut VmThread`. A slow path takes
-**one** of `Rt::from_thread(th)` and `VmThread::from_thread(th)`, never both; with a
-`&mut VmThread` use `vm.rt` for the runtime.
+The `*mut Thread` received by handlers and slow paths carries links to its runtime and VM
+context. A slow path takes **one** of `Rt::from_thread(th)` and `VmThread::from_thread(th)`,
+never both; with a `&mut VmThread` use `vm.rt` for the runtime.
 
 | Item | Meaning |
 |---|---|
-| `VmThread::new(config: VmConfig) -> Result<Box<VmThread>, StartError>` | Maps the value stack, creates `Rt` with the call hook, installs the GC root source, bootstraps the builtin types, registers the vm families and layouts, creates the `traceback`/`frame` types. Boxed; never moves. |
-| `unsafe VmThread::from_thread<'a>(th: *mut Thread) -> &'a mut VmThread` | Cast (the pointer came from a `VmThread`). |
+| `Interpreter::new(config: VmConfig) -> Result<Box<Interpreter>, StartError>` | Places the interpreter and its main block, installs the GC root source and bootstraps types. `main_context_mut()` borrows the initial executing `VmThread` under the GIL. |
+| `unsafe VmThread::from_thread<'a>(th: *mut Thread) -> &'a mut VmThread` | The linked VM context, exclusively borrowed. `from_thread_ref` borrows it for reading; `from_thread_ptr` returns a raw pointer. |
 | `unsafe VmThread::from_rt(rt: &mut Rt) -> &mut VmThread` | For code that receives `&mut Rt` (native methods of vm types, the hook). |
 | `vm.thread_ptr() -> *mut Thread` | The pointer to hand to drivers and slow paths. |
 | `vm.config() -> &VmConfig` | Start-up settings. |
@@ -59,7 +58,7 @@ handler and slow path receives is also a `*mut Rt` and a `*mut VmThread`. A slow
 | `vm.refresh_dispatch()` (crate), `vm.set_tracing(on)` (crate) | Install the table and `match` key the thread's modes ask for: tracing, recording, then the configured mode ([jit.md](jit.md) §3). |
 | `vm.hot_trips(&self) -> (u64, u64)`, `vm.set_record_file(&mut self, path: &str) -> PyResult<()>`, `vm.take_recording(&mut self) -> String` | Hot-counter trips `(loop, entry)`; the `--record=FILE` output (created at once, `OSError` on failure); the `Record::Buffer` text so far ([jit.md](jit.md) §2, §5). |
 | `vm.load_code(&mut self, unit: &CodeUnit) -> PyResult<Gc<Code>>` | §11.1 (encodes the unit as a cache blob, then `load_blob`). |
-| `vm.load_blob(&mut self, blob: &compiler::cache::Blob) -> PyResult<Gc<Code>>` | §11.1: code objects built straight from an indexed cache blob (`code::load_blob`): one str per blob string, tables copied from its records. |
+| `vm.load_blob(&mut self, blob: compiler::cache::Blob) -> PyResult<Gc<Code>>` | §11.1: takes ownership of an indexed blob, loads its root and leaves child units deferred. |
 | `vm.install_methods(&mut self, builtin: BuiltinType, methods: &'static [MethodDef]) -> PyResult<()>` | Adds entries to a builtin type's namespace (via `descr::from_method_def`) and refreshes its slots and version. How packages give `function`, `code`, `cell`, `module`, `generator`, … their Python-visible attributes. |
 | `vm.builtins()` / `vm.set_builtins(dict: Value)` | The interpreter's `builtins` dict (`None` until G installs it). |
 | `vm.modules()` / `vm.set_modules(dict: Value)` | `sys.modules` (`None` until G installs it). |
@@ -68,7 +67,7 @@ handler and slow path receives is also a `*mut Rt` and a `*mut VmThread`. A slow
 | `vm.intrinsic(Intrinsic) -> Value` / `vm.set_intrinsic(Intrinsic, Value)` | Objects for `Constant::Intrinsic`; `UNBOUND` until installed (loading code that needs a missing one raises `SystemError: x2: intrinsic X is not installed`). `StopAsyncIteration` is pre-installed. |
 | `vm.common_const(CommonConst) -> Value` / `vm.set_common_const(..)` | `LOAD_COMMON_CONST`; `AssertionError`, `NotImplementedError`, `tuple` pre-installed; G installs `all`, `any`. |
 | `vm.set_signal_hook(Option<SignalHook>)`, `vm.request_async_exception(Value)` | What a poll services (§5.4). `SignalHook = fn(&mut VmThread) -> PyResult<()>`. |
-| `vm.post_async_exception(ident: u64, Option<Value>) -> bool` | CPython's `PyThreadState_SetAsyncExc`: posts to the registered thread with that `_thread.get_ident()` (running or parked; a parked one keeps it in its saved poll bits); false when none has it. At the target's next poll a `BaseException` class is instantiated without arguments, `None` (C NULL) withdraws the post, anything else raises `SystemError` "_PyErr_SetObject: exception %R is not a BaseException subclass" (formatted when posting). May run Python (`repr`). |
+| `vm.post_async_exception(ident: u64, Option<Value>) -> bool` | CPython's `PyThreadState_SetAsyncExc`: posts to the registered thread with that `_thread.get_ident()` (running or parked; the target keeps it in its own word); false when none has it. At the target's next poll a `BaseException` class is instantiated without arguments, `None` (C NULL) withdraws the post, anything else raises `SystemError` "_PyErr_SetObject: exception %R is not a BaseException subclass" (formatted when posting). May run Python (`repr`). |
 | `pub type WarningHook = fn(&mut VmThread, Value, &str, usize) -> PyResult<()>`; `vm.set_warning_hook(&mut self, hook: Option<WarningHook>)`; `vm.warn(&mut self, category: Value, message: &str, stacklevel: usize) -> PyResult<()>` | `PyErr_WarnEx` from Rust. The builtins crate installs `_warnings.warn`; without a hook `warn` does nothing and returns `Ok`. `stacklevel` 1 = the innermost Python frame (`python_frames`). `Err` = an `error` filter turned it into an exception, now pending: the caller propagates it, or, where CPython's caller cannot fail (finalizers), reports it as unraisable. Every warning the vm and its packages issue goes through `warn`. |
 | `pub type AuditHook = fn(&mut VmThread, &str, &[Value]) -> PyResult<()>`; `vm.set_audit_hook(&mut self, hook: Option<AuditHook>)`; `vm.audit(&mut self, event: &str, args: &[Value]) -> PyResult<()>` | `PySys_Audit` from Rust; the builtins crate installs its `sys.audit` runtime (never looked up through the mutable `sys.audit` attribute). No hook → `Ok` (one load and one branch). `Err` = an audit hook raised (pending). Foundation events: `sys.excepthook` `(hook or None, type, value, traceback)` before the uncaught-exception hook (§14; an audit `RuntimeError` silences the report, other errors are reported as `Exception ignored in audit hook`); `sys.unraisablehook` `(hook, UnraisableHookArgs)` before any set unraisable hook, the default included (§12; an audit error is written with the default output under `Exception ignored in audit hook`). Other events (`import`, …) are emitted by their owners through `vm.audit`. |
 | `pub type CollectionHook = fn(&mut VmThread, &gc::HeapStats)`; `vm.set_collection_hook(&mut self, hook: Option<CollectionHook>)`; `vm.collection_baseline(&self) -> &HeapStats`; `vm.suppress_collection_notifications(&mut self, suppressed: bool)` | `gc.callbacks` for automatic collections (§5.4). The root source's `collection_finished` records a snapshot and raises `Thread::POLL_COLLECTED` (no allocation, no Python); the next poll calls the hook with the latest cumulative snapshot, no exception pending, recording suppressed during the call. Collections between two polls coalesce: the delta is `snapshot - collection_baseline()` (the baseline moves to the snapshot after the call). Installing baselines the current statistics. Suppression gates the recording only (`gc.collect()` brackets its explicit collection with it). The hook reports its own errors; leftovers are discarded. |
@@ -77,8 +76,9 @@ handler and slow path receives is also a `*mut Rt` and a `*mut VmThread`. A slow
 | `vm.finalize_at_exit(&mut self)` | `collect()`, service, `queue_all_finalizers()`, service (§14). |
 | `vm.set_flush_hook(&mut self, hook: Option<ExitHook>)`, `vm.flush_std_streams(&mut self)` | The I/O layer's standard-stream flush, run last at exit (§14) and wherever CPython flushes. |
 | `vm.driver_native_sp(&self) -> *const u8` | The innermost driver's native-stack floor for explicit `gc.collect()` (§13). |
+| `VmConfig.gc_at` (`--gc-at=N`) | `HeapConfig.collect_at`: one full collection at an absolute heap allocation ordinal instead of normal pacing ([gc.md](gc.md#collection-triggers)). |
 | `VmConfig.gc_verify` (`--gc-verify`) | `HeapConfig.verify`: verify around every collection step. |
-| `VmConfig.gc_stats` (`--gc-stats`), `vm.print_gc_stats(&self)`, `state::gc_stats_line(&HeapStats) -> String` | At exit, after the final flush and next to the `--cache-stats` report, exactly one stderr line the harness parses: `gc-stats minor=N major=N slices=N promoted=N peak_committed_bytes=N max_pause_us=N total_pause_us=N pause_histogram=N,N,…` (decimal integers from `HeapStats`; histogram bucket `i` counts pauses of `2**i` to `2**(i+1)` µs). |
+| `VmConfig.gc_stats` (`--gc-stats`), `vm.print_gc_stats(&self)`, `state::gc_stats_line(&HeapStats) -> String` | At exit, after the final flush and next to the `--cache-stats` report, one stderr line the harness parses: `gc-stats minor=N major=N slices=N promoted=N peak_committed_bytes=N max_pause_us=N total_pause_us=N pause_histogram=N,N,…` (decimal integers from `HeapStats`; histogram bucket `i` counts pauses of `2**i` to `2**(i+1)` µs). If `--gc-at` is also set, a separate `gc-at ordinal=N allocations=M fired=true\|false` line gives the configured ordinal, total allocations at exit, and whether the scheduled collection ran. |
 | runtime hooks installed by `VmThread::new` | The call hook (§8) and the import hook `Rt::set_import_hook`: `rt.import_module(name)` imports through `import::import_name(vm, name, {}, None, (), 0)` and returns `sys.modules[name]` (`KeyError: name` when absent), CPython's `PyImport_Import`. The unraisable hook `Rt::set_unraisable_hook`: the objects crate's unreportable errors go through `traceback::report_unraisable_exception` (§12). The weak-reference callback hook (`Rt::set_weakref_callback`) is installed by the builtins crate's `_weakref` module, not by the vm. |
 | `vm.new_function_version() -> u32` | Fresh `Function.version` (0 = exhausted, never cache). |
 | `vm.handled_exception() -> Value` | `sys.exception()`: first non-`None` entry of the handled-exception stack from the top. |
@@ -106,17 +106,15 @@ finishes.
 
 ### 2.2 Thread states, the GIL and release points (ADR 0088, docs/design/threads.md)
 
-`VmThread` is the interpreter; every OS thread that runs Python owns a boxed
-`threads::ThreadState` (value stack, bottom `ExcEntry`, identity, wait word, boot values, thread
-dict, per-thread state keys, saved copies of the active slot). The per-thread fields of the
-thread holding the GIL sit where handlers read them (`abi::Thread` minus `poll` and
-`recursion_limit`, `Rt.local`, and the VM fields listed in `threads::VmLocal`);
-`vm.switch_thread(state)` exchanges them with a parked thread's copies. Every new field of
-`Thread`, `Rt` or `VmThread` must be classified per design §3.2.
+`Interpreter` owns the shared heap, registries, engine and GIL. Every OS-thread attachment
+owns a stable `threads::ThreadState` with its actual ABI `Thread`, `RtLocal` and VM-local
+fields, value stack, bottom exception, identity, thread dict and keys. A GIL hand-off selects
+that block without exchanging fields. The thread's poll word and cached recursion limit are
+directly readable at their ABI offsets. See ADR 0173 and design §3.
 
 | Item | Meaning |
 |---|---|
-| `vm.threads() -> &Threads`, `vm.register_thread(Box<ThreadState>) -> NonNull<ThreadState>`, `unsafe vm.switch_thread(NonNull<ThreadState>)` | The registry and the hand-off (design §3). |
+| `vm.threads() -> &Threads`, `vm.register_thread(Box<ThreadState>) -> NonNull<ThreadState>`, `unsafe VmThread::activate_thread(NonNull<ThreadState>)` | The registry and the hand-off (design §3). |
 | `vm.gil() -> &Arc<gil::Gil>` | The GIL (`take`/`release`, switch interval, finalizing; design §4). |
 | `vm.allow_threads(blocking)` | Runs a closure with the GIL released (`Py_BEGIN_ALLOW_THREADS`): the closure touches no heap object, `Value`, interpreter field or reference count, allocates nothing on the heap and raises nothing; for the caller the call is a GC point and may run any Python (rules R0–R7, design §5.1). |
 | `vm.park(key: Option<usize>, deadline: Option<Instant>) -> gil::Wait`, `vm.unpark_one(key) -> bool`, `vm.unpark_all(key) -> usize` | x2's own blocking waits (locks, joins, queues, the import locks, `time.sleep`): wait on the running thread's word with the GIL released until woken on `key`, the deadline, or (main thread) a signal (`Wait::Interrupted`: call `service_poll`). Callers re-check their condition after every return. |
@@ -587,8 +585,8 @@ collection that ends with it still pending for the `QUEUES_DUE_COLLECTIONS`th ti
 pending call from another thread, also raises `POLL_QUEUES_DUE`, which traces leave for and the
 service clears: jit.md §10.5 "Determinism"); `POLL_COLLECTED` (raised by the root
 source's `collection_finished`) → the collection hook with the recorded snapshot;
-`POLL_SIGNAL` → the installed `SignalHook` (G's `signal` module) on the main thread (another
-thread defers the bit to the main thread and hands the GIL over); `POLL_ASYNC_EXC` → raises the
+`POLL_SIGNAL` → the installed `SignalHook` on the main thread; `POLL_PENDING_CALL` →
+main-only C pending calls and queues; `POLL_ASYNC_EXC` → raises the
 exception given to `request_async_exception`; `POLL_GIL` (a thread waits for the GIL longer
 than the switch interval, or `--thread-stress`) → hands the GIL over (deferred while the
 recorder runs; §2.2). `poll!` runs inside `slow!`, so the frame is
@@ -720,6 +718,13 @@ at the next instruction (the compiler's `JMP` back to the SEND). The loop's safe
 `SEND`'s own `poll!` at its start. `RESUME A, D` only stores `None` in `R[A]` (the first send must be `None`; a throw into a fresh
 object never reaches it).
 
+`anext(iterator, default)` retains the original `__anext__()` awaitable. Each `next`,
+`send`, `throw` or `close` resolves its await iterator anew and forwards the corresponding
+operation; for an exact coroutine these are `coroutine_wrapper` operations, not a new
+`GET_AWAITABLE` instruction. Only `StopAsyncIteration` from the forwarded operation
+becomes `StopIteration(default)`. Closing a finished coroutine succeeds; resuming it
+still raises the coroutine reuse error.
+
 ## 11. Runtime objects
 
 ### 11.1 `code` (`code::Code`, family `Code`, type `code`)
@@ -728,7 +733,7 @@ Fixed-size object (320 bytes, its own size class) owning two out-of-line blocks,
 allocation (its tables are views into them, each kept as a `u32` byte offset into its block
 and a `u32` length; the blocks and `words` are the direct pointers, and the K block starts the block):
 
-- **The block** (`build_block`, at load): the **K block** (`KBlockHeader` then the
+- **The block** (`build_block`, when the unit is prepared): the **K block** (`KBlockHeader` then the
   constants; `KBASE = K[0]`), `words` (execution copy;
   quickening rewrites opcode bytes), the position runs (eight bytes each, `pc: u16`, line
   relative to `co_firstlineno`, end-line delta and both columns in a byte, when every run of
@@ -749,15 +754,26 @@ and a `u32` length; the blocks and `words` are the direct pointers, and the K bl
   (−0.43 MB after `import asyncio`, where about 700 of 3,790 code objects run); no reader
   is on a dispatch path.
 
-**Shared strings.** `load` interns `co_name` (an identifier, as CPython does), reuses it as
-`co_qualname` when the two are equal, and gives a nested code unit compiled from the same
-file its parent's `co_filename` object (CPython's marshal shares these through references):
-before, every code object held its own copies, about 0.8 MB of the 2.7 MB of strs after
-`import asyncio`.
+**Deferred nested units.** A blob's root is prepared immediately; a child code constant
+starts as a real `Code` with name, qualname, filename and frame shape, retaining the
+indexed blob and its interpreter-private string table. `MAKE_FUNCTION` can copy the
+docstring without loading the body. `code::prepare` builds only that unit's tables and
+constants, leaving its own child units deferred. It publishes the load block only after
+all its names and constants are ready. The body is prepared before first call (including
+creating a generator) or table introspection; marshal prepares the descendant tree too.
+A deferred function's entry pointers are null: ordinary calls link it before binding,
+and special-method continuations check its signature and link it before pushing their
+frame in the same driver. Every function made from a code object shares its immutable
+execution address, even when those functions first link at different times.
+GC traces the backing string table but does not expose it through Python GC inspection.
+
+**Shared strings.** Each blob string is built on demand and shared across its units. A
+marked string is interned, including `co_name`; `co_qualname` equal to that name and
+`co_filename` for sibling units share their respective string objects.
 
 **Lazy execution state** (ADR 0037). Of the code objects a program loads, most never run
 (measured on CPython 3.14.6 importing `site` and eight common modules: 2,049 code objects,
-421 executed). `load` and `replace` therefore build only the block, and write
+421 executed). When `prepare` or `replace` builds the block, it writes
 `code::LAZY_ENTRY` (0xef, the top of the reserved `J*` range, never an `Op`) as the opcode
 byte of word 0 of the execution copy. Every way into code starts at word 0: calls (all call
 paths set `PC = function.entry()`, the execution copy's start, which never moves), `ENTRY`
@@ -804,7 +820,8 @@ qualname() filename() names() -> Value`, `name_at(NameIdx) -> Value`, `canon() -
 Location` (`Location::NONE` when none), `loops()`, `hot() -> *mut u16`, `loop_counter(offset: u32) -> *mut u16`, `entry_counter() -> *mut u16`.
 Free functions: `unsafe kblock_header(kbase) -> &KBlockHeader`, `unsafe running_code(&St) ->
 Gc<Code>`, `unsafe attr_site/global_site/call_site/item_site/iter_site(&St, usize) -> *mut …`,
-`load(vm, &CodeUnit) -> PyResult<Gc<Code>>`, `materialise(vm, Gc<Code>) -> PyResult<()>`,
+`load(vm, &CodeUnit) -> PyResult<Gc<Code>>`, `prepare(vm, Gc<Code>) -> PyResult<()>`
+(load block only), `materialise(vm, Gc<Code>) -> PyResult<()>` (cache arrays),
 `unsafe extern "C" materialise_entry(th) -> u64`, `function_spec(Value) -> FunctionSpec`,
 `class_pattern(Value) -> (usize, Value)`, `fix_filename(rt: &mut Rt, code: Gc<Code>, filename:
 Value) -> PyResult<()>` (`_imp._fix_co_filename`: nothing when the filename already equals
@@ -821,17 +838,18 @@ thread's table.
 
 Python attributes (package B installs them): `co_name co_qualname co_filename co_firstlineno
 co_flags co_argcount co_posonlyargcount co_kwonlyargcount co_nlocals co_varnames
-co_cellvars co_freevars co_names co_consts co_stacksize co_code co_lines() co_positions()
-replace() __repr__` with the derivations in the `code` module docs (`co_positions()` yields one
-entry per code word; `co_code` is the opaque bytecode below).
+co_cellvars co_freevars co_names co_consts co_stacksize co_code co_linetable co_lines()
+co_positions() replace() __repr__` with the derivations in the `code` module docs.
 
 **Bytecode attributes.** CPython bytecode is unavailable for x2 code objects (ADR 0011): `co_code` and
 `_co_code_adaptive` are x2's opaque bytecode (CPython `NOP` units carrying the canonical words and a layout digest;
-equal exactly for code that executes the same way), `co_linetable`/`co_exceptiontable` are `b""` and `co_lnotab` is gone.
-`replace()` accepts the opaque bytes back, and `types.CodeType(...)` maps them back to the code object that recently
-handed them out. Metadata (`co_flags`, names, counts, `co_lines()`, `co_positions()`) and the runtime position tables
-remain available. One code word is one two-byte code unit: `co_lines()` ranges, `f_lasti`, `tb_lasti` and monitoring
-offsets are `2 * pc`, and `co_positions()` has one entry per word. `_varname_from_oparg(i)` is entry `i` of CPython's
+equal exactly for code that executes the same way). `co_linetable` encodes the same locations as `co_positions()`
+in CPython's location format, one code unit per x2 word, not per opaque `NOP`. `co_exceptiontable` is `b""`
+and `co_lnotab` is gone. `replace()` accepts the opaque bytecode and the code object's own location table;
+`types.CodeType(...)` maps opaque bytecode back to the code object that recently handed it out. Stand-ins
+report the table bytes they were given. Remote inspection reports the frame's names but no location or
+opcode if its location table exceeds 64 KiB. One code word is one two-byte code unit: `co_lines()` ranges,
+`f_lasti`, `tb_lasti` and monitoring offsets are `2 * pc`. `_varname_from_oparg(i)` is entry `i` of CPython's
 fast-locals-plus order (`callables::locals_plus`: `co_varnames`, the non-parameter cells, `co_freevars`); stand-ins raise
 `NotImplementedError('CPython bytecode is not available for x2 code objects')`. The stdlib `dis` presents x2 code in
 CPython's instruction vocabulary (ADR 0094, `_x2`'s `dis_view`); `callables::{visible_consts, name_indices,
@@ -938,8 +956,8 @@ the field. Before interpreter registration the objects-only runtime accepts only
 
 | Item | Contract |
 |---|---|
-| `VmThread.trace: TraceState` | Per-thread state (swapped at a thread switch), no `Value` inside (G1); `active()` is true while a legacy adapter of this thread or any tool of the interpreter has events. Per-thread values (trace and profile functions, frame objects, a pending call's callable) live in the per-thread rooted list `trace.roots`; the interpreter's (tool names, callbacks, `DISABLE`/`MISSING`, kept code objects) in `trace.tools`. |
-| `VmThread.monitoring: MonitoringSets` | The interpreter's `sys.monitoring` global and local event sets and `DISABLE`d locations (not swapped); every change bumps a generation that `trace::after_switch_in` (end of `switch_thread`) compares. |
+| `VmThread.trace: TraceState` | Per-thread state in the stable block, no `Value` inside (G1); `active()` is true while a legacy adapter of this thread or any tool of the interpreter has events. Per-thread values (trace and profile functions, frame objects, a pending call's callable) live in the per-thread rooted list `trace.roots`; the interpreter's (tool names, callbacks, `DISABLE`/`MISSING`, kept code objects) in `trace.tools`. |
+| `Interpreter.monitoring: MonitoringSets` | The interpreter's `sys.monitoring` global and local event sets and `DISABLE`d locations (not swapped); every change bumps a generation that `trace::after_switch_in` (at block activation) compares. |
 | `VmThread::set_tracing(on)` (state.rs) | D6: on = every driver of the thread steps one instruction at a time from the next boundary; off restores the configured table. Only `trace::refresh` calls it. |
 | `unsafe fn before_instruction(th, pc, base) -> Step` | Called by `dispatch::execute` before each instruction while active, with `th.pc`/`th.base` published. `Step::Run(p)`: run the instruction at `p` (an `f_lineno` jump target or `pc`); `Step::Raise`: a callback raised, the exception is pending at `pc`; the driver unwinds. |
 | `fn on_raise(vm, base, pc, reraise)`, `fn on_handled(vm, base, pc) -> bool`, `fn on_unwind(vm, base, pc)` | Unwinder hooks (`RAISE`/`RERAISE`, `C_RAISE`, `PY_THROW`; `EXCEPTION_HANDLED`; `PY_UNWIND`). Each keeps the pending exception pending unless a callback raised, which replaces it; `on_handled` returns false then. |
@@ -980,8 +998,10 @@ exception`, or x2's `can't jump out of a 'try' or 'with' block`). Unbound locals
   `slow!` call or Rust code reached from one. Handler code between slow calls never collects.
 - `slow!` publishes `th.base` first, so the running frame's slots are roots during the call.
   Values in Rust locals are roots (conservative scan). Values in a `Vec` are **not**: use
-  `crate::scratch::rooted(cx, len, |cx, slots| …)` (`cx` is `&mut Rt` or `&mut VmThread`) or an
-  `abi::RootRange` (G1).
+  `abi::rooted(cx, len, |cx, slots| …)` (`cx` is `&mut Rt` or `&mut VmThread`) for writable
+  temporaries, or register an already-filled immutable slice with `abi::RootRange` (G1).
+  Set scratch values through `RootSlots`; read views are zero-copy and exclude writers
+  without excluding the collector.
 - **The driver floor (explicit `gc.collect()`).** `frame::run_nested` captures the callee-saved
   registers (`gc::NativeFloor`) when it enters a driver and publishes the snapshot's address
   as `vm.driver_native_sp()`; an explicit `gc.collect()` scans the native stack only from
@@ -989,7 +1009,7 @@ exception`, or x2's `can't jump out of a 'try' or 'with' block`). Unbound locals
   keep garbage alive. Invariant that makes it sound: **between a driver's entry and a native
   function called through a slow path, no native frame holds a heap value that is not also
   in the value stack (the frame's registers, the call window), a code constant, or a
-  registered root (`RootRange`, `scratch::rooted`, `Rt::report_roots` fields)**. The frames
+  registered root (`RootRange`, `abi::rooted`, `Rt::report_roots` fields)**. The frames
   this covers: `dispatch::execute` and the handlers (state pointers only), every `slow!` slow
   path and the call paths (`call::call_slow`/`call_ex_slow`, `objects::call::call`,
   `descr::call_native`), and the native function itself up to its `gc.collect()`. Values
@@ -997,6 +1017,13 @@ exception`, or x2's `can't jump out of a 'try' or 'with' block`). Unbound locals
   keyword-name tuple, a class call's fresh instance (kept in `R[B-3]`), an argument array
   built from a bound method and its receiver). Implicit collections (allocation, polls)
   still scan the whole native stack.
+  `BytesIO.write` also uses the floor for the full collection of its export check, but only
+  before acquiring the source and only with direct-call provenance. `call_slow`, `call_ex`
+  and the cached native call helpers certify the immediate published call window, including
+  baseline calls. The `NativeFn::OneArgWithFrameOrigin` body receives that argument; calls
+  through an arbitrary native helper do not inherit it. `CALLG` also publishes a window, but a
+  running trace may still need references held only in native spill slots, so this check uses
+  the whole native stack whenever a trace is on the current mutator's stack.
 - **Stale conservative roots of the `match` driver.** `run_match`'s own frame is small (224
   bytes in the release build: `sub sp, sp, #0xe0`), but its inlined fast bodies keep operand
   `Value`s in callee-saved registers (`x21`–`x23` load frame slots at 14 sites of
@@ -1087,21 +1114,23 @@ also run after a compile error and when the file cannot be opened. Dropping the 
 `program::parse_command_line(args, env: &dyn Fn(&str) -> Option<String>) ->
 Result<Command, CliError>` is CPython 3.15.2's parser (probed) for `-b -B -c -d -E -h -?
 -I -m -O -P -q -R -s -S -u -V -W -x -X`, `--help`, `--version` and x2's long options
-(`--driver=`, `--gc-stress`, `--gc-verify`, `--gc-stats`, `--no-quicken`, `--deopt-stress`,
+(`--driver=`, `--gc-stress`, `--gc-at=`, `--gc-verify`, `--gc-stats`, `--no-quicken`, `--deopt-stress`,
 `--deopt-seed=`, `--cache-stats`, `--step-reenter`, `--no-hot`, `--hot-loop=`, `--hot-func=`,
 `--record[=FILE]`). `Command::{Run(Box<Invocation>), Version(level), Help}`;
 `CliError::Usage(line)` (the CLI appends `usage_text(argv0)`, status 2: `Unknown option: -Z`,
 `Argument expected for the -c option`) and `CliError::Fatal(text)` (status 1: invalid
 `PYTHONHASHSEED`, `PYTHONUTF8`, `-X utf8`, `int_max_str_digits`, `-X lazy_imports`/`PYTHON_LAZY_IMPORTS`
 (`all` or `normal`), `-X pathconfig_warnings`/`PYTHON_PATHCONFIG_WARNINGS` (0 or 1),
+`-X cpu_count`/`PYTHON_CPU_COUNT` (a positive C `int` or `default`; the environment is
+validated first, then the first `-X cpu_count` overrides it),
 `-X mp_start_method`/`X2_MP_START_METHOD` (`fork`, `spawn` or `forkserver`; x2's own setting, ADR
 0169: the start method `multiprocessing` uses by default, read by x2's `multiprocessing/context.py`
 from `sys._xoptions` and the environment; `configure` raises `RuntimeError` when it is given and
 x2's own modules cannot be imported)). UTF-8 mode
 is on by default (PEP 686): `Flags::utf8_mode` is false only for `-X utf8=0`/`PYTHONUTF8=0`, and
 `Flags::default()` has it on. `Flags::lazy_imports` is `-X lazy_imports=all`/`PYTHON_LAZY_IMPORTS=all`
-(`sys.flags.lazy_imports` 1, else -1; the importer's initial `sys.get_lazy_imports()` mode). `-i`, `-v` and the
-`--help-*` options are not implemented (unknown options). An `Invocation` holds the
+(`sys.flags.lazy_imports` 1, else -1; the importer's initial `sys.get_lazy_imports()` mode).
+`--help-env`, `--help-xoptions` and `--help-all` print help and exit. An `Invocation` holds the
 `Target` (`Script(path)`, `Module(name)`, `Command(text)`, `Stdin` for `-` or nothing),
 `sys.argv` (`['-c', …]`, `['-m', …]`, `['-', …]`, `['']`), `sys.path` (target entry: the
 script directory's `realpath`, the current directory for `-m`, `''` for `-c`/stdin, none with
@@ -1212,7 +1241,7 @@ options; entries carry a checksum and only units that pass `compiler::verify` ar
 in the per-user cache, written regardless; `X2_CODE_CACHE=0` disables
 it; `source::code_cache_stats(vm) -> CodeCacheStats { hits, misses, writes }`.
 
-Blob format 3 (`compiler::cache`, `FORMAT_VERSION = 3`, Nov 18): `b"X2CO"`, the 64-bit magic,
+Blob format 4 (`compiler::cache`, `FORMAT_VERSION = 4`): `b"X2CO"`, the 64-bit magic,
 a string table (count; one kind byte per string: `0` ASCII, `1` UTF-8, `2` generalised UTF-8
 with a lone surrogate, bit `0x80` interned by the runtime: names and identifier-like
 constants; `u32` end offsets; the bytes), then the root unit: string indices of `co_name`,
@@ -1220,23 +1249,28 @@ constants; `u32` end offsets; the bytes), then the root unit: string indices of 
 little-endian records (code words, names as string indices, slot names, cells of 9 bytes,
 attribute and global site names, call-site keyword-name constants with `NO_INDEX` =
 `u32::MAX` for none, the item-site count, iterator kinds, exception entries of 16 bytes,
-positions of 20 bytes, loop headers, the docstring constant, live tops as `u16`); the child
+positions (one width flag followed by a table of seven-byte relative or twenty-byte
+full-width records), loop headers, the docstring constant, live tops as `u16`); the child
 count; the constants (tag byte and payload; a str constant is a string index); the children.
 `Blob::new(bytes)` is the strict parse (every count against the bytes left, nesting at most
 256, strings valid for their kind, every string, earlier-constant, name, child, keyword-name
-and docstring index in range, no trailing bytes) and indexes each unit without copying;
+and docstring index in range, no trailing bytes) and indexes each unit by two `u32`
+offsets without copying its table spans;
 `UnitView` and `ConstView` read the tables in place (`Records<'_, T, N>`). `code::load_blob`
-builds a unit's code objects from that view: each table string becomes one str (interned when
-flagged), shared by every unit of the blob; `code::load(unit)` encodes and loads the same way.
+loads the root and defers the nested units against the owned, position-independent blob.
+Each table string becomes one str on demand (interned when flagged), shared by every unit
+of the blob; `code::load(unit)` encodes and loads the same way.
 
 Frozen-module precedence: on the untouched meta path the modules CPython freezes load from
 the standard library before `sys.path` is searched, so a `site.py` or `os.py` beside a script
 does not shadow them.
 
 `_frozen_importlib` and `_frozen_importlib_external` (`import`): single-phase native entries,
-not in `sys.builtin_module_names`, that run the standard library's `importlib/_bootstrap.py`
-and `_bootstrap_external.py` under those names (code filenames `<frozen importlib._bootstrap>`
-…), then `_setup(sys, _imp)` and `_set_bootstrap_module` as CPython's `_install` does, without
+not in `sys.builtin_module_names`, that run build-time verified bytecode of the standard
+library's `importlib/_bootstrap.py` and `_bootstrap_external.py` under those names (code
+filenames `<frozen importlib._bootstrap>` …). An `X2_STDLIB` override or active audit
+callbacks keep the source/cache path. Both run `_setup(sys, _imp)` and
+`_set_bootstrap_module` as CPython's `_install` does, without
 adding Python finders; their spec origin is `frozen`. `importlib` therefore takes its
 frozen-module branch, as on CPython. The modules CPython freezes besides those (`os`, `posixpath`, `runpy`, `codecs`, `io`, `abc`, `stat`, `site`, `zipimport`, `importlib.util`, …) compile from the standard library with the code filename `<frozen NAME>`. No CPython bytecode is read or written:
 `sys.implementation.cache_tag` is `'x2-315'` (`vm::source::CACHE_TAG`, ADR 0079), so importlib's
@@ -1244,6 +1278,12 @@ own loaders, `py_compile` and `compileall` read and write `__pycache__/<stem>.x2
 marshalled x2 code under x2's own magic number (`vm::source::pyc_magic_number_token`); the
 native importer never reads them and keeps its own code cache, described above. A spec's
 `cached` is importlib's `cache_from_source(origin)`.
+
+A standalone `.pyc` main uses the same x2 magic number and marshalled code format, but
+loads the verified blob directly rather than calling its loader. It requires all 16 header
+bytes, ignores flags, timestamp/hash and source size, and uses the stored optimization.
+The standalone main keeps an absolute `__file__`, `__spec__ = None`, no `__cached__` and
+the original `sys.argv[0]`.
 
 ### 14.2 Interpreters (`interpreters`, ADR 0089, docs/design/subinterpreters.md)
 
@@ -1281,7 +1321,7 @@ the `atexit` callbacks). Every entry remembers its root main interpreter; `list`
   next safe point at once), runs `f(holder)` (the state address that held it, 0 for none) and
   releases it; `None` once the interpreter finalizes. The joined C API lock is not taken.
 - `remote::threads(vm)` (unsafe: GIL held as inspector): every registered thread newest first,
-  reading the active slot for the last holder and the saved slots for parked threads;
+  reading each registered thread’s real block;
   `ThreadView::frames()` walks `FUNC_SLOT`/caller links without allocating.
   `write_interpreter`, `write_await_chain`, `write_frames_until` encode `_remote_debugging`'s
   records into a `remote::Writer` (string table + body; `Reader` decodes); CPython's walk

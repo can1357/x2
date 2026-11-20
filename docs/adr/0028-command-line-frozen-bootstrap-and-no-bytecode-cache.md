@@ -18,10 +18,11 @@ after creating `__pycache__`).
   `sys.flags`, the standard streams and the compiler. `-i` and `-v` are not implemented
   (there is no REPL, and import tracing is not cheap); stdin is always read to the end, even
   from a terminal.
-- `_frozen_importlib` and `_frozen_importlib_external` are produced on first import by running
-  the pinned standard library's `importlib/_bootstrap.py` and `_bootstrap_external.py` under
-  those names, followed by CPython's `_install` steps minus the Python finders: the native
-  `BuiltinImporter`/`PathFinder` stay in `sys.meta_path`. The spec origin is `frozen`.
+- `_frozen_importlib` and `_frozen_importlib_external` execute the pinned standard library's
+  bootstrap bytecode under those names on first import, followed by CPython's `_install` steps
+  minus the Python finders: the native `BuiltinImporter`/`PathFinder` stay in `sys.meta_path`.
+  The build compiles and verifies those units before embedding them; an `X2_STDLIB` override
+  or active audit callbacks keep the source/cache path. The spec origin is `frozen`.
 - The other modules CPython 3.14.6 freezes (`_imp._frozen_module_names()`: `os`,
   `posixpath`, `runpy`, `codecs`, `io`, `abc`, `stat`, `site`, `zipimport`,
   `importlib.util`, ...) load from the standard library as before, but their code is named
