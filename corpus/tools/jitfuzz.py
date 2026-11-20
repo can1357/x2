@@ -2340,8 +2340,9 @@ PANIC = re.compile(r"panicked at ([^\s:]+:\d+)")
 # The determinism runs disable address-space randomisation: programs (and the stdlib they import)
 # iterate sets of objects hashed by address and finalise abandoned async generators in address
 # order, so with ASLR their execution, and with it the JIT's input, legitimately differs between
-# runs. What still differs with ASLR off comes from the clock, polls or threads; programs with
-# threads are exempt (the OS orders GIL hand-overs).
+# runs. The work directory is shared: files created between the two runs can change a directory
+# listing and shift the collection schedule. Clock reads, polls and thread scheduling are other
+# sources of variation; programs with threads are exempt (the OS orders GIL hand-overs).
 ORDER_DEPENDENT = re.compile(r"import threading")
 JITLOG = Mode("determinism", ("--jit=on", "--jit-hotloop=3", "--baseline=off", "--jit-dump=trace"), aslr_off=True)
 NO_ASLR_C = r"""

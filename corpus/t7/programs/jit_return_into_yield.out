@@ -1,0 +1,11 @@
+x2-expect 1
+source 814e5dfd29cef18ae9269c6ecb2c9e0d87d145db50e7320bd400d9c753ec23fa
+exit 0
+exception -
+stdout 54
+57600
+1
+2
+thrown into a suspended generator
+True
+True

@@ -1,0 +1,7 @@
+x2-expect 1
+source ba87375d2ba092fa7dede294a3682be8ee84a0bbdd887724e7ea5a06ac4b0b38
+exit 0
+exception -
+stdout 40
+dict hash: blocked
+slice bound: blocked
