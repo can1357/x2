@@ -175,21 +175,36 @@ Value) -> PyResult<Option<Value>>` (`Ok(None)`: exhausted, nothing pending) on t
 only; it is never inherited, so a subclass (which may override `__next__`) misses. `builtins`
 sets it for `enumerate`, `zip`, `map`, `filter` and `reversed`; `container::next_builtin`
 uses it too, so native consumers (`sum(zip(..))`, `dict(enumerate(..))`) skip the `__next__`
-call as well. The guard is the family or the hook's presence (no record data); the hit calls
-`container::next` in the generic variant (every body can allocate or run Python, D8): no slot
-lookup, no generic call dispatch, no `StopIteration` on exhaustion (one raised by a source is
-caught as by the canonical form).
+call as well. The guard is the family or the hook's presence (no type guard cached at the
+site); the handler runs in the generic variant (D8), using `container::next` when no leaf
+or continuation applies: no slot lookup, no generic call dispatch, no `StopIteration` on
+exhaustion (one raised by a source is caught as by the canonical form).
 
-*Row fusion.* When the iterator's type also has `Type::iternext_into` (`enumerate`, `zip`:
-`fn(&mut Rt, Value, out: &mut [Value]) -> Option<PyResult<bool>>`, `None` when `out.len()` is not the
-instance's row width) and the loop body at the jump target is a narrow `UNPACK R[a..a+n],
-R[item]` with `n <= 8` whose source is this `ITER_NEXT`'s A, and `R[item]` is a dead temporary
-after the `UNPACK` (`ops::data::temporary_dead_after`: not a named local, above the live top of
-the `UNPACK`'s handler and of the next instruction, or overwritten by the `UNPACK` itself), the
-row is gathered in a rooted buffer and copied to `R[a..a+n]` on success, and the loop continues
-after the `UNPACK`: no result tuple. The targets are written only on success, so a failing step
-(`zip(strict=True)` mismatch) leaves them as the canonical form does. Checked per execution
-(two table lookups), so no record data either.
+*Row fusion.* A native row writer (`Type::iternext_into`) can write a row directly to a matching
+narrow `UNPACK R[a..a+n], R[item]` at the jump target (`n <= 8`), then continue after the
+`UNPACK` without making a result tuple. The `UNPACK` must immediately consume this `ITER_NEXT`'s
+A, and no new output may be written on a failed step.
+`ops::iter_cached::unpack_item_dead` proves the tuple is unobservable: A is not a named local, the
+`UNPACK`'s own exception handler cannot read it, and the `UNPACK` overwrites it or it is dead on
+entry to the next instruction. `Code::live_sets` supplies exact register liveness when a live
+top alone cannot prove it, covering instruction effects (including call and closure windows),
+exception edges and generator resumes. The site caches only this code-only verdict; tracing
+and monitoring still execute the `UNPACK` separately, and baseline and trace recording use
+the same verdict.
+
+Exact forward dict item iterators over exact dicts (including those made by `d.items()` views)
+write two-target rows with no allocation or rooted buffer. They use the normal cursor and
+remaining count, skipping deleted entries in insertion order. Size mismatches or extra keys
+are left to the normal error path, and subclass dictionaries and unfused rows retain the
+ordinary tuple-producing path.
+
+The interpreter and baseline tier step exact `enumerate` and non-strict two- or three-way
+`zip` rows with list/tuple iterators or immediate range iterators directly, without a
+rooted buffer for a matching `UNPACK`. An unfused leaf row is rooted before materialising
+the tuple. An `enumerate` count or range step that would leave the immediate range misses
+before advancing any source; strict zips and other unsupported sources use the ordinary
+native step. Zip steps sources in order (including repeated iterators) and stops at the
+first exhausted one, keeping earlier advances and writing no targets.
 
 **`LOAD_SUPER_ATTR`/`LOAD_SUPER_METHOD` sites** (canonical, never quickened) use their
 `AttrCache` for the immutable name and `index` as a ran-before flag (0 until the first execution,
@@ -352,7 +367,7 @@ hex, up to 64 bits), `--cache-stats`; the corpus runner passes them through (`X2
   plans: `exact`, `defaults`, `bound`, `callable`, `generator`, `keywords`, `keywords_bound`,
   `len`, `ord`, `next`, `isinstance`, `class_py_init`, `class_allocate_only`, `list_append`,
   `list_append_grow`, `native_direct`/`native_generic`, `construct`, `type_of`; `ITER_NEXT_NATIVE`
-  `dict_leaf`, `dict_items_leaf`, `row_into`, `next`; `LOAD_ATTR_GETSET` `bound_method`). A plan
+  `dict_leaf`, `dict_items_leaf`, `row_leaf`, `row_into`, `next`; `LOAD_ATTR_GETSET` `bound_method`). A plan
   installed but never taken, or a variant never installed on a workload that should use it, is
   the audit's signal. The harness ignores these lines (their prefix is not `cache-stats `).
 

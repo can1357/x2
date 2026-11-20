@@ -24,6 +24,9 @@ the verifier is mandatory for anything loaded from disk.
   without an intermediate `CodeUnit`. Decoding checks every length against
   the bytes left before allocating, bounds nesting, validates strings, rejects trailing bytes,
   and runs `compiler::verify` on the result; it returns an error and never panics.
+  Format 4 stores source positions as seven-byte relative runs when every row fits, else
+  keeps the twenty-byte records. Retained blobs index each unit by only its byte offset
+  and first child's index; the table spans are reconstructed when a unit is used.
 - **Store** (`vm::source::compile_module`, used for every module the native importer loads
   from a source file, the frozen bootstrap included): an entry is a standard `.pyc` file named
   as `importlib.util.cache_from_source` names it (as PyPy does: `pip uninstall`, `compileall`,

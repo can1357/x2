@@ -31,7 +31,7 @@ fn validate_keywords(cx: &mut Compiler<'_>, keywords: List<Keyword>) {
     }
 }
 
-/// Opens a call, using method lookup only for plain positional attribute calls.
+/// Opens a call, using method lookup for attribute calls without unpacking.
 pub(super) fn call(
     cx: &mut Compiler<'_>,
     func: ExprId,
@@ -50,7 +50,7 @@ pub(super) fn call(
         return result;
     }
     let mut call = cx.open_call();
-    if ast[keywords].is_empty()
+    if ast[keywords].iter().all(|keyword| keyword.arg.is_some())
         && !ast[args]
             .iter()
             .any(|&id| matches!(ast[id], Expr::Starred { .. }))

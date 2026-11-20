@@ -287,8 +287,8 @@ fn calls_choose_plain_keyword_and_method_windows() {
         ),
         (
             "def f(o, a): return o.m(a, k=1)\n",
-            Op::CALL_KW,
-            Op::LOAD_ATTR,
+            Op::CALL_METHOD,
+            Op::LOAD_METHOD,
         ),
     ] {
         let code = function(source);

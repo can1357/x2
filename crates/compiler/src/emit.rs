@@ -374,7 +374,7 @@ impl Emitter {
         Self::site(SiteKind::Global, self.sites.global.len())
     }
 
-    /// A new call site; `kwnames` is the `KwNames` constant of a `CALL_KW`.
+    /// A new call site; `kwnames` names the trailing keyword values, if any.
     pub fn call_site(&mut self, kwnames: Option<ConstIdx>) -> Site {
         self.sites.call.push(CallSite { kwnames });
         Self::site(SiteKind::Call, self.sites.call.len())

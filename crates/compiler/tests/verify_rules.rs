@@ -426,6 +426,11 @@ fn site_rule_keyword_and_iterator_kinds() {
     let mut invalid = valid.clone();
     invalid.code[1] = Ins::abc(Op::CALL, 0, 4, 1);
     pair("site", &valid, &invalid);
+    let mut method = valid.clone();
+    method.code[1] = Ins::abc(Op::CALL_METHOD, 0, 4, 1);
+    let mut invalid = method.clone();
+    invalid.code[1] = Ins::abc(Op::CALL_METHOD, 0, 4, 0);
+    pair("site", &method, &invalid);
     for (op, kind) in [
         (Op::GET_ITER, IterSite::For),
         (Op::GET_AITER, IterSite::AsyncFor),

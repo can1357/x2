@@ -342,7 +342,7 @@ pub enum Constant {
     Code(u32),
     /// The register inputs of a `MAKE_FUNCTION`.
     Function(FunctionSpec),
-    /// Keyword-argument names of a `CALL_KW` site, as interned names.
+    /// Keyword-argument names of a call site, as interned names.
     KwNames(Box<[NameIdx]>),
     /// A `MATCH_CLASS` spec.
     ClassPattern(ClassPattern),
@@ -435,7 +435,7 @@ pub enum IterSite {
 /// The immutable descriptor of one `CALL*` cache site.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CallSite {
-    /// The `KwNames` constant naming the trailing values of a `CALL_KW`.
+    /// The `KwNames` constant naming the trailing values of a keyword call.
     pub kwnames: Option<ConstIdx>,
 }
 

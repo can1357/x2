@@ -115,8 +115,8 @@ fn zero_argument_attribute_load_and_keyword_call() {
     assert_eq!(super_load(load).1, SUPER_ZERO_ARGS);
     let keywords = unit(&code, "B.k");
     let ops = ops(keywords);
-    assert!(ops.contains(&Op::LOAD_SUPER_ATTR), "{ops:?}");
-    assert!(ops.contains(&Op::CALL_KW), "{ops:?}");
+    assert!(ops.contains(&Op::LOAD_SUPER_METHOD), "{ops:?}");
+    assert!(ops.contains(&Op::CALL_METHOD), "{ops:?}");
 }
 
 #[test]

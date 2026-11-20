@@ -678,14 +678,14 @@ impl SiteUses {
         }
         if kind == SiteKind::Call {
             let site = &code.sites.call[index as usize];
-            if ins.op == Op::CALL_KW {
+            if ins.op == Op::CALL_KW || (ins.op == Op::CALL_METHOD && site.kwnames.is_some()) {
                 if !matches!(site.kwnames.and_then(|index| code.consts.get(index.index())), Some(Constant::KwNames(names)) if names.len() as u64 <= ins.count())
                 {
                     return Err(error(
                         code,
                         Some(ins.pc),
                         "site",
-                        "CALL_KW requires KwNames with no more names than arguments",
+                        "keyword call requires KwNames with no more names than arguments",
                     ));
                 }
             } else if site.kwnames.is_some() {

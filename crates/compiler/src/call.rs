@@ -63,9 +63,8 @@ impl Compiler<'_> {
     /// the receiver's.
     ///
     /// The callable goes to `B-2` and the receiver or `NoSelf` to `B` (F6), so the call
-    /// becomes `CALL_METHOD`. `receiver` is the slot `B` itself or any register the receiver
-    /// already sits in (a local is read in place, with no copy into the window). A method
-    /// call with keyword arguments uses `load_attr` and `CALL_KW`.
+    /// becomes `CALL_METHOD`, with or without named arguments. `receiver` is the slot `B`
+    /// itself or any register the receiver already sits in (a local is read in place).
     pub fn load_method(&mut self, call: &mut CallWindow, receiver: Reg, attr: Name) {
         assert!(
             call.args() == 1 && !call.is_method(),
@@ -105,20 +104,19 @@ impl Compiler<'_> {
 
     /// Emits the call staged in `call` and closes the window.
     ///
-    /// The last `kwnames.len()` arguments are keyword arguments with these names (`CALL_KW`).
+    /// The last `kwnames.len()` explicit arguments are keyword arguments with these names.
     pub fn finish_call(&mut self, call: CallWindow, kwnames: &[Name]) -> ExprDesc {
-        assert!(
-            kwnames.len() <= call.args() as usize,
-            "more keyword names than arguments"
-        );
         let (op, count) = if call.is_method() {
-            assert!(kwnames.is_empty(), "CALL_METHOD takes no keyword arguments");
             (Op::CALL_METHOD, call.args() - 1)
         } else if kwnames.is_empty() {
             (Op::CALL, call.args())
         } else {
             (Op::CALL_KW, call.args())
         };
+        assert!(
+            kwnames.len() <= count as usize,
+            "more keyword names than explicit arguments"
+        );
         let kwnames = if kwnames.is_empty() {
             None
         } else {

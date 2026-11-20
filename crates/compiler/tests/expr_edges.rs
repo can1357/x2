@@ -101,6 +101,20 @@ fn integer_unary_folding_crosses_small_and_big_boundaries() {
 }
 
 #[test]
+fn direct_keyword_attribute_call_uses_the_method_window() {
+    let unit = code("def f(o): return o.m(1, k=2)\n");
+    let ops = ops(&unit);
+    assert!(ops.contains(&Op::LOAD_METHOD) && ops.contains(&Op::CALL_METHOD));
+    assert!(!ops.contains(&Op::LOAD_ATTR) && !ops.contains(&Op::CALL_KW));
+    let names = unit.sites.call[0].kwnames.expect("keyword method site");
+    let Constant::KwNames(names) = &unit.consts[names.index()] else {
+        panic!("keyword names constant");
+    };
+    assert_eq!(names.len(), 1);
+    assert_eq!(&*unit.names[names[0].index()], "k");
+}
+
+#[test]
 fn starred_positionals_precede_textually_earlier_keyword_values() {
     let unit = code("def f(g, keyword, positional): return g(k=keyword(), *positional())\n");
     // The parameter slots make the two otherwise identical nested calls distinguishable.
