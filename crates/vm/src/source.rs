@@ -230,7 +230,7 @@ pub fn compile_text_in(
     mode: Mode,
     module: Value,
 ) -> PyResult<CodeUnit> {
-    let digits = vm.rt.int_max_str_digits;
+    let digits = vm.rt.shared().int_max_str_digits;
     let (result, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
         frontend::with_int_max_str_digits(digits, || {
             compiler::compile_source(text, mode, filename, *options)
@@ -291,7 +291,7 @@ pub fn compile_interactive(
         "{}-{generation}>",
         filename.strip_suffix('>').unwrap_or(filename)
     );
-    let digits = vm.rt.int_max_str_digits;
+    let digits = vm.rt.shared().int_max_str_digits;
     let (result, warnings) = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
         frontend::with_int_max_str_digits(digits, || {
             compiler::compile_source(text, Mode::Interactive, &interactive, *options)
@@ -523,7 +523,7 @@ pub fn check_incomplete_input(
     if !dont_imply_dedent && !allow_incomplete {
         return Ok(());
     }
-    let digits = vm.rt.int_max_str_digits;
+    let digits = vm.rt.shared().int_max_str_digits;
     let (state, error, warnings) =
         frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
             frontend::with_int_max_str_digits(digits, || classify(text, mode, dont_imply_dedent))
@@ -1230,9 +1230,7 @@ pub fn compile_module(
     if verbose {
         eprintln!("# code object from {}", path.display());
     }
-    // The blob's index is short-lived: it comes from scratch chunks, not from between the
-    // long-lived blocks in the malloc heap.
-    let blob = gc::scratch(|| Blob::new(compiler::cache::encode(&unit)))
+    let blob = Blob::new(compiler::cache::encode(&unit))
         .map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?;
     // Only units that pass the verifier are written: a cached entry is loaded without it.
     if let Some(entry) = &entry
@@ -1361,6 +1359,21 @@ struct CacheEntry {
 /// `marshal`'s `FLAG_REF` bit on a type code.
 const MARSHAL_FLAG_REF: u8 = 0x80;
 
+/// Classifies the outer marshalled x2 code-object marker.
+pub(crate) fn marshalled_code_kind(body: &[u8]) -> Option<u8> {
+    let (&[tag, kind], _) = body.split_first_chunk::<2>()?;
+    (tag & !MARSHAL_FLAG_REF == b'C').then_some(kind)
+}
+
+/// Splits a marshalled compiled unit into its blob and any trailing data.
+pub(crate) fn marshalled_unit(body: &[u8]) -> Option<(&[u8], &[u8])> {
+    if marshalled_code_kind(body) != Some(0) {
+        return None;
+    }
+    let (length, rest) = body.get(2..)?.split_first_chunk::<4>()?;
+    rest.split_at_checked(usize::try_from(i32::from_le_bytes(*length)).ok()?)
+}
+
 impl CacheEntry {
     /// The entry for `path`; `None` when the source cannot be stat'ed.
     fn new(vm: &mut VmThread, path: &Path, filename: &str, options: Options) -> Option<Self> {
@@ -1458,16 +1471,7 @@ impl CacheEntry {
             if head[..4] != header[..4] {
                 return None;
             }
-            let (&[tag, kind], rest) = body.split_first_chunk::<2>()?;
-            if tag & !MARSHAL_FLAG_REF != b'C' || kind != 0 {
-                return None;
-            }
-            let (length, rest) = rest.split_first_chunk::<4>()?;
-            let length = usize::try_from(i32::from_le_bytes(*length)).ok()?;
-            if rest.len() < length {
-                return None;
-            }
-            let (blob, trailer) = rest.split_at(length);
+            let (blob, trailer) = marshalled_unit(body)?;
             let ours = trailer
                 .strip_prefix(self.key.as_slice())
                 .is_some_and(|sum| sum == compiler::cache::checksum(blob).to_le_bytes());
@@ -1482,12 +1486,11 @@ impl CacheEntry {
             if !usable {
                 return None;
             }
-            let start = bytes.len() - rest.len();
+            let length = blob.len();
+            let start = bytes.len() - length - trailer.len();
             bytes.copy_within(start..start + length, 0);
             bytes.truncate(length);
-            // The blob's index is short-lived (`code::load_blob` copies the tables into the
-            // code objects' blocks): it comes from scratch chunks.
-            let blob = gc::scratch(|| Blob::new(bytes)).ok()?;
+            let blob = Blob::new(bytes).ok()?;
             Some((blob, location.as_path(), ours))
         })
     }

@@ -22,7 +22,9 @@ use objects::dict::{self, Dict};
 use objects::string;
 use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, intern};
-use support::{config, describe_pending, function_unit, int, invoke, make_function, set, start};
+use support::{
+    config, describe_pending, function_unit, int, invoke, make_function, set, start_vm as start,
+};
 use vm::call::{self, call_ex_slow, run_with_locals};
 use vm::function::FunctionField;
 use vm::generator::{self, AnyGen, GenKind, GenState, Sent};
@@ -33,7 +35,7 @@ fn returning(slot: u8) -> Vec<Ins> {
     vec![Ins::ad(Op::ENTER, 0, 0), Ins::ad(Op::RETURN, slot, 0)]
 }
 
-fn fresh() -> Box<VmThread> {
+fn fresh() -> support::TestVm {
     start(config(Driver::Match, false, false))
 }
 

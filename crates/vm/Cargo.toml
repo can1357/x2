@@ -15,5 +15,9 @@ objects.workspace = true
 unicode.workspace = true
 xutf.workspace = true
 
+[build-dependencies]
+compiler.workspace = true
+frontend.workspace = true
+
 [lints]
 workspace = true

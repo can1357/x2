@@ -463,11 +463,17 @@ pub fn asend_type(vm: &VmThread) -> Option<Gc<objects::Type>> {
 
 /// The async generator an exact `async_generator_asend` or `async_generator_athrow` awaitable
 /// steps; `None` for anything else. Reads only (the remote-debugging walk, ADR 0122).
-pub fn adapter_target(vm: &VmThread, value: Value) -> Option<Value> {
-    if !vm.is_registered_exact(value, &ASEND_TYPE) && !vm.is_registered_exact(value, &ATHROW_TYPE) {
+pub fn adapter_target(vm: &crate::Interpreter, value: Value) -> Option<Value> {
+    let asend = vm.registered_type(&ASEND_TYPE);
+    let athrow = vm.registered_type(&ATHROW_TYPE);
+    if asend.is_none() && athrow.is_none() {
         return None;
     }
-    vm.rt.fields(value).map(|fields| fields.get(TARGET))
+    let ty = vm.shared().type_of(value);
+    if asend != Some(ty) && athrow != Some(ty) {
+        return None;
+    }
+    vm.shared().fields(value).map(|fields| fields.get(TARGET))
 }
 
 /// The trailing fields, in field order, of an `async_generator_asend` awaitable.
@@ -852,55 +858,70 @@ pub fn anext(vm: &mut VmThread, iterator: Value, default: Option<Value>) -> PyRe
         ));
     };
     let awaitable = call::call_method_value(&mut vm.rt, method, iterator, &[], Value::NONE)?;
-    match default {
-        None => Ok(awaitable),
-        Some(default) => adapter(vm, ANEXT, awaitable, default, THROW),
-    }
-}
-fn anext_step(rt: &mut Rt, this: Value, value: Value, thrown: Option<&[Value]>) -> PyResult<Value> {
-    let vm = vm_of(rt);
-    let target = field(&vm.rt, this, TARGET);
-    let iterator = if state(&vm.rt, this) == INITIAL {
-        let iterator = await_iterator(vm, target)?;
-        vm.rt
-            .fields(this)
-            .expect("adapter")
-            .set(&vm.rt, TARGET, iterator);
-        set_state(&vm.rt, this, ACTIVE);
-        iterator
-    } else {
-        target
+    let Some(default) = default else {
+        return Ok(awaitable);
     };
-    let result = if let Some(args) = thrown {
-        let name = vm.rt.name(Name::Throw);
-        let method = attribute::getattr(&mut vm.rt, iterator, name)?;
-        call::call(&mut vm.rt, method, args, Value::NONE)
+    let ty = protocol_type(vm, ANEXT);
+    let wrapper = instance::new(&mut vm.rt, ty)?;
+    let fields = vm.rt.fields(wrapper).expect("anext wrapper has fields");
+    fields.set(&vm.rt, TARGET, awaitable);
+    fields.set(&vm.rt, PAYLOAD, default);
+    Ok(wrapper)
+}
+
+enum AnextStep<'a> {
+    Next,
+    Send(&'a [Value]),
+    Throw(&'a [Value]),
+    Close,
+}
+
+fn anext_step(rt: &mut Rt, this: Value, step: AnextStep<'_>) -> PyResult<Value> {
+    let target = field(rt, this, TARGET);
+    let coroutine = Gc::<generator::Coroutine>::downcast(target).is_some();
+    // Resolve __await__ on every operation. For a native coroutine, drive the same
+    // operations as coroutine_wrapper without allocating one or checking GET_AWAITABLE's
+    // lifetime rules: send/throw reject reuse themselves, but close accepts it.
+    let iterator = if coroutine {
+        target
     } else {
-        raw_send_iterator(vm, iterator, value)
+        await_iterator(vm_of(rt), target)?
+    };
+    let result = match step {
+        AnextStep::Next => raw_send_iterator(vm_of(rt), iterator, Value::NONE),
+        AnextStep::Send([value]) if coroutine => send(rt, iterator, *value),
+        AnextStep::Send(args) => call::call_method(rt, iterator, Name::Send, args),
+        AnextStep::Throw(args) if coroutine => throw(rt, iterator, args),
+        AnextStep::Throw(args) => call::call_method(rt, iterator, Name::Throw, args),
+        AnextStep::Close if coroutine => close(rt, iterator),
+        AnextStep::Close => call::call_method(rt, iterator, Name::Close, &[]),
     };
     match result {
-        Err(_) if vm.rt.catch(Exc::StopAsyncIteration) => {
-            let default = field(&vm.rt, this, PAYLOAD);
-            Err(stopped_value(&mut vm.rt, default))
+        Err(_) if rt.catch(Exc::StopAsyncIteration) => {
+            let default = field(rt, this, PAYLOAD);
+            Err(stopped_value(rt, default))
         }
         other => other,
     }
 }
 fn anext_send(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
-    anext_step(rt, this, value, None)
+    if let Some(args) = Gc::<Tuple>::downcast(value) {
+        // CPython's PyObject_CallMethod with format "O" expands a tuple argument.
+        return crate::scratch::rooted(rt, 1, |rt, roots| {
+            roots.set(0, value);
+            anext_step(rt, this, AnextStep::Send(tuple::as_slice(&args)))
+        });
+    }
+    anext_step(rt, this, AnextStep::Send(core::slice::from_ref(&value)))
 }
 fn anext_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    anext_send(rt, this, Value::NONE)
+    anext_step(rt, this, AnextStep::Next)
 }
 fn anext_throw(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    anext_step(rt, this, Value::NONE, Some(args))
+    anext_step(rt, this, AnextStep::Throw(args))
 }
 fn anext_close(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let vm = vm_of(rt);
-    let iterator = await_iterator(vm, field(&vm.rt, this, TARGET))?;
-    let name = vm.rt.name(Name::Close);
-    let method = attribute::getattr(&mut vm.rt, iterator, name)?;
-    call::call(&mut vm.rt, method, &[], Value::NONE)
+    anext_step(rt, this, AnextStep::Close)
 }
 
 /// The step of a native awaitable iterator type that returns its result without a
@@ -1274,7 +1295,7 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
                 name,
                 module: "builtins",
                 doc: None,
-                layout: instance::layout(4),
+                layout: instance::layout(if index == ANEXT { 2 } else { 4 }),
                 flags: TypeFlags::NONE,
                 methods,
             },

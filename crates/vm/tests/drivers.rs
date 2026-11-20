@@ -11,7 +11,7 @@ use compiler::{Constant, ExceptionEntry, Int, Location, PositionEntry};
 use objects::{Name, attribute, intern};
 use support::{
     MODES, config, describe, describe_pending, function_unit, int, invoke, make_function, repr_of,
-    start,
+    start_vm as start,
 };
 use vm::{Driver, VmThread, traceback};
 

@@ -6,7 +6,7 @@
     reason = "each test crate uses a different subset of the helpers"
 )]
 
-use abi::{Ins, RootRange, Value};
+use abi::{Ins, Value, rooted};
 use compiler::{CodeFlags, CodeUnit, Location, NameIdx, PositionEntry, Sites};
 use objects::dict;
 use objects::string::Str;
@@ -59,8 +59,32 @@ pub const MODES: [(Driver, bool); 4] = [
 ];
 
 /// A started interpreter thread.
-pub fn start(config: VmConfig) -> Box<VmThread> {
-    VmThread::new(config).unwrap_or_else(|error| panic!("start-up failed: {error}"))
+pub fn start(config: VmConfig) -> Box<vm::Interpreter> {
+    vm::Interpreter::new(config).unwrap_or_else(|error| panic!("start-up failed: {error}"))
+}
+
+/// A test assumes it owns and uses only its interpreter's main thread.
+pub struct TestVm(Box<vm::Interpreter>);
+
+impl core::ops::Deref for TestVm {
+    type Target = VmThread;
+
+    fn deref(&self) -> &VmThread {
+        let main = self.0.threads().main();
+        // SAFETY: the fixture owns this interpreter and its main block under its GIL.
+        unsafe { &*vm::threads::ThreadState::context(main) }
+    }
+}
+
+impl core::ops::DerefMut for TestVm {
+    fn deref_mut(&mut self) -> &mut VmThread {
+        self.0.main_context_mut()
+    }
+}
+
+/// Creates a fixture whose main context is also its access to the test interpreter.
+pub fn start_vm(config: VmConfig) -> TestVm {
+    TestVm(start(config))
 }
 
 /// An immediate int.
@@ -133,17 +157,12 @@ pub fn kw(vm: &mut VmThread, names: &[&'static str]) -> Value {
     if names.is_empty() {
         return Value::NONE;
     }
-    let mut values = vec![Value::NONE; names.len()];
-    let mut roots = RootRange::new(values.as_ptr(), values.len());
-    // SAFETY: `roots` stays on this frame until unlinked below; `values` is never resized.
-    unsafe { vm.rt.th.link_roots(&raw mut roots) };
-    for (slot, name) in values.iter_mut().zip(names) {
-        *slot = intern::intern_static(&mut vm.rt, name).expect("intern");
-    }
-    let result = tuple::from_slice(&mut vm.rt, &values).expect("tuple");
-    // SAFETY: linked above.
-    unsafe { vm.rt.th.unlink_roots(&raw mut roots) };
-    result
+    rooted(vm, names.len(), |vm, values| {
+        for (slot, name) in values.cells().iter().zip(names) {
+            slot.set(intern::intern_static(&mut vm.rt, name).expect("intern"));
+        }
+        tuple::from_slice(&mut vm.rt, values).expect("tuple")
+    })
 }
 
 /// The text of a str.

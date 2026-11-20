@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use abi::Value;
 use objects::string;
-use support::{config, int, start, text};
+use support::{config, int, start_vm as start, text};
 use vm::program::{
     CliError, Command, Flags, Invocation, Target, help_text, main_path, parse_command_line,
     run_file, usage_text, version_text,
@@ -177,6 +177,79 @@ fn invocation(items: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Invocatio
     match parse_command_line(&args(items), env) {
         Ok(Command::Run(invocation)) => *invocation,
         other => panic!("expected a run for {items:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn cpu_count_configuration() {
+    fn env(value: &str) -> impl Fn(&str) -> Option<String> {
+        move |key| (key == "PYTHON_CPU_COUNT").then(|| value.to_owned())
+    }
+    let from_env = invocation(&[], &env("3"));
+    assert_eq!(from_env.cpu_count, 3);
+    assert!(from_env.xoptions.is_empty());
+
+    let from_cli = invocation(&["-X", "cpu_count=5"], &env("7"));
+    assert_eq!(from_cli.cpu_count, 5);
+    assert_eq!(
+        from_cli.xoptions,
+        vec![("cpu_count".to_owned(), Some("5".to_owned()))]
+    );
+
+    let repeated = invocation(&["-Xcpu_count=3", "-X", "cpu_count=5"], &no_environment);
+    assert_eq!(repeated.cpu_count, 3);
+    assert_eq!(repeated.xoptions, from_cli.xoptions);
+
+    for value in ["", "default"] {
+        assert_eq!(invocation(&[], &env(value)).cpu_count, -1);
+    }
+    assert_eq!(
+        invocation(&["-X", "cpu_count=default"], &env("7")).cpu_count,
+        -1
+    );
+    for option in ["-E", "-I"] {
+        assert_eq!(invocation(&[option], &env("x")).cpu_count, -1);
+    }
+    assert_eq!(
+        invocation(&["-X", "cpu_count= +2147483647"], &no_environment).cpu_count,
+        i32::MAX
+    );
+}
+
+#[test]
+fn cpu_count_invalid_configuration() {
+    const FATAL: &str = "Fatal Python error: config_init_cpu_count: \
+        -X cpu_count=n option: n is missing or an invalid number, n must be greater than 0\n\
+        Python runtime state: preinitialized\n\n";
+    for option in [
+        "cpu_count=0",
+        "cpu_count=abc",
+        "cpu_count=",
+        "cpu_count=-2",
+        "cpu_count",
+        "cpu_count=2147483648",
+        "cpu_count=5 ",
+    ] {
+        assert!(
+            matches!(
+                parse_command_line(&args(&["-X", option]), &no_environment),
+                Err(CliError::Fatal(text)) if text == FATAL
+            ),
+            "{option}"
+        );
+    }
+    for value in ["x", "0", "-1"] {
+        let env = |name: &str| (name == "PYTHON_CPU_COUNT").then(|| value.to_owned());
+        // CPython validates the environment, even if -X would override a valid value.
+        for items in [&[][..], &["-X", "cpu_count=5"][..]] {
+            assert!(
+                matches!(
+                    parse_command_line(&args(items), &env),
+                    Err(CliError::Fatal(text)) if text == FATAL
+                ),
+                "{value}, {items:?}"
+            );
+        }
     }
 }
 
@@ -561,6 +634,7 @@ fn baseline_options_set_the_thread_configuration() {
 fn configured_flags_and_xoptions_are_published_on_the_thread() {
     let mut vm = start(config(Driver::Match, false, false));
     assert_eq!(vm::program::flags(&vm), Flags::default());
+    assert_eq!(vm.rt.shared().cpu_count, -1);
     let run = invocation(
         &[
             "-OO",
@@ -571,6 +645,8 @@ fn configured_flags_and_xoptions_are_published_on_the_thread() {
             "k=v",
             "-X",
             "int_max_str_digits=0",
+            "-X",
+            "cpu_count=3",
             "-c",
             "pass",
         ],
@@ -578,7 +654,8 @@ fn configured_flags_and_xoptions_are_published_on_the_thread() {
     );
     vm::program::configure(&mut vm, &run).expect("configure");
     assert_eq!(vm::program::flags(&vm), run.flags);
-    assert_eq!(vm.rt.int_max_str_digits, 0);
+    assert_eq!(vm.rt.shared().int_max_str_digits, 0);
+    assert_eq!(vm.rt.shared().cpu_count, 3);
     assert_eq!(vm::source::compile_options(&vm).optimize, 2);
     let options = vm::program::xoptions(&mut vm).expect("xoptions");
     let options = objects::Gc::<objects::dict::Dict>::downcast(options).expect("dict");
@@ -968,19 +1045,24 @@ fn verbose_importtime_frozen_modules_and_help_texts() {
         ),
         other => panic!("expected a fatal error, got {other:?}"),
     }
-    for (option, start) in [
+    for (option, start, cpu_count_help) in [
         (
             "--help-env",
             "Environment variables that change behavior:\n",
+            "PYTHON_CPU_COUNT: override the return value of os.cpu_count() (-X cpu_count)",
         ),
         (
             "--help-xoptions",
             "The following implementation-specific options are available:\n",
+            "-X cpu_count=N: override the return value of os.cpu_count();",
         ),
-        ("--help-all", "usage: "),
+        ("--help-all", "usage: ", "-X cpu_count=N:"),
     ] {
         match parse_command_line(&args(&[option]), &no_environment) {
-            Ok(Command::Print(text)) => assert!(text.starts_with(start), "{option}"),
+            Ok(Command::Print(text)) => {
+                assert!(text.starts_with(start), "{option}");
+                assert!(text.contains(cpu_count_help), "{option}");
+            }
             other => panic!("expected help text for {option}, got {other:?}"),
         }
     }

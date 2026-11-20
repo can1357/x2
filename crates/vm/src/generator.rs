@@ -619,7 +619,9 @@ impl AnyGen {
             self.fill_image(top, index);
             self.image_top.set(index as u32 + 1);
         }
-        rt.barrier_object(self.header_ptr());
+        if value.is_heap() {
+            rt.barrier_object(self.header_ptr());
+        }
         // SAFETY: in range of the image.
         unsafe { self.slots().add(index).write(value) };
     }
@@ -740,7 +742,7 @@ fn consume_hook(
     sink: &mut dyn GeneratorSink,
 ) -> Option<PyResult<Consumed>> {
     let object = AnyGen::downcast(generator)?;
-    // SAFETY: `init` installs the hook only on the runtime `VmThread::new` embeds.
+    // SAFETY: `init` installs the hook only on the runtime `Interpreter::new` embeds.
     let vm = unsafe { VmThread::from_rt(rt) };
     consume(vm, object, sink)
 }
@@ -765,7 +767,7 @@ pub fn alloc(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<Any
         if depth > 0 {
             let origin = coroutine_origin(vm, depth)?;
             return rooted(&mut vm.rt, 1, |rt, slots| {
-                slots[0] = origin;
+                slots.set(0, origin);
                 let object = alloc_object(rt, kind, function)?;
                 rt.barrier_object(object.header_ptr());
                 object.origin.set(slots[0]);
@@ -788,13 +790,16 @@ fn coroutine_origin(vm: &mut VmThread, depth: usize) -> PyResult<Value> {
         })
         .collect();
     rooted(vm, frames.len(), |vm, slots| {
-        for (slot, &(base, line)) in slots.iter_mut().zip(&frames) {
+        for (slot, &(base, line)) in slots.cells().iter().zip(&frames) {
             // SAFETY: `base` is a live frame of the walk above (nothing here pops frames), and
             // its header holds the exact function it runs.
             let function = unsafe { frame_function(frame::header(base, FUNC_SLOT)) };
             let code = function.code();
             let line = Value::int(i64::from(line)).expect("line numbers are immediate ints");
-            *slot = tuple::from_slice(&mut vm.rt, &[code.filename(), line, code.name()])?;
+            slot.set(tuple::from_slice(
+                &mut vm.rt,
+                &[code.filename(), line, code.name()],
+            )?);
         }
         tuple::from_slice(&mut vm.rt, slots)
     })
@@ -833,7 +838,6 @@ fn alloc_object(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<
     // Nothing below allocates: the object is complete before anything can trace it again.
     object.nslots.set(count);
     object.image_top.set(0);
-    rt.barrier_object(object.header_ptr());
     object.func.set(Value::heap(Kind::Func, function.as_ptr()));
     object.name.set(function.field(FunctionField::Name));
     object.qualname.set(function.field(FunctionField::QualName));
@@ -1701,8 +1705,8 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
         }
     }
     object.image_top.set(live as u32);
-    // In the fast variant the object is not watched, so the barrier would do nothing.
-    if !o.fast() {
+    // Nothing but slot copies took place after the watch-bit check.
+    if watched {
         vm.rt.barrier_object(object.header_ptr());
     }
     object.pc.set(resume_pc);
@@ -1841,7 +1845,7 @@ pub unsafe fn push_traced(
     let need = object.nslots().max(room) + FRAME_HEADER_SLOTS;
     let th = &mut vm.rt.th;
     if base.wrapping_add(need) > th.stack_end
-        || th.depth.saturating_add(frames) >= th.recursion_limit
+        || th.depth.saturating_add(frames) >= th.recursion_limit()
         || !frame::push_depth(th)
     {
         return ptr::null_mut();
@@ -2020,8 +2024,8 @@ unsafe fn deliver_join(st: &mut St, info: FrameInfo, completion: Completion) -> 
         // separator (rule G1).
         let rt = &mut VmThread::from_thread(st.th).rt;
         let joined = rooted(rt, 2, |rt, slots| {
-            slots[0] = parts;
-            slots[1] = separator.value(rt);
+            slots.set(0, parts);
+            slots.set(1, separator.value(rt));
             string::join_parts(rt, separator, list::items_slice(&list))
         });
         match joined {
@@ -2524,7 +2528,7 @@ pub(crate) unsafe fn task_step_probe(st: &St, window: usize) -> Option<TaskStep>
             .base
             .add(running_code(st).framesize() + FRAME_HEADER_SLOTS);
         base.wrapping_add(step.object.nslots() + FRAME_HEADER_SLOTS) <= (*st.th).stack_end
-            && (*st.th).depth < (*st.th).recursion_limit
+            && (*st.th).depth < (*st.th).recursion_limit()
     };
     fits.then_some(step)
 }
@@ -2658,9 +2662,9 @@ unsafe fn end_task_step(
     // context's register among them) a collection clears: the context stays rooted here
     // while the hook may allocate (rule G1).
     let finished = rooted(vm, 2, |vm, slots| {
-        slots[0] = previous;
+        slots.set(0, previous);
         if let StepEnd::Yielded(value) | StepEnd::Returned(value) = end {
-            slots[1] = value;
+            slots.set(1, value);
         }
         match vm.task_step_hooks() {
             Some(hooks) => (hooks.finish)(vm, previous, end),

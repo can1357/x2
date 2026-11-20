@@ -8,13 +8,13 @@ mod support;
 use abi::Value;
 use objects::dict::{self, Dict};
 use objects::{Exc, Gc, Name, intern};
-use support::{MODES, config, describe_pending, repr_of, start};
+use support::{MODES, config, describe_pending, repr_of, start_vm as start};
 use vm::record::FORMAT_LINE;
 use vm::state::Record;
 use vm::{Driver, VmConfig, VmThread, call, coro, function};
 
 /// A recording interpreter (in-memory output) with the given thresholds.
-fn recording(driver: Driver, step_reenter: bool, hot_loop: u16, hot_func: u16) -> Box<VmThread> {
+fn recording(driver: Driver, step_reenter: bool, hot_loop: u16, hot_func: u16) -> support::TestVm {
     let mut vm = start(VmConfig {
         hot_loop,
         hot_func,

@@ -1,7 +1,7 @@
-//! Resolve the repository's pinned CPython stdlib without embedding a workstation path, and
-//! build the vendored C stdlib modules (`build_cext.rs`).
+//! Locate the pinned CPython stdlib, compile its importlib bootstrap, and build the
+//! vendored C stdlib modules (`build_cext.rs`).
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod build_cext;
@@ -55,5 +55,43 @@ fn main() {
         "pinned CPython returned an empty stdlib directory"
     );
     println!("cargo:rustc-env=X2_BUILD_STDLIB={directory}");
+    build_frozen_bootstrap(Path::new(directory));
     build_cext::build(&Path::new(&manifest).join(ROOT));
+}
+
+/// Compiles the pinned importlib bootstrap to verified, target-independent code cache blobs.
+fn build_frozen_bootstrap(stdlib: &Path) {
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo supplies OUT_DIR"));
+    for name in ["_bootstrap", "_bootstrap_external"] {
+        let path = stdlib.join("importlib").join(format!("{name}.py"));
+        println!("cargo:rerun-if-changed={}", path.display());
+        let filename = format!("<frozen importlib.{name}>");
+        let source = std::fs::read(&path).unwrap_or_else(|error| panic!("{filename}: {error}"));
+        let text = frontend::lex::decode_with_options(
+            &source,
+            frontend::lex::DecodeOptions {
+                source: frontend::lex::SourceKind::Unicode,
+                ..frontend::lex::DecodeOptions::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("{filename}: {error}"));
+        let (unit, warnings) = frontend::with_int_max_str_digits(640, || {
+            compiler::compile_source(
+                &text,
+                frontend::ast::Mode::Module,
+                &filename,
+                compiler::Options::default(),
+            )
+        });
+        let unit = unit.unwrap_or_else(|error| panic!("{filename}: {error}"));
+        assert!(warnings.is_empty(), "{filename}: {warnings:?}");
+        assert!(
+            frontend::parse::take_named_escape().is_none(),
+            "{filename}: named Unicode escapes require a run-time import"
+        );
+        let bytes = compiler::cache::encode(&unit);
+        compiler::cache::decode(&bytes).unwrap_or_else(|error| panic!("{filename}: {error}"));
+        std::fs::write(out.join(format!("{name}.x2c")), bytes)
+            .unwrap_or_else(|error| panic!("{filename}: {error}"));
+    }
 }

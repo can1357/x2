@@ -125,7 +125,7 @@ pub fn raise_caught(
     function: Value,
     pc: u32,
 ) -> Option<Value> {
-    if vm.trace.active() {
+    if vm.local.trace.active() {
         return None;
     }
     let base = vm.rt.th.base;
@@ -164,7 +164,7 @@ pub fn raise_through_frames(
     function: Value,
     pc: u32,
 ) -> Option<Value> {
-    if vm.trace.active() {
+    if vm.local.trace.active() {
         return None;
     }
     let base = vm.rt.th.base;
@@ -214,7 +214,7 @@ pub fn raise_through_shared(
     function: Value,
     pc: u32,
 ) -> Option<Value> {
-    if vm.trace.active() {
+    if vm.local.trace.active() {
         return None;
     }
     let base = vm.rt.th.base;
@@ -281,7 +281,7 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
         } else {
             None
         };
-        if vm.trace.active() {
+        if vm.local.trace.active() {
             crate::trace::on_raise(vm, st.base, pc, record == Record::Skip);
         }
         // SAFETY: as above; the trace hook may have run Python, which leaves the state alone.
@@ -291,7 +291,7 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
                 // SAFETY: `st.base` is the live frame running `code`.
                 unsafe { traceback::note_reraise(vm, st.base, &code, pc) };
             }
-            if vm.trace.active() && !crate::trace::on_handled(vm, st.base, pc) {
+            if vm.local.trace.active() && !crate::trace::on_handled(vm, st.base, pc) {
                 // The callback raised: unwind its exception from the same PC.
                 record = Record::Here;
                 continue;
@@ -305,7 +305,7 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
             return Ctl::Next;
         }
         record = Record::Here;
-        if vm.trace.active() {
+        if vm.local.trace.active() {
             crate::trace::on_unwind(vm, st.base, pc);
         }
         // SAFETY: as above.

@@ -27,11 +27,11 @@ fn build_class_builtin(
 }
 
 /// An interpreter with class support and the builtins the programs below use.
-fn interpreter(driver: vm::Driver, reenter: bool, mode: Quicken) -> Box<VmThread> {
+fn interpreter(driver: vm::Driver, reenter: bool, mode: Quicken) -> support::TestVm {
     let mut settings = config(driver, reenter, false);
     settings.quicken = mode;
     settings.cache_stats = true;
-    let mut vm = support::start(settings);
+    let mut vm = support::start_vm(settings);
     vm::modules::install(&mut vm).expect("module attributes");
     vm::callables::install(&mut vm).expect("callable attributes");
     vm::class::install(&mut vm).expect("class support");

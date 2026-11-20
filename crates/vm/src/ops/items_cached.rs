@@ -191,7 +191,7 @@ pub unsafe fn canonical(st: &mut St, o: impl Operands) -> Ctl {
 #[inline(always)]
 unsafe fn cached<F: Form>(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: B and C are verified inputs; the driver exclusively owns the thread.
-    let (object, key, rt) = unsafe { (st.r(o.b()), st.r(o.c()), &*st.th.cast::<Rt>()) };
+    let (object, key, rt) = unsafe { (st.r(o.b()), st.r(o.c()), Rt::from_thread_ref(st.th)) };
     if let Some(value) = F::get(rt, object, key) {
         // SAFETY: consume the verified X word exactly once, then write only on success.
         unsafe {
@@ -284,7 +284,7 @@ pub unsafe fn GET_ITEM_STR_INT(st: &mut St, o: impl Operands) -> Ctl {
     let (object, key) = unsafe { (st.r(o.b()), st.r(o.c())) };
     if let Some((text, at)) = str_index(object, key) {
         // SAFETY: the driver exclusively owns the thread; the borrow ends here.
-        let shared = string::char_at(unsafe { &*st.th.cast::<Rt>() }, text, at);
+        let shared = string::char_at(unsafe { Rt::from_thread_ref(st.th) }, text, at);
         let value = if let Some(value) = shared {
             // SAFETY: consume the verified X word exactly once.
             let _ = unsafe { st.fetch() };
@@ -426,7 +426,7 @@ pub unsafe fn SET_ITEM_LIST_INT(st: &mut St, o: impl Operands) -> Ctl {
         unsafe {
             let _ = st.fetch();
             if watched {
-                list::set_item_unchecked(&*st.th.cast::<Rt>(), list, index, value);
+                list::set_item_unchecked(Rt::from_thread_ref(st.th), list, index, value);
             } else {
                 list::set_item_unwatched(list, index, value);
             }
@@ -451,8 +451,14 @@ pub unsafe fn SET_ITEM_LIST_INT(st: &mut St, o: impl Operands) -> Ctl {
 pub unsafe fn SET_ITEM_DICT(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: A, B and C are verified registers (H1: every input is read first); the driver
     // exclusively owns the thread.
-    let (object, key, value, rt) =
-        unsafe { (st.r(o.b()), st.r(o.c()), st.r(o.a()), &*st.th.cast::<Rt>()) };
+    let (object, key, value, rt) = unsafe {
+        (
+            st.r(o.b()),
+            st.r(o.c()),
+            st.r(o.a()),
+            Rt::from_thread_ref(st.th),
+        )
+    };
     let receiver = DictKey::receiver(rt, object, Slot::SetItem);
     // The generic variant goes straight to `dict::set_fast`, which decides everything the
     // leaf store would, without probing twice.
@@ -544,7 +550,7 @@ unsafe fn specialize_store(th: *mut Thread, object: Value, key: Value, site: *mu
         if !quicken::due(state) {
             return;
         }
-        let rt = &*th.cast::<Rt>();
+        let rt = Rt::from_thread_ref(th);
         let candidate = if object.is_list() && key.is_int() {
             Some((Op::SET_ITEM_LIST_INT, Op::SET_ITEM_DICT))
         } else if DictKey::receiver(rt, object, Slot::SetItem)
@@ -598,7 +604,7 @@ unsafe fn specialize(th: *mut Thread, object: Value, key: Value, site: *mut Item
         if !quicken::due(state) {
             return;
         }
-        let rt = &*th.cast::<Rt>();
+        let rt = Rt::from_thread_ref(th);
         let candidate = if object.is_list() && key.is_int() {
             Some((Op::GET_ITEM_LIST_INT, Op::GET_ITEM_TUPLE_INT))
         } else if object.is_tuple() && key.is_int() {

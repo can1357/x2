@@ -42,7 +42,7 @@ unsafe fn accessor(
         return None;
     }
     let function = Gc::<Function>::exact(cached)?;
-    (usize::from(function.fast_arity()) == arity).then_some(function)
+    (usize::from(function.positional_arity()) == arity).then_some(function)
 }
 
 /// `LOAD_ATTR` specialised on a `property` with a plain Python getter: `R[A] = fget(R[B])` as a
@@ -53,7 +53,13 @@ unsafe fn accessor(
 #[inline(always)]
 pub unsafe fn LOAD_ATTR_PROPERTY(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: B and C are verified; `st.th` is the running runtime.
-    let (object, site, rt) = unsafe { (st.r(o.b()), attr_site(st, o.c()), &*st.th.cast::<Rt>()) };
+    let (object, site, rt) = unsafe {
+        (
+            st.r(o.b()),
+            attr_site(st, o.c()),
+            Rt::from_thread_ref(st.th),
+        )
+    };
     // SAFETY: `site` is this instruction's record.
     if let Some(getter) = unsafe { accessor(rt, site, object, 1) } {
         // SAFETY: the getter takes exactly one positional argument; LOAD_ATTR is one word.
@@ -80,7 +86,7 @@ pub unsafe fn STORE_ATTR_PROPERTY(st: &mut St, o: impl Operands) -> Ctl {
             st.r(o.b()),
             st.r(o.a()),
             attr_site(st, o.c()),
-            &*st.th.cast::<Rt>(),
+            Rt::from_thread_ref(st.th),
         )
     };
     // SAFETY: `site` is this instruction's record.

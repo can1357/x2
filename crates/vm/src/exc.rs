@@ -260,7 +260,7 @@ pub(crate) fn split_group(
 /// Calls the builtin group constructor, selecting `ExceptionGroup` when every member permits it.
 fn new_group(rt: &mut Rt, members: Value) -> PyResult<Value> {
     let class = rt.ty(BuiltinType::BaseExceptionGroup).value(rt);
-    let message = rt.consts.empty_str;
+    let message = rt.shared().consts.empty_str;
     call::call(rt, class, &[message, members], Value::NONE)
 }
 
@@ -379,14 +379,25 @@ fn append_new(rt: &mut Rt, first: &mut Value, list: &mut Value, exception: Value
 }
 
 fn leaf_matcher(rt: &mut Rt, leaves: Value) -> PyResult<Value> {
-    let leaves = Gc::<List>::exact(leaves).expect("leaf list");
-    rooted(rt, list::len(leaves), |rt, values| {
-        for (index, value) in values.iter_mut().enumerate() {
-            *value = list::item_at(leaves, index).expect("private leaf list is unchanged");
+    let list = Gc::<List>::exact(leaves).expect("leaf list");
+    rooted(rt, 1, |rt, slots| {
+        slots.set(0, leaves);
+        let count = list::len(list);
+        let sorted = tuple::new_uninitialized(rt, count)?;
+        if count != 0 {
+            // SAFETY: this tuple is private, with `count` initialized inline items. Reading
+            // the leaf list and sorting by Value::id cannot reenter Python or collect.
+            let items = unsafe {
+                core::slice::from_raw_parts_mut(sorted.as_ptr().add(1).cast::<Value>(), count)
+            };
+            for (index, item) in items.iter_mut().enumerate() {
+                *item = list::item_at(list, index).expect("private leaf list is unchanged");
+            }
+            items.sort_unstable_by_key(|value| value.id());
+            rt.barrier(sorted);
         }
-        values.sort_unstable_by_key(|value| value.id());
-        let leaves = tuple::from_slice(rt, values)?;
-        descr::new_native_function(rt, &LEAF_MATCHER, leaves)
+        slots.set(0, sorted.value(rt));
+        descr::new_native_function(rt, &LEAF_MATCHER, slots[0])
     })
 }
 

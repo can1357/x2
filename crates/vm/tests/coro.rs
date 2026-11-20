@@ -9,11 +9,13 @@ use objects::{
     Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, attribute, call as object_call, descr, dict,
     intern, string, tuple,
 };
-use support::{config, describe_pending, function_unit, int, invoke, make_function, start};
+use support::{
+    config, describe_pending, function_unit, int, invoke, make_function, start_vm as start,
+};
 use vm::generator::{AnyGen, GenState};
 use vm::{StateKey, VmThread, call, coro, function};
 
-fn start_installed(config: vm::VmConfig) -> Box<VmThread> {
+fn start_installed(config: vm::VmConfig) -> support::TestVm {
     let mut vm = start(config);
     vm::callables::install(&mut vm).expect("callable attributes");
     coro::install(&mut vm).expect("resumable protocols");

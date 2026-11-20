@@ -204,7 +204,7 @@ pub fn new_module(vm: &mut VmThread, events: Value) -> PyResult<Value> {
 
 /// The interpreter state behind a `sys.monitoring` function's runtime.
 const fn vm_of(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: these natives run only on runtimes `VmThread::new` created.
+    // SAFETY: these natives run only on runtimes `Interpreter::new` created.
     unsafe { VmThread::from_rt(rt) }
 }
 
@@ -359,8 +359,10 @@ fn set_events(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 /// The code object argument of the local-event functions.
 fn code_arg(rt: &mut Rt, value: Value) -> PyResult<Gc<Code>> {
-    Gc::<Code>::downcast(value)
-        .ok_or_else(|| rt.raise(Exc::TypeError, "code must be a code object"))
+    let code = Gc::<Code>::downcast(value)
+        .ok_or_else(|| rt.raise(Exc::TypeError, "code must be a code object"))?;
+    crate::code::prepare_rt(rt, code)?;
+    Ok(code)
 }
 
 fn get_local_events(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

@@ -24,10 +24,12 @@
 //!   `__doc__`, `__package__`, `__loader__`, `__spec__` (`None` but the name and the loader),
 //!   `__builtins__` (the `builtins` module) and, for a file or stdin, `__file__` (CPython
 //!   3.15 no longer sets `__cached__`); it is entered in `sys.modules` when that exists.
-//!   `__loader__` is a
-//!   `SourceFileLoader('__main__', file)` for a script and `BuiltinImporter` otherwise. Its
-//!   code runs as a function over that namespace ([`call::run_with_locals`]).
-//!   - A script runs from its file ([`main_path`]); `-x` blanks its first line.
+//!   `__loader__` is `SourceFileLoader('__main__', file)` for source scripts,
+//!   `SourcelessFileLoader('__main__', file)` for bytecode scripts and `BuiltinImporter`
+//!   otherwise. Its code runs as a function over that namespace ([`call::run_with_locals`]).
+//!   - A source script runs from its file ([`main_path`]); `-x` blanks its first line.
+//!   - A bytecode script loads its verified x2 code directly, with the optimization
+//!     applied when it was written and the metadata of a `__main__` script.
 //!   - `-c cmd` compiles `cmd` as `<string>` and registers it with `linecache` (CPython's
 //!     `linecache._register_code`), so tracebacks show its lines.
 //!   - `-` (or no target) reads the program from stdin as the file `<stdin>`.
@@ -39,8 +41,9 @@
 //!   value, traceback)` reports it (its default prints [`traceback::format_exception`] to
 //!   stderr), status 1.
 //!   An unreadable file reports `can't open file` with status 2.
-//! - The script's name everywhere (`__file__`, the code's filename in tracebacks and syntax
-//!   errors, the `can't open file` message) is [`main_path`]: CPython 3.9+'s absolute form.
+//! - The script path (`__file__`, the `can't open file` message and the source compiler's
+//!   filename) is [`main_path`], CPython 3.9+'s absolute form. Bytecode keeps the filename
+//!   it was compiled with.
 
 use std::borrow::Cow;
 use std::env;
@@ -180,6 +183,8 @@ pub struct Invocation {
     pub warnoptions: Vec<String>,
     /// `-X int_max_str_digits=N` or `PYTHONINTMAXSTRDIGITS`.
     pub int_max_str_digits: Option<usize>,
+    /// The CPU count from `-X cpu_count` or `PYTHON_CPU_COUNT`, or `-1` for the default.
+    pub cpu_count: i32,
     /// `--record=FILE`: the trace-record file ([`VmThread::set_record_file`]).
     pub record_file: Option<String>,
     /// `-X tracemalloc[=N]`, `PYTHONTRACEMALLOC=N`: frames `_tracemalloc.start` keeps; 0
@@ -266,6 +271,7 @@ x2 options:
 --driver=match|threaded : the bytecode driver
 --no-quicken, --deopt-stress, --deopt-seed=N : quickening control
 --gc-stress, --gc-verify, --gc-stats, --cache-stats, --step-reenter : diagnostics
+--gc-at=N : collect once before heap allocation N (1-based), instead of normal GC pacing
 --thread-stress[=SEED] : hand the GIL over at every safepoint while threads exist
 --hot-loop=N / --hot-func=N : loop back-edge / function-entry hot thresholds (default 1000)
 --no-hot : hot counters never trip
@@ -289,6 +295,8 @@ arg ...: arguments passed to program in sys.argv[1:]
 
 /// `--help-xoptions`: CPython 3.15's text for the `-X` options x2 implements.
 pub const HELP_XOPTIONS: &str = "The following implementation-specific options are available:
+-X cpu_count=N: override the return value of os.cpu_count();
+         -X cpu_count=default cancels overriding; also PYTHON_CPU_COUNT
 -X dev : enable Python Development Mode; also PYTHONDEVMODE
 -X disable-remote-debug: disable remote debugging; also PYTHON_DISABLE_REMOTE_DEBUG
 -X faulthandler: dump the Python traceback on fatal errors;
@@ -335,6 +343,7 @@ X2_STDLIB      : the standard library directory x2 runs against
 X2_CODE_CACHE  : 0 disables x2's code cache
 
 These variables have equivalent command-line options (see --help for details):
+PYTHON_CPU_COUNT: override the return value of os.cpu_count() (-X cpu_count)
 PYTHONDEBUG     : enable parser debug mode (-d)
 PYTHONDEVMODE   : enable Python Development Mode (-X dev)
 PYTHONDONTWRITEBYTECODE: don't write code cache files (-B)
@@ -392,7 +401,7 @@ pub const TIERS_BY_DEFAULT: bool = cfg!(any(target_arch = "aarch64", target_arch
 /// # Errors
 /// [`CliError::Usage`] for an unknown option or a missing option argument;
 /// [`CliError::Fatal`] for an invalid `PYTHONHASHSEED`, `PYTHONUTF8`, `-X utf8`,
-/// `int_max_str_digits`, `lazy_imports` or `pathconfig_warnings` value, and for `-X gil` or
+/// `int_max_str_digits`, `cpu_count`, `lazy_imports` or `pathconfig_warnings` value, and for `-X gil` or
 /// `PYTHON_GIL` other than `1` (x2 has no free-threaded mode).
 pub fn parse_command_line(
     args: &[String],
@@ -409,6 +418,7 @@ pub fn parse_command_line(
     };
     let mut flags = Flags::default();
     let mut xoptions: Vec<(String, Option<String>)> = Vec::new();
+    let mut first_cpu_count = None;
     let mut bytes_warning = 0_u8;
     let mut command_warnings = Vec::new();
     let mut version = 0_u8;
@@ -454,21 +464,29 @@ pub fn parse_command_line(
                         CliError::Usage(format!("Argument expected for the -{option} option"))
                     })?;
                     index += 1;
-                    value.clone()
+                    value.as_str()
                 } else {
-                    rest.to_owned()
+                    rest
                 };
                 match option {
                     'c' => {
-                        command = Some(value);
+                        command = Some(value.to_owned());
                         break 'options;
                     }
                     'm' => {
-                        module_name = Some(value);
+                        module_name = Some(value.to_owned());
                         break 'options;
                     }
-                    'W' => push_unique(&mut command_warnings, value),
-                    _ => push_xoption(&mut xoptions, &value),
+                    'W' => push_unique(&mut command_warnings, value.to_owned()),
+                    _ => {
+                        // CPython config reads the first occurrence; sys._xoptions keeps the last.
+                        if first_cpu_count.is_none()
+                            && (value == "cpu_count" || value.starts_with("cpu_count="))
+                        {
+                            first_cpu_count = Some(value);
+                        }
+                        push_xoption(&mut xoptions, value);
+                    }
                 }
                 continue 'options;
             }
@@ -500,6 +518,11 @@ pub fn parse_command_line(
     }
     if version > 0 {
         return Ok(Command::Version(version));
+    }
+    if config.gc_stress && config.gc_at.is_some() {
+        return Err(CliError::Usage(
+            "--gc-at and --gc-stress cannot be used together".to_owned(),
+        ));
     }
     // The text recorder takes every trip under `--record`: the tracing JIT's thresholds and
     // engine would only change which loops it records.
@@ -650,6 +673,15 @@ pub fn parse_command_line(
             None => None,
         },
     };
+    // CPython parses the variable first (an invalid one fails even under `-X cpu_count`).
+    let env_cpu_count = match environment("PYTHON_CPU_COUNT") {
+        Some(value) => parse_cpu_count(Some(&value), false)?,
+        None => -1,
+    };
+    let cpu_count = match first_cpu_count {
+        Some(option) => parse_cpu_count(option.strip_prefix("cpu_count="), true)?,
+        None => env_cpu_count,
+    };
     let tracemalloc = match xoption(&xoptions, "tracemalloc") {
         Some(XValue::Bare) => 1,
         Some(XValue::Text(text)) => frame_count(text, "-X tracemalloc=NFRAME")?,
@@ -699,6 +731,7 @@ pub fn parse_command_line(
         bytes_warning,
         warnoptions,
         int_max_str_digits,
+        cpu_count,
         record_file,
         tracemalloc,
     })))
@@ -828,6 +861,8 @@ fn x2_option(
                 config.deopt_seed = parse_seed(seed).ok_or_else(invalid)?;
             } else if let Some(seed) = long.strip_prefix("thread-stress=") {
                 config.thread_stress = Some(parse_seed(seed).ok_or_else(invalid)?);
+            } else if let Some(ordinal) = long.strip_prefix("gc-at=") {
+                config.gc_at = Some(ordinal.parse().map_err(|_| invalid())?);
             } else if let Some(threshold) = long.strip_prefix("hot-loop=") {
                 config.hot_loop = parse_threshold(threshold).ok_or_else(invalid)?;
             } else if let Some(threshold) = long.strip_prefix("hot-func=") {
@@ -959,6 +994,34 @@ fn pathconfig_warnings(value: Option<&str>, message: &str) -> Result<(), CliErro
             "preinitialized",
         ))
     }
+}
+
+/// The configured CPU count: `default` or a positive C int.
+fn parse_cpu_count(value: Option<&str>, wide: bool) -> Result<i32, CliError> {
+    if value == Some("default") {
+        return Ok(-1);
+    }
+    value
+        .and_then(|text| {
+            // CPython uses wcstol for command-line options and strtol for the environment.
+            text.trim_start_matches(|c: char| {
+                if wide {
+                    c.is_whitespace()
+                } else {
+                    matches!(c, ' ' | '\t'..='\r')
+                }
+            })
+            .parse::<i32>()
+            .ok()
+        })
+        .filter(|&count| count > 0)
+        .ok_or_else(|| {
+            fatal(
+                "config_init_cpu_count",
+                "-X cpu_count=n option: n is missing or an invalid number, n must be greater than 0",
+                "preinitialized",
+            )
+        })
 }
 
 /// A `tracemalloc` frame count: a non-negative C int (CPython's `config_init_tracemalloc`;
@@ -1236,7 +1299,7 @@ fn decode_flags(encoded: i64) -> Flags {
 /// Publishes an invocation's flags, `-X` options, integer-string limit, trace-record file
 /// and start-up plan on `vm`.
 ///
-/// Call it after `VmThread::new` and before the builtins are installed: `sys.flags`,
+/// Call it after `Interpreter::new` and before the builtins are installed: `sys.flags`,
 /// `sys._xoptions` and the standard streams are built from [`flags`] and [`xoptions`]. It
 /// also locates the installation ([`locate`], from the process's `argv[0]` and `PATH`), and
 /// makes [`run`] perform CPython's start-up steps (faulthandler, `site`, `sys.path[0]`,
@@ -1310,8 +1373,9 @@ pub fn configure(vm: &mut VmThread, invocation: &Invocation) -> PyResult<()> {
         dict::setitem(&mut vm.rt, table, key, value)?;
     }
     if let Some(limit) = invocation.int_max_str_digits {
-        vm.rt.int_max_str_digits = limit;
+        vm.rt.shared_mut().int_max_str_digits = limit;
     }
+    vm.rt.shared_mut().cpu_count = invocation.cpu_count;
     crate::interpreters::record_startup(vm, invocation);
     Ok(())
 }
@@ -2378,7 +2442,7 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
         }
     };
     if is_pyc_file(path, &raw) {
-        return finish(vm, inspect, |vm| run_compiled_main(vm, path, &raw));
+        return finish(vm, inspect, |vm| run_compiled_main(vm, path, raw));
     }
     let raw = if flags(vm).skip_first_line {
         // CPython pushes the first newline back, so line numbers stay the same.
@@ -2408,30 +2472,56 @@ fn is_pyc_file(path: &str, raw: &[u8]) -> bool {
     path.ends_with(".pyc") || raw.get(..2) == Some(&magic[..2])
 }
 
-/// CPython's `run_pyc_file`: `__main__` gets a `SourcelessFileLoader`, the header must carry
-/// x2's magic number, and the loader's `get_code` (CPython's code: `marshal` after the
-/// 16-byte header) gives the code that runs.
-fn run_compiled_main(vm: &mut VmThread, path: &str, raw: &[u8]) -> PyResult<()> {
+/// Runs a `.pyc` main without invoking its importlib loader.
+fn run_compiled_main(vm: &mut VmThread, path: &str, mut raw: Vec<u8>) -> PyResult<()> {
     let namespace = new_main(vm, MainSource::Compiled(path))?;
-    let magic = source::pyc_magic_number_token().to_le_bytes();
-    if raw.get(..4) != Some(&magic[..]) {
+    let (magic, rest) = raw
+        .split_first_chunk::<4>()
+        .ok_or_else(|| vm.rt.raise(Exc::EOFError, "EOF read where not expected"))?;
+    if *magic != source::pyc_magic_number_token().to_le_bytes() {
         return Err(vm
             .rt
             .raise(Exc::RuntimeError, "Bad magic number in .pyc file"));
     }
-    let loader_key = vm.rt.name(Name::Loader);
-    let loader = dict::lookup(&mut vm.rt, namespace, loader_key)?
-        .ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "lost __main__.__loader__"))?;
-    let key = intern::intern_static(&mut vm.rt, "get_code")?;
-    let get_code = attribute::getattr(&mut vm.rt, loader, key)?;
-    let name = intern::intern_static(&mut vm.rt, "__main__")?;
-    let code = call::call_value(vm, get_code, &[name], Value::NONE)?;
-    let Some(code) = Gc::<crate::code::Code>::downcast(code) else {
-        return Err(vm
-            .rt
-            .raise(Exc::RuntimeError, "Bad code object in .pyc file"));
+    // CPython's run_pyc_file reads but ignores flags and the two source metadata words.
+    // They describe import-cache validation, not the optimization level of the code.
+    let (_, body) = rest
+        .split_first_chunk::<12>()
+        .ok_or_else(|| vm.rt.raise(Exc::EOFError, "EOF read where not expected"))?;
+    let code = if let Some((bytes, tail)) = source::marshalled_unit(body) {
+        let length = bytes.len();
+        let start = raw.len() - length - tail.len();
+        raw.copy_within(start..start + length, 0);
+        raw.truncate(length);
+        let blob = compiler::cache::Blob::new(raw).map_err(|_| bad_main_code(vm))?;
+        gc::scratch(|| blob.verify()).map_err(|_| bad_main_code(vm))?;
+        vm.load_blob(blob)?
+    } else if source::marshalled_code_kind(body) == Some(1) {
+        // Constructed code objects use marshal's other x2 representation.
+        read_main_stand_in(vm, body)?
+    } else {
+        return Err(bad_main_code(vm));
     };
     exec_main(vm, code, namespace)
+}
+
+fn bad_main_code(vm: &mut VmThread) -> objects::Raised {
+    vm.rt
+        .raise(Exc::RuntimeError, "Bad code object in .pyc file")
+}
+
+/// Reuses the full marshal reader for the separate encoding of `types.CodeType` stand-ins.
+fn read_main_stand_in(vm: &mut VmThread, body: &[u8]) -> PyResult<Gc<crate::code::Code>> {
+    let name = intern::intern_static(&mut vm.rt, "marshal")?;
+    let level = Value::int(0).expect("zero");
+    let marshal = import::import_name(vm, name, Value::NONE, Value::NONE, Value::NONE, level)?;
+    let key = intern::intern_static(&mut vm.rt, "loads")?;
+    let loads = attribute::getattr(&mut vm.rt, marshal, key)?;
+    let bytes = objects::bytes::from_bytes(&mut vm.rt, body)?;
+    call::call_value(vm, loads, &[bytes], Value::NONE)
+        .ok()
+        .and_then(Gc::<crate::code::Code>::downcast)
+        .ok_or_else(|| bad_main_code(vm))
 }
 
 /// [`run_script`] for a directory or zip file: the path replaces the script directory as
@@ -2766,15 +2856,13 @@ fn new_main(vm: &mut VmThread, main_source: MainSource<'_>) -> PyResult<Gc<Dict>
     let name = intern::intern_static(&mut vm.rt, "__main__")?;
     let main = module::new(&mut vm.rt, name)?;
     let namespace = module::namespace(main);
+    let script_file = match main_source {
+        MainSource::File(path) | MainSource::Compiled(path) => main_path_value(vm, path)?,
+        _ => Value::NONE,
+    };
     let loader = match main_source {
-        MainSource::File(path) => {
-            let path = main_path_value(vm, path)?;
-            import::main_source_loader(vm, name, path)?
-        }
-        MainSource::Compiled(path) => {
-            let path = string::from_str(&mut vm.rt, path)?;
-            import::main_sourceless_loader(vm, name, path)?
-        }
+        MainSource::File(_) => import::main_source_loader(vm, name, script_file)?,
+        MainSource::Compiled(_) => import::main_sourceless_loader(vm, name, script_file)?,
         MainSource::Command(_)
         | MainSource::Stdin
         | MainSource::Module
@@ -2798,8 +2886,7 @@ fn new_main(vm: &mut VmThread, main_source: MainSource<'_>) -> PyResult<Gc<Dict>
     let builtins_key = vm.rt.name(Name::Builtins);
     dict::setitem(&mut vm.rt, namespace, builtins_key, builtins)?;
     let file = match main_source {
-        MainSource::File(path) => Some(main_path_value(vm, path)?),
-        MainSource::Compiled(path) => Some(string::from_str(&mut vm.rt, path)?),
+        MainSource::File(_) | MainSource::Compiled(_) => Some(script_file),
         MainSource::Stdin => Some(intern::intern_static(&mut vm.rt, "<stdin>")?),
         MainSource::Command(_) | MainSource::Module | MainSource::Interactive => None,
     };
@@ -3057,7 +3144,33 @@ fn exit_code(vm: &mut VmThread, exception: Value) -> (Option<u8>, Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::dedent_command;
+    use super::{CliError, Command, dedent_command, parse_command_line};
+
+    #[test]
+    fn gc_at_requires_a_positive_ordinal_and_conflicts_with_stress() {
+        let parse = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            parse_command_line(&args, &|_| None)
+        };
+        let Command::Run(invocation) =
+            parse(&["--gc-at=42", "--gc-verify"]).expect("valid options")
+        else {
+            panic!("expected an invocation");
+        };
+        assert_eq!(
+            invocation.config.gc_at.map(core::num::NonZeroU64::get),
+            Some(42)
+        );
+        for args in [
+            &["--gc-at=0"][..],
+            &["--gc-at=-1"][..],
+            &["--gc-at=18446744073709551616"][..],
+            &["--gc-stress", "--gc-at=1"][..],
+            &["--gc-at=1", "--gc-stress"][..],
+        ] {
+            assert!(matches!(parse(args), Err(CliError::Usage(_))), "{args:?}");
+        }
+    }
 
     #[test]
     fn command_text_loses_the_indentation_all_its_lines_share() {

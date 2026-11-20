@@ -1,19 +1,11 @@
 //! Thread states (docs/design/threads.md §3): one per OS thread that runs Python.
 //!
-//! The interpreter ([`VmThread`]) keeps the per-thread fields of the thread that runs Python
-//! now where handlers, slow paths and machine code read them: the **active slot** (the
-//! [`abi::Thread`] fields except `poll` and `recursion_limit`, the runtime's
-//! [`objects::RtLocal`], and the VM fields listed in [`VmLocal`]). A [`ThreadState`] owns the
-//! rest of its thread (value stack, bottom handled-exception entry, identity) and, while the
-//! thread is parked, its copy of the slot. [`VmThread::switch_thread`] exchanges the two.
-//!
-//! While a thread is active, its saved copies hold nothing meaningful.
-//!
-//! [`VmThread`]: crate::state::VmThread
-//! [`VmThread::switch_thread`]: crate::state::VmThread::switch_thread
+//! A registered box holds the thread's execution context at its permanent address.
+//! The interpreter's registry tracks these blocks; a GIL hand-off never moves their fields.
 
+use core::cell::{Cell, UnsafeCell};
 use core::ptr::{self, NonNull, null, null_mut};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::unix::thread::JoinHandleExt;
@@ -22,12 +14,10 @@ use std::thread;
 
 use abi::{FRAME_HEADER_SLOTS, Thread, Value};
 use gc::Roots;
-use objects::RtLocal;
 
 use crate::gil::{self, Gil, WaitWord};
-use crate::jit_api::JitThreadWords;
 use crate::stack::StackRegion;
-use crate::state::{ExcEntry, VmThread};
+use crate::state::{ExcEntry, Interpreter, VmThread};
 use crate::trace::TraceState;
 
 /// The next thread serial: never reused, so a `_local` can key per-thread data by it.
@@ -59,15 +49,11 @@ pub enum ThreadKind {
     Foreign,
 }
 
-/// Poll bits addressed to one thread rather than to the interpreter: a hand-off moves them
-/// with their thread (docs/design/threads.md §4.3).
-pub const THREAD_POLL_BITS: u32 = Thread::POLL_ASYNC_EXC;
-
-/// The VM's per-thread fields of a parked thread; the running thread's live in the
-/// interpreter (see the module docs).
+/// VM fields that belong to one executing or parked thread.
+#[repr(C)]
 pub struct VmLocal {
     /// Top of the handled-exception stack.
-    pub(crate) exc_top: *const ExcEntry,
+    pub(crate) exc_top: Cell<*const ExcEntry>,
     /// Exception to raise at the next poll, or `None`.
     pub(crate) async_exc: Value,
     /// The exception the unwinder last chained, or `None`.
@@ -94,9 +80,9 @@ pub struct VmLocal {
 impl VmLocal {
     /// The fields of a thread that never ran: no exception, no hooks, no driver, no tracing;
     /// the deopt generator seeded from `deopt_seed`.
-    const fn new(deopt_seed: u64) -> Self {
+    pub(crate) const fn new(deopt_seed: u64) -> Self {
         Self {
-            exc_top: null(),
+            exc_top: Cell::new(null()),
             async_exc: Value::NONE,
             last_annotated: Value::NONE,
             asyncgen_firstiter: Value::NONE,
@@ -121,11 +107,16 @@ impl VmLocal {
     }
 }
 
-/// One OS thread's interpreter state; see the module docs. Boxed and never moved while
-/// registered.
+/// Opaque native data and the destructor owning it.
+type CapiThreadData = (*mut (), unsafe fn(*mut ()));
+
+/// One OS thread's interpreter state: boxed and never moved while registered.
 pub struct ThreadState {
-    /// The next registered state (newest first), null at the end.
-    pub(crate) next: *mut Self,
+    context: UnsafeCell<VmThread>,
+    /// The next registered state; null at the end.
+    pub(crate) next: AtomicPtr<Self>,
+    /// A native component owned by this block and released with it.
+    capi: Cell<Option<CapiThreadData>>,
     /// The previous registered state, null at the head.
     prev: *mut Self,
     /// What the state was made for.
@@ -145,40 +136,37 @@ pub struct ThreadState {
     /// The bottom entry of the thread's handled-exception stack.
     pub(crate) exc_bottom: ExcEntry,
     /// The thread's value stack.
-    stack: StackRegion,
+    _stack: StackRegion,
     /// The native stack base of the OS thread running it; 0 until one is bound.
     pub(crate) stack_base: usize,
     /// `_thread.get_ident()` of the OS thread running it (its `pthread_t`); 0 until one is
     /// bound.
-    ident: u64,
+    ident: AtomicU64,
     /// The kernel's id of the OS thread running it (`threading.get_native_id()`); 0 until one
     /// is bound.
     native_id: u64,
-    /// While parked: the interpreter's [`Thread`] fields of this thread.
-    pub(crate) saved_th: Thread,
-    /// While parked: the runtime's per-thread part.
-    pub(crate) saved_rt: RtLocal,
-    /// While parked: the VM's per-thread fields.
-    pub(crate) saved_vm: VmLocal,
-    /// While parked: its poll bits ([`THREAD_POLL_BITS`]).
-    pub(crate) saved_poll: u32,
-    /// While parked: the JIT engine's per-thread words.
-    pub(crate) jit_words: JitThreadWords,
     /// While parked: the lower end of the native-stack range a collection scans conservatively
     /// (the address of a `gc::NativeFloor` in a suspended frame); 0 when nothing is published.
     pub(crate) park_low: usize,
 }
 
 impl ThreadState {
-    /// A state with a fresh value stack of `stack_bytes` usable bytes and no frame running,
-    /// neither registered nor bound to an OS thread; its deopt generator is seeded from
-    /// `deopt_seed`.
-    pub fn new(stack_bytes: usize, deopt_seed: u64) -> io::Result<Box<Self>> {
+    /// Allocates a value stack and placed thread block for `interpreter`.
+    ///
+    /// # Safety
+    /// `interpreter` stays live while the caller can run Python on the returned context.
+    pub(crate) unsafe fn new(
+        interpreter: NonNull<Interpreter>,
+        stack_bytes: usize,
+    ) -> io::Result<Box<Self>> {
         let stack = StackRegion::reserve(stack_bytes)?;
-        let saved_th = fresh_thread(&stack);
+        // SAFETY: the caller guarantees a live interpreter.
+        let ctx = unsafe { VmThread::new_context(fresh_thread(&stack), interpreter) };
         let mut state = Box::new(Self {
-            next: null_mut(),
+            next: AtomicPtr::new(null_mut()),
             prev: null_mut(),
+            context: UnsafeCell::new(ctx),
+            capi: Cell::new(None),
             kind: ThreadKind::Spawned,
             serial: NEXT_SERIAL.fetch_add(1, Ordering::Relaxed),
             wake: WaitWord::new(),
@@ -186,41 +174,81 @@ impl ThreadState {
             dict: Value::NONE,
             states: Vec::new(),
             exc_bottom: ExcEntry::unlinked(),
-            stack,
+            _stack: stack,
             stack_base: 0,
-            ident: 0,
+            ident: AtomicU64::new(0),
             native_id: 0,
-            saved_th,
-            saved_rt: RtLocal::new_for_current_thread(0),
-            saved_vm: VmLocal::new(deopt_seed),
-            saved_poll: 0,
-            jit_words: [0; 8],
             park_low: 0,
         });
-        state.saved_vm.exc_top = &raw const state.exc_bottom;
+        // SAFETY: the fresh box is placed, and only this constructor can access it.
+        unsafe { VmThread::link_context(state.context.get(), &raw mut *state) };
         Ok(state)
     }
 
-    /// A [`Thread`] for this state's value stack with no frame running: its base on the
-    /// bottom sentinel frame.
-    pub const fn fresh_thread(&self) -> Thread {
-        fresh_thread(&self.stack)
+    /// The raw execution context of a placed block.
+    ///
+    /// # Safety
+    /// `state` must be live. Executing the context requires holding its interpreter's GIL.
+    pub const unsafe fn context(state: *const Self) -> *mut VmThread {
+        // SAFETY: the caller guarantees a live state; this does not borrow the context.
+        unsafe { UnsafeCell::raw_get(&raw const (*state).context) }
+    }
+
+    /// The ABI state of this block, including when it is parked.
+    pub const fn thread(&self) -> *const Thread {
+        // SAFETY: the context lives in this block; return a raw field pointer, not a borrow.
+        unsafe { &raw const (*self.context.get()).rt.th }
+    }
+
+    /// Native stack floor published when this block released the GIL.
+    pub const fn parked_native_floor(&self) -> usize {
+        self.park_low
+    }
+
+    /// Interrupts this block's blocking wait with a pending signal.
+    pub fn wake_signal(&self) {
+        gil::wake_signal(&self.wake);
+    }
+
+    /// The C API's optional thread-local companion.
+    pub fn capi_thread_data(&self) -> *mut () {
+        self.capi.get().map_or(null_mut(), |(data, _)| data)
+    }
+
+    /// Installs the C API's thread-local companion; its destructor runs with the block's.
+    ///
+    /// # Safety
+    /// Call once under the GIL. `drop_data` can run without the GIL, and must not touch
+    /// interpreter or heap state; it owns and releases `data`.
+    pub unsafe fn set_capi_thread_data(&self, data: *mut (), drop_data: unsafe fn(*mut ())) {
+        assert!(self.capi.get().is_none());
+        self.capi.set(Some((data, drop_data)));
     }
 
     /// Binds the state to the calling OS thread, which runs its Python from now on: records
     /// the thread's identity and native stack base, and anchors the native-recursion guard of
-    /// its saved runtime part `native_stack_bytes` below the caller.
+    /// its runtime `native_stack_bytes` below the caller.
     pub fn bind_current_thread(&mut self, native_stack_bytes: usize) {
         // SAFETY: pthread_self has no preconditions.
-        self.ident = raw_ident(unsafe { libc::pthread_self() });
+        let ident = raw_ident(unsafe { libc::pthread_self() });
         self.native_id = current_native_id();
         self.stack_base = gc::current_stack_base();
-        self.saved_rt = RtLocal::new_for_current_thread(native_stack_bytes);
+        self.context
+            .get_mut()
+            .rt
+            .bind_current_thread(native_stack_bytes);
+        self.ident.store(ident, Ordering::Release);
+    }
+
+    /// Makes the fork survivor main and refreshes the native ID, keeping its stack mapping.
+    pub(crate) fn promote_main_after_fork(&mut self) {
+        self.kind = ThreadKind::Main;
+        self.native_id = current_native_id();
     }
 
     /// `_thread.get_ident()` of the OS thread bound to this state; 0 before one is bound.
-    pub const fn ident(&self) -> u64 {
-        self.ident
+    pub fn ident(&self) -> u64 {
+        self.ident.load(Ordering::Acquire)
     }
 
     /// `threading.get_native_id()` of the OS thread bound to this state; 0 before one is
@@ -230,14 +258,8 @@ impl ThreadState {
     }
 
     /// The next registered state (newest first), null at the end.
-    pub const fn next(&self) -> *mut Self {
-        self.next
-    }
-
-    /// While parked: the interpreter's [`Thread`] fields of this thread (stale while it is
-    /// active).
-    pub const fn parked_thread(&self) -> *const Thread {
-        &raw const self.saved_th
+    pub fn next(&self) -> *mut Self {
+        self.next.load(Ordering::Acquire)
     }
 
     /// The state's serial: unique in the process, never reused.
@@ -250,13 +272,54 @@ impl ThreadState {
         self.kind
     }
 
-    /// Reports the values the state holds outside its value stack and saved fields: its
+    /// Reports the values the state holds outside its value stack and ABI/VM fields: its
     /// bottom handled exception, its boot values and its dict.
     pub(crate) fn report_own(&self, roots: &mut Roots<'_>) {
         roots.value(self.exc_bottom.value());
         roots.values(&self.boot);
         roots.value(self.dict);
         roots.values(&self.states);
+    }
+}
+
+impl Drop for ThreadState {
+    fn drop(&mut self) {
+        if let Some((data, drop_data)) = self.capi.get() {
+            // SAFETY: installation transferred ownership of this data to the block.
+            unsafe { drop_data(data) };
+        }
+    }
+}
+
+/// Guards asynchronous registry snapshots against reclamation of thread blocks.
+pub struct ThreadReaders;
+
+static READERS: AtomicUsize = AtomicUsize::new(0);
+
+impl ThreadReaders {
+    /// Begins a snapshot before loading a published registry or thread pointer.
+    pub fn enter() -> Self {
+        READERS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+
+    /// Waits for readers that could still use an unpublished pointer.
+    pub fn synchronize() {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        while READERS.load(Ordering::SeqCst) != 0 {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// In the child of fork other OS threads and their readers no longer exist.
+    pub(crate) fn after_fork_child() {
+        READERS.store(0, Ordering::SeqCst);
+    }
+}
+
+impl Drop for ThreadReaders {
+    fn drop(&mut self) {
+        READERS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -309,8 +372,6 @@ pub type ThreadMain = fn(&mut VmThread, [Value; 4]);
 
 /// What a new OS thread starts with.
 struct Start {
-    /// The interpreter.
-    vm: *mut VmThread,
     /// The thread's registered state.
     state: NonNull<ThreadState>,
     /// The interpreter's GIL, kept alive as long as the thread lives.
@@ -338,11 +399,10 @@ pub fn spawn(
     stack_size: usize,
 ) -> io::Result<u64> {
     let config = *vm.config();
-    let mut state = ThreadState::new(config.thread_stack_bytes, config.deopt_seed)?;
+    let mut state = vm.new_thread_state(config.thread_stack_bytes)?;
     state.boot = boot;
     let state = vm.register_thread(state);
     let start = Start {
-        vm: ptr::from_mut(vm),
         state,
         gil: Arc::clone(vm.gil()),
         main,
@@ -364,7 +424,6 @@ pub fn spawn(
 /// The body of a thread started by [`spawn`].
 fn run(start: Start) {
     let Start {
-        vm,
         state,
         gil,
         main,
@@ -372,14 +431,12 @@ fn run(start: Start) {
     } = start;
     gil::set_current_thread_state(state.as_ptr());
     gil.take(state.as_ptr());
-    // SAFETY: the GIL is held, so this thread alone touches the interpreter and its state,
-    // which is registered and parked.
-    let vm = unsafe { &mut *vm };
-    // SAFETY: as above.
-    let boot = unsafe {
+    // SAFETY: this thread owns the GIL, and its block was registered by the starter.
+    let (vm, boot) = unsafe {
         (*state.as_ptr()).bind_current_thread(native_budget);
-        vm.switch_thread(state);
-        core::mem::replace(&mut (*state.as_ptr()).boot, [Value::NONE; 4])
+        let vm = &mut *VmThread::activate_thread(state);
+        let boot = core::mem::replace(&mut (*state.as_ptr()).boot, [Value::NONE; 4]);
+        (vm, boot)
     };
     main(vm, boot);
     finish(vm, state, &gil);
@@ -392,12 +449,17 @@ fn run(start: Start) {
 /// state and makes it active. Returns holding the GIL; [`finish`] ends the adoption.
 ///
 /// # Safety
-/// `vm` is live while the state stays registered and `gil` is its GIL; the calling thread
-/// holds no GIL of `vm` and has no state registered in it.
-pub unsafe fn adopt_foreign(vm: *mut VmThread, gil: &Arc<Gil>) -> io::Result<NonNull<ThreadState>> {
+/// `vm` stays live while the new state is registered and `gil` is its GIL. The calling
+/// thread holds no GIL; any earlier attachment on this OS thread is parked.
+pub unsafe fn adopt_foreign(
+    vm: *mut Interpreter,
+    gil: &Arc<Gil>,
+) -> io::Result<NonNull<ThreadState>> {
     // SAFETY: caller contract; the settings never change after start-up.
     let config = unsafe { VmThread::config_unlocked(vm) };
-    let mut state = ThreadState::new(config.thread_stack_bytes, config.deopt_seed)?;
+    // SAFETY: caller contract keeps the interpreter live and configuration immutable.
+    let mut state =
+        unsafe { ThreadState::new(NonNull::new_unchecked(vm), config.thread_stack_bytes) }?;
     state.kind = ThreadKind::Foreign;
     // The native budget is what is left of this thread's stack below the caller's frames.
     let here = ptr::from_ref(&state).addr();
@@ -417,11 +479,11 @@ pub unsafe fn adopt_foreign(vm: *mut VmThread, gil: &Arc<Gil>) -> io::Result<Non
         vm.register_thread(Box::from_raw(state.as_ptr()))
     };
     // SAFETY: the state is registered and not active.
-    unsafe { vm.switch_thread(state) };
+    unsafe { VmThread::activate_thread(state) };
     Ok(state)
 }
 
-/// The end of a thread: its exit hooks run, its state leaves the active slot and the registry,
+/// The end of a thread: its exit hooks run, its block leaves the registry,
 /// the GIL is released for good and the state freed.
 pub fn finish(vm: &mut VmThread, state: NonNull<ThreadState>, gil: &Gil) {
     vm.run_thread_exit_hooks();
@@ -474,57 +536,67 @@ const fn fresh_thread(stack: &StackRegion) -> Thread {
     th
 }
 
-/// The interpreter's thread states: a doubly linked list, newest first, plus the state whose
-/// fields fill the active slot. Changed only by the thread running Python.
+/// The interpreter's thread registry: a doubly linked list, newest first, and the last holder.
+/// Changed only under this interpreter's GIL.
 pub struct Threads {
     /// The newest registered state, null when none.
-    head: *mut ThreadState,
-    /// The state whose fields fill the active slot; null between a thread's final release and
+    head: AtomicPtr<ThreadState>,
+    /// The last active block; null between a thread's final release and
     /// the next take.
-    active: *mut ThreadState,
+    active: AtomicPtr<ThreadState>,
+    epoch: u64,
     /// The main thread's state.
-    main: *mut ThreadState,
+    main: AtomicPtr<ThreadState>,
 }
 
 impl Threads {
     /// No thread states.
     pub const fn empty() -> Self {
         Self {
-            head: null_mut(),
-            active: null_mut(),
-            main: null_mut(),
+            head: AtomicPtr::new(null_mut()),
+            active: AtomicPtr::new(null_mut()),
+            epoch: 0,
+            main: AtomicPtr::new(null_mut()),
         }
     }
 
     /// The main thread's state (null before the interpreter registered it).
-    pub const fn main(&self) -> *mut ThreadState {
-        self.main
+    pub fn main(&self) -> *mut ThreadState {
+        self.main.load(Ordering::SeqCst)
     }
 
     /// Records `state` as the main thread's.
-    pub(crate) const fn set_main(&mut self, state: *mut ThreadState) {
-        self.main = state;
+    pub(crate) fn set_main(&self, state: *mut ThreadState) {
+        self.main.store(state, Ordering::SeqCst);
     }
 
     /// Whether more than one state is registered.
     pub fn several(&self) -> bool {
-        // SAFETY: a non-null head is a registered state.
-        !self.head.is_null() && !unsafe { (*self.head).next }.is_null()
+        let head = self.head();
+        // SAFETY: under the GIL, a non-null head stays registered during the read.
+        !head.is_null() && !unsafe { (*head).next() }.is_null()
     }
 
     /// The newest registered state, null when none; follow `next` for the others.
-    pub const fn head(&self) -> *mut ThreadState {
-        self.head
+    pub fn head(&self) -> *mut ThreadState {
+        self.head.load(Ordering::SeqCst)
     }
 
-    /// The state whose fields fill the active slot (null when none does).
-    pub const fn active(&self) -> *mut ThreadState {
-        self.active
+    /// The last active block (null when none does).
+    pub fn active(&self) -> *mut ThreadState {
+        self.active.load(Ordering::SeqCst)
     }
 
-    /// Records `state` as the one whose fields fill the active slot.
-    pub(crate) const fn set_active(&mut self, state: *mut ThreadState) {
-        self.active = state;
+    /// Records `state` as the last active block.
+    pub(crate) fn set_active(&mut self, state: *mut ThreadState) {
+        if self.active() != state {
+            self.active.store(state, Ordering::SeqCst);
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+    }
+
+    pub(crate) const fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Links `state` at the head: it is scanned by every collection from now on, and owned by
@@ -533,16 +605,17 @@ impl Threads {
         // The registry owns the allocation until `unregister` or `drop` turns it back into the
         // box.
         let state = NonNull::from(Box::leak(state));
+        let head = self.head();
         // SAFETY: nothing else refers to the state yet; the old head, if any, is a registered
         // state.
         unsafe {
-            (*state.as_ptr()).next = self.head;
+            (*state.as_ptr()).next.store(head, Ordering::Release);
             (*state.as_ptr()).prev = null_mut();
-            if !self.head.is_null() {
-                (*self.head).prev = state.as_ptr();
+            if !head.is_null() {
+                (*head).prev = state.as_ptr();
             }
         }
-        self.head = state.as_ptr();
+        self.head.store(state.as_ptr(), Ordering::SeqCst);
         state
     }
 
@@ -552,21 +625,21 @@ impl Threads {
     /// `state` is registered here and is not the active state.
     pub unsafe fn unregister(&mut self, state: NonNull<ThreadState>) -> Box<ThreadState> {
         debug_assert!(
-            state.as_ptr() != self.active,
+            state.as_ptr() != self.active(),
             "unregistering the active thread"
         );
         // SAFETY: `state` and its neighbours are registered states (caller contract).
         unsafe {
-            let (prev, next) = ((*state.as_ptr()).prev, (*state.as_ptr()).next);
+            let (prev, next) = ((*state.as_ptr()).prev, (*state.as_ptr()).next());
             if prev.is_null() {
-                self.head = next;
+                self.head.store(next, Ordering::SeqCst);
             } else {
-                (*prev).next = next;
+                (*prev).next.store(next, Ordering::SeqCst);
             }
             if !next.is_null() {
                 (*next).prev = prev;
             }
-            (*state.as_ptr()).next = null_mut();
+            ThreadReaders::synchronize();
             (*state.as_ptr()).prev = null_mut();
             Box::from_raw(state.as_ptr())
         }
@@ -579,20 +652,22 @@ impl Drop for Threads {
     /// thread (a daemon thread, blocked or hanging in the GIL) stays allocated: its thread may
     /// still read its wait word.
     fn drop(&mut self) {
-        let mut state = self.head;
+        let mut state = self.head();
+        let active = self.active();
+        self.head.store(null_mut(), Ordering::SeqCst);
+        self.main.store(null_mut(), Ordering::SeqCst);
+        self.active.store(null_mut(), Ordering::SeqCst);
+        ThreadReaders::synchronize();
         while !state.is_null() {
             // SAFETY: registered states came from `Box::into_raw`; each is freed once, here,
             // or left to its thread.
             unsafe {
-                let next = (*state).next;
-                if (*state).kind == ThreadKind::Main || (*state).ident == 0 {
+                let next = (*state).next();
+                if state == active || (*state).kind == ThreadKind::Main || (*state).ident() == 0 {
                     drop(Box::from_raw(state));
                 }
                 state = next;
             }
         }
-        self.head = null_mut();
-        self.active = null_mut();
-        self.main = null_mut();
     }
 }

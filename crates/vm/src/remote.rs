@@ -23,7 +23,7 @@ use crate::frame::{INFO_NATIVE_RESUMER, caller_of, header};
 use crate::function::Function;
 use crate::generator::{AnyGen, GenKind, GenState};
 use crate::registry::StateKey;
-use crate::state::VmThread;
+use crate::state::{Interpreter, VmThread};
 use crate::threads::{ThreadKind, ThreadState};
 use crate::{call, import, interpreters, traceback};
 
@@ -64,6 +64,14 @@ pub const MAX_FRAME_CHAIN_DEPTH: usize = 1024 + 512;
 /// The longest file name or qualified name a frame reports (CPython reads at most 1024).
 const NAME_LIMIT: usize = 1024;
 
+/// CPython's limit for reading a code object's location table.
+const MAX_LINETABLE_SIZE: usize = 64 * 1024;
+
+/// First coordinate of a frame whose metadata was unavailable (`FrameInfo.location` is `None`).
+///
+/// This wire value is distinct from `-1`, the coordinate inside a `LocationInfo` with no span.
+pub const NO_FRAME_LOCATION: i32 = i32::MIN;
+
 /// The CPython 3.15 opcode name `dis` gives the instruction covering a word of a code object
 /// (ADR 0094); `_remote_debugging`'s `opcodes=True` reports it.
 pub type OpnameAt = fn(Gc<Code>, u32) -> Option<&'static str>;
@@ -80,6 +88,8 @@ pub struct Writer {
     values: HashMap<u64, u32>,
     /// Index of each literal already in the table.
     literals: HashMap<&'static str, u32>,
+    /// Metadata size decisions for code that needed counting, shared by frames in this reply.
+    oversized_linetables: HashMap<usize, bool>,
     /// The body.
     body: Vec<u8>,
 }
@@ -360,8 +370,6 @@ impl StackOptions {
 pub struct ThreadView {
     /// Its state.
     state: *const ThreadState,
-    /// Whether its fields are in the interpreter's active slot.
-    active: bool,
     /// Its innermost frame's `BASE`.
     base: *mut Value,
     /// The instruction that frame executes; null when no Python frame runs.
@@ -381,7 +389,7 @@ impl ThreadView {
     }
 
     /// `threading.get_ident()` of its OS thread.
-    pub const fn ident(&self) -> u64 {
+    pub fn ident(&self) -> u64 {
         // SAFETY: as in `native_id`.
         unsafe { (*self.state).ident() }
     }
@@ -403,22 +411,13 @@ impl ThreadView {
     }
 
     /// Whether the thread handles an exception (`sys.exception()` is not `None` on it).
-    pub const fn has_exception(&self, vm: &VmThread) -> bool {
-        if self.active {
-            return !vm.handled_exception().is_none();
-        }
-        // SAFETY: as in `native_id`; a parked state's handled-exception entries live in it or
-        // in generators it runs, all alive while it is parked.
+    pub fn has_exception(&self) -> bool {
+        // SAFETY: the inspection GIL keeps the block and exception chain live.
         unsafe {
-            let mut entry = (*self.state).saved_vm.exc_top;
-            while !entry.is_null() {
-                if !(*entry).value().is_none() {
-                    return true;
-                }
-                entry = (*entry).previous();
-            }
+            !(*ThreadState::context(self.state))
+                .handled_exception()
+                .is_none()
         }
-        false
     }
 
     /// Its Python frames, innermost first.
@@ -435,27 +434,17 @@ impl ThreadView {
 /// # Safety
 /// The caller holds `vm`'s GIL as an inspector ([`crate::gil::Gil::inspect`]) for as long as
 /// it uses the views.
-pub unsafe fn threads(vm: &VmThread) -> Vec<ThreadView> {
-    let active = vm.threads().active();
+pub unsafe fn threads(vm: &Interpreter) -> Vec<ThreadView> {
     let mut views = Vec::new();
     let mut state = vm.threads().head();
     while !state.is_null() {
         // SAFETY: caller contract: registered states stay put; a state other than the active
-        // one is parked and its saved fields describe its stack.
+        // one has published its frames in the same stable block.
         let (base, pc, next) = unsafe {
-            if state == active {
-                (vm.rt.th.base, vm.rt.th.pc, (*state).next())
-            } else {
-                let th: &Thread = &(*state).saved_th;
-                (th.base, th.pc, (*state).next())
-            }
+            let th = &*(*state).thread();
+            (th.base, th.pc, (*state).next())
         };
-        views.push(ThreadView {
-            state,
-            active: state == active,
-            base,
-            pc,
-        });
+        views.push(ThreadView { state, base, pc });
         state = next;
     }
     views
@@ -530,7 +519,7 @@ impl Iterator for Frames {
 }
 
 /// Appends one `FrameInfo` record: kind 1, the file name, the qualified name, the source
-/// range (-1s for none) and the opcode name ([`NO_STRING`] unless `opname` is given).
+/// range and the opcode name. Oversized metadata leaves only the frame's names.
 pub fn write_frame(
     out: &mut Writer,
     function: Gc<Function>,
@@ -541,22 +530,34 @@ pub fn write_frame(
     out.u8(1);
     out.text_limited(code.filename(), NAME_LIMIT);
     out.text_limited(code.qualname(), NAME_LIMIT);
-    let location = code.location(offset);
-    if location.line == 0 {
-        for _ in 0..4 {
-            out.i32(-1);
-        }
+    let degraded = code.linetable_may_exceed(MAX_LINETABLE_SIZE)
+        && *out
+            .oversized_linetables
+            .entry(code.as_ptr().addr())
+            .or_insert_with(|| code.linetable_exceeds(MAX_LINETABLE_SIZE));
+    let coordinates = if degraded {
+        [NO_FRAME_LOCATION, -1, -1, -1]
     } else {
-        for value in [
-            location.line,
-            location.end_line,
-            location.col,
-            location.end_col,
-        ] {
-            out.i32(i32::try_from(value).unwrap_or(-1));
+        let location = code.location(offset);
+        if location.line == 0 {
+            [-1; 4]
+        } else {
+            [
+                location.line,
+                location.end_line,
+                location.col,
+                location.end_col,
+            ]
+            .map(|value| i32::try_from(value).unwrap_or(-1))
         }
+    };
+    for coordinate in coordinates {
+        out.i32(coordinate);
     }
-    match opname.and_then(|opname| opname(code, offset)) {
+    match opname
+        .filter(|_| !degraded)
+        .and_then(|opname| opname(code, offset))
+    {
         Some(name) => out.literal(name),
         None => out.u32(NO_STRING),
     }
@@ -655,7 +656,7 @@ fn os_running(view: &ThreadView) -> Option<bool> {
 /// The caller holds `vm`'s GIL as an inspector; `holder` is the state address
 /// [`crate::gil::Gil::inspect`] reported.
 pub unsafe fn write_interpreter(
-    vm: &VmThread,
+    vm: &Interpreter,
     holder: usize,
     options: StackOptions,
     opname: OpnameAt,
@@ -676,7 +677,7 @@ pub unsafe fn write_interpreter(
     if options.only_active_thread && selected.is_empty() {
         return Ok(false);
     }
-    out.i64(interpreters::id_of(vm));
+    out.i64(interpreters::id_of_interpreter(vm));
     let count = out.placeholder();
     let mut written = 0;
     let opname = options.opcodes.then_some(opname);
@@ -686,7 +687,7 @@ pub unsafe fn write_interpreter(
         if holds {
             status |= STATUS_HAS_GIL;
         }
-        if view.has_exception(vm) {
+        if view.has_exception() {
             status |= STATUS_HAS_EXCEPTION;
         }
         if options.mode == MODE_CPU || options.mode == MODE_ALL {
@@ -743,7 +744,7 @@ pub fn running_frames(views: &[ThreadView]) -> RunningFrames {
 ///
 /// As CPython's `get_coro_like_address`: a coroutine itself, the async generator an
 /// `async_generator_asend`/`athrow` awaitable steps; `None` for anything else.
-pub fn coro_like(vm: &VmThread, value: Value) -> Option<AnyGen> {
+pub fn coro_like(vm: &Interpreter, value: Value) -> Option<AnyGen> {
     if let Some(object) = AnyGen::downcast(value) {
         return (object.kind() == GenKind::Coroutine).then_some(object);
     }
@@ -761,7 +762,7 @@ pub fn coro_like(vm: &VmThread, value: Value) -> Option<AnyGen> {
 /// # Safety
 /// The caller holds `vm`'s GIL as an inspector.
 pub unsafe fn write_await_chain(
-    vm: &VmThread,
+    vm: &Interpreter,
     out: &mut Writer,
     coro: Value,
     running: &RunningFrames,
@@ -807,7 +808,7 @@ pub unsafe fn write_await_chain(
 /// `parse_async_frame_chain`; all of them when it is not on the thread's stack. Fails past
 /// [`MAX_FRAME_CHAIN_DEPTH`] frames.
 pub fn write_frames_until(
-    vm: &VmThread,
+    vm: &Interpreter,
     out: &mut Writer,
     view: &ThreadView,
     coro: Value,

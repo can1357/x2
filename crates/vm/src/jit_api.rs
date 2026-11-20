@@ -1,14 +1,14 @@
 //! The interface between the interpreter and a JIT engine (PLAN-2 J1; docs/contracts/jit.md §10).
 //!
 //! `vm` cannot depend on the `jit` crate, so the interpreter talks to it through
-//! [`JitEngine`], a trait object a thread owns ([`VmThread::set_jit_engine`]). Nothing on an
+//! [`JitEngine`], a trait object the interpreter owns ([`VmThread::set_jit_engine`]). Nothing on an
 //! interpreter hot path reads it: the engine is consulted only out of line, by hot-counter
 //! trips ([`crate::hot`]), by the `J*` anchor bytes ([`JLOOP`], [`JENTER`]) a compiled trace
 //! patches into the execution copy, by quickening when it rewrites a patched instruction, by
 //! the recording dispatch state, when tracing switches, by the collector's root scan and at
 //! teardown. A thread without an engine (the default, `--jit=off`) never reaches any of them.
 //!
-//! **Ownership.** The engine is boxed per thread and stored as a raw pointer, so its methods
+//! **Ownership.** The engine is boxed per interpreter and stored as a raw pointer, so its methods
 //! take `&self` and may be re-entered: a trace can run Python (`CALLG`), which can reach
 //! another anchor or trip while the outer [`JitEngine::enter`] is still on the native stack.
 //! Engines keep their state behind `Cell`/`RefCell` and never hold a borrow across a call
@@ -29,7 +29,7 @@
 //! bits or `ERR`), which the driver returns as if a handler had left with it.
 
 use core::any::Any;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 
 use abi::{Handler, Ins, JIT_OPCODES, Op, Thread, Value};
 use gc::{Liveness, Roots};
@@ -78,12 +78,63 @@ pub const EXIT_RAISE: u64 = u64::MAX - 4;
 /// the thread's current dispatch table (the recording one), so the recorder sees it.
 pub const RESTART: u64 = u64::MAX - 5;
 
-/// An engine's per-thread state while its thread is parked: opaque words kept in the thread's
-/// `ThreadState` ([`JitEngine::switch_thread_words`], docs/design/threads.md §7.2).
-///
-/// All zero
-/// for a thread that never ran.
-pub type JitThreadWords = [u64; 8];
+/// A live generation's identity and activation count on one parked native stack.
+pub type ParkedTraceEntries = (usize, u32);
+
+/// JIT state owned by one stable thread attachment.
+#[repr(C)]
+pub struct JitLocal {
+    /// Driver exit word from a baseline helper.
+    pub baseline_word: Cell<u64>,
+    /// The baseline stress generator, seeded on the first use.
+    pub baseline_rng: Cell<u64>,
+    /// Anchor whose next entry must interpret its saved instruction.
+    pub decline_once: Cell<usize>,
+    /// Anchor address and side trace to enter on the next attempt at that anchor.
+    pub redirect: Cell<Option<(usize, u32)>>,
+    /// Whether tracing or monitoring prevents trace entry on this thread.
+    pub inhibited: Cell<bool>,
+    /// Root trace ID of the measured activation, if one is in progress.
+    pub measured: Cell<Option<u32>>,
+    /// Slow trace exits used by the model, excluding exits taken while servicing polls.
+    pub trace_exits: Cell<u64>,
+    /// Unsink calls counted by the model.
+    pub unsinks: Cell<u64>,
+    /// Parked trace activations of the first live generation on this native stack.
+    pub parked_trace: Cell<Option<ParkedTraceEntries>>,
+    /// Parked activations when this native stack spans multiple live generations.
+    pub parked_trace_overflow: RefCell<Vec<ParkedTraceEntries>>,
+    /// Parked baseline activations on this native stack.
+    pub parked_baseline: Cell<u32>,
+}
+
+impl JitLocal {
+    /// Offset of the baseline driver exit word from this block.
+    pub const BASELINE_WORD_OFFSET: usize = core::mem::offset_of!(Self, baseline_word);
+
+    /// A thread attachment with no JIT activity yet.
+    pub const fn new() -> Self {
+        Self {
+            baseline_word: Cell::new(0),
+            baseline_rng: Cell::new(0),
+            decline_once: Cell::new(0),
+            redirect: Cell::new(None),
+            inhibited: Cell::new(false),
+            measured: Cell::new(None),
+            trace_exits: Cell::new(0),
+            unsinks: Cell::new(0),
+            parked_trace: Cell::new(None),
+            parked_trace_overflow: RefCell::new(Vec::new()),
+            parked_baseline: Cell::new(0),
+        }
+    }
+}
+
+impl Default for JitLocal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// What a trace is anchored at.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -156,6 +207,12 @@ pub trait JitEngine {
     /// Tracing and monitoring switched off: traces may be entered again.
     fn resume(&self, vm: &mut VmThread);
 
+    /// Whether a compiled trace is on the current mutator's native stack.
+    ///
+    /// A native call from its interpreter step can have trace-only roots in machine
+    /// registers and spills, despite the bytecode call window being published.
+    fn has_running_trace(&self) -> bool;
+
     /// Reports the heap objects the engine's traces hold (constants embedded in machine code,
     /// the code objects they start in) as collector roots.
     ///
@@ -181,11 +238,14 @@ pub trait JitEngine {
     /// pending: the engine frees its machine code now.
     fn release_pending(&self);
 
-    /// Another thread takes over the interpreter (a GIL hand-off): the engine stores the
-    /// outgoing thread's per-thread state in `out` and installs the incoming thread's from
-    /// `incoming` (all zero for a thread that never ran). Engines without per-thread state
-    /// keep the default, which does nothing.
-    fn switch_thread_words(&self, _out: &mut JitThreadWords, _incoming: &mut JitThreadWords) {}
+    /// Accounts for the executing thread's native activations just before it releases the GIL.
+    fn park_thread(&self, _vm: &VmThread) {}
+
+    /// Removes the newly executing thread's native activations from the parked totals.
+    fn resume_thread(&self, _vm: &VmThread) {}
+
+    /// Drops the activation counts of vanished threads after fork, leaving the survivor's live.
+    fn after_fork_child(&self, _vm: &VmThread) {}
 
     /// Whether the engine records a trace now (a GIL hand-off waits for the recording to end,
     /// docs/design/threads.md §7.3).
@@ -211,22 +271,22 @@ pub trait JitEngine {
 /// [`JitEngine::set_recording_allowed`] of `vm`'s engine, if one is registered.
 pub fn set_recording_allowed(vm: &VmThread, allowed: bool) {
     if let Some(engine) = vm.jit_engine_ptr() {
-        // SAFETY: a registered engine is a live box owned by the thread, which `vm` borrows.
+        // SAFETY: a registered engine is a live box owned by `vm`'s interpreter.
         unsafe { engine.as_ref() }.set_recording_allowed(allowed);
     }
 }
 
-/// The engine of the thread `th` belongs to, if one is registered.
+/// The engine of `th`'s interpreter, if one is registered.
 ///
 /// # Safety
-/// `th` is a live `VmThread`'s thread; the engine lives until that thread is dropped or its
-/// engine replaced, which the caller does not do while it uses the result.
+/// `th` is a live `VmThread`'s thread; the engine lives until its interpreter is dropped or
+/// its engine replaced, which the caller does not do while it uses the result.
 #[inline]
 pub unsafe fn engine<'a>(th: *mut Thread) -> Option<&'a dyn JitEngine> {
     // SAFETY: caller contract.
-    let vm = unsafe { VmThread::from_thread(th) };
+    let vm = unsafe { VmThread::from_thread_ref(th) };
     let engine = vm.jit_engine_ptr()?;
-    // SAFETY: a registered engine is a live box owned by the thread (caller contract).
+    // SAFETY: a registered engine is a live box owned by the interpreter (caller contract).
     Some(unsafe { &*engine.as_ptr() })
 }
 
@@ -257,12 +317,12 @@ pub struct EntrySlot {
     pub untimed: Cell<u32>,
     /// True for a function-entry anchor: the entry does `ENTER`'s work first.
     pub entry: bool,
+    /// True for a trace slot: a local decline forces its saved instruction to run.
+    pub trace: bool,
     /// Entries made through the slot.
     pub entries: Cell<u64>,
     /// The engine's count of trace entries on the native stack.
     pub running: *const Cell<u32>,
-    /// The engine's "next entry at this anchor runs its instruction" address (0: none).
-    pub decline: *const Cell<usize>,
     /// The engine's "free machine code once nothing runs" flag.
     pub flush_pending: *const Cell<bool>,
     /// The direct entry the threaded anchor tail-calls with its own arguments, the slot in
@@ -321,13 +381,17 @@ pub unsafe fn claim(
         }
         let slot = &*pointer;
         let left = slot.untimed.get();
-        if left == 0 || slot.pc != start || (*slot.decline).get() == start.addr() {
+        if left == 0 || slot.pc != start {
+            return core::ptr::null();
+        }
+        if slot.trace && VmThread::from_thread_ref(th).jit_local.decline_once.get() == start.addr()
+        {
             return core::ptr::null();
         }
         {
             let thread = &*th;
             if base.wrapping_add(slot.extent.get() as usize) > thread.stack_end
-                || thread.depth.saturating_add(slot.frames.get()) > thread.recursion_limit
+                || thread.depth.saturating_add(slot.frames.get()) > thread.recursion_limit()
             {
                 return core::ptr::null();
             }

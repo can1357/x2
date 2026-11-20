@@ -4,7 +4,7 @@
 //! # Map
 //!
 //! - [`state`]: [`VmThread`], the per-thread state (`Rt` first, so `*mut Thread`, `*mut Rt`
-//!   and `*mut VmThread` are one pointer), start-up ([`VmThread::new`], objects-api §2.2),
+//!   and `*mut VmThread` are linked explicitly), start-up ([`Interpreter::new`], objects-api §2.2),
 //!   the GC root source, the handled-exception stack, the call hook, recursion accounting.
 //! - `stack`: the reserved value-stack mapping with its guard page.
 //! - Runtime objects, each a heap family registered through the `objects` layout API:
@@ -46,7 +46,8 @@
 //! # Embedding
 //!
 //! ```text
-//! let mut vm = VmThread::new(VmConfig { driver: Driver::Match, ..VmConfig::default() })?;
+//! let mut interpreter = vm::Interpreter::new(VmConfig { driver: Driver::Match, ..VmConfig::default() })?;
+//! let vm = interpreter.main_context_mut();
 //! builtins::install(&mut vm)?;            // builtins dict, method tables, intrinsics
 //! let status = vm::program::run_file(&mut vm, "main.py");
 //! ```
@@ -103,6 +104,6 @@ pub mod unwind;
 pub use registry::{StateKey, TypeKey};
 pub use stack::STACK_BYTES;
 pub use state::{
-    AuditHook, CollectionHook, Driver, ExcEntry, ExitHook, Quicken, Record, SignalHook,
-    SourcedWarningHook, StartError, TeardownHook, VmConfig, VmThread, WarningHook,
+    AuditHook, CollectionHook, Driver, ExcEntry, ExitHook, Interpreter, Quicken, Record,
+    SignalHook, SourcedWarningHook, StartError, TeardownHook, VmConfig, VmThread, WarningHook,
 };

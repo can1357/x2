@@ -110,14 +110,14 @@ pub unsafe extern "C" fn unpack(
     let rt = unsafe { Rt::from_thread(th) };
     let result = rooted(rt, count, |rt, slots| {
         let iterator = iterator(rt, source)?;
-        for (index, slot) in slots.iter_mut().enumerate() {
+        for (index, slot) in slots.cells().iter().enumerate() {
             let Some(value) = container::next(rt, iterator)? else {
                 return Err(rt.raise(
                     Exc::ValueError,
                     format_args!("not enough values to unpack (expected {count}, got {index})"),
                 ));
             };
-            *slot = value;
+            slot.set(value);
         }
         if container::next(rt, iterator)?.is_some() {
             let message = known_length(source).map_or_else(
@@ -151,7 +151,7 @@ pub unsafe extern "C" fn unpack_ex(
     let count = before + after + 1;
     let result = rooted(rt, count, |rt, slots| {
         let iterator = iterator(rt, source)?;
-        for (index, slot) in slots[..before].iter_mut().enumerate() {
+        for (index, slot) in slots.cells()[..before].iter().enumerate() {
             let Some(value) = container::next(rt, iterator)? else {
                 return Err(rt.raise(
                     Exc::ValueError,
@@ -161,9 +161,9 @@ pub unsafe extern "C" fn unpack_ex(
                     ),
                 ));
             };
-            *slot = value;
+            slot.set(value);
         }
-        slots[before] = list::from_slice(rt, &[])?;
+        slots.set(before, list::from_slice(rt, &[])?);
         let middle = Gc::<List>::exact(slots[before]).expect("new exact list");
         list::extend(rt, middle, iterator)?;
         let length = list::len(middle);
@@ -178,8 +178,8 @@ pub unsafe extern "C" fn unpack_ex(
             ));
         }
         let start = length - after;
-        for (index, slot) in slots[before + 1..].iter_mut().enumerate() {
-            *slot = list::item_at(middle, start + index).expect("middle list length checked");
+        for (index, slot) in slots.cells()[before + 1..].iter().enumerate() {
+            slot.set(list::item_at(middle, start + index).expect("middle list length checked"));
         }
         // Removing only the last element avoids moving the retained middle. Every tail
         // value remains rooted in scratch slots, including across future allocation.

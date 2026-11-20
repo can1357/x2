@@ -68,15 +68,15 @@ fn codec_decode(rt: &mut Rt, encoding: Value, input: Value) -> PyResult<Value> {
     let text = match encoding.as_str() {
         "source_bytes" => objects::bytes::from_bytes(rt, b"answer=42\n")?,
         "source_surrogate" => string::from_code_points(rt, &[0xd800])?,
-        "source_empty" => rt.consts.empty_str,
+        "source_empty" => rt.shared().consts.empty_str,
         _ => string::from_str(rt, "answer = 42\n")?,
     };
     // CPython ignores the count value, including its type.
     tuple::from_slice(rt, &[text, Value::NONE])
 }
 
-fn fixture() -> Box<VmThread> {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, true));
+fn fixture() -> support::TestVm {
+    let mut vm = support::start_vm(support::config(vm::Driver::Match, false, true));
     vm.rt.set_codec_lookup_hook(codec_lookup);
     vm
 }

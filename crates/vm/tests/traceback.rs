@@ -78,7 +78,7 @@ fn source_registry_lookup(rt: &mut Rt, encoding: Value) -> PyResult<Value> {
 #[test]
 fn source_lines_use_registered_codecs_and_reread_files_on_each_display() {
     for stress in [false, true] {
-        let mut vm = support::start(support::config(Driver::Match, false, stress));
+        let mut vm = support::start_vm(support::config(Driver::Match, false, stress));
         vm.rt.set_codec_lookup_hook(source_registry_lookup);
         let source = Source::from_bytes(b"# coding: x_traceback\nraise ValueError('x') # \x80\n");
         let message = text(&mut vm.rt, "x");
@@ -513,7 +513,7 @@ fn assert_traceback_type_error<T>(vm: &mut VmThread, result: PyResult<T>, messag
 #[test]
 fn registered_tracebacks_validate_both_public_setters() {
     for stress in [false, true] {
-        let mut vm = support::start(support::config(Driver::Match, false, stress));
+        let mut vm = support::start_vm(support::config(Driver::Match, false, stress));
         let error = exception(&mut vm, BuiltinType::ValueError, &[]);
         let traceback = entry(&mut vm, Value::NONE, "<validation>", "f", Location::line(1));
         let method_name = intern::intern_static(&mut vm.rt, "with_traceback").expect("intern");
@@ -594,7 +594,7 @@ fn source_case(vm: &mut VmThread, case: &Case) {
 #[test]
 fn pep657_source_ranges_match_the_oracle() {
     for stress in [false, true] {
-        let mut vm = support::start(support::config(Driver::Match, false, stress));
+        let mut vm = support::start_vm(support::config(Driver::Match, false, stress));
         for case in CASES.iter().chain(EDGE_CASES) {
             source_case(&mut vm, case);
         }
@@ -604,7 +604,7 @@ fn pep657_source_ranges_match_the_oracle() {
 #[test]
 fn chaining_suppression_and_cycles_match_the_oracle() {
     for stress in [false, true] {
-        let mut vm = support::start(support::config(Driver::Match, false, stress));
+        let mut vm = support::start_vm(support::config(Driver::Match, false, stress));
         let inner_text = text(&mut vm.rt, "inner");
         let inner = exception(&mut vm, BuiltinType::ValueError, &[inner_text]);
         let outer_text = text(&mut vm.rt, "outer");
@@ -647,7 +647,7 @@ fn group(vm: &mut VmThread, message: &str, children: Value) -> Value {
 #[test]
 fn nested_groups_width_and_depth_limits_match_the_oracle() {
     for stress in [false, true] {
-        let mut vm = support::start(support::config(Driver::Match, false, stress));
+        let mut vm = support::start_vm(support::config(Driver::Match, false, stress));
         let message = text(&mut vm.rt, "a");
         let a = exception(&mut vm, BuiltinType::ValueError, &[message]);
         let message = text(&mut vm.rt, "b");
@@ -686,7 +686,7 @@ fn nested_groups_width_and_depth_limits_match_the_oracle() {
 
 #[test]
 fn syntax_error_ranges_tabs_and_subclasses_match_the_oracle() {
-    let mut vm = support::start(support::config(Driver::Match, false, true));
+    let mut vm = support::start_vm(support::config(Driver::Match, false, true));
     let error = exception(&mut vm, BuiltinType::SyntaxError, &[]);
     assert_eq!(
         traceback::format_exception(&mut vm, error),
@@ -860,7 +860,7 @@ static HIDDEN_META: &[MethodDef] = &[MethodDef::method(
 
 #[test]
 fn notes_sequences_and_str_failures_match_the_oracle() {
-    let mut vm = support::start(support::config(Driver::Match, false, true));
+    let mut vm = support::start_vm(support::config(Driver::Match, false, true));
     let message = string::from_str(&mut vm.rt, "message").expect("str");
     let error = exception(&mut vm, BuiltinType::ValueError, &[message]);
     let notes = Value::NONE;
@@ -902,7 +902,7 @@ fn named_class_note(vm: &mut VmThread, exception: Value, notes: Value) {
 
 #[test]
 fn type_names_and_failed_lookups_match_the_oracle() {
-    let mut vm = support::start(support::config(Driver::Match, false, true));
+    let mut vm = support::start_vm(support::config(Driver::Match, false, true));
     let class = native_class(
         &mut vm,
         "BrokenError",
@@ -948,7 +948,7 @@ fn type_names_and_failed_lookups_match_the_oracle() {
 
 #[test]
 fn missing_source_repetition_and_pending_exception_preservation() {
-    let mut vm = support::start(support::config(Driver::Match, false, true));
+    let mut vm = support::start_vm(support::config(Driver::Match, false, true));
     let message = string::from_str(&mut vm.rt, "x").expect("str");
     let error = exception(&mut vm, BuiltinType::ValueError, &[message]);
     let mut head = Value::NONE;
@@ -1048,7 +1048,7 @@ static CORPUS_CASES: &[Case] = &[
 
 #[test]
 fn uncaught_corpus_sources_match_captured_stderr() {
-    let mut vm = support::start(support::config(Driver::Match, false, true));
+    let mut vm = support::start_vm(support::config(Driver::Match, false, true));
     for case in CORPUS_CASES {
         source_case(&mut vm, case);
     }
@@ -1123,7 +1123,7 @@ static EDGE_CASES: &[Case] = &[
 
 #[test]
 fn corpus_chained_tracebacks_match_captured_stderr() {
-    let mut vm = support::start(support::config(Driver::Match, false, true));
+    let mut vm = support::start_vm(support::config(Driver::Match, false, true));
     let source = Source::new(
         "# tier: 3\n# features: uncaught, raise_from\n# expect: error: TypeError\ntry: raise KeyError('cause')\nexcept KeyError as e: raise TypeError('outer') from e\n",
     );
@@ -1206,7 +1206,7 @@ fn corpus_chained_tracebacks_match_captured_stderr() {
 
 #[test]
 fn exception_group_traceback_header_and_margins_match_the_oracle() {
-    let mut vm = support::start(support::config(Driver::Match, false, true));
+    let mut vm = support::start_vm(support::config(Driver::Match, false, true));
     let source = Source::new("raise ExceptionGroup('g', [ValueError('a')])\n");
     let message = text(&mut vm.rt, "a");
     let child = exception(&mut vm, BuiltinType::ValueError, &[message]);
@@ -1230,7 +1230,7 @@ fn exception_group_traceback_header_and_margins_match_the_oracle() {
 
 #[test]
 fn tracebacklimit_uses_the_last_frames_or_hides_the_stack() {
-    let mut vm = support::start(support::config(Driver::Match, false, true));
+    let mut vm = support::start_vm(support::config(Driver::Match, false, true));
     let message = text(&mut vm.rt, "x");
     let error = exception(&mut vm, BuiltinType::ValueError, &[message]);
     let mut head = Value::NONE;
@@ -1270,7 +1270,7 @@ fn tracebacklimit_uses_the_last_frames_or_hides_the_stack() {
 }
 #[test]
 fn syntax_messages_with_false_values_or_broken_str_match_the_oracle() {
-    let mut vm = support::start(support::config(Driver::Match, false, true));
+    let mut vm = support::start_vm(support::config(Driver::Match, false, true));
     let error = exception(&mut vm, BuiltinType::SyntaxError, &[Value::FALSE]);
     assert_eq!(
         traceback::format_exception(&mut vm, error),
@@ -1288,7 +1288,7 @@ fn syntax_messages_with_false_values_or_broken_str_match_the_oracle() {
 
 #[test]
 fn absent_positions_and_stderr_surrogate_escaping_match_the_oracle() {
-    let mut vm = support::start(support::config(Driver::Match, false, true));
+    let mut vm = support::start_vm(support::config(Driver::Match, false, true));
     let message = text(&mut vm.rt, "division by zero");
     let error = exception(&mut vm, BuiltinType::ZeroDivisionError, &[message]);
     let head = entry(

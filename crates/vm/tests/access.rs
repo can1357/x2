@@ -47,8 +47,8 @@ impl Drop for Sources {
     }
 }
 
-fn fixture(driver: vm::Driver, reenter: bool, sources: &Sources) -> Box<VmThread> {
-    let mut vm = support::start(support::config(driver, reenter, true));
+fn fixture(driver: vm::Driver, reenter: bool, sources: &Sources) -> support::TestVm {
+    let mut vm = support::start_vm(support::config(driver, reenter, true));
     modules::install(&mut vm).expect("module attributes");
     vm::callables::install(&mut vm).expect("callable attributes");
     vm::class::install(&mut vm).expect("class support");

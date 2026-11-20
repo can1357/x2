@@ -1,14 +1,11 @@
 //! [`VmThread`]: the per-thread interpreter state, its start-up (objects-api §2.2), its GC
 //! roots, the handled-exception stack and the call hook.
 //!
-//! **One pointer.** `VmThread` is `#[repr(C)]` with the runtime [`Rt`] first, and `Rt` has
-//! the [`abi::Thread`] first, so the `*mut Thread` every handler and slow path receives is
-//! also a `*mut Rt` and a `*mut VmThread`: [`VmThread::from_thread`] and `Rt::from_thread`
-//! are casts. A slow path takes one of the two, never both at once.
+//! **Context links.** The [`abi::Thread`] that handlers receive links to its [`Rt`] and
+//! [`VmThread`]. A slow path borrows through one of these links, never both at once.
 //!
-//! **Never moves.** [`VmThread::new`] returns it boxed; the heap's root source and the
-//! handled-exception stack point into it, and the value stack's frames point into the
-//! stack region it owns.
+//! **Never moves.** [`Interpreter::new`] places the shared state and main thread block;
+//! each registered [`crate::threads::ThreadState`] owns its context and stack mapping.
 //!
 //! **What lives here and nowhere else.** Interpreter state between instructions is
 //! `(pc, BASE)`, the frame slots and the heap (D7). This struct holds what is per thread
@@ -20,10 +17,11 @@
 //! per-thread registries of types and native-module state ([`crate::registry`]) and the
 //! exit hooks.
 
-use core::cell::Cell;
+use core::cell::{Cell, UnsafeCell};
 use core::fmt;
 use core::hint::black_box;
 use core::mem::{offset_of, replace};
+use core::num::NonZeroU64;
 use core::ptr::{self, NonNull, null, null_mut};
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +36,7 @@ use compiler::{CodeUnit, Intrinsic};
 use gc::{HeapConfig, HeapError, HeapStats, Liveness, NativeFloor, RootSource, Roots};
 use objects::dict::{self, Dict};
 use objects::layout::object_of;
+use objects::runtime::RtShared;
 use objects::slots::{self, Change};
 use objects::string::{self, Str};
 use objects::{
@@ -54,12 +53,12 @@ use crate::dispatch::{
 use crate::frame;
 use crate::gil::{self, Gil, Wait, WaitWord};
 use crate::hot::{DEFAULT_HOT_FUNC, DEFAULT_HOT_LOOP, HotState};
-use crate::jit_api::JitEngine;
+use crate::jit_api::{JitEngine, JitLocal};
 use crate::native::{NativeInit, NativeModule};
 use crate::quicken::CacheStats;
 use crate::registry::{StateKey, TypeKey};
 use crate::stack::STACK_BYTES;
-use crate::threads::{ParkingLot, THREAD_POLL_BITS, ThreadKind, ThreadState, Threads};
+use crate::threads::{ParkingLot, ThreadKind, ThreadReaders, ThreadState, Threads, VmLocal};
 use crate::{cell, function, generator, import, module, traceback};
 
 /// Which driver runs bytecode (D1).
@@ -161,6 +160,8 @@ pub struct VmConfig {
     pub step_reenter: bool,
     /// `--gc-stress`: collect at every allocation.
     pub gc_stress: bool,
+    /// `--gc-at=N`: replace normal pacing with one full collection before allocation N.
+    pub gc_at: Option<NonZeroU64>,
     /// `--gc-verify`: verify the heap around every collection step (gc.md (e)); panics on
     /// the first error.
     pub gc_verify: bool,
@@ -233,6 +234,7 @@ impl Default for VmConfig {
             driver: Driver::default(),
             step_reenter: false,
             gc_stress: false,
+            gc_at: None,
             gc_verify: false,
             quicken: Quicken::default(),
             deopt_seed: DEFAULT_DEOPT_SEED,
@@ -403,23 +405,15 @@ const QUEUES_DUE_COLLECTIONS: u8 = 4;
 /// Number of `LOAD_COMMON_CONST` ids ([`abi::CommonConst`]).
 const COMMON_CONSTS: usize = 5;
 
-/// The per-thread interpreter state; see the module docs.
+/// One interpreter: its heap, globals, GIL, shared engine and registered thread blocks.
 #[repr(C)]
-pub struct VmThread {
-    /// The runtime; its `th` is the thread state handlers see. First field.
-    pub rt: Rt,
-    /// The table threaded handlers dispatch through. A copy, so hooks rewrite it in place
-    /// (D6, LuaJIT's `lj_dispatch_update`).
-    table: [Entry; 256],
-    /// The `run_match` instantiation the `match` driver should run
-    /// ([`crate::dispatch::match_key`]), kept in step with `table` by
-    /// [`Self::refresh_dispatch`].
-    match_key: u8,
+pub struct Interpreter {
+    /// Shared object state; Thread's interpreter link also addresses this prefix.
+    rt: UnsafeCell<RtShared>,
+    recursion_limit: u32,
+    pending_shared_poll: u32,
     /// Start-up settings.
     config: VmConfig,
-    /// The running thread's `sys.settrace`/`sys.setprofile`/shadow-stack state
-    /// ([`crate::trace`]).
-    pub(crate) trace: crate::trace::TraceState,
     /// The interpreter's `sys.monitoring` event sets, shared by its threads (never swapped).
     pub(crate) monitoring: crate::trace::MonitoringSets,
     /// Hot-counter trips and the `--record` recorder ([`crate::hot`]).
@@ -430,20 +424,6 @@ pub struct VmThread {
     /// The registered JIT engine ([`Self::set_jit_engine`]): a box owned by this thread,
     /// held as a raw pointer so the engine can be re-entered ([`crate::jit_api`]).
     jit: Option<NonNull<dyn JitEngine>>,
-    /// Nested activations running while the JIT engine's recording is suspended
-    /// ([`Self::suspend_jit_recording`]).
-    recording_suspended: u32,
-    /// True while the `match` driver steps one instruction for a JIT trace (`CALLG`,
-    /// `dispatch::x2_jit_step`): anchors then run their saved instruction, as the threaded
-    /// `STEPPING` table does, instead of entering a trace natively nested.
-    pub(crate) jit_stepping: bool,
-    /// Whether baseline-tier code may run now: false while tracing, monitoring or a
-    /// recording needs every instruction interpreted (kept by `refresh_dispatch`; machine
-    /// code reads it, docs/design/baseline-tier.md §8.3).
-    pub baseline_allowed: bool,
-    /// Top of the handled-exception stack (the bottom entry is the running thread's
-    /// `ThreadState::exc_bottom`).
-    exc_top: Cell<*const ExcEntry>,
     /// The interpreter's `builtins` dict (set by the builtins crate), or `None`.
     builtins: Value,
     /// `sys.modules` (set by the import system), or `None`.
@@ -454,8 +434,6 @@ pub struct VmThread {
     intrinsics: [Value; INTRINSICS],
     /// Objects for `LOAD_COMMON_CONST`, `UNBOUND` until installed.
     common: [Value; COMMON_CONSTS],
-    /// Exception to raise at the next poll, or `None`.
-    async_exc: Value,
     /// Runs Python signal handlers at a poll.
     signal_hook: Option<SignalHook>,
     /// Makes a signal pending ([`Self::schedule_interrupt`]).
@@ -466,6 +444,8 @@ pub struct VmThread {
     sourced_warning_hook: Option<SourcedWarningHook>,
     /// The audit machinery ([`Self::audit`]).
     audit_hook: Option<AuditHook>,
+    /// Whether an actual Python or C audit callback was registered.
+    audit_callbacks: bool,
     /// The C API's function-watcher dispatcher, set while a watcher is registered.
     function_watch_hook: Option<function::FunctionWatchHook>,
     /// `gc.callbacks` delivery ([`Self::set_collection_hook`]).
@@ -478,8 +458,6 @@ pub struct VmThread {
     collection_baseline: HeapStats,
     /// The latest recorded collection not delivered yet.
     collection_pending: Option<HeapStats>,
-    /// True while collections are not recorded ([`Self::suppress_collection_notifications`]).
-    collections_suppressed: bool,
     /// True while [`Self::service_collector_queues`] runs.
     servicing_queues: bool,
     /// Collections that ended with `POLL_WEAKREF` pending since the queues were last serviced
@@ -490,19 +468,8 @@ pub struct VmThread {
     gc_frame: *mut Value,
     /// Flushes `sys.stdout`/`sys.stderr` at CPython's flush points ([`Self::set_flush_hook`]).
     flush_hook: Option<ExitHook>,
-    /// The innermost driver's native-stack floor ([`Self::driver_native_sp`]); null outside
-    /// any driver.
-    driver_native_sp: *const u8,
     /// Next `Function.version`; 0 once exhausted.
     next_function_version: u32,
-    /// The exception instance the unwinder last chained and recorded a traceback entry for,
-    /// so propagating it into further frames adds entries without re-chaining; `None` once
-    /// a handler took it.
-    last_annotated: Value,
-    /// `sys.get_asyncgen_hooks()`: the first-iteration hook, `None` when unset.
-    asyncgen_firstiter: Value,
-    /// `sys.get_asyncgen_hooks()`: the finalizer hook, `None` when unset.
-    asyncgen_finalizer: Value,
     /// Registered types by [`TypeKey`] slot; `NONE` where this thread registered nothing.
     types: Vec<Value>,
     /// Native-module state by [`StateKey`] slot; `UNBOUND` where never set.
@@ -513,9 +480,6 @@ pub struct VmThread {
     teardown_hooks: Vec<TeardownHook>,
     /// Set once the exit hooks have run ([`Self::is_finalizing`]).
     finalizing: bool,
-    /// Forced switches the GIL holder has put off in a row because a recording was in progress
-    /// (reset at each hand-off; see [`MAX_DEFERRED_SWITCHES`]).
-    deferred_switches: u32,
     /// Native-module initialisers by module name (Rust only; holds no GC values).
     native_modules: BTreeMap<&'static str, NativeModule>,
     /// The native modules whose initializer has run in this interpreter
@@ -527,8 +491,6 @@ pub struct VmThread {
     /// Pairs `[new, kept]` of the types a repeated initialization registered and the earlier
     /// ones kept in their place, flattened; a root until the initialization ends.
     superseded_types: Vec<Value>,
-    /// `--deopt-stress`'s xorshift state (never 0).
-    deopt_rng: u64,
     /// Module- and class-scope name lookups (`LOAD_NAME`/`STORE_NAME`), direct-mapped by
     /// name; see [`NameSlot`].
     pub(crate) name_cache: [Cell<NameSlot>; NAME_SLOTS],
@@ -545,12 +507,55 @@ pub struct VmThread {
     thread_exit_hooks: Vec<ThreadExitHook>,
     /// The per-module import locks ([`import::ModuleLocks`]).
     module_locks: import::ModuleLocks,
-    /// The thread states and the one filling the active slot (docs/design/threads.md §3);
-    /// they own the value stacks, so this is the last field: dropped after the heap.
+    /// The thread registry and its stable execution blocks. Dropped after the heap.
     threads: Threads,
 }
 
-/// Entries of [`VmThread::name_cache`].
+/// The running thread's VM context at a stable address in its registered block.
+#[repr(C)]
+pub struct VmThread {
+    /// The runtime context; its `th` is the ABI thread handlers see.
+    pub rt: Rt,
+    /// The table threaded handlers dispatch through. A copy, so hooks rewrite it in place
+    /// (D6, LuaJIT's `lj_dispatch_update`).
+    table: [Entry; 256],
+    /// The `run_match` instantiation the `match` driver should run
+    /// ([`crate::dispatch::match_key`]), kept in step with `table` by
+    /// [`Self::refresh_dispatch`].
+    match_key: u8,
+    pub(crate) local: VmLocal,
+    /// Whether baseline-tier code may run now: false while tracing, monitoring or a
+    /// recording needs every instruction interpreted (kept by `refresh_dispatch`; machine
+    /// code reads it, docs/design/baseline-tier.md §8.3).
+    pub baseline_allowed: bool,
+    /// Forced switches the GIL holder has put off in a row because a recording was in progress
+    /// (reset at each hand-off; see [`MAX_DEFERRED_SWITCHES`]).
+    deferred_switches: u32,
+    /// Execution state that belongs to this thread's JIT and baseline activations.
+    pub jit_local: JitLocal,
+    pub(crate) shared: SharedVm,
+    state: *mut ThreadState,
+    dispatch_initialized: bool,
+}
+
+/// Borrowed shared interpreter state, accessed exclusively by the GIL holder.
+pub(crate) struct SharedVm(NonNull<Interpreter>);
+
+impl SharedVm {
+    pub(crate) const fn get(&self) -> &Interpreter {
+        // SAFETY: execution keeps the interpreter alive and serializes shared access.
+        unsafe { self.0.as_ref() }
+    }
+
+    pub(crate) const fn get_mut(&mut self) -> &mut Interpreter {
+        // SAFETY: as above; the borrow does not cross a release point.
+        unsafe { self.0.as_mut() }
+    }
+}
+
+const _: () = assert!(offset_of!(Interpreter, rt) == 0);
+
+/// Entries of the interpreter’s name cache.
 pub(crate) const NAME_SLOTS: usize = 256;
 
 /// One resolution of a namespace name: the `str` whose bits are `name` is entry `index`
@@ -576,136 +581,278 @@ impl NameSlot {
     };
 }
 
-const _: () = assert!(
-    offset_of!(VmThread, rt) == 0,
-    "Rt must be the first field of VmThread"
-);
-
-impl VmThread {
-    /// Byte offset of the handled-exception stack's top entry pointer
-    /// (`push_handled`/`pop_handled`), for compiled code.
-    pub const EXC_TOP_OFFSET: usize = core::mem::offset_of!(Self, exc_top);
-
-    /// Creates an interpreter thread: maps the value stack, creates the runtime with the call
-    /// hook, installs the root source, bootstraps the builtin types and registers the
-    /// interpreter's own object families (objects-api §2.2).
-    ///
-    /// Builtin functions, modules and the method tables of the runtime types are installed
-    /// afterwards by the builtins crate ([`Self::install_methods`], [`Self::set_builtins`]).
+impl Interpreter {
+    /// Creates an interpreter, registers its main block, and initializes its object families.
     pub fn new(config: VmConfig) -> Result<Box<Self>, StartError> {
         if !crate::hot::COUNTERS && config.record != Record::Off {
             return Err(StartError::NoHotCounters);
         }
-        let mut main =
-            ThreadState::new(config.stack_bytes, config.deopt_seed).map_err(StartError::Stack)?;
-        main.bind_current_thread(config.native_stack_bytes);
-        let mut th = main.fresh_thread();
-        th.recursion_limit = config.recursion_limit;
         if config.gc_verify {
             crate::frame::poison_dead_temporaries();
         }
         let rt_config = RtConfig {
             heap: HeapConfig {
                 stress: config.gc_stress,
+                collect_at: config.gc_at,
                 verify: config.gc_verify,
                 ..HeapConfig::default()
             },
             native_stack_bytes: config.native_stack_bytes,
             hash_seed: config.hash_seed,
         };
-        let rt = Rt::new(th, rt_config, Hooks { call: call_hook }).map_err(StartError::Heap)?;
-        let mut vm = Box::new(Self {
-            rt,
-            table: THREADED,
-            match_key: match_key(false, PLAIN),
-            trace: crate::trace::TraceState::new(),
+        let rt = RtShared::new(rt_config, Hooks { call: call_hook }).map_err(StartError::Heap)?;
+        let mut interpreter = Box::new(Self {
+            rt: UnsafeCell::new(rt),
+            recursion_limit: config.recursion_limit,
+            pending_shared_poll: 0,
             monitoring: crate::trace::MonitoringSets::new(),
             hot: HotState::new(&config),
             fail_materialise: false,
             jit: None,
-            recording_suspended: 0,
-            jit_stepping: false,
-            baseline_allowed: true,
-            deopt_rng: config.deopt_seed | 1,
             name_cache: [const { Cell::new(NameSlot::EMPTY) }; NAME_SLOTS],
             cache_stats: config.cache_stats.then(Box::default),
             config,
-            exc_top: Cell::new(null()),
             builtins: Value::NONE,
             modules: Value::NONE,
             sys_module: Value::NONE,
             intrinsics: [Value::UNBOUND; INTRINSICS],
             common: [Value::UNBOUND; COMMON_CONSTS],
-            async_exc: Value::NONE,
             signal_hook: None,
             interrupt_hook: None,
             warning_hook: None,
             sourced_warning_hook: None,
             audit_hook: None,
+            audit_callbacks: false,
             function_watch_hook: None,
             collection_hook: None,
             task_step_hooks: None,
             context_hooks: None,
             collection_baseline: HeapStats::default(),
             collection_pending: None,
-            collections_suppressed: false,
             servicing_queues: false,
             queued_collections: 0,
             gc_frame: null_mut(),
             flush_hook: None,
-            driver_native_sp: null(),
             next_function_version: 1,
-            last_annotated: Value::NONE,
-            asyncgen_firstiter: Value::NONE,
-            asyncgen_finalizer: Value::NONE,
             types: Vec::new(),
             states: Vec::new(),
             exit_hooks: Vec::new(),
             teardown_hooks: Vec::new(),
             finalizing: false,
-            deferred_switches: 0,
             native_modules: BTreeMap::new(),
             natives_initialized: BTreeSet::new(),
             native_reinit: 0,
             superseded_types: Vec::new(),
-            roots: VmRoots { vm: null_mut() },
+            roots: VmRoots {
+                interpreter: null_mut(),
+            },
             gil: Arc::new(Gil::new(null())),
             parking: ParkingLot::default(),
             thread_exit_hooks: Vec::new(),
             module_locks: import::ModuleLocks::default(),
             threads: Threads::empty(),
         });
-        vm.refresh_dispatch();
-        let raw: *mut Self = &raw mut *vm;
-        vm.roots.vm = raw;
-        let main = vm.threads.register(main);
-        vm.threads.set_active(main.as_ptr());
-        vm.threads.set_main(main.as_ptr());
-        let lock = Gil::new(main.as_ptr());
-        lock.set_eval_breaker(&vm.rt.th.poll);
-        vm.gil = Arc::new(lock);
-        gil::set_current_thread_state(main.as_ptr());
-        gil::set_holds_gil(true);
-        // SAFETY: the main state is registered, so it stays at its address while the
-        // interpreter lives.
+        let ptr = NonNull::from(&mut *interpreter);
+        interpreter.roots.interpreter = ptr.as_ptr();
+        // SAFETY: the interpreter is boxed and owns the resulting block.
+        let mut main =
+            unsafe { ThreadState::new(ptr, config.stack_bytes) }.map_err(StartError::Stack)?;
+        main.bind_current_thread(config.native_stack_bytes);
+        main.kind = ThreadKind::Main;
+        let main = interpreter.register_thread(main);
+        interpreter.threads.set_main(main.as_ptr());
+        interpreter.threads.set_active(main.as_ptr());
+        interpreter.gil = Arc::new(Gil::new(main.as_ptr()));
+        // SAFETY: the freshly registered main block is live and is this OS thread's block.
         unsafe {
-            (*main.as_ptr()).kind = ThreadKind::Main;
-            gil::set_main_wait(&(*main.as_ptr()).wake);
+            gil::set_current_thread_state(main.as_ptr());
+            gil::set_holds_gil(true);
+            let vm = &mut *VmThread::activate_thread(main);
+            vm.rt.heap_mut().set_stack_base((*main.as_ptr()).stack_base);
+            let source: NonNull<dyn RootSource> = NonNull::from(&mut interpreter.roots);
+            vm.rt.heap_mut().set_root_source(Some(source));
+            vm.rt
+                .bootstrap()
+                .map_err(|_| StartError::Bootstrap(pending_name(&vm.rt)))?;
+            vm.init_runtime_types()
+                .map_err(|_| StartError::Bootstrap(pending_name(&vm.rt)))?;
         }
-        // SAFETY: the main state is registered, so it stays at its address while the
-        // interpreter lives.
-        vm.exc_top
-            .set(unsafe { &raw const (*main.as_ptr()).exc_bottom });
-        let source: NonNull<dyn RootSource> = NonNull::from(&mut vm.roots);
-        // SAFETY: `roots` lives inside the boxed state, which never moves; `Drop` removes the
-        // source before anything it reaches is freed.
-        unsafe { vm.rt.heap_mut().set_root_source(Some(source)) };
-        vm.rt
-            .bootstrap()
-            .map_err(|_| StartError::Bootstrap(pending_name(&vm.rt)))?;
-        vm.init_runtime_types()
-            .map_err(|_| StartError::Bootstrap(pending_name(&vm.rt)))?;
-        Ok(vm)
+        Ok(interpreter)
+    }
+
+    /// The interpreter's original thread context, while the caller holds its GIL as main.
+    pub fn main_context_mut(&mut self) -> &mut VmThread {
+        assert_eq!(self.threads.active(), self.threads.main());
+        assert!(gil::holds_gil());
+        // SAFETY: the main block is registered and the caller holds its GIL.
+        unsafe { &mut *ThreadState::context(self.threads.main()) }
+    }
+
+    /// The shared GIL handle.
+    pub const fn gil(&self) -> &Arc<Gil> {
+        &self.gil
+    }
+
+    /// The interpreter's registered thread blocks.
+    pub const fn threads(&self) -> &Threads {
+        &self.threads
+    }
+
+    /// Start-up settings (immutable after interpreter creation).
+    pub const fn config(&self) -> &VmConfig {
+        &self.config
+    }
+
+    /// The shared object state, read under this interpreter's GIL.
+    pub const fn shared(&self) -> &RtShared {
+        // SAFETY: the GIL serializes access to the object's shared storage.
+        unsafe { &*self.rt.get() }
+    }
+
+    /// This interpreter's `sys.modules` mapping.
+    pub const fn modules(&self) -> Value {
+        self.modules
+    }
+
+    /// This interpreter's canonical `sys` module.
+    pub const fn sys_module(&self) -> Value {
+        self.sys_module
+    }
+
+    /// The value of a shared native-state key, or `UNBOUND` before it is set.
+    pub fn state(&self, key: &'static StateKey) -> Value {
+        debug_assert!(!key.is_per_thread());
+        key.slot()
+            .and_then(|slot| self.states.get(slot))
+            .copied()
+            .unwrap_or(Value::UNBOUND)
+    }
+
+    /// The value-stack frame whose finalizer service is running, or null.
+    pub const fn gc_frame(&self) -> *mut Value {
+        self.gc_frame
+    }
+
+    /// The type registered under a shared key.
+    pub fn registered_type(&self, key: &'static TypeKey) -> Option<Gc<Type>> {
+        let value = *self.types.get(key.slot()?)?;
+        if value.is_none() {
+            return None;
+        }
+        // SAFETY: shared type slots contain only registered, rooted types or None.
+        Some(unsafe { Gc::from_header(NonNull::new_unchecked(value.as_ptr::<GcHeader>())) })
+    }
+
+    fn change_shared_poll(&mut self, set: u32, clear: u32) {
+        self.pending_shared_poll = (self.pending_shared_poll | set) & !clear;
+        let mut state = self.threads.head();
+        while !state.is_null() {
+            // SAFETY: this GIL protects registry lifetime; poll changes are atomic.
+            unsafe {
+                let th = &*(*state).thread();
+                if set != 0 {
+                    th.request_poll(set);
+                }
+                if clear != 0 {
+                    th.clear_poll(clear);
+                }
+                state = (*state).next();
+            }
+        }
+    }
+
+    /// Registers a prepared block with the current cached recursion limit.
+    pub(crate) fn register_thread(&mut self, state: Box<ThreadState>) -> NonNull<ThreadState> {
+        // SAFETY: the box owns the initialized, unpublished context.
+        let owner = unsafe { (*ThreadState::context(&*state)).interpreter_ptr() };
+        assert_eq!(
+            owner,
+            ptr::from_mut(self),
+            "thread block belongs to another interpreter"
+        );
+        // SAFETY: the block has not been published or used for execution.
+        unsafe {
+            let th = &mut *state.thread().cast_mut();
+            th.set_recursion_limit(self.recursion_limit);
+            if self.pending_shared_poll != 0 {
+                th.request_poll(self.pending_shared_poll);
+            }
+        }
+        self.threads.register(state)
+    }
+}
+
+impl VmThread {
+    /// Byte offset of the handled-exception stack's top relative to the ABI thread.
+    pub const EXC_TOP_OFFSET: usize = offset_of!(Self, local.exc_top) - offset_of!(Self, rt.th);
+
+    /// Byte offset of the baseline eligibility flag relative to the ABI thread.
+    pub const BASELINE_ALLOWED_OFFSET: usize =
+        offset_of!(Self, baseline_allowed) - offset_of!(Self, rt.th);
+
+    /// Byte offset of JIT-local state relative to the ABI thread.
+    pub const JIT_LOCAL_OFFSET: usize = offset_of!(Self, jit_local) - offset_of!(Self, rt.th);
+
+    /// Creates a context before the owning thread block is placed and linked.
+    pub(crate) unsafe fn new_context(mut th: Thread, interpreter: NonNull<Interpreter>) -> Self {
+        // SAFETY: the interpreter is live and its object runtime is a stable inline prefix.
+        let (rt, limit, deopt_seed) = unsafe {
+            let raw = interpreter.as_ptr();
+            (
+                NonNull::new_unchecked(raw.cast::<RtShared>()),
+                (*raw).config.recursion_limit,
+                (*raw).config.deopt_seed,
+            )
+        };
+        th.set_recursion_limit(limit);
+        Self {
+            // SAFETY: the caller keeps the interpreter live until the context has ended.
+            rt: unsafe { Rt::new(th, rt, 0) },
+            table: THREADED,
+            match_key: match_key(false, PLAIN),
+            local: VmLocal::new(deopt_seed),
+            baseline_allowed: true,
+            deferred_switches: 0,
+            jit_local: JitLocal::new(),
+            shared: SharedVm(interpreter),
+            state: null_mut(),
+            dispatch_initialized: false,
+        }
+    }
+
+    /// Links a context at its final address to the thread block that owns it.
+    pub(crate) unsafe fn link_context(vm: *mut Self, state: *mut ThreadState) {
+        // SAFETY: the constructor has sole access to both placed values until registration.
+        unsafe {
+            (*vm).state = state;
+            (*vm).local.exc_top.set(&raw const (*state).exc_bottom);
+            Rt::link_thread(&raw mut (*vm).rt, vm.cast());
+        }
+    }
+
+    /// Stable identity of the interpreter shared by these threads.
+    #[inline(always)]
+    pub const fn interpreter_ptr(&self) -> *mut Interpreter {
+        self.shared.0.as_ptr()
+    }
+
+    /// Interpreter-wide read-only state, borrowed while this block holds the GIL.
+    pub const fn interpreter(&self) -> &Interpreter {
+        self.shared.get()
+    }
+
+    pub(crate) const fn shared_mut(&mut self) -> &mut Interpreter {
+        self.shared.get_mut()
+    }
+
+    /// The VM context linked to a runtime, borrowed without mutation.
+    ///
+    /// # Safety
+    /// `rt` is a live VM runtime whose context is not mutated during the borrow.
+    #[inline(always)]
+    pub const unsafe fn from_rt_ref(rt: &Rt) -> &Self {
+        // SAFETY: the caller guarantees a live readable context.
+        unsafe { &*rt.thread().vm().cast::<Self>() }
     }
 
     /// Registers the interpreter's object families, creates the `traceback` and `frame`
@@ -743,9 +890,29 @@ impl VmThread {
     /// and no other reference to that state is used while the result is.
     #[inline(always)]
     pub const unsafe fn from_thread<'a>(th: *mut Thread) -> &'a mut Self {
-        // SAFETY: `Thread` is the first field of `Rt`, which is the first field of this
-        // `#[repr(C)]` struct (caller contract for the provenance and exclusivity).
-        unsafe { &mut *th.cast::<Self>() }
+        // SAFETY: the caller guarantees exclusive access to the linked context.
+        unsafe { &mut *Self::from_thread_ptr(th) }
+    }
+
+    /// The VM context linked to `th`, without borrowing either context.
+    ///
+    /// # Safety
+    /// `th` is a live VM thread with its context link installed.
+    #[inline(always)]
+    pub const unsafe fn from_thread_ptr(th: *const Thread) -> *mut Self {
+        // SAFETY: the caller guarantees that the thread and its link are live.
+        unsafe { (*th).vm().cast() }
+    }
+
+    /// The VM context linked to `th`, borrowed for reading.
+    ///
+    /// # Safety
+    /// As for [`Self::from_thread_ptr`]; the linked context is not mutated while the returned
+    /// reference is in use, except through interior mutability.
+    #[inline(always)]
+    pub const unsafe fn from_thread_ref<'a>(th: *const Thread) -> &'a Self {
+        // SAFETY: the caller guarantees a readable linked context.
+        unsafe { &*Self::from_thread_ptr(th) }
     }
 
     /// The interpreter state around a runtime, for code that receives `&mut Rt` (the call
@@ -756,20 +923,22 @@ impl VmThread {
     /// creates), and the caller uses only the returned reference until it is dropped.
     #[inline(always)]
     pub const unsafe fn from_rt(rt: &mut Rt) -> &mut Self {
-        // SAFETY: `rt` is the first field of a `#[repr(C)]` `VmThread` (caller contract).
-        unsafe { &mut *ptr::from_mut(rt).cast::<Self>() }
+        // SAFETY: the caller guarantees a linked runtime and exclusive access to its context.
+        unsafe { &mut *rt.thread().vm().cast::<Self>() }
     }
 
     /// The thread pointer handed to drivers, handlers and slow paths.
     #[inline(always)]
     pub const fn thread_ptr(&mut self) -> *mut Thread {
-        ptr::from_mut(self).cast::<Thread>()
+        let vm = ptr::from_mut(self);
+        // SAFETY: `vm` was just taken from a live exclusive reference.
+        unsafe { &raw mut (*vm).rt.th }
     }
 
     /// Start-up settings.
     #[inline]
     pub const fn config(&self) -> &VmConfig {
-        &self.config
+        &self.shared.get().config
     }
 
     /// The start-up settings read without the GIL (they never change after start-up), for a
@@ -777,8 +946,8 @@ impl VmThread {
     ///
     /// # Safety
     /// `vm` points to a live interpreter.
-    pub const unsafe fn config_unlocked(vm: *const Self) -> VmConfig {
-        // SAFETY: caller contract; the field is written only by `VmThread::new`.
+    pub const unsafe fn config_unlocked(vm: *const Interpreter) -> VmConfig {
+        // SAFETY: caller contract; the field is written only by `Interpreter::new`.
         unsafe { (&raw const (*vm).config).read() }
     }
 
@@ -788,36 +957,54 @@ impl VmThread {
     /// signal wake-up word start afresh. The old GIL is leaked: a thread that vanished may have
     /// held its mutex.
     pub fn after_fork_child(&mut self) {
-        let current = self.threads.active();
+        let current = self.state;
         assert!(!current.is_null(), "fork() from a thread running Python");
-        let mut state = self.threads.head();
+        ThreadReaders::after_fork_child();
+        let old_main = self.threads().main();
+        if !old_main.is_null() && old_main != current {
+            // SAFETY: the fork survivor holds the GIL; the former main block is still live.
+            let bits = unsafe { (*(*old_main).thread()).pending_poll() };
+            self.rt.th.request_poll(
+                bits & (Thread::POLL_SIGNAL | Thread::POLL_REMOTE | Thread::POLL_PENDING_CALL),
+            );
+        }
+        self.shared.get_mut().threads.set_main(current);
+        if let Some(engine) = self.shared.get().jit {
+            // SAFETY: the survivor holds the GIL and the engine is registered.
+            unsafe { engine.as_ref() }.after_fork_child(self);
+        }
+        let mut state = self.shared.get_mut().threads.head();
         while !state.is_null() {
             // SAFETY: registered states are live while registered; `next` is read before the
             // state is freed.
-            let next = unsafe { (*state).next };
+            let next = unsafe { (*state).next() };
             if state != current {
                 // SAFETY: the state is registered and not active, and its OS thread does not
                 // exist in the child.
-                drop(unsafe { self.threads.unregister(NonNull::new_unchecked(state)) });
+                drop(unsafe {
+                    self.shared
+                        .get_mut()
+                        .threads
+                        .unregister(NonNull::new_unchecked(state))
+                });
             }
             state = next;
         }
         // SAFETY: the active state is registered and belongs to the calling thread.
-        unsafe { (*current).kind = ThreadKind::Main };
-        self.threads.set_main(current);
+        unsafe { (*current).promote_main_after_fork() };
+        // SAFETY: the current block remains registered and is now the sole OS thread.
+        self.rt
+            .heap_mut()
+            .set_stack_base(unsafe { (*current).stack_base });
         let lock = Gil::new(current);
-        lock.set_interval_us(self.gil.interval_us());
-        lock.set_eval_breaker(&self.rt.th.poll);
-        core::mem::forget(replace(&mut self.gil, Arc::new(lock)));
-        self.parking = ParkingLot::default();
-        self.module_locks = import::ModuleLocks::default();
+        lock.set_interval_us(self.shared.get_mut().gil.interval_us());
+        lock.set_eval_breaker(self.rt.thread().poll_word());
+        core::mem::forget(replace(&mut self.shared.get_mut().gil, Arc::new(lock)));
+        self.shared.get_mut().parking = ParkingLot::default();
+        self.shared.get_mut().module_locks = import::ModuleLocks::default();
         self.rt.th.clear_poll(Thread::POLL_GIL);
-        // SAFETY: as above.
-        gil::reset_main_wait(unsafe { &(*current).wake });
+        gil::set_current_thread_state(current);
         gil::set_holds_gil(true);
-        if gil::take_deferred_signal() {
-            self.rt.th.request_poll(Thread::POLL_SIGNAL);
-        }
     }
 
     /// Takes a registered state that is not active out of the registry (the C API's
@@ -827,16 +1014,16 @@ impl VmThread {
     /// `state` is registered here, not active, and no OS thread runs on it.
     pub unsafe fn unregister_thread(&mut self, state: NonNull<ThreadState>) -> Box<ThreadState> {
         // SAFETY: caller contract.
-        unsafe { self.threads.unregister(state) }
+        unsafe { self.shared.get_mut().threads.unregister(state) }
     }
 
     /// Whether the baseline tier may run: configured on and not excluded by a mode that
     /// steps, records or counts every interpreted instruction.
     pub const fn baseline_enabled(&self) -> bool {
-        !matches!(self.config.baseline, Baseline::Off)
-            && !self.config.step_reenter
-            && matches!(self.config.record, Record::Off)
-            && !self.config.cache_stats
+        !matches!(self.shared.get().config.baseline, Baseline::Off)
+            && !self.shared.get().config.step_reenter
+            && matches!(self.shared.get().config.record, Record::Off)
+            && !self.shared.get().config.cache_stats
     }
 
     /// The dispatch table threaded handlers jump through.
@@ -847,27 +1034,27 @@ impl VmThread {
 
     /// The `--cache-stats` counters, when that mode is on.
     pub fn cache_stats(&self) -> Option<&CacheStats> {
-        self.cache_stats.as_deref()
+        self.shared.get().cache_stats.as_deref()
     }
 
     /// The `--cache-stats` counters, mutably (quickening and the counting driver).
     pub(crate) fn cache_stats_mut(&mut self) -> Option<&mut CacheStats> {
-        self.cache_stats.as_deref_mut()
+        self.shared.get_mut().cache_stats.as_deref_mut()
     }
 
     /// One fair coin flip from `--deopt-stress`'s seeded xorshift generator.
     pub const fn deopt_coin(&mut self) -> bool {
-        let mut x = self.deopt_rng;
+        let mut x = self.local.deopt_rng;
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
-        self.deopt_rng = x;
+        self.local.deopt_rng = x;
         x & 1 == 1
     }
 
     /// The interpreter's thread states (docs/design/threads.md §3).
     pub const fn threads(&self) -> &Threads {
-        &self.threads
+        &self.shared.get().threads
     }
 
     /// The `BASE` of the frame that started the finalizers and weak-reference callbacks
@@ -875,39 +1062,41 @@ impl VmThread {
     ///
     /// CPython's `gcstate->frame`: the remote unwinder puts its `<GC>` frame there.
     pub const fn gc_frame(&self) -> *mut Value {
-        self.gc_frame
+        self.shared.get().gc_frame
     }
 
     /// Registers `state` with this interpreter: the collector scans it from now on, and the
     /// registry owns it.
     pub fn register_thread(&mut self, state: Box<ThreadState>) -> NonNull<ThreadState> {
-        self.threads.register(state)
+        self.shared.get_mut().register_thread(state)
     }
 
     /// The interpreter's thread states, mutably (thread start and end).
     pub(crate) const fn threads_mut(&mut self) -> &mut Threads {
-        &mut self.threads
+        &mut self.shared.get_mut().threads
     }
 
     /// The interpreter's GIL.
     pub const fn gil(&self) -> &Arc<Gil> {
-        &self.gil
+        &self.shared.get().gil
     }
 
     /// The per-module import locks.
     pub(crate) const fn module_locks_mut(&mut self) -> &mut import::ModuleLocks {
-        &mut self.module_locks
+        &mut self.shared.get_mut().module_locks
     }
 
     /// Registers cleanup that every thread runs, under the GIL, before it ends (`_thread`
     /// clears the thread's `_local` dicts); a hook registered twice runs once.
     pub fn add_thread_exit_hook(&mut self, hook: ThreadExitHook) {
         if !self
+            .shared
+            .get()
             .thread_exit_hooks
             .iter()
             .any(|&known| ptr::fn_addr_eq(known, hook))
         {
-            self.thread_exit_hooks.push(hook);
+            self.shared.get_mut().thread_exit_hooks.push(hook);
         }
     }
 
@@ -915,7 +1104,7 @@ impl VmThread {
     /// discarded.
     pub(crate) fn run_thread_exit_hooks(&mut self) {
         let mut index = 0;
-        while let Some(&hook) = self.thread_exit_hooks.get(index) {
+        while let Some(&hook) = self.shared.get_mut().thread_exit_hooks.get(index) {
             hook(self);
             if self.rt.is_pending() {
                 self.rt.clear_exception();
@@ -924,29 +1113,29 @@ impl VmThread {
         }
     }
 
-    /// Takes the running thread's `state` out of the active slot and the registry, for its
+    /// Takes the running thread's `state` out of the registry, for its
     /// thread's end; the caller releases the GIL and then frees the state.
     pub fn retire_thread(&mut self, state: NonNull<ThreadState>) -> Box<ThreadState> {
-        self.threads.set_active(null_mut());
+        self.shared.get_mut().threads.set_active(null_mut());
         // SAFETY: the state is registered here and no longer active.
-        unsafe { self.threads.unregister(state) }
+        unsafe { self.shared.get_mut().threads.unregister(state) }
     }
 
     /// Whether the running thread is the interpreter's main thread, where Python signal
     /// handlers run.
     pub fn is_main_thread(&self) -> bool {
-        let active = self.threads.active();
-        !active.is_null() && active == self.threads.main()
+        let active = self.shared.get().threads.active();
+        !active.is_null() && active == self.shared.get().threads.main()
     }
 
     /// Whether thread states other than the running thread's exist.
     pub fn has_other_threads(&self) -> bool {
-        self.threads.several()
+        self.shared.get().threads.several()
     }
 
     /// The running thread's serial: unique in the process, never reused.
     pub fn thread_serial(&self) -> u64 {
-        let active = self.threads.active();
+        let active = self.shared.get().threads.active();
         if active.is_null() {
             0
         } else {
@@ -962,14 +1151,14 @@ impl VmThread {
 
     /// The registered state bound to the OS thread `ident` (`_thread.get_ident()`), if any.
     pub fn thread_state_of(&self, ident: u64) -> Option<NonNull<ThreadState>> {
-        let mut state = self.threads.head();
+        let mut state = self.shared.get().threads.head();
         while !state.is_null() {
             // SAFETY: registered states are live while registered.
             unsafe {
                 if (*state).ident() == ident {
                     return NonNull::new(state);
                 }
-                state = (*state).next;
+                state = (*state).next();
             }
         }
         None
@@ -987,7 +1176,7 @@ impl VmThread {
         let (Some(slot), wanted_slot) = (key.slot(), wanted.slot()) else {
             return None;
         };
-        let mut state = self.threads.head();
+        let mut state = self.shared.get().threads.head();
         while !state.is_null() {
             // SAFETY: registered states are live while registered, and only the GIL holder
             // touches their tables.
@@ -1000,7 +1189,7 @@ impl VmThread {
                             .unwrap_or(Value::UNBOUND),
                     );
                 }
-                state = (*state).next;
+                state = (*state).next();
             }
         }
         None
@@ -1008,7 +1197,7 @@ impl VmThread {
 
     /// `_thread._get_main_thread_ident()`: the ident of the main thread.
     pub fn main_thread_ident(&self) -> u64 {
-        let main = self.threads.main();
+        let main = self.shared.get().threads.main();
         if main.is_null() {
             0
         } else {
@@ -1024,7 +1213,7 @@ impl VmThread {
             return Ok(found);
         }
         let fresh = dict::new(&mut self.rt)?;
-        let active = self.threads.active();
+        let active = self.shared.get_mut().threads.active();
         // SAFETY: the running thread's state is registered; the dict is a root through it.
         unsafe { (*active).dict = fresh };
         Ok(Gc::<Dict>::downcast(fresh).expect("a fresh dict"))
@@ -1032,7 +1221,7 @@ impl VmThread {
 
     /// The running thread's dict, if it has one.
     pub fn existing_thread_dict(&self) -> Option<Gc<Dict>> {
-        let active = self.threads.active();
+        let active = self.shared.get().threads.active();
         if active.is_null() {
             return None;
         }
@@ -1043,8 +1232,8 @@ impl VmThread {
     /// Whether a JIT or `--record` recording is in progress: a GIL hand-off waits for its end
     /// (docs/design/threads.md §7.3).
     fn recording_now(&self) -> bool {
-        self.hot.recording()
-            || self.jit.is_some_and(|engine| {
+        self.shared.get().hot.recording()
+            || self.shared.get().jit.is_some_and(|engine| {
                 // SAFETY: a registered engine lives as long as this interpreter.
                 unsafe { engine.as_ref() }.is_recording()
             })
@@ -1053,7 +1242,7 @@ impl VmThread {
     /// The running thread is about to release the GIL while other threads exist: a
     /// recording in progress stops (docs/design/threads.md §7.3).
     fn abort_recording_for_release(&mut self) {
-        if let Some(engine) = self.jit {
+        if let Some(engine) = self.shared.get_mut().jit {
             // SAFETY: a registered engine lives as long as this interpreter; its methods take
             // `&self` and may be called with the interpreter borrowed (`jit_api` module docs).
             let engine = unsafe { engine.as_ref() };
@@ -1061,7 +1250,7 @@ impl VmThread {
                 engine.abort_recording(self, "GIL released");
             }
         }
-        if self.hot.recording() {
+        if self.shared.get_mut().hot.recording() {
             crate::record::abort(self, "GIL released");
         }
     }
@@ -1105,12 +1294,13 @@ impl VmThread {
     /// thread, until a signal arrives ([`Wait::Interrupted`]: run [`Self::service_poll`]); it may
     /// also return spuriously. The caller re-checks its condition after every return.
     pub fn park(&mut self, key: Option<usize>, deadline: Option<Instant>) -> Wait {
-        let state = NonNull::new(self.threads.active()).expect("a running thread state");
+        let state =
+            NonNull::new(self.shared.get_mut().threads.active()).expect("a running thread state");
         // SAFETY: the running thread's state is registered while it runs; its word is atomic.
         let word: &WaitWord = unsafe { &(*state.as_ptr()).wake };
         word.set(0);
         if let Some(key) = key {
-            self.parking.enqueue(key, state);
+            self.shared.get_mut().parking.enqueue(key, state);
         }
         let main = self.is_main_thread();
         #[expect(
@@ -1128,10 +1318,7 @@ impl VmThread {
                 if seen & gil::UNPARKED != 0 {
                     return Wait::Woken;
                 }
-                if main
-                    && (poll.load(Ordering::Relaxed) & Thread::POLL_SIGNAL != 0
-                        || gil::signal_deferred())
-                {
+                if main && poll.load(Ordering::Relaxed) & Thread::POLL_SIGNAL != 0 {
                     return Wait::Interrupted;
                 }
                 if word.wait(seen, deadline) == Wait::TimedOut {
@@ -1140,7 +1327,7 @@ impl VmThread {
             }
         });
         if let Some(key) = key {
-            self.parking.remove(key, state);
+            self.shared.get_mut().parking.remove(key, state);
         }
         if word.get() & gil::UNPARKED != 0 {
             Wait::Woken
@@ -1152,7 +1339,7 @@ impl VmThread {
     /// Wakes the thread that has waited longest on `key` ([`Self::park`]); false when none
     /// waits.
     pub fn unpark_one(&mut self, key: usize) -> bool {
-        let Some(waiter) = self.parking.pop(key) else {
+        let Some(waiter) = self.shared.get_mut().parking.pop(key) else {
             return false;
         };
         wake_parked(waiter);
@@ -1161,104 +1348,91 @@ impl VmThread {
 
     /// Wakes every thread waiting on `key`; returns how many.
     pub fn unpark_all(&mut self, key: usize) -> usize {
-        let waiters = self.parking.pop_all(key);
+        let waiters = self.shared.get_mut().parking.pop_all(key);
         for &waiter in &waiters {
             wake_parked(waiter);
         }
         waiters.len()
     }
 
-    /// Makes `incoming` the thread whose fields fill the active slot (docs/design/threads.md
-    /// §3.4): the outgoing thread's fields go to its saved copies, the incoming thread's come
-    /// in, the collector's own native scan reaches up to the incoming thread's stack base, the
-    /// JIT engine exchanges its per-thread words and the dispatch state is recomputed. Nothing
-    /// happens when `incoming` is active already.
+    /// Takes up execution of a registered block after taking its interpreter's GIL.
     ///
     /// # Safety
-    /// `incoming` is registered with this interpreter, and the caller is the only thread
-    /// touching the interpreter (it holds the GIL); from here on it runs `incoming`'s Python,
-    /// and no reference into the outgoing thread's fields is used until that thread is active
-    /// again.
-    pub unsafe fn switch_thread(&mut self, incoming: NonNull<ThreadState>) {
-        let outgoing = self.threads.active();
-        if outgoing == incoming.as_ptr() {
-            return;
-        }
-        let mut retired = [0; 8];
-        let out_words = match NonNull::new(outgoing) {
-            Some(out) => {
-                // SAFETY: the active state is registered and nothing else borrows it while the
-                // caller holds the GIL.
-                let out = unsafe { &mut *out.as_ptr() };
-                self.exchange_thread_fields(out);
-                let bits = self.rt.th.pending_poll() & THREAD_POLL_BITS;
-                self.rt.th.clear_poll(bits);
-                out.saved_poll = bits;
-                &mut out.jit_words
+    /// `incoming` is live and registered, the calling OS thread owns it, and that thread
+    /// holds its interpreter's GIL. The returned pointer addresses this block alone.
+    pub unsafe fn activate_thread(incoming: NonNull<ThreadState>) -> *mut Self {
+        // SAFETY: the caller guarantees a live registered block and exclusive GIL ownership.
+        unsafe {
+            let state = incoming.as_ptr();
+            let raw = ThreadState::context(state);
+            let vm = &mut *raw;
+            let changed = vm.shared.get().threads.active() != state;
+            gil::set_current_thread_state(state);
+            if changed {
+                vm.shared.get_mut().threads.set_active(state);
+                vm.rt.heap_mut().set_stack_base((*state).stack_base);
             }
-            None => &mut retired,
-        };
-        // SAFETY: caller contract.
-        let state = unsafe { &mut *incoming.as_ptr() };
-        self.exchange_thread_fields(state);
-        self.rt.th.request_poll(replace(&mut state.saved_poll, 0));
-        if state.kind == ThreadKind::Main && gil::take_deferred_signal() {
-            self.rt.th.request_poll(Thread::POLL_SIGNAL);
+            vm.gil().set_eval_breaker(vm.rt.thread().poll_word());
+            if let Some(engine) = vm.shared.get().jit {
+                engine.as_ref().resume_thread(vm);
+            }
+            if !vm.dispatch_initialized {
+                vm.refresh_dispatch();
+                vm.dispatch_initialized = true;
+            }
+            crate::trace::after_switch_in(vm);
+            raw
         }
-        if state.kind == ThreadKind::Main && crate::remote::script_pending() {
-            self.rt.th.request_poll(Thread::POLL_REMOTE);
+    }
+
+    /// Makes an unregistered block of this interpreter without starting another OS thread.
+    pub fn new_thread_state(&self, stack_bytes: usize) -> io::Result<Box<ThreadState>> {
+        // SAFETY: the interpreter cannot be used after it ends; the box alone cannot execute.
+        unsafe { ThreadState::new(self.shared.0, stack_bytes) }
+    }
+
+    /// Requests interpreter-wide collector queue service, including on future attachments.
+    pub fn request_collector_queues(&mut self) {
+        self.shared
+            .get_mut()
+            .change_shared_poll(Thread::POLL_WEAKREF, 0);
+    }
+
+    /// Changes the interpreter recursion limit and refreshes every block's cached copy.
+    pub fn set_recursion_limit(&mut self, limit: u32) {
+        self.shared.get_mut().recursion_limit = limit;
+        self.rt.thread_mut().set_recursion_limit(limit);
+        let mut state = self.threads().head();
+        while !state.is_null() {
+            // SAFETY: only the GIL holder reads or writes interpreter recursion limits.
+            unsafe {
+                if state != self.state {
+                    (*(*state).thread().cast_mut()).set_recursion_limit(limit);
+                }
+                state = (*state).next();
+            }
         }
-        self.threads.set_active(incoming.as_ptr());
-        if state.stack_base != 0 {
-            self.rt.heap_mut().set_stack_base(state.stack_base);
-        }
-        if let Some(engine) = self.jit {
-            // SAFETY: a registered engine lives as long as this interpreter.
-            unsafe { engine.as_ref() }.switch_thread_words(out_words, &mut state.jit_words);
-        }
-        self.refresh_dispatch();
-        crate::trace::after_switch_in(self);
+    }
+
+    /// The shared epoch for work scoped to one GIL holder.
+    pub const fn thread_switch_epoch(&self) -> u64 {
+        self.shared.get().threads.epoch()
     }
 
     /// The registered thread states other than the running one (each parked: only the GIL
-    /// holder touches their saved fields).
+    /// holder inspects or updates their local fields).
     pub(crate) fn parked_thread_states(&self) -> Vec<NonNull<ThreadState>> {
-        let active = self.threads.active();
+        let active = self.shared.get().threads.active();
         let mut parked = Vec::new();
-        let mut state = self.threads.head();
+        let mut state = self.shared.get().threads.head();
         while !state.is_null() {
             if state != active {
                 parked.extend(NonNull::new(state));
             }
             // SAFETY: registered states are live while registered.
-            state = unsafe { (*state).next };
+            state = unsafe { (*state).next() };
         }
         parked
-    }
-
-    /// Exchanges the active slot's per-thread fields with `state`'s saved copies
-    /// (docs/design/threads.md §3.2).
-    const fn exchange_thread_fields(&mut self, state: &mut ThreadState) {
-        self.rt.th.swap_thread_part(&mut state.saved_th);
-        self.rt.swap_local(&mut state.saved_rt);
-        let saved = &mut state.saved_vm;
-        saved.exc_top = self.exc_top.replace(saved.exc_top);
-        core::mem::swap(&mut self.async_exc, &mut saved.async_exc);
-        core::mem::swap(&mut self.last_annotated, &mut saved.last_annotated);
-        core::mem::swap(&mut self.asyncgen_firstiter, &mut saved.asyncgen_firstiter);
-        core::mem::swap(&mut self.asyncgen_finalizer, &mut saved.asyncgen_finalizer);
-        core::mem::swap(&mut self.driver_native_sp, &mut saved.driver_native_sp);
-        core::mem::swap(
-            &mut self.recording_suspended,
-            &mut saved.recording_suspended,
-        );
-        core::mem::swap(&mut self.jit_stepping, &mut saved.jit_stepping);
-        core::mem::swap(&mut self.deopt_rng, &mut saved.deopt_rng);
-        core::mem::swap(&mut self.trace, &mut saved.trace);
-        core::mem::swap(
-            &mut self.collections_suppressed,
-            &mut saved.collections_suppressed,
-        );
     }
 
     /// Replaces the dispatch table (D6): tracing hooks, profilers and the step-reenter mode
@@ -1282,18 +1456,26 @@ impl VmThread {
 
     /// Suspends the JIT engine's active recording, if any (a `--record` text recording is
     /// left alone), for a nested activation: the normal dispatch state is installed until
-    /// [`Self::resume_jit_recording`]. True when it suspended one.
+    /// [`Self::resume_jit_recording`]. True when it suspended one. Every nested driver
+    /// entry calls it, so the no-recording case is one inlined test.
+    #[inline(always)]
     pub(crate) fn suspend_jit_recording(&mut self) -> bool {
-        let Some(engine) = self.jit else {
+        self.recording() && self.suspend_active_recording()
+    }
+
+    /// [`Self::suspend_jit_recording`] while this thread records.
+    #[inline(never)]
+    fn suspend_active_recording(&mut self) -> bool {
+        let Some(engine) = self.shared.get_mut().jit else {
             return false;
         };
         // SAFETY: a registered engine lives as long as this thread.
         let sink = unsafe { engine.as_ref() }.record_sink();
         let records = sink.is_some_and(|sink| !sink.follows_nested());
-        if !self.recording() || !records || self.hot.recording() {
+        if !records || self.shared.get_mut().hot.recording() {
             return false;
         }
-        self.recording_suspended += 1;
+        self.local.recording_suspended += 1;
         self.refresh_dispatch();
         true
     }
@@ -1301,7 +1483,7 @@ impl VmThread {
     /// Ends a suspension of [`Self::suspend_jit_recording`]: the recording dispatch state is
     /// installed again if the recording is still active.
     pub(crate) fn resume_jit_recording(&mut self) {
-        self.recording_suspended = self.recording_suspended.saturating_sub(1);
+        self.local.recording_suspended = self.local.recording_suspended.saturating_sub(1);
         self.refresh_dispatch();
     }
 
@@ -1313,14 +1495,14 @@ impl VmThread {
     /// a running `match` driver leaves at its next out-of-line step and re-enters with the
     /// new key.
     pub(crate) fn refresh_dispatch(&mut self) {
-        let config = self.config;
-        let tracing = self.trace.active();
-        let jit_records = self.recording_suspended == 0
-            && self.jit.is_some_and(|engine| {
+        let config = self.shared.get_mut().config;
+        let tracing = self.local.trace.active();
+        let jit_records = self.local.recording_suspended == 0
+            && self.shared.get_mut().jit.is_some_and(|engine| {
                 // SAFETY: a registered engine lives as long as this thread.
                 unsafe { engine.as_ref() }.record_sink().is_some()
             });
-        let recording = !tracing && (self.hot.recording() || jit_records);
+        let recording = !tracing && (self.shared.get_mut().hot.recording() || jit_records);
         self.baseline_allowed = !tracing && !recording;
         self.table = if tracing {
             TRACING
@@ -1359,7 +1541,7 @@ impl VmThread {
         if on {
             crate::record::abort(self, "tracing started");
         }
-        if let Some(engine) = self.jit {
+        if let Some(engine) = self.shared.get_mut().jit {
             // SAFETY: a registered engine lives as long as this thread; its methods take
             // `&self` and may be called with the thread borrowed (`jit_api` module docs).
             let engine = unsafe { engine.as_ref() };
@@ -1379,8 +1561,8 @@ impl VmThread {
         // The thread owns the allocation from here on; `drop_jit_engine` turns it back into the
         // box and frees it.
         let engine = NonNull::from(Box::leak(engine));
-        self.jit = Some(engine);
-        if self.trace.active() {
+        self.shared.get_mut().jit = Some(engine);
+        if self.local.trace.active() {
             // SAFETY: the engine was just registered and lives as long as this thread.
             unsafe { engine.as_ref() }.inhibit(self);
         }
@@ -1397,12 +1579,12 @@ impl VmThread {
     /// thread is dropped or another engine is registered.
     #[inline]
     pub const fn jit_engine_ptr(&self) -> Option<NonNull<dyn JitEngine>> {
-        self.jit
+        self.shared.get().jit
     }
 
     /// Flushes and frees the registered engine, if any.
     fn drop_jit_engine(&mut self) {
-        if let Some(engine) = self.jit.take() {
+        if let Some(engine) = self.shared.get_mut().jit.take() {
             // SAFETY: the pointer came from `Box::into_raw` in `set_jit_engine` and is dropped
             // once, here; nothing else holds it now that the field is cleared.
             let engine = unsafe { Box::from_raw(engine.as_ptr()) };
@@ -1414,23 +1596,26 @@ impl VmThread {
     /// ([`crate::code::materialise`]) raise `MemoryError` as a failed allocation would: the
     /// testing hook for that path (no allocation can be made to fail on demand otherwise).
     pub const fn fail_next_materialisation(&mut self) {
-        self.fail_materialise = true;
+        self.shared.get_mut().fail_materialise = true;
     }
 
     /// Consumes [`Self::fail_next_materialisation`]'s request.
     pub(crate) const fn take_materialise_failure(&mut self) -> bool {
-        replace(&mut self.fail_materialise, false)
+        replace(&mut self.shared.get_mut().fail_materialise, false)
     }
 
     /// Hot-counter trips so far: `(loop trips, function-entry trips)`.
     pub const fn hot_trips(&self) -> (u64, u64) {
-        (self.hot.loop_trips, self.hot.entry_trips)
+        (
+            self.shared.get().hot.loop_trips,
+            self.shared.get().hot.entry_trips,
+        )
     }
 
     /// Creates (truncates) `path` and makes it the `--record=FILE` output; `OSError` when it
     /// cannot be created. Only meaningful with [`Record::File`].
     pub fn set_record_file(&mut self, path: &str) -> PyResult<()> {
-        let Some(recorder) = self.hot.recorder.as_mut() else {
+        let Some(recorder) = self.shared.get_mut().hot.recorder.as_mut() else {
             return Ok(());
         };
         recorder.open_file(path).map_err(|error| {
@@ -1444,7 +1629,9 @@ impl VmThread {
     /// The recorder text written so far under [`Record::Buffer`], emptied; empty in every
     /// other mode.
     pub fn take_recording(&mut self) -> String {
-        self.hot
+        self.shared
+            .get_mut()
+            .hot
             .recorder
             .as_mut()
             .map_or_default(|recorder| recorder.take_buffer())
@@ -1455,8 +1642,8 @@ impl VmThread {
         code::load(self, unit)
     }
 
-    /// Loads the root unit of a code cache blob (and its nested units) as a `Code` object.
-    pub fn load_blob(&mut self, blob: &compiler::cache::Blob) -> PyResult<Gc<Code>> {
+    /// Loads the root of a code cache blob, leaving its children deferred.
+    pub fn load_blob(&mut self, blob: compiler::cache::Blob) -> PyResult<Gc<Code>> {
         code::load_blob(self, blob)
     }
 
@@ -1484,23 +1671,23 @@ impl VmThread {
     /// The `builtins` dict functions fall back to, or `None` before the builtins crate ran.
     #[inline]
     pub const fn builtins(&self) -> Value {
-        self.builtins
+        self.shared.get().builtins
     }
 
     /// Installs the `builtins` dict.
     pub const fn set_builtins(&mut self, builtins: Value) {
-        self.builtins = builtins;
+        self.shared.get_mut().builtins = builtins;
     }
 
     /// `sys.modules`, or `None` before the import system ran.
     #[inline]
     pub const fn modules(&self) -> Value {
-        self.modules
+        self.shared.get().modules
     }
 
     /// Installs `sys.modules`.
     pub const fn set_modules(&mut self, modules: Value) {
-        self.modules = modules;
+        self.shared.get_mut().modules = modules;
     }
 
     /// The interpreter's own `sys` module (`None` until the builtins crate installs it):
@@ -1508,54 +1695,54 @@ impl VmThread {
     /// interpreter state even after `sys.modules['sys']` is deleted or replaced.
     #[inline]
     pub const fn sys_module(&self) -> Value {
-        self.sys_module
+        self.shared.get().sys_module
     }
 
     /// Records the canonical `sys` module (once, at install).
     #[inline]
     pub const fn set_sys_module(&mut self, module: Value) {
-        self.sys_module = module;
+        self.shared.get_mut().sys_module = module;
     }
 
     /// The object `Constant::Intrinsic(intrinsic)` materialises to; `UNBOUND` until
     /// installed.
     #[inline]
     pub const fn intrinsic(&self, intrinsic: Intrinsic) -> Value {
-        self.intrinsics[intrinsic_index(intrinsic)]
+        self.shared.get().intrinsics[intrinsic_index(intrinsic)]
     }
 
     /// Installs the object for an intrinsic (the builtins crate does, for all but
     /// `StopAsyncIteration`, before any code is loaded).
     pub const fn set_intrinsic(&mut self, intrinsic: Intrinsic, value: Value) {
-        self.intrinsics[intrinsic_index(intrinsic)] = value;
+        self.shared.get_mut().intrinsics[intrinsic_index(intrinsic)] = value;
     }
 
     /// The object `LOAD_COMMON_CONST` loads for `id`; `UNBOUND` until installed.
     #[inline]
     pub const fn common_const(&self, id: CommonConst) -> Value {
-        self.common[id as usize]
+        self.shared.get().common[id as usize]
     }
 
     /// Installs a common constant (the builtins crate installs `all` and `any`).
     pub const fn set_common_const(&mut self, id: CommonConst, value: Value) {
-        self.common[id as usize] = value;
+        self.shared.get_mut().common[id as usize] = value;
     }
 
     /// Installs the hook that runs Python signal handlers when `POLL_SIGNAL` is set.
     pub const fn set_signal_hook(&mut self, hook: Option<SignalHook>) {
-        self.signal_hook = hook;
+        self.shared.get_mut().signal_hook = hook;
     }
 
     /// Installs the hook [`Self::schedule_interrupt`] calls (the `signal` module's).
     pub const fn set_interrupt_hook(&mut self, hook: Option<InterruptHook>) {
-        self.interrupt_hook = hook;
+        self.shared.get_mut().interrupt_hook = hook;
     }
 
     /// Makes `signum`'s Python handler pending for the main thread's next poll, as if the signal
     /// arrived, without running it (`PyErr_SetInterruptEx`); ignored and default dispositions
     /// do nothing, and so does an interpreter without a `signal` module.
     pub fn schedule_interrupt(&mut self, signum: i32) -> PyResult<()> {
-        match self.interrupt_hook {
+        match self.shared.get_mut().interrupt_hook {
             Some(hook) => hook(self, signum),
             None => Ok(()),
         }
@@ -1563,7 +1750,7 @@ impl VmThread {
 
     /// Delivers `exception` (an instance) to be raised at this thread's next poll.
     pub fn request_async_exception(&mut self, exception: Value) {
-        self.async_exc = exception;
+        self.local.async_exc = exception;
         self.rt.th.request_poll(Thread::POLL_ASYNC_EXC);
     }
 
@@ -1600,15 +1787,14 @@ impl VmThread {
         let Some(state) = self.thread_state_of(ident).filter(|_| ident != 0) else {
             return false;
         };
-        if state.as_ptr() == self.threads.active() {
-            self.async_exc = pending;
-            self.rt.th.request_poll(Thread::POLL_ASYNC_EXC);
-        } else {
-            // SAFETY: the state is registered and parked (not active), and only the GIL
-            // holder, this thread, touches a parked state's saved fields.
-            unsafe {
-                (*state.as_ptr()).saved_vm.async_exc = pending;
-                (*state.as_ptr()).saved_poll |= Thread::POLL_ASYNC_EXC;
+        // SAFETY: the target is registered; its VM fields are idle or belong to this caller.
+        unsafe {
+            let dest = ThreadState::context(state.as_ptr());
+            (*dest).local.async_exc = pending;
+            if pending.is_none() {
+                (*dest).rt.th.clear_poll(Thread::POLL_ASYNC_EXC);
+            } else {
+                (*dest).rt.th.request_poll(Thread::POLL_ASYNC_EXC);
             }
         }
         true
@@ -1624,9 +1810,9 @@ impl VmThread {
     /// A fresh `Function.version` tag; 0 once the counter is exhausted ("never cache").
     pub const fn new_function_version(&mut self) -> u32 {
         // Never `u32::MAX` (`quicken::POISON`): after `u32::MAX - 1` every version is 0.
-        let version = self.next_function_version;
+        let version = self.shared.get_mut().next_function_version;
         if version != 0 {
-            self.next_function_version = if version >= u32::MAX - 1 {
+            self.shared.get_mut().next_function_version = if version >= u32::MAX - 1 {
                 0
             } else {
                 version + 1
@@ -1637,7 +1823,7 @@ impl VmThread {
 
     /// `sys.exception()`: the first non-`None` handled exception from the top down.
     pub const fn handled_exception(&self) -> Value {
-        let mut entry = self.exc_top.get();
+        let mut entry = self.local.exc_top.get();
         while !entry.is_null() {
             // SAFETY: linked entries live in this state or in running generators.
             let current = unsafe { &*entry };
@@ -1653,32 +1839,34 @@ impl VmThread {
     #[inline]
     pub const fn top_handled(&self) -> Value {
         // SAFETY: the top entry is linked, hence live.
-        unsafe { &*self.exc_top.get() }.value()
+        unsafe { &*self.local.exc_top.get() }.value()
     }
 
     /// Replaces the top entry's value (`EXC_ENTER`, `EXC_LEAVE`).
     #[inline]
     pub fn set_top_handled(&self, value: Value) {
         // SAFETY: as above.
-        unsafe { &*self.exc_top.get() }.set(&self.rt, value);
+        unsafe { &*self.local.exc_top.get() }.set(&self.rt, value);
     }
 
     /// Links `entry` on top of the handled-exception stack (a generator starts running).
     ///
     /// # Safety
     /// `entry` is unlinked and stays at its address until [`Self::pop_handled`] unlinks it.
+    #[inline(always)]
     pub unsafe fn push_handled(&self, entry: &ExcEntry) {
-        entry.previous.set(self.exc_top.get());
-        self.exc_top.set(entry);
+        entry.previous.set(self.local.exc_top.get());
+        self.local.exc_top.set(entry);
     }
 
     /// Unlinks the top entry, which must be `entry` (a generator suspends or finishes).
+    #[inline(always)]
     pub fn pop_handled(&self, entry: &ExcEntry) {
         debug_assert!(
-            ptr::eq(self.exc_top.get(), entry),
+            ptr::eq(self.local.exc_top.get(), entry),
             "handled-exception stack out of order"
         );
-        self.exc_top.set(entry.previous.get());
+        self.local.exc_top.set(entry.previous.get());
         entry.previous.set(null());
     }
 
@@ -1694,34 +1882,34 @@ impl VmThread {
     /// than being raised anew: the unwinder records traceback entries for it but does not
     /// set its `__context__` (`RERAISE`, `throw()` into a generator).
     pub fn raise_propagating(&mut self, exception: Value) -> Raised {
-        self.last_annotated = exception;
+        self.local.last_annotated = exception;
         self.rt.raise_value(exception)
     }
 
     /// The exception the unwinder last chained ([`Self::raise_propagating`]).
     #[inline]
     pub const fn last_annotated(&self) -> Value {
-        self.last_annotated
+        self.local.last_annotated
     }
 
     /// Records the exception the unwinder chained, or `None` once a handler took it.
     #[inline]
     pub const fn set_last_annotated(&mut self, exception: Value) {
-        self.last_annotated = exception;
+        self.local.last_annotated = exception;
     }
 
     /// `sys.get_asyncgen_hooks()`: `(firstiter, finalizer)`, each `None` when unset.
     #[inline]
     pub const fn asyncgen_hooks(&self) -> (Value, Value) {
-        (self.asyncgen_firstiter, self.asyncgen_finalizer)
+        (self.local.asyncgen_firstiter, self.local.asyncgen_finalizer)
     }
 
     /// `sys.set_asyncgen_hooks()`: stores both hooks (the caller validated them and kept the
     /// current value of any argument not given).
     #[inline]
     pub const fn set_asyncgen_hooks(&mut self, firstiter: Value, finalizer: Value) {
-        self.asyncgen_firstiter = firstiter;
-        self.asyncgen_finalizer = finalizer;
+        self.local.asyncgen_firstiter = firstiter;
+        self.local.asyncgen_finalizer = finalizer;
     }
 
     /// The value native-module state `key` holds on this thread: `Value::UNBOUND` until
@@ -1734,9 +1922,9 @@ impl VmThread {
         };
         let table = if key.is_per_thread() {
             // SAFETY: the running thread's state is registered while it runs Python.
-            unsafe { &(*self.threads.active()).states }
+            unsafe { &(*self.shared.get().threads.active()).states }
         } else {
-            &self.states
+            &self.shared.get().states
         };
         table.get(slot).copied().unwrap_or(Value::UNBOUND)
     }
@@ -1749,9 +1937,9 @@ impl VmThread {
         let table = if key.is_per_thread() {
             // SAFETY: the running thread's state is registered while it runs Python, and only
             // the GIL holder touches its table.
-            unsafe { &mut (*self.threads.active()).states }
+            unsafe { &mut (*self.shared.get_mut().threads.active()).states }
         } else {
-            &mut self.states
+            &mut self.shared.get_mut().states
         };
         if table.len() <= slot {
             table.resize(slot + 1, Value::UNBOUND);
@@ -1762,30 +1950,40 @@ impl VmThread {
     /// Installs the warnings machinery behind [`Self::warn`] (the builtins crate's `_warnings`),
     /// or removes it.
     pub const fn set_warning_hook(&mut self, hook: Option<WarningHook>) {
-        self.warning_hook = hook;
+        self.shared.get_mut().warning_hook = hook;
     }
 
     /// Installs the audit machinery behind [`Self::audit`] (the builtins crate's
     /// `sys.audit`/`sys.addaudithook` runtime), or removes it.
     pub const fn set_audit_hook(&mut self, hook: Option<AuditHook>) {
-        self.audit_hook = hook;
+        self.shared.get_mut().audit_hook = hook;
+    }
+
+    /// Records that an audit callback is installed and can observe imports.
+    pub const fn mark_audit_callbacks(&mut self) {
+        self.shared.get_mut().audit_callbacks = true;
+    }
+
+    /// Whether audit callbacks can observe imports.
+    pub(crate) const fn has_audit_callbacks(&self) -> bool {
+        self.shared.get().audit_callbacks
     }
 
     /// Installs the function-watcher dispatcher ([`function::notify`]), or removes it.
     pub const fn set_function_watch_hook(&mut self, hook: Option<function::FunctionWatchHook>) {
-        self.function_watch_hook = hook;
+        self.shared.get_mut().function_watch_hook = hook;
     }
 
     /// The installed function-watcher dispatcher, if any.
     #[inline(always)]
     pub const fn function_watch_hook(&self) -> Option<function::FunctionWatchHook> {
-        self.function_watch_hook
+        self.shared.get().function_watch_hook
     }
 
     /// The installed audit machinery, if any.
     #[inline]
     pub const fn audit_hook(&self) -> Option<AuditHook> {
-        self.audit_hook
+        self.shared.get().audit_hook
     }
 
     /// Raises an audit event from Rust: CPython's `PySys_Audit(event, args)`. Without an
@@ -1794,7 +1992,7 @@ impl VmThread {
     /// caller does.
     #[inline]
     pub fn audit(&mut self, event: &str, args: &[Value]) -> PyResult<()> {
-        match self.audit_hook {
+        match self.shared.get_mut().audit_hook {
             Some(hook) => hook(self, event, args),
             None => Ok(()),
         }
@@ -1803,7 +2001,7 @@ impl VmThread {
     /// Installs the warnings machinery behind [`Self::warn_with_source`] (`_warnings.warn`
     /// with `source=`), or removes it.
     pub const fn set_sourced_warning_hook(&mut self, hook: Option<SourcedWarningHook>) {
-        self.sourced_warning_hook = hook;
+        self.shared.get_mut().sourced_warning_hook = hook;
     }
 
     /// Issues a warning with a source object: CPython's `PyErr_ResourceWarning` /
@@ -1817,7 +2015,7 @@ impl VmThread {
         stacklevel: usize,
         source: Value,
     ) -> PyResult<()> {
-        match self.sourced_warning_hook {
+        match self.shared.get_mut().sourced_warning_hook {
             Some(hook) => hook(self, category, message, stacklevel, source),
             None => self.warn(category, message, stacklevel),
         }
@@ -1831,7 +2029,7 @@ impl VmThread {
     /// caller propagates it or reports it as unraisable, as CPython's caller would. Without
     /// an installed hook nothing happens and the result is `Ok`.
     pub fn warn(&mut self, category: Value, message: &str, stacklevel: usize) -> PyResult<()> {
-        match self.warning_hook {
+        match self.shared.get_mut().warning_hook {
             Some(hook) => hook(self, category, message, stacklevel),
             None => Ok(()),
         }
@@ -1841,24 +2039,24 @@ impl VmThread {
     /// `Context.run` of a Python function then runs it as a `CONT_CONTEXT` frame of the
     /// caller's driver.
     pub const fn set_context_hooks(&mut self, hooks: crate::frame::ContextHooks) {
-        self.context_hooks = Some(hooks);
+        self.shared.get_mut().context_hooks = Some(hooks);
     }
 
     /// `contextvars`' `Context.run` entry points, once installed.
     pub const fn context_hooks(&self) -> Option<crate::frame::ContextHooks> {
-        self.context_hooks
+        self.shared.get().context_hooks
     }
 
     /// Installs the native asyncio's task-step protocol (`_asyncio`, ADR 0121): a
     /// `CALL_EX` of `Context.run` of a task step then resumes the coroutine in the caller's
     /// driver.
     pub const fn set_task_step_hooks(&mut self, hooks: crate::generator::TaskStepHooks) {
-        self.task_step_hooks = Some(hooks);
+        self.shared.get_mut().task_step_hooks = Some(hooks);
     }
 
     /// The native asyncio's task-step protocol, once `_asyncio` installed it.
     pub const fn task_step_hooks(&self) -> Option<crate::generator::TaskStepHooks> {
-        self.task_step_hooks
+        self.shared.get().task_step_hooks
     }
 
     /// Installs (or removes) the hook that hears about automatic collections (`gc.callbacks`).
@@ -1871,22 +2069,22 @@ impl VmThread {
     /// current statistics, so earlier collections are never reported. The hook reports its
     /// own errors; an exception it leaves pending is discarded.
     pub fn set_collection_hook(&mut self, hook: Option<CollectionHook>) {
-        self.collection_hook = hook;
-        self.collection_pending = None;
-        self.collection_baseline = *self.rt.heap().stats();
+        self.shared.get_mut().collection_hook = hook;
+        self.shared.get_mut().collection_pending = None;
+        self.shared.get_mut().collection_baseline = self.rt.heap().stats();
     }
 
     /// The statistics the previous hook call (or the hook's installation) saw: the start of
     /// the delta the current call reports.
     pub const fn collection_baseline(&self) -> &HeapStats {
-        &self.collection_baseline
+        &self.shared.get().collection_baseline
     }
 
     /// Stops (`true`) or resumes (`false`) recording collections for the collection hook;
     /// collection itself is unaffected. `gc.collect()` brackets its explicit collection with
     /// it. A collection that happens while suppressed is never reported.
     pub const fn suppress_collection_notifications(&mut self, suppressed: bool) {
-        self.collections_suppressed = suppressed;
+        self.local.collections_suppressed = suppressed;
     }
 
     /// Collects the young generation and runs the finalizers it queued, as CPython's reference
@@ -1899,31 +2097,31 @@ impl VmThread {
     /// # Errors
     /// What servicing the collector's queues raises.
     pub fn finalize_dropped_young(&mut self, floor: *const u8) -> PyResult<()> {
-        let suppressed = self.collections_suppressed;
-        self.collections_suppressed = true;
+        let suppressed = self.local.collections_suppressed;
+        self.local.collections_suppressed = true;
         self.rt.heap_mut().collect_young_with_native_floor(floor);
-        if self.collection_hook.is_some() {
-            self.collection_baseline = *self.rt.heap().stats();
+        if self.shared.get_mut().collection_hook.is_some() {
+            self.shared.get_mut().collection_baseline = self.rt.heap().stats();
         }
-        self.collections_suppressed = suppressed;
+        self.local.collections_suppressed = suppressed;
         self.service_collector_queues()
     }
 
     /// Calls the collection hook with the recorded snapshot, if any.
     fn deliver_collections(&mut self) {
-        let Some(hook) = self.collection_hook else {
+        let Some(hook) = self.shared.get_mut().collection_hook else {
             return;
         };
-        let Some(snapshot) = self.collection_pending.take() else {
+        let Some(snapshot) = self.shared.get_mut().collection_pending.take() else {
             return;
         };
-        let suppressed = replace(&mut self.collections_suppressed, true);
+        let suppressed = replace(&mut self.local.collections_suppressed, true);
         hook(self, &snapshot);
-        self.collections_suppressed = suppressed;
+        self.local.collections_suppressed = suppressed;
         if self.rt.is_pending() {
             self.rt.clear_exception();
         }
-        self.collection_baseline = snapshot;
+        self.shared.get_mut().collection_baseline = snapshot;
     }
 
     /// Registers `hook` to run when the program ends ([`crate::program::run_file`] runs the
@@ -1936,7 +2134,7 @@ impl VmThread {
     /// unless a panic is unwinding; cleanup that must happen even then belongs in
     /// [`Self::at_teardown`].
     pub fn at_exit(&mut self, hook: ExitHook) {
-        self.exit_hooks.push(hook);
+        self.shared.get_mut().exit_hooks.push(hook);
     }
 
     /// `sys.is_finalizing()`: true once [`crate::program::run_file`] has run the exit hooks,
@@ -1944,12 +2142,12 @@ impl VmThread {
     /// As in CPython 3.14.6, the exit hooks themselves (`atexit` callbacks) still see
     /// `False`.
     pub const fn is_finalizing(&self) -> bool {
-        self.finalizing
+        self.shared.get().finalizing
     }
 
     /// Marks the interpreter as finalizing (see [`Self::is_finalizing`]).
     pub(crate) const fn set_finalizing(&mut self) {
-        self.finalizing = true;
+        self.shared.get_mut().finalizing = true;
     }
 
     /// Registers native-only cleanup to run when this thread is dropped.
@@ -1960,12 +2158,12 @@ impl VmThread {
     /// heap staying consistent: they exist to undo process-global registrations that point
     /// into this thread (a signal handler's pointer to the poll word, …).
     pub fn at_teardown(&mut self, hook: TeardownHook) {
-        self.teardown_hooks.push(hook);
+        self.shared.get_mut().teardown_hooks.push(hook);
     }
 
     /// Runs and removes the exit hooks (see [`Self::at_exit`]).
     pub fn run_exit_hooks(&mut self) {
-        while let Some(hook) = self.exit_hooks.pop() {
+        while let Some(hook) = self.shared.get_mut().exit_hooks.pop() {
             hook(self);
             if self.rt.is_pending() {
                 self.rt.clear_exception();
@@ -1976,18 +2174,18 @@ impl VmThread {
     /// Registers the initialiser of native module `name` (replacing an earlier one). The table
     /// is Rust-only: the import system calls the entry when `name` is first imported.
     pub fn register_native_initializer(&mut self, name: &'static str, entry: NativeModule) {
-        self.native_modules.insert(name, entry);
+        self.shared.get_mut().native_modules.insert(name, entry);
     }
 
     /// The initialiser registered for native module `name`.
     pub fn native_initializer(&self, name: &str) -> Option<NativeModule> {
-        self.native_modules.get(name).copied()
+        self.shared.get().native_modules.get(name).copied()
     }
 
     /// The names of the registered native modules in sorted order
     /// (`sys.builtin_module_names`).
     pub fn native_initializer_names(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.native_modules.keys().copied()
+        self.shared.get().native_modules.keys().copied()
     }
 
     /// Registers `ty` under `key` for this thread, replacing an earlier registration
@@ -1996,18 +2194,21 @@ impl VmThread {
     /// per type.
     pub fn register_type(&mut self, key: &'static TypeKey, ty: Gc<Type>) {
         let slot = key.assign_slot();
-        if self.types.len() <= slot {
-            self.types.resize(slot + 1, Value::NONE);
+        if self.shared.get_mut().types.len() <= slot {
+            self.shared.get_mut().types.resize(slot + 1, Value::NONE);
         }
-        let earlier = self.types[slot];
+        let earlier = self.shared.get_mut().types[slot];
         let value = ty.value(&self.rt);
-        if self.native_reinit > 0 && !earlier.is_none() && earlier != value {
+        if self.shared.get_mut().native_reinit > 0 && !earlier.is_none() && earlier != value {
             // A module initialized again keeps the types its natives recognise older objects
             // by; `init_native` puts the kept type where the module exposes the new one.
-            self.superseded_types.extend([value, earlier]);
+            self.shared
+                .get_mut()
+                .superseded_types
+                .extend([value, earlier]);
             return;
         }
-        self.types[slot] = value;
+        self.shared.get_mut().types[slot] = value;
     }
 
     /// Runs the initializer of the native module `name` (a multi-phase `create_builtin`).
@@ -2023,20 +2224,20 @@ impl VmThread {
     /// # Errors
     /// What the initializer raises.
     pub fn init_native(&mut self, name: &str, init: NativeInit) -> PyResult<Value> {
-        if !self.natives_initialized.contains(name) {
+        if !self.shared.get_mut().natives_initialized.contains(name) {
             let module = init(self)?;
-            if let Some((&key, _)) = self.native_modules.get_key_value(name) {
-                self.natives_initialized.insert(key);
+            if let Some((&key, _)) = self.shared.get_mut().native_modules.get_key_value(name) {
+                self.shared.get_mut().natives_initialized.insert(key);
             }
             return Ok(module);
         }
-        let mark = self.superseded_types.len();
-        self.native_reinit += 1;
+        let mark = self.shared.get_mut().superseded_types.len();
+        self.shared.get_mut().native_reinit += 1;
         let result = init(self);
-        self.native_reinit -= 1;
+        self.shared.get_mut().native_reinit -= 1;
         let adopted =
             result.and_then(|module| self.adopt_kept_types(module, mark).map(|()| module));
-        self.superseded_types.truncate(mark);
+        self.shared.get_mut().superseded_types.truncate(mark);
         adopted
     }
 
@@ -2049,7 +2250,7 @@ impl VmThread {
         let namespace = module::namespace(module);
         let mut cursor = 0;
         while let Some((key, value)) = dict::next_item(namespace, &mut cursor) {
-            let kept = self.superseded_types[mark..]
+            let kept = self.shared.get_mut().superseded_types[mark..]
                 .as_chunks::<2>()
                 .0
                 .iter()
@@ -2067,13 +2268,7 @@ impl VmThread {
     /// one atomic load and one indexed load.
     #[inline]
     pub fn registered_type(&self, key: &'static TypeKey) -> Option<Gc<Type>> {
-        let value = *self.types.get(key.slot()?)?;
-        if value.is_none() {
-            return None;
-        }
-        // SAFETY: the table holds only type objects or `None`, and it is a root, so the type
-        // is live.
-        Some(unsafe { Gc::from_header(NonNull::new_unchecked(value.as_ptr::<GcHeader>())) })
+        self.shared.get().registered_type(key)
     }
 
     /// True when `value`'s type is exactly the type registered under `key` (false before the
@@ -2092,12 +2287,15 @@ impl VmThread {
     /// by the poll service, by `gc.collect()` after its collection, and at exit. Must be called
     /// with no exception pending; a nested call returns at once (the outer one drains).
     pub fn service_collector_queues(&mut self) -> PyResult<()> {
-        if self.servicing_queues {
+        if self.shared.get().servicing_queues {
             return Ok(());
         }
-        self.servicing_queues = true;
-        self.queued_collections = 0;
-        self.gc_frame = self.rt.th.base;
+        self.shared.get_mut().servicing_queues = true;
+        self.shared
+            .get_mut()
+            .change_shared_poll(0, Thread::POLL_WEAKREF | Thread::POLL_QUEUES_DUE);
+        self.shared.get_mut().queued_collections = 0;
+        self.shared.get_mut().gc_frame = self.rt.th.base;
         self.rt.service_weakref_callbacks();
         while let Some(object) = self.rt.heap_mut().pop_finalizer() {
             // The popped object stays alive through this local (conservative stack scan).
@@ -2125,8 +2323,8 @@ impl VmThread {
             self.rt.service_weakref_callbacks();
         }
         self.rt.service_capi();
-        self.servicing_queues = false;
-        self.gc_frame = null_mut();
+        self.shared.get_mut().servicing_queues = false;
+        self.shared.get_mut().gc_frame = null_mut();
         Ok(())
     }
 
@@ -2139,25 +2337,40 @@ impl VmThread {
     /// constant or a registered root.
     #[inline]
     pub const fn driver_native_sp(&self) -> *const u8 {
-        self.driver_native_sp
+        self.local.driver_native_sp
+    }
+
+    /// The current driver floor, or null if a compiled trace could have roots below it.
+    ///
+    /// A non-null result does not certify a call path; the caller still must prove the
+    /// driver-floor rooting invariant for the portion of the native stack it skips.
+    pub fn untraced_driver_native_sp(&self) -> *const u8 {
+        if self.jit_engine_ptr().is_some_and(|engine| {
+            // SAFETY: the installed engine lives until this VM drops or replaces it.
+            unsafe { engine.as_ref() }.has_running_trace()
+        }) {
+            null()
+        } else {
+            self.driver_native_sp()
+        }
     }
 
     /// Replaces the driver floor, returning the previous one (`frame::run_nested`).
     pub(crate) const fn swap_driver_native_sp(&mut self, floor: *const u8) -> *const u8 {
-        replace(&mut self.driver_native_sp, floor)
+        replace(&mut self.local.driver_native_sp, floor)
     }
 
     /// Installs the routine that flushes the standard streams (the I/O layer's
     /// `sys.stdout`/`sys.stderr` buffers), run at CPython's flush points by
     /// [`Self::flush_std_streams`].
     pub const fn set_flush_hook(&mut self, hook: Option<ExitHook>) {
-        self.flush_hook = hook;
+        self.shared.get_mut().flush_hook = hook;
     }
 
     /// Flushes the standard streams: the flush hook (if installed; an exception it leaves is
     /// discarded), then Rust's own stdout and stderr.
     pub fn flush_std_streams(&mut self) {
-        if let Some(hook) = self.flush_hook {
+        if let Some(hook) = self.shared.get_mut().flush_hook {
             hook(self);
             if self.rt.is_pending() {
                 self.rt.clear_exception();
@@ -2220,9 +2433,10 @@ impl VmThread {
     /// Allocates nothing on the Python heap.
     fn exit_order(&self) -> ExitOrder {
         let mut order = ExitOrder::default();
-        let sys = Gc::<module::Module>::downcast(self.sys_module).map(module::namespace);
-        let builtins = Gc::<Dict>::downcast(self.builtins);
-        if let Some(modules) = Gc::<Dict>::downcast(self.modules) {
+        let sys =
+            Gc::<module::Module>::downcast(self.shared.get().sys_module).map(module::namespace);
+        let builtins = Gc::<Dict>::downcast(self.shared.get().builtins);
+        if let Some(modules) = Gc::<Dict>::downcast(self.shared.get().modules) {
             order.fence.push(modules.header_ptr());
             let mut cursor = 0;
             while let Some((_, value)) = dict::next_item(modules, &mut cursor) {
@@ -2261,7 +2475,8 @@ impl VmThread {
     /// writes nothing and the default unraisable hook stays silent, as in CPython once its
     /// shutdown cleared `sys`.
     fn drop_sys_streams(&mut self) {
-        let Some(sys) = Gc::<module::Module>::downcast(self.sys_module).map(module::namespace)
+        let Some(sys) =
+            Gc::<module::Module>::downcast(self.shared.get_mut().sys_module).map(module::namespace)
         else {
             return;
         };
@@ -2284,10 +2499,18 @@ impl VmThread {
     /// The `--gc-stats` line on stderr, when that mode is on (the harness parses it):
     /// `gc-stats minor=N major=N slices=N promoted=N peak_committed_bytes=N max_pause_us=N
     /// total_pause_us=N pause_histogram=N,N,…` (bucket `i`: pauses of `2**i` to `2**(i+1)`
-    /// microseconds).
+    /// microseconds). Also reports whether a configured `--gc-at` trigger ran.
     pub fn print_gc_stats(&self) {
-        if self.config.gc_stats {
-            eprintln!("{}", gc_stats_line(self.rt.heap().stats()));
+        if self.shared.get().config.gc_stats {
+            let heap = self.rt.heap();
+            let stats = heap.stats();
+            eprintln!("{}", gc_stats_line(&stats));
+            if let Some((ordinal, fired)) = heap.collect_at_status() {
+                eprintln!(
+                    "gc-at ordinal={ordinal} allocations={} fired={fired}",
+                    stats.objects_allocated
+                );
+            }
         }
     }
 
@@ -2298,9 +2521,13 @@ impl VmThread {
         // collection run here may raise them again. `POLL_REMOTE` waits for an eval-breaker
         // check ([`Self::service_eval_breaker`]).
         self.rt.th.clear_poll(
-            bits & !(Thread::POLL_WEAKREF | Thread::POLL_COLLECTED | Thread::POLL_REMOTE),
+            bits & !(Thread::POLL_WEAKREF
+                | Thread::POLL_COLLECTED
+                | Thread::POLL_REMOTE
+                | Thread::POLL_PENDING_CALL),
         );
         if bits & Thread::POLL_GC != 0 {
+            self.shared.get_mut().change_shared_poll(0, Thread::POLL_GC);
             self.rt.collect();
         }
         // No collector-driven Python (finalizers, weak-reference callbacks, `gc.callbacks`)
@@ -2315,7 +2542,7 @@ impl VmThread {
         }
         let held = if recording && self.deferred_switches < MAX_DEFERRED_SWITCHES {
             (self.rt.th.pending_poll() & (Thread::POLL_WEAKREF | Thread::POLL_COLLECTED))
-                | (bits & Thread::POLL_SIGNAL)
+                | (bits & (Thread::POLL_SIGNAL | Thread::POLL_PENDING_CALL))
         } else {
             0
         };
@@ -2325,40 +2552,61 @@ impl VmThread {
         if held & Thread::POLL_SIGNAL != 0 {
             self.rt.th.request_poll(Thread::POLL_SIGNAL);
         }
-        if held & Thread::POLL_WEAKREF == 0 && self.rt.th.pending_poll() & Thread::POLL_WEAKREF != 0
+        let pending_calls = bits & Thread::POLL_PENDING_CALL != 0 && self.is_main_thread();
+        let collector_work = self.rt.th.pending_poll() & Thread::POLL_WEAKREF != 0;
+        if (held & Thread::POLL_WEAKREF == 0 && collector_work)
+            || (pending_calls && (!recording || self.deferred_switches >= MAX_DEFERRED_SWITCHES))
         {
+            self.shared
+                .get_mut()
+                .change_shared_poll(0, Thread::POLL_WEAKREF | Thread::POLL_QUEUES_DUE);
             // While `gc.disable()` is in effect no collector-driven Python code runs from a
             // poll, as in CPython where only collections run callbacks then:
             // `weakref.finalize._exitfunc` disables gc so callbacks cannot change its registry
             // while it iterates; queued work runs at `gc.enable()` (which re-raises the poll),
             // `gc.collect()` and exit. An activation already draining the queues (perhaps on
             // a thread parked inside a finalizer) drains what was queued since.
-            if self.rt.heap().automatic_collection() && !self.servicing_queues {
+            if (pending_calls || self.rt.heap().automatic_collection())
+                && !self.shared.get().servicing_queues
+            {
+                if pending_calls {
+                    self.rt.th.clear_poll(Thread::POLL_PENDING_CALL);
+                }
                 self.service_collector_queues()?;
             } else {
-                self.queued_collections = 0;
+                self.shared.get_mut().queued_collections = 0;
                 self.rt.th.clear_poll(Thread::POLL_WEAKREF);
             }
         }
         if held & Thread::POLL_COLLECTED == 0
             && self.rt.th.pending_poll() & Thread::POLL_COLLECTED != 0
         {
-            self.rt.th.clear_poll(Thread::POLL_COLLECTED);
+            self.shared
+                .get_mut()
+                .change_shared_poll(0, Thread::POLL_COLLECTED);
             self.deliver_collections();
         }
         if bits & Thread::POLL_SIGNAL != 0
             && held & Thread::POLL_SIGNAL == 0
-            && let Some(hook) = self.signal_hook
+            && let Some(hook) = self.shared.get_mut().signal_hook
         {
             if self.is_main_thread() {
                 hook(self)?;
             } else {
                 // Python signal handlers run on the main thread only: hand it the GIL.
-                gil::defer_signal();
+                let main = self.threads().main();
+                if !main.is_null() {
+                    // SAFETY: this GIL protects the registered main block.
+                    unsafe {
+                        (*(*main).thread()).request_poll(Thread::POLL_SIGNAL);
+                        (*main).wake_signal();
+                    }
+                }
                 self.yield_gil();
             }
         }
-        let stress = self.config.thread_stress.is_some() && self.threads.several();
+        let stress = self.shared.get_mut().config.thread_stress.is_some()
+            && self.shared.get_mut().threads.several();
         if bits & Thread::POLL_GIL != 0 || stress {
             if self.recording_now() && self.deferred_switches < MAX_DEFERRED_SWITCHES {
                 // A recording never spans a hand-off: switch at the first poll after it. A
@@ -2375,7 +2623,7 @@ impl VmThread {
             }
         }
         if bits & Thread::POLL_ASYNC_EXC != 0 {
-            let exception = replace(&mut self.async_exc, Value::NONE);
+            let exception = replace(&mut self.local.async_exc, Value::NONE);
             if let Some(class) = Gc::<Type>::downcast(exception) {
                 // Posted by `post_async_exception`: instantiated here, without arguments.
                 return Err(self.rt.raise_class(class, objects::ErrArg::Empty));
@@ -2393,8 +2641,7 @@ impl VmThread {
     /// CPython runs remote debugger scripts from its eval breaker only, never from
     /// `PyErr_CheckSignals`, so natives that check for signals call `service_poll` alone. As
     /// signal handlers, the script waits for the end of a JIT recording (bounded by
-    /// [`MAX_DEFERRED_SWITCHES`]); another thread leaves it to the main thread, whose
-    /// switch-in raises the bit again ([`Self::switch_thread`]).
+    /// [`MAX_DEFERRED_SWITCHES`]); another thread leaves it to the main thread, whose own block receives the notification.
     ///
     /// # Errors
     /// What [`Self::service_poll`] raises.
@@ -2415,29 +2662,26 @@ impl VmThread {
     }
 }
 
-impl Drop for VmThread {
-    /// The end of the thread's life: exit hooks that have not run yet (skipped while a panic
-    /// unwinds, since they may run Python), then the teardown hooks (always), then the
-    /// collector's root source; the heap and the stack mapping are freed after this.
+impl Drop for Interpreter {
     fn drop(&mut self) {
-        if !thread::panicking() {
-            self.run_exit_hooks();
-        }
-        while let Some(hook) = self.teardown_hooks.pop() {
-            hook(self);
-        }
-        self.drop_jit_engine();
-        // SAFETY: removing the source is always allowed; the heap drops right after this.
-        unsafe { self.rt.heap_mut().set_root_source(None) };
-        self.gil.retire();
-        let main = self.threads.main();
-        if !main.is_null() {
-            // SAFETY: the main state stays registered until `threads` drops, after this.
-            gil::clear_main_wait(unsafe { &(*main).wake });
-            if gil::current_thread_state() == main {
-                gil::set_current_thread_state(null_mut());
-                gil::set_holds_gil(false);
+        let active = self.threads.active();
+        if !active.is_null() {
+            // SAFETY: teardown owns the GIL and runs from the active registered block.
+            let vm = unsafe { &mut *ThreadState::context(active) };
+            if !thread::panicking() {
+                vm.run_exit_hooks();
             }
+            while let Some(hook) = vm.shared.get_mut().teardown_hooks.pop() {
+                hook(vm);
+            }
+            vm.drop_jit_engine();
+            // SAFETY: removing the source is allowed; the heap drops with the interpreter.
+            unsafe { vm.rt.heap_mut().set_root_source(None) };
+        }
+        self.gil.retire();
+        if gil::current_thread_state() == active && !active.is_null() {
+            gil::set_current_thread_state(null_mut());
+            gil::set_holds_gil(false);
         }
     }
 }
@@ -2445,7 +2689,7 @@ impl Drop for VmThread {
 impl fmt::Debug for VmThread {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VmThread")
-            .field("config", &self.config)
+            .field("config", self.config())
             .field("th", &self.rt.th)
             .finish_non_exhaustive()
     }
@@ -2506,66 +2750,54 @@ fn pending_name(rt: &Rt) -> String {
     )
 }
 
-/// The collector's view of a [`VmThread`]: a separate field, so reporting borrows nothing an
-/// allocation in progress holds.
+/// Root source owned by the interpreter, disjoint from its heap.
 struct VmRoots {
-    vm: *mut VmThread,
+    interpreter: *mut Interpreter,
 }
 
 impl RootSource for VmRoots {
     fn report(&mut self, roots: &mut Roots<'_>) {
-        let vm = self.vm;
-        // SAFETY: the state is live while its heap collects. An allocation in progress holds
-        // `&mut Rt`; `Rt::report_roots` reads only fields allocation leaves alone, the stack
-        // scan reads the thread's frame pointers and the frames themselves, and the rest are
-        // fields of `VmThread` outside `Rt`.
+        let interpreter = self.interpreter;
+        // SAFETY: the interpreter is live and the collector owns its GIL; none of these
+        // field projections borrows the heap or another active execution context.
         unsafe {
-            Rt::report_roots(&raw const (*vm).rt, roots);
-            // Each part names itself to the verifier's search for a bad root (`frame` labels
-            // every frame it walks).
-            roots.label(|_| {
-                "the runtime (pending exception, rooted native ranges, types, names, interned \
-                 strings, constants, weak callbacks, method cache, C API)"
-                    .to_owned()
-            });
-            // SAFETY (engine): a registered engine lives as long as this interpreter; its
-            // methods take `&self` (`jit_api` module docs).
-            let margin = (*vm).jit.map_or(0, |engine| engine.as_ref().stack_margin());
-            frame::report_stack(&raw mut (*vm).rt.th, roots, margin);
-            report_parked_threads(vm, roots, margin);
-            roots.value((*vm).builtins);
-            roots.value((*vm).modules);
-            roots.value((*vm).sys_module);
-            roots.value((*vm).async_exc);
-            roots.value((*vm).last_annotated);
-            roots.value((*vm).asyncgen_firstiter);
-            roots.value((*vm).asyncgen_finalizer);
-            roots.values(&(*vm).types);
-            roots.values(&(*vm).superseded_types);
-            roots.values(&(*vm).states);
-            roots.values(&(*vm).intrinsics);
-            roots.values(&(*vm).common);
-            roots.label(|_| {
-                "an interpreter field (modules, types, states, common values)".to_owned()
-            });
-            if let Some(engine) = (*vm).jit {
-                // `gc.collect()` brackets its collection with suppressed notifications.
-                engine
-                    .as_ref()
-                    .report_roots(roots, (*vm).collections_suppressed);
+            RtShared::report_roots((*interpreter).rt.get(), roots);
+            roots.label(|_| "interpreter object roots".to_owned());
+            let active = (*interpreter).threads.active();
+            let engine = (*interpreter).jit;
+            let margin = engine.map_or(0, |engine| engine.as_ref().stack_margin());
+            report_threads(interpreter, active, roots, margin);
+            roots.values(&[
+                (*interpreter).builtins,
+                (*interpreter).modules,
+                (*interpreter).sys_module,
+            ]);
+            roots.values(&(*interpreter).types);
+            roots.values(&(*interpreter).superseded_types);
+            roots.values(&(*interpreter).states);
+            roots.values(&(*interpreter).intrinsics);
+            roots.values(&(*interpreter).common);
+            roots
+                .label(|_| "interpreter fields (modules, types, states, common values)".to_owned());
+            if let Some(engine) = engine {
+                let explicit = !active.is_null()
+                    && (*ThreadState::context(active)).local.collections_suppressed;
+                engine.as_ref().report_roots(roots, explicit);
                 roots.label(|_| "the JIT engine".to_owned());
             }
         }
     }
 
     fn collection_finished(&mut self, stats: &HeapStats) {
-        let vm = self.vm;
+        let interpreter = self.interpreter;
+        // SAFETY: collections run only in the registered GIL holder's context.
+        let vm = unsafe { ThreadState::context((*interpreter).threads.active()) };
         // SAFETY: as in `report`; the fields written are outside `Rt`, and the poll word is
         // atomic. Nothing here allocates or runs Python.
         unsafe {
-            if (*vm).collection_hook.is_some() && !(*vm).collections_suppressed {
-                (*vm).collection_pending = Some(*stats);
-                (*vm).rt.th.request_poll(Thread::POLL_COLLECTED);
+            if (*interpreter).collection_hook.is_some() && !(*vm).local.collections_suppressed {
+                (*interpreter).collection_pending = Some(*stats);
+                (*interpreter).change_shared_poll(Thread::POLL_COLLECTED, 0);
             }
             if stats.finalizers_pending > 0 {
                 (*vm).rt.th.request_poll(Thread::POLL_WEAKREF);
@@ -2574,10 +2806,13 @@ impl RootSource for VmRoots {
             // "Determinism"): work it still waits for at the end of a further collection is
             // due everywhere.
             if (*vm).rt.th.pending_poll() & Thread::POLL_WEAKREF != 0 {
-                let waited = (*vm).queued_collections.saturating_add(1);
-                (*vm).queued_collections = waited;
+                if (*interpreter).pending_shared_poll & Thread::POLL_WEAKREF == 0 {
+                    (*interpreter).change_shared_poll(Thread::POLL_WEAKREF, 0);
+                }
+                let waited = (*interpreter).queued_collections.saturating_add(1);
+                (*interpreter).queued_collections = waited;
                 if waited >= QUEUES_DUE_COLLECTIONS {
-                    (*vm).rt.th.request_poll(Thread::POLL_QUEUES_DUE);
+                    (*interpreter).change_shared_poll(Thread::POLL_QUEUES_DUE, 0);
                 }
             }
         }
@@ -2587,8 +2822,9 @@ impl RootSource for VmRoots {
         // SAFETY: as in `report`; the interned-string table and the JIT engine's traces are
         // touched, neither allocates nor runs Python.
         unsafe {
-            Rt::sweep_weak(&raw mut (*self.vm).rt, liveness);
-            if let Some(engine) = (*self.vm).jit {
+            let vm = ThreadState::context((*self.interpreter).threads.active());
+            Rt::sweep_weak(&raw mut (*vm).rt, liveness);
+            if let Some(engine) = (*self.interpreter).jit {
                 engine.as_ref().sweep_weak(liveness);
             }
         }
@@ -2597,7 +2833,10 @@ impl RootSource for VmRoots {
     fn sweep_after_finalizers(&mut self, liveness: &Liveness<'_>) {
         // SAFETY: as in `report`; the C API's binding sweep neither allocates on the heap
         // nor runs Python.
-        unsafe { Rt::sweep_after_finalizers(&raw mut (*self.vm).rt, liveness) };
+        unsafe {
+            let vm = ThreadState::context((*self.interpreter).threads.active());
+            Rt::sweep_after_finalizers(&raw mut (*vm).rt, liveness);
+        }
     }
 }
 
@@ -2620,24 +2859,27 @@ unsafe fn release(
 ) -> (NonNull<ThreadState>, usize, *const Gil) {
     // SAFETY: caller contract.
     let vm = unsafe { &mut *vm };
-    let state = NonNull::new(vm.threads.active()).expect("a running thread state");
-    let others = vm.threads.several();
+    let state = NonNull::new(vm.state).expect("a running thread state");
+    let others = vm.threads().several();
     if others {
         vm.abort_recording_for_release();
     }
-    let forced = forced || (others && vm.config.thread_stress.is_some());
+    let forced = forced || (others && vm.config().thread_stress.is_some());
     // SAFETY: the running thread's state is registered; only its own thread writes
     // `park_low`, and collections read it only while the thread is parked.
     let previous = unsafe { replace(&mut (*state.as_ptr()).park_low, floor) };
-    let gil = Arc::as_ptr(&vm.gil);
+    if let Some(engine) = vm.shared.get().jit {
+        // SAFETY: the engine is registered, and only this thread holds the GIL.
+        unsafe { engine.as_ref() }.park_thread(vm);
+    }
+    let gil = Arc::as_ptr(vm.gil());
     // SAFETY: the interpreter owns the GIL, and every other thread keeps its own reference,
     // so it outlives this thread's use.
     unsafe { (*gil).release(state.as_ptr(), forced) };
     (state, previous, gil)
 }
 
-/// The second half of a release point: re-takes the GIL, installs the running thread in the
-/// active slot again and restores the parked range [`release`] replaced.
+/// The second half of a release point: re-takes the GIL, selects the same stable block again and restores the parked range [`release`] replaced.
 ///
 /// # Safety
 /// The arguments are what [`release`] returned on this thread, for the same `vm`.
@@ -2652,7 +2894,8 @@ unsafe fn reacquire(
     // and its registered state.
     unsafe {
         (*gil).take(state.as_ptr());
-        (*vm).switch_thread(state);
+        let resumed = VmThread::activate_thread(state);
+        debug_assert_eq!(resumed, vm);
         (*state.as_ptr()).park_low = previous;
     }
 }
@@ -2696,7 +2939,7 @@ impl VmThread {
     }
 
     /// The second half (`PyEval_RestoreThread`): takes the GIL back for the state that
-    /// [`Self::detach`] released and makes it active again.
+    /// [`Self::detach`] released and resumes its same context.
     ///
     /// # Safety
     /// `detached` came from [`Self::detach`] on this OS thread for the same `vm`.
@@ -2716,41 +2959,32 @@ fn wake_parked(waiter: NonNull<ThreadState>) {
     word.wake_one();
 }
 
-/// Reports what the thread states hold (docs/design/threads.md §6.2): every state's bottom
-/// handled-exception entry and, for each parked state, its saved runtime part, its value stack,
-/// its saved VM fields and the native-stack range it published. The active state's fields are
-/// in the interpreter and reported with it.
+/// Reports the stable value stacks and local roots of every attached or starting block.
 ///
 /// # Safety
-/// `vm` is live and collecting; its registered states are live, and no parked thread touches
-/// its state until it takes the GIL back.
-unsafe fn report_parked_threads(vm: *mut VmThread, roots: &mut Roots<'_>, margin: usize) {
-    // SAFETY: caller contract.
-    let threads = unsafe { &(*vm).threads };
-    let active = threads.active();
-    let mut state = threads.head();
+/// The interpreter is live and collecting; parked ranges are frozen up to their stack bases.
+unsafe fn report_threads(
+    interpreter: *mut Interpreter,
+    active: *mut ThreadState,
+    roots: &mut Roots<'_>,
+    margin: usize,
+) {
+    // SAFETY: the caller guarantees a live registry that cannot change during collection.
+    let mut state = unsafe { (*interpreter).threads.head() };
     while !state.is_null() {
-        // SAFETY: registered states are live and not otherwise accessed during the collection
-        // (caller contract); a parked thread's published range lies on its suspended stack.
+        // SAFETY: registered contexts and their published root lists remain live.
         unsafe {
+            let vm = ThreadState::context(state);
             (*state).report_own(roots);
+            Rt::report_local_roots(&raw const (*vm).rt, roots);
+            frame::report_stack(&raw mut (*vm).rt.th, roots, margin);
+            (*vm).local.report(roots);
             roots.label(|_| format!("thread state {state:p}"));
-            if state != active {
-                Rt::report_thread_roots(
-                    &raw const (*state).saved_rt,
-                    &raw const (*state).saved_th,
-                    roots,
-                );
-                roots.label(|_| format!("parked thread {state:p}'s runtime part"));
-                frame::report_stack(&raw mut (*state).saved_th, roots, margin);
-                (*state).saved_vm.report(roots);
-                roots.label(|_| format!("parked thread {state:p}'s saved interpreter fields"));
-                let low = (*state).park_low;
-                if low != 0 {
-                    roots.conservative(low..(*state).stack_base);
-                }
+            let low = (*state).park_low;
+            if state != active && low != 0 {
+                roots.conservative(low..(*state).stack_base);
             }
-            state = (*state).next;
+            state = (*state).next();
         }
     }
 }
@@ -2773,7 +3007,7 @@ pub fn gc_stats_line(stats: &HeapStats) -> String {
 
 /// The runtime's import hook (`Rt::import_module`): [`import::import_module`].
 fn import_hook(rt: &mut Rt, name: Value) -> PyResult<Value> {
-    // SAFETY: the hook is installed only on runtimes that `VmThread::new` embeds.
+    // SAFETY: the hook is installed only on runtimes that `Interpreter::new` embeds.
     let vm = unsafe { VmThread::from_rt(rt) };
     import::import_module(vm, name)
 }
@@ -2783,7 +3017,7 @@ fn import_hook(rt: &mut Rt, name: Value) -> PyResult<Value> {
 /// `__next__` call path. A yield is `Some(item)`; a return of `None` is `None` with no
 /// exception; a return of another value raises `StopIteration(value)`.
 fn generator_next_hook(rt: &mut Rt, iterator: Value) -> PyResult<Option<Value>> {
-    // SAFETY: the hook is installed only on runtimes that `VmThread::new` embeds.
+    // SAFETY: the hook is installed only on runtimes that `Interpreter::new` embeds.
     let vm = unsafe { VmThread::from_rt(rt) };
     let Some(object) = generator::AnyGen::downcast(iterator) else {
         return Ok(None);
@@ -2803,7 +3037,7 @@ fn generator_next_hook(rt: &mut Rt, iterator: Value) -> PyResult<Option<Value>> 
 /// `__release_buffer__` error, …) goes through [`traceback::report_unraisable_exception`],
 /// so `sys.unraisablehook` or CPython's default output reports it.
 fn unraisable_hook(rt: &mut Rt, exception: Value, object: Value, message: &str) {
-    // SAFETY: the hook is installed only on runtimes that `VmThread::new` embeds.
+    // SAFETY: the hook is installed only on runtimes that `Interpreter::new` embeds.
     let vm = unsafe { VmThread::from_rt(rt) };
     traceback::report_unraisable_exception(vm, exception, object, message);
 }
@@ -2813,7 +3047,7 @@ fn unraisable_hook(rt: &mut Rt, exception: Value, object: Value, message: &str) 
 /// sends Python functions back here, so neither side loops.
 fn call_hook(rt: &mut Rt, callable: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
     if callable.is_func() {
-        // SAFETY: the hook is installed only on runtimes that `VmThread::new` embeds.
+        // SAFETY: the hook is installed only on runtimes that `Interpreter::new` embeds.
         let vm = unsafe { VmThread::from_rt(rt) };
         return call_python(vm, callable, args, kwnames);
     }

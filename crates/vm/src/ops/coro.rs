@@ -65,7 +65,7 @@ pub unsafe fn SEND(st: &mut St, o: impl Operands) -> Ctl {
         // `yield from` a list or tuple: with nothing sent, a delegation step is the
         // iterator's `__next__` (CPython's `tp_iternext`), and exhaustion returns `None`.
         // SAFETY: the driver exclusively owns the running thread.
-        let rt = unsafe { &*st.th.cast::<Rt>() };
+        let rt = unsafe { Rt::from_thread_ref(st.th) };
         if let Some(item) = super::iter_cached::exact_sequence_next(rt, delegate) {
             if let Some(value) = item {
                 // SAFETY: A is a verified register; the item is written only on success.

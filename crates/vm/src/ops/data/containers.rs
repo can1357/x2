@@ -390,7 +390,10 @@ pub unsafe fn BUILD_STR(st: &mut St, o: impl Operands) -> Ctl {
     let count = o.c();
     let result = if count == 0 {
         // SAFETY: th is the running runtime; reading a singleton cannot collect.
-        unsafe { Rt::from_thread(st.th) }.consts.empty_str
+        unsafe { Rt::from_thread_ref(st.th) }
+            .shared()
+            .consts
+            .empty_str
     } else if count == 1 {
         // SAFETY: B is a verified register.
         let value = unsafe { st.r(o.b()) };

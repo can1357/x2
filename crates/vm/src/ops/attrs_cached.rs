@@ -16,7 +16,7 @@
     reason = "handler bodies are named after their opcodes"
 )]
 
-use abi::{Ctl, Ins, Op, St, Thread, Value};
+use abi::{Ctl, Ins, Kind, Op, St, Thread, Value};
 use objects::attrs::{LoadPlan, MethodPlan, ShadowCheck, StorePlan};
 use objects::dict;
 use objects::instance::Instance;
@@ -93,6 +93,16 @@ fn method_hit_leaf(
     if version == 0 || rt.type_of(object).version.get() != version {
         return Some(false);
     }
+    method_shadow_leaf(|| rt, object, shadow, leaf)
+}
+
+#[inline(always)]
+fn method_shadow_leaf<'a>(
+    rt: impl FnOnce() -> &'a Rt,
+    object: Value,
+    shadow: ShadowCheck,
+    leaf: bool,
+) -> Option<bool> {
     let ShadowCheck::NoDict { field } = shadow else {
         return Some(true);
     };
@@ -102,7 +112,7 @@ fn method_hit_leaf(
         // SAFETY: an `Instance` whose type's layout has the field.
         return Some(unsafe { instance::field_unchecked(object, field) }.is_unbound());
     }
-    (!leaf).then(|| attrs::method_hit(rt, object, version, shadow))
+    (!leaf).then(|| instance::field(rt(), object, field).is_unbound())
 }
 
 macro_rules! cached_load {
@@ -117,7 +127,7 @@ macro_rules! cached_load {
             // SAFETY: this thread's Rt is its first field; hits allocate and run nothing. A
             // fast variant's hit reports a check it could only make with a call as a miss:
             // the generic variant below then makes it (D8).
-            let value = unsafe { $hit(&*st.th.cast::<Rt>(), object, site, o.fast()) };
+            let value = unsafe { $hit(Rt::from_thread_ref(st.th), object, site, o.fast()) };
             if let Some(value) = value {
                 // SAFETY: verified destination, written only after every guard succeeded.
                 unsafe { st.w(o.a(), value) };
@@ -293,7 +303,7 @@ macro_rules! cached_store {
             }
             // In the fast variant the owner was just tested unwatched (no barrier needed).
             // SAFETY: hits do not allocate or run Python; Rt is borrowed only during hit.
-            if unsafe { $hit(&*st.th.cast::<Rt>(), object, value, site, o.fast()) } {
+            if unsafe { $hit(Rt::from_thread_ref(st.th), object, value, site, o.fast()) } {
                 return Ctl::Next;
             }
             generic!(st, o);
@@ -422,19 +432,21 @@ unsafe fn store_namespace(
 pub unsafe fn LOAD_METHOD_FUNC(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: verified source/site; no output precedes the complete guard.
     let (object, site) = unsafe { (st.r(o.b()), attr_site(st, o.c())) };
-    // SAFETY: live record; the short Rt borrow cannot cross a slow call.
-    let hit = unsafe {
-        let rt = &*st.th.cast::<Rt>();
-        method_hit_leaf(
-            rt,
-            object,
-            (*site).type_version,
-            shadow((*site).index),
-            o.fast(),
-        )
+    // SAFETY: the live record belongs to the running code and the thread is linked.
+    let (version, shadow) = unsafe { ((*site).type_version, shadow((*site).index)) };
+    let th = st.th;
+    let receiver_type = (version != 0)
+        // SAFETY: the running thread owns the object and its type.
+        .then(|| unsafe { Rt::type_of_thread(th, object) })
+        .filter(|ty| ty.version.get() == version);
+    let runtime = || {
+        // SAFETY: the short runtime read is needed only for fallback probes.
+        unsafe { Rt::from_thread_ref(th) }
     };
     // `None`: only a call can decide; the generic variant decides (D8).
-    if hit == Some(true) {
+    if let Some(ty) = receiver_type
+        && method_shadow_leaf(runtime, object, shadow, o.fast()) == Some(true)
+    {
         // SAFETY: live record, read by value.
         let wrapped = unsafe { (*site).aux_version };
         if wrapped == 0 {
@@ -450,16 +462,19 @@ pub unsafe fn LOAD_METHOD_FUNC(st: &mut St, o: impl Operands) -> Ctl {
         // variant (D8).
         generic!(st, o);
         quicken::plans::taken(Op::LOAD_METHOD_FUNC, "wrapped");
-        // SAFETY: the wrapper is traced by the code; the borrow ends before the writes.
-        let (callable, receiver) = unsafe {
-            let rt = &*st.th.cast::<Rt>();
-            let callable = descr::wrapped_callable(rt, (*site).cached).unwrap_or(Value::NONE);
-            let receiver = if wrapped == WRAPPED_CLASS {
-                rt.type_of(object).value(rt)
-            } else {
-                Value::NO_SELF
-            };
-            (callable, receiver)
+        // SAFETY: the guarded method plan holds an exact staticmethod/classmethod instance
+        // and both builtin wrapper layouts have the callable field.
+        let callable =
+            unsafe { instance::field_unchecked((*site).cached, descr::WRAPPED_CALLABLE_FIELD) };
+        let callable = if callable.is_unbound() {
+            Value::NONE
+        } else {
+            callable
+        };
+        let receiver = if wrapped == WRAPPED_CLASS {
+            Value::heap(Kind::Obj, ty.as_ptr())
+        } else {
+            Value::NO_SELF
         };
         // SAFETY: A and A+2 are verified outputs, written after every guard.
         unsafe {
@@ -471,14 +486,9 @@ pub unsafe fn LOAD_METHOD_FUNC(st: &mut St, o: impl Operands) -> Ctl {
     generic!(st, o);
     // SAFETY: live record, read by value; the Rt borrow ends before the writes.
     let unshadowed = unsafe {
-        (*site).aux_version == 0
-            && dict_lacks(
-                &*st.th.cast::<Rt>(),
-                object,
-                (*site).type_version,
-                shadow((*site).index),
-                (*site).name,
-            )
+        receiver_type.is_some()
+            && (*site).aux_version == 0
+            && dict_lacks_after_version(runtime(), object, shadow, (*site).name)
     };
     if unshadowed {
         quicken::plans::taken(Op::LOAD_METHOD_FUNC, "dict_lacks");
@@ -501,12 +511,16 @@ pub unsafe fn LOAD_METHOD_FUNC(st: &mut St, o: impl Operands) -> Ctl {
 /// plan still holds when the type version matches and that dict is an exact `dict` without
 /// `name`. Probes without Python or allocation (`dict::lookup_fast`); false when undecided.
 fn dict_lacks(rt: &Rt, object: Value, version: u32, shadow: ShadowCheck, name: Value) -> bool {
+    matches!(shadow, ShadowCheck::NoDict { .. })
+        && version != 0
+        && rt.type_of(object).version.get() == version
+        && dict_lacks_after_version(rt, object, shadow, name)
+}
+
+fn dict_lacks_after_version(rt: &Rt, object: Value, shadow: ShadowCheck, name: Value) -> bool {
     let ShadowCheck::NoDict { field } = shadow else {
         return false;
     };
-    if version == 0 || rt.type_of(object).version.get() != version {
-        return false;
-    }
     Gc::<dict::Dict>::exact(instance::field(rt, object, field))
         .is_some_and(|map| dict::lookup_fast(rt, map, name) == Some(None))
 }
@@ -538,7 +552,7 @@ pub unsafe fn LOAD_ATTR_GETSET(st: &mut St, o: impl Operands) -> Ctl {
         )
     };
     // SAFETY: this thread's Rt is its first field; the borrow ends before the slow call.
-    let rt = unsafe { &*st.th.cast::<Rt>() };
+    let rt = unsafe { Rt::from_thread_ref(st.th) };
     if bind {
         if attrs::method_hit(rt, object, version, shadow(index)) {
             quicken::plans::taken(Op::LOAD_ATTR_GETSET, "bound_method");
@@ -596,8 +610,11 @@ unsafe extern "C" fn bind_load(th: *mut Thread, function: Value, object: Value) 
 pub unsafe fn LOAD_METHOD_POLY(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: verified source/site; no output precedes the complete guard.
     let (object, site) = unsafe { (st.r(o.b()), attr_site(st, o.c())) };
-    // SAFETY: this thread's Rt is its first field; the hit allocates and runs nothing.
-    if let Some(function) = unsafe { poly_method(&*st.th.cast::<Rt>(), object, site, o.fast()) } {
+    // SAFETY: `st.th` is the running thread, linked to its runtime; the hit allocates,
+    // runs and mutates nothing.
+    let rt = unsafe { Rt::from_thread_ref(st.th) };
+    // SAFETY: `site` is this instruction's verified attribute cache in its POLY form.
+    if let Some(function) = unsafe { poly_method(rt, object, site, o.fast()) } {
         // SAFETY: the function is traced by the code's entry buffer; A and A+2 are verified
         // outputs, written after every guard.
         unsafe {
@@ -641,7 +658,8 @@ pub unsafe fn LOAD_METHOD_MODULE(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: verified source and site.
     let (object, site) = unsafe { (st.r(o.b()), attr_site(st, o.c())) };
     // SAFETY: this thread's Rt is its first field; the hit allocates and runs nothing.
-    if let Some(value) = unsafe { module_value(&*st.th.cast::<Rt>(), object, site, o.fast()) } {
+    if let Some(value) = unsafe { module_value(Rt::from_thread_ref(st.th), object, site, o.fast()) }
+    {
         // SAFETY: A and A+2 are verified outputs, written after every guard.
         unsafe {
             st.w(o.a(), value);
@@ -834,7 +852,7 @@ fn store_plan(rt: &mut Rt, object: Value, name: Value) -> objects::PyResult<Opti
 
 fn property_plan(form: Op, version: u32, accessor: Value, arity: usize) -> Option<Plan> {
     let function = Gc::<Function>::exact(accessor)?;
-    (usize::from(function.fast_arity()) == arity).then_some(Plan {
+    (usize::from(function.positional_arity()) == arity).then_some(Plan {
         form,
         version,
         index: 0,

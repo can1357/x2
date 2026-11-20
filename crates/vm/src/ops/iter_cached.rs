@@ -7,15 +7,14 @@
 
 use core::ptr::addr_of_mut;
 
-use abi::{Ctl, ObjKind, Op, RootRange, St, Thread, Value};
+use abi::{Ctl, ObjKind, Op, St, Thread, Value, rooted};
 use objects::dict::{self, DictIter};
 use objects::range::{self, RangeIter};
 use objects::seqiter::{self, SeqIter};
 use objects::{BuiltinType, Exc, Gc, Rt, container, family_of, lookup_to_abi};
 
-use super::data::temporary_dead_after;
 use crate::code::{IterCache, iter_site, running_code};
-use crate::dunder;
+use crate::dunder::{self, iter_rows};
 use crate::generator::{self, AnyGen, GenKind, GenState};
 use crate::operand::Operands;
 use crate::quicken;
@@ -120,7 +119,7 @@ pub unsafe fn canonical(st: &mut St, o: impl Operands) -> Ctl {
 #[inline(always)]
 unsafe fn cached<F: Form>(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: B is verified and the driver exclusively owns the running thread.
-    let (iterator, rt) = unsafe { (st.r(o.b()), &*st.th.cast::<Rt>()) };
+    let (iterator, rt) = unsafe { (st.r(o.b()), Rt::from_thread_ref(st.th)) };
     let Some(item) = F::next(rt, iterator) else {
         generic!(st, o);
         // SAFETY: failed probes leave both the PC and the iterator unchanged.
@@ -232,18 +231,30 @@ pub unsafe fn ITER_NEXT_GEN(st: &mut St, o: impl Operands) -> Ctl {
 /// instance of a type with [`objects::Type::iternext`] (set only on exact builtin types:
 /// `enumerate`, `zip`, `map`, `filter`, `reversed`). `Some` carries that type's row writer
 /// ([`objects::Type::iternext_into`]), if any. Reads only.
+///
+/// # Safety
+/// `th` is the running, linked ABI thread.
 #[inline(always)]
 #[expect(
     clippy::option_option,
     reason = "outer `None` is a guard miss, inner one a type without a row writer"
 )]
-fn native_next_of(rt: &Rt, iterator: Value) -> Option<Option<objects::IterNextIntoFn>> {
+unsafe fn native_next_of(
+    th: *const Thread,
+    iterator: Value,
+) -> Option<Option<objects::IterNextIntoFn>> {
     match family_of(iterator)? {
         // Dict item iterators may write `(key, value)` rows straight into an `UNPACK`.
-        ObjKind::DictIter => Some(rt.type_of(iterator).iternext_into.get()),
+        // SAFETY: the caller owns the running thread.
+        ObjKind::DictIter => Some(
+            unsafe { Rt::type_of_thread(th, iterator) }
+                .iternext_into
+                .get(),
+        ),
         ObjKind::SeqIter | ObjKind::RangeIter | ObjKind::SetIter => Some(None),
         _ => {
-            let ty = rt.type_of(iterator);
+            // SAFETY: as above.
+            let ty = unsafe { Rt::type_of_thread(th, iterator) };
             (ty.iternext.get().is_some() || ty.iternext_fast.get().is_some())
                 .then(|| ty.iternext_into.get())
         }
@@ -260,13 +271,14 @@ const FUSED_ROW: usize = 8;
 ///
 /// When the iterator's type has a row writer (`enumerate`, `zip`) and the loop body starts
 /// with a narrow `UNPACK` of this item register into as many targets as the row has, and the
-/// item register is a dead temporary after that `UNPACK` ([`temporary_dead_after`]), the row
+/// item register is a dead temporary after that `UNPACK` ([`unpack_item_dead`]), the row
 /// goes straight into the `UNPACK`'s targets and the loop continues after it: no result
 /// tuple is allocated. A forward dict key or value iterator steps without a call
-/// (`dict::next_leaf`), an item iterator feeding such an `UNPACK` too
-/// (`dict::next_item_leaf`). Every other native next body can allocate or run Python, so
-/// this form runs in the generic variant only (D8): a fast variant that tested the dict
-/// iterator first would give every `enumerate`/`zip` step a stack frame and a second test.
+/// (`dict::next_leaf`), as does a forward item iterator over an exact dict feeding
+/// such an `UNPACK` ([`iter_rows::next_dict_items_into`]). An exact `enumerate` or non-strict
+/// `zip` of two or three leaf sources can likewise advance without a call; only an
+/// unfused row allocates a tuple. This handler runs in the generic variant only (D8),
+/// so unsupported bodies can allocate or run Python without a fast-variant guard replay.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -289,9 +301,8 @@ pub unsafe fn ITER_NEXT_NATIVE<O: Operands>(st: &mut St, o: O) -> Ctl {
         }
         return Ctl::Next;
     }
-    // SAFETY: the driver exclusively owns the running thread; the shared borrow ends here,
-    // before anything can mutate the runtime.
-    let probe = native_next_of(unsafe { &*st.th.cast::<Rt>() }, iterator);
+    // SAFETY: the driver exclusively owns the running thread and its ABI state.
+    let probe = unsafe { native_next_of(st.th, iterator) };
     let Some(into) = probe else {
         // SAFETY: the failed guard changed nothing; X is not consumed.
         return unsafe { miss(st, o) };
@@ -313,32 +324,51 @@ pub unsafe fn ITER_NEXT_NATIVE<O: Operands>(st: &mut St, o: O) -> Ctl {
         // Python (the function and its fast arity are as they were).
         return unsafe { dunder::start_iter_call(st, o, call, item, o.a()) };
     }
-    if !O::WIDE
-        && into.is_some()
+    let unpack = if !O::WIDE && into.is_some() {
         // SAFETY: X was fetched, so `st.pc` is where the displacement counts from.
-        && let Some((first, count)) = unsafe { unpack_target(st, o.a(), jump, o.c()) }
+        unsafe { unpack_target(st, o.a(), jump, o.c()) }
+    } else {
+        None
+    };
+    if into.is_some()
+        && dict_iterator.is_none()
+        // SAFETY: the driver exclusively owns the running thread; the leaf step calls no
+        // Python and allocates nothing.
+        && let Some(step) = iter_rows::next(unsafe { VmThread::from_thread_ref(st.th) }, iterator)
     {
+        quicken::plans::taken(Op::ITER_NEXT_NATIVE, "row_leaf");
+        let Some(row) = step else {
+            return Ctl::Next;
+        };
+        if let Some((first, count)) = unpack
+            // SAFETY: the UNPACK's targets are verified stack slots.
+            && unsafe { row.write_to(st.base.add(first), count) }
+        {
+            branch!(st, o, jump + 1);
+        } else {
+            let value = slow!(st, o, leaf_tuple(st.th, &raw const row));
+            // SAFETY: A is a verified register.
+            unsafe { st.w(o.a(), value) };
+            branch!(st, o, jump);
+        }
+        return Ctl::Next;
+    }
+    if let (Some(into), Some((first, count))) = (into, unpack) {
         let targets = st.base.wrapping_add(first);
         if count == 2
             && let Some(it) = dict_iterator
-            && let Some(step) = dict::next_item_leaf(it)
+            // SAFETY: `targets` is the verified `UNPACK`'s two-register window.
+            && let Some(wrote) = unsafe { iter_rows::next_dict_items_into(it, targets) }
         {
             quicken::plans::taken(Op::ITER_NEXT_NATIVE, "dict_items_leaf");
-            let Some((key, value)) = step else {
-                return Ctl::Next;
-            };
-            // SAFETY: the `UNPACK`'s two verified target registers; stack slots need no
-            // barrier.
-            unsafe {
-                targets.write(key);
-                targets.add(1).write(value);
+            if wrote {
+                // Past the UNPACK (one word) at the jump target.
+                branch!(st, o, jump + 1);
             }
-            // Past the UNPACK (one word) at the jump target.
-            branch!(st, o, jump + 1);
             return Ctl::Next;
         }
         quicken::plans::taken(Op::ITER_NEXT_NATIVE, "row_into");
-        let outcome = slow!(st, o, next_into(st.th, iterator, targets, count));
+        let outcome = slow!(st, o, next_into(st.th, iterator, targets, count, into));
         if outcome == Value::TRUE {
             // Past the UNPACK (one word) at the jump target.
             branch!(st, o, jump + 1);
@@ -382,6 +412,11 @@ unsafe fn unpack_target(st: &St, item: usize, jump: isize, site: usize) -> Optio
     if unpack.op_byte() != Op::UNPACK as u8 || unpack.b() != item || unpack.c() > FUSED_ROW {
         return None;
     }
+    // SAFETY: `st.th` is the running thread. Monitoring must see the unpack boundary and
+    // its original register state, regardless of the cached liveness verdict.
+    if unsafe { VmThread::from_thread_ref(st.th) }.tracing_active() {
+        return None;
+    }
     let (first, count) = (unpack.a(), unpack.c());
     // SAFETY: the site index is verified; the record lives as long as the running code and
     // nothing else holds a reference into it.
@@ -392,8 +427,16 @@ unsafe fn unpack_target(st: &St, item: usize, jump: isize, site: usize) -> Optio
         let overwritten = (first..first + count).contains(&item);
         // SAFETY: an `UNPACK` is one word and verified code never ends with it, so `at + 1`
         // is the next instruction start; both belong to the running frame's execution copy.
-        let dead =
-            unsafe { temporary_dead_after(running_code(st), item, at, at.add(1), overwritten) };
+        let dead = unsafe {
+            let code = running_code(st);
+            unpack_item_dead(
+                code,
+                item,
+                code.pc_of(at),
+                code.pc_of(at.add(1)),
+                overwritten,
+            )
+        };
         // SAFETY: as above.
         unsafe { (*site).fusion = if dead { FUSION_DEAD } else { FUSION_LIVE } };
         dead
@@ -401,6 +444,51 @@ unsafe fn unpack_target(st: &St, item: usize, jump: isize, site: usize) -> Optio
         verdict == FUSION_DEAD
     };
     dead.then_some((first, count))
+}
+
+/// Proves the omitted tuple unobservable using the compiler's exact live-register sets.
+/// A live top alone is only an upper bound: an unrelated call window above `item` can
+/// make it look live. This runs once per site, and the recorder uses the same sets.
+#[cold]
+#[inline(never)]
+fn unpack_item_dead(
+    code: Gc<crate::code::Code>,
+    item: usize,
+    unpack: u32,
+    after: u32,
+    overwritten: bool,
+) -> bool {
+    // Named locals may be read implicitly (e.g. through f_locals).
+    if item < code.nlocals() {
+        return false;
+    }
+    let Ok(register) = u32::try_from(item) else {
+        return false;
+    };
+    let dead_at = |pc| {
+        item >= code.live_top(pc)
+            || code.live_sets().is_some_and(|sets| {
+                sets.index_of(pc)
+                    .is_some_and(|row| !sets.contains(row, register))
+            })
+    };
+    // The UNPACK itself may throw before it overwrites any target. For subsequent
+    // instructions the dataflow includes normal, exception and generator resume edges.
+    code.handler_at(unpack)
+        .is_none_or(|handler| dead_at(handler.target))
+        && (overwritten || dead_at(after))
+}
+
+/// Materialises an already stepped, unfused row.
+///
+/// # Safety
+/// As [`iter_next`]; `row` points to the live row to be rooted and copied.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn leaf_tuple(th: *mut Thread, row: *const iter_rows::LeafRow) -> u64 {
+    // SAFETY: slow! published the running thread and the caller supplies the live row.
+    let (rt, row) = unsafe { (Rt::from_thread(th), row.read()) };
+    objects::to_abi(row.into_tuple(rt))
 }
 
 /// `ITER_NEXT_NATIVE`'s advancement: `container::next` tries the exact type's native body or
@@ -423,32 +511,20 @@ unsafe extern "C" fn native_next(th: *mut Thread, iterator: Value) -> u64 {
 /// (nothing happened), or `ERR` (no register written).
 ///
 /// # Safety
-/// As [`iter_next`]; the guard found a row writer on `iterator`'s type; `targets` is `count
-/// <= FUSED_ROW` registers of the published frame.
+/// As [`iter_next`]; `into` is the current row writer of `iterator`'s type and `targets`
+/// covers `count <= FUSED_ROW` registers of the published frame.
 #[cold]
 #[inline(never)]
-unsafe extern "C" fn next_into(
+unsafe fn next_into(
     th: *mut Thread,
     iterator: Value,
     targets: *mut Value,
     count: usize,
+    into: objects::IterNextIntoFn,
 ) -> u64 {
     // SAFETY: slow! published the running thread and no other mutable Rt borrow exists.
     let rt = unsafe { Rt::from_thread(th) };
-    let into = rt
-        .type_of(iterator)
-        .iternext_into
-        .get()
-        .expect("the guard found a row writer");
-    let mut buffer = [Value::NONE; FUSED_ROW];
-    let row = &mut buffer[..count];
-    let mut roots = RootRange::new(row.as_ptr(), count);
-    // SAFETY: the range and its storage live until unlinked below, on every path.
-    unsafe { rt.th.link_roots(&raw mut roots) };
-    let result = into(rt, iterator, row);
-    // SAFETY: linked above.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
-    let outcome = match result {
+    let outcome = rooted(rt, count, |rt, row| match into(rt, iterator, row) {
         None => Value::FALSE,
         Some(Ok(true)) => {
             // SAFETY: caller contract: `count` registers; stack slots need no barrier. Pairs
@@ -466,7 +542,7 @@ unsafe extern "C" fn next_into(
         Some(Ok(false)) => Value::MISSING,
         Some(Err(_)) if rt.catch(Exc::StopIteration) => Value::MISSING,
         Some(Err(_)) => Value::ERR,
-    };
+    });
     outcome.to_bits()
 }
 
@@ -495,7 +571,7 @@ unsafe fn specialize(th: *mut Thread, iterator: Value, site: *mut IterCache) {
         if !quicken::due(state) {
             return;
         }
-        let rt = &*th.cast::<Rt>();
+        let rt = Rt::from_thread_ref(th);
         let candidate = if rt.is_exact(iterator, BuiltinType::ListIterator) {
             Some((Op::ITER_NEXT_LIST, Op::ITER_NEXT_TUPLE))
         } else if rt.is_exact(iterator, BuiltinType::TupleIterator) {
@@ -510,7 +586,7 @@ unsafe fn specialize(th: *mut Thread, iterator: Value, site: *mut IterCache) {
             .is_some_and(|object| object.kind() == GenKind::Generator)
         {
             Some((Op::ITER_NEXT_GEN, Op::ITER_NEXT_LIST))
-        } else if native_next_of(rt, iterator).is_some() {
+        } else if native_next_of(th, iterator).is_some() {
             Some((Op::ITER_NEXT_NATIVE, Op::ITER_NEXT_LIST))
         } else {
             None

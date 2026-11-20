@@ -11,7 +11,7 @@ use objects::dict::{self, Dict};
 use objects::{
     BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, call as object_call, descr, intern,
 };
-use support::{config, describe_pending, repr_of, start};
+use support::{config, describe_pending, repr_of, start_vm as start};
 use vm::{Driver, Quicken, VmConfig, VmThread, call, callables, class, function};
 
 const PROGRAM: &str = r#"class A:
@@ -117,7 +117,7 @@ fn dict_get(vm: &mut VmThread, dictionary: Value, name: &'static str) -> Value {
 }
 
 /// Runs [`PROGRAM`]; returns the interpreter, its builtins and its globals.
-fn program(config: VmConfig) -> (Box<VmThread>, Value, Value) {
+fn program(config: VmConfig) -> (support::TestVm, Value, Value) {
     let mut vm = start(config);
     callables::install(&mut vm).expect("callable attributes");
     class::install(&mut vm).expect("super support");
@@ -159,7 +159,7 @@ fn program(config: VmConfig) -> (Box<VmThread>, Value, Value) {
     (vm, builtins, globals)
 }
 
-fn check(mut vm: Box<VmThread>, builtins: Value, globals: Value, mode: &str) {
+fn check(mut vm: support::TestVm, builtins: Value, globals: Value, mode: &str) {
     let result = dict_get(&mut vm, globals, "result");
     assert_eq!(repr_of(&mut vm, result), RESULT, "{mode}");
     // A replaced builtin `super` is called (with no arguments for `super()`) and the

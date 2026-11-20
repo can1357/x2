@@ -9,7 +9,8 @@ use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, attribute, descr, intern, tuple,
 };
 use support::{
-    MODES, config, describe_pending, function_unit, int, invoke, make_function, repr_of, set, start,
+    MODES, config, describe_pending, function_unit, int, invoke, make_function, repr_of, set,
+    start_vm as start,
 };
 use vm::code::Code;
 use vm::function::{self, Function, FunctionField};
@@ -25,7 +26,7 @@ enum Width {
     Wide,
 }
 
-fn interpreter(driver: vm::Driver, step: bool, quicken: Quicken) -> Box<VmThread> {
+fn interpreter(driver: vm::Driver, step: bool, quicken: Quicken) -> support::TestVm {
     let mut settings = config(driver, step, true);
     settings.quicken = quicken;
     settings.cache_stats = true;
@@ -243,7 +244,7 @@ fn changed_defaults_and_code_invalidate_the_exact_signature_guard() {
             unit.argcount = 1;
             unit.flags |= CodeFlags::VARKEYWORDS;
             let replacement = vm.load_code(&unit).expect("replacement code");
-            function::set_code(&mut vm, function, replacement);
+            function::set_code(&mut vm, function, replacement).expect("replace");
             for _ in 0..32 {
                 let result =
                     invoke(&mut vm, caller, &[target, int(7)], &[]).expect("new kwargs binder");
@@ -323,7 +324,7 @@ fn expanded_keywords_appearing_later_keep_the_general_binder() {
                     int(42)
                 );
             }
-            let positional = vm.rt.consts.empty_tuple;
+            let positional = vm.rt.shared().consts.empty_tuple;
             let keywords = dict::new(&mut vm.rt).expect("keyword pack");
             dict_set(&mut vm, keywords, "x", int(99));
             for _ in 0..64 {
@@ -524,7 +525,8 @@ fn set_attr(vm: &mut VmThread, object: Value, name: &'static str, value: Value) 
     attribute::setattr(&mut vm.rt, object, name, value).expect("set attribute");
 }
 
-fn opcode_at(code: Gc<Code>, op: Op) -> usize {
+fn opcode_at(vm: &mut VmThread, code: Gc<Code>, op: Op) -> usize {
+    vm::code::prepare(vm, code).expect("prepare code before reading instructions");
     code.canon()
         .iter()
         .position(|word| word.op() == Some(op))
@@ -543,7 +545,7 @@ fn method_pair_handles_instance_shadowing_without_a_bound_method_allocation() {
             let class = get(&mut vm, globals, "C");
             let object = call::call_value(&mut vm, class, &[], Value::NONE).expect("instance");
             let caller = Gc::<Function>::exact(get(&mut vm, globals, "invoke")).expect("function");
-            let call_at = opcode_at(caller.code(), Op::CALL_METHOD);
+            let call_at = opcode_at(&mut vm, caller.code(), Op::CALL_METHOD);
             // Canonical LOAD_METHOD already produces the allocation-free F6 window.
             // LOAD_METHOD_FUNC installation is covered by the attribute slice.
             for value in 0..WARMUP {
@@ -593,7 +595,7 @@ fn class_cache_reads_init_live_and_misses_when_metaclass_call_changes() {
             let class = get(&mut vm, globals, "C");
             let meta = get(&mut vm, globals, "Meta");
             let caller = Gc::<Function>::exact(get(&mut vm, globals, "invoke")).expect("function");
-            let at = opcode_at(caller.code(), Op::CALL);
+            let at = opcode_at(&mut vm, caller.code(), Op::CALL);
             for value in 0..WARMUP {
                 let object =
                     invoke(&mut vm, caller, &[class, int(value)], &[]).expect("class call");
@@ -884,7 +886,7 @@ fn cached_init_uses_live_function_code_and_defaults_without_changing_the_class_s
                 .expect("class")
                 .version
                 .get();
-            function::set_code(&mut vm, init, replacement.code());
+            function::set_code(&mut vm, init, replacement.code()).expect("replace");
             let defaults = tuple::from_slice(&mut vm.rt, &[int(20)]).expect("default y");
             function::set_field(&mut vm, init, FunctionField::Defaults, defaults);
             for value in 0..32 {
@@ -921,7 +923,7 @@ fn a_cached_init_becoming_resumable_is_rechecked_without_executing_its_body() {
             let init = Gc::<Function>::exact(attr(&mut vm, class, "__init__")).expect("init");
             let generator = Gc::<Function>::exact(get(&mut vm, globals, "generator_init"))
                 .expect("generator code");
-            function::set_code(&mut vm, init, generator.code());
+            function::set_code(&mut vm, init, generator.code()).expect("replace");
             assert_eq!(
                 invoke(&mut vm, caller, &[class, int(1)], &[]).expect_err("generator result"),
                 "TypeError: __init__() should return None, not 'generator'"
@@ -1098,7 +1100,7 @@ fn expanded_keyword_names_are_explicit_roots_across_a_native_collection() {
                     .expect("native");
             let keywords = dict::new(&mut vm.rt).expect("keywords");
             dict_set(&mut vm, keywords, "alpha", int(42));
-            let pack = vm.rt.consts.empty_tuple;
+            let pack = vm.rt.shared().consts.empty_tuple;
             for _ in 0..16 {
                 assert_eq!(
                     invoke(&mut vm, caller, &[native, pack, keywords], &[]).expect("keyword roots"),

@@ -5,7 +5,7 @@ mod support;
 use abi::{Ins, Op, Value};
 use compiler::{
     CallSite, CellDesc, CellSource, ConstIdx, Constant, ExceptionEntry, FunctionInputs,
-    FunctionSpec, NameIdx,
+    FunctionSpec, Location, NameIdx, PositionEntry,
 };
 use objects::dict::{self, Dict};
 use objects::tuple::{self, Tuple};
@@ -14,7 +14,7 @@ use objects::{
 };
 use support::{
     MODES, config, describe_pending, function_unit, int, invoke, make_function, repr_of, set,
-    start, text,
+    start_vm as start, text,
 };
 use vm::cell::{self, ClosureCell};
 use vm::function::{self, Function, FunctionField};
@@ -391,7 +391,7 @@ static BUILD_CLASS: MethodDef =
     MethodDef::method("__build_class__", NativeFn::Keywords(build_class_builtin));
 
 /// Source-based tests below also require packages A (data), C (access), and D for `raise`.
-fn source_vm(source: &str) -> (Box<VmThread>, Value) {
+fn source_vm(source: &str) -> (support::TestVm, Value) {
     let mut vm = start(config(Driver::Match, false, true));
     callables::install(&mut vm).expect("callable attributes");
     class::install(&mut vm).expect("super support");
@@ -566,6 +566,57 @@ fn class_protocol_rejections_and_type_new_hooks_are_not_duplicated() {
 }
 
 #[test]
+fn slot_refresh_preserves_c3_precedence_and_nonexact_string_names() {
+    let (mut vm, globals) = source_vm(
+        r"
+class Root:
+    def __add__(self, other): return 'root'
+class L1(Root): pass
+class L2(L1): pass
+class R1(Root):
+    def __add__(self, other): return 'right'
+class Leaf(L2, R1): pass
+before = L2() + 1, Leaf() + 1
+del R1.__add__
+after = Leaf() + 1
+
+class Key(str): pass
+Mixed = type('Mixed', (Root,), {Key('__add__'): lambda self, other: 'mixed'})
+result = before, after, Mixed() + 1
+",
+    );
+    let result = dict_get(&mut vm, globals, "result");
+    assert_eq!(
+        repr_of(&mut vm, result),
+        "(('root', 'right'), 'root', 'mixed')"
+    );
+}
+
+#[test]
+fn set_name_hooks_see_the_snapshot_even_when_they_mutate_the_class() {
+    let (mut vm, globals) = source_vm(
+        r"
+events = []
+class Hook:
+    def __set_name__(self, owner, name):
+        events.append(name)
+        if name == 'first':
+            owner.second = 'replaced'
+            owner.third = Hook()
+class HasHooks:
+    first = Hook()
+    second = Hook()
+result = events, HasHooks.second
+",
+    );
+    let result = dict_get(&mut vm, globals, "result");
+    assert_eq!(
+        repr_of(&mut vm, result),
+        "(['first', 'second'], 'replaced')"
+    );
+}
+
+#[test]
 #[expect(
     clippy::literal_string_with_formatting_args,
     reason = "the literal is Python source under test"
@@ -654,6 +705,57 @@ fn code_tables_are_derived_without_private_specs_or_lost_parameter_cells() {
     let lines = call::call_value(&mut vm, lines, &[], Value::NONE).expect("line iterator");
     let lines = collected(&mut vm, lines);
     assert_eq!(repr_of(&mut vm, lines), "((0, 8, 1),)");
+}
+
+#[test]
+fn code_linetable_encodes_shown_positions() {
+    let mut vm = start(config(Driver::Match, false, true));
+    callables::install(&mut vm).expect("attributes");
+    let mut words = vec![Ins::ad(Op::ENTER, 0, 0)];
+    words.extend([Ins::ad(Op::NOP, 0, 0); 6]);
+    words.extend(Ins::wide_aj(Op::LOAD_SMALLINT, 0, 100_000));
+    words.extend([
+        Ins::aj(Op::JMP, 0, 1),
+        Ins::ad(Op::NOP, 0, 0),
+        Ins::ad(Op::RETURN_NONE, 0, 0),
+    ]);
+    let mut unit = function_unit("metadata", &[], words);
+    unit.positions = vec![
+        PositionEntry {
+            pc: 0,
+            location: Location::MODULE_PROLOGUE,
+        },
+        PositionEntry {
+            pc: 1,
+            location: Location {
+                line: 100,
+                end_line: 102,
+                col: 130,
+                end_col: 200,
+            },
+        },
+        PositionEntry {
+            pc: 9,
+            location: Location::NONE,
+        },
+        PositionEntry {
+            pc: 11,
+            location: Location::line(3),
+        },
+    ];
+    let code = make_function(&mut vm, &unit).code().value(&vm.rt);
+    let table = attr(&mut vm, code, "co_linetable");
+    let table = Gc::<objects::bytes::Bytes>::downcast(table).expect("co_linetable is bytes");
+    assert_eq!(
+        objects::bytes::as_bytes(&table),
+        &[
+            0xf0, 3, 1, 1, 1, // Module prologue: (0, 1, 0, 0), relative to first line 1.
+            0xf7, 72, 3, 2, 67, 2, 73, 3, // First eight words at (100, 102, 130, 200).
+            0xf0, 0, 2, 67, 2, 73, 3,    // Ninth word: the positionless JMP inherits its span.
+            0xf8, // NOP with no location; the last encoded line is still 100.
+            0xf0, 67, 3, 0, 1, 1, // Return on line 3: signed delta -97.
+        ],
+    );
 }
 
 #[test]

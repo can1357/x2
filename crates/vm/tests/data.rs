@@ -140,7 +140,7 @@ fn every_arithmetic_form_keeps_operand_order_and_python_integer_semantics() {
     ];
     for (driver, reenter) in support::MODES {
         for stress in [false, true] {
-            let mut vm = support::start(support::config(driver, reenter, stress));
+            let mut vm = support::start_vm(support::config(driver, reenter, stress));
             for (forms, expected) in operations {
                 for (form, op) in forms.into_iter().enumerate() {
                     let mut unit = binary_unit(op);
@@ -188,7 +188,7 @@ fn every_arithmetic_form_keeps_operand_order_and_python_integer_semantics() {
 #[test]
 fn promotion_bool_results_mixed_floats_and_inplace_mutation() {
     for (driver, reenter) in support::MODES {
-        let mut vm = support::start(support::config(driver, reenter, true));
+        let mut vm = support::start_vm(support::config(driver, reenter, true));
         let result = invoke(
             &mut vm,
             &binary_unit(Op::ADDVV),
@@ -252,7 +252,7 @@ fn promotion_bool_results_mixed_floats_and_inplace_mutation() {
 #[test]
 fn exceptional_arithmetic_does_not_write_destination() {
     for (driver, reenter) in support::MODES {
-        let mut vm = support::start(support::config(driver, reenter, true));
+        let mut vm = support::start_vm(support::config(driver, reenter, true));
         for op in [Op::TRUEDIVVV, Op::FLOORDIVVV, Op::MODVV] {
             let mut unit = support::function_unit(
                 "atomic",
@@ -314,7 +314,7 @@ fn exceptional_arithmetic_does_not_write_destination() {
 #[test]
 fn unary_truth_and_nan_comparison_masks() {
     for (driver, reenter) in support::MODES {
-        let mut vm = support::start(support::config(driver, reenter, true));
+        let mut vm = support::start_vm(support::config(driver, reenter, true));
         assert_eq!(
             invoke(&mut vm, &unary_unit(Op::POS), &[Value::TRUE]).expect("+bool"),
             support::int(1)
@@ -446,7 +446,7 @@ fn reset_iterator(vm: &mut VmThread, iterator: Value) {
 #[test]
 fn partial_iterator_failures_propagate_without_committing_unpack_outputs() {
     for (driver, reenter) in support::MODES {
-        let mut vm = support::start(support::config(driver, reenter, true));
+        let mut vm = support::start_vm(support::config(driver, reenter, true));
         let iterator = native_object(&mut vm, &ITER_SELF);
         let owner = vm.rt.type_of(iterator);
         install_native(&mut vm.rt, owner, &NEXT_THEN_RAISE);
@@ -500,7 +500,7 @@ fn partial_iterator_failures_propagate_without_committing_unpack_outputs() {
 #[test]
 fn rich_results_are_preserved_but_fused_branches_test_their_truth() {
     for (driver, reenter) in support::MODES {
-        let mut vm = support::start(support::config(driver, reenter, true));
+        let mut vm = support::start_vm(support::config(driver, reenter, true));
         let object = native_object(&mut vm, &EMPTY_COMPARISON);
         let result =
             invoke(&mut vm, &rich_unit(Op::CMP_EQ), &[object, object]).expect("rich result");
@@ -556,7 +556,7 @@ fn rich_results_are_preserved_but_fused_branches_test_their_truth() {
 #[test]
 fn local_and_free_cells_have_distinct_errors_and_barriered_stores() {
     for (driver, reenter) in support::MODES {
-        let mut vm = support::start(support::config(driver, reenter, true));
+        let mut vm = support::start_vm(support::config(driver, reenter, true));
         let local = support::function_unit(
             "local",
             &["x"],
@@ -650,7 +650,7 @@ fn unpack_unit(count: u8) -> CodeUnit {
 #[test]
 fn unpacking_errors_use_only_cpython_supported_sized_sources() {
     for (driver, reenter) in support::MODES {
-        let mut vm = support::start(support::config(driver, reenter, true));
+        let mut vm = support::start_vm(support::config(driver, reenter, true));
         let list = list::from_slice(
             &mut vm.rt,
             &[support::int(1), support::int(2), support::int(3)],
@@ -697,7 +697,7 @@ fn unpacking_errors_use_only_cpython_supported_sized_sources() {
 #[test]
 fn starred_unpacking_stages_outputs_and_owns_a_fresh_middle_list() {
     for (driver, reenter) in support::MODES {
-        let mut vm = support::start(support::config(driver, reenter, true));
+        let mut vm = support::start_vm(support::config(driver, reenter, true));
         let unit = support::function_unit(
             "star",
             &["source"],
@@ -760,7 +760,7 @@ fn starred_unpacking_stages_outputs_and_owns_a_fresh_middle_list() {
 #[test]
 fn build_mutate_format_and_mapping_only_update() {
     for (driver, reenter) in support::MODES {
-        let mut vm = support::start(support::config(driver, reenter, true));
+        let mut vm = support::start_vm(support::config(driver, reenter, true));
         for op in [Op::BUILD_LIST, Op::BUILD_TUPLE, Op::BUILD_SET] {
             let unit = support::function_unit(
                 "build",
@@ -889,7 +889,7 @@ fn build_mutate_format_and_mapping_only_update() {
 #[test]
 fn comprehension_mutations_and_slice_components_use_object_semantics() {
     for (driver, reenter) in support::MODES {
-        let mut vm = support::start(support::config(driver, reenter, true));
+        let mut vm = support::start_vm(support::config(driver, reenter, true));
         let source = tuple::from_slice(&mut vm.rt, &[support::int(2), support::int(3)])
             .expect("extension source");
         for (build, add, update, expected_length) in [
@@ -956,7 +956,7 @@ fn comprehension_mutations_and_slice_components_use_object_semantics() {
 #[test]
 fn wide_operands_overlap_copy_and_common_constants() {
     for (driver, reenter) in support::MODES {
-        let mut vm = support::start(support::config(driver, reenter, true));
+        let mut vm = support::start_vm(support::config(driver, reenter, true));
         let mut code = vec![Ins::ad(Op::ENTER, 0, 0)];
         code.extend(Ins::wide_abc(Op::COPY_RANGE, 300, 0, 2));
         code.extend(Ins::wide_abc(Op::SUBKV, 302, 301, 0));
@@ -1004,7 +1004,7 @@ fn wide_operands_overlap_copy_and_common_constants() {
 #[test]
 fn taken_backward_comparison_branch_services_pending_async_exception() {
     for (driver, reenter) in support::MODES {
-        let mut vm = support::start(support::config(driver, reenter, true));
+        let mut vm = support::start_vm(support::config(driver, reenter, true));
         let flags = CmpFlags::new(CmpOp::Gt, BranchSense::IfTrue).to_u8();
         let mut unit = support::function_unit(
             "countdown",

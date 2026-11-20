@@ -24,7 +24,7 @@ use objects::{Exc, PyResult, Rt};
 use crate::gil;
 use crate::program::{self, Invocation};
 use crate::registry::StateKey;
-use crate::state::VmThread;
+use crate::state::{Interpreter, VmThread};
 use crate::threads::{ThreadKind, ThreadState};
 
 /// `_interpreters.WHENCE_UNKNOWN`.
@@ -222,7 +222,7 @@ static ID: StateKey = StateKey::new("interpreters.id");
 struct Entry {
     /// Its id.
     id: i64,
-    /// The boxed `VmThread` (from `Box::into_raw`), as an address.
+    /// The boxed interpreter, as an exposed address.
     vm: usize,
     /// The main interpreter whose family it belongs to (its address).
     root: usize,
@@ -248,7 +248,7 @@ struct Registry {
     next_id: i64,
     /// Subinterpreters, oldest first.
     entries: Vec<Entry>,
-    /// Start-up records of main interpreters, by `VmThread` address.
+    /// Start-up records of main interpreters, by interpreter address.
     startups: Vec<(usize, Invocation)>,
 }
 
@@ -309,7 +309,12 @@ pub fn run_new_interpreter_hook(vm: &mut VmThread) {
 
 /// The interpreter id of `vm`: 0 for a main interpreter.
 pub fn id_of(vm: &VmThread) -> i64 {
-    let id = vm.state(&ID);
+    id_of_interpreter(vm.interpreter())
+}
+
+/// Interpreter identity readable by a GIL-protected inspector.
+pub fn id_of_interpreter(interpreter: &Interpreter) -> i64 {
+    let id = interpreter.state(&ID);
     if id.is_int() { id.as_int() } else { 0 }
 }
 
@@ -336,7 +341,7 @@ fn root_of(registry: &Registry, vm: &VmThread) -> usize {
     let id = id_of(vm);
     if id == 0 {
         // Exposed: `enter_main` attaches to a main interpreter by this address.
-        return core::ptr::from_ref(vm).expose_provenance();
+        return vm.interpreter_ptr().expose_provenance();
     }
     registry
         .entries
@@ -353,7 +358,7 @@ pub fn record_startup(vm: &mut VmThread, invocation: &Invocation) {
     if !is_main(vm) {
         return;
     }
-    let address = core::ptr::from_mut(vm).addr();
+    let address = vm.interpreter_ptr().addr();
     {
         let mut registry = registry();
         registry.startups.retain(|(owner, _)| *owner != address);
@@ -365,7 +370,7 @@ pub fn record_startup(vm: &mut VmThread, invocation: &Invocation) {
 
 /// Drops a main interpreter's start-up record when it ends.
 fn forget_startup(vm: &mut VmThread) {
-    let address = core::ptr::from_mut(vm).addr();
+    let address = vm.interpreter_ptr().addr();
     registry().startups.retain(|(owner, _)| *owner != address);
 }
 
@@ -374,7 +379,7 @@ pub fn startup_of(vm: &VmThread) -> Option<Invocation> {
     let registry = registry();
     let id = id_of(vm);
     if id == 0 {
-        let address = core::ptr::from_ref(vm).addr();
+        let address = vm.interpreter_ptr().addr();
         return registry
             .startups
             .iter()
@@ -393,7 +398,7 @@ pub fn startup_of(vm: &VmThread) -> Option<Invocation> {
 /// For the remote-debugging inspector (ADR 0122): an address may be read only while its GIL
 /// is held through [`gil::Gil::inspect`], which refuses once the interpreter is freed (its
 /// drop retires the GIL first).
-pub fn subinterpreters(main: &VmThread) -> Vec<(usize, Arc<gil::Gil>)> {
+pub fn subinterpreters(main: &Interpreter) -> Vec<(usize, Arc<gil::Gil>)> {
     let root = core::ptr::from_ref(main).addr();
     registry()
         .entries
@@ -550,16 +555,17 @@ where
     let record = startup.clone();
     let made = caller.allow_threads(move || {
         let previous = gil::current_thread_state();
-        let mut child = match VmThread::new(vm_config) {
+        let mut child = match Interpreter::new(vm_config) {
             Ok(child) => child,
             Err(error) => {
                 gil::set_current_thread_state(previous);
                 return Err(error.to_string());
             }
         };
-        child.rt.anchor_native_stack(budget);
-        child.set_state(&ID, Value::int(id).expect("interpreter ids stay small"));
-        let outcome = init(&mut child, record.as_ref());
+        let context = child.main_context_mut();
+        context.rt.anchor_native_stack(budget);
+        context.set_state(&ID, Value::int(id).expect("interpreter ids stay small"));
+        let outcome = init(context, record.as_ref());
         let gil = Arc::clone(child.gil());
         let main = child.threads().main();
         let result = match outcome {
@@ -700,28 +706,39 @@ unsafe fn attached<R>(
     body: impl FnOnce(&mut VmThread, NonNull<ThreadState>) -> R,
     mode: Attach,
 ) -> Result<R, EnterError> {
-    let raw = core::ptr::with_exposed_provenance_mut::<VmThread>(target);
+    let raw = core::ptr::with_exposed_provenance_mut::<Interpreter>(target);
     // SAFETY: caller contract: the interpreter is live; its GIL and main state never change
     // after creation, so reading them before taking the GIL is sound.
     let (gil, main) = unsafe { (Arc::clone((*raw).gil()), (*raw).threads().main()) };
     let previous = gil::current_thread_state();
     gil.take(main);
-    // SAFETY: the GIL is held, so this thread alone touches the interpreter.
-    let vm = unsafe { &mut *raw };
-    let existing = if mode == Attach::Fresh {
-        None
-    } else {
-        vm.thread_state_of(current_ident())
-    };
+    // SAFETY: the GIL is held; the interpreter and any registered blocks are live.
+    let interpreter = unsafe { &mut *raw };
+    let mut existing = None;
+    if mode != Attach::Fresh {
+        let ident = current_ident();
+        let mut state = interpreter.threads().head();
+        while !state.is_null() {
+            // SAFETY: registered blocks are live under the GIL.
+            unsafe {
+                if (*state).ident() == ident {
+                    existing = NonNull::new(state);
+                    break;
+                }
+                state = (*state).next();
+            }
+        }
+    }
     let (state, created) = if let Some(state) = existing {
         (state, false)
     } else {
-        let config = *vm.config();
-        match ThreadState::new(config.thread_stack_bytes, config.deopt_seed) {
+        let config = *interpreter.config();
+        // SAFETY: this interpreter is live and owns any new block.
+        match unsafe { ThreadState::new(NonNull::new_unchecked(raw), config.thread_stack_bytes) } {
             Ok(mut fresh) => {
                 fresh.kind = ThreadKind::Foreign;
                 fresh.bind_current_thread(budget);
-                (vm.register_thread(fresh), true)
+                (interpreter.register_thread(fresh), true)
             }
             Err(error) => {
                 gil.release(main, false);
@@ -732,18 +749,22 @@ unsafe fn attached<R>(
             }
         }
     };
-    gil::set_current_thread_state(state.as_ptr());
-    // SAFETY: `state` is registered with this interpreter and the GIL is held.
-    unsafe { vm.switch_thread(state) };
+    gil.replace_holder(state.as_ptr());
+    // SAFETY: `state` is registered and we hold its interpreter's GIL.
+    let vm = unsafe { &mut *VmThread::activate_thread(state) };
+    let old_budget = vm.rt.native_stack_budget();
     vm.rt.anchor_native_stack(budget);
     let result = body(vm, state);
-    if mode != Attach::Ending && created {
-        vm.run_thread_exit_hooks();
-        let retired = vm.retire_thread(state);
+    if mode == Attach::Ending {
         gil.release(state.as_ptr(), false);
-        drop(retired);
+    } else if created {
+        crate::threads::finish(vm, state, &gil);
     } else {
-        gil.release(state.as_ptr(), false);
+        vm.rt.anchor_native_stack(old_budget);
+        // SAFETY: this temporary re-entry must retain the more distant original floor.
+        let floor = unsafe { (*state.as_ptr()).parked_native_floor() };
+        // SAFETY: the parked floor survives this scope and the context still owns its GIL.
+        unsafe { VmThread::detach(core::ptr::from_mut(vm), floor) };
     }
     gil::set_current_thread_state(previous);
     Ok(result)
@@ -799,7 +820,7 @@ fn end_interpreter(vm: &mut VmThread, _state: NonNull<ThreadState>) {
     if VIEWED.get().is_some_and(|viewed| viewed(id_of(vm))) {
         return;
     }
-    let raw = core::ptr::from_mut(vm);
+    let raw = vm.interpreter_ptr();
     // SAFETY: the registry made the box with `Box::into_raw` and the interpreter is claimed,
     // so nothing else uses it; nothing uses `vm` after this.
     drop(unsafe { Box::from_raw(raw) });
@@ -810,7 +831,7 @@ fn end_interpreter(vm: &mut VmThread, _state: NonNull<ThreadState>) {
 fn destroy_remaining(vm: &mut VmThread) {
     let left: Vec<i64> = {
         let registry = registry();
-        let root = core::ptr::from_mut(vm).addr();
+        let root = vm.interpreter_ptr().addr();
         registry
             .entries
             .iter()

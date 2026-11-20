@@ -15,7 +15,7 @@
 
 use core::cell::Cell;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,37 +30,11 @@ pub const DEFAULT_INTERVAL_US: u64 = 5_000;
 /// Bumped whenever a machine-code write window closes ([`note_code_write`]).
 static CODE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// The wait word of the main thread of the newest interpreter: the signal handler wakes it.
-static MAIN_WAIT: AtomicPtr<AtomicU32> = AtomicPtr::new(null_mut());
-
-/// A signal arrived while a thread other than the main one held the GIL: that thread cleared
-/// `POLL_SIGNAL`, and the main thread raises it again when it next runs (docs/design/threads.md
-/// §9).
-static SIGNAL_DEFERRED: AtomicBool = AtomicBool::new(false);
-
-/// Records a signal that only the main thread may handle, and wakes the main thread: it may
-/// have checked for signals after the deferring thread cleared `POLL_SIGNAL` and before this.
-pub(crate) fn defer_signal() {
-    SIGNAL_DEFERRED.store(true, Ordering::Release);
-    wake_main();
-}
-
-/// What [`wake_main`] adds to the main thread's wait word; an unpark sets bit 0
-/// ([`UNPARKED`]), which the addition leaves alone.
+/// A signal increments the wait word without changing the unpark bit.
 const SIGNAL_WAKE: u32 = 2;
 
 /// The bit an unpark sets in a parked thread's wait word.
 pub(crate) const UNPARKED: u32 = 1;
-
-/// Takes the deferred signal, if any.
-pub(crate) fn take_deferred_signal() -> bool {
-    SIGNAL_DEFERRED.swap(false, Ordering::AcqRel)
-}
-
-/// Whether a deferred signal waits for the main thread.
-pub(crate) fn signal_deferred() -> bool {
-    SIGNAL_DEFERRED.load(Ordering::Acquire)
-}
 
 thread_local! {
     /// The thread state this OS thread runs (null when it runs none).
@@ -101,53 +75,10 @@ pub fn note_code_write() {
     CODE_EPOCH.fetch_add(1, Ordering::Release);
 }
 
-/// Makes `word` the main thread's wait word, the one [`wake_main`] wakes, unless another
-/// interpreter's word is set.
-pub(crate) fn set_main_wait(word: &WaitWord) {
-    // Signals belong to the main thread of the process's first interpreter: a later
-    // interpreter (a subinterpreter) leaves its word unclaimed.
-    let _ = MAIN_WAIT.compare_exchange(
-        null_mut(),
-        word.0.as_ptr().cast(),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
-}
-
-/// Makes `word` the main thread's wait word unconditionally: the child of a fork, whose
-/// forking thread became the main thread.
-pub(crate) fn reset_main_wait(word: &WaitWord) {
-    MAIN_WAIT.store(word.0.as_ptr().cast(), Ordering::Release);
-}
-
-/// Forgets `word` as the main thread's wait word if it is the current one (its interpreter
-/// ends).
-pub(crate) fn clear_main_wait(word: &WaitWord) {
-    let _ = MAIN_WAIT.compare_exchange(
-        word.0.as_ptr().cast(),
-        null_mut(),
-        Ordering::AcqRel,
-        Ordering::Relaxed,
-    );
-}
-
-/// Wakes the main thread if it waits in one of the runtime's blocking calls: the signal
-/// handler calls it after tripping a signal. Async-signal-safe: two atomic operations and one
-/// system call.
-///
-/// It changes the word before waking ([`SIGNAL_WAKE`]), so a main thread that read the word,
-/// found no signal and has not reached its wait yet does not sleep through this wake.
-pub fn wake_main() {
-    let word = MAIN_WAIT.load(Ordering::Acquire);
-    if !word.is_null() {
-        // SAFETY: the word belongs to a thread state that stays allocated while registered
-        // here, and its interpreter outlives every caller: the signal bridge's trip (its
-        // detach waits for running trips) and a thread that holds the GIL (`defer_signal`).
-        unsafe {
-            (*word).fetch_add(SIGNAL_WAKE, Ordering::Release);
-            wake(&*word, true);
-        }
-    }
+/// Notifies the targeted block of a signal before waking its waiter.
+pub(crate) fn wake_signal(word: &WaitWord) {
+    word.0.fetch_add(SIGNAL_WAKE, Ordering::Release);
+    wake(&word.0, true);
 }
 
 /// How a [`WaitWord::wait`] ended.
@@ -500,10 +431,16 @@ impl Gil {
         unsafe { (joined.on_take)(joined.token) };
     }
 
-    /// Records the interpreter's poll word (its address never changes).
+    /// Publishes the actual GIL holder's poll word for blocked waiters.
     pub fn set_eval_breaker(&self, poll: &AtomicU32) {
-        self.eval_breaker
-            .store(core::ptr::from_ref(poll).cast_mut(), Ordering::Release);
+        let poll = core::ptr::from_ref(poll).cast_mut();
+        self.eval_breaker.store(poll, Ordering::Release);
+        let joined = self.joined.load(Ordering::Acquire);
+        if !joined.is_null() {
+            // SAFETY: the holder of this GIL is the only one who can replace this join.
+            let lock = unsafe { &(*joined).lock };
+            lock.eval_breaker.store(poll, Ordering::Release);
+        }
     }
 
     /// `sys.getswitchinterval()` in microseconds.
@@ -582,7 +519,7 @@ impl Gil {
     /// interval without a hand-over it asks the holder to drop it. Once the interpreter
     /// finalizes, a thread other than the main one never returns from here (it hangs, as
     /// CPython's daemon threads do, gh-87135). The caller then installs `state` in the active
-    /// slot (`VmThread::switch_thread`).
+    /// block (`VmThread::activate_thread`).
     pub fn take(&self, state: *const ThreadState) {
         if !self.acquire(state) {
             hang();
@@ -641,6 +578,18 @@ impl Gil {
         true
     }
 
+    /// Assigns a taken GIL to the actual attachment after a temporary claim.
+    pub(crate) fn replace_holder(&self, state: *const ThreadState) {
+        let mut guard = self.lock();
+        guard.holder = state.addr();
+        let joined = self.joined.load(Ordering::Acquire);
+        if !joined.is_null() {
+            // SAFETY: this thread holds the GIL and its joined lock if present.
+            let lock = unsafe { &(*joined).lock };
+            lock.replace_holder(state);
+        }
+    }
+
     /// Releases the GIL that `state` holds. With `forced` and a thread waiting, returns only
     /// once another thread took it (CPython's forced switching).
     pub fn release(&self, state: *const ThreadState, forced: bool) {
@@ -652,6 +601,7 @@ impl Gil {
         HOLDS.with(|holds| holds.set(false));
         let me = state.addr();
         let mut guard = self.lock();
+        self.eval_breaker.store(null_mut(), Ordering::Release);
         guard.locked = false;
         // Every thread that waits on `released` counted itself in `waiting` in the same
         // critical section where it saw `locked`, before waiting, and uncounts itself only
@@ -674,8 +624,8 @@ impl Gil {
     fn request_drop(&self) {
         let poll = self.eval_breaker.load(Ordering::Acquire);
         if !poll.is_null() {
-            // SAFETY: the poll word lives in the interpreter, which outlives every thread
-            // that can still take its GIL (threads hang once it finalizes).
+            // SAFETY: requesters hold this GIL's mutex. The holder clears the pointer
+            // under that mutex before its block can be unregistered and freed.
             unsafe { (*poll).fetch_or(Thread::POLL_GIL, Ordering::Relaxed) };
         }
     }

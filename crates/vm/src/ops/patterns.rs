@@ -42,7 +42,7 @@ unsafe fn pattern_flag(st: &mut St, o: impl Operands, flag: TypeFlags) -> Ctl {
     unsafe {
         let value = st.r(o.d());
         // Immediate numbers and singletons cannot have either pattern protocol.
-        let result = value.is_heap() && (&*st.th.cast::<Rt>()).has_type_flags(value, flag);
+        let result = value.is_heap() && Rt::from_thread_ref(st.th).has_type_flags(value, flag);
         st.w(o.a(), Value::from_bool(result));
     }
     Ctl::Next
@@ -153,7 +153,7 @@ fn keys_impl(rt: &mut Rt, subject: Value, keys: Value) -> PyResult<Value> {
     let keys = Gc::<Tuple>::downcast(keys).expect("MATCH_KEYS keys are a tuple");
     let count = tuple::len(keys);
     if count == 0 {
-        return Ok(rt.consts.empty_tuple);
+        return Ok(rt.shared().consts.empty_tuple);
     }
     let seen = dict::new(rt)?;
     let seen = Gc::<Dict>::exact(seen).expect("new dict");
@@ -161,7 +161,7 @@ fn keys_impl(rt: &mut Rt, subject: Value, keys: Value) -> PyResult<Value> {
     let get_name = objects::intern::intern_static(rt, "get")?;
     let get = attribute::getattr(rt, subject, get_name)?;
     scratch::rooted(rt, count, |rt, values| {
-        for (index, slot) in values.iter_mut().enumerate() {
+        for (index, slot) in values.cells().iter().enumerate() {
             let key = tuple::item(keys, index);
             if dict::contains(rt, seen, key)? {
                 let text = repr::repr(rt, key)?;
@@ -176,7 +176,7 @@ fn keys_impl(rt: &mut Rt, subject: Value, keys: Value) -> PyResult<Value> {
             if value == sentinel {
                 return Ok(Value::NONE);
             }
-            *slot = value;
+            slot.set(value);
         }
         tuple::from_slice(rt, values)
     })
@@ -263,9 +263,9 @@ fn class_impl(rt: &mut Rt, subject: Value, class: Value, spec: Value) -> PyResul
     let seen = dict::new(rt)?;
     let seen = Gc::<Dict>::exact(seen).expect("new dict");
     scratch::rooted(rt, positional + tuple::len(keywords), |rt, values| {
-        for (index, slot) in values.iter_mut().enumerate() {
+        for (index, slot) in values.cells().iter().enumerate() {
             if index < positional && self_match {
-                *slot = subject;
+                slot.set(subject);
                 continue;
             }
             let name = if index < positional {
@@ -299,7 +299,7 @@ fn class_impl(rt: &mut Rt, subject: Value, class: Value, spec: Value) -> PyResul
             let Some(value) = attribute::getattr_opt(rt, subject, name)? else {
                 return Ok(Value::NONE);
             };
-            *slot = value;
+            slot.set(value);
         }
         tuple::from_slice(rt, values)
     })
@@ -323,7 +323,7 @@ pub unsafe extern "C" fn interpolation(
     let conversion = if conversion == 0 {
         Value::NONE
     } else {
-        rt.consts.latin1_chars[b" sra"[conversion] as usize]
+        rt.shared().consts.latin1_chars[b" sra"[conversion] as usize]
     };
     to_abi(template::new_interpolation(
         rt, value, expression, conversion, spec,

@@ -37,7 +37,7 @@ enum Role {
     Value,
     /// A `MAKE_FUNCTION` spec.
     Function,
-    /// A `CALL_KW` site's keyword names.
+    /// A call site's keyword names.
     KwNames,
     /// A `MATCH_CLASS` spec.
     ClassPattern,

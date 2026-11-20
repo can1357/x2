@@ -76,11 +76,11 @@ use abi::{
 };
 use gc::{NativeFloor, Roots};
 use objects::string::Str;
-use objects::{Exc, Gc, PyResult, Rt, typeops};
+use objects::{Exc, Gc, PyResult, Rt, typeops, unit_to_abi};
 
 use crate::dispatch;
 use crate::dunder;
-use crate::function::{Function, frame_function};
+use crate::function::{self, Function, frame_function};
 use crate::generator;
 use crate::operand::Operands;
 use crate::slow::{RECURSION_MESSAGE, generic, recursion_error, slow};
@@ -638,6 +638,27 @@ pub unsafe fn enter_cont(
     }
 }
 
+/// Links the exact function of a continuation while its caller is published.
+///
+/// # Safety
+/// Both slices are live and the caller has published the instruction and its frame.
+#[cold]
+#[inline(never)]
+unsafe fn prepare_above(
+    th: *mut Thread,
+    function: Gc<Function>,
+    args: &[Value],
+    saved: &[Value],
+) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    unit_to_abi(abi::rooted(vm, args.len() + saved.len(), |vm, roots| {
+        roots.copy_from_slice(0, args);
+        roots.copy_from_slice(args.len(), saved);
+        function::prepare(vm, function)
+    }))
+}
+
 /// The frame push of [`enter_py_above`] and [`enter_cont`]: `saved` words, then the header,
 /// then `args`, above the running frame's top.
 ///
@@ -664,6 +685,21 @@ unsafe fn push_above(
     let base = top.wrapping_add(saved.len() + FRAME_HEADER_SLOTS);
     // The callee's ENTER checks its whole frame; the words written here are checked first.
     let fits = base.wrapping_add(args.len()).addr() <= stack_end.addr();
+    if function.entry().is_null() {
+        generic!(st, o);
+        // SAFETY: the handler owns the running thread.
+        let th = unsafe { &*st.th };
+        if !fits || th.depth >= th.recursion_limit() {
+            let _ = slow!(st, o, recursion_error(st.th));
+            return Ctl::Raise;
+        }
+        // SAFETY: the current frame is live and the argument slices remain live.
+        unsafe { crate::slow::publish(st, o) };
+        // SAFETY: the current frame and instruction are now published.
+        if Value::from_bits(unsafe { prepare_above(st.th, function, args, saved) }).is_err() {
+            return Ctl::Raise;
+        }
+    }
     // SAFETY: `st.th` is the running thread.
     if !fits || !unsafe { push_depth(&mut *st.th) } {
         let _ = slow!(st, o, recursion_error(st.th));
@@ -763,7 +799,7 @@ pub const INFO_FRAME_OBJECT: u16 = 1 << 15;
 /// exceed `th.recursion_limit`.
 #[inline(always)]
 pub const fn push_depth(th: &mut Thread) -> bool {
-    if th.depth >= th.recursion_limit {
+    if th.depth >= th.recursion_limit() {
         return false;
     }
     th.depth += 1;

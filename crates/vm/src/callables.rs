@@ -36,6 +36,12 @@ fn code(this: Value) -> Gc<Code> {
     Gc::<Code>::downcast(this).expect("code descriptor receiver")
 }
 
+fn prepared_code(rt: &mut Rt, this: Value) -> PyResult<Gc<Code>> {
+    let code = code(this);
+    code::prepare_rt(rt, code)?;
+    Ok(code)
+}
+
 fn closure_cell(this: Value) -> Gc<ClosureCell> {
     Gc::<ClosureCell>::downcast(this).expect("cell descriptor receiver")
 }
@@ -111,13 +117,6 @@ fn get_code(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(function(this).shown_code().value(rt))
 }
 
-fn free_count(code: Gc<Code>) -> usize {
-    code.cells()
-        .iter()
-        .filter(|cell| matches!(cell.source, CellSource::Closure(_)))
-        .count()
-}
-
 /// `CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR`.
 const CODE_KIND_FLAGS: u32 = 0x20 | 0x80 | 0x200;
 
@@ -127,7 +126,7 @@ fn set_code(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
     };
     let function = function(this);
     let needed = Gc::<Tuple>::downcast(function.closure()).map_or(0, tuple::len);
-    let actual = free_count(code);
+    let actual = code.free_count();
     if needed != actual {
         let name = Gc::<Str>::downcast(function.field(FunctionField::Name)).expect("function name");
         return Err(rt.raise(
@@ -150,9 +149,7 @@ fn set_code(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
             1,
         )?;
     }
-    function::notify(vm, FunctionEvent::ModifyCode, function, code.value(&vm.rt));
-    function::set_code(vm, function, code);
-    Ok(())
+    function::set_code(vm, function, code)
 }
 
 fn get_annotations(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -293,7 +290,7 @@ fn function_new(rt: &mut Rt, _this: Value, args: &[Value], kwnames: Value) -> Py
     }
     rooted(rt, NAMES.len(), |rt, values| {
         let mut present = [false; 6];
-        values[..npos].copy_from_slice(&args[..npos]);
+        values.copy_from_slice(0, &args[..npos]);
         present[..npos].fill(true);
         for i in 0..nkw {
             let name = tuple::item(names.expect("keyword names"), i);
@@ -321,7 +318,7 @@ fn function_new(rt: &mut Rt, _this: Value, args: &[Value], kwnames: Value) -> Py
                     ),
                 ));
             }
-            values[index] = args[npos + i];
+            values.set(index, args[npos + i]);
             present[index] = true;
         }
         for index in 0..2 {
@@ -376,7 +373,7 @@ fn function_new(rt: &mut Rt, _this: Value, args: &[Value], kwnames: Value) -> Py
                 return Err(rt.raise(Exc::TypeError, message));
             }
         }
-        let count = free_count(code);
+        let count = code.free_count();
         let closure = Gc::<Tuple>::downcast(values[4]);
         if count != 0 && closure.is_none() {
             return Err(rt.raise(Exc::TypeError, "arg 5 (closure) must be tuple"));
@@ -549,16 +546,15 @@ static CELL_METHODS: &[MethodDef] = &[
 
 /// Field `index` (in `types.CodeType` argument order) of a stand-in code object
 /// ([`code::new_stand_in`]); `None` for compiled code.
-fn stand_in_field(this: Value, index: usize) -> Option<Value> {
-    code(this)
-        .stand_in()
-        .map(|fields| tuple::item(fields, index))
+fn stand_in_field(code: Gc<Code>, index: usize) -> Option<Value> {
+    code.stand_in().map(|fields| tuple::item(fields, index))
 }
 
 macro_rules! code_value_getters {
     ($(($getter:ident, $accessor:ident, $field:expr)),* $(,)?) => { $(
-        fn $getter(_rt: &mut Rt, this: Value) -> PyResult<Value> {
-            Ok(stand_in_field(this, $field).unwrap_or_else(|| code(this).$accessor()))
+        fn $getter(rt: &mut Rt, this: Value) -> PyResult<Value> {
+            let code = prepared_code(rt, this)?;
+            Ok(stand_in_field(code, $field).unwrap_or_else(|| code.$accessor()))
         }
     )* };
 }
@@ -571,10 +567,11 @@ code_value_getters!(
 macro_rules! code_int_getters {
     ($(($getter:ident, $accessor:ident, $field:expr)),* $(,)?) => { $(
         fn $getter(rt: &mut Rt, this: Value) -> PyResult<Value> {
-            if let Some(value) = stand_in_field(this, $field) {
+            let code = prepared_code(rt, this)?;
+            if let Some(value) = stand_in_field(code, $field) {
                 return Ok(value);
             }
-            int::from_i64(rt, code(this).$accessor() as i64)
+            int::from_i64(rt, code.$accessor() as i64)
         }
     )* };
 }
@@ -600,20 +597,21 @@ pub(crate) fn local_slots(code: Gc<Code>) -> impl Iterator<Item = usize> {
 }
 
 fn co_nlocals(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if let Some(value) = stand_in_field(this, 3) {
+    let code = prepared_code(rt, this)?;
+    if let Some(value) = stand_in_field(code, 3) {
         return Ok(value);
     }
-    int::from_i64(rt, local_slots(code(this)).count() as i64)
+    int::from_i64(rt, local_slots(code).count() as i64)
 }
 
 fn co_varnames(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if let Some(value) = stand_in_field(this, 9) {
+    let code = prepared_code(rt, this)?;
+    if let Some(value) = stand_in_field(code, 9) {
         return Ok(value);
     }
-    let code = code(this);
     rooted(rt, local_slots(code).count(), |rt, slots| {
-        for (output, index) in slots.iter_mut().zip(local_slots(code)) {
-            *output = code.slot_name(index);
+        for (output, index) in slots.cells().iter().zip(local_slots(code)) {
+            output.set(code.slot_name(index));
         }
         tuple::from_slice(rt, slots)
     })
@@ -662,25 +660,25 @@ pub(crate) fn freevar_indices(code: Gc<Code>) -> Vec<usize> {
 }
 
 fn co_cellvars(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if let Some(value) = stand_in_field(this, 17) {
+    let code = prepared_code(rt, this)?;
+    if let Some(value) = stand_in_field(code, 17) {
         return Ok(value);
     }
-    let code = code(this);
     cell_names(rt, code, &cellvar_indices(code))
 }
 
 fn co_freevars(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if let Some(value) = stand_in_field(this, 16) {
+    let code = prepared_code(rt, this)?;
+    if let Some(value) = stand_in_field(code, 16) {
         return Ok(value);
     }
-    let code = code(this);
     cell_names(rt, code, &freevar_indices(code))
 }
 
 fn cell_names(rt: &mut Rt, code: Gc<Code>, indices: &[usize]) -> PyResult<Value> {
     rooted(rt, indices.len(), |rt, slots| {
-        for (slot, &index) in slots.iter_mut().zip(indices) {
-            *slot = code.name_at(code.cells()[index].name);
+        for (slot, &index) in slots.cells().iter().zip(indices) {
+            slot.set(code.name_at(code.cells()[index].name));
         }
         tuple::from_slice(rt, slots)
     })
@@ -724,14 +722,14 @@ pub fn visible_consts(code: Gc<Code>) -> Vec<usize> {
 }
 
 fn co_consts(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if let Some(value) = stand_in_field(this, 7) {
+    let code = prepared_code(rt, this)?;
+    if let Some(value) = stand_in_field(code, 7) {
         return Ok(value);
     }
-    let code = code(this);
     let visible = visible_consts(code);
     rooted(rt, visible.len(), |rt, slots| {
-        for (slot, &index) in slots.iter_mut().zip(&visible) {
-            *slot = code.consts()[index];
+        for (slot, &index) in slots.cells().iter().zip(&visible) {
+            slot.set(code.consts()[index]);
         }
         tuple::from_slice(rt, slots)
     })
@@ -783,15 +781,15 @@ pub fn name_indices(code: Gc<Code>) -> Vec<usize> {
 }
 
 fn co_names(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if let Some(value) = stand_in_field(this, 8) {
+    let code = prepared_code(rt, this)?;
+    if let Some(value) = stand_in_field(code, 8) {
         return Ok(value);
     }
-    let code = code(this);
     let names = Gc::<Tuple>::exact(code.names()).expect("code names");
     let indices = name_indices(code);
     rooted(rt, indices.len(), |rt, slots| {
-        for (slot, &index) in slots.iter_mut().zip(&indices) {
-            *slot = tuple::item(names, index);
+        for (slot, &index) in slots.cells().iter().zip(&indices) {
+            slot.set(tuple::item(names, index));
         }
         tuple::from_slice(rt, slots)
     })
@@ -801,13 +799,13 @@ fn co_names(rt: &mut Rt, this: Value) -> PyResult<Value> {
 /// opaque bytecode ([`opaque_co_code`], ADR 0011), remembered so `types.CodeType(...)` can map
 /// it back to this code object.
 fn co_code(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if let Some(value) = stand_in_field(this, 6) {
+    let code = prepared_code(rt, this)?;
+    if let Some(value) = stand_in_field(code, 6) {
         return Ok(value);
     }
-    let code = code(this);
     let opaque = opaque_co_code(code);
     rooted(rt, 1, |rt, slots| {
-        slots[0] = objects::bytes::from_bytes(rt, &opaque)?;
+        slots.set(0, objects::bytes::from_bytes(rt, &opaque)?);
         remember_handed_out(rt, code, slots[0])?;
         Ok(slots[0])
     })
@@ -988,10 +986,10 @@ fn varname_from_oparg(rt: &mut Rt, this: Value, oparg: Value) -> PyResult<Value>
             "Python int too large to convert to C int",
         ));
     };
-    if code(this).stand_in().is_some() {
+    let code = prepared_code(rt, this)?;
+    if code.stand_in().is_some() {
         return Err(bytecode_unavailable(rt));
     }
-    let code = code(this);
     let entries = locals_plus(code);
     usize::try_from(oparg)
         .ok()
@@ -1015,26 +1013,27 @@ fn position_value(rt: &mut Rt, location: Location) -> PyResult<Value> {
         return tuple::from_slice(rt, &[Value::NONE; 4]);
     }
     rooted(rt, 4, |rt, slots| {
-        for (slot, value) in slots.iter_mut().zip([
+        for (slot, value) in slots.cells().iter().zip([
             location.line,
             location.end_line,
             location.col,
             location.end_col,
         ]) {
-            *slot = int::from_i64(rt, i64::from(value))?;
+            slot.set(int::from_i64(rt, i64::from(value))?);
         }
         tuple::from_slice(rt, slots)
     })
 }
 
 fn co_positions(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if stand_in_field(this, 0).is_some() {
+    let code = prepared_code(rt, this)?;
+    if stand_in_field(code, 0).is_some() {
         return empty_iterator(rt);
     }
-    let shown = code(this).shown_locations();
+    let shown = code.shown_locations();
     rooted(rt, shown.len(), |rt, slots| {
-        for (slot, &location) in slots.iter_mut().zip(&shown) {
-            *slot = position_value(rt, location)?;
+        for (slot, &location) in slots.cells().iter().zip(&shown) {
+            slot.set(position_value(rt, location)?);
         }
         let positions = tuple::from_slice(rt, slots)?;
         tuple::iter(rt, Gc::<Tuple>::exact(positions).expect("positions tuple"))
@@ -1042,10 +1041,11 @@ fn co_positions(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn co_lines(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if stand_in_field(this, 0).is_some() {
+    let code = prepared_code(rt, this)?;
+    if stand_in_field(code, 0).is_some() {
         return empty_iterator(rt);
     }
-    let shown = code(this).shown_locations();
+    let shown = code.shown_locations();
     let length = shown.len();
     let mut runs = Vec::new();
     let mut start = 0;
@@ -1064,7 +1064,7 @@ fn co_lines(rt: &mut Rt, this: Value) -> PyResult<Value> {
         start = end;
     }
     rooted(rt, runs.len(), |rt, slots| {
-        for (slot, &(start, end, line)) in slots.iter_mut().zip(&runs) {
+        for (slot, &(start, end, line)) in slots.cells().iter().zip(&runs) {
             // One code word is one two-byte code unit, as in `f_lasti` (ADR 0094).
             let start = int::from_i64(rt, (start * 2) as i64)?;
             let end = int::from_i64(rt, (end * 2) as i64)?;
@@ -1072,7 +1072,7 @@ fn co_lines(rt: &mut Rt, this: Value) -> PyResult<Value> {
                 Some(line) => int::from_i64(rt, i64::from(line))?,
                 None => Value::NONE,
             };
-            *slot = tuple::from_slice(rt, &[start, end, line])?;
+            slot.set(tuple::from_slice(rt, &[start, end, line])?);
         }
         let lines = tuple::from_slice(rt, slots)?;
         tuple::iter(rt, Gc::<Tuple>::exact(lines).expect("lines tuple"))
@@ -1082,16 +1082,17 @@ fn co_lines(rt: &mut Rt, this: Value) -> PyResult<Value> {
 /// `co_branches()`: `(source, left, right)` offsets (`f_lasti` units) of the branches
 /// `sys.monitoring` reports `BRANCH_LEFT`/`BRANCH_RIGHT` events for (`trace::branches`).
 fn co_branches(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    if stand_in_field(this, 0).is_some() {
+    let code = prepared_code(rt, this)?;
+    if stand_in_field(code, 0).is_some() {
         return empty_iterator(rt);
     }
-    let branches = crate::trace::branches(&code(this));
+    let branches = crate::trace::branches(&code);
     rooted(rt, branches.len(), |rt, slots| {
-        for (slot, &(source, left, right)) in slots.iter_mut().zip(&branches) {
+        for (slot, &(source, left, right)) in slots.cells().iter().zip(&branches) {
             let source = int::from_i64(rt, i64::from(source) * 2)?;
             let left = int::from_i64(rt, i64::from(left) * 2)?;
             let right = int::from_i64(rt, i64::from(right) * 2)?;
-            *slot = tuple::from_slice(rt, &[source, left, right])?;
+            slot.set(tuple::from_slice(rt, &[source, left, right])?);
         }
         let branches = tuple::from_slice(rt, slots)?;
         tuple::iter(rt, Gc::<Tuple>::exact(branches).expect("branches tuple"))
@@ -1105,11 +1106,19 @@ fn empty_iterator(rt: &mut Rt) -> PyResult<Value> {
     tuple::iter(rt, Gc::<Tuple>::exact(empty).expect("empty tuple"))
 }
 
-/// `co_linetable` (field 14) and `co_exceptiontable` (field 15): a stand-in's given bytes;
-/// empty for compiled code, whose positions and handlers are not CPython tables (ADR 0011:
-/// `co_lines()`, `co_positions()` and the opaque `co_code` carry them).
-fn co_table<const FIELD: usize>(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    match stand_in_field(this, FIELD) {
+/// `co_linetable`: a stand-in's given bytes, or the compiled code's shown positions.
+fn co_linetable(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let code = prepared_code(rt, this)?;
+    if let Some(value) = stand_in_field(code, 14) {
+        return Ok(value);
+    }
+    objects::bytes::from_bytes(rt, &code.linetable())
+}
+
+/// `co_exceptiontable`: a stand-in's given bytes, or empty for x2's own handlers.
+fn co_exceptiontable(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let code = prepared_code(rt, this)?;
+    match stand_in_field(code, 15) {
         Some(value) => Ok(value),
         None => objects::bytes::from_bytes(rt, &[]),
     }
@@ -1159,7 +1168,8 @@ fn code_equal(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
     if a == b {
         return Ok(true);
     }
-    let (left, right) = (code(a), code(b));
+    let left = prepared_code(rt, a)?;
+    let right = prepared_code(rt, b)?;
     match (left.stand_in(), right.stand_in()) {
         (None, None) => {}
         (Some(x), Some(y)) => {
@@ -1185,12 +1195,12 @@ fn code_equal(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
     for getter in CODE_EQ_FIELDS {
         let p = getter(rt, a)?;
         let q = rooted(rt, 1, |rt, slots| {
-            slots[0] = p;
+            slots.set(0, p);
             getter(rt, b)
         })?;
         let same = rooted(rt, 2, |rt, slots| {
-            slots[0] = p;
-            slots[1] = q;
+            slots.set(0, p);
+            slots.set(1, q);
             values_equal(rt, p, q)
         })?;
         if !same {
@@ -1262,7 +1272,7 @@ fn constant_equal(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
 /// `code.__hash__`: consistent with [`code_compare`] (from the name, the counts, the flags,
 /// the first line and the opaque bytecode, or a stand-in's name, counts and flags).
 fn code_hash(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let code = code(this);
+    let code = prepared_code(rt, this)?;
     let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
     if let Some(fields) = code.stand_in() {
         for index in [0, 1, 2, 5, 13] {
@@ -1301,7 +1311,7 @@ fn code_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
             .map(u32::from),
     );
     points.extend(string::code_points(filename));
-    let line = stand_in_field(this, 13)
+    let line = stand_in_field(code, 13)
         .and_then(int::to_i64)
         .unwrap_or_else(|| i64::from(code.first_line()));
     points.extend(format!("\", line {line}>").chars().map(u32::from));
@@ -1469,7 +1479,12 @@ fn replace_argument(
         }
         "co_linetable" | "co_exceptiontable" => {
             let value = typed_argument(rt, method, key, value, BuiltinType::Bytes)?;
-            if objects::bytes::len(value) == Some(0) {
+            if objects::bytes::len(value) == Some(0)
+                || (key == "co_linetable"
+                    && Gc::<objects::bytes::Bytes>::downcast(value).is_some_and(|given| {
+                        code.matches_linetable(objects::bytes::as_bytes(&given))
+                    }))
+            {
                 return Ok(());
             }
             return Err(rt.raise(
@@ -1521,8 +1536,8 @@ fn replacement_consts(rt: &mut Rt, code: Gc<Code>, consts: Gc<Tuple>) -> PyResul
             continue;
         }
         if let Some(old) = Gc::<Code>::downcast(old) {
-            let count = free_count(old);
-            if Gc::<Code>::downcast(new).is_none_or(|new| free_count(new) != count) {
+            let count = old.free_count();
+            if Gc::<Code>::downcast(new).is_none_or(|new| new.free_count() != count) {
                 return Err(rt.raise(
                     Exc::ValueError,
                     format!(
@@ -1572,8 +1587,8 @@ fn replacement_names(rt: &mut Rt, code: Gc<Code>, replacement: &mut Replacement)
     let mut cells = code.cells().to_vec();
     let names = rooted(rt, tuple::len(old) + renamed, |rt, slots| {
         let mut used = tuple::len(old);
-        for (index, slot) in slots[..used].iter_mut().enumerate() {
-            *slot = tuple::item(old, index);
+        for (index, slot) in slots.cells()[..used].iter().enumerate() {
+            slot.set(tuple::item(old, index));
         }
         if let Some(names) = replacement.names {
             for (item, &index) in name_indices(code).iter().enumerate() {
@@ -1593,10 +1608,10 @@ fn replacement_names(rt: &mut Rt, code: Gc<Code>, replacement: &mut Replacement)
                     }
                 }
                 if shared {
-                    slots[used] = slots[index];
+                    slots.set(used, slots[index]);
                     used += 1;
                 }
-                slots[index] = new;
+                slots.set(index, new);
             }
         }
         let mut targets: Vec<(Gc<Tuple>, Vec<&mut NameIdx>)> = Vec::new();
@@ -1632,7 +1647,7 @@ fn replacement_names(rt: &mut Rt, code: Gc<Code>, replacement: &mut Replacement)
                 if new == slots[target.index()] {
                     continue;
                 }
-                slots[used] = new;
+                slots.set(used, new);
                 *target = NameIdx::new(used as u32);
                 used += 1;
             }
@@ -1663,7 +1678,7 @@ fn replace_code(
             format!("{method}() takes no positional arguments"),
         ));
     }
-    let code = code(this);
+    let code = prepared_code(rt, this)?;
     if let Some(fields) = code.stand_in() {
         return replace_stand_in(rt, method, fields, args, kwnames);
     }
@@ -2008,8 +2023,8 @@ static CODE_METHODS: &[MethodDef] = &[
     MethodDef::getter("co_code", co_code),
     MethodDef::getter("_co_code_adaptive", co_code),
     MethodDef::method("_varname_from_oparg", NativeFn::OneArg(varname_from_oparg)),
-    MethodDef::getter("co_linetable", co_table::<14>),
-    MethodDef::getter("co_exceptiontable", co_table::<15>),
+    MethodDef::getter("co_linetable", co_linetable),
+    MethodDef::getter("co_exceptiontable", co_exceptiontable),
     MethodDef::method("co_positions", NativeFn::NoArgs(co_positions)),
     MethodDef::method("co_lines", NativeFn::NoArgs(co_lines)),
     MethodDef::method("co_branches", NativeFn::NoArgs(co_branches)),

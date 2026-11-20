@@ -300,20 +300,20 @@ impl VmThread {
     /// thread (fast paths that skip instructions or frames must then take the stepping path).
     #[inline]
     pub const fn tracing_active(&self) -> bool {
-        self.trace.active()
+        self.local.trace.active()
     }
 
     /// The number of caller frames a new coroutine records as its `cr_origin`
     /// (`sys.get_coroutine_origin_tracking_depth()`); 0 when origin tracking is off.
     #[inline]
     pub const fn coroutine_origin_depth(&self) -> u32 {
-        self.trace.coroutine_origin_depth
+        self.local.trace.coroutine_origin_depth
     }
 
     /// `sys.set_coroutine_origin_tracking_depth(depth)` for this thread (the caller checked
     /// `depth >= 0`).
     pub const fn set_coroutine_origin_depth(&mut self, depth: u32) {
-        self.trace.coroutine_origin_depth = depth;
+        self.local.trace.coroutine_origin_depth = depth;
     }
 
     /// Turns event delivery to trace functions, profilers and `sys.monitoring` tools off
@@ -321,8 +321,8 @@ impl VmThread {
     /// for the caller to restore. CPython's `PyThreadState_EnterTracing`/`LeaveTracing`, which
     /// `sys.audit` wraps around audit hooks.
     pub const fn suspend_events(&mut self, suspended: bool) -> bool {
-        let previous = self.trace.in_hook;
-        self.trace.in_hook = suspended;
+        let previous = self.local.trace.in_hook;
+        self.local.trace.in_hook = suspended;
         previous
     }
 }
@@ -427,9 +427,9 @@ const fn reg(base: *mut Value, index: usize) -> Value {
 /// for a legacy adapter.
 pub(crate) const fn global_events(vm: &VmThread, tool: usize) -> u32 {
     if tool < PUBLIC_TOOLS {
-        vm.monitoring.global[tool]
+        vm.interpreter().monitoring.global[tool]
     } else {
-        vm.trace.adapters[tool - PUBLIC_TOOLS]
+        vm.local.trace.adapters[tool - PUBLIC_TOOLS]
     }
 }
 
@@ -437,17 +437,18 @@ pub(crate) const fn global_events(vm: &VmThread, tool: usize) -> u32 {
 /// follow at their next switch-in when `tool` is public).
 pub(crate) fn set_global_events(vm: &mut VmThread, tool: usize, events: u32) {
     if tool < PUBLIC_TOOLS {
-        vm.monitoring.global[tool] = events;
-        vm.monitoring.generation += 1;
+        vm.shared_mut().monitoring.global[tool] = events;
+        vm.shared_mut().monitoring.generation += 1;
     } else {
-        vm.trace.adapters[tool - PUBLIC_TOOLS] = events;
+        vm.local.trace.adapters[tool - PUBLIC_TOOLS] = events;
     }
     refresh(vm);
 }
 
 /// The local event set of public tool `tool` for `code`.
 pub(crate) fn local_events(vm: &VmThread, code: Gc<Code>, tool: usize) -> u32 {
-    vm.monitoring
+    vm.interpreter()
+        .monitoring
         .local
         .get(&code_key(vm, code))
         .map_or(0, |events| events[tool])
@@ -461,33 +462,36 @@ pub(crate) fn set_local_events(
     events: u32,
 ) -> PyResult<()> {
     let key = code_key(vm, code);
-    if !vm.monitoring.local.contains_key(&key) {
+    if !vm.interpreter().monitoring.local.contains_key(&key) {
         if events == 0 {
             return Ok(());
         }
         keep_code(vm, code)?;
-        vm.monitoring.local.insert(key, [0; PUBLIC_TOOLS]);
+        vm.shared_mut()
+            .monitoring
+            .local
+            .insert(key, [0; PUBLIC_TOOLS]);
     }
-    if let Some(sets) = vm.monitoring.local.get_mut(&key) {
+    if let Some(sets) = vm.shared_mut().monitoring.local.get_mut(&key) {
         sets[tool] = events;
     }
-    vm.monitoring.generation += 1;
+    vm.shared_mut().monitoring.generation += 1;
     refresh(vm);
     Ok(())
 }
 
 /// Drops every local event of public tool `tool`.
 pub(crate) fn clear_local_events(vm: &mut VmThread, tool: usize) {
-    for sets in vm.monitoring.local.values_mut() {
+    for sets in vm.shared_mut().monitoring.local.values_mut() {
         sets[tool] = 0;
     }
-    vm.monitoring.generation += 1;
+    vm.shared_mut().monitoring.generation += 1;
     refresh(vm);
 }
 
 /// `sys.monitoring.restart_events()`: re-enables every `DISABLE`d location.
 pub(crate) fn restart_events(vm: &mut VmThread) {
-    vm.monitoring.disabled.clear();
+    vm.shared_mut().monitoring.disabled.clear();
 }
 
 /// Switches `event` off at word `offset` of `code` for `tool`.
@@ -504,38 +508,42 @@ pub(crate) fn disable_location(
         return;
     }
     let key = code_key(vm, code);
-    vm.monitoring
+    vm.shared
+        .get_mut()
+        .monitoring
         .disabled
         .insert((key, offset, tool as u8, event as u8));
 }
 
 /// True when this thread has a legacy adapter or the interpreter a tool with events.
 fn wants_events(vm: &VmThread) -> bool {
-    vm.trace.adapters.iter().any(|&events| events != 0) || vm.monitoring.any()
+    vm.local.trace.adapters.iter().any(|&events| events != 0) || vm.interpreter().monitoring.any()
 }
 
-/// Brings the thread switched in up to date (`VmThread::switch_thread` calls it last):
+/// Brings the thread switched in up to date (`VmThread::activate_thread` calls it last):
 /// `sys.monitoring` events another thread changed while it was parked, or a function
 /// `_settraceallthreads`/`_setprofileallthreads` gave it, turn its stepping on or off.
 /// Allocates nothing and runs no Python: the shadow stack is rebuilt before the first event
 /// ([`ensure_synced`]).
 pub(crate) fn after_switch_in(vm: &mut VmThread) {
-    if vm.trace.seen_generation == vm.monitoring.generation && !vm.trace.stale {
+    if vm.local.trace.seen_generation == vm.interpreter().monitoring.generation
+        && !vm.local.trace.stale
+    {
         return;
     }
-    vm.trace.seen_generation = vm.monitoring.generation;
-    vm.trace.stale = false;
+    vm.local.trace.seen_generation = vm.interpreter().monitoring.generation;
+    vm.local.trace.stale = false;
     let wanted = wants_events(vm);
-    if wanted == vm.trace.active {
+    if wanted == vm.local.trace.active {
         return;
     }
-    vm.trace.active = wanted;
+    vm.local.trace.active = wanted;
     if wanted {
-        vm.trace.unsynced = true;
+        vm.local.trace.unsynced = true;
     } else {
-        vm.trace.unsynced = false;
+        vm.local.trace.unsynced = false;
         clear_shadow(vm, 0);
-        vm.trace.pin_frames = false;
+        vm.local.trace.pin_frames = false;
     }
     vm.set_tracing(wanted);
 }
@@ -543,41 +551,41 @@ pub(crate) fn after_switch_in(vm: &mut VmThread) {
 /// Rebuilds the shadow stack of a thread whose stepping [`after_switch_in`] turned on, before
 /// its first event.
 fn ensure_synced(vm: &mut VmThread) -> PyResult<()> {
-    if !vm.trace.unsynced {
+    if !vm.local.trace.unsynced {
         return Ok(());
     }
-    vm.trace.unsynced = false;
+    vm.local.trace.unsynced = false;
     sync_shadow(vm)
 }
 
 /// Recomputes whether any tool has events and turns stepping on or off accordingly.
 fn refresh(vm: &mut VmThread) {
-    vm.trace.seen_generation = vm.monitoring.generation;
+    vm.local.trace.seen_generation = vm.interpreter().monitoring.generation;
     let wanted = wants_events(vm);
-    if wanted == vm.trace.active {
+    if wanted == vm.local.trace.active {
         return;
     }
-    vm.trace.active = wanted;
-    vm.trace.unsynced = false;
+    vm.local.trace.active = wanted;
+    vm.local.trace.unsynced = false;
     if wanted {
         if sync_shadow(vm).is_err() {
             vm.rt.clear_exception();
         }
     } else {
         clear_shadow(vm, 0);
-        vm.trace.pin_frames = false;
+        vm.local.trace.pin_frames = false;
     }
     vm.set_tracing(wanted);
 }
 
 /// Pops shadow frames down to `len`, clearing their root slots.
 fn clear_shadow(vm: &mut VmThread, len: usize) {
-    while vm.trace.frames.len() > len {
-        let index = vm.trace.frames.len() - 1;
+    while vm.local.trace.frames.len() > len {
+        let index = vm.local.trace.frames.len() - 1;
         set_root(vm, Slot::Frame(index), Value::NONE);
         set_root(vm, Slot::PendingCallable(index), Value::NONE);
         set_root(vm, Slot::PendingArg(index), Value::NONE);
-        vm.trace.frames.pop();
+        vm.local.trace.frames.pop();
     }
 }
 
@@ -597,6 +605,7 @@ fn live_frames(vm: &VmThread) -> Vec<(*mut Value, u32)> {
 fn sync_shadow(vm: &mut VmThread) -> PyResult<()> {
     let live = live_frames(vm);
     let common = vm
+        .local
         .trace
         .frames
         .iter()
@@ -617,9 +626,9 @@ fn sync_shadow(vm: &mut VmThread) -> PyResult<()> {
         };
         // A kept frame's position is stale: it ran unobserved since it was last seen.
         if index < common {
-            vm.trace.frames[index] = shadow;
+            vm.local.trace.frames[index] = shadow;
         } else {
-            vm.trace.frames.push(shadow);
+            vm.local.trace.frames.push(shadow);
         }
     }
     Ok(())
@@ -641,7 +650,11 @@ fn instruction_start(code: &Code, offset: u32) -> u32 {
 
 /// The shadow index of the frame at `base`, searching from the innermost.
 fn find(vm: &VmThread, base: *mut Value) -> Option<usize> {
-    vm.trace.frames.iter().rposition(|frame| frame.base == base)
+    vm.local
+        .trace
+        .frames
+        .iter()
+        .rposition(|frame| frame.base == base)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -775,7 +788,7 @@ pub unsafe fn before_instruction(th: *mut Thread, pc: *const Ins, base: *mut Val
     // SAFETY: caller contract; the driver holds no other borrow of the state between
     // instructions.
     let vm = unsafe { VmThread::from_thread(th) };
-    if vm.trace.in_hook || !vm.trace.active {
+    if vm.local.trace.in_hook || !vm.local.trace.active {
         return Step::Run(pc);
     }
     if ensure_synced(vm).is_err() {
@@ -792,7 +805,7 @@ pub unsafe fn before_instruction(th: *mut Thread, pc: *const Ins, base: *mut Val
 
 /// True while shadow frame `index` still exists (a callback may have stopped tracing).
 const fn alive(vm: &VmThread, index: usize) -> bool {
-    vm.trace.active && index < vm.trace.frames.len()
+    vm.local.trace.active && index < vm.local.trace.frames.len()
 }
 
 /// The events before the instruction at `offset`; returns the offset to run.
@@ -807,9 +820,9 @@ fn instruction_events(
         if !alive(vm, index) {
             return Ok(offset);
         }
-        let shadow = vm.trace.frames[index];
+        let shadow = vm.local.trace.frames[index];
         if shadow.pending {
-            vm.trace.frames[index].pending = false;
+            vm.local.trace.frames[index].pending = false;
             call_end(vm, index, Event::CReturn, shadow.prev_pc)?;
             if !alive(vm, index) {
                 return Ok(offset);
@@ -847,9 +860,9 @@ fn instruction_events(
             }
         }
         let backward = shadow.prev_pc != NO_PC && offset <= shadow.prev_pc;
-        vm.trace.frames[index].prev_pc = offset;
+        vm.local.trace.frames[index].prev_pc = offset;
         if line != 0 {
-            vm.trace.frames[index].prev_line = line;
+            vm.local.trace.frames[index].prev_line = line;
             if line != shadow.prev_line {
                 emit(vm, Event::Line, index, offset, &[small_int(line)])?;
             } else if backward {
@@ -870,9 +883,9 @@ fn instruction_events(
                 return Ok(offset);
             }
         }
-        if let Some(target) = vm.trace.jump.take() {
+        if let Some(target) = vm.local.trace.jump.take() {
             offset = target;
-            let frame = &mut vm.trace.frames[index];
+            let frame = &mut vm.local.trace.frames[index];
             frame.prev_pc = NO_PC;
             frame.prev_line = line_of(&code, target);
             continue;
@@ -910,11 +923,11 @@ fn instruction_events(
                     emit(vm, Event::PyYield, index, offset, &[reg(base, decoded.a)])?;
                     // A jump from the yield's event abandons the yield: CPython continues at
                     // the new line instead of suspending.
-                    if let Some(target) = vm.trace.jump.take()
+                    if let Some(target) = vm.local.trace.jump.take()
                         && alive(vm, index)
                     {
                         offset = target;
-                        let frame = &mut vm.trace.frames[index];
+                        let frame = &mut vm.local.trace.frames[index];
                         frame.prev_pc = NO_PC;
                         frame.prev_line = line_of(&code, target);
                         continue;
@@ -937,14 +950,14 @@ fn enter_frame(vm: &mut VmThread, base: *mut Value, code: &Code, offset: u32) ->
         clear_shadow(vm, index + 1);
         return Ok(index);
     }
-    let index = vm.trace.frames.len();
+    let index = vm.local.trace.frames.len();
     reserve(vm, index + 1)?;
     let prev_line = if offset == 0 {
         0
     } else {
         line_of(code, offset - 1)
     };
-    vm.trace.frames.push(Shadow {
+    vm.local.trace.frames.push(Shadow {
         base,
         prev_pc: NO_PC,
         prev_line,
@@ -994,7 +1007,7 @@ fn transfer_events_at(
         return Ok(());
     }
     let fell_through = offset == prev + decoded.len;
-    let base = vm.trace.frames[index].base;
+    let base = vm.local.trace.frames[index].base;
     let destination = small_int(offset * 2);
     match decoded.op {
         // A generated `JMP` without a position stands for no jump in CPython's layout.
@@ -1047,7 +1060,7 @@ fn stop_iteration(
     value: Value,
     legacy: bool,
 ) -> PyResult<()> {
-    let code = code_of(vm.trace.frames[index].base);
+    let code = code_of(vm.local.trace.frames[index].base);
     if tools_for(vm, Event::StopIteration, code) == 0 {
         return Ok(());
     }
@@ -1056,10 +1069,10 @@ fn stop_iteration(
     let args = if value.is_none() { &one[..0] } else { &one[..] };
     let exception = objects::call::call(&mut vm.rt, class, args, Value::NONE)?;
     rooted(vm, 1, |vm, slots| {
-        slots[0] = exception;
-        vm.trace.legacy_stop = legacy;
+        slots.set(0, exception);
+        vm.local.trace.legacy_stop = legacy;
         let result = emit(vm, Event::StopIteration, index, offset, &[exception]);
-        vm.trace.legacy_stop = false;
+        vm.local.trace.legacy_stop = false;
         result
     })
 }
@@ -1111,7 +1124,7 @@ fn call_event(
     if watched && alive(vm, index) && !is_python_callable(callable) {
         set_root(vm, Slot::PendingCallable(index), callable);
         set_root(vm, Slot::PendingArg(index), first);
-        vm.trace.frames[index].pending = true;
+        vm.local.trace.frames[index].pending = true;
     }
     Ok(())
 }
@@ -1166,7 +1179,7 @@ fn with_call_event(
     if alive(vm, index) && !is_python_callable(callable) {
         set_root(vm, Slot::PendingCallable(index), callable);
         set_root(vm, Slot::PendingArg(index), manager);
-        vm.trace.frames[index].pending = true;
+        vm.local.trace.frames[index].pending = true;
     }
     Ok(())
 }
@@ -1182,7 +1195,7 @@ fn call_end(vm: &mut VmThread, index: usize, event: Event, offset: u32) -> PyRes
     let first = root(vm, Slot::PendingArg(index));
     // The slots stay set (rooting both) until the event is delivered.
     let result = emit(vm, event, index, offset, &[callable, first]);
-    if index < vm.trace.frames.len() {
+    if index < vm.local.trace.frames.len() {
         set_root(vm, Slot::PendingCallable(index), Value::NONE);
         set_root(vm, Slot::PendingArg(index), Value::NONE);
     }
@@ -1198,8 +1211,8 @@ fn with_pending(
     let last = vm.last_annotated();
     let exception = vm.rt.take_exception();
     let result = rooted(vm, 2, |vm, slots| {
-        slots[0] = exception;
-        slots[1] = last;
+        slots.set(0, exception);
+        slots.set(1, last);
         body(vm, exception)
     });
     if result.is_err() {
@@ -1216,7 +1229,7 @@ fn with_pending(
 /// `throw()`), `C_RAISE`, then `RAISE` or `RERAISE`. A callback that raises replaces the
 /// pending exception.
 pub fn on_raise(vm: &mut VmThread, base: *mut Value, pc: u32, reraise: bool) {
-    if vm.trace.in_hook || !vm.trace.active {
+    if vm.local.trace.in_hook || !vm.local.trace.active {
         return;
     }
     let _ = vm.rt.exception_value();
@@ -1226,10 +1239,10 @@ pub fn on_raise(vm: &mut VmThread, base: *mut Value, pc: u32, reraise: bool) {
             clear_shadow(vm, index + 1);
             index
         } else {
-            let index = vm.trace.frames.len();
+            let index = vm.local.trace.frames.len();
             reserve(vm, index + 1)?;
             let line = line_of(&code_of(base), pc);
-            vm.trace.frames.push(Shadow {
+            vm.local.trace.frames.push(Shadow {
                 base,
                 prev_pc: pc,
                 prev_line: line,
@@ -1242,15 +1255,15 @@ pub fn on_raise(vm: &mut VmThread, base: *mut Value, pc: u32, reraise: bool) {
         if !alive(vm, index) {
             return Ok(());
         }
-        if vm.trace.frames[index].pending {
-            vm.trace.frames[index].pending = false;
+        if vm.local.trace.frames[index].pending {
+            vm.local.trace.frames[index].pending = false;
             call_end(vm, index, Event::CRaise, pc)?;
             if !alive(vm, index) {
                 return Ok(());
             }
         }
         if !reraise || line_of(&code_of(base), pc) != 0 {
-            vm.trace.frames[index].raised = pc;
+            vm.local.trace.frames[index].raised = pc;
         }
         let event = if reraise {
             Event::Reraise
@@ -1266,7 +1279,7 @@ pub fn on_raise(vm: &mut VmThread, base: *mut Value, pc: u32, reraise: bool) {
 /// Delivers `EXCEPTION_HANDLED` for the exception raised at word offset `pc`. False when a
 /// callback raised (its exception is pending; unwinding continues from `pc`).
 pub fn on_handled(vm: &mut VmThread, base: *mut Value, pc: u32) -> bool {
-    if vm.trace.in_hook || !vm.trace.active {
+    if vm.local.trace.in_hook || !vm.local.trace.active {
         return true;
     }
     let _ = vm.rt.exception_value();
@@ -1275,7 +1288,7 @@ pub fn on_handled(vm: &mut VmThread, base: *mut Value, pc: u32) -> bool {
         let Some(index) = find(vm, base) else {
             return Ok(());
         };
-        let frame = &mut vm.trace.frames[index];
+        let frame = &mut vm.local.trace.frames[index];
         frame.prev_pc = NO_PC;
         frame.pending = false;
         emit(vm, Event::ExceptionHandled, index, pc, &[exception])
@@ -1285,7 +1298,7 @@ pub fn on_handled(vm: &mut VmThread, base: *mut Value, pc: u32) -> bool {
 /// The unwinder's hook when the pending exception leaves the frame at `base` (word offset
 /// `pc`): `PY_UNWIND`, then the frame leaves the shadow stack.
 pub fn on_unwind(vm: &mut VmThread, base: *mut Value, pc: u32) {
-    if vm.trace.in_hook || !vm.trace.active {
+    if vm.local.trace.in_hook || !vm.local.trace.active {
         return;
     }
     let _ = vm.rt.exception_value();
@@ -1296,15 +1309,15 @@ pub fn on_unwind(vm: &mut VmThread, base: *mut Value, pc: u32) {
         };
         // Leaving through generated cleanup (no position), the frame shows the instruction
         // that raised, as CPython's `RERAISE` restoring the saved `lasti`.
-        let raised = vm.trace.frames[index].raised;
+        let raised = vm.local.trace.frames[index].raised;
         let at = if raised != NO_PC && line_of(&code_of(base), pc) == 0 {
             raised
         } else {
             pc
         };
         let result = emit(vm, Event::PyUnwind, index, at, &[exception]);
-        if vm.trace.active {
-            clear_shadow(vm, index.min(vm.trace.frames.len()));
+        if vm.local.trace.active {
+            clear_shadow(vm, index.min(vm.local.trace.frames.len()));
         }
         result
     });
@@ -1324,9 +1337,9 @@ fn tools_for(vm: &VmThread, event: Event, code: Gc<Code>) -> u8 {
     let mut tools = 0;
     for tool in 0..TOOL_COUNT {
         let events = if tool < PUBLIC_TOOLS {
-            vm.monitoring.events(tool, key)
+            vm.interpreter().monitoring.events(tool, key)
         } else {
-            vm.trace.adapters[tool - PUBLIC_TOOLS]
+            vm.local.trace.adapters[tool - PUBLIC_TOOLS]
         };
         if events & bit != 0 {
             tools |= 1 << tool;
@@ -1337,10 +1350,10 @@ fn tools_for(vm: &VmThread, event: Event, code: Gc<Code>) -> u8 {
 
 /// Calls `callback(*args)` with event delivery off.
 pub(crate) fn call_hook(vm: &mut VmThread, callback: Value, args: &[Value]) -> PyResult<Value> {
-    let outer = vm.trace.in_hook;
-    vm.trace.in_hook = true;
+    let outer = vm.local.trace.in_hook;
+    vm.local.trace.in_hook = true;
     let result = objects::call::call(&mut vm.rt, callback, args, Value::NONE);
-    vm.trace.in_hook = outer;
+    vm.local.trace.in_hook = outer;
     result
 }
 
@@ -1354,18 +1367,18 @@ fn emit(
     offset: u32,
     extra: &[Value],
 ) -> PyResult<()> {
-    let code = code_of(vm.trace.frames[index].base);
+    let code = code_of(vm.local.trace.frames[index].base);
     let tools = tools_for(vm, event, code);
     if tools == 0 {
         return Ok(());
     }
-    let outer = vm.trace.current.replace((event, index));
+    let outer = vm.local.trace.current.replace((event, index));
     // A running generator's frame object reads its position from the published PC: while
     // `PY_RESUME` is delivered it shows the suspending `YIELD`, as CPython's frame shows the
     // yield's line at a resume ([`frame_offset`]), and while `PY_UNWIND` is the instruction
     // that raised ([`on_unwind`]).
     let resumed = matches!(event, Event::PyResume | Event::PyUnwind)
-        && vm.trace.frames[index].base == vm.rt.th.base;
+        && vm.local.trace.frames[index].base == vm.rt.th.base;
     let published = vm.rt.th.pc;
     if resumed {
         vm.rt.th.pc = code.at(frame_offset(vm, index, event, offset));
@@ -1374,7 +1387,7 @@ fn emit(
     if resumed {
         vm.rt.th.pc = published;
     }
-    vm.trace.current = outer;
+    vm.local.trace.current = outer;
     result
 }
 
@@ -1394,6 +1407,7 @@ fn deliver(
             continue;
         }
         if vm
+            .interpreter()
             .monitoring
             .disabled
             .contains(&(key, offset, tool as u8, event as u8))
@@ -1429,12 +1443,12 @@ fn deliver(
 /// The frame object of shadow frame `index`, refreshed to `offset` (made and cached on first
 /// use; a generator's frame is its `gi_frame`).
 fn frame_for(vm: &mut VmThread, index: usize, offset: u32) -> PyResult<Value> {
-    let base = vm.trace.frames[index].base;
+    let base = vm.local.trace.frames[index].base;
     let code = code_of(base);
     // SAFETY: `base` is a live frame (it is on the shadow stack) and `offset` an
     // instruction of its code.
     let frame = unsafe { traceback::live_frame(vm, base, code.at(offset)) }?;
-    if index < vm.trace.frames.len() {
+    if index < vm.local.trace.frames.len() {
         set_root(vm, Slot::Frame(index), frame);
     }
     Ok(frame)
@@ -1447,7 +1461,7 @@ fn frame_offset(vm: &VmThread, index: usize, event: Event, offset: u32) -> u32 {
     if event != Event::PyResume || offset == 0 {
         return offset;
     }
-    let code = code_of(vm.trace.frames[index].base);
+    let code = code_of(vm.local.trace.frames[index].base);
     match decode(&code, offset).map(|decoded| decoded.op) {
         Some(Op::SEND) => offset,
         _ => offset - 1,
@@ -1464,7 +1478,7 @@ fn store_f_trace(vm: &mut VmThread, frame: Value, value: Value) -> PyResult<()> 
 /// frame's `f_trace`); the exception stays pending.
 fn drop_trace_function(vm: &mut VmThread, frame: Value) {
     set_root(vm, Slot::TraceFn, Value::NONE);
-    vm.trace.adapters[TRACE_TOOL - PUBLIC_TOOLS] = 0;
+    vm.local.trace.adapters[TRACE_TOOL - PUBLIC_TOOLS] = 0;
     refresh(vm);
     with_pending(vm, |vm, _| store_f_trace(vm, frame, Value::NONE));
 }
@@ -1509,7 +1523,7 @@ fn local_trace(
 ) -> PyResult<()> {
     let mut frame = root(vm, Slot::Frame(index));
     if frame.is_none() {
-        if !code_of(vm.trace.frames[index].base).is_resumable() {
+        if !code_of(vm.local.trace.frames[index].base).is_resumable() {
             return Ok(());
         }
         frame = frame_for(vm, index, offset)?;
@@ -1536,21 +1550,22 @@ fn local_trace(
 
 /// The legacy `'line'` event alone (a backward jump to the same line).
 fn legacy_line(vm: &mut VmThread, index: usize, offset: u32) -> PyResult<()> {
-    if vm.trace.adapters[TRACE_TOOL - PUBLIC_TOOLS] == 0 {
+    if vm.local.trace.adapters[TRACE_TOOL - PUBLIC_TOOLS] == 0 {
         return Ok(());
     }
-    let code = code_of(vm.trace.frames[index].base);
+    let code = code_of(vm.local.trace.frames[index].base);
     let key = code_key(vm, code);
-    if vm
-        .monitoring
-        .disabled
-        .contains(&(key, offset, TRACE_TOOL as u8, Event::Line as u8))
-    {
+    if vm.interpreter().monitoring.disabled.contains(&(
+        key,
+        offset,
+        TRACE_TOOL as u8,
+        Event::Line as u8,
+    )) {
         return Ok(());
     }
-    let outer = vm.trace.current.replace((Event::Line, index));
+    let outer = vm.local.trace.current.replace((Event::Line, index));
     let result = local_trace(vm, index, offset, "line", Value::NONE, Gate::Lines);
-    vm.trace.current = outer;
+    vm.local.trace.current = outer;
     result
 }
 
@@ -1589,7 +1604,7 @@ fn legacy_trace(
         }
         Event::PyUnwind => local_trace(vm, index, offset, "return", Value::NONE, Gate::Always),
         Event::Raise => legacy_exception(vm, index, offset, extra[0]),
-        Event::StopIteration if vm.trace.legacy_stop => {
+        Event::StopIteration if vm.local.trace.legacy_stop => {
             legacy_exception(vm, index, offset, extra[0])
         }
         _ => Ok(()),
@@ -1604,7 +1619,7 @@ fn legacy_exception(
     exception: Value,
 ) -> PyResult<()> {
     if root(vm, Slot::Frame(index)).is_none()
-        && !code_of(vm.trace.frames[index].base).is_resumable()
+        && !code_of(vm.local.trace.frames[index].base).is_resumable()
     {
         return Ok(());
     }
@@ -1614,7 +1629,7 @@ fn legacy_exception(
     }
     let triple = exception_triple(vm, exception)?;
     rooted(vm, 1, |vm, slots| {
-        slots[0] = triple;
+        slots.set(0, triple);
         local_trace(vm, index, offset, "exception", triple, Gate::Always)
     })
 }
@@ -1669,7 +1684,7 @@ fn legacy_profile(
     };
     if let Err(raised) = call_hook(vm, function, &[frame, name, arg]) {
         set_root(vm, Slot::ProfileFn, Value::NONE);
-        vm.trace.adapters[PROFILE_TOOL - PUBLIC_TOOLS] = 0;
+        vm.local.trace.adapters[PROFILE_TOOL - PUBLIC_TOOLS] = 0;
         refresh(vm);
         return Err(raised);
     }
@@ -1688,7 +1703,7 @@ fn legacy_profile(
 /// # Safety
 /// `base` is the base of a live frame (its header words exist).
 pub unsafe fn cached_frame(vm: &VmThread, base: *mut Value, function: Value) -> Option<Value> {
-    if !vm.trace.active && !vm.trace.pin_frames {
+    if !vm.local.trace.active && !vm.local.trace.pin_frames {
         return None;
     }
     // SAFETY: caller contract: a live frame.
@@ -1696,11 +1711,11 @@ pub unsafe fn cached_frame(vm: &VmThread, base: *mut Value, function: Value) -> 
         return None;
     }
     let index = find(vm, base)?;
-    if !vm.trace.active {
+    if !vm.local.trace.active {
         // Calls and returns are not observed while inactive: trust only a matching prefix.
         let live = live_frames(vm);
         let matches = live.len() > index
-            && vm.trace.frames[..=index]
+            && vm.local.trace.frames[..=index]
                 .iter()
                 .zip(&live)
                 .all(|(shadow, (live_base, _))| shadow.base == *live_base);
@@ -1714,10 +1729,10 @@ pub unsafe fn cached_frame(vm: &VmThread, base: *mut Value, function: Value) -> 
 
 /// Records `frame` as the frame object of the live frame at `base` (see [`cached_frame`]).
 pub fn remember_frame(vm: &mut VmThread, base: *mut Value, frame: Value) {
-    if !vm.trace.active && !vm.trace.pin_frames {
+    if !vm.local.trace.active && !vm.local.trace.pin_frames {
         return;
     }
-    if !vm.trace.active && sync_shadow(vm).is_err() {
+    if !vm.local.trace.active && sync_shadow(vm).is_err() {
         vm.rt.clear_exception();
         return;
     }
@@ -1732,13 +1747,13 @@ pub fn remember_frame(vm: &mut VmThread, base: *mut Value, frame: Value) {
 /// cached object, so the trace function assigned before `sys.settrace` runs (as `bdb`
 /// does) is found.
 pub fn note_frame_trace(vm: &mut VmThread, frame: Value) {
-    vm.trace.pin_frames = true;
-    if !vm.trace.active && sync_shadow(vm).is_err() {
+    vm.local.trace.pin_frames = true;
+    if !vm.local.trace.active && sync_shadow(vm).is_err() {
         vm.rt.clear_exception();
         return;
     }
     match frame_depth(vm, frame) {
-        Ok(Some(index)) if index < vm.trace.frames.len() => {
+        Ok(Some(index)) if index < vm.local.trace.frames.len() => {
             set_root(vm, Slot::Frame(index), frame);
         }
         Ok(_) => {}
@@ -1777,7 +1792,7 @@ fn frame_depth(vm: &mut VmThread, frame: Value) -> PyResult<Option<usize>> {
 /// state the current position does not have (a loop iterator, an exception handler's region)
 /// raise `ValueError` (ADR 0027).
 pub fn set_f_lineno(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
-    // SAFETY: frame objects exist only on runtimes `VmThread::new` created.
+    // SAFETY: frame objects exist only on runtimes `Interpreter::new` created.
     let vm = unsafe { VmThread::from_rt(rt) };
     let Some(value) = value else {
         return Err(vm.rt.raise(Exc::AttributeError, "cannot delete attribute"));
@@ -1786,6 +1801,7 @@ pub fn set_f_lineno(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<
         return Err(vm.rt.raise(Exc::ValueError, "lineno must be an integer"));
     }
     let current = vm
+        .local
         .trace
         .current
         .filter(|&(_, index)| alive(vm, index) && root(vm, Slot::Frame(index)) == this);
@@ -1818,7 +1834,7 @@ pub fn set_f_lineno(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<
         }
     }
     let line = value.as_int();
-    let base = vm.trace.frames[index].base;
+    let base = vm.local.trace.frames[index].base;
     let code = code_of(base);
     if line < i64::from(code.first_line()) {
         return Err(vm.rt.raise(
@@ -1838,7 +1854,7 @@ pub fn set_f_lineno(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<
             format!("line {line} comes after the current code block"),
         ));
     };
-    let from = vm.trace.frames[index].prev_pc;
+    let from = vm.local.trace.frames[index].prev_pc;
     if from == NO_PC {
         return Err(vm
             .rt
@@ -1896,7 +1912,7 @@ pub fn set_f_lineno(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<
     if let Some(saved) = left {
         vm.set_top_handled(reg(base, saved as usize));
     }
-    vm.trace.jump = Some(target);
+    vm.local.trace.jump = Some(target);
     crate::traceback::set_frame_offset(&vm.rt, this, target);
     Ok(())
 }
@@ -1992,7 +2008,7 @@ pub static SYS_METHODS: &[MethodDef] = &[
 
 /// The interpreter state behind a `sys` function's runtime.
 const fn vm_of(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: `sys` natives run only on runtimes `VmThread::new` created.
+    // SAFETY: `sys` natives run only on runtimes `Interpreter::new` created.
     unsafe { VmThread::from_rt(rt) }
 }
 
@@ -2007,7 +2023,7 @@ fn set_adapter(
     install(vm)?;
     thread_roots(vm)?;
     set_root(vm, slot, function);
-    vm.trace.adapters[tool - PUBLIC_TOOLS] = if function.is_none() { 0 } else { events };
+    vm.local.trace.adapters[tool - PUBLIC_TOOLS] = if function.is_none() { 0 } else { events };
     refresh(vm);
     Ok(())
 }
@@ -2029,7 +2045,7 @@ fn set_adapter_all(
             reason = "an implicit autoref through the raw pointer is denied by rustc"
         )]
         // SAFETY: the states are registered and parked, and only the GIL holder, this thread,
-        // touches a parked state's per-thread values and saved fields; no Python runs here.
+        // touches a parked state's per-thread values and local fields; no Python runs here.
         let existing = unsafe { (&(*state.as_ptr()).states).get(roots_slot).copied() };
         let roots = match existing.and_then(Gc::<List>::exact) {
             Some(roots) => roots,
@@ -2050,7 +2066,11 @@ fn set_adapter_all(
         // SAFETY: `slot` is a thread slot below `SHADOW_BASE`, inside the list.
         unsafe { list::set_item_unchecked(&vm.rt, roots, slot.index(), function) };
         // SAFETY: as above.
-        let trace = unsafe { &mut (*state.as_ptr()).saved_vm.trace };
+        let trace = unsafe {
+            &mut (*crate::threads::ThreadState::context(state.as_ptr()))
+                .local
+                .trace
+        };
         trace.adapters[tool - PUBLIC_TOOLS] = if function.is_none() { 0 } else { events };
         trace.stale = true;
     }
@@ -2115,10 +2135,10 @@ fn call_tracing(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items: Vec<Value> = (0..tuple::len(arguments))
         .map(|index| tuple::item(arguments, index))
         .collect();
-    let outer = vm.trace.in_hook;
-    vm.trace.in_hook = false;
+    let outer = vm.local.trace.in_hook;
+    vm.local.trace.in_hook = false;
     // The items stay referenced by the argument tuple, which the caller keeps alive.
     let result = objects::call::call(&mut vm.rt, function, &items, Value::NONE);
-    vm.trace.in_hook = outer;
+    vm.local.trace.in_hook = outer;
     result
 }

@@ -511,7 +511,7 @@ unsafe fn snapshot(code: &Code, offset: u32, base: *mut Value, loop_base: *mut V
 
 /// Notes the function-entry trip of `code` in the recording (once per code object).
 pub(crate) fn note_hot_function(vm: &mut VmThread, code: Gc<Code>) {
-    let Some(recorder) = vm.hot.recorder.as_deref_mut() else {
+    let Some(recorder) = vm.shared_mut().hot.recorder.as_deref_mut() else {
         return;
     };
     let key = (ptr::from_ref::<Code>(&*code).addr(), u32::MAX);
@@ -532,7 +532,7 @@ pub(crate) fn start(
 ) {
     let native_sp = vm.driver_native_sp();
     let depth = vm.rt.th.depth;
-    let Some(recorder) = vm.hot.recorder.as_deref_mut() else {
+    let Some(recorder) = vm.shared_mut().hot.recorder.as_deref_mut() else {
         return;
     };
     if recorder.trace.is_some() {
@@ -572,7 +572,7 @@ pub(crate) fn start(
 /// Ends the active recording, if any: `reason` is `loop closed` for a completed trace, else
 /// the abort reason. Writes the trace and restores the normal dispatch state.
 pub(crate) fn finish(vm: &mut VmThread, closed: bool, reason: &str) {
-    let Some(recorder) = vm.hot.recorder.as_deref_mut() else {
+    let Some(recorder) = vm.shared_mut().hot.recorder.as_deref_mut() else {
         return;
     };
     let Some(mut trace) = recorder.trace.take() else {
@@ -654,7 +654,7 @@ impl RecordSink for TextSink {
 unsafe fn active_sink<'a>(st: &St) -> Option<&'a dyn RecordSink> {
     // SAFETY: caller contract.
     let vm = unsafe { VmThread::from_thread(st.th) };
-    if vm.hot.recording() {
+    if vm.interpreter().hot.recording() {
         return Some(&TextSink);
     }
     // SAFETY: caller contract.
@@ -713,6 +713,8 @@ unsafe fn text_before(st: &St) -> bool {
     let native_sp = vm.driver_native_sp();
     let th_depth = vm.rt.th.depth;
     let Some(trace) = vm
+        .shared
+        .get_mut()
         .hot
         .recorder
         .as_deref_mut()
@@ -758,6 +760,8 @@ unsafe fn text_before(st: &St) -> bool {
     };
     let rt = &vm.rt;
     let Some(trace) = vm
+        .shared
+        .get_mut()
         .hot
         .recorder
         .as_deref_mut()
@@ -928,6 +932,8 @@ unsafe fn text_after(st: &St, ctl: Ctl) {
     let vm = unsafe { VmThread::from_thread(st.th) };
     let th_depth = vm.rt.th.depth;
     let Some(trace) = vm
+        .shared
+        .get_mut()
         .hot
         .recorder
         .as_deref_mut()
@@ -950,6 +956,8 @@ unsafe fn text_after(st: &St, ctl: Ctl) {
     }
     let rt = &vm.rt;
     let Some(trace) = vm
+        .shared
+        .get_mut()
         .hot
         .recorder
         .as_deref_mut()

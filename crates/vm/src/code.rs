@@ -6,7 +6,10 @@
 //! A [`Code`] is a fixed-size heap object whose tables live in two blocks it owns, each one
 //! exact-size allocation ([`build_block`], [`materialise`]); its `Table` fields are views:
 //!
-//! - **The block**, allocated at load, holds everything that exists from the start:
+//! - **The block** is built by [`prepare`]. Only a blob's root is prepared at load; its
+//!   child constants start as code objects with the frame shape and names, but without a
+//!   block. Each retains the indexed blob and its shared string table until prepared.
+//!   The block contains:
 //!   - the **K block**: [`KBlockHeader`] (eight words) followed by the constants. `KBASE`
 //!     points at `K[0]`, so the fixed negative slots are `kbase[-8]` the hot-counter slot
 //!     mask and the function-entry counter, `kbase[-7]` the hot loop slots, `kbase[-6]` the
@@ -28,13 +31,13 @@
 //!   instruction's site operand, in a second block created the first time the code runs
 //!   ([`materialise`], reached through [`LAZY_ENTRY`]): most functions of an imported module
 //!   never run. Each record has an immutable part copied from the descriptors (the interned
-//!   name, the `CALL_KW` names tuple, the iterator site kind) and a mutable part (`guard`,
+//!   name, the keyword names tuple, the iterator site kind) and a mutable part (`guard`,
 //!   `aux`, `cached`) for the Phase 6 guards. Records may hold object pointers in `cached`;
 //!   the code traces those not guarded by a type or class version (a version-guarded plan's
 //!   objects are reachable from its live type while the version matches, so a site never
 //!   keeps a class alive). Before the first run the site accessors are empty and the K block
 //!   header's cache pointers are null; the descriptor accessors ([`Code::attr_name`] & co.)
-//!   always work.
+//!   work from the moment the load block is prepared.
 //! - **The canonical instruction words** ([`Code::canon`], never quickened; the verifier,
 //!   the disassembler, `co_code`, the analyses and the JIT read them) end the cache block.
 //!   Until the first run they equal the execution copy but for its [`LAZY_ENTRY`] byte, so
@@ -61,7 +64,7 @@
 //! | `co_consts` | [`Code::consts`] with runtime-private entries (function specs, class patterns) left out |
 //! | `co_stacksize` | [`Code::framesize`] |
 //! | `co_code` | `bytes` of the little-endian canonical words ([`Code::canon`]) |
-//! | `co_lines()`, `co_positions()` | [`Code::positions`] runs, per instruction |
+//! | `co_linetable`, `co_lines()`, `co_positions()` | Shown source positions, one per code word |
 //! | `__repr__` | `<code object NAME at 0x…, file "FILE", line N>` |
 //!
 //! Code objects compare and hash by identity.
@@ -74,12 +77,13 @@ use core::ptr::{NonNull, null, null_mut};
 use core::slice;
 use std::alloc;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use abi::{GcHeader, Ins, ObjKind, Op, St, Thread, Value};
-use compiler::cache::{Blob, CachedStr, ConstView, Record, Records, UnitView};
+use compiler::cache::{Blob, CachedStr, ConstView, NarrowPosition, Record, Records, UnitView};
 use compiler::{
-    CellDesc, CodeFlags, CodeUnit, ConstIdx, ExceptionEntry, FunctionInputs, FunctionSpec,
-    Intrinsic, IterSite, LiveCode, LiveSets, Location, NameIdx, PositionEntry,
+    CellDesc, CellSource, CodeFlags, CodeUnit, ConstIdx, ExceptionEntry, FunctionInputs,
+    FunctionSpec, Intrinsic, IterSite, LiveCode, LiveSets, Location, NameIdx, PositionEntry,
 };
 use gc::Tracer;
 use objects::string::Str;
@@ -107,7 +111,7 @@ pub const CO_ITERABLE_COROUTINE: u32 = 0x100;
 pub const NO_DOCSTRING: u32 = u32::MAX;
 
 /// `Code::locals_slot` of optimized code (stored form).
-const NO_LOCALS_SLOT: u32 = u32::MAX;
+const NO_LOCALS_SLOT: u8 = u8::MAX;
 
 /// Words of [`KBlockHeader`], below `K[0]`.
 pub const KBLOCK_HEADER_WORDS: usize = 9;
@@ -316,7 +320,7 @@ pub struct GlobalCache {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CallCache {
-    /// `CALL_KW`: the exact tuple of interned keyword names; `None` otherwise (immutable).
+    /// The exact tuple of interned keyword names, or `None` (immutable).
     pub kwnames: Value,
     /// Quickening state.
     pub state: SiteState,
@@ -494,8 +498,6 @@ pub struct Code {
     kwonly: Cell<u32>,
     nlocals: Cell<u32>,
     framesize: Cell<u32>,
-    param_base: Cell<u32>,
-    locals_slot: Cell<u32>,
     param_count: Cell<u32>,
     first_line: Cell<u32>,
     flags: Cell<u32>,
@@ -512,7 +514,10 @@ pub struct Code {
     /// `SiteState::counter` of a cold site of this code (0, or `DISABLED` under
     /// `--no-quicken`).
     cold_counter: Cell<u16>,
-    canon: Table<Ins>,
+    param_base: Cell<u8>,
+    locals_slot: Cell<u8>,
+    canon_words: Cell<u32>,
+    blob_unit: Cell<u32>,
     /// The name of each attribute site (immutable descriptors the cache arrays are built from).
     attr_names: Table<NameIdx>,
     /// The name of each global site.
@@ -542,8 +547,7 @@ pub struct Code {
     qualname: ValueCell,
     filename: ValueCell,
     names: ValueCell,
-    /// For a stand-in ([`new_stand_in`]): the tuple of the 18 `types.CodeType` fields it was
-    /// built from, which its attributes report; `UNBOUND` for compiled code.
+    /// Stand-in fields, or, while `pending` is non-null, its private shared string table.
     stand_in: ValueCell,
     /// The block of immutable tables, the K block and the execution copy ([`build_block`]);
     /// the K block starts it.
@@ -560,6 +564,8 @@ pub struct Code {
     /// The analyses computed the first time they are needed ([`Analyses`]); null until then,
     /// released with the code.
     analyses: Cell<*mut Analyses>,
+    /// One raw Arc reference to the verified backing blob while the tables are deferred.
+    pending: Cell<*const Blob>,
 }
 
 /// Per-instruction analyses a code object keeps once computed.
@@ -588,8 +594,13 @@ unsafe impl HeapObject for Code {
             self.qualname.get(),
             self.filename.get(),
             self.names.get(),
-            self.stand_in.get(),
         ]);
+        if self.is_prepared() {
+            tracer.value(self.stand_in.get());
+        } else {
+            // The shared string cache is not a Python referent.
+            tracer.borrowed(self.stand_in.get());
+        }
         tracer.values(self.consts());
         for site in self.sites_table(&self.attr) {
             tracer.value(site.name);
@@ -624,6 +635,11 @@ unsafe impl HeapObject for Code {
     }
 
     unsafe fn release(&self) -> usize {
+        let pending = self.pending.replace(null());
+        if !pending.is_null() {
+            // SAFETY: exactly one strong reference was published in `pending`.
+            drop(unsafe { Arc::from_raw(pending) });
+        }
         let poly: usize = self
             .sites_table(&self.attr)
             .iter()
@@ -697,7 +713,55 @@ impl Code {
     /// The `types.CodeType` fields of a stand-in ([`new_stand_in`]), in constructor order
     /// (`co_argcount` … `co_cellvars`, 18 items), or `None` for compiled code.
     pub fn stand_in(&self) -> Option<Gc<Tuple>> {
-        Gc::<Tuple>::exact(self.stand_in.get())
+        if self.is_prepared() {
+            Gc::<Tuple>::exact(self.stand_in.get())
+        } else {
+            None
+        }
+    }
+
+    /// Whether the load block and constants are ready, independently of the cache arrays.
+    #[inline]
+    pub const fn is_prepared(&self) -> bool {
+        self.pending.get().is_null()
+    }
+
+    /// Pins the backing blob over an allocation or reentrant call.
+    fn pending_blob(&self) -> Option<Arc<Blob>> {
+        let ptr = self.pending.get();
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `pending` still owns a strong reference; the GIL serializes updates.
+        unsafe {
+            Arc::increment_strong_count(ptr);
+            Some(Arc::from_raw(ptr))
+        }
+    }
+
+    /// The number of closure cells from the loaded table or the indexed blob.
+    pub fn free_count(&self) -> usize {
+        let is_free = |cell: CellDesc| matches!(cell.source, CellSource::Closure(_));
+        let pending = self.pending.get();
+        // SAFETY: a non-null pointer is owned by this code; no Python call or GC here.
+        if let Some(blob) = unsafe { pending.as_ref() } {
+            blob.unit(self.blob_unit.get())
+                .expect("indexed code unit")
+                .cells()
+                .filter(|&cell| is_free(cell))
+                .count()
+        } else {
+            self.cells()
+                .iter()
+                .copied()
+                .filter(|&cell| is_free(cell))
+                .count()
+        }
+    }
+
+    #[inline(always)]
+    const fn canon_len(&self) -> usize {
+        self.canon_words.get() as usize
     }
 
     /// `co_argcount`: positional parameters, positional-only included.
@@ -875,7 +939,7 @@ impl Code {
     /// so keeps one copy of its instructions.
     #[inline]
     pub fn canon(&self) -> &[Ins] {
-        let len = self.canon.len();
+        let len = self.canon_len();
         if len == 0 {
             return &[];
         }
@@ -917,7 +981,7 @@ impl Code {
     /// has not run yet.
     unsafe fn copy_canon(&self, block: *mut u8, offset: usize) {
         let words = self.words.get();
-        for pc in 0..self.canon.len() {
+        for pc in 0..self.canon_len() {
             // SAFETY: the execution copy holds `canon.len()` words.
             let mut word = unsafe { words.add(pc).read() };
             if pc == 0 && word.op_byte() == LAZY_ENTRY {
@@ -932,7 +996,7 @@ impl Code {
     /// words once they were copied out of it.
     pub const fn instruction_bytes(&self) -> usize {
         let copies = if self.sites.get().is_null() { 1 } else { 2 };
-        copies * self.canon.len() * size_of::<Ins>()
+        copies * self.canon_len() * size_of::<Ins>()
     }
 
     /// First word of the execution copy: where calls enter (`ENTER`).
@@ -950,7 +1014,7 @@ impl Code {
         // SAFETY: the caller guarantees that `pc` belongs to this execution copy.
         let offset = unsafe { pc.offset_from(self.words.get()) };
         debug_assert!(
-            offset >= 0 && offset as usize <= self.canon.len(),
+            offset >= 0 && offset as usize <= self.canon_len(),
             "PC outside its code"
         );
         offset as u32
@@ -968,7 +1032,7 @@ impl Code {
         let first = self.at(0).addr();
         let bytes = pc.addr().checked_sub(first)?;
         let offset = bytes / size_of::<Ins>();
-        (bytes.is_multiple_of(size_of::<Ins>()) && offset < self.canon.len())
+        (bytes.is_multiple_of(size_of::<Ins>()) && offset < self.canon_len())
             .then(|| u32::try_from(offset).ok())
             .flatten()
     }
@@ -1052,7 +1116,7 @@ impl Code {
     pub const fn is_materialised(&self) -> bool {
         // SAFETY: a nonempty execution copy holds word 0.
         !self.sites.get().is_null()
-            && (self.canon.is_empty() || unsafe { self.words.get().read() }.op_byte() != LAZY_ENTRY)
+            && (self.canon_len() == 0 || unsafe { self.words.get().read() }.op_byte() != LAZY_ENTRY)
     }
 
     /// Number of attribute sites.
@@ -1095,7 +1159,7 @@ impl Code {
         self.name_at(self.block_table(&self.global_names)[site])
     }
 
-    /// The `KwNames` tuple of call site `site` (`CALL_KW`), `None` for other calls.
+    /// The `KwNames` tuple of call site `site`, or `None` for positional calls.
     pub const fn call_kwnames(&self, site: usize) -> Value {
         match self.block_table(&self.call_kwnames)[site] {
             NO_KWNAMES => Value::NONE,
@@ -1142,7 +1206,7 @@ impl Code {
     /// canonical opcode): `ENTER` for the entry of code that has not run yet, whose byte is
     /// [`LAZY_ENTRY`] until then; `None` for an X word or a `WIDE` prefix's operand word.
     pub const fn execution_op(&self, pc: u32) -> Option<Op> {
-        if pc as usize >= self.canon.len() {
+        if pc as usize >= self.canon_len() {
             return None;
         }
         // SAFETY: the execution copy holds as many words as `canon`.
@@ -1212,7 +1276,7 @@ impl Code {
     pub fn live_top_at(&self, pc: *const Ins) -> Option<usize> {
         let start = self.words.get().addr();
         let offset = pc.addr().checked_sub(start)? / size_of::<Ins>();
-        (offset < self.canon.len()).then(|| self.live_top(offset as u32))
+        (offset < self.canon_len()).then(|| self.live_top(offset as u32))
     }
 
     /// The collector set's temporaries of the instruction starting at code pointer `pc` (bit
@@ -1223,7 +1287,7 @@ impl Code {
     pub fn collector_temporaries_at(&self, pc: *const Ins) -> Option<&[u64]> {
         let start = self.words.get().addr();
         let offset = pc.addr().checked_sub(start)? / size_of::<Ins>();
-        if offset >= self.canon.len() {
+        if offset >= self.canon_len() {
             return None;
         }
         let sets = self.collector_sets()?;
@@ -1238,7 +1302,7 @@ impl Code {
     pub fn collector_temporaries_within(&self, pc: *const Ins) -> Option<&[u64]> {
         let start = self.words.get().addr();
         let offset = pc.addr().checked_sub(start)? / size_of::<Ins>();
-        if offset >= self.canon.len() {
+        if offset >= self.canon_len() {
             return None;
         }
         let sets = self.collector_sets()?;
@@ -1297,35 +1361,125 @@ impl Code {
             + self.positions_narrow.len() * size_of::<NarrowPosition>()
     }
 
-    /// The positions introspection shows (`co_positions()`, `co_lines()`, `dis`), one per code
-    /// word: each instruction's own, except that a `JMP` without one (a jump CPython's layout
-    /// does not have, which reports no line or `JUMP` event: ADR 0027) shows the position of
-    /// the instruction before it, as CPython's propagation positions its jumps.
+    /// The positions introspection shows (`co_positions()`, `co_lines()`, `dis`), one per code word.
     pub fn shown_locations(&self) -> Vec<Location> {
-        let canon = self.canon();
-        let mut shown = Vec::with_capacity(canon.len());
-        let mut previous = Location::NONE;
+        let mut shown = Vec::with_capacity(self.canon_len());
+        for (words, location) in self.shown_instructions() {
+            shown.resize(shown.len() + words, location);
+        }
+        shown
+    }
+
+    /// Each instruction's word count and source position, inheriting the previous position for
+    /// a positionless `JMP` that CPython's layout does not have (ADR 0027).
+    fn shown_instructions(&self) -> impl Iterator<Item = (usize, Location)> + '_ {
+        let len = self.canon_len();
+        let canonical = (!self.sites.get().is_null()).then(|| self.canon());
+        // Until the canonical copy exists, execution still holds canonical opcodes (except
+        // LAZY_ENTRY, which execution_op reads as ENTER). Don't allocate that copy just to inspect.
+        let op_at = move |pc: u32| {
+            canonical.map_or_else(
+                || self.execution_op(pc),
+                |words| words.get(pc as usize).and_then(|word| word.op()),
+            )
+        };
+        let first_line = self.first_line();
+        let mut positions = self
+            .block_table(&self.positions_narrow)
+            .iter()
+            .map(move |entry| entry.entry(first_line))
+            .chain(self.block_table(&self.positions).iter().copied())
+            .peekable();
         let mut pc = 0;
-        while pc < canon.len() {
-            let first = canon[pc].op();
+        let mut own = Location::NONE;
+        let mut previous = Location::NONE;
+        core::iter::from_fn(move || {
+            if pc >= len {
+                return None;
+            }
+            while let Some(entry) = positions.next_if(|entry| entry.pc as usize <= pc) {
+                own = entry.location;
+            }
+            let first = op_at(pc as u32);
             let wide = first == Some(Op::WIDE);
-            let core = if wide {
-                canon.get(pc + 1).and_then(|ins| ins.op())
-            } else {
-                first
-            };
+            let core = if wide { op_at(pc as u32 + 1) } else { first };
             let words = core.map_or(1, |op| op.words() + usize::from(wide));
-            let own = self.location(pc as u32);
+            let words = words.min(len - pc);
             let location = if own == Location::NONE && core == Some(Op::JMP) {
                 previous
             } else {
                 own
             };
-            shown.resize((pc + words).min(canon.len()), location);
             previous = location;
             pc += words;
+            Some((words, location))
+        })
+    }
+
+    /// CPython-format entries covering the shown positions, with at most eight code words each.
+    fn linetable_entries(&self) -> impl Iterator<Item = LineTableEntry> + '_ {
+        let mut instructions = self.shown_instructions().peekable();
+        let mut line = self.first_line();
+        let mut pending = 0;
+        let mut location = Location::NONE;
+        core::iter::from_fn(move || {
+            if pending == 0 {
+                (pending, location) = instructions.next()?;
+            }
+            while pending < 8 {
+                let Some((words, _)) = instructions.next_if(|&(_, next)| next == location) else {
+                    break;
+                };
+                pending += words;
+            }
+            let words = pending.min(8);
+            pending -= words;
+            Some(LineTableEntry::new(words as u8, location, &mut line))
+        })
+    }
+
+    /// The encoded location table for compiled code (ADR 0011).
+    pub(crate) fn linetable(&self) -> Vec<u8> {
+        let mut table = Vec::new();
+        for entry in self.linetable_entries() {
+            table.extend_from_slice(entry.as_bytes());
         }
-        shown
+        table
+    }
+
+    /// Whether `table` is precisely this compiled code's location table.
+    pub(crate) fn matches_linetable(&self, mut table: &[u8]) -> bool {
+        for entry in self.linetable_entries() {
+            let Some(tail) = table.strip_prefix(entry.as_bytes()) else {
+                return false;
+            };
+            table = tail;
+        }
+        table.is_empty()
+    }
+
+    /// A cheap bound, or the actual answer for a stand-in, before counting encoded entries.
+    pub(crate) fn linetable_may_exceed(&self, limit: usize) -> bool {
+        if let Some(fields) = self.stand_in() {
+            return bytes::len(tuple::item(fields, 14)).is_some_and(|len| len > limit);
+        }
+        let words = self.canon_len();
+        // Every raw position run contributes at most one shown run; a positionless run
+        // can delay its start through leading jumps, but that cannot add a transition.
+        // Each shown run then adds at most one partial eight-word entry.
+        let runs = 1 + self.positions.len() + self.positions_narrow.len();
+        let entries = words.min(words / 8 + runs);
+        entries > limit / LineTableEntry::MAX_SIZE
+    }
+
+    /// Whether the visible location table exceeds a remote inspection's metadata budget.
+    pub(crate) fn linetable_exceeds(&self, limit: usize) -> bool {
+        if self.stand_in().is_some() {
+            return self.linetable_may_exceed(limit);
+        }
+        self.linetable_entries()
+            .try_fold(limit, |remaining, entry| remaining.checked_sub(entry.len))
+            .is_none()
     }
 
     /// The source range of the instruction at word offset `pc` ([`Location::NONE`] if none).
@@ -1398,7 +1552,7 @@ impl Code {
     /// The length of a fast-entry slot table ([`Self::set_jit_loops`]) in which every
     /// instruction of the code has a cell of its own: a power of two at least the word count.
     pub const fn jit_slots_len(&self) -> usize {
-        self.canon.len().next_power_of_two()
+        self.canon_len().next_power_of_two()
     }
 
     /// The cell of the fast-entry slot table that the execution-copy address `pc` selects.
@@ -1486,23 +1640,29 @@ pub fn fix_filename(rt: &mut Rt, code: Gc<Code>, filename: Value) -> PyResult<()
     let Some(original) = Gc::<Str>::downcast(code.filename()) else {
         return Ok(());
     };
-    if !string::eq(original, new) {
-        rename_code(rt, code, original, filename);
+    if string::eq(original, new) {
+        return Ok(());
     }
-    Ok(())
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, code.value(rt));
+        roots.set(1, original.value(rt));
+        roots.set(2, filename);
+        rename_code(rt, code, original, filename)
+    })
 }
 
 /// Gives `code` and its code constants named `original` the filename `filename`.
-fn rename_code(rt: &Rt, code: Gc<Code>, original: Gc<Str>, filename: Value) {
-    if !Gc::<Str>::downcast(code.filename()).is_some_and(|current| string::eq(current, original)) {
-        return;
-    }
-    code.filename.set(rt, code, filename);
-    for &constant in code.consts() {
-        if let Some(child) = Gc::<Code>::downcast(constant) {
-            rename_code(rt, child, original, filename);
+fn rename_code(rt: &mut Rt, code: Gc<Code>, original: Gc<Str>, filename: Value) -> PyResult<()> {
+    if Gc::<Str>::downcast(code.filename()).is_some_and(|current| string::eq(current, original)) {
+        prepare_rt(rt, code)?;
+        code.filename.set(rt, code, filename);
+        for &constant in code.consts() {
+            if let Some(child) = Gc::<Code>::downcast(constant) {
+                rename_code(rt, child, original, filename)?;
+            }
         }
     }
+    Ok(())
 }
 
 /// The K block header of the running code.
@@ -1614,31 +1774,70 @@ pub fn init(rt: &mut Rt) {
     );
 }
 
-/// Builds the `Code` object for `unit` and, recursively, its nested units.
-///
-/// One block holds the K block, the canonical words, the execution copy and every other
-/// table ([`build_block`]); the cache arrays wait for the first execution ([`materialise`]).
+/// Loads `unit` through the same indexed representation as a cached or embedded module.
 pub fn load(vm: &mut VmThread, unit: &CodeUnit) -> PyResult<Gc<Code>> {
-    // The blob is short-lived: its index comes from scratch chunks, not from between the
-    // long-lived blocks in the malloc heap.
-    let blob = gc::scratch(|| Blob::new(compiler::cache::encode(unit)))
+    let blob = Blob::new(compiler::cache::encode(unit))
         .map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?;
-    load_blob(vm, &blob)
+    load_blob(vm, blob)
 }
 
-/// Builds the `Code` object for the root unit of `blob` and, recursively, its nested units.
-///
-/// Every string of the blob becomes one str object (interned when the blob marks it: names
-/// and identifier-like constants), shared by every unit that names it; each unit's tables are
-/// copied from the blob's records into its block ([`build_block`]).
-pub fn load_blob(vm: &mut VmThread, blob: &Blob) -> PyResult<Gc<Code>> {
-    let strings = tuple::new_uninitialized(&mut vm.rt, blob.strings().len())?;
-    for (index, text) in blob.strings().enumerate() {
-        let value = cached_str(&mut vm.rt, text)?;
-        // SAFETY: the tuple is private to this load; nothing reads it while it is filled.
-        unsafe { tuple::set_initial_item(&vm.rt, strings, index, value) };
+/// Loads the root unit and defers the tables of its child code objects.
+pub fn load_blob(vm: &mut VmThread, blob: Blob) -> PyResult<Gc<Code>> {
+    let blob = Arc::new(blob);
+    rooted(vm, 2, |vm, slots| {
+        let strings = tuple::new_private_table(&mut vm.rt, blob.string_count())?;
+        slots.set(0, strings.value(&vm.rt));
+        let code = new_pending(vm, &blob, &blob.root(), strings)?;
+        slots.set(1, code.value(&vm.rt));
+        prepare(vm, code)?;
+        Ok(code)
+    })
+}
+
+/// Makes a shell with frame shape and independently readable name, qualname and filename.
+fn new_pending(
+    vm: &mut VmThread,
+    blob: &Arc<Blob>,
+    unit: &UnitView<'_>,
+    strings: Gc<Tuple>,
+) -> PyResult<Gc<Code>> {
+    rooted(vm, 3, |vm, roots| {
+        for (index, id) in [unit.name(), unit.qualname(), unit.filename()]
+            .into_iter()
+            .enumerate()
+        {
+            roots.set(index, blob_string(&mut vm.rt, blob, strings, id)?);
+        }
+        let rt = &mut vm.rt;
+        let ty = rt.ty(BuiltinType::Code);
+        let code = rt.alloc::<Code>(ty, size_of::<Code>())?;
+        set_scalars(code, unit);
+        code.name.set(rt, code, roots[0]);
+        code.qualname.set(rt, code, roots[1]);
+        code.filename.set(rt, code, roots[2]);
+        code.blob_unit.set(unit.index());
+        code.stand_in.set(rt, code, strings.value(rt));
+        code.pending.set(Arc::into_raw(Arc::clone(blob)));
+        Ok(code)
+    })
+}
+
+/// Interns each marked string once per blob and shares every string across its units.
+fn blob_string(rt: &mut Rt, blob: &Blob, strings: Gc<Tuple>, id: u32) -> PyResult<Value> {
+    let index = id as usize;
+    let existing = tuple::item(strings, index);
+    if existing.is_str() {
+        return Ok(existing);
     }
-    load_unit(vm, blob.root(), strings)
+    let value = cached_str(rt, blob.string_at(id).expect("verified string index"))?;
+    let existing = tuple::item(strings, index);
+    if existing.is_str() {
+        return Ok(existing);
+    }
+    // SAFETY: this private tuple never reaches Python or hashing; no borrowed slice of it
+    // survives this write. The table's owner roots it while loading a string.
+    unsafe { tuple::set_initial_item(rt, strings, index, value) };
+    Ok(value)
 }
 
 /// The str object of a blob's string, interned when the blob says so.
@@ -1655,17 +1854,105 @@ fn cached_str(rt: &mut Rt, text: CachedStr<'_>) -> PyResult<Value> {
     }
 }
 
-/// [`load_blob`] for `unit`; `strings` holds the blob's strings in table order.
-fn load_unit(vm: &mut VmThread, unit: UnitView<'_>, strings: Gc<Tuple>) -> PyResult<Gc<Code>> {
-    let ty = vm.rt.ty(BuiltinType::Code);
-    let code = vm.rt.alloc::<Code>(ty, size_of::<Code>())?;
-    set_scalars(code, unit);
+/// Loads a code object's constants and tables without running it or allocating its caches.
+pub fn prepare(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
+    let Some(blob) = code.pending_blob() else {
+        return Ok(());
+    };
+    let unit = blob.unit(code.blob_unit.get()).expect("indexed code unit");
+    let strings = Gc::<Tuple>::exact(code.stand_in.get()).expect("private string table");
+    // Stage the names and constants in rooted storage; `code` keeps its deferred state
+    // until all allocations and any reentrant work are finished.
+    abi::try_rooted(vm, 3 + unit.consts_len(), |vm, roots| {
+        roots.set(0, code.value(&vm.rt));
+        roots.set(1, strings.value(&vm.rt));
+        let names = tuple::new_uninitialized(&mut vm.rt, unit.names().len())?;
+        roots.set(2, names.value(&vm.rt));
+        for (index, id) in unit.names().enumerate() {
+            let name = blob_string(&mut vm.rt, &blob, strings, id)?;
+            // SAFETY: the names tuple is private until it is published below.
+            unsafe { tuple::set_initial_item(&vm.rt, names, index, name) };
+        }
+        for (index, constant) in unit.constants().enumerate() {
+            let constant =
+                constant.map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?;
+            let value = constant_value(vm, &blob, &unit, strings, names, &roots[3..], constant)?;
+            roots.set(index + 3, value);
+        }
+        if code.is_prepared() {
+            return Ok(());
+        }
+        prepare_block(vm, code, &unit, &roots[3..])?;
+        code.names.set(&vm.rt, code, roots[2]);
+        code.stand_in.set_immediate(Value::UNBOUND);
+        let pending = code.pending.replace(null());
+        // SAFETY: this code owns one raw strong reference, cleared above.
+        drop(unsafe { Arc::from_raw(pending) });
+        Ok(())
+    })
+    .map_err(|_| vm.rt.raise(Exc::MemoryError, ErrArg::Empty))?
+}
+
+/// Prepares a code object from a native method running on a VM-owned runtime.
+pub fn prepare_rt(rt: &mut Rt, code: Gc<Code>) -> PyResult<()> {
+    if code.is_prepared() {
+        return Ok(());
+    }
+    // SAFETY: only the VM constructs a deferred code object, in its own runtime.
+    prepare(unsafe { VmThread::from_rt(rt) }, code)
+}
+
+/// Prepares a code tree for a reader that consumes its descendants without VM access.
+pub fn prepare_tree(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
+    rooted(vm, 1, |vm, roots| {
+        roots.set(0, code.value(&vm.rt));
+        prepare(vm, code)?;
+        for &value in code.consts() {
+            if let Some(child) = Gc::<Code>::downcast(value) {
+                prepare_tree(vm, child)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The docstring `MAKE_FUNCTION` exposes without preparing a normal function body.
+pub(crate) fn function_doc(vm: &mut VmThread, code: Gc<Code>) -> PyResult<Value> {
+    let index = code.docstring_index();
+    if index == NO_DOCSTRING {
+        return Ok(Value::NONE);
+    }
+    if let Some(blob) = code.pending_blob() {
+        let unit = blob.unit(code.blob_unit.get()).expect("indexed code unit");
+        let strings = Gc::<Tuple>::exact(code.stand_in.get()).expect("private string table");
+        match unit.constants().nth(index as usize) {
+            Some(Ok(ConstView::Str(id))) => {
+                return rooted(vm, 1, |vm, roots| {
+                    roots.set(0, strings.value(&vm.rt));
+                    blob_string(&mut vm.rt, &blob, strings, id)
+                });
+            }
+            Some(Ok(ConstView::None)) => return Ok(Value::NONE),
+            // Compiler-generated docstrings are strings; the CodeUnit interface allows
+            // another constant here (including one that refers to preceding constants).
+            _ => prepare(vm, code)?,
+        }
+    }
+    Ok(code.docstring())
+}
+
+fn prepare_block(
+    vm: &mut VmThread,
+    code: Gc<Code>,
+    unit: &UnitView<'_>,
+    consts: &[Value],
+) -> PyResult<()> {
     let counters = Counters::of(vm);
     code.cold_counter
         .set(SiteState::cold(vm.config().quicken).counter);
     let tops = Part::Blob(unit.live_tops());
     let parts = BlockParts {
-        nconsts: unit.consts_len(),
+        consts,
         canon: Part::Blob(unit.code()),
         slot_names: Part::Blob(unit.slot_names()),
         cells: Part::Blob(unit.cells()),
@@ -1675,7 +1962,10 @@ fn load_unit(vm: &mut VmThread, unit: UnitView<'_>, strings: Gc<Tuple>) -> PyRes
         } else {
             Tops::Wide(tops)
         },
-        positions: Part::Blob(unit.positions()),
+        positions: match unit.narrow_positions() {
+            Some(entries) => BlockPositions::Narrow(entries),
+            None => BlockPositions::Wide(Part::Blob(unit.wide_positions())),
+        },
         loops: Part::Blob(unit.loops()),
         attr_names: Part::Blob(unit.attr_names()),
         global_names: Part::Blob(unit.global_names()),
@@ -1683,48 +1973,23 @@ fn load_unit(vm: &mut VmThread, unit: UnitView<'_>, strings: Gc<Tuple>) -> PyRes
         iter_kinds: Part::Blob(unit.iter_sites()),
         item_count: unit.item_count(),
     };
-    let rt = &mut vm.rt;
-    build_block(rt, code, &parts, counters)?;
-    // `co_name` is an identifier, interned as CPython does; a `co_qualname` equal to it is
-    // the same object, and every unit of a file shares its `co_filename`, as CPython's
-    // marshal does.
-    for (cell, index) in [
-        (&code.name, unit.name()),
-        (&code.qualname, unit.qualname()),
-        (&code.filename, unit.filename()),
-    ] {
-        cell.set(rt, code, tuple::item(strings, index as usize));
-    }
-    let names = tuple::new_uninitialized(rt, unit.names().len())?;
-    for (index, name) in unit.names().enumerate() {
-        let name = tuple::item(strings, name as usize);
-        // SAFETY: the tuple is private until it is published below.
-        unsafe { tuple::set_initial_item(rt, names, index, name) };
-    }
-    code.names.set(rt, code, names.value(rt));
-    for (index, constant) in unit.constants().enumerate() {
-        let constant =
-            constant.map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?;
-        let value = constant_value(vm, code, unit, strings, constant)?;
-        Code::set_const(code, &vm.rt, index, value);
-    }
-    Ok(code)
+    build_block(&mut vm.rt, code, &parts, counters)
 }
 
 /// Copies the frame shape and flags (no allocation).
-fn set_scalars(code: Gc<Code>, unit: UnitView<'_>) {
+fn set_scalars(code: Gc<Code>, unit: &UnitView<'_>) {
     let param_base = unit.param_base();
     code.argcount.set(unit.argcount());
     code.posonly.set(unit.posonly());
     code.kwonly.set(unit.kwonly());
     code.nlocals.set(unit.nlocals());
     code.framesize.set(unit.framesize());
-    code.param_base.set(param_base);
+    code.param_base.set(param_base as u8);
     code.locals_slot
         .set(if unit.flags().contains(CodeFlags::OPTIMIZED) {
             NO_LOCALS_SLOT
         } else {
-            param_base - 1
+            (param_base - 1) as u8
         });
     code.param_count.set(unit.param_count());
     code.first_line.set(unit.first_line());
@@ -1758,7 +2023,7 @@ const fn lazy_canon_layout(code: &Code) -> (usize, usize) {
     plan.reserve::<CallCache>(code.call_site_count());
     plan.reserve::<ItemCache>(code.item_site_count());
     plan.reserve::<IterCache>(code.iter_site_count());
-    let offset = plan.reserve::<Ins>(code.canon.len());
+    let offset = plan.reserve::<Ins>(code.canon_len());
     (offset, plan.words())
 }
 
@@ -1767,76 +2032,49 @@ const _: () = assert!(
     "the lazy entry byte must not be an opcode"
 );
 
-/// A position-table run in eight bytes: a code object stores every run this way when all of
-/// them fit (nearly all code does), else [`PositionEntry`]s of twenty bytes.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct NarrowPosition {
-    /// The run's first word.
-    pc: u16,
-    /// `line - first_line + 1`, or 0 for a run at line 0: without a position
-    /// ([`Location::NONE`]) when `end_lines` is 0, a module's prologue
-    /// ([`Location::MODULE_PROLOGUE`]) when it is 1.
-    line: u16,
-    /// `end_line - line`.
-    end_lines: u8,
-    /// First column.
-    col: u8,
-    /// End column.
-    end_col: u8,
+/// A CPython location entry: a tagged header and, for a full location, four six-bit varints.
+struct LineTableEntry {
+    bytes: [u8; Self::MAX_SIZE],
+    len: usize,
 }
 
-impl NarrowPosition {
-    /// `entry` of code whose first line is `first_line` in eight bytes, if it fits.
-    fn of(entry: &PositionEntry, first_line: u32) -> Option<Self> {
-        let location = entry.location;
-        let pc = u16::try_from(entry.pc).ok()?;
-        if location.line == 0 {
-            let end_lines = if location == Location::NONE {
-                0
-            } else if location == Location::MODULE_PROLOGUE {
-                1
-            } else {
-                return None;
-            };
-            return Some(Self {
-                pc,
-                line: 0,
-                end_lines,
-                col: 0,
-                end_col: 0,
-            });
+impl LineTableEntry {
+    /// One header and up to six groups per varint (a signed delta between two `u32` lines
+    /// or a column biased by one needs at most 33 bits).
+    const MAX_SIZE: usize = 1 + 4 * 6;
+
+    fn new(words: u8, location: Location, line: &mut u32) -> Self {
+        let no_location = location == Location::NONE;
+        // Use CPython's full-location form for every positioned run. It represents the
+        // whole span (including line 0), without depending on the compiler's compact forms.
+        let mut entry = Self {
+            bytes: [0; Self::MAX_SIZE],
+            len: 1,
+        };
+        entry.bytes[0] = (if no_location { 0xf8 } else { 0xf0 }) | (words - 1);
+        if !no_location {
+            let delta = i64::from(location.line) - i64::from(*line);
+            *line = location.line;
+            entry.varint((delta.unsigned_abs() << 1) | u64::from(delta < 0));
+            entry.varint(u64::from(location.end_line.saturating_sub(location.line)));
+            entry.varint(u64::from(location.col) + 1);
+            entry.varint(u64::from(location.end_col) + 1);
         }
-        Some(Self {
-            pc,
-            line: u16::try_from(location.line.checked_sub(first_line)?.checked_add(1)?).ok()?,
-            end_lines: u8::try_from(location.end_line.checked_sub(location.line)?).ok()?,
-            col: u8::try_from(location.col).ok()?,
-            end_col: u8::try_from(location.end_col).ok()?,
-        })
+        entry
     }
 
-    /// The run this stands for in code whose first line is `first_line`.
-    fn entry(self, first_line: u32) -> PositionEntry {
-        let location = if self.line == 0 {
-            if self.end_lines == 0 {
-                Location::NONE
-            } else {
-                Location::MODULE_PROLOGUE
-            }
-        } else {
-            let line = first_line + u32::from(self.line) - 1;
-            Location {
-                line,
-                end_line: line + u32::from(self.end_lines),
-                col: u32::from(self.col),
-                end_col: u32::from(self.end_col),
-            }
-        };
-        PositionEntry {
-            pc: u32::from(self.pc),
-            location,
+    const fn varint(&mut self, mut value: u64) {
+        while value >= 64 {
+            self.bytes[self.len] = 64 | (value & 63) as u8;
+            self.len += 1;
+            value >>= 6;
         }
+        self.bytes[self.len] = value as u8;
+        self.len += 1;
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
     }
 }
 
@@ -1877,10 +2115,25 @@ enum Tops<'a> {
     Narrowing(Part<'a, u16, 2>),
 }
 
-/// Everything a code object's block holds besides the constants' values.
+/// Position records already narrowed by the blob writer, or full-width input.
+enum BlockPositions<'a> {
+    Narrow(Records<'a, NarrowPosition, 7>),
+    Wide(Part<'a, PositionEntry, 20>),
+}
+
+impl BlockPositions<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Narrow(rows) => rows.len(),
+            Self::Wide(rows) => rows.len(),
+        }
+    }
+}
+
+/// The data from which a code object's load block is built.
 struct BlockParts<'a> {
-    /// Number of constants (`K` slots, set to `None` until filled).
-    nconsts: usize,
+    /// The initial contents of the `K` slots, already rooted.
+    consts: &'a [Value],
     /// Canonical words; the execution copy starts as a copy of them.
     canon: Part<'a, Ins, 4>,
     /// Fixed-slot names.
@@ -1892,7 +2145,7 @@ struct BlockParts<'a> {
     /// Live tops.
     tops: Tops<'a>,
     /// Position table.
-    positions: Part<'a, PositionEntry, 20>,
+    positions: BlockPositions<'a>,
     /// Loop headers.
     loops: Part<'a, u32, 4>,
     /// Attribute-site names.
@@ -1926,8 +2179,8 @@ impl Counters {
     }
 }
 
-/// Allocates `code`'s block (one exact-size allocation: the K block with every constant
-/// `None`, the canonical words, the execution copy with [`LAZY_ENTRY`] at its entry, the
+/// Allocates `code`'s block (one exact-size allocation: the K block with the constants,
+/// the execution copy with [`LAZY_ENTRY`] at its entry, the
 /// position, exception, live-top, cell, slot-name and loop tables, the site descriptors and
 /// the hot counters) and publishes its tables. Allocates outside the heap, so it never
 /// collects. The cache arrays are left to [`materialise`].
@@ -1943,7 +2196,7 @@ fn build_block(
     };
     let slots = hot::loop_slots(parts.loops.iter(), parts.loops.len());
     let lengths = [
-        parts.nconsts,
+        parts.consts.len(),
         parts.canon.len(),
         parts.slot_names.len(),
         parts.cells.len(),
@@ -1966,16 +2219,19 @@ fn build_block(
         "code starts with ENTER"
     );
     let mut plan = Planner::new();
-    let kblock = plan.reserve::<Value>(KBLOCK_HEADER_WORDS + parts.nconsts);
+    let kblock = plan.reserve::<Value>(KBLOCK_HEADER_WORDS + parts.consts.len());
     debug_assert_eq!(kblock, 0, "the K block starts the block (`Code::kbase`)");
     let words = plan.reserve::<Ins>(parts.canon.len());
     // Positions go narrow when every run fits (relative to the first line `load` and
     // `replace` set before building the block).
     let first_line = code.first_line();
-    let narrow_positions = parts
-        .positions
-        .iter()
-        .all(|entry| NarrowPosition::of(&entry, first_line).is_some());
+    let narrow_positions = match &parts.positions {
+        BlockPositions::Narrow(_) => true,
+        BlockPositions::Wide(Part::Blob(_)) => false,
+        BlockPositions::Wide(rows) => rows
+            .iter()
+            .all(|entry| NarrowPosition::of(&entry, first_line).is_some()),
+    };
     let positions = if narrow_positions {
         plan.reserve::<NarrowPosition>(parts.positions.len())
     } else {
@@ -2022,15 +2278,15 @@ fn build_block(
             item: null_mut(),
             iter: null_mut(),
         });
-        for index in 0..parts.nconsts {
-            kblock.add(KBLOCK_HEADER_WORDS + index).write(Value::NONE);
-        }
+        parts
+            .consts
+            .as_ptr()
+            .copy_to_nonoverlapping(kblock.add(KBLOCK_HEADER_WORDS), parts.consts.len());
         // The canonical words are the execution copy's until the first run changes it:
         // `materialise` (or a reader before it, `Code::canon`) copies them into the cache
         // block, so the code of the many functions that never run holds one copy.
         let len = parts.canon.len();
-        code.canon.offset.set(0);
-        code.canon.len.set(len as u32);
+        code.canon_words.set(len as u32);
         let execution = base.add(words).cast::<Ins>();
         for (pc, word) in parts.canon.iter().enumerate() {
             execution.add(pc).write(word);
@@ -2041,19 +2297,24 @@ fn build_block(
             code.words.get().write(lazy);
         }
         let positions_len = parts.positions.len();
-        if narrow_positions {
-            code.positions_narrow.place(
-                base,
-                positions,
-                positions_len,
-                parts
-                    .positions
-                    .iter()
-                    .filter_map(|entry| NarrowPosition::of(&entry, first_line)),
-            );
-        } else {
-            code.positions
-                .place(base, positions, positions_len, parts.positions.iter());
+        match &parts.positions {
+            BlockPositions::Narrow(rows) => {
+                code.positions_narrow
+                    .place(base, positions, positions_len, rows.clone());
+            }
+            BlockPositions::Wide(rows) if narrow_positions => {
+                code.positions_narrow.place(
+                    base,
+                    positions,
+                    positions_len,
+                    rows.iter()
+                        .filter_map(|entry| NarrowPosition::of(&entry, first_line)),
+                );
+            }
+            BlockPositions::Wide(rows) => {
+                code.positions
+                    .place(base, positions, positions_len, rows.iter());
+            }
         }
         let exceptions_len = parts.exceptions.len();
         code.exceptions
@@ -2099,9 +2360,10 @@ fn build_block(
             .place(base, iter_kinds, iter_len, parts.iter_kinds.iter());
     }
     code.item_count.set(parts.item_count);
-    code.nconsts.set(parts.nconsts as u32);
+    code.nconsts.set(parts.consts.len() as u32);
     code.block.set(block);
     code.block_words.set(total_words);
+    rt.barrier(code);
     Ok(())
 }
 
@@ -2141,7 +2403,7 @@ pub fn materialise(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
     let item = plan.reserve::<ItemCache>(item_len);
     let iter = plan.reserve::<IterCache>(iter_len);
     // The canonical words end the block (`lazy_canon_layout`).
-    let canon = plan.reserve::<Ins>(code.canon.len());
+    let canon = plan.reserve::<Ins>(code.canon_len());
     // Every length fits `u32`: the descriptors' tables did. Table offsets are `u32` bytes.
     let total = plan.words();
     let rt = &mut vm.rt;
@@ -2155,7 +2417,7 @@ pub fn materialise(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
         block.as_ptr()
     } else {
         let block = rt.buffer_alloc::<Value>(total)?.as_ptr();
-        if !code.canon.is_empty() {
+        if code.canon_len() != 0 {
             // SAFETY: the planner gave the words an aligned range inside the fresh block,
             // and the code has not run.
             unsafe { code.copy_canon(block.cast(), canon) };
@@ -2238,9 +2500,11 @@ pub unsafe extern "C" fn materialise_entry(th: *mut Thread) -> u64 {
 /// are already in the K block.
 fn constant_value(
     vm: &mut VmThread,
-    code: Gc<Code>,
-    unit: UnitView<'_>,
+    blob: &Arc<Blob>,
+    unit: &UnitView<'_>,
     strings: Gc<Tuple>,
+    names: Gc<Tuple>,
+    consts: &[Value],
     constant: ConstView<'_>,
 ) -> PyResult<Value> {
     let rt = &mut vm.rt;
@@ -2257,16 +2521,15 @@ fn constant_value(
         ConstView::Complex { real, imag } => {
             complex::new(rt, f64::from_bits(real), f64::from_bits(imag))
         }
-        ConstView::Str(index) => Ok(tuple::item(strings, index as usize)),
+        ConstView::Str(index) => blob_string(rt, blob, strings, index),
         ConstView::Bytes(data) => bytes::from_bytes(rt, data),
-        ConstView::Tuple(items) | ConstView::Template(items) => const_tuple(rt, code, items),
+        ConstView::Tuple(items) | ConstView::Template(items) => const_tuple(rt, consts, items),
         ConstView::FrozenSet(items) => {
-            let items = const_tuple(rt, code, items)?;
+            let items = const_tuple(rt, consts, items)?;
             let frozenset = rt.ty(BuiltinType::FrozenSet).value(rt);
             call::call(rt, frozenset, &[items], Value::NONE)
         }
         ConstView::Slice { start, stop, step } => {
-            let consts = code.consts();
             let (start, stop, step) = (
                 consts[start.index()],
                 consts[stop.index()],
@@ -2280,21 +2543,21 @@ fn constant_value(
                     .rt
                     .raise(Exc::SystemError, "code constant without its unit"));
             };
-            let child = load_unit(vm, child, strings)?;
+            let child = new_pending(vm, blob, &child, strings)?;
             Ok(child.value(&vm.rt))
         }
         ConstView::Function(spec) => function_spec_value(rt, spec),
-        ConstView::KwNames(names) => name_tuple(rt, code, names),
+        ConstView::KwNames(items) => name_tuple(rt, names, items),
         ConstView::ClassPattern {
             positional,
             keywords,
         } => {
-            let keywords = name_tuple(rt, code, keywords)?;
+            let keywords = name_tuple(rt, names, keywords)?;
             let Some(positional) = Value::int(i64::from(positional)) else {
                 return Err(rt.raise(Exc::SystemError, "class pattern too large"));
             };
             rooted(rt, 2, |rt, slots| {
-                slots.copy_from_slice(&[positional, keywords]);
+                slots.copy_from_slice(0, &[positional, keywords]);
                 tuple::from_slice(rt, slots)
             })
         }
@@ -2320,10 +2583,10 @@ fn big_int_value(rt: &mut Rt, negative: bool, magnitude: Records<'_, u32, 4>) ->
 }
 
 /// An exact tuple of earlier constants.
-fn const_tuple(rt: &mut Rt, code: Gc<Code>, items: Records<'_, ConstIdx, 4>) -> PyResult<Value> {
+fn const_tuple(rt: &mut Rt, consts: &[Value], items: Records<'_, ConstIdx, 4>) -> PyResult<Value> {
     let tuple = tuple::new_uninitialized(rt, items.len())?;
     for (index, item) in items.enumerate() {
-        let value = code.consts()[item.index()];
+        let value = consts[item.index()];
         // SAFETY: the tuple is private until it is returned.
         unsafe { tuple::set_initial_item(rt, tuple, index, value) };
     }
@@ -2331,10 +2594,10 @@ fn const_tuple(rt: &mut Rt, code: Gc<Code>, items: Records<'_, ConstIdx, 4>) -> 
 }
 
 /// An exact tuple of interned names.
-fn name_tuple(rt: &mut Rt, code: Gc<Code>, names: Records<'_, NameIdx, 4>) -> PyResult<Value> {
-    let tuple = tuple::new_uninitialized(rt, names.len())?;
-    for (index, name) in names.enumerate() {
-        let value = code.name_at(name);
+fn name_tuple(rt: &mut Rt, names: Gc<Tuple>, items: Records<'_, NameIdx, 4>) -> PyResult<Value> {
+    let tuple = tuple::new_uninitialized(rt, items.len())?;
+    for (index, name) in items.enumerate() {
+        let value = tuple::item(names, name.index());
         // SAFETY: the tuple is private until it is returned.
         unsafe { tuple::set_initial_item(rt, tuple, index, value) };
     }
@@ -2443,6 +2706,7 @@ pub struct CodeReplace {
 /// replaced constant reaches the sites. Nested code objects are shared, as CPython shares
 /// them.
 pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyResult<Gc<Code>> {
+    prepare(vm, code)?;
     let ty = vm.rt.ty(BuiltinType::Code);
     let copy = vm.rt.alloc::<Code>(ty, size_of::<Code>())?;
     for (target, source) in [
@@ -2451,13 +2715,13 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
         (&copy.kwonly, &code.kwonly),
         (&copy.nlocals, &code.nlocals),
         (&copy.framesize, &code.framesize),
-        (&copy.param_base, &code.param_base),
-        (&copy.locals_slot, &code.locals_slot),
         (&copy.param_count, &code.param_count),
         (&copy.docstring, &code.docstring),
     ] {
         target.set(source.get());
     }
+    copy.param_base.set(code.param_base.get());
+    copy.locals_slot.set(code.locals_slot.get());
     copy.first_line
         .set(changes.first_line.unwrap_or_else(|| code.first_line()));
     copy.flags
@@ -2491,7 +2755,7 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
         })
     });
     let parts = BlockParts {
-        nconsts: code.consts().len(),
+        consts: code.consts(),
         canon: Part::Slice(code.canon()),
         slot_names: Part::Slice(
             changes
@@ -2507,7 +2771,9 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
         } else {
             Tops::Wide(Part::Slice(code.block_table(code.live_tops_wide())))
         },
-        positions: Part::Slice(shifted.as_deref().unwrap_or(&original_positions)),
+        positions: BlockPositions::Wide(Part::Slice(
+            shifted.as_deref().unwrap_or(&original_positions),
+        )),
         loops: Part::Slice(code.loops()),
         attr_names: Part::Slice(code.block_table(&code.attr_names)),
         global_names: Part::Slice(code.block_table(&code.global_names)),
@@ -2525,9 +2791,6 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
         (&copy.stand_in, code.stand_in.get(), None),
     ] {
         cell.set(rt, copy, new.unwrap_or(original));
-    }
-    for (index, &value) in code.consts().iter().enumerate() {
-        Code::set_const(copy, rt, index, value);
     }
     if let Some((values, indices)) = &changes.consts {
         let values = Gc::<Tuple>::exact(*values).expect("replacement constants are a tuple");

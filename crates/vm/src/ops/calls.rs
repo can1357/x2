@@ -154,6 +154,12 @@ pub unsafe fn CALL_METHOD(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: every call has a verified X word, receiver slot and method window.
     let (site, owner, callee, window, receiver_type) = unsafe {
         let index = st.fetch().bits() as usize;
+        let site = call_site(st, index);
+        let names = (*site).kwnames;
+        if !names.is_none() {
+            // The positional quickening plans and generator join shortcut don't bind names.
+            return call::call_method_from_frame(st, o, o.a(), o.b(), o.c(), names);
+        }
         let receiver = st.r(o.b());
         let (window, receiver_type) = if receiver.is_no_self() {
             (Window::NoSelf, None)
@@ -161,11 +167,11 @@ pub unsafe fn CALL_METHOD(st: &mut St, o: impl Operands) -> Ctl {
             // The receiver stays in the window, so its type stays live, until sampling.
             (
                 Window::SelfArg,
-                Some((*st.th.cast::<Rt>()).type_of(receiver)),
+                Some(Rt::from_thread_ref(st.th).type_of(receiver)),
             )
         };
         (
-            call_site(st, index),
+            site,
             running_code(st),
             st.r(o.b() - 2),
             window,
@@ -177,7 +183,7 @@ pub unsafe fn CALL_METHOD(st: &mut St, o: impl Operands) -> Ctl {
         result
     } else {
         // SAFETY: the method window was prepared by LOAD_METHOD.
-        unsafe { call::call_method_from_frame(st, o, o.a(), o.b(), o.c()) }
+        unsafe { call::call_method_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE) }
     };
     if result == Ctl::Next {
         let nargs = o.c() + usize::from(window == Window::SelfArg);
@@ -254,7 +260,7 @@ pub const NATIVE_ISINSTANCE: u32 = 7;
 /// `th` is the running thread.
 pub unsafe extern "C" fn isinstance_cached(th: *mut Thread, value: Value, class: Value) -> u64 {
     // SAFETY: caller contract; the check reads types only.
-    let rt = unsafe { &*th.cast::<Rt>() };
+    let rt = unsafe { Rt::from_thread_ref(th) };
     match typeops::isinstance_quick(rt, value, class) {
         Some(true) => Value::TRUE.to_bits(),
         Some(false) => Value::FALSE.to_bits(),
@@ -375,7 +381,7 @@ unsafe fn specialise_call(
         Op::CALL_METHOD
     };
     // SAFETY: th is the active VmThread's Rt prefix; planning only reads.
-    let rt = unsafe { &*th.cast::<Rt>() };
+    let rt = unsafe { Rt::from_thread_ref(th) };
     let plan = plan_call(rt, callee, nargs, window, receiver_type);
     // SAFETY: caller contract.
     unsafe { install_plan(th, owner, at, site, canonical, plan) };
@@ -834,9 +840,8 @@ unsafe fn enter_exact(
     // A plain window's arguments are the caller's own slots; anything else writes the
     // callee's first slots, which the callee's ENTER has not yet checked.
     let extra = receiver != Receiver::Absent || fill != 0;
-    // SAFETY: `st.th` is the running thread.
-    let stack_end = unsafe { (*st.th).stack_end };
-    let fits = !extra || base.wrapping_add(total).addr() <= stack_end.addr();
+    // SAFETY: `st.th` is the running thread. The existing plain window fits by construction.
+    let fits = !extra || base.wrapping_add(total).addr() <= unsafe { (*st.th).stack_end }.addr();
     // SAFETY: as above; the depth is counted only when the words fit.
     if !(fits && frame::push_depth(unsafe { &mut *st.th })) {
         let _ = slow!(st, o, recursion_error(st.th));
@@ -923,9 +928,9 @@ unsafe fn receiver_target(
         let bound = Gc::<BoundMethod>::downcast(callee)?;
         (bound.function() == cached).then_some(bound.receiver())
     } else if aux & PY_CALLABLE != 0 {
-        // SAFETY: the guard reads the callee's type only.
-        let rt = unsafe { &*th.cast::<Rt>() };
-        (rt.type_of(callee).version.get() == class_version).then_some(callee)
+        // SAFETY: the guard reads only the callee's type in the running thread.
+        let ty = unsafe { Rt::type_of_thread(th, callee) };
+        (ty.version.get() == class_version).then_some(callee)
     } else {
         None
     }
@@ -1293,7 +1298,7 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         // SAFETY: B and B+1 are the verified arguments of the two-argument window; the
         // check reads types only and the runtime borrow ends with it.
         let found = unsafe {
-            typeops::isinstance_quick(&*st.th.cast::<Rt>(), st.r(o.b()), st.r(o.b() + 1))
+            typeops::isinstance_quick(Rt::from_thread_ref(st.th), st.r(o.b()), st.r(o.b() + 1))
         };
         if let Some(found) = found {
             quicken::plans::taken(Op::CALL_NATIVE, "isinstance");
@@ -1413,7 +1418,7 @@ pub unsafe fn CALL_BUILTIN_TYPE(st: &mut St, o: impl Operands) -> Ctl {
         // The plan without a constructor is `type(x)` (one argument, `type`'s own call).
         // SAFETY: the window holds the argument; reading a type's value never allocates.
         unsafe {
-            let rt = &*st.th.cast::<Rt>();
+            let rt = Rt::from_thread_ref(st.th);
             let value = rt.type_of(st.r(o.b())).value(rt);
             st.w(o.a(), value);
         }
@@ -1470,7 +1475,7 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             false
         } else {
             // SAFETY: `st.th` is the running runtime; the guard reads the receiver's type only.
-            let rt = unsafe { &*st.th.cast::<Rt>() };
+            let rt = unsafe { Rt::from_thread_ref(st.th) };
             rt.type_of(receiver).version.get() == cache.version
         };
         if fits {
@@ -1590,10 +1595,18 @@ pub unsafe extern "C" fn native_method_cached(
     let rt = unsafe { Rt::from_thread(th) };
     // SAFETY: the verified window contains nargs (at least the receiver) rooted values.
     let args = unsafe { slice::from_raw_parts(args, nargs) };
-    let direct = match descr::native_entry(callee) {
-        Some(NativeEntry::Unbound { def, .. }) => descr::call_def(rt, def, args[0], &args[1..]),
-        Some(NativeEntry::Bound { def, bound }) => descr::call_def(rt, def, bound, args),
-        None => None,
+    // SAFETY: the published call window roots the callee and arguments; any bound
+    // receiver is traced by the callee. The caller proved the descriptor receiver.
+    let direct = unsafe {
+        match descr::native_entry(callee) {
+            Some(NativeEntry::Unbound { def, .. }) => {
+                descr::call_def_from_frame(rt, def, args[0], &args[1..])
+            }
+            Some(NativeEntry::Bound { def, bound }) => {
+                descr::call_def_from_frame(rt, def, bound, args)
+            }
+            None => None,
+        }
     };
     quicken::plans::taken(
         Op::CALL_METHOD_NATIVE,
@@ -1603,8 +1616,9 @@ pub unsafe extern "C" fn native_method_cached(
             "native_generic"
         },
     );
-    to_abi(direct.unwrap_or_else(|| {
-        descr::call_native(
+    // SAFETY: the published window roots the callee and arguments.
+    to_abi(direct.unwrap_or_else(|| unsafe {
+        descr::call_native_from_frame(
             rt,
             Gc::<NativeFunction>::downcast(callee).expect("cached method descriptor"),
             args,
@@ -1643,15 +1657,23 @@ pub unsafe extern "C" fn native_cached(
     } else {
         // The definition's body directly (objects-api.md §16.5) when the shape fits; the
         // generic descriptor call (receiver checks, CPython's errors) otherwise.
-        let direct = match descr::native_entry(callee) {
-            Some(NativeEntry::Bound { def, bound }) => descr::call_def(rt, def, bound, args),
-            Some(NativeEntry::Unbound { def, owner }) => match args.split_first() {
-                Some((&receiver, rest)) if descr::receiver_fits(rt.type_of(receiver), owner) => {
-                    descr::call_def(rt, def, receiver, rest)
+        // SAFETY: the published window roots the callee and arguments; any bound receiver
+        // is traced by the callee and an unbound receiver is checked here.
+        let direct = unsafe {
+            match descr::native_entry(callee) {
+                Some(NativeEntry::Bound { def, bound }) => {
+                    descr::call_def_from_frame(rt, def, bound, args)
                 }
-                _ => None,
-            },
-            None => None,
+                Some(NativeEntry::Unbound { def, owner }) => match args.split_first() {
+                    Some((&receiver, rest))
+                        if descr::receiver_fits(rt.type_of(receiver), owner) =>
+                    {
+                        descr::call_def_from_frame(rt, def, receiver, rest)
+                    }
+                    _ => None,
+                },
+                None => None,
+            }
         };
         quicken::plans::taken(
             Op::CALL_NATIVE,
@@ -1661,8 +1683,9 @@ pub unsafe extern "C" fn native_cached(
                 "native_generic"
             },
         );
-        direct.unwrap_or_else(|| {
-            descr::call_native(
+        // SAFETY: the published window roots the callee and arguments.
+        direct.unwrap_or_else(|| unsafe {
+            descr::call_native_from_frame(
                 rt,
                 Gc::<NativeFunction>::downcast(callee).expect("cached native function"),
                 args,

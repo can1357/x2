@@ -32,10 +32,6 @@ pub use scalar::{
 };
 pub use unpack::{UNPACK, UNPACK_EX};
 
-/// The liveness test of the `BUILD_SLICE` fusion, for other fused steps (`ITER_NEXT` with its
-/// `UNPACK`).
-pub use containers::temporary_dead_after;
-
 /// `LOAD_LOCAL A, D`: copies a bound local, raising with its source name when empty.
 ///
 /// # Safety

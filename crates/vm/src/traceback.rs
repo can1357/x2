@@ -1180,7 +1180,7 @@ fn line_value(location: Location) -> Value {
 
 /// The interpreter state of a native method's runtime.
 const fn vm_of(rt: &mut Rt) -> &mut VmThread {
-    // SAFETY: these methods run only on runtimes `VmThread::new` created.
+    // SAFETY: these methods run only on runtimes `Interpreter::new` created.
     unsafe { VmThread::from_rt(rt) }
 }
 
@@ -1314,10 +1314,11 @@ fn parked_stack_frame(
     let mut state = vm.threads().head();
     while !state.is_null() {
         // SAFETY: registered states stay registered while this thread holds the GIL; a
-        // parked state's saved fields publish its innermost frame, whose callers are live.
+        // parked block’s ABI thread publishes its innermost frame, whose callers are live.
         unsafe {
-            if state != active && !(*state).saved_th.pc.is_null() {
-                let (mut base, mut pc) = ((*state).saved_th.base, (*state).saved_th.pc);
+            let th = &*(*state).thread();
+            if state != active && !th.pc.is_null() {
+                let (mut base, mut pc) = (th.base, th.pc);
                 while header(base, FUNC_SLOT).is_func() {
                     if base.addr() == address {
                         return (header(base, FUNC_SLOT) == function).then_some((base, pc));
@@ -1328,7 +1329,7 @@ fn parked_stack_frame(
                     }
                 }
             }
-            state = (*state).next;
+            state = (*state).next();
         }
     }
     None
@@ -1506,7 +1507,7 @@ fn frame_position(vm: &VmThread, this: Value) -> Option<(Gc<Function>, u32)> {
     let rt = &vm.rt;
     let Some(object) = generator_of(rt, this) else {
         let function = frame_function(rt, this)?;
-        if !vm.trace.active()
+        if !vm.local.trace.active()
             && let Some(address) = live_base(field(rt, this, F_LIVE)).map(<*mut Value>::addr)
             && let Some((_, pc)) = stack_frame(vm, address, field(rt, this, F_FUNCTION))
         {
@@ -1850,10 +1851,10 @@ pub fn current_frames(vm: &mut VmThread) -> PyResult<Value> {
     let mut state = vm.threads().head();
     while !state.is_null() {
         // SAFETY: registered states stay registered while this thread holds the GIL; a
-        // state other than the active one is parked, its saved fields describe its stack.
+        // block other than the active one is parked; its actual ABI state describes its stack.
         let (ident, base, pc, next) = unsafe {
-            let th = &(*state).saved_th;
-            ((*state).ident(), th.base, th.pc, (*state).next)
+            let th = &*(*state).thread();
+            ((*state).ident(), th.base, th.pc, (*state).next())
         };
         let frame = if state == active {
             match vm.python_frames().next() {
@@ -1882,27 +1883,17 @@ pub fn current_frames(vm: &mut VmThread) -> PyResult<Value> {
 pub fn current_exceptions(vm: &mut VmThread) -> PyResult<Value> {
     let result = dict::new(&mut vm.rt)?;
     let mapping = Gc::<Dict>::exact(result).expect("a new dict");
-    let active = vm.threads().active();
     let mut state = vm.threads().head();
     while !state.is_null() {
-        // SAFETY: as in `current_frames`; a parked state's saved handled-exception stack
+        // SAFETY: as in `current_frames`; a parked thread’s handled-exception stack
         // links entries in that state or in generators it runs, all alive while it parks.
         let (ident, handled, next) = unsafe {
-            let handled = if state == active {
-                vm.handled_exception()
-            } else {
-                let mut entry = (*state).saved_vm.exc_top;
-                let mut found = Value::NONE;
-                while !entry.is_null() {
-                    if !(*entry).value().is_none() {
-                        found = (*entry).value();
-                        break;
-                    }
-                    entry = (*entry).previous();
-                }
-                found
-            };
-            ((*state).ident(), handled, (*state).next)
+            let ctx = crate::threads::ThreadState::context(state);
+            (
+                (*state).ident(),
+                (*ctx).handled_exception(),
+                (*state).next(),
+            )
         };
         if ident != 0 {
             let key = int::from_i128(&mut vm.rt, i128::from(ident))?;

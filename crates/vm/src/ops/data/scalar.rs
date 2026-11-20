@@ -263,7 +263,7 @@ unsafe fn quick_equality(st: &St, op: CmpOp, x: Value, y: Value) -> Option<bool>
         return Some(equal ^ (op == RichOp::Ne));
     }
     // SAFETY: caller contract; the probe reads the effective slots without calling Python.
-    compare::identity_equality(unsafe { &*st.th.cast::<Rt>() }, x, y, op)
+    compare::identity_equality(unsafe { Rt::from_thread_ref(st.th) }, x, y, op)
 }
 
 /// `x == y` / `x != y` on two exact strings, by content (`string::eq`); `None` for any other
@@ -294,7 +294,7 @@ fn int_order(op: CmpOp, x: Value, y: Value) -> Option<bool> {
 #[inline(always)]
 unsafe fn quick_membership(st: &St, item: Value, container: Value) -> Option<bool> {
     // SAFETY: caller contract; the probes neither allocate nor run Python.
-    let rt = unsafe { &*st.th.cast::<Rt>() };
+    let rt = unsafe { Rt::from_thread_ref(st.th) };
     if let Some(map) = Gc::<Dict>::exact(container) {
         return dict::probe_first(rt, map, item).map(|found| found.is_some());
     }
@@ -311,7 +311,7 @@ unsafe fn quick_membership(st: &St, item: Value, container: Value) -> Option<boo
 #[inline(always)]
 unsafe fn membership(st: &St, item: Value, container: Value) -> Option<bool> {
     // SAFETY: caller contract; the probes neither allocate nor run Python.
-    let rt = unsafe { &*st.th.cast::<Rt>() };
+    let rt = unsafe { Rt::from_thread_ref(st.th) };
     if let Some(map) = Gc::<Dict>::exact(container) {
         return dict::lookup_fast(rt, map, item).map(|found| found.is_some());
     }

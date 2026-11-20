@@ -88,24 +88,24 @@ pub fn build_class(vm: &mut VmThread, args: &[Value], kwnames: Value) -> PyResul
     // The first range builds kwnames; the second is reused for both vectorcalls. Both
     // ranges remain rooted while descriptors, the body and the metaclass run Python.
     rooted(vm, count * 2 + 3, |vm, slots| {
-        let (names, forwarded) = slots.split_at_mut(count);
-        forwarded[0] = name;
-        forwarded[1] = bases;
+        let (mut names, mut forwarded) = slots.split_at_mut(count);
+        forwarded.set(0, name);
+        forwarded.set(1, bases);
         if let Some(dictionary) = kwdict {
             let mut cursor = 0;
             for (index, (key, value)) in
                 core::iter::from_fn(|| dict::next_item(dictionary, &mut cursor)).enumerate()
             {
-                names[index] = key;
-                forwarded[2 + index] = value;
+                names.set(index, key);
+                forwarded.set(2 + index, value);
             }
         }
         let kwnames = if count == 0 {
             Value::NONE
         } else {
-            tuple::from_slice(&mut vm.rt, names)?
+            tuple::from_slice(&mut vm.rt, &names)?
         };
-        build_in_namespace(vm, function, original, bases, meta, forwarded, kwnames)
+        build_in_namespace(vm, function, original, bases, meta, &mut forwarded, kwnames)
     })
 }
 
@@ -151,8 +151,8 @@ fn resolve_bases(vm: &mut VmThread, original: Value, original_items: &[Value]) -
     match resolved {
         None => Ok(original),
         Some(list) => rooted(vm, list::len(list), |vm, slots| {
-            for (index, slot) in slots.iter_mut().enumerate() {
-                *slot = list::item_at(list, index).expect("private list cannot shrink");
+            for (index, slot) in slots.cells().iter().enumerate() {
+                slot.set(list::item_at(list, index).expect("private list cannot shrink"));
             }
             tuple::from_slice(&mut vm.rt, slots)
         }),
@@ -166,7 +166,7 @@ fn build_in_namespace(
     original: Value,
     bases: Value,
     meta: Value,
-    forwarded: &mut [Value],
+    forwarded: &mut abi::RootSlots<'_>,
     kwnames: Value,
 ) -> PyResult<Value> {
     let prepare = vm.rt.name(Name::Prepare);
@@ -192,8 +192,10 @@ fn build_in_namespace(
         container::setitem(&mut vm.rt, namespace, key, original)?;
     }
     let name = forwarded[0];
-    forwarded.copy_within(2..forwarded.len() - 1, 3);
-    forwarded[2] = namespace;
+    for index in (2..forwarded.len() - 1).rev() {
+        forwarded.set(index + 1, forwarded[index]);
+    }
+    forwarded.set(2, namespace);
     let class = call::call_value(vm, meta, forwarded, kwnames)?;
     if Gc::<Type>::downcast(class).is_some()
         && let Some(cell) = Gc::<ClosureCell>::downcast(cell)

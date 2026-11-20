@@ -6,14 +6,14 @@ mod support;
 
 use abi::{Op, Value};
 use objects::dict::{self, Dict};
-use objects::{Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, descr, intern};
-use support::{MODES, config, describe_pending, int, repr_of, start};
+use objects::{Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, attribute, descr, intern};
+use support::{MODES, config, describe_pending, int, repr_of, start_vm as start};
 use vm::code::{self, Code, CodeReplace};
 use vm::function::Function;
 use vm::{VmConfig, VmThread, call, coro, function};
 
 /// An interpreter for `config` with the protocols source programs use.
-fn interpreter(config: VmConfig) -> Box<VmThread> {
+fn interpreter(config: VmConfig) -> support::TestVm {
     let mut vm = start(config);
     vm::callables::install(&mut vm).expect("callable attributes");
     coro::install(&mut vm).expect("resumable protocols");
@@ -99,6 +99,16 @@ fn a_function_that_never_runs_has_no_cache_arrays() {
         let result = global(&mut vm, namespace, "result");
         assert_eq!(result, int(5));
         let unused = code_of(&mut vm, namespace, "unused");
+        assert!(!unused.is_prepared(), "{driver:?} {step_reenter}");
+        assert!(unused.at(0).is_null());
+        let key = intern::intern_static(&mut vm.rt, "co_code").expect("co_code name");
+        let value = unused.value(&vm.rt);
+        let bytes = attribute::getattr(&mut vm.rt, value, key).expect("co_code");
+        assert!(objects::bytes::len(bytes).is_some_and(|n| n > 0));
+        assert!(
+            unused.is_prepared(),
+            "reading co_code prepares, but does not run"
+        );
         assert!(!unused.is_materialised(), "{driver:?} {step_reenter}");
         assert!(unused.attr_sites().is_empty() && unused.global_sites().is_empty());
         assert!(!entry_restored(unused));
@@ -138,6 +148,49 @@ fn the_first_call_materialises_once() {
 }
 
 #[test]
+fn nested_closures_share_one_load_block_but_link_on_each_first_call() {
+    for (driver, step_reenter) in MODES {
+        let mut vm = interpreter(config(driver, step_reenter, true));
+        let namespace = run(
+            &mut vm,
+            "\
+def factory(bias):
+    def inner(x=1, *, offset=2):
+        'a deferred docstring'
+        return bias + x + offset
+    return inner
+left = factory(10)
+right = factory(20)
+",
+        );
+        let left = global(&mut vm, namespace, "left");
+        let right = global(&mut vm, namespace, "right");
+        let left_fn = Gc::<Function>::exact(left).expect("function");
+        let right_fn = Gc::<Function>::exact(right).expect("function");
+        let code = left_fn.code();
+        assert_eq!(code, right_fn.code());
+        assert!(!code.is_prepared());
+        let doc_key = vm.rt.name(Name::Doc);
+        let doc = attribute::getattr(&mut vm.rt, left, doc_key).expect("doc");
+        assert_eq!(repr_of(&mut vm, doc), "'a deferred docstring'");
+        assert!(!code.is_prepared());
+        assert_eq!(
+            call::call_python(&mut vm, left, &[], Value::NONE).expect("left call"),
+            int(13)
+        );
+        assert!(code.is_prepared() && code.is_materialised());
+        let entry = left_fn.entry();
+        assert!(!entry.is_null());
+        assert!(right_fn.entry().is_null());
+        assert_eq!(
+            call::call_python(&mut vm, right, &[int(4)], Value::NONE).expect("right call"),
+            int(26)
+        );
+        assert_eq!(right_fn.entry(), entry);
+    }
+}
+
+#[test]
 fn generators_and_recursion_pass_through_the_entry() {
     for (driver, step_reenter) in MODES {
         let mut vm = interpreter(config(driver, step_reenter, false));
@@ -171,6 +224,36 @@ result = (total, fact(10))
             assert!(code.is_materialised() && entry_restored(code), "{name}");
         }
     }
+}
+
+#[test]
+fn a_quickened_generator_call_prepares_a_later_callee() {
+    let mut vm = interpreter(config(vm::Driver::Match, false, false));
+    let namespace = run(
+        &mut vm,
+        "\
+def warm():
+    yield 3
+def cold():
+    yield 5
+def first(make):
+    for item in make():
+        return item
+i = 0
+while i < 64:
+    first(warm)
+    i += 1
+",
+    );
+    let cold = global(&mut vm, namespace, "cold");
+    let first = global(&mut vm, namespace, "first");
+    let cold_code = code_of(&mut vm, namespace, "cold");
+    assert!(!cold_code.is_prepared());
+    assert_eq!(
+        call::call_python(&mut vm, first, &[cold], Value::NONE).expect("switch generator"),
+        int(5)
+    );
+    assert!(cold_code.is_prepared() && cold_code.is_materialised());
 }
 
 #[test]

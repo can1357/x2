@@ -527,7 +527,7 @@ unsafe fn anchor_body(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: handler bodies receive the running thread.
     let vm = unsafe { VmThread::from_thread(st.th) };
     let key = vm.match_key();
-    let mode = if key >= match_key(true, PLAIN) || key == KEY_RECORD || vm.jit_stepping {
+    let mode = if key >= match_key(true, PLAIN) || key == KEY_RECORD || vm.local.jit_stepping {
         ANCHOR_SAVED
     } else if key == KEY_DEOPT {
         ANCHOR_STRESS
@@ -1452,7 +1452,8 @@ for_each_op!(drivers);
 /// `th` is a live `VmThread`'s thread; the frame at `base` is complete and `pc` is an
 /// instruction start of its function's code.
 pub unsafe fn execute(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
-    let vm = th.cast::<VmThread>();
+    // SAFETY: the handler receives a linked thread from its VM driver.
+    let vm = unsafe { VmThread::from_thread_ptr(th) };
     // A JIT recording belongs to the activation that started it: native code calling back
     // into Python (a nested `execute`, run by the instruction being recorded) suspends it,
     // the nested code runs on the normal dispatch state, and the recording resumes when it
@@ -1482,7 +1483,7 @@ unsafe fn run_activation(
         // SAFETY: caller contract; the configuration, the table and the key are read between
         // instructions, when nothing else uses the state.
         let word = unsafe {
-            if (*vm).trace.active() {
+            if (*vm).local.trace.active() {
                 trace_step(th, pc, base)
             } else {
                 run_from(th, pc, base)
@@ -1647,13 +1648,13 @@ pub unsafe extern "C" fn x2_jit_step(th: *mut Thread, pc: *const Ins, base: *mut
                 };
                 // Anchors in the stepped instruction run their saved instruction (as the
                 // threaded `STEPPING` table's do): no trace is entered from inside a trace.
-                let outer = core::mem::replace(&mut vm.jit_stepping, true);
+                let outer = core::mem::replace(&mut vm.local.jit_stepping, true);
                 let word = if vm.config().quicken == crate::state::Quicken::DeoptStress {
                     run_match::<true, DEOPT>(st)
                 } else {
                     run_match::<true, PLAIN>(st)
                 };
-                VmThread::from_thread(th).jit_stepping = outer;
+                VmThread::from_thread(th).local.jit_stepping = outer;
                 word
             }
         }

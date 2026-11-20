@@ -120,8 +120,8 @@ fn readonly(rt: &mut Rt, _this: Value, _value: Option<Value>) -> PyResult<()> {
 fn values(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let items = Gc::<Tuple>::exact(field(rt, this, INTERPOLATIONS)).expect("interpolations tuple");
     scratch::rooted(rt, tuple::len(items), |rt, slots| {
-        for (index, slot) in slots.iter_mut().enumerate() {
-            *slot = field(rt, tuple::item(items, index), 0);
+        for (index, slot) in slots.cells().iter().enumerate() {
+            slot.set(field(rt, tuple::item(items, index), 0));
         }
         tuple::from_slice(rt, slots)
     })
@@ -146,9 +146,9 @@ fn interpolation_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) 
     let names = ["value", "expression", "conversion", "format_spec"];
     let mut fields = [
         Value::MISSING,
-        rt.consts.empty_str,
+        rt.shared().consts.empty_str,
         Value::NONE,
-        rt.consts.empty_str,
+        rt.shared().consts.empty_str,
     ];
     fields[..positional].copy_from_slice(&args[..positional]);
     let mut provided = [false; 4];
@@ -242,21 +242,22 @@ fn template_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> Py
         .filter(|&&item| rt.type_of(item).value(rt) == interpolation_type)
         .count();
     scratch::rooted(rt, 2 * count + 1, |rt, slots| {
-        slots[0] = rt.consts.empty_str;
+        slots.set(0, rt.shared().consts.empty_str);
         let mut index = 0;
         let mut adjacent = false;
         for &item in args {
             if rt.has_type_flags(item, TypeFlags::STR_SUBCLASS) {
-                slots[index] = if adjacent {
+                let text = if adjacent {
                     concat_strings(rt, slots[index], item)?
                 } else {
                     item
                 };
+                slots.set(index, text);
                 adjacent = true;
             } else if rt.type_of(item).value(rt) == interpolation_type {
-                slots[count + 1 + index] = item;
+                slots.set(count + 1 + index, item);
                 index += 1;
-                slots[index] = rt.consts.empty_str;
+                slots.set(index, rt.shared().consts.empty_str);
                 adjacent = false;
             } else {
                 return Err(rt.raise(Exc::TypeError, format_args!("Template.__new__ *args need to be of type 'str' or 'Interpolation', got {}", rt.type_name(item))));
@@ -287,22 +288,23 @@ fn template_add(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
     let nleft = tuple::len(left);
     let count = nleft + tuple::len(right);
     scratch::rooted(rt, 2 * count + 1, |rt, slots| {
-        for (index, slot) in slots[..nleft].iter_mut().enumerate() {
-            *slot = tuple::item(left_strings, index);
+        for (index, slot) in slots.cells()[..nleft].iter().enumerate() {
+            slot.set(tuple::item(left_strings, index));
         }
-        slots[nleft] = concat_strings(
+        let joined = concat_strings(
             rt,
             tuple::item(left_strings, nleft),
             tuple::item(right_strings, 0),
         )?;
+        slots.set(nleft, joined);
         for index in 1..tuple::len(right_strings) {
-            slots[nleft + index] = tuple::item(right_strings, index);
+            slots.set(nleft + index, tuple::item(right_strings, index));
         }
         for index in 0..nleft {
-            slots[count + 1 + index] = tuple::item(left, index);
+            slots.set(count + 1 + index, tuple::item(left, index));
         }
         for index in 0..tuple::len(right) {
-            slots[count + 1 + nleft + index] = tuple::item(right, index);
+            slots.set(count + 1 + nleft + index, tuple::item(right, index));
         }
         let strings = tuple::from_slice(rt, &slots[..=count])?;
         new_template(rt, strings, &slots[count + 1..])
@@ -451,10 +453,11 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
     scratch::rooted(vm, 4, |vm, slots| {
         for (slot, name) in
             slots
-                .iter_mut()
+                .cells()
+                .iter()
                 .zip(["value", "expression", "conversion", "format_spec"])
         {
-            *slot = intern::intern_static(&mut vm.rt, name)?;
+            slot.set(intern::intern_static(&mut vm.rt, name)?);
         }
         let args = tuple::from_slice(&mut vm.rt, slots)?;
         let ty = Gc::<Type>::downcast(interpolation).expect("Interpolation type");

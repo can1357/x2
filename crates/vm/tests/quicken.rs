@@ -31,11 +31,11 @@ fn reads_global() -> CodeUnit {
 }
 
 /// A thread with quickening `mode` and statistics on.
-fn thread(driver: Driver, step: bool, mode: Quicken) -> Box<VmThread> {
+fn thread(driver: Driver, step: bool, mode: Quicken) -> support::TestVm {
     let mut settings: VmConfig = config(driver, step, false);
     settings.quicken = mode;
     settings.cache_stats = true;
-    support::start(settings)
+    support::start_vm(settings)
 }
 
 /// `f` over fresh `globals` and `builtins` dicts.

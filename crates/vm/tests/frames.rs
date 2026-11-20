@@ -12,7 +12,9 @@ use abi::{
 use compiler::{CodeFlags, NameIdx};
 use objects::list;
 use objects::{BuiltinType, Exc, PyResult, attribute, intern, string};
-use support::{config, describe_pending, function_unit, int, invoke, make_function, start, text};
+use support::{
+    config, describe_pending, function_unit, int, invoke, make_function, start_vm as start, text,
+};
 use vm::frame::{self, header};
 use vm::generator::{self, AnyGen, GenState, Sent};
 use vm::traceback::{self, FRAME_TYPE, TRACEBACK_TYPE};

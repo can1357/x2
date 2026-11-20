@@ -12,7 +12,8 @@ use objects::{
     container, descr, hashing, instance, intern, typeops,
 };
 use support::{
-    MODES, config, describe_pending, function_unit, int, invoke, make_function, repr_of, start,
+    MODES, config, describe_pending, function_unit, int, invoke, make_function, repr_of,
+    start_vm as start,
 };
 use vm::{VmThread, template};
 
@@ -106,7 +107,7 @@ fn set(rt: &mut Rt, namespace: Value, name: &'static str, value: Value) {
 
 fn template_types(vm: &mut VmThread) -> (Value, Value) {
     template::install(vm).expect("template install");
-    let empty = vm.rt.consts.empty_str;
+    let empty = vm.rt.shared().consts.empty_str;
     let strings = tuple::from_slice(&mut vm.rt, &[empty]).expect("strings");
     let t = template::new_template(&mut vm.rt, strings, &[]).expect("template");
     let i = template::new_interpolation(&mut vm.rt, int(0), empty, Value::NONE, empty)
@@ -238,7 +239,7 @@ fn mapping_keys_uses_get_default_and_checks_equal_duplicate_keys() {
             run_keys(&mut vm, subject, keys).unwrap_err(),
             "ValueError: mapping pattern checks duplicate key (True)"
         );
-        let empty = vm.rt.consts.empty_tuple;
+        let empty = vm.rt.shared().consts.empty_tuple;
         assert_eq!(
             run_keys(&mut vm, int(1), empty),
             Ok(empty),
@@ -415,7 +416,7 @@ fn match_args_requires_exact_tuple_and_exact_strings_and_overrides_self_match() 
         subject
     );
     let name = vm.rt.name(Name::MatchArgs);
-    let empty = vm.rt.consts.empty_tuple;
+    let empty = vm.rt.shared().consts.empty_tuple;
     typeops::type_setattr(
         &mut vm.rt,
         Gc::<Type>::downcast(cls).unwrap(),

@@ -8,11 +8,11 @@ mod support;
 use abi::Value;
 use objects::dict::{self, Dict};
 use objects::{Exc, Gc, Name, intern};
-use support::{MODES, config, describe_pending, repr_of, start};
+use support::{MODES, config, describe_pending, repr_of, start_vm as start};
 use vm::{Driver, VmConfig, VmThread, call, coro, function};
 
 /// An interpreter for `config` with the protocols source programs use.
-fn interpreter(config: VmConfig) -> Box<VmThread> {
+fn interpreter(config: VmConfig) -> support::TestVm {
     let mut vm = start(config);
     vm::callables::install(&mut vm).expect("callable attributes");
     coro::install(&mut vm).expect("resumable protocols");

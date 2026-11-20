@@ -39,7 +39,8 @@ use objects::dict::{self, Dict};
 use objects::string::Str;
 use objects::{BuiltinType, Gc, HeapObject, InstanceLayout, Name, PyResult, Rt, ValueCell};
 
-use crate::code::Code;
+use crate::code::{self, Code};
+use crate::scratch::rooted;
 use crate::state::VmThread;
 
 /// [`Function::fast_arity`] of functions every call must bind with the full binder.
@@ -118,6 +119,7 @@ pub struct Function {
     code: Cell<Option<Gc<Code>>>,
     version: Cell<u32>,
     fast_arity: Cell<u16>,
+    positional_arity: Cell<u16>,
     globals: ValueCell,
     builtins: ValueCell,
     defaults: ValueCell,
@@ -172,7 +174,7 @@ impl Function {
         self.kbase.get()
     }
 
-    /// The first instruction (`ENTER`) of the code's execution copy.
+    /// The first instruction of the execution copy, or null until this function is linked.
     #[inline(always)]
     pub const fn entry(&self) -> *const Ins {
         self.entry.get()
@@ -203,10 +205,16 @@ impl Function {
         self.version.get()
     }
 
-    /// The positional count the exact-arity path accepts, or [`NO_FAST_ARITY`].
+    /// The positional count accepted by a linked function, or [`NO_FAST_ARITY`].
     #[inline(always)]
     pub const fn fast_arity(&self) -> u16 {
         self.fast_arity.get()
+    }
+
+    /// The exact positional signature, even before a continuation has linked the function.
+    #[inline]
+    pub const fn positional_arity(&self) -> u16 {
+        self.positional_arity.get()
     }
 
     /// `__globals__`.
@@ -282,11 +290,43 @@ impl Function {
 
     /// Points the call fields at `code` (no allocation, no barrier needed for raw words).
     fn link_code(&self, code: Gc<Code>) {
-        self.kbase.set(code.kbase());
-        self.entry.set(code.words());
+        let arity = fast_arity(&code);
+        self.positional_arity.set(arity);
+        if code.is_prepared() {
+            self.kbase.set(code.kbase());
+            self.entry.set(code.words());
+            self.fast_arity.set(arity);
+        } else {
+            self.kbase.set(core::ptr::null());
+            self.entry.set(core::ptr::null());
+            self.fast_arity.set(NO_FAST_ARITY);
+        }
         self.code.set(Some(code));
-        self.fast_arity.set(fast_arity(&code));
     }
+}
+
+/// Links a deferred function's call fields before binding arguments or entering a frame.
+#[inline]
+pub fn prepare(vm: &mut VmThread, function: Gc<Function>) -> PyResult<()> {
+    if function.entry().is_null() {
+        prepare_cold(vm, function)?;
+    }
+    Ok(())
+}
+
+#[cold]
+fn prepare_cold(vm: &mut VmThread, function: Gc<Function>) -> PyResult<()> {
+    rooted(vm, 1, |vm, roots| {
+        roots.set(0, function.value(&vm.rt));
+        loop {
+            let code = function.code();
+            code::prepare(vm, code)?;
+            if function.code() == code {
+                function.link_code(code);
+                return Ok(());
+            }
+        }
+    })
 }
 
 /// The exact-arity count for `code` (F7): plain positional parameters only, no generator.
@@ -329,10 +369,16 @@ pub fn new(
     globals: Value,
     builtins: Value,
 ) -> PyResult<Gc<Function>> {
+    let doc = code::function_doc(vm, code)?;
     let version = vm.new_function_version();
+    let function = rooted(vm, 2, |vm, roots| {
+        let rt = &mut vm.rt;
+        roots.set(0, code.value(rt));
+        roots.set(1, doc);
+        let ty = rt.ty(BuiltinType::Function);
+        rt.alloc::<Function>(ty, size_of::<Function>())
+    })?;
     let rt = &mut vm.rt;
-    let ty = rt.ty(BuiltinType::Function);
-    let function = rt.alloc::<Function>(ty, size_of::<Function>())?;
     // Nothing below allocates, so the half-built function is never traced in between.
     function.link_code(code);
     function.version.set(version);
@@ -353,13 +399,13 @@ pub fn new(
     function.closure.set_immediate(Value::NONE);
     function.name.set(rt, function, code.name());
     function.qualname.set(rt, function, code.qualname());
-    function.doc.set(rt, function, code.docstring());
+    function.doc.set(rt, function, doc);
     function.module.set(rt, function, module);
     function.annotate.set_immediate(Value::NONE);
     function.annotations.set_immediate(Value::UNBOUND);
     function
         .type_params
-        .set(rt, function, rt.consts.empty_tuple);
+        .set(rt, function, rt.shared().consts.empty_tuple);
     notify(vm, FunctionEvent::Create, function, Value::UNBOUND);
     Ok(function)
 }
@@ -379,10 +425,21 @@ pub fn set_field(vm: &mut VmThread, function: Gc<Function>, field: FunctionField
 
 /// `__code__ = code`: relinks the call fields and gives the function a new version.
 ///
-/// The
-/// caller has checked the free-variable count. A redirected function keeps running its
-/// trampoline and shows `code` (CPython keeps a function's vectorcall across the change).
-pub fn set_code(vm: &mut VmThread, function: Gc<Function>, code: Gc<Code>) {
+/// The caller has checked the free-variable count. A redirected function keeps
+/// running its trampoline and shows `code`.
+pub fn set_code(vm: &mut VmThread, function: Gc<Function>, code: Gc<Code>) -> PyResult<()> {
+    rooted(vm, 2, |vm, roots| {
+        roots.set(0, function.value(&vm.rt));
+        roots.set(1, code.value(&vm.rt));
+        // A running or suspended frame can still refer to this function's entry pointers.
+        code::prepare(vm, code)?;
+        notify(vm, FunctionEvent::ModifyCode, function, roots[1]);
+        install_code(vm, function, code);
+        Ok(())
+    })
+}
+
+fn install_code(vm: &mut VmThread, function: Gc<Function>, code: Gc<Code>) {
     vm.rt.barrier(function);
     if function.shown_code.get().is_some() {
         function.shown_code.set(Some(code));

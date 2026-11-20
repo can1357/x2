@@ -12,7 +12,7 @@ use objects::dict::{self, Dict};
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, descr, intern, tuple,
 };
-use support::{MODES, config, describe_pending, repr_of, start};
+use support::{MODES, config, describe_pending, repr_of, start_vm as start};
 use vm::{Quicken, VmConfig, VmThread, call, function};
 
 const QUICKEN_MODES: [Quicken; 3] = [Quicken::On, Quicken::Off, Quicken::DeoptStress];
@@ -57,7 +57,7 @@ const LINES: &str = r"def lines(tb):
     return out
 ";
 
-fn interpreter(settings: VmConfig) -> Box<VmThread> {
+fn interpreter(settings: VmConfig) -> support::TestVm {
     let mut vm = start(settings);
     vm::callables::install(&mut vm).expect("callable attributes");
     vm::coro::install(&mut vm).expect("resumable protocols");

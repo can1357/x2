@@ -8,7 +8,7 @@ mod support;
 use abi::{Op, Value};
 use objects::dict::{self, Dict};
 use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, descr, intern};
-use support::{MODES, config, describe_pending, int, invoke, repr_of, start};
+use support::{MODES, config, describe_pending, int, invoke, repr_of, start_vm as start};
 use vm::code::Code;
 use vm::function::Function;
 use vm::quicken::SiteKind;
@@ -17,7 +17,7 @@ use vm::{Quicken, VmThread, callables, class};
 const QUICKEN_MODES: [Quicken; 3] = [Quicken::On, Quicken::Off, Quicken::DeoptStress];
 const WARMUP: i64 = 64;
 
-fn interpreter(driver: vm::Driver, step: bool, quicken: Quicken) -> Box<VmThread> {
+fn interpreter(driver: vm::Driver, step: bool, quicken: Quicken) -> support::TestVm {
     let mut settings = config(driver, step, true);
     settings.quicken = quicken;
     settings.cache_stats = true;
@@ -586,7 +586,7 @@ fn a_site_alternating_python_and_builtin_callees_ends_generic() {
             let caller = function(&mut vm, globals, "call");
             let py = get(&mut vm, globals, "py");
             let tuple_type = vm.rt.ty(BuiltinType::Tuple).value(&vm.rt);
-            let empty = vm.rt.consts.empty_tuple;
+            let empty = vm.rt.shared().consts.empty_tuple;
             for round in 0..12 {
                 for value in 0..16 {
                     let result = if round % 2 == 0 {

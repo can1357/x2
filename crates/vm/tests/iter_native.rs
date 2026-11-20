@@ -9,7 +9,7 @@
 mod support;
 
 use abi::{Ins, Op, Value};
-use compiler::IterSite;
+use compiler::{CallSite, ExceptionEntry, IterSite};
 use objects::container::{Consumed, GeneratorSink, SinkStep};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
@@ -28,8 +28,8 @@ const EXHAUSTED: Value = match Value::int(-999) {
     None => unreachable!(),
 };
 
-fn start(config: VmConfig) -> Box<VmThread> {
-    let mut vm = support::start(config);
+fn start(config: VmConfig) -> support::TestVm {
+    let mut vm = support::start_vm(config);
     let builtins = dict::new(&mut vm.rt).expect("builtins");
     vm.set_builtins(builtins);
     let builtins = Gc::<Dict>::downcast(builtins).expect("dict");
@@ -166,6 +166,116 @@ fn native_iterators_specialise_and_advance_like_the_canonical_form() {
     }
     // The counter value the canonical form checks before trying a Python `__next__` frame.
     assert_eq!(quicken::DISABLED, u16::MAX);
+}
+
+#[test]
+fn dictionary_rows_fuse_across_unrelated_call_windows() {
+    let mut vm = start(support::config(Driver::Match, false, false));
+    let globals = run(
+        &mut vm,
+        "def hot(d, key_size):
+    total = 0
+    for k, v in d.items():
+        total += k + v
+    for k, v in d.items():
+        total += key_size(k) + v
+    return total
+d = {0: 10, 1: 20, 2: 30, 3: 40}
+del d[0]
+del d[2]
+answer = hot(d, lambda k: k * 2)
+",
+    );
+    assert_eq!(binding(&mut vm, globals, "answer"), int(132));
+    let hot = Gc::<Function>::exact(binding(&mut vm, globals, "hot")).expect("function");
+    let fused = hot
+        .code()
+        .iter_sites()
+        .iter()
+        .filter(|site| site.fusion == 1)
+        .count();
+    assert_eq!(fused, 2, "both loops should omit the result tuple");
+}
+
+#[test]
+fn dictionary_row_fusion_rejects_escaping_tuples() {
+    let mut vm = start(support::config(Driver::Match, false, false));
+    let globals = run(
+        &mut vm,
+        "view = {'a': 1, 'b': 2}.items()\ndef identity(x): return x\n",
+    );
+    let identity = binding(&mut vm, globals, "identity");
+    let view = binding(&mut vm, globals, "view");
+
+    // The item goes into a named slot or is read again explicitly after the UNPACK.
+    let keep = |params: &[&str], dst: u8| {
+        function_unit(
+            "keep_row",
+            params,
+            vec![
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::abc(Op::ITER_NEXT, 1, 0, 0),
+                Ins::x_jump(1),
+                Ins::ad(Op::RETURN_NONE, 0, 0),
+                Ins::abc(Op::UNPACK, 2, 1, 2),
+                Ins::ad(Op::RETURN, dst, 0),
+            ],
+        )
+    };
+    let mut window = function_unit(
+        "call_with_row",
+        &["iterator", "identity"],
+        vec![
+            Ins::ad(Op::ENTER, 0, 0),
+            Ins::ad(Op::MOVE, 4, 1),
+            Ins::abc(Op::ITER_NEXT, 6, 0, 0),
+            Ins::x_jump(1),
+            Ins::ad(Op::RETURN_NONE, 0, 0),
+            Ins::abc(Op::UNPACK, 7, 6, 2),
+            Ins::abc(Op::CALL, 9, 6, 1),
+            Ins::x(0),
+            Ins::ad(Op::RETURN, 9, 0),
+        ],
+    );
+    window.sites.call.push(CallSite { kwnames: None });
+    let mut handler = function_unit(
+        "handler_reads_row",
+        &["iterator"],
+        vec![
+            Ins::ad(Op::ENTER, 0, 0),
+            Ins::aj(Op::LOAD_SMALLINT, 4, 0),
+            Ins::abc(Op::ITER_NEXT, 1, 0, 0),
+            Ins::x_jump(1),
+            Ins::ad(Op::RETURN_NONE, 0, 0),
+            Ins::abc(Op::UNPACK, 2, 1, 2),
+            Ins::abc(Op::TRUEDIVVV, 5, 4, 4),
+            Ins::ad(Op::RETURN_NONE, 0, 0),
+            Ins::ad(Op::RETURN, 1, 0),
+        ],
+    );
+    handler.exceptions.push(ExceptionEntry {
+        start: 6,
+        end: 7,
+        target: 8,
+        exc_dst: 6,
+    });
+    for (mut unit, extra, expected) in [
+        (keep(&["iterator", "local"], 2), &[Value::NONE][..], "'b'"),
+        (keep(&["iterator"], 1), &[][..], "('b', 2)"),
+        (window, &[identity][..], "('b', 2)"),
+        (handler, &[][..], "('b', 2)"),
+    ] {
+        unit.sites.iter.push(IterSite::For);
+        let function = make_function(&mut vm, &unit);
+        let iterator = container::iter(&mut vm.rt, view).expect("items iterator");
+        let mut args = vec![iterator];
+        args.extend_from_slice(extra);
+        // First execution quickens; the second must not skip the UNPACK.
+        invoke(&mut vm, function, &args, &[]).expect("warm");
+        let result = invoke(&mut vm, function, &args, &[]).expect("next row");
+        assert_eq!(support::repr_of(&mut vm, result), expected);
+        assert_eq!(function.code().iter_sites()[0].fusion, 2, "{}", unit.name);
+    }
 }
 
 const GENERATORS: &str = "

@@ -12,7 +12,7 @@ use frontend::ast::{PyStr, PyString};
 use objects::string;
 use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, bytes, intern};
-use support::{config, describe_pending, function_unit, repr_of, start, text};
+use support::{config, describe_pending, function_unit, repr_of, start_vm as start, text};
 use vm::Driver;
 use vm::code::{self, Code};
 
@@ -369,8 +369,14 @@ fn fix_filename_renames_matching_code_recursively() {
     assert_eq!(text(code.filename()), "new.py");
     assert_eq!(text(child(code, 0).filename()), "new.py");
     assert_eq!(text(child(child(code, 0), 0).filename()), "new.py");
-    assert_eq!(text(child(code, 1).filename()), "elsewhere.py");
-    assert_eq!(text(child(child(code, 1), 0).filename()), "old.py");
+    let other = child(code, 1);
+    assert_eq!(text(other.filename()), "elsewhere.py");
+    assert!(
+        !other.is_prepared(),
+        "the other filename's subtree was skipped"
+    );
+    code::prepare(&mut vm, other).expect("load other constants");
+    assert_eq!(text(child(other, 0).filename()), "old.py");
     assert!(code::fix_filename(&mut vm.rt, code, Value::NONE).is_err());
     assert_eq!(
         describe_pending(&mut vm),
@@ -492,4 +498,20 @@ fn position_runs_round_trip_in_both_forms() {
         assert_eq!(code.location(2).end_line, 263);
         assert_eq!(code.location(100), runs(col)[2].location);
     }
+}
+
+#[test]
+fn relative_position_at_the_last_u32_line_round_trips_through_the_blob() {
+    let mut unit = function_unit(
+        "f",
+        &[],
+        vec![Ins::ad(Op::ENTER, 0, 0), Ins::ad(Op::RETURN_NONE, 0, 0)],
+    );
+    unit.first_line = u32::MAX;
+    unit.positions = vec![PositionEntry {
+        pc: 0,
+        location: Location::line(u32::MAX),
+    }];
+    let blob = compiler::cache::Blob::new(compiler::cache::encode(&unit)).expect("encode");
+    assert_eq!(blob.root().positions().collect::<Vec<_>>(), unit.positions);
 }

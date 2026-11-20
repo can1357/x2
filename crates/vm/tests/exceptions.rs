@@ -11,7 +11,9 @@ use objects::{
     BuiltinType, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Type, attribute, attrs, call,
     descr, intern, repr, string, typeops,
 };
-use support::{MODES, config, describe, function_unit, int, make_function, start, text};
+use support::{
+    MODES, config, describe, function_unit, int, make_function, start_vm as start, text,
+};
 use vm::call::call_python;
 use vm::{VmThread, exc, traceback};
 
@@ -286,7 +288,7 @@ fn except_matching_validates_every_flat_tuple_member_before_testing_any_match() 
                 "TypeError: catching classes that do not inherit from BaseException is not allowed"
             );
         }
-        let empty = vm.rt.consts.empty_tuple;
+        let empty = vm.rt.shared().consts.empty_tuple;
         assert_eq!(
             operation(vm, Ins::abc(Op::EXC_MATCH, 1, 0, 1), &[error, empty], 1),
             Value::FALSE
@@ -935,7 +937,7 @@ fn failed_pair_operations_do_not_overwrite_either_destination_or_handled_excepti
 }
 
 fn compiled_f(source: &str) -> CodeUnit {
-    let mut vm = support::start(support::config(vm::Driver::Match, false, true));
+    let mut vm = support::start_vm(support::config(vm::Driver::Match, false, true));
     let mut module = vm::source::compile(
         &mut vm,
         source.as_bytes(),

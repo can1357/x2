@@ -212,9 +212,9 @@ const fn wide_bit<O: Operands>() -> u16 {
 /// # Safety
 /// `st.th` is the running runtime and nothing mutates it while the reference is used.
 #[inline(always)]
-unsafe fn probe<'a>(st: &St) -> &'a Rt {
+const unsafe fn probe<'a>(st: &St) -> &'a Rt {
     // SAFETY: caller contract.
-    unsafe { &*st.th.cast::<Rt>() }
+    unsafe { Rt::from_thread_ref(st.th) }
 }
 
 /// The exact Python function in `slot` of `value`'s type taking exactly `arity` arguments.
@@ -224,7 +224,7 @@ unsafe fn probe<'a>(st: &St) -> &'a Rt {
 pub fn python_method(rt: &Rt, value: Value, slot: Slot, arity: usize) -> Option<Gc<Function>> {
     let plan = slots::python_slot(rt, rt.type_of(value), slot)?;
     let function = Gc::<Function>::exact(plan.function)?;
-    (usize::from(function.fast_arity()) == arity).then_some(function)
+    (usize::from(function.positional_arity()) == arity).then_some(function)
 }
 
 /// The first protocol call of `operator` on `(a, b)` when it is a plain Python special method
@@ -244,7 +244,7 @@ fn python_step(
         Operator::Compare(op) => compare::compare_call(rt, a, b, op, None),
     }?;
     let method = Gc::<Function>::exact(call.method)?;
-    (usize::from(method.fast_arity()) == 2).then_some((method, call))
+    (usize::from(method.positional_arity()) == 2).then_some((method, call))
 }
 
 /// The first protocol step of `operator` on `(a, b)` exactly as [`start`] would push it.
@@ -480,6 +480,8 @@ pub unsafe fn start_next<O: Operands>(
     Some(unsafe { frame::enter_cont(st, o, method, &[iterator], &[], flags, dst) })
 }
 
+pub mod iter_rows;
+
 /// Registry identity of the builtin `map` type (registered by `builtins`).
 pub static MAP_TYPE: TypeKey = TypeKey::new("map");
 /// Registry identity of the builtin `filter` type (registered by `builtins`).
@@ -534,7 +536,7 @@ pub fn iter_call(vm: &VmThread, iterator: Value) -> Option<IterCall> {
         };
         (*source, fields.get(MAP_FUNCTION_FIELD))
     };
-    let function = Gc::<Function>::exact(function).filter(|f| f.fast_arity() == 1)?;
+    let function = Gc::<Function>::exact(function).filter(|f| f.positional_arity() == 1)?;
     let native = rt.is_exact(source, BuiltinType::ListIterator)
         || rt.is_exact(source, BuiltinType::TupleIterator)
         || matches!(
@@ -776,7 +778,7 @@ pub unsafe fn start_with_exit(
 ) -> Option<Ctl> {
     let bound = Gc::<BoundMethod>::downcast(exit)?;
     let function = Gc::<Function>::exact(bound.function())?;
-    if usize::from(function.fast_arity()) != 4 {
+    if usize::from(function.positional_arity()) != 4 {
         return None;
     }
     let receiver = bound.receiver();

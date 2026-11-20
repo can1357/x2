@@ -64,7 +64,7 @@ use objects::{
 
 use crate::code::Code;
 use crate::frame::{self, Start, enter_py};
-use crate::function::{Function, FunctionField, NO_FAST_ARITY};
+use crate::function::{self, Function, FunctionField, NO_FAST_ARITY};
 use crate::generator::{self, AnyGen, GenKind};
 use crate::operand::Operands;
 use crate::scratch::rooted;
@@ -97,6 +97,22 @@ pub fn call_python(
     let Some(function) = Gc::<Function>::exact(callable) else {
         return call::call(&mut vm.rt, callable, args, kwnames);
     };
+    if function.entry().is_null() {
+        let mut args_root = RootRange::new(args.as_ptr(), args.len());
+        let mut names_root = RootRange::new(&raw const kwnames, 1);
+        // SAFETY: both ranges and their immutable input storage are live until unlinked.
+        unsafe {
+            vm.rt.th.link_roots(&raw mut args_root);
+            vm.rt.th.link_roots(&raw mut names_root);
+        }
+        let result = function::prepare(vm, function);
+        // SAFETY: unlink the ranges in reverse linking order, including on error.
+        unsafe {
+            vm.rt.th.unlink_roots(&raw mut names_root);
+            vm.rt.th.unlink_roots(&raw mut args_root);
+        }
+        result?;
+    }
     if function.code().is_resumable() {
         // SAFETY: `args` is a live slice.
         return unsafe { make_generator(vm, function, None, args.as_ptr(), args.len(), kwnames) };
@@ -145,6 +161,12 @@ pub fn run_with_locals(
     function: Gc<Function>,
     locals: Value,
 ) -> PyResult<Value> {
+    if function.entry().is_null() {
+        rooted(vm, 1, |vm, roots| {
+            roots.set(0, locals);
+            function::prepare(vm, function)
+        })?;
+    }
     let none: [Value; 0] = [];
     let code = function.code();
     if code.is_resumable() {
@@ -215,7 +237,7 @@ pub unsafe fn call_from_frame(
     }
     if let Some(class) = Gc::<Type>::downcast(callee) {
         // SAFETY: the active runtime is immutably borrowed only for this native probe.
-        let plan = objects::typeops::class_call_plan(unsafe { &*st.th.cast::<Rt>() }, class);
+        let plan = objects::typeops::class_call_plan(unsafe { Rt::from_thread_ref(st.th) }, class);
         let init = match plan {
             objects::typeops::ClassCallPlan::PythonInit { init, .. } => Some(Some(init)),
             objects::typeops::ClassCallPlan::AllocateOnly { .. } => Some(None),
@@ -294,7 +316,7 @@ unsafe fn class_from_inputs(
             // SAFETY: th belongs to the active VM; fits only reads its stack bound.
             let room = unsafe {
                 fits(
-                    &*st.th.cast::<VmThread>(),
+                    VmThread::from_thread_ref(st.th),
                     target,
                     function.code().framesize(),
                 )
@@ -408,7 +430,7 @@ unsafe fn prepare_rooted_init(
     let function = Gc::<Function>::exact(init).expect("Python init plan");
     let target = window.wrapping_add(2);
     if !function.code().is_resumable()
-        && (vm.rt.th.depth >= vm.rt.th.recursion_limit
+        && (vm.rt.th.depth >= vm.rt.th.recursion_limit()
             || !fits(vm, target, function.code().framesize().max(nargs + 1)))
     {
         return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
@@ -425,7 +447,7 @@ unsafe fn prepare_rooted_init(
 }
 
 /// `CALL_METHOD` from a handler (F6): after `LOAD_METHOD B-2, …`, `R[B]` is the receiver or
-/// `NO_SELF` and `count` explicit arguments follow it.
+/// `NO_SELF` and `count` explicit arguments follow it. `kwnames` names their trailing values.
 ///
 /// # Safety
 /// As [`call_from_frame`].
@@ -436,14 +458,15 @@ pub unsafe fn call_method_from_frame(
     ret_dst: usize,
     b: usize,
     count: usize,
+    kwnames: Value,
 ) -> Ctl {
     // SAFETY: verified window: `R[B-2]`, `R[B-1]` and `R[B]` are in the frame.
     unsafe {
         if st.r(b).is_no_self() {
             st.w(b - 1, st.r(b - 2));
-            call_from_frame(st, o, ret_dst, b + 1, count, Value::NONE)
+            call_from_frame(st, o, ret_dst, b + 1, count, kwnames)
         } else {
-            call_from_frame(st, o, ret_dst, b, count + 1, Value::NONE)
+            call_from_frame(st, o, ret_dst, b, count + 1, kwnames)
         }
     }
 }
@@ -476,7 +499,7 @@ pub unsafe fn call_ex_from_frame(
         let class = Gc::<Type>::downcast(callee).expect("expanded class callee");
         // Packing can run Python and change __new__, __init__ or the metaclass.
         // SAFETY: this immutable native probe cannot allocate or run Python.
-        let plan = objects::typeops::class_call_plan(unsafe { &*st.th.cast::<Rt>() }, class);
+        let plan = objects::typeops::class_call_plan(unsafe { Rt::from_thread_ref(st.th) }, class);
         let init = match plan {
             objects::typeops::ClassCallPlan::PythonInit { init, .. } => Some(Some(init)),
             objects::typeops::ClassCallPlan::AllocateOnly { .. } => Some(None),
@@ -567,10 +590,13 @@ unsafe fn context_run_from_frame(
         args[..items.len()].copy_from_slice(items);
         items.len()
     };
-    let function = Gc::<Function>::exact(args[0]).filter(|function| {
-        !function.code().is_resumable() && takes_exactly(*function, count - 1)
-    })?;
+    let function = Gc::<Function>::exact(args[0])
+        .filter(|function| usize::from(function.positional_arity()) == count - 1)?;
     let context = (hooks.target)(vm, callee)?;
+    if o.fast() && function.entry().is_null() {
+        // Let the generic variant prepare the continuation, before entering the context.
+        return Some(Ctl::Exit(crate::slow::BAIL));
+    }
     let previous = (hooks.enter)(vm, context);
     // SAFETY: handler contract; `function` takes exactly the `count - 1` arguments.
     let ctl = unsafe {
@@ -585,7 +611,7 @@ unsafe fn context_run_from_frame(
         )
     };
     if ctl == Ctl::Raise {
-        // No frame (`RecursionError`): nothing will exit the context.
+        // Preparation or the frame push failed: nothing will exit the context.
         // SAFETY: as above.
         let vm = unsafe { VmThread::from_thread(st.th) };
         (hooks.exit)(vm, previous);
@@ -631,21 +657,18 @@ fn with_expanded_inputs(
     keywords: Value,
     body: impl FnOnce(&mut VmThread, &[Value]) -> PyResult<Value>,
 ) -> PyResult<Value> {
-    let mut roots = [callee, positional, keywords];
-    let mut range = RootRange::new(roots.as_ptr(), roots.len());
-    // SAFETY: fixed storage and range stay live through the unconditional unlink.
-    unsafe { vm.rt.th.link_roots(&raw mut range) };
-    let result = (|| {
-        roots[1] = positional_tuple(vm, roots[1])?;
+    rooted(vm, 3, |vm, roots| {
+        roots.copy_from_slice(0, &[callee, positional, keywords]);
+        roots.set(1, positional_tuple(vm, roots[1])?);
         let positional = Gc::<Tuple>::exact(roots[1]).expect("positional tuple");
         let keywords = Gc::<Dict>::exact(roots[2]);
         let npos = tuple::len(positional);
         let nkw = keywords.map_or(0, dict::len);
         let count = npos + nkw;
         rooted(vm, count + 2 + nkw, |vm, values| {
-            values[count] = roots[0];
-            for (index, slot) in values[..npos].iter_mut().enumerate() {
-                *slot = tuple::item(positional, index);
+            values.set(count, roots[0]);
+            for (index, slot) in values.cells()[..npos].iter().enumerate() {
+                slot.set(tuple::item(positional, index));
             }
             if let Some(keywords) = keywords.filter(|_| nkw != 0) {
                 check_keyword_keys(&mut vm.rt, roots[0], keywords)?;
@@ -653,17 +676,17 @@ fn with_expanded_inputs(
                 for index in 0..nkw {
                     let (key, value) =
                         dict::next_item(keywords, &mut cursor).expect("keyword item");
-                    values[npos + index] = value;
-                    values[count + 2 + index] = key;
+                    values.set(npos + index, value);
+                    values.set(count + 2 + index, key);
                 }
-                values[count + 1] = tuple::from_slice(&mut vm.rt, &values[count + 2..])?;
+                values.set(
+                    count + 1,
+                    tuple::from_slice(&mut vm.rt, &values[count + 2..])?,
+                );
             }
             body(vm, &values[..count + 2])
         })
-    })();
-    // SAFETY: linked above; the fallible closure funnels every error through this unlink.
-    unsafe { vm.rt.th.unlink_roots(&raw mut range) };
-    result
+    })
 }
 
 /// Runs a post-expansion Generic class plan without re-evaluating either pack.
@@ -759,9 +782,11 @@ pub unsafe extern "C" fn call_slow(
     // SAFETY: the callee slot is part of the window.
     let callee = unsafe { window.offset(FUNC_SLOT).read() };
     let Some((function, receiver)) = python_callee(&vm.rt, callee) else {
-        // SAFETY: the arguments are slots of the running frame, rooted by it.
-        let args = unsafe { slice::from_raw_parts(window, nargs) };
-        return to_abi(call::call(&mut vm.rt, callee, args, kwnames));
+        // SAFETY: the published frame roots the call window; the names are a code constant.
+        return to_abi(unsafe {
+            let args = slice::from_raw_parts(window, nargs);
+            call::call_from_frame(&mut vm.rt, callee, args, kwnames)
+        });
     };
     // SAFETY: caller contract; the arguments are the window's own values.
     to_abi(unsafe { enter_python(vm, function, receiver, window, window, nargs, kwnames) })
@@ -783,6 +808,7 @@ unsafe fn enter_python(
     nargs: usize,
     kwnames: Value,
 ) -> PyResult<Value> {
+    function::prepare(vm, function)?;
     if function.code().is_resumable() {
         // SAFETY: caller contract.
         return unsafe { make_generator(vm, function, receiver, args, nargs, kwnames) };
@@ -896,7 +922,9 @@ unsafe fn call_ex(
                     kwnames,
                 )
             },
-            None => call::call(&mut vm.rt, callee, values, kwnames),
+            // SAFETY: the bytecode call site is published; with_expanded_inputs registered
+            // precise roots for the callee, values and names until this closure returns.
+            None => unsafe { call::call_from_frame(&mut vm.rt, callee, values, kwnames) },
         }
     })
 }
@@ -1071,6 +1099,9 @@ pub unsafe fn generator_from_window(
             .rt
             .raise(Exc::SystemError, "generator call plan without a function")));
     };
+    if let Err(error) = function::prepare(vm, function) {
+        return to_abi(Err(error));
+    }
     // SAFETY: caller contract.
     to_abi(unsafe { make_generator(vm, function, None, args, nargs, Value::NONE) })
 }
@@ -1113,17 +1144,17 @@ unsafe fn bind(
         return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
     }
     rooted(&mut vm.rt, given + count, |rt: &mut Rt, slots| {
-        let (inputs, params) = slots.split_at_mut(given);
+        let (mut inputs, mut params) = slots.split_at_mut(given);
         let next = if let Some(receiver) = receiver {
-            inputs[0] = receiver;
+            inputs.set(0, receiver);
             1
         } else {
             0
         };
         // SAFETY: caller contract: `nargs` readable values.
-        unsafe { ptr::copy_nonoverlapping(args, inputs[next..].as_mut_ptr(), nargs) };
+        inputs.copy_from_slice(next, unsafe { slice::from_raw_parts(args, nargs) });
         params.fill(Value::UNBOUND);
-        bind_params(rt, function, &code, inputs, kwnames, params)?;
+        bind_params(rt, function, &code, &inputs, kwnames, &mut params)?;
         match target {
             Target::Frame(frame) => {
                 // SAFETY: room checked above; stack slots never need a barrier.
@@ -1152,7 +1183,7 @@ fn bind_params(
     code: &Code,
     inputs: &[Value],
     kwnames: Value,
-    params: &mut [Value],
+    params: &mut abi::RootSlots<'_>,
 ) -> PyResult<()> {
     let argcount = code.argcount();
     let posonly = code.posonly();
@@ -1167,15 +1198,15 @@ fn bind_params(
 
     let kwdict = if code.has_flags(CodeFlags::VARKEYWORDS) {
         let dict = dict::new(rt)?;
-        params[total + usize::from(varargs)] = dict;
+        params.set(total + usize::from(varargs), dict);
         Gc::<Dict>::exact(dict)
     } else {
         None
     };
     let copied = npos.min(argcount);
-    params[..copied].copy_from_slice(&inputs[..copied]);
+    params.copy_from_slice(0, &inputs[..copied]);
     if varargs {
-        params[total] = tuple::from_slice(rt, &inputs[copied..npos])?;
+        params.set(total, tuple::from_slice(rt, &inputs[copied..npos])?);
     }
 
     if let Some(kwtuple) = kwtuple {
@@ -1203,7 +1234,7 @@ fn bind_params(
                         format_args!("{qualname}() got multiple values for argument '{keyword}'"),
                     ));
                 }
-                params[slot] = value;
+                params.set(slot, value);
                 continue;
             }
             if let Some(kwdict) = kwdict {
@@ -1252,7 +1283,7 @@ fn bind_params(
             for index in start..defcount {
                 let slot = (first_default + index) as usize;
                 if params[slot].is_unbound() {
-                    params[slot] = tuple::item(defaults, index as usize);
+                    params.set(slot, tuple::item(defaults, index as usize));
                 }
             }
         }
@@ -1261,14 +1292,14 @@ fn bind_params(
     if code.kwonly() > 0 {
         let kwdefaults = Gc::<Dict>::downcast(function.kwdefaults());
         let mut missing = false;
-        for (slot, param) in params.iter_mut().enumerate().take(total).skip(argcount) {
-            if !param.is_unbound() {
+        for (slot, param) in params.cells().iter().enumerate().take(total).skip(argcount) {
+            if !param.get().is_unbound() {
                 continue;
             }
             if let Some(kwdefaults) = kwdefaults
                 && let Some(default) = dict::lookup(rt, kwdefaults, param_name(slot))?
             {
-                *param = default;
+                param.set(default);
                 continue;
             }
             missing = true;

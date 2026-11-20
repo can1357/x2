@@ -188,7 +188,7 @@ pub unsafe fn STORE_NAME(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: `Rt` (whose first field is the thread) is the first field of the `#[repr(C)]`
     // `VmThread` the driver runs; only shared references are made while the store runs, and
     // it neither allocates nor runs Python.
-    let vm = unsafe { &*st.th.cast::<VmThread>() };
+    let vm = unsafe { VmThread::from_thread_ref(st.th) };
     if let Some(locals) = Gc::<Dict>::exact(locals)
         && store_name_fast(vm, locals, name, value)
     {
@@ -242,13 +242,13 @@ fn cached_name(vm: &VmThread, dict: Gc<Dict>, name: Value) -> Option<u32> {
         slot.name == name.to_bits()
             && slot.version == version
             && slot.version != 0
-            && slot.epoch == vm.rt.heap().stats().collections
+            && slot.epoch == vm.rt.heap().collection_count()
     };
-    let first = vm.name_cache[set].get();
+    let first = vm.interpreter().name_cache[set].get();
     if hit(first) {
         return Some(first.index);
     }
-    let second = vm.name_cache[set + 1].get();
+    let second = vm.interpreter().name_cache[set + 1].get();
     hit(second).then_some(second.index)
 }
 
@@ -256,7 +256,9 @@ fn cached_name(vm: &VmThread, dict: Gc<Dict>, name: Value) -> Option<u32> {
 /// candidate address), else in front, the older way dropping out.
 fn insert_name(rt: &mut Rt, set: usize, entry: NameSlot) {
     // SAFETY: slow paths run on the runtime of a live `VmThread`; only its cache is touched.
-    let cache = &unsafe { VmThread::from_rt(rt) }.name_cache;
+    let cache = &unsafe { VmThread::from_rt_ref(rt) }
+        .interpreter()
+        .name_cache;
     let same = |slot: NameSlot| {
         slot.name == entry.name
             && slot.version == entry.version
@@ -282,7 +284,9 @@ fn record_name(rt: &mut Rt, dict: Gc<Dict>, name: Value) {
         slot.name == name.to_bits() && slot.index == CANDIDATE && slot.epoch == address
     };
     // SAFETY: slow paths run on the runtime of a live `VmThread`; only its cache is read.
-    let cache = &unsafe { VmThread::from_rt(rt) }.name_cache;
+    let cache = &unsafe { VmThread::from_rt_ref(rt) }
+        .interpreter()
+        .name_cache;
     if !(marked(cache[set].get()) || marked(cache[set + 1].get())) {
         let mark = NameSlot {
             name: name.to_bits(),
@@ -307,7 +311,7 @@ fn record_name(rt: &mut Rt, dict: Gc<Dict>, name: Value) {
     };
     let entry = NameSlot {
         name: name.to_bits(),
-        epoch: rt.heap().stats().collections,
+        epoch: rt.heap().collection_count(),
         version,
         index,
     };
@@ -345,7 +349,7 @@ unsafe fn load_name_fast(st: &St, name: Value) -> Option<Value> {
     // SAFETY: `Rt` (whose first field is the thread) is the first field of the `#[repr(C)]`
     // `VmThread` the driver runs; only shared references are made, and nothing below
     // allocates or runs Python.
-    let vm = unsafe { &*st.th.cast::<VmThread>() };
+    let vm = unsafe { VmThread::from_thread_ref(st.th) };
     // SAFETY: namespace code reserves the locals slot; the frame header is live.
     let (locals, function) = unsafe { (frame_locals(st.base), function_at(st.base)) };
     let locals = Gc::<Dict>::exact(locals)?;
@@ -579,10 +583,10 @@ pub(super) unsafe fn python_dunder(
     arity: usize,
 ) -> Option<Gc<Function>> {
     // SAFETY: caller contract; the probe reads type slots only.
-    let rt = unsafe { &*st.th.cast::<Rt>() };
+    let rt = unsafe { Rt::from_thread_ref(st.th) };
     let plan = slots::python_slot(rt, rt.type_of(object), slot)?;
     let function = Gc::<Function>::exact(plan.function)?;
-    (usize::from(function.fast_arity()) == arity).then_some(function)
+    (usize::from(function.positional_arity()) == arity).then_some(function)
 }
 
 macro_rules! get_item {
@@ -597,16 +601,20 @@ macro_rules! get_item {
                 let _ = st.fetch();
                 (st.r(o.b()), st.$key(o.c()))
             };
-            // SAFETY: `st.th` is the running runtime; the probes run no Python.
-            if let Some(value) = constant_key_hit(unsafe { &*st.th.cast::<Rt>() }, object, key) {
+            // SAFETY: `st.th` is the running thread, linked to its runtime; the probes run
+            // no Python and mutate nothing.
+            let rt = unsafe { Rt::from_thread_ref(st.th) };
+            if let Some(value) = constant_key_hit(rt, object, key) {
                 // SAFETY: verified destination.
                 unsafe { st.w(o.a(), value) };
                 return Ctl::Next;
             }
             // Everything below calls out: the fast variant is the leaf hit above (D8).
             generic!(st, o);
-            // SAFETY: `st.th` is the running runtime; the probe runs no Python.
-            if let Some(value) = constant_dict_hit(unsafe { &*st.th.cast::<Rt>() }, object, key) {
+            // SAFETY: `st.th` is the running thread, linked to its runtime; the probe runs
+            // no Python and mutates nothing.
+            let rt = unsafe { Rt::from_thread_ref(st.th) };
+            if let Some(value) = constant_dict_hit(rt, object, key) {
                 // SAFETY: verified destination.
                 unsafe { st.w(o.a(), value) };
                 return Ctl::Next;
@@ -676,7 +684,7 @@ pub unsafe fn SET_ITEM_K(st: &mut St, o: impl Operands) -> Ctl {
             // (tested just above).
             unsafe {
                 if watched {
-                    list::set_item_unchecked(&*st.th.cast::<Rt>(), list, index, value);
+                    list::set_item_unchecked(Rt::from_thread_ref(st.th), list, index, value);
                 } else {
                     list::set_item_unwatched(list, index, value);
                 }
@@ -724,7 +732,7 @@ pub unsafe fn GET_ITER(st: &mut St, o: impl Operands) -> Ctl {
     // A native iterator with a `Type::iternext` body (`enumerate`, `zip`, `map`, …) is its own
     // iterator (`container::iter` returns it unchanged): no call, so the fast variant does it.
     // SAFETY: `st.th` is the running runtime; reading a type's field allocates nothing.
-    if unsafe { &*st.th.cast::<Rt>() }
+    if unsafe { Rt::from_thread_ref(st.th) }
         .type_of(value)
         .iternext
         .get()
@@ -738,7 +746,7 @@ pub unsafe fn GET_ITER(st: &mut St, o: impl Operands) -> Ctl {
     // A plain Python `__iter__` runs as a frame of this driver. Only a class defined in
     // Python (a heap type) can have one, so builtin iterables skip the slot probe.
     // SAFETY: `st.th` is the running runtime; the borrow ends before the probe.
-    let python_class = unsafe { &*st.th.cast::<Rt>() }
+    let python_class = unsafe { Rt::from_thread_ref(st.th) }
         .type_of(value)
         .has_flags(TypeFlags::HEAP_TYPE);
     // SAFETY: handler-body contract; the X word is fetched.
@@ -944,7 +952,7 @@ rt_path!(dict_or_deref(mapping: Value, name: Value, cell_index: usize) rt => {
 /// Returns the generic F6 callee/receiver pair, respecting inline and real-dict shadowing.
 pub fn method_lookup(rt: &mut Rt, object: Value, name: Value) -> PyResult<(Value, Value)> {
     let ty = rt.type_of(object);
-    if ty.slot(Slot::GetAttribute) == rt.ty(BuiltinType::Object).slot(Slot::GetAttribute) {
+    if attribute::uses_generic_getattribute(rt, ty) {
         let found = mro::lookup_cached(rt, ty, Gc::<Str>::downcast(name).expect("name"));
         if let Some(method) =
             found.filter(|&value| rt.type_of(value).has_flags(TypeFlags::METHOD_DESCRIPTOR))

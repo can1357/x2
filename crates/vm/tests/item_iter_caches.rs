@@ -29,8 +29,8 @@ enum Width {
     Wide,
 }
 
-fn start(mode: Quicken, config: VmConfig) -> Box<VmThread> {
-    support::start(VmConfig {
+fn start(mode: Quicken, config: VmConfig) -> support::TestVm {
+    support::start_vm(VmConfig {
         quicken: mode,
         cache_stats: true,
         ..config

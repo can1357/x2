@@ -10,7 +10,7 @@ use compiler::{CallSite, CodeFlags, CodeUnit};
 use objects::typeops::{self, StaticTypeSpec};
 use objects::weakref::{self, WeakKind, WeakRef};
 use objects::{Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, descr, set};
-use support::{config, function_unit, invoke, make_function, start};
+use support::{config, function_unit, invoke, make_function, start_vm as start};
 use vm::frame;
 use vm::generator::{self, AnyGen, Sent};
 use vm::{Driver, VmThread};

@@ -8,7 +8,9 @@ use objects::{
     BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, Type, attribute, descr, intern, tuple,
     typeops,
 };
-use support::{MODES, config, describe_pending, function_unit, int, invoke, make_function, start};
+use support::{
+    MODES, config, describe_pending, function_unit, int, invoke, make_function, start_vm as start,
+};
 use vm::function::Function;
 use vm::quicken::SiteKind;
 use vm::{Quicken, VmThread, callables, module, modules};
@@ -22,7 +24,7 @@ enum Width {
     Wide,
 }
 
-fn interpreter(mut settings: vm::VmConfig, mode: Quicken) -> Box<VmThread> {
+fn interpreter(mut settings: vm::VmConfig, mode: Quicken) -> support::TestVm {
     settings.quicken = mode;
     settings.cache_stats = true;
     let mut vm = start(settings);
@@ -58,7 +60,7 @@ fn derive(
     let namespace = dict::new(&mut vm.rt).expect("namespace");
     if let Some(slots) = slots {
         let values = if slots.is_empty() {
-            vm.rt.consts.empty_tuple
+            vm.rt.shared().consts.empty_tuple
         } else {
             support::kw(vm, slots)
         };
@@ -659,7 +661,7 @@ fn exact_python_property_accessors_install_the_routed_frame_forms() {
                         vec![Ins::ad(Op::ENTER, 0, 0), Ins::ad(Op::RETURN, 1, 0)],
                     ),
                 );
-                vm::function::set_code(&mut vm, getter, replacement.code());
+                vm::function::set_code(&mut vm, getter, replacement.code()).expect("replace");
                 assert_eq!(
                     invoke(&mut vm, read, &[object], &[]).expect_err("accessor arity changed"),
                     "TypeError: read_attr() missing 1 required positional argument: 'required'"

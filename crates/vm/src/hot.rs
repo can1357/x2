@@ -257,8 +257,8 @@ pub unsafe extern "C" fn service(th: *mut Thread, pc: *const Ins) -> u64 {
 /// A function-entry trip of `code`, running in the frame at `base`: noted by the `--record`
 /// recorder, else handed to the JIT engine when one is registered.
 fn entry_trip(vm: &mut VmThread, code: Gc<Code>, base: *mut Value) {
-    vm.hot.entry_trips += 1;
-    if vm.hot.recorder.is_some() {
+    vm.shared_mut().hot.entry_trips += 1;
+    if vm.interpreter().hot.recorder.is_some() {
         crate::record::note_hot_function(vm, code);
     } else if let Some(engine) = vm.jit_engine_ptr() {
         // SAFETY: a registered engine lives as long as the thread; its methods take `&self`
@@ -278,9 +278,9 @@ fn loop_trip(
     latch: *const Ins,
     base: *mut Value,
 ) {
-    vm.hot.loop_trips += 1;
-    if vm.hot.recorder.is_some() {
-        if !vm.trace.active() {
+    vm.shared_mut().hot.loop_trips += 1;
+    if vm.interpreter().hot.recorder.is_some() {
+        if !vm.local.trace.active() {
             crate::record::start(vm, code, header, latch, base);
         }
     } else if let Some(engine) = vm.jit_engine_ptr() {
