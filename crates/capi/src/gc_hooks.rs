@@ -21,6 +21,7 @@ pub static HOOKS: CapiHooks = CapiHooks {
     c_dict_get: crate::types::c_dict_get,
     c_dict_make: crate::types::c_dict_make,
     set_c_dict: crate::types::set_c_dict,
+    new_c_long: crate::long::new_c_long,
 };
 
 /// Reports the x2 value of every bound C object C references (`ob_refcnt > 0`) whose value
@@ -257,9 +258,7 @@ pub unsafe fn defer_drain(op: *mut PyObject) {
             return;
         }
         (*head).flags |= MirrorFlags::QUEUED;
-        let state = crate::state();
-        crate::sync_scopes(state, crate::rt());
-        state.drain.push(NonNull::new_unchecked(op));
+        crate::thread_data().drain.push(NonNull::new_unchecked(op));
     }
 }
 
@@ -267,11 +266,15 @@ pub unsafe fn defer_drain(op: *mut PyObject) {
 ///
 /// Returns whether it freed any mirror.
 pub fn drain(rt: &mut Rt) -> bool {
-    let mut freed = false;
+    let thread = crate::running_thread();
+    // SAFETY: this block is running under its GIL; only short accesses to its companion.
+    let Some(data) = (unsafe { crate::existing_thread_data(thread) }) else {
+        return false;
+    };
+    let mut freed = !data.trash.is_empty() && crate::refcnt::drain_trash(rt);
     loop {
-        // SAFETY: called after init on the interpreter thread; the state reference does not
-        // outlive this statement.
-        let Some(op) = (unsafe { crate::state() }).drain.pop() else {
+        // SAFETY: the companion exists and no other reference to it is live.
+        let Some(op) = (unsafe { crate::thread_data_for(thread) }).drain.pop() else {
             return freed;
         };
         let op = op.as_ptr();
@@ -308,10 +311,13 @@ pub fn service(rt: &mut Rt) -> bool {
     if state.servicing || rt.is_pending() {
         return false;
     }
-    crate::sync_scopes(state, rt);
+    let thread = crate::running_thread();
+    // SAFETY: this is the running block, and no companion reference is live.
+    let drain_due = unsafe { crate::existing_thread_data(thread) }
+        .is_some_and(|data| data.depth == 0 && !(data.drain.is_empty() && data.trash.is_empty()));
     if state.release.is_empty()
         && state.buffer_releases.is_empty()
-        && (state.depth != 0 || state.drain.is_empty())
+        && !drain_due
         && !crate::cycles::has_work(state)
         && !crate::runtime::has_pending_calls()
     {
@@ -351,11 +357,13 @@ pub fn service(rt: &mut Rt) -> bool {
     // Drained immediates may still be in use by C code below a nested call (a `gc.collect()`
     // made from C): they are freed only when no C call is in progress.
     // SAFETY: as above.
-    if unsafe { crate::state() }.depth == 0 {
+    if unsafe { crate::existing_thread_data(thread) }.is_some_and(|data| data.depth == 0) {
         released |= drain(rt);
     }
     // SAFETY: as above.
     unsafe { crate::state() }.servicing = false;
+    // The main attachment may have polled while another thread was parked in this service.
+    crate::runtime::notify_waiting_pending_calls();
     released
 }
 

@@ -45,6 +45,27 @@ impl CArgs {
         }
     }
 
+    /// Builds the C vector in place, reserving exactly once when it won't fit inline.
+    pub(crate) fn from_values(rt: &mut Rt, values: &[Value]) -> PyResult<Self> {
+        let mut args = Self::new();
+        if values.len() <= args.inline.len() {
+            for (out, &value) in args.inline.iter_mut().zip(values) {
+                // SAFETY: after init on the interpreter thread.
+                *out = unsafe { mirror::try_new_ref(rt, value) }?;
+                args.len += 1;
+            }
+        } else {
+            args.spilled = Vec::with_capacity(values.len());
+            for &value in values {
+                // SAFETY: as above. Drop releases the successfully converted prefix.
+                args.spilled
+                    .push(unsafe { mirror::try_new_ref(rt, value) }?);
+                args.len += 1;
+            }
+        }
+        Ok(args)
+    }
+
     /// Appends a new reference to the C object of `value`.
     pub(crate) fn push(&mut self, rt: &mut Rt, value: Value) -> PyResult<()> {
         // SAFETY: called after init, on the interpreter thread.
@@ -847,6 +868,9 @@ pub unsafe extern "C" fn PyObject_Call(
         if let Some(Some(func)) = native_vectorcall(callable, true) {
             return native_tuple_dict(rt, func, callable, args, kwargs);
         }
+        if let Some(result) = crate::cfunction::call_varargs_tuple(rt, callable, args, kwargs) {
+            return result;
+        }
         if let Some(tp) = c_type_callee(callable) {
             return c_type_tuple_dict(rt, tp, args, kwargs);
         }
@@ -1431,7 +1455,7 @@ pub unsafe extern "C" fn _PyStack_UnpackDict(
             return ptr::null();
         };
         let names = if names.is_none() {
-            rt.consts.empty_tuple
+            rt.shared().consts.empty_tuple
         } else {
             names
         };

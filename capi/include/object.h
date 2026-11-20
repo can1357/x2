@@ -116,15 +116,16 @@ whose size is determined when the object is allocated.
  */
 #define _PyObject_MIN_ALIGNMENT 4
 
-/* x2 C API (PLAN-2 E3/E4): the default (GIL) 64-bit object layout only.  The free-threaded
-   layout is not provided; abi3t extensions use the opaque PyObject (_Py_OPAQUE_PYOBJECT) and
-   never read these fields. */
-#if defined(Py_GIL_DISABLED) && !defined(_Py_OPAQUE_PYOBJECT)
-#  error "x2 C API: the free-threaded (Py_GIL_DISABLED) ABI is not supported"
-#endif
-#if !defined(_Py_OPAQUE_PYOBJECT) && SIZEOF_VOID_P != 8
+/* x2 C API (PLAN-2 E3/E4): only 64-bit hosts and the default (GIL) layout are supported.
+   abi3t uses opaque PyObject, not a free-threaded layout or mirror helpers;
+   pyabi.h can poison Py_GIL_DISABLED in that mode. */
+#if SIZEOF_VOID_P != 8
 #  error "x2 C API: 64-bit hosts only"
 #endif
+#ifndef _Py_OPAQUE_PYOBJECT
+#  if defined(Py_GIL_DISABLED)
+#    error "x2 C API: the free-threaded (Py_GIL_DISABLED) ABI is not supported"
+#  endif
 
 /* x2 mirror-head flags.  Every PyObject the runtime allocates (mirrors of x2 values,
    extension instances, PyObject_Malloc blocks) is preceded by a mirror head whose 16-bit flags
@@ -140,6 +141,7 @@ whose size is determined when the object is allocated.
 #define _PyX2_HasFlag(ob, flag) \
     (!((ob)->ob_flags & (1 << 2) /* _Py_STATICALLY_ALLOCATED_FLAG */) && \
      (_PyX2_HeadFlags(ob) & (flag)) != 0)
+#endif // !defined(_Py_OPAQUE_PYOBJECT)
 
 /* Nothing is actually declared to be a PyObject, but every pointer to
  * a Python object can be cast to a PyObject*.  This is inheritance built

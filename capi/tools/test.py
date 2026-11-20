@@ -45,6 +45,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -77,12 +78,23 @@ def link_flags():
     return ["-shared"]
 
 
-def compile_module(source, include, suffix, outdir):
+def compile_module(source, include, suffix, outdir, *, objects=()):
     outdir.mkdir(parents=True, exist_ok=True)
     target = outdir / (source.stem + suffix)
     target.unlink(missing_ok=True)
     cmd = [CC, "-std=c11", "-O1", "-g", "-fPIC", *WARNINGS, "-I", str(include), str(source),
-           "-o", str(target), *link_flags()]
+           *map(str, objects), "-o", str(target), *link_flags()]
+    done = subprocess.run(cmd, capture_output=True, text=True)
+    if done.returncode != 0:
+        return None, f"{shlex.join(cmd)}\n{done.stdout}{done.stderr}"
+    return target, None
+
+
+def compile_stock_probe(source, include, outdir):
+    """Compiles the pristine-header test object for the two normal module links."""
+    target = outdir / (source.stem + ".o")
+    cmd = [CC, "-std=c11", "-O1", "-g", "-fPIC", *WARNINGS, "-I", str(include),
+           "-c", str(source), "-o", str(target)]
     done = subprocess.run(cmd, capture_output=True, text=True)
     if done.returncode != 0:
         return None, f"{shlex.join(cmd)}\n{done.stdout}{done.stderr}"
@@ -227,18 +239,28 @@ def main():
     # wiped, so a concurrent run of other tests keeps its modules.
     failures = []
     sources = sorted({name for script in c_scripts for name in modules_of(script)})
-    for name in sources:
-        source = TESTS / f"{name}.c"
-        if not source.is_file():
-            failures.append(f"{name}: missing {source.relative_to(ROOT)}")
-            continue
-        _, error = compile_module(source, cpython_include, cpython_suffix, cpython_dir)
-        if error:
-            failures.append(f"{name}: build against CPython headers failed\n{error}")
-        if not args.oracle_only:
-            _, error = compile_module(source, INCLUDE, X2_SUFFIX, x2_dir)
+    with tempfile.TemporaryDirectory(prefix="x2-capi-tests-") as temp:
+        for name in sources:
+            source = TESTS / f"{name}.c"
+            if not source.is_file():
+                failures.append(f"{name}: missing {source.relative_to(ROOT)}")
+                continue
+            objects = ()
+            if name == "t_numbers":
+                obj, error = compile_stock_probe(TESTS / "t_numbers_stock.c", cpython_include,
+                                                 Path(temp))
+                if error:
+                    failures.append(f"{name}: pristine-header probe failed\n{error}")
+                    continue
+                objects = (obj,)
+            _, error = compile_module(source, cpython_include, cpython_suffix, cpython_dir,
+                                      objects=objects)
             if error:
-                failures.append(f"{name}: build against capi/include failed\n{error}")
+                failures.append(f"{name}: build against CPython headers failed\n{error}")
+            if not args.oracle_only:
+                _, error = compile_module(source, INCLUDE, X2_SUFFIX, x2_dir, objects=objects)
+                if error:
+                    failures.append(f"{name}: build against capi/include failed\n{error}")
     cy_sources = sorted({name for script in cy_scripts for name in modules_of(script)})
     for name in cy_sources:
         pyx = CYTHON_TESTS / f"{name}.pyx"

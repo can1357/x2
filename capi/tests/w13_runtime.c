@@ -412,6 +412,33 @@ context_types(PyObject *self, PyObject *unused)
                          (PyObject *)&PyContextToken_Type);
 }
 
+/* Collect before entering the Python scheduler: a Python wrapper would move the native
+   scan floor and could keep the task step's unrooted previous context alive. */
+static PyObject *
+collect_then_schedule(PyObject *pair, PyObject *args, PyObject *kwargs)
+{
+    PyObject *collected = PyObject_CallNoArgs(PyTuple_GET_ITEM(pair, 0));
+    if (collected == NULL) {
+        return NULL;
+    }
+    Py_DECREF(collected);
+    return PyObject_Call(PyTuple_GET_ITEM(pair, 1), args, kwargs);
+}
+
+static PyMethodDef schedule = {
+    "call_soon", _PyCFunction_CAST(collect_then_schedule), METH_VARARGS | METH_KEYWORDS, NULL,
+};
+
+static PyObject *
+before_call_soon(PyObject *module, PyObject *args)
+{
+    if (PyTuple_Size(args) != 2) {
+        PyErr_SetString(PyExc_TypeError, "expected collector and scheduler");
+        return NULL;
+    }
+    return PyCFunction_New(&schedule, args);
+}
+
 /* ---- PyOS and hashing ----------------------------------------------------------------------- */
 
 static PyObject *
@@ -465,6 +492,7 @@ static PyMethodDef methods[] = {
     {"context_enter", context_enter, METH_O, NULL},
     {"context_exit", context_exit, METH_O, NULL},
     {"context_types", context_types, METH_NOARGS, NULL},
+    {"before_call_soon", before_call_soon, METH_VARARGS, NULL},
     {"fspath", fspath, METH_O, NULL},
     {"hash_buffer", hash_buffer, METH_O, NULL},
     {"runtime_strings", runtime_strings, METH_NOARGS, NULL},

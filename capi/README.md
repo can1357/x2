@@ -35,8 +35,10 @@ The tools run under the pinned oracle (`corpus/ORACLE`, CPython 3.15.2), whose
   header: edit it in `include/`, run `capi-sync --record`, commit `PATCHES` with it. Notes
   (`# …` lines) before a file's diff in `PATCHES` are kept.
 - What the patches do (details per file in `PATCHES`):
-  - `object.h`: `#error` for free-threaded builds without `_Py_OPAQUE_PYOBJECT` and for 32-bit
-    targets; `Py_SIZE`/`Py_SET_SIZE` call the exported functions when the mirror head's
+  - `object.h`: `#error` for the full free-threaded ABI and for 32-bit targets.
+    `Py_TARGET_ABI3T` selects opaque `PyObject`, so the free-threaded layout check and mirror
+    helpers do not apply.
+    For non-opaque objects, `Py_SIZE`/`Py_SET_SIZE` call the exported functions when the mirror head's
     `_Py_X2_LIVE_SIZE_FLAG` is set (`_PyX2_HeadFlags`: the u16 at `op - 6`, never read on
     statically allocated objects).
   - Opaque structs (`PyListObject`, `PyBytesObject`, `PyByteArrayObject`, `PyDictObject`,
@@ -69,6 +71,11 @@ call/getattro/members/getset slots, heap types from specs with module state and 
 Python subclasses of C types and C subclasses of `float`/`tuple`/`dict`, errors, capsules,
 single-phase/multi-phase/PEP 793 modules, borrowed references, weak references, finalizers,
 the buffer protocol.
+
+`python3.15 capi/tools/test.py t_numbers` also compiles `tests/t_numbers_stock.c` once per
+invocation against pristine CPython 3.15.2 headers and links the object into both test modules.
+Its int fields, stock compact inlines and raw C builders run on both interpreters, alongside
+`t_numbers.c`'s source-header helper checks. The module names and loader policy are unchanged.
 
 ### Stable-ABI tests
 

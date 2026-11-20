@@ -42,7 +42,27 @@ show("describe bytes FULL_RO", lambda: m.describe(b"hi", m.FULL_RO))
 show("describe bytearray", lambda: m.describe(bytearray(b"xyz"), m.RECORDS_RO))
 show("describe memoryview slice", lambda: m.describe(memoryview(b"abcdef")[::2], m.FULL_RO))
 show("describe noncontig as C", lambda: m.describe(memoryview(b"abcdef")[::2], m.C_CONTIGUOUS))
-show("describe array", lambda: m.describe(array.array("h", [1, -2, 3]), m.FULL_RO))
+arr = array.array("h", [1, -2, 3])
+for label, flags in (
+    ("SIMPLE", m.SIMPLE),
+    ("WRITABLE", m.WRITABLE),
+    ("FORMAT", 0x04),  # PyBUF_FORMAT
+    ("ND", m.ND),
+    ("STRIDES", m.ND | 0x10),  # PyBUF_STRIDES
+    ("FULL_RO", m.FULL_RO),
+):
+    show("describe array " + label, lambda: m.describe(arr, flags))
+arr.append(4)
+show("describe resized array", lambda: m.describe(arr, m.FULL_RO))
+show("describe empty array", lambda: m.describe(array.array("h"), m.FULL_RO))
+show("describe complex array", lambda: m.describe(array.array("Zf", [0j]), m.FULL_RO))
+
+
+class ArraySubclass(array.array):
+    pass
+
+
+show("describe inherited array buffer", lambda: m.describe(ArraySubclass("h", [1]), m.FULL_RO))
 data = bytearray(b"....")
 show("fill", lambda: (m.fill(data, 65), data))
 show("fill bytes", lambda: m.fill(b"abc", 65))

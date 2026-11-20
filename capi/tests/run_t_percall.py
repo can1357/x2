@@ -92,6 +92,63 @@ show("late after", lambda: (late.hit, late.anything))
 del Late.__getattribute__
 show("late restored", lambda: late.hit())
 
+# The default C tp_getattro can use an unbound method descriptor at a method load.
+# Reuse one bytecode site across instance shadowing and class slot invalidation.
+def hit_at_site(obj):
+    return obj.hit()
+
+
+class GenericSubclass(m.Other):
+    pass
+
+
+default, child = m.Other(), GenericSubclass()
+show("generic getattro", lambda: (hit_at_site(default), default.echo(42), default.fast(1, 2)))
+show("generic inherited", lambda: [hit_at_site(child) for _ in range(12)][-1])
+child.hit = lambda: "shadow"
+show("generic shadow", lambda: hit_at_site(child))
+del child.hit
+GenericSubclass.__getattribute__ = lambda self, name: lambda: "override"
+show("generic override", lambda: hit_at_site(child))
+del GenericSubclass.__getattribute__
+show("generic restored", lambda: hit_at_site(child))
+
+# Binary/unary/comparison slots retain Python override and reflected priority.
+class NumericSubclass(m.Numeric):
+    def __add__(self, other):
+        return "Python add"
+
+    def __radd__(self, other):
+        return "Python reflected"
+
+    def __neg__(self):
+        return "Python neg"
+
+    def __lt__(self, other):
+        return "Python less"
+
+
+class Reflected:
+    def __radd__(self, other):
+        return "fallback reflected"
+
+
+number, sub = m.Numeric(), NumericSubclass()
+show("native binary", lambda: (number + number, number + 2, 2 + number))
+show("native unary and compare", lambda: (-number, number < 2, 2 > number, number == object()))
+show("subclass overrides", lambda: (sub + number, number + sub, -sub, sub < 2))
+show("native not implemented", lambda: number + Reflected())
+show("native unsupported", lambda: number + object())
+show("native error", lambda: number + 13)
+
+
+def enter_again(self):
+    gc.collect()
+    return self is number, self + 1, -self
+
+
+show("reentrant slot", lambda: number + enter_again)
+
 # METH_VARARGS argument tuples: kept by C, returned, passed into Python, read after a
 # collection, unique while the call runs.
 show("va_keep", lambda: m.va_keep(1, 2.5, "three", (4, 5), 10**20))
@@ -100,6 +157,15 @@ show("va_kept", lambda: (m.va_kept(), m.va_is_kept(m.va_kept()), m.va_kept() is 
 show("va_keep empty", lambda: (m.va_keep(), m.va_kept()))
 show("va_same", lambda: (m.va_same(1, 2), m.va_same(), m.va_same(*range(20))[-1]))
 show("va_unique", lambda: (m.va_unique(1), m.va_unique(), m.va_unique(*range(9))))
+show("va rejects keywords", lambda: m.va_same(item=1))
+existing_args, existing_kwargs = (1, 2), {"item": 3}
+show("va caller tuple", lambda: m.call_tuple(m.va_same, existing_args) is existing_args)
+show("va caller kwargs", lambda: tuple(
+    actual is original
+    for actual, original in zip(m.call_tuple(m.va_kw, existing_args, existing_kwargs),
+                                (existing_args, existing_kwargs))
+))
+show("va caller rejects keywords", lambda: m.call_tuple(m.va_same, existing_args, existing_kwargs))
 stored = []
 show("va_callback", lambda: m.va_callback(lambda args: stored.append(args) or len(args), 7, 8.5))
 gc.collect()

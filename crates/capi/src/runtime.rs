@@ -16,12 +16,12 @@
 //! `thread_id`, `native_thread_id`, `id`, `dict`, `gilstate_counter`, `exc_info`, the recursion
 //! limit); the fields that mirror CPython's evaluation loop stay zero.
 
-use core::cell::Cell;
+use core::cell::RefCell;
 use core::ffi::{CStr, c_char, c_int, c_ulong, c_void};
 use core::hint::spin_loop;
 use core::mem::{MaybeUninit, offset_of, size_of};
 use core::ptr::{self, NonNull, null_mut};
-use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -30,10 +30,10 @@ use std::time::{Duration, Instant};
 
 use abi::{Thread, Value};
 use objects::{Exc, Gc, PyResult, Rt, dict, repr, string::Str};
-use vm::VmThread;
 use vm::gil::{self, Gil};
 use vm::state::Detached;
-use vm::threads::ThreadState;
+use vm::threads::{ThreadReaders, ThreadState};
+use vm::{Interpreter, VmThread};
 
 use crate::CallScope;
 use crate::ffi::{Py_ssize_t, PyGILState_LOCKED, PyGILState_STATE, PyGILState_UNLOCKED, PyObject};
@@ -249,15 +249,11 @@ pub struct RuntimeState {
     /// The interpreter state.
     interp: *mut PyInterpreterState,
     /// The interpreter.
-    vm: *mut VmThread,
-    /// The id of its binding (`binding::Binding::id`).
-    binding: u64,
+    interpreter: *mut Interpreter,
     /// The main thread state (never freed before teardown).
     main: *mut Record,
     /// The interpreter's GIL (kept here so threads without it can take it).
     gil: Arc<Gil>,
-    /// The vm state of the interpreter's main thread (its address).
-    main_vm: usize,
     /// Owner of the pins behind borrowed frame results (`PyEval_GetGlobals`, …).
     pub holder: *mut PyObject,
     /// The next `PyThreadState.id`.
@@ -274,59 +270,73 @@ static RUNTIME: AtomicPtr<RuntimeState> = AtomicPtr::new(null_mut());
 /// The main interpreter's state, while it is bound: pending calls and signals are its.
 static MAIN: AtomicPtr<RuntimeState> = AtomicPtr::new(null_mut());
 
-/// The main interpreter's poll word, for requests from other threads.
-static POLL: AtomicPtr<AtomicU32> = AtomicPtr::new(null_mut());
+/// The main interpreter's main attachment, for no-GIL notifications.
+static MAIN_THREAD: AtomicPtr<ThreadState> = AtomicPtr::new(null_mut());
+
+/// Record lookup for this pthread while its x2 attachment is parked. The common case has
+/// one attachment; nested entries into other interpreters keep their own records.
+struct RecordCache {
+    first: (u64, *mut Record),
+    other: Vec<(u64, *mut Record)>,
+}
 
 thread_local! {
-    /// The thread state of the calling OS thread in the binding [`SLOT`] (CPython's gilstate
-    /// TSS): made by `PyGILState_Ensure`, `PyEval_RestoreThread` of a new state, or the first C
-    /// API use of a thread x2 started.
-    static THIS: Cell<*mut Record> = const { Cell::new(null_mut()) };
-    /// The thread state attached on the calling OS thread in the binding [`SLOT`] (it holds
-    /// the GIL with it), or null.
-    static ATTACHED: Cell<*mut Record> = const { Cell::new(null_mut()) };
-    /// The binding whose records [`THIS`] and [`ATTACHED`] hold (0: none yet).
-    static SLOT: Cell<u64> = const { Cell::new(0) };
-    /// The calling OS thread's records in the other bindings it ran C code in.
-    static SAVED: core::cell::RefCell<Vec<(u64, *mut Record, *mut Record)>> =
-        const { core::cell::RefCell::new(Vec::new()) };
+    static RECORDS: RefCell<RecordCache> = const { RefCell::new(RecordCache {
+        first: (0, null_mut()),
+        other: Vec::new(),
+    }) };
+}
+
+/// Records are cached by a never-reused block serial rather than by a recycled address.
+fn cached_record(thread: *const ThreadState) -> *mut Record {
+    if thread.is_null() {
+        return null_mut();
+    }
+    // SAFETY: the calling pthread's state (running or parked) stays registered.
+    let serial = unsafe { (*thread).serial() };
+    RECORDS.with_borrow(|cache| {
+        if cache.first.0 == serial {
+            cache.first.1
+        } else {
+            cache
+                .other
+                .iter()
+                .find(|&&(id, _)| id == serial)
+                .map_or(null_mut(), |&(_, record)| record)
+        }
+    })
+}
+
+fn remember_record(serial: u64, record: *mut Record) {
+    RECORDS.with_borrow_mut(|cache| {
+        if cache.first.1.is_null() || cache.first.0 == serial {
+            cache.first = (serial, record);
+        } else if let Some(entry) = cache.other.iter_mut().find(|(id, _)| *id == serial) {
+            entry.1 = record;
+        } else {
+            cache.other.push((serial, record));
+        }
+    });
+}
+
+fn forget_record(record: *mut Record) {
+    RECORDS.with_borrow_mut(|cache| {
+        if cache.first.1 == record {
+            cache.first = cache.other.pop().unwrap_or((0, null_mut()));
+        } else if let Some(index) = cache.other.iter().position(|&(_, each)| each == record) {
+            cache.other.swap_remove(index);
+        }
+    });
 }
 
 /// Publishes the runtime area's state of the binding made active (null: none).
 pub fn publish(state: *mut RuntimeState) {
-    RUNTIME.store(state, Ordering::Release);
-}
-
-/// Makes the calling OS thread's records of binding `id` the live [`THIS`] and [`ATTACHED`]
-/// (the thread took the C API lock for that binding, or adopts into it).
-pub fn sync_thread(id: u64) {
-    let slot = SLOT.with(Cell::get);
-    if slot == id {
-        return;
-    }
-    let (this, attached) = SAVED.with(|saved| {
-        let mut saved = saved.borrow_mut();
-        let this = THIS.with(Cell::get);
-        let attached = ATTACHED.with(Cell::get);
-        if slot != 0 && !(this.is_null() && attached.is_null()) {
-            saved.push((slot, this, attached));
-        }
-        saved
-            .iter()
-            .position(|&(binding, _, _)| binding == id)
-            .map_or((null_mut(), null_mut()), |index| {
-                let (_, this, attached) = saved.swap_remove(index);
-                (this, attached)
-            })
-    });
-    THIS.with(|cell| cell.set(this));
-    ATTACHED.with(|cell| cell.set(attached));
-    SLOT.with(|cell| cell.set(id));
+    RUNTIME.store(state, Ordering::SeqCst);
 }
 
 /// The runtime area's state, or `None` before [`init`] and after teardown.
 fn state_ptr() -> Option<*mut RuntimeState> {
-    let state = RUNTIME.load(Ordering::Acquire);
+    let state = RUNTIME.load(Ordering::SeqCst);
     (!state.is_null()).then_some(state)
 }
 
@@ -342,44 +352,41 @@ pub unsafe fn state<'a>() -> &'a mut RuntimeState {
     }
 }
 
-/// True when the calling OS thread runs the main interpreter's main thread state (where
-/// pending calls and Python signal handlers run), or before the main interpreter is bound.
+/// True on the main interpreter's main attachment, or before it is bound.
 pub fn on_interpreter_thread() -> bool {
-    let state = MAIN.load(Ordering::Acquire);
-    // SAFETY: `main_vm` is written once in `init` before the pointer is published; the main
-    // interpreter's state lives until its teardown.
-    state.is_null() || gil::current_thread_state().addr() == unsafe { (*state).main_vm }
+    let main = MAIN_THREAD.load(Ordering::Acquire);
+    main.is_null() || gil::current_thread_state() == main
 }
 
-/// The runtime state `PyGILState_Ensure` addresses and whether the calling OS thread runs, or
-/// ran, a thread state of that interpreter. A thread holding a GIL runs the active binding's
-/// interpreter (holding a bound interpreter's GIL holds the C API lock, which made its binding
-/// active; without the lock there is one binding), and so does a thread x2 runs that has not
-/// used the C API yet; another thread x2 runs, or one with thread states, addresses the
-/// binding of its records ([`SLOT`]); any other thread is adopted by the main interpreter
-/// (CPython's `autoInterpreterState`), or by the active one before the main interpreter is
-/// bound. Makes the thread's records of that binding the live ones.
-fn thread_runtime() -> Option<(*mut RuntimeState, bool)> {
-    let active = state_ptr();
-    let slot = SLOT.with(Cell::get);
-    let runs_python = !gil::current_thread_state().is_null();
-    let own = if gil::holds_gil() || (slot == 0 && runs_python) {
-        active
-    } else if slot != 0 && (runs_python || !THIS.with(Cell::get).is_null()) {
-        active
-            // SAFETY: the active state is live.
-            .filter(|&state| unsafe { (*state).binding } == slot)
-            .or_else(|| crate::binding::runtime_of(slot))
-    } else {
+/// Reads the immutable interpreter link of a running or parked attachment of this pthread.
+const fn thread_interpreter(thread: *const ThreadState) -> *mut Interpreter {
+    if thread.is_null() {
+        return null_mut();
+    }
+    // SAFETY: this pthread's state stays registered while it is running or parked.
+    unsafe { (*(*thread).thread()).interpreter().cast() }
+}
+
+/// The binding for this pthread's own attachment, or the main binding for foreign callers.
+fn thread_runtime() -> Option<*mut RuntimeState> {
+    if gil::holds_gil() {
+        return if crate::attached_thread().is_null() {
+            None
+        } else {
+            state_ptr()
+        };
+    }
+    let interp = thread_interpreter(gil::current_thread_state());
+    let own = if interp.is_null() {
         None
+    } else {
+        crate::binding::runtime_of(interp)
     };
-    let main = MAIN.load(Ordering::Acquire);
-    let state = own
-        .or_else(|| (!main.is_null()).then_some(main))
-        .or(active)?;
-    // SAFETY: a live runtime state (the registry keeps its binding alive).
-    sync_thread(unsafe { (*state).binding });
-    Some((state, own.is_some()))
+    own.or_else(|| {
+        let main = MAIN.load(Ordering::Acquire);
+        (!main.is_null()).then_some(main)
+    })
+    .or_else(state_ptr)
 }
 
 /// The child of `fork()`: the interpreter of `state` replaced its GIL with `gil`. The old one
@@ -393,20 +400,31 @@ pub unsafe fn after_fork_gil(state: *mut RuntimeState, gil: &Arc<Gil>) {
     core::mem::forget(old);
 }
 
-/// True when the calling OS thread holds the GIL (or before the C API is bound): it has an
-/// attached thread state, or it runs Python under the GIL without having used the C API yet.
+/// True when this pthread holds the binding's GIL, or before the C API is bound.
 pub fn holds_gil_here() -> bool {
-    state_ptr().is_none() || !ATTACHED.with(Cell::get).is_null() || gil::holds_gil()
+    !crate::is_initialized() || !crate::attached_thread().is_null()
 }
 
-/// The thread state attached on the calling OS thread; a thread x2 runs under the GIL gets
-/// one on first use. Null when the thread holds no GIL.
+/// The C record on the running block, creating it on its first C use.
 fn current_record() -> *mut Record {
-    let attached = ATTACHED.with(Cell::get);
-    if !attached.is_null() {
-        return attached;
+    let thread = crate::attached_thread();
+    if thread.is_null() || state_ptr().is_none() {
+        return null_mut();
     }
-    adopt_running()
+    // SAFETY: this block is running and holds its interpreter's GIL.
+    unsafe {
+        let record = crate::thread_data_for(thread).record;
+        if !record.is_null() {
+            if (*record).ts.holds_gil == 0 {
+                attach_record(record);
+            }
+            return record;
+        }
+        let record = fresh_record();
+        bind_record(record, thread);
+        attach_record(record);
+        record
+    }
 }
 
 /// The current thread state, or null.
@@ -424,11 +442,6 @@ fn main_tstate() -> *mut PyThreadState {
 fn interpreter() -> *mut PyInterpreterState {
     // SAFETY: `interp` is written once in `init`.
     state_ptr().map_or(null_mut(), |state| unsafe { (*state).interp })
-}
-
-/// The bound interpreter, as a raw pointer (usable without the GIL).
-fn vm_ptr() -> *mut VmThread {
-    crate::bound_vm()
 }
 
 /// `PyThread_get_thread_ident`'s value for the calling thread.
@@ -465,13 +478,15 @@ fn native_id() -> c_ulong {
 /// A thread state: CPython's `PyThreadState` (first, so a record pointer is a `PyThreadState*`)
 /// and x2's binding of it to a vm thread state (`docs/design/threads.md` §12.1).
 #[repr(C)]
-struct Record {
+pub struct Record {
     /// The C struct the headers see.
     ts: PyThreadState,
     /// The vm thread state it runs (null until it is first attached on an OS thread).
     vm_state: *mut ThreadState,
     /// The GIL `PyEval_SaveThread` released, taken back by `PyEval_RestoreThread`.
-    detached: Option<Detached>,
+    detached: Option<(*mut VmThread, Detached)>,
+    /// An attachment already parked on this pthread before this foreign adoption.
+    previous: *mut ThreadState,
     /// The C API adopted the OS thread for this state: ending the state ends the thread's
     /// Python (`PyGILState_Release` at counter 0, `PyThreadState_DeleteCurrent`).
     adopted: bool,
@@ -489,6 +504,7 @@ fn new_record(interp: *mut PyInterpreterState, id: u64, limit: u32) -> *mut Reco
         ts: unsafe { MaybeUninit::<PyThreadState>::zeroed().assume_init() },
         vm_state: null_mut(),
         detached: None,
+        previous: null_mut(),
         adopted: false,
         borrowed: false,
     }));
@@ -519,27 +535,28 @@ fn fresh_record() -> *mut Record {
     let state = unsafe { state() };
     let id = state.next_id;
     state.next_id += 1;
-    // SAFETY: the main record lives until teardown.
-    let limit = unsafe { (*state.main).ts.py_recursion_limit };
-    new_record(state.interp, id, u32::try_from(limit).unwrap_or(0))
+    // SAFETY: records are created with the GIL held by the active attachment.
+    let limit = unsafe { (*(*crate::running_thread()).thread()).recursion_limit() };
+    new_record(state.interp, id, limit)
 }
 
-/// Binds `record` to the vm thread state `vm_state` that the calling OS thread runs.
+/// Links a C record to its stable VM attachment.
 ///
 /// # Safety
-/// `record` is a live record.
+/// The record is unbound, `vm_state` is live under its interpreter's GIL and has no record.
 unsafe fn bind_record(record: *mut Record, vm_state: *mut ThreadState) {
     // SAFETY: caller contract.
     unsafe {
+        crate::thread_data_for(vm_state).record = record;
         (*record).vm_state = vm_state;
-        (*record).ts.thread_id = ident();
-        (*record).ts.native_thread_id = native_id();
+        (*record).ts.thread_id = (*vm_state).ident() as c_ulong;
+        (*record).ts.native_thread_id = (*vm_state).native_id() as c_ulong;
         // bound, bound_gilstate
         (*record).ts.status |= 2 | 8;
     }
 }
 
-/// Makes `record` the calling OS thread's attached state (and its own state when it has none).
+/// Marks a record attached to the pthread now running its block.
 ///
 /// # Safety
 /// `record` is a live record the calling thread holds the GIL with.
@@ -549,57 +566,20 @@ unsafe fn attach_record(record: *mut Record) {
         (*record).ts.holds_gil = 1;
         // active
         (*record).ts.status |= 16;
+        remember_record((*(*record).vm_state).serial(), record);
     }
-    ATTACHED.with(|attached| attached.set(record));
-    THIS.with(|this| {
-        if this.get().is_null() {
-            this.set(record);
-        }
-    });
 }
 
-/// Forgets the calling OS thread's attached state.
+/// Marks the calling pthread's record detached, without forgetting its identity.
 ///
 /// # Safety
-/// `record` is the calling thread's attached record.
+/// `record` is this pthread's attached record.
 unsafe fn detach_record(record: *mut Record) {
     // SAFETY: caller contract.
     unsafe {
         (*record).ts.holds_gil = 0;
         (*record).ts.status &= !16;
     }
-    ATTACHED.with(|attached| attached.set(null_mut()));
-}
-
-/// The record of a thread x2 runs under the GIL that has not used the C API yet (made now;
-/// the main thread's is the main record), or null when the calling thread holds no GIL.
-fn adopt_running() -> *mut Record {
-    let Some(state) = state_ptr() else {
-        return null_mut();
-    };
-    let vm_state = gil::current_thread_state();
-    if vm_state.is_null() || !gil::holds_gil() {
-        return null_mut();
-    }
-    // The thread runs the active binding's interpreter (see `thread_runtime`).
-    // SAFETY: the active state is live.
-    sync_thread(unsafe { (*state).binding });
-    let this = THIS.with(Cell::get);
-    // SAFETY: records live until their thread ends; `main` until teardown.
-    let record = unsafe {
-        if !this.is_null() && (*this).vm_state == vm_state {
-            this
-        } else if (*state).main_vm == vm_state.addr() {
-            (*state).main
-        } else {
-            let record = fresh_record();
-            bind_record(record, vm_state);
-            record
-        }
-    };
-    // SAFETY: the calling thread holds the GIL with `vm_state`.
-    unsafe { attach_record(record) };
-    record
 }
 
 /// Unlinks and frees a thread state other than the main one, releasing its dict.
@@ -621,16 +601,11 @@ unsafe fn free_thread_state(tstate: *mut PyThreadState) {
             (*next).prev = prev;
         }
         let record = tstate.cast::<Record>();
-        THIS.with(|this| {
-            if this.get() == record {
-                this.set(null_mut());
-            }
-        });
-        ATTACHED.with(|attached| {
-            if attached.get() == record {
-                attached.set(null_mut());
-            }
-        });
+        if let Some(thread) = NonNull::new((*record).vm_state) {
+            let data = crate::thread_data_for(thread.as_ptr());
+            data.record = null_mut();
+        }
+        forget_record(record);
         drop(Box::from_raw(record));
     }
 }
@@ -646,15 +621,23 @@ unsafe fn clear_thread_state(tstate: *mut PyThreadState) {
     }
 }
 
-/// The end of a thread that ran Python (a thread exit hook, under the GIL, on that thread):
-/// frees its thread state unless it is the main one.
-pub fn thread_exit() {
-    let this = THIS.with(Cell::get);
-    if this.is_null() || this.cast::<PyThreadState>() == main_tstate() {
+/// Releases and unlinks the record before its VM thread leaves the registry.
+pub fn thread_exit(vm: &mut VmThread) {
+    let thread = vm.threads().active();
+    // SAFETY: the block is live under its interpreter's GIL.
+    let Some(data) = (unsafe { crate::existing_thread_data(thread) }) else {
         return;
+    };
+    let record = data.record.cast::<PyThreadState>();
+    if !record.is_null() && record != main_tstate() {
+        {
+            let _scope = CallScope::enter(&mut vm.rt);
+            // SAFETY: the record remains current during callbacks draining this scope.
+            unsafe { clear_thread_state(record) };
+        }
+        // SAFETY: the record belongs to the exiting attachment and cannot outlive it.
+        unsafe { free_thread_state(record) };
     }
-    // SAFETY: the calling thread's own record, freed once here.
-    unsafe { free_thread_state(this.cast()) };
 }
 
 /// Creates the interpreter and main thread states (`docs/contracts/capi.md` §3.2).
@@ -680,33 +663,18 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
         id: vm::interpreters::id_of(vm),
         runtime: null_mut(),
     }));
-    let binding = crate::binding::active();
-    let binding_id = if binding.is_null() {
-        0
-    } else {
-        // SAFETY: the active binding is live; it is the one being initialized.
-        unsafe { (*binding).id }
-    };
-    let main = new_record(interp, 1, vm.rt.th.recursion_limit);
+    let main = new_record(interp, 1, vm.rt.thread().recursion_limit());
     let main_vm = vm.threads().main();
-    // SAFETY: fresh main record; the main vm state lives as long as the interpreter.
+    // SAFETY: the main block is live and unbound to a C record; this thread holds its GIL.
     unsafe {
-        (*main).vm_state = main_vm;
-        (*main).ts.thread_id = vm.main_thread_ident() as c_ulong;
+        bind_record(main, main_vm);
         (*main).ts.gilstate_counter = 1;
-        // initialized, bound, bound_gilstate
-        (*main).ts.status = 1 | 2 | 8;
-        if gil::current_thread_state() == main_vm || gil::current_thread_state().is_null() {
-            (*main).ts.native_thread_id = native_id();
-        }
     }
     let state = Box::into_raw(Box::new(RuntimeState {
         interp,
-        vm: ptr::from_mut(vm),
-        binding: binding_id,
+        interpreter: vm.interpreter_ptr(),
         main,
         gil: Arc::clone(vm.gil()),
-        main_vm: main_vm.addr(),
         holder,
         next_id: 2,
         stacksize: 0,
@@ -715,12 +683,12 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
     // SAFETY: the interpreter state was made above and is not shared yet.
     unsafe { (*interp).runtime = state };
     if vm::interpreters::is_main(vm) {
-        POLL.store((&raw const vm.rt.th.poll).cast_mut(), Ordering::Release);
-        MAIN.store(state, Ordering::Release);
+        MAIN_THREAD.store(main_vm, Ordering::SeqCst);
+        notify_waiting_pending_calls();
+        MAIN.store(state, Ordering::SeqCst);
     }
-    RUNTIME.store(state, Ordering::Release);
+    publish(state);
     crate::binding::set_runtime(state);
-    sync_thread(binding_id);
     if vm.threads().active() == main_vm {
         // SAFETY: the calling thread runs the main thread state under the GIL.
         unsafe { attach_record(main) };
@@ -745,35 +713,72 @@ fn teardown(vm: &mut VmThread) {
             vm.rt.clear_exception();
         }
     }
-    RUNTIME.store(null_mut(), Ordering::Release);
-    crate::binding::set_runtime(null_mut());
     if MAIN.load(Ordering::Acquire) == state {
-        MAIN.store(null_mut(), Ordering::Release);
-        POLL.store(null_mut(), Ordering::Release);
+        MAIN_THREAD.store(null_mut(), Ordering::SeqCst);
+        MAIN.store(null_mut(), Ordering::SeqCst);
     }
-    ATTACHED.with(|attached| attached.set(null_mut()));
-    THIS.with(|this| this.set(null_mut()));
+    publish(null_mut());
+    crate::binding::set_runtime(null_mut());
+    ThreadReaders::synchronize();
+    let closing = vm.threads().active();
     // SAFETY: nothing refers to the state any more; the records and interpreter were
     // allocated by this module and are freed once. C references the dicts hold are leaked with
     // the interpreter, as at CPython's finalization; records of threads still running (daemon
     // threads hang in the GIL) are leaked with their threads.
     unsafe {
         let state = Box::from_raw(state);
-        drop(Box::from_raw(state.main));
+        let mut record = (*state.interp).threads_head.cast::<Record>();
+        while !record.is_null() {
+            let next = (*record).ts.next.cast();
+            let vm_state = (*record).vm_state;
+            if record == state.main || vm_state == closing || vm_state.is_null() {
+                if !vm_state.is_null() {
+                    crate::thread_data_for(vm_state).record = null_mut();
+                }
+                forget_record(record);
+                drop(Box::from_raw(record));
+            }
+            record = next;
+        }
         drop(Box::from_raw(state.interp));
     }
 }
 
-/// The child side of `fork`: the main thread state takes the new thread's ids
-/// (`PyOS_AfterFork_Child`).
-pub fn after_fork_child() {
-    let main = main_tstate();
-    if !main.is_null() {
-        // SAFETY: the main thread state lives until teardown; the child has one thread.
-        unsafe {
-            (*main).thread_id = ident();
-            (*main).native_thread_id = native_id();
+/// Unpublishes the old main poll target before the VM can discard its block in the child.
+pub fn before_fork_threads_reset() {
+    if state_ptr().is_some_and(|state| MAIN.load(Ordering::Acquire) == state) {
+        MAIN_THREAD.store(null_mut(), Ordering::SeqCst);
+    }
+}
+
+/// Promotes the forking pthread's C record and removes the vanished and unbound records.
+pub fn after_fork_child(vm: &VmThread) {
+    let Some(state) = state_ptr() else {
+        return;
+    };
+    let survivor = current_record();
+    // SAFETY: the survivor runs the only pthread left under the new GIL. Vanished records'
+    // VM blocks are already gone; clearing their links lets the record cleanup skip them.
+    unsafe {
+        (*state).main = survivor;
+        (*survivor).ts.thread_id = ident();
+        (*survivor).ts.native_thread_id = native_id();
+        (*survivor).adopted = false;
+        (*survivor).borrowed = false;
+        (*survivor).previous = null_mut();
+        let mut record = (*(*state).interp).threads_head.cast::<Record>();
+        while !record.is_null() {
+            let next = (*record).ts.next.cast();
+            if record != survivor {
+                (*record).vm_state = null_mut();
+                free_thread_state(record.cast());
+            }
+            record = next;
         }
+    }
+    if MAIN.load(Ordering::Acquire) == state {
+        MAIN_THREAD.store(vm.threads().main(), Ordering::SeqCst);
+        notify_waiting_pending_calls();
     }
 }
 
@@ -864,12 +869,19 @@ pub unsafe extern "C" fn PyThreadState_Delete(tstate: *mut PyThreadState) {
     let record = tstate.cast::<Record>();
     // SAFETY: caller contract; the GIL holder unregisters a vm state that is not running.
     unsafe {
-        if (*record).adopted
-            && let Some(vm_state) = NonNull::new((*record).vm_state)
-        {
-            drop((*vm_ptr()).unregister_thread(vm_state));
-        }
+        let vm_state = if (*record).adopted {
+            NonNull::new((*record).vm_state)
+        } else {
+            None
+        };
         free_thread_state(tstate);
+        if let Some(vm_state) = vm_state {
+            let vm = crate::vm();
+            if crate::transfer_thread_work(vm.threads().active(), vm_state.as_ptr()) {
+                vm.rt.thread().request_poll(Thread::POLL_WEAKREF);
+            }
+            drop(vm.unregister_thread(vm_state));
+        }
     }
 }
 
@@ -901,15 +913,13 @@ pub extern "C" fn PyThreadState_DeleteCurrent() {
 /// # Safety
 /// `record` is the calling thread's attached, adopted record.
 unsafe fn end_adopted(record: *mut Record) {
-    // SAFETY: caller contract; the GIL is held until `release_foreign` returns.
+    // SAFETY: the current record and VM are live until `finish` runs the exit hooks.
     unsafe {
         let vm_state = NonNull::new((*record).vm_state).expect("an adopted record is bound");
-        if THIS.with(Cell::get) != record {
-            free_thread_state(record.cast());
-        }
-        ATTACHED.with(|attached| attached.set(null_mut()));
+        let previous = (*record).previous;
         let gil = Arc::clone(&state().gil);
-        vm::threads::finish(&mut *vm_ptr(), vm_state, &gil);
+        vm::threads::finish(crate::vm(), vm_state, &gil);
+        gil::set_current_thread_state(previous);
     }
 }
 
@@ -1052,7 +1062,8 @@ pub extern "C" fn PyInterpreterState_Get() -> *mut PyInterpreterState {
 /// The interpreter state of the main interpreter, or of the current one before the main
 /// interpreter is bound.
 fn main_interpreter() -> *mut PyInterpreterState {
-    let main = MAIN.load(Ordering::Acquire);
+    let _reader = ThreadReaders::enter();
+    let main = MAIN.load(Ordering::SeqCst);
     if main.is_null() {
         return interpreter();
     }
@@ -1214,13 +1225,6 @@ pub extern "C" fn Py_EndInterpreter(_tstate: *mut PyThreadState) {
 // The GIL (`docs/design/threads.md` §12.2)
 // ---------------------------------------------------------------------------------------
 
-/// The native floor of the calling thread's parked range: the innermost driver's (the frames
-/// below it, C code included, hold no heap value the collector must find, vm.md §13).
-fn park_floor() -> usize {
-    // SAFETY: the GIL holder reads its own driver floor.
-    unsafe { (*vm_ptr()).driver_native_sp() }.addr()
-}
-
 /// `PyEval_SaveThread`: releases the GIL; returns the thread state to restore. Other threads
 /// run Python (and collect) until `PyEval_RestoreThread`; the calling thread's suspended x2
 /// frames stay roots.
@@ -1234,8 +1238,11 @@ pub extern "C" fn PyEval_SaveThread() -> *mut PyThreadState {
     // and the record is touched afterwards only by this thread.
     unsafe {
         detach_record(record);
-        let detached = VmThread::detach(vm_ptr(), park_floor());
-        (*record).detached = Some(detached);
+        let vm = crate::vm();
+        let floor = vm.driver_native_sp().addr();
+        let vm = ptr::from_mut(vm);
+        let detached = VmThread::detach(vm, floor);
+        (*record).detached = Some((vm, detached));
     }
     record.cast()
 }
@@ -1257,19 +1264,15 @@ pub unsafe extern "C" fn PyEval_RestoreThread(tstate: *mut PyThreadState) {
         if state.is_null() {
             crate::fatal("PyEval_RestoreThread: the C API is not initialized");
         }
-        sync_thread((*state).binding);
-        if let Some(detached) = (*record).detached.take() {
-            VmThread::attach((*state).vm, detached);
+        if let Some((vm, detached)) = (*record).detached.take() {
+            VmThread::attach(vm, detached);
         } else if (*record).vm_state.is_null() {
-            let gil = Arc::clone(&(*state).gil);
-            let vm_state = vm::threads::adopt_foreign((*state).vm, &gil).unwrap_or_else(|error| {
-                crate::fatal(&format!(
-                    "PyEval_RestoreThread: cannot adopt the thread: {error}"
-                ))
-            });
-            bind_record(record, vm_state.as_ptr());
+            let previous = gil::current_thread_state();
+            let adopted = adopt_foreign(state, "PyEval_RestoreThread");
+            bind_record(record, adopted.as_ptr());
             (*record).adopted = true;
-        } else if ATTACHED.with(Cell::get) != record {
+            (*record).previous = previous;
+        } else if crate::attached_thread() != (*record).vm_state {
             crate::fatal("PyEval_RestoreThread: the thread state is not detached");
         }
         attach_record(record);
@@ -1319,17 +1322,15 @@ pub const extern "C" fn PyEval_ThreadsInitialized() -> c_int {
 /// the calling thread's state (`PyEval_RestoreThread` of the state it released).
 #[unsafe(no_mangle)]
 pub extern "C" fn PyEval_AcquireLock() {
-    let mut this = THIS.with(Cell::get);
-    if this.is_null() {
-        this = adopt_running();
+    if !current_record().is_null() {
+        return;
     }
-    if this.is_null() {
+    let record = cached_record(gil::current_thread_state());
+    if record.is_null() {
         crate::fatal(&format!("PyEval_AcquireLock: {NO_TSTATE}"));
     }
-    if ATTACHED.with(Cell::get) != this {
-        // SAFETY: the calling thread's own record.
-        unsafe { PyEval_RestoreThread(this.cast()) };
-    }
+    // SAFETY: the calling thread's own detached record.
+    unsafe { PyEval_RestoreThread(record.cast()) };
 }
 
 /// `PyEval_ReleaseLock` (removed from the 3.13 API, kept in the stable ABI): releases the GIL
@@ -1366,15 +1367,34 @@ pub extern "C" fn _PyThreadState_Init(_tstate: *mut PyThreadState) {
 /// # Safety
 /// `state` is a live runtime state; `vm_state` is the vm state the calling thread runs in its
 /// interpreter; it does not hold the GIL.
-unsafe fn borrow_gil(state: *mut RuntimeState, vm_state: *mut ThreadState) -> *mut Record {
-    // SAFETY: caller contract; once the GIL is held this thread alone touches the interpreter.
+unsafe fn borrow_gil(state: *mut RuntimeState, vm_state: NonNull<ThreadState>) -> *mut Record {
+    // SAFETY: caller contract; after the take this thread owns the stable attachment again.
     unsafe {
         let gil = Arc::clone(&(*state).gil);
-        gil.take(vm_state);
-        (*(*state).vm).switch_thread(NonNull::new_unchecked(vm_state));
-        let record = adopt_running();
+        gil.take(vm_state.as_ptr());
+        VmThread::activate_thread(vm_state);
+        let record = current_record();
         (*record).borrowed = true;
         record
+    }
+}
+
+/// Takes the GIL and registers a new attachment for this pthread in `state`'s interpreter.
+///
+/// # Safety
+/// `state` and its interpreter are live; any prior attachment on this pthread is parked.
+unsafe fn adopt_foreign(state: *mut RuntimeState, api: &str) -> NonNull<ThreadState> {
+    if gil::holds_gil() {
+        crate::fatal(&format!(
+            "{api}: a different thread state already holds the GIL"
+        ));
+    }
+    // SAFETY: caller contract; the interpreter and its GIL remain live through adoption.
+    unsafe {
+        let gil = Arc::clone(&(*state).gil);
+        vm::threads::adopt_foreign((*state).interpreter, &gil).unwrap_or_else(|error| {
+            crate::fatal(&format!("{api}: cannot adopt the thread: {error}"))
+        })
     }
 }
 
@@ -1383,46 +1403,43 @@ unsafe fn borrow_gil(state: *mut RuntimeState, vm_state: *mut ThreadState) -> *m
 /// with a new one; `PyGILState_LOCKED` when it already held the GIL.
 #[unsafe(no_mangle)]
 pub extern "C" fn PyGILState_Ensure() -> PyGILState_STATE {
-    let Some((state, own)) = thread_runtime() else {
+    let Some(state) = thread_runtime() else {
         crate::fatal("PyGILState_Ensure: the C API is not initialized");
     };
     // SAFETY: a live runtime state.
-    unsafe { ensure_in(state, own) }
+    unsafe { ensure_in(state) }
 }
 
-/// `PyGILState_Ensure` for the interpreter of `state` (its records live on this thread);
-/// `own`: the thread state the calling OS thread runs (if any) is one of that interpreter's.
+/// Ensures the GIL of `state`'s interpreter for this pthread.
 ///
 /// # Safety
-/// `state` is a live runtime state whose binding is the calling thread's [`SLOT`].
-unsafe fn ensure_in(state: *mut RuntimeState, own: bool) -> PyGILState_STATE {
-    let mut this = THIS.with(Cell::get);
-    if this.is_null() {
-        this = adopt_running();
-    }
-    let attached = ATTACHED.with(Cell::get);
-    // SAFETY: records live until their thread ends; the calling thread owns `this`.
+/// `state` is a live runtime state.
+unsafe fn ensure_in(state: *mut RuntimeState) -> PyGILState_STATE {
+    let vm_state = gil::current_thread_state();
+    // SAFETY: the runtime state and this pthread's running or parked VM block are live.
     unsafe {
-        if !this.is_null() && attached == this {
-            (*this).ts.gilstate_counter += 1;
+        let own = thread_interpreter(vm_state) == (*state).interpreter;
+        if gil::holds_gil() {
+            if !own || crate::attached_thread() != vm_state {
+                crate::fatal("PyGILState_Ensure: a different thread state already holds the GIL");
+            }
+            (*current_record()).ts.gilstate_counter += 1;
             return PyGILState_LOCKED;
         }
-        let vm_state = gil::current_thread_state();
-        let record = if !this.is_null() && (*this).detached.is_some() {
-            PyEval_RestoreThread(this.cast());
-            this
-        } else if !vm_state.is_null() && own {
-            borrow_gil(state, vm_state)
+        let record = if own {
+            let this = cached_record(vm_state);
+            if !this.is_null() && (*this).detached.is_some() {
+                PyEval_RestoreThread(this.cast());
+                this
+            } else {
+                borrow_gil(state, NonNull::new_unchecked(vm_state))
+            }
         } else {
-            let gil = Arc::clone(&(*state).gil);
-            let adopted = vm::threads::adopt_foreign((*state).vm, &gil).unwrap_or_else(|error| {
-                crate::fatal(&format!(
-                    "PyGILState_Ensure: cannot adopt the thread: {error}"
-                ))
-            });
+            let adopted = adopt_foreign(state, "PyGILState_Ensure");
             let record = fresh_record();
             bind_record(record, adopted.as_ptr());
             (*record).adopted = true;
+            (*record).previous = vm_state;
             attach_record(record);
             record
         };
@@ -1436,18 +1453,14 @@ unsafe fn ensure_in(state: *mut RuntimeState, own: bool) -> PyGILState_STATE {
 /// and ends an adopted thread's Python when its counter returns to zero.
 #[unsafe(no_mangle)]
 pub extern "C" fn PyGILState_Release(oldstate: PyGILState_STATE) {
-    let this = THIS.with(Cell::get);
-    if this.is_null() {
+    let vm_state = crate::attached_thread();
+    let this = cached_record(vm_state);
+    if this.is_null() || current_record() != this {
         crate::fatal(
-            "PyGILState_Release: auto-releasing thread-state, but no thread-state for this thread",
+            "PyGILState_Release: auto-releasing thread-state, but no current state for this thread",
         );
     }
-    if ATTACHED.with(Cell::get) != this {
-        crate::fatal(&format!(
-            "PyGILState_Release: thread state {this:p} must be current when releasing"
-        ));
-    }
-    // SAFETY: the calling thread's attached record.
+    // SAFETY: the calling thread holds the GIL with its own record and VM block.
     unsafe {
         (*this).ts.gilstate_counter -= 1;
         if (*this).ts.gilstate_counter < 0 {
@@ -1464,34 +1477,29 @@ pub extern "C" fn PyGILState_Release(oldstate: PyGILState_STATE) {
         } else if (*this).borrowed {
             (*this).borrowed = false;
             detach_record(this);
-            // x2's own re-acquisition on this thread takes the GIL back.
-            let _x2_takes_it_back = VmThread::detach(vm_ptr(), park_floor());
+            // The surrounding x2 release still owns its token and original native floor.
+            let floor = (*vm_state).parked_native_floor();
+            let _x2_takes_it_back = VmThread::detach(ptr::from_mut(crate::vm()), floor);
         } else {
             PyEval_SaveThread();
         }
     }
 }
 
-/// `PyGILState_GetThisThreadState`: the calling OS thread's thread state, or null.
+/// `PyGILState_GetThisThreadState`: the calling thread's own record, even if parked.
 #[unsafe(no_mangle)]
 pub extern "C" fn PyGILState_GetThisThreadState() -> *mut PyThreadState {
-    let this = THIS.with(Cell::get);
-    if this.is_null() {
-        adopt_running().cast()
+    if gil::holds_gil() {
+        current()
     } else {
-        this.cast()
+        cached_record(gil::current_thread_state()).cast()
     }
 }
 
-/// `PyGILState_Check`: 1 when the calling thread holds the GIL with its own thread state (also
-/// before the C API is bound).
+/// `PyGILState_Check`: 1 when the calling thread holds its GIL (also before binding).
 #[unsafe(no_mangle)]
 pub extern "C" fn PyGILState_Check() -> c_int {
-    if state_ptr().is_none() {
-        return 1;
-    }
-    let attached = current_record();
-    c_int::from(!attached.is_null() && attached == THIS.with(Cell::get))
+    c_int::from(state_ptr().is_none() || !crate::attached_thread().is_null())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1513,10 +1521,19 @@ struct EnsureToken {
     was_current: bool,
 }
 
-/// True once the interpreter is finalizing (or the C API is gone).
+/// Whether the active binding is finalizing, or `None` when it has no runtime state.
+fn current_finalizing() -> Option<bool> {
+    if !crate::attached_thread().is_null() {
+        // SAFETY: this is the running interpreter's GIL holder.
+        return Some(unsafe { crate::vm() }.is_finalizing());
+    }
+    let _reader = ThreadReaders::enter();
+    // SAFETY: teardown unpublishes runtime states and waits for readers before freeing them.
+    state_ptr().map(|state| unsafe { (*state).gil.finalizing() })
+}
+
 fn finalizing() -> bool {
-    // SAFETY: exported-function contract when initialized.
-    !crate::is_initialized() || unsafe { crate::vm() }.is_finalizing()
+    current_finalizing().unwrap_or(true)
 }
 
 /// `PyInterpreterGuard_FromCurrent`: a guard for the current interpreter;
@@ -1598,20 +1615,17 @@ pub unsafe extern "C" fn PyInterpreterView_Close(view: *mut PyInterpreterView) {
 
 /// Attaches the interpreter thread's state for a `PyThreadState_Ensure*` call.
 fn ensure_token(interp: *mut PyInterpreterState) -> *mut c_void {
-    if interp.is_null() || finalizing() {
+    if interp.is_null() {
         return null_mut();
     }
     // SAFETY: a live interpreter state (the caller's guard or view keeps it).
     let state = unsafe { (*interp).runtime };
-    if state.is_null() {
+    // SAFETY: a non-null state is live under the same guard or view.
+    if state.is_null() || unsafe { (*state).gil.finalizing() } {
         return null_mut();
     }
-    // SAFETY: a live runtime state.
-    let binding = unsafe { (*state).binding };
-    let own = SLOT.with(Cell::get) == binding;
-    sync_thread(binding);
-    // SAFETY: a live runtime state whose records are now the live ones.
-    let was_current = unsafe { ensure_in(state, own) } == PyGILState_LOCKED;
+    // SAFETY: a live runtime state (the caller's guard or view keeps it).
+    let was_current = unsafe { ensure_in(state) } == PyGILState_LOCKED;
     Box::into_raw(Box::new(EnsureToken { was_current })).cast()
 }
 
@@ -1672,14 +1686,15 @@ const LOCKED: u8 = 1;
 /// `_Py_HAS_PARKED`: a waiter sleeps (the inline unlock then calls `PyMutex_Unlock`).
 const HAS_PARKED: u8 = 2;
 
-/// True when a signal is waiting for the interpreter thread (it is the caller).
+/// True when a signal is waiting for the main interpreter's main attachment (the caller).
 fn signal_pending() -> bool {
-    if !on_interpreter_thread() {
+    let _reader = ThreadReaders::enter();
+    let main = MAIN_THREAD.load(Ordering::SeqCst);
+    if main.is_null() || main != gil::current_thread_state() {
         return false;
     }
-    let poll = POLL.load(Ordering::Acquire);
-    // SAFETY: the poll word lives as long as the interpreter, which outlives the C API.
-    !poll.is_null() && unsafe { (*poll).load(Ordering::Relaxed) } & Thread::POLL_SIGNAL != 0
+    // SAFETY: the reader keeps the published block alive across the load.
+    unsafe { (*(*main).thread()).pending_poll() & Thread::POLL_SIGNAL != 0 }
 }
 
 /// Acquires the one-byte lock `bits`: waits forever when `timeout` is `None`; with
@@ -2159,15 +2174,24 @@ pub extern "C" fn Py_AddPendingCall(
         queue.push_back((func, arg as usize));
         PENDING_LEN.store(queue.len(), Ordering::Release);
     }
-    let poll = POLL.load(Ordering::Acquire);
-    if !poll.is_null() {
-        // Due at once, inside JIT traces too: when another thread queues a call depends on
-        // the OS, never on the allocator's schedule.
-        let bits = Thread::POLL_WEAKREF | Thread::POLL_QUEUES_DUE;
-        // SAFETY: the poll word lives as long as the interpreter.
-        unsafe { (*poll).fetch_or(bits, Ordering::Relaxed) };
-    }
+    notify_main(Thread::POLL_PENDING_CALL);
     0
+}
+
+/// Re-arms pending work when the main attachment is first published or changes after fork.
+pub fn notify_waiting_pending_calls() {
+    if has_pending_calls() {
+        notify_main(Thread::POLL_PENDING_CALL);
+    }
+}
+
+fn notify_main(bits: u32) {
+    let _reader = ThreadReaders::enter();
+    let main = MAIN_THREAD.load(Ordering::SeqCst);
+    if !main.is_null() {
+        // SAFETY: the reader keeps the published block alive across the request.
+        unsafe { (*(*main).thread()).request_poll(bits) };
+    }
 }
 
 /// Runs the calls queued when it starts; stops at the first failure (-1, the exception left
@@ -2207,14 +2231,8 @@ pub fn run_pending_calls(rt: &mut Rt) {
         return;
     }
     if !on_interpreter_thread() {
-        // CPython runs pending calls on the main thread only: ask again for its next poll.
-        if !PENDING
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-        {
-            rt.th.request_poll(Thread::POLL_WEAKREF);
-        }
+        // CPython runs pending calls on the main thread only.
+        notify_main(Thread::POLL_PENDING_CALL);
         return;
     }
     while make_pending_calls(rt) < 0 {
@@ -2226,7 +2244,7 @@ pub fn run_pending_calls(rt: &mut Rt) {
 /// with the exception of the first call that failed.
 #[unsafe(no_mangle)]
 pub extern "C" fn Py_MakePendingCalls() -> c_int {
-    if !on_interpreter_thread() {
+    if !on_interpreter_thread() || crate::attached_thread().is_null() {
         return 0;
     }
     // SAFETY: exported-function contract.
@@ -2290,7 +2308,7 @@ pub const extern "C" fn Py_LeaveRecursiveCall() {}
 #[unsafe(no_mangle)]
 pub extern "C" fn Py_GetRecursionLimit() -> c_int {
     // SAFETY: exported-function contract.
-    c_int::try_from(unsafe { crate::rt() }.th.recursion_limit).unwrap_or(c_int::MAX)
+    c_int::try_from(unsafe { crate::rt() }.thread().recursion_limit()).unwrap_or(c_int::MAX)
 }
 
 /// `Py_SetRecursionLimit`: sets the recursion limit without `sys.setrecursionlimit`'s checks
@@ -2298,8 +2316,7 @@ pub extern "C" fn Py_GetRecursionLimit() -> c_int {
 #[unsafe(no_mangle)]
 pub extern "C" fn Py_SetRecursionLimit(limit: c_int) {
     // SAFETY: exported-function contract.
-    let rt = unsafe { crate::rt() };
-    rt.th.recursion_limit = u32::try_from(limit.max(1)).unwrap_or(1);
+    unsafe { crate::vm() }.set_recursion_limit(u32::try_from(limit.max(1)).unwrap_or(1));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2682,8 +2699,7 @@ pub extern "C" fn Py_IsInitialized() -> c_int {
 /// `Py_IsFinalizing`: 1 once the interpreter's exit hooks have run.
 #[unsafe(no_mangle)]
 pub extern "C" fn Py_IsFinalizing() -> c_int {
-    // SAFETY: exported-function contract when initialized.
-    c_int::from(crate::is_initialized() && unsafe { crate::vm() }.is_finalizing())
+    c_int::from(current_finalizing().unwrap_or(false))
 }
 
 /// `Py_FinalizeEx`: 0 without finalizing (the interpreter that runs the extension finalizes

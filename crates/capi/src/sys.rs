@@ -587,6 +587,7 @@ pub unsafe extern "C" fn PySys_AddAuditHook(
         state.modules.previous_audit = previous;
         vm.set_audit_hook(Some(run_audit_hooks));
     }
+    vm.mark_audit_callbacks();
     0
 }
 

@@ -2241,6 +2241,8 @@ pub unsafe extern "C" fn PyFunction_SetVectorcall(func: *mut PyObject, vectorcal
         let receiver = objects::tuple::from_slice(rt, &[function.value(rt), address])?;
         let callee = descr::new_native_function(rt, &C_VECTORCALL, receiver)?;
         let shown = function.shown_code();
+        // Restoring the Python entry later must not leave an active frame unlinked.
+        vm::code::prepare(vm, shown)?;
         vm::code::new_vectorcall_trampoline(vm, shown, callee)
     })();
     match made {

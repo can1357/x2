@@ -190,7 +190,7 @@ struct RawMemory {
 // SAFETY: the payload holds no GC values; its drop frees only Rust-owned vectors.
 unsafe impl NativeObject for RawMemory {}
 
-static RAW_PROCS: BufferProcs = BufferProcs { get: raw_export };
+static RAW_PROCS: BufferProcs = BufferProcs::new(raw_export);
 
 /// `BufferProcs::get` of raw memory: describes the C memory as given.
 unsafe fn raw_export(rt: &mut Rt, value: Value, _flags: BufferFlags) -> PyResult<BufferExport> {

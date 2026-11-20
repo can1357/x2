@@ -16,7 +16,7 @@ use core::ffi::{CStr, c_char, c_int, c_ulong};
 use core::mem::offset_of;
 use core::ptr::{self, NonNull, null_mut};
 
-use abi::{RootRange, Value};
+use abi::{Value, rooted};
 use objects::structseq::{self, StructSeqField, StructSeqSpec};
 use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Exc, Gc, PyResult, Raised, Rt, Type};
@@ -284,7 +284,7 @@ unsafe fn bind_with(rt: &mut Rt, op: *mut PyObject, unshared: bool) -> PyResult<
         }
     };
     let plain = if length == 0 {
-        Ok(rt.consts.empty_tuple)
+        Ok(rt.shared().consts.empty_tuple)
     } else {
         // SAFETY: forwarded caller contract.
         unsafe { plain_items(rt, op, length, unshared) }
@@ -309,20 +309,8 @@ unsafe fn plain_items(
     length: usize,
     unshared: bool,
 ) -> PyResult<Value> {
-    // Shapes, scalar pairs and argument tuples are short: their values stay on the stack.
-    let mut inline = [Value::NONE; 8];
-    let mut spilled = Vec::new();
-    let values: &mut [Value] = if length <= inline.len() {
-        &mut inline[..length]
-    } else {
-        spilled.resize(length, Value::NONE);
-        &mut spilled
-    };
-    let mut roots = RootRange::new(values.as_ptr(), length);
-    // SAFETY: `roots` and `values` stay put until unlinked below on every path.
-    unsafe { rt.th.link_roots(&raw mut roots) };
-    let result = (|| {
-        for (index, slot) in values.iter_mut().enumerate() {
+    rooted(rt, length, |rt, values| {
+        for (index, slot) in values.cells().iter().enumerate() {
             // SAFETY: `index < ob_size` slots exist.
             let item = unsafe { items(op).add(index).read() };
             if item.is_null() {
@@ -333,7 +321,7 @@ unsafe fn plain_items(
             }
             // SAFETY: a valid item object owned by the tuple, which is freed with it when
             // `unshared` and the item is only the tuple's.
-            *slot = match unshared
+            let value = match unshared
                 .then(|| unsafe { mirror::unshared_copy(item) })
                 .flatten()
             {
@@ -342,12 +330,10 @@ unsafe fn plain_items(
                 // SAFETY: as above.
                 None => unsafe { mirror::value(rt, item) }?,
             };
+            slot.set(value);
         }
         tuple::from_slice(rt, values)
-    })();
-    // SAFETY: linked above.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
-    result
+    })
 }
 
 /// `KindOps::clear`: releases the item references.
@@ -406,7 +392,7 @@ unsafe fn alloc_primary(
 
 /// A new reference to the empty tuple.
 unsafe fn empty(rt: &mut Rt) -> *mut PyObject {
-    let value = rt.consts.empty_tuple;
+    let value = rt.shared().consts.empty_tuple;
     // SAFETY: after init.
     unsafe { mirror::new_ref(rt, value) }
 }
@@ -449,7 +435,7 @@ pub(crate) unsafe fn from_borrowed(rt: &mut Rt, values: &[*mut PyObject]) -> *mu
 /// After init, on the interpreter thread.
 pub(crate) unsafe fn from_values(rt: &mut Rt, values: &[Value]) -> PyResult<*mut PyObject> {
     if values.is_empty() {
-        let value = rt.consts.empty_tuple;
+        let value = rt.shared().consts.empty_tuple;
         // SAFETY: forwarded caller contract.
         return unsafe { mirror::try_new_ref(rt, value) };
     }

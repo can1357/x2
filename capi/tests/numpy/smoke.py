@@ -1,4 +1,5 @@
 """numpy smoke test: run under x2 and under CPython with a PyPI numpy; outputs must match."""
+import gc
 import numpy as np
 
 def show(label, func):
@@ -78,3 +79,28 @@ def subinterpreter():
 
 
 show("subinterpreter", subinterpreter)
+
+
+def scalar_identity(dtype, value):
+    # These NumPy scalars have the same C layout as their Python base type.
+    # The object array then owns their C references, even after Python drops
+    # its locals. Reading an object slot must return the same scalar, not a copy.
+    native = np.array([value, value], dtype=dtype)
+    first, second = native[0], native[1]
+    owned = np.empty(2, dtype=object)
+    owned[0] = first
+    owned[1] = second
+    assert owned[0] is first and owned[1] is second
+    identities = (id(first), id(second))
+    del first, second
+    gc.collect()
+    first, second = owned[0], owned[1]
+    assert type(first) is type(second) is dtype
+    assert first == second and first is not second
+    assert (id(first), id(second)) == identities
+    assert owned[0] is first and owned[1] is second
+
+
+scalar_identity(np.float64, 1.25)
+scalar_identity(np.complex128, 1.25 + 2j)
+print("scalar identity -> preserved")

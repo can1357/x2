@@ -20,21 +20,21 @@ use capi::getargs::{
 use capi::{mirror, refcnt};
 use objects::string::{self, Str};
 use objects::{Gc, Rt, bytes, dict, repr, tuple};
-use vm::{VmConfig, VmThread};
+use vm::{Interpreter, VmConfig};
 
 /// One C API interpreter per process: tests take turns.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn interpreter() -> Box<VmThread> {
-    let mut vm = VmThread::new(VmConfig {
+fn interpreter() -> Box<Interpreter> {
+    let mut interp = Interpreter::new(VmConfig {
         hash_seed: Some(0),
         native_stack_bytes: 1 << 20,
         stack_bytes: 1 << 20,
         ..VmConfig::default()
     })
     .expect("interpreter starts");
-    capi::init(&mut vm).expect("the C API binds");
-    vm
+    capi::init(interp.main_context_mut()).expect("the C API binds");
+    interp
 }
 
 /// `repr()` of a new reference, which is released.
@@ -75,7 +75,8 @@ fn text(rt: &mut Rt, value: &str) -> Value {
 #[test]
 fn build_value_covers_scalars_containers_and_errors() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -153,7 +154,8 @@ fn build_value_covers_scalars_containers_and_errors() {
 #[test]
 fn parse_tuple_converts_units_and_reports_cpython_messages() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -256,7 +258,8 @@ fn parse_tuple_converts_units_and_reports_cpython_messages() {
 #[test]
 fn keyword_parsing_matches_cpython() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     let kwlist: [*const c_char; 5] = [
         c"".as_ptr(),
@@ -323,7 +326,8 @@ fn keyword_parsing_matches_cpython() {
 #[test]
 fn format_functions_follow_cpython() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -390,7 +394,8 @@ fn format_functions_follow_cpython() {
 #[test]
 fn format_calls_unpack_a_single_tuple() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {

@@ -72,9 +72,17 @@ static PyType_Spec meth_spec = {
     "t_percall.Meth", sizeof(Meth), 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, meth_slots,
 };
 
-/* A second type with the generic lookup, whose methods do not apply to Meth instances. */
+static PyObject *
+other_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
+{
+    return PyLong_FromSsize_t(nargs);
+}
+
+/* This explicitly installs the default getter (distinct from inheriting object). */
 static PyMethodDef other_methods[] = {
     {"hit", meth_hit, METH_NOARGS, NULL},
+    {"echo", meth_echo, METH_O, NULL},
+    {"fast", _PyCFunction_CAST(other_fast), METH_FASTCALL, NULL},
     {NULL},
 };
 
@@ -85,7 +93,7 @@ static PyType_Slot other_slots[] = {
 };
 
 static PyType_Spec other_spec = {
-    "t_percall.Other", sizeof(Meth), 0, Py_TPFLAGS_DEFAULT, other_slots,
+    "t_percall.Other", sizeof(Meth), 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, other_slots,
 };
 
 /* Looks `name` up on `obj` from C and keeps the result: what C sees of it. */
@@ -204,6 +212,17 @@ static PyObject *
 va_same(PyObject *self, PyObject *args)
 {
     return Py_NewRef(args);
+}
+
+/* PyObject_Call can pass this caller-owned tuple (and keyword dict) straight to a C builtin. */
+static PyObject *
+call_tuple(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 2 && nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "call_tuple expects a callable, args and optional kwargs");
+        return NULL;
+    }
+    return PyObject_Call(args[0], args[1], nargs == 3 ? args[2] : NULL);
 }
 
 /* Unique while the call runs, as CPython makes it. */
@@ -363,6 +382,59 @@ counts(PyObject *self, PyObject *unused)
     return Py_BuildValue("(ll)", allocs, deallocs);
 }
 
+/* ---- Python operators dispatched to C slots ------------------------------------------ */
+
+static PyObject *
+numeric_add(PyObject *a, PyObject *b)
+{
+    if (PyCallable_Check(b)) {
+        return PyObject_CallOneArg(b, a);
+    }
+    if (PyLong_Check(a)) {
+        return PyUnicode_FromString("C reflected");
+    }
+    if (PyLong_Check(b)) {
+        if (PyLong_AsLong(b) == 13) {
+            PyErr_SetString(PyExc_ArithmeticError, "C add raised");
+            return NULL;
+        }
+        if (PyErr_Occurred()) {
+            return NULL;
+        }
+        return PyUnicode_FromString("C add");
+    }
+    if (Py_TYPE(a) == Py_TYPE(b)) {
+        return PyUnicode_FromString("C pair");
+    }
+    Py_RETURN_NOTIMPLEMENTED;
+}
+
+static PyObject *
+numeric_neg(PyObject *self)
+{
+    return PyUnicode_FromString("C neg");
+}
+
+static PyObject *
+numeric_compare(PyObject *a, PyObject *b, int op)
+{
+    if (op == Py_LT && PyLong_Check(b)) {
+        return PyUnicode_FromString("C less");
+    }
+    Py_RETURN_NOTIMPLEMENTED;
+}
+
+static PyType_Slot numeric_slots[] = {
+    {Py_nb_add, numeric_add},
+    {Py_nb_negative, numeric_neg},
+    {Py_tp_richcompare, numeric_compare},
+    {0, NULL},
+};
+
+static PyType_Spec numeric_spec = {
+    "t_percall.Numeric", sizeof(PyObject), 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, numeric_slots,
+};
+
 /* ---- a buffer C holds across Python code -------------------------------------------- */
 
 static Py_buffer held_view;
@@ -458,6 +530,7 @@ static PyMethodDef methods[] = {
     {"va_kept", va_kept, METH_NOARGS, NULL},
     {"va_is_kept", va_is_kept, METH_O, NULL},
     {"va_same", va_same, METH_VARARGS, NULL},
+    {"call_tuple", _PyCFunction_CAST(call_tuple), METH_FASTCALL, NULL},
     {"va_unique", va_unique, METH_VARARGS, NULL},
     {"va_callback", va_callback, METH_VARARGS, NULL},
     {"va_kw", _PyCFunction_CAST(va_kw), METH_VARARGS | METH_KEYWORDS, NULL},
@@ -484,7 +557,11 @@ exec_module(PyObject *module)
         return -1;
     }
     PyObject *counted = PyType_FromModuleAndSpec(module, &counted_spec, NULL);
-    return PyModule_Add(module, "Counted", counted);
+    if (counted == NULL || PyModule_Add(module, "Counted", counted) < 0) {
+        return -1;
+    }
+    PyObject *numeric = PyType_FromModuleAndSpec(module, &numeric_spec, NULL);
+    return PyModule_Add(module, "Numeric", numeric);
 }
 
 static PyModuleDef_Slot slots[] = {

@@ -126,9 +126,28 @@ Most of the gap was bookkeeping around objects whose life CPython ends at once:
     stays valid while the count is raised: the memoryview refuses `release()` (and the `with`
     exit) with CPython's `BufferError`, its own export keeps the exporter under it pinned, and
     `view->obj`'s counted reference keeps the memoryview alive (a root) through collections;
-    `PyBuffer_Release` lowers the count. `array.array` keeps the generic export (two `Rc`
-    leases and the shape/stride vectors per acquisition in `builtins::stdlib::array::export`):
-    a direct fill needs an exporter hook outside the C API.
+    `PyBuffer_Release` lowers the count.
+18. **Buffers of `array.array`**: `PyObject_GetBuffer` uses an optional `BufferProcs` hook
+    for exact static native providers of writable, one-dimensional contiguous buffers. Like
+    CPython it points the requested shape at the array's element count, the stride at the
+    view's `itemsize`, and the format at a static string. The view's counted reference roots
+    the array and the tagged pointer in `internal` identifies the one counter to lower on
+    release. No hold or lease allocation is needed. The ordinary provider, used by memoryview
+    and by native subclasses without an override, uses one shared lease on the same counter
+    and stores the shape, stride and static format without allocating them.
+19. **Forward operators, method calls and allocation**: unary, binary and rich comparison
+    wrappers dispatch directly to their C signature from the resolved slot, with counted
+    argument references and result conversion inside the thread's `CallScope`. Binary operand
+    selection and the receiver check still honour Python overrides, reflected priority and
+    `NotImplemented`. `LOAD_METHOD` can use the unbound method descriptor when the resolved
+    `__getattribute__` wraps exactly `PyObject_GenericGetAttr` and the instance doesn't shadow
+    it; an extension's own attribute hook still runs. `METH_O` needs no argument vector and a
+    C-to-C `PyObject_Call` of a bound varargs builtin passes the caller's tuple and keyword
+    dict directly. For `tp_new`, `tp_init` and `tp_call`, newly packed argument tuples start
+    C-primary like §12. `PyType_GenericNew` goes directly to the installed `tp_alloc`;
+    generic allocation with the stock OBJ allocator writes the final head in one pass, while
+    custom allocators and debug hooks retain the raw-block path. A native result creates its
+    companion without checking whether the native block can be discarded as a temporary.
 
 ## Consequences
 

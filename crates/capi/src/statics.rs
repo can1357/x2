@@ -33,8 +33,8 @@ pub struct StaticLong {
 }
 
 impl StaticLong {
-    /// A static int object of value `value` (|value| < 2**30), type set by [`init`].
-    const fn new(value: i64) -> Self {
+    /// A static int or bool, with the small-int bit set only for cached ints.
+    const fn new(value: i64, small_int: bool) -> Self {
         let (tag, digit) = if value == 0 {
             (1, 0)
         } else if value > 0 {
@@ -44,7 +44,7 @@ impl StaticLong {
         };
         Self {
             ob_base: STATIC_HEAD,
-            lv_tag: tag,
+            lv_tag: tag | ((small_int as usize) << 2),
             ob_digit: digit,
         }
     }
@@ -77,18 +77,18 @@ pub static mut _Py_EllipsisObject: PyObject = STATIC_HEAD;
 
 /// `Py_True`.
 #[unsafe(no_mangle)]
-pub static mut _Py_TrueStruct: StaticLong = StaticLong::new(1);
+pub static mut _Py_TrueStruct: StaticLong = StaticLong::new(1, false);
 
 /// `Py_False`.
 #[unsafe(no_mangle)]
-pub static mut _Py_FalseStruct: StaticLong = StaticLong::new(0);
+pub static mut _Py_FalseStruct: StaticLong = StaticLong::new(0, false);
 
 /// The static ints −5…1024.
 static mut SMALL_INTS: [StaticLong; SMALL_COUNT] = {
-    let mut ints = [const { StaticLong::new(0) }; SMALL_COUNT];
+    let mut ints = [const { StaticLong::new(0, true) }; SMALL_COUNT];
     let mut index = 0;
     while index < SMALL_COUNT {
-        ints[index] = StaticLong::new(index as i64 + SMALL_MIN);
+        ints[index] = StaticLong::new(index as i64 + SMALL_MIN, true);
         index += 1;
     }
     ints
@@ -225,9 +225,9 @@ pub unsafe extern "C" fn Py_GetConstantBorrowed(constant_id: c_uint) -> *mut PyO
         4 => return not_implemented(),
         5 => return small_int(0).unwrap_or_else(null_mut),
         6 => return small_int(1).unwrap_or_else(null_mut),
-        7 => rt.consts.empty_str,
-        8 => rt.consts.empty_bytes,
-        9 => rt.consts.empty_tuple,
+        7 => rt.shared().consts.empty_str,
+        8 => rt.shared().consts.empty_bytes,
+        9 => rt.shared().consts.empty_tuple,
         _ => {
             let _raised = rt.raise(Exc::SystemError, "bad argument to internal function");
             return null_mut();

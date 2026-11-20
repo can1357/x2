@@ -34,22 +34,22 @@ use capi::tracemalloc::{PyTraceMalloc_Track, PyTraceMalloc_Untrack};
 use objects::string;
 use objects::typeops::{self, ForeignTypeSpec};
 use objects::{BuiltinType, CObject, Exc, Gc, InstanceLayout, Rt, TypeFlags, cobject, dict};
-use vm::{VmConfig, VmThread};
+use vm::{Interpreter, VmConfig};
 
 /// One C API interpreter per process: tests take turns.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 /// A deterministic interpreter bound to the C API.
-fn interpreter() -> Box<VmThread> {
-    let mut vm = VmThread::new(VmConfig {
+fn interpreter() -> Box<Interpreter> {
+    let mut interp = Interpreter::new(VmConfig {
         hash_seed: Some(0),
         native_stack_bytes: 1 << 20,
         stack_bytes: 1 << 20,
         ..VmConfig::default()
     })
     .expect("interpreter starts");
-    capi::init(&mut vm).expect("the C API binds");
-    vm
+    capi::init(interp.main_context_mut()).expect("the C API binds");
+    interp
 }
 
 /// Deallocations run by [`thing_dealloc`].
@@ -281,7 +281,8 @@ fn allocator_hooks_wrap_each_domain() {
 #[test]
 fn object_blocks_count_as_external_heap_memory() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let before = vm.rt.heap().stats().external_bytes;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -328,7 +329,8 @@ fn object_blocks_count_as_external_heap_memory() {
 #[test]
 fn init_makes_native_objects_and_foreign_memory_immortal() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let tp = bind_thing(&mut vm.rt);
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -366,7 +368,8 @@ fn init_makes_native_objects_and_foreign_memory_immortal() {
 #[test]
 fn gc_objects_track_once_and_negative_sizes_are_bad_calls() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let tp = bind_thing(&mut vm.rt);
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -403,7 +406,8 @@ fn gc_objects_track_once_and_negative_sizes_are_bad_calls() {
 #[test]
 fn generic_alloc_zeroes_tracks_and_finalizes_once() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let tp = bind_thing(&mut vm.rt);
     DEALLOCS.store(0, Ordering::SeqCst);
     FINALIZES.store(0, Ordering::SeqCst);
@@ -443,7 +447,8 @@ fn generic_alloc_zeroes_tracks_and_finalizes_once() {
 #[test]
 fn collector_switches_and_collect_keeps_the_pending_exception() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
         assert_eq!(PyGC_IsEnabled(), 1);
@@ -478,13 +483,14 @@ unsafe extern "C" fn count_lists(op: *mut PyObject, _arg: *mut c_void) -> c_int 
 #[test]
 fn visit_objects_stops_when_the_callback_returns_zero() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let lists: Vec<Value> = (0..3)
         .map(|_| objects::list::from_slice(&mut vm.rt, &[]).expect("list"))
         .collect();
     let mut roots = abi::RootRange::new(lists.as_ptr(), lists.len());
     // SAFETY: `lists` stays in place until unlinked.
-    unsafe { vm.rt.th.link_roots(&raw mut roots) };
+    unsafe { vm.rt.thread_mut().link_roots(&raw mut roots) };
     VISITED.store(0, Ordering::SeqCst);
     VISIT_LIMIT.store(2, Ordering::SeqCst);
     // SAFETY: the C API is bound to this interpreter on this thread.
@@ -492,5 +498,5 @@ fn visit_objects_stops_when_the_callback_returns_zero() {
     assert_eq!(VISITED.load(Ordering::SeqCst), 2);
     assert!(vm.rt.heap().automatic_collection());
     // SAFETY: linked above.
-    unsafe { vm.rt.th.unlink_roots(&raw mut roots) };
+    unsafe { vm.rt.thread_mut().unlink_roots(&raw mut roots) };
 }

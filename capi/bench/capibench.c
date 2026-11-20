@@ -371,6 +371,42 @@ static PyType_Spec gc_spec = {
     "capibench.Gc", sizeof(Obj), 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC, gc_slots,
 };
 
+/* Isolate the default C getter and operator-slot bridge from the extension's work. */
+static PyObject *
+obj_add(PyObject *left, PyObject *right)
+{
+    return Py_NewRef(left);
+}
+
+static PyObject *
+obj_negative(PyObject *op)
+{
+    return Py_NewRef(op);
+}
+
+static PyObject *
+obj_richcompare(PyObject *left, PyObject *right, int op)
+{
+    if (op == Py_EQ) {
+        return PyBool_FromLong(left == right);
+    }
+    Py_RETURN_NOTIMPLEMENTED;
+}
+
+static PyType_Slot generic_slots[] = {
+    {Py_tp_dealloc, plain_dealloc},
+    {Py_tp_methods, obj_methods},
+    {Py_tp_getattro, PyObject_GenericGetAttr},
+    {Py_nb_add, obj_add},
+    {Py_nb_negative, obj_negative},
+    {Py_tp_richcompare, obj_richcompare},
+    {0, NULL},
+};
+
+static PyType_Spec generic_spec = {
+    "capibench.Generic", sizeof(Obj), 0, Py_TPFLAGS_DEFAULT, generic_slots,
+};
+
 /* ---- module -------------------------------------------------------------------------- */
 
 static PyMethodDef methods[] = {
@@ -402,7 +438,11 @@ exec_module(PyObject *module)
         return -1;
     }
     PyObject *gc = PyType_FromModuleAndSpec(module, &gc_spec, NULL);
-    return PyModule_Add(module, "Gc", gc);
+    if (PyModule_Add(module, "Gc", gc) < 0) {
+        return -1;
+    }
+    PyObject *generic = PyType_FromModuleAndSpec(module, &generic_spec, NULL);
+    return PyModule_Add(module, "Generic", generic);
 }
 
 static PyModuleDef_Slot slots[] = {

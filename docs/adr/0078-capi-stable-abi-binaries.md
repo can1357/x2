@@ -72,18 +72,22 @@ compiles into its code:
    multiarch tag) names the tagged stable-ABI suffix as in CPython; `ABI_THREAD = ''` and
    `ALT_SOABI = 0` are CPython's GIL-build values.
 7. **Installer tags (Nov 17, decided with Main).** x2 runs CPython's standard library in
-   place, so the pip wheel `ensurepip` bundles is the oracle's file, and `packaging`'s
-   `sys_tags()`/`generic_tags()` (which pip's `get_supported()` calls) offer `abi3` only to
-   interpreter `cp`. `tools/build_pip_wheel.py` regenerates that wheel into `target/wheels`
-   with one patch to `pip/_vendor/packaging/tags.py:generic_tags`, kept as text in the script:
+   place, so the pip wheel `ensurepip` bundles is the oracle's file. Stock pip's
+   `get_supported()` uses its vendored `generic_tags()` for x2, not `sys_tags()`; only
+   the CPython branch offers `abi3` tags. `tools/build_pip_wheel.py` regenerates that wheel
+   into `target/wheels` with one patch to `pip/_vendor/packaging/tags.py:generic_tags`:
    for the running x2 (`sys.implementation.name == 'x2'`, interpreter `x2315`) it yields
    `cp314-abi3-<platform>` … `cp32-abi3-<platform>` between `x2315-x2_315_<multiarch>` and
    `x2315-none`, the place `cpython_tags` gives them; never `abi3t`, and not `cp315-abi3`:
    wheels tagged `cp315-abi3.abi3t` ship only `.abi3t.so` binaries (cryptography 50.0.2),
-   which x2 refuses, so pip takes the same release's `cp311-abi3` wheel. The RECORD entry is
-   rehashed; the script is pinned to the bundled pip version and stops when the oracle's pip
-   changes. x2's `_sysconfigdata` sets `WHEEL_PKG_DIR` (CPython's distribution hook, which
-   `ensurepip` prefers over `_bundled`) to `target/wheels` only when a `pip-*.whl` is there,
+   which were refused at this decision. ADR 0123 subsequently admitted `.abi3t` files,
+   but the newer wheel family is not installer-qualified; pip still takes the `cp311-abi3`
+   wheel. The RECORD entry is
+   rehashed. The script accepts only the reviewed oracle bundles, pip 26.2.2 on macOS
+   (vendored packaging 26.2) and pip 26.3 on Linux (vendored packaging 26.3), and checks
+   that the patch matches exactly once before writing. x2's `_sysconfigdata` sets
+   `WHEEL_PKG_DIR` (CPython's distribution hook, which `ensurepip` prefers over `_bundled`)
+   to `target/wheels` only when a `pip-*.whl` is there,
    so `x2 -m venv` installs the patched pip, and stock pip otherwise. No binary is committed.
    Open: the upstream route, a `packaging` change letting a non-CPython interpreter declare
    that it loads CPython's stable ABI (for example through `sys.implementation`), without

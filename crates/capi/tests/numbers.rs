@@ -29,13 +29,13 @@ use capi::number::{
 use capi::{mirror, refcnt};
 use objects::string::{self, Str};
 use objects::{Gc, Rt, int};
-use vm::{VmConfig, VmThread};
+use vm::{Interpreter, VmConfig};
 
 /// One C API interpreter per process: tests take turns.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn interpreter(gc_stress: bool) -> Box<VmThread> {
-    let mut vm = VmThread::new(VmConfig {
+fn interpreter(gc_stress: bool) -> Box<Interpreter> {
+    let mut interp = Interpreter::new(VmConfig {
         hash_seed: Some(0),
         native_stack_bytes: 1 << 20,
         stack_bytes: 1 << 20,
@@ -43,8 +43,8 @@ fn interpreter(gc_stress: bool) -> Box<VmThread> {
         ..VmConfig::default()
     })
     .expect("interpreter starts");
-    capi::init(&mut vm).expect("the C API binds");
-    vm
+    capi::init(interp.main_context_mut()).expect("the C API binds");
+    interp
 }
 
 /// The pending exception's `str()`, cleared.
@@ -71,7 +71,8 @@ fn big(rt: &mut Rt, text: &str) -> Value {
 #[test]
 fn long_conversions_follow_cpython() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -139,7 +140,8 @@ fn long_conversions_follow_cpython() {
 #[test]
 fn native_bytes_and_digit_export_round_trip() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -195,9 +197,35 @@ fn native_bytes_and_digit_export_round_trip() {
 }
 
 #[test]
+fn c_primary_long_rejects_digits_outside_requested_extent() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
+    let rt = &mut vm.rt;
+    // SAFETY: the C API is bound, the raw allocation holds one initialized digit and the tag.
+    unsafe {
+        let exemplar = PyLong_FromLong(0);
+        let tp = (*exemplar).ob_type;
+        let raw = capi::mem::PyObject_Calloc(1, 28).cast::<PyObject>();
+        assert!(!raw.is_null());
+        let op = capi::alloc::PyObject_Init(raw, tp);
+        assert_eq!(op, raw);
+        // The size-class block is physically rounded, so checking only the class would
+        // mistakenly accept this tag's second digit in the allocator's padding.
+        op.cast::<u8>().add(16).cast::<usize>().write(2 << 3);
+        op.cast::<u8>().add(24).cast::<u32>().write(17);
+        assert!(mirror::value(rt, op).is_err());
+        assert_eq!(take_message(rt), "invalid C int payload");
+        refcnt::decref(op);
+        refcnt::decref(exemplar);
+    }
+}
+
+#[test]
 fn strings_parse_like_cpython() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -252,7 +280,8 @@ fn strings_parse_like_cpython() {
 #[test]
 fn float_mirrors_and_packing() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -319,7 +348,8 @@ fn complex_arithmetic_sets_errno() {
 #[test]
 fn number_protocol_dispatches() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(true);
+    let mut interp = interpreter(true);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {

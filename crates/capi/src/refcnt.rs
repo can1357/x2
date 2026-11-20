@@ -14,6 +14,8 @@
 use core::ffi::{CStr, c_char, c_int};
 use core::ptr::NonNull;
 
+use objects::Rt;
+
 use crate::ffi::{_Py_IMMORTAL_INITIAL_REFCNT, Py_ssize_t, PyObject, PyTypeObject, PyVarObject};
 use crate::mirror::{self, HEAD_TAG_OBJECT, HEAD_TAG_RAW, MirrorFlags};
 use crate::statics;
@@ -74,13 +76,29 @@ pub const unsafe fn incref(op: *mut PyObject) {
 pub unsafe fn decref(op: *mut PyObject) {
     // SAFETY: forwarded caller contract.
     unsafe {
-        if is_immortal(op) {
+        let current = count(op);
+        if (current as i32) < 0 {
             return;
         }
-        let current = count(op) - 1;
-        set_count(op, current);
-        if current == 0 {
+        set_count(op, current - 1);
+        if current == 1 {
             _Py_Dealloc(op);
+        }
+    }
+}
+
+/// Releases a reference to a still-bound object. A zero count leaves it bound; the GC,
+/// not `_Py_Dealloc`, owns the binding's lifetime.
+///
+/// # Safety
+/// `op` is a headed object with `BOUND` set and the caller owns a reference.
+#[inline]
+pub(crate) const unsafe fn decref_bound(op: *mut PyObject) {
+    // SAFETY: valid object and owned reference (caller contract).
+    unsafe {
+        let current = count(op);
+        if (current as i32) >= 0 {
+            set_count(op, current - 1);
         }
     }
 }
@@ -143,24 +161,21 @@ pub unsafe extern "C" fn _Py_Dealloc(op: *mut PyObject) {
             }
             return;
         }
-        let state = crate::state();
-        if state.dealloc_depth >= TRASHCAN_DEPTH {
+        let data = crate::thread_data();
+        if data.dealloc_depth >= TRASHCAN_DEPTH {
             // Deep chains (nested tuple mirrors, linked C objects) are freed iteratively by the
             // outermost deallocation, as CPython's trashcan does: no native recursion.
             (*head).flags |= MirrorFlags::DEALLOC;
-            state.trash.push(NonNull::new_unchecked(op));
+            data.trash.push(NonNull::new_unchecked(op));
             return;
         }
-        state.dealloc_depth += 1;
-        dealloc_now(op);
-        if crate::state().dealloc_depth == 1 {
-            while let Some(next) = crate::state().trash.pop() {
-                if count(next.as_ptr()) == 0 {
-                    dealloc_now(next.as_ptr());
-                }
-            }
+        data.dealloc_depth += 1;
+        let rt = crate::rt();
+        dealloc_now(rt, op);
+        if crate::thread_data().dealloc_depth == 1 {
+            empty_trash(rt);
         }
-        crate::state().dealloc_depth -= 1;
+        crate::thread_data().dealloc_depth -= 1;
     }
 }
 
@@ -172,14 +187,46 @@ const TRASHCAN_DEPTH: u32 = 64;
 ///
 /// # Safety
 /// As for [`_Py_Dealloc`].
-unsafe fn dealloc_now(op: *mut PyObject) {
+unsafe fn dealloc_now(rt: &mut Rt, op: *mut PyObject) {
     // SAFETY: caller contract.
     unsafe {
-        let rt = crate::rt();
         if (*mirror::head(op)).flags & MirrorFlags::NATIVE != 0 {
             mirror::dealloc_native(rt, op);
         } else {
             mirror::free_mirror(rt, op);
+        }
+    }
+}
+
+/// Services deferred deallocations inherited from a thread that will not resume.
+pub(crate) fn drain_trash(rt: &mut Rt) -> bool {
+    // SAFETY: called with the GIL, after checking this thread has trash to drain.
+    let data = unsafe { crate::thread_data() };
+    if data.dealloc_depth != 0 {
+        return false;
+    }
+    data.dealloc_depth = 1;
+    // SAFETY: the outermost deallocator owns this thread's trash list.
+    unsafe { empty_trash(rt) };
+    // SAFETY: called with the GIL; nested deallocations have now returned.
+    unsafe { crate::thread_data() }.dealloc_depth = 0;
+    true
+}
+
+/// Runs the outermost deallocator's deferred work.
+///
+/// # Safety
+/// The caller holds the GIL and is the outermost deallocator for this attachment.
+unsafe fn empty_trash(rt: &mut Rt) {
+    // SAFETY: queued objects stay allocated until removed by the outermost deallocator.
+    unsafe {
+        while let Some(next) = crate::thread_data().trash.pop() {
+            let op = next.as_ptr();
+            if count(op) == 0 {
+                dealloc_now(rt, op);
+            } else {
+                (*mirror::head(op)).flags &= !MirrorFlags::DEALLOC;
+            }
         }
     }
 }

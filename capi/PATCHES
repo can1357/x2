@@ -951,20 +951,21 @@
 
 --- a/object.h
 +++ b/object.h
-@@ -115,6 +115,31 @@
+@@ -115,6 +115,33 @@
   * This must be an integer literal with the value (1 << _PyGC_PREV_SHIFT), number of bytes.
   */
  #define _PyObject_MIN_ALIGNMENT 4
 +
-+/* x2 C API (PLAN-2 E3/E4): the default (GIL) 64-bit object layout only.  The free-threaded
-+   layout is not provided; abi3t extensions use the opaque PyObject (_Py_OPAQUE_PYOBJECT) and
-+   never read these fields. */
-+#if defined(Py_GIL_DISABLED) && !defined(_Py_OPAQUE_PYOBJECT)
-+#  error "x2 C API: the free-threaded (Py_GIL_DISABLED) ABI is not supported"
-+#endif
-+#if !defined(_Py_OPAQUE_PYOBJECT) && SIZEOF_VOID_P != 8
++/* x2 C API (PLAN-2 E3/E4): only 64-bit hosts and the default (GIL) layout are supported.
++   abi3t uses opaque PyObject, not a free-threaded layout or mirror helpers;
++   pyabi.h can poison Py_GIL_DISABLED in that mode. */
++#if SIZEOF_VOID_P != 8
 +#  error "x2 C API: 64-bit hosts only"
 +#endif
++#ifndef _Py_OPAQUE_PYOBJECT
++#  if defined(Py_GIL_DISABLED)
++#    error "x2 C API: the free-threaded (Py_GIL_DISABLED) ABI is not supported"
++#  endif
 +
 +/* x2 mirror-head flags.  Every PyObject the runtime allocates (mirrors of x2 values,
 +   extension instances, PyObject_Malloc blocks) is preceded by a mirror head whose 16-bit flags
@@ -980,10 +981,11 @@
 +#define _PyX2_HasFlag(ob, flag) \
 +    (!((ob)->ob_flags & (1 << 2) /* _Py_STATICALLY_ALLOCATED_FLAG */) && \
 +     (_PyX2_HeadFlags(ob) & (flag)) != 0)
++#endif // !defined(_Py_OPAQUE_PYOBJECT)
  
  /* Nothing is actually declared to be a PyObject, but every pointer to
   * a Python object can be cast to a PyObject*.  This is inheritance built
-@@ -197,6 +222,10 @@
+@@ -197,6 +224,10 @@
  PyAPI_FUNC(Py_ssize_t) Py_SIZE(PyObject *ob);
  PyAPI_FUNC(int) Py_IS_TYPE(PyObject *ob, PyTypeObject *type);
  PyAPI_FUNC(void) Py_SET_SIZE(PyVarObject *ob, Py_ssize_t size);
@@ -994,7 +996,7 @@
  #endif
  
  #ifndef _Py_OPAQUE_PYOBJECT
-@@ -240,6 +269,9 @@
+@@ -240,6 +271,9 @@
  {
      assert(Py_TYPE(ob) != &PyLong_Type);
      assert(Py_TYPE(ob) != &PyBool_Type);
@@ -1004,7 +1006,7 @@
      return  _PyVarObject_CAST(ob)->ob_size;
  }
  
-@@ -254,6 +286,10 @@
+@@ -254,6 +288,10 @@
  {
      assert(Py_TYPE(_PyObject_CAST(ob)) != &PyLong_Type);
      assert(Py_TYPE(_PyObject_CAST(ob)) != &PyBool_Type);

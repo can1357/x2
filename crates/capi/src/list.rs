@@ -680,10 +680,10 @@ pub unsafe extern "C" fn PyList_AsTuple(op: *mut PyObject) -> *mut PyObject {
             .collect();
         let mut roots = RootRange::new(values.as_ptr(), values.len());
         // SAFETY: `roots` and `values` stay put until unlinked below.
-        unsafe { rt.th.link_roots(&raw mut roots) };
+        unsafe { rt.thread_mut().link_roots(&raw mut roots) };
         let tuple = tuple::from_slice(rt, &values);
         // SAFETY: linked above.
-        unsafe { rt.th.unlink_roots(&raw mut roots) };
+        unsafe { rt.thread_mut().unlink_roots(&raw mut roots) };
         tuple
     })();
     // SAFETY: after init.

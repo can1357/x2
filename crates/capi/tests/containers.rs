@@ -36,13 +36,13 @@ use capi::tuple::{
 use capi::{mirror, refcnt};
 use objects::string::{self, Str};
 use objects::{Gc, Rt, dict, list, repr, tuple};
-use vm::{VmConfig, VmThread};
+use vm::{Interpreter, VmConfig};
 
 /// One C API interpreter per process: tests take turns.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn interpreter(gc_stress: bool) -> Box<VmThread> {
-    let mut vm = VmThread::new(VmConfig {
+fn interpreter(gc_stress: bool) -> Box<Interpreter> {
+    let mut interp = Interpreter::new(VmConfig {
         hash_seed: Some(0),
         native_stack_bytes: 1 << 20,
         stack_bytes: 1 << 20,
@@ -50,8 +50,8 @@ fn interpreter(gc_stress: bool) -> Box<VmThread> {
         ..VmConfig::default()
     })
     .expect("interpreter starts");
-    capi::init(&mut vm).expect("the C API binds");
-    vm
+    capi::init(interp.main_context_mut()).expect("the C API binds");
+    interp
 }
 
 /// `repr()` of an object C holds (the reference is not consumed).
@@ -109,7 +109,8 @@ unsafe fn text(rt: &mut Rt, text: &str) -> *mut PyObject {
 #[test]
 fn tuples_and_struct_sequences_follow_cpython() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -163,7 +164,8 @@ fn tuples_and_struct_sequences_follow_cpython() {
 #[test]
 fn struct_sequences_can_disallow_instantiation() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -210,7 +212,8 @@ fn struct_sequences_can_disallow_instantiation() {
 #[test]
 fn lists_follow_cpython() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -276,7 +279,8 @@ unsafe extern "C" fn count_events(
 #[test]
 fn dicts_follow_cpython() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -382,7 +386,8 @@ fn dicts_follow_cpython() {
 #[test]
 fn sets_and_cells_follow_cpython() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -470,7 +475,8 @@ unsafe fn heap_containers(rt: &mut Rt) -> (*mut PyObject, *mut PyObject) {
 #[test]
 fn borrowed_container_items_survive_gc_stress() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(true);
+    let mut interp = interpreter(true);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {

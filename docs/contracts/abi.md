@@ -770,8 +770,11 @@ pub struct Thread {
     pub stack_start: *mut Value, // first value-stack slot
     pub stack_end: *mut Value,   // one past the last usable slot; guard page starts here; ENTER checks it
     pub high_water: *mut Value,  // highest slot used; GC refills [top, high_water) with None (F1)
-    pub recursion_limit: u32,    // limit for depth (sys.setrecursionlimit)
+    pub recursion_limit: u32,    // cached interpreter limit (sys.setrecursionlimit)
     /* private */ extra_roots: *mut RootRange,
+    /* private */ runtime: *mut (),
+    /* private */ vm: *mut (),
+    /* private */ interp: *mut (),
 }
 ```
 
@@ -780,11 +783,12 @@ pub struct Thread {
 | `pub const POLL_GC: u32` | bit 0: the collector requested a safepoint |
 | `pub const POLL_SIGNAL: u32` | bit 1: Python signal handlers must run |
 | `pub const POLL_ASYNC_EXC: u32` | bit 2: an asynchronous exception was delivered |
-| `pub const POLL_QUEUES_DUE: u32` | bit 3: the work `POLL_WEAKREF` requested must not wait for JIT trace code to leave (it waited through further collections, or another thread queued a C-API pending call) |
+| `pub const POLL_QUEUES_DUE: u32` | bit 3: the work `POLL_WEAKREF` requested must not wait for JIT trace code to leave (it waited through further collections) |
 | `pub const POLL_WEAKREF: u32` | bit 8: requests the "collector queues" service (Phase 7, [gc.md](gc.md)): queued weak-reference callbacks run first, then finalizers. Outside `TRACE_POLL_BITS`: trace code does not leave for it ([jit.md](jit.md) §10.5 "Determinism") |
 | `pub const POLL_COLLECTED: u32` | bit 4: a collection finished and its statistics await the collection hook |
 | `pub const POLL_GIL: u32` | bit 5: another thread has waited a switch interval for the GIL |
 | `pub const POLL_REMOTE: u32` | bit 6: `sys.remote_exec` posted a script for the main thread |
+| `pub const POLL_PENDING_CALL: u32` | bit 7: run C pending calls on the main thread |
 | `pub const TRACE_POLL_BITS: u32` | `0xff`, the low byte: the bits JIT trace code (a loop's `POLL`, fast exit blocks) leaves for |
 | `pub const DEFAULT_RECURSION_LIMIT: u32` | 1000, as in CPython |
 | `pub const fn new(stack_start: *mut Value, stack_end: *mut Value) -> Thread` | No frame running: `base = high_water = stack_start`, `exc = NONE`, no poll bits set. |
@@ -794,6 +798,7 @@ pub struct Thread {
 | `pub const fn extra_roots(&self) -> *mut RootRange` | Head of the extra-root list, or null. |
 | `pub const unsafe fn link_roots(&mut self, range: *mut RootRange)` | Links at the head; `range` must stay at its address until unlinked. |
 | `pub const unsafe fn unlink_roots(&mut self, range: *mut RootRange)` | Unlinks from anywhere in the list. |
+| `pub unsafe fn report_scratch_roots(&self, visit: impl FnMut(&[Value]))` | Visits the active `rooted` windows, innermost first; the scanner must exclude writes to those windows. |
 
 `#[repr(C)] #[derive(Debug)] pub struct RootRange`: an intrusive doubly linked node covering a run of `Value`s in Rust-owned memory that the collector treats as roots (G1).
 
@@ -804,7 +809,21 @@ pub struct Thread {
 | `pub const fn start(&self) -> *const Value` / `len(&self) -> usize` / `is_empty(&self) -> bool` | Covered run. |
 | `pub const fn next(&self) -> *mut RootRange` | Next node, null at the end. |
 
-**How `vm` extends `Thread`.** `vm` defines `#[repr(C)] struct VmThread { thread: Thread, /* cold state: heap handle, module table, hooks, … */ }` with `Thread` as the **first field**. Every `*mut Thread` passed to handlers, slow paths and other crates points at the start of a `VmThread`, so `vm` gets its state back with `th.cast::<VmThread>()` and no extra load. Crates below `vm` see only `Thread`.
+`rooted(cx, len, body)` and its fallible form `try_rooted(cx, len, body)` provide scoped
+`RootSlots` to `body` for a running `RootContext`. The first 16 slots fit in the stack
+path; larger windows use Rust heap storage. A scope initializes only the requested slots
+to `None` and puts them on a separate LIFO list. Scratch scopes pop this list on return or
+unwind; explicitly linked `RootRange` nodes may outlive the scopes that created them.
+`RootSlots` dereferences to `&[Value]` without a copy; writing or obtaining the underlying
+`Cell<Value>`s requires a mutable borrow of the handle (not of the values). The
+`RootContext` implementation must always resolve the same live thread across the scope.
+
+**Context links.** Once `Thread` reaches its final address the embedder can install its
+runtime, VM and shared interpreter links with `Thread::link`. Handlers and slow paths use
+the typed accessors from `objects` and `vm`; the ABI leaves the pointed-to types opaque.
+The links do not change during a GIL hand-off. The poll word and recursion limit have
+thread-relative offsets and remain directly readable by generated code. Setting the recursion
+limit refreshes every attached block under the interpreter GIL.
 
 ## 8. Usage examples
 
@@ -920,16 +939,15 @@ pub unsafe fn list_set(list: *mut List, i: usize, v: Value) {
 }
 ```
 
-A Rust helper that must keep Values in a `Vec` across allocations registers it (G1):
+A Rust helper that needs temporary values across allocations uses scoped root slots (G1):
 
 ```rust
-let mut tmp: Vec<Value> = Vec::with_capacity(n);
-let mut roots = abi::RootRange::new(tmp.as_ptr(), 0);
-// SAFETY: `roots` lives on this stack frame until unlinked below.
-unsafe { (*th).link_roots(&raw mut roots) };
-for … { tmp.push(v); roots.set(tmp.as_ptr(), tmp.len()); }
-// SAFETY: linked above.
-unsafe { (*th).unlink_roots(&raw mut roots) };
+abi::rooted(rt, n, |rt, slots| {
+    for (index, input) in inputs.enumerate() {
+        slots.set(index, convert(rt, input)?);
+    }
+    tuple::from_slice(rt, slots)
+})
 ```
 
 ### A bytecode emitter call (`compiler`)

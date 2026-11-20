@@ -6,6 +6,7 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
 /* ---- a C thread calling Python ---------------------------------------------------- */
@@ -211,6 +212,88 @@ add_pending_from_thread(PyObject *module, PyObject *callable)
     Py_RETURN_NONE;
 }
 
+/* Keep one call in flight until the main thread accepts it inside its hot loop.
+   Retrying covers a worker scheduled before the loop starts, without letting the
+   worker acquire the GIL (a GIL request would itself make the trace poll). */
+enum { SPIN_RETRY, SPIN_QUEUED, SPIN_DONE };
+static atomic_int spin_pending = SPIN_DONE;
+static atomic_int spin_stop;
+static pthread_t spin_worker;
+static int spin_started;
+static PyObject *spin_callback;
+
+static int
+run_spin_pending(void *Py_UNUSED(arg))
+{
+    if (atomic_load(&spin_stop)) {
+        return 0;
+    }
+    PyObject *result = PyObject_CallNoArgs(spin_callback);
+    int failed = result == NULL;
+    int retry = result == Py_False;
+    Py_XDECREF(result);
+    if (!retry) {
+        Py_CLEAR(spin_callback);
+    }
+    atomic_store(&spin_pending, retry ? SPIN_RETRY : SPIN_DONE);
+    return failed ? -1 : 0;
+}
+
+static void *
+spin_pending_thread(void *Py_UNUSED(arg))
+{
+    for (int attempt = 0; attempt < 5000 && !atomic_load(&spin_stop); attempt++) {
+        int state = atomic_load(&spin_pending);
+        if (state == SPIN_DONE) {
+            break;
+        }
+        if (state == SPIN_RETRY) {
+            atomic_store(&spin_pending, SPIN_QUEUED);
+            if (Py_AddPendingCall(run_spin_pending, NULL) < 0) {
+                atomic_store(&spin_pending, SPIN_RETRY);
+            }
+        }
+        usleep(1000);
+    }
+    return NULL;
+}
+
+static PyObject *
+start_spin_pending(PyObject *module, PyObject *callable)
+{
+    if (spin_started) {
+        PyErr_SetString(PyExc_RuntimeError, "pending call worker already started");
+        return NULL;
+    }
+    spin_callback = Py_NewRef(callable);
+    atomic_store(&spin_pending, SPIN_RETRY);
+    atomic_store(&spin_stop, 0);
+    if (pthread_create(&spin_worker, NULL, spin_pending_thread, NULL) != 0) {
+        Py_CLEAR(spin_callback);
+        PyErr_SetString(PyExc_RuntimeError, "pthread_create failed");
+        return NULL;
+    }
+    spin_started = 1;
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+finish_spin_pending(PyObject *module, PyObject *Py_UNUSED(ignored))
+{
+    if (spin_started) {
+        atomic_store(&spin_stop, 1);
+        /* The worker never takes the GIL; no thread-switch poll is needed to join it. */
+        pthread_join(spin_worker, NULL);
+        spin_started = 0;
+        Py_CLEAR(spin_callback);
+        /* On failure the call may still be queued. Drain it after making it a no-op. */
+        if (Py_MakePendingCalls() < 0) {
+            return NULL;
+        }
+    }
+    Py_RETURN_NONE;
+}
+
 /* ---- thread-specific storage and a lock across threads --------------------------- */
 
 static Py_tss_t tss_key = Py_tss_NEEDS_INIT;
@@ -266,6 +349,8 @@ static PyMethodDef methods[] = {
     {"sum_released", sum_released, METH_VARARGS, NULL},
     {"tstate_info", tstate_info, METH_NOARGS, NULL},
     {"add_pending_from_thread", add_pending_from_thread, METH_O, NULL},
+    {"start_spin_pending", start_spin_pending, METH_O, NULL},
+    {"finish_spin_pending", finish_spin_pending, METH_NOARGS, NULL},
     {"tss_and_lock", tss_and_lock, METH_NOARGS, NULL},
     {NULL},
 };

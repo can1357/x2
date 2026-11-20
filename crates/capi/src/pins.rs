@@ -163,7 +163,7 @@ pub unsafe fn find_same(owner: *mut PyObject, key: PinKey, value: Value) -> Opti
         // SAFETY: pinned objects are alive (the pin is a counted reference) and headed.
         unsafe {
             mirror::has_head(op)
-                && (*mirror::head(op)).flags & MirrorFlags::ORPHAN == 0
+                && (*mirror::head(op)).flags & (MirrorFlags::BOUND | MirrorFlags::IMMEDIATE) != 0
                 && (*mirror::head(op)).value.to_bits() == value.to_bits()
         }
     })

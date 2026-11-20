@@ -143,7 +143,7 @@ pub unsafe extern "C" fn PyOS_mystrnicmp(
 /// on the interpreter thread; 0 otherwise.
 #[unsafe(no_mangle)]
 pub extern "C" fn PyOS_InterruptOccurred() -> c_int {
-    if !crate::is_initialized() || !crate::runtime::on_interpreter_thread() {
+    if crate::attached_thread().is_null() || !crate::runtime::on_interpreter_thread() {
         return 0;
     }
     let Some(hooks) = os_hooks() else {
@@ -177,7 +177,6 @@ pub extern "C" fn PyOS_AfterFork_Parent() {
 /// runs the `after_in_child` callbacks.
 #[unsafe(no_mangle)]
 pub extern "C" fn PyOS_AfterFork_Child() {
-    crate::runtime::after_fork_child();
     run_fork_hook(|hooks| hooks.after_fork_child);
 }
 

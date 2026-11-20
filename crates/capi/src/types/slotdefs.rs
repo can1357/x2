@@ -116,6 +116,8 @@ pub enum WrapperKind {
 pub struct SlotDef {
     /// The special method's name.
     pub name: &'static str,
+    /// The already interned spelling in each runtime.
+    pub name_id: objects::Name,
     /// Which struct holds the pointer.
     pub suite: SlotSuite,
     /// Byte offset of the pointer inside that struct.
@@ -157,6 +159,7 @@ const fn def(
 ) -> SlotDef {
     SlotDef {
         name,
+        name_id: interned_slot_name(name),
         suite,
         offset,
         id,
@@ -165,6 +168,26 @@ const fn def(
         keywords: false,
         sequence_slot: false,
     }
+}
+
+const fn interned_slot_name(name: &str) -> objects::Name {
+    let bytes = name.as_bytes();
+    let mut index = 0;
+    while index < objects::Name::COUNT {
+        let candidate = objects::Name::ALL[index];
+        let other = candidate.as_str().as_bytes();
+        if bytes.len() == other.len() {
+            let mut i = 0;
+            while i < bytes.len() && bytes[i] == other[i] {
+                i += 1;
+            }
+            if i == bytes.len() {
+                return candidate;
+            }
+        }
+        index += 1;
+    }
+    panic!("C slot name is not in objects::Name")
 }
 
 const fn keywords(mut slot: SlotDef) -> SlotDef {
@@ -878,22 +901,9 @@ pub fn by_name(name: &str) -> impl Iterator<Item = &'static SlotDef> + '_ {
     SLOTDEFS.iter().filter(move |slot| slot.name == name)
 }
 
-/// The first entry of every group of entries sharing one C slot (table order).
-pub fn groups() -> impl Iterator<Item = &'static SlotDef> {
-    SLOTDEFS
-        .iter()
-        .enumerate()
-        .filter(|&(index, slot)| {
-            !SLOTDEFS[..index]
-                .iter()
-                .any(|earlier| earlier.same_slot(slot))
-        })
-        .map(|(_, slot)| slot)
-}
-
-/// The entries of the group of `first` ([`groups`]).
-pub fn group_of(first: &'static SlotDef) -> impl Iterator<Item = &'static SlotDef> {
-    SLOTDEFS.iter().filter(move |slot| slot.same_slot(first))
+/// Each contiguous group of entries sharing one C slot, in table order.
+pub fn groups() -> impl Iterator<Item = &'static [SlotDef]> {
+    SLOTDEFS.chunk_by(SlotDef::same_slot)
 }
 
 #[cfg(test)]
@@ -1251,7 +1261,7 @@ mod tests {
 
     #[test]
     fn groups_cover_each_c_slot_once() {
-        let firsts: Vec<_> = groups().collect();
+        let firsts: Vec<_> = groups().map(|group| &group[0]).collect();
         for (index, first) in firsts.iter().enumerate() {
             assert!(
                 !firsts[..index].iter().any(|other| other.same_slot(first)),

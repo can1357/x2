@@ -29,13 +29,13 @@ use capi::unicode::{
 use capi::{mirror, refcnt};
 use objects::string::{self, Str};
 use objects::{Gc, Rt, bytes, repr};
-use vm::{VmConfig, VmThread};
+use vm::{Interpreter, VmConfig};
 
 /// One C API interpreter per process: tests take turns.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn interpreter(gc_stress: bool) -> Box<VmThread> {
-    let mut vm = VmThread::new(VmConfig {
+fn interpreter(gc_stress: bool) -> Box<Interpreter> {
+    let mut interp = Interpreter::new(VmConfig {
         hash_seed: Some(0),
         native_stack_bytes: 1 << 20,
         stack_bytes: 1 << 20,
@@ -43,8 +43,8 @@ fn interpreter(gc_stress: bool) -> Box<VmThread> {
         ..VmConfig::default()
     })
     .expect("interpreter starts");
-    capi::init(&mut vm).expect("the C API binds");
-    vm
+    capi::init(interp.main_context_mut()).expect("the C API binds");
+    interp
 }
 
 /// `repr()` of a new reference, which is released.
@@ -91,7 +91,8 @@ unsafe fn new_bytes(rt: &mut Rt, data: &[u8]) -> *mut PyObject {
 #[test]
 fn strings_are_created_read_and_filled_in_place() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -158,7 +159,8 @@ fn strings_are_created_read_and_filled_in_place() {
 #[test]
 fn string_operations_and_writers_match_cpython() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -205,7 +207,8 @@ fn string_operations_and_writers_match_cpython() {
 #[test]
 fn bytes_bytearray_and_writers_expose_their_payloads() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -246,7 +249,8 @@ fn bytes_bytearray_and_writers_expose_their_payloads() {
 #[test]
 fn buffers_memoryviews_and_capsules_follow_the_protocol() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -341,7 +345,8 @@ fn buffers_memoryviews_and_capsules_follow_the_protocol() {
 #[test]
 fn exported_prefix_stays_terminated_after_concatenation() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(true);
+    let mut interp = interpreter(true);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound here and `prefix` owns the exported views until decref.
     unsafe {
@@ -376,7 +381,8 @@ fn exported_prefix_stays_terminated_after_concatenation() {
 #[test]
 fn string_payloads_survive_gc_stress() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(true);
+    let mut interp = interpreter(true);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {

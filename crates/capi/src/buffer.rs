@@ -29,7 +29,7 @@ use crate::refcnt;
 use crate::unicode::{c_bytes, method};
 
 /// x2's view of C exporters: a `BufferProcs` that calls the C `bf_getbuffer`.
-pub(crate) static C_BUFFER_PROCS: BufferProcs = BufferProcs { get: c_export };
+pub(crate) static C_BUFFER_PROCS: BufferProcs = BufferProcs::new(c_export);
 
 /// True when `value` supports the buffer protocol (a native provider or `__buffer__`).
 pub(crate) fn has_buffer(rt: &mut Rt, value: Value) -> bool {
@@ -259,7 +259,7 @@ pub(crate) unsafe fn drain_releases(rt: &mut Rt) {
     }
 }
 
-/// The low bit of a view's `internal` when it holds a `bytearray`'s export counter
+/// The low bit of a view's `internal` when it holds an owner's export counter
 /// (`objects::buffer::ExportCounter`, at least word-aligned) instead of a [`Hold`].
 const EXPORT_TAG: usize = 1;
 
@@ -494,10 +494,10 @@ unsafe fn end_hold(rt: &mut Rt, hold: ptr::NonNull<Hold>) {
     }
 }
 
-/// Releases a `Py_buffer` filled by [`fill_from_value`].
+/// Releases an x2 `Py_buffer`, including a directly counted export.
 ///
 /// # Safety
-/// After `crate::init`; `view` was filled by [`fill_from_value`] and not released yet.
+/// After `crate::init`; `view` was filled by an x2 exporter and not released yet.
 pub(crate) unsafe fn release_view(rt: &mut Rt, view: *mut Py_buffer) {
     // SAFETY: caller contract.
     unsafe {
@@ -506,8 +506,8 @@ pub(crate) unsafe fn release_view(rt: &mut Rt, view: *mut Py_buffer) {
         (*view).obj = null_mut();
         (*view).internal = null_mut();
         if internal.addr() & EXPORT_TAG != 0 {
-            // A `bytearray`'s or `memoryview`'s counted export (`PyObject_GetBuffer`): its
-            // owner is alive until `obj`'s reference goes below.
+            // A directly counted export (`PyObject_GetBuffer`): its owner is alive until
+            // `obj`'s reference goes below.
             let counter = internal.map_addr(|a| a & !EXPORT_TAG);
             (*counter.cast::<buffer::ExportCounter>()).leave();
         } else if let Some(hold) = ptr::NonNull::new(internal.cast::<Hold>()) {
@@ -648,6 +648,42 @@ pub unsafe extern "C" fn PyObject_GetBuffer(
         }
         return 0;
     }
+    // SAFETY: `obj` keeps `value` rooted and nothing can resize the buffer between
+    // obtaining its description and raising the count below.
+    let contiguous =
+        unsafe { buffer::counted_contiguous(rt, value, BufferFlags::from_bits(flags as u32)) };
+    if let Some(parts) = contiguous {
+        // SAFETY: valid view and object (C contract). The pointer to `itemsize` is into
+        // the caller's view; the other pointers stay valid until its count is lowered.
+        unsafe {
+            refcnt::incref(obj);
+            (*parts.counter).enter();
+            view.write(Py_buffer {
+                buf: parts.buf.cast(),
+                obj,
+                len: parts.len as Py_ssize_t,
+                itemsize: parts.itemsize as Py_ssize_t,
+                readonly: 0,
+                ndim: 1,
+                format: parts
+                    .format
+                    .map_or(null_mut(), |text| text.as_ptr().cast_mut()),
+                shape: parts.shape,
+                strides: if flags & PyBUF_STRIDES == PyBUF_STRIDES {
+                    &raw mut (*view).itemsize
+                } else {
+                    null_mut()
+                },
+                suboffsets: null_mut(),
+                internal: parts
+                    .counter
+                    .cast_mut()
+                    .cast::<c_void>()
+                    .map_addr(|a| a | EXPORT_TAG),
+            });
+        }
+        return 0;
+    }
     // SAFETY: valid view (C contract).
     unsafe { fill_from_value(rt, value, view, flags) }
 }
@@ -691,7 +727,7 @@ pub unsafe extern "C" fn PyBuffer_Release(view: *mut Py_buffer) {
         }
         return;
     }
-    // SAFETY: filled by `fill_from_value`.
+    // SAFETY: an x2 export, either directly counted or filled by `fill_from_value`.
     unsafe { release_view(rt, view) };
 }
 

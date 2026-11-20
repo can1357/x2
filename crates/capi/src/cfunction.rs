@@ -691,7 +691,11 @@ fn call_c_method(
     // SAFETY: the definition outlives its functions (CPython's requirement).
     let (flags, meth) = unsafe { ((*ml).ml_flags, (*ml).ml_meth) };
     let convention = flags & CONVENTION;
-    let keywords = call::keyword_count(kwnames);
+    let keywords = if kwnames.is_none() {
+        0
+    } else {
+        call::keyword_count(kwnames)
+    };
     let nargs = args.len() - keywords;
     if keywords != 0 {
         match convention {
@@ -758,25 +762,39 @@ fn invoke(
     nargs: usize,
     kwnames: Value,
 ) -> PyResult<Value> {
-    let mut owned = CArgs::new();
-    let raw = match convention {
+    match convention {
         METH_NOARGS => {
             let scope = CallScope::enter(rt);
             // SAFETY: a METH_NOARGS function takes (self, NULL).
             let raw = unsafe { meth(self_op, null_mut()) };
-            return finish(rt, scope, raw, def, cmethod, self_);
+            finish(rt, scope, raw, def, cmethod, self_)
         }
         METH_O => {
-            owned.push(rt, args[0])?;
+            // SAFETY: after init; this reference keeps the argument alive through the call.
+            let arg = unsafe { mirror::try_new_ref(rt, args[0]) }?;
             let scope = CallScope::enter(rt);
-            // SAFETY: a METH_O function takes (self, arg); the argument is a live object.
-            let raw = unsafe { meth(self_op, owned.get(0)) };
+            // SAFETY: a METH_O function takes (self, arg).
+            let raw = unsafe { meth(self_op, arg) };
             let result = finish(rt, scope, raw, def, cmethod, self_);
-            owned.release();
-            return result;
+            // SAFETY: the reference taken above.
+            unsafe { refcnt::decref(arg) };
+            result
         }
-        METH_VARARGS | VARARGS_KEYWORDS => {
-            let kwargs = if convention == VARARGS_KEYWORDS && args.len() > nargs {
+        METH_VARARGS => {
+            // SAFETY: after init; this convention has only positional arguments.
+            let positional = unsafe { crate::tuple::from_values(rt, args) }?;
+            let scope = CallScope::enter(rt);
+            // SAFETY: the tuple reference belongs to this call, and `meth` takes (self, args).
+            let raw = unsafe {
+                let result = meth(self_op, positional);
+                refcnt::decref(positional);
+                result
+            };
+            finish(rt, scope, raw, def, cmethod, self_)
+        }
+        VARARGS_KEYWORDS => {
+            let mut owned = CArgs::new();
+            let kwargs = if args.len() > nargs {
                 let kwargs = call::kwargs_dict(rt, &args[nargs..], kwnames)?;
                 owned.push(rt, kwargs)?;
                 owned.get(0)
@@ -786,31 +804,17 @@ fn invoke(
             // SAFETY: after init.
             let positional = unsafe { crate::tuple::from_values(rt, &args[..nargs]) }?;
             let scope = CallScope::enter(rt);
-            let raw = if convention == VARARGS_KEYWORDS {
-                // SAFETY: METH_KEYWORDS functions take (self, args, kwargs).
-                unsafe {
-                    let meth = transmute::<
-                        unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject,
-                        unsafe extern "C" fn(
-                            *mut PyObject,
-                            *mut PyObject,
-                            *mut PyObject,
-                        ) -> *mut PyObject,
-                    >(meth);
-                    meth(self_op, positional, kwargs)
-                }
-            } else {
-                // SAFETY: METH_VARARGS functions take (self, args).
-                unsafe { meth(self_op, positional) }
-            };
+            // SAFETY: this convention takes (self, args, kwargs).
+            let raw =
+                unsafe { invoke_varargs(meth, VARARGS_KEYWORDS, self_op, positional, kwargs) };
             // SAFETY: the reference `from_values` returned; a tuple C kept stays C-primary.
             unsafe { refcnt::decref(positional) };
-            (scope, raw)
+            // The keyword dict is the call's own.
+            owned.release_temporaries(rt);
+            finish(rt, scope, raw, def, cmethod, self_)
         }
         _ => {
-            for &arg in args {
-                owned.push(rt, arg)?;
-            }
+            let owned = CArgs::from_values(rt, args)?;
             let names = if args.len() > nargs {
                 // SAFETY: after init.
                 unsafe { mirror::try_new_ref(rt, kwnames) }?
@@ -870,14 +874,96 @@ fn invoke(
             let result = finish(rt, scope, raw, def, cmethod, self_);
             // SAFETY: the reference `try_new_ref` returned (or null).
             unsafe { refcnt::xdecref(names) };
-            owned.release();
-            return result;
+            result
         }
+    }
+}
+
+/// Calls a `METH_VARARGS` or `METH_VARARGS | METH_KEYWORDS` body.
+///
+/// # Safety
+/// `meth` implements `convention` and the pointers are valid arguments of that convention.
+unsafe fn invoke_varargs(
+    meth: unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject,
+    convention: c_int,
+    self_op: *mut PyObject,
+    args: *mut PyObject,
+    kwargs: *mut PyObject,
+) -> *mut PyObject {
+    if convention == METH_VARARGS {
+        // SAFETY: the caller guarantees the two-argument convention.
+        return unsafe { meth(self_op, args) };
+    }
+    // SAFETY: the caller guarantees the three-argument convention.
+    let meth = unsafe {
+        transmute::<
+            unsafe extern "C" fn(*mut PyObject, *mut PyObject) -> *mut PyObject,
+            unsafe extern "C" fn(*mut PyObject, *mut PyObject, *mut PyObject) -> *mut PyObject,
+        >(meth)
     };
-    let (scope, raw) = raw;
-    // The keyword dict is the call's own.
-    owned.release_temporaries(rt);
-    finish(rt, scope, raw, def, cmethod, self_)
+    // SAFETY: valid arguments (caller contract).
+    unsafe { meth(self_op, args, kwargs) }
+}
+
+/// `PyObject_Call` of a bound C varargs builtin can use the caller's tuple as is. Like
+/// CPython's `cfunction_call`, no copy or extra reference to the caller's arguments is
+/// needed. `None` means no body ran; the regular call path handles all other callees and
+/// argument errors.
+///
+/// # Safety
+/// After init; `callable` and `args` are valid, `kwargs` is null or valid.
+pub(crate) unsafe fn call_varargs_tuple(
+    rt: &mut Rt,
+    callable: *mut PyObject,
+    args: *mut PyObject,
+    kwargs: *mut PyObject,
+) -> Option<*mut PyObject> {
+    // SAFETY: the exact builtin function type has a PyCFunctionObject prefix.
+    unsafe {
+        if (*callable).ob_type != crate::types::builtin::static_type(BuiltinType::BuiltinFunction) {
+            return None;
+        }
+        let object = callable.cast::<PyCFunctionObject>();
+        let ml = (*object).m_ml;
+        if ml.is_null() {
+            return None;
+        }
+        let flags = (*ml).ml_flags;
+        let convention = flags & CONVENTION;
+        if !matches!(convention, METH_VARARGS | VARARGS_KEYWORDS) {
+            return None;
+        }
+        let meth = (*ml).ml_meth?;
+        // Synthesized definitions describe x2 builtins; their ml_meth is not a C body.
+        if meth as *const () == x2_builtin_entry as *const () || !crate::tuple::is_tuple(args) {
+            return None;
+        }
+        if !kwargs.is_null() {
+            let Ok(value) = mirror::value(rt, kwargs) else {
+                return Some(null_mut());
+            };
+            let table = Gc::<objects::dict::Dict>::downcast(value)?;
+            if convention == METH_VARARGS && objects::dict::len(table) != 0 {
+                return None;
+            }
+        }
+        if rt
+            .check_native_stack(" while calling a Python object")
+            .is_err()
+        {
+            return Some(null_mut());
+        }
+        let self_op = if flags & METH_STATIC == 0 {
+            (*object).m_self
+        } else {
+            null_mut()
+        };
+        let scope = CallScope::enter(rt);
+        let raw = invoke_varargs(meth, convention, self_op, args, kwargs);
+        let result = call::check_callable_result(rt, callable, raw);
+        drop(scope);
+        Some(result)
+    }
 }
 
 /// How a [`DirectSite`] finds the `self` it passes to the C function.

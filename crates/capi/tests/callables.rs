@@ -25,22 +25,22 @@ use capi::ffi::{
 use capi::{mirror, refcnt};
 use objects::string::{self, Str};
 use objects::{BuiltinType, Gc, Rt, dict, int, repr, tuple};
-use vm::{VmConfig, VmThread};
+use vm::{Interpreter, VmConfig};
 
 /// One C API interpreter per process: tests take turns.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 /// A deterministic interpreter bound to the C API.
-fn interpreter() -> Box<VmThread> {
-    let mut vm = VmThread::new(VmConfig {
+fn interpreter() -> Box<Interpreter> {
+    let mut interp = Interpreter::new(VmConfig {
         hash_seed: Some(0),
         native_stack_bytes: 1 << 20,
         stack_bytes: 1 << 20,
         ..VmConfig::default()
     })
     .expect("interpreter starts");
-    capi::init(&mut vm).expect("the C API binds");
-    vm
+    capi::init(interp.main_context_mut()).expect("the C API binds");
+    interp
 }
 
 /// `"<type>: <message>"` of the pending exception, cleared.
@@ -189,7 +189,8 @@ fn call(rt: &mut Rt, callable: Value, args: &[Value], kwnames: Value) -> Result<
 #[test]
 fn conventions_check_arguments_and_results_like_cpython() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     let mut defs = [
         method_def!(c"noargs", noargs, METH_NOARGS),
@@ -287,7 +288,8 @@ unsafe fn one_op(rt: &mut Rt) -> *mut PyObject {
 #[test]
 fn calls_from_c_reach_x2_callables() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -366,7 +368,8 @@ struct Record {
 #[test]
 fn members_read_and_write_with_cpython_errors() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     let mut record = Record {
         header: PyObject::ZERO,
@@ -449,7 +452,8 @@ fn members_read_and_write_with_cpython_errors() {
 #[test]
 fn builtin_functions_survive_collections() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     rt.heap_mut().set_stress(gc::Stress::On);
     let mut def = method_def!(c"echo", echo, METH_O);

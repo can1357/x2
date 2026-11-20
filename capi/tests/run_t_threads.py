@@ -106,6 +106,50 @@ while not called and time.monotonic() < deadline:
     time.sleep(0.001)
 print("pending call", called)
 
+
+class SpinFlag:
+    def __init__(self):
+        self.flag = [0]
+
+
+class SideSpinFlag(SpinFlag):
+    pass
+
+
+def pending_spin(holder, limit):
+    i = 0
+    while i < limit and not holder.flag[0]:
+        i += 1
+    return i
+
+
+root_flag = SpinFlag()
+side_flag = SideSpinFlag()
+
+
+def mark_in_hot_loop():
+    frame = sys._getframe(1)
+    if frame.f_code is pending_spin.__code__ and frame.f_locals["i"] >= 1000:
+        assert threading.get_ident() == main_ident
+        holder = frame.f_locals["holder"]
+        holder.flag[0] = 1
+        return holder is side_flag
+    return False
+
+
+# Warm one root path, then a side path that fails the root's attribute guard and
+# links back to it. The worker keeps retrying after the root path is interrupted.
+# A callback before entry or after the loop exhausts its budget does not count.
+assert pending_spin(root_flag, 8192) == 8192
+assert pending_spin(side_flag, 8192) == 8192
+limit = 200_000_000
+try:
+    m.start_spin_pending(mark_in_hot_loop)
+    assert pending_spin(root_flag, limit) < limit, "pending call did not run in the root loop"
+    assert pending_spin(side_flag, limit) < limit, "pending call did not run in the side loop"
+finally:
+    m.finish_spin_pending()
+
 # Thread-specific storage and a PyThread lock across threads.
 print("tss and lock", m.tss_and_lock())
 

@@ -23,7 +23,8 @@ typedef struct {
     PyObject *PySSLWantWriteErrorObject;
     PyObject *PySSLSyscallErrorObject;
     PyObject *PySSLEOFErrorObject;
-    /* Error mappings */
+    /* x2: error mappings are published together on first use. */
+    PyMutex error_codes_lock;
     PyObject *err_codes_to_names;
     PyObject *lib_codes_to_names;
     /* socket type from module CAPI */

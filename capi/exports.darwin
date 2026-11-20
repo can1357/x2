@@ -1230,6 +1230,7 @@ __PyLong_Copy
 __PyLong_FromByteArray
 __PyLong_FromDigits
 __PyLong_GCD
+__PyLong_New
 __PyLong_NumBits
 __PyLong_Sign
 __PyX2_ByteArrayData

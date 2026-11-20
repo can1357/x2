@@ -14,8 +14,8 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use std::hash::BuildHasherDefault;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use vm::VmThread;
 use vm::gil::Gil;
+use vm::{Interpreter, VmThread};
 
 use crate::CapiState;
 use crate::ffi::PyTypeObject;
@@ -27,7 +27,7 @@ pub struct Binding {
     /// Unique in the process, never reused (the key of its `GilShared` values).
     pub(crate) id: u64,
     /// The interpreter.
-    pub(crate) vm: *mut VmThread,
+    pub(crate) interp: *mut Interpreter,
     /// Whether it is a main interpreter.
     pub(crate) main: bool,
     /// Its C API state (from `Box::into_raw`, freed by `lib.rs`'s teardown).
@@ -96,9 +96,9 @@ pub fn active() -> *mut Binding {
 /// binding that makes it joins the GIL of the one bound before (the only one) and then its
 /// own; later bindings join their own. A process that binds one interpreter never has the
 /// lock. Returns whether it is the first binding of the process.
-pub fn create(vm: &mut VmThread, state: *mut CapiState) -> bool {
+pub fn create(vm: &VmThread, state: *mut CapiState) -> bool {
     let main = vm::interpreters::is_main(vm);
-    let vm_ptr = ptr::from_mut(vm);
+    let interp = vm.interpreter_ptr();
     let me = vm.threads().active();
     let (binding, lock, first, earlier) = {
         let mut registry = registry();
@@ -108,7 +108,7 @@ pub fn create(vm: &mut VmThread, state: *mut CapiState) -> bool {
         let earlier = if registry.lock.is_none() {
             registry.bindings.first().map(|&earlier| {
                 // SAFETY: a registered binding is live, and so is its interpreter.
-                let gil = Arc::clone(unsafe { (*(*earlier).vm).gil() });
+                let gil = Arc::clone(unsafe { (*(*earlier).interp).gil() });
                 (gil, earlier.expose_provenance())
             })
         } else {
@@ -121,7 +121,7 @@ pub fn create(vm: &mut VmThread, state: *mut CapiState) -> bool {
         registry.next_id += 1;
         let binding = Box::into_raw(Box::new(Binding {
             id,
-            vm: vm_ptr,
+            interp,
             main,
             state,
             runtime: null_mut(),
@@ -164,8 +164,6 @@ unsafe fn on_take(token: usize) {
         // active slot before it is freed).
         unsafe { switch(from, to) };
     }
-    // SAFETY: caller contract.
-    crate::runtime::sync_thread(unsafe { (*to).id });
 }
 
 /// Saves the regions into `from` (when non-null), puts `to`'s contents in place (null: the
@@ -214,7 +212,7 @@ fn publish(to: *mut Binding) {
     } else {
         // SAFETY: a live binding (caller contract of `switch`).
         let binding = unsafe { &*to };
-        crate::publish(binding.state, binding.vm, binding.id);
+        crate::publish(binding.state, binding.interp, binding.id);
         crate::runtime::publish(binding.runtime);
     }
 }
@@ -284,14 +282,14 @@ pub fn runtimes() -> Vec<*mut RuntimeState> {
         .collect()
 }
 
-/// The runtime state of the binding `id`, if it is live and has one.
-pub fn runtime_of(id: u64) -> Option<*mut RuntimeState> {
+/// The runtime state of `interp`, if it has a live C API binding.
+pub fn runtime_of(interp: *mut Interpreter) -> Option<*mut RuntimeState> {
     registry()
         .bindings
         .iter()
         // SAFETY: registered bindings are live.
         .map(|&binding| unsafe { &*binding })
-        .find(|binding| binding.id == id)
+        .find(|binding| binding.interp == interp)
         .map(|binding| binding.runtime)
         .filter(|runtime| !runtime.is_null())
 }
@@ -338,14 +336,14 @@ pub fn destroy(vm: &VmThread) {
 /// the old one then, and its binding is the active one) and free otherwise.
 pub fn after_fork_child(vm: &VmThread) {
     let me = vm.threads().active();
-    let vm_ptr = ptr::from_ref(vm).cast_mut();
+    let interp = vm.interpreter_ptr();
     let mut registry = registry();
     let own = registry
         .bindings
         .iter()
         .copied()
         // SAFETY: registered bindings are live.
-        .find(|&binding| unsafe { (*binding).vm } == vm_ptr);
+        .find(|&binding| unsafe { (*binding).interp } == interp);
     if let Some(binding) = own {
         // SAFETY: as above; the child has one thread.
         let runtime = unsafe { (*binding).runtime };
@@ -368,7 +366,7 @@ pub fn after_fork_child(vm: &VmThread) {
     for binding in bindings {
         // SAFETY: registered bindings are live; their interpreters outlive them. No thread
         // but this one exists in the child, so no other thread reads the joins replaced here.
-        let target = unsafe { &*(*binding).vm };
+        let target = unsafe { &*(*binding).interp };
         target
             .gil()
             .join(Arc::clone(&lock), binding.expose_provenance(), on_take);

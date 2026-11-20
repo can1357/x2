@@ -30,22 +30,22 @@ use capi::ffi::{Py_ssize_t, PyObject};
 use capi::{mirror, refcnt};
 use objects::string::{self, Str};
 use objects::{BuiltinType, Gc, Name, attribute, list, repr, tuple};
-use vm::{VmConfig, VmThread};
+use vm::{Interpreter, VmConfig, VmThread};
 
 /// One C API interpreter per process: tests take turns.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 /// A deterministic interpreter bound to the C API.
-fn interpreter() -> Box<VmThread> {
-    let mut vm = VmThread::new(VmConfig {
+fn interpreter() -> Box<Interpreter> {
+    let mut interp = Interpreter::new(VmConfig {
         hash_seed: Some(0),
         native_stack_bytes: 1 << 20,
         stack_bytes: 1 << 20,
         ..VmConfig::default()
     })
     .expect("interpreter starts");
-    capi::init(&mut vm).expect("the C API binds");
-    vm
+    capi::init(interp.main_context_mut()).expect("the C API binds");
+    interp
 }
 
 /// The text of a str value.
@@ -95,7 +95,8 @@ fn exception_pointers_name_the_builtin_classes() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     // SAFETY: init filled the pointers; they are read by value.
     let (type_error, os_error, io_error, cycle) = unsafe {
         (
@@ -131,7 +132,8 @@ fn set_string_occurred_fetch_restore_round_trip() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     // SAFETY: exported functions on the interpreter thread; pointers from init.
     unsafe {
         assert!(PyErr_Occurred().is_null());
@@ -147,7 +149,7 @@ fn set_string_occurred_fetch_restore_round_trip() {
         PyErr_Restore(t, v, tb);
         assert_eq!(PyErr_Occurred(), exc(PyExc_ValueError));
     }
-    expect_pending(&mut vm, "ValueError", "('café',)");
+    expect_pending(vm, "ValueError", "('café',)");
     // SAFETY: as above.
     unsafe {
         PyErr_SetNone(PyExc_KeyError);
@@ -155,7 +157,7 @@ fn set_string_occurred_fetch_restore_round_trip() {
         assert!(PyErr_Occurred().is_null());
         PyErr_Restore(refcnt_new(PyExc_OSError), null_mut(), null_mut());
     }
-    expect_pending(&mut vm, "OSError", "()");
+    expect_pending(vm, "OSError", "()");
 }
 
 /// Copies an exception pointer out of its static (assertions take references to operands).
@@ -175,7 +177,8 @@ fn set_object_follows_cpython_normalization() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let two = Value::int(2).expect("int");
     let message = string::from_str(&mut vm.rt, "nf").expect("str");
     let args = tuple::from_slice(&mut vm.rt, &[two, message]).expect("tuple");
@@ -190,14 +193,14 @@ fn set_object_follows_cpython_normalization() {
             "OSError(2, ...) is built now"
         );
     }
-    expect_pending(&mut vm, "FileNotFoundError", "(2, 'nf')");
+    expect_pending(vm, "FileNotFoundError", "(2, 'nf')");
     let five = Value::int(5).expect("int");
     // SAFETY: after init.
     let five_ptr = unsafe { mirror::new_ref(&mut vm.rt, five) };
     // SAFETY: exported functions; valid objects.
     unsafe { PyErr_SetObject(five_ptr, args_ptr) };
     expect_pending(
-        &mut vm,
+        vm,
         "SystemError",
         "('_PyErr_SetObject: exception 5 is not a BaseException subclass',)",
     );
@@ -220,7 +223,8 @@ fn given_exception_matches_classes_instances_and_tuples() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let lookup = vm.rt.ty(BuiltinType::LookupError).value(&vm.rt);
     let type_error = vm.rt.ty(BuiltinType::TypeError).value(&vm.rt);
     let inner = tuple::from_slice(&mut vm.rt, &[type_error, lookup]).expect("tuple");
@@ -228,7 +232,7 @@ fn given_exception_matches_classes_instances_and_tuples() {
     let outer = tuple::from_slice(&mut vm.rt, &[value_error, inner]).expect("tuple");
     // SAFETY: after init.
     let outer_ptr = unsafe { mirror::new_ref(&mut vm.rt, outer) };
-    let int_ptr = class_ptr(&mut vm, BuiltinType::Int);
+    let int_ptr = class_ptr(vm, BuiltinType::Int);
     // SAFETY: exported functions; valid objects or null.
     unsafe {
         assert_eq!(PyErr_GivenExceptionMatches(PyExc_KeyError, outer_ptr), 1);
@@ -256,8 +260,9 @@ fn normalize_exception_builds_and_believes_the_instance() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter();
-    let value = str_ptr(&mut vm, "s");
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
+    let value = str_ptr(vm, "s");
     // SAFETY: exported functions; owned references in the slots.
     unsafe {
         let (mut t, mut v, mut tb) = (refcnt_new(PyExc_ValueError), value, null_mut());
@@ -280,7 +285,7 @@ fn normalize_exception_builds_and_believes_the_instance() {
         refcnt::decref(t);
         refcnt::decref(v);
     }
-    assert!(take(&mut vm).is_none());
+    assert!(take(vm).is_none());
 }
 
 #[test]
@@ -288,25 +293,22 @@ fn canned_errors_use_cpython_messages() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     // SAFETY: exported functions.
     assert_eq!(unsafe { PyErr_BadArgument() }, 0);
     expect_pending(
-        &mut vm,
+        vm,
         "TypeError",
         "('bad argument type for built-in operation',)",
     );
     // SAFETY: exported functions.
     unsafe { PyErr_BadInternalCall() };
-    expect_pending(
-        &mut vm,
-        "SystemError",
-        "('bad argument to internal function',)",
-    );
+    expect_pending(vm, "SystemError", "('bad argument to internal function',)");
     // SAFETY: exported functions; a NUL-terminated string.
     unsafe { _PyErr_BadInternalCall(c"Objects/x.c".as_ptr(), 42) };
     expect_pending(
-        &mut vm,
+        vm,
         "SystemError",
         "('Objects/x.c:42: bad argument to internal function',)",
     );
@@ -315,7 +317,7 @@ fn canned_errors_use_cpython_messages() {
         PyErr_SetString(PyExc_TypeError, c"replaced".as_ptr());
         assert!(PyErr_NoMemory().is_null());
     }
-    expect_pending(&mut vm, "MemoryError", "()");
+    expect_pending(vm, "MemoryError", "()");
 }
 
 /// Sets the calling thread's `errno`.
@@ -337,7 +339,8 @@ fn set_from_errno_picks_the_oserror_subclass() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     set_errno(2);
     // SAFETY: exported functions; a NUL-terminated string.
     let result = unsafe { PyErr_SetFromErrnoWithFilename(PyExc_OSError, c"some/path".as_ptr()) };
@@ -360,9 +363,10 @@ fn import_errors_check_their_arguments() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter();
-    let message = str_ptr(&mut vm, "no module");
-    let name = str_ptr(&mut vm, "mod");
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
+    let message = str_ptr(vm, "no module");
+    let name = str_ptr(vm, "mod");
     // SAFETY: exported functions; valid objects or null.
     unsafe {
         assert!(PyErr_SetImportError(message, name, null_mut()).is_null());
@@ -377,14 +381,10 @@ fn import_errors_check_their_arguments() {
     assert_eq!(text(found), "mod");
     // SAFETY: as above.
     unsafe { PyErr_SetImportError(null_mut(), name, null_mut()) };
-    expect_pending(&mut vm, "TypeError", "('expected a message argument',)");
+    expect_pending(vm, "TypeError", "('expected a message argument',)");
     // SAFETY: as above.
     unsafe { PyErr_SetImportErrorSubclass(PyExc_ValueError, message, null_mut(), null_mut()) };
-    expect_pending(
-        &mut vm,
-        "TypeError",
-        "('expected a subclass of ImportError',)",
-    );
+    expect_pending(vm, "TypeError", "('expected a subclass of ImportError',)");
 }
 
 #[test]
@@ -392,7 +392,8 @@ fn new_exception_builds_module_qualified_classes() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     // SAFETY: exported functions; NUL-terminated strings, null defaults.
     let class = unsafe {
         PyErr_NewExceptionWithDoc(
@@ -421,7 +422,7 @@ fn new_exception_builds_module_qualified_classes() {
     let failed = unsafe { PyErr_NewException(c"NoDot".as_ptr(), null_mut(), null_mut()) };
     assert!(failed.is_null());
     expect_pending(
-        &mut vm,
+        vm,
         "SystemError",
         "('PyErr_NewException: name must be module.class',)",
     );
@@ -432,7 +433,8 @@ fn exception_accessors_read_and_write_the_chain() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     // SAFETY: exported functions; valid objects.
     unsafe {
         PyErr_SetString(PyExc_ValueError, c"outer".as_ptr());
@@ -456,7 +458,7 @@ fn exception_accessors_read_and_write_the_chain() {
         refcnt::decref(outer);
     }
     expect_pending(
-        &mut vm,
+        vm,
         "TypeError",
         "('__traceback__ must be a traceback or None',)",
     );
@@ -467,7 +469,8 @@ fn unicode_error_accessors_clamp_and_check_types() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     // SAFETY: exported functions; NUL-terminated strings and a readable buffer.
     unsafe {
         let error = PyUnicodeDecodeError_Create(
@@ -500,7 +503,7 @@ fn unicode_error_accessors_clamp_and_check_types() {
         refcnt::decref(plain);
     }
     expect_pending(
-        &mut vm,
+        vm,
         "TypeError",
         "('expecting a UnicodeEncodeError object, got ValueError',)",
     );
@@ -511,7 +514,8 @@ fn prep_reraise_star_checks_its_arguments() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut vm = interpreter();
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
     let empty = list::from_slice(&mut vm.rt, &[]).expect("list");
     // SAFETY: after init.
     let empty_ptr = unsafe { mirror::new_ref(&mut vm.rt, empty) };
@@ -522,7 +526,7 @@ fn prep_reraise_star_checks_its_arguments() {
         assert!(PyUnstable_Exc_PrepReraiseStar(orig, empty_ptr).is_null());
         PyErr_SetRaisedException(null_mut());
         assert!(PyUnstable_Exc_PrepReraiseStar(orig, orig).is_null());
-        let rest = take(&mut vm);
+        let rest = take(vm);
         assert_eq!(
             rest,
             Some((
@@ -534,9 +538,5 @@ fn prep_reraise_star_checks_its_arguments() {
         refcnt::decref(orig);
         refcnt::decref(empty_ptr);
     }
-    expect_pending(
-        &mut vm,
-        "ValueError",
-        "('orig must be a raised exception',)",
-    );
+    expect_pending(vm, "ValueError", "('orig must be a raised exception',)");
 }

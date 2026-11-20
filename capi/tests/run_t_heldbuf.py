@@ -61,15 +61,50 @@ view.release()
 source.append(33)
 show("after release", lambda: bytes(source))
 
-# array.array and a read-only request on bytes.
+# Independent C acquisitions and a shared memoryview acquisition pin the same array.
 numbers = array.array("i", [1, 2, 3])
-slot = m.get(numbers, False)
-show("array describe", lambda: m.describe(slot)[:5])
+first = m.get(numbers, False)
+second = m.get(numbers, True)
+show("array describe", lambda: m.describe(first)[:5])
 show("array resize while held", lambda: numbers.append(4))
-m.release(slot)
+m.release(second)
+show("array resize with one C view left", lambda: numbers.append(4))
+with memoryview(numbers) as view, view[1:] as tail:
+    view.release()
+    m.release(first)
+    show("array resize with memoryview slice left", lambda: numbers.append(4))
+    show("array memoryview slice", lambda: (tail.shape, tail.strides, tail.tolist()))
 numbers.append(4)
 show("array after", lambda: numbers.tolist())
+slot = m.get(numbers, False)
+del numbers
+gc.collect()
+show("array rooted by C", lambda: m.describe(slot)[:5])
+m.release(slot)
 show("bytes writable", lambda: m.get(b"ro", True))
+
+
+# Python buffer overrides still win on subclasses; a release callback can acquire
+# another C view of the exact array whose storage the override shares.
+class ExportingArray(array.array):
+    def __buffer__(self, flags):
+        return memoryview(self.source)
+
+    def __release_buffer__(self, view):
+        self.held = m.get(self.source, True)
+        view.release()
+
+
+exporter = ExportingArray("i", [10])
+exporter.source = array.array("B", [65, 66])
+slot = m.get(exporter, False)
+show("array subclass override", lambda: m.describe(slot)[:5])
+m.release(slot)
+show("array acquired in release", lambda: m.read(exporter.held))
+show("reentrant view pins array", lambda: exporter.source.append(67))
+m.release(exporter.held)
+exporter.source.append(67)
+show("reentrant view unpins array", lambda: exporter.source.tobytes())
 
 
 # A Python exporter's __release_buffer__ runs at PyBuffer_Release.

@@ -62,9 +62,18 @@ unsafe fn wrapper_def(slotdef: &'static SlotDef, func: *const c_void) -> &'stati
     // Definitions live as long as the process (contract §8): objects' descriptors hold
     // `&'static MethodDef`, and there is one per distinct C function, like the C tables.
     let slot: &'static ForeignSlot = Box::leak(Box::new(ForeignSlot { slotdef, func }));
-    let mut def = MethodDef::method(slotdef.name, NativeFn::Foreign(slot_wrapper))
+    let body: objects::ForeignFn = match slotdef.wrapper {
+        WrapperKind::Unary => unary_wrapper,
+        WrapperKind::Binary | WrapperKind::BinaryLeft => binary_wrapper::<false>,
+        WrapperKind::BinaryRight => binary_wrapper::<true>,
+        WrapperKind::RichCompare(_) => richcompare_wrapper,
+        _ => slot_wrapper,
+    };
+    let mut def = MethodDef::method(slotdef.name, NativeFn::Foreign(body))
         .with_doc(slotdef.doc)
         .with_data(ptr::from_ref(slot).expose_provenance());
+    def.generic_getattro = slotdef.id == crate::ffi::Py_tp_getattro
+        && func == crate::object::PyObject_GenericGetAttr as *const c_void;
     if slotdef.sequence_slot {
         def = def.as_sequence_slot();
     }
@@ -105,8 +114,7 @@ pub unsafe fn foreign_slot(def: &MethodDef) -> Option<&'static ForeignSlot> {
     registry.slots.get(&ptr::from_ref(def).addr()).copied()
 }
 
-/// The slot identity of a definition this module made for [`slot_wrapper`] or [`tp_new_body`]
-/// (both receive only such definitions): its `data`, without the registry lookup.
+/// A forward wrapper's slot identity directly from its definition, without a registry lookup.
 ///
 /// # Safety
 /// `def` was made by [`wrapper_def`] or [`new_def`].
@@ -507,7 +515,7 @@ fn defining_class(rt: &mut Rt, self_: Value, def: &'static MethodDef) -> Gc<Type
 /// `wrapper NAME() takes no keyword arguments` when keywords were passed to a wrapper that
 /// takes none.
 fn reject_keywords(rt: &mut Rt, name: &str, kwnames: Value) -> PyResult<()> {
-    if keyword_count(kwnames) == 0 {
+    if kwnames.is_none() || keyword_count(kwnames) == 0 {
         return Ok(());
     }
     Err(rt.raise(
@@ -558,25 +566,26 @@ fn as_ssize(rt: &mut Rt, value: Value) -> PyResult<isize> {
     number::index_isize(rt, value, Some(Exc::OverflowError))
 }
 
-/// The positional tuple and keyword dict (`None` without keywords) of a vectorcall-style
-/// argument list.
-fn pack_call(rt: &mut Rt, args: &[Value], kwnames: Value) -> PyResult<(Value, Option<Value>)> {
-    let keywords = keyword_count(kwnames);
-    let positional = args.len() - keywords;
-    let tuple = tuple::from_slice(rt, &args[..positional])?;
-    if keywords == 0 {
-        return Ok((tuple, None));
-    }
-    let Some(names) = Gc::<objects::tuple::Tuple>::downcast(kwnames) else {
-        return Ok((tuple, None));
+/// The positional C tuple and keyword dict (NULL without keywords) of a vectorcall-style
+/// argument list. Like C methods, slots need not bind the tuple unless C lets it escape.
+///
+/// # Safety
+/// After init, inside the call's scope.
+unsafe fn pack_call(rt: &mut Rt, args: &[Value], kwnames: Value) -> PyResult<(Owned, Owned)> {
+    let keywords = if kwnames.is_none() {
+        0
+    } else {
+        keyword_count(kwnames)
     };
-    let kwargs = dict::new(rt)?;
-    let table =
-        Gc::<Dict>::downcast(kwargs).unwrap_or_else(|| crate::fatal("dict::new made no dict"));
-    for (index, value) in args[positional..].iter().enumerate() {
-        dict::setitem(rt, table, tuple::item(names, index), *value)?;
+    let positional = args.len() - keywords;
+    // SAFETY: forwarded caller contract.
+    let tuple = Owned(unsafe { crate::tuple::from_values(rt, &args[..positional]) }?);
+    if keywords == 0 {
+        return Ok((tuple, Owned(null_mut())));
     }
-    Ok((tuple, Some(kwargs)))
+    let kwargs = crate::call::kwargs_dict(rt, &args[positional..], kwnames)?;
+    // SAFETY: forwarded caller contract.
+    Ok((tuple, unsafe { Owned::new(rt, kwargs) }?))
 }
 
 type UnaryFn = unsafe extern "C" fn(*mut PyObject) -> *mut PyObject;
@@ -604,8 +613,89 @@ unsafe fn cast<F: Copy>(func: *const c_void) -> F {
     unsafe { core::mem::transmute_copy::<*const c_void, F>(&func) }
 }
 
-/// The body of every forward slot wrapper ([`NativeFn::Foreign`]): `def.data` is its
-/// [`ForeignSlot`]; the receiver was checked by the descriptor.
+/// Formats a broken C slot result only on its error path.
+#[inline]
+fn wrapper_result(rt: &mut Rt, raw: Raw, def: &'static MethodDef, self_: Value) -> PyResult<Value> {
+    check_result(rt, raw, &|rt| {
+        let class = defining_class(rt, self_, def);
+        let tp_name = c_type_name(rt, class);
+        format!("<slot wrapper '{}' of '{tp_name}' objects>", def.name)
+    })
+}
+
+/// The common operator wrappers are separate bodies so a resolved slot calls its C
+/// function directly, without dispatching through the general wrapper-kind switch.
+fn unary_wrapper(
+    rt: &mut Rt,
+    def: &'static MethodDef,
+    self_: Value,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
+    reject_keywords(rt, def.name, kwnames)?;
+    check_num_args(rt, args, 0)?;
+    let raw = {
+        let _scope = CallScope::enter(rt);
+        // SAFETY: this body is installed only for a unary C slot; `Owned` keeps its argument alive.
+        unsafe {
+            let s = Owned::new(rt, self_)?;
+            raw_object(rt, cast::<UnaryFn>(own_slot(def).func)(s.0))
+        }
+    };
+    wrapper_result(rt, raw, def, self_)
+}
+
+fn binary_wrapper<const REFLECTED: bool>(
+    rt: &mut Rt,
+    def: &'static MethodDef,
+    self_: Value,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
+    reject_keywords(rt, def.name, kwnames)?;
+    check_num_args(rt, args, 1)?;
+    let raw = {
+        let _scope = CallScope::enter(rt);
+        // SAFETY: this body is installed only for a binary C slot.
+        unsafe {
+            let s = Owned::new(rt, self_)?;
+            let o = Owned::new(rt, args[0])?;
+            let f = cast::<BinaryFn>(own_slot(def).func);
+            let result = if REFLECTED { f(o.0, s.0) } else { f(s.0, o.0) };
+            raw_object(rt, result)
+        }
+    };
+    wrapper_result(rt, raw, def, self_)
+}
+
+fn richcompare_wrapper(
+    rt: &mut Rt,
+    def: &'static MethodDef,
+    self_: Value,
+    args: &[Value],
+    kwnames: Value,
+) -> PyResult<Value> {
+    reject_keywords(rt, def.name, kwnames)?;
+    check_num_args(rt, args, 1)?;
+    // SAFETY: this body is installed only for a `tp_richcompare` wrapper.
+    let slot = unsafe { own_slot(def) };
+    let WrapperKind::RichCompare(op) = slot.slotdef.wrapper else {
+        unreachable!("not a rich comparison wrapper");
+    };
+    let raw = {
+        let _scope = CallScope::enter(rt);
+        // SAFETY: the live operands and this definition's `richcmpfunc`.
+        unsafe {
+            let s = Owned::new(rt, self_)?;
+            let o = Owned::new(rt, args[0])?;
+            raw_object(rt, cast::<RichCmpFn>(slot.func)(s.0, o.0, op))
+        }
+    };
+    wrapper_result(rt, raw, def, self_)
+}
+
+/// The body of the remaining forward slot wrappers: `def.data` is its [`ForeignSlot`];
+/// the receiver was checked by the descriptor.
 fn slot_wrapper(
     rt: &mut Rt,
     def: &'static MethodDef,
@@ -619,11 +709,6 @@ fn slot_wrapper(
     if !slotdef.keywords {
         reject_keywords(rt, slotdef.name, kwnames)?;
     }
-    let describe = move |rt: &mut Rt| {
-        let class = defining_class(rt, self_, def);
-        let tp_name = c_type_name(rt, class);
-        format!("<slot wrapper '{}' of '{tp_name}' objects>", slotdef.name)
-    };
     // SAFETY: `slot.func` is the C function of this slot (registered by add_operators).
     let raw = unsafe {
         call_wrapped(
@@ -636,7 +721,7 @@ fn slot_wrapper(
             kwnames,
         )
     }?;
-    check_result(rt, raw, &describe)
+    wrapper_result(rt, raw, def, self_)
 }
 
 /// Runs the `wrap_*` logic of `kind` for `func`. `Err` is an argument error raised before the
@@ -654,31 +739,11 @@ unsafe fn call_wrapped(
     // Argument checks and conversions that may run Python happen before the scope.
     match kind {
         WrapperKind::None => Err(rt.raise(Exc::SystemError, "a slot without a wrapper was called")),
-        WrapperKind::Unary => {
-            check_num_args(rt, args, 0)?;
-            let _scope = CallScope::enter(rt);
-            // SAFETY: after init; the slot's function type (caller contract).
-            unsafe {
-                let s = Owned::new(rt, self_)?;
-                let result = cast::<UnaryFn>(func)(s.0);
-                Ok(raw_object(rt, result))
-            }
-        }
-        WrapperKind::Binary | WrapperKind::BinaryLeft | WrapperKind::BinaryRight => {
-            check_num_args(rt, args, 1)?;
-            let _scope = CallScope::enter(rt);
-            // SAFETY: as above.
-            unsafe {
-                let s = Owned::new(rt, self_)?;
-                let o = Owned::new(rt, args[0])?;
-                let result = if kind == WrapperKind::BinaryRight {
-                    cast::<BinaryFn>(func)(o.0, s.0)
-                } else {
-                    cast::<BinaryFn>(func)(s.0, o.0)
-                };
-                Ok(raw_object(rt, result))
-            }
-        }
+        WrapperKind::Unary
+        | WrapperKind::Binary
+        | WrapperKind::BinaryLeft
+        | WrapperKind::BinaryRight
+        | WrapperKind::RichCompare(_) => unreachable!("has a dedicated wrapper"),
         WrapperKind::Ternary | WrapperKind::TernaryRight => {
             if !(1..=2).contains(&args.len()) {
                 return Err(rt.raise(
@@ -803,25 +868,12 @@ unsafe fn call_wrapped(
             }
             Ok(Ok(Value::from_bool(status != 0)))
         }
-        WrapperKind::RichCompare(op) => {
-            check_num_args(rt, args, 1)?;
-            let _scope = CallScope::enter(rt);
-            // SAFETY: as above.
-            unsafe {
-                let s = Owned::new(rt, self_)?;
-                let o = Owned::new(rt, args[0])?;
-                let result = cast::<RichCmpFn>(func)(s.0, o.0, op);
-                Ok(raw_object(rt, result))
-            }
-        }
         WrapperKind::Call | WrapperKind::Init => {
-            let (positional, kwargs) = pack_call(rt, args, kwnames)?;
             let _scope = CallScope::enter(rt);
             // SAFETY: as above.
             unsafe {
                 let s = Owned::new(rt, self_)?;
-                let a = Owned::new(rt, positional)?;
-                let k = Owned::new_or_null(rt, kwargs)?;
+                let (a, k) = pack_call(rt, args, kwnames)?;
                 let result = if kind == WrapperKind::Call {
                     let result = cast::<TernaryFn>(func)(s.0, a.0, k.0);
                     raw_object(rt, result)
@@ -829,11 +881,6 @@ unsafe fn call_wrapped(
                     let status = cast::<ObjObjArgFn>(func)(s.0, a.0, k.0);
                     none_unless_error(status < 0)
                 };
-                // The argument tuple (unless the shared empty one) and the keyword dict are
-                // the call's own.
-                if positional != rt.consts.empty_tuple {
-                    a.release_temporary(rt);
-                }
                 k.release_temporary(rt);
                 Ok(result)
             }
@@ -1095,43 +1142,28 @@ fn tp_new_body(
         rt.clear_exception();
         format!("<built-in method __new__ of type object at {address:#x}>")
     };
-    if args.is_empty()
-        && current.is_some_and(super::slots_rev::is_object_new)
-        && subtype.layout().kind == Some(abi::ObjKind::CObject)
-        && !subtype.has_flags(TypeFlags::ABSTRACT)
-    {
-        // `object.__new__` of an extension type, without arguments: what `object_new_c` does
-        // then (`tp_alloc(subtype, 0)`), without the argument tuple it would only check.
-        let raw = {
-            let _scope = CallScope::enter(rt);
-            // SAFETY: a valid type object; the allocator returns a new reference or NULL.
-            unsafe {
-                let alloc = (*subtype_c)
-                    .tp_alloc
-                    .unwrap_or(crate::alloc::PyType_GenericAlloc);
-                raw_object(rt, alloc(subtype_c, 0))
-            }
-        };
-        return check_result(rt, raw, &describe);
-    }
-    let (positional, kwargs) = pack_call(rt, args, kwnames)?;
+    // SAFETY: this definition's slot is a `newfunc`.
+    let func = current.unwrap_or_else(|| unsafe { cast::<NewFn>(slot.func) });
+    let alloc_only = ptr::fn_addr_eq(func, crate::alloc::PyType_GenericNew as NewFn)
+        || (args.is_empty()
+            && super::slots_rev::is_object_new(func)
+            && subtype.layout().kind == Some(abi::ObjKind::CObject)
+            && !subtype.has_flags(TypeFlags::ABSTRACT));
     let raw = {
         let _scope = CallScope::enter(rt);
-        // SAFETY: `current` is the owner's `tp_new`, `slot.func` the one it had when the
-        // builtin was made.
+        // SAFETY: a valid type object and its `newfunc`. The default constructors only
+        // delegate to tp_alloc in these cases; custom allocators still run.
         unsafe {
-            let a = Owned::new(rt, positional)?;
-            let k = Owned::new_or_null(rt, kwargs)?;
-            let func = current.unwrap_or_else(|| cast::<NewFn>(slot.func));
-            let result = func(subtype_c, a.0, k.0);
-            let raw = raw_object(rt, result);
-            // The argument tuple (unless the shared empty one) and the keyword dict are the
-            // call's own.
-            if positional != rt.consts.empty_tuple {
-                a.release_temporary(rt);
+            if alloc_only {
+                let result = crate::alloc::generic_new_instance(rt, subtype_c);
+                raw_object(rt, result)
+            } else {
+                let (a, k) = pack_call(rt, args, kwnames)?;
+                let result = func(subtype_c, a.0, k.0);
+                let raw = raw_object(rt, result);
+                k.release_temporary(rt);
+                raw
             }
-            k.release_temporary(rt);
-            raw
         }
     };
     check_result(rt, raw, &describe)

@@ -19,14 +19,14 @@ use capi::{CallScope, refcnt, statics};
 use objects::string::{self, Str};
 use objects::typeops::{self, ForeignTypeSpec};
 use objects::{BuiltinType, CObject, Gc, InstanceLayout, Rt, TypeFlags, cobject, dict, tuple};
-use vm::{VmConfig, VmThread};
+use vm::{Interpreter, VmConfig, VmThread};
 
 /// One C API interpreter per process: tests take turns.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 /// A deterministic interpreter bound to the C API.
-fn interpreter(gc_stress: bool) -> Box<VmThread> {
-    let mut vm = VmThread::new(VmConfig {
+fn interpreter(gc_stress: bool) -> Box<Interpreter> {
+    let mut interp = Interpreter::new(VmConfig {
         hash_seed: Some(0),
         native_stack_bytes: 1 << 20,
         stack_bytes: 1 << 20,
@@ -34,8 +34,8 @@ fn interpreter(gc_stress: bool) -> Box<VmThread> {
         ..VmConfig::default()
     })
     .expect("interpreter starts");
-    capi::init(&mut vm).expect("the C API binds");
-    vm
+    capi::init(interp.main_context_mut()).expect("the C API binds");
+    interp
 }
 
 /// A fresh `str` of `text`.
@@ -51,7 +51,8 @@ fn contents(value: Value) -> String {
 #[test]
 fn singletons_and_small_ints_are_static_and_immortal() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
@@ -93,7 +94,8 @@ fn singletons_and_small_ints_are_static_and_immortal() {
 #[test]
 fn heap_values_have_one_cached_mirror() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     let value = text(rt, "hello");
     // SAFETY: the C API is bound to this interpreter on this thread.
@@ -129,7 +131,8 @@ fn heap_values_have_one_cached_mirror() {
 #[test]
 fn immediates_get_fresh_mirrors() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     let big = Value::int(1 << 40).expect("immediate");
     let float = Value::from_f64(2.5);
@@ -205,21 +208,24 @@ fn check_c_references_are_roots(vm: &mut VmThread) {
 #[test]
 fn c_references_keep_objects_alive() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
-    check_c_references_are_roots(&mut vm);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
+    check_c_references_are_roots(vm);
 }
 
 #[test]
 fn c_references_keep_objects_alive_under_gc_stress() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(true);
-    check_c_references_are_roots(&mut vm);
+    let mut interp = interpreter(true);
+    let vm = interp.main_context_mut();
+    check_c_references_are_roots(vm);
 }
 
 #[test]
 fn mirrors_are_released_after_their_objects_die() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let before = capi::binding_count();
     for index in 0..64 {
         released_by_c(&mut vm.rt, index);
@@ -239,7 +245,8 @@ fn mirrors_are_released_after_their_objects_die() {
 #[test]
 fn a_minor_releases_the_bindings_of_finalized_objects_it_reclaims() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     vm.rt.collect();
     vm.service_collector_queues().expect("queues");
     let before = capi::binding_count();
@@ -268,7 +275,8 @@ fn a_minor_releases_the_bindings_of_finalized_objects_it_reclaims() {
 #[test]
 fn pins_keep_borrowed_results_valid() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     let first = Value::int(1 << 41).expect("immediate");
     let second = Value::int(1 << 42).expect("immediate");
@@ -382,7 +390,8 @@ fn native_owned_by_companion(rt: &mut Rt) -> usize {
 #[test]
 fn extension_instances_are_deallocated_when_their_companion_dies() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     bind_test_type(&mut vm.rt);
     DEALLOCS.store(0, Ordering::SeqCst);
     // An unbound block is deallocated at its last reference, as in CPython.
@@ -411,7 +420,8 @@ fn extension_instances_are_deallocated_when_their_companion_dies() {
 #[test]
 fn py_size_reads_ob_size() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     // SAFETY: the C API is bound to this interpreter on this thread.
     unsafe {
         let op = mirror::alloc_object(
@@ -434,7 +444,8 @@ fn py_size_reads_ob_size() {
 #[test]
 fn uniqueness_queries_are_consistent() {
     let _serial = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut vm = interpreter(false);
+    let mut interp = interpreter(false);
+    let vm = interp.main_context_mut();
     let rt = &mut vm.rt;
     let bound = text(rt, "visible to Python");
     // SAFETY: the C API is bound to this interpreter on this thread.

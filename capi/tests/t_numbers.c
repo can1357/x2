@@ -10,6 +10,10 @@
 
 #define ERRCHECK(cond) do { if ((cond) && PyErr_Occurred()) return NULL; } while (0)
 
+/* Compiled with pristine headers, even for the x2 build of this module. */
+int t_numbers_stock_compact(const PyLongObject *o, Py_ssize_t *value);
+int t_numbers_add_stock_longs(PyObject *m);
+
 static PyObject *
 as_long(PyObject *m, PyObject *o)
 {
@@ -289,11 +293,19 @@ compact(PyObject *m, PyObject *o)
         PyErr_SetString(PyExc_TypeError, "need an int");
         return NULL;
     }
-    int is_compact = PyUnstable_Long_IsCompact((PyLongObject *)o);
+    PyLongObject *number = (PyLongObject *)o;
+    int is_compact = PyUnstable_Long_IsCompact(number);
+    Py_ssize_t value = is_compact ? PyUnstable_Long_CompactValue(number) : 0;
+    Py_ssize_t stock_value = 0;
+    int stock_is_compact = t_numbers_stock_compact(number, &stock_value);
+    if (!!is_compact != !!stock_is_compact || value != stock_value) {
+        PyErr_SetString(PyExc_AssertionError, "stock and source-header compact int checks disagree");
+        return NULL;
+    }
     if (!is_compact) {
         return Py_BuildValue("(iO)", 0, Py_None);
     }
-    return Py_BuildValue("(in)", 1, PyUnstable_Long_CompactValue((PyLongObject *)o));
+    return Py_BuildValue("(in)", 1, value);
 }
 
 static PyObject *
@@ -779,5 +791,10 @@ static struct PyModuleDef module = {
 PyMODINIT_FUNC
 PyInit_t_numbers(void)
 {
-    return PyModule_Create(&module);
+    PyObject *m = PyModule_Create(&module);
+    if (m != NULL && t_numbers_add_stock_longs(m) < 0) {
+        Py_DECREF(m);
+        return NULL;
+    }
+    return m;
 }

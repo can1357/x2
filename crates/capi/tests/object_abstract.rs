@@ -13,7 +13,7 @@ use capi::{mirror, refcnt};
 use objects::dict::{self, Dict};
 use objects::string::Str;
 use objects::{Gc, Rt, hashing, list, repr, slice, string, tuple};
-use vm::{VmConfig, VmThread};
+use vm::{Interpreter, VmConfig};
 
 unsafe extern "C" {
     fn PyObject_GetAttrString(v: *mut PyObject, name: *const c_char) -> *mut PyObject;
@@ -74,14 +74,15 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// One interpreter at a time: the C API binds the process to one `VmThread`.
+/// The tests take turns with the process-wide C API statics.
 static LOCK: Mutex<()> = Mutex::new(());
 
 /// Runs `body` on a fresh interpreter with the C API bound and a call scope entered.
 fn with_capi(stress: bool, body: impl FnOnce(&mut Rt)) {
     let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut vm = VmThread::new(VmConfig::default()).expect("interpreter");
-    capi::init(&mut vm).expect("C API init");
+    let mut interp = Interpreter::new(VmConfig::default()).expect("interpreter");
+    let vm = interp.main_context_mut();
+    capi::init(vm).expect("C API init");
     if stress {
         vm.rt.heap_mut().set_stress(gc::Stress::On);
     }

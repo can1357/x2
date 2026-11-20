@@ -11,10 +11,11 @@ ADR 0123 but no wheel of that kind has been tried yet, so pip keeps picking the 
 
 x2's `_sysconfigdata` sets `WHEEL_PKG_DIR` to `<checkout>/target/wheels` when that directory
 holds a `pip-*.whl`; ensurepip then prefers it over its bundled wheel, else installs stock pip.
-The patch below (OLD -> NEW) is pinned to the bundled pip version: a new oracle pip stops the
-script until the patch is re-checked against its `packaging`.
+The patch below (OLD -> NEW) is reviewed for the oracle's pip 26.2.2 on macOS and 26.3 on
+Linux. Both versions select x2 wheel candidates through their vendored `generic_tags`.
+Any other bundled pip stops the script until that path and its `packaging` are re-checked.
 
-    python3.15 tools/build_pip_wheel.py [OUTDIR]     (any CPython 3.15 or x2; default target/wheels)
+    python3.15 tools/build_pip_wheel.py [OUTDIR]     (one of the reviewed bundles; default target/wheels)
 """
 
 import base64
@@ -25,9 +26,11 @@ from importlib import resources
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PIP_VERSION = "26.2.2"
+PIP_BUNDLES = {
+    f"pip-{version}-py3-none-any.whl": f"pip-{version}.dist-info/RECORD"
+    for version in ("26.2.2", "26.3")
+}
 TAGS = "pip/_vendor/packaging/tags.py"
-RECORD_SUFFIX = ".dist-info/RECORD"
 
 OLD = """\
     if "none" not in abis:
@@ -61,12 +64,15 @@ def record_hash(data):
 def main():
     out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "target" / "wheels"
     bundled = resources.files("ensurepip") / "_bundled"
-    source = next(entry for entry in bundled.iterdir() if entry.name.startswith("pip-"))
-    if source.name != f"pip-{PIP_VERSION}-py3-none-any.whl":
+    sources = [entry for entry in bundled.iterdir() if entry.name.startswith("pip-")]
+    if len(sources) != 1 or sources[0].name not in PIP_BUNDLES:
+        found = ", ".join(sorted(entry.name for entry in sources)) or "none"
         sys.exit(
-            f"build_pip_wheel: the bundled wheel is {source.name}, the patch is for pip "
-            f"{PIP_VERSION}; re-check the generic_tags patch and update PIP_VERSION"
+            f"build_pip_wheel: found {found}; expected exactly one reviewed bundle "
+            f"({', '.join(PIP_BUNDLES)}); re-check the generic_tags patch before adding a version"
         )
+    (source,) = sources
+    record_name = PIP_BUNDLES[source.name]
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / source.name
     with resources.as_file(source) as source_path, zipfile.ZipFile(source_path) as wheel:
@@ -77,13 +83,12 @@ def main():
         sys.exit(f"build_pip_wheel: {TAGS} in {source.name} no longer has the generic_tags loop")
     patched = text.replace(OLD, NEW).encode()
     members[TAGS] = (info, patched)
-    record_name = next(name for name in members if name.endswith(RECORD_SUFFIX))
     record_info, record = members[record_name]
-    lines = []
-    for line in record.decode().splitlines():
-        if line.startswith(TAGS + ","):
-            line = f"{TAGS},{record_hash(patched)},{len(patched)}"
-        lines.append(line)
+    lines = record.decode().splitlines()
+    entries = [i for i, line in enumerate(lines) if line.startswith(TAGS + ",")]
+    if len(entries) != 1:
+        sys.exit(f"build_pip_wheel: expected exactly one {TAGS} entry in {record_name}")
+    lines[entries[0]] = f"{TAGS},{record_hash(patched)},{len(patched)}"
     members[record_name] = (record_info, ("\n".join(lines) + "\n").encode())
     temporary = target.with_suffix(".tmp")
     with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as wheel:

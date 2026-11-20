@@ -517,6 +517,10 @@ static PyType_Spec sslerror_type_spec = {
     .slots = sslerror_type_slots
 };
 
+static int
+ssl_error_maps(_sslmodulestate *state, PyObject **reasons, PyObject **libraries);
+#line 508  /* x2: CPython's line numbering */
+
 static void
 fill_and_set_sslerror(_sslmodulestate *state,
                       PySSLSocket *sslsock, PyObject *type, int ssl_errno,
@@ -533,13 +537,18 @@ fill_and_set_sslerror(_sslmodulestate *state,
 
     if (errcode != 0) {
         int lib, reason;
+        PyObject *reasons, *libraries;
 
+        if (ssl_error_maps(state, &reasons, &libraries) < 0) {
+            goto fail;
+        }
+#line 526  /* x2: CPython's line numbering */
         lib = ERR_GET_LIB(errcode);
         reason = ERR_GET_REASON(errcode);
         key = Py_BuildValue("ii", lib, reason);
         if (key == NULL)
             goto fail;
-        reason_obj = PyDict_GetItemWithError(state->err_codes_to_names, key);
+        reason_obj = PyDict_GetItemWithError(reasons, key);
         Py_DECREF(key);
         if (reason_obj == NULL && PyErr_Occurred()) {
             goto fail;
@@ -547,7 +556,7 @@ fill_and_set_sslerror(_sslmodulestate *state,
         key = PyLong_FromLong(lib);
         if (key == NULL)
             goto fail;
-        lib_obj = PyDict_GetItemWithError(state->lib_codes_to_names, key);
+        lib_obj = PyDict_GetItemWithError(libraries, key);
         Py_DECREF(key);
         if (lib_obj == NULL && PyErr_Occurred()) {
             goto fail;
@@ -7337,57 +7346,85 @@ sslmodule_init_constants(PyObject *m)
     return 0;
 }
 
+/* x2: normal imports and handshakes need neither of these private dictionaries. */
 static int
-sslmodule_init_errorcodes(PyObject *module)
+ssl_error_maps(_sslmodulestate *state, PyObject **reasons, PyObject **libraries)
 {
-    _sslmodulestate *state = get_ssl_state(module);
+    PyMutex_Lock(&state->error_codes_lock);
+    *reasons = state->err_codes_to_names;
+    *libraries = state->lib_codes_to_names;
+    PyMutex_Unlock(&state->error_codes_lock);
+    if (*reasons != NULL) {
+        return 0;
+    }
 
-    struct py_ssl_error_code *errcode;
-    struct py_ssl_library_code *libcode;
+    PyObject *reason_map = PyDict_New();
+    PyObject *library_map = NULL;
+    if (reason_map == NULL) {
+        goto fail;
+    }
+    library_map = PyDict_New();
+    if (library_map == NULL) {
+        goto fail;
+    }
 
-    /* Mappings for error codes */
-    state->err_codes_to_names = PyDict_New();
-    if (state->err_codes_to_names == NULL)
-        return -1;
-    state->lib_codes_to_names = PyDict_New();
-    if (state->lib_codes_to_names == NULL)
-        return -1;
-
-    errcode = error_codes;
-    while (errcode->mnemonic != NULL) {
-        PyObject *mnemo = PyUnicode_FromString(errcode->mnemonic);
+    for (const struct py_ssl_error_code *code = error_codes; code->mnemonic; code++) {
+        PyObject *mnemo = PyUnicode_FromString(code->mnemonic);
         if (mnemo == NULL) {
-            return -1;
+            goto fail;
         }
-        PyObject *key = Py_BuildValue("ii", errcode->library, errcode->reason);
+        PyObject *key = Py_BuildValue("ii", code->library, code->reason);
         if (key == NULL) {
             Py_DECREF(mnemo);
-            return -1;
+            goto fail;
         }
-        int rc = PyDict_SetItem(state->err_codes_to_names, key, mnemo);
+        int rc = PyDict_SetItem(reason_map, key, mnemo);
         Py_DECREF(key);
         Py_DECREF(mnemo);
         if (rc < 0) {
-            return -1;
+            goto fail;
         }
-        errcode++;
     }
 
-    libcode = library_codes;
-    while (libcode->library != NULL) {
-        PyObject *mnemo, *key;
-        key = PyLong_FromLong(libcode->code);
-        mnemo = PyUnicode_FromString(libcode->library);
-        if (key == NULL || mnemo == NULL)
-            return -1;
-        if (PyDict_SetItem(state->lib_codes_to_names, key, mnemo))
-            return -1;
+    for (const struct py_ssl_library_code *code = library_codes; code->library; code++) {
+        PyObject *mnemo = PyUnicode_FromString(code->library);
+        if (mnemo == NULL) {
+            goto fail;
+        }
+        PyObject *key = PyLong_FromLong(code->code);
+        if (key == NULL) {
+            Py_DECREF(mnemo);
+            goto fail;
+        }
+        int rc = PyDict_SetItem(library_map, key, mnemo);
         Py_DECREF(key);
         Py_DECREF(mnemo);
-        libcode++;
+        if (rc < 0) {
+            goto fail;
+        }
     }
 
+    /* No allocation or decref under the mutex; a reentrant or concurrent lookup may
+       already have published the maps. Always use the published string objects. */
+    PyMutex_Lock(&state->error_codes_lock);
+    if (state->err_codes_to_names == NULL) {
+        state->err_codes_to_names = reason_map;
+        state->lib_codes_to_names = library_map;
+        reason_map = NULL;
+        library_map = NULL;
+    }
+    *reasons = state->err_codes_to_names;
+    *libraries = state->lib_codes_to_names;
+    PyMutex_Unlock(&state->error_codes_lock);
+    Py_XDECREF(reason_map);
+    Py_XDECREF(library_map);
     return 0;
+
+fail:
+    Py_XDECREF(reason_map);
+    Py_XDECREF(library_map);
+    return -1;
+#line 7340  /* x2: CPython's line numbering */
 }
 
 static void
@@ -7529,7 +7566,7 @@ static PyModuleDef_Slot sslmodule_slots[] = {
     {Py_mod_exec, sslmodule_init_types},
     {Py_mod_exec, sslmodule_init_exceptions},
     {Py_mod_exec, sslmodule_init_socketapi},
-    {Py_mod_exec, sslmodule_init_errorcodes},
+#line 7482  /* x2: CPython's line numbering */
     {Py_mod_exec, sslmodule_init_constants},
     {Py_mod_exec, sslmodule_init_versioninfo},
     {Py_mod_exec, sslmodule_init_strings},

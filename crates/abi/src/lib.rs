@@ -35,5 +35,5 @@ pub use opcodes::{
     Access, CommonConst, INSTRUMENTATION_OPCODES, JENTER, JIT_OPCODES, JLOOP, Op, OpInfo, Operands,
     Role, SiteKind, Span,
 };
-pub use thread::{RootRange, Thread};
+pub use thread::{RootContext, RootRange, RootSlots, Thread, rooted, try_rooted};
 pub use value::{Kind, Value};

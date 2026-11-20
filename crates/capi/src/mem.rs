@@ -114,6 +114,20 @@ fn table(index: usize) -> PyMemAllocatorEx {
     unsafe { DOMAINS[index] }
 }
 
+/// Whether a zeroed OBJ block can be initialized directly instead of going through the
+/// raw-block callback. Hooks (including the debug allocator) must still see the allocation.
+#[inline]
+pub(crate) fn uses_default_object_calloc() -> bool {
+    let allocator = table(2);
+    allocator.ctx.is_null()
+        && allocator.calloc.is_some_and(|calloc| {
+            core::ptr::fn_addr_eq(
+                calloc,
+                alloc::obj_calloc as unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut c_void,
+            )
+        })
+}
+
 /// Calls `malloc` of `allocator` (NULL when the hook left it unset).
 unsafe fn call_malloc(allocator: PyMemAllocatorEx, size: usize) -> *mut c_void {
     match allocator.malloc {

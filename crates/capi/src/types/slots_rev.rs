@@ -18,18 +18,17 @@
 use core::ffi::{c_int, c_void};
 use core::ptr::null;
 
-use abi::Value;
+use abi::{Value, rooted};
 use objects::descr::NativeFunction;
 use objects::dict::{self, Dict};
-use objects::string::Str;
 use objects::tuple::{self, Tuple};
 use objects::{
-    BuiltinType, Exc, Gc, PyResult, RichOp, Rt, Slot, Type, TypeFlags, attribute, call, compare,
-    container, hashing, int, intern, mro, number,
+    BuiltinType, Exc, Gc, Name, PyResult, RichOp, Rt, Slot, Type, TypeFlags, attribute, call,
+    compare, container, hashing, int, intern, mro, number,
 };
 use objects::{MethodKind, NativeFn};
 
-use super::slotdefs::{SlotDef, group_of, groups, slot_ptr};
+use super::slotdefs::{SlotDef, groups, slot_ptr};
 use super::slots_fwd::foreign_slot_of;
 use crate::ffi::{
     Py_buffer, Py_hash_t, Py_mp_length, Py_ssize_t, Py_tp_hash, Py_tp_iternext, PyNumberMethods,
@@ -76,31 +75,41 @@ const DEDICATED: &[BuiltinType] = &[
 /// After init; `tp` is a valid type object whose suite pointers are null or point to suites
 /// it owns, and whose x2 type is `ty`.
 pub unsafe fn fill(rt: &mut Rt, tp: *mut PyTypeObject, ty: Gc<Type>) -> PyResult<()> {
-    for first in groups() {
+    // SAFETY: forwarded caller contract.
+    unsafe { fill_slots(rt, tp, ty, false) }
+}
+
+unsafe fn fill_slots(
+    rt: &mut Rt,
+    tp: *mut PyTypeObject,
+    ty: Gc<Type>,
+    builtin_slots: bool,
+) -> PyResult<()> {
+    for group in groups() {
         // SAFETY: a valid type object (caller contract).
-        let ptr = unsafe { slot_ptr(tp, first) };
+        let ptr = unsafe { slot_ptr(tp, &group[0]) };
         if ptr.is_null() {
             continue;
         }
-        let function = resolve(rt, ty, first)?;
+        let function = resolve(rt, ty, group, builtin_slots)?;
         // SAFETY: the slot's field inside `tp` or one of its suites.
         unsafe { *ptr = function };
     }
     Ok(())
 }
 
-/// [`fill`] for a static builtin type object (`PyLong_Type`, ...): the slots of `builtin`.
+/// [`fill`] for a static builtin type object (`PyLong_Type`, ...), using its ready slot cache.
 ///
 /// # Safety
-/// As for [`fill`].
+/// As for [`fill`]; `tp` must be the static of `builtin`.
 pub unsafe fn fill_builtin(
     rt: &mut Rt,
     tp: *mut PyTypeObject,
     builtin: BuiltinType,
 ) -> PyResult<()> {
     let ty = rt.ty(builtin);
-    // SAFETY: forwarded caller contract.
-    unsafe { fill(rt, tp, ty) }
+    // SAFETY: forwarded caller contract; the builtin's slot cache is ready.
+    unsafe { fill_slots(rt, tp, ty, true) }
 }
 
 /// The generic `tp_setattro` (CPython's `slot_tp_setattro`), which `hackcheck` recognizes.
@@ -108,19 +117,31 @@ pub fn generic_setattro() -> *const c_void {
     tp_setattro::<GENERIC> as *const c_void
 }
 
-/// The function for the C slot of the group `first` (CPython's `update_one_slot`).
-fn resolve(rt: &mut Rt, ty: Gc<Type>, first: &'static SlotDef) -> PyResult<*const c_void> {
+/// Looks up a C slot's dunder, reusing the ready builtin's Python slot where available.
+fn lookup_slot(rt: &Rt, ty: Gc<Type>, name: Name, builtin_slots: bool) -> Option<Value> {
+    // For builtins, even the __new__ slot is the raw MRO hit. A heap type's cached
+    // __new__ can instead contain the solid base's constructor.
+    if builtin_slots && let Some(&slot) = Slot::ALL.get(name as usize) {
+        return ty.slot(slot);
+    }
+    mro::lookup_name(rt, ty, name)
+}
+
+/// The function for one C slot group (CPython's `update_one_slot`).
+fn resolve(
+    rt: &mut Rt,
+    ty: Gc<Type>,
+    group: &'static [SlotDef],
+    builtin_slots: bool,
+) -> PyResult<*const c_void> {
+    let first = &group[0];
     let mut specific: *const c_void = null();
     let mut generic: *const c_void = null();
     let mut use_generic = false;
     let heap = ty.has_flags(TypeFlags::HEAP_TYPE);
     let mapping_builtin = !heap && ty.has_flags(TypeFlags::MAPPING);
-    for def in group_of(first) {
-        let key = intern::intern_static(rt, def.name)?;
-        let Some(name) = Gc::<Str>::downcast(key) else {
-            continue;
-        };
-        let Some(found) = mro::lookup(ty, name) else {
+    for def in group {
+        let Some(found) = lookup_slot(rt, ty, def.name_id, builtin_slots) else {
             // `update_one_slot` runs for heap types only; static types keep NULL.
             if def.id == Py_tp_iternext && heap {
                 specific = next_not_implemented as *const c_void;
@@ -131,7 +152,10 @@ fn resolve(rt: &mut Rt, ty: Gc<Type>, first: &'static SlotDef) -> PyResult<*cons
             specific = PyObject_HashNotImplemented as *const c_void;
             continue;
         }
-        if !heap && def.id == Py_mp_length && !has_getitem(rt, ty)? {
+        if !heap
+            && def.id == Py_mp_length
+            && lookup_slot(rt, ty, Name::GetItem, builtin_slots).is_none()
+        {
             // Builtin types define `mp_length` with their mapping methods only (`set` has
             // `sq_length` but no mapping suite).
             continue;
@@ -195,12 +219,6 @@ fn slot_dups_allow_generic(rt: &mut Rt, ty: Gc<Type>, def: &'static SlotDef) -> 
         count += 1;
     }
     Ok(count != 1 || filled.is_some_and(|only| only.same_slot(def)))
-}
-
-/// True when `ty`'s MRO defines `__getitem__`.
-fn has_getitem(rt: &mut Rt, ty: Gc<Type>) -> PyResult<bool> {
-    let key = intern::intern_static(rt, "__getitem__")?;
-    Ok(Gc::<Str>::downcast(key).is_some_and(|name| mro::lookup(ty, name).is_some()))
 }
 
 /// What a special method found in the MRO means for one slot-table entry.
@@ -476,10 +494,10 @@ fn with_call_args<R>(
     let keyword_count = keywords.map_or(0, dict::len);
     rooted(rt, skip + count + 2 * keyword_count, |rt, slots| {
         if let Some(first) = prefix {
-            slots[0] = first;
+            slots.set(0, first);
         }
         for index in 0..count {
-            slots[skip + index] = tuple::item(positional, index);
+            slots.set(skip + index, tuple::item(positional, index));
         }
         let mut kwnames = Value::NONE;
         if let Some(keywords) = keywords {
@@ -490,8 +508,8 @@ fn with_call_args<R>(
                 if index == keyword_count {
                     break;
                 }
-                slots[skip + count + index] = value;
-                slots[names_at + index] = key;
+                slots.set(skip + count + index, value);
+                slots.set(names_at + index, key);
                 index += 1;
             }
             kwnames = tuple::from_slice(rt, &slots[names_at..names_at + index])?;
@@ -499,24 +517,6 @@ fn with_call_args<R>(
         }
         body(rt, &slots[..skip + count], kwnames)
     })
-}
-
-/// Runs `body` with `len` value slots (initially `None`) that the collector treats as roots
-/// for the duration of the call (G1).
-fn rooted<R>(
-    rt: &mut Rt,
-    len: usize,
-    body: impl FnOnce(&mut Rt, &mut [Value]) -> PyResult<R>,
-) -> PyResult<R> {
-    let mut slots = vec![Value::NONE; len];
-    let mut range = abi::RootRange::new(slots.as_ptr(), len);
-    // SAFETY: `range` stays on this frame, unmoved, until it is unlinked below, and `slots` is
-    // never resized while linked.
-    unsafe { rt.th.link_roots(&raw mut range) };
-    let result = body(rt, &mut slots);
-    // SAFETY: linked above.
-    unsafe { rt.th.unlink_roots(&raw mut range) };
-    result
 }
 
 // ---------------------------------------------------------------------------------------
@@ -815,8 +815,28 @@ unsafe extern "C" fn tp_new<const B: u8>(
         // SAFETY: forwarded caller contract.
         return unsafe { object_new_c(subtype, args, kwargs) };
     }
-    // SAFETY: as for `unary`.
+    // SAFETY: C passes a ready type and live args/kwargs on the interpreter thread after init.
     unsafe {
+        if B == BuiltinType::Int as u8
+            && subtype != crate::types::builtin::static_type(BuiltinType::Int)
+        {
+            let rt = crate::rt();
+            let result = (|| {
+                let ty = super::ensure_ready(rt, subtype)?;
+                rooted(rt, 3, |rt, roots| {
+                    roots.set(0, ty.value(rt));
+                    roots.set(1, arg(rt, args)?);
+                    roots.set(2, arg_or_none(rt, kwargs)?);
+                    with_call_args(rt, None, roots[1], roots[2], |rt, values, kwnames| {
+                        // with_call_args roots values; it has finished reading args and kwargs.
+                        roots.set(1, kwnames);
+                        roots.set(2, int::parse_new(rt, ty, values, roots[1])?);
+                        crate::long::allocate_subtype(rt, subtype, roots[2])
+                    })
+                })
+            })();
+            return result.unwrap_or(core::ptr::null_mut());
+        }
         object_slot(|rt| {
             let subtype = arg(rt, subtype.cast())?;
             let args = arg(rt, args)?;
@@ -881,7 +901,7 @@ fn builtin_new(
     values.push(subtype);
     values.extend_from_slice(args);
     rooted(rt, values.len(), |rt, slots| {
-        slots.copy_from_slice(&values);
+        slots.copy_from_slice(0, &values);
         call::call(rt, new, slots, kwnames)
     })
 }
@@ -965,12 +985,7 @@ pub unsafe extern "C" fn object_new_c(
     })();
     match checked {
         // SAFETY: a valid type object; the allocator returns a new reference or NULL.
-        Ok(true) => unsafe {
-            let alloc = (*subtype)
-                .tp_alloc
-                .unwrap_or(crate::alloc::PyType_GenericAlloc);
-            alloc(subtype, 0)
-        },
+        Ok(true) => unsafe { crate::alloc::generic_new_instance(rt, subtype) },
         Ok(false) => {
             // SAFETY: valid objects (caller contract).
             unsafe {

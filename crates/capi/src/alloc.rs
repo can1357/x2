@@ -45,10 +45,10 @@ pub(crate) fn init() {
 
 // ---- the OBJ domain's default allocator: head blocks ----------------------------------------
 
-/// The head of a fresh `PyObject_Malloc` block of size class `class`.
-const fn raw_head(class: u8) -> MirrorHead {
+/// The head of a raw allocation; the requested extent remains until the object binds.
+const fn raw_head(class: u8, size: usize) -> MirrorHead {
     MirrorHead {
-        value: Value::UNBOUND,
+        value: Value::from_bits(size as u64),
         pins: null_mut(),
         link: u32::MAX,
         track: u32::MAX,
@@ -61,9 +61,10 @@ const fn raw_head(class: u8) -> MirrorHead {
 
 /// A RAW head block with `size` usable bytes (zeroed when asked), or NULL.
 unsafe fn new_block(size: usize, zeroed: bool) -> *mut c_void {
-    let Some(total) = size.max(1).checked_add(HEAD_SIZE) else {
+    if size > isize::MAX as usize - HEAD_SIZE - 15 {
         return null_mut();
-    };
+    }
+    let total = size.max(1) + HEAD_SIZE;
     // SAFETY: the OBJ domain is used on the interpreter thread after init.
     let rt = unsafe { crate::rt() };
     // SAFETY: after init; the block cache counts the external bytes itself.
@@ -73,7 +74,7 @@ unsafe fn new_block(size: usize, zeroed: bool) -> *mut c_void {
     }
     let head = block.cast::<MirrorHead>();
     // SAFETY: blocks are 16-byte aligned and this one holds the head.
-    unsafe { head.write(raw_head(class)) };
+    unsafe { head.write(raw_head(class, size)) };
     mirror::object(head).cast()
 }
 
@@ -194,7 +195,12 @@ unsafe fn resize_block(head: *mut MirrorHead, size: usize) -> Option<*mut Mirror
     }
     // SAFETY: the moved block keeps the head; its size class is unknown now, so it is counted
     // by its usable size from here on.
-    unsafe { (*moved).reserved = 0 };
+    unsafe {
+        (*moved).reserved = 0;
+        if (*moved).flags & (MirrorFlags::BOUND | MirrorFlags::IMMEDIATE) == 0 {
+            (*moved).value = Value::from_bits(size as u64);
+        }
+    }
     let heap = rt.heap_mut();
     heap.note_external_free(old);
     heap.note_external_alloc(mirror::usable_size(moved.cast()));
@@ -269,18 +275,6 @@ fn kind_for_type(rt: &Rt, ty: Gc<Type>) -> MirrorKind {
             _ => MirrorKind::Object,
         }
     }
-}
-
-/// True for the kinds whose C-primary objects C fills in place (the rest are made by x2).
-const fn is_c_primary_kind(kind: MirrorKind) -> bool {
-    matches!(
-        kind,
-        MirrorKind::Native
-            | MirrorKind::Type
-            | MirrorKind::Float
-            | MirrorKind::Complex
-            | MirrorKind::Tuple
-    )
 }
 
 /// The nearest builtin type in `ty`'s base chain (`object` at worst).
@@ -389,6 +383,9 @@ unsafe fn compute_shape(rt: &mut Rt, tp: *mut PyTypeObject) -> (MirrorKind, bool
     let kind = kind_for_type(rt, ty);
     let native = match kind {
         MirrorKind::Native | MirrorKind::Type => true,
+        // SAFETY: a ready long subtype. Its allocator/deallocator may own C state even
+        // when it inherits int's basicsize.
+        MirrorKind::Long => unsafe { crate::types::native_size(tp) != 0 },
         // SAFETY: as above; after init.
         _ => unsafe { (*tp).tp_basicsize > base_basic_size(rt, ty, kind) },
     };
@@ -409,12 +406,23 @@ unsafe fn set_new_type(op: *mut PyObject, tp: *mut PyTypeObject) {
 /// `_PyObject_Init`: a RAW block becomes a C-primary object of `tp` with count 1; an object is
 /// re-initialised; foreign memory (no head) becomes a statically allocated immortal object.
 unsafe fn init_object(rt: &mut Rt, op: *mut PyObject, tp: *mut PyTypeObject) {
+    // SAFETY: caller provides writable object storage and a valid type.
+    unsafe { init_with_shape(op, tp, || c_primary_shape(rt, tp)) };
+}
+
+/// Initializes an object, using a precomputed type shape when the allocator has one.
+#[inline]
+unsafe fn init_with_shape(
+    op: *mut PyObject,
+    tp: *mut PyTypeObject,
+    shape: impl FnOnce() -> (MirrorKind, bool),
+) {
     // SAFETY: `op` is writable memory of at least a `PyObject` and `tp` a valid type (caller
     // contract); the head exists when the tag says so.
     unsafe {
         match tag_of(op.cast()) {
             HEAD_TAG_RAW => {
-                let (kind, native) = c_primary_shape(rt, tp);
+                let (kind, native) = shape();
                 let head = mirror::head(op);
                 (*head).kind = kind;
                 (*head).flags = if native { MirrorFlags::NATIVE } else { 0 };
@@ -441,6 +449,18 @@ unsafe fn var_size(tp: *mut PyTypeObject, nitems: Py_ssize_t) -> usize {
     let (basic, item) = unsafe { ((*tp).tp_basicsize as usize, (*tp).tp_itemsize as usize) };
     let size = basic.wrapping_add((nitems as usize).wrapping_mul(item));
     size.wrapping_add(size_of::<usize>() - 1) & !(size_of::<usize>() - 1)
+}
+
+/// Stock variable allocation, with checked digit space for long builders.
+unsafe fn alloc_var_size(tp: *mut PyTypeObject, nitems: Py_ssize_t) -> Option<usize> {
+    // SAFETY: caller has a valid type; only the long layout has a tagged digit tail.
+    unsafe {
+        if (*tp).tp_flags & crate::ffi::Py_TPFLAGS_LONG_SUBCLASS != 0 {
+            crate::long::subtype_size(tp, usize::try_from(nitems).ok()?)
+        } else {
+            Some(var_size(tp, nitems))
+        }
+    }
 }
 
 /// Raises `MemoryError()` and returns NULL.
@@ -514,7 +534,10 @@ pub unsafe extern "C" fn _PyObject_NewVar(
 ) -> *mut PyVarObject {
     // SAFETY: a valid type; the OBJ domain on the interpreter thread.
     unsafe {
-        let op = mem::PyObject_Malloc(var_size(tp, nitems)).cast::<PyVarObject>();
+        let Some(size) = alloc_var_size(tp, nitems) else {
+            return no_memory(crate::rt());
+        };
+        let op = mem::PyObject_Malloc(size).cast::<PyVarObject>();
         PyObject_InitVar(op, tp, nitems)
     }
 }
@@ -566,7 +589,11 @@ pub unsafe extern "C" fn _PyObject_GC_NewVar(
         return null_mut();
     }
     // SAFETY: a valid type.
-    let op = unsafe { gc_alloc(rt, var_size(tp, nitems)) }.cast::<PyVarObject>();
+    let Some(size) = (unsafe { alloc_var_size(tp, nitems) }) else {
+        return no_memory(rt);
+    };
+    // SAFETY: allocator called on the interpreter thread.
+    let op = unsafe { gc_alloc(rt, size) }.cast::<PyVarObject>();
     if !op.is_null() {
         // SAFETY: a fresh block with room for `nitems` items.
         unsafe {
@@ -783,30 +810,83 @@ unsafe fn alloc_no_track(
     tp: *mut PyTypeObject,
     nitems: Py_ssize_t,
 ) -> PyResult<*mut PyObject> {
+    // SAFETY: `tp` is valid (caller contract). One shape dispatch is shared by allocation and
+    // initialization; do not probe the type again after allocating.
+    let (kind, native) = unsafe { c_primary_shape(rt, tp) };
+    if kind == MirrorKind::Long {
+        // SAFETY: the allocator is called on the interpreter thread for a ready long type.
+        return unsafe { alloc_long_no_track(rt, tp, nitems, native) };
+    }
+
     // SAFETY: a valid type (caller contract).
     let size = unsafe { var_size(tp, nitems.wrapping_add(1)) };
     if size > isize::MAX as usize {
         return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
     }
-    // SAFETY: as above.
-    if let Some(ty) = unsafe { mirror::type_of_c(tp) } {
-        // SAFETY: as above.
-        let (kind, _) = unsafe { c_primary_shape(rt, tp) };
-        if !is_c_primary_kind(kind) {
-            return x2_instance(rt, ty, kind, nitems);
+    if !matches!(
+        kind,
+        MirrorKind::Native
+            | MirrorKind::Type
+            | MirrorKind::Float
+            | MirrorKind::Complex
+            | MirrorKind::Tuple
+    ) {
+        // SAFETY: a valid type. Computing any of these kinds requires its x2 type.
+        let ty = unsafe { mirror::type_of_c(tp) }.expect("x2-native allocation kind");
+        return x2_instance(rt, ty, kind, nitems);
+    }
+    // The stock allocator can initialize the final head once. A custom allocator (including
+    // the debug allocator) still sees the original allocation request and raw-block init.
+    // SAFETY: ready type and the OBJ domain on this thread.
+    let op = unsafe {
+        if mem::uses_default_object_calloc() {
+            if size > isize::MAX as usize - HEAD_SIZE - 15 {
+                return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
+            }
+            let flags = if native { MirrorFlags::NATIVE } else { 0 };
+            mirror::alloc_object_with_flags(rt, size, kind, tp, flags)?
+        } else {
+            let op = mem::PyObject_Calloc(1, size).cast::<PyObject>();
+            if op.is_null() {
+                return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
+            }
+            init_with_shape(op, tp, || (kind, native));
+            op
+        }
+    };
+    // SAFETY: a fresh allocation of the instance size.
+    unsafe {
+        if (*tp).tp_itemsize != 0 {
+            (*op.cast::<PyVarObject>()).ob_size = nitems;
         }
     }
+    Ok(op)
+}
+
+/// Allocates a zero-valued long with room for the C constructor's digits.
+#[inline(never)]
+unsafe fn alloc_long_no_track(
+    rt: &mut Rt,
+    tp: *mut PyTypeObject,
+    nitems: Py_ssize_t,
+    native: bool,
+) -> PyResult<*mut PyObject> {
+    let Some(count) = usize::try_from(nitems).ok().and_then(|n| n.checked_add(1)) else {
+        return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
+    };
+    // SAFETY: a valid ready long type (caller contract).
+    let Some(size) = (unsafe { crate::long::subtype_size(tp, count) }) else {
+        return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
+    };
     // SAFETY: the OBJ domain on the interpreter thread.
     let op = unsafe { mem::PyObject_Calloc(1, size) }.cast::<PyObject>();
     if op.is_null() {
         return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
     }
-    // SAFETY: a fresh zeroed block of the instance size.
+    // SAFETY: fresh zeroed block of the long subtype's checked extent.
     unsafe {
-        init_object(rt, op, tp);
-        if (*tp).tp_itemsize != 0 {
-            (*op.cast::<PyVarObject>()).ob_size = nitems;
-        }
+        init_with_shape(op, tp, || (MirrorKind::Long, native));
+        (*op.cast::<crate::statics::StaticLong>()).lv_tag = 1;
     }
     Ok(op)
 }
@@ -861,7 +941,14 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
     nitems: Py_ssize_t,
 ) -> *mut PyObject {
     // SAFETY: exported-function contract.
-    let rt = unsafe { crate::rt() };
+    unsafe { generic_alloc(crate::rt(), tp, nitems) }
+}
+
+/// The body of `PyType_GenericAlloc` when the runtime is already available.
+///
+/// # Safety
+/// `tp` is a valid, ready type and this thread holds the interpreter GIL.
+unsafe fn generic_alloc(rt: &mut Rt, tp: *mut PyTypeObject, nitems: Py_ssize_t) -> *mut PyObject {
     // SAFETY: forwarded caller contract.
     let Ok(op) = (unsafe { alloc_no_track(rt, tp, nitems) }) else {
         return null_mut();
@@ -873,6 +960,28 @@ pub unsafe extern "C" fn PyType_GenericAlloc(
         }
     }
     op
+}
+
+/// `tp->tp_alloc(tp, 0)`, used by both `object_new` and `PyType_GenericNew`.
+///
+/// # Safety
+/// `tp` is a valid, ready type; custom allocators are called from a C call scope.
+pub(crate) unsafe fn generic_new_instance(rt: &mut Rt, tp: *mut PyTypeObject) -> *mut PyObject {
+    // SAFETY: forwarded caller contract.
+    match unsafe { (*tp).tp_alloc } {
+        Some(alloc)
+            if !core::ptr::fn_addr_eq(
+                alloc,
+                PyType_GenericAlloc
+                    as unsafe extern "C" fn(*mut PyTypeObject, Py_ssize_t) -> *mut PyObject,
+            ) =>
+        {
+            // SAFETY: the type's installed allocator.
+            unsafe { alloc(tp, 0) }
+        }
+        // SAFETY: valid, ready type.
+        _ => unsafe { generic_alloc(rt, tp, 0) },
+    }
 }
 
 /// `bytes_alloc`: the `tp_alloc` of the static `bytes` type, `PyType_GenericAlloc` at an address
@@ -921,13 +1030,8 @@ pub unsafe extern "C" fn PyType_GenericNew(
     _args: *mut PyObject,
     _kwds: *mut PyObject,
 ) -> *mut PyObject {
-    // SAFETY: a valid type (caller contract).
-    unsafe {
-        match (*tp).tp_alloc {
-            Some(alloc) => alloc(tp, 0),
-            None => PyType_GenericAlloc(tp, 0),
-        }
-    }
+    // SAFETY: exported-function contract and a valid type (caller contract).
+    unsafe { generic_new_instance(crate::rt(), tp) }
 }
 
 // ---- finalizers and weak references ---------------------------------------------------------
@@ -1126,7 +1230,7 @@ pub unsafe extern "C" fn PyGC_Enable() -> c_int {
     let rt = unsafe { crate::rt() };
     let previous = rt.heap().automatic_collection();
     rt.heap_mut().set_automatic_collection(true);
-    rt.th.request_poll(abi::Thread::POLL_WEAKREF);
+    rt.thread().request_poll(abi::Thread::POLL_WEAKREF);
     c_int::from(previous)
 }
 
@@ -1208,7 +1312,7 @@ pub unsafe extern "C" fn PyUnstable_GC_VisitObjects(callback: gcvisitobjects_t, 
     values.retain(|&value| gc_listed(rt, value));
     let mut roots = RootRange::new(values.as_ptr(), values.len());
     // SAFETY: `values` is neither moved nor resized until the range is unlinked below.
-    unsafe { rt.th.link_roots(&raw mut roots) };
+    unsafe { rt.thread_mut().link_roots(&raw mut roots) };
     for &value in &values {
         // SAFETY: after init; `value` is rooted.
         let op = unsafe { mirror::new_ref(rt, value) };
@@ -1227,6 +1331,6 @@ pub unsafe extern "C" fn PyUnstable_GC_VisitObjects(callback: gcvisitobjects_t, 
         }
     }
     // SAFETY: linked above.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
+    unsafe { rt.thread_mut().unlink_roots(&raw mut roots) };
     rt.heap_mut().set_automatic_collection(enabled);
 }

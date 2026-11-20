@@ -1,7 +1,14 @@
 //! [`Thread`]: the per-thread interpreter state that handlers and the collector read.
 
-use core::ptr::{null, null_mut};
+use core::alloc::Layout;
+use core::cell::Cell;
+use core::mem::MaybeUninit;
+use core::ops::Deref;
+use core::ptr::{self, null, null_mut};
+use core::slice;
 use core::sync::atomic::{AtomicU32, Ordering};
+use std::alloc::handle_alloc_error;
+use std::collections::TryReserveError;
 
 use crate::ins::Ins;
 use crate::value::Value;
@@ -64,16 +71,188 @@ impl RootRange {
     }
 }
 
+/// A running context whose thread can register scoped roots.
+///
+/// # Safety
+/// `root_thread` must always return the same live thread across reborrows of the context
+/// for the duration of a scratch scope, including during unwinding. The context must keep
+/// its thread and the root list installed while the callback runs.
+pub unsafe trait RootContext {
+    /// The running thread whose root list the scope joins.
+    fn root_thread(&mut self) -> &mut Thread;
+}
+
+/// A scratch window whose slots are visible to the collector.
+pub struct RootSlots<'a>(&'a [Cell<Value>]);
+
+impl RootSlots<'_> {
+    /// Writes one registered slot.
+    #[inline]
+    pub fn set(&mut self, index: usize, value: Value) {
+        self.0[index].set(value);
+    }
+
+    /// Fills this window with `value`.
+    #[inline]
+    pub fn fill(&mut self, value: Value) {
+        for slot in self.0 {
+            slot.set(value);
+        }
+    }
+
+    /// Copies `values` into this window starting at `offset`.
+    #[inline]
+    pub fn copy_from_slice(&mut self, offset: usize, values: &[Value]) {
+        let dst = &self.0[offset..][..values.len()];
+        // SAFETY: cells have the layout of Value and allow writes through their pointers.
+        // The exclusive borrow of the window rules out a source slice into these cells.
+        unsafe {
+            ptr::copy_nonoverlapping(values.as_ptr(), dst.as_ptr().cast_mut().cast(), dst.len());
+        }
+    }
+
+    /// Lends the writable cells without ever lending the storage as `&mut [Value]`.
+    #[inline]
+    pub const fn cells(&mut self) -> &[Cell<Value>] {
+        self.0
+    }
+
+    /// Lends two disjoint windows for reading or writing.
+    #[inline]
+    pub const fn split_at_mut(&mut self, mid: usize) -> (RootSlots<'_>, RootSlots<'_>) {
+        let (left, right) = self.0.split_at(mid);
+        (RootSlots(left), RootSlots(right))
+    }
+}
+
+impl Deref for RootSlots<'_> {
+    type Target = [Value];
+
+    #[inline]
+    fn deref(&self) -> &[Value] {
+        // SAFETY: Cell<Value> has Value's layout; every way to write or expose a cell
+        // borrows the handle mutably, so this view and the collector can only read.
+        unsafe { slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len()) }
+    }
+}
+
+// Scoped roots always nest; keep them apart from persistent roots, which a callback can
+// insert or remove in any order (e.g. a detached buffer export).
+struct ScratchRange {
+    prev: *const Self,
+    start: *const Value,
+    len: usize,
+}
+
+struct LinkedRoots<'a, C: RootContext> {
+    cx: &'a mut C,
+    range: &'a ScratchRange,
+}
+
+impl<C: RootContext> Drop for LinkedRoots<'_, C> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let thread = self.cx.root_thread();
+        debug_assert!(ptr::eq(thread.scratch_roots, self.range));
+        thread.scratch_roots = self.range.prev;
+    }
+}
+
+const INLINE_ROOTS: usize = 16;
+
+#[inline(always)]
+fn with_root_slots<C: RootContext, R>(
+    cx: &mut C,
+    cells: &[Cell<Value>],
+    body: impl FnOnce(&mut C, &mut RootSlots<'_>) -> R,
+) -> R {
+    let thread = cx.root_thread();
+    let range = ScratchRange {
+        prev: thread.scratch_roots,
+        start: cells.as_ptr().cast(),
+        len: cells.len(),
+    };
+    thread.scratch_roots = &raw const range;
+    let guard = LinkedRoots { cx, range: &range };
+    body(guard.cx, &mut RootSlots(cells))
+}
+
+#[inline(always)]
+fn with_inline_roots<C: RootContext, R>(
+    cx: &mut C,
+    len: usize,
+    body: impl FnOnce(&mut C, &mut RootSlots<'_>) -> R,
+) -> R {
+    const EMPTY: [Value; INLINE_ROOTS] = [Value::NONE; INLINE_ROOTS];
+    let mut storage = MaybeUninit::<[Cell<Value>; INLINE_ROOTS]>::uninit();
+    let start = storage.as_mut_ptr().cast::<Value>();
+    // SAFETY: callers bound len by INLINE_ROOTS. Cell<Value> has Value's layout, so
+    // initializing exactly this prefix gives a readable slice of cells in final storage.
+    let cells = unsafe {
+        // Fused enumerate/zip rows usually have two entries. Keep their initialization
+        // as fixed stores rather than calling a variable-size memcpy on every step.
+        if len == 2 {
+            start.cast::<[Value; 2]>().write([Value::NONE; 2]);
+        } else {
+            ptr::copy_nonoverlapping(EMPTY.as_ptr(), start, len);
+        }
+        slice::from_raw_parts(start.cast::<Cell<Value>>(), len)
+    };
+    with_root_slots(cx, cells, body)
+}
+
+#[cold]
+#[inline(never)]
+fn reserve_root_slots(len: usize) -> Result<Vec<Cell<Value>>, TryReserveError> {
+    let mut cells = Vec::new();
+    cells.try_reserve_exact(len)?;
+    cells.resize_with(len, || Cell::new(Value::NONE));
+    Ok(cells)
+}
+
+/// Runs `body` with `len` registered GC root slots, all initially `None`.
+///
+/// At most 16 slots use stack storage, including the keyword-call binding fast path.
+#[inline]
+pub fn rooted<C: RootContext, R>(
+    cx: &mut C,
+    len: usize,
+    body: impl FnOnce(&mut C, &mut RootSlots<'_>) -> R,
+) -> R {
+    if len <= INLINE_ROOTS {
+        return with_inline_roots(cx, len, body);
+    }
+    let cells = reserve_root_slots(len).unwrap_or_else(|_| {
+        handle_alloc_error(Layout::array::<Value>(len).expect("capacity overflow"))
+    });
+    with_root_slots(cx, &cells, body)
+}
+
+/// Runs a rooted scratch scope, returning an error if the heap fallback cannot be reserved.
+///
+/// # Errors
+/// Returns the reservation error if `len` exceeds the inline capacity and the heap
+/// storage cannot be reserved.
+#[inline]
+pub fn try_rooted<C: RootContext, R>(
+    cx: &mut C,
+    len: usize,
+    body: impl FnOnce(&mut C, &mut RootSlots<'_>) -> R,
+) -> Result<R, TryReserveError> {
+    if len <= INLINE_ROOTS {
+        return Ok(with_inline_roots(cx, len, body));
+    }
+    let cells = reserve_root_slots(len)?;
+    Ok(with_root_slots(cx, &cells, body))
+}
+
 /// Per-thread interpreter state shared by handlers, slow paths and the collector.
 ///
 /// `#[repr(C)]` with the hottest fields first, so the field offsets are stable for
 /// hand-written assembly and a future JIT.
 ///
-/// **Cold state.** The `vm` crate keeps everything else per thread (its heap handle, module
-/// table, recursion bookkeeping for `sys`, profiling hooks, …) in its own `#[repr(C)]` struct
-/// whose *first field* is this `Thread`. Every `*mut Thread` the vm hands to handlers, slow
-/// paths and other crates points at the start of that struct, so the vm recovers its state
-/// with a pointer cast and no extra load. Crates below `vm` see only `Thread`.
+/// The embedder links its runtime, VM context and shared interpreter state before handing
+/// the thread to handlers or native code. The ABI does not define the types of those owners.
 #[repr(C)]
 #[derive(Debug)]
 pub struct Thread {
@@ -102,9 +281,16 @@ pub struct Thread {
     /// Limit for `depth`, from `sys.setrecursionlimit`.
     pub recursion_limit: u32,
     extra_roots: *mut RootRange,
+    runtime: *mut (),
+    vm: *mut (),
+    interp: *mut (),
+    scratch_roots: *const ScratchRange,
 }
 
 impl Thread {
+    /// Byte offset of the immutable shared interpreter link for generated code.
+    pub const INTERP_OFFSET: usize = core::mem::offset_of!(Self, interp);
+
     /// [`Self::poll`] bit: the collector asked for a safepoint.
     pub const POLL_GC: u32 = 1 << 0;
     /// [`Self::poll`] bit: a signal handler ran and Python handlers must run.
@@ -114,9 +300,8 @@ impl Thread {
     /// [`Self::poll`] bit: the work [`Self::POLL_WEAKREF`] requested must not wait for JIT
     /// trace code to leave.
     ///
-    /// It has waited through further collections (the vm's `QUEUES_DUE_COLLECTIONS`), or
-    /// another thread queued a C-API pending call. Trace code leaves for it (it is in
-    /// [`Self::TRACE_POLL_BITS`]); the service is `POLL_WEAKREF`'s.
+    /// It has waited through further collections (the VM’s `QUEUES_DUE_COLLECTIONS`). Trace
+    /// code leaves for it (it is in [`Self::TRACE_POLL_BITS`]); service is `POLL_WEAKREF`'s.
     pub const POLL_QUEUES_DUE: u32 = 1 << 3;
     /// [`Self::poll`] bit: requests the "collector queues" service (Phase 7,
     /// `docs/contracts/gc.md`): queued weak-reference callbacks run first, then finalizers.
@@ -133,6 +318,8 @@ impl Thread {
     /// [`Self::poll`] bit: `sys.remote_exec` posted a script for the main thread, which runs
     /// it at its next eval-breaker check (ADR 0122); blocking calls are not interrupted.
     pub const POLL_REMOTE: u32 = 1 << 6;
+    /// A C API pending call that must run on the main thread.
+    pub const POLL_PENDING_CALL: u32 = 1 << 7;
     /// The poll bits JIT trace code leaves for: every bit but [`Self::POLL_WEAKREF`].
     ///
     /// They are the low byte of [`Self::poll`], which a loop trace's `POLL` and its fast
@@ -154,25 +341,79 @@ impl Thread {
             high_water: stack_start,
             recursion_limit: Self::DEFAULT_RECURSION_LIMIT,
             extra_roots: null_mut(),
+            runtime: null_mut(),
+            vm: null_mut(),
+            interp: null_mut(),
+            scratch_roots: null(),
         }
+    }
+
+    /// Links a placed thread to its local contexts and shared state.
+    ///
+    /// # Safety
+    /// The embedder owns `th` exclusively during this call, before it publishes the thread.
+    /// Non-null links must stay valid as raw pointers for the lifetime of the thread.
+    pub const unsafe fn link(th: *mut Self, runtime: *mut (), vm: *mut (), interp: *mut ()) {
+        // SAFETY: the embedder guarantees exclusive access to the placed thread.
+        unsafe {
+            (*th).runtime = runtime;
+            (*th).vm = vm;
+            (*th).interp = interp;
+        }
+    }
+
+    /// The embedder's runtime context pointer, null for a bare ABI thread.
+    #[inline(always)]
+    pub const fn runtime(&self) -> *mut () {
+        self.runtime
+    }
+
+    /// The embedder's VM context pointer, null when the thread has no VM.
+    #[inline(always)]
+    pub const fn vm(&self) -> *mut () {
+        self.vm
+    }
+
+    /// The embedder's shared state pointer, null for a bare ABI thread.
+    #[inline(always)]
+    pub const fn interpreter(&self) -> *mut () {
+        self.interp
+    }
+
+    /// The eval-breaker word checked by handlers and machine code.
+    #[inline(always)]
+    pub const fn poll_word(&self) -> &AtomicU32 {
+        &self.poll
+    }
+
+    /// The recursion limit that frame-entry checks use.
+    #[inline(always)]
+    pub const fn recursion_limit(&self) -> u32 {
+        self.recursion_limit
+    }
+
+    /// Updates the frame-entry limit for this thread.
+    #[inline(always)]
+    pub const fn set_recursion_limit(&mut self, limit: u32) {
+        self.recursion_limit = limit;
     }
 
     /// Sets poll bits; callable from signal handlers and other threads.
     #[inline]
     pub fn request_poll(&self, bits: u32) {
-        self.poll.fetch_or(bits, Ordering::Relaxed);
+        self.poll_word().fetch_or(bits, Ordering::Relaxed);
     }
 
     /// The poll bits currently set: the one load a backward jump performs (D5).
     #[inline(always)]
     pub fn pending_poll(&self) -> u32 {
-        self.poll.load(Ordering::Relaxed)
+        self.poll_word().load(Ordering::Relaxed)
     }
 
     /// Clears poll bits once their work is done.
     #[inline]
     pub fn clear_poll(&self, bits: u32) {
-        self.poll.fetch_and(!bits, Ordering::Relaxed);
+        self.poll_word().fetch_and(!bits, Ordering::Relaxed);
     }
 
     /// Head of the extra-root list, or null.
@@ -181,26 +422,30 @@ impl Thread {
         self.extra_roots
     }
 
-    /// Exchanges the fields that belong to the thread running Python with `saved`: every
-    /// field except `poll` and `recursion_limit`, which are the interpreter's. A GIL hand-off
-    /// stores the outgoing thread's fields in its saved copy and installs the incoming one's
-    /// (docs/design/threads.md §3.4).
-    pub const fn swap_thread_part(&mut self, saved: &mut Self) {
-        core::mem::swap(&mut self.pc, &mut saved.pc);
-        core::mem::swap(&mut self.base, &mut saved.base);
-        core::mem::swap(&mut self.depth, &mut saved.depth);
-        core::mem::swap(&mut self.exc, &mut saved.exc);
-        core::mem::swap(&mut self.stack_start, &mut saved.stack_start);
-        core::mem::swap(&mut self.stack_end, &mut saved.stack_end);
-        core::mem::swap(&mut self.high_water, &mut saved.high_water);
-        core::mem::swap(&mut self.extra_roots, &mut saved.extra_roots);
+    /// Visits the active rooted scratch windows, innermost first.
+    ///
+    /// # Safety
+    /// No thread or invocation of `visit` may modify the windows or their links during
+    /// this scan; `visit` must not run Python or collect.
+    #[inline]
+    pub unsafe fn report_scratch_roots(&self, mut visit: impl FnMut(&[Value])) {
+        let mut node = self.scratch_roots;
+        while !node.is_null() {
+            // SAFETY: each linked node and its initialized slots outlive the scan.
+            let range = unsafe { &*node };
+            // SAFETY: caller excludes writes; Cell<Value> and Value have the same layout.
+            visit(unsafe { slice::from_raw_parts(range.start, range.len) });
+            node = range.prev;
+        }
     }
 
     /// Links `range` at the head of the extra-root list.
     ///
     /// # Safety
     /// `range` is valid, not linked into any list, and stays at its address until
-    /// [`Self::unlink_roots`] removes it.
+    /// [`Self::unlink_roots`] removes it. Its covered values must be readable by the
+    /// collector whenever it can run; any writes must permit such reads without aliasing
+    /// an exclusive reference to the values.
     pub const unsafe fn link_roots(&mut self, range: *mut RootRange) {
         // SAFETY: the caller guarantees `range` is valid and unlinked; the current head, if
         // any, is a linked node and therefore valid.
@@ -240,7 +485,7 @@ impl Thread {
 mod tests {
     use core::ptr::null_mut;
 
-    use super::{RootRange, Thread};
+    use super::{RootContext, RootRange, Thread, rooted, try_rooted};
     use crate::value::Value;
 
     fn linked(th: &Thread) -> Vec<usize> {
@@ -253,6 +498,91 @@ mod tests {
             node = range.next();
         }
         lens
+    }
+
+    fn scratch_lengths(th: &Thread) -> Vec<usize> {
+        let mut lens = Vec::new();
+        // SAFETY: the visitor only reads the windows.
+        unsafe { th.report_scratch_roots(|slots| lens.push(slots.len())) };
+        lens
+    }
+
+    struct TestContext(Thread);
+
+    // SAFETY: the fixture never moves or replaces the thread during a scope.
+    unsafe impl RootContext for TestContext {
+        fn root_thread(&mut self) -> &mut Thread {
+            &mut self.0
+        }
+    }
+
+    #[test]
+    fn scratch_values_are_visible_to_the_scanner() {
+        let mut cx = TestContext(Thread::new(null_mut(), null_mut()));
+        for len in [0, 16, 17] {
+            rooted(&mut cx, len, |cx, slots| {
+                // SAFETY: this visitor reads the scratch slots without mutating them.
+                unsafe {
+                    cx.0.report_scratch_roots(|reported| {
+                        assert_eq!(reported.len(), len);
+                        assert_eq!(reported.as_ptr(), slots.as_ptr());
+                        assert!(reported.iter().all(|value| value.is_none()));
+                    });
+                }
+                if len == 0 {
+                    return;
+                }
+                let (mut left, mut right) = slots.split_at_mut(1);
+                left.set(0, Value::TRUE);
+                right.copy_from_slice(0, &[Value::FALSE]);
+                rooted(cx, 1, |cx, nested| {
+                    nested.cells()[0].set(Value::TRUE);
+                    assert_eq!(scratch_lengths(&cx.0), [1, len]);
+                    // SAFETY: the visitor only reads the windows.
+                    unsafe {
+                        cx.0.report_scratch_roots(|reported| {
+                            if reported.len() == len {
+                                assert_eq!(&reported[..2], &[Value::TRUE, Value::FALSE]);
+                            }
+                        });
+                    }
+                });
+                assert_eq!(scratch_lengths(&cx.0), [len]);
+            });
+            assert!(cx.0.scratch_roots.is_null());
+        }
+    }
+
+    #[test]
+    fn scratch_cleanup_runs_on_unwind_and_allocation_error() {
+        let mut cx = TestContext(Thread::new(null_mut(), null_mut()));
+        rooted(&mut cx, 2, |cx, _| {
+            let overflow: Result<(), _> = try_rooted(cx, usize::MAX, |_, _| unreachable!());
+            assert!(overflow.is_err());
+            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _: () = rooted(cx, 17, |_, _| panic!("scratch scope"));
+            }));
+            assert!(failure.is_err());
+            assert_eq!(scratch_lengths(&cx.0), [2]);
+        });
+        assert!(cx.0.scratch_roots.is_null());
+    }
+
+    #[test]
+    fn persistent_range_can_outlive_a_scratch_scope_that_links_it() {
+        let mut cx = TestContext(Thread::new(null_mut(), null_mut()));
+        let value = [Value::TRUE];
+        let mut range = RootRange::new(value.as_ptr(), value.len());
+        rooted(&mut cx, 2, |cx, _| {
+            // SAFETY: range and value stay at their addresses through the unlink below.
+            unsafe { cx.0.link_roots(&raw mut range) };
+            assert_eq!(scratch_lengths(&cx.0), [2]);
+            assert_eq!(linked(&cx.0), [1]);
+        });
+        assert!(cx.0.scratch_roots.is_null());
+        assert_eq!(linked(&cx.0), [1]);
+        // SAFETY: linked above and still live.
+        unsafe { cx.0.unlink_roots(&raw mut range) };
     }
 
     #[test]

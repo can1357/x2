@@ -1231,6 +1231,7 @@
   _PyLong_FromByteArray;
   _PyLong_FromDigits;
   _PyLong_GCD;
+  _PyLong_New;
   _PyLong_NumBits;
   _PyLong_Sign;
   _PyX2_ByteArrayData;

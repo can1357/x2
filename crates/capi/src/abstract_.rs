@@ -417,7 +417,7 @@ unsafe fn format_object(
     format_spec: *mut PyObject,
 ) -> PyResult<Value> {
     let spec = if format_spec.is_null() {
-        rt.consts.empty_str
+        rt.shared().consts.empty_str
     } else {
         // SAFETY: valid object (caller contract).
         let spec = unsafe { mirror::value(rt, format_spec) }?;

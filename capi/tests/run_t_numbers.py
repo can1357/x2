@@ -1,3 +1,4 @@
+import gc
 import re
 import sys
 
@@ -128,6 +129,75 @@ for value in [1.5, "x", Index(3)]:
 for value in [0, 1, -1, 2**30, 2**30 - 1, -2**30, 2**31, 2**40, 2**62, 2**63 - 1, -2**63, 2**63,
               BIG, True, False, MyInt(5)]:
     show(f"compact({value!r})", lambda: m.compact(value))
+RADIX_BITS = 30
+RADIX_MASK = (1 << RADIX_BITS) - 1
+for value in [False, True, 0, -6, -5, 1024, 1025, RADIX_MASK, -RADIX_MASK,
+              -(2**30 + 17), 2**46 + 2**30 + 9, 2**63, -2**63,
+              -(2**100 + 2**62 + 13), 2**341 + 2**303 + 2**65 + 11,
+              -(2**1181 + 2**1098 + 2**33 + 99), MyInt(0), MyInt(1), MyInt(-2**301)]:
+    count = (value.bit_length() + RADIX_BITS - 1) // RADIX_BITS
+    sign = 1 if value == 0 else 2 if value < 0 else 0
+    small_int = 4 if type(value) is int and -5 <= value <= 1024 else 0
+    limbs = tuple((abs(value) >> (i * RADIX_BITS)) & RADIX_MASK for i in range(count))
+    expected = ((count << 3) | sign | small_int, int(not -2**63 <= value < 2**63), limbs)
+    assert m.long_payload(value) == expected, (value, m.long_payload(value), expected)
+    if type(value) is int and -2**63 <= value < 2**63:
+        assert m.fresh_long_payload(value) == expected
+
+# Alternate one- and two-digit immediates through a crowded reuse cache.
+for i in range(192):
+    value = 2000 + i if i % 2 == 0 else -(2**43 + 2000 + i)
+    assert m.fresh_long_payload(value) == m.long_payload(value)
+
+def collect_then_return(x):
+    gc.collect()
+    return x
+
+for subtype in [False, True]:
+    for negative, digits in [(False, ()), (True, (3822,)), (True, (91, 16)),
+                             (False, (14, 0, 27, 0, 928)), (True, (1, 0, 3) * 14)]:
+        built = m.make_long_payload(subtype, negative, digits)
+        expected = sum(d << (i * RADIX_BITS) for i, d in enumerate(digits))
+        expected = -expected if negative else expected
+        assert built == expected and type(built) is (m.LongProbe if subtype else int)
+        if subtype or len(digits) >= 4:
+            assert m.long_roundtrip_identity(built, collect_then_return)
+            assert m.long_payload(built)[2] == digits
+for n in [0, -4432, -(2**43 + 1), 2**160 + 12]:
+    built, allocs = m.long_slot_new(n)
+    assert allocs == 1 and type(built) is m.LongProbe and built == n
+    assert m.long_roundtrip_identity(built, collect_then_return)
+    before = m.long_alloc_count()
+    built = m.LongProbe(n)
+    assert m.long_alloc_count() == before + 1
+    assert type(built) is m.LongProbe and built == n
+    assert m.long_roundtrip_identity(built, collect_then_return)
+# Parsing text allocates a new wide int inside int.__new__, with no Python owner.
+# The C allocator must be able to collect before the subtype's digits are written.
+m.long_collect_in_alloc(gc.collect)
+try:
+    for value in [2**2049 + 2**1207 + 17, -(2**1301 + 2**857 + 2**31 + 29)]:
+        text = str(value)
+        expected_payload = m.long_payload(value)
+        before = m.long_collection_count()
+        built, allocs = m.long_slot_new(text)
+        assert allocs == 1 and m.long_collection_count() == before + 1
+        assert type(built) is m.LongProbe and built == value
+        assert m.long_payload(built) == expected_payload
+        assert m.long_roundtrip_identity(built, collect_then_return)
+
+        before = m.long_collection_count()
+        built = m.LongProbe(text)
+        assert m.long_collection_count() == before + 1
+        assert type(built) is m.LongProbe and built == value
+        assert m.long_payload(built) == expected_payload
+        assert m.long_roundtrip_identity(built, collect_then_return)
+finally:
+    m.long_collect_in_alloc(None)
+
+assert m.long_export_survives()
+print("stock long payload, constructors and export lifetime ok")
+
 for value in [0, 5, -BIG, True, MyInt(3)]:
     show(f"copy({value!r})", lambda: m.copy(value))
 show("long_info", lambda: m.long_info())

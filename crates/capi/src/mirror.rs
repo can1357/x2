@@ -26,7 +26,7 @@ use crate::{CallScope, CapiState, refcnt, statics};
 /// The head preceding every runtime-allocated C object (`op - 32`).
 #[repr(C)]
 pub struct MirrorHead {
-    /// The x2 value of the object; `Value::UNBOUND` while C-primary or orphaned.
+    /// The x2 value when bound or immediate, otherwise `UNBOUND` or the requested byte extent.
     pub value: Value,
     /// Borrowed references this object handed out ([`crate::pins`]), or null.
     pub pins: *mut pins::Pins,
@@ -624,11 +624,27 @@ unsafe fn block_release(head: *mut MirrorHead, size: usize) {
 ///
 /// # Safety
 /// After [`crate::init`]; `ob_type` is null or a valid type object.
+#[inline]
 pub unsafe fn alloc_object(
     rt: &mut Rt,
     size: usize,
     kind: MirrorKind,
     ob_type: *mut PyTypeObject,
+) -> PyResult<*mut PyObject> {
+    // SAFETY: forwarded caller contract; no special ownership flags.
+    unsafe { alloc_object_with_flags(rt, size, kind, ob_type, 0) }
+}
+
+/// Allocates a C-primary object with its initial ownership flags.
+///
+/// # Safety
+/// As for [`alloc_object`]; `flags` is zero or `NATIVE` for a C-owned payload.
+pub(crate) unsafe fn alloc_object_with_flags(
+    rt: &mut Rt,
+    size: usize,
+    kind: MirrorKind,
+    ob_type: *mut PyTypeObject,
+    flags: u16,
 ) -> PyResult<*mut PyObject> {
     let body = size.max(size_of::<PyObject>()).next_multiple_of(16);
     // SAFETY: after init (caller contract).
@@ -647,7 +663,7 @@ pub unsafe fn alloc_object(
             track: u32::MAX,
             kind,
             reserved: class,
-            flags: 0,
+            flags,
             tag: HEAD_TAG_OBJECT,
         });
         (*op).ob_refcnt = 1;
@@ -865,7 +881,27 @@ pub unsafe fn new_ref(rt: &mut Rt, value: Value) -> *mut PyObject {
 ///
 /// # Safety
 /// As for [`new_ref`].
+#[inline]
 pub unsafe fn try_new_ref(rt: &mut Rt, value: Value) -> PyResult<*mut PyObject> {
+    if let Some(companion) = Gc::<CObject>::downcast(value) {
+        let block = companion.block() as *mut PyObject;
+        if block.is_null() {
+            return Err(rt.raise(Exc::SystemError, "the C object was deallocated"));
+        }
+        // SAFETY: a companion's block stays allocated while the companion holds it.
+        unsafe { refcnt::incref(block) };
+        return Ok(block);
+    }
+    // SAFETY: forwarded caller contract; `value` has no C companion.
+    unsafe { new_ref_without_companion(rt, value) }
+}
+
+/// Mirrors of ordinary x2 objects and immediates.
+///
+/// # Safety
+/// After init; `value` has no C companion.
+#[inline(never)]
+unsafe fn new_ref_without_companion(rt: &mut Rt, value: Value) -> PyResult<*mut PyObject> {
     if let Some(op) = statics::static_for(value) {
         return Ok(op);
     }
@@ -887,17 +923,8 @@ pub unsafe fn try_new_ref(rt: &mut Rt, value: Value) -> PyResult<*mut PyObject> 
             "an internal marker value crossed into the C API",
         ));
     }
-    if let Some(companion) = Gc::<CObject>::downcast(value) {
-        let block = companion.block() as *mut PyObject;
-        if block.is_null() {
-            return Err(rt.raise(Exc::SystemError, "the C object was deallocated"));
-        }
-        // SAFETY: a companion's block stays allocated while the companion holds it.
-        unsafe { refcnt::incref(block) };
-        return Ok(block);
-    }
-    // SAFETY: forwarded caller contract.
-    if let Some(op) = unsafe { lookup(value) } {
+    // SAFETY: `value` is a heap object without a C companion; after init.
+    if let Some(op) = unsafe { lookup_binding(value) } {
         // SAFETY: bound objects are valid while bound.
         unsafe {
             refcnt::incref(op);
@@ -942,20 +969,30 @@ unsafe fn create(rt: &mut Rt, value: Value) -> PyResult<*mut PyObject> {
     // A C subtype of a builtin (numpy's float64, str_) has C fields after the builtin struct:
     // the instance size of the nearest C-defined type on its base chain (types area).
     // Immediates are exact builtins.
-    let basic = if registered && value.is_heap() {
+    let native = if registered && value.is_heap() {
         // SAFETY: after init; `tp` is a valid type object.
-        match unsafe { crate::state() }.native_size {
+        let basic = match unsafe { crate::state() }.native_size {
             // SAFETY: the registered function is called with a valid type object.
             Some(native_size) => unsafe { native_size(tp) },
             None => 0,
+        };
+        if kind == MirrorKind::Long {
+            // SAFETY: `tp` is the resolved C type and `size` is the Long kind's digit
+            // storage. Even a non-native Python subtype can advertise a larger layout.
+            let Some(extent) = (unsafe { crate::long::mirror_extent(tp, size) }) else {
+                return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty));
+            };
+            size = extent.max(basic);
+            basic != 0
+        } else if basic > size {
+            size = basic;
+            true
+        } else {
+            false
         }
     } else {
-        0
+        false
     };
-    let native = basic > size;
-    if native {
-        size = basic;
-    }
     // SAFETY: after init; `tp` is a valid type object.
     let op = unsafe { alloc_object(rt, size, kind, tp) }?;
     if native {
@@ -1160,6 +1197,16 @@ pub unsafe fn lookup(value: Value) -> Option<*mut PyObject> {
     if let Some(companion) = Gc::<CObject>::downcast(value) {
         return NonNull::new(companion.block() as *mut PyObject).map(NonNull::as_ptr);
     }
+    // SAFETY: `value` is a heap object without a C companion; after init.
+    unsafe { lookup_binding(value) }
+}
+
+/// The bindings-table lookup for a heap value without a C companion.
+///
+/// # Safety
+/// After init and `value` is a heap object.
+#[inline]
+unsafe fn lookup_binding(value: Value) -> Option<*mut PyObject> {
     // SAFETY: forwarded caller contract.
     let state = unsafe { crate::state() };
     let address = value.addr();
@@ -1298,8 +1345,21 @@ pub unsafe fn value(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
     };
     // SAFETY: an unbound object of this kind (the KindOps contract).
     let bound = unsafe { bind_fn(rt, op) }?;
-    // SAFETY: the object has no value; a heap `bound` is fresh, hence unbound.
-    unsafe { bind(rt, op, bound) };
+    if kind == MirrorKind::Long {
+        if !bound.is_heap() {
+            // V3 represents this exact int as an immediate. Do not admit the C-owned
+            // allocation to a cache whose blocks must fit any immediate's digits.
+            return Ok(bound);
+        }
+        // SAFETY: a fresh binding; the C allocation retains its identity across crossings.
+        unsafe {
+            bind(rt, op, bound);
+            crate::long::retain_bound(op);
+        }
+    } else {
+        // SAFETY: the object has no value; a heap `bound` is fresh, hence unbound.
+        unsafe { bind(rt, op, bound) };
+    }
     Ok(bound)
 }
 
@@ -1414,9 +1474,37 @@ pub unsafe fn steal(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
 /// As for [`steal`].
 #[track_caller]
 pub unsafe fn steal_result(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
+    // Extension payloads are never copied or freed as temporary result mirrors. Bind a
+    // new instance directly and consume the caller's reference, without probing either
+    // temporary-result path.
+    // SAFETY: caller contract; only a live headed native object takes this branch.
+    if op.is_null() || !unsafe { has_head(op) } {
+        // SAFETY: a static object or NULL. Neither has a temporary mirror to dispose of.
+        return unsafe { steal(rt, op) };
+    }
+    // SAFETY: the caller's live reference points to a headed object.
+    let head = unsafe { &*head(op) };
+    if head.tag == HEAD_TAG_OBJECT && head.kind == MirrorKind::Native {
+        let result = if head.flags & MirrorFlags::BOUND != 0 {
+            Ok(head.value)
+        } else {
+            // SAFETY: an unbound extension block.
+            unsafe { bind_native(rt, op) }
+        };
+        // SAFETY: consume the caller's reference. A successful conversion leaves the
+        // native payload bound, even when that reference was the last C owner.
+        unsafe {
+            if result.is_ok() {
+                refcnt::decref_bound(op);
+            } else {
+                refcnt::decref(op);
+            }
+        }
+        return result;
+    }
     // SAFETY: valid object (caller contract).
     if let Some(bind_copy) = unsafe { unshared_copy(op) } {
-        // A number or tuple C made and hands over with its only reference: x2 takes a copy
+        // A float, complex or tuple C hands over with its only reference: x2 takes a copy
         // and the block goes now, without a binding made and dropped (numpy's scalars and
         // shapes).
         // SAFETY: an unbound C-primary object of this kind (the KindOps contract).
@@ -1427,8 +1515,10 @@ pub unsafe fn steal_result(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
     }
     // SAFETY: forwarded caller contract.
     let result = unsafe { steal(rt, op) };
-    // SAFETY: a bound object stays allocated after `steal` released the caller's reference.
-    if result.is_ok() && unsafe { made_in_call(op) } {
+    // SAFETY: only results with a heap binding keep the object allocated after `steal`
+    // released the caller's reference. In particular a C-primary exact small int need
+    // not have an immediate mirror on the drain list.
+    if result.is_ok_and(Value::is_heap) && unsafe { made_in_call(rt, op) } {
         // SAFETY: bound, unreferenced by C, not on a Core list (checked).
         unsafe {
             unbind(op);
@@ -1438,7 +1528,7 @@ pub unsafe fn steal_result(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
     result
 }
 
-/// The kind's `bind` when `op` is a C-primary int, float, complex, exact tuple or bound C
+/// The kind's `bind` when `op` is a C-primary float, complex, exact tuple or bound C
 /// method (unbound, never handed out, not an extension's instance with fields of its own)
 /// whose only reference is the caller's: its x2 value is a copy (for a method, the bound
 /// method its descriptor makes), so the block can go once it is made.
@@ -1448,7 +1538,7 @@ pub unsafe fn steal_result(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
 pub(crate) unsafe fn unshared_copy(op: *mut PyObject) -> Option<KindBindFn> {
     // SAFETY: valid object (caller contract); the head exists when `has_head` says so.
     unsafe {
-        if !has_head(op) || refcnt::count(op) != 1 || crate::state().depth == 0 {
+        if !has_head(op) || refcnt::count(op) != 1 || crate::thread_data().depth == 0 {
             return None;
         }
         let head = head(op);
@@ -1461,9 +1551,7 @@ pub(crate) unsafe fn unshared_copy(op: *mut PyObject) -> Option<KindBindFn> {
             | MirrorFlags::IMMORTAL;
         let kind = (*head).kind;
         let copied = match kind {
-            MirrorKind::Long | MirrorKind::Float | MirrorKind::Complex => {
-                (*head).flags & MirrorFlags::TRACKED == 0
-            }
+            MirrorKind::Float | MirrorKind::Complex => (*head).flags & MirrorFlags::TRACKED == 0,
             MirrorKind::Tuple => is_exact_tuple(op),
             // A bound method `PyObject_GenericGetAttr` made in C (`cfunction::bound_method`).
             MirrorKind::CFunction => true,
@@ -1518,7 +1606,7 @@ unsafe fn adds_c_fields(op: *mut PyObject) -> bool {
 ///
 /// # Safety
 /// After [`crate::init`]; `op` is a valid object.
-unsafe fn made_in_call(op: *mut PyObject) -> bool {
+unsafe fn made_in_call(rt: &Rt, op: *mut PyObject) -> bool {
     // SAFETY: valid object (caller contract); the head exists when `has_head` says so.
     unsafe {
         if !has_head(op) || refcnt::count(op) != 0 {
@@ -1547,14 +1635,19 @@ unsafe fn made_in_call(op: *mut PyObject) -> bool {
             return false;
         }
         let state = crate::state();
-        let epoch = state.call_mark >> 32;
-        let first = state.call_mark & u64::from(u32::MAX);
+        let data = crate::thread_data();
+        let mark = data.mark;
+        let epoch = mark.young >> 32;
+        let first = mark.young & u64::from(u32::MAX);
         let link = (*head).link;
-        let listed = state.young.get(link as usize).map(|listed| listed.as_ptr());
-        state.depth != 0
+        data.depth != 0
             && epoch == u64::from(state.epoch)
+            && mark.switches == vm::VmThread::from_rt_ref(rt).thread_switch_epoch()
             && u64::from(link) >= first
-            && listed == Some(op)
+            && state
+                .young
+                .get(link as usize)
+                .is_some_and(|listed| listed.as_ptr() == op)
     }
 }
 

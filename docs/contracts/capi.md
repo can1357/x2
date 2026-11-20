@@ -95,7 +95,7 @@ its `init` call (§3.2). Each module is `pub(crate)` unless another crate needs 
   into an object's own inline storage (str/bytes payload, tuple items, `PyTupleObject.ob_item`
   of a mirror) stay valid while the object is held.
 - **GC rules G1–G4**: a `Value` in Rust heap memory across an allocation must be rooted
-  (`abi::RootRange`, `vm::scratch::rooted`) or live in `CapiState::roots` (§3.1). `PyObject*`
+  (`abi::RootRange`, `abi::rooted`) or live in `CapiState::roots` (§3.1). `PyObject*`
   held by C are not roots by themselves: the referenced mirror's `ob_refcnt > 0` is (§10).
 - **No allocation of C objects outside `mirror`/`alloc`**: every runtime-allocated `PyObject`
   comes from `mirror::alloc_object` (§4.6) so it has a head.
@@ -122,12 +122,9 @@ binding:
 |---|---|---|
 | `bindings` | Core | x2 object address → its C object (§4.5) |
 | `release` | Core | mirrors/blocks whose x2 object died, released at the next service (§10) |
-| `drain` | Core | immediate mirrors whose count reached 0, freed at the outermost scope exit |
-| `depth` | Core | nesting of `CallScope`s |
 | `roots: Vec<Value>` | Core (API for all) | strong roots reported to the collector: static C types' x2 types, companions of statically allocated C instances, module-state objects. `crate::add_root(v)` appends (never removed in v1). |
 | `kind_ops` | Core | `[Option<&'static KindOps>; MirrorKind::COUNT]` (§4.4) |
 | `type_to_c` | W3 registers | `Option<TypeToC>` used by `mirror` for every `ob_type` (§8) |
-| `owner_thread` | Core | `std::thread::ThreadId` of the interpreter thread (§14) |
 
 ### 3.2 Initialisation
 
@@ -159,23 +156,22 @@ pub fn crate::is_initialized() -> bool
 pub fn crate::fatal(message: &str) -> !              // Py_FatalError behaviour
 ```
 
-`rt()` reads the published raw pointer (an `AtomicPtr<Rt>`, relaxed). Safety contract, which
-every exported function satisfies by construction: it runs on the interpreter thread (§14),
-after `init`, and does not keep the returned reference across a return to its C caller. Before
-`init` (or after teardown) `rt()` calls `fatal("the C API is not initialized")`.
+An active binding publishes interpreter identity and shared C state. `rt()` selects the
+calling OS thread's block for that interpreter or the current binding-matched `CallScope`
+reborrow. `vm()` follows its VM link. These accessors require initialization, and their
+result cannot be retained beyond a return to C. Using runtime state requires the binding's
+GIL. Release builds keep the legacy lookup available to detached native callers that only
+read an already-live object's storage; the diagnostic GIL check remains debug-only.
 
-**Aliasing rule.** Rust code that holds `rt: &mut Rt` and calls a C function pointer must
-enter a `CallScope` first; the scope re-publishes `ptr::from_mut(rt)` (a reborrow of the
-caller's reference), so the nested `&mut Rt` that exported functions derive is a child of the
-caller's borrow. The caller must not use `rt` until the C function returns. Do not cache an
-`&mut Rt` obtained from `rt()` in a struct.
-
+A Rust caller enters a `CallScope` before invoking a C function pointer. Its reborrow is
+thread-local and binding-specific. The caller must not use its original `&mut Rt` while the
+scope runs; nested C→x2→C transitions reborrow the same block.
 ### 3.4 Call scopes
 
 ```rust
 pub struct CallScope { /* private */ }
 impl CallScope {
-    pub fn enter(rt: &mut Rt) -> Self;   // depth += 1, publishes rt, remembers the previous pointer
+    pub fn enter(rt: &mut Rt) -> Self;   // depth += 1 and publishes this thread’s scoped rt
 }
 impl Drop for CallScope { /* restores the pointer; depth -= 1; at depth 0: drain, then service */ }
 ```
@@ -201,7 +197,7 @@ Every runtime-allocated C object — mirror of an x2 value, extension-instance b
 ```rust
 #[repr(C)]
 pub struct MirrorHead {          // at op - 32; 16-byte aligned allocation start
-    pub value: Value,            // op-32: the x2 value; Value::UNBOUND while C-primary
+    pub value: Value,            // op-32: x2 value when bound or immediate; else UNBOUND or requested extent
     pub pins: *mut pins::Pins,   // op-24: borrowed references this object handed out, or null
     pub link: u32,               // op-16: index in CapiState::young (u32::MAX = not listed); Core only
     pub track: u32,              // op-12: index in the tracked-object list (u32::MAX = untracked); Core only
@@ -264,7 +260,7 @@ such as numpy's `float64` or `str_`), `mirror::create` allocates that many bytes
 | `Module = 4` | `PyModuleObject` (Tools' header) | W6 | `md_def`, `md_state`, `md_dict` (borrowed pin), name |
 | `CFunction = 5` | `PyCMethodObject` + x2's `descriptor` word (§4.9) | W5 | `m_ml`, `m_self`, `m_module`, `vectorcall`, `mm_class`; C-primary when `PyObject_GenericGetAttr` made it |
 | `Descr = 6` | largest `PyDescrObject` variant | W5 | `d_type`, `d_name`, `d_qualname`, `d_method`/`d_getset`/`d_member` |
-| `Long = 7` | `PyLongObject` (opaque) | W10 | private; `_PyX2_LongIsCompact/CompactValue` read the `value` |
+| `Long = 7` | `PyLongObject` | W10 | `lv_tag`, normalized inline 30-bit digits (at least one slot, including zero); patched header retains private field spelling |
 | `Float = 8` | `PyFloatObject` | W10 | `ob_fval` |
 | `Complex = 9` | `PyComplexObject` | W10 | `cval` |
 | `Str = 10` | `PyUnicodeObject` (opaque) | W12 | private (UTF-8 cache pointer); data from the x2 `Str` |
@@ -292,6 +288,21 @@ Cell, `Exception` → Exception, `Code` → Code, `NativeFunction` → CFunction
 Descr (method/class-method/wrapper/getset descriptors), an exact `member_descriptor` → Descr, `Native` holding a memoryview → MemoryView, an `Instance` whose
 type has `FLOAT_SUBCLASS` → Float (value = its storage), `complex` instances → Complex,
 everything else → Object.
+
+**Long payloads.** A Python int's mirror fills all digits without a temporary digit
+allocation; cached immediate blocks have room for two digits. Cached small ints carry the
+stock tag bit, but bool does not. `_PyLong_New` and `tp_alloc` can return C-primary builders;
+initialize the declared digits and tag before publishing. A raw OBJ allocation keeps its
+exact requested extent in the head's `value` word until binding. First conversion checks
+the extent and the normalized digits, then binds heap ints and subtypes to the original
+C address. The binding takes one counted reference (`X2_REF`, excluded from C roots).
+A C-primary int represented by an immediate has no binding and does not enter the
+immediate mirror cache or spare list. C-defined int subclasses use their `tp_alloc` through
+the `new_c_long` hook for Python construction or through `int`'s C new slot. For a value not representable as an
+`int64_t`, `PyLong_Export` points into the actual payload and holds a ref until
+`PyLong_FreeExport`. These rules rely on x2's OBJ allocation/prefix, not arbitrary foreign
+allocator memory; exact C-created ints demoted into the immediate range still cannot
+preserve a distinct C identity through Python (the Value V3 rule).
 
 ### 4.4 Kind operations
 
@@ -423,8 +434,13 @@ mirror::free_object(op)` frees a block whose last reference is gone (Core and W2
   filled the same way from its own export (`buffer::raw_parts`; CPython's `memory_getbuf`:
   `ndim` 1, no format, shape or strides, the base `itemsize`), its acquisition counted in the
   view's `ExportCounter` (`buffer::memoryview_exports`, tagged in `internal`), so `release()`
-  refuses while C holds it; other requests and layouts take the hold. An extension
-  instance (`CObject`) whose type
+  refuses while C holds it; other requests and layouts take the hold. Exact `array.array`
+  uses the native `BufferProcs` counted-contiguous hook: the array owns the counter and shape,
+  a static string supplies any requested format, and a requested stride points at the view's
+  `itemsize` (as in CPython's `array_buffer_getbuf`). Its counted mirror reference roots the
+  array, and the tagged counter in `internal` prevents resize until release; no hold or
+  per-acquisition allocation is needed. Array subclasses use the generic path, including any
+  Python buffer overrides. An extension instance (`CObject`) whose type
   chain has a C `bf_getbuffer` (reverse trampolines skipped,
   `types::slots_rev::is_reverse_getbuffer`) is called directly. x2 consumers of C exporters
   use `C_BUFFER_PROCS`; the export lease queues the C view on `CapiState::buffer_releases`,
@@ -634,7 +650,7 @@ advances), C holds no counted reference after the hand-over, and its kind only r
 value (not `Native`, `NATIVE`, an instance of a C subtype that adds fields (its nearest
 extension type's `tp_basicsize` exceeds the kind's builtin struct), a tuple subtype (struct
 sequences keep hidden fields in C), `Type`, `Module`, `MemoryView`, `ByteArray`, `X2_REF` or
-immortal), the mirror is unbound and freed now (ADR 0125): a scalar or tuple C built. A C-primary int,
+immortal), the mirror is unbound and freed now (ADR 0125): a scalar or tuple C built. A C-primary
 float, complex, exact tuple or bound C method (§4.9) result that was never bound and whose only
 reference is the one handed over (numpy's scalars, `PyObject_GenericGetAttr`'s methods) is not
 bound at all: x2 takes the value (copies it; makes the bound method) and `_Py_Dealloc` frees
@@ -1135,17 +1151,19 @@ GIL with; "the current thread state").
   (`vm::threads::finish`: exit hooks, unregister, release for good); a borrowed one releases
   without a token (x2 re-takes the GIL itself); else `PyEval_SaveThread`.
   `PyThreadState_DeleteCurrent` ends an adopted thread the same way.
-- **Per-thread scopes.** `CallScope` depth and the immediate-mirror drain list are per vm thread:
-  `CapiState` holds the running thread's (`scopes_owner`), the others are parked by address in
-  `parked_scopes`, swapped lazily by the first scope or service after a hand-off
-  (`sync_scopes`). A thread drains only its own list.
+- **Per-thread scopes.** Scope depth, drain list and trashcan state live with the attached VM
+  thread block; no scope is swapped into a shared binding field. A hand-off invalidates C call
+  marks that refer to another holder's young-mirror epoch.
+- **Fork-child reset.** `capi::before_fork_threads_reset` removes vanished C thread records
+  before VM thread blocks are unlinked. The VM retains the survivor as main and replaces its
+  GIL; `capi::after_fork_child` then updates the binding and joined lock to the new GIL.
 - **Shared registries** (`cfunction`, `descr`, `dynload`) are process statics used under the GIL
   (`GilShared`), not thread-locals.
 - **`PyThread_start_new_thread`** starts an OS thread running `func(arg)` without Python state
   (16 MiB stack, or `PyThread_set_stacksize`); returns its pthread ident. **`PyMutex_Lock`**
   contended while attached waits with the GIL released. `PyThread_*` locks and TSS keys work
   from any thread. **`Py_AddPendingCall`** works from any thread; the calls run on the main
-  thread (another thread servicing the poll asks again).
+  thread (the dedicated main-block poll bit is independent of collector work).
 - **Checks.** `crate::rt()` (debug) and the memory debug hooks require `holds_gil_here()`
   (an attached record, or a thread x2 runs under the GIL). `PyThreadState_SetAsyncExc` reaches
   any registered thread, parked or running (`VmThread::post_async_exception`): a class is

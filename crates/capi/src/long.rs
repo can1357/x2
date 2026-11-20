@@ -1,20 +1,20 @@
 //! `PyLong_*`: conversions between x2 ints (47-bit immediates and big ints) and C integers,
 //! native byte buffers, digit export/import, strings, and the `Long` mirror kind.
 //!
-//! A `PyLongObject` mirror keeps CPython's size; its digits are private. For values whose
-//! magnitude fits one 30-bit digit (CPython's "compact" ints) the mirror's `lv_tag` and first
-//! digit are filled as CPython would, so code that peeks still sees the right value; every
-//! exported function reads the x2 value instead. `PyLong_GetNativeLayout` describes the
-//! export format: 30-bit digits in 32-bit words, least significant first, native endian.
+//! A `PyLongObject` mirror stores the complete normalized CPython magnitude inline.
+//! A C-primary int can fill the same payload before first crossing into x2.
+//! `PyLong_Export` lends those digits with a counted reference to the object.
 //! Error messages, including CPython's `file:line` texts for NULL arguments, are the 3.15.2
 //! interpreter's.
 
 use core::ffi::{CStr, c_char, c_int, c_long, c_longlong, c_ulong, c_ulonglong, c_void};
 use core::ptr::{self, null_mut};
 
-use abi::Value;
+use abi::{Value, rooted};
 use num_bigint::{BigInt as Integer, BigUint, Sign};
-use objects::{ErrArg, Exc, Gc, PyResult, Rt, TypeFlags, attribute, int, intern, number};
+use objects::{
+    BuiltinType, ErrArg, Exc, Gc, PyResult, Rt, TypeFlags, attribute, int, intern, number,
+};
 
 use crate::ffi::{PyObject, PyTypeObject};
 use crate::mirror::{self, KindOps, MirrorKind};
@@ -24,8 +24,6 @@ use crate::statics::StaticLong;
 const SHIFT: u32 = 30;
 /// Mask of one exported digit.
 const MASK: u32 = (1 << SHIFT) - 1;
-/// Largest magnitude of a compact int.
-const COMPACT_MAX: i64 = MASK as i64;
 
 /// Raises `exc` for a C caller: the exception stays pending and the caller reports it through
 /// its error return value (CPython's `PyErr_SetString` followed by `return -1`).
@@ -102,17 +100,15 @@ fn wrap_u64(value: Value) -> u64 {
     }
 }
 
-/// The compact value (|v| < 2**30) of an int, if it is compact.
+/// The stock compact range, not the full range of the immediate `Value` encoding.
+#[inline]
 fn compact_value(value: Value) -> Option<i64> {
-    int::to_i64(value).filter(|v| v.unsigned_abs() <= COMPACT_MAX as u64)
+    int::to_i64(value).filter(|v| v.unsigned_abs() <= u64::from(MASK))
 }
 
 /// The number of bits of the absolute value.
 fn num_bits(value: Value) -> u64 {
-    match int::to_i64(value) {
-        Some(small) => u64::from(64 - small.unsigned_abs().leading_zeros()),
-        None => int::with_big(value, Integer::bits),
-    }
+    int::magnitude_bits(value)
 }
 
 /// -1, 0 or 1.
@@ -154,13 +150,95 @@ unsafe fn new_big(rt: &mut Rt, value: Integer) -> *mut PyObject {
 // -------------------------------------------------------------------------------------------
 // The Long mirror kind.
 
-/// `max(sizeof(PyLongObject), tp_basicsize)` of the value's C type.
-fn long_size(rt: &Rt, value: Value) -> usize {
-    if !value.is_heap() {
-        // An exact int (or bool): `PyLong_Type`'s struct, which the kind struct covers.
-        return size_of::<StaticLong>();
+const DIGITS_OFFSET: usize = core::mem::offset_of!(StaticLong, ob_digit);
+const IMMEDIATE_DIGITS: usize = Value::INT_MIN.unsigned_abs().bit_width().div_ceil(SHIFT) as usize;
+const IMMEDIATE_BYTES: usize = DIGITS_OFFSET + IMMEDIATE_DIGITS * size_of::<u32>();
+const _: () = assert!(Value::INT_MAX as u64 <= Value::INT_MIN.unsigned_abs());
+const MAX_LONG_DIGITS: usize = (i64::MAX as usize - 1) / SHIFT as usize;
+const TAG_SHIFT: usize = 3;
+const SIGN_MASK: usize = 3;
+
+const fn tag(negative: bool, count: usize) -> usize {
+    let sign = if count == 0 {
+        1
+    } else if negative {
+        2
+    } else {
+        0
+    };
+    count << TAG_SHIFT | sign
+}
+
+fn digit_count(value: Value) -> usize {
+    num_bits(value).div_ceil(u64::from(SHIFT)) as usize
+}
+
+fn digit_bytes(count: usize) -> usize {
+    DIGITS_OFFSET + count.max(1) * size_of::<u32>()
+}
+
+/// Payload bytes only. `mirror::create` incorporates the final C type's allocation size.
+fn long_size(_rt: &Rt, value: Value) -> usize {
+    if value.is_heap() {
+        digit_bytes(digit_count(value))
+    } else {
+        IMMEDIATE_BYTES
     }
-    kind_size(rt, value, size_of::<StaticLong>())
+}
+
+/// Extends a heap mirror's digit storage to satisfy its resolved `PyTypeObject` layout.
+///
+/// # Safety
+/// `tp` is the live C type of the int; `payload` came from `long_size` for that heap value.
+pub(crate) unsafe fn mirror_extent(tp: *mut PyTypeObject, payload: usize) -> Option<usize> {
+    let count = (payload - DIGITS_OFFSET) / size_of::<u32>();
+    // SAFETY: the type is live (caller contract).
+    unsafe { subtype_size(tp, count) }
+}
+
+/// Checked CPython variable-size allocation for an int subtype.
+pub(crate) unsafe fn subtype_size(tp: *mut PyTypeObject, count: usize) -> Option<usize> {
+    // SAFETY: caller passes a valid ready int type.
+    let (base, item) = unsafe { ((*tp).tp_basicsize, (*tp).tp_itemsize) };
+    let base = usize::try_from(base).ok()?;
+    let item = usize::try_from(item).ok()?;
+    let bytes = base.checked_add(count.checked_mul(item)?)?;
+    // Leave room for the x2 prefix and allocator alignment.
+    (count <= MAX_LONG_DIGITS && bytes <= isize::MAX as usize - mirror::HEAD_SIZE - 15).then(|| {
+        bytes
+            .next_multiple_of(size_of::<usize>())
+            .max(digit_bytes(count))
+    })
+}
+
+/// Allocation extent of a headed, live long object, excluding its prefix.
+///
+/// For a C-primary object that has not crossed, the head holds the requested size, not its
+/// size-class capacity: extra allocator padding is not part of the constructed object.
+unsafe fn payload_extent(op: *mut PyObject) -> Option<usize> {
+    // SAFETY: caller passes a valid object. A headless long has at least one digit.
+    unsafe {
+        if !mirror::has_head(op) {
+            return Some(digit_bytes(1));
+        }
+        let head = mirror::head(op);
+        if (*head).tag != mirror::HEAD_TAG_OBJECT || (*head).kind != MirrorKind::Long {
+            return None;
+        }
+        let flags = (*head).flags;
+        if flags & (mirror::MirrorFlags::BOUND | mirror::MirrorFlags::IMMEDIATE) == 0
+            && (*head).value != Value::UNBOUND
+        {
+            Some((*head).value.to_bits() as usize)
+        } else {
+            mirror::block_size(head).checked_sub(mirror::HEAD_SIZE)
+        }
+    }
+}
+
+#[inline]
+const fn digits_ptr(op: *mut PyObject) -> *mut u32 {
+    op.cast::<u8>().wrapping_add(DIGITS_OFFSET).cast()
 }
 
 /// The size of a mirror of `value` whose kind struct has `base` bytes: larger when the
@@ -180,51 +258,159 @@ pub(crate) fn kind_size(rt: &Rt, value: Value, base: usize) -> usize {
     usize::try_from(basic).map_or(base, |basic| basic.max(base))
 }
 
-/// Fills CPython's tag and digit for compact values.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "the `KindOps::init` signature is fallible"
-)]
+/// Fills the tag and magnitude into fresh or recycled storage reserved by the Long kind.
+#[expect(clippy::unnecessary_wraps, reason = "the KindOps init signature")]
 unsafe fn long_init(_rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()> {
-    let object = op.cast::<StaticLong>();
-    let (tag, digit) = match compact_value(value) {
-        Some(0) => (1, 0),
-        Some(v) if v > 0 => (1 << 3, v as u32),
-        Some(v) => ((1 << 3) | 2, v.unsigned_abs() as u32),
-        // Two or more digits: only the count and sign matter to inline readers.
-        None => {
-            let digits = num_bits(value).div_ceil(u64::from(SHIFT)) as usize;
-            (digits << 3 | if sign_of(value) < 0 { 2 } else { 0 }, 0)
-        }
-    };
-    // SAFETY: a Long mirror is at least a `PyLongObject` (the kind size).
-    unsafe {
-        (*object).lv_tag = tag;
-        (*object).ob_digit = digit;
-    }
+    // SAFETY: `long_size` reserves at least two digits for every immediate, including spares,
+    // and the full magnitude for a heap int. The storage is private to this initialization.
+    unsafe { write_payload(op, value) };
     Ok(())
 }
 
-/// Binds a C-primary int object (a C subtype instance allocated by `tp_alloc`) from the
-/// compact tag and digit C code may have written.
+#[inline]
+unsafe fn write_payload(op: *mut PyObject, value: Value) {
+    let (tag, digit) = match compact_value(value) {
+        Some(0) => (1, 0),
+        Some(n) if n > 0 => (1 << TAG_SHIFT, n as u32),
+        Some(n) => ((1 << TAG_SHIFT) | 2, n.unsigned_abs() as u32),
+        // SAFETY: forwarded caller contract; only noncompact values take this path.
+        None => return unsafe { write_noncompact_payload(op, value) },
+    };
+    // SAFETY: storage is private and covers the tag and first digit, even for zero.
+    unsafe {
+        (*op.cast::<StaticLong>()).lv_tag = tag;
+        digits_ptr(op).write(digit);
+    }
+}
+
+#[inline(never)]
+unsafe fn write_noncompact_payload(op: *mut PyObject, value: Value) {
+    let count = digit_count(value);
+    // SAFETY: caller reserves room for all `count` digits.
+    unsafe {
+        (*op.cast::<StaticLong>()).lv_tag = tag(int::is_negative(value), count);
+        let digits = digits_ptr(op).cast::<core::mem::MaybeUninit<u32>>();
+        int::write_30bit_digits(value, core::slice::from_raw_parts_mut(digits, count));
+    }
+}
+
+/// Reads the declared digits of a valid live long without forming a reference to its
+/// variable-sized struct. A C builder must initialize the digits it publishes.
+unsafe fn payload_shape(op: *mut PyObject) -> Option<(bool, usize)> {
+    // SAFETY: caller passes a valid long, and the tag is within the checked allocation.
+    unsafe {
+        let extent = payload_extent(op)?;
+        if extent < DIGITS_OFFSET {
+            return None;
+        }
+        let tag = (*op.cast::<StaticLong>()).lv_tag;
+        let count = tag >> TAG_SHIFT;
+        let sign = tag & SIGN_MASK;
+        if count > MAX_LONG_DIGITS
+            || digit_bytes(count) > extent
+            || !(if count == 0 {
+                sign == 1
+            } else {
+                sign == 0 || sign == 2
+            })
+        {
+            return None;
+        }
+        Some((sign == 2, count))
+    }
+}
+
+/// Binds an initialized C-primary int or subtype from its own tag and digits.
 unsafe fn long_bind(rt: &mut Rt, op: *mut PyObject) -> PyResult<Value> {
-    let object = op.cast::<StaticLong>();
-    // SAFETY: a Long object is at least a `PyLongObject`.
-    let (tag, digit, tp) = unsafe { ((*object).lv_tag, (*object).ob_digit, (*op).ob_type) };
-    if tag >> 3 > 1 {
-        return Err(rt.raise(
-            Exc::SystemError,
-            "a C int object with more than one digit cannot cross into Python",
-        ));
+    // SAFETY: a live C-primary long (KindOps contract).
+    let Some((negative, count)) = (unsafe { payload_shape(op) }) else {
+        return Err(invalid_payload(rt));
+    };
+    // SAFETY: the validated digit span stays live while the C caller owns this object.
+    let digits = unsafe { core::slice::from_raw_parts(digits_ptr(op), count) };
+    if digits.last() == Some(&0) || digits.iter().any(|&digit| digit > MASK) {
+        return Err(invalid_payload(rt));
     }
-    let magnitude = i64::from(digit & MASK);
-    let value = if tag & 3 == 2 { -magnitude } else { magnitude };
-    let value = int::from_i64(rt, value)?;
     // SAFETY: the object's type pointer is valid.
-    match unsafe { mirror::type_of_c(tp) } {
-        Some(ty) => int::subclass(rt, ty, value),
-        None => Ok(value),
+    let Some(ty) = (unsafe { mirror::type_of_c((*op).ob_type) }) else {
+        return Err(rt.raise(Exc::SystemError, "the type of a C int object is not ready"));
+    };
+    int::from_30bit_digits(rt, ty, negative, digits)
+}
+
+/// Allocates and fills the C payload of the result of `int.tp_new` for a subtype.
+///
+/// # Safety
+/// `tp` is a ready int subtype; it and the parsed exact int `value` must be explicitly
+/// rooted. The C allocator can call `gc.collect()` below the conservative scan floor.
+pub(crate) unsafe fn allocate_subtype(
+    rt: &mut Rt,
+    tp: *mut PyTypeObject,
+    value: Value,
+) -> PyResult<*mut PyObject> {
+    let count = digit_count(value);
+    // SAFETY: a ready subtype; `tp_alloc` has Python's allocator contract.
+    let alloc = unsafe { (*tp).tp_alloc }.unwrap_or(crate::alloc::PyType_GenericAlloc);
+    // SAFETY: as above; int reserves one digit even for zero.
+    let op = unsafe { alloc(tp, count.max(1) as isize) };
+    if op.is_null() {
+        return Err(rt.raised());
     }
+    // SAFETY: `tp_alloc` returned a live object. Accept only an unbound allocation of the
+    // requested extent, so writing the result never overwrites published state or padding.
+    unsafe {
+        let extent = payload_extent(op);
+        let flags = mirror::flags_of(op);
+        let required = digit_bytes(count).max((*tp).tp_basicsize as usize);
+        if (*op).ob_type != tp
+            || !mirror::has_head(op)
+            || flags & (mirror::MirrorFlags::BOUND | mirror::MirrorFlags::IMMEDIATE) != 0
+            || extent.is_none_or(|extent| extent < required)
+        {
+            crate::refcnt::decref(op);
+            return Err(invalid_payload(rt));
+        }
+        write_payload(op, value);
+    }
+    Ok(op)
+}
+
+/// Python's inherited `int.__new__` for a C-defined subtype uses its `tp_alloc`.
+pub(crate) fn new_c_long(rt: &mut Rt, ty: Gc<objects::Type>, value: Value) -> PyResult<Value> {
+    rooted(rt, 2, |rt, roots| {
+        roots.copy_from_slice(0, &[value, ty.value(rt)]);
+        let scope = crate::CallScope::enter(rt);
+        let result = (|| {
+            // SAFETY: the C API is initialized, and the subtype and parsed int are rooted.
+            unsafe {
+                let tp = crate::types::type_to_c(rt, ty)?;
+                let op = allocate_subtype(rt, tp, roots[0])?;
+                mirror::steal(rt, op)
+            }
+        })();
+        if let Ok(result) = result {
+            // Scope teardown may call Python. Protect the new subtype once C hands it over.
+            roots.set(0, result);
+        }
+        drop(scope);
+        result
+    })
+}
+
+/// A C-created long keeps its address and a counted Python-owned reference after binding.
+///
+/// # Safety
+/// `op` is a freshly bound C-primary heap long.
+pub(crate) unsafe fn retain_bound(op: *mut PyObject) {
+    // SAFETY: the headed object has just been bound and has no Python-owned reference yet.
+    unsafe {
+        (*mirror::head(op)).flags |= mirror::MirrorFlags::X2_REF;
+        crate::refcnt::incref(op);
+    }
+}
+
+fn invalid_payload(rt: &mut Rt) -> objects::Raised {
+    rt.raise(Exc::SystemError, "invalid C int payload")
 }
 
 static LONG_OPS: KindOps = KindOps {
@@ -996,11 +1182,18 @@ pub unsafe extern "C" fn _PyLong_NumBits(op: *mut PyObject) -> i64 {
 /// # Safety
 /// Exported-function contract; `op` a valid int object.
 unsafe fn compact_of(op: *const PyObject) -> Option<i64> {
-    // SAFETY: forwarded.
-    let rt = unsafe { crate::rt() };
-    // SAFETY: valid object.
-    let value = unsafe { arg(rt, op.cast_mut()) }.ok()?;
-    compact_value(value)
+    let op = op.cast_mut();
+    // SAFETY: a valid int (caller contract).
+    let (negative, count) = unsafe { payload_shape(op) }?;
+    match count {
+        0 => Some(0),
+        1 => {
+            // SAFETY: the allocation extent covers the one initialized digit.
+            let digit = i64::from(unsafe { digits_ptr(op).read() });
+            Some(if negative { -digit } else { digit })
+        }
+        _ => None,
+    }
 }
 
 /// `_PyX2_LongIsCompact`: 1 when |value| < 2**30 (CPython's one-digit ints).
@@ -1181,6 +1374,8 @@ pub unsafe extern "C" fn PyLong_AsNativeBytes(
         // SAFETY: the caller provides `n` writable bytes.
         unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), n_bytes) }
     };
+    // The pointer-sized return convention applies only to stock compact ints (0 or 1 digit),
+    // including ints obtained via __index__, not to all values representable as i64.
     if let Some(compact) = compact_value(value) {
         const WIDTH: isize = 8;
         if n == 0 {
@@ -1399,34 +1594,8 @@ pub struct PyLongExport {
     pub ndigits: isize,
     /// The 30-bit digits, least significant first.
     pub digits: *const c_void,
-    /// C's `_reserved`: the digit buffer (`malloc`ed), freed by `PyLong_FreeExport`.
+    /// C's `_reserved`: an owned reference to the int lending the digits.
     pub reserved: usize,
-}
-
-/// The magnitude as 30-bit digits, least significant first (at least one digit).
-fn to_digits(big: &Integer) -> Vec<u32> {
-    let mut digits = Vec::new();
-    let mut accumulator = 0_u64;
-    let mut held = 0_u32;
-    for word in big.magnitude().iter_u32_digits() {
-        accumulator |= u64::from(word) << held;
-        held += 32;
-        while held >= SHIFT {
-            digits.push((accumulator & u64::from(MASK)) as u32);
-            accumulator >>= SHIFT;
-            held -= SHIFT;
-        }
-    }
-    if accumulator != 0 {
-        digits.push(accumulator as u32);
-    }
-    while digits.len() > 1 && digits.last() == Some(&0) {
-        digits.pop();
-    }
-    if digits.is_empty() {
-        digits.push(0);
-    }
-    digits
 }
 
 /// The non-negative number with 30-bit `digits`, least significant first.
@@ -1464,28 +1633,35 @@ pub unsafe extern "C" fn PyLong_Export(op: *mut PyObject, export: *mut PyLongExp
     export.ndigits = 0;
     export.digits = ptr::null();
     export.reserved = 0;
-    // SAFETY: valid object.
-    let Some(value) = (unsafe { int_arg(rt, op, "expect") }) else {
+    // SAFETY: `op` and its type are live (caller contract).
+    if unsafe { (*(*op).ob_type).tp_flags } & crate::ffi::Py_TPFLAGS_LONG_SUBCLASS == 0 {
+        // SAFETY: valid object; preserve the type error used by the other long APIs.
+        let _ = unsafe { int_arg(rt, op, "expect") };
+        return -1;
+    }
+    // SAFETY: a live long.
+    let Some((negative, count)) = (unsafe { payload_shape(op) }) else {
+        let _ = invalid_payload(rt);
         return -1;
     };
-    if let Some(small) = int::to_i64(value) {
-        export.value = small;
-        return 0;
+    let digits = digits_ptr(op);
+    if count <= 3 {
+        // SAFETY: the declared digit span fits the allocation.
+        let magnitude = unsafe { core::slice::from_raw_parts(digits, count) }
+            .iter()
+            .rev()
+            .fold(0_i128, |value, &digit| (value << SHIFT) | i128::from(digit));
+        if let Ok(n) = i64::try_from(if negative { -magnitude } else { magnitude }) {
+            export.value = n;
+            return 0;
+        }
     }
-    let big = int::to_big(value);
-    let digits = to_digits(&big);
-    // SAFETY: plain allocation of the digit array.
-    let block = unsafe { libc::malloc(digits.len() * size_of::<u32>()) }.cast::<u32>();
-    if block.is_null() {
-        raise_for_c(rt, Exc::MemoryError, ErrArg::Empty);
-        return -1;
-    }
-    // SAFETY: the block holds `digits.len()` digits.
-    unsafe { ptr::copy_nonoverlapping(digits.as_ptr(), block, digits.len()) };
-    export.negative = u8::from(big.sign() == Sign::Minus);
-    export.ndigits = digits.len() as isize;
-    export.digits = block.cast();
-    export.reserved = block.expose_provenance();
+    // SAFETY: a live long, pinned by the reference the export now owns.
+    unsafe { crate::refcnt::incref(op) };
+    export.negative = u8::from(negative);
+    export.ndigits = count as isize;
+    export.digits = digits.cast();
+    export.reserved = op.expose_provenance();
     0
 }
 
@@ -1498,9 +1674,9 @@ pub unsafe extern "C" fn PyLong_FreeExport(export: *mut PyLongExport) {
     // SAFETY: `export` is valid (caller contract).
     let export = unsafe { &mut *export };
     if export.reserved != 0 {
-        // SAFETY: the block was allocated by `PyLong_Export`.
-        unsafe { libc::free(ptr::with_exposed_provenance_mut::<c_void>(export.reserved)) };
-        export.reserved = 0;
+        let owned = core::mem::take(&mut export.reserved);
+        // SAFETY: `PyLong_Export` took one reference to this object.
+        unsafe { crate::refcnt::decref(ptr::with_exposed_provenance_mut(owned)) };
     }
 }
 
@@ -1583,6 +1759,42 @@ pub unsafe extern "C" fn PyLongWriter_Discard(writer: *mut c_void) {
     }
 }
 
+/// `_PyLong_New`: an exact C-primary int whose caller fills the announced positive magnitude.
+///
+/// # Safety
+/// The interpreter is initialized. The caller must initialize every declared digit before
+/// handing the result to Python or an API that reads the digits.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _PyLong_New(count: isize) -> *mut PyObject {
+    // SAFETY: exported-function contract.
+    let rt = unsafe { crate::rt() };
+    // SAFETY: the C API is initialized by the caller.
+    unsafe { alloc_c_long(rt, count, false) }
+}
+
+unsafe fn alloc_c_long(rt: &mut Rt, count: isize, negative: bool) -> *mut PyObject {
+    let Ok(count) = usize::try_from(count) else {
+        let _ = invalid_payload(rt);
+        return null_mut();
+    };
+    if count > MAX_LONG_DIGITS {
+        raise_for_c(rt, Exc::OverflowError, "too many digits in integer");
+        return null_mut();
+    }
+    let ty = crate::types::builtin::static_type(BuiltinType::Int);
+    let extent = digit_bytes(count);
+    // SAFETY: initialized interpreter, exact int type.
+    let Ok(op) = (unsafe { mirror::alloc_object(rt, extent, MirrorKind::Long, ty) }) else {
+        return null_mut();
+    };
+    // SAFETY: fresh allocation holds the long tag and at least one zeroed digit.
+    unsafe {
+        (*mirror::head(op)).value = Value::from_bits(extent as u64);
+        (*op.cast::<StaticLong>()).lv_tag = tag(negative, count);
+    }
+    op
+}
+
 /// `_PyLong_FromDigits`: an int from 30-bit digits (least significant first).
 ///
 /// # Safety
@@ -1595,19 +1807,21 @@ pub unsafe extern "C" fn _PyLong_FromDigits(
 ) -> *mut PyObject {
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
-    let slice: &[u32] = if count <= 0 || digits.is_null() {
-        &[]
-    } else {
-        // SAFETY: `count` readable digits (caller contract).
-        unsafe { core::slice::from_raw_parts(digits, count as usize) }
-    };
-    let sign = if negative != 0 {
-        Sign::Minus
-    } else {
-        Sign::Plus
-    };
-    // SAFETY: as above.
-    unsafe { new_big(rt, Integer::from_biguint(sign, from_digits(slice))) }
+    if count == 0 {
+        return crate::statics::small_int(0).expect("the zero singleton");
+    }
+    if count < 0 || digits.is_null() {
+        let _ = invalid_payload(rt);
+        return null_mut();
+    }
+    // SAFETY: exported-function contract; the source holds `count` normalized digits.
+    unsafe {
+        let op = alloc_c_long(rt, count, negative != 0);
+        if !op.is_null() {
+            ptr::copy_nonoverlapping(digits, digits_ptr(op), count as usize);
+        }
+        op
+    }
 }
 
 // -------------------------------------------------------------------------------------------

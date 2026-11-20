@@ -9,7 +9,7 @@ use core::ptr::null_mut;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use vm::{VmConfig, VmThread};
+use vm::{Interpreter, VmConfig};
 
 unsafe extern "C" {
     fn PyThreadState_Get() -> *mut c_void;
@@ -70,16 +70,16 @@ unsafe extern "C" {
 static SERIAL: Mutex<()> = Mutex::new(());
 
 /// A deterministic interpreter bound to the C API.
-fn interpreter() -> Box<VmThread> {
-    let mut vm = VmThread::new(VmConfig {
+fn interpreter() -> Box<Interpreter> {
+    let mut interp = Interpreter::new(VmConfig {
         hash_seed: Some(0),
         native_stack_bytes: 1 << 20,
         stack_bytes: 1 << 20,
         ..VmConfig::default()
     })
     .expect("interpreter starts");
-    capi::init(&mut vm).expect("the C API binds");
-    vm
+    capi::init(interp.main_context_mut()).expect("the C API binds");
+    interp
 }
 
 #[test]
@@ -87,8 +87,8 @@ fn thread_and_interpreter_state() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let vm = interpreter();
-    // SAFETY: the C API is bound to `vm` on this thread.
+    let interp = interpreter();
+    // SAFETY: the C API is bound to `interp` on this thread.
     unsafe {
         assert_eq!(Py_IsInitialized(), 1);
         assert_eq!(Py_IsFinalizing(), 0);
@@ -107,7 +107,7 @@ fn thread_and_interpreter_state() {
         let thread_id = tstate.cast::<u8>().add(176).cast::<c_ulong>().read();
         assert_eq!(thread_id, PyThread_get_thread_ident());
     }
-    drop(vm);
+    drop(interp);
 }
 
 #[test]
@@ -115,8 +115,8 @@ fn gil_functions_are_single_thread() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let vm = interpreter();
-    // SAFETY: the C API is bound to `vm` on this thread.
+    let interp = interpreter();
+    // SAFETY: the C API is bound to `interp` on this thread.
     unsafe {
         assert_eq!(PyGILState_Check(), 1);
         let main = PyThreadState_Get();
@@ -150,7 +150,7 @@ fn gil_functions_are_single_thread() {
         .expect("thread joins");
         assert_eq!(other, (true, 0, c_ulong::MAX));
     }
-    drop(vm);
+    drop(interp);
 }
 
 #[test]
@@ -158,7 +158,7 @@ fn locks_and_thread_specific_storage() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let vm = interpreter();
+    let interp = interpreter();
     // SAFETY: the C API is bound; the lock and mutex outlive the threads using them.
     unsafe {
         let mut mutex = 0_u8;
@@ -197,7 +197,7 @@ fn locks_and_thread_specific_storage() {
         assert!(other);
         PyThread_tss_free(key);
     }
-    drop(vm);
+    drop(interp);
 }
 
 /// Calls of [`pending`].
@@ -213,8 +213,8 @@ fn pending_calls_and_recursion_limit() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let vm = interpreter();
-    // SAFETY: the C API is bound to `vm` on this thread.
+    let interp = interpreter();
+    // SAFETY: the C API is bound to `interp` on this thread.
     unsafe {
         PENDING_RUNS.store(0, Ordering::SeqCst);
         let added = std::thread::spawn(|| {
@@ -240,7 +240,7 @@ fn pending_calls_and_recursion_limit() {
         assert_eq!(Py_GetRecursionLimit(), 1);
         Py_SetRecursionLimit(limit);
     }
-    drop(vm);
+    drop(interp);
 }
 
 #[test]
@@ -248,7 +248,7 @@ fn versions_strings_hashes_and_clocks() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let vm = interpreter();
+    let interp = interpreter();
     // SAFETY: the C API is bound to `vm` on this thread; the strings are NUL-terminated.
     unsafe {
         assert_eq!(Py_Version, 0x030F_02F0);
@@ -303,5 +303,5 @@ fn versions_strings_hashes_and_clocks() {
         assert_eq!(PyTime_TimeRaw(&raw mut now), 0);
         assert!(now > 1_600_000_000_000_000_000);
     }
-    drop(vm);
+    drop(interp);
 }

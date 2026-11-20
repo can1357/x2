@@ -111,23 +111,29 @@ fn payload<'a>(data: Gc<Bytes>) -> &'a [u8] {
     unsafe { core::slice::from_raw_parts(lbytes::data_ptr(data), length) }
 }
 
-/// `_PyX2_BytesData`: the address of the bytes' data (NUL-terminated), NULL for a non-bytes.
+/// `_PyX2_BytesData`: the NUL-terminated payload address, without taking the GIL.
 ///
 /// # Safety
-/// Exported-function contract: the arguments are valid as CPython documents them.
+/// `op` is null or a live object; the caller keeps it alive while using the pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _PyX2_BytesData(op: *mut PyObject) -> *mut c_char {
-    // SAFETY: exported-function contract.
-    let rt = unsafe { crate::rt() };
-    // SAFETY: valid object (C contract).
-    if let Some(data) = unsafe { mirror::value(rt, op) }
-        .ok()
-        .and_then(Gc::<Bytes>::downcast)
-    {
-        lbytes::data_ptr(data).cast()
-    } else {
-        rt.clear_exception();
-        null_mut()
+    if op.is_null() {
+        return null_mut();
+    }
+    // SAFETY: the caller keeps the bytes object alive, including while detached. Its
+    // bytes are either in the rooted x2 payload or in the C-primary object's own storage.
+    unsafe {
+        if !mirror::has_head(op) {
+            return null_mut();
+        }
+        let head = mirror::head(op);
+        if (*head).tag != mirror::HEAD_TAG_OBJECT || (*head).kind != MirrorKind::Bytes {
+            return null_mut();
+        }
+        if let Some(data) = Gc::<Bytes>::downcast((*head).value) {
+            return lbytes::data_ptr(data).cast();
+        }
+        (&raw mut (*op.cast::<BytesMirror>()).sval).cast()
     }
 }
 

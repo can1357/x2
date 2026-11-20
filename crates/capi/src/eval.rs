@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
-use abi::{RootRange, Value};
+use abi::{Value, rooted};
 use objects::dict::{self, Dict};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
@@ -80,23 +80,6 @@ pub struct PyCompilerFlags {
     pub cf_flags: c_int,
     /// The minor version for `PyCF_ONLY_AST` parsing.
     pub cf_feature_version: c_int,
-}
-
-/// Runs `body` with `len` GC-rooted value slots (G1: the slots live in Rust heap memory).
-fn rooted<R>(
-    vm: &mut VmThread,
-    len: usize,
-    body: impl FnOnce(&mut VmThread, &mut [Value]) -> PyResult<R>,
-) -> PyResult<R> {
-    let mut slots = vec![Value::NONE; len];
-    let mut range = RootRange::new(slots.as_ptr(), len);
-    // SAFETY: `range` stays on this frame, unmoved, until it is unlinked below, and `slots`
-    // is never resized while linked.
-    unsafe { vm.rt.th.link_roots(&raw mut range) };
-    let result = body(vm, &mut slots);
-    // SAFETY: linked above.
-    unsafe { vm.rt.th.unlink_roots(&raw mut range) };
-    result
 }
 
 /// The innermost live Python frame's function and stack position.
@@ -417,11 +400,11 @@ unsafe fn read_objects(
     items: *const *mut PyObject,
     count: usize,
     stride: usize,
-    slots: &mut [Value],
+    slots: &mut abi::RootSlots<'_>,
 ) -> PyResult<()> {
-    for (index, slot) in slots.iter_mut().enumerate().take(count) {
+    for (index, slot) in slots.cells().iter().enumerate().take(count) {
         // SAFETY: caller contract.
-        *slot = unsafe { mirror::value(rt, *items.add(index * stride)) }?;
+        slot.set(unsafe { mirror::value(rt, *items.add(index * stride)) }?);
     }
     Ok(())
 }
@@ -466,19 +449,19 @@ pub unsafe extern "C" fn PyEval_EvalCodeEx(
             // SAFETY: as above.
             unsafe { mirror::value(&mut vm.rt, locals) }?
         };
-        let (positional, rest) = slots.split_at_mut(argcount);
-        let (names, rest) = rest.split_at_mut(kwcount);
-        let (values, defaults) = rest.split_at_mut(kwcount);
+        let (mut arguments, mut rest) = slots.split_at_mut(argcount + kwcount);
+        let (mut names, mut defaults) = rest.split_at_mut(kwcount);
+        let (mut positional, mut values) = arguments.split_at_mut(argcount);
         // SAFETY: the arrays hold the given numbers of objects (caller contract).
         unsafe {
-            read_objects(&mut vm.rt, args, argcount, 1, positional)?;
-            read_objects(&mut vm.rt, kws, kwcount, 2, names)?;
+            read_objects(&mut vm.rt, args, argcount, 1, &mut positional)?;
+            read_objects(&mut vm.rt, kws, kwcount, 2, &mut names)?;
             if kwcount != 0 {
-                read_objects(&mut vm.rt, kws.add(1), kwcount, 2, values)?;
+                read_objects(&mut vm.rt, kws.add(1), kwcount, 2, &mut values)?;
             }
-            read_objects(&mut vm.rt, defs, defcount, 1, defaults)?;
+            read_objects(&mut vm.rt, defs, defcount, 1, &mut defaults)?;
         }
-        let defaults = tuple::from_slice(&mut vm.rt, defaults)?;
+        let defaults = tuple::from_slice(&mut vm.rt, &defaults)?;
         let optional = |vm: &mut VmThread, op: *mut PyObject| {
             if op.is_null() {
                 Ok(Value::NONE)
@@ -511,14 +494,11 @@ pub unsafe extern "C" fn PyEval_EvalCodeEx(
         if code.flags() & CO_OPTIMIZED == 0 {
             return vm::call::run_with_locals(vm, function, locals);
         }
-        let mut arguments = positional.to_vec();
-        arguments.extend_from_slice(values);
         let kwnames = if kwcount == 0 {
             Value::NONE
         } else {
-            tuple::from_slice(&mut vm.rt, names)?
+            tuple::from_slice(&mut vm.rt, &names)?
         };
-        // The argument values stay rooted in `slots` while the copy is in use.
         vm::call::call_value(vm, function.value(&vm.rt), &arguments, kwnames)
     });
     // SAFETY: exported-function contract.
@@ -1204,7 +1184,7 @@ pub unsafe extern "C" fn PyCode_NewEmpty(
         // SAFETY: caller contract.
         let name = unsafe { c_str(&mut vm.rt, funcname) }?;
         let empty_bytes = bytes::from_bytes(&mut vm.rt, &[])?;
-        let empty_tuple = vm.rt.consts.empty_tuple;
+        let empty_tuple = vm.rt.shared().consts.empty_tuple;
         let fields = [
             small(0),
             small(0),
@@ -1806,18 +1786,18 @@ fn localsplus(
     let names = rooted(vm, count, |vm, slots| {
         let mut next = 0;
         for &value in tuple::as_slice(&varnames) {
-            slots[next] = value;
+            slots.set(next, value);
             next += 1;
         }
         for (&value, name) in tuple::as_slice(&cellvars).iter().zip(&cells) {
             if !locals.contains(name) {
-                slots[next] = value;
+                slots.set(next, value);
                 kinds.push(CO_FAST_CELL);
                 next += 1;
             }
         }
         for &value in tuple::as_slice(&freevars) {
-            slots[next] = value;
+            slots.set(next, value);
             kinds.push(CO_FAST_FREE);
             next += 1;
         }
