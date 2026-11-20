@@ -70,14 +70,18 @@ impl Heap {
             gray,
             cards,
         };
-        for object in self.arenas.objects().chain(self.large.objects()) {
+        for object in self
+            .arenas
+            .objects(&self.cursors)
+            .chain(self.large.objects())
+        {
             self.verify_object(object, &mut tracer, &sets)?;
         }
         let verification = self.verifications.get().wrapping_add(1);
         self.verifications.set(verification);
         if self.always_poisoned
             && (!self.config.stress || verification.is_multiple_of(FREE_SCAN_PERIOD))
-            && let Some((slot, at)) = self.arenas.written_free_slot()
+            && let Some((slot, at)) = self.arenas.written_free_slot(&self.cursors)
         {
             return Err(VerifyError::FreedSlotWritten { slot, at });
         }

@@ -184,8 +184,11 @@ impl NativeFloor {
 pub enum ScanStart {
     /// Spill the current registers, then scan the stack from the optional explicit floor.
     Current(Option<usize>),
-    /// Start at the mutator's already-spilled registers, just above the allocator.
-    Allocation(usize),
+    /// Use the registers saved at the mutator's entry to a collecting operation.
+    Entry {
+        registers: usize,
+        floor: Option<usize>,
+    },
 }
 
 /// Spills the callee-saved registers into a buffer in this frame, then calls
@@ -195,8 +198,8 @@ pub enum ScanStart {
 /// With a `floor` that lies between the spill buffer and `base`, the stack words below
 /// `floor` are not visited (the registers still are); any other `floor` is ignored.
 ///
-/// An allocation instead scans from its entry snapshot; neither the stack nor the
-/// registers of the allocator and collector are mutator roots.
+/// Allocation slow paths and explicit collection APIs instead scan from their entry
+/// snapshot; registers and frames of the allocator and collector are not mutator roots.
 /// Never inlined, so a local spill buffer sits below every live frame of the caller.
 #[inline(never)]
 pub fn spill_and_scan(
@@ -207,9 +210,9 @@ pub fn spill_and_scan(
 ) {
     let floor = match start {
         ScanStart::Current(floor) => floor,
-        ScanStart::Allocation(start) => {
-            debug_assert!(start < base && start.is_multiple_of(size_of::<usize>()));
-            scan_words((start..base).step_by(size_of::<usize>()), skip, visit);
+        ScanStart::Entry { registers, floor } => {
+            debug_assert!(registers < base && registers.is_multiple_of(size_of::<usize>()));
+            scan_spill(registers, base, floor, skip, visit);
             return;
         }
     };
@@ -219,7 +222,19 @@ pub fn spill_and_scan(
     unsafe {
         spill(buffer);
     }
-    let spill_end = buffer.addr() + SPILL_WORDS * size_of::<usize>();
+    scan_spill(buffer.addr(), base, floor, skip, visit);
+    // Keeps the spilled registers alive, so their slots are not reused during the scan.
+    black_box(&mut registers);
+}
+
+fn scan_spill(
+    start: usize,
+    base: usize,
+    floor: Option<usize>,
+    skip: Range<usize>,
+    visit: &mut impl FnMut(usize, usize),
+) {
+    let spill_end = start + SPILL_WORDS * size_of::<usize>();
     let stack_start = match floor {
         Some(floor) if floor > spill_end && floor < base => {
             floor.next_multiple_of(size_of::<usize>())
@@ -227,14 +242,12 @@ pub fn spill_and_scan(
         _ => spill_end,
     };
     let word_size = size_of::<usize>();
-    let registers_words = (buffer.addr()..spill_end).step_by(word_size);
+    let registers_words = (start..spill_end).step_by(word_size);
     scan_words(
         registers_words.chain((stack_start..base).step_by(word_size)),
         skip,
         visit,
     );
-    // Keeps the spilled registers alive, so their slots are not reused during the scan.
-    black_box(&mut registers);
 }
 
 #[inline(always)]

@@ -2,10 +2,10 @@
 //! below `2**47`, with side allocation, mark, age and freeze bitmaps.
 //!
 //! The reservation is mapped inaccessible once at heap creation; a chunk becomes readable
-//! and writable when it becomes an arena, and inaccessible again when a sweep leaves it
-//! empty. An arena's descriptor sits in a table indexed by chunk number, so mapping any
-//! address to the object around it is a subtract, a shift, a table load, a division and a
-//! bitmap test ([`Arenas::object_containing`]).
+//! and writable when it becomes an arena. An empty chunk may stay committed without a
+//! descriptor for reuse. An active arena's descriptor sits in a table indexed by chunk
+//! number. Interior lookups check its allocation bitmaps and the class cursor's consumed
+//! prefix, which is published to the bitmaps before collection.
 //!
 //! Freed slots are not cleared: the sweep only updates bitmaps, and allocation writes the
 //! header and, unless the caller initialises the object itself, zeroes the payload. Only
@@ -16,6 +16,7 @@
 //! previous minor left with objects kept young for finalization.
 
 use core::mem;
+use core::ops::Range;
 use core::ptr::{self, NonNull};
 use core::slice;
 
@@ -68,6 +69,8 @@ pub struct Census {
     pub freed_objects: usize,
     /// Bytes the freed objects occupied.
     pub freed_bytes: usize,
+    /// Bytes of freed objects whose side age bit was old at the major sweep.
+    pub freed_old_bytes: usize,
     /// Young objects that survived and became old.
     pub promoted_objects: usize,
     /// Bytes the promoted objects occupy.
@@ -86,6 +89,7 @@ impl Census {
             bytes: self.bytes + other.bytes,
             freed_objects: self.freed_objects + other.freed_objects,
             freed_bytes: self.freed_bytes + other.freed_bytes,
+            freed_old_bytes: self.freed_old_bytes + other.freed_old_bytes,
             promoted_objects: self.promoted_objects + other.promoted_objects,
             promoted_bytes: self.promoted_bytes + other.promoted_bytes,
             retained_young: self.retained_young + other.retained_young,
@@ -96,6 +100,17 @@ impl Census {
 
 /// The positions of the set bits of a word, lowest first.
 struct Bits(u64);
+
+/// Bits of `slots` in one bitmap word.
+fn run_mask(slots: &Range<usize>, word: usize) -> u64 {
+    let base = word * 64;
+    let end = slots.end.saturating_sub(base).min(64);
+    let start = slots.start.saturating_sub(base);
+    if start >= end {
+        return 0;
+    }
+    (u64::MAX << start) & (u64::MAX >> (64 - end))
+}
 
 impl Iterator for Bits {
     type Item = usize;
@@ -236,6 +251,22 @@ impl Arena {
         !self.at(ALLOCATED, word) & existing
     }
 
+    /// The longest free run starting at the lowest free bit of `word`, up to `max_slots`.
+    fn free_run(&self, word: usize, free: u64, max_slots: usize) -> Range<usize> {
+        let bit = free.trailing_zeros() as usize;
+        let start = word * 64 + bit;
+        let limit = (start + max_slots).min(self.slot_count);
+        let mut end = start + (free >> bit).trailing_ones() as usize;
+        while end < limit && end.is_multiple_of(64) {
+            let leading = self.free_bits(end / 64).trailing_ones() as usize;
+            end += leading;
+            if leading != 64 {
+                break;
+            }
+        }
+        start..end.min(limit)
+    }
+
     /// The first bitmap word at or after `from` with a free slot, and its free bits.
     fn next_free_word(&self, from: usize) -> Option<(usize, u64)> {
         (from..self.word_count()).find_map(|word| {
@@ -254,10 +285,27 @@ impl Arena {
         unsafe { self.base.add(slot * self.class.bytes()) }.cast()
     }
 
+    fn cursor<'a>(&self, cursors: &'a Cursors) -> Option<&'a Cursor> {
+        cursors
+            .iter()
+            .map(|classes| &classes[self.class.index()])
+            .find(|cursor| ptr::eq(cursor.arena, self))
+    }
+
+    fn pending(&self, cursors: &Cursors) -> Range<usize> {
+        self.cursor(cursors)
+            .map_or(0..0, |cursor| cursor.pending(self))
+    }
+
     /// The allocated object whose slot contains byte `offset` of the chunk.
-    fn object_containing(&self, offset: usize) -> Option<NonNull<GcHeader>> {
+    fn object_containing(&self, offset: usize, cursors: &Cursors) -> Option<NonNull<GcHeader>> {
         let slot = self.slot_of(offset);
-        if slot < self.slot_count && self.is_allocated(slot) {
+        if slot < self.slot_count
+            && (self.is_allocated(slot)
+                || self
+                    .cursor(cursors)
+                    .is_some_and(|cursor| cursor.contains(self.base.addr().get() + offset)))
+        {
             Some(self.slot(slot))
         } else {
             None
@@ -316,6 +364,7 @@ impl Arena {
     fn release_dead(&self, scope: Scope, release: &mut impl FnMut(NonNull<GcHeader>)) -> Census {
         let mut kept = 0;
         let mut freed = 0;
+        let mut freed_old = 0;
         let mut promoted = 0;
         let mut retained_young = 0;
         for word in 0..self.word_count() {
@@ -346,7 +395,10 @@ impl Arena {
                     promoted += (marks & old).count_ones() as usize;
                     retained_young += (marks & !old).count_ones() as usize;
                 }
-                Scope::Full => promoted += (marks & !old).count_ones() as usize,
+                Scope::Full => {
+                    promoted += (marks & !old).count_ones() as usize;
+                    freed_old += (dead & old).count_ones() as usize;
+                }
             }
         }
         let slot_size = self.class.bytes();
@@ -355,6 +407,7 @@ impl Arena {
             bytes: kept * slot_size,
             freed_objects: freed,
             freed_bytes: freed * slot_size,
+            freed_old_bytes: freed_old * slot_size,
             promoted_objects: promoted,
             promoted_bytes: promoted * slot_size,
             retained_young,
@@ -389,10 +442,10 @@ impl Arena {
     }
 
     /// [`Arenas::written_free_slot`] for this arena.
-    fn written_free_slot(&self) -> Option<(usize, usize)> {
+    fn written_free_slot(&self, pending: &Range<usize>) -> Option<(usize, usize)> {
         let size = self.class.bytes();
         (0..self.slot_count)
-            .filter(|&slot| !self.is_allocated(slot))
+            .filter(|slot| !pending.contains(slot) && !self.is_allocated(*slot))
             .find_map(|slot| {
                 let start = self.slot(slot).cast::<u8>().as_ptr();
                 // SAFETY: a free slot of this committed chunk: `size` readable bytes that no
@@ -421,6 +474,28 @@ impl Arena {
             let bits = excluded
                 .iter()
                 .fold(set, |bits, &map| bits & !self.at(map, word));
+            Bits(bits).map(move |bit| self.slot(word * 64 + bit))
+        })
+    }
+
+    /// Materializes the consumed prefix in its two side bitmaps.
+    fn publish(&mut self, slots: &Range<usize>, release: Release) {
+        if slots.is_empty() {
+            return;
+        }
+        for word in slots.start / 64..=(slots.end - 1) / 64 {
+            let mask = run_mask(slots, word);
+            *self.at_mut(ALLOCATED, word) |= mask;
+            if release == Release::Needed {
+                *self.at_mut(RELEASE, word) |= mask;
+            }
+        }
+    }
+
+    /// All occupied slots, including those whose bits have not been materialized yet.
+    fn objects(&self, pending: Range<usize>) -> impl Iterator<Item = NonNull<GcHeader>> + '_ {
+        (0..self.word_count()).flat_map(move |word| {
+            let bits = self.at(ALLOCATED, word) | run_mask(&pending, word);
             Bits(bits).map(move |bit| self.slot(word * 64 + bit))
         })
     }
@@ -475,8 +550,10 @@ pub struct Arenas {
     table: Vec<*mut Arena>,
     /// Chunks that are arenas.
     open: usize,
-    /// Chunks below `table.len()` that are not arenas, reusable by any class.
+    /// Decommitted chunks below `table.len()`, reusable by any class.
     free_chunks: Vec<usize>,
+    /// Empty committed chunks, with no descriptor or published slots.
+    cached_chunks: Vec<usize>,
     /// Per class, the arenas a sweep left with free slots, not yet given to a cursor.
     available: [Vec<usize>; CLASS_COUNT],
     /// Arenas that may hold young objects, from allocation or finalizer rescue.
@@ -497,6 +574,7 @@ impl Arenas {
             table: Vec::new(),
             open: 0,
             free_chunks: Vec::new(),
+            cached_chunks: Vec::new(),
             available: [const { Vec::new() }; CLASS_COUNT],
             young: Vec::new(),
         })
@@ -519,15 +597,27 @@ impl Arenas {
         Some((arena, offset & (ARENA_SIZE - 1)))
     }
 
+    /// Publishes the consumed part of `cursor` before anyone changes its allocation bits.
+    pub fn publish(&self, cursor: &mut Cursor) {
+        if cursor.settled != cursor.top {
+            // SAFETY: one mutator owns the live cursor and its descriptor; no arena
+            // iterator runs while the grant is published.
+            let arena = unsafe { &mut *cursor.arena };
+            debug_assert_eq!(self.table[arena.chunk], cursor.arena);
+            arena.publish(&cursor.pending(arena), cursor.release);
+            cursor.settled = cursor.top;
+        }
+    }
+
     /// Reclaims an unpublished slot, returning its size, age, freeze bit and cursor reuse;
     /// with `poison` the slot is filled with [`POISON`], as a sweep fills what it frees.
     ///
     /// # Safety
-    /// `addr` starts a live unpublished arena object whose size class owns `cursor`.
+    /// `addr` starts a live unpublished arena object and `cursors` belong to this heap.
     pub unsafe fn discard(
         &mut self,
         addr: usize,
-        cursor: &mut Cursor,
+        cursors: &mut Cursors,
         reuse: bool,
         poison: bool,
     ) -> (usize, bool, bool, bool) {
@@ -538,6 +628,13 @@ impl Arenas {
         let word = slot / 64;
         let bit = 1 << (slot % 64);
         debug_assert_eq!(entry.slot(slot).addr().get(), addr);
+        let cursor = cursors
+            .iter_mut()
+            .map(|classes| &mut classes[entry.class.index()])
+            .find(|cursor| cursor.arena == arena);
+        if let Some(cursor) = cursor.as_deref() {
+            entry.publish(&cursor.pending(entry), cursor.release);
+        }
         debug_assert_ne!(entry.at(ALLOCATED, word) & bit, 0);
         debug_assert_eq!(entry.at(REGISTERED, word) & bit, 0);
         let old = entry.at(OLD, word) & bit != 0;
@@ -556,9 +653,13 @@ impl Arenas {
             }
         }
         let mut reissued = false;
-        if cursor.arena == arena {
-            if reuse && cursor.alloc_word == entry.at_mut(ALLOCATED, word) {
-                // Preserve a capped cursor's rewind position.
+        if let Some(cursor) = cursor {
+            cursor.settled = cursor.top;
+            if reuse && cursor.top.addr() != 0 && addr + entry.class.bytes() == cursor.top.addr() {
+                cursor.top = entry.slot(slot).cast::<u8>().as_ptr();
+                cursor.settled = cursor.top;
+                reissued = true;
+            } else if reuse && !cursor.alloc_word.is_null() && cursor.word == word {
                 cursor.free |= bit;
                 reissued = true;
             } else {
@@ -570,10 +671,11 @@ impl Arenas {
 
     /// The allocated arena object whose slot contains `addr`, if any.
     #[inline]
-    pub fn object_containing(&self, addr: usize) -> Option<NonNull<GcHeader>> {
+    pub fn object_containing(&self, addr: usize, cursors: &Cursors) -> Option<NonNull<GcHeader>> {
         let (arena, offset) = self.locate(addr)?;
         // SAFETY: non-null table entries are live descriptors owned by this table.
-        unsafe { arena.as_ref() }?.object_containing(offset)
+        let arena = unsafe { arena.as_ref() }?;
+        arena.object_containing(offset, cursors)
     }
 
     /// Marks the arena object starting at `addr` for `walk`, with one
@@ -660,16 +762,32 @@ impl Arenas {
         self.test(addr, FROZEN)
     }
 
-    /// Points `cursor` at the next free slots of `class`: further words of its arena, then
-    /// arenas a sweep left with room, then a new arena. Every arena a cursor takes joins the
-    /// young list.
-    pub fn refill(&mut self, cursor: &mut Cursor, class: SizeClass) -> Result<(), HeapError> {
+    /// Points an exhausted `cursor` at up to `max_slots` free slots: further slots of its
+    /// arena, then arenas a sweep left with room, then a new arena. Every arena a cursor
+    /// takes joins the young list.
+    pub fn refill(
+        &mut self,
+        cursor: &mut Cursor,
+        class: SizeClass,
+        max_slots: usize,
+        release: Release,
+    ) -> Result<(), HeapError> {
+        debug_assert_eq!(cursor.held(), 0);
+        debug_assert_ne!(max_slots, 0);
         loop {
             if let Some(arena) = NonNull::new(cursor.arena) {
                 // SAFETY: a cursor's arena is a live descriptor owned by this table.
-                let found = unsafe { arena.as_ref() }.next_free_word(cursor.next_word);
-                if let Some((word, free)) = found {
-                    cursor.start_word(arena, word, free);
+                let arena = unsafe { arena.as_ref() };
+                if let Some((word, free)) = arena.next_free_word(cursor.next_word) {
+                    let slots = arena.free_run(word, free, max_slots);
+                    if slots.len() < 8
+                        && slots.len() < max_slots
+                        && slots.len() < free.count_ones() as usize
+                    {
+                        cursor.open_sparse(word, free, max_slots, release);
+                    } else {
+                        cursor.open(arena, &slots, release);
+                    }
                     return Ok(());
                 }
             }
@@ -691,24 +809,29 @@ impl Arenas {
         }
     }
 
-    /// Commits an unused chunk as an empty arena of `class`.
+    /// Reuses a committed empty chunk, or commits one, as an arena of `class`.
     fn open_arena(&mut self, class: SizeClass) -> Result<NonNull<Arena>, HeapError> {
-        let chunk = match self.free_chunks.pop() {
-            Some(chunk) => chunk,
-            None if self.table.len() < self.chunk_capacity => self.table.len(),
-            None => {
-                return Err(HeapError::ReservationFull {
-                    reserved: self.region.size(),
-                });
+        let chunk = if let Some(chunk) = self.cached_chunks.pop() {
+            chunk
+        } else {
+            let chunk = match self.free_chunks.pop() {
+                Some(chunk) => chunk,
+                None if self.table.len() < self.chunk_capacity => self.table.len(),
+                None => {
+                    return Err(HeapError::ReservationFull {
+                        reserved: self.region.size(),
+                    });
+                }
+            };
+            if let Err(error) = self.region.commit(chunk * ARENA_SIZE, ARENA_SIZE) {
+                if chunk < self.table.len() {
+                    self.free_chunks.push(chunk);
+                }
+                return Err(error);
             }
+            chunk
         };
         let offset = chunk * ARENA_SIZE;
-        if let Err(error) = self.region.commit(offset, ARENA_SIZE) {
-            if chunk < self.table.len() {
-                self.free_chunks.push(chunk);
-            }
-            return Err(error);
-        }
         // SAFETY: chunk < chunk_capacity, so the chunk lies inside the reservation.
         let base = unsafe { self.region.base().add(offset) };
         let arena = Box::into_raw(Box::new(Arena::new(base, chunk, class)));
@@ -722,8 +845,8 @@ impl Arenas {
         Ok(unsafe { NonNull::new_unchecked(arena) })
     }
 
-    /// Returns `chunk`'s memory to the system and frees its descriptor.
-    fn close_arena(&mut self, chunk: usize) {
+    /// Frees the empty arena's descriptor, then caches the chunk or decommits it.
+    fn close_arena(&mut self, chunk: usize, cache_chunks: usize, poison: bool) {
         let arena = self.table[chunk];
         // A minor may empty a retained arena before a cursor reuses its free slots.
         // SAFETY: `chunk` names a live descriptor, still owned by the table.
@@ -739,18 +862,46 @@ impl Arenas {
         self.table[chunk] = ptr::null_mut();
         // SAFETY: the entry came from `Box::into_raw`, and it was just removed from the table.
         drop(unsafe { Box::from_raw(arena) });
-        self.region.decommit(chunk * ARENA_SIZE, ARENA_SIZE);
-        self.free_chunks.push(chunk);
         self.open -= 1;
+        if self.cached_chunks.len() < cache_chunks {
+            if poison {
+                // A different class may reuse this chunk. Make every possible free slot
+                // uniformly poisoned, even if it spans both formerly free and used slots.
+                // SAFETY: this committed chunk has no remaining objects or descriptor.
+                unsafe {
+                    self.region
+                        .base()
+                        .add(chunk * ARENA_SIZE)
+                        .as_ptr()
+                        .write_bytes(POISON, ARENA_SIZE);
+                }
+            }
+            self.cached_chunks.push(chunk);
+        } else {
+            self.decommit_chunk(chunk);
+        }
     }
 
-    /// Bytes of arena memory committed: whole chunks.
+    /// Returns committed empty chunks beyond `keep` to the system.
+    pub fn trim_cache(&mut self, keep: usize) {
+        while self.cached_chunks.len() > keep {
+            let chunk = self.cached_chunks.pop().expect("an excess chunk");
+            self.decommit_chunk(chunk);
+        }
+    }
+
+    fn decommit_chunk(&mut self, chunk: usize) {
+        self.region.decommit(chunk * ARENA_SIZE, ARENA_SIZE);
+        self.free_chunks.push(chunk);
+    }
+
+    /// Bytes of arena memory committed, including cached empty chunks.
     pub const fn committed_bytes(&self) -> usize {
-        self.open * ARENA_SIZE
+        (self.open + self.cached_chunks.len()) * ARENA_SIZE
     }
 
     /// Per size class, the arenas open and the bytes of their allocated slots.
-    pub fn class_usage(&self) -> [(usize, usize); CLASS_COUNT] {
+    pub fn class_usage(&self, cursors: &Cursors) -> [(usize, usize); CLASS_COUNT] {
         let mut usage = [(0, 0); CLASS_COUNT];
         for arena in self.arenas() {
             let words = arena.words;
@@ -760,7 +911,8 @@ impl Arenas {
                 .sum();
             let entry = &mut usage[arena.class.index()];
             entry.0 += 1;
-            entry.1 += slots * arena.class.bytes();
+            let pending = arena.pending(cursors).len();
+            entry.1 += (slots + pending) * arena.class.bytes();
         }
         usage
     }
@@ -774,20 +926,23 @@ impl Arenas {
             .sum();
         let lists: usize = self.available.iter().map(Vec::capacity).sum::<usize>()
             + self.free_chunks.capacity()
+            + self.cached_chunks.capacity()
             + self.young.capacity();
         descriptors + self.table.capacity() * size_of::<*mut Arena>() + lists * size_of::<usize>()
     }
 
     /// Frees every object `scope` frees, handing it to `release` first (and with `poison`
-    /// filling its slot with [`POISON`] after). Empty arenas are closed. Arenas with free
-    /// slots are available for allocation even when the next minor must sweep them again.
-    /// Reset all cursors before the next allocation.
+    /// filling its slot with [`POISON`] after). Empty arenas close; up to `cache_chunks`
+    /// empty chunks stay committed. Arenas with free slots are available for allocation
+    /// even when the next minor must sweep them again. Reset cursors before sweeping.
     pub fn sweep(
         &mut self,
         scope: Scope,
         poison: bool,
+        cache_chunks: usize,
         release: &mut impl FnMut(NonNull<GcHeader>),
     ) -> Census {
+        self.trim_cache(cache_chunks);
         let mut young = mem::take(&mut self.young);
         let slots = self.table.len();
         if scope == Scope::Full {
@@ -809,7 +964,7 @@ impl Arenas {
             let (class, slot_count) = (arena.class, arena.slot_count);
             census = census.plus(counts);
             if counts.objects == 0 {
-                self.close_arena(chunk);
+                self.close_arena(chunk, cache_chunks, poison);
                 return false;
             }
             arena.reclaim(scope, poison);
@@ -837,8 +992,9 @@ impl Arenas {
     /// The first free slot holding bytes other than zeros (never used since its chunk was
     /// committed) or [`POISON`] (freed by a poisoning sweep), with the address of the first
     /// such byte; meaningful only while every sweep has poisoned.
-    pub fn written_free_slot(&self) -> Option<(usize, usize)> {
-        self.arenas().find_map(Arena::written_free_slot)
+    pub fn written_free_slot(&self, cursors: &Cursors) -> Option<(usize, usize)> {
+        self.arenas()
+            .find_map(|arena| arena.written_free_slot(&arena.pending(cursors)))
     }
 
     /// Every arena descriptor in use.
@@ -858,9 +1014,12 @@ impl Arenas {
     }
 
     /// Every allocated arena object, in address order.
-    pub fn objects(&self) -> impl Iterator<Item = NonNull<GcHeader>> + '_ {
+    pub fn objects<'a>(
+        &'a self,
+        cursors: &'a Cursors,
+    ) -> impl Iterator<Item = NonNull<GcHeader>> + 'a {
         self.arenas()
-            .flat_map(|arena| arena.objects_where([ALLOCATED], []))
+            .flat_map(|arena| arena.objects(arena.pending(cursors)))
     }
 
     /// Every young arena object.
@@ -937,130 +1096,164 @@ impl Drop for Arenas {
     }
 }
 
-/// Per-class allocation cursor: the free slots of one bitmap word of one arena.
+/// Allocation cursors by release policy and then size class.
+pub type Cursors = [[Cursor; CLASS_COUNT]; 2];
+
+/// A contiguous allocation grant for one size class and release policy.
 ///
-/// Popping a slot is a `trailing_zeros`, a bit clear, a bitmap-bit set and a multiply-add.
-/// Anything that frees slots or closes arenas must reset every cursor to [`Cursor::EMPTY`],
-/// because `free` is a snapshot of the bitmap. The heap caps `free` at refill so that the
-/// cursor never hands out more slots than the collection triggers allow.
+/// Bumping `top` publishes one object. The consumed prefix `[settled, top)` is
+/// visible even before its bits reach the side maps.
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Cursor {
-    /// Free slots of the current word not yet handed out.
-    free: u64,
-    /// Address of the first slot covered by the current word.
-    word_base: *mut u8,
-    /// The allocation-bitmap word `free` was taken from.
-    alloc_word: *mut u64,
-    /// The release-bitmap word for the same slots.
-    release_word: *mut u64,
-    /// The arena being allocated from; null before the first refill.
+    top: *mut u8,
+    limit: *mut u8,
+    settled: *mut u8,
     arena: *mut Arena,
-    /// Next bitmap word of `arena` to inspect.
     next_word: usize,
+    release: Release,
+    /// Fragmented-word grant, exclusive with a pointer run.
+    free: u64,
+    word_base: *mut u8,
+    alloc_word: *mut u64,
+    release_word: *mut u64,
+    word: usize,
 }
 
 impl Cursor {
-    /// Byte offset of `free` (`u64`): the free slots of the current word, one bit each.
+    /// Byte offset of the next slot's pointer.
+    pub const TOP_OFFSET: usize = mem::offset_of!(Self, top);
+
+    /// Byte offset of the exclusive limit, or null when there is no grant.
+    pub const LIMIT_OFFSET: usize = mem::offset_of!(Self, limit);
+
+    /// Byte offset of the sparse grant's free bits, or zero outside a sparse grant.
     pub const FREE_OFFSET: usize = mem::offset_of!(Self, free);
-    /// Byte offset of `word_base` (`*mut u8`): the address of the current word's slot 0.
+    /// Byte offset of the sparse word's first slot.
     pub const WORD_BASE_OFFSET: usize = mem::offset_of!(Self, word_base);
-    /// Byte offset of `alloc_word` (`*mut u64`): the allocation-bitmap word of `free`.
+    /// Byte offset of the pointer to the sparse grant's allocation word.
     pub const ALLOC_WORD_OFFSET: usize = mem::offset_of!(Self, alloc_word);
-    /// Byte offset of `release_word` (`*mut u64`): the release-bitmap word of `free`.
+    /// Byte offset of the pointer to the sparse grant's release word.
     pub const RELEASE_WORD_OFFSET: usize = mem::offset_of!(Self, release_word);
 
     /// A cursor with nothing to hand out.
-    pub const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
+        top: ptr::null_mut(),
+        limit: ptr::null_mut(),
+        settled: ptr::null_mut(),
+        arena: ptr::null_mut(),
+        next_word: 0,
+        release: Release::NotNeeded,
         free: 0,
         word_base: ptr::null_mut(),
         alloc_word: ptr::null_mut(),
         release_word: ptr::null_mut(),
-        arena: ptr::null_mut(),
-        next_word: 0,
+        word: 0,
     };
 
-    /// Takes the lowest free slot of the current word and marks it allocated; with
-    /// [`Release::Needed`] also marks it as needing its kind's release function when it dies.
-    /// The slot is 16-byte aligned, `slot_size` (the class size) long, and holds whatever
-    /// its previous object left.
+    /// Hands out one slot from a contiguous or sparse grant.
     #[inline(always)]
-    pub const fn pop(&mut self, slot_size: usize, release: Release) -> Option<NonNull<u8>> {
+    pub(crate) fn take(&mut self, slot_size: usize, release: Release) -> Option<NonNull<u8>> {
+        if self.top.addr() < self.limit.addr() {
+            let slot = self.top;
+            // SAFETY: a nonempty run is bounded by a live arena; advance by one slot.
+            return Some(unsafe {
+                self.top = slot.add(slot_size);
+                NonNull::new_unchecked(slot)
+            });
+        }
         if self.free == 0 {
             return None;
         }
         let bit = self.free.trailing_zeros();
         self.free &= self.free - 1;
-        // SAFETY: `free` is nonzero only after `start_word`, which pointed `alloc_word` and
-        // `release_word` at bitmap words of a live arena.
-        unsafe {
+        // SAFETY: a sparse grant's word and slot pointers belong to its live arena.
+        Some(unsafe {
             *self.alloc_word |= 1 << bit;
-            if matches!(release, Release::Needed) {
+            if release == Release::Needed {
                 *self.release_word |= 1 << bit;
             }
-        }
-        let slot = self.word_base.wrapping_add(bit as usize * slot_size);
-        // SAFETY: the slot lies inside a committed arena chunk, which never starts at zero.
-        Some(unsafe { NonNull::new_unchecked(slot) })
+            NonNull::new_unchecked(self.word_base.add(bit as usize * slot_size))
+        })
     }
 
-    /// Free slots the cursor still holds.
-    pub const fn held(&self) -> usize {
-        self.free.count_ones() as usize
-    }
-
-    /// Keeps at most the lowest `slots` free slots. The others stay free in the bitmap and
-    /// the cursor returns to their word at its next refill, so capping never strands slots.
-    pub const fn cap(&mut self, slots: usize) {
-        if slots >= 64 || (self.free.count_ones() as usize) <= slots {
-            return;
-        }
-        let mut kept = 0;
-        let mut rest = self.free;
-        let mut count = 0;
-        while count < slots {
-            kept |= rest.isolate_lowest_one();
-            rest &= rest - 1;
-            count += 1;
-        }
-        self.free = kept;
-        self.rewind();
-    }
-
-    /// Gives up the slots the cursor holds but keeps its arena: the next refill continues in
-    /// the same word, where those slots are still free in the bitmap.
-    pub const fn release_slots(&mut self) {
+    /// Unused slot count for either kind of grant.
+    pub(crate) fn held(&self) -> usize {
         if self.free != 0 {
-            self.free = 0;
-            self.rewind();
+            self.free.count_ones() as usize
+        } else if self.top != self.limit {
+            // SAFETY: a contiguous grant has a live descriptor of the cursor's class.
+            let arena = unsafe { &*self.arena };
+            // Count from the slot reciprocal instead of dividing by the class size.
+            arena.slot_of(self.limit.addr() - self.top.addr() - 1) + 1
+        } else {
+            0
         }
     }
 
-    /// Points the next refill back at the current word.
-    const fn rewind(&mut self) {
-        self.next_word = self.next_word.saturating_sub(1);
+    fn contains(&self, addr: usize) -> bool {
+        self.settled.addr() <= addr && addr < self.top.addr()
     }
 
-    /// Switches to bitmap word `word` of `arena`, whose free slots are `free`.
-    fn start_word(&mut self, arena: NonNull<Arena>, word: usize, free: u64) {
-        let arena = arena.as_ptr();
-        // SAFETY: `arena` is a live descriptor nothing else borrows during a refill, and
-        // `word` is below its bitmap length; its bitmaps never move while it lives.
-        let (alloc_word, release_word, base, slot_size) = unsafe {
-            let words = (*arena).words;
-            let bits = (*arena).bits.as_mut_ptr();
-            (
-                bits.add(ALLOCATED * words + word),
-                bits.add(RELEASE * words + word),
-                (*arena).base,
-                (*arena).class.bytes(),
-            )
+    fn pending(&self, arena: &Arena) -> Range<usize> {
+        if self.settled == self.top || !ptr::eq(self.arena, arena) {
+            return 0..0;
+        }
+        let base = arena.base.addr().get();
+        arena.slot_of(self.settled.addr() - base)..arena.slot_of(self.top.addr() - base - 1) + 1
+    }
+
+    /// Revokes the unused part after the consumed bits were published, keeping the arena.
+    pub(crate) fn revoke(&mut self) {
+        debug_assert_eq!(self.settled, self.top);
+        if self.free != 0 {
+            self.next_word = self.next_word.min(self.word);
+        } else if self.top != self.limit {
+            // SAFETY: an unexhausted run has a live arena, and `top` points at a slot in it.
+            let arena = unsafe { &*self.arena };
+            let slot = arena.slot_of(self.top.addr() - arena.base.addr().get());
+            self.next_word = self.next_word.min(slot / 64);
+        }
+        self.top = ptr::null_mut();
+        self.settled = ptr::null_mut();
+        self.limit = ptr::null_mut();
+        self.free = 0;
+        self.alloc_word = ptr::null_mut();
+    }
+
+    fn open(&mut self, arena: &Arena, slots: &Range<usize>, release: Release) {
+        debug_assert_eq!(self.settled, self.top);
+        let start = arena.slot(slots.start).cast::<u8>().as_ptr();
+        // SAFETY: the exclusive end is in or exactly one past the arena's mapping.
+        let end = unsafe { start.add(slots.len() * arena.class.bytes()) };
+        self.top = start;
+        self.settled = start;
+        self.next_word = slots.end / 64;
+        self.limit = end;
+        self.release = release;
+    }
+
+    fn open_sparse(&mut self, word: usize, free: u64, limit: usize, release: Release) {
+        // SAFETY: refill selected this word from the live descriptor and its bitmap storage
+        // does not move. No shared reference to it is used after opening the sparse grant.
+        let arena = unsafe { &mut *self.arena };
+        let granted = if free.count_ones() as usize <= limit {
+            free
+        } else {
+            let mut rest = free;
+            for _ in 0..limit {
+                rest &= rest - 1;
+            }
+            free ^ rest
         };
-        self.free = free;
-        self.alloc_word = alloc_word;
-        self.release_word = release_word;
-        self.word_base = base.as_ptr().wrapping_add(word * 64 * slot_size);
-        self.arena = arena;
-        self.next_word = word + 1;
+        self.word = word;
+        self.next_word = word + usize::from(granted == free);
+        self.free = granted;
+        self.word_base = arena.slot(word * 64).cast::<u8>().as_ptr();
+        let bits = arena.bits.as_mut_ptr();
+        self.alloc_word = bits.wrapping_add(ALLOCATED * arena.words + word);
+        self.release_word = bits.wrapping_add(RELEASE * arena.words + word);
+        self.release = release;
     }
 }
 
@@ -1074,11 +1267,17 @@ pub enum Release {
     NotNeeded,
 }
 
+impl Release {
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::ptr::NonNull;
 
-    use super::{ARENA_SIZE, Arena, Arenas, Cursor, Mark, Release, Scope};
+    use super::{ARENA_SIZE, Arena, Arenas, Cursor, Mark, POISON, Release, Scope};
     use crate::size_class::{CLASS_COUNT, SizeClass};
 
     #[test]
@@ -1100,19 +1299,25 @@ mod tests {
         let class = SizeClass::for_size(48).expect("small");
         let allocate = |arenas: &mut Arenas| {
             let mut cursor = Cursor::EMPTY;
-            arenas.refill(&mut cursor, class).expect("refill");
-            cursor.pop(class.bytes(), Release::NotNeeded).expect("slot")
+            arenas
+                .refill(&mut cursor, class, 64, Release::NotNeeded)
+                .expect("refill");
+            let slot = cursor
+                .take(class.bytes(), Release::NotNeeded)
+                .expect("slot");
+            arenas.publish(&mut cursor);
+            slot
         };
         for _ in 0..3 {
             let slot = allocate(&mut arenas);
             arenas.mark(slot.addr().get(), Mark::Rescue);
         }
-        arenas.sweep(Scope::Young, false, &mut |_| {});
+        arenas.sweep(Scope::Young, false, 0, &mut |_| {});
         // All three have free slots. Take one; the minor closes the other two while
         // they are still listed as available and promotes the new occupant of the third.
         let live = allocate(&mut arenas);
         arenas.mark(live.addr().get(), Mark::Minor);
-        let next = arenas.sweep(Scope::Young, false, &mut |_| {});
+        let next = arenas.sweep(Scope::Young, false, 0, &mut |_| {});
         assert_eq!((next.freed_objects, next.promoted_objects), (3, 1));
         assert_eq!(arenas.committed_bytes(), ARENA_SIZE);
         for _ in 0..3 {
@@ -1122,18 +1327,229 @@ mod tests {
     }
 
     #[test]
+    fn a_major_census_separates_old_deaths_from_young_deaths() {
+        let mut arenas = Arenas::reserve(ARENA_SIZE).expect("reserve");
+        let class = SizeClass::for_size(48).expect("small");
+        let mut cursor = Cursor::EMPTY;
+        arenas
+            .refill(&mut cursor, class, 64, Release::NotNeeded)
+            .expect("refill");
+        let old = cursor
+            .take(class.bytes(), Release::NotNeeded)
+            .expect("slot");
+        arenas.publish(&mut cursor);
+        arenas.mark(old.addr().get(), Mark::Minor);
+        let minor = arenas.sweep(Scope::Young, false, 0, &mut |_| {});
+        assert_eq!(minor.promoted_bytes, class.bytes());
+
+        let mut cursor = Cursor::EMPTY;
+        arenas
+            .refill(&mut cursor, class, 64, Release::NotNeeded)
+            .expect("refill");
+        cursor
+            .take(class.bytes(), Release::NotNeeded)
+            .expect("slot");
+        arenas.publish(&mut cursor);
+        let major = arenas.sweep(Scope::Full, false, 0, &mut |_| {});
+        assert_eq!(major.freed_bytes, 2 * class.bytes());
+        assert_eq!(major.freed_old_bytes, class.bytes());
+    }
+
+    #[test]
+    fn cached_chunks_can_change_class_without_publishing_stale_objects() {
+        for poison in [false, true] {
+            let mut arenas = Arenas::reserve(ARENA_SIZE).expect("reserve");
+            let small = SizeClass::for_size(48).expect("small");
+            let larger = SizeClass::for_size(80).expect("small");
+            let mut cursor = Cursor::EMPTY;
+            arenas
+                .refill(&mut cursor, small, 1, Release::Needed)
+                .expect("refill");
+            let slot = cursor.take(small.bytes(), Release::Needed).expect("slot");
+            // SAFETY: the entire slot is just allocated and no other code uses it.
+            unsafe { slot.as_ptr().write_bytes(0x5a, small.bytes()) };
+            let addr = slot.addr().get();
+            arenas.publish(&mut cursor);
+            arenas.sweep(Scope::Full, poison, 1, &mut |dead| {
+                assert_eq!(dead.addr().get(), addr);
+            });
+            assert_eq!(arenas.committed_bytes(), ARENA_SIZE);
+            let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
+            assert_eq!(arenas.objects(&cursors).count(), 0);
+            assert_eq!(arenas.object_containing(addr + 8, &cursors), None);
+
+            let cursor = &mut cursors[Release::NotNeeded.index()][larger.index()];
+            arenas
+                .refill(cursor, larger, 1, Release::NotNeeded)
+                .expect("reuse");
+            assert_eq!(arenas.objects(&cursors).count(), 0);
+            assert_eq!(arenas.object_containing(addr + 8, &cursors), None);
+            if poison {
+                assert_eq!(arenas.written_free_slot(&cursors), None);
+            }
+            let cursor = &mut cursors[Release::NotNeeded.index()][larger.index()];
+            let fresh = cursor
+                .take(larger.bytes(), Release::NotNeeded)
+                .expect("slot");
+            assert_eq!(fresh.addr().get(), addr);
+            // SAFETY: a single byte of the still-committed slot is readable.
+            let first = unsafe { fresh.as_ptr().read() };
+            assert_eq!(first, if poison { POISON } else { 0x5a });
+            arenas.publish(cursor);
+            arenas.sweep(Scope::Full, poison, 1, &mut |_| {
+                panic!("a recycled slot inherited its old release bit");
+            });
+            arenas.trim_cache(0);
+            assert_eq!(arenas.committed_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn a_run_stops_at_a_survivor_and_only_handed_out_slots_are_visible() {
+        let mut arenas = Arenas::reserve(ARENA_SIZE).expect("reserve");
+        let class = SizeClass::for_size(48).expect("small");
+        let bytes = class.bytes();
+        let mut cursor = Cursor::EMPTY;
+        arenas
+            .refill(&mut cursor, class, 68, Release::NotNeeded)
+            .expect("refill");
+        for _ in 0..67 {
+            cursor.take(bytes, Release::NotNeeded).expect("slot");
+        }
+        let old = cursor.take(bytes, Release::NotNeeded).expect("survivor");
+        arenas.publish(&mut cursor);
+        arenas.mark(old.addr().get(), Mark::Minor);
+        arenas.sweep(Scope::Young, false, 0, &mut |_| {});
+
+        let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
+        let index = class.index();
+        let policy = Release::NotNeeded.index();
+        arenas
+            .refill(&mut cursors[policy][index], class, 128, Release::NotNeeded)
+            .expect("refill");
+        assert_eq!(cursors[policy][index].held(), 67);
+        let tail = old.addr().get() - 3 * bytes;
+        assert_eq!(arenas.object_containing(tail + 8, &cursors), None);
+        assert_eq!(arenas.objects(&cursors).count(), 1);
+        for _ in 0..64 {
+            cursors[policy][index]
+                .take(bytes, Release::NotNeeded)
+                .expect("slot");
+        }
+        assert_eq!(arenas.objects(&cursors).count(), 65);
+        assert_eq!(arenas.object_containing(tail + 8, &cursors), None);
+        let slot = cursors[policy][index]
+            .take(bytes, Release::NotNeeded)
+            .expect("tail");
+        assert_eq!(slot.addr().get(), tail);
+        assert_eq!(
+            arenas.object_containing(tail + 8, &cursors),
+            Some(slot.cast())
+        );
+        let cursor = &mut cursors[policy][index];
+        arenas.publish(cursor);
+        cursor.revoke();
+        assert_eq!(cursor.held(), 0);
+        arenas
+            .refill(cursor, class, 1, Release::NotNeeded)
+            .expect("resume");
+        assert_eq!(
+            cursor
+                .take(bytes, Release::NotNeeded)
+                .expect("slot")
+                .addr()
+                .get(),
+            tail + bytes
+        );
+    }
+
+    #[test]
+    fn a_fragmented_word_grants_many_holes_at_once_without_publishing_them() {
+        let mut arenas = Arenas::reserve(ARENA_SIZE).expect("reserve");
+        let class = SizeClass::for_size(48).expect("small");
+        let bytes = class.bytes();
+        let mut cursor = Cursor::EMPTY;
+        arenas
+            .refill(&mut cursor, class, 64, Release::NotNeeded)
+            .expect("first word");
+        let slots: Vec<_> = (0..64)
+            .map(|_| cursor.take(bytes, Release::NotNeeded).expect("slot"))
+            .collect();
+        arenas.publish(&mut cursor);
+        for slot in slots.iter().step_by(2) {
+            arenas.mark(slot.addr().get(), Mark::Minor);
+        }
+        arenas.sweep(Scope::Young, false, 0, &mut |_| {});
+
+        let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
+        let cursor = &mut cursors[Release::Needed.index()][class.index()];
+        arenas
+            .refill(cursor, class, 20, Release::Needed)
+            .expect("sparse word");
+        assert_eq!(cursor.held(), 20);
+        assert_eq!(cursor.top, cursor.limit, "not a contiguous grant");
+        for &slot in slots.iter().skip(1).step_by(2).take(20) {
+            assert_eq!(cursor.take(bytes, Release::Needed), Some(slot));
+        }
+        assert_eq!(cursor.take(bytes, Release::Needed), None);
+        assert_eq!(arenas.objects(&cursors).count(), 52);
+        assert_eq!(
+            arenas.object_containing(slots[41].addr().get(), &cursors),
+            None
+        );
+
+        let mut released = 0;
+        let census = arenas.sweep(Scope::Full, false, 0, &mut |_| released += 1);
+        assert_eq!(census.freed_objects, 52);
+        assert_eq!(released, 20);
+    }
+
+    #[test]
+    fn release_policies_keep_separate_grants_for_the_same_size() {
+        let mut arenas = Arenas::reserve(2 * ARENA_SIZE).expect("reserve");
+        let class = SizeClass::for_size(48).expect("small");
+        let bytes = class.bytes();
+        let mut cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
+        let [release, plain] = &mut cursors;
+        let release = &mut release[class.index()];
+        let plain = &mut plain[class.index()];
+        arenas
+            .refill(release, class, 128, Release::Needed)
+            .expect("release grant");
+        arenas
+            .refill(plain, class, 128, Release::NotNeeded)
+            .expect("plain grant");
+        for _ in 0..65 {
+            release.take(bytes, Release::Needed).expect("release slot");
+            plain.take(bytes, Release::NotNeeded).expect("plain slot");
+        }
+        let tail = plain.top.addr();
+        assert_eq!(arenas.objects(&cursors).count(), 130);
+        assert_eq!(arenas.object_containing(tail, &cursors), None);
+        for policy in &mut cursors {
+            arenas.publish(&mut policy[class.index()]);
+        }
+        let mut released = 0;
+        let census = arenas.sweep(Scope::Full, false, 0, &mut |_| released += 1);
+        assert_eq!(census.freed_objects, 130);
+        assert_eq!(released, 65);
+    }
+
+    #[test]
     fn a_capped_cursor_strands_no_slot() {
         let mut arenas = Arenas::reserve(4 * ARENA_SIZE).expect("reserve");
         let class = SizeClass::for_size(48).expect("small");
         let mut cursor = Cursor::EMPTY;
         let mut slots = Vec::new();
         for _ in 0..10 {
-            arenas.refill(&mut cursor, class).expect("refill");
-            cursor.cap(1);
+            arenas
+                .refill(&mut cursor, class, 1, Release::NotNeeded)
+                .expect("refill");
             let slot = cursor
-                .pop(class.bytes(), Release::NotNeeded)
+                .take(class.bytes(), Release::NotNeeded)
                 .expect("a slot");
             slots.push(slot.addr().get());
+            arenas.publish(&mut cursor);
         }
         for pair in slots.windows(2) {
             assert_eq!(pair[1] - pair[0], class.bytes(), "{pair:x?}");
@@ -1145,15 +1561,20 @@ mod tests {
         let mut arenas = Arenas::reserve(4 * ARENA_SIZE).expect("reserve");
         let class = SizeClass::for_size(48).expect("small");
         let mut cursor = Cursor::EMPTY;
-        arenas.refill(&mut cursor, class).expect("refill");
+        arenas
+            .refill(&mut cursor, class, 64, Release::NotNeeded)
+            .expect("refill");
         let first = cursor
-            .pop(class.bytes(), Release::NotNeeded)
+            .take(class.bytes(), Release::NotNeeded)
             .expect("a slot");
-        cursor.release_slots();
+        arenas.publish(&mut cursor);
+        cursor.revoke();
         assert_eq!(cursor.held(), 0);
-        arenas.refill(&mut cursor, class).expect("refill");
+        arenas
+            .refill(&mut cursor, class, 64, Release::NotNeeded)
+            .expect("refill");
         let second = cursor
-            .pop(class.bytes(), Release::NotNeeded)
+            .take(class.bytes(), Release::NotNeeded)
             .expect("a slot");
         assert_eq!(second.addr().get() - first.addr().get(), class.bytes());
         assert_eq!(

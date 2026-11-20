@@ -8,18 +8,15 @@
 //! Collection lives in [`collect`],
 //! finalizer registration in [`finalize`] and the verifier in [`verify`].
 //!
-//! Automatic collection is decided by two limits on the allocation counters the fast path
-//! already maintains: a collection step is due once `bytes_allocated` would pass
-//! `bytes_limit` or `objects_allocated` reaches `objects_limit`. Every trigger setting
-//! (nursery size, object threshold, stress mode, the automatic-collection switch, an active
-//! marking cycle) only moves those two limits, so the fast path stays two increments and
-//! two compares whatever is configured.
+//! The fast path bumps a size-class cursor inside a grant approved against the byte and object
+//! limits. Slow paths count grants up front; exact snapshots subtract their unused tails.
 
 mod cards;
 mod collect;
 mod cycles;
 mod finalize;
 mod log;
+mod pacing;
 mod verify;
 
 pub use log::{CollectionLog, CollectionRecord};
@@ -28,6 +25,7 @@ use core::arch::naked_asm;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
+use core::num::NonZeroU64;
 use core::ptr::{self, NonNull};
 use core::time::Duration;
 use std::collections::HashSet;
@@ -39,8 +37,9 @@ pub use collect::{CollectionKind, Liveness, RootSource, Roots, ValueStack};
 #[cfg(debug_assertions)]
 pub use collect::ConservativeHit;
 use finalize::Finalizers;
+use pacing::{DEFAULT_BUDGET, DEFAULT_MAX_BUDGET, MAJOR_FLOOR, Nursery};
 
-use crate::arena::{Arenas, Cursor, Release};
+use crate::arena::{Arenas, Cursor, Cursors, Release};
 use crate::error::HeapError;
 use crate::kind::{KindOps, KindTable};
 use crate::large::{self, LargeObjects};
@@ -54,16 +53,21 @@ pub struct HeapConfig {
     /// Address space reserved for small-object arenas; the small-object heap cannot grow
     /// beyond it. Reserved space costs no memory until arenas are opened in it.
     pub reserve_bytes: usize,
-    /// The nursery: heap bytes (plus external bytes noted) allocated between minor
-    /// collections. During a major marking cycle a marking slice runs every quarter of it.
+    /// Starting and minimum nursery size: heap bytes (plus external bytes noted) allocated
+    /// between minor collections. During a major cycle, a slice runs every quarter of the
+    /// active nursery.
     pub budget_bytes: usize,
+    /// Maximum adaptive nursery size. Set no higher than `budget_bytes` for a fixed nursery.
+    pub max_budget_bytes: usize,
     /// How far the old generation may grow past its size after the last major collection
-    /// before the next major cycle starts, in percent (50: to 1.5 times). The threshold is
-    /// never below one nursery.
+    /// before the next major cycle starts, in percent (50: to 1.5 times). The general
+    /// threshold is never below 32 MiB or the starting nursery, whichever is larger.
     pub major_growth_percent: u32,
     /// Start in stress mode: collect at every allocation (`--gc-stress`), to expose missing
     /// roots and barriers quickly. Switchable later with [`Heap::set_stress`].
     pub stress: bool,
+    /// Replaces normal pacing with one full collection before this 1-based heap allocation.
+    pub collect_at: Option<NonZeroU64>,
     /// Run [`Heap::verify`] around every collection step and panic on the first error
     /// (`--gc-verify`, Gate 7). Switchable later with [`Heap::set_verify`].
     pub verify: bool,
@@ -77,6 +81,9 @@ pub const PAUSE_BUCKETS: usize = 32;
 /// leaving no dead copy behind on the way. Untouched pages are address space only.
 const GROWN_RESERVE: usize = 8;
 
+/// Maximum size of one contiguous refill grant, in slots.
+const MAX_RUN_SLOTS: usize = 512;
+
 /// Whether every allocation collects; the argument of [`Heap::set_stress`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stress {
@@ -87,25 +94,26 @@ pub enum Stress {
     On,
 }
 
-/// The default nursery: `X2_NURSERY_KB` KiB when that variable holds a positive integer (a
-/// measurement knob for nursery-size studies of time and peak RSS), else 2 MiB: on the benchmark
-/// kernels 4 MiB is about 1% faster but puts peak RSS above CPython's on most of them.
-fn default_budget_bytes() -> usize {
+/// `X2_NURSERY_KB` is a fixed-size measurement knob; without it, start at 2 MiB.
+/// Starting larger raised peak RSS above CPython's on most benchmark kernels.
+fn fixed_budget_bytes() -> Option<usize> {
     std::env::var("X2_NURSERY_KB")
         .ok()
         .and_then(|kib| kib.trim().parse::<usize>().ok())
         .filter(|&kib| kib > 0)
         .and_then(|kib| kib.checked_mul(1024))
-        .unwrap_or(2 << 20)
 }
 
 impl Default for HeapConfig {
     fn default() -> Self {
+        let fixed = fixed_budget_bytes();
         Self {
             reserve_bytes: 64 << 30,
-            budget_bytes: default_budget_bytes(),
+            budget_bytes: fixed.unwrap_or(DEFAULT_BUDGET),
+            max_budget_bytes: fixed.unwrap_or(DEFAULT_MAX_BUDGET),
             major_growth_percent: 50,
             stress: false,
+            collect_at: None,
             verify: false,
         }
     }
@@ -159,7 +167,7 @@ pub struct HeapStats {
     pub finalizers_queued: u64,
     /// Objects queued for finalization and not yet taken by [`Heap::pop_finalizer`].
     pub finalizers_pending: usize,
-    /// Memory the heap has committed: arena chunks plus large-object mappings.
+    /// Memory the heap has committed, including cached arena chunks and large mappings.
     pub committed_bytes: usize,
     /// The highest `committed_bytes` so far.
     pub peak_committed_bytes: usize,
@@ -214,18 +222,14 @@ pub struct UnpublishedAllocation {
 
 /// The garbage-collected heap of one interpreter.
 pub struct Heap {
-    /// Allocation cursor per size class; the fast path touches only these, the counters in
-    /// `stats` and the two limits.
-    cursors: [Cursor; CLASS_COUNT],
-    /// An upper bound on the slots, by count and by bytes, that the cursors hold and have not
-    /// handed out: raised by every refill, exact again after [`Self::held_exact`], zero when
-    /// the cursors are emptied. Far from the triggers it answers the slow path's checks
-    /// without scanning every cursor.
-    held_bound: (u64, u64),
-    /// A collection step is due once `stats.bytes_allocated` would exceed this.
+    /// One outstanding grant per size class and release policy.
+    cursors: Cursors,
+    /// Size classes with grants to inspect or retire, by release policy.
+    grants: [u64; 2],
     bytes_limit: u64,
-    /// A collection step is due once `stats.objects_allocated` reaches this.
     objects_limit: u64,
+    /// Allocation totals include reserved but unconsumed slots; [`Self::stats`] subtracts
+    /// those slots. All other counters are exact here as well as in snapshots.
     stats: HeapStats,
     arenas: Arenas,
     large: LargeObjects,
@@ -243,11 +247,10 @@ pub struct Heap {
     /// Set while a major marking cycle is in progress.
     marking: bool,
     stack_base: StackBase,
-    /// The native-stack floor of the collection in progress, from
-    /// [`Heap::collect_with_native_floor`]: stack words below it are not scanned.
+    /// The native-stack floor of the collection in progress: stack words below it are not scanned.
     native_floor: Option<usize>,
-    /// Snapshot at the allocation slow path's entry and its sole native GC input.
-    allocation_roots: Option<AllocationRoots>,
+    /// Native roots saved before entering a collecting operation.
+    entry_roots: Option<EntryRoots>,
     /// The cyclic-garbage census of an explicit collection in progress
     /// ([`Heap::collect_with_native_floor`]): `Some` while one is wanted, accumulating
     /// what each major collection's census finds; `None` otherwise (automatic collections
@@ -272,11 +275,14 @@ pub struct Heap {
     /// its pages instead of twice.
     regrowing: bool,
     config: HeapConfig,
+    nursery: Nursery,
     /// Whether the nursery, the object threshold and stress mode may trigger collections.
     automatic: bool,
     /// Objects allocated between minor collections that trigger one; 0 disables every
     /// automatic trigger except stress mode.
     allocation_threshold: usize,
+    /// Whether the one-shot diagnostic collection has already run.
+    collect_at_fired: bool,
     /// `stats.bytes_allocated` when the last collection finished.
     bytes_at_collection: u64,
     /// `stats.objects_allocated` when the last collection finished.
@@ -327,8 +333,8 @@ impl Heap {
     pub fn new(config: HeapConfig) -> Result<Self, HeapError> {
         crate::scratch::fix_mmap_threshold();
         let mut heap = Self {
-            cursors: [Cursor::EMPTY; CLASS_COUNT],
-            held_bound: (0, 0),
+            cursors: [[Cursor::EMPTY; CLASS_COUNT]; 2],
+            grants: [0; 2],
             bytes_limit: 0,
             objects_limit: 0,
             stats: HeapStats::default(),
@@ -342,7 +348,7 @@ impl Heap {
             marking: false,
             stack_base: StackBase::default(),
             native_floor: None,
-            allocation_roots: None,
+            entry_roots: None,
             cyclic_census: None,
             census_counted: HashSet::new(),
             save_garbage: false,
@@ -351,8 +357,10 @@ impl Heap {
             always_poisoned: true,
             regrowing: false,
             config,
+            nursery: Nursery::new(config.budget_bytes, config.max_budget_bytes),
             automatic: true,
             allocation_threshold: usize::MAX,
+            collect_at_fired: false,
             bytes_at_collection: 0,
             objects_at_collection: 0,
             bytes_at_slice: 0,
@@ -383,7 +391,7 @@ impl Heap {
     /// allocation, inlined fast paths included, takes the slow path (each cursor refill
     /// grants one slot), which reports it; small objects get the release bit so that the
     /// sweep reports their death.
-    pub const fn set_alloc_observer(&mut self, observer: Option<AllocObserver>) {
+    pub fn set_alloc_observer(&mut self, observer: Option<AllocObserver>) {
         self.observer = observer;
         self.release_cursor_slots();
     }
@@ -393,16 +401,23 @@ impl Heap {
         self.observer.is_some()
     }
 
+    /// The configured one-shot allocation ordinal and whether its collection ran.
+    pub const fn collect_at_status(&self) -> Option<(NonZeroU64, bool)> {
+        match self.config.collect_at {
+            Some(ordinal) => Some((ordinal, self.collect_at_fired)),
+            None => None,
+        }
+    }
+
     /// Switches stress mode at run time: with [`Stress::On`] every allocation runs a
-    /// collection step (while automatic collection is enabled).
-    pub const fn set_stress(&mut self, stress: Stress) {
+    /// collection step while automatic collection is enabled and `collect_at` is not set.
+    pub fn set_stress(&mut self, stress: Stress) {
         self.config.stress = matches!(stress, Stress::On);
         self.refresh_limits();
         self.release_cursor_slots();
     }
 
-    /// Whether every allocation currently runs a collection step (while automatic collection
-    /// is enabled).
+    /// Whether stress mode is configured.
     pub const fn stress(&self) -> Stress {
         if self.config.stress {
             Stress::On
@@ -428,11 +443,11 @@ impl Heap {
     /// stress mode and the slices of an active major cycle (`gc.enable()` /
     /// `gc.disable()`).
     ///
-    /// While disabled, allocation counts on as usual but never collects, except once before
-    /// reporting that memory is exhausted. [`Self::collect`] still works. Re-enabling
-    /// measures the triggers from the last collection, so if the nursery or threshold was
-    /// passed while disabled the next allocation collects.
-    pub const fn set_automatic_collection(&mut self, enabled: bool) {
+    /// While disabled, allocation counts on as usual but never collects, except for the
+    /// `collect_at` diagnostic and the retry on memory exhaustion. [`Self::collect`] still works.
+    /// Re-enabling measures the standard triggers from the last collection, so if the nursery
+    /// or threshold was passed while disabled the next allocation collects.
+    pub fn set_automatic_collection(&mut self, enabled: bool) {
         self.automatic = enabled;
         self.refresh_limits();
         self.release_cursor_slots();
@@ -448,7 +463,7 @@ impl Heap {
     /// the last collection. `0` disables automatic collection except in stress mode;
     /// `usize::MAX` (the default) leaves byte pacing alone. Python's `gc.set_threshold`
     /// maps its first argument to this heap setting.
-    pub const fn set_allocation_threshold(&mut self, threshold: usize) {
+    pub fn set_allocation_threshold(&mut self, threshold: usize) {
         self.allocation_threshold = threshold;
         self.refresh_limits();
         self.release_cursor_slots();
@@ -460,14 +475,14 @@ impl Heap {
     }
 
     /// Objects allocated since the last collection finished (`gc.get_count()`).
-    pub const fn allocations_since_collection(&self) -> usize {
-        (self.stats.objects_allocated - self.objects_at_collection) as usize
+    pub fn allocations_since_collection(&self) -> usize {
+        (self.stats.objects_allocated - self.unused().0 - self.objects_at_collection) as usize
     }
 
     /// Heap bytes allocated since the last collection finished, counted like
     /// [`HeapStats::bytes_allocated`].
-    pub const fn bytes_since_collection(&self) -> usize {
-        (self.stats.bytes_allocated - self.bytes_at_collection) as usize
+    pub fn bytes_since_collection(&self) -> usize {
+        (self.stats.bytes_allocated - self.unused().1 - self.bytes_at_collection) as usize
     }
 
     /// Sets how far the old generation may grow past its size after the last major
@@ -482,21 +497,26 @@ impl Heap {
         self.config.major_growth_percent
     }
 
-    /// Old bytes (heap plus external) past which a minor collection starts a major cycle:
-    /// the size after the last major grown by `major_growth_percent`, and never below one
-    /// nursery.
+    /// Old bytes (heap plus external) past which a minor starts a major: the size after
+    /// the last major grown by `major_growth_percent`, with a floor of 32 MiB or the
+    /// starting nursery if larger. Nursery adaptation does not move this floor.
     const fn major_limit(&self) -> usize {
         let growth = 100 + self.config.major_growth_percent as usize;
         let grown = (self.size_after_major / 100).saturating_mul(growth);
-        let floor = self.config.budget_bytes;
+        let start = self.config.budget_bytes;
+        let floor = if start > MAJOR_FLOOR {
+            start
+        } else {
+            MAJOR_FLOOR
+        };
         if grown > floor { grown } else { floor }
     }
 
     /// Bytes of old large objects without references (byte strings, strs, big ints) plus
     /// external memory past which a minor collection starts a major cycle: those the last
-    /// major left plus an allowance, the largest of four nurseries, the rest of what the last
-    /// major left (the bytes it marked), and half `major_growth_percent` of the leaf and
-    /// external bytes it left.
+    /// major left plus an allowance, the largest of four starting nurseries, the rest of
+    /// what the last major left (the bytes it marked), and half `major_growth_percent` of
+    /// the leaf and external bytes it left.
     ///
     /// Such memory costs a major no marking, so its garbage is weighed against the marking
     /// work a major costs: a major runs once it can free at least as many leaf bytes as it
@@ -523,8 +543,15 @@ impl Heap {
     /// Recomputes the two collection limits from the trigger settings and the counters at
     /// the last collection or marking slice.
     const fn refresh_limits(&mut self) {
-        let budget = self.config.budget_bytes as u64;
-        if !self.automatic || (self.allocation_threshold == 0 && !self.config.stress) {
+        let budget = self.nursery.bytes as u64;
+        if let Some(at) = self.config.collect_at {
+            self.bytes_limit = u64::MAX;
+            self.objects_limit = if self.collect_at_fired {
+                u64::MAX
+            } else {
+                at.get() - 1
+            };
+        } else if !self.automatic || (self.allocation_threshold == 0 && !self.config.stress) {
             self.bytes_limit = u64::MAX;
             self.objects_limit = u64::MAX;
         } else if self.config.stress {
@@ -566,11 +593,20 @@ impl Heap {
         self.refresh_limits();
     }
 
-    /// Whether allocating `bytes` more is due to run a collection step first.
-    #[inline(always)]
-    const fn collection_due(&self, bytes: usize) -> bool {
-        self.stats.bytes_allocated + bytes as u64 > self.bytes_limit
-            || self.stats.objects_allocated >= self.objects_limit
+    /// Whether allocating `bytes` more is due. The charged totals are an upper bound;
+    /// inspect outstanding grants only when the bound cannot answer.
+    fn collection_due(&self, bytes: usize) -> bool {
+        let due = |objects, allocated: u64| {
+            allocated.saturating_add(bytes as u64) > self.bytes_limit
+                || objects >= self.objects_limit
+        };
+        due(self.stats.objects_allocated, self.stats.bytes_allocated) && {
+            let (objects, bytes) = self.unused();
+            due(
+                self.stats.objects_allocated - objects,
+                self.stats.bytes_allocated - bytes,
+            )
+        }
     }
 
     /// Registers how objects of `kind` are traced, sized and released.
@@ -648,44 +684,20 @@ impl Heap {
         self.allocate(kind, ty, size, Payload::Uninitialised, release)
     }
 
-    /// The cursor of size class `class`, for compiled code that inlines the allocation fast
-    /// path.
+    /// Stable address of the class and kind's release-policy cursor for compiled allocation.
     ///
-    /// The fast path, which compiled code must mirror exactly, is:
-    /// 1. `class = SizeClass::for_size(size)`; a large object takes the slow path.
-    /// 2. Pop the lowest bit of the cursor's `free`. When `free` is 0, take the slow path:
-    ///    `Heap::alloc`/`alloc_uninit`, which refill and run any collection.
-    ///    - The slot is `word_base + bit * class.bytes()`.
-    ///    - Set the bit in `*alloc_word`, and in `*release_word` when
-    ///      [`Self::needs_release`] holds for the kind.
-    /// 3. Add `class.bytes()` to the `u64` at [`Self::STATS_BYTES_ALLOCATED_OFFSET`] and 1
-    ///    to the one at [`Self::STATS_OBJECTS_ALLOCATED_OFFSET`].
-    /// 4. Write the header words [`Self::header_words`] with layout `class.layout()`.
-    /// 5. Initialise every traced word of the payload before the next safepoint: the slot
-    ///    holds whatever its previous object left.
-    ///
-    /// Further guarantees:
-    /// - Nothing else is checked: collection triggers, `--gc-stress` (which makes every
-    ///   refill hand out exactly one slot) and verify mode are all enforced when the slow
-    ///   path refills a cursor, which never holds more slots than the triggers allow.
-    /// - The heap lives inside the runtime, which never moves after bootstrap, so the address
-    ///   is stable for the runtime's lifetime. The cursor's contents change at any slow-path
-    ///   allocation or collection (refill, or a reset to empty), so compiled code must
-    ///   re-read them through memory after any call.
-    pub const fn cursor_addr(&self, class: SizeClass) -> *const Cursor {
-        &raw const self.cursors[class.index()]
+    /// If `top < limit` (unsigned), take `top` and store `top + class.bytes()` back.
+    /// Otherwise pop a slot from the sparse grant at [`Cursor::FREE_OFFSET`], publishing
+    /// its allocation and, when [`Self::needs_release`] holds, release bit. If neither grant
+    /// has a slot, call the normal allocating helper. Write [`Self::header_words`] and
+    /// initialise the payload. Neither fast path writes allocation counters.
+    /// Any call may change the grant; always reload the cursor through memory.
+    pub const fn cursor_addr(&self, class: SizeClass, kind: ObjKind) -> *const Cursor {
+        let release = self.kinds.release_of(kind);
+        &raw const self.cursors[release.index()][class.index()]
     }
 
-    /// Byte offset in the heap of `stats.bytes_allocated` (`u64`); see [`Self::cursor_addr`].
-    pub const STATS_BYTES_ALLOCATED_OFFSET: usize =
-        core::mem::offset_of!(Self, stats) + core::mem::offset_of!(HeapStats, bytes_allocated);
-    /// Byte offset in the heap of `stats.objects_allocated` (`u64`); see
-    /// [`Self::cursor_addr`].
-    pub const STATS_OBJECTS_ALLOCATED_OFFSET: usize =
-        core::mem::offset_of!(Self, stats) + core::mem::offset_of!(HeapStats, objects_allocated);
-
-    /// Whether objects of `kind` need their release bit set at allocation (its kind has a
-    /// release function); see [`Self::cursor_addr`]. Fixed once the kind is registered.
+    /// Whether the kind uses the cursor whose sparse pops set release bits.
     pub const fn needs_release(&self, kind: ObjKind) -> bool {
         matches!(self.kinds.release_of(kind), Release::Needed)
     }
@@ -720,8 +732,8 @@ impl Heap {
     ) -> Result<NonNull<GcHeader>, HeapError> {
         if let Some(class) = SizeClass::for_size(size) {
             let bytes = class.bytes();
-            if let Some(slot) = self.cursors[class.index()].pop(bytes, release) {
-                let object = self.publish(slot, bytes, kind, ty, class.layout());
+            if let Some(slot) = self.cursors[release.index()][class.index()].take(bytes, release) {
+                let object = Self::write_header(slot, kind, ty, class.layout());
                 if matches!(payload, Payload::Zeroed) {
                     zero_payload(object, size);
                 }
@@ -851,7 +863,7 @@ impl Heap {
     ) {
         // SAFETY: forwarded directly from `alloc_slow`, with a snapshot from the shim.
         let heap = unsafe { &mut *heap.cast::<Self>() };
-        let roots = AllocationRoots {
+        let roots = EntryRoots {
             floor: floor.addr(),
             ty,
         };
@@ -865,7 +877,7 @@ impl Heap {
         &mut self,
         size: usize,
         flags: AllocationFlags,
-        roots: AllocationRoots,
+        roots: EntryRoots,
     ) -> SlowAllocation {
         let AllocationFlags {
             kind,
@@ -875,21 +887,28 @@ impl Heap {
         let ty = roots.ty;
         assert!(!self.collecting, "allocation during a collection");
         let class = SizeClass::for_size(size);
-        let bytes = match class {
-            Some(class) => class.bytes(),
-            None => large::mapped_size(size)?,
-        };
-        if self.collection_due(bytes) {
-            self.allocation_roots = Some(roots);
-            self.collection_step(bytes);
-            self.allocation_roots = None;
-            self.charge_to_last_step(bytes);
-        }
         let release = if self.observer.is_some() {
             Release::Needed
         } else {
             release
         };
+        let bytes = if let Some(class) = class {
+            self.revoke_cursor(release.index(), class);
+            class.bytes()
+        } else {
+            large::mapped_size(size)?
+        };
+        if self.collection_due(bytes) {
+            self.entry_roots = Some(roots);
+            if self.config.collect_at.is_some() {
+                self.collect_at_fired = true;
+                self.collect();
+            } else {
+                self.collection_step(bytes);
+                self.charge_to_last_step(bytes);
+            }
+            self.entry_roots = None;
+        }
         let mut collected = false;
         loop {
             let reserved = if let Some(class) = class {
@@ -924,7 +943,11 @@ impl Heap {
             match reserved {
                 Ok((slot, layout)) => {
                     self.note_committed();
-                    let object = self.publish(slot, bytes, kind, ty, layout);
+                    if class.is_none() {
+                        self.stats.bytes_allocated += bytes as u64;
+                        self.stats.objects_allocated += 1;
+                    }
+                    let object = Self::write_header(slot, kind, ty, layout);
                     self.trim_cursors();
                     if let Some(observer) = self.observer {
                         (observer.allocated)(object, size);
@@ -936,9 +959,11 @@ impl Heap {
                     return Ok(object);
                 }
                 Err(_) if !collected => {
-                    self.allocation_roots = Some(roots);
+                    self.entry_roots = Some(roots);
                     self.collect();
-                    self.allocation_roots = None;
+                    self.entry_roots = None;
+                    self.arenas.trim_cache(0);
+                    self.note_committed();
                     collected = true;
                 }
                 Err(error) => return Err(error),
@@ -946,130 +971,94 @@ impl Heap {
         }
     }
 
-    /// A free slot of `class`, refilling the class cursor when it is empty. A refilled
-    /// cursor holds at most as many slots as the collection triggers allow before the next
-    /// check, and always at least the one being allocated.
+    /// Refills a class cursor and charges the grant against the allocation limits.
     fn take_slot(&mut self, class: SizeClass, release: Release) -> Result<NonNull<u8>, HeapError> {
-        let allowed = self.slots_allowed(class.bytes());
-        let cursor = &mut self.cursors[class.index()];
-        if let Some(slot) = cursor.pop(class.bytes(), release) {
-            return Ok(slot);
-        }
-        self.arenas.refill(cursor, class)?;
-        cursor.cap(allowed);
-        // The cursor was empty: everything it holds now is new.
-        let granted = cursor.held() as u64;
-        let slot = cursor
-            .pop(class.bytes(), release)
-            .expect("a refilled cursor has a free slot");
-        self.held_bound.0 += granted;
-        self.held_bound.1 += granted * class.bytes() as u64;
-        Ok(slot)
+        let bytes = class.bytes();
+        let allowed = self.slots_allowed(bytes);
+        let cursor = &mut self.cursors[release.index()][class.index()];
+        self.arenas.refill(cursor, class, allowed, release)?;
+        self.grants[release.index()] |= 1 << class.index();
+        let granted = cursor.held();
+        self.stats.bytes_allocated += (granted * bytes) as u64;
+        self.stats.objects_allocated += granted as u64;
+        Ok(cursor
+            .take(bytes, release)
+            .expect("a refilled cursor has a free slot"))
     }
 
-    /// How many slots of `slot_bytes` may be handed out before the triggers must be checked
-    /// again: what the triggers still allow minus what the other cursors already hold, at
-    /// least one (the allocation in progress) and at most a bitmap word.
-    ///
-    /// The bound on what the cursors hold answers at once when it already allows a full
-    /// word; only near a trigger are the cursors counted exactly.
-    fn slots_allowed(&mut self, slot_bytes: usize) -> usize {
+    /// Maximum additional grant within both limits, always allowing the pending object.
+    fn slots_allowed(&self, slot_bytes: usize) -> usize {
         if self.observer.is_some() {
             return 1;
         }
-        let allowed = self.allowed_with(self.held_bound, slot_bytes);
-        if allowed == 64 {
-            return allowed;
-        }
-        let held = self.held_exact();
-        self.allowed_with(held, slot_bytes)
-    }
-
-    /// [`Self::slots_allowed`] given that the cursors hold `held` (count, bytes).
-    const fn allowed_with(&self, held: (u64, u64), slot_bytes: usize) -> usize {
-        let by_bytes = self
-            .bytes_limit
-            .saturating_sub(self.stats.bytes_allocated)
-            .saturating_sub(held.1)
-            / slot_bytes as u64;
+        let by_bytes =
+            self.bytes_limit.saturating_sub(self.stats.bytes_allocated) / slot_bytes as u64;
         let by_objects = self
             .objects_limit
-            .saturating_sub(self.stats.objects_allocated)
-            .saturating_sub(held.0);
-        let allowed = if by_bytes < by_objects {
-            by_bytes
-        } else {
-            by_objects
-        };
-        if allowed == 0 {
-            1
-        } else if allowed > 64 {
-            64
-        } else {
-            allowed as usize
-        }
+            .saturating_sub(self.stats.objects_allocated);
+        by_bytes.min(by_objects).clamp(1, MAX_RUN_SLOTS as u64) as usize
     }
 
-    /// Keeps the triggers exact: if the slots all cursors hold, by count or by bytes, exceed
-    /// what the triggers still allow, drops them all. Runs after every slow-path allocation,
-    /// since a large object or another class's refill uses the same allowance. The cursors
-    /// are counted only when the bound on what they hold does not already settle it.
+    /// A large allocation, external bytes or a one-slot grant may exceed the amount still
+    /// unreserved. Drop the grants if they would let the mutator run past the new limits.
     fn trim_cursors(&mut self) {
-        let objects_left = self
-            .objects_limit
-            .saturating_sub(self.stats.objects_allocated);
-        let bytes_left = self.bytes_limit.saturating_sub(self.stats.bytes_allocated);
-        let (bound_objects, bound_bytes) = self.held_bound;
-        if bound_objects <= objects_left && bound_bytes <= bytes_left {
-            return;
-        }
-        let (held_objects, held_bytes) = self.held_exact();
-        if held_objects > objects_left || held_bytes > bytes_left {
+        if self.stats.bytes_allocated > self.bytes_limit
+            || self.stats.objects_allocated > self.objects_limit
+        {
             self.release_cursor_slots();
         }
     }
 
-    /// The slots all cursors hold, by count and bytes, counted exactly; the bound becomes
-    /// exact too.
-    fn held_exact(&mut self) -> (u64, u64) {
-        let held = self.held_by_cursors();
-        self.held_bound = held;
-        held
+    /// Retires a grant, publishing the consumed prefix and returning its unused charge.
+    fn revoke_cursor(&mut self, policy: usize, class: SizeClass) {
+        let bit = 1 << class.index();
+        if self.grants[policy] & bit == 0 {
+            return;
+        }
+        self.grants[policy] &= !bit;
+        let cursor = &mut self.cursors[policy][class.index()];
+        let unused = cursor.held();
+        self.arenas.publish(cursor);
+        cursor.revoke();
+        self.stats.bytes_allocated -= (unused * class.bytes()) as u64;
+        self.stats.objects_allocated -= unused as u64;
     }
 
-    /// Empties every cursor (collections start from fresh cursors).
-    const fn reset_cursors(&mut self) {
-        self.cursors = [Cursor::EMPTY; CLASS_COUNT];
-        self.held_bound = (0, 0);
+    /// Publishes all grants and refunds the unused parts; the cursor keeps its arena.
+    fn release_cursor_slots(&mut self) {
+        for policy in 0..self.grants.len() {
+            while self.grants[policy] != 0 {
+                let index = self.grants[policy].trailing_zeros() as usize;
+                self.revoke_cursor(policy, SizeClass::from_index(index));
+            }
+        }
     }
 
-    /// The objects and bytes every cursor holds but has not handed out yet.
-    fn held_by_cursors(&self) -> (u64, u64) {
+    /// Empties every cursor before a sweep or promotion can change arena ownership.
+    fn reset_cursors(&mut self) {
+        self.release_cursor_slots();
+        self.cursors = [[Cursor::EMPTY; CLASS_COUNT]; 2];
+    }
+
+    /// Unconsumed slots charged to `stats`, by object count and bytes.
+    fn unused(&self) -> (u64, u64) {
         let mut objects = 0;
         let mut bytes = 0;
-        for (index, cursor) in self.cursors.iter().enumerate() {
-            let held = cursor.held() as u64;
-            objects += held;
-            bytes += held * SizeClass::from_index(index).bytes() as u64;
+        for (mut grants, cursors) in self.grants.into_iter().zip(&self.cursors) {
+            while grants != 0 {
+                let index = grants.trailing_zeros() as usize;
+                grants &= grants - 1;
+                let unused = cursors[index].held();
+                bytes += (unused * SizeClass::from_index(index).bytes()) as u64;
+                objects += unused as u64;
+            }
         }
         (objects, bytes)
     }
 
-    /// Makes every cursor give up the slots it holds, keeping its arena, so the next
-    /// allocation of each class takes the slow path and sees the current triggers. No slot
-    /// is stranded: the next refill returns to the same bitmap word.
-    const fn release_cursor_slots(&mut self) {
-        let mut index = 0;
-        while index < CLASS_COUNT {
-            self.cursors[index].release_slots();
-            index += 1;
-        }
-        self.held_bound = (0, 0);
-    }
-
     /// Records an allocation of at most one nursery for `bytes::from_filled` to reclaim.
     pub fn unpublished_allocation(&self, size: usize) -> Option<UnpublishedAllocation> {
-        let budget = self.config.budget_bytes;
+        let budget = self.nursery.bytes;
         if size > budget {
             return None;
         }
@@ -1082,7 +1071,7 @@ impl Heap {
         }
         Some(UnpublishedAllocation {
             epoch: self.allocation_epoch(),
-            allocated: self.stats.bytes_allocated,
+            allocated: self.stats.bytes_allocated - self.unused().1,
         })
     }
 
@@ -1125,11 +1114,10 @@ impl Heap {
             self.note_committed();
             (bytes, old, frozen, false)
         } else {
-            let cursor = &mut self.cursors[usize::from(layout)];
             let reuse = !self.config.stress && self.observer.is_none();
             let poison = cfg!(debug_assertions) || self.config.verify;
             // SAFETY: the header of a live arena object names its cursor.
-            unsafe { self.arenas.discard(addr, cursor, reuse, poison) }
+            unsafe { self.arenas.discard(addr, &mut self.cursors, reuse, poison) }
         };
         self.stats.objects_collected += 1;
         self.stats.bytes_collected += bytes as u64;
@@ -1153,8 +1141,8 @@ impl Heap {
             self.refresh_limits();
         }
         if reissued {
-            self.held_bound.0 += 1;
-            self.held_bound.1 += bytes as u64;
+            self.stats.objects_allocated += 1;
+            self.stats.bytes_allocated += bytes as u64;
             self.trim_cursors();
         }
     }
@@ -1219,8 +1207,11 @@ impl Heap {
             && SizeClass::for_size(size).is_none()
             && let Some(added) = self.large.try_grow(header, size)
         {
-            self.stats.bytes_allocated += added as u64;
-            self.note_committed();
+            if added != 0 {
+                self.stats.bytes_allocated += added as u64;
+                self.note_committed();
+                self.trim_cursors();
+            }
             return Ok(buffer);
         }
         self.regrowing = true;
@@ -1258,19 +1249,14 @@ impl Heap {
         }
     }
 
-    /// Counts `bytes` and one object in the statistics and writes the header of a new object
-    /// into the zeroed `slot`.
+    /// Writes a new object's header over any old header in `slot`.
     #[inline(always)]
-    const fn publish(
-        &mut self,
+    const fn write_header(
         slot: NonNull<u8>,
-        bytes: usize,
         kind: ObjKind,
         ty: *mut OpaqueType,
         layout: u16,
     ) -> NonNull<GcHeader> {
-        self.stats.bytes_allocated += bytes as u64;
-        self.stats.objects_allocated += 1;
         let object = slot.cast::<GcHeader>();
         // SAFETY: `slot` is a freshly reserved, 16-byte aligned, writable region of at least
         // `GcHeader::SIZE` bytes that nothing else refers to.
@@ -1290,14 +1276,28 @@ impl Heap {
     /// The cold path remembers the owner, so the next collection rescans it.
     #[inline(always)]
     pub fn barrier(&self, owner: NonNull<GcHeader>) {
-        debug_assert!(
-            self.is_object_start(owner),
-            "barrier owner {owner:p} is not the start of a live heap object"
-        );
-        // SAFETY: the owner is a live object, so its header byte is readable.
-        let flags = unsafe { gc_byte(owner).read() };
-        if flags & GcFlags::WATCH.bits() != 0 {
-            self.remember(owner);
+        // SAFETY: a barrier owner is a live object on this heap.
+        unsafe { Self::barrier_for(owner, || self) };
+    }
+
+    /// Runs the write barrier without resolving the heap for an unwatched object in release.
+    ///
+    /// # Safety
+    /// `owner` is a live object on the heap returned by `heap`; obtaining the heap does
+    /// not allocate or run Python.
+    #[inline(always)]
+    pub unsafe fn barrier_for<'a>(owner: NonNull<GcHeader>, heap: impl FnOnce() -> &'a Self) {
+        // SAFETY: the caller guarantees a live owner.
+        let watched = unsafe { Self::needs_barrier(owner) };
+        if cfg!(debug_assertions) || watched {
+            let heap = heap();
+            debug_assert!(
+                heap.is_object_start(owner),
+                "barrier owner {owner:p} is not the start of a live heap object"
+            );
+            if watched {
+                heap.remember(owner);
+            }
         }
     }
 
@@ -1337,7 +1337,7 @@ impl Heap {
     #[inline]
     pub fn object_containing(&self, addr: usize) -> Option<NonNull<GcHeader>> {
         self.arenas
-            .object_containing(addr)
+            .object_containing(addr, &self.cursors)
             .or_else(|| self.large.object_containing(addr))
     }
 
@@ -1364,7 +1364,11 @@ impl Heap {
     /// because the heap is. A pointer kept past the call must be rooted before the next
     /// allocation.
     pub fn visit_objects(&self, mut visitor: impl FnMut(NonNull<GcHeader>)) {
-        for object in self.arenas.objects().chain(self.large.objects()) {
+        for object in self
+            .arenas
+            .objects(&self.cursors)
+            .chain(self.large.objects())
+        {
             visitor(object);
         }
     }
@@ -1499,9 +1503,24 @@ impl Heap {
         &self.conservative_hits
     }
 
-    /// Allocation and collection counters.
-    pub const fn stats(&self) -> &HeapStats {
-        &self.stats
+    /// Exact allocation and collection counters; excludes the unused parts of grants.
+    pub fn stats(&self) -> HeapStats {
+        let (objects, bytes) = self.unused();
+        HeapStats {
+            bytes_allocated: self.stats.bytes_allocated - bytes,
+            objects_allocated: self.stats.objects_allocated - objects,
+            ..self.stats
+        }
+    }
+
+    /// Completed collections, without inspecting any allocation cursors.
+    pub const fn collection_count(&self) -> u64 {
+        self.stats.collections
+    }
+
+    /// Completed minor collections since the last major.
+    pub const fn minor_collections_since_major(&self) -> u64 {
+        self.stats.minor_collections_since_major
     }
 
     /// The per-generation records of past collections, as `_remote_debugging.get_gc_stats`
@@ -1519,7 +1538,7 @@ impl Heap {
     /// Where the heap's memory lies now: arenas and their used slots per size class, large
     /// objects and the bookkeeping beside them.
     pub fn usage(&self) -> HeapUsage {
-        let classes = self.arenas.class_usage();
+        let classes = self.arenas.class_usage(&self.cursors);
         HeapUsage {
             class_arenas: classes.map(|(arenas, _)| arenas),
             class_used_bytes: classes.map(|(_, used)| used),
@@ -1568,7 +1587,11 @@ unsafe fn update_flags(object: NonNull<GcHeader>, update: impl FnOnce(GcFlags) -
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        for object in self.arenas.objects().chain(self.large.objects()) {
+        for object in self
+            .arenas
+            .objects(&self.cursors)
+            .chain(self.large.objects())
+        {
             // SAFETY: every allocated slot holds an object whose header was written at
             // allocation; it is released exactly once, here, and its memory stays mapped
             // until the fields drop.
@@ -1589,9 +1612,9 @@ struct AllocationFlags {
     release: Release,
 }
 
-/// The mutator stack snapshot and the allocation argument not necessarily rooted there.
+/// The mutator stack snapshot and a pending allocation's type, if any.
 #[derive(Clone, Copy)]
-struct AllocationRoots {
+struct EntryRoots {
     floor: usize,
     ty: *mut OpaqueType,
 }
@@ -1652,7 +1675,7 @@ mod tests {
     use abi::{GcFlags, GcHeader, ObjKind, OpaqueType};
 
     use super::{Heap, HeapConfig, Stress};
-    use crate::arena::ARENA_SIZE;
+    use crate::arena::{ARENA_SIZE, Scope};
     use crate::kind::KindOps;
     use crate::mapping::{ADDRESS_LIMIT, page_size};
     use crate::size_class::{LARGE_LAYOUT, MAX_SMALL_SIZE, SizeClass};
@@ -1675,6 +1698,7 @@ mod tests {
         let config = HeapConfig {
             reserve_bytes: 256 * ARENA_SIZE,
             budget_bytes,
+            max_budget_bytes: budget_bytes,
             ..HeapConfig::default()
         };
         let mut heap = Heap::new(config).expect("heap");
@@ -1704,6 +1728,53 @@ mod tests {
     const SIZES: [usize; 15] = [
         0, 1, 15, 16, 17, 48, 255, 256, 257, 1000, 8191, 8192, 8193, 20_000, 100_000,
     ];
+
+    #[test]
+    fn a_reopened_chunk_exposes_only_initialised_objects_to_heap_walks() {
+        let mut heap = heap_with_budget(ARENA_SIZE);
+        let old = heap
+            .alloc(ObjKind::Tuple, ptr::null_mut(), 48)
+            .expect("first class");
+        payload(old, 48).fill(0x5a);
+        heap.reset_cursors();
+        let census = heap.arenas.sweep(Scope::Full, true, 1, &mut |_| {});
+        assert_eq!(census.freed_objects, 1);
+        heap.visit_objects(|_| panic!("a cached chunk has no published objects"));
+        heap.verify().expect("the cached chunk is not an arena");
+
+        let fresh = heap
+            .alloc(ObjKind::Tuple, ptr::null_mut(), 80)
+            .expect("different class");
+        assert_eq!(addr(fresh), addr(old));
+        assert!(payload(fresh, 80).iter().all(|&byte| byte == 0));
+        let mut seen = 0;
+        heap.visit_objects(|object| {
+            assert_eq!(object, fresh);
+            seen += 1;
+        });
+        assert_eq!(seen, 1);
+        heap.verify()
+            .expect("the new header and free slots are valid");
+    }
+
+    #[test]
+    fn stats_exclude_outstanding_tails_across_classes() {
+        let mut heap = heap_with_budget(ARENA_SIZE);
+        let plain = alloc(&mut heap, 48);
+        alloc(&mut heap, 128);
+        alloc(&mut heap, 48);
+        assert_eq!(heap.stats().objects_allocated, 3);
+        assert_eq!(heap.stats().bytes_allocated, 224);
+        assert_eq!(heap.allocations_since_collection(), 3);
+        assert_eq!(heap.bytes_since_collection(), 224);
+        assert_eq!(heap.object_containing(addr(plain) + 8), Some(plain));
+        let mut seen = 0;
+        heap.visit_objects(|_| seen += 1);
+        assert_eq!(seen, 3);
+        heap.release_cursor_slots();
+        assert_eq!(heap.stats().objects_allocated, 3);
+        assert_eq!(heap.stats().bytes_allocated, 224);
+    }
 
     #[test]
     fn unpublished_bytes_return_slots_and_mappings_without_using_the_nursery() {
@@ -1754,17 +1825,16 @@ mod tests {
     }
 
     #[test]
-    fn the_held_bound_never_undercounts_the_cursors() {
+    fn grant_charging_stays_exact_through_interleaved_refills_and_collections() {
         let mut heap = heap_with_budget(64 * 1024);
+        let mut expected_bytes = 0;
         for round in 0..4000 {
             let size = [16, 48, 200, 1000][round % 4];
             let _ = alloc(&mut heap, size);
-            let (objects, bytes) = heap.held_by_cursors();
-            let (bound_objects, bound_bytes) = heap.held_bound;
-            assert!(
-                bound_objects >= objects && bound_bytes >= bytes,
-                "round {round}: bound ({bound_objects}, {bound_bytes}) below ({objects}, {bytes})"
-            );
+            expected_bytes += SizeClass::for_size(size).expect("small").bytes() as u64;
+            let stats = heap.stats();
+            assert_eq!(stats.objects_allocated, round as u64 + 1);
+            assert_eq!(stats.bytes_allocated, expected_bytes);
         }
         assert!(heap.stats().collections > 0, "the budget was crossed");
     }
@@ -2220,7 +2290,7 @@ mod tests {
         let budget = 1 << 20;
         let mut heap = heap_with_budget(budget);
         churn(&mut heap, 3000);
-        let stats = *heap.stats();
+        let stats = heap.stats();
         assert!(
             stats.minor_collections >= 30,
             "the churn spans many nurseries"

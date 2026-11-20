@@ -424,9 +424,9 @@ fn randomised_mutator_under_stress_reads_back_what_it_wrote() {
 
     mutator.heap.set_stress(Stress::On);
     mutator.heap.set_verify(true);
-    let before = *mutator.heap.stats();
+    let before = mutator.heap.stats();
     mutator.run(&mut locals, STEPS);
-    let stats = *mutator.heap.stats();
+    let stats = mutator.heap.stats();
     assert_eq!(
         (stats.minor_collections + stats.mark_slices)
             - (before.minor_collections + before.mark_slices),

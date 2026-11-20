@@ -407,8 +407,11 @@ impl LargeObjects {
                     census.retained_bytes += size;
                 }
             } else {
-                if object.old && object.leaf {
-                    self.old_leaf -= size;
+                if object.old {
+                    census.freed_old_bytes += size;
+                    if object.leaf {
+                        self.old_leaf -= size;
+                    }
                 }
                 census.freed_objects += 1;
                 census.freed_bytes += size;

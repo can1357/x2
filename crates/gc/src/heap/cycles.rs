@@ -31,7 +31,7 @@ impl Heap {
     pub(super) fn cyclic_garbage(&self) -> Vec<NonNull<GcHeader>> {
         let dead: Vec<NonNull<GcHeader>> = self
             .arenas
-            .objects()
+            .objects(&self.cursors)
             .chain(self.large.objects())
             .filter(|object| !self.is_marked(object.addr().get()))
             .collect();

@@ -163,6 +163,13 @@ fn reserve() {
     if raw == libc::MAP_FAILED {
         return;
     }
+    // Fault and reclaim scratch pages independently: a 2 MiB transparent huge page
+    // otherwise leaves its unused half resident after a 1 MiB chunk is discarded.
+    #[cfg(target_os = "linux")]
+    // SAFETY: `raw` is our fresh anonymous mapping. This advice affects residency only.
+    unsafe {
+        libc::madvise(raw, size, libc::MADV_NOHUGEPAGE);
+    }
     let start = raw.cast::<u8>();
     if BASE
         .compare_exchange(ptr::null_mut(), start, Ordering::AcqRel, Ordering::Relaxed)
