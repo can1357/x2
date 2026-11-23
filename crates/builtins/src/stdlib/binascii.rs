@@ -1397,7 +1397,17 @@ pub fn new_exception(
     name: &'static str,
     base: Value,
 ) -> PyResult<Gc<Type>> {
-    let bases = tuple::from_slice(&mut vm.rt, &[base])?;
+    new_exception_with_bases(vm, module, name, &[base])
+}
+
+/// A heap exception class `module.name` deriving from every class of `bases`, in order.
+pub fn new_exception_with_bases(
+    vm: &mut VmThread,
+    module: &'static str,
+    name: &'static str,
+    bases: &[Value],
+) -> PyResult<Gc<Type>> {
+    let bases = tuple::from_slice(&mut vm.rt, bases)?;
     let result = abi::rooted(vm, 2, |vm, roots| {
         roots.set(0, bases);
         roots.set(1, dict::new(&mut vm.rt)?);

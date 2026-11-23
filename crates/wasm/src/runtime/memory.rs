@@ -1,16 +1,25 @@
 //! `WebAssembly` linear memory backed by a virtual-address reservation.
 //!
 //! [`LinearMemory::new`] reserves the memory's whole maximum size (4 GiB when unbounded) as
-//! inaccessible address space with one `mmap`, which costs no physical memory, and makes the
-//! initial pages readable and writable with `mprotect`. [`LinearMemory::grow`] makes further
+//! inaccessible address space ([`Access::Reserved`]), which costs no physical memory, and
+//! makes the initial pages readable and writable ([`Access::ReadWrite`]; on Windows this
+//! commits them against the system commit limit). [`LinearMemory::grow`] makes further
 //! pages accessible in place, so the base address never moves: AOT code, Python
 //! `memoryview`s and raw pointers held by the embedder stay valid across `memory.grow`.
 //! Accesses are bounds-checked explicitly against [`LinearMemory::size_bytes`]; nothing relies
 //! on faults in the inaccessible tail.
+//!
+//! An embedder that hands out views of the memory whose length must follow growth (the JS
+//! API's `Memory.prototype.buffer`, detached by every `memory.grow`) registers a
+//! [`GrowthListener`]; growth from guest code and from the host both reach it.
 
+use core::any::Any;
 use core::fmt;
 use core::ptr::{self, NonNull};
 use core::slice;
+use std::rc::Rc;
+
+use pal::memory::{self, Access};
 
 use crate::types::{LinkError, Trap, TrapCode, WasmError};
 
@@ -20,16 +29,25 @@ pub const WASM_PAGE_SIZE: usize = 65_536;
 /// Largest page count of a 32-bit memory (4 GiB).
 pub const MAX_WASM_PAGES: u32 = 65_536;
 
+/// Embedder state told when a [`LinearMemory`] gains pages.
+pub trait GrowthListener: Any {
+    /// Runs after [`LinearMemory::grow`] added pages, while the memory is still borrowed by
+    /// the grower: it must not access the memory.
+    fn grown(&self);
+}
+
 /// A linear memory: [`Self::size_pages`] accessible pages at a fixed base address.
 pub struct LinearMemory {
     /// Start of the reservation (dangling when `reserve_bytes == 0`).
     base: NonNull<u8>,
-    /// Bytes reserved with `mmap`; `0` means nothing is mapped.
+    /// Bytes of address space reserved by [`memory::allocate`]; `0` means nothing is reserved.
     reserve_bytes: usize,
     /// Current page count; the first `pages * WASM_PAGE_SIZE` bytes are readable and writable.
     pages: u32,
     /// Declared maximum page count.
     max_pages: Option<u32>,
+    /// Told about every growth that adds pages.
+    listener: Option<Rc<dyn GrowthListener>>,
 }
 
 fn resource_error(what: String) -> WasmError {
@@ -65,39 +83,22 @@ impl LinearMemory {
                 reserve_bytes: 0,
                 pages: 0,
                 max_pages,
+                listener: None,
             });
         }
-        #[cfg(target_os = "linux")]
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
-        #[cfg(not(target_os = "linux"))]
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
-        // SAFETY: a fresh anonymous mapping at an address of the kernel's choosing touches no
-        // existing memory.
-        let addr = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                reserve_bytes,
-                libc::PROT_NONE,
-                flags,
-                -1,
-                0,
-            )
-        };
-        if addr == libc::MAP_FAILED {
+        let Ok(base) = memory::allocate(reserve_bytes, Access::Reserved) else {
             return Err(resource_error(format!(
                 "{reserve_bytes} bytes of address space for linear memory"
             )));
-        }
-        let Some(base) = NonNull::new(addr.cast::<u8>()) else {
-            return Err(resource_error("linear memory mapped at null".into()));
         };
         let mut memory = Self {
             base,
             reserve_bytes,
             pages: 0,
             max_pages,
+            listener: None,
         };
-        // On failure `memory` drops and unmaps the reservation.
+        // On failure `memory` drops and releases the reservation.
         if memory.grow(min_pages) < 0 {
             return Err(resource_error(format!(
                 "{min_pages} pages of linear memory"
@@ -119,6 +120,16 @@ impl LinearMemory {
     /// Declared maximum size in pages.
     pub const fn max_pages(&self) -> Option<u32> {
         self.max_pages
+    }
+
+    /// The registered growth listener, if any.
+    pub fn listener(&self) -> Option<&Rc<dyn GrowthListener>> {
+        self.listener.as_ref()
+    }
+
+    /// Registers the listener told about every later growth, replacing any previous one.
+    pub fn set_listener(&mut self, listener: Rc<dyn GrowthListener>) {
+        self.listener = Some(listener);
     }
 
     /// Base address; stable for the memory's lifetime.
@@ -186,20 +197,18 @@ impl LinearMemory {
             return -1;
         }
         // SAFETY: `old_bytes + delta_bytes <= reserve_bytes`, so the range lies inside our
-        // reservation, and `old_bytes` is a multiple of the 64 KiB page size and therefore of
-        // the OS page size; the newly accessible pages were never written, so they read as
-        // zero.
-        let status = unsafe {
-            libc::mprotect(
-                self.base.as_ptr().add(old_bytes).cast(),
-                delta_bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-            )
-        };
-        if status != 0 {
+        // reservation, and `old_bytes` and `delta_bytes` are multiples of the 64 KiB page
+        // size and therefore of the OS page size; the newly accessible pages were never
+        // accessible before, so they read as zero and nothing else refers to them.
+        let start = unsafe { self.base.add(old_bytes) };
+        // SAFETY: as above.
+        if unsafe { memory::commit(start, delta_bytes) }.is_err() {
             return -1;
         }
         self.pages = new;
+        if let Some(listener) = &self.listener {
+            listener.grown();
+        }
         old as i32
     }
 
@@ -241,11 +250,9 @@ impl LinearMemory {
 impl Drop for LinearMemory {
     fn drop(&mut self) {
         if self.reserve_bytes != 0 {
-            // SAFETY: `base .. base + reserve_bytes` is exactly the mapping `new` created, and
-            // no reference into it outlives `self`.
-            unsafe {
-                libc::munmap(self.base.as_ptr().cast(), self.reserve_bytes);
-            }
+            // SAFETY: `base .. base + reserve_bytes` is exactly the reservation `new` created,
+            // and no reference into it outlives `self`.
+            let _ = unsafe { memory::release(self.base, self.reserve_bytes) };
         }
     }
 }

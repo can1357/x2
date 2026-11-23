@@ -9,7 +9,10 @@
 //!   tables as `wasm.Table` and globals as `wasm.Global`. All four can also be created from
 //!   Python and passed as imports, as can any Python callable for a function import.
 //! - Failures raise `wasm.CompileError`, `wasm.LinkError` or `wasm.TrapError` (whose `code`
-//!   names the trap), all subclasses of `wasm.WasmError`.
+//!   names the trap; also a `RuntimeError`), all subclasses of `wasm.WasmError`. A Python
+//!   exception raised by a host function propagates unchanged instead.
+//! - `Memory.buffer` is a JS `ArrayBuffer` over the pages with no copy, detached by growth
+//!   as the `WebAssembly` JS API requires; Python buffer exports keep their span.
 //!
 //! Calls into `WebAssembly` pass the running `Rt` as the instance's host state, so a host
 //! function recovers it and calls Python; `Instance::call_with_host` borrows nothing
@@ -25,6 +28,7 @@
 //! for the interpreter's lifetime (deduplicated by identity); its handle is the value's bits
 //! plus one, keeping `0` for the null reference (Python `None`).
 
+use core::any::Any;
 use core::cell::{Cell, Ref, RefCell, RefMut};
 use core::ffi::c_void;
 use core::ptr;
@@ -32,9 +36,10 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use ::wasm::runtime::TableEntry;
+use ::wasm::runtime::memory::GrowthListener;
 use ::wasm::types::{ExportKind, GlobalType, ImportKind, Limits, TableType};
 use ::wasm::{
     CompiledModule, Engine, ExternVal, FuncType, Global, HostCallback, HostCaller, HostTrap,
@@ -54,9 +59,10 @@ use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Raised, Rt, Slot, Type, TypeFlags,
     attribute, bytes, call, container, int, intern, list, native, number, string, typeops,
 };
+use vm::js_runtime::buffers::{self as js_buffers, BackingCell};
 use vm::{StateKey, TypeKey, VmThread};
 
-use super::binascii::new_exception;
+use super::binascii::{new_exception, new_exception_with_bases};
 use super::clinic::{self, Signature};
 use super::posix::fd;
 
@@ -167,13 +173,43 @@ struct PyWasmMemory {
     exports: Rc<ExportCounter>,
     /// The exporting `wasm.Instance`, or `None`.
     owner: Value,
+    /// The JS `ArrayBuffer` `buffer` last returned (`None` until first use); replaced once
+    /// growth detaches it.
+    buffer: Cell<Value>,
 }
 
-// SAFETY: the one GC edge is reported; destruction drops Rust handles only (the mapping is
-// unmapped by the last of the memory's owners, which include buffer export leases).
+impl PyWasmMemory {
+    fn new(memory: Rc<RefCell<LinearMemory>>, owner: Value) -> Self {
+        Self { memory, exports: Rc::new(ExportCounter::new()), owner, buffer: Cell::new(Value::NONE) }
+    }
+}
+
+// SAFETY: both GC edges are reported; `buffer` is stored only under a write barrier.
+// Destruction drops Rust handles only (the mapping is unmapped by the last of the memory's
+// owners, which include buffer export leases).
 unsafe impl native::NativeObject for PyWasmMemory {
     fn trace(&self, tracer: &mut Tracer) {
         tracer.value(self.owner);
+        tracer.value(self.buffer.get());
+    }
+}
+
+/// The storage cell of the current JS `buffer` of one linear memory, shared by every
+/// `wasm.Memory` wrapping it and registered as the memory's growth listener: growth (from
+/// guest code or the host) detaches the cell at once, so every `ArrayBuffer`, typed array
+/// and `DataView` over the old span reads as detached, as the JS API requires. Python
+/// buffer exports are separate leases and keep their span (the pages never move).
+#[derive(Default)]
+struct BufferSlot {
+    /// Weak: the buffers and views over the cell own it.
+    cell: RefCell<Weak<BackingCell>>,
+}
+
+impl GrowthListener for BufferSlot {
+    fn grown(&self) {
+        if let Some(cell) = self.cell.replace(Weak::new()).upgrade() {
+            cell.detach();
+        }
     }
 }
 
@@ -864,6 +900,27 @@ fn module_imports(rt: &mut Rt, this: Value) -> PyResult<Value> {
     })
 }
 
+/// `import_types`: for each import (in `imports` order), `(params, results)` of a function
+/// import, the value type name of a global import, else `None`.
+fn module_import_types(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let module = &payload::<PyWasmModule>(rt, &this)?.module;
+    let imports = module.imports();
+    tuple_from_fn(rt, imports.len(), |rt, index| {
+        let type_idx = match &imports[index].kind {
+            &ImportKind::Func(type_idx) => type_idx,
+            ImportKind::Global(global) => return intern::intern_static(rt, global.val_type.name()),
+            ImportKind::Table(_) | ImportKind::Memory(_) => return Ok(Value::NONE),
+        };
+        let ty = &module.module().types[type_idx as usize];
+        let params = type_names(rt, &ty.params)?;
+        abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, params);
+            let results = type_names(rt, &ty.results)?;
+            tuple::from_slice(rt, &[roots[0], results])
+        })
+    })
+}
+
 fn module_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let module = &payload::<PyWasmModule>(rt, &this)?.module;
     let text = format!(
@@ -887,6 +944,7 @@ static MODULE_METHODS: &[MethodDef] = &[
         .with_doc("disasm()\n--\n\nReturns the assembly listing of the compiled code."),
     MethodDef::getter("exports", module_exports),
     MethodDef::getter("imports", module_imports),
+    MethodDef::getter("import_types", module_import_types),
     MethodDef::method("__repr__", NativeFn::NoArgs(module_repr)),
 ];
 
@@ -916,15 +974,7 @@ fn export_wrapper(rt: &mut Rt, instance: &Instance, owner: Value, index: usize) 
         }
         Some(ExternVal::Memory(memory)) => {
             let class = registered(rt, &MEMORY_TYPE);
-            native::alloc(
-                rt,
-                class,
-                PyWasmMemory {
-                    memory,
-                    exports: Rc::new(ExportCounter::new()),
-                    owner,
-                },
-            )
+            native::alloc(rt, class, PyWasmMemory::new(memory, owner))
         }
         Some(ExternVal::Table(table)) => {
             let class = registered(rt, &TABLE_TYPE);
@@ -1217,15 +1267,7 @@ fn memory_new(rt: &mut Rt, class: Value, args: &[Value], names: Value) -> PyResu
     let maximum = optional_u32(rt, maximum, "maximum")?;
     let memory = LinearMemory::new(initial, maximum)
         .map_err(|error| rt.raise(Exc::ValueError, error.to_string()))?;
-    native::alloc(
-        rt,
-        class,
-        PyWasmMemory {
-            memory: Rc::new(RefCell::new(memory)),
-            exports: Rc::new(ExportCounter::new()),
-            owner: Value::NONE,
-        },
-    )
+    native::alloc(rt, class, PyWasmMemory::new(Rc::new(RefCell::new(memory)), Value::NONE))
 }
 
 fn memory_len(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -1246,10 +1288,20 @@ fn memory_maximum(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(maximum.map_or(Value::NONE, |pages| small_int(i64::from(pages))))
 }
 
+/// `grow(delta)`: also detaches the current JS `buffer` (even for `delta` 0, as the JS
+/// API's `Memory.prototype.grow` does); growth that adds pages already told the listener.
 fn memory_grow(rt: &mut Rt, this: Value, delta: Value) -> PyResult<Value> {
     let object = payload::<PyWasmMemory>(rt, &this)?;
     let delta = u32_arg(rt, delta, "delta")?;
-    let previous = write_memory(rt, &object.memory)?.grow(delta);
+    let mut memory = write_memory(rt, &object.memory)?;
+    let previous = memory.grow(delta);
+    if previous >= 0
+        && delta == 0
+        && let Some(listener) = memory.listener()
+    {
+        listener.grown();
+    }
+    drop(memory);
     if previous < 0 {
         return Err(rt.raise(
             Exc::ValueError,
@@ -1257,6 +1309,59 @@ fn memory_grow(rt: &mut Rt, this: Value, delta: Value) -> PyResult<Value> {
         ));
     }
     Ok(small_int(i64::from(previous)))
+}
+
+/// The buffer slot of `memory`, registering it as the growth listener on first use.
+fn buffer_slot(rt: &mut Rt, memory: &RefCell<LinearMemory>) -> PyResult<Rc<BufferSlot>> {
+    let mut memory = write_memory(rt, memory)?;
+    if let Some(listener) = memory.listener() {
+        let listener = Rc::clone(listener);
+        let listener: Rc<dyn Any> = listener;
+        return listener
+            .downcast::<BufferSlot>()
+            .map_err(|_| rt.raise(Exc::RuntimeError, "wasm memory growth is observed by another embedder"));
+    }
+    let slot = Rc::new(BufferSlot::default());
+    memory.set_listener(Rc::clone(&slot) as Rc<dyn GrowthListener>);
+    Ok(slot)
+}
+
+/// `buffer`: a JS `ArrayBuffer` over the memory's current pages, with no copy; the same
+/// object until growth detaches it (then a new one over the grown span). Installs the JS
+/// runtime on first use from Python.
+fn memory_buffer(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let object = payload::<PyWasmMemory>(rt, &this)?;
+    let cached = object.buffer.get();
+    if let Some(buffer) = js_buffers::array_buffer(&cached)
+        && !buffer.cell().is_detached()
+    {
+        return Ok(cached);
+    }
+    // SAFETY: native code runs on the runtime embedded in a `VmThread`.
+    vm::js_runtime::ensure_installed(unsafe { VmThread::from_rt(rt) })?;
+    let slot = buffer_slot(rt, &object.memory)?;
+    let live = slot.cell.borrow().upgrade().filter(|cell| !cell.is_detached());
+    let cell = match live {
+        Some(cell) => cell,
+        None => {
+            let (data, size) = {
+                let memory = read_memory(rt, &object.memory)?;
+                (memory.data_ptr(), memory.size_bytes())
+            };
+            // SAFETY: the pages stay mapped readable and writable at a fixed base address for
+            // the memory's lifetime, and only grow. Every buffer over the cell traces a
+            // `wasm.Memory` wrapping this memory as its owner, which keeps the memory alive
+            // for the buffer, its views and their Python exports (which root the buffer).
+            let cell = Rc::new(unsafe { BackingCell::external(data, size, None) });
+            *slot.cell.borrow_mut() = Rc::downgrade(&cell);
+            cell
+        }
+    };
+    let buffer = js_buffers::array_buffer_from_cell(rt, cell, this)?;
+    let object = payload::<PyWasmMemory>(rt, &this)?;
+    rt.barrier_object(object_of(this).expect("wasm.Memory is a heap object"));
+    object.buffer.set(buffer);
+    Ok(buffer)
 }
 
 fn memory_read(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
@@ -1390,6 +1495,7 @@ static MEMORY_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(memory_new)),
     MethodDef::getter("size", memory_size),
     MethodDef::getter("byte_length", memory_len),
+    MethodDef::getter("buffer", memory_buffer),
     MethodDef::getter("maximum", memory_maximum),
     MethodDef::method("grow", NativeFn::OneArg(memory_grow))
         .with_doc("grow(delta)\n--\n\nAdds `delta` pages; returns the previous page count."),
@@ -1536,6 +1642,12 @@ fn table_grow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     Ok(small_int(i64::from(previous)))
 }
 
+fn table_element(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    let object = payload::<PyWasmTable>(rt, &this)?;
+    let elem = borrow_table(rt, &object.table)?.elem_type();
+    intern::intern_static(rt, elem.name())
+}
+
 fn table_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let object = payload::<PyWasmTable>(rt, &this)?;
     let table = borrow_table(rt, &object.table)?;
@@ -1547,6 +1659,7 @@ fn table_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
 static TABLE_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(table_new)),
     MethodDef::getter("size", table_size),
+    MethodDef::getter("element", table_element),
     MethodDef::method("__len__", NativeFn::NoArgs(table_size)),
     MethodDef::method("get", NativeFn::OneArg(table_get))
         .with_doc("get(index)\n--\n\nReturns the reference at `index`."),
@@ -1713,14 +1826,15 @@ fn install_exceptions(vm: &mut VmThread) -> PyResult<()> {
     let root = new_exception(vm, "wasm", "WasmError", base)?;
     vm.register_type(&WASM_ERROR, root);
     let base = root.value(&vm.rt);
-    for (key, name) in [
-        (&COMPILE_ERROR, "CompileError"),
-        (&LINK_ERROR, "LinkError"),
-        (&TRAP_ERROR, "TrapError"),
-    ] {
+    for (key, name) in [(&COMPILE_ERROR, "CompileError"), (&LINK_ERROR, "LinkError")] {
         let class = new_exception(vm, "wasm", name, base)?;
         vm.register_type(key, class);
     }
+    // A trap is a run-time failure: `except RuntimeError` catches it, as JS code sees a
+    // `WebAssembly.RuntimeError`.
+    let runtime_error = vm.rt.ty(BuiltinType::RuntimeError).value(&vm.rt);
+    let class = new_exception_with_bases(vm, "wasm", "TrapError", &[base, runtime_error])?;
+    vm.register_type(&TRAP_ERROR, class);
     Ok(())
 }
 

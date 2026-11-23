@@ -338,12 +338,13 @@ fn typescript_file_cache_reuses_and_invalidates_the_compiled_source() {
     assert_eq!(changed.stdout, b"changed source\n");
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn node_fs_callbacks_and_promises_do_not_block_the_submitter() {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    let scratch = Scratch::new("fs_workers");
+    let scratch = Scratch::new("fs_completion");
     let script = scratch.write(
         "fifo.mjs",
         r#"
@@ -368,35 +369,48 @@ if (await pending !== "promise") throw new Error("wrong promise result");
 let pendingRead = false;
 try { await readPromise("missing"); } catch (error) { pendingRead = error.code === "ENOENT"; }
 if (!pendingRead) throw new Error("lost filesystem rejection");
-console.log("fs workers ok");
+console.log("fs completion ok");
 "#,
     );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_x2"))
-        .arg(&script)
-        .current_dir(&scratch.dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start FIFO test");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let timed_out = loop {
-        if child.try_wait().expect("poll FIFO test").is_some() {
-            break false;
+    let run = |script: &Path| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_x2"))
+            .arg(script)
+            .current_dir(&scratch.dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start FIFO test");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if child.try_wait().expect("poll FIFO test").is_some() {
+                break child.wait_with_output().expect("collect FIFO test");
+            }
+            if Instant::now() >= deadline {
+                child.kill().expect("stop blocked FIFO test");
+                let output = child.wait_with_output().expect("collect blocked FIFO test");
+                panic!(
+                    "{} blocked the event loop or process exit: {}",
+                    script.display(),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        if Instant::now() >= deadline {
-            child.kill().expect("stop blocked FIFO test");
-            break true;
-        }
-        std::thread::sleep(Duration::from_millis(10));
     };
-    let output = child.wait_with_output().expect("collect FIFO test");
-    assert!(
-        !timed_out && output.status.success(),
-        "FIFO test {}: {}",
-        if timed_out { "blocked the event loop".into() } else { output.status.to_string() },
-        String::from_utf8_lossy(&output.stderr)
+    let output = run(&script);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"fs completion ok\n");
+
+    let exiting = scratch.write(
+        "exit.mjs",
+        r#"
+import { readFile } from "node:fs/promises";
+readFile("pipe");
+setTimeout(() => process.exit(12), 10);
+"#,
     );
-    assert_eq!(output.stdout, b"fs workers ok\n");
+    let output = run(&exiting);
+    assert_eq!(output.status.code(), Some(12), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 #[test]
@@ -1347,6 +1361,57 @@ fn js_semantics_not_python_semantics() {
 }
 
 #[test]
+fn js_regexp_streams() {
+    let s = Scratch::new("regexp_stream");
+    let script = s.write("stream.ts", r#"
+function check(ok: boolean, label: string) { if (!ok) throw new Error(label); }
+check(typeof RegExp.prototype.stream === "function", "prototype");
+const re = /foo$/g;
+re.lastIndex = 10;
+const a = re.stream(), b = re.stream();
+check(!a.matched && a.push("xff") === undefined, "initial state and push return");
+a.push("oo");
+check(a.matched && !b.matched && re.lastIndex === 10, "independent unanchored streams");
+a.push("");
+check(a.matched, "empty chunk");
+a.push("x");
+check(!a.matched, "end assertion invalidated");
+
+const sticky = /ab/y;
+sticky.lastIndex = 7;
+const atZero = sticky.stream(), notAtZero = sticky.stream();
+atZero.push("a");
+atZero.push({ toString() { return "b"; } });
+notAtZero.push("xab");
+check(atZero.matched && !notAtZero.matched && sticky.lastIndex === 7, "sticky from zero");
+
+for (const flags of ["u", "v"]) {
+    const pair = new RegExp("^😀$", flags).stream();
+    const high = new RegExp("^\\ud83d$", flags).stream();
+    for (const state of [pair, high]) state.push("\ud83d");
+    check(!pair.matched && high.matched, "provisional lone surrogate " + flags);
+    for (const state of [pair, high]) { state.push(""); state.push("\ude00"); }
+    check(pair.matched && !high.matched, "completed pair " + flags);
+}
+const raw = /^..$/.stream();
+raw.push("\ud83d");
+check(!raw.matched, "one raw unit");
+raw.push("\ude00");
+check(raw.matched, "two raw units");
+const reentrant = /^ab$/.stream();
+reentrant.push({ toString() { reentrant.push("a"); return "b"; } });
+check(reentrant.matched, "reentrant ToString");
+
+for (const rx of [/(a)\1/, /(?=a)a/, /(?<=a+)b/]) check(rx.stream() === undefined, rx.source);
+check(/(?<=(a+))b/.exec("aab")[1] === "aa", "capturing lookbehind fallback");
+check(/(ä)\1/iu.test("äÄ"), "folded backreference fallback");
+console.log("stream ok");
+"#);
+    let (out, _) = run_ok(&[], &script);
+    assert_eq!(out, "stream ok\n");
+}
+
+#[test]
 fn js_function_prototype_is_available_before_construction() {
     let s = Scratch::new("function_prototype");
     let script = s.write(
@@ -2177,15 +2242,15 @@ import classes
 
 assert classes.Base.__static_attributes__ == ("base",)
 assert classes.Child.__static_attributes__ == (
-    "#privateField", "arrow", "direct", "field", "known", "parameter"
+    "arrow", "direct", "field", "known", "parameter"
 )
 c = classes.Child(11, "dynamic")
 assert (c.base, c.field, c.known, c.parameter, c.direct, c.dynamic) == (1, 2, 3, 11, 6, 7)
-assert c.getPrivate() == 4
+assert c.getPrivate() == 4 and not hasattr(c, "#privateField")
 c.method()
 assert c.arrow == 8 and c.field == 3
-# The six derived names plus one inherited name (same instance layout otherwise).
-assert c.__sizeof__() - classes.Base().__sizeof__() == 6 * 8
+# The five public derived names use slots; the private field uses its lexical brand.
+assert c.__sizeof__() - classes.Base().__sizeof__() == 5 * 8
 print("layout ok")
 "##,
     );
@@ -3486,6 +3551,51 @@ fn typescript_wasm_python_triad() {
     let script = s.write("triad.ts", format!("{CHECK}{TRIAD_TS}"));
     let (stdout, _) = run_ok(&[], &script);
     assert_eq!(stdout, "triad ok 2\n");
+}
+
+#[test]
+fn javascript_yield_star_uses_iterator_methods() {
+    let s = Scratch::new("js_yield_star");
+    let script = s.write(
+        "yield-star.js",
+        format!("{CHECK}{}", r#"
+function* entries() { yield* new Map([["a", 1], ["b", 2]]).entries(); }
+check(JSON.stringify([...entries()]) === '[["a",1],["b",2]]', "native map iteration");
+
+let nextReads = 0, returns = 0;
+const source = {
+    [Symbol.iterator]() { return this; },
+    get next() {
+        nextReads++;
+        return value => value === undefined ? {value: 1, done: false} : {value, done: true};
+    },
+    throw(value) { return {value: "caught:" + value, done: false}; },
+    return(value) { returns++; return {value: "return:" + value, done: true}; },
+};
+function* forward() { return "finished:" + (yield* source); }
+const iterator = forward();
+check(iterator.next().value === 1, "initial next");
+check(iterator.throw("error").value === "caught:error", "forwarded throw");
+check(iterator.next("sent").value === "finished:sent" && nextReads === 1, "cached next and completion");
+const returning = forward();
+returning.next();
+check(returning.return("stop").value === "return:stop" && returns === 1, "forwarded return");
+
+function* withFinally() { try { yield 1; } finally { yield 2; } }
+const closing = withFinally();
+closing.next();
+check(closing.return(3).value === 2, "return may suspend in finally");
+const end = closing.next();
+check(end.done && end.value === 3, "pending return is preserved");
+console.log("yield star ok");
+"#),
+    );
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--jit=on", "--jit-hotloop=4"][..],
+    ] {
+        assert_eq!(run_ok(flags, &script).0, "yield star ok\n");
+    }
 }
 
 #[test]
