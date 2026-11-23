@@ -70,6 +70,10 @@ pub(super) fn record(
         return Ok(false);
     }
 
+    if matches!(leaf, JsLeaf::StringPadStart | JsLeaf::StringPadEnd) {
+        rec.begin_run()?;
+    }
+
     // A same-named native from another module does not qualify, and this guard fixes both
     // the operation and any bound receiver. All helper refusals happen before any effect.
     let target = value_ref(rec, callee_slot)?;

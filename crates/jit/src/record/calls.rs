@@ -2471,6 +2471,14 @@ const fn refused(why: &'static str) -> RecResult<()> {
     Err(Abort(why))
 }
 
+/// The exact builtin `String` conversion, with no user-defined coercion.
+pub(super) fn string_conversion(rec: &Recorder, callee: Value, arg: usize) -> Option<Gc<Type>> {
+    let class = Gc::<Type>::downcast(callee)?;
+    (vm::js_runtime::builtin_string_conversion(runtime(rec), class)
+        && vm::js_runtime::js_leaf_primitive(rec.value(arg)))
+    .then_some(class)
+}
+
 /// A call of `callee` (in slot `callee_slot`) with the arguments in slots `args`: a leaf
 /// when it is one for these arguments, an instance's Python `__call__` inlined, else
 /// [`other_call`].
@@ -2484,10 +2492,9 @@ fn call_leaf(
     // String(x) on a guarded primitive has the same conversion as a template field.
     // Avoid an interpreter call barrier, so a later length-only template can be sunk.
     if insn.op == Op::CALL && args.len() == 1
-        && let Some(class) = Gc::<Type>::downcast(callee)
-        && vm::js_runtime::builtin_string_conversion(runtime(rec), class)
-        && vm::js_runtime::js_leaf_primitive(rec.value(args.start))
+        && let Some(class) = string_conversion(rec, callee, args.start)
     {
+        rec.begin_run()?;
         let target = value_ref(rec, callee_slot)?;
         guard_identity(rec, target, callee)?;
         guard_constructor_class(rec, class)?;

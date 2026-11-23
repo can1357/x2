@@ -64,6 +64,21 @@ const SEPARATORS: [u32; 2] = [44, 95];
 /// The word of an empty spec for an int: `d`, a space fill and nothing else.
 const PLAIN_INT: u64 = (CLASS_INT << CLASS_SHIFT) | (1 << KIND_SHIFT) | (32 << FILL_SHIFT);
 
+/// A template field with an immediate integer or exact string operand and optional
+/// `padStart`/`padEnd` using a single non-surrogate UTF-16 code unit.
+pub fn js_template_word(integer: bool, width: usize, fill: u32, at_start: bool) -> Option<u64> {
+    if width > WIDTH_MAX || fill > 0xffff || matches!(fill, 0xd800..=0xdfff) {
+        return None;
+    }
+    let (class, kind) = if integer { (CLASS_INT, 1) } else { (CLASS_STR, 13) };
+    let align = if at_start { 2 } else { 1 };
+    Some((class << CLASS_SHIFT)
+        | (kind << KIND_SHIFT)
+        | (align << ALIGN_SHIFT)
+        | (u64::from(fill) << FILL_SHIFT)
+        | ((width as u64) << WIDTH_SHIFT))
+}
+
 /// The bytes of a number's text kept on the native stack; longer texts take a heap buffer.
 const INLINE_TEXT: usize = 96;
 /// The largest digit buffer [`float`] keeps for the next call.
@@ -440,11 +455,14 @@ enum Piece {
 
 /// `BUILD_STR` by a plan, with one allocation; `None` when the plan or a value is malformed.
 ///
-/// Each item is an exact str (copied), `None` (the next of `values`, an
-/// exact str), or two ints holding the high and low halves of a compact word (the next of
-/// `values` formatted by it, laid out in place); one allocation (fields the plan cannot lay
-/// out make their own string first). `None` when the plan or a value is malformed.
+/// Each item is an exact str, `None` (the next exact str operand), or two ints holding
+/// halves of a compact word (the next operand formatted by it). A leading `undefined`
+/// selects JS template semantics for these items, including UTF-16 padding and joining.
+/// Python fields that cannot be laid out in place make their own string first.
 pub fn build_plan(rt: &mut Rt, items: &[Value], values: &[Value]) -> Option<PyResult<Value>> {
+    if let Some((&Value::UNDEFINED, items)) = items.split_first() {
+        return build_js_plan(rt, items, values);
+    }
     let mut pieces = [const { MaybeUninit::<Piece>::uninit() }; PLAN_PIECES];
     let mut count = 0;
     let mut arena = [0_u8; PLAN_TEXT];
@@ -482,6 +500,193 @@ pub fn build_plan(rt: &mut Rt, items: &[Value], values: &[Value]) -> Option<PyRe
     // SAFETY: the first `count` pieces were written above.
     let pieces = unsafe { slice::from_raw_parts(pieces.as_ptr().cast::<Piece>(), count) };
     Some(join_pieces(rt, pieces, &arena))
+}
+
+#[derive(Clone, Copy)]
+enum JsField {
+    Text(Gc<Str>),
+    Int(i64),
+}
+
+#[derive(Clone, Copy)]
+struct JsPiece {
+    field: JsField,
+    count: usize,
+    units: usize,
+    left: usize,
+    right: usize,
+    fill: u32,
+}
+
+struct JsPieces<'a> {
+    items: slice::Iter<'a, Value>,
+    values: slice::Iter<'a, Value>,
+}
+
+impl<'a> JsPieces<'a> {
+    fn new(items: &'a [Value], values: &'a [Value]) -> Self {
+        Self { items: items.iter(), values: values.iter() }
+    }
+
+    fn piece(&mut self, item: Value) -> Option<JsPiece> {
+        let (value, width, fill, at_start) = if item.is_none() {
+            (*self.values.next()?, 0, 0, false)
+        } else if item.is_int() {
+            let low = *self.items.next()?;
+            if !low.is_int() {
+                return None;
+            }
+            let word = ((item.as_int() as u64) << 32) | (low.as_int() as u64 & 0xffff_ffff);
+            let value = *self.values.next()?;
+            let width = ((word >> WIDTH_SHIFT) & WIDTH_MAX as u64) as usize;
+            let fill = ((word >> FILL_SHIFT) & 0x1f_ffff) as u32;
+            let at_start = (word >> ALIGN_SHIFT) & 7 == 2;
+            if js_template_word(value.is_int(), width, fill, at_start)? != word {
+                return None;
+            }
+            (value, width, fill, at_start)
+        } else {
+            (item, 0, 0, false)
+        };
+        let (field, count, units) = if item.is_int() && value.is_int() {
+            let number = value.as_int();
+            let count = number.unsigned_abs().checked_ilog10().unwrap_or(0) as usize
+                + 1 + usize::from(number < 0);
+            (JsField::Int(number), count, count)
+        } else {
+            let text = Gc::<Str>::exact(value)?;
+            (JsField::Text(text), string::len(text), string::utf16_len(text))
+        };
+        let pad = width.saturating_sub(units);
+        let (left, right) = if at_start { (pad, 0) } else { (0, pad) };
+        Some(JsPiece { field, count, units: units + pad, left, right, fill })
+    }
+}
+
+impl Iterator for JsPieces<'_> {
+    type Item = Option<JsPiece>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = *self.items.next()?;
+        Some(self.piece(item))
+    }
+}
+
+impl JsPiece {
+    fn for_each_point(self, mut point: impl FnMut(u32)) {
+        repeat_n(self.fill, self.left).for_each(&mut point);
+        match self.field {
+            JsField::Text(text) => string::code_points(text).for_each(&mut point),
+            JsField::Int(n) => {
+                if n < 0 {
+                    point(u32::from(b'-'));
+                }
+                let mut buf = [0; 20];
+                for &byte in magnitude_ascii(n.unsigned_abs(), &mut buf) {
+                    point(u32::from(byte));
+                }
+            }
+        }
+        repeat_n(self.fill, self.right).for_each(point);
+    }
+
+    fn write(self, result: Gc<Str>, at: usize) {
+        string::fill_point(result, at, self.fill, self.left);
+        let start = at + self.left;
+        match self.field {
+            JsField::Text(text) => string::copy_into(result, start, text),
+            JsField::Int(n) => {
+                let mut buf = [0; 20];
+                let digits = magnitude_ascii(n.unsigned_abs(), &mut buf).len();
+                let first = buf.len() - self.count;
+                if n < 0 {
+                    debug_assert_eq!(digits + 1, self.count);
+                    buf[first] = b'-';
+                }
+                string::write_ascii(result, start, &buf[first..]);
+            }
+        }
+        string::fill_point(result, start + self.count, self.fill, self.right);
+    }
+}
+
+/// Materialization and exit reconstruction share the same JS template layout.
+/// Ordinary fields write directly into the result. Only wide text can need joining:
+/// across field boundaries, or within a padded field received through Python interop.
+fn build_js_plan(rt: &mut Rt, items: &[Value], values: &[Value]) -> Option<PyResult<Value>> {
+    let mut pieces = [const { MaybeUninit::<JsPiece>::uninit() }; PLAN_PIECES];
+    let mut count = 0;
+    let mut length = 0_usize;
+    let mut maximum = 0;
+    let mut trailing_high = false;
+    let mut joins = false;
+    let mut normalizes_pad = false;
+    for piece in JsPieces::new(items, values) {
+        let piece = piece?;
+        let slot = pieces.get_mut(count)?;
+        if piece.units == 0 {
+            continue;
+        }
+        if let JsField::Text(text) = piece.field {
+            maximum = maximum.max(string::maximum_for(text));
+            if piece.count != 0 && string::unit_width(text) > 1 {
+                joins |= trailing_high && piece.left == 0
+                    && matches!(string::code_point_at(text, 0), 0xdc00..=0xdfff);
+                trailing_high = piece.right == 0
+                    && matches!(string::code_point_at(text, piece.count - 1), 0xd800..=0xdbff);
+                if !normalizes_pad && piece.left + piece.right != 0 {
+                    let mut high = false;
+                    normalizes_pad = string::code_points(text).any(|point| {
+                        let join = high && matches!(point, 0xdc00..=0xdfff);
+                        high = matches!(point, 0xd800..=0xdbff);
+                        join
+                    });
+                }
+            } else {
+                trailing_high = false;
+            }
+        } else {
+            trailing_high = false;
+        }
+        if piece.left + piece.right != 0 {
+            maximum = maximum.max(piece.fill);
+        }
+        length = length.checked_add(piece.left + piece.count + piece.right)?;
+        slot.write(piece);
+        count += 1;
+    }
+    // SAFETY: the first `count` pieces were initialized above.
+    let pieces = unsafe { slice::from_raw_parts(pieces.as_ptr().cast::<JsPiece>(), count) };
+    if joins || normalizes_pad {
+        let mut points: Vec<u32> = Vec::with_capacity(length);
+        for &piece in pieces {
+            let start = points.len();
+            piece.for_each_point(|point| {
+                if matches!(point, 0xdc00..=0xdfff)
+                    && (joins || (piece.left + piece.right != 0 && points.len() > start))
+                    && let Some(last @ 0xd800..=0xdbff) = points.last_mut()
+                {
+                    *last = 0x10000 + ((*last - 0xd800) << 10) + (point - 0xdc00);
+                } else {
+                    points.push(point);
+                }
+            });
+        }
+        return Some(string::from_code_points(rt, &points));
+    }
+    if length == 0 {
+        return Some(Ok(rt.shared.get_mut().consts.empty_str));
+    }
+    let result = match string::unfilled_allocation(rt, length, maximum) {
+        Ok(result) => result,
+        Err(raised) => return Some(Err(raised)),
+    };
+    let mut at = 0;
+    for &piece in pieces {
+        piece.write(result, at);
+        at += piece.left + piece.count + piece.right;
+    }
+    Some(Ok(result.value(rt)))
 }
 
 /// A compact plan laid out without allocating a Python object. Text pieces still
@@ -630,9 +835,16 @@ pub const fn length_kind(word: u64) -> Option<Kind> {
     }
 }
 
-/// Code-point length of a compact plan without producing field text. `None` asks the caller
-/// to run ordinary formatting (including its exceptions); no conversion or Python runs.
+/// Length of a compact plan without producing field text: code points for Python, UTF-16
+/// units for a JS template. `None` asks the caller to replay ordinary formatting.
 pub fn plan_length(rt: &Rt, items: &[Value], values: &[Value]) -> Option<usize> {
+    if let Some((&Value::UNDEFINED, items)) = items.split_first() {
+        let mut length = 0_usize;
+        for piece in JsPieces::new(items, values) {
+            length = length.checked_add(piece?.units)?;
+        }
+        return (length <= Value::INT_MAX as usize).then_some(length);
+    }
     let mut items = items.iter().copied();
     let mut values = values.iter().copied();
     let mut length = 0_usize;

@@ -59,7 +59,7 @@ use abi::{
     CALLER_BASE_SLOT, CallerBase, Ctl, FRAME_HEADER_SLOTS, FUNC_SLOT, FrameInfo, FrameKind,
     FrameRet, INFO_SLOT, Ins, Kind, Op, Operands, RET_SLOT, Role, St, Thread, Value, Wide,
 };
-use compiler::opflags::{RAISE_EXC, RAISE_JS, YIELD_DELEGATED};
+use compiler::opflags::{JS_UNARY_TOSTRING, RAISE_EXC, RAISE_JS, YIELD_DELEGATED};
 use compiler::{CodeFlags, ExceptionEntry, LiveSets};
 use gc::Roots;
 use objects::Gc;
@@ -1668,6 +1668,12 @@ impl Recorder {
     /// True when `insn` keeps a pure run going: it writes only registers, from constants or
     /// exact builtin values (ints, floats, bools, `None`, strs), and jumps only forward.
     fn continues_run(&self, insn: &Insn) -> bool {
+        let primitive = vm::js_runtime::js_leaf_primitive;
+        let js = self.code.has_flags(CodeFlags::JS);
+        let name_is = |name, expected: &[u8]| {
+            objects::Gc::<objects::string::Str>::exact(name)
+                .is_some_and(|s| objects::string::narrow_units(&s) == Some(expected))
+        };
         let builtin = |slot: usize| {
             matches!(
                 self.value(slot).kind(),
@@ -1678,6 +1684,27 @@ impl Recorder {
             Op::LOAD_CONST | Op::LOAD_SMALLINT | Op::LOAD_NONE | Op::LOAD_BOOL | Op::MOVE => true,
             Op::JMP => insn.target() > insn.pc,
             Op::BR_TRUE | Op::BR_FALSE => insn.target() > insn.pc && builtin(insn.a),
+            Op::JS_UNARY => insn.c == JS_UNARY_TOSTRING as usize && primitive(self.value(insn.b)),
+            Op::JS_BINOP => primitive(self.value(insn.b)) && primitive(self.value(insn.c)),
+            Op::JS_BINOP_K => {
+                primitive(self.value(insn.b))
+                    && self.code.consts().get(insn.c).copied().is_some_and(primitive)
+            }
+            Op::JS_BR_TRUTHY => insn.target() > insn.pc && primitive(self.value(insn.a)),
+            Op::LOAD_GLOBAL if js => self.code.global_sites().get(insn.d as usize)
+                .is_some_and(|site| name_is(site.name, b"String")),
+            Op::JS_LOAD_METHOD => self.value(insn.b).is_str()
+                && self.code.attr_sites().get(insn.c)
+                    .is_some_and(|site| name_is(site.name, b"padStart") || name_is(site.name, b"padEnd")),
+            Op::CALL if js => insn.c == 1 && insn.b.checked_sub(2)
+                .is_some_and(|callee| calls::string_conversion(self, self.value(callee), insn.b).is_some()),
+            Op::CALL_METHOD if js => self.value(insn.b).is_str()
+                && insn.b.checked_sub(2).is_some_and(|callee| {
+                    matches!(
+                        vm::js_runtime::JsLeaf::of(self.value(callee)),
+                        Some(vm::js_runtime::JsLeaf::StringPadStart | vm::js_runtime::JsLeaf::StringPadEnd)
+                    )
+                }),
             Op::ADDVV
             | Op::SUBVV
             | Op::MULVV

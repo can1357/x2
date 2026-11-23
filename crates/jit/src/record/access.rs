@@ -15,7 +15,7 @@ use objects::instance::Instance;
 use objects::list::{self, List};
 use objects::string::Str;
 use objects::tuple::{self, Tuple};
-use objects::{BuiltinType, Gc, Rt, Slot, Type, TypeFlags, instance, set};
+use objects::{BuiltinType, Gc, Rt, Slot, Type, TypeFlags, format, instance, set};
 use vm::code::AttrCache;
 use vm::function::frame_function;
 use vm::generator::GenState;
@@ -3644,16 +3644,21 @@ fn build_str_parts(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     for slot in insn.b..insn.b + insn.c {
         parts.push(rec.get(slot)?);
     }
+    let js = rec.code().has_flags(CodeFlags::JS);
     if let [only] = parts[..] {
+        if js {
+            rec.end_run();
+        }
         rec.set(insn.a, only);
         return Ok(());
     }
-    let plan = plan_parts(rec, insn, &parts)?;
+    let plan = plan_parts(rec, insn, &parts, js)?;
     let formats = plan.iter().any(|part| matches!(part, PlanPart::Format(..)));
-    // A JS template literal joins surrogate pairs across parts, which only `str_build` does.
-    let js = rec.code().has_flags(CodeFlags::JS);
-    if formats || (!js && parts.len() > 4 && parts.iter().any(|part| part.is_const())) {
-        let text = build_planned(rec, &plan)?;
+    if formats || parts.len() > 4 && parts.iter().any(|part| part.is_const()) {
+        let text = build_planned(rec, &plan, js)?;
+        if js {
+            rec.end_run();
+        }
         rec.set(insn.a, text);
         return Ok(());
     }
@@ -3668,6 +3673,9 @@ fn build_str_parts(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         step.extend_from_slice(next);
         text = str_build(rec, &step, true)?;
         rest = tail;
+    }
+    if js {
+        rec.end_run();
     }
     rec.set(insn.a, text);
     Ok(())
@@ -3684,16 +3692,20 @@ enum PlanPart {
     Format(IrRef, u64),
 }
 
-/// The parts of a `BUILD_STR` (the typed `str` refs `parts`, registers from B) for a plan: a
-/// part `format_spec` made in the pure run going on, used by nothing else, becomes its
-/// operand and word, and that call is dropped (the run's snapshots predate it).
-fn plan_parts(rec: &mut Recorder, insn: &Insn, parts: &[IrRef]) -> RecResult<Vec<PlanPart>> {
+/// A field produced in the current pure run and used only by this template becomes its
+/// operand and format word. The run's snapshots predate any producer we drop.
+fn plan_parts(rec: &mut Recorder, insn: &Insn, parts: &[IrRef], js: bool) -> RecResult<Vec<PlanPart>> {
     let start = rec.run_start();
     let mut plan = Vec::with_capacity(parts.len());
     for (index, &part) in parts.iter().enumerate() {
         let slot = insn.b + index;
         if part.is_const() {
             plan.push(PlanPart::Const(rec.value(slot)));
+            continue;
+        }
+        if js {
+            let fused = start.and_then(|start| fuse_js_field(rec, insn, parts, &plan, part, start));
+            plan.push(fused.unwrap_or(PlanPart::Arg(part)));
             continue;
         }
         let fused = start.and_then(|start| fusible_format(rec, part, start));
@@ -3758,15 +3770,173 @@ fn fusible_format(
     Some((IrRef(args.op1), word, [errchk?, part, call, carg]))
 }
 
+/// Match an exact JS conversion and, optionally, a constant-width pad on top of it.
+/// Do not remove a producer if another field, a live slot, an instruction or a snapshot
+/// still needs it. The property and callee guards are deliberately not part of the chain.
+fn fuse_js_field(
+    rec: &mut Recorder,
+    insn: &Insn,
+    parts: &[IrRef],
+    previous: &[PlanPart],
+    part: IrRef,
+    start: IrRef,
+) -> Option<PlanPart> {
+    if parts.iter().filter(|&&r| r == part).count() != 1 {
+        return None;
+    }
+    let private = |refs: &[IrRef]| {
+        !previous.iter().any(|p| match *p {
+            PlanPart::Arg(r) | PlanPart::Format(r, _) => refs.contains(&r),
+            PlanPart::Const(_) => false,
+        }) && js_field_private(rec, insn, parts, part, start, refs)
+    };
+    let mut dropped = [IrRef::NONE_OPERAND; 11];
+    let (operand, word, n) = {
+        let ir = &rec.ir;
+        let (call, called) = js_string_call(ir, part, start)?;
+        let (operand, word, n) = if called.op2 == helpers::natives::JS_LEAF.0 {
+            let tail = called.ref1();
+            let fill = ir.ins(tail);
+            let width = ir.ins(fill.ref1());
+            let recv = ir.ins(width.ref1());
+            if [fill, width, recv].iter().any(|cell| cell.op() != IrOp::CARG) {
+                return None;
+            }
+            let selector = ir.const_raw(recv.ref1())?;
+            let at_start = match selector {
+                k if k == JsLeaf::StringPadStart as u64 => true,
+                k if k == JsLeaf::StringPadEnd as u64 => false,
+                _ => return None,
+            };
+            let width_value = Value::from_bits(ir.const_bits(width.ref2())?);
+            if !width_value.is_int() {
+                return None;
+            }
+            let target = usize::try_from(width_value.as_int()).ok()?;
+            let fill_value = Value::from_bits(ir.const_bits(fill.ref2())?);
+            let point = if fill_value.is_undefined() {
+                u32::from(b' ')
+            } else {
+                let text = Gc::<Str>::exact(fill_value)?;
+                objects::string::single_code_point(text)?
+            };
+            let refusal = IrRef(call.0 + 2);
+            let guard = ir.ins(refusal);
+            if guard.op() != IrOp::NE
+                || guard.ref1() != call
+                || ir.const_bits(guard.ref2()) != Some(Value::UNBOUND.to_bits())
+            {
+                return None;
+            }
+
+            let receiver = recv.ref2();
+            dropped[..7].copy_from_slice(&[
+                part, call, IrRef(call.0 + 1), refusal, tail, fill.ref1(), width.ref1(),
+            ]);
+            if let Some((number, conversion)) = js_int_conversion(ir, receiver, start) {
+                dropped[7..].copy_from_slice(&conversion);
+                if private(&dropped) {
+                    let word = format::js_template_word(true, target, point, at_start)?;
+                    (number, word, dropped.len())
+                } else {
+                    let word = format::js_template_word(false, target, point, at_start)?;
+                    (receiver, word, 7)
+                }
+            } else {
+                let word = format::js_template_word(false, target, point, at_start)?;
+                (receiver, word, 7)
+            }
+        } else {
+            let (number, conversion) = js_int_conversion(ir, part, start)?;
+            dropped[..4].copy_from_slice(&conversion);
+            let word = format::js_template_word(true, 0, u32::from(b' '), false)?;
+            (number, word, conversion.len())
+        };
+        if n == 7 && ir.ty(operand).base() != IrType::STR {
+            return None;
+        }
+        (operand, word, n)
+    };
+    let dropped = &dropped[..n];
+    if !private(dropped) {
+        return None;
+    }
+    for &r in dropped {
+        rec.ir().nop(r);
+    }
+    for slot in &mut rec.slots {
+        if dropped.contains(slot) {
+            *slot = IrRef::NONE_OPERAND;
+        }
+    }
+    Some(PlanPart::Format(operand, word))
+}
+
+fn js_string_call(ir: &IrBuf, part: IrRef, start: IrRef) -> Option<(IrRef, crate::ir::IrIns)> {
+    if part < start || ir.op(part) != IrOp::UNBOX || ir.ty(part).base() != IrType::STR {
+        return None;
+    }
+    let call = ir.ins(part).ref1();
+    let called = ir.ins(call);
+    let check = IrRef(call.0 + 1);
+    (call >= start
+        && called.op() == IrOp::CALLA
+        && ir.op(check) == IrOp::ERRCHK
+        && ir.ins(check).ref1() == call)
+        .then_some((call, called))
+}
+
+fn js_int_conversion(ir: &IrBuf, part: IrRef, start: IrRef) -> Option<(IrRef, [IrRef; 4])> {
+    let (call, called) = js_string_call(ir, part, start)?;
+    let boxed = called.ref1();
+    if called.op2 != helpers::JS_TO_STRING.0 || boxed < start || ir.op(boxed) != IrOp::BOX {
+        return None;
+    }
+    let number = ir.ins(boxed).ref1();
+    (ir.ty(number).base() == IrType::INT).then_some((number, [part, call, IrRef(call.0 + 1), boxed]))
+}
+
+fn js_field_private(
+    rec: &Recorder,
+    insn: &Insn,
+    parts: &[IrRef],
+    part: IrRef,
+    start: IrRef,
+    dropped: &[IrRef],
+) -> bool {
+    let ir = &rec.ir;
+    let live = rec.live.index_of(insn.next);
+    !parts.iter().any(|r| *r != part && dropped.contains(r))
+        && !rec.slots[rec.baseslot..].iter().enumerate().any(|(slot, r)| {
+            slot != insn.a
+                && dropped.contains(r)
+                && live.map_or(slot < rec.code().live_top(insn.next), |row| {
+                    rec.live.contains(row, slot as u32)
+                })
+        })
+        && !ir.inst_refs().filter(|&r| r >= start && !dropped.contains(&r)).any(|r| {
+            let i = ir.ins(r);
+            let info = i.op().info();
+            (info.op1 == Operand::Ref && dropped.contains(&i.ref1()))
+                || (info.op2 == Operand::Ref && dropped.contains(&i.ref2()))
+        })
+        && !(0..ir.snaps().len() as u32).any(|n| {
+            ir.snap_entries(n).iter().any(|entry| dropped.contains(&entry.value()))
+        })
+}
+
 /// `BUILD_STR` by `str_plan` steps over `parts`, each taking up to four refs (the text so
 /// far first) and the constant strs and words among them, one allocation each.
-fn build_planned(rec: &mut Recorder, parts: &[PlanPart]) -> RecResult<IrRef> {
+fn build_planned(rec: &mut Recorder, parts: &[PlanPart], js: bool) -> RecResult<IrRef> {
     let half = |bits: u64| Value::int((bits & 0xffff_ffff) as i64).ok_or(Abort("format word"));
     let mut text = None;
     let mut index = 0;
     while index < parts.len() {
         let mut items = Vec::with_capacity(helpers::STR_PLAN_ITEMS);
         let mut args = Vec::with_capacity(4);
+        if js {
+            items.push(Value::UNDEFINED);
+        }
         if let Some(prefix) = text {
             items.push(Value::NONE);
             args.push(prefix);

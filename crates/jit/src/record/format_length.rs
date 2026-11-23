@@ -18,7 +18,8 @@ fn supported(ir: &IrBuf, chain: IrRef) -> Option<()> {
     let [plan, args @ ..] = crate::ir::sunk::format_args(ir, chain)?;
     let plan = Gc::<Tuple>::exact(Value::from_bits(ir.const_bits(plan)?))?;
     let mut args = args.iter();
-    let mut items = tuple::as_slice(&plan).iter().copied();
+    let items = tuple::as_slice(&plan);
+    let mut items = items[usize::from(js_items(items))..].iter().copied();
     while let Some(item) = items.next() {
         if Gc::<Str>::exact(item).is_some() {
             continue;
@@ -49,12 +50,17 @@ fn is_js_length(ins: IrIns) -> bool {
     ins.op() == IrOp::CALLN && ins.op2 == helpers::members::JS_UTF16_LEN.0
 }
 
-/// Only literal text and identity string fields (no Python conversion or format spec).
+fn js_items(items: &[Value]) -> bool {
+    items.first().is_some_and(|v| v.is_undefined())
+}
+
+/// A template plan tagged for JS UTF-16 length and reconstruction.
 pub(super) fn is_js_plan(ir: &IrBuf, text: IrRef) -> bool {
     let Some(call) = plan_source(ir, text) else { return false };
     let Some([plan, ..]) = crate::ir::sunk::format_args(ir, ir.ins(call).ref1()) else { return false };
-    ir.const_bits(plan).and_then(|bits| Gc::<Tuple>::exact(Value::from_bits(bits)))
-        .is_some_and(|items| tuple::as_slice(&items).iter().all(|&v| v.is_none() || Gc::<Str>::exact(v).is_some()))
+    ir.const_bits(plan)
+        .and_then(|bits| Gc::<Tuple>::exact(Value::from_bits(bits)))
+        .is_some_and(|items| js_items(tuple::as_slice(&items)))
 }
 
 fn uses(ins: IrIns, r: IrRef) -> bool {
@@ -73,9 +79,7 @@ fn plan_source(ir: &IrBuf, text: IrRef) -> Option<IrRef> {
 }
 
 pub(super) fn is_plan_string(ir: &IrBuf, text: IrRef) -> bool {
-    plan_source(ir, text)
-        .and_then(|call| sink_args(ir, call))
-        .is_some()
+    !is_js_plan(ir, text) && plan_source(ir, text).and_then(|call| sink_args(ir, call)).is_some()
 }
 
 /// The length of the `str_plan` text `text` computed inline, when its plan holds only text
@@ -152,13 +156,16 @@ fn candidate(ir: &IrBuf, text: IrRef, sink_use: Option<IrRef>) -> Option<Candida
     let call = plan_source(ir, text)?;
     let build = ir.ins(call);
     supported(ir, build.ref1())?;
+    let js_plan = is_js_plan(ir, text);
+    if js_plan && sink_use.is_some() {
+        return None;
+    }
     let err = IrRef(call.0 + 1);
     if ir.op(err) != IrOp::ERRCHK {
         return None;
     }
     let mut refused = None;
     let mut lengths = Vec::new();
-    let mut js = None;
     for r in (call.0 + 1..ir.nins().0).map(IrRef) {
         let ins = ir.ins(r);
         if uses(ins, call) && r != err && r != text {
@@ -175,10 +182,9 @@ fn candidate(ir: &IrBuf, text: IrRef, sink_use: Option<IrRef>) -> Option<Candida
             }
         }
         if uses(ins, text) && Some(r) != sink_use {
-            if sink_use.is_some() || !(is_length(ins) || is_js_length(ins)) {
+            if sink_use.is_some() || !(if js_plan { is_js_length(ins) } else { is_length(ins) }) {
                 return None;
             }
-            if js.replace(is_js_length(ins)).is_some_and(|previous| previous != is_js_length(ins)) { return None; }
             lengths.push(r);
         }
     }

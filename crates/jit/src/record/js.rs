@@ -1048,6 +1048,9 @@ fn unary(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             else {
                 return generic::callg(rec, insn);
             };
+            if value.is_int() {
+                rec.begin_run()?;
+            }
             let Some(x) = guard_type(rec, Operand::reg(insn.b), t)? else {
                 return generic::callg(rec, insn);
             };

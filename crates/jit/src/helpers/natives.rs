@@ -46,7 +46,7 @@ super::js_helpers!(natives;
     JS_PRIMITIVE_NUMBER => ("js_primitive_number", primitive_number, &[TH, VL], IrType::VAL, ALLOC_RAISE),
     /// Literal JS split count on a narrow subject, or -1 to replay the ordinary call.
     JS_SPLIT_LENGTH => ("js_split_length", split_length, &[VL, VL], IrType::I64, Effects::PURE),
-    /// UTF-16 length of a plain concatenation plan, refusing allocation observers.
+    /// UTF-16 length of a template plan, refusing allocation observers.
     JS_PLAN_LENGTH => ("js_plan_length", plan_length, &[TH, VL, VL, VL, VL, VL], IrType::I64, Effects::LOAD),
 );
 
@@ -154,17 +154,12 @@ extern "C" fn split_length(receiver: Value, separator: Value) -> i64 {
 }
 
 unsafe extern "C" fn plan_length(th: *mut Thread, plan: Value, p0: Value, p1: Value, p2: Value, p3: Value) -> i64 {
-    use objects::string::{self, Str};
     // SAFETY: the trace owns the running thread.
-    if unsafe { runtime(th) }.heap().alloc_observed() || vm::tracemalloc::is_tracing() { return -1; }
-    let Some(plan) = Gc::<Tuple>::exact(plan) else { return -1 };
-    let mut args = [p0, p1, p2, p3].into_iter();
-    let mut length = 0i64;
-    for &item in tuple::as_slice(&plan) {
-        let value = if item.is_none() { let Some(value) = args.next() else { return -1 }; value } else { item };
-        let Some(text) = Gc::<Str>::exact(value) else { return -1 };
-        let Some(next) = length.checked_add(string::utf16_len(text) as i64) else { return -1 };
-        length = next;
+    let rt = unsafe { runtime(th) };
+    if rt.heap().alloc_observed() || vm::tracemalloc::is_tracing() {
+        return -1;
     }
-    length
+    let Some(plan) = Gc::<Tuple>::exact(plan) else { return -1 };
+    objects::format::plan_length(rt, tuple::as_slice(&plan), &[p0, p1, p2, p3])
+        .map_or(-1, |len| len as i64)
 }
