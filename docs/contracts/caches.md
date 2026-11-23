@@ -183,7 +183,13 @@ instances, Python objects) takes `js_load_method_slow`'s Python tail, which stag
 descriptor found on the type, a native one included, as `(descriptor, receiver)` without a
 bound method (`attrs::unbound_method`, shared with Python's `LOAD_METHOD` slow path); the
 site caches the same `MethodPlan::Method` (`Plan::Method`, hit `attrs::method_hit`: type
-version and instance-shadow check).
+version and instance-shadow check). Exact arrays, strings and dicts, and the receiver kinds
+whose lookup starts at a fixed native prototype (`BuiltinReceiver`: any generator at
+`Generator.prototype`, a number or big int at `Number.prototype`), cache a prototype hit
+(`Plan::Prototype`, the hit re-checking the receiver's kind and the prototype's guard). A
+prototype with descriptor metadata (non-enumerable methods, a `[[Prototype]]` override) is
+guarded by its keys version, which an accessor poisons, for an own hit only; a miss through
+it takes the slow path.
 
 **Native next bodies (`ITER_NEXT_NATIVE` c2).** Installed for an iterator whose next body is
 native and that no type-check-only form covers: the sequence (bytes, bytearray, wide str,

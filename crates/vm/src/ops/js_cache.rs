@@ -16,9 +16,11 @@ use crate::code::{AttrCache, Code, DictGuard, ItemCache, POLY_WAYS, SiteState};
 use crate::function::Function;
 use crate::generator::AnyGen;
 use crate::js_runtime::{
-    self, JS_ARRAY_PROTO_KEY, JS_OBJECT_PROTO_KEY, JS_PROTO_DICT_TYPE, JS_STRING_PROTO_KEY,
+    self, JS_ARRAY_PROTO_KEY, JS_GENERATOR_PROTO_KEY, JS_NUMBER_PROTO_KEY, JS_OBJECT_PROTO_KEY,
+    JS_PROTO_DICT_TYPE, JS_STRING_PROTO_KEY,
 };
 use crate::quicken::{self, SPECIALISED};
+use crate::registry::StateKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BinaryAction {
@@ -55,6 +57,44 @@ pub(super) enum ProtoStart {
     Array,
     String,
     Object(DictGuard),
+    Builtin(BuiltinReceiver),
+}
+
+/// A receiver kind whose methods `js_load_method_slow` looks up on a fixed native prototype
+/// before anything of its own: the kind alone decides where the lookup starts, so a hit
+/// re-checks only the kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BuiltinReceiver {
+    /// Any generator-family object: `Generator.prototype` (`next`, `return`, `throw`).
+    Generator,
+    /// An immediate int, a float or a big int: `Number.prototype`.
+    Number,
+}
+
+impl BuiltinReceiver {
+    /// The kind of `object`, in `js_load_method_slow`'s order; `None` for any other value.
+    #[inline(always)]
+    fn of(object: Value) -> Option<Self> {
+        if object.is_int() || object.is_float() || object.is_bigint() {
+            Some(Self::Number)
+        } else if AnyGen::downcast(object).is_some() {
+            Some(Self::Generator)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn matches(self, object: Value) -> bool {
+        Self::of(object) == Some(self)
+    }
+
+    fn prototype_key(self) -> &'static StateKey {
+        match self {
+            Self::Generator => &JS_GENERATOR_PROTO_KEY,
+            Self::Number => &JS_NUMBER_PROTO_KEY,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,19 +280,40 @@ fn js_dict_guard(rt: &mut Rt, map: Gc<Dict>) -> Option<DictGuard> {
     DictGuard::new(rt, map)
 }
 
+/// The guard of an own entry of a native prototype: a metadata-free dict as
+/// [`js_dict_guard`] guards it. Descriptor-bearing storage (non-enumerable methods, a
+/// `[[Prototype]]` override) is pinned by its keys version, which installing an accessor
+/// poisons (`dict::mark_accessor`): a hit is then always a raw data read, and an own hit
+/// never consults the `[[Prototype]]`.
+fn own_entry_guard(rt: &mut Rt, map: Gc<Dict>) -> Option<DictGuard> {
+    if dict::metadata(map).is_none() {
+        return DictGuard::new(rt, map);
+    }
+    if map.shape.get() != 0 {
+        return None;
+    }
+    let version = dict::keys_version(rt, map);
+    (version != 0).then_some(DictGuard::Keys(version))
+}
+
 fn probe_proto(rt: &mut Rt, start: ProtoStart, key: Value) -> Option<Plan> {
     let first_key = match start {
         ProtoStart::Array => &JS_ARRAY_PROTO_KEY,
         ProtoStart::String => &JS_STRING_PROTO_KEY,
         ProtoStart::Object(_) => &JS_OBJECT_PROTO_KEY,
+        ProtoStart::Builtin(kind) => kind.prototype_key(),
     };
     let first = js_runtime::state_rt(rt, first_key);
     let storage = Gc::<Dict>::exact(first)?;
-    let guard = js_dict_guard(rt, storage)?;
+    let guard = own_entry_guard(rt, storage)?;
     Gc::<Str>::exact(key)?;
     let (prior, owner) = if let Some(index) = dict::find_fast(rt, storage, key)? {
         (None, Prototype { owner: first, guard, index: u32::try_from(index).ok()? })
     } else {
+        // A miss goes on along the `[[Prototype]]`, which descriptor metadata may override.
+        if dict::metadata(storage).is_some() {
+            return None;
+        }
         let object = js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY);
         if object == first {
             return None;
@@ -272,6 +333,9 @@ fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoSta
     {
         // Numeric indices and length on these receivers can take precedence over the prototype.
         return None;
+    }
+    if let Some(kind) = BuiltinReceiver::of(object) {
+        return Some(ProtoStart::Builtin(kind));
     }
     if object.is_list() {
         Some(ProtoStart::Array)
@@ -492,6 +556,7 @@ fn method_value(rt: &Rt, plan: &Plan, object: Value) -> Option<(Value, Value)> {
                 }
                 ProtoStart::String if !object.is_str() => return None,
                 ProtoStart::Object(guard) if !Gc::<Dict>::exact(object).is_some_and(|map| guard.matches(map)) => return None,
+                ProtoStart::Builtin(kind) if !kind.matches(object) => return None,
                 _ => {}
             }
             if let Some(prior) = prior
