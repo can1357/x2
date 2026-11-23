@@ -148,7 +148,7 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         if insn.op != Op::CALL {
             return refused("call into Python: call form");
         }
-        return inline_python(rec, insn, callee_slot, callee, insn.b, insn.c);
+        return inline_python(rec, insn, callee_slot, callee, insn.b, insn.c, false);
     }
     if let Some(method) = Gc::<BoundMethod>::downcast(callee)
         && Gc::<Function>::exact(method.function()).is_some()
@@ -265,7 +265,7 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let no_self = receiver.is_no_self();
         let window = insn.b + usize::from(no_self);
         let given = insn.c + usize::from(!no_self);
-        return inline_python(rec, insn, callee_slot, callee, window, given);
+        return inline_python(rec, insn, callee_slot, callee, window, given, !no_self);
     }
     if receiver.is_no_self() {
         let first = insn.b + 1;
@@ -875,6 +875,7 @@ fn inline_python(
     callee: Value,
     window: usize,
     given: usize,
+    has_receiver: bool,
 ) -> RecResult<()> {
     let Some(function) = Gc::<Function>::exact(callee) else {
         return refused("call into Python: not a function");
@@ -886,7 +887,7 @@ fn inline_python(
     guard_identity(rec, callee_ref, callee)?;
     let Some((arity, fill)) = binds_positionally(function, given) else {
         let inputs = window_refs(rec, window..window + given)?;
-        return inline_bound(rec, callee, window, &inputs, given, &[], true);
+        return inline_bound(rec, callee, window, &inputs, given, &[], true, has_receiver);
     };
     bind_defaults(rec, callee, window, given, fill)?;
     rec.push_frame(callee, window, arity)
@@ -997,6 +998,7 @@ fn bind_plan(
     npos: usize,
     names: &[Value],
     ordered: bool,
+    has_receiver: bool,
 ) -> Option<BindPlan> {
     let code = function.code();
     if function.entry().is_null()
@@ -1008,7 +1010,7 @@ fn bind_plan(
         return None;
     }
     if code.has_flags(CodeFlags::JS) {
-        return js_bind_plan(code, npos, names);
+        return js_bind_plan(code, npos, names, has_receiver);
     }
     let argcount = code.argcount();
     let total = argcount + code.kwonly();
@@ -1078,10 +1080,17 @@ fn bind_plan(
 /// The binding of a positional call of `JavaScript` code (`CodeFlags::JS`) with `npos`
 /// inputs, as `vm::call::bind_js_params` makes it: the first inputs in order, `undefined` for
 /// every missing parameter (default-value expressions run in the prologue), excess inputs
-/// dropped. `None` (the call is refused, so it runs in the interpreter) for code whose slot 0
-/// is `this` (`JS_THIS`), a rest parameter (`VARARGS`), keyword parameters or keyword inputs.
-fn js_bind_plan(code: Gc<vm::code::Code>, npos: usize, names: &[Value]) -> Option<BindPlan> {
-    if code.has_flags(CodeFlags::JS_THIS)
+/// dropped. When `JS_THIS` is set, slot 0 is `this`: a call with `has_receiver` already has
+/// `this` in `inputs[0]`; without a receiver the call is refused so the binder supplies
+/// `undefined` as `this`. Rest parameters (`VARARGS`), keyword parameters or keyword inputs
+/// are also refused.
+fn js_bind_plan(
+    code: Gc<vm::code::Code>,
+    npos: usize,
+    names: &[Value],
+    has_receiver: bool,
+) -> Option<BindPlan> {
+    if (code.has_flags(CodeFlags::JS_THIS) && (!has_receiver || npos == 0))
         || code.has_flags(CodeFlags::VARARGS)
         || code.has_flags(CodeFlags::VARKEYWORDS)
         || code.kwonly() != 0
@@ -1127,11 +1136,19 @@ fn inline_bound(
     npos: usize,
     names: &[Value],
     ordered: bool,
+    has_receiver: bool,
 ) -> RecResult<()> {
     let Some(function) = Gc::<Function>::exact(callee) else {
         return refused("call into Python: not a function");
     };
-    let Some(plan) = bind_plan(access::runtime_mut(rec), function, npos, names, ordered) else {
+    let Some(plan) = bind_plan(
+        access::runtime_mut(rec),
+        function,
+        npos,
+        names,
+        ordered,
+        has_receiver,
+    ) else {
         return refused("call into Python: binding refused");
     };
     let func = rec.kobj(callee)?;
@@ -1313,7 +1330,7 @@ fn inline_keywords(
     let npos = inputs.len() + given;
     let window = args.start;
     inputs.extend(window_refs(rec, args)?);
-    inline_bound(rec, function, window, &inputs, npos, &names, true)
+    inline_bound(rec, function, window, &inputs, npos, &names, true, false)
 }
 
 /// `CALL_EX A, B, C` (`f(*args, **kwargs)`) of an exact Python function or a bound method of
@@ -1354,7 +1371,7 @@ pub(super) fn call_ex(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let npos = inputs.len() + positional.len();
     inputs.extend(positional);
     inputs.extend(values);
-    inline_bound(rec, function, insn.b, &inputs, npos, &names, false)
+    inline_bound(rec, function, insn.b, &inputs, npos, &names, false, false)
 }
 
 /// `CALL_EX` of `Context.run(f, *args)` without a `**` pack, `f` an exact non-resumable Python
@@ -1499,7 +1516,7 @@ fn bound_call(
     let mut inputs = vec![method_receiver(rec, callee_slot, method)?];
     inputs.extend(window_refs(rec, first..first + count)?);
     let Some((arity, fill)) = binds_positionally(function, given) else {
-        return inline_bound(rec, callee, first, &inputs, given, &[], true);
+        return inline_bound(rec, callee, first, &inputs, given, &[], true, true);
     };
     for (index, input) in inputs.into_iter().enumerate() {
         rec.set(first + index, input);

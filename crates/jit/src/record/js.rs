@@ -16,13 +16,16 @@
 //!   operands' guarded types, `str_eq`, or the identity of the boxed objects.
 //! - Truth tests follow `JavaScript`: objects are always true, `NaN` and `-0` false, a str by
 //!   its length, `undefined` and `null` false.
-//! - Properties: own keys of exact dicts inline (`DPROBE`), `.length` of exact lists and of
-//!   exact strs without astral characters; elements of exact lists at non-negative int
-//!   indices (`undefined` past the end) and of exact dicts at str keys.
+//! - Properties and methods: own keys of exact dicts inline (`keys_version` / `DPROBE`),
+//!   `.length` of exact lists and of exact strs without astral characters, class-instance
+//!   attributes/methods through the Python attribute/method probe (guarded by type version and
+//!   shadow check); elements of exact lists at non-negative int indices (`undefined` past the
+//!   end) and of exact dicts at str keys.
 //!
 //! Everything else runs through `CALLG`.
 
 use abi::{CmpOp, Kind, Op, Value};
+use compiler::CodeFlags;
 use compiler::opflags::{
     JS_BR_CMP_SENSE_BIT, JS_BR_IF_TRUE, JS_OP_ADD, JS_OP_AEQ, JS_OP_ANE, JS_OP_BITAND,
     JS_OP_BITOR, JS_OP_BITXOR, JS_OP_DIV, JS_OP_GE, JS_OP_GT, JS_OP_LE, JS_OP_LT, JS_OP_MOD,
@@ -30,10 +33,12 @@ use compiler::opflags::{
     JS_UNARY_BITNOT, JS_UNARY_BOOL, JS_UNARY_NEG, JS_UNARY_NOT, JS_UNARY_POS, JS_UNARY_TOSTRING,
     JS_UNARY_TYPEOF,
 };
-use objects::Gc;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
+use objects::{Gc, Slot, Type};
+use vm::function::Function;
+use vm::generator::AnyGen;
 
 use crate::helpers;
 use crate::ir::field::Field;
@@ -204,6 +209,7 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         Op::JS_GET_PROP => get_prop(rec, insn),
         Op::JS_SET_PROP => set_prop(rec, insn),
+        Op::JS_LOAD_METHOD => load_method(rec, insn),
         Op::JS_GET_ELEM => get_elem(rec, insn),
         Op::JS_SET_ELEM => set_elem(rec, insn),
         _ => generic::callg(rec, insn),
@@ -712,6 +718,30 @@ fn is_length(name: Gc<Str>) -> bool {
     string::narrow_units(&name) == Some(b"length".as_slice())
 }
 
+/// Whether `object` resolves `JS_GET_PROP`/`JS_SET_PROP` through Python's attribute protocol
+/// (`attribute::getattr_opt` / `attribute::setattr`) rather than JS dict/array/str/primitive
+/// or generator-prototype special cases.
+fn js_uses_py_attr(object: Value) -> bool {
+    object.is_heap()
+        && !object.is_str()
+        && !object.is_bigint()
+        && Gc::<Dict>::downcast(object).is_none()
+        && Gc::<List>::exact(object).is_none()
+        && AnyGen::downcast(object).is_none()
+}
+
+/// Whether `object` is a JS callable (matches `js_runtime::is_callable`) that is not a class,
+/// in which case `JS_LOAD_METHOD` consults `Function.prototype` before Python attributes.
+fn js_checks_function_proto(rec: &Recorder, object: Value) -> bool {
+    if Gc::<Type>::downcast(object).is_some() {
+        return false;
+    }
+    object.is_func()
+        || objects::descr::native_def(object).is_some()
+        || Gc::<objects::descr::BoundMethod>::downcast(object).is_some()
+        || access::runtime(rec).type_of(object).slot(Slot::Call).is_some()
+}
+
 /// `JS_GET_PROP`: `R[A] = R[B].name`.
 fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let object = rec.value(insn.b);
@@ -727,19 +757,20 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         rec.set(insn.a, value);
         return Ok(());
     }
-    if !is_length(text) {
-        return generic::callg(rec, insn);
-    }
     if Gc::<List>::exact(object).is_some() {
+        if !is_length(text) {
+            return generic::callg(rec, insn);
+        }
         let items = rec.get(insn.b)?;
         let len = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListLen as u16)?;
         let len = i64_to_int(rec, len)?;
         rec.set(insn.a, len);
         return Ok(());
     }
-    if let Some(source) = Gc::<Str>::exact(object)
-        && string::unit_width(source) <= 2
-    {
+    if let Some(source) = Gc::<Str>::exact(object) {
+        if !is_length(text) || string::unit_width(source) > 2 {
+            return generic::callg(rec, insn);
+        }
         let r = rec.get(insn.b)?;
         let len = if let Some(known) = join::known_text(rec, r) {
             let units = i64::try_from(string::utf16_len(known)).map_err(|_| Abort("str too long"))?;
@@ -759,6 +790,9 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         rec.set(insn.a, len);
         return Ok(());
     }
+    if js_uses_py_attr(object) && access::js_load_attr(rec, insn, object)? {
+        return Ok(());
+    }
     generic::callg(rec, insn)
 }
 
@@ -769,6 +803,50 @@ fn set_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         && let Some((name, _)) = attr_name(rec, insn)
     {
         return access::dict_own_set(rec, insn, insn.b, map, name, None);
+    }
+    if js_uses_py_attr(object) && access::js_store_attr(rec, insn, object)? {
+        return Ok(());
+    }
+    generic::callg(rec, insn)
+}
+
+/// `JS_LOAD_METHOD`: `R[A] = R[B].name`, `R[A+2] = receiver | NO_SELF`.
+fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let object = rec.value(insn.b);
+    let Some((name, text)) = attr_name(rec, insn) else {
+        return generic::callg(rec, insn);
+    };
+    if let Some(map) = Gc::<Dict>::exact(object) {
+        let Some(found) = dict::get_str(map, text) else {
+            return generic::callg(rec, insn);
+        };
+        let Some(function) = Gc::<Function>::exact(found) else {
+            return generic::callg(rec, insn);
+        };
+        let value = access::dict_own_get(rec, insn.b, map, name, None)?;
+        let receiver = rec.get(insn.b)?;
+        // The own property's exact function decides whether `this` is bound (`JS_THIS` or
+        // `METHOD`) or `NO_SELF` (arrow / plain function). Guarding its identity fixes its
+        // code flags and lets the following `CALL_METHOD` inline it without re-guarding.
+        let expected = rec.kobj(found)?;
+        let unboxed = rec.emit(IrOp::UNBOX, IrType::FUNC.guarded(), value.0, 0)?;
+        rec.guard(IrOp::EQ, unboxed, expected)?;
+        let code = function.code();
+        let binds = code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD);
+        let staged_self = if binds {
+            receiver
+        } else {
+            rec.kval(Value::NO_SELF)?
+        };
+        rec.set(insn.a, expected);
+        rec.set(insn.a + 2, staged_self);
+        return Ok(());
+    }
+    if js_uses_py_attr(object)
+        && !js_checks_function_proto(rec, object)
+        && access::js_load_method(rec, insn, object)?
+    {
+        return Ok(());
     }
     generic::callg(rec, insn)
 }

@@ -682,6 +682,131 @@ pub(super) fn load_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
+/// Lowers a `JavaScript` property load (`JS_GET_PROP`) of a non-container heap object through
+/// the Python attribute probe when the object's lookup goes directly to `attribute::getattr_opt`
+/// (not a dict, list, str, primitive or generator): inline value, slot field, class value,
+/// or instance namespace. Returns `Ok(true)` if lowered, `Ok(false)` to let the caller fall
+/// back to `CALLG`.
+pub(super) fn js_load_attr(rec: &mut Recorder, insn: &Insn, object: Value) -> RecResult<bool> {
+    let cached = rec
+        .code()
+        .attr_sites()
+        .get(insn.c)
+        .filter(|site| site.form == Op::LOAD_ATTR_DICT as u8 && site.type_version != 0)
+        .and_then(|site| {
+            let words = PlanWords::of_site(site, Op::LOAD_ATTR_DICT);
+            load_plan(runtime(rec), object, words).map(|plan| (words.version, plan))
+        });
+    let Some((version, plan)) = cached.or_else(|| probed_load(rec, insn, object, false)) else {
+        return Ok(false);
+    };
+    let Some(receiver) = heap_ref(rec, insn.b)? else {
+        return Ok(false);
+    };
+    let value = emit_load(rec, receiver, object, version, plan)?;
+    rec.set(insn.a, value);
+    Ok(true)
+}
+
+/// Lowers a `JavaScript` method load (`JS_LOAD_METHOD`) of a non-container, non-callable heap
+/// object (e.g. a JS/TS class instance) through the Python method/wrapper/attribute probe.
+///
+/// Matches `js_load_method_slow` + `attribute::getattr_opt` + `CALL_METHOD` semantics:
+/// - `staticmethod`/`classmethod` wrappers stage `(callable, NO_SELF | cls)`;
+/// - class `METHOD_DESCRIPTOR` functions (e.g. `Counter.prototype.step`, which has
+///   `CodeFlags::METHOD` or is a Python method) stage `(function, receiver)`, avoiding bound
+///   method allocation exactly as Python `LOAD_METHOD` does;
+/// - shadowed instance attributes (inline value, slot field, instance namespace) or plain
+///   class values stage `(value, NO_SELF)`, because `attribute::getattr_opt` returns them
+///   directly and `js_load_method_slow` pairs any non-descriptor `getattr_opt` result with
+///   `NO_SELF`.
+///
+/// Returns `Ok(true)` if lowered, `Ok(false)` to fall back to `CALLG`.
+pub(super) fn js_load_method(rec: &mut Recorder, insn: &Insn, object: Value) -> RecResult<bool> {
+    if let Some(plan) = wrapper_plan(rec, insn) {
+        wrapper_method(rec, insn, plan)?;
+        return Ok(true);
+    }
+    let cached_method = rec
+        .code()
+        .attr_sites()
+        .get(insn.c)
+        .filter(|site| site.form == Op::LOAD_METHOD_FUNC as u8 && site.type_version != 0)
+        .and_then(|site| {
+            let words = PlanWords::of_site(site, Op::LOAD_METHOD_FUNC);
+            load_plan(runtime(rec), object, words).map(|plan| (words.version, plan))
+        });
+    let (version, plan, binds_self) = if let Some((version, plan)) =
+        cached_method.or_else(|| probed_load(rec, insn, object, true))
+    {
+        let binds_self = !matches!(plan, Load::Module { .. } | Load::Namespace(_));
+        (version, plan, binds_self)
+    } else if let Some((version, plan)) = probed_load(rec, insn, object, false) {
+        (version, plan, false)
+    } else {
+        return Ok(false);
+    };
+    let Some(receiver) = heap_ref(rec, insn.b)? else {
+        return Ok(false);
+    };
+    let callee = emit_load(rec, receiver, object, version, plan)?;
+    let second = if binds_self {
+        receiver
+    } else {
+        kval(rec, Value::NO_SELF)?
+    };
+    rec.set(insn.a, callee);
+    rec.set(insn.a + 2, second);
+    Ok(true)
+}
+
+/// Lowers a `JavaScript` property store (`JS_SET_PROP`) of a non-container heap object through
+/// the Python attribute store probe (`attribute::setattr`): inline value (overwrite or append),
+/// slot field, or namespace dict replacement. Returns `Ok(true)` if lowered, `Ok(false)` to fall
+/// back to `CALLG`.
+pub(super) fn js_store_attr(rec: &mut Recorder, insn: &Insn, object: Value) -> RecResult<bool> {
+    let code = rec.code();
+    let Some(site) = code.attr_sites().get(insn.c).copied() else {
+        return Ok(false);
+    };
+    if site.form == Op::STORE_ATTR_DICT as u8
+        && site.type_version != 0
+        && runtime(rec).type_of(object).version.get() == site.type_version
+    {
+        store_inline(rec, insn, site.type_version, site.index)?;
+        return Ok(true);
+    }
+    let rt = runtime_mut(rec);
+    let plan = match objects::attrs::probe_store(rt, object, site.name) {
+        Ok(plan) => plan,
+        Err(_) => {
+            rt.clear_exception();
+            return Ok(false);
+        }
+    };
+    match plan {
+        objects::attrs::StorePlan::InlineValue {
+            type_version,
+            index,
+        } => {
+            store_inline(rec, insn, type_version, index)?;
+            Ok(true)
+        }
+        objects::attrs::StorePlan::Field {
+            type_version,
+            field,
+        } => {
+            store_field(rec, insn, type_version, field)?;
+            Ok(true)
+        }
+        objects::attrs::StorePlan::DictValue { type_version, .. } => {
+            store_namespace(rec, insn, type_version, site.name)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// `LOAD_ATTR` of a builtin `getset_descriptor` (`exc.args`, `obj.__class__`;
 /// `objects::attrs::LoadPlan::NativeGetter`): the receiver's type version guarded (it fixes
 /// the descriptor and proves its receiver check), then the `getset_get` helper (`ERRCHK`);
@@ -2112,10 +2237,74 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     rec.guard(IrOp::NE, result, missing)
 }
 
+/// Locates the live value word `(at, entry_index, current_value)` of constant str key `key`
+/// in exact dict `dict` (ref `receiver`) by guarding `dict.keys_version` instead of probing
+/// on every iteration.
+///
+/// Equal nonzero `keys_version` guarantees the exact same dict with the exact same keys at
+/// the exact same physical entry indices, unwatched (`KEYS_UNCACHEABLE` yields 0) and without
+/// lazy-import entries. Overwriting an entry value preserves `keys_version`, so the guard is
+/// loop-invariant (`Life::Version`) and `dict.entries` + constant offset enables `opt::mem`
+/// store-to-load forwarding and hoisting.
+fn versioned_str_entry(
+    rec: &mut Recorder,
+    dict: Gc<Dict>,
+    receiver: IrRef,
+    key: Value,
+) -> RecResult<Option<(IrRef, IrRef, Value)>> {
+    let Some(text) = Gc::<Str>::exact(key) else {
+        return Ok(None);
+    };
+    let Some(entry_index) = dict::str_entry_index(dict, text) else {
+        return Ok(None);
+    };
+    let version = dict::keys_version(runtime_mut(rec), dict);
+    if version == 0 || version == u32::MAX {
+        return Ok(None);
+    }
+    // SAFETY: `entry_index` came from `str_entry_index` on this live dict.
+    let previous = unsafe { dict::value_at(dict, entry_index) };
+    let slot = unsafe { dict::value_slot(dict, entry_index) };
+    // SAFETY: `dict` is a live exact dict; `dict.entries` is its entry buffer.
+    let entries_ptr = unsafe {
+        dict.as_ptr()
+            .cast::<u8>()
+            .add(Field::DictEntries.offset() as usize)
+            .cast::<*const Value>()
+            .read()
+    };
+    let Some(word_offset) = (slot as usize)
+        .checked_sub(entries_ptr as usize)
+        .filter(|bytes| bytes.is_multiple_of(size_of::<Value>()))
+        .and_then(|bytes| i64::try_from(bytes / size_of::<Value>()).ok())
+    else {
+        return Ok(None);
+    };
+    let loaded = rec.emit(
+        IrOp::FLOAD,
+        IrType::U32,
+        receiver.0,
+        Field::DictKeysVersion as u16,
+    )?;
+    let expected = k32(rec, version)?;
+    rec.guard(IrOp::EQ, loaded, expected)?;
+    let storage = rec.emit(
+        IrOp::FLOAD,
+        IrType::PTR,
+        receiver.0,
+        Field::DictEntries as u16,
+    )?;
+    let index = ki64(rec, word_offset)?;
+    let at = aref(rec, storage, index)?;
+    let entry = ki64(rec, i64::from(entry_index))?;
+    Ok(Some((at, entry, previous)))
+}
+
 /// A `JavaScript` own-property read of the exact dict in slot `slot` (`dict`) at the key `key`
 /// (an exact `str`, present at recording): the constant `key`, or slot `key_slot` guarded
-/// `str` (a key of another type would be converted to a string by the runtime). The entry
-/// found inline (`DPROBE` + `ALOAD`), else the `dict_get` helper guarded not `MISSING`.
+/// `str` (a key of another type would be converted to a string by the runtime). Constant-key
+/// reads guard `dict.keys_version` to read the entry directly without probing; dynamic keys
+/// probe inline (`DPROBE` + `ALOAD`), else the `dict_get` helper guarded not `MISSING`.
 pub(super) fn dict_own_get(
     rec: &mut Recorder,
     slot: usize,
@@ -2126,6 +2315,8 @@ pub(super) fn dict_own_get(
     let receiver = guard_dict(rec, slot, dict)?;
     if let Some(key_slot) = key_slot {
         rec.get(key_slot)?;
+    } else if let Some((at, _, _)) = versioned_str_entry(rec, dict, receiver, key)? {
+        return rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0);
     }
     if let Some((at, _, _)) = first_probe(rec, dict, receiver, key, key_slot, false)? {
         return rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0);
@@ -2142,8 +2333,9 @@ pub(super) fn dict_own_get(
 
 /// A `JavaScript` own-property store of register A of `insn` into the exact dict in slot
 /// `slot` (`dict`) at the key `key` (an exact `str`): the constant `key`, or slot `key_slot`
-/// guarded `str`. An existing entry is overwritten inline (`DPROBE`, `ASTORE`, the mutation
-/// count and the barrier); otherwise the `dict_set` helper, guarded not `MISSING`.
+/// guarded `str`. An existing entry is overwritten inline (via `dict.keys_version` for
+/// constant keys, or `DPROBE` for dynamic keys, plus `ASTORE`, the mutation count and the
+/// barrier); otherwise the `dict_set` helper, guarded not `MISSING`.
 pub(super) fn dict_own_set(
     rec: &mut Recorder,
     insn: &Insn,
@@ -2159,8 +2351,15 @@ pub(super) fn dict_own_set(
     let value = value_ref(rec, insn.a)?;
     // Both a generic boxed value and the generic heap-object tag can hold a lazy import.
     let plain = !matches!(rec.ir().ty(value).base(), IrType::VAL | IrType::OBJ);
-    if plain && let Some(found) = first_probe(rec, dict, receiver, key, key_slot, true)? {
-        return store_entry(rec, insn, receiver, found, value);
+    if plain {
+        if key_slot.is_none()
+            && let Some(found) = versioned_str_entry(rec, dict, receiver, key)?
+        {
+            return store_entry(rec, insn, receiver, found, value);
+        }
+        if let Some(found) = first_probe(rec, dict, receiver, key, key_slot, true)? {
+            return store_entry(rec, insn, receiver, found, value);
+        }
     }
     let key = match key_slot {
         Some(key_slot) => value_ref(rec, key_slot)?,

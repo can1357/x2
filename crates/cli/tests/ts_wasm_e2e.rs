@@ -448,6 +448,100 @@ fn js_br_truthy_nan_and_negative_zero_in_traced_loop() {
     assert_eq!(jit, "400 600\n", "stderr:\n{err}");
 }
 
+const METHOD_DISPATCH_AND_SHADOWING: &str = r#"
+class Counter {
+    x: number = 0;
+    step(v: number): number {
+        this.x = (this.x + v) & 65535;
+        return this.x;
+    }
+}
+
+function runCounter(n: number): number {
+    const c = new Counter();
+    let s = 0;
+    for (let i = 0; i < n; i++) s = (s + c.step(i & 31)) | 0;
+    return s;
+}
+
+function runShadowInstance(n: number): number {
+    const c: any = new Counter();
+    let s = 0;
+    for (let i = 0; i < n; i++) {
+        if (i === 50) {
+            c.step = (v: number): number => v + 7;
+        }
+        s = (s + c.step(i & 7)) | 0;
+    }
+    return s;
+}
+
+function runOverwriteClassMethod(n: number): number {
+    class Box {
+        v: number = 1;
+        get(d: number): number { return this.v + d; }
+    }
+    const b = new Box();
+    let s = 0;
+    for (let i = 0; i < n; i++) {
+        if (i === 50) {
+            (Box as any).get = function(this: any, d: number): number {
+                return this.v + d * 2;
+            };
+        }
+        s = (s + b.get(i & 7)) | 0;
+    }
+    return s;
+}
+
+function runDictMethods(n: number): number {
+    const o: any = {
+        x: 1,
+        inc(v: number): number { this.x = (this.x + v) & 65535; return this.x; },
+        arrow: (v: number): number => v + 3,
+    };
+    let s = 0;
+    for (let i = 0; i < n; i++) {
+        if (i === 60) {
+            o.inc = function(this: any, v: number): number {
+                this.x = (this.x + v + 1) & 65535;
+                return this.x;
+            };
+        }
+        s = (s + o.inc(i & 7) + o.arrow(i & 3)) | 0;
+    }
+    return s;
+}
+
+console.log(runCounter(500));
+console.log(runShadowInstance(200));
+console.log(runOverwriteClassMethod(200));
+console.log(runDictMethods(200));
+"#;
+
+#[test]
+fn js_method_dispatch_inlines_and_handles_shadowing_and_overwrite() {
+    let s = Scratch::new("js_method_dispatch");
+    let script = s.write("method_shadow.ts", METHOD_DISPATCH_AND_SHADOWING);
+    let (reference, _) = run_ok(&["--jit=off", "--baseline=off"], &script);
+    let (jit_out, jit_err) = run_ok(
+        &["--jit=on", "--jit-hotloop=4", "--jit-dump=trace"],
+        &script,
+    );
+    assert_eq!(jit_out, reference, "JIT output differs\nstderr:\n{jit_err}");
+    assert!(
+        jit_err.lines().any(|line| {
+            line.starts_with("[jit] summary trace ") && line.contains(" Loop at runCounter ")
+        }),
+        "expected a native loop trace for runCounter:\n{jit_err}"
+    );
+    let (baseline_out, baseline_err) = run_ok(&["--baseline=always"], &script);
+    assert_eq!(
+        baseline_out, reference,
+        "baseline output differs\nstderr:\n{baseline_err}"
+    );
+}
+
 #[test]
 fn dump_bc_shows_js_opcodes() {
     let s = Scratch::new("dumpbc");
