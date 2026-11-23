@@ -709,16 +709,22 @@ fn proto_accessor(rt: &mut Rt, getter: Value, setter: Value) -> PyResult<Value> 
     })
 }
 
-/// `half` itself when Python's positional receiver is its `this`, else its adapter.
-fn receiver_half(rt: &mut Rt, half: Value, adapter: &'static MethodDef) -> PyResult<Value> {
-    let positional = match Gc::<Function>::exact(half) {
+/// Whether Python's attribute protocol, which passes the instance as a member's first
+/// argument, gives `value` its `this`: JS method code (`METHOD` without `JS_THIS`) or a
+/// native taking `this` first.
+fn receives_positional_this(value: Value) -> bool {
+    match Gc::<Function>::exact(value) {
         Some(function) => {
             let code = function.code();
             code.has_flags(CodeFlags::METHOD) && !code.has_flags(CodeFlags::JS_THIS)
         }
-        None => super::native_takes_this(half) || matches!(descr::native_entry(half), Some(descr::NativeEntry::Unbound { .. })),
-    };
-    if half.is_undefined() || positional {
+        None => super::native_takes_this(value) || matches!(descr::native_entry(value), Some(descr::NativeEntry::Unbound { .. })),
+    }
+}
+
+/// `half` itself when Python's positional receiver is its `this`, else its adapter.
+fn receiver_half(rt: &mut Rt, half: Value, adapter: &'static MethodDef) -> PyResult<Value> {
+    if half.is_undefined() || receives_positional_this(half) {
         return Ok(half);
     }
     descr::new_native_function(rt, adapter, half)
@@ -1045,8 +1051,10 @@ fn store_proto(rt: &mut Rt, class: Gc<Type>, key: Value, property: Property) -> 
             let ty = registered(rt, &READ_ONLY_TYPE)?;
             Some(native::alloc(rt, ty, ReadOnly { value, key })?)
         } else if Gc::<Function>::exact(value).is_some_and(|f| f.code().has_flags(CodeFlags::JS))
-            && !binds_receiver(value)
+            && !receives_positional_this(value)
         {
+            // Python's protocol would bind the instance as the first argument of a JS
+            // function that takes `this` otherwise; the wrapper hands back the function.
             let ty = rt.ty(BuiltinType::StaticMethod);
             let wrapper = instance::new(rt, ty)?;
             instance::set_field(rt, wrapper, descr::WRAPPED_CALLABLE_FIELD, value);
