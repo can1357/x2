@@ -1184,6 +1184,11 @@ pub unsafe extern "C" fn PyCode_NewEmpty(
         // SAFETY: caller contract.
         let name = unsafe { c_str(&mut vm.rt, funcname) }?;
         let empty_bytes = bytes::from_bytes(&mut vm.rt, &[])?;
+        // CPython's code: `RESUME 0`, a cache unit, `LOAD_COMMON_CONSTANT AssertionError`,
+        // `RAISE_VARARGS 1`, all four units on `firstlineno` without columns, so tracebacks
+        // through a frame made for it (`traceback_add`-style C helpers) find positions.
+        let assert0 = bytes::from_bytes(&mut vm.rt, b"\x80\x00\x00\x00P\x00g\x01")?;
+        let linetable = bytes::from_bytes(&mut vm.rt, b"\xeb\x00")?;
         let empty_tuple = vm.rt.shared().consts.empty_tuple;
         let fields = [
             small(0),
@@ -1192,7 +1197,7 @@ pub unsafe extern "C" fn PyCode_NewEmpty(
             small(0),
             small(1),
             small(0),
-            empty_bytes,
+            assert0,
             empty_tuple,
             empty_tuple,
             empty_tuple,
@@ -1200,7 +1205,7 @@ pub unsafe extern "C" fn PyCode_NewEmpty(
             name,
             name,
             small(firstlineno),
-            empty_bytes,
+            linetable,
             empty_bytes,
             empty_tuple,
             empty_tuple,

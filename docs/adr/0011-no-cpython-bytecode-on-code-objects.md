@@ -50,9 +50,13 @@ keep equality exact and decode to nothing; `dis` names the missing facility.
   objects pass zeroed `CACHE` words sized to their line table; and the C API's `PyCode_NewEmpty`/
   `PyUnstable_Code_New*`) builds a stand-in (`vm::code::new_stand_in`): CPython's argument
   checks, then a compiled `def` with the requested parameters whose body raises
-  `SystemError`; its attributes report the given fields, `co_lines()`/`co_positions()` are
-  empty as for CPython's empty code, and frames and tracebacks made for it show
-  `co_firstlineno`. The stand-in exposes its original location and exception bytes without
+  `SystemError`; its attributes report the given fields, `co_lines()`/`co_positions()`
+  decode the given line table over the given bytecode as CPython does (nothing for empty
+  bytecode; ADR 0181), and frames and tracebacks made for it show `co_firstlineno`.
+  `PyCode_NewEmpty` gives CPython's bytecode (`RESUME`, a cache unit,
+  `LOAD_COMMON_CONSTANT AssertionError`, `RAISE_VARARGS 1`) and one-entry line table, so the
+  `traceback` module finds positions for frames C helpers make with it (numba's
+  `traceback_add`). The stand-in exposes its original location and exception bytes without
   re-encoding them. Cython creates every function's code object this way. Other foreign
   bytecode keeps the `NotImplementedError`. `code.replace(co_firstlineno=N)` moves every
   position by the change, as CPython's relative line table does (Cython's traceback frames

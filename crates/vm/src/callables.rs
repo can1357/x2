@@ -1032,9 +1032,10 @@ fn twin_locals_plus(fields: Gc<Tuple>) -> Vec<Value> {
     names
 }
 
-/// `co_positions()` of a twin: decoded from its CPython line table (ADR 0181).
-fn twin_positions(rt: &mut Rt, fields: Gc<Tuple>) -> PyResult<Value> {
-    let (table, first_line, code_units) = twin_line_inputs(fields);
+/// `co_positions()` of a stand-in or twin: its given line table decoded over its given
+/// bytecode, as CPython decodes them (nothing for empty bytecode).
+fn given_positions(rt: &mut Rt, fields: Gc<Tuple>) -> PyResult<Value> {
+    let (table, first_line, code_units) = given_line_inputs(fields);
     let positions = compiler::cpython::linetable::positions(&table, first_line, code_units);
     rooted(rt, positions.len(), |rt, slots| {
         for (slot, position) in slots.cells().iter().zip(&positions) {
@@ -1051,9 +1052,9 @@ fn twin_positions(rt: &mut Rt, fields: Gc<Tuple>) -> PyResult<Value> {
     })
 }
 
-/// `co_lines()` of a twin: decoded from its CPython line table (ADR 0181).
-fn twin_lines(rt: &mut Rt, fields: Gc<Tuple>) -> PyResult<Value> {
-    let (table, first_line, code_units) = twin_line_inputs(fields);
+/// `co_lines()` of a stand-in or twin: its given line table decoded over its given bytecode.
+fn given_lines(rt: &mut Rt, fields: Gc<Tuple>) -> PyResult<Value> {
+    let (table, first_line, code_units) = given_line_inputs(fields);
     let lines = compiler::cpython::linetable::lines(&table, first_line, code_units * 2);
     rooted(rt, lines.len(), |rt, slots| {
         for (slot, &(start, end, line)) in slots.cells().iter().zip(&lines) {
@@ -1070,8 +1071,8 @@ fn twin_lines(rt: &mut Rt, fields: Gc<Tuple>) -> PyResult<Value> {
     })
 }
 
-/// A twin's line table, first line and number of code units.
-fn twin_line_inputs(fields: Gc<Tuple>) -> (Vec<u8>, i32, usize) {
+/// The line table, first line and number of code units a stand-in or twin was given.
+fn given_line_inputs(fields: Gc<Tuple>) -> (Vec<u8>, i32, usize) {
     let bytes_of = |index: usize| {
         Gc::<objects::bytes::Bytes>::downcast(tuple::item(fields, index))
             .map_or_default(|data| objects::bytes::as_bytes(&data).to_vec())
@@ -1110,10 +1111,7 @@ fn position_value(rt: &mut Rt, location: Location) -> PyResult<Value> {
 fn co_positions(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let code = prepared_code(rt, this)?;
     if let Some(fields) = code.stand_in() {
-        if code.twin_original().is_some() {
-            return twin_positions(rt, fields);
-        }
-        return empty_iterator(rt);
+        return given_positions(rt, fields);
     }
     let shown = code.shown_locations();
     rooted(rt, shown.len(), |rt, slots| {
@@ -1128,10 +1126,7 @@ fn co_positions(rt: &mut Rt, this: Value) -> PyResult<Value> {
 fn co_lines(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let code = prepared_code(rt, this)?;
     if let Some(fields) = code.stand_in() {
-        if code.twin_original().is_some() {
-            return twin_lines(rt, fields);
-        }
-        return empty_iterator(rt);
+        return given_lines(rt, fields);
     }
     let shown = code.shown_locations();
     let length = shown.len();
@@ -1187,8 +1182,8 @@ fn co_branches(rt: &mut Rt, this: Value) -> PyResult<Value> {
     })
 }
 
-/// An iterator over nothing (`co_lines()`/`co_positions()` of a stand-in, which has no
-/// bytecode, as CPython's code with empty bytecode).
+/// An iterator over nothing (`co_branches()` of a stand-in or twin, whose bytecode x2 does
+/// not run).
 fn empty_iterator(rt: &mut Rt) -> PyResult<Value> {
     let empty = tuple::from_slice(rt, &[])?;
     tuple::iter(rt, Gc::<Tuple>::exact(empty).expect("empty tuple"))
