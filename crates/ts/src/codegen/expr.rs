@@ -996,6 +996,7 @@ impl<'a> Cx<'a> {
                 };
                 self.assign_member(op, object, prop, *span, right, dst);
             }
+            AssignTarget::Pattern(pat) if dst.is_none() && self.bind_literal(pat, right, false) => {}
             AssignTarget::Pattern(pat) => {
                 let value = match dst {
                     Some(dst) => Val::slot(dst),
@@ -1190,6 +1191,95 @@ impl<'a> Cx<'a> {
             self.expr_named(default, item, name);
             self.bind(skip);
         }
+    }
+
+    /// Binds the array pattern `pat` to the array literal `init` (no holes, no spreads)
+    /// without making the array while `Array.prototype[Symbol.iterator]` is the builtin one
+    /// (`ArrayIntact`): the literal's elements go into consecutive registers, and each pattern
+    /// element binds its register, a rest element the remaining ones as a new array, an
+    /// element past the end `undefined`, in the order and with the member references and
+    /// defaults of the iterating path. Nothing else can reach the fresh literal, so its builtin
+    /// iterator would read exactly these values and has no `return` to call. Otherwise the
+    /// array is made from the registers and destructured as usual. False, with nothing
+    /// emitted, for any other pattern or value.
+    pub(crate) fn bind_literal(&mut self, pat: &'a Pattern, init: &'a Expr, decl: bool) -> bool {
+        let (Pattern::Array { elems, span }, Expr::Array(items, _)) = (pat, init) else {
+            return false;
+        };
+        if items.is_empty() || !items.iter().all(|item| matches!(item, ArrayElem::Expr(_))) {
+            return false;
+        }
+        let count = items.len() as u32;
+        let block = self.regs().reserve(count);
+        for (index, item) in items.iter().enumerate() {
+            if let ArrayElem::Expr(expr) = item {
+                self.item_to(Item::Expr(expr), block.offset(index as u32));
+            }
+        }
+        let location = self.set_loc(*span);
+        let generic = self.label();
+        let done = self.label();
+        let intact = self.alloc();
+        self.control(JsControlOp::ArrayIntact, &[block], intact);
+        self.e().ad(Op::BR_FALSE, intact, generic);
+        self.free_reg(intact);
+        for (index, elem) in elems.iter().enumerate() {
+            let Some(elem) = elem else { continue };
+            let element_mark = self.regs().top();
+            let (pat, default) = match elem {
+                ArrayPatElem::Elem { pat, default } => (pat, default.as_ref()),
+                ArrayPatElem::Rest(pat) => (pat.as_ref(), None),
+            };
+            // A member reference is evaluated before the element is read (as before the
+            // iterator step) and kept across the default expression.
+            let member = if let Pattern::Member(member, _) = pat
+                && let Expr::Member { object, prop, span, .. } = &**member
+            {
+                let (object, key) = self.member_target(object, prop, *span);
+                let object = self.keep_binding_ref(object);
+                let key = match key {
+                    Key::Reg(key) => Key::Reg(self.keep_binding_ref(key)),
+                    name => name,
+                };
+                Some((object, key))
+            } else {
+                None
+            };
+            let index = index as u32;
+            let item = match elem {
+                ArrayPatElem::Rest(_) => {
+                    let rest = self.alloc();
+                    if index < count {
+                        self.e().abc(Op::BUILD_LIST, rest, block.offset(index), Count(count - index));
+                    } else {
+                        self.e().abc(Op::BUILD_LIST, rest, rest, Count(0));
+                    }
+                    rest
+                }
+                ArrayPatElem::Elem { .. } if index < count => block.offset(index),
+                ArrayPatElem::Elem { .. } => {
+                    let missing = self.alloc();
+                    self.load_undefined(missing);
+                    missing
+                }
+            };
+            self.apply_default(item, default, pat);
+            if let Some((object, key)) = &member {
+                self.set_member(item, object.reg, key);
+            } else {
+                self.bind_pattern(pat, item, decl);
+            }
+            self.regs().release_to(element_mark);
+        }
+        self.jump(done);
+        self.bind(generic);
+        let value = self.alloc();
+        self.e().abc(Op::BUILD_LIST, value, block, Count(count));
+        self.bind_array(elems, value, decl, *span);
+        self.bind(done);
+        self.regs().release_to(block);
+        self.e().set_location(location);
+        true
     }
 
     fn bind_array(

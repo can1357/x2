@@ -721,6 +721,7 @@ impl<'a> Cx<'a> {
                         }
                     }
                 }
+                (pat, Some(init)) if self.bind_literal(pat, init, true) => {}
                 (pat, Some(init)) => {
                     let value = self.alloc();
                     self.expr_to(init, value);
