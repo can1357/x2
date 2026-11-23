@@ -75,8 +75,11 @@ numba's tolerance. The code generator is ported over x2's AST and symbol table.
     `@vectorize`) prints what CPython prints.
 - **Open.**
   - Code numba builds with `exec()`/`compile()` is twinned from kept sources
-    (`_x2.keep_compiled_sources()`; `literal_unroll` verified). Array expressions segfault
-    in generated code: `capi::mirror::value` gets an x2 value where numba embeds an object
-    address (stage 4).
+    (`_x2.keep_compiled_sources()`).
+  - Generated code embeds object addresses that numba takes from `id()`. x2's `id()` is
+    not the C API address, so the wheel patch has `numba.core.utils.object_address` ask
+    ctypes for the `PyObject *` instead.
+  - Array expressions, `literal_unroll`, jitclass and `parallel=True` with `prange` print
+    what CPython prints.
   - `f_lasti` of frames running a twin is not mapped.
   - The rest is stages 4 and 5 below.
