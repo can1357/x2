@@ -137,11 +137,10 @@ fn same_key(a: Value, b: Value) -> bool {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Entry {
     /// `Value::UNBOUND` for a deleted entry.
     key: Value,
-    value: Value,
+    value: Cell<Value>,
     hash: u64,
     seq: u64,
 }
@@ -271,8 +270,9 @@ pub(super) struct Table {
     live: Cell<usize>,
     /// The `(slot, entry position)` the last lookup found or the last append filled: a probe
     /// of the identical key (a `get` then `set`, a `has` then `delete`) checks it first.
-    /// Validated on use (the slot still holds the position, whose key has the same bits).
-    hint: Cell<(u32, u32)>,
+    /// Once slots exist, the hint names a live entry or has position `EMPTY`.
+    /// Deletion, clear and reindexing invalidate it before they return.
+    hint: Cell<(usize, u32)>,
     /// No live entry precedes this position, so a fresh cursor starts here.
     head: Cell<usize>,
     next_seq: Cell<u64>,
@@ -288,7 +288,7 @@ unsafe impl NativeObject for Table {
     fn trace(&self, tracer: &mut Tracer) {
         for entry in self.entries.borrow().iter().filter(|entry| entry.is_live()) {
             tracer.value(entry.key);
-            tracer.value(entry.value);
+            tracer.value(entry.value.get());
         }
     }
 
@@ -360,60 +360,80 @@ impl Table {
     }
 
     /// The index slot and entry position of `key`.
-    fn find(&self, key: Key) -> Option<(usize, usize)> {
-        let slots = self.slots.borrow();
-        if slots.is_empty() {
-            return None;
-        }
-        let entries = self.entries.borrow();
-        // Only a live entry's slot holds its position, and live keys are distinct.
+    #[inline]
+    fn find(&self, key: Key) -> Option<(usize, usize, &Entry)> {
+        // SAFETY: Table is thread-confined. No caller holds a mutable borrow of either
+        // buffer on entry, and comparison neither allocates nor reenters the runtime.
+        // Callers consume the entry before mutating either buffer; only its value Cell
+        // may be written through the returned reference.
+        let (slots, entries) = unsafe { (&*self.slots.as_ptr(), &*self.entries.as_ptr()) };
+        let mask = slots.len().checked_sub(1)?;
         let (slot, pos) = self.hint.get();
-        if slots.get(slot as usize) == Some(&pos)
-            && entries.get(pos as usize).is_some_and(|entry| entry.key.to_bits() == key.value.to_bits())
-        {
-            return Some((slot as usize, pos as usize));
+        if pos != EMPTY {
+            // SAFETY: a nonempty table's hint is either cleared or names a live entry.
+            let entry = unsafe { entries.get_unchecked(pos as usize) };
+            if entry.key.to_bits() == key.value.to_bits() {
+                return Some((slot, pos as usize, entry));
+            }
         }
-        let mask = slots.len() - 1;
         let mut slot = home(key.hash, mask);
         loop {
-            let pos = slots[slot];
+            // SAFETY: the power-of-two mask bounds each slot. Every occupied slot
+            // holds the position of a live entry.
+            let pos = unsafe { *slots.get_unchecked(slot) };
             if pos == EMPTY {
                 return None;
             }
-            let entry = &entries[pos as usize];
+            let entry = unsafe { entries.get_unchecked(pos as usize) };
             if entry.hash == key.hash && same_key(entry.key, key.value) {
-                self.hint.set((slot as u32, pos));
-                return Some((slot, pos as usize));
+                self.hint.set((slot, pos));
+                return Some((slot, pos as usize, entry));
             }
             slot = (slot + 1) & mask;
         }
     }
 
+    #[inline]
     pub(super) fn get(&self, key: Key) -> Option<Value> {
-        self.find(key).map(|(_, pos)| self.entries.borrow()[pos].value)
+        self.find(key).map(|(_, _, entry)| entry.value.get())
     }
 
+    #[inline]
     pub(super) fn has(&self, key: Key) -> bool {
         self.find(key).is_some()
     }
 
     /// Sets `key` to `value`, keeping the position (and original key) of an existing entry.
     pub(super) fn set(&self, rt: &mut Rt, owner: Value, key: Key, value: Value) -> PyResult<()> {
-        if let Some((_, pos)) = self.find(key) {
-            self.entries.borrow_mut()[pos].value = value;
+        if self.set_existing(rt, owner, key, value) {
+            Ok(())
         } else {
-            self.append(rt, owner, key, value)?;
+            self.append(rt, owner, key, value)
         }
-        barrier(rt, owner);
-        Ok(())
     }
 
+    /// Updates an existing value without allocating; a miss leaves the table unchanged.
+    #[inline]
+    pub(super) fn set_existing(&self, rt: &Rt, owner: Value, key: Key, value: Value) -> bool {
+        let Some((_, _, entry)) = self.find(key) else {
+            return false;
+        };
+        entry.value.set(value);
+        if value.is_heap() {
+            barrier(rt, owner);
+        }
+        true
+    }
+
+    #[cold]
     fn append(&self, rt: &mut Rt, owner: Value, key: Key, value: Value) -> PyResult<()> {
         let live = self.live.get();
         // `delete` compacts when holes cross the threshold. Appending can only lower
         // their fraction, so it never needs to check compaction again.
-        let pos = self.entries.borrow().len();
-        let mut layout_changed = pos == self.entries.borrow().capacity();
+        let (pos, mut layout_changed) = {
+            let entries = self.entries.borrow();
+            (entries.len(), entries.len() == entries.capacity())
+        };
         let Some(index) = u32::try_from(pos).ok().filter(|&index| index != EMPTY) else {
             return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
         };
@@ -423,7 +443,7 @@ impl Table {
         }
         let seq = self.next_seq.get();
         self.next_seq.set(seq + 1);
-        self.entries.borrow_mut().push(Entry { key: key.value, value, hash: key.hash, seq });
+        self.entries.borrow_mut().push(Entry { key: key.value, value: Cell::new(value), hash: key.hash, seq });
         let mut capacity_changed = layout_changed;
         if let Some(index) = self.live_index.borrow_mut().as_mut() {
             index.insert(pos);
@@ -437,11 +457,14 @@ impl Table {
                 slot = (slot + 1) & mask;
             }
             slots[slot] = index;
-            self.hint.set((slot as u32, index));
+            self.hint.set((slot, index));
         }
         self.live.set(live + 1);
         if layout_changed {
             self.refresh_trace_layout();
+        }
+        if key.value.is_heap() || value.is_heap() {
+            barrier(rt, owner);
         }
         if capacity_changed {
             native::sync_external::<Self>(rt, &owner);
@@ -451,31 +474,21 @@ impl Table {
 
     /// Removes `key`; whether it was present.
     pub(super) fn delete(&self, rt: &mut Rt, owner: Value, key: Key) -> bool {
-        let Some((slot, pos)) = self.find(key) else {
+        let Some((slot, pos, _)) = self.find(key) else {
             return false;
         };
-        let mut capacity_changed = self.live_index.borrow().is_none();
+        let live = self.live.get() - 1;
+        let len;
+        let mut capacity_changed;
         {
             let mut entries = self.entries.borrow_mut();
-            self.unlink(&entries, slot);
-            self.live_index.borrow_mut().get_or_insert_with(|| LiveIndex::full(entries.len())).remove(pos);
-            let entry = &mut entries[pos];
-            entry.key = Value::UNBOUND;
-            entry.value = Value::UNBOUND;
-            // Deleting the oldest live entry (an LRU eviction) moves the head past the holes
-            // before the next live one; each hole is passed once between compactions.
-            let mut head = self.head.get();
-            if head == pos {
-                while entries.get(head).is_some_and(|entry| !entry.is_live()) {
-                    head += 1;
-                }
-                self.head.set(head);
-            }
+            len = entries.len();
+            let mut index = self.live_index.borrow_mut();
+            capacity_changed = index.is_none();
+            let index = index.get_or_insert_with(|| LiveIndex::full(len));
+            self.remove_entry(&mut entries, index, slot, pos, live);
         }
-        let live = self.live.get() - 1;
-        self.live.set(live);
-        let len = self.entries.borrow().len();
-        if len - live >= MIN_COMPACT_HOLES && len - live > live {
+        if Self::needs_compaction(len, live) {
             self.compact();
             capacity_changed = true;
         }
@@ -485,11 +498,51 @@ impl Table {
         true
     }
 
+    /// Deletes without allocating, or declines before mutation if a slow path is needed.
+    #[inline]
+    pub(super) fn delete_existing_noalloc(&self, key: Key) -> Option<bool> {
+        let Some((slot, pos, _)) = self.find(key) else {
+            return Some(false);
+        };
+        let live = self.live.get() - 1;
+        let mut entries = self.entries.borrow_mut();
+        if Self::needs_compaction(entries.len(), live) {
+            return None;
+        }
+        let mut index = self.live_index.borrow_mut();
+        self.remove_entry(&mut entries, index.as_mut()?, slot, pos, live);
+        Some(true)
+    }
+
+    const fn needs_compaction(len: usize, live: usize) -> bool {
+        let holes = len - live;
+        holes >= MIN_COMPACT_HOLES && holes > live
+    }
+
+    fn remove_entry(&self, entries: &mut [Entry], index: &mut LiveIndex, slot: usize, pos: usize, live: usize) {
+        self.hint.set((0, EMPTY));
+        self.unlink(entries, slot);
+        index.remove(pos);
+        entries[pos].key = Value::UNBOUND;
+        entries[pos].value.set(Value::UNBOUND);
+        // An LRU eviction moves the head past holes before the next live entry.
+        // Each hole is passed only once between compactions.
+        if self.head.get() == pos {
+            let mut head = pos + 1;
+            while entries.get(head).is_some_and(|entry| !entry.is_live()) {
+                head += 1;
+            }
+            self.head.set(head);
+        }
+        self.live.set(live);
+    }
+
     /// Empties the table; cursors continue with entries added afterwards.
     pub(super) fn clear(&self, rt: &mut Rt, owner: Value) {
         *self.entries.borrow_mut() = Vec::new();
         *self.live_index.borrow_mut() = None;
         *self.slots.borrow_mut() = Vec::new();
+        self.hint.set((0, EMPTY));
         self.live.set(0);
         self.head.set(0);
         self.epoch.set(self.epoch.get() + 1);
@@ -522,7 +575,7 @@ impl Table {
                 let entry = &entries[pos];
                 cursor.pos = pos + 1;
                 cursor.seq = entry.seq + 1;
-                return Some((entry.key, entry.value));
+                return Some((entry.key, entry.value.get()));
             }
         }
         cursor.pos = entries.len();
@@ -572,6 +625,7 @@ impl Table {
 
     /// Rebuilds the index with room for `count` live entries at most half full.
     fn reindex(&self, count: usize) {
+        self.hint.set((0, EMPTY));
         let entries = self.entries.borrow();
         let size = (count * 2).max(8).next_power_of_two();
         let mask = size - 1;

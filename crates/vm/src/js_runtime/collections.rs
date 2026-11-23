@@ -152,9 +152,10 @@ fn exact_storage(rt: &Rt, this: Value) -> Option<Value> {
     if ty != type_rt(rt, &JS_MAP_TYPE) && ty != type_rt(rt, &JS_SET_TYPE) {
         return None;
     }
-    // SAFETY: the exact collection types have a trailing storage field.
+    // SAFETY: the exact collection types have a trailing storage field. Only
+    // `new_storage` writes it, so an initialized field necessarily holds a Table.
     let storage = unsafe { instance::field_unchecked(this, STORAGE) };
-    native::get::<Table>(&storage).is_some().then_some(storage)
+    (!storage.is_unbound()).then_some(storage)
 }
 
 /// [`storage`] of a subclass instance, or of a collection whose table is not made yet.
