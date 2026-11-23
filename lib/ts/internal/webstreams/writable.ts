@@ -561,7 +561,6 @@ function setUpWritableController(
 	controller.stream = stream;
 	stream.controller = controller;
 	controller.queue.reset();
-	controller.abortController = new AbortController();
 	controller.started = false;
 	controller.strategySize = sizeAlgorithm;
 	controller.strategyHWM = highWaterMark;

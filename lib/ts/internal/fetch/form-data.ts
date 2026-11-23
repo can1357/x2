@@ -20,13 +20,13 @@ import {
 } from "internal:blob";
 import {
 	type Dynamic,
+	copyBytes,
 	decodeUtf8,
 	indexOfBytes,
 	isAnyArrayBuffer,
 	notEnoughArguments,
 	setLength,
 	utf8,
-	viewBytes,
 	webidl,
 } from "internal:webstreams/util";
 import { URLSearchParams } from "node:url";
@@ -206,7 +206,8 @@ export class FormData {
 		if (typeof input === "string") {
 			bytes = utf8(input);
 		} else if (ArrayBuffer.isView(input) || isAnyArrayBuffer(input)) {
-			bytes = viewBytes(input);
+			// Parsed files keep these bytes as their store, so the caller's buffer is copied.
+			bytes = copyBytes(input);
 		} else {
 			const blob = blobInternal(input);
 			const sync = blob === undefined ? null : blobBytesSync(blob);

@@ -139,13 +139,6 @@ export function setLength(fn: Dynamic, length: number): void {
 // Bytes.
 // ---------------------------------------------------------------------------------------
 
-const EMPTY = new Uint8Array(0);
-
-/** The empty byte array (never written to). */
-export function emptyBytes(): Uint8Array {
-	return EMPTY;
-}
-
 /** Whether `value` is an ArrayBuffer or SharedArrayBuffer. */
 export function isAnyArrayBuffer(value: unknown): value is ArrayBuffer {
 	return value instanceof ArrayBuffer || (typeof SharedArrayBuffer === "function" && value instanceof SharedArrayBuffer);

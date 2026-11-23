@@ -8,6 +8,7 @@
 // shared with the writable and transform halves, `Response` and `node:stream/web`.
 
 import { codedError } from "internal:errors";
+import * as natives from "internal:modules";
 import { inspect } from "internal:util/inspect";
 import {
 	type Dynamic,
@@ -15,6 +16,7 @@ import {
 	Queue,
 	SizedQueue,
 	concatBytes,
+	copyBytes,
 	decodeUtf8,
 	deferred,
 	defineInspect,
@@ -1453,7 +1455,8 @@ function byteControllerCommitPullIntoDescriptor(stream: ReadableStreamInternal, 
 	}
 }
 
-function byteControllerRespond(controller: ByteControllerInternal, bytesWritten: number): void {
+/** `ReadableByteStreamControllerRespond`: `byobRequest.respond(bytesWritten)` (0 once closed). */
+export function byteControllerRespond(controller: ByteControllerInternal, bytesWritten: number): void {
 	const first = controller.pendingPullIntos.peek();
 	const state = controller.stream.state;
 	if (state === "closed") {
@@ -1630,7 +1633,7 @@ class DirectSource {
 		if (this.ended) return 0;
 		let bytes: Uint8Array;
 		if (typeof chunk === "string") bytes = utf8(chunk);
-		else if (ArrayBuffer.isView(chunk) || isAnyArrayBuffer(chunk)) bytes = viewBytes(chunk).slice();
+		else if (ArrayBuffer.isView(chunk) || isAnyArrayBuffer(chunk)) bytes = copyBytes(chunk);
 		else throw new TypeError("Expected text, ArrayBuffer or ArrayBufferView");
 		if (bytes.length === 0) return 0;
 		this.pending.push(bytes);
@@ -2098,8 +2101,9 @@ export function readableStreamPipeTo(
 			const { promise, resolve, reject } = Promise.withResolvers<boolean>();
 			defaultReaderRead(reader, {
 				chunk(chunk) {
-					currentWrite = writableStreamDefaultWriterWrite(writer, chunk);
-					markHandled(currentWrite);
+					// Shutdown waits for writes to settle; a rejected write errors `dest`,
+					// which the shutdown action then reports.
+					currentWrite = writableStreamDefaultWriterWrite(writer, chunk).then(undefined, () => undefined);
 					resolve(false);
 				},
 				close: () => resolve(true),
@@ -2165,8 +2169,7 @@ function findAsyncIteratorPrototype(): object {
 }
 
 type IteratorState = {
-	reader: DefaultReaderInternal | undefined;
-	stream: ReadableStreamInternal;
+	reader: DefaultReaderInternal;
 	preventCancel: boolean;
 	ongoing: Promise<IteratorResult<unknown>> | undefined;
 	finished: boolean;
@@ -2183,10 +2186,6 @@ function iteratorStateOf(value: unknown, method: string): IteratorState {
 
 function iteratorNextSteps(state: IteratorState): Promise<IteratorResult<unknown>> {
 	if (state.finished) return Promise.resolve({ value: undefined, done: true });
-	if (state.reader === undefined) {
-		if (state.stream.reader !== undefined) return Promise.reject(invalidState("ReadableStream is locked"));
-		state.reader = acquireDefaultReader(state.stream);
-	}
 	const reader = state.reader;
 	const { promise, resolve, reject } = Promise.withResolvers<IteratorResult<unknown>>();
 	defaultReaderRead(reader, {
@@ -2208,14 +2207,8 @@ function iteratorNextSteps(state: IteratorState): Promise<IteratorResult<unknown
 function iteratorReturnSteps(state: IteratorState, value: unknown): Promise<IteratorResult<unknown>> {
 	if (state.finished) return Promise.resolve({ value, done: true });
 	state.finished = true;
+	// The reader stays attached until the iterator finishes, so it still has its stream.
 	const reader = state.reader;
-	if (reader === undefined) {
-		if (!state.preventCancel && state.stream.reader === undefined) {
-			return readableStreamCancel(state.stream, value).then(() => ({ value, done: true }));
-		}
-		return Promise.resolve({ value, done: true });
-	}
-	if (reader.stream === undefined) return Promise.resolve({ value, done: true });
 	if (!state.preventCancel) {
 		const result = readerGenericCancel(reader, value);
 		defaultReaderRelease(reader);
@@ -2271,7 +2264,7 @@ function createAsyncIterator(stream: ReadableStreamInternal, preventCancel: bool
 	if (stream.reader !== undefined) throw invalidState("ReadableStream is locked");
 	const reader = acquireDefaultReader(stream);
 	const iterator = Object.create(asyncIteratorPrototype);
-	const state: IteratorState = { reader, stream, preventCancel, ongoing: undefined, finished: false };
+	const state: IteratorState = { reader, preventCancel, ongoing: undefined, finished: false };
 	Object.defineProperty(iterator, kIteratorState, { value: state, writable: false, enumerable: false, configurable: false });
 	return iterator;
 }
@@ -2339,13 +2332,6 @@ export function readableStreamFromIterable(asyncIterable: unknown): ReadableStre
 // Whole-stream consumers (Bun's ReadableStream.prototype.text/json/bytes/blob, bodies).
 // ---------------------------------------------------------------------------------------
 
-/** The Blob constructor, registered by `internal:blob` (which imports this module). */
-let blobFactory: ((bytes: Uint8Array, type: string) => unknown) | undefined;
-
-export function registerBlobFactory(factory: (bytes: Uint8Array, type: string) => unknown): void {
-	blobFactory = factory;
-}
-
 function chunkError(): TypeError {
 	return new TypeError("Expected text, ArrayBuffer or ArrayBufferView");
 }
@@ -2359,6 +2345,8 @@ export function readAllChunks(stream: ReadableStreamInternal, keepLocked = false
 	if (stream.disturbed) return Promise.reject(invalidState("ReadableStream has already been used"));
 	if (stream.reader !== undefined) return Promise.reject(invalidState("ReadableStream is locked"));
 	const reader = acquireDefaultReader(stream);
+	// Consumption disturbs the stream even when it is already closed and nothing is read.
+	stream.disturbed = true;
 	const direct = stream.direct;
 	if (direct !== undefined) direct.oneShot = true;
 	const chunks: Uint8Array[] = [];
@@ -2469,7 +2457,8 @@ function consumeStream(stream: ReadableStreamInternal, kind: "text" | "json" | "
 		case "bytes":
 			return readAllBytes(stream);
 		default:
-			return readAllBytes(stream).then((bytes) => (blobFactory as (bytes: Uint8Array, type: string) => unknown)(bytes, ""));
+			// `internal:blob` imports this module, so it is loaded on first use instead.
+			return readAllBytes(stream).then((bytes) => natives.builtin("internal:blob").createBlob(bytes, ""));
 	}
 }
 

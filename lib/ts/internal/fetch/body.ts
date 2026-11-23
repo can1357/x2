@@ -15,8 +15,10 @@ import { type HeaderList } from "internal:fetch/headers";
 import {
 	type ByteControllerInternal,
 	type ReadableStreamInternal,
+	acquireDefaultReader,
 	byteControllerClose,
 	byteControllerEnqueue,
+	byteControllerRespond,
 	createReadableByteStream,
 	readAllChunks,
 	readableInternal,
@@ -105,6 +107,8 @@ function bytesStream(bytes: Uint8Array): ReadableStreamInternal {
 			const controller = stream.controller as ByteControllerInternal;
 			if (bytes.length > 0) byteControllerEnqueue(controller, bytes.slice());
 			byteControllerClose(controller);
+			// Closing settles default reads only; a BYOB read still waiting gets its empty view.
+			if (controller.pendingPullIntos.length > 0) byteControllerRespond(controller, 0);
 			return Promise.resolve(undefined);
 		},
 		() => Promise.resolve(undefined),
@@ -113,16 +117,28 @@ function bytesStream(bytes: Uint8Array): ReadableStreamInternal {
 	return stream;
 }
 
+/**
+ * The `body` of a body whose source a consumer already read: closed, disturbed and locked, as a
+ * stream body is after its consumer drained it (Bun's shape), so the bytes cannot be read again.
+ */
+function consumedStream(): ReadableStreamInternal {
+	const stream = bytesStream(new Uint8Array(0));
+	byteControllerClose(stream.controller as ByteControllerInternal);
+	acquireDefaultReader(stream);
+	stream.disturbed = true;
+	return stream;
+}
+
 /** The body's stream (`Body.body`), created from its source on first use. */
 export function bodyStream(body: BodyInternal): ReadableStreamInternal {
 	if (body.stream !== null) return body.stream;
 	const source = body.source;
 	let stream: ReadableStreamInternal;
-	if (source.kind === "text") stream = bytesStream(utf8(source.text));
+	if (body.used) stream = consumedStream();
+	else if (source.kind === "text") stream = bytesStream(utf8(source.text));
 	else if (source.kind === "bytes") stream = bytesStream(source.bytes);
 	else if (source.kind === "blob") stream = blobStream(source.blob);
 	else throw new Error("stream body without a stream");
-	if (body.used) stream.disturbed = true;
 	body.stream = stream;
 	return stream;
 }
@@ -144,21 +160,28 @@ function unusable(body: BodyInternal): boolean {
 	return stream !== null && (stream.disturbed || stream.reader !== undefined);
 }
 
-type Consumed = { text: string } | { bytes: Uint8Array };
+/**
+ * A consumed body: its text, or its bytes, `shared` when they are the immutable storage of the
+ * body's source or a blob store (a stream's chunks are copied, since their producer may still
+ * hold them).
+ */
+type Consumed = { text: string } | { bytes: Uint8Array; shared: boolean };
 
-/** Reads the whole body once: a string when it is text, else its bytes (possibly shared; read-only). */
+/** Reads the whole body once: a string when it is text, else its bytes (read-only when shared). */
 function consumeBody(body: BodyInternal | null): Promise<Consumed> {
-	if (body === null) return Promise.resolve({ bytes: new Uint8Array(0) });
+	if (body === null) return Promise.resolve({ bytes: new Uint8Array(0), shared: false });
 	if (unusable(body)) return Promise.reject(bodyUsedError());
 	const stream = body.stream;
 	if (stream !== null) {
-		return readAllChunks(stream, true).then(({ chunks, size, text }) => (text !== null ? { text } : { bytes: concatBytes(chunks, size, true) }));
+		return readAllChunks(stream, true).then(({ chunks, size, text }) =>
+			text !== null ? { text } : { bytes: concatBytes(chunks, size), shared: false },
+		);
 	}
 	body.used = true;
 	const source = body.source;
 	if (source.kind === "text") return Promise.resolve({ text: source.text });
-	if (source.kind === "bytes") return Promise.resolve({ bytes: source.bytes });
-	if (source.kind === "blob") return blobBytes(source.blob).then((bytes) => ({ bytes }));
+	if (source.kind === "bytes") return Promise.resolve({ bytes: source.bytes, shared: true });
+	if (source.kind === "blob") return blobBytes(source.blob).then((bytes) => ({ bytes, shared: true }));
 	return Promise.reject(new Error("stream body without a stream"));
 }
 
@@ -166,10 +189,10 @@ function asText(consumed: Consumed): string {
 	return "text" in consumed ? consumed.text : decodeUtf8(consumed.bytes);
 }
 
-/** Owned bytes of a consumed body (sources and blob stores are shared, so they are copied). */
-function asOwnedBytes(consumed: Consumed, body: BodyInternal | null): Uint8Array {
+/** Owned bytes of a consumed body (shared sources and blob stores are copied). */
+function asOwnedBytes(consumed: Consumed): Uint8Array {
 	if ("text" in consumed) return utf8(consumed.text);
-	return body !== null && body.stream === null ? consumed.bytes.slice() : consumed.bytes;
+	return consumed.shared ? consumed.bytes.slice() : consumed.bytes;
 }
 
 export function bodyText(body: BodyInternal | null): Promise<string> {
@@ -181,7 +204,7 @@ export function bodyJson(body: BodyInternal | null): Promise<unknown> {
 }
 
 export function bodyBytes(body: BodyInternal | null): Promise<Uint8Array> {
-	return consumeBody(body).then((consumed) => asOwnedBytes(consumed, body));
+	return consumeBody(body).then(asOwnedBytes);
 }
 
 export function bodyArrayBuffer(body: BodyInternal | null): Promise<ArrayBuffer> {
@@ -197,7 +220,7 @@ export function bodyMimeType(body: BodyInternal | null, headers: HeaderList): st
 
 export function bodyBlob(body: BodyInternal | null, headers: HeaderList): Promise<Blob> {
 	const type = bodyMimeType(body, headers);
-	return consumeBody(body).then((consumed) => createBlob(asOwnedBytes(consumed, body), type));
+	return consumeBody(body).then((consumed) => createBlob(asOwnedBytes(consumed), type));
 }
 
 export function bodyFormData(body: BodyInternal | null, headers: HeaderList): Promise<unknown> {

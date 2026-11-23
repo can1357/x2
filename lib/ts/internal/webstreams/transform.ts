@@ -69,11 +69,6 @@ export class TransformStream {
 	}
 
 	constructor(transformer: Dynamic = undefined, writableStrategy: Dynamic = undefined, readableStrategy: Dynamic = undefined) {
-		if (transformer === CREATE) {
-			this.#s = writableStrategy as TransformStreamInternal;
-			this.#s.object = this;
-			return;
-		}
 		const source = transformer === undefined ? null : transformer;
 		if (source !== null && typeof source !== "object" && typeof source !== "function") {
 			throw new TypeError("TransformStream constructor takes an object as its first argument");

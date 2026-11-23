@@ -1,7 +1,8 @@
 // internal:web — the web platform globals built on the WHATWG Streams, File API and Fetch body
-// modules, loaded together so the modules' cross-registrations (blob factory, FormData parser,
-// body owners) are in place before any of these classes is used. The runtime's lazy globals
-// and `node:stream/web` take their classes from here.
+// modules, loaded together so the modules' cross-registrations (FormData parser, body owners)
+// are in place before any of these classes is used. The runtime's lazy globals and
+// `node:stream/web` take their classes from here; the compression streams live in
+// `internal:webstreams/compression`.
 
 export {
 	ReadableByteStreamController,

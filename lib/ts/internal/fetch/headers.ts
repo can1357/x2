@@ -69,12 +69,9 @@ export class HeaderList {
 	setCookies: string[] = [];
 	/** The sorted names, cached until the next change. */
 	sortedCache: string[] | null = null;
-	/** Bumped on every change, so live iterators see edits. */
-	version = 0;
 
 	changed(): void {
 		this.sortedCache = null;
-		this.version++;
 	}
 
 	append(name: string, value: string): void {

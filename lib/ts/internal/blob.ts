@@ -31,7 +31,6 @@ import {
 	createReadableStream,
 	defaultControllerClose,
 	defaultControllerEnqueue,
-	registerBlobFactory,
 } from "internal:webstreams/readable";
 
 // ---------------------------------------------------------------------------------------
@@ -555,8 +554,6 @@ setLength(File, 2);
 	redefineInOrder(proto, ["constructor"], () => {});
 	Object.defineProperty(proto, Symbol.toStringTag, { value: "Blob", writable: false, enumerable: false, configurable: true });
 }
-
-registerBlobFactory((bytes, type) => createBlob(bytes, type));
 
 // `structuredClone` copies a blob (or file) as a new object over the same immutable stores.
 registerHostCloner((value: unknown) => {
