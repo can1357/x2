@@ -608,8 +608,7 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                                 helpers::BYTES_SLICE_ADD,
                                 &[sequence, start, stop, step, suffix],
                             )?;
-                            let missing = access::kval(rec, Value::MISSING)?;
-                            rec.guard(IrOp::NE, joined, missing)?;
+                            rec.guard_accepted(joined)?;
                             Ok(joined)
                         })?;
                         rec.set(insn.a, joined);
@@ -619,8 +618,7 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 let y = operand(rec, cy, sy)?;
                 let inplace = access::ki64(rec, i64::from(form(op) == OperatorForm::InPlace))?;
                 let joined = helpers::call(rec, helpers::BYTES_ADD, &[x, y, inplace])?;
-                let missing = access::kval(rec, Value::MISSING)?;
-                rec.guard(IrOp::NE, joined, missing)?;
+                rec.guard_accepted(joined)?;
                 rec.set(insn.a, joined);
                 return Ok(());
             }
@@ -646,8 +644,7 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 let x = operand(rec, cx, sx)?;
                 let y = operand(rec, cy, sy)?;
                 let repeated = helpers::call(rec, helpers::LIST_REPEAT, &[x, y])?;
-                let missing = access::kval(rec, Value::MISSING)?;
-                rec.guard(IrOp::NE, repeated, missing)?;
+                rec.guard_accepted(repeated)?;
                 let repeated = rec.emit(IrOp::UNBOX, IrType::LIST.guarded(), repeated.0, 0)?;
                 rec.set(insn.a, repeated);
                 return Ok(());

@@ -4817,8 +4817,7 @@ pub(super) fn narrow(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
 /// `Value` memory, a `val` argument or a slot at a `CALLG`; a failed allocation exits.
 pub(super) fn box_wide(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
     let boxed = helpers::call(rec, helpers::BOX_WIDE, &[r])?;
-    let missing = kval(rec, Value::MISSING)?;
-    rec.guard(IrOp::NE, boxed, missing)?;
+    rec.guard_accepted(boxed)?;
     Ok(boxed)
 }
 
@@ -5042,8 +5041,7 @@ pub(super) fn percent(
     }
     let boxed = rec.boxed(args)?;
     let result = helpers::call(rec, helpers::STR_MOD, &[template, boxed])?;
-    let missing = kval(rec, Value::MISSING)?;
-    rec.guard(IrOp::NE, result, missing)?;
+    rec.guard_accepted(result)?;
     Ok(result)
 }
 

@@ -414,8 +414,7 @@ impl Recorder {
     fn make_generator(&mut self, deferred: &DeferredGen) -> RecResult<()> {
         let nargs = self.ki64(i64::try_from(deferred.args.len()).unwrap_or(0))?;
         let made = helpers::call(self, helpers::GEN_NEW, &[deferred.callee_ref, nargs])?;
-        let missing = self.kval(Value::MISSING)?;
-        self.guard(IrOp::NE, made, missing)?;
+        self.guard_accepted(made)?;
         let g = self.emit(IrOp::UNBOX, IrType::OBJ.guarded(), made.0, 0)?;
         for (index, &arg) in deferred.args.iter().enumerate() {
             let boxed = self.boxed(arg)?;
@@ -777,8 +776,7 @@ impl Recorder {
             let tuple = access::new_tuple(self, items)?;
             let op = self.ki64(op)?;
             let made = helpers::call(self, helpers::CONSUMER_BUILD, &[op, tuple])?;
-            let missing = self.kval(Value::MISSING)?;
-            self.guard(IrOp::NE, made, missing)?;
+            self.guard_accepted(made)?;
             return Ok(made);
         }
         match consumer.kind {
@@ -807,8 +805,7 @@ impl Recorder {
                 }
                 let tuple = access::new_tuple(self, items)?;
                 let joined = helpers::call(self, helpers::STR_JOIN, &[separator, tuple])?;
-                let missing = self.kval(Value::MISSING)?;
-                self.guard(IrOp::NE, joined, missing)?;
+                self.guard_accepted(joined)?;
                 Ok(joined)
             }
         }

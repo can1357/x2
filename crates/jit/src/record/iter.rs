@@ -142,8 +142,7 @@ fn range_iter(rec: &mut Recorder, callee: usize, first: usize, count: u8) -> Rec
         return virtual_range_iter(rec, start, stop);
     }
     let iterator = helpers::call(rec, helpers::RANGE_ITER, &[start, stop, step])?;
-    let missing = kval(rec, Value::MISSING)?;
-    rec.guard(IrOp::NE, iterator, missing)?;
+    rec.guard_accepted(iterator)?;
     Ok(iterator)
 }
 
@@ -210,8 +209,7 @@ fn guard_iterator_type(rec: &mut Recorder, it: IrRef, ty: Gc<Type>) -> RecResult
 /// a failure exits to the instruction, which the interpreter re-executes.
 pub(super) fn new_iter(rec: &mut Recorder, object: IrRef) -> RecResult<IrRef> {
     let iterator = helpers::call(rec, helpers::NEW_ITER, &[object])?;
-    let missing = kval(rec, Value::MISSING)?;
-    rec.guard(IrOp::NE, iterator, missing)?;
+    rec.guard_accepted(iterator)?;
     Ok(iterator)
 }
 

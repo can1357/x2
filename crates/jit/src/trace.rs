@@ -182,6 +182,9 @@ pub struct ExitSnapshot {
     pub dict_get_miss: bool,
     /// This guard exits when a value the recording speculated on (a divisor) is another one.
     pub speculated: bool,
+    /// This guard exits when a helper declined (returned `MISSING`) for inputs it would decline
+    /// again: a side trace started at it records the same call (`SNAP_DECLINED`).
+    pub declined: bool,
     /// The highest slot extent (exclusive) over all frames, relative to the loop BASE.
     pub top: u32,
     /// Inlined frames, outermost first (none at depth 0).

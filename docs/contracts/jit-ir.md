@@ -926,10 +926,13 @@ an untaken snapshot's may: no exit reads them, §11.4), and a `CALLG` snapshot n
 generator marker (`CALLG` aborts a generator frame). The loop optimiser merges the loop snapshot's entries
 into body snapshots up to a generator marker, and copies the marker and its entries as they are.
 
-**Policy flags.** `SNAP_DICT_GET_MISS` (0x02) and `SNAP_SPECULATED` (0x80) change nothing
-about what an exit restores; they tell the engine what hot exits through the snapshot mean
-(`ExitSnapshot::dict_get_miss`, `ExitSnapshot::speculated`; jit.md §10.5, §11 "Speculated
-divisors"). The loop optimiser copies them with the snapshot.
+**Policy flags.** `SNAP_DICT_GET_MISS` (0x02), `SNAP_DECLINED` (0x08) and `SNAP_SPECULATED`
+(0x80) change nothing about what an exit restores; they tell the engine what hot exits through
+the snapshot mean (`ExitSnapshot::dict_get_miss`, `ExitSnapshot::declined`,
+`ExitSnapshot::speculated`; jit.md §10.5, §11 "Speculated divisors"). `SNAP_DECLINED` is the
+own snapshot of a guard that a helper whose `MISSING` only means "declined these inputs" (the
+allocating and building helpers, `js_new_error`, `js_new_receiver`) did not decline
+(`Recorder::guard_accepted`). The loop optimiser copies them with the snapshot.
 
 **Running snapshots (ADR 0117).** A snapshot taken inside a function frame the trace inlined
 above inlined generator bodies has the flag `SNAP_GEN_RUNNING` (0x04) and the layout

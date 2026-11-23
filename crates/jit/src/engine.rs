@@ -3323,6 +3323,8 @@ impl Engine {
             }
             return EXIT_CONTINUE;
         }
+        // The exit's fast exit block ran its hot count down to zero (read before any re-arm).
+        let fast_zero = self.exit_counter(id, exitno) == Some(0);
         let counter = &trace.exit_counts[exitno as usize];
         counter.set(counter.get().saturating_add(1));
         // The tail of a trace without `LOOP` is its normal way out, never a side exit.
@@ -3418,7 +3420,7 @@ impl Engine {
                     && snapshot.sunk.is_empty()
                     && snapshot.generators.is_empty()
                     && trace.code.loops().contains(&snapshot.pc));
-        } else if self.exit_counter(id, exitno) == Some(0) {
+        } else if fast_zero {
             // The fast exit block counted the exit hot: re-arm it, and let the exit be hot.
             counter.set(counter.get().max(self.options.hotexit));
             self.rearm_exit(id, exitno, self.options.hotexit.max(1));
@@ -3541,7 +3543,15 @@ impl Engine {
         // A side trace's guard at its own start that fails on a value its recording did not
         // see (another receiver class at a polymorphic header) grows a side trace there in
         // turn, which records that value's path: up to `START_CHAIN_MAX` deep.
-        let start_chain = no_progress && recordable && self.start_chain(&trace) < START_CHAIN_MAX;
+        // Not at a helper's decline (`SNAP_DECLINED`): the next link would record the same
+        // call, which declines the same way (a chain of copies, each running the helper).
+        let start_chain = no_progress
+            && recordable
+            && !snapshot.declined
+            && self.start_chain(&trace) < START_CHAIN_MAX;
+        // A side trace whose start keeps declining: its exits there count toward the unlink
+        // below through its fast exit block too (armed with the exits left, `side_given_up`).
+        let declining = no_progress && snapshot.declined;
         if hot && snapshot.speculated {
             // The divisor the recording speculated on varies: the instruction (where the
             // exit resumes) divides in every later recording.
@@ -3581,6 +3591,13 @@ impl Engine {
         } else if no_progress {
             if start_chain && counter.get() >= self.options.hotexit {
                 self.start_side(vm, &trace, exitno, snapshot, resume, true);
+            }
+            // A declining start's fast exit block is armed with the exits left until the
+            // unlink once the exit was hot (`side_given_up`): its count run down to zero is
+            // all of them. (Otherwise the side trace would run the declining helper on every
+            // pass, before its exit, for good.)
+            if declining && fast_zero && counter.get() > self.options.hotexit {
+                counter.set(counter.get().max(UNLINK_START_EXITS));
             }
             // Only a side trace whose start keeps failing for good is unlinked (its chained
             // side trace, if any, takes these exits): an exit there now and then is a guard
@@ -3703,8 +3720,14 @@ impl Engine {
                     .get(exitno as usize)
                     .is_some_and(|aborts| aborts.get() >= SIDE_MAX_ABORTS));
         if side_given_up {
-            // Nothing will grow here: the fast exit block need not come back.
-            self.rearm_exit(id, exitno, u32::MAX);
+            // Nothing will grow here: the fast exit block need not come back, except at a
+            // side trace's declining start, where the exits it runs count toward the unlink.
+            let rearm = if declining {
+                UNLINK_START_EXITS.saturating_sub(counter.get()).max(1)
+            } else {
+                u32::MAX
+            };
+            self.rearm_exit(id, exitno, rearm);
             // A tree that most entries leave through such an exit, and through the slow
             // handler, costs more than it runs (generators: an exit inside an inlined generator
             // body on every item): retired.

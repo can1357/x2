@@ -202,6 +202,7 @@ impl Fixture {
             kind: ExitKind::Guard,
             dict_get_miss: false,
             speculated: false,
+            declined: false,
             top: 3,
             frames: Vec::new(),
             entries: vec![
@@ -251,6 +252,7 @@ impl Fixture {
             kind: ExitKind::Sync,
             dict_get_miss: false,
             speculated: false,
+            declined: false,
             top: 3,
             frames: Vec::new(),
             entries: Vec::new(),
@@ -713,6 +715,7 @@ fn a_same_frame_link_poll_resumes_a_different_trace_without_entering_its_anchor(
             kind: ExitKind::Sync,
             dict_get_miss: false,
             speculated: false,
+            declined: false,
             top: 3,
             frames: Vec::new(),
             entries: Vec::new(),
@@ -861,6 +864,7 @@ fn exits_materialise_sunk_objects() {
             kind: ExitKind::Guard,
             dict_get_miss: false,
             speculated: false,
+            declined: false,
             top: 3,
             frames: Vec::new(),
             entries: vec![

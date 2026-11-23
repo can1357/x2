@@ -394,8 +394,7 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             return Ok(());
         }
         let joined = helpers::call(rec, helpers::STR_JOIN, &[separator, items])?;
-        let missing = kval(rec, Value::MISSING)?;
-        rec.guard(IrOp::NE, joined, missing)?;
+        rec.guard_accepted(joined)?;
         rec.set(insn.a, joined);
         return Ok(());
     }
@@ -1078,8 +1077,7 @@ fn new_generator(
         i64::try_from(given).map_err(|_| Abort("too many arguments"))?,
     )?;
     let made = helpers::call(rec, helpers::GEN_NEW, &[callee_ref, nargs])?;
-    let missing = kval(rec, Value::MISSING)?;
-    rec.guard(IrOp::NE, made, missing)?;
+    rec.guard_accepted(made)?;
     let g = rec.emit(IrOp::UNBOX, IrType::OBJ.guarded(), made.0, 0)?;
     let first = code.param_base();
     let mut params = Vec::with_capacity(given);
@@ -1715,8 +1713,7 @@ fn js_new(
         };
         let inline = rec.inline_stack_locations(insn.pc)?;
         let error = helpers::call(rec, helpers::constructors::JS_NEW_ERROR, &[ctor_ref, message, inline])?;
-        let missing = kval(rec, Value::MISSING)?;
-        rec.guard(IrOp::NE, error, missing)?;
+        rec.guard_accepted(error)?;
         rec.set(insn.a, error);
         return Ok(true);
     }
@@ -1746,8 +1743,7 @@ fn js_new(
         JsNewPlan::Function(_) => {
             let ctor_ref = rec.boxed(ctor_ref)?;
             let receiver = helpers::call(rec, helpers::constructors::JS_NEW_RECEIVER, &[ctor_ref])?;
-            let missing = kval(rec, Value::MISSING)?;
-            rec.guard(IrOp::NE, receiver, missing)?;
+            rec.guard_accepted(receiver)?;
             receiver
         }
     };
@@ -2801,8 +2797,7 @@ fn emit_fold(rec: &mut Recorder, op: i64, slot: usize, kind: Kind) -> RecResult<
     let sequence = rec.get(slot)?;
     let op = ki64(rec, op)?;
     let folded = helpers::call(rec, helpers::SEQ_FOLD, &[sequence, op])?;
-    let missing = kval(rec, Value::MISSING)?;
-    rec.guard(IrOp::NE, folded, missing)?;
+    rec.guard_accepted(folded)?;
     let t = if kind == Kind::Float {
         IrType::FLT
     } else {
@@ -3197,8 +3192,7 @@ fn emit_leaf(
             // No `ERRCHK` (a body of an inlined generator may make a range too): a failure
             // exits before the call, which the interpreter makes again and raises.
             let made = helpers::call(rec, helpers::RANGE_NEW, &[start, stop, step])?;
-            let missing = kval(rec, Value::MISSING)?;
-            rec.guard(IrOp::NE, made, missing)?;
+            rec.guard_accepted(made)?;
             Ok(made)
         }
     }

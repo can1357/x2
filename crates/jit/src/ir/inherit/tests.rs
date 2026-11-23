@@ -119,6 +119,7 @@ fn yield_from_exit() -> ExitSnapshot {
         kind: ExitKind::Guard,
         dict_get_miss: false,
         speculated: false,
+        declined: false,
         top: TOP,
         frames: Vec::new(),
         entries: Vec::new(),

@@ -20,6 +20,14 @@ pub const SNAP_DICT_GET_MISS: u8 = 0x02;
 /// restoring the snapshot is unchanged.
 pub const SNAP_SPECULATED: u8 = 0x80;
 
+/// A guard that a helper did not decline (its result is not `MISSING`).
+///
+/// The helper's `MISSING` only means it declined these inputs (the interpreter re-executes
+/// the instruction): a side trace starting at that exit records the same call, so the engine
+/// grows no start chain there and unlinks a side trace whose start keeps declining
+/// (jit.md §10.5); restoring the snapshot is unchanged.
+pub const SNAP_DECLINED: u8 = 0x08;
+
 /// The exit resumes inside running generator frames (ADR 0117, jit-ir.md §5.8).
 ///
 /// The generator

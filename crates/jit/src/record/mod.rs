@@ -1497,6 +1497,19 @@ impl Recorder {
         self.emit(op, IrType::NIL.guarded(), a.0, b.0).map(drop)
     }
 
+    /// Guards that the helper call `result` did not decline (`NE result MISSING`), for a
+    /// helper whose `MISSING` only means it declined these inputs. The guard gets its own
+    /// snapshot, flagged [`crate::ir::snap::SNAP_DECLINED`]: a side trace starting at its exit
+    /// would record the same call, so the engine grows no start chain there.
+    pub fn guard_accepted(&mut self, result: IrRef) -> RecResult<()> {
+        let missing = self.kval(Value::MISSING)?;
+        self.take_snapshot(self.pc, crate::ir::snap::SNAP_DECLINED)?;
+        self.needsnap = false;
+        self.guard(IrOp::NE, result, missing)?;
+        self.needsnap = true;
+        Ok(())
+    }
+
     /// Guards apart the objects that keep the load `load` (about to be emitted) from being
     /// forwarded (`opt::mem::alias_blockers`): when a store to the same slot of another
     /// object ref lies between the load and an earlier access to its location, and the
