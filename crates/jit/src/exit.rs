@@ -589,6 +589,13 @@ unsafe fn delayed_store(
                 let offset = crate::ir::field::inline_value_offset(index) as usize;
                 at.add(offset).cast::<u64>().write_unaligned(bits);
             }
+            SunkTarget::DictWord(word) => {
+                let entries = at
+                    .add(crate::ir::Field::DictEntries.offset() as usize)
+                    .cast::<*mut u64>()
+                    .read_unaligned();
+                entries.add(usize::from(word)).write_unaligned(bits);
+            }
             // Generator image slot `k` (jit-ir.md §11.4): the image follows the core inline.
             // The slot lies below the image top (at most the generator's slot count), so the
             // collector traces the value.

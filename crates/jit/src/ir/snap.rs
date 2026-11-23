@@ -189,6 +189,8 @@ pub enum StoreTarget {
     /// Generator image slot `k` (`ASTORE` through `AREF (FREF g gen.image) KI64 k`; its value
     /// is a sunk allocation, jit-ir.md §11.4).
     Image(u16),
+    /// Dict entry value word `w` (`ASTORE` through `AREF (FLOAD d dict.entries) KI64 w`).
+    DictWord(u16),
 }
 
 impl StoreTarget {
@@ -196,6 +198,8 @@ impl StoreTarget {
     const INLINE: u32 = 1 << 16;
     /// Bit 17 of the code marks a generator image slot.
     const IMAGE: u32 = 1 << 17;
+    /// Bit 18 of the code marks a dict entry value word.
+    const DICT_WORD: u32 = 1 << 18;
 
     /// The entry's slot bits for this target.
     pub const fn code(self) -> u32 {
@@ -203,12 +207,15 @@ impl StoreTarget {
             Self::Field(field) => field as u32,
             Self::Inline(index) => Self::INLINE | index as u32,
             Self::Image(slot) => Self::IMAGE | slot as u32,
+            Self::DictWord(word) => Self::DICT_WORD | word as u32,
         }
     }
 
     /// The target of slot bits `code`.
     pub const fn from_code(code: u32) -> Self {
-        if code & Self::IMAGE != 0 {
+        if code & Self::DICT_WORD != 0 {
+            Self::DictWord(code as u16)
+        } else if code & Self::IMAGE != 0 {
             Self::Image(code as u16)
         } else if code & Self::INLINE != 0 {
             Self::Inline(code as u16)

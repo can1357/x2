@@ -418,7 +418,11 @@ impl Checker<'_> {
                 Some((address.ref1(), crate::ir::StoreTarget::Inline(address.op2)))
             }
             (IrOp::ASTORE, _) => crate::ir::sunk::image_slot(buf, ins)
-                .map(|(object, slot)| (object, crate::ir::StoreTarget::Image(slot))),
+                .map(|(object, slot)| (object, crate::ir::StoreTarget::Image(slot)))
+                .or_else(|| {
+                    crate::ir::sunk::dict_word(buf, ins)
+                        .map(|(object, word)| (object, crate::ir::StoreTarget::DictWord(word)))
+                }),
             _ => None,
         }
     }
@@ -1314,7 +1318,9 @@ impl Checker<'_> {
                     format!("deferred store of {} to {}", t.name(), field.name())
                 })
             }
-            crate::ir::StoreTarget::Inline(_) | crate::ir::StoreTarget::Image(_) => {
+            crate::ir::StoreTarget::Inline(_)
+            | crate::ir::StoreTarget::Image(_)
+            | crate::ir::StoreTarget::DictWord(_) => {
                 ensure(t.is_value(), || {
                     "deferred inline store of a raw value".to_owned()
                 })

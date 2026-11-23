@@ -596,6 +596,7 @@ fn fast_store(store: &crate::trace::StoreRecord) -> bool {
                 )
             }
             SunkTarget::Inline(_) => true,
+            SunkTarget::DictWord(word) => u32::from(word) <= 4095,
             SunkTarget::Item(_) | SunkTarget::DictKey(_) => false,
         }
 }

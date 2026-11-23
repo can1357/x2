@@ -578,6 +578,90 @@ fn js_method_dispatch_inlines_and_handles_shadowing_and_overwrite() {
     );
 }
 
+const DICT_PROP_LOOPS: &str = r#"
+function hotFields(n: number): number {
+    const o = { x: 1, y: 2 };
+    for (let i = 0; i < n; i++) {
+        o.x = (o.x + o.y) & 65535;
+        o.y = (o.y + 1) & 255;
+    }
+    return o.x + o.y;
+}
+
+function identicalWritesAndExitFlush(n: number): number {
+    const o = { x: 7, y: 0 };
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        // Every 4th iteration writes identical bits to o.x.
+        o.x = (i & 3) === 0 ? o.x : ((o.x + 3) & 1023);
+        o.y = i & 1 ? o.y : ((o.y + 1) & 63);
+        sum += o.x + o.y;
+    }
+    return sum + o.x * 1000 + o.y;
+}
+
+function aliasedDicts(n: number, alias: boolean): number {
+    const a = { x: 1, y: 2 };
+    const b = alias ? a : { x: 10, y: 20 };
+    for (let i = 0; i < n; i++) {
+        a.x = (a.x + b.y) & 65535;
+        b.y = (b.y + 1) & 255;
+    }
+    return a.x + a.y + b.x + b.y;
+}
+
+function heapBarriers(n: number): string {
+    const o: { s: string; k: number } = { s: "a", k: 0 };
+    for (let i = 0; i < n; i++) {
+        o.s = (i & 1) === 0 ? "p" + i : o.s;
+        o.k = (o.k + 1) & 1023;
+    }
+    return o.s + ":" + o.k;
+}
+
+console.log(hotFields(2000));
+console.log(hotFields(2000));
+console.log(identicalWritesAndExitFlush(2000));
+console.log(aliasedDicts(1500, false));
+console.log(aliasedDicts(1500, true));
+console.log(heapBarriers(1500));
+"#;
+
+#[test]
+fn js_dict_property_loops_keep_typed_phis_and_handle_identical_alias_and_gc() {
+    let s = Scratch::new("js_dict_props");
+    let script = s.write("dict_props.ts", DICT_PROP_LOOPS);
+    let (reference, _) = run_ok(&["--jit=off", "--baseline=off"], &script);
+    let (jit_out, jit_err) = run_ok(&["--jit=on", "--jit-hotloop=4", "--gc-verify"], &script);
+    assert_eq!(jit_out, reference, "JIT output differs\nstderr:\n{jit_err}");
+
+    // Listings are on stdout; trace IDs and their function names are on stderr.
+    let (listing, events) = run_ok(&["--jit=on", "--jit-hotloop=4", "--jit-dump=ir,trace"], &script);
+    let trace_id = events.lines().find_map(|line| {
+        let (id, _) = line.strip_prefix("[jit] summary trace ")?.split_once(" Loop at hotFields pc ")?;
+        Some(id)
+    }).expect("hotFields loop trace");
+    let header = format!("trace {trace_id} start ");
+    let ir_body = listing.split("[jit] ir\n").find(|ir| ir.starts_with(&header))
+        .expect("hotFields IR listing");
+    assert!(ir_body.lines().any(|line| line.starts_with("snap ")
+        && line.split_whitespace().any(|word| word.starts_with('S') && word.contains("]="))),
+        "no deferred dict entries:\n{ir_body}");
+    assert!(
+        !ir_body.contains("dict.mutations"),
+        "hot dict value overwrites should not touch dict.mutations:\n{ir_body}"
+    );
+    assert!(
+        !ir_body.contains("val PHI"),
+        "hot numeric dict fields should carry typed PHIs, not val PHI:\n{ir_body}"
+    );
+    let (baseline_out, baseline_err) = run_ok(&["--baseline=always"], &script);
+    assert_eq!(
+        baseline_out, reference,
+        "baseline output differs\nstderr:\n{baseline_err}"
+    );
+}
+
 #[test]
 fn dump_bc_shows_js_opcodes() {
     let s = Scratch::new("dumpbc");

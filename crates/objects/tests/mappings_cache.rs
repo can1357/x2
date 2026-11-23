@@ -367,6 +367,20 @@ fn cached_store_preserves_key_version_but_restarts_a_reentrant_equality_probe() 
     );
     assert_eq!(dict::keys_version(rt, dict), version);
     assert_eq!(get(rt, state, 2).expect("comparison restarted"), i(2));
+
+    // Assigning identical bits during __eq__ must not restart the probe.
+    dict::setitem(rt, state, i(2), i(0)).expect("reset comparison count");
+    dict::setitem(rt, state, i(7), i(99)).expect("same replacement");
+    dict::setitem(rt, state, i(3), Value::TRUE).expect("arm callback");
+    assert_eq!(
+        dict::lookup(rt, dict, query).expect("identical reentrant write"),
+        Some(i(99))
+    );
+    assert_eq!(dict::keys_version(rt, dict), version);
+    assert_eq!(
+        get(rt, state, 2).expect("identical write did not restart"),
+        i(1)
+    );
 }
 
 #[test]

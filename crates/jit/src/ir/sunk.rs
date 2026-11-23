@@ -64,6 +64,8 @@ pub enum SunkTarget {
     Inline(u16),
     /// An exact str key (boxed constant bits, trace-rooted) of a fixed dictionary.
     DictKey(u64),
+    /// Word `w` of a live dict's `entries` buffer (`ASTORE` through `AREF (FLOAD d dict.entries) KI64 w`).
+    DictWord(u16),
 }
 
 /// One store an exit replays into a materialised object.
@@ -243,6 +245,24 @@ pub fn image_slot(buf: &IrBuf, store: IrIns) -> Option<(IrRef, u16)> {
     }
     let slot = u16::try_from(buf.payload(address.ref2())).ok()?;
     Some((image.ref1(), slot))
+}
+
+/// The dict and constant entry-buffer word offset of an entry store (`ASTORE` through
+/// `AREF (FLOAD d dict.entries) KI64 w`), if `store` is one.
+pub fn dict_word(buf: &IrBuf, store: IrIns) -> Option<(IrRef, u16)> {
+    if store.op() != IrOp::ASTORE {
+        return None;
+    }
+    let address = buf.ins(store.ref1());
+    if address.op() != IrOp::AREF || buf.op(address.ref2()) != IrOp::KI64 {
+        return None;
+    }
+    let entries = buf.ins(address.ref1());
+    if entries.op() != IrOp::FLOAD || entries.op2 != Field::DictEntries as u16 {
+        return None;
+    }
+    let word = u16::try_from(buf.payload(address.ref2())).ok()?;
+    Some((entries.ref1(), word))
 }
 
 /// True when `r` is an allocation the sink pass removed (`r = RID_SINK`).

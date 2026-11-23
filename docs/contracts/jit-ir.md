@@ -1032,16 +1032,20 @@ generators are heap refs defined before the snapshot, generator markers are inne
 
 A loop that repeats a store into an object living across the loop keeps the value in a
 register and leaves the store to its exits. The cases are a range iterator's `current` and
-`remaining`, and an attribute updated in place (`p.x += …`).
+`remaining`, an attribute updated in place (`p.x += …`), and a dict entry at a guarded,
+constant word offset in the receiver's entries buffer.
 
 **When.** `opt::defer::defer_stores(buf)` runs after loop optimisation, narrowing and sinking
 (`record::Recorder::close`). A location qualifies when all of these hold:
-- it is a field (`FSTORE` through `FREF o f`) or an inline value (`ISTORE` through `IREF o i`);
+- it is a field (`FSTORE` through `FREF o f`), an inline value (`ISTORE` through `IREF o i`),
+  or a dict value (`ASTORE` through `AREF (FLOAD o dict.entries) w`, `0 ≤ w ≤ 4095`);
 - the trace stores to it on both sides of `LOOP`: the pre-roll's last store is of `v0` and the
   body's last of `v1`, with `PHI v0 v1` (or `v0 == v1`); `s0` is the first store of all (a
   location stored several times per iteration, `b.vx -= …` once per partner, defers all of
   them); at most `MAX_DEFERRED` = 32 locations per trace;
 - `o` is a constant, or a pre-roll value that is neither a `PHI` nor an allocation;
+- no guard between a deferred store and the next snapshot can exit using the snapshot from
+  before the store: the same exit cannot replay both the old and new memory state;
 - nothing after `s0` may observe the location: no `CALLL`/`CALLA`/`CALLS`/`CALLG` (a `CALLL` of
   a helper that reads only set and immutable memory, `Effects::LOAD_SET`, observes only a set's
   field), no load
@@ -1109,7 +1113,7 @@ past a `NEWTUPLE`; the entry.rs test `allocations_in_traces_survive_collections`
 - flag `STORE` (0x10);
 - `value` in the ref bits;
 - `target` in the slot bits (`StoreTarget::Field(id)`, `Inline(i)` = bit 16 | i, or
-  `Image(k)` = bit 17 | k, generator image slot `k`, §11.4);
+  `Image(k)` = bit 17 | k for generator image slot `k` (§11.4), or `DictWord(w)` = bit 18 | w);
 - `object` in the aux bits;
 - flag `SINK` when the value is a sunk allocation (only an `Image` store's, always).
 
@@ -1120,7 +1124,8 @@ snapshot (verifier).
 **Exits (the runtime, VmCore2 arm64, VmJit x64).**
 - An exit through a snapshot with deferred-store entries first writes each value into its
   object, exactly as the store would have:
-  - into a `Value` field or an inline value: boxed by its IR type;
+  - into a `Value` field, an inline value, or a dict value word: boxed by its IR type.
+    A dict exit loads the entries pointer from the receiver and writes word `w` of that buffer;
   - into a raw field: raw.
 
   The object is never a sunk allocation. The value is one only for an image store (§11.4):

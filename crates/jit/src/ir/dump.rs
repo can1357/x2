@@ -170,6 +170,9 @@ pub fn entries_text(entries: &[SnapEntry]) -> String {
                 crate::ir::StoreTarget::Image(slot) => {
                     let _ = write!(out, "@{slot}");
                 }
+                crate::ir::StoreTarget::DictWord(word) => {
+                    let _ = write!(out, "[{word}]");
+                }
             }
             let _ = write!(out, "={}", ref_text(entry.value()));
             if entry.is_sink() {

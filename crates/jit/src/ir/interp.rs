@@ -537,7 +537,9 @@ impl Machine<'_> {
         }
         for store in &object.stores {
             let target = match store.target {
-                SunkTarget::DictKey(_) => return Err(error(alloc, "unexpected dictionary store")),
+                SunkTarget::DictKey(_) | SunkTarget::DictWord(_) => {
+                    return Err(error(alloc, "unexpected dictionary store"));
+                }
                 SunkTarget::Field(field) => addr + u64::from(field.offset()),
                 SunkTarget::Inline(index) => {
                     addr + u64::from(crate::ir::field::inline_value_offset(index))
@@ -614,6 +616,13 @@ impl Machine<'_> {
                 object + u64::from(Field::GenImage.offset()) + 8 * u64::from(slot),
                 None,
             ),
+            crate::ir::StoreTarget::DictWord(word) => {
+                let entries = self.env.load(
+                    object + u64::from(Field::DictEntries.offset()),
+                    Width::W64,
+                );
+                (entries + 8 * u64::from(word), None)
+            }
         };
         if entry.is_sink() {
             let bits = self.materialise(entry.value(), limit, done)?;

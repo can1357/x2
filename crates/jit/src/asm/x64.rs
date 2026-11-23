@@ -3263,7 +3263,7 @@ const fn store_object(store: &crate::trace::StoreRecord) -> crate::trace::Restor
 /// head refuses them).
 fn store_parts(
     store: &crate::trace::StoreRecord,
-) -> Result<(crate::trace::RestoreEntry, i32), AsmError> {
+) -> Result<(crate::trace::RestoreEntry, i32, bool), AsmError> {
     use crate::ir::sunk::SunkTarget;
     use crate::trace::{BoxType, Loc, RestoreEntry};
     if matches!(store.value, Loc::Sunk(_)) || matches!(store.object, Loc::Sunk(_)) {
@@ -3272,16 +3272,17 @@ fn store_parts(
     if store.ty == Some(BoxType::Wide) {
         return Err(AsmError::BadIr("delayed store of a wide int"));
     }
-    let offset = match store.target {
+    let (offset, indirect) = match store.target {
         SunkTarget::Field(field)
             if matches!(
                 field.kind(),
                 FieldKind::Val | FieldKind::U64 | FieldKind::Ptr
             ) =>
         {
-            field.offset()
+            (field.offset(), false)
         }
-        SunkTarget::Inline(index) => crate::ir::field::inline_value_offset(index),
+        SunkTarget::Inline(index) => (crate::ir::field::inline_value_offset(index), false),
+        SunkTarget::DictWord(word) => (8 * u32::from(word), true),
         _ => return Err(AsmError::BadIr("delayed store target")),
     };
     let offset = i32::try_from(offset).map_err(|_| AsmError::BadIr("store offset"))?;
@@ -3290,7 +3291,7 @@ fn store_parts(
         ty: store.ty.unwrap_or(BoxType::Value),
         loc: store.value,
     };
-    Ok((value, offset))
+    Ok((value, offset, indirect))
 }
 
 /// One store a side trace's parent exit delayed (jit-ir.md §5.10), at the trace head (emitted
@@ -3301,8 +3302,15 @@ fn delayed_store(
     store: &crate::trace::StoreRecord,
     scratch: Gpr,
 ) -> Result<(), AsmError> {
-    let (value, offset) = store_parts(store)?;
+    let (value, offset, indirect) = store_parts(store)?;
     fast_restore_at(&mut cx.be.e, &value, Mem::base(scratch, offset))?;
+    if indirect {
+        cx.be.e.mov_rm(
+            Width::W64,
+            scratch,
+            Mem::base(scratch, Field::DictEntries.offset() as i32),
+        );
+    }
     object_to_reg(&mut cx.be.e, scratch, &store_object(store))
 }
 
@@ -3631,8 +3639,15 @@ pub fn fast_exits(
             .rev()
             .filter(|store| !store.names_sunk())
         {
-            let (value, offset) = store_parts(store)?;
+            let (value, offset, indirect) = store_parts(store)?;
             fast_restore_at(&mut e, &value, Mem::base(scratch, offset))?;
+            if indirect {
+                e.mov_rm(
+                    Width::W64,
+                    scratch,
+                    Mem::base(scratch, Field::DictEntries.offset() as i32),
+                );
+            }
             object_to_reg(&mut e, scratch, &store_object(store))?;
         }
         // A generator or a delayed store's object whose write barrier is armed (`WATCH`)

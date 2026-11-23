@@ -4109,10 +4109,14 @@ fn fast_store(e: &mut Emitter<'_>, store: &crate::trace::StoreRecord) -> Result<
         return Err(AsmError::BadIr("deferred store of a wide int"));
     }
     let lr = Gpr::LR;
-    let (offset, width) = match store.target {
-        SunkTarget::Field(field) => (i64::from(field.offset()), field.kind().width()),
-        SunkTarget::Inline(index) => (iref_offset(index), 8),
-        SunkTarget::Item(_) | SunkTarget::DictKey(_) => return Err(AsmError::BadIr("deferred store into an item")),
+    let (offset, width, indirect) = match store.target {
+        SunkTarget::Field(field) => (i64::from(field.offset()), field.kind().width(), false),
+        SunkTarget::Inline(index) => (iref_offset(index), 8, false),
+        SunkTarget::DictWord(word) if word <= 4095 => (8 * i64::from(word), 8, true),
+        SunkTarget::DictWord(_) => return Err(AsmError::BadIr("deferred dict word out of range")),
+        SunkTarget::Item(_) | SunkTarget::DictKey(_) => {
+            return Err(AsmError::BadIr("deferred store into an item"));
+        }
     };
     let addr = Addr::Scaled(lr, offset);
     if let Some(ty) = store.ty {
@@ -4141,6 +4145,16 @@ fn fast_store(e: &mut Emitter<'_>, store: &crate::trace::StoreRecord) -> Result<
             Loc::Const(bits) => e.load_imm(TMP, bits).map_err(asm_error)?,
             Loc::Gpr(_) | Loc::Sunk(_) => {}
         }
+    }
+    if indirect {
+        put(
+            e,
+            enc::ldst(
+                IntMem::LdrX,
+                lr,
+                Addr::Scaled(lr, i64::from(Field::DictEntries.offset())),
+            ),
+        )?;
     }
     object_to(e, &store_object(store.object), lr, 0)
 }

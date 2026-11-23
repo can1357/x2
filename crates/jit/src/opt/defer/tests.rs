@@ -197,10 +197,7 @@ fn observers_keep_the_stores() {
         ("0030 > tuple NEWTUPLE #2\n", 0),
     ];
     for (body, deferred) in observers {
-        let text = range_loop(&body.replace("0030", "0025"))
-            .replace("snap 4 ins 0025 pc 9", "snap 4 ins 0026 pc 9")
-            .replace("0025 > nil POLL\n0026 int PHI 0004 0019\n0027 int PHI 0008 0012\n0028 int PHI 0012 0021\n0029 int PHI 0013 0022",
-                     "0026 > nil POLL\n0027 int PHI 0004 0019\n0028 int PHI 0008 0012\n0029 int PHI 0012 0021\n0030 int PHI 0013 0022");
+        let text = range_loop_with(&body.replace("0030", "0025"));
         let mut buf = parse(&text).unwrap_or_else(|error| panic!("{body}: {error}"));
         assert_eq!(defer_stores(&mut buf), deferred, "{body}");
         // `rangeit.current`'s stores (0015, 0023) stay in every case.
@@ -263,12 +260,11 @@ fn the_verifier_rejects_a_collection_while_a_store_is_deferred() {
 
 /// `range_loop` with `body` (one instruction numbered 0025) before the loop's `POLL`.
 fn range_loop_with(body: &str) -> String {
-    range_loop(body)
-        .replace("snap 4 ins 0025 pc 9", "snap 4 ins 0026 pc 9")
-        .replace(
-            "0025 > nil POLL\n0026 int PHI 0004 0019\n0027 int PHI 0008 0012\n0028 int PHI 0012 0021\n0029 int PHI 0013 0022",
-            "0026 > nil POLL\n0027 int PHI 0004 0019\n0028 int PHI 0008 0012\n0029 int PHI 0012 0021\n0030 int PHI 0013 0022",
-        )
+    // Any guard in the injected instruction exits after both stores, like POLL.
+    range_loop("").replace(
+        "0025 > nil POLL\n0026 int PHI 0004 0019\n0027 int PHI 0008 0012\n0028 int PHI 0012 0021\n0029 int PHI 0013 0022",
+        &format!("{body}0026 > nil POLL\n0027 int PHI 0004 0019\n0028 int PHI 0008 0012\n0029 int PHI 0012 0021\n0030 int PHI 0013 0022"),
+    )
 }
 
 #[test]
@@ -595,4 +591,115 @@ fn a_pre_roll_observer_leaves_the_body_stores_deferred() {
             crate::ir::dump::dump(&deferred)
         );
     }
+}
+
+#[test]
+fn dict_entry_stores_defer_and_respect_aliasing_and_exit_flush() {
+    const DICT_A: u64 = 0x4_0000;
+    const ENTRIES_A: u64 = 0x6_0000;
+    const LIMIT: i64 = 12;
+    let plain_ir = format!(
+        "trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 u32 K32 77
+k K005 i64 KI64 1
+k K007 i64 KI64 3
+k K009 int KINT 1
+k K011 int KINT {LIMIT}
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > dict SLOAD #0 #0x1
+0003 u32 FLOAD 0002 dict.keys_version
+0004 > nil EQ 0003 K004
+0005 ptr FLOAD 0002 dict.entries
+0006 ptr AREF 0005 K005
+0007 > int ALOAD 0006
+0008 ptr AREF 0005 K007
+0009 > int ALOAD 0008
+0010 > int ADDOV 0007 0009
+0011 nil ASTORE 0006 0010
+0012 > int ADDOV 0009 K009
+0013 nil ASTORE 0008 0012
+0014 > nil LT 0012 K011
+snap 1 ins 0015 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+"
+    );
+    // All three arithmetic/limit guards share a snapshot in the sparse trace. Its
+    // post-store guards cannot replay either new value from the old snapshot.
+    let sparse = looped(&plain_ir);
+    let mut kept = sparse.clone();
+    assert_eq!(defer_stores(&mut kept), 0);
+    // Bytecode with a distinct resume point after each assignment can defer both stores.
+    let plain = looped(&plain_ir
+        .replace("snap 1 ins 0015", "snap 3 ins 0015")
+        .replace("0012 > int ADDOV", "snap 1 ins 0012 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n0012 > int ADDOV")
+        .replace("0014 > nil LT", "snap 2 ins 0014 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n0014 > nil LT"));
+    let mut deferred = plain.clone();
+    assert_eq!(defer_stores(&mut deferred), 2);
+    verify(&deferred, None).expect("deferred dict stores verify");
+    let dumped = crate::ir::dump::dump(&deferred);
+    assert!(dumped.contains("S0002[1]="), "missing deferred word 1:\n{dumped}");
+    assert!(dumped.contains("S0002[3]="), "missing deferred word 3:\n{dumped}");
+    let reparsed = parse(&dumped).expect("deferred dict IR parses");
+    assert_eq!(crate::ir::dump::dump(&reparsed), dumped);
+    let run_dict = |buf: &IrBuf, x: i64, y: i64| {
+        let mut memory = Memory::default();
+        let boxed = crate::ir::types::box_bits(crate::ir::IrType::DICT, DICT_A).expect("boxes");
+        memory.store(CONFIG.base, Width::W64, boxed);
+        memory.store(DICT_A + u64::from(Field::DictKeysVersion.offset()), Width::W32, 77);
+        memory.store(DICT_A + u64::from(Field::DictEntries.offset()), Width::W64, ENTRIES_A);
+        memory.store(ENTRIES_A + 8, Width::W64, int(x));
+        memory.store(ENTRIES_A + 24, Width::W64, int(y));
+        let outcome = interp::run(buf, &mut memory, &CONFIG).expect("runs");
+        let summary = match outcome {
+            Outcome::Exit(exit) => format!("{:?} pc {} {:?}", exit.kind, exit.pc, exit.slots),
+            Outcome::Limit { iterations } => format!("limit {iterations}"),
+        };
+        (
+            summary,
+            memory.load(ENTRIES_A + 8, Width::W64),
+            memory.load(ENTRIES_A + 24, Width::W64),
+        )
+    };
+    for (x, y) in [(1, 2), (0, 0), (5, LIMIT - 1), (10, LIMIT + 5), (-1, Value::INT_MAX)] {
+        assert_eq!(run_dict(&sparse, x, y), run_dict(&kept, x, y));
+        assert_eq!(run_dict(&plain, x, y), run_dict(&deferred, x, y));
+    }
+
+    // Two potentially aliasing dicts writing word 1 must NOT defer stores into word 1.
+    let alias_ir = format!(
+        "trace 2 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 i64 KI64 1
+k K006 int KINT 1
+k K008 int KINT {LIMIT}
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > dict SLOAD #0 #0x1
+0003 > dict SLOAD #1 #0x1
+0004 ptr FLOAD 0002 dict.entries
+0005 ptr AREF 0004 K004
+0006 > int ALOAD 0005
+0007 > int ADDOV 0006 K006
+0008 nil ASTORE 0005 0007
+0009 ptr FLOAD 0003 dict.entries
+0010 ptr AREF 0009 K004
+0011 > int ALOAD 0010
+0012 > nil LT 0007 K008
+snap 1 ins 0013 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+"
+    );
+    let mut aliased = looped(&alias_ir);
+    assert_eq!(
+        defer_stores(&mut aliased),
+        0,
+        "aliasing dict load must block deferral:\n{}",
+        crate::ir::dump::dump(&aliased)
+    );
 }

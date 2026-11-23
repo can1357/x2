@@ -63,11 +63,11 @@ impl Deferred {
     }
 }
 
-/// The object and target of a field or inline store, if it is one.
+/// The object and target of a field, inline, or constant-offset dict-entry store, if it is one.
 fn place(buf: &IrBuf, r: IrRef) -> Option<(IrRef, StoreTarget, Loc)> {
     let ins = buf.ins(r);
     let loc = match ins.op() {
-        IrOp::FSTORE | IrOp::ISTORE => store_loc(buf, ins)?,
+        IrOp::FSTORE | IrOp::ISTORE | IrOp::ASTORE => store_loc(buf, ins)?,
         _ => return None,
     };
     match loc {
@@ -79,6 +79,9 @@ fn place(buf: &IrBuf, r: IrRef) -> Option<(IrRef, StoreTarget, Loc)> {
         } => None,
         Loc::Field { obj, field } => Some((obj, StoreTarget::Field(field as u16), loc)),
         Loc::Inline { obj, index, .. } => Some((obj, StoreTarget::Inline(index), loc)),
+        Loc::Item { .. } => crate::ir::sunk::dict_word(buf, ins)
+            .filter(|&(_, word)| word <= 4095)
+            .map(|(obj, word)| (obj, StoreTarget::DictWord(word), loc)),
         _ => None,
     }
 }
@@ -120,6 +123,18 @@ fn may_touch(
             },
         ) if i == j => (a, b),
         (Loc::Field { obj: a, field: f }, Loc::Field { obj: b, field: g }) if f == g => (a, b),
+        (Loc::Item { base: ba, .. }, Loc::Item { base: bb, .. }) => {
+            let (ia, ib) = (buf.ins(ba), buf.ins(bb));
+            if ia.op() == IrOp::FLOAD
+                && ib.op() == IrOp::FLOAD
+                && ia.op2 == Field::DictEntries as u16
+                && ib.op2 == Field::DictEntries as u16
+            {
+                (ia.ref1(), ib.ref1())
+            } else {
+                return true;
+            }
+        }
         _ => return true,
     };
     !guards
@@ -149,6 +164,9 @@ fn observes(
             matches!(loc, Loc::Field { field, .. } if field.name().starts_with("set."))
         }
         IrOp::CALLL | IrOp::CALLA | IrOp::CALLS | IrOp::CALLG | IrOp::LREV => true,
+        // `DPROBE` reads a dict's entries buffer (keys/hashes, never values, but conservative
+        // against any dict-entry deferral if the probe could alias).
+        IrOp::DPROBE => matches!(loc, Loc::Item { .. }),
         // A collection reads the object as memory has it (a list's `len` decides which items
         // it traces, an instance's `hdr.aux` its bound slots): no store may be pending there.
         op if op.is_sinkable() => !tolerant,
@@ -157,10 +175,31 @@ fn observes(
         }
         op if op.is_memory_store() => {
             !own.contains(&r)
-                && store_loc(buf, ins).is_none_or(|other| may_touch(buf, guards, loc, other, r))
+                && store_loc(buf, ins).is_none_or(|other| {
+                    // Any write to `dict.entries` can replace the buffer a deferred
+                    // `DictWord` targets.
+                    (matches!(loc, Loc::Item { .. })
+                        && matches!(
+                            other,
+                            Loc::Field {
+                                field: Field::DictEntries,
+                                ..
+                            }
+                        ))
+                        || may_touch(buf, guards, loc, other, r)
+                })
         }
         _ => false,
     }
+}
+
+/// A snapshot describes memory at the *start* of its instruction range. A guard after a
+/// store but still in that range would replay the previous value (or no value at all).
+fn guard_before_next_snapshot(buf: &IrBuf, store: IrRef) -> bool {
+    let snaps = buf.snaps();
+    let next = snaps.partition_point(|snap| snap.ins <= store);
+    let end = snaps.get(next).map_or(buf.nins(), |snap| snap.ins);
+    (store.0 + 1..end.0).any(|r| buf.ty(IrRef(r)).is_guard())
 }
 
 /// Defers the qualifying loop stores to the exits (module docs); returns how many locations.
@@ -232,6 +271,7 @@ pub fn defer_stores(buf: &mut IrBuf) -> usize {
                     snap.ins > from && exit_allocates(buf, buf.snap_entries(n as u32))
                 });
             !allocating_exit
+                && !own.iter().any(|&store| guard_before_next_snapshot(buf, store))
                 && !refs
                     .iter()
                     .filter(|r| **r > from)
