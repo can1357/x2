@@ -874,8 +874,8 @@ code's original one get `filename`, others and their children untouched; non-str
 letters, digits or `_`; `FrozenSet` built by calling `frozenset` on the items tuple;
 `Function(spec)` is the runtime-private immediate int `inputs | base << 4 | cells << 24`
 (decode with `code::function_spec`); `ClassPattern` is the tuple `(positional, keyword-name
-tuple)` (`code::class_pattern`); `KwNames` and `Template` are tuples; `Intrinsic` from the
-thread's table.
+tuple)` (`code::class_pattern`); `co_consts` exposes its keyword tuple. `KwNames` and
+`Template` are tuples; `Intrinsic` is private and is supplied by the thread's table.
 
 Python attributes (package B installs them): `co_name co_qualname co_filename co_firstlineno
 co_flags co_argcount co_posonlyargcount co_kwonlyargcount co_nlocals co_varnames
@@ -883,22 +883,27 @@ co_cellvars co_freevars co_names co_consts co_stacksize co_code co_linetable co_
 co_positions() replace() __repr__` with the derivations in the `code` module docs.
 
 **Bytecode attributes.** CPython bytecode is unavailable for ordinary x2 code objects (ADR 0011): `co_code` and
-`_co_code_adaptive` are x2's opaque bytecode (CPython `NOP` units carrying the canonical words and a layout digest;
-equal exactly for code that executes the same way). `co_linetable` encodes the same locations as `co_positions()`
-in CPython's location format, one code unit per x2 word, not per opaque `NOP`. `co_exceptiontable` is `b""`
-and `co_lnotab` is gone. `replace()` accepts the opaque bytecode and the code object's own location table;
-`types.CodeType(...)` maps opaque bytecode back to the code object that recently handed it out. Stand-ins
-report the table bytes they were given. A CPython twin (ADR 0181) reports emitted CPython fields,
-but still runs the original x2 body. When a twin recently handed out its `co_code`, passing the full
-field set to `types.CodeType(...)` copies that twin. `twin.replace()` with unchanged fields copies it
-without relying on the registry. `marshal` carries the fields and body across processes (ADR 0079).
+`_co_code_adaptive` are x2's opaque bytecode (CPython `NOP` units carrying `x2w\x02`, a build
+magic, canonical words and position-based execution tables). `co_linetable` encodes the same
+locations as `co_positions()` in CPython's location format, one code unit per x2 word, not per
+opaque `NOP`. `co_exceptiontable` is `b""` and `co_lnotab` is gone. `replace()` accepts opaque
+bytecode and the code object's own location table. `types.CodeType(...)` decodes the payload
+with bounds and field checks, derives loop targets and live tops, verifies the unit and
+installs the supplied Python constants and metadata. It needs neither the source code nor a
+registry entry; the sender and receiver must have the same build magic. Stand-ins report the
+table bytes they were given. A CPython twin (ADR 0181) reports emitted CPython fields but still
+runs the original x2 body. When a twin recently handed out its `co_code`, matching its
+fields in `types.CodeType(...)` copies it, allowing a different filename. `twin.replace()`
+does not need the registry to make that copy. `marshal` carries the fields and body across
+processes (ADR 0079).
 Remote inspection reports the frame's names but no location or
 opcode if its location table exceeds 64 KiB. One code word is one two-byte code unit: `co_lines()` ranges,
 `f_lasti`, `tb_lasti` and monitoring offsets are `2 * pc`. `_varname_from_oparg(i)` is entry `i` of CPython's
 fast-locals-plus order (`callables::locals_plus`: `co_varnames`, the non-parameter cells, `co_freevars`); stand-ins raise
 `NotImplementedError('CPython bytecode is not available for x2 code objects')`. The stdlib `dis` presents x2 code in
-CPython's instruction vocabulary (ADR 0094, `_x2`'s `dis_view`); `callables::{visible_consts, name_indices,
-opaque_words}` give it the `co_consts`/`co_names` positions and the words inside opaque `co_code`.
+CPython's instruction vocabulary (ADR 0094, `_x2`'s `dis_view`); `callables::{visible_consts,
+name_indices}` give it the `co_consts`/`co_names` positions, and `code::opaque_words` reads
+just the canonical words from the wire prefix.
 
 `replace(vm, code: Gc<Code>, changes: &CodeReplace) -> PyResult<Gc<Code>>` builds a runnable copy
 (`code.replace`, `code.__replace__`, ADR 0036): canonical words copied, a fresh execution copy,

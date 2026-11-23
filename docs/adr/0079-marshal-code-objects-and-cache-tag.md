@@ -2,6 +2,9 @@
 
 > Amended for ADR 0181: `marshal` records both the reporting fields and the original code
 > object of a CPython bytecode twin.
+> Amended for ADR 0011's self-contained `co_code`: ordinary code can also travel by
+> `types.CodeType` fields, using the same build magic but leaving constants to the serializer.
+> The marshal formats, including the cross-process path for twins, are unchanged.
 
 ## Context
 
@@ -35,7 +38,7 @@ and on marshalled code:
   - `2`: a CPython bytecode twin (ADR 0181): the same tuple, followed by the original code
     object as its last item. A compiled original is verified as kind `0`; an original with
     no x2 body is kind `1`. Loading checks the fields and copies that body, not the
-    CPython bytes. It needs neither source nor a local `co_code` registry entry and does
+    CPython bytes. It needs neither source nor the local twin registry and does
     not populate the original's source-derived twin cache.
 
   Like slices, kinds `1` and `2` become referenceable once rebuilt.

@@ -1,0 +1,8 @@
+x2-expect 1
+source e01047de579a024f381e1d12158c245c78f94e465d7f4056a057257803efb8c2
+exit 0
+exception -
+stdout 63
+True
+class table
+('instance table', 'switched', 'later table')

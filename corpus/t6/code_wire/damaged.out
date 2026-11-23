@@ -1,0 +1,7 @@
+x2-expect 1
+source 33de76f700852d74ace89390495ed1beb1e538b09950c261ddc67d1cba825ae7
+exit 0
+exception -
+stdout 28
+changed True
+truncated True

@@ -1,0 +1,6 @@
+x2-expect 1
+source 2bb8fc92790ad9d872d647378d1aae022f358dcf2d3eddd7be07e96c5b1f01a6
+exit 0
+exception -
+stdout 18
+<dynamic-code> 42

@@ -18,8 +18,8 @@ use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::tuple::{self, Tuple};
 use objects::{Exc, Gc, PyResult, Rt, attribute, container, int, intern, number};
-use vm::callables::{LocalPlus, locals_plus, name_indices, opaque_words, visible_consts};
-use vm::code::{Code, class_pattern};
+use vm::callables::{LocalPlus, locals_plus, name_indices, visible_consts};
+use vm::code::{Code, class_pattern, opaque_words};
 use vm::{StateKey, VmThread};
 
 /// Per-interpreter dict: the `dis` module the view is installed in (under `"module"`) and the
@@ -307,26 +307,14 @@ impl Tables {
             .map(|position| position as i64)
     }
 
-    /// The `co_names` position of a site's name.
-    fn site_name(&self, name: Value) -> Option<i64> {
-        let names = Gc::<Tuple>::exact(self.code.names())?;
-        (0..tuple::len(names))
-            .find(|&index| tuple::item(names, index) == name)
-            .and_then(|index| self.name(index))
-    }
-
     /// The `co_names` position of attribute site `site`'s name.
     fn attr(&self, site: usize) -> Option<i64> {
-        (site < self.code.attr_site_count())
-            .then(|| self.site_name(self.code.attr_name(site)))
-            .flatten()
+        self.name(self.code.site_names().0.get(site)?.index())
     }
 
     /// The `co_names` position of global site `site`'s name.
     fn global(&self, site: usize) -> Option<i64> {
-        (site < self.code.global_site_count())
-            .then(|| self.site_name(self.code.global_name(site)))
-            .flatten()
+        self.name(self.code.site_names().1.get(site)?.index())
     }
 
     /// The fast-locals-plus index of frame slot `slot`: a `co_varnames` slot or a cell's.

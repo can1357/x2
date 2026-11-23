@@ -3,6 +3,8 @@
 > Amends ADR 0011: code objects still hand out x2's opaque bytecode; a twin made on request
 > reports CPython's. Amended to cover field and marshal round trips (ADR 0079) and name-only
 > replacements.
+> Amended for ADR 0011's self-contained ordinary `co_code`: only twins use the local
+> registry, and a field round trip may supply a different `co_filename`.
 
 ## Context
 
@@ -59,8 +61,9 @@ CPython byte for byte.
      decoders are shared with stand-ins.
    - **Field round trips.** Reading a twin's `co_code` registers the twin in a separate
      per-interpreter registry of the 64 most recently read twins. `types.CodeType(...)`
-     matches all the reported fields, not just `co_code`, and copies the matched twin with
-     its native body. Raw CPython bytecode is still not executable on its own.
+     matches the reported fields except `co_filename` and copies the matched twin with
+     its native body and the requested filename. Raw CPython bytecode is still not
+     executable on its own and does not use the ordinary x2 field protocol.
    - **Marshal round trips.** `marshal` writes the reported fields and the original code
      object. It validates and reloads the native body without needing source, an emitter
      run, or the in-process registry (ADR 0079).

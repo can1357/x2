@@ -14,6 +14,7 @@ use objects::{
 
 use crate::call;
 use crate::cell::{self, ClosureCell};
+use crate::code::wire::{self, constant_roles, valid_string_tuple};
 use crate::code::{self, Code, CodeReplace};
 use crate::function::{self, Function, FunctionEvent, FunctionField};
 use crate::module::{self, Module};
@@ -617,9 +618,12 @@ fn co_varnames(rt: &mut Rt, this: Value) -> PyResult<Value> {
     })
 }
 
-/// The indices into `code.cells()` of `co_cellvars`, in its order: parameter cells by slot,
-/// then the others by name.
+/// The indices into `code.cells()` of `co_cellvars`: explicit constructor order when given,
+/// otherwise parameter cells by slot, then the others by name.
 pub(crate) fn cellvar_indices(code: Gc<Code>) -> Vec<usize> {
+    if let Some(order) = code.wire_cellvars() {
+        return order.to_vec();
+    }
     let mut indices: Vec<usize> = code
         .cells()
         .iter()
@@ -704,20 +708,12 @@ pub(crate) fn instructions(code: Gc<Code>, mut visit: impl FnMut(Op, [usize; 4],
     }
 }
 
-/// The `K` indices `co_consts` shows, in order: every constant except the runtime-private
-/// ones (`MAKE_FUNCTION` specs, `MATCH_CLASS` patterns).
+/// The `K` indices `co_consts` shows, in order, omitting runtime-private entries.
 pub fn visible_consts(code: Gc<Code>) -> Vec<usize> {
-    let mut private = vec![false; code.consts().len()];
-    instructions(code, |op, operands, x| {
-        if op == Op::MAKE_FUNCTION {
-            private[operands[2]] = true;
-        }
-        if matches!(op, Op::MATCH_CLASS | Op::BUILD_DICT_SHAPE) {
-            private[x.expect("private descriptor X").bits() as usize] = true;
-        }
-    });
-    (0..private.len())
-        .filter(|&index| !private[index])
+    constant_roles(code)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, role)| role.visible().then_some(index))
         .collect()
 }
 
@@ -726,19 +722,29 @@ fn co_consts(rt: &mut Rt, this: Value) -> PyResult<Value> {
     if let Some(value) = stand_in_field(code, 7) {
         return Ok(value);
     }
-    let visible = visible_consts(code);
-    rooted(rt, visible.len(), |rt, slots| {
-        for (slot, &index) in slots.cells().iter().zip(&visible) {
-            slot.set(code.consts()[index]);
-        }
-        tuple::from_slice(rt, slots)
-    })
+    let roles = constant_roles(code);
+    rooted(
+        rt,
+        roles.iter().filter(|role| role.visible()).count(),
+        |rt, slots| {
+            let items = roles
+                .iter()
+                .zip(code.consts())
+                .filter(|(role, _)| role.visible());
+            for (slot, (&role, &value)) in slots.cells().iter().zip(items) {
+                slot.set(role.project(value));
+            }
+            tuple::from_slice(rt, slots)
+        },
+    )
 }
 
 /// The indices into the code's names tuple that `co_names` shows, in first-use order: the
 /// names of name operands and of attribute and global sites.
 pub fn name_indices(code: Gc<Code>) -> Vec<usize> {
     let names = Gc::<Tuple>::exact(code.names()).expect("code names");
+    let (attr, global) = code.site_names();
+    let mut seen = vec![false; tuple::len(names)];
     let mut indices = Vec::new();
     instructions(code, |op, values, x| {
         // LOAD_BUILD_CLASS's synthetic cache key is not a Python name reference.
@@ -746,23 +752,17 @@ pub fn name_indices(code: Gc<Code>) -> Vec<usize> {
             return;
         }
         let mut add = |role: Role, value: usize| {
-            let name = match role {
-                Role::Name => Some(tuple::item(names, value)),
-                Role::Site(SiteKind::Attr) => Some(code.attr_name(value)),
-                Role::Site(SiteKind::Global) => Some(code.global_name(value)),
-                _ => None,
+            let index = match role {
+                Role::Name => value,
+                Role::Site(SiteKind::Attr) => attr[value].index(),
+                Role::Site(SiteKind::Global) => global[value].index(),
+                _ => return,
             };
-            if let Some(name) = name {
-                let index = (0..tuple::len(names))
-                    .find(|&index| tuple::item(names, index) == name)
-                    .expect("site names belong to code");
-                if !indices.contains(&index) {
-                    indices.push(index);
-                }
+            if !core::mem::replace(&mut seen[index], true) {
+                indices.push(index);
             }
         };
-        let info = op.info();
-        match info.operands {
+        match op.operands_for_c(values[2] as u32) {
             abi::Operands::Abc { a, b, c } => {
                 add(a, values[0]);
                 add(b, values[1]);
@@ -773,7 +773,7 @@ pub fn name_indices(code: Gc<Code>) -> Vec<usize> {
                 add(d, values[3]);
             }
         }
-        if let Some(role) = info.x {
+        if let Some(role) = op.info().x {
             add(role, x.expect("X word").bits() as usize);
         }
     });
@@ -795,85 +795,29 @@ fn co_names(rt: &mut Rt, this: Value) -> PyResult<Value> {
     })
 }
 
-/// `co_code` (and `_co_code_adaptive`): the given bytes of a stand-in or twin, or x2's
-/// opaque bytecode ([`opaque_co_code`], ADR 0011). Remember executable code for field round trips.
+/// `co_code` (and `_co_code_adaptive`): reported bytes for a stand-in or twin, otherwise the
+/// self-contained wire representation (ADR 0011). Only twins need a registry for round trips.
 fn co_code(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let code = prepared_code(rt, this)?;
     if let Some(value) = stand_in_field(code, 6) {
         if code.twin_original().is_some() {
             // Heap addresses are 16-byte aligned; the remaining bits fit in a small int.
             let key = Value::int((this.addr() >> 4) as i64).expect("aligned code identity");
-            remember_handed_out(rt, &HANDED_OUT_TWINS, key, code)?;
+            remember_twin(rt, key, code)?;
         }
         return Ok(value);
     }
-    let opaque = opaque_co_code(code);
-    rooted(rt, 1, |rt, slots| {
-        slots.set(0, objects::bytes::from_bytes(rt, &opaque)?);
-        remember_handed_out(rt, &HANDED_OUT, slots[0], code)?;
-        Ok(slots[0])
-    })
+    objects::bytes::from_bytes(rt, &wire::encode(code))
 }
 
-/// CPython 3.15's `NOP` opcode: the opcode byte of every unit of x2's opaque `co_code`, so a
-/// CPython-format reader decodes only `NOP`s (no jumps, imports or stores) from it.
-const CPYTHON_NOP: u8 = 25;
-
-/// The first payload bytes of x2's opaque `co_code`.
-const OPAQUE_TAG: &[u8; 4] = b"x2\x01";
-
-/// How many code objects whose `co_code` was read most recently `types.CodeType(...)` maps
-/// that `co_code` back to.
+/// Number of reported twins available to the in-process `CodeType` constructor (ADR 0181).
 const HANDED_OUT_LIMIT: usize = 64;
 
-/// The per-interpreter dict from opaque `co_code` bytes to the code object that handed them
-/// out, oldest first, at most [`HANDED_OUT_LIMIT`] entries.
-static HANDED_OUT: StateKey = StateKey::new("code.handed_out");
-
-/// A separate bounded registry keyed by twin identity: distinct twins can report identical
+/// A bounded registry keyed by twin identity: distinct twins can report identical
 /// CPython bytecode, so recovering the native body requires examining the other fields too.
 static HANDED_OUT_TWINS: StateKey = StateKey::new("code.handed_out_twins");
 
-/// x2's opaque `co_code` for compiled code (ADR 0011): each payload byte as the argument of
-/// a CPython `NOP` unit. The payload is a tag, the canonical code words (little-endian) and a
-/// digest of the frame layout, cells and exception table, so two code objects have equal
-/// `co_code` exactly when they execute the same instructions the same way.
-fn opaque_co_code(code: Gc<Code>) -> Vec<u8> {
-    let words = code.canon();
-    let mut payload = Vec::with_capacity(OPAQUE_TAG.len() + 4 * words.len() + 8);
-    payload.extend_from_slice(OPAQUE_TAG);
-    for word in words {
-        payload.extend_from_slice(&word.bits().to_le_bytes());
-    }
-    payload.extend_from_slice(&execution_digest(code).to_le_bytes());
-    payload
-        .into_iter()
-        .flat_map(|byte| [CPYTHON_NOP, byte])
-        .collect()
-}
-
-/// The canonical code words x2's opaque `co_code` `bytes` carries (ADR 0011);
-/// `None` when `bytes` is not opaque bytecode.
-pub fn opaque_words(bytes: &[u8]) -> Option<Vec<Ins>> {
-    if !bytes.len().is_multiple_of(2) || bytes.iter().step_by(2).any(|&op| op != CPYTHON_NOP) {
-        return None;
-    }
-    let payload: Vec<u8> = bytes.iter().skip(1).step_by(2).copied().collect();
-    let body = payload.strip_prefix(OPAQUE_TAG.as_slice())?;
-    let body = body.get(..body.len().checked_sub(8)?)?;
-    if !body.len().is_multiple_of(4) {
-        return None;
-    }
-    Some(
-        body.as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| Ins::from_bits(u32::from_le_bytes(*word)))
-            .collect(),
-    )
-}
-
-/// FNV-1a: a hash that is the same in every process, so `co_code` is too.
+/// FNV-1a, used to combine the fields that contribute to a code object's hash.
 struct Fnv(u64);
 
 impl Hasher for Fnv {
@@ -888,40 +832,14 @@ impl Hasher for Fnv {
     }
 }
 
-/// A digest of what decides how `code`'s words execute besides the words themselves.
-fn execution_digest(code: Gc<Code>) -> u64 {
-    let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
-    (
-        code.argcount(),
-        code.posonly(),
-        code.kwonly(),
-        code.nlocals(),
-        code.framesize(),
-        code.param_base(),
-        code.locals_slot(),
-        code.param_count(),
-        code.flags() & LAYOUT_FLAGS,
-    )
-        .hash(&mut hasher);
-    code.cells().hash(&mut hasher);
-    code.exceptions().hash(&mut hasher);
-    hasher.finish()
-}
-
-/// Records that `code` handed out its bytecode (most recent last, the oldest entry dropped
-/// past [`HANDED_OUT_LIMIT`]).
-fn remember_handed_out(
-    rt: &mut Rt,
-    state: &'static StateKey,
-    key: Value,
-    code: Gc<Code>,
-) -> PyResult<()> {
+/// Records that a twin handed out its CPython bytecode, evicting the oldest entry when full.
+fn remember_twin(rt: &mut Rt, key: Value, code: Gc<Code>) -> PyResult<()> {
     // SAFETY: native methods execute on the VM's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let mut registry = vm.state(state);
+    let mut registry = vm.state(&HANDED_OUT_TWINS);
     if registry.is_unbound() {
         registry = dict::new(&mut vm.rt)?;
-        vm.set_state(state, registry);
+        vm.set_state(&HANDED_OUT_TWINS, registry);
     }
     let registry = Gc::<Dict>::exact(registry).expect("the handed-out registry is a dict");
     let rt = &mut vm.rt;
@@ -937,23 +855,11 @@ fn remember_handed_out(
     Ok(())
 }
 
-/// The code object that recently handed out the opaque `co_code` `bytes`, if any.
-fn handed_out(rt: &mut Rt, bytes: Value) -> PyResult<Option<Gc<Code>>> {
-    // SAFETY: native methods execute on the VM's runtime.
-    let vm = unsafe { VmThread::from_rt(rt) };
-    let registry = vm.state(&HANDED_OUT);
-    if registry.is_unbound() {
-        return Ok(None);
-    }
-    let registry = Gc::<Dict>::exact(registry).expect("the handed-out registry is a dict");
-    Ok(dict::lookup(&mut vm.rt, registry, bytes)?.and_then(Gc::<Code>::downcast))
-}
-
-/// Whether these constructor fields round-trip a twin, including fields code equality ignores.
+/// Whether these constructor fields describe the same twin, permitting a different filename.
 fn same_twin_fields(rt: &mut Rt, twin: Gc<Code>, fields: &[Value; 18]) -> PyResult<bool> {
     let given = twin.stand_in().expect("twin has reported fields");
     // Compare the bytecode first, then the metadata, then (possibly recursive) constants.
-    for index in [6, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 7] {
+    for index in [6, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 7] {
         if !constant_equal(rt, tuple::item(given, index), fields[index])? {
             return Ok(false);
         }
@@ -976,7 +882,7 @@ fn handed_out_twin(rt: &mut Rt, fields: &[Value; 18]) -> PyResult<Option<Value>>
         let copy = rooted(rt, 1, |rt, roots| {
             roots.set(0, value);
             if same_twin_fields(rt, twin, fields)? {
-                copy_twin(rt, twin).map(Some)
+                copy_twin(rt, twin, fields).map(Some)
             } else {
                 Ok(None)
             }
@@ -989,10 +895,10 @@ fn handed_out_twin(rt: &mut Rt, fields: &[Value; 18]) -> PyResult<Option<Value>>
 }
 
 /// Copies a twin's native body and all its reported fields, without updating any cache.
-fn copy_twin(rt: &mut Rt, twin: Gc<Code>) -> PyResult<Value> {
+fn copy_twin(rt: &mut Rt, twin: Gc<Code>, fields: &[Value; 18]) -> PyResult<Value> {
     // SAFETY: native methods execute on the VM's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let code = code::replace(vm, twin, &CodeReplace::default())?;
+    let code = code::build_twin(vm, twin.twin_original().expect("twin body"), fields)?;
     Ok(code.value(&vm.rt))
 }
 
@@ -1255,7 +1161,10 @@ fn co_linetable(rt: &mut Rt, this: Value) -> PyResult<Value> {
     if let Some(value) = stand_in_field(code, 14) {
         return Ok(value);
     }
-    objects::bytes::from_bytes(rt, &code.linetable())
+    match code.wire_linetable() {
+        Some(value) => Ok(value),
+        None => objects::bytes::from_bytes(rt, &code.linetable()),
+    }
 }
 
 /// `co_exceptiontable`: a stand-in's given bytes, or empty for x2's own handlers.
@@ -1332,7 +1241,9 @@ fn code_equal(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
         }
         _ => return Ok(false),
     }
-    if opaque_co_code(left) != opaque_co_code(right) || left.positions() != right.positions() {
+    if wire::encode(left) != wire::encode(right)
+        || !left.shown_instructions().eq(right.shown_instructions())
+    {
         return Ok(false);
     }
     for getter in CODE_EQ_FIELDS {
@@ -1350,16 +1261,23 @@ fn code_equal(rt: &mut Rt, a: Value, b: Value) -> PyResult<bool> {
             return Ok(false);
         }
     }
-    let (visible_left, visible_right) = (visible_consts(left), visible_consts(right));
-    if visible_left.len() != visible_right.len() {
-        return Ok(false);
-    }
-    for (&i, &j) in visible_left.iter().zip(&visible_right) {
-        if !constant_equal(rt, left.consts()[i], right.consts()[j])? {
+    let visible = |code: Gc<Code>| {
+        constant_roles(code)
+            .into_iter()
+            .enumerate()
+            .filter(|(_, role)| role.visible())
+            .map(move |(index, role)| role.project(code.consts()[index]))
+    };
+    let mut right = visible(right);
+    for left in visible(left) {
+        let Some(value) = right.next() else {
+            return Ok(false);
+        };
+        if !constant_equal(rt, left, value)? {
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(right.next().is_none())
 }
 
 /// `a == b` as a `bool`.
@@ -1432,7 +1350,7 @@ fn code_hash(rt: &mut Rt, this: Value) -> PyResult<Value> {
             code.first_line(),
         )
             .hash(&mut hasher);
-        opaque_co_code(code).hash(&mut hasher);
+        wire::encode(code).hash(&mut hasher);
     }
     // Non-negative, so never the error value -1.
     let hash = i64::try_from(hasher.finish() >> 2).unwrap_or_default();
@@ -1462,9 +1380,18 @@ fn code_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 /// The `co_flags` bits that decide a frame's layout and a call's protocol (`OPTIMIZED`,
-/// `NEWLOCALS`, `VARARGS`, `VARKEYWORDS`, `GENERATOR`, `COROUTINE`, `ASYNC_GENERATOR`):
-/// `replace` keeps them (ADR 0036).
-const LAYOUT_FLAGS: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x20 | 0x80 | 0x200;
+/// `NEWLOCALS`, `VARARGS`, `VARKEYWORDS`, `GENERATOR`, `COROUTINE`, `ASYNC_GENERATOR`
+/// and x2's JavaScript flags): `replace` keeps them (ADR 0036).
+pub(crate) const LAYOUT_FLAGS: u32 = 0x1
+    | 0x2
+    | 0x4
+    | 0x8
+    | 0x20
+    | 0x80
+    | 0x200
+    | compiler::CodeFlags::JS.bits()
+    | compiler::CodeFlags::JS_THIS.bits()
+    | compiler::CodeFlags::JS_CONSTRUCTABLE.bits();
 
 /// What the argument clinic calls a value's type in "must be X, not Y": `None` for `None`.
 fn clinic_type(rt: &Rt, value: Value) -> String {
@@ -1614,7 +1541,7 @@ fn replace_argument(
         "co_code" => {
             let value = typed_argument(rt, method, key, value, BuiltinType::Bytes)?;
             let same = Gc::<objects::bytes::Bytes>::downcast(value).is_some_and(|given| {
-                objects::bytes::as_bytes(&given) == opaque_co_code(code).as_slice()
+                objects::bytes::as_bytes(&given) == wire::encode(code).as_slice()
             });
             if !same {
                 return Err(bytecode_unavailable(rt));
@@ -1625,7 +1552,13 @@ fn replace_argument(
             if objects::bytes::len(value) == Some(0)
                 || (key == "co_linetable"
                     && Gc::<objects::bytes::Bytes>::downcast(value).is_some_and(|given| {
-                        code.matches_linetable(objects::bytes::as_bytes(&given))
+                        if let Some(table) = code.wire_linetable() {
+                            let original = Gc::<objects::bytes::Bytes>::downcast(table)
+                                .expect("linetable bytes");
+                            objects::bytes::as_bytes(&given) == objects::bytes::as_bytes(&original)
+                        } else {
+                            code.matches_linetable(objects::bytes::as_bytes(&given))
+                        }
                     }))
             {
                 return Ok(());
@@ -1655,9 +1588,9 @@ fn replace_argument(
 /// passes its closure) stays a code object with as many free variables, and a `CALL_KW`
 /// keyword-name tuple or a template's strings tuple stays a tuple of as many `str`.
 fn replacement_consts(rt: &mut Rt, code: Gc<Code>, consts: Gc<Tuple>) -> PyResult<Vec<usize>> {
-    let visible = visible_consts(code);
-    if tuple::len(consts) != visible.len() {
-        let count = visible.len();
+    let roles = constant_roles(code);
+    let count = roles.iter().filter(|role| role.visible()).count();
+    if tuple::len(consts) != count {
         return Err(rt.raise(
             Exc::ValueError,
             format!(
@@ -1666,14 +1599,15 @@ fn replacement_consts(rt: &mut Rt, code: Gc<Code>, consts: Gc<Tuple>) -> PyResul
             ),
         ));
     }
-    let mut string_tuples: Vec<usize> = Vec::new();
-    instructions(code, |op, _, x| {
-        if op == Op::BUILD_TEMPLATE {
-            string_tuples.push(x.expect("template strings X").bits() as usize);
-        }
-    });
-    for (item, &index) in visible.iter().enumerate() {
-        let old = code.consts()[index];
+    let mut visible = Vec::with_capacity(count);
+    for (index, role) in roles
+        .into_iter()
+        .enumerate()
+        .filter(|(_, role)| role.visible())
+    {
+        let item = visible.len();
+        visible.push(index);
+        let old = role.project(code.consts()[index]);
         let new = tuple::item(consts, item);
         if new == old {
             continue;
@@ -1691,15 +1625,9 @@ fn replacement_consts(rt: &mut Rt, code: Gc<Code>, consts: Gc<Tuple>) -> PyResul
             }
             continue;
         }
-        let names = (0..code.call_site_count()).any(|site| code.call_kwnames(site) == old)
-            || string_tuples.contains(&index);
-        if names {
+        if role.string_tuple() {
             let count = Gc::<Tuple>::exact(old).map_or(0, tuple::len);
-            let valid = Gc::<Tuple>::exact(new).is_some_and(|new| {
-                tuple::len(new) == count
-                    && (0..count).all(|i| Gc::<Str>::downcast(tuple::item(new, i)).is_some())
-            });
-            if !valid {
+            if !valid_string_tuple(new, count) {
                 return Err(rt.raise(
                     Exc::ValueError,
                     format!("code.replace(): co_consts[{item}] must stay a tuple of {count} str"),
@@ -2067,8 +1995,8 @@ fn validate_code_fields(rt: &mut Rt, fields: &mut [Value; 18]) -> PyResult<[i64;
     Ok(ints)
 }
 
-/// Constructs an executable copy for known bytecode; otherwise only empty or all-zero
-/// CPython bytecode can construct a stand-in (ADR 0011).
+/// Constructs a verified x2 body or recovers a known twin; only empty or all-zero
+/// CPython bytecode can construct a stand-in (ADRs 0011, 0181).
 fn code_from_fields(
     rt: &mut Rt,
     mut fields: [Value; 18],
@@ -2078,28 +2006,19 @@ fn code_from_fields(
     if let Some(twin) = source_twin
         && same_twin_fields(rt, twin, &fields)?
     {
-        return copy_twin(rt, twin);
+        return copy_twin(rt, twin, &fields);
     }
-    // x2's opaque bytecode, read from a code object: the fields applied to that code object
-    // as `replace` applies them (`types.CodeType(*[getattr(c, name) for name in ...])`).
-    if let Some(original) = handed_out(rt, fields[6])? {
-        let mut replacement = Replacement::default();
-        for (key, &value) in CODE_FIELDS.iter().zip(&fields) {
-            replace_argument(rt, "code", original, key, value, &mut replacement)?;
-        }
-        return finish_replace(rt, original, replacement);
+    let given = Gc::<objects::bytes::Bytes>::downcast(fields[6]).expect("validated bytes");
+    let bytes = objects::bytes::as_bytes(&given);
+    if let Some(code) = wire::rebuild(rt, bytes, &fields, ints)? {
+        return Ok(code);
     }
     if let Some(twin) = handed_out_twin(rt, &fields)? {
         return Ok(twin);
     }
     // Empty or all-zero bytecode (CPython `CACHE` entries: Cython's carrier for its line
     // table) builds a stand-in; real CPython bytecode is refused (ADR 0011).
-    let carrier = Gc::<objects::bytes::Bytes>::downcast(fields[6]).is_some_and(|code| {
-        objects::bytes::as_bytes(&code)
-            .iter()
-            .all(|&byte| byte == 0)
-    });
-    if !carrier {
+    if bytes.iter().any(|&byte| byte != 0) {
         return Err(bytecode_unavailable(rt));
     }
     new_stand_in(rt, fields, ints)
@@ -2134,7 +2053,10 @@ fn new_stand_in(rt: &mut Rt, mut fields: [Value; 18], ints: [i64; 18]) -> PyResu
 /// that already decoded code object. The reporting fields never supply native instructions.
 pub fn unmarshal_code_fields(rt: &mut Rt, tuple: Gc<Tuple>, twin: bool) -> PyResult<Value> {
     if tuple::len(tuple) != CODE_FIELDS.len() + usize::from(twin) {
-        return Err(rt.raise(Exc::ValueError, "bad marshal data (invalid code object fields)"));
+        return Err(rt.raise(
+            Exc::ValueError,
+            "bad marshal data (invalid code object fields)",
+        ));
     }
     let mut fields = core::array::from_fn(|index| tuple::item(tuple, index));
     let ints = validate_code_fields(rt, &mut fields)?;

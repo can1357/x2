@@ -8,6 +8,7 @@
 //! `co_firstlineno`), varints are little-endian 6-bit groups with `0x40` as continuation bit.
 
 use super::seq::Loc;
+use crate::{Location, PositionEntry};
 
 /// Entry kinds (`_PyCodeLocationInfoKind` in `Include/cpython/code.h`).
 mod kind {
@@ -153,13 +154,13 @@ struct Ranges<'a> {
     /// `lo_next`: the start of the next entry.
     next: usize,
     /// `computed_line`.
-    computed_line: i32,
+    computed_line: i64,
     /// `ar_start`, in bytes.
     start: i32,
     /// `ar_end`, in bytes.
     end: i32,
     /// `ar_line`; `-1` for none.
-    line: i32,
+    line: i64,
 }
 
 impl<'a> Ranges<'a> {
@@ -168,7 +169,7 @@ impl<'a> Ranges<'a> {
         Self {
             table,
             next: 0,
-            computed_line: firstlineno,
+            computed_line: firstlineno as i64,
             start: -1,
             end: 0,
             line: -1,
@@ -187,80 +188,84 @@ impl<'a> Ranges<'a> {
         Some(byte)
     }
 
+    /// Payload bytes cannot start the next entry.
+    fn read_payload_byte(&mut self) -> Option<u8> {
+        self.read_byte().filter(|byte| byte & 0x80 == 0)
+    }
+
     /// `read_varint`.
-    fn read_varint(&mut self) -> Option<u32> {
-        let mut read = self.read_byte()?;
-        let mut val = u32::from(read & 63);
-        let mut shift = 0;
-        while read & 64 != 0 {
-            read = self.read_byte()?;
-            shift += 6;
-            if shift >= 32 {
-                return None;
+    fn read_varint(&mut self) -> Option<u64> {
+        let mut val = 0;
+        // A signed difference between two u32 lines needs up to 33 bits.
+        for shift in (0..36).step_by(6) {
+            let group = self.read_payload_byte()?;
+            val |= u64::from(group & 63) << shift;
+            if group & 64 == 0 {
+                return Some(val);
             }
-            val |= u32::from(read & 63) << shift;
         }
-        Some(val)
+        None
     }
 
     /// `read_signed_varint`.
-    fn read_signed_varint(&mut self) -> Option<i32> {
+    fn read_signed_varint(&mut self) -> Option<i64> {
         let uval = self.read_varint()?;
-        let magnitude = (uval >> 1) as i32;
+        let magnitude = (uval >> 1) as i64;
         Some(if uval & 1 != 0 { -magnitude } else { magnitude })
     }
 
     /// `advance_with_locations`: the next entry with its end line and columns (`-1` for
     /// none); `None` at the end or on malformed input.
-    fn advance_with_locations(&mut self) -> Option<(i32, i32, i32)> {
+    fn advance_with_locations(&mut self) -> Option<(i64, i64, i64)> {
         let first_byte = self.read_byte()?;
         if first_byte & 0x80 == 0 {
             return None;
         }
         let code = (first_byte >> 3) & 15;
         self.start = self.end;
-        self.end = self.start + (i32::from(first_byte & 7) + 1) * 2;
+        self.end = self
+            .start
+            .checked_add((i32::from(first_byte & 7) + 1) * 2)?;
         Some(match code {
             kind::NONE => {
                 self.line = -1;
                 (-1, -1, -1)
             }
             kind::LONG => {
-                self.computed_line = self.computed_line.wrapping_add(self.read_signed_varint()?);
+                self.computed_line = self.computed_line.checked_add(self.read_signed_varint()?)?;
                 self.line = self.computed_line;
-                let end_line = self.line.wrapping_add(self.read_varint()? as i32);
-                let column = self.read_varint()? as i32 - 1;
-                let end_column = self.read_varint()? as i32 - 1;
+                let end_line = self.line.checked_add(self.read_varint()? as i64)?;
+                let column = self.read_varint()? as i64 - 1;
+                let end_column = self.read_varint()? as i64 - 1;
                 (end_line, column, end_column)
             }
             kind::NO_COLUMNS => {
-                self.computed_line = self.computed_line.wrapping_add(self.read_signed_varint()?);
+                self.computed_line = self.computed_line.checked_add(self.read_signed_varint()?)?;
                 self.line = self.computed_line;
                 (self.line, -1, -1)
             }
             kind::ONE_LINE0..=kind::ONE_LINE2 => {
-                self.computed_line += i32::from(code - kind::ONE_LINE0);
+                self.computed_line = self
+                    .computed_line
+                    .checked_add(i64::from(code - kind::ONE_LINE0))?;
                 self.line = self.computed_line;
-                let column = i32::from(self.read_byte()?);
-                let end_column = i32::from(self.read_byte()?);
+                let column = i64::from(self.read_payload_byte()?);
+                let end_column = i64::from(self.read_payload_byte()?);
                 (self.line, column, end_column)
             }
             _ => {
                 // Short forms.
-                let second_byte = self.read_byte()?;
-                if second_byte & 0x80 != 0 {
-                    return None;
-                }
+                let second_byte = self.read_payload_byte()?;
                 self.line = self.computed_line;
-                let column = i32::from(code) << 3 | i32::from(second_byte >> 4);
-                (self.line, column, column + i32::from(second_byte & 15))
+                let column = i64::from(code) << 3 | i64::from(second_byte >> 4);
+                (self.line, column, column + i64::from(second_byte & 15))
             }
         })
     }
 
     /// `_PyLineTable_NextAddressRange` (`advance`): the next entry's range and line; `None`
     /// at the end or on malformed input.
-    fn next_range(&mut self) -> Option<(i32, i32, i32)> {
+    fn next_range(&mut self) -> Option<(i32, i32, i64)> {
         if self.at_end() {
             return None;
         }
@@ -274,8 +279,45 @@ impl<'a> Ranges<'a> {
 }
 
 /// `-1` as `None`, as `_source_offset_converter` yields it.
-const fn offset(value: i32) -> Option<i32> {
-    if value == -1 { None } else { Some(value) }
+fn offset(value: i64) -> Option<i32> {
+    i32::try_from(value).ok().filter(|&offset| offset != -1)
+}
+
+/// Strictly decodes a complete location table into x2 position runs.
+///
+/// A run may be split between entries of the CPython encoding; coalesce it before the
+/// instruction-boundary check in the bytecode verifier.
+pub fn location_runs(
+    linetable: &[u8],
+    firstlineno: i32,
+    code_units: usize,
+) -> Option<Vec<PositionEntry>> {
+    let mut ranges = Ranges::new(linetable, firstlineno);
+    let mut runs: Vec<PositionEntry> = Vec::new();
+    let end = code_units.checked_mul(2)?;
+    while !ranges.at_end() {
+        let (end_line, col, end_col) = ranges.advance_with_locations()?;
+        if ranges.end as usize > end {
+            return None;
+        }
+        let location = if ranges.line == -1 && end_line == -1 && col == -1 && end_col == -1 {
+            Location::NONE
+        } else {
+            Location {
+                line: u32::try_from(ranges.line).ok()?,
+                end_line: u32::try_from(end_line).ok()?,
+                col: u32::try_from(col.max(0)).ok()?,
+                end_col: u32::try_from(end_col.max(0)).ok()?,
+            }
+        };
+        if runs.last().is_none_or(|run| run.location != location) {
+            runs.push(PositionEntry {
+                pc: (ranges.start / 2) as u32,
+                location,
+            });
+        }
+    }
+    (ranges.end as usize == end).then_some(runs)
 }
 
 /// `code.co_positions()` of a code object with this `co_linetable` and `co_firstlineno`.

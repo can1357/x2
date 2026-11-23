@@ -62,13 +62,13 @@
 //! | `co_cellvars`, `co_freevars` | names of the `Slot` / `Closure` entries of [`Code::cells`] |
 //! | `co_nlocals` | `len(co_varnames)` |
 //! | `co_names` | the names of the attribute and global sites, deduplicated, in first-use order |
-//! | `co_consts` | [`Code::consts`] with runtime-private entries (function specs, class patterns) left out |
+//! | `co_consts` | [`Code::consts`] without private function, dict or intrinsic descriptors; class patterns show their keyword tuples |
 //! | `co_stacksize` | [`Code::framesize`] |
-//! | `co_code` | `bytes` of the little-endian canonical words ([`Code::canon`]) |
+//! | `co_code` | NOP-wrapped canonical words and position-based execution tables (ADR 0011) |
 //! | `co_linetable`, `co_lines()`, `co_positions()` | Shown source positions, one per code word |
 //! | `__repr__` | `<code object NAME at 0x…, file "FILE", line N>` |
 //!
-//! Code objects compare and hash by identity.
+//! Code objects compare and hash by their visible fields.
 
 use core::alloc::Layout;
 use core::cell::{Cell, OnceCell};
@@ -98,9 +98,11 @@ use objects::{
 pub mod listing;
 mod twin;
 mod unit;
+pub(crate) mod wire;
 
 pub use twin::{Retained, cpython_code, keep_sources, keeps_sources, retain};
 pub use unit::to_unit;
+pub use wire::opaque_words;
 
 use crate::hot;
 use crate::jit_api::EntrySlot;
@@ -423,7 +425,9 @@ impl ItemCache {
     /// The interpreter and baseline reload its value from the current receiver.
     #[inline(always)]
     pub fn dict_index(&self, map: Gc<Dict>) -> Option<u32> {
-        self.dict.filter(|guard| guard.matches(map)).map(|_| self.aux)
+        self.dict
+            .filter(|guard| guard.matches(map))
+            .map(|_| self.aux)
     }
 }
 
@@ -442,8 +446,8 @@ pub struct IterCache {
     /// What the site iterates for (`for`, `async for`, `yield from`; immutable).
     pub site: IterSite,
     /// For an `ITER_NEXT_NATIVE` site: whether its item register is a dead temporary after
-    /// the `UNPACK` at the loop body. For `AITER_NEXT`, whether its delegation sequence
-    /// can be fused. In either case: 0 until decided, 1 eligible, 2 ineligible.
+    /// the `UNPACK` at the loop body (memoised by `ops::iter_cached`; 0 until decided, 1 dead,
+    /// 2 live).
     pub fusion: u8,
     /// Quickening state.
     pub state: SiteState,
@@ -652,6 +656,12 @@ struct Analyses {
     twin: ValueCell,
     /// The compiled source of a copy with only `co_names` changed (ADR 0181).
     name_source: ValueCell,
+    /// The private K entries supplied by the runtime, not by `co_consts`.
+    intrinsics: OnceCell<Box<[(usize, Intrinsic)]>>,
+    /// Original location bytes supplied to `CodeType`, when it rebuilt this body.
+    wire_linetable: ValueCell,
+    /// Internal cell indices in the supplied `co_cellvars` order, if not derived by sorting.
+    wire_cellvars: OnceCell<Box<[usize]>>,
     /// The string or AST this code was compiled from, when kept for twins
     /// ([`twin::retain`]); shared by every code object of one compilation.
     source: OnceCell<Arc<twin::Retained>>,
@@ -664,6 +674,9 @@ impl Default for Analyses {
             live: OnceCell::new(),
             twin: ValueCell::new(Value::NONE),
             name_source: ValueCell::new(Value::NONE),
+            intrinsics: OnceCell::new(),
+            wire_linetable: ValueCell::new(Value::NONE),
+            wire_cellvars: OnceCell::new(),
             source: OnceCell::new(),
         }
     }
@@ -698,6 +711,7 @@ unsafe impl HeapObject for Code {
         if let Some(analyses) = unsafe { self.analyses.get().as_ref() } {
             tracer.value(analyses.twin.get());
             tracer.value(analyses.name_source.get());
+            tracer.value(analyses.wire_linetable.get());
         }
         for site in self.sites_table(&self.attr) {
             tracer.value(site.name);
@@ -717,7 +731,10 @@ unsafe impl HeapObject for Code {
                 }
             }
         }
-        for plans in self.sites_table(&self.attr).iter().map(|site| site.js)
+        for plans in self
+            .sites_table(&self.attr)
+            .iter()
+            .map(|site| site.js)
             .chain(self.sites_table(&self.item).iter().map(|site| site.js))
         {
             // SAFETY: non-null pointers are their site's live buffers.
@@ -752,7 +769,10 @@ unsafe impl HeapObject for Code {
             // SAFETY: allocated by the attribute slice with one `PolyAttr`, released once here.
             .map(|poly| unsafe { release_buffer(poly, 1) })
             .sum();
-        let js: usize = self.sites_table(&self.attr).iter().map(|site| site.js)
+        let js: usize = self
+            .sites_table(&self.attr)
+            .iter()
+            .map(|site| site.js)
             .chain(self.sites_table(&self.item).iter().map(|site| site.js))
             .filter_map(NonNull::new)
             // SAFETY: one allocation per active site, released only here.
@@ -1300,6 +1320,50 @@ impl Code {
         self.iter_kinds.len()
     }
 
+    /// Names indexed by the attribute and global cache operands, respectively.
+    pub fn site_names(&self) -> (&[NameIdx], &[NameIdx]) {
+        (
+            self.block_table(&self.attr_names),
+            self.block_table(&self.global_names),
+        )
+    }
+
+    /// Keyword tuple indices of all call sites, `NO_KWNAMES` for positional calls.
+    pub(crate) fn call_keywords(&self) -> &[u32] {
+        self.block_table(&self.call_kwnames)
+    }
+
+    /// The private intrinsic entries of this prepared code's constant pool.
+    pub(crate) fn intrinsic_constants(&self) -> &[(usize, Intrinsic)] {
+        // SAFETY: a non-null `analyses` is this code's live box.
+        unsafe { self.analyses.get().as_ref() }
+            .and_then(|analyses| analyses.intrinsics.get())
+            .map_or(&[], |entries| entries)
+    }
+
+    /// Records the private intrinsic entries without allocating for an ordinary pool.
+    fn set_intrinsic_constants(&self, entries: Box<[(usize, Intrinsic)]>) {
+        if !entries.is_empty() {
+            let _ = self.analyses().intrinsics.set(entries);
+        }
+    }
+
+    /// Exact bytes supplied to `CodeType`, or none for compiled code and changed locations.
+    pub(crate) fn wire_linetable(&self) -> Option<Value> {
+        // SAFETY: a non-null `analyses` is this code's live box.
+        unsafe { self.analyses.get().as_ref() }
+            .map(|analyses| analyses.wire_linetable.get())
+            .filter(|value| !value.is_none())
+    }
+
+    /// The explicitly supplied `co_cellvars` order, if sorting would report a different one.
+    pub(crate) fn wire_cellvars(&self) -> Option<&[usize]> {
+        // SAFETY: a non-null `analyses` is this code's live box.
+        unsafe { self.analyses.get().as_ref() }
+            .and_then(|analyses| analyses.wire_cellvars.get())
+            .map(Box::as_ref)
+    }
+
     /// The interned name of attribute site `site`.
     pub fn attr_name(&self, site: usize) -> Value {
         self.name_at(self.block_table(&self.attr_names)[site])
@@ -1531,8 +1595,9 @@ impl Code {
 
     /// Each instruction's word count and source position, inheriting the previous position for
     /// a positionless `JMP` that CPython's layout does not have (ADR 0027).
-    fn shown_instructions(&self) -> impl Iterator<Item = (usize, Location)> + '_ {
+    pub(crate) fn shown_instructions(&self) -> impl Iterator<Item = (usize, Location)> + '_ {
         let len = self.canon_len();
+        let inherit = self.wire_linetable().is_none();
         let canonical = (!self.sites.get().is_null()).then(|| self.canon());
         // Until the canonical copy exists, execution still holds canonical opcodes (except
         // LAZY_ENTRY, which execution_op reads as ENTER). Don't allocate that copy just to inspect.
@@ -1564,7 +1629,7 @@ impl Code {
             let core = if wide { op_at(pc as u32 + 1) } else { first };
             let words = core.map_or(1, |op| op.words() + usize::from(wide));
             let words = words.min(len - pc);
-            let location = if own == Location::NONE && core == Some(Op::JMP) {
+            let location = if inherit && own == Location::NONE && core == Some(Op::JMP) {
                 previous
             } else {
                 own
@@ -1911,7 +1976,7 @@ pub const unsafe fn item_site(st: &St, site: usize) -> *mut ItemCache {
     unsafe { kblock_header(st.kbase).item.add(site) }
 }
 
-/// Binary site of the verified (possibly WIDE-prefixed) instruction at `at`.
+/// Binary site of the verified (possibly `WIDE`-prefixed) instruction at `at`.
 ///
 /// # Safety
 /// `kbase` belongs to the code whose specialisable JS_BINOP starts at `at`.
@@ -2043,9 +2108,13 @@ pub fn prepare(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
             // SAFETY: the names tuple is private until it is published below.
             unsafe { tuple::set_initial_item(&vm.rt, names, index, name) };
         }
+        let mut intrinsics = Vec::new();
         for (index, constant) in unit.constants().enumerate() {
             let constant =
                 constant.map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?;
+            if let ConstView::Intrinsic(intrinsic) = constant {
+                intrinsics.push((index, intrinsic));
+            }
             let value = constant_value(vm, &blob, &unit, strings, names, &roots[3..], constant)?;
             roots.set(index + 3, value);
         }
@@ -2062,6 +2131,7 @@ pub fn prepare(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
         }
         prepare_block(vm, code, &unit, &roots[3..])?;
         code.names.set(&vm.rt, code, roots[2]);
+        code.set_intrinsic_constants(intrinsics.into_boxed_slice());
         code.stand_in.set_immediate(Value::UNBOUND);
         let pending = code.pending.replace(null());
         // SAFETY: this code owns one raw strong reference, cleared above.
@@ -2156,24 +2226,49 @@ fn prepare_block(
 
 /// Copies the frame shape and flags (no allocation).
 fn set_scalars(code: Gc<Code>, unit: &UnitView<'_>) {
-    let param_base = unit.param_base();
-    code.argcount.set(unit.argcount());
-    code.posonly.set(unit.posonly());
-    code.kwonly.set(unit.kwonly());
-    code.nlocals.set(unit.nlocals());
-    code.framesize.set(unit.framesize());
+    let counts = [
+        unit.argcount(),
+        unit.posonly(),
+        unit.kwonly(),
+        unit.nlocals(),
+        unit.framesize(),
+    ];
+    set_frame_shape(
+        code,
+        counts,
+        unit.flags(),
+        unit.first_line(),
+        unit.docstring(),
+    );
+}
+
+/// Publishes the frame shape of a checked code unit.
+fn set_frame_shape(
+    code: Gc<Code>,
+    counts: [u32; 5],
+    flags: CodeFlags,
+    first_line: u32,
+    docstring: Option<ConstIdx>,
+) {
+    let [argcount, posonly, kwonly, nlocals, framesize] = counts;
+    let param_base = flags.param_base();
+    code.argcount.set(argcount);
+    code.posonly.set(posonly);
+    code.kwonly.set(kwonly);
+    code.nlocals.set(nlocals);
+    code.framesize.set(framesize);
     code.param_base.set(param_base as u8);
     code.locals_slot
-        .set(if unit.flags().contains(CodeFlags::OPTIMIZED) {
+        .set(if flags.contains(CodeFlags::OPTIMIZED) {
             NO_LOCALS_SLOT
         } else {
             (param_base - 1) as u8
         });
-    code.param_count.set(unit.param_count());
-    code.first_line.set(unit.first_line());
-    code.flags.set(unit.flags().bits());
+    code.param_count.set(flags.param_count(argcount, kwonly));
+    code.first_line.set(first_line);
+    code.flags.set(flags.bits());
     code.docstring
-        .set(unit.docstring().map_or(NO_DOCSTRING, ConstIdx::raw));
+        .set(docstring.map_or(NO_DOCSTRING, ConstIdx::raw));
 }
 
 /// [`Code::call_kwnames`] of a call site without keyword names.
@@ -2671,7 +2766,12 @@ pub fn materialise(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
             base,
             item,
             item_len,
-            core::iter::repeat(ItemCache { state, aux: 0, dict: None, js: null_mut() }),
+            core::iter::repeat(ItemCache {
+                state,
+                aux: 0,
+                dict: None,
+                js: null_mut(),
+            }),
         );
         code.iter.place(
             base,
@@ -2777,13 +2877,7 @@ fn constant_value(
             keywords,
         } => {
             let keywords = name_tuple(rt, names, keywords)?;
-            let Some(positional) = Value::int(i64::from(positional)) else {
-                return Err(rt.raise(Exc::SystemError, "class pattern too large"));
-            };
-            rooted(rt, 2, |rt, slots| {
-                slots.copy_from_slice(0, &[positional, keywords]);
-                tuple::from_slice(rt, slots)
-            })
+            class_pattern_from_tuple(rt, positional, keywords)
         }
         ConstView::Intrinsic(intrinsic) => intrinsic_value(vm, intrinsic),
     }
@@ -2883,6 +2977,15 @@ pub fn function_spec(value: Value) -> FunctionSpec {
         base: ((bits >> SPEC_INPUT_BITS) & ((1 << SPEC_BASE_BITS) - 1)) as u32,
         cells: (bits >> (SPEC_INPUT_BITS + SPEC_BASE_BITS)) as u32,
     }
+}
+
+/// Materializes the internal pair for a class pattern using the public keyword tuple.
+fn class_pattern_from_tuple(rt: &mut Rt, positional: u32, keywords: Value) -> PyResult<Value> {
+    let positional = Value::int(i64::from(positional)).expect("u32 fits a small integer");
+    rooted(rt, 1, |rt, slots| {
+        slots.set(0, keywords);
+        tuple::from_slice(rt, &[positional, slots[0]])
+    })
 }
 
 /// Decodes `MATCH_CLASS`'s `K[X]`, an exact tuple `(positional count, keyword-name tuple)`.
@@ -3007,6 +3110,15 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
     };
     let rt = &mut vm.rt;
     build_block(rt, copy, &parts, counters)?;
+    copy.set_intrinsic_constants(code.intrinsic_constants().into());
+    if let Some(order) = code.wire_cellvars() {
+        let _ = copy.analyses().wire_cellvars.set(order.into());
+    }
+    if changes.first_line.is_none()
+        && let Some(linetable) = code.wire_linetable()
+    {
+        copy.analyses().wire_linetable.set(rt, copy, linetable);
+    }
     for (cell, original, new) in [
         (&copy.name, code.name(), changes.name),
         (&copy.qualname, code.qualname(), changes.qualname),
@@ -3017,31 +3129,56 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
         cell.set(rt, copy, new.unwrap_or(original));
     }
     if let Some((values, indices)) = &changes.consts {
-        let values = Gc::<Tuple>::exact(*values).expect("replacement constants are a tuple");
-        for (item, &index) in indices.iter().enumerate() {
-            Code::set_const(copy, rt, index, tuple::item(values, item));
+        rooted(rt, 1, |rt, roots| {
+            roots.set(0, copy.value(rt));
+            patch_constants(rt, code, copy, *values, indices)
+        })?;
+    }
+    Ok(copy)
+}
+
+/// Patches the public K entries of a replacement and rebuilds affected private constants.
+fn patch_constants(
+    rt: &mut Rt,
+    code: Gc<Code>,
+    copy: Gc<Code>,
+    values: Value,
+    indices: &[usize],
+) -> PyResult<()> {
+    let values = Gc::<Tuple>::downcast(values).expect("replacement constants are a tuple");
+    let roles = wire::constant_roles(code);
+    for (item, &index) in indices.iter().enumerate() {
+        let mut value = tuple::item(values, item);
+        if roles[index] == wire::ConstRole::ClassPattern {
+            let (positional, old) = class_pattern(code.consts()[index]);
+            value = if value == old {
+                code.consts()[index]
+            } else {
+                class_pattern_from_tuple(rt, positional as u32, value)?
+            };
         }
-        // A display's layout is a derived constant, not a public K value. Rebuild it
-        // from the new public keys, retaining the original indices across further copies.
-        let mut shapes = Vec::new();
-        crate::callables::instructions(code, |op, _, x| {
-            if op == Op::BUILD_DICT_SHAPE {
-                let k = x.expect("shape X").bits() as usize;
-                shapes.push(k);
-            }
-        });
-        shapes.sort_unstable();
-        shapes.dedup();
-        for k in shapes {
-            let indices = dict::literal_indices(code.consts()[k])
-                .ok_or_else(|| rt.raise(Exc::SystemError, "invalid dictionary literal descriptor"))?;
-            if indices.iter().any(|&i| copy.consts()[i as usize] != code.consts()[i as usize]) {
-                let descriptor = dict::literal_descriptor(rt, indices.iter().map(|&i| (i, copy.consts()[i as usize])))?;
+        Code::set_const(copy, rt, index, value);
+    }
+    // A display's layout is a derived constant, not a public K value. Rebuild it
+    // from the new public keys, retaining the original indices across further copies.
+    for (k, role) in roles.into_iter().enumerate() {
+        if role == wire::ConstRole::DictShape {
+            let indices = dict::literal_indices(code.consts()[k]).ok_or_else(|| {
+                rt.raise(Exc::SystemError, "invalid dictionary literal descriptor")
+            })?;
+            if indices
+                .iter()
+                .any(|&i| copy.consts()[i as usize] != code.consts()[i as usize])
+            {
+                let descriptor = dict::literal_descriptor(
+                    rt,
+                    indices.iter().map(|&i| (i, copy.consts()[i as usize])),
+                )?;
                 Code::set_const(copy, rt, k, descriptor);
             }
         }
     }
-    Ok(copy)
+    Ok(())
 }
 
 /// The fields of a stand-in code object ([`new_stand_in`]), validated by the caller.
@@ -3096,7 +3233,11 @@ pub(crate) fn build_twin(
         items[TWIN_ORIGINAL] = code.value(&vm.rt);
         // `fields` are the caller's roots; the tuple is ours while the copy allocates.
         roots.set(0, tuple::from_slice(&mut vm.rt, &items)?);
-        let copy = replace(vm, code, &CodeReplace::default())?;
+        let changes = CodeReplace {
+            filename: Some(fields[10]),
+            ..CodeReplace::default()
+        };
+        let copy = replace(vm, code, &changes)?;
         copy.stand_in.set(&vm.rt, copy, roots[0]);
         Ok(copy)
     })

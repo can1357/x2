@@ -1,6 +1,8 @@
 # 0011 — Code objects expose no CPython bytecode
 
-> Amended by ADR 0094: `_varname_from_oparg`, the `co_lines()` unit (two bytes per word) and `dis`/`modulefinder` on x2 code. Amended by ADR 0181: `_x2.cpython_code` twins report CPython bytecode and round-trip their fields in-process.
+> Amended: ordinary x2 code uses the self-contained `x2w\x02` field protocol instead of
+> the `x2\x01` digest and 64-entry registry. ADR 0094 added `_varname_from_oparg`, the
+> two-byte `co_lines()` unit and `dis`/`modulefinder` support. ADR 0181 adds CPython twins.
 
 ## Context
 
@@ -12,13 +14,45 @@ back end whose output is never executed.
 ## Decision
 
 `co_code` and `_co_code_adaptive` of compiled code return x2's **opaque bytecode**: every
-payload byte is the argument of a CPython `NOP` unit (opcode 25 in 3.15), and the payload is
-`b"x2\x01"`, the canonical x2 code words (little-endian, never quickened) and a 64-bit
-FNV-1a digest of the frame layout, cells and exception table. Two code objects have equal
-`co_code` exactly when they execute the same instructions the same way, so identity checks
-on bytecode work as on CPython (hypothesis's `is_identity_function` and lambda keys compare
-`co_code`; its peephole normaliser sees only `NOP`s and leaves the bytes alone). A CPython
-decoder reads only `NOP`s from it: no jumps, imports or stores.
+payload byte is the argument of a CPython `NOP` unit (opcode 25 in 3.15). A CPython decoder
+sees only `NOP`s, not jumps, imports or stores. Equality compares canonical instructions
+and the shape of their execution tables, not the spellings of names or public constant
+values. `lambda x: x` has the same `co_code` as `lambda y: y`, and `lambda x: x + 1` as
+`lambda y: y + 2`. Referencing two distinct attribute or global names gives a different
+site layout from referencing the same name twice. Code-object equality also compares the
+public fields, including class-pattern keyword tuples exposed in `co_consts`.
+
+### Wire format
+
+After removing the NOP opcode bytes, the payload is, in order (integers are little-endian
+`u32` unless noted, and tables have a `u32` entry count before the entries):
+
+1. `b"x2w\x02"`, `compiler::cache::magic()` (`u64`), then the table of canonical `Ins`
+   words, never quickened. `dis.findlabels` reads this prefix.
+2. Positional, positional-only and keyword-only argument counts, execution-layout flags,
+   internal fixed-slot count, frame size, docstring K index, parameter base and namespace
+   slot (`0xffffffff` for an absent docstring or namespace).
+3. The direct name-operand map (`N` index to `co_names` position, `0xffffffff` for a
+   hole), the fixed-slot map (a `co_varnames` position, a `co_cellvars` position with its
+   high bit set, or `0xffffffff` for a hidden slot), and the cell descriptors (`u8`
+   source tag: slot = 0, closure = 1, lazy slot = 2; then source index and public cell
+   or free-variable position).
+4. Attribute and global site tables (each name a `co_names` position; `0xffffffff`
+   denotes an unused attribute site or a global `LOAD_BUILD_CLASS` site, `0xfffffffe`
+   an unused global site); then call sites (keyword tuple's K index or `0xffffffff`),
+   the subscript site count, and iterator sites (`u8`: for = 0, async for = 1,
+   yield from = 2).
+5. Exception entries (start word, exclusive end word, handler word, exception register).
+6. K layout, one tagged descriptor per slot. Tag `0` takes the next `co_consts` value.
+   Tag `1` is a private function spec (`u8` input flags, base, closure count). Tag `2`
+   is a private dict shape (table of key K indices). Tag `3` is a class pattern
+   (positional count and keyword count, taking the public keyword tuple).
+   Tags `4` and `5` are template-string and call-keyword tuples (their length, taking
+   the public tuple). Tag `6` is a private intrinsic (`u8` intrinsic ID).
+
+The payload contains no Python names or public constant values. The constructor obtains
+positions from `co_linetable` and derives loop targets and live tops from the verified
+code, rather than receiving another copy of those tables.
 
 Compiled code's `co_linetable` uses CPython's location format with full-location and
 no-location entries. It describes the positions shown by `co_positions()`, including
@@ -33,13 +67,17 @@ Bytecode round trips:
 - `code.replace(co_code=c.co_code, co_linetable=c.co_linetable)` accepts the bytes this code
   object hands out. Empty line and exception tables still change nothing for compiled code.
   Other bytecode or tables raise `NotImplementedError`.
-- `types.CodeType(...)` whose `co_code` is opaque bytecode one of the 64 code objects whose
-  `co_code` was read most recently handed out builds that code object with the given fields,
-  exactly as `replace` would (the `types.CodeType(*[getattr(c, name) for name in ...])` idiom).
-  The registry holds those 64 code objects strongly, oldest dropped first.
-- Twins have a separate bounded registry (ADR 0181). Neither registry travels across
-  processes. Serializers sending x2 code by value should use `marshal` (ADR 0079), not
-  treat `co_code` as a self-contained executable payload.
+- `types.CodeType(...)` reconstructs executable x2 code from the opaque payload and the
+  other fields, including in a fresh process with matching build magic. It checks the
+  format, build magic, field consistency and structurally read constants, and runs
+  `compiler::verify` including live tops before allocating the execution block. This lets
+  field-based serializers such as cloudpickle send functions by value, even when an
+  ordinary `co_consts` entry cannot be marshalled. The constructor rejects malformed,
+  truncated and other-build payloads, but verification is not a security boundary against
+  well-formed hostile instruction streams, as with CPython's `CodeType` and pickle.
+  This is not a stable cross-build bytecode format.
+- Twins report actual CPython instructions and still have a separate bounded registry for
+  in-process copies (ADR 0181). Their cross-process path remains `marshal` (ADR 0079).
 
 ## Evidence
 
@@ -64,9 +102,8 @@ keep equality exact and decode to nothing; `dis` names the missing facility.
   bytecode keeps the `NotImplementedError`. `code.replace(co_firstlineno=N)` moves every
   position by the change, as CPython's relative line table does (Cython's traceback frames
   rely on it).
-- Programs that only import `dis`/`inspect` work; programs that disassemble fail clearly.
-- `modulefinder`'s bytecode scan finds no imports in x2 code (it reads only `NOP`s).
-- An x2-native `dis` is ADR 0031 (`_x2.dis`) and ADR 0081 (stdlib `dis` prints it).
+- CPython-format decoders cannot inspect ordinary x2 instructions. `_x2.dis` (ADR 0031)
+  and the stdlib `dis` and `modulefinder` integrations (ADR 0094) use the actual x2 words.
 - JIT and speed phases: quickening rewrites only the execution copy (`Code::words`); no
   Python-visible attribute reveals it, so no compatibility constraint applies to the copy.
 
@@ -76,8 +113,7 @@ keep equality exact and decode to nothing; `dis` names the missing facility.
 - Exposing raw x2 words as `co_code`: CPython-format consumers would misdecode them silently.
 - Raising from `co_code` (this ADR's first decision): every library that compares bytecode for
   identity (hypothesis) failed.
-- A weak registry for the `types.CodeType` round trip: the weak-reference type lives in the
-  builtins crate; a bounded strong registry is simpler and the idiom reads `co_code` right
-  before building.
+- A process-local registry for ordinary `types.CodeType` round trips: it cannot reconstruct
+  functions in another interpreter or after the original object is evicted.
 - Leaving the attributes out: `AttributeError` from deep inside the standard library is less
   clear than the explicit error.

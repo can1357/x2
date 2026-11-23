@@ -25,6 +25,11 @@ Supporting research: `reports/06-calls-control.md` §3–4; `reports/03-tables-d
 `code_info` and `live_sets` accept anything `dis` resolves to one code object (`TypeError:
 NAME() expected a code object or a function, not 'T'` otherwise).
 
+The stdlib `dis` bindings render ordinary x2 code through `dis_view`; `dis.findlabels`
+reads only the canonical word section of x2's NOP-wrapped `co_code` (ADR 0011). The other
+payload sections are for verified `types.CodeType` reconstruction, not a CPython decoder.
+CPython twins keep CPython bytecode and are passed to those decoders instead (ADR 0181).
+
 ## GIL releases in native modules (ADR 0088, docs/design/threads.md §5)
 
 `crates/builtins/src/stdlib/release.rs` is the only way native modules release the GIL:

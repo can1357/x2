@@ -76,12 +76,12 @@ fn error(
 fn verify_unit(code: &CodeUnit) -> Result<(), VerifyError> {
     let instructions =
         decode(&code.code).map_err(|failure| error(code, failure.pc, "decode", failure.detail))?;
-    if instructions.first().is_none_or(|ins| ins.op != Op::ENTER) {
+    if code.code.first().and_then(|word| word.op()) != Some(Op::ENTER) {
         return Err(error(
             code,
             Some(0),
             "enter",
-            "first instruction must be ENTER",
+            "first word must be an unprefixed ENTER",
         ));
     }
     verify_frame(code)?;
@@ -236,10 +236,21 @@ fn verify_frame(code: &CodeUnit) -> Result<(), VerifyError> {
     }
     let mut closure = 0_u64;
     let mut owned = BTreeSet::new();
-    let uses_lazy_cells = code.cells.iter().any(|cell| matches!(cell.source, CellSource::LazySlot(_)));
+    let uses_lazy_cells = code
+        .cells
+        .iter()
+        .any(|cell| matches!(cell.source, CellSource::LazySlot(_)));
     for cell in &code.cells {
-        if uses_lazy_cells && let Some(slot) = cell.source.local_slot() && !owned.insert(slot) {
-            return Err(error(code, None, "frame", "multiple cell descriptors use a lazy code unit's slot"));
+        if uses_lazy_cells
+            && let Some(slot) = cell.source.local_slot()
+            && !owned.insert(slot)
+        {
+            return Err(error(
+                code,
+                None,
+                "frame",
+                "multiple cell descriptors use a lazy code unit's slot",
+            ));
         }
         match cell.source {
             CellSource::Slot(slot) if closure == 0 && slot < code.nlocals => {}
@@ -313,12 +324,22 @@ fn verify_constants(code: &CodeUnit) -> Result<(), VerifyError> {
                 // descriptor must still name distinct earlier, non-private pool slots.
                 let mut distinct = BTreeSet::new();
                 for key in keys {
-                    if key.index() >= index || !distinct.insert(key.index()) || matches!(
-                        code.consts[key.index()],
-                        Constant::Function(_) | Constant::KwNames(_) | Constant::DictShape(_)
-                            | Constant::ClassPattern(_)
-                    ) {
-                        return Err(error(code, None, "consts-order", "invalid DictShape key index"));
+                    if key.index() >= index
+                        || !distinct.insert(key.index())
+                        || matches!(
+                            code.consts[key.index()],
+                            Constant::Function(_)
+                                | Constant::KwNames(_)
+                                | Constant::DictShape(_)
+                                | Constant::ClassPattern(_)
+                        )
+                    {
+                        return Err(error(
+                            code,
+                            None,
+                            "consts-order",
+                            "invalid DictShape key index",
+                        ));
                     }
                 }
             }
@@ -443,13 +464,21 @@ fn verify_flags(code: &CodeUnit, ins: &Instruction, value: u32) -> Result<(), Ve
     let valid = match ins.op {
         Op::LOAD_BOOL | Op::YIELD | Op::ASSERT_FAIL => value <= 1,
         Op::MAKE_CELL if code.flags.contains(CodeFlags::JS) => {
-            let lazy = code.cells.iter().any(|cell| cell.source == CellSource::LazySlot(ins.value(0)));
-            if lazy { matches!(value, 2 | 3) } else { value <= 1 }
+            let lazy = code
+                .cells
+                .iter()
+                .any(|cell| cell.source == CellSource::LazySlot(ins.value(0)));
+            if lazy {
+                matches!(value, 2 | 3)
+            } else {
+                value <= 1
+            }
         }
         Op::MAKE_CELL => value <= 1,
         Op::RESUME | Op::RERAISE => value == 0,
-        Op::RAISE => matches!(value, 0 | 1 | 3)
-            || (value == 5 && code.flags.contains(CodeFlags::JS)),
+        Op::RAISE => {
+            matches!(value, 0 | 1 | 3) || (value == 5 && code.flags.contains(CodeFlags::JS))
+        }
         Op::LOAD_COMMON_CONST => u8::try_from(value)
             .ok()
             .and_then(CommonConst::from_u8)
@@ -565,7 +594,12 @@ fn verify_constant_operands(code: &CodeUnit, ins: &Instruction) -> Result<(), Ve
         Op::LOAD_CONST
             if matches!(
                 code.consts.get(ins.value(1) as usize),
-                Some(Constant::Function(_) | Constant::ClassPattern(_) | Constant::KwNames(_) | Constant::DictShape(_))
+                Some(
+                    Constant::Function(_)
+                        | Constant::ClassPattern(_)
+                        | Constant::KwNames(_)
+                        | Constant::DictShape(_)
+                )
             ) =>
         {
             return Err(error(

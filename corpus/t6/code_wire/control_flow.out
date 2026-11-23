@@ -1,0 +1,12 @@
+x2-expect 1
+source 7729ef0e505c5aafafd91365b42ed628fa060c4286eed8a07993646a1db7baf8
+exit 0
+exception -
+stdout 202
+['start', 4, 'finally']
+['start', 'zero', 'finally']
+({'squares': {1: 1, 3: 9, 5: 25}, 'even': [0, 2, 4]}, [0, 2, 5, 6, 10])
+('integer', 7)
+('complex', 2.0, 3.0)
+('mapping', 4, {'y': 5})
+('other', '?')

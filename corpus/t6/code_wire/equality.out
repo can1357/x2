@@ -1,0 +1,8 @@
+x2-expect 1
+source 59c7fdec8e6bfbf3bd6843f9861f371288b0a7facef1d34c13268b233efbf773
+exit 0
+exception -
+stdout 71
+parameters True False
+attributes False False
+class patterns True False

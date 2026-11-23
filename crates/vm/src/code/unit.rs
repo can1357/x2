@@ -18,8 +18,7 @@
 //! A value no [`Constant`] can hold (an object `code.replace(co_consts=...)` put there, or a
 //! container whose items are not earlier entries) makes the code unrepresentable.
 
-use abi::{Op, Value, Wide};
-use compiler::cache::INTRINSICS;
+use abi::Value;
 use compiler::{
     CallSite, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant, Int, NameIdx, Sites,
 };
@@ -28,25 +27,9 @@ use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, bytes, complex, dict, int, set, slice};
 
+use super::wire::{ConstRole, constant_roles};
 use super::{Code, NO_DOCSTRING, NO_KWNAMES, class_pattern, function_spec};
 use crate::state::VmThread;
-
-/// What the users of a constant make of it, when its value alone does not tell.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Role {
-    /// An ordinary value, classified by its type.
-    Value,
-    /// A `MAKE_FUNCTION` spec.
-    Function,
-    /// A call site's keyword names.
-    KwNames,
-    /// A `MATCH_CLASS` spec.
-    ClassPattern,
-    /// A `BUILD_DICT_SHAPE`'s ordered property names.
-    DictShape,
-    /// A `BUILD_TEMPLATE`'s string parts.
-    Template,
-}
 
 /// The unit `code` was loaded from, or an equivalent one (same words, tables and constant
 /// values); `None` when a constant has no [`Constant`] form (see the module docs).
@@ -54,7 +37,7 @@ enum Role {
 /// Nothing is allocated on the heap, so no collection moves or frees what is read.
 pub fn to_unit(vm: &VmThread, code: Gc<Code>) -> Option<CodeUnit> {
     let consts = code.consts();
-    let roles = roles(code)?;
+    let roles = constant_roles(code);
     let names_tuple = Gc::<Tuple>::exact(code.names())?;
     let names = (0..tuple::len(names_tuple))
         .map(|index| Gc::<Str>::downcast(tuple::item(names_tuple, index)).map(text))
@@ -63,6 +46,7 @@ pub fn to_unit(vm: &VmThread, code: Gc<Code>) -> Option<CodeUnit> {
         vm,
         consts,
         roles: &roles,
+        intrinsics: code.intrinsic_constants().iter(),
         names_tuple,
         names,
         children: Vec::new(),
@@ -119,48 +103,15 @@ pub fn to_unit(vm: &VmThread, code: Gc<Code>) -> Option<CodeUnit> {
     })
 }
 
-/// The [`Role`] of every constant of `code`; `None` when an operand is out of range.
-fn roles(code: Gc<Code>) -> Option<Vec<Role>> {
-    let mut roles = vec![Role::Value; code.consts().len()];
-    for &index in code.block_table(&code.call_kwnames) {
-        if index != NO_KWNAMES {
-            *roles.get_mut(index as usize)? = Role::KwNames;
-        }
-    }
-    let words = code.canon();
-    let mut pc = 0;
-    while pc < words.len() {
-        let first = words[pc];
-        let (op, c) = if first.op() == Some(Op::WIDE) {
-            pc += 1;
-            let wide = Wide::new(first, *words.get(pc)?);
-            (wide.core().op()?, wide.c())
-        } else {
-            (first.op()?, first.c())
-        };
-        let x = words.get(pc + 1).map(|word| word.bits() as usize);
-        let used = match op {
-            Op::MAKE_FUNCTION => Some((c, Role::Function)),
-            Op::MATCH_CLASS => Some((x?, Role::ClassPattern)),
-            Op::BUILD_TEMPLATE => Some((x?, Role::Template)),
-            Op::BUILD_DICT_SHAPE => Some((x?, Role::DictShape)),
-            _ => None,
-        };
-        if let Some((index, role)) = used {
-            *roles.get_mut(index)? = role;
-        }
-        pc += op.words();
-    }
-    Some(roles)
-}
-
 /// Reconstruction state of one unit's constant pool.
 struct Builder<'a> {
     vm: &'a VmThread,
     /// The code's `K`.
     consts: &'a [Value],
     /// The role of each entry of `consts`.
-    roles: &'a [Role],
+    roles: &'a [ConstRole],
+    /// Runtime-provided objects in K order.
+    intrinsics: core::slice::Iter<'a, (usize, compiler::Intrinsic)>,
     /// The code's names tuple, indexed like `names`.
     names_tuple: Gc<Tuple>,
     /// The unit's names: the code's, then any a keyword-name constant adds.
@@ -174,14 +125,17 @@ impl Builder<'_> {
     fn constant(&mut self, index: usize) -> Option<Constant> {
         let value = self.consts[index];
         match self.roles[index] {
-            Role::Function => value
+            ConstRole::Function => value
                 .is_int()
                 .then(|| Constant::Function(function_spec(value))),
-            Role::KwNames => Some(Constant::KwNames(self.name_tuple(value)?)),
-            Role::DictShape => Some(Constant::DictShape(
-                dict::literal_indices(value)?.into_iter().map(ConstIdx::new).collect(),
+            ConstRole::KwNames => Some(Constant::KwNames(self.name_tuple(value)?)),
+            ConstRole::DictShape => Some(Constant::DictShape(
+                dict::literal_indices(value)?
+                    .into_iter()
+                    .map(ConstIdx::new)
+                    .collect(),
             )),
-            Role::ClassPattern => {
+            ConstRole::ClassPattern => {
                 let pair = Gc::<Tuple>::exact(value).filter(|pair| tuple::len(*pair) == 2)?;
                 if !tuple::item(pair, 0).is_int() {
                     return None;
@@ -192,7 +146,7 @@ impl Builder<'_> {
                     keywords: self.name_tuple(keywords)?,
                 }))
             }
-            Role::Template => {
+            ConstRole::Template => {
                 let items = Gc::<Tuple>::exact(value)?;
                 let items = (0..tuple::len(items))
                     .map(|item| {
@@ -202,7 +156,8 @@ impl Builder<'_> {
                     .collect::<Option<_>>()?;
                 Some(Constant::Template(items))
             }
-            Role::Value => self.value(index, value),
+            ConstRole::Intrinsic => Some(Constant::Intrinsic(self.intrinsics.next()?.1)),
+            ConstRole::Public => self.value(index, value),
         }
     }
 
@@ -275,10 +230,7 @@ impl Builder<'_> {
             self.children.push(unit);
             return Some(Constant::Code(position));
         }
-        INTRINSICS
-            .iter()
-            .find(|&&intrinsic| vm.intrinsic(intrinsic) == value)
-            .map(|&intrinsic| Constant::Intrinsic(intrinsic))
+        None
     }
 
     /// The ordinary entry before `index` that holds `value` itself.
@@ -288,7 +240,7 @@ impl Builder<'_> {
                 .iter()
                 .zip(self.roles)
                 .position(|(&entry, &role)| {
-                    role == Role::Value && entry.to_bits() == value.to_bits()
+                    role == ConstRole::Public && entry.to_bits() == value.to_bits()
                 })?;
         Some(ConstIdx::new(u32::try_from(position).ok()?))
     }

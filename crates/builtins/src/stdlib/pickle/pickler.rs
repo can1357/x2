@@ -352,7 +352,6 @@ struct Save<'p> {
     write: Option<Value>,
     persistent_id: Option<Value>,
     reducer_override: Option<Value>,
-    dispatch_table: Option<Value>,
     buffer_callback: Option<Value>,
     fast_nesting: i64,
     fast_memo: Option<Value>,
@@ -1916,16 +1915,18 @@ impl Save<'_> {
                 return self.save_global(rt, object, None);
             }
             let type_value = ty.value(rt);
-            let reduce_function = match self.dispatch_table {
-                None => {
-                    let table = state_dict(rt, &DISPATCH_TABLE);
-                    dict::lookup(rt, table, type_value)?
-                }
-                Some(table) => match container::getitem(rt, table, type_value) {
+            // Use the native member, not a subclass's shadowing attribute. A reducer
+            // may change the member before this dump reaches the next object.
+            let table = field(rt, self.pickler, DISPATCH);
+            let reduce_function = if table.is_missing() {
+                let table = state_dict(rt, &DISPATCH_TABLE);
+                dict::lookup(rt, table, type_value)?
+            } else {
+                match container::getitem(rt, table, type_value) {
                     Ok(function) => Some(function),
                     Err(_) if rt.catch(Exc::KeyError) => None,
                     Err(raised) => return Err(raised),
-                },
+                }
             };
             if let Some(function) = reduce_function {
                 rt.call(function, &[object])?
@@ -2304,7 +2305,7 @@ fn resolve_persistent_id(rt: &mut Rt, pickler: Value) -> PyResult<Option<Value>>
     if !assigned.is_missing() {
         return Ok(Some(assigned));
     }
-    if own_getset(rt, pickler, "persistent_id")? {
+    if own_descriptor(rt, pickler, "persistent_id")? {
         // The getter would bind the default method.
         return Ok(None);
     }
@@ -2316,10 +2317,10 @@ fn resolve_persistent_id(rt: &mut Rt, pickler: Value) -> PyResult<Option<Value>>
     Ok(Some(function))
 }
 
-/// Whether `pickler.<name>` reaches `Pickler`'s own getset descriptor `name` through the
+/// Whether `pickler.<name>` reaches `Pickler`'s own descriptor `name` through the
 /// generic attribute protocol (a data descriptor wins over the instance dict), so that its
 /// getter's answer follows from the pickler's fields without the call.
-fn own_getset(rt: &mut Rt, pickler: Value, name: &'static str) -> PyResult<bool> {
+fn own_descriptor(rt: &mut Rt, pickler: Value, name: &'static str) -> PyResult<bool> {
     let ty = rt.type_of(pickler);
     let base = registered(rt, &PICKLER_TYPE);
     if ty == base {
@@ -2344,7 +2345,6 @@ fn new_save<'p>(rt: &mut Rt, pickler: &'p Value, write: Option<Value>) -> PyResu
     let fix_imports = data.fix_imports.get();
     let bin = field(rt, pickler, BIN);
     let fast = field(rt, pickler, FAST);
-    let dispatch = field(rt, pickler, DISPATCH);
     let callback = field(rt, pickler, BUFFER_CALLBACK);
     let persistent_id = resolve_persistent_id(rt, pickler)?;
     let key = intern::intern_static(rt, "reducer_override")?;
@@ -2360,7 +2360,6 @@ fn new_save<'p>(rt: &mut Rt, pickler: &'p Value, write: Option<Value>) -> PyResu
         write,
         persistent_id,
         reducer_override,
-        dispatch_table: (!dispatch.is_missing()).then_some(dispatch),
         buffer_callback: (!callback.is_none()).then_some(callback),
         fast_nesting: 0,
         fast_memo: None,
@@ -2470,7 +2469,7 @@ fn pickler_init(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyR
     set_field(rt, this, FAST, Value::int(0).expect("zero"));
     // With `Pickler`'s own getter, the attribute is the (missing) field: skip building the
     // AttributeError it would raise.
-    if field(rt, this, DISPATCH).is_missing() && !own_getset(rt, this, "dispatch_table")? {
+    if field(rt, this, DISPATCH).is_missing() && !own_descriptor(rt, this, "dispatch_table")? {
         let key = intern::intern_static(rt, "dispatch_table")?;
         if let Some(table) = attribute::getattr_opt(rt, this, key)? {
             set_field(rt, this, DISPATCH, table);
@@ -2691,7 +2690,7 @@ static PICKLER_METHODS: &[MethodDef] = &[
     MethodDef::getset("persistent_id", get_persistent_id, set_persistent_id),
     MethodDef::getset("bin", get_bin, set_bin),
     MethodDef::getset("fast", get_fast, set_fast),
-    MethodDef::getset("dispatch_table", get_dispatch_table, set_dispatch_table),
+    MethodDef::getset("dispatch_table", get_dispatch_table, set_dispatch_table).as_member(),
     MethodDef::getset("memo", get_memo, set_memo),
 ];
 

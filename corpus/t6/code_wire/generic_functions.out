@@ -1,0 +1,6 @@
+x2-expect 1
+source bdc4b926a09fddca6286a1d50796b6299a4aee3e6fbc018500121f292fdd8bce
+exit 0
+exception -
+stdout 22
+('T', ('T', 'value'))
