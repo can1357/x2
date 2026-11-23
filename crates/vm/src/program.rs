@@ -2813,11 +2813,14 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
     }
     if is_ts_or_js_file(Path::new(path)) {
         // Bun runs its entry point under its real path (`/var/…` is `/private/var/…` on
-        // macOS): the code's file name, so stack frames, `import.meta`, `__filename` and
-        // the module registry agree.
+        // macOS): the code's file name, so stack frames, `import.meta`, `__filename`, the
+        // module registry and `process.argv[1]` (`sys.argv[0]`) agree.
         let real = fs::canonicalize(path).ok().and_then(|real| real.to_str().map(str::to_owned));
         let path = real.as_deref().unwrap_or(path);
-        return finish(vm, inspect, |vm| run_ts_main(vm, path, raw));
+        return finish(vm, inspect, |vm| {
+            set_script_argv(vm, path)?;
+            run_ts_main(vm, path, raw)
+        });
     }
     let raw = if flags(vm).skip_first_line {
         // CPython pushes the first newline back, so line numbers stay the same.
@@ -2834,6 +2837,18 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
     finish(vm, inspect, |vm| {
         run_main(vm, unit, MainSource::File(path), None)
     })
+}
+
+/// Makes `sys.argv[0]` the path the JS main `path` runs under, which `process.argv[1]`
+/// follows (Bun gives the entry point's real path there).
+fn set_script_argv(vm: &mut VmThread, path: &str) -> PyResult<()> {
+    let sys = vm.sys_module();
+    if let Some(argv) = sys_attribute(vm, sys, "argv") {
+        let value = string::from_str(&mut vm.rt, path)?;
+        let first = Value::int(0).expect("zero");
+        objects::container::setitem(&mut vm.rt, argv, first, value)?;
+    }
+    Ok(())
 }
 
 /// CPython's `maybe_pyc_file`: a `.pyc` name, or a file that starts with the first two bytes
