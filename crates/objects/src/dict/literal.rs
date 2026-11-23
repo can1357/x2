@@ -403,13 +403,13 @@ pub(super) fn try_growable_store<const JS: bool>(
 ) -> PyResult<bool> {
     let Some(text) = Gc::<Str>::exact(key) else { return Ok(false) };
     if rt.is_lazy_import(value) || (!JS && !string::is_interned(text)) { return Ok(false) }
-    let cached = if JS { lookup_js_transition(rt, dict, key) } else { lookup_transition(rt, dict, key) };
-    if let Some(next) = cached {
-        return Ok(apply_transition(rt, dict, next, value));
-    }
     if let Some(index) = super::str_entry(dict, text) {
         super::set_entry_value(rt, dict, index, value);
         return Ok(true);
+    }
+    let cached = if JS { lookup_js_transition(rt, dict, key) } else { lookup_transition(rt, dict, key) };
+    if let Some(next) = cached {
+        return Ok(apply_transition(rt, dict, next, value));
     }
     let count = dict.used();
     if rt.heap().alloc_observed() || count >= DYNAMIC_CAPACITY

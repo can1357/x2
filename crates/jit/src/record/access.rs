@@ -2736,6 +2736,24 @@ pub(super) fn dict_own_set(
         rec.get(key_slot)?;
     }
     let value = value_ref(rec, insn.a)?;
+    if key_slot.is_none() && !runtime(rec).is_lazy_import(rec.value(insn.a))
+        && let Some(found) = guarded_str_entry(rec, dict, receiver, key)?
+    {
+        // A raw VAL input (e.g. a loop-carried float) must not silently become a
+        // lazy import. Specialize its tag first; generic OBJ needs the flag check too.
+        let typed = if rec.ty(value).base() == IrType::VAL { rec.get(insn.a)? } else { value };
+        if rec.ty(typed).base() == IrType::OBJ {
+            let class = rec.emit(IrOp::FLOAD, IrType::PTR, typed.0, Field::HdrType as u16)?;
+            let flags = rec.emit(IrOp::FLOAD, IrType::U32, class.0, Field::TypeFlags as u16)?;
+            let mask = k32(rec, objects::TypeFlags::LAZY_IMPORT.bits())?;
+            let lazy = rec.emit(IrOp::BAND, IrType::U32, flags.0, mask.0)?;
+            let zero = k32(rec, 0)?;
+            rec.guard(IrOp::EQ, lazy, zero)?;
+        }
+        if rec.ty(typed).base() != IrType::VAL || typed.is_const() {
+            return store_entry(rec, receiver, found, typed);
+        }
+    }
     if key_slot.is_none()
         && let Some(template) = dict::lookup_js_transition(runtime(rec), dict, key)
     {
@@ -2748,12 +2766,6 @@ pub(super) fn dict_own_set(
     }
     // Both a generic boxed value and the generic heap-object tag can hold a lazy import.
     let plain = !matches!(rec.ir().ty(value).base(), IrType::VAL | IrType::OBJ);
-    if plain
-        && key_slot.is_none()
-        && let Some(found) = guarded_str_entry(rec, dict, receiver, key)?
-    {
-        return store_entry(rec, receiver, found, value);
-    }
     guard_plain_js_dict(rec, receiver)?;
     if plain && let Some(found) = first_probe(rec, dict, receiver, key, key_slot, true)? {
         return store_entry(rec, receiver, found, value);

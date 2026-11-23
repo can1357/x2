@@ -214,6 +214,21 @@ fn literal_shapes_do_not_bypass_watchers_or_lazy_values() {
     assert_eq!(changed.shape.get(), 0);
     assert_eq!(keys_version(rt, changed), 0);
 
+    // Spare capacity enables transitions, but overwriting by an equal string must
+    // keep the original key and layout. A later lazy value must still invalidate it.
+    let empty = super::literal_template(rt, [].into_iter()).unwrap();
+    let growable = literal(rt, Gc::downcast(empty).unwrap(), &[]);
+    super::set_js_property(rt, growable, key, i(1)).unwrap();
+    let shape = growable.shape.get();
+    assert_ne!(shape, 0);
+    let equal = string::from_str(rt, "__new__").unwrap();
+    super::set_js_property(rt, growable, equal, i(2)).unwrap();
+    assert_eq!(growable.shape.get(), shape);
+    assert_eq!(super::next_item(growable, &mut 0), Some((key, i(2))));
+    super::set_js_property(rt, growable, equal, lazy).unwrap();
+    assert_eq!(growable.shape.get(), 0);
+    assert_eq!(keys_version(rt, growable), 0);
+
     let leaf = literal(rt, template, &[i(2)]);
     rt.barrier(leaf);
     // SAFETY: the owner is live, and the preceding full barrier remembered its new edges.
