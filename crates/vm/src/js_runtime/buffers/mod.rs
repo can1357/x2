@@ -55,7 +55,6 @@ use core::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::sync::Arc;
 
-#[cfg(any(x2_brotli, target_os = "macos", target_os = "linux"))]
 pub(crate) use codecs::{uint8_from_vec, with_source};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use codecs::with_target;
