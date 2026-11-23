@@ -111,8 +111,8 @@ export const read = natives.read;
 // JSCallback.
 // ---------------------------------------------------------------------------------------
 
-/** A C function pointer (`ptr`) that calls `cb` with the declared signature. */
-export class JSCallback {
+/** Construct with `new` to get a C function pointer (`ptr`) that calls `cb` with the declared signature. */
+export const JSCallback = new Proxy(class JSCallback {
 	declare readonly ptr: number | null;
 	declare readonly threadsafe: boolean;
 	#handle: Dynamic;
@@ -136,7 +136,12 @@ export class JSCallback {
 	[Symbol.dispose](): void {
 		this.close();
 	}
-}
+}, {
+	apply() {
+		throw new TypeError("Cannot call a class constructor JSCallback without |new|");
+	},
+});
+Object.defineProperty(JSCallback.prototype, "constructor", { value: JSCallback });
 
 // ---------------------------------------------------------------------------------------
 // Libraries.
