@@ -1,0 +1,36 @@
+# Deferring JavaScript bytecode generation
+
+## Boundary
+
+Parse the complete program, including never-called functions, and run scope analysis before exposing its module. Defer lowering eligible inner functions, not parsing. Scope analysis owns early errors and lexical resolution: captures (including `this`, `arguments`, `super`, and `new.target`), `var` hoisting, and direct `eval` all resolve in the original enclosing program, not in a stand-alone parse of the function's text. Commit `1df3737fb8` moved duplicate literal prototype setters into that eager pass. An unused function with an unencodable call window must still fail compilation; it must not fail only when first called.
+
+ADR 0197 rules out keeping the bump arena alive through a code object. Keep one shared owned source and the effective JSX options, filename and compilation mode, then identify each deferred unit by its original span and function kind. A child range alone is insufficient: a method, arrow, or TypeScript declaration can need the enclosing parse, and JSX-generated spans depend on the whole parse. First execution reparses and reanalyzes the original source and selects the deferred unit. It must not lower unrelated siblings on that path. Share source/options physically between siblings, not one text copy per function.
+
+## What must remain eager
+
+- Keep argument counts, JS flags, function name and qualname, fixed slots, and ordered closure captures eager. `MAKE_FUNCTION` and frame setup depend on them before the body executes. A deferred body must reproduce the closure descriptor order; it cannot re-resolve captures against the caller's environment.
+- `vm::code::js_function_metadata` currently calls `prepare` to read `.length` and the original source used by `Function.prototype.toString()`. Expose that metadata from the eager header or recipe. Reading it must not trigger deferred lowering; verify this with a compilation counter, not elapsed time.
+- First lower the selected body with its lexical context. `codegen::class` reads the ambient class stack and walks enclosing `Unit::ctor_state` and `Unit::ctor_class` through arrows. Recover that context from the analyzed original program; passing just `Expr` and a free-cell list does not reproduce derived constructor `super()` or field/parameter-property initialization. Direct eval must use the normal per-call descriptor from the original analyzed scope.
+- Continue to lower invocation forms that run immediately, and units for which the eager pass cannot prove that lowering fits the encoding. Move remaining semantic diagnostics out of lowering before allowing their forms into the deferred set. Keep executable bytecode verification after lowering.
+
+## Eager safety budget
+
+Use saturating, conservative upper bounds. An overestimate costs an eager compile; an underestimate can turn a load-time error into a first-call error. Audit every lowering family and keep the accounting near the corresponding lowering contract. In particular, `finally` is emitted at multiple exits, dynamic properties emit synthetic sites, captures create cell references in ancestors, and class constructors can lower instance initializers from outside the function's own source span. A function's byte length alone is not a proof for these cases.
+
+| Resource | Upper bound input | Regression |
+| --- | --- | --- |
+| Registers | Analyzed fixed slots plus a bound on simultaneous expression, argument-window, and cleanup reservations; count headers and nested windows. `MAX_FRAMESIZE` is 65,536. | An unused call with 65,536 arguments must fail while loading. |
+| Constants | Upper-bound insertions without assuming deduplication: literals, synthetic intrinsic/flag operands, names materialized as strings, nested unit references and function specs, patterns and object-shape metadata. Include repeated lowering. Some operands carry an ABC index even when others support full-width D or X. | Many distinct non-immediate constants used by ABC instructions, with a small live frame. |
+| Names | Analyzed slots/cells plus upper bounds on identifiers, properties and synthetic names. In current JS lowering the direct `NameIdx` instructions are class `STORE_NAME` in AD D, which accepts 32 bits; inline-cache tables likewise carry full name indices. A pool with 65,537 names is **not** by itself an encoding error. | A name above 65,535 round-trips through AD D; pin an eager load-time error only if JS gains a name operand whose width actually requires it. |
+| Cells | Captured local slots plus ordered free bindings are known from scope. Use the total as an upper bound on any cell index. `STORE_CELL` and `DELETE_CELL` use 16-bit A; `LOAD_CELL` and `CELL_REF` use AD D. | Construct deep child captures from more than one ancestor and write a high-index cell. Reading the same cell alone does not exercise the width limit. |
+| Sites | Bound inserted sites per table, including implicit property operations and repeated cleanup lowering. Attribute sites in `JS_GET_PROP`, `JS_SET_PROP`, and `JS_LOAD_METHOD` use C; CALL/item X operands and global AD D do not have the same 16-bit cap. | Repeat one property access with a small register frame and one property name; the fresh attribute-site index alone must overflow. |
+
+Also account for bounded ABC counts independently of pool indices and for unit PC range. Do not add artificial limits to AD D or X just to create tests. Tests should compare both eager and deferred modes: overflow must fail at module load; a small unused child must not lower even if its length/source is inspected; its first real invocation must lower once.
+
+## Runtime and persistent format
+
+`vm::code::PendingUnit` currently retains an already-compiled child `CodeUnit`; `prepare` loads it. It does not own a frontend recipe. Use a distinct deferred representation with separately readable metadata and closure layout. Resolve a recipe to an ordinary executable unit before publishing word/constant pointers, using the same rooting and reentrancy rules as current preparation. No dummy `ENTER`/return body may be executable or persist as if it were the real function.
+
+`compiler::cache::encode` currently writes a tree of executable child units; verification expects an unprefixed `ENTER` in each. Compiling all deferred children before writing would preserve the format but erase the frontend savings on a normal cache miss (`vm::source` writes before the module begins). Persist a versioned, tagged recipe instead, with shared source, options, selector, and eager metadata. Validate the tag, source spans, selector and closure layout rather than interpreting recipe bytes as instructions. Both fresh-source and cache-hit paths should use the same preparation logic. Existing documentation and preparation APIs that explicitly request a fully materialized code tree may force lowering; ordinary JS metadata must not.
+
+Measure fresh and cached source separately. The proposal's fresh best-of-three PLB JS baseline was 1.16 ms in x2 versus 0.32 ms in Node `--jitless`; the warm `big.js`/`flat.js` baseline was 6.45/6.70 ms in x2. The test for success is the actual frontend CPU row and these two fixtures, plus cold calls that account for the deferred parse, scope and lowering work rather than hiding it from the measurement.
