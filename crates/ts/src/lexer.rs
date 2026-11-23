@@ -1,6 +1,6 @@
 //! Hand-written lexer turning `TypeScript`/`JavaScript` source text into tokens.
 //!
-//! [`lex`] scans the whole file up front into a `Vec<Token>` ending in exactly one
+//! [`lex`] scans the whole file up front into an arena-backed token vector ending in exactly one
 //! [`TokenKind::Eof`], following the conventions documented in [`crate::token`]:
 //! every `>` is its own [`TokenKind::Gt`], contextual keywords are identifiers,
 //! regular expressions are told apart from division by the previous token, and
@@ -36,7 +36,7 @@ const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 ///
 /// A leading byte order mark and a `#!` hashbang line are skipped. Spans are byte
 /// offsets into `source` with 1-based lines and `char` columns.
-pub fn lex<'a>(source: &'a str, arena: &'a Bump) -> Result<Vec<Token<'a>>, CompileError> {
+pub fn lex<'a>(source: &'a str, arena: &'a Bump) -> Result<BumpVec<'a, Token<'a>>, CompileError> {
     if u32::try_from(source.len()).is_err() {
         return Err(CompileError {
             message: "source file is too large".into(),
@@ -53,7 +53,7 @@ pub fn lex<'a>(source: &'a str, arena: &'a Bump) -> Result<Vec<Token<'a>>, Compi
 #[derive(Debug)]
 pub struct Lexed<'a> {
     /// The tokens, ending with exactly one [`TokenKind::Eof`].
-    pub tokens: Vec<Token<'a>>,
+    pub tokens: BumpVec<'a, Token<'a>>,
     /// For each `<` (by byte offset) where an expression could start that did not lex as
     /// a JSX element, why not.
     pub jsx_failures: HashMap<u32, CompileError>,
@@ -204,7 +204,7 @@ struct Lexer<'a> {
     newline_before: bool,
     /// The open template substitutions and JSX expression containers, innermost last.
     brace_scopes: Vec<BraceScope>,
-    tokens: Vec<Token<'a>>,
+    tokens: BumpVec<'a, Token<'a>>,
     /// Whether `<` may start a JSX element ([`lex_jsx`]).
     jsx: bool,
     /// Whether the JSX file is `TypeScript` (`.tsx`).
@@ -510,7 +510,7 @@ impl<'a> Lexer<'a> {
             col: 1,
             newline_before: false,
             brace_scopes: Vec::new(),
-            tokens: Vec::new(),
+            tokens: BumpVec::new_in(arena),
             jsx: jsx.is_some(),
             typescript: jsx == Some(true),
             jsx_element_end: None,
@@ -630,11 +630,14 @@ impl<'a> Lexer<'a> {
         loop {
             match self.byte_at(0) {
                 b' ' | b'\t' | 0x0b | 0x0c => {
+                    let bytes = self.src.as_bytes();
                     let start = self.pos;
-                    while matches!(self.byte_at(0), b' ' | b'\t' | 0x0b | 0x0c) {
-                        self.pos += 1;
+                    let mut end = start + 1;
+                    while matches!(bytes.get(end), Some(b' ' | b'\t' | 0x0b | 0x0c)) {
+                        end += 1;
                     }
-                    self.col += (self.pos - start) as u32;
+                    self.pos = end;
+                    self.col += (end - start) as u32;
                 }
                 b'\r' | b'\n' => {
                     self.newline_before = true;
@@ -878,14 +881,16 @@ impl<'a> Lexer<'a> {
     fn scan_identifier_name(&mut self, start: Mark) -> Result<(&'a str, bool), CompileError> {
         let src = self.src;
         let begin = self.pos;
-        if matches!(self.byte_at(0), b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_') {
-            self.pos += 1;
-            while matches!(self.byte_at(0), b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'$' | b'_') {
-                self.pos += 1;
+        let bytes = src.as_bytes();
+        if matches!(bytes.get(begin), Some(b'a'..=b'z' | b'A'..=b'Z' | b'$' | b'_')) {
+            let mut end = begin + 1;
+            while matches!(bytes.get(end), Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'$' | b'_')) {
+                end += 1;
             }
-            self.col += (self.pos - begin) as u32;
-            if self.byte_at(0).is_ascii() && self.byte_at(0) != b'\\' {
-                return Ok((&src[begin..self.pos], false));
+            self.pos = end;
+            self.col += (end - begin) as u32;
+            if bytes.get(end).is_none_or(|&byte| byte.is_ascii() && byte != b'\\') {
+                return Ok((&src[begin..end], false));
             }
         }
         let mut decoded: Option<BumpString<'a>> = None;
@@ -1970,6 +1975,20 @@ cont""#),
         );
         assert!(lex("\\u0063lass").is_err());
         assert!(lex("# x").is_err());
+    }
+
+    #[test]
+    fn ascii_identifier_cursor_falls_back_for_unicode_and_escapes() {
+        let arena = Bump::new();
+        let tokens = lex("  abcé \\u0061b\r\n\tfoo\\u0030", &arena).unwrap();
+        assert_eq!(tokens[0].kind, ident("abcé"));
+        assert_eq!(tokens[0].span, Span::new(2, 7, 1, 3));
+        assert_eq!(tokens[1].kind, ident("ab"));
+        assert_eq!(tokens[2].kind, ident("foo0"));
+        assert_eq!((tokens[2].span.line, tokens[2].span.col), (2, 2));
+        assert!(tokens[2].has_newline_before);
+        assert_eq!(lex("abc", &arena).unwrap()[0].kind, ident("abc"));
+        assert_eq!((lex_err("a\r\n  \\u0020").line, lex_err("a\r\n  \\u0020").column), (2, 3));
     }
 
     #[test]

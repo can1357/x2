@@ -2,7 +2,7 @@
 //!
 //! Source text flows through four stages, each in its own module:
 //!
-//! 1. the lexer turns the text into a `Vec` of [`token::Token`]s;
+//! 1. the lexer turns the text into an arena-backed vector of [`token::Token`]s;
 //! 2. the parser builds an [`ast::Program`], erasing every `TypeScript` type
 //!    construct on the way, or rejecting it in a [`Dialect::JavaScript`] file;
 //! 3. the scope analyzer resolves bindings: `var`/function hoisting, block-scoped
@@ -26,10 +26,84 @@ pub mod parser;
 pub mod scope;
 pub mod token;
 
+use std::cell::RefCell;
 use std::error::Error;
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 
 use token::Span;
+
+// Keep one bounded parse arena per thread. Taking it out of the slot makes nested
+// compiles independent; the first arena returned fills the slot.
+thread_local! {
+    static PARSE_SCRATCH: RefCell<Option<parser::ParseArena>> = const { RefCell::new(None) };
+}
+
+struct ParseScratch(Option<parser::ParseArena>);
+
+impl ParseScratch {
+    fn new() -> Self {
+        let arena = PARSE_SCRATCH
+            .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Self(Some(arena))
+    }
+}
+
+impl Deref for ParseScratch {
+    type Target = parser::ParseArena;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("parse scratch present")
+    }
+}
+
+impl DerefMut for ParseScratch {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("parse scratch present")
+    }
+}
+
+impl Drop for ParseScratch {
+    fn drop(&mut self) {
+        let Some(mut arena) = self.0.take() else { return };
+        // Do not retain a large one-off parse on a long-lived worker thread.
+        if arena.allocated_bytes() > 2 * 1024 * 1024 {
+            return;
+        }
+        arena.reset();
+        let _ = PARSE_SCRATCH.try_with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                if slot.is_none() {
+                    *slot = Some(arena);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    #[test]
+    fn scratch_is_reentrant_and_discards_large_arenas() {
+        PARSE_SCRATCH.with(|slot| *slot.borrow_mut() = None);
+        let outer = ParseScratch::new();
+        outer.alloc_slice_fill_copy(128, 1u8);
+        let inner = ParseScratch::new();
+        inner.alloc_slice_fill_copy(256, 2u8);
+        drop(inner);
+        drop(outer);
+        let reused = ParseScratch::new();
+        assert!(reused.allocated_bytes() > 0);
+        reused.alloc_slice_fill_copy(3 * 1024 * 1024, 0u8);
+        drop(reused);
+        PARSE_SCRATCH.with(|slot| assert!(slot.borrow().is_none()));
+    }
+}
 
 /// A `TypeScript`/`JavaScript` syntax or compile error at a 1-based line and column.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,7 +301,7 @@ pub fn compile(
     mode: Mode,
     dialect: Dialect,
 ) -> Result<compiler::CodeUnit, CompileError> {
-    let arena = parser::ParseArena::new();
+    let arena = ParseScratch::new();
     let program = parser::parse(source, &arena, mode, dialect)?;
     let unit = codegen::compile_program(&program, source, filename, mode)?;
     verified(unit)
@@ -272,7 +346,7 @@ pub fn compile_module(
 ) -> Result<compiler::CodeUnit, CompileError> {
     let mode = Mode::Module;
     let jsx = parses_jsx(filename).then_some(jsx);
-    let arena = parser::ParseArena::new();
+    let arena = ParseScratch::new();
     let program = parser::parse_with_jsx(source, &arena, mode, Dialect::of_filename(filename), jsx)?;
     let table = scope::analyze(&program, mode)?;
     let commonjs = is_commonjs(&program, &table, filename)?;

@@ -61,7 +61,7 @@ pub struct EvalCode {
 /// # Errors
 /// A syntax error in `source` (including `TypeScript` syntax), or a malformed environment.
 pub fn compile_eval(source: &str, scope: Scope<'_>) -> Result<EvalCode, CompileError> {
-    let arena = ParseArena::new();
+    let arena = crate::ParseScratch::new();
     let program = parser::parse(source, &arena, Mode::Script, Dialect::JavaScript)?;
     let (environment, global) = match scope {
         Scope::Direct(environment) => (environment, false),
@@ -82,7 +82,7 @@ pub fn compile_eval(source: &str, scope: Scope<'_>) -> Result<EvalCode, CompileE
 /// A syntax error in either part or in the whole function.
 pub fn compile_function(params: &str, body: &str) -> Result<EvalCode, CompileError> {
     let wrap = |params: &str, body: &str| format!("(function anonymous({params}\n) {{\n{body}\n}})");
-    let mut arena = ParseArena::new();
+    let mut arena = crate::ParseScratch::new();
     function_expression(&wrap(params, ""), &arena)?;
     function_expression(&wrap("", body), &arena)?;
     arena.reset();

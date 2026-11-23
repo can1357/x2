@@ -1,6 +1,6 @@
 //! Recursive-descent parser from tokens to the [`ast`](crate::ast) tree.
 //!
-//! The parser walks the lexer's `Vec<Token>` by index: speculative parses (arrow
+//! The parser walks the lexer's token vector by index: speculative parses (arrow
 //! heads, generic calls `f<T>(x)`, generic arrows `<T>(x: T) => x`) save the index
 //! and rewind it in O(1). Statements live in `stmt`, expressions in `expr`, and the
 //! `TypeScript` type grammar (parsed only to be erased) in `types`.
@@ -107,7 +107,7 @@ struct Checkpoint {
 /// The parser state.
 struct Parser<'a> {
     arena: &'a ParseArena,
-    tokens: Vec<Token<'a>>,
+    tokens: BumpVec<'a, Token<'a>>,
     pos: usize,
     mode: Mode,
     dialect: Dialect,
@@ -154,7 +154,7 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(tokens: Vec<Token<'a>>, arena: &'a ParseArena, mode: Mode, dialect: Dialect) -> Self {
+    fn new(tokens: BumpVec<'a, Token<'a>>, arena: &'a ParseArena, mode: Mode, dialect: Dialect) -> Self {
         Self {
             arena,
             tokens,

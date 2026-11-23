@@ -1,6 +1,6 @@
 //! Tokens produced by the lexer and consumed by the parser.
 //!
-//! The lexer turns the whole source into a `Vec<Token>` ending in exactly one
+//! The lexer turns the whole source into an arena-backed token vector ending in exactly one
 //! [`TokenKind::Eof`]; the parser walks that vector by index, so speculative parses
 //! (generic arrows, generic calls) checkpoint and rewind by saving the index.
 //!
