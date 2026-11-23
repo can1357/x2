@@ -3996,6 +3996,7 @@ impl Recorder {
             Op::STORE_CELL => access::store_cell(self, insn),
             Op::MATCH_MAPPING | Op::MATCH_KEYS | Op::GET_LEN => fixed_dict::pattern(self, insn),
             Op::UNPACK => access::unpack(self, insn),
+            Op::UNPACK_EX => access::unpack_ex(self, insn),
             Op::GET_ITER => iter::get_iter(self, insn),
             Op::ITER_NEXT => {
                 let frames = self.frames.len();

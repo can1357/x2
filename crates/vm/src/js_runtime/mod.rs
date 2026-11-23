@@ -100,6 +100,12 @@ pub(crate) use class_prototype::mark_class;
 pub(crate) use ops_helpers::is_primitive;
 
 pub use trace_leaf::{JsLeaf, plain as js_leaf_primitive};
+pub use control::{
+    array_iterator_close_keys, default_array_iteration, for_in_iterator, plain_for_in_source,
+};
+pub use protos::{
+    ARRAY_ITER_INDEX, ARRAY_ITER_KIND, ARRAY_ITER_SOURCE, ARRAY_ITER_VALUES, array_iterator_type,
+};
 
 use crate::function::{Function, FunctionField};
 use crate::registry::{StateKey, TypeKey};

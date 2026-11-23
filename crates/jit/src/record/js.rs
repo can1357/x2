@@ -51,6 +51,7 @@ use crate::ir::{IrBuf, IrOp, IrRef, IrType};
 use crate::record::{Abort, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, arith};
 use crate::record::{generic, join};
 
+pub(super) mod control;
 mod typed;
 
 /// An operand: a constant (`K` operand) or a register.
@@ -747,6 +748,8 @@ fn compare(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<Opt
                 mode: Mode::Identity,
             }
         }
+        // The same ref (`BindStart`'s list for its source): equal, nothing to guard.
+        JsType::Object if rx == ry => known_compare(op, true),
         JsType::Object => Scratch {
             x: rec.boxed(rx)?,
             y: rec.boxed(ry)?,

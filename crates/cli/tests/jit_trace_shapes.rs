@@ -3,7 +3,8 @@
 //! the functions it inlines; a continuation's stitch anchor inside an inlined function is
 //! recorded through; `%` and `//` by a power of two kept in a local become a mask and a shift
 //! (jit.md §11 "Speculated divisors") with Python's floor semantics, and stop speculating when
-//! the divisor varies; a `yield` boxes no dead 64-bit temporary.
+//! the divisor varies; a `yield` boxes no dead 64-bit temporary; JS array destructuring,
+//! spread and `for … of` and Python starred unpacking record without a generic step.
 
 use std::process::Command;
 
@@ -236,4 +237,36 @@ fn a_loop_carrying_more_values_than_registers_keeps_a_trace() {
         !log.contains("retire trace"),
         "the loop's trace was retired:\n{log}"
     );
+}
+
+/// The IR listing of `program` recorded with `flags`: every trace's `[jit] ir` dump.
+fn ir_listing(program: &str) -> String {
+    let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-dump=ir"], program);
+    listing
+}
+
+/// Array destructuring (the direct-indexing pattern, defaults, rest, member targets),
+/// spread and `for … of` over arrays record without a generic interpreter step; holes, own
+/// and replaced `@@iterator`s, a `return` method appearing and arrays changing length keep
+/// the interpreter's results.
+#[test]
+fn javascript_array_destructuring_traces() {
+    let shape = data!("jit_js_destructuring_shape.js");
+    same_everywhere(shape, "986196 690404 42000 32\n");
+    let listing = ir_listing(shape);
+    assert!(!listing.contains("CALLG"), "a generic step:\n{listing}");
+    same_everywhere(data!("jit_js_destructuring.js"), DESTRUCTURING_EDGES);
+}
+
+/// The output of `jit_js_destructuring.js` (from node).
+const DESTRUCTURING_EDGES: &str = "144764\n18606\n49,48,47,46,45,44,43,42,41,40,39,38,37,36,35,34,33,32,31,30,29,28,27,26,25,24,23,22,21,20,19,18,17,16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0\n10500\n6600\n21000\n132249true\n549313\n3060\n1000:499\n1003000\nxy12\n";
+
+/// Starred unpacking of lists and tuples records without a generic interpreter step, and a
+/// list growing keeps its slice right.
+#[test]
+fn python_starred_unpacking_traces() {
+    let program = data!("jit_shape_star_unpack.py");
+    same_everywhere(program, "2039997\n");
+    let listing = ir_listing(program);
+    assert!(!listing.contains("CALLG"), "a generic step:\n{listing}");
 }

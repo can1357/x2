@@ -10,7 +10,7 @@ use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
-use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, call, descr, instance, typeops};
+use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, call, descr, instance, typeops};
 
 use super::array_props;
 use super::regexp::{regexp_match, regexp_replace, regexp_search, regexp_split, is_regexp};
@@ -994,9 +994,15 @@ fn array_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// `Array.prototype.values()` and friends.
 pub(super) static ARRAY_ITER_TYPE: TypeKey = TypeKey::new("JsArrayIterator");
 static ARRAY_ITER_METHODS: &[MethodDef] = &[MethodDef::method("next", NativeFn::JsNoArgs(array_next_object))];
-const ITER_SOURCE: u32 = 0;
-const ITER_INDEX: u32 = 1;
-const ITER_KIND: u32 = 2;
+/// Field of a builtin array iterator holding its list, or `None` once it is exhausted.
+pub const ARRAY_ITER_SOURCE: u32 = 0;
+/// Field of a builtin array iterator holding the index of its next element (an int).
+pub const ARRAY_ITER_INDEX: u32 = 1;
+/// Field of a builtin array iterator holding its kind ([`ARRAY_ITER_VALUES`] for `values()`
+/// and `@@iterator`).
+pub const ARRAY_ITER_KIND: u32 = 2;
+/// [`ARRAY_ITER_KIND`] of an iterator over the values (`values()`, `@@iterator`).
+pub const ARRAY_ITER_VALUES: i64 = ArrayIteration::Value as i64;
 
 #[repr(i64)]
 enum ArrayIteration { Key, Value, Entry }
@@ -1004,9 +1010,9 @@ enum ArrayIteration { Key, Value, Entry }
 fn array_iterator(rt: &mut Rt, items: Gc<List>, kind: ArrayIteration) -> PyResult<Value> {
     let ty = registered(rt, &ARRAY_ITER_TYPE)?;
     let iter = instance::new(rt, ty)?;
-    instance::set_field(rt, iter, ITER_SOURCE, items.value(rt));
-    instance::set_field(rt, iter, ITER_INDEX, int_value(0));
-    instance::set_field(rt, iter, ITER_KIND, int_value(kind as i64));
+    instance::set_field(rt, iter, ARRAY_ITER_SOURCE, items.value(rt));
+    instance::set_field(rt, iter, ARRAY_ITER_INDEX, int_value(0));
+    instance::set_field(rt, iter, ARRAY_ITER_KIND, int_value(kind as i64));
     Ok(iter)
 }
 
@@ -1014,19 +1020,26 @@ pub(super) fn is_array_iterator(rt: &Rt, value: Value) -> bool {
     value.is_obj() && type_rt(rt, &ARRAY_ITER_TYPE) == Some(rt.type_of(value))
 }
 
+/// The class of the builtin array iterators (`values()`, `keys()`, `entries()`,
+/// `@@iterator`), whose fields are [`ARRAY_ITER_SOURCE`], [`ARRAY_ITER_INDEX`] and
+/// [`ARRAY_ITER_KIND`]; `None` before installation.
+pub fn array_iterator_type(rt: &Rt) -> Option<Gc<Type>> {
+    type_rt(rt, &ARRAY_ITER_TYPE)
+}
+
 pub(super) fn array_value_iterator(rt: &mut Rt, items: Gc<List>) -> PyResult<Value> {
     array_iterator(rt, items, ArrayIteration::Value)
 }
 
 fn array_iter_next(rt: &mut Rt, iter: Value) -> PyResult<Option<Value>> {
-    let Some(items) = Gc::<List>::downcast(instance::field(rt, iter, ITER_SOURCE)) else { return Ok(None) };
-    let index = instance::field(rt, iter, ITER_INDEX).as_int() as usize;
+    let Some(items) = Gc::<List>::downcast(instance::field(rt, iter, ARRAY_ITER_SOURCE)) else { return Ok(None) };
+    let index = instance::field(rt, iter, ARRAY_ITER_INDEX).as_int() as usize;
     if index >= list::len(items) {
-        instance::set_field(rt, iter, ITER_SOURCE, Value::NONE);
+        instance::set_field(rt, iter, ARRAY_ITER_SOURCE, Value::NONE);
         return Ok(None);
     }
-    instance::set_field(rt, iter, ITER_INDEX, index_value(index + 1));
-    let kind = instance::field(rt, iter, ITER_KIND).as_int();
+    instance::set_field(rt, iter, ARRAY_ITER_INDEX, index_value(index + 1));
+    let kind = instance::field(rt, iter, ARRAY_ITER_KIND).as_int();
     if kind == ArrayIteration::Key as i64 {
         return Ok(Some(index_value(index)));
     }

@@ -220,6 +220,9 @@ pub(super) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let iterator = rec.value(insn.b);
     let rt = runtime(rec);
     if matches!(insn.form, Op::ITER_NEXT | Op::ITER_NEXT_NATIVE) {
+        if super::js::control::iter_next(rec, insn)? {
+            return Ok(());
+        }
         let ty = rt.type_of(iterator);
         let source = match ty.builtin.get() {
             Some(BuiltinType::BytesIterator) => Some(BuiltinType::Bytes),

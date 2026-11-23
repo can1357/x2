@@ -3,7 +3,7 @@
 use abi::{Thread, Value};
 use objects::list::{self, List};
 use objects::string::{self, Str};
-use objects::{Gc, instance, to_abi, unit_to_abi};
+use objects::{Gc, instance, lookup_to_abi, to_abi, unit_to_abi};
 use vm::js_runtime::{self, typed_array};
 
 use super::{ALLOC_RAISE, ArgKind, Effects, IrType, TH, VL, runtime};
@@ -32,6 +32,9 @@ super::js_helpers!(members;
     /// Numeric indexed write of a writable TypedArray of any class with a non-coercive
     /// primitive operand.
     JS_TYPED_SET => ("js_typed_set", typed_set, &[VL, VL, VL], IrType::NIL, Effects::STORE),
+    /// The `for … in` key iterator of a source whose enumeration starts without user code
+    /// (`js_runtime::for_in_iterator`), or `MISSING` before any effect.
+    JS_FOR_IN => ("js_for_in", for_in, &[TH, VL], IrType::VAL, ALLOC_RAISE.with(Effects::LOAD)),
 );
 
 extern "C" fn index(key: Value) -> i64 {
@@ -101,4 +104,10 @@ extern "C" fn typed_set(array: Value, key: Value, value: Value) {
         let stored = array.store_number(index, number);
         debug_assert!(stored, "writable TypedArray guard");
     }
+}
+
+unsafe extern "C" fn for_in(th: *mut Thread, source: Value) -> u64 {
+    // SAFETY: the trace publishes its live values before this allocating helper.
+    let rt = unsafe { runtime(th) };
+    lookup_to_abi(js_runtime::for_in_iterator(rt, source).transpose())
 }

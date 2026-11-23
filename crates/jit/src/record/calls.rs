@@ -214,6 +214,9 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 return Ok(());
             }
         }
+        if super::js::control::record(rec, insn, callee_slot, callee)? {
+            return Ok(());
+        }
         if callee == new && js_new(rec, insn, callee_slot, callee)? {
             return Ok(());
         }

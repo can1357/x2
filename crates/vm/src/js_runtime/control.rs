@@ -59,7 +59,12 @@ pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
             },
             &[base],
         )?;
-        ty.iternext.set(Some(if core::ptr::eq(key, &ENUM_TYPE) { enum_next } else { bind_next_native }));
+        if core::ptr::eq(key, &ENUM_TYPE) {
+            ty.iternext.set(Some(enum_next));
+            ty.iternext_fast.set(Some(enum_next_fast));
+        } else {
+            ty.iternext.set(Some(bind_next_native));
+        }
         vm.register_type(key, ty);
     }
     Ok(())
@@ -126,6 +131,11 @@ pub(super) fn set_iterator_property(rt: &mut Rt, obj: Value, value: Option<Value
     }
     if let Some(slot) = iterator_property_slot(rt, obj) {
         vm_of(rt).set_state(slot, value.unwrap_or(Value::UNBOUND));
+        // The slot stands for a key of the prototype: compiled code that guards the
+        // prototype's keys (or depends on them) relies on the slot too.
+        if let Some(storage) = Gc::<Dict>::downcast(obj) {
+            dict::invalidate_keys_version(rt, storage);
+        }
         return Ok(true);
     }
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
@@ -138,6 +148,30 @@ pub(super) fn set_iterator_property(rt: &mut Rt, obj: Value, value: Option<Value
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Whether `Array.prototype[Symbol.iterator]` is the builtin `values`: destructuring,
+/// spread and `for … of` of an exact list without own properties then step the builtin
+/// array iterator, which runs no user code over a dense list. Changing the property
+/// changes `Array.prototype`'s keys version, which compiled code guards or depends on.
+pub fn default_array_iteration(rt: &Rt) -> bool {
+    state_rt(rt, &ARRAY_ITERATOR_PROPERTY) == state_rt(rt, &ARRAY_VALUES)
+}
+
+/// The namespaces whose keys decide that `IteratorClose` of a builtin array iterator
+/// finds no `return` method and so does nothing: the array iterator class's and
+/// `Object.prototype`, when neither (nor `object`, which never changes) has one. `None`
+/// when one does or the runtime is not installed.
+pub fn array_iterator_close_keys(rt: &mut Rt) -> Option<[Gc<Dict>; 2]> {
+    let ty = super::protos::array_iterator_type(rt)?;
+    let root = Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+    let key = name(rt, "return").ok()?;
+    let text = Gc::<Str>::exact(key)?;
+    // `Object.prototype` ends every chain (`prototype_or_default`).
+    if objects::mro::lookup(ty, text).is_some() || !matches!(super::properties::own(rt, root, key), Ok(None)) {
+        return None;
+    }
+    Some([super::type_namespace(ty), root])
 }
 
 /// The Symbol.iterator property bypasses string coercion and is not a string key.
@@ -645,6 +679,21 @@ const ENUM_INDEX: u32 = 4;
 const ENUM_DEPTH: u32 = 5;
 const ENUM_HAS_PROTO: u32 = 6;
 
+/// Whether starting `for … in` over `source` runs no user code: a JS object dictionary that
+/// is not a proxy, an exact list or an exact str. Any other source has its `__dict__` read
+/// or proxy traps called.
+pub fn plain_for_in_source(rt: &Rt, source: Value) -> bool {
+    (Gc::<Dict>::downcast(source).is_some() && !super::proxy::is_proxy(rt, source))
+        || Gc::<List>::exact(source).is_some()
+        || Gc::<Str>::exact(source).is_some()
+}
+
+/// The `for … in` key iterator over a [`plain_for_in_source`]; `None` (nothing done) for any
+/// other source.
+pub fn for_in_iterator(rt: &mut Rt, source: Value) -> Option<PyResult<Value>> {
+    plain_for_in_source(rt, source).then(|| enumerate(rt, source))
+}
+
 fn enumerate(rt: &mut Rt, source: Value) -> PyResult<Value> {
     let ty = registered(rt, &ENUM_TYPE)?;
     let state = instance::new(rt, ty)?;
@@ -879,37 +928,95 @@ fn array_key(rt: &mut Rt, mut index: usize) -> PyResult<Value> {
     new_str(rt, std::str::from_utf8(&digits[start..]).expect("ASCII decimal"))
 }
 
+/// The next key candidate of the `for … in` layer `state` walks, the index past it and
+/// whether the live storage still has the candidate's frozen key owner (so it is present);
+/// `None` at the layer's end. Nothing is stored.
+fn layer_candidate(rt: &mut Rt, state: Value) -> PyResult<(Option<Value>, usize, bool)> {
+    let source = instance::field(rt, state, ENUM_SOURCE);
+    let keys = instance::field(rt, state, ENUM_KEYS);
+    let mut index = instance::field(rt, state, ENUM_INDEX).as_int() as usize;
+    let mut owns_candidate = false;
+    let candidate = if let Some(owner) = dict::frozen_storage(keys) {
+        let live = Gc::<Dict>::downcast(source).and_then(dict::inline_key_owner);
+        owns_candidate = live == Some(keys);
+        dict::next_item(owner, &mut index).map(|(k, _)| k)
+    } else if let Some(keys) = Gc::<Tuple>::exact(keys) {
+        let key = tuple::item_at(keys, index);
+        index += 1;
+        key
+    } else if keys.is_int() {
+        let list = Gc::<List>::exact(source);
+        let limit = keys.as_int() as usize;
+        let limit = list.map_or(limit, |items| limit.min(list::len(items)));
+        while index < limit && list.is_some_and(|items| !list::has_own_index(items, index)) {
+            index += 1;
+        }
+        if index < limit {
+            let key = array_key(rt, index)?;
+            index += 1;
+            Some(key)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok((candidate, index, owns_candidate))
+}
+
+/// Whether the `for … in` state `state` already yielded `key` (an exact str); records it
+/// when prototype layers are still to come. Runs no user code.
+fn enum_seen(rt: &mut Rt, state: Value, key: Value) -> PyResult<bool> {
+    if let Some(seen) = Gc::<Dict>::exact(instance::field(rt, state, ENUM_SEEN)) {
+        if dict::contains(rt, seen, key)? {
+            return Ok(true);
+        }
+        dict::setitem(rt, seen, key, Value::TRUE)?;
+    } else if instance::field(rt, state, ENUM_HAS_PROTO).as_bool() {
+        abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, key);
+            let seen = dict::with_capacity(rt, 1)?;
+            instance::set_field(rt, state, ENUM_SEEN, seen.value(rt));
+            dict::setitem(rt, seen, key, Value::TRUE)
+        })?;
+    }
+    Ok(false)
+}
+
+/// The `iternext_fast` step of a `for … in` state: the next key of the current layer when
+/// that runs no user code (no proxy layer, a string candidate); `None` at the layer's end
+/// (the next layer's start may reach a proxy trap) or for any other candidate, with the
+/// state as the full step ([`enum_next`]) would continue from.
+fn enum_next_fast(rt: &mut Rt, state: Value) -> Option<PyResult<Value>> {
+    let storage = instance::field(rt, state, ENUM_STORAGE);
+    if super::proxy::is_proxy(rt, storage) {
+        return None;
+    }
+    let step = |rt: &mut Rt| -> PyResult<Option<Value>> {
+        loop {
+            let (candidate, index, owns_candidate) = layer_candidate(rt, state)?;
+            let Some(candidate) = candidate.filter(|candidate| candidate.is_str()) else {
+                return Ok(None);
+            };
+            instance::set_field(rt, state, ENUM_INDEX, int_value(index as i64));
+            if !owns_candidate
+                && let Some(storage) = Gc::<Dict>::downcast(storage)
+                && !dict::contains(rt, storage, candidate)?
+            {
+                continue;
+            }
+            if !enum_seen(rt, state, candidate)? {
+                return Ok(Some(candidate));
+            }
+        }
+    };
+    step(rt).transpose()
+}
+
 fn enum_next(rt: &mut Rt, state: Value) -> PyResult<Option<Value>> {
     loop {
         let source = instance::field(rt, state, ENUM_SOURCE);
-        let keys = instance::field(rt, state, ENUM_KEYS);
-        let mut index = instance::field(rt, state, ENUM_INDEX).as_int() as usize;
-        let mut owns_candidate = false;
-        let candidate = if let Some(owner) = dict::frozen_storage(keys) {
-            let live = Gc::<Dict>::downcast(source).and_then(dict::inline_key_owner);
-            owns_candidate = live == Some(keys);
-            dict::next_item(owner, &mut index).map(|(k, _)| k)
-        } else if let Some(keys) = Gc::<Tuple>::exact(keys) {
-            let key = tuple::item_at(keys, index);
-            index += 1;
-            key
-        } else if keys.is_int() {
-            let list = Gc::<List>::exact(source);
-            let limit = keys.as_int() as usize;
-            let limit = list.map_or(limit, |items| limit.min(list::len(items)));
-            while index < limit && list.is_some_and(|items| !list::has_own_index(items, index)) {
-                index += 1;
-            }
-            if index < limit {
-                let key = array_key(rt, index)?;
-                index += 1;
-                Some(key)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let (candidate, index, owns_candidate) = layer_candidate(rt, state)?;
         instance::set_field(rt, state, ENUM_INDEX, int_value(index as i64));
         if let Some(candidate) = candidate {
             let storage = instance::field(rt, state, ENUM_STORAGE);
@@ -935,18 +1042,8 @@ fn enum_next(rt: &mut Rt, state: Value) -> PyResult<Option<Value>> {
                 }
             }
             let key = if candidate.is_str() { candidate } else { super::js_to_string(rt, candidate)? };
-            if let Some(seen) = Gc::<Dict>::exact(instance::field(rt, state, ENUM_SEEN)) {
-                if dict::contains(rt, seen, key)? {
-                    continue;
-                }
-                dict::setitem(rt, seen, key, Value::TRUE)?;
-            } else if instance::field(rt, state, ENUM_HAS_PROTO).as_bool() {
-                abi::rooted(rt, 1, |rt, roots| {
-                    roots.set(0, key);
-                    let seen = dict::with_capacity(rt, 1)?;
-                    instance::set_field(rt, state, ENUM_SEEN, seen.value(rt));
-                    dict::setitem(rt, seen, key, Value::TRUE)
-                })?;
+            if enum_seen(rt, state, key)? {
+                continue;
             }
             return Ok(Some(key));
         }

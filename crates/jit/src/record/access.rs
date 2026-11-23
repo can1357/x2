@@ -286,7 +286,7 @@ fn guard_namespace(
 /// Guards that the dict constant `dict` (the dict `mapping`) has keys version `version`:
 /// nothing when the trace may depend on the dict's keys (`crate::deps`: a key change
 /// invalidates it), else `FLOAD dict.keys_version == K32`.
-fn guard_keys_version(
+pub(super) fn guard_keys_version(
     rec: &mut Recorder,
     dict: IrRef,
     mapping: Option<Gc<Dict>>,
@@ -2967,6 +2967,84 @@ pub(super) fn unpack(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let at = aref(rec, items, offset)?;
         let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
         rec.set(target, value);
+    }
+    Ok(())
+}
+
+/// The most middle items [`unpack_ex`] copies from a tuple into an inline `NEWLIST`.
+const UNPACK_EX_INLINE: usize = 12;
+
+/// `UNPACK_EX A, B, C + X` (`a, *b, c = seq`) of an exact tuple or list with at least C + X
+/// items: the C leading and X trailing items into their targets and the middle a fresh list.
+/// A tuple's length is guarded exactly (a fresh one's items are taken as they are) and its
+/// middle of at most [`UNPACK_EX_INLINE`] items is a sinkable `NEWLIST`; a list's length only
+/// from below (lists vary), its trailing items loaded from its end and its middle the
+/// `slice_get` helper. Anything else through `CALLG`.
+pub(super) fn unpack_ex(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let (before, after) = (insn.c, insn.x as usize);
+    let Some((seq, len)) = sequence(rec.value(insn.b)).filter(|&(_, len)| len >= before + after)
+    else {
+        return generic::callg(rec, insn);
+    };
+    if seq == Seq::Tuple && len - before - after > UNPACK_EX_INLINE {
+        return generic::callg(rec, insn);
+    }
+    let wide = |n: usize| i64::try_from(n).map_err(|_| Abort("unpack too wide"));
+    let receiver = rec.get(insn.b)?;
+    let (leading, rest, trailing) = if seq == Seq::Tuple {
+        let items = match tuple_items(rec, receiver) {
+            Some(items) => items,
+            None => {
+                let loaded_len = seq_len(rec, seq, receiver)?;
+                let expected = ki64(rec, wide(len)?)?;
+                rec.guard(IrOp::EQ, loaded_len, expected)?;
+                let first = seq_items(rec, seq, receiver)?;
+                let mut items = Vec::with_capacity(len);
+                for index in 0..len {
+                    let offset = ki64(rec, wide(index)?)?;
+                    let at = aref(rec, first, offset)?;
+                    items.push(rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?);
+                }
+                items
+            }
+        };
+        let rest = new_list(rec, &items[before..len - after])?;
+        (items[..before].to_vec(), rest, items[len - after..].to_vec())
+    } else {
+        let loaded_len = seq_len(rec, seq, receiver)?;
+        let least = ki64(rec, wide(before + after)?)?;
+        rec.guard(IrOp::GE, loaded_len, least)?;
+        let first = seq_items(rec, seq, receiver)?;
+        let load = |rec: &mut Recorder, offset: IrRef| -> RecResult<IrRef> {
+            let at = aref(rec, first, offset)?;
+            rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)
+        };
+        let mut leading = Vec::with_capacity(before);
+        for index in 0..before {
+            let offset = ki64(rec, wide(index)?)?;
+            leading.push(load(rec, offset)?);
+        }
+        let mut trailing = Vec::with_capacity(after);
+        for back in (1..=after).rev() {
+            let back = ki64(rec, wide(back)?)?;
+            let offset = rec.emit(IrOp::SUB, IrType::I64, loaded_len.0, back.0)?;
+            trailing.push(load(rec, offset)?);
+        }
+        let start = rec.kint(wide(before)?)?;
+        let stop = if after == 0 {
+            kval(rec, Value::NONE)?
+        } else {
+            rec.kint(-wide(after)?)?
+        };
+        let none = kval(rec, Value::NONE)?;
+        let rest = helpers::call(rec, helpers::SLICE_GET, &[receiver, start, stop, none])?;
+        let unbound = kval(rec, Value::UNBOUND)?;
+        rec.guard(IrOp::NE, rest, unbound)?;
+        (leading, rest, trailing)
+    };
+    let targets = leading.into_iter().chain([rest]).chain(trailing);
+    for (slot, value) in (insn.a..).zip(targets) {
+        rec.set(slot, value);
     }
     Ok(())
 }

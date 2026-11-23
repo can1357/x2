@@ -1,0 +1,429 @@
+//! The `JsControl` intrinsic's array operations (array destructuring, array spread and the
+//! `for … of` iterator) over exact lists, and the step of a builtin array iterator, as IR
+//! instead of a `CALLG`.
+//!
+//! Each lowering holds behind the guards that make the interpreter take its own native fast
+//! path: the callee's identity and the operation's constant arguments; an exact list whose
+//! header word is zero (no holes, no own properties, so no own `@@iterator`, not locked); and
+//! `Array.prototype[Symbol.iterator]` still the builtin `values`
+//! ([`js_runtime::default_array_iteration`]), which the trace fixes through
+//! `Array.prototype`'s keys (the property's store changes them).
+//!
+//! - `BindStart` of a list long enough for the pattern is the list itself, so the pattern's
+//!   reads index the array (often a fresh literal the sink pass then removes) and the
+//!   `JS_BR_CMP` identity check folds.
+//! - `BindStart` otherwise and `LoopIter` make the builtin array value iterator as a
+//!   `NEWOBJ` with its three fields stored ([`new_iterator`]); `BindNext`/`BindSkip` and
+//!   `ITER_NEXT` step one ([`step`]) through its fields, so a non-escaping iterator sinks.
+//! - `BindRest` slices the list (or the iterator's rest), `BindClose` of a list is nothing
+//!   and of an array iterator nothing behind the guards that no `return` method exists
+//!   ([`js_runtime::array_iterator_close_keys`]); `ArraySpread` of a list extends the target
+//!   through `list_extend`.
+//! - `Enum` (`for … in`) of a JS object dictionary, list or str is the `js_for_in` helper
+//!   (making the key iterator runs no user code then; its steps are the iterator class's
+//!   `iternext_fast`).
+//!
+//! Everything else keeps the interpreter's `CALLG`.
+
+use abi::Value;
+use compiler::opflags::JsControlOp;
+use compiler::{CodeFlags, Intrinsic};
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
+use objects::{Gc, Type, instance};
+use vm::js_runtime::{
+    self, ARRAY_ITER_INDEX, ARRAY_ITER_KIND, ARRAY_ITER_SOURCE, ARRAY_ITER_VALUES,
+};
+
+use super::{conv, list_len, vm};
+use crate::helpers;
+use crate::ir::field::Field;
+use crate::ir::{IrOp, IrRef, IrType};
+use crate::record::{Insn, Pending, RecResult, Recorder, access, calls};
+
+/// `CALL A, B, C` of the `JsControl` intrinsic (callee in `callee_slot`, the operation in
+/// `R[B]`, its operands after it): its lowering when one applies; `Ok(false)` with nothing
+/// emitted otherwise.
+pub(in crate::record) fn record(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+) -> RecResult<bool> {
+    if !rec.code().has_flags(CodeFlags::JS)
+        || !(2..=3).contains(&insn.c)
+        || callee != vm(rec).intrinsic(Intrinsic::JsControl)
+    {
+        return Ok(false);
+    }
+    let selector = rec.value(insn.b);
+    let Some(op) = selector.is_int().then(|| JsControlOp::from_i64(selector.as_int())).flatten()
+    else {
+        return Ok(false);
+    };
+    let object = insn.b + 1;
+    let operand = (insn.c == 3).then_some(insn.b + 2);
+    let index = operand
+        .map(|slot| rec.value(slot))
+        .filter(|value| value.is_int())
+        .map(Value::as_int);
+    let rt = access::runtime(rec);
+    let observed = rec.value(object);
+    let items = Gc::<List>::exact(observed);
+    let iterator = array_iterator(rt, observed);
+    let plan = match (op, operand, index) {
+        (JsControlOp::BindStart, Some(_), Some(count)) if plain_list(rt, items) => {
+            let length = items.map_or(0, list::len);
+            Plan::Start(usize::try_from(count).ok().filter(|&count| count <= length))
+        }
+        (JsControlOp::LoopIter, None, _) if plain_list(rt, items) => Plan::Start(None),
+        (JsControlOp::BindNext | JsControlOp::BindSkip, Some(_), Some(index))
+            if index >= 0 && iterator.is_some_and(|it| steppable(rt, it)) =>
+        {
+            Plan::Next
+        }
+        (JsControlOp::BindRest, Some(_), Some(index)) if index >= 0 && dense(items) => {
+            Plan::RestOfList
+        }
+        (JsControlOp::BindRest, Some(_), Some(index))
+            if index >= 0 && iterator.is_some_and(|it| live_values(rt, it)) =>
+        {
+            Plan::RestOfIterator
+        }
+        (JsControlOp::BindClose, None, _) if items.is_some() => Plan::CloseList,
+        (JsControlOp::BindClose, None, _) if iterator.is_some() => {
+            let Some(keys) = js_runtime::array_iterator_close_keys(access::runtime_mut(rec)) else {
+                return Ok(false);
+            };
+            Plan::CloseIterator(keys)
+        }
+        (JsControlOp::Enum, None, _) if js_runtime::plain_for_in_source(rt, observed) => Plan::ForIn,
+        (JsControlOp::ArraySpread, Some(source), _)
+            if items.is_some() && plain_list(rt, Gc::<List>::exact(rec.value(source))) =>
+        {
+            Plan::Spread(source)
+        }
+        _ => return Ok(false),
+    };
+    if matches!(plan, Plan::Start(_) | Plan::Spread(_)) && !array_proto_keys(rec, false)? {
+        return Ok(false);
+    }
+    if let Plan::CloseIterator(keys) = plan
+        && !keys
+            .into_iter()
+            .all(|keys| keys_version(rec, keys).is_some())
+    {
+        return Ok(false);
+    }
+
+    let target = access::value_ref(rec, callee_slot)?;
+    calls::guard_identity(rec, target, callee)?;
+    guard_int(rec, insn.b, selector.as_int())?;
+    if let (Some(slot), Some(index)) = (operand, index) {
+        guard_int(rec, slot, index)?;
+    }
+    let result = match plan {
+        Plan::Start(fast) => {
+            let list = rec.get(object)?;
+            access::guard_dense_list(rec, list)?;
+            array_proto_keys(rec, true)?;
+            // The direct-indexing pattern's minimum length (`-1` for none).
+            let minimum = index.filter(|&n| n >= 0 && matches!(op, JsControlOp::BindStart));
+            if let Some(minimum) = minimum {
+                let len = list_len(rec, list)?;
+                let count = rec.ki64(minimum)?;
+                rec.guard(if fast.is_some() { IrOp::GE } else { IrOp::LT }, len, count)?;
+            }
+            if fast.is_some() { list } else { new_iterator(rec, list)? }
+        }
+        Plan::Next => {
+            let it = rec.get(object)?;
+            step(rec, it, observed)?.unwrap_or(rec.kval(Value::UNDEFINED)?)
+        }
+        Plan::RestOfList => {
+            let list = rec.get(object)?;
+            access::guard_dense_list(rec, list)?;
+            let start = access::value_ref(rec, operand.expect("rest index"))?;
+            slice_from(rec, list, start)?
+        }
+        Plan::RestOfIterator => {
+            let it = rec.get(object)?;
+            let (list, position) = iterator_values(rec, it, observed)?;
+            access::guard_dense_list(rec, list)?;
+            let start = rec.boxed(position)?;
+            let rest = slice_from(rec, list, start)?;
+            // The steps that collect the rest end exhausted: only the source is read again.
+            let none = rec.kval(Value::NONE)?;
+            store_field(rec, it, ARRAY_ITER_SOURCE, none)?;
+            rest
+        }
+        Plan::CloseList => {
+            rec.get(object)?;
+            rec.kval(Value::UNDEFINED)?
+        }
+        Plan::CloseIterator(keys) => {
+            let it = rec.get(object)?;
+            guard_iterator_class(rec, it)?;
+            for storage in keys {
+                let version = keys_version(rec, storage).expect("checked keys version");
+                let constant = rec.kobj(storage.value(access::runtime(rec)))?;
+                access::guard_keys_version(rec, constant, Some(storage), version)?;
+            }
+            rec.kval(Value::UNDEFINED)?
+        }
+        Plan::ForIn => {
+            let source = access::value_ref(rec, object)?;
+            let boxed = rec.boxed(source)?;
+            let state = helpers::call(rec, helpers::members::JS_FOR_IN, &[boxed])?;
+            let missing = rec.kval(Value::MISSING)?;
+            rec.guard(IrOp::NE, state, missing)?;
+            state
+        }
+        Plan::Spread(source) => {
+            let list = rec.get(object)?;
+            let from = rec.get(source)?;
+            access::guard_dense_list(rec, from)?;
+            array_proto_keys(rec, true)?;
+            let done = helpers::call(rec, helpers::LIST_EXTEND, &[list, from])?;
+            let missing = rec.kval(Value::MISSING)?;
+            rec.guard(IrOp::NE, done, missing)?;
+            list
+        }
+    };
+    rec.set(insn.a, result);
+    Ok(true)
+}
+
+/// `ITER_NEXT A, B` of a builtin array value iterator over a dense list, or of an exhausted
+/// one: [`step`], its element to A (exhaustion then exits, and the interpreter ends the
+/// loop), or at the end the loop's exit (`Pending::IterEnd`, A not written). `Ok(false)` with
+/// nothing emitted for any other iterator.
+pub(in crate::record) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
+    let observed = rec.value(insn.b);
+    let rt = access::runtime(rec);
+    if !array_iterator(rt, observed).is_some_and(|it| steppable(rt, it)) {
+        return Ok(false);
+    }
+    let Some(it) = access::heap_ref(rec, insn.b)? else {
+        return Ok(false);
+    };
+    match step(rec, it, observed)? {
+        Some(item) => rec.set(insn.a, item),
+        None => rec.pending = Pending::IterEnd,
+    }
+    Ok(true)
+}
+
+/// What [`record`] emits.
+#[derive(Clone, Copy)]
+enum Plan {
+    /// `BindStart`/`LoopIter` of a list: the list itself for a pattern of the count it holds
+    /// (`Some`), else a new array iterator.
+    Start(Option<usize>),
+    /// `BindNext`/`BindSkip` of an array iterator.
+    Next,
+    /// `BindRest` of a dense list (the direct-indexing pattern).
+    RestOfList,
+    /// `BindRest` of an array iterator over a dense list.
+    RestOfIterator,
+    /// `BindClose` of a list (the direct-indexing pattern).
+    CloseList,
+    /// `BindClose` of an array iterator, with the namespaces whose keys rule out `return`.
+    CloseIterator([Gc<Dict>; 2]),
+    /// `Enum` (`for … in`) of a source whose enumeration starts without user code.
+    ForIn,
+    /// `ArraySpread` of the list in this slot.
+    Spread(usize),
+}
+
+/// `value` when it is a builtin array iterator whose fields the trace may address: an
+/// instance of the class without inline slots, so field `n` is `IREF n`.
+fn array_iterator(rt: &objects::Rt, value: Value) -> Option<Value> {
+    let class = js_runtime::array_iterator_type(rt)?;
+    let layout = instance::fresh_layout(class)?;
+    let plain = value.is_obj()
+        && rt.type_of(value) == class
+        && layout.capacity == 0
+        && layout.fields_offset == abi::GcHeader::SIZE;
+    plain.then_some(value)
+}
+
+/// Whether the array iterator `it` steps without user code now: a value iterator that is
+/// exhausted, or whose list has no holes, own properties or locks.
+fn steppable(rt: &objects::Rt, it: Value) -> bool {
+    instance::field(rt, it, ARRAY_ITER_SOURCE).is_none() && is_values(rt, it) || live_values(rt, it)
+}
+
+/// Whether `it` is a value iterator still holding a dense list.
+fn live_values(rt: &objects::Rt, it: Value) -> bool {
+    let source = instance::field(rt, it, ARRAY_ITER_SOURCE);
+    let index = instance::field(rt, it, ARRAY_ITER_INDEX);
+    is_values(rt, it) && dense(Gc::<List>::exact(source)) && index.is_int() && index.as_int() >= 0
+}
+
+/// Whether the [`live_values`] iterator `it` has no element left: its next step ends it.
+fn at_end(rt: &objects::Rt, it: Value) -> bool {
+    let items = Gc::<List>::exact(instance::field(rt, it, ARRAY_ITER_SOURCE)).expect("live");
+    instance::field(rt, it, ARRAY_ITER_INDEX).as_int() as usize >= list::len(items)
+}
+
+/// Whether `it` iterates values (not keys or entries).
+fn is_values(rt: &objects::Rt, it: Value) -> bool {
+    instance::field(rt, it, ARRAY_ITER_KIND) == Value::int(ARRAY_ITER_VALUES).expect("small")
+}
+
+/// Whether `items` is a list whose header word is zero ([`access::guard_dense_list`]).
+fn dense(items: Option<Gc<List>>) -> bool {
+    items.is_some_and(|items| items.header().aux() == 0)
+}
+
+/// Whether `items` is a dense list iterated by the builtin array iterator.
+fn plain_list(rt: &objects::Rt, items: Option<Gc<List>>) -> bool {
+    dense(items) && js_runtime::default_array_iteration(rt)
+}
+
+/// The keys version a guard of `storage` compares, `None` when its keys are uncacheable.
+fn keys_version(rec: &mut Recorder, storage: Gc<Dict>) -> Option<u32> {
+    let version = dict::keys_version(access::runtime_mut(rec), storage);
+    (version != 0).then_some(version)
+}
+
+/// `Array.prototype`'s keys fixed (its `@@iterator` among them): with `emit`, the guard or
+/// the dependency; without, only whether one is possible.
+fn array_proto_keys(rec: &mut Recorder, emit: bool) -> RecResult<bool> {
+    let proto = js_runtime::array_proto(vm(rec));
+    let Some(storage) = Gc::<Dict>::downcast(proto) else {
+        return Ok(false);
+    };
+    let Some(version) = keys_version(rec, storage) else {
+        return Ok(false);
+    };
+    if emit {
+        let constant = rec.kobj(proto)?;
+        access::guard_keys_version(rec, constant, Some(storage), version)?;
+    }
+    Ok(true)
+}
+
+/// Guards that slot `slot` holds the int `value` (folds for the constant operands).
+fn guard_int(rec: &mut Recorder, slot: usize, value: i64) -> RecResult<()> {
+    let r = rec.get(slot)?;
+    let expected = rec.kint(value)?;
+    rec.guard(IrOp::EQ, r, expected)
+}
+
+/// `list[start:]` (`start` a boxed int) through `slice_get`.
+fn slice_from(rec: &mut Recorder, list: IrRef, start: IrRef) -> RecResult<IrRef> {
+    let none = rec.kval(Value::NONE)?;
+    let rest = helpers::call(rec, helpers::SLICE_GET, &[list, start, none, none])?;
+    let unbound = rec.kval(Value::UNBOUND)?;
+    rec.guard(IrOp::NE, rest, unbound)?;
+    Ok(rest)
+}
+
+/// The array iterator class.
+fn iterator_class(rec: &Recorder) -> Gc<Type> {
+    js_runtime::array_iterator_type(access::runtime(rec)).expect("installed array iterator")
+}
+
+/// Guards that `it` is a builtin array iterator without inline slots (both fold for one
+/// [`new_iterator`] made).
+fn guard_iterator_class(rec: &mut Recorder, it: IrRef) -> RecResult<()> {
+    let class = iterator_class(rec);
+    let class_ref = rec.kobj(class.value(access::runtime(rec)))?;
+    if !it.is_const() && rec.ir().op(it) == IrOp::NEWOBJ && rec.ir().ins(it).op1 == class_ref.0 {
+        return Ok(());
+    }
+    access::guard_type_is(rec, it, class)?;
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, it.0, Field::HdrAux as u16)?;
+    let mask = access::k32(rec, 0xff)?;
+    let capacity = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+    let zero = access::k32(rec, 0)?;
+    rec.guard(IrOp::EQ, capacity, zero)
+}
+
+/// The address of field `field` of the array iterator `it`.
+fn field_ref(rec: &mut Recorder, it: IrRef, field: u32) -> RecResult<IrRef> {
+    rec.emit(IrOp::IREF, IrType::PTR, it.0, field as u16)
+}
+
+/// Stores the immediate `value` (an index or `None`: no write barrier) into field `field` of
+/// the array iterator `it`.
+fn store_field(rec: &mut Recorder, it: IrRef, field: u32, value: IrRef) -> RecResult<()> {
+    let at = field_ref(rec, it, field)?;
+    rec.emit(IrOp::ISTORE, IrType::NIL, at.0, value.0)?;
+    Ok(())
+}
+
+/// A new builtin array value iterator over `list`, as `Array.prototype.values` makes it:
+/// the instance (`NEWOBJ`, its fresh `hdr.aux` stored so that `opt::mem` forwards it), the
+/// list, index 0 and the value kind in its fields. The sink pass removes it when only the
+/// trace's steps see it.
+fn new_iterator(rec: &mut Recorder, list: IrRef) -> RecResult<IrRef> {
+    let class = iterator_class(rec);
+    let rt = access::runtime(rec);
+    let class_ref = rec.kobj(class.value(rt))?;
+    let it = rec.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class_ref.0, 0)?;
+    let aux = access::k32(rec, instance::fresh_aux(rt, class, 0))?;
+    let aux_field = rec.emit(IrOp::FREF, IrType::PTR, it.0, Field::HdrAux as u16)?;
+    rec.emit(IrOp::FSTORE, IrType::NIL, aux_field.0, aux.0)?;
+    let zero = rec.kint(0)?;
+    let kind = rec.kint(ARRAY_ITER_VALUES)?;
+    for (field, value) in [(ARRAY_ITER_SOURCE, list), (ARRAY_ITER_INDEX, zero), (ARRAY_ITER_KIND, kind)] {
+        let at = field_ref(rec, it, field)?;
+        rec.emit(IrOp::ISTORE, IrType::NIL, at.0, value.0)?;
+    }
+    rec.emit(IrOp::OBAR, IrType::NIL, it.0, 0)?;
+    Ok(it)
+}
+
+/// The list and the next index (an `int`) of the value iterator `it` (observed as
+/// `observed`, with its list), behind the class, kind and list guards.
+fn iterator_values(rec: &mut Recorder, it: IrRef, observed: Value) -> RecResult<(IrRef, IrRef)> {
+    debug_assert!(live_values(access::runtime(rec), observed));
+    guard_iterator_class(rec, it)?;
+    let kind_at = field_ref(rec, it, ARRAY_ITER_KIND)?;
+    let kind = rec.emit(IrOp::ILOAD, IrType::VAL, kind_at.0, 0)?;
+    let values = rec.kval(Value::int(ARRAY_ITER_VALUES).expect("small"))?;
+    rec.guard(IrOp::EQ, kind, values)?;
+    let source_at = field_ref(rec, it, ARRAY_ITER_SOURCE)?;
+    let list = rec.emit(IrOp::ILOAD, IrType::LIST.guarded(), source_at.0, 0)?;
+    let index_at = field_ref(rec, it, ARRAY_ITER_INDEX)?;
+    let index = rec.emit(IrOp::ILOAD, IrType::INT.guarded(), index_at.0, 0)?;
+    Ok((list, index))
+}
+
+/// One step of the array value iterator `it` (observed as `observed`), all guards before its
+/// stores: the element at the index of the dense list (the index advanced), or `None` when
+/// the iterator is exhausted (it holds `None`, or the index reached the length: it then
+/// drops its list).
+fn step(rec: &mut Recorder, it: IrRef, observed: Value) -> RecResult<Option<IrRef>> {
+    let rt = access::runtime(rec);
+    if !live_values(rt, observed) {
+        guard_iterator_class(rec, it)?;
+        let source_at = field_ref(rec, it, ARRAY_ITER_SOURCE)?;
+        let source = rec.emit(IrOp::ILOAD, IrType::VAL, source_at.0, 0)?;
+        let none = rec.kval(Value::NONE)?;
+        rec.guard(IrOp::EQ, source, none)?;
+        return Ok(None);
+    }
+    let at_end = at_end(rt, observed);
+    let (list, index) = iterator_values(rec, it, observed)?;
+    let position = conv(rec, index, IrType::INT, IrType::I64)?;
+    let len = list_len(rec, list)?;
+    if at_end {
+        rec.guard(IrOp::ULE, len, position)?;
+        let none = rec.kval(Value::NONE)?;
+        store_field(rec, it, ARRAY_ITER_SOURCE, none)?;
+        return Ok(None);
+    }
+    rec.guard(IrOp::ABC, len, position)?;
+    access::guard_dense_list(rec, list)?;
+    let one = rec.kint(1)?;
+    let next = rec.emit(IrOp::ADDOV, IrType::INT.guarded(), index.0, one.0)?;
+    let items_ref = rec.emit(IrOp::FLOAD, IrType::PTR, list.0, Field::ListItems as u16)?;
+    let at = access::aref(rec, items_ref, position)?;
+    let item = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+    store_field(rec, it, ARRAY_ITER_INDEX, next)?;
+    Ok(Some(item))
+}
