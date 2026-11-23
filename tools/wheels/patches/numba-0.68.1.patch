@@ -114,6 +114,22 @@ diff -r a/numba/core/bytecode.py b/numba/core/bytecode.py
          pysig = utils.pysignature(func)
          if not code:
              raise errors.ByteCodeSupportError(
+diff -r a/numba/core/caching.py b/numba/core/caching.py
+--- a/numba/core/caching.py	2026-11-23 15:51:59.837996000 +0100
++++ b/numba/core/caching.py	2026-11-23 18:33:26.561194140 +0100
+@@ -571,6 +571,12 @@
+         self._data_name_pattern = '%s.{number:d}.nbc' % (filename_base,)
+         self._source_stamp = source_stamp
+         self._version = numba.__version__
++        if sys.implementation.name == "x2":
++            # x2's marshal format for code objects (pickled with cached
++            # functions) is specific to the x2 build, which its import magic
++            # names: an index written by another build is stale.
++            import importlib.util
++            self._version = (self._version, importlib.util.MAGIC_NUMBER)
+ 
+     def flush(self):
+         self._save_index({})
 diff -r a/numba/core/codegen.py b/numba/core/codegen.py
 --- a/numba/core/codegen.py	2026-11-23 15:51:59.842179000 +0100
 +++ b/numba/core/codegen.py	2026-11-23 17:27:34.426261483 +0100

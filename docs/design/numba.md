@@ -174,3 +174,17 @@ all eight remaining x2 failures are the timing checks above:
   copy immediately, but explicitly retaining it reproduces the bug on CPython too. The
   wheel patch makes both bound-method template factories use the active template's
   receiver. No C API or collection semantics change.
+- **Cache across x2 builds.** numba's on-disk cache (`cache=True`) pickles code objects in
+  x2's marshal format, which belongs to one x2 build. The wheel patch adds x2's import
+  magic (`importlib.util.MAGIC_NUMBER`, which follows the compiler) to the cache index
+  version. An index written by another build is then stale and recompiled, instead of
+  failing with `bad marshal data`.
+
+## Suite status (Nov 23)
+
+23 numba test modules, run on x2 and on CPython 3.15.2 with the same numba:
+- 17 modules give the same results.
+- 16 tests differ, all by design:
+  - 9 expect an object to be freed at its last reference. They pass when a
+    `gc.collect()` is added (§ NRT lifetimes, Code round trips).
+  - 7 parfors worker cases patch CPython `co_code` bytes directly (ADR 0011).
