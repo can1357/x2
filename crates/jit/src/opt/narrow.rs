@@ -18,9 +18,9 @@
 
 use abi::Value;
 
-use crate::ir::ops::conv_mode;
+use crate::ir::ops::{conv_dst, conv_mode, conv_src};
 use crate::ir::types::int_raw;
-use crate::ir::{CounterBound, IrBuf, IrError, IrOp, IrRef, IrType, SnapEntry};
+use crate::ir::{CounterBound, IrBuf, IrError, IrOp, IrRef, IrType, REF_BIAS, SnapEntry};
 
 /// A guard `x < n` (`strict`) or `x <= n` for an upper bound, or `x > n` / `x >= n` for a
 /// lower bound.
@@ -312,10 +312,455 @@ pub fn narrow(buf: &mut IrBuf) -> usize {
             slot.t = slot.t.without(IrType::GUARD);
         }
     }
-    if !narrowed.is_empty() {
+    let mut changed = !narrowed.is_empty();
+    let count = narrowed.len() + narrow_conv_guards(buf, &refs, &phis, &mut changed);
+    if changed {
         buf.rebuild_chains();
     }
-    narrowed.len()
+    count
+}
+
+/// Signed/unsigned 32-bit width fact for an `i64` or `int` instruction across the whole trace
+/// (including `PHI` fixed points).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Width {
+    /// Bottom (unvisited) for fixed-point iteration.
+    Unknown,
+    /// Value is in `0..=i32::MAX` (fits both signed and unsigned 32-bit).
+    U31,
+    /// Value is sign-extended 32-bit (`i32::MIN..=i32::MAX`).
+    I32,
+    /// Value is zero-extended 32-bit (`0..=u32::MAX`).
+    U32,
+    /// Value fits in 47-bit signed immediate `int` (neither `I32` nor `U32` proven).
+    Int47,
+    /// Top: arbitrary 64-bit value.
+    Any,
+}
+
+impl Width {
+    const fn join(self, other: Self) -> Self {
+        use Width::*;
+        match (self, other) {
+            (Unknown, x) | (x, Unknown) => x,
+            (U31, U31) => U31,
+            (I32, I32) | (U31, I32) | (I32, U31) => I32,
+            (U32, U32) | (U31, U32) | (U32, U31) => U32,
+            (I32 | U32 | U31 | Int47, I32 | U32 | U31 | Int47) => Int47,
+            _ => Any,
+        }
+    }
+
+    const fn fits_int(self) -> bool {
+        !matches!(self, Self::Unknown | Self::Any)
+    }
+
+    const fn is_i32(self) -> bool {
+        matches!(self, Self::I32 | Self::U31)
+    }
+
+    const fn is_u32(self) -> bool {
+        matches!(self, Self::U32 | Self::U31)
+    }
+
+    const fn bitwise(op: IrOp, a: Self, b: Self) -> Self {
+        use Width::*;
+        match (op, a, b) {
+            (IrOp::BAND, U31, _) | (IrOp::BAND, _, U31) => U31,
+            (IrOp::BAND, U32, _) | (IrOp::BAND, _, U32) => U32,
+            (_, U31, U31) => U31,
+            (IrOp::BOR | IrOp::BXOR, U32 | U31, U32 | U31) => U32,
+            (_, I32 | U31, I32 | U31) => I32,
+            (_, Unknown, _) | (_, _, Unknown) => Unknown,
+            _ => Any,
+        }
+    }
+}
+
+/// Width fact of a constant or already-computed instruction.
+fn width_of(buf: &IrBuf, widths: &[Width], r: IrRef) -> Width {
+    if let Some(raw) = buf.const_raw(r) {
+        let t = buf.ty(r).base();
+        let v = if t == IrType::INT {
+            crate::ir::types::int_payload(raw)
+        } else if t == IrType::I64 {
+            raw as i64
+        } else {
+            return match t {
+                IrType::I32 => Width::I32,
+                IrType::U32 => Width::U32,
+                IrType::U16 | IrType::U8 | IrType::BOOL => Width::U31,
+                _ => Width::Any,
+            };
+        };
+        if (0..=i64::from(i32::MAX)).contains(&v) {
+            return Width::U31;
+        }
+        if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&v) {
+            return Width::I32;
+        }
+        if (0..=i64::from(u32::MAX)).contains(&v) {
+            return Width::U32;
+        }
+        if int_raw(v).is_some() {
+            return Width::Int47;
+        }
+        return Width::Any;
+    }
+    if r.0 < REF_BIAS {
+        return Width::Any;
+    }
+    widths
+        .get((r.0 - REF_BIAS) as usize)
+        .copied()
+        .unwrap_or(Width::Any)
+}
+
+/// Evaluates the width fact of instruction `r` given current `widths`.
+fn eval_width(buf: &IrBuf, widths: &[Width], r: IrRef) -> Width {
+    let ins = buf.ins(r);
+    let t = ins.t.base();
+    match t {
+        IrType::I32 => return Width::I32,
+        IrType::U32 => return Width::U32,
+        IrType::U16 | IrType::U8 | IrType::BOOL => return Width::U31,
+        IrType::I64 | IrType::INT => {}
+        _ => return Width::Any,
+    }
+    match ins.op() {
+        IrOp::CONV => {
+            let src = conv_src(ins.op2).base();
+            let dst = conv_dst(ins.op2).base();
+            let w = width_of(buf, widths, ins.ref1());
+            match (src, dst) {
+                (IrType::I32, IrType::I64 | IrType::INT) => Width::I32,
+                (IrType::U32, IrType::I64 | IrType::INT) => Width::U32,
+                (IrType::U16 | IrType::U8 | IrType::BOOL, IrType::I64 | IrType::INT) => Width::U31,
+                (IrType::INT, IrType::I64) => {
+                    if matches!(w, Width::Unknown | Width::Any) {
+                        Width::Int47
+                    } else {
+                        w
+                    }
+                }
+                (IrType::I64, IrType::INT) => {
+                    if matches!(w, Width::Unknown | Width::Any) {
+                        Width::Int47
+                    } else {
+                        w
+                    }
+                }
+                (_, IrType::INT) => Width::Int47,
+                _ => Width::Any,
+            }
+        }
+        IrOp::BNOT if t == IrType::I64 => match width_of(buf, widths, ins.ref1()) {
+            Width::I32 | Width::U31 => Width::I32,
+            Width::Unknown => Width::Unknown,
+            _ => Width::Any,
+        },
+        IrOp::BAND | IrOp::BOR | IrOp::BXOR if t == IrType::I64 => {
+            let a = width_of(buf, widths, ins.ref1());
+            let b = width_of(buf, widths, ins.ref2());
+            Width::bitwise(ins.op(), a, b)
+        }
+        IrOp::BSHR if t == IrType::I64 => {
+            let a = width_of(buf, widths, ins.ref1());
+            let k = buf.const_raw(ins.ref2()).map(|k| k & 63);
+            match (a, k) {
+                (Width::Unknown, _) => Width::Unknown,
+                (Width::U31, _) => Width::U31,
+                (Width::U32, Some(k)) if k >= 1 => Width::U31,
+                (Width::U32, _) => Width::U32,
+                (_, Some(k)) if k >= 33 => Width::U31,
+                (_, Some(32)) => Width::U32,
+                _ => Width::Any,
+            }
+        }
+        IrOp::BSAR if t == IrType::I64 => {
+            let a = width_of(buf, widths, ins.ref1());
+            let k = buf.const_raw(ins.ref2()).map(|k| k & 63);
+            match (a, k) {
+                (Width::Unknown, _) => Width::Unknown,
+                (Width::U31, _) => Width::U31,
+                (Width::I32, _) => Width::I32,
+                (Width::U32, Some(k)) if k >= 1 => Width::U31,
+                (Width::U32, _) => Width::U32,
+                (_, Some(k)) if k >= 32 => Width::I32,
+                _ => Width::Any,
+            }
+        }
+        _ if t == IrType::INT => Width::Int47,
+        _ => Width::Any,
+    }
+}
+
+/// Propagates width facts across instructions and `PHI`s (fixed point) and eliminates
+/// provably redundant `CONV i64.int` range guards as well as redundant `i64 -> i32/u32 -> i64`
+/// sign/zero-extension chains whose input already satisfies that width across the loop.
+fn narrow_conv_guards(
+    buf: &mut IrBuf,
+    refs: &[IrRef],
+    phis: &[(IrRef, IrRef)],
+    changed: &mut bool,
+) -> usize {
+    let n = (buf.nins().0 - REF_BIAS) as usize;
+    let mut widths = vec![Width::Unknown; n];
+    // Seed non-PHI definitions and iterate until PHI joins stabilize.
+    for _ in 0..8 {
+        let mut updated = false;
+        for &r in refs {
+            let idx = (r.0 - REF_BIAS) as usize;
+            let ins = buf.ins(r);
+            if ins.op() == IrOp::PHI {
+                continue;
+            }
+            let next = eval_width(buf, &widths, r);
+            let joined = widths[idx].join(next);
+            if joined != widths[idx] {
+                widths[idx] = joined;
+                updated = true;
+            }
+        }
+        // A PHI left operand holds either its pre-roll definition or the back-edge value.
+        for &(left, right) in phis {
+            let lidx = (left.0 - REF_BIAS) as usize;
+            let rwidth = width_of(buf, &widths, right);
+            let joined = widths[lidx].join(rwidth);
+            if joined != widths[lidx] {
+                widths[lidx] = joined;
+                updated = true;
+            }
+        }
+        if !updated {
+            break;
+        }
+    }
+    let mut count = 0;
+    for &r in refs {
+        let ins = buf.ins(r);
+        if ins.op() != IrOp::CONV {
+            continue;
+        }
+        let mode = ins.op2;
+        if mode == conv_mode(IrType::I64, IrType::INT) && ins.t.is_guard() {
+            if width_of(buf, &widths, ins.ref1()).fits_int() {
+                if let Some(slot) = buf.ins_mut(r) {
+                    slot.t = slot.t.without(IrType::GUARD);
+                    *changed = true;
+                    count += 1;
+                }
+            }
+            continue;
+        }
+        // If `r = CONV i32.i64 (CONV i64.i32 x)` (or `u32`), and `x` already has `I32` (or
+        // `U32`) width across all iterations (including through `PHI`s), rewrite every non-PHI
+        // use of `r` to `x`.
+        let want_i32 = mode == conv_mode(IrType::I32, IrType::I64);
+        let want_u32 = mode == conv_mode(IrType::U32, IrType::I64);
+        if (want_i32 || want_u32) && !ins.t.is_phi() {
+            let mid = ins.ref1();
+            if mid.is_const() || mid < IrRef::FIRST || buf.ty(mid).is_phi() {
+                continue;
+            }
+            let mid_ins = buf.ins(mid);
+            let matches_trunc = mid_ins.op() == IrOp::CONV
+                && mid_ins.op2
+                    == conv_mode(
+                        IrType::I64,
+                        if want_i32 { IrType::I32 } else { IrType::U32 },
+                    );
+            if !matches_trunc {
+                continue;
+            }
+            let x = mid_ins.ref1();
+            let xw = width_of(buf, &widths, x);
+            let redundant = if want_i32 { xw.is_i32() } else { xw.is_u32() };
+            if redundant && !x.is_const() {
+                // Only replace uses in the same section if `x` is a PHI operand (in the body,
+                // a pre-roll PHI operand refers to the previous iteration's value; `r` itself
+                // is already in the body if it depends on `x` after `LOOP`).
+                replace_uses(buf, r, x);
+                *changed = true;
+                count += 1;
+            }
+        }
+    }
+    // If a `PHI int` is only carried for snapshots (no body instruction reads it) and its two
+    // operands are unguarded `CONV i64.int` of a parallel `PHI i64`, point those snapshots at
+    // the `i64` PHI operands instead and drop the redundant `int` PHI (exits box `i64`
+    // directly as `BoxType::Wide`, and every value fits `int`).
+    count += elide_snapshot_only_int_phis(buf, refs, phis, changed);
+    count
+}
+
+/// Returns the `i64` source of an unguarded `CONV i64.int` (or `CONV narrow.int` paired with
+/// a `CONV narrow.i64` in the same trace), or `None`.
+fn unguarded_int_source_i64(buf: &IrBuf, r: IrRef) -> Option<IrRef> {
+    if r.is_const() || r < IrRef::FIRST {
+        return None;
+    }
+    let ins = buf.ins(r);
+    if ins.op() != IrOp::CONV || ins.t.is_guard() || conv_dst(ins.op2).base() != IrType::INT {
+        return None;
+    }
+    let src = ins.ref1();
+    if src.is_const() || src < IrRef::FIRST {
+        return None;
+    }
+    let src_ty = conv_src(ins.op2).base();
+    if src_ty == IrType::I64 {
+        return Some(src);
+    }
+    if matches!(src_ty, IrType::I32 | IrType::U32 | IrType::U16 | IrType::U8) {
+        let wide_mode = conv_mode(src_ty, IrType::I64);
+        let end = buf.nins().0;
+        for raw in (src.0 + 1)..end {
+            let cand = IrRef(raw);
+            let c = buf.ins(cand);
+            if c.op() == IrOp::CONV && c.op1 == src.0 && c.op2 == wide_mode {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Drops a `PHI int` whose pre-roll and body operands are unguarded conversions from a
+/// parallel `PHI i64` when no instruction (other than the `PHI` itself) uses either `int`
+/// operand, rewriting snapshot entries to the `i64` operands. That frees the loop body from
+/// computing a `<< 17` shift and holding a second PHI register solely for cold exits.
+fn elide_snapshot_only_int_phis(
+    buf: &mut IrBuf,
+    refs: &[IrRef],
+    phis: &[(IrRef, IrRef)],
+    changed: &mut bool,
+) -> usize {
+    let mut dropped = 0;
+    for &phi_ref in refs {
+        let ins = buf.ins(phi_ref);
+        if ins.op() != IrOp::PHI || ins.t.base() != IrType::INT {
+            continue;
+        }
+        let (left, right) = (ins.ref1(), ins.ref2());
+        let (Some(raw_left), Some(raw_right)) = (
+            unguarded_int_source_i64(buf, left),
+            unguarded_int_source_i64(buf, right),
+        ) else {
+            continue;
+        };
+        // Must have a matching `PHI i64` carrying `raw_left`/`raw_right`.
+        if !phis.contains(&(raw_left, raw_right)) {
+            continue;
+        }
+        // Only if the raw value provably fits immediate `int` (already guaranteed by
+        // `unguarded_int_source_i64`, since `left` and `right` are unguarded `CONV -> int`).
+        // Check that no non-PHI instruction in the trace reads `left` or `right`.
+        let used_by_ins = refs.iter().any(|&r| {
+            if r == phi_ref {
+                return false;
+            }
+            let u = buf.ins(r);
+            let info = u.op().info();
+            (info.op1 == crate::ir::Operand::Ref && (u.op1 == left.0 || u.op1 == right.0))
+                || (info.op2 == crate::ir::Operand::Ref && (u.op2 == left.0 || u.op2 == right.0))
+        });
+        if used_by_ins {
+            continue;
+        }
+        // Only rewrite snapshots that do not contain deferred stores (`check_deferred_stores`
+        // forbids `i64` entries alongside deferred field/inline stores) or `CALLG`.
+        let has_deferred_or_callg = refs.iter().any(|&r| buf.op(r) == IrOp::CALLG)
+            || (0..buf.snaps().len() as u32)
+                .any(|n| buf.snap_entries(n).iter().any(|e| e.is_store()));
+        if has_deferred_or_callg {
+            continue;
+        }
+        // Verify that `raw_left` and `raw_right` are defined before every snapshot that names
+        // `left` / `right`.
+        let valid_snaps = (0..buf.snaps().len() as u32).all(|n| {
+            let snap_ins = buf.snaps()[n as usize].ins;
+            buf.snap_entries(n).iter().all(|e| {
+                if e.is_frame() {
+                    return true;
+                }
+                if e.value() == left {
+                    raw_left < snap_ins
+                } else if e.value() == right {
+                    raw_right < snap_ins
+                } else {
+                    true
+                }
+            })
+        });
+        if !valid_snaps {
+            continue;
+        }
+        // Rewrite snapshot entries from `left`/`right` to `raw_left`/`raw_right`, clear the
+        // `PHI` flag on `left`/`right`, and NOP the `PHI` instruction.
+        for n in 0..buf.snaps().len() as u32 {
+            for entry in buf.snap_entries_mut(n) {
+                if entry.is_frame() {
+                    continue;
+                }
+                if entry.value() == left {
+                    *entry = entry.with_value(raw_left);
+                } else if entry.value() == right {
+                    *entry = entry.with_value(raw_right);
+                }
+            }
+        }
+        if let Some(slot) = buf.ins_mut(left) {
+            slot.t = slot.t.without(IrType::PHI);
+        }
+        if let Some(slot) = buf.ins_mut(right) {
+            slot.t = slot.t.without(IrType::PHI);
+        }
+        if let Some(slot) = buf.ins_mut(phi_ref) {
+            *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+        }
+        *changed = true;
+        dropped += 1;
+    }
+    dropped
+}
+
+/// Replaces all non-PHI uses of `old` (defined after `new`) with `new`, including snapshot
+/// entries. Only called when neither `old` nor `new` carries the `PHI` flag.
+fn replace_uses(buf: &mut IrBuf, old: IrRef, new: IrRef) {
+    let end = buf.nins().0;
+    for raw in (old.0 + 1)..end {
+        let r = IrRef(raw);
+        let ins = buf.ins(r);
+        if ins.op() == IrOp::PHI {
+            continue;
+        }
+        let info = ins.op().info();
+        if info.op1 == crate::ir::Operand::Ref && ins.op1 == old.0 {
+            if let Some(slot) = buf.ins_mut(r) {
+                slot.op1 = new.0;
+            }
+        }
+        if info.op2 == crate::ir::Operand::Ref && ins.op2 == old.0 {
+            if let Some(slot) = buf.ins_mut(r) {
+                slot.op2 = new.0;
+            }
+        }
+    }
+    for n in 0..buf.snaps().len() as u32 {
+        let snap = buf.snaps()[n as usize];
+        if snap.ins <= old {
+            continue;
+        }
+        for entry in buf.snap_entries_mut(n) {
+            if entry.is_frame() {
+                continue;
+            }
+            if entry.value() == old {
+                *entry = entry.with_value(new);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

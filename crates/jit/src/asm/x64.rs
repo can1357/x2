@@ -1734,6 +1734,93 @@ fn clamped_shift_regs(cx: &mut Cx<'_, '_>, r: IrRef, count: IrRef) -> Result<(Re
     Ok((dst, right))
 }
 
+/// Returns `x` if `r` is a single-use `CONV i32.i64 (CONV i64.i32 x)`.
+fn fusable_i32_source(cx: &Cx<'_, '_>, r: IrRef) -> Option<IrRef> {
+    if r.is_const() || r <= cx.fuseref || has_reg(cx.reg(r)) || cx.spill(r) != 0 {
+        return None;
+    }
+    let ins = cx.ir.ins(r);
+    if ins.op() != IrOp::CONV
+        || ins.t.is_phi()
+        || ins.op2 != crate::ir::ops::conv_mode(IrType::I32, IrType::I64)
+    {
+        return None;
+    }
+    let mid = ins.ref1();
+    if mid.is_const() || mid <= cx.fuseref || has_reg(cx.reg(mid)) || cx.spill(mid) != 0 {
+        return None;
+    }
+    let mid_ins = cx.ir.ins(mid);
+    if mid_ins.op() == IrOp::CONV
+        && !mid_ins.t.is_phi()
+        && mid_ins.op2 == crate::ir::ops::conv_mode(IrType::I64, IrType::I32)
+        && !mid_ins.ref1().is_const()
+    {
+        return Some(mid_ins.ref1());
+    }
+    None
+}
+
+/// Returns `x` if `r` is a single-use `CONV u32.i64 (CONV i64.u32 x)`.
+fn fusable_u32_source(cx: &Cx<'_, '_>, r: IrRef) -> Option<IrRef> {
+    if r.is_const() || r <= cx.fuseref || has_reg(cx.reg(r)) || cx.spill(r) != 0 {
+        return None;
+    }
+    let ins = cx.ir.ins(r);
+    if ins.op() != IrOp::CONV
+        || ins.t.is_phi()
+        || ins.op2 != crate::ir::ops::conv_mode(IrType::U32, IrType::I64)
+    {
+        return None;
+    }
+    let mid = ins.ref1();
+    if mid.is_const() || mid <= cx.fuseref || has_reg(cx.reg(mid)) || cx.spill(mid) != 0 {
+        return None;
+    }
+    let mid_ins = cx.ir.ins(mid);
+    if mid_ins.op() == IrOp::CONV
+        && !mid_ins.t.is_phi()
+        && mid_ins.op2 == crate::ir::ops::conv_mode(IrType::I64, IrType::U32)
+        && !mid_ins.ref1().is_const()
+    {
+        return Some(mid_ins.ref1());
+    }
+    None
+}
+
+/// Returns `true` when `r` is provably in `0..=31` (constant `0..=31` or `BAND _, K` with `K <= 31`).
+fn shift_count_under_32(ir: &IrBuf, r: IrRef) -> bool {
+    if let Some(k) = konst(ir, r) {
+        return (k & 63) < 32;
+    }
+    if r.is_const() {
+        return false;
+    }
+    let ins = ir.ins(r);
+    if ins.op() == IrOp::BAND && !ins.t.is_phi() {
+        return konst(ir, ins.ref2()).is_some_and(|k| k <= 31)
+            || konst(ir, ins.ref1()).is_some_and(|k| k <= 31);
+    }
+    false
+}
+
+/// If `r` is `BAND y, 31` (on `i64`), returns `y` for 32-bit shifts that mask count by 31 in hardware.
+fn strip_mask31(ir: &IrBuf, r: IrRef) -> IrRef {
+    if r.is_const() {
+        return r;
+    }
+    let ins = ir.ins(r);
+    if ins.op() == IrOp::BAND && !ins.t.is_phi() {
+        if konst(ir, ins.ref2()) == Some(31) && !ins.ref1().is_const() {
+            return ins.ref1();
+        }
+        if konst(ir, ins.ref1()) == Some(31) && !ins.ref2().is_const() {
+            return ins.ref2();
+        }
+    }
+    r
+}
+
 /// Raw shifts by `b & 63`.
 fn raw_shift(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let (op, opx) = match ins.op() {
@@ -1741,6 +1828,82 @@ fn raw_shift(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> 
         IrOp::BSHR => (Shift::Shr, ShiftX::Shr),
         _ => (Shift::Sar, ShiftX::Sar),
     };
+    // `BSHR (CONV u32.i64 (CONV i64.u32 x)), c` with `c in 0..32` is a native 32-bit logical
+    // right shift (`shr r32, imm` / `shrx r32, r32, r32` / `shr r32, cl`), whose write to the
+    // 32-bit destination register zero-extends to 64 bits automatically.
+    if ins.op() == IrOp::BSHR
+        && ins.t.base() == IrType::I64
+        && shift_count_under_32(cx.ir, ins.ref2())
+        && let Some(base) = fusable_u32_source(cx, ins.ref1())
+    {
+        if let Some(k) = konst(cx.ir, ins.ref2()) {
+            let dst = cx.dest(r, GPRS)?;
+            let count = (k & 31) as u8;
+            if count != 0 {
+                cx.be.e.shift_ri(Shift::Shr, Width::W32, gpr(dst), count);
+                return cx.left(dst, base);
+            }
+            let src = cx.alloc1(base, GPRS)?;
+            cx.be.e.mov_rr(Width::W32, gpr(dst), gpr(src));
+            return Ok(());
+        }
+        let count_ref = strip_mask31(cx.ir, ins.ref2());
+        if let Some(bmi2) = cx.be.bmi2 {
+            let dst = cx.dest(r, GPRS)?;
+            let value = hint_alloc(cx, base, dst, GPRS)?;
+            let count = cx.alloc1(count_ref, GPRS.without(value))?;
+            cx.be
+                .e
+                .shiftx_rrr(bmi2, ShiftX::Shr, Width::W32, gpr(dst), gpr(value), gpr(count));
+            return Ok(());
+        }
+        let (dst, right) = shift_regs(cx, r, count_ref)?;
+        cx.be.e.shift_cl(Shift::Shr, Width::W32, gpr(dst));
+        if right != RCX {
+            cx.be.e.mov_rr(Width::W64, gpr(RCX), gpr(right));
+        }
+        return cx.left(dst, base);
+    }
+    // `BSAR (CONV i32.i64 (CONV i64.i32 x)), c` with `c in 0..32`: native 32-bit `sar` +
+    // `movsxd` (eliminates the input `movsxd` and any `BAND 31` mask on variable counts).
+    if ins.op() == IrOp::BSAR
+        && ins.t.base() == IrType::I64
+        && shift_count_under_32(cx.ir, ins.ref2())
+        && let Some(base) = fusable_i32_source(cx, ins.ref1())
+    {
+        if let Some(k) = konst(cx.ir, ins.ref2()) {
+            let dst = cx.dest(r, GPRS)?;
+            let count = (k & 31) as u8;
+            cx.be.e.movsxd_rr(gpr(dst), gpr(dst));
+            if count != 0 {
+                cx.be.e.shift_ri(Shift::Sar, Width::W32, gpr(dst), count);
+            }
+            return cx.left(dst, base);
+        }
+        let count_ref = strip_mask31(cx.ir, ins.ref2());
+        if let Some(bmi2) = cx.be.bmi2 {
+            let dst = cx.dest(r, GPRS)?;
+            let value = hint_alloc(cx, base, dst, GPRS)?;
+            let count = cx.alloc1(count_ref, GPRS.without(value))?;
+            cx.be.e.movsxd_rr(gpr(dst), gpr(dst));
+            cx.be.e.shiftx_rrr(
+                bmi2,
+                ShiftX::Sar,
+                Width::W32,
+                gpr(dst),
+                gpr(value),
+                gpr(count),
+            );
+            return Ok(());
+        }
+        let (dst, right) = shift_regs(cx, r, count_ref)?;
+        cx.be.e.movsxd_rr(gpr(dst), gpr(dst));
+        cx.be.e.shift_cl(Shift::Sar, Width::W32, gpr(dst));
+        if right != RCX {
+            cx.be.e.mov_rr(Width::W64, gpr(RCX), gpr(right));
+        }
+        return cx.left(dst, base);
+    }
     if let Some(k) = konst(cx.ir, ins.ref2()) {
         let dst = cx.dest(r, GPRS)?;
         let count = (k & 63) as u8;
@@ -1988,7 +2151,7 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
             cx.be.e.xorps_rr(xmm(dst), xmm(dst));
             Ok(())
         }
-        (IrType::BOOL, IrType::INT) => {
+        (IrType::BOOL | IrType::I32 | IrType::U32 | IrType::U16 | IrType::U8, IrType::INT) => {
             let dst = cx.dest(r, GPRS)?;
             cx.be.e.shift_ri(Shift::Shl, Width::W64, gpr(dst), 17);
             cx.left(dst, a)
@@ -1996,6 +2159,11 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         (IrType::INT, IrType::I64) => {
             let dst = cx.dest(r, GPRS)?;
             cx.be.e.shift_ri(Shift::Sar, Width::W64, gpr(dst), 17);
+            cx.left(dst, a)
+        }
+        (IrType::I64, IrType::INT) if !ins.t.is_guard() => {
+            let dst = cx.dest(r, GPRS)?;
+            cx.be.e.shift_ri(Shift::Shl, Width::W64, gpr(dst), 17);
             cx.left(dst, a)
         }
         (IrType::I64, IrType::INT) => {
@@ -2025,12 +2193,155 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         }
         (IrType::I64, IrType::I32) => {
             let dst = cx.dest(r, GPRS)?;
+            // Fuse `CONV i64.i32 (BSHL x, k)` for `1 <= k <= 31`: 32-bit `shl dst32, k` +
+            // `movsxd dst64, dst32` (when `k` is small, avoids 64-bit REX.W shift if `dst == x`
+            // or lets `BSHL` be skipped as dead). Even better: for variable shift `BSHL x, (y & 31)`
+            // or constant shift, `movsxd` stays, while `shl r32` drops the `BAND 31` mask.
+            if !a.is_const()
+                && a > cx.fuseref
+                && !has_reg(cx.reg(a))
+                && cx.spill(a) == 0
+                && !cx.ir.ty(a).is_phi()
+                && cx.ir.op(a) == IrOp::BSHL
+                && shift_count_under_32(cx.ir, cx.ir.ins(a).ref2())
+                && !cx.ir.ins(a).ref1().is_const()
+            {
+                let shl = cx.ir.ins(a);
+                let base = shl.ref1();
+                if let Some(k) = konst(cx.ir, shl.ref2()) {
+                    let count = (k & 31) as u8;
+                    cx.be.e.movsxd_rr(gpr(dst), gpr(dst));
+                    if count != 0 {
+                        cx.be.e.shift_ri(Shift::Shl, Width::W32, gpr(dst), count);
+                    }
+                    return cx.left(dst, base);
+                }
+                let count_ref = strip_mask31(cx.ir, shl.ref2());
+                if let Some(bmi2) = cx.be.bmi2 {
+                    let value = hint_alloc(cx, base, dst, GPRS)?;
+                    let count = cx.alloc1(count_ref, GPRS.without(value))?;
+                    cx.be.e.movsxd_rr(gpr(dst), gpr(dst));
+                    cx.be.e.shiftx_rrr(
+                        bmi2,
+                        ShiftX::Shl,
+                        Width::W32,
+                        gpr(dst),
+                        gpr(value),
+                        gpr(count),
+                    );
+                    return Ok(());
+                }
+            }
+            // Fuse `CONV i64.i32 (BAND/BOR/BXOR x, y)` when the bitop has no other uses:
+            // emit 32-bit `and/or/xor` then `movsxd` (avoids REX.W prefix; lets single-use
+            // `BSHL`/`BSHR`/`BSAR` inputs stay dead when folded).
+            if !a.is_const()
+                && a > cx.fuseref
+                && !has_reg(cx.reg(a))
+                && cx.spill(a) == 0
+                && !cx.ir.ty(a).is_phi()
+                && cx.ir.ty(a).base() == IrType::I64
+                && matches!(cx.ir.op(a), IrOp::BAND | IrOp::BOR | IrOp::BXOR)
+            {
+                let inner = cx.ir.ins(a);
+                let alu_op = match inner.op() {
+                    IrOp::BAND => Alu::And,
+                    IrOp::BOR => Alu::Or,
+                    _ => Alu::Xor,
+                };
+                let (mut lhs, mut rhs) = (inner.ref1(), inner.ref2());
+                if swap_ops(cx, lhs, rhs) {
+                    core::mem::swap(&mut lhs, &mut rhs);
+                }
+                let right = if let Some(k) = konst(cx.ir, rhs) {
+                    Src::Imm(k as i32)
+                } else {
+                    gpr_src(cx, rhs, GPRS.without(dst), false)?
+                };
+                cx.be.e.movsxd_rr(gpr(dst), gpr(dst));
+                match right {
+                    Src::Reg(reg) => cx.be.e.alu_rr(alu_op, Width::W32, gpr(dst), gpr(reg)),
+                    Src::Mem(mem) => cx.be.e.alu_rm(alu_op, Width::W32, gpr(dst), mem),
+                    Src::Imm(k) => cx.be.e.alu_ri(alu_op, Width::W32, gpr(dst), k),
+                }
+                return cx.left(dst, lhs);
+            }
             let src = cx.alloc1(a, GPRS)?;
             cx.be.e.movsxd_rr(gpr(dst), gpr(src));
             Ok(())
         }
         (IrType::I64, IrType::U32) => {
             let dst = cx.dest(r, GPRS)?;
+            // Fuse `CONV i64.u32 (BSHL x, c)` (`c in 0..32`) into a native 32-bit left shift
+            // (`shl r32, imm` / `shlx r32, r32, r32`), which zero-extends to 64 bits.
+            if !a.is_const()
+                && a > cx.fuseref
+                && !has_reg(cx.reg(a))
+                && cx.spill(a) == 0
+                && !cx.ir.ty(a).is_phi()
+                && cx.ir.op(a) == IrOp::BSHL
+                && shift_count_under_32(cx.ir, cx.ir.ins(a).ref2())
+                && !cx.ir.ins(a).ref1().is_const()
+            {
+                let shl = cx.ir.ins(a);
+                let base = shl.ref1();
+                if let Some(k) = konst(cx.ir, shl.ref2()) {
+                    let count = (k & 31) as u8;
+                    if count != 0 {
+                        cx.be.e.shift_ri(Shift::Shl, Width::W32, gpr(dst), count);
+                        return cx.left(dst, base);
+                    }
+                    let src = cx.alloc1(base, GPRS)?;
+                    cx.be.e.mov_rr(Width::W32, gpr(dst), gpr(src));
+                    return Ok(());
+                }
+                let count_ref = strip_mask31(cx.ir, shl.ref2());
+                if let Some(bmi2) = cx.be.bmi2 {
+                    let value = hint_alloc(cx, base, dst, GPRS)?;
+                    let count = cx.alloc1(count_ref, GPRS.without(value))?;
+                    cx.be.e.shiftx_rrr(
+                        bmi2,
+                        ShiftX::Shl,
+                        Width::W32,
+                        gpr(dst),
+                        gpr(value),
+                        gpr(count),
+                    );
+                    return Ok(());
+                }
+            }
+            // Fuse `CONV i64.u32 (BAND/BOR/BXOR x, y)` into a 32-bit `and/or/xor`, whose
+            // 32-bit destination write zero-extends to 64 bits automatically (saves the `mov r32`).
+            if !a.is_const()
+                && a > cx.fuseref
+                && !has_reg(cx.reg(a))
+                && cx.spill(a) == 0
+                && !cx.ir.ty(a).is_phi()
+                && cx.ir.ty(a).base() == IrType::I64
+                && matches!(cx.ir.op(a), IrOp::BAND | IrOp::BOR | IrOp::BXOR)
+            {
+                let inner = cx.ir.ins(a);
+                let alu_op = match inner.op() {
+                    IrOp::BAND => Alu::And,
+                    IrOp::BOR => Alu::Or,
+                    _ => Alu::Xor,
+                };
+                let (mut lhs, mut rhs) = (inner.ref1(), inner.ref2());
+                if swap_ops(cx, lhs, rhs) {
+                    core::mem::swap(&mut lhs, &mut rhs);
+                }
+                let right = if let Some(k) = konst(cx.ir, rhs) {
+                    Src::Imm(k as i32)
+                } else {
+                    gpr_src(cx, rhs, GPRS.without(dst), false)?
+                };
+                match right {
+                    Src::Reg(reg) => cx.be.e.alu_rr(alu_op, Width::W32, gpr(dst), gpr(reg)),
+                    Src::Mem(mem) => cx.be.e.alu_rm(alu_op, Width::W32, gpr(dst), mem),
+                    Src::Imm(k) => cx.be.e.alu_ri(alu_op, Width::W32, gpr(dst), k),
+                }
+                return cx.left(dst, lhs);
+            }
             let src = cx.alloc1(a, GPRS)?;
             cx.be.e.mov_rr(Width::W32, gpr(dst), gpr(src));
             Ok(())

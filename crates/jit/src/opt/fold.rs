@@ -236,6 +236,7 @@ fold_rules! {
     (MIN, MIN, any) => reassoc_dup_minmax;
     (MAX, MAX, any) => reassoc_dup_minmax;
     (CONV, CONV, any) => conv_conv;
+    (CONV, any, any) => conv_width;
 
     // ── boxing and type guards ──────────────────────────────────────────────────────
     (UNBOX, BOX, any) => unbox_box;
@@ -774,7 +775,7 @@ fn eval_conv(mode: u16, a: u64) -> Eval {
             }
         }
         (5, 16) => Eval::Val(int_payload(a) as u64),
-        (16, 5) => checked(int_raw(a as i64)),
+        (16..=20, 5) => checked(int_raw(a as i64)),
         (16, 6) => Eval::Val(fr(a as i64 as f64)),
         (17..=20, 16) => Eval::Val(a),
         (16, 17) => Eval::Val(a as i32 as i64 as u64),
@@ -1449,6 +1450,118 @@ fn reassoc_dup_minmax(cx: &mut Fold<'_>) -> Fx {
     }
 }
 
+/// Signed and unsigned width facts known about an `i64` IR value without crossing `PHI`s.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WidthFact {
+    /// No width bound known.
+    None,
+    /// Value is already sign-extended from 32 bits (`i32::MIN..=i32::MAX`).
+    I32,
+    /// Value is already zero-extended from 32 bits (`0..=u32::MAX`).
+    U32,
+    /// Value is in `0..=i32::MAX` (fits both signed and unsigned 32-bit without changing bits).
+    U31,
+}
+
+impl WidthFact {
+    /// True when the value already fits in an immediate 47-bit signed `int`.
+    const fn fits_int(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// True when sign-extending the low 32 bits is an identity.
+    const fn is_i32(self) -> bool {
+        matches!(self, Self::I32 | Self::U31)
+    }
+
+    /// True when zero-extending the low 32 bits is an identity.
+    const fn is_u32(self) -> bool {
+        matches!(self, Self::U32 | Self::U31)
+    }
+
+    /// Meet for bitwise `&`/`|`/`^` of two values with facts `a` and `b`.
+    const fn bitwise(op: IrOp, a: Self, b: Self) -> Self {
+        match (op, a, b) {
+            // Bitwise AND with a u31 clears bit 31 and all upper bits.
+            (IrOp::BAND, Self::U31, _) | (IrOp::BAND, _, Self::U31) => Self::U31,
+            // Bitwise AND with a u32 clears bits 32..63; with two u32s it stays u32.
+            (IrOp::BAND, Self::U32, _) | (IrOp::BAND, _, Self::U32) => Self::U32,
+            // Closed on u31 and u32 for OR/XOR; closed on i32 for AND/OR/XOR.
+            (_, Self::U31, Self::U31) => Self::U31,
+            (IrOp::BOR | IrOp::BXOR, Self::U32 | Self::U31, Self::U32 | Self::U31) => Self::U32,
+            (_, Self::I32 | Self::U31, Self::I32 | Self::U31) => Self::I32,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Computes a conservative width fact for an `i64` ref `r` (bounded recursion; never looks
+/// through a `PHI`-flagged instruction).
+fn i64_width(buf: &IrBuf, r: IrRef, depth: u8) -> WidthFact {
+    if let Some(raw) = buf.const_raw(r) {
+        let v = raw as i64;
+        if (0..=i64::from(i32::MAX)).contains(&v) {
+            return WidthFact::U31;
+        }
+        if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&v) {
+            return WidthFact::I32;
+        }
+        if (0..=i64::from(u32::MAX)).contains(&v) {
+            return WidthFact::U32;
+        }
+        return WidthFact::None;
+    }
+    if depth == 0 || r < IrRef::FIRST {
+        return WidthFact::None;
+    }
+    let ins = buf.ins(r);
+    if ins.t.is_phi() || ins.t.base() != IrType::I64 {
+        return WidthFact::None;
+    }
+    match ins.op() {
+        IrOp::CONV => match conv_src(ins.op2).base() {
+            IrType::I32 => WidthFact::I32,
+            IrType::U32 => WidthFact::U32,
+            IrType::U16 | IrType::U8 => WidthFact::U31,
+            _ => WidthFact::None,
+        },
+        IrOp::BNOT => match i64_width(buf, ins.ref1(), depth - 1) {
+            WidthFact::I32 | WidthFact::U31 => WidthFact::I32,
+            _ => WidthFact::None,
+        },
+        IrOp::BAND | IrOp::BOR | IrOp::BXOR => {
+            let a = i64_width(buf, ins.ref1(), depth - 1);
+            let b = i64_width(buf, ins.ref2(), depth - 1);
+            WidthFact::bitwise(ins.op(), a, b)
+        }
+        IrOp::BSHR => {
+            let a = i64_width(buf, ins.ref1(), depth - 1);
+            let k = buf.const_raw(ins.ref2()).map(|k| k & 63);
+            match (a, k) {
+                (WidthFact::U31, _) => WidthFact::U31,
+                (WidthFact::U32, Some(k)) if k >= 1 => WidthFact::U31,
+                (WidthFact::U32, _) => WidthFact::U32,
+                (_, Some(k)) if k >= 33 => WidthFact::U31,
+                (_, Some(32)) => WidthFact::U32,
+                _ => WidthFact::None,
+            }
+        }
+        IrOp::BSAR => {
+            let a = i64_width(buf, ins.ref1(), depth - 1);
+            let k = buf.const_raw(ins.ref2()).map(|k| k & 63);
+            match (a, k) {
+                (WidthFact::U31, _) => WidthFact::U31,
+                (WidthFact::I32, _) => WidthFact::I32,
+                (WidthFact::U32, Some(k)) if k >= 1 => WidthFact::U31,
+                (WidthFact::U32, _) => WidthFact::U32,
+                (_, Some(k)) if k >= 32 => WidthFact::I32,
+                _ => WidthFact::None,
+            }
+        }
+        _ => WidthFact::None,
+    }
+}
+
 /// Chains of conversions that give back the value or a single conversion.
 fn conv_conv(cx: &mut Fold<'_>) -> Fx {
     if cx.is_phi(cx.a()) {
@@ -1463,11 +1576,56 @@ fn conv_conv(cx: &mut Fold<'_>) -> Fx {
         (IrType::INT, IrType::FLT, IrType::INT),
         (IrType::I32, IrType::I64, IrType::I32),
         (IrType::U32, IrType::I64, IrType::U32),
+        (IrType::U16, IrType::I64, IrType::U16),
+        (IrType::U8, IrType::I64, IrType::U8),
     ];
     for (src, mid, dst) in identity {
         if inner == conv_mode(src, mid) && outer == conv_mode(mid, dst) {
             return Fx::Ref(x);
         }
+    }
+    // `CONV narrow.i64 x` followed by `CONV i64.int`: every `i32`/`u32`/`u16`/`u8` fits
+    // the 47-bit signed `int`, so `CONV narrow.int` is unguarded and skips the `i64` roundtrip.
+    if matches!(
+        conv_src(inner).base(),
+        IrType::I32 | IrType::U32 | IrType::U16 | IrType::U8
+    ) && conv_dst(inner).base() == IrType::I64
+        && outer == conv_mode(IrType::I64, IrType::INT)
+    {
+        let src = conv_src(inner).base();
+        cx.ins.t = IrType::INT;
+        return cx.set(IrOp::CONV, x.0, conv_mode(src, IrType::INT));
+    }
+    // `CONV int.i64 (CONV narrow.int x) ==> CONV narrow.i64 x`: every narrow int fits in `int`
+    // without loss, so the intermediate shifted-`int` representation is redundant.
+    if matches!(
+        conv_src(inner).base(),
+        IrType::I32 | IrType::U32 | IrType::U16 | IrType::U8
+    ) && conv_dst(inner).base() == IrType::INT
+        && outer == conv_mode(IrType::INT, IrType::I64)
+    {
+        let src = conv_src(inner).base();
+        cx.ins.t = IrType::I64;
+        return cx.set(IrOp::CONV, x.0, conv_mode(src, IrType::I64));
+    }
+    // Truncating an `i64` widened from `i32`/`u32` to the opposite 32-bit type only depends on
+    // the low 32 bits, so bypass an earlier `i64 -> i32/u32 -> i64` extension if `x` came from
+    // `CONV i64 -> i32/u32`.
+    if inner == conv_mode(IrType::I32, IrType::I64) && outer == conv_mode(IrType::I64, IrType::U32)
+        && !cx.is_phi(x)
+        && !x.is_const()
+        && cx.buf.op(x) == IrOp::CONV
+        && cx.buf.ins(x).op2 == conv_mode(IrType::I64, IrType::I32)
+    {
+        return cx.set(IrOp::CONV, cx.buf.ins(x).op1, outer);
+    }
+    if inner == conv_mode(IrType::U32, IrType::I64) && outer == conv_mode(IrType::I64, IrType::I32)
+        && !cx.is_phi(x)
+        && !x.is_const()
+        && cx.buf.op(x) == IrOp::CONV
+        && cx.buf.ins(x).op2 == conv_mode(IrType::I64, IrType::U32)
+    {
+        return cx.set(IrOp::CONV, cx.buf.ins(x).op1, outer);
     }
     let shortened = [
         (IrType::INT, IrType::I64, IrType::FLT),
@@ -1476,6 +1634,45 @@ fn conv_conv(cx: &mut Fold<'_>) -> Fx {
     for (src, mid, dst) in shortened {
         if inner == conv_mode(src, mid) && outer == conv_mode(mid, dst) {
             return cx.set(IrOp::CONV, x.0, conv_mode(src, dst));
+        }
+    }
+    Fx::Next
+}
+
+/// Width-based `CONV` folds:
+/// - Drop the range guard on `CONV i64.int` when the operand is provably within 32-bit signed
+///   or unsigned range (every such value fits the 47-bit signed immediate `int`).
+/// - Drop redundant `CONV i32.i64 (CONV i64.i32 x)` / `CONV u32.i64 (CONV i64.u32 x)` when `x`
+///   is already known to be sign-/zero-extended from 32 bits.
+fn conv_width(cx: &mut Fold<'_>) -> Fx {
+    if cx.is_phi(cx.a()) {
+        return Fx::Next;
+    }
+    let mode = cx.ins.op2;
+    if mode == conv_mode(IrType::I64, IrType::INT) && cx.ins.t.is_guard() {
+        if i64_width(cx.buf, cx.a(), 4).fits_int() {
+            cx.ins.t = cx.ins.t.without(IrType::GUARD);
+            return Fx::Retry;
+        }
+    }
+    if mode == conv_mode(IrType::I32, IrType::I64) {
+        let inner = cx.left();
+        if inner.op() == IrOp::CONV
+            && inner.op2 == conv_mode(IrType::I64, IrType::I32)
+            && !cx.is_phi(inner.ref1())
+            && i64_width(cx.buf, inner.ref1(), 4).is_i32()
+        {
+            return Fx::Ref(inner.ref1());
+        }
+    }
+    if mode == conv_mode(IrType::U32, IrType::I64) {
+        let inner = cx.left();
+        if inner.op() == IrOp::CONV
+            && inner.op2 == conv_mode(IrType::I64, IrType::U32)
+            && !cx.is_phi(inner.ref1())
+            && i64_width(cx.buf, inner.ref1(), 4).is_u32()
+        {
+            return Fx::Ref(inner.ref1());
         }
     }
     Fx::Next

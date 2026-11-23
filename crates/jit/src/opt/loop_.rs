@@ -398,6 +398,9 @@ fn unroll(
     // `(box, alloc)`: a body `UNBOX` of the carried `BOX alloc` taken as the carried `alloc`
     // ([`carried_unbox`]), checked once the body is complete.
     let mut carried: Vec<(IrRef, IrRef)> = Vec::new();
+    // `(int_val, raw)`: a body `CONV int.i64` of a carried `CONV raw.int` taken as the
+    // carried `i64` ([`carried_int_i64`]), checked once the body is complete.
+    let mut carried_raw: Vec<(IrRef, IrRef)> = Vec::new();
     for ins in IrRef::FIRST.0..invar.0 {
         while osnap < nsnap - 1 && buf.snaps()[osnap].ins.0 <= ins {
             // After a `CALLG` the frame in memory is current: a snapshot there lists what the
@@ -468,6 +471,9 @@ fn unroll(
             if let Some(alloc) = carried_unbox(buf, invar, (op, t), op1, op2) {
                 carried.push((IrRef(op1), alloc));
                 alloc
+            } else if let Some(raw) = carried_int_i64(buf, invar, (op, t), op1, op2) {
+                carried_raw.push((IrRef(op1), raw));
+                raw
             } else if unforwarded.contains(&ins) {
                 // Over the cap with it forwarded (module docs, 6): the load itself, which
                 // reads what the previous iteration stored.
@@ -526,6 +532,24 @@ fn unroll(
             && next_alloc > invar
             && is_alloc(buf.op(next_alloc));
         if !boxes {
+            return Err(LoopError::CarriedBox);
+        }
+    }
+    for &(int_val, raw) in &carried_raw {
+        let (next_int, next_raw) = (IrRef(state.sub(int_val.0)), IrRef(state.sub(raw.0)));
+        let ins = buf.ins(next_int);
+        let matches = next_int > invar
+            && next_raw > invar
+            && ins.op() == IrOp::CONV
+            && crate::ir::ops::conv_dst(ins.op2).base() == IrType::INT
+            && (ins.ref1() == next_raw
+                || (!next_raw.is_const()
+                    && buf.op(next_raw) == IrOp::CONV
+                    && buf.ins(next_raw).ref1() == ins.ref1()
+                    && crate::ir::ops::conv_src(buf.ins(next_raw).op2).base()
+                        == crate::ir::ops::conv_src(ins.op2).base()
+                    && crate::ir::ops::conv_dst(buf.ins(next_raw).op2).base() == IrType::I64));
+        if !matches {
             return Err(LoopError::CarriedBox);
         }
     }
@@ -609,6 +633,57 @@ fn image_carried(buf: &IrBuf, state: &Unroll) -> Vec<IrRef> {
 /// first iteration `p` boxes `a`, in later ones the previous body copy of `p` boxes the body
 /// copy of `a` (checked when the body is complete). The unbox's type guard holds on a box
 /// of an allocation of its type.
+/// The carried `i64` a body `CONV int.i64` of a carried `CONV raw.int` reads: if `p` is a
+/// pre-roll `CONV raw.int` with the `PHI` flag where `raw` is an `i64` (or `CONV narrow.i64`
+/// of the same narrow operand), carrying `raw` directly avoids shifting `<< 17` and `>> 17`
+/// across every loop iteration. Checked once the body is complete (analogous to
+/// [`carried_unbox`]).
+fn carried_int_i64(
+    buf: &IrBuf,
+    invar: IrRef,
+    (op, t): (IrOp, IrType),
+    op1: u16,
+    op2: u16,
+) -> Option<IrRef> {
+    use crate::ir::ops::{conv_dst, conv_mode, conv_src};
+    let int_val = IrRef(op1);
+    if op != IrOp::CONV
+        || t.base() != IrType::I64
+        || op2 != conv_mode(IrType::INT, IrType::I64)
+        || int_val.is_const()
+        || int_val >= invar
+        || int_val < IrRef::FIRST
+    {
+        return None;
+    }
+    if !has(buf, int_val, IrType::PHI) || buf.op(int_val) != IrOp::CONV {
+        return None;
+    }
+    let ins = buf.ins(int_val);
+    if ins.t.is_guard() || conv_dst(ins.op2).base() != IrType::INT {
+        return None;
+    }
+    let src = ins.ref1();
+    if src.is_const() || src >= invar || src < IrRef::FIRST {
+        return None;
+    }
+    let src_ty = conv_src(ins.op2).base();
+    if src_ty == IrType::I64 {
+        return Some(src);
+    }
+    if matches!(src_ty, IrType::I32 | IrType::U32 | IrType::U16 | IrType::U8) {
+        let wide_mode = conv_mode(src_ty, IrType::I64);
+        for raw in (src.0 + 1)..invar.0 {
+            let cand = IrRef(raw);
+            let c = buf.ins(cand);
+            if c.op() == IrOp::CONV && c.op1 == src.0 && c.op2 == wide_mode {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 fn carried_unbox(
     buf: &IrBuf,
     invar: IrRef,

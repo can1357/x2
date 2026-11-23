@@ -582,7 +582,7 @@ pub const fn conv_guard(mode: u16) -> Option<bool> {
     }
     let (src, dst) = (conv_src(mode).0, conv_dst(mode).0);
     match (src, dst) {
-        (5 | 16, 6) | (4, 5) | (5 | 17..=20, 16) | (16, 17..=20) => Some(false),
+        (5 | 16, 6) | (4 | 17..=20, 5) | (5 | 17..=20, 16) | (16, 17..=20) => Some(false),
         (6 | 16, 5) => Some(true),
         _ => None,
     }

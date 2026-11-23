@@ -1089,7 +1089,11 @@ impl Machine<'_> {
             IrOp::PSHL => py_shl(int_payload(a), b as i64),
             IrOp::PSAR if i64t => wide(py_sar(a as i64, b as i64)),
             IrOp::PSAR => py_sar(int_payload(a), b as i64).and_then(int_raw),
-            IrOp::CONV => Self::conv(r, ins.op2, a)?,
+            IrOp::CONV => match Self::conv(r, ins.op2, a)? {
+                Some(raw) => Some(raw),
+                None if ins.t.is_guard() => None,
+                None => return Err(error(r, "unguarded CONV out of range")),
+            },
             IrOp::BOX => Some(self.boxed(ins.ref1())?),
             IrOp::UNBOX => match unbox_bits(t, a, ins.op2 == UNBOX_INTS) {
                 Some(raw) => Some(raw),
@@ -1121,7 +1125,7 @@ impl Machine<'_> {
                 }
             }
             (5, 16) => Some(int_payload(a) as u64),
-            (16, 5) => int_raw(a as i64),
+            (16..=20, 5) => int_raw(a as i64),
             (16, 6) => Some(fr(a as i64 as f64)),
             (17..=20, 16) => Some(a),
             (16, 17) => Some(a as i32 as i64 as u64),

@@ -1005,7 +1005,9 @@ impl Checker<'_> {
         ensure(ins.t.base() == conv_dst(ins.op2), || {
             "CONV result type".to_owned()
         })?;
-        ensure(ins.t.is_guard() == guard, || {
+        let optional_guard =
+            conv_src(ins.op2) == IrType::I64 && conv_dst(ins.op2) == IrType::INT;
+        ensure(optional_guard || ins.t.is_guard() == guard, || {
             (if guard {
                 "CONV needs the guard bit"
             } else {
