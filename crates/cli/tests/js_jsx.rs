@@ -119,7 +119,7 @@ fn expect_error(scratch: &Scratch, script: &str, message: &str) {
 }
 
 /// Elements of every kind, in a `.tsx` file that also has generic arrows and function types.
-const APP: &str = r#"const show = (value: unknown) => console.log(JSON.stringify(value));
+const APP: &str = r##"const show = (value: unknown) => console.log(JSON.stringify(value));
 function Button(props: { label: string }) { return props.label; }
 const x = 1;
 const rest = { title: "t" };
@@ -139,7 +139,7 @@ show(new Widget().render());
 const id = <T,>(value: T) => value;
 type Render = <P>(props: P) => P;
 show(id(<br />));
-"#;
+"##;
 
 #[test]
 fn automatic_runtime_development() {

@@ -275,6 +275,8 @@ fn python_starred_unpacking_traces() {
     same_everywhere(program, "2039997\n");
     let listing = ir_listing(program);
     assert!(!listing.contains("CALLG"), "a generic step:\n{listing}");
+}
+
 /// Word arithmetic inside a callee, exits across the word boundary, and wide comparisons.
 #[test]
 fn javascript_bigint_words_stay_in_traces() {
@@ -299,6 +301,7 @@ fn python_wide_integer_division_and_power_stay_in_traces() {
     same_everywhere(program, "(893.75, 1950)\n");
     let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-dump=asm"], program);
     assert!(listing.contains("call:num_arith") && !listing.contains(" CALLG "), "{listing}");
+}
 
 /// The `--jit-dump=asm` listing sections of the traces recorded in function `name`.
 fn traces_in<'a>(listing: &'a str, name: &str) -> Vec<&'a str> {

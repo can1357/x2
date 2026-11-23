@@ -1555,6 +1555,9 @@ mod tests {
     /// roots that kept it alive if it was not.
     #[inline(never)]
     fn assert_reclaimed(fixture: &Fixture, hidden: usize) {
+        #[cfg(not(debug_assertions))]
+        let retainers: [String; 0] = [];
+        #[cfg(debug_assertions)]
         let retainers: Vec<String> = fixture
             .heap
             .conservative_hits
@@ -3601,6 +3604,7 @@ mod tests {
         let floor_local = black_box(0_u8);
         let floor = &raw const floor_local;
         collect_with_floor_below(&mut fixture, floor);
+        #[cfg(debug_assertions)]
         for hit in &fixture.heap.conservative_hits {
             assert!(
                 hit.register || hit.location >= floor.addr(),
