@@ -57,18 +57,59 @@ pub fn sub_from(b: &[u64], out: &mut [u64], len: usize) -> usize {
     b.len()
 }
 
+/// Writes `a * word` without reading the destination.
+#[inline]
+pub fn mul_word(a: &[u64], word: u64, dest: &mut [u64]) -> usize {
+    let carry = if word.is_power_of_two() {
+        let shift = word.trailing_zeros();
+        let mut carry = 0;
+        for (dest, &limb) in dest.iter_mut().zip(a) {
+            *dest = (limb << shift) | carry;
+            carry = limb.unbounded_shr(64 - shift);
+        }
+        carry
+    } else {
+        let mut carry = 0_u128;
+        for (dest, &limb) in dest.iter_mut().zip(a) {
+            let product = u128::from(limb) * u128::from(word) + carry;
+            *dest = product as u64;
+            carry = product >> 64;
+        }
+        carry as u64
+    };
+    dest[a.len()] = carry;
+    a.len() + usize::from(carry != 0)
+}
+
 /// Multiplies normalized magnitudes into zeroed caller-provided scratch.
 pub fn mul(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
+    if let &[factor] = b {
+        return mul_word(a, factor, out);
+    }
+    // Tile each row into a fixed number of limbs so LLVM can unroll the multiply-add
+    // carry chain even when operand lengths are not compile-time constants.
+    #[inline(always)]
+    fn mac(digit: &mut u64, factor: u64, word: u64, carry: &mut u128) {
+        let sum = u128::from(factor) * u128::from(word) + u128::from(*digit) + *carry;
+        *digit = sum as u64;
+        *carry = sum >> 64;
+    }
+    let (blocks, tail) = a.as_chunks::<4>();
     for (offset, &factor) in b.iter().enumerate() {
         let span = &mut out[offset..=offset + a.len()];
         let mut carry = 0;
-        for (digit, &word) in span.iter_mut().zip(a) {
-            let sum = u128::from(factor) * u128::from(word) + u128::from(*digit) + carry;
-            *digit = sum as u64;
-            carry = sum >> 64;
+        let (digits, top) = span.split_at_mut(a.len());
+        let (dest, rest) = digits.as_chunks_mut::<4>();
+        for (dest, block) in dest.iter_mut().zip(blocks) {
+            for i in 0..4 {
+                mac(&mut dest[i], factor, block[i], &mut carry);
+            }
         }
-        span[a.len()] = carry as u64;
+        for (digit, &word) in rest.iter_mut().zip(tail) {
+            mac(digit, factor, word, &mut carry);
+        }
+        top[0] = carry as u64;
     }
     a.len() + b.len()
 }
@@ -162,12 +203,8 @@ pub fn wide_square(n: &BigUint) -> BigUint {
     }
 }
 
-/// Unsigned remainder of two inline magnitudes, writing only the divisor-width result.
+/// Unsigned remainder of two inline magnitudes (`a > b > 0`) into divisor-width storage.
 pub fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
-    if order(a, b).is_lt() {
-        out[..a.len()].copy_from_slice(a);
-        return a.len();
-    }
     if let &[word] = b {
         let word = u128::from(word);
         out[0] = a

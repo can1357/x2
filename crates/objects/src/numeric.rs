@@ -112,22 +112,30 @@ pub fn binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
             _ => {}
         }
     }
-    integer_op(rt, int::Output::Python, op, a, b, false)
+    integer_op::<false>(rt, int::Output::Python, op, a, b)
 }
 
-/// Exact integer operators shared by the two language frontends. `truncate` selects
-/// ECMAScript division/remainder (toward zero) rather than Python's floor convention.
-pub fn integer_op(rt: &mut Rt, out: int::Output, op: BinOp, a: Value, b: Value, truncate: bool) -> PyResult<Value> {
+/// Exact integer operation returning a boxed primitive, with division truncated toward
+/// zero. The same kernel implements Python's canonical int with flooring division.
+pub fn truncating_integer_op(
+    rt: &mut Rt, ty: crate::Gc<crate::Type>, op: BinOp, a: Value, b: Value,
+) -> PyResult<Value> {
+    integer_op::<true>(rt, int::Output::Js(ty), op, a, b)
+}
+
+fn integer_op<const TRUNCATE: bool>(
+    rt: &mut Rt, out: int::Output, op: BinOp, a: Value, b: Value,
+) -> PyResult<Value> {
     if let Some(x) = int::operand_small(a)
         && let Some(y) = int::operand_small(b)
-        && let Some(result) = small_op(rt, out, op, x, y, truncate)
+        && let Some(result) = small_op::<TRUNCATE>(rt, out, op, x, y)
     {
         return result;
     }
     if op == BinOp::MatMul {
         return Err(unsupported(rt, op, a, b));
     }
-    if let Some(result) = medium_binary(rt, out, op, a, b, truncate) {
+    if let Some(result) = medium_binary::<TRUNCATE>(rt, out, op, a, b) {
         return result;
     }
     if op == BinOp::Mul && a == b {
@@ -140,7 +148,7 @@ pub fn integer_op(rt: &mut Rt, out: int::Output, op: BinOp, a: Value, b: Value, 
             return int::with_big(a, |x| {
                 let negative = (x.sign() == Sign::Minus) != (divisor < 0);
                 let mut q = x.magnitude() >> shift;
-                if !truncate && negative && x.trailing_zeros().is_some_and(|zeros| zeros < u64::from(shift)) {
+                if !TRUNCATE && negative && x.trailing_zeros().is_some_and(|zeros| zeros < u64::from(shift)) {
                     q += 1_u32;
                 }
                 out.big(rt, Integer::from_biguint(if negative { Sign::Minus } else { Sign::Plus }, q))
@@ -163,15 +171,38 @@ pub fn integer_op(rt: &mut Rt, out: int::Output, op: BinOp, a: Value, b: Value, 
             };
         }
     }
-    int::with_big(a, |x| int::with_big(b, |y| integer_binary(rt, out, op, a, x, y, truncate)))
+    int::with_big(a, |x| int::with_big(b, |y| integer_binary(rt, out, op, a, x, y, TRUNCATE)))
 }
 
 /// `+`, `-`, `*`, `//`, `%` and `** 2` on exact ints whose digits are inline: the result is
 /// computed straight into the one Python integer allocated (`int::from_fill`). `None` for
 /// other operators and for wide operands.
-fn medium_binary(rt: &mut Rt, out: int::Output, op: BinOp, left: Value, right: Value, truncate: bool) -> Option<PyResult<Value>> {
+fn medium_binary<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp, left: Value, right: Value) -> Option<PyResult<Value>> {
     use int::magnitude::{add, mul, order, quotient, remainder, sub, sub_from};
 
+    // Multiplication by a single native word needs neither a second limb view nor a
+    // schoolbook matrix. Powers of two are a shift of the magnitude, independent of sign.
+    if op == BinOp::Mul && (left.is_int_or_bool() || right.is_int_or_bool()) {
+        let (scalar, other) = if right.is_int_or_bool() {
+            (right.as_int(), left)
+        } else {
+            (left.as_int(), right)
+        };
+        let mut low = [0; 2];
+        let (neg, words) = int::limbs(&other, &mut low)?;
+        match scalar {
+            0 => return Some(out.word(rt, 0)),
+            1 => return Some(out.convert(rt, other)),
+            _ => {}
+        }
+        let negative = neg != (scalar < 0);
+        let ty = match out { int::Output::Python => rt.ty(crate::BuiltinType::Int), int::Output::Js(ty) => ty };
+        let result = int::from_fill::<TRUNCATE>(rt, ty, negative, words.len() + 1, |dest| {
+            int::magnitude::mul_word(words, scalar.unsigned_abs(), dest)
+        });
+        black_box(other);
+        return Some(result);
+    }
     let (op, square) = match op {
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod => (op, false),
         BinOp::Pow if right == Value::int(2)? => (BinOp::Mul, true),
@@ -200,26 +231,40 @@ fn medium_binary(rt: &mut Rt, out: int::Output, op: BinOp, left: Value, right: V
             let negative = neg_a != neg_b;
             if order(a, b).is_lt() {
                 // `|left| < |right|`: 0, or -1 for a nonzero `left` of the other sign.
-                return Some(out.word(rt, -i128::from(!truncate && negative && !a.is_empty())));
+                return Some(out.word(rt, -i128::from(!TRUNCATE && negative && !a.is_empty())));
             }
             // Flooring a negative quotient adds one to its magnitude, which can carry.
-            let capacity = a.len() - b.len() + 1 + usize::from(!truncate && negative);
+            let capacity = a.len() - b.len() + 1 + usize::from(!TRUNCATE && negative);
             (op, a, b, negative, capacity)
         }
         _ => {
-            if (truncate || neg_a == neg_b) && order(a, b).is_lt() {
-                return Some(out.convert(rt, left));
+            match order(a, b) {
+                Ordering::Less if TRUNCATE || neg_a == neg_b || a.is_empty() => {
+                    return Some(out.convert(rt, left));
+                }
+                Ordering::Less => {
+                    let result = out.fill(rt, neg_b, b.len(), |dest| sub(b, a, dest));
+                    black_box((left, right));
+                    return Some(result);
+                }
+                Ordering::Equal => return Some(out.word(rt, 0)),
+                Ordering::Greater => {}
             }
-            (op, a, b, if truncate { neg_a } else { neg_b }, b.len())
+            (op, a, b, if TRUNCATE { neg_a } else { neg_b }, b.len())
         }
     };
-    let result = out.fill(rt, negative, capacity, |out| match op {
+    // Avoid an output-format branch in the fill loop and allocator. The type was chosen
+    // by the const-specialized caller, not inspected on either operand.
+    let ty = match out { int::Output::Python => rt.ty(crate::BuiltinType::Int), int::Output::Js(ty) => ty };
+    let result = int::from_fill::<TRUNCATE>(rt, ty, negative, capacity, |out| match op {
         BinOp::Add => add(a, b, out),
         BinOp::Sub => sub(a, b, out),
-        BinOp::Mul if square || left == right => int::magnitude::square(a, out),
+        // For small magnitudes the square's separate diagonal/carry pass costs more
+        // than it saves in cross-products. Use the ordinary product for those.
+        BinOp::Mul if a.len() > 8 && (square || left == right) => int::magnitude::square(a, out),
         BinOp::Mul => mul(a, b, out),
         BinOp::FloorDiv => {
-            if quotient(a, b, out) && !truncate && negative {
+            if quotient(a, b, out) && !TRUNCATE && negative {
                 for digit in out.iter_mut() {
                     let carry;
                     (*digit, carry) = digit.overflowing_add(1);
@@ -233,7 +278,7 @@ fn medium_binary(rt: &mut Rt, out: int::Output, op: BinOp, left: Value, right: V
         _ => {
             // Floor modulo: a nonzero remainder of operands with different signs is `b - r`.
             let len = remainder(a, b, out);
-            if !truncate && neg_a != neg_b && out[..len].iter().any(|&digit| digit != 0) {
+            if !TRUNCATE && neg_a != neg_b && out[..len].iter().any(|&digit| digit != 0) {
                 sub_from(b, out, len)
             } else {
                 len
@@ -249,11 +294,11 @@ fn medium_binary(rt: &mut Rt, out: int::Output, op: BinOp, left: Value, right: V
 /// overflow, true division, powers and every error case to the arbitrary-precision path.
 #[inline]
 pub fn small_binary(rt: &mut Rt, op: BinOp, x: i128, y: i128) -> Option<PyResult<Value>> {
-    small_op(rt, int::Output::Python, op, x, y, false)
+    small_op::<false>(rt, int::Output::Python, op, x, y)
 }
 
 #[inline]
-fn small_op(rt: &mut Rt, out: int::Output, op: BinOp, x: i128, y: i128, truncate: bool) -> Option<PyResult<Value>> {
+fn small_op<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp, x: i128, y: i128) -> Option<PyResult<Value>> {
     let value = match op {
         BinOp::Add => x.checked_add(y)?,
         BinOp::Sub => x.checked_sub(y)?,
@@ -275,7 +320,7 @@ fn small_op(rt: &mut Rt, out: int::Output, op: BinOp, x: i128, y: i128, truncate
         BinOp::FloorDiv | BinOp::Mod | BinOp::DivMod if y != 0 && (x != i128::MIN || y != -1) => {
             let mut q = x / y;
             let mut r = x % y;
-            if !truncate && r != 0 && (r < 0) != (y < 0) {
+            if !TRUNCATE && r != 0 && (r < 0) != (y < 0) {
                 q -= 1;
                 r += y;
             }

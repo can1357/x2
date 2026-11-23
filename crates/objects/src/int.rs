@@ -445,7 +445,7 @@ fn allocate_limbs(rt: &mut Rt, ty: Gc<Type>, negative: bool, words: &[u64]) -> P
 /// allowed. Within [`MEDIUM_LIMBS`] limbs `fill` computes straight into the new object,
 /// which is then trimmed, or reused in the `i128` form; it must not allocate.
 #[inline(always)]
-fn from_fill<const JS: bool>(
+pub(crate) fn from_fill<const JS: bool>(
     rt: &mut Rt,
     ty: Gc<Type>,
     negative: bool,

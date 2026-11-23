@@ -293,19 +293,19 @@ pub(super) fn arithmetic(
             "Cannot mix BigInt and other types, use explicit conversions",
         ));
     };
-    let out = output(rt)?;
+    let ty = registered(rt, &JS_BIGINT_TYPE)?;
     match op {
-        JS_OP_ADD => numeric::integer_op(rt, out, BinOp::Add, a, b, true),
-        JS_OP_SUB => numeric::integer_op(rt, out, BinOp::Sub, a, b, true),
-        JS_OP_MUL => numeric::integer_op(rt, out, BinOp::Mul, a, b, true),
-        JS_OP_BITAND => numeric::integer_op(rt, out, BinOp::And, a, b, true),
-        JS_OP_BITOR => numeric::integer_op(rt, out, BinOp::Or, a, b, true),
-        JS_OP_BITXOR => numeric::integer_op(rt, out, BinOp::Xor, a, b, true),
+        JS_OP_ADD => numeric::truncating_integer_op(rt, ty, BinOp::Add, a, b),
+        JS_OP_SUB => numeric::truncating_integer_op(rt, ty, BinOp::Sub, a, b),
+        JS_OP_MUL => numeric::truncating_integer_op(rt, ty, BinOp::Mul, a, b),
+        JS_OP_BITAND => numeric::truncating_integer_op(rt, ty, BinOp::And, a, b),
+        JS_OP_BITOR => numeric::truncating_integer_op(rt, ty, BinOp::Or, a, b),
+        JS_OP_BITXOR => numeric::truncating_integer_op(rt, ty, BinOp::Xor, a, b),
         JS_OP_DIV | JS_OP_MOD => {
             if is_zero(b) {
                 return Err(range_error(rt, "Division by zero"));
             }
-            numeric::integer_op(rt, out, if op == JS_OP_DIV { BinOp::FloorDiv } else { BinOp::Mod }, a, b, true)
+            numeric::truncating_integer_op(rt, ty, if op == JS_OP_DIV { BinOp::FloorDiv } else { BinOp::Mod }, a, b)
         }
         JS_OP_POW => {
             if int::is_negative(b) {
@@ -318,9 +318,9 @@ pub(super) fn arithmetic(
             {
                 return Err(range_error(rt, "Maximum BigInt size exceeded"));
             }
-            numeric::integer_op(rt, out, BinOp::Pow, a, b, true)
+            numeric::truncating_integer_op(rt, ty, BinOp::Pow, a, b)
         }
-        JS_OP_SHL | JS_OP_SHR => shift(rt, out, a, b, (op == JS_OP_SHL) != int::is_negative(b)),
+        JS_OP_SHL | JS_OP_SHR => shift(rt, ty, a, b, (op == JS_OP_SHL) != int::is_negative(b)),
         JS_OP_USHR => {
             return Err(type_error(
                 rt,
@@ -331,24 +331,23 @@ pub(super) fn arithmetic(
     }
 }
 
-fn shift(rt: &mut Rt, out: int::Output, a: Value, b: Value, left: bool) -> PyResult<Value> {
+fn shift(rt: &mut Rt, ty: Gc<objects::Type>, a: Value, b: Value, left: bool) -> PyResult<Value> {
     if is_zero(a) {
-        return out.convert(rt, a);
+        return int::Output::Js(ty).convert(rt, a);
     }
     let amount = int::operand_small(b).and_then(|n| i64::try_from(n).ok()).map_or(u64::MAX, i64::unsigned_abs);
     if !left && amount >= int::magnitude_bits(a) {
-        return out.convert(rt, int_value(if int::is_negative(a) { -1 } else { 0 }));
+        return int::Output::Js(ty).convert(rt, int_value(if int::is_negative(a) { -1 } else { 0 }));
     }
     if amount > MAX_BITS || (left && amount + int::magnitude_bits(a) > MAX_BITS) {
         return Err(range_error(rt, "Maximum BigInt size exceeded"));
     }
-    numeric::integer_op(
+    numeric::truncating_integer_op(
         rt,
-        out,
+        ty,
         if left { BinOp::LShift } else { BinOp::RShift },
         a,
         int_value(amount as i64),
-        true,
     )
 }
 
