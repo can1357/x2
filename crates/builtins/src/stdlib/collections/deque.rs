@@ -356,6 +356,9 @@ fn extend_end(rt: &mut Rt, this: Value, source: Value, end: End) -> PyResult<Val
     } else {
         source
     };
+    if let Some(result) = extend_exact(rt, this, source, end) {
+        return result;
+    }
     let iterator = container::iter(rt, source)?;
     while let Some(value) = container::next(rt, iterator)? {
         push(rt, this, value, end)?;
@@ -367,6 +370,31 @@ fn extend(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
 }
 fn extendleft(rt: &mut Rt, this: Value, source: Value) -> PyResult<Value> {
     extend_end(rt, this, source, End::Left)
+}
+
+fn trace_extend(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[source] = args else {
+        return None;
+    };
+    if !names.is_none() {
+        return None;
+    }
+    extend_exact(rt, this, source, End::Right)
+}
+
+fn extend_exact(rt: &mut Rt, this: Value, source: Value, end: End) -> Option<PyResult<Value>> {
+    let result = if let Some(items) = Gc::<tuple::Tuple>::exact(source) {
+        tuple::as_slice(&items)
+            .iter()
+            .try_for_each(|&item| push(rt, this, item, end).map(drop))
+    } else {
+        let items = Gc::<List>::exact(source).filter(|&items| !list::has_holes(items))?;
+        (0..list::len(items)).try_for_each(|index| {
+            let item = list::item_at(items, index).expect("unchanged list");
+            push(rt, this, item, end).map(drop)
+        })
+    };
+    Some(result.map(|()| Value::NONE))
 }
 
 fn len(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -945,7 +973,7 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("pop", NativeFn::NoArgs(pop)).with_trace(trace_pop),
     MethodDef::method("popleft", NativeFn::NoArgs(popleft)).with_trace(trace_popleft),
     MethodDef::method("clear", NativeFn::NoArgs(clear)),
-    MethodDef::method("extend", NativeFn::OneArg(extend)),
+    MethodDef::method("extend", NativeFn::OneArg(extend)).with_trace(trace_extend),
     MethodDef::method("extendleft", NativeFn::OneArg(extendleft)),
     MethodDef::method("reverse", NativeFn::NoArgs(reverse)),
     MethodDef::method(

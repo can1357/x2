@@ -12,7 +12,7 @@ use objects::buffer::{
     BufferAccess, BufferExport, BufferFlags, BufferProcs, ExportCounter, RawSliceMut,
 };
 use objects::{
-    ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, ValueCell, attribute,
+    ErrArg, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Type, TypeFlags, ValueCell, attribute,
     buffer, bytes, call, container, int, native, number, repr, slice, string, tuple, typeops,
 };
 use vm::{TypeKey, VmThread};
@@ -1002,6 +1002,9 @@ const fn cut_short(result: Option<usize>, written: usize) -> Result<usize, ()> {
 }
 
 fn read1(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(result) = read1_from_window(rt, this, args) {
+        return result;
+    }
     let n = read_size(rt, args, false)?;
     locked(rt, this, "read of closed file", true, |rt, this, window| {
         let n = if n < 0 { window.len() } else { n as usize };
@@ -1223,15 +1226,17 @@ fn release_view<R>(rt: &mut Rt, view: Value, result: PyResult<R>) -> PyResult<R>
     result
 }
 
-/// The stream for a window-only fast path: initialized over an exact `FileIO` (whose closed
-/// check runs no Python, so skipping it where the general path would pass is unobservable)
-/// and its lock free. `None` sends the call down the general path, which reports every error.
+/// Takes a free window lock when the raw stream's closed check cannot run Python.
+/// Reads may consume buffered data even if the raw stream has since been closed.
 fn fast_stream<'a>(rt: &mut Rt, this: &'a Value) -> Option<(&'a Buffered, NativeGuard<'a>)> {
     let s = native::get::<Buffered>(this)?;
-    if !s.initialized.get() || !s.raw_file.get() {
+    if !s.initialized.get() {
         return None;
     }
     let guard = s.lock.try_lock(rt)?;
+    if !s.raw_file.get() && raw_base_closed(rt, s.raw.get()).is_none() {
+        return None;
+    }
     Some((s, guard))
 }
 
@@ -1253,6 +1258,28 @@ fn read_from_window(rt: &mut Rt, this: Value, args: &[Value]) -> Option<PyResult
     if n > available {
         return None;
     }
+    copy_window_bytes(rt, &this, s, pos, n)
+}
+
+fn read1_from_window(rt: &mut Rt, this: Value, args: &[Value]) -> Option<PyResult<Value>> {
+    let limit = match args.first() {
+        None => -1,
+        Some(arg) if arg.is_int() => arg.as_int(),
+        Some(_) => return None,
+    };
+    let (s, _lock) = fast_stream(rt, &this)?;
+    let (pos, available) = ahead_span(s)?;
+    let n = usize::try_from(limit).map_or(available, |limit| limit.min(available));
+    copy_window_bytes(rt, &this, s, pos, n)
+}
+
+fn copy_window_bytes(
+    rt: &mut Rt,
+    this: &Value,
+    s: &Buffered,
+    pos: usize,
+    n: usize,
+) -> Option<PyResult<Value>> {
     let window = s.buffer.borrow();
     let data = window.get(pos..pos + n)?;
     let result = bytes::from_bytes(rt, data);
@@ -1260,7 +1287,7 @@ fn read_from_window(rt: &mut Rt, this: Value, args: &[Value]) -> Option<PyResult
     if result.is_ok() {
         s.pos.set(pos + n);
     }
-    black_box(this);
+    black_box(*this);
     Some(result)
 }
 
@@ -1360,7 +1387,7 @@ fn plain_source(rt: &Rt, source: Value) -> Option<*const [u8]> {
 fn write_to_window(rt: &mut Rt, this: Value, source: Value) -> Option<PyResult<Value>> {
     let data = plain_source(rt, source)?;
     let (s, _lock) = fast_stream(rt, &this)?;
-    if !s.live.get() || super::file::known_closed(s.raw.get()) {
+    if !s.raw_file.get() || !s.live.get() || super::file::known_closed(s.raw.get()) {
         return None;
     }
     let mut window = s.buffer.try_borrow_mut().ok()?;
@@ -1897,7 +1924,19 @@ fn detach(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(raw)
 }
 
-/// The native `closed` properties are data descriptors on immutable classes.
+/// A plain IOBase subclass (for example SocketIO) with its inherited closed flag.
+/// Recheck the descriptor on each use: a subclass can change its attribute access.
+fn raw_base_closed(rt: &mut Rt, raw: Value) -> Option<Value> {
+    if !super::base::is_plain(raw) {
+        return None;
+    }
+    let name = Gc::<string::Str>::downcast(rt.name(Name::Closed)).expect("interned name");
+    let owner = ty(rt, &super::IO_BASE);
+    super::reads_native_closed(rt, raw, name, owner).then(|| {
+        Value::from_bool(rt.fields(raw).expect("I/O fields").get(1) == Value::TRUE)
+    })
+}
+
 fn raw_closed(rt: &mut Rt, raw: Value) -> PyResult<Value> {
     // SAFETY: built-in I/O entry points run with the Rt embedded in a VmThread.
     let vm = unsafe { VmThread::from_rt(rt) };
@@ -1905,8 +1944,10 @@ fn raw_closed(rt: &mut Rt, raw: Value) -> PyResult<Value> {
         super::memory::bytes_closed(rt, raw)
     } else if vm.is_registered_exact(raw, &super::FILE_IO) {
         super::file::closed(rt, raw)
+    } else if let Some(closed) = raw_base_closed(rt, raw) {
+        Ok(closed)
     } else {
-        getattr(rt, raw, "closed")
+        attribute::getattr(rt, raw, rt.name(Name::Closed))
     }
 }
 
@@ -2257,12 +2298,58 @@ const READLINE: NativeFn = NativeFn::Positional {
     f: readline_entry,
 };
 
+fn trace_window(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+    read: fn(&mut Rt, Value, &[Value]) -> Option<PyResult<Value>>,
+) -> Option<PyResult<Value>> {
+    if !names.is_none() || args.len() > 1 {
+        return None;
+    }
+    read(rt, this, args)
+}
+
+/// Classify an empty or user-defined window before committing a trace to the leaf.
+fn probe_read_window(rt: &mut Rt, this: Value) -> Option<usize> {
+    let s = native::get::<Buffered>(&this)?;
+    if !s.initialized.get() || !s.lock.is_free() {
+        return None;
+    }
+    let (_, available) = ahead_span(s)?;
+    (s.raw_file.get() || raw_base_closed(rt, s.raw.get()).is_some()).then_some(available)
+}
+
 static READER_METHODS: &[MethodDef] = buffered_methods!(
     MethodDef::method("readable", io_noargs!(Buffered, readable)),
-    MethodDef::method("read", READ),
-    MethodDef::method("read1", io_positional!(Buffered, 0, 1, read1)),
+    MethodDef::method("read", READ)
+        .with_trace(|rt, this, args, names| trace_window(rt, this, args, names, read_from_window))
+        .with_probe(|rt, this, args, names| {
+            let &[n] = args else {
+                return false;
+            };
+            names.is_none()
+                && n.is_int()
+                && usize::try_from(n.as_int()).is_ok_and(|n| {
+                    probe_read_window(rt, this).is_some_and(|available| n <= available)
+                })
+        }),
+    MethodDef::method("read1", io_positional!(Buffered, 0, 1, read1))
+        .with_trace(|rt, this, args, names| trace_window(rt, this, args, names, read1_from_window))
+        .with_probe(|rt, this, args, names| {
+            names.is_none()
+                && (args.is_empty() || matches!(args, [n] if n.is_int()))
+                && probe_read_window(rt, this).is_some()
+        }),
     MethodDef::method("peek", io_positional!(Buffered, 0, 1, peek)),
-    MethodDef::method("readline", READLINE),
+    MethodDef::method("readline", READLINE)
+        .with_trace(|rt, this, args, names| trace_window(rt, this, args, names, readline_from_window))
+        .with_probe(|rt, this, args, names| {
+            names.is_none()
+                && (args.is_empty() || matches!(args, [n] if n.is_int() || n.is_none()))
+                && probe_read_window(rt, this).is_some()
+        }),
     MethodDef::method("__next__", NativeFn::NoArgs(next_entry)),
     MethodDef::method("readinto", NativeFn::OneArg(readinto_entry)),
     MethodDef::method("readinto1", NativeFn::OneArg(readinto1_entry)),

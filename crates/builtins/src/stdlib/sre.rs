@@ -442,6 +442,41 @@ fn pattern_search(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyR
     pattern_run(rt, this, args, names, "search", Mode::Search)
 }
 
+fn trace_pattern_run(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+    mode: Mode,
+) -> Option<PyResult<Value>> {
+    let (&source, bounds) = args.split_first()?;
+    if !names.is_none() || bounds.len() > 2 || !bounds.iter().all(|arg| arg.is_int()) {
+        return None;
+    }
+    // Other buffer exporters or index operands can call Python.
+    let input = direct_subject(rt, source)?;
+    if let Some(message) = subject_mismatch(rt, this, input.is_bytes()) {
+        return Some(Err(rt.raise(Exc::TypeError, message)));
+    }
+    let bound = |index, default| {
+        bounds
+            .get(index)
+            .map_or(default, |arg: &Value| arg.as_int().max(0) as usize)
+            .min(input.len())
+    };
+    let (pos, end) = (bound(0, 0), bound(1, input.len()));
+    let data = compiled(&this);
+    let groups = integer(field(rt, this, P_GROUPS));
+    // SAFETY: as in `execute`, the runtime is the prefix of its owning VM thread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    Some(
+        engine::trace_run(vm, data, &input, pos, end, groups, mode)?.and_then(|hit| match hit {
+            Some(hit) => make_match(rt, this, source, pos, end, hit),
+            None => Ok(Value::NONE),
+        }),
+    )
+}
+
 fn scanner_bounds(rt: &Rt, result: Value, pos: usize, end: usize) {
     let pos = Value::int(pos as i64).expect("position");
     set(rt, result, S_POS, pos);
@@ -1607,10 +1642,18 @@ static FUNCTIONS: &[MethodDef] = &[
 static PATTERN_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(forbidden_new)),
     MethodDef::class_method("__class_getitem__", NativeFn::OneArg(class_getitem)),
-    MethodDef::method("prefixmatch", NativeFn::Keywords(pattern_prefixmatch)),
-    MethodDef::method("match", NativeFn::Keywords(pattern_prefixmatch)),
-    MethodDef::method("fullmatch", NativeFn::Keywords(pattern_fullmatch)),
-    MethodDef::method("search", NativeFn::Keywords(pattern_search)),
+    MethodDef::method("prefixmatch", NativeFn::Keywords(pattern_prefixmatch)).with_trace(
+        |rt, this, args, names| trace_pattern_run(rt, this, args, names, Mode::Match),
+    ),
+    MethodDef::method("match", NativeFn::Keywords(pattern_prefixmatch)).with_trace(
+        |rt, this, args, names| trace_pattern_run(rt, this, args, names, Mode::Match),
+    ),
+    MethodDef::method("fullmatch", NativeFn::Keywords(pattern_fullmatch)).with_trace(
+        |rt, this, args, names| trace_pattern_run(rt, this, args, names, Mode::FullMatch),
+    ),
+    MethodDef::method("search", NativeFn::Keywords(pattern_search)).with_trace(
+        |rt, this, args, names| trace_pattern_run(rt, this, args, names, Mode::Search),
+    ),
     MethodDef::method("findall", NativeFn::Keywords(pattern_findall)),
     MethodDef::method("finditer", NativeFn::Keywords(pattern_finditer)),
     MethodDef::method("scanner", NativeFn::Keywords(pattern_scanner)),

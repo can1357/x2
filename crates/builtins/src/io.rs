@@ -4,7 +4,7 @@ use crate::{module, sys};
 use abi::Value;
 use objects::string::Str;
 use objects::{
-    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, attrs, bytes, call, int,
+    Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, TypeFlags, attribute, attrs, bytes, call, int,
     intern, number, repr, string, tuple,
 };
 use vm::VmThread;
@@ -51,7 +51,11 @@ pub fn call_method(
     name: &'static str,
     args: &[Value],
 ) -> PyResult<Value> {
-    let key = intern::intern_static(rt, name)?;
+    let key = match name {
+        "flush" => rt.name(Name::Flush),
+        "close" => rt.name(Name::Close),
+        _ => intern::intern_static(rt, name)?,
+    };
     if let attrs::MethodPlan::Method {
         type_version,
         function,

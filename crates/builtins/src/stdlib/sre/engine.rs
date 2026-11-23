@@ -1,6 +1,9 @@
 //! Non-recursive interpreter for CPython 3.14 SRE code words.
 
-use objects::{Exc, PyResult};
+use core::cell::Cell;
+use core::mem;
+
+use objects::{Exc, PyResult, Raised};
 use vm::VmThread;
 
 use super::{Code, PatternData, Subject};
@@ -76,13 +79,56 @@ enum Task {
     },
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct State {
     pos: usize,
     marks: Vec<Option<usize>>,
     lastindex: Option<usize>,
     tasks: Vec<Task>,
 }
+
+#[derive(Default)]
+struct Scratch {
+    state: State,
+    alternatives: Vec<State>,
+}
+
+thread_local! {
+    // No TLS borrow remains across polling; a reentrant match takes fresh storage.
+    static SCRATCH: Cell<Option<Scratch>> = const { Cell::new(None) };
+}
+
+enum MatchStop {
+    Raised(Raised),
+    Poll,
+}
+
+impl From<Raised> for MatchStop {
+    fn from(error: Raised) -> Self {
+        Self::Raised(error)
+    }
+}
+
+struct MatchSteps {
+    count: usize,
+    traced: bool,
+}
+
+impl MatchSteps {
+    fn poll(&self, vm: &mut VmThread) -> Result<(), MatchStop> {
+        // All match state is still private. Retry through the regular engine before
+        // a poll can call Python in a trace that has not materialized its frames.
+        if self.traced {
+            return Err(MatchStop::Poll);
+        }
+        vm.service_poll().map_err(MatchStop::from)
+    }
+}
+
+fn invalid_code(vm: &mut VmThread) -> MatchStop {
+    vm.rt.raise(Exc::RuntimeError, "invalid SRE code").into()
+}
+
 /// CPython's BRANCH filter: the skip word of the first alternative at or after `at` whose
 /// leading LITERAL or IN can accept the unit at `pos`. Only those two leading ops are
 /// pruned; other alternatives, including nullable ones, keep VM ordering.
@@ -93,12 +139,12 @@ fn viable_branch(
     mut at: usize,
     pos: usize,
     end: usize,
-    steps: &mut usize,
-) -> PyResult<Option<usize>> {
+    steps: &mut MatchSteps,
+) -> Result<Option<usize>, MatchStop> {
     while code.0[at] != 0 {
-        *steps += 1;
-        if *steps & 4095 == 0 {
-            vm.service_poll()?;
+        steps.count += 1;
+        if steps.count & 4095 == 0 {
+            steps.poll(vm)?;
         }
         let branch = at + 1;
         let viable = match code.0[branch] {
@@ -135,8 +181,8 @@ fn enter_branch(
     at: usize,
     stop: usize,
     end: usize,
-    steps: &mut usize,
-) -> PyResult<usize> {
+    steps: &mut MatchSteps,
+) -> Result<usize, MatchStop> {
     let next = at + code.0[at] as usize;
     if let Some(rest) = viable_branch(vm, code, subject, next, state.pos, end, steps)? {
         let mut alternative = state.clone();
@@ -402,18 +448,18 @@ fn until_byte(
     mut pos: usize,
     end: usize,
     excluded: u32,
-    steps: &mut usize,
-) -> PyResult<usize> {
+    steps: &mut MatchSteps,
+) -> Result<usize, MatchStop> {
     let needle = u8::try_from(excluded).ok().map(|b| [b]);
     while pos < end {
-        let limit = (pos + (4096 - (*steps & 4095))).min(end);
+        let limit = (pos + (4096 - (steps.count & 4095))).min(end);
         let found = needle.and_then(|b| {
             let bytes = subject.narrow(&vm.rt).expect("one-byte subject");
             xutf::find::<xutf::Utf8>(&bytes[pos..limit], &b)
         });
-        *steps += found.map_or(limit - pos, |offset| offset + 1);
-        if *steps & 4095 == 0 {
-            vm.service_poll()?;
+        steps.count += found.map_or(limit - pos, |offset| offset + 1);
+        if steps.count & 4095 == 0 {
+            steps.poll(vm)?;
         }
         if let Some(offset) = found {
             return Ok(pos + offset);
@@ -438,13 +484,91 @@ pub(super) fn run(
     mode: Mode,
     must_advance: bool,
 ) -> PyResult<Option<Hit>> {
+    match run_match(vm, pattern, subject, start, end, groups, mode, must_advance, false) {
+        Ok(hit) => Ok(hit),
+        Err(MatchStop::Raised(error)) => Err(error),
+        Err(MatchStop::Poll) => unreachable!("ordinary matching services its polls"),
+    }
+}
+
+/// The effect-free part of matching, limited to one interpreter poll interval.
+pub(super) fn trace_run(
+    vm: &mut VmThread,
+    pattern: &PatternData,
+    subject: &Subject,
+    start: usize,
+    end: usize,
+    groups: usize,
+    mode: Mode,
+) -> Option<PyResult<Option<Hit>>> {
+    match run_match(vm, pattern, subject, start, end, groups, mode, false, true) {
+        Ok(hit) => Some(Ok(hit)),
+        Err(MatchStop::Raised(error)) => Some(Err(error)),
+        Err(MatchStop::Poll) => None,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SRE entry state is explicit and has no heap values"
+)]
+fn run_match(
+    vm: &mut VmThread,
+    pattern: &PatternData,
+    subject: &Subject,
+    start: usize,
+    end: usize,
+    groups: usize,
+    mode: Mode,
+    must_advance: bool,
+    traced: bool,
+) -> Result<Option<Hit>, MatchStop> {
     if start > end {
         return Ok(None);
     }
-    let mut steps = 0usize;
+    SCRATCH.with(|storage| {
+        let mut scratch = storage.take().unwrap_or_default();
+        let result = run_with_scratch(
+            vm, pattern, subject, start, end, groups, mode, must_advance, traced, &mut scratch,
+        );
+        scratch.alternatives.clear();
+        // Do not pin arbitrarily large, one-off matches to the thread's lifetime.
+        if scratch.state.marks.capacity() > 256 {
+            scratch.state.marks = Vec::new();
+        }
+        if scratch.state.tasks.capacity() > 64 {
+            scratch.state.tasks = Vec::new();
+        }
+        if scratch.alternatives.capacity() > 64 {
+            scratch.alternatives = Vec::new();
+        }
+        storage.set(Some(scratch));
+        result
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SRE entry state is explicit and has no heap values"
+)]
+fn run_with_scratch(
+    vm: &mut VmThread,
+    pattern: &PatternData,
+    subject: &Subject,
+    start: usize,
+    end: usize,
+    groups: usize,
+    mode: Mode,
+    must_advance: bool,
+    traced: bool,
+    scratch: &mut Scratch,
+) -> Result<Option<Hit>, MatchStop> {
+    let mut steps = MatchSteps { count: 0, traced };
     let code = Code(&pattern.code);
     let entry = code.entry();
-    let filter = if matches!(mode, Mode::Search) {
+    // The search prefix can service polls internally. A short traced match can
+    // use the same ordered search without that optimization.
+    let filter = if !traced && matches!(mode, Mode::Search) {
         pattern.prefix.as_ref()
     } else {
         None
@@ -454,13 +578,7 @@ pub(super) fn run(
     } else {
         start
     };
-    let mut state = State {
-        pos: start,
-        marks: Vec::new(),
-        lastindex: None,
-        tasks: Vec::new(),
-    };
-    let mut alternatives = Vec::<State>::new();
+    let Scratch { state, alternatives } = scratch;
     let mut beginning = start;
     // `AT` (6) with `AT_BEGINNING` (0) or `AT_BEGINNING_STRING` (2) first.
     let anchored = matches!(mode, Mode::Search)
@@ -469,7 +587,7 @@ pub(super) fn run(
     while beginning <= last_start {
         if let Some(prefix) = filter {
             let Some((found, complete_width)) =
-                prefix.find(vm, subject, beginning, end, &mut steps)?
+                prefix.find(vm, subject, beginning, end, &mut steps.count)?
             else {
                 break;
             };
@@ -479,7 +597,7 @@ pub(super) fn run(
                 return Ok(Some(Hit {
                     start: found,
                     end: found + width,
-                    marks: state.marks,
+                    marks: Vec::new(),
                     lastindex: None,
                 }));
             }
@@ -495,9 +613,9 @@ pub(super) fn run(
         });
         alternatives.clear();
         loop {
-            steps += 1;
-            if steps & 4095 == 0 {
-                vm.service_poll()?;
+            steps.count += 1;
+            if steps.count & 4095 == 0 {
+                steps.poll(vm)?;
             }
             let mut failed = false;
             match state.tasks.pop() {
@@ -508,7 +626,11 @@ pub(super) fn run(
                         return Ok(Some(Hit {
                             start: beginning,
                             end: state.pos,
-                            marks: state.marks,
+                            marks: if groups == 0 {
+                                Vec::new()
+                            } else {
+                                mem::take(&mut state.marks)
+                            },
                             lastindex: state.lastindex,
                         }));
                     }
@@ -565,8 +687,8 @@ pub(super) fn run(
                         vm,
                         code,
                         subject,
-                        &state,
-                        &mut alternatives,
+                        state,
+                        alternatives,
                         at,
                         stop,
                         end,
@@ -630,7 +752,7 @@ pub(super) fn run(
                         continue;
                     }
                     let Some(op) = code.get(pc) else {
-                        return Err(vm.rt.raise(Exc::RuntimeError, "invalid SRE code"));
+                        return Err(invalid_code(vm));
                     };
                     let arg = code.get(pc + 1).unwrap_or(0);
                     let mut next = pc + 1;
@@ -690,8 +812,8 @@ pub(super) fn run(
                                         vm,
                                         code,
                                         subject,
-                                        &state,
-                                        &mut alternatives,
+                                        state,
+                                        alternatives,
                                         at,
                                         stop,
                                         end,
@@ -753,7 +875,7 @@ pub(super) fn run(
                             } else {
                                 let ch = subject.at(state.pos);
                                 let Some(contains) = unit(code, pc, ch) else {
-                                    return Err(vm.rt.raise(Exc::RuntimeError, "invalid SRE code"));
+                                    return Err(invalid_code(vm));
                                 };
                                 failed = !contains;
                                 if !failed {
@@ -777,7 +899,7 @@ pub(super) fn run(
                         }
                         17 => {
                             let Some(mark) = state.marks.get_mut(arg as usize) else {
-                                return Err(vm.rt.raise(Exc::RuntimeError, "invalid SRE code"));
+                                return Err(invalid_code(vm));
                             };
                             *mark = Some(state.pos);
                             if arg & 1 != 0 {
@@ -806,9 +928,9 @@ pub(super) fn run(
                                 )?;
                             } else {
                                 while state.pos < target {
-                                    steps += 1;
-                                    if steps & 4095 == 0 {
-                                        vm.service_poll()?;
+                                    steps.count += 1;
+                                    if steps.count & 4095 == 0 {
+                                        steps.poll(vm)?;
                                     }
                                     if !unit(code, pc + 4, subject.at(state.pos)).unwrap_or(false) {
                                         break;
@@ -879,11 +1001,11 @@ pub(super) fn run(
                             });
                             continue;
                         }
-                        _ => return Err(vm.rt.raise(Exc::RuntimeError, "invalid SRE code")),
+                        _ => return Err(invalid_code(vm)),
                     }
                     if !failed {
                         if next > code.len() {
-                            return Err(vm.rt.raise(Exc::RuntimeError, "invalid SRE code"));
+                            return Err(invalid_code(vm));
                         }
                         state.tasks.push(Task::Code { pc: next, stop });
                     }
@@ -891,7 +1013,7 @@ pub(super) fn run(
             }
             if failed {
                 match alternatives.pop() {
-                    Some(alternative) => state = alternative,
+                    Some(alternative) => *state = alternative,
                     None => break,
                 }
             }

@@ -1148,18 +1148,28 @@ static METHODS: &[MethodDef] = &[
     MethodDef::method("bind", NativeFn::OneArg(bind_address)).with_doc(
         "bind(address)\n\nBind the socket to a local address.  For IP sockets, the address is a\npair (host, port); the host must refer to the local host. For raw packet\nsockets the address is a tuple (ifname, proto [,pkttype [,hatype [,addr]]])",
     ),
-    MethodDef::method("close", NativeFn::NoArgs(close)).with_doc(
-        "close()\n\nClose the socket.  It cannot be used after this call.",
-    ),
+    MethodDef::method("close", NativeFn::NoArgs(close))
+        .with_trace(|rt, this, args, names| {
+            // Closing a live descriptor releases the GIL.
+            if !args.is_empty() || !names.is_none() || native::get::<Socket>(&this)?.fd.get() >= 0 {
+                return None;
+            }
+            Some(close(rt, this))
+        })
+        .with_doc("close()\n\nClose the socket.  It cannot be used after this call."),
     MethodDef::method("connect", NativeFn::OneArg(connect)).with_doc(
         "connect(address)\n\nConnect the socket to a remote address.  For IP sockets, the address\nis a pair (host, port).",
     ),
     MethodDef::method("connect_ex", NativeFn::OneArg(connect_ex)).with_doc(
         "connect_ex(address) -> errno\n\nThis is like connect(address), but returns an error code (the errno value)\ninstead of raising an exception when an error occurs.",
     ),
-    MethodDef::method("detach", NativeFn::NoArgs(detach)).with_doc(
-        "detach()\n\nClose the socket object without closing the underlying file descriptor.\nThe object cannot be used after this call, but the file descriptor\ncan be reused for other purposes.  The file descriptor is returned.",
-    ),
+    MethodDef::method("detach", NativeFn::NoArgs(detach))
+        .with_trace(|rt, this, args, names| {
+            (args.is_empty() && names.is_none()).then(|| detach(rt, this))
+        })
+        .with_doc(
+            "detach()\n\nClose the socket object without closing the underlying file descriptor.\nThe object cannot be used after this call, but the file descriptor\ncan be reused for other purposes.  The file descriptor is returned.",
+        ),
     MethodDef::method("fileno", NativeFn::NoArgs(fileno))
         .with_doc("fileno() -> integer\n\nReturn the integer file descriptor of the socket."),
     MethodDef::method("getpeername", NativeFn::NoArgs(getpeername)).with_doc(

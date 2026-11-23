@@ -255,5 +255,7 @@ define_names! {
         Buffer = "__buffer__",
         ReleaseBuffer = "__release_buffer__",
         Prototype = "prototype",
+        Closed = "closed",
+        Flush = "flush",
     }
 }

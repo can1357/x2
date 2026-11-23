@@ -1598,7 +1598,7 @@ macro_rules! common_methods {
         MethodDef::method("splitlines", NativeFn::Keywords(methods::splitlines)),
         MethodDef::method("partition", NativeFn::OneArg(methods::partition)),
         MethodDef::method("rpartition", NativeFn::OneArg(methods::rpartition)),
-        MethodDef::method("join", NativeFn::OneArg(methods::join)),
+        MethodDef::method("join", NativeFn::OneArg(methods::join)).with_trace(methods::trace_join),
         MethodDef::method("center", NativeFn::Positional { min: 1, max: 2, f: methods::center }),
         MethodDef::method("ljust", NativeFn::Positional { min: 1, max: 2, f: methods::ljust }),
         MethodDef::method("rjust", NativeFn::Positional { min: 1, max: 2, f: methods::rjust }),

@@ -1552,6 +1552,39 @@ static BYTES_METHODS: &[MethodDef] = &[
     MethodDef::method("__setstate__", io_onearg!(BytesIo, bytes_setstate)),
     MethodDef::method("__sizeof__", io_noargs!(BytesIo, bytes_sizeof)),
 ];
+/// Positional StringIO trace leaves. Refuse before size or offset conversion would
+/// invoke an arbitrary `__index__`; a receiver without the payload uses the normal error path.
+fn trace_text_positional(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+    min: usize,
+    max: usize,
+    body: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>,
+) -> Option<PyResult<Value>> {
+    if !names.is_none()
+        || !(min..=max).contains(&args.len())
+        || !args.iter().all(|arg| arg.is_int() || (min == 0 && arg.is_none()))
+    {
+        return None;
+    }
+    native::get::<StringIo>(&this)?;
+    Some(body(rt, this, args))
+}
+
+fn trace_text_write(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[value] = args else {
+        return None;
+    };
+    if !names.is_none() {
+        return None;
+    }
+    native::get::<StringIo>(&this)?;
+    let result = text_write(rt, this, value);
+    Some(super::sync_payload::<StringIo>(rt, this).and(result))
+}
+
 static TEXT_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(text_new)),
     MethodDef::method("__init__", io_keywords!(StringIo, text_init)),
@@ -1566,11 +1599,19 @@ static TEXT_METHODS: &[MethodDef] = &[
     MethodDef::method("tell", io_noargs!(StringIo, text_tell)),
     MethodDef::method("getvalue", io_noargs!(StringIo, text_value)),
     MethodDef::method("__next__", io_noargs!(StringIo, text_next)),
-    MethodDef::method("read", io_positional!(StringIo, 0, 1, text_read)),
-    MethodDef::method("readline", io_positional!(StringIo, 0, 1, text_readline)),
-    MethodDef::method("write", io_onearg!(StringIo, text_write)),
-    MethodDef::method("seek", io_positional!(StringIo, 1, 2, text_seek)),
-    MethodDef::method("truncate", io_positional!(StringIo, 0, 1, text_truncate)),
+    MethodDef::method("read", io_positional!(StringIo, 0, 1, text_read)).with_trace(
+        |rt, this, args, names| trace_text_positional(rt, this, args, names, 0, 1, text_read),
+    ),
+    MethodDef::method("readline", io_positional!(StringIo, 0, 1, text_readline)).with_trace(
+        |rt, this, args, names| trace_text_positional(rt, this, args, names, 0, 1, text_readline),
+    ),
+    MethodDef::method("write", io_onearg!(StringIo, text_write)).with_trace(trace_text_write),
+    MethodDef::method("seek", io_positional!(StringIo, 1, 2, text_seek)).with_trace(
+        |rt, this, args, names| trace_text_positional(rt, this, args, names, 1, 2, text_seek),
+    ),
+    MethodDef::method("truncate", io_positional!(StringIo, 0, 1, text_truncate)).with_trace(
+        |rt, this, args, names| trace_text_positional(rt, this, args, names, 0, 1, text_truncate),
+    ),
     MethodDef::method("__getstate__", io_noargs!(StringIo, text_getstate)),
     MethodDef::method("__setstate__", io_onearg!(StringIo, text_setstate)),
 ];

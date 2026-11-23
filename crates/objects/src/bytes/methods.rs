@@ -574,6 +574,22 @@ fn partition_impl(rt: &mut Rt, this: Value, sep: Value, direction: Direction) ->
     let c = result_like(rt, this, &view.data()[spans[2].0..spans[2].1])?;
     tuple::from_slice(rt, &[a, b, c])
 }
+
+pub(super) fn trace_join(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    let &[items] = args else {
+        return None;
+    };
+    if !names.is_none() {
+        return None;
+    }
+    join_exact(rt, this, items).transpose()
+}
+
 pub(super) fn partition(rt: &mut Rt, this: Value, sep: Value) -> PyResult<Value> {
     partition_impl(rt, this, sep, Direction::Forward)
 }

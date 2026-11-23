@@ -48,6 +48,8 @@ const SOURCES: &[Source] = sources![
     "_x2_venv.py",
     "linecache.py",
     "multiprocessing/context.py",
+    "email/parser.py",
+    "http/client.py",
 ];
 
 /// The modules [`SOURCES`] provides in place of the standard library's, or beside them when
@@ -64,6 +66,8 @@ const MODULES: &[&str] = &[
     "_x2_venv",
     "linecache",
     "multiprocessing.context",
+    "email.parser",
+    "http.client",
 ];
 
 /// FNV-1a over every path and text of [`SOURCES`], each followed by a zero byte.
