@@ -302,8 +302,13 @@ fn probe_proto(rt: &mut Rt, start: ProtoStart, key: Value) -> Option<Plan> {
     let (prior, owner) = if let Some(index) = dict::find_fast(rt, storage, key)? {
         (None, Prototype { owner: first, guard, index: u32::try_from(index).ok()? })
     } else {
-        // A miss goes on along the `[[Prototype]]`, which descriptor metadata may override.
-        if dict::metadata(storage).is_some() {
+        // A miss goes on along the `[[Prototype]]`: refuse an override of it. Other
+        // descriptor metadata (a builtin prototype's non-enumerable methods) is pinned by the
+        // prior's keys version, which every metadata change, setting the prototype included,
+        // changes.
+        if dict::metadata(storage).is_some()
+            && !matches!(js_runtime::descriptor_table(rt, storage, None), Some((_, None)))
+        {
             return None;
         }
         let object = js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY);
