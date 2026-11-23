@@ -104,8 +104,8 @@ pub(crate) fn instance_proto(rt: &Rt, value: Value) -> Option<Value> {
 
 /// `new X(...)` of a class `X` extending a function: a plain instance of `X`, which the
 /// function initializes when `X`'s constructor calls `super(...)` (the arguments are its).
-fn allocate(rt: &mut Rt, _: Value, args: &[Value], _: Value) -> PyResult<Value> {
-    let Some(class) = args.first().copied().and_then(Gc::<Type>::downcast) else {
+fn allocate(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
+    let Some(class) = Gc::<Type>::downcast(class) else {
         return Err(super::type_error(rt, "FunctionBase.__new__ needs a class"));
     };
     instance::new(rt, class)
