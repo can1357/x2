@@ -244,6 +244,14 @@ pub struct Bmi1(());
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Bmi2(());
 
+/// Proof that the CPU running the generated code supports `popcnt`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Popcnt(());
+
+/// Proof that the CPU running the generated code supports `lzcnt` (ABM / LZCNT).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Lzcnt(());
+
 /// Optional instruction-set extensions of the CPU the generated code will run on.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct CpuFeatures {
@@ -255,6 +263,10 @@ pub struct CpuFeatures {
     pub bmi1: bool,
     /// BMI2 (three-operand raw integer shifts).
     pub bmi2: bool,
+    /// POPCNT (population count).
+    pub popcnt: bool,
+    /// LZCNT (leading zero count).
+    pub lzcnt: bool,
 }
 
 impl CpuFeatures {
@@ -264,6 +276,8 @@ impl CpuFeatures {
         fma: false,
         bmi1: false,
         bmi2: false,
+        popcnt: false,
+        lzcnt: false,
     };
 
     /// The features of the running CPU; the baseline on non-x86-64 hosts.
@@ -282,6 +296,8 @@ impl CpuFeatures {
                 // VEX-encoded BMI instructions use only GPRs and need no AVX state.
                 bmi1: std::arch::is_x86_feature_detected!("bmi1"),
                 bmi2: std::arch::is_x86_feature_detected!("bmi2"),
+                popcnt: std::arch::is_x86_feature_detected!("popcnt"),
+                lzcnt: std::arch::is_x86_feature_detected!("lzcnt"),
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
@@ -308,5 +324,15 @@ impl CpuFeatures {
     /// The BMI2 capability, when available.
     pub const fn bmi2(self) -> Option<Bmi2> {
         if self.bmi2 { Some(Bmi2(())) } else { None }
+    }
+
+    /// The POPCNT capability, when available.
+    pub const fn popcnt(self) -> Option<Popcnt> {
+        if self.popcnt { Some(Popcnt(())) } else { None }
+    }
+
+    /// The LZCNT capability, when available.
+    pub const fn lzcnt(self) -> Option<Lzcnt> {
+        if self.lzcnt { Some(Lzcnt(())) } else { None }
     }
 }

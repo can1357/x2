@@ -10,8 +10,8 @@ mod support;
 use std::fs;
 
 use jit::emit::x64::{
-    Alu, Cond, EmitError, Emitter, Ext, FpCmp, Gpr, Mem, Parity, PatchError, PdOp, Scale, Shift,
-    ShiftX, SseOp, Width, Xmm, branch_target, fp_branch, retarget,
+    Alu, Cond, EmitError, Emitter, Ext, FpCmp, Gpr, Mem, Parity, PatchError, PdOp, PsOp, Scale,
+    Shift, ShiftX, SseOp, Width, Xmm, branch_target, fp_branch, retarget,
 };
 use jit::target::x64::{self as target, CpuFeatures, RegSet};
 
@@ -213,6 +213,8 @@ fn dispatch(e: &mut Emitter, mnemonic: &str, ops: &[Op]) -> Result<(), String> {
         fma: true,
         bmi1: true,
         bmi2: true,
+        popcnt: true,
+        lzcnt: true,
     };
     let sse41 = features.sse41().ok_or("no SSE4.1 token")?;
     let fma = features.fma3().ok_or("no FMA token")?;
@@ -687,4 +689,218 @@ fn register_sets_follow_the_contract() {
     assert!(CpuFeatures::BASELINE.fma3().is_none());
     assert!(CpuFeatures::BASELINE.bmi1().is_none());
     assert!(CpuFeatures::BASELINE.bmi2().is_none());
+}
+
+#[test]
+fn single_precision_and_bit_count_forms_match_the_system_assembler() {
+    let features = CpuFeatures {
+        sse4_1: true,
+        bmi1: true,
+        popcnt: true,
+        lzcnt: true,
+        ..CpuFeatures::BASELINE
+    };
+    let sse41 = features.sse41().expect("SSE4.1 token");
+    let bmi1 = features.bmi1().expect("BMI1 token");
+    let popcnt = features.popcnt().expect("POPCNT token");
+    let lzcnt = features.lzcnt().expect("LZCNT token");
+    type EmitCase<'a> = (&'a dyn Fn(&mut Emitter), &'a [u8]);
+    // Bytes from `clang -masm=intel` (see the matching cases in `disasm_x64.rs`).
+    let cases: &[EmitCase<'_>] = &[
+        (
+            &|e: &mut Emitter| e.movss_rr(Xmm::XMM1, Xmm::XMM9),
+            &[0xf3, 0x41, 0x0f, 0x10, 0xc9],
+        ),
+        (
+            &|e: &mut Emitter| e.movss_rm(Xmm::XMM10, Mem::base(Gpr::RAX, 8)),
+            &[0xf3, 0x44, 0x0f, 0x10, 0x50, 0x08],
+        ),
+        (
+            &|e: &mut Emitter| {
+                e.movss_mr(
+                    Mem::indexed(Gpr::R12, Gpr::RCX, Scale::S4, -16).expect("mem"),
+                    Xmm::XMM3,
+                );
+            },
+            &[0xf3, 0x41, 0x0f, 0x11, 0x5c, 0x8c, 0xf0],
+        ),
+        (
+            &|e: &mut Emitter| e.ss_rr(SseOp::Add, Xmm::XMM0, Xmm::XMM1),
+            &[0xf3, 0x0f, 0x58, 0xc1],
+        ),
+        (
+            &|e: &mut Emitter| e.ss_rr(SseOp::Sub, Xmm::XMM8, Xmm::XMM15),
+            &[0xf3, 0x45, 0x0f, 0x5c, 0xc7],
+        ),
+        (
+            &|e: &mut Emitter| e.ss_rm(SseOp::Mul, Xmm::XMM2, Mem::rip(64)),
+            &[0xf3, 0x0f, 0x59, 0x15, 0x40, 0x00, 0x00, 0x00],
+        ),
+        (
+            &|e: &mut Emitter| e.ss_rr(SseOp::Div, Xmm::XMM5, Xmm::XMM6),
+            &[0xf3, 0x0f, 0x5e, 0xee],
+        ),
+        (
+            &|e: &mut Emitter| e.ss_rr(SseOp::Sqrt, Xmm::XMM11, Xmm::XMM4),
+            &[0xf3, 0x44, 0x0f, 0x51, 0xdc],
+        ),
+        (
+            &|e: &mut Emitter| e.ss_rm(SseOp::Min, Xmm::XMM1, Mem::base(Gpr::R13, 0)),
+            &[0xf3, 0x41, 0x0f, 0x5d, 0x4d, 0x00],
+        ),
+        (
+            &|e: &mut Emitter| e.ss_rr(SseOp::Max, Xmm::XMM14, Xmm::XMM2),
+            &[0xf3, 0x44, 0x0f, 0x5f, 0xf2],
+        ),
+        (
+            &|e: &mut Emitter| e.ps_rr(PsOp::And, Xmm::XMM0, Xmm::XMM1),
+            &[0x0f, 0x54, 0xc1],
+        ),
+        (
+            &|e: &mut Emitter| e.ps_rm(PsOp::Andn, Xmm::XMM9, Mem::base(Gpr::RAX, 0)),
+            &[0x44, 0x0f, 0x55, 0x08],
+        ),
+        (
+            &|e: &mut Emitter| e.ps_rr(PsOp::Or, Xmm::XMM2, Xmm::XMM12),
+            &[0x41, 0x0f, 0x56, 0xd4],
+        ),
+        (
+            &|e: &mut Emitter| e.ps_rm(PsOp::Xor, Xmm::XMM13, Mem::rip(32)),
+            &[0x44, 0x0f, 0x57, 0x2d, 0x20, 0x00, 0x00, 0x00],
+        ),
+        (
+            &|e: &mut Emitter| e.ucomiss_rr(Xmm::XMM0, Xmm::XMM9),
+            &[0x41, 0x0f, 0x2e, 0xc1],
+        ),
+        (
+            &|e: &mut Emitter| e.ucomiss_rm(Xmm::XMM12, Mem::base(Gpr::RSP, 8)),
+            &[0x44, 0x0f, 0x2e, 0x64, 0x24, 0x08],
+        ),
+        (
+            &|e: &mut Emitter| e.comiss_rr(Xmm::XMM3, Xmm::XMM4),
+            &[0x0f, 0x2f, 0xdc],
+        ),
+        (
+            &|e: &mut Emitter| e.cvtss2sd_rr(Xmm::XMM1, Xmm::XMM10),
+            &[0xf3, 0x41, 0x0f, 0x5a, 0xca],
+        ),
+        (
+            &|e: &mut Emitter| e.cvtsd2ss_rr(Xmm::XMM11, Xmm::XMM2),
+            &[0xf2, 0x44, 0x0f, 0x5a, 0xda],
+        ),
+        (
+            &|e: &mut Emitter| e.cvtsi2ss_rr(Width::W32, Xmm::XMM0, Gpr::RAX),
+            &[0xf3, 0x0f, 0x2a, 0xc0],
+        ),
+        (
+            &|e: &mut Emitter| e.cvtsi2ss_rr(Width::W64, Xmm::XMM9, Gpr::R10),
+            &[0xf3, 0x4d, 0x0f, 0x2a, 0xca],
+        ),
+        (
+            &|e: &mut Emitter| e.cvtsi2ss_rm(Width::W32, Xmm::XMM2, Mem::base(Gpr::RBX, 0)),
+            &[0xf3, 0x0f, 0x2a, 0x13],
+        ),
+        (
+            &|e: &mut Emitter| e.cvtsi2ss_rm(Width::W64, Xmm::XMM3, Mem::base(Gpr::R8, 16)),
+            &[0xf3, 0x49, 0x0f, 0x2a, 0x58, 0x10],
+        ),
+        (
+            &|e: &mut Emitter| e.cvttss2si_rr(Width::W32, Gpr::RAX, Xmm::XMM1),
+            &[0xf3, 0x0f, 0x2c, 0xc1],
+        ),
+        (
+            &|e: &mut Emitter| e.cvttss2si_rr(Width::W64, Gpr::R9, Xmm::XMM15),
+            &[0xf3, 0x4d, 0x0f, 0x2c, 0xcf],
+        ),
+        (
+            &|e: &mut Emitter| e.cvttss2si_rm(Width::W32, Gpr::RCX, Mem::base(Gpr::RDX, 0)),
+            &[0xf3, 0x0f, 0x2c, 0x0a],
+        ),
+        (
+            &|e: &mut Emitter| e.cvttss2si_rm(Width::W64, Gpr::R11, Mem::base(Gpr::RBP, -8)),
+            &[0xf3, 0x4c, 0x0f, 0x2c, 0x5d, 0xf8],
+        ),
+        (
+            &|e: &mut Emitter| e.cvtss2si_rr(Width::W32, Gpr::RDX, Xmm::XMM8),
+            &[0xf3, 0x41, 0x0f, 0x2d, 0xd0],
+        ),
+        (
+            &|e: &mut Emitter| e.cvtss2si_rr(Width::W64, Gpr::RAX, Xmm::XMM0),
+            &[0xf3, 0x48, 0x0f, 0x2d, 0xc0],
+        ),
+        (
+            &|e: &mut Emitter| e.cvtss2si_rm(Width::W32, Gpr::R14, Mem::base(Gpr::RSI, 0)),
+            &[0xf3, 0x44, 0x0f, 0x2d, 0x36],
+        ),
+        (
+            &|e: &mut Emitter| {
+                e.cvtss2si_rm(
+                    Width::W64,
+                    Gpr::RDI,
+                    Mem::indexed(Gpr::R15, Gpr::RAX, Scale::S2, 0).expect("mem"),
+                );
+            },
+            &[0xf3, 0x49, 0x0f, 0x2d, 0x3c, 0x47],
+        ),
+        (
+            &|e: &mut Emitter| e.roundss_rr(sse41, Xmm::XMM0, Xmm::XMM1, 9),
+            &[0x66, 0x0f, 0x3a, 0x0a, 0xc1, 0x09],
+        ),
+        (
+            &|e: &mut Emitter| e.roundss_rr(sse41, Xmm::XMM10, Xmm::XMM11, 11),
+            &[0x66, 0x45, 0x0f, 0x3a, 0x0a, 0xd3, 0x0b],
+        ),
+        (
+            &|e: &mut Emitter| e.roundss_rm(sse41, Xmm::XMM2, Mem::base(Gpr::RAX, 4), 10),
+            &[0x66, 0x0f, 0x3a, 0x0a, 0x50, 0x04, 0x0a],
+        ),
+        (
+            &|e: &mut Emitter| e.popcnt_rr(popcnt, Width::W32, Gpr::RAX, Gpr::RCX),
+            &[0xf3, 0x0f, 0xb8, 0xc1],
+        ),
+        (
+            &|e: &mut Emitter| e.popcnt_rr(popcnt, Width::W64, Gpr::R8, Gpr::R15),
+            &[0xf3, 0x4d, 0x0f, 0xb8, 0xc7],
+        ),
+        (
+            &|e: &mut Emitter| e.popcnt_rr(popcnt, Width::W64, Gpr::RAX, Gpr::R9),
+            &[0xf3, 0x49, 0x0f, 0xb8, 0xc1],
+        ),
+        (
+            &|e: &mut Emitter| e.lzcnt_rr(lzcnt, Width::W32, Gpr::RBX, Gpr::R10),
+            &[0xf3, 0x41, 0x0f, 0xbd, 0xda],
+        ),
+        (
+            &|e: &mut Emitter| e.lzcnt_rr(lzcnt, Width::W64, Gpr::R11, Gpr::RDX),
+            &[0xf3, 0x4c, 0x0f, 0xbd, 0xda],
+        ),
+        (
+            &|e: &mut Emitter| e.tzcnt_rr(bmi1, Width::W32, Gpr::RSI, Gpr::RDI),
+            &[0xf3, 0x0f, 0xbc, 0xf7],
+        ),
+        (
+            &|e: &mut Emitter| e.tzcnt_rr(bmi1, Width::W64, Gpr::R12, Gpr::R13),
+            &[0xf3, 0x4d, 0x0f, 0xbc, 0xe5],
+        ),
+    ];
+    for (index, (emit, expected)) in cases.iter().enumerate() {
+        let mut buf = [0u8; 16];
+        let mut e = Emitter::new(&mut buf, ORIGIN);
+        emit(&mut e);
+        assert_eq!(e.code(), *expected, "case {index}");
+        assert!(e.finish().is_ok(), "case {index}");
+    }
+}
+
+#[test]
+fn bit_count_tokens_follow_the_feature_flags() {
+    assert!(CpuFeatures::BASELINE.popcnt().is_none());
+    assert!(CpuFeatures::BASELINE.lzcnt().is_none());
+    let features = CpuFeatures {
+        popcnt: true,
+        lzcnt: true,
+        ..CpuFeatures::BASELINE
+    };
+    assert!(features.popcnt().is_some());
+    assert!(features.lzcnt().is_some());
 }

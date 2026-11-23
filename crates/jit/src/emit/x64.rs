@@ -10,9 +10,10 @@
 //!
 //! Scope: 64-bit mode only, the System V register file (16 GPRs, 16 XMM registers), integer
 //! operations in 32- and 64-bit sizes (plus the 8/16-bit loads and stores the backend needs),
-//! SSE2 scalar double arithmetic, and SSE4.1 `roundsd` behind the [`Sse41`] capability token.
-//! VEX register forms are `vfmsub231sd`, `blsr` and variable integer shifts, behind the
-//! [`Fma`], [`Bmi1`] and [`Bmi2`] capabilities respectively. There is no x87. Operands
+//! SSE/SSE2 scalar single and double arithmetic, and SSE4.1 `roundss`/`roundsd` behind the
+//! [`Sse41`] capability token. `popcnt`, `lzcnt` and `tzcnt` sit behind [`Popcnt`], [`Lzcnt`]
+//! and [`Bmi1`]. VEX register forms are `vfmsub231sd`, `blsr` and variable integer shifts,
+//! behind the [`Fma`], [`Bmi1`] and [`Bmi2`] capabilities respectively. There is no x87. Operands
 //! follow Intel order: destination first.
 //!
 //! Encoding choices match the system assembler (`clang -masm=intel`), so the golden tests can
@@ -26,7 +27,7 @@
 //! [`Emitter::finish`] reports [`EmitError::Full`]. Branch range problems are reported by the
 //! branch methods themselves.
 
-use crate::target::x64::{Bmi1, Bmi2, Fma, Sse41};
+use crate::target::x64::{Bmi1, Bmi2, Fma, Lzcnt, Popcnt, Sse41};
 
 /// A general-purpose register, numbered by its hardware encoding.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -551,6 +552,19 @@ pub enum PdOp {
     /// `orpd`.
     Or = 0x56,
     /// `xorpd`.
+    Xor = 0x57,
+}
+
+/// A packed-single SSE bitwise operation (`0F op`), used for `f32` sign masks.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PsOp {
+    /// `andps`.
+    And = 0x54,
+    /// `andnps` (`dst = !dst & src`).
+    Andn = 0x55,
+    /// `orps`.
+    Or = 0x56,
+    /// `xorps`.
     Xor = 0x57,
 }
 
@@ -1346,6 +1360,21 @@ impl<'a> Emitter<'a> {
         self.rm_op(0, w.rex_w(), false, &[0x0f, 0xbd], dst.0, Rm::Reg(src.0));
     }
 
+    /// `popcnt dst, src`: the number of set bits.
+    pub const fn popcnt_rr(&mut self, _: Popcnt, w: Width, dst: Gpr, src: Gpr) {
+        self.rm_op(0xf3, w.rex_w(), false, &[0x0f, 0xb8], dst.0, Rm::Reg(src.0));
+    }
+
+    /// `lzcnt dst, src`: the number of leading zero bits (the width when `src` is 0).
+    pub const fn lzcnt_rr(&mut self, _: Lzcnt, w: Width, dst: Gpr, src: Gpr) {
+        self.rm_op(0xf3, w.rex_w(), false, &[0x0f, 0xbd], dst.0, Rm::Reg(src.0));
+    }
+
+    /// `tzcnt dst, src` (BMI1): the number of trailing zero bits (the width when `src` is 0).
+    pub const fn tzcnt_rr(&mut self, _: Bmi1, w: Width, dst: Gpr, src: Gpr) {
+        self.rm_op(0xf3, w.rex_w(), false, &[0x0f, 0xbc], dst.0, Rm::Reg(src.0));
+    }
+
     /// `setcc dst8`: the low byte of `dst` becomes 1 when `cc` holds, else 0.
     pub const fn setcc(&mut self, cc: Cond, dst: Gpr) {
         self.rm_op(
@@ -1710,6 +1739,109 @@ impl<'a> Emitter<'a> {
     /// `roundsd dst, qword [mem], imm8` (SSE4.1).
     pub const fn roundsd_rm(&mut self, _: Sse41, dst: Xmm, mem: Mem, imm: u8) {
         self.rm_op_imm8(0x66, false, &[0x0f, 0x3a, 0x0b], dst.0, Rm::Mem(mem), imm);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // SSE scalar single.
+
+    /// `movss dst, src` (merges into the low lane; see [`Emitter::movaps_rr`] for a full copy).
+    pub const fn movss_rr(&mut self, dst: Xmm, src: Xmm) {
+        self.sse(0xf3, false, 0x10, dst.0, Rm::Reg(src.0));
+    }
+
+    /// `movss dst, dword [mem]` (zeroes the upper lanes).
+    pub const fn movss_rm(&mut self, dst: Xmm, mem: Mem) {
+        self.sse(0xf3, false, 0x10, dst.0, Rm::Mem(mem));
+    }
+
+    /// `movss dword [mem], src`.
+    pub const fn movss_mr(&mut self, mem: Mem, src: Xmm) {
+        self.sse(0xf3, false, 0x11, src.0, Rm::Mem(mem));
+    }
+
+    /// `opss dst, src` (`addss`, `subss`, `mulss`, `divss`, `sqrtss`, `minss`, `maxss`).
+    pub const fn ss_rr(&mut self, op: SseOp, dst: Xmm, src: Xmm) {
+        self.sse(0xf3, false, op as u8, dst.0, Rm::Reg(src.0));
+    }
+
+    /// `opss dst, dword [mem]`.
+    pub const fn ss_rm(&mut self, op: SseOp, dst: Xmm, mem: Mem) {
+        self.sse(0xf3, false, op as u8, dst.0, Rm::Mem(mem));
+    }
+
+    /// `opps dst, src` (`andps`, `andnps`, `orps`, `xorps`).
+    pub const fn ps_rr(&mut self, op: PsOp, dst: Xmm, src: Xmm) {
+        self.sse(0, false, op as u8, dst.0, Rm::Reg(src.0));
+    }
+
+    /// `opps dst, xmmword [mem]` (the memory operand must be 16-byte aligned).
+    pub const fn ps_rm(&mut self, op: PsOp, dst: Xmm, mem: Mem) {
+        self.sse(0, false, op as u8, dst.0, Rm::Mem(mem));
+    }
+
+    /// `ucomiss a, b` (quiet compare; see [`fp_branch`]).
+    pub const fn ucomiss_rr(&mut self, a: Xmm, b: Xmm) {
+        self.sse(0, false, 0x2e, a.0, Rm::Reg(b.0));
+    }
+
+    /// `ucomiss a, dword [mem]`.
+    pub const fn ucomiss_rm(&mut self, a: Xmm, mem: Mem) {
+        self.sse(0, false, 0x2e, a.0, Rm::Mem(mem));
+    }
+
+    /// `comiss a, b` (signalling compare).
+    pub const fn comiss_rr(&mut self, a: Xmm, b: Xmm) {
+        self.sse(0, false, 0x2f, a.0, Rm::Reg(b.0));
+    }
+
+    /// `cvtss2sd dst, src` (widening; exact).
+    pub const fn cvtss2sd_rr(&mut self, dst: Xmm, src: Xmm) {
+        self.sse(0xf3, false, 0x5a, dst.0, Rm::Reg(src.0));
+    }
+
+    /// `cvtsd2ss dst, src` (narrowing; rounding by `MXCSR`).
+    pub const fn cvtsd2ss_rr(&mut self, dst: Xmm, src: Xmm) {
+        self.sse(0xf2, false, 0x5a, dst.0, Rm::Reg(src.0));
+    }
+
+    /// `cvtsi2ss dst, src32/src64`.
+    pub const fn cvtsi2ss_rr(&mut self, w: Width, dst: Xmm, src: Gpr) {
+        self.sse(0xf3, w.rex_w(), 0x2a, dst.0, Rm::Reg(src.0));
+    }
+
+    /// `cvtsi2ss dst, dword/qword [mem]`.
+    pub const fn cvtsi2ss_rm(&mut self, w: Width, dst: Xmm, mem: Mem) {
+        self.sse(0xf3, w.rex_w(), 0x2a, dst.0, Rm::Mem(mem));
+    }
+
+    /// `cvttss2si dst, src` (truncating; out of range gives the "integer indefinite" value).
+    pub const fn cvttss2si_rr(&mut self, w: Width, dst: Gpr, src: Xmm) {
+        self.sse(0xf3, w.rex_w(), 0x2c, dst.0, Rm::Reg(src.0));
+    }
+
+    /// `cvttss2si dst, dword [mem]`.
+    pub const fn cvttss2si_rm(&mut self, w: Width, dst: Gpr, mem: Mem) {
+        self.sse(0xf3, w.rex_w(), 0x2c, dst.0, Rm::Mem(mem));
+    }
+
+    /// `cvtss2si dst, src` (rounding by `MXCSR`, round-to-nearest-even by default).
+    pub const fn cvtss2si_rr(&mut self, w: Width, dst: Gpr, src: Xmm) {
+        self.sse(0xf3, w.rex_w(), 0x2d, dst.0, Rm::Reg(src.0));
+    }
+
+    /// `cvtss2si dst, dword [mem]`.
+    pub const fn cvtss2si_rm(&mut self, w: Width, dst: Gpr, mem: Mem) {
+        self.sse(0xf3, w.rex_w(), 0x2d, dst.0, Rm::Mem(mem));
+    }
+
+    /// `roundss dst, src, imm8` (SSE4.1; `imm` is a [`Round`] value or any raw immediate).
+    pub const fn roundss_rr(&mut self, _: Sse41, dst: Xmm, src: Xmm, imm: u8) {
+        self.rm_op_imm8(0x66, false, &[0x0f, 0x3a, 0x0a], dst.0, Rm::Reg(src.0), imm);
+    }
+
+    /// `roundss dst, dword [mem], imm8` (SSE4.1).
+    pub const fn roundss_rm(&mut self, _: Sse41, dst: Xmm, mem: Mem, imm: u8) {
+        self.rm_op_imm8(0x66, false, &[0x0f, 0x3a, 0x0a], dst.0, Rm::Mem(mem), imm);
     }
 }
 

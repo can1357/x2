@@ -3,8 +3,9 @@
 //! Covered: add/sub (immediate, shifted, extended), logical (bitmask immediate, shifted register), move wide, bitfield and
 //! `extr`, conditional select/compare, data processing with one to three sources, integer and
 //! `d`-register loads/stores (every addressing mode the emitter has, literal and pairs included),
-//! scalar double FP arithmetic, compares, moves and conversions, branches, `adr`/`adrp`, `nop`
-//! and `brk`.
+//! `s`-register loads/stores (single register and literal), scalar double and single FP
+//! arithmetic, compares, moves and conversions, the `NEON` `cnt`/`addv`/`umov`/`bsl` forms,
+//! branches, `adr`/`adrp`, `nop` and `brk`.
 //!
 //! Text follows `llvm-mc --disassemble -triple=aarch64`, preferred aliases included (`mov`,
 //! `cmp`, `lsl`, `cset`, …); any other word prints as `.word 0x........`.
@@ -87,12 +88,23 @@ impl fmt::Display for Ext {
     }
 }
 
+/// A scalar FP register: `d` when the flag is set, else `s`.
+struct F(bool, u32);
+
+impl fmt::Display for F {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", if self.0 { 'd' } else { 's' }, self.1)
+    }
+}
+
 /// A transfer register of a load or store.
 enum Rt {
     /// A general register.
     G(G),
     /// A `d` register.
     D(D),
+    /// An `s` register.
+    S(F),
 }
 
 impl fmt::Display for Rt {
@@ -100,6 +112,7 @@ impl fmt::Display for Rt {
         match self {
             Self::G(reg) => reg.fmt(f),
             Self::D(reg) => reg.fmt(f),
+            Self::S(reg) => reg.fmt(f),
         }
     }
 }
@@ -195,6 +208,7 @@ fn decode_text(w: u32, pc: u64) -> Option<(String, Option<u64>)> {
                 (1, 0) => ("ldr", Rt::G(G(rd, true, false))),
                 (2, 0) => ("ldrsw", Rt::G(G(rd, true, false))),
                 (1, 1) => ("ldr", Rt::D(D(rd))),
+                (0, 1) => ("ldr", Rt::S(F(false, rd))),
                 _ => return None,
             };
             relative(format_args!("{name} {reg}, "), signed(w, 5, 19) * 4, pc)
@@ -527,7 +541,8 @@ fn memory(w: u32, rt: u32, rn: u32, rm: u32) -> Option<String> {
     }
     let opc = field(w, 22, 2);
     let (suffix, reg) = match (size, fp, opc) {
-        (_, true, _) if size != 3 || opc > 1 => return None,
+        (_, true, _) if size < 2 || opc > 1 => return None,
+        (2, true, _) => ("", Rt::S(F(false, rt))),
         (_, true, _) => ("", Rt::D(D(rt))),
         (3, false, 2..) | (2, false, 3) => return None,
         (_, false, _) => {
@@ -578,8 +593,9 @@ fn memory(w: u32, rt: u32, rn: u32, rm: u32) -> Option<String> {
     None
 }
 
-/// Scalar double FP: arithmetic, compares, `fcsel`, `fmov` (register, immediate, to/from a
-/// general register), `movi d`, and integer conversions.
+/// Scalar FP: double and single arithmetic, compares, `fcsel`, `fmov` (register, to/from a
+/// general register), `fcvt` between them, and integer conversions; double `fmov` immediate
+/// and `movi d`; the `NEON` `cnt`/`addv`/`umov`/`bsl` forms used for `popcnt` and `copysign`.
 fn fp(w: u32, sf: bool, rd: u32, rn: u32, rm: u32) -> Option<String> {
     // The two-lane forms of the paired IR operations.
     if w & 0xffff_fc00 == 0x6ee1_f800 {
@@ -598,14 +614,36 @@ fn fp(w: u32, sf: bool, rd: u32, rn: u32, rm: u32) -> Option<String> {
         let ra = field(w, 10, 5);
         return Some(format!("fnmsub {}, {}, {}, {}", D(rd), D(rn), D(rm), D(ra)));
     }
-    if w & 0xffe0_0c00 == 0x1e60_0800 {
+    if w & 0xffff_fc00 == 0x0e20_5800 {
+        return Some(format!("cnt v{rd}.8b, v{rn}.8b"));
+    }
+    if w & 0xffff_fc00 == 0x0e31_b800 {
+        return Some(format!("addv b{rd}, v{rn}.8b"));
+    }
+    if w & 0xffff_fc00 == 0x0e01_3c00 {
+        return Some(format!("umov {}, v{rn}.b[0]", G(rd, false, false)));
+    }
+    if w & 0xffe0_fc00 == 0x2e60_1c00 {
+        return Some(format!("bsl v{rd}.8b, v{rn}.8b, v{rm}.8b"));
+    }
+    if w & 0xffff_fc00 == 0x1e22_c000 {
+        return Some(format!("fcvt {}, {}", D(rd), F(false, rn)));
+    }
+    if w & 0xffff_fc00 == 0x1e62_4000 {
+        return Some(format!("fcvt {}, {}", F(false, rd), D(rn)));
+    }
+    // Scalar `s` (type 00) and `d` (type 01) forms share encodings apart from bit 22.
+    let dbl = field(w, 22, 1) == 1;
+    let r = |n| F(dbl, n);
+    let ws = w & !0x0040_0000;
+    if ws & 0xffe0_0c00 == 0x1e20_0800 {
         let names = [
             "fmul", "fdiv", "fadd", "fsub", "fmax", "fmin", "fmaxnm", "fminnm", "fnmul",
         ];
         let name = names.get(field(w, 12, 4) as usize)?;
-        return Some(format!("{name} {}, {}, {}", D(rd), D(rn), D(rm)));
+        return Some(format!("{name} {}, {}, {}", r(rd), r(rn), r(rm)));
     }
-    if w & 0xffe0_7c00 == 0x1e60_4000 {
+    if ws & 0xffe0_7c00 == 0x1e20_4000 {
         let name = match field(w, 15, 6) {
             0 => "fmov",
             1 => "fabs",
@@ -620,18 +658,18 @@ fn fp(w: u32, sf: bool, rd: u32, rn: u32, rm: u32) -> Option<String> {
             15 => "frinti",
             _ => return None,
         };
-        return Some(format!("{name} {}, {}", D(rd), D(rn)));
+        return Some(format!("{name} {}, {}", r(rd), r(rn)));
     }
-    if w & 0xffe0_fc07 == 0x1e60_2000 {
+    if ws & 0xffe0_fc07 == 0x1e20_2000 {
         let name = if field(w, 4, 1) == 1 { "fcmpe" } else { "fcmp" };
         if field(w, 3, 1) == 1 {
-            return (rm == 0).then(|| format!("{name} {}, #0.0", D(rn)));
+            return (rm == 0).then(|| format!("{name} {}, #0.0", r(rn)));
         }
-        return Some(format!("{name} {}, {}", D(rn), D(rm)));
+        return Some(format!("{name} {}, {}", r(rn), r(rm)));
     }
-    if w & 0xffe0_0c00 == 0x1e60_0c00 {
+    if ws & 0xffe0_0c00 == 0x1e20_0c00 {
         let cond = COND[field(w, 12, 4) as usize];
-        return Some(format!("fcsel {}, {}, {}, {cond}", D(rd), D(rn), D(rm)));
+        return Some(format!("fcsel {}, {}, {}, {cond}", r(rd), r(rn), r(rm)));
     }
     if w & 0xffe0_1fe0 == 0x1e60_1000 {
         let imm8 = field(w, 13, 8);
@@ -666,13 +704,13 @@ fn fp(w: u32, sf: bool, rd: u32, rn: u32, rm: u32) -> Option<String> {
         return (sf || fbits <= 32)
             .then(|| format!("{name} {}, {}, #{fbits}", D(rd), G(rn, sf, false)));
     }
-    if w & 0x7fe0_fc00 == 0x1e60_0000 {
+    if ws & 0x7fe0_fc00 == 0x1e20_0000 {
         let gpr = |n| G(n, sf, false);
         let name = match field(w, 16, 5) {
-            0b00_010 => return Some(format!("scvtf {}, {}", D(rd), gpr(rn))),
-            0b00_011 => return Some(format!("ucvtf {}, {}", D(rd), gpr(rn))),
-            0b00_110 if sf => return Some(format!("fmov {}, {}", gpr(rd), D(rn))),
-            0b00_111 if sf => return Some(format!("fmov {}, {}", D(rd), gpr(rn))),
+            0b00_010 => return Some(format!("scvtf {}, {}", r(rd), gpr(rn))),
+            0b00_011 => return Some(format!("ucvtf {}, {}", r(rd), gpr(rn))),
+            0b00_110 if sf == dbl => return Some(format!("fmov {}, {}", gpr(rd), r(rn))),
+            0b00_111 if sf == dbl => return Some(format!("fmov {}, {}", r(rd), gpr(rn))),
             0b00_000 => "fcvtns",
             0b00_001 => "fcvtnu",
             0b00_100 => "fcvtas",
@@ -685,7 +723,7 @@ fn fp(w: u32, sf: bool, rd: u32, rn: u32, rm: u32) -> Option<String> {
             0b11_001 => "fcvtzu",
             _ => return None,
         };
-        return Some(format!("{name} {}, {}", gpr(rd), D(rn)));
+        return Some(format!("{name} {}, {}", gpr(rd), r(rn)));
     }
     None
 }

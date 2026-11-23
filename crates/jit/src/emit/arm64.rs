@@ -1801,20 +1801,7 @@ pub enum Fp1 {
 
 /// `op dd, dn`.
 pub const fn fp1(op: Fp1, rd: Fpr, rn: Fpr) -> u32 {
-    let opcode = match op {
-        Fp1::Fmov => 0,
-        Fp1::Fabs => 1,
-        Fp1::Fneg => 2,
-        Fp1::Fsqrt => 3,
-        Fp1::Frintn => 8,
-        Fp1::Frintp => 9,
-        Fp1::Frintm => 10,
-        Fp1::Frintz => 11,
-        Fp1::Frinta => 12,
-        Fp1::Frintx => 14,
-        Fp1::Frinti => 15,
-    };
-    0x1e60_4000 | opcode << 15 | rn.code() << 5 | rd.code()
+    0x1e60_4000 | fp1_opcode(op) << 15 | rn.code() << 5 | rd.code()
 }
 
 /// `fcmp dn, dm` (or `fcmp dn, #0.0` when `rm` is `None`); `fcmpe` when `signalling`.
@@ -1895,22 +1882,45 @@ pub enum FpInt {
     Fcvtzu,
 }
 
+impl FpInt {
+    /// The `rmode:opcode` bits of the conversion.
+    const fn bits(self) -> u32 {
+        match self {
+            Self::Fcvtns => 0x00_0000,
+            Self::Fcvtnu => 0x01_0000,
+            Self::Fcvtas => 0x04_0000,
+            Self::Fcvtau => 0x05_0000,
+            Self::Fcvtps => 0x08_0000,
+            Self::Fcvtpu => 0x09_0000,
+            Self::Fcvtms => 0x10_0000,
+            Self::Fcvtmu => 0x11_0000,
+            Self::Fcvtzs => 0x18_0000,
+            Self::Fcvtzu => 0x19_0000,
+        }
+    }
+}
+
+/// The opcode field of a one-source FP operation.
+const fn fp1_opcode(op: Fp1) -> u32 {
+    match op {
+        Fp1::Fmov => 0,
+        Fp1::Fabs => 1,
+        Fp1::Fneg => 2,
+        Fp1::Fsqrt => 3,
+        Fp1::Frintn => 8,
+        Fp1::Frintp => 9,
+        Fp1::Frintm => 10,
+        Fp1::Frintz => 11,
+        Fp1::Frinta => 12,
+        Fp1::Frintx => 14,
+        Fp1::Frinti => 15,
+    }
+}
+
 /// `op rd, dn` (`w` is the integer width; the zero register is allowed).
 pub const fn fp_to_int(op: FpInt, w: Width, rd: Gpr, rn: Fpr) -> Result<u32, EmitError> {
-    let bits = match op {
-        FpInt::Fcvtns => 0x00_0000,
-        FpInt::Fcvtnu => 0x01_0000,
-        FpInt::Fcvtas => 0x04_0000,
-        FpInt::Fcvtau => 0x05_0000,
-        FpInt::Fcvtps => 0x08_0000,
-        FpInt::Fcvtpu => 0x09_0000,
-        FpInt::Fcvtms => 0x10_0000,
-        FpInt::Fcvtmu => 0x11_0000,
-        FpInt::Fcvtzs => 0x18_0000,
-        FpInt::Fcvtzu => 0x19_0000,
-    };
     let rd = tri!(rz(rd));
-    Ok(0x1e60_0000 | w.sf() | bits | rn.code() << 5 | rd)
+    Ok(0x1e60_0000 | w.sf() | op.bits() | rn.code() << 5 | rd)
 }
 
 /// `scvtf`/`ucvtf dd, rn` for integers, or `dd, rn, #fbits` for fixed-point inputs.
@@ -1944,6 +1954,107 @@ pub const fn fmov_from_gpr(rd: Fpr, rn: Gpr) -> Result<u32, EmitError> {
 pub const fn fmov_to_gpr(rd: Gpr, rn: Fpr) -> Result<u32, EmitError> {
     let rd = tri!(rz(rd));
     Ok(0x9e66_0000 | rn.code() << 5 | rd)
+}
+
+// -------------------------------------------------------------------------------------------
+// Scalar single-precision floating point.
+
+/// `op sd, sn, sm`.
+pub const fn fp2_s(op: Fp2, rd: Fpr, rn: Fpr, rm: Fpr) -> u32 {
+    0x1e20_0800 | rm.code() << 16 | (op as u32) << 12 | rn.code() << 5 | rd.code()
+}
+
+/// `op sd, sn`.
+pub const fn fp1_s(op: Fp1, rd: Fpr, rn: Fpr) -> u32 {
+    0x1e20_4000 | fp1_opcode(op) << 15 | rn.code() << 5 | rd.code()
+}
+
+/// `fcmp sn, sm` (or `fcmp sn, #0.0` when `rm` is `None`); `fcmpe` when `signalling`.
+pub const fn fcmp_s(signalling: bool, rn: Fpr, rm: Option<Fpr>) -> u32 {
+    let (rm, zero) = match rm {
+        Some(rm) => (rm.code(), 0),
+        None => (0, 8),
+    };
+    0x1e20_2000 | rm << 16 | rn.code() << 5 | (signalling as u32) << 4 | zero
+}
+
+/// `fcsel sd, sn, sm, cond`.
+pub const fn fcsel_s(rd: Fpr, rn: Fpr, rm: Fpr, cond: Cond) -> u32 {
+    0x1e20_0c00 | rm.code() << 16 | cond.code() << 12 | rn.code() << 5 | rd.code()
+}
+
+/// `fcvt dd, sn`: widen single to double.
+pub const fn fcvt_d_from_s(rd: Fpr, rn: Fpr) -> u32 {
+    0x1e22_c000 | rn.code() << 5 | rd.code()
+}
+
+/// `fcvt sd, dn`: narrow double to single (current rounding mode).
+pub const fn fcvt_s_from_d(rd: Fpr, rn: Fpr) -> u32 {
+    0x1e62_4000 | rn.code() << 5 | rd.code()
+}
+
+/// `op rd, sn` (`w` is the integer width; the zero register is allowed).
+pub const fn fp_s_to_int(op: FpInt, w: Width, rd: Gpr, rn: Fpr) -> Result<u32, EmitError> {
+    let rd = tri!(rz(rd));
+    Ok(0x1e20_0000 | w.sf() | op.bits() | rn.code() << 5 | rd)
+}
+
+/// `scvtf`/`ucvtf sd, rn` (the zero register is allowed).
+pub const fn int_to_fp_s(signed: bool, w: Width, rd: Fpr, rn: Gpr) -> Result<u32, EmitError> {
+    let rn = tri!(rz(rn));
+    let opcode = if signed { 0x02_0000 } else { 0x03_0000 };
+    Ok(0x1e20_0000 | w.sf() | opcode | rn << 5 | rd.code())
+}
+
+/// `fmov sd, wn` (bit copy).
+pub const fn fmov_s_from_gpr(rd: Fpr, rn: Gpr) -> Result<u32, EmitError> {
+    let rn = tri!(rz(rn));
+    Ok(0x1e27_0000 | rn << 5 | rd.code())
+}
+
+/// `fmov wd, sn` (bit copy).
+pub const fn fmov_s_to_gpr(rd: Gpr, rn: Fpr) -> Result<u32, EmitError> {
+    let rd = tri!(rz(rd));
+    Ok(0x1e26_0000 | rn.code() << 5 | rd)
+}
+
+/// A single-precision load or store (`ldr`/`str st`).
+pub const fn ldst_fp_s(op: FpMem, rt: Fpr, addr: Addr) -> Result<u32, EmitError> {
+    let opc = match op {
+        FpMem::Str => 0,
+        FpMem::Ldr => 1,
+    };
+    ldst_raw(2, true, opc, rt.code(), addr)
+}
+
+/// `ldr st, label` with a byte displacement from the instruction (±1 MiB, multiple of 4).
+pub const fn ldr_literal_fp_s(rt: Fpr, offset: i64) -> Result<u32, EmitError> {
+    let imm = tri!(imm19(offset));
+    Ok(0x1c00_0000 | imm << 5 | rt.code())
+}
+
+// -------------------------------------------------------------------------------------------
+// `NEON` helpers.
+
+/// `cnt vd.8b, vn.8b`: per-byte population count.
+pub const fn cnt_8b(rd: Fpr, rn: Fpr) -> u32 {
+    0x0e20_5800 | rn.code() << 5 | rd.code()
+}
+
+/// `addv bd, vn.8b`: sum of the low eight bytes (the rest of `vd` becomes zero).
+pub const fn addv_8b(rd: Fpr, rn: Fpr) -> u32 {
+    0x0e31_b800 | rn.code() << 5 | rd.code()
+}
+
+/// `umov wd, vn.b[0]`: the low byte of `vn`, zero-extended.
+pub const fn umov_b0(rd: Gpr, rn: Fpr) -> Result<u32, EmitError> {
+    let rd = tri!(rz(rd));
+    Ok(0x0e01_3c00 | rn.code() << 5 | rd)
+}
+
+/// `bsl vd.8b, vn.8b, vm.8b`: bits of `vn` where `vd` is set, else bits of `vm`.
+pub const fn bsl_8b(rd: Fpr, rn: Fpr, rm: Fpr) -> u32 {
+    0x2e60_1c00 | rm.code() << 16 | rn.code() << 5 | rd.code()
 }
 
 // -------------------------------------------------------------------------------------------

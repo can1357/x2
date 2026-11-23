@@ -87,3 +87,53 @@ fn unknown_words_are_data() {
         assert_eq!((decoded.len, decoded.target), (4, None));
     }
 }
+
+#[test]
+fn single_precision_and_neon_helpers_decode() {
+    // Words from `clang -c -target arm64-apple-macos`; text in `llvm-mc` spelling.
+    let cases: [(u32, &str); 31] = [
+        (0x1e23_2841, "fadd s1, s2, s3"),
+        (0x1e31_881f, "fnmul s31, s0, s17"),
+        (0x1e26_68a4, "fmaxnm s4, s5, s6"),
+        (0x1e21_c041, "fsqrt s1, s2"),
+        (0x1e27_c083, "frinti s3, s4"),
+        (0x1e21_43c0, "fneg s0, s30"),
+        (0x1e20_4107, "fmov s7, s8"),
+        (0x1e22_2020, "fcmp s1, s2"),
+        (0x1e20_2078, "fcmpe s3, #0.0"),
+        (0x1e23_bc41, "fcsel s1, s2, s3, lt"),
+        (0x1e22_c041, "fcvt d1, s2"),
+        (0x1e62_4083, "fcvt s3, d4"),
+        (0x1e38_0041, "fcvtzs w1, s2"),
+        (0x9e39_0083, "fcvtzu x3, s4"),
+        (0x9e30_00c5, "fcvtms x5, s6"),
+        (0x1e22_0041, "scvtf s1, w2"),
+        (0x9e23_0083, "ucvtf s3, x4"),
+        (0x1e27_00c5, "fmov s5, w6"),
+        (0x1e26_0107, "fmov w7, s8"),
+        (0x1e27_03e9, "fmov s9, wzr"),
+        (0xbd40_0841, "ldr s1, [x2, #8]"),
+        (0xbd3f_ffe3, "str s3, [sp, #16380]"),
+        (0xbc5f_c0a4, "ldur s4, [x5, #-4]"),
+        (0xbc1f_8ce6, "str s6, [x7, #-8]!"),
+        (0xbc40_4528, "ldr s8, [x9], #4"),
+        (0xbc6c_796a, "ldr s10, [x11, x12, lsl #2]"),
+        (0xbc2f_c9cd, "str s13, [x14, w15, sxtw]"),
+        (0x0e20_5841, "cnt v1.8b, v2.8b"),
+        (0x0e31_b883, "addv b3, v4.8b"),
+        (0x0e01_3cc5, "umov w5, v6.b[0]"),
+        (0x2e69_1d07, "bsl v7.8b, v8.8b, v9.8b"),
+    ];
+    for (word, text) in cases {
+        let decoded = decode(word, 0x1000);
+        assert_eq!(decoded.text, text, "{word:08x}");
+        assert_eq!((decoded.len, decoded.target), (4, None));
+    }
+    let literal = decode(0x1c00_0041, 0x1000);
+    assert_eq!(literal.text, "ldr s1, #8");
+    assert_eq!(literal.target, Some(0x1008));
+    // Mismatched widths are not `fmov` bit copies.
+    for word in [0x9e26_0107u32, 0x1e66_0107] {
+        assert_eq!(decode(word, 0).text, format!(".word 0x{word:08x}"));
+    }
+}

@@ -1320,3 +1320,89 @@ fn target_register_sets_match_the_contract() {
     assert!(t::tb_reaches(0x8000, 0));
     assert!(!t::bcond_reaches(0, 2));
 }
+
+const fn d(n: u8) -> Fpr {
+    Fpr::d(n).unwrap()
+}
+
+const fn x(n: u8) -> Gpr {
+    Gpr::x(n).unwrap()
+}
+
+/// Single-precision and `NEON` helper encodings, checked against
+/// `clang -c -target arm64-apple-macos` + `objdump -d`.
+#[test]
+fn single_precision_and_neon_helpers_match_the_system_assembler() {
+    let cases: [(&str, Result<u32, EmitError>, u32); 32] = [
+        ("fadd s1, s2, s3", Ok(fp2_s(Fp2::Fadd, d(1), d(2), d(3))), 0x1e23_2841),
+        ("fnmul s31, s0, s17", Ok(fp2_s(Fp2::Fnmul, d(31), d(0), d(17))), 0x1e31_881f),
+        ("fmaxnm s4, s5, s6", Ok(fp2_s(Fp2::Fmaxnm, d(4), d(5), d(6))), 0x1e26_68a4),
+        ("fsqrt s1, s2", Ok(fp1_s(Fp1::Fsqrt, d(1), d(2))), 0x1e21_c041),
+        ("frinti s3, s4", Ok(fp1_s(Fp1::Frinti, d(3), d(4))), 0x1e27_c083),
+        ("fneg s0, s30", Ok(fp1_s(Fp1::Fneg, d(0), d(30))), 0x1e21_43c0),
+        ("fmov s7, s8", Ok(fp1_s(Fp1::Fmov, d(7), d(8))), 0x1e20_4107),
+        ("fcmp s1, s2", Ok(fcmp_s(false, d(1), Some(d(2)))), 0x1e22_2020),
+        ("fcmpe s3, #0.0", Ok(fcmp_s(true, d(3), None)), 0x1e20_2078),
+        ("fcsel s1, s2, s3, lt", Ok(fcsel_s(d(1), d(2), d(3), Cond::Lt)), 0x1e23_bc41),
+        ("fcvt d1, s2", Ok(fcvt_d_from_s(d(1), d(2))), 0x1e22_c041),
+        ("fcvt s3, d4", Ok(fcvt_s_from_d(d(3), d(4))), 0x1e62_4083),
+        ("fcvtzs w1, s2", fp_s_to_int(FpInt::Fcvtzs, Width::W, x(1), d(2)), 0x1e38_0041),
+        ("fcvtzu x3, s4", fp_s_to_int(FpInt::Fcvtzu, Width::X, x(3), d(4)), 0x9e39_0083),
+        ("fcvtms x5, s6", fp_s_to_int(FpInt::Fcvtms, Width::X, x(5), d(6)), 0x9e30_00c5),
+        ("scvtf s1, w2", int_to_fp_s(true, Width::W, d(1), x(2)), 0x1e22_0041),
+        ("ucvtf s3, x4", int_to_fp_s(false, Width::X, d(3), x(4)), 0x9e23_0083),
+        ("fmov s5, w6", fmov_s_from_gpr(d(5), x(6)), 0x1e27_00c5),
+        ("fmov w7, s8", fmov_s_to_gpr(x(7), d(8)), 0x1e26_0107),
+        ("fmov s9, wzr", fmov_s_from_gpr(d(9), Gpr::ZR), 0x1e27_03e9),
+        ("ldr s1, [x2, #8]", ldst_fp_s(FpMem::Ldr, d(1), Addr::Scaled(x(2), 8)), 0xbd40_0841),
+        (
+            "str s3, [sp, #16380]",
+            ldst_fp_s(FpMem::Str, d(3), Addr::Scaled(Gpr::SP, 16380)),
+            0xbd3f_ffe3,
+        ),
+        ("ldur s4, [x5, #-4]", ldst_fp_s(FpMem::Ldr, d(4), Addr::Unscaled(x(5), -4)), 0xbc5f_c0a4),
+        ("str s6, [x7, #-8]!", ldst_fp_s(FpMem::Str, d(6), Addr::Pre(x(7), -8)), 0xbc1f_8ce6),
+        ("ldr s8, [x9], #4", ldst_fp_s(FpMem::Ldr, d(8), Addr::Post(x(9), 4)), 0xbc40_4528),
+        (
+            "ldr s10, [x11, x12, lsl #2]",
+            ldst_fp_s(FpMem::Ldr, d(10), Addr::Index(x(11), x(12), IndexExt::Lsl, true)),
+            0xbc6c_796a,
+        ),
+        (
+            "str s13, [x14, w15, sxtw]",
+            ldst_fp_s(FpMem::Str, d(13), Addr::Index(x(14), x(15), IndexExt::Sxtw, false)),
+            0xbc2f_c9cd,
+        ),
+        ("ldr s1, #8", ldr_literal_fp_s(d(1), 8), 0x1c00_0041),
+        ("cnt v1.8b, v2.8b", Ok(cnt_8b(d(1), d(2))), 0x0e20_5841),
+        ("addv b3, v4.8b", Ok(addv_8b(d(3), d(4))), 0x0e31_b883),
+        ("umov w5, v6.b[0]", umov_b0(x(5), d(6)), 0x0e01_3cc5),
+        ("bsl v7.8b, v8.8b, v9.8b", Ok(bsl_8b(d(7), d(8), d(9))), 0x2e69_1d07),
+    ];
+    for (text, got, want) in cases {
+        assert_eq!(got, Ok(want), "{text}");
+    }
+}
+
+#[test]
+fn single_precision_operand_errors() {
+    assert_eq!(
+        ldst_fp_s(FpMem::Ldr, d(0), Addr::Scaled(x(1), 6)),
+        Err(EmitError::Misaligned)
+    );
+    assert_eq!(
+        ldst_fp_s(FpMem::Ldr, d(0), Addr::Scaled(x(1), 4 * 4096)),
+        Err(EmitError::OutOfRange)
+    );
+    assert_eq!(
+        ldst_fp_s(FpMem::Str, d(0), Addr::Unscaled(x(1), 256)),
+        Err(EmitError::OutOfRange)
+    );
+    assert_eq!(ldr_literal_fp_s(d(0), 2), Err(EmitError::Misaligned));
+    assert_eq!(ldr_literal_fp_s(d(0), 1 << 20), Err(EmitError::OutOfRange));
+    assert!(fmov_s_from_gpr(d(0), Gpr::SP).is_err());
+    assert!(fmov_s_to_gpr(Gpr::SP, d(0)).is_err());
+    assert!(umov_b0(Gpr::SP, d(0)).is_err());
+    assert!(int_to_fp_s(true, Width::W, d(0), Gpr::SP).is_err());
+    assert!(fp_s_to_int(FpInt::Fcvtzs, Width::W, Gpr::SP, d(0)).is_err());
+}

@@ -4,8 +4,9 @@
 //! Covered: legacy `66`/`f2`/`f3`/`2e` prefixes and REX, full ModRM/SIB
 //! addressing (RIP-relative included), the integer ALU, move, extend, shift, multiply/divide,
 //! bit-test and condition-code groups, rel8/rel32 and indirect branches, stack ops, multi-byte
-//! NOPs and the SSE2 scalar-double set. Text is LLVM's Intel syntax with relative branch
-//! displacements (`jne 16`); any other or truncated byte sequence decodes as one `.byte`.
+//! NOPs, the SSE/SSE2 scalar single/double sets, SSE4.1 rounding and `popcnt`/`lzcnt`/`tzcnt`.
+//! Text is LLVM's Intel syntax with relative branch displacements (`jne 16`); any other or
+//! truncated byte sequence decodes as one `.byte`.
 
 use std::fmt::Write as _;
 
@@ -536,7 +537,12 @@ impl Decoder<'_> {
             (None, _, 0xbc) => self.reg_rm("bsf", gpr, gpr, size, false)?,
             (None, _, 0xbd) => self.reg_rm("bsr", gpr, gpr, size, false)?,
             (None, false, 0x28) => self.reg_rm("movaps", xmm, xmm, Size::X, false)?,
-            (None, false, 0x57) => self.reg_rm("xorps", xmm, xmm, Size::X, false)?,
+            (None, false, 0x54..0x58) => {
+                let mnem = ["andps", "andnps", "orps", "xorps"][usize::from(op - 0x54)];
+                self.reg_rm(mnem, xmm, xmm, Size::X, false)?
+            }
+            (None, false, 0x2e) => self.reg_rm("ucomiss", xmm, xmm, Size::D, false)?,
+            (None, false, 0x2f) => self.reg_rm("comiss", xmm, xmm, Size::D, false)?,
             (None, true, 0x54..0x58) => {
                 let mnem = ["andpd", "andnpd", "orpd", "xorpd"][usize::from(op - 0x54)];
                 self.reg_rm(mnem, xmm, xmm, Size::X, false)?
@@ -565,10 +571,12 @@ impl Decoder<'_> {
                 self.reg_rm(mnem, xmm, file, size, op == 0x7e)?
             }
             (None, true, 0x3a) => {
-                if self.u8()? != 0x0b {
-                    return None;
-                }
-                let rm = self.reg_rm("roundsd", xmm, xmm, Size::Q, false)?;
+                let (mnem, size) = match self.u8()? {
+                    0x0a => ("roundss", Size::D),
+                    0x0b => ("roundsd", Size::Q),
+                    _ => return None,
+                };
+                let rm = self.reg_rm(mnem, xmm, xmm, size, false)?;
                 format!("{rm}, {}", self.u8()?)
             }
             (Some(0xf2), false, 0x10) => self.reg_rm("movsd", xmm, xmm, Size::Q, false)?,
@@ -593,6 +601,39 @@ impl Decoder<'_> {
                     _ => "maxsd",
                 };
                 self.reg_rm(mnem, xmm, xmm, Size::Q, false)?
+            }
+            (Some(0xf2), false, 0x5a) => self.reg_rm("cvtsd2ss", xmm, xmm, Size::Q, false)?,
+            (Some(0xf3), false, 0x10) => self.reg_rm("movss", xmm, xmm, Size::D, false)?,
+            (Some(0xf3), false, 0x11) => self.reg_rm("movss", xmm, xmm, Size::D, true)?,
+            (Some(0xf3), false, 0x2a) => {
+                let int = if self.w() { Size::Q } else { Size::D };
+                self.reg_rm("cvtsi2ss", xmm, File::Gpr(int), int, false)?
+            }
+            (Some(0xf3), false, 0x2c | 0x2d) => {
+                let mnem = if op == 0x2c { "cvttss2si" } else { "cvtss2si" };
+                let int = if self.w() { Size::Q } else { Size::D };
+                self.reg_rm(mnem, File::Gpr(int), xmm, Size::D, false)?
+            }
+            (Some(0xf3), false, 0x5a) => self.reg_rm("cvtss2sd", xmm, xmm, Size::D, false)?,
+            (Some(0xf3), false, 0x51 | 0x58 | 0x59 | 0x5c..0x60) => {
+                let mnem = match op {
+                    0x51 => "sqrtss",
+                    0x58 => "addss",
+                    0x59 => "mulss",
+                    0x5c => "subss",
+                    0x5d => "minss",
+                    0x5e => "divss",
+                    _ => "maxss",
+                };
+                self.reg_rm(mnem, xmm, xmm, Size::D, false)?
+            }
+            (Some(0xf3), false, 0xb8 | 0xbc | 0xbd) => {
+                let mnem = match op {
+                    0xb8 => "popcnt",
+                    0xbc => "tzcnt",
+                    _ => "lzcnt",
+                };
+                self.reg_rm(mnem, gpr, gpr, size, false)?
             }
             _ => return None,
         };
