@@ -44,6 +44,8 @@ pub struct EvalSite {
     /// The caller's `new.target` binding, when its nearest non-arrow function is
     /// constructible.
     pub new_target: Option<BindingId>,
+    /// Whether the call is inside a non-arrow function, where `new.target` is allowed.
+    pub in_function: bool,
 }
 
 /// The environment of code compiled for `eval`, decoded from a [`describe`]d string.
@@ -58,9 +60,11 @@ pub struct Outer {
     /// The entry holding the home object of `super`.
     pub home: Option<usize>,
     /// The entry holding the caller's `new.target`. Without one, `new.target` in the eval
-    /// code is `undefined` inside a function (the scope's kind says so) and a syntax error
+    /// code is `undefined` inside a function ([`Self::in_function`]) and a syntax error
     /// outside.
     pub new_target: Option<usize>,
+    /// Whether the caller is inside a non-arrow function.
+    pub in_function: bool,
 }
 
 /// One binding of an [`Outer`] environment.
@@ -134,7 +138,8 @@ pub fn describe(t: &ScopeTable, site: &EvalSite) -> String {
             .map_or_else(|| "-".to_owned(), |index| index.to_string())
     };
     let mut text = format!(
-        "{}\t{}\t{}\t{}\n",
+        "{}\t{}\t{}\t{}\t{}\n",
+        u8::from(site.in_function),
         index_of(site.new_target),
         index_of(site.this),
         index_of(site.arguments),
@@ -178,6 +183,7 @@ pub fn parse_outer(text: &str) -> Option<Outer> {
     }
     let mut lines = text.lines();
     let mut flags = lines.next()?.split('\t');
+    let in_function = flags.next()? == "1";
     let new_target = index(flags.next()?)?;
     let this = index(flags.next()?)?;
     let arguments = index(flags.next()?)?;
@@ -216,6 +222,7 @@ pub fn parse_outer(text: &str) -> Option<Outer> {
         arguments,
         home,
         new_target,
+        in_function,
     })
 }
 
@@ -256,6 +263,7 @@ pub fn analyze_eval(
         enum_members: FastMap::default(),
         derived_ctors: Vec::new(),
         field_initializers: None,
+        eval_in_function: outer.in_function,
     };
     let outer_kind = if outer.arguments.is_some() {
         FuncKind::Function
@@ -412,6 +420,7 @@ impl Analyzer {
                 arguments,
                 home,
                 new_target,
+                in_function: this_func.is_some(),
             },
         );
     }

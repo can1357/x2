@@ -31,8 +31,9 @@ use parser::ParseArena;
 pub const FILENAME: &str = "<eval>";
 
 /// The environment of indirect eval and `Function` code: one cell, holding the global
-/// object as `this`.
-pub const GLOBAL_ENVIRONMENT: &str = "0\t0\t-\t-\n0\tt\t-\t-\t0\tthis\n";
+/// object as `this`, outside any function (the flags line: inside a function, then the
+/// `new.target`, `this`, `arguments` and home entries).
+pub const GLOBAL_ENVIRONMENT: &str = "0\t-\t0\t-\t-\n0\tt\t-\t-\t0\tthis\n";
 
 /// Where dynamic code runs.
 #[derive(Clone, Copy, Debug)]
@@ -454,6 +455,7 @@ mod tests {
         let this = outer.this.expect("a function's this");
         assert_eq!(outer.entries[this].kind, BindKind::This);
         assert!(outer.arguments.is_some());
+        assert!(outer.in_function);
         let new_target = outer.new_target.expect("a constructible function's new.target");
         assert_eq!(outer.entries[new_target].kind, BindKind::Hidden);
         let code = compile_eval("b + shadow", Scope::Direct(&description)).expect("compiles");

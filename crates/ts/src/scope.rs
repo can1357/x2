@@ -465,6 +465,7 @@ pub fn analyze(program: &Program, mode: Mode) -> Result<ScopeTable, CompileError
         enum_members: FastMap::default(),
         derived_ctors: Vec::new(),
         field_initializers: None,
+        eval_in_function: false,
     };
     analyzer.module(program);
     if let Some(error) = analyzer.error {
@@ -547,6 +548,10 @@ struct Analyzer {
     /// The class constructor whose instance field initializers are being analyzed: they run
     /// in its frame but, as methods would, see `new.target` as `undefined`.
     field_initializers: Option<FuncId>,
+    /// For `eval` code, whether its caller is inside a non-arrow function: `new.target`
+    /// reaching scope [`MODULE`] (the caller's environment) without the caller's binding is
+    /// then `undefined` rather than a syntax error.
+    eval_in_function: bool,
 }
 
 /// The body of a function being analyzed.
@@ -870,12 +875,12 @@ impl Analyzer {
                 }
                 continue;
             }
-            let provides_this = scope.kind.provides_this();
+            let undefined = if current == MODULE { self.eval_in_function } else { scope.kind.provides_this() };
             if let Some(binding) = self.new_target_of(current) {
                 self.use_binding(binding);
                 return Some(binding);
             }
-            if provides_this {
+            if undefined {
                 return None;
             }
             break;
