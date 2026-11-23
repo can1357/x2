@@ -8,22 +8,79 @@
 //! other code. Constant folding runs on this runtime's arithmetic ([`RuntimeFold`]).
 
 use core::fmt::Write as _;
+use std::sync::Arc;
 
 use abi::Value;
 use compiler::cpython::{self, CodeObject, Const, Fold, UnaryKind};
 use compiler::{CodeUnit, Constant, Int};
-use frontend::ast::{Mode, PyString};
+use frontend::ast::{Ast, Mode, PyString};
 use frontend::lex::SourceKind;
-use frontend::scope::ScopeId;
+use frontend::scope::{ScopeId, SymbolTable};
 use objects::number::{self, BinOp, UnaryOp};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Exc, Gc, PyResult, bytes, call, complex, container, int, set, slice};
 
 use super::{Code, StandIn, new_stand_in, new_twin, prepare_tree, to_unit, unit::int_constant};
+use crate::registry::StateKey;
 use crate::scratch::rooted;
 use crate::source;
 use crate::state::VmThread;
+
+/// The input of a compilation, kept so the functions it defines can be twinned.
+///
+/// Code read from a file is recompiled from the file; code compiled from a string or an
+/// AST object has no file, so `compile()`, `exec()` and `eval()` keep their input once a
+/// consumer asked for it ([`keep_sources`]). All code objects of one compilation share it.
+pub enum Retained {
+    /// Source text.
+    Text {
+        /// The decoded text.
+        text: Box<str>,
+        /// The parse mode (`exec`, `eval` or `single`).
+        mode: Mode,
+        /// The compiler options of the compilation.
+        options: compiler::Options,
+    },
+    /// An AST object, as converted to x2's arena and analysed for the compilation.
+    Tree {
+        /// The converted AST.
+        ast: Box<Ast>,
+        /// Its symbol table.
+        table: Box<SymbolTable>,
+        /// The compiler options of the compilation.
+        options: compiler::Options,
+    },
+}
+
+/// Whether compilations keep their input (`True` once [`keep_sources`] ran).
+static KEEP_SOURCES: StateKey = StateKey::new("code.keep_sources");
+
+/// `_x2.keep_compiled_sources()`: from now on, compilations keep their input ([`retain`]).
+///
+/// Code compiled from a string or an AST object then has a source [`cpython_code`] can twin
+/// its functions from. numba's wheel patch calls it at import: numba compiles functions it
+/// generates with `exec()` and `compile()`.
+pub fn keep_sources(vm: &mut VmThread) {
+    vm.set_state(&KEEP_SOURCES, Value::TRUE);
+}
+
+/// Whether compilations keep their input ([`keep_sources`]).
+pub fn keeps_sources(vm: &VmThread) -> bool {
+    vm.state(&KEEP_SOURCES) == Value::TRUE
+}
+
+/// Records that `code` (the module, expression or interactive code a compilation just
+/// loaded) was compiled from `input`; its nested code objects share the record as they load.
+pub fn retain(code: Gc<Code>, input: Retained) {
+    let input = Arc::new(input);
+    code.set_retained(&input);
+    for &value in code.consts() {
+        if let Some(child) = Gc::<Code>::downcast(value) {
+            child.set_retained(&input);
+        }
+    }
+}
 
 /// `_x2.cpython_code(code)`: the CPython twin of `code`, made on first request and cached;
 /// a twin is its own twin.
@@ -52,7 +109,8 @@ fn text(value: Value) -> String {
     })
 }
 
-/// The CPython code object for `code`, emitted from its recompiled source file.
+/// The CPython code object for `code`, emitted from the input it was compiled from: the
+/// kept string or AST ([`retain`]), else its source file, recompiled.
 fn emit(vm: &mut VmThread, code: Gc<Code>) -> PyResult<CodeObject> {
     let qualname = text(code.qualname());
     let filename = text(code.filename());
@@ -62,24 +120,8 @@ fn emit(vm: &mut VmThread, code: Gc<Code>) -> PyResult<CodeObject> {
             format!("no CPython bytecode for {qualname}: {reason}"),
         )
     };
-    let raw = match std::fs::read(&filename) {
-        Ok(raw) => raw,
-        Err(_) if filename.starts_with('<') => {
-            return Err(unavailable(
-                vm,
-                format!("it was compiled from a string ({filename})"),
-            ));
-        }
-        Err(error) => {
-            return Err(unavailable(
-                vm,
-                format!("its source file {filename:?} cannot be read: {error}"),
-            ));
-        }
-    };
-    let decoded = source::decode(vm, &raw, &filename, SourceKind::Bytes)?;
-    let options = source::compile_options(vm);
-    // `to_unit` reads the nested code objects' tables, which load lazily.
+    // `to_unit` reads the nested code objects' tables, which load lazily; preparing them
+    // also hands them the kept input.
     prepare_tree(vm, code)?;
     let Some(live) = to_unit(vm, code).map(frozensets_sorted) else {
         return Err(unavailable(
@@ -87,29 +129,65 @@ fn emit(vm: &mut VmThread, code: Gc<Code>) -> PyResult<CodeObject> {
             "the code object was changed after compilation".into(),
         ));
     };
+    let kept = code.retained();
+    let parsed: (Ast, SymbolTable);
+    let (ast, table, options) = match kept.as_deref() {
+        Some(Retained::Tree {
+            ast,
+            table,
+            options,
+        }) => (&**ast, &**table, *options),
+        Some(Retained::Text {
+            text,
+            mode,
+            options,
+        }) => {
+            let Some(tree) = analyse(vm, text, *mode, *options) else {
+                return Err(unavailable(vm, "its kept source no longer parses".into()));
+            };
+            parsed = tree;
+            (&parsed.0, &parsed.1, *options)
+        }
+        None => {
+            let raw = match std::fs::read(&filename) {
+                Ok(raw) => raw,
+                Err(_) if filename.starts_with('<') => {
+                    return Err(unavailable(
+                        vm,
+                        format!(
+                            "it was compiled from a string ({filename}) while sources were \
+                             not kept (`_x2.keep_compiled_sources()`)"
+                        ),
+                    ));
+                }
+                Err(error) => {
+                    return Err(unavailable(
+                        vm,
+                        format!("its source file {filename:?} cannot be read: {error}"),
+                    ));
+                }
+            };
+            let decoded = source::decode(vm, &raw, &filename, SourceKind::Bytes)?;
+            let options = source::compile_options(vm);
+            let Some(tree) = analyse(vm, &decoded, Mode::Module, options) else {
+                return Err(unavailable(
+                    vm,
+                    format!("its source file {filename:?} no longer compiles"),
+                ));
+            };
+            parsed = tree;
+            (&parsed.0, &parsed.1, options)
+        }
+    };
     let first_line = code.first_line();
-    let digits = vm.rt.shared().int_max_str_digits;
     let budget = vm.rt.native_stack_budget();
-    // The compile mirrors `compiler::compile_source`, keeping the AST and symbol table.
-    let parsed = frontend::stack::with_budget(budget, || {
-        frontend::with_int_max_str_digits(digits, || {
-            let mut ast = frontend::parse::parse(&decoded, Mode::Module).ok()?;
-            let table = frontend::symtable::build_with_options(
-                &mut ast,
-                frontend::symtable::SymtableOptions {
-                    future_annotations: options.future_annotations,
-                    top_level_await: options.top_level_await,
-                },
-            )
-            .ok()?;
-            let unit = compiler::compile_with_options(&ast, &table, &filename, options).ok()?;
-            Some((ast, table, unit))
-        })
+    let unit = frontend::stack::with_budget(budget, || {
+        compiler::compile_with_options(ast, table, &filename, options).ok()
     });
-    let Some((ast, table, unit)) = parsed else {
+    let Some(unit) = unit else {
         return Err(unavailable(
             vm,
-            format!("its source file {filename:?} no longer compiles"),
+            format!("its source {filename:?} no longer compiles"),
         ));
     };
     let unit = frozensets_sorted(unit);
@@ -137,7 +215,7 @@ fn emit(vm: &mut VmThread, code: Gc<Code>) -> PyResult<CodeObject> {
     let scope = (0..table.scopes.len())
         .map(|index| ScopeId(index as u32))
         .filter(|&scope| {
-            cpython::scope_identity(&ast, &table, scope)
+            cpython::scope_identity(ast, table, scope)
                 .is_some_and(|(name, line)| *name == *qualname && line == first_line)
         })
         .nth(ordinal);
@@ -150,8 +228,8 @@ fn emit(vm: &mut VmThread, code: Gc<Code>) -> PyResult<CodeObject> {
     };
     let result = frontend::stack::with_budget(budget, || {
         cpython::emit(
-            &ast,
-            &table,
+            ast,
+            table,
             scope,
             &filename,
             emit_options,
@@ -159,6 +237,31 @@ fn emit(vm: &mut VmThread, code: Gc<Code>) -> PyResult<CodeObject> {
         )
     });
     result.map_err(|error| unavailable(vm, error.to_string()))
+}
+
+/// The AST and symbol table of `text` parsed in `mode`, as `compiler::compile_source` builds
+/// them; `None` on a syntax error.
+fn analyse(
+    vm: &VmThread,
+    text: &str,
+    mode: Mode,
+    options: compiler::Options,
+) -> Option<(Ast, SymbolTable)> {
+    let digits = vm.rt.shared().int_max_str_digits;
+    frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
+        frontend::with_int_max_str_digits(digits, || {
+            let mut ast = frontend::parse::parse(text, mode).ok()?;
+            let table = frontend::symtable::build_with_options(
+                &mut ast,
+                frontend::symtable::SymtableOptions {
+                    future_annotations: options.future_annotations,
+                    top_level_await: options.top_level_await,
+                },
+            )
+            .ok()?;
+            Some((ast, table))
+        })
+    })
 }
 
 /// `unit` with the items of every frozenset constant in pool order, in it and its children.

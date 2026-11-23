@@ -708,6 +708,14 @@ fn cpython_code(rt: &mut Rt, _: Value, obj: Value) -> PyResult<Value> {
     Ok(vm::code::cpython_code(vm, code)?.value(&vm.rt))
 }
 
+/// `_x2.keep_compiled_sources()`: from now on `compile()`, `exec()` and `eval()` keep their
+/// string or AST input, so `cpython_code` can twin the functions they define (ADR 0181).
+fn keep_compiled_sources(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: native functions receive the runtime of the running interpreter.
+    vm::code::keep_sources(unsafe { VmThread::from_rt(rt) });
+    Ok(Value::NONE)
+}
+
 /// `_x2.code_cache_stats()`: this interpreter's code-cache counters (ADR 0033): modules
 /// loaded from the cache, compiled because no valid entry existed, and entries written.
 fn code_cache_stats(rt: &mut Rt, _: Value) -> PyResult<Value> {
@@ -778,6 +786,9 @@ static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("cpython_code", NativeFn::OneArg(cpython_code)).with_doc(
         "cpython_code($module, code, /)\n--\n\nReturn a twin of a code object (or a function's code) that runs the same x2\ncode and reports the CPython 3.15 bytecode, constants, names and tables CPython\ncompiles from the same source. Raises NotImplementedError when the source file is\nmissing or changed, or the function uses a construct without CPython bytecode yet.",
+    ),
+    MethodDef::method("keep_compiled_sources", NativeFn::NoArgs(keep_compiled_sources)).with_doc(
+        "keep_compiled_sources($module, /)\n--\n\nFrom now on, keep the string or AST input of compile(), exec() and eval(), so\ncpython_code() can make CPython bytecode twins of the functions they define.",
     ),
     MethodDef::method("code_cache_stats", NativeFn::NoArgs(code_cache_stats)).with_doc(
         "code_cache_stats($module, /)\n--\n\nReturn {'hits', 'misses', 'writes'}: modules loaded from x2's code cache,\ncompiled because no valid entry existed, and entries written.",

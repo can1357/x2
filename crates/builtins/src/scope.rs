@@ -636,8 +636,31 @@ fn compile(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
         vm::source::set_syntax_metadata(vm, &text, mode);
         raised
     })?;
-    let code = vm.load_code(&unit)?;
+    let code = load_text_code(vm, &unit, &text, mode, options)?;
     Ok(code.value(&vm.rt))
+}
+
+/// Loads the code `compile()`, `exec()` or `eval()` made from `text`, keeping the text for
+/// CPython bytecode twins once a consumer asked for it (ADR 0181, `vm::code::keep_sources`).
+fn load_text_code(
+    vm: &mut VmThread,
+    unit: &compiler::CodeUnit,
+    text: &str,
+    mode: Mode,
+    options: compiler::Options,
+) -> PyResult<Gc<vm::code::Code>> {
+    let code = vm.load_code(unit)?;
+    if vm::code::keeps_sources(vm) {
+        vm::code::retain(
+            code,
+            vm::code::Retained::Text {
+                text: text.into(),
+                mode,
+                options,
+            },
+        );
+    }
+    Ok(code)
 }
 fn exec(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     execute(rt, args, names, Execution::Exec)
@@ -782,7 +805,7 @@ fn execute(rt: &mut Rt, args: &[Value], names: Value, execution: Execution) -> P
             vm::source::set_syntax_metadata(vm, &text, mode);
             raised
         })?;
-        vm.load_code(&unit)?
+        load_text_code(vm, &unit, &text, mode, options)?
     };
     if matches!(execution, Execution::Eval) {
         let value = code.value(rt);

@@ -97,7 +97,7 @@ pub mod listing;
 mod twin;
 mod unit;
 
-pub use twin::cpython_code;
+pub use twin::{Retained, cpython_code, keep_sources, keeps_sources, retain};
 pub use unit::to_unit;
 
 use crate::hot;
@@ -578,6 +578,9 @@ struct Analyses {
     live: OnceCell<Option<LiveSets>>,
     /// The twin [`new_twin`] made of this code (ADR 0181), or `None`; traced with the code.
     twin: ValueCell,
+    /// The string or AST this code was compiled from, when kept for twins
+    /// ([`twin::retain`]); shared by every code object of one compilation.
+    source: OnceCell<Arc<twin::Retained>>,
 }
 
 impl Default for Analyses {
@@ -586,6 +589,7 @@ impl Default for Analyses {
             collector: OnceCell::new(),
             live: OnceCell::new(),
             twin: ValueCell::new(Value::NONE),
+            source: OnceCell::new(),
         }
     }
 }
@@ -744,6 +748,18 @@ impl Code {
         (tuple::len(fields) > TWIN_ORIGINAL)
             .then(|| Gc::<Self>::downcast(tuple::item(fields, TWIN_ORIGINAL)))
             .flatten()
+    }
+
+    /// The input this code object was compiled from, when kept ([`twin::retain`]).
+    pub(crate) fn retained(&self) -> Option<Arc<twin::Retained>> {
+        // SAFETY: a non-null `analyses` is this code's live box.
+        let analyses = unsafe { self.analyses.get().as_ref() }?;
+        analyses.source.get().cloned()
+    }
+
+    /// Records the input this code object was compiled from; the first record stays.
+    pub(crate) fn set_retained(&self, source: &Arc<twin::Retained>) {
+        let _ = self.analyses().source.set(Arc::clone(source));
     }
 
     /// The twin [`new_twin`] made of this code object, if any.
@@ -1914,6 +1930,14 @@ pub fn prepare(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
         }
         if code.is_prepared() {
             return Ok(());
+        }
+        // Children made from the blob share their parent's kept input.
+        if let Some(source) = code.retained() {
+            for &value in &roots[3..] {
+                if let Some(child) = Gc::<Code>::downcast(value) {
+                    child.set_retained(&source);
+                }
+            }
         }
         prepare_block(vm, code, &unit, &roots[3..])?;
         code.names.set(&vm.rt, code, roots[2]);

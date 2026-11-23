@@ -809,6 +809,7 @@ pub fn compile_object(
     // CPython's AST preprocessing warnings come before the symbol table, code generation's
     // after it.
     let mut warnings = compiler::preprocess_warnings(&ast);
+    let mut table = None;
     let compiled = frontend::stack::with_budget(vm.rt.native_stack_budget(), || {
         frontend::symtable::build_with_options(
             &mut ast,
@@ -821,6 +822,7 @@ pub fn compile_object(
             let (code, generated) =
                 compiler::compile_with_warnings(&ast, &symbols, filename, options);
             warnings.extend(generated);
+            table = Some(symbols);
             code
         })
     });
@@ -830,6 +832,20 @@ pub fn compile_object(
     };
     let code = compiled.map_err(|error| source_error(&mut vm.rt, error, filename))?;
     let code = vm.load_code(&code)?;
+    // The converted tree stays with the code for CPython bytecode twins once a consumer asked
+    // for it (ADR 0181): an AST object has no source text to recompile.
+    if let Some(table) = table
+        && vm::code::keeps_sources(vm)
+    {
+        vm::code::retain(
+            code,
+            vm::code::Retained::Tree {
+                ast: Box::new(ast),
+                table: Box::new(table),
+                options,
+            },
+        );
+    }
     Ok(code.value(&vm.rt))
 }
 

@@ -38,15 +38,19 @@ diff -r a/numba/_typeof.cpp b/numba/_typeof.cpp
      #endif
 diff -r a/numba/core/bytecode.py b/numba/core/bytecode.py
 --- a/numba/core/bytecode.py	2026-11-23 15:51:59.840459000 +0100
-+++ b/numba/core/bytecode.py	2026-11-23 16:16:57.370057751 +0100
-@@ -9,7 +9,14 @@
++++ b/numba/core/bytecode.py	2026-11-23 17:20:32.340145434 +0100
+@@ -9,7 +9,18 @@
  from numba.core import errors, utils, serialize
  from numba.core.utils import PYVERSION
  
 +try:
 +    # x2 runs its own bytecode; `_x2.cpython_code` gives a twin of a code object that
-+    # reports the CPython bytecode compiled from the same source (x2 ADR 0181).
-+    from _x2 import cpython_code as _x2_cpython_code
++    # reports the CPython bytecode compiled from the same source (x2 ADR 0181). numba
++    # compiles functions it generates with exec() and compile(), whose input x2 keeps
++    # from now on so they can be twinned too.
++    from _x2 import cpython_code as _x2_cpython_code, keep_compiled_sources
++    keep_compiled_sources()
++    del keep_compiled_sources
 +except ImportError:
 +    _x2_cpython_code = None
  
@@ -54,7 +58,7 @@ diff -r a/numba/core/bytecode.py b/numba/core/bytecode.py
  if PYVERSION in ((3, 12), (3, 13), (3, 14), (3, 15)):
      from opcode import _inline_cache_entries
      # Instruction/opcode length in bytes
-@@ -675,6 +682,8 @@
+@@ -675,6 +686,8 @@
          """
          func = get_function_object(pyfunc)
          code = get_code_object(func)
