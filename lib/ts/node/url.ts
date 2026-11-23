@@ -1537,9 +1537,196 @@ const parser = (() => {
 		}
 	};
 
+	function parseSimpleHttpURL(input) {
+		const len = input.length;
+		let scheme;
+		let defaultP;
+		let pos;
+		if (len > 7 && input.charCodeAt(0) === 0x68 && input.charCodeAt(1) === 0x74 && input.charCodeAt(2) === 0x74 && input.charCodeAt(3) === 0x70) {
+			const c4 = input.charCodeAt(4);
+			if (c4 === 0x3a && input.charCodeAt(5) === 0x2f && input.charCodeAt(6) === 0x2f) {
+				scheme = "http";
+				defaultP = 80;
+				pos = 7;
+			} else if (c4 === 0x73 && len > 8 && input.charCodeAt(5) === 0x3a && input.charCodeAt(6) === 0x2f && input.charCodeAt(7) === 0x2f) {
+				scheme = "https";
+				defaultP = 443;
+				pos = 8;
+			} else {
+				return null;
+			}
+		} else {
+			return null;
+		}
+
+		// Parse authority: simple ASCII hostname or canonical dotted-quad IPv4 (no userinfo, IPv6, punycode, percent).
+		const hostStart = pos;
+		let lastDot = pos - 1;
+		let dotCount = 0;
+		let seenAlphaInLabel = false;
+		let seenAnyNonDigitOrDot = false;
+		let seenX = false;
+		while (pos < len) {
+			const c = input.charCodeAt(pos);
+			if (c === 0x3a || c === 0x2f || c === 0x3f || c === 0x23) break;
+			if (c >= 0x61 && c <= 0x7a) {
+				seenAlphaInLabel = true;
+				seenAnyNonDigitOrDot = true;
+				if (c === 0x78 && pos === lastDot + 2 && input.charCodeAt(pos - 1) === 0x30) seenX = true;
+			} else if (c >= 0x30 && c <= 0x39) {
+				// digits allowed
+			} else if (c === 0x2d) {
+				seenAnyNonDigitOrDot = true;
+				// hyphen: bail out if leading/trailing or '--' (could be xn--)
+				if (pos === lastDot + 1 || (pos > lastDot + 1 && input.charCodeAt(pos - 1) === 0x2d)) return null;
+			} else if (c === 0x2e) {
+				if (pos === hostStart || pos === lastDot + 1) return null;
+				dotCount++;
+				lastDot = pos;
+				seenAlphaInLabel = false;
+				seenX = false;
+			} else {
+				return null;
+			}
+			pos++;
+		}
+		if (pos === hostStart) return null;
+		const hostEnd = pos;
+		if (input.charCodeAt(hostEnd - 1) === 0x2e || input.charCodeAt(hostEnd - 1) === 0x2d) {
+			return null;
+		}
+		let host;
+		if (!seenAnyNonDigitOrDot && dotCount === 3) {
+			// Canonical decimal dotted-quad IPv4 (reject leading zeros so octal IPv4 falls back).
+			let ipv4 = 0;
+			let octet = 0;
+			let digits = 0;
+			for (let i = hostStart; i <= hostEnd; i++) {
+				if (i === hostEnd || input.charCodeAt(i) === 0x2e) {
+					if (digits === 0 || octet > 255) return null;
+					ipv4 = ipv4 * 256 + octet;
+					octet = 0;
+					digits = 0;
+				} else {
+					const d = input.charCodeAt(i) - 0x30;
+					if (digits === 1 && octet === 0) return null;
+					octet = octet * 10 + d;
+					digits++;
+					if (digits > 3) return null;
+				}
+			}
+			host = ipv4;
+		} else if (!seenAlphaInLabel || seenX) {
+			// Numeric-ending or hex/octal host: let full WHATWG parser handle it.
+			return null;
+		} else {
+			host = input.slice(hostStart, hostEnd);
+		}
+
+		let port = null;
+		if (pos < len && input.charCodeAt(pos) === 0x3a) {
+			pos++;
+			const portStart = pos;
+			let pVal = 0;
+			while (pos < len) {
+				const c = input.charCodeAt(pos);
+				if (c >= 0x30 && c <= 0x39) {
+					pVal = pVal * 10 + (c - 0x30);
+					if (pVal > 65535) return null;
+					pos++;
+				} else if (c === 0x2f || c === 0x3f || c === 0x23) {
+					break;
+				} else {
+					return null;
+				}
+			}
+			if (pos > portStart && pVal !== defaultP) port = pVal;
+		}
+
+		const path = [];
+		if (pos === len) {
+			path.push("");
+		} else if (input.charCodeAt(pos) === 0x2f) {
+			pos++;
+			let segStart = pos;
+			while (pos < len) {
+				const c = input.charCodeAt(pos);
+				if (c === 0x2f) {
+					const seg = input.slice(segStart, pos);
+					if (seg === "." || seg === "..") return null;
+					path.push(seg);
+					segStart = pos + 1;
+					pos++;
+				} else if (c === 0x3f || c === 0x23) {
+					break;
+				} else if (
+					(c >= 0x61 && c <= 0x7a) ||
+					(c >= 0x41 && c <= 0x5a) ||
+					(c >= 0x30 && c <= 0x39) ||
+					c === 0x2d || c === 0x5f || c === 0x2e || c === 0x7e || c === 0x3a || c === 0x40 || c === 0x21 || c === 0x24 || c === 0x26 || c === 0x27 || c === 0x28 || c === 0x29 || c === 0x2a || c === 0x2b || c === 0x2c || c === 0x3b || c === 0x3d
+				) {
+					pos++;
+				} else {
+					return null;
+				}
+			}
+			const lastSeg = input.slice(segStart, pos);
+			if (lastSeg === "." || lastSeg === "..") return null;
+			path.push(lastSeg);
+		} else {
+			path.push("");
+		}
+
+		let query = null;
+		if (pos < len && input.charCodeAt(pos) === 0x3f) {
+			pos++;
+			const qStart = pos;
+			while (pos < len) {
+				const c = input.charCodeAt(pos);
+				if (c === 0x23) break;
+				if (c <= 0x20 || c >= 0x7f || c === 0x22 || c === 0x27 || c === 0x3c || c === 0x3e || c === 0x25) return null;
+				pos++;
+			}
+			query = input.slice(qStart, pos);
+		}
+
+		let fragment = null;
+		if (pos < len && input.charCodeAt(pos) === 0x23) {
+			pos++;
+			const fStart = pos;
+			while (pos < len) {
+				const c = input.charCodeAt(pos);
+				if (c <= 0x20 || c >= 0x7f || c === 0x22 || c === 0x3c || c === 0x3e || c === 0x60 || c === 0x25) return null;
+				pos++;
+			}
+			fragment = input.slice(fStart, pos);
+		}
+
+		return {
+			scheme,
+			username: "",
+			password: "",
+			host,
+			port,
+			path,
+			query,
+			fragment,
+		};
+	}
+
 	parser.basicURLParse = function (input, options) {
 		if (options === undefined) {
+			const fast = parseSimpleHttpURL(input);
+			if (fast !== null) return fast;
 			options = {};
+		} else if (
+			options.baseURL === undefined &&
+			options.encodingOverride === undefined &&
+			options.url === undefined &&
+			options.stateOverride === undefined
+		) {
+			const fast = parseSimpleHttpURL(input);
+			if (fast !== null) return fast;
 		}
 
 		const usm = new URLStateMachine(
@@ -2223,18 +2410,18 @@ export function domainToUnicode(domain: unknown): string {
 /** `url.urlToHttpOptions(url)`: an `http.request` options object for a URL. */
 export function urlToHttpOptions(url: Dynamic): Dynamic {
 	validateObject(url, "url", kValidateObjectAllowObjects);
-	const { hostname, pathname, port, username, password, search } = url;
 	const options: Dynamic = Object.create(null);
-	Object.assign(options, { ...url });
-	Object.assign(options, {
-		protocol: url.protocol,
-		hostname: hostname && hostname[0] === "[" ? hostname.slice(1, -1) : hostname,
-		hash: url.hash,
-		search,
-		pathname,
-		path: `${pathname || ""}${search || ""}`,
-		href: url.href,
-	});
+	for (const key in url) {
+		if (Object.hasOwn(url, key)) options[key] = url[key];
+	}
+	const { hostname, pathname, port, username, password, search } = url;
+	options.protocol = url.protocol;
+	options.hostname = hostname && hostname[0] === "[" ? hostname.slice(1, -1) : hostname;
+	options.hash = url.hash;
+	options.search = search;
+	options.pathname = pathname;
+	options.path = search ? `${pathname || ""}${search}` : pathname || "";
+	options.href = url.href;
 	if (port !== "") options.port = Number(port);
 	if (username || password) options.auth = `${decodeURIComponent(username)}:${decodeURIComponent(password)}`;
 	return options;
