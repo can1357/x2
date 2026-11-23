@@ -46,11 +46,15 @@
 //! - `verify` (package 5): the bytecode verifier, [`verify`].
 //! - `disasm` (package 6): the `x2 --dump=bc` disassembler, [`disassemble`] (instruction
 //!   lines over any [`Listing`]: [`write_listing`]), and `x2 --dump=live`, [`dump_live`].
+//!
+//! [`cpython`] is a separate back end: CPython 3.15 bytecode for code objects that foreign
+//! tools read (ADR 0181). x2 never runs it, so it does not feed the bytecode cache magic.
 
 pub mod cache;
 mod call;
 mod closure;
 mod code;
+pub mod cpython;
 mod decode;
 mod definition;
 mod desc;

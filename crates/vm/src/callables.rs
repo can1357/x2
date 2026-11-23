@@ -976,8 +976,9 @@ pub fn local_plus_name(code: Gc<Code>, entry: LocalPlus) -> Value {
 }
 
 /// `_varname_from_oparg(oparg)`: entry `oparg` of [`locals_plus`] (ADR 0094), the numbering
-/// `dis` gives local and cell operands; a stand-in has no x2 variables to number and keeps
-/// ADR 0011's refusal.
+/// `dis` gives local and cell operands. A twin numbers its CPython `localsplus`
+/// ([`twin_locals_plus`], ADR 0181); a stand-in has no variables to number and keeps ADR
+/// 0011's refusal.
 fn varname_from_oparg(rt: &mut Rt, this: Value, oparg: Value) -> PyResult<Value> {
     let exact = number::index(rt, oparg)?;
     let Some(oparg) = int::to_i64(exact).filter(|&value| i32::try_from(value).is_ok()) else {
@@ -987,8 +988,15 @@ fn varname_from_oparg(rt: &mut Rt, this: Value, oparg: Value) -> PyResult<Value>
         ));
     };
     let code = prepared_code(rt, this)?;
-    if code.stand_in().is_some() {
-        return Err(bytecode_unavailable(rt));
+    if let Some(fields) = code.stand_in() {
+        if code.twin_original().is_none() {
+            return Err(bytecode_unavailable(rt));
+        }
+        let names = twin_locals_plus(fields);
+        return usize::try_from(oparg)
+            .ok()
+            .and_then(|index| names.get(index).copied())
+            .ok_or_else(|| rt.raise(Exc::IndexError, "tuple index out of range"));
     }
     let entries = locals_plus(code);
     usize::try_from(oparg)
@@ -998,6 +1006,80 @@ fn varname_from_oparg(rt: &mut Rt, this: Value, oparg: Value) -> PyResult<Value>
             || Err(rt.raise(Exc::IndexError, "tuple index out of range")),
             |entry| Ok(local_plus_name(code, entry)),
         )
+}
+
+/// A twin's `co_localsplusnames`, rebuilt from its fields as CPython's `code_new` does:
+/// `co_varnames`, then the `co_cellvars` that are not also variables, then `co_freevars`.
+fn twin_locals_plus(fields: Gc<Tuple>) -> Vec<Value> {
+    let items = |index: usize| {
+        let names = Gc::<Tuple>::exact(tuple::item(fields, index)).expect("names tuple");
+        (0..tuple::len(names)).map(move |item| tuple::item(names, item))
+    };
+    let mut names: Vec<Value> = items(9).collect();
+    let varnames = names.len();
+    for cell in items(17) {
+        let text = Gc::<Str>::downcast(cell);
+        let shared = names[..varnames].iter().any(|&name| {
+            Gc::<Str>::downcast(name)
+                .zip(text)
+                .is_some_and(|(a, b)| string::compare(a, b).is_eq())
+        });
+        if !shared {
+            names.push(cell);
+        }
+    }
+    names.extend(items(16));
+    names
+}
+
+/// `co_positions()` of a twin: decoded from its CPython line table (ADR 0181).
+fn twin_positions(rt: &mut Rt, fields: Gc<Tuple>) -> PyResult<Value> {
+    let (table, first_line, code_units) = twin_line_inputs(fields);
+    let positions = compiler::cpython::linetable::positions(&table, first_line, code_units);
+    rooted(rt, positions.len(), |rt, slots| {
+        for (slot, position) in slots.cells().iter().zip(&positions) {
+            let mut parts = [Value::NONE; 4];
+            for (part, value) in parts.iter_mut().zip(position) {
+                if let Some(value) = value {
+                    *part = int::from_i64(rt, i64::from(*value))?;
+                }
+            }
+            slot.set(tuple::from_slice(rt, &parts)?);
+        }
+        let positions = tuple::from_slice(rt, slots)?;
+        tuple::iter(rt, Gc::<Tuple>::exact(positions).expect("positions tuple"))
+    })
+}
+
+/// `co_lines()` of a twin: decoded from its CPython line table (ADR 0181).
+fn twin_lines(rt: &mut Rt, fields: Gc<Tuple>) -> PyResult<Value> {
+    let (table, first_line, code_units) = twin_line_inputs(fields);
+    let lines = compiler::cpython::linetable::lines(&table, first_line, code_units * 2);
+    rooted(rt, lines.len(), |rt, slots| {
+        for (slot, &(start, end, line)) in slots.cells().iter().zip(&lines) {
+            let start = int::from_i64(rt, i64::from(start))?;
+            let end = int::from_i64(rt, i64::from(end))?;
+            let line = match line {
+                Some(line) => int::from_i64(rt, i64::from(line))?,
+                None => Value::NONE,
+            };
+            slot.set(tuple::from_slice(rt, &[start, end, line])?);
+        }
+        let lines = tuple::from_slice(rt, slots)?;
+        tuple::iter(rt, Gc::<Tuple>::exact(lines).expect("lines tuple"))
+    })
+}
+
+/// A twin's line table, first line and number of code units.
+fn twin_line_inputs(fields: Gc<Tuple>) -> (Vec<u8>, i32, usize) {
+    let bytes_of = |index: usize| {
+        Gc::<objects::bytes::Bytes>::downcast(tuple::item(fields, index))
+            .map_or_default(|data| objects::bytes::as_bytes(&data).to_vec())
+    };
+    let first_line = int::to_i64(tuple::item(fields, 13))
+        .and_then(|line| i32::try_from(line).ok())
+        .unwrap_or(0);
+    (bytes_of(14), first_line, bytes_of(6).len() / 2)
 }
 
 /// ADR 0011's refusal of CPython bytecode.
@@ -1027,7 +1109,10 @@ fn position_value(rt: &mut Rt, location: Location) -> PyResult<Value> {
 
 fn co_positions(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let code = prepared_code(rt, this)?;
-    if stand_in_field(code, 0).is_some() {
+    if let Some(fields) = code.stand_in() {
+        if code.twin_original().is_some() {
+            return twin_positions(rt, fields);
+        }
         return empty_iterator(rt);
     }
     let shown = code.shown_locations();
@@ -1042,7 +1127,10 @@ fn co_positions(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn co_lines(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let code = prepared_code(rt, this)?;
-    if stand_in_field(code, 0).is_some() {
+    if let Some(fields) = code.stand_in() {
+        if code.twin_original().is_some() {
+            return twin_lines(rt, fields);
+        }
         return empty_iterator(rt);
     }
     let shown = code.shown_locations();

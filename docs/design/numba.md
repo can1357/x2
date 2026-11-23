@@ -1,4 +1,4 @@
-# numba on x2: scope (Nov 23, not decided)
+# numba on x2: scope and progress
 
 numba 0.68.1 does not run on x2. This note sizes what would make it run, so the work can be
 decided. Sources studied: the numba 0.68.1 sdist and CPython 3.15.2's compiler sources.
@@ -43,3 +43,35 @@ The main risk of (a) is that the coverage numba's pattern matchers demand grows 
 | 5 | numpy/NRT array model, `_typeof` fast paths, numba's test tiers. | 1–3 months |
 
 Total: roughly 4–9 engineering months. PyPy and GraalPy do not support numba either.
+
+## Decision and progress (Nov 23)
+
+Option (a) was taken (ADR 0181). The optimiser and assembler are ported in full rather than
+approximated, so the output is checked byte for byte against CPython instead of against
+numba's tolerance. The code generator is ported over x2's AST and symbol table.
+
+- **Stage 0, done.** The numba wheel patch (`tools/wheels/patches/numba-0.68.1.patch`)
+  covers the set header and the unicode hash, plus the `_x2.cpython_code` hook in
+  `FunctionIdentity.from_function`. The monitoring C API is ADR 0180, and `_Py_HashSecret`
+  is exported. `import numba` works.
+- **Stages 1 and 2, emitter.** `crates/compiler/src/cpython/` contains:
+  - `codegen/`, a port of `codegen.c` and `compile.c` for function scopes. It covers
+    statements, expressions, calls, comprehensions (PEP 709), closures, generators,
+    `try`/`with`/`raise`, `async`, and annotation scopes.
+  - `flowgraph.rs`, `assemble.rs` and `linetable.rs` (encoder and decoder), ported in full.
+  - `opcode.rs`, generated from CPython's headers. `_opcode` reads the same tables.
+
+  Twins (`vm::code::cpython_code`) recompile the function's file and check it against the
+  live code. They fold constants with the runtime's arithmetic.
+- **Verification.**
+  - `cargo test -p compiler --test cpython_emit`: every code object of the corpus is
+    byte-identical to CPython 3.15.2. The corpus files are basic, calls, closures,
+    exceptions, generators, misc, nested, strings and numba_kernels; folding is checked
+    through twins only.
+  - `x2 tools/cpython_emit_golden.py twins`: 161/161 code objects, through the runtime.
+- **Open.**
+  - Code compiled from strings or AST objects has no twin yet. numba's parfors, jitclass,
+    structref, stencils, `literal_unroll` and array expressions build such code, so
+    `compile()` must retain its input.
+  - `f_lasti` of frames running a twin is not mapped.
+  - The rest is stages 4 and 5 below.

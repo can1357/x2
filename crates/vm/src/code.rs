@@ -94,8 +94,10 @@ use objects::{
 };
 
 pub mod listing;
+mod twin;
 mod unit;
 
+pub use twin::cpython_code;
 pub use unit::to_unit;
 
 use crate::hot;
@@ -568,13 +570,24 @@ pub struct Code {
     pending: Cell<*const Blob>,
 }
 
-/// Per-instruction analyses a code object keeps once computed.
-#[derive(Default)]
+/// Per-instruction analyses a code object keeps once computed, and its CPython twin.
 struct Analyses {
     /// The collector sets ([`Code::collector_temporaries_at`]), for the collector.
     collector: OnceCell<Option<LiveSets>>,
     /// The live-register sets ([`Code::live_sets`]), for the JIT's recorder.
     live: OnceCell<Option<LiveSets>>,
+    /// The twin [`new_twin`] made of this code (ADR 0181), or `None`; traced with the code.
+    twin: ValueCell,
+}
+
+impl Default for Analyses {
+    fn default() -> Self {
+        Self {
+            collector: OnceCell::new(),
+            live: OnceCell::new(),
+            twin: ValueCell::new(Value::NONE),
+        }
+    }
 }
 
 const _: () = assert!(
@@ -602,6 +615,10 @@ unsafe impl HeapObject for Code {
             tracer.borrowed(self.stand_in.get());
         }
         tracer.values(self.consts());
+        // SAFETY: a non-null `analyses` is this code's live box.
+        if let Some(analyses) = unsafe { self.analyses.get().as_ref() } {
+            tracer.value(analyses.twin.get());
+        }
         for site in self.sites_table(&self.attr) {
             tracer.value(site.name);
             // A plan guarded by a type version holds its value weakly: every use first checks
@@ -710,14 +727,30 @@ impl Code {
     /// Byte offset of the frame size (a `u32`), for machine code.
     pub const FRAMESIZE_OFFSET: usize = core::mem::offset_of!(Self, framesize);
 
-    /// The `types.CodeType` fields of a stand-in ([`new_stand_in`]), in constructor order
-    /// (`co_argcount` … `co_cellvars`, 18 items), or `None` for compiled code.
+    /// The `types.CodeType` fields a stand-in ([`new_stand_in`]) or a twin ([`new_twin`])
+    /// reports, in constructor order (`co_argcount` … `co_cellvars`, 18 items; a twin's tuple
+    /// has its original code object as item [`TWIN_ORIGINAL`]), or `None` for compiled code.
     pub fn stand_in(&self) -> Option<Gc<Tuple>> {
         if self.is_prepared() {
             Gc::<Tuple>::exact(self.stand_in.get())
         } else {
             None
         }
+    }
+
+    /// The code object this one is a CPython twin of ([`new_twin`], ADR 0181).
+    pub fn twin_original(&self) -> Option<Gc<Self>> {
+        let fields = self.stand_in()?;
+        (tuple::len(fields) > TWIN_ORIGINAL)
+            .then(|| Gc::<Self>::downcast(tuple::item(fields, TWIN_ORIGINAL)))
+            .flatten()
+    }
+
+    /// The twin [`new_twin`] made of this code object, if any.
+    pub fn cached_twin(&self) -> Option<Gc<Self>> {
+        // SAFETY: a non-null `analyses` is this code's live box.
+        let analyses = unsafe { self.analyses.get().as_ref() }?;
+        Gc::<Self>::downcast(analyses.twin.get())
     }
 
     /// Whether the load block and constants are ready, independently of the cache arrays.
@@ -2824,6 +2857,31 @@ pub struct StandIn {
     pub qualname: Value,
     /// The 18 `types.CodeType` fields as its attributes report them (a tuple).
     pub fields: Value,
+}
+
+/// The position in a twin's fields tuple ([`Code::stand_in`]) of the code object it twins.
+pub const TWIN_ORIGINAL: usize = 18;
+
+/// A CPython twin of `code` (ADR 0181), cached on `code` ([`Code::cached_twin`]).
+///
+/// The twin is a copy that runs `code`'s instructions and whose attributes report `fields`,
+/// the 18 `types.CodeType` fields of the code object CPython builds for the same source.
+///
+/// # Errors
+/// Allocation failure.
+pub fn new_twin(vm: &mut VmThread, code: Gc<Code>, fields: &[Value; 18]) -> PyResult<Gc<Code>> {
+    rooted(vm, 2, |vm, roots| {
+        let mut items = [Value::NONE; TWIN_ORIGINAL + 1];
+        items[..TWIN_ORIGINAL].copy_from_slice(fields);
+        items[TWIN_ORIGINAL] = code.value(&vm.rt);
+        // `fields` are the caller's roots; the tuple is ours while the copy allocates.
+        roots.set(0, tuple::from_slice(&mut vm.rt, &items)?);
+        let copy = replace(vm, code, &CodeReplace::default())?;
+        roots.set(1, copy.value(&vm.rt));
+        copy.stand_in.set(&vm.rt, copy, roots[0]);
+        code.analyses().twin.set(&vm.rt, code, roots[1]);
+        Ok(copy)
+    })
 }
 
 /// The `SystemError` a stand-in raises when it runs.

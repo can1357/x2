@@ -35,7 +35,8 @@ fn main() {
 }
 
 /// Every Rust source and binary table (`.rs`, `.bin`) under `directory`, recursively: test
-/// fixtures and editor files do not change the emitted bytecode.
+/// fixtures and editor files do not change the emitted bytecode, nor does the CPython
+/// bytecode back end (`src/cpython`, ADR 0181), whose output x2 never runs.
 fn collect(directory: &Path, files: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
@@ -43,7 +44,9 @@ fn collect(directory: &Path, files: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect(&path, files);
+            if !path.ends_with("src/cpython") {
+                collect(&path, files);
+            }
         } else if path
             .extension()
             .is_some_and(|extension| extension == "rs" || extension == "bin")

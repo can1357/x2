@@ -699,6 +699,15 @@ fn heap_census(rt: &mut Rt, _: Value) -> PyResult<Value> {
     })
 }
 
+/// `_x2.cpython_code(code)`: the CPython bytecode twin of a code object or function's code
+/// (ADR 0181), for tools that read CPython bytecode (numba).
+fn cpython_code(rt: &mut Rt, _: Value, obj: Value) -> PyResult<Value> {
+    let code = require_code(rt, "cpython_code", obj)?;
+    // SAFETY: native functions receive the runtime of the running interpreter.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    Ok(vm::code::cpython_code(vm, code)?.value(&vm.rt))
+}
+
 /// `_x2.code_cache_stats()`: this interpreter's code-cache counters (ADR 0033): modules
 /// loaded from the cache, compiled because no valid entry existed, and entries written.
 fn code_cache_stats(rt: &mut Rt, _: Value) -> PyResult<Value> {
@@ -766,6 +775,9 @@ static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("heap_census", NativeFn::NoArgs(heap_census)).with_doc(
         "heap_census($module, /)\n--\n\nReturn (types, code, usage): objects and bytes by type, the code objects'\nown memory, and the heap's arenas by size class.",
+    ),
+    MethodDef::method("cpython_code", NativeFn::OneArg(cpython_code)).with_doc(
+        "cpython_code($module, code, /)\n--\n\nReturn a twin of a code object (or a function's code) that runs the same x2\ncode and reports the CPython 3.15 bytecode, constants, names and tables CPython\ncompiles from the same source. Raises NotImplementedError when the source file is\nmissing or changed, or the function uses a construct without CPython bytecode yet.",
     ),
     MethodDef::method("code_cache_stats", NativeFn::NoArgs(code_cache_stats)).with_doc(
         "code_cache_stats($module, /)\n--\n\nReturn {'hits', 'misses', 'writes'}: modules loaded from x2's code cache,\ncompiled because no valid entry existed, and entries written.",

@@ -1,10 +1,13 @@
 //! CPython 3.15.2 bytecode metadata for the unchanged `opcode` and `dis` modules.
 //!
 //! These numbers describe CPython bytecode, never x2's register instructions. Metadata
-//! comes from CPython's `_opcode` oracle and `pycore_opcode_metadata.h` at v3.15.2.
-//! x2 has no CPython executors; requesting one reports that facility as unavailable.
+//! comes from the CPython bytecode emitter's tables (`compiler::cpython::opcode`, generated
+//! from `pycore_opcode_metadata.h` at v3.15.2) and its port of
+//! `PyCompile_OpcodeStackEffectWithJump`, as in `Modules/_opcode.c`. x2 has no CPython
+//! executors; requesting one reports that facility as unavailable.
 
 use abi::Value;
+use compiler::cpython::opcode::{Opcode, flag};
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, int, list, number, string, tuple,
 };
@@ -131,40 +134,54 @@ fn c_int(rt: &mut Rt, value: Value) -> PyResult<i32> {
         })
 }
 
-fn query(rt: &mut Rt, args: &[Value], names: Value, function: &str, flag: u16) -> PyResult<Value> {
+/// `IS_VALID_OPCODE`: the opcode, if `opcode` names one CPython 3.15.2 has metadata for.
+fn valid_opcode(opcode: i32) -> Option<Opcode> {
+    let opcode = Opcode(u16::try_from(opcode).ok()?);
+    opcode.is_valid().then_some(opcode)
+}
+
+/// The `_opcode.is_valid`/`has_*` queries: whether `opcode` is valid and passes `test`.
+fn query(
+    rt: &mut Rt,
+    args: &[Value],
+    names: Value,
+    function: &str,
+    test: fn(Opcode) -> bool,
+) -> PyResult<Value> {
     let [value] = bind(rt, function, args, names, ["opcode"], 1, 1)?;
     let opcode = c_int(rt, value)?;
-    let flags = usize::try_from(opcode)
-        .ok()
-        .and_then(|index| FLAGS.get(index))
-        .copied()
-        .unwrap_or(0);
-    Ok(Value::from_bool(flags & flag != 0))
+    Ok(Value::from_bool(valid_opcode(opcode).is_some_and(test)))
 }
 
 fn is_valid(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    query(rt, args, names, "is_valid", 1)
+    query(rt, args, names, "is_valid", |_| true)
 }
 fn has_arg(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    query(rt, args, names, "has_arg", 2)
+    query(rt, args, names, "has_arg", |op| op.has(flag::ARG))
 }
 fn has_const(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    query(rt, args, names, "has_const", 4)
+    query(rt, args, names, "has_const", |op| op.has(flag::CONST))
 }
 fn has_name(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    query(rt, args, names, "has_name", 8)
+    query(rt, args, names, "has_name", |op| op.has(flag::NAME))
 }
 fn has_jump(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    query(rt, args, names, "has_jump", 16)
+    query(rt, args, names, "has_jump", |op| op.has(flag::JUMP))
 }
 fn has_free(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    query(rt, args, names, "has_free", 32)
+    query(rt, args, names, "has_free", |op| op.has(flag::FREE))
 }
 fn has_local(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    query(rt, args, names, "has_local", 64)
+    query(rt, args, names, "has_local", |op| op.has(flag::LOCAL))
 }
 fn has_exc(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    query(rt, args, names, "has_exc", 128)
+    // `IS_BLOCK_PUSH_OPCODE`.
+    query(rt, args, names, "has_exc", |op| {
+        matches!(
+            op,
+            Opcode::SETUP_FINALLY | Opcode::SETUP_WITH | Opcode::SETUP_CLEANUP
+        )
+    })
 }
 
 fn stack_effect(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
@@ -183,22 +200,20 @@ fn stack_effect(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult
             )
         })? as i32
     };
-    if jump != Value::NONE && jump != Value::TRUE && jump != Value::FALSE {
+    let jump = if jump == Value::NONE {
+        None
+    } else if jump == Value::TRUE {
+        Some(true)
+    } else if jump == Value::FALSE {
+        Some(false)
+    } else {
         return Err(rt.raise(
             Exc::ValueError,
             "stack_effect: jump must be False, True or None",
         ));
-    }
-    let Some((popped, pushed)) = stack_counts(opcode, argument) else {
-        return Err(rt.raise(Exc::ValueError, "invalid opcode or oparg"));
     };
-    if popped < 0 || pushed < 0 {
+    let Some(effect) = compiler::cpython::stack_effect(opcode, argument, jump) else {
         return Err(rt.raise(Exc::ValueError, "invalid opcode or oparg"));
-    }
-    let effect = if (263..=265).contains(&opcode) && jump == Value::FALSE {
-        0
-    } else {
-        pushed - popped
     };
     int::from_i64(rt, i64::from(effect))
 }
@@ -286,69 +301,6 @@ static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("get_executor", NativeFn::Keywords(get_executor)),
 ];
-
-// Generated from the CPython 3.15.2 oracle; bits are valid/arg/const/name/jump/free/local/exc.
-const FLAGS: [u16; 267] = [
-    1, 1, 1, 65, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 11, 35, 67,
-    11, 11, 3, 3, 19, 3, 19, 3, 3, 11, 11, 3, 19, 19, 19, 3, 3, 11, 3, 7, 67, 67, 67, 67, 67, 67,
-    67, 35, 11, 11, 11, 3, 3, 11, 35, 3, 3, 19, 19, 19, 19, 3, 3, 19, 3, 3, 3, 11, 35, 67, 67, 67,
-    11, 11, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3,
-    3, 3, 3, 3, 3, 3, 1, 3, 1, 3, 3, 3, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 19,
-    19, 19, 19, 1, 1, 19, 19, 3, 3, 11, 3, 3, 3, 3, 3, 3, 3, 3, 3, 11, 3, 3, 11, 11, 1, 3, 19, 3,
-    19, 1, 1, 11, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
-    1, 19, 1, 3, 1, 3, 3, 3, 3, 3, 1, 3, 19, 11, 3, 3, 1, 3, 1, 3, 3, 1, 19, 19, 19, 19, 67, 1,
-    131, 131, 131, 67,
-];
-
-// Generated from CPython 3.15.2's pycore_opcode_metadata.h (`_PyOpcode_num_popped` and
-// `_PyOpcode_num_pushed`); Python/flowgraph.c rejects specialized instructions and
-// negative stack counts before subtraction, and SETUP_* jump handling lives in
-// stack_effect above. Counts are computed in 64 bits and truncated like C `int`.
-const fn stack_counts(opcode: i32, argument: i32) -> Option<(i32, i32)> {
-    let a = argument as i64;
-    Some(match opcode {
-        0 | 17 | 25 | 26 | 34 | 58 | 60 | 61 | 62 | 63 | 67 | 74 | 75 | 76 | 96 | 128 | 237
-        | 238 | 239 | 244 | 252 | 253 | 254 | 255 | 256 | 257 | 260 | 262 => (0, 0),
-        1 | 10 | 98 | 235 => (3, 1),
-        2 | 13 | 42 | 52 | 54 | 55 | 72 | 73 | 107 => (2, 1),
-        4 | 251 => (4, 1),
-        5 | 6 => (2, 2),
-        7 => (4, 3),
-        8 | 28 | 66 | 109 | 113 | 234 | 247 => (2, 0),
-        9 | 11 | 18 | 27 | 29 | 59 | 99 | 100 | 101 | 102 | 110 | 111 | 114 | 115 | 240 | 241
-        | 242 | 243 | 266 => (1, 0),
-        12 | 14 | 21 | 33 | 37 | 38 | 39 | 40 | 51 | 56 | 69 | 89 | 90 | 112 | 119 | 245 | 246
-        | 258 | 259 => (1, 1),
-        15 | 16 | 23 | 24 | 30 | 70 | 71 | 94 => (1, 2),
-        19 | 20 | 31 | 32 | 80 | 81 | 82 | 83 | 84 | 85 | 87 | 92 | 93 | 261 | 264 | 265 => (0, 1),
-        22 | 68 | 236 => (2, 3),
-        35 => (4, 0),
-        36 => (3, 0),
-        41 => (5, 6),
-        43 => ((2 + (a & 1)) as i32, 1),
-        44 | 46 | 47 | 48 | 49 => (argument, 1),
-        45 => ((a * 2) as i32, 1),
-        50 | 249 => ((2 + a) as i32, 1),
-        53 | 250 => ((3 + a) as i32, 1),
-        57 => ((1 + (a - 1)) as i32, (2 + (a - 1)) as i32),
-        64 => ((5 + (a - 1)) as i32, (4 + (a - 1)) as i32),
-        65 | 77 | 78 | 106 | 108 => ((2 + (a - 1)) as i32, (1 + (a - 1)) as i32),
-        79 => (1, (1 + (a & 1)) as i32),
-        86 | 88 | 263 => (0, 2),
-        91 => (0, (1 + (a & 1)) as i32),
-        95 | 248 => (3, (1 + (a & 1)) as i32),
-        97 => ((3 + (a - 1)) as i32, (1 + (a - 1)) as i32),
-        103 => (argument, 0),
-        104 => ((1 + a) as i32, argument),
-        105 => (3, 3),
-        116 => ((2 + (a - 2)) as i32, (2 + (a - 2)) as i32),
-        117 => (1, (1 + (a & 0xff) + (a >> 8)) as i32),
-        118 => (1, argument),
-        233 => (3, 2),
-        _ => return None,
-    })
-}
 
 const INTRINSIC1: &[&str] = &[
     "INTRINSIC_1_INVALID",

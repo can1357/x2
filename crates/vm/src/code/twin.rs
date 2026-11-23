@@ -1,0 +1,434 @@
+//! CPython bytecode twins (ADR 0181): `_x2.cpython_code(code)`.
+//!
+//! A twin is a copy of a function's code object ([`super::new_twin`]) whose attributes report
+//! the code object CPython 3.15.2 builds for the same source, emitted by
+//! [`compiler::cpython`]. The source is the code's file: it is recompiled with this
+//! interpreter's options, and the function's recompiled unit must equal the live code
+//! ([`super::to_unit`]), so stale or modified code gets an error rather than bytecode for
+//! other code. Constant folding runs on this runtime's arithmetic ([`RuntimeFold`]).
+
+use core::fmt::Write as _;
+
+use abi::Value;
+use compiler::Int;
+use compiler::cpython::{self, CodeObject, Const, Fold, UnaryKind};
+use frontend::ast::{Mode, PyString};
+use frontend::lex::SourceKind;
+use frontend::scope::ScopeId;
+use objects::number::{self, BinOp, UnaryOp};
+use objects::string::{self, Str};
+use objects::tuple::{self, Tuple};
+use objects::{BuiltinType, Exc, Gc, PyResult, bytes, call, complex, container, int, set, slice};
+
+use super::{Code, new_twin, prepare_tree, to_unit, unit::int_constant};
+use crate::scratch::rooted;
+use crate::source;
+use crate::state::VmThread;
+
+/// `_x2.cpython_code(code)`: the CPython twin of `code`, made on first request and cached;
+/// a twin is its own twin.
+///
+/// # Errors
+/// `NotImplementedError` when no twin can be made: the source file cannot be read or no
+/// longer matches the code, the code object was changed after compilation or compiled from
+/// a string, or the function uses a construct the emitter does not cover.
+pub fn cpython_code(vm: &mut VmThread, code: Gc<Code>) -> PyResult<Gc<Code>> {
+    if code.twin_original().is_some() {
+        return Ok(code);
+    }
+    if let Some(twin) = code.cached_twin() {
+        return Ok(twin);
+    }
+    let emitted = emit(vm, code)?;
+    build(vm, &emitted, code)
+}
+
+/// The text of a `str` (lone surrogates replaced; file and function names).
+fn text(value: Value) -> String {
+    Gc::<Str>::downcast(value).map_or_default(|text| {
+        string::code_points(text)
+            .map(|point| char::from_u32(point).unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+    })
+}
+
+/// The CPython code object for `code`, emitted from its recompiled source file.
+fn emit(vm: &mut VmThread, code: Gc<Code>) -> PyResult<CodeObject> {
+    let qualname = text(code.qualname());
+    let filename = text(code.filename());
+    let unavailable = |vm: &mut VmThread, reason: String| {
+        vm.rt.raise(
+            Exc::NotImplementedError,
+            format!("no CPython bytecode for {qualname}: {reason}"),
+        )
+    };
+    let raw = match std::fs::read(&filename) {
+        Ok(raw) => raw,
+        Err(_) if filename.starts_with('<') => {
+            return Err(unavailable(
+                vm,
+                format!("it was compiled from a string ({filename})"),
+            ));
+        }
+        Err(error) => {
+            return Err(unavailable(
+                vm,
+                format!("its source file {filename:?} cannot be read: {error}"),
+            ));
+        }
+    };
+    let decoded = source::decode(vm, &raw, &filename, SourceKind::Bytes)?;
+    let options = source::compile_options(vm);
+    // `to_unit` reads the nested code objects' tables, which load lazily.
+    prepare_tree(vm, code)?;
+    let Some(live) = to_unit(vm, code) else {
+        return Err(unavailable(
+            vm,
+            "the code object was changed after compilation".into(),
+        ));
+    };
+    let first_line = code.first_line();
+    let digits = vm.rt.shared().int_max_str_digits;
+    let budget = vm.rt.native_stack_budget();
+    // The compile mirrors `compiler::compile_source`, keeping the AST and symbol table.
+    let parsed = frontend::stack::with_budget(budget, || {
+        frontend::with_int_max_str_digits(digits, || {
+            let mut ast = frontend::parse::parse(&decoded, Mode::Module).ok()?;
+            let table = frontend::symtable::build_with_options(
+                &mut ast,
+                frontend::symtable::SymtableOptions {
+                    future_annotations: options.future_annotations,
+                    top_level_await: options.top_level_await,
+                },
+            )
+            .ok()?;
+            let unit = compiler::compile_with_options(&ast, &table, &filename, options).ok()?;
+            Some((ast, table, unit))
+        })
+    });
+    let Some((ast, table, unit)) = parsed else {
+        return Err(unavailable(
+            vm,
+            format!("its source file {filename:?} no longer compiles"),
+        ));
+    };
+    // Which of the units named like the live code it is, in pre-order; identical
+    // definitions on one line are interchangeable.
+    let mut same = 0;
+    let mut ordinal = None;
+    let mut pending = vec![&unit];
+    while let Some(candidate) = pending.pop() {
+        if *candidate.qualname == *qualname && candidate.first_line == first_line {
+            if *candidate == live {
+                ordinal = Some(same);
+                break;
+            }
+            same += 1;
+        }
+        pending.extend(candidate.children.iter().rev());
+    }
+    let Some(ordinal) = ordinal else {
+        return Err(unavailable(
+            vm,
+            format!("its source file {filename:?} changed since it was compiled"),
+        ));
+    };
+    let scope = (0..table.scopes.len())
+        .map(|index| ScopeId(index as u32))
+        .filter(|&scope| {
+            cpython::scope_identity(&ast, &table, scope)
+                .is_some_and(|(name, line)| *name == *qualname && line == first_line)
+        })
+        .nth(ordinal);
+    let Some(scope) = scope else {
+        return Err(unavailable(vm, "no scope of its source defines it".into()));
+    };
+    let emit_options = cpython::Options {
+        optimize: u32::from(options.optimize),
+        future: code.flags() & cpython::flags::FUTURE_MASK,
+    };
+    let result = frontend::stack::with_budget(budget, || {
+        cpython::emit(
+            &ast,
+            &table,
+            scope,
+            &filename,
+            emit_options,
+            &mut RuntimeFold { vm: &mut *vm },
+        )
+    });
+    result.map_err(|error| unavailable(vm, error.to_string()))
+}
+
+/// Twins of `emitted` and its nested code objects over `live` and the nested code objects
+/// of `live`, matched by qualified name and first line in order.
+fn build(vm: &mut VmThread, emitted: &CodeObject, live: Gc<Code>) -> PyResult<Gc<Code>> {
+    let nested: Vec<Gc<Code>> = live
+        .consts()
+        .iter()
+        .filter_map(|&value| Gc::<Code>::downcast(value))
+        .collect();
+    let mut used = vec![false; nested.len()];
+    rooted(vm, emitted.consts.len() + 18, |vm, roots| {
+        for (index, constant) in emitted.consts.iter().enumerate() {
+            let value = const_value(vm, constant, &mut |vm, child| {
+                let matched = nested.iter().enumerate().position(|(at, candidate)| {
+                    !used[at]
+                        && text(candidate.qualname()) == *child.qualname
+                        && candidate.first_line() == child.firstlineno
+                });
+                let Some(at) = matched else {
+                    return Err(vm.rt.raise(
+                        Exc::NotImplementedError,
+                        format!(
+                            "no CPython bytecode for {}: x2 has no code object for {}",
+                            emitted.qualname, child.qualname
+                        ),
+                    ));
+                };
+                used[at] = true;
+                let twin = match nested[at].cached_twin() {
+                    Some(twin) => twin,
+                    None => build(vm, child, nested[at])?,
+                };
+                Ok(twin.value(&vm.rt))
+            })?;
+            roots.set(18 + index, value);
+        }
+        let rt = &mut vm.rt;
+        let names: Vec<&str> = emitted.names.iter().map(|name| &**name).collect();
+        let varnames: Vec<&str> = emitted.varnames().collect();
+        let freevars: Vec<&str> = emitted.freevars().collect();
+        let cellvars: Vec<&str> = emitted.cellvars().collect();
+        roots.set(0, int::from_i64(rt, i64::from(emitted.argcount))?);
+        roots.set(1, int::from_i64(rt, i64::from(emitted.posonlyargcount))?);
+        roots.set(2, int::from_i64(rt, i64::from(emitted.kwonlyargcount))?);
+        roots.set(3, int::from_i64(rt, varnames.len() as i64)?);
+        roots.set(4, int::from_i64(rt, i64::from(emitted.stacksize))?);
+        roots.set(5, int::from_i64(rt, i64::from(emitted.flags))?);
+        roots.set(6, bytes::from_bytes(rt, &emitted.code)?);
+        let consts = tuple::from_slice(rt, &roots[18..])?;
+        roots.set(7, consts);
+        roots.set(8, str_tuple(rt, &names)?);
+        roots.set(9, str_tuple(rt, &varnames)?);
+        roots.set(10, live.filename());
+        roots.set(11, live.name());
+        roots.set(12, live.qualname());
+        roots.set(13, int::from_i64(rt, i64::from(emitted.firstlineno))?);
+        roots.set(14, bytes::from_bytes(rt, &emitted.linetable)?);
+        roots.set(15, bytes::from_bytes(rt, &emitted.exceptiontable)?);
+        roots.set(16, str_tuple(rt, &freevars)?);
+        roots.set(17, str_tuple(rt, &cellvars)?);
+        let mut fields = [Value::NONE; 18];
+        fields.copy_from_slice(&roots[..18]);
+        new_twin(vm, live, &fields)
+    })
+}
+
+/// A tuple of `str`.
+fn str_tuple(rt: &mut objects::Rt, names: &[&str]) -> PyResult<Value> {
+    rooted(rt, names.len(), |rt, slots| {
+        for (index, name) in names.iter().enumerate() {
+            slots.set(index, string::from_str(rt, name)?);
+        }
+        tuple::from_slice(rt, slots)
+    })
+}
+
+/// The Python value of `constant`; `code` makes the value of a nested code object.
+fn const_value(
+    vm: &mut VmThread,
+    constant: &Const,
+    code: &mut dyn FnMut(&mut VmThread, &CodeObject) -> PyResult<Value>,
+) -> PyResult<Value> {
+    let rt = &mut vm.rt;
+    Ok(match constant {
+        Const::None => Value::NONE,
+        Const::Ellipsis => Value::ELLIPSIS,
+        Const::Bool(value) => Value::from_bool(*value),
+        Const::Int(Int::Small(value)) => int::from_i64(rt, *value)?,
+        Const::Int(Int::Big {
+            negative,
+            magnitude,
+        }) => {
+            let mut digits = String::from(if *negative { "-" } else { "" });
+            let mut limbs = magnitude.iter().rev();
+            if let Some(top) = limbs.next() {
+                let _ = write!(digits, "{top:x}");
+            }
+            for limb in limbs {
+                let _ = write!(digits, "{limb:08x}");
+            }
+            int::from_str_radix(rt, &digits, 16)?
+        }
+        Const::Float(bits) => Value::from_f64(f64::from_bits(*bits)),
+        Const::Complex { real, imag } => {
+            complex::new(rt, f64::from_bits(*real), f64::from_bits(*imag))?
+        }
+        Const::Str(text) => {
+            let points: Vec<u32> = text.as_py_str().code_points().collect();
+            string::from_code_points(rt, &points)?
+        }
+        Const::Bytes(data) => bytes::from_bytes(rt, data)?,
+        Const::Tuple(items) => items_tuple(vm, items, code)?,
+        Const::FrozenSet(items) => {
+            let items = items_tuple(vm, items, code)?;
+            rooted(vm, 1, |vm, roots| {
+                roots.set(0, items);
+                let frozenset = vm.rt.ty(BuiltinType::FrozenSet).value(&vm.rt);
+                call::call(&mut vm.rt, frozenset, &[roots[0]], Value::NONE)
+            })?
+        }
+        Const::Slice(parts) => rooted(vm, 3, |vm, roots| {
+            for (index, part) in parts.iter().enumerate() {
+                roots.set(index, const_value(vm, part, code)?);
+            }
+            slice::new(&mut vm.rt, roots[0], roots[1], roots[2])
+        })?,
+        Const::Code(nested) => code(vm, nested)?,
+    })
+}
+
+/// A tuple of the values of `items`.
+fn items_tuple(
+    vm: &mut VmThread,
+    items: &[Const],
+    code: &mut dyn FnMut(&mut VmThread, &CodeObject) -> PyResult<Value>,
+) -> PyResult<Value> {
+    rooted(vm, items.len(), |vm, roots| {
+        for (index, item) in items.iter().enumerate() {
+            roots.set(index, const_value(vm, item, code)?);
+        }
+        tuple::from_slice(&mut vm.rt, roots)
+    })
+}
+
+/// The constant `value` is, by its exact type; `None` for other objects.
+fn value_const(vm: &VmThread, value: Value) -> Option<Const> {
+    let rt = &vm.rt;
+    if value.is_none() {
+        return Some(Const::None);
+    }
+    if value == Value::ELLIPSIS {
+        return Some(Const::Ellipsis);
+    }
+    if value == Value::TRUE || value == Value::FALSE {
+        return Some(Const::Bool(value == Value::TRUE));
+    }
+    if rt.is_exact(value, BuiltinType::Int) {
+        return Some(Const::Int(int_constant(value)));
+    }
+    if rt.is_exact(value, BuiltinType::Float) {
+        return Some(Const::Float(value.as_f64().to_bits()));
+    }
+    if rt.is_exact(value, BuiltinType::Complex) {
+        let (real, imag) = complex::parts(rt, value)?;
+        return Some(Const::Complex {
+            real: real.to_bits(),
+            imag: imag.to_bits(),
+        });
+    }
+    if rt.is_exact(value, BuiltinType::Str) {
+        let mut text = PyString::new();
+        for point in string::code_points(Gc::<Str>::downcast(value)?) {
+            text.push_code_point(point);
+        }
+        return Some(Const::Str(text));
+    }
+    if rt.is_exact(value, BuiltinType::Bytes) {
+        let data = Gc::<bytes::Bytes>::downcast(value)?;
+        return Some(Const::Bytes(bytes::as_bytes(&data).into()));
+    }
+    if rt.is_exact(value, BuiltinType::Tuple) {
+        let items = Gc::<Tuple>::downcast(value)?;
+        let items = (0..tuple::len(items))
+            .map(|index| value_const(vm, tuple::item(items, index)))
+            .collect::<Option<_>>()?;
+        return Some(Const::Tuple(items));
+    }
+    if rt.is_exact(value, BuiltinType::FrozenSet) {
+        let mut items = Vec::new();
+        let mut cursor = 0;
+        while let Some((item, _)) = set::next_entry(value, &mut cursor) {
+            items.push(value_const(vm, item)?);
+        }
+        return Some(Const::FrozenSet(items.into()));
+    }
+    None
+}
+
+/// Constant folding with this runtime's arithmetic ([`cpython::Fold`]).
+struct RuntimeFold<'a> {
+    vm: &'a mut VmThread,
+}
+
+impl RuntimeFold<'_> {
+    /// Evaluates `operate` over the values of `operands`; `None` when a value cannot be made,
+    /// the operation raises (the exception is dropped, as CPython's optimiser does) or the
+    /// result is not a constant.
+    fn evaluate<const N: usize>(
+        &mut self,
+        operands: [&Const; N],
+        operate: impl FnOnce(&mut VmThread, [Value; N]) -> PyResult<Value>,
+    ) -> Option<Const> {
+        let result: PyResult<Option<Const>> = rooted(&mut *self.vm, N + 1, |vm, roots| {
+            for (index, operand) in operands.iter().enumerate() {
+                roots.set(
+                    index,
+                    const_value(vm, operand, &mut |vm, _| {
+                        Err(vm.rt.raise(Exc::TypeError, "code objects do not fold"))
+                    })?,
+                );
+            }
+            let mut values = [Value::NONE; N];
+            values.copy_from_slice(&roots[..N]);
+            let result = operate(vm, values)?;
+            roots.set(N, result);
+            Ok(value_const(vm, result))
+        });
+        result.unwrap_or_else(|_| {
+            self.vm.rt.take_exception();
+            None
+        })
+    }
+}
+
+impl Fold for RuntimeFold<'_> {
+    fn binary(&mut self, nb_op: u32, left: &Const, right: &Const) -> Option<Const> {
+        // `NB_*` in CPython's `BINARY_OP` argument order (`_opcode.get_nb_ops()`).
+        let op = match nb_op {
+            0 => BinOp::Add,
+            1 => BinOp::And,
+            2 => BinOp::FloorDiv,
+            3 => BinOp::LShift,
+            4 => BinOp::MatMul,
+            5 => BinOp::Mul,
+            6 => BinOp::Mod,
+            7 => BinOp::Or,
+            8 => BinOp::Pow,
+            9 => BinOp::RShift,
+            10 => BinOp::Sub,
+            11 => BinOp::TrueDiv,
+            12 => BinOp::Xor,
+            26 => {
+                return self.evaluate([left, right], |vm, [a, b]| {
+                    container::getitem(&mut vm.rt, a, b)
+                });
+            }
+            _ => return None,
+        };
+        self.evaluate([left, right], |vm, [a, b]| match op {
+            BinOp::Pow => number::power(&mut vm.rt, a, b, Value::NONE),
+            _ => number::binary_op(&mut vm.rt, op, a, b),
+        })
+    }
+
+    fn unary(&mut self, op: UnaryKind, operand: &Const) -> Option<Const> {
+        let op = match op {
+            UnaryKind::Negative => UnaryOp::Neg,
+            UnaryKind::Invert => UnaryOp::Invert,
+            UnaryKind::Positive => UnaryOp::Pos,
+        };
+        self.evaluate([operand], |vm, [a]| number::unary_op(&mut vm.rt, op, a))
+    }
+}

@@ -312,7 +312,7 @@ impl Builder<'_> {
 }
 
 /// An exact int's canonical [`Int`].
-fn int_constant(value: Value) -> Int {
+pub(super) fn int_constant(value: Value) -> Int {
     if let Some(small) = int::to_i64(value) {
         return Int::Small(small);
     }

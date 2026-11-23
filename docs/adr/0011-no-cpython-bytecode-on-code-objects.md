@@ -1,6 +1,6 @@
 # 0011 — Code objects expose no CPython bytecode
 
-> Amended by ADR 0094: `_varname_from_oparg`, the `co_lines()` unit (two bytes per word) and `dis`/`modulefinder` on x2 code.
+> Amended by ADR 0094: `_varname_from_oparg`, the `co_lines()` unit (two bytes per word) and `dis`/`modulefinder` on x2 code. Amended by ADR 0181: `_x2.cpython_code` twins report CPython bytecode.
 
 ## Context
 

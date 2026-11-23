@@ -36,3 +36,30 @@ diff -r a/numba/_typeof.cpp b/numba/_typeof.cpp
      #ifndef Py_BUILD_CORE
          #define Py_BUILD_CORE 1
      #endif
+diff -r a/numba/core/bytecode.py b/numba/core/bytecode.py
+--- a/numba/core/bytecode.py	2026-11-23 15:51:59.840459000 +0100
++++ b/numba/core/bytecode.py	2026-11-23 16:16:57.370057751 +0100
+@@ -9,7 +9,14 @@
+ from numba.core import errors, utils, serialize
+ from numba.core.utils import PYVERSION
+ 
++try:
++    # x2 runs its own bytecode; `_x2.cpython_code` gives a twin of a code object that
++    # reports the CPython bytecode compiled from the same source (x2 ADR 0181).
++    from _x2 import cpython_code as _x2_cpython_code
++except ImportError:
++    _x2_cpython_code = None
+ 
++
+ if PYVERSION in ((3, 12), (3, 13), (3, 14), (3, 15)):
+     from opcode import _inline_cache_entries
+     # Instruction/opcode length in bytes
+@@ -675,6 +682,8 @@
+         """
+         func = get_function_object(pyfunc)
+         code = get_code_object(func)
++        if _x2_cpython_code is not None and code is not None:
++            code = _x2_cpython_code(code)
+         pysig = utils.pysignature(func)
+         if not code:
+             raise errors.ByteCodeSupportError(
