@@ -240,7 +240,7 @@ trace 1 start f (<test>:1) loop pc 4-6 line 5
         guard r2 is int
         guard no int overflow
         snapshot pc 4 r0-r2
-  0001 d0 pc 5 IADDVK r2, r2, K[0]=1
+  0001 d0 pc 5 IADDVK r2, r2, K[0]=1 [IADDVK_ONE]
         in r2:int
         out r2:int
         guard no int overflow
