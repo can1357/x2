@@ -60,14 +60,20 @@ const STATIC_KEYS: u32 = 1;
 const STATIC_VALUES: u32 = 2;
 /// Accessor functions materialized for a builtin's native getters, as `property` objects.
 const ACCESSORS: u32 = 3;
-/// [`PROTO_SEALED`] and [`CTOR_SEALED`].
+/// [`PROTO_SEALED`], [`CTOR_SEALED`] and [`PROTO_REPARENTED`].
 const STATE: u32 = 4;
-const FIELDS: u16 = 5;
+/// The prototype's `[[Prototype]]` that `Object.setPrototypeOf` gave it (`None` for
+/// `null`); meaningful under [`PROTO_REPARENTED`].
+const PARENT: u32 = 5;
+const FIELDS: u16 = 6;
 
 /// [`STATE`] bit: the prototype is not extensible.
 const PROTO_SEALED: i64 = 1;
 /// [`STATE`] bit: the constructor is not extensible.
 const CTOR_SEALED: i64 = 2;
+/// [`STATE`] bit: the prototype's `[[Prototype]]` is [`PARENT`] rather than its base
+/// class's prototype.
+const PROTO_REPARENTED: i64 = 4;
 
 /// The class body namespace entry collecting static methods and accessors.
 pub const STATICS_KEY: &str = "__js_statics__";
@@ -683,8 +689,69 @@ fn unwrap_member(rt: &Rt, value: Value) -> Value {
 
 /// An accessor's halves from its `property` object; an absent half is `undefined`.
 fn halves(property: Value) -> (Value, Value) {
-    let half = |value: Option<Value>| value.filter(|v| !v.is_none()).unwrap_or(Value::UNDEFINED);
+    let half = |value: Option<Value>| {
+        value.filter(|v| !v.is_none()).map_or(Value::UNDEFINED, |v| receiver_adapted(v).unwrap_or(v))
+    };
     (half(descr::cached_getter(property)), half(descr::cached_setter(property)))
+}
+
+/// The halves of a prototype accessor's `property` as Python's attribute protocol calls
+/// them, with the instance as the first argument: a function that takes `this` some other
+/// way (a `this`-using function, a plain function, a proxy) is wrapped in [`THIS_GET`] or
+/// [`THIS_SET`], so every path reading the member through the namespace (instance lookup,
+/// the method caches, traced member loads) runs it with the instance as `this`.
+fn proto_accessor(rt: &mut Rt, getter: Value, setter: Value) -> PyResult<Value> {
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, getter);
+        roots.set(1, setter);
+        let getter = receiver_half(rt, getter, &THIS_GET)?;
+        roots.set(0, getter);
+        let setter = receiver_half(rt, roots[1], &THIS_SET)?;
+        new_accessor(rt, roots[0], setter)
+    })
+}
+
+/// `half` itself when Python's positional receiver is its `this`, else its adapter.
+fn receiver_half(rt: &mut Rt, half: Value, adapter: &'static MethodDef) -> PyResult<Value> {
+    let positional = match Gc::<Function>::exact(half) {
+        Some(function) => {
+            let code = function.code();
+            code.has_flags(CodeFlags::METHOD) && !code.has_flags(CodeFlags::JS_THIS)
+        }
+        None => super::native_takes_this(half) || matches!(descr::native_entry(half), Some(descr::NativeEntry::Unbound { .. })),
+    };
+    if half.is_undefined() || positional {
+        return Ok(half);
+    }
+    descr::new_native_function(rt, adapter, half)
+}
+
+/// The JS function a [`THIS_GET`] or [`THIS_SET`] adapter runs.
+fn receiver_adapted(value: Value) -> Option<Value> {
+    match descr::native_entry(value)? {
+        descr::NativeEntry::Bound { def, bound }
+            if core::ptr::eq(def, &THIS_GET) || core::ptr::eq(def, &THIS_SET) =>
+        {
+            Some(bound)
+        }
+        _ => None,
+    }
+}
+
+/// A prototype accessor's getter as Python calls it: the JS getter with `this` the instance.
+static THIS_GET: MethodDef =
+    MethodDef::method("get", NativeFn::Positional { min: 1, max: 1, f: this_get }).with_js_receiver();
+/// A prototype accessor's setter as Python calls it: the JS setter with `this` the instance.
+static THIS_SET: MethodDef =
+    MethodDef::method("set", NativeFn::Positional { min: 2, max: 2, f: this_set }).with_js_receiver();
+
+fn this_get(rt: &mut Rt, function: Value, args: &[Value]) -> PyResult<Value> {
+    call_this(rt, function, args[0], &[])
+}
+
+fn this_set(rt: &mut Rt, function: Value, args: &[Value]) -> PyResult<Value> {
+    call_this(rt, function, args[0], &[args[1]])?;
+    Ok(Value::UNDEFINED)
 }
 
 fn new_accessor(rt: &mut Rt, getter: Value, setter: Value) -> PyResult<Value> {
@@ -973,7 +1040,7 @@ fn store_proto(rt: &mut Rt, class: Gc<Type>, key: Value, property: Property) -> 
         }
         let value = property.value();
         let stored = if property.accessor() {
-            Some(new_accessor(rt, property.getter(), property.setter())?)
+            Some(proto_accessor(rt, property.getter(), property.setter())?)
         } else if is_constructor_key(key) && property.writable() && value == class.value(rt) {
             None
         } else if !property.writable() {
@@ -1066,6 +1133,7 @@ fn remove(rt: &mut Rt, side: Side, class: Gc<Type>, key: Value) -> PyResult<()> 
 /// The next object of a view's prototype chain.
 fn chain_parent(rt: &mut Rt, side: Side, class: Gc<Type>) -> PyResult<Value> {
     match side {
+        Side::Proto if let Some(parent) = parent_override(rt, class) => Ok(parent),
         Side::Proto => match first_base(class) {
             Some(parent) if has_view(parent) => prototype_object(rt, parent),
             // A base standing in for a JS function (`class X extends F`) keeps F's
@@ -1078,6 +1146,68 @@ fn chain_parent(rt: &mut Rt, side: Side, class: Gc<Type>) -> PyResult<Value> {
         },
         Side::Static => Ok(constructor_parent(rt, class)),
     }
+}
+
+/// The `[[Prototype]]` `Object.setPrototypeOf` gave the prototype view of `class`.
+fn parent_override(rt: &Rt, class: Gc<Type>) -> Option<Value> {
+    (state_bits(rt, class) & PROTO_REPARENTED != 0).then(|| instance::field(rt, class.js_prototype.get(), PARENT))
+}
+
+/// Whether the JS prototype chain of instances of `class` left its Python bases: the
+/// prototype of `class` or of a base was given another `[[Prototype]]`. Python's attribute
+/// protocol and subtype checks then no longer describe it; every such change bumps the
+/// versions of the class and its subclasses.
+pub(crate) fn reparented(rt: &Rt, class: Gc<Type>) -> bool {
+    mro::mro_types(class).any(|base| has_view(base) && state_bits(rt, base) & PROTO_REPARENTED != 0)
+}
+
+/// `[[SetPrototypeOf]]` of a prototype view: any object or `null`, unless that makes a
+/// cycle or the view is not extensible. `None` for other values.
+pub(super) fn set_prototype(rt: &mut Rt, obj: Value, proto: Value) -> PyResult<Option<Outcome>> {
+    let Some(class) = owner(obj) else { return Ok(None) };
+    if chain_parent(rt, Side::Proto, class)? == proto {
+        return Ok(Some(Ok(())));
+    }
+    if !extensible(rt, Side::Proto, class) {
+        return Ok(Some(Err("Attempted to assign to readonly property.")));
+    }
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, obj);
+        roots.set(1, proto);
+        let mut next = proto;
+        for _ in 0..ops_helpers::MAX_CHAIN {
+            if next == obj {
+                return Ok(Some(Err("Cyclic __proto__ value")));
+            }
+            if next.is_none() || !is_js_object(next) {
+                break;
+            }
+            next = properties::object_prototype(rt, next)?;
+        }
+        instance::set_field(rt, obj, PARENT, proto);
+        set_state_bit(rt, class, PROTO_REPARENTED)?;
+        // Member loads, method caches, `instanceof` answers and traces that resolved
+        // through the Python bases miss from now on.
+        slots::type_modified(rt, class, Change::Attribute)?;
+        Ok(Some(Ok(())))
+    })
+}
+
+/// `[[Get]]`/`HasProperty` of an instance of a [`reparented`] class: its own properties
+/// (the instance dict), then the JS chain from its class's prototype, so members of
+/// Python bases past the change stay hidden. Outer `None` for other values and Python
+/// special names.
+pub(super) fn reparented_instance_lookup(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<Option<Option<Value>>> {
+    let class = rt.type_of(obj);
+    if !reparented(rt, class) || !is_key(rt, key) || is_python_name(key) || !attribute::uses_generic_getattribute(rt, class) {
+        return Ok(None);
+    }
+    if let Some(storage) = attrs::existing_dict(rt, obj)
+        && let Some(value) = dict::lookup(rt, storage, key)?
+    {
+        return Ok(Some(Some(if read { value } else { Value::TRUE })));
+    }
+    instance_lookup(rt, obj, key, read)
 }
 
 /// The namespace `prototype` of a base without views when it is a JS object.

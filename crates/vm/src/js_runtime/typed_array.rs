@@ -581,12 +581,10 @@ pub(super) fn test_integrity(rt: &mut Rt, object: Value, frozen: bool) -> PyResu
     properties::sealed(rt, storage, frozen).map(Some)
 }
 
-/// `Object.isExtensible` of a typed array or buffer; `None` for other values.
 /// The `[[Prototype]]` an exact builtin typed array got from `Object.setPrototypeOf`
 /// (kept in its expandos' metadata); `None` while it is `Kind.prototype`.
 pub(super) fn prototype_override(rt: &Rt, object: Value) -> Option<Value> {
     payload(&object)?;
-    exact_expandos(rt, object)??;
     properties::prototype(rt, exact_expandos(rt, object)??)
 }
 
@@ -604,13 +602,24 @@ pub(super) fn set_prototype(rt: &mut Rt, object: Value, proto: Value) -> PyResul
     rooted(rt, 2, |rt, roots| {
         roots.set(0, object);
         roots.set(1, proto);
-        let storage = publish_expandos(rt, object)?;
+        let mut next = proto;
+        for _ in 0..super::ops_helpers::MAX_CHAIN {
+            if next == object {
+                return Ok(Some(Err("Cyclic __proto__ value")));
+            }
+            if next.is_none() || !super::is_js_object(next) {
+                break;
+            }
+            next = properties::object_prototype(rt, next)?;
+        }
+        let storage = expando_storage(rt, object, true)?.expect("an exact typed array's expandos");
         properties::override_prototype(rt, storage, proto)?;
         payload(&object).expect("a typed array").mark_prototype_replaced();
         Ok(Some(Ok(())))
     })
 }
 
+/// `Object.isExtensible` of a typed array or buffer; `None` for other values.
 pub(super) fn is_extensible(rt: &Rt, object: Value) -> Option<bool> {
     let storage = match exact_expandos(rt, object) {
         Some(storage) => storage,

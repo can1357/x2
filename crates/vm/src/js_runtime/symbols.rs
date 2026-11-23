@@ -196,15 +196,25 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     }
     let registry = dict::new(rt)?;
     vm_of(rt).set_state(&REGISTRY, registry);
-    // `Symbol.prototype` is the view of the symbol value type (`layouts::install_symbol`):
-    // its `@@toPrimitive` and `@@toStringTag` live in that type's namespace.
+    // `Symbol.prototype` is the view of the symbol value type (`layouts::install_symbol`,
+    // which adds `@@toStringTag`): its methods and the `description` getter live in that
+    // type's namespace.
     let values = registered(rt, &JS_SYMBOL_VALUE_TYPE)?;
-    let to_primitive_method = objects::descr::from_method_def(rt, values, &TO_PRIMITIVE_METHOD)?;
+    let namespace = type_namespace(values);
+    for def in &PROTO_FUNCTIONS {
+        let function = objects::descr::new_native_function(rt, def, Value::NONE)?;
+        put(rt, namespace, def.name, function)?;
+    }
+    let function = objects::descr::new_native_function(rt, &TO_PRIMITIVE_METHOD, Value::NONE)?;
     let key = to_primitive(rt);
-    dict::setitem(rt, type_namespace(values), key, to_primitive_method)?;
-    let tag = name(rt, "Symbol")?;
-    let key = to_string_tag(rt);
-    dict::setitem(rt, type_namespace(values), key, tag)?;
+    dict::setitem(rt, namespace, key, function)?;
+    let getter = objects::descr::new_native_function(rt, &DESCRIPTION_GET, Value::NONE)?;
+    let accessor = abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, getter);
+        let property = rt.ty(BuiltinType::Property).value(rt);
+        objects::call::call(rt, property, &[roots[0], Value::NONE], Value::NONE)
+    })?;
+    put(rt, namespace, "description", accessor)?;
     put(rt, globals, "Symbol", constructor.value(rt))
 }
 
@@ -216,21 +226,40 @@ fn this_symbol(rt: &mut Rt, this: Value, method: &str) -> PyResult<Value> {
     Err(type_error(rt, format_args!("Symbol.prototype.{method} requires that |this| be a symbol or a symbol object")))
 }
 
-fn proto_to_string(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let symbol = this_symbol(rt, this, "toString")?;
+fn proto_to_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let symbol = this_symbol(rt, arg(args, 0), "toString")?;
     descriptive_string(rt, symbol)
 }
 
-fn proto_value_of(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    this_symbol(rt, this, "valueOf")
+fn proto_value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    this_symbol(rt, arg(args, 0), "valueOf")
 }
 
-fn proto_to_primitive(rt: &mut Rt, this: Value, _hint: Value) -> PyResult<Value> {
-    this_symbol(rt, this, "[Symbol.toPrimitive]")
+fn proto_to_primitive(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    this_symbol(rt, arg(args, 0), "[Symbol.toPrimitive]")
 }
+
+fn proto_description(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    description(rt, arg(args, 0))
+}
+
+/// A `Symbol.prototype` function: it takes `this` first and checks it itself, so a call on
+/// another value throws JSC's `TypeError` rather than a Python descriptor's.
+const fn proto_function(name: &'static str, length: u16, f: fn(&mut Rt, Value, &[Value]) -> PyResult<Value>) -> MethodDef {
+    MethodDef::method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
+        .with_js_receiver()
+        .with_js_length(length)
+}
+
+/// `Symbol.prototype.toString` and `valueOf`.
+static PROTO_FUNCTIONS: [MethodDef; 2] =
+    [proto_function("toString", 0, proto_to_string), proto_function("valueOf", 0, proto_value_of)];
 
 /// `Symbol.prototype[Symbol.toPrimitive](hint)`: the symbol itself.
-static TO_PRIMITIVE_METHOD: MethodDef = MethodDef::method("[Symbol.toPrimitive]", NativeFn::JsOneArg(proto_to_primitive));
+static TO_PRIMITIVE_METHOD: MethodDef = proto_function("[Symbol.toPrimitive]", 1, proto_to_primitive);
+
+/// The getter of `Symbol.prototype.description`.
+static DESCRIPTION_GET: MethodDef = proto_function("get description", 0, proto_description);
 
 fn init_type(
     rt: &mut Rt,
@@ -280,6 +309,12 @@ fn symbol_for(rt: &mut Rt, _: Value, key: Value) -> PyResult<Value> {
     Ok(value)
 }
 
+/// `Symbol.for(key)`.
+pub(super) fn for_key(rt: &mut Rt, key: &str) -> PyResult<Value> {
+    let key = new_str(rt, key)?;
+    symbol_for(rt, Value::NONE, key)
+}
+
 fn key_for(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     if !is_symbol(rt, value) {
         return Err(type_error(rt, "Symbol.keyFor expects a symbol"));
@@ -322,6 +357,7 @@ pub(super) fn append_own_symbols(rt: &mut Rt, obj: Value, out: Gc<List>) -> PyRe
     abi::rooted(rt, 2, |rt, roots| {
         roots.set(0, obj);
         roots.set(1, out.value(rt));
+        super::native_props::own_storage(rt, obj)?;
         if let Some(storage) = own_dict(rt, obj) {
             let mut cursor = 0;
             while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
@@ -418,12 +454,7 @@ fn symbol_name(rt: &mut Rt, _: Value) -> PyResult<Value> {
     name(rt, "Symbol")
 }
 
-static SYMBOL_METHODS: &[MethodDef] = &[
-    MethodDef::getter("description", description),
-    MethodDef::method("__repr__", NativeFn::NoArgs(descriptive_string)),
-    MethodDef::method("toString", NativeFn::JsNoArgs(proto_to_string)),
-    MethodDef::method("valueOf", NativeFn::JsNoArgs(proto_value_of)),
-];
+static SYMBOL_METHODS: &[MethodDef] = &[MethodDef::method("__repr__", NativeFn::NoArgs(descriptive_string))];
 
 static CONSTRUCTOR_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Positional {

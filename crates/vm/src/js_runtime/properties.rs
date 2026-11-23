@@ -355,6 +355,9 @@ pub(super) fn object_prototype(rt: &mut Rt, object: Value) -> PyResult<Value> {
     if let Some(proto) = super::typed_array::prototype_override(rt, object) {
         return Ok(proto);
     }
+    if let Some(items) = super::js_array(rt, object) {
+        return super::array_props::array_prototype(rt, items);
+    }
     if let Some(proto) = super::class_prototype::get_prototype_of(rt, object)? {
         return Ok(proto);
     }
@@ -388,9 +391,6 @@ pub(super) fn object_prototype(rt: &mut Rt, object: Value) -> PyResult<Value> {
     if let Some(proto) = super::globals::wrapper_proto(rt, object) {
         return Ok(proto);
     }
-    if let Some(items) = Gc::<List>::exact(object) {
-        return Ok(super::array_props::array_prototype(rt, items));
-    }
     let key = if object.is_str() {
         &JS_STRING_PROTO_KEY
     } else if object.is_int() || object.is_float() {
@@ -417,6 +417,9 @@ pub(super) fn object_set_prototype(rt: &mut Rt, object: Value, proto: Value) -> 
         return super::array_props::set_prototype(rt, items, proto);
     }
     if let Some(outcome) = super::typed_array::set_prototype(rt, object, proto)? {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = super::class_prototype::set_prototype(rt, object, proto)? {
         return Ok(outcome);
     }
     if object_prototype(rt, object)? == proto {
@@ -448,6 +451,9 @@ pub(super) fn object_extensible(rt: &Rt, object: Value) -> bool {
     if let Some(items) = super::js_array(rt, object) {
         return super::array_props::is_extensible(rt, items);
     }
+    if let Some(extensible) = super::typed_array::is_extensible(rt, object) {
+        return extensible;
+    }
     match Gc::<Dict>::downcast(object).or_else(|| super::native_props::storage(object)) {
         Some(storage) => extensible(rt, storage),
         None => is_js_object(object),
@@ -467,6 +473,9 @@ pub(super) fn object_prevent_extensions(rt: &mut Rt, object: Value) -> PyResult<
     if let Some(items) = super::js_array(rt, object) {
         super::array_props::prevent_extensions(rt, items)?;
         return Ok(true);
+    }
+    if let Some(result) = super::typed_array::prevent_extensions(rt, object)? {
+        return Ok(result);
     }
     if let Some(storage) = Gc::<Dict>::downcast(object) {
         prevent_extensions(rt, storage)?;
@@ -623,9 +632,6 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
         .map(super::type_namespace)
         .or_else(|| objects::attrs::existing_dict(rt, object));
     if let Some(storage) = storage {
-        if super::globals::is_stack_slot(key) {
-            return Ok(None);
-        }
         if let Some(property) = own(rt, storage, key)? {
             return Ok(Some(property));
         }

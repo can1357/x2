@@ -256,7 +256,7 @@ pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Valu
         if let Some(method) = super::array_props::get_own(rt, items, key, obj)? {
             return Ok(Some(method));
         }
-        super::array_props::array_prototype(rt, items)
+        super::array_props::array_prototype(rt, items)?
     } else if Gc::<Str>::exact(obj).is_some() {
         state_rt(rt, &JS_STRING_PROTO_KEY)
     } else if AnyGen::downcast(obj).is_some_and(is_js_generator) {
@@ -790,11 +790,15 @@ fn enumerate(rt: &mut Rt, source: Value) -> PyResult<Value> {
 }
 
 /// Whether `object`'s own keys come from its internal methods rather than a dict: proxies,
-/// class views and compiled functions.
+/// class views, compiled functions, arrays with property descriptors or named properties
+/// (their dict is `array_props`' sidecar) and instances of classes extending `Array`.
 fn generic_layer(rt: &Rt, object: Value) -> bool {
     super::proxy::is_proxy(rt, object)
         || super::class_prototype::uses_class_prototype_protocol(rt, object)
         || super::function_props::js_function(object).is_some()
+        || super::js_array(rt, object).is_some_and(|items| {
+            Gc::<List>::exact(object).is_none() || super::array_props::storage(items).is_some()
+        })
 }
 
 fn start_layer(rt: &mut Rt, state: Value, source: Value) -> PyResult<()> {
@@ -876,7 +880,7 @@ fn enum_proto(rt: &mut Rt, object: Value) -> PyResult<Value> {
     } else if let Some(storage) = Gc::<Dict>::downcast(object) {
         super::properties::prototype_or_default(rt, storage)
     } else if let Some(items) = Gc::<List>::exact(object) {
-        super::array_props::array_prototype(rt, items)
+        super::array_props::array_prototype(rt, items)?
     } else if Gc::<Str>::exact(object).is_some() {
         state_rt(rt, &JS_STRING_PROTO_KEY)
     } else if generic_layer(rt, object) || super::class_prototype::has_view(rt.type_of(object)) {
@@ -942,7 +946,7 @@ fn snapshot_keys(rt: &mut Rt, state: Value, source: Value, storage: Gc<Dict>) ->
     let described = dict::metadata(storage).is_some();
     let methods = builtin_prototype(rt, source).map_or(&[][..], |(_, methods)| methods);
     while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
-        if super::symbols::is_symbol_value(key) || super::globals::is_stack_slot(key) {
+        if super::symbols::is_symbol_value(key) || super::globals::is_stack_slot(rt, key) {
             continue;
         }
         let text = Gc::<Str>::exact(key);
@@ -1077,12 +1081,13 @@ fn enum_seen(rt: &mut Rt, state: Value, key: Value) -> PyResult<bool> {
 }
 
 /// The `iternext_fast` step of a `for … in` state: the next key of the current layer when
-/// that runs no user code (no proxy layer, a string candidate); `None` at the layer's end
+/// that runs no user code and needs no descriptor check (no generic layer, a string
+/// candidate); `None` at the layer's end
 /// (the next layer's start may reach a proxy trap) or for any other candidate, with the
 /// state as the full step ([`enum_next`]) would continue from.
 fn enum_next_fast(rt: &mut Rt, state: Value) -> Option<PyResult<Value>> {
     let storage = instance::field(rt, state, ENUM_STORAGE);
-    if super::proxy::is_proxy(rt, storage) {
+    if generic_layer(rt, storage) {
         return None;
     }
     let step = |rt: &mut Rt| -> PyResult<Option<Value>> {

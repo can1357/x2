@@ -25,7 +25,7 @@ use objects::native::{self, NativeObject};
 use objects::typeobj::Type;
 use objects::{
     BuiltinType, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet, TypeFlags,
-    descr, instance, object_of, tuple, typeops,
+    descr, instance, list, object_of, tuple, typeops,
 };
 
 use super::host::{self, Job, JobKind};
@@ -452,38 +452,54 @@ fn cleanup(rt: &mut Rt, _: Value, registry: Value) -> PyResult<Value> {
 /// # Errors
 /// Allocation failures.
 pub(super) fn schedule_cleanups(vm: &mut VmThread) -> PyResult<()> {
-    let list = vm.state(&REGISTRIES);
-    let Some(registries) = native::get::<Registries>(&list) else { return Ok(()) };
+    let state = vm.state(&REGISTRIES);
+    let Some(registries) = native::get::<Registries>(&state) else { return Ok(()) };
     let epoch = CLEANUP_EPOCH.load(Ordering::Acquire);
     if registries.seen.get() == epoch {
         return Ok(());
     }
     registries.seen.set(epoch);
-    let due: Vec<Value> = registries
-        .registries
-        .borrow()
-        .iter()
-        .copied()
-        .filter(|registry| {
-            let payload = instance::field(&vm.rt, *registry, STORAGE);
-            native::get::<Cells>(&payload).is_some_and(|cells| !cells.pending.borrow().is_empty())
-        })
-        .collect();
-    if due.is_empty() {
+    let pending = |rt: &Rt, registry: &Value| {
+        let payload = instance::field(rt, *registry, STORAGE);
+        native::get::<Cells>(&payload).is_some_and(|cells| !cells.pending.borrow().is_empty())
+    };
+    let count = registries.registries.borrow().iter().filter(|registry| pending(&vm.rt, registry)).count();
+    if count == 0 {
         return Ok(());
     }
+    // The registries list holds them weakly: room for every due one is made before any is
+    // copied out of it, and they are appended without allocating. One that a collection
+    // here leaves pending too bumps the epoch and gets its job on the next call.
+    let held = list::with_capacity(&mut vm.rt, count)?;
+    let due: Vec<Value> = match native::get::<Registries>(&vm.state(&REGISTRIES)) {
+        Some(registries) => registries
+            .registries
+            .borrow()
+            .iter()
+            .copied()
+            .filter(|registry| pending(&vm.rt, registry))
+            .take(count)
+            .collect(),
+        None => Vec::new(),
+    };
     let rt = &mut vm.rt;
-    let mut function = state_rt(rt, &CLEANUP_FUNCTION);
-    if function.is_unbound() {
-        function = descr::new_native_function(rt, &CLEANUP_DEF, Value::NONE)?;
-        vm_of(rt).set_state(&CLEANUP_FUNCTION, function);
-    }
-    // The registries are reachable from the (rooted) list until the jobs hold them.
-    for registry in due {
-        let rt = &mut vm.rt;
-        let args = tuple::from_slice(rt, &[registry])?;
-        let u = Value::UNDEFINED;
-        host::enqueue(vm, Job { kind: JobKind::Callback, v: [function, args, u, u] })?;
-    }
-    Ok(())
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, held.value(rt));
+        for registry in due {
+            list::append(rt, held, registry)?;
+        }
+        let mut function = state_rt(rt, &CLEANUP_FUNCTION);
+        if function.is_unbound() {
+            function = descr::new_native_function(rt, &CLEANUP_DEF, Value::NONE)?;
+            vm_of(rt).set_state(&CLEANUP_FUNCTION, function);
+        }
+        roots.set(1, function);
+        for index in 0..list::len(held) {
+            let registry = list::item_at(held, index).expect("a due registry");
+            let args = tuple::from_slice(rt, &[registry])?;
+            let u = Value::UNDEFINED;
+            host::enqueue(vm_of(rt), Job { kind: JobKind::Callback, v: [roots[1], args, u, u] })?;
+        }
+        Ok(())
+    })
 }

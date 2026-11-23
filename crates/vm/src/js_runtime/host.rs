@@ -1995,6 +1995,15 @@ static GLOBAL_FUNCTIONS: &[MethodDef] = &[
     QUEUE_MICROTASK,
 ];
 
+/// The `node:timers/promises` export that is the global timer `def`'s
+/// `util.promisify.custom` form (`setTimeout`, `setInterval` and `setImmediate`, as in Bun).
+pub(super) fn promisified_timer(def: &MethodDef) -> Option<&'static str> {
+    [&GLOBAL_FUNCTIONS[0], &GLOBAL_FUNCTIONS[1], &GLOBAL_FUNCTIONS[4]]
+        .into_iter()
+        .find(|timer| core::ptr::eq(*timer, def))
+        .map(|timer| timer.name)
+}
+
 static LOOP_FUNCTIONS: &[MethodDef] = &[
     QUEUE_MICROTASK,
     function("nextTick", next_tick),

@@ -756,10 +756,26 @@ pub(super) fn get(rt: &mut Rt, object: Value, key: Value, receiver: Value) -> Py
         return modules::get(rt, object, key);
     }
     if !is_proxy(rt, object) {
-        if receiver != object && Gc::<Dict>::downcast(object).is_some() {
+        if receiver == object {
+            return get_prop(rt, object, key);
+        }
+        if Gc::<Dict>::downcast(object).is_some() {
             return Ok(super::ops_helpers::lookup_chain(rt, object, receiver, key, true)?.unwrap_or(Value::UNDEFINED));
         }
-        return get_prop(rt, object, key);
+        // `OrdinaryGet` with another receiver: accessors run against it.
+        return rooted(rt, 3, |rt, roots| {
+            roots.set(0, object);
+            roots.set(1, key);
+            roots.set(2, receiver);
+            if let Some(property) = properties::reflect_own(rt, object, key)? {
+                return property.read(rt, receiver);
+            }
+            let parent = get_prototype_of(rt, object)?;
+            if parent.is_none() || !is_js_object(parent) {
+                return Ok(Value::UNDEFINED);
+            }
+            get(rt, parent, key, receiver)
+        });
     }
     rooted(rt, 5, |rt, roots| {
         let (target, handler) = parts(rt, object, "get")?;
@@ -845,11 +861,14 @@ fn ordinary_set(rt: &mut Rt, object: Value, key: Value, value: Value, receiver: 
         if let Some(storage) = Gc::<Dict>::downcast(object) {
             return Ok(properties::assign(rt, storage, key, value)?.is_ok());
         }
-        super::ops_helpers::set_prop(rt, object, key, value)?;
-        return Ok(true);
+        // An array reports a refused element or `length` store below instead of throwing.
+        if super::js_array(rt, object).is_none() {
+            super::ops_helpers::set_prop(rt, object, key, value)?;
+            return Ok(true);
+        }
     }
-    // `OrdinarySet` with another receiver: find the property along `object`'s chain, then
-    // store into the receiver through its own internal methods.
+    // `OrdinarySet` through the internal methods: find the property along `object`'s
+    // chain, then store into the receiver through its own internal methods.
     rooted(rt, 4, |rt, roots| {
         roots.set(0, object);
         roots.set(1, key);
@@ -897,11 +916,10 @@ pub(super) fn delete(rt: &mut Rt, object: Value, key: Value) -> PyResult<bool> {
     }
     if !is_proxy(rt, object) {
         if let Some(storage) = Gc::<Dict>::downcast(object) {
-            let removed = properties::remove(rt, storage, key)?.is_ok();
-            if removed {
-                super::lazy_globals::delete(rt, object, key);
+            if super::lazy_globals::delete(rt, object, key).is_err() {
+                return Ok(false);
             }
-            return Ok(removed);
+            return Ok(properties::remove(rt, storage, key)?.is_ok());
         }
         if let Some(outcome) = super::class_prototype::delete_property(rt, object, key)? {
             return Ok(outcome.is_ok());
@@ -965,7 +983,7 @@ fn ordinary_own_keys(rt: &mut Rt, object: Value) -> PyResult<Gc<List>> {
     if let Some(keys) = super::class_prototype::own_keys(rt, object)? {
         return Ok(keys);
     }
-    rooted(rt, 1, |rt, roots| {
+    rooted(rt, 2, |rt, roots| {
         if let Some(storage) = Gc::<Dict>::downcast(object) {
             let out = list::with_capacity(rt, dict::len(storage) + 1)?;
             roots.set(0, out.value(rt));
@@ -982,11 +1000,25 @@ fn ordinary_own_keys(rt: &mut Rt, object: Value) -> PyResult<Gc<List>> {
             if let Some(first) = iterator {
                 list::append(rt, out, first)?;
             }
+            // The global object's pending host globals, among its string keys.
+            let pending = list::with_capacity(rt, 0)?;
+            roots.set(1, pending.value(rt));
+            super::lazy_globals::append_names(rt, object, pending, false)?;
+            let strings = (0..list::len(out))
+                .take_while(|&index| !symbols::is_symbol_value(list::item_at(out, index).expect("own key")))
+                .count();
+            for index in 0..list::len(pending) {
+                let name = list::item_at(pending, index).expect("pending global");
+                list::insert(rt, out, (strings + index) as isize, name)?;
+            }
             return Ok(out);
         }
         let out = super::string_keys(rt, object, false)?;
         roots.set(0, out.value(rt));
-        symbols::append_own_symbols(rt, object, out)?;
+        match super::js_array(rt, object) {
+            Some(items) => super::array_props::append_own_symbols(rt, items, out)?,
+            None => symbols::append_own_symbols(rt, object, out)?,
+        }
         Ok(out)
     })
 }
@@ -1302,7 +1334,7 @@ fn reflect_get(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 fn reflect_get_own_property_descriptor(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     with_key(rt, args, "getOwnPropertyDescriptor", |rt, target, key| {
-        properties::reflect_own(rt, target, key)?.map_or(Ok(Value::UNDEFINED), |property| property.reflect(rt))
+        super::lazy_globals::reflect_own(rt, target, key)?.map_or(Ok(Value::UNDEFINED), |property| property.reflect(rt))
     })
 }
 

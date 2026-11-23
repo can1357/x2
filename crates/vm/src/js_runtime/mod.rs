@@ -271,6 +271,7 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
     private::install(&mut vm.rt)?;
     uri::install(&mut vm.rt, globals)?;
     layouts::install(&mut vm.rt, globals)?;
+    promise::record_then_entry(vm)?;
     for (id, def) in [
         (Intrinsic::JsNew, &JS_NEW),
         (Intrinsic::JsConstructorResult, &JS_CONSTRUCTOR_RESULT),
@@ -729,9 +730,7 @@ fn string_keys(rt: &mut Rt, obj: Value, enumerable_only: bool) -> PyResult<Gc<Li
                 }
                 Ok(())
             })?;
-            if !enumerable_only {
-                lazy_globals::append_names(rt, obj, out)?;
-            }
+            lazy_globals::append_names(rt, obj, out, enumerable_only)?;
         } else if let Some(items) = js_array(rt, obj) {
             array_props::append_own_keys(rt, items, out, enumerable_only)?;
         } else if let Some(items) = arguments::items(rt, obj) {
@@ -766,10 +765,10 @@ fn string_keys(rt: &mut Rt, obj: Value, enumerable_only: bool) -> PyResult<Gc<Li
                 while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
                     // An error's stack slot stands for its own non-enumerable `originalLine`,
                     // …, `stack`, at the slot's place.
-                    if globals::is_stack_slot(key) {
+                    if globals::is_stack_slot(rt, key) {
                         if !enumerable_only
                             && let Some(keys) = globals::virtual_stack_keys(rt, storage)?
-                            && globals::is_stack_slot_primary(key)
+                            && globals::is_stack_slot_primary(rt, key)
                         {
                             for shown in keys {
                                 list::append(rt, out, shown)?;
@@ -1206,8 +1205,9 @@ fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return Ok(Value::TRUE);
     }
     if let Some(storage) = Gc::<Dict>::downcast(obj) {
+        let outcome = lazy_globals::delete(rt, obj, key);
+        properties::strict(rt, outcome)?;
         properties::delete(rt, storage, key)?;
-        lazy_globals::delete(rt, obj, key);
         return Ok(Value::TRUE);
     }
     if let Some(items) = js_array(rt, obj) {

@@ -1437,7 +1437,10 @@ fn instanceof(rec: &mut Recorder, insn: &Insn, lhs: Operand, rhs: Operand) -> Re
         if js_runtime::has_instance_override(rt, ctor) || class.version.get() == 0 {
             return generic::callg(rec, insn);
         }
-        let observed = js_runtime::instance_of_type(rt, value, class);
+        // A value with its own `[[Prototype]]` state answers by its JS prototype chain.
+        let Some(observed) = js_runtime::instance_of_type(rt, value, class) else {
+            return generic::callg(rec, insn);
+        };
         let actual_version = value.is_heap().then(|| rt.type_of(value).version.get());
         if actual_version == Some(0) {
             return generic::callg(rec, insn);

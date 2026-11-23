@@ -56,6 +56,14 @@ const EXPORTS: &[(&str, &str, &str)] = &[
     ("process", "node:process", "default"),
 ];
 
+/// The attributes of the host global `binding`: `Bun` is read-only, enumerable and
+/// non-configurable, as in Bun; the others are writable, non-enumerable and configurable.
+/// A pending global has them before its module loads.
+fn attributes(binding: &str) -> properties::Attributes {
+    let host = binding != "Bun";
+    properties::Attributes { writable: host, enumerable: !host, configurable: host }
+}
+
 fn index(key: Value) -> Option<usize> {
     let text = Gc::<Str>::exact(key)?;
     EXPORTS.iter().position(|&(name, _, _)| str_is(text, name))
@@ -78,15 +86,19 @@ pub(super) fn pending(rt: &mut Rt, object: Value, key: Value) -> bool {
         })
 }
 
-/// Appends unloaded names for own-name reflection without running their modules.
-pub(super) fn append_names(rt: &mut Rt, object: Value, target: Gc<List>) -> PyResult<()> {
+/// Appends unloaded names for own-key reflection without running their modules (only the
+/// enumerable ones when `enumerable_only`).
+pub(super) fn append_names(rt: &mut Rt, object: Value, target: Gc<List>, enumerable_only: bool) -> PyResult<()> {
     if !is_global(rt, object) {
         return Ok(());
     }
     let storage = Gc::<Dict>::exact(object).expect("JS globals dict");
     let deleted = bits(rt, &DELETED);
     for (index, &(binding, specifier, _)) in EXPORTS.iter().enumerate() {
-        if deleted & (1 << index) == 0 && library::contains(specifier) {
+        if deleted & (1 << index) == 0
+            && library::contains(specifier)
+            && (!enumerable_only || attributes(binding).enumerable)
+        {
             let key = super::new_str(rt, binding)?;
             if dict::lookup(rt, storage, key)?.is_none() {
                 list::append(rt, target, key)?;
@@ -96,14 +108,34 @@ pub(super) fn append_names(rt: &mut Rt, object: Value, target: Gc<List>) -> PyRe
     Ok(())
 }
 
-/// Records successful deletion so a later miss does not recreate the global.
-pub(super) fn delete(rt: &mut Rt, object: Value, key: Value) {
+/// `[[Delete]]` of a host global, before its dict entry (if loaded) is deleted: refused for
+/// a non-configurable one, else recorded so a later miss does not recreate the global.
+pub(super) fn delete(rt: &mut Rt, object: Value, key: Value) -> properties::Outcome {
     if is_global(rt, object)
         && let Some(index) = index(key)
     {
-        let deleted = bits(rt, &DELETED) | (1 << index);
-        vm_of(rt).set_state(&DELETED, Value::int(deleted).expect("host global bitset"));
+        let deleted = bits(rt, &DELETED);
+        if deleted & (1 << index) != 0 {
+            return Ok(());
+        }
+        if !attributes(EXPORTS[index].0).configurable {
+            return Err("Cannot delete non-configurable property");
+        }
+        vm_of(rt).set_state(&DELETED, Value::int(deleted | (1 << index)).expect("host global bitset"));
     }
+    Ok(())
+}
+
+/// `[[GetOwnProperty]]` of any JS value, a pending host global resolved first: its
+/// descriptor exists before its module loads.
+pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Option<properties::Property>> {
+    if let Some(found) = properties::reflect_own(rt, object, key)? {
+        return Ok(Some(found));
+    }
+    if resolve(rt, object, key)?.is_some() {
+        return properties::reflect_own(rt, object, key);
+    }
+    Ok(None)
 }
 
 /// Resolves a missing JS builtin global without putting accessors on the builtins dict.
@@ -138,12 +170,6 @@ pub(crate) fn resolve(rt: &mut Rt, object: Value, key: Value) -> PyResult<Option
     if bits(rt, &DELETED) & flag != 0 {
         return Ok(None);
     }
-    // `Bun` is a read-only, enumerable, non-configurable global, as in Bun.
-    let host = binding != "Bun";
-    properties::install_data(rt, target, key, value, properties::Attributes {
-        writable: host,
-        enumerable: !host,
-        configurable: host,
-    })?;
+    properties::install_data(rt, target, key, value, attributes(binding))?;
     Ok(Some(value))
 }

@@ -915,7 +915,7 @@ fn object_symbols(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return proxy::symbol_keys(rt, obj);
     }
     let out = list::with_capacity(rt, 0)?;
-    if let Some(items) = Gc::<List>::exact(obj) {
+    if let Some(items) = super::js_array(rt, obj) {
         super::array_props::append_own_symbols(rt, items, out)?;
         return Ok(out.value(rt));
     }
@@ -936,10 +936,7 @@ fn object_names(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn object_descriptor(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let obj = require_object(rt, arg(args, 0))?;
     let key = properties::key(rt, arg(args, 1))?;
-    let mut descriptor = properties::reflect_own(rt, obj, key)?;
-    if descriptor.is_none() && super::lazy_globals::resolve(rt, obj, key)?.is_some() {
-        descriptor = properties::reflect_own(rt, obj, key)?;
-    }
+    let descriptor = super::lazy_globals::reflect_own(rt, obj, key)?;
     descriptor.map_or(Ok(Value::UNDEFINED), |desc| desc.reflect(rt))
 }
 
@@ -1105,7 +1102,7 @@ fn set_integrity(rt: &mut Rt, value: Value, freeze: bool) -> PyResult<Value> {
         }
         return Ok(value);
     }
-    if let Some(items) = Gc::<List>::exact(value) {
+    if let Some(items) = super::js_array(rt, value) {
         super::array_props::integrity(rt, items, freeze)?;
     } else if let Some(result) = super::typed_array::integrity(rt, value, freeze)? {
         if !result {
@@ -1134,7 +1131,7 @@ fn object_prevent_extensions(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
         }
         return Ok(value);
     }
-    if let Some(items) = Gc::<List>::exact(value) {
+    if let Some(items) = super::js_array(rt, value) {
         super::array_props::prevent_extensions(rt, items)?;
     } else if let Some(result) = super::typed_array::prevent_extensions(rt, value)? {
         if !result {
@@ -1153,7 +1150,7 @@ fn object_is_extensible(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
     if proxy::is_proxy(rt, value) || generic_object(rt, value) {
         return Ok(Value::from_bool(proxy::is_extensible(rt, value)?));
     }
-    let result = if let Some(items) = Gc::<List>::exact(value) {
+    let result = if let Some(items) = super::js_array(rt, value) {
         super::array_props::is_extensible(rt, items)
     } else if let Some(result) = super::typed_array::is_extensible(rt, value) {
         result
@@ -1177,7 +1174,7 @@ fn object_integrity(rt: &mut Rt, value: Value, frozen: bool) -> PyResult<Value> 
     if proxy::is_proxy(rt, value) || generic_object(rt, value) {
         return Ok(Value::from_bool(proxy::test_integrity_level(rt, value, frozen)?));
     }
-    let result = if let Some(items) = Gc::<List>::exact(value) {
+    let result = if let Some(items) = super::js_array(rt, value) {
         super::array_props::test_integrity(rt, items, frozen)?
     } else if let Some(result) = super::typed_array::test_integrity(rt, value, frozen)? {
         result
@@ -1236,8 +1233,8 @@ static ARRAY_STATICS: &[MethodDef] = &[
     constructor(array_new),
     MethodDef::method("__init__", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: array_init }),
     static_fn("isArray", array_is_array),
-    MethodDef::class_method("from", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: array_from }),
-    MethodDef::class_method("of", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: array_of }),
+    MethodDef::class_method("from", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: array_from }).with_js_receiver(),
+    MethodDef::class_method("of", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: array_of }).with_js_receiver(),
     static_fn("fromAsync", array_from_async),
 ];
 
@@ -1251,17 +1248,6 @@ fn array_from_async(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// Whether `value` is an instance of a JS class extending `Array` (a `list` of that class).
 pub(super) fn is_array_subclass_instance(rt: &Rt, value: Value) -> bool {
     value.is_obj() && type_rt(rt, &JS_ARRAY_CTOR).is_some_and(|ty| mro::is_subtype(rt.type_of(value), ty))
-}
-
-/// A member an instance of a class extending `Array` has from its own storage or from the
-/// JS classes between it and `Array` (whose methods and accessors bind like any class
-/// member). `Array` itself and Python's `list` are not consulted: `Array.prototype`
-/// answers after this.
-pub(super) fn array_subclass_member(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Value>> {
-    if !array_subclass_declares(rt, obj, key)? {
-        return Ok(None);
-    }
-    attribute::getattr_opt(rt, obj, key)
 }
 
 /// Whether the string `key` is an instance attribute of `obj` (an instance of a class
@@ -1448,7 +1434,7 @@ pub(super) fn number_value_of(rt: &Rt, value: Value) -> Option<Value> {
 }
 
 /// `thisBooleanValue(value)`: a boolean, or the boolean a `Boolean` object wraps.
-fn boolean_value_of(rt: &Rt, value: Value) -> Option<bool> {
+pub(super) fn boolean_value_of(rt: &Rt, value: Value) -> Option<bool> {
     if value.is_bool() {
         return Some(value == Value::TRUE);
     }
@@ -1705,15 +1691,16 @@ static ERROR_METHODS: &[MethodDef] = &[
     MethodDef::method("toString", NativeFn::NoArgs(error_text)),
     MethodDef::method("__str__", NativeFn::NoArgs(error_message)),
     MethodDef::getset("stack", error_stack, error_set_stack),
-    static_fn("isError", error_is_error),
-    static_fn("captureStackTrace", error_capture_stack_trace),
-    static_fn("appendStackTrace", error_append_stack_trace),
+    static_fn("isError", error_is_error).with_js_length(1),
+    static_fn("captureStackTrace", error_capture_stack_trace).with_js_length(2),
+    static_fn("appendStackTrace", error_append_stack_trace).with_js_length(2),
 ];
 
 /// `Error.prepareStackTrace`'s initial value (Bun's `ErrorPrepareStackTrace`): self-hosted,
 /// it formats `CallSite`s (JS objects), so no `NativeSig`.
 static DEFAULT_PREPARE_DEF: MethodDef =
-    MethodDef::method("ErrorPrepareStackTrace", NativeFn::Positional { min: 0, max: 2, f: error_default_prepare });
+    MethodDef::method("ErrorPrepareStackTrace", NativeFn::Positional { min: 0, max: 2, f: error_default_prepare })
+        .with_js_length(2);
 
 fn error_default_prepare(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     super::selfhosted::call(rt, "defaultPrepareStackTrace", &[arg(args, 0), arg(args, 1)])
@@ -1790,19 +1777,22 @@ fn error_append_stack_trace(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<V
     if source == destination {
         return Ok(Value::UNDEFINED);
     }
-    let captured = name(rt, "__js_stack__")?;
-    let target = attribute::getattr_opt(rt, destination, captured)?;
-    let Some(target) = target.and_then(Gc::<Tuple>::downcast) else {
+    let (Some(target_storage), Some(source_storage)) = (attrs::existing_dict(rt, destination), attrs::existing_dict(rt, source))
+    else {
         return Ok(Value::UNDEFINED);
     };
-    let Some(moved) = attribute::getattr_opt(rt, source, captured)?.and_then(Gc::<Tuple>::downcast) else {
+    let Some(target) = slot_value(rt, target_storage, &STACK_SLOT)?.and_then(Gc::<Tuple>::downcast) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let Some(moved) = slot_value(rt, source_storage, &STACK_SLOT)?.and_then(Gc::<Tuple>::downcast) else {
         return Ok(Value::UNDEFINED);
     };
     let mut joined = tuple::as_slice(&target).to_vec();
     joined.extend_from_slice(tuple::as_slice(&moved));
     let joined = tuple::from_slice(rt, &joined)?;
-    attribute::setattr(rt, destination, captured, joined)?;
-    attribute::setattr(rt, source, captured, Value::UNDEFINED)?;
+    let captured = state_rt(rt, &STACK_SLOT);
+    dict::setitem(rt, target_storage, captured, joined)?;
+    dict::setitem(rt, source_storage, captured, Value::UNDEFINED)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -1846,6 +1836,11 @@ fn install_errors(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     put(rt, namespace, "stackTraceLimit", int_value(10))?;
     let prepare = objects::descr::new_native_function(rt, &DEFAULT_PREPARE_DEF, Value::NONE)?;
     put(rt, namespace, "prepareStackTrace", prepare)?;
+    for slot in [&STACK_SLOT, &SITE_SLOT] {
+        let object = rt.ty(BuiltinType::Object);
+        let key = objects::instance::new(rt, object)?;
+        super::vm_of(rt).set_state(slot, key);
+    }
     put(rt, globals, "Error", class)?;
     for &(key, class_name) in &ERROR_CLASSES[..ERROR_CLASSES.len() - 1] {
         let type_error_bases = [error, rt.ty(BuiltinType::TypeError)];
@@ -1882,27 +1877,31 @@ fn error_is_error(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     )))
 }
 
-/// An error's captured stack: `__js_stack__` holds the frames (code/offset pairs) until
-/// `stack` is first read, then its text. Once the frames are gone, `__js_site__` keeps the
-/// construct site (line, column, URL) of their innermost frame, and it stays as the marker
-/// of an error whose stack was captured after the slot became ordinary properties
-/// ([`materialize_stack`]). JS sees neither slot; it sees the own non-enumerable writable
-/// data properties [`STACK_KEYS`], derived on demand while the stack slot exists.
-const STACK_SLOT: &str = "__js_stack__";
-const SITE_SLOT: &str = "__js_site__";
+/// An error's captured stack, kept in its instance dict under keys that are neither strings
+/// nor symbols, so no JS property access can name, read or overwrite them: [`STACK_SLOT`]'s
+/// key holds the frames (code/offset pairs) until `stack` is first read, then its text.
+/// Once the frames are gone, [`SITE_SLOT`]'s key keeps the construct site (line, column,
+/// URL) of their innermost frame, and it stays as the marker of an error whose stack was
+/// captured after the slot became ordinary properties ([`materialize_stack`]). JS sees the
+/// own non-enumerable writable data properties [`STACK_KEYS`] instead, derived on demand
+/// while the stack slot exists.
+static STACK_SLOT: super::StateKey = super::StateKey::new("js.Error.stackSlot");
+/// The key of an error's construct site; see [`STACK_SLOT`].
+static SITE_SLOT: super::StateKey = super::StateKey::new("js.Error.siteSlot");
 
 /// The own keys a captured error stack shows, in Bun's order.
 const STACK_KEYS: [&str; 6] = ["originalLine", "originalColumn", "line", "column", "sourceURL", "stack"];
 
-/// Whether `key` names one of an error's stack slots, which are no JS properties.
-pub(super) fn is_stack_slot(key: Value) -> bool {
-    Gc::<Str>::exact(key).is_some_and(|text| super::str_is(text, STACK_SLOT) || super::str_is(text, SITE_SLOT))
+/// Whether the instance-dict key `key` is one of an error's stack slots, which are no JS
+/// properties.
+pub(super) fn is_stack_slot(rt: &Rt, key: Value) -> bool {
+    key == state_rt(rt, &STACK_SLOT) || key == state_rt(rt, &SITE_SLOT)
 }
 
-/// Whether `key` names the frames slot (`__js_stack__`), whose place the stack properties take
+/// Whether `key` is the frames slot ([`STACK_SLOT`]), whose place the stack properties take
 /// among an error's own keys.
-pub(super) fn is_stack_slot_primary(key: Value) -> bool {
-    Gc::<Str>::exact(key).is_some_and(|text| super::str_is(text, STACK_SLOT))
+pub(super) fn is_stack_slot_primary(rt: &Rt, key: Value) -> bool {
+    key == state_rt(rt, &STACK_SLOT)
 }
 
 /// Whether `key` names one of the own properties a captured stack shows.
@@ -1910,15 +1909,15 @@ pub(super) fn is_stack_key(key: Value) -> bool {
     Gc::<Str>::exact(key).is_some_and(|text| STACK_KEYS.iter().any(|name| super::str_is(text, name)))
 }
 
-fn slot_value(rt: &mut Rt, storage: Gc<Dict>, slot: &'static str) -> PyResult<Option<Value>> {
-    let key = name(rt, slot)?;
+fn slot_value(rt: &mut Rt, storage: Gc<Dict>, slot: &'static super::StateKey) -> PyResult<Option<Value>> {
+    let key = state_rt(rt, slot);
     dict::lookup(rt, storage, key)
 }
 
 /// The keys `storage` (an error's instance dict) shows for its unmaterialized stack slot:
 /// [`STACK_KEYS`] less any it holds as ordinary entries. `None` without a stack slot.
 pub(super) fn virtual_stack_keys(rt: &mut Rt, storage: Gc<Dict>) -> PyResult<Option<Vec<Value>>> {
-    if slot_value(rt, storage, STACK_SLOT)?.is_none() {
+    if slot_value(rt, storage, &STACK_SLOT)?.is_none() {
         return Ok(None);
     }
     let mut keys = Vec::with_capacity(STACK_KEYS.len());
@@ -1950,19 +1949,19 @@ fn frames_site(frames: &[Value]) -> [Value; 3] {
 /// The construct site of the error with instance dict `storage`, recording it in
 /// `__js_site__` while the frames still exist.
 fn error_site(rt: &mut Rt, storage: Gc<Dict>) -> PyResult<[Value; 3]> {
-    if let Some(site) = slot_value(rt, storage, SITE_SLOT)?.and_then(Gc::<Tuple>::exact)
+    if let Some(site) = slot_value(rt, storage, &SITE_SLOT)?.and_then(Gc::<Tuple>::exact)
         && let &[line, column, file] = tuple::as_slice(&site)
     {
         return Ok([line, column, file]);
     }
-    let Some(frames) = slot_value(rt, storage, STACK_SLOT)?.and_then(Gc::<Tuple>::exact) else {
+    let Some(frames) = slot_value(rt, storage, &STACK_SLOT)?.and_then(Gc::<Tuple>::exact) else {
         return Ok([Value::UNDEFINED; 3]);
     };
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, frames.value(rt));
         let site = frames_site(tuple::as_slice(&frames));
         let record = tuple::from_slice(rt, &site)?;
-        let key = name(rt, SITE_SLOT)?;
+        let key = state_rt(rt, &SITE_SLOT);
         dict::setitem(rt, storage, key, record)?;
         Ok(site)
     })
@@ -1975,7 +1974,7 @@ pub(super) fn virtual_stack_property(rt: &mut Rt, obj: Value, key: Value) -> PyR
         return Ok(None);
     }
     let Some(storage) = attrs::existing_dict(rt, obj) else { return Ok(None) };
-    if slot_value(rt, storage, STACK_SLOT)?.is_none() || dict::lookup(rt, storage, key)?.is_some() {
+    if slot_value(rt, storage, &STACK_SLOT)?.is_none() || dict::lookup(rt, storage, key)?.is_some() {
         return Ok(None);
     }
     let text = Gc::<Str>::exact(key).expect("a stack key");
@@ -1997,7 +1996,7 @@ pub(super) fn virtual_stack_property(rt: &mut Rt, obj: Value, key: Value) -> PyR
 /// JS store, definition or deletion of one of them. `__js_site__` stays as the marker.
 pub(super) fn materialize_stack(rt: &mut Rt, obj: Value) -> PyResult<()> {
     let Some(storage) = attrs::existing_dict(rt, obj) else { return Ok(()) };
-    if slot_value(rt, storage, STACK_SLOT)?.is_none() {
+    if slot_value(rt, storage, &STACK_SLOT)?.is_none() {
         return Ok(());
     }
     abi::rooted(rt, 4, |rt, roots| {
@@ -2008,14 +2007,14 @@ pub(super) fn materialize_stack(rt: &mut Rt, obj: Value) -> PyResult<()> {
         let stack = error_stack(rt, obj)?;
         roots.set(2, stack);
         // The keys after the slot move behind the new properties to keep their order.
-        let slot_key = name(rt, STACK_SLOT)?;
+        let slot_key = state_rt(rt, &STACK_SLOT);
         let mut after = Vec::new();
         let mut seen = false;
         let mut cursor = 0;
         while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
             if key == slot_key {
                 seen = true;
-            } else if seen && !is_stack_slot(key) {
+            } else if seen && !is_stack_slot(rt, key) {
                 after.push(key);
             }
         }
@@ -2037,7 +2036,7 @@ pub(super) fn materialize_stack(rt: &mut Rt, obj: Value) -> PyResult<()> {
                 dict::setitem(rt, storage, key, value)?;
             }
         }
-        let site_key = name(rt, SITE_SLOT)?;
+        let site_key = state_rt(rt, &SITE_SLOT);
         dict::setitem(rt, storage, site_key, site)
     })
 }
@@ -2050,7 +2049,7 @@ pub(super) fn error_stack(rt: &mut Rt, this: Value) -> PyResult<Value> {
         if let Some(own) = dict::lookup(rt, storage, stack_key)? {
             return Ok(own);
         }
-        if let Some(value) = slot_value(rt, storage, STACK_SLOT)? {
+        if let Some(value) = slot_value(rt, storage, &STACK_SLOT)? {
             let Some(frames) = Gc::<Tuple>::downcast(value) else { return Ok(value) };
             return abi::rooted(rt, 2, |rt, roots| {
                 roots.set(0, value);
@@ -2058,7 +2057,7 @@ pub(super) fn error_stack(rt: &mut Rt, this: Value) -> PyResult<Value> {
                 let heading = error_text(rt, this)?;
                 let text = format_stack(rt, heading, tuple::as_slice(&frames))?;
                 roots.set(1, text);
-                let captured = name(rt, STACK_SLOT)?;
+                let captured = state_rt(rt, &STACK_SLOT);
                 // A `prepareStackTrace` reading `error.stack` sees the default text.
                 dict::setitem(rt, storage, captured, text)?;
                 let stack = match custom_prepare(rt)? {
@@ -2070,7 +2069,7 @@ pub(super) fn error_stack(rt: &mut Rt, this: Value) -> PyResult<Value> {
                 Ok(stack)
             });
         }
-        if slot_value(rt, storage, SITE_SLOT)?.is_some() {
+        if slot_value(rt, storage, &SITE_SLOT)?.is_some() {
             return Ok(Value::UNDEFINED);
         }
     }
@@ -2100,10 +2099,10 @@ fn error_set_stack(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<(
         return Ok(());
     };
     let Some(storage) = attrs::instance_dict(rt, this)? else { return Ok(()) };
-    if dict::lookup(rt, storage, stack_key)?.is_none() && slot_value(rt, storage, STACK_SLOT)?.is_some() {
+    if dict::lookup(rt, storage, stack_key)?.is_none() && slot_value(rt, storage, &STACK_SLOT)?.is_some() {
         // The text replaces the frames; the site survives them.
         error_site(rt, storage)?;
-        let captured = name(rt, STACK_SLOT)?;
+        let captured = state_rt(rt, &STACK_SLOT);
         return dict::setitem(rt, storage, captured, value);
     }
     let hidden = properties::Attributes { writable: true, enumerable: false, configurable: true };
@@ -2186,15 +2185,15 @@ fn error_capture_stack_trace(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
             roots.set(1, target);
             let Some(storage) = attrs::instance_dict(rt, target)? else { return Ok(Value::UNDEFINED) };
             let stack_key = name(rt, "stack")?;
-            let site_key = name(rt, SITE_SLOT)?;
+            let site_key = state_rt(rt, &SITE_SLOT);
             if dict::lookup(rt, storage, stack_key)?.is_some()
-                || (dict::lookup(rt, storage, site_key)?.is_some() && slot_value(rt, storage, STACK_SLOT)?.is_none())
+                || (dict::lookup(rt, storage, site_key)?.is_some() && slot_value(rt, storage, &STACK_SLOT)?.is_none())
             {
                 // Its stack is already ordinary properties: refresh them.
                 let frames_tuple = Gc::<Tuple>::exact(frames).expect("frames");
                 let [line, column, file] = frames_site(tuple::as_slice(&frames_tuple));
                 let heading = error_text(rt, target)?;
-                let stack = format_stack(rt, heading, tuple::as_slice(&frames_tuple))?;
+                let stack = render_stack(rt, target, heading, tuple::as_slice(&frames_tuple))?;
                 for (text, value) in STACK_KEYS.iter().zip([line, column, line, column, file, stack]) {
                     let key = name(rt, text)?;
                     set_prop(rt, target, key, value)?;
@@ -2204,7 +2203,7 @@ fn error_capture_stack_trace(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
             if dict::lookup(rt, storage, site_key)?.is_some() {
                 dict::delitem(rt, storage, site_key)?;
             }
-            let captured = name(rt, STACK_SLOT)?;
+            let captured = state_rt(rt, &STACK_SLOT);
             dict::setitem(rt, storage, captured, frames)?;
             Ok(Value::UNDEFINED)
         });
@@ -2276,10 +2275,15 @@ fn init_error(rt: &mut Rt, this: Value, args: &[Value], inline: &[Value]) -> PyR
     let args_tuple = tuple::from_slice(rt, &[message])?;
     let args_key = name(rt, "args")?;
     attribute::setattr(rt, this, args_key, args_tuple)?;
-    let captured = name(rt, STACK_SLOT)?;
     let stack = with_stack_snapshot(rt, Value::UNDEFINED, inline, tuple::from_slice)?;
-    attribute::setattr(rt, this, captured, stack)?;
-    Ok(Value::NONE)
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, stack);
+        if let Some(storage) = attrs::instance_dict(rt, this)? {
+            let captured = state_rt(rt, &STACK_SLOT);
+            dict::setitem(rt, storage, captured, roots[0])?;
+        }
+        Ok(Value::NONE)
+    })
 }
 
 /// Whether `ctor` is an immutable, registered Error constructor (not a user subclass).

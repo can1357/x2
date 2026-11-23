@@ -43,16 +43,25 @@ fn storage_or_create(rt: &mut Rt, items: Gc<List>) -> PyResult<Gc<Dict>> {
     })
 }
 
-/// The array's `[[Prototype]]`: `Array.prototype` unless `Object.setPrototypeOf` changed it.
-pub(super) fn array_prototype(rt: &Rt, items: Gc<List>) -> Value {
-    storage(items)
-        .and_then(|storage| properties::prototype(rt, storage))
-        .unwrap_or_else(|| state_rt(rt, &JS_ARRAY_PROTO_KEY))
+/// The array's `[[Prototype]]` unless `Object.setPrototypeOf` changed it: `Array.prototype`,
+/// or for an instance of a class extending `Array` its class's prototype.
+pub(super) fn array_prototype(rt: &mut Rt, items: Gc<List>) -> PyResult<Value> {
+    if let Some(proto) = storage(items).and_then(|storage| properties::prototype(rt, storage)) {
+        return Ok(proto);
+    }
+    let value = items.value(rt);
+    if Gc::<List>::exact(value).is_none() {
+        let class = rt.type_of(value);
+        if super::class_prototype::has_view(class) {
+            return super::class_prototype::prototype_of_class(rt, class);
+        }
+    }
+    Ok(state_rt(rt, &JS_ARRAY_PROTO_KEY))
 }
 
 /// The array's `[[SetPrototypeOf]]`, reporting a refusal.
 pub(super) fn set_prototype(rt: &mut Rt, items: Gc<List>, proto: Value) -> PyResult<Outcome> {
-    if array_prototype(rt, items) == proto {
+    if array_prototype(rt, items)? == proto {
         return Ok(Ok(()));
     }
     if !is_extensible(rt, items) {
@@ -259,7 +268,7 @@ fn assign(
 /// property; `false` when the assignment defines an own property.
 fn inherited_setter(rt: &mut Rt, key: Value, receiver: Value, value: Value) -> PyResult<bool> {
     let mut current = match Gc::<List>::exact(receiver) {
-        Some(items) => array_prototype(rt, items),
+        Some(items) => array_prototype(rt, items)?,
         None => state_rt(rt, &JS_ARRAY_PROTO_KEY),
     };
     for _ in 0..MAX_CHAIN {

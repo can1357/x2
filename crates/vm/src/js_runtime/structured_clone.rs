@@ -33,7 +33,7 @@
 use abi::Value;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
-use objects::string::{self, Str};
+use objects::string::Str;
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, NativeSig, PyResult, Raised, Rt, SigArg, SigEffects, SigRet, attribute,
     attrs, call, instance, mro,
@@ -256,12 +256,6 @@ pub(super) fn is_class_instance(rt: &Rt, value: Value) -> bool {
         && mro::mro_types(ty).all(|base| base == object || super::class_prototype::is_js_class(base))
 }
 
-/// Whether `key` names a private element (`#name`), stored beside the properties of a
-/// class instance.
-fn is_private_name(key: Value) -> bool {
-    Gc::<Str>::exact(key).is_some_and(|text| string::code_points(text).next() == Some(u32::from(b'#')))
-}
-
 /// Serialization and deserialization state.
 struct Cloner {
     /// The table of the memory `Map` (original object → record), rooted by the caller.
@@ -359,7 +353,7 @@ impl Cloner {
         if collections::is_map(rt, value) || collections::is_set(rt, value) {
             return self.serialize_collection(rt, value);
         }
-        if let Some(items) = Gc::<List>::exact(value) {
+        if let Some(items) = super::js_array(rt, value) {
             return self.serialize_array(rt, value, items);
         }
         if web::is_dom_exception(rt, value) {
@@ -400,13 +394,10 @@ impl Cloner {
                 let key = slot(keys, index);
                 let present = match storage {
                     Some(storage) => properties::has_own(rt, storage, key)?,
-                    None => {
-                        !is_private_name(key)
-                            && match attrs::existing_dict(rt, value) {
-                                Some(own) => dict::lookup(rt, own, key)?.is_some(),
-                                None => false,
-                            }
-                    }
+                    None => match attrs::existing_dict(rt, value) {
+                        Some(own) => dict::lookup(rt, own, key)?.is_some(),
+                        None => false,
+                    },
                 };
                 if !present {
                     continue;
@@ -419,20 +410,28 @@ impl Cloner {
         })
     }
 
-    /// An array: its length and present elements.
+    /// An array (or an instance of a class extending `Array`, cloned as a plain array): its
+    /// length and its own enumerable string-keyed properties (elements, accessor elements
+    /// and named properties alike), read with `[[Get]]` when still present.
     fn serialize_array(&self, rt: &mut Rt, value: Value, items: Gc<List>) -> PyResult<Gc<List>> {
         let length = list::len(items);
         let record = self.record(rt, value, ARRAY, Value::UNDEFINED, &[int_value(length as i64)])?;
-        for index in 0..length {
-            // A getter of an earlier element's object may shrink the array or delete this one.
-            if index >= list::len(items) || !list::has_own_index(items, index) {
-                continue;
+        let keys = own_keys(rt, value)?;
+        abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, keys.value(rt));
+            for index in 0..list::len(keys) {
+                let key = slot(keys, index);
+                // A getter of an earlier element's object may shrink the array or delete
+                // this property.
+                if properties::reflect_own(rt, value, key)?.is_none() {
+                    continue;
+                }
+                let item = get_prop(rt, value, key)?;
+                let serialized = self.serialize(rt, item)?;
+                push(rt, record, &[key, serialized])?;
             }
-            let item = slot(items, index);
-            let serialized = self.serialize(rt, item)?;
-            push(rt, record, &[int_value(index as i64), serialized])?;
-        }
-        Ok(record)
+            Ok(record)
+        })
     }
 
     /// A `Map` or `Set`: a snapshot of its entries, then each serialized.
@@ -534,7 +533,9 @@ impl Cloner {
                 let mut index = PAYLOAD + 1;
                 while index + 1 < list::len(record) {
                     let item = self.deserialize(rt, slot(record, index + 1))?;
-                    set_index(rt, items, usize::try_from(int_slot(record, index)).unwrap_or(0), item)?;
+                    let descriptor = properties::Descriptor::plain(item);
+                    let outcome = super::array_props::define_own(rt, items, slot(record, index), &descriptor)?;
+                    properties::strict(rt, outcome)?;
                     index += 2;
                 }
                 Ok(array)
@@ -591,11 +592,6 @@ impl Cloner {
         let class = registered(rt, ERROR_KINDS[kind].0)?.value(rt);
         let error = call::call(rt, class, &[message], Value::NONE)?;
         set_index(rt, record, CLONE, error)?;
-        if flags & HAS_MESSAGE == 0 {
-            // The constructor always gives an own `message`; the original inherited it.
-            let key = name(rt, "message")?;
-            attribute::delattr(rt, error, key)?;
-        }
         if flags & HAS_CAUSE != 0 {
             let cause = self.deserialize(rt, slot(record, PAYLOAD + 3))?;
             let key = name(rt, "cause")?;

@@ -1228,6 +1228,9 @@ unsafe fn call_ex(
                     kwnames,
                 )
             },
+            None if crate::js_runtime::call_errors::js_call_of_non_callable(vm, callee) => {
+                Err(crate::js_runtime::call_errors::not_a_function(vm, callee))
+            }
             // SAFETY: the bytecode call site is published; with_expanded_inputs registered
             // precise roots for the callee, values and names until this closure returns.
             None => unsafe { call::call_from_frame(&mut vm.rt, callee, values, kwnames) },

@@ -134,8 +134,9 @@ const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 /// data properties are read; any accessor answers false, so the generic algorithm (which
 /// performs the observable reads) takes over.
 fn default_species(rt: &mut Rt, items: Gc<List>) -> PyResult<bool> {
-    // An instance of a class extending `Array` creates instances of its class.
-    if Gc::<List>::exact(items.value(rt)).is_none() {
+    // An instance of a class extending `Array`, or an array whose prototype was replaced,
+    // finds its constructor on that prototype's chain.
+    if array_props::array_prototype(rt, items)? != super::state_rt(rt, &JS_ARRAY_PROTO_KEY) {
         return Ok(false);
     }
     let key = super::name(rt, "constructor")?;
@@ -938,7 +939,6 @@ fn array_for_each(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
-/// The first index (in `indices` order) whose element satisfies the callback.
 /// [`find_position`]'s outcome: the generic algorithm's result for a receiver that is not
 /// an array, else the first matching index and element.
 enum Found {
@@ -1854,13 +1854,14 @@ fn require_coercible(rt: &mut Rt, this: Value, method: &str) -> PyResult<()> {
 }
 
 /// The protocol step of `match`/`matchAll`/`replace`/`replaceAll`/`search`/`split`: an
-/// object argument (`args[1]`, not a native RegExp, whose own methods the RegExp engine
-/// runs) with a `Symbol.<which>` method answers with `method.call(argument, this, ...rest)`;
-/// the receiver is not converted to a string.
+/// object argument (`args[1]`) with a `Symbol.<which>` method answers with
+/// `method.call(argument, this, ...rest)`; the receiver is not converted to a string. A
+/// native RegExp without such a method of its own or inherited is left to the RegExp
+/// engine.
 fn delegate_to_matcher(rt: &mut Rt, args: &[Value], which: Matcher, method: &str, rest: &[Value]) -> PyResult<Option<Value>> {
     require_coercible(rt, args[0], method)?;
     let target = arg(args, 1);
-    if is_primitive(target) || super::symbols::is_symbol(rt, target) || is_regexp(rt, target) {
+    if is_primitive(target) || super::symbols::is_symbol(rt, target) {
         return Ok(None);
     }
     let key = super::symbols::matcher(rt, which);

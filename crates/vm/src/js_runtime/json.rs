@@ -218,6 +218,7 @@ impl Writer {
             let key = js_to_string(rt, key)?;
             value = super::call_this(rt, self.replacer, holder, &[key, value])?;
         }
+        let value = unwrap_primitive(rt, value)?;
         if value.is_undefined()
             || super::symbols::is_symbol(rt, value)
             || (is_callable(rt, value) && Gc::<Dict>::downcast(value).is_none())
@@ -324,6 +325,21 @@ impl Writer {
     }
 }
 
+/// `SerializeJSONProperty`'s unwrapping: a `Number` object as `ToNumber` of it, a `String`
+/// object as `ToString`, a `Boolean` object as its boolean; every other value as itself.
+fn unwrap_primitive(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    if super::ops_helpers::is_primitive(value) {
+        return Ok(value);
+    }
+    if super::globals::number_value_of(rt, value).is_some() {
+        return Ok(super::number_value(js_to_number(rt, value)?));
+    }
+    if super::globals::string_object_data(rt, value).is_some() {
+        return js_to_string(rt, value);
+    }
+    Ok(super::globals::boolean_value_of(rt, value).map_or(value, Value::from_bool))
+}
+
 /// Keeps the first occurrence of each replacer key, in input order.
 fn replacer_keys(rt: &mut Rt, items: Gc<List>) -> PyResult<Gc<List>> {
     let count = list::len(items);
@@ -334,7 +350,9 @@ fn replacer_keys(rt: &mut Rt, items: Gc<List>) -> PyResult<Gc<List>> {
         roots.set(1, seen.value(rt));
         for index in 0..count {
             let Some(value) = lookup_array_index(rt, items, index)? else { continue };
-            if value.is_str() || value.is_int() || value.is_bigint() || value.is_float() {
+            let wrapper = super::globals::string_object_data(rt, value).is_some()
+                || (!super::ops_helpers::is_primitive(value) && super::globals::number_value_of(rt, value).is_some());
+            if value.is_str() || value.is_int() || value.is_bigint() || value.is_float() || wrapper {
                 let key = js_to_string(rt, value)?;
                 let first = int_value(index as i64);
                 if dict::setdefault(rt, seen, key, first)? == first {

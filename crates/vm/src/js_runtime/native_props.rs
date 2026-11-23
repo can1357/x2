@@ -79,7 +79,48 @@ pub(super) fn materialize(rt: &mut Rt, value: Value) -> PyResult<Option<Gc<Dict>
         roots.set(0, value);
         new_str(rt, def.name)
     })?;
-    install(rt, value, function_name, length).map(Some)
+    let storage = install(rt, value, function_name, length)?;
+    if let Some(export) = super::host::promisified_timer(def) {
+        install_promisify_custom(rt, storage, export)?;
+    }
+    Ok(Some(storage))
+}
+
+/// The property dict of the native function `value` when it has one or must: a global
+/// timer's own `util.promisify.custom` property exists from the start, so its dict is
+/// created on the first look at its own properties.
+pub(super) fn own_storage(rt: &mut Rt, value: Value) -> PyResult<Option<Gc<Dict>>> {
+    if let Some(existing) = storage(value) {
+        return Ok(Some(existing));
+    }
+    match descr::native_def(value) {
+        Some(def) if super::host::promisified_timer(def).is_some() => materialize(rt, value),
+        _ => Ok(None),
+    }
+}
+
+/// Gives a global timer's property dict its `Symbol.for("nodejs.util.promisify.custom")`
+/// property, as Bun does: an enumerable, non-configurable getter returning the
+/// `node:timers/promises` export `export`, which it loads on first read.
+fn install_promisify_custom(rt: &mut Rt, storage: Gc<Dict>, export: &'static str) -> PyResult<()> {
+    rooted(rt, 3, |rt, roots| {
+        roots.set(0, storage.value(rt));
+        let export = new_str(rt, export)?;
+        roots.set(1, export);
+        let getter = descr::new_native_function(rt, &PROMISIFIED_GET, export)?;
+        roots.set(2, getter);
+        let key = super::symbols::for_key(rt, "nodejs.util.promisify.custom")?;
+        properties::save(rt, storage, key, Property::accessor_pair(roots[2], Value::UNDEFINED, true, false))
+    })
+}
+
+/// The getter of a global timer's `util.promisify.custom` property, bound to the name of
+/// its `node:timers/promises` export.
+static PROMISIFIED_GET: MethodDef = MethodDef::method("get", NativeFn::NoArgs(promisified_get));
+
+fn promisified_get(rt: &mut Rt, export: Value) -> PyResult<Value> {
+    let module = super::library::load(super::vm_of(rt), "node:timers/promises")?;
+    objects::attribute::getattr(rt, module, export)
 }
 
 /// The property dict of a callable proxy bound to a receiver for a method call
@@ -113,7 +154,7 @@ pub(super) fn own(rt: &mut Rt, value: Value, key: Value) -> PyResult<Own> {
     let Some(def) = descr::native_def(value) else {
         return Ok(Own::NotNative);
     };
-    let found = if let Some(storage) = storage(value) {
+    let found = if let Some(storage) = own_storage(rt, value)? {
         properties::own(rt, storage, key)?
     } else if let Some(target) = super::proxy::bound_target(value) {
         let storage = bound_storage(rt, value, target)?;
