@@ -10,8 +10,7 @@
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::rc::Rc;
-use std::sync::LazyLock;
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 
 use crate::runtime::memory::LinearMemory;
 use crate::runtime::vmctx::{HostCallback, HostCaller, HostTrap, WasmVal};
@@ -432,16 +431,14 @@ fn write_string_table(
     Ok(())
 }
 
-/// The process-wide origin of `clockid::monotonic`, fixed on first use.
-static MONOTONIC_ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
-
 /// `clock_time_get`: stores the current time of `clock_id` in nanoseconds at `time`.
 fn clock_time_get(mem: &mut LinearMemory, clock_id: i32, time: usize) -> Result<(), i32> {
     let nanos = match clock_id {
         CLOCK_REALTIME => SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos() as u64),
-        CLOCK_MONOTONIC => MONOTONIC_ORIGIN.elapsed().as_nanos() as u64,
+        // The host's monotonic clock: an origin fixed at first use would read 0 at once.
+        CLOCK_MONOTONIC => pal::clock::perf_counter_ns().cast_unsigned(),
         _ => return Err(EINVAL),
     };
     mem.write_u64(time, nanos).map_err(fault)
