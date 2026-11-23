@@ -960,9 +960,7 @@ fn probed_load(rec: &Recorder, insn: &Insn, object: Value, method: bool) -> Opti
             type_version,
             index,
         } if !method => plan_of(Op::LOAD_ATTR_DICT, type_version, index, 0, Value::NONE),
-        objects::attrs::LoadPlan::DictValue { type_version, .. }
-            if Gc::<Instance>::downcast(object).is_none() =>
-        {
+        objects::attrs::LoadPlan::DictValue { type_version, .. } => {
             return Some((type_version, Load::Namespace(name)));
         }
         objects::attrs::LoadPlan::Field {
@@ -1046,9 +1044,12 @@ fn native_unshadowed(
     shadow: objects::attrs::ShadowCheck,
 ) -> bool {
     matches!(shadow, objects::attrs::ShadowCheck::NoDict { .. })
-        && Gc::<Instance>::downcast(object).is_none()
-        && objects::attrs::existing_dict(rt, object)
-            .is_none_or(|dict| matches!(dict::lookup_fast(rt, dict, name), Some(None)))
+        && (Gc::<Instance>::downcast(object).is_none()
+            || objects::attrs::existing_dict(rt, object).is_some())
+        && objects::attrs::existing_dict(rt, object).is_none_or(|dict| {
+            dict::metadata(dict).is_none()
+                && matches!(dict::lookup_fast(rt, dict, name), Some(None))
+        })
 }
 
 /// `LOAD_ATTR_PROPERTY`/`STORE_ATTR_PROPERTY` on the site's plan: the property's getter
@@ -1412,7 +1413,6 @@ fn store_namespace(rec: &mut Recorder, at: StoreAt, version: u32, name: Value) -
     let rt = runtime(rec);
     if version == 0
         || rt.type_of(rec.value(at.receiver)).version.get() != version
-        || Gc::<Instance>::downcast(rec.value(at.receiver)).is_some()
     {
         return Ok(false);
     }

@@ -35,6 +35,8 @@ use core::ffi::c_int;
 use core::mem;
 use std::ffi::{CStr, CString};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use abi::Value;
 use objects::list;
@@ -546,8 +548,40 @@ fn resolver_code(code: c_int) -> &'static str {
     }
 }
 
+/// Short-lived cache for successful `getaddrinfo` results (avoids repeated resolver syscalls
+/// for hot hosts like `"localhost"` while staying fresh for DNS/hosts changes).
+const DNS_CACHE_TTL: Duration = Duration::from_secs(5);
+const DNS_CACHE_MAX_ENTRIES: usize = 64;
+
+#[derive(Clone, Eq, PartialEq)]
+struct DnsCacheKey {
+    host: Box<[u8]>,
+    family: c_int,
+    flags: c_int,
+}
+
+struct DnsCacheEntry {
+    key: DnsCacheKey,
+    expires: Instant,
+    addresses: Vec<(String, u8)>,
+}
+
+static DNS_CACHE: LazyLock<Mutex<Vec<DnsCacheEntry>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
 /// The stream addresses of `host` in resolver order, without duplicates.
 fn resolve(host: &CStr, family: c_int, flags: c_int) -> Result<Vec<(String, u8)>, c_int> {
+    let now = Instant::now();
+    let host_bytes = host.to_bytes();
+    if let Ok(cache) = DNS_CACHE.lock()
+        && let Some(entry) = cache.iter().find(|entry| {
+            entry.key.family == family
+                && entry.key.flags == flags
+                && entry.key.host.as_ref() == host_bytes
+                && entry.expires > now
+        })
+    {
+        return Ok(entry.addresses.clone());
+    }
     // SAFETY: an all-zero addrinfo is a valid hints record.
     let mut hints: libc::addrinfo = unsafe { mem::zeroed() };
     hints.ai_family = match family {
@@ -583,6 +617,30 @@ fn resolve(host: &CStr, family: c_int, flags: c_int) -> Result<Vec<(String, u8)>
     }
     // SAFETY: the list getaddrinfo returned, freed once.
     unsafe { libc::freeaddrinfo(found) };
+    if let Ok(mut cache) = DNS_CACHE.lock() {
+        cache.retain(|entry| entry.expires > now);
+        if let Some(existing) = cache.iter_mut().find(|entry| {
+            entry.key.family == family
+                && entry.key.flags == flags
+                && entry.key.host.as_ref() == host_bytes
+        }) {
+            existing.expires = now + DNS_CACHE_TTL;
+            existing.addresses = out.clone();
+        } else {
+            if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+                cache.remove(0);
+            }
+            cache.push(DnsCacheEntry {
+                key: DnsCacheKey {
+                    host: host_bytes.into(),
+                    family,
+                    flags,
+                },
+                expires: now + DNS_CACHE_TTL,
+                addresses: out.clone(),
+            });
+        }
+    }
     Ok(out)
 }
 

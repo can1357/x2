@@ -2226,6 +2226,9 @@ unsafe extern "C" fn attr_lookup(th: *mut Thread, obj: Value, name: Value) -> u6
     let Some(namespace) = objects::attrs::existing_dict(rt, obj) else {
         return Value::MISSING.to_bits();
     };
+    if dict::metadata(namespace).is_some() {
+        return Value::UNBOUND.to_bits();
+    }
     match dict::lookup_fast(rt, namespace, name) {
         Some(None) => Value::MISSING,
         Some(Some(value)) if !rt.is_lazy_import(value) => value,
@@ -2238,8 +2241,9 @@ unsafe extern "C" fn attr_lookup(th: *mut Thread, obj: Value, name: Value) -> u6
 unsafe extern "C" fn attr_replace(th: *mut Thread, obj: Value, name: Value, value: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    let replaced = objects::attrs::existing_dict(rt, obj)
-        .is_some_and(|namespace| dict::replace_fast(rt, namespace, name, value));
+    let replaced = objects::attrs::existing_dict(rt, obj).is_some_and(|namespace| {
+        dict::metadata(namespace).is_none() && dict::replace_fast(rt, namespace, name, value)
+    });
     Value::from_bool(replaced).to_bits()
 }
 
