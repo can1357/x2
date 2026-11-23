@@ -9,6 +9,7 @@ license.workspace = true
 isa.workspace = true
 jit.workspace = true
 libc.workspace = true
+pal.workspace = true
 
 [features]
 # Exposes `wasm::test_builder` (the in-tree binary encoder) to integration tests of other crates.

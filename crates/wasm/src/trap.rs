@@ -21,7 +21,8 @@
 //!   `regs[13..21]` = d8–d15, `regs[21]` = recovery pc. x18 (platform register) is never
 //!   touched.
 //! - x86-64: `regs[0..6]` = rbx, rbp, r12, r13, r14, r15, `regs[6]` = rsp, `regs[7]` = recovery
-//!   rip.
+//!   rip. The entry and the trap jump are `extern "sysv64"` on every OS, so on Windows the
+//!   Rust caller itself preserves rdi, rsi and xmm6–xmm15, which Win64 makes callee-saved.
 //!
 //! Before calling the trampoline the entry pins `VMCTX` (x19 / r12) and loads `MEM_BASE`
 //! (x20 / r13) and `MEM_SIZE` (x21 / r14) from the `VmCtx`.
@@ -125,6 +126,10 @@ thread_local! {
     static ACTIVE_STACK_LIMIT: Cell<usize> = const { Cell::new(0) };
     /// The lowest address of this thread's stack (0 until first asked).
     static THREAD_STACK_LOW: Cell<usize> = const { Cell::new(0) };
+    /// The lowest address down to which this thread's stack is known to be committed
+    /// (`usize::MAX` until [`commit_stack_to`] first runs).
+    #[cfg(windows)]
+    static STACK_COMMITTED_LOW: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 /// Uniform C signature of a compiled export trampoline: `args_and_results` holds the raw
@@ -189,8 +194,29 @@ fn query_stack_low() -> Option<usize> {
     (status == 0).then_some(low.addr())
 }
 
+/// The lowest address of the calling thread's stack: the deallocation base of its
+/// reservation, below the guard pages and the overflow guarantee, which
+/// [`STACK_RESERVE_BYTES`] has to cover.
+#[cfg(windows)]
+fn query_stack_low() -> Option<usize> {
+    let mut low = 0;
+    let mut high = 0;
+    // SAFETY: both out-pointers are valid for writes; the call reads the calling thread's
+    // environment block and cannot fail.
+    unsafe { win32::GetCurrentThreadStackLimits(&raw mut low, &raw mut high) };
+    (low != 0).then_some(low)
+}
+
+#[cfg(windows)]
+mod win32 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetCurrentThreadStackLimits(low_limit: *mut usize, high_limit: *mut usize);
+    }
+}
+
 /// The lowest address of the calling thread's stack, if the system reports it.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 const fn query_stack_low() -> Option<usize> {
     None
 }
@@ -206,7 +232,68 @@ fn thread_stack_low() -> usize {
     })
 }
 
-/// The stack limit for an entry whose stack pointer is `sp`.
+/// Spacing of the probes in [`commit_stack_to`]: the smallest page size of Windows on x86-64
+/// and arm64, so no probe skips a page whatever the actual page size.
+#[cfg(windows)]
+const STACK_PROBE_BYTES: usize = 4096;
+
+/// Commits the calling thread's stack down to `limit` by reading one byte per page, from
+/// the current stack pointer downwards.
+///
+/// Windows commits a thread stack lazily, one guard page at a time, and an access that lands
+/// below the guard page is an access violation rather than growth. AOT prologues move the
+/// stack pointer by whole frames after comparing against `VmCtx::stack_limit`, without
+/// probing, so every page above the limit must be committed before `WebAssembly` runs. The
+/// system never decommits a thread's stack, so pages committed once stay committed and the
+/// thread remembers how far down it already probed.
+#[cfg(windows)]
+fn commit_stack_to(limit: usize) {
+    STACK_COMMITTED_LOW.with(|cell| {
+        let mut addr = cell.get().min(current_sp()) & !(STACK_PROBE_BYTES - 1);
+        while addr > limit {
+            addr -= STACK_PROBE_BYTES;
+            // SAFETY: `addr` lies in this thread's stack reservation, between the stack
+            // pointer and `limit` (which `stack_limit_for` keeps at least
+            // `STACK_RESERVE_BYTES` above the reservation's low end), one page below a page
+            // that is already committed: the read hits committed memory or the guard page,
+            // which the system then commits. The read changes no Rust-visible state.
+            unsafe { probe_stack_page(addr) };
+        }
+        cell.set(addr);
+    });
+}
+
+/// Reads the byte at `addr`.
+///
+/// # Safety
+/// `addr` is readable or is the calling thread's stack guard page.
+#[cfg(windows)]
+#[inline(always)]
+unsafe fn probe_stack_page(addr: usize) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        core::arch::asm!(
+            "ldrb {tmp:w}, [{addr}]",
+            addr = in(reg) addr,
+            tmp = out(reg) _,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        core::arch::asm!(
+            "mov {tmp:l}, byte ptr [{addr}]",
+            addr = in(reg) addr,
+            tmp = out(reg_abcd) _,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+}
+
+/// The stack limit for an entry whose stack pointer is `sp`; on Windows [`enter_wasm`]
+/// commits the stack down to it.
 fn stack_limit_for(sp: usize) -> usize {
     let budget = sp.saturating_sub(DEFAULT_WASM_STACK_BYTES);
     let floor = thread_stack_low().saturating_add(STACK_RESERVE_BYTES);
@@ -235,6 +322,8 @@ pub unsafe fn enter_wasm(
     // Every later access goes through `bufp`, which the asm and `wasm_raise_trap` also use.
     let bufp = &raw mut buf;
     let limit = stack_limit_for(current_sp());
+    #[cfg(windows)]
+    commit_stack_to(limit);
     let outer_limit = ACTIVE_STACK_LIMIT.replace(limit);
     // SAFETY: the caller guarantees `vmctx` is live.
     let saved_limit = unsafe { (*vmctx).stack_limit };
@@ -408,7 +497,7 @@ unsafe extern "C" fn wasm_longjmp_trap(_buf: *mut TrapBuf) -> ! {
 /// As [`enter_wasm`]; `buf` is linked as the thread's innermost entry.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
-unsafe extern "C" fn wasm_enter_asm(
+unsafe extern "sysv64" fn wasm_enter_asm(
     _buf: *mut TrapBuf,
     _vmctx: *mut VmCtx,
     _trampoline: WasmTrampolineFn,
@@ -476,7 +565,7 @@ unsafe extern "C" fn wasm_enter_asm(
 /// need no cleanup.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
-unsafe extern "C" fn wasm_longjmp_trap(_buf: *mut TrapBuf) -> ! {
+unsafe extern "sysv64" fn wasm_longjmp_trap(_buf: *mut TrapBuf) -> ! {
     naked_asm!(
         "mov rbx, [rdi + {o_rbx}]",
         "mov rbp, [rdi + {o_rbp}]",

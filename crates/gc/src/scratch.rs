@@ -7,18 +7,20 @@
 //! left by the decoded code units of cached modules). Inside [`scratch`], the process's
 //! global allocator ([`ScratchAlloc`]) takes the calling thread's allocations of at most
 //! [`MAX_BLOCK`] bytes from a chunk of [`CHUNK`] bytes instead, by bumping a pointer. The
-//! chunks lie in one address range reserved by the first scope. Each chunk counts its live
-//! blocks: once the scope that filled it has moved on and its last block is freed, its pages
-//! go back to the system and the next scope may take it. A block may outlive its scope (it
-//! keeps its chunk resident) and may be freed by any thread. Outside a scope, and for larger
-//! or over-aligned requests, every call goes to the system allocator unchanged.
+//! chunks lie in one address range reserved by the first scope; a chunk's pages are committed
+//! when a scope takes it (on Windows; elsewhere the kernel does so on first touch). Each chunk
+//! counts its live blocks: once the scope that filled it has moved on and its last block is
+//! freed, its pages go back to the system and the next scope may take it. A block may outlive
+//! its scope (it keeps its chunk resident) and may be freed by any thread. Outside a scope,
+//! and for larger or over-aligned requests, every call goes to the system allocator unchanged.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
-use core::ffi::c_void;
-use core::ptr;
+use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::alloc::System;
+
+use pal::memory;
 
 /// Bytes of one chunk.
 const CHUNK: usize = 1 << 20;
@@ -36,7 +38,8 @@ const RETIRED: usize = 1 << (usize::BITS - 1);
 static BASE: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
 /// Per chunk: its live blocks, plus [`RETIRED`] once no scope fills it any more.
 static LIVE: [AtomicUsize; CHUNKS] = [const { AtomicUsize::new(0) }; CHUNKS];
-/// One bit per chunk, set while the chunk is free (its pages zero and not resident).
+/// One bit per chunk, set while the chunk is free (its pages zero and not resident; on
+/// Windows, decommitted).
 static FREE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The calling thread's scope depth and the chunk its scopes fill.
@@ -101,7 +104,8 @@ impl Bump {
     }
 }
 
-/// Takes a free chunk.
+/// Takes a free chunk, committing its pages on Windows (which does not commit on first touch);
+/// a chunk that cannot be committed stays free and `None` is returned.
 fn claim() -> Option<usize> {
     let mut free = FREE.load(Ordering::Relaxed);
     while free != 0 {
@@ -112,21 +116,51 @@ fn claim() -> Option<usize> {
             Ordering::Acquire,
             Ordering::Relaxed,
         ) {
-            Ok(_) => return Some(chunk),
+            Ok(_) => {
+                #[cfg(windows)]
+                if !commit(chunk) {
+                    // Over the commit limit: leave the work to the system allocator, which
+                    // reports the shortage the usual way. The chunk is still decommitted.
+                    FREE.fetch_or(1 << chunk, Ordering::Release);
+                    return None;
+                }
+                return Some(chunk);
+            }
             Err(now) => free = now,
         }
     }
     None
 }
 
+/// Commits the pages of a claimed chunk read-write; they read as zero.
+#[cfg(windows)]
+fn commit(chunk: usize) -> bool {
+    // SAFETY: the chunk lies inside the reserved range, and committing never moves it.
+    unsafe { memory::commit(chunk_start(chunk), CHUNK) }.is_ok()
+}
+
+/// The first byte of `chunk`, once the range is reserved.
+fn chunk_start(chunk: usize) -> NonNull<u8> {
+    let start = BASE.load(Ordering::Relaxed).wrapping_add(chunk * CHUNK);
+    // SAFETY: chunks are only claimed after the range was reserved, and it never moves, so
+    // `start` lies inside it.
+    unsafe { NonNull::new_unchecked(start) }
+}
+
 /// Gives the pages of a retired chunk without live blocks back to the system and frees it.
 /// A chunk whose pages cannot be dropped stays taken: [`ScratchAlloc::alloc_zeroed`] relies
 /// on free chunks reading as zero.
 fn release(chunk: usize) {
-    let start = BASE.load(Ordering::Relaxed).wrapping_add(chunk * CHUNK);
+    let start = chunk_start(chunk);
+    // The pages stay read-write: no scope commits a chunk again.
+    #[cfg(unix)]
     // SAFETY: the chunk lies inside the reserved range and no live block is in it.
-    let status = unsafe { libc::madvise(start.cast::<c_void>(), CHUNK, libc::MADV_DONTNEED) };
-    if status == 0 {
+    let dropped = unsafe { memory::advise_unused(start, CHUNK) }.is_ok();
+    // Decommitted pages read as zero when the chunk is committed again.
+    #[cfg(windows)]
+    // SAFETY: as above; decommitting keeps the reservation.
+    let dropped = unsafe { memory::discard(start, CHUNK) }.is_ok();
+    if dropped {
         LIVE[chunk].store(0, Ordering::Relaxed);
         FREE.fetch_or(1 << chunk, Ordering::Release);
     }
@@ -147,36 +181,38 @@ fn free_block(chunk: usize) {
 }
 
 /// Reserves the chunks' address range (pages are committed on first touch).
+#[cfg(unix)]
 fn reserve() {
     let size = CHUNK * CHUNKS;
-    // SAFETY: a fresh private anonymous mapping; nothing else refers to it.
-    let raw = unsafe {
-        libc::mmap(
-            ptr::null_mut(),
-            size,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
-            -1,
-            0,
-        )
-    };
-    if raw == libc::MAP_FAILED {
-        return;
+    if let Ok(start) = memory::allocate_lazy_read_write(size) {
+        publish(start, size);
     }
-    // Fault and reclaim scratch pages independently: a 2 MiB transparent huge page
-    // otherwise leaves its unused half resident after a 1 MiB chunk is discarded.
-    #[cfg(target_os = "linux")]
-    // SAFETY: `raw` is our fresh anonymous mapping. This advice affects residency only.
-    unsafe {
-        libc::madvise(raw, size, libc::MADV_NOHUGEPAGE);
+}
+
+/// Reserves the chunks' address range, inaccessible until [`claim`] commits a chunk.
+#[cfg(windows)]
+fn reserve() {
+    let size = CHUNK * CHUNKS;
+    if let Ok(start) = memory::allocate(size, memory::Access::Reserved) {
+        publish(start, size);
     }
-    let start = raw.cast::<u8>();
+}
+
+/// Makes a fresh reservation of `size` bytes the chunks' range, or releases it when another
+/// thread reserved first.
+fn publish(start: NonNull<u8>, size: usize) {
     if BASE
-        .compare_exchange(ptr::null_mut(), start, Ordering::AcqRel, Ordering::Relaxed)
+        .compare_exchange(
+            ptr::null_mut(),
+            start.as_ptr(),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        )
         .is_err()
     {
-        // SAFETY: another thread reserved first; this mapping was never handed out.
-        unsafe { libc::munmap(raw, size) };
+        // SAFETY: another thread reserved first; this reservation was never handed out, and
+        // `start` is its base.
+        let _ = unsafe { memory::release(start, size) };
     }
 }
 
@@ -256,8 +292,9 @@ unsafe impl GlobalAlloc for ScratchAlloc {
         {
             // A chunk is zero when taken (fresh, or its pages dropped by `release`) and
             // its bytes are handed out once, so the block is still zero. Only Linux's
-            // `MADV_DONTNEED` promises that for dropped pages (macOS may keep their bytes).
-            #[cfg(not(target_os = "linux"))]
+            // `MADV_DONTNEED` and Windows' decommit promise that for dropped pages (macOS
+            // may keep their bytes).
+            #[cfg(not(any(target_os = "linux", windows)))]
             // SAFETY: `block` is a fresh allocation of `layout.size()` bytes.
             unsafe {
                 block.write_bytes(0, layout.size());

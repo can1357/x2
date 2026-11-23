@@ -9,7 +9,10 @@ use core::ptr::{self, NonNull, null, null_mut};
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::collections::{HashMap, VecDeque};
 use std::io;
+#[cfg(unix)]
 use std::os::unix::thread::JoinHandleExt;
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::sync::Arc;
 use std::thread;
 
@@ -30,7 +33,7 @@ static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
 const NATIVE_RESERVE: usize = 256 << 10;
 
 /// The recursion guard's budget on a native stack of `stack` bytes, at most `limit`.
-const fn recursion_budget(stack: usize, limit: usize) -> usize {
+pub(crate) const fn recursion_budget(stack: usize, limit: usize) -> usize {
     let reserve = if NATIVE_RESERVE < stack / 4 {
         NATIVE_RESERVE
     } else {
@@ -141,7 +144,7 @@ pub struct ThreadState {
     _stack: StackRegion,
     /// The native stack base of the OS thread running it; 0 until one is bound.
     pub(crate) stack_base: usize,
-    /// `_thread.get_ident()` of the OS thread running it (its `pthread_t`); 0 until one is
+    /// `_thread.get_ident()` of the OS thread running it ([`current_ident`]); 0 until one is
     /// bound.
     ident: AtomicU64,
     /// The kernel's id of the OS thread running it (`threading.get_native_id()`); 0 until one
@@ -239,8 +242,7 @@ impl ThreadState {
     /// the thread's identity and native stack base, and anchors the native-recursion guard of
     /// its runtime `native_stack_bytes` below the caller.
     pub fn bind_current_thread(&mut self, native_stack_bytes: usize) {
-        // SAFETY: pthread_self has no preconditions.
-        let ident = raw_ident(unsafe { libc::pthread_self() });
+        let ident = current_ident();
         self.native_id = current_native_id();
         self.stack_base = gc::current_stack_base();
         self.context
@@ -470,7 +472,7 @@ struct Start {
 unsafe impl Send for Start {}
 
 /// Starts an OS thread with `stack_size` bytes of native stack that runs `main` with `boot`
-/// once it holds the GIL, then ends ([`finish`]); returns its ident (its `pthread_t`).
+/// once it holds the GIL, then ends ([`finish`]); returns its ident ([`current_ident`]).
 ///
 /// The new
 /// state is registered before this returns, so a collection scans its boot values.
@@ -494,7 +496,9 @@ pub fn spawn(
         .stack_size(stack_size)
         .spawn(move || run(start))
     {
-        Ok(handle) => Ok(raw_ident(handle.as_pthread_t())),
+        // Dropping the join handle detaches the thread (`pthread_detach`, `CloseHandle` on
+        // Windows): `_thread` joins through the thread's own completion, not the OS.
+        Ok(handle) => Ok(spawned_ident(&handle)),
         Err(error) => {
             // SAFETY: the state is registered and not active (this thread is).
             drop(unsafe { vm.threads_mut().unregister(state) });
@@ -603,6 +607,49 @@ fn finalize_dropped_contexts(vm: &mut VmThread, state: NonNull<ThreadState>) {
     }
 }
 
+/// The calling OS thread's `_thread.get_ident()` (CPython's `PyThread_get_thread_ident`): its
+/// `pthread_t` as an integer.
+#[cfg(unix)]
+pub fn current_ident() -> u64 {
+    // SAFETY: pthread_self has no preconditions.
+    raw_ident(unsafe { libc::pthread_self() })
+}
+
+/// The calling OS thread's `_thread.get_ident()` (CPython's `PyThread_get_thread_ident`): its
+/// thread id, the same as its [`current_native_id`]. Never 0.
+#[cfg(windows)]
+pub fn current_ident() -> u64 {
+    current_native_id()
+}
+
+/// `_thread.get_ident()` of the thread `handle` runs.
+#[cfg(unix)]
+fn spawned_ident(handle: &thread::JoinHandle<()>) -> u64 {
+    raw_ident(handle.as_pthread_t())
+}
+
+/// `_thread.get_ident()` of the thread `handle` runs: its thread id.
+#[cfg(windows)]
+fn spawned_ident(handle: &thread::JoinHandle<()>) -> u64 {
+    // SAFETY: the join handle owns the thread's handle, open with full access (`CreateThread`),
+    // until it drops after this call.
+    let id = unsafe { GetThreadId(handle.as_raw_handle()) };
+    assert_ne!(
+        id,
+        0,
+        "GetThreadId of an owned thread handle: {}",
+        io::Error::last_os_error()
+    );
+    u64::from(id)
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentThreadId() -> u32;
+    fn GetThreadId(thread: RawHandle) -> u32;
+}
+
 /// `_thread.get_ident()` of a pthread: the `pthread_t` as an integer.
 #[cfg(target_os = "macos")]
 const fn raw_ident(thread: libc::pthread_t) -> u64 {
@@ -617,7 +664,7 @@ const fn raw_ident(thread: libc::pthread_t) -> u64 {
 
 /// `threading.get_native_id()` of the calling OS thread: its Mach thread id.
 #[cfg(target_os = "macos")]
-fn current_native_id() -> u64 {
+pub fn current_native_id() -> u64 {
     unsafe extern "C" {
         fn pthread_threadid_np(thread: *mut core::ffi::c_void, id: *mut u64) -> core::ffi::c_int;
     }
@@ -629,10 +676,18 @@ fn current_native_id() -> u64 {
 
 /// `threading.get_native_id()` of the calling OS thread: its kernel thread id.
 #[cfg(target_os = "linux")]
-fn current_native_id() -> u64 {
+pub fn current_native_id() -> u64 {
     // SAFETY: `gettid` has no arguments and cannot fail.
     let id = unsafe { libc::syscall(libc::SYS_gettid) };
     id.unsigned_abs()
+}
+
+/// `threading.get_native_id()` of the calling OS thread: its thread id, also its
+/// `_thread.get_ident()` ([`current_ident`]), as in CPython. Never 0.
+#[cfg(windows)]
+pub fn current_native_id() -> u64 {
+    // SAFETY: GetCurrentThreadId has no preconditions and cannot fail.
+    u64::from(unsafe { GetCurrentThreadId() })
 }
 
 /// A thread for `stack` with no frame running. The bottom frame is a sentinel: four zero

@@ -501,20 +501,6 @@ pub fn decref(caller: &mut VmThread, id: i64) -> Result<bool, EnterError> {
     Ok(true)
 }
 
-/// The calling OS thread's `_thread.get_ident()`.
-fn current_ident() -> u64 {
-    // SAFETY: pthread_self has no preconditions.
-    let thread = unsafe { libc::pthread_self() };
-    #[cfg(target_os = "macos")]
-    {
-        thread as u64
-    }
-    #[cfg(target_os = "linux")]
-    {
-        thread
-    }
-}
-
 /// Creates a subinterpreter with `config` from `caller`'s start-up record and returns its id.
 ///
 /// `init` runs on the new interpreter with its GIL held, its start-up record (a copy of the
@@ -716,7 +702,7 @@ unsafe fn attached<R>(
     let interpreter = unsafe { &mut *raw };
     let mut existing = None;
     if mode != Attach::Fresh {
-        let ident = current_ident();
+        let ident = crate::threads::current_ident();
         let mut state = interpreter.threads().head();
         while !state.is_null() {
             // SAFETY: registered blocks are live under the GIL.

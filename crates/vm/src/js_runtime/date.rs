@@ -569,11 +569,13 @@ impl Parts {
 // Local time.
 // ---------------------------------------------------------------------------------------
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn tzset();
 }
 
 /// The host zone's offset from UTC at the instant `time` (ms), and its abbreviation.
+#[cfg(unix)]
 fn zone_at(time: f64) -> (f64, Option<String>) {
     static TZSET: std::sync::Once = std::sync::Once::new();
     // SAFETY: `tzset` only initializes libc's zone state, once.
@@ -597,6 +599,59 @@ fn zone_at(time: f64) -> (f64, Option<String>) {
         Some(text.to_string_lossy().into_owned()).filter(|name| !name.is_empty())
     };
     (tm.tm_gmtoff as f64 * MS_PER_SECOND, abbreviation)
+}
+
+/// UCRT supplies the local calendar fields but no offset; compare them to UTC's epoch.
+#[cfg(windows)]
+fn zone_at(time: f64) -> (f64, Option<String>) {
+    use core::ffi::{CStr, c_char, c_int};
+    use core::mem::MaybeUninit;
+    use std::sync::Once;
+
+    unsafe extern "C" {
+        fn _tzset();
+        fn _get_tzname(size: *mut usize, buffer: *mut c_char, len: usize, daylight: c_int) -> c_int;
+    }
+
+    static TZSET: Once = Once::new();
+    // SAFETY: initializes UCRT's time-zone state.
+    TZSET.call_once(|| unsafe { _tzset() });
+    let seconds = (time / MS_PER_SECOND).floor();
+    if !seconds.is_finite() {
+        return (0.0, None);
+    }
+    let seconds = seconds as libc::time_t;
+    let mut local = MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: both pointers refer to valid storage for the duration of the conversion.
+    if unsafe { libc::localtime_s(local.as_mut_ptr(), &raw const seconds) } != 0 {
+        return (0.0, None);
+    }
+    // SAFETY: the CRT initialized the calendar structure on success.
+    let local = unsafe { local.assume_init() };
+    let day = days_from_civil(
+        i64::from(local.tm_year) + 1900,
+        i64::from(local.tm_mon) + 1,
+        i64::from(local.tm_mday),
+    );
+    let local_seconds = day * 86_400
+        + i64::from(local.tm_hour) * 3_600
+        + i64::from(local.tm_min) * 60
+        + i64::from(local.tm_sec);
+    let mut zone = [0u8; 128];
+    let mut size = 0;
+    // SAFETY: `zone` has the stated writable length; `_get_tzname` reports the status.
+    let status = unsafe {
+        _get_tzname(&raw mut size, zone.as_mut_ptr().cast(), zone.len(), i32::from(local.tm_isdst > 0))
+    };
+    let abbreviation = if status == 0 {
+        CStr::from_bytes_until_nul(&zone)
+            .ok()
+            .filter(|name| !name.is_empty())
+            .map(|name| name.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    ((local_seconds - seconds as i64) as f64 * MS_PER_SECOND, abbreviation)
 }
 
 /// The offset (ms) of local time from UTC at the instant `time`.

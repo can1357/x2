@@ -2503,16 +2503,27 @@ fn directory_prefix(directory: &mut String) -> usize {
 /// `_fill_cache()` runs when the mtime of `directory` (the finder's path; `-1` when it cannot
 /// be statted) differs from `_path_mtime`, which then records it.
 fn refresh_listing(vm: &mut VmThread, finder: Value, directory: &str) -> PyResult<()> {
-    use std::os::unix::fs::MetadataExt;
     let metadata = if directory.is_empty() {
         std::env::current_dir().and_then(std::fs::metadata)
     } else {
         std::fs::metadata(directory)
     };
+    #[cfg(unix)]
     let mtime = metadata.map_or(Value::int(-1).expect("minus one"), |metadata| {
-        // `os.stat_result.st_mtime`.
+        use std::os::unix::fs::MetadataExt;
         Value::from_f64(metadata.mtime() as f64 + metadata.mtime_nsec() as f64 * 1e-9)
     });
+    #[cfg(windows)]
+    let mtime = metadata.and_then(|metadata| metadata.modified()).map_or(
+        Value::int(-1).expect("minus one"),
+        |time| {
+            let seconds = match time.duration_since(std::time::UNIX_EPOCH) {
+                Ok(delta) => delta.as_secs_f64(),
+                Err(error) => -error.duration().as_secs_f64(),
+            };
+            Value::from_f64(seconds)
+        },
+    );
     let known = get_attr(&mut vm.rt, finder, "_path_mtime")?;
     if !objects::compare::compare_bool(&mut vm.rt, mtime, known, objects::RichOp::Ne)? {
         return Ok(());
@@ -2536,7 +2547,6 @@ fn refresh_listing(vm: &mut VmThread, finder: Value, directory: &str) -> PyResul
 /// for the finder's directory, empty when the directory is gone, unreadable or no directory;
 /// on a case-insensitive platform `_relaxed_path_cache` becomes those names lower-cased.
 fn file_finder_fill_cache(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    use std::os::unix::ffi::OsStrExt;
     let path = get_attr(rt, this, "path")?;
     let directory = finder_directory(
         rt,
@@ -2573,13 +2583,7 @@ fn file_finder_fill_cache(rt: &mut Rt, this: Value) -> PyResult<Value> {
         let file_name = entry
             .map_err(|error| os_error(rt, error, Path::new(&directory)))?
             .file_name();
-        let name = if let Some(name) = file_name.to_str() {
-            string::from_str(rt, name)?
-        } else {
-            // `os.listdir` decodes names with the file-system encoding and error handler.
-            let errors = intern::intern_static(rt, "surrogateescape")?;
-            objects::bytes::decode(rt, file_name.as_bytes(), Value::MISSING, errors)?
-        };
+        let name = crate::program::decode_os_string(rt, &file_name)?;
         set::add(rt, listing, name)?;
         if let Some(relaxed) = relaxed {
             let lower = get_attr(rt, name, "lower")?;

@@ -660,7 +660,17 @@ impl Interpreter {
         // SAFETY: the interpreter is boxed and owns the resulting block.
         let mut main =
             unsafe { ThreadState::new(ptr, config.stack_bytes) }.map_err(StartError::Stack)?;
-        main.bind_current_thread(config.native_stack_bytes);
+        #[cfg(windows)]
+        let native_stack_bytes = {
+            let here = (&raw const main).addr();
+            crate::threads::recursion_budget(
+                here.saturating_sub(gc::current_stack_limit()),
+                config.native_stack_bytes,
+            )
+        };
+        #[cfg(not(windows))]
+        let native_stack_bytes = config.native_stack_bytes;
+        main.bind_current_thread(native_stack_bytes);
         main.kind = ThreadKind::Main;
         let main = interpreter.register_thread(main);
         interpreter.threads.set_main(main.as_ptr());

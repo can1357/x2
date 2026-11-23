@@ -19,13 +19,12 @@
 //! have written (below the high-water mark plus the JIT's margin) is zero again, so it holds
 //! what a fresh region holds up to slots the collector already set to `None`.
 
-use core::ptr::{NonNull, null_mut};
-#[cfg(target_os = "linux")]
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::ptr::NonNull;
 use std::io;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use abi::Value;
+use pal::memory::{self, page_size};
 
 /// Usable bytes of every thread's value stack.
 pub const STACK_BYTES: usize = 64 << 20;
@@ -61,35 +60,8 @@ impl StackRegion {
     fn reserve_guarded(usable: usize, markers: bool) -> io::Result<Self> {
         let page = page_size();
         let usable = usable.next_multiple_of(page);
-        let mapped = usable + page;
-        // SAFETY: a fresh anonymous private mapping touches no existing memory.
-        let base = unsafe {
-            libc::mmap(
-                null_mut(),
-                mapped,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if base == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let Some(base) = NonNull::new(base.cast::<u8>()) else {
-            return Err(io::Error::other("mmap returned null"));
-        };
-        // SAFETY: the guard page is the last page of the mapping created above.
-        if let Err(error) = unsafe { install_guard(base.as_ptr().add(usable), page, markers) } {
-            // SAFETY: unmaps exactly the mapping created above, which nothing references yet.
-            unsafe { libc::munmap(base.as_ptr().cast(), mapped) };
-            return Err(error);
-        }
-        Ok(Self {
-            base,
-            mapped,
-            usable,
-        })
+        let (base, mapped) = memory::allocate_guarded(usable, markers)?;
+        Ok(Self { base, usable, mapped })
     }
 
     /// First slot.
@@ -120,116 +92,15 @@ impl StackRegion {
             return Ok(());
         }
         // SAFETY: as above; the whole usable part is released.
-        unsafe { release_pages(self.base, self.usable) }
+        unsafe { memory::reset_read_write(self.base, self.usable) }
     }
 }
 
 impl Drop for StackRegion {
     fn drop(&mut self) {
         // SAFETY: the region owns this mapping; the thread state that used it is gone.
-        unsafe { libc::munmap(self.base.as_ptr().cast(), self.mapped) };
+        let _ = unsafe { memory::release(self.base, self.mapped) };
     }
-}
-
-/// `madvise` advice installing guard markers (Linux 6.13+; the `libc` crate lacks it).
-#[cfg(target_os = "linux")]
-const MADV_GUARD_INSTALL: libc::c_int = 102;
-
-/// Whether guard markers work: [`MARKERS_UNKNOWN`] until the first marker guard is
-/// installed, then [`MARKERS_YES`] or [`MARKERS_NO`] for the life of the process.
-#[cfg(target_os = "linux")]
-static GUARD_MARKERS: AtomicU8 = AtomicU8::new(MARKERS_UNKNOWN);
-/// [`GUARD_MARKERS`]: not probed yet.
-#[cfg(target_os = "linux")]
-const MARKERS_UNKNOWN: u8 = 0;
-/// [`GUARD_MARKERS`]: the kernel installs guard markers.
-#[cfg(target_os = "linux")]
-const MARKERS_YES: u8 = 1;
-/// [`GUARD_MARKERS`]: it does not (`EINVAL` before Linux 6.13, or a seccomp filter's error).
-#[cfg(target_os = "linux")]
-const MARKERS_NO: u8 = 2;
-
-/// Makes the page at `guard` fault on every access: a guard marker if `markers` and the
-/// kernel has them (probed by the first call that tries; any error means it has not), else
-/// `PROT_NONE`.
-///
-/// # Safety
-/// `guard` is a page of a private anonymous mapping the caller owns, and nothing uses it.
-#[cfg(target_os = "linux")]
-unsafe fn install_guard(guard: *mut u8, page: usize, markers: bool) -> io::Result<()> {
-    if markers && GUARD_MARKERS.load(Ordering::Relaxed) != MARKERS_NO {
-        // SAFETY: caller contract; a marker only makes the page fault on access.
-        if unsafe { libc::madvise(guard.cast(), page, MADV_GUARD_INSTALL) } == 0 {
-            GUARD_MARKERS.store(MARKERS_YES, Ordering::Relaxed);
-            return Ok(());
-        }
-        GUARD_MARKERS.store(MARKERS_NO, Ordering::Relaxed);
-    }
-    // SAFETY: caller contract.
-    unsafe { protect_guard(guard, page) }
-}
-
-/// Makes the page at `guard` fault on every access (`PROT_NONE`; no guard markers here).
-///
-/// # Safety
-/// `guard` is a page of a private anonymous mapping the caller owns, and nothing uses it.
-#[cfg(not(target_os = "linux"))]
-unsafe fn install_guard(guard: *mut u8, page: usize, _markers: bool) -> io::Result<()> {
-    // SAFETY: caller contract.
-    unsafe { protect_guard(guard, page) }
-}
-
-/// Makes the page at `guard` inaccessible with `mprotect`.
-///
-/// # Safety
-/// As [`install_guard`].
-unsafe fn protect_guard(guard: *mut u8, page: usize) -> io::Result<()> {
-    // SAFETY: caller contract.
-    if unsafe { libc::mprotect(guard.cast(), page, libc::PROT_NONE) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Drops the physical pages of `[base, base + len)`, a page-aligned range of a private
-/// anonymous read-write mapping: each reads as zero on its next touch. Linux: `MADV_DONTNEED`
-/// (map entries unchanged).
-///
-/// # Safety
-/// The range is a whole-page part of a mapping the caller owns, and nothing else uses it.
-#[cfg(target_os = "linux")]
-unsafe fn release_pages(base: NonNull<u8>, len: usize) -> io::Result<()> {
-    // SAFETY: caller contract; `MADV_DONTNEED` on private anonymous memory zero-fills it.
-    if unsafe { libc::madvise(base.as_ptr().cast(), len, libc::MADV_DONTNEED) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Drops the physical pages of `[base, base + len)`, a page-aligned range of a private
-/// anonymous read-write mapping: each reads as zero on its next touch. Elsewhere (macOS):
-/// a fresh anonymous mapping replaces the range in place (`MAP_FIXED`); `MADV_DONTNEED` and
-/// `MADV_FREE` there leave the old contents readable.
-///
-/// # Safety
-/// The range is a whole-page part of a mapping the caller owns, and nothing else uses it.
-#[cfg(not(target_os = "linux"))]
-unsafe fn release_pages(base: NonNull<u8>, len: usize) -> io::Result<()> {
-    // SAFETY: caller contract: replacing the range unmaps only memory the caller owns.
-    let mapped = unsafe {
-        libc::mmap(
-            base.as_ptr().cast(),
-            len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
-            -1,
-            0,
-        )
-    };
-    if mapped == libc::MAP_FAILED {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// A bounded pool of free value-stack regions of one size, shared by every thread.
@@ -292,18 +163,13 @@ impl StackPool {
     }
 }
 
-/// The system page size.
-fn page_size() -> usize {
-    // SAFETY: `sysconf` has no preconditions.
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    usize::try_from(size).unwrap_or(1 << 14)
-}
-
 #[cfg(test)]
 mod tests {
     use abi::Value;
 
-    use super::{POOL_RESIDENT_BYTES, StackPool, StackRegion, page_size};
+    use super::StackRegion;
+    #[cfg(unix)]
+    use super::{POOL_RESIDENT_BYTES, StackPool, page_size};
 
     #[test]
     fn region_is_zeroed_writable_and_rounded_to_pages() {
@@ -321,6 +187,7 @@ mod tests {
     }
 
     /// Whether the page holding `slot` is resident.
+    #[cfg(unix)]
     fn resident(slot: *mut Value) -> bool {
         let page = page_size();
         let start = slot
@@ -335,6 +202,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn pool_reuses_zeroed_regions_and_respects_its_bound() {
         let pool = StackPool::new(1 << 20, 2);
         let shallow = pool.take().expect("take");
@@ -384,7 +252,29 @@ mod tests {
         assert!(fresh.start() != shallow_start && fresh.start() != deep_start);
     }
 
+    #[cfg(windows)]
     #[test]
+    fn windows_value_stack_reuses_zeroed_pages() {
+        let pool = super::StackPool::new(1 << 20, 1);
+        let region = pool.take().expect("reserve");
+        let (start, end) = (region.start(), region.end());
+        // SAFETY: both slots lie in this live region.
+        unsafe {
+            start.write(Value::NONE);
+            end.sub(1).write(Value::NONE);
+            pool.give_back(region, end);
+        }
+        let reused = pool.take().expect("recommit");
+        assert_eq!(reused.start(), start);
+        // SAFETY: the whole usable span was recommitted before the region entered the pool.
+        unsafe {
+            assert_eq!(reused.start().read().to_bits(), 0);
+            assert_eq!(reused.end().sub(1).read().to_bits(), 0);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn guard_page_faults() {
         for markers in [true, false] {
             let region = StackRegion::reserve_guarded(1 << 16, markers).expect("reserve");
@@ -405,6 +295,7 @@ mod tests {
     }
 
     /// Asserts that writing the first byte past `region`'s usable part kills a forked child.
+    #[cfg(unix)]
     fn assert_guard_faults(region: &StackRegion, what: &str) {
         // SAFETY: the child only writes into the guard page (which must kill it) and exits
         // without touching any state shared with the parent's other threads.
@@ -428,9 +319,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn guard_markers_add_no_map_entry() {
-        use core::sync::atomic::Ordering;
-
-        use super::{GUARD_MARKERS, MARKERS_YES};
+        use pal::memory::guard_markers_available;
 
         let marked = StackRegion::reserve_guarded(1 << 16, true).expect("reserve");
         let protected = StackRegion::reserve_guarded(1 << 16, false).expect("reserve");
@@ -454,7 +343,7 @@ mod tests {
             guard_entry(&protected),
             "the mprotect guard is its own entry"
         );
-        let markers = GUARD_MARKERS.load(Ordering::Relaxed) == MARKERS_YES;
+        let markers = guard_markers_available();
         assert_eq!(
             guard_entry(&marked),
             !markers,

@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 abi.workspace = true
 libc.workspace = true
+pal.workspace = true
 
 [lints]
 workspace = true

@@ -265,7 +265,7 @@ pub(crate) fn install(vm: &mut VmThread, options: &InstallOptions) -> PyResult<(
     }
     for (name, text) in [
         ("version", vm::program::VERSION),
-        ("platform", std::env::consts::OS),
+        ("platform", if cfg!(windows) { "win32" } else { std::env::consts::OS }),
         (
             "byteorder",
             if cfg!(target_endian = "little") {

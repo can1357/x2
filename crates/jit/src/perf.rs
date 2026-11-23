@@ -83,36 +83,12 @@ pub fn wants_markers() -> bool {
 
 /// The profilers' clock, in nanoseconds.
 pub fn now() -> u64 {
-    let clock = cfg_select! {
-        target_vendor = "apple" => libc::CLOCK_UPTIME_RAW,
-        _ => libc::CLOCK_MONOTONIC,
-    };
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `time` is a valid out-pointer.
-    unsafe { libc::clock_gettime(clock, &raw mut time) };
-    (time.tv_sec.cast_unsigned())
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(time.tv_nsec.cast_unsigned())
+    pal::clock::perf_counter_ns().cast_unsigned()
 }
 
 /// The calling thread's id as profilers see it.
 fn thread_id() -> u32 {
-    cfg_select! {
-        target_vendor = "apple" => {
-            let mut id = 0_u64;
-            // SAFETY: `id` is a valid out-pointer; thread 0 is the calling thread.
-            unsafe { libc::pthread_threadid_np(0, &raw mut id) };
-            id as u32
-        }
-        target_os = "linux" => {
-            // SAFETY: no preconditions.
-            unsafe { libc::gettid() }.cast_unsigned()
-        }
-        _ => std::process::id(),
-    }
+    vm::threads::current_native_id() as u32
 }
 
 /// Runs `write` with the current process's files, opening them first if needed; nothing when

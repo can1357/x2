@@ -30,7 +30,9 @@ use crate::size_class::{CLASS_COUNT, SizeClass};
 pub const ARENA_SIZE: usize = 1 << ARENA_SHIFT;
 
 // Adjacent mprotect calls can leave separate VM map entries on macOS, each copied at fork.
-// Commit 2 MiB at a time there; untouched pages still need no physical backing.
+// Commit 2 MiB at a time there; untouched pages still need no physical backing. Windows
+// commits inside one reservation without splitting it, but charges each committed chunk
+// against the commit limit, so it commits one at a time like Linux.
 const COMMIT_CHUNKS: usize = if cfg!(target_os = "macos") { 8 } else { 1 };
 
 /// The fixed-point shift of [`Arena::slot_of`]'s reciprocal multiplication.

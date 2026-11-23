@@ -95,24 +95,7 @@ impl CollectionLog {
     }
 }
 
-/// The perf-counter clock in nanoseconds, the one `time.perf_counter_ns()` reads:
-/// `CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` elsewhere.
-pub fn perf_counter_ns() -> i64 {
-    #[cfg(target_os = "macos")]
-    const CLOCK: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
-    #[cfg(not(target_os = "macos"))]
-    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `now` is a valid `timespec` to write; the clock exists on every supported
-    // target, so the call cannot fail.
-    unsafe { libc::clock_gettime(CLOCK, &raw mut now) };
-    now.tv_sec
-        .saturating_mul(1_000_000_000)
-        .saturating_add(now.tv_nsec)
-}
+pub use pal::clock::perf_counter_ns;
 
 #[cfg(test)]
 mod tests {

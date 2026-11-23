@@ -5,22 +5,37 @@
 //! spaces does not. Like `lj_alloc.c` in LuaJIT, we pass address hints, verify where the
 //! kernel put the mapping, and retry with other hints, failing loudly when none fits.
 //!
+//! On Windows, [`pal::memory::allocate_below`] places each reservation itself: its address
+//! requirements bound the end below `2**47` and set the alignment, so no hints or trimming are
+//! needed. Windows releases only whole reservations, so [`Mapping::truncate`] decommits the
+//! tail there (its memory goes back; its address space stays reserved until the mapping is
+//! dropped), and read-write mappings are charged against the system commit limit when
+//! created, since Windows does not overcommit.
+//!
 //! Each mapping exposes its provenance once when created, so `Value::as_ptr` (which rebuilds
 //! pointers with `with_exposed_provenance_mut`) is sound for every address inside it.
 
-use core::ffi::c_void;
+#[cfg(unix)]
 use core::iter;
 use core::ptr::{self, NonNull};
+#[cfg(unix)]
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::io;
 
+use pal::memory;
+
 use crate::error::HeapError;
+
+/// The system page size, queried once: on macOS `sysconf` asks the kernel each time, and
+/// every large allocation rounds to pages.
+pub use pal::memory::page_size;
 
 /// Exclusive upper bound for every heap address.
 pub const ADDRESS_LIMIT: usize = 1 << 47;
 
 /// Fixed hints tried when the moving hint fails, spread through the low `128 TiB`; zero at the
 /// end means "no hint", which already lands low on most systems.
+#[cfg(unix)]
 const HINTS: [usize; 7] = [
     0x1000_0000_0000,
     0x2000_0000_0000,
@@ -33,6 +48,7 @@ const HINTS: [usize; 7] = [
 
 /// Where the next mapping is tried first: just past the latest successful one. Only a hint
 /// shared by every heap in the process; correctness never depends on it.
+#[cfg(unix)]
 static NEXT_HINT: AtomicUsize = AtomicUsize::new(HINTS[0]);
 
 /// Initial protection of a new mapping.
@@ -42,6 +58,16 @@ pub enum Access {
     Reserved,
     /// Readable and writable from the start.
     ReadWrite,
+}
+
+impl Access {
+    /// The platform layer's equivalent.
+    const fn pal(self) -> memory::Access {
+        match self {
+            Self::Reserved => memory::Access::Reserved,
+            Self::ReadWrite => memory::Access::ReadWrite,
+        }
+    }
 }
 
 /// An owned anonymous mapping below [`ADDRESS_LIMIT`], unmapped on drop.
@@ -57,58 +83,16 @@ impl Mapping {
     /// `size` is a multiple of the page size. The start is aligned to `align`, a power of
     /// two; page alignment is implied.
     pub fn map_low(size: usize, align: usize, access: Access) -> Result<Self, HeapError> {
-        let page = page_size();
         debug_assert!(
-            size > 0 && size.is_multiple_of(page),
+            size > 0 && size.is_multiple_of(page_size()),
             "mapping size {size} is not whole pages"
         );
         debug_assert!(
             align.is_power_of_two(),
             "alignment {align} is not a power of two"
         );
-        let align = align.max(page);
-        let span = size
-            .checked_add(align - page)
-            .ok_or(HeapError::TooLarge { bytes: size })?;
-        let mut errno = 0;
-        for hint in iter::once(NEXT_HINT.load(Ordering::Relaxed)).chain(HINTS) {
-            let raw = match map_at(hint, span, access) {
-                Ok(raw) => raw,
-                Err(code) => {
-                    errno = code;
-                    continue;
-                }
-            };
-            let start = raw.addr();
-            let aligned = start.next_multiple_of(align);
-            let head = aligned - start;
-            if aligned
-                .checked_add(size)
-                .is_some_and(|end| end <= ADDRESS_LIMIT)
-            {
-                // SAFETY: the head and tail ranges lie inside the mapping just created, are
-                // page-aligned, and nothing refers to them.
-                unsafe {
-                    unmap(raw, head);
-                    unmap(raw.wrapping_add(head + size), span - head - size);
-                }
-                let base = raw.wrapping_add(head);
-                let _ = base.expose_provenance();
-                NEXT_HINT.store(aligned + size, Ordering::Relaxed);
-                // SAFETY: mmap never returns a successful mapping at address zero.
-                let base = unsafe { NonNull::new_unchecked(base) };
-                return Ok(Self { base, size });
-            }
-            // SAFETY: `raw..raw + span` is the mapping just created, and nothing refers to it.
-            unsafe {
-                unmap(raw, span);
-            }
-        }
-        Err(if errno == 0 {
-            HeapError::AddressSpace { bytes: size }
-        } else {
-            HeapError::Os { bytes: size, errno }
-        })
+        let base = place(size, align, access)?;
+        Ok(Self { base, size })
     }
 
     /// First byte of the mapping.
@@ -130,67 +114,65 @@ impl Mapping {
     }
 
     /// Gives the tail past the first `size` bytes back to the system; `size` is a nonzero
-    /// multiple of the page size no larger than the mapping.
+    /// multiple of the page size no larger than the mapping. On Windows the tail's address
+    /// space stays reserved, inaccessible, until the mapping is dropped.
     pub fn truncate(&mut self, size: usize) {
         self.assert_inside(0, size);
         debug_assert!(
             size > 0 && size.is_multiple_of(page_size()),
             "mapping size {size} is not whole pages"
         );
+        let tail = self.at(size);
+        let len = self.size - size;
         // SAFETY: the tail lies inside this mapping, which this value owns, is page-aligned,
         // and nothing refers to it any more.
         unsafe {
-            unmap(self.base.as_ptr().wrapping_add(size), self.size - size);
+            #[cfg(unix)]
+            unmap(tail, len);
+            // Only whole reservations can be released: the tail's memory goes back now, its
+            // address space with the rest when the mapping is dropped.
+            #[cfg(windows)]
+            {
+                let status = memory::discard(tail, len);
+                debug_assert!(status.is_ok(), "decommitting a mapping tail failed: {status:?}");
+            }
         }
         self.size = size;
     }
 
     /// Makes `len` bytes at `offset` readable and writable; both are multiples of the page
-    /// size. Never-touched pages read as zero.
+    /// size. Never-touched pages read as zero; on Windows, pages already committed keep their
+    /// contents.
     pub fn commit(&self, offset: usize, len: usize) -> Result<(), HeapError> {
         self.assert_inside(offset, len);
-        // SAFETY: the range lies inside this mapping, which this value owns.
-        let status = unsafe {
-            libc::mprotect(
-                self.base.as_ptr().wrapping_add(offset).cast::<c_void>(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-            )
-        };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(HeapError::Os {
-                bytes: len,
-                errno: last_errno(),
-            })
-        }
+        // SAFETY: the page-aligned range lies inside this mapping, which this value owns.
+        unsafe { memory::commit(self.at(offset), len) }.map_err(|error| HeapError::Os {
+            bytes: len,
+            errno: errno(&error),
+        })
     }
 
     /// Gives `len` bytes at `offset` back to the system and makes them inaccessible; both are
     /// multiples of the page size. A later [`Self::commit`] sees zero bytes again.
     pub fn decommit(&self, offset: usize, len: usize) {
         self.assert_inside(offset, len);
-        let start = self.base.as_ptr().wrapping_add(offset);
-        // SAFETY: MAP_FIXED replaces only pages inside this mapping, which this value owns and
-        // whose contents nothing refers to any more.
-        let raw = unsafe {
-            libc::mmap(
-                start.cast::<c_void>(),
-                len,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE | libc::MAP_FIXED,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
+        let start = self.at(offset);
+        // SAFETY: the range lies inside this mapping, which this value owns and whose contents
+        // nothing refers to any more.
+        if unsafe { memory::discard(start, len) }.is_err() {
             // The pages stay committed; restore the all-zero state by hand instead.
             // SAFETY: the failed call left the committed range mapped and writable.
             unsafe {
-                ptr::write_bytes(start, 0, len);
+                ptr::write_bytes(start.as_ptr(), 0, len);
             }
         }
+    }
+
+    /// The byte `offset` bytes into the mapping; `offset` is at most its size.
+    fn at(&self, offset: usize) -> NonNull<u8> {
+        debug_assert!(offset <= self.size, "offset {offset} past the mapping");
+        // SAFETY: the offset stays inside the mapping or one past its end.
+        unsafe { self.base.add(offset) }
     }
 
     fn assert_inside(&self, offset: usize, len: usize) {
@@ -205,65 +187,113 @@ impl Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: this value owns the whole mapping, and the heap drops it only once no
-        // object inside it is used again.
+        // object inside it is used again. On Windows the base is the reservation's own, and
+        // releasing it frees the whole reservation, including a tail that `truncate` only
+        // decommitted.
+        unsafe { unmap(self.base, self.size) };
+    }
+}
+
+/// Maps `size` bytes (whole pages) aligned to `align` (a power of two) and ending at or below
+/// [`ADDRESS_LIMIT`], exposing their provenance.
+#[cfg(unix)]
+fn place(size: usize, align: usize, access: Access) -> Result<NonNull<u8>, HeapError> {
+    let page = page_size();
+    let align = align.max(page);
+    let span = size
+        .checked_add(align - page)
+        .ok_or(HeapError::TooLarge { bytes: size })?;
+    let mut last_errno = 0;
+    for hint in iter::once(NEXT_HINT.load(Ordering::Relaxed)).chain(HINTS) {
+        let raw = match memory::allocate_near(hint, span, access.pal()) {
+            Ok(raw) => raw,
+            Err(error) => {
+                last_errno = errno(&error);
+                continue;
+            }
+        };
+        let start = raw.addr().get();
+        let aligned = start.next_multiple_of(align);
+        let head = aligned - start;
+        if aligned
+            .checked_add(size)
+            .is_some_and(|end| end <= ADDRESS_LIMIT)
+        {
+            // SAFETY: `head + size <= span`, so both stay inside the mapping just created or
+            // one past its end.
+            let (base, tail) = unsafe { (raw.add(head), raw.add(head + size)) };
+            // SAFETY: the head and tail ranges lie inside the mapping just created, are
+            // page-aligned, and nothing refers to them.
+            unsafe {
+                unmap(raw, head);
+                unmap(tail, span - head - size);
+            }
+            let _ = base.as_ptr().expose_provenance();
+            NEXT_HINT.store(aligned + size, Ordering::Relaxed);
+            return Ok(base);
+        }
+        // SAFETY: `raw..raw + span` is the mapping just created, and nothing refers to it.
         unsafe {
-            unmap(self.base.as_ptr(), self.size);
+            unmap(raw, span);
         }
     }
-}
-
-/// The system page size, queried once: on macOS `sysconf` asks the kernel each time, and
-/// every large allocation rounds to pages.
-pub fn page_size() -> usize {
-    static PAGE_SIZE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        // SAFETY: sysconf has no preconditions.
-        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        usize::try_from(size).expect("sysconf(_SC_PAGESIZE) failed")
-    });
-    *PAGE_SIZE
-}
-
-/// One anonymous private mapping of `len` bytes near `hint` (zero for none).
-fn map_at(hint: usize, len: usize, access: Access) -> Result<*mut u8, i32> {
-    let (prot, extra_flags) = match access {
-        Access::Reserved => (libc::PROT_NONE, libc::MAP_NORESERVE),
-        Access::ReadWrite => (libc::PROT_READ | libc::PROT_WRITE, 0),
-    };
-    // SAFETY: without MAP_FIXED the hint is advisory and the kernel never replaces existing
-    // mappings; the result is a fresh mapping or MAP_FAILED.
-    let raw = unsafe {
-        libc::mmap(
-            ptr::without_provenance_mut::<c_void>(hint),
-            len,
-            prot,
-            libc::MAP_PRIVATE | libc::MAP_ANON | extra_flags,
-            -1,
-            0,
-        )
-    };
-    if raw == libc::MAP_FAILED {
-        Err(last_errno())
+    Err(if last_errno == 0 {
+        HeapError::AddressSpace { bytes: size }
     } else {
-        Ok(raw.cast::<u8>())
-    }
+        HeapError::Os {
+            bytes: size,
+            errno: last_errno,
+        }
+    })
 }
 
-/// Unmaps `len` bytes at `start`; zero lengths are skipped.
+/// Reserves `size` bytes (whole pages) aligned to `align` (a power of two) and ending at or
+/// below [`ADDRESS_LIMIT`], committing them for [`Access::ReadWrite`], and exposes their
+/// provenance. One reservation honours both bounds, so it is exactly the mapping and its base
+/// is the one [`unmap`] releases.
+#[cfg(windows)]
+fn place(size: usize, align: usize, access: Access) -> Result<NonNull<u8>, HeapError> {
+    let base = memory::allocate_below(size, align, ADDRESS_LIMIT, access.pal()).map_err(
+        |error| match error.raw_os_error() {
+            Some(errno) => HeapError::Os { bytes: size, errno },
+            // No range below the limit is large enough.
+            None => HeapError::AddressSpace { bytes: size },
+        },
+    )?;
+    if base
+        .addr()
+        .get()
+        .checked_add(size)
+        .is_none_or(|end| end > ADDRESS_LIMIT)
+    {
+        // The requirements rule this out; fail loudly rather than hand out addresses a
+        // `Value` cannot hold.
+        // SAFETY: the reservation was just created and is not handed out.
+        unsafe { unmap(base, size) };
+        return Err(HeapError::AddressSpace { bytes: size });
+    }
+    debug_assert!(
+        base.addr().get().is_multiple_of(align),
+        "reservation misaligned for {align}"
+    );
+    let _ = base.as_ptr().expose_provenance();
+    Ok(base)
+}
+
+/// Unmaps `len` bytes at `start`; zero lengths are skipped. On Windows `start` must be the
+/// base of a reservation made by [`place`], all of which is released.
 ///
 /// # Safety
-/// The range must be page-aligned, mapped, and unreferenced from now on.
-unsafe fn unmap(start: *mut u8, len: usize) {
-    if len == 0 {
-        return;
-    }
+/// The range must be page-aligned, mapped, owned by the caller, and unreferenced from now on.
+unsafe fn unmap(start: NonNull<u8>, len: usize) {
     // SAFETY: guaranteed by the caller.
-    let status = unsafe { libc::munmap(start.cast::<c_void>(), len) };
-    debug_assert_eq!(status, 0, "munmap failed with errno {}", last_errno());
+    let status = unsafe { memory::release(start, len) };
+    debug_assert!(status.is_ok(), "unmapping {len} bytes failed: {status:?}");
 }
 
-/// The calling thread's `errno`.
-fn last_errno() -> i32 {
-    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+/// The OS error code carried by `error`: `errno`, or the Win32 error on Windows.
+fn errno(error: &io::Error) -> i32 {
+    error.raw_os_error().unwrap_or(0)
 }
 
 #[cfg(test)]

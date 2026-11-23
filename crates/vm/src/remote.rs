@@ -612,6 +612,7 @@ fn write_frames(
 }
 
 /// Whether the OS runs `view`'s thread right now; `None` when that cannot be read.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn os_running(view: &ThreadView) -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
@@ -644,6 +645,11 @@ fn os_running(view: &ThreadView) -> Option<bool> {
         };
         (status == 0).then_some(info[RUN_STATE] == RUNNING)
     }
+}
+
+#[cfg(windows)]
+fn os_running(_: &ThreadView) -> Option<bool> {
+    None
 }
 
 /// Appends `vm`'s `InterpreterInfo` record as `options` asks; false, with nothing written,

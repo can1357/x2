@@ -764,7 +764,6 @@ pub fn trailing_argv(invocation: &Invocation) -> usize {
 /// # Errors
 /// Whatever reading or storing `sys.argv` raises.
 pub fn decode_os_argv(vm: &mut VmThread, raw: &[std::ffi::OsString]) -> PyResult<()> {
-    use std::os::unix::ffi::OsStrExt;
     let sys = vm.sys_module();
     let Some(argv) = sys_attribute(vm, sys, "argv") else {
         return Ok(());
@@ -773,16 +772,35 @@ pub fn decode_os_argv(vm: &mut VmThread, raw: &[std::ffi::OsString]) -> PyResult
     let Some(first) = length.checked_sub(raw.len()) else {
         return Ok(());
     };
-    let errors = intern::intern_static(&mut vm.rt, "surrogateescape")?;
     for (offset, arg) in raw.iter().enumerate() {
         if arg.to_str().is_some() {
             continue;
         }
-        let text = objects::bytes::decode(&mut vm.rt, arg.as_bytes(), Value::MISSING, errors)?;
+        let text = decode_os_string(&mut vm.rt, arg)?;
         let index = Value::int((first + offset) as i64).expect("argv index");
         objects::container::setitem(&mut vm.rt, argv, index, text)?;
     }
     Ok(())
+}
+
+/// Decodes an OS name with Python's platform filesystem error handling.
+pub(crate) fn decode_os_string(rt: &mut Rt, value: &std::ffi::OsStr) -> PyResult<Value> {
+    if let Some(text) = value.to_str() {
+        return string::from_str(rt, text);
+    }
+    #[cfg(unix)]
+    {
+        let errors = intern::intern_static(rt, "surrogateescape")?;
+        objects::bytes::decode(rt, value.as_encoded_bytes(), Value::MISSING, errors)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let points: Vec<u32> = char::decode_utf16(value.encode_wide())
+            .map(|point| point.map_or_else(|error| u32::from(error.unpaired_surrogate()), u32::from))
+            .collect();
+        string::from_code_points(rt, &points)
+    }
 }
 
 /// CPython's error for a `-c` command whose bytes are not valid UTF-8.
@@ -1221,6 +1239,7 @@ pub fn unhandled_keyboard_interrupt() -> bool {
 /// CPython's `exit_sigint`, bpo-1054041. Returns the status 130 to exit with
 /// should the process survive. Call it after the interpreter is gone.
 pub fn exit_via_sigint() -> u8 {
+    #[cfg(unix)]
     // SAFETY: restoring a default disposition and signalling this process touch no memory.
     unsafe {
         if libc::signal(libc::SIGINT, libc::SIG_DFL) != libc::SIG_ERR {
@@ -2062,10 +2081,16 @@ pub fn install() -> Option<&'static Install> {
 }
 
 /// True for a regular file with an execute bit.
+#[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(windows)]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
 }
 
 /// The interactive banner on stderr: `Python <sys.version> on <sys.platform>` and, when `site`
@@ -2504,10 +2529,7 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
         Err(_) => return fail(vm, inspect),
     }
     let read = match script_os_path() {
-        Some(bytes) => {
-            use std::os::unix::ffi::OsStrExt;
-            fs::read(Path::new(std::ffi::OsStr::from_bytes(&bytes)))
-        }
+        Some(original) => fs::read(original),
         None => fs::read(path),
     };
     let raw = match read {
@@ -2912,38 +2934,28 @@ pub fn exit_process(vm: &mut VmThread, status: i32) -> ! {
 /// The script path's OS bytes when they are not UTF-8 ([`set_script_os_path`]): the
 /// command line holds their lossy text, so the file is opened, and `__file__` made, from
 /// these instead.
-static SCRIPT_OS_PATH: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+static SCRIPT_OS_PATH: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
 
-/// Records the OS bytes of the script argument when they are not UTF-8.
-///
-/// The CLI calls it before running a `Target::Script`; `__file__` is then their `surrogateescape` decoding,
-/// as CPython's `os.fsdecode` of the command line.
-pub fn set_script_os_path(bytes: Vec<u8>) {
-    let _ = SCRIPT_OS_PATH.set(bytes);
+/// Preserves a non-Unicode script path through opening and decoding `__file__`.
+pub fn set_script_os_path(path: std::ffi::OsString) {
+    let _ = SCRIPT_OS_PATH.set(path);
 }
 
 /// [`SCRIPT_OS_PATH`] made absolute as [`main_path`] makes a text path.
-fn script_os_path() -> Option<Vec<u8>> {
-    use std::os::unix::ffi::OsStrExt;
-    let bytes = SCRIPT_OS_PATH.get()?;
-    if bytes.starts_with(b"/") {
-        return Some(bytes.clone());
+fn script_os_path() -> Option<PathBuf> {
+    let path = Path::new(SCRIPT_OS_PATH.get()?);
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        Some(env::current_dir().ok()?.join(path))
     }
-    let cwd = env::current_dir().ok()?;
-    let mut absolute = cwd.as_os_str().as_bytes().to_vec();
-    absolute.push(b'/');
-    absolute.extend_from_slice(bytes);
-    Some(absolute)
 }
 
 /// The Python `str` of the main script's absolute path `path`: the `surrogateescape`
 /// decoding of its OS bytes when they are not UTF-8.
 fn main_path_value(vm: &mut VmThread, path: &str) -> PyResult<Value> {
     match script_os_path() {
-        Some(bytes) => {
-            let errors = intern::intern_static(&mut vm.rt, "surrogateescape")?;
-            objects::bytes::decode(&mut vm.rt, &bytes, Value::MISSING, errors)
-        }
+        Some(original) => decode_os_string(&mut vm.rt, original.as_os_str()),
         None => string::from_str(&mut vm.rt, path),
     }
 }

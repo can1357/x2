@@ -4,7 +4,8 @@
 //! (PLAN.md §2.3). Every aligned word between the scanning frame and the thread's stack base
 //! is therefore a candidate root, as is every callee-saved register, which may hold a
 //! caller's value that no frame has spilled yet. Spilling those registers takes a few lines
-//! of inline assembly per architecture (ADR 0001).
+//! of inline assembly per architecture (ADR 0001). The callee-saved set is the platform
+//! ABI's: Windows x64 adds rdi, rsi and all 128 bits of xmm6-xmm15 to the System V set.
 
 use core::arch::asm;
 use core::hint::black_box;
@@ -17,41 +18,88 @@ use core::ptr;
 pub const SPILL_WORDS: usize = 20;
 
 /// Words written by [`spill_and_scan`]'s register spill.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 pub const SPILL_WORDS: usize = 6;
+
+/// Words written by [`spill_and_scan`]'s register spill: eight general registers and ten
+/// 128-bit vector registers.
+#[cfg(all(target_arch = "x86_64", windows))]
+pub const SPILL_WORDS: usize = 28;
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("the conservative stack scan supports only aarch64 and x86-64");
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-compile_error!("the conservative stack scan supports only macOS and Linux");
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+compile_error!("the conservative stack scan supports only macOS, Linux and Windows");
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentThreadId() -> u32;
+    fn GetCurrentThreadStackLimits(low_limit: *mut usize, high_limit: *mut usize);
+}
+
+/// The calling thread's identity as the stack base cache keys it.
+#[cfg(unix)]
+type ThreadKey = libc::pthread_t;
+/// The calling thread's identity as the stack base cache keys it.
+#[cfg(windows)]
+type ThreadKey = u32;
+
+#[cfg(unix)]
+fn current_thread() -> ThreadKey {
+    // SAFETY: pthread_self has no preconditions.
+    unsafe { libc::pthread_self() }
+}
+
+#[cfg(windows)]
+fn current_thread() -> ThreadKey {
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    unsafe { GetCurrentThreadId() }
+}
 
 /// The current thread's stack base (its highest address, exclusive), cached per thread
 /// because Linux computes it from `/proc/self/maps` for the main thread.
 #[derive(Default)]
 pub struct StackBase {
-    cached: Option<(libc::pthread_t, usize)>,
+    cached: Option<(ThreadKey, usize)>,
 }
 
 impl StackBase {
     /// Records `base` as the calling thread's stack base, so [`Self::get`] on this thread
     /// returns it without asking the system.
     pub fn set(&mut self, base: usize) {
-        // SAFETY: pthread_self has no preconditions.
-        let thread = unsafe { libc::pthread_self() };
-        self.cached = Some((thread, base));
+        self.cached = Some((current_thread(), base));
     }
 
     /// The stack base of the calling thread.
+    #[cfg(unix)]
     pub fn get(&mut self) -> usize {
-        // SAFETY: pthread_self has no preconditions.
-        let thread = unsafe { libc::pthread_self() };
+        let thread = current_thread();
         match self.cached {
             Some((cached, base)) if cached == thread => base,
             _ => {
                 let base = query_stack_range().1;
                 self.cached = Some((thread, base));
                 base
+            }
+        }
+    }
+
+    /// The stack base of the calling thread.
+    ///
+    /// Windows hands a finished thread's id to new threads at once, with a new stack, so the
+    /// cached base counts only while it still bounds the calling thread's own stack. Asking
+    /// costs two reads of the thread environment block.
+    #[cfg(windows)]
+    pub fn get(&mut self) -> usize {
+        let thread = current_thread();
+        let (low, high) = query_stack_range();
+        match self.cached {
+            Some((cached, base)) if cached == thread && base > low && base <= high => base,
+            _ => {
+                self.cached = Some((thread, high));
+                high
             }
         }
     }
@@ -102,6 +150,19 @@ fn query_stack_range() -> (usize, usize) {
     (low.addr(), low.addr() + size)
 }
 
+/// The calling thread's stack as `(lowest address, highest address exclusive)`: the whole
+/// reservation, from its deallocation base to its base. The low end includes the guard
+/// pages and the overflow guarantee, which the callers' native reserve has to cover.
+#[cfg(windows)]
+fn query_stack_range() -> (usize, usize) {
+    let mut low = 0;
+    let mut high = 0;
+    // SAFETY: both out-pointers are valid for writes; the call reads the calling thread's
+    // environment block and cannot fail.
+    unsafe { GetCurrentThreadStackLimits(&raw mut low, &raw mut high) };
+    (low, high)
+}
+
 /// Stores the callee-saved registers into `buffer`.
 ///
 /// # Safety
@@ -127,7 +188,7 @@ unsafe fn spill(buffer: *mut usize) {
             options(nostack, preserves_flags),
         );
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
     // SAFETY: stores six words into `buffer`, which the caller guarantees has room for
     // exactly that, and touches no other memory, register or flag.
     unsafe {
@@ -139,6 +200,36 @@ unsafe fn spill(buffer: *mut usize) {
             "mov [{buffer} + 32], r14",
             "mov [{buffer} + 40], r15",
             buffer = in(reg) buffer,
+            options(nostack, preserves_flags),
+        );
+    }
+    #[cfg(all(target_arch = "x86_64", windows))]
+    // SAFETY: stores twenty-eight words into `buffer`, which the caller guarantees has room
+    // for exactly that, and touches no other memory, register or flag. The address sits in
+    // rax, which is volatile, so no callee-saved register is overwritten before it is stored.
+    // `movups` takes the 8-byte-aligned buffer; the whole 128 bits of xmm6-xmm15 are
+    // callee-saved, so a vectorised pair of words may live there across calls.
+    unsafe {
+        asm!(
+            "mov [rax], rbx",
+            "mov [rax + 8], rbp",
+            "mov [rax + 16], rdi",
+            "mov [rax + 24], rsi",
+            "mov [rax + 32], r12",
+            "mov [rax + 40], r13",
+            "mov [rax + 48], r14",
+            "mov [rax + 56], r15",
+            "movups [rax + 64], xmm6",
+            "movups [rax + 80], xmm7",
+            "movups [rax + 96], xmm8",
+            "movups [rax + 112], xmm9",
+            "movups [rax + 128], xmm10",
+            "movups [rax + 144], xmm11",
+            "movups [rax + 160], xmm12",
+            "movups [rax + 176], xmm13",
+            "movups [rax + 192], xmm14",
+            "movups [rax + 208], xmm15",
+            in("rax") buffer,
             options(nostack, preserves_flags),
         );
     }

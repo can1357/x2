@@ -8,10 +8,13 @@
 //! request after `sys.getswitchinterval()` without a switch, and forced switching, so a thread
 //! that drops the GIL on request does not take it straight back.
 //!
-//! [`WaitWord`] is a futex-style word (Linux `futex`, macOS `__ulock_wait`): every lock, join,
-//! queue and sleep wait of the runtime is a wait on the waiting thread's own word with the GIL
-//! released, and the signal handler wakes the main thread's word ([`wake_main`]) so its wait
-//! returns and it runs the Python signal handlers, as CPython interrupts main-thread waits.
+//! [`WaitWord`] is a futex-style word (Linux `futex`, macOS `__ulock_wait`, Windows
+//! `WaitOnAddress`): every lock, join, queue and sleep wait of the runtime is a wait on the
+//! waiting thread's own word with the GIL released, and the signal handler wakes the main
+//! thread's word ([`wake_main`]) so its wait returns and it runs the Python signal handlers, as
+//! CPython interrupts main-thread waits. Windows runs signal handlers on a thread of their own,
+//! so no wait there ends as [`Wait::Interrupted`] by itself: the handler's wake changes the word,
+//! the wait returns [`Wait::Woken`], and the waiter's own signal check takes over.
 
 use core::cell::Cell;
 use core::ptr::null_mut;
@@ -143,12 +146,14 @@ impl WaitWord {
         }
     }
 
-    /// Wakes one thread waiting on the word. Async-signal-safe.
+    /// Wakes one thread waiting on the word. Async-signal-safe (on Windows, where signal
+    /// handlers run as ordinary threads, callable from any thread).
     pub fn wake_one(&self) {
         wake(&self.0, false);
     }
 
-    /// Wakes every thread waiting on the word. Async-signal-safe.
+    /// Wakes every thread waiting on the word. Async-signal-safe (on Windows, where signal
+    /// handlers run as ordinary threads, callable from any thread).
     pub fn wake_all(&self) {
         wake(&self.0, true);
     }
@@ -161,6 +166,13 @@ enum Waited {
     /// The timeout elapsed.
     TimedOut,
     /// A signal handler ran on the waiting thread.
+    #[cfg_attr(
+        windows,
+        expect(
+            dead_code,
+            reason = "Windows signal handlers run on their own thread and interrupt no wait"
+        )
+    )]
     Interrupted,
 }
 
@@ -265,6 +277,68 @@ fn wake(word: &AtomicU32, all: bool) {
             libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
             count,
         );
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "synchronization")]
+unsafe extern "system" {
+    fn WaitOnAddress(
+        address: *const core::ffi::c_void,
+        compare: *const core::ffi::c_void,
+        size: usize,
+        milliseconds: u32,
+    ) -> i32;
+    fn WakeByAddressSingle(address: *const core::ffi::c_void);
+    fn WakeByAddressAll(address: *const core::ffi::c_void);
+}
+
+/// `INFINITE`: a wait without a timeout.
+#[cfg(windows)]
+const INFINITE: u32 = u32::MAX;
+/// `ERROR_TIMEOUT`: what `GetLastError` reports after a wait timed out.
+#[cfg(windows)]
+const ERROR_TIMEOUT: i32 = 1460;
+
+#[cfg(windows)]
+fn platform_wait(word: &AtomicU32, expected: u32, timeout: Option<Duration>) -> Waited {
+    // Rounded up, so a wait shorter than a millisecond sleeps instead of spinning; waits past
+    // about 49 days are cut short and resumed by the caller.
+    let milliseconds = timeout.map_or(INFINITE, |timeout| {
+        u32::try_from(timeout.as_nanos().div_ceil(1_000_000))
+            .unwrap_or(u32::MAX)
+            .min(INFINITE - 1)
+    });
+    // SAFETY: the word is a live, aligned 32-bit atomic for the duration of the call, and
+    // `expected` is the 32-bit value it is compared with.
+    let woken = unsafe {
+        WaitOnAddress(
+            word.as_ptr().cast_const().cast(),
+            (&raw const expected).cast(),
+            size_of::<u32>(),
+            milliseconds,
+        )
+    };
+    if woken != 0 {
+        return Waited::Returned;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(ERROR_TIMEOUT) => Waited::TimedOut,
+        _ => Waited::Returned,
+    }
+}
+
+#[cfg(windows)]
+fn wake(word: &AtomicU32, all: bool) {
+    let address = word.as_ptr().cast_const().cast();
+    // SAFETY: the word is a live, aligned 32-bit atomic; waking an address nobody waits on
+    // does nothing.
+    unsafe {
+        if all {
+            WakeByAddressAll(address);
+        } else {
+            WakeByAddressSingle(address);
+        }
     }
 }
 
