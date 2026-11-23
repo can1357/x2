@@ -1079,6 +1079,9 @@ impl Tier {
         code: Gc<Code>,
         offset: u32,
     ) -> Option<*const EntrySlot> {
+        if !self.always && yields_at_once(code, offset as usize) {
+            return None;
+        }
         let entry = self.compile_for(engine, code, Caller::Loop(offset))?;
         let state = self.state.borrow();
         let record = state.records.get(&code.as_ptr().addr())?;
@@ -1347,6 +1350,54 @@ pub fn return_pcs(canon: &[Ins]) -> Vec<bool> {
         pc += len;
     }
     returns
+}
+
+/// The instructions [`yields_at_once`] looks ahead.
+const YIELD_HORIZON: usize = 8;
+
+/// Whether an entry at word `offset` of `code` would leave again at once: the code is a
+/// coroutine's or an async generator's, whose `YIELD`s always take the generic step (no
+/// [`plan::yield_plan`]), and the straight-line path from `offset` reaches one within
+/// [`YIELD_HORIZON`] instructions (the header of a loop around an `await`, or the return
+/// point of a call just before one). Entering there costs two transitions for a few
+/// instructions, so such loop headers and re-entry points get no anchor and stay interpreted
+/// (ADR 0186).
+fn yields_at_once(code: Gc<Code>, offset: usize) -> bool {
+    if !code.is_resumable() || code.has_flags(compiler::CodeFlags::GENERATOR) {
+        return false;
+    }
+    let canon = code.canon();
+    let js = code.has_flags(compiler::CodeFlags::JS);
+    let mut pc = offset;
+    for _ in 0..YIELD_HORIZON {
+        let Some(len) = instruction_len(canon, pc) else {
+            return false;
+        };
+        let core = match canon[pc].op() {
+            Some(Op::WIDE) => canon.get(pc + 1).and_then(|word| word.op()),
+            op => op,
+        };
+        match core {
+            Some(Op::YIELD) => return true,
+            // A JS `await`: the promise's step suspends at the `YIELD` after the `SEND`.
+            Some(Op::SEND) => return js,
+            None
+            | Some(
+                Op::JMP
+                | Op::BR_TRUE
+                | Op::BR_FALSE
+                | Op::BR_CMP_VV
+                | Op::BR_CMP_VK
+                | Op::ITER_NEXT
+                | Op::JS_BR_TRUTHY
+                | Op::JS_BR_CMP
+                | Op::RETURN
+                | Op::RETURN_NONE,
+            ) => return false,
+            Some(_) => pc += len,
+        }
+    }
+    false
 }
 
 /// The re-entry points of code compiled with the generic instructions `generic`: the return

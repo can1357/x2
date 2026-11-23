@@ -630,6 +630,13 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   `sum`) counts as an interpreted caller (deltablue's `all(v.stay for v in inputs)` entered
   1 M short generators through the anchor). `--baseline=always` ignores the rule. `--jit-dump=trace` prints
   `[baseline] compile|interpret NAME: …, cost C+T, saving S+T, generic […]`.
+- **No anchor in front of a generic `YIELD`.** A coroutine's or async generator's `YIELD` has
+  no template, so a loop header or re-entry point whose straight-line path reaches one within
+  eight instructions (the header of a loop around an `await`, the return point of the call
+  before one; in JS a `SEND` counts, its promise always suspends) gets no OSR slot
+  (`yields_at_once`, ADR 0186): entering there paid two transitions per resumption for a few
+  instructions (async_generator: 1 M entries and exits). Such loops stay interpreted (not under `--baseline=always`); a sync
+  generator's `YIELD` keeps its template, so its anchors are unaffected.
 - **Hot counters without tracing.** With `--jit=off` the engine parks (`u16::MAX`) the entry
   counter of a code object whose entry is already the tier's anchor and the loop counter of a
   header the tier anchored or refused: their trips would only cost compiled and interpreted
