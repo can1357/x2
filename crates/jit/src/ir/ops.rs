@@ -216,6 +216,10 @@ macro_rules! for_each_irop {
             /// 0 inline; the `FSTORE`s of `int.low` and `int.high` after it set its payload
             /// (guard: fails when the allocation fails).
             91 NEWBIGINT [Alloc, Ref, No, M, SINK, GC],
+            /// Linear identity probe of JS collection entries op1; op2 chains slots, boxed
+            /// key, hash, nonzero mask and layout. Yields the entry index or `-1` on empty;
+            /// an equal hash with a different key exits before the instruction.
+            92 TPROBE [Load, Ref, Ref, M],
         }
     };
 }
@@ -557,6 +561,88 @@ impl DictProbeArgs {
             hash: hash.ref2(),
             mask: mask.ref2(),
             layout,
+        })
+    }
+}
+
+/// The stride and word offsets of the VM's JS collection entry.
+#[derive(Clone, Copy)]
+pub(crate) struct TableProbeLayout {
+    pub stride_log: u8,
+    pub key_offset: u8,
+    pub hash_offset: u8,
+}
+
+impl TableProbeLayout {
+    pub fn new(stride: i64, key: i64, hash: i64) -> Option<Self> {
+        let stride = u64::try_from(stride).ok()?;
+        let key_offset = u8::try_from(key).ok()?;
+        let hash_offset = u8::try_from(hash).ok()?;
+        if !stride.is_power_of_two()
+            || key_offset == hash_offset
+            || [key_offset, hash_offset]
+                .into_iter()
+                .any(|offset| !offset.is_multiple_of(8) || u64::from(offset) + 8 > stride)
+            || stride > 256
+        {
+            return None;
+        }
+        Some(Self {
+            stride_log: stride.trailing_zeros() as u8,
+            key_offset,
+            hash_offset,
+        })
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.stride_log as u32 | ((self.key_offset as u32) << 8) | ((self.hash_offset as u32) << 16)
+    }
+
+    fn decode(bits: u64) -> Option<Self> {
+        if bits >> 24 != 0 || bits & 0xff > 8 {
+            return None;
+        }
+        Self::new(1 << (bits & 0xff), (bits >> 8 & 0xff) as i64, (bits >> 16) as i64)
+    }
+}
+
+/// The operands encoded by `TPROBE`'s `CARG` chain.
+pub(crate) struct TableProbeArgs {
+    pub slots: crate::ir::IrRef,
+    pub key: crate::ir::IrRef,
+    pub hash: crate::ir::IrRef,
+    pub mask: crate::ir::IrRef,
+    pub layout: TableProbeLayout,
+}
+
+impl TableProbeArgs {
+    pub fn decode(buf: &crate::ir::IrBuf, tail: crate::ir::IrRef) -> Option<Self> {
+        use crate::ir::IrType;
+
+        let tail = buf.ins(tail);
+        let mask = buf.ins(tail.ref1());
+        let hash = buf.ins(mask.ref1());
+        let key = buf.ins(hash.ref1());
+        let layout = tail.ref2();
+        if tail.op() != IrOp::CARG
+            || mask.op() != IrOp::CARG
+            || hash.op() != IrOp::CARG
+            || key.op() != IrOp::CARG
+            || buf.ty(key.ref1()).base() != IrType::PTR
+            || buf.ty(key.ref2()).base() != IrType::VAL
+            || buf.ty(hash.ref2()).base() != IrType::I64
+            || buf.ty(mask.ref2()).base() != IrType::I64
+            || buf.op(layout) != IrOp::K32
+            || buf.ty(layout) != IrType::U32
+        {
+            return None;
+        }
+        Some(Self {
+            slots: key.ref1(),
+            key: key.ref2(),
+            hash: hash.ref2(),
+            mask: mask.ref2(),
+            layout: TableProbeLayout::decode(buf.const_raw(layout)?)?,
         })
     }
 }

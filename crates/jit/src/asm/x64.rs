@@ -414,6 +414,7 @@ impl Backend for X64<'_> {
             IrOp::FREF | IrOp::IREF | IrOp::AREF => address(cx, r, ins),
             IrOp::SLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => load(cx, r, ins),
             IrOp::DPROBE => dict_probe(cx, r, ins),
+            IrOp::TPROBE => table_probe(cx, r, ins),
             IrOp::LREV => reverse_list(cx, ins),
             op if op.is_memory_store() => store(cx, ins),
             IrOp::OBAR | IrOp::ABAR => barrier(cx, ins),
@@ -2764,6 +2765,67 @@ fn dict_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError>
     e.fix(back, e.addr()).map_err(asm_error)?;
 
     e.mov_rr(Width::W64, perturb, hash);
+    e.alu_rr(Alu::And, Width::W64, slot, mask);
+    e.mov_rr(Width::W64, slot, hash);
+    Ok(())
+}
+
+/// The JS collection's slots hold live entry indices or `u32::MAX` (no tombstones).
+fn table_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let args = crate::ir::ops::TableProbeArgs::decode(cx.ir, ins.ref2())
+        .ok_or(AsmError::BadIr("bad TPROBE arguments"))?;
+    let dst = cx.dest(r, GPRS)?;
+    let allow = GPRS.without(dst);
+    let entries = cx.alloc1(ins.ref1(), allow)?;
+    let allow = allow.without(entries);
+    let slots = cx.alloc1(args.slots, allow)?;
+    let allow = allow.without(slots);
+    let key = cx.alloc1(args.key, allow)?;
+    let allow = allow.without(key);
+    let hash = cx.alloc1(args.hash, allow)?;
+    let allow = allow.without(hash);
+    let mask = cx.alloc1(args.mask, allow)?;
+    let slot = cx.scratch(allow.without(mask))?;
+    let (dst, key, hash, mask) = (gpr(dst), gpr(key), gpr(hash), gpr(mask));
+    let (slot, slots, entries) = (gpr(slot), gpr(slots), gpr(entries));
+    let indexed = |base, index, scale, disp| {
+        Mem::indexed(base, index, scale, disp).ok_or(AsmError::BadIr("rsp as an index"))
+    };
+
+    let exit = cx.be.stub_addr(cx.snapno);
+    let e = &mut cx.be.e;
+    let done = e.addr();
+    e.mov_ri_sx(dst, -1);
+    let empty = e.addr();
+
+    // Advance: slot = (slot + 1) & mask.
+    let back = e.jmp32_fixup();
+    e.alu_rr(Alu::And, Width::W64, slot, mask);
+    e.alu_ri(Alu::Add, Width::W64, slot, 1);
+    let advance = e.addr();
+
+    e.jmp32(done).map_err(asm_error)?;
+    e.jcc32(Cond::Ne, exit).map_err(asm_error)?;
+    e.alu_rm(
+        Alu::Cmp,
+        Width::W64,
+        key,
+        indexed(entries, TMP, Scale::S1, i32::from(args.layout.key_offset))?,
+    );
+    e.jcc32(Cond::Ne, advance).map_err(asm_error)?;
+    e.alu_rm(
+        Alu::Cmp,
+        Width::W64,
+        hash,
+        indexed(entries, TMP, Scale::S1, i32::from(args.layout.hash_offset))?,
+    );
+    e.shift_ri(Shift::Shl, Width::W64, TMP, args.layout.stride_log);
+    e.mov_rr(Width::W64, TMP, dst);
+    e.jcc32(Cond::E, empty).map_err(asm_error)?;
+    e.alu_ri(Alu::Cmp, Width::W32, dst, -1);
+    e.mov_rm(Width::W32, dst, indexed(slots, slot, Scale::S4, 0)?);
+    e.fix(back, e.addr()).map_err(asm_error)?;
+
     e.alu_rr(Alu::And, Width::W64, slot, mask);
     e.mov_rr(Width::W64, slot, hash);
     Ok(())

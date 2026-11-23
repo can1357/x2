@@ -800,6 +800,10 @@ impl Machine<'_> {
                 Some(index) => index,
                 None => return Ok(Step::Fail),
             },
+            IrOp::TPROBE => match self.table_probe(r, ins)? {
+                Some(index) => index,
+                None => return Ok(Step::Fail),
+            },
             op if op.is_memory_store() => {
                 self.store(op, ins)?;
                 0
@@ -1065,6 +1069,30 @@ impl Machine<'_> {
             }
             perturb >>= 5;
             slot = (slot.wrapping_mul(5).wrapping_add(perturb).wrapping_add(1)) & mask;
+        }
+    }
+
+    fn table_probe(&mut self, r: IrRef, ins: IrIns) -> Result<Option<u64>, InterpError> {
+        let args = crate::ir::ops::TableProbeArgs::decode(self.buf, ins.ref2())
+            .ok_or_else(|| error(r, "bad TPROBE arguments"))?;
+        let entries = self.val(ins.ref1())?;
+        let slots = self.val(args.slots)?;
+        let key = self.val(args.key)?;
+        let hash = self.val(args.hash)?;
+        let mask = self.val(args.mask)?;
+        let mut slot = hash & mask;
+        loop {
+            let pos = self.env.load(slots + slot * 4, Width::W32);
+            if pos == u64::from(u32::MAX) {
+                return Ok(Some(u64::MAX));
+            }
+            let entry = entries + (pos << args.layout.stride_log);
+            let stored_hash = self.env.load(entry + u64::from(args.layout.hash_offset), Width::W64);
+            if stored_hash == hash {
+                let stored_key = self.env.load(entry + u64::from(args.layout.key_offset), Width::W64);
+                return Ok((stored_key == key).then_some(pos));
+            }
+            slot = slot.wrapping_add(1) & mask;
         }
     }
 
@@ -1876,6 +1904,53 @@ snap 1 ins 0010 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0009 ]
         let exit = exit_of(run(&buf, &mut env, &config(1)).expect("runs"));
         assert_eq!(exit.kind, ExitKind::Guard);
         assert_eq!(exit.at, IrRef(REF_BIAS + 6));
+    }
+
+    #[test]
+    fn table_probe_wraps_and_distinguishes_empty_from_a_collision() {
+        let text = "trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 ptr KPTR 0x2000
+k K006 ptr KPTR 0x3000
+k K008 i64 KI64 3
+k K010 u32 K32 0x100005
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 val SLOAD #0 #0x0
+0003 nil CARG K004 0002
+0004 nil CARG 0003 K008
+0005 nil CARG 0004 K008
+0006 nil CARG 0005 K010
+0007 > i64 TPROBE K006 0006
+0008 > int CONV 0007 i64.int
+snap 1 ins 0009 pc 1 top 1 depth 0 flags 0 count 0 mcofs 0 [ 0:0008 ]
+";
+        let buf = parse(text).expect("parses");
+        verify(&buf, None).expect("verifies");
+        let mut env = FakeEnv::default();
+        frame(&mut env, &[int(12)]);
+        // Home slot 3 holds a different hash. Wrap to slot 0, which holds entry 1.
+        env.store(0x200c, Width::W32, 0);
+        env.store(0x2000, Width::W32, 1);
+        env.store(0x3010, Width::W64, 7);
+        env.store(0x3020, Width::W64, int(12));
+        env.store(0x3030, Width::W64, 3);
+        let hit = exit_of(run(&buf, &mut env, &config(1)).expect("runs"));
+        assert_eq!((hit.kind, slot(&hit, 0)), (ExitKind::End, int(1)));
+
+        frame(&mut env, &[int(13)]);
+        let collision = exit_of(run(&buf, &mut env, &config(1)).expect("runs"));
+        assert_eq!(
+            (collision.kind, collision.at),
+            (ExitKind::Guard, IrRef(REF_BIAS + 7))
+        );
+
+        env.store(0x2000, Width::W32, u64::from(u32::MAX));
+        let miss = exit_of(run(&buf, &mut env, &config(1)).expect("runs"));
+        assert_eq!((miss.kind, slot(&miss, 0)), (ExitKind::End, int(-1)));
     }
 
     #[test]

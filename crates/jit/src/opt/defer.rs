@@ -172,6 +172,9 @@ fn observes(
         // `DPROBE` reads a dict's entries buffer (keys/hashes, never values, but conservative
         // against any dict-entry deferral if the probe could alias).
         IrOp::DPROBE => matches!(loc, Loc::Item { .. }),
+        // The JS probe reads slots and entry keys/hashes through raw pointers. Unknown
+        // raw addresses may alias a pending store just like an unclassified XLOAD.
+        IrOp::TPROBE => true,
         // A collection reads the object as memory has it (a list's `len` decides which items
         // it traces, an instance's `hdr.aux` its bound slots): no store may be pending there.
         op if op.is_sinkable() => !tolerant,

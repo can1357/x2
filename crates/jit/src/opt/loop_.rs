@@ -1074,7 +1074,7 @@ fn emit_phis(
             // operands: helper arguments are in op1, indexed barrier and probe args in op2.
             let chain = if ir.op().is_call() || ir.op() == IrOp::NEWDICT || ir.op() == IrOp::CARG {
                 ir.op1
-            } else if matches!(ir.op(), IrOp::ABAR | IrOp::DPROBE) {
+            } else if matches!(ir.op(), IrOp::ABAR | IrOp::DPROBE | IrOp::TPROBE) {
                 ir.op2
             } else {
                 continue;

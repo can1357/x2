@@ -479,6 +479,7 @@ impl Backend for Arm64<'_> {
             IrOp::FREF | IrOp::IREF | IrOp::AREF => address(cx, r, ins),
             IrOp::SLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::XLOAD => load(cx, r, ins),
             IrOp::DPROBE => dict_probe(cx, r, ins),
+            IrOp::TPROBE => table_probe(cx, r, ins),
             IrOp::LREV => reverse_list(cx, ins),
             op if op.is_memory_store() => store(cx, ins),
             IrOp::OBAR | IrOp::ABAR => barrier(cx, ins),
@@ -2602,6 +2603,91 @@ fn slot_addr(slot: u16) -> Result<Addr, AsmError> {
         return Err(AsmError::Unsupported(IrOp::SLOAD));
     }
     Ok(Addr::Scaled(BASE, 8 * i64::from(slot)))
+}
+
+/// The JS collection's slots hold live entry indices or `u32::MAX` (no tombstones).
+fn table_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let args = crate::ir::ops::TableProbeArgs::decode(cx.ir, ins.ref2())
+        .ok_or(AsmError::BadIr("bad TPROBE arguments"))?;
+    let dst = cx.dest(r, GPRS)?;
+    let allow = GPRS.without(dst);
+    let entries = cx.alloc1(ins.ref1(), allow)?;
+    let allow = allow.without(entries);
+    let slots = cx.alloc1(args.slots, allow)?;
+    let allow = allow.without(slots);
+    let key = cx.alloc1(args.key, allow)?;
+    let allow = allow.without(key);
+    let hash = cx.alloc1(args.hash, allow)?;
+    let allow = allow.without(hash);
+    let mask = cx.alloc1(args.mask, allow)?;
+    let slot = cx.scratch(allow.without(mask))?;
+    let (dst, key, hash, mask) = (gpr(dst), gpr(key), gpr(hash), gpr(mask));
+    let (slot, slots, entries) = (gpr(slot), gpr(slots), gpr(entries));
+
+    let exit = cx.be.stub_addr(cx.snapno);
+    let done = cx.be.e.addr();
+    cx.be.imm(dst, u64::MAX)?;
+    let empty = cx.be.e.addr();
+
+    // Advance: slot = (slot + 1) & mask.
+    cx.be.emit(enc::b(0))?;
+    let back = cx.be.e.pos();
+    cx.be.emit(enc::logical_reg(
+        Logic::And,
+        Width::X,
+        slot,
+        slot,
+        mask,
+        Shift::Lsl,
+        0,
+    ))?;
+    cx.be
+        .emit(enc::add_imm_any(AddSub::Add, Width::X, slot, slot, 1))?;
+    let advance = cx.be.e.addr();
+
+    cx.be.e.b(done).map_err(asm_error)?;
+    cx.be.e.b_cond(Cond::Ne, exit).map_err(asm_error)?;
+    cx.be.emit(enc::cmp(Width::X, TMP, key, Shift::Lsl, 0))?;
+    cx.be.emit(enc::ldst(
+        IntMem::LdrX,
+        TMP,
+        Addr::Scaled(TMP2, i64::from(args.layout.key_offset)),
+    ))?;
+    cx.be.e.b_cond(Cond::Ne, advance).map_err(asm_error)?;
+    cx.be.emit(enc::cmp(Width::X, TMP, hash, Shift::Lsl, 0))?;
+    cx.be.emit(enc::ldst(
+        IntMem::LdrX,
+        TMP,
+        Addr::Scaled(TMP2, i64::from(args.layout.hash_offset)),
+    ))?;
+    cx.be.emit(enc::add_shifted(
+        AddSub::Add,
+        Width::X,
+        TMP2,
+        entries,
+        dst,
+        Shift::Lsl,
+        u32::from(args.layout.stride_log),
+    ))?;
+    cx.be.e.b_cond(Cond::Eq, empty).map_err(asm_error)?;
+    cx.be.emit(enc::cmn_imm(Width::W, dst, 1, false))?;
+    cx.be.emit(enc::ldst(
+        IntMem::LdrW,
+        dst,
+        Addr::Index(slots, slot, enc::IndexExt::Lsl, true),
+    ))?;
+    let offset = cx.be.e.addr().wrapping_sub(cx.be.e.addr_of(back)) as i64;
+    cx.be.patch(back, enc::b(offset).map_err(asm_error)?);
+
+    cx.be.emit(enc::logical_reg(
+        Logic::And,
+        Width::X,
+        slot,
+        hash,
+        mask,
+        Shift::Lsl,
+        0,
+    ))
 }
 
 /// `SLOAD`, `FLOAD`, `ALOAD`, `ILOAD`, `XLOAD`: a `Value` word typed and checked like

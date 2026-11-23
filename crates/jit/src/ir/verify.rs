@@ -768,6 +768,12 @@ impl Checker<'_> {
                     && crate::ir::ops::DictProbeArgs::decode(self.buf, ins.ref2()).is_some(),
                 || "DPROBE needs dict entries and a valid probe argument chain".to_owned(),
             ),
+            IrOp::TPROBE => ensure(
+                t == IrType::I64
+                    && a == IrType::PTR
+                    && crate::ir::ops::TableProbeArgs::decode(self.buf, ins.ref2()).is_some(),
+                || "TPROBE needs JS collection entries and a valid probe argument chain".to_owned(),
+            ),
             IrOp::ALOAD | IrOp::ILOAD => {
                 let want = if op == IrOp::ALOAD {
                     IrOp::AREF
