@@ -117,6 +117,10 @@ with `X2_MP_START_METHOD=fork` as its PLB entry would (ADR 0169), and on macOS, 
 
 ## Seeing what the JIT made
 
+To measure the instruction codecs separately from trace compilation, run
+`cargo bench -p isa --bench isa`. Both architectures run on either host. Encoding writes to
+caller-owned buffers; decoding includes formatting every instruction in the clang goldens.
+
 ```sh
 x2 --jit=on --jit-dump=asm,bc bench/str_concat.py > listing.txt   # V8 --print-code style
 samply record target/release/x2 --jit=on --jit-perf bench/str_concat.py

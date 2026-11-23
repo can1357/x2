@@ -119,6 +119,12 @@ fn asm_listings_decode_every_instruction() {
             .collect();
         assert!(data.is_empty(), "undecoded {kind}code: {data:#?}");
     }
+    // The A64 trace id and exit count often decode as valid UDF instructions. The
+    // listing must use the stub layout, not an invalid-opcode heuristic, to identify data.
+    #[cfg(target_arch = "aarch64")]
+    for header in traced.match_indices("\n-- exit stubs\n").map(|(i, _)| i) {
+        assert!(traced[..header].lines().rev().take(2).all(|line| line.contains("  .word 0x")));
+    }
     // Trace code is annotated with its IR, exits and source lines.
     assert!(traced.contains(";; exit 0: pc "), "exit notes: {traced}");
     assert!(traced.contains(" > int SLOAD "), "IR notes: {traced}");

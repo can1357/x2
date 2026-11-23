@@ -2,7 +2,7 @@
 resolver = "3"
 # Crates join the workspace when they are first integrated; directories under `crates/`
 # that are still being written are left out so the rest keeps building.
-members = ["crates/abi", "crates/builtins", "crates/capi", "crates/cli", "crates/compiler", "crates/frontend", "crates/gc", "crates/jit", "crates/objects", "crates/ts", "crates/unicode", "crates/vm", "crates/wasm", "xtask"]
+members = ["crates/abi", "crates/builtins", "crates/capi", "crates/cli", "crates/compiler", "crates/frontend", "crates/gc", "crates/isa", "crates/jit", "crates/objects", "crates/ts", "crates/unicode", "crates/vm", "crates/wasm", "xtask"]
 
 # Members inherit every key here (`version.workspace = true`, …) and opt into
 # the lint policy below with `[lints] workspace = true`.
@@ -20,6 +20,7 @@ compiler = { path = "crates/compiler" }
 vm = { path = "crates/vm" }
 builtins = { path = "crates/builtins" }
 unicode = { path = "crates/unicode" }
+isa = { path = "crates/isa" }
 jit = { path = "crates/jit" }
 capi = { path = "crates/capi" }
 ts = { path = "crates/ts" }
@@ -35,6 +36,12 @@ num-integer = "0.1"
 xutf = "2.3"
 # Approved by ADR 0168: shortest float repr (replaces ryu).
 zmij = "1.0"
+
+# ADR 0182: machine instruction tables, built on every host without heap-backed codecs.
+aarchmrs-instructions = { version = "=0.5.0-2026-09", default-features = false, features = ["A64"] }
+aarchmrs-types = "0.1.2"
+decoderant-a64 = { version = "=0.1.1", default-features = false, features = ["encoder", "formatter"] }
+zydis = { version = "=4.1.1", default-features = false, features = ["full-decoder", "formatter", "nolibc"] }
 
 [workspace.lints.cargo]
 # Dependencies are declared here ahead of the phase whose crates use them.

@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+isa.workspace = true
 jit.workspace = true
 libc.workspace = true
 

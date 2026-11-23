@@ -1,6 +1,6 @@
 //! The arm64 backend (LuaJIT `lj_asm_arm64.h`; docs/contracts/jit-ir.md §7).
 //!
-//! One emitter per IR instruction over the encoder [`crate::emit::arm64`], the exit stubs,
+//! One emitter per IR instruction over the encoder [`isa::arm64`], the exit stubs,
 //! guards, the loop branch and side-trace exit patching.
 //!
 //! **Registers** (`target::arm64`): BASE is `x19`, TH `x20`; `x16`/`x17` are the backend's
@@ -30,7 +30,7 @@ use crate::asm::{
     Asm, AsmError, Assembled, Backend, DownRecLink, InlineAlloc, Input, Reg, RegSet, UpRecLink,
     assemble, has_reg, inline_alloc_plan,
 };
-use crate::emit::arm64::{
+use isa::arm64::{
     self as enc, AddSub, Addr, BranchReg, CcmpOperand, Cond, CondSel, DataReg, EmitError, Emitter,
     ExtendOp, Fp1, Fp2, FpInt, FpMem, Fpr, Gpr, IntMem, Logic, PairAddr, PairOp, Shift, Width,
 };
@@ -81,7 +81,7 @@ pub struct Arm64<'a> {
     /// The common exit handler's address.
     handler: u64,
     /// Scalar integer min/max, when the CPU supports CSSC.
-    cssc: Option<target::Cssc>,
+    cssc: Option<enc::Cssc>,
     /// Buffer offset of exit stub 0.
     stubs: usize,
     /// The step exit's number (the number of snapshots).
@@ -154,7 +154,7 @@ impl<'a> Arm64<'a> {
         origin: u64,
         trace_id: u32,
         handler: u64,
-        features: target::CpuFeatures,
+        features: enc::CpuFeatures,
     ) -> Self {
         Self {
             e: Emitter::new(buffer, origin),
@@ -364,6 +364,9 @@ impl Backend for Arm64<'_> {
             cx.be.e.align(8);
             cx.be.e.put_u64(cx.be.handler);
             let literal = cx.be.e.pos();
+            if let Some(marks) = &mut cx.marks {
+                marks.handler_literal = Some(literal);
+            }
             let first = literal.checked_sub(span).ok_or(AsmError::McodeFull)?;
             let common = first.checked_sub(20).ok_or(AsmError::McodeFull)?;
             (first, common)
@@ -3003,7 +3006,7 @@ pub fn assemble_into(
         origin,
         trace_id,
         handler,
-        target::CpuFeatures::detect(),
+        enc::CpuFeatures::detect(),
     );
     let (assembled, mut backend) = assemble(ir, backend, input)?;
     if let Some(error) = backend.error {

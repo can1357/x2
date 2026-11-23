@@ -30,9 +30,9 @@ call`, `-- exit stubs`). Before the code each note applies to: `;; <file>:<line>
 when the line changes, `;; <pc> <line>  <BYTECODE>` and `;; exit N: pc P` for each snapshot,
 `;; <IR line>` (helper names instead of call ids, `@x12 [sp+40]` register/spill allocation).
 Branch targets are named: `; exit 12`, `; -> loop`, `; runtime transfer`. An IR instruction
-with no code is noted where the next one's code starts. `.word`/`.byte` lines are data (exit
-stub block words, the baseline constant pool); anywhere else they mean the in-tree decoder
-(`crates/jit/src/disasm/`) lacks a form the emitters produce: add it with a golden line.
+with no code is noted where the next one's code starts. Embedded exit-stub words and literal
+pools are marked as data. Elsewhere `.word`/`.byte` means `isa` could not decode those bytes:
+check the machine encoding against the system assembler (`crates/isa/tests/goldens/`).
 
 **Profiling JIT code with samply.**
 

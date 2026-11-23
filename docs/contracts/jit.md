@@ -860,9 +860,9 @@ now; a loop that runs past 4056 passes during an import is traced.
   and host register names for the allocation). An instruction without code is noted where the
   next one with code starts. `--jit-dump=asm` prints each listing to stdout once the code is
   committed: `=== <title>: <bytes> bytes at <address>`, then the code disassembled by
-  `jit::disasm` (an in-tree decoder of exactly the forms the trace and baseline emitters
-  produce, checked against the emitters' clang goldens; other words, such as the exit block's
-  data words, print as `.word`/`.byte`) with the notes interleaved and branch targets named
+  `isa` (the machine instruction codecs shared with Wasm, [ADR 0182](../adr/0182-native-instruction-codecs.md)).
+  The listing marks embedded exit-block words and literals as data independently of decoding;
+  undecodable input prints as `.word`/`.byte`. Notes are interleaved and branch targets named
   (`exit N`, `-> loop`, a runtime stub, an offset). `--jit-dump=bc` prints a code object's
   bytecode (the `--dump=bc` lines) before its first listing. Titles: `trace N loop|entry|stitch
   at <qualname> (<file>:<line>) pc P`, `trace N side of T/E at ...`, `baseline <qualname>

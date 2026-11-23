@@ -1,10 +1,10 @@
 //! The x86-64 backend, verified on any host (Apple Silicon included): modules exercising
 //! every numeric, float, conversion, memory, bulk-memory, table and control operator are
 //! compiled for `TargetArch::X64` with both the SSE2 baseline and the full extension set
-//! (SSE4.1, BMI1/2, POPCNT, LZCNT), disassembled with `jit::disasm::x64`, and checked for
+//! (SSE4.1, BMI1/2, POPCNT, LZCNT), disassembled with `isa::x64`, and checked for
 //! undecodable bytes, `rbp` frames, and the key instruction selections.
 
-use jit::target::x64::CpuFeatures;
+use isa::x64::CpuFeatures;
 use wasm::compile::disassemble_artifact;
 use wasm::test_builder::ModuleBuilder;
 use wasm::types::{BlockType, InitExpr, MemArg, Op};

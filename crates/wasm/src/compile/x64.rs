@@ -25,11 +25,11 @@
 //! host `call_indirect` targets through `call_host(entry.vmctx, entry.is_host - 1, buf)`, with
 //! `buf = [u64; max(P, R)]` in the caller's frame.
 
-use jit::emit::x64::{
+use isa::x64::{
     Alu, Cond, Emitter, Ext, FpCmp, Gpr, Mem, Parity, PdOp, PsOp, Round, Scale, Shift, SseOp, Width, Xmm,
     fp_branch,
 };
-use jit::target::x64::CpuFeatures;
+use isa::x64::CpuFeatures;
 
 use super::asm_x64::{FP_SCRATCH, SCRATCH, X64Buf, patch_module_calls};
 use super::vstack::{ControlFrame, CtrlKind, FrameLayout, Label, Move, StackSlot, VStack, ValLoc};

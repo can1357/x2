@@ -33,7 +33,6 @@ use vm::function::Function;
 use vm::state::{JIT_DUMP_ASM, JIT_DUMP_BC};
 
 use crate::asm::Marks;
-use crate::disasm;
 use crate::ir::{IrBuf, IrOp, RID_SINK, RID_SUNK, dump};
 use crate::trace::ExitSnapshot;
 
@@ -94,7 +93,7 @@ pub struct Listing {
     loop_start: Option<usize>,
     /// Absolute addresses named in branch annotations (the baseline runtime stubs).
     symbols: Vec<(u64, &'static str)>,
-    /// Offset of the data after the code (a baseline function's constant pool), printed as
+    /// Offset of trailing data (a constant pool or far exit-handler literal), printed as
     /// 64-bit words; `usize::MAX` without.
     data: usize,
 }
@@ -209,7 +208,7 @@ impl Listing {
             }),
             loop_start: layout.loop_start.map(at),
             symbols: Vec::new(),
-            data: usize::MAX,
+            data: marks.handler_literal.map_or(usize::MAX, at),
         }
     }
 
@@ -288,16 +287,28 @@ impl Listing {
             if let Some(&(_, exit)) = blocks.iter().find(|&&(offset, _)| offset == at) {
                 let _ = writeln!(out, ";; fast exit block of exit {exit}");
             }
-            let insn = disasm::decode(&code[at..], origin.wrapping_add(at as u64));
-            let mut line = format!("  {at:08x}  {}", insn.text);
-            let name = self
-                .name_of(insn.target, origin, code.len())
-                .or_else(|| self.stub_at(at).map(|exit| format!("stub of exit {exit}")));
-            if let Some(name) = name {
-                let pad = 50_usize.saturating_sub(line.len()).max(1);
-                let _ = write!(line, "{:pad$}; {name}", "");
+            // The A64 common stub embeds the trace id and exit count immediately before
+            // stub 0. Small ids are valid UDF instructions; bytes alone cannot identify data.
+            #[cfg(target_arch = "aarch64")]
+            if self.stubs.is_some_and(|stubs| matches!(stubs.offset.checked_sub(at), Some(4 | 8)))
+                && let Some(word) = code[at..].first_chunk::<4>()
+            {
+                let _ = writeln!(out, "  {at:08x}  .word {:#010x}", u32::from_le_bytes(*word));
+                at += 4;
+                continue;
             }
-            out.push_str(&line);
+            let insn = isa::decode(&code[at..code.len().min(self.data)], origin.wrapping_add(at as u64));
+            let start = out.len();
+            let _ = write!(out, "  {at:08x}  {}", insn.text);
+            if insn.target.is_some() || self.stub_at(at).is_some() {
+                let pad = 50_usize.saturating_sub(out.len() - start).max(1);
+                let _ = write!(out, "{:pad$}; ", "");
+                if let Some(target) = insn.target {
+                    self.write_target(&mut out, target, origin, code.len());
+                } else if let Some(exit) = self.stub_at(at) {
+                    let _ = write!(out, "stub of exit {exit}");
+                }
+            }
             out.push('\n');
             at += insn.len.max(1);
         }
@@ -330,7 +341,7 @@ impl Listing {
         (0..stubs.count)
             .filter_map(|exit| {
                 let at = stubs.offset + exit * EXIT_STUB_BYTES;
-                let target = disasm::decode(code.get(at..)?, origin + at as u64).target?;
+                let target = isa::decode(code.get(at..)?, origin + at as u64).target?;
                 let offset = usize::try_from(target.checked_sub(origin)?).ok()?;
                 (offset < self.entry).then_some((offset, exit))
             })
@@ -339,25 +350,24 @@ impl Listing {
 
     /// The name of a branch target: a runtime stub, the loop, an exit stub, another offset of
     /// the code, or an address outside it.
-    fn name_of(&self, target: Option<u64>, origin: u64, len: usize) -> Option<String> {
-        let target = target?;
+    fn write_target(&self, out: &mut String, target: u64, origin: u64, len: usize) {
         if let Some(&(_, name)) = self.symbols.iter().find(|&&(addr, _)| addr == target) {
-            return Some(name.to_owned());
-        }
-        let Some(offset) = target
+            out.push_str(name);
+        } else if let Some(offset) = target
             .checked_sub(origin)
             .and_then(|offset| usize::try_from(offset).ok())
             .filter(|&offset| offset < len)
-        else {
-            return Some(format!("-> {target:#x}"));
-        };
-        if self.loop_start == Some(offset) {
-            return Some("-> loop".to_owned());
+        {
+            if self.loop_start == Some(offset) {
+                out.push_str("-> loop");
+            } else if let Some(exit) = self.stub_at(offset) {
+                let _ = write!(out, "exit {exit}");
+            } else {
+                let _ = write!(out, "-> {offset:08x}");
+            }
+        } else {
+            let _ = write!(out, "-> {target:#x}");
         }
-        Some(
-            self.stub_at(offset)
-                .map_or_else(|| format!("-> {offset:08x}"), |exit| format!("exit {exit}")),
-        )
     }
 
     /// The exit whose stub starts at `offset`.

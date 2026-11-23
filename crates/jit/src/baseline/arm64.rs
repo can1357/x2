@@ -28,7 +28,7 @@ use super::{
     get_iter, instruction_len, iter_native, list_append, make_function, membership, recompile,
     record_offsets, return_pcs, service, step,
 };
-use crate::emit::arm64::{
+use isa::arm64::{
     self as a, AddSub, Addr, BitfieldAlias, BranchReg, CcmpOperand, Cond, EmitError, Fpr, Gpr,
     IndexExt, IntMem, Logic, MoveWide, PairAddr, PairOp, Shift, Width,
 };

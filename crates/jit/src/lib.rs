@@ -1,19 +1,15 @@
 //! Tracing JIT for x2 (PLAN-2.md phases 13-14, `docs/contracts/jit-ir.md`).
 //!
 //! Hot loops are recorded into an SSA IR ([`ir`]), optimised, and assembled into machine code
-//! for arm64 and x86-64 ([`emit`], [`target`]) held in executable memory ([`mcode`]); the
+//! for arm64 and x86-64 ([`isa`], [`target`]) held in executable memory ([`mcode`]); the
 //! runtime ([`engine`], [`entry`], [`exit`], [`trace`]) enters traces and restores snapshots.
 //! The trace recorder ([`record`]) turns interpreted instructions into IR; the assembler
 //! ([`asm`]) allocates registers and drives the instruction-set backends.
-
-#![cfg_attr(target_arch = "aarch64", feature(stdarch_aarch64_feature_detection))]
 
 pub mod asm;
 pub mod baseline;
 pub mod compile;
 pub mod deps;
-pub mod disasm;
-pub mod emit;
 pub mod engine;
 pub mod entry;
 pub mod exit;

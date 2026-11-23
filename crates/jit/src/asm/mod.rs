@@ -306,6 +306,8 @@ pub struct Assembled {
 /// machine code with the IR it came from ([`Input::marks`]).
 #[derive(Clone, Debug, Default)]
 pub struct Marks {
+    /// Buffer offset of the far exit-handler address, if emitted after the code.
+    pub handler_literal: Option<usize>,
     /// The code after the last instruction: the loop's back branch or the tail exit or link,
     /// then the exit handler call (up to the exit stubs).
     pub tail: usize,

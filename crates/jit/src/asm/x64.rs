@@ -1,6 +1,6 @@
 //! The x86-64 backend (LuaJIT `lj_asm_x86.h`; docs/contracts/jit-ir.md §7).
 //!
-//! It has one emitter per IR instruction over the encoder [`crate::emit::x64`], the exit
+//! It has one emitter per IR instruction over the encoder [`isa::x64`], the exit
 //! stubs, guards, the loop branch and side-trace exit patching.
 //!
 //! **Registers** (`target::x64`): BASE is `rbx`, TH `r12`; `r11` is the backend's scratch
@@ -49,7 +49,7 @@ use crate::asm::{
     Asm, AsmError, Assembled, Backend, DownRecLink, Input, Reg, RegSet, UpRecLink, assemble,
     has_reg,
 };
-use crate::emit::x64::{
+use isa::x64::{
     Alu, Cond, EmitError, Emitter, Ext, Fixup, Gpr, Mem, PdOp, Round, Scale, Shift, ShiftX, SseOp,
     Width, Xmm,
 };
@@ -60,7 +60,8 @@ use crate::ir::ops::{
 use crate::ir::types::box_bits;
 use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType};
 use crate::record::FRAME_CONT;
-use crate::target::x64::{self as target, Bmi2, CpuFeatures, Fma, Sse41};
+use crate::target::x64 as target;
+use isa::x64::{Bmi2, CpuFeatures, Fma, Sse41};
 
 /// The scratch GPR.
 const TMP: Gpr = Gpr::R11;
@@ -318,6 +319,9 @@ impl Backend for X64<'_> {
             cx.be.e.jmp32(handler).map_err(asm_error)?;
         } else {
             cx.be.e.data(&handler.to_le_bytes());
+            if let Some(marks) = &mut cx.marks {
+                marks.handler_literal = Some(cx.be.e.pos());
+            }
             cx.be.e.jmp_m(Mem::rip(0));
         }
         cx.be.e.push_i32(cx.be.trace_id as i32);
@@ -3131,11 +3135,7 @@ pub fn patch_exit(
     target: u64,
 ) -> Result<Vec<(usize, [u8; 5])>, AsmError> {
     let stub = stubs + target::EXIT_STUB_BYTES * exitno as usize;
-    let end = origin.wrapping_add(stub as u64 + 5);
-    let rel = i32::try_from(target.wrapping_sub(end) as i64).map_err(|_| AsmError::BranchRange)?;
-    let mut bytes = [0xe9, 0, 0, 0, 0];
-    bytes[1..].copy_from_slice(&rel.to_le_bytes());
-    Ok(vec![(stub, bytes)])
+    Ok(vec![(stub, patch_fast_tail(origin.wrapping_add(stub as u64), target)?)])
 }
 
 /// The patch of a fast exit block's return at `tail` (an address `fast_exits` reported) into
@@ -3144,10 +3144,8 @@ pub fn patch_exit(
 /// # Errors
 /// [`AsmError::BranchRange`] when `target` is out of `rel32` range.
 pub fn patch_fast_tail(tail: u64, target: u64) -> Result<[u8; 5], AsmError> {
-    let end = tail.wrapping_add(5);
-    let rel = i32::try_from(target.wrapping_sub(end) as i64).map_err(|_| AsmError::BranchRange)?;
-    let mut bytes = [0xe9, 0, 0, 0, 0];
-    bytes[1..].copy_from_slice(&rel.to_le_bytes());
+    let mut bytes = [0; 5];
+    Emitter::new(&mut bytes, tail).jmp32(target).map_err(asm_error)?;
     Ok(bytes)
 }
 
@@ -3356,14 +3354,10 @@ pub fn fast_exits(
         let at = stub
             .checked_sub(code_start)
             .ok_or(AsmError::BadIr("exit stubs below the code"))?;
-        let end = origin + stub as u64 + 5;
-        let rel =
-            i32::try_from(block.wrapping_sub(end) as i64).map_err(|_| AsmError::BranchRange)?;
         let bytes = high
             .get_mut(at..at + 5)
             .ok_or(AsmError::BadIr("exit stub outside the code"))?;
-        bytes[0] = 0xe9;
-        bytes[1..].copy_from_slice(&rel.to_le_bytes());
+        Emitter::new(bytes, origin.wrapping_add(stub as u64)).jmp32(block).map_err(asm_error)?;
     }
     e.finish().map_err(asm_error)
 }

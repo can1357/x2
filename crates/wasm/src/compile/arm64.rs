@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 
-use jit::emit::arm64::{
+use isa::arm64::{
     self as enc, AddSub, Addr, BranchReg, Cond, CondSel, DataReg, DataReg1, EmitError, Extend,
     ExtendOp, Fp1, Fp2, FpInt, FpMem, Fpr, Gpr, IndexExt, IntMem, Logic, MoveWide, MulOp,
     PairAddr, PairOp, Shift, Width,

@@ -10,6 +10,6 @@ pub fn fused_multiply() -> bool {
     if cfg!(target_arch = "aarch64") {
         true
     } else {
-        x64::CpuFeatures::detect().fma
+        isa::x64::CpuFeatures::detect().fma3().is_some()
     }
 }

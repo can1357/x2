@@ -34,7 +34,7 @@ use super::{
     get_iter, instruction_len, iter_native, list_append, make_function, membership, recompile,
     record_offsets, return_pcs, service, step,
 };
-use crate::emit::x64::{Alu, Cond, Emitter, Ext, Gpr, Mem, Scale, Shift, SseOp, Width, Xmm};
+use isa::x64::{Alu, Cond, Emitter, Ext, Gpr, Mem, Scale, Shift, SseOp, Width, Xmm, forms};
 
 /// This host has a baseline backend.
 pub const SUPPORTED: bool = true;
@@ -137,8 +137,8 @@ enum Target {
     Pool(usize),
 }
 
-/// A forward assembler with two sections and labels; every instruction but the branches is
-/// encoded by [`Emitter`] into a scratch buffer and appended.
+/// A forward assembler with two sections and labels. [`Emitter`] encodes the instructions;
+/// this layer owns layout, branch relaxation and pool relocations.
 #[derive(Debug)]
 struct Asm {
     hot: Vec<u8>,
@@ -224,12 +224,11 @@ impl Asm {
         }
     }
 
-    /// An opcode followed by a displacement of `width` bytes to `target`.
-    fn branch(&mut self, opcode: &[u8], width: usize, target: Target) {
-        self.bytes().extend_from_slice(opcode);
-        let at = (self.section, self.bytes().len());
-        self.bytes().extend_from_slice(&[0; 4][..width]);
-        self.fixups.push((at.0, at.1, width, target));
+    /// Encodes a placeholder branch and records its trailing relative displacement.
+    fn branch(&mut self, width: usize, target: Target, emit: impl FnOnce(&mut Emitter<'_>)) {
+        self.e(emit);
+        let field = self.bytes().len() - width;
+        self.fixups.push((self.section, field, width, target));
     }
 
     /// Whether the next branch to a label takes the `rel8` form.
@@ -241,26 +240,26 @@ impl Asm {
 
     fn jmp(&mut self, label: Label) {
         if self.next_short() {
-            self.branch(&[0xeb], 1, Target::Label(label));
+            self.branch(1, Target::Label(label), |e| forms::jmp_rel8_64(e, 0));
         } else {
-            self.branch(&[0xe9], 4, Target::Label(label));
+            self.branch(4, Target::Label(label), |e| forms::jmp_rel32_64(e, 0));
         }
     }
 
     fn jcc(&mut self, cond: Cond, label: Label) {
         if self.next_short() {
-            self.branch(&[0x70 + cond.code()], 1, Target::Label(label));
+            self.branch(1, Target::Label(label), |e| e.jcc_rel8(cond, 0));
         } else {
-            self.branch(&[0x0f, 0x80 + cond.code()], 4, Target::Label(label));
+            self.branch(4, Target::Label(label), |e| e.jcc_rel32(cond, 0));
         }
     }
 
     fn jmp_far(&mut self, far: Far) {
-        self.branch(&[0xe9], 4, Target::Far(far));
+        self.branch(4, Target::Far(far), |e| forms::jmp_rel32_64(e, 0));
     }
 
     fn call_far(&mut self, far: Far) {
-        self.branch(&[0xe8], 4, Target::Far(far));
+        self.branch(4, Target::Far(far), |e| forms::call_rel32_64(e, 0));
     }
 
     fn ld(&mut self, rd: Gpr, base: Gpr, offset: i64) {

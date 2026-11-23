@@ -1,0 +1,19 @@
+[package]
+name = "isa"
+description = "Allocation-free x86-64 and AArch64 machine instruction encoders and disassemblers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aarchmrs-instructions.workspace = true
+aarchmrs-types.workspace = true
+decoderant-a64.workspace = true
+zydis.workspace = true
+
+[[bench]]
+name = "isa"
+harness = false
+
+[lints]
+workspace = true

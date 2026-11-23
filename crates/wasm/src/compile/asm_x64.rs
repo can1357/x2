@@ -1,6 +1,6 @@
-//! Forward x86-64 assembler over the `jit::emit::x64` encoder.
+//! Forward x86-64 assembler over the `isa::x64` encoder.
 //!
-//! `jit::emit::x64::Emitter` fills its buffer backwards, so [`X64Buf`] encodes one instruction
+//! `isa::x64::Emitter` fills its buffer backwards, so [`X64Buf`] encodes one instruction
 //! at a time into a small scratch buffer and appends the result: no instruction encoding is
 //! duplicated here. On top of that it keeps what a forward single-pass compiler needs: labels
 //! bound at byte offsets, `rel32` fixups for forward branches and `[rip + disp32]` operands
@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 
-use jit::emit::x64::{
+use isa::x64::{
     Alu, Cond, EmitError, Emitter, Fixup, Gpr, Mem, PdOp, PsOp, Scale, Width, Xmm,
 };
 
@@ -447,7 +447,7 @@ pub fn patch_module_calls(
 
 #[cfg(test)]
 mod tests {
-    use jit::disasm::{Decoded, x64::decode};
+    use isa::{Decoded, x64::decode};
 
     use super::*;
 

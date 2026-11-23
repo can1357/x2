@@ -1,4 +1,4 @@
-//! Forward arm64 assembler over the `jit::emit::arm64` encoders.
+//! Forward arm64 assembler over the `isa::arm64` encoders.
 //!
 //! The `jit` encoders are pure functions returning one instruction word, so [`Arm64Buf`]
 //! only appends words and keeps the bookkeeping a forward single-pass compiler needs:
@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 
-use jit::emit::arm64::{
+use isa::arm64::{
     self as enc, AddSub, Addr, BranchReg, Cond, EmitError, Fpr, Gpr, IndexExt, IntMem, Literal,
     PatchError, Shift, Width,
 };
@@ -36,6 +36,12 @@ pub const FP_SCRATCH1: Fpr = Fpr::d(31).unwrap();
 /// instruction, defined function index)`. [`Arm64Buf::finish_function`] returns offsets relative
 /// to the function start; [`patch_module_calls`] takes offsets into the whole module's code.
 pub type FuncCallFixup = (usize, u32);
+
+// The linker recognizes this opcode and rewrites only its displacement field.
+const BL_PLACEHOLDER: u32 = match enc::bl(0) {
+    Ok(word) => word,
+    Err(_) => unreachable!(),
+};
 
 /// How a label reference is re-encoded once the label's position is known.
 #[derive(Clone, Copy, Debug)]
@@ -211,8 +217,7 @@ impl Arm64Buf {
     /// `bl` to defined function `func_idx`, resolved by [`patch_module_calls`].
     pub fn bl_func(&mut self, func_idx: u32) {
         self.call_fixups.push((self.words.len(), func_idx));
-        // `bl #0`; a zero displacement always encodes.
-        self.words.push(0x9400_0000);
+        self.words.push(BL_PLACEHOLDER);
     }
 
     /// `b.cond label`.
@@ -465,7 +470,7 @@ pub fn patch_module_calls(
             .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
             .ok_or_else(|| internal(format!("call fixup at {at} is outside the code")))?;
         let word = u32::from_le_bytes(bytes);
-        if word & 0xfc00_0000 != 0x9400_0000 {
+        if word & 0xfc00_0000 != BL_PLACEHOLDER {
             return Err(internal(format!("call fixup at {at} is not a bl")));
         }
         let word = enc::with_branch_offset(word, target as i64 - at as i64)
@@ -477,7 +482,7 @@ pub fn patch_module_calls(
 
 #[cfg(test)]
 mod tests {
-    use jit::disasm::arm64::decode;
+    use isa::arm64::decode;
 
     use super::*;
 
@@ -493,7 +498,7 @@ mod tests {
         u32::from_le_bytes(code[at..at + 4].try_into().unwrap())
     }
 
-    fn decode_at(code: &[u8], at: usize) -> jit::disasm::Decoded {
+    fn decode_at(code: &[u8], at: usize) -> isa::Decoded {
         decode(word_at(code, at), at as u64)
     }
 

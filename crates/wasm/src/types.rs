@@ -12,7 +12,7 @@
 use core::fmt;
 
 use jit::mcode::McodeError;
-use jit::target::x64::CpuFeatures;
+use isa::x64::CpuFeatures;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Binary format framing
@@ -1831,14 +1831,14 @@ pub enum CompileError {
         /// Function index being compiled, if any.
         func: Option<u32>,
         /// The encoder's error.
-        error: jit::emit::arm64::EmitError,
+        error: isa::arm64::EmitError,
     },
     /// An x86-64 encoder rejected an operand.
     X64Emit {
         /// Function index being compiled, if any.
         func: Option<u32>,
         /// The encoder's error.
-        error: jit::emit::x64::EmitError,
+        error: isa::x64::EmitError,
     },
     /// A function or the whole module exceeds the reach of branches or the executable area.
     CodeTooLarge {

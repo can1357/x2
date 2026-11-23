@@ -4,9 +4,9 @@
 use gc::{Heap, HeapConfig};
 use jit::asm::x64::X64;
 use jit::asm::{AllocFast, Input, Marks, assemble};
-use jit::disasm::x64::decode;
+use isa::x64::decode;
 use jit::ir::{IrRef, REF_BIAS};
-use jit::target::x64::CpuFeatures;
+use isa::x64::CpuFeatures;
 
 const TRACE: &str = "trace 1 start 0
 k K001 none KPRI
@@ -32,7 +32,7 @@ snap 1 ins 0014 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 0:0013 1:0011 2:001
 ";
 
 /// Decode just the machine instructions attributed to IR instruction `n`.
-fn listing(buf: &[u8], marks: &Marks, n: u16) -> Vec<String> {
+fn listing(buf: &[u8], marks: &Marks, n: u16) -> Vec<isa::Text> {
     let r = IrRef(REF_BIAS + n);
     let mut end = marks.tail;
     for &(ir, mut pos) in &marks.ins {

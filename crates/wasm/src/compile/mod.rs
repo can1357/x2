@@ -2,7 +2,7 @@
 //! [`Module`] and renders the resulting [`CompiledArtifact`] as an assembly listing
 //! (`x2 --wasm-dump=asm`).
 //!
-//! Both backends build on every host (like `jit::emit` and `jit::disasm`), so x86-64 code can
+//! Both backends build on every host (like `isa`), so x86-64 code can
 //! be generated and disassembled on Apple Silicon and vice versa; only the host's artifact is
 //! ever executed.
 
@@ -14,7 +14,7 @@ pub mod x64;
 
 use core::fmt::Write as _;
 
-use jit::disasm::{self, Decoded};
+use isa::Decoded;
 
 use crate::types::{ArchFeatures, CompileError, CompiledArtifact, Module, TargetArch, ValidatedModule};
 
@@ -185,7 +185,8 @@ fn render_region(
     while at < end {
         let pc = origin.wrapping_add(at as u64);
         let insn = decode(arch, &code[at..end], pc);
-        let mut line = format!("  {at:08x}  {}", insn.text);
+        let line = out.len();
+        let _ = write!(out, "  {at:08x}  {}", insn.text);
         let target_name = insn.target.and_then(|target| {
             let offset = usize::try_from(target.wrapping_sub(origin)).ok()?;
             starts
@@ -194,10 +195,9 @@ fn render_region(
                 .map(|(_, name)| name.as_str())
         });
         if let Some(name) = target_name {
-            let pad = 50_usize.saturating_sub(line.len()).max(1);
-            let _ = write!(line, "{:pad$}; {name}", "");
+            let pad = 50_usize.saturating_sub(out.len() - line).max(1);
+            let _ = write!(out, "{:pad$}; {name}", "");
         }
-        out.push_str(&line);
         out.push('\n');
         at += insn.len.max(1);
     }
@@ -207,9 +207,9 @@ fn render_region(
 fn decode(arch: TargetArch, code: &[u8], pc: u64) -> Decoded {
     match arch {
         TargetArch::Arm64 => match code.first_chunk::<4>() {
-            Some(word) => disasm::arm64::decode(u32::from_le_bytes(*word), pc),
+            Some(word) => isa::arm64::decode(u32::from_le_bytes(*word), pc),
             None => Decoded::byte(code[0]),
         },
-        TargetArch::X64 => disasm::x64::decode(code, pc),
+        TargetArch::X64 => isa::x64::decode(code, pc),
     }
 }
