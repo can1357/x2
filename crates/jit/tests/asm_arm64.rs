@@ -245,8 +245,13 @@ impl Fixture {
         let code = Gc::<Function>::exact(self.global(name))
             .expect("a function")
             .code();
-        // Hand-installed traces can precede the first Python call that prepares the child body.
-        vm::code::prepare(self.interpreter.main_context_mut(), code).expect("prepare loop metadata");
+        // Hand-installed traces can precede the first Python call that prepares the child body
+        // and materialises its execution copy. That first activation rewrites words of the copy
+        // (the entry, constant-one steps such as a header's `IADDVK r, r, 1`), so it runs before
+        // an anchor is patched in.
+        let vm = self.interpreter.main_context_mut();
+        vm::code::prepare(vm, code).expect("prepare loop metadata");
+        vm::code::materialise(vm, code).expect("materialise the execution copy");
         code
     }
 
@@ -1049,7 +1054,7 @@ k K002 false KPRI
 k K003 true KPRI
 k K004 int KINT 0
 k K006 int KINT 1
-k K008 val KVAL {:#x}
+k K008 func KOBJ {:#x}
 0000 ptr BASE #0 #0
 0001 ptr TH
 snap 0 ins 0002 pc 1 top 8 depth 0 flags 0 count 0 mcofs 0 [ ]
@@ -1060,7 +1065,7 @@ snap 0 ins 0002 pc 1 top 8 depth 0 flags 0 count 0 mcofs 0 [ ]
 0006 > int ADDOV 0003 0002
 snap 1 ins 0007 pc 1 top 14 depth 1 flags 0 count 0 mcofs 0 [ F6:K008/2/9/0/2 6:0005 7:0006 ]
 ",
-        function.to_bits()
+        function.to_bits() & Value::PAYLOAD_MASK
     )
 }
 

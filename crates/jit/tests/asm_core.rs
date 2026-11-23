@@ -740,10 +740,13 @@ fn linked_ends_write_the_last_snapshot_back() {
 }
 
 /// A trace that ends inside an inlined self-call at its callee's first word: `n + 1` and
-/// `2 * n` are the callee's arguments at slots 8 and 9 (frame marker at base slot 8).
-const UPREC_TRACE: &str = "
+/// `2 * n` are the callee's arguments at slots 8 and 9 (frame marker at base slot 8, naming
+/// the identity-guarded callee `function` as a `func` constant).
+fn uprec_trace(function: Value) -> String {
+    format!(
+        "
 k K004 int KINT 1
-k K006 val KVAL 0xfffa000000001230
+k K006 func KOBJ {:#x}
 0000 ptr BASE #0 #0
 0001 ptr TH
 snap 0 ins 0002 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
@@ -751,11 +754,49 @@ snap 0 ins 0002 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
 0003 > int ADDOV 0002 K004
 0004 > int ADDOV 0002 0002
 snap 1 ins 0005 pc 1 top 14 depth 1 flags 0 count 0 mcofs 0 [ F8:K006/0/5/0/2 8:0003 9:0004 ]
-";
+",
+        function.to_bits() & Value::PAYLOAD_MASK
+    )
+}
+
+/// An interpreter that defined the Python function `r(n)` (a self-call), and the function:
+/// a constant frame's exit record reads its code's frame size, so the marker names a real one.
+fn python_function() -> (Box<vm::Interpreter>, Value) {
+    use objects::dict::{self, Dict};
+    use objects::{Gc, Name, intern};
+    let config = vm::VmConfig {
+        native_stack_bytes: 1 << 20,
+        stack_bytes: 1 << 20,
+        ..vm::VmConfig::default()
+    };
+    let mut interpreter =
+        vm::Interpreter::new(config).unwrap_or_else(|error| panic!("start-up: {error}"));
+    let vm = interpreter.main_context_mut();
+    builtins::install(vm).unwrap_or_else(|_| panic!("builtins"));
+    let source = "def r(n):\n    return r(n + 1)\n";
+    let unit =
+        vm::source::compile(vm, source.as_bytes(), "<uprec>", &compiler::Options::default())
+            .unwrap_or_else(|_| panic!("compile"));
+    let code = vm.load_code(&unit).expect("load");
+    let globals = dict::new(&mut vm.rt).expect("globals");
+    let namespace = Gc::<Dict>::downcast(globals).expect("dict");
+    let key = vm.rt.name(Name::DunderName);
+    let name = intern::intern_static(&mut vm.rt, "__uprec__").expect("name");
+    dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
+    let builtins = vm.builtins();
+    let module = vm::function::new(vm, code, globals, builtins).expect("module function");
+    vm::call::run_with_locals(vm, module, globals).unwrap_or_else(|_| panic!("run"));
+    let key = intern::intern_static(&mut vm.rt, "r").expect("key");
+    let function = dict::lookup(&mut vm.rt, namespace, key)
+        .expect("lookup")
+        .expect("defined");
+    (interpreter, function)
+}
 
 #[test]
 fn uprec_ends_write_the_callee_frame_and_branch() {
-    let text = format!("{PRELUDE}{UPREC_TRACE}");
+    let (_interpreter, function) = python_function();
+    let text = format!("{PRELUDE}{}", uprec_trace(function));
     let link = UpRecLink {
         extent: 14,
         frames: 1,
