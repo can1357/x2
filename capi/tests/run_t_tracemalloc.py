@@ -49,3 +49,29 @@ tracemalloc.clear_traces()
 print("cleared", tracemalloc.get_object_traceback(tb) is None)
 tracemalloc.stop()
 print("stopped", tracemalloc.is_tracing(), tracemalloc.get_traced_memory())
+
+
+def raw_sizes():
+    return sorted(t.size for t in tracemalloc.take_snapshot().traces
+                  if t.domain == 0 and t.size >= 1_000_000)
+
+
+tracemalloc.start()
+m.raw_block(1234567)
+assert raw_sizes() == [1234567]
+try:
+    m.raw_block(sys.maxsize + 1)
+except MemoryError:
+    pass
+else:
+    raise AssertionError("oversized raw realloc succeeded")
+assert raw_sizes() == [1234567]
+m.raw_block(2345678)
+assert raw_sizes() == [2345678]
+m.raw_block(0)
+assert raw_sizes() == []
+m.raw_block(1234567, True)
+assert raw_sizes() == [1234567]
+m.raw_block(0)
+assert raw_sizes() == []
+tracemalloc.stop()

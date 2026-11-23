@@ -25,9 +25,38 @@ untrack(PyObject *module, PyObject *args)
     return PyLong_FromLong(PyTraceMalloc_Untrack(domain, (uintptr_t)address));
 }
 
+/* Allocate, resize or release a single raw block. */
+static PyObject *
+raw_block(PyObject *module, PyObject *args)
+{
+    static void *block;
+    PyObject *size_arg;
+    int zero = 0;
+    if (!PyArg_ParseTuple(args, "O|p", &size_arg, &zero)) {
+        return NULL;
+    }
+    size_t size = PyLong_AsSize_t(size_arg);
+    if (size == (size_t)-1 && PyErr_Occurred()) {
+        return NULL;
+    }
+    if (size == 0) {
+        PyMem_RawFree(block);
+        block = NULL;
+        Py_RETURN_NONE;
+    }
+    void *next = block != NULL ? PyMem_RawRealloc(block, size) :
+        zero ? PyMem_RawCalloc(size, 1) : PyMem_RawMalloc(size);
+    if (next == NULL) {
+        return PyErr_NoMemory();
+    }
+    block = next;
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
     {"track", track, METH_VARARGS, NULL},
     {"untrack", untrack, METH_VARARGS, NULL},
+    {"raw_block", raw_block, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL},
 };
 

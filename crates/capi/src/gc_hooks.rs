@@ -14,6 +14,7 @@ use crate::{CapiState, refcnt};
 
 /// The record registered with the runtime by [`crate::init`].
 pub static HOOKS: CapiHooks = CapiHooks {
+    c_refcount,
     report_roots,
     sweep_weak,
     service,
@@ -23,6 +24,16 @@ pub static HOOKS: CapiHooks = CapiHooks {
     set_c_dict: crate::types::set_c_dict,
     new_c_long: crate::long::new_c_long,
 };
+
+/// Looks up a mortal mirror without making a C reference just to count references.
+fn c_refcount(value: Value) -> u32 {
+    // SAFETY: the runtime invokes this hook after C API initialization, with the GIL.
+    unsafe {
+        mirror::lookup(value)
+            .filter(|&op| !refcnt::is_immortal(op))
+            .map_or(0, |op| mirror::c_count(op))
+    }
+}
 
 /// Reports the x2 value of every bound C object C references (`ob_refcnt > 0`) whose value
 /// this collection could free, and the strong roots (`docs/contracts/capi.md` §10.3).

@@ -6,7 +6,8 @@
 //! Python frames (`th.base`/`th.pc`, walked without allocating), at most the configured number
 //! of frames, innermost first, as CPython's `_tracemalloc` stores them. Tracebacks and
 //! filenames are interned. Traces are keyed by `(domain, address)`: Python objects are domain
-//! 0 at their header's address; `PyTraceMalloc_Track` adds blocks in any domain.
+//! 0 at their header's address; `PyMem_Raw*` blocks are also in domain 0, and
+//! `PyTraceMalloc_Track` adds blocks in any domain.
 //!
 //! Current and peak are exact for what is traced: an allocation adds its size (and raises the
 //! peak), a death reported by the sweep subtracts it. Memory counts as freed when a
@@ -327,6 +328,25 @@ pub fn object_traceback(value: Value) -> Option<Rc<Traceback>> {
             .map(|trace| Rc::clone(&trace.traceback))
     })
     .flatten()
+}
+
+/// Records a successful `PyMem_Raw*` allocation, resize or free in domain 0. A zero address
+/// means absent. Failed allocations and resizes must not call this hook.
+pub fn raw_block(old: usize, new: usize, size: usize) {
+    // The RAW allocator can run on a native thread without an interpreter or after its
+    // thread-local destructors. Only trace allocations on the active tracing thread.
+    let _ = STATE.try_with(|state| {
+        if let Ok(mut state) = state.try_borrow_mut()
+            && let Some(state) = state.as_mut()
+        {
+            if old != 0 && old != new {
+                state.remove((DEFAULT_DOMAIN, old));
+            }
+            if new != 0 {
+                state.add((DEFAULT_DOMAIN, new), size);
+            }
+        }
+    });
 }
 
 /// `PyTraceMalloc_Track`: traces `size` bytes at `ptr` in `domain` with the current

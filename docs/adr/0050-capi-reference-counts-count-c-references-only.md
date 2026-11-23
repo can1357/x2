@@ -23,4 +23,5 @@ through `PyUnstable_Object_IsUniqueReferencedTemporary`).
 
 dquickts adds JS refcounts to `Py_REFCNT` (`python/capi_mirror.c:1535-1557`); a tracing heap
 has no such counts. PyPy's numpy refuses `resize(refcheck=True)` for the same reason. numpy
-tests that need exact counts skip when `sys.getrefcount` is absent (x2 has none).
+tests that need exact counts skip when `sys.getrefcount` is absent. x2's `sys.getrefcount`
+reports an estimate that uses the C count but does not count Python references (ADR 0047).

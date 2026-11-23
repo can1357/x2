@@ -680,6 +680,9 @@ shared object, so `Py_REFCNT(result) == 1` reuse checks and in-place resizes do 
 object Python still holds. The weak sweep releases that reference when the x2 object dies;
 the collector never counts it as a C reference (`mirror::c_count`).
 
+`sys.getrefcount` adds the same C count for an existing mortal heap mirror to its estimate
+of the Python-side count (ADR 0047). The query neither creates a mirror nor counts `X2_REF`.
+
 The result a C function returns to x2 is converted inside the call's scope by
 `mirror::steal_result`. When its mirror was bound during this call (it is on `young` at or past
 the index `young` had when the innermost `CallScope` was entered — `CapiState::call_mark`, valid
@@ -1003,6 +1006,8 @@ impl CObject { pub fn block(&self) -> usize; pub fn set_block(&self, block: usiz
 
 ```rust
 pub struct CapiHooks {
+    /// C references to an existing mortal heap mirror, excluding X2_REF (sys.getrefcount).
+    pub c_refcount: fn(Value) -> u32,
     /// Reports C-held x2 values (Rt::report_roots, after the runtime's own roots).
     pub report_roots: unsafe fn(state: *mut (), roots: &mut gc::Roots<'_>),
     /// Weak sweep of the bindings (Rt::sweep_weak, after the runtime's tables).
@@ -1156,6 +1161,8 @@ Reference cycles through C objects are collected at major collections, CPython's
   pointer is a `fatal` error; of a head with live binding: frees after unbinding.
 - `PyMem_*` and `PyMem_Raw*` (W2) are the system allocator (`libc::malloc` family), 16-byte
   aligned, `PyMem_Malloc(0)` returns a unique non-null pointer as CPython.
+  The `PyMem_Raw*` front ends record successful allocations and resizes on the tracing
+  thread in tracemalloc domain 0 and remove them on free (ADR 0024).
 - Every head allocation and `PyTraceMalloc_Track(domain, ptr, size)` call adds to the heap's
   external bytes (`Heap::note_external_alloc`), and the matching free/`Untrack` subtracts
   (`note_external_free`), so C memory paces collections.
@@ -1189,7 +1196,8 @@ Reference cycles through C objects are collected at major collections, CPython's
   `PyObject_GC_IsTracked` is TRACKED, or BOUND and not NATIVE, for GC types. `PyGC_*` drive
   `Heap::automatic_collection`; `PyGC_Collect` collects fully and serves the collector queues
   with the pending exception saved. `tracemalloc.rs`: a process-wide `(domain, ptr) → size`
-  table; both functions return `-2` (no per-block traces, ADR 0024).
+  table for external byte accounting; `Track` and `Untrack` also report per-block traces
+  and return 0 while tracemalloc is active, or `-2` otherwise (ADR 0024).
 
 ## 12. Symbol export
 

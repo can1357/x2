@@ -16,7 +16,9 @@ def show(label, thunk):
 
 # A bytearray refuses to resize while C holds a view, and resizes again once it is released.
 data = bytearray(b"abc")
+initial_count = sys.getrefcount(data)
 first = m.get(data, True)
+assert sys.getrefcount(data) == initial_count + 1
 show("describe", lambda: m.describe(first))
 show("append while held", lambda: data.append(100))
 show("extend while held", lambda: data.extend(b"xy"))
@@ -27,10 +29,14 @@ show("same-size slice while held", lambda: data.__setitem__(slice(0, 1), b"a"))
 m.poke(first, ord("A"))
 show("written", lambda: bytes(data))
 second = m.get(data, False)
+gc.collect()
+assert sys.getrefcount(data) == initial_count + 2
 show("two views", lambda: (m.read(first), m.read(second)))
 m.release(first)
+assert sys.getrefcount(data) == initial_count + 1
 show("append with one view left", lambda: data.append(100))
 m.release(second)
+assert sys.getrefcount(data) == initial_count
 data.append(100)
 show("append after both released", lambda: bytes(data))
 

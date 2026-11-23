@@ -156,11 +156,23 @@ pub fn compile_file(
     filename: &str,
     options: &Options,
 ) -> PyResult<CodeUnit> {
+    compile_file_with_text(vm, raw, filename, *options).map(|(unit, _)| unit)
+}
+
+/// Like [`compile_file`], returning the decoded text for a stdin program with no file
+/// to read when a consumer later requests its CPython bytecode.
+pub(crate) fn compile_file_with_text(
+    vm: &mut VmThread,
+    raw: &[u8],
+    filename: &str,
+    options: Options,
+) -> PyResult<(CodeUnit, String)> {
     let filename_value = string::from_str(&mut vm.rt, filename)?;
     vm.audit("compile", &[Value::NONE, filename_value])?;
     let text = decode(vm, raw, filename, SourceKind::File { filename })?;
-    compile_text(vm, &text, filename, options)
-        .inspect_err(|_| file_tokenizer_eof(&mut vm.rt, text.ends_with('\n')))
+    let unit = compile_text(vm, &text, filename, &options)
+        .inspect_err(|_| file_tokenizer_eof(&mut vm.rt, text.ends_with('\n')))?;
+    Ok((unit, text))
 }
 
 /// CPython's file tokenizer reports a `\` that continues the last line into the end of the

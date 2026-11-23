@@ -1,5 +1,7 @@
 # 0024 — `faulthandler`, `_tracemalloc`, `mmap`, `_scproxy`, `syslog`, `_multiprocessing` and `_uuid` on x2's runtime
 
+> **Updated Nov 23:** `PyMem_Raw*` allocations on the tracing thread are included in domain 0.
+
 ## Context
 
 The unmodified stdlib and common tools import four native modules that x2 lacked:
@@ -30,7 +32,9 @@ the same output format, byte for byte, for a single interpreter thread:
   meanwhile (they get the release bit). Without tracing the fast path is unchanged.
 - Each allocation records its requested size and the traceback of the published Python frames
   (`start(nframe)` frames, innermost first), keyed `(domain 0, header address)`;
-  `PyTraceMalloc_Track` adds blocks in other domains. `_get_traces()`,
+  successful `PyMem_Raw*` allocations on the tracing thread are also recorded in domain 0.
+  A successful resize updates the trace, an unsuccessful one leaves it alone, and free
+  removes it. `PyTraceMalloc_Track` adds blocks in other domains. `_get_traces()`,
   `_get_object_traceback()`, `take_snapshot()` and domain filters see them.
 - Current and peak are exact sums over the traces; memory is counted as freed when a
   collection frees it, not at `del`. Out-of-line storage (list items, dict tables) is traced

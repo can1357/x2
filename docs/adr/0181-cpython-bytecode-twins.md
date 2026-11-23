@@ -60,12 +60,13 @@ CPython byte for byte.
 4. **Source.** The twin is compiled from what the code was compiled from.
    - **Files.** Code read from a file is recompiled from `co_filename`, decoded as the
      importer decodes it, with the options of the running interpreter.
+   - **Main program text.** The `-c` command and stdin program always keep their decoded text.
    - **Strings and AST objects.** Once a consumer calls `_x2.keep_compiled_sources()`,
      `compile()`, `exec()` and `eval()` keep their input with the code. Text is kept with
      its mode and options; an AST object is kept as its converted arena and symbol table.
      Every code object of the compilation shares the record (`vm::code::retain`), and
-     nested code objects receive it as they load. Before that call nothing is kept, so
-     programs that never twin pay nothing.
+     nested code objects receive it as they load. Before that call these dynamic
+     compilations do not keep their inputs.
    - **Freshness check.** In every case the recompiled unit for the function must equal
      the live code object (`code::to_unit`, with frozenset items compared as sets).
    - **Explicit failure.** A file edited since import, a code object changed with

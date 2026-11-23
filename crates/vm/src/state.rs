@@ -2686,6 +2686,7 @@ impl Drop for Interpreter {
             while let Some(hook) = vm.shared.get_mut().teardown_hooks.pop() {
                 hook(vm);
             }
+            crate::tracemalloc::stop(&mut vm.rt);
             vm.drop_jit_engine();
             // SAFETY: removing the source is allowed; the heap drops with the interpreter.
             unsafe { vm.rt.heap_mut().set_root_source(None) };

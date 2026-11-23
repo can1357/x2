@@ -1,5 +1,8 @@
 # 0047 — `sys` introspection without reference counts or pymalloc
 
+> **Updated Nov 23:** `sys.getrefcount` adds counted C references to its estimate for mortal
+> heap objects; references in the traced Python heap remain uncounted.
+
 ## Context
 
 CPython 3.15's `sys` has functions that expose its memory manager: `getrefcount`,
@@ -14,8 +17,10 @@ reference counts and no pymalloc.
 - `sys.getrefcount(obj)` returns CPython 3.15's immortal count, 3221225472, for the objects
   CPython keeps immortal and x2 can recognise: `None`, `True`, `False`, `Ellipsis`,
   `NotImplemented`, ints from -5 to 256, `()`, `''`, one-character Latin-1 strings, `b''` and
-  single bytes, and static (non-heap) types. Everything else reports 2, the count of an object
-  bound to one name plus the argument. `sys._is_immortal` uses the same rule.
+  single bytes, and static (non-heap) types. Other objects report 2 (one assumed binding plus
+  the argument), plus the C count of an existing mortal heap mirror, if any. The synthetic
+  hand-over reference used by some shared mirrors (`X2_REF`, `capi.md` §5.3) is not a C
+  reference. The lookup does not create a mirror. `sys._is_immortal` uses the same immortal rule.
 - `getallocatedblocks()` is the number of heap objects allocated and not yet collected.
 - `_clear_internal_caches()` does nothing (x2's caches validate their own guards);
   `_clear_type_cache()` emits CPython's `DeprecationWarning` and does nothing.
@@ -32,10 +37,12 @@ Messages, text signatures and docstrings are the oracle's.
 
 ## Consequences
 
-- Code that checks exact reference counts sees fixed values: a temporary passed directly
-  (CPython 3.15: 1), an object bound to several names, a module or a class (CPython: its real
-  count) all report 2. CPython's statically allocated identifier strings and code constants are
-  immortal there but report 2 here.
+- This is not an exact total. Python bindings and temporaries are not counted, and C references
+  held by objects awaiting collection may still appear. Without C references, a temporary
+  passed directly (CPython 3.15: 1) and an object bound to several names (CPython: its real
+  count) both report 2. CPython's statically allocated identifier strings and code constants
+  may be immortal there but not here. The change from acquiring or releasing a C buffer
+  export can be observed (`capi/tests/run_t_heldbuf.py`).
 - `sys._debugmallocstats()` output is empty.
 
 ## Evidence

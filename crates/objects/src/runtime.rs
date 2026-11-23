@@ -908,12 +908,15 @@ fn hash_secret(seed: Option<u64>) -> [u64; 3] {
     }
 }
 
-/// The collector hooks of the C API (`crates/capi`, `docs/contracts/capi.md` §10).
+/// The runtime hooks of the C API (`crates/capi`, `docs/contracts/capi.md` §10).
 ///
 /// The C API registers one static record with [`Rt::set_capi_hooks`]; the runtime calls it from
 /// [`Rt::report_roots`], [`Rt::sweep_weak`], [`Rt::service_capi`] and the finalizer dispatch of
 /// [`crate::cobject`]. `state` is the pointer registered with the record.
 pub struct CapiHooks {
+    /// Counted C references to a heap value's existing mortal mirror, or zero when absent.
+    /// Excludes the binding's own synthetic reference. Used by `sys.getrefcount`.
+    pub c_refcount: fn(Value) -> u32,
     /// Reports the x2 values C code holds references to, after the runtime's own roots. Must
     /// not allocate, collect or run Python.
     pub report_roots: unsafe fn(state: *mut (), roots: &mut Roots<'_>),

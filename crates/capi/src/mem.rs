@@ -241,7 +241,11 @@ pub unsafe extern "C" fn PyMem_RawMalloc(size: usize) -> *mut c_void {
         return null_mut();
     }
     // SAFETY: the RAW domain's allocator.
-    unsafe { call_malloc(table(0), size) }
+    let ptr = unsafe { call_malloc(table(0), size) };
+    if !ptr.is_null() {
+        vm::tracemalloc::raw_block(0, ptr.addr(), size);
+    }
+    ptr
 }
 
 /// `PyMem_RawCalloc`: zeroed `nelem * elsize` bytes from the RAW domain (NULL on overflow).
@@ -254,7 +258,11 @@ pub unsafe extern "C" fn PyMem_RawCalloc(nelem: usize, elsize: usize) -> *mut c_
         return null_mut();
     }
     // SAFETY: the RAW domain's allocator.
-    unsafe { call_calloc(table(0), nelem, elsize) }
+    let ptr = unsafe { call_calloc(table(0), nelem, elsize) };
+    if !ptr.is_null() {
+        vm::tracemalloc::raw_block(0, ptr.addr(), nelem * elsize);
+    }
+    ptr
 }
 
 /// `PyMem_RawRealloc`: resizes a RAW block (NULL ptr allocates; NULL result keeps the block).
@@ -267,7 +275,11 @@ pub unsafe extern "C" fn PyMem_RawRealloc(ptr: *mut c_void, new_size: usize) -> 
         return null_mut();
     }
     // SAFETY: forwarded caller contract.
-    unsafe { call_realloc(table(0), ptr, new_size) }
+    let result = unsafe { call_realloc(table(0), ptr, new_size) };
+    if !result.is_null() {
+        vm::tracemalloc::raw_block(ptr.addr(), result.addr(), new_size);
+    }
+    result
 }
 
 /// `PyMem_RawFree`: releases a RAW block (NULL is ignored).
@@ -276,6 +288,9 @@ pub unsafe extern "C" fn PyMem_RawRealloc(ptr: *mut c_void, new_size: usize) -> 
 /// `ptr` is NULL or a live block of the RAW domain.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyMem_RawFree(ptr: *mut c_void) {
+    if !ptr.is_null() {
+        vm::tracemalloc::raw_block(ptr.addr(), 0, 0);
+    }
     // SAFETY: forwarded caller contract.
     unsafe { call_free(table(0), ptr) };
 }

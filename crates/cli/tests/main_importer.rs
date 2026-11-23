@@ -4,8 +4,9 @@
 
 mod support;
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn run(executable: &Path, args: &[&str], cwd: &Path) -> Output {
     Command::new(executable)
@@ -89,6 +90,48 @@ fn success(output: Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).expect("UTF-8 output")
+}
+
+#[test]
+fn command_and_stdin_can_twin_without_enabling_source_retention() {
+    let program = r"
+def f(x):
+    'Discarded by -OO.'
+    assert x
+    return x + 1
+
+import sys
+code = f.__code__
+if sys.implementation.name == 'x2':
+    from _x2 import cpython_code
+    code = cpython_code(code)
+print(code.co_code.hex(), f(2))
+";
+    let py = oracle();
+    let x2 = support::x2();
+    let root = std::env::temp_dir();
+    let args = ["-I", "-S", "-OO", "-c", program];
+    let expected = success(run(&py, &args, &root));
+    assert_eq!(success(run(&x2, &args, &root)), expected);
+
+    let mut child = Command::new(x2)
+        .args(["-I", "-S", "-OO", "-"])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run stdin program");
+    child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(program.as_bytes())
+        .expect("send stdin program");
+    assert_eq!(
+        success(child.wait_with_output().expect("read stdin result")),
+        expected
+    );
 }
 
 #[test]

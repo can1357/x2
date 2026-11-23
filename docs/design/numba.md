@@ -1,9 +1,9 @@
 # numba on x2: scope and progress
 
-numba 0.68.1 does not run on x2. This note sizes what would make it run, so the work can be
-decided. Sources studied: the numba 0.68.1 sdist and CPython 3.15.2's compiler sources.
+numba 0.68.1 runs on x2 using CPython bytecode twins (ADR 0181). This note records the
+design choices and remaining differences against CPython 3.15.2.
 
-## Why it cannot run today
+## Why ordinary x2 code objects are not enough
 
 numba never executes `co_code`, but it reads it:
 - **Decoding:** `dis._unpack_opargs` turns `co_code` into instructions (`numba/core/bytecode.py:162-207`).
@@ -73,17 +73,74 @@ numba's tolerance. The code generator is ported over x2's AST and symbol table.
     `test/` included, on 60,895 of 60,895.
   - The numba wheel in x2's index builds, and its smoke test (`@njit` over a NumPy array,
     `@vectorize`) prints what CPython prints.
-- **numba's suite (Nov 23).** Of 20 test modules, 13 give the same results as CPython,
-  about 5,600 tests among them. The open failures are listed in `TODO.md` §1 (numba): reflected-list
-  unboxing, cross-process dispatcher pickling, `frombuffer`, jitclass, withlifting and
-  parfors workers.
-- **Open.**
-  - Code numba builds with `exec()`/`compile()` is twinned from kept sources
-    (`_x2.keep_compiled_sources()`).
-  - Generated code embeds object addresses that numba takes from `id()`. x2's `id()` is
-    not the C API address, so the wheel patch has `numba.core.utils.object_address` ask
-    ctypes for the `PyObject *` instead.
-  - Array expressions, `literal_unroll`, jitclass and `parallel=True` with `prange` print
-    what CPython prints.
-  - `f_lasti` of frames running a twin is not mapped.
-  - The rest is stages 4 and 5 below.
+- **Initial suite comparison (Nov 23).** Of 20 test modules, 13 gave the same results as
+  CPython, about 5,600 tests among them. Remaining work is listed in `TODO.md` §1 (numba).
+- Code numba builds with `exec()`/`compile()` is twinned from kept sources
+  (`_x2.keep_compiled_sources()`). The command-line program (`-c` or stdin) retains its
+  text from the start, so a numba import in that program need not have run at compile time.
+- Generated code embeds object addresses that numba takes from `id()`. x2's `id()` is
+  not the C API address, so the wheel patch has `numba.core.utils.object_address` ask
+  ctypes for the `PyObject *` instead.
+- Array expressions, `literal_unroll`, jitclass and `parallel=True` with `prange` print
+  what CPython prints. `f_lasti` of frames running a twin is not mapped.
+
+## NRT lifetimes
+
+The box and `MemInfo` counts are numba's native counts; `sys.getrefcount` reports Python
+object references, not those counts. C references are still counted on x2. However, a C
+object bound to a Python value waits for tracing GC once its C count reaches zero. The
+collector runs its `tp_dealloc`, which may then release the NRT owner or trigger another
+Python finalizer ([C API contract §5](../contracts/capi.md#5-crossings)). x2 cannot promise
+that a Python `del`, an unused expression result or a vanished temporary ends the
+lifetime immediately without accounting for Python references. No numba test is disabled.
+
+The following tests pass unchanged on CPython 3.15.2. Each passed on x2 in an
+experimental copy with only `gc.collect()` added at the disposal points below, leaving
+the assertions and leak counters in place:
+
+| numba test | Original x2 observation and collection point |
+|---|---|
+| `test_jitclasses.TestJitClass.test_deferred_type` | `second.next.data` produces a temporary jitclass `Box`. `first_meminfo.refcount` stays 4 instead of 3 until `box_dealloc` releases the temporary's NRT reference. Collect after the expression, before the final ownership count (after more temporary boxes), and after deleting `second` and its wrapper. |
+| `test_jitclasses.TestJitClass.test_jitclass_usage_from_python` | After `del other, other_meminfo`, the duplicate `Box` and `MemInfo` still own two NRT references (4 instead of 2). Collect before the ownership assertion. |
+| `test_array_methods.TestArrayMethods.test_array_view` | After `del got`, the ndarray's base `MemInfo` still owns a native allocation (1 allocated, 0 freed). Collect before `memory_leak_teardown()` in `check()`. |
+| `test_nrt.TestNrtMemInfo.test_meminfo_refct_1`, `test_meminfo_refct_2`, `test_fake_memoryview` | `Dummy.alive` is still 1 after dropping the `MemInfo` or the memoryview pinning it. `MemInfo_dealloc` releases NRT's C reference to `Dummy`; `Dummy.__del__` also waits for collection. Collect before the final `Dummy.alive == 0` assertion. |
+| `test_nrt_refct.TestNrtRefCt.test_invalid_computation_of_lifetime` | 2 allocations, 1 free. The ignored ndarray return still owns its `MemInfo`. Collect after the call and before taking the second NRT stats snapshot. |
+
+Other failures required implementation fixes:
+
+- **`test_np_frombuffer`, `test_np_frombuffer_dtype`, `test_np_frombuffer_dtype_str`.**
+  `PyObject_GetBuffer` owns `view.obj`; numba's `NRT_adapt_buffer_from_python` creates
+  a `MemInfo` with an additional `Py_INCREF(view.obj)`, then `PyBuffer_Release` drops
+  the export's reference. That one remaining C reference was invisible to
+  `sys.getrefcount` (2 instead of the initial estimate plus 1), even after the tests'
+  own collections. Its count now contributes to the estimate (ADR 0047). The retained
+  reference is released by NRT's `pyobject_dtor` when the returned array and its
+  `MemInfo` are collected.
+- **`test_nrt_nested_gen_refct`.** The expected failure is numba's: the compiled
+  nested generator leaves an extra native owner of its input ndarray. A standalone
+  probe after `gc.collect()` reported CPython counts 3 and 4, and before the fix x2
+  reported 2 and 2 even though its C mirrors had counts 0 and 1. The missing C count
+  hid the bug and produced an unexpected success.
+- **`test_nrt.TestNrtStatistics.test_stats_env_var_explicit_on`.** The test's `-c`
+  subprocess compiles its program before the import of numba can enable source retention.
+  The compiler now retains the decoded main program in that case and for stdin programs
+  (ADR 0181).
+- **`test_nrt.TestTracemalloc.test_snapshot`.** numba configures NRT to allocate with
+  `PyMem_RawMalloc`. Before that allocator was traced on x2, the largest recorded
+  line in the live-array snapshot was only 2,281 bytes rather than at least 1,000,000.
+  RAW allocations on the tracing thread now appear in domain 0 (ADR 0024), and the
+  first half of the test sees the native allocation on the right line. The test's other
+  snapshot takes place immediately after discarding an array; it still saw 1,000,270 bytes
+  instead of fewer than 10,000. Collecting in `release_memory()` before returning makes
+  that assertion pass too.
+
+Unmodified suite, same numba 0.68.1 on x2 and CPython 3.15.2 (215 tests, nine skipped);
+all eight remaining x2 failures are the timing checks above:
+
+| Module | Tests | x2 before | x2 after | CPython |
+|---|---:|---|---|---|
+| `test_jitclasses` | 55 | 2 failures | 2 failures | no failures |
+| `test_array_methods` | 85 | 4 failures | 1 failure | no failures |
+| `test_generators` | 45 | 1 unexpected success | 1 expected failure | 1 expected failure |
+| `test_nrt` | 26 | 5 failures | 4 failures | no failures |
+| `test_nrt_refct` | 4 | 1 failure | 1 failure | no failures |

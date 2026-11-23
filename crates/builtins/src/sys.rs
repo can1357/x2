@@ -638,13 +638,13 @@ fn is_immortal(rt: &Rt, value: Value) -> bool {
     Gc::<objects::Type>::downcast(value).is_some_and(|ty| !ty.has_flags(TypeFlags::HEAP_TYPE))
 }
 
-/// `sys.getrefcount(object)`: x2 has no reference counts; an immortal object reports
-/// CPython's immortal count, anything else 2 (one binding plus the argument).
+/// `sys.getrefcount(object)`: CPython's immortal count for recognized immortals; otherwise
+/// 2 (one binding plus the argument) plus counted C references, if any.
 fn getrefcount(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     let count = if is_immortal(rt, value) {
         IMMORTAL_REFCNT
     } else {
-        2
+        2 + i64::from(rt.capi_hooks().map_or(0, |hooks| (hooks.c_refcount)(value)))
     };
     int::from_i64(rt, count)
 }
